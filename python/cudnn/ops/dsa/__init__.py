@@ -6,6 +6,8 @@
 from importlib import import_module
 
 _LAZY_EXPORTS = {
+    "prepare_selection_cp": ("cudnn.csa.selection_cp", "prepare_selection_cp"),
+    "selection_cp_forward": ("cudnn.csa.selection_cp", "selection_cp_forward"),
     "compressor_forward": ("cudnn.csa", "csa_compressor_forward_wrapper"),
     "compressor_backward": ("cudnn.csa", "csa_compressor_backward_wrapper"),
     "indexer_forward": ("cudnn.deepseek_sparse_attention", "indexer_forward_wrapper"),

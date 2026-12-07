@@ -604,3 +604,58 @@ dispatch envelope (schedule selection at every `nb_total` bucket boundary at L0,
 one execution of every shipped (config, schedule) kernel against the full contract —
 tolerance, fp64-oracle parity, determinism — at L1; run
 `pytest -m "L0 or L1"`), CUDA-graph capture/replay, and `check_support` boundaries.
+
+## Context-parallel selection for packed training
+
+`cudnn.ops.dsa.prepare_selection_cp` prepares routing and bounded selection windows for a packed microbatch.
+`cudnn.ops.dsa.selection_cp_forward` accepts fresh index queries, pooled index keys, and weights at every layer.
+This eager PyTorch interface uses an explicit NCCL subgroup and the native BF16 compressed indexer (H64, D128, ratio 4).
+All ranks supply identical host document boundaries and options, set their CUDA device before preparation,
+and enter the same calls in order, including ranks assigned zero selection rows.
+
+```python
+from cudnn.ops import dsa
+
+plan = dsa.prepare_selection_cp(cu_cpu, group=cp_group, top_k_blocks=512,
+                                weight_dtype=torch.bfloat16, policy="auto",
+                                cost_model=profile["model"], candidate_budget_bytes=512 << 20)
+scratch = torch.empty(plan.workspace_bytes, device=device, dtype=torch.uint8)
+selected = dsa.selection_cp_forward(qi, global_pooled_k, weights, plan=plan, workspace=scratch)
+ids, logits = selected
+```
+
+Each document length must be a positive multiple of four, packed tokens must fit signed int32, and each source rank
+must own at least one complete block. Source rank `r` owns tokens in `plan.source_offsets[r:r+2]` (half-open);
+partitioning the block count this way permits unequal source lengths. The caller supplies contiguous BF16
+`qi[T_source,64,128]`, BF16 `global_pooled_k[T_global/4,1,128]` in original document order, and
+`weights[T_source,64]` in the declared BF16 or FP32 dtype. The caller owns pooling and gathers.
+
+The result contains local source rows in input order. `block_ids` is int32, `scores` is FP32, both
+`[T_source,top_k_blocks]` with 1–2048 slots. For zero-based document token position `p`, eligible IDs
+are below `(p+1)//4`. Invalid pairs are `(-1,-inf)`. Raw logits are paired with IDs and slot order is unspecified.
+`deterministic=True` selects the smaller document-local ID at an exact boundary tie. The discrete selector
+runs without autograd. Use the explicit indexer backward for the auxiliary loss.
+
+The default policy is contiguous. Zigzag pairs early and late document fragments. Auto compares contiguous,
+zigzag and layouts that retain short documents on their source rank, with an explicit calibrated cost model.
+The model mapping accepts `candidate_ns`, `query_ns`, `span_us`, effective `intra_node_gbps` and `inter_node_gbps`,
+and `rank_node_ids` in subgroup order. Optional coefficients include `peer_gbps`, `inter_node_aggregate_gbps`,
+`packing_ns_per_query`, `exchange_us`, `peer_startup_us`, `local_copy_gbps`, `min_gain_fraction` and `min_gain_ms`.
+The query payload includes outgoing Q/W and returning IDs/logits. `plan.policy` and `plan.evaluated_scores`
+expose the selected layout and estimated milliseconds of evaluated candidates. Calibrate for the indexer geometry,
+message sizes and deployment topology. The preparation cost can matter at small batch sizes.
+
+`max_tokens_per_rank` caps destination rows and defaults to twice the largest source. `min_chunk_tokens`
+constrains newly created adaptive fragments. `candidate_budget_bytes` limits compact FP32 logits per window.
+`plan.workspace_bytes` additionally accounts for live communication buffers, used row permutations and repacked key
+values. The plan holds immutable device metadata. Allocate separate disjoint workspace for concurrent executions,
+order cross-stream use explicitly, and keep the group, metadata and operands alive until work completes.
+An unchanged packed layout can reuse its plan and scratch across layers. Changed document cuts require fresh preparation.
+Explicit outputs `out_block_ids` and `out_scores` support writing into a layer's saved storage.
+Default outputs survive subsequent workspace reuse. Distributed CUDA Graph replay is unverified.
+
+The [training example](../../../benchmark/csa/selection_cp_training.py) gathers pooled keys and attention KV across
+unequal source lengths, expands selected blocks and appends the causal tail, and computes the detached teacher and
+globally normalized KL. Its backward reduces attention KV gradients to their owners and applies the compressor
+backward separately to each loss rank's BF16 gradient before FP32 accumulation. It uses nonoverlapping pooling
+(`coff=1`). Overlapping pooling at a document-internal rank seam needs the preceding block.

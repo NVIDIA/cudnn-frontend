@@ -1657,3 +1657,8 @@ forward/backward calls on SM90 and SM100. This case has no bias. General batch
 invariance, dBias determinism, FP16 byte determinism, concurrency, golden hashes,
 and other GPUs (including SM103) remain unverified.
 This does not establish determinism for frontend kernel plans.
+
+Packed CSA context-parallel selection returns document-local IDs and paired raw logits.
+Its deterministic boundary tie rule selects the lowest IDs. Output slot ordering is
+unspecified. Bitwise replay and batch invariance for the complete distributed operation
+are unverified on SM90 and SM100/SM103.
