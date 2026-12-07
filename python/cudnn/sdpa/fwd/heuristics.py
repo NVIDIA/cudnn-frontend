@@ -63,6 +63,7 @@ from cudnn.frost.tile_dsl.constants import (
 )
 from cudnn.sdpa.fwd import config_sm80 as _sm80_config
 from cudnn.sdpa.fwd.config_sm90 import d128_causal_route as _sm90_d128_causal_route, pack_group as sm90_pack_group
+from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
 from cudnn.sdpa.fwd.config_sm100 import (
     d256_mxfp8_pair_leg,
     FP8_DUAL_KV_STREAM_MAX_ROWS,
@@ -4505,6 +4506,14 @@ def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
 # The largest split workspace an automatic full-grid alternative may need: a caller that times every listed plan must be
 # able to allocate each one.
 BI_SPLIT_ALTERNATIVE_BYTES = 1 << 30
+# The most live query rows of a short-unit grid per KV chunk for which the SM100 D64 / D128 split still leads.
+BI_SPLIT_ROWS_PER_CHUNK = 512
+# The longest cache over which an unsplit D128 swap-AB grid smaller than the SM count still leads the single-Q body.
+BI_SWAP_D128_PARTIAL_WAVE_MAX_KV = 4096
+# A swap-AB decode over gathered pages (config_swap_ab.BI_GATHER_PAGES) also leads split from this many absolute chunks,
+# while its unsplit grid is at most BI_GATHER_SPLIT_MAX_UNITS units.
+BI_GATHER_SPLIT_MIN_CHUNKS = 16
+BI_GATHER_SPLIT_MAX_UNITS = 512
 
 
 def bi_split_partial_bytes(facts, chunks: int) -> int:
@@ -4516,9 +4525,11 @@ def _recommend_batch_invariant(kind, facts, offered):
     """Plans of the batch-invariant rows, which alone serve a BATCH_INVARIANT graph.
 
     The class fixes every rounded operation, so each set below computes the same bits: only the placements vary --
-    PackGQA (row-local), the scheduler order and KV_CHUNK_SPLIT. Short GQA queries lead packed, longer ones unpacked; a
-    causal dense graph leads with its load-balancing order; the split placement (one absolute chunk per CTA, then the
-    ordered fixup) leads when the fused grid fills at most half the SMs.
+    PackGQA (row-local), the scheduler order and KV_CHUNK_SPLIT. GQA queries lead packed (on SM90 only short ones); a
+    causal graph leads with its load-balancing order; the split placement (one absolute chunk per CTA, then the
+    ordered fixup) leads when the fused grid fills at most half the SMs (a third for prefill units of more than 128 rows,
+    which also need enough chunks per unit), and for a swap-AB decode over gathered pages also past that (D64 / D128), over a
+    cache of enough chunks on a grid of bounded size whose partials fit BI_SPLIT_ALTERNATIVE_BYTES.
     """
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
@@ -4526,6 +4537,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     from .kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_bi_quad
     from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap
     from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead
+    from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi
 
     # Per class owner: (tile rows, tile keys, the split placement's domain).
     owners = {
@@ -4534,6 +4546,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         _sm100_bi_quad.NAME: (_sm100_bi_quad, 128, 128, _sm100_bi_quad.split_domain),
         _sm100_bi_swap.NAME: (_sm100_bi_swap, _sm100_bi_swap.QUERY_TILE, 128, _sm100_bi_swap.split_domain),
         _sm100_bi_lookahead.NAME: (_sm100_bi_lookahead, _sm100_bi_lookahead.QUERY_TILE, 128, _sm100_bi_lookahead.split_domain),
+        _sm107_bi.NAME: (_sm107_bi, 128, 128, _sm107_bi.split_domain),
     }
     out = []
     for spec in ENGINE_SPECS:
@@ -4543,12 +4556,14 @@ def _recommend_batch_invariant(kind, facts, offered):
         owner, tile_m, tile_n, split_domain = owners[spec.name]
         packs = [False]
         if facts.h_q > facts.h_kv and not (facts.thd and not facts.has_paged_kv):
-            packs = [True, False] if facts.s_q < 64 else [False, True]
+            # SM100 prefill leads packed too: the packed tile fills more rows per CTA.
+            packs = [True, False] if facts.s_q < 64 or owner is not _sm90_bi else [False, True]
         scheds = [SCHED_NATURAL]
         # A causal prefill leads with its load-balancing order; a decode-shaped query (one tile of rows) has no imbalance
-        # to balance and keeps the natural order.
-        if not facts.thd and (facts.causal or facts.right_band_widening) and facts.s_q * (facts.h_q // facts.h_kv) > tile_m:
-            scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2), SCHED_NATURAL]))
+        # to balance and keeps the natural order. The SM90 body walks THD units with the natural decoder only.
+        if (facts.causal or facts.right_band_widening) and facts.s_q * (facts.h_q // facts.h_kv) > tile_m and not (facts.thd and owner is _sm90_bi):
+            fit = dict(kv_heads=facts.b * facts.h_kv, l2_bytes=facts.device_l2_bytes) if owner is _sm100_bi else {}
+            scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2, **fit), SCHED_NATURAL]))
         # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid fills at most
         # half the SMs. Past that it stays an alternative only while its FP32 partials fit BI_SPLIT_ALTERNATIVE_BYTES
         # (explicit knobs still reach it).
@@ -4557,7 +4572,9 @@ def _recommend_batch_invariant(kind, facts, offered):
         if chunks > 1:
             g = facts.h_q // facts.h_kv
             pack_g = 1
-            if packs[0]:
+            # Units count packed only when the engine serves the packed plan (the swap-AB body declines more live rows than
+            # it holds, e.g. a multi-token step at a wide group); otherwise the plans run the unpacked grid.
+            if packs[0] and mismatch(spec.capabilities, facts, SdpaFwdKnobs(pack_gqa=True)) is None:
                 # The launched group: the swap-AB placement packs a KV head's whole group into one unit, the SM90 body its
                 # launched group (whole on its MTP band), the 128-row bodies a divisor of the tile.
                 if spec.name == _sm100_bi_swap.NAME:
@@ -4569,7 +4586,23 @@ def _recommend_batch_invariant(kind, facts, offered):
             # A whole SM90 group leaves tile_m % G dead rows per tile.
             live_rows = tile_m - tile_m % pack_g if owner is _sm90_bi else tile_m
             units = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // live_rows)
-            if 2 * units <= (facts.device_sm_count or 132):
+            sms = facts.device_sm_count or 132
+            # A unit of more than 128 query rows (prefill) pays the partial round trip on every row: its split leads only
+            # over a grid of at most a third of the SMs with at least a quarter as many chunks as units. On the SM100 D64 /
+            # D128 body a shorter unit's split also needs at most BI_SPLIT_ROWS_PER_CHUNK live query rows of the grid per
+            # chunk: past that the partials cost more than the shorter walk saves.
+            if facts.s_q * pack_g <= 128:
+                # The gather warps copy every key one page at a time, so a gathered unit is latency-bound: more CTAs per
+                # unit hide it even past half the SMs once the cache spans enough chunks, within the split workspace budget.
+                # D256 is outside it: its partials are twice as wide, and its gathered split measured slower at pages 2 / 4.
+                gathered = spec.name == _sm100_bi_swap.NAME and facts.page_size in BI_GATHER_PAGES and facts.d_qk <= 128
+                gathered_split = chunks >= BI_GATHER_SPLIT_MIN_CHUNKS and units <= BI_GATHER_SPLIT_MAX_UNITS
+                gathered_split = gathered and gathered_split and bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES
+                rows_fit = owner is not _sm100_bi or units * facts.s_q * pack_g <= BI_SPLIT_ROWS_PER_CHUNK * chunks
+                split_leads = (2 * units <= sms and rows_fit) or gathered_split
+            else:
+                split_leads = 3 * units <= sms and 4 * chunks >= units
+            if split_leads:
                 splits = [True, False]
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
                 splits = [False, True]
@@ -4595,11 +4628,14 @@ def _recommend_batch_invariant(kind, facts, offered):
     # A D64 decode-shaped unit leads with the quadrant placement: the single-Q body has one warp exponentiate every live
     # row, and the quadrant placement spreads those exponentials over the four softmax warps. Elsewhere the swap-AB
     # placement, which exponentiates and merges only the live rows, leads when a KV head's packed rows fit one unit and
-    # either the grid is small (its split leads) or the alternative is D256's lookahead pair, whose 128-row tiles a decode
-    # step leaves almost empty at any batch; at D128 a full grid hides the single-Q body's dead rows behind the K/V traffic.
+    # either the grid is small (its split leads), or the head dim is 128 or 256 (the single-Q body and the lookahead pair
+    # leave most of their 128-row tiles empty on a decode step). An unsplit D128 grid of fewer units than SMs over a long
+    # cache is the exception: each unit streams its whole cache alone, and the single-Q body streams it faster.
     swap_id = offered.get(_sm100_bi_swap.NAME)
     quad_id = offered.get(_sm100_bi_quad.NAME)
     lead = next((plan for plan in out if plan.engine_id == swap_id), None)
+    swap_units = facts.b * (facts.h_kv if lead is not None and lead.knobs.pack_gqa else facts.h_q)
+    d128_long_partial_wave = facts.d_qk == 128 and swap_units < (facts.device_sm_count or 132) and facts.s_kv > BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
 
     # Only a quadrant plan that keeps the GQA group leads: unpacked, it streams each KV head once per query head, which
     # loses to the packed single-Q plan once the group's rows pass the quadrant's 32.
@@ -4611,7 +4647,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         not quad_leads
         and lead is not None
         and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS
-        and (bool(lead.knobs.kv_chunk_split) or facts.d_qk == 256)
+        and (bool(lead.knobs.kv_chunk_split) or (facts.d_qk == 128 and not d128_long_partial_wave) or facts.d_qk == 256)
     )
 
     def rank(plan):
@@ -4634,8 +4670,11 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
     same selected geometry.
     """
     policy = sm100_legacy_policy_spec() if policy is None else policy
-    # A runtime attn_scale is each implementation's admission (checked below on the real facts); the policy only generates knobs.
+    # A runtime attn_scale and FP8 K/V descales are each implementation's admission (checked below on the real facts); the policy
+    # only generates knobs.
     policy_facts = replace(facts, dynamic_scale=False, scale_t=None) if facts.dynamic_scale else facts
+    if facts.kv_descale_k_t is not None or facts.kv_descale_v_t is not None:
+        policy_facts = replace(policy_facts, kv_descale_k_t=None, kv_descale_v_t=None)
     if mismatch(policy.capabilities, policy_facts) is not None:
         return []
     sets = _knob_sets(policy, policy_facts) if kind == "A" else [_fallback_knobs(policy, policy_facts)]

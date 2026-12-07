@@ -85,7 +85,7 @@ def compile_plan(api):
     device = resolve_device(api.q_desc.device)
     cc = compute_capability(device)
     dtype = cutlass.BFloat16 if api.dtype == torch.bfloat16 else cutlass.Float16
-    config = (api.batch_size, api.h_q, bool(api.thd_stats_token_major))
+    config = (api.h_q, bool(api.thd_stats_token_major))
     with torch.cuda.device(device):
         entry = compile_host(
             config, api._thd_origins, api._thd_origin_dtypes, dtype, api.is_causal, cc[0] * 10 + cc[1], diag_delete_dq_reduce_add=diag_delete_dq_reduce_add(api)
@@ -93,7 +93,7 @@ def compile_plan(api):
     fn = positional_entry(entry)
     if fn is None:
         raise NotImplementedError("d128 THD requires a positional tvm-ffi entry")
-    prefix = (api._thd_t_q, api._thd_t_kv, api._thd_t_q_phys, api._thd_t_kv_phys, api.s_q_max, api.s_k_max, api._thd_head_pitch)
+    prefix = (api._thd_t_q, api._thd_t_kv, api._thd_t_q_phys, api._thd_t_kv_phys, api.s_q_max, api.s_k_max, api._thd_head_pitch, api.batch_size)
     fn = thd_plan.GuardedFrame(partial(fn, *prefix), operands, api._thd_workspace_bytes)
     owner = SimpleNamespace(entry=entry, workspace_bytes=api._thd_workspace_bytes, workspace_regions=api._thd_workspace_regions, implementation=IMPLEMENTATION)
     return BwdLaunchSpec(

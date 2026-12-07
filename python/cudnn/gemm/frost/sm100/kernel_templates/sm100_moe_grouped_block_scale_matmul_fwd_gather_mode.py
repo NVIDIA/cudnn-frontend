@@ -1981,6 +1981,12 @@ def _kernel(
             nvvm.tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)
             if elect_one:
                 nvvm.mbarrier_arrive(tmem_dealloc_mbar_ptr)
+        # @@TMA_STORE_ONLY:BEGIN@@
+        # Up to EPI_SMEM_STAGES - 1 store groups can still be reading smem_d here:
+        # wait for them before this warp returns and the CTA can exit.
+        if warp_idx == 0:
+            nvvm.cp_async_bulk_wait_group(0, read=True)
+        # @@TMA_STORE_ONLY:END@@
 
     if warp_idx == unused_warp_id:
         if cutlass.const_expr(cta_group == 2):
