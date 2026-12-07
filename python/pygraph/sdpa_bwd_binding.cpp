@@ -61,9 +61,14 @@ class SdpaBwdBinder : private FixedSdpaOperands {
         return true;
     }
 
+    static int64_t
+    bound_extent(const Operand &op, const NativeOperandView &f) {
+        return op.required < op.bytes && f.observed_bytes >= 0 ? std::min(op.bytes, f.observed_bytes) : op.bytes;
+    }
+
     bool
-    overlaps(const Output &a, int64_t ap, const Output &b, int64_t bp) const {
-        if (end(ap, operands_[a.index].bytes) <= bp || end(bp, operands_[b.index].bytes) <= ap) return false;
+    overlaps(const Output &a, int64_t ap, int64_t abytes, const Output &b, int64_t bp, int64_t bbytes) const {
+        if (end(ap, abytes) <= bp || end(bp, bbytes) <= ap) return false;
         const auto period = std::gcd(a.period, b.period);
         if (period > 0) {
             auto delta = bp % period - ap % period;
@@ -228,10 +233,13 @@ class SdpaBwdBinder : private FixedSdpaOperands {
             // B+1 prefix includes one more live element than the graph's B lengths.
             const auto bytes = !raw_storage && !f.shape.empty() && !carrier.allowed_numels.empty()
                                    ? multiply(elements, op.bits / 8)
-                                   : op.bytes;
+                                   : op.required;
             if (f.observed_bytes >= 0 && f.observed_bytes < bytes)
                 invalid(op.name + " backing storage is too small for the bound length form");
-            const auto operand_end = end(f.pointer, bytes);
+            // The live extent: a port bound below its declared capacity (``required`` < ``bytes``) occupies the storage
+            // it was bound with, not the one element its admission needs.
+            const auto live_bytes  = op.required < op.bytes ? std::max(bytes, bound_extent(op, f)) : bytes;
+            const auto operand_end = end(f.pointer, live_bytes);
             if (workspace_bytes_ > 0 && workspace < operand_end && f.pointer < workspace_end)
                 invalid("caller workspace overlaps " + op.name);
             frame.append(py::int_(f.pointer));
@@ -240,7 +248,11 @@ class SdpaBwdBinder : private FixedSdpaOperands {
             for (size_t j = i + 1; j < outputs_.size(); ++j) {
                 const auto &a = outputs_[i];
                 const auto &b = outputs_[j];
-                if (overlaps(a, facts[a.index].pointer, b, facts[b.index].pointer))
+                // A port bound below its declared capacity (``required`` < ``bytes``) is bounded by the storage it was
+                // bound with.
+                const auto abytes = bound_extent(operands_[a.index], facts[a.index]);
+                const auto bbytes = bound_extent(operands_[b.index], facts[b.index]);
+                if (overlaps(a, facts[a.index].pointer, abytes, b, facts[b.index].pointer, bbytes))
                     invalid(operands_[a.index].name + " overlaps " + operands_[b.index].name);
             }
         }

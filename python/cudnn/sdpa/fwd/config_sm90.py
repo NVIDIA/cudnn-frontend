@@ -24,6 +24,7 @@ from functools import lru_cache
 from typing import NamedTuple, Optional
 
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
+from cudnn.sdpa.fwd.config_common import pack_gqa_group_size
 
 SCALE_POSITIVE = 1
 SCALE_ZERO = 0
@@ -622,6 +623,32 @@ class TemplateParams:
     # chunks (bi_chunk_tiles). D512/D576 storage has no room for the merged accumulator, so its class folds every tile
     # into one chunk. Positive scale only; score-scale overflow is outside the class.
     batch_invariant: bool = False
+    # PackGQA packs the WHOLE group of qh_per_kh heads (packs_whole_group), appended so every earlier specialization keeps its
+    # defaults. False packs pack_group's divisor form.
+    pack_whole: bool = False
+
+
+# The measured whole-group band: unwindowed exact D128 / D256 MTP graphs (declared S_q, a THD envelope included) pack a
+# group that does not divide the 64-row tile whole, 64 // G tokens per tile, the rows past (64 // G) * G dead. Every other
+# graph keeps the divisor pack gcd(G, 64), which leaves no dead rows.
+PACK_WHOLE_S_Q = (2, 16)
+PACK_WHOLE_D_SHAPES = frozenset({(128, 128), (256, 256)})
+
+
+def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, windowed: bool, tile_m: int = TILE_M) -> bool:
+    """Whether PackGQA packs the whole non-dividing group (the adapter, engines and heuristics ask this)."""
+    return (
+        1 < qh_per_kh <= tile_m
+        and tile_m % qh_per_kh != 0
+        and PACK_WHOLE_S_Q[0] <= s_q <= PACK_WHOLE_S_Q[1]
+        and (d_qk, d_v) in PACK_WHOLE_D_SHAPES
+        and not windowed
+    )
+
+
+def pack_group(qh_per_kh: int, pack_whole: bool, tile_m: int = TILE_M) -> int:
+    """Heads one packed Q tile row-group holds: the whole group under ``pack_whole``, else its largest divisor of the tile."""
+    return pack_gqa_group_size(qh_per_kh, tile_m, partial=True, requires_divisible=not pack_whole)
 
 
 # Tiles per merged chunk of the batch-invariant class: 512 keys.
@@ -757,10 +784,10 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         raise ValueError("SM90 THD split-KV requires paged KV")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         raise ValueError(f"{name} requires uniform FP16 or BF16 Q/K/V/O")
-    from .config_sm100 import pack_gqa_supported
-
-    if params.qh_per_kh < 1 or (params.pack_gqa and not pack_gqa_supported(params.qh_per_kh, 1, tile_m, partial=True)):
+    if params.qh_per_kh < 1 or (params.pack_gqa and pack_group(params.qh_per_kh, params.pack_whole, tile_m) in (0, 1) and params.qh_per_kh != 1):
         raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}")
+    if params.pack_whole and not (params.pack_gqa and tile_m == TILE_M):
+        raise ValueError(f"{name} whole-group PackGQA needs pack_gqa on the 64-row tile")
     if params.sched_policy not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2):
         raise ValueError(f"{name} supports only NATURAL/LPT/LPT_L2 single-tile scheduling")
     if params.thd_varlen and params.sched_policy != SCHED_NATURAL:

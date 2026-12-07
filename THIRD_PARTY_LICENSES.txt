@@ -393,6 +393,13 @@ quantization/lean_cases.py and its test tests/batch_invariant/test_quant_lean.py
 upstream notice. The cuDNN Frontend port compiles and caches the kernels through its own
 compiler interface and replaces FlashInfer's launch and validation layer.
 
+The gather stage in python/cudnn/sdpa/fwd/kernels/_load_stage.py adapts the gather warps of
+flashinfer/attention/batch_invariant/swaps/gather.py at commit 25878c037bdd862e38df60c368873019fe55fd6a
+(flashinfer-ai/flashinfer#9796): K / V rows copied through the page table with 16-byte cp.async,
+cp.async.mbarrier.arrive.noinc arrivals on the staging slot's full barrier, and page ids loaded ahead of the
+copies. The file keeps the upstream notice. The port writes the swap-AB body's TMA-box layout, copies every K
+and V key of a tile (the TMA warp loads only Q) and walks the body's own ring order.
+
 The BF16 input generator in test/python/gemm/batch_invariant/test_flashinfer_integration.py
 adapts adv_bf16 from tests/gemm/test_batch_invariant_mm_bf16.py at the same
 revision. The fixture selects the device to which the generated inputs are copied.

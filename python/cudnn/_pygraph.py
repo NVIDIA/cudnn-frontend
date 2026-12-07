@@ -42,6 +42,8 @@ from .graph_types import NodeType, Tensor, byte_size as _byte_size, describing_t
 from .nodes import Node, _row_major_stride
 
 _LOG = logging.getLogger("cudnn.pygraph")
+# Share of a GPU's memory above which a built plan's workspace makes an SDPA graph's default walk try the later entries first.
+_WORKSPACE_SOFT_SHARE = 0.5
 
 # A handle-less graph used to let the C++ PyGraph cudnnCreate a handle of its own
 # at lowering and cudnnDestroy it from the destructor: a GC-timed backend release
@@ -1676,6 +1678,25 @@ class pygraph:
             device = self._python_plan_device(handle)
         return None if device is None else device_info(device).total_memory
 
+    def _workspace_soft_cap_applies(self) -> bool:
+        """The soft cap is SDPA placement: an SDPA graph's ranked list holds a FROST plan with a small workspace behind a backend
+        plan whose deterministic workspace grows with S^2. Other graphs keep the first plan that builds."""
+        from .sdpa.graph_analyzer import _sdpa_node_and_tail
+
+        return _sdpa_node_and_tail(self)[0] is not None
+
+    def _defers_for_workspace(self, index: int, ctx: Any = None) -> bool:
+        """Whether the default walk of an SDPA graph passes over built plan ``index`` for now: with no
+        deselect_workspace_greater_than() limit, a plan whose workspace exceeds _WORKSPACE_SOFT_SHARE of its GPU's memory leaves
+        too little for the operands and the rest of the model, so a later entry that fits is preferred; the walk returns to the
+        first such plan when none builds. A select_plan() pin (strict) never reaches here."""
+        if self._workspace_limit is not None or not self._workspace_soft_cap_applies():
+            return False
+        handle = ctx.handle if ctx is not None else self._handle
+        device = self._plan_devices.get(index) if self._engine_for(self._plans[index]) is not None else None
+        cap = self._workspace_cap(handle, device)
+        return cap is not None and self.get_workspace_size_plan_at_index(index, handle) > cap * _WORKSPACE_SOFT_SHARE
+
     def _check_python_plan_workspace(self, index: int, ctx: Any = None) -> None:
         # A compiled plan is checked against the GPU it was built for: a rebuild reuses it there, whatever device is current.
         cap = self._workspace_cap(ctx.handle if ctx is not None else self._handle, self._plan_devices.get(index))
@@ -2116,6 +2137,7 @@ class pygraph:
         failures = []
         previous_index = self._plan_index
         selected_index = None
+        deferred = None  # the first built plan over the workspace soft cap, kept as the fallback
         self._is_built = False  # requalify the selection against the current filters
         for index in range(0 if build_all else previous_index, len(self._plans)):
             if index in barred:
@@ -2136,11 +2158,21 @@ class pygraph:
                 _LOG.info("plan %d declined at build time (%s); trying the next entry", index, exc)
                 continue
             if not build_all:
+                # the last entry needs no size check unless an earlier one is already waiting as the fallback
+                if not strict and (deferred is not None or index < len(self._plans) - 1) and self._defers_for_workspace(index, ctx):
+                    _LOG.info("plan %d needs over %.0f%% of the GPU's memory as workspace; trying the next entry first", index, 100 * _WORKSPACE_SOFT_SHARE)
+                    deferred = index if deferred is None else deferred
+                    continue
                 self._plan_index = index
                 self._is_built = True
                 return
             if selected_index is None or index == previous_index:
                 selected_index = index
+        if deferred is not None:
+            # Nothing within the soft cap built: rebuild the deferred plan, as later native builds changed C++'s candidate.
+            self._build_plan_at(deferred, *args, ctx=ctx, **kwargs)
+            self._plan_index, self._is_built = deferred, True
+            return
         if selected_index is not None:
             if self._engine_for(self._plans[selected_index]) is None:
                 # Each native build changes C++'s candidate. Re-select the
@@ -3109,7 +3141,7 @@ class pygraph:
 
     def deserialize(self, *args, **kwargs) -> None:
         """Deserialize a graph. This is the one genuinely ambiguous classic
-        overload -- ``(data)`` or ``(handle, data, enforce_precompiled=...)`` --
+        overload -- ``(data)`` or ``(handle, data, enforce_precompiled=..., run_warmup=...)`` --
         so it stays a passthrough. The handle can arrive as the first positional
         or as the ``handle_`` keyword (the pybind overload's name); unwrap a
         Handle to its backend int and leave the ``data`` blob (the other overload)
