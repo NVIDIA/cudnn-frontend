@@ -527,7 +527,7 @@ def test_small_pages_keep_the_page16_rows(d, page):
 
 def _check_small_pages_window(d, page):
     """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage; SM90: the producer
-    warpgroup's cp.async gather) under a left band bound: the pages wholly
+    warpgroup's cp.async gather, or one TMA box per page where it does not gather) under a left band bound: the pages wholly
     before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
     key gets P = +0, but 0 * NaN read from such a page would still reach O."""
     if _SM not in (90, 100, 103):

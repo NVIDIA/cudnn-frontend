@@ -533,10 +533,11 @@ class SM90FusedMultiHeadAttentionForward:
                             prims.cp_async_bulk_tensor_shared_cta_global(base.subview(i * s_dst.tma_subtile_stride_elems), desc_ptr, coords, mbar.smem_ptr)
             for part in cutlass.range_constexpr(parts if self.kv_tma_rows >= 8 else 0):
                 token = kv_seq_idx + part * self.kv_tma_rows
-                # Dead subpages still issue zero-filling TMA boxes, preserving the
-                # barrier byte count without reading unused page-table entries.
+                # Dead subpages, and those before the request's first visible page, still
+                # issue zero-filling TMA boxes, preserving the barrier byte count without
+                # reading those page-table entries.
                 page = cutlass.Int32(-1)
-                if token < work.kv_len:
+                if (token >= work.kv_first) & (token < work.kv_len):
                     page = table[work.batch, token // self.page_size]
                 source = self.tma_slice(tma_desc, None, work.kv_head, token % self.page_size, page, self.tma_orders[2 if is_v else 1], batched=True)
                 chunk = SimpleNamespace(
@@ -1442,6 +1443,10 @@ class SM90FusedMultiHeadAttentionForward:
                 iterations = cute.math.min(span, iterations - skip)
             output_batch = split if cutlass.const_expr(self.thd_varlen) else batch + split * self.b
         kv_head = head * self.heads_per_tile // self.qh_per_kh
+        # Paged: tokens before this request's first visible page load as TMA-OOB zeros (see swa_first_page).
+        kv_first = cutlass.Int32(0)
+        if cutlass.const_expr(self.page_size > 0):
+            kv_first = swa_first_page(q_len, kv_len, self.window_left, self.mask_flags, self.page_size, self.bottom_right) * cutlass.Int32(self.page_size)
         q_output_limit = cutlass.Int32(self.s_q) if cutlass.const_expr(self.dense_q_lengths) else q_len
         work = SimpleNamespace(
             batch=batch,
@@ -1451,6 +1456,7 @@ class SM90FusedMultiHeadAttentionForward:
             q_base=q_base,
             q_len=q_len,
             kv_len=kv_len,
+            kv_first=kv_first,
             q_offset=q_offset,
             kv_offset=kv_offset,
             lse_offset=lse_offset,
