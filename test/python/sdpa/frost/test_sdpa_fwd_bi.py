@@ -1284,6 +1284,8 @@ def _descale_graph(case):
         host.pop("is_pass_by_value")
     elif case == "token_head_descale":
         host.update(dim=[2, H_KV, 64, 1], stride=[64 * H_KV, 64, 1, 1], is_pass_by_value=False)
+    elif case == "rank1_descale":
+        host.update(dim=[1], stride=[1])
     dsc = g.tensor(**host)
     scale = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True) if case == "runtime_scale" else d**-0.5
     o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True, descale_k=dsc)
@@ -1295,9 +1297,10 @@ def _descale_graph(case):
 
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
-@pytest.mark.parametrize("case", ["half_kv", "device_descale", "token_head_descale", "runtime_scale", "kv_dtypes_differ"])
+@pytest.mark.parametrize("case", ["half_kv", "device_descale", "token_head_descale", "rank1_descale", "runtime_scale", "kv_dtypes_differ"])
 def test_fp8_kv_descales_refused(case):
-    """Descales apply to FP8 K / V of one dtype only, as per-tensor pass-by-value FP32 scalars, over a static attn_scale."""
+    """Descales apply to FP8 K / V of one dtype only, as per-tensor pass-by-value FP32 (1, 1, 1, 1) scalars, over a static
+    attn_scale."""
     g = _descale_graph(case)
     with pytest.raises(Exception, match="low-bit K / V dtypes must match" if case == "kv_dtypes_differ" else "descale_k"):
         g.validate()

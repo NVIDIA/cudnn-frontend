@@ -1300,7 +1300,7 @@ def validate_low_bit_kv(
             if nvfp4:
                 return f"{name} is required with FP4_E2M1 K / V (the per-tensor global scale; 1.0 allowed)"
             continue
-        if not all(int(d) == 1 for d in t.get_dim()):
+        if tuple(int(d) for d in t.get_dim()) != (1, 1, 1, 1):
             return f"{name}: only per-tensor (1, 1, 1, 1) scales are supported; got dims {tuple(t.get_dim())}"
         if not _host_fp32_scalar(t):
             return f"{name} must be a pass-by-value FLOAT (1, 1, 1, 1) scalar"
