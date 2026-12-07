@@ -160,6 +160,7 @@ from cudnn.frost.tile_dsl.tma import (
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
+    swa_first_page,
     apply_mask_chunk,
     MASK_NONE,
     MASK_PADDED,
@@ -2025,6 +2026,7 @@ def _paged_load_tile(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     row_off,
     d_coord,
@@ -2046,7 +2048,7 @@ def _paged_load_tile(
         slot = g // cutlass.Int32(PAGE_SIZE)
         row_in_page = g % cutlass.Int32(PAGE_SIZE)
         page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages_b
+        in_range = (slot >= first_page_b) & (slot < n_pages_b)
         page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
         tma_load_tile(
             smem_tile.shifted(j * box_rows * granu_elems),
@@ -2163,8 +2165,10 @@ def _tmaldg_warp_group(
     # Paged KV: this batch's live page count bounds the block-table walk
     # (MASK_PADDED is mandatory under PAGED_KV, so eff_seqlen_kv is defined).
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -2225,6 +2229,7 @@ def _tmaldg_warp_group(
                             batch_idx,
                             kv_head_idx,
                             n_pages_b,
+                            first_page_b,
                             kv_loop,
                             K_ROW_OFFSET_PEER,
                             cutlass.Int32(0),
@@ -2260,6 +2265,7 @@ def _tmaldg_warp_group(
                             batch_idx,
                             kv_head_idx,
                             n_pages_b,
+                            first_page_b,
                             kv_loop,
                             cutlass.Int32(0),
                             V_COL_OFFSET_PEER,
@@ -2316,6 +2322,7 @@ def _tmaldg_warp_group(
             kv_right = bounds_next.right
             if cutlass.const_expr(PAGED_KV):
                 n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     if cutlass.const_expr(CFG.CTA_MMA == 2):
         if is_sg0:
