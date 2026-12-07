@@ -28,8 +28,9 @@ from sdpa.random_config import (
     RandomChoice,
     SlidingWindowMaskGenerator,
     get_strides_from_layout,
+    padded_origin_rows,
 )
-from sdpa.fp16 import exec_sdpa
+from sdpa.fp16 import exec_sdpa, exec_sdpa_every_plan
 from sdpa.fp8 import exec_sdpa_fp8
 from sdpa.mxfp8 import exec_sdpa_mxfp8
 from sdpa.blocked import blocked_reason, fetch_blocked_tests
@@ -1193,6 +1194,224 @@ def test_physical_origin_rejects_invalid_storage(rows):
     cfg.ragged_origin_rows["q"] = rows
     with pytest.raises(AssertionError, match="q:"):
         cfg.fill_derived_fields()
+
+
+# TransformerEngine's declaration contracts. TE builds graphs the seeded sweeps rarely draw: attn_scale bound at
+# runtime (pass-by-value), THD with cu_seqlens_padded offsets, max_total_seq_len bucketed above the buffers, fused
+# [.., 2|3, H, D] K/V or QKV records, token-major Stats. Each case runs EVERY offered plan with the opt-in FROST rows
+# on (exec_sdpa_every_plan): a wrong row behind a non-default plan is still reachable through autotuning or a pin.
+_TE_LENS = ([33, 65, 17], [47, 147, 80])
+_TE_LAYOUT_IDS = ["sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bshd_bsh2d", "sbhd_sbh2d", "bs3hd", "sb3hd", "bsh3d", "sbh3d", "thd", "thd_t2hd", "thd_t3hd", "thd_th2d", "th3d"]
+
+
+def _te_ragged(layout):
+    from sdpa.random_config import _TE_LAYOUTS
+
+    return _TE_LAYOUTS[layout]["q"][0] == "t"
+
+
+def _te_fused_qkv(layout):
+    """One fused QKV record per token: self-attention, so Q and K/V share lengths and heads."""
+    from sdpa.random_config import _TE_LAYOUTS
+
+    return _TE_LAYOUTS[layout]["q"][1] == 3
+_TE_SCALES = {
+    "const": (False, 1.0),
+    "runtime": (True, 1.0),
+    "runtime_neg": (True, -0.5),
+    "runtime_zero": (True, 0.0),
+}
+_TE_MASKS = {
+    "none": (None, None, cudnn.diagonal_alignment.TOP_LEFT),
+    "causal": (None, 0, cudnn.diagonal_alignment.TOP_LEFT),
+    "causal_br": (None, 0, cudnn.diagonal_alignment.BOTTOM_RIGHT),
+}
+
+
+_TE_BWD_BATCH = 32
+
+
+def _te_bucket(tokens):
+    """TE's max_total_seq_len bucket: the next power of two, at least 1024."""
+    return max(1024, 1 << (tokens - 1).bit_length())
+
+
+def _te_cfg(*, dtype, layout, d_qk, d_v, h_q, h_kv, mask, scale, train, padded=True, bucketed=True, seed=3087, bind="natural"):
+    ragged = _te_ragged(layout)
+    lens_q, lens_kv = _TE_LENS
+    if _te_fused_qkv(layout):
+        lens_kv = lens_q  # one fused QKV record per token: self-attention
+    if ragged and train:
+        # TE's THD backward buckets the batch to 32; the padding sequences are empty.
+        lens_q, lens_kv = (list(lens) + [0] * (_TE_BWD_BATCH - len(lens)) for lens in (lens_q, lens_kv))
+    runtime, factor = _TE_SCALES[scale]
+    left_bound, right_bound, diag_align = _TE_MASKS[mask]
+    cfg = ExecConfig(
+        data_type=dtype, rng_geom_seed=seed, rng_data_seed=seed + 1,
+        is_infer=not train, is_padding=ragged, is_ragged=ragged, is_cu_seq_len=False,
+        is_bias=False, is_alibi=False, is_block_mask=False, is_dropout=False, is_determin=False,
+        batches=len(lens_q), h_q=h_q, h_k=h_kv, h_v=h_kv,
+        s_q=max(lens_q), s_kv=max(lens_kv), d_qk=d_qk, d_v=d_v,
+        seq_len_q=list(lens_q) if ragged else [], seq_len_kv=list(lens_kv) if ragged else [],
+        fwd_stats=True, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align,
+        attn_scale_value=factor * d_qk ** -0.5, runtime_attn_scale=runtime, te_layout=layout, te_bind_natural=bind == "natural",
+        with_ragged_token_gap=False, with_ragged_head_gap=False,
+    )
+    cfg.shape_stats = (cfg.batches, h_q, cfg.s_q, 1)
+    if ragged:
+        rng = random.Random(seed)
+        # One padded offset array per side, shared by every port of that side, as TE's cu_seqlens_padded is.
+        rows_q = padded_origin_rows(lens_q, rng) if padded else None
+        rows_kv = padded_origin_rows(lens_kv, rng) if padded else None
+        if padded:
+            cfg.ragged_origin_rows = {"q": rows_q, "o": rows_q, "stats": rows_q, "k": rows_kv, "v": rows_kv}
+        # Buffers sized to the real (padded) token count; the bucket is declared on top of it.
+        cfg.total_q = rows_q[-1] if padded else sum(lens_q)
+        cfg.total_kv = rows_kv[-1] if padded else sum(lens_kv)
+        if bucketed:
+            cfg.declare_total_seq_len = True
+            cfg.declared_token_slack = _te_bucket(max(cfg.total_q, cfg.total_kv)) - max(cfg.total_q, cfg.total_kv)
+        cfg.ragged_stats_layout = "token_major"
+        cfg.stride_stats = get_strides_from_layout(cfg.shape_stats, "bshd")
+    cfg.fill_derived_fields()
+    return cfg
+
+
+def _run_te_case(cfg, request, cudnn_handle, monkeypatch):
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    print(cfg.to_repro_cmd(request.module.__file__), flush=True)
+    exec_sdpa_every_plan(cfg, request, cudnn_handle)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("layout", [name for name in _TE_LAYOUT_IDS if name not in ("thd",)])
+def test_te_layout_strides_are_views_of_fused_buffers(layout):
+    """te_layout strides equal the strides of torch views into TE's physical [.., n, H, D] / [.., H, n, D] buffers,
+    and the natural-shape tensor TE binds is that same view."""
+    from sdpa.random_config import _TE_LAYOUTS, te_layout_strides, te_natural_view
+
+    b, h, s, d = 2, 3, 5, 8
+    shapes = {name: (b, h, s, d) for name in ("q", "k", "v", "o")}
+    strides = te_layout_strides(layout, shapes)
+    for name, (outer, n, *where) in _TE_LAYOUTS[layout].items():
+        inner = (h, n, d) if where == ["h"] else (n, h, d)
+        lead = (b * s,) if outer == "t" else (s, b) if outer == "sb" else (b, s)
+        record = torch.empty(lead + inner)
+        natural = record[..., 0, :] if where == ["h"] else record[..., 0, :, :]  # (.., h, d)
+        if outer == "t":
+            assert strides[name][1:] == (natural.stride(1), natural.stride(0), natural.stride(2)), name
+            continue
+        declared = natural.permute(1, 2, 0, 3) if outer == "sb" else natural.permute(0, 2, 1, 3)
+        assert strides[name] == declared.stride(), name
+        assert te_natural_view(layout, declared).shape == natural.shape and te_natural_view(layout, declared).stride() == natural.stride(), name
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("seed", range(16))
+def test_padded_origin_rows_differ_from_length_prefix(seed):
+    lens = [random.Random(seed).randint(0, 9) for _ in range(1 + seed % 4)]
+    rows = padded_origin_rows(lens, random.Random(seed))
+    prefix = [sum(lens[:i]) for i in range(len(lens) + 1)]
+    assert len(rows) == len(lens) + 1 and rows[0] == 0
+    assert all(start + length <= end for start, end, length in zip(rows, rows[1:], lens))
+    assert rows != prefix and (len(lens) == 1 or rows[1:-1] != prefix[1:-1])
+
+
+_FP16_IDS = {torch.float16: "fp16", torch.bfloat16: "bf16"}
+
+# Serving-engine sliding-window caches (#3194): requests of mixed lengths over 16-token pages, a 128-key window under
+# bottom-right causal. Every page wholly before a request's first visible key, and every dead table slot, holds NaN.
+_WINDOW_LENS = {"prefill": ([256, 100, 256], [3000, 1337, 520]), "decode": ([1, 1, 1], [3000, 1337, 129])}
+
+
+def _paged_window_cfg(*, dtype, d, phase, batch_invariant, tail=False, h_q=32, h_kv=8, seed=3194):
+    lens_q, lens_kv = _WINDOW_LENS[phase]
+    cfg = ExecConfig(
+        data_type=dtype, rng_geom_seed=seed, rng_data_seed=seed + 1,
+        is_alibi=False, is_infer=True, is_paged=True, is_bias=False, is_block_mask=False, is_padding=True,
+        is_ragged=False, is_dropout=False, is_determin=False,
+        batches=len(lens_q), d_qk=d, d_v=d, s_q=max(lens_q), s_kv=max(lens_kv), h_q=h_q, h_k=h_kv, h_v=h_kv,
+        block_size=16, diag_align=cudnn.diagonal_alignment.BOTTOM_RIGHT, left_bound=128, right_bound=0,
+        seq_len_q=list(lens_q), seq_len_kv=list(lens_kv),
+        paged_nan_dead_pages=True, paged_nan_before_window=True, paged_nan_tail_rows=tail, batch_invariant=batch_invariant,
+    )
+    cfg.fill_derived_fields()
+    return cfg
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("d", [128, 512])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_thd_contract_L0(dtype, d, train, request, cudnn_handle, monkeypatch):
+    """TE's THD graph: padded offsets, bucketed capacity, packed K/V [T, 2, H, D], token-major Stats, runtime scale."""
+    cfg = _te_cfg(dtype=dtype, layout="thd_t2hd", d_qk=d, d_v=d, h_q=8, h_kv=4, mask="causal_br", scale="runtime_neg", train=train)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("layout", ["bshd_bs2hd", "sb3hd"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_dense_contract_L0(dtype, layout, train, request, cudnn_handle, monkeypatch):
+    """TE's dense graphs on interleaved K/V and QKV records, with a runtime scale."""
+    cfg = _te_cfg(dtype=dtype, layout=layout, d_qk=128, d_v=128, h_q=4, h_kv=4, mask="causal", scale="runtime", train=train)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("bind", ["natural", "declared"])
+@pytest.mark.parametrize("scale", list(_TE_SCALES))
+@pytest.mark.parametrize("layout", _TE_LAYOUT_IDS)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_layout_x_scale_L1(dtype, layout, scale, bind, train, request, cudnn_handle, monkeypatch):
+    """Every TE layout crossed with every attn_scale form (constant; runtime positive, negative, zero), each port bound
+    as TE binds it (natural shape) and as the declared (B, H, S, D) view."""
+    h_kv = 8 if _te_fused_qkv(layout) else 4
+    cfg = _te_cfg(dtype=dtype, layout=layout, d_qk=128, d_v=128, h_q=8, h_kv=h_kv, mask="causal_br", scale=scale, train=train, bind=bind)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("mask", list(_TE_MASKS))
+@pytest.mark.parametrize("h_q,h_kv", [(8, 4), (4, 4)], ids=["gqa", "mha"])
+@pytest.mark.parametrize("d_qk,d_v", [(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)], ids=lambda d: f"d{d}")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_thd_head_dims_L1(dtype, d_qk, d_v, h_q, h_kv, mask, train, request, cudnn_handle, monkeypatch):
+    """TE's THD graph (padded offsets, bucketed capacity, packed K/V, token-major Stats, runtime scale) across head
+    dims, GQA/MHA and causal top-left / bottom-right."""
+    layout = "thd_t2hd" if d_qk == d_v else "thd"
+    cfg = _te_cfg(dtype=dtype, layout=layout, d_qk=d_qk, d_v=d_v, h_q=h_q, h_kv=h_kv, mask=mask, scale="runtime", train=train)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("scale", ["const", "runtime"])
+@pytest.mark.parametrize("layout", ["bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "bsh3d"])
+@pytest.mark.parametrize("d", [64, 256, 512])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_dense_head_dims_L1(dtype, d, layout, scale, train, request, cudnn_handle, monkeypatch):
+    """TE's dense graphs on interleaved records across head dims, bound as TE binds them (natural shape)."""
+    h_kv = 8 if _te_fused_qkv(layout) else 4
+    cfg = _te_cfg(dtype=dtype, layout=layout, d_qk=d, d_v=d, h_q=8, h_kv=h_kv, mask="causal", scale=scale, train=train)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("padded,bucketed", [(False, False), (True, False), (False, True)], ids=["packed", "padded", "bucketed"])
+@pytest.mark.parametrize("scale", ["const", "runtime"])
+@pytest.mark.parametrize("d", [128, 256, 512])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_thd_offsets_x_capacity_L1(dtype, d, scale, padded, bucketed, train, request, cudnn_handle, monkeypatch):
+    """Padded offsets and bucketed capacity one at a time, so a failure names the contract that broke."""
+    cfg = _te_cfg(dtype=dtype, layout="thd", d_qk=d, d_v=d, h_q=8, h_kv=4, mask="causal", scale=scale, train=train, padded=padded, bucketed=bucketed)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
 
 
 @pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=888), ids=lambda p: f"test{p[0]}")
@@ -5990,3 +6209,27 @@ class TestSM120EmptyQueryCompatibility:
     test_cold_packed_empty = staticmethod(_compat.test_sm120_cold_packed_empty_query)
     test_default_and_capture = staticmethod(_compat.test_sm120_empty_query_default_and_changed_capture)
     test_length_transports = staticmethod(_compat.test_sm120_empty_query_length_transports)
+
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("tail", [False, True], ids=["pages", "pages_tail"])
+@pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "bi"])
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_paged_window_recycled_pages_L0(dtype, phase, batch_invariant, tail, request, cudnn_handle, monkeypatch):
+    """Paged forward under a sliding window, every plan: K/V pages wholly before each request's window and dead table
+    slots hold NaN (and, with tail, the unwritten rows past seq_len_kv in the last live page), and O must not change
+    (masked keys get zero weight, #3194)."""
+    cfg = _paged_window_cfg(dtype=dtype, d=128, phase=phase, batch_invariant=batch_invariant, tail=tail)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "bi"])
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("d", [64, 256])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_paged_window_recycled_pages_head_dims_L1(dtype, d, phase, batch_invariant, request, cudnn_handle, monkeypatch):
+    cfg = _paged_window_cfg(dtype=dtype, d=d, phase=phase, batch_invariant=batch_invariant)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)

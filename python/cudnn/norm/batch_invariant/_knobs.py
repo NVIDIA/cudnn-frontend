@@ -22,7 +22,8 @@ copied into ``stages`` shared-memory buffers with ``cp.async``, and the next
 ``stages - 1`` row groups stream in while the current one is reduced and stored
 (one stage copies only the current row group); such a placement may keep the
 widened row in registers between its two passes (``x_regs``) or read it back
-from shared memory. A ``persistent`` placement launches the CTAs the device holds
+from shared memory. A class with a residual add stages both addends and, when
+it reads the row back, reads the sum written over the staged X. A ``persistent`` placement launches the CTAs the device holds
 at once and walks the row groups; otherwise each CTA takes one row group and the
 hardware scheduler fills the SMs. The compiled kernel is the same either way.
 
@@ -84,13 +85,18 @@ class Knobs:
         return cls.lanes // (self.cluster * self.threads_per_row)
 
     def staged_elements(self, cls: RmsNormClass) -> int:
-        """Elements of one row a CTA stages: the row, or the granules of the CTA's lanes in a cluster."""
+        """Elements of one input row a CTA stages: the row, or the granules of the CTA's lanes in a cluster."""
         if self.cluster == 1:
             return cls.hidden
         return cls.granules_per_lane * (cls.lanes // self.cluster) * cls.vector
 
     def elements_per_thread(self, cls: RmsNormClass) -> int:
         return self.lanes_per_thread(cls) * cls.granules_per_lane * cls.vector
+
+
+def staged_bytes(knobs: Knobs, cls: RmsNormClass) -> int:
+    """Shared memory of the staged row-group buffers of one CTA: every input row of each row group, per stage."""
+    return knobs.stages * knobs.rows_per_cta * cls.input_rows * knobs.staged_elements(cls) * ELEMENT_BYTES[cls.in_dtype]
 
 
 def stageable(cls: RmsNormClass) -> bool:
@@ -119,7 +125,7 @@ def well_formed(knobs: Knobs, cls: RmsNormClass) -> bool:
         return False
     if knobs.cta_threads > MAX_CTA_THREADS or knobs.cta_threads % 32:
         return False
-    if knobs.stages not in STAGES or knobs.stages * r * knobs.staged_elements(cls) * ELEMENT_BYTES[cls.in_dtype] > MAX_STAGED_BYTES:
+    if knobs.stages not in STAGES or staged_bytes(knobs, cls) > MAX_STAGED_BYTES:
         return False
     if knobs.stages and not stageable(cls):
         return False
