@@ -67,17 +67,17 @@ static constexpr int GST = 136;  // padded fp32 SMEM row stride (bank spread)
 #define KDA_BWD_SCALAR_GATE 0
 #endif
 //
-// The scalar build also drops the ANCHORED operands. The per-channel kernels
+// The scalar build also drops the ANCHORED operands. Mild per-channel chunks
 // form every intra-chunk decay 2^(G_i - G_j), j <= i, as a product of a row
 // operand scaled by 2^(G_i - G_anchor) and a column operand scaled by
 // 2^(G_anchor - G_j), the anchor being a 16-row sub-block boundary. The second
-// factor is >= 1 and is bounded only by KDA's gate floor (15 tokens * 5 nats);
-// GDN's gate has no floor, and 2^(G_anchor - G_j) overflows a bf16 as soon as a
-// sub-block decays by more than ~88 nats. A scalar gate commutes with the
-// channel contraction, so here the products run on the RAW q/k tiles and the
-// decay is applied where it is a plain 2^(G_i - G_j) <= 1: on the 64x64 results
-// in k_prep (Aqk, M) and on the 64x64 operands dAqk / dAkk in k_bwd.
-// GLG(i) is row i's cumulative gate in log2 units, read from the plane.
+// factor is >= 1 and overflows BF16 under sufficiently steep decay. Those chunks
+// instead retain per-token factors and contract direct, non-expanding intervals.
+// A scalar gate commutes with the channel contraction, so here the products run
+// on the RAW q/k tiles and the decay is applied where it is a plain
+// 2^(G_i - G_j) <= 1: on the 64x64 results in k_prep (Aqk, M) and on the 64x64
+// operands dAqk / dAkk in k_bwd. GLG(i) is row i's cumulative gate in log2 units,
+// read from the plane.
 #define GLG(i) (sG[(i) * GST])
 
 // Those decays are differences of in-chunk prefix sums, and a prefix sum cannot
@@ -447,6 +447,18 @@ ex2(float x) {
     return exp2f(x);
 }
 
+static constexpr float STEEP_LOG2_PREFIX = -120.0f;
+
+// On a steep chunk sG contains exp2(g), not log2 prefixes. Multiplying the
+// intervening factors keeps every interval bounded without an inverse prefix or
+// a difference that can erase mild gates following a large decay.
+DEV float
+direct_interval_decay(const float* sG, int channel, int begin, int end) {
+    float decay = 1.f;
+    for (int t = begin; t < end; ++t) decay *= sG[t * GST + channel];
+    return decay;
+}
+
 // A single packed sequence has an arithmetic chunk mapping, so its steady
 // state does not need the serial metadata kernel or metadata loads.
 DEV int
@@ -715,6 +727,32 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
     }
     cpasync_wait<0>();
     __syncthreads();
+
+    bool steep = false;
+#if !KDA_BWD_SCALAR_GATE
+    const int qd = tid >> 7, dd = tid & 127;
+    if (qd == 0) {
+        for (int b = 0; b < L && !steep; b += BCB) {
+            float max_key = 0.f, span = 0.f;
+            const int end = min(b + BCB, L);
+            for (int i = b; i < end; ++i) {
+                max_key = fmaxf(max_key, fabsf(unbf(sK[swz(i, dd, 128)])));
+                span += gg[base + (size_t)i * gs + dd];
+            }
+            const float threshold = fmaxf(STEEP_LOG2_PREFIX, log2f(fmaxf(max_key, 1.f)) - 127.f);
+            steep                 = span * RCP_LN2 < threshold;
+        }
+    }
+    steep = __syncthreads_or(steep ? 1 : 0) != 0;
+    if (steep) {
+        if (qd == 0) {
+            for (int i = 0; i < BT; ++i) {
+                sG[i * GST + dd] = (i < L) ? ex2(gg[base + (size_t)i * gs + dd] * RCP_LN2) : 1.f;
+            }
+        }
+        __syncthreads();
+    }
+#endif
     // sAf is dead from here until the triangular solve, and the barrier that
     // publishes sM / sAqk also publishes this: zeroing it now costs nothing and
     // removes a serialised 4096-word clear (2.8% of the kernel's stalls) plus a
@@ -730,22 +768,24 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
     // needs, so they are read once here and carried into it.
 #if !KDA_BWD_SCALAR_GATE
     F4 anc[NSB], cf[NSB - 1];
+    if (!steep) {
 #pragma unroll
-    for (int s = 0; s < NSB; ++s) anc[s] = ld4f(sG + (s * 16) * GST + e4c);
+        for (int s = 0; s < NSB; ++s) anc[s] = ld4f(sG + (s * 16) * GST + e4c);
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {  // e4r < 16, so the anchor is 16m
-        const int o = e4o + m * (16 * 128);
-        const F4 g  = ld4f(sG + e4G + m * (16 * GST));
-        const F4 a  = anc[m];
-        F4 qv = ld4bf(sQ + o), kv = ld4bf(sK + o);
+        for (int m = 0; m < 4; ++m) {  // e4r < 16, so the anchor is 16m
+            const int o = e4o + m * (16 * 128);
+            const F4 g  = ld4f(sG + e4G + m * (16 * GST));
+            const F4 a  = anc[m];
+            F4 qv = ld4bf(sQ + o), kv = ld4bf(sK + o);
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            const float f = ex2(g.v[t] - a.v[t]);
-            qv.v[t] *= f;
-            kv.v[t] *= f;
+            for (int t = 0; t < 4; ++t) {
+                const float f = ex2(g.v[t] - a.v[t]);
+                qv.v[t] *= f;
+                kv.v[t] *= f;
+            }
+            st4bf(sB1 + o, qv);
+            st4bf(sB2 + o, kv);
         }
-        st4bf(sB1 + o, qv);
-        st4bf(sB2 + o, kv);
     }
 #endif
 
@@ -765,23 +805,25 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
     // exp2 and 60 shared wavefronts per thread become 28 and 24.  Every exponent
     // stays <= 0, so the chain can only underflow.
 #if !KDA_BWD_SCALAR_GATE
+    if (!steep) {
 #pragma unroll
-    for (int s = 1; s < NSB; ++s)
+        for (int s = 1; s < NSB; ++s)
 #pragma unroll
-        for (int t = 0; t < 4; ++t) cf[s - 1].v[t] = ex2(anc[s].v[t] - anc[s - 1].v[t]);
+            for (int t = 0; t < 4; ++t) cf[s - 1].v[t] = ex2(anc[s].v[t] - anc[s - 1].v[t]);
 #pragma unroll
-    for (int m = 0; m < NSB; ++m) {
-        const int o = e4o + m * (16 * 128);
-        const F4 g  = ld4f(sG + e4G + m * (16 * GST));
-        F4 kv       = ld4bf(sK + o);
+        for (int m = 0; m < NSB; ++m) {
+            const int o = e4o + m * (16 * 128);
+            const F4 g  = ld4f(sG + e4G + m * (16 * GST));
+            F4 kv       = ld4bf(sK + o);
 #pragma unroll
-        for (int t = 0; t < 4; ++t) kv.v[t] *= ex2(anc[m].v[t] - g.v[t]);
-        st4bf(sKC + m * (64 * 128) + o, kv);
+            for (int t = 0; t < 4; ++t) kv.v[t] *= ex2(anc[m].v[t] - g.v[t]);
+            st4bf(sKC + m * (64 * 128) + o, kv);
 #pragma unroll
-        for (int s = m + 1; s < NSB; ++s) {
+            for (int s = m + 1; s < NSB; ++s) {
 #pragma unroll
-            for (int t = 0; t < 4; ++t) kv.v[t] *= cf[s - 1].v[t];
-            st4bf(sKC + s * (64 * 128) + o, kv);
+                for (int t = 0; t < 4; ++t) kv.v[t] *= cf[s - 1].v[t];
+                st4bf(sKC + s * (64 * 128) + o, kv);
+            }
         }
     }
 #endif
@@ -793,6 +835,24 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
     // same row block loads A once for the range instead, so the 20 tiles of the
     // triangle cost 576 wavefronts per group instead of 960, and the busiest
     // warp drops from 120 to 80.  Every warp still gets 2 or 3 tiles.
+#if !KDA_BWD_SCALAR_GATE
+    if (steep) {
+        for (int p = tid; p < 64 * 64; p += PNT) {
+            const int i = p >> 6, j = p & 63;
+            float aq = 0.f, mk = 0.f;
+            if (i < L && j <= i) {
+                for (int d = 0; d < DH; ++d) {
+                    const float decay = direct_interval_decay(sG, d, j + 1, i + 1);
+                    const float kj    = unbf(sK[swz(j, d, 128)]);
+                    aq += unbf(sQ[swz(i, d, 128)]) * kj * decay;
+                    if (j < i) mk += unbf(sK[swz(i, d, 128)]) * kj * decay;
+                }
+                sAqk[swz(i, j, 64)] = __float2bfloat16_rn(aq * scale);
+            }
+            sM[i * MST + j] = (i < L && j < i) ? mk * sBeta[i] : 0.f;
+        }
+    } else
+#endif
     {
         constexpr int SWB[8] = {0, 1, 1, 2, 2, 3, 3, 3};  // row block
         constexpr int SWN[8] = {0, 0, 2, 0, 3, 0, 3, 6};  // first column tile
@@ -964,7 +1024,14 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
         bf16* dst                          = Amat + ((size_t)cs * H + h) * 64 * 64;
         reinterpret_cast<uint4*>(dst)[tid] = reinterpret_cast<const uint4*>(sAb)[tid];  // 64*64/8 == PNT
     }
-    if (tid < 128) gn2[((size_t)cs * H + h) * DH + tid] = ex2(sG[(L - 1) * GST + tid]);
+    if (tid < 128) {
+        float total;
+        if (steep)
+            total = direct_interval_decay(sG, tid, 0, L);
+        else
+            total = ex2(sG[(L - 1) * GST + tid]);
+        gn2[((size_t)cs * H + h) * DH + tid] = total;
+    }
     const F4 gnl = ld4f(sG + (L - 1) * GST + e4c);
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
@@ -976,10 +1043,17 @@ __launch_bounds__(PNT, 1) void k_prep(const bf16* __restrict__ q,
         const float b = sBeta[i];
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            const float eg = ex2(g.v[t]);
+            float eg, restore;
+            if (steep) {
+                eg      = direct_interval_decay(sG, e4c + t, 0, i + 1);
+                restore = direct_interval_decay(sG, e4c + t, i + 1, L);
+            } else {
+                eg      = ex2(g.v[t]);
+                restore = ex2(gnl.v[t] - g.v[t]);
+            }
             // qg carries the query scale: its only consumer is  P += scale * qg^T dO
             qv.v[t] *= eg * scale;
-            kv.v[t] *= ex2(gnl.v[t] - g.v[t]);
+            kv.v[t] *= restore;
             wv.v[t] *= b * eg;
         }
         if (i < L) st4bf(kg + base + e4g + (size_t)(m * 16) * gs, kv);
@@ -1662,6 +1736,34 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
     cpasync_wait<1>();
     __syncthreads();
 
+    bool steep = false;
+#if !KDA_BWD_SCALAR_GATE
+    if (qd == 0) {
+        // A one-row tail needs no inverse interval, but its K_g term otherwise
+        // cancels against the last-row seed. Use the direct state path too.
+        steep = L == 1;
+        for (int b = 0; b < L && !steep; b += BCB) {
+            float max_key = 0.f, span = 0.f;
+            const int end = min(b + BCB, L);
+            for (int i = b; i < end; ++i) {
+                max_key = fmaxf(max_key, fabsf(unbf(sK[swz(i, dd, 128)])));
+                span += gg[base + (size_t)i * gs + dd];
+            }
+            const float threshold = fmaxf(STEEP_LOG2_PREFIX, log2f(fmaxf(max_key, 1.f)) - 127.f);
+            steep                 = span * RCP_LN2 < threshold;
+        }
+    }
+    steep = __syncthreads_or(steep ? 1 : 0) != 0;
+    if (steep) {
+        if (qd == 0) {
+            for (int i = 0; i < BT; ++i) {
+                sG[i * GST + dd] = (i < L) ? ex2(gg[base + (size_t)i * gs + dd] * RCP_LN2) : 1.f;
+            }
+        }
+        __syncthreads();
+    }
+#endif
+
     // Retain dC's packed residual until region Y's state operands are released.
     // hi + lo approximates the FP32 coefficient without widening MMA operands.
     uint32_t clo[TA::TPW][2];
@@ -1760,10 +1862,22 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
         for (int rp = 0; rp < 2; ++rp) {
             const int i = i0 + rp * 8, r = rp * 2;
             const float2 gi = *reinterpret_cast<const float2*>(sG + i * GST + d0);
-            dqa[j][r]       = scale * dqa[j][r] * ex2(gi.x);
-            dqa[j][r + 1]   = scale * dqa[j][r + 1] * ex2(gi.y);
-            dka[j][r]       = dka[j][r] * ex2(gn.x - gi.x);
-            dka[j][r + 1]   = dka[j][r + 1] * ex2(gn.y - gi.y);
+            float prefix0, prefix1, suffix0, suffix1;
+            if (steep) {
+                prefix0 = direct_interval_decay(sG, d0, 0, i + 1);
+                prefix1 = direct_interval_decay(sG, d0 + 1, 0, i + 1);
+                suffix0 = direct_interval_decay(sG, d0, i + 1, L);
+                suffix1 = direct_interval_decay(sG, d0 + 1, i + 1, L);
+            } else {
+                prefix0 = ex2(gi.x);
+                prefix1 = ex2(gi.y);
+                suffix0 = ex2(gn.x - gi.x);
+                suffix1 = ex2(gn.y - gi.y);
+            }
+            dqa[j][r]                                               = scale * dqa[j][r] * prefix0;
+            dqa[j][r + 1]                                           = scale * dqa[j][r + 1] * prefix1;
+            dka[j][r]                                               = dka[j][r] * suffix0;
+            dka[j][r + 1]                                           = dka[j][r + 1] * suffix1;
             *reinterpret_cast<uint32_t*>(sDW + o0 + rp * (8 * 128)) = bf2(-dwa[j][r], -dwa[j][r + 1]);
         }
     }
@@ -1807,7 +1921,12 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
         }
         __syncthreads();
         if (tid < 128) {
-            float x = sDgk[tid] * ex2(sG[(L - 1) * GST + tid]);
+            float total;
+            if (steep)
+                total = direct_interval_decay(sG, tid, 0, L);
+            else
+                total = ex2(sG[(L - 1) * GST + tid]);
+            float x = sDgk[tid] * total;
 #pragma unroll
             for (int p = 0; p < 4; ++p) x += sQ4[p * 128 + tid];
             sDgk[tid] = x;
@@ -1823,11 +1942,14 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
         for (int rp = 0; rp < 2; ++rp) {
             const int r0 = rp * 2, i = i0 + rp * 8;
             const float2 qv = un2(*reinterpret_cast<const uint32_t*>(sQ + o0 + rp * (8 * 128)));
-            float v0        = qv.x * dqa[j][r0] - tk[j][r0];
-            float v1        = qv.y * dqa[j][r0 + 1] - tk[j][r0 + 1];
-            if (i == L - 1) {
-                v0 += sDgk[d0];
-                v1 += sDgk[d0 + 1];
+            float v0 = 0.f, v1 = 0.f;
+            if (!steep) {
+                v0 = qv.x * dqa[j][r0] - tk[j][r0];
+                v1 = qv.y * dqa[j][r0 + 1] - tk[j][r0 + 1];
+                if (i == L - 1) {
+                    v0 += sDgk[d0];
+                    v1 += sDgk[d0 + 1];
+                }
             }
             *reinterpret_cast<float2*>(sDG2 + t0 + rp * (8 * GS2)) = make_float2(v0, v1);
         }
@@ -2023,7 +2145,14 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
                 const float2 gl = *reinterpret_cast<const float2*>(sG + q0 + rp * (8 * GST));
                 const float2 kv = un2(*reinterpret_cast<const uint32_t*>(sK + o0 + rp * (8 * 128)));
                 const float b   = sBeta[i];
-                const float ge0 = ex2(gl.x), ge1 = ex2(gl.y);
+                float ge0, ge1;
+                if (steep) {
+                    ge0 = direct_interval_decay(sG, d0, 0, i + 1);
+                    ge1 = direct_interval_decay(sG, d0 + 1, 0, i + 1);
+                } else {
+                    ge0 = ex2(gl.x);
+                    ge1 = ex2(gl.y);
+                }
                 const float p0 = acc[j][r0] * ge0, p1 = acc[j][r0 + 1] * ge1;
                 gcur.x += kv.x * b * p0;
                 gcur.y += kv.y * b * p1;
@@ -2043,8 +2172,8 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
 
     // ---- B6: intra-chunk row and column sweeps.
     //
-    // Both sweeps sum over tokens, not channels, so a per-channel rescaling of a
-    // whole 16-token block factors *out* of the sum.  That lets every block use
+    // On mild chunks both sweeps sum over tokens, not channels, so a per-channel
+    // rescaling of a whole 16-token block factors *out* of the sum. That lets every block use
     // one operand anchored at its own sub-block boundary -- built once for the
     // whole chunk instead of once per (row-block, column-block) pair -- with the
     // anchor difference applied to the fp32 accumulator between k-steps:
@@ -2093,30 +2222,70 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
             st4bf(sScr2 + o, kb);
         }
 #else
-        const F4 aS = ld4f(sG + (bm * 16) * GST + bc);
-        const F4 aE = ld4f(sG + (bm * 16 + 15) * GST + bc);
+        if (!steep) {
+            const F4 aS = ld4f(sG + (bm * 16) * GST + bc);
+            const F4 aE = ld4f(sG + (bm * 16 + 15) * GST + bc);
 #pragma unroll
-        for (int u4 = 0; u4 < 4; ++u4) {
-            const int i = rq + u4, o = swz(i, bc, 128);
-            const F4 g  = ld4f(sG + i * GST + bc);
-            const F4 kv = ld4bf(sK + o);
-            F4 qv = ld4bf(sQ + o), kc = kv, kb = kv;
-            const float b = sBeta[i];
+            for (int u4 = 0; u4 < 4; ++u4) {
+                const int i = rq + u4, o = swz(i, bc, 128);
+                const F4 g  = ld4f(sG + i * GST + bc);
+                const F4 kv = ld4bf(sK + o);
+                F4 qv = ld4bf(sQ + o), kc = kv, kb = kv;
+                const float b = sBeta[i];
 #pragma unroll
-            for (int t = 0; t < 4; ++t) {
-                kc.v[t] *= ex2(aS.v[t] - g.v[t]);
-                const float f = ex2(g.v[t] - aE.v[t]);
-                qv.v[t] *= f;
-                kb.v[t] *= b * f;
+                for (int t = 0; t < 4; ++t) {
+                    kc.v[t] *= ex2(aS.v[t] - g.v[t]);
+                    const float f = ex2(g.v[t] - aE.v[t]);
+                    qv.v[t] *= f;
+                    kb.v[t] *= b * f;
+                }
+                st4bf(sScr + o, kc);
+                st4bf(sQcb + o, qv);
+                st4bf(sScr2 + o, kb);
             }
-            st4bf(sScr + o, kc);
-            st4bf(sQcb + o, qv);
-            st4bf(sScr2 + o, kb);
         }
 #endif
     }
     __syncthreads();
-    {  // row sweep: t ascending, anchor moves 16t -> 16(t+1)
+#if !KDA_BWD_SCALAR_GATE
+    if (steep) {
+        for (int j = 0; j < TB::TPW; ++j) {
+            const int i0 = bmi * 16 + (lane >> 2);
+#pragma unroll
+            for (int rp = 0; rp < 2; ++rp) {
+                const int i = i0 + rp * 8;
+                if (i >= L) continue;
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const int d = bd0[j] + c;
+                    float row_c = 0.f, row_m = 0.f, col = 0.f;
+                    for (int s = 0; s < i; ++s) {
+                        const int co      = swz(i, s, 64);
+                        const float dc    = unbf(sdAqk[co]) + unbf(sClo[co]);
+                        const float dm    = unbf(sdAkk[co]) + unbf(sMlo[co]);
+                        const float ks    = unbf(sK[swz(s, d, 128)]);
+                        const float decay = direct_interval_decay(sG, d, s + 1, i + 1);
+                        row_c += dc * ks * decay;
+                        row_m += dm * ks * decay;
+                    }
+                    for (int s = i + 1; s < L; ++s) {
+                        const int co      = swz(s, i, 64);
+                        const float dc    = unbf(sdAqk[co]) + unbf(sClo[co]);
+                        const float dm    = unbf(sdAkk[co]) + unbf(sMlo[co]);
+                        const float qs    = unbf(sQ[swz(s, d, 128)]);
+                        const float ks    = unbf(sK[swz(s, d, 128)]);
+                        const float decay = direct_interval_decay(sG, d, i + 1, s + 1);
+                        col += (dc * qs + dm * sBeta[s] * ks) * decay;
+                    }
+                    a1[j][rp * 2 + c] = row_c;
+                    a2[j][rp * 2 + c] = row_m;
+                    bb[j][rp * 2 + c] = col;
+                }
+            }
+        }
+    }
+#endif
+    if (!steep) {  // row sweep: t ascending, anchor moves 16t -> 16(t+1)
         const LdA A1      = a0_addr<64>(sdAqk, lane);
         const uint32_t dA = sad(sdAkk) - sad(sdAqk);
         // Accumulate each coefficient's rounding residual before its high part.
@@ -2160,7 +2329,7 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
             }
         }
     }
-    {  // column sweep: u descending, anchor moves 16(u+1)+15 -> 16u+15.
+    if (!steep) {  // column sweep: u descending, anchor moves 16(u+1)+15 -> 16u+15.
         // Both products land in one accumulator; only their sum is ever used.
         const LdA A1      = a1_addr<64>(sdAqk, lane);
         const uint32_t dA = sad(sdAkk) - sad(sdAqk);
@@ -2235,8 +2404,13 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
                 (void)gZ;
                 (void)gi;
 #else
-                const float rf0 = ex2(gi.x - gA.x), rf1 = ex2(gi.y - gA.y);
-                const float cf0 = ex2(gZ.x - gi.x), cf1 = ex2(gZ.y - gi.y);
+                float rf0 = 1.f, rf1 = 1.f, cf0 = 1.f, cf1 = 1.f;
+                if (!steep) {
+                    rf0 = ex2(gi.x - gA.x);
+                    rf1 = ex2(gi.y - gA.y);
+                    cf0 = ex2(gZ.x - gi.x);
+                    cf1 = ex2(gZ.y - gi.y);
+                }
 #endif
                 const float dqx0 = a1[j][r0] * rf0, dqx1 = a1[j][r0 + 1] * rf1;
                 const float dl0 = a2[j][r0] * rf0, dl1 = a2[j][r0 + 1] * rf1;
@@ -2247,8 +2421,10 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
                     r0s += c;
                 const float dk20 = dl0 * b, dk21 = dl1 * b;
                 const float dkt0 = bb[j][r0] * cf0, dkt1 = bb[j][r0 + 1] * cf1;
-                gcur.x += qv.x * dqx0 + dk20 * kv.x - kv.x * dkt0;
-                gcur.y += qv.y * dqx1 + dk21 * kv.y - kv.y * dkt1;
+                if (!steep) {
+                    gcur.x += qv.x * dqx0 + dk20 * kv.x - kv.x * dkt0;
+                    gcur.y += qv.y * dqx1 + dk21 * kv.y - kv.y * dkt1;
+                }
                 dka[j][r0] += dk20 + dkt0 + dg * qv.x;
                 dka[j][r0 + 1] += dk21 + dkt1 + dg * qv.y;
                 dqa[j][r0] += dqx0 + dg * kv.x;
@@ -2345,6 +2521,84 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
         }
 #endif
     }
+#if !KDA_BWD_SCALAR_GATE
+    if (steep) {
+        const bf16* sh  = hstg + ((size_t)cs * H + h) * DH * DH;
+        const bf16* sdh = dhstg + ((size_t)cs * H + h) * DH * DH;
+        // Q_g^T dO: a gate contributes to every row at or after it.
+        for (int i = qd * 16; i < qd * 16 + 16; ++i) {
+            float projection = 0.f;
+            if (i < L) {
+                for (int x = 0; x < DH; ++x) projection += unbf(dOg[base + (size_t)i * gs + x]) * unbf(sh[dd * DH + x]);
+                projection *= scale * direct_interval_decay(sG, dd, 0, i + 1);
+                sDG2[i * GS2 + dd] = unbf(sQ[swz(i, dd, 128)]) * projection;
+            }
+        }
+        __syncthreads();
+        if (tid < DH) {
+            for (int t = 0; t < L; ++t) {
+                float value = dgo[base + (size_t)t * gs + tid];
+                for (int i = t; i < L; ++i) value += sDG2[i * GS2 + tid];
+                dgo[base + (size_t)t * gs + tid] = value;
+            }
+        }
+        __syncthreads();
+        // K_g dS_out: a gate contributes to rows strictly before it. The
+        // whole-chunk transition contributes the same H_in * dH_out term at
+        // every gate. Both are real state paths, independent of B6 pairs.
+        for (int i = qd * 16; i < qd * 16 + 16; ++i) {
+            float projection = 0.f;
+            if (i < L) {
+                for (int x = 0; x < DH; ++x)
+                    projection += unbf(vnewg[base + (size_t)i * gs + x]) * unbf(sdh[dd * DH + x]);
+                projection *= direct_interval_decay(sG, dd, i + 1, L);
+                sDG2[i * GS2 + dd] = unbf(sK[swz(i, dd, 128)]) * projection;
+            }
+        }
+        __syncthreads();
+        if (tid < DH) {
+            float carried = 0.f;
+            for (int x = 0; x < DH; ++x) carried += unbf(sh[tid * DH + x]) * unbf(sdh[tid * DH + x]);
+            carried *= direct_interval_decay(sG, tid, 0, L);
+            for (int t = 0; t < L; ++t) {
+                float value = dgo[base + (size_t)t * gs + tid] + carried;
+                for (int i = 0; i < t; ++i) value += sDG2[i * GS2 + tid];
+                dgo[base + (size_t)t * gs + tid] = value;
+            }
+        }
+    }
+    if (steep) {
+        __syncthreads();
+        for (int idx = tid; idx < BT * DH; idx += BNT) {
+            const int t       = idx / DH;
+            const int d       = idx - t * DH;
+            sDG2[t * GS2 + d] = 0.f;
+        }
+        __syncthreads();
+    }
+    if (steep && tid < DH) {
+        // A pair (i,j) contributes to gates [j+1,i]. For a fixed j, advancing i
+        // extends the same suffix product in its original multiplication order.
+        // Accumulate each pair directly so hard-reset gates cannot retain a
+        // difference-endpoint rounding residual.
+        const int d = tid;
+        for (int j = 0; j < L - 1; ++j) {
+            const float kj = unbf(sK[swz(j, d, 128)]);
+            float decay    = 1.f;
+            for (int i = j + 1; i < L; ++i) {
+                decay *= sG[i * GST + d];
+                const int co     = swz(i, j, 64);
+                const float dc   = unbf(sdAqk[co]) + unbf(sClo[co]);
+                const float dm   = unbf(sdAkk[co]) + unbf(sMlo[co]);
+                const float qi   = unbf(sQ[swz(i, d, 128)]);
+                const float ki   = unbf(sK[swz(i, d, 128)]);
+                const float pair = (dc * qi + dm * sBeta[i] * ki) * kj * decay;
+                for (int t = j + 1; t <= i; ++t) sDG2[t * GS2 + d] += pair;
+            }
+        }
+        for (int t = 0; t < L; ++t) dgo[base + (size_t)t * gs + d] += sDG2[t * GS2 + d];
+    }
+#endif
     // sRed was published before the two barriers of the reverse cumsum above.
     if (tid < 64 && tid < L) dbeta[(size_t)(t0 + tid) * H + h] = sRed[tid];
 }

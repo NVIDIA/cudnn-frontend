@@ -4,6 +4,27 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM90 KDA steep-decay forward and backward (2026-12-07)
+
+`kda_hopper_cuda` forward and per-channel backward handle unfloored finite log gates whose factored inverse-decay operands overflow. Dangerous chunks use bounded direct per-token decay products rather than inverse prefixes or subtracting large FP32 prefixes. The one-token backward tail uses the direct state/W path because its old seed cancellation was not covered by the steep classification; this exception applies under both mild and steep gates. No `-inf` backward support is claimed.
+
+The original two T=64 public-autograd cases use a GPU float64 recurrence. The extended precision cases use an independent CPU FP64 recurrence and check dQ/dK/dV/dG/dBeta/dInitialState globally, per head, per sequence/head and at critical token/channel positions. Coverage includes -16/-91 gates, lengths 1/15/16/17/63/64/65/127/128/129, ragged [33,47] and [65,17,70], nonzero FP32 initial state, simultaneous dOutput/dFinalState, channel mixtures, -91 and finite -1e8 single-channel spikes, mild T=1/T=65 controls and a mild control. Four replay launches, reversed/duplicated batches and packed-vs-alone execution compare raw bytes for every forward output and gradient.
+
+- Final targeted set: **21 passed, 49 deselected** in 16.39s.
+- Backward RED against the forward-only parent with identical tests: **17 failed, 4 passed, 49 deselected**; the failures contain non-finite gradients. The four passes are T=1, mild T=1/T=65 and the mild control.
+- Fixed Hopper and precision suites: **89 passed** in 40.57s on H100 PCIe (114 SMs), with no backward refusal or numerical skip.
+- All KDA/Hopper-CUDA cases in `test_la.py`: **112 passed, 179 skipped, 7551 deselected** in 17.09s. The node-level parent/candidate comparison covers all 291 selected nodes: both have exactly 112 PASSED and 179 SKIPPED, with no added/removed nodes and zero status changes.
+- Safe-gate parent/candidate comparison: the same seven KDA/Hopper-CUDA nodes are SKIPPED on both revisions because safe-gate backward is already unsupported by the Hopper CUDA and cuTile providers. This is preserved coverage, not a passing safe-gate backward claim.
+- Representative memcheck on T=65, single-spike and replay/batch: **3 passed, 0 errors**.
+- Independent racecheck on T=65 and single-spike: **1 passed each**, with **0 hazards, 0 errors and 0 warnings**. Standalone replay/batch racecheck on the final formatted diff: **1 passed** in 1216.80s, with **0 hazards, 0 errors and 0 warnings**.
+- Diagnostic mild performance on the same H100, H=2, 10 warmups and 50 samples: candidate/parent mean latency is 0.5654/0.5558 ms at T=64 (1.017x), 0.5925/0.5328 ms at T=65 (1.112x), and 0.8682/0.8288 ms at T=1024 (1.048x). Candidate -16 steep latency with 10 samples is 37.58 ms at T=64 and 20.49 ms at T=65; the NaN-producing parent is not a valid steep baseline.
+- Forward-only historical result: **68 passed** in 34.61s on the same H100 runtime. The earlier forward-only baseline had five steep NaN failures.
+- Runtime: PyTorch 2.13.0+cu130, cuDNN 9.20, CuTe DSL 4.8.0.
+- Validation patch SHA256 (kernel and tests): `ab0b3f6693efc957c83a049ca6f4c06b641a2d0d89396bd900668a24504e776d`. Full raw logs and commands are in the local evidence bundle.
+- Golden: `05d2e03af58cbef8/kda-sm90-steep-fwd-bf16.json`; the two existing precision goldens were also recorded for this runtime.
+- `git diff --check` passes. Changed-file pre-commit passes clang-format, Black, Black Jupyter and SPDX header checks; Python source invariants are skipped because no Python source file changed.
+- Command: `python -m pytest -q linear_attention/hopper/test_kda_sm90_cuda.py linear_attention/hopper/test_kda_sm90_precision.py linear_attention/hopper/test_kda_sm90_local_precision.py` from `test/python`, with `CUBLAS_WORKSPACE_CONFIG=:4096:8` and `CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"`.
+
 ### SM100 packed THD FP8 pair backward (2026-12-02 PT)
 
 Packed (THD) `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair`. Outputs: dQ, dK and dV over the live packed rows and

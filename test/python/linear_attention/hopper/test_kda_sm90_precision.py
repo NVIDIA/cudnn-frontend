@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM90 CUDA KDA: FP32 additive state-gradient precision and byte stability.
+"""SM90 CUDA KDA: state-gradient precision, steep decay and byte stability.
 
 Q/K/V and their gradients are BF16; gates, beta and states are FP32. Pin the
-CUDA provider: a fallback would not exercise the P workspace under test.
+CUDA provider so a fallback cannot pass these precision and steep-decay checks.
 """
 
 import pytest
@@ -14,9 +14,72 @@ from cudnn.linear_attention import kimi_delta_attention
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
 from linear_attention.determinism import check_reference, pack, sequences, split
 from linear_attention.hopper.test_kda_sm90_cuda import ENGINE, requires_hopper
+from linear_attention.reference_kda import kda_reference, rms_ratio
 
 pytestmark = [pytest.mark.L0, requires_hopper]
 LEAVES = ("q", "k", "v", "g", "beta", "initial_state")
+STEEP_BWD_TOL = 0.08
+
+
+def _steep_samples(lengths, heads, seed=20261220):
+    """CPU-seeded, normalized KDA inputs with fixed non-zero state and upstream gradients."""
+    samples = sequences("kda", lengths, heads=heads, key_dim=128, value_dim=128, seed=seed)
+    for sample in samples:
+        sample["q"] = torch.nn.functional.normalize(sample["q"].float(), dim=-1).bfloat16()
+        sample["k"] = torch.nn.functional.normalize(sample["k"].float(), dim=-1).bfloat16()
+        sample["g"].fill_(-16.0)
+        sample["beta"].fill_(0.5)
+    return samples
+
+
+def _check_steep_value(got, want, label):
+    got = got.detach().cpu()
+    assert torch.isfinite(got).all(), f"{label}: non-finite gradient"
+    error = rms_ratio(got, want)
+    assert error < STEEP_BWD_TOL, f"{label}: rms_ratio {error:.6g} >= {STEEP_BWD_TOL}"
+
+
+def _check_steep_gradients(inputs, result):
+    """Check every gradient globally, per head, and at each sequence/head intersection."""
+    leaves = [inputs[name].detach().cpu().double().unsqueeze(0).requires_grad_(True) for name in LEAVES[:-1]]
+    state = inputs["initial_state"].detach().cpu().double().requires_grad_(True)
+    ref_out, ref_final = kda_reference(
+        leaves[0],
+        leaves[1],
+        leaves[2],
+        leaves[3],
+        leaves[4],
+        initial_state=state,
+        cu_seqlens=inputs["cu"].cpu(),
+    )
+    ref_grads = torch.autograd.grad(
+        (ref_out, ref_final),
+        (*leaves, state),
+        (inputs["do"].cpu().double().unsqueeze(0), inputs["dfs"].cpu().double()),
+    )
+    expected = {name: grad[0] for name, grad in zip(LEAVES[:-1], ref_grads[:-1])}
+    expected["initial_state"] = ref_grads[-1]
+
+    lengths = inputs["cu"].tolist()
+    heads = inputs["q"].shape[1]
+    for name in LEAVES:
+        got, want = result[f"d{name}"], expected[name]
+        _check_steep_value(got, want, f"d{name} whole")
+        for head in range(heads):
+            _check_steep_value(got[:, head], want[:, head], f"d{name} head={head}")
+        for sequence in range(len(lengths) - 1):
+            first, last = lengths[sequence], lengths[sequence + 1]
+            critical = {first, last - 1}
+            for boundary in (16, 64, 128):
+                critical.update(token for token in (boundary - 1, boundary) if first <= token < last)
+            for head in range(heads):
+                if name == "initial_state":
+                    _check_steep_value(got[sequence, head], want[sequence, head], f"d{name} sequence={sequence} head={head}")
+                    continue
+                _check_steep_value(got[first:last, head], want[first:last, head], f"d{name} sequence={sequence} head={head}")
+                for token in sorted(critical):
+                    _check_steep_value(got[token, head], want[token, head], f"d{name} token={token} head={head}")
+    return expected
 
 
 def run(inputs, *, scale=None, snapshot_result=True):
@@ -74,6 +137,70 @@ def test_reference_and_replay(heads, lengths):
     result = assert_replays(lambda: run(inputs))
     check_reference("kda", inputs, result, True)
     assert_bitwise(inputs, before, "inputs unchanged")
+
+
+@pytest.mark.parametrize("length", [1, 15, 16, 17, 63, 64, 65, 127, 128, 129], ids=lambda length: f"t{length}")
+def test_steep_backward_tile_boundaries(length):
+    """Steep backward covers sub-block, chunk, tail and multi-chunk boundaries."""
+    inputs = pack(_steep_samples((length,), heads=1))
+    _check_steep_gradients(inputs, run(inputs))
+
+
+@pytest.mark.parametrize("lengths", [(33, 47), (65, 17, 70)], ids=["33_47", "65_17_70"])
+def test_steep_backward_varlen(lengths):
+    """Packed steep sequences retain all six gradients at each sequence/head."""
+    inputs = pack(_steep_samples(lengths, heads=2))
+    _check_steep_gradients(inputs, run(inputs))
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["channel_mix", "spike", "extreme_spike", "mild"],
+    ids=["channel-mix", "single-spike", "finite-extreme-spike", "mild-control"],
+)
+def test_steep_backward_mixed_gates(mode):
+    """Mix mild and dangerous channels, including finite spikes followed by mild decay."""
+    inputs = pack(_steep_samples((64,), heads=2))
+    inputs["g"].fill_(-0.125)
+    if mode == "channel_mix":
+        inputs["g"][..., ::16] = -16.0
+    elif mode in ("spike", "extreme_spike"):
+        inputs["g"][5, :, 0] = -91.0 if mode == "spike" else -1e8
+    result = run(inputs)
+    expected = _check_steep_gradients(inputs, result)
+    if mode in ("spike", "extreme_spike"):
+        for token in (4, 5, 6, 7, 15, 16):
+            for head in range(inputs["q"].shape[1]):
+                _check_steep_value(
+                    result["dg"][token, head, 0],
+                    expected["g"][token, head, 0],
+                    f"dg spike={mode} token={token} head={head} channel=0",
+                )
+
+
+@pytest.mark.parametrize("length", [1, 65], ids=["mild_t1", "mild_t65"])
+def test_mild_backward_single_token_tail(length):
+    """Mild standalone/suffix tokens retain all gradients and carried dFinalState."""
+    inputs = pack(_steep_samples((length,), heads=2))
+    inputs["g"].fill_(-0.125)
+    _check_steep_gradients(inputs, run(inputs))
+
+
+def test_steep_backward_replay_and_batch_invariance():
+    """All steep forward/backward results are byte-stable and packed-input invariant."""
+    samples = _steep_samples((65, 47), heads=2)
+    inputs = pack(samples)
+    before = snapshot(inputs)
+    expected = assert_replays(lambda: run(inputs), repeats=4)
+    _check_steep_gradients(inputs, expected)
+    assert_bitwise(inputs, before, "inputs and fixed upstream gradients changed")
+
+    expected_pieces = split("kda", expected, samples)
+    for order in ((0,), (1,), (1, 0), (0, 0)):
+        selected = [samples[index] for index in order]
+        actual = split("kda", run(pack(selected)), selected)
+        for index, piece in zip(order, actual):
+            assert_bitwise(piece, expected_pieces[index], f"packed order={order}, sequence={index}")
 
 
 @pytest.mark.parametrize("heads", [2, 8], ids=["bv32", "bv16"])
