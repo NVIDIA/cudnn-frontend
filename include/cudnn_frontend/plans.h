@@ -9,6 +9,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -328,11 +329,14 @@ class Execution_plan_list {
     // The streamK decode config of engine 8 ignores an execute-time s_kv override and returns wrong O on every cuDNN
     // that accepts overrides (9.21 through 9.30; #3224). cuDNN 9.21 and 9.22 spell it KERNEL_CFG 35, later ones
     // STREAM_K 1.
-    bool decline_streamk_decode = false;
+    bool decline_streamk_decode  = false;
+    bool single_row_sdpa_forward = false;
+    // Built or restored plans of that config. Execute refuses shape overrides on them: the build-time decline needs
+    // is_override_shape_enabled, which neither a restored plan nor a graph that omits the flag goes through.
+    std::unordered_set<ExecutionPlan const*> override_refusing_plans;
 
-    bool
-    _is_declined_streamk_decode(ManagedOpaqueDescriptor const& config) const {
-        if (!decline_streamk_decode) return false;
+    static bool
+    _is_streamk_decode_config(ManagedOpaqueDescriptor const& config) {
         int64_t engine_id = -1;
         std::vector<std::pair<cudnnBackendKnobType_t, int64_t>> knobs;
         if (detail::get_engine_id_and_knobs(config, engine_id, knobs) != CUDNN_STATUS_SUCCESS || engine_id != 8) {
@@ -345,6 +349,11 @@ class Execution_plan_list {
             if (type == CUDNN_KNOB_TYPE_KERNEL_CFG && value == 35 && detail::get_backend_version() < 92300) return true;
         }
         return false;
+    }
+
+    bool
+    _is_declined_streamk_decode(ManagedOpaqueDescriptor const& config) const {
+        return decline_streamk_decode && _is_streamk_decode_config(config);
     }
 
     error_t
@@ -411,6 +420,10 @@ class Execution_plan_list {
                 return {error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED,
                         "[cudnn_frontend] Error: Workspace size is too large."};
             }
+        }
+
+        if (single_row_sdpa_forward && _is_streamk_decode_config(engine_configs[index])) {
+            override_refusing_plans.insert(execution_plans[index].get());
         }
 
         // Sets candidate in case user does not call execute with plan_index later.
@@ -607,6 +620,27 @@ class Execution_plan_list {
     void
     set_decline_streamk_decode(bool decline) {
         decline_streamk_decode = decline;
+    }
+
+    void
+    set_single_row_sdpa_forward(bool value) {
+        single_row_sdpa_forward = value;
+    }
+
+    // A restored plan has no frontend nodes; the caller reads the SDPA forward mode from its backend op graph.
+    error_t
+    mark_restored_streamk_decode(bool is_sdpa_forward) {
+        if (!is_sdpa_forward) return {error_code_t::OK, ""};
+        ManagedOpaqueDescriptor config;
+        CHECK_CUDNN_FRONTEND_ERROR(_get_restored_engine_config_at_index(0, config));
+        if (_is_streamk_decode_config(config)) override_refusing_plans.insert(execution_plans[0].get());
+        return {error_code_t::OK, ""};
+    }
+
+    bool
+    refuses_shape_overrides(int64_t index) const {
+        return index >= 0 && index < static_cast<int64_t>(execution_plans.size()) &&
+               override_refusing_plans.count(execution_plans[index].get()) != 0;
     }
 
     void
