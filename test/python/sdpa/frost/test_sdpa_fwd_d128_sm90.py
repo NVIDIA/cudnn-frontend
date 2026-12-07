@@ -275,6 +275,43 @@ def test_multi_q_wide_engine_declines_what_it_does_not_serve(d, extra):
         assert engines.mismatch(caps, facts(), knobs) is not None
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("d", _WIDE_DIMS, ids=[f"d{d}" for d in _WIDE_DIMS])
+@pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
+@torch_fork_set_rng(seed=0)
+def test_multi_q_wide_graph_runs_only_an_explicit_record(d, causal):
+    """Through the public graph API: the ranked plans of an exact wide graph do not include the multi-Q engine (placement
+    does not offer it yet), and an explicit TILE_M=128 / TILE_N=64 record selects it and matches the reference."""
+    from cudnn.engines import manifest
+
+    engine_id = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_D128_OWNER]
+    b, h_q, h_kv, s = 2, 8, 2, 640
+    q, k, v = _wide_inputs(d, b, h_q, h_kv, s, s, torch.bfloat16)
+    o = torch.full((b, s, h_q, d), float("nan"), dtype=q.dtype, device="cuda").transpose(1, 2)
+
+    def graph():
+        g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+        tensors = [g.tensor_like(t) for t in (q, k, v)]
+        to, _ = g.sdpa(name="sdpa", q=tensors[0], k=tensors[1], v=tensors[2], attn_scale=d**-0.5, use_causal_mask=causal, generate_stats=False)
+        to.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride()))
+        g.validate()
+        g.build_operation_graph()
+        return g, tensors + [to]
+
+    ranked, _ = graph()
+    ranked.create_execution_plans([cudnn.heur_mode.A])
+    assert all(p.engine_id != engine_id for p in ranked.plans), [ranked.get_plan_name_at_index(i) for i in range(len(ranked.plans))]
+    g, (tq, tk, tv, to) = graph()
+    g.create_execution_plan(engine_id, {cudnn.knob_type.TILE_M: 128, cudnn.knob_type.TILE_N: 64})
+    assert g.get_plan_name_at_index(0).startswith(_D128_OWNER), g.get_plan_name_at_index(0)
+    g.check_support()
+    g.build_plans()
+    workspace = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    g.execute({tq: q, tk: k, tv: v, to: o}, workspace)
+    torch.cuda.synchronize()
+    _check(o, None, q, k, v, scale=d**-0.5, is_causal=causal, bottom_right=causal)
+
+
 # The wide geometries' K/V ring under warm stress (Rule 11's run-time detector): 128 Q tiles over 2048 keys, so each
 # tile walks 32 key tiles through a ring of one (D256) or two (D192) stages and refills it about 30 times per launch.
 _WIDE_STRESS = (2, 16, 4, 512, 2048)
