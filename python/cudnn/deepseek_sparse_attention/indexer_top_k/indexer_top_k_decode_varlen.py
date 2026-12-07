@@ -161,22 +161,14 @@ class IndexerTopKKernelVarlenDecode(IndexerTopKKernelVarlen):
         self.num_sms = num_sms
 
         if cutlass.const_expr(large_occupancy):
-            # tuned value, could be tuned further.
-            # reduce the smem usage and improve occupancy.
-            if self.max_num_cols >= 262144:
-                self.indexer_topk_smem_input_size = 4096
-            elif self.max_num_cols >= 131072:
-                self.indexer_topk_smem_input_size = 3072
-            elif self.max_num_cols >= 65536:
-                self.indexer_topk_smem_input_size = 2048
-            elif self.max_num_cols >= 32768:
-                self.indexer_topk_smem_input_size = 1024
-            elif self.max_num_cols >= 16384:
-                self.indexer_topk_smem_input_size = 1024
-            elif self.max_num_cols >= 8192:
-                self.indexer_topk_smem_input_size = 512
-            else:
-                self.indexer_topk_smem_input_size = 256
+            # Size candidate SMEM for the single-CTA sampled/filtered selector
+            # while keeping 4 CTAs/SM on SM90/SM100/SM103 (<= 57 KiB/CTA) and
+            # staying within SM120's 99 KiB limit.
+            bytes_per_slot = self.num_buffer_smem_input_idx * (self.index_type.width // 8)
+            smem_input_budget = 44 * 1024 if (not self.merge_blocks and self.max_num_cols >= 131072) else 32 * 1024
+            self.indexer_topk_smem_input_size = smem_input_budget // bytes_per_slot
+            if self.merge_blocks or self.max_num_cols < 2048:
+                self.indexer_topk_smem_input_size = min(self.max_num_cols, self.indexer_topk_smem_input_size)
 
             if cutlass.const_expr(self.max_num_cols > self.indexer_topk_smem_input_size):
                 self.enable_gmem_store = True
@@ -586,7 +578,7 @@ class IndexerTopKKernelVarlenDecode(IndexerTopKKernelVarlen):
             tiled_copy,
             tiler_mn,
         ) = self._get_tiled_copy()
-        self.indexer_topk_kernel(
+        kernel_call = self.indexer_topk_kernel(
             input_values,
             indices,
             extra_buffer,
@@ -600,11 +592,11 @@ class IndexerTopKKernelVarlenDecode(IndexerTopKKernelVarlen):
             enable_persistent_dynamic_scheduling,
             min_blocks_per_mp,
             starts,
-        ).launch(
-            grid=blocks,
-            block=(tiled_copy.size, 1, 1),
-            stream=stream,
         )
+        if cutlass.const_expr(min_blocks_per_mp > 1):
+            kernel_call.launch(grid=blocks, block=(tiled_copy.size, 1, 1), min_blocks_per_mp=min_blocks_per_mp, stream=stream)
+        else:
+            kernel_call.launch(grid=blocks, block=(tiled_copy.size, 1, 1), stream=stream)
         return
 
 
@@ -781,6 +773,22 @@ def compile_topk_kernel(
             deterministic_ordering=deterministic_ordering,
         )
 
+        device_cap = tuple(torch.cuda.get_device_capability())
+        target_min_blocks = 1
+        if large_occupancy and device_cap not in _SM120_FAMILY_ARCH:
+            idx_b = indexer_topk_func.index_type.width // 8
+            est_smem = (
+                (indexer_topk_func.radix + 1) * 4
+                + indexer_topk_func.indexer_topk_max_k * idx_b
+                + indexer_topk_func.num_buffer_smem_input_idx * indexer_topk_func.indexer_topk_smem_input_size * idx_b
+                + (((bucketed_num_cols + 31) // 32) * 4 if indexer_topk_func.use_deterministic_bitmap else 0)
+                + 2048
+            )
+            if est_smem <= 57 * 1024:
+                target_min_blocks = 4
+            elif est_smem <= 76 * 1024:
+                target_min_blocks = 3
+
         # Compile the kernel
         compiled_kernel = cute.compile(
             indexer_topk_func,
@@ -793,11 +801,11 @@ def compile_topk_kernel(
             output_values_fake,
             stream=fake_stream,
             enable_persistent_dynamic_scheduling=load_balance,
-            min_blocks_per_mp=1,
+            min_blocks_per_mp=target_min_blocks,
             starts=starts_fake,
             # Qualify standalone Top-K on SM120 / SM121 without enabling unrelated
             # DSA kernels through the shared architecture/support map.
-            options=compile_options(gpu_arch=_SM120_FAMILY_ARCH.get(tuple(torch.cuda.get_device_capability()))),
+            options=compile_options(gpu_arch=_SM120_FAMILY_ARCH.get(device_cap)),
         )
         _compile_cache[key] = compiled_kernel
     return _compile_cache[key]
