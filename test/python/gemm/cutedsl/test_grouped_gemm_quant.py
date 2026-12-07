@@ -1489,6 +1489,55 @@ def test_grouped_gemm_quant_single_group_runtime_offsets(request):
     )
 
 
+@pytest.mark.L0
+@torch_fork_set_rng(seed=0)
+@pytest.mark.parametrize(
+    "ab_dtype,d_dtype,sf_vec_size,sf_dtype,stages",
+    [
+        pytest.param(torch.float8_e4m3fn, torch.float8_e4m3fn, 32, torch.float8_e8m0fnu, (9, 0, 2), id="mxfp8_e4m3_d"),
+        pytest.param(torch.float4_e2m1fn_x2, torch.float32, 16, torch.float8_e4m3fn, (7, 1, 2), id="nvfp4_fp32_d"),
+    ],
+)
+def test_grouped_gemm_quant_rubin_without_c_stages(ab_dtype, d_dtype, sf_vec_size, sf_dtype, stages, request, monkeypatch):
+    """SM107: the API's quant kernel stores no C.  The C stages' shared memory goes to the A/B stages only where that adds
+    a whole one and leaves at least 2 D stages, over 16 or more K tiles, and the outputs match the reference.  Stages
+    (A/B, C, D) at 256x256:
+    - MXFP8 with E4M3 D and SFD: (9, 0, 2) instead of (8, 2, 6).
+    - NVFP4 with FP32 D: unchanged (7, 1, 2), since the no-C layout would leave 1 D stage."""
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("The SM107 (Rubin) quant kernel only")
+    from cudnn.gemm.cutedsl.grouped.quant import api as grouped_gemm_quant_api
+
+    traced = []
+    kernel_class = grouped_gemm_quant_api._get_rubin_kernel()
+
+    class RecordedKernel(kernel_class):
+        """Records the stages of each kernel the API traces (they are set while tracing)."""
+
+        def _setup_attributes(self):
+            super()._setup_attributes()
+            traced.append((self.generate_c, self.num_ab_stage, self.num_c_stage, self.num_d_stage))
+
+    monkeypatch.setattr(grouped_gemm_quant_api, "_get_rubin_kernel", lambda: RecordedKernel)
+    _test_grouped_gemm_quant_compile_execute(
+        ab_dtype=ab_dtype,
+        c_dtype=torch.bfloat16,
+        d_dtype=d_dtype,
+        cd_major="n",
+        acc_dtype=torch.float32,
+        mma_tiler_mn=(256, 256),
+        cluster_shape_mn=(2, 1),
+        sf_vec_size=sf_vec_size,
+        sf_dtype=sf_dtype,
+        vector_f32=True,
+        discrete_col_sfd=False,
+        request=request,
+        cfg_overrides={"k": 4096},
+        use_dynamic_sched=True,
+    )
+    assert traced == [(False, *stages)]
+
+
 def _test_grouped_gemm_quant_discrete_wrapper(
     ab_dtype,
     c_dtype,

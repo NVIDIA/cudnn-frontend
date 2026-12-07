@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import cudnn
+from determinism_utils import assert_golden
 from frost_test_utils import _SM, requires_dsl
 
 # Per arch: the class's engine, whether it serves THD queries, its head dims besides 128, and whether its split
@@ -39,7 +40,7 @@ QUAD = "sdpa_fwd_sm100_bi_quad"
 FP8_KV_DIMS = {100: (64, 128), 103: (64, 128)}.get(_SM, ())
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
-# D256 folds 2048-key chunks: its requests cross them (and the merged-O scratch's merges).
+# D256 requests cross many chunks, and so the merged-O scratch's merges.
 LENGTHS_D256 = (4500, 2100, 64, 1)
 
 
@@ -589,6 +590,21 @@ def test_d64_quadrant_placement_stores_the_single_q_rows(page):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 / SM103 D256 fold")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_d256_multi_chunk_decode_golden(dtype):
+    """Stored O and Stats bytes for D256 paged decode rows over many chunks. The phase tests compare plans with each
+    other and with FP64, so a fold change that every plan adopts together passes them; this golden does not."""
+    reqs = _problem(dtype, 256, lengths=_lengths_for(256))
+    decode = [(0, 4499, 4500), (1, 2099, 2100), (2, 63, 64), (3, 0, 1)]
+    rows = _dense(reqs, decode, 256, dtype, page=64).launch()
+    keys = sorted(rows)
+    inputs = {name: torch.cat([r[i] for r in reqs]) for i, name in enumerate("qkv")}
+    outputs = {"o": torch.stack([rows[key][0] for key in keys]), "stats": torch.stack([rows[key][1] for key in keys])}
+    assert_golden(f"sdpa-sm100-bi-d256-paged-decode-{str(dtype).split('.')[-1]}", inputs, outputs)
+
+
+@pytest.mark.L0
 def test_note_selects_only_the_class():
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d, lengths=(70,))
@@ -835,6 +851,24 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
                 split_labels.add(label)
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
     assert {"paged decode"} | THD_SPLIT_LABELS <= split_labels, split_labels
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("chunks", [32, 33])
+def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
+    """The ordered fixup folds up to 32 chunks within a warp and more with the block scan: a one-request decode over 32
+    and over 33 chunks stores the fused plan's bytes under every split plan."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, lengths=(chunks * 512,))
+    run = _dense(reqs, [(0, chunks * 512 - 1, chunks * 512)], d, dtype, page=64)
+    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1]
+    fused = [p for p in run.plans if p not in split]
+    assert split and fused, run.plans
+    reference = run.launch(fused[0])
+    for plan in split:
+        _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L0
