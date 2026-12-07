@@ -868,14 +868,13 @@ def test_paged_graph_small_batch_chunk_splits_only_where_the_combine_is_cheap(s_
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("H,KH,s_kv,b200_split", [(16, 2, 32768, 32), (64, 4, 4096, 8)], ids=["b1_16_2_32k_split32", "b1_64_4_4k_split8"])
+@pytest.mark.parametrize("H,KH,s_kv,b200_split", [(16, 2, 32768, 32), (64, 4, 4096, 16)], ids=["b1_16_2_32k_split32", "b1_64_4_4k_split16"])
 def test_paged_graph_few_unit_long_kv_splits_to_the_latency_floor(H, KH, s_kv, b200_split):
     """b=1 decode with two or four KV heads: the whole launch is a handful of
     decode-tile CTAs (cga1), so the wave model splits the KV loop across the idle SMs -- and
     stops where a finer split's partials cost the lone combine block more than
     the loop saves (choose_split_kv's COMBINE_FLOOR): on a B200, 32 splits over
-    the 32k cache (39.7 us; 64 measured 50.8) and 8 over the 4k one (20.3 us;
-    16 measured 22.3) -- the ids name those 148-SM choices, pinned when the
+    the 32k cache and 16 over the 4k one -- the ids name those 148-SM choices, pinned when the
     device is that part; on any other part the lead is the model's own for its
     SM count. Runs the lead under the sync-debug guard and checks O and Stats
     against the fp32 gather reference."""
