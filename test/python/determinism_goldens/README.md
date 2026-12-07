@@ -251,6 +251,11 @@ multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay, raw byt
 (9 passed), and the BI suite with the D128 / D256 decode and live-columns suites passed on a B300 SXM6 AC (driver
 620.70.10, cuDNN 9.24.0): **322 passed, 75 skipped**.
 
+With the per-row `key_mask` input (engines 20572 and 20573, D64 / D128, dense or padded Q), the key-mask cases
+(a causal-pattern mask stores the causal bytes; hashed key-set masks across phases, every plan, CUDA Graph replay, a
+keyless row and the FP64 reference; THD declined) passed on a cc 10.0 part, and the BI suite with the D128 / D256 decode,
+live-columns and pointer-ABI suites passed on a B300 SXM6 AC (driver 615.71.10, cuDNN 9.24.0): **374 passed, 83 skipped**.
+
 With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K / V with `cp.async`),
 `test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
 4 and 16 stored the dense reference's bytes (64 of 64), and the BI L0 suite passed on a cc 10.0 part (PyTorch
@@ -12116,6 +12121,23 @@ Sanitizers use `CUDNN_TEST_NO_ISOLATION=1`, `--report-api-errors no`,
 `--target-processes all`, `--error-exitcode 99`, and pytest `-m L0 -k
 'interleave128_boundaries or default_and_advertised_geometry' -s` on the
 ordinary GLU, H+amax layout and H+quant gate-order suites.
+
+### SM90 THD forward with score_max / score_sum_exp (issue #3085)
+
+`sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py` adds 2 L0 forward-only cases (FP16 and BF16) for the three-WG
+D512 body (engine 20540) on a causal THD graph with Stats, `score_max` and `score_sum_exp` bound at one shared offset
+tensor: 5 sequences of 1100, 64, 0, 1 and 777 tokens, 4 heads (more than one wave of 64-row units on 132 SMs). Eight replays under concurrent GPU work, then each sequence alone,
+reordered, duplicated and with a different neighbour, compared byte for byte on O, Stats and both score outputs, with
+the inputs checked unchanged. The graph class has no FROST backward, so no backward case exists. No golden files are
+recorded and the kernel has no refilled shared-memory stage beyond the existing body, so no warm-stress case was added.
+
+Runtime: NVIDIA H100 NVL (132 SMs), PyTorch 2.14.1+cu130, CUDA 13.2, cuDNN 92801, CuTe DSL 4.8.0 (compiles with CUDA 13.4).
+Branch `yanxu/i3085-sm90-score-outputs-thd`. Other GPUs unverified.
+
+```
+cd test/python
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py   # 2 passed
+```
 
 ### SM107 canonical dGLU optional column outputs - 2026-12-03
 

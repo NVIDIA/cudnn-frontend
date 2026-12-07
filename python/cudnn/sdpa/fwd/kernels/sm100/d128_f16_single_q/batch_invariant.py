@@ -99,6 +99,10 @@ def class_mismatch(facts, knobs):
     """The class's rules on a graph its architecture serves; shared with the Rubin row, which runs this body too."""
     if max(facts.d_qk, facts.d_v) > 128:
         return "the SM100 batch-invariant class serves head dims up to 128"
+    if facts.has_key_mask and facts.thd:
+        return "key_mask on the batch-invariant class serves dense or padded queries"
+    if facts.has_key_mask and facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2):
+        return "key_mask on the batch-invariant class serves FP16 / BF16 K/V"
     if warp_gathered(facts):
         if (facts.d_qk, facts.d_v) != (128, 128):
             return "pages below 8 keys are gathered on the D128 tile only"

@@ -165,6 +165,7 @@ arbitrary user callbacks.
 | FROST SM90 three-WG D512 dense-Q split forward (standalone and fixed-body qualification; fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested configurations) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM90 three-WG THD-Q paged forward (D64/D128/D256; standalone qualification, fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Supported (tested configurations) | Unsupported for this owner | Unsupported for this owner |
 | FROST native D128/D256 dense-Q forward on the D512 body (64 x 64 tile; standalone qualification, fixed split count and packing) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested configurations) | Unverified | Unverified |
+| FROST SM90 three-WG THD forward with `score_max` / `score_sum_exp` outputs (engine 20540, D512 body; nonpaged, unsplit, unpacked) | fprop only | matching FP16/BF16 Q/K/V/O; FP32 Stats, `score_max`, `score_sum_exp` | Supported (tested configurations) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM90 D512 body with additive bias (engine 20540; dense, unsplit, unpacked; 64 x 64 tile) | fprop | matching FP16/BF16 Q/K/V/O; bias in FP32 or the Q/K/V dtype; FP32 Stats | Supported (tested D128 and D256 configurations; D512 unverified) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM107 D256 swap-AB decode, 64-column tile (fixed packing and split count) | fprop only | matching FP16/BF16 Q/K/V/O; FP32 Stats | Unsupported for this tile | Unsupported for this tile | Unverified after output-store register fix; replay and batch checks added |
 | `pygraph.sdpa`, FROST SM90 native D64 owner (dense, unpadded, unsplit, unpacked; fixed scheduler; O and FP32 Stats) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested noncausal and top-left causal configurations) | Unsupported for this owner | Unsupported for this owner |
@@ -1079,8 +1080,13 @@ tolerance of an FP64 reference.
 
 The class differs from the SM90 one and from FlashInfer's batch-invariant attention: bytes are not promised across
 architecture families or across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the
-class. Additive bias, KV masks, score side outputs, FP8 and D above 256 are unsupported; THD queries run the fused
+class. Additive bias, per-key KV masks, score side outputs, FP8 and D above 256 are unsupported; THD queries run the fused
 fold. Backward graphs do not take the note.
+
+The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, dense or padded queries) keeps the same promise: a
+row walks the tiles its causal and padding bounds give it whatever its bits, so a row's bytes depend only on its own key
+set, and a mask equal to the causal pattern stores the causal graph's bytes. Tested on cc 10.0 across every plan, phases,
+CUDA Graph replay and a keyless row (`O = +0`, `Stats = -inf`). THD queries and the D256 lookahead decline it.
 
 ## SM90 D512-body additive-bias forward
 

@@ -797,6 +797,12 @@ class Capabilities:
     # one rounding). A graph without them keeps the pre-folded contract. APPENDED after small_pages (append-only
     # contract above).
     kv_descales: frozenset = frozenset()
+    # The row stores score_max / score_sum_exp on THD (ragged) graphs, and on those only: they share Stats' packed layout and
+    # ragged offsets (the owner's mismatch holds the conditions). APPENDED after kv_descales (append-only contract above).
+    score_stats_thd: bool = False
+    # The per-row key mask (python-only input ``key_mask``, SdpaGraphFacts.has_key_mask). APPENDED after score_stats_thd
+    # (append-only contract above).
+    key_mask: bool = False
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -2763,7 +2769,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             # flavors) carries no store.  api_dsl.check_support mirrors both (keep them in lockstep).
             if knobs.split_kv is not None and knobs.split_kv > 1:
                 return "score_max / score_sum_exp cannot be combined with split_kv > 1 (the combine writes no score outputs)"
-            if knobs.cga == 1:
+            if knobs.cga == 1 and not capabilities.score_stats_thd:
                 return "score_max / score_sum_exp are stored by the 2-CTA prefill tile; cga=1 selects a tile without the store"
     cc = facts.device_cc
     sm = None if cc is None else cc[0] * 10 + cc[1]
@@ -3008,6 +3014,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         (facts.has_rng_dump, capabilities.rng_dump, "rng_dump"),
         (facts.has_kv_mask, capabilities.kv_mask, "kv_mask"),
         (_has_kv_descale(facts), "tensor" in capabilities.kv_descales, "descale_k / descale_v"),
+        (facts.has_key_mask, capabilities.key_mask, "key_mask"),
         (facts.has_score_max, capabilities.score_max, "score_max output"),
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp output"),
         (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
@@ -3039,8 +3046,12 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         # above admitted the ports): no THD slot, the paged specialization is not validated with
         # them, and only the flavors in score_stats_d_shapes carry the store -- on the SELECTED
         # flavor, like paged_d_shapes, so an envelope-served graph lands on the kernel the set names.
-        if facts.thd:
-            return "score_max / score_sum_exp are served on dense graphs only (no THD / ragged)"
+        if facts.thd != capabilities.score_stats_thd:
+            return (
+                "score_max / score_sum_exp are served on THD (ragged) graphs only by this row"
+                if capabilities.score_stats_thd
+                else "score_max / score_sum_exp are served on dense graphs only (no THD / ragged)"
+            )
         if facts.has_paged_kv:
             return "score_max / score_sum_exp are not wired on the paged-KV flavors"
         if capabilities.score_stats_d_shapes is not None:
@@ -3619,6 +3630,7 @@ def _sm100_d192_half_specs():
         thd_pack_gqa_d_shapes=bi_shapes,
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
+        key_mask=True,  # dense or padded queries; _sm100_bi_owner.mismatch declines THD
         # D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
         small_pages=frozenset({1, 2, 4}),
     )
@@ -3829,6 +3841,7 @@ def _sm100_d256_specs():
         cluster_reduces=frozenset({False}),
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
+        key_mask=True,
         # The gather stage (kernels/_load_stage.py) loads pages smaller than one TMA box.
         small_pages=frozenset({1, 2, 4}),
     )
@@ -5703,6 +5716,7 @@ def lower_dsl_prefill(
         # declares them -- every other row's mismatch declined the operands already.
         **({"sample_bias": ga.tensor_desc_from_ir(facts.bias_t, name="bias")} if ("sample_bias" in _ctor_params and facts.has_bias) else {}),
         **({"sample_kv_mask": ga.tensor_desc_from_ir(facts.kv_mask_t, name="kv_mask")} if ("sample_kv_mask" in _ctor_params and facts.has_kv_mask) else {}),
+        **({"sample_key_mask": ga.tensor_desc_from_ir(facts.key_mask_t, name="key_mask")} if facts.has_key_mask else {}),
     )
     # The immutable implementation selection is attached before support or
     # compilation; the shared host code consumes it without choosing again.
@@ -5967,7 +5981,7 @@ def lower_dsl_prefill(
     # the backend serves them).
     # (A gated graph on an adapter whose execute() lacks ``gate=`` was declined
     # by _epilogue_gate_ctor_kwargs BEFORE the constructor and the JIT above.)
-    _extra_exec_keys = {"bias_tensor", "gate", "kv_mask_tensor"} & _exec_params
+    _extra_exec_keys = {"bias_tensor", "gate", "kv_mask_tensor", "key_mask_tensor"} & _exec_params
 
     binding = ga.SdpaBinding(
         q=facts.q_t,
@@ -5985,6 +5999,7 @@ def lower_dsl_prefill(
         bias=facts.bias_t,
         # The per-key boolean mask: a bound operand of a row whose adapter folds it (the Rubin small tiles).
         kv_mask=facts.kv_mask_t if "kv_mask_tensor" in _extra_exec_keys else None,
+        key_mask=facts.key_mask_t if "key_mask_tensor" in _extra_exec_keys else None,
         sf_q=facts.sf_q_t,
         sf_k=facts.sf_k_t,
         sf_v=facts.sf_v_t,
@@ -6012,7 +6027,12 @@ def lower_dsl_prefill(
         ragged_k=getattr(facts.k_t, "ragged_offset", None) if facts.thd else None,
         ragged_v=getattr(facts.v_t, "ragged_offset", None) if facts.thd else None,
         ragged_o=getattr(facts.o_t, "ragged_offset", None) if facts.thd else None,
-        ragged_stats=getattr(facts.stats_t, "ragged_offset", None) if (facts.thd and facts.stats_t is not None) else None,
+        # Score outputs share Stats' offsets (the row's mismatch), so a stats-less graph's offsets are theirs.
+        ragged_stats=(
+            getattr(next((t for t in (facts.stats_t, facts.score_max_t, facts.score_sum_exp_t) if t is not None), None), "ragged_offset", None)
+            if facts.thd
+            else None
+        ),
         attn_scale=facts.scale_t,
     )
     thd_decode_leg = bool(getattr(api, "thd_decode_leg", False))
@@ -6070,6 +6090,8 @@ def lower_dsl_prefill(
     lay_bias = _layout(binding.bias) if (forward_bias and "sample_bias" in _ctor_params) else None
     kv_mask_src = facts.kv_mask_t if (facts.has_kv_mask and "kv_mask_tensor" in _extra_exec_keys) else None
     lay_kv_mask = _layout(binding.kv_mask) if kv_mask_src is not None else None
+    key_mask_src = facts.key_mask_t if (facts.has_key_mask and "key_mask_tensor" in _extra_exec_keys) else None
+    lay_key_mask = _layout(binding.key_mask) if key_mask_src is not None else None
     gate_src = facts.epilogue_gate_t if (getattr(facts, "has_epilogue_gate", False) and "gate" in _extra_exec_keys) else None
     lay_gate = _layout(binding.gate) if gate_src is not None else None
     # Score side outputs: the IR tensors are rank-4 (B, H_q, S_q, 1) like Stats; the adapter views the
@@ -6192,6 +6214,8 @@ def lower_dsl_prefill(
             execute_kwargs["bias_tensor"] = _ir_view(bias_buf, *lay_bias) if lay_bias is not None else bias_buf
         if kv_mask_src is not None:
             execute_kwargs["kv_mask_tensor"] = _ir_view(_need(resolved, kv_mask_src, "kv_mask"), *lay_kv_mask)
+        if key_mask_src is not None:
+            execute_kwargs["key_mask_tensor"] = _ir_view(_need(resolved, key_mask_src, "key_mask"), *lay_key_mask)
         if gate_src is not None:
             # Epilogue gate G, reinterpreted through its IR dim/stride like Q/K/V/O.
             execute_kwargs["gate"] = _ir_view(_need(resolved, gate_src, "epilogue gate"), *lay_gate)
@@ -6488,6 +6512,10 @@ def _sm90_spec() -> EngineSpec:
             # Additive bias: mismatch's SM90 bias block keeps it dense, nonpaged, unsplit and unpacked; the D64 row
             # below clears it and the D128 row keeps it in the Q/K/V dtype.
             bias=True,
+            # score_max / score_sum_exp on THD graphs: the D512 body stores them (the D64 / D128 rows below clear them).
+            score_max=True,
+            score_sum_exp=True,
+            score_stats_thd=True,
         ),
         lower=partial(lower_dsl_prefill, api_type=_SM90),
     )
@@ -6531,6 +6559,9 @@ def _sm90_specs():
                 padded=owner is _sm90_d128_owner,
                 paged_kv=False,
                 sink=False,
+                score_max=False,
+                score_sum_exp=False,
+                score_stats_thd=False,
                 # The dedicated D128 body stages a bias tile in the Q/K/V dtype only; an FP32 bias keeps engine 20540.
                 bias=owner is _sm90_d128_owner,
                 bias_io_dtype_only=owner is _sm90_d128_owner,
@@ -6552,6 +6583,9 @@ def _sm90_specs():
         bias=False,
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
+        score_max=False,
+        score_sum_exp=False,
+        score_stats_thd=False,
     )
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))
