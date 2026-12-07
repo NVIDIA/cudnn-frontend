@@ -696,6 +696,43 @@ def assert_no_new_spills(stats: dict, pins: dict, tag: str = "") -> None:
         )
 
 
+def cubin_frames(path) -> dict:
+    """``{function: (stack frame bytes, local memory bytes)}`` read from a cubin's ELF, no toolkit binary needed.
+
+    The global ``.nv.info`` section carries EIATTR_FRAME_SIZE (0x11) and EIATTR_MIN_STACK_SIZE (0x12) records, each
+    ``(symbol index, bytes)``; local arrays are the ``.nv.local.<function>`` sections. These are the STACK and LOCAL columns
+    of ``cuobjdump -res-usage``."""
+    import struct
+
+    blob = open(path, "rb").read()
+    shoff = struct.unpack_from("<Q", blob, 0x28)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", blob, 0x3A)
+    heads = [struct.unpack_from("<IIQQQQIIQQ", blob, shoff + i * shentsize) for i in range(shnum)]
+
+    def cstr(base, off):
+        return blob[base + off : blob.index(b"\0", base + off)].decode()
+
+    secs = {cstr(heads[shstrndx][4], h[0]): h for h in heads}
+    symtab, strtab = secs[".symtab"], secs[".strtab"]
+    names = [cstr(strtab[4], struct.unpack_from("<I", blob, symtab[4] + 24 * k)[0]) for k in range(symtab[5] // 24)]
+    frames = {}
+    info = secs[".nv.info"]
+    data, i = blob[info[4] : info[4] + info[5]], 0
+    while i + 2 <= len(data):
+        fmt, attr = data[i], data[i + 1]
+        i += 2
+        if fmt == 4:  # EIFMT_SVAL: u16 size, then the payload
+            size = struct.unpack_from("<H", data, i)[0]
+            if attr in (0x11, 0x12) and size == 8:
+                sym, value = struct.unpack_from("<II", data, i + 2)
+                frames[names[sym]] = max(frames.get(names[sym], 0), value)
+            i += 2 + size
+        else:  # EIFMT_NVAL / BVAL / HVAL: 0 / 1 / 2 payload bytes
+            i += {1: 0, 2: 1, 3: 2}[fmt]
+    local = {name[len(".nv.local.") :]: h[5] for name, h in secs.items() if name.startswith(".nv.local.")}
+    return {fn: (frames.get(fn, 0), local.get(fn, 0)) for fn in set(frames) | set(local)}
+
+
 class SassProbe(NamedTuple):
     stats: dict  # opcode key -> count, one per SASS_OPCODE_COUNTS entry (plus LINES)
     expect: dict  # every `<UPPER_NAME> <int>` line the probe body printed (module-derived expectations)
