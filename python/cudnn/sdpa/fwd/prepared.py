@@ -195,6 +195,8 @@ class ThdLaunchSpec:
         "expect",
         "gate_expect",
         "has_lse",
+        "has_score_max",
+        "has_score_sum_exp",
         "has_sink",
         "lse_padded",
         "lse_fill_plan",
@@ -279,6 +281,8 @@ def _positional_order(api) -> Tuple[Any, Any, List[str]]:
         host = km._host_bias
     if getattr(api, "kv_mask_desc", None) is not None and hasattr(km, "_host_kv_mask"):
         host = km._host_kv_mask
+    if (getattr(api, "score_max_desc", None) is not None or getattr(api, "score_sum_exp_desc", None) is not None) and hasattr(km, "_host_scores"):
+        host = km._host_scores
     if getattr(api, "key_mask_desc", None) is not None:
         host = km._host_key_mask
     if getattr(api, "packed_thd_split", False):
@@ -325,7 +329,10 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     s.gate_expect = str(api.gate_desc.dtype).split(".")[-1] if getattr(api, "gate_desc", None) is not None else None
     if s.gate_expect is not None:
         s.decl["gate"] = api._thd_decl(api.gate_desc)
-    s.has_lse, s.has_sink = api.lse_desc is not None, bool(api.has_sink)
+    # ``has_lse`` names the Stats-layout reference operand: the Stats tensor, else the first score tensor (the score
+    # outputs share Stats' declared layout, so one set of packing facts serves all three).
+    s.has_score_max, s.has_score_sum_exp = api.score_max_desc is not None, api.score_sum_exp_desc is not None
+    s.has_lse, s.has_sink = api.lse_desc is not None or s.has_score_max or s.has_score_sum_exp, bool(api.has_sink)
     s.lse_padded, s.lse_head_major = bool(api.thd_stats_padded), bool(api.thd_stats_head_major)
     s.lse_head_stride = int(api.thd_stats_head_stride or 0)
     s.lse_stride_override = False
@@ -389,7 +396,7 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     put("n_pages", 0)
     put("gate_ptr", None)  # gate-capable hosts declare the slots; a GATED plan's binder fills both per call (s.gate_expect)
     put("gate_strides", (0, 0, 0))
-    # Score side outputs: the dense-only slots of the shared host entry; a THD build never binds them (compile() declines).
+    # Score side outputs: absent unless the plan declares them; the binder fills them per call (SM90 THD score plans).
     put("score_max_ptr", None)
     put("score_sum_exp_ptr", None)
     put("score_max_strides", (0, 0, 0))
@@ -425,6 +432,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     if s.origin_specs is not None and "thd_origin_caps" in s.index and not getattr(_pybind_module._SdpaThdBinder, "supports_physical_origin_caps", False):
         # The SM90 D512 host clamps origins into each port's own buffer; an older binder would leave the slot at None.
         raise NotImplementedError("per-port physical THD origin capacities require rebuilding the native extension")
+    if (s.has_score_max or s.has_score_sum_exp) and not getattr(_pybind_module._SdpaThdBinder, "supports_thd_score_outputs", False):
+        raise NotImplementedError("THD score_max / score_sum_exp outputs require rebuilding the native extension")
     if s.origin_specs is not None and s.paged and not getattr(_pybind_module._SdpaThdBinder, "supports_paged_physical_origins", False):
         raise NotImplementedError("paged physical THD origins require rebuilding the native extension")
     if (
@@ -534,7 +543,7 @@ def thd_split_workspace(base_bytes: int, splits: int, capacity: int, heads: int,
     return ThdSplitWorkspace(splits, capacity, off_o, off_lse), scratch_bytes
 
 
-_NATIVE_THD_ROLES = ("q", "k", "v", "o", "q_lens", "kv_lens", "lse", "sinks", "block_table", "block_table_v")
+_NATIVE_THD_ROLES = ("q", "k", "v", "o", "q_lens", "kv_lens", "lse", "sinks", "block_table", "block_table_v", "score_max", "score_sum_exp")
 _NATIVE_THD_INDICES = tuple(range(len(_NATIVE_THD_ROLES)))
 
 
@@ -553,7 +562,7 @@ def _native_pack_from_facts(facts, roles=_NATIVE_THD_ROLES):
     return _pybind_module._native_pack_from_facts(facts, roles, _buffers.DTYPES, _buffers.DTYPE_ITEMSIZE)
 
 
-def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, lse_bhs_geometry=None, gate=None):
+def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, lse_bhs_geometry=None, gate=None, scores=(None, None)):
     """Standalone observation, shared native validation/launch with graph.execute.
 
     Each invocation owns its pack and frame. Frameworks without the DLPack
@@ -562,6 +571,8 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
     of the pack OUTSIDE the role tuple and handed to the binder by its index -- the binder validates it like Q / O
     (dtype, device, alignment, declared strides, a capacity covering the packed Q tokens) and refuses a gate on an
     ungated plan or a missing one on a gated plan.
+    ``scores`` (appended): ``(score_max, score_sum_exp)``. ``buffers`` keeps the ten-role prefix followed by the quant /
+    origin suffix, so a caller that has no score outputs is unchanged; the score slots are spliced in after the prefix here.
     """
     from cudnn import _pybind_module
 
@@ -570,7 +581,10 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
         from .thd_origins import ROLES
 
         roles += ROLES
-    buffers = tuple(buffers) + (None,) * (len(roles) - len(buffers))
+    buffers = tuple(buffers)
+    prefix = len(_NATIVE_THD_ROLES) - 2
+    buffers = buffers[:prefix] + (None,) * (prefix - len(buffers)) + tuple(scores) + buffers[prefix:]
+    buffers += (None,) * (len(roles) - len(buffers))
     gate_index = -1
     if gate is not None:
         gate_index = len(buffers)
@@ -578,13 +592,17 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
     pack, unread = _pybind_module._read_buffer_sequence(buffers)
     for index in unread:
         _set_native_fact(pack, index, facts_of_tensor(buffers[index]))
-    if lse_bhs_geometry is not None and buffers[6] is not None:
-        lse = pack._facts_as((6,), BufferFacts, _DTYPE_BY_CODE)[0]
+    if lse_bhs_geometry is not None:
         shape, strides = lse_bhs_geometry
-        if len(lse.shape) == 3 and lse.shape == shape and lse.strides[1:] == strides[1:]:
-            # Standalone BHS and packed TH1 can have identical shapes at S=1.
-            # Disambiguate metadata using the declaration, without a tensor view.
-            _set_native_fact(pack, 6, lse._replace(shape=(*lse.shape, 1), strides=(*lse.strides, 1)))
+        # The score outputs share Stats' layout, so they take the same (B, H, S) -> (B, H, S, 1) rewrite.
+        for index in (6, prefix, prefix + 1):
+            if buffers[index] is None:
+                continue
+            lse = pack._facts_as((index,), BufferFacts, _DTYPE_BY_CODE)[0]
+            if len(lse.shape) == 3 and lse.shape == shape and lse.strides[1:] == strides[1:]:
+                # Standalone BHS and packed TH1 can have identical shapes at S=1.
+                # Disambiguate metadata using the declaration, without a tensor view.
+                _set_native_fact(pack, index, lse._replace(shape=(*lse.shape, 1), strides=(*lse.strides, 1)))
     if gate_index >= 0:
         return spec.native.execute(pack, tuple(range(len(roles))), workspace_ptr, stream, scale, gate_index)
     return spec.native.execute(pack, tuple(range(len(roles))), workspace_ptr, stream, scale)
@@ -658,8 +676,14 @@ class PreparedThdLaunch:
             "q_lens": (binding.cu_seq_len_q if spec.lens_form & 1 else binding.seq_len_q).get_uid(),
             "kv_lens": (binding.cu_seq_len_kv if spec.lens_form & 2 else binding.seq_len_kv).get_uid(),
         }
-        if binding.stats is not None:
-            uids["lse"] = binding.stats.get_uid()
+        # The Stats-layout reference: Stats, else the first score tensor.
+        reference = next((t for t in (binding.stats, getattr(binding, "score_max", None), getattr(binding, "score_sum_exp", None)) if t is not None), None)
+        if reference is not None:
+            uids["lse"] = reference.get_uid()
+        if getattr(spec, "has_score_max", False):
+            uids["score_max"] = binding.score_max.get_uid()
+        if getattr(spec, "has_score_sum_exp", False):
+            uids["score_sum_exp"] = binding.score_sum_exp.get_uid()
         if spec.has_sink:
             uids["sinks"] = binding.sink_token.get_uid()
         if spec.paged:

@@ -1414,9 +1414,9 @@ def _mma_bmm2_tile(bmm2_desc, tmem_base_i32, tmem_raw, desc_V, bars, s_cons, acc
     bars.mb_bmm2_done[0].arrive(mcast_mask=mcast_mask, cta_group=1, pred=elect_p)
 
 
-# The class's paged / padded V tail: rows past the row's KV length inside its last tile hold stale pool or padding data.
+# Paged (any class) or padded (BI) V tail: rows past the row's KV length inside its last tile hold stale pool or padding data.
 # The score mask gives them P = +0, but 0 * NaN would still reach O, so the MMA warp zeroes them before that tile's PV.
-BI_ZERO_V_TAIL = BI and CFG.MASK_FLAGS != MASK_NONE and bool(PAGED_KV or CFG.SEQ_KV_LENS_PRESENT)
+BI_ZERO_V_TAIL = CFG.MASK_FLAGS != MASK_NONE and ((BI and bool(PAGED_KV or CFG.SEQ_KV_LENS_PRESENT)) or (PAGED_KV and not MIXED_FP8_KV))
 
 
 @cute.jit

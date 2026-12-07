@@ -567,9 +567,15 @@ def _device_sm_count(device) -> int:
     return n
 
 
-def _causal_sched_policy(s_kv: int, d_qk: int, d_v: int, elem_bytes: int) -> int:
-    """SCHED_LPT_L2 vs SCHED_LPT for a causal graph (see _SCHED_L2_BUDGET_BYTES)."""
+def _causal_sched_policy(s_kv: int, d_qk: int, d_v: int, elem_bytes: int, kv_heads: Optional[int] = None, l2_bytes: Optional[int] = None) -> int:
+    """SCHED_LPT_L2 vs SCHED_LPT for a causal graph (see _SCHED_L2_BUDGET_BYTES).
+
+    Given ``kv_heads`` (batch x KV heads) and the device's ``l2_bytes``, a graph whose whole K/V fits L2 takes plain LPT:
+    the L2-grouped walk only pays once K/V spills. Callers that pass neither keep the per-head rule alone.
+    """
     one_head_bytes = int(s_kv) * (int(d_qk) + int(d_v)) * int(elem_bytes)
+    if kv_heads and l2_bytes and int(kv_heads) * one_head_bytes <= int(l2_bytes):
+        return SCHED_LPT
     return SCHED_LPT_L2 if _SCHED_L2_BUDGET_BYTES >= one_head_bytes else SCHED_LPT
 
 
@@ -6130,7 +6136,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # Contradictory declarations first.
         descs = (self.q_desc, self.k_desc, self.v_desc, self.o_desc)
         device = buffers.current_device_id()
-        for desc in (*descs, self.lse_desc):
+        for desc in (*descs, self.lse_desc, self.score_max_desc, self.score_sum_exp_desc):
             if desc is not None:
                 self._value_error_if(
                     desc.device.type != "cuda" or desc.device.index not in (None, device),
@@ -6170,6 +6176,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._check_tensor_shape(self.v_desc, (b, h_kv, s_kv, d_v), name="V")
         self._check_tensor_shape(self.o_desc, (b, h_q, s_q, d_v), name="O")
         self._check_tensor_shape(self.lse_desc, (b, h_q, s_q), name="Stats")
+        self._check_tensor_shape(self.score_max_desc, (b, h_q, s_q), name="score_max")
+        self._check_tensor_shape(self.score_sum_exp_desc, (b, h_q, s_q), name="score_sum_exp")
         for desc in descs[1:]:
             self._check_dtype(desc, self.q_desc.dtype, name=desc.name, extra_error_msg=f"{desc.name} must match Q")
         self._value_error_if(self.thd_stats_padded and not self.thd, "SM90 SDPA: thd_stats_padded requires thd=True")
@@ -6234,7 +6242,15 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             (self.softmax_scale_prefolded, "pre-folded softmax scale (the cc10.7 kernels only)"),
             (self.thd and self.split_kv > 1 and not self.paged, "THD split-KV over nonpaged K/V"),
             (self.kv_mask_desc is not None, "a per-key kv_mask"),
-            (self.score_max_desc is not None or self.score_sum_exp_desc is not None, "score side outputs"),
+            (
+                (self.score_max_desc is not None or self.score_sum_exp_desc is not None) and not self.thd,
+                "score side outputs on dense graphs",
+            ),
+            (
+                (self.score_max_desc is not None or self.score_sum_exp_desc is not None)
+                and (self.paged or self.has_sink or self.bias_desc is not None or self.pack_gqa or self.split_kv > 1 or self.batch_invariant),
+                "score side outputs with paged KV, a sink, a bias, PackGQA, split-KV or batch invariance",
+            ),
             (
                 self.bias_desc is not None and (self.thd or self.paged or self.split_kv > 1 or self.pack_gqa),
                 "an additive bias with THD, paged KV, split-KV or PackGQA",
@@ -6308,22 +6324,32 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 strides.append((*pinned, 1))
             strides = tuple(strides)
         lse_stride = None
-        if self.lse_desc is not None:
-            hs, ss = self.lse_desc.stride[1:]
+        # The Stats-layout reference: Stats, else the first score output. The score outputs share Stats' declared layout, so
+        # the one packing classification below serves all of them.
+        stats_ref = next((d for d in (self.lse_desc, self.score_max_desc, self.score_sum_exp_desc) if d is not None), None)
+        for desc in (self.score_max_desc, self.score_sum_exp_desc):
+            if desc is not None:
+                self._check_dtype(desc, torch.float32, name=desc.name)
+                self._not_implemented_error_if(
+                    tuple(desc.shape) != tuple(stats_ref.shape) or tuple(desc.stride) != tuple(stats_ref.stride),
+                    f"{desc.name} must share the declared shape and strides of the Stats operand",
+                )
+        if stats_ref is not None:
+            hs, ss = stats_ref.stride[1:]
             if self.thd:
                 # Rule S1: the shared packing classifier; a head stride covering the packed total is caller contract.
                 self._not_implemented_error_if(
                     thd_stats_packing(hs, ss, h_q) is None,
-                    f"Stats: packed Stats must be token-major or head-major (SDPA Rule S1); got {self.lse_desc.stride}",
+                    f"Stats: packed Stats must be token-major or head-major (SDPA Rule S1); got {stats_ref.stride}",
                 )
                 self.thd_stats_head_major = thd_stats_packing(hs, ss, h_q) == "head_major"
                 self.thd_stats_head_stride = hs if self.thd_stats_head_major else 0
                 lse_stride = (0, hs, ss)
             else:
-                lse_stride = tuple(stride if size > 1 else 0 for stride, size in zip(self.lse_desc.stride, (b, h_q, s_q)))
+                lse_stride = tuple(stride if size > 1 else 0 for stride, size in zip(stats_ref.stride, (b, h_q, s_q)))
                 self._not_implemented_error_if(
                     not dense_layout_ok((b, h_q, s_q, 1), (*lse_stride, 1)),
-                    f"Stats: dense Stats strides {self.lse_desc.stride} are outside dense_flex (non-broadcast, non-overlapping, each covering the full pitch below it)",
+                    f"Stats: dense Stats strides {stats_ref.stride} are outside dense_flex (non-broadcast, non-overlapping, each covering the full pitch below it)",
                 )
 
         # The band, from the canonical bounds computed before the flavor choice.
@@ -6418,6 +6444,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             **band,
             thd_varlen=self.thd,
             has_lse=self.lse_desc is not None or self.split_kv > 1,
+            has_score_max=self.score_max_desc is not None,
+            has_score_sum_exp=self.score_sum_exp_desc is not None,
             has_sink=self.has_sink,
             stats_log2=self.stats_log2,
             pack_gqa=self.pack_gqa,
@@ -6595,11 +6623,14 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         block_table: Optional[torch.Tensor] = None,
         block_table_v: Optional[torch.Tensor] = None,
         bias_tensor: Optional[torch.Tensor] = None,
+        score_max_tensor: Optional[torch.Tensor] = None,
+        score_sum_exp_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         """Execute tensors matching the compiled specialization, on the plan's device: the launcher only checks that operands agree.
 
         ``bias_tensor`` (appended) is the ``sample_bias`` plan's additive bias; the prepared binder checks its
-        dtype, shape, strides, alignment and device against the declaration."""
+        dtype, shape, strides, alignment and device against the declaration. ``score_max_tensor`` / ``score_sum_exp_tensor``
+        (appended) are the THD plan's ``sample_score_max`` / ``sample_score_sum_exp`` outputs, laid out like Stats."""
         self._logger.debug("Entering execute")
         if self._compiled_kernel is None:
             raise RuntimeError("SM90 SDPA: execute requires a compiled plan; runtime JIT is forbidden")
@@ -6615,6 +6646,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         self._value_error_if(self.paged and (block_table is None or block_table_v is None), "SM90 paged KV requires both K and V page tables")
         self._value_error_if(not self.paged and (block_table is not None or block_table_v is not None), "SM90 page tables require a paged specialization")
         self._value_error_if(self.lse_desc is not None and lse_tensor is None, "lse_tensor is required by this compiled specialization")
+        for name, desc, tensor in (("score_max", self.score_max_desc, score_max_tensor), ("score_sum_exp", self.score_sum_exp_desc, score_sum_exp_tensor)):
+            self._value_error_if(desc is not None and tensor is None, f"{name}_tensor is required by this compiled specialization")
+            self._value_error_if(
+                desc is None and tensor is not None, f"this specialization was compiled without a {name} output; construct the API with sample_{name}"
+            )
         self._value_error_if(
             self.lse_desc is None and lse_tensor is not None, "this specialization was compiled without an LSE output; construct the API with sample_lse"
         )
@@ -6642,10 +6678,24 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             if workspace.device != q_tensor.device or not workspace.is_contiguous():
                 raise ValueError("cudnn.sdpa: THD workspace must be contiguous and on the Q tensor's CUDA device")
             ws_ptr = self._scratch_base(workspace, "SdpaFwdDslSm90", spec.scratch_bytes)
-            buffers = (q_tensor, k_tensor, v_tensor, o_tensor, seq_q_lens, seq_kv_lens, lse_tensor, sinks, block_table, block_table_v)
-            lse_geometry = None if self.lse_desc is None else (tuple(self.lse_desc.shape), tuple(self.lse_desc.stride))
+            # The binder's lse role is the Stats-layout reference: Stats, else the first score output.
+            reference = next((t for t in (lse_tensor, score_max_tensor, score_sum_exp_tensor) if t is not None), None)
+            buffers = (
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                seq_q_lens,
+                seq_kv_lens,
+                reference,
+                sinks,
+                block_table,
+                block_table_v,
+            )
+            stats_desc = next((d for d in (self.lse_desc, self.score_max_desc, self.score_sum_exp_desc) if d is not None), None)
+            lse_geometry = None if stats_desc is None else (tuple(stats_desc.shape), tuple(stats_desc.stride))
             # SM90's host consumes natural scale units, including literal zero.
-            execute_native_thd_tensors(spec, buffers, ws_ptr, stream, scale, lse_bhs_geometry=lse_geometry)
+            execute_native_thd_tensors(spec, buffers, ws_ptr, stream, scale, lse_bhs_geometry=lse_geometry, scores=(score_max_tensor, score_sum_exp_tensor))
         elif self.bias_desc is not None:
             # A bias plan binds through the python dense frame (the native binder has no bias slots); the bias leg is
             # unsplit and unpaged, so the frame carries no workspace.
