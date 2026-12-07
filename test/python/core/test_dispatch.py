@@ -985,12 +985,12 @@ def test_a_declined_heuristic_mode_does_not_retain_caller_frames(monkeypatch, de
     import gc
     import weakref
 
-    import cudnn
+    from cudnn import cudnnGraphNotSupportedError, heur_mode
 
     class Declines(_FakeBackend):
         def create_execution_plans(self, heur):
-            if declined == "all" or heur == [cudnn.heur_mode.FALLBACK]:
-                raise cudnn.cudnnGraphNotSupportedError(f"No valid engine configs for {heur[0]}")
+            if declined == "all" or heur == [heur_mode.FALLBACK]:
+                raise cudnnGraphNotSupportedError(f"No valid engine configs for {heur[0]}")
             super().create_execution_plans(heur)
 
     g = pygraph()
@@ -1003,7 +1003,7 @@ def test_a_declined_heuristic_mode_does_not_retain_caller_frames(monkeypatch, de
         held = _Activations()  # a caller's local, as a training step's activations are
         try:
             g._create_backend_plans()
-        except cudnn.cudnnGraphNotSupportedError as exc:
+        except cudnnGraphNotSupportedError as exc:
             assert declined == "all" and "No valid engine configs" in str(exc)
         else:
             assert declined == "fallback" and g._cpp_plans_created
