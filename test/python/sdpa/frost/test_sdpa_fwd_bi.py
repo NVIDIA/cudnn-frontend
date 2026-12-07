@@ -1421,9 +1421,10 @@ def _poisoned(shape, gen, scales):
     return torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8).cuda()
 
 
-def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, thd=False):
+def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, thd=False, window=None, nan_before_window=False):
     """Dense padded Q over dense padded or paged NVFP4 K / V (``swizzle``: V scales in the 4-token in-page layout);
-    ``thd``: ragged Q, O and Stats instead (paged K / V only)."""
+    ``thd``: ragged Q, O and Stats instead (paged K / V only). ``nan_before_window``: the pages wholly before the first
+    key a segment's first query row sees under ``window`` keep their poison (NaN scales), as recycled pages would."""
     dtype, fp4, e4m3 = torch.bfloat16, cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3
     g, vp = _graph(dtype), {}
     gen = torch.Generator().manual_seed(99)
@@ -1452,10 +1453,11 @@ def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, 
         order = torch.randperm(count, generator=gen).tolist()
         table = torch.full((b, 1, max_pages, 1), count - 1, dtype=torch.int32)
         sources, used = [], 0
-        for i, (r, _, kv) in enumerate(segments):
+        for i, (r, q_lo, kv) in enumerate(segments):
             for p in range(-(-kv // page)):
                 table[i, 0, p, 0] = order[used]
-                sources.append((order[used], r, (p * page, min(kv, (p + 1) * page))))
+                if not (nan_before_window and min(kv, (p + 1) * page) <= q_lo - window + 1):
+                    sources.append((order[used], r, (p * page, min(kv, (p + 1) * page))))
                 used += 1
         rows = (count, page)
         fill = lambda store, i, span, x: store[i, :, : span[1] - span[0]].copy_(x[span[0] : span[1]].transpose(0, 1))
@@ -1481,7 +1483,7 @@ def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, 
     kw = dict(_descales(g, vp, descale), block_descale_k=nodes["sf_k"], block_descale_v=nodes["sf_v"])
     if swizzle:
         kw["block_descale_v_layout"] = "token_swizzle_4"
-    o, st = _sdpa(g, q, nodes["k"], nodes["v"], ql, kl, d, descales=kw, **paging)
+    o, st = _sdpa(g, q, nodes["k"], nodes["v"], ql, kl, d, window=window, descales=kw, **paging)
     if thd:
         out = {"o": torch.empty(starts_q[-1], H_Q, d, dtype=dtype, device="cuda"), "stats": torch.empty(starts_q[-1], H_Q, dtype=torch.float32, device="cuda")}
         o.set_output(True).set_dim([b, H_Q, s_q, d]).set_stride([s_q * H_Q * d, d, H_Q * d, 1])
@@ -1542,6 +1544,37 @@ def test_nvfp4_kv_phases_agree(d):
         assert not any(run.g.get_plan_name_at_index(p).startswith(QUAD) for p in run.plans), label
         for plan in run.plans:
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+def _low_bit_window_runs(fmt, d, page):
+    """{phase: (run over dense K / V, run over paged K / V whose pages wholly before each window hold NaN)} for one
+    low-bit format under a left window."""
+    window = 200
+    if fmt == "nvfp4":
+        reqs = _nvfp4_problem(d)
+        build = lambda segs, pg: _nvfp4_dense(reqs, segs, d, page=pg, window=window, nan_before_window=pg is not None)
+    else:
+        reqs = _th_problem(d) if fmt == "fp8_per_key" else _problem(torch.bfloat16, d, kv_dtype=torch.float8_e4m3fn)
+        descale = None if fmt == "fp8_per_key" else _DESCALE
+        build = lambda segs, pg: _dense(reqs, segs, d, torch.bfloat16, window=window, page=pg, descale=descale, nan_before_window=pg is not None)
+    n = reqs[0][0].shape[0]
+    steps = {"decode": [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517)], "multi-token decode": [(0, n - 4, n), (1, 513, 517)]}
+    return {phase: (build(segs, None), build(segs, page)) for phase, segs in steps.items()}
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.parametrize("page", [16, 64])
+@pytest.mark.parametrize("fmt", ["fp8", "fp8_per_key", "nvfp4"])
+def test_low_bit_kv_skips_pages_before_the_window(fmt, page):
+    """Low-bit K / V under a left window: the pages wholly before each segment's window hold NaN (codes and scales),
+    and every offered plan stores the bytes the dense K / V rows store. A masked key gets P = +0, but 0 * a NaN read
+    from such a page (a raw value or its scale) would still reach O."""
+    for phase, (dense, paged) in _low_bit_window_runs(fmt, 128, page).items():
+        reference = dense.launch()
+        assert paged.plans, f"{phase}: no plan at page {page}"
+        for plan in paged.plans:
+            _assert_rows_equal(reference, paged.launch(plan), f"{fmt} {phase}, page {page}, plan {paged.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L0
