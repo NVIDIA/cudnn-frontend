@@ -559,7 +559,8 @@ def test_small_pages_keep_a_4gib_page_pitch():
 
 
 def _check_small_pages_window(d, page):
-    """Pools of 1, 2 and 4 keys per page (the swap-AB placement's gather stage) under a left band bound: the pages wholly
+    """Pools of 1, 2 and 4 keys per page (the swap-AB placement's gather stage; at D128 also the single-Q body's warp
+    gather, which serves the verify-width step) under a left band bound: the pages wholly
     before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
     key gets P = +0, but 0 * NaN read from such a page would still reach O."""
     if _SM not in (100, 103):
@@ -571,6 +572,8 @@ def _check_small_pages_window(d, page):
         "decode": [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517)],
         "multi-token decode": [(0, n - 4, n), (1, 513, 517)],
     }
+    if d == 128:
+        steps["verify width"] = [(0, n - 64, n), (1, 453, 517)]
     for phase, segments in steps.items():
         reference = _dense(reqs, segments, d, dtype, window=window).launch()
         small = _dense(reqs, segments, d, dtype, window=window, page=page, nan_before_window=True)

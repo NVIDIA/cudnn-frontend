@@ -179,6 +179,7 @@ from cudnn.frost.tile_dsl.tma import (
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
+    swa_first_page,
     apply_mask_chunk,
     MASK_NONE,
     MASK_SWA,
@@ -894,11 +895,12 @@ def _select_i32(cond, a, b):
 
 
 @cute.jit
-def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, kv_tile, mbar_ptr):
+def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar_ptr):
     """TMA_GATHER: this lane's 16 B copies of one K or V tile, then its ``cp.async.mbarrier.arrive.noinc`` on ``mbar_ptr``.
 
     Writes the SW128 layout the row boxes write: key ``k``, granule ``g`` of 64-element subtile ``s`` at element
-    ``s * TILE_N * 64 + k * 64 + 8 * (g ^ k % 8)``. A key past the live pages copies zero bytes (zero fill, as TMA OOB).
+    ``s * TILE_N * 64 + k * 64 + 8 * (g ^ k % 8)``. A key past the live pages, or on a page before ``first_page_b`` (wholly
+    before a sliding window: 0 * NaN from a recycled page would still reach O), copies zero bytes (zero fill, as TMA OOB).
     The tile's page ids load coalesced (lane l holds slots l, l + 32, ...) and reach each copy by shuffle: a page-id
     load per copy would sit between the copies and serialize them.
     """
@@ -918,7 +920,7 @@ def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_id
     held = []
     for r in cutlass.range_constexpr(TMA_GATHER_SLOT_REGS):
         slot = slot0 + lane + cutlass.Int32(32 * r)
-        live = slot < n_pages_b
+        live = (slot >= first_page_b) & (slot < n_pages_b)
         held.append(_select_i32(live, cutlass.Int32(bt[batch_idx, _select_i32(live, slot, cutlass.Int32(0))]), cutlass.Int32(-1)))
     dst_lane = slot_addr + ((sub * cutlass.Int32(CFG.TILE_N * 64) + key_off * cutlass.Int32(64)) * cutlass.Int32(2)).to(cutlass.Int64)
     for i in cutlass.range_constexpr(TMA_GATHER_KEYS_PER_LANE):
@@ -1117,8 +1119,10 @@ def _tmaldg_warp_group(
     # Paged KV: this batch's live page count bounds the block-table walk (MASK_PADDED
     # is mandatory under PAGED_KV, so eff_seqlen_kv is always defined here).
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1222,6 +1226,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         bars.mb_k_full[kv_state.idx].smem_ptr,
                     )
@@ -1259,6 +1264,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         bars.mb_v_full[kv_state.idx].smem_ptr,
                     )
@@ -1326,6 +1332,7 @@ def _tmaldg_warp_group(
             kv_right = bounds_next.right
             if cutlass.const_expr(PAGED_KV):
                 n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     if cutlass.const_expr(MIXED_FP8_KV):
         # Stop the converters: an empty raw K slot whose command word reads 0.
