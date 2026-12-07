@@ -114,12 +114,20 @@ def _plan(graph, index):
     offered = list(family_for(graph).offered_ids(graph).items())
     extra = index - count
     if extra >= len(offered) * len(_KNOB_GRID):
-        raise IndexError
+        raise _Exhausted
     name, engine_id = offered[extra // len(_KNOB_GRID)]
     knobs = _KNOB_GRID[extra % len(_KNOB_GRID)]
     graph.create_execution_plan(engine_id, knobs)
     graph.select_plan(graph.get_execution_plan_count() - 1)
     return {str(k).split(".")[-1]: v for k, v in knobs.items()}
+
+
+class _Exhausted(Exception):
+    """Raised only past the last plan: every other exception is a result of the plan under test."""
+
+
+class _ExecuteFailed(RuntimeError):
+    """The plan built, then executing it raised: a failure, never a decline."""
 
 
 class _Skipped(Exception):
@@ -250,8 +258,11 @@ def _run(case, data, pads, index):
         raise _Skipped(name)
     if os.environ.get("PADDED_AUDIT_TRACE"):
         print(f"TRACE execute {name} knobs={knobs} padded={pads is _PADS}", flush=True)
-    g.execute(vp, workspace)
-    torch.cuda.synchronize()
+    try:
+        g.execute(vp, workspace)
+        torch.cuda.synchronize()
+    except Exception as e:  # noqa: BLE001
+        raise _ExecuteFailed(f"{type(e).__name__}: {e}") from e
     return stor, geom, name, knobs
 
 
@@ -332,7 +343,7 @@ def _enumerate(case, data):
         assert index < 4000, "plan enumeration did not terminate after 4000 plans"
         try:
             stor, geom, name, knobs = _run(case, data, _PADS, index)
-        except IndexError:
+        except _Exhausted:
             break
         except _GraphLevel as e:
             cause = e.__cause__

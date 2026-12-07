@@ -45,7 +45,11 @@ _KNOB_GRID = [
 
 
 class _Exhausted(Exception):
-    pass
+    """Raised only past the last plan."""
+
+
+class _GraphLevel(Exception):
+    """The graph failed before any plan was selected; every index would fail the same way."""
 
 
 def _starts(lens, pads, lead):
@@ -129,9 +133,12 @@ def _build(index, lens_q, data, d_qk, d_v, h, hkv, mask, stats, page):
     if stats:
         st.set_output(True).set_dim([b, h, s_q, 1]).set_stride([s_q * h, 1, h, 1]).set_data_type(cudnn.data_type.FLOAT).set_ragged_offset(n["ro_stats"])
         n["stats"] = st
-    g.validate()
-    g.build_operation_graph()
-    g.create_execution_plans([cudnn.heur_mode.A])
+    try:
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A])
+    except Exception as e:  # noqa: BLE001
+        raise _GraphLevel(e) from e
     count = g.get_execution_plan_count()
     if index < count:
         g.select_plan(index)
@@ -222,6 +229,13 @@ def _audit(monkeypatch, lens_kind, mask, dims, h, hkv, dtype, stats, page):
         try:
             g, n = _build(index, lens_q, data, d_qk, d_v, h, hkv, mask, stats, page)
         except _Exhausted:
+            break
+        except _GraphLevel as e:
+            cause = e.__cause__
+            if isinstance(cause, _DECLINES):
+                declined.append((index, f"graph {type(cause).__name__}: {str(cause)[:100]}"))
+            else:
+                wrong.append((index, "?", f"graph untyped {type(cause).__name__}: {str(cause)[:160]}"))
             break
         except _DECLINES as e:
             declined.append((index, f"{type(e).__name__}: {str(e)[:100]}"))

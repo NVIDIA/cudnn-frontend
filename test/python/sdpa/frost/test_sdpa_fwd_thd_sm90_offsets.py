@@ -70,6 +70,7 @@ def _run_padded_full(
     handles=False,
     sink=False,
     runtime_scale=False,
+    cu_offsets=False,
 ):
     """Build and execute a padded THD forward graph on the SM90 row; returns the packed Q/K/V,
     the O (and Stats) storage and the per-port geometry. ``stats`` is None, ``"token_major"``
@@ -77,7 +78,10 @@ def _run_padded_full(
     rewrite a port's offset values after the geometry is laid out; ``lead`` gives a port empty
     rows before its first sequence; ``slack`` adds spare rows to every buffer. The fourth value
     is None, or with ``handles`` the graph, its variant pack, workspace, offset and length tensors
-    and token strides, for a caller that re-executes or captures the plan."""
+    and token strides, for a caller that re-executes or captures the plan. ``cu_offsets`` declares the lengths as
+    ``cu_seq_len_q/kv`` and binds those same tensors as every port's offsets (in tokens, so ``pads`` must be empty).
+    A failure after the plan is built raises ``ExecuteFailed``."""
+    assert not (cu_offsets and any(any(p) for p in pads.values())), "cu_seq_len offsets are the packed prefixes"
     dev = "cuda"
     gen = torch.Generator(device=dev).manual_seed(seed)
     b = len(lens_q)
@@ -113,8 +117,20 @@ def _run_padded_full(
 
     ro_type = {torch.int32: cudnn.data_type.INT32, torch.int64: cudnn.data_type.INT64}[offset_dtype]
     ro_by_port, ts_by_port = {}, {}
+    cu = {}
+    if cu_offsets:
+        for side, lens in (("q", lens_q), ("kv", lens_kv)):
+            vals = torch.tensor([0] + lens, dtype=torch.int32, device=dev).cumsum(0, dtype=torch.int32).view(b + 1, 1, 1, 1)
+            cu[side] = (g.tensor_like(vals), vals)
+            vp[cu[side][0]] = vals
 
     def ragged(port, x, ts):
+        if cu_offsets:
+            node, vals = cu["kv" if port in ("k", "v") else "q"]
+            x.set_ragged_offset(node)
+            x.set_ragged_offset_multiplier(ts)
+            ro_by_port[port], ts_by_port[port] = vals, ts
+            return
         vals = geom[port][0] + [geom[port][1]]
         if edit_offsets is not None:
             vals = edit_offsets(port, vals)
@@ -134,9 +150,13 @@ def _run_padded_full(
         vp[t[port]] = stor[port]
     slq = torch.tensor(lens_q, dtype=torch.int32, device=dev).view(b, 1, 1, 1)
     slk = torch.tensor(lens_kv, dtype=torch.int32, device=dev).view(b, 1, 1, 1)
-    sq, skv = g.tensor_like(slq), g.tensor_like(slk)
-    vp[sq], vp[skv] = slq, slk
-    sink_kw = {}
+    if cu_offsets:
+        lens_kw = dict(cu_seq_len_q=cu["q"][0], cu_seq_len_kv=cu["kv"][0])
+    else:
+        sq, skv = g.tensor_like(slq), g.tensor_like(slk)
+        vp[sq], vp[skv] = slq, slk
+        lens_kw = dict(seq_len_q=sq, seq_len_kv=skv)
+    sink_kw, sink_t = {}, None
     if sink:
         sink_t = torch.randn(1, h_q, 1, 1, generator=torch.Generator(device=dev).manual_seed(seed + 1), device=dev, dtype=torch.float32)
         sink_node = g.tensor_like(sink_t)
@@ -156,8 +176,7 @@ def _run_padded_full(
         generate_stats=stats is not None,
         attn_scale=attn_scale,
         use_padding_mask=True,
-        seq_len_q=sq,
-        seq_len_kv=skv,
+        **lens_kw,
         **_mask_graph_kwargs(mask),
         **sink_kw,
     )
@@ -184,11 +203,18 @@ def _run_padded_full(
     g.check_support()
     g.build_plans()
     workspace = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
-    g.execute(vp, workspace)
-    torch.cuda.synchronize()
+    try:
+        g.execute(vp, workspace)
+        torch.cuda.synchronize()
+    except Exception as e:  # noqa: BLE001  a built plan that fails is never a decline
+        raise ExecuteFailed(f"{type(e).__name__}: {e}") from e
     if handles:
-        return packed, stor, geom, SimpleNamespace(g=g, vp=vp, workspace=workspace, ro=ro_by_port, ts=ts_by_port, slq=slq, slk=slk)
+        return packed, stor, geom, SimpleNamespace(g=g, vp=vp, workspace=workspace, ro=ro_by_port, ts=ts_by_port, slq=slq, slk=slk, sink=sink_t)
     return packed, stor, geom, None
+
+
+class ExecuteFailed(RuntimeError):
+    """The plan built, then executing it raised."""
 
 
 def _run_padded(*args, **kwargs):
@@ -196,10 +222,10 @@ def _run_padded(*args, **kwargs):
     return _run_padded_full(*args, **kwargs)[:3]
 
 
-def _check(lens_q, lens_kv, packed, stor, geom, mask, stats=None, skip=()):
+def _check(lens_q, lens_kv, packed, stor, geom, mask, stats=None, skip=(), sinks=None):
     """Every sequence's O (and Stats) rows at its origin; nothing written outside them.
     Sequences in ``skip`` (deliberately bad offsets) are not compared, but their rows still
-    count as live."""
+    count as live. ``sinks`` is the graph's (1, H_q, 1, 1) sink tensor, if any."""
     o_starts = geom["o"][0]
     cu_q, cu_k = 0, 0
     live = torch.zeros(stor["o"].shape[0], dtype=torch.bool, device=stor["o"].device)
@@ -213,7 +239,7 @@ def _check(lens_q, lens_kv, packed, stor, geom, mask, stats=None, skip=()):
             qb = packed["q"][cu_q : cu_q + nq].permute(1, 0, 2).unsqueeze(0)
             kb = packed["k"][cu_k : cu_k + nkv].permute(1, 0, 2).unsqueeze(0)
             vb = packed["v"][cu_k : cu_k + nkv].permute(1, 0, 2).unsqueeze(0)
-            ref, lse_ref = _ref_sdpa_full(qb, kb, vb, scale=1.0 / math.sqrt(_D), return_stats=True, **_mask_ref_kwargs(mask))
+            ref, lse_ref = _ref_sdpa_full(qb, kb, vb, scale=1.0 / math.sqrt(_D), sinks=sinks, return_stats=True, **_mask_ref_kwargs(mask))
             got = stor["o"][o_starts[i] : o_starts[i] + nq].permute(1, 0, 2).unsqueeze(0)
             torch.testing.assert_close(got, ref, atol=5e-2, rtol=3e-2, msg=f"sequence {i}")
             if stats is not None:
