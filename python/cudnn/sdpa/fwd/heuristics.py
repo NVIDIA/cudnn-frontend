@@ -4515,7 +4515,7 @@ def _recommend_batch_invariant(kind, facts, offered):
 
     The class fixes every rounded operation, so each set below computes the same bits: only the placements vary --
     PackGQA (row-local), the scheduler order and KV_CHUNK_SPLIT. GQA queries lead packed (on SM90 only short ones); a
-    causal dense graph leads with its load-balancing order; the split placement (one absolute chunk per CTA, then the
+    causal graph leads with its load-balancing order; the split placement (one absolute chunk per CTA, then the
     ordered fixup) leads when the fused grid fills at most half the SMs (a third for prefill units of more than 128 rows,
     which also need enough chunks per unit).
     """
@@ -4548,8 +4548,8 @@ def _recommend_batch_invariant(kind, facts, offered):
             packs = [True, False] if facts.s_q < 64 or owner is not _sm90_bi else [False, True]
         scheds = [SCHED_NATURAL]
         # A causal prefill leads with its load-balancing order; a decode-shaped query (one tile of rows) has no imbalance
-        # to balance and keeps the natural order.
-        if not facts.thd and (facts.causal or facts.right_band_widening) and facts.s_q * (facts.h_q // facts.h_kv) > tile_m:
+        # to balance and keeps the natural order. The SM90 body walks THD units with the natural decoder only.
+        if (facts.causal or facts.right_band_widening) and facts.s_q * (facts.h_q // facts.h_kv) > tile_m and not (facts.thd and owner is _sm90_bi):
             scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2), SCHED_NATURAL]))
         # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid fills at most
         # half the SMs. Past that it stays an alternative only while its FP32 partials fit BI_SPLIT_ALTERNATIVE_BYTES
