@@ -4513,7 +4513,7 @@ def _recommend_batch_invariant(kind, facts, offered):
 
     The class fixes every rounded operation, so each set below computes the same bits: only the placements vary --
     PackGQA (row-local), the scheduler order and KV_CHUNK_SPLIT. Short GQA queries lead packed, longer ones unpacked; a
-    causal dense graph leads with its load-balancing order; the split placement (one absolute chunk per CTA, then the
+    causal graph leads with its load-balancing order; the split placement (one absolute chunk per CTA, then the
     ordered fixup) leads when the fused grid fills at most half the SMs.
     """
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
@@ -4522,6 +4522,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     from .kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_bi_quad
     from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap
     from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead
+    from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi
 
     # Per class owner: (tile rows, tile keys, the split placement's domain).
     owners = {
@@ -4530,6 +4531,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         _sm100_bi_quad.NAME: (_sm100_bi_quad, 128, 128, _sm100_bi_quad.split_domain),
         _sm100_bi_swap.NAME: (_sm100_bi_swap, _sm100_bi_swap.QUERY_TILE, 128, _sm100_bi_swap.split_domain),
         _sm100_bi_lookahead.NAME: (_sm100_bi_lookahead, _sm100_bi_lookahead.QUERY_TILE, 128, _sm100_bi_lookahead.split_domain),
+        _sm107_bi.NAME: (_sm107_bi, 128, 128, _sm107_bi.split_domain),
     }
     out = []
     for spec in ENGINE_SPECS:
@@ -4542,8 +4544,8 @@ def _recommend_batch_invariant(kind, facts, offered):
             packs = [True, False] if facts.s_q < 64 else [False, True]
         scheds = [SCHED_NATURAL]
         # A causal prefill leads with its load-balancing order; a decode-shaped query (one tile of rows) has no imbalance
-        # to balance and keeps the natural order.
-        if not facts.thd and (facts.causal or facts.right_band_widening) and facts.s_q * (facts.h_q // facts.h_kv) > tile_m:
+        # to balance and keeps the natural order. The SM90 body walks THD units with the natural decoder only.
+        if (facts.causal or facts.right_band_widening) and facts.s_q * (facts.h_q // facts.h_kv) > tile_m and not (facts.thd and owner is _sm90_bi):
             scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2), SCHED_NATURAL]))
         # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid fills at most
         # half the SMs. Past that it stays an alternative only while its FP32 partials fit BI_SPLIT_ALTERNATIVE_BYTES

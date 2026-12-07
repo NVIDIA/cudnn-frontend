@@ -188,6 +188,7 @@ def host_thd(
     max_sq: cutlass.Int64,
     max_skv: cutlass.Int64,
     stats_head_stride: cutlass.Int64,
+    batch: cutlass.Int64,
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
     v_ptr: cute.Pointer,
@@ -217,7 +218,7 @@ def host_thd(
     stream: driver.CUstream,
     diag_delete_dq_reduce_add: cutlass.Constexpr[bool] = False,
 ):
-    batch, heads, token_major = config
+    heads, token_major = config
     q, k, v = _io(q_ptr, t_q_phys, heads), _io(k_ptr, t_kv_phys, heads), _io(v_ptr, t_kv_phys, heads)
     o, do = _io(o_ptr, t_q_phys, heads), _io(do_ptr, t_q_phys, heads)
     dq, dk, dv = _io(dq_ptr, t_q_phys, heads), _io(dk_ptr, t_kv_phys, heads), _io(dv_ptr, t_kv_phys, heads)
@@ -256,7 +257,7 @@ def host_thd(
 
 
 def compile_host_thd(config, origin_specs, origin_dtypes, dtype, causal, sm, *, diag_delete_dq_reduce_add=False):
-    """Capacities and bounds are runtime scalars, never artifact key values.
+    """The batch, capacities and bounds are runtime scalars, never artifact key values.
 
     ``diag_delete_dq_reduce_add`` (DIAGNOSTIC, default False) renders the shipped kernels under the unchanged cache key; the
     armed build (dQ stays zero by design) is keyed apart so it can never be served to a default plan."""
@@ -272,7 +273,7 @@ def compile_host_thd(config, origin_specs, origin_dtypes, dtype, causal, sm, *, 
     ]
     return compile_cached(
         host_thd,
-        *([cutlass.Int64(0)] * 7),
+        *([cutlass.Int64(0)] * 8),
         *args,
         cutlass.Int64(0),
         cutlass.Float32(1),
@@ -303,6 +304,7 @@ def host_grouped_thd(
     max_sq: cutlass.Int64,
     max_skv: cutlass.Int64,
     stats_head_stride: cutlass.Int64,
+    batch: cutlass.Int64,
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
     v_ptr: cute.Pointer,
@@ -333,7 +335,7 @@ def host_grouped_thd(
     diag_delete_dq_reduce_add: cutlass.Constexpr[bool] = False,
     dkv_fp32: cutlass.Constexpr[bool] = False,
 ):
-    batch, heads, kv_heads, token_major = config
+    heads, kv_heads, token_major = config
     q, k, v = _io(q_ptr, t_q_phys, heads), _io(k_ptr, t_kv_phys, kv_heads), _io(v_ptr, t_kv_phys, kv_heads)
     o, do = _io(o_ptr, t_q_phys, heads), _io(do_ptr, t_q_phys, heads)
     dq, dk, dv = _io(dq_ptr, t_q_phys, heads), _io(dk_ptr, t_kv_phys, kv_heads), _io(dv_ptr, t_kv_phys, kv_heads)
@@ -399,7 +401,7 @@ def host_grouped_thd(
 
 
 def compile_host_grouped_thd(config, origin_specs, origin_dtypes, dtype, causal, sm, *, diag_delete_dq_reduce_add=False, dkv_accum=None):
-    """Capacities and bounds are runtime scalars, never artifact key values.
+    """The batch, capacities and bounds are runtime scalars, never artifact key values.
 
     ``diag_delete_dq_reduce_add`` (DIAGNOSTIC, default False) renders the shipped kernels under the unchanged cache key; the
     armed build (dQ stays zero by design) is keyed apart so it can never be served to a default plan.  ``dkv_accum`` (the op-level
@@ -408,7 +410,7 @@ def compile_host_grouped_thd(config, origin_specs, origin_dtypes, dtype, causal,
     form = resolve_dkv_accum(dkv_accum)
     fp32 = dkv_accum_fp32(form)
     if fp32:
-        validate_fp32_accum_fits(config[1], config[2])
+        validate_fp32_accum_fits(config[0], config[1])
     key = ("sdpa_bwd_sm100_d128_grouped_thd", GROUPED_ABI_VERSION, config, origin_specs, origin_dtypes, str(dtype), bool(causal), sm)
     if diag_delete_dq_reduce_add:
         key += ("diag_delete_dq_reduce_add",)
@@ -423,7 +425,7 @@ def compile_host_grouped_thd(config, origin_specs, origin_dtypes, dtype, causal,
     ]
     return compile_cached(
         host_grouped_thd,
-        *([cutlass.Int64(0)] * 7),
+        *([cutlass.Int64(0)] * 8),
         *args,
         cutlass.Int64(0),
         cutlass.Float32(1),
