@@ -3622,6 +3622,8 @@ def compile(  # noqa: A001
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
+        # Template params in the key carry every device fact this kernel uses; SM count and L2 are not baked.
+        portable=True,
         symbol="frost_sdpa_fwd_decode",
         thd_origin_ptrs=(
             tuple(P(cutlass.Int64 if spec[3] == 64 else cutlass.Int32, spec[3] // 8) if spec is not None else None for spec in thd_origin_specs)
