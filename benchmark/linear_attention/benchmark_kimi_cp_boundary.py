@@ -155,7 +155,7 @@ def evaluate_routes(records, options):
 
 
 def step(xs, dy, plan):
-    _, s = kda_cp_forward(*xs, plan=plan)
+    _, s = kda_cp_forward(*xs, plan=plan, safe_gate=False)
     kda_cp_backward(dy, s)
     if plan.compact_pieces is not None:
         return sum(m.nbytes for _, _, m in s.frames.values() if m is not None)

@@ -181,7 +181,7 @@ class BoundaryExchange:
         run_state_chain(chain, 1, update, transition, states, seed, tail, None, torch.cuda.current_stream(self.device).cuda_stream)
         return tail, states if states is not None else seed
 
-    def forward(self, inputs, plan, scale, cadence):
+    def forward(self, inputs, plan, scale, cadence, gate):
         from . import ops
         from .kimi_cp import Saved
         from .ops.kda import run_kda_fwd
@@ -197,7 +197,7 @@ class BoundaryExchange:
             interval = 0 if run.single_chunk else cadence
             q, k, v, g, beta = (x[run.tokens] for x in inputs)
             if role == "middle":
-                h, m = ops.kimi_delta_attention_summary(k, v, g, beta, run.cu, plan_name="kda_summary_frost")
+                h, m = ops.kimi_delta_attention_summary(k, v, g, beta, run.cu, plan_name="kda_summary_frost", **gate)
                 self.forward_summary_tokens += len(k)
             incoming = None
             if role in ("middle", "end"):
@@ -220,6 +220,7 @@ class BoundaryExchange:
                 output_final_state=role == "start",
                 checkpoint_every_n_tokens=interval,
                 output_buffer=output[run.tokens],
+                **gate,
             )
             if role == "start":
                 if self.batched and seed is not None:
@@ -231,7 +232,8 @@ class BoundaryExchange:
             work.wait()
         return output, Saved(inputs, plan, None, None, scale, cadence, torch.cuda.current_stream(self.device), piece_transitions=m, frames=frames)
 
-    def backward(self, dout, saved):
+    def backward(self, dout, saved, parameter_grads):
+        from .kimi_cp import _accumulate_gate_grads
         from . import ops
         from .ops.kda import _run_kda_bwd_into
 
@@ -247,7 +249,7 @@ class BoundaryExchange:
             seed, checkpoints = saved.frames[run.tokens.start]
             if role == "middle":
                 grad = ops.kimi_delta_attention_summary_bwd(
-                    q, k, g, beta, dy, run.cu, scale=saved.scale, plan_name="kda_summary_frost", checkpoint_every_n_tokens=saved.cadence
+                    q, k, g, beta, dy, run.cu, scale=saved.scale, plan_name="kda_summary_frost", checkpoint_every_n_tokens=saved.cadence, **saved.gate
                 )
                 self.backward_summary_tokens += len(q)
             terminal = None
@@ -273,7 +275,9 @@ class BoundaryExchange:
                 d_final_state=terminal if role == "middle" else _pad_state(terminal, run, last=True),
                 state_checkpoints=checkpoints,
                 checkpoint_every_n_tokens=interval,
+                **saved.gate,
             )
+            _accumulate_gate_grads(parameter_grads, result)
             if role == "end":
                 if self.batched and end is not None:
                     recv = self.exchange(-1, end, result[5][:1], plan)

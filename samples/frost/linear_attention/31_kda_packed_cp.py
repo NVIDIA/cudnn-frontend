@@ -54,9 +54,9 @@ def run(layout, device):
     shape = (tokens, 2, 128)
     q, k = (torch.nn.functional.normalize(torch.randn(shape, generator=generator, device="cpu"), dim=-1).bfloat16() for _ in range(2))
     v, dout = (torch.randn(shape, generator=generator, device="cpu").bfloat16() for _ in range(2))
-    gates = torch.empty(shape, device="cpu").uniform_(0.9, 1.0, generator=generator).log()
+    gate_logits = torch.randn(shape, generator=generator, device="cpu") - 4.0
     beta = torch.rand(shape[:2], generator=generator, device="cpu")
-    inputs = [x.to(device) for x in (q, k, v, gates, beta)]
+    inputs = [x.to(device) for x in (q, k, v, gate_logits, beta)]
     dout = dout.to(device)
 
     plan = prepare_kda_cp(global_offsets, group)
@@ -68,7 +68,7 @@ def run(layout, device):
 
     for x in inputs:
         x.requires_grad_()
-    reference = kimi_delta_attention(*inputs, global_offsets.to(device), scale=128**-0.5, plan_name="kda_frost")[0]
+    reference = kimi_delta_attention(*inputs, global_offsets.to(device), scale=128**-0.5, safe_gate=True, plan_name="kda_frost")[0]
     reference_grads = torch.autograd.grad(reference, inputs, dout)
     errors = []
     for actual, whole in zip((output, *gradients), (reference, *reference_grads), strict=True):

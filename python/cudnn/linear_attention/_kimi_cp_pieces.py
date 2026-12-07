@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
-from .kimi_cp import _local_batches
+from .kimi_cp import _accumulate_gate_grads, _local_batches
 
 
 class PieceScan:
@@ -108,27 +108,27 @@ class PieceExchange(PieceScan):
         if size * self.capacity * 2 * 128 > slab and len(bounds) > 2:
             self.compact = CompactPieces(bounds, cuts, rank_bases, rank, device)
 
-    def forward(self, inputs, plan, scale, cadence):
+    def forward(self, inputs, plan, scale, cadence, gate):
         from . import ops
 
         q, k, v, g, beta = inputs
-        h, m = ops.kimi_delta_attention_summary(k, v, g, beta, self.cu, plan_name="kda_summary_frost")
+        h, m = ops.kimi_delta_attention_summary(k, v, g, beta, self.cu, plan_name="kda_summary_frost", **gate)
         seed = self.fold(self.gather(h, plan), self.gather(m, plan), False)
         # A view into a document-wide fold would retain remote ranks' entry states until backward.
         if seed.untyped_storage().nbytes() > seed.nbytes:
             seed = seed.clone()
-        out = ops.kimi_delta_attention(q, k, v, g, beta, self.cu, scale, initial_state=seed, plan_name="kda_frost", checkpoint_every_n_tokens=cadence)
+        out = ops.kimi_delta_attention(q, k, v, g, beta, self.cu, scale, initial_state=seed, plan_name="kda_frost", checkpoint_every_n_tokens=cadence, **gate)
         return out[0], seed, out[2] if cadence else None, m
 
-    def backward(self, dout, saved):
+    def backward(self, dout, saved, parameter_grads):
         from . import ops
 
         q, k, _, g, beta = saved.inputs
         grad = ops.kimi_delta_attention_summary_bwd(
-            q, k, g, beta, dout, self.cu, scale=saved.scale, plan_name="kda_summary_frost", checkpoint_every_n_tokens=saved.cadence
+            q, k, g, beta, dout, self.cu, scale=saved.scale, plan_name="kda_summary_frost", checkpoint_every_n_tokens=saved.cadence, **saved.gate
         )
         end = self.fold(self.gather(grad, saved.plan), self.gather(saved.piece_transitions, saved.plan), True)
-        return torch.ops.cudnn.kimi_delta_attention_bwd(
+        result = torch.ops.cudnn.kimi_delta_attention_bwd(
             dout,
             *saved.inputs,
             self.cu,
@@ -138,7 +138,10 @@ class PieceExchange(PieceScan):
             d_final_state=end,
             state_checkpoints=saved.checkpoints,
             checkpoint_every_n_tokens=saved.cadence,
-        )[:5]
+            **saved.gate,
+        )
+        _accumulate_gate_grads(parameter_grads, result)
+        return result[:5]
 
 
 @dataclass
@@ -158,7 +161,7 @@ class RankSummaryBlocks:
             cu = torch.tensor([x - batch[0] for x in batch], dtype=torch.int32, device=device)
             self.blocks.append(PieceBlock(slice(batch[0], batch[-1]), cu, None, short))
 
-    def apply(self, inputs, plan, scale, cadence, rows, transitions, dout=None, saved=None):
+    def apply(self, inputs, plan, scale, cadence, rows, transitions, dout=None, saved=None, *, gate, parameter_grads=None):
         from .kimi_cp import Saved
         from .ops.kda import _run_kda_bwd_into, run_kda_fwd
 
@@ -172,7 +175,7 @@ class RankSummaryBlocks:
             if reverse:
                 seed, checkpoints = saved.frames[i]
                 last = i == len(self.blocks) - 1
-                _run_kda_bwd_into(
+                result = _run_kda_bwd_into(
                     tuple(x[block.tokens] for x in outputs),
                     dout[block.tokens],
                     *local,
@@ -184,7 +187,9 @@ class RankSummaryBlocks:
                     following_state_grad=rows if last else None,
                     following_transition=transitions if last else None,
                     plan_name="kda_frost",
+                    **gate,
                 )
+                _accumulate_gate_grads(parameter_grads, result)
             else:
                 out = run_kda_fwd(
                     *local,
@@ -194,6 +199,7 @@ class RankSummaryBlocks:
                     preceding_transition=transitions if i == 0 else None,
                     checkpoint_every_n_tokens=interval,
                     output_buffer=outputs[0][block.tokens],
+                    **gate,
                     plan_name="kda_frost",
                 )
                 frames[i] = (out[3] if out[3].numel() else None, out[2] if interval else None)
@@ -243,7 +249,7 @@ class CompactPieces:
             for batch, short in _local_batches(ordinary):
                 append(batch, None, short)
 
-    def apply(self, inputs, plan, scale, cadence, dout=None, saved=None):
+    def apply(self, inputs, plan, scale, cadence, dout=None, saved=None, *, gate, parameter_grads=None):
         from . import ops
         from .kimi_cp import Saved
         from .ops.kda import _run_kda_bwd_into, run_kda_fwd
@@ -265,18 +271,18 @@ class CompactPieces:
                     m = empty
                 elif reverse:
                     update = ops.kimi_delta_attention_summary_bwd(
-                        q, k, g, beta, dout[block.tokens], block.cu, scale=scale, plan_name="kda_summary_frost", checkpoint_every_n_tokens=interval
+                        q, k, g, beta, dout[block.tokens], block.cu, scale=scale, plan_name="kda_summary_frost", checkpoint_every_n_tokens=interval, **gate
                     )
                     self.backward_summary_tokens += len(q)
                 else:
-                    update, m = ops.kimi_delta_attention_summary(k, v, g, beta, block.cu, plan_name="kda_summary_frost")
+                    update, m = ops.kimi_delta_attention_summary(k, v, g, beta, block.cu, plan_name="kda_summary_frost", **gate)
                     self.forward_summary_tokens += len(q)
                 rows, trans = block.scan.gather(update, plan), block.scan.gather(m, plan)
                 if block.cu is None:
                     continue
                 boundary = block.scan.fold(rows, trans, reverse)
             if reverse:
-                _run_kda_bwd_into(
+                result = _run_kda_bwd_into(
                     tuple(x[block.tokens] for x in outputs),
                     dout[block.tokens],
                     q,
@@ -291,7 +297,9 @@ class CompactPieces:
                     state_checkpoints=checkpoints,
                     checkpoint_every_n_tokens=interval,
                     plan_name="kda_frost",
+                    **gate,
                 )
+                _accumulate_gate_grads(parameter_grads, result)
             else:
                 if boundary is not None and boundary.untyped_storage().nbytes() > boundary.nbytes:
                     boundary = boundary.clone()
@@ -307,6 +315,7 @@ class CompactPieces:
                     checkpoint_every_n_tokens=interval,
                     plan_name="kda_frost",
                     output_buffer=outputs[0][block.tokens],
+                    **gate,
                 )
                 frames[i] = (boundary, out[2] if interval else None, m)
         if reverse:

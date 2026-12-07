@@ -289,13 +289,14 @@ class Saved:
     piece_transitions: torch.Tensor | None = None
     frames: dict | None = None
     beta_dtype: torch.dtype | None = None
+    gate: dict = field(default_factory=dict, repr=False)
     ready: torch.cuda.Event = field(init=False)
 
     def __post_init__(self):
         self.ready = self.stream.record_event()
 
 
-def _rank_boundary(plan, inputs, reverse, scale, cadence, dout=None):
+def _rank_boundary(plan, inputs, reverse, scale, cadence, gate, dout=None):
     from . import ops
 
     q, k, v, g, beta = inputs
@@ -312,13 +313,14 @@ def _rank_boundary(plan, inputs, reverse, scale, cadence, dout=None):
             plan_name="kda_summary_frost",
             output_transition=True,
             output_context=keep_context,
+            **gate,
             checkpoint_every_n_tokens=cadence,
         )
         h, m = summary[:2]
         context = summary[2] if keep_context else None
         peers = plan.layout.following
     else:
-        h, m = ops.kimi_delta_attention_summary(k, v, g, beta, plan.cu[-2:], plan_name="kda_summary_frost")
+        h, m = ops.kimi_delta_attention_summary(k, v, g, beta, plan.cu[-2:], plan_name="kda_summary_frost", **gate)
         peers = plan.layout.preceding
         context = None
     outputs = []
@@ -332,17 +334,15 @@ def _rank_boundary(plan, inputs, reverse, scale, cadence, dout=None):
 
 
 @torch.no_grad()
-def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tokens=None):
+def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tokens=None, safe_gate=True, gate_lower_bound=None, a_log=None, dt_bias=None):
     """Run explicit THD forward and return (output, per-invocation saved state).
 
-    Tested with BF16 Q/K/V, FP32 log gates and activated beta, equal 128-wide
+    Accepts BF16 Q/K/V, gate logits (or log gates with safe_gate=False) and activated beta, equal 128-wide
     heads, and checkpoint cadence 16. The smaller of Hq and Hv must divide the
     larger. Hk must equal either count, and output and dO have max(Hq, Hv) heads.
     Inputs remain live and unmodified through backward. Each process issues calls
     on its current CUDA stream in group order.
     """
-    from . import ops
-
     if plan.closed:
         raise ValueError("KDA CP plan is closed")
     tensors = (q, k, v, g, beta)
@@ -356,14 +356,24 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype or beta.dtype not in (q.dtype, torch.float32):
         raise ValueError("expected matching half-precision Q/K/V and IO-precision or FP32 beta")
     if g.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("expected FP16, BF16 or FP32 log gates")
+        raise ValueError("expected FP16, BF16 or FP32 gates")
+    if type(safe_gate) is not bool:
+        raise TypeError("safe_gate must be a bool")
+    gate = {}
+    if safe_gate:
+        for name, param, shape in (("a_log", a_log, (heads,)), ("dt_bias", dt_bias, (heads, 128))):
+            if param is not None and (param.device != q.device or param.dtype != torch.float32 or tuple(param.shape) != shape or not param.is_contiguous()):
+                raise ValueError(f"{name} must be contiguous FP32 on the input device with shape {shape}")
+        gate = dict(safe_gate=True, gate_lower_bound=gate_lower_bound, a_log=a_log, dt_bias=dt_bias)
+    elif any(x is not None for x in (a_log, dt_bias, gate_lower_bound)):
+        raise ValueError("gate parameters require safe_gate=True")
     scale = k.shape[-1] ** -0.5 if scale is None else scale
     cadence = 16 if checkpoint_every_n_tokens is None else checkpoint_every_n_tokens
     if type(cadence) is not int or cadence < 0 or cadence % 16:
         raise ValueError("checkpoint cadence must be zero or a positive multiple of 16")
     current = torch.cuda.current_stream(plan.cu.device)
     current.wait_event(plan.ready)
-    for tensor in (*tensors, *plan.offset_tensors):
+    for tensor in (*tensors, *plan.offset_tensors, *(p for p in (a_log, dt_bias) if p is not None)):
         tensor.record_stream(current)
     # Normalize TMA operands before any receive is posted. Aligned THD views
     # keep their storage. The scalar beta and dbeta adapters require four-byte alignment.
@@ -377,19 +387,27 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     else:
         beta = beta.contiguous()
     tensors = (q, k, v, g, beta)
-    boundary = plan.boundary_for_heads(heads)
+    out, saved = _forward(tensors, plan, scale, cadence, gate)
+    saved.gate = gate
+    return out, saved
+
+
+def _forward(tensors, plan, scale, cadence, gate):
+    from . import ops
+
+    boundary = plan.boundary_for_heads(tensors[3].shape[1])
     if boundary is not None:
-        return boundary.forward(tensors, plan, scale, cadence)
+        return boundary.forward(tensors, plan, scale, cadence, gate)
     if plan.compact_pieces is not None:
-        return plan.compact_pieces.apply(tensors, plan, scale, cadence)
+        return plan.compact_pieces.apply(tensors, plan, scale, cadence, gate=gate)
     if plan.piece_exchange is not None:
-        out, seed, ckpt, transitions = plan.piece_exchange.forward(tensors, plan, scale, cadence)
+        out, seed, ckpt, transitions = plan.piece_exchange.forward(tensors, plan, scale, cadence, gate)
         return out, Saved(tensors, plan, seed, ckpt, scale, cadence, torch.cuda.current_stream(plan.cu.device), transitions)
-    rows, trans, _ = _rank_boundary(plan, tensors, False, scale, cadence)
+    rows, trans, _ = _rank_boundary(plan, tensors, False, scale, cadence, gate)
     if plan.rank_blocks is not None:
-        return plan.rank_blocks.apply(tensors, plan, scale, cadence, rows, trans)
+        return plan.rank_blocks.apply(tensors, plan, scale, cadence, rows, trans, gate=gate)
     out, _, ckpt, seed = ops.kimi_delta_attention(
-        *tensors, plan.cu, scale, plan_name="kda_frost", preceding_state_update=rows, preceding_transition=trans, checkpoint_every_n_tokens=cadence
+        *tensors, plan.cu, scale, plan_name="kda_frost", preceding_state_update=rows, preceding_transition=trans, checkpoint_every_n_tokens=cadence, **gate
     )
     return out, Saved(tensors, plan, seed, ckpt, scale, cadence, torch.cuda.current_stream(plan.cu.device))
 
@@ -405,7 +423,7 @@ def _aligned_thd(tensor):
 
 @torch.no_grad()
 def kda_cp_backward(dO, saved):
-    """Return dq, dk, dv, dg, dbeta for this forward, including crossing-document gradients."""
+    """Differentiate this forward and accumulate optional gate parameter gradients over the local slab."""
     plan = saved.plan
     if plan.closed:
         raise ValueError("KDA CP plan is closed")
@@ -417,7 +435,7 @@ def kda_cp_backward(dO, saved):
         raise ValueError("dO must match the local KDA output")
     current = torch.cuda.current_stream(plan.cu.device)
     dO.record_stream(current)
-    for tensor in saved.inputs:
+    for tensor in (*saved.inputs, *(p for p in (saved.gate.get("a_log"), saved.gate.get("dt_bias")) if p is not None)):
         tensor.record_stream(current)
     if current != saved.stream:
         current.wait_event(saved.ready)
@@ -429,17 +447,34 @@ def kda_cp_backward(dO, saved):
                 if tensor is not None:
                     tensor.record_stream(current)
     dO = _aligned_thd(dO)
+    parameter_grads = [None, None] if saved.gate.get("a_log") is not None or saved.gate.get("dt_bias") is not None else None
+    grads = _backward(dO, saved, parameter_grads)
+    return (*grads, *parameter_grads) if parameter_grads is not None else grads
+
+
+def _accumulate_gate_grads(acc, result):
+    if acc is not None:
+        for i, grad in enumerate(result[6:8]):
+            if grad.numel():
+                if acc[i] is None:
+                    acc[i] = grad
+                else:
+                    acc[i].add_(grad)
+
+
+def _backward(dO, saved, parameter_grads):
+    plan = saved.plan
     boundary = plan.boundary_for_heads(saved.inputs[3].shape[1])
     if boundary is not None:
-        return boundary.backward(dO, saved)
+        return boundary.backward(dO, saved, parameter_grads)
     if plan.compact_pieces is not None:
-        return plan.compact_pieces.apply(saved.inputs, plan, saved.scale, saved.cadence, dO, saved)
+        return plan.compact_pieces.apply(saved.inputs, plan, saved.scale, saved.cadence, dO, saved, gate=saved.gate, parameter_grads=parameter_grads)
     if saved.piece_transitions is not None:
-        return plan.piece_exchange.backward(dO, saved)
-    rows, trans, ctx = _rank_boundary(plan, saved.inputs, True, saved.scale, saved.cadence, dO)
+        return plan.piece_exchange.backward(dO, saved, parameter_grads)
+    rows, trans, ctx = _rank_boundary(plan, saved.inputs, True, saved.scale, saved.cadence, saved.gate, dO)
     if plan.rank_blocks is not None:
-        return plan.rank_blocks.apply(saved.inputs, plan, saved.scale, saved.cadence, rows, trans, dO, saved)
-    return torch.ops.cudnn.kimi_delta_attention_bwd(
+        return plan.rank_blocks.apply(saved.inputs, plan, saved.scale, saved.cadence, rows, trans, dO, saved, gate=saved.gate, parameter_grads=parameter_grads)
+    result = torch.ops.cudnn.kimi_delta_attention_bwd(
         dO,
         *saved.inputs,
         plan.cu,
@@ -451,4 +486,7 @@ def kda_cp_backward(dO, saved):
         checkpoint_every_n_tokens=saved.cadence,
         plan_name="kda_frost",
         context=ctx,
-    )[:5]
+        **saved.gate,
+    )
+    _accumulate_gate_grads(parameter_grads, result)
+    return result[:5]

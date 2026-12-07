@@ -18,7 +18,7 @@ from kimi_cp_fp64_reference import packed_oracle, sampled_oracle
 
 
 def apply(xs, dy, plan):
-    o, s = kda_cp_forward(*xs, plan=plan)
+    o, s = kda_cp_forward(*xs, plan=plan, safe_gate=False)
     return (o, *kda_cp_backward(dy, s))
 
 
@@ -47,8 +47,8 @@ def check_frames(xs, dy, plan, a):
     dy2 = -dy
     a = tuple(x.clone() for x in a)
     b = tuple(x.clone() for x in apply(xs2, dy2, plan))
-    o1, s1 = kda_cp_forward(*xs, plan=plan)
-    o2, s2 = kda_cp_forward(*xs2, plan=plan)
+    o1, s1 = kda_cp_forward(*xs, plan=plan, safe_gate=False)
+    o2, s2 = kda_cp_forward(*xs2, plan=plan, safe_gate=False)
     consumer = torch.cuda.Stream()
     consumer.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(consumer):

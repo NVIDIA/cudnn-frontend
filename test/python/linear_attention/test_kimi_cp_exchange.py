@@ -190,9 +190,9 @@ def _check_default_head_dispatch(group, device, choose):
         v, dy = torch.randn_like(q), torch.randn_like(q)
         g, beta = -torch.rand_like(q, dtype=torch.float32), torch.rand(n, heads, device=device)
         fixed = _prepare_kda_cp(bounds, group, strategy="doc_boundary", pieces_per_rank=pieces)
-        expected, ctx = kda_cp_forward(q, k, v, g, beta, plan=fixed)
+        expected, ctx = kda_cp_forward(q, k, v, g, beta, safe_gate=False, plan=fixed)
         expected_grads = kda_cp_backward(dy, ctx)
-        result = kda_cp_forward(q, k, v, g, beta, plan=plan)
+        result = kda_cp_forward(q, k, v, g, beta, safe_gate=False, plan=plan)
         output, saved = result
         with _collective_checks(group):
             assert tuple(result.keys()) == ("output", "saved")
@@ -238,7 +238,8 @@ def _require_cp_frost(q, k, v, g, beta):
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-def test_grouped_kv_cp_backward_summary_frost():
+@pytest.mark.parametrize("mode", ["log_gates", "default", "parameters"])
+def test_grouped_kv_cp_backward_summary_frost(mode):
     """Check all CP routes against a grouped-KV FP64 recurrence on one or more ranks."""
     import os
 
@@ -255,7 +256,7 @@ def test_grouped_kv_cp_backward_summary_frost():
         if "RANK" in os.environ:
             store, rank, size = next(dist.rendezvous("env://"))
             # Other distributed tests can reuse torchrun's store in the same process.
-            store = dist.PrefixStore("test_grouped_kv_cp_backward_summary", store)
+            store = dist.PrefixStore(f"test_grouped_kv_cp_backward_summary_{mode}", store)
         else:
             store, rank, size = dist.HashStore(), 0, 1
         dist.init_process_group("nccl", store=store, rank=rank, world_size=size, device_id=device)
@@ -271,8 +272,25 @@ def test_grouped_kv_cp_backward_summary_frost():
         inputs = list(thd_tensors(case))
         for x in inputs:
             dist.broadcast(x, src=0)
-        leaves = [x.detach().double().requires_grad_() for x in inputs]
-        full, _ = kda_reference(*(x.unsqueeze(0) for x in leaves), cu_seqlens=case.cu)
+        safe_gate = mode != "log_gates"
+        gate = {} if safe_gate else {"safe_gate": False}
+        reference_gate = {}
+        parameters = ()
+        if safe_gate:
+            inputs[3] = inputs[3] - 3.0
+            heads = inputs[3].shape[1]
+        if mode == "parameters":
+            parameters = (torch.linspace(-0.1, 0.1, heads, device=device), torch.linspace(-0.2, 0.2, heads * 128, device=device).view(heads, 128))
+            gate = dict(safe_gate=True, gate_lower_bound=-3.5, a_log=parameters[0], dt_bias=parameters[1])
+        leaves = [x.detach().double().requires_grad_() for x in (*inputs, *parameters)]
+        if safe_gate:
+            reference_gate = dict(
+                safe_gate=True,
+                gate_lower_bound=gate.get("gate_lower_bound"),
+                a_log=leaves[-2] if parameters else torch.zeros(heads, device=device),
+                dt_bias=leaves[-1] if parameters else torch.zeros(heads, 128, device=device),
+            )
+        full, _ = kda_reference(*(x.unsqueeze(0) for x in leaves[:5]), cu_seqlens=case.cu, **reference_gate)
         reference = full.squeeze(0)
         dy = torch.randn(reference.shape, device=device, dtype=inputs[0].dtype)
         dist.broadcast(dy, src=0)
@@ -282,18 +300,21 @@ def test_grouped_kv_cp_backward_summary_frost():
         for options in ({}, {"strategy": "baseline"}, {"pieces_per_rank": 2}, {"strategy": "doc_boundary"}):
             plan = _prepare_kda_cp(case.cu.cpu(), dist.group.WORLD, **options) if options else prepare_kda_cp(case.cu.cpu(), dist.group.WORLD)
             try:
-                output, saved = kda_cp_forward(*local, plan=plan, checkpoint_every_n_tokens=16)
+                output, saved = kda_cp_forward(*local, plan=plan, checkpoint_every_n_tokens=16, **gate)
                 actual = (output, *kda_cp_backward(dy[slab], saved))
+                if parameters:
+                    for grad in actual[-2:]:
+                        dist.all_reduce(grad)
                 with _collective_checks(dist.group.WORLD):
                     for name, value, ref, dtype, limit in zip(
-                        ("output", "dq", "dk", "dv", "dg", "dbeta"),
+                        ("output", "dq", "dk", "dv", "dg", "dbeta", *(("d_a_log", "d_dt_bias") if parameters else ())),
                         actual,
                         expected,
-                        (inputs[0].dtype, *(x.dtype for x in inputs)),
-                        (0.02, *([0.05] * 5)),
+                        (inputs[0].dtype, *(x.dtype for x in (*inputs, *parameters))),
+                        (0.02, *([0.05] * len(leaves))),
                         strict=True,
                     ):
-                        target = ref.detach()[slab]
+                        target = ref.detach() if name in ("d_a_log", "d_dt_bias") else ref.detach()[slab]
                         assert value.dtype == dtype and value.shape == target.shape, (options, name, value.dtype, dtype, value.shape, target.shape)
                         error = (value.double() - target).norm() / target.norm().clamp_min(1e-12)
                         assert error <= limit, (options, name, error.item(), limit)
@@ -326,10 +347,10 @@ def _check_packed_head_dispatch(group, device, choose, route):
         v, dy = torch.randn_like(q), torch.randn_like(q)
         g, beta = -torch.rand_like(q, dtype=torch.float32), torch.rand(slab, heads, device=device)
         args = (q, k, v, g, beta)
-        ref, first = kda_cp_forward(*args, plan=plan)
+        ref, first = kda_cp_forward(*args, safe_gate=False, plan=plan)
         ref = ref.clone()
         grads = tuple(x.clone() for x in kda_cp_backward(dy, first))
-        out, second = kda_cp_forward(*args, plan=plan)
+        out, second = kda_cp_forward(*args, safe_gate=False, plan=plan)
         with _collective_checks(group):
             assert torch.equal(out, ref)
         frames.append((dy, second, grads))
@@ -396,7 +417,7 @@ def test_auto_distributed_replay(monkeypatch):
             group = dist.group.WORLD
 
             def execute(plan):
-                o, frame = kda_cp_forward(*xs[:5], plan=plan)
+                o, frame = kda_cp_forward(*xs[:5], safe_gate=False, plan=plan)
                 outputs = (o, *kda_cp_backward(xs[5], frame))
                 plan.close()
                 return outputs
@@ -435,11 +456,11 @@ def test_auto_distributed_replay(monkeypatch):
                 half_beta = torch.empty(64 * heads + 1, device=device, dtype=dtype)[1:].view(64, heads).copy_(beta[:, :heads])
                 operands = [x[:, :heads].to(dtype) for x in (q, k, v)] + [g[:, :heads]]
                 upstream = dy[:, :heads].to(dtype)
-                expected_out, ref = kda_cp_forward(*operands, half_beta.float(), plan=plan)
+                expected_out, ref = kda_cp_forward(*operands, half_beta.float(), safe_gate=False, plan=plan)
                 expected = (expected_out, *kda_cp_backward(upstream, ref))
                 if heads == 1 and dist.get_rank(group) == 1:
                     operands[0] = torch.empty_strided((64, 1, 128), (128, 129, 1), device=device, dtype=dtype).copy_(operands[0])
-                out, frame = kda_cp_forward(*operands, half_beta, plan=plan)
+                out, frame = kda_cp_forward(*operands, half_beta, safe_gate=False, plan=plan)
                 actual = (out, *kda_cp_backward(upstream, frame))
                 with _collective_checks(group):
                     if heads == 1 and dist.get_rank(group) == 1:
@@ -457,11 +478,11 @@ def test_auto_distributed_replay(monkeypatch):
             plan = _prepare_kda_cp(bounds, dist.group.WORLD, strategy="doc_boundary", pieces_per_rank=count)
             isolated_frames = []
             for values, upstream in ((v, dy), (-v, -dy)):
-                out, saved = kda_cp_forward(q, k, values, g, beta, plan=plan)
+                out, saved = kda_cp_forward(q, k, values, g, beta, safe_gate=False, plan=plan)
                 isolated_frames.append(out.clone())
                 isolated_frames.extend(grad.clone() for grad in kda_cp_backward(upstream, saved))
-            first, saved_first = kda_cp_forward(q, k, v, g, beta, plan=plan)
-            second, saved_second = kda_cp_forward(q, k, -v, g, beta, plan=plan)
+            first, saved_first = kda_cp_forward(q, k, v, g, beta, safe_gate=False, plan=plan)
+            second, saved_second = kda_cp_forward(q, k, -v, g, beta, safe_gate=False, plan=plan)
             consumer = torch.cuda.Stream()
             consumer.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(consumer):
@@ -490,7 +511,7 @@ def test_auto_distributed_replay(monkeypatch):
         reference = None
         for split in (None, 0.5):
             plan = _prepare_kda_cp(torch.tensor(bounds), dist.group.WORLD, strategy="doc_boundary", boundary_split=split)
-            out, frame = kda_cp_forward(*data, plan=plan)
+            out, frame = kda_cp_forward(*data, safe_gate=False, plan=plan)
             values = (out, *kda_cp_backward(dy, frame))
             plan.close()
             if reference is None:
@@ -508,7 +529,7 @@ def test_auto_distributed_replay(monkeypatch):
                 plan = _prepare_kda_cp(bounds, dist.group.WORLD, **options)
                 passed = torch.ones((), dtype=torch.int32, device=device)
                 for _ in range(2):
-                    out, frame = kda_cp_forward(*data[:5], plan=plan)
+                    out, frame = kda_cp_forward(*data[:5], safe_gate=False, plan=plan)
                     # A sum-like, zero-stride gradient and a dense gradient must agree.
                     upstream = data[-1].new_ones(()).expand_as(out)
                     values = (out, *kda_cp_backward(upstream if _ == 0 else upstream.contiguous(), frame))
@@ -682,7 +703,7 @@ def test_cp_exact_impulse_golden(dtype):
                         q_view = q.new_empty(q.numel() + 1)[1:].view_as(q).copy_(q)
                     else:
                         q_view = q.new_empty((n, 2, 136))[..., :128].copy_(q)
-                    out, saved = kda_cp_forward(q_view, k, v, g, beta, plan=plan, scale=1.0)
+                    out, saved = kda_cp_forward(q_view, k, v, g, beta, safe_gate=False, plan=plan, scale=1.0)
                     # Check the public wrapper before backward releases any caller references.
                     retained = saved.inputs[0].untyped_storage().data_ptr() == q_view.untyped_storage().data_ptr()
                     ok &= retained == (not repeat)
@@ -711,7 +732,7 @@ def test_cp_exact_impulse_golden(dtype):
             # The fresh forward records its ready event after the producer's write.
             torch.cuda._sleep(50_000_000)
             upstream.copy_(out[:, :1])
-            _, saved = kda_cp_forward(q, k, v, g, beta, plan=plan, scale=1.0)
+            _, saved = kda_cp_forward(q, k, v, g, beta, safe_gate=False, plan=plan, scale=1.0)
             with torch.cuda.stream(consumer):
                 grads = kda_cp_backward(upstream.expand_as(out), saved)
                 producer_check = tuple(grad.clone() for grad in grads)
