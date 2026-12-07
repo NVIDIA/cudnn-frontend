@@ -324,6 +324,25 @@ def _bi_plans(**kw):
     return [(names[p.engine_id], p.knobs) for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)]
 
 
+@pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize("d", [64, 128])
+def test_bi_causal_thd_prefill_leads_the_dense_scheduler_order(device_cc, d):
+    """A causal THD prefill on SM100 / SM103 leads with the scheduler order dense Q leads with (the order keeps the bits);
+    SM90, whose body walks THD units in natural order only, and a THD decode step keep the natural order."""
+    shape = dict(device_cc=device_cc, b=8, h_q=32, h_kv=8, d_qk=d, d_v=d, page_size=64)
+    dense = _bi_plans(**shape, s_q=4096, s_kv=4096)
+    thd = _bi_plans(**shape, thd=True, s_q=4096, s_kv=4096)
+    assert dense and thd
+    if device_cc == (9, 0):
+        assert all((k.sched_policy or 0) == 0 for _, k in thd)
+    else:
+        assert (thd[0][1].sched_policy or 0) == (dense[0][1].sched_policy or 0)
+    if device_cc in ((10, 0), (10, 3)):
+        assert (thd[0][1].sched_policy or 0) != 0
+    decode = _bi_plans(**shape, thd=True, s_q=1, s_kv=8192)
+    assert decode and all((k.sched_policy or 0) == 0 for _, k in decode)
+
+
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3), (10, 7)])
 def test_bi_class_admits_the_same_graphs_on_every_blackwell_arch(device_cc):
     """The SM100 class and its Rubin row admit exact D64 / D128 half graphs and decline additive bias, a KV mask, score side
