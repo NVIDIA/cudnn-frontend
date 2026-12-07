@@ -179,6 +179,7 @@ from cudnn.frost.tile_dsl.tma import (
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
+    swa_first_page,
     apply_mask_chunk,
     MASK_NONE,
     MASK_SWA,
@@ -196,6 +197,9 @@ else:
 
 
 MIXED_FP8_KV = PARAMS.dtype_kv in (0, 1)
+# FP8 K/V's per-tensor V descale (the graph's descale_v): O times o_scale before its one rounding.
+O_SCALE = bool(getattr(PARAMS, "o_scale", 0))
+assert MIXED_FP8_KV or not O_SCALE
 # The converter warpgroup exists exactly for mixed FP8 K/V (config._convert_fields).
 assert (CFG.CONVERT_WARPS > 0) == MIXED_FP8_KV
 # setmaxnreg pool per thread at launch: 168 for twelve warps, 128 for sixteen.
@@ -467,6 +471,7 @@ def _kernel(
     # The final O under DIRECT_O (None-specialized otherwise): the correction warps store the half output straight from TMEM.
     o_direct: Optional[cute.Tensor] = None,
     thd_origins: Optional[cute.Tensor] = None,
+    o_scale: Optional[cutlass.Float32] = None,
 ) -> None:
     if cutlass.const_expr(PARAMS.thd_batch_one):
         # Fold the generic batch scan and split-index quotient/remainder.
@@ -709,6 +714,7 @@ def _kernel(
             o_direct=o_direct,
             sMerge=sMerge,
             thd_origins=thd_origins,
+            o_scale=o_scale,
         )
 
     elif warp_idx == CFG.MMA_WARP_ID:
@@ -828,6 +834,7 @@ def _paged_load_tile(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     mbar,
     granu_elems: cutlass.Constexpr[int],
@@ -848,7 +855,7 @@ def _paged_load_tile(
         slot = g // cutlass.Int32(PAGE_SIZE)
         row_in_page = g % cutlass.Int32(PAGE_SIZE)
         page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages_b
+        in_range = (slot >= first_page_b) & (slot < n_pages_b)
         page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
         tma_load_tile(
             smem_tile.shifted(j * KV_BOX_ROWS * granu_elems),
@@ -869,6 +876,7 @@ def _mixed_fp8_issue(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     dense_row,
     tma_batch,
@@ -878,7 +886,7 @@ def _mixed_fp8_issue(
     src = replace(like, base=raw)
     copy_bar.arrive(n_bytes=like.elems_per_stage, pred=nvvm.elect_sync())
     if cutlass.const_expr(PAGED_KV):
-        _paged_load_tile(src, tma, block_table, batch_idx, kv_head_idx, n_pages_b, kv_tile, copy_bar.smem_ptr, granu_elems)
+        _paged_load_tile(src, tma, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, copy_bar.smem_ptr, granu_elems)
     else:
         tma_load_tile(src, tma(cutlass.Int32(0), kv_head_idx, dense_row, tma_batch), copy_bar.smem_ptr, cta_group=1, acquire=False)
 
@@ -1040,8 +1048,10 @@ def _tmaldg_warp_group(
     # Paged KV: this batch's live page count bounds the block-table walk (MASK_PADDED
     # is mandatory under PAGED_KV, so eff_seqlen_kv is always defined here).
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1115,6 +1125,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         kv_row_base + kv_seq_off,
                         q_tma_batch,
@@ -1131,6 +1142,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         kv_row_base + kv_seq_off,
                         q_tma_batch,
@@ -1147,6 +1159,7 @@ def _tmaldg_warp_group(
                             batch_idx,
                             kv_head_idx,
                             n_pages_b,
+                            first_page_b,
                             kv_loop,
                             bars.mb_k_full[kv_state.idx].smem_ptr,
                             TMA_QK_GRANU_ELEMS,
@@ -1172,6 +1185,7 @@ def _tmaldg_warp_group(
                             batch_idx,
                             kv_head_idx,
                             n_pages_b,
+                            first_page_b,
                             kv_loop,
                             bars.mb_v_full[kv_state.idx].smem_ptr,
                             TMA_VO_GRANU_ELEMS,
@@ -1225,6 +1239,7 @@ def _tmaldg_warp_group(
             kv_right = bounds_next.right
             if cutlass.const_expr(PAGED_KV):
                 n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     if cutlass.const_expr(MIXED_FP8_KV):
         # Stop the converters: an empty raw K slot whose command word reads 0.
@@ -2418,6 +2433,12 @@ def _softmax_warp_group(
 
 
 @cute.jit
+def _o_scaled(x, o_scale):
+    """``mul.rn(x, o_scale)`` under O_SCALE (the batch-invariant term's one V-descale multiply), else ``x``."""
+    return fp_rn.mul(x, o_scale) if cutlass.const_expr(O_SCALE) else x
+
+
+@cute.jit
 def _store_o_tile_direct(
     o_out,
     tmem_base,
@@ -2431,6 +2452,7 @@ def _store_o_tile_direct(
     tile_o: cutlass.Constexpr[int],
     chunk: cutlass.Constexpr[int],
     bi_regs=None,
+    o_scale=None,
 ) -> None:
     """Store one Q row's FINAL half-precision O straight from TMEM to the output tensor (one lane = one row).
 
@@ -2455,7 +2477,12 @@ def _store_o_tile_direct(
             nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
         else:
             vals = grouped[blk]
-        scaled = vec_scale_add_zero(vals, inv_sum, chunk) if cutlass.const_expr(bi_regs is not None) else vals * inv_sum
+        if cutlass.const_expr(bi_regs is not None and O_SCALE):
+            scaled = vec_scale_add_zero(vec_scale_pair(vals, inv_sum, chunk), o_scale, chunk)
+        elif cutlass.const_expr(bi_regs is not None):
+            scaled = vec_scale_add_zero(vals, inv_sum, chunk)
+        else:
+            scaled = vals * inv_sum
         if row_valid:
             row_ptr = oo.data_ptr((o_batch, q_row, row_head, 0))
             vec_ok = cutlass.Boolean(False)
@@ -2692,6 +2719,7 @@ def _correction_warp_group(
     sMerge=None,
     sAlpha=None,
     thd_origins=None,
+    o_scale=None,
 ):
     """Correction warp group: 4 warps x 32 lanes = 128 lanes, 1 lane per O row.
 
@@ -2897,7 +2925,8 @@ def _correction_warp_group(
                 # row goes back there, O * inv + 0, and the store runs it with inv 1 (an exact product).
                 for c in cutlass.range_constexpr(0 if cutlass.const_expr(DIRECT_O) else CFG.TILE_O // 16):
                     o_fin = cutlass.Vector.from_elements(
-                        tuple(fp_rn.add(fp_rn.mul(bi_acc[c * 16 + i], inv_bi), cutlass.Float32(0.0)) for i in range(16)), cutlass.Float32
+                        tuple(fp_rn.add(_o_scaled(fp_rn.mul(bi_acc[c * 16 + i], inv_bi), o_scale), cutlass.Float32(0.0)) for i in range(16)),
+                        cutlass.Float32,
                     )
                     nvvm.tcgen05_st("32x32b", nvvm.make_tmem_ptr(o_base_epi + cutlass.Int32(c * 16), cutlass.Float32), o_fin)
                 nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.STORE)
@@ -2953,6 +2982,9 @@ def _correction_warp_group(
             # Base-2 Stats (stats_use_log2): natural LSE * log2(e); -inf stays -inf.
             if cutlass.const_expr(CFG.STATS_LOG2 and SPLIT_KV == 1):
                 lse_val = lse_val * cutlass.Float32(1.4426950408889634)
+            # Every non-BI O output (the final row, or a split's partial the combine weighs linearly) is O * inv_sum.
+            if cutlass.const_expr(O_SCALE):
+                inv_sum = inv_sum * o_scale
         if cutlass.const_expr(lse_tensor is None):
             pass  # has_lse=False: the Stats store is compiled out
         elif cutlass.const_expr(CFG.THD_VARLEN):
@@ -3082,6 +3114,7 @@ def _correction_warp_group(
                 CFG.TILE_O,
                 O_CHUNK,
                 bi_regs=bi_acc if cutlass.const_expr(BI and SPLIT_KV == 1) else None,
+                o_scale=o_scale,
             )
         else:
             for chunk_idx in cutlass.range_constexpr(N_CHUNKS_O):
@@ -3183,6 +3216,7 @@ def _launch(
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     stream: _cuda_driver.CUstream = None,
+    o_scale: Optional[cutlass.Float32] = None,
 ) -> None:
     """TMA construction and launch for the explicit pointer host entry."""
     B, QH, KH, SQ, SKV, _ = problem_size
@@ -3333,6 +3367,7 @@ def _launch(
         ragged_q_i64,
         o_tensor if cutlass.const_expr(DIRECT_O) else None,
         thd_origins=origins if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+        o_scale=o_scale if cutlass.const_expr(O_SCALE) else None,
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
@@ -3378,6 +3413,7 @@ def _host(
     ragged_q_i64: cutlass.Constexpr[bool],
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
+    o_scale: Optional[cutlass.Float32] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """Bind the shared explicit SDPA ABI and launch the existing decode kernel.
@@ -3468,6 +3504,7 @@ def _host(
         thd_origin_ptrs,
         thd_origin_specs,
         stream,
+        o_scale,
     )
 
 
@@ -3592,4 +3629,5 @@ def compile(  # noqa: A001
             else None
         ),
         thd_origin_specs=thd_origin_specs,
+        o_scale=cutlass.Float32(1.0) if O_SCALE else None,
     )
