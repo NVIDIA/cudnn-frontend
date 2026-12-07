@@ -800,6 +800,9 @@ class Capabilities:
     # The row stores score_max / score_sum_exp on THD (ragged) graphs, and on those only: they share Stats' packed layout and
     # ragged offsets (the owner's mismatch holds the conditions). APPENDED after kv_descales (append-only contract above).
     score_stats_thd: bool = False
+    # The per-row key mask (python-only input ``key_mask``, SdpaGraphFacts.has_key_mask). APPENDED after score_stats_thd
+    # (append-only contract above).
+    key_mask: bool = False
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -3011,6 +3014,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         (facts.has_rng_dump, capabilities.rng_dump, "rng_dump"),
         (facts.has_kv_mask, capabilities.kv_mask, "kv_mask"),
         (_has_kv_descale(facts), "tensor" in capabilities.kv_descales, "descale_k / descale_v"),
+        (facts.has_key_mask, capabilities.key_mask, "key_mask"),
         (facts.has_score_max, capabilities.score_max, "score_max output"),
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp output"),
         (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
@@ -3626,6 +3630,7 @@ def _sm100_d192_half_specs():
         thd_pack_gqa_d_shapes=bi_shapes,
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
+        key_mask=True,  # dense or padded queries; _sm100_bi_owner.mismatch declines THD
     )
     bi_spec = EngineSpec(
         _sm100_bi_owner.NAME,
@@ -3834,6 +3839,7 @@ def _sm100_d256_specs():
         cluster_reduces=frozenset({False}),
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
+        key_mask=True,
         # The gather stage (kernels/_load_stage.py) loads pages smaller than one TMA box.
         small_pages=frozenset({1, 2, 4}),
     )
@@ -5708,6 +5714,7 @@ def lower_dsl_prefill(
         # declares them -- every other row's mismatch declined the operands already.
         **({"sample_bias": ga.tensor_desc_from_ir(facts.bias_t, name="bias")} if ("sample_bias" in _ctor_params and facts.has_bias) else {}),
         **({"sample_kv_mask": ga.tensor_desc_from_ir(facts.kv_mask_t, name="kv_mask")} if ("sample_kv_mask" in _ctor_params and facts.has_kv_mask) else {}),
+        **({"sample_key_mask": ga.tensor_desc_from_ir(facts.key_mask_t, name="key_mask")} if facts.has_key_mask else {}),
     )
     # The immutable implementation selection is attached before support or
     # compilation; the shared host code consumes it without choosing again.
@@ -5972,7 +5979,7 @@ def lower_dsl_prefill(
     # the backend serves them).
     # (A gated graph on an adapter whose execute() lacks ``gate=`` was declined
     # by _epilogue_gate_ctor_kwargs BEFORE the constructor and the JIT above.)
-    _extra_exec_keys = {"bias_tensor", "gate", "kv_mask_tensor"} & _exec_params
+    _extra_exec_keys = {"bias_tensor", "gate", "kv_mask_tensor", "key_mask_tensor"} & _exec_params
 
     binding = ga.SdpaBinding(
         q=facts.q_t,
@@ -5990,6 +5997,7 @@ def lower_dsl_prefill(
         bias=facts.bias_t,
         # The per-key boolean mask: a bound operand of a row whose adapter folds it (the Rubin small tiles).
         kv_mask=facts.kv_mask_t if "kv_mask_tensor" in _extra_exec_keys else None,
+        key_mask=facts.key_mask_t if "key_mask_tensor" in _extra_exec_keys else None,
         sf_q=facts.sf_q_t,
         sf_k=facts.sf_k_t,
         sf_v=facts.sf_v_t,
@@ -6080,6 +6088,8 @@ def lower_dsl_prefill(
     lay_bias = _layout(binding.bias) if (forward_bias and "sample_bias" in _ctor_params) else None
     kv_mask_src = facts.kv_mask_t if (facts.has_kv_mask and "kv_mask_tensor" in _extra_exec_keys) else None
     lay_kv_mask = _layout(binding.kv_mask) if kv_mask_src is not None else None
+    key_mask_src = facts.key_mask_t if (facts.has_key_mask and "key_mask_tensor" in _extra_exec_keys) else None
+    lay_key_mask = _layout(binding.key_mask) if key_mask_src is not None else None
     gate_src = facts.epilogue_gate_t if (getattr(facts, "has_epilogue_gate", False) and "gate" in _extra_exec_keys) else None
     lay_gate = _layout(binding.gate) if gate_src is not None else None
     # Score side outputs: the IR tensors are rank-4 (B, H_q, S_q, 1) like Stats; the adapter views the
@@ -6202,6 +6212,8 @@ def lower_dsl_prefill(
             execute_kwargs["bias_tensor"] = _ir_view(bias_buf, *lay_bias) if lay_bias is not None else bias_buf
         if kv_mask_src is not None:
             execute_kwargs["kv_mask_tensor"] = _ir_view(_need(resolved, kv_mask_src, "kv_mask"), *lay_kv_mask)
+        if key_mask_src is not None:
+            execute_kwargs["key_mask_tensor"] = _ir_view(_need(resolved, key_mask_src, "key_mask"), *lay_key_mask)
         if gate_src is not None:
             # Epilogue gate G, reinterpreted through its IR dim/stride like Q/K/V/O.
             execute_kwargs["gate"] = _ir_view(_need(resolved, gate_src, "epilogue gate"), *lay_gate)
