@@ -18,6 +18,8 @@ dq, dk, dv, dg, dbeta = kda_cp_backward(dout, saved)
 plan.close()
 ```
 
+The [distributed sample](https://github.com/NVIDIA/cudnn-frontend/blob/develop/samples/frost/linear_attention/31_kda_packed_cp.py) runs three packed layouts with `torchrun` and checks the output and all five gradients against unsplit KDA. Keep the global offsets on the host when packing the batch. Preparation creates the local device offsets used by forward and backward. Reuse the plan across layers that share the same layout and process group.
+
 Both direction functions return a `TupleDict`. Forward keys are `output` and `saved`. Backward keys are `dq`, `dk`, `dv`, `dg` and `dbeta`, in positional unpacking order. Use explicit backward for this eager API.
 
 Q/K/V are half precision, with 128-wide heads. For grouped heads, the larger of `Hq` and `Hv` must be a multiple of the smaller, and `Hk` must equal either `Hq` or `Hv`. The upstream gradient has the same head count as the output. Log gates have shape `[T, Hout, 128]`, activated beta has shape `[T, Hout]`, and the output has shape `[T, Hout, 128]`, with `Hout = max(Hq, Hv)`. Each rank supplies its local tokens. Forward binds Q/K/V/log-gate views directly when the base address is 16-byte aligned, the inner stride is one element, all strides are nonzero, and every outer stride, including a singleton dimension’s stride, is a multiple of 16 bytes. A BF16 row pitch of 136 elements satisfies the alignment requirement, while a pitch of 129 elements requires a copy. Before communication, the eager wrapper makes dense copies of incompatible THD operands. Each copy adds the local byte size of that operand and stays live through its backward.
