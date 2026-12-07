@@ -386,6 +386,9 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
         beta = beta.clone(memory_format=torch.contiguous_format)
     else:
         beta = beta.contiguous()
+    if dt_bias is not None:
+        # FROST vector-loads the bias with a 16-byte alignment assumption.
+        gate["dt_bias"] = _aligned_thd(dt_bias)
     tensors = (q, k, v, g, beta)
     out, saved = _forward(tensors, plan, scale, cadence, gate)
     saved.gate = gate

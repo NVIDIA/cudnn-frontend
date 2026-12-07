@@ -238,7 +238,7 @@ def _require_cp_frost(q, k, v, g, beta):
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-@pytest.mark.parametrize("mode", ["log_gates", "default", "parameters"])
+@pytest.mark.parametrize("mode", ["log_gates", "default", "parameters", "bias_only"])
 def test_grouped_kv_cp_backward_summary_frost(mode):
     """Check all CP routes against a grouped-KV FP64 recurrence on one or more ranks."""
     import os
@@ -275,21 +275,26 @@ def test_grouped_kv_cp_backward_summary_frost(mode):
         safe_gate = mode != "log_gates"
         gate = {} if safe_gate else {"safe_gate": False}
         reference_gate = {}
-        parameters = ()
+        parameters = {}
+        heads = inputs[3].shape[1]
         if safe_gate:
             inputs[3] = inputs[3] - 3.0
-            heads = inputs[3].shape[1]
         if mode == "parameters":
-            parameters = (torch.linspace(-0.1, 0.1, heads, device=device), torch.linspace(-0.2, 0.2, heads * 128, device=device).view(heads, 128))
-            gate = dict(safe_gate=True, gate_lower_bound=-3.5, a_log=parameters[0], dt_bias=parameters[1])
-        leaves = [x.detach().double().requires_grad_() for x in (*inputs, *parameters)]
+            parameters["a_log"] = torch.linspace(-0.1, 0.1, heads, device=device)
+        if mode in ("parameters", "bias_only"):
+            bias = torch.linspace(-0.2, 0.2, heads * 128 + 1, device=device)[1:].view(heads, 128)
+            assert bias.is_contiguous() and bias.data_ptr() % 16 == 4
+            parameters["dt_bias"] = bias
+            gate = dict(safe_gate=True, gate_lower_bound=-3.5, **parameters)
+        leaves = [x.detach().double().requires_grad_() for x in (*inputs, *parameters.values())]
         if safe_gate:
             reference_gate = dict(
                 safe_gate=True,
                 gate_lower_bound=gate.get("gate_lower_bound"),
-                a_log=leaves[-2] if parameters else torch.zeros(heads, device=device),
-                dt_bias=leaves[-1] if parameters else torch.zeros(heads, 128, device=device),
+                a_log=torch.zeros(heads, device=device),
+                dt_bias=torch.zeros(heads, 128, device=device),
             )
+            reference_gate.update(zip(parameters, leaves[5:], strict=True))
         full, _ = kda_reference(*(x.unsqueeze(0) for x in leaves[:5]), cu_seqlens=case.cu, **reference_gate)
         reference = full.squeeze(0)
         dy = torch.randn(reference.shape, device=device, dtype=inputs[0].dtype)
@@ -303,14 +308,16 @@ def test_grouped_kv_cp_backward_summary_frost(mode):
                 output, saved = kda_cp_forward(*local, plan=plan, checkpoint_every_n_tokens=16, **gate)
                 actual = (output, *kda_cp_backward(dy[slab], saved))
                 if parameters:
-                    for grad in actual[-2:]:
+                    for grad in actual[6:]:
                         dist.all_reduce(grad)
                 with _collective_checks(dist.group.WORLD):
+                    if "dt_bias" in parameters:
+                        assert saved.gate["dt_bias"].data_ptr() % 16 == 0
                     for name, value, ref, dtype, limit in zip(
-                        ("output", "dq", "dk", "dv", "dg", "dbeta", *(("d_a_log", "d_dt_bias") if parameters else ())),
+                        ("output", "dq", "dk", "dv", "dg", "dbeta", *(f"d_{p}" for p in parameters)),
                         actual,
                         expected,
-                        (inputs[0].dtype, *(x.dtype for x in (*inputs, *parameters))),
+                        (inputs[0].dtype, *(x.dtype for x in (*inputs, *parameters.values()))),
                         (0.02, *([0.05] * len(leaves))),
                         strict=True,
                     ):
