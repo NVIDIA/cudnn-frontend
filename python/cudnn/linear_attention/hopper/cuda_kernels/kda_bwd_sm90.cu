@@ -2567,28 +2567,36 @@ __launch_bounds__(BNT, 1) void k_bwd(const bf16* __restrict__ q,
             }
         }
     }
-    if (steep) __syncthreads();
-    if (steep && tid < DH) {
-        // A gate belongs to an intra-chunk pair exactly when source < gate <=
-        // destination. Accumulate those pairs directly instead of recovering
-        // them by subtracting row and column totals in the reverse cumsum.
-        const int d = tid;
-        for (int t = 0; t < L; ++t) {
-            float value = dgo[base + (size_t)t * gs + d];
-            for (int i = t; i < L; ++i) {
-                const float qi = unbf(sQ[swz(i, d, 128)]);
-                const float ki = unbf(sK[swz(i, d, 128)]);
-                for (int j = 0; j < t; ++j) {
-                    const int co      = swz(i, j, 64);
-                    const float dc    = unbf(sdAqk[co]) + unbf(sClo[co]);
-                    const float dm    = unbf(sdAkk[co]) + unbf(sMlo[co]);
-                    const float kj    = unbf(sK[swz(j, d, 128)]);
-                    const float decay = direct_interval_decay(sG, d, j + 1, i + 1);
-                    value += (dc * qi + dm * sBeta[i] * ki) * kj * decay;
-                }
-            }
-            dgo[base + (size_t)t * gs + d] = value;
+    if (steep) {
+        __syncthreads();
+        for (int idx = tid; idx < BT * DH; idx += BNT) {
+            const int t       = idx / DH;
+            const int d       = idx - t * DH;
+            sDG2[t * GS2 + d] = 0.f;
         }
+        __syncthreads();
+    }
+    if (steep && tid < DH) {
+        // A pair (i,j) contributes to gates [j+1,i]. For a fixed j, advancing i
+        // extends the same suffix product in its original multiplication order.
+        // Accumulate each pair directly so hard-reset gates cannot retain a
+        // difference-endpoint rounding residual.
+        const int d = tid;
+        for (int j = 0; j < L - 1; ++j) {
+            const float kj = unbf(sK[swz(j, d, 128)]);
+            float decay    = 1.f;
+            for (int i = j + 1; i < L; ++i) {
+                decay *= sG[i * GST + d];
+                const int co     = swz(i, j, 64);
+                const float dc   = unbf(sdAqk[co]) + unbf(sClo[co]);
+                const float dm   = unbf(sdAkk[co]) + unbf(sMlo[co]);
+                const float qi   = unbf(sQ[swz(i, d, 128)]);
+                const float ki   = unbf(sK[swz(i, d, 128)]);
+                const float pair = (dc * qi + dm * sBeta[i] * ki) * kj * decay;
+                for (int t = j + 1; t <= i; ++t) sDG2[t * GS2 + d] += pair;
+            }
+        }
+        for (int t = 0; t < L; ++t) dgo[base + (size_t)t * gs + d] += sDG2[t * GS2 + d];
     }
 #endif
     // sRed was published before the two barriers of the reverse cumsum above.
