@@ -569,11 +569,16 @@ def fill_word_strided_async(ptr: int, shape, strides, elem_bytes: int, word: int
 # name a missing attribute rather than the version, so the check belongs where
 # an engine can still decline.
 CUTEDSL_MIN_VERSION = (4, 8, 0)
+# The newest CuTe DSL (major, minor) this release is tested with: the version in the CI image. Bump the two together.
+# A package that vendors this one can refuse anything outside [CUTEDSL_MIN_VERSION, CUTEDSL_TESTED_VERSION] with
+# require_tested_cutedsl(); a pip install accepts newer DSLs, as its dependency floor does.
+CUTEDSL_TESTED_VERSION = (4, 9)
 
 _RELEASE_INT = _re.compile(r"^(\d+)")  # leading integer of one version component ("2rc1" -> 2)
 
 _DSL_STATE = None
 _DSL_PRIMITIVES = None
+_REQUIRE_TESTED = False
 
 
 def cutedsl_state():
@@ -606,8 +611,54 @@ def cutedsl_state():
                 break
             except importlib.metadata.PackageNotFoundError:
                 pass
+        if _REQUIRE_TESTED and installed and not cutedsl_tested(version):
+            installed = False  # every FROST gate reads this: the engines decline and the backend serves
         _DSL_STATE = (installed, version)
     return _DSL_STATE
+
+
+def require_tested_cutedsl(enabled: bool = True) -> None:
+    """Treat a CuTe DSL outside the tested range as absent, so the FROST engines decline.
+
+    For a package that vendors this one and promises its users only the DSL versions this release was tested with
+    (:func:`cutedsl_tested`). Off by default: a pip install accepts any DSL at or above the floor.
+    """
+    global _REQUIRE_TESTED, _DSL_STATE
+    _REQUIRE_TESTED = bool(enabled)
+    _DSL_STATE = None
+
+
+def _public_release(version):
+    """``(major, minor, patch)`` of the public wheel's version, or None for an internal build or an unparsable one."""
+    if not version:
+        return None
+    dist, ver = version
+    if dist != "nvidia-cutlass-dsl":
+        return None
+    # PEP 440 public versions: keep the leading integer of each release component
+    # so a prerelease of X ("4.6.2a0", "4.6.2rc1") compares as X -- below the
+    # floor it is too old, at/above it is not. Local labels ("+...") are dropped,
+    # and a dotted post/dev segment ("4.6.post1", "4.6.2.dev0") ends the release
+    # segment: what precedes it is the version being compared.
+    parts = []
+    for component in ver.split("+", 1)[0].split(".")[:3]:
+        m = _RELEASE_INT.match(component)
+        if m is None:
+            break
+        parts.append(int(m.group(1)))
+    if not parts:
+        return None
+    # A short public version ("4.6") means the omitted components are zero
+    # ("4.6.0"), so it compares against the floor instead of slipping past it.
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
+def cutedsl_tested(version) -> bool:
+    """``(distribution, version)`` is a public wheel in [CUTEDSL_MIN_VERSION, CUTEDSL_TESTED_VERSION].
+
+    An internal build or an unparsable version is not known to be tested, so it reads False."""
+    release = _public_release(version)
+    return release is not None and release >= CUTEDSL_MIN_VERSION and release[:2] <= CUTEDSL_TESTED_VERSION
 
 
 def cutedsl_too_old(version, floor=CUTEDSL_MIN_VERSION):
@@ -621,29 +672,11 @@ def cutedsl_too_old(version, floor=CUTEDSL_MIN_VERSION):
     judge, and refusing on a string we failed to read would decline on a machine
     that works.
     """
-    if not version:
+    release = _public_release(version)
+    if release is None:
         return False
-    dist, ver = version
-    if dist != "nvidia-cutlass-dsl":
-        return False
-    # PEP 440 public versions: keep the leading integer of each release component
-    # so a prerelease of X ("4.6.2a0", "4.6.2rc1") compares as X -- below the
-    # floor it is too old, at/above it is not. Local labels ("+...") are dropped,
-    # and a dotted post/dev segment ("4.6.post1", "4.6.2.dev0") ends the release
-    # segment: what precedes it is the version being compared.
-    parts = []
-    for component in ver.split("+", 1)[0].split(".")[:3]:
-        m = _RELEASE_INT.match(component)
-        if m is None:
-            break
-        parts.append(int(m.group(1)))
-    if not parts:
-        return False
-    # A short public version ("4.6") means the omitted components are zero
-    # ("4.6.0"), so it compares against the floor instead of slipping past it.
-    parts += [0] * (3 - len(parts))
     floor_parts = tuple(floor) + (0,) * (3 - len(floor))
-    return tuple(parts) < floor_parts
+    return release < floor_parts
 
 
 # The parts whose kernels compile for a family-specific target a DSL build may lack.
