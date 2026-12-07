@@ -392,6 +392,10 @@ class TemplateParams:
     batch_invariant: int = 0
     # The batch-invariant D256 prefill's merged-O scratch: one slot per SM (the device's SM count); 0 elsewhere.
     bi_om_slots: int = 0
+    # FP8 K/V's per-tensor V descale (APPENDED; the graph's descale_v): 1 = the host takes an FP32 ``o_scale`` that multiplies
+    # O before its one rounding. Read by the SM100 half single-Q body over mixed FP8 K/V only; 0 renders every record
+    # byte-identically.
+    o_scale: int = 0
     # (APPENDED) The KV split count is a launch argument, not a template constant: split_kv then only says the split
     # path is on (the record carries a canonical 2), so one compiled kernel serves every count. THD split only.
     runtime_split: bool = False
@@ -418,6 +422,8 @@ _D512_2X2_TILE_M = 64
 def _validate_params(
     flavor: str, k: TemplateParams, *, scale_prefolded_wired: bool = False, d512_partial_pack_wired: bool = False, d512_paged_2x2_wired: bool = False
 ) -> None:
+    if k.o_scale and k.dtype_kv == -1:
+        raise ValueError("o_scale (the V descale of FP8 K/V) needs mixed FP8 K/V storage (dtype_kv)")
     if k.qsa_block_topk or k.qsa_block_size or k.qsa_softmax_groups:
         # The loader routes an index-list record (qsa_block_topk != 0) to the cc 10.7 sparse kernel
         # (config_sm107.make_cfg_d256_sparse); a dense template must never consume one -- it would read K/V densely and
@@ -430,8 +436,9 @@ def _validate_params(
     if k.dtype_qkv not in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16):
         raise ValueError(f"{flavor}: DTYPE_QKV must be E4M3/E5M2/BF16/FP16 (0..3); got {k.dtype_qkv}")
     fp8 = k.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2)
-    if k.dtype_kv != -1 and not (flavor == "d128" and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)):
-        raise ValueError(f"{flavor}: independent FP8 KV storage is wired only on the half-input d128 pipeline")
+    mixed_kv_flavor = flavor == "d128" or (flavor == "d64" and k.batch_invariant and k.cta_mma == 1)
+    if k.dtype_kv != -1 and not (mixed_kv_flavor and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)):
+        raise ValueError(f"{flavor}: independent FP8 KV storage is wired only on the half-input d128 pipeline (and the batch-invariant d64 single-Q body)")
     if fp8 and flavor not in ("d64", "d128", "d192", "d256", "d512"):
         raise ValueError(f"{flavor}: FP8/MXFP8 inputs (DTYPE_QKV 0/1) are only supported on d64, d128, d192, d256, and d512")
     if k.softmax_f16 and not fp8:
@@ -447,8 +454,12 @@ def _validate_params(
         raise ValueError(f"{flavor}: runtime_split requires the THD split path (thd_varlen, split_kv > 1, not batch-invariant)")
     if k.device_split and not k.runtime_split:
         raise ValueError(f"{flavor}: device_split requires runtime_split")
-    if k.batch_invariant and not (bi_body and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv == -1):
-        raise ValueError(f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128) and lookahead (D256) bodies, uniform half K/V")
+    # FP8 K/V is widened exactly into the single-Q body's half KV ring; the lookahead body takes uniform half K/V only.
+    bi_kv = k.dtype_kv == -1 or (k.cta_mma == 1 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2))
+    if k.batch_invariant and not (bi_body and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and bi_kv):
+        raise ValueError(
+            f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V) and lookahead (D256, half K/V) bodies"
+        )
     if k.causal_exclude_own_block:
         # The one body that reads the field is the MXFP8 d128 prefill (dense, unpadded, unpaged).
         if k.causal_exclude_own_block != 32:

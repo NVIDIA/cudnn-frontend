@@ -1235,6 +1235,9 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     sm100_bi = "sdpa_fwd_sm100_bi"
     assert by_name[sm100_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_single_q"].pack_gqa_partial_d_shapes
     assert by_name["sdpa_fwd_sm100_bi_lookahead"].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d256_lookahead"].pack_gqa_partial_d_shapes
+    # The Rubin class runs the shared single-Q body, so it packs as that row does.
+    sm107_bi = "sdpa_fwd_sm107_bi"
+    assert by_name[sm107_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm107_shared_single_q"].pack_gqa_partial_d_shapes
     native_sm120 = engines.engine_name(arch="sm120")
     assert by_name[native_sm120].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
     assert by_name["sdpa_fwd_sm120_d512_paired"].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
@@ -1269,6 +1272,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             native_sm90,
             sm90_bi,
             sm100_bi,
+            sm107_bi,
             native_sm120,
             "sdpa_fwd_sm120_d512_paired",
             *small_half_owners,
@@ -1544,7 +1548,7 @@ def test_kv_mask_is_described_with_its_dtype_and_makes_the_node_python_only(dtyp
     the ONE python-only ``sdpa`` input registered, and a graph without it reads ``has_kv_mask`` False."""
     from cudnn import _pygraph
 
-    assert _pygraph._CAPTURED_OPS["sdpa"]["python_only_in_kwargs"] == ("kv_mask",)
+    assert "kv_mask" in _pygraph._CAPTURED_OPS["sdpa"]["python_only_in_kwargs"]
     assert _facts(_mk_small_d_graph()).has_kv_mask is False
     for dims in ((B, 1, 1, S), (1, 1, 1, S)):
         g = _mk_small_d_graph(kv_mask=(dims, _compact(dims), dt))

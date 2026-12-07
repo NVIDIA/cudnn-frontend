@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <vector>
@@ -415,6 +416,10 @@ class SdpaThdBinder {
             }
         }
         if (order.size() != template_.size()) invalid("native THD host argument template has the wrong size");
+        // FP8 K/V descale_v: an O multiplier the kernel reads per call; a None template slot means it is compiled out.
+        if (auto found = std::find(order.begin(), order.end(), "o_scale");
+            found != order.end() && !template_[static_cast<size_t>(found - order.begin())].is_none())
+            o_scale_index_ = static_cast<size_t>(found - order.begin());
         // The batch-invariant D256 prefill's merged-O scratch, at this workspace offset, bound in o_partial_ptr. Its
         // leading bi_om_lock_words Int32 slot locks are zeroed on the launch stream before every launch.
         bi_om_offset_     = py::hasattr(spec, "bi_om_offset") ? integer(spec, "bi_om_offset") : -1;
@@ -756,8 +761,17 @@ class SdpaThdBinder {
             int64_t workspace,
             py::object stream,
             py::object scale,
-            int64_t gate_index) const {
+            int64_t gate_index,
+            py::object o_scale = py::none()) const {
+        if (o_scale.is_none() != (o_scale_index_ == SIZE_MAX))
+            invalid(o_scale.is_none() ? "this plan needs its o_scale (descale_v) per call"
+                                      : "this plan takes no o_scale");
         auto bound = bind_launch(pack, indices, workspace, stream, std::move(scale), gate_index);
+        if (!o_scale.is_none() && !bound.frame.is_none()) {
+            py::list args(bound.frame);
+            args[o_scale_index_] = o_scale;
+            bound.frame          = py::tuple(args);
+        }
         // Binding (including all quantized scalars) finishes before any write.
         // The seed is an existing declared operation, including empty Q.
         if (bound.padded_lse)
@@ -824,7 +838,9 @@ class SdpaThdBinder {
                                          &workspace_device);
         // Complete unsupported producer protocols in the existing shared Python
         // normalizer. Never re-read supported operands or discard observations.
-        if (scratch_bytes_ < 0 || !py::cast<py::list>(read[1]).empty() || read[2].is_none()) return read;
+        if (scratch_bytes_ < 0 || o_scale_index_ != SIZE_MAX || !py::cast<py::list>(read[1]).empty() ||
+            read[2].is_none())
+            return read;
         const auto extent = py::cast<py::tuple>(read[2]);
         const int64_t ptr = py::cast<int64_t>(extent[0]);
         if (scratch_bytes_) {
@@ -964,8 +980,10 @@ class SdpaThdBinder {
             hs = decl[3];
             es = decl[4];
         } else if (f.shape.size() == 4) {
-            if (f.shape[0] != b || f.shape[1] != h || f.shape[3] != d)
-                invalid(std::string(name) + ": effective shape must be (B, H, S, D) for this plan");
+            // (1, H, T, D) is the one-batch view of the packed buffer; ragged offsets and observed storage bound the
+            // tokens.
+            if ((f.shape[0] != b && f.shape[0] != 1) || f.shape[1] != h || f.shape[3] != d)
+                invalid(std::string(name) + ": effective shape must be (B, H, S, D) or (1, H, T, D) for this plan");
             ts = stride(f, 2);
             hs = stride(f, 1);
             es = stride(f, 3);
@@ -1103,6 +1121,7 @@ class SdpaThdBinder {
     py::object fn_, owner_, fill_word_, zero_word_;
     py::object lse_fill_plan_, seed_stats_, neg_inf_;
     py::tuple template_;
+    size_t o_scale_index_ = SIZE_MAX;
     std::array<size_t, NumHostSlots> index_;
     std::array<std::array<int64_t, 6>, 4> declarations_;
     std::array<int, 4> dtype_code_, dtype_bits_;
@@ -1163,6 +1182,7 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_nonpaged_mxfp8_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_native_d576", [](py::object) { return true; })
         .def_prop_ro_static("supports_mixed_fp8_kv", [](py::object) { return true; })
+        .def_prop_ro_static("supports_o_scale", [](py::object) { return true; })
         .def_prop_ro_static("supports_native_d576_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_fp8_physical_origins", [](py::object) { return true; })
@@ -1213,8 +1233,9 @@ init_sdpa_thd_binding(py::module_ &m) {
              py::arg("indices"),
              py::arg("workspace"),
              py::arg("stream"),
-             py::arg("scale") = py::none(),
-             py::arg("gate")  = -1);
+             py::arg("scale")   = py::none(),
+             py::arg("gate")    = -1,
+             py::arg("o_scale") = py::none());
 }
 
 }  // namespace python_bindings

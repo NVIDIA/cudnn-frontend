@@ -230,7 +230,7 @@ _FILLED_AT_BUILD = frozenset(
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
     # The bias / kv_mask slots of the sm107 f16 d128-file host (dense-only arms; a THD plan never requests them).
-    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax".split()
+    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale".split()
 )
 _FILLED_PER_CALL = frozenset(
     "q_ptr k_ptr v_ptr o_ptr lse_ptr sinks_ptr meta_ptr o_desc_ptr problem_size k_strides v_strides lse_ext n_pages thd_q_lens_ptr thd_kv_lens_ptr "
@@ -371,6 +371,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     # Plans with negate_scores (SM100/SM107/SM120) run at |scale| (#1435).
     put("scale_softmax_log2", (-scale if getattr(api, "_score_negated", False) else scale) * math.log2(math.e))
     put("scale_softmax", scale)  # SM90 retains natural units, including literal zero.
+    # FP8 K/V descale_v: the O multiplier, written per call by the native binder (1.0 placeholder).
+    put("o_scale", 1.0 if getattr(api, "o_scale", False) else None)
     put("thd_max_sq", int(api.s_q_max))
     put("n_thd_units", int(plan.units))
     # 0: the kernel chooses the count on the device within the partial budget (split_rows); otherwise the plan's count.
@@ -625,13 +627,39 @@ def _paged_table_layout(shape, strides):
     return shape, strides
 
 
+class KvDescale:
+    """FP8 K / V per-tensor descales (pass-by-value FP32), read from the pack at every execute.
+
+    ``descale_k`` scales the logits, so it multiplies the plan's static ``scale_log2`` (descales are positive: the
+    compiled sign holds). ``descale_v`` is the kernel's ``o_scale`` (O times it before the one output rounding)."""
+
+    __slots__ = ("scale_log2", "_uids", "_index")
+
+    def __init__(self, binding, scale_log2: float):
+        self.scale_log2 = scale_log2
+        self._uids = tuple(t.get_uid() if t is not None else None for t in (binding.descale_k, binding.descale_v))
+        self._index = None
+
+    def prepare(self, index_of) -> None:
+        self._index = tuple(index_of(u) if u is not None else None for u in self._uids)
+
+    def read(self, pack) -> Tuple[Optional[float], Optional[float]]:
+        """``(scale_softmax_log2 or None, o_scale or None)`` for this call."""
+        ik, iv = self._index
+        scale = None if ik is None else self.scale_log2 * read_runtime_scale(pack, ik, "descale_k")
+        return scale, (None if iv is None else read_runtime_scale(pack, iv, "descale_v"))
+
+
 class PreparedThdLaunch:
     """The graph plan's THD f16 launch: the spec plus this graph's operand uids."""
 
-    def __init__(self, spec: ThdLaunchSpec, binding, *, stats_stride_override=False, runtime_scale=None):
+    def __init__(self, spec: ThdLaunchSpec, binding, *, stats_stride_override=False, runtime_scale=None, kv_descale=None):
         # runtime_scale: the adapter's conversion of a runtime attn_scale (read from the pack at every execute) to the
-        # kernel's scale argument; None for a plan with a static scale.
+        # kernel's scale argument; None for a plan with a static scale.  kv_descale: a KvDescale (never with runtime_scale).
+        if runtime_scale is not None and kv_descale is not None:
+            raise NotImplementedError("cudnn.sdpa: FP8 K / V descales need a static attn_scale")
         self._runtime_scale = runtime_scale
+        self._kv_descale = kv_descale
         self._scale_uid = binding.attn_scale.get_uid() if runtime_scale is not None else None
         self._scale_index = None
         if stats_stride_override and spec.has_lse and spec.lse_head_major and not spec.lse_padded and spec.quant is None:
@@ -690,15 +718,21 @@ class PreparedThdLaunch:
         self._native_indices = tuple(roles.get(role, -1) for role in native_roles)
         if self._scale_uid is not None:
             self._scale_index = index_of(self._scale_uid)
+        if self._kv_descale is not None:
+            self._kv_descale.prepare(index_of)
 
     @property
     def reads_runtime_scale(self) -> bool:
-        """Whether execute reads a runtime attn_scale from the pack (the plan then skips the ordered native lane)."""
-        return self._runtime_scale is not None
+        """Whether execute reads a runtime scalar (attn_scale, K / V descales) from the pack (the plan then skips the ordered native lane)."""
+        return self._runtime_scale is not None or self._kv_descale is not None
 
     def execute(self, pack, workspace_ptr: int, stream, stream_int: int) -> None:
         if self._native_indices is None:
             self._prepare_indices(pack.index_of)
+        if self._kv_descale is not None:
+            scale, o_scale = self._kv_descale.read(pack)
+            self.spec.native.execute(pack.native, self._native_indices, workspace_ptr, stream, scale, o_scale=o_scale)
+            return
         scale = None if self._runtime_scale is None else self._runtime_scale(read_runtime_scale(pack, self._scale_index))
         self.spec.native.execute(pack.native, self._native_indices, workspace_ptr, stream, scale)
 
@@ -713,7 +747,7 @@ _FILLED_AT_BUILD_DENSE = frozenset(
     "lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units seq_q_lens_addr thd_q_lens_ptr thd_kv_lens_ptr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
-    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax".split()
+    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale".split()
 )
 _FILLED_PER_CALL_DENSE = frozenset(
     "q_ptr k_ptr v_ptr o_ptr q_strides k_strides v_strides o_strides lse_ptr lse_strides sinks_ptr meta_ptr o_desc_ptr problem_size seq_q_lens_addr "
@@ -852,6 +886,8 @@ class DenseLaunchSpec:
         # trim (``seq_q_present``).  The combine cannot tell a padded query row from a valid keyless one without them (the native binder appends the
         # bound Q-length address to the combine frame).
         "combine_q_lens",
+        # The batch-invariant fixup ends its frame with the FP8 V descale (o_scale, or None); the native binder appends it per call.
+        "combine_o_scale",
         "ragged_q_lens",
         "tile_n",
         "kv_tail_native",
@@ -1035,6 +1071,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
         raise NotImplementedError("cudnn.sdpa: the ragged-Q decode leg needs a split, paged launch of a RAGGED_Q-compiled decode tile")
     s.combine = None
     s.combine_q_lens = False
+    s.combine_o_scale = False
     if s.split > 1:
         from cudnn.api_base import ws_align
         from cudnn.sdpa.fwd.kernels.sm100 import split_combine
@@ -1062,7 +1099,9 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 has_q_lens=s.combine_q_lens,
                 # The fold follows the class's fused walk: SM90 descending, the SM100 class ascending.
                 ascending=type(api).__name__ != "SdpaFwdDslSm90",
+                has_o_scale=bool(getattr(api, "o_scale", False)),
             )
+            s.combine_o_scale = True  # the fixup frame ends with o_scale (None unless compiled in)
             fn = positional_entry(owner)
             if fn is None:
                 raise NotImplementedError("the batch-invariant fixup artifact exposes no positional tvm-ffi entry")
@@ -1144,6 +1183,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     put("inv_scale_softmax", 1.0 / effective_scale if effective_scale != 0.0 else 1.0)
     put("scale_softmax_log2", effective_scale * math.log2(math.e))
     put("scale_softmax", scale)  # SM90 (including zero) and the SM120 bias host retain natural units.
+    put("o_scale", 1.0 if getattr(api, "o_scale", False) else None)
     put("thd_max_sq", int(api.s_q_max))
     put("n_thd_units", 0)
     put("seq_q_lens_addr", 0)
@@ -1706,12 +1746,21 @@ def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], s
     return frame
 
 
+def _split_partial(slab: BufferFacts, ptr: int, spec: DenseLaunchSpec, batch: int) -> BufferFacts:
+    """A split-major partial slab (rows ``b + s * batch``) at ``ptr`` for a launch of ``batch`` <= the declared batch: the first
+    ``split * batch`` rows of the declared slab, so the main kernel and the combine index it with the same runtime batch."""
+    rows = spec.split * batch
+    shape = (rows, *slab.shape[1:])
+    return slab._replace(ptr=ptr, span=rows * slab.strides[0], shape=shape)
+
+
 def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], workspace_ptr: int, stream, stream_int: int):
     """Bind partial workspace and final strided outputs before either split kernel launches."""
     combine = spec.combine
     if not workspace_ptr or workspace_ptr % _ALIGN_TMA:
         raise ValueError("cudnn.sdpa: split workspace must be non-null and 16-byte aligned")
     ragged_args = ()  # the dense pointer ABI is unchanged; the ragged entry appends offsets / divisors / capacities
+    batch = spec.b  # the ragged leg runs the declared batch; a dense leg may run fewer
     if getattr(spec, "ragged", False):
         # Ragged-Q leg: the final O / Stats are the caller's PACKED buffers; the
         # combine places row ``offset[b] / div + q_row`` with batch coord 0, so only
@@ -1740,15 +1789,20 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         )
     else:
         q = facts.get("q")
-        if q is None or len(q.shape) != 4 or (q.shape[0], q.shape[2]) != (spec.b, spec.s_q_max):
-            raise ValueError(f"cudnn.sdpa: a split launch runs the declared (B, S_q) = ({spec.b}, {spec.s_q_max})")
+        if q is None or len(q.shape) != 4 or q.shape[2] != spec.s_q_max or not 1 <= q.shape[0] <= spec.b:
+            raise ValueError(f"cudnn.sdpa: a split launch runs the declared S_q = {spec.s_q_max} and a batch of 1..{spec.b}")
+        batch = int(q.shape[0])
+        # Quantized scalars and a combine gate are bound at the declared shape.
+        if batch != spec.b and (spec.quant is not None or combine.gate is not None):
+            raise ValueError(f"cudnn.sdpa: a split launch of a quantized or gate-in-combine plan runs exactly the declared batch {spec.b}")
         o = _dense_role(spec, facts, "o", spec.qh, spec.d_v, spec.s_q_max, combine.output_dtype, tma=False)
-        if (o.b, o.s) != (spec.b, spec.s_q_max):
-            raise ValueError("cudnn.sdpa: split output must match the declared (B, S_q)")
+        if (o.b, o.s) != (batch, spec.s_q_max):
+            raise ValueError("cudnn.sdpa: split output must match q's batch and the declared S_q")
         o_ptr, o_strides = o.ptr, (*o.strides, 1)
-        lse_ptr, lse_strides = _dense_lse(spec, facts.get("lse"), spec.b, spec.s_q_max, required=combine.has_stats)
+        lse_ptr, lse_strides = _dense_lse(spec, facts.get("lse"), batch, spec.s_q_max, required=combine.has_stats)
     if spec.quant is None:
-        workspace_end = workspace_ptr + combine.lse_offset + combine.lse.numel * 4
+        # A batch-invariant split reserves two FP32 Stats planes (m, l) per partial row, as the native binder does.
+        workspace_end = workspace_ptr + combine.lse_offset + combine.lse.numel * (8 if getattr(spec, "bi_split", False) else 4)
         for name, fact in facts.items():
             if fact is None or fact.numel == 0:
                 continue
@@ -1756,7 +1810,7 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
             if workspace_ptr < fact.ptr + span * _buffers.DTYPE_ITEMSIZE[fact.dtype] and fact.ptr < workspace_end:
                 raise ValueError(f"cudnn.sdpa: split workspace overlaps {name}")
     lse_partial_ptr = workspace_ptr + combine.lse_offset
-    partials = dict(facts, o=combine.o._replace(ptr=workspace_ptr), lse=combine.lse._replace(ptr=lse_partial_ptr))
+    partials = dict(facts, o=_split_partial(combine.o, workspace_ptr, spec, batch), lse=_split_partial(combine.lse, lse_partial_ptr, spec, batch))
     frame = bind_dense(spec, partials, stream, stream_int)
     if getattr(spec, "fused_split", False):
         frame[spec.index["final_o_ptr"]] = o_ptr
@@ -1768,13 +1822,14 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         lse_partial_ptr,
         o_ptr,
         lse_ptr,
-        (spec.b, spec.qh, spec.s_q_max, spec.d_v),
+        (batch, spec.qh, spec.s_q_max, spec.d_v),
         spec.split,
         o_strides,
         lse_strides,
         *ragged_args,
         stream,
         *((facts["seq_q_lens"].ptr,) if getattr(spec, "ragged_q_lens", 0) else ()),
+        *((None,) if getattr(spec, "combine_o_scale", False) else ()),  # descale plans always bind natively
     )
     return frame, combine_args
 
@@ -1813,10 +1868,15 @@ def _ragged_lse_layout(shape, strides, heads, head_major_decl):
 class PreparedDenseLaunch:
     """The graph plan's dense f16 launch: the spec plus this graph's operand uids."""
 
-    def __init__(self, spec: DenseLaunchSpec, binding, *, seq_kv_src=None, seq_q_src=None, gate_src=None, runtime_scale=None):
+    def __init__(self, spec: DenseLaunchSpec, binding, *, seq_kv_src=None, seq_q_src=None, gate_src=None, runtime_scale=None, kv_descale=None):
         self.spec = spec
-        # runtime_scale: as on PreparedThdLaunch.
+        # runtime_scale, kv_descale: as on PreparedThdLaunch.
+        if runtime_scale is not None and kv_descale is not None:
+            raise NotImplementedError("cudnn.sdpa: FP8 K / V descales need a static attn_scale")
+        if kv_descale is not None and spec.native is None:
+            raise NotImplementedError("cudnn.sdpa: FP8 K / V descales need the native dense binder")
         self._runtime_scale = runtime_scale
+        self._kv_descale = kv_descale
         self._scale_uid = binding.attn_scale.get_uid() if runtime_scale is not None else None
         self._scale_index = None
         uids = {"q": binding.q.get_uid(), "k": binding.k.get_uid(), "v": binding.v.get_uid(), "o": binding.o.get_uid()}
@@ -1874,12 +1934,14 @@ class PreparedDenseLaunch:
         self._combine_gate_index = roles.get("combine_gate")
         if self._scale_uid is not None:
             self._scale_index = index_of(self._scale_uid)
+        if self._kv_descale is not None:
+            self._kv_descale.prepare(index_of)
         return self._indices
 
     @property
     def reads_runtime_scale(self) -> bool:
-        """Whether execute reads a runtime attn_scale from the pack (the plan then skips the ordered native lane)."""
-        return self._runtime_scale is not None
+        """Whether execute reads a runtime scalar (attn_scale, K / V descales) from the pack (the plan then skips the ordered native lane)."""
+        return self._runtime_scale is not None or self._kv_descale is not None
 
     def execute(self, pack, workspace_ptr: int, stream, stream_int: int) -> None:
         indices = self._indices
@@ -1889,6 +1951,10 @@ class PreparedDenseLaunch:
         if self._combine_gate_index is not None:
             # One native crossing for G's facts, bound to the gated combine for this launch (no sync, no allocation).
             self.spec.combine.gate.bind(facts_of_roles(pack, [self._combine_gate_index])[0])
+        if self._kv_descale is not None:
+            scale, o_scale = self._kv_descale.read(pack)
+            self.spec.native.execute(pack.native, self._native_indices, stream, scale, workspace=workspace_ptr, o_scale=o_scale)
+            return
         if self.spec.native is not None:
             self.spec.native.execute(pack.native, self._native_indices, stream, scale, workspace=workspace_ptr)
             return
