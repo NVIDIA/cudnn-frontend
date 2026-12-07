@@ -3,9 +3,11 @@
 
 """Bitwise determinism and batch invariance of the RMSNorm forward under the BATCH_INVARIANT note.
 
-Forward only: the note selects a forward engine, and the backward graph does not take it. Tests parametrized by
-``residual`` also run the residual add + RMSNorm graph, ``h = x + residual`` (an output) then ``rmsnorm(h)``, whose sum
-is ``add.rn`` rounded to the input dtype and whose Y and inverse RMS are those of the class over the written sum.
+Forward only: the note selects a forward engine, and the backward graph does not take it. Tests parametrized by the
+graph also run the residual add + RMSNorm graph, ``h = x + residual`` (an output) then ``rmsnorm(h)``, whose sum is
+``add.rn`` rounded to the input dtype and whose Y and inverse RMS are those of the class over the written sum, and both
+graphs with Y quantized to FP8 E4M3 as ``div(Y, scale)`` from a virtual FP32 Y, whose codes are
+``cvt.rn.satfinite.e4m3(div.rn(y, scale))``.
 """
 
 from pathlib import Path
@@ -21,8 +23,10 @@ from bi_rmsnorm_utils import (
     assert_placements,
     build,
     build_add,
+    build_quant,
     cluster_placements,
     exact,
+    exact_quant,
     row_group_placements,
     weight,
 )
@@ -46,7 +50,14 @@ CASES = [
 ]
 ROWS = 135
 GOLDENS = Path(__file__).with_name("goldens")
-RESIDUAL = pytest.mark.parametrize("residual", [False, True], ids=["rmsnorm", "add-rmsnorm"])
+GRAPHS = pytest.mark.parametrize(
+    "residual,quant",
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["rmsnorm", "add-rmsnorm", "rmsnorm-fp8", "add-rmsnorm-fp8"],
+)
+#: The quantization the ``quant`` graphs apply: the correctly rounded quotient, whose kernel path also checks each
+#: code against its rounding boundaries.
+QUANT = dict(fmt="e4m3", op="div", leaf=torch.float32)
 
 
 def _residual(x, seed, residual):
@@ -54,13 +65,19 @@ def _residual(x, seed, residual):
     return adversarial(x.shape[0], x.shape[-1], x.dtype, seed, x.device) if residual else None
 
 
-def _build(x, r, w, **kwargs):
-    """The RMSNorm graph of ``x``, or with a residual ``r`` the graph of ``x + r`` then RMSNorm, which outputs the sum."""
+def _build(x, r, w, quant=False, **kwargs):
+    """The RMSNorm graph of ``x``, or with a residual ``r`` the graph of ``x + r`` then RMSNorm, which outputs the sum;
+    with ``quant`` the graph quantizes Y instead of storing it."""
+    if quant:
+        return build_quant(x, w, residual=r, **QUANT, **kwargs)
     return build(x, w, **kwargs) if r is None else build_add(x, r, w, **kwargs)
 
 
-def _expected(x, r, w, training):
-    """The class's exact outputs; with a residual, those over the sum rounded to the input dtype, and the sum."""
+def _expected(x, r, w, training, quant=False):
+    """The class's exact outputs; with a residual, those over the sum rounded to the input dtype, and the sum; with
+    ``quant`` the codes of Y in place of Y."""
+    if quant:
+        return exact_quant(x, w, residual=r, training=training, **QUANT)
     total = x if r is None else add_rounded(x, r)
     y, rstd = exact(total, w)
     out = {"y": y, "rstd": rstd} if training else {"y": y}
@@ -74,42 +91,47 @@ def _rows(t, index):
 
 
 def _reference_close(x, w, out):
-    """An independent FP64 reference, separate from the byte comparisons."""
+    """An independent FP64 reference, separate from the byte comparisons; FP8 codes are compared with the reference
+    divided by the scale and saturated, within the code spacing of E4M3 (3 significand bits, subnormal step 2^-9)."""
     xd = x.double()
     ref = xd * torch.rsqrt(xd.pow(2).mean(-1, keepdim=True) + EPS) * w.double()
+    if out.dtype == torch.float8_e4m3fn:
+        top = torch.finfo(out.dtype).max
+        torch.testing.assert_close(out.double(), (ref / 0.37).clamp(-top, top), atol=2**-9, rtol=2**-4)
+        return
     tol = {torch.float32: 2e-6, torch.float16: 2e-3, torch.bfloat16: 1.6e-2}[out.dtype]
     torch.testing.assert_close(out.double(), ref, atol=tol, rtol=tol)
 
 
-@RESIDUAL
+@GRAPHS
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
 @pytest.mark.parametrize("in_dtype,w_dtype,hidden", CASES)
-def test_replays_and_exact_model(bi_device, in_dtype, w_dtype, hidden, training, residual):
+def test_replays_and_exact_model(bi_device, in_dtype, w_dtype, hidden, training, residual, quant):
     x = adversarial(ROWS, hidden, in_dtype, 11, bi_device)
     w = weight(hidden, w_dtype, 12, bi_device)
     r = _residual(x, 13, residual)
-    graph, run = _build(x, r, w, training=training)
+    graph, run = _build(x, r, w, quant, training=training)
     assert graph.selected_engine.name == "batch_invariant_rmsnorm"
     got = assert_replays(run)
-    assert_bitwise(got, _expected(x, r, w, training), "exact model")
+    assert_bitwise(got, _expected(x, r, w, training, quant), "exact model")
     if r is not None:
         assert torch.equal(got["sum"], x + r), "the sum differs from torch.add"
-    _reference_close(x if r is None else got["sum"], w, got["y"])
+    _reference_close(x if r is None else got["sum"], w, got["q" if quant else "y"])
 
 
-@RESIDUAL
+@GRAPHS
 @pytest.mark.parametrize("in_dtype,w_dtype,hidden", CASES)
-def test_rows_are_batch_invariant(bi_device, in_dtype, w_dtype, hidden, residual):
+def test_rows_are_batch_invariant(bi_device, in_dtype, w_dtype, hidden, residual, quant):
     x = adversarial(ROWS, hidden, in_dtype, 21, bi_device)
     w = weight(hidden, w_dtype, 22, bi_device)
     r = _residual(x, 24, residual)
-    full = _build(x, r, w, training=True)[1]()
+    full = _build(x, r, w, quant, training=True)[1]()
 
     def rows_of(index):
         return {name: value[index] for name, value in full.items()}
 
     def run(index):
-        return _build(x[index], _rows(r, index), w, training=True)[1]()
+        return _build(x[index], _rows(r, index), w, quant, training=True)[1]()
 
     rows = [129, 0, 129, 134, 17]
     assert_bitwise(run(rows), rows_of(rows), "reordered and duplicated rows")
@@ -120,18 +142,18 @@ def test_rows_are_batch_invariant(bi_device, in_dtype, w_dtype, hidden, residual
     r_neighbours = _residual(x, 25, residual)
     if r is not None:
         r_neighbours[129] = r[129]
-    changed = _build(neighbours, r_neighbours, w, training=True)[1]()
+    changed = _build(neighbours, r_neighbours, w, quant, training=True)[1]()
     assert_bitwise({name: value[129] for name, value in changed.items()}, rows_of(129), "changed neighbours")
 
 
-@RESIDUAL
+@GRAPHS
 @pytest.mark.parametrize("in_dtype,w_dtype,hidden", CASES)
-def test_training_matches_inference(bi_device, in_dtype, w_dtype, hidden, residual):
+def test_training_matches_inference(bi_device, in_dtype, w_dtype, hidden, residual, quant):
     x = adversarial(ROWS, hidden, in_dtype, 31, bi_device)
     w = weight(hidden, w_dtype, 32, bi_device)
     r = _residual(x, 33, residual)
-    inference = _build(x, r, w)[1]()
-    training = _build(x, r, w, training=True)[1]()
+    inference = _build(x, r, w, quant)[1]()
+    training = _build(x, r, w, quant, training=True)[1]()
     assert_bitwise({name: training[name] for name in inference}, inference, "training vs inference")
 
 
@@ -214,29 +236,32 @@ def test_rows_across_waves(bi_device):
     assert_bitwise(build(x[picks], w)[1](), {"y": full["y"][picks]}, "rows of later waves")
 
 
-@RESIDUAL
+@GRAPHS
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
 @pytest.mark.parametrize("hidden, most", [(4096, 24576), (65536, 2048)], ids=["h4096", "h65536-clusters"])
-def test_row_count_overrides(bi_device, hidden, most, training, residual):
+def test_row_count_overrides(bi_device, hidden, most, training, residual, quant):
     """One graph runs every row count through shape overrides (of every row operand and the inverse RMS), with the bytes
     of a graph built for that count."""
     from cudnn.norm.batch_invariant._heuristic import reachable
     from cudnn.norm.batch_invariant._schedule import part_for, select_schedule
+    from cudnn.norm.batch_invariant._spec import QuantEpilogue
 
     x = adversarial(most, hidden, torch.bfloat16, 71, bi_device)
     w = weight(hidden, torch.bfloat16, 72, bi_device)
     r = _residual(x, 73, residual)
-    graph, run = _build(x, r, w, training=training, override=True)
+    graph, run = _build(x, r, w, quant, training=training, override=True)
     # One row count per placement the plan may pick, the smallest that picks it, and the declared count.
+    epilogue = QuantEpilogue("tensor", QUANT["fmt"], QUANT["op"], "fp32") if quant else None
     first = {}
     for rows in range(1, most + 1):
-        first.setdefault(select_schedule(rows, hidden, "bf16", bi_device.index, residual=residual).knobs, rows)
-    cls = select_schedule(most, hidden, "bf16", bi_device.index, residual=residual).cls
+        first.setdefault(select_schedule(rows, hidden, "bf16", bi_device.index, residual=residual, quant=epilogue).knobs, rows)
+    cls = select_schedule(most, hidden, "bf16", bi_device.index, residual=residual, quant=epilogue).cls
     assert set(first) == reachable(cls, *part_for(bi_device.index, cls))
     for rows in sorted({*first.values(), most}):
-        expected = _expected(x[:rows], _rows(r, slice(rows)), w, training)
+        expected = _expected(x[:rows], _rows(r, slice(rows)), w, training, quant)
         assert_bitwise(run(rows), expected, f"{rows} rows through overrides")
-        assert_bitwise(run(rows), _build(x[:rows], _rows(r, slice(rows)), w, training=training)[1](), f"{rows} rows against a graph built for them")
+        built = _build(x[:rows], _rows(r, slice(rows)), w, quant, training=training)[1]()
+        assert_bitwise(run(rows), built, f"{rows} rows against a graph built for them")
 
 
 @pytest.mark.parametrize(
@@ -331,15 +356,15 @@ def test_kernel_row_strides(bi_device):
     assert torch.isnan(y_store[:, hidden:].float()).all(), "the kernel wrote outside its rows"
 
 
-@RESIDUAL
+@GRAPHS
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
 @pytest.mark.parametrize("hidden", [4096, 131072])
-def test_known_bytes(bi_device, hidden, training, residual):
+def test_known_bytes(bi_device, hidden, training, residual, quant):
     x = adversarial(37, hidden, torch.bfloat16, 71, bi_device)
     w = weight(hidden, torch.bfloat16, 72, bi_device)
     r = _residual(x, 73, residual)
-    out = assert_replays(_build(x, r, w, training=training)[1])
-    assert_bitwise(out, _expected(x, r, w, training), "exact model")
-    op = "add_rmsnorm" if residual else "rmsnorm"
+    out = assert_replays(_build(x, r, w, quant, training=training)[1])
+    assert_bitwise(out, _expected(x, r, w, training, quant), "exact model")
+    op = ("add_rmsnorm" if residual else "rmsnorm") + ("_fp8" if quant else "")
     inputs = {"x": x, "w": w} if r is None else {"x": x, "residual": r, "w": w}
     assert_golden(f"batch_invariant_{op}_bf16_h{hidden}_{'training' if training else 'inference'}", inputs, out, baseline_dir=GOLDENS)

@@ -8,7 +8,9 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
 ```
 
 - [Plan selection](test_bi_rmsnorm_dispatch.py) checks that the BATCH_INVARIANT note selects the engine, that unsupported graphs raise,
-  and that every class of at most 65536 elements keeps its granules and lanes. It also checks the cluster limit:
+  that every class of at most 65536 elements keeps its granules and lanes, and that the placements a plan compiles for
+  row-count overrides include every one the heuristic picks for a quantized class, with and without the residual add.
+  It also checks the cluster limit:
   - on a device limited to clusters of 8 CTAs, whether the driver reports no larger clusters or rejects their size, rows that fit get
     placements of at most 8 CTAs, also through overrides, and wider rows decline;
   - a full part keeps its largest cluster, and a failed driver query falls back to the part's limit;
@@ -51,5 +53,31 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
   from shared memory, CTAs of several rows, clusters at 65536 and 131072 elements, and rows of several tokens and heads)
   at their scheduled grids and at grids of 1 and 7; and the add graphs the engine declines (a virtual sum, a broadcast
   residual, addends of different dtypes).
+- [FP8 quantization](test_bi_rmsnorm_quant.py) covers RMSNorm with Y quantized per tensor to FP8 (`mul` or `div` of Y
+  by a one-element FP32 scale, `mul` by its `reciprocal`, or a Y declared FP8); the determinism tests above that take
+  the graph also run `div(Y, scale)` to E4M3 from a virtual FP32 Y, with and without the residual add, against the
+  exact model of the codes and an FP64 reference. It covers the vectorized FP8 model against the exact conversion
+  (midpoints, saturation, infinities, subnormals); byte comparisons against the exact model for BF16, FP16 and FP32
+  inputs, granules of 8, 4 and 1 elements and a cluster row, for E4M3 and E5M2, `mul`, `div`, `mul` by the reciprocal
+  and no scale, and FP32 and BF16 values of Y; scale values bound at execute (saturating and underflowing ones
+  included); Y also an output, equal to the RMSNorm graph's Y, with Q its quantization; the residual add; X and Q as
+  heads of fused projections; row-count overrides of every operand; a scale overlapping Q; and the quantizations the
+  engine declines (a per-channel, BF16 or host scale, Y as a divisor, a BF16 reciprocal of the scale, a non-FP8 output).
+- [Block-scaled quantization](test_bi_rmsnorm_block_quant.py) covers RMSNorm with Y quantized by `block_scale_quantize`
+  to NVFP4 (with and without the global-scale `mul`), MXFP4 and MXFP8, against the exact Y quantized by the standalone
+  batch-invariant quantizers (`cudnn.ops`), codes and the whole scale buffer byte for byte: BF16, FP16 and FP32 inputs,
+  padded scale columns, rows sharing warps and a cluster row, in the 128x4 and linear layouts at 135 rows (padded scale
+  rows), with replays; Y declared BF16 and also an output; global-scale values bound at execute, including ones whose
+  reciprocal takes the kernel's `div.rn` path; the encode scale's in-range reciprocal against `div.rn` for every FP32
+  value of its range; the residual add; batch invariance (reordered, duplicated and truncated rows); row-count overrides
+  across the 128-row padding boundary, and scale bytes left at the declared rows when X is overridden (rejected);
+  QK-norm head views; staged and shared-memory placements at grids of 1 and 7, with the residual add too (the store pass
+  reading the sum back); known bytes; the quantizations the engine declines (a scale before an MX quantize, a divided
+  global scale, a global-scaled Y or a quantize computed in BF16, MX E5M2 codes, a column quantize, NVFP4 with UE8M0
+  scales, linear scale bytes ordered by head); and that without the note no frontend norm engine takes the graph.
+- [Quantization sweeps](test_bi_rmsnorm_quant_sweeps.py) (L1) run every combination of input case and encoding of the
+  two files above, which run one case per input path and one per encoding at L0, and the E5M2 division codes; every
+  placement of five block-scaled quantizations, one with the residual add, runs in the
+  [placement sweeps](test_bi_rmsnorm_cluster_placements.py).
 
 The [goldens](goldens/) are grouped by the test runtime hash. Each JSON file records its GPU and software versions.

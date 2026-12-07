@@ -65,6 +65,29 @@ def test_classes_of_one_cta_keep_their_lanes():
             assert (cls.vector, cls.lanes) == (vector, lanes), f"{in_dtype} H={hidden}"
 
 
+@pytest.mark.parametrize("residual", [False, True], ids=["rmsnorm", "add-rmsnorm"])
+@pytest.mark.parametrize("recipe", ["tensor", "nvfp4", "mx"])
+def test_quantized_classes_reach_every_scheduled_placement(residual, recipe):
+    """A plan built for row-count overrides compiles the placements ``reachable`` lists, so the list holds every one
+    ``choose`` returns for a quantized class: every row count up to 2048, then every 13th up to beyond the most waves a
+    rule tests."""
+    from cudnn.norm.batch_invariant import class_for
+    from cudnn.norm.batch_invariant._heuristic import PART_TABLE, choose, reachable
+    from cudnn.norm.batch_invariant._spec import QuantEpilogue
+
+    quant = {
+        "tensor": QuantEpilogue("tensor", "e4m3", "mul_rcp", "fp32"),
+        "nvfp4": QuantEpilogue("nvfp4", "e2m1", "mul", "fp32"),
+        "mx": QuantEpilogue("mx", "e4m3", "", "fp32"),
+    }[recipe]
+    part = PART_TABLE["sm_100"]
+    for hidden in (1024, 2048, 4096, 7168, 8192, 32768):
+        cls = class_for(hidden, "bf16", residual, quant)
+        placements = reachable(cls, part, part.sm_count)
+        rows = [*range(1, 2048), *range(2048, 2**17, 13)]
+        assert {choose(cls, r, part, part.sm_count) for r in rows} <= placements, cls.name
+
+
 def _driver_error(status: str) -> RuntimeError:
     """The error the DSL's occupancy query raises when the driver returns ``status``."""
     from cuda.bindings import driver

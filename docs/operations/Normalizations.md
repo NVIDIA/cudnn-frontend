@@ -395,6 +395,64 @@ g.build()
 g.execute({x: x_buf, residual: r_buf, h: r_buf, w: w_buf, eps: eps_cpu, y: x_buf}, workspace)
 ```
 
+#### RMSNorm + FP8 quantization
+
+The engine also quantizes Y to FP8 in the same kernel, with or without the residual add. The graph applies a pointwise
+`mul` or `div` of Y by a one-element FP32 device tensor `s`, or a `mul` of Y by `reciprocal(s)`, and declares that
+output FP8_E4M3 or FP8_E5M2; a Y declared FP8 itself is quantized without a scale. Each code is
+`cvt.rn.satfinite(op(y, s))`, where `op` is the correctly rounded `mul` or `div`, or for the reciprocal
+`mul.rn(y, div.rn(1, s))`, and the conversion rounds to nearest even and saturates to the largest finite value. The correctly rounded `div` is slower than
+the other forms, because the kernel checks every quotient against the rounding boundaries of its code. The value
+quantized is Y rounded to the dtype the graph declares for it: a virtual Y takes the graph's intermediate dtype, so with
+`intermediate_data_type=FLOAT` the unrounded FP32 Y is quantized. Y may also be a graph output; Q then quantizes the Y
+written. Either way the codes are those of the same quantization applied to the batch-invariant RMSNorm graph's Y, and
+the guarantee and layout rules above apply to Q as to Y. The scale is read on the device at execute, so one plan serves
+every scale value; Q must not overlap it.
+
+```python
+# q = fp8(rmsnorm(x) * w * (1 / s))
+g = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+x = g.tensor(dim=[rows, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
+w = g.tensor(dim=[1, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
+eps = g.tensor(dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+s = g.tensor(dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT)
+y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=x, scale=w, bias=None, epsilon=eps)
+q = g.mul(a=y, b=g.reciprocal(input=s))  # or g.div(a=y, b=s), the correctly rounded quotient
+q.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3)
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+g.build()
+g.execute({x: x_buf, w: w_buf, eps: eps_cpu, s: s_buf, q: q_buf}, workspace)
+```
+
+#### RMSNorm + block-scaled quantization (NVFP4, MXFP4, MXFP8)
+
+The engine also serves `block_scale_quantize` of Y along its last axis, which must be the whole normalized axis, with
+or without the residual add:
+
+| Recipe | `block_size` | Codes | Scales | Before the quantize |
+| --- | --- | --- | --- | --- |
+| NVFP4 | 16 | FP4_E2M1 | FP8_E4M3 | an optional `mul(Y, gs)` by a one-element FP32 device tensor, the global scale |
+| MXFP4 | 32 | FP4_E2M1 | FP8_E8M0 | nothing |
+| MXFP8 | 32 | FP8_E4M3 | FP8_E8M0 | nothing |
+
+The codes and scale bytes are bit for bit those of the batch-invariant quantizers `cudnn.ops.nvfp4_quantize_forward(Y,
+gs)`, `mxfp4_quantize_forward(Y)` and `mxfp8_quantize_forward(Y)` applied to the batch-invariant RMSNorm graph's Y, in
+its declared dtype as above: the NVFP4 recipe applies `gs` once, inside the block scale chain, rather than rounding
+`Y * gs` first, so the codes decode as `q * sf / gs`; without the `mul`, `gs` is 1. The scale bytes are linear
+(declared with the dims `block_scale_quantize` infers, `[..., hidden / block_size]`, packed) or, with the F8_128x4
+reordering type, in the 128x4 layout with rows padded to 128 and columns to 4, every padding byte written as zero; the
+buffer bound to them must hold the padded size. Each row of X (each head, for QK-norm head views) is a row of the
+scale layout.
+
+```python
+# q, sf = nvfp4(rmsnorm(x) * w, gs)
+y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=x, scale=w, bias=None, epsilon=eps)
+gs = g.tensor(dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT)
+q, sf = g.block_scale_quantize(g.mul(a=y, b=gs), block_size=16)
+q.set_output(True).set_data_type(cudnn.data_type.FP4_E2M1)
+sf.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3).set_reordering_type(cudnn.tensor_reordering.F8_128x4)
+```
+
 See the [determinism support matrix](https://docs.nvidia.com/cudnn/operations/determinism) and the
 [batch-invariant tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/norm/batch_invariant/README.md) for executable graphs.
 

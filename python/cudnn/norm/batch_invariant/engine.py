@@ -8,6 +8,13 @@ The graph's X may be the output of a pointwise add of two tensors of its shape a
 dtype of X, and normalizes the sum as stored: Y and the inverse RMS are those of the same graph without the add over
 the written sum.
 
+Y may be quantized (``_spec`` states the arithmetic): a pointwise ``mul`` or ``div`` of Y by a one-element FP32 device
+tensor (or a ``mul`` by the pointwise ``reciprocal`` of one) whose output Q is FP8_E4M3 or FP8_E5M2, a Y declared FP8
+itself, or a ``block_scale_quantize`` of Y along its last axis to NVFP4 (blocks of 16, FP4_E2M1 codes, FP8_E4M3 scales, after an optional ``mul`` by a one-element FP32
+global scale), MXFP4 or MXFP8 (blocks of 32, FP4_E2M1 or FP8_E4M3 codes, FP8_E8M0 scales), with its scale bytes linear
+or in the F8_128x4 layout, padding zeroed. Q is then written in place of Y, which is also written when it is a graph
+output; Y is rounded to its declared dtype (for a virtual Y, the graph's intermediate dtype) before it is quantized.
+
 An output may overwrite an input in place: Y or the sum may be bound to the buffer of X or of the residual when it
 covers the same rows at the same strides with elements of the same size, such as the sum over the residual and Y over
 X. Any other overlap of an output with an operand is rejected.
@@ -39,16 +46,19 @@ from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 from cudnn.frost import device as devices
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
 
+from cudnn.quantize.batch_invariant.layout import sf_numel
+
 from ._heuristic import Part
-from ._spec import ELEMENT_BYTES, class_for
+from ._spec import ELEMENT_BYTES, QuantEpilogue, class_for
 
 _DTYPES = {data_type.BFLOAT16: "bf16", data_type.HALF: "fp16", data_type.FLOAT: "fp32"}
+_FP8 = {data_type.FP8_E4M3: "e4m3", data_type.FP8_E5M2: "e5m2"}
 _ARCHS = ((10, 0), (10, 3), (10, 7))
 NAME = "batch_invariant_rmsnorm"
 #: Row operands the kernel reads and writes, by the name its messages use: X (with a residual add, the add's first
-#: operand) and the residual (its second), Y and the sum (the add's output).
+#: operand) and the residual (its second), Y, the sum (the add's output) and Q (the quantized Y).
 READS = ("X", "residual")
-WRITES = ("Y", "sum")
+WRITES = ("Y", "sum", "Q")
 
 
 @dataclass(frozen=True)
@@ -84,8 +94,10 @@ class RowLayout:
 class _RmsNorm:
     """The graph's RMSNorm forward, flattened to rows of ``hidden`` elements.
 
-    ``operands`` maps each row operand (``READS`` and ``WRITES``; the residual and the sum only with a residual add)
-    to its tensor, and ``layouts`` to its rows, all cut into the same heads.
+    ``operands`` maps each row operand (``READS`` and ``WRITES``; the residual and the sum only with a residual add, Q
+    only with a quantized Y, and Y unless it is virtual) to its tensor, and ``layouts`` to its rows, all cut into the
+    same heads. ``out_dtype`` is the dtype of Y; ``quant`` the encoding of Q, whose FP32 scale tensor is ``factor``,
+    and ``sf`` the tensor of the scale bytes of a block-scaled Q, laid out as ``sf_layout``.
     """
 
     operands: Dict[str, object]
@@ -99,10 +111,18 @@ class _RmsNorm:
     w_dtype: str
     out_dtype: str
     vector: int
+    quant: Optional[QuantEpilogue] = None
+    factor: Optional[object] = None
+    sf: Optional[object] = None
+    sf_layout: str = ""
 
     @property
     def residual(self) -> bool:
         return "residual" in self.operands
+
+    @property
+    def store_y(self) -> bool:
+        return "Y" in self.operands
 
     @property
     def rows(self) -> int:
@@ -173,10 +193,11 @@ def _match(graph) -> _RmsNorm:
     operands = {"X": facts.x_t, "Y": facts.y_t}
     if facts.x_addends:
         _match_residual_add(facts, operands)
+    quantized = _match_quantization(facts, operands)
     scale = facts.scale_t
     for what, tensor in (*operands.items(), ("scale", scale)):
         _require_dense(tensor, what)
-        if tensor.get_data_type() not in _DTYPES:
+        if what != "Q" and tensor.get_data_type() not in _DTYPES:
             raise NotImplementedError(f"{NAME} requires FP32, FP16 or BF16 {what}")
     hidden = 1
     for d in facts.normalized_shape:
@@ -184,8 +205,9 @@ def _match(graph) -> _RmsNorm:
     layouts = {what: _row_layout(t.get_dim(), t.get_stride(), hidden, what) for what, t in operands.items()}
     _row_layout(scale.get_dim(), scale.get_stride(), hidden, "scale")
     x = operands["X"]
-    if tuple(operands["Y"].get_dim()) != tuple(x.get_dim()):
-        raise NotImplementedError(f"{NAME} requires Y to have the shape of X")
+    for what in ("Y", "Q"):
+        if what in operands and tuple(operands[what].get_dim()) != tuple(x.get_dim()):
+            raise NotImplementedError(f"{NAME} requires {what} to have the shape of X")
     # Rows at one stride can be cut into heads at any count; rows split into heads must agree on the count.
     heads = max(lay.heads for lay in layouts.values())
     cut = {what: lay.with_heads(heads) for what, lay in layouts.items()}
@@ -211,12 +233,146 @@ def _match(graph) -> _RmsNorm:
                 f"{NAME} requires a packed inverse-RMS output with one value per row, got dims {list(rstd.get_dim())} and strides {list(rstd.get_stride())}"
             )
         stat_ld = stats.token_stride
-    in_dtype, out_dtype = _DTYPES[x.get_data_type()], _DTYPES[operands["Y"].get_data_type()]
+    in_dtype = _DTYPES[x.get_data_type()]
+    quant = quantized.quant if quantized is not None else None
+    out_dtype = quant.leaf_dtype if quant is not None else _DTYPES[operands["Y"].get_data_type()]
     vector = class_for(hidden, in_dtype, facts.x_addends != ()).vector
     reason = _geometry_error(layouts, hidden, vector)
     if reason:
         raise NotImplementedError(reason)
-    return _RmsNorm(operands, layouts, scale, eps, rstd, hidden, stat_ld, in_dtype, _DTYPES[scale.get_data_type()], out_dtype, vector)
+    w_dtype = _DTYPES[scale.get_data_type()]
+    extra = {}
+    if quantized is not None:
+        if quant.block and hidden % quant.block:
+            raise NotImplementedError(f"{NAME} requires the normalized size {hidden} to be a multiple of the quantization block {quant.block}")
+        if quantized.sf is not None:
+            _check_scale_bytes(quantized.sf, x, hidden, quant.block)
+        extra = dict(quant=quant, factor=quantized.factor, sf=quantized.sf, sf_layout=quantized.sf_layout)
+    return _RmsNorm(operands, layouts, scale, eps, rstd, hidden, stat_ld, in_dtype, w_dtype, out_dtype, vector, **extra)
+
+
+@dataclass(frozen=True)
+class _Quantized:
+    """A quantized Y: its encoding, the FP32 scale tensor the encoding applies (or None), and for a block-scaled Q the
+    tensor of its scale bytes and their layout."""
+
+    quant: QuantEpilogue
+    factor: Optional[object] = None
+    sf: Optional[object] = None
+    sf_layout: str = ""
+
+
+def _match_quantization(facts, operands: dict) -> Optional[_Quantized]:
+    """The quantization of Y, if the graph quantizes it. A quantized Y adds its codes as the row operand Q and keeps Y
+    as an operand only when Y is a graph output."""
+    y, epilogue = facts.y_t, facts.y_epilogue
+    if epilogue is None:
+        fmt = _FP8.get(y.get_data_type())
+        if fmt is None:
+            return None
+        # A Y declared FP8 is the unscaled encoding of the unrounded value.
+        operands["Q"] = operands.pop("Y")
+        return _Quantized(QuantEpilogue("tensor", fmt, "", "fp32"))
+    if epilogue.block_size is not None:
+        return _match_block_quantization(facts, operands)
+    q, factor = epilogue.q_t, epilogue.factor_t
+    fmt = _FP8.get(q.get_data_type())
+    if fmt is None:
+        raise NotImplementedError(f"{NAME} requires the {epilogue.factor_op} of Y to be an FP8_E4M3 or FP8_E5M2 output, got {q.get_data_type()}")
+    _check_factor(factor)
+    operands["Q"] = q
+    op = "mul_rcp" if epilogue.factor_reciprocal else epilogue.factor_op
+    if epilogue.factor_reciprocal:
+        if epilogue.factor_op != "mul":
+            raise NotImplementedError(f"{NAME} applies the reciprocal of a scale to Y only by a mul")
+        if epilogue.reciprocal_t.get_data_type() != data_type.FLOAT:
+            raise NotImplementedError(f"{NAME} requires the reciprocal of the scale to be FP32, got {epilogue.reciprocal_t.get_data_type()}")
+    return _Quantized(QuantEpilogue("tensor", fmt, op, _leaf_dtype(y, operands)), factor)
+
+
+#: Block-scaled Q the engine encodes: (quantize block size, code dtype, scale dtype) -> (recipe, code format).
+_BLOCK_RECIPES = {
+    (16, data_type.FP4_E2M1, data_type.FP8_E4M3): ("nvfp4", "e2m1"),
+    (32, data_type.FP4_E2M1, data_type.FP8_E8M0): ("mx", "e2m1"),
+    (32, data_type.FP8_E4M3, data_type.FP8_E8M0): ("mx", "e4m3"),
+}
+
+
+def _match_block_quantization(facts, operands: dict) -> _Quantized:
+    """A ``block_scale_quantize`` of Y along its normalized axis, after a ``mul`` by the NVFP4 global scale or directly."""
+    y, epilogue = facts.y_t, facts.y_epilogue
+    q, sf = epilogue.q_t, epilogue.sf_t
+    rank = len(y.get_dim())
+    if epilogue.axis not in (None, -1, rank - 1) or epilogue.transpose or epilogue.group_offset_t is not None:
+        raise NotImplementedError(f"{NAME} requires a block_scale_quantize along the normalized (last) axis, without transpose or group offsets")
+    key = (epilogue.block_size, q.get_data_type(), sf.get_data_type())
+    if key not in _BLOCK_RECIPES:
+        raise NotImplementedError(
+            f"{NAME} quantizes blocks of 16 to FP4_E2M1 with FP8_E4M3 scales (NVFP4), or of 32 to FP4_E2M1 or FP8_E4M3 with "
+            f"FP8_E8M0 scales (MXFP4, MXFP8); got block {key[0]}, {key[1]} codes and {key[2]} scales"
+        )
+    recipe, fmt = _BLOCK_RECIPES[key]
+    factor = epilogue.factor_t
+    if factor is not None:
+        if recipe != "nvfp4" or epilogue.factor_op != "mul" or epilogue.factor_reciprocal:
+            raise NotImplementedError(f"{NAME} applies a scale before a block_scale_quantize only as the NVFP4 global scale, a mul")
+        if not epilogue.scaled_t.is_virtual or epilogue.scaled_t.get_data_type() != data_type.FLOAT:
+            raise NotImplementedError(f"{NAME} requires the global-scaled Y before an NVFP4 quantize to be virtual and FP32")
+        _check_factor(factor)
+    layout = {None: "linear", tensor_reordering.NONE: "linear", tensor_reordering.F8_128x4: "128x4"}.get(sf.reordering_type)
+    if layout is None or sf.is_virtual or sf.is_pass_by_value or sf.ragged_offset is not None:
+        raise NotImplementedError(f"{NAME} requires the quantize's scale output in device memory, linear or in the F8_128x4 layout")
+    operands["Q"] = q
+    return _Quantized(QuantEpilogue(recipe, fmt, epilogue.factor_op or "", _leaf_dtype(y, operands)), factor, sf, layout)
+
+
+def _fp4_elements(dims, strides) -> tuple:
+    """The element geometry of an FP4 operand from the slot geometry the variant pack holds for it (two codes per slot
+    along the unit-stride axis; ``graph_types.storage_geometry`` inverted): that axis doubles, and every other stride
+    above one doubles."""
+    dims, strides = list(dims), list(strides)
+    packed = next((i for i, (d, s) in enumerate(zip(dims, strides)) if s == 1 and d > 1), None)
+    if packed is None:
+        return dims, strides
+    return [d * 2 if i == packed else d for i, d in enumerate(dims)], [s if (i == packed or s == 1) else s * 2 for i, s in enumerate(strides)]
+
+
+def _check_factor(factor) -> None:
+    """Raise unless the scale a quantization applies is one FP32 element in device memory."""
+    in_memory = not (factor.is_virtual or factor.is_pass_by_value or factor.ragged_offset is not None)
+    plain = factor.reordering_type in (None, tensor_reordering.NONE) and factor.get_data_type() == data_type.FLOAT
+    if not (in_memory and plain) or any(d != 1 for d in factor.get_dim()):
+        raise NotImplementedError(f"{NAME} requires the scale of a quantized Y to be one FP32 element in device memory")
+
+
+def _leaf_dtype(y, operands: dict) -> str:
+    """The dtype Y is declared in, which a quantization rounds it to; a virtual Y leaves the row operands."""
+    leaf = _DTYPES.get(y.get_data_type())
+    if leaf is None:
+        raise NotImplementedError(f"{NAME} requires a quantized Y declared FP32, FP16 or BF16, got {y.get_data_type()}")
+    if y.is_virtual:
+        del operands["Y"]
+    return leaf
+
+
+def _check_scale_bytes(sf, x, hidden: int, block: int) -> None:
+    """Raise unless the rows the quantize scales are the norm's rows (X's last axis is the whole normalized axis) and the
+    scale bytes are declared with the dims a ``block_scale_quantize`` infers, ``hidden / block`` per row: packed in the
+    linear layout, while the 128x4 layout orders the bytes itself."""
+    if x.get_dim()[-1] != hidden:
+        raise NotImplementedError(f"{NAME} quantizes blocks of rows normalized over X's last axis alone, got X dims {list(x.get_dim())} over {hidden} elements")
+    expected = [*x.get_dim()[:-1], hidden // block]
+    if list(sf.get_dim()) != expected:
+        raise NotImplementedError(f"{NAME} requires scale dims {expected} for X dims {list(x.get_dim())}, got {list(sf.get_dim())}")
+    linear = sf.reordering_type in (None, tensor_reordering.NONE)
+    if linear and not _packed_rows(_row_layout(sf.get_dim(), sf.get_stride(), expected[-1], "scale bytes"), expected[-1]):
+        raise NotImplementedError(f"{NAME} requires packed linear scale bytes, got strides {list(sf.get_stride())}")
+
+
+def _packed_rows(layout: RowLayout, width: int) -> bool:
+    """Whether row ``r`` of ``layout`` (row ``t * heads + h`` for token ``t`` and head ``h``) starts at ``r * width``,
+    as the kernel writes linear scale bytes."""
+    return (layout.heads == 1 or layout.head_stride == width) and (layout.tokens == 1 or layout.token_stride == layout.heads * width)
 
 
 def _match_residual_add(facts, operands: dict) -> None:
@@ -284,6 +440,8 @@ class _Launch:
     #: Bytes from the first element of each row operand to the end of its last row.
     bytes: Dict[str, int]
     rstd_bytes: int
+    #: Bytes of the scale bytes of a block-scaled Q, padding included.
+    sf_bytes: int = 0
 
 
 class _BatchInvariantRmsNormPlan(CompiledPlan):
@@ -300,33 +458,38 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         self.kernels = kernels
         self.overrides = overrides
         self.device = device
-        self.cls = class_for(op.hidden, op.in_dtype, op.residual)
+        self.cls = class_for(op.hidden, op.in_dtype, op.residual, op.quant)
         self.part = part
         self.sm_count = sm_count
         self.w_bytes = ELEMENT_BYTES[op.w_dtype] * op.hidden
-        self.element_bytes = {what: ELEMENT_BYTES[op.out_dtype if what == "Y" else op.in_dtype] for what in op.operands}
-        tensors = (*op.operands.values(), op.scale, op.rstd, op.eps)
+        bits = {"Y": 8 * ELEMENT_BYTES[op.out_dtype], "Q": op.quant.element_bits if op.quant is not None else 0}
+        self.element_bits = {what: bits.get(what, 8 * ELEMENT_BYTES[op.in_dtype]) for what in op.operands}
+        tensors = (*op.operands.values(), op.scale, op.rstd, op.eps, op.factor, op.sf)
         self._dtypes = {t.uid: _dlpack_code_bits(t.get_data_type()) for t in tensors if t is not None}
         self._launches = {}
         self.declared = self._launch(op.layouts)
         # The granule alignments depend on the class and the dtypes only, so every placement of the plan shares them.
         cfg = self.declared.compiled.config
-        align = {"X": cfg.x_align, "residual": cfg.x_align, "sum": cfg.x_align, "Y": cfg.y_align}
+        align = {"X": cfg.x_align, "residual": cfg.x_align, "sum": cfg.x_align, "Y": cfg.y_align, "Q": cfg.q_align}
         self._row_operands = tuple((what, tensor, align[what]) for what, tensor in op.operands.items())
         self._w_align = cfg.w_align
+        self._sf_align = cfg.sf_align
         self._disjoint, self._in_place = self._overlap_rules()
 
     def _overlap_rules(self):
         """The pairs of buffers an execute checks: ``(output, other)`` pairs that must be disjoint (another output or
-        the scale), and ``(output, input, in_place)`` pairs that may overlap only when ``in_place`` and the two are the
+        a scale), and ``(output, input, in_place)`` pairs that may overlap only when ``in_place`` and the two are the
         same rows (the same first byte and row layout)."""
-        outputs = [what for what in WRITES if what in self.op.operands] + (["inverse RMS"] if self.op.rstd is not None else [])
-        inputs = [what for what in READS if what in self.op.operands]
+        op = self.op
+        outputs = [what for what in WRITES if what in op.operands]
+        outputs += [what for what, tensor in (("scale bytes", op.sf), ("inverse RMS", op.rstd)) if tensor is not None]
+        scales = ("scale", "quantization scale") if op.factor is not None else ("scale",)
+        inputs = [what for what in READS if what in op.operands]
         disjoint, in_place = [], []
         for i, what in enumerate(outputs):
-            disjoint += [(what, other) for other in ("scale", *outputs[:i])]
+            disjoint += [(what, other) for other in (*scales, *outputs[:i])]
             for read in inputs:
-                same_size = what in self.element_bytes and self.element_bytes[what] == self.element_bytes[read]
+                same_size = what in self.element_bits and self.element_bits[what] == self.element_bits[read]
                 in_place.append((what, read, same_size))
         return tuple(disjoint), tuple(in_place)
 
@@ -335,11 +498,14 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         launch = self._launches.get(key)
         if launch is None:
             from ._schedule import schedule_for
+            from .kernel import launch_grid
 
             rows = layouts["X"].rows
             schedule = schedule_for(self.cls, rows, self.part, self.sm_count)
-            spans = {what: self.element_bytes[what] * lay.span(self.op.hidden) for what, lay in layouts.items()}
-            launch = _Launch(self.kernels[schedule.knobs], schedule.grid, spans, 4 * rows)
+            spans = {what: -(-self.element_bits[what] * lay.span(self.op.hidden) // 8) for what, lay in layouts.items()}
+            sf_bytes = sf_numel(rows, self.op.hidden, self.op.quant.block, self.op.sf_layout) if self.op.sf is not None else 0
+            compiled = self.kernels[schedule.knobs]
+            launch = _Launch(compiled, launch_grid(compiled.config, rows, schedule.grid), spans, 4 * rows, sf_bytes)
             if len(self._launches) >= self.MAX_LAUNCHES:
                 self._launches.clear()
             self._launches[key] = launch
@@ -350,8 +516,11 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         index = pack.index_of(tensor)
         if index not in pack.overridden:
             return None
+        dims, strides = pack.native.shape(index), pack.native.stride(index)
+        if tensor.get_data_type() == data_type.FP4_E2M1:
+            dims, strides = _fp4_elements(dims, strides)
         try:
-            return _row_layout(pack.native.shape(index), pack.native.stride(index), hidden, what)
+            return _row_layout(dims, strides, hidden, what)
         except NotImplementedError as exc:
             raise ValueError(f"{exc}; an override may change only the row axes") from None
 
@@ -375,8 +544,8 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
             return op.layouts
         if not self.overrides:
             raise ValueError(f"{NAME}: shape overrides require a graph built with is_override_shape_enabled=True")
-        for tensor, what in ((op.scale, "scale"), (op.eps, "epsilon")):
-            if pack.index_of(tensor) in pack.overridden:
+        for tensor, what in ((op.scale, "scale"), (op.eps, "epsilon"), (op.factor, "scale of the quantized Y")):
+            if tensor is not None and pack.index_of(tensor) in pack.overridden:
                 raise ValueError(f"{NAME}: the {what} takes no shape override")
         layouts = {what: self._overridden_heads(pack, tensor, what) or op.layouts[what] for what, tensor in op.operands.items()}
         rows = layouts["X"].rows
@@ -390,6 +559,13 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
                 raise ValueError(f"{NAME} requires a packed inverse-RMS output with one value per row")
             if packed.rows != rows:
                 raise ValueError(f"{NAME}: the inverse RMS must have the row count of X, {rows}, got {packed.rows}")
+        if op.sf is not None:
+            width = op.hidden // op.quant.block
+            scales = self._overridden_rows(pack, op.sf, width, "scale bytes") or RowLayout(op.rows, 1, width, width)
+            if op.sf_layout == "linear" and not _packed_rows(scales, width):
+                raise ValueError(f"{NAME} requires packed linear scale bytes, got (tokens, heads, strides) {scales}")
+            if scales.rows != rows:
+                raise ValueError(f"{NAME}: the scale bytes must have the row count of X, {rows}, got {scales.rows}")
         reason = _geometry_error(layouts, op.hidden, op.vector)
         if reason:
             raise ValueError(reason)
@@ -423,13 +599,14 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         return ctypes.c_float.from_address(ptr).value
 
     def _check_overlaps(self, spans: Dict[str, tuple], layouts: Dict[str, RowLayout]) -> None:
-        """Outputs are disjoint from each other and from the scale; an output overlaps an input row operand only in
-        place, as the same rows: the same first byte, row layout and element size."""
+        """Outputs are disjoint from each other and from the scales (the RMSNorm scale, and the scale of a quantized Y);
+        an output overlaps an input row operand only in place, as the same rows: the same first byte, row layout and
+        element size."""
         for what, other in self._disjoint:
             lo, hi = spans[what]
             begin, end = spans[other]
             if lo < end and begin < hi:
-                raise ValueError(f"{NAME}: outputs must be disjoint from each other and from the scale")
+                raise ValueError(f"{NAME}: outputs must be disjoint from each other and from the scales")
         for what, read, same_size in self._in_place:
             lo, hi = spans[what]
             begin, end = spans[read]
@@ -453,17 +630,43 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         if op.rstd is not None:
             spans["inverse RMS"] = self._device_buffer(pack, op.rstd, launch.rstd_bytes, 4)
             rstd = spans["inverse RMS"][0]
+        quant = {}
+        if op.quant is not None:
+            if op.factor is not None:
+                spans["quantization scale"] = self._device_buffer(pack, op.factor, 4, 4)
+            if op.sf is not None:
+                spans["scale bytes"] = self._device_buffer(pack, op.sf, launch.sf_bytes, self._sf_align)
+            q = layouts["Q"]
+            quant = dict(
+                q=spans["Q"][0],
+                q_ld=q.token_stride,
+                q_hs=q.head_stride,
+                scale=spans["quantization scale"][0] if op.factor is not None else 0,
+                sf=spans["scale bytes"][0] if op.sf is not None else 0,
+            )
         self._check_overlaps(spans, layouts)
         stream = require_stream(ctx.stream, NAME)
-        x, y = layouts["X"], layouts["Y"]
-        args = (spans["X"][0], spans["scale"][0], spans["Y"][0], rstd, x.rows, x.token_stride, y.token_stride, self._epsilon(pack), launch.grid, stream)
+        # Without Y the kernel takes no Y, and its strides are unused.
+        x = layouts["X"]
+        y = layouts["Y"] if op.store_y else x
+        y_ptr = spans["Y"][0] if op.store_y else 0
+        args = (spans["X"][0], spans["scale"][0], y_ptr, rstd, x.rows, x.token_stride, y.token_stride, self._epsilon(pack), launch.grid, stream)
         if op.residual:
             r, h = layouts["residual"], layouts["sum"]
             launch.compiled.execute(
-                *args, x.head_stride, y.head_stride, spans["residual"][0], spans["sum"][0], r.token_stride, h.token_stride, r.head_stride, h.head_stride
+                *args,
+                x.head_stride,
+                y.head_stride,
+                spans["residual"][0],
+                spans["sum"][0],
+                r.token_stride,
+                h.token_stride,
+                r.head_stride,
+                h.head_stride,
+                **quant,
             )
         else:
-            launch.compiled.execute(*args, x.head_stride, y.head_stride)
+            launch.compiled.execute(*args, x.head_stride, y.head_stride, **quant)
 
 
 class BatchInvariantRmsNormEngine(BaseEngine):
@@ -487,7 +690,7 @@ class BatchInvariantRmsNormEngine(BaseEngine):
             raise NotImplementedError(reason)
         from ._schedule import select_schedule
 
-        select_schedule(op.rows, op.hidden, op.in_dtype, device, residual=op.residual)
+        select_schedule(op.rows, op.hidden, op.in_dtype, device, residual=op.residual, quant=op.quant)
         return op
 
     def build_plan(self, graph, plan, ctx=None):
@@ -499,10 +702,13 @@ class BatchInvariantRmsNormEngine(BaseEngine):
         from ._schedule import part_for, schedule_for
         from .kernel import compile_config, make_config
 
-        cls = class_for(op.hidden, op.in_dtype, op.residual)
+        cls = class_for(op.hidden, op.in_dtype, op.residual, op.quant)
         part, sm_count = part_for(device, cls)
         schedule = schedule_for(cls, op.rows, part, sm_count)
         overrides = bool(graph._cpp_graph_kwargs.get("is_override_shape_enabled"))
         placements = reachable(cls, part, sm_count) if overrides else {schedule.knobs}
-        kernels = {k: compile_config(make_config(cls, k, op.w_dtype, op.out_dtype, op.rstd is not None, op.heads), device) for k in placements}
+        kernels = {
+            k: compile_config(make_config(cls, k, op.w_dtype, op.out_dtype, op.rstd is not None, op.heads, op.store_y, op.sf_layout), device)
+            for k in placements
+        }
         return _BatchInvariantRmsNormPlan(op, kernels, overrides, device, part, sm_count)

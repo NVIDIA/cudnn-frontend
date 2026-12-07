@@ -26,6 +26,19 @@ it is wide; a persistent prefetch takes one row group fewer below ``DEEP_WAVES``
 with ``RESIDUAL_DIRECT_WAVES`` or more persistent CTAs load two rows directly; and
 a wide row of a short launch spreads over a cluster from half the row bytes (see
 :func:`_residual`).
+
+A quantized class writes codes instead of Y, so its store pass computes more per
+element and writes fewer bytes; a persistent CTA's prefetch overlaps it with the
+next row group's loads, and a row held in registers shortens it. A launch of about
+one wave therefore loads wide rows (and both addends) directly. Without the add, a
+block-scaled quantization stages narrow rows below many waves, and a launch of
+many waves keeps persistent CTAs. With the add, a short launch keeps a narrow
+summed row in registers, in one buffer from ``RESIDUAL_HELD_WAVES``. Beyond about
+one wave, a per-tensor quantization takes one row group per CTA in one buffer and
+reads the row back. A block-scaled one (block maxima and scales) keeps the row in
+registers in persistent CTAs up to ``RESIDUAL_DIRECT_WAVES``, and takes one row
+group per CTA from there (see :func:`_quantized`).
+
 The rules in :func:`choose` rank placements only; every placement computes the
 same bits.
 """
@@ -245,9 +258,65 @@ def _residual(cls: RmsNormClass, rows: int, part: Part, sm_count: int, knobs: Op
     return knobs
 
 
+def _quantized(cls: RmsNormClass, rows: int, part: Part, sm_count: int, knobs: Optional[Knobs]) -> Optional[Knobs]:
+    """The placement of a quantized class of more than 32 lanes where it differs from the class that writes Y, given
+    the placement ``knobs`` the rules for that class pick (see the module docstring).
+
+    A launch of up to ``ONE_ROW_WAVES`` loads rows of at least ``NARROW_HIDDEN`` elements (with the add, both addends)
+    directly into registers. Clusters keep their placement, except that a block-scaled quantization with the add loads
+    a row below ``CLUSTER_ROW_BYTES`` into one CTA where the class that writes Y spreads it over a cluster (see
+    :func:`_residual`).
+
+    With a residual add, narrower rows keep the placement of ``knobs`` with the summed row in registers up to
+    ``RESIDUAL_HELD_WAVES``. Beyond, CTAs of at least ``PACKED_CTA_THREADS`` threads (rows packed, at the threads per
+    row of ``knobs`` or one lane per thread):
+
+    - up to ``ONE_ROW_WAVES``, one buffer and the summed row in registers;
+    - beyond, for a per-tensor quantization, and from ``RESIDUAL_DIRECT_WAVES`` for a block-scaled one, one row group
+      per CTA in one buffer at one lane per thread, read back from shared memory;
+    - in between, for a block-scaled quantization, persistent CTAs that prefetch one row group and keep the row in
+      registers.
+
+    Without the add, below ``MANY_WAVES`` a block-scaled quantization stages the rows the class that writes Y loads
+    directly, packed as above, in persistent CTAs that prefetch one row group and keep them in registers; and a launch
+    of ``MANY_WAVES`` or more keeps persistent CTAs where the class that writes Y takes one row group per CTA.
+    """
+    if knobs is None or cls.lanes <= 32:
+        return knobs
+    w = waves(cls, rows, part, sm_count)
+    if knobs.cluster > 1:
+        if cls.residual and cls.quant.block and w <= ONE_ROW_WAVES and cls.hidden * ELEMENT_BYTES[cls.in_dtype] < CLUSTER_ROW_BYTES:
+            placed = Knobs(cls.lanes, 1, 0)
+            return placed if well_formed(placed, cls) else knobs
+        return knobs
+    if w <= ONE_ROW_WAVES and cls.hidden >= NARROW_HIDDEN:
+        placed = replace(knobs, stages=0, x_regs=True)
+    elif cls.residual:
+        if w <= RESIDUAL_HELD_WAVES:
+            placed = replace(knobs, x_regs=True)
+        else:
+            if (cls.quant.block == 0 and w > ONE_ROW_WAVES) or w >= RESIDUAL_DIRECT_WAVES:
+                t, r, stages, x_regs, persistent = cls.lanes, 1, 1, False, False
+            elif w <= ONE_ROW_WAVES:
+                t, r, stages, x_regs, persistent = knobs.threads_per_row, knobs.rows_per_cta, 1, True, knobs.persistent
+            else:
+                t, r, stages, x_regs, persistent = knobs.threads_per_row, knobs.rows_per_cta, 2, True, True
+            placed = _staged(cls, Knobs(t, max(r, PACKED_CTA_THREADS // t), stages, x_regs, persistent))
+    elif w <= ONE_ROW_WAVES:
+        placed = knobs
+    elif cls.quant.block and not knobs.stages and w < MANY_WAVES:
+        t = knobs.threads_per_row
+        placed = _staged(cls, Knobs(t, max(knobs.rows_per_cta, PACKED_CTA_THREADS // t), 2, True, True))
+    elif w >= MANY_WAVES and not knobs.persistent:
+        placed = replace(knobs, persistent=True)
+    else:
+        placed = knobs
+    return placed if placed is not None and well_formed(placed, cls) else knobs
+
+
 def choose(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> Knobs:
     """The placement for ``rows`` rows of ``cls``: rows per CTA, staging depth and grid by the class width and by
-    waves; a residual class then adjusts it (:func:`_residual`)."""
+    waves; a residual class then adjusts it (:func:`_residual`), and a quantized class after that (:func:`_quantized`)."""
     w = waves(cls, rows, part, sm_count)
     row_bytes = cls.hidden * ELEMENT_BYTES[cls.in_dtype]
     least = max(1, 32 // cls.lanes)  # rows that fill a warp
@@ -305,6 +374,8 @@ def choose(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> Knobs:
         knobs = _staged(cls, Knobs(_row_threads(cls, r, stages, False), r, stages, x_regs=False, persistent=False))
     if cls.residual:
         knobs = _residual(cls, rows, part, sm_count, knobs)
+    if cls.quant is not None:
+        knobs = _quantized(cls, rows, part, sm_count, knobs)
     # A rule may not fit a class it was not measured on (shared memory of a long row); fall back to direct loads.
     return knobs if knobs is not None else direct
 

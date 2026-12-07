@@ -368,6 +368,55 @@ Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21
 rejected). On SM100 the 9 replay and int32 equality cases pass (independent review run, same kernels and tests). On
 Rubin (SM107) the file passes. SM100 dtype rejections are unverified.
 
+### Batch-invariant RMSNorm + FP8 and block-scaled quantization forward (2026-12-04)
+
+The graphs are `rmsnorm` (optionally after the residual add) followed by a `mul` or `div` of Y by a one-element FP32
+scale (or a `mul` by its `reciprocal`) into an FP8 output, or by `block_scale_quantize` of Y along its last axis to
+NVFP4 (after an optional `mul` by the global scale), MXFP4 or MXFP8, under the `BATCH_INVARIANT` note. All 423 L0
+cases of the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), 192 of them new for the quantization,
+passed on SM100 (148 SMs, driver 590.47) with goldens compared strictly, under the placements the heuristic picks for
+quantized classes, and so did the 79 L1 cases (every placement of the cluster and QK-norm classes and of five
+block-scaled quantizations, one with the residual add; every combination of input case and encoding of the
+quantization checks). The run used cuDNN 9.28.1, CuTe DSL 4.8.1,
+PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3. SM103 and SM107 were not run.
+
+Coverage:
+
+- FP8: every determinism check of the RMSNorm and residual add graphs (the 12 dtype and hidden-size cases, inference
+  and training) also ran with `div(Y, scale)` to E4M3 from a virtual FP32 Y: the codes matched the exact model
+  (`cvt.rn.satfinite.e4m3(div.rn(y, scale))` over the class's FP32 Y) byte for byte and an FP64 reference within the
+  E4M3 code spacing; replays, reordered, duplicated and truncated rows, changed neighbours, training against
+  inference, a row count per placement through overrides (H=4096 and 65536) and known bytes at H=4096 and 131072.
+  Beyond those, E4M3 and E5M2 with `mul`, `div`, `mul` by the reciprocal and no scale, FP32 and BF16 values of Y,
+  granules of 8, 4 and 1 elements and a cluster row; scale values bound at execute; Y also an output, equal to the RMSNorm graph's Y; X and
+  Q as heads of fused projections; and the declined graphs. The kernel encodes `div` from the reciprocal's quotient
+  and takes `div.rn` near a code boundary or for a scale outside [2^-126, 2^126]; over 4.2 million adversarial
+  values under each of 13 scales per format (normal, powers of two, out of range, subnormal) every code matched the
+  exact model.
+- Block-scaled: NVFP4 (with and without the global scale), MXFP4 and MXFP8 codes and scale bytes matched the
+  standalone batch-invariant quantizers (`ops.nvfp4_quantize_forward`, `ops.mxfp4_quantize_forward`,
+  `ops.mxfp8_quantize_forward`) applied to the class's exact Y byte for byte, the whole 128x4 buffer (zero padding
+  rows and columns) included, for BF16 4096, FP16 160 (padded scale columns), FP32 2048, BF16 64 (rows sharing warps)
+  and BF16 65536 (a cluster row) at 135 rows, in the 128x4 and linear layouts, with replays. Also Y declared BF16 and
+  output, global-scale values, the residual add, batch invariance, overrides across the 128-row padding boundary, head
+  views, staged and shared-memory placements at grids of 1 and 7, and the declined graphs.
+- The 11 new [goldens](../norm/batch_invariant/goldens/) (FP8: H=4096 and 131072, with and without the add, inference
+  and training; NVFP4, MXFP4 and MXFP8 at H=4096, training) passed strict comparison, and the existing RMSNorm and
+  residual add goldens kept their bytes. They hold the X and scale bytes of the RMSNorm goldens and exist for this
+  runtime only.
+- The norm graph, FROST norm and batch-invariant quantizer suites (`norm/graph/test_frost_norm_*`, `test_rmsnorm`,
+  `test_layernorm`, `test_sm100_rms_norm_silu_graph_api`, `norm/frost/`, `quantize/batch_invariant/`) passed: 673
+  passed, 32 skipped (goldens of other runtimes, two-GPU and SM89 cases).
+
+The PTX of the quantizing kernels (per-tensor E4M3 and E5M2 with `mul`, `div`, the reciprocal and no scale; NVFP4 with
+and without the global scale; MXFP4 on a cluster; MXFP8 on rows sharing warps; BF16 and FP32 inputs; with and without
+the residual add) holds no `.ftz` or `.approx` instruction but one: the NVFP4 encode scale's reciprocal seeds with
+`rcp.approx.ftz.f32` and refines it by the two FMA steps of `div.rn`'s fast path, which give the bits of `div.rn(1, d)`
+for every FP32 `d` with `|d|` in `[2^-125, 2^125)` (`test_in_range_reciprocal_is_div_rn` checks all of them on the
+device); a global scale whose reciprocal leaves `[2^-100, 2^100]`, which could put a block's divisor out of that range,
+takes `div.rn` itself. The conversions are `cvt.rn.satfinite` to E4M3, E5M2 and E2M1, `cvt.rp.satfinite.ue8m0x2` and
+the exact `cvt.rn.bf16x2.ue8m0x2`; the other divisions and square roots are `div.rn` and `sqrt.rn`.
+
 ### Batch-invariant residual add + RMSNorm forward (2026-12-02)
 
 The graph is `h = x + residual`, a graph output, then `rmsnorm(h)`, under the `BATCH_INVARIANT` note. All 227 L0 cases
