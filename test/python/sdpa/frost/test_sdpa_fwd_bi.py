@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import cudnn
+from determinism_utils import assert_golden
 from frost_test_utils import _SM, requires_dsl
 
 # Per arch: the class's engine, whether it serves THD queries, its head dims besides 128, and whether its split
@@ -39,7 +40,7 @@ QUAD = "sdpa_fwd_sm100_bi_quad"
 FP8_KV_DIMS = {100: (64, 128), 103: (64, 128)}.get(_SM, ())
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
-# D256 folds 2048-key chunks: its requests cross them (and the merged-O scratch's merges).
+# D256 requests cross many chunks, and so the merged-O scratch's merges.
 LENGTHS_D256 = (4500, 2100, 64, 1)
 
 
@@ -215,9 +216,10 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, nan_before_window=None):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
-    segment's length NaN."""
+    segment's length NaN. ``nan_before_window``: a left band bound; the pages wholly before the first key a segment's
+    first query row sees under it stay NaN too (the pages serving engines recycle behind a sliding window)."""
     gen = torch.Generator().manual_seed(77)
     max_pages = max(-(-kv // page) for _, _, kv in segments)
     count = sum(-(-kv // page) for _, _, kv in segments) + 3
@@ -225,12 +227,14 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp):
     pools = [torch.full((count, H_KV, page, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda") for w, idx in zip(_dims(d), (1, 2))]
     table = torch.full((len(segments), 1, max_pages, 1), count - 1, dtype=torch.int32)
     used = 0
-    for i, (r, _, kv) in enumerate(segments):
+    for i, (r, q_lo, kv) in enumerate(segments):
         for p in range(-(-kv // page)):
             phys = order[used]
             used += 1
             table[i, 0, p, 0] = phys
             lo, hi = p * page, min(kv, (p + 1) * page)
+            if nan_before_window is not None and hi <= q_lo - nan_before_window + 1:
+                continue
             for pool, idx in zip(pools, (1, 2)):
                 pool[phys, :, : hi - lo] = reqs[r][idx][lo:hi].transpose(0, 1)
     table = table.cuda()
@@ -246,7 +250,7 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp):
     return nodes, dict(paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=max_pages * page)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
+def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, nan_before_window=False):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
@@ -269,7 +273,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
             kv[name] = g.tensor_like(store)
             vp[kv[name]] = store
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, window if nan_before_window else None)
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -520,6 +524,38 @@ def test_small_pages_keep_the_page16_rows(d, page):
         _assert_rows_equal(reference, small.rows(), f"{phase}, page {page}, CUDA graph replay")
 
 
+def _check_small_pages_window(d, page):
+    """Pools of 1, 2 and 4 keys per page (the swap-AB placement's gather stage) under a left band bound: the pages wholly
+    before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
+    key gets P = +0, but 0 * NaN read from such a page would still reach O."""
+    if _SM not in (100, 103):
+        pytest.skip("small pages are an SM100 / SM103 swap-AB placement")
+    dtype, window = torch.bfloat16, 200
+    reqs = _problem(dtype, d, lengths=_lengths_for(d))
+    n = reqs[0][0].shape[0]
+    steps = {
+        "decode": [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517)],
+        "multi-token decode": [(0, n - 4, n), (1, 513, 517)],
+    }
+    for phase, segments in steps.items():
+        reference = _dense(reqs, segments, d, dtype, window=window).launch()
+        small = _dense(reqs, segments, d, dtype, window=window, page=page, nan_before_window=True)
+        assert small.plans, f"{phase}: no plan at page {page}"
+        for plan in small.plans:
+            _assert_rows_equal(reference, small.launch(plan), f"{phase}, page {page}, plan {small.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+def test_small_pages_skip_pages_before_the_window():
+    _check_small_pages_window(128, 1)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("d, page", [(128, 2), (128, 4), (256, 1), (256, 2), (256, 4)])
+def test_small_pages_skip_pages_before_the_window_sweep(d, page):
+    _check_small_pages_window(d, page)
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("page", [64, None], ids=["paged", "dense"])
 def test_d64_quadrant_placement_stores_the_single_q_rows(page):
@@ -548,6 +584,21 @@ def test_d64_quadrant_placement_stores_the_single_q_rows(page):
         assert not (name.startswith(QUAD) and "PACK_GQA=1" in name), name
     lead = wide.g.get_plan_name_at_index(wide.plans[0])
     assert not lead.startswith(QUAD) and "PACK_GQA=1" in lead, lead
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 / SM103 D256 fold")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_d256_multi_chunk_decode_golden(dtype):
+    """Stored O and Stats bytes for D256 paged decode rows over many chunks. The phase tests compare plans with each
+    other and with FP64, so a fold change that every plan adopts together passes them; this golden does not."""
+    reqs = _problem(dtype, 256, lengths=_lengths_for(256))
+    decode = [(0, 4499, 4500), (1, 2099, 2100), (2, 63, 64), (3, 0, 1)]
+    rows = _dense(reqs, decode, 256, dtype, page=64).launch()
+    keys = sorted(rows)
+    inputs = {name: torch.cat([r[i] for r in reqs]) for i, name in enumerate("qkv")}
+    outputs = {"o": torch.stack([rows[key][0] for key in keys]), "stats": torch.stack([rows[key][1] for key in keys])}
+    assert_golden(f"sdpa-sm100-bi-d256-paged-decode-{str(dtype).split('.')[-1]}", inputs, outputs)
 
 
 @pytest.mark.L0
@@ -797,6 +848,24 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
                 split_labels.add(label)
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
     assert {"paged decode"} | THD_SPLIT_LABELS <= split_labels, split_labels
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("chunks", [32, 33])
+def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
+    """The ordered fixup folds up to 32 chunks within a warp and more with the block scan: a one-request decode over 32
+    and over 33 chunks stores the fused plan's bytes under every split plan."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, lengths=(chunks * 512,))
+    run = _dense(reqs, [(0, chunks * 512 - 1, chunks * 512)], d, dtype, page=64)
+    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1]
+    fused = [p for p in run.plans if p not in split]
+    assert split and fused, run.plans
+    reference = run.launch(fused[0])
+    for plan in split:
+        _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L0
