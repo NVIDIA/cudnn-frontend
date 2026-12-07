@@ -867,6 +867,7 @@ def _paged_load_tile(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     mbar,
     granu_elems: cutlass.Constexpr[int],
@@ -887,7 +888,7 @@ def _paged_load_tile(
         slot = g // cutlass.Int32(PAGE_SIZE)
         row_in_page = g % cutlass.Int32(PAGE_SIZE)
         page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages_b
+        in_range = (slot >= first_page_b) & (slot < n_pages_b)
         page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
         tma_load_tile(
             smem_tile.shifted(j * KV_BOX_ROWS * granu_elems),
@@ -955,6 +956,7 @@ def _mixed_fp8_issue(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     dense_row,
     tma_batch,
@@ -964,7 +966,7 @@ def _mixed_fp8_issue(
     src = replace(like, base=raw)
     copy_bar.arrive(n_bytes=like.elems_per_stage, pred=nvvm.elect_sync())
     if cutlass.const_expr(PAGED_KV):
-        _paged_load_tile(src, tma, block_table, batch_idx, kv_head_idx, n_pages_b, kv_tile, copy_bar.smem_ptr, granu_elems)
+        _paged_load_tile(src, tma, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, copy_bar.smem_ptr, granu_elems)
     else:
         tma_load_tile(src, tma(cutlass.Int32(0), kv_head_idx, dense_row, tma_batch), copy_bar.smem_ptr, cta_group=1, acquire=False)
 
@@ -1205,6 +1207,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         kv_row_base + kv_seq_off,
                         q_tma_batch,
@@ -1221,6 +1224,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         kv_row_base + kv_seq_off,
                         q_tma_batch,
@@ -1250,6 +1254,7 @@ def _tmaldg_warp_group(
                             batch_idx,
                             kv_head_idx,
                             n_pages_b,
+                            first_page_b,
                             kv_loop,
                             bars.mb_k_full[kv_state.idx].smem_ptr,
                             TMA_QK_GRANU_ELEMS,
@@ -1288,6 +1293,7 @@ def _tmaldg_warp_group(
                             batch_idx,
                             kv_head_idx,
                             n_pages_b,
+                            first_page_b,
                             kv_loop,
                             bars.mb_v_full[kv_state.idx].smem_ptr,
                             TMA_VO_GRANU_ELEMS,
