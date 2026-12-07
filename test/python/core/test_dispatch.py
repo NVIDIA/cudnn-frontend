@@ -971,6 +971,54 @@ def test_a_note_filter_set_before_planning_reaches_the_backend(monkeypatch):
     assert fake.calls == ["create_execution_plans", "create_execution_plans", "deselect_behavior_notes"], fake.calls
 
 
+class _Activations:
+    """Stands in for the tensors a caller holds while planning (weakref-able)."""
+
+
+@pytest.mark.parametrize("declined", ["fallback", "all"])
+def test_a_declined_heuristic_mode_does_not_retain_caller_frames(monkeypatch, declined):
+    """With the default [A, FALLBACK], FALLBACK can find no configs once A has
+    added its plans (measured: an SDPA graph on SM100). The swallowed error must
+    not stay referenced from the planning frame: its traceback holds that frame,
+    so the cycle kept every caller frame, and the tensors in it, alive until gc
+    ran. When every mode declines, the error is still raised, without a cycle."""
+    import gc
+    import weakref
+
+    import cudnn
+
+    class Declines(_FakeBackend):
+        def create_execution_plans(self, heur):
+            if declined == "all" or heur == [cudnn.heur_mode.FALLBACK]:
+                raise cudnn.cudnnGraphNotSupportedError(f"No valid engine configs for {heur[0]}")
+            super().create_execution_plans(heur)
+
+    g = pygraph()
+    _offer(monkeypatch, StubEngine())
+    g.matmul(torch.randn(2, 3), torch.randn(3, 2))
+    g._lowered_graph = Declines(planned=False)
+    g._cpp_bog_done = True
+
+    def plan():
+        held = _Activations()  # a caller's local, as a training step's activations are
+        try:
+            g._create_backend_plans()
+        except cudnn.cudnnGraphNotSupportedError as exc:
+            assert declined == "all" and "No valid engine configs" in str(exc)
+        else:
+            assert declined == "fallback" and g._cpp_plans_created
+        return weakref.ref(held)
+
+    was_enabled = gc.isenabled()
+    gc.disable()  # refcounting alone must free it, as it does between gc runs
+    try:
+        held = plan()
+        assert held() is None, "a declined mode's error kept the caller's frame alive"
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 def test_cuda_graph_capture_declines_a_python_plan(monkeypatch):
     """populate/update_cuda_graph record the BACKEND's plan. On a python plan
     they used to reach __getattr__ and report "graph not lowered yet", which
