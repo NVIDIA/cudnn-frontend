@@ -754,6 +754,8 @@ SM90_D128_MHA_TRAIL_MAX_L = 3.5  # exact dense d128, causal MHA with at most 3.5
 # Backend engines that lead SM90 paged THD D256 prefill past 64 query rows faster than the packed body (eng9 from cuDNN 9.25 on;
 # 9.24 leads eng8, about 4x slower there).
 SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES = frozenset({9})
+# ... and the share of that engine's launched tile capacity doing useful work (_sm90_backend_tile_use) from which it leads them.
+SM90_PAGED_THD_D256_MAX_BACKEND_TILE_USE = 2 / 3
 SM90_BIAS_MIN_S_Q = 32  # biased dense d128 / d256: the smallest query length study sm90_bias_fwd_20261123 timed
 D512_SWA_MIN_S_Q = 128  # d512 sliding-window prefill: measured from this query length ...
 D512_SWA_MIN_KV = 1024  # ... and this cache length (B200 / H100 / Rubin 0.18-0.97, module docstring)
@@ -1865,6 +1867,17 @@ def _sm90_paged_thd_decode(caps: Capabilities, facts) -> Optional[str]:
     return LEAD
 
 
+def _sm90_backend_tile_use(facts) -> float:
+    """The share of the backend's launched capacity that does useful work on a query-tiled grid: query rows over 128-row tiles, one
+    CTA per (sequence, head, tile), over the full waves of SMs those CTAs occupy. Padded tiles and a part-empty last wave lower it."""
+    sms = facts.device_sm_count or 0
+    if sms <= 0:
+        return 1.0
+    rows = facts.b * facts.h_q * facts.s_q
+    ctas = facts.b * facts.h_q * -(-facts.s_q // 128)
+    return rows / 128 / (sms * -(-ctas // sms))
+
+
 def _place_sm90_f16(caps: Capabilities, facts) -> str:
     if _sm90_bias_lead(facts):
         return LEAD
@@ -1883,11 +1896,15 @@ def _place_sm90_f16(caps: Capabilities, facts) -> str:
 
     if _sm90_paged_thd_split(caps, facts):
         # Packed and split by the SM90 model (study sm90_paged_thd_split_20261130). Past 64 query rows D64 (on the D128 storage tile)
-        # trails at every split; D128 leads up to 128 query rows while its packed 64-row tiles fill less than one wave. D256 trails
-        # there only behind a backend engine that runs these graphs fast (SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES): behind any
-        # other the packed body is the faster plan (study sm90_paged_thd_retime_20261207).
-        if facts.s_q > 64 and facts.d_qk == 256:
-            if facts.backend_lead_engine in SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES:
+        # trails at every split; D128 leads up to 128 query rows while its packed 64-row tiles fill less than one wave. D256 trails a
+        # backend engine that runs these graphs fast (SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES) once that engine's 128-row tiles do
+        # enough useful work over the waves it launches; behind any other engine the packed body leads (study
+        # sm90_paged_thd_retime_20261207).
+        if facts.d_qk == 256:
+            if (
+                facts.backend_lead_engine in SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES
+                and _sm90_backend_tile_use(facts) >= SM90_PAGED_THD_D256_MAX_BACKEND_TILE_USE
+            ):
                 return TRAIL
         elif facts.s_q > 64:
             launch = _split_launch(caps, facts, 64, 64, 1, facts.h_q // facts.h_kv)

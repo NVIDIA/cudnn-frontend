@@ -947,9 +947,9 @@ def test_sm90_ragged_score_graph_leads_only_while_the_backend_plan_is_guarded_of
 @pytest.mark.L0
 def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
     """SM90 paged THD causal graphs on D 64 / 128 / 256 with groups 4 / 8 / 16 pack and take the SM90 split model; other groups keep
-    the unpacked, unsplit plan. Placement properties over the domain, behind a backend whose lead engine runs these graphs fast:
-    short queries (up to 64 rows) lead; a shape that trails at one query length trails at every longer one; and a wider head never
-    leads where a narrower one of the same shape trails. Behind any other backend lead (or none) D256 keeps the packed body."""
+    the unpacked, unsplit plan. Placement properties: queries of up to 64 rows lead whatever the backend; behind a backend engine that
+    runs D256 fast, the D256 verdict is monotone in the share of that engine's launched tile capacity doing useful work (leads below
+    some share, trails above); behind any other backend lead, or none, D256 keeps the packed body."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch, sm100_legacy_policy_spec
 
     row = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
@@ -964,22 +964,28 @@ def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
     short = f()
     assert heuristics._sm90_paged_thd_packed(row.capabilities, short)
     assert first(short).pack_gqa is True and first(short).split_kv > 1
-    lengths = (16, 32, 64, 128, 256, 512, 2048)
     fast = next(iter(placement.SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES))
-    for (h_q, h_kv), b, s_kv in itertools.product(((8, 2), (32, 4), (32, 2)), (1, 4, 16), (8192, 65536)):
-        leads = {}
+    lengths = (16, 32, 64, 65, 96, 128, 160, 192, 256, 512, 2048)
+    by_use = []
+    for (h_q, h_kv), b, s_kv in itertools.product(((8, 2), (16, 4), (32, 4), (32, 2)), (1, 2, 4, 16), (8192, 65536)):
         for d in (64, 128, 256):
-            shape = dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv)
-            at = lambda q, lead_engine: placement.place(row, f(**shape, s_q=q, max_total_seq_len_q=4 * q, backend_lead_engine=lead_engine))
-            leads[d] = [at(q, fast) == placement.LEAD for q in lengths]
-            if d == 256:
-                for other in (None, 8):
-                    assert all(at(q, other) == placement.LEAD for q in lengths), f"{h_q}/{h_kv} b{b} {s_kv} keys: D256 trails behind {other}"
-            cell = f"D{d} {h_q}/{h_kv} b{b} {s_kv} keys"
-            assert all(leads[d][: lengths.index(64) + 1]), f"{cell}: a query of up to 64 rows trails: {leads[d]}"
-            assert leads[d] == sorted(leads[d], reverse=True), f"{cell}: leads again past a trailing length: {leads[d]}"
-        for q, wide, narrow in zip(lengths, leads[256], map(min, leads[64], leads[128])):
-            assert narrow or not wide, f"{h_q}/{h_kv} b{b} {s_kv} keys, {q} rows: D256 leads where D64 or D128 trails"
+            for q in lengths:
+                at = lambda engine: placement.place(
+                    row, f(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, s_q=q, max_total_seq_len_q=4 * q, backend_lead_engine=engine)
+                )
+                cell = f"D{d} {h_q}/{h_kv} b{b} {s_kv} keys {q} rows"
+                if q <= 64:
+                    assert all(at(e) == placement.LEAD for e in (None, 8, fast)), f"{cell}: a query of up to 64 rows trails"
+                if d == 256:
+                    assert at(None) == placement.LEAD and at(8) == placement.LEAD, f"{cell}: D256 trails a backend not measured fast"
+                    x = placement._sm90_backend_tile_use(f(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, s_q=q))
+                    by_use.append((x, at(fast) == placement.LEAD, cell))
+    by_use.sort()
+    first_trail = next((i for i, (_, lead, _) in enumerate(by_use) if not lead), len(by_use))
+    assert all(not lead for _, lead, _ in by_use[first_trail:]), [c for _, lead, c in by_use[first_trail:] if lead][:3]
+    # A backend grid of full tiles in (nearly) full waves leaves the packed body nothing to win back.
+    full = [(lead, c) for x, lead, c in by_use if x >= 0.9]
+    assert full and not any(lead for lead, _ in full), [c for lead, c in full if lead][:3]
     for h_q, h_kv in ((40, 8), (16, 16), (24, 8)):  # groups 5, 1, 3 past decode: outside the packed domain
         x = f(h_q=h_q, h_kv=h_kv, s_q=32, max_total_seq_len_q=128)
         assert not heuristics._sm90_paged_thd_packed(row.capabilities, x)
