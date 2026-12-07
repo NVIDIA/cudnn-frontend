@@ -4502,7 +4502,7 @@ def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
 # able to allocate each one.
 BI_SPLIT_ALTERNATIVE_BYTES = 1 << 30
 # The most live query rows of a short-unit grid per KV chunk for which the SM100 D64 / D128 split still leads.
-BI_SPLIT_ROWS_PER_CHUNK = 256
+BI_SPLIT_ROWS_PER_CHUNK = 512
 # The longest cache over which an unsplit D128 swap-AB grid smaller than the SM count still leads the single-Q body.
 BI_SWAP_D128_PARTIAL_WAVE_MAX_KV = 4096
 
