@@ -608,7 +608,7 @@ class SM90FusedMultiHeadAttentionForward:
         each after its slot's EMPTY wait; returns the ring state past the last tile."""
         bpe = self.storage_dtype.width // 8
         n_pages = (work.kv_len + cutlass.Int32(self.page_size - 1)) // cutlass.Int32(self.page_size)
-        first = swa_first_page(work.q_len, work.kv_len, self.window_left, self.mask_flags, self.page_size, self.bottom_right)
+        first = work.kv_first // cutlass.Int32(self.page_size)
         k_src = PagedSource(k_pool, work.block_table, n_pages, work.kv_head, self.page_size, self.d_qk, first)
         v_src = PagedSource(v_pool, work.block_table_v, n_pages, work.kv_head, self.page_size, self.d_v, first)
         k_ring = Ring(
