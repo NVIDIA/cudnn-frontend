@@ -13,7 +13,7 @@ with the ordered fixup.
 from dataclasses import dataclass, replace
 
 from ..d128_f16_single_q import batch_invariant as _class
-from cudnn.sdpa.fwd.config_common import pack_gqa_supported
+from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole, pack_gqa_supported
 from ..d256_f16_contract import SWAP_AB, D256Geometry
 
 NAME = "sdpa_fwd_sm100_bi_swap"
@@ -36,10 +36,11 @@ def _live_rows(facts, knobs) -> int:
 
 def _packs(facts) -> bool:
     """The adapter's PackGQA rule for this placement (``api_dsl`` check_support, 128-row ``tile_m``): the D128 envelope
-    packs the whole group; D256 needs a group sharing a factor with the tile, D64 one dividing it."""
-    if facts.d_qk == 128:
+    packs the whole group, except on a windowed launch below one wave, where it compiles the divisor form
+    (``decode_tile_packs_whole``); that form and D256 need a group sharing a factor with the tile, D64 one dividing it."""
+    if facts.d_qk == 128 and decode_tile_packs_whole(facts.b, facts.h_kv, facts.window_left is not None, facts.device_sm_count or 0):
         return True
-    return pack_gqa_supported(facts.h_q, facts.h_kv, 128, partial=facts.d_qk == 256)
+    return pack_gqa_supported(facts.h_q, facts.h_kv, 128, partial=facts.d_qk != 64)
 
 
 def mismatch(facts, knobs):
