@@ -155,8 +155,6 @@ class SharedExpertStreamMixin:
         self._shared_fc1_swizzle = 0
         if not (impl_desc.get("shared_expert_stream", False) and problem_desc.get("shared_expert", False)):
             return
-        if not self.is_swap_ab:
-            raise ValueError("shared_expert tiles need the swap-AB work tile layout.")
         if self.work_id_mode == "cluster_launch_control":
             raise ValueError("shared_expert is not supported with work_id_mode='cluster_launch_control'.")
         if self.cluster_shape_mn[1] != 1:
@@ -169,11 +167,17 @@ class SharedExpertStreamMixin:
             sizes.append(value)
         tokens, gateup, output = sizes
         cluster_m = self.cluster_shape_mn[0]
-        feature_tile = cta_tile_m * cluster_m
+        # Swap-AB: tokens on N, features on the cluster's M; non-swap-AB: tokens on the cluster's M, features on N.
+        if self.is_swap_ab:
+            token_tile, feature_tile = cta_tile_n, cta_tile_m * cluster_m
+        else:
+            token_tile, feature_tile = cta_tile_m * cluster_m, cta_tile_n
         self._shared_tile_n = cta_tile_n
+        self._shared_cta_tile_m = cta_tile_m
+        self._shared_token_tile = token_tile
         self._shared_cluster_m = cluster_m
         self._shared_token_count = tokens
-        self.shared_token_blocks = ceil_div(tokens, cta_tile_n)
+        self.shared_token_blocks = ceil_div(tokens, token_tile)
         self._shared_feature_blocks = (ceil_div(gateup, feature_tile), ceil_div(output, feature_tile))
         self._shared_phase_tiles = tuple(blocks * self.shared_token_blocks for blocks in self._shared_feature_blocks)
         position = impl_desc.get("shared_l2_position")
@@ -228,7 +232,7 @@ class SharedExpertStreamMixin:
         return sizes_ready
 
     @cute.jit
-    def _decode_shared_tile(self, local_id: Int32, phase_offset: int, segment=None) -> SwapAbFc12WorkTileInfo:
+    def _decode_shared_tile(self, local_id: Int32, phase_offset: int, segment=None) -> SchedulerWorkTileBase:
         """Map a shared FC1 (``phase_offset`` 0) or FC2 (1) cluster work id to this CTA's tile, feature block fast.
 
         With ``segment`` = (first feature block, feature block count) the id counts that part of the feature blocks.
@@ -253,18 +257,41 @@ class SharedExpertStreamMixin:
         if cutlass.const_expr(self.non_clc_mixed_cga_config.is_mixed):
             # A fallback cluster's CTAs take their place in the logical preferred cluster their group claims for.
             cta_m = Int32(self._work_id_worker.cta_coord_in_preferred_cluster[0]) % Int32(self._shared_cluster_m)
-        valid_tokens = cutlass.min(
-            Int32(self._shared_token_count) - token_block * Int32(self._shared_tile_n), Int32(self._shared_tile_n)
+        phase = Int32(int((BlockPhase.SharedLinear1, BlockPhase.SharedLinear2)[phase_offset]))
+        if cutlass.const_expr(self.is_swap_ab):
+            valid_tokens = cutlass.min(
+                Int32(self._shared_token_count) - token_block * Int32(self._shared_tile_n), Int32(self._shared_tile_n)
+            )
+            return SwapAbFc12WorkTileInfo(
+                expert_idx=Int32(0),
+                tile_m_idx=feature_block * Int32(self._shared_cluster_m) + cta_m,
+                tile_n_idx=token_block,
+                cumulative_data_physical_row=Int32(0),
+                cumulative_sf_physical_row=Int32(0),
+                cumulative_token_block_count=Int32(0),
+                valid_tokens_in_cta_tile=valid_tokens,
+                phase_and_flags=phase,
+            )
+        # Non-swap-AB: the cluster's CTAs split the token block on M; valid rows of the CTA tile (high half) and of
+        # the cluster tile (low half), as the routed decode packs them.
+        cta_token_block = token_block * Int32(self._shared_cluster_m) + cta_m
+        cta_valid = cutlass.min(
+            cutlass.max(Int32(self._shared_token_count) - cta_token_block * Int32(self._shared_cta_tile_m), Int32(0)),
+            Int32(self._shared_cta_tile_m),
         )
-        return SwapAbFc12WorkTileInfo(
+        cluster_valid = cutlass.min(
+            cutlass.max(Int32(self._shared_token_count) - token_block * Int32(self._shared_token_tile), Int32(0)),
+            Int32(self._shared_token_tile),
+        )
+        return NonSwapAbFc12WorkTileInfo(
             expert_idx=Int32(0),
-            tile_m_idx=feature_block * Int32(self._shared_cluster_m) + cta_m,
-            tile_n_idx=token_block,
+            tile_m_idx=cta_token_block,
+            tile_n_idx=feature_block,
             cumulative_data_physical_row=Int32(0),
             cumulative_sf_physical_row=Int32(0),
             cumulative_token_block_count=Int32(0),
-            valid_tokens_in_cta_tile=valid_tokens,
-            phase_and_flags=Int32(int((BlockPhase.SharedLinear1, BlockPhase.SharedLinear2)[phase_offset])),
+            valid_tokens_in_cta_cluster_tile=(cta_valid << Int32(16)) | cluster_valid,
+            phase_and_flags=phase,
         )
 
     @cute.jit
@@ -277,7 +304,7 @@ class SharedExpertStreamMixin:
             local_id = next_id
             next_id = next_id + Int32(self.compute_cluster_count)
         phase_tiles = Int32(self._shared_phase_tiles[fc2])
-        work_tile = make_fc12_done_tile(True)
+        work_tile = make_fc12_done_tile(self.is_swap_ab)
         if local_id < phase_tiles:
             work_tile = self._decode_shared_tile(local_id, fc2)
         else:
@@ -298,7 +325,7 @@ class SharedExpertStreamMixin:
         stage = self._shared_stage
         next_id = self._shared_next
         routed_done = self._routed_done
-        work_tile = make_fc12_done_tile(True)
+        work_tile = make_fc12_done_tile(self.is_swap_ab)
         if stage == Int32(_SHARED_FC1):
             work_tile, stage, next_id, work_id_worker = self._claim_shared_tile(work_id_worker, stage, next_id, 0)
         if cutlass.const_expr(self.shared_fc2_position == "early"):

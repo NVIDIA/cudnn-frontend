@@ -646,7 +646,7 @@ for replay, batch-invariance, and stress-test results.
   status rests on the replay and batch-invariance cells, and the golden
   comparison is not covered there. SM90 and SM120 are declined by type.
 - Expert-parallel MoE (`MoeEp`): no public deterministic mode. Determinism on
-  the current snapshot is unverified on SM107 and for training forward and
+  snapshot `141e289d` is unverified on SM107 and for training forward and
   backward on SM100. The capability check declines SM90, SM103 and SM120,
   along with inference and `training_wgrad` on SM100. In training backward,
   FP32 atomics make the reduction of per-tile dprob partials order-dependent.

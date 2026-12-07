@@ -1,10 +1,13 @@
 # MegaMoE backend
 
-The private backend provides Rubin SM107 MXFP8 execution for `cudnn.moe_ep`.
+The private backend provides MXFP8 execution for `cudnn.moe_ep` on Rubin
+SM107 and Blackwell SM100.
 
 ## Capability
 
-- CUDA Rubin SM107
+- Rubin SM107 supports inference and training, including `training_wgrad`.
+- Blackwell SM100 supports training forward and backward. Grouped WGrad can
+  consume the resulting operands.
 - BF16 output with BF16 or MXFP8 combine
 - `hidden_size % 128 == 0`
 - `intermediate_size % 256 == 0`
@@ -13,7 +16,7 @@ The private backend provides Rubin SM107 MXFP8 execution for `cudnn.moe_ep`.
   stores the source token index in 16 bits)
 - expert-parallel group size at most 256 (the same record stores the source
   rank in 8 bits)
-- forward `fc2_bulk_store` requires `hidden_size % 256 == 0`, and an explicit
+- on Rubin SM107, forward `fc2_bulk_store` requires `hidden_size % 256 == 0` and an explicit
   stage count within the store path's limit (4 for BF16 and 2 for MXFP8 combine
   under `epi_warps`, 8 under dispatch token-back); the vendored epilogue only
   checks these at compile time, after workspace allocation
@@ -126,6 +129,11 @@ before returning. The transport always truncates safely and derives the same
 group-wide overflow bit on every rank from the route totals already exchanged
 by the kernel, without a separate scalar collective. There is no public
 `finalize_overflow`.
+
+`TokenCommDeterministic.token_back` drains pending bulk writes to peer ranks
+before the enclosing kernel reaches its CTA tail barrier. The current vendor
+also includes dedicated communication CTA support. MoeEP uses fused placement
+and its existing routing defaults.
 
 One `MoeEp` instance supports only sequential work on one CUDA stream. The
 implementation does not bind or validate that stream, and stable symmetric

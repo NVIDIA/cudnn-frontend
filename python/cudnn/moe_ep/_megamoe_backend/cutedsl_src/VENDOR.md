@@ -10,11 +10,10 @@ documented in the parent backend `README.md`.
 - **Source tree**: `sources` at the repository root (formerly
   `next/sources`).
 - **Current synchronized commit**:
-  `4aea3df282e2e29ba546fd8b0004a0197d7296f6`.
+  `141e289df1b724657a273da89df8887b397d5687`.
 - **Discrete-weight implementation ancestor**:
   `7cc8d2eb2fb2fc9643ccd6244d6c810ed9f4341b`.
-- **Last synced**: 2026-12-07, when the Blackwell training closure was aligned
-  with the Rubin snapshot synchronized on 2026-12-03.
+- **Last synced**: 2026-12-07, following the five-kernel `4aea3df2` export.
 - **Vendored subset**: the exact export closure produced for
   `RubinTrainingFwdGluMegaMoE`, `RubinTrainingBwdDgluMegaMoE`,
   `RubinTrainingWgrad`, `BlackwellTrainingFwdGluMegaMoE`, and
@@ -22,10 +21,10 @@ documented in the parent backend `README.md`.
   `kernel_src/rubin/custom_mix_cga_helpers.py` (from
   `kernel_src/blackwell/custom_mix_cga_helpers.py`). Adding the Blackwell
   kernels to the export leaves the Rubin and shared source bodies unchanged.
-- **Raw exported source files**: 65 (plus 21 generated package markers).
-- **Expected vendored Python files**: 86 after the local overlay.
+- **Raw exported source files**: 66 (plus 21 generated package markers).
+- **Expected vendored Python files**: 87 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `5f4d55e7ca97fdc5465c2f491ed73c3d696017c7f9d7df8f77e9b37a8f991440`.
+  `a5da6a43e096c0847ceeece777e6d751320c96cff3aae76ef68579da920c280c`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -64,6 +63,15 @@ vendored because the exporter follows their imports:
 - `communication/nvlink_domain/combine_push/` is imported lazily by the
   backward dGLU kernel only when `token_back_mode=None`. MoeEP always runs
   the backward kernel with `token_back_mode="epi_warps"`.
+- `communication/nvlink_domain/cta_split.py` is shared by the token
+  communication components. MoeEP keeps its existing fused CTA placement and
+  routing defaults.
+
+Upstream commit `8e854936` moved token-back write completion into
+`TokenCommDeterministic.token_back`. Its issuing lanes drain pending peer
+writes before the enclosing CTA reaches its tail barrier. The downstream
+waits in Rubin forward, Rubin backward and Blackwell forward were removed.
+Blackwell backward retains the waits already present in its upstream caller.
 
 ## Policy
 
@@ -77,10 +85,9 @@ vendored because the exporter follows their imports:
   upstream, for example to keep them self-contained. Such wording-only
   differences are not listed below.
 - Temporary exception: the MoeEP `data_token_capacity` and row-major
-  column-requantization overlays and the token-back write drain below are
-  carried in the Rubin and the Blackwell kernel copies instead of going
-  upstream first. Once upstream provides equivalent options and the drain,
-  remove every copy of these overlays and this exception.
+  column-requantization overlays are carried in the Rubin and Blackwell
+  kernel copies. Remove the corresponding overlays and this exception once
+  upstream provides equivalent options.
 
 The synchronized Python sources use BSD-3-Clause SPDX identifiers.
 `LICENSE.Apache-2.0` is retained as historical snapshot metadata.
@@ -119,21 +126,9 @@ The synchronized Python sources use BSD-3-Clause SPDX identifiers.
   changing the logical route limit. Removal: the upstream
   physical-capacity mode, once it is synchronized and MoeEP passes only the
   physical row count.
-- The Rubin forward, Rubin backward and Blackwell forward MegaMoE kernels call
-  `cp_async_bulk_wait_group(0)` after `token_back`, on the transfer warps and
-  on the standalone token-back warps, before the CTA tail barrier.
-  `TokenCommDeterministic.token_back` waits only until its bulk copies have
-  read shared memory, and the cross-rank barrier in `reset_tail` does not
-  complete pending bulk writes. Without the wait, a peer can leave that
-  barrier while rows or scales sent to it are still being written. Upstream's
-  Blackwell backward kernel already waits this way. The GPU threads that
-  issue the writes must perform the wait before reaching the in-kernel
-  barriers. Remove each overlay when the corresponding upstream kernel
-  drains those writes after `token_back`.
 - Repository-required copyright and BSD-3-Clause SPDX headers are added to
-  generated empty package markers and to the Blackwell
-  `kernel_src/blackwell/training/mega/bwd_dglu/dgrad_config.py`, which
-  upstream ships without one.
+  generated empty package markers, `communication/nvlink_domain/cta_split.py`
+  and the Blackwell `kernel_src/blackwell/training/mega/bwd_dglu/dgrad_config.py`.
 
 No other vendored Python code differences are expected.
 
@@ -153,9 +148,10 @@ Blackwell training MegaMoE closure.
    copies, and carry over the wording-only changes to comments, docstrings
    and error messages from the previously vendored tree.
 3. Diff each Rubin and Blackwell MegaMoE kernel against the export. Verify
-   both architectures' physical token capacity, row-major forward outputs
-   and token-back write completion, including the architecture-specific
-   clearing and drain behavior documented above.
+   both architectures' physical token capacity and row-major forward
+   outputs, including the Blackwell clearing behavior documented above.
+   Verify that training token-back write completion comes from the current
+   upstream communication component.
 4. Run `test_vendored_mega_kernels_keep_data_token_capacity_overlay` in
    `test/python/moe_ep/test_moe_ep_forward.py`.
 5. Update the upstream commit, file counts and tree SHA256 in this file.

@@ -37,6 +37,7 @@ from ...helpers.utils import ceil_div, round_up
 from ...quant_def import CombineFormat, QuantKind
 from ..token_protocol import TokenSrcMetadata
 from .symmetric_buffer import SymmetricBufferDevice
+from .cta_split import CtaSplitMixin
 from .token_comm import TokenBackMode, TokenBackScheduleMode, TokenCommArgs
 
 
@@ -1386,7 +1387,7 @@ class _MetadataPushRouter(KernelComponent):
         return device_workspace.tensor(self.fc1_topk_scores_region)
 
 
-class TokenCommDeterministic(KernelComponent):
+class TokenCommDeterministic(CtaSplitMixin, KernelComponent):
     """Fused communication with a fixed logical token-position sequence."""
 
     transfer_warp_count: ClassVar[int] = 4
@@ -1564,11 +1565,11 @@ class TokenCommDeterministic(KernelComponent):
         if self.sf_padding_block % 128 != 0:
             raise ValueError("sf_padding_block must be a multiple of 128.")
         if self.token_in_stage_split:
-            # Scale-free wire only: the SF pull and the token-back stage sizing both assume one
-            # whole-row stage per transfer warp.
-            if self.activation_is_quantized or self.token_back_enabled:
+            # Scale-free only: the SF pull and the token-back scale stage both assume one whole-row stage per
+            # transfer warp. The token-back data stage follows the split stage (register_smem_regions).
+            if self.activation_is_quantized or self.token_back_push_sf:
                 raise NotImplementedError(
-                    "token_in_stage_split requires the BF16 wire with token_back disabled (epi_warps)."
+                    "token_in_stage_split requires the BF16 wire and an unquantized combine format."
                 )
             if self.token_in_stage_chunks is None:
                 if self.bytes_per_token % (self._token_in_stage_chunk_count * 16) != 0:
@@ -1735,6 +1736,15 @@ class TokenCommDeterministic(KernelComponent):
     def local_expert_sizes(self, device_workspace: DeviceWorkspace, local_rank: Int32) -> cute.Tensor:
         return self._router.local_expert_sizes(device_workspace, local_rank)
 
+    @property
+    def sizes_ready_region(self) -> str:
+        """The counter ``wait_for_sizes_ready`` polls until it reaches ``sizes_ready_target``."""
+        return self._router.sizes_ready_region
+
+    @property
+    def sizes_ready_target(self) -> int:
+        return self._router.published_sizes_ready_target
+
     @cute.jit
     def wait_for_sizes_ready(self, device_workspace: DeviceWorkspace, sleep_cycles: int = 1000) -> None:
         self._router.wait_for_sizes_ready(device_workspace, sleep_cycles)
@@ -1894,7 +1904,7 @@ class TokenCommDeterministic(KernelComponent):
         if self.token_back_mode == "standalone_warps":
             available_bytes_per_warp = self.standalone_chunk_bytes
         else:
-            activation_bytes = self.bytes_per_token
+            activation_bytes = self.token_in_stage_elements * int(self.activation_dtype.width) // 8
             sf_bytes = (
                 self.activation_sf_hidden_padded * int(self.activation_sf_dtype.width) // 8
                 if self.activation_is_quantized
@@ -1907,7 +1917,7 @@ class TokenCommDeterministic(KernelComponent):
             if self.token_back_mode == "standalone_warps":
                 chunk_bytes = self.standalone_chunk_bytes
             elif available_bytes_per_warp < bytes_per_output_token:
-                chunk_bytes = self.bytes_per_token
+                chunk_bytes = activation_bytes
             else:
                 chunk_bytes = bytes_per_output_token
             if self.token_back_mode != "standalone_warps" and bytes_per_output_token % chunk_bytes != 0:
@@ -2731,6 +2741,14 @@ class TokenCommDeterministic(KernelComponent):
 
             expert_valid_begin = expert_valid_end
             local_expert = local_expert + Int32(1)
+        # Each chunk above waits only until its bulk copy has read shared memory (wait_group.read); the
+        # writes to the source ranks can still be in flight. The callers go on to the CTA tail barrier,
+        # and the cross-rank barrier in reset_tail (fence.acq_rel.sys and red.add) does not complete
+        # pending bulk writes, so a peer could leave it and read the returned rows or scales while they
+        # are still being written. Drain them here, as StagedTokenCommDeterministic.token_back does.
+        with cute.arch.elect_one():
+            cute.arch.cp_async_bulk_wait_group(0)
+        cute.arch.sync_warp()
         iket.range_pop()
 
     @cute.jit

@@ -241,6 +241,8 @@ messages name:
   combine) under `epi_warps`, and to 8 stages under the dispatch modes.
   `"auto"` uses one stage for peer copies and up to four stages, bounded by
   the free FC1 scratch memory, for TMA stores.
+  For dispatch token-back, the communication component completes pending
+  writes to peer ranks before the kernel reaches its tail barrier.
 - `mixed_cga=True` launches preferred (4, 1, 1) clusters and fills the SMs
   they leave idle with fallback (2, 1, 1) clusters, the only combination that
   upstream validates. With `P` resident 4-CTA clusters and `F` resident 2-CTA
