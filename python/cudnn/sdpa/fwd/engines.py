@@ -6439,11 +6439,10 @@ def _sm90_spec() -> EngineSpec:
     D128 template (#378), beside the D512 body's 64 x 64: mismatch() declines that tile for what the template does not
     serve (_sm90_d128_tile_mismatch, config_sm90.d128_decline), so those graphs keep the D512 body. The D128 tile comes
     from the config_sm90 constants the adapter reads (rule 8b')."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, D192_128_FLAVOR, D_ALIGN, D_TILE, MLA_DECODE_SHAPE, FLAVOR_TILES, TILE_M, TILE_N
+    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, D_ALIGN, D_TILE, MLA_DECODE_SHAPE, FLAVOR_TILES, TILE_M, TILE_N
 
     d128_tile_m, d128_tile_n = FLAVOR_TILES[D128_FLAVOR]
-    d192_tile_m, d192_tile_n = FLAVOR_TILES[D192_128_FLAVOR]
-    packed_split_shapes = frozenset({(128, 128), D192_128_FLAVOR, (256, 256), (D_TILE, D_TILE), MLA_DECODE_SHAPE})
+    packed_split_shapes = frozenset({(128, 128), (256, 256), (D_TILE, D_TILE), MLA_DECODE_SHAPE})
     return EngineSpec(
         name="sdpa_fwd_prefill_sm90",
         capabilities=Capabilities(
@@ -6456,14 +6455,7 @@ def _sm90_spec() -> EngineSpec:
             # tile that covers it. Keep padding bounded on both axes; direct
             # adapters retain their wider eight-aligned envelope. Exact D64
             # keeps its separate dense body and feature bounds.
-            d_envelope_floors=(
-                ((64, 64), 63),
-                ((128, 128), 63),
-                (D192_128_FLAVOR, 191),
-                ((256, 256), 127),
-                ((D_TILE, D_TILE), 256),
-                (MLA_DECODE_SHAPE, D_TILE),
-            ),
+            d_envelope_floors=(((64, 64), 63), ((128, 128), 63), ((256, 256), 127), ((D_TILE, D_TILE), 256), (MLA_DECODE_SHAPE, D_TILE)),
             d_pad_multiple=D_ALIGN,
             dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16}),
             causal=True,
@@ -6489,8 +6481,8 @@ def _sm90_spec() -> EngineSpec:
             # instead; a knob of 128 on either axis is judged by _sm90_d128_tile_mismatch.
             tile_ms=frozenset({TILE_M}),
             tile_ns=frozenset({TILE_N}),
-            tile_ms_by_d_shape=((D128_FLAVOR, frozenset({TILE_M, d128_tile_m})), (D192_128_FLAVOR, frozenset({TILE_M, d192_tile_m}))),
-            tile_ns_by_d_shape=((D128_FLAVOR, frozenset({TILE_N, d128_tile_n})), (D192_128_FLAVOR, frozenset({TILE_N, d192_tile_n}))),
+            tile_ms_by_d_shape=((D128_FLAVOR, frozenset({TILE_M, d128_tile_m})),),
+            tile_ns_by_d_shape=((D128_FLAVOR, frozenset({TILE_N, d128_tile_n})),),
             cgas=frozenset({1}),
             pack_gqas=frozenset({False, True}),
             pack_gqa_partial_d_shapes=packed_split_shapes,

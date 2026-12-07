@@ -183,3 +183,39 @@ def test_d192x128_keeps_its_overlapped_loop_when_d128_turns_overlap_off(monkeypa
     o = torch.empty(1, 128, 2, _DV, dtype=q.dtype, device="cuda").transpose(1, 2)
     api = api_dsl.SdpaFwdDslSm90(q, k, v, o, scale_softmax=_SCALE)
     assert api.check_support() and api.flavor == (_DQK, _DV) and api.params.intra_wg_overlap
+
+
+def _d192_facts(**over):
+    import cudnn
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    values = dict(b=2, h_q=8, h_kv=2, s_q=512, s_kv=512, d_qk=_DQK, d_v=_DV, dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0))
+    values.update(over)
+    return SdpaGraphFacts(**values)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "extra",
+    [
+        dict(thd=True),
+        dict(has_paged_kv=True, page_size=64),
+        dict(window_left=64),
+        dict(has_sink=True),
+        dict(right_band_widening=True),
+        dict(has_dropout=True),
+        dict(has_bias=True),
+        dict(d_qk=_DQK + 8),
+    ],
+    ids=["thd", "paged", "window", "sink", "band", "dropout", "bias", "d200"],
+)
+def test_d192x128_engine_declines_what_it_does_not_serve(extra):
+    """The dedicated engine admits the dense (192, 128) graph and declines every feature its body does not implement, so those
+    graphs keep their previous plan; PackGQA and split-KV knobs decline too."""
+    from cudnn.sdpa.fwd import engines
+
+    caps = next(spec.capabilities for spec in engines.ENGINE_SPECS if spec.name == _OWNER)
+    assert engines.mismatch(caps, _d192_facts()) is None
+    assert engines.mismatch(caps, _d192_facts(**extra)) is not None
+    for knobs in (engines.SdpaFwdKnobs(pack_gqa=True), engines.SdpaFwdKnobs(split_kv=2)):
+        assert engines.mismatch(caps, _d192_facts(), knobs) is not None
