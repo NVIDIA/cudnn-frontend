@@ -22,7 +22,7 @@ from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.fwd.api_dsl import ws_align
 from cudnn.sdpa.fwd.config_sm100 import canonical_bhsd_strides
 from .d128_contract import WORKSPACE_SLACK
-from .prepared import ATTRIBUTES, BwdLaunchSpec, Operand, ROLES
+from .prepared import ATTRIBUTES, BwdLaunchSpec, Operand, ROLES, guard_bytes, origin_min_span
 from .d128_thd_contract import ORIGIN_PORTS as THD_ORIGIN_PORTS, RAGGED_ROLES, KV_PORTS
 from .d128_thd_contract import ORIGIN_PORTS_MXFP8 as THD_ORIGIN_PORTS_MXFP8, RAGGED_ROLES_MXFP8
 
@@ -443,7 +443,7 @@ class _ThdOriginEntry:
 
     def __init__(self, fn, operands, workspace_bytes, delta=11, scale=22, n_offsets=len(THD_ORIGIN_PORTS), n_tail=0, signed_scale=False):
         self.fn, self.workspace_bytes, self.signed_scale = fn, workspace_bytes, signed_scale
-        self.spans = tuple(0 if op is None else op.span * op.itemsize for op in operands)
+        self.spans = tuple(guard_bytes(op) for op in operands)
         self.rows = tuple(_token_rows(op) for op in operands[:9])
         self.delta, self.scale, self.n_offsets, self.n_tail = delta, scale, n_offsets, n_tail
 
@@ -502,7 +502,8 @@ def _thd_geometry(api, roles=ROLES[:9]):
         geometry.append(geom)
         shape, strides = geom
         span = 0 if not math.prod(shape) else 1 + sum((n - 1) * st for n, st in zip(shape, strides))
-        operands.append(Operand(_dtype_name(desc.dtype), shape, strides, span, alignment, desc.dtype.itemsize))
+        min_span = origin_min_span(role, span, api._thd_ro_spec, api._thd_lse_token_major)
+        operands.append(Operand(_dtype_name(desc.dtype), shape, strides, span, alignment, desc.dtype.itemsize, min_span=min_span))
     return tuple(geometry), operands
 
 
