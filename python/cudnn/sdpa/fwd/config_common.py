@@ -392,6 +392,10 @@ class TemplateParams:
     batch_invariant: int = 0
     # The batch-invariant D256 prefill's merged-O scratch: one slot per SM (the device's SM count); 0 elsewhere.
     bi_om_slots: int = 0
+    # FP8 K/V's per-tensor V descale (APPENDED; the graph's descale_v): 1 = the host takes an FP32 ``o_scale`` that multiplies
+    # O before its one rounding. Read by the SM100 half single-Q body over mixed FP8 K/V only; 0 renders every record
+    # byte-identically.
+    o_scale: int = 0
     # The batch-invariant class's per-row key mask (APPENDED; the graph input ``key_mask``): 1 = every walked tile ANDs the
     # row's keep words into its mask. Served by the SM100 half single-Q (D64 / D128) and swap-AB bodies over dense or padded
     # queries.
@@ -416,6 +420,8 @@ _D512_2X2_TILE_M = 64
 def _validate_params(
     flavor: str, k: TemplateParams, *, scale_prefolded_wired: bool = False, d512_partial_pack_wired: bool = False, d512_paged_2x2_wired: bool = False
 ) -> None:
+    if k.o_scale and k.dtype_kv == -1:
+        raise ValueError("o_scale (the V descale of FP8 K/V) needs mixed FP8 K/V storage (dtype_kv)")
     if k.qsa_block_topk or k.qsa_block_size or k.qsa_softmax_groups:
         # The loader routes an index-list record (qsa_block_topk != 0) to the cc 10.7 sparse kernel
         # (config_sm107.make_cfg_d256_sparse); a dense template must never consume one -- it would read K/V densely and

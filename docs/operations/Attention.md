@@ -501,6 +501,28 @@ $S_{kv}$ -- neither form stages anything in shared memory; the same tiles take t
 to the sequence lengths listed in the support matrix, and the heuristics then pick the narrowest cluster width whose block
 holds the sequence); binding it on any other configuration makes the graph unsupported rather than silently unmasked.
 
+#### Low-bit K/V storage (`descale_k`, `descale_v`, python engines only)
+
+**Which SDPA node.** Choose by MMA precision. `sdpa` runs a 16-bit MMA: FP16 or BF16 Q and O, with K/V in Q's dtype or
+stored in a low-bit format that the kernel widens exactly into the 16-bit MMA. `sdpa_fp8` runs an FP8 MMA (per-tensor
+FP8 Q, K and V), and `sdpa_mxfp8` an MXFP8 one. A graph whose Q is FP8 belongs on `sdpa_fp8`.
+
+On `sdpa`, the K/V dtype is read from the K and V tensors, and a scale's granularity is read from its shape. There is no
+mode flag. The two scales multiply the stored values: the graph computes attention over `K * descale_k` and
+`V * descale_v`.
+
+| K / V dtype (both the same) | `descale_k` / `descale_v` | Granularity (from the scale's shape) |
+|---|---|---|
+| Q's dtype (FP16 / BF16) | must be unset | -- |
+| FP8 E4M3 / E5M2 | optional, each independently; unset means 1 | per tensor: a (1, 1, 1, 1) pass-by-value FLOAT, positive and finite at execute |
+
+`descale_k` multiplies the softmax scale. `descale_v` multiplies O inside the kernel before its one output rounding, so
+there is no separate scaling pass. Descales need a static `attn_scale` (not a tensor, not `attn_scale_prefolded`) and are
+forward only. Every rule in the table is checked in one place, at `validate()`, and a violation is refused with an error
+that names the operand. The cuDNN backend does not take descales on this path. Today the FROST SM100 / SM103 single-Q
+row and the batch-invariant class (engine 20572) serve them; see the
+[SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md).
+
 #### Per-row key mask (`key_mask`, batch-invariant class only)
 
 `key_mask` is an optional int32 input of shape $(B, 1, S_q, W)$, one row of keep bits per query token shared by every head,

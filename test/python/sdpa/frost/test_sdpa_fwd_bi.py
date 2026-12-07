@@ -81,7 +81,18 @@ def _graph(dtype):
     return cudnn.pygraph(io_data_type=_io(dtype), intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
 
 
-def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, **paging):
+def _descales(g, vp, descale):
+    """Pass-by-value FP32 ``descale_k`` / ``descale_v`` nodes for a ``(dk, dv)`` pair (either may be None)."""
+    kw = {}
+    for name, value in zip(("descale_k", "descale_v"), descale or (None, None)):
+        if value is not None:
+            node = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+            vp[node] = torch.full((1, 1, 1, 1), value, dtype=torch.float32)
+            kw[name] = node
+    return kw
+
+
+def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, **paging):
     return g.sdpa(
         q=q,
         k=k,
@@ -94,18 +105,20 @@ def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, **paging):
         seq_len_kv=kl,
         sink_token=sink,
         diagonal_band_left_bound=window,
+        **(descales or {}),
         **paging,
     )
 
 
-def _plans(g):
-    """Request the class, then build every plan the note offers. Returns the plan indices."""
-    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+def _plans(g, bi=True):
+    """Request the class (``bi``; else the default heuristics), then build every plan offered. Returns the plan indices."""
+    if bi:
+        g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     g.validate()
     g.build_operation_graph()
     g.create_execution_plans([cudnn.heur_mode.A])
     names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
-    assert names and all(name.startswith(BI) for name in names), names
+    assert names and (not bi or all(name.startswith(BI) for name in names)), names
     g.check_support()
     # One plan at a time: building all plans at once drops a plan that fails to build instead of raising.
     for i in reversed(range(len(g.plans))):
@@ -171,7 +184,7 @@ def _store(parts, starts, gap):
     return out
 
 
-def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0)):
+def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0), descale=None, bi=True):
     """THD (ragged) queries; K/V ragged too, or paged with permuted tables and NaN-filled spare pages. ``gaps`` puts the
     Q, K, V, O and Stats sequences at independent, noncompact origins: that many spare tokens before each sequence."""
     g, vp = _graph(dtype), {}
@@ -203,7 +216,7 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
         sink_t = sink.view(1, H_Q, 1, 1)
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, **paging)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=_descales(g, vp, descale), **paging)
     starts_o, starts_st = _starts(q_lens, gaps[3]), _starts(q_lens, gaps[4])
     out = {"o": torch.empty(starts_o[-1], H_Q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(starts_st[-1], H_Q, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim([b, H_Q, s_q, dv]).set_stride([s_q * H_Q * dv, dv, H_Q * dv, 1])
@@ -213,7 +226,7 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     vp[o], vp[st] = out["o"], out["stats"]
     out["row"] = lambda i, j: (out["o"][starts_o[i] + j], out["stats"][starts_st[i] + j])
     out["gaps"] = {k: [i for lo in starts[:-1] for i in range(lo - gap, lo)] for k, starts, gap in (("o", starts_o, gaps[3]), ("stats", starts_st, gaps[4]))}
-    return _Run(g, vp, out, segments, _plans(g))
+    return _Run(g, vp, out, segments, _plans(g, bi))
 
 
 def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before_window=None):
@@ -274,7 +287,7 @@ def _key_mask_words(reqs, segments, key_mask, walk):
     return torch.where(words >= 2**31, words - 2**32, words).to(torch.int32).view(len(segments), 1, s_q, w)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, page_pitch=None, nan_before_window=False, key_mask=None):
+def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, page_pitch=None, descale=None, bi=True, nan_before_window=False, key_mask=None):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V. ``key_mask(n, r)``: the request's [n, n]
     visibility matrix, bound as the graph's key_mask."""
     g, vp = _graph(dtype), {}
@@ -310,7 +323,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, page_pit
         sink_t = sink.view(1, H_Q, 1, 1)
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, **paging)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=_descales(g, vp, descale), **paging)
     out = {"o": torch.empty(b, H_Q, s_q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
@@ -318,7 +331,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, page_pit
     out["row"] = lambda i, j: (out["o"][i, :, j], out["stats"][i, :, j, 0])
     if key_mask is not None:
         out["key_mask"] = words
-    return _Run(g, vp, out, segments, _plans(g))
+    return _Run(g, vp, out, segments, _plans(g, bi))
 
 
 def _bits(t):
@@ -1326,6 +1339,138 @@ def test_every_plan_restores_precompiled_in_a_fresh_process(tmp_path):
     assert all(r["misses"] == 0 for r in restored.values()), restored
 
 
+# FP8 K/V per-tensor descales (pass-by-value FP32): descale_k folds into the softmax scale, descale_v multiplies O before
+# its one rounding. The pair below is not a power of two, so a missed or doubled multiply changes the bits.
+_DESCALE = (0.37, 2.5)
+
+
+def _scaled(reqs, dk, dv):
+    """The problem the descaled graph computes: K and V times their descales, exactly (FP64)."""
+    return [(q, k.double() * dk, v.double() * dv) for q, k, v in reqs]
+
+
+def _plan_key(run, plan):
+    return run.g.get_plan_name_at_index(plan), tuple(sorted((int(k), v) for k, v in run.g.get_engine_and_knobs_at_index(plan)[1].items()))
+
+
+def _descale_bufs(run):
+    """The graph's descale buffers (the only host FP32 tensors these graphs bind), in declaration order."""
+    return [t for t in run.vp.values() if isinstance(t, torch.Tensor) and t.device.type == "cpu" and t.dtype == torch.float32]
+
+
+def _paged_decode(reqs):
+    n = reqs[0][0].shape[0]
+    return [(0, p, p + 1) for p in (511, 512, 1023, n - 1)] + [(1, 516, 517), (3, 0, 1)]
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.parametrize("bi", [True, False], ids=["bi", "default"])
+def test_fp8_kv_unit_descales_keep_the_bits(bi):
+    """descale_k = descale_v = 1 stores, plan for plan, the bits of the same graph without descales."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d, kv_dtype=torch.float8_e4m3fn)
+    builds = [("dense paged decode", lambda **kw: _dense(reqs, _paged_decode(reqs), d, dtype, page=64, bi=bi, **kw))]
+    if bi:
+        builds.append(("THD prefill", lambda **kw: _thd(reqs, _full(reqs), d, dtype, bi=bi, **kw)))
+    for label, build in builds:
+        plain, unit = build(), build(descale=(1.0, 1.0))
+        plain_plans = {_plan_key(plain, p): p for p in plain.plans}
+        compared = 0
+        for plan in unit.plans:
+            key = _plan_key(unit, plan)
+            if key in plain_plans:
+                _assert_rows_equal(plain.launch(plain_plans[key]), unit.launch(plan), f"{label}, plan {key[0]}")
+                compared += 1
+        assert compared, (label, [_plan_key(unit, p) for p in unit.plans])
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3", "e5m2"])
+def test_fp8_kv_descales_phases_plans_and_rebind(kv_dtype):
+    """With descales, every phase and every plan (the split placement's ordered fixup included) stores the THD fused
+    rows, within tolerance of FP64 over the descaled K / V. Descales are read at every execute: rewriting the bound host
+    scalars between launches gives the rows of a graph built for the new values."""
+    dtype, d = torch.bfloat16, 128
+    dk, dv = _DESCALE
+    reqs = _problem(dtype, d, kv_dtype=kv_dtype)
+    reference = _thd(reqs, _full(reqs), d, dtype, descale=_DESCALE).launch()
+    exact = _reference(_scaled(reqs, dk, dv), d)
+    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) / dv
+    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    assert worst_o < 2e-2 and worst_lse < 1e-4, (worst_o, worst_lse)
+    split = 0
+    for label, run in (
+        ("dense prefill", _dense(reqs, _full(reqs), d, dtype, descale=_DESCALE)),
+        ("dense paged decode", _dense(reqs, _paged_decode(reqs), d, dtype, page=64, descale=_DESCALE)),
+        ("THD paged decode", _thd(reqs, _paged_decode(reqs), d, dtype, page=64, descale=_DESCALE)),
+        ("multi-token THD decode over paged K/V", _thd(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8, descale=_DESCALE)),
+    ):
+        for plan in run.plans:
+            split += run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+    assert split, "no split placement was exercised"
+    rebound = (0.8, 0.6)
+    fresh = _thd(reqs, _full(reqs), d, dtype, descale=rebound).launch()
+    run = _dense(reqs, _paged_decode(reqs), d, dtype, page=64, descale=_DESCALE)
+    for buf, value in zip(_descale_bufs(run), rebound):
+        buf.fill_(value)
+    for plan in run.plans:
+        _assert_rows_equal(fresh, run.launch(plan), f"rebound, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+def test_fp8_kv_descales_default_heuristics_numerics():
+    """Without the note, the plans that take descales (the single-Q row) agree with FP64 over the descaled K / V."""
+    dtype, d = torch.bfloat16, 128
+    dk, dv = _DESCALE
+    reqs = _problem(dtype, d, kv_dtype=torch.float8_e4m3fn)
+    exact = _reference(_scaled(reqs, dk, dv), d)
+    run = _dense(reqs, _paged_decode(reqs), d, dtype, page=64, descale=_DESCALE, bi=False)
+    for plan in run.plans:
+        rows = run.launch(plan)
+        worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) / dv
+        worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
+        assert worst_o < 2e-2 and worst_lse < 1e-4, (run.g.get_plan_name_at_index(plan), worst_o, worst_lse)
+
+
+def _descale_graph(case):
+    """A small dense graph declaring descales in one way the class refuses."""
+    d = 128
+    kv_io = cudnn.data_type.BFLOAT16 if case == "half_kv" else cudnn.data_type.FP8_E4M3
+    v_io = cudnn.data_type.FP8_E5M2 if case == "kv_dtypes_differ" else kv_io
+    g = _graph(torch.bfloat16)
+    q = g.tensor(dim=[2, H_Q, 64, d], stride=[64 * H_Q * d, d, H_Q * d, 1], data_type=cudnn.data_type.BFLOAT16)
+    k, v = (g.tensor(dim=[2, H_KV, 64, d], stride=[64 * H_KV * d, d, H_KV * d, 1], data_type=io) for io in (kv_io, v_io))
+    host = dict(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+    if case == "device_descale":
+        host.pop("is_pass_by_value")
+    elif case == "token_head_descale":
+        host.update(dim=[2, H_KV, 64, 1], stride=[64 * H_KV, 64, 1, 1], is_pass_by_value=False)
+    dsc = g.tensor(**host)
+    scale = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True) if case == "runtime_scale" else d**-0.5
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True, descale_k=dsc)
+    o.set_output(True).set_dim([2, H_Q, 64, d]).set_stride([64 * H_Q * d, d, H_Q * d, 1]).set_data_type(cudnn.data_type.BFLOAT16)
+    st.set_output(True).set_dim([2, H_Q, 64, 1]).set_stride([64 * H_Q, 64, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    return g
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.parametrize("case", ["half_kv", "device_descale", "token_head_descale", "runtime_scale", "kv_dtypes_differ"])
+def test_fp8_kv_descales_refused(case):
+    """Descales apply to FP8 K / V of one dtype only, as per-tensor pass-by-value FP32 scalars, over a static attn_scale."""
+    g = _descale_graph(case)
+    with pytest.raises(Exception, match="low-bit K / V dtypes must match" if case == "kv_dtypes_differ" else "descale_k"):
+        g.validate()
+        g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
+
+
 def _causal_key_mask(n, r):
     return torch.ones(n, n, dtype=torch.bool, device="cuda").tril()
 
@@ -1490,3 +1635,16 @@ def test_key_mask_has_no_other_engine(note):
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.parametrize("value", [0.0, -1.0, float("inf")], ids=["zero", "negative", "inf"])
+def test_fp8_kv_descale_value_refused_at_execute(value):
+    """A descale that is not positive and finite is refused at execute, naming the operand."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d, lengths=(70, 3), kv_dtype=torch.float8_e4m3fn)
+    run = _dense(reqs, _full(reqs), d, dtype, descale=_DESCALE)
+    _descale_bufs(run)[1].fill_(value)
+    with pytest.raises(ValueError, match="descale_v"):
+        run.launch()
