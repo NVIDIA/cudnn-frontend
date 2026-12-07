@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import torch
 
+from ._heuristic import choose_layout
 from ._metadata import as_boundaries, balanced_shards
 from ._routing import THDRedistributionPlan
 from ._planner import (
@@ -58,13 +59,15 @@ class CsaCPSelectionPlan:
         top_k: int,
         policy: str = "auto",
         cost_model: THDSelectionCostModel | None = None,
+        rank_domain_ids: Sequence[int] | None = None,
+        weight_bytes: int = 2,
         max_tokens_per_rank: int | None = None,
         config: THDPlannerConfig | None = None,
         candidate_budget_bytes: int = 512 << 20,
     ) -> CsaCPSelectionPlan:
         """Choose a layout, then prepare native selection-window metadata.
 
-        ``auto`` requires explicit calibrated costs. Fixed ``contiguous``
+        ``auto`` uses a topology heuristic or caller-supplied calibrated costs. Fixed ``contiguous``
         and complete per-document ``zigzag`` policies need no cost model.
         The default destination row cap is twice the largest source shard;
         it is separate from the native compact-logit scratch budget.
@@ -86,8 +89,11 @@ class CsaCPSelectionPlan:
             raise TypeError("cost_model must be a THDSelectionCostModel")
         if cost_model is not None and len(cost_model.rank_node_ids) != world_size:
             raise ValueError("cost-model node map must match the process-group size")
-        if policy == "auto" and cost_model is None:
-            raise ValueError("auto requires an explicit calibrated cost_model")
+        if rank_domain_ids is not None:
+            if cost_model is not None or policy != "auto":
+                raise ValueError("rank_domain_ids applies only to auto without a calibrated cost_model")
+            if not isinstance(rank_domain_ids, Sequence) or len(rank_domain_ids) != world_size or any(type(d) is not int or d < 0 for d in rank_domain_ids):
+                raise ValueError("rank_domain_ids must contain one nonnegative host integer per group rank")
         if candidate_budget_bytes is not None and (
             isinstance(candidate_budget_bytes, bool) or not isinstance(candidate_budget_bytes, int) or candidate_budget_bytes < 4
         ):
@@ -101,7 +107,7 @@ class CsaCPSelectionPlan:
         if isinstance(cap, bool) or not isinstance(cap, int) or cap < source_cap or cap % block:
             raise ValueError("max_tokens_per_rank must be block-aligned and fit every source shard")
         costs = ()
-        if policy == "auto":
+        if policy == "auto" and cost_model is not None:
             planned = plan_thd_selection(cu, world_size=world_size, max_tokens_per_rank=cap, cost_model=cost_model, config=config)
             ranks, policy, costs = planned.ranks, planned.policy, planned.candidate_costs
         elif policy == "zigzag":
@@ -118,6 +124,12 @@ class CsaCPSelectionPlan:
                 )
                 for owner, (left, right) in enumerate(zip(offsets, offsets[1:]))
             )
+            if policy == "auto":
+                # Without a topology hint price every off-rank transfer as cross-domain.
+                domains = tuple(range(world_size)) if rank_domain_ids is None else tuple(rank_domain_ids)
+                payload = 64 * (128 * 2 + weight_bytes) + 8 * top_k
+                planned = choose_layout(ranks, cu, offsets, domains, payload, top_k, config, cap)
+                ranks, policy, costs = planned.ranks, planned.policy, planned.candidate_costs
         if any(r.local_tokens > cap for r in ranks):
             raise ValueError("selected layout exceeds max_tokens_per_rank")
         local = ranks[rank]

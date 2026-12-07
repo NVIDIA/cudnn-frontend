@@ -618,7 +618,7 @@ from cudnn.ops import dsa
 
 plan = dsa.prepare_selection_cp(cu_cpu, group=cp_group, top_k_blocks=512,
                                 weight_dtype=torch.bfloat16, policy="auto",
-                                cost_model=profile["model"], candidate_budget_bytes=512 << 20)
+                                candidate_budget_bytes=512 << 20)
 scratch = torch.empty(plan.workspace_bytes, device=device, dtype=torch.uint8)
 selected = dsa.selection_cp_forward(qi, global_pooled_k, weights, plan=plan, workspace=scratch)
 ids, logits = selected
@@ -636,15 +636,26 @@ are below `(p+1)//4`. Invalid pairs are `(-1,-inf)`. Raw logits are paired with 
 `deterministic=True` selects the smaller document-local ID at an exact boundary tie. The discrete selector
 runs without autograd. Use the explicit indexer backward for the auxiliary loss.
 
-The default policy is contiguous. Zigzag pairs early and late document fragments. Auto compares contiguous,
-zigzag and layouts that retain short documents on their source rank, with an explicit calibrated cost model.
+The default policy is contiguous. Zigzag pairs early and late document fragments.
+The [planner study](../../../benchmark/csa/selection_cp_planner.md) gives the decision rule, profiling methodology and measured results.
+With `policy="auto"`, the profile-free planner counts causal query/block pairs, balances light and heavy
+source ranks by exchanging parts of long documents, and considers per-document zigzag for compact packs.
+Optional `rank_domain_ids` is a host sequence of nonnegative integers in CP-group rank order. Give ranks on the
+same fast interconnect the same ID. Distinct IDs can be interleaved. Without a hint, every rank is treated
+as a separate domain. All ranks must supply the same map. The heuristic accounts for critical-rank compute,
+outgoing and incoming bytes, shared cross-domain traffic, local staging and peer count. It retains contiguous
+unless the relative score improves by more than 10%. A cross-domain candidate must also improve on the best
+admitted domain-local alternative by more than 5%.
+
+Alternatively, supply a calibrated `cost_model` for the adaptive layout search.
 The model mapping accepts `candidate_ns`, `query_ns`, `span_us`, effective `intra_node_gbps` and `inter_node_gbps`,
 and `rank_node_ids` in subgroup order. Optional coefficients include `peer_gbps`, `inter_node_aggregate_gbps`,
 `packing_ns_per_query`, `exchange_us`, `peer_startup_us`, `local_copy_gbps`, `min_gain_fraction` and `min_gain_ms`.
 The query payload includes outgoing Q/W and returning IDs/logits. `plan.policy` and `plan.candidate_costs`
 expose the selected layout and a tuple of (layout name, relative cost) pairs for evaluated candidates.
-Contiguous has cost 1.0. A cost of 0.8 means 20% lower modeled cost for this pack and profile. Fixed policies
-return an empty tuple. Calibrate for the indexer geometry, message sizes and deployment topology. The preparation cost can matter at small batch sizes.
+Contiguous has cost 1.0. Read `plan.cost_source` to distinguish `heuristic` (dimensionless work and traffic),
+`calibrated` (relative cost under the supplied profile), and `fixed` (empty tuple). A heuristic cost of 0.8
+indicates a 20% lower score. Actual latency depends on the kernel and transport. Calibrate for the indexer geometry, message sizes and deployment topology. The preparation cost can matter at small batch sizes.
 
 `max_tokens_per_rank` caps destination rows and defaults to twice the largest source. `min_chunk_tokens`
 constrains newly created adaptive fragments. `candidate_budget_bytes` limits compact FP32 logits per window.

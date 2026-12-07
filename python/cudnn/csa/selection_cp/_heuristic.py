@@ -1,0 +1,121 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Profile-free CP layout search. All scores are in units of causal query/block pairs."""
+
+from collections import defaultdict
+from dataclasses import replace
+
+from ._planner import THDLayoutPlan, THDRankLayout, _candidate_work, _source_intersections, zigzag_thd_layout
+
+
+def _work(layout, block_size, top_k):
+    # Include query/output processing even when few compressed blocks are visible.
+    return sum(_candidate_work(s.causal_offset, s.tokens, block_size) + top_k * s.tokens for s in layout.spans)
+
+
+def _pair_ranks(source, work, groups, config):
+    """Swap the trailing half of long spans between light and heavy source ranks."""
+    spans = [[] for _ in source]
+    block = config.block_size
+    partner = list(range(len(source)))
+    for group in groups:
+        ordered = sorted(group, key=lambda r: (work[r], r))
+        for rank, peer in zip(ordered, reversed(ordered)):
+            if work[rank] != work[peer]:
+                partner[rank] = peer
+    for layout in source:
+        rank, peer = layout.rank, partner[layout.rank]
+        for span in layout.spans:
+            split = span.token_start + (span.tokens // (2 * block)) * block
+            if (
+                rank == peer
+                or span.sequence_end - span.sequence_start < 2 * config.min_split_tokens
+                or min(split - span.token_start, span.token_end - split) < max(block, config.min_chunk_tokens)
+            ):
+                spans[rank].append(span)
+            else:
+                spans[rank].append(replace(span, token_end=split))
+                spans[peer].append(replace(span, token_start=split, owner=peer))
+    return tuple(THDRankLayout(r, tuple(sorted(parts, key=lambda s: s.token_start))) for r, parts in enumerate(spans))
+
+
+def _routing_cost(ranks, offsets, domains, payload):
+    # Relative penalties in candidate-equivalent units. Count the busiest endpoint
+    # in each direction and aggregate traffic sharing a domain's external links.
+    outgoing, incoming = [0] * len(ranks), [0] * len(ranks)
+    domain_out, domain_in = defaultdict(int), defaultdict(int)
+    peers_out, peers_in = [set() for _ in ranks], [set() for _ in ranks]
+    for layout in ranks:
+        dst = layout.rank
+        for span in layout.spans:
+            for src, rows in _source_intersections(span, offsets):
+                if src == dst:
+                    continue
+                cross_domain = domains[src] != domains[dst]
+                # Charge one candidate per four local bytes or two per remote byte.
+                units = rows * payload * (2 if cross_domain else 0.25)
+                outgoing[src] += units
+                incoming[dst] += units
+                peers_out[src].add(dst)
+                peers_in[dst].add(src)
+                if cross_domain:
+                    domain_out[domains[src]] += rows * payload
+                    domain_in[domains[dst]] += rows * payload
+    peer_count = max(map(len, peers_out + peers_in))
+    if not peer_count:
+        return 0, False
+    transfer = max(max(outgoing), max(incoming), max(domain_out.values(), default=0), max(domain_in.values(), default=0))
+    # Even retained rows can be staged by a nonidentity collective.
+    staged = max(max(b - a, rank.local_tokens) for rank, a, b in zip(ranks, offsets, offsets[1:]))
+    return transfer + staged * payload / 8 + (1 << 23) + peer_count * (1 << 19), bool(domain_out)
+
+
+def choose_layout(source, cu, offsets, domains, payload, top_k, config, capacity):
+    """Compare source, domain-paired, globally paired and per-document zigzag layouts."""
+    world = len(source)
+    work = [_work(r, config.block_size, top_k) for r in source]
+    baseline = max(work)
+    scores = [("contiguous", 1.0)]
+    # Leave headroom for communication jitter around the short-context crossover.
+    migration_limit = 0.90
+    # Even perfect compute balance could not clear the migration threshold.
+    if sum(work) >= migration_limit * baseline * world:
+        return THDLayoutPlan("contiguous", source, tuple(scores))
+
+    groups = defaultdict(list)
+    for rank, domain in enumerate(domains):
+        groups[domain].append(rank)
+
+    def candidates():
+        if 1 < len(groups) < world:
+            yield "domain-paired", _pair_ranks(source, work, groups.values(), config)
+        yield "rank-paired", _pair_ranks(source, work, [range(world)], config)
+        # Avoid O(documents * CP) construction for packs dominated by short docs.
+        if (len(cu) - 1) * world <= 4 * (world + len(cu) - 1):
+            zigzag = zigzag_thd_layout(cu, world_size=world, block_size=config.block_size)
+            if config.min_chunk_tokens:
+                original = {(s.token_start, s.token_end) for rank in source for s in rank.spans}
+                if any(s.tokens < config.min_chunk_tokens and (s.token_start, s.token_end) not in original for rank in zigzag for s in rank.spans):
+                    return
+            yield "zigzag", zigzag
+
+    local_best = (1.0, "contiguous", source)
+    cross_best = None
+    for name, ranks in candidates():
+        if ranks == source or any(rank.local_tokens > capacity for rank in ranks):
+            continue
+        compute = max(_work(r, config.block_size, top_k) for r in ranks)
+        route, crosses_domains = _routing_cost(ranks, offsets, domains, payload)
+        cost = (compute + route) / baseline
+        scores.append((name, cost))
+        if cost >= migration_limit:
+            continue
+        if crosses_domains:
+            if cross_best is None or cost < cross_best[0]:
+                cross_best = (cost, name, ranks)
+        elif cost < local_best[0]:
+            local_best = (cost, name, ranks)
+    # A marginal advantage over a local alternative does not warrant inter-domain traffic.
+    chosen = cross_best if cross_best is not None and cross_best[0] < 0.95 * local_best[0] else local_best
+    return THDLayoutPlan(chosen[1], chosen[2], tuple(scores))

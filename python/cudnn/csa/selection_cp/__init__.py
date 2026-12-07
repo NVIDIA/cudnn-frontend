@@ -47,6 +47,12 @@ class _Plan:
         return self.layout.candidate_costs
 
     @property
+    def cost_source(self):
+        if not self.candidate_costs:
+            return "fixed"
+        return "calibrated" if self.layout.cost_model is not None else "heuristic"
+
+    @property
     def source_offsets(self):
         return self.layout.source_offsets
 
@@ -100,6 +106,7 @@ def prepare_selection_cp(
     weight_dtype=torch.bfloat16,
     policy="contiguous",
     cost_model=None,
+    rank_domain_ids=None,
     candidate_budget_bytes=512 << 20,
     max_tokens_per_rank=None,
     min_chunk_tokens=0,
@@ -112,15 +119,19 @@ def prepare_selection_cp(
     The initial geometry is H=64, D=128, one pooled KV head and 1..2048 selected blocks.
     weight_dtype is BF16 or FP32. device defaults to the current CUDA device.
 
-    policy is contiguous, zigzag, or auto. Auto takes a mapping of calibrated selection
-    coefficients (including group-relative rank_node_ids). Payload bytes are derived
+    policy is contiguous, zigzag, or auto. Auto uses a relative-work heuristic. Optional
+    rank_domain_ids is a host sequence of nonnegative integer labels in group order.
+    Use the same label for ranks sharing a fast interconnect. With no hint
+    each rank is its own domain. Alternatively supply calibrated cost_model coefficients
+    (including group-relative rank_node_ids). Payload bytes are derived
     from the input/output types. max_tokens_per_rank bounds destination rows (default:
     twice the largest source shard). min_chunk_tokens limits new adaptive fragments.
     candidate_budget_bytes bounds compact FP32 logits in each window.
 
     Returns a reusable plan with source_offsets (tokens), policy, candidate_costs,
-    and workspace_bytes. Auto reports (layout name, relative cost) pairs with
-    contiguous set to 1.0 for this pack and profile. Lower costs are cheaper.
+    and workspace_bytes. cost_source is fixed, heuristic, or calibrated. Auto
+    reports (layout name, relative cost) pairs with
+    contiguous set to 1.0 for this pack and cost model. Lower costs are cheaper.
     Fixed policies return an empty tuple of costs. Prepare outside the layer loop
     and order GPU metadata preparation before use on another stream.
     """
@@ -160,6 +171,8 @@ def prepare_selection_cp(
         config=THDPlannerConfig(block_size=ratio, min_chunk_tokens=min_chunk_tokens),
         policy=policy,
         cost_model=model,
+        rank_domain_ids=rank_domain_ids,
+        weight_bytes=weight_dtype.itemsize,
         max_tokens_per_rank=max_tokens_per_rank,
         candidate_budget_bytes=candidate_budget_bytes,
     )

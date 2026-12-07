@@ -220,7 +220,9 @@ def main():
     parser.add_argument("--lengths", type=int, nargs="+", default=[516, 512])
     parser.add_argument("--layers", type=int, default=4)
     parser.add_argument("--top-k", type=int, default=512)
-    parser.add_argument("--profile", help="JSON model coefficients, or a cuLA calibration JSON with a model field")
+    planner_args = parser.add_mutually_exclusive_group()
+    planner_args.add_argument("--profile", help="JSON model coefficients, or a cuLA calibration JSON with a model field")
+    planner_args.add_argument("--rank-domain-ids", nargs="+", type=int, help="Fast interconnect domain of each CP rank for profile-free auto")
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
@@ -233,11 +235,13 @@ def main():
         with open(args.profile) as f:
             model = json.load(f)
         model = model.get("model", model)
-    policies = ["contiguous", "zigzag"] + (["auto"] if model is not None else [])
+    policies = ["contiguous", "zigzag", "auto"]
     reference = None
     for policy in policies:
         dist.barrier()
         options = dict(group=group, policy=policy, top_k_blocks=args.top_k, max_tokens_per_rank=cu[-1], cost_model=model if policy == "auto" else None)
+        if policy == "auto":
+            options["rank_domain_ids"] = args.rank_domain_ids
         plan, workspace, prep_ms, host_ms = measure_prepare(cu, options, device)
         geometry = source_geometry(cu, plan, group, device)
         layers = [make_layer(geometry[0][dist.get_rank()], 37 + 100 * i, group, device) for i in range(args.layers)]
@@ -278,6 +282,7 @@ def main():
                     dict(
                         policy=policy,
                         selected=plan.policy,
+                        cost_source=plan.cost_source,
                         layers=args.layers,
                         lengths=args.lengths,
                         prepare_ms=values[0].item(),

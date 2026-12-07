@@ -33,8 +33,49 @@ def test_adaptive_layout():
     assert p.policy == "contiguous"
     free = CsaCPSelectionPlan.from_cu_seqlens([0, 65536], **{**opts, "cost_model": replace(model, candidate_ns=0)})
     assert free.candidate_costs == (("contiguous", 1.0),)
-    with pytest.raises(ValueError, match="cost_model"):
-        CsaCPSelectionPlan.from_cu_seqlens([0, 128], **{**opts, "cost_model": None})
+    with pytest.raises(ValueError, match="rank_domain_ids"):
+        CsaCPSelectionPlan.from_cu_seqlens([0, 128], rank_domain_ids=[0] * 4, **opts)
+
+
+@pytest.mark.parametrize("world", [8, 32, 64])
+def test_profile_free_layout(world):
+    # Interleaved logical domains also exercise group-relative rank numbering.
+    domains = tuple(r % max(1, world // 8) for r in range(world))
+    options = dict(world_size=world, top_k=512, policy="auto", rank_domain_ids=domains)
+    cu = (0, 1 << 21)
+    plans = [CsaCPSelectionPlan.from_cu_seqlens(cu, rank=r, **options) for r in range(world)]
+    plan = plans[0]
+    assert plan.policy != "contiguous"
+    assert dict(plan.candidate_costs)[plan.policy] < 0.90
+    if world > 8:
+        assert plan.policy == "domain-paired"
+        for src, prepared in enumerate(plans):
+            assert all(domains[src] == domains[dst] for dst, count in enumerate(prepared.exchange.send_counts) if count)
+    assert all(p.ranks == plan.ranks and p.candidate_costs == plan.candidate_costs for p in plans)
+    for src, p in enumerate(plans):
+        assert sum(p.exchange.send_counts) == p.exchange.source_rows
+        assert all(count == plans[dst].exchange.receive_counts[src] for dst, count in enumerate(p.exchange.send_counts))
+    balanced = tuple(16384 * r for r in range(world + 1))
+    assert CsaCPSelectionPlan.from_cu_seqlens(balanced, rank=0, **options).candidate_costs == (("contiguous", 1.0),)
+    unknown = CsaCPSelectionPlan.from_cu_seqlens(cu, rank=0, **{**options, "rank_domain_ids": None})
+    separate = CsaCPSelectionPlan.from_cu_seqlens(cu, rank=0, **{**options, "rank_domain_ids": tuple(range(world))})
+    assert unknown.candidate_costs == separate.candidate_costs
+
+
+def test_profile_free_fragment_floor():
+    # Neither paired halves nor zigzag may introduce a sub-floor fragment.
+    plan = CsaCPSelectionPlan.from_cu_seqlens(
+        (0, 1 << 20),
+        rank=0,
+        world_size=8,
+        top_k=512,
+        policy="auto",
+        rank_domain_ids=(0,) * 8,
+        config=THDPlannerConfig(min_chunk_tokens=1 << 17),
+        max_tokens_per_rank=1 << 17,
+    )
+    assert plan.candidate_costs == (("contiguous", 1.0),)
+    assert plan.exchange.identity
 
 
 @pytest.mark.parametrize(
@@ -130,6 +171,7 @@ def cp_group(tmp_path_factory):
         (False, "zigzag", torch.bfloat16, True),
         (False, "contiguous", torch.float32, True),
         (False, "auto", torch.bfloat16, False),
+        (False, "auto", torch.float32, False),
     ],
 )
 def test_selection_cp_reference(cp_group, tiny, policy, weight_dtype, deterministic):
@@ -137,7 +179,11 @@ def test_selection_cp_reference(cp_group, tiny, policy, weight_dtype, determinis
     rank, world = dist.get_rank(group), dist.get_world_size(group)
     cu = tuple(range(0, 4 * (world + 2), 4)) if tiny else (0, 12, 16, 4 * (world * 17 + 5))
     k = 8
-    model = dict(candidate_ns=10, query_ns=0, span_us=0, intra_node_gbps=100, inter_node_gbps=25, rank_node_ids=[0] * world) if policy == "auto" else None
+    model = (
+        dict(candidate_ns=10, query_ns=0, span_us=0, intra_node_gbps=100, inter_node_gbps=25, rank_node_ids=[0] * world)
+        if policy == "auto" and weight_dtype == torch.bfloat16
+        else None
+    )
     plan = dsa.prepare_selection_cp(
         cu,
         group=group,
@@ -149,8 +195,10 @@ def test_selection_cp_reference(cp_group, tiny, policy, weight_dtype, determinis
         max_tokens_per_rank=cu[-1],
     )
     if policy == "auto":
+        assert plan.cost_source == ("calibrated" if model else "heuristic")
         assert dict(plan.candidate_costs)["contiguous"] == 1.0
     else:
+        assert plan.cost_source == "fixed"
         assert plan.candidate_costs == ()
     if tiny and world > 1:
         assert any(not layout.local_tokens for layout in plan.layout.ranks)
@@ -221,7 +269,7 @@ def test_prepare_rejections(cp_group):
     group, device = cp_group
     cu = (0, 4 * dist.get_world_size(group) + 16)
     for options, message in [
-        ({"policy": "auto"}, "cost_model"),
+        ({"policy": "auto", "rank_domain_ids": [-1]}, "rank_domain_ids"),
         ({"candidate_budget_bytes": 4}, "one row"),
         ({"min_chunk_tokens": 3}, "multiple"),
         ({"max_tokens_per_rank": 1}, "max_tokens_per_rank"),
