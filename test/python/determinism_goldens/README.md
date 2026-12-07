@@ -1517,16 +1517,14 @@ installation, with the loaded package and dependencies checked before/after.
 | GPU | Strict L0 result | Affected depthwise/shared tests, all levels | New golden runtime key |
 | --- | --- | --- | --- |
 | B200, SM100, 148 SMs | 170 passed, 1 skipped | 601 passed | `82925f85faa40a7d` |
-| Rubin, SM107, 208 SMs | 170 passed, 1 skipped | 601 passed | `363a83a02af1a3c1` |
+| SM107, 208 SMs | 170 passed, 1 skipped | 601 passed | `363a83a02af1a3c1` |
 | H100, SM90, 132 SMs | 1 passed, 170 skipped | Not run in this qualification | None |
 
 The supported GPUs skip only the Hopper-refusal case. H100 passes that
 explicit refusal and skips the 170 execution cases; it does not qualify the
-depthwise kernels. SM103 was unavailable and remains unverified. The measured
-runtime was Python 3.12.5, Torch 2.14.1+cu130, CuTe DSL 4.8.0 with its CUDA 13.4
-compiler, loaded CUDA runtime 13.5, cuDNN 9.29.0 and TVM FFI 0.1.15.post2.
-B200/H100 used driver 615.71.10; Rubin used 615.71.09. Torch reports CUDA 13.0
-and the driver API reports 13.4 in the golden runtime metadata.
+depthwise kernels. SM103 was unavailable in this run; its earlier-backend
+qualification is described below. These results apply to the measured SM100
+and SM107 configurations and the recorded golden runtime keys.
 
 Before the unchanged-kernel runs, deliberate replay-byte corruption failed
 all 122 selected cases per supported GPU, and neighbor-dependent corruption
@@ -1545,12 +1543,9 @@ golden was changed, and no reference tolerance was relaxed.
 
 ### Native SM103 qualification, 2026-11-18
 
-The earlier SM103 coverage gap is now qualified on GB300, 152 SMs, AArch64,
-driver 620.70.02, Python 3.12.3, Torch 2.16.0.dev20261118+cu132,
-CuTe DSL 4.8.0 (CUDA 13.4 compiler), cuDNN 9.29.0 and TVM FFI 0.1.15.post2.
-The CUDA runtime API reports 13030; cuda-python/bindings are 13.3.1.
-Published cuSPARSELt 0.8.1.post1 is compatible with this native dependency
-set, and strict dependency checks pass. Stable Torch remains unverified.
+Native SM103 qualification covers GB300, 152 SMs, AArch64, on an earlier
+backend. Strict dependency checks pass for the qualified environment.
+Requalification on the current backend and with stable Torch remains pending.
 
 The same determinism command above passes **170 tests with one skip** in
 both a separate record run and strict replay. The only skip is the actual

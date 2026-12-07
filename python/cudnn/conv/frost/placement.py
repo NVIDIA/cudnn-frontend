@@ -3,9 +3,8 @@
 
 """Convolution placement using measured family rules, following SDPA forward.
 
-Depthwise thresholds were fitted on 240 public training cells on 2026-11-18:
-SM100 (148 SMs, 1000 W limit) and SM107 (208 SMs, 2300 W limit), cuDNN 9.29,
-CuTeDSL 4.9.0.dev1 (CUDA 13.4 compiler), CUDA 13.5 toolkit. CUDA-graph replay
+Depthwise thresholds were fitted on 240 public training cells on
+SM100 (148 SMs, 1000 W limit) and SM107 (208 SMs, 2300 W limit). CUDA-graph replay
 compares the backend heuristic pick with the first FROST plan, GPU time only,
 warm and 512 MiB-flushed. Each cell uses 11 interleaved samples of 50 replays.
 Clock locking was unavailable; both arms share one allocation and telemetry

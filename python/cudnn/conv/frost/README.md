@@ -19,7 +19,8 @@ Vector configurations require channels divisible by their vector width.
 
 The supported GPU targets are SM100, SM103 and SM107. The installed DSL is
 checked before kernel import: DSL 4.8.0 or later, a CUDA 13 compiler, and the
-`sm_107a` target and compiler CUDA 13.4 or later on SM107. Unsupported requests remain available to cuDNN.
+`sm_107a` target with a compatible compiler on SM107. The support check
+reports unmet compiler requirements. Unsupported requests remain available to cuDNN.
 SM103 uses SM100 placement thresholds; current-backend SM103 correctness,
 determinism and placement requalification remain follow-ups.
 
