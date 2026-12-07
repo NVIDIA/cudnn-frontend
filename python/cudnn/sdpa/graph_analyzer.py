@@ -1340,6 +1340,9 @@ def validate_low_bit_kv(
         got = tuple(int(d) for d in t.get_dim())
         if got != want:
             return f"{name}: dims must be the {'K' if kv is k else 'V'} dims with D -> D / {_NVFP4_BLOCK} = {want}; got {got}"
+        # The kernel reads each token's D / 16 scales as one contiguous row; a strided view would read padding.
+        if int(t.get_stride()[-1]) != 1:
+            return f"{name}: the D / {_NVFP4_BLOCK} scale axis must be contiguous (inner stride 1); got stride {tuple(t.get_stride())}"
     if block_descale_v_layout not in (None,) + _BLOCK_DESCALE_LAYOUTS:
         return f"block_descale_v_layout must be one of {_BLOCK_DESCALE_LAYOUTS}; got {block_descale_v_layout!r}"
     if block_descale_v_layout == "token_swizzle_4" and (page_size <= 0 or page_size % 4):
