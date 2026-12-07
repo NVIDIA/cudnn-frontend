@@ -40,6 +40,7 @@ def load_kv_tile(
     pool_base=None,
     page_stride=None,
     batch=None,
+    first_row=None,
 ):
     # Some small KV tiles have fewer complete copy waves than the full CTA
     # can share (for example D192/N16 with eight warps). Use a whole subset
@@ -72,12 +73,14 @@ def load_kv_tile(
             )
         else:
             table = Pointer(cutlass.make_array_view(page_table).data_ptr(), dtype=page_table.element_type)
+            # Rows before first_row (the request's first visible page, see swa_first_page) zero-fill like dead rows.
+            row_lo = cutlass.Int32(0) if cutlass.const_expr(first_row is None) else first_row
             for i in cutlass.range_constexpr(rows * chunks_per_row // copy_threads):
                 chunk = i * copy_threads + tidx
                 row = chunk // chunks_per_row
                 col = (chunk % chunks_per_row) * elems_per_copy
                 logical_row = row_base + row
-                live = cutlass.Int32((logical_row >= 0) & (logical_row < valid_rows))
+                live = cutlass.Int32((logical_row >= row_lo) & (logical_row < valid_rows))
                 if cutlass.const_expr(valid_cols is not None):
                     live = live * cutlass.Int32(col + elems_per_copy <= valid_cols)
                 if cutlass.const_expr(cp_size_bytes is not None):

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103) through the public graph API.
+"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103; SM107) through the public graph API.
 
 One token-level problem -- requests whose lengths cross the class's 512-key chunks -- runs through every graph form
 that requests the ``BATCH_INVARIANT`` numerical note. A segment ``(request, q_lo, kv_len)`` runs the request's query
@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import cudnn
+from determinism_utils import assert_golden
 from frost_test_utils import _SM, requires_dsl
 
 # Per arch: the class's engine, whether it serves THD queries, its head dims besides 128, and whether its split
@@ -24,8 +25,9 @@ _CLASSES = {
     90: ("sdpa_fwd_sm90_bi", True, (64, 256, 512, (192, 128)), True),
     100: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
     103: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
+    107: ("sdpa_fwd_sm107_bi", True, (64,), False),
 }
-pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100 or SM103")]
+pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100, SM103 or SM107")]
 
 BI, THD_Q, EXTRA_DIMS, THD_SPLIT = _CLASSES.get(_SM, (None, False, (), False))
 THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if THD_SPLIT else set()
@@ -38,7 +40,7 @@ QUAD = "sdpa_fwd_sm100_bi_quad"
 FP8_KV_DIMS = {100: (64, 128), 103: (64, 128)}.get(_SM, ())
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
-# D256 folds 2048-key chunks: its requests cross them (and the merged-O scratch's merges).
+# D256 requests cross many chunks, and so the merged-O scratch's merges.
 LENGTHS_D256 = (4500, 2100, 64, 1)
 
 
@@ -229,9 +231,10 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g, bi))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, nan_before_window=None):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
-    segment's length NaN."""
+    segment's length NaN. ``nan_before_window``: a left band bound; the pages wholly before the first key a segment's
+    first query row sees under it stay NaN too (the pages serving engines recycle behind a sliding window)."""
     gen = torch.Generator().manual_seed(77)
     max_pages = max(-(-kv // page) for _, _, kv in segments)
     count = sum(-(-kv // page) for _, _, kv in segments) + 3
@@ -240,12 +243,14 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp):
     pools = [torch.full((count, H_KV, page, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda") for w, idx in cols]
     table = torch.full((len(segments), 1, max_pages, 1), count - 1, dtype=torch.int32)
     used = 0
-    for i, (r, _, kv) in enumerate(segments):
+    for i, (r, q_lo, kv) in enumerate(segments):
         for p in range(-(-kv // page)):
             phys = order[used]
             used += 1
             table[i, 0, p, 0] = phys
             lo, hi = p * page, min(kv, (p + 1) * page)
+            if nan_before_window is not None and hi <= q_lo - nan_before_window + 1:
+                continue
             for pool, (_, idx) in zip(pools, cols):
                 pool[phys, :, : hi - lo] = reqs[r][idx][lo:hi].transpose(0, 1)
     table = table.cuda()
@@ -261,7 +266,7 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp):
     return nodes, dict(paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=max_pages * page)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, descale=None, bi=True):
+def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, descale=None, bi=True, nan_before_window=False):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
@@ -284,7 +289,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, descale=
             kv[name] = g.tensor_like(store)
             vp[kv[name]] = store
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, window if nan_before_window else None)
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -536,6 +541,38 @@ def test_small_pages_keep_the_page16_rows(d, page):
         _assert_rows_equal(reference, small.rows(), f"{phase}, page {page}, CUDA graph replay")
 
 
+def _check_small_pages_window(d, page):
+    """Pools of 1, 2 and 4 keys per page (the swap-AB placement's gather stage) under a left band bound: the pages wholly
+    before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
+    key gets P = +0, but 0 * NaN read from such a page would still reach O."""
+    if _SM not in (100, 103):
+        pytest.skip("small pages are an SM100 / SM103 swap-AB placement")
+    dtype, window = torch.bfloat16, 200
+    reqs = _problem(dtype, d, lengths=_lengths_for(d))
+    n = reqs[0][0].shape[0]
+    steps = {
+        "decode": [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517)],
+        "multi-token decode": [(0, n - 4, n), (1, 513, 517)],
+    }
+    for phase, segments in steps.items():
+        reference = _dense(reqs, segments, d, dtype, window=window).launch()
+        small = _dense(reqs, segments, d, dtype, window=window, page=page, nan_before_window=True)
+        assert small.plans, f"{phase}: no plan at page {page}"
+        for plan in small.plans:
+            _assert_rows_equal(reference, small.launch(plan), f"{phase}, page {page}, plan {small.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+def test_small_pages_skip_pages_before_the_window():
+    _check_small_pages_window(128, 1)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("d, page", [(128, 2), (128, 4), (256, 1), (256, 2), (256, 4)])
+def test_small_pages_skip_pages_before_the_window_sweep(d, page):
+    _check_small_pages_window(d, page)
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("page", [64, None], ids=["paged", "dense"])
 def test_d64_quadrant_placement_stores_the_single_q_rows(page):
@@ -564,6 +601,21 @@ def test_d64_quadrant_placement_stores_the_single_q_rows(page):
         assert not (name.startswith(QUAD) and "PACK_GQA=1" in name), name
     lead = wide.g.get_plan_name_at_index(wide.plans[0])
     assert not lead.startswith(QUAD) and "PACK_GQA=1" in lead, lead
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 / SM103 D256 fold")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_d256_multi_chunk_decode_golden(dtype):
+    """Stored O and Stats bytes for D256 paged decode rows over many chunks. The phase tests compare plans with each
+    other and with FP64, so a fold change that every plan adopts together passes them; this golden does not."""
+    reqs = _problem(dtype, 256, lengths=_lengths_for(256))
+    decode = [(0, 4499, 4500), (1, 2099, 2100), (2, 63, 64), (3, 0, 1)]
+    rows = _dense(reqs, decode, 256, dtype, page=64).launch()
+    keys = sorted(rows)
+    inputs = {name: torch.cat([r[i] for r in reqs]) for i, name in enumerate("qkv")}
+    outputs = {"o": torch.stack([rows[key][0] for key in keys]), "stats": torch.stack([rows[key][1] for key in keys])}
+    assert_golden(f"sdpa-sm100-bi-d256-paged-decode-{str(dtype).split('.')[-1]}", inputs, outputs)
 
 
 @pytest.mark.L0
@@ -687,21 +739,26 @@ def test_unserved_request_raises_instead_of_falling_back(when):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's admission")
-@pytest.mark.parametrize("case", ["d96", "fp8_kv_d256", "runtime_scale_d256"])
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's admission, on SM100 / SM103 and the Rubin row")
+@pytest.mark.parametrize("case", ["d96", "fp8_kv_d256", "fp8_kv_d128", "runtime_scale_d256", "bias"])
 def test_note_declines_what_the_class_does_not_serve(case):
-    """The class serves exact head dims with a positive build-time scale, and FP8 K/V only on its single-Q row body: a D96
-    graph, BF16 Q over FP8 K/V at D256 and a runtime (pass-by-value) attn_scale, whose sign is unknown at build, get no
-    plan from the note."""
-    d = {"d96": 96}.get(case, 256)
-    io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case == "fp8_kv_d256" else cudnn.data_type.BFLOAT16
+    """The class serves exact head dims with a positive build-time scale and no bias, and FP8 K/V only on the SM100 / SM103
+    single-Q row body: a D96 graph, BF16 Q over FP8 K/V at D256 (and at D128 on the Rubin row), a runtime (pass-by-value)
+    attn_scale, whose sign is unknown at build, and an additive bias get no plan from the note."""
+    if case == "fp8_kv_d128" and _SM != 107:
+        pytest.skip("SM100 / SM103 serve FP8 K/V at D128")
+    d = {"d96": 96, "fp8_kv_d128": 128, "bias": 128}.get(case, 256)
+    io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case.startswith("fp8_kv") else cudnn.data_type.BFLOAT16
     g = _graph(torch.bfloat16)
     q = g.tensor(dim=[2, H_Q, 256, d], stride=[256 * H_Q * d, d, H_Q * d, 1], data_type=io)
     k, v = (g.tensor(dim=[2, H_KV, 256, d], stride=[256 * H_KV * d, d, H_KV * d, 1], data_type=kv) for _ in range(2))
     scale = d**-0.5
     if case == "runtime_scale_d256":
         scale = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
-    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True)
+    extra = {}
+    if case == "bias":
+        extra["bias"] = g.tensor(dim=[2, H_Q, 256, 256], stride=[H_Q * 256 * 256, 256 * 256, 256, 1], data_type=io)
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True, **extra)
     o.set_output(True).set_dim([2, H_Q, 256, d]).set_stride([256 * H_Q * d, d, H_Q * d, 1]).set_data_type(io)
     st.set_output(True).set_dim([2, H_Q, 256, 1]).set_stride([256 * H_Q, 256, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
     g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
@@ -808,6 +865,24 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
                 split_labels.add(label)
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
     assert {"paged decode"} | THD_SPLIT_LABELS <= split_labels, split_labels
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's ascending fixup, also behind the SM107 class")
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("chunks", [32, 33])
+def test_split_fixup_on_both_sides_of_the_warp_fold(d, chunks):
+    """The ordered fixup folds up to 32 chunks within a warp and more with the block scan: a one-request decode over 32
+    and over 33 chunks stores the fused plan's bytes under every split plan."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, lengths=(chunks * 512,))
+    run = _dense(reqs, [(0, chunks * 512 - 1, chunks * 512)], d, dtype, page=64)
+    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1]
+    fused = [p for p in run.plans if p not in split]
+    assert split and fused, run.plans
+    reference = run.launch(fused[0])
+    for plan in split:
+        _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L0
@@ -1213,6 +1288,8 @@ def _descale_graph(case):
         host.pop("is_pass_by_value")
     elif case == "token_head_descale":
         host.update(dim=[2, H_KV, 64, 1], stride=[64 * H_KV, 64, 1, 1], is_pass_by_value=False)
+    elif case == "rank1_descale":
+        host.update(dim=[1], stride=[1])
     dsc = g.tensor(**host)
     scale = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True) if case == "runtime_scale" else d**-0.5
     o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True, descale_k=dsc)
@@ -1224,9 +1301,10 @@ def _descale_graph(case):
 
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
-@pytest.mark.parametrize("case", ["half_kv", "device_descale", "token_head_descale", "runtime_scale", "kv_dtypes_differ"])
+@pytest.mark.parametrize("case", ["half_kv", "device_descale", "token_head_descale", "rank1_descale", "runtime_scale", "kv_dtypes_differ"])
 def test_fp8_kv_descales_refused(case):
-    """Descales apply to FP8 K / V of one dtype only, as per-tensor pass-by-value FP32 scalars, over a static attn_scale."""
+    """Descales apply to FP8 K / V of one dtype only, as per-tensor pass-by-value FP32 (1, 1, 1, 1) scalars, over a static
+    attn_scale."""
     g = _descale_graph(case)
     with pytest.raises(Exception, match="low-bit K / V dtypes must match" if case == "kv_dtypes_differ" else "descale_k"):
         g.validate()
