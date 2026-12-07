@@ -1880,11 +1880,12 @@ def _place_sm90_f16(caps: Capabilities, facts) -> str:
 
     if _sm90_paged_thd_split(caps, facts):
         # Packed and split by the SM90 model (study sm90_paged_thd_split_20261130). Past 64 query rows D64 (on the D128 storage tile)
-        # trails at every split; D128 leads there up to 128 query rows while its packed 64-row tiles fill less than one wave.
-        if facts.s_q > 64 and facts.d_qk != 256:
+        # and D256 trail: the backend's 128-row tiles are full there (D256 re-timed against cuDNN 9.29, study
+        # sm90_paged_thd_retime_20261207); D128 leads up to 128 query rows while its packed 64-row tiles fill less than one wave.
+        if facts.s_q > 64:
             launch = _split_launch(caps, facts, 64, 64, 1, facts.h_q // facts.h_kv)
             under_one_wave = launch.q_tiles * launch.heads_q * facts.b < (facts.device_sm_count or 0)
-            if facts.d_qk == 64 or facts.s_q > 128 or not under_one_wave:
+            if facts.d_qk in (64, 256) or facts.s_q > 128 or not under_one_wave:
                 return TRAIL
         return LEAD
     if (facts.d_qk, facts.d_v) == (576, 512) and sm90_wide_head_mismatch(facts) is None:
