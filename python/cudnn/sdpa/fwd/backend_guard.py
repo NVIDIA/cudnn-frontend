@@ -252,7 +252,65 @@ def backend_engine_guard(graph, facts) -> Dict[int, str]:
         excluded.setdefault(engine, reason)
     for engine, reason in _sm120_empty_q_engine_guard(graph, facts).items():
         excluded.setdefault(engine, reason)
+    for engine, reason in _sm90_ragged_score_engine_guard(graph, facts).items():
+        excluded.setdefault(engine, reason)
     return excluded
+
+
+# The native SM90 forward engine (global id 9, the backend's engine 2) generates a kernel that fails NVRTC at plan finalize for f16 / bf16 SDPA with ragged (THD)
+# Q/K/V/O and a score_max and / or score_sum_exp output (undefined registers at the output stores), so auto-build falls
+# back to the SM80 engine (global 8, backend 1); every plan of that engine is affected (NVIDIA/cudnn-frontend#3085). Dense graphs and ragged
+# graphs without those outputs build. Measured on an H100: 9.19.0.56 builds and runs it, 9.20.0.48, 9.21.1.3, 9.28.1.4 and the
+# current development build fail at d64, d128 and d192 x 128.
+SM90_RAGGED_SCORE_NVRTC_ENGINE = 9
+# A graph lowered as COMPOSITE lists the backend's own engine ids, where the same engine is 2.
+SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE = 2
+SM90_RAGGED_SCORE_NVRTC_SINCE = 92000
+# First backend version whose engine-9 plans build this graph, or None while every build since 9.20.0 fails. Re-taken by
+# test_sdpa_backend_guard.py::test_sm90_ragged_score_engine_guard_is_current on a cc 9.0 device.
+SM90_RAGGED_SCORE_NVRTC_FIXED_IN: Optional[int] = None
+
+
+# The unified SDPA node takes score_max / score_sum_exp outputs only from this effective version (the lower of the
+# backend and the version the extension was built against; ``sdpa_support_surface.h``). Below it AUTO lowers as COMPOSITE.
+UNIFIED_SCORE_OUTPUTS_SINCE = 92100
+
+
+def _composite_implementation(graph) -> bool:
+    """Whether the graph lowers as COMPOSITE: requested, or AUTO on a backend / build whose unified node refuses the score
+    outputs. AUTO graphs that the unified node refuses for another reason are not detected; for those the failing engine
+    stays listed and auto-build falls through it as before."""
+    import cudnn
+    from cudnn import _pybind_module
+    from ..graph_analyzer import _single_sdpa_node
+
+    node = None if graph is None else _single_sdpa_node(graph)
+    impl = None if node is None else node.params.get("implementation")
+    if impl == cudnn.attention_implementation.COMPOSITE:
+        return True
+    if impl not in (None, cudnn.attention_implementation.AUTO):
+        return False
+    compiled = getattr(_pybind_module, "_compiled_cudnn_version", cudnn.backend_version())
+    return min(cudnn.backend_version(), compiled) < UNIFIED_SCORE_OUTPUTS_SINCE
+
+
+def _sm90_ragged_score_engine_guard(graph, facts) -> Dict[int, str]:
+    import cudnn
+
+    if facts is None or facts.invalid is not None or facts.is_backward:
+        return {}
+    if facts.device_cc != (9, 0) or not facts.thd or not (facts.has_score_max or facts.has_score_sum_exp):
+        return {}
+    if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
+        return {}
+    version = cudnn.backend_version()
+    if version < SM90_RAGGED_SCORE_NVRTC_SINCE or (SM90_RAGGED_SCORE_NVRTC_FIXED_IN is not None and version >= SM90_RAGGED_SCORE_NVRTC_FIXED_IN):
+        return {}
+    engine = SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE if _composite_implementation(graph) else SM90_RAGGED_SCORE_NVRTC_ENGINE
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} cannot compile ragged SDPA forward with "
+        f"score_max / score_sum_exp outputs on cc 9.0 (NVIDIA/cudnn-frontend#3085); the backend's other engines serve this graph"
+    }
 
 
 def _zero_kv_engine_guard(graph, facts) -> Dict[int, str]:
