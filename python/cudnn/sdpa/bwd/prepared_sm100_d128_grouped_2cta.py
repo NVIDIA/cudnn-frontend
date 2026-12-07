@@ -48,8 +48,8 @@ from .d128_grouped_2cta_contract import (
     validate_thd_bounds,
 )
 from .d128_grouped_contract import dsl_version_decline
-from .d128_thd_contract import KV_PORTS, validate_launch
-from .prepared import ATTRIBUTES, ROLES, BwdLaunchSpec, Operand
+from .d128_thd_contract import KV_PORTS, ORIGIN_PORTS, validate_launch
+from .prepared import ATTRIBUTES, ROLES, BwdLaunchSpec, Operand, guard_bytes, origin_min_span
 from .prepared_sm100_d128_grouped import check_support as _check_support_grouped
 from .prepared_sm100_d128_grouped import dkv_accum
 from .prepared_sm100_d128_thd import THD_ATTRIBUTES, THD_ROLES
@@ -377,7 +377,7 @@ class _GuardedDenseEntry:
     def __init__(self, entry, prefix, operands, workspace_bytes):
         self.entry = entry
         self.prefix = tuple(prefix)
-        self.spans = tuple(op.span * op.itemsize for op in operands)
+        self.spans = tuple(guard_bytes(op) for op in operands)
         self.workspace_bytes = workspace_bytes
 
     def __call__(self, q, k, v, o, do, lse, dq, dk, dv, workspace, scale, stream):
@@ -398,6 +398,7 @@ def compile_plan(api):
     dense = layout == "dense"
     # the packed Stats field describes a THD declaration only (check_support): the dense form binds head-major Stats whatever the field says
     token_major = bool(api.thd_stats_token_major) and not dense
+    bound = set() if dense else {port for port, spec in zip(ORIGIN_PORTS, api._thd_origins) if spec is not None}
     operands = []
     for role in ROLES[:9]:
         desc = getattr(api, role + "_desc")
@@ -415,7 +416,8 @@ def compile_plan(api):
             span = b * h * api._thd_head_pitch
         if span * desc.dtype.itemsize > 2**63 - 1:
             raise NotImplementedError(f"{api._NAME}: grouped {role} exceeds the signed pointer range")
-        operands.append(Operand(str(desc.dtype).split(".")[-1], shape, strides, span, 4 if role == "stats" else 16, desc.dtype.itemsize))
+        min_span = -1 if dense else origin_min_span(role, span, bound, token_major)
+        operands.append(Operand(str(desc.dtype).split(".")[-1], shape, strides, span, 4 if role == "stats" else 16, desc.dtype.itemsize, min_span=min_span))
     dtype = cutlass.BFloat16 if api.dtype == torch.bfloat16 else cutlass.Float16
     device = resolve_device(api.q_desc.device)
     cc = compute_capability(device)
