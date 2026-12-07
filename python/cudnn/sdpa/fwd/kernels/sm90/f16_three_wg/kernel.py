@@ -61,7 +61,7 @@ from cudnn.frost.tile_dsl import fp_rn
 from cudnn.frost.tile_dsl.barrier import MBarrier, PipelineState, Producer, advance
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, MASK_CAUSAL, MASK_NONE, MASK_PADDED, MASK_SWA
 from cudnn.frost.tile_dsl.handles import GmemTileTmaSlice, SmemTile
-from cudnn.frost.tile_dsl.mask import compute_kv_loop_bounds
+from cudnn.frost.tile_dsl.mask import compute_kv_loop_bounds, swa_first_page
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16, opaque_f32_zero
 from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
 from cudnn.frost.tile_dsl.scheduler import SCHED_LPT_L2, SCHED_NATURAL, lpt_l2_tile_coords, lpt_tile_coords
@@ -506,10 +506,11 @@ class SM90FusedMultiHeadAttentionForward:
             mbar.arrive(n_bytes=tma_desc.global_tx_bytes() * s_dst.tma_loads_per_tile * parts, pred=prims.elect_sync())
             for part in cutlass.range_constexpr(parts):
                 token = kv_seq_idx + part * self.kv_tma_rows
-                # Dead subpages still issue zero-filling TMA boxes, preserving the
-                # barrier byte count without reading unused page-table entries.
+                # Dead subpages, and those before the request's first visible page, still
+                # issue zero-filling TMA boxes, preserving the barrier byte count without
+                # reading those page-table entries.
                 page = cutlass.Int32(-1)
-                if token < work.kv_len:
+                if (token >= work.kv_first) & (token < work.kv_len):
                     page = table[work.batch, token // self.page_size]
                 source = self.tma_slice(tma_desc, None, work.kv_head, token % self.page_size, page, self.tma_orders[2 if is_v else 1], batched=True)
                 chunk = SimpleNamespace(
@@ -1379,6 +1380,10 @@ class SM90FusedMultiHeadAttentionForward:
                 iterations = cute.math.min(span, iterations - skip)
             output_batch = split if cutlass.const_expr(self.thd_varlen) else batch + split * self.b
         kv_head = head * self.heads_per_tile // self.qh_per_kh
+        # Paged: tokens before this request's first visible page load as TMA-OOB zeros (see swa_first_page).
+        kv_first = cutlass.Int32(0)
+        if cutlass.const_expr(self.page_size > 0):
+            kv_first = swa_first_page(q_len, kv_len, self.window_left, self.mask_flags, self.page_size, self.bottom_right) * cutlass.Int32(self.page_size)
         q_output_limit = cutlass.Int32(self.s_q) if cutlass.const_expr(self.dense_q_lengths) else q_len
         work = SimpleNamespace(
             batch=batch,
@@ -1388,6 +1393,7 @@ class SM90FusedMultiHeadAttentionForward:
             q_base=q_base,
             q_len=q_len,
             kv_len=kv_len,
+            kv_first=kv_first,
             q_offset=q_offset,
             kv_offset=kv_offset,
             lse_offset=lse_offset,

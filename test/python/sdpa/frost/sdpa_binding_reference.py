@@ -284,8 +284,8 @@ def resolve_thd_geometry(spec: ThdLaunchSpec, facts: Dict[str, Optional[BufferFa
             # plan's declared strides, as the pre-prepared path did.
             ts, hs, es = decl[2], decl[3], decl[4]
         elif len(st) == 4:  # the graph's (B, H, S, D) declaration, possibly overridden
-            if int(sh[0]) != b or int(sh[1]) != h or int(sh[3]) != d:
-                raise ValueError(f"cudnn.sdpa: " + (f"{name}: effective shape {tuple(sh)} must be ({b}, {h}, S, {d}) for this plan"))
+            if int(sh[0]) not in (b, 1) or int(sh[1]) != h or int(sh[3]) != d:
+                raise ValueError(f"cudnn.sdpa: " + (f"{name}: effective shape {tuple(sh)} must be ({b}, {h}, S, {d}) or (1, {h}, T, {d}) for this plan"))
             ts, hs, es = int(st[2]), int(st[1]), int(st[3])
         elif len(st) == 3:  # the caller's packed (T, H, D)
             if int(sh[1]) != h or int(sh[2]) != d:

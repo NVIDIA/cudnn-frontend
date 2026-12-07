@@ -196,6 +196,11 @@ class SDPANodeBase : public NodeCRTP<DerivedT> {
     // bounds every sequence's rows in the padded, ragged and paged layouts alike). The expansion leaves it out:
     // with it, the backend picks a decode plan up to ~50x slower than for the unmasked graph (GitHub #3024).
     bool
+    is_single_row_sdpa_forward() const override final {
+        return attributes.inputs.at(input_names::Q)->get_dim()[2] == 1;
+    }
+
+    bool
     band_masks_nothing() const {
         return attributes.inputs.at(input_names::Q)->get_dim()[2] == 1 && !attributes.left_bound.has_value() &&
                attributes.diagonal_alignment == DiagonalAlignment_t::BOTTOM_RIGHT &&

@@ -220,6 +220,23 @@ def test_native_matches_python_contract(dtype, layout, rank):
     assert first[s.index["stream"]] == 17 and second[s.index["stream"]] == 23
 
 
+def test_one_batch_token_view_binds_like_the_packed_buffer():
+    """A (1, H, T, D) view of the token-packed buffer, as the backend plan accepts, binds the same frame as (T, H, D)."""
+    s, facts, _ = _fixture(rank=3)
+    packed = _equal(s, facts)
+    views = {}
+    for name in ("q", "k", "v", "o"):
+        f = facts[name]
+        tokens, h, d = f.shape
+        views[name] = f._replace(shape=(1, h, tokens, d), strides=(tokens * h * d, d, h * d, 1))
+    assert _equal(s, dict(facts, **views)) == packed
+    other_batch = dict(facts, q=views["q"]._replace(shape=(2,) + views["q"].shape[1:]))
+    with pytest.raises(ValueError):
+        _reference(s, other_batch)
+    with pytest.raises(ValueError):
+        _native(s, other_batch)
+
+
 @pytest.mark.parametrize(
     "role,updates",
     [

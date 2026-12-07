@@ -161,12 +161,19 @@ SM90_ZERO_KV_WRONG_O_FIXED_IN = 92500
 # so it is never offered there). Engine 10 on cc 10.0 / 10.3; engines 18 and 10 on cc 10.7. The same engines are right once
 # any sequence has two queries, at d64, and when every KV length fits one page. A wrong engine is the first plan the
 # heuristics offer for this graph on each device; engine 8 and FROST serve it.
+# The same defect (a page-id ring one slot short for the K / V producer, which has three tiles in flight) is in the dense-Q
+# decode graph, S_q = 1, once the kernel gets fewer than three KV smem stages: a GQA ratio of 17 or more (query tile 32 / 64)
+# at d 65..128 and more than two KV tiles (s_kv > 256).  Measured on cc 10.0 with 32 / 1 heads, d128, page 64, KV 300 and 700,
+# max |O - ref| 0.45 and 0.27 on 9.28.1.4 and 9.29.0.35 development (dead KV slots set to 100.0 move O by 35 and 13); ratio 16,
+# d64 and KV 130 are right.  Engines 10 (cc 10.0 / 10.3) and 18 (cc 10.7) share the code; cc 10.3 / 10.7 were not run.
 PAGED_THD_SQ1_WRONG_O_ENGINES = {(10, 0): (10,), (10, 3): (10,), (10, 7): (18, 10)}
 # First backend version shown to return the right O, or None while every measured build is wrong. A measurement, re-taken
 # by test_sdpa_backend_guard.py::test_paged_thd_decode_engine_guard_is_current on a cc 10.x device.
 PAGED_THD_SQ1_WRONG_O_FIXED_IN: Optional[int] = None
 PAGED_THD_SQ1_WRONG_O_DEVICES = frozenset(PAGED_THD_SQ1_WRONG_O_ENGINES)
 PAGED_THD_SQ1_WRONG_O_HEAD_DIMS = (128,)
+PAGED_DENSE_DECODE_WRONG_O_MIN_GQA = 17
+PAGED_DENSE_DECODE_WRONG_O_MIN_KV = 256  # more than two 128-row KV tiles
 
 
 def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
@@ -174,16 +181,27 @@ def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
 
     if facts is None or facts.invalid is not None or facts.is_backward:
         return {}
-    if facts.device_cc not in PAGED_THD_SQ1_WRONG_O_DEVICES or not facts.thd or not facts.has_paged_kv or facts.s_q != 1:
+    if facts.device_cc not in PAGED_THD_SQ1_WRONG_O_DEVICES or not facts.has_paged_kv or facts.s_q != 1:
         return {}
-    if facts.d_qk not in PAGED_THD_SQ1_WRONG_O_HEAD_DIMS or facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
+    if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
+        return {}
+    if facts.thd:
+        if facts.d_qk not in PAGED_THD_SQ1_WRONG_O_HEAD_DIMS:
+            return {}
+    elif not (
+        facts.h_kv > 0
+        and facts.h_q // facts.h_kv >= PAGED_DENSE_DECODE_WRONG_O_MIN_GQA
+        and 64 < facts.d_qk <= 128
+        and facts.s_kv > PAGED_DENSE_DECODE_WRONG_O_MIN_KV
+    ):
         return {}
     if PAGED_THD_SQ1_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= PAGED_THD_SQ1_WRONG_O_FIXED_IN:
         return {}
     cc = "{}.{}".format(*facts.device_cc)
     return {
-        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns a wrong O for paged d128 SDPA forward with THD "
-        f"queries of one token per sequence on cc {cc} (observed from 9.28.1); the backend's other engines serve this graph"
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns a wrong O for paged SDPA forward decode with one "
+        f"token per sequence (THD d128, or dense GQA ratio >= {PAGED_DENSE_DECODE_WRONG_O_MIN_GQA} at d 65..128 over more than "
+        f"{PAGED_DENSE_DECODE_WRONG_O_MIN_KV} KV) on cc {cc} (observed from 9.28.1); the backend's other engines serve this graph"
         for engine in PAGED_THD_SQ1_WRONG_O_ENGINES[facts.device_cc]
     }
 
