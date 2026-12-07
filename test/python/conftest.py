@@ -568,6 +568,20 @@ def _gpu_memory_gate(request):
         _torch_empty_cache()
 
 
+@pytest.fixture(autouse=True)
+def _compiled_cache_dir_unchanged():
+    """A test that leaves a compiled-cache root override behind redirects every later test's cache, so outcomes depend
+    on file order: restore the prior override and fail the test that leaked it."""
+    module = sys.modules.get("cudnn.frost.compiled_cache")
+    before = getattr(module, "_dir_override", None)
+    yield
+    module = sys.modules.get("cudnn.frost.compiled_cache")
+    after = getattr(module, "_dir_override", None)
+    if after != before:
+        module.set_cache_dir(before)
+        pytest.fail(f"the test left the compiled-cache root override at {after} (was {before}); restore it, e.g. with monkeypatch.setattr")
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item):
     outcome = yield
