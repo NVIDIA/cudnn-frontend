@@ -1403,9 +1403,9 @@ KNOWN_ISSUES = [
     KnownIssue("NVBug 7201599", r"^eng\d+_", r"mismatches", lambda cfg, cc: _paged_window_nan(cfg, cc) and not cfg.batch_invariant),
     KnownIssue(
         "#3194",
-        r"^sdpa_fwd_sm(80|90|100|107|120)_",
+        r"^sdpa_fwd_sm(80|100|107|120)_",
         r"mismatches",
-        lambda cfg, cc: _paged_window_nan(cfg, cc) and not (cc == (12, 0) and cfg.d_qk == 256),
+        lambda cfg, cc: _paged_window_nan(cfg, cc) and cc != (9, 0) and not (cc == (12, 0) and cfg.d_qk == 256),
     ),
     # cuDNN backend: runtime-compiled engines return NaN for attn_scale <= 0 (eng8 is correct). No backend
     # engine serves the d512 backward these graphs use, so that cell never reaches it.
