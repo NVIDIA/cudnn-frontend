@@ -120,8 +120,8 @@ def test_grouped_kv_cp_backward_summary():
                 errors = []
                 for value, ref in zip(actual, expected, strict=True):
                     target = ref.detach()[slab].float()
-                    assert value.shape == target.shape
-                    errors.append((value.float() - target).norm() / target.norm().clamp_min(1e-12))
+                    error = (value.float() - target).norm() / target.norm().clamp_min(1e-12) if value.shape == target.shape else target.new_tensor(float("inf"))
+                    errors.append(error)
                 worst = torch.stack(errors)
                 dist.all_reduce(worst, op=dist.ReduceOp.MAX)
                 assert (worst <= worst.new_tensor([0.02] + [0.05] * 5)).all(), (options, worst.tolist())

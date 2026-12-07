@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+from contextlib import contextmanager
 from itertools import accumulate
 
 import pytest
@@ -141,6 +142,21 @@ def test_middle_pieces():
     assert _middle_offsets(17, 8) == [0, 16, 17]
 
 
+@contextmanager
+def _collective_checks(group):
+    """Report local assertion failures on every rank before starting the next collective."""
+    import torch.distributed as dist
+
+    failure = None
+    try:
+        yield
+    except AssertionError as exc:
+        failure = f"rank {dist.get_rank(group)}: {exc}"
+    failures = [None] * dist.get_world_size(group)
+    dist.all_gather_object(failures, failure, group=group)
+    assert not any(failures), "\n".join(message for message in failures if message)
+
+
 def _check_default_head_dispatch(group, device, choose):
     import torch.distributed as dist
     from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
@@ -153,14 +169,16 @@ def _check_default_head_dispatch(group, device, choose):
     choose.setattr("cudnn.linear_attention._kimi_cp_boundary._middle_piece_count", lambda tokens, heads, sms: counts[heads])
     choose.setattr("cudnn.linear_attention.kimi_cp._select_strategy", lambda *_: "doc_boundary")
     plan = prepare_kda_cp(bounds, group)
-    assert plan.strategy == "doc_boundary"
+    with _collective_checks(group):
+        assert plan.strategy == "doc_boundary"
     for offsets, count, route in ((bounds, 4, "doc_boundary"), (torch.tensor([0, n * size]), 1, "baseline"), (torch.tensor([0, n * size]), 4, "pieces")):
         requested = "doc_boundary" if route == "doc_boundary" else "pieces"
         choose.setattr("cudnn.linear_attention.kimi_cp._select_strategy", lambda *_: requested)
         pinned = _prepare_kda_cp(offsets, group, strategy="auto", pieces_per_rank=count)
-        assert pinned.strategy == route
-        if route == "doc_boundary" and dist.get_rank(group) == 1:
-            assert pinned.doc_boundary.middle_run(128).cu.numel() == count + 1
+        with _collective_checks(group):
+            assert pinned.strategy == route
+            if route == "doc_boundary" and dist.get_rank(group) == 1:
+                assert pinned.doc_boundary.middle_run(128).cu.numel() == count + 1
         pinned.close()
     frames = []
     for heads in (16, 128):
@@ -173,10 +191,11 @@ def _check_default_head_dispatch(group, device, choose):
         expected_grads = kda_cp_backward(dy, ctx)
         result = kda_cp_forward(q, k, v, g, beta, plan=plan)
         output, saved = result
-        assert tuple(result.keys()) == ("output", "saved")
-        assert result["output"] is output and result[1] is saved
-        if dist.get_rank(group) == 1:
-            assert saved.piece_transitions is not None and saved.piece_transitions.shape[0] == pieces
+        with _collective_checks(group):
+            assert tuple(result.keys()) == ("output", "saved")
+            assert result["output"] is output and result[1] is saved
+            if dist.get_rank(group) == 1:
+                assert saved.piece_transitions is not None and saved.piece_transitions.shape[0] == pieces
         frames.append((saved, dy, expected_grads, torch.equal(output.view(torch.uint8), expected.view(torch.uint8))))
         fixed.close()
 
@@ -186,7 +205,8 @@ def _check_default_head_dispatch(group, device, choose):
     with torch.cuda.stream(consumer):
         for saved, dy, expected_grads, output_equal in reversed(frames):
             grads = kda_cp_backward(dy, saved)
-            assert tuple(grads.keys()) == ("dq", "dk", "dv", "dg", "dbeta")
+            with _collective_checks(group):
+                assert tuple(grads.keys()) == ("dq", "dk", "dv", "dg", "dbeta")
             checks.append(output_equal and all(torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for x, y in zip(grads, expected_grads, strict=True)))
     torch.cuda.current_stream().wait_stream(consumer)
     ok = torch.tensor(int(all(checks)), device=device)
@@ -303,10 +323,11 @@ def test_auto_distributed_replay(monkeypatch):
                 expected = (expected_out, *kda_cp_backward(upstream, ref))
                 out, frame = kda_cp_forward(*operands, half_beta, plan=plan)
                 actual = (out, *kda_cp_backward(upstream, frame))
-                assert actual[-1].dtype == dtype
-                assert frame.inputs[-1].data_ptr() % 4 == frame.inputs[-1][19:].data_ptr() % 4 == 0
-                for x, ref in zip(actual, expected, strict=True):
-                    torch.testing.assert_close(x, ref.to(x.dtype), rtol=0.01, atol=1e-5)
+                with _collective_checks(group):
+                    assert actual[-1].dtype == dtype, "dbeta dtype"
+                    assert frame.inputs[-1].data_ptr() % 4 == frame.inputs[-1][19:].data_ptr() % 4 == 0, "beta alignment"
+                    for name, x, ref in zip(("output", "dq", "dk", "dv", "dg", "dbeta"), actual, expected, strict=True):
+                        torch.testing.assert_close(x, ref.to(x.dtype), rtol=0.01, atol=1e-5, msg=lambda detail: f"{name}, {dtype}, H={heads}: {detail}")
         plan.close()
         # Split only interior ranks. Different forward invocations retain their own
         # piece seeds/checkpoints for reverse-order backward on another stream.
@@ -338,7 +359,8 @@ def test_auto_distributed_replay(monkeypatch):
                 errors = torch.stack([(x.float() - y.float()).norm() / y.float().norm().clamp_min(1e-12) for x, y in zip(values, reference, strict=True)])
                 dist.all_reduce(errors, op=dist.ReduceOp.MAX)
                 assert (errors <= errors.new_tensor(([0.02] + [0.05] * 5) * 2)).all(), errors.tolist()
-                assert (plan.sent_bytes, plan.received_bytes) == wire
+                with _collective_checks(group):
+                    assert (plan.sent_bytes, plan.received_bytes) == wire
             plan.close()
         # Place a complete document on both sides of the split. Exercise grouped KV
         # with an initial state on the first row and a terminal gradient on the last.
@@ -409,6 +431,22 @@ def test_sampled_oracle_intervals():
     # Keep crossing prefixes/suffixes for other ranks, skipping unsampled local documents.
     assert intervals([0, 72, 80, 96, 112, 120, 192], 64, 64, [16], 16) == [(0, 8), (16, 32), (56, 64)]
     assert intervals([0, 3 * 8192], 8192, 8192, [4], 16) == [(0, 4), (4, 20), (20, 4096), (4096, 8192)]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), 0.0, -1.0])
+def test_calibration_rejects_invalid_rank_samples(invalid):
+    import runpy
+    from pathlib import Path
+
+    benchmark = Path(__file__).resolve().parents[3] / "benchmark" / "linear_attention" / "benchmark_kimi_cp_boundary.py"
+    evaluate = runpy.run_path(str(benchmark))["evaluate_routes"]
+    ranks = [[dict(mode="route", repeat=i, ms=[1.0, 1.0], peak_GiB=1.0) for i in range(3)] for _ in range(2)]
+    assert evaluate(ranks, {"route": {}})["within_3pct"]
+    # A later rank's invalid sample can disappear when taking the per-step maximum.
+    ranks[1][-1]["ms"][0] = invalid
+    with pytest.raises(ValueError, match="rank 1.*route.*round 2.*step 0"):
+        evaluate(ranks, {"route": {}})
 
 
 @pytest.mark.L0
@@ -524,13 +562,13 @@ def test_cp_exact_impulse_golden(dtype):
                     if bounds is fragmented:
                         if plan.doc_boundary is not None:
                             for run in plan.doc_boundary.local_runs:
-                                assert run.single_chunk and saved.frames[run.tokens.start][1] is None
+                                ok &= run.single_chunk and saved.frames[run.tokens.start][1] is None
                         else:
                             for i, block in enumerate((plan.compact_pieces or plan.rank_blocks).blocks):
                                 if block.single_chunk:
-                                    assert saved.frames[i][1] is None
+                                    ok &= saved.frames[i][1] is None
                     if rank == 0:
-                        assert torch.cuda.current_device() == alternate
+                        ok &= torch.cuda.current_device() == alternate
                 for actual, expected in zip(values, golden, strict=True):
                     ok &= (actual == expected).all()
                 if replay is None:
@@ -554,9 +592,9 @@ def test_cp_exact_impulse_golden(dtype):
             for grad, expected in zip(producer_check, golden[1:], strict=True):
                 grad.record_stream(torch.cuda.current_stream(device))
                 ok &= (grad == expected * 0.5).all()
-            assert plan.graphs, "CP execution must use plan-owned graph specializations"
+            ok &= bool(plan.graphs)
             plan.close()
-            assert not plan.graphs and all(set(cache) == keys for cache, keys in zip(caches, previous_keys, strict=True))
+            ok &= not plan.graphs and all(set(cache) == keys for cache, keys in zip(caches, previous_keys, strict=True))
             dist.all_reduce(ok, op=dist.ReduceOp.MIN)
             assert ok.item(), (bounds, options)
     finally:

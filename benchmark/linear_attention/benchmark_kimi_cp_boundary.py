@@ -5,6 +5,7 @@
 import argparse
 from itertools import accumulate
 import json
+import math
 import os
 from pathlib import Path
 from random import Random
@@ -109,8 +110,17 @@ def tuning_options(bounds, size):
     return options
 
 
+def validate_timings(records):
+    for rank, rows in enumerate(records):
+        for row in rows:
+            for step, duration in enumerate(row["ms"]):
+                if not math.isfinite(duration) or duration <= 0:
+                    raise ValueError(f"rank {rank}, {row['mode']}, round {row['repeat']}, step {step}: expected finite positive duration, got {duration}")
+
+
 def evaluate_routes(records, options):
     """Choose on round zero. Score against per-metric minima on disjoint rounds."""
+    validate_timings(records)
     rounds = {}
     peaks = dict.fromkeys(options, 0.0)
     for rows in zip(*records, strict=True):
@@ -123,8 +133,6 @@ def evaluate_routes(records, options):
         points = torch.tensor([0.50, 0.95], dtype=torch.float64, device="cpu")
         latency = {k: torch.tensor(v, dtype=torch.float64, device="cpu").quantile(points).tolist() for k, v in times.items()}
         best = list(map(min, zip(*latency.values())))
-        if min(best) <= 0:
-            raise ValueError("expected positive event durations")
         gaps = {k: [100 * (t / b - 1) for t, b in zip(v, best)] for k, v in latency.items()}
         return latency, gaps
 
@@ -311,7 +319,9 @@ def benchmark(a, bounds, xs, dy):
             report["schedules"] = aliases
         if a.tune:
             report["tuning"] = evaluate_routes(records, options)
-        a.output.write_text(json.dumps(report) + "\n")
+        else:
+            validate_timings(records)
+        a.output.write_text(json.dumps(report, allow_nan=False) + "\n")
     for plan in plans.values():
         plan.close()
 
