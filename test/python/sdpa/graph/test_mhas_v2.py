@@ -6264,6 +6264,8 @@ def test_sdpa_paged_window_recycled_pages_fp8_L1(fmt, d_qk, d_v, phase, request,
         paged_nan_dead_pages=True, paged_nan_before_window=True,
     )
     cfg.fill_derived_fields()
+    from cudnn.engines.base import decline_types
+
     run = exec_sdpa_mxfp8 if mx else exec_sdpa_fp8
     served, declined, wrong = [], [], []
     for name in _frost_fwd_engines(fmt):
@@ -6274,8 +6276,9 @@ def test_sdpa_paged_window_recycled_pages_fp8_L1(fmt, d_qk, d_v, phase, request,
             declined.append(f"{name}: {str(e)[:80]}")
             continue
         except (pytest.fail.Exception, AssertionError) as e:
-            # A pinned row outside its arch / shape envelope refuses at graph build; only a served row's values count.
-            (declined if str(e).startswith("Error building") else wrong).append((name, str(e)[:200]))
+            # The harness wraps a strict pin's build-time decline in pytest.fail; the original rides on __context__.
+            # Only a decline type is a row outside its envelope -- any other build error is a regression.
+            (declined if isinstance(e.__context__, decline_types()) else wrong).append((name, str(e)[:200]))
             continue
         served.append(name)
     print(f"@@@@ every row: served={served} declined={len(declined)} wrong={wrong}")
