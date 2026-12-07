@@ -13,7 +13,7 @@ documented in the parent backend `README.md`.
   `141e289df1b724657a273da89df8887b397d5687`.
 - **Discrete-weight implementation ancestor**:
   `7cc8d2eb2fb2fc9643ccd6244d6c810ed9f4341b`.
-- **Last synced**: 2026-12-07, following the five-kernel `4aea3df2` export.
+- **Last synced**: 2026-12-07.
 - **Vendored subset**: the exact export closure produced for
   `RubinTrainingFwdGluMegaMoE`, `RubinTrainingBwdDgluMegaMoE`,
   `RubinTrainingWgrad`, `BlackwellTrainingFwdGluMegaMoE`, and

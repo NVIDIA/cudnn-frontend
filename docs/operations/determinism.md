@@ -650,8 +650,9 @@ for replay, batch-invariance, and stress-test results.
   backward on SM100. The capability check declines SM90, SM103 and SM120,
   along with inference and `training_wgrad` on SM100. In training backward,
   FP32 atomics make the reduction of per-tile dprob partials order-dependent.
-  Training forward and backward route tokens in a fixed sequence. Inference
-  token communication can vary the sequence. The functionality tests check
+  Inference, training forward, and training backward route tokens in a fixed
+  sequence through the deterministic token communication component. The
+  functionality tests check
   that the forward tuning fields write the default tuning's output bytes and
   that repeated calls do not accumulate. Neither check qualifies replay or
   batch invariance.

@@ -923,11 +923,16 @@ def test_resolve_mixed_cga_launch_matches_vendored_geometry(preferred, fallback_
 
 @pytest.mark.L0
 @pytest.mark.parametrize(
+    "architecture",
+    ((10, 7), (10, 0)),
+    ids=("sm107", "sm100"),
+)
+@pytest.mark.parametrize(
     "forward_tuning",
     ({}, {"token_back_mode": "standalone_warps", "token_in_flag_batch": 8}),
     ids=("default", "standalone-batched"),
 )
-def test_prepared_kernels_stay_on_integrated_upstream_modes(forward_tuning):
+def test_prepared_kernels_stay_on_integrated_upstream_modes(architecture, forward_tuning):
     # The vendored kernels also offer modes MoeEP does not integrate
     # (token_back_mode=None, non-interleaved gate/up). The frontend must never
     # build them, and the kernel attributes and workspace regions it reads must
@@ -937,24 +942,31 @@ def test_prepared_kernels_stay_on_integrated_upstream_modes(forward_tuning):
         prepare_backward_kernel,
     )
     from cudnn.moe_ep._megamoe_backend.mxfp8._compile import (
-        _COL_QUANT_SIZES_REGION,
         _TOKEN_SRC_METADATA_REGION,
         prepare_kernel,
     )
+    from cudnn.moe_ep._megamoe_backend.mxfp8._cutedsl import (
+        require_megamoe_cutedsl,
+    )
 
-    device = _sm107_device()
+    try:
+        require_megamoe_cutedsl()
+    except RuntimeError as error:
+        pytest.skip(str(error))
+
+    device = torch.device("cuda", 0)
     resolved = _training_config(training_forward_tuning=MoeEpTuningConfig(**forward_tuning))
     forward = prepare_kernel(
         resolved,
         Mxfp8KernelConfig.for_training_forward(resolved, launch_cluster_count=16),
         device,
-        architecture=(10, 7),
+        architecture=architecture,
     )
     backward = prepare_backward_kernel(
         resolved,
         Mxfp8KernelConfig.for_training_backward(resolved, launch_cluster_count=16),
         device,
-        architecture=(10, 7),
+        architecture=architecture,
     )
 
     assert forward.kernel.token_back_mode == forward_tuning.get("token_back_mode", "epi_warps")
@@ -970,9 +982,10 @@ def test_prepared_kernels_stay_on_integrated_upstream_modes(forward_tuning):
         assert kernel.token_comm.worst_case_sf_token_count > 0
         assert kernel.get_workspace_sizes()
         kernel._mega_device_workspace.region(_TOKEN_SRC_METADATA_REGION)
-    forward.kernel._mega_device_workspace.region(_COL_QUANT_SIZES_REGION)
-    with pytest.raises(KeyError):
-        backward.kernel._mega_device_workspace.region(backward.kernel.combine_row_pool_region)
+    forward.kernel._mega_device_workspace.region(forward.kernel.col_quant_sizes_region)
+    if hasattr(backward.kernel, "combine_row_pool_region"):
+        with pytest.raises(KeyError):
+            backward.kernel._mega_device_workspace.region(backward.kernel.combine_row_pool_region)
 
 
 @pytest.mark.L0

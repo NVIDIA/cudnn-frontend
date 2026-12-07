@@ -22,7 +22,7 @@ from moe_ep.moe_ep_test_support import (
 @pytest.mark.parametrize(
     ("tokens", "index_dtype"),
     [(1, torch.int64), (3, torch.int32)],
-    ids=["one-token-int64", "three-tokens-int32"],
+    ids=["fprop-mxfp8-bf16-t1-k3-int64", "fprop-mxfp8-bf16-t3-k3-int32"],
 )
 def test_inference_router_tail_replays_bitwise(tokens, index_dtype):
     from cudnn import MoeEp
