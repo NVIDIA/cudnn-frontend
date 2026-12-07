@@ -76,7 +76,7 @@ from ._compat.gemm_sm100 import GemmDefaultSm100, NamedBarrierGemm, VarlenArgume
 from ._compat.pipeline import PipelineTmaUmma, PipelineUmmaAsync
 
 from ._mxfp8_bwd_math import situ_bwd
-from ._task_claim_device import ClaimPipeline, claim_and_broadcast, claim_range, read_claim
+from ._task_claim_device import ClaimPipeline, claim_and_broadcast, claim_role, first_claiming_role, read_claim
 from .task_stream_spec import Section, StreamSpec
 
 
@@ -301,6 +301,7 @@ def _make_tma_block_load_fn(
 class _PersistentBwdSharedStorage:
     claim_mbarriers: cute.struct.MemRange[cutlass.Int64, 2 * CLAIM_DEPTH]
     claim_response: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, CLAIM_DEPTH * CLAIM_RESPONSE_BYTES // 4], 16]
+    claim_role_slot: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 1], 4]
     gemm_ab_mbarriers: cute.struct.MemRange[cutlass.Int64, 2 * MLP_LOAD_STAGES]
     gemm_acc_mbarriers: cute.struct.MemRange[cutlass.Int64, 2 * MLP_ACC_STAGES]
     tmem_dealloc_mbarrier: cutlass.Int64
@@ -650,7 +651,7 @@ def _aligned_bf16_tensor(tensor: cute.Tensor, leading_dim: cutlass.Constexpr) ->
 
 
 class _PersistentBf16BwdMega:
-    # The communication clusters claim compute tasks once their stream is done (_task_claim_device.claim_range):
+    # The communication clusters claim compute tasks once their stream is done (_task_claim_device.first_claiming_role):
     # the backward's Wgrad outlasts the communication.
     COMM_CLUSTERS_CLAIM = True
 
@@ -841,9 +842,7 @@ class _PersistentBf16BwdMega:
         # SiTU-GLU's two betas; unread unless is_situ.
         situ_beta1: Float32,
         situ_beta2: Float32,
-        # This kernel's claim counter (_task_claim: one int32, 0 between launches) and the clusters the
-        # device holds at once (_task_claim.resident_clusters), which the grid does not exceed.
-        task_claim: cute.Tensor,
+        # Resident cluster capacity of the launch stream's partition (_task_claim.resident_clusters).
         max_clusters: Int32,
         stream: cuda.CUstream,
     ) -> None:
@@ -1172,10 +1171,11 @@ class _PersistentBf16BwdMega:
             + cutlass.max(Int32(0), capacity_minibatches - saved_minibatches) * replay_tasks
             + segment_capacity * Int32(3) * routed_wgrad_tiles
         )
-        if cutlass.const_expr(self.wgrad_only):
-            # The dense per-expert Wgrad grid alone: no capacity tail to drain.
-            capacity_compute_tasks = Int32(3) * Int32(tokens_per_expert.shape[0]) * routed_wgrad_tiles
         comm_clusters = num_comm_sms // CLUSTER_SIZE
+        if cutlass.const_expr(self.wgrad_only):
+            # The dense per-expert Wgrad grid alone: no communication clusters and no capacity tail.
+            capacity_compute_tasks = Int32(3) * Int32(tokens_per_expert.shape[0]) * routed_wgrad_tiles
+            comm_clusters = Int32(0)
         capacity_clusters = comm_clusters + capacity_compute_tasks
         # The grid: the communication clusters and as many compute clusters as the device holds at once, at most
         # one per task of the schedule capacity (_task_claim): every compute cluster claims until the counter
@@ -1318,7 +1318,6 @@ class _PersistentBf16BwdMega:
             wgrad_read_consumed,
             wgrad_segment_done,
             reverse_dispatch_done,
-            task_claim,
             grid_clusters,
             comm_clusters,
             shared_down_tasks,
@@ -4626,7 +4625,6 @@ class _PersistentBf16BwdMega:
         wgrad_read_consumed: cute.Tensor,
         wgrad_segment_done: cute.Tensor,
         reverse_dispatch_done: cute.Tensor,
-        task_claim: cute.Tensor,
         grid_clusters: Int32,
         comm_clusters: Int32,
         shared_down_tasks: Int32,
@@ -4657,7 +4655,6 @@ class _PersistentBf16BwdMega:
         thread = cute.arch.thread_idx()[0]
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-        cluster_index = cute.arch.make_warp_uniform(cute.arch.cluster_idx()[0])
         num_tokens = Int32(num_tokens_tensor[0])
         num_experts_rt = Int32(tokens_per_expert.shape[0])
         runtime = (*runtime, num_tokens, num_experts_rt)
@@ -4688,19 +4685,23 @@ class _PersistentBf16BwdMega:
         true_compute_tasks = _task_stream.stream_total_tasks(self._stream_spec(), stream_counts, stream_shape, completed_segment_offsets)
         wgrad_task_offset = Int32(0)
         if cutlass.const_expr(self.wgrad_only):
-            # The dense stream's Wgrad suffix only (wgrad_only: at most one macrobatch).
+            # The dense stream's Wgrad suffix only (wgrad_only: at most one macrobatch, no communication).
+            comm_clusters = Int32(0)
             wgrad_task_offset = Int32(shared_tasks) + true_minibatches * Int32(routed_tasks)
             true_compute_tasks = Int32(3) * runtime[_RT_NUM_EXPERTS] * routed_wgrad_tiles
         true_clusters = Int32(comm_clusters) + true_compute_tasks
-        # The atomic claim (_task_claim): claims 0 .. true_compute_tasks - 1 are the compute tasks in order; every
-        # claiming cluster (COMM_CLUSTERS_CLAIM: the communication clusters too, once their stream is done) ends with one
-        # failing claim, and the last claim of the launch resets the counter (_task_claim_device.claim_range).
-        first_claimer, last_claim = claim_range(true_compute_tasks, grid_clusters, comm_clusters, self.COMM_CLUSTERS_CLAIM)
+        # Claim-first (_task_claim): every cluster claims its role from reverse_dispatch_done[-3] (per-launch zeroed),
+        # and compute tasks 0..true_compute_tasks-1 are claimed monotonically from reverse_dispatch_done[-2] (disjoint
+        # from role_counter so a communication cluster finishing early never steals an unclaimed communication role).
+        first_claimer = first_claiming_role(comm_clusters, self.COMM_CLUSTERS_CLAIM)
 
         smem = utils.SmemAllocator()
         storage = smem.allocate(_PersistentBwdSharedStorage)
         claim_mbarriers_ptr = storage.claim_mbarriers.data_ptr()
         claim_response_ptr = storage.claim_response.data_ptr()
+        role_counter = Int64((reverse_dispatch_done.iterator + (reverse_dispatch_done.shape[0] - Int32(3))).toint())
+        claim_counter = Int64((reverse_dispatch_done.iterator + (reverse_dispatch_done.shape[0] - Int32(2))).toint())
+        role = claim_role(role_counter, storage.claim_role_slot.data_ptr(), cta_rank, thread, CLUSTER_SIZE)
         gemm_ab_mbarriers_ptr = storage.gemm_ab_mbarriers.data_ptr()
         gemm_acc_mbarriers_ptr = storage.gemm_acc_mbarriers.data_ptr()
         tmem_dealloc_mbarrier_ptr = storage.tmem_dealloc_mbarrier.ptr
@@ -4738,7 +4739,7 @@ class _PersistentBf16BwdMega:
             d_up_shared,
         )
         runtime = (*runtime, cursor_bank, valid_tokens_per_expert, expert_table, ep_size, reverse_dispatch_done, shared_hidden_size, situ_beta1, situ_beta2)
-        if cluster_index < Int32(comm_clusters):
+        if role < Int32(comm_clusters):
             if cutlass.const_expr(not self.wgrad_only):
                 self._run_comm_prefix(
                     runtime,
@@ -4763,7 +4764,7 @@ class _PersistentBf16BwdMega:
                     wgrad_read_consumed,
                     comm_mbarriers_ptr,
                     arena,
-                    cluster_index,
+                    role,
                     cta_rank,
                     num_comm_sms,
                 )
@@ -4771,7 +4772,7 @@ class _PersistentBf16BwdMega:
             # before the TMA (async-proxy) writes that follow; the cluster barrier after the pipeline setup below
             # is where both CTAs of the cluster are past their stream.
             cute.arch.fence_proxy("async.shared", space="cta")
-        if cluster_index >= first_claimer:
+        if role >= first_claimer and role < true_clusters:
             # Every claiming cluster runs its roles, a communication cluster (COMM_CLUSTERS_CLAIM) once its stream is
             # done: the backward's Wgrad outlasts the communication.  Its scheduler warp has to claim at least the one
             # failing claim the counter's reset counts on, even with no task left.
@@ -4944,7 +4945,6 @@ class _PersistentBf16BwdMega:
             pipeline_init_arrive(cluster_shape_mn=CLUSTER_SHAPE, is_relaxed=not self.COMM_CLUSTERS_CLAIM)
             pipeline_init_wait(cluster_shape_mn=CLUSTER_SHAPE)
 
-            claim_counter = task_claim.iterator.toint()
             claim_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, CLAIM_DEPTH)
             claim_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.ProducerConsumer, CLAIM_DEPTH)
             task_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, TASK_INFO_STAGES)
@@ -4975,9 +4975,7 @@ class _PersistentBf16BwdMega:
                 if cta_rank == Int32(0):
                     claim_pipeline.producer_acquire(claim_producer_state)
                     with cute.arch.elect_one():
-                        claim_and_broadcast(
-                            claim_counter, claim_response_ptr, claim_pipeline.producer_get_barrier(claim_producer_state), last_claim, CLUSTER_SIZE
-                        )
+                        claim_and_broadcast(claim_counter, claim_response_ptr, claim_pipeline.producer_get_barrier(claim_producer_state), CLUSTER_SIZE)
                     claim_producer_state.advance()
                 _task_stream.decoder_prepare(
                     runtime[_RT_CURSOR_BANK],
@@ -5120,9 +5118,7 @@ class _PersistentBf16BwdMega:
                         if cta_rank == Int32(0):
                             claim_pipeline.producer_acquire(claim_producer_state)
                             with cute.arch.elect_one():
-                                claim_and_broadcast(
-                                    claim_counter, claim_response_ptr, claim_pipeline.producer_get_barrier(claim_producer_state), last_claim, CLUSTER_SIZE
-                                )
+                                claim_and_broadcast(claim_counter, claim_response_ptr, claim_pipeline.producer_get_barrier(claim_producer_state), CLUSTER_SIZE)
                             claim_producer_state.advance()
                         claim_pipeline.consumer_wait(claim_consumer_state)
                         claim = read_claim(claim_response_ptr)
@@ -5583,7 +5579,6 @@ def make_bwd_mega_args(
     main_grad_up_row_offset: int = 0,
     situ_beta=(0.0, 0.0),
     build_descriptors: int = 1,
-    task_claim=None,
     max_clusters: int = 0,
 ):
     """Create the fixed descriptor set; every view is zero-copy.
@@ -5593,12 +5588,11 @@ def make_bwd_mega_args(
     function: the same torch views and plain Python scalars, which the FFI entry
     converts natively (no ``from_dlpack`` per tensor and call), as the FWD host does.
     ``peer_tables`` is the workspace-owned cache of peer address tables (``None``: build them).
-    ``task_claim`` is the kernel's one-element int32 claim counter and ``max_clusters`` the clusters the device
-    holds at once (``_task_claim``); the grid is sized by them.
+    ``max_clusters`` is the resident cluster count of the launch stream's partition (``_task_claim``).
     """
 
-    if task_claim is None or max_clusters <= 0:
-        raise ValueError("the backward megakernel needs its claim counter and the device's resident cluster count")
+    if max_clusters <= 0:
+        raise ValueError("the backward megakernel needs the device's resident cluster count")
     tables = {} if peer_tables is None else peer_tables
     if launch:
         wrap = lambda tensor, leading_dim=None: tensor  # noqa: E731
@@ -5703,7 +5697,6 @@ def make_bwd_mega_args(
         Int32(main_grad_up_row_offset),
         Float32(situ_beta[0]),
         Float32(situ_beta[1]),
-        wrap(row_major_view(task_claim), 0),
         Int32(max_clusters),
         cuda_stream,
     )
@@ -5711,9 +5704,9 @@ def make_bwd_mega_args(
 
 
 #: build_descriptors' position, counted from the end (before up_row_offset, main_grad_up_row_offset,
-#: the two SiTU betas, the claim counter, the resident cluster count and the stream): per call, whether this
+#: the two SiTU betas, the resident cluster count and the stream): per call, whether this
 #: launch builds the routed descriptors.
-_BUILD_DESCRIPTORS_SLOT = -8
+_BUILD_DESCRIPTORS_SLOT = -7
 
 
 def fill_bwd_launch_slots(args, x_shared, d_y_shared, schedule, weights, context, raw13, stream, metadata_count, alias_slots, build=0):

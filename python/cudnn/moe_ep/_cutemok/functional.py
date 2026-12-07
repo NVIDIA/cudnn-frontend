@@ -316,9 +316,6 @@ class CuteMoKWorkspace:
     # Hidden of the routed chain (x_buffer / combine_buffer / dY / dX rows); equals
     # hidden_size unless create_workspace(routed_hidden_size=...) was given.  None = "same as hidden_size".
     routed_hidden_size: int | None = None
-    # The megakernels' claim counters (cutedsl._task_claim.TASK_CLAIM_WORDS int32, one per kernel kind): zero
-    # once here, and every launch leaves its counter 0 again.  None: allocated on first use.
-    task_claims: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         if self.routed_hidden_size is None:
@@ -539,9 +536,6 @@ def create_workspace(
             "(NVLink multicast)"
         )
     barrier_target = torch.zeros(1, dtype=torch.int32, device=device)
-    from .cutedsl._task_claim import TASK_CLAIM_WORDS
-
-    task_claims = torch.zeros(TASK_CLAIM_WORDS, dtype=torch.int32, device=device)
 
     dist.barrier(group=group, async_op=True, device_ids=[device_index]).block_current_stream()
 
@@ -581,7 +575,6 @@ def create_workspace(
         barrier_buffer_ptrs=barrier_buffer_ptrs,
         barrier_buffer_multicast_ptr=barrier_buffer_multicast_ptr,
         barrier_target=barrier_target,
-        task_claims=task_claims,
     )
     # The megakernels' peer address tables: built here, never by a forward or backward (a graph capture).
     from .cutedsl._host_common import build_workspace_peer_tables

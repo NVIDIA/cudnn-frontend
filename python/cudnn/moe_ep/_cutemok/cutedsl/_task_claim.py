@@ -1,59 +1,44 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Atomic task claim of the persistent megakernels: the clusters number their compute tasks from one int32
-claim counter in global memory instead of Cluster Launch Control.  A communication cluster claims too, once its
-communication stream is done (the backward's Wgrad outlasts the communication).
+"""Ordered role and task claim of the persistent megakernels (claim-first; replaces Cluster Launch Control).
 
-CLC hands a running cluster the ID of a cluster that has not launched yet; neither which pending cluster it
-cancels nor the order in which the hardware launches clusters is specified, so a cluster can take a task whose
-inputs come from a lower-numbered task that no resident cluster holds -- every resident cluster then waits on
-a readiness counter that never moves.  A claim counter hands out 0, 1, 2, ... in the order of the claims: every
-task below a claimed one is already held by a running cluster.
+Every megakernel reserves two adjacent per-launch zeroed int32 counters at indices ``-3`` (``role_counter``) and
+``-2`` (``task_counter``) of an existing per-launch zeroed counter array, immediately before the communication
+stream's head word at index ``-1`` (no separate memset, no shared workspace counter, and concurrent streams calling
+``recompute_forward_context`` never race):
 
-Protocol (one thread of CTA rank 0 per claim, ``claim_and_broadcast``): ``atom.add`` on the counter returns
-the claim; ``st.async ... mbarrier::complete_tx::bytes`` writes it as a 16-byte response into every CTA of the
-cluster and completes CLAIM_RESPONSE_BYTES of transaction on each CTA's full barrier -- the transport the hardware
-uses for a Cluster Launch Control response, so ``ClaimPipeline`` (CUTLASS's PipelineClcFetchAsync: its full / empty
-barriers, ``producer_acquire`` arming the expected bytes,
-``consumer_wait`` / ``consumer_release``) stays as it is.  A claim below the launch's task count names a task;
-the first claim at or past it stops the cluster.
+* **Role claim (``role_counter`` at index ``-3``, ``_task_claim_device.claim_role``)**: every cluster claims its
+  unique launch-arrival index ``role`` once at kernel entry.  Indices ``[0, comm_clusters)`` are the communication
+  roles (so the first ``comm_clusters`` clusters that physically start on SMs always run communication, regardless
+  of hardware cluster launch order); indices ``[comm_clusters, true_clusters)`` are active compute clusters; indices
+  ``>= true_clusters`` skip TMEM/pipeline setup and exit immediately.
+* **Task claim (``task_counter`` at index ``-2``, ``_task_claim_device.claim_and_broadcast``)**: compute clusters
+  (and communication clusters with ``COMM_CLUSTERS_CLAIM = True`` once their communication stream finishes) claim
+  compute tasks ``0, 1, ..., true_tasks - 1`` monotonically from ``task_counter`` (``logical_cluster =
+  comm_clusters + claim``).  Keeping ``role_counter`` and ``task_counter`` disjoint ensures that a communication
+  cluster whose stream finishes early (for example ``num_tokens == 0`` or single-macrobatch ``epilogue_combine``)
+  can immediately join compute without ever stealing an unclaimed communication role or decoding a negative task
+  index.
 
-Reset: every cluster of the grid makes exactly one failing claim (its last), so a launch makes exactly
-``tasks + clusters`` claims and the claim that returns ``tasks + clusters - 1`` is the last access to the counter
-in the launch: every other cluster has made its failing claim before it, and a cluster that took a smaller task
-and is still running its tile never touches the counter again.  That claim stores 0, so the counter is 0 at every
-launch boundary without a memset (CUDA graphs replay the launch as it is).  Every cluster of the grid -- a
-communication cluster after its stream -- has to claim at least once for the count to hold: the grids are sized to
-the resident cluster capacity (``resident_clusters``), never past it, so within an uncontended SM partition no
-cluster waits for another to exit.
+Progress guarantee: role claims happen only in running clusters and are strictly increasing, so the first
+``comm_clusters`` resident clusters always take all communication roles before any compute cluster starts.  Compute
+tasks are claimed monotonically from ``task_counter`` starting at 0, so every producer task below a claimed compute
+task is already held by a running cluster or completed.  Thus the launch makes forward progress whenever at least
+``comm_clusters + 1`` clusters (``num_comm_sms + 2`` SMs) can be resident at once, even if independent work on
+another stream temporarily holds SMs and causes out-of-order hardware cluster launches (work on another stream that
+holds SMs can only delay progress unless that work waits on this kernel).
 
-Residency assumption: ``resident_clusters`` queries the hardware occupancy capacity of the stream's device or
-Green Context SM partition, not a dynamic SM reservation.  Because communication roles are assigned by physical
-``cluster_idx < comm_clusters`` and producer/consumer progress requires all launched clusters to be co-resident,
-each megakernel expects exclusive use of its stream's device or Green Context SM partition while executing (do
-not overlap independent long-running kernels on the same SM partition; isolate concurrent work in a separate
-Green Context).
+Grids are sized to ``min(capacity_clusters, resident_clusters)`` (stream- and Green-Context-aware via
+``cuOccupancyMaxActiveClusters``): under uncontended execution all clusters are co-resident and communication
+clusters switch in-place to compute; under partial SM contention, the first ``comm_clusters + 1``+ clusters make
+progress immediately and queued clusters join compute (or exit immediately if work is done) as SMs free.
 
 Host side (no CUTLASS import); the device operations are in ``_task_claim_device``.
 """
 
 #: Bytes of one claim response, which ClaimPipeline's full barriers expect.
 CLAIM_RESPONSE_BYTES = 16
-
-#: The workspace claim buffer: one counter per kernel that claims (TASK_CLAIM_SLOTS), each at the start of its own
-#: 16 bytes -- the kernels take the counter as a tensor whose data they assume 16-byte aligned.
-TASK_CLAIM_STRIDE = 4
-TASK_CLAIM_SLOTS = {
-    "bf16_fwd": 0,
-    "bf16_fwd_shared_fc1": 1,
-    "bf16_bwd": 2,
-    "mxfp8_fwd": 3,
-    "mxfp8_fwd_shared_fc1": 4,
-    "mxfp8_bwd": 5,
-}
-TASK_CLAIM_WORDS = TASK_CLAIM_STRIDE * 8
-assert len(TASK_CLAIM_SLOTS) <= TASK_CLAIM_WORDS // TASK_CLAIM_STRIDE
 
 
 _RESIDENT_CLUSTERS = {}
@@ -152,11 +137,9 @@ def _resolve_stream_and_context(device_index: int, stream):
 def resident_clusters(device, cluster_size: int, stream=None) -> int:
     """Clusters of ``cluster_size`` CTAs (one CTA per SM, the megakernels' shared memory) the device/context
     holds at once: ``cuOccupancyMaxActiveClusters`` through CUTLASS's ``HardwareInfo`` on the launch ``stream``
-    (respecting green-context SM partitions), cached per ``(device, cluster_size, partition_key)``.  This reports
-    partition capacity rather than reserving SMs at runtime, so callers must give the megakernel exclusive use of
-    that device or Green Context SM partition while it runs.  Never silently falls back to
-    ``SM_count // cluster_size`` or omits ``stream=``, and refuses cold occupancy queries during CUDA Graph
-    capture."""
+    (respecting green-context SM partitions), cached per ``(device, cluster_size, partition_key)``.  Never
+    silently falls back to ``SM_count // cluster_size`` or omits ``stream=``, and refuses cold occupancy queries
+    during CUDA Graph capture."""
     import inspect
     import torch
     from cuda.bindings import driver as cuda
@@ -194,49 +177,7 @@ def resident_clusters(device, cluster_size: int, stream=None) -> int:
     return value
 
 
-def task_claims(workspace, device):
-    """The workspace's claim counters (TASK_CLAIM_WORDS int32, zero once at allocation; every launch leaves its
-    counter 0).  ``create_workspace`` allocates them; a workspace built otherwise gets them on first use."""
-    import torch
-
-    claims = getattr(workspace, "task_claims", None)
-    if claims is None:
-        claims = torch.zeros(TASK_CLAIM_WORDS, dtype=torch.int32, device=device)
-        try:
-            workspace.task_claims = claims
-        except AttributeError:
-            pass
-        return claims
-    target_device = torch.device(device)
-    if target_device.type == "cuda" and target_device.index is None:
-        target_device = torch.device("cuda", torch.cuda.current_device())
-    if (
-        type(claims) is not torch.Tensor
-        or not claims.is_cuda
-        or claims.device != target_device
-        or claims.dtype != torch.int32
-        or claims.ndim != 1
-        or not claims.is_contiguous()
-        or claims.numel() < TASK_CLAIM_WORDS
-        or claims.data_ptr() % 16
-    ):
-        raise ValueError(f"workspace.task_claims must be a contiguous 16-byte aligned CUDA int32[>= {TASK_CLAIM_WORDS}] tensor on {target_device}")
-    return claims
-
-
-def task_claim_counter(workspace, device, kernel: str):
-    """The one-element claim counter of ``kernel`` (a TASK_CLAIM_SLOTS key) in the workspace's claim buffer, 16-byte
-    aligned (the buffer is a fresh allocation)."""
-    word = TASK_CLAIM_SLOTS[kernel] * TASK_CLAIM_STRIDE
-    return task_claims(workspace, device)[word : word + 1]
-
-
 __all__ = [
     "CLAIM_RESPONSE_BYTES",
-    "TASK_CLAIM_SLOTS",
-    "TASK_CLAIM_STRIDE",
-    "TASK_CLAIM_WORDS",
     "resident_clusters",
-    "task_claim_counter",
-    "task_claims",
 ]

@@ -79,7 +79,7 @@ Y_DONE_ROW_BLOCK: Final = 128
 _CODEGEN_EPOCH: Final = (
     "runtime-geometry-linear-expert-dsl48-v2-epsize-runtime-clc-drain-lane0-geomparams-backoff-taskdecode"
     "-commworkerinterleave-swapab-stm2-epicombine-tail-clip-role-elif-pfentry-commtileshape-commwarpslot"
-    "-commoneloop-deadprune-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s"
+    "-commoneloop-deadprune-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s-claimrole2"
 )
 _ABI_EPOCH: Final = "persistent-bf16-nine-output-five-counter-v1"
 
@@ -420,7 +420,7 @@ def persistent_bf16_counter_lengths(
         hidden_row_block_ready=shared_row_blocks + routed_row_blocks,
         x_routed_ready=capacity_minis,
         y_routed_ready=capacity_minis,
-        y_routed_done=schedule_capacity // Y_DONE_ROW_BLOCK + 1,  # + the communication task stream's head
+        y_routed_done=schedule_capacity // Y_DONE_ROW_BLOCK + 3,  # + role (-3), task (-2), comm stream head (-1)
     )
 
 
@@ -919,7 +919,7 @@ def _mega_call_arguments(
     build_descriptors: int = 1,
     shared_fc1_only: bool = False,
 ) -> tuple[tuple[object, ...], dict[str, object]]:
-    from ._task_claim import resident_clusters, task_claim_counter
+    from ._task_claim import resident_clusters
 
     max_clusters = resident_clusters(workspace.device, CLUSTER_SIZE, stream=stream)
     if not shared_fc1_only and max_clusters <= plan.num_comm_sms // CLUSTER_SIZE:
@@ -955,9 +955,6 @@ def _mega_call_arguments(
             "build_descriptors": build_descriptors,
             "up_row_offset": up_row_offset,
             "situ_beta": (0.0, 0.0) if situ_beta is None else situ_beta,
-            # The claim counter of this launch kind (the shared-FC1-only launch has its own: it may run
-            # beside a forward) and the device's resident clusters (_task_claim).
-            "task_claim": task_claim_counter(workspace, workspace.device, "bf16_fwd_shared_fc1" if shared_fc1_only else "bf16_fwd"),
             "max_clusters": max_clusters,
         },
     )
@@ -1268,7 +1265,6 @@ def forward_bf16(
         sources = (
             workspace.x_buffer,
             workspace.combine_buffer,
-            *((workspace.task_claims,) if getattr(workspace, "task_claims", None) is not None else ()),
             *(tables or ()),
         )
         schedule_tensors = _schedule_tensors(schedule)
@@ -1441,8 +1437,9 @@ def compile_forward_bf16(
     routed_weight = placeholder if split_weights else placeholder.unsqueeze(0)  # [N, K] or [E, N, K]
     weights = (placeholder, routed_weight, placeholder, routed_weight, placeholder, routed_weight)
     zero = torch.zeros(4, dtype=torch.int32, device=device)[:1]
+    zero3 = torch.zeros(4, dtype=torch.int32, device=device)[:3]
     schedule = SimpleNamespace(peer_rank=zero, peer_token_idx=zero, num_tokens=zero, tokens_per_expert=zero, valid_tokens_per_expert=zero)
-    state = PersistentBf16State(*(placeholder,) * 9, *(zero,) * 5)
+    state = PersistentBf16State(*(placeholder,) * 9, *(zero,) * 4, zero3)
     task_decode = select_task_decode(num_local_experts)
     is_clamped, is_situ = bool(is_clamped), bool(is_situ)
     key = _persistent_executor_key(
@@ -1538,14 +1535,27 @@ def shared_fc1_bf16(workspace, x_shared, shared_gate_weights, shared_up_weights,
     routed_weight = placeholder.unsqueeze(0)  # [E, N, K] with one expert
     weights = (shared_gate_weights, routed_weight, shared_up_weights, routed_weight, placeholder, routed_weight)
     outputs = tuple(torch.empty(shared_shape, dtype=torch.bfloat16, device=device) for _ in range(3))
-    # One zeroed allocation on the current stream: a word that stands in for every schedule tensor and routed
-    # counter, then, 16-byte aligned as the ABI assumes, hidden_row_block_ready -- the one counter a shared FC1
-    # epilogue arrives on.
-    words = torch.zeros(4 + tokens // HIDDEN_ROW_BLOCK, dtype=torch.int32, device=device)
+    # One zeroed allocation on the current stream, each part 16-byte aligned: a zero word for unused schedule/routed
+    # counters; this launch's y_routed_done (words[4:7], holding the per-call role/task claim counters so concurrent
+    # streams calling recompute_forward_context never share them); then hidden_row_block_ready.
+    words = torch.zeros(8 + tokens // HIDDEN_ROW_BLOCK, dtype=torch.int32, device=device)
     zero = words[:1]
     schedule = SimpleNamespace(peer_rank=zero, peer_token_idx=zero, num_tokens=zero, tokens_per_expert=zero, valid_tokens_per_expert=zero)
     state = PersistentBf16State(
-        placeholder, outputs[0], placeholder, outputs[1], placeholder, outputs[2], placeholder, placeholder, placeholder, zero, words[4:], zero, zero, zero
+        placeholder,
+        outputs[0],
+        placeholder,
+        outputs[1],
+        placeholder,
+        outputs[2],
+        placeholder,
+        placeholder,
+        placeholder,
+        zero,
+        words[8:],
+        zero,
+        zero,
+        words[4:7],
     )
     task_decode = select_task_decode(plan.num_local_experts)
     key = _persistent_executor_key(

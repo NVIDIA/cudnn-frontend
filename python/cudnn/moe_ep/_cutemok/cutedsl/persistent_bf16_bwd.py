@@ -84,7 +84,7 @@ ROUTED_DTYPE = "bfloat16"
 _CODEGEN_EPOCH = (
     "bwd-runtime-geometry-dsl48-v2-epsize-runtime-smalltuple-commworkerinterleave-taskdecode-swiglupeek"
     "-onegeometry-commtileshape-commwarpslot-commoneloop-deadprune-v1-atomicclaim-taskstream"
-    "-expertcursor-table-commclaim-claimfix1"
+    "-expertcursor-table-commclaim-claimfix1-claimrole2"
 )
 
 _EXECUTOR_CACHE: dict[tuple[int, int, "PersistentBf16BwdPlan"], object] = {}
@@ -1075,17 +1075,17 @@ def _build_launch_plan(
 
 
 def _task_claim_args(workspace, config, stream=None) -> dict:
-    """The backward megakernel's claim counter in the workspace and the device's resident clusters
-    (``_task_claim``), which bound its grid; at least one compute cluster beside the communication ones."""
+    """The launch stream partition's resident clusters (``_task_claim``), which bound the grid; at least one compute
+    cluster beside the communication ones."""
 
-    from ._task_claim import resident_clusters, task_claim_counter
+    from ._task_claim import resident_clusters
 
     max_clusters = resident_clusters(workspace.device, CLUSTER_SIZE, stream=stream)
     if max_clusters <= config.num_comm_sms // CLUSTER_SIZE:
         raise ValueError(
             f"num_comm_sms={config.num_comm_sms} leaves no compute cluster: the device holds " f"{max_clusters} clusters of {CLUSTER_SIZE} CTAs at once"
         )
-    return dict(task_claim=task_claim_counter(workspace, workspace.device, "bf16_bwd"), max_clusters=max_clusters)
+    return dict(max_clusters=max_clusters)
 
 
 def _schedule_tensors(schedule) -> tuple[object, ...]:
@@ -1388,7 +1388,6 @@ def backward_bf16(
         sources = (
             workspace.x_buffer,
             workspace.d_y_buffer,
-            *((workspace.task_claims,) if getattr(workspace, "task_claims", None) is not None else ()),
             *(tables or ()),
             *(main_grad_storage_tables or ()),
         )

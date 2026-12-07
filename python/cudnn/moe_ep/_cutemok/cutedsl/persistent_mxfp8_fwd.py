@@ -79,14 +79,14 @@ Y_DONE_ROW_BLOCK: Final = 128
 _CODEGEN_EPOCH: Final = (
     "mxfp8-fwd-ab6-acc1-sf6-tmem-slots-dsl48"
     "-v5-comm-stream-32x256-warps7-buffers2-groups4-warpquant-swiglu-split-quant-fusedfc1-bf16gateup-commoneloop"
-    "-no-hidden-t-deadprune-episkip3-earlyacc-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s"
+    "-no-hidden-t-deadprune-episkip3-earlyacc-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s-claimrole2"
 )
 _ABI_EPOCH: Final = "persistent-mxfp8-eleven-output-five-counter-stream-head-bf16-gate-up-v5"
 # gate_up_context="mxfp8": the e4m3 / scale Gate / Up context (the thirteen-output kernel).
 _CODEGEN_EPOCH_E4M3_CONTEXT: Final = (
     "mxfp8-fwd-ab6-acc1-sf6-tmem-slots-dsl48"
     "-v5-comm-stream-32x256-warps7-buffers2-groups4-warpquant-swiglu-split-quant-fusedfc1-commoneloop"
-    "-deadprune-episkip3-earlyacc-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s"
+    "-deadprune-episkip3-earlyacc-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-fwd3s-claimrole2"
 )
 _ABI_EPOCH_E4M3_CONTEXT: Final = "persistent-mxfp8-thirteen-output-five-counter-stream-head-v4"
 # The routed Gate / Up context precision (CuteMoKConfig.gate_up_context): "mxfp8" (default) keeps
@@ -326,9 +326,9 @@ def dynamic_layout_tensor(tensor):
     return from_dlpack(tensor, assumed_align=16, enable_tvm_ffi=True).mark_layout_dynamic(leading_dim=leading)
 
 
-# x_routed_ready carries one extra element after the minibatch counters: the communication task stream's head word
-# (the next block number, taken by atomic add), zeroed with the counters.
-STREAM_HEAD_WORDS = 1
+# x_routed_ready carries three extra elements after the minibatch counters, zeroed with the counters: the
+# claim-first role counter (-3), task counter (-2), and the communication task stream's head word (-1).
+STREAM_HEAD_WORDS = 3
 
 
 def _packed_offsets(lengths: tuple[int, ...]) -> tuple[list[int], int]:
@@ -358,14 +358,15 @@ def packed_int32_views(lengths: tuple[int, ...], device, storage=None) -> tuple[
         or storage.dtype != torch.int32
         or storage.device != device
         or storage.ndim != 1
+        or not storage.is_contiguous()
         or storage.numel() < total
         or storage.data_ptr() % 16
     ):
-        raise ValueError(f"counters must be a 16-byte aligned int32 [>= {total}] tensor on {device}")
+        raise ValueError(f"counters must be a contiguous 16-byte aligned int32 [>= {total}] tensor on {device}")
     else:
         storage[:total].zero_()
-    # as_strided rather than narrow: the same views at a lower host cost.
-    return storage, tuple(storage.as_strided((length,), (1,), offset) for offset, length in zip(offsets, lengths, strict=True))
+    # narrow preserves storage.storage_offset() when the caller passes a sliced counter buffer.
+    return storage, tuple(storage.narrow(0, offset, length) for offset, length in zip(offsets, lengths, strict=True))
 
 
 def leading_view(storage, shape, dtype, device, name: str, *, align: int = 16):
@@ -1252,7 +1253,7 @@ def _mega_call_arguments(
     stream,
     shared_fc1_only: bool = False,
 ) -> tuple[tuple[object, ...], dict[str, object]]:
-    from ._task_claim import resident_clusters, task_claim_counter
+    from ._task_claim import resident_clusters
 
     max_clusters = resident_clusters(workspace.device, 2, stream=stream)
     if not shared_fc1_only and max_clusters <= plan.num_comm_sms // 2:
@@ -1279,9 +1280,6 @@ def _mega_call_arguments(
             "num_comm_sms": plan.num_comm_sms,
             "swiglu_limit": swiglu_limit_value,
             "stream": stream,
-            # The claim counter of this launch kind (the shared-FC1-only launch has its own) and the device's
-            # resident clusters (_task_claim); make_mega_args_mxfp8 places them in the ABI.
-            "task_claim": task_claim_counter(workspace, workspace.device, "mxfp8_fwd_shared_fc1" if shared_fc1_only else "mxfp8_fwd"),
             "max_clusters": max_clusters,
         },
     )
@@ -1406,7 +1404,6 @@ def forward_mxfp8(
         fast_sources = (
             workspace.x_buffer,
             workspace.combine_buffer,
-            *((workspace.task_claims,) if getattr(workspace, "task_claims", None) is not None else ()),
             *(tables or ()),
         )
         fast_extra = (
@@ -1700,7 +1697,6 @@ def _forward_mxfp8_full(
         fast_sources = (
             workspace.x_buffer,
             workspace.combine_buffer,
-            *((workspace.task_claims,) if getattr(workspace, "task_claims", None) is not None else ()),
             *(routed_storage_tables or ()),
         )
         fast_extra = (
@@ -2209,18 +2205,19 @@ def shared_fc1_mxfp8(workspace, x_shared, shared_gate_weights, shared_up_weights
             has_shared=False,
         )
     outputs = tuple(torch.empty((tokens, intermediate), dtype=torch.bfloat16, device=device) for _ in range(3))
-    # One zeroed allocation on the current stream: a word that stands in for every schedule tensor, and the two
-    # counters the shared tasks use -- gate_up_tile_ready (Gate / Up arrive, SwiGLU waits) and
-    # hidden_row_block_ready (SwiGLU arrives).
+    # One zeroed allocation on the current stream: a word for unused schedule tensors; this launch's own
+    # x_routed_ready (whose indices -3 / -2 are the per-call role / task claim counters so concurrent streams
+    # calling recompute_forward_context never race); and the two shared-task counters.
     shared_row_blocks = tokens // HIDDEN_ROW_BLOCK
-    _, (zero, gate_up_tile_ready, hidden_row_block_ready) = packed_int32_views(
-        (1, shared_row_blocks * -(-intermediate // FC1_LOGICAL_N), shared_row_blocks), device
+    _, (zero, x_routed_ready, gate_up_tile_ready, hidden_row_block_ready) = packed_int32_views(
+        (1, placeholders.x_routed_ready.numel(), shared_row_blocks * -(-intermediate // FC1_LOGICAL_N), shared_row_blocks), device
     )
     state = replace(
         placeholders,
         gate_shared=outputs[0],
         up_shared=outputs[1],
         hidden_shared=outputs[2],
+        x_routed_ready=x_routed_ready,
         gate_up_tile_ready=gate_up_tile_ready,
         hidden_row_block_ready=hidden_row_block_ready,
     )

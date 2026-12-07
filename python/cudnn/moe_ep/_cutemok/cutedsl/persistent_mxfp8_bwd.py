@@ -78,7 +78,7 @@ _CODEGEN_EPOCH: Final = (
     "-v7-stream-all-macrobatches-32x256-warps7-buffers2-groups4-dy-warpquant"
     "-tma-desc-gmem-wgrad-valid-end-swiglu-split-quant-bf16gateup-wgrad-segment-order"
     "-ring-slots-one-stream-segment-wgrad-commoneloop-dswiglu-epilogue-stream-interleave"
-    "-deadprune-s2-wgrad3to1-replay2to1-episkip3-fusedsharedswiglu-coalescedsct-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1"
+    "-deadprune-s2-wgrad3to1-replay2to1-episkip3-fusedsharedswiglu-coalescedsct-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-claimrole2"
 )
 _ABI_EPOCH: Final = "persistent-mxfp8-bwd-eighteen-output-twelve-counter-four-metadata-one-stream-head" "-tensormaps38-bf16-gate-up-context-v11"
 # The backward of a gate_up_context="mxfp8" forward (the e4m3 / scale Gate / Up context).
@@ -87,7 +87,7 @@ _CODEGEN_EPOCH_E4M3_CONTEXT: Final = (
     "-v7-stream-all-macrobatches-32x256-warps7-buffers2-groups4-dy-warpquant"
     "-tma-desc-gmem-wgrad-valid-end-swiglu-split-quant-wgrad-segment-order"
     "-ring-slots-one-stream-segment-wgrad-commoneloop-fuseddswiglu"
-    "-stream-interleave-deadprune-s2-wgrad3to1-episkip3-coalescedsct-bf16replay-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1"
+    "-stream-interleave-deadprune-s2-wgrad3to1-episkip3-coalescedsct-bf16replay-atomicclaim-v1-taskstream-expertcursor-table-commclaim-claimfix1-claimrole2"
 )
 _ABI_EPOCH_E4M3_CONTEXT: Final = "persistent-mxfp8-bwd-eighteen-output-twelve-counter-four-metadata" "-one-stream-head-tensormaps38-v10"
 
@@ -303,7 +303,7 @@ def mxfp8_bwd_counter_lengths(
     column_blocks = -(-intermediate_size // 256)  # an I % 256 != 0 tail is one more tile
     return (
         macrobatches,
-        minibatches + macrobatches,  # + trailing stream head words (the CuTe DSL stream uses the last word)
+        minibatches + macrobatches + 2,  # + role (-3), task (-2), and comm stream head (-1)
         (shared_row_blocks + routed_row_blocks) * column_blocks,
         shared_row_blocks + routed_row_blocks,
         minibatches,
@@ -1166,7 +1166,6 @@ def backward_mxfp8(
             workspace.d_x_routed_buffer,
             workspace.router_weight_buffer,
             workspace.d_router_weight_buffer,
-            *((workspace.task_claims,) if getattr(workspace, "task_claims", None) is not None else ()),
             *(routed_storage_tables or ()),
             *(main_grad_storage_tables or ()),
         )
@@ -1987,7 +1986,6 @@ def _backward_mxfp8_full(
         workspace.d_x_routed_buffer,
         workspace.router_weight_buffer,
         workspace.d_router_weight_buffer,
-        *((workspace.task_claims,) if getattr(workspace, "task_claims", None) is not None else ()),
         *(routed_storage_tables or ()),
         *(main_grad_storage_tables or ()),
     )

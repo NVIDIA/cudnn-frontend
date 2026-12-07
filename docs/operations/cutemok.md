@@ -124,24 +124,27 @@ caller-buffer `forward_execute` / `backward_execute` or full shared-FC1 recomput
 expects non-zero router weights on selected routes) or BF16 (handles arbitrary
 including zero router weights on selected routes).
 
-Scheduling notes: all four megakernels launch at most the resident cluster
-capacity of the launch stream's device or Green Context SM partition
-(`min(capacity_clusters, max_clusters)`) and claim compute tasks from a single
-monotonic atomic counter (self-resetting on the final failing claim, so no
-per-launch memset is needed and CUDA graphs replay safely), rather than Cluster
-Launch Control (CLC). Within an uncontended SM partition, CLC can still hand a
-running cluster an unlaunched higher-numbered task ahead of its lower-numbered
-producer, causing a resident-cluster deadlock on readiness counters; monotonic
-atomic claims ensure every earlier producer is already held by a running
-cluster. Note that the occupancy query reports partition capacity rather than
-reserving SMs at runtime, and communication roles are assigned to physical
-clusters (`cluster_idx < comm_clusters`), so the progress guarantee requires
-exclusive use of the stream's device or Green Context SM partition while a
-megakernel is executing; in multi-stream stacks, isolate independent concurrent
-GPU work in a separate Green Context rather than sharing the same SM partition.
-The forward uses a 3-stage task order
-(`shared FC1 -> routed -> shared Down`) and both forward and backward allow
-communication clusters to join compute tasks once their transfer stream completes.
+Scheduling notes: all four megakernels replace Cluster Launch Control (CLC) with
+claim-first dynamic role and task scheduling using two disjoint per-launch zeroed
+counters embedded in each launch's existing counter array (`role_counter` at
+index `-3` and `task_counter` at index `-2`, right before the communication
+stream's head word at index `-1`). Every cluster claims its launch-arrival role
+from `role_counter` at entry: the first `comm_clusters` clusters to physically
+start on SMs always run communication, regardless of hardware cluster launch
+order; compute clusters (and communication clusters once their transfer stream
+completes, `COMM_CLUSTERS_CLAIM = True`) claim compute tasks monotonically from
+the disjoint `task_counter`; excess clusters (`role >= true_clusters`) skip
+TMEM/pipeline setup and exit immediately. Grids are sized to
+`min(capacity_clusters, max_clusters)` via stream- and Green-Context-aware
+occupancy (`cuOccupancyMaxActiveClusters`). Forward/backward progress holds
+whenever at least `num_comm_sms + 2` SMs (`comm_clusters + 1` clusters) can be
+resident in the launch stream's partition (independent work on another stream
+holding SMs can only delay progress unless it waits on this kernel). Each launch
+uses its own zeroed counter array, so CUDA graphs replay safely and concurrent
+streams calling `recompute_forward_context` never race. The forward uses a
+3-stage task order (`shared FC1 -> routed -> shared Down`) and both forward and
+backward allow communication clusters to join compute tasks once their transfer
+stream completes.
 If `MOK_CUTEDSL_CACHE_DIR` is set to enable persistent compiled-executor caching,
 point it only to a private directory writable exclusively by the current user.
 

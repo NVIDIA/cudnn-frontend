@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device operations of the atomic task claim (protocol: ``_task_claim``)."""
+"""Device operations of the claim-first role and task scheduler (protocol: ``_task_claim``)."""
 
+import cutlass.cute as cute
 import cutlass.pipeline as _pipeline
 from cutlass import Int32, Int64
 from cutlass._mlir.dialects import llvm
@@ -19,16 +20,90 @@ ClaimPipeline = _pipeline.PipelineClcFetchAsync
 
 
 @dsl_user_op
-def claim_and_broadcast(counter_address: Int64, response, full_barrier, last_claim: Int32, cluster_size: int, *, loc=None, ip=None) -> Int32:
+def _cluster_sync_release_acquire(*, loc=None, ip=None) -> None:
+    """``barrier.cluster.arrive.release`` + ``barrier.cluster.wait.acquire`` (non-aligned)."""
+    llvm.inline_asm(
+        None,
+        [],
+        "barrier.cluster.arrive.release;\nbarrier.cluster.wait.acquire;",
+        "~{memory}",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _atom_add_and_broadcast_role(counter_address: Int64, role_slot, cluster_size: int, *, loc=None, ip=None) -> None:
+    """One thread of CTA rank 0: atomically claim the cluster's role index from ``counter_address`` and store it into
+    every CTA's dedicated ``role_slot`` in distributed shared memory."""
+    lines = [
+        "{",
+        ".reg .b32 ticket, dst;",
+        "atom.relaxed.gpu.global.add.s32 ticket, [$0], 1;",
+    ]
+    for rank in range(cluster_size):
+        lines += [
+            f"mapa.shared::cluster.u32 dst, $1, {rank};",
+            "st.shared::cluster.s32 [dst], ticket;",
+        ]
+    lines.append("}")
+    llvm.inline_asm(
+        None,
+        [
+            Int64(counter_address).ir_value(loc=loc, ip=ip),
+            role_slot.toint(loc=loc, ip=ip).ir_value(),
+        ],
+        "\n".join(lines),
+        "l,r,~{memory}",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_volatile_shared_i32(slot, *, loc=None, ip=None) -> Int32:
+    result = llvm.inline_asm(
+        T.i32(),
+        [slot.toint(loc=loc, ip=ip).ir_value()],
+        "ld.volatile.shared.s32 $0, [$1];",
+        "=r,r,~{memory}",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(result)
+
+
+@cute.jit
+def claim_role(counter_address: Int64, role_slot, cta_rank: Int32, thread: Int32, cluster_size: int) -> Int32:
+    """Every thread of every CTA in the cluster: claim this cluster's unique launch-arrival role index from the
+    per-launch zeroed ``role_counter`` at ``counter_address`` and return the same warp-uniform Int32 in every CTA.
+
+    The first cluster barrier guarantees every CTA of the cluster is running before CTA 0 writes into peers'
+    ``role_slot``; the second publishes the claimed role cluster-wide.  ``role_slot`` is a dedicated 4-byte shared
+    memory word (disjoint from ``claim_response``) written once per launch."""
+    _cluster_sync_release_acquire()
+    if cta_rank == Int32(0):
+        if thread == Int32(0):
+            _atom_add_and_broadcast_role(counter_address, role_slot, cluster_size)
+    _cluster_sync_release_acquire()
+    return cute.arch.make_warp_uniform(_ld_volatile_shared_i32(role_slot))
+
+
+@dsl_user_op
+def claim_and_broadcast(counter_address: Int64, response, full_barrier, cluster_size: int, *, loc=None, ip=None) -> Int32:
     """One thread of CTA rank 0: claim = the counter's old value after adding one (relaxed, GPU scope: only
     the counter's own order matters); store {claim, 0, 0, 0} into ``response`` of every CTA of the cluster with
     ``st.async``, completing CLAIM_RESPONSE_BYTES on that CTA's ``full_barrier`` (both are this CTA's shared
-    addresses, mapped to each rank); when the claim is ``last_claim``, store 0 back into the counter (see the
-    ``_task_claim`` docstring).  Returns the claim."""
+    addresses, mapped to each rank).  Returns the claim."""
     lines = [
         "{",
         ".reg .b32 one, zero, rsp, bar;",
-        ".reg .pred last;",
         "mov.b32 one, 1;",
         "mov.b32 zero, 0;",
         "atom.relaxed.gpu.global.add.s32 $0, [$1], one;",
@@ -39,21 +114,16 @@ def claim_and_broadcast(counter_address: Int64, response, full_barrier, last_cla
             f"mapa.shared::cluster.u32 bar, $3, {rank};",
             "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [rsp], {$0, zero, zero, zero}, [bar];",
         ]
-    lines += [
-        "setp.eq.s32 last, $0, $4;",
-        "@last st.relaxed.gpu.global.b32 [$1], zero;",
-        "}",
-    ]
+    lines.append("}")
     result = llvm.inline_asm(
         T.i32(),
         [
             Int64(counter_address).ir_value(loc=loc, ip=ip),
             response.toint(loc=loc, ip=ip).ir_value(),
             full_barrier.toint(loc=loc, ip=ip).ir_value(),
-            Int32(last_claim).ir_value(loc=loc, ip=ip),
         ],
         "\n".join(lines),
-        "=&r,l,r,r,r,~{memory}",
+        "=&r,l,r,r,~{memory}",
         has_side_effects=True,
         asm_dialect=0,
         loc=loc,
@@ -65,8 +135,7 @@ def claim_and_broadcast(counter_address: Int64, response, full_barrier, last_cla
 @dsl_user_op
 def read_claim(response, *, loc=None, ip=None) -> Int32:
     """The claim in this CTA's ``response`` (after the full barrier's phase completed), then
-    ``fence.proxy.async.shared::cta``: the read is ordered before the next claim's write into the slot, as
-    after a claim response."""
+    ``fence.proxy.async.shared::cta``: the read is ordered before the next claim's async write into the slot."""
     result = llvm.inline_asm(
         T.i32(),
         [response.toint(loc=loc, ip=ip).ir_value()],
@@ -80,15 +149,10 @@ def read_claim(response, *, loc=None, ip=None) -> Int32:
     return Int32(result)
 
 
-def claim_range(tasks, grid_clusters, comm_clusters, comm_clusters_claim: bool):
-    """(first claiming cluster, the claim that resets the counter) of a launch (``_task_claim``).  Every claiming
-    cluster ends with one failing claim, so the reset claim is tasks + claiming clusters - 1.
-    ``comm_clusters_claim`` (compile time, a kernel parameter): the communication clusters claim compute tasks too,
-    once their stream is done (first claiming cluster 0), or they do not (first claiming cluster ``comm_clusters``).
-    All four megakernels enable it: the backward kernels' Wgrad and the forward kernels' 3-stage shared-Down suffix
-    can outlast the communication stream."""
-    first = Int32(0) if comm_clusters_claim else Int32(comm_clusters)
-    return first, Int32(tasks) + Int32(grid_clusters) - first - Int32(1)
+def first_claiming_role(comm_clusters, comm_clusters_claim: bool) -> Int32:
+    """First role index that runs compute tasks: 0 when communication clusters join compute once their stream ends
+    (``comm_clusters_claim = True``, all four megakernels), or ``comm_clusters`` otherwise."""
+    return Int32(0) if comm_clusters_claim else Int32(comm_clusters)
 
 
-__all__ = ["ClaimPipeline", "claim_and_broadcast", "claim_range", "read_claim"]
+__all__ = ["ClaimPipeline", "claim_and_broadcast", "claim_role", "first_claiming_role", "read_claim"]

@@ -953,7 +953,7 @@ def counter_descriptors(plan: TaskPlan) -> tuple[TensorDescriptor, ...]:
         config.capacity_minibatches,
         config.capacity_minibatches,
         3 * config.num_local_experts * task_counts(config).wgrad_tile_tasks,
-        config.capacity_minibatches + 1,  # + the communication task stream's head (_bwd_dynamic_task_stream)
+        config.capacity_minibatches + 3,  # + role (-3), task (-2), comm stream head (-1)
     )
     return tuple(TensorDescriptor(name, (length,), "int32") for name, length in zip(COUNTER_NAMES, lengths))
 

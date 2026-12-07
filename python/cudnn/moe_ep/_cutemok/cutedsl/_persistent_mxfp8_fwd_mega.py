@@ -113,7 +113,7 @@ from ._comm_stream import (
 )
 from ._arch import COMPILE_OPTIONS
 from ._host_common import TAIL_WIDTH, row_major_view
-from ._task_claim_device import ClaimPipeline, claim_and_broadcast, claim_range, read_claim
+from ._task_claim_device import ClaimPipeline, claim_and_broadcast, claim_role, first_claiming_role, read_claim
 from .task_stream_spec import LAST_MACRO_FIRST, Section, StreamSpec
 from ._mxfp8_fwd_base import (
     CLUSTER_SHAPE,
@@ -589,6 +589,7 @@ _CURSOR_BANK_WORDS = (THREADS_PER_CTA // 32) * _WARP_BANK_WORDS
 class _SharedStorageMxfp8:
     claim_mbarriers: cute.struct.MemRange[cutlass.Int64, 2]
     claim_response: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]
+    claim_role_slot: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 1], 4]
     ab_full: cute.struct.MemRange[cutlass.Int64, 6]
     ab_empty: cute.struct.MemRange[cutlass.Int64, 6]
     sf_full: cute.struct.MemRange[cutlass.Int64, 6]  # the scale ring's barriers
@@ -628,7 +629,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
     stream_lane_terms_in_32bit = True
     SHARED_MXFP8: bool = False
 
-    # The communication clusters claim compute tasks once their stream is done (_task_claim_device.claim_range):
+    # The communication clusters claim compute tasks once their stream is done (_task_claim_device.first_claiming_role):
     # with the 3-stage stream (shared FC1 -> routed -> shared Down), shared Down runs after the last routed Down
     # and can outlast the final combine, so joining communication clusters help finish shared Down (matching backward).
     COMM_CLUSTERS_CLAIM = True
@@ -2127,9 +2128,6 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         # SiTU-GLU's two betas; unread unless is_situ.
         situ_beta1: Float32,
         situ_beta2: Float32,
-        # This kernel's claim counter (_task_claim: one int32, 0 between launches) and the clusters the
-        # device holds at once, which the grid does not exceed.
-        task_claim: cute.Tensor,
         max_clusters: Int32,
         stream: cuda.CUstream,
     ):
@@ -2185,7 +2183,6 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             situ_beta1,
             situ_beta2,
             build_descriptors,
-            task_claim,
             max_clusters,
         )
 
@@ -2242,7 +2239,6 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         situ_beta1,
         situ_beta2,
         build_descriptors,
-        task_claim,
         max_clusters,
         shared_mxfp8_extras=None,
     ):
@@ -2487,7 +2483,6 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             collective.epi_smem_layout_staged,
             collective.epi_tile,
             swiglu_layout,
-            task_claim,
             grid_clusters,
             collective.cluster_layout_vmnk,
             x_peer_table,
@@ -2711,7 +2706,6 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         d_layout: cute.ComposedLayout,
         epi_tile: cute.Tile,
         swiglu_layout: cute.ComposedLayout,
-        task_claim: cute.Tensor,
         grid_clusters: Int32,
         cluster_layout_vmnk: cute.Layout,
         x_peer_table: cute.Tensor,
@@ -2764,7 +2758,6 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
         thread = cute.arch.thread_idx()[0]
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-        cluster_index = cute.arch.make_warp_uniform(cute.arch.cluster_idx()[0])
         num_tokens = num_tokens_tensor[0]
         # x_routed's width is the routed chain's hidden (``shared_hidden_size`` the shared expert's); both are runtime.
         routed_hidden_size = Int32(x_routed.shape[1])
@@ -2780,16 +2773,16 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             self._stream_spec(), stream_counts, Int32(num_tokens), Int32(macrobatch_size), Int32(minibatch_size), Int32(0), Int32(0)
         )
         true_clusters = Int32(comm_clusters) + _task_stream.stream_total_tasks(self._stream_spec(), stream_counts, stream_shape, None)
-        # The atomic claim (_task_claim): claims 0 .. true_tasks - 1 are the compute tasks in order; every claiming
-        # cluster (COMM_CLUSTERS_CLAIM: the communication clusters too) ends with one failing claim, and the last claim
-        # of the launch resets the counter (_task_claim_device.claim_range).
+        # Claim-first (_task_claim): every cluster claims its role from x_routed_ready[-3] (per-launch zeroed),
+        # and compute tasks 0..true_tasks-1 are claimed monotonically from x_routed_ready[-2] (disjoint from
+        # role_counter so a communication cluster finishing early never steals an unclaimed communication role).
         true_tasks = true_clusters - Int32(comm_clusters)
-        first_claimer, last_claim = claim_range(true_tasks, grid_clusters, comm_clusters, self.COMM_CLUSTERS_CLAIM)
-        # Every cluster of the grid runs (no capacity tail is launched); a claiming one has to claim, at least the one
-        # failing claim the counter's reset counts on, even with no task left.  Kept as a branch so the
-        # body's structure (and its staged regions) is that of the earlier grid-per-task version.
-        if cluster_index < grid_clusters:
-            storage = utils.SmemAllocator().allocate(_SharedStorageMxfp8)
+        first_claimer = first_claiming_role(comm_clusters, self.COMM_CLUSTERS_CLAIM)
+        storage = utils.SmemAllocator().allocate(_SharedStorageMxfp8)
+        role_counter = Int64((x_routed_ready.iterator + (x_routed_ready.shape[0] - Int32(3))).toint())
+        claim_counter = Int64((x_routed_ready.iterator + (x_routed_ready.shape[0] - Int32(2))).toint())
+        role = claim_role(role_counter, storage.claim_role_slot.data_ptr(), cta_rank, thread, 2)
+        if role < true_clusters:
             arena = storage.arena.data_ptr().align(min_align=1024)
             # The routed GEMM tasks' expert lookup: this warp's expert cursors (_task_stream cursor bank; every warp
             # decodes the claims itself) over the expert table, which warp 0 builds after the communication below.
@@ -2865,7 +2858,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
             pipeline_init_wait(cluster_shape_mn=CLUSTER_SHAPE)
             stream_barriers = storage.stream_mbarriers.data_ptr()  # taken outside the if: a plain pointer value
             if cutlass.const_expr(not self.shared_fc1_only):
-                if cluster_index < Int32(comm_clusters):
+                if role < Int32(comm_clusters):
                     self._run_comm_prefix(
                         x_peer_table,
                         combine_peer_table,
@@ -2878,7 +2871,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                         y_routed_done,
                         stream_barriers,
                         arena,
-                        cluster_index,
+                        role,
                         cta_rank,
                         routed_hidden_size,
                         topk,
@@ -2926,20 +2919,19 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                 sSFA = cute.make_tensor(cute.recast_ptr(arena + gemm.A_BYTES + gemm.B_BYTES, dtype=Float8E8M0FNU), mxfp8_sfa_layout)
                 sSFB = cute.make_tensor(cute.recast_ptr(arena + gemm.A_BYTES + gemm.B_BYTES + mxgemm.SFA_BYTES, dtype=Float8E8M0FNU), mxfp8_sfb_layout)
             claim_response_ptr = storage.claim_response.data_ptr()
-            claim_counter = task_claim.iterator.toint()
             producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 1)
             consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
             active = Int32(1)
-            if cluster_index < first_claimer:
+            if role < first_claimer:
                 active = Int32(0)  # a communication cluster that does not claim (COMM_CLUSTERS_CLAIM)
-            # The first task is claimed too (_task_claim): CTA0/W5 claims and writes the claim into both CTAs'
-            # response slot; every warp of both CTAs reads it and releases the slot, as for every later claim.
+            # Every claiming cluster takes compute tasks 0..true_tasks-1 monotonically from ``claim_counter``
+            # (disjoint from ``role_counter``).
             logical_cluster = Int32(comm_clusters)
             if active != Int32(0):
                 if warp == Int32(5) and cta_rank == Int32(0):
                     claim_pipeline.producer_acquire(producer_state)
                     with cute.arch.elect_one():
-                        claim_and_broadcast(claim_counter, claim_response_ptr, claim_pipeline.producer_get_barrier(producer_state), last_claim, 2)
+                        claim_and_broadcast(claim_counter, claim_response_ptr, claim_pipeline.producer_get_barrier(producer_state), 2)
                     producer_state.advance()
                 claim_pipeline.consumer_wait(consumer_state)
                 claim = read_claim(claim_response_ptr)
@@ -3009,7 +3001,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                 if warp == Int32(5) and cta_rank == Int32(0):
                     claim_pipeline.producer_acquire(producer_state)
                     with cute.arch.elect_one():
-                        claim_and_broadcast(claim_counter, claim_response_ptr, claim_pipeline.producer_get_barrier(producer_state), last_claim, 2)
+                        claim_and_broadcast(claim_counter, claim_response_ptr, claim_pipeline.producer_get_barrier(producer_state), 2)
                     producer_state.advance()
                 is_swiglu_task = Int32(0)
                 if cutlass.const_expr(self.has_shared and not self.SHARED_MXFP8):
@@ -3576,7 +3568,7 @@ class _PersistentMxfp8FwdMega(_Mxfp8FwdBase):
                 logical_cluster = next_cluster
                 active = next_active
 
-            if cluster_index >= first_claimer:
+            if role >= first_claimer:
                 if warp == Int32(5) and cta_rank == Int32(0):
                     claim_pipeline.producer_tail(producer_state)
                 # Every warp of both CTAs has finished its tasks before either CTA frees TMEM and exits.
@@ -3648,8 +3640,7 @@ class _PersistentMxfp8FwdMegaE4m3Context(_PersistentMxfp8FwdMega):
         up_row_offset: Int32,  # a combined FC1's Up row offset, as in the base kernel
         situ_beta1: Float32,
         situ_beta2: Float32,  # SiTU-GLU's betas, as in the base kernel
-        task_claim: cute.Tensor,
-        max_clusters: Int32,  # the claim counter and resident clusters, as in the base kernel
+        max_clusters: Int32,  # resident clusters, as in the base kernel
         stream: cuda.CUstream,
     ):
         self._launch(
@@ -3704,7 +3695,6 @@ class _PersistentMxfp8FwdMegaE4m3Context(_PersistentMxfp8FwdMega):
             situ_beta1,
             situ_beta2,
             build_descriptors,
-            task_claim,
             max_clusters,
         )
 
@@ -4068,8 +4058,7 @@ class _PersistentMxfp8FwdMegaSharedMxfp8(_PersistentMxfp8FwdMega):
         up_row_offset: Int32,
         situ_beta1: Float32,
         situ_beta2: Float32,
-        task_claim: cute.Tensor,
-        max_clusters: Int32,  # the claim counter and resident clusters, as in the base kernel
+        max_clusters: Int32,  # resident clusters, as in the base kernel
         stream: cuda.CUstream,
     ):
         self._launch(
@@ -4124,7 +4113,6 @@ class _PersistentMxfp8FwdMegaSharedMxfp8(_PersistentMxfp8FwdMega):
             situ_beta1,
             situ_beta2,
             build_descriptors,
-            task_claim,
             max_clusters,
             shared_mxfp8_extras=(
                 shared_gate_weights_sc,
@@ -4209,8 +4197,7 @@ class _PersistentMxfp8FwdMegaE4m3ContextSharedMxfp8(_PersistentMxfp8FwdMegaE4m3C
         up_row_offset: Int32,
         situ_beta1: Float32,
         situ_beta2: Float32,
-        task_claim: cute.Tensor,
-        max_clusters: Int32,  # the claim counter and resident clusters, as in the base kernel
+        max_clusters: Int32,  # resident clusters, as in the base kernel
         stream: cuda.CUstream,
     ):
         self._launch(
@@ -4265,7 +4252,6 @@ class _PersistentMxfp8FwdMegaE4m3ContextSharedMxfp8(_PersistentMxfp8FwdMegaE4m3C
             situ_beta1,
             situ_beta2,
             build_descriptors,
-            task_claim,
             max_clusters,
             shared_mxfp8_extras=(
                 shared_gate_weights_sc,
@@ -4308,16 +4294,15 @@ def make_mega_args_mxfp8(
     routed_descriptors=None,
     build_descriptors: int = 1,
     launch: bool = False,
-    task_claim=None,
     max_clusters: int = 0,
     **kwargs,
 ):
     """``make_mega_args`` for ``_PersistentMxfp8FwdMega`` (and its ``SHARED_MXFP8`` subclasses when
-    ``shared_weight_scales`` is given).  ``task_claim`` is the kernel's one-element int32 claim counter and
-    ``max_clusters`` the clusters the device holds at once (``_task_claim``); the grid is sized by them."""
+    ``shared_weight_scales`` is given).  ``max_clusters`` is the resident cluster count of the launch stream's
+    partition (``_task_claim``)."""
 
-    if task_claim is None or max_clusters <= 0:
-        raise ValueError("the MXFP8 forward megakernel needs its claim counter and the device's resident cluster count")
+    if max_clusters <= 0:
+        raise ValueError("the MXFP8 forward megakernel needs the device's resident cluster count")
 
     def dynamic_tensor(tensor):
         return tensor if launch else dynamic_layout_tensor(tensor)
@@ -4388,7 +4373,6 @@ def make_mega_args_mxfp8(
             arguments["up_row_offset"] = scalar(up_row_offset)
             arguments["situ_beta1"] = situ_beta[0] if launch else Float32(situ_beta[0])
             arguments["situ_beta2"] = situ_beta[1] if launch else Float32(situ_beta[1])
-            arguments["task_claim"] = dynamic_tensor(row_major_view(task_claim))
             arguments["max_clusters"] = scalar(max_clusters)
     return arguments
 

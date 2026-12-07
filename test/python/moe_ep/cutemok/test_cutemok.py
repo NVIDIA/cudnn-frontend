@@ -294,8 +294,6 @@ def test_forward_backward(group, case):
     forward = cutemok_forward(x, top_experts, router_weights, *forward_shared, *forward_routed, plan=plan, config=config, swiglu_limit=limit)
     output, schedule, saved = forward
     assert isinstance(forward, TupleDict) and list(forward.keys()) == ["output", "schedule", "forward_context"]
-    torch.cuda.synchronize(device)
-    assert (plan.workspace.task_claims == 0).all(), f"forward left non-zero task_claims: {plan.workspace.task_claims.tolist()}"
     grads = cutemok_backward(
         d_output,
         x,
@@ -310,8 +308,6 @@ def test_forward_backward(group, case):
         main_grad_storage_tables=tables,
         swiglu_limit=limit,
     )
-    torch.cuda.synchronize(device)
-    assert (plan.workspace.task_claims == 0).all(), f"backward left non-zero task_claims: {plan.workspace.task_claims.tolist()}"
     assert grads[8] is None  # no shared output gate
     assert isinstance(grads, TupleDict) and list(grads.keys()) == [*GRADIENT_NAMES, "d_w_output_gate"]
     grads = list(grads)[:8]
@@ -400,6 +396,67 @@ def test_shared_output_gate(group, precision, main_grad):
     for name, a, b in zip(("output", *GRADIENT_NAMES, "d_w_output_gate"), (expected_output, *expected), (output, *grads), strict=True):
         assert torch.equal(a, b), f"{precision}{' main_grad' if main_grad else ''}: {name} differs"
     torch.cuda.synchronize(device)
+    dist.barrier()
+
+
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+def test_recompute_forward_context(group, precision):
+    """``recompute_forward_context`` (shared_fc1_only) gives bitwise-identical shared Gate / Up / Hidden both
+    sequentially and on two concurrent streams, with distinct per-call claim counter buffers."""
+    rank, world_size, device = group
+    config = _config()
+    plan = _prepare(config, device, routed_precision=precision)
+    x, top_experts, router_weights, shared, routed, _ = _inputs(rank, world_size, device, 70)
+    forward_routed = cutemok_quantize_weights(*routed)[0] if precision == "mxfp8" else routed
+    _, schedule, saved = cutemok_forward(x, top_experts, router_weights, *shared, *forward_routed, plan=plan, config=config)
+    names = ("gate_shared", "up_shared", "hidden_shared")
+    expected = {name: getattr(saved, name).clone() for name in names}
+    workspace = plan.workspace_for(TOKENS)
+
+    def recompute():
+        context = functional.recompute_forward_context(config, workspace, schedule, x, shared[0], shared[1], forward_routed[0], forward_routed[1])
+        return {name: getattr(context, name) for name in names}
+
+    seen_counters = []
+    if precision == "bf16":
+        from cudnn.moe_ep._cutemok.cutedsl import persistent_bf16_fwd as host_mod
+
+        orig_args = host_mod._mega_call_arguments
+
+        def spy_args(*a, **kw):
+            pos, kwargs = orig_args(*a, **kw)
+            seen_counters.append(pos[-1].y_routed_done)
+            return pos, kwargs
+
+    else:
+        from cudnn.moe_ep._cutemok.cutedsl import persistent_mxfp8_fwd as host_mod
+
+        orig_args = host_mod._mega_call_arguments
+
+        def spy_args(*a, **kw):
+            pos, kwargs = orig_args(*a, **kw)
+            seen_counters.append(pos[-1].x_routed_ready)
+            return pos, kwargs
+
+    results = [("first", recompute()), ("second", recompute())]
+    current = torch.cuda.current_stream(device)
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+    host_mod._mega_call_arguments = spy_args
+    try:
+        for index, stream in enumerate(streams):
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream):
+                results.append((f"stream {index}", recompute()))
+    finally:
+        host_mod._mega_call_arguments = orig_args
+    seen_ptrs = [t.data_ptr() for t in seen_counters]
+    assert len(seen_ptrs) == 2 and seen_ptrs[0] != seen_ptrs[1], f"{precision}: concurrent recompute aliased claim counter {seen_ptrs}"
+    for stream in streams:
+        current.wait_stream(stream)
+    torch.cuda.synchronize(device)
+    for label, actual in results:
+        for name in names:
+            assert torch.equal(actual[name], expected[name]), f"{precision}: {label} {name} differs from forward"
     dist.barrier()
 
 

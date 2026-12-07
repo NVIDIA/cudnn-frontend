@@ -161,11 +161,11 @@ def cutemok_prepare(
     backward's router-weight storage, ``config.macrobatch_size * (1 + intermediate_size / 128)`` FP32 values, the
     largest); the forward's counters and the macrobatch-sized scratch are allocated per call, not here.  One plan
     serves every layer of the same configuration: pass it to all of them.  Calls on a plan run in stream order and
-    must not overlap.  Each persistent megakernel sizes its grid to the occupancy capacity of the launch stream's
-    device or Green Context SM partition and assigns communication roles to physical clusters
-    (``cluster_idx < comm_clusters``), so forward/backward progress requires exclusive use of that device or Green
-    Context SM partition while the megakernel runs (isolate independent concurrent work in a separate Green
-    Context).  Keep the plan until every call and graph replay that uses it has finished on every rank of
+    must not overlap.  Each persistent megakernel claims communication roles and compute tasks dynamically from
+    per-launch zeroed counters, so it progresses whenever at least ``num_comm_sms + 2`` SMs (``comm_clusters + 1``
+    clusters) are free in the launch stream's device or Green Context SM partition; independent work on another
+    stream that holds SMs can only delay progress unless it waits on this kernel.  Keep the plan until every call
+    and graph replay that uses it has finished on every rank of
     the group; then drop it on every rank, outside graph capture, which frees the workspace.  Synchronize first (for
     example ``torch.cuda.synchronize()`` and a barrier over the group): the other ranks write into this rank's
     buffers.
