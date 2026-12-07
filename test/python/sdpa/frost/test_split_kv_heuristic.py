@@ -406,10 +406,10 @@ def test_bi_swap_split_leads_by_its_own_unit_count(group, batch):
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
-@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.parametrize("d", [64, 128, 256])
 def test_bi_swap_split_leads_a_gathered_decode_past_half_the_sms(device_cc, d):
-    """Over gathered pages a swap-AB decode grid past half the SMs leads split once the cache spans enough chunks and the
-    grid is not too large; a TMA-loaded page, a short cache or a large grid keeps the fused lead."""
+    """Over gathered pages a D64 / D128 swap-AB decode grid past half the SMs leads split once the cache spans enough
+    chunks and the grid is not too large; a TMA-loaded page, a short cache, a large grid or D256 keeps the fused lead."""
     from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
     from cudnn.sdpa.fwd.heuristics import BI_GATHER_SPLIT_MAX_UNITS
 
@@ -424,7 +424,7 @@ def test_bi_swap_split_leads_a_gathered_decode_past_half_the_sms(device_cc, d):
         return bool(plans[0][1].kv_chunk_split)
 
     for page in BI_GATHER_PAGES:
-        assert lead(b=b, s_kv=32768, page_size=page), page
+        assert lead(b=b, s_kv=32768, page_size=page) == (d <= 128), page
         assert not lead(b=b, s_kv=2048, page_size=page), page
     assert not lead(b=b, s_kv=32768, page_size=16)
     big = BI_GATHER_SPLIT_MAX_UNITS // hk + 1
