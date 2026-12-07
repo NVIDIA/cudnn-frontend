@@ -47,6 +47,52 @@ _ELEM = {"f16": cutlass.Float16, "bf16": cutlass.BFloat16}
 
 
 @cute.jit
+def _fold_ascending_warp(o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexpr[int], token, head, batch, tid, d_v, b_count, planes):
+    """:func:`_fold_ascending` for ``n_splits <= 32``: each warp scans the slots in its lanes and passes the factors by
+    shuffle, with no block barrier or shared memory. The operations are the segment's, so the bits are the same."""
+    neg_inf, zero = cutlass.Float32(-cutlass.Float32.inf), cutlass.Float32(0.0)
+    lane = tid % 32
+    loaded_o = cutlass.Array(cutlass.Float32, 32 * cols, alignment=4)
+    for kk in cutlass.range_constexpr(32):
+        if kk < n_splits:
+            plane = batch + kk * b_count
+            for i in cutlass.range_constexpr(cols):
+                d = tid + i * THREADS
+                if d < d_v:
+                    loaded_o[kk * cols + i] = o_partial[plane, token, head, d]
+    m_k, l_k = neg_inf, zero
+    if lane < n_splits:
+        plane = batch + lane * b_count
+        m_k, l_k = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
+    top = m_k
+    for off in cutlass.range_constexpr(5):
+        y = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, 1 << off, 0, kind=nvvm.Shfl.UP))
+        if lane >= (1 << off):
+            top = cute.arch.fmax(top, y)
+    prev = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, 1, 0, kind=nvvm.Shfl.UP))
+    if lane == 0:
+        prev = neg_inf
+    a1, a2 = zero, zero
+    if prev != neg_inf:
+        a1 = fp_rn.ex2(fp_rn.add(prev, -top))
+    if m_k != neg_inf:
+        a2 = fp_rn.ex2(fp_rn.add(m_k, -top))
+    big_l = zero
+    for kk in cutlass.range_constexpr(32):
+        if kk < n_splits:
+            f1 = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, a1, kk, 0x1F, kind=nvvm.Shfl.IDX))
+            f2 = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, a2, kk, 0x1F, kind=nvvm.Shfl.IDX))
+            lk = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, l_k, kk, 0x1F, kind=nvvm.Shfl.IDX))
+            big_l = fp_rn.fma(lk, f2, fp_rn.mul(big_l, f1))
+            for i in cutlass.range_constexpr(cols):
+                d = tid + i * THREADS
+                if d < d_v:
+                    acc[i] = fp_rn.fma(loaded_o[kk * cols + i], f2, fp_rn.mul(acc[i], f1))
+    big_m = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, n_splits - 1, 0x1F, kind=nvvm.Shfl.IDX))
+    return big_m, big_l
+
+
+@cute.jit
 def _fold_ascending(o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexpr[int], token, head, batch, tid, d_v, b_count, planes):
     """The ascending fold (the SM100 class) in segments of THREADS slots, with the sequential fold's exact bits.
 
@@ -144,7 +190,10 @@ def _fixup_kernel(
     for i in cutlass.range_constexpr(cols):
         acc[i] = zero
     if cutlass.const_expr(ascending):
-        big_m, big_l = _fold_ascending(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes)
+        if n_splits <= 32:
+            big_m, big_l = _fold_ascending_warp(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes)
+        else:
+            big_m, big_l = _fold_ascending(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes)
     else:
         G = GROUP
         # Slots load G at a time so their latencies overlap; the fold below still visits them one by one in the walk's

@@ -831,6 +831,21 @@ chain render byte-identically); the grid's row extent then covers max(max_sq, ma
 """
 
 
+# The Delta / dQ-zero and dQ-cast launches stride over the live rows (``delta_zero_thd_d128_kernel``), so their x-grid stops at this many
+# CTAs in total instead of following the declared capacity.
+AUX_GRID_CTAS = 16384
+
+
+def _aux_rows_grid(rows, heads):
+    return cute.math.max(cute.math.min((rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(max(AUX_GRID_CTAS // heads, 1))), cutlass.Int32(1))
+
+
+def _token_rows(scratch, rows):
+    """The ``[1, T, H, D]`` scratch viewed at exactly ``rows`` tokens: the aux launches compare their grid with this extent to skip the
+    live-total read when the grid already covers every row."""
+    return cute.make_tensor(scratch.iterator, cute.make_layout((scratch.shape[0], rows, scratch.shape[2], scratch.shape[3]), stride=scratch.stride))
+
+
 @cute.jit
 def host_thd(
     q,
@@ -888,8 +903,9 @@ def host_thd(
         cutlass.Int32(batch),
         work_heads=q.shape[2],
     ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
-    q_grid = cute.math.max((t_q + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
-    delta_zero_thd_d128_kernel(o, do, delta, dq_accum, meta, origins, cutlass.Int32(batch), origin_specs).launch(
+    q_grid = _aux_rows_grid(t_q, q.shape[2])
+    dq_rows = _token_rows(dq_accum, t_q)
+    delta_zero_thd_d128_kernel(o, do, delta, dq_rows, meta, origins, cutlass.Int32(batch), origin_specs).launch(
         grid=(q_grid, 1, q.shape[2]),
         block=(THREADS, 1, 1),
         stream=stream,
@@ -910,7 +926,7 @@ def host_thd(
         stream,
         diag_delete_dq_reduce_add,
     )
-    cast_dq_thd_d128_kernel(dq_accum, dq, meta, origins, cutlass.Int32(batch), _origin_row(origin_specs, 5), q.element_type).launch(
+    cast_dq_thd_d128_kernel(dq_rows, dq, meta, origins, cutlass.Int32(batch), _origin_row(origin_specs, 5), q.element_type).launch(
         grid=(q_grid, 1, q.shape[2]),
         block=(THREADS, 1, 1),
         stream=stream,
@@ -1849,16 +1865,18 @@ def host_grouped_thd(
         partial_dkv=True,
         work_heads=q.shape[2],
     ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
-    q_grid = cute.math.max((t_q + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
+    q_grid = _aux_rows_grid(t_q, q.shape[2])
+    dq_rows = _token_rows(dq_accum, t_q)
     if cutlass.const_expr(dkv_fp32):
         # the row extent covers the q rows (Delta, dQ zero) AND the kv rows (the fp32 dK / dV zero fill / convert); z = Hq, kv heads = the first Hkv
-        kv_grid = cute.math.max((t_kv + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
+        kv_grid = _aux_rows_grid(t_kv, q.shape[2])
+        dk_rows, dv_rows = _token_rows(dk_acc, t_kv), _token_rows(dv_acc, t_kv)
         rows_grid = cute.math.max(q_grid, kv_grid)
-        delta_zero_thd_d128_kernel(o, do, delta, dq_accum, meta, origins, cutlass.Int32(batch), origin_specs, dk_acc, dv_acc).launch(
+        delta_zero_thd_d128_kernel(o, do, delta, dq_rows, meta, origins, cutlass.Int32(batch), origin_specs, dk_rows, dv_rows).launch(
             grid=(rows_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream
         )
     else:
-        delta_zero_thd_d128_kernel(o, do, delta, dq_accum, meta, origins, cutlass.Int32(batch), origin_specs).launch(
+        delta_zero_thd_d128_kernel(o, do, delta, dq_rows, meta, origins, cutlass.Int32(batch), origin_specs).launch(
             grid=(q_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream
         )
     main_thd_host(
@@ -1881,22 +1899,22 @@ def host_grouped_thd(
     )
     if cutlass.const_expr(dkv_fp32):
         cast_dq_thd_d128_kernel(
-            dq_accum,
+            dq_rows,
             dq,
             meta,
             origins,
             cutlass.Int32(batch),
             _origin_row(origin_specs, 5),
             q.element_type,
-            dk_acc,
-            dv_acc,
+            dk_rows,
+            dv_rows,
             dk,
             dv,
             _origin_row(origin_specs, 6),
             _origin_row(origin_specs, 7),
         ).launch(grid=(rows_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream)
     else:
-        cast_dq_thd_d128_kernel(dq_accum, dq, meta, origins, cutlass.Int32(batch), _origin_row(origin_specs, 5), q.element_type).launch(
+        cast_dq_thd_d128_kernel(dq_rows, dq, meta, origins, cutlass.Int32(batch), _origin_row(origin_specs, 5), q.element_type).launch(
             grid=(q_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream
         )
         dkv_reduce_thd_origins_host(
