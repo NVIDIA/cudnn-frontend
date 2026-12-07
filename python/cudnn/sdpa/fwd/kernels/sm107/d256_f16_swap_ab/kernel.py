@@ -520,7 +520,15 @@ def _tmaldg_warp_group(
             bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
             bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
             _load_kv(
-                sKV[kv_state.idx], tma_v, block_table_v_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, bars.mb_kv_full[kv_state.idx].smem_ptr
+                sKV[kv_state.idx],
+                tma_v,
+                block_table_v_tensor,
+                batch_idx,
+                kv_head_idx,
+                n_pages_b,
+                first_page_b,
+                kv_tile,
+                bars.mb_kv_full[kv_state.idx].smem_ptr,
             )
             kv_state = advance(kv_state, STAGES)
 
