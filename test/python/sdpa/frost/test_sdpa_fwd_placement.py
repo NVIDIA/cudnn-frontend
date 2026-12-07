@@ -948,7 +948,7 @@ def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
 @pytest.mark.L0
 def test_sm90_paged_thd_decode_splits_and_places():
     """Study sm90_paged_thd_decode_20261201: SM90 THD-Q paged decode / MTP (S_q <= 16) of any group, causal or mask-free, takes
-    the SM90 split model (packed where the group divides the 64-row tile) and leads ahead of the padded-Q paged table, except
+    the SM90 split model (packed where the group divides the 64-row tile or packs whole) and leads ahead of the padded-Q paged table, except
     single-row graphs of an unpackable group, single-row and unpacked graphs past one wave of unsplit CTAs. One cell per class."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch, sm100_legacy_policy_spec
 
@@ -967,7 +967,9 @@ def test_sm90_paged_thd_decode_splits_and_places():
     mha = f(h_q=16, h_kv=16, s_q=4, max_total_seq_len_q=4)
     assert first(mha).pack_gqa is not True and first(mha).split_kv > 1
     assert placement.place(row, mha) == placement.LEAD
-    assert placement.place(row, f(h_q=40, h_kv=8, s_q=4, max_total_seq_len_q=4)) == placement.LEAD  # group 5 MTP, unpacked
+    g5_mtp = f(h_q=40, h_kv=8, s_q=4, max_total_seq_len_q=4)  # group 5 MTP: the three-WG body packs it whole
+    assert heuristics._sm90_paged_thd_packed(row.capabilities, g5_mtp) and first(g5_mtp).pack_gqa is True
+    assert placement.place(row, g5_mtp) == placement.LEAD
     assert placement.place(row, f(h_q=40, h_kv=8)) == placement.TRAIL  # group 5 single row
     wide = f(b=64, s_kv=4096, max_total_seq_len_q=64)  # 512 unsplit CTAs
     assert placement.place(row, wide) == placement.TRAIL

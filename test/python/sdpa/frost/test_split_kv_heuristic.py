@@ -595,6 +595,23 @@ def test_bi_packed_plans_follow_the_launched_group(h_q, s_q, b):
         assert plans[0].knobs.pack_gqa and bool(plans[0].knobs.kv_chunk_split) == (2 * units <= 132), (plans[0], units)
 
 
+def test_sm90_whole_group_band():
+    """The SM90 three-WG body packs a non-dividing group whole on MTP graphs (S_q 2-16) at equal head dims, left-windowed or not;
+    single-row graphs, a widened right band, unequal head dims, longer graphs and dividing groups keep the divisor pack."""
+    from cudnn.sdpa.fwd.config_sm90 import pack_group, packs_whole_group
+
+    for d in (64, 128, 192, 256, 512):
+        for s_q in (2, 4, 16):
+            assert packs_whole_group(6, s_q, d, d, False)
+    assert not packs_whole_group(6, 1, 128, 128, False)
+    assert not packs_whole_group(6, 17, 128, 128, False)
+    assert not packs_whole_group(6, 4, 192, 128, False)
+    assert not packs_whole_group(6, 4, 128, 128, True)
+    assert not packs_whole_group(8, 4, 128, 128, False)
+    assert pack_group(6, packs_whole_group(6, 4, 64, 64, False)) == 6
+    assert pack_group(6, packs_whole_group(6, 4, 192, 128, False)) == 2
+
+
 def test_split_domains_match_the_wired_lowerings():
     """Guards the pairing: a row sets split_kv_supported exactly when its
     adapter forwards the knob into TemplateParams and launches the combine.
