@@ -3,7 +3,16 @@
 
 """Graph engine for RMSNorm forward graphs that request the ``BATCH_INVARIANT`` numerical note.
 
-The rows of X and Y lie at one row stride, or at a token stride and a head stride: the row axes of a
+The graph's X may be the output of a pointwise add of two tensors of its shape and dtype (a residual add,
+``h = x + residual`` followed by ``rmsnorm(h)``). The engine then reads both addends, writes their sum, rounded to the
+dtype of X, and normalizes the sum as stored: Y and the inverse RMS are those of the same graph without the add over
+the written sum.
+
+An output may overwrite an input in place: Y or the sum may be bound to the buffer of X or of the residual when it
+covers the same rows at the same strides with elements of the same size, such as the sum over the residual and Y over
+X. Any other overlap of an output with an operand is rejected.
+
+The rows of every operand lie at one row stride, or at a token stride and a head stride: the row axes of a
 ``[tokens, heads, hidden]`` view, such as the per-head queries or keys sliced from a fused QKV projection, collapse to
 two strides. The number of heads is compiled into the kernel.
 
@@ -12,9 +21,9 @@ and the inverse RMS; the normalized axes and the heads stay as declared. Each ex
 row count. Such a plan compiles every placement the heuristic can pick for the class when it is built, so execute
 does not compile. A graph built without the flag rejects overrides.
 
-The kernel reads and writes rows one granule of the class at a time, so the row strides of X and Y must be whole
-granules (checked when the plan is built, and for overridden strides at execute) and X, Y and the scale must be
-aligned to their granule accesses (checked at execute).
+The kernel reads and writes rows one granule of the class at a time, so the row strides of the row operands must be
+whole granules (checked when the plan is built, and for overridden strides at execute) and the row operands and the
+scale must be aligned to their granule accesses (checked at execute).
 """
 
 from __future__ import annotations
@@ -22,7 +31,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 from math import prod
-from typing import Optional
+from typing import Dict, Optional
 
 from cudnn import behavior_note, data_type, numerical_note, tensor_reordering
 from cudnn.datatypes import _dlpack_code_bits
@@ -36,6 +45,10 @@ from ._spec import ELEMENT_BYTES, class_for
 _DTYPES = {data_type.BFLOAT16: "bf16", data_type.HALF: "fp16", data_type.FLOAT: "fp32"}
 _ARCHS = ((10, 0), (10, 3), (10, 7))
 NAME = "batch_invariant_rmsnorm"
+#: Row operands the kernel reads and writes, by the name its messages use: X (with a residual add, the add's first
+#: operand) and the residual (its second), Y and the sum (the add's output).
+READS = ("X", "residual")
+WRITES = ("Y", "sum")
 
 
 @dataclass(frozen=True)
@@ -69,15 +82,17 @@ class RowLayout:
 
 @dataclass(frozen=True)
 class _RmsNorm:
-    """The graph's RMSNorm forward, flattened to rows of ``hidden`` elements."""
+    """The graph's RMSNorm forward, flattened to rows of ``hidden`` elements.
 
-    x: object
+    ``operands`` maps each row operand (``READS`` and ``WRITES``; the residual and the sum only with a residual add)
+    to its tensor, and ``layouts`` to its rows, all cut into the same heads.
+    """
+
+    operands: Dict[str, object]
+    layouts: Dict[str, RowLayout]
     scale: object
     eps: object
-    y: object
     rstd: Optional[object]
-    x_rows: RowLayout
-    y_rows: RowLayout
     hidden: int
     stat_ld: int
     in_dtype: str
@@ -86,12 +101,16 @@ class _RmsNorm:
     vector: int
 
     @property
+    def residual(self) -> bool:
+        return "residual" in self.operands
+
+    @property
     def rows(self) -> int:
-        return self.x_rows.rows
+        return self.layouts["X"].rows
 
     @property
     def heads(self) -> int:
-        return self.x_rows.heads
+        return self.layouts["X"].heads
 
 
 def _row_layout(dims, strides, hidden, what) -> RowLayout:
@@ -151,28 +170,33 @@ def _match(graph) -> _RmsNorm:
     reason = ga.rowwise_axes_mismatch(facts)
     if reason:
         raise NotImplementedError(f"{NAME}: {reason}")
-    x, scale, y = facts.x_t, facts.scale_t, facts.y_t
-    for tensor, what in ((x, "X"), (scale, "scale"), (y, "Y")):
+    operands = {"X": facts.x_t, "Y": facts.y_t}
+    if facts.x_addends:
+        _match_residual_add(facts, operands)
+    scale = facts.scale_t
+    for what, tensor in (*operands.items(), ("scale", scale)):
         _require_dense(tensor, what)
         if tensor.get_data_type() not in _DTYPES:
             raise NotImplementedError(f"{NAME} requires FP32, FP16 or BF16 {what}")
     hidden = 1
     for d in facts.normalized_shape:
         hidden *= int(d)
-    x_rows = _row_layout(x.get_dim(), x.get_stride(), hidden, "X")
-    y_rows = _row_layout(y.get_dim(), y.get_stride(), hidden, "Y")
+    layouts = {what: _row_layout(t.get_dim(), t.get_stride(), hidden, what) for what, t in operands.items()}
     _row_layout(scale.get_dim(), scale.get_stride(), hidden, "scale")
-    if tuple(y.get_dim()) != tuple(x.get_dim()):
+    x = operands["X"]
+    if tuple(operands["Y"].get_dim()) != tuple(x.get_dim()):
         raise NotImplementedError(f"{NAME} requires Y to have the shape of X")
     # Rows at one stride can be cut into heads at any count; rows split into heads must agree on the count.
-    heads = max(x_rows.heads, y_rows.heads)
-    x_rows, y_rows = x_rows.with_heads(heads), y_rows.with_heads(heads)
-    if x_rows is None or y_rows is None:
+    heads = max(lay.heads for lay in layouts.values())
+    cut = {what: lay.with_heads(heads) for what, lay in layouts.items()}
+    if any(lay is None for lay in cut.values()):
+        strides = ", ".join(f"{what} {list(t.get_stride())}" for what, t in operands.items())
         raise NotImplementedError(
-            f"{NAME} requires X and Y to split their row axes into tokens and heads at the same axis, got X strides "
-            f"{list(x.get_stride())} and Y strides {list(y.get_stride())} for dims {list(x.get_dim())}"
+            f"{NAME} requires its row operands to split their row axes into tokens and heads at the same axis, got strides "
+            f"{strides} for dims {list(x.get_dim())}"
         )
-    rows = x_rows.rows
+    layouts = cut
+    rows = layouts["X"].rows
     rstd, stat_ld = None, 1
     if facts.training:
         rstd = facts.inv_var_t
@@ -187,26 +211,28 @@ def _match(graph) -> _RmsNorm:
                 f"{NAME} requires a packed inverse-RMS output with one value per row, got dims {list(rstd.get_dim())} and strides {list(rstd.get_stride())}"
             )
         stat_ld = stats.token_stride
-    in_dtype, out_dtype = _DTYPES[x.get_data_type()], _DTYPES[y.get_data_type()]
-    vector = class_for(hidden, in_dtype).vector
-    reason = _geometry_error(x_rows, y_rows, hidden, vector)
+    in_dtype, out_dtype = _DTYPES[x.get_data_type()], _DTYPES[operands["Y"].get_data_type()]
+    vector = class_for(hidden, in_dtype, facts.x_addends != ()).vector
+    reason = _geometry_error(layouts, hidden, vector)
     if reason:
         raise NotImplementedError(reason)
-    return _RmsNorm(
-        x,
-        scale,
-        eps,
-        y,
-        rstd,
-        x_rows,
-        y_rows,
-        hidden,
-        stat_ld,
-        in_dtype,
-        _DTYPES[scale.get_data_type()],
-        out_dtype,
-        vector,
-    )
+    return _RmsNorm(operands, layouts, scale, eps, rstd, hidden, stat_ld, in_dtype, _DTYPES[scale.get_data_type()], out_dtype, vector)
+
+
+def _match_residual_add(facts, operands: dict) -> None:
+    """Add the operands of the graph's residual add: X becomes its first operand, and the norm's input its sum."""
+    total = facts.x_t
+    if total.is_virtual:
+        raise NotImplementedError(f"{NAME} requires the sum of the residual add to be a graph output")
+    x, residual = facts.x_addends
+    for tensor in (x, residual):
+        if tuple(tensor.get_dim()) != tuple(total.get_dim()):
+            raise NotImplementedError(
+                f"{NAME} requires both operands of the residual add to have the shape of its sum {list(total.get_dim())}, got {list(tensor.get_dim())}"
+            )
+    if len({x.get_data_type(), residual.get_data_type(), total.get_data_type()}) != 1:
+        raise NotImplementedError(f"{NAME} requires both operands of the residual add and its sum to share one dtype")
+    operands.update(X=x, residual=residual, sum=total)
 
 
 def _require_dense(tensor, what: str) -> None:
@@ -218,31 +244,34 @@ def _require_dense(tensor, what: str) -> None:
         raise NotImplementedError(f"{NAME} does not support storage reordering on {what}")
 
 
-def _geometry_error(x: RowLayout, y: RowLayout, hidden: int, vector: int) -> Optional[str]:
+def _geometry_error(layouts: Dict[str, RowLayout], hidden: int, vector: int) -> Optional[str]:
     """Why the kernel, reading and writing rows ``vector`` elements (one granule) at a time, cannot address the rows of
-    X and Y at these layouts, if it cannot."""
-    rows = x.rows
+    its row operands at these layouts, if it cannot."""
+    rows = layouts["X"].rows
     if rows <= 0:
         return f"{NAME} requires at least one row, got {rows}"
     # Row indices are int32. A CTA forms row-group indices up to three grid strides past its last row group, so every
     # row index stays below 4 * (rows + 32).
-    axes = {what: [(s, n) for s, n in ((lay.token_stride, lay.tokens), (lay.head_stride, lay.heads)) if n > 1] for what, lay in (("X", x), ("Y", y))}
+    axes = {what: [(s, n) for s, n in ((lay.token_stride, lay.tokens), (lay.head_stride, lay.heads)) if n > 1] for what, lay in layouts.items()}
     if any(s < 0 for steps in axes.values() for s, _ in steps):
-        return f"{NAME} requires non-negative row strides, got (stride, rows) {axes['X']} for X and {axes['Y']} for Y"
-    if rows >= 2**28 or max(x.span(hidden), y.span(hidden)) >= 2**62:
+        shown = ", ".join(f"{axes[what]} for {what}" for what in layouts)
+        return f"{NAME} requires non-negative row strides, got (stride, rows) {shown}"
+    if rows >= 2**28 or max(lay.span(hidden) for lay in layouts.values()) >= 2**62:
         return f"{NAME} geometry exceeds the kernel's index range"
-    # Rows of Y are disjoint when each row axis, from the smaller stride up, steps past every row the smaller ones reach.
-    reach = hidden
-    for stride, count in sorted(axes["Y"]):
-        if stride < reach:
-            return (
-                f"{NAME} requires Y row strides that nest, each stepping past the {reach} elements the smaller ones reach, "
-                f"got (stride, rows) {axes['Y']}: rows of Y must not overlap"
-            )
-        reach += (count - 1) * stride
+    # Rows of an output are disjoint when each row axis, from the smaller stride up, steps past every row the smaller
+    # ones reach.
+    for what in (w for w in WRITES if w in layouts):
+        reach = hidden
+        for stride, count in sorted(axes[what]):
+            if stride < reach:
+                return (
+                    f"{NAME} requires {what} row strides that nest, each stepping past the {reach} elements the smaller ones reach, "
+                    f"got (stride, rows) {axes[what]}: rows of {what} must not overlap"
+                )
+            reach += (count - 1) * stride
     used = [s for steps in axes.values() for s, _ in steps]
     if any(s % vector for s in used):
-        return f"{NAME} requires X and Y row strides of multiples of {vector} elements, the class granule, got {used}"
+        return f"{NAME} requires row strides of multiples of {vector} elements, the class granule, got {used}"
     return None
 
 
@@ -252,8 +281,8 @@ class _Launch:
 
     compiled: object
     grid: int
-    x_bytes: int
-    y_bytes: int
+    #: Bytes from the first element of each row operand to the end of its last row.
+    bytes: Dict[str, int]
     rstd_bytes: int
 
 
@@ -271,29 +300,46 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         self.kernels = kernels
         self.overrides = overrides
         self.device = device
-        self.cls = class_for(op.hidden, op.in_dtype)
+        self.cls = class_for(op.hidden, op.in_dtype, op.residual)
         self.part = part
         self.sm_count = sm_count
         self.w_bytes = ELEMENT_BYTES[op.w_dtype] * op.hidden
-        self._dtypes = {t.uid: _dlpack_code_bits(t.get_data_type()) for t in (op.x, op.scale, op.y, op.rstd, op.eps) if t is not None}
+        self.element_bytes = {what: ELEMENT_BYTES[op.out_dtype if what == "Y" else op.in_dtype] for what in op.operands}
+        tensors = (*op.operands.values(), op.scale, op.rstd, op.eps)
+        self._dtypes = {t.uid: _dlpack_code_bits(t.get_data_type()) for t in tensors if t is not None}
         self._launches = {}
-        self.declared = self._launch(op.x_rows, op.y_rows)
+        self.declared = self._launch(op.layouts)
+        # The granule alignments depend on the class and the dtypes only, so every placement of the plan shares them.
+        cfg = self.declared.compiled.config
+        align = {"X": cfg.x_align, "residual": cfg.x_align, "sum": cfg.x_align, "Y": cfg.y_align}
+        self._row_operands = tuple((what, tensor, align[what]) for what, tensor in op.operands.items())
+        self._w_align = cfg.w_align
+        self._disjoint, self._in_place = self._overlap_rules()
 
-    def _launch(self, x_rows: RowLayout, y_rows: RowLayout) -> _Launch:
-        key = (x_rows, y_rows)
+    def _overlap_rules(self):
+        """The pairs of buffers an execute checks: ``(output, other)`` pairs that must be disjoint (another output or
+        the scale), and ``(output, input, in_place)`` pairs that may overlap only when ``in_place`` and the two are the
+        same rows (the same first byte and row layout)."""
+        outputs = [what for what in WRITES if what in self.op.operands] + (["inverse RMS"] if self.op.rstd is not None else [])
+        inputs = [what for what in READS if what in self.op.operands]
+        disjoint, in_place = [], []
+        for i, what in enumerate(outputs):
+            disjoint += [(what, other) for other in ("scale", *outputs[:i])]
+            for read in inputs:
+                same_size = what in self.element_bytes and self.element_bytes[what] == self.element_bytes[read]
+                in_place.append((what, read, same_size))
+        return tuple(disjoint), tuple(in_place)
+
+    def _launch(self, layouts: Dict[str, RowLayout]) -> _Launch:
+        key = tuple(layouts.items())
         launch = self._launches.get(key)
         if launch is None:
             from ._schedule import schedule_for
 
-            rows = x_rows.rows
+            rows = layouts["X"].rows
             schedule = schedule_for(self.cls, rows, self.part, self.sm_count)
-            launch = _Launch(
-                self.kernels[schedule.knobs],
-                schedule.grid,
-                ELEMENT_BYTES[self.op.in_dtype] * x_rows.span(self.op.hidden),
-                ELEMENT_BYTES[self.op.out_dtype] * y_rows.span(self.op.hidden),
-                4 * rows,
-            )
+            spans = {what: self.element_bytes[what] * lay.span(self.op.hidden) for what, lay in layouts.items()}
+            launch = _Launch(self.kernels[schedule.knobs], schedule.grid, spans, 4 * rows)
             if len(self._launches) >= self.MAX_LAUNCHES:
                 self._launches.clear()
             self._launches[key] = launch
@@ -310,7 +356,7 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
             raise ValueError(f"{exc}; an override may change only the row axes") from None
 
     def _overridden_heads(self, pack, tensor, what: str) -> Optional[RowLayout]:
-        """The rows of X or Y under this execute's override, cut into the heads the plan compiled, else None."""
+        """The rows of a row operand under this execute's override, cut into the heads the plan compiled, else None."""
         rows = self._overridden_rows(pack, tensor, self.op.hidden, what)
         if rows is None:
             return None
@@ -318,25 +364,25 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         if cut is None:
             raise ValueError(
                 f"{NAME}: an override of {what} must keep {self.op.heads} rows per token, the count the plan compiled from "
-                f"the declared strides of X and Y; got {rows.tokens} tokens of {rows.heads} rows"
+                f"the declared strides of its row operands; got {rows.tokens} tokens of {rows.heads} rows"
             )
         return cut
 
-    def _geometry(self, pack) -> tuple[RowLayout, RowLayout]:
-        """The rows of X and Y in this execute: the declaration, or the overridden row axes."""
+    def _geometry(self, pack) -> Dict[str, RowLayout]:
+        """The rows of every row operand in this execute: the declaration, or the overridden row axes."""
         op = self.op
         if not pack.overridden:
-            return op.x_rows, op.y_rows
+            return op.layouts
         if not self.overrides:
             raise ValueError(f"{NAME}: shape overrides require a graph built with is_override_shape_enabled=True")
         for tensor, what in ((op.scale, "scale"), (op.eps, "epsilon")):
             if pack.index_of(tensor) in pack.overridden:
                 raise ValueError(f"{NAME}: the {what} takes no shape override")
-        x = self._overridden_heads(pack, op.x, "X") or op.x_rows
-        y = self._overridden_heads(pack, op.y, "Y") or op.y_rows
-        rows = x.rows
-        if y.rows != rows:
-            raise ValueError(f"{NAME}: X and Y must have the same row count, got {x.rows} and {y.rows}")
+        layouts = {what: self._overridden_heads(pack, tensor, what) or op.layouts[what] for what, tensor in op.operands.items()}
+        rows = layouts["X"].rows
+        for what, lay in layouts.items():
+            if lay.rows != rows:
+                raise ValueError(f"{NAME}: X and {what} must have the same row count, got {rows} and {lay.rows}")
         if op.rstd is not None:
             stats = self._overridden_rows(pack, op.rstd, 1, "inverse RMS") or RowLayout(op.rows, 1, op.stat_ld, op.stat_ld)
             packed = stats.with_heads(1)
@@ -344,10 +390,10 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
                 raise ValueError(f"{NAME} requires a packed inverse-RMS output with one value per row")
             if packed.rows != rows:
                 raise ValueError(f"{NAME}: the inverse RMS must have the row count of X, {rows}, got {packed.rows}")
-        reason = _geometry_error(x, y, op.hidden, op.vector)
+        reason = _geometry_error(layouts, op.hidden, op.vector)
         if reason:
             raise ValueError(reason)
-        return x, y
+        return layouts
 
     def get_workspace_size(self) -> int:
         return 0
@@ -376,40 +422,48 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
             raise ValueError(f"{NAME}: epsilon must be a host FP32 scalar")
         return ctypes.c_float.from_address(ptr).value
 
+    def _check_overlaps(self, spans: Dict[str, tuple], layouts: Dict[str, RowLayout]) -> None:
+        """Outputs are disjoint from each other and from the scale; an output overlaps an input row operand only in
+        place, as the same rows: the same first byte, row layout and element size."""
+        for what, other in self._disjoint:
+            lo, hi = spans[what]
+            begin, end = spans[other]
+            if lo < end and begin < hi:
+                raise ValueError(f"{NAME}: outputs must be disjoint from each other and from the scale")
+        for what, read, same_size in self._in_place:
+            lo, hi = spans[what]
+            begin, end = spans[read]
+            if lo < end and begin < hi and not (same_size and lo == begin and layouts[what] == layouts[read]):
+                raise ValueError(
+                    f"{NAME}: {what} overlaps {read}; an output may overlap an input only in place, as the same rows "
+                    "at the same address, strides and element size"
+                )
+
     def execute(self, graph, pack, ctx):
         if ctx.context is not None:
             raise ValueError(f"{NAME} takes no context")
         if pack.device != self.device:
             raise ValueError(f"{NAME}: plan was built for device {self.device}, attempted execute on device {pack.device}")
-        x_rows, y_rows = self._geometry(pack)
-        launch = self.declared if (x_rows, y_rows) == (self.op.x_rows, self.op.y_rows) else self._launch(x_rows, y_rows)
-        config = launch.compiled.config
-        x = self._device_buffer(pack, self.op.x, launch.x_bytes, config.x_align)
-        w = self._device_buffer(pack, self.op.scale, self.w_bytes, config.w_align)
-        y = self._device_buffer(pack, self.op.y, launch.y_bytes, config.y_align)
-        writes = [y]
-        rstd = None
-        if self.op.rstd is not None:
-            rstd = self._device_buffer(pack, self.op.rstd, launch.rstd_bytes, 4)
-            writes.append(rstd)
-        for i, (lo, hi) in enumerate(writes):
-            if any(lo < end and begin < hi for begin, end in [x, w] + writes[:i]):
-                raise ValueError(f"{NAME}: outputs must be disjoint from each other and from the inputs")
+        op = self.op
+        layouts = self._geometry(pack)
+        launch = self.declared if layouts is op.layouts else self._launch(layouts)
+        spans = {what: self._device_buffer(pack, tensor, launch.bytes[what], align) for what, tensor, align in self._row_operands}
+        spans["scale"] = self._device_buffer(pack, op.scale, self.w_bytes, self._w_align)
+        rstd = 0
+        if op.rstd is not None:
+            spans["inverse RMS"] = self._device_buffer(pack, op.rstd, launch.rstd_bytes, 4)
+            rstd = spans["inverse RMS"][0]
+        self._check_overlaps(spans, layouts)
         stream = require_stream(ctx.stream, NAME)
-        launch.compiled.execute(
-            x[0],
-            w[0],
-            y[0],
-            rstd[0] if rstd else 0,
-            x_rows.rows,
-            x_rows.token_stride,
-            y_rows.token_stride,
-            self._epsilon(pack),
-            launch.grid,
-            stream,
-            x_rows.head_stride,
-            y_rows.head_stride,
-        )
+        x, y = layouts["X"], layouts["Y"]
+        args = (spans["X"][0], spans["scale"][0], spans["Y"][0], rstd, x.rows, x.token_stride, y.token_stride, self._epsilon(pack), launch.grid, stream)
+        if op.residual:
+            r, h = layouts["residual"], layouts["sum"]
+            launch.compiled.execute(
+                *args, x.head_stride, y.head_stride, spans["residual"][0], spans["sum"][0], r.token_stride, h.token_stride, r.head_stride, h.head_stride
+            )
+        else:
+            launch.compiled.execute(*args, x.head_stride, y.head_stride)
 
 
 class BatchInvariantRmsNormEngine(BaseEngine):
@@ -433,7 +487,7 @@ class BatchInvariantRmsNormEngine(BaseEngine):
             raise NotImplementedError(reason)
         from ._schedule import select_schedule
 
-        select_schedule(op.rows, op.hidden, op.in_dtype, device)
+        select_schedule(op.rows, op.hidden, op.in_dtype, device, residual=op.residual)
         return op
 
     def build_plan(self, graph, plan, ctx=None):
@@ -445,7 +499,7 @@ class BatchInvariantRmsNormEngine(BaseEngine):
         from ._schedule import part_for, schedule_for
         from .kernel import compile_config, make_config
 
-        cls = class_for(op.hidden, op.in_dtype)
+        cls = class_for(op.hidden, op.in_dtype, op.residual)
         part, sm_count = part_for(device, cls)
         schedule = schedule_for(cls, op.rows, part, sm_count)
         overrides = bool(graph._cpp_graph_kwargs.get("is_override_shape_enabled"))

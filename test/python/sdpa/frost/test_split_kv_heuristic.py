@@ -323,6 +323,52 @@ def _bi_plans(**kw):
     return [(names[p.engine_id], p.knobs) for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)]
 
 
+@pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize("d", [64, 128])
+def test_bi_causal_thd_prefill_leads_the_dense_scheduler_order(device_cc, d):
+    """A causal THD prefill on SM100 / SM103 leads with the scheduler order dense Q leads with (the order keeps the bits);
+    SM90, whose body walks THD units in natural order only, and a THD decode step keep the natural order."""
+    shape = dict(device_cc=device_cc, b=8, h_q=32, h_kv=8, d_qk=d, d_v=d, page_size=64)
+    dense = _bi_plans(**shape, s_q=4096, s_kv=4096)
+    thd = _bi_plans(**shape, thd=True, s_q=4096, s_kv=4096)
+    assert dense and thd
+    if device_cc == (9, 0):
+        assert all((k.sched_policy or 0) == 0 for _, k in thd)
+    else:
+        assert (thd[0][1].sched_policy or 0) == (dense[0][1].sched_policy or 0)
+    if device_cc in ((10, 0), (10, 3)):
+        assert (thd[0][1].sched_policy or 0) != 0
+    decode = _bi_plans(**shape, thd=True, s_q=1, s_kv=8192)
+    assert decode and all((k.sched_policy or 0) == 0 for _, k in decode)
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3), (10, 7)])
+def test_bi_class_admits_the_same_graphs_on_every_blackwell_arch(device_cc):
+    """The SM100 class and its Rubin row admit exact D64 / D128 half graphs and decline additive bias, a KV mask, score side
+    outputs, padded head dims and mixed FP8 K/V alike (the Rubin row derives from a body whose exclusions key on its name)."""
+    from cudnn import data_type
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.heuristics import recommend
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
+    offered = {name: family.engine_id + slot.slot for name, slot in family.slots.items()}
+    names = {engine_id: name for name, engine_id in offered.items()}
+    bi = "sdpa_fwd_sm107_bi" if device_cc == (10, 7) else "sdpa_fwd_sm100_bi"
+
+    def plans(**kw):
+        facts = dict(b=2, h_q=8, h_kv=2, s_q=128, s_kv=128, d_qk=64, d_v=64, dtype=data_type.BFLOAT16, causal=True, bottom_right=True)
+        facts.update(wants_stats=True, batch_invariant=True, device_cc=device_cc, device_sm_count=148, **kw)
+        return {names[p.engine_id] for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)}
+
+    assert plans() == {bi} and plans(d_qk=128, d_v=128) == {bi}
+    assert plans(has_bias=True) == set()
+    assert plans(has_kv_mask=True) == set()
+    assert plans(has_score_max=True) == set()
+    assert plans(d_qk=96, d_v=96) == set()
+    assert plans(d_qk=128, d_v=128, kv_dtype=data_type.FP8_E4M3, uniform_dtype=False) == set()
+
+
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("group", [4, 6, 8])
 @pytest.mark.parametrize("batch", [1, 4, 16, 100])
@@ -426,6 +472,7 @@ def test_split_domains_match_the_wired_lowerings():
         "sdpa_fwd_sm100_bi",
         "sdpa_fwd_sm100_bi_quad",
         "sdpa_fwd_sm100_bi_swap",
+        "sdpa_fwd_sm107_bi",
         "sdpa_fwd_prefill_sm100",
         "sdpa_fwd_sm100_d128_multi_q",
         "sdpa_fwd_sm100_d64_quadrant",
