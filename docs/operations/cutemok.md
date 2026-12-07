@@ -134,17 +134,20 @@ start on SMs always run communication, regardless of hardware cluster launch
 order; compute clusters (and communication clusters once their transfer stream
 completes, `COMM_CLUSTERS_CLAIM = True`) claim compute tasks monotonically from
 the disjoint `task_counter`; excess clusters (`role >= true_clusters`) skip
-TMEM/pipeline setup and exit immediately. Grids are sized to
+compute/TMEM work and exit cleanly. Grids are sized to
 `min(capacity_clusters, max_clusters)` via stream- and Green-Context-aware
-occupancy (`cuOccupancyMaxActiveClusters`). Forward/backward progress holds
-whenever at least `num_comm_sms + 2` SMs (`comm_clusters + 1` clusters) can be
-resident in the launch stream's partition (independent work on another stream
-holding SMs can only delay progress unless it waits on this kernel). Each launch
-uses its own zeroed counter array, so CUDA graphs replay safely and concurrent
-streams calling `recompute_forward_context` never race. The forward uses a
-3-stage task order (`shared FC1 -> routed -> shared Down`) and both forward and
-backward allow communication clusters to join compute tasks once their transfer
-stream completes.
+occupancy (`cuOccupancyMaxActiveClusters`). For a single megakernel launch,
+forward/backward progress holds whenever at least `comm_clusters + 1` schedulable
+cluster slots (`num_comm_sms + 2` SMs) are available in the launch stream's
+partition and any independent concurrent work on other streams in that partition
+can complete without waiting on this kernel (do not overlap multiple persistent
+CuTe MoK megakernels on one SM partition unless their combined
+`comm_clusters + 1` fits). Counters are zeroed on every launch (per-call
+allocations in forward and `recompute_forward_context`, plan-owned zeroed storage
+in backward), so CUDA graphs replay safely and concurrent streams calling
+`recompute_forward_context` never race. The forward uses a 3-stage task order
+(`shared FC1 -> routed -> shared Down`) and both forward and backward allow
+communication clusters to join compute tasks once their transfer stream completes.
 If `MOK_CUTEDSL_CACHE_DIR` is set to enable persistent compiled-executor caching,
 point it only to a private directory writable exclusively by the current user.
 

@@ -162,9 +162,11 @@ def cutemok_prepare(
     largest); the forward's counters and the macrobatch-sized scratch are allocated per call, not here.  One plan
     serves every layer of the same configuration: pass it to all of them.  Calls on a plan run in stream order and
     must not overlap.  Each persistent megakernel claims communication roles and compute tasks dynamically from
-    per-launch zeroed counters, so it progresses whenever at least ``num_comm_sms + 2`` SMs (``comm_clusters + 1``
-    clusters) are free in the launch stream's device or Green Context SM partition; independent work on another
-    stream that holds SMs can only delay progress unless it waits on this kernel.  Keep the plan until every call
+    per-launch zeroed counters, so a single megakernel launch progresses whenever at least ``comm_clusters + 1``
+    schedulable cluster slots (``num_comm_sms + 2`` SMs) are available in the launch stream's device or Green Context
+    SM partition and any concurrent work sharing that partition can finish independently without waiting on this
+    kernel (do not overlap multiple persistent megakernels on one partition unless their combined
+    ``comm_clusters + 1`` fits).  Keep the plan until every call
     and graph replay that uses it has finished on every rank of
     the group; then drop it on every rank, outside graph capture, which frees the workspace.  Synchronize first (for
     example ``torch.cuda.synchronize()`` and a barrier over the group): the other ranks write into this rank's

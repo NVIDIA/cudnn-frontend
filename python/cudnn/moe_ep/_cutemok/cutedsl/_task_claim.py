@@ -18,16 +18,17 @@ stream's head word at index ``-1`` (no separate memset, no shared workspace coun
   compute tasks ``0, 1, ..., true_tasks - 1`` monotonically from ``task_counter`` (``logical_cluster =
   comm_clusters + claim``).  Keeping ``role_counter`` and ``task_counter`` disjoint ensures that a communication
   cluster whose stream finishes early (for example ``num_tokens == 0`` or single-macrobatch ``epilogue_combine``)
-  can immediately join compute without ever stealing an unclaimed communication role or decoding a negative task
+  can immediately join compute without ever taking an unclaimed communication role or decoding a negative task
   index.
 
 Progress guarantee: role claims happen only in running clusters and are strictly increasing, so the first
 ``comm_clusters`` resident clusters always take all communication roles before any compute cluster starts.  Compute
 tasks are claimed monotonically from ``task_counter`` starting at 0, so every producer task below a claimed compute
-task is already held by a running cluster or completed.  Thus the launch makes forward progress whenever at least
-``comm_clusters + 1`` clusters (``num_comm_sms + 2`` SMs) can be resident at once, even if independent work on
-another stream temporarily holds SMs and causes out-of-order hardware cluster launches (work on another stream that
-holds SMs can only delay progress unless that work waits on this kernel).
+task is already held by a running cluster or completed.  Thus a single megakernel launch makes forward progress
+whenever at least ``comm_clusters + 1`` schedulable cluster slots (``num_comm_sms + 2`` SMs) are available in the
+launch stream's partition and any independent concurrent work sharing that partition can complete without waiting
+on this kernel (multiple concurrent persistent megakernels on the same SM partition require their combined
+``comm_clusters + 1`` to fit).
 
 Grids are sized to ``min(capacity_clusters, resident_clusters)`` (stream- and Green-Context-aware via
 ``cuOccupancyMaxActiveClusters``): under uncontended execution all clusters are co-resident and communication

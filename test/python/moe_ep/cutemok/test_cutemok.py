@@ -454,9 +454,12 @@ def test_recompute_forward_context(group, precision):
     for stream in streams:
         current.wait_stream(stream)
     torch.cuda.synchronize(device)
+    for idx, counter_buf in enumerate(seen_counters):
+        role_val, task_val = int(counter_buf[-3].item()), int(counter_buf[-2].item())
+        assert role_val > 0 and task_val > 0, f"{precision}: stream {idx} did not advance its own claim counters: {(role_val, task_val)}"
     for label, actual in results:
         for name in names:
-            assert torch.equal(actual[name], expected[name]), f"{precision}: {label} {name} differs from forward"
+            assert torch.equal(actual[name].view(torch.int16), expected[name].view(torch.int16)), f"{precision}: {label} {name} differs from forward"
     dist.barrier()
 
 
