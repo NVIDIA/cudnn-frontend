@@ -150,42 +150,12 @@ class IndexerTopKKernelVarlenDecode(IndexerTopKKernelVarlen):
             tie_break=tie_break,
             deterministic=deterministic,
             deterministic_ordering=deterministic_ordering,
+            large_occupancy=large_occupancy,
         )
         self.next_n = next_n
-        self.enable_multi_cta = enable_multi_cta
-        self.chunk_size_per_cta = chunk_size_per_cta
-        self.merge_blocks = merge_blocks
-        self.num_ctas_per_row = num_ctas_per_row
         self.enable_dynamic_multi_cta = enable_dynamic_multi_cta
         self.varlen_merge_input = varlen_merge_input
         self.num_sms = num_sms
-
-        if cutlass.const_expr(large_occupancy):
-            # Size candidate SMEM for the single-CTA sampled/filtered selector
-            # while keeping 4 CTAs/SM on SM90/SM100/SM103 (<= 57 KiB/CTA) and
-            # staying within SM120's 99 KiB limit.
-            bytes_per_slot = self.num_buffer_smem_input_idx * (self.index_type.width // 8)
-            smem_input_budget = 44 * 1024 if (not self.merge_blocks and self.max_num_cols >= 131072) else 32 * 1024
-            self.indexer_topk_smem_input_size = smem_input_budget // bytes_per_slot
-            if self.merge_blocks or self.max_num_cols < 2048:
-                self.indexer_topk_smem_input_size = min(self.max_num_cols, self.indexer_topk_smem_input_size)
-
-            if cutlass.const_expr(self.max_num_cols > self.indexer_topk_smem_input_size):
-                self.enable_gmem_store = True
-            else:
-                self.enable_gmem_store = False
-
-            # set the number of threads per cta to 512.
-            if cutlass.const_expr(not self.merge_blocks):
-                self.num_threads_per_cta = 512
-            else:
-                # For merge_blocks, cap num_threads_per_cta so that the tile
-                # width (num_threads_per_cta * vec_size) does not exceed
-                # max_num_cols. Otherwise, out-of-bounds padding elements
-                # created by _fill_oob are counted in the radix histogram
-                # and may be selected as top-k candidates with invalid
-                # indices, causing incorrect results.
-                self.num_threads_per_cta = min(self.max_num_cols // self.vec_size, 512)
 
         # only used for debug info
         if cutlass.const_expr(debug):

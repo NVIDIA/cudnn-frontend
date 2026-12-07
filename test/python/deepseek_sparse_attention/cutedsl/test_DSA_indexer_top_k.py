@@ -1185,32 +1185,47 @@ def test_DSA_indexer_top_k_selector_regimes_and_sample_miss(dtype, tie_break, de
     # 4..5: Regime A Case 2 (random and duplicates).
     patterns[4] = torch.rand(num_cols, dtype=torch.float32, device=device).to(dtype)
     patterns[5] = (cols % 8).to(dtype)
-    # 6..8: Regime A Case 3 (sparse-left rem==1, sparse-right rem==1, sparse rem>1).
-    patterns[6].fill_(-1.0)
-    patterns[6, : top_k - 1] = 2.0
-    patterns[6, top_k - 1 : top_k + 1] = 1.0
-    patterns[7].fill_(-1.0)
-    patterns[7, : top_k - 1] = 2.0
-    patterns[7, num_cols - 2 :] = 1.0
-    patterns[8].fill_(-1.0)
-    patterns[8, : top_k - 65] = 2.0
-    patterns[8, top_k : top_k + 200 * 61 : 61] = 1.0
-
-    # Compute the 32-element sample chunk mask for s_cur=1024 at num_cols=16384.
+    # Compute the 32-element sample chunk mask for s_cur=1024 at num_cols=16384 (rank-173 cutoff).
     sample_mask = torch.zeros(num_cols, dtype=torch.bool, device=device)
     for g in range(32):
         base = (g * (num_cols - 32)) // 32
         sample_mask[base : base + 32] = True
+    sample_idx = torch.where(sample_mask)[0]
+    non_sample = torch.where(~sample_mask)[0]
+
+    # 6..8: Regime A Case 3 (exact sample-boundary tie branch: t_sample == 1.0, n_lt < top_k <= n_lt + n_eq).
+    # 6: Non-uniform sample (100x 2.0, 300x 1.0 -> Step 0 rank-173 cutoff is 1.0), rem == 1.
+    patterns[6].fill_(-1.0)
+    patterns[6, sample_idx[:100]] = 2.0
+    patterns[6, sample_idx[100:400]] = 1.0
+    patterns[6, non_sample[: top_k - 1 - 100]] = 2.0
+    # 7: Uniform sample (all 1024 sampled == 1.0 -> s_and == s_or == 1.0), plus tie at col num_cols-1, rem == 1.
+    patterns[7].fill_(-1.0)
+    patterns[7, sample_idx] = 1.0
+    patterns[7, non_sample[: top_k - 1]] = 2.0
+    patterns[7, num_cols - 1] = 1.0
+    # 8: Non-uniform sample (rank-173 cutoff == 1.0) with rem == 65 > 1 (vectorized boundary-tie collector).
+    patterns[8].fill_(-1.0)
+    patterns[8, sample_idx[:100]] = 2.0
+    patterns[8, sample_idx[100:400]] = 1.0
+    patterns[8, non_sample[: top_k - 65 - 100]] = 2.0
+    patterns[8, non_sample[top_k : top_k + 200 * 50 : 50]] = 1.0
+
+    # Verify patterns 6..8 genuinely land on Case 3 (t_sample == 1.0, n_lt < top_k <= n_lt + n_eq).
+    for row_idx, exp_rem in ((6, 1), (7, 1), (8, 65)):
+        sample_cutoff = patterns[row_idx, sample_idx].float().sort(descending=True).values[172].item()
+        assert sample_cutoff == 1.0
+        n_lt = int((patterns[row_idx] > 1.0).sum().item())
+        n_eq = int((patterns[row_idx] == 1.0).sum().item())
+        assert top_k - n_lt == exp_rem and n_lt + n_eq >= top_k
 
     # 9: Regime A Case 4 OVERFLOW (n_lt > cand_cap): >9000 non-sampled winners above sampled 0.0.
     patterns[9].fill_(0.0)
-    non_sample = torch.where(~sample_mask)[0]
     patterns[9, non_sample[:9000]] = 2.0
     patterns[9, non_sample[9000:9200]] = 1.0
 
     # 10: Regime A Case 4 UNDERFLOW (n_lt + n_eq < top_k): 300 sampled 10.0s force t_sample=10.0.
     patterns[10].fill_(0.0)
-    sample_idx = torch.where(sample_mask)[0]
     patterns[10, sample_idx[:300]] = 10.0
     patterns[10, non_sample[:2500]] = 5.0
 

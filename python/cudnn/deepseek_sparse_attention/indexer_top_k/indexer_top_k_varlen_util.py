@@ -143,6 +143,7 @@ class IndexerTopKKernelVarlen:
         tie_break: int = 0,
         deterministic: bool = False,
         deterministic_ordering: str = "auto",
+        large_occupancy: bool = False,
     ):
         self.dtype = dtype
         self.max_num_cols = max_num_cols
@@ -195,35 +196,55 @@ class IndexerTopKKernelVarlen:
             else:
                 self.max_smem_input_size = 32 * 1024
 
-        self.indexer_topk_smem_input_size = min(self.max_smem_input_size, self.max_num_cols)
-
-        if cutlass.const_expr(self.max_num_cols > self.indexer_topk_smem_input_size):
-            self.enable_gmem_store = True
-        else:
-            self.enable_gmem_store = False
-
         self.return_val = return_val
 
         self.vec_size = num_copy_bits // dtype.width
         if cutlass.const_expr(dtype not in [cutlass.Float32, cute.BFloat16, cutlass.Float16]):
             raise ValueError(f"Unsupported dtype: {dtype}")
 
-        if cutlass.const_expr(dtype == cutlass.Float32):
-            if self.max_num_cols >= self.vec_size * 1024:
-                self.num_threads_per_cta = 1024
+        if cutlass.const_expr(large_occupancy):
+            # Size candidate SMEM for the single-CTA sampled/filtered selector
+            # while keeping 4 CTAs/SM on SM90/SM100/SM103 (<= 57 KiB/CTA) and
+            # staying within SM120's 99 KiB limit.
+            bytes_per_slot = self.num_buffer_smem_input_idx * (self.index_type.width // 8)
+            smem_input_budget = 44 * 1024 if (not self.merge_blocks and self.max_num_cols >= 131072) else 32 * 1024
+            smem_input_size = smem_input_budget // bytes_per_slot
+            if self.merge_blocks or self.max_num_cols < 2048:
+                smem_input_size = min(self.max_num_cols, smem_input_size)
+            self.indexer_topk_smem_input_size = smem_input_size
+            self.enable_gmem_store = self.max_num_cols > self.indexer_topk_smem_input_size
+
+            # set the number of threads per cta to 512.
+            if cutlass.const_expr(not self.merge_blocks):
+                self.num_threads_per_cta = 512
             else:
-                if cutlass.const_expr(self.max_num_cols > 2048 and self.max_num_cols < 8192):
-                    self.num_threads_per_cta = 512
-                else:
-                    self.num_threads_per_cta = 256
+                # For merge_blocks, cap num_threads_per_cta so that the tile
+                # width (num_threads_per_cta * vec_size) does not exceed
+                # max_num_cols. Otherwise, out-of-bounds padding elements
+                # created by _fill_oob are counted in the radix histogram
+                # and may be selected as top-k candidates with invalid
+                # indices, causing incorrect results.
+                self.num_threads_per_cta = min(self.max_num_cols // self.vec_size, 512)
         else:
-            if self.max_num_cols >= 43008:
-                self.num_threads_per_cta = 1024
-            else:
-                if cutlass.const_expr(self.max_num_cols > 4096 and self.max_num_cols < 43008):
-                    self.num_threads_per_cta = 512
+            self.indexer_topk_smem_input_size = min(self.max_smem_input_size, self.max_num_cols)
+            self.enable_gmem_store = self.max_num_cols > self.indexer_topk_smem_input_size
+
+            if cutlass.const_expr(dtype == cutlass.Float32):
+                if self.max_num_cols >= self.vec_size * 1024:
+                    self.num_threads_per_cta = 1024
                 else:
-                    self.num_threads_per_cta = 256
+                    if cutlass.const_expr(self.max_num_cols > 2048 and self.max_num_cols < 8192):
+                        self.num_threads_per_cta = 512
+                    else:
+                        self.num_threads_per_cta = 256
+            else:
+                if self.max_num_cols >= 43008:
+                    self.num_threads_per_cta = 1024
+                else:
+                    if cutlass.const_expr(self.max_num_cols > 4096 and self.max_num_cols < 43008):
+                        self.num_threads_per_cta = 512
+                    else:
+                        self.num_threads_per_cta = 256
 
         # radix-based filter parameters.
         if cutlass.const_expr(dtype == cutlass.Float32):
