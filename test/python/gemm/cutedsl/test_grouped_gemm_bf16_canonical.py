@@ -522,11 +522,12 @@ BLOCKSCALED_KERNELS = {
 
 def role_barrier_pairs(operands):
     """Every distinct (barrier id, participating threads) pair of the ``barrier.sync id, threads`` operand strings. A
-    barrier id held in a register (chosen at run time) is recorded as ``"runtime"``."""
+    barrier id held in a register (``%r...``, chosen at run time) is recorded as ``"runtime"``; an immediate id is read
+    in its own base (``2`` or ``0x2``)."""
     pairs = set()
     for operand in operands:
         barrier_id, threads = operand.split(",")
-        pairs.add((int(barrier_id) if barrier_id.isdigit() else "runtime", int(threads)))
+        pairs.add(("runtime" if barrier_id.startswith("%") else int(barrier_id, 0), int(threads, 0)))
     return pairs
 
 
@@ -542,6 +543,9 @@ def test_role_barrier_pairs_keep_every_count():
     assert role_barrier_pairs(["2,128", "3,128", "3,160", "4,32"]) != expected
     assert role_barrier_pairs(["2,128", "3,160", "4,32", "4,64"]) != expected
     assert role_barrier_pairs(["3,32", "%r7,128", "%r9,256"]) == expected_role_barrier_pairs("wgrad_sm90_pingpong")
+    # Immediate ids in hexadecimal are fixed barriers, not runtime ones.
+    assert role_barrier_pairs(["3,32", "0x2,128", "0x5,256"]) == {(3, 32), (2, 128), (5, 256)}
+    assert role_barrier_pairs(["3,32", "0x2,128", "0x5,256"]) != expected_role_barrier_pairs("wgrad_sm90_pingpong")
 
 
 @pytest.mark.parametrize(
