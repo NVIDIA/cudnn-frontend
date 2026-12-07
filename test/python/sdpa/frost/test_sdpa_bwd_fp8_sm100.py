@@ -73,7 +73,7 @@ def test_engine_is_registered():
     assert c.d == frozenset({64, 128}) and not c.d_envelope and not c.dqk_ge_dv
     assert c.dtypes == frozenset({cudnn.data_type.FP8_E4M3})
     assert c.out_dtypes == frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16})
-    assert c.amax_dgrad and c.causal and c.gqa and c.swa and c.deterministic and not c.bottom_right and not c.thd
+    assert c.amax_dgrad and c.causal and c.gqa and c.swa and c.deterministic and not c.bottom_right and c.thd and c.thd_ragged_offsets
     assert (c.sm_lo, c.sm_hi) == (100, 107)
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS
 

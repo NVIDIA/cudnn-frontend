@@ -395,7 +395,7 @@ def test_grouped_gemm_dglu_dense_compile_execute_fp8(
     ids=["2cta", "1cta", "2cta_scalar"],
 )
 def test_grouped_gemm_dglu_dense_compile_execute_with_h(mma_tiler_mn, cluster_shape_mn, vector_f32, use_dynamic_sched, request):
-    """sample_h / sample_sfh_col (MXFP8 dSwiGLU, SM100/103): h and its scales match the reference, and dH and both SFD
+    """sample_h / sample_sfh_col (MXFP8 dSwiGLU, SM100/103/107): h and its scales match the reference, and dH and both SFD
     planes are byte-equal to the run without h on the same inputs. The experts include an empty, a one-row and a multi-tile
     one."""
     runs = []
@@ -3008,13 +3008,13 @@ def test_grouped_gemm_dglu_dbias_cache_keys_on_n(request, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-#  Optional h output (MXFP8 dSwiGLU, SM100/103): wrapper and rejections
+#  Optional h output (MXFP8 dSwiGLU, SM100/103/107): wrapper and rejections
 # ---------------------------------------------------------------------------
 
 
-def _skip_unless_sm100():
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("the h output requires SM100/103")
+def _skip_unless_h_supported():
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("the h output requires SM100/103/107")
 
 
 @pytest.mark.L0
@@ -3024,7 +3024,7 @@ def test_grouped_gemm_dglu_wrapper_generate_h(request, monkeypatch, dynamic_mnkl
     """generate_h=True with the deterministic dprob returns the default results unchanged (dprob to FP32 rounding) plus
     h_tensor and sfh_col_tensor (checked against the reference), from one plan keyed as the default plan plus "h" that a
     call with other data reuses."""
-    _skip_unless_sm100()
+    _skip_unless_h_supported()
     from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
 
     monkeypatch.setenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", dynamic_mnkl)
@@ -3053,11 +3053,10 @@ def test_grouped_gemm_dglu_wrapper_generate_h(request, monkeypatch, dynamic_mnkl
 
 @pytest.mark.L0
 @torch_fork_set_rng(seed=43)
-def test_grouped_gemm_dglu_h_rejections(request, monkeypatch):
+def test_grouped_gemm_dglu_h_rejections(request):
     """Invalid h requests raise ValueError: at check_support, at execute when the h tensors do not match the plan, and
     in the wrapper."""
-    _skip_unless_sm100()
-    import cudnn.api_base
+    _skip_unless_h_supported()
 
     inputs, cfg = case = _build_dglu_case(request, *_DGLU_FP8_ARGS)
     rows, n = inputs["tensor_m"], cfg["n"]
@@ -3132,11 +3131,13 @@ def test_grouped_gemm_dglu_h_rejections(request, monkeypatch):
     h, sfh = tensors["h_tensor"], tensors["sfh_col_tensor"]
     h_strided = torch.empty((rows, 2 * n, *h.shape[2:]), dtype=h.dtype, device=h.device)[:, :n]
     sfh_strided = torch.empty(2 * sfh.numel(), dtype=sfh.dtype, device=sfh.device)[::2]
+    h_misaligned = torch.empty(h.numel() + 16, dtype=h.dtype, device=h.device)[16:].view(h.shape)
     for match, overrides in [
         ("h_tensor must have shape", {"h_tensor": h[:1]}),
         ("h_tensor must have shape", {"h_tensor": h[:, : n // 2]}),
         ("h_tensor must be dense", {"h_tensor": h_strided}),
         ("h_tensor must have dtype", {"h_tensor": h.view(torch.float8_e5m2)}),
+        ("h_tensor must have a 32-byte aligned", {"h_tensor": h_misaligned}),
         ("sfh_col_tensor must have shape", {"sfh_col_tensor": sfh[:1]}),
         ("sfh_col_tensor must be contiguous", {"sfh_col_tensor": sfh_strided}),
         ("sfh_col_tensor must have dtype", {"sfh_col_tensor": sfh.view(torch.uint8)}),
@@ -3182,10 +3183,6 @@ def test_grouped_gemm_dglu_h_rejections(request, monkeypatch):
             d_dtype=torch.bfloat16,
             generate_h=True,
         )
-
-    # SM107 (Rubin): the h output is SM100/103 only.
-    monkeypatch.setattr(cudnn.api_base, "get_device_type", lambda: "rubin")
-    rejected("SM100/103")
 
 
 # BF16 dSwiGLU recomputed activation past 2^31 elements (rows x N).
