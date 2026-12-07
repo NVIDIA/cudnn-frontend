@@ -26,13 +26,15 @@ Determinism coverage:
   changed-neighbor, and duplicated batches. The public BF16 wrapper remains
   **Replay only** because the Sage FP8 V scale is reduced across the batch.
 
-Measured on NVIDIA B300 SXM6 AC (SM103, cc 10.3) with PyTorch 2.14.1+cu130,
-cuDNN 9.24.0, and CuTe DSL 4.8.1 (CUDA 13.4): **39 passed, 0 skipped** across
-`-m "L0 or L1"` (`test_BSA_nvfp4_forward.py`), **96 passed** in
-`core/test_import_boundaries.py`, **90 passed, 13 skipped** in
-`block_sparse_attention/cutedsl/test_BSA_api.py` (`-m L0`), and
-`scripts/check_python_invariants.py` clean. SM100 (cc 10.0) runtime remains
-**unverified** in this run. No backward kernel is provided for this API.
+Measured on NVIDIA B300 SXM6 AC (SM103, cc 10.3) with PyTorch 2.16.0.dev+cu130,
+cuDNN 9.26.0, and CuTe DSL 4.9.0 (CUDA 13.4; also verified with PyTorch
+2.14.1+cu130, cuDNN 9.24.0, and CuTe DSL 4.8.1): **40 passed, 0 skipped** across
+`-m "L0 or L1"` (`test_BSA_nvfp4_forward.py`, including misaligned contiguous
+view normalization), **96 passed** in `core/test_import_boundaries.py`,
+**90 passed, 13 skipped** in `block_sparse_attention/cutedsl/test_BSA_api.py`
+(`-m L0`), and `scripts/check_python_invariants.py` clean. SM100 (cc 10.0)
+runtime remains **unverified** in this run. No backward kernel is provided for
+this API.
 
 ### SM107 packed D192/V128 forward
 

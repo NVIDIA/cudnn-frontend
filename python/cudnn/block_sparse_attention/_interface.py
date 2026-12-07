@@ -2428,7 +2428,7 @@ def _bsa_attn_fwd_sm100_nvfp4_blk128(
     assert v_fp8.dtype == torch.float8_e4m3fn
     assert q_fp4.is_cuda and k_fp4.device == v_fp8.device == q_fp4.device
     with torch.cuda.device(q_fp4.device):
-        q_fp4, k_fp4, v_fp8 = q_fp4.contiguous(), k_fp4.contiguous(), v_fp8.contiguous()
+        q_fp4, k_fp4, v_fp8 = [t.clone() if t.data_ptr() % 16 != 0 else t for t in (q_fp4.contiguous(), k_fp4.contiguous(), v_fp8.contiguous())]
         arch = _get_device_arch_for_device(q_fp4.device.index)
         assert arch in (100, 103), "NVFP4 blk128 requires SM100/SM103"
         q_blocks, kv_blocks = _ceil_div_int(sq, 128), _ceil_div_int(sk, 128)
@@ -2436,6 +2436,10 @@ def _bsa_attn_fwd_sm100_nvfp4_blk128(
         assert q_sf.device == k_sf.device == q_fp4.device
         q_sf = (q_sf if q_sf.shape == (batch, heads, q_blocks, 1024) else q_sf.reshape(batch, heads, q_blocks, 1024)).contiguous()
         k_sf = (k_sf if k_sf.shape == (batch, heads, kv_blocks, 1024) else k_sf.reshape(batch, heads, kv_blocks, 1024)).contiguous()
+        if q_sf.data_ptr() % 16 != 0:
+            q_sf = q_sf.clone()
+        if k_sf.data_ptr() % 16 != 0:
+            k_sf = k_sf.clone()
         assert v_scale.dtype == torch.float32 and v_scale.device == q_fp4.device
         v_scale = (v_scale if v_scale.shape == (heads, 128) else v_scale.reshape(heads, 128)).contiguous()
         assert block_index.ndim == 4 and block_index.shape[:3] == (batch, heads, q_blocks)

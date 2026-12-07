@@ -267,7 +267,7 @@ class BlockSparseAttnForwardNvfp4Sm100Blk128(BlockSparseAttnForwardFp8FusedPvSm1
 
         softmax_scale_log2, softmax_scale = utils.compute_softmax_scale_log2(softmax_scale)
 
-        self.kernel(
+        self.kernel_nvfp4(
             mQ,
             mK,
             mV,
@@ -306,7 +306,7 @@ class BlockSparseAttnForwardNvfp4Sm100Blk128(BlockSparseAttnForwardFp8FusedPvSm1
         )
 
     @cute.kernel
-    def kernel(
+    def kernel_nvfp4(
         self,
         mQ: cute.Tensor,  # (s_q, d, h, b)
         mK: cute.Tensor,  # (s_k, d, h_k, b_k)
@@ -596,7 +596,7 @@ class BlockSparseAttnForwardNvfp4Sm100Blk128(BlockSparseAttnForwardFp8FusedPvSm1
         if warp_idx <= self.softmax1_warp_ids[-1]:
             cute.arch.setmaxregister_increase(self.num_regs_softmax)
             tmem_alloc_barrier.arrive_and_wait()
-            tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
+            tmem.retrieve_ptr(self.qk_acc_dtype)
             softmax_loop = partial(
                 self.softmax_loop,
                 softmax_scale_log2=softmax_scale_log2,
@@ -627,7 +627,7 @@ class BlockSparseAttnForwardNvfp4Sm100Blk128(BlockSparseAttnForwardFp8FusedPvSm1
         if warp_idx >= self.correction_warp_ids[0] and warp_idx < self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_correction)
             tmem_alloc_barrier.arrive_and_wait()
-            tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
+            tmem.retrieve_ptr(self.qk_acc_dtype)
             self.correction_loop(
                 thr_mma_pv,
                 tOtO,
@@ -650,7 +650,7 @@ class BlockSparseAttnForwardNvfp4Sm100Blk128(BlockSparseAttnForwardFp8FusedPvSm1
 
         return
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel_nvfp4.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
     @cute.jit
     def load_nvfp4(
@@ -973,7 +973,6 @@ class BlockSparseAttnForwardNvfp4Sm100Blk128(BlockSparseAttnForwardFp8FusedPvSm1
                 process_tile = raw_block_count > Int32(0) if const_expr(self.allow_empty_block_nums) else True
                 block_iter_count = (raw_block_count + 1) & ~1
             else:
-                raw_block_count = block_sparse_num
                 process_tile = True
                 block_iter_count = (block_sparse_num + 1) & ~1
 
@@ -1007,7 +1006,7 @@ class BlockSparseAttnForwardNvfp4Sm100Blk128(BlockSparseAttnForwardFp8FusedPvSm1
                 sV_cur = sV[None, None, None, Vi_index]
 
                 pair_count = (block_iter_count - 2) // 2
-                for i in cutlass.range(pair_count, unroll=1):
+                for _ in cutlass.range(pair_count, unroll=1):
                     for stage in cutlass.range_constexpr(self.s_stage):
                         if const_expr(stage == 0):
                             phase_cur, O_acc_cur = phase_s0, O_acc_s0

@@ -32,15 +32,13 @@ def require_sm100_nvfp4():
 
 
 def _quantize_nvfp4(q, k, v):
-    from cudnn.block_sparse_attention._nvfp4_quant import _quantize_nvfp4_qk_sage_v_bhsd
-
-    return _quantize_nvfp4_qk_sage_v_bhsd(q, k, v)
+    quant_mod = importlib.import_module("cudnn.block_sparse_attention._nvfp4_quant")
+    return quant_mod._quantize_nvfp4_qk_sage_v_bhsd(q, k, v)
 
 
 def _bsa_nvfp4_fwd(q4, k4, v8, q_sf, k_sf, v_scale, index, topk, scale=None, *, block_sizes=None, q2k_block_nums=None, kv_splits=1):
-    from cudnn.block_sparse_attention._interface import _bsa_attn_fwd_sm100_nvfp4_blk128
-
-    return _bsa_attn_fwd_sm100_nvfp4_blk128(q4, k4, v8, q_sf, k_sf, v_scale, index, topk, scale, block_sizes, q2k_block_nums, kv_splits)
+    interface = importlib.import_module("cudnn.block_sparse_attention._interface")
+    return interface._bsa_attn_fwd_sm100_nvfp4_blk128(q4, k4, v8, q_sf, k_sf, v_scale, index, topk, scale, block_sizes, q2k_block_nums, kv_splits)
 
 
 def _round_to_e2m1_codes(x: torch.Tensor) -> torch.Tensor:
@@ -184,8 +182,8 @@ def test_nvfp4_public_exports_do_not_eagerly_import_quantizer():
     sys.modules.pop(private_module, None)
 
     import cudnn
-    from cudnn import ops
 
+    ops = importlib.import_module("cudnn.ops")
     package = importlib.import_module("cudnn.block_sparse_attention")
     assert cudnn.block_sparse_attention_nvfp4_forward is package.block_sparse_attention_nvfp4_forward
     assert cudnn.BSA.block_sparse_attention_nvfp4_forward is package.block_sparse_attention_nvfp4_forward
@@ -211,7 +209,9 @@ def test_nvfp4_blk128_dsl_gate_precedes_quantizer_import(monkeypatch, version):
 @pytest.mark.L0
 @pytest.mark.usefixtures("require_sm100_nvfp4")
 def test_nvfp4_public_api_validation():
-    from cudnn import block_sparse_attention_nvfp4_forward
+    import cudnn
+
+    block_sparse_attention_nvfp4_forward = cudnn.block_sparse_attention_nvfp4_forward
 
     q, k, v = _make_inputs(1, 1, 128, 128)
     index = torch.zeros((1, 1, 1, 1), device="cuda", dtype=torch.int32)
@@ -384,8 +384,11 @@ def test_sm100_nvfp4_split_rescaling_and_zero_extents(kv_splits):
 @pytest.mark.parametrize("splits", [1, 3])
 def test_sm100_nvfp4_public_cache_reuse_and_graph(monkeypatch, splits):
     """Public API reuses compiled quantizer and attention kernels across shapes, runs with zero host sync, and supports CUDA Graph capture/replay."""
-    from cudnn import block_sparse_attention_nvfp4_forward
-    from cudnn.block_sparse_attention import _interface, _nvfp4_quant
+    import cudnn
+
+    block_sparse_attention_nvfp4_forward = cudnn.block_sparse_attention_nvfp4_forward
+    _interface = importlib.import_module("cudnn.block_sparse_attention._interface")
+    _nvfp4_quant = importlib.import_module("cudnn.block_sparse_attention._nvfp4_quant")
 
     torch.manual_seed(4901 + splits)
     cases = []
@@ -460,7 +463,9 @@ def _side_stream_noise(side_stream: torch.cuda.Stream, a: torch.Tensor, b: torch
 )
 def test_sm100_nvfp4_public_replay_determinism(name, shape, variable, sizes_mode, kv_splits):
     """Public BF16 end-to-end API replays identically bit-for-bit across fresh allocations and concurrent CUDA work."""
-    from cudnn import block_sparse_attention_nvfp4_forward
+    import cudnn
+
+    block_sparse_attention_nvfp4_forward = cudnn.block_sparse_attention_nvfp4_forward
 
     batch, heads, sq, sk, topk = shape
     torch.manual_seed(5100 + sq + kv_splits)
@@ -557,3 +562,51 @@ def test_sm100_nvfp4_quantized_batch_invariance(kv_splits):
     duplicated = run_order([0, 0])
     assert torch.equal(_raw_bytes(duplicated[0]), solo_bytes)
     assert torch.equal(_raw_bytes(duplicated[1]), solo_bytes)
+
+
+@pytest.mark.L0
+@pytest.mark.usefixtures("require_sm100_nvfp4")
+def test_sm100_nvfp4_misaligned_contiguous_views_match_aligned():
+    """Contiguous views starting off 16-byte boundaries normalize cleanly and match aligned inputs bit-for-bit."""
+    import cudnn
+
+    torch.manual_seed(5301)
+    batch, heads, sq, sk, topk = 1, 2, 131, 259, 3
+    q_aligned, k_aligned, v_aligned = _make_inputs(batch, heads, sq, sk, gain=0.5)
+    index, nums, sizes = _make_metadata(batch, heads, sq, sk, topk, variable=True, sizes_mode=3)
+
+    def _misaligned_view(tensor: torch.Tensor, elem_offset: int) -> torch.Tensor:
+        pool = torch.empty(tensor.numel() + elem_offset + 16, device=tensor.device, dtype=tensor.dtype)
+        view = pool[elem_offset : elem_offset + tensor.numel()].view(tensor.shape)
+        view.copy_(tensor)
+        assert view.is_contiguous() and view.data_ptr() % 16 != 0
+        return view
+
+    q_view = _misaligned_view(q_aligned, 1)  # +2 bytes
+    k_view = _misaligned_view(k_aligned, 3)  # +6 bytes
+    v_view = _misaligned_view(v_aligned, 5)  # +10 bytes
+
+    quant_aligned = _quantize_nvfp4(q_aligned, k_aligned, v_aligned)
+    quant_view = _quantize_nvfp4(q_view, k_view, v_view)
+    for got, expected in zip(quant_view, quant_aligned):
+        assert torch.equal(_raw_bytes(got), _raw_bytes(expected))
+
+    out_aligned = cudnn.block_sparse_attention_nvfp4_forward(q_aligned, k_aligned, v_aligned, index, topk, sizes, nums, sparse_block_size=128)["o_tensor"]
+    out_view = cudnn.block_sparse_attention_nvfp4_forward(q_view, k_view, v_view, index, topk, sizes, nums, sparse_block_size=128)["o_tensor"]
+    assert torch.equal(_raw_bytes(out_view), _raw_bytes(out_aligned))
+
+    # Direct internal kernel entry also handles misaligned quantized contiguous views.
+    q4, k4, v8, q_sf, k_sf, v_scale = quant_aligned
+    out_direct_view = _bsa_nvfp4_fwd(
+        _misaligned_view(q4, 1),
+        _misaligned_view(k4, 3),
+        _misaligned_view(v8, 5),
+        _misaligned_view(q_sf, 7),
+        _misaligned_view(k_sf, 9),
+        v_scale,
+        index,
+        topk,
+        block_sizes=sizes,
+        q2k_block_nums=nums,
+    )
+    assert torch.equal(_raw_bytes(out_direct_view), _raw_bytes(out_aligned))

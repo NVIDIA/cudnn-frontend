@@ -422,7 +422,16 @@ class _Nvfp4QuantizerSm100:
         )
 
 
+def _ensure_aligned_16(tensor: torch.Tensor) -> torch.Tensor:
+    """Copy a contiguous view into 16-byte aligned storage only when its start pointer is misaligned."""
+    if tensor.data_ptr() % 16 != 0:
+        tensor = tensor.clone()
+    return tensor
+
+
 def _to_dynamic_cute_tensor(tensor: torch.Tensor) -> cute.Tensor:
+    if tensor.data_ptr() % 16 != 0:
+        raise ValueError(f"Expected 16-byte aligned tensor storage, got data_ptr={tensor.data_ptr():#x}")
     return to_cute_tensor(
         tensor.view(-1),
         assumed_align=16,
@@ -483,6 +492,9 @@ def _quantize_nvfp4_qk_sage_v_bhsd(
     num_k_chunks = (seqlen_k + _Nvfp4QuantizerSm100.STATS_ROWS_PER_CHUNK - 1) // _Nvfp4QuantizerSm100.STATS_ROWS_PER_CHUNK
 
     with torch.cuda.device(device):
+        q_bhsd = _ensure_aligned_16(q_bhsd)
+        k_bhsd = _ensure_aligned_16(k_bhsd)
+        v_bhsd = _ensure_aligned_16(v_bhsd)
         q_fp4 = torch.empty((batch_size, num_heads, seqlen_q, head_dim // 2), dtype=torch.uint8, device=device)
         k_fp4 = torch.empty((batch_size, num_heads, seqlen_k, head_dim // 2), dtype=torch.uint8, device=device)
         v_fp8 = torch.empty_like(v_bhsd, dtype=torch.float8_e4m3fn)
