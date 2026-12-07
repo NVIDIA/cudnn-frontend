@@ -27,7 +27,7 @@ def _dense_sdpa_graph(handle, q, k, v, o, stats):
         handle=handle,
     )
     Q, K, V = g.tensor_like(q), g.tensor_like(k), g.tensor_like(v)
-    out_t, stats_t = g.sdpa(name="sdpa", q=Q, k=K, v=V, is_inference=False, attn_scale=q.shape[-1] ** -0.5, use_causal_mask=True)
+    out_t, stats_t = g.sdpa(name="sdpa", q=Q, k=K, v=V, generate_stats=True, attn_scale=q.shape[-1] ** -0.5, use_causal_mask=True)
     out_t.set_output(True).set_dim(o.shape).set_stride(o.stride())
     stats_t.set_output(True).set_data_type(cudnn.data_type.FLOAT).set_dim(stats.shape).set_stride(stats.stride())
     g.validate()
