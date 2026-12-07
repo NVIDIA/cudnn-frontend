@@ -139,6 +139,8 @@ def test_mxfp8_omitted_scale_o_is_compiled_out_not_a_cached_dummy(monkeypatch):
         "cluster_reduce",
         "batch_invariant",
         "o_scale",
+        "nvfp4_v_sf_swizzled",
+        "kv_scale_th",
     ], params[j + 2 :]
     assert inspect.signature(SdpaFwdDsl.__init__).parameters["o_scale"].default is False
 
