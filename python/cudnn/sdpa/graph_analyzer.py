@@ -346,6 +346,10 @@ class SdpaGraphFacts:
     # rows that fold it into their mask word (``Capabilities.kv_mask``).
     has_kv_mask: bool = False
     kv_mask_t: Any = None
+    # The half sdpa's per-tensor K / V descales (python-only inputs, FP8 K / V only): pass-by-value FP32 scalars read on
+    # the host at execute.  The scores use attn_scale * descale_k; O is multiplied by descale_v before its one rounding.
+    kv_descale_k_t: Any = None
+    kv_descale_v_t: Any = None
     kv_mask_dim: tuple = ()
     kv_mask_stride: tuple = ()
     kv_mask_dtype: Optional[Any] = None
@@ -821,6 +825,12 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     if _fp8_family and (dsc_q is None or dsc_k is None or dsc_v is None):
         op = "sdpa_mxfp8_backward" if is_mxfp8_bwd else "sdpa_mxfp8" if is_mxfp8 else "sdpa_fp8_backward" if is_fp8_bwd else "sdpa_fp8"
         return _invalid(f"{op} requires descale_q / descale_k / descale_v")
+    kv_dsc_k = kv_dsc_v = None
+    if not _fp8_family and not is_backward:
+        low_bit_reason = validate_low_bit_kv(q, k, v, dsc_k, dsc_v)
+        if low_bit_reason is not None:
+            return _invalid(low_bit_reason)
+        kv_dsc_k, kv_dsc_v = dsc_k, dsc_v
     # The MXFP8 backward additionally carries one block-scale tensor per
     # transposed payload and for dO (see the port table in _pygraph.py).
     dsc_q_T, dsc_k_T, dsc_dO, dsc_dO_T = (rec.get(n) for n in ("descale_q_T", "descale_k_T", "descale_dO", "descale_dO_T"))
@@ -1045,6 +1055,8 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         bias_dtype=bias_dtype,
         has_kv_mask=kv_mask is not None,
         kv_mask_t=kv_mask,
+        kv_descale_k_t=kv_dsc_k,
+        kv_descale_v_t=kv_dsc_v,
         kv_mask_dim=kv_mask_dim,
         kv_mask_stride=kv_mask_stride,
         kv_mask_dtype=kv_mask_dtype,
@@ -1222,6 +1234,52 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
 # ---------------------------------------------------------------------------
 
 
+# Low-bit K/V storage on ``graph.sdpa`` (16-bit MMA; FP8 MMA is ``sdpa_fp8``). The K/V dtype is read from the K / V
+# tensors and a scale's granularity from its shape; there is no mode flag.
+_LOW_BIT_KV = (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
+_HALF = (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+
+
+def validate_low_bit_kv(q, k, v, descale_k, descale_v) -> Optional[str]:
+    """Every graph-contract rule for low-bit K/V on a ``graph.sdpa`` forward; the refusal reason (naming the operand), or None.
+
+    ============================  ==============================  ===========================================
+    K / V dtype (both the same)   ``descale_k`` / ``descale_v``   granularity (from the scale's shape)
+    ============================  ==============================  ===========================================
+    Q's dtype (FP16 / BF16)       must be unset                   --
+    FP8_E4M3 / FP8_E5M2           optional, each independently    per tensor: (1, 1, 1, 1) pass-by-value FLOAT,
+                                  (unset = 1)                     positive and finite at execute
+    ============================  ==============================  ===========================================
+
+    Q and O are FP16 / BF16: the MMA is 16-bit and low-bit K / V are widened exactly into it. A graph whose Q is FP8
+    belongs on ``sdpa_fp8`` (FP8 MMA). Which engines serve a valid graph (head dims, arch, phases) is the engines'
+    capability rows, not this function."""
+    k_dt, v_dt = k.get_data_type(), v.get_data_type()
+    low_bit = k_dt in _LOW_BIT_KV or v_dt in _LOW_BIT_KV
+    if not low_bit:
+        if descale_k is not None or descale_v is not None:
+            return "descale_k / descale_v apply to low-bit (FP8) K / V only"
+        return None
+    if k_dt != v_dt:
+        return f"low-bit K / V dtypes must match; got K {k_dt} and V {v_dt}"
+    if q.get_data_type() not in _HALF:
+        return "low-bit K / V on sdpa need FP16 / BF16 Q (16-bit MMA); an FP8 Q graph is sdpa_fp8"
+    for name, t in (("descale_k", descale_k), ("descale_v", descale_v)):
+        if t is None:
+            continue
+        if not all(int(d) == 1 for d in t.get_dim()):
+            return f"{name}: only per-tensor (1, 1, 1, 1) scales are supported; got dims {tuple(t.get_dim())}"
+        if not _host_fp32_scalar(t):
+            return f"{name} must be a pass-by-value FLOAT (1, 1, 1, 1) scalar"
+    return None
+
+
+def _host_fp32_scalar(t) -> bool:
+    """Whether ``t`` is a pass-by-value FP32 (1, 1, 1, 1) scalar: its value is in host memory at execute."""
+    by_value = t.get_is_pass_by_value() if hasattr(t, "get_is_pass_by_value") else getattr(t, "is_pass_by_value", False)
+    return bool(by_value) and t.get_data_type() == cudnn.data_type.FLOAT and all(int(d) == 1 for d in t.get_dim())
+
+
 def runtime_scale_decline(facts: SdpaGraphFacts) -> Optional[str]:
     """Why a runtime attn_scale cannot be served by an engine that reads it on the host at execute, or None.
 
@@ -1229,21 +1287,21 @@ def runtime_scale_decline(facts: SdpaGraphFacts) -> Optional[str]:
     t = facts.scale_t
     if t is None:
         return None
-    by_value = t.get_is_pass_by_value() if hasattr(t, "get_is_pass_by_value") else getattr(t, "is_pass_by_value", False)
-    if not by_value or t.get_data_type() != cudnn.data_type.FLOAT or any(int(d) != 1 for d in t.get_dim()):
+    if not _host_fp32_scalar(t):
         return "a tensor attn_scale is served only as a pass-by-value FP32 (1, 1, 1, 1) scalar (a device-resident scale would need a host sync)"
     return None
 
 
-def read_runtime_scale(pack, index: int) -> float:
-    """The host FP32 attn_scale bound at slot ``index`` of a normalized VariantPack, read without a device sync."""
+def read_runtime_scale(pack, index: int, name: str = "attn_scale") -> float:
+    """The host FP32 scalar (``attn_scale``, or a K / V descale: then positive) bound at slot ``index`` of a normalized
+    VariantPack, read without a device sync."""
     ptr = pack.native.pointer(index)
     kind, _ = pack.observed_device(index)
     if not ptr or kind not in (-1, 1) or 0 <= pack.observed_bytes(index) < 4:
-        raise ValueError("cudnn.sdpa: attn_scale must be bound as a host FP32 scalar (pass-by-value)")
+        raise ValueError(f"cudnn.sdpa: {name} must be bound as a host FP32 scalar (pass-by-value)")
     value = ctypes.c_float.from_address(ptr).value
-    if not math.isfinite(value):
-        raise ValueError(f"cudnn.sdpa: attn_scale must be finite; got {value}")
+    if not math.isfinite(value) or (name != "attn_scale" and not value > 0):
+        raise ValueError(f"cudnn.sdpa: {name} must be {'finite' if name == 'attn_scale' else 'positive and finite'}; got {value}")
     return value
 
 
@@ -1478,18 +1536,19 @@ def _safe_uid(t: Any) -> Optional[int]:
     return uid if isinstance(uid, int) and uid >= 0 else None
 
 
-def read_runtime_scale_buffer(buf) -> float:
-    """The host FP32 attn_scale handed to a tensor-resolved plan (a CPU tensor, a host number or a host address), without a sync."""
+def read_runtime_scale_buffer(buf, name: str = "attn_scale") -> float:
+    """The host FP32 scalar (as read_runtime_scale) handed to a tensor-resolved plan (a CPU tensor, a host number or a host
+    address), without a sync."""
     if isinstance(buf, int) and not isinstance(buf, bool):
         value = ctypes.c_float.from_address(buf).value  # a variant-pack int is an address
     elif isinstance(buf, numbers.Real):
         value = float(buf)
     elif getattr(getattr(buf, "device", None), "type", "cpu") != "cpu":
-        raise ValueError("cudnn.sdpa: attn_scale must be bound as a host FP32 scalar (pass-by-value); got a device buffer")
+        raise ValueError(f"cudnn.sdpa: {name} must be bound as a host FP32 scalar (pass-by-value); got a device buffer")
     else:
         value = float(buf.reshape(-1)[0]) if hasattr(buf, "reshape") else float(buf)
-    if not math.isfinite(value):
-        raise ValueError(f"cudnn.sdpa: attn_scale must be finite; got {value}")
+    if not math.isfinite(value) or (name != "attn_scale" and not value > 0):
+        raise ValueError(f"cudnn.sdpa: {name} must be {'finite' if name == 'attn_scale' else 'positive and finite'}; got {value}")
     return value
 
 
