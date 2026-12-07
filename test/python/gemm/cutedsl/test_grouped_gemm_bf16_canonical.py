@@ -14,8 +14,17 @@ from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import make_grouped_gemm_wg
 pytestmark = pytest.mark.L0
 
 
+# The SM90 cases of test_warp_role_barriers_are_subset_barriers compile for sm_90a and launch nothing, so an SM90 GPU
+# runs them too.
+SM90_BARRIER_CASES = ("sm90_", "wgrad_sm90_")
+
+
 @pytest.fixture(autouse=True)
-def require_sm100():
+def require_sm100(request):
+    operation = getattr(request.node, "callspec", None)
+    operation = operation.params.get("operation", "") if operation is not None else ""
+    if str(operation).startswith(SM90_BARRIER_CASES) and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9:
+        return
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("SM100 is required")
 
