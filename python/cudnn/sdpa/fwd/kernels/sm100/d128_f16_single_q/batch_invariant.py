@@ -86,11 +86,20 @@ def mismatch(facts, knobs):
     return class_mismatch(facts, knobs)
 
 
+# Pages of fewer keys than this are gathered by the warps one page at a time instead of by TMA.
+TMA_MIN_PAGE = 8
+
+
+def warp_gathered(facts) -> bool:
+    """Whether this graph's K / V pages are gathered by the warps (pages below TMA_MIN_PAGE keys) rather than by TMA."""
+    return bool(facts.has_paged_kv) and facts.page_size < TMA_MIN_PAGE
+
+
 def class_mismatch(facts, knobs):
     """The class's rules on a graph its architecture serves; shared with the Rubin row, which runs this body too."""
     if max(facts.d_qk, facts.d_v) > 128:
         return "the SM100 batch-invariant class serves head dims up to 128"
-    if facts.has_paged_kv and facts.page_size < 8:
+    if warp_gathered(facts):
         if (facts.d_qk, facts.d_v) != (128, 128):
             return "pages below 8 keys are gathered on the D128 tile only"
         if facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2):
