@@ -3,7 +3,7 @@
 
 """Shared SM100 convolution MMA, swizzle, operand layout, and epilogue datapath helpers."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Literal, Type
 
 import cutlass
@@ -23,7 +23,6 @@ _SMEM_ALIGNMENT = 1024
 _MIN_AB_STAGES = 2
 _MAX_AB_STAGES = 6
 _NUM_C_STAGES = 2
-_WIDE_SUBTILE_N = 64
 
 
 def _mma_kind_for_dtype(ab_dtype: Type[Numeric]) -> "prims.Tcgen05MMAKind":
@@ -287,10 +286,3 @@ def _select_ab_stages(
         if _smem_bytes(a_layout, b_layout, epi_datapath, c_dtype, candidate) <= smem_capacity_bytes:
             return candidate
     raise ValueError(f"{op_name}: operand stages do not fit in shared memory")
-
-
-def _select_wgrad_epi_datapath(config: ConvTileConfig, output_dtype: Type[Numeric]) -> _EpiDatapath:
-    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs, output_dtype)
-    if epi_datapath.store_kind == "swizzled" and output_dtype.width <= 16 and config.cta_tile_n % (epi_datapath.warp_n_count * _WIDE_SUBTILE_N) == 0:
-        return replace(epi_datapath, subtile_n=_WIDE_SUBTILE_N, ldtm_repx=_WIDE_SUBTILE_N)
-    return epi_datapath

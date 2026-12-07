@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unsplit shape-generic unit-stride dgrad: output (N*D*H*W, C), reduction T*R*S*K.
+"""Shape-generic unit-stride dgrad: output (N*D*H*W, C), reduction T*R*S*K.
 
     dX[n, c, d, h, w] = sum over (k, t, r, s) of
         dY[n, k,
@@ -9,37 +9,17 @@
            h + padding[1] - r*dilation[1],
            w + padding[2] - s*dilation[2]] * W[k, c, t, r, s]
 
-Indexing the filter in reversed spatial order t_tilde = T - 1 - t,
-r_tilde = R - 1 - r, s_tilde = S - 1 - s in [0, T) x [0, R) x [0, S) yields
-non-negative 5-bit im2col TMA offsets:
-
-    z = (d + padding[0] - (T - 1)*dilation[0]) + t_tilde*dilation[0]
-    p = (h + padding[1] - (R - 1)*dilation[1]) + r_tilde*dilation[1]
-    q = (w + padding[2] - (S - 1)*dilation[2]) + s_tilde*dilation[2]
-
-Output coordinates that fall outside dY contribute zero (the im2col tensor map
-masks them), and partial K/C tiles are zero-filled by the 5D dY and W tensor
-maps at each filter position.
-
-The whole data gradient is one persistent kernel over implicit GEMMs, one per
-output tile:
-
-    M = cta_tile_m (64 or 128)   spatial+batch pixels of dX, read from dY (operand A, K-major)
-    N = cta_tile_n (32..256)     C-in channels of dX, read from W        (operand B, MN-major)
-    K = k_tile                   K-out channels per stage, looped over (t, r, s, k_chunk)
+The filter is indexed in reversed spatial order t_tilde = T - 1 - t,
+r_tilde = R - 1 - r, s_tilde = S - 1 - s in [0, T) x [0, R) x [0, S).
 
 Warp roles (block = 6 warps, 192 threads):
 
     warps 0-3   epilogue: TMEM -> registers -> SMEM -> 2D TMA store of dX
     warp 4      MMA: issues the tcgen05.mma chain and both accumulator commits
     warp 5      producer: TMA loads of the dY (im2col) and W (tiled) TMA boxes
-
-Coverage: test/python/conv/frost/test_frost_conv_dgrad.py (numerics against an
-independent FP64 contraction, every dtype/tile/CTA-group combination, geometry,
-epilogues, release rendering, warm stress, replay, CUDA-graph capture, no
-allocation and no host sync on the execute path).
 """
 
+from dataclasses import replace
 from functools import lru_cache
 from typing import Any, Callable, Type
 
@@ -57,7 +37,7 @@ from cudnn._cutlass_helpers import static_persistent_tile_scheduler as scheduler
 from cudnn.frost.device import build_target, device_context, shared_memory_per_block_optin
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arrive_on_peer, release_zero
 from ..tile_config import ConvTileConfig
-from .epilogue import get_epilogue_op
+from .epilogue import get_backward_epilogue_op, get_epilogue_op
 from .sm100_common import (
     OperandLayout,
     _BITS_PER_BYTE,
@@ -69,7 +49,7 @@ from .sm100_common import (
     _c_smem_swizzle,
     _mma_kind_for_dtype,
     _select_ab_stages,
-    _select_wgrad_epi_datapath,
+    _select_epi_datapath,
     _to_tensor_map_swizzle,
 )
 
@@ -106,13 +86,21 @@ _SWIZZLE_32B_MASK = 128
 _SWIZZLE_32B_SHIFT = 3
 _LDTM_CONTIGUOUS_CHANNELS = 32
 _STORE_SWIZZLED_ALIGN_BYTES = 64
+_WIDE_SUBTILE_N = 64
+
+
+def _select_dgrad_epi_datapath(config: ConvTileConfig, output_dtype: Type[Numeric]) -> _EpiDatapath:
+    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs, output_dtype)
+    if epi_datapath.store_kind == "swizzled" and output_dtype.width <= 16 and config.cta_tile_n % (epi_datapath.warp_n_count * _WIDE_SUBTILE_N) == 0:
+        return replace(epi_datapath, subtile_n=_WIDE_SUBTILE_N, ldtm_repx=_WIDE_SUBTILE_N)
+    return epi_datapath
 
 
 def check_config(config: ConvTileConfig, output_dtype: Type[Numeric]) -> None:
     """The K-major A swizzle is 64B or 128B, and TMEM bands must hold full output subtiles."""
     if config.cta_tile_k_bytes not in (64, 128):
         raise ValueError("frost_conv_dgrad requires 64- or 128-byte reduction stages")
-    epi_datapath = _select_wgrad_epi_datapath(config, output_dtype)
+    epi_datapath = _select_dgrad_epi_datapath(config, output_dtype)
     n_band_width = epi_datapath.warp_n_count * epi_datapath.subtile_n
     if config.cta_tile_n % n_band_width:
         raise ValueError(f"frost_conv_dgrad: TILE_N must be divisible by {n_band_width} for this epilogue datapath")
@@ -134,10 +122,12 @@ def _kernel(
     c_dtype: cutlass.Constexpr[Type[Numeric]],
     b_layout: cutlass.Constexpr[OperandLayout],
     epi_datapath: cutlass.Constexpr[_EpiDatapath],
-    epilogue_op: cutlass.Constexpr[Callable[[Any], Any]],
+    epilogue_op: cutlass.Constexpr[Callable[..., Any]],
     ab_stages: cutlass.Constexpr[int],
     padding: tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
     dilation: tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
+    aux_flat: cute.Tensor | None = None,
+    aux_dtype: cutlass.Constexpr[Type[Numeric] | None] = None,
 ) -> None:
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     thread_idx, _, _ = cute.arch.thread_idx()
@@ -361,6 +351,9 @@ def _kernel(
             prims.tcgen05_alloc(tmem_ptr_slot, _TMEM_COLS, group=cta_group)
         prims.barrier_cta_sync(_TMEM_ALLOC_BAR_ID, thread_count=_TMEM_ALLOC_SYNC_THREADS)
         tmem_raw_addr = tmem_ptr_slot.load()
+        if cutlass.const_expr(aux_dtype is not None):
+            m_total, c_channels = aux_flat.shape
+            aux_ptr = aux_flat.iterator.raw_ptr()
         acc_stage_idx, acc_full_phase, c_stage_idx = 0, 0, 0
         while work_tile.is_valid_tile:
             m_tile_idx, c_tile_idx, _ = work_tile.tile_idx
@@ -390,7 +383,55 @@ def _kernel(
                     consume_then_arrive_on_peer(acc_empty_mbar.subview(acc_stage_idx), cutlass.Int32(0), acc_regs, release_zero_mask)
                 else:
                     consume_then_arrive(acc_empty_mbar.subview(acc_stage_idx), acc_regs, release_zero_mask)
-                epi_regs = epilogue_op(acc_regs)
+                if cutlass.const_expr(aux_dtype is not None):
+                    if cutlass.const_expr(epi_datapath.use_stmatrix):
+                        pair_elems = vec_size // _STMATRIX_WORDS
+                        half_cols = 4 * pair_elems
+                        lane_idx = thread_idx % _WARP_SIZE
+                        row0 = m_tile_idx * cta_tile_m + warp_idx * _STMATRIX_ROW_LANES + (lane_idx // 4)
+                        col_base = c_tile_idx * cta_tile_n + subtile_idx * epi_datapath.subtile_n + (lane_idx % 4) * pair_elems
+                        aux_buf = cutlass.Array(cutlass.Float32, vec_size, alignment=_TENSOR_ALIGN_BYTES)
+                        for word_idx in cutlass.range_constexpr(_STMATRIX_WORDS):
+                            aux_r = row0 + (word_idx % 2) * 8
+                            aux_c0 = col_base + (word_idx // 2) * half_cols
+                            for pair_idx in cutlass.range_constexpr(pair_elems):
+                                elem_idx = word_idx * pair_elems + pair_idx
+                                aux_c = aux_c0 + pair_idx
+                                aux_buf[elem_idx] = cutlass.Float32(0.0)
+                                if (aux_r < m_total) & (aux_c < c_channels):
+                                    aux_buf[elem_idx] = (
+                                        (aux_ptr + cutlass.Int64(aux_r) * cutlass.Int64(c_channels) + cutlass.Int64(aux_c)).load().to(cutlass.Float32)
+                                    )
+                        epi_regs = epilogue_op(acc_regs, aux_buf[0:vec_size])
+                    else:
+                        epilogue_lane_columns = _LDTM_CONTIGUOUS_CHANNELS if cutlass.const_expr(epi_datapath.use_fp8_simt) else epi_datapath.subtile_n
+                        if cutlass.const_expr(epi_datapath.use_fp8_simt):
+                            aux_row = m_tile_idx * cta_tile_m + (thread_idx // _WARP_SIZE) * _STMATRIX_ROW_LANES + (thread_idx % _STMATRIX_ROW_LANES)
+                            aux_col_base = (
+                                c_tile_idx * cta_tile_n
+                                + subtile_idx * epi_datapath.subtile_n
+                                + ((thread_idx // _STMATRIX_ROW_LANES) % _STMATRIX_CHANNEL_HALVES) * (epi_datapath.subtile_n // _STMATRIX_CHANNEL_HALVES)
+                            )
+                        else:
+                            aux_row = m_tile_idx * cta_tile_m + warp_m_idx * warp_rows + (thread_idx % _WARP_SIZE)
+                            aux_col_base = (
+                                c_tile_idx * cta_tile_n + warp_n_idx * (cta_tile_n // epi_datapath.warp_n_count) + subtile_idx * epi_datapath.subtile_n
+                            )
+                        aux_vec_size = _TENSOR_ALIGN_BITS // aux_dtype.width
+                        aux_buf = cutlass.Array(cutlass.Float32, epilogue_lane_columns, alignment=_TENSOR_ALIGN_BYTES)
+                        zero_chunk = cutlass.full_like(aux_buf[0:aux_vec_size], cutlass.Float32(0.0))
+                        for chunk_idx in cutlass.range_constexpr(epilogue_lane_columns // aux_vec_size):
+                            chunk_col = aux_col_base + chunk_idx * aux_vec_size
+                            aux_buf[chunk_idx * aux_vec_size : aux_vec_size] = zero_chunk
+                            if (aux_row < m_total) & (chunk_col < c_channels):
+                                aux_buf[chunk_idx * aux_vec_size : aux_vec_size] = (
+                                    (aux_ptr + cutlass.Int64(aux_row) * cutlass.Int64(c_channels) + cutlass.Int64(chunk_col))
+                                    .load(count=aux_vec_size, alignment=_TENSOR_ALIGN_BYTES)
+                                    .to(cutlass.Float32)
+                                )
+                        epi_regs = epilogue_op(acc_regs, aux_buf[0:epilogue_lane_columns])
+                else:
+                    epi_regs = epilogue_op(acc_regs)
                 prims.cp_async_bulk_wait_group(_NUM_C_STAGES - 1, read=True)
                 cute.arch.sync_warp()
                 smem_c_stage = smem_c.subview(c_stage_idx * c_stage_elements)
@@ -456,11 +497,13 @@ class _DgradKernel:
         attrs: tuple[tuple[str, float], ...],
         smem_capacity_bytes: int,
         stages: int | None = None,
+        aux_dtype: Type[Numeric] | None = None,
     ) -> None:
         self.config = config
         self.ab_dtype = ab_dtype
         self.c_dtype = c_dtype
-        self.epilogue = get_epilogue_op(epilogue, attrs)
+        self.aux_dtype = aux_dtype
+        self.epilogue = get_backward_epilogue_op(epilogue, attrs) if aux_dtype is not None else get_epilogue_op(epilogue, attrs)
         k_tile = config.cta_tile_k(ab_dtype.width)
         self.a_stage_bytes = config.cta_tile_m * config.cta_tile_k_bytes
         self.b_layout = OperandLayout(
@@ -468,7 +511,7 @@ class _DgradKernel:
             k_tile,
             ab_dtype.width,
         )
-        self.epi_datapath = _select_wgrad_epi_datapath(config, c_dtype)
+        self.epi_datapath = _select_dgrad_epi_datapath(config, c_dtype)
         self.ab_stages = _select_ab_stages(
             self.a_stage_bytes,
             self.b_layout,
@@ -491,6 +534,7 @@ class _DgradKernel:
         post_padding: tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
         stride: tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
         dilation: tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
+        aux: cute.Tensor | None = None,
     ) -> None:
         n, z, p, q, k = dy.shape
         _, t, r, s, c = w.shape
@@ -538,6 +582,9 @@ class _DgradKernel:
             stride_order=(1, 0),
             swizzle=_to_tensor_map_swizzle(_c_smem_swizzle(self.c_dtype, epi_datapath.subtile_n)),
         )
+        aux_flat = None
+        if cutlass.const_expr(self.aux_dtype is not None):
+            aux_flat = cute.make_tensor(aux.iterator, cute.make_layout((m_total, c), stride=(c, 1)))
         tile_sched_params = scheduler.PersistentTileSchedulerParams(
             (
                 cute.ceil_div(m_total, config.cta_tile_m * config.cta_group) * config.cta_group,
@@ -566,6 +613,8 @@ class _DgradKernel:
             self.ab_stages,
             padding,
             dilation,
+            aux_flat,
+            self.aux_dtype,
         ).launch(
             grid=grid,
             block=(_NUM_WARPS * _WARP_SIZE, 1, 1),
@@ -583,6 +632,8 @@ def compile(
     epilogue: str = "identity",
     epilogue_attrs: tuple[tuple[str, float], ...] = (),
     stages: int | None = None,
+    *,
+    aux_dtype: Type[Numeric] | None = None,
 ) -> Any:
     check_config(config, c_dtype)
     device, target = build_target()
@@ -594,9 +645,9 @@ def compile(
         k_tile,
         ab_dtype.width,
     )
-    epi_datapath = _select_wgrad_epi_datapath(config, c_dtype)
+    epi_datapath = _select_dgrad_epi_datapath(config, c_dtype)
     ab_stages = _select_ab_stages(a_stage_bytes, b_layout, epi_datapath, c_dtype, smem_capacity_bytes, stages, op_name="frost_conv_dgrad")
-    return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages)
+    return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages, aux_dtype)
 
 
 @lru_cache(maxsize=None)
@@ -610,6 +661,7 @@ def _compile_cached(
     epilogue_attrs: tuple[tuple[str, float], ...],
     smem_capacity_bytes: int,
     ab_stages: int = _MAX_AB_STAGES,
+    aux_dtype: Type[Numeric] | None = None,
 ) -> Any:
     # Shapes and geometry never enter the artifact identity.
     # Every extent below is symbolic, so one artifact serves any conv of this
@@ -617,7 +669,10 @@ def _compile_cached(
     # Only the divisibility the engine guarantees is baked in.
     with device_context(device):
         n = cute.sym_int()
-        c = cute.sym_int(divisibility=max(_TENSOR_ALIGN_BITS // ab_dtype.width, _TENSOR_ALIGN_BITS // c_dtype.width))
+        c_div = max(_TENSOR_ALIGN_BITS // ab_dtype.width, _TENSOR_ALIGN_BITS // c_dtype.width)
+        if aux_dtype is not None:
+            c_div = max(c_div, _TENSOR_ALIGN_BITS // aux_dtype.width)
+        c = cute.sym_int(divisibility=c_div)
         k = cute.sym_int(divisibility=_TENSOR_ALIGN_BITS // ab_dtype.width)
         shapes = [
             (n, cute.sym_int(), cute.sym_int(), cute.sym_int(), k),  # dy
@@ -630,11 +685,15 @@ def _compile_cached(
         ]
         neutral_coord = (cutlass.Int32(1),) * 3
         geometry = [neutral_coord, neutral_coord, neutral_coord, neutral_coord]
+        extra_args = (
+            (make_fake_compact_tensor(aux_dtype, shapes[2], stride_order=(4, 3, 2, 1, 0), assumed_align=_TENSOR_ALIGN_BYTES),) if aux_dtype is not None else ()
+        )
         return cute.compile(
-            _DgradKernel(config, ab_dtype, c_dtype, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages),
+            _DgradKernel(config, ab_dtype, c_dtype, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages, aux_dtype),
             *args,
             utils.HardwareInfo().get_max_active_clusters(config.cta_group),
             make_fake_stream(),
             *geometry,
+            *extra_args,
             options=f"--enable-tvm-ffi --gpu-arch {target}",
         )

@@ -58,6 +58,7 @@ epilogues, release rendering) and test_frost_conv_wgrad_determinism.py (replay,
 CUDA-graph capture, no allocation and no host sync on the execute path).
 """
 
+from dataclasses import replace
 from functools import lru_cache
 from typing import Any, Callable, Type
 
@@ -88,13 +89,11 @@ from .sm100_common import (
     _NUM_C_STAGES,
     _SMEM_ALIGNMENT,
     _TF32_BITS,
-    _WIDE_SUBTILE_N,
     _align_up,
     _c_smem_swizzle,
     _mma_kind_for_dtype,
     _select_ab_stages,
     _select_epi_datapath,
-    _select_wgrad_epi_datapath,
     _smem_bytes,
     _to_tensor_map_swizzle,
 )
@@ -132,6 +131,14 @@ _SWIZZLE_32B_MASK = 128
 _SWIZZLE_32B_SHIFT = 3
 _LDTM_CONTIGUOUS_CHANNELS = 32
 _STORE_SWIZZLED_ALIGN_BYTES = 64
+_WIDE_SUBTILE_N = 64
+
+
+def _select_wgrad_epi_datapath(config: ConvTileConfig, output_dtype: Type[Numeric]) -> _EpiDatapath:
+    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs, output_dtype)
+    if epi_datapath.store_kind == "swizzled" and output_dtype.width <= 16 and config.cta_tile_n % (epi_datapath.warp_n_count * _WIDE_SUBTILE_N) == 0:
+        return replace(epi_datapath, subtile_n=_WIDE_SUBTILE_N, ldtm_repx=_WIDE_SUBTILE_N)
+    return epi_datapath
 
 
 def check_config(config: ConvTileConfig, output_dtype: Type[Numeric]) -> None:

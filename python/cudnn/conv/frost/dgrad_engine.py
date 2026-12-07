@@ -36,7 +36,8 @@ class _DgradPlan(CompiledPlan):
 
     def __init__(self, artifact, analysis, device):
         self._compiled = artifact
-        self._tensors = (analysis.loss, analysis.weight, analysis.dx)
+        self._roles = ("dY", "W", "dX") + (("aux",) if analysis.aux is not None else ())
+        self._tensors = (analysis.loss, analysis.weight, analysis.dx) + ((analysis.aux,) if analysis.aux is not None else ())
         self._shapes = tuple(tuple(t.dim) for t in self._tensors)
         self._device = device
         self._indices = None
@@ -52,13 +53,14 @@ class _DgradPlan(CompiledPlan):
         if self._indices is None:
             self._indices = [pack.index_of(t.uid) for t in self._tensors]
         operands = pack.operands(self._indices)
-        for role, operand, shape, dtype in zip(("dY", "W", "dX"), operands, self._shapes, self._dtypes):
+        for role, operand, shape, dtype in zip(self._roles, operands, self._shapes, self._dtypes):
             if tuple(operand.shape) != shape or tuple(operand.stride()) != _channels_last_3d_stride(shape):
                 raise ValueError(f"frost_conv_dgrad: {role} must match the declared compact channels-last shape and stride")
             if operand.dtype != dtype or operand.data_ptr() % 16:
                 raise ValueError(f"frost_conv_dgrad: {role} requires {dtype} storage and 16-byte alignment")
         stream = cuda.CUstream(require_stream(ctx.stream, "frost_conv_dgrad"))
-        self._compiled(*(v.permute(0, 2, 3, 4, 1) for v in operands), stream, *self._geometry)
+        views = [v.permute(0, 2, 3, 4, 1) for v in operands]
+        self._compiled(*views[:3], stream, *self._geometry, *views[3:])
 
 
 class FrostConvDgradEngine(BaseEngine):
@@ -69,20 +71,22 @@ class FrostConvDgradEngine(BaseEngine):
         a = analyze_dgrad(graph)
         _check_cutedsl(self.name, DENSE_CUTEDSL_MIN_VERSION)
         _check_sm100()
-        tensors = (("dY", a.loss), ("W", a.weight), ("dX", a.dx))
+        tensors = (("dY", a.loss), ("W", a.weight), ("dX", a.dx)) + ((("aux", a.aux),) if a.aux is not None else ())
 
         _check_5d_inputs(tensors)
         _check_channels_last_3d_layout(tensors)
         _check_matching_channels(a.dx, a.weight)
         if a.loss.dim[1] != a.weight.dim[0]:
             raise NotImplementedError(f"frost_conv_dgrad: loss/filter output channels differ ({a.loss.dim[1]} vs {a.weight.dim[0]})")
+        if a.aux is not None and tuple(a.aux.dim) != tuple(a.dx.dim):
+            raise NotImplementedError(f"frost_conv_dgrad: aux shape {tuple(a.aux.dim)} must match dX shape {tuple(a.dx.dim)}")
         _check_conv_mode(a.conv_node)
         _check_fp32_compute_type(a.context)
         if a.conv_node.compute_data_type not in (None, cudnn.data_type.FLOAT):
             raise NotImplementedError("frost_conv_dgrad requires FP32 accumulation")
         names = tuple(_storage_dtype_name(t.data_type) for _, t in tensors)
         if any(name is None for name in names) or a.loss.data_type != a.weight.data_type:
-            raise NotImplementedError("frost_conv_dgrad requires matching FP16/BF16/FP32/FP8 dY and W and a supported dX dtype")
+            raise NotImplementedError("frost_conv_dgrad requires matching FP16/BF16/FP32/FP8 dY and W and a supported dX/aux dtype")
         if any(_reordering_name(t) is not None for _, t in tensors):
             raise NotImplementedError("frost_conv_dgrad does not support reordered storage")
         for (role, tensor), name in zip(tensors, names):
@@ -91,14 +95,17 @@ class FrostConvDgradEngine(BaseEngine):
                 raise NotImplementedError(f"frost_conv_dgrad: {role} channel-row pitch must be 16-byte aligned")
         if a.epilogue_node is not None:
             if a.context.intermediate_data_type != cudnn.data_type.FLOAT or a.conv_node.outputs["DX"].data_type != cudnn.data_type.FLOAT:
-                raise NotImplementedError("frost_conv_dgrad requires an FP32 intermediate for a unary epilogue")
+                raise NotImplementedError("frost_conv_dgrad requires an FP32 intermediate for an epilogue")
             if a.epilogue_node.compute_data_type not in (None, cudnn.data_type.FLOAT):
                 raise NotImplementedError("frost_conv_dgrad requires FP32 epilogue compute")
-        from .templates.epilogue import get_epilogue_op
+        from .templates.epilogue import get_backward_epilogue_op, get_epilogue_op
         from cutlass.testing import CantImplementError
 
         try:
-            get_epilogue_op(a.epilogue, a.epilogue_attrs)
+            if a.aux is not None:
+                get_backward_epilogue_op(a.epilogue, a.epilogue_attrs)
+            else:
+                get_epilogue_op(a.epilogue, a.epilogue_attrs)
         except (CantImplementError, KeyError) as exc:
             raise NotImplementedError(f"frost_conv_dgrad: {exc}") from exc
 
@@ -160,7 +167,12 @@ class FrostConvDgradEngine(BaseEngine):
         config = ConvTileConfig(knobs[k.TILE_M], knobs[k.TILE_N], knobs[k.TILEK], knobs[k.CTA_GROUP])
         ab_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(a.loss.data_type)]
         output_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(a.dx.data_type)]
-        return _DgradPlan(compile(ab_dtype, output_dtype, config, a.epilogue, a.epilogue_attrs, knobs[k.STAGES]), a, current_device())
+        aux_dtype = None if a.aux is None else _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(a.aux.data_type)]
+        return _DgradPlan(
+            compile(ab_dtype, output_dtype, config, a.epilogue, a.epilogue_attrs, knobs[k.STAGES], aux_dtype=aux_dtype),
+            a,
+            current_device(),
+        )
 
 
 def FrostConvDgradEngines(ids: dict[str, int]) -> list[BaseEngine]:

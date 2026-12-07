@@ -174,11 +174,19 @@ The functional implementation accepts:
   pitch must be 16-byte aligned: K must be a multiple of `16 / input_bytes`,
   and C a multiple of both `16 / input_bytes` and `16 / output_bytes`.
   Descriptor and signed 32-bit scheduler bounds are checked before compilation.
-- One optional unary epilogue from the existing FROST convolution vocabulary,
-  including ReLU slope/clips, leaky-ReLU slope, and swish beta. Its virtual
-  intermediate and computation must be FP32. The epilogue runs once after
-  the entire reduction, before conversion to dX storage. Extra graph nodes
-  and materialized intermediates are declined.
+- One optional unary epilogue from the existing FROST convolution vocabulary
+  (including ReLU slope/clips, leaky-ReLU slope, and swish beta) or one binary
+  activation-backward epilogue (`relu_backward`, `leaky_relu_backward`,
+  `gelu_backward`, `gelu_approx_tanh_backward`, `swish_backward`,
+  `sigmoid_backward`, `tanh_backward`, `elu_backward`, `softplus_backward`).
+  Its virtual `conv_dgrad` intermediate (passed on `loss` / `IN_0`) and
+  computation must be FP32. For binary `*_backward` epilogues, the saved
+  pre-activation tensor (`input` / `IN_1`) must be a materialized rank-5
+  compact channels-last tensor matching `dX`'s dimensions, using any of the
+  five supported storage dtypes with 16-byte address and channel-row alignment.
+  The epilogue runs once in FP32 registers after the entire reduction, before
+  conversion to dX storage. Extra graph nodes and materialized intermediates
+  are declined.
 
 The conservative default is `TILE_M=128`, `TILE_N=128`, `TILEK=128`
 (bytes), `CTA_GROUP=1`, and `STAGES=6`. Public knob replay permits M=64/128,

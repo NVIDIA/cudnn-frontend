@@ -44,6 +44,20 @@ SUPPORTED_UNARY_EPILOGUES = frozenset(
     )
 )
 
+SUPPORTED_BACKWARD_EPILOGUES = frozenset(
+    (
+        "elu_backward",
+        "gelu_approx_tanh_backward",
+        "gelu_backward",
+        "leaky_relu_backward",
+        "relu_backward",
+        "sigmoid_backward",
+        "softplus_backward",
+        "swish_backward",
+        "tanh_backward",
+    )
+)
+
 
 @dataclass(frozen=True)
 class BlockScaleData:
@@ -99,7 +113,7 @@ class WgradGraph:
 
 @dataclass(frozen=True)
 class DgradGraph:
-    """The materialized dY, W, and dX tensors for a data-gradient graph."""
+    """The materialized dY, W, dX, and optional auxiliary pre-activation tensors for a data-gradient graph."""
 
     context: GraphContext
     conv_node: Node
@@ -109,6 +123,7 @@ class DgradGraph:
     epilogue: str = "identity"
     epilogue_attrs: tuple[tuple[str, float], ...] = ()
     epilogue_node: Optional[Node] = None
+    aux: Optional[Tensor] = None
 
 
 def analyze_wgrad(graph: pygraph) -> WgradGraph:
@@ -138,7 +153,7 @@ def analyze_wgrad(graph: pygraph) -> WgradGraph:
 
 
 def analyze_dgrad(graph: pygraph) -> DgradGraph:
-    """Match dgrad and an optional unary suffix without importing the kernel."""
+    """Match dgrad and an optional unary or activation-backward suffix without importing the kernel."""
     convs = [n for n in graph.nodes if n.node_type == NodeType.CONV_DGRAD]
     if len(convs) != 1:
         raise NotImplementedError("frost_conv_dgrad requires one CONV_DGRAD node")
@@ -146,21 +161,32 @@ def analyze_dgrad(graph: pygraph) -> DgradGraph:
     if set(node.inputs) != {"loss", "filter"} or set(node.outputs) != {"DX"}:
         raise NotImplementedError("frost_conv_dgrad requires loss, filter, and DX ports")
     dy, w, dx = node.inputs["loss"], node.inputs["filter"], node.outputs["DX"]
-    mode, attrs, epi = "identity", (), None
+    mode, attrs, epi, aux = "identity", (), None, None
     output = dx
-    if match := _match_pointwise_epilogue_node(graph, dx):
+    if match := _match_pointwise_epilogue_node(graph, dx, SUPPORTED_UNARY_EPILOGUES | SUPPORTED_BACKWARD_EPILOGUES):
         mode, attrs, epi, output = match
-        if len(epi.inputs) != 1 or len(epi.outputs) != 1:
-            raise NotImplementedError("frost_conv_dgrad requires a unary epilogue with one input and one output")
+        if len(epi.outputs) != 1:
+            raise NotImplementedError("frost_conv_dgrad requires an epilogue with one output")
+        if mode in SUPPORTED_UNARY_EPILOGUES:
+            if set(epi.inputs) != {"IN_0"} or epi.inputs["IN_0"] is not dx:
+                raise NotImplementedError("frost_conv_dgrad requires a unary epilogue with one input and one output")
+        else:
+            if set(epi.inputs) != {"IN_0", "IN_1"}:
+                raise NotImplementedError("frost_conv_dgrad backward epilogue requires two inputs (loss on IN_0 and input on IN_1)")
+            if epi.inputs["IN_0"] is not dx:
+                raise NotImplementedError("frost_conv_dgrad backward epilogue requires conv_dgrad output on IN_0 (loss)")
+            aux = epi.inputs["IN_1"]
+            if aux.is_virtual:
+                raise NotImplementedError("frost_conv_dgrad backward epilogue requires a materialized pre-activation input tensor")
         if not dx.is_virtual:
-            raise NotImplementedError("frost_conv_dgrad requires a virtual intermediate before its unary epilogue")
+            raise NotImplementedError("frost_conv_dgrad requires a virtual intermediate before its epilogue")
         if tuple(dx.dim) != tuple(output.dim) or tuple(dx.stride) != tuple(output.stride):
             raise NotImplementedError("frost_conv_dgrad epilogue must preserve dX shape and layout")
     if any(n not in (node, epi) for n in graph.nodes):
-        raise NotImplementedError("frost_conv_dgrad supports only a unary epilogue")
+        raise NotImplementedError("frost_conv_dgrad supports only a single epilogue node")
     if any(t.is_virtual for t in (dy, w, output)):
         raise NotImplementedError("frost_conv_dgrad requires materialized dY, W and dX")
-    return DgradGraph(graph.context, node, dy, w, output, mode, attrs, epi)
+    return DgradGraph(graph.context, node, dy, w, output, mode, attrs, epi, aux)
 
 
 def _conv_operands(node: Node) -> tuple[Tensor, Tensor, Tensor]:
@@ -370,6 +396,7 @@ __all__ = [
     "DgradGraph",
     "FpropGraph",
     "OutputQuantizeData",
+    "SUPPORTED_BACKWARD_EPILOGUES",
     "SUPPORTED_UNARY_EPILOGUES",
     "WgradGraph",
     "analyze_dgrad",

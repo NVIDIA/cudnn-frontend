@@ -9,6 +9,8 @@ from cutlass import testing
 
 _LOG2E = 1.4426950408889634
 _TWO_LOG2E = 2.8853900817779268
+# Largest finite FP32: the default RELU upper clip lowered by the frontend when none is set.
+_FLT_MAX = 3.4028234663852886e38
 
 
 def _full_like(x, value: float):
@@ -175,4 +177,122 @@ def get_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, float], ...]
     return getter(**attrs)
 
 
-__all__ = ["SUPPORTED_EPILOGUES", "get_epilogue_op"]
+def _elu_backward(dy, x):
+    zero = _full_like(x, 0.0)
+    one = _full_like(x, 1.0)
+    grad = cutlass._mlir_helpers.vector.where(x > zero, one, _exp(cute.math.min(x, zero)))
+    return dy * grad
+
+
+def _gelu_backward(dy, x):
+    cdf = _full_like(x, 0.5) * (_full_like(x, 1.0) + cute.math.erf(x * _full_like(x, 0.7071067811865476)))
+    pdf = x * cute.math.exp2(-x * x * _full_like(x, 0.7213475204444817), fastmath=True) * _full_like(x, 0.3989422804014327)
+    return dy * (cdf + pdf)
+
+
+def _gelu_approx_tanh_backward(dy, x):
+    u = _full_like(x, 0.7978845608028654) * (x + _full_like(x, 0.044715) * x * x * x)
+    t = _tanh(u)
+    du = _full_like(x, 0.7978845608028654) * (_full_like(x, 1.0) + _full_like(x, 0.134145) * x * x)
+    half = _full_like(x, 0.5)
+    one = _full_like(x, 1.0)
+    return dy * (half * (one + t) + half * x * (one - t * t) * du)
+
+
+def _sigmoid_backward(dy, x):
+    s = _sigmoid(x)
+    return dy * s * (_full_like(x, 1.0) - s)
+
+
+def _softplus_backward(dy, x):
+    return dy * _sigmoid(x)
+
+
+def _tanh_backward(dy, x):
+    t = _tanh(x)
+    return dy * (_full_like(x, 1.0) - t * t)
+
+
+def _make_relu_backward_epilogue(**kwargs):
+    negative_slope = kwargs.get("negative_slope")
+    lower_clip = kwargs.get("lower_clip")
+    upper_clip = kwargs.get("upper_clip")
+
+    def op(dy, x):
+        if not negative_slope and (lower_clip is None or lower_clip == 0.0) and (upper_clip is None or upper_clip >= _FLT_MAX):
+            # Default unclipped ReLU backward is threshold select: dead units
+            # emit +0.0 even when dy is non-finite.
+            return cutlass._mlir_helpers.vector.where(x <= _full_like(x, 0.0), _full_like(dy, 0.0), dy)
+        lower = 0.0 if lower_clip is None else lower_clip
+        below = x <= _full_like(x, lower)
+        mask = cutlass._mlir_helpers.vector.where(below, _full_like(x, 0.0), _full_like(x, 1.0))
+        if upper_clip is not None:
+            above = x >= _full_like(x, upper_clip)
+            mask = cutlass._mlir_helpers.vector.where(above, _full_like(x, 0.0), mask)
+        if negative_slope is not None:
+            mask = cutlass._mlir_helpers.vector.where(below, _full_like(x, negative_slope), mask)
+        return dy * mask
+
+    return op
+
+
+def _make_leaky_relu_backward_epilogue(**kwargs):
+    negative_slope = kwargs["negative_slope"]
+    return _make_relu_backward_epilogue(negative_slope=negative_slope)
+
+
+def _make_swish_backward_epilogue(**kwargs):
+    swish_beta = kwargs.get("swish_beta", 1.0)
+
+    def op(dy, x):
+        bx = x * _full_like(x, swish_beta)
+        s = _sigmoid(bx)
+        return dy * (s + bx * s * (_full_like(x, 1.0) - s))
+
+    return op
+
+
+_BACKWARD_EPILOGUE_OPS_WITHOUT_ATTRS = {
+    "elu_backward": _elu_backward,
+    "gelu_approx_tanh_backward": _gelu_approx_tanh_backward,
+    "gelu_backward": _gelu_backward,
+    "sigmoid_backward": _sigmoid_backward,
+    "softplus_backward": _softplus_backward,
+    "tanh_backward": _tanh_backward,
+}
+
+_BACKWARD_EPILOGUE_ATTRS = {
+    "relu_backward": frozenset(("negative_slope", "lower_clip", "upper_clip")),
+    "leaky_relu_backward": frozenset(("negative_slope",)),
+    "swish_backward": frozenset(("swish_beta",)),
+}
+
+_BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS = {
+    "relu_backward": _make_relu_backward_epilogue,
+    "leaky_relu_backward": _make_leaky_relu_backward_epilogue,
+    "swish_backward": _make_swish_backward_epilogue,
+}
+
+SUPPORTED_BACKWARD_EPILOGUES = frozenset(_BACKWARD_EPILOGUE_OPS_WITHOUT_ATTRS) | frozenset(_BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS)
+
+
+def get_backward_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, float], ...]):
+    """Return the CuTe binary elementwise callable for a backward activation epilogue."""
+    attrs = dict(epilogue_attrs)
+    supported_attrs = _BACKWARD_EPILOGUE_ATTRS.get(epilogue, frozenset())
+    unsupported_attrs = set(attrs) - supported_attrs
+    if unsupported_attrs:
+        raise testing.CantImplementError(f"Unsupported attributes for backward convolution epilogue {epilogue!r}: {tuple(sorted(unsupported_attrs))}")
+    if not supported_attrs:
+        try:
+            return _BACKWARD_EPILOGUE_OPS_WITHOUT_ATTRS[epilogue]
+        except KeyError as exc:
+            raise testing.CantImplementError(f"Unsupported backward convolution epilogue: {epilogue!r}") from exc
+    try:
+        getter = _BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS[epilogue]
+    except KeyError as exc:
+        raise testing.CantImplementError(f"Backward convolution epilogue {epilogue!r} does not accept attributes") from exc
+    return getter(**attrs)
+
+
+__all__ = ["SUPPORTED_BACKWARD_EPILOGUES", "SUPPORTED_EPILOGUES", "get_backward_epilogue_op", "get_epilogue_op"]
