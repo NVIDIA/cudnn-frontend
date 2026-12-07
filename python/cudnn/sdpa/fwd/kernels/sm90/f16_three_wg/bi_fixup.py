@@ -47,6 +47,52 @@ _ELEM = {"f16": cutlass.Float16, "bf16": cutlass.BFloat16}
 
 
 @cute.jit
+def _fold_ascending_warp(o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexpr[int], token, head, batch, tid, d_v, b_count, planes):
+    """:func:`_fold_ascending` for ``n_splits <= 32``: each warp scans the slots in its lanes and passes the factors by
+    shuffle, with no block barrier or shared memory. The operations are the segment's, so the bits are the same."""
+    neg_inf, zero = cutlass.Float32(-cutlass.Float32.inf), cutlass.Float32(0.0)
+    lane = tid % 32
+    loaded_o = cutlass.Array(cutlass.Float32, 32 * cols, alignment=4)
+    for kk in cutlass.range_constexpr(32):
+        if kk < n_splits:
+            plane = batch + kk * b_count
+            for i in cutlass.range_constexpr(cols):
+                d = tid + i * THREADS
+                if d < d_v:
+                    loaded_o[kk * cols + i] = o_partial[plane, token, head, d]
+    m_k, l_k = neg_inf, zero
+    if lane < n_splits:
+        plane = batch + lane * b_count
+        m_k, l_k = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
+    top = m_k
+    for off in cutlass.range_constexpr(5):
+        y = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, 1 << off, 0, kind=nvvm.Shfl.UP))
+        if lane >= (1 << off):
+            top = cute.arch.fmax(top, y)
+    prev = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, 1, 0, kind=nvvm.Shfl.UP))
+    if lane == 0:
+        prev = neg_inf
+    a1, a2 = zero, zero
+    if prev != neg_inf:
+        a1 = fp_rn.ex2(fp_rn.add(prev, -top))
+    if m_k != neg_inf:
+        a2 = fp_rn.ex2(fp_rn.add(m_k, -top))
+    big_l = zero
+    for kk in cutlass.range_constexpr(32):
+        if kk < n_splits:
+            f1 = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, a1, kk, 0x1F, kind=nvvm.Shfl.IDX))
+            f2 = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, a2, kk, 0x1F, kind=nvvm.Shfl.IDX))
+            lk = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, l_k, kk, 0x1F, kind=nvvm.Shfl.IDX))
+            big_l = fp_rn.fma(lk, f2, fp_rn.mul(big_l, f1))
+            for i in cutlass.range_constexpr(cols):
+                d = tid + i * THREADS
+                if d < d_v:
+                    acc[i] = fp_rn.fma(loaded_o[kk * cols + i], f2, fp_rn.mul(acc[i], f1))
+    big_m = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, n_splits - 1, 0x1F, kind=nvvm.Shfl.IDX))
+    return big_m, big_l
+
+
+@cute.jit
 def _fold_ascending(o_partial, ml_partial, acc, n_splits, cols: cutlass.Constexpr[int], token, head, batch, tid, d_v, b_count, planes):
     """The ascending fold (the SM100 class) in segments of THREADS slots, with the sequential fold's exact bits.
 
@@ -144,6 +190,7 @@ def _fixup_kernel(
     cols: cutlass.Constexpr[int],
     stats_log2: cutlass.Constexpr[bool],
     ascending: cutlass.Constexpr[bool] = False,
+    o_scale: Optional[cutlass.Float32] = None,
 ):
     token, head, batch = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
@@ -155,7 +202,10 @@ def _fixup_kernel(
     for i in cutlass.range_constexpr(cols):
         acc[i] = zero
     if cutlass.const_expr(ascending):
-        big_m, big_l = _fold_ascending(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes)
+        if n_splits <= 32:
+            big_m, big_l = _fold_ascending_warp(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes)
+        else:
+            big_m, big_l = _fold_ascending(o_partial, ml_partial, acc, n_splits, cols, token, head, batch, tid, d_v, b_count, planes)
     else:
         G = GROUP
         # Slots load G at a time so their latencies overlap; the fold below still visits them one by one in the walk's
@@ -189,7 +239,10 @@ def _fixup_kernel(
     for i in cutlass.range_constexpr(cols):
         d = tid + i * THREADS
         if d < d_v:
-            o_out[batch, token, head, d] = o_out.element_type(fp_rn.add(fp_rn.mul(acc[i], inv), zero))
+            o_val = fp_rn.mul(acc[i], inv)
+            if cutlass.const_expr(o_scale is not None):
+                o_val = fp_rn.mul(o_val, o_scale)  # FP8 K/V's V descale, before the one rounding
+            o_out[batch, token, head, d] = o_out.element_type(fp_rn.add(o_val, zero))
     if cutlass.const_expr(lse_out is not None):
         if tid == 0:
             lse_out[batch, head, token] = lse
@@ -226,10 +279,11 @@ def _host_ptr(
     cols: cutlass.Constexpr[int],
     ascending: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
+    o_scale: Optional[cutlass.Float32] = None,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, None, None, n_splits, cols, stats_log2, ascending).launch(
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, None, None, n_splits, cols, stats_log2, ascending, o_scale).launch(
         grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream
     )
 
@@ -249,11 +303,12 @@ def _host_ptr_sink(
     cols: cutlass.Constexpr[int],
     ascending: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
+    o_scale: Optional[cutlass.Float32] = None,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((H,), stride=(1,)))
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, None, n_splits, cols, stats_log2, ascending).launch(
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, None, n_splits, cols, stats_log2, ascending, o_scale).launch(
         grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream
     )
 
@@ -274,12 +329,13 @@ def _host_ptr_sink_q_lens(
     cols: cutlass.Constexpr[int],
     ascending: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
+    o_scale: Optional[cutlass.Float32] = None,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((H,), stride=(1,)))
     q_lens = cute.make_tensor(q_lens_ptr, cute.make_layout((B,), stride=(1,)))
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, q_lens, n_splits, cols, stats_log2, ascending).launch(
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, q_lens, n_splits, cols, stats_log2, ascending, o_scale).launch(
         grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream
     )
 
@@ -431,13 +487,21 @@ def launch_thd(
 
 # No argument-only cache in front: compile_cached keys the artifact by device and context.
 def compile_ptr(
-    dtype_o: str, d_v: int, has_lse: bool = False, stats_log2: bool = False, has_sink: bool = False, has_q_lens: bool = False, ascending: bool = False
+    dtype_o: str,
+    d_v: int,
+    has_lse: bool = False,
+    stats_log2: bool = False,
+    has_sink: bool = False,
+    has_q_lens: bool = False,
+    ascending: bool = False,
+    has_o_scale: bool = False,
 ):
     """Compile the fixup's pointer entry for O dtype ``dtype_o`` ("f16" / "bf16") and V width ``d_v``.
 
     The positional frame is the dense split combine's: partial O (FP32), the ``(ms, L)`` slabs, O, optional Stats,
     ``(B, H, S_q, D_v)``, the split count, O strides (BSHD) and Stats strides (BHS); the sink entries append the FP32
-    ``[H]`` sink logits and, with ``has_q_lens``, the int32 ``(B,)`` padded-Q lengths; then the stream.
+    ``[H]`` sink logits and, with ``has_q_lens``, the int32 ``(B,)`` padded-Q lengths; then the stream; with ``has_o_scale``,
+    the FP32 V descale O is multiplied by before its rounding.
     """
     if dtype_o not in _ELEM:
         raise ValueError(f"the batch-invariant fixup stores f16 or bf16 O; got {dtype_o!r}")
@@ -473,6 +537,7 @@ def compile_ptr(
         -(-d_v // THREADS),
         bool(ascending),
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
+        o_scale=cutlass.Float32(1.0) if has_o_scale else None,
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
         symbol="frost_sdpa_fwd_bi_fixup_ptr",

@@ -3141,7 +3141,7 @@ class pygraph:
 
     def deserialize(self, *args, **kwargs) -> None:
         """Deserialize a graph. This is the one genuinely ambiguous classic
-        overload -- ``(data)`` or ``(handle, data, enforce_precompiled=...)`` --
+        overload -- ``(data)`` or ``(handle, data, enforce_precompiled=..., run_warmup=...)`` --
         so it stays a passthrough. The handle can arrive as the first positional
         or as the ``handle_`` keyword (the pybind overload's name); unwrap a
         Handle to its backend int and leave the ``data`` blob (the other overload)
@@ -4924,7 +4924,11 @@ _CAPTURED_OPS = {
         # O = 0 and Stats = -inf, the FROST empty-row contract).  The Q/K/V dtype or
         # FLOAT: an ADDITIVE per-key vector added to the scaled scores (the models'
         # finite -1e9 fold as a value; S_kv % 8 == 0, 16-byte strides).
-        python_only_in_kwargs=("kv_mask",),
+        # ``descale_k`` / ``descale_v``: per-tensor dequantization factors of FP8 K / V
+        # (pass-by-value FLOAT (1, 1, 1, 1) scalars): the scores use
+        # attn_scale * descale_k and O is multiplied by descale_v before its one
+        # rounding.  Unset keeps the pre-folded contract (scale folded by the caller).
+        python_only_in_kwargs=("kv_mask", "descale_k", "descale_v"),
     ),
     "sdpa_backward": dict(
         node_type=NodeType.SDPA_BWD,

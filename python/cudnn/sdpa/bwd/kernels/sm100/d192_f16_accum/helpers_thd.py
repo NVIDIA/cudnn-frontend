@@ -5,8 +5,8 @@ import cutlass.cute as cute
 from cutlass.base_dsl.typing import Pointer
 from cutlass.experimental import primitives as nvvm
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16
-from cudnn.frost.tile_dsl.thd import THD_SETUP_THREADS, thd_port_origin
-from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import setup_thd_d128_kernel, _origin_row, _cast_group_vector
+from cudnn.frost.tile_dsl.thd import thd_port_origin
+from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import launch_thd_setup, _origin_row, _cast_group_vector
 from cudnn.sdpa.bwd.kernels.sm100._d128_chain import THREADS, ROWS_PER_CTA, LANES_PER_ROW, ELEMENTS_PER_LANE, RN
 from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.config import CFG
 from cudnn.sdpa.bwd.kernels.sm100.d192_f16_accum.common import _tensor_map
@@ -143,7 +143,7 @@ def host_thd(
     stream,
 ):
     """Four declared native launches; no host reads, tensor copies or allocation."""
-    setup_thd_d128_kernel(
+    templates = (
         _tensor_map(q, CFG.N, CFG.HEAD_BOX),
         _tensor_map(k, CFG.M, CFG.HEAD_BOX),
         _tensor_map(v, CFG.M, CFG.HEAD_BOX),
@@ -151,23 +151,8 @@ def host_thd(
         _tensor_map(dq_accum, CFG.N, CFG.DQ_BOX),
         _tensor_map(dk, CFG.M, CFG.HEAD_BOX),
         _tensor_map(dv, CFG.M, CFG.HEAD_BOX),
-        q,
-        k,
-        v,
-        do,
-        dq_accum,
-        dk,
-        dv,
-        meta,
-        origins,
-        maps,
-        q_lens,
-        kv_lens,
-        *ro,
-        origin_specs,
-        lens_form,
-        cutlass.Int32(batch),
-    ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
+    )
+    launch_thd_setup(templates, q, k, v, do, dq_accum, dk, dv, meta, origins, maps, q_lens, kv_lens, ro, origin_specs, lens_form, batch, stream)
     q_grid = cute.math.max((max_sq + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
     delta_zero_thd_d192_kernel(o, do, delta, dq_accum, meta, origins, cutlass.Int32(batch), origin_specs).launch(
         grid=(q_grid, batch, q.shape[2]),
