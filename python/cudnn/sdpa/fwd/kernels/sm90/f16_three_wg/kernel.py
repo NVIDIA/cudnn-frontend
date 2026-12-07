@@ -61,7 +61,7 @@ from cudnn.frost.tile_dsl import fp_rn
 from cudnn.frost.tile_dsl.barrier import MBarrier, PipelineState, Producer, advance
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, MASK_CAUSAL, MASK_NONE, MASK_PADDED, MASK_SWA
 from cudnn.frost.tile_dsl.handles import GmemTileTmaSlice, SmemTile
-from cudnn.frost.tile_dsl.mask import compute_kv_loop_bounds
+from cudnn.frost.tile_dsl.mask import compute_kv_loop_bounds, swa_first_page
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16, opaque_f32_zero
 from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
 from cudnn.frost.tile_dsl.scheduler import SCHED_LPT_L2, SCHED_NATURAL, lpt_l2_tile_coords, lpt_tile_coords
@@ -607,8 +607,9 @@ class SM90FusedMultiHeadAttentionForward:
         each after its slot's EMPTY wait; returns the ring state past the last tile."""
         bpe = self.storage_dtype.width // 8
         n_pages = (work.kv_len + cutlass.Int32(self.page_size - 1)) // cutlass.Int32(self.page_size)
-        k_src = PagedSource(k_pool, work.block_table, n_pages, work.kv_head, self.page_size, self.d_qk)
-        v_src = PagedSource(v_pool, work.block_table_v, n_pages, work.kv_head, self.page_size, self.d_v)
+        first = swa_first_page(work.q_len, work.kv_len, self.window_left, self.mask_flags, self.page_size, self.bottom_right)
+        k_src = PagedSource(k_pool, work.block_table, n_pages, work.kv_head, self.page_size, self.d_qk, first)
+        v_src = PagedSource(v_pool, work.block_table_v, n_pages, work.kv_head, self.page_size, self.d_v, first)
         k_ring = Ring(
             self.KV_STAGES, self.qk_tile_elems * bpe, self.KV_TILE, self.QK_TILE, bpe, sK.base.data_ptr().toint(), bars.mb_tma_k_full, bars.mb_tma_k_empty
         )
