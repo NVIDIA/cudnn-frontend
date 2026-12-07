@@ -908,8 +908,9 @@ def _stage_block_scales(
     4-token swizzle) of one K or V tile into ``side``, key-major, with ``cp.async``: lane l takes keys l, l + 32, ...
     Each lane then hooks its copies to ``bar`` (``cp.async.mbarrier.arrive``, which adds one pending arrival the copies
     complete), so the load warp never waits on them. A key past the cache (an out-of-range page slot or dense row) or in
-    a page wholly before the sliding window (``first_page_b``; its raw tile is zero-filled too) gets zeros, so its zero-filled raw values stay 0 (a garbage scale could make 0 * scale a NaN in P V); a key whose row is
-    not ``sf_row``-aligned is stored synchronously, byte by byte. The design follows FlashInfer #9290
+    a page wholly before the sliding window (``first_page_b``; its raw tile is zero-filled too) gets zeros, so its
+    zero-filled raw values stay 0 (a garbage scale could make 0 * scale a NaN in P V); a key whose row is not
+    ``sf_row``-aligned is stored synchronously, byte by byte. The design follows FlashInfer #9290
     (``batch_invariant/blocks/convert.py``, ``stage_sf``)."""
     lane = cute.arch.lane_idx()
     base = sf.iterator.toint()
