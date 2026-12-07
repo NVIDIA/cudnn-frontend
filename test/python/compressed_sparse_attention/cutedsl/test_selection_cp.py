@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
 from itertools import accumulate
 import os
 
@@ -24,11 +25,14 @@ def test_adaptive_layout():
     opts = dict(rank=0, world_size=4, top_k=512, policy="auto", cost_model=model)
     p = CsaCPSelectionPlan.from_cu_seqlens([0, 65536], **opts)
     assert p.policy != "contiguous"
-    estimates = dict(p.evaluated_scores)
-    assert estimates[p.policy] < estimates["contiguous"]
+    costs = dict(p.candidate_costs)
+    assert costs["contiguous"] == 1.0
+    assert 0 < costs[p.policy] < 1.0
     assert max(r.local_tokens for r in p.ranks) <= 2 * 16384
     p = CsaCPSelectionPlan.from_cu_seqlens([0, 16, 32, 48, 64], **opts)
     assert p.policy == "contiguous"
+    free = CsaCPSelectionPlan.from_cu_seqlens([0, 65536], **{**opts, "cost_model": replace(model, candidate_ns=0)})
+    assert free.candidate_costs == (("contiguous", 1.0),)
     with pytest.raises(ValueError, match="cost_model"):
         CsaCPSelectionPlan.from_cu_seqlens([0, 128], **{**opts, "cost_model": None})
 
@@ -62,7 +66,10 @@ def test_calibrated_planner_parity(lengths, policy, score, rows):
     )
     assert result.policy == policy
     assert tuple(r.local_tokens for r in result.ranks) == rows
-    assert dict(result.evaluated_scores)[policy] == pytest.approx(score, rel=1e-12)
+    assert model.estimate_ms(result.ranks, block_size=4) == pytest.approx(score, rel=1e-12)
+    baseline = CsaCPSelectionPlan.from_cu_seqlens(tuple(accumulate(lengths, initial=0)), rank=0, world_size=8, top_k=512, policy="contiguous")
+    baseline_ms = model.estimate_ms(baseline.ranks, block_size=4)
+    assert dict(result.candidate_costs)[policy] == pytest.approx(score / baseline_ms, rel=1e-12)
 
 
 @pytest.mark.parametrize("policy", ["contiguous", "zigzag"])
@@ -70,6 +77,7 @@ def test_host_windows(policy):
     cu = (0, 4, 8, 12, 16, 20, 24, 28, 32, 100)
     for rank in range(4):
         p = CsaCPSelectionPlan.from_cu_seqlens(cu, rank=rank, world_size=4, top_k=8, policy=policy, candidate_budget_bytes=80, max_tokens_per_rank=100)
+        assert p.candidate_costs == ()
         assert p.source_offsets == (0, 24, 48, 72, 100)
         assert p.exchange.source_rows == sum(p.exchange.send_counts)
         if p.selection:
@@ -140,6 +148,10 @@ def test_selection_cp_reference(cp_group, tiny, policy, weight_dtype, determinis
         candidate_budget_bytes=cu[-1] + 256,
         max_tokens_per_rank=cu[-1],
     )
+    if policy == "auto":
+        assert dict(plan.candidate_costs)["contiguous"] == 1.0
+    else:
+        assert plan.candidate_costs == ()
     if tiny and world > 1:
         assert any(not layout.local_tokens for layout in plan.layout.ranks)
     ws = torch.empty(plan.workspace_bytes, dtype=torch.uint8, device=dev)

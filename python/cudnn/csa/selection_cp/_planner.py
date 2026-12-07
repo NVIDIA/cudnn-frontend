@@ -65,7 +65,7 @@ class THDLayoutPlan:
 
     policy: str
     ranks: tuple[THDRankLayout, ...]
-    evaluated_scores: tuple[tuple[str, float], ...]
+    candidate_costs: tuple[tuple[str, float], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -967,4 +967,6 @@ def plan_thd_selection(
     if selected[2] >= cost_model._migration_threshold_ms(baseline_ms):
         selected = candidates[0]
     policy, ranks, _ = selected
-    return THDLayoutPlan(policy, ranks, tuple((name, value) for name, _, value in candidates))
+    # A zero-cost baseline prunes all alternatives and still has relative cost one.
+    costs = tuple((name, 1.0 if name == "contiguous" else value / baseline_ms) for name, _, value in candidates)
+    return THDLayoutPlan(policy, ranks, costs)

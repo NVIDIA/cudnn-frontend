@@ -641,9 +641,10 @@ zigzag and layouts that retain short documents on their source rank, with an exp
 The model mapping accepts `candidate_ns`, `query_ns`, `span_us`, effective `intra_node_gbps` and `inter_node_gbps`,
 and `rank_node_ids` in subgroup order. Optional coefficients include `peer_gbps`, `inter_node_aggregate_gbps`,
 `packing_ns_per_query`, `exchange_us`, `peer_startup_us`, `local_copy_gbps`, `min_gain_fraction` and `min_gain_ms`.
-The query payload includes outgoing Q/W and returning IDs/logits. `plan.policy` and `plan.evaluated_scores`
-expose the selected layout and estimated milliseconds of evaluated candidates. Calibrate for the indexer geometry,
-message sizes and deployment topology. The preparation cost can matter at small batch sizes.
+The query payload includes outgoing Q/W and returning IDs/logits. `plan.policy` and `plan.candidate_costs`
+expose the selected layout and a tuple of (layout name, relative cost) pairs for evaluated candidates.
+Contiguous has cost 1.0. A cost of 0.8 means 20% lower modeled cost for this pack and profile. Fixed policies
+return an empty tuple. Calibrate for the indexer geometry, message sizes and deployment topology. The preparation cost can matter at small batch sizes.
 
 `max_tokens_per_rank` caps destination rows and defaults to twice the largest source. `min_chunk_tokens`
 constrains newly created adaptive fragments. `candidate_budget_bytes` limits compact FP32 logits per window.

@@ -43,8 +43,8 @@ class _Plan:
         return self.layout.policy
 
     @property
-    def evaluated_scores(self):
-        return self.layout.evaluated_scores
+    def candidate_costs(self):
+        return self.layout.candidate_costs
 
     @property
     def source_offsets(self):
@@ -118,9 +118,11 @@ def prepare_selection_cp(
     twice the largest source shard). min_chunk_tokens limits new adaptive fragments.
     candidate_budget_bytes bounds compact FP32 logits in each window.
 
-    Returns a reusable plan with source_offsets (tokens), policy, evaluated_scores
-    (policy, modeled milliseconds), and workspace_bytes. Prepare outside the layer
-    loop, and order GPU metadata preparation before use on another stream.
+    Returns a reusable plan with source_offsets (tokens), policy, candidate_costs,
+    and workspace_bytes. Auto reports (layout name, relative cost) pairs with
+    contiguous set to 1.0 for this pack and profile. Lower costs are cheaper.
+    Fixed policies return an empty tuple of costs. Prepare outside the layer loop
+    and order GPU metadata preparation before use on another stream.
     """
     if group is None or not dist.is_initialized() or dist.get_backend(group) != "nccl":
         raise ValueError("an explicit, initialized NCCL process group is required")

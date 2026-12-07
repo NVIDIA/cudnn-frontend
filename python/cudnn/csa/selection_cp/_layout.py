@@ -40,7 +40,7 @@ class CsaCPSelectionPlan:
     source_offsets: tuple[int, ...]
     ranks: tuple[THDRankLayout, ...]
     policy: str
-    evaluated_scores: tuple[tuple[str, float], ...]
+    candidate_costs: tuple[tuple[str, float], ...]
     top_k: int
     block_size: int
     exchange: THDRedistributionPlan
@@ -100,10 +100,10 @@ class CsaCPSelectionPlan:
         cap = 2 * source_cap if max_tokens_per_rank is None else max_tokens_per_rank
         if isinstance(cap, bool) or not isinstance(cap, int) or cap < source_cap or cap % block:
             raise ValueError("max_tokens_per_rank must be block-aligned and fit every source shard")
-        scores = ()
+        costs = ()
         if policy == "auto":
             planned = plan_thd_selection(cu, world_size=world_size, max_tokens_per_rank=cap, cost_model=cost_model, config=config)
-            ranks, policy, scores = planned.ranks, planned.policy, planned.evaluated_scores
+            ranks, policy, costs = planned.ranks, planned.policy, planned.candidate_costs
         elif policy == "zigzag":
             ranks = zigzag_thd_layout(cu, world_size=world_size, block_size=block)
         else:
@@ -140,7 +140,7 @@ class CsaCPSelectionPlan:
             offsets,
             ranks,
             policy,
-            scores,
+            costs,
             top_k,
             block,
             THDRedistributionPlan.build(ranks, offsets, rank),
