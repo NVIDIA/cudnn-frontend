@@ -42,6 +42,7 @@ from .kernels.sm90.d64_f16_one_wg import contract as _sm90_d64_owner
 from .kernels.sm90.f16_three_wg import contract as _sm90_three_wg_owner
 from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi_owner
 from .kernels.sm90.d128_f16_multi_q import contract as _sm90_d128_owner
+from .kernels.sm90.d192x128_f16_multi_q import contract as _sm90_d192_128_owner
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole
 from cudnn.sdpa.fwd.config_sm80 import graph_tile_domains as _sm80_graph_tile_domains
@@ -818,12 +819,13 @@ def _sm90_d128_tile_mismatch(facts: "ga.SdpaGraphFacts", knobs: "SdpaFwdKnobs") 
     refusal with the knobs' split and packing (config_sm90.d128_graph_decline: config_sm90.d128_decline's exact
     (128, 128) head dims and nothing in config_sm90.D128_NOT_SERVED, then the row's S_q == 1 and unpadded bottom-right
     S_q > S_kv declines)."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, FLAVOR_TILES, d128_graph_decline
+    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, D192_128_FLAVOR, FLAVOR_TILES, d128_graph_decline, d192_128_graph_decline
 
-    tile_m, tile_n = FLAVOR_TILES[D128_FLAVOR]
+    d192 = (facts.d_qk, facts.d_v) == D192_128_FLAVOR
+    tile_m, tile_n = FLAVOR_TILES[D192_128_FLAVOR if d192 else D128_FLAVOR]
     if knobs.tile_m not in (None, tile_m) or knobs.tile_n not in (None, tile_n):
-        return f"SM90's D128 template runs a {tile_m} x {tile_n} tile; requested tile_m={knobs.tile_m}/tile_n={knobs.tile_n}"
-    return d128_graph_decline(facts, pack_gqa=knobs.pack_gqa is True, split_kv=knobs.split_kv or 1)
+        return f"SM90's {'D192/V128' if d192 else 'D128'} template runs a {tile_m} x {tile_n} tile; requested tile_m={knobs.tile_m}/tile_n={knobs.tile_n}"
+    return (d192_128_graph_decline if d192 else d128_graph_decline)(facts, pack_gqa=knobs.pack_gqa is True, split_kv=knobs.split_kv or 1)
 
 
 def _has_kv_descale(facts: "ga.SdpaGraphFacts") -> bool:
@@ -2225,8 +2227,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     if (
         capabilities.sm_lo == 90
         and isinstance(knobs, SdpaFwdKnobs)
-        and 128 in (knobs.tile_m, knobs.tile_n)
-        and 128 in effective_tile_ms(capabilities, facts, knobs)
+        and (
+            (128 in (knobs.tile_m, knobs.tile_n) and 128 in effective_tile_ms(capabilities, facts, knobs))
+            or (knobs.tile_n == 96 and 96 in effective_tile_ns(capabilities, facts, knobs))
+        )
     ):
         why = _sm90_d128_tile_mismatch(facts, knobs)
         if why is not None:
@@ -2786,6 +2790,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         _sm90_d64_owner,
         _sm90_three_wg_owner,
         _sm90_d128_owner,
+        _sm90_d192_128_owner,
         _sm90_bi_owner,
         _sm100_bi_owner,
         _sm100_bi_quad_owner,
@@ -6524,10 +6529,16 @@ def _sm90_specs():
     from .kernels.sm90.d64_f16_one_wg.host import lower as native_lower
     from .kernels.sm90.f16_three_wg.host import lower as three_wg_lower
     from .kernels.sm90.d128_f16_multi_q.host import lower as d128_lower
+    from .kernels.sm90.d192x128_f16_multi_q.host import lower as d192_128_lower
 
     legacy = _sm90_spec().capabilities
     specs = []
-    for owner, lower in ((_sm90_d64_owner, native_lower), (_sm90_three_wg_owner, three_wg_lower), (_sm90_d128_owner, d128_lower)):
+    for owner, lower in (
+        (_sm90_d64_owner, native_lower),
+        (_sm90_three_wg_owner, three_wg_lower),
+        (_sm90_d128_owner, d128_lower),
+        (_sm90_d192_128_owner, d192_128_lower),
+    ):
         capabilities = replace(
             legacy,
             implementation=owner.NAME,
@@ -6539,14 +6550,15 @@ def _sm90_specs():
             capabilities = replace(capabilities, split_d_shapes=legacy.d_shapes, pack_gqa_d_shapes=legacy.d_shapes)
         else:
             dim = 64 if owner is _sm90_d64_owner else 128
-            tile = dim
+            shape = (192, 128) if owner is _sm90_d192_128_owner else (dim, dim)
+            tile_m, tile_n = (_sm90_d192_128_owner.QUERY_TILE, _sm90_d192_128_owner.KV_TILE) if owner is _sm90_d192_128_owner else (dim, dim)
             capabilities = replace(
                 capabilities,
-                d_shapes=frozenset({(dim, dim)}),
+                d_shapes=frozenset({shape}),
                 d_pad_multiple=0,
                 d_envelope_floors=(),
-                tile_ms=frozenset({tile}),
-                tile_ns=frozenset({tile}),
+                tile_ms=frozenset({tile_m}),
+                tile_ns=frozenset({tile_n}),
                 pack_gqa_partial_d_shapes=None,
                 pack_gqas=frozenset({False}),
                 split_kv_supported=False,
@@ -6554,7 +6566,7 @@ def _sm90_specs():
                 cu_seq_len=False,
                 right_band_widening=False,
                 swa=False,
-                padded=owner is _sm90_d128_owner,
+                padded=owner in (_sm90_d128_owner, _sm90_d192_128_owner),
                 paged_kv=False,
                 sink=False,
                 score_max=False,

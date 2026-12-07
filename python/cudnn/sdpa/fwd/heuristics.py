@@ -3899,10 +3899,11 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     graphs on H100 SXM, so the remaining slots go to the D512 body's sets, split and packed runners among them. Empty on
     every other row and graph, and below config_sm90.D128_LEAD_MIN_SQ query rows, where the D512 body's 64-row and
     packed decode tiles keep the row's order (the template stays reachable by pinning its tile)."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ
+    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, D192_128_FLAVOR, FLAVOR_TILES
 
     caps = spec.capabilities
-    lead = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1)
+    tile_m, tile_n = FLAVOR_TILES[D192_128_FLAVOR if (facts.d_qk, facts.d_v) == D192_128_FLAVOR else (128, 128)]
+    lead = SdpaFwdKnobs(tile_m=tile_m, tile_n=tile_n, cga=1, pack_gqa=False, split_kv=1)
     if caps.sm_lo != 90 or 128 not in effective_tile_ms(caps, facts, lead) or mismatch(caps, facts, lead) is not None:
         return []
     if facts.s_q < D128_LEAD_MIN_SQ:
@@ -4401,9 +4402,12 @@ def select_sm90_geometry(facts, knobs):
     from .kernels.sm90.d64_f16_one_wg import contract as native
     from .kernels.sm90.f16_three_wg import contract as three_wg
     from .kernels.sm90.d128_f16_multi_q import contract as d128
+    from .kernels.sm90.d192x128_f16_multi_q import contract as d192_128
 
     if native.in_domain(facts) and not (knobs.pack_gqa or (knobs.split_kv or 1) > 1) and native.declaration_mismatch(facts) is None:
         return native.Geometry()
+    if d192_128.in_domain(facts) and knobs.tile_m == d192_128.QUERY_TILE:
+        return d192_128.Geometry()
     return d128.Geometry() if 128 in (knobs.tile_m, knobs.tile_n) else three_wg.Geometry()
 
 
