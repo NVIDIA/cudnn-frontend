@@ -307,6 +307,17 @@ def test_grouped_kv_cp_backward_summary_frost(mode):
             try:
                 output, saved = kda_cp_forward(*local, plan=plan, checkpoint_every_n_tokens=16, **gate)
                 actual = (output, *kda_cp_backward(dy[slab], saved))
+                if not options and size in (4, 8) and mode in ("default", "parameters"):
+                    snapshot = [x.clone() for x in actual]
+                    busy = torch.cuda.Stream(device=device)
+                    with torch.cuda.stream(busy):
+                        torch.cuda._sleep(50_000_000)
+                    repeated, frame = kda_cp_forward(*local, plan=plan, **gate)
+                    replay = (repeated, *kda_cp_backward(dy[slab], frame))
+                    torch.cuda.current_stream(device).wait_stream(busy)
+                    with _collective_checks(dist.group.WORLD):
+                        for first, second in zip(snapshot, replay, strict=True):
+                            assert torch.equal(first.view(torch.uint8), second.view(torch.uint8)), "safe-gate packed CP replay changed"
                 if parameters:
                     for grad in actual[6:]:
                         dist.all_reduce(grad)
@@ -327,6 +338,27 @@ def test_grouped_kv_cp_backward_summary_frost(mode):
                         assert error <= limit, (options, name, error.item(), limit)
             finally:
                 plan.close()
+        if size in (4, 8) and mode in ("default", "parameters"):
+            # Replicated parameter gradients sum over the entire pack. Compare
+            # token gradients of the target across packs and all gradients above on a fixed pack.
+            target = None
+            for order in ((0,), (1, 0, 2, 0), (0, 3, 0, 1)):
+                packed = [torch.cat([x[16 * j : 16 * (j + 1)] for j in order]) for x in (*local, dy[slab])]
+                bounds = torch.arange(0, size * len(packed[0]) + 1, 16, device="cpu")
+                plan = prepare_kda_cp(bounds, dist.group.WORLD)
+                try:
+                    out, frame = kda_cp_forward(*packed[:5], plan=plan, **gate)
+                    grads = kda_cp_backward(packed[-1], frame)
+                    tokens = (out, *(grads[key] for key in ("dq", "dk", "dv", "dg", "dbeta")))
+                    if target is None:
+                        target = [t.clone() for t in tokens]
+                    with _collective_checks(dist.group.WORLD):
+                        for j, doc in enumerate(order):
+                            if doc == 0:
+                                for t, ref in zip(tokens, target, strict=True):
+                                    assert torch.equal(t[j * 16 : (j + 1) * 16].view(torch.uint8), ref.view(torch.uint8)), "packed target changed"
+                finally:
+                    plan.close()
     finally:
         if own_group:
             dist.destroy_process_group()
