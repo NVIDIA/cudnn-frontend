@@ -178,7 +178,7 @@ def supports_d64_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h
     """Legal eight-live-column D64 decode geometry, independent of ranking."""
     group = h_q // h_kv if pack_gqa and h_kv else 1
     return (
-        device_cc == (10, 0)
+        device_cc in ((10, 0), (10, 3))
         and shape == (64, 64)
         and paged
         and not thd
@@ -1630,10 +1630,10 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
         SPLIT_KV=int(params.split_kv),
         PACK_GQA=int(params.pack_gqa),
         QH_PER_KH=int(params.qh_per_kh),
-        # Partial PackGQA, as on the d128 prefill tile: the kernel packs the
-        # largest divisor of the group that divides the 128-row tile
-        # (HEADS_PER_TILE = PACK_G; a group sharing no factor with it raises here).
-        PACK_G=_pack_g(params, CfgD128Decode.TILE_M, partial=True),
+        # The whole group up to the 128-row tile: TILE_M // G tokens per tile, the
+        # last TILE_M % G rows dead (HEADS_PER_TILE = PACK_G = G); pack_g_divisor
+        # selects the largest divisor of G that divides the tile instead.
+        PACK_G=_pack_g(params, CfgD128Decode.TILE_M, partial=True, requires_divisible=params.pack_g_divisor),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         RAGGED_Q=int(params.ragged_q),
@@ -2136,6 +2136,12 @@ def sm100_bias_auto_cga(
 SM100_BIAS_D_SHAPES = frozenset(
     shape for shape in SM100_F16_SMALL_D_SHAPES if any(sm100_bias_resident_tiles(shape[0], cga) > 0 for cga in SM100_SMALL_D_CGAS[shape])
 )
+
+# The shapes whose operands leave a staged block no SMEM -- the 128-wide tile, the D192/V128 multi-Q body and the D256 lookahead
+# body: the bias is read per lane from GMEM (``BIAS_MODE_GMEM``) and the per-key kv_mask stages nothing.
+SM100_GMEM_BIAS_D_SHAPES = frozenset({(128, 128), (192, 128), (256, 256)})
+# Every shape that serves a bias or a kv_mask on this line.
+SM100_MASKED_D_SHAPES = SM100_BIAS_D_SHAPES | SM100_GMEM_BIAS_D_SHAPES
 
 
 @dataclass(frozen=True)

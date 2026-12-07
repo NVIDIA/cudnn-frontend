@@ -494,7 +494,7 @@ def test_2cta_stail_config_is_the_truth():
     assert [d.WORD[f"wait:{role}:{b}"] for role, b in cfgmod.DBG_CLK_RING_WAITS] == [84, 85] and cfgmod.dbg_clk_for_stats_form("tma_ring") is dr
     assert cfgmod.dbg_clk_bytes(1, 1, 256, "ldg") == 2 * 384 and cfgmod.dbg_clk_bytes(1, 1, 256) == cfgmod.dbg_clk_bytes(1, 1, 256, "tma_ring") == 2 * 352
     # the padded pre-scaled stats region (the contract): one (head, q tile) record = one ring stage image; PAD_TOTAL bounds every sequence's block
-    assert contract.ABI_VERSION == 2 and contract.STATS_KINDS == 2
+    assert contract.ABI_VERSION == 3 and contract.STATS_KINDS == 2
     assert contract.stats2_pad_total(4, 16384) == 16384 + 512 and contract.stats2_shape_strides(32, 16896) == ((32, 132, 2, 128), (132 * 256, 256, 128, 1))
     for b, lens in ((3, (129, 0, 127)), (5, (300, 128, 1000, 0, 257)), (4, (1, 1, 1, 1))):
         rounded_q = (sum(lens) + 127) // 128 * 128
@@ -516,9 +516,9 @@ def test_2cta_stail_config_is_the_truth():
         "store",
     }
     assert (
-        cfgmod.dbg_clk_records(2, 8, 512) == 2 * 2 * 8 * 2
-        and cfgmod.dbg_clk_bytes(2, 8, 512) == 64 * cfgmod.DBG_CLK_RING.BYTES
-        and cfgmod.dbg_clk_bytes(2, 8, 512, "ldg") == 64 * cfgmod.DBG_CLK.BYTES
+        cfgmod.dbg_clk_records(2, 8, 512) == (512 // 256 + 2 - 1) * 2 * 8
+        and cfgmod.dbg_clk_bytes(2, 8, 512) == 48 * cfgmod.DBG_CLK_RING.BYTES
+        and cfgmod.dbg_clk_bytes(2, 8, 512, "ldg") == 48 * cfgmod.DBG_CLK.BYTES
         and cfgmod.dbg_clk_region_offset(1000) == 1024
     )
     cfgmod.validate_config()
@@ -1173,8 +1173,8 @@ def test_2cta_stail_host_renders_stats_forms_for_sm_100a(tmp_path):
     """Lever S1's two stats forms (header section 11): "tma_ring" named explicitly IS the default rendering (the default census: the ring's 43 inits, one plain `cp.async.bulk` global -> shared, no `bar.sync 1,256`, no stats STS); "ldg" (the previous default) renders a
     DIFFERENT PTX whose census differs EXACTLY by the rows the skeleton names (resources/s1-barrier-table.md 14.6): `bar.sync 1,256` 0 -> 4 and the two
     stats STS 0 -> 4 (the `_stats` block back), the plain bulk copy 1 -> 0, the two ring rows' inits (-4), the ring's arm (expect_tx -1) and its release
-    (-1 plain arrive = arrive 42 -> 40), the two ring waits (try_wait 70 -> 68, bar.warp.sync 69 -> 67); the chain-level global-load count is equal
-    (the softmax's six loads against the loader's one and the setup / delta launches' five); every other row of the module census identical (no proxy
+    (-1 plain arrive = arrive 42 -> 40), the two ring waits (try_wait 70 -> 68, bar.warp.sync 69 -> 67); the chain-level global-load count is six higher
+    (the softmax's six loads against the loader's one, the setup / delta launches' six fewer, the ldg delta launch's capped-grid stride seven more); every other row of the module census identical (no proxy
     fence, no tcgen05 fence, no LDS.128 moved, the 144 / 144 / 80 split, no local memory, no nanosleep); the default x ``debug_clk`` renders with the ring's barrier census + the clock reads only.
     """
     from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import CFG_RING, STATS_RING_ROWS
@@ -1195,8 +1195,10 @@ def test_2cta_stail_host_renders_stats_forms_for_sm_100a(tmp_path):
         mbarrier_init=census_d["mbarrier_init"] - len(STATS_RING_ROWS) * CFG_RING.STATS_STAGES,  # stats_full[2] + stats_empty[2] = 4 inits fewer
         # the chain-level count (the module census spans the five launches): the MAIN kernel's two `_stats` sites load six words (origin word,
         # LSE, delta x 2) where the ring's loader loads one (rowoff[b] per item) = +5; the setup kernel's row-offset loop (-2) and the pre-scaling
-        # delta launch's LSE / row-offset loads (-3) take the same five away: net 0 (per-kernel split: the host census of the writer's section)
-        ld_global=census_d["ld_global"],
+        # delta launch's LSE / row-offset search / row-offset / length loads (-4, its padded-row decode against the ldg delta launch's packed-row
+        # search) take six away: net -1 (per-kernel split: the host census of the writer's section); the ldg delta launch's capped-grid stride over
+        # the live rows (the two live-total loads and the row body's second site) adds seven: net +6
+        ld_global=census_d["ld_global"] + 6,
         fence_proxy_async=census_d["fence_proxy_async"],  # neither form needs a proxy fence for the stats (async write -> mbarrier -> generic read)
     )
     assert census_l == expected_ldg, {
@@ -2146,7 +2148,7 @@ def test_2cta_stail_debug_clk_dump_accounts_the_waits(maps):
     api = make_adapter_2cta_stail(case, debug_clk=True, **on_map)
     d = debug_clk_record(api)  # the record the carve and the dump use: derived from the layout the body renders (never a literal here)
     W = d.WORD
-    n_rec = cfgmod.dbg_clk_records(case.batch, hq, api.s_k_max)
+    n_rec = cfgmod.dbg_clk_records(case.batch, hq, api._thd_t_kv)
     assert (
         d.BYTES == 4 * d.WORDS and api.scratch_workspace_bytes() >= plain.scratch_workspace_bytes() + n_rec * d.BYTES
     ), "the dump region is carved only under the lever, sized exactly n_rec x record"

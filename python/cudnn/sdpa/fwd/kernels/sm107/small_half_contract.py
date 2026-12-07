@@ -71,7 +71,7 @@ class Geometry:
 
     @property
     def pack_gqa_requires_divisible(self):
-        return pack_gqa_requires_divisible(self.implementation)
+        return getattr(self._contract, "PACK_GQA_REQUIRES_DIVISIBLE", True)
 
     @property
     def cta_group(self):

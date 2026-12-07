@@ -27,12 +27,18 @@ FFN = 512
 def require_sm10x():
     """Every test here: an SM10x GPU (compute capability 10.x) with tcgen05, and a CuTe DSL that is new enough and
     targets the device."""
+    skip_unless_sm10x()
+
+
+def skip_unless_sm10x(device=None):
+    """Skip unless ``device`` (default: the current GPU) is SM10x with tcgen05 and the CuTe DSL is new enough and
+    targets it."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
     from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_state, cutedsl_too_old
     from cudnn.tensor_adapter import has_tcgen05
 
-    cc = torch.cuda.get_device_capability()
+    cc = torch.cuda.get_device_capability(device)
     if cc[0] != 10 or not has_tcgen05(cc[0]):
         pytest.skip("an SM10x GPU (compute capability 10.x) is required")
     if cutedsl_too_old(cutedsl_state()[1]):
@@ -149,6 +155,28 @@ def test_signal_consumer_matches_dynamic(glu, variant, routing):
         c_ref, d_ref = plain_reference(problem)
         torch.testing.assert_close(c[:rows].float(), c_ref[:rows], atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(d[:rows].float(), d_ref[:rows], atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("glu", [False, True], ids=["plain", "glu"])
+def test_ab_stages_fill_the_target_shared_memory(glu):
+    """The A/B stages are sized for the compile target's shared memory (SM107 has more than SM100/SM103): the kernel's
+    shared storage fits the target's capacity, and one more A/B stage would not. Compile only, so a DSL target other
+    than the device's is checked without a launch."""
+    from cudnn._cutlass_compat import get_smem_capacity_in_bytes
+
+    n = 2 * FFN if glu else FFN
+    problem = make_problem(ROUTINGS["uneven"], n, HIDDEN)
+    kernel = make_kernel(glu, use_dynamic_sched=True, streaming_signal_capacity=problem["rows"] // ROWS_ALIGNMENT)
+    # A fresh compile: the trace sets the kernel's shared storage.
+    kernel.test_compile_key = (kernel.test_compile_key, object())
+    compile_once(kernel, problem, glu, new_buffers(kernel, problem, glu), max_active_clusters=1)
+    # Per CTA and stage: the CTA's A rows and its share of the B rows, one K tile each.
+    ctas_per_mma = kernel.mma_tiler[0] // kernel.cta_tile_shape_mnk[0]
+    stage_bytes = (kernel.cta_tile_shape_mnk[0] + kernel.mma_tiler[1] // ctas_per_mma) * kernel.mma_tiler[2] * problem["a"].element_size()
+    used = kernel.shared_storage.size_in_bytes()
+    capacity = get_smem_capacity_in_bytes()
+    assert used <= capacity < used + stage_bytes, (kernel.num_ab_stage, used, capacity, stage_bytes)
 
 
 NO_ROWS_CASES = [(device_layout, experts) for device_layout in (False, True) for experts in (EXPERTS, 64)]
@@ -360,8 +388,10 @@ def test_signal_schedulers_take_int64_offsets(variant):
 @pytest.mark.L0
 def test_signal_slot_release_warm_stress():
     """The claim slot each cluster broadcasts is released only after every lane read it (consume-then-arrive slot release):
-    back-to-back and shared-memory-poisoned launches of a shape with many claims per cluster, every byte against stock."""
-    from warm_stress import StressCase, assert_warm_stress
+    back-to-back and shared-memory-poisoned launches of a shape with many claims per cluster, every byte against stock.
+    Any differing byte fails.  The warm-stress calibration control (the unsafe twin ring of ``stress_validation``) is not
+    launched in this suite, so by ``assert_warm_stress``'s rule a clean run reports a skip (a coverage gap), not a pass."""
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     routing = ROUTINGS["big_expert"]
     problem = make_problem(routing, FFN, HIDDEN, seed=13)
@@ -381,6 +411,7 @@ def test_signal_slot_release_warm_stress():
             reference={"c": stock_c, "d": stock_d},
             reset=lambda: reset_workspace(workspace),
         ),
+        validation=Validation(False, "the calibration control (the unsafe twin ring) is not run in this suite"),
         warm=500,
         poisoned=500,
         budget_s=30.0,

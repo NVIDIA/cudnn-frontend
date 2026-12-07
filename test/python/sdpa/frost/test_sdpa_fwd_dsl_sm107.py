@@ -392,7 +392,9 @@ def test_sm107_d512_2x2_prefolded_scale_arm_is_a_const_expr_elision():
     definition = "SCALE_PREFOLDED = int(PARAMS.softmax_scale_prefolded)"
     assert code.count(definition) == 1, "one PARAMS-derived definition"
     body = code.split(definition, 1)[1]
-    assert body.count("SCALE_PREFOLDED") == body.count("cutlass.const_expr(SCALE_PREFOLDED)") == 2, "exactly the two folded sites, no runtime read"
+    assert body.count("cutlass.const_expr(SCALE_PREFOLDED)") == 2, "exactly the two folded sites"
+    # The third read skips the runtime-scale sign derivation under the fold (the scale argument is dead there).
+    assert body.count("SCALE_PREFOLDED") == 3 and body.count("cutlass.const_expr(not SCALE_PREFOLDED)") == 1, "no runtime read"
     assert body.count("        current_max = current_max_raw\n") == 1 and body.count("current_max = current_max_raw * scale_log2") == 1
     assert body.count("cute.math.exp2(reg_S - total_max_safe, fastmath=True)") == 1
     assert body.count("cute.math.exp2(reg_S * scale_log2 - total_max_safe, fastmath=True)") == 1
@@ -3220,14 +3222,17 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
     assert "epilogue_gate=EPILOGUE_GATE" in src and src.count("issue_gate_load(") == 0  # the issue sites live in the TMA-LDG group
     assert inspect.getsource(mod._tmaldg_warp_group).count("issue_gate_load(sGate, tma_gate, bars.mb_gate_full") == 2, "both arms of the tile loop"
     kparams = inspect.signature(mod._kernel).parameters
-    assert list(kparams)[-2:] == ["tma_gate_desc", "thd_origins"] and kparams["tma_gate_desc"].default is None
+    # the gate descriptor and the origins, then the bias / kv_mask operands appended after them
+    assert list(kparams)[-5:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor"]
+    assert kparams["tma_gate_desc"].default is None
     hparams = list(inspect.signature(mod._host).parameters)
     assert hparams[-5:] == ["gate_ptr", "gate_strides", "thd_origin_ptrs", "thd_origin_specs", "stream"]
     # Both slots are REQUIRED (the sm107 d256 body's convention): gate_strides is a runtime tuple slot on every rendering (the binders
     # fill zeros), and a Python default cannot stand in -- None reaches the compiled tuple slot as a type mismatch, a non-None default
     # is one the compiled-plan cache cannot carry (the cc 10.0 direct launches saw both).
     assert all(inspect.signature(mod._host).parameters[n].default is inspect.Parameter.empty for n in ("gate_ptr", "gate_strides"))
-    assert "thd=bool(CFG.THD_VARLEN)" in inspect.getsource(mod._host) and "HEADS_PER_TILE, _GG.tma_granu_elems)" in inspect.getsource(mod._host)
+    host_src = inspect.getsource(mod._host_chain)  # the body both host entries share
+    assert "thd=bool(CFG.THD_VARLEN)" in host_src and "HEADS_PER_TILE, _GG.tma_granu_elems)" in host_src
     # the binders' role and the adapter's tripwire
     assert getattr(_pybind_module._SdpaThdBinder, "supports_paged_epilogue_gate", False) is True
     assert getattr(_pybind_module._SdpaDenseBinder, "supports_paged_epilogue_gate", False) is True
@@ -8581,3 +8586,51 @@ def test_shared_d256_body_paged_gate_renderings_trace_compile_on_both_archs(tmp_
     got = _gate_trace_compiles(tmp_path, cells, "shared")
     for tag in ("paged_thd", "paged_thd_pack"):
         assert got[("sm_107a", tag)] != got[("sm_107a", f"gated_{tag}")], tag
+
+
+@pytest.mark.parametrize("owner", ["standalone", "shared_single_q"])
+def test_dense_paged_decode_tile_keeps_the_divisor_pack(monkeypatch, owner):
+    """Dense paged half D128 at CGA 1 loads the SM100 single-Q decode tile here (the shared single-Q owner, or the
+    standalone width), qualified on its divisor PackGQA form: G = 6 packs 2, and G = 8 packs whole."""
+    import torch
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.config import make_cfg_d128_decode
+    from cudnn.sdpa.fwd.kernels.sm107 import shared_half_contract
+
+    _fake_cc(monkeypatch, (10, 7))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+
+    def pack(h_q, h_kv):
+        pool = _desc((64, h_kv, 16, 128), torch.bfloat16, "k")
+        api = SdpaFwdDslSm100(
+            _desc((1, h_q, 4, 128), torch.bfloat16, "q"),
+            pool,
+            dataclasses.replace(pool, name="v"),
+            _desc((1, h_q, 4, 128), torch.bfloat16, "o"),
+            None,
+            seq_kv_lens_present=True,
+            paged_page_size=16,
+            paged_max_seq_len_kv=1024,
+            cga=1,
+            split_kv=2,
+            pack_gqa=True,
+        )
+        if owner == "shared_single_q":
+            api._selected_kernel = shared_half_contract.Geometry(shared_half_contract.SINGLE_Q, 128)
+        assert api.check_support()
+        params = api.template_params()
+        return params.pack_g_divisor, make_cfg_d128_decode(params)[0].PACK_G
+
+    assert pack(12, 2) == (True, 2)
+    assert pack(16, 2) == (False, 8)
+
+
+@requires_rubin
+def test_standalone_zero_attn_scale_on_the_sm107_lane():
+    """``test_sdpa_fwd_dsl_sm100.py::test_dsl_sm100_zero_attn_scale`` through the SM107 CI entry: the standalone SM100 API
+    loads the Rubin body, whose compile-time scale sign makes an execute-time zero a ValueError."""
+    import test_sdpa_fwd_dsl_sm100 as fwd_sm100
+
+    fwd_sm100.test_dsl_sm100_zero_attn_scale()
