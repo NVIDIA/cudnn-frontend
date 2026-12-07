@@ -55,7 +55,8 @@ class Ring:
 @dataclass(frozen=True)
 class PagedSource:
     """One operand's rows in a page pool ``(n_pages, page_size, H_kv, head_dim)`` through ``table[batch, page]``; ``n_pages``
-    is the request's live page count (later pages read as zeros)."""
+    is the request's live page count (later pages read as zeros). Pages before ``first_page`` (wholly before a sliding
+    window) also read as zeros: their keys get P = +0, and 0 * NaN from a stale page would still reach O."""
 
     pool: Any
     table: Any
@@ -63,6 +64,7 @@ class PagedSource:
     kv_head: Any
     page_size: int
     head_dim: int
+    first_page: Any = 0
 
 
 def gather_key_stride(warps: int, tile_k: int, bpe: int, tile_n: int) -> int:
@@ -126,14 +128,14 @@ def _thread_terms(src: PagedSource, ring: Ring, ltid, key_stride: cutlass.Conste
 
 @cute.jit
 def _page_ids(src: PagedSource, ring: Ring, batch_idx, tile, slot0, key_lo: cutlass.Constexpr[int], key_stride: cutlass.Constexpr[int]):
-    """The thread's page ids for keys ``[key_lo, tile_n)`` of ``tile`` (-1 past the request's pages), all loaded before any
+    """The thread's page ids for keys ``[key_lo, tile_n)`` of ``tile`` (-1 before ``first_page`` or past the request's pages), all loaded before any
     copy: the copies are side-effecting asm, so a table load between two of them would wait a full round trip."""
     bt = cutlass.make_array_view(src.table)
     first = tile * cutlass.Int32(ring.tile_n // src.page_size) + slot0
     pages = []
     for i in cutlass.range_constexpr(key_lo // key_stride, ring.tile_n // key_stride):
         slot = first + cutlass.Int32(i * (key_stride // src.page_size))
-        live = slot < src.n_pages
+        live = (slot >= cutlass.Int32(src.first_page)) & (slot < src.n_pages)
         pages.append(_select_i32(live, cutlass.Int32(bt[batch_idx, _select_i32(live, slot, cutlass.Int32(0))]), cutlass.Int32(-1)))
     return pages
 

@@ -17,6 +17,15 @@ A row one CTA cannot hold spreads over a cluster of as many CTAs as the device
 clusters. A wide row does too while each SM takes few row groups, over more CTAs
 the fewer they are, so that a short launch reads each row from several SMs; with
 many row groups per SM, each CTA of a cluster takes a fixed slice of the row.
+
+A class with a residual add reads two rows per normalized row, so staging costs
+it twice the shared memory, and reading the row back costs a shared-memory store. A
+short launch keeps the summed row in registers between the two passes when each
+thread holds few elements; a launch of about one wave stages its rows even when
+it is wide; a persistent prefetch takes one row group fewer below ``DEEP_WAVES``;
+with ``RESIDUAL_DIRECT_WAVES`` or more persistent CTAs load two rows directly; and
+a wide row of a short launch spreads over a cluster from half the row bytes (see
+:func:`_residual`).
 The rules in :func:`choose` rank placements only; every placement computes the
 same bits.
 """
@@ -26,7 +35,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Dict, Optional
 
-from ._knobs import CLUSTERS, ROWS_PER_CTA, Knobs, stageable, well_formed
+from ._knobs import CLUSTERS, ROWS_PER_CTA, Knobs, stageable, staged_bytes, well_formed
 from ._spec import CTA_LANES, ELEMENT_BYTES, RmsNormClass
 
 
@@ -95,13 +104,20 @@ CLUSTER_ROWS_PER_SM = (1 / 64, 1 / 8, 1 / 2, 2)
 FEW_ROW_THREADS = 64
 #: Bytes of a row each CTA of a cluster takes beyond ``CLUSTER_ROWS_PER_SM[-1]`` row groups per SM.
 MANY_ROWS_SLICE_BYTES = 65536
+#: Waves of a residual class up to which a launch keeps the summed row in registers between the two passes.
+RESIDUAL_HELD_WAVES = 0.25
+#: Bytes of a residual row from which a launch of at most ``RESIDUAL_CLUSTER_ROWS_PER_SM`` row groups per SM spreads
+#: each row over a cluster of CTAs of ``FEW_ROW_THREADS`` threads, holding the row in registers.
+RESIDUAL_CLUSTER_ROW_BYTES = 16384
+RESIDUAL_CLUSTER_ROWS_PER_SM = 1 / 2
+#: Waves of a residual class from which persistent CTAs of two rows load them directly.
+RESIDUAL_DIRECT_WAVES = 16
 
 
 def shared_bytes(knobs: Knobs, cls: RmsNormClass) -> int:
     """Shared memory of one CTA: the staged row-group buffers and the double-buffered group sums."""
-    staged = knobs.stages * knobs.rows_per_cta * knobs.staged_elements(cls) * ELEMENT_BYTES[cls.in_dtype]
     groups = 2 * knobs.rows_per_cta * cls.groups * 4 if cls.groups > 1 else 0
-    return staged + groups
+    return staged_bytes(knobs, cls) + groups
 
 
 def resident_ctas(knobs: Knobs, cls: RmsNormClass, part: Part) -> int:
@@ -188,9 +204,50 @@ def _staged(cls: RmsNormClass, knobs: Knobs) -> Optional[Knobs]:
     return None
 
 
+def _residual(cls: RmsNormClass, rows: int, part: Part, sm_count: int, knobs: Optional[Knobs]) -> Optional[Knobs]:
+    """The placement of a residual class where it differs from the class without the add, given the placement
+    ``knobs`` the rules for one input row pick (see the module docstring).
+
+    - A row of at least ``RESIDUAL_CLUSTER_ROW_BYTES`` in a launch of at most ``RESIDUAL_CLUSTER_ROWS_PER_SM`` row groups
+      per SM spreads over a cluster of ``FEW_ROW_THREADS``-thread CTAs that hold it in registers.
+    - Up to ``RESIDUAL_HELD_WAVES`` a staged row stays in registers between the two passes, if each thread holds at
+      most ``HELD_ELEMENTS`` elements.
+    - A row of at least ``NARROW_HIDDEN`` elements in a launch of about one wave stages two row groups instead of
+      loading directly.
+    - A persistent prefetch of three row groups takes two.
+    - From ``RESIDUAL_DIRECT_WAVES``, persistent CTAs of two rows load them directly and keep them in registers.
+    """
+    if knobs is None or knobs.cluster > 1:
+        return knobs
+    w = waves(cls, rows, part, sm_count)
+    row_bytes = cls.hidden * ELEMENT_BYTES[cls.in_dtype]
+    if row_bytes >= RESIDUAL_CLUSTER_ROW_BYTES and rows <= sm_count * RESIDUAL_CLUSTER_ROWS_PER_SM and cls.lanes % (2 * FEW_ROW_THREADS) == 0:
+        cluster = min(cls.lanes // FEW_ROW_THREADS, part.max_cluster)
+        clustered = _staged(cls, Knobs(cls.lanes // cluster, 1, 2, cluster=cluster))
+        if clustered is not None:
+            return clustered
+    if knobs.stages and not knobs.x_regs and w <= RESIDUAL_HELD_WAVES and knobs.elements_per_thread(cls) <= HELD_ELEMENTS:
+        held = replace(knobs, x_regs=True)
+        if well_formed(held, cls):
+            return held
+    if not knobs.stages and w <= ONE_ROW_WAVES and cls.hidden >= NARROW_HIDDEN:
+        staged = _staged(cls, Knobs(cls.lanes, max(1, 32 // cls.lanes), 2, x_regs=False))
+        if staged is not None:
+            return staged
+    if knobs.persistent and knobs.stages == 3:
+        shallower = _staged(cls, replace(knobs, stages=2))
+        if shallower is not None:
+            return shallower
+    if w >= RESIDUAL_DIRECT_WAVES:
+        direct = Knobs(cls.lanes, 2 * max(1, 32 // cls.lanes), 0)
+        if well_formed(direct, cls):
+            return direct
+    return knobs
+
+
 def choose(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> Knobs:
     """The placement for ``rows`` rows of ``cls``: rows per CTA, staging depth and grid by the class width and by
-    waves."""
+    waves; a residual class then adjusts it (:func:`_residual`)."""
     w = waves(cls, rows, part, sm_count)
     row_bytes = cls.hidden * ELEMENT_BYTES[cls.in_dtype]
     least = max(1, 32 // cls.lanes)  # rows that fill a warp
@@ -246,14 +303,17 @@ def choose(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> Knobs:
             r *= 2
         stages = 1 if _narrow(cls) else 2
         knobs = _staged(cls, Knobs(_row_threads(cls, r, stages, False), r, stages, x_regs=False, persistent=False))
+    if cls.residual:
+        knobs = _residual(cls, rows, part, sm_count, knobs)
     # A rule may not fit a class it was not measured on (shared memory of a long row); fall back to direct loads.
     return knobs if knobs is not None else direct
 
 
 def may_cluster(cls: RmsNormClass) -> bool:
     """Whether :func:`choose` spreads the rows of ``cls`` over a cluster for some row count: rows one CTA cannot hold,
-    and rows of at least ``CLUSTER_ROW_BYTES``."""
-    return cls.lanes > CTA_LANES or cls.hidden * ELEMENT_BYTES[cls.in_dtype] >= CLUSTER_ROW_BYTES
+    rows of at least ``CLUSTER_ROW_BYTES``, and residual rows of at least ``RESIDUAL_CLUSTER_ROW_BYTES``."""
+    row_bytes = cls.hidden * ELEMENT_BYTES[cls.in_dtype]
+    return cls.lanes > CTA_LANES or row_bytes >= CLUSTER_ROW_BYTES or (cls.residual and row_bytes >= RESIDUAL_CLUSTER_ROW_BYTES)
 
 
 def _cluster(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> int:
@@ -262,7 +322,7 @@ def _cluster(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> int:
     row_bytes = cls.hidden * ELEMENT_BYTES[cls.in_dtype]
     if cls.lanes > CTA_LANES:
         return part.max_cluster
-    if not may_cluster(cls):
+    if row_bytes < CLUSTER_ROW_BYTES:
         return 1
     per_sm = rows / sm_count
     if per_sm <= CLUSTER_ROWS_PER_SM[0]:
@@ -296,13 +356,13 @@ def reachable(cls: RmsNormClass, part: Part, sm_count: int) -> frozenset:
 
     ``choose`` depends on the row count only through the waves thresholds (of :func:`waves`, and of
     :func:`packed_waves` for short rows), ``WIDE_LAUNCH_ROWS``, the row groups per SM of ``CLUSTER_ROWS_PER_SM`` and
-    the clusters of each size the device holds at once, so its answer is constant between consecutive breakpoints;
+    ``RESIDUAL_CLUSTER_ROWS_PER_SM`` and the clusters of each size the device holds at once, so its answer is constant between consecutive breakpoints;
     evaluating it on both sides of each breakpoint covers every answer.
     """
     knobs = base(cls)
     capacity = resident_ctas(knobs, cls, part) * sm_count // knobs.cluster
-    bounds = [(w, capacity) for w in (ONE_ROW_WAVES, DEEP_WAVES, MANY_WAVES)]
-    bounds += [(w, sm_count) for w in CLUSTER_ROWS_PER_SM]
+    bounds = [(w, capacity) for w in (ONE_ROW_WAVES, DEEP_WAVES, MANY_WAVES, RESIDUAL_HELD_WAVES, RESIDUAL_DIRECT_WAVES)]
+    bounds += [(w, sm_count) for w in (*CLUSTER_ROWS_PER_SM, RESIDUAL_CLUSTER_ROWS_PER_SM)]
     for c in CLUSTERS:
         knobs = _staged(cls, Knobs(cls.lanes // c, 1, 2, x_regs=False, cluster=c)) if cls.lanes % (32 * c) == 0 else None
         if knobs is not None:

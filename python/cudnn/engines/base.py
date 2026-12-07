@@ -197,10 +197,11 @@ class VariantPack:
         ok, offender = self.native.all_dense_layout()
         return ok, (int(offender) if offender else -1)
 
-    def all_tma_layout(self):
-        """``(ok, slot)`` over every filled operand of rank 3 or more: a 16-byte
-        aligned base and 16-byte-multiple outer strides (TMA's descriptor rule)."""
-        ok, offender = self.native.all_tma_layout()
+    def all_tma_layout(self, indices):
+        """``(ok, slot)`` over the filled operands at ``indices`` (the plan's TMA
+        operands) of rank 3 or more: a 16-byte aligned base and 16-byte-multiple
+        outer strides (TMA's descriptor rule)."""
+        ok, offender = self.native.all_tma_layout(list(indices))
         return ok, (int(offender) if offender else -1)
 
     @property

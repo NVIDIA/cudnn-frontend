@@ -215,9 +215,10 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, nan_before_window=None):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
-    segment's length NaN."""
+    segment's length NaN. ``nan_before_window``: a left band bound; the pages wholly before the first key a segment's
+    first query row sees under it stay NaN too (the pages serving engines recycle behind a sliding window)."""
     gen = torch.Generator().manual_seed(77)
     max_pages = max(-(-kv // page) for _, _, kv in segments)
     count = sum(-(-kv // page) for _, _, kv in segments) + 3
@@ -225,12 +226,14 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp):
     pools = [torch.full((count, H_KV, page, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda") for w, idx in zip(_dims(d), (1, 2))]
     table = torch.full((len(segments), 1, max_pages, 1), count - 1, dtype=torch.int32)
     used = 0
-    for i, (r, _, kv) in enumerate(segments):
+    for i, (r, q_lo, kv) in enumerate(segments):
         for p in range(-(-kv // page)):
             phys = order[used]
             used += 1
             table[i, 0, p, 0] = phys
             lo, hi = p * page, min(kv, (p + 1) * page)
+            if nan_before_window is not None and hi <= q_lo - nan_before_window + 1:
+                continue
             for pool, idx in zip(pools, (1, 2)):
                 pool[phys, :, : hi - lo] = reqs[r][idx][lo:hi].transpose(0, 1)
     table = table.cuda()
@@ -246,7 +249,7 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp):
     return nodes, dict(paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=max_pages * page)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
+def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, nan_before_window=False):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
@@ -269,7 +272,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None):
             kv[name] = g.tensor_like(store)
             vp[kv[name]] = store
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, window if nan_before_window else None)
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -518,6 +521,38 @@ def test_small_pages_keep_the_page16_rows(d, page):
         cuda_graph.replay()
         torch.cuda.synchronize()
         _assert_rows_equal(reference, small.rows(), f"{phase}, page {page}, CUDA graph replay")
+
+
+def _check_small_pages_window(d, page):
+    """Pools of 1, 2 and 4 keys per page (the swap-AB placement's gather stage) under a left band bound: the pages wholly
+    before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
+    key gets P = +0, but 0 * NaN read from such a page would still reach O."""
+    if _SM not in (100, 103):
+        pytest.skip("small pages are an SM100 / SM103 swap-AB placement")
+    dtype, window = torch.bfloat16, 200
+    reqs = _problem(dtype, d, lengths=_lengths_for(d))
+    n = reqs[0][0].shape[0]
+    steps = {
+        "decode": [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517)],
+        "multi-token decode": [(0, n - 4, n), (1, 513, 517)],
+    }
+    for phase, segments in steps.items():
+        reference = _dense(reqs, segments, d, dtype, window=window).launch()
+        small = _dense(reqs, segments, d, dtype, window=window, page=page, nan_before_window=True)
+        assert small.plans, f"{phase}: no plan at page {page}"
+        for plan in small.plans:
+            _assert_rows_equal(reference, small.launch(plan), f"{phase}, page {page}, plan {small.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+def test_small_pages_skip_pages_before_the_window():
+    _check_small_pages_window(128, 1)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("d, page", [(128, 2), (128, 4), (256, 1), (256, 2), (256, 4)])
+def test_small_pages_skip_pages_before_the_window_sweep(d, page):
+    _check_small_pages_window(d, page)
 
 
 @pytest.mark.L0
