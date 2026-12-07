@@ -560,6 +560,46 @@ Measured on VR (SM107), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, cuDNN 9.28,
 (the store guard for excess N-cluster CTAs) reverted, both partial-N cases fail with `launch 0: c_tensor differs`: the
 excess CTA overwrites the live tile's C. SM100 and SM103 do not run this kernel.
 
+### Routed MoE batch-invariant forwards (2026-12-03)
+
+The [routed MoE tests](../moe/cutedsl/test_batch_invariant_moe.py) exercise BF16, calibrated per-tensor FP8, NVFP4 with per-token and static intermediate scales, MXFP4, and MXFP4 weights with MXFP8 activations. The SM100 run uses 148 SMs, cuDNN 9.26.0, PyTorch 2.15.0+cu132, CuTe DSL 4.8.1 and its CUDA 13.4 compiler. The [six golden records](../moe/cutedsl/goldens/) cover the finalized BF16 output. These APIs expose forward only.
+
+For every recipe the suite checks a four-run byte replay under concurrent GPU work, a batch of 137 tokens, an isolated token, and reordered and repeated tokens. An independent identity-expert calculation checks the weighted sum, including E4M3 block-scale rounding for static NVFP4. The FlashInfer comparison uses random SwiGLU weights, a four-expert layer restricted to its batch-invariant backend, and all three routing forms. The BF16 shard case checks local rows, the slot map and returned routing weights before reconstructing the result in slot order. The suite also exercises empty batches and the linear and 128x4 layouts for packed FP4 activations.
+
+On SM100 the 28 L0 cases and eight L1 cases passed, including the six strict goldens. All six recipes captured and replayed on a non-default CUDA stream with changed routing weights. For each recipe, the L1 batch of 8,768 tokens (17,536 slots) produced exactly the 137-token result repeated 64 times. The grouped routing case checks bias, scaling and expert sharding in both the three-token fused path and the 65-token path. The Lean case builds the models and checks six printed arithmetic terms against the Python specifications.
+
+SM103 and SM107 AModel each passed a separate forward smoke check for all six recipes using two identity experts, hidden and intermediate widths of 128, three tokens and one precomputed slot per token. On each simulated architecture the outputs matched an independent identity-expert calculation, and the middle token's bytes matched a single-token call. The low-precision runs loaded prepared weights. Physical SM103 and SM107 execution, full logits routing coverage and strict goldens on those architectures remain unverified.
+
+Run from `test/python` with FlashInfer commit `b3ebfaa02b87d09064aadbd7327ad9ce665dcf94` available for the optional parity tests:
+
+```bash
+CUDNN_DETERMINISM_GOLDENS="$PWD/moe/cutedsl/goldens" \
+    python -m pytest -n0 -q -rs -m 'L0 or L1' moe/cutedsl/
+```
+
+On 2026-12-07 the same SM100 runtime and FlashInfer revision passed the command above on the working tree based on `0860a0044` (42 passed, 0 skipped).
+The six new `test_top3_combine_slot_order` cases use two identical expert projections and their negation. The routing weights give one positive
+contribution a factor of `2**-26`. It survives FP32 addition if the large terms cancel first, and rounds away if it is added before cancellation.
+Each recipe checks the output bytes for a single token, with a neighbor, and with a duplicate at a different expert row. As a negative control,
+sorting the expert IDs and their weights together before the public forward made all six cases fail on the single-token byte check.
+
+After the warp-role barrier and NVFP4 scale-pair fixes on the same base, the L0 and L1 suite passed
+**44 cases with zero skips** on SM100 (driver 610.11) in each compiler configuration below.
+
+| CuTe DSL | CUDA 12.9 compiler | CUDA 13.4 compiler |
+| --- | --- | --- |
+| 4.8.0 | 44 passed | 44 passed |
+| 4.8.1 | 44 passed | 44 passed |
+
+The compiler lanes used separate processes and empty cuDNN object caches with PyTorch 2.15.0+cu132. The 4.8.1 runs
+checked the committed goldens. The 4.8.0 runs used separate temporary recording directories. The input and output
+hashes for all six recipes matched the committed 4.8.1 records in both runs. The NVFP4 case verifies FC1 scalar broadcast, FC2 per-expert
+calibration and rejection of a flat tensor or a tuple with missing or extra scales. The PTX check compiles both grouped
+GEMM bodies and checks that their counted warp-role barriers use the unaligned form. Both new tests failed on the original
+implementation. A standalone run of the six replay and batch-invariance cases under
+`compute-sanitizer --tool synccheck --error-exitcode 17` synchronized each recipe and finished with zero errors on
+CuTe DSL 4.8.1 / CUDA 13.4. The SM103 and SM107 simulation results above predate the barrier change.
+
 ### Batch-invariant MXFP8, MXFP4 and NVFP4 quantization (2026-11-26)
 
 The [batch-invariant quantization suite](../quantize/batch_invariant/README.md) passed on SM100 (148 SMs) with cuDNN
@@ -2205,6 +2245,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `TestDSAIndexerForward` | `indexer_forward_wrapper` | dense scores | — |
 | `TestDSAIndexerBackward` | `indexer_backward_wrapper`, `dense_indexer_backward_wrapper` | — | dIndexerQ, dWeights, dIndexerK, mutated score buffers |
 | `TestDSAIndexerFP8` | `indexer_forward_wrapper` | FP32 scores; SM90 FP32 LSE | — (no backward API for FP8/MXFP8/NVFP4 inputs) |
+| `moe/cutedsl/test_batch_invariant_moe.py` | Three `ops.batch_invariant_moe_*_forward` entries with prepared expert weights | BF16 token output across six numerical recipes, top-3 slot order under cancellation, plus BF16 shard rows, slot weights and slot map | Forward only |
 | `moe/frost/test_shared_expert_decode_determinism.py` | `SharedExpertDecode` (the shared-expert decode kernel pair, `Geometry(HIDDEN, INTERMEDIATE)`) | BF16 output `y`, the inter-launch BF16 `act` and FP32 `gate_part` scratch rows | — (inference-only step kernels; no backward) |
 | `attention_gate/frost/test_gate_quant_decode_determinism.py` | `AttentionGateQuantDecode` (the attention gate + quantize decode step, rows 1 .. 160) | FP8 E4M3 output `out` | — (inference-only step kernel; no backward) |
 | `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` | `Fp8ProjectionDecode` (the FP8 split-K projection for decode rows, `ProjectionGeometry(OUT_FEATURES, IN_FEATURES)` at a fixed `split_k`) | BF16 output `out` (the entry's only result) | — (inference-only step kernel; no backward) |
