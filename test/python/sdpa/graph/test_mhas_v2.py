@@ -1324,14 +1324,14 @@ _FP16_IDS = {torch.float16: "fp16", torch.bfloat16: "bf16"}
 _WINDOW_LENS = {"prefill": ([256, 100, 256], [3000, 1337, 520]), "decode": ([1, 1, 1], [3000, 1337, 129])}
 
 
-def _paged_window_cfg(*, dtype, d, phase, batch_invariant, tail=False, h_q=32, h_kv=8, seed=3194):
+def _paged_window_cfg(*, dtype, d, phase, batch_invariant, tail=False, h_q=32, h_kv=8, seed=3194, block_size=16):
     lens_q, lens_kv = _WINDOW_LENS[phase]
     cfg = ExecConfig(
         data_type=dtype, rng_geom_seed=seed, rng_data_seed=seed + 1,
         is_alibi=False, is_infer=True, is_paged=True, is_bias=False, is_block_mask=False, is_padding=True,
         is_ragged=False, is_dropout=False, is_determin=False,
         batches=len(lens_q), d_qk=d, d_v=d, s_q=max(lens_q), s_kv=max(lens_kv), h_q=h_q, h_k=h_kv, h_v=h_kv,
-        block_size=16, diag_align=cudnn.diagonal_alignment.BOTTOM_RIGHT, left_bound=128, right_bound=0,
+        block_size=block_size, diag_align=cudnn.diagonal_alignment.BOTTOM_RIGHT, left_bound=128, right_bound=0,
         seq_len_q=list(lens_q), seq_len_kv=list(lens_kv),
         paged_nan_dead_pages=True, paged_nan_before_window=True, paged_nan_tail_rows=tail, batch_invariant=batch_invariant,
     )
@@ -6228,8 +6228,18 @@ def test_sdpa_paged_window_recycled_pages_L0(dtype, phase, batch_invariant, tail
 @pytest.mark.L1
 @pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "bi"])
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
-@pytest.mark.parametrize("d", [64, 256])
+@pytest.mark.parametrize("d", [64, 192, 256, 512])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
 def test_sdpa_paged_window_recycled_pages_head_dims_L1(dtype, d, phase, batch_invariant, request, cudnn_handle, monkeypatch):
     cfg = _paged_window_cfg(dtype=dtype, d=d, phase=phase, batch_invariant=batch_invariant)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("block_size", [1, 2, 4])
+@pytest.mark.parametrize("d", [128, 256])
+def test_sdpa_paged_window_recycled_pages_gather_L1(d, block_size, request, cudnn_handle, monkeypatch):
+    """Batch-invariant paged decode on pages of 1 / 2 / 4 keys (the gather stage) under a sliding window, NaN in the
+    pages wholly before the window."""
+    cfg = _paged_window_cfg(dtype=torch.bfloat16, d=d, phase="decode", batch_invariant=True, block_size=block_size)
     _run_te_case(cfg, request, cudnn_handle, monkeypatch)

@@ -137,6 +137,7 @@ from .kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi_owner
 from .kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_bi_quad_owner
 from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap_owner
 from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead_owner
+from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
 from .kernels.sm100.d64_f16_quadrant import contract as _half_quadrant
 
@@ -788,6 +789,9 @@ class Capabilities:
     # The row computes the batch-invariant class and serves exactly the graphs that request the BATCH_INVARIANT
     # numerical note (SdpaGraphFacts.batch_invariant). APPENDED after dense_cu_seq_len (append-only contract above).
     batch_invariant: bool = False
+    # Pages of 1 / 2 / 4 keys (below one 8-row TMA box), served by a gather load stage. APPENDED after batch_invariant
+    # (append-only contract above).
+    small_pages: frozenset = frozenset()
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -2772,6 +2776,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         _sm100_bi_quad_owner,
         _sm100_bi_swap_owner,
         _sm100_bi_lookahead_owner,
+        _sm107_bi_owner,
     ):
         if capabilities.implementation == owner.NAME:
             reason = owner.mismatch(facts, knobs)
@@ -3185,7 +3190,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 return f"paged KV is wired on the {wired} kernel flavors only; head dims ({facts.d_qk}, {facts.d_v}) select {selected}"
         p = facts.page_size
         page_tile = 64 if capabilities.sm_lo == 90 else 128
-        if p % 8 != 0 or (p < page_tile and page_tile % p != 0) or (p > page_tile and p % page_tile != 0):
+        if p in capabilities.small_pages:
+            pass
+        elif p % 8 != 0 or (p < page_tile and page_tile % p != 0) or (p > page_tile and p % page_tile != 0):
             return f"page_size {p} must be a multiple of 8 that divides the {page_tile}-row KV tile or is a multiple of it"
 
     if facts.has_sink and capabilities.sink_dtypes is not None and facts.dtype not in capabilities.sink_dtypes:
@@ -3585,7 +3592,8 @@ def _sm100_d192_half_specs():
         implementation=_sm100_bi_owner.NAME,
         d_shapes=bi_shapes,
         d_pad_multiple=0,  # exact D64 and D128, no envelope
-        mixed_fp8_kv_d_shapes=frozenset(),
+        # FP8 K/V is widened exactly into the half KV ring, so the class's terms run over widen(K), widen(V).
+        mixed_fp8_kv_d_shapes=bi_shapes,
         paged_d_shapes=bi_shapes,
         split_d_shapes=bi_shapes,
         pack_gqa_d_shapes=bi_shapes,
@@ -3610,6 +3618,7 @@ def _sm100_d192_half_specs():
         split_d_shapes=quad_shapes,
         pack_gqa_d_shapes=quad_shapes,
         pack_gqa_partial_d_shapes=frozenset(),  # whole groups that divide 32 rows
+        mixed_fp8_kv_d_shapes=frozenset(),  # FP8 K/V runs on the 128-row placement, which has the converter warpgroup
         thd=False,
         thd_padded_stats=False,
         thd_pack_gqa_d_shapes=frozenset(),
@@ -3798,6 +3807,8 @@ def _sm100_d256_specs():
         cluster_reduces=frozenset({False}),
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
+        # The gather stage (kernels/_load_stage.py) loads pages smaller than one TMA box.
+        small_pages=frozenset({1, 2, 4}),
     )
     # The class's D256 prefill placement: the lookahead pair over dense, THD or paged layouts, fused only;
     # _sm100_bi_lookahead_owner.mismatch holds the rest.
@@ -4134,6 +4145,39 @@ def _sm107_half_specs():
             packed_hn_stats_override=host.PACKED_HN_STATS_OVERRIDE,
         )
         for name, host, tiles in rows
+    )
+
+
+def _sm107_bi_spec():
+    """The Rubin batch-invariant class: the SM100 class on the shared single-Q body, over the same layouts as SM100's row;
+    _sm107_bi_owner.mismatch holds the rest."""
+    from .kernels.sm107.shared_f16_single_q import host as shared_single_q_host
+
+    shared = next(spec.capabilities for spec in _sm107_half_specs() if spec.name == _sm107_shared_half.SINGLE_Q)
+    bi_shapes = frozenset({(64, 64), (128, 128)})
+    bi = replace(
+        shared,
+        implementation=_sm107_bi_owner.NAME,
+        d_shapes=bi_shapes,
+        d_pad_multiple=0,  # exact D64 and D128, no envelope
+        mixed_fp8_kv_d_shapes=frozenset(),
+        # The shared body's bias / KV-mask arms are excluded by its own owner, keyed on its name; the class has neither.
+        bias=False,
+        kv_mask=False,
+        score_max=False,
+        score_sum_exp=False,
+        paged_d_shapes=bi_shapes,
+        split_d_shapes=bi_shapes,
+        pack_gqa_d_shapes=bi_shapes,
+        thd_pack_gqa_d_shapes=bi_shapes,
+        zero_scale=False,  # the class needs a positive scale
+        batch_invariant=True,
+    )
+    return EngineSpec(
+        _sm107_bi_owner.NAME,
+        bi,
+        partial(_sm107_bi_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
+        packed_hn_stats_override=shared_single_q_host.PACKED_HN_STATS_OVERRIDE,
     )
 
 
@@ -6503,6 +6547,7 @@ ENGINE_SPECS = (
     _sm100_fp8_spec(arch="sm107"),
     _sm107_spec(),
     *_sm107_half_specs(),
+    _sm107_bi_spec(),
     *_sm107_wide_half_specs(),
     _sm107_mxfp8_spec(),
     *_sm107_mxfp8_owner_specs(),

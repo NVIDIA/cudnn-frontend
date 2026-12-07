@@ -8,7 +8,7 @@ concept everywhere: declared capacities, packed rows, packed Stats, the nine-por
 """
 
 from .d128_thd_contract import KV_PORTS, ORIGIN_PORTS, Q_PORTS, validate_bounds, validate_launch, validate_stats_span, workspace_layout
-from .prepared import ROLES, Operand
+from .prepared import ROLES, Operand, guard_bytes, origin_min_span
 
 _V_ROLES = ("v", "o", "do", "dv")
 
@@ -87,6 +87,7 @@ def operands(api):
     """``(tensors, lengths, offsets)``: the nine packed ``[1, T, H, D]`` / Stats operands, the two length operands (``B`` lengths
     or a ``B+1`` prefix) and the nine origin slots (None where a port binds no offsets)."""
     b, h, hk = api.batch_size, api.h_q, api.h_kv
+    bound = {port for port, spec in zip(ORIGIN_PORTS, api._thd_origins) if spec is not None}
     tensors = []
     for role in ROLES[:9]:
         desc = getattr(api, role + "_desc")
@@ -105,7 +106,8 @@ def operands(api):
         span = 1 + sum((n - 1) * st for n, st in zip(shape, strides))
         if span * desc.dtype.itemsize > 2**63 - 1:
             raise NotImplementedError(f"{api._NAME}: THD {role} exceeds the signed pointer range")
-        tensors.append(Operand(str(desc.dtype).split(".")[-1], shape, strides, span, alignment, desc.dtype.itemsize))
+        min_span = origin_min_span(role, span, bound, api.thd_stats_token_major)
+        tensors.append(Operand(str(desc.dtype).split(".")[-1], shape, strides, span, alignment, desc.dtype.itemsize, min_span=min_span))
     lengths = [Operand("int32", (b,), (1,), b, 4, 4, (b, b + 1)) for _ in range(2)]
     offsets = [
         None if name is None else Operand(name, (b + 1,), (1,), b + 1, 8 if name == "int64" else 4, 8 if name == "int64" else 4)
@@ -120,7 +122,7 @@ class GuardedFrame:
 
     def __init__(self, entry, operand_list, workspace_bytes):
         self.entry = entry
-        self.spans = tuple(0 if op is None else op.span * op.itemsize for op in operand_list)
+        self.spans = tuple(guard_bytes(op) for op in operand_list)
         self.workspace_bytes = workspace_bytes
         n = len(self.spans)
         self.checked = tuple(range(11)) + tuple(range(n - len(ORIGIN_PORTS), n))
