@@ -6228,7 +6228,7 @@ def test_sdpa_paged_window_recycled_pages_L0(dtype, phase, batch_invariant, tail
 @pytest.mark.L1
 @pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "bi"])
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
-@pytest.mark.parametrize("d", [64, 256])
+@pytest.mark.parametrize("d", [64, 192, 256, 512])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
 def test_sdpa_paged_window_recycled_pages_head_dims_L1(dtype, d, phase, batch_invariant, request, cudnn_handle, monkeypatch):
     cfg = _paged_window_cfg(dtype=dtype, d=d, phase=phase, batch_invariant=batch_invariant)
