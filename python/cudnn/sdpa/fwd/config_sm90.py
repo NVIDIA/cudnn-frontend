@@ -56,6 +56,15 @@ FLAVORS = (D128_FLAVOR, D512_FLAVOR)
 # adapter refuses a tile no flavor of the declaration has; the engine row states the same
 # (Capabilities.tile_ms_by_d_shape / tile_ns_by_d_shape).
 FLAVOR_TILES = {D512_FLAVOR: (TILE_M, TILE_N), D128_FLAVOR: (128, 128)}
+# The multi-Q body (sm90/d128_f16_multi_q) per (D_QK, D_V) head pair: (kv_tile, kv_stages, intra_wg_overlap allowed).
+# The 128-row Q tile is fixed. A wider head takes a narrower KV tile so that the 64-row O accumulator, the score
+# fragment and the overlap's P words stay under the 240-register budget, and fewer K/V stages so that Q, K, V and O fit
+# shared memory: D256 has no room for overlap's P words (v1 loop only) or a second K/V stage.
+MULTI_Q_GEOMETRY = {
+    D128_FLAVOR: (128, 2, True),
+    (192, 192): (64, 2, True),
+    (256, 256): (64, 1, False),
+}
 # Native-range floor per flavor, in the engine row's d_envelope_floors vocabulary: D128
 # serves head dims in (127, 128], i.e. exactly (128, 128). D512 has no template floor: it
 # serves every pair up to its tile (the engine row's floors are ROW decisions,
