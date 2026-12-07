@@ -103,6 +103,7 @@ from cudnn.sdpa.fwd.kernels.sm90._common_hopper import (
 )
 
 from cudnn.sdpa.fwd.kernels.sm90 import bi_class
+from cudnn.sdpa.fwd.kernels._load_stage import PagedSource, Ring, gather_key_stride, gather_tile, gather_wait_all
 from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import contract as _template_contract
 
 # Public metadata consumed by the shared loader after dynamic module loading.
@@ -307,6 +308,18 @@ class SM90FusedMultiHeadAttentionForward:
         self.thd_varlen = thd_varlen
         self.page_size = page_size
         self.kv_tma_rows = min(page_size, self.KV_TILE) if page_size else self.KV_TILE
+        # Pages below the 8-row swizzle atom on 128-column tiles: the producer warpgroup gathers K/V rows with 16 B cp.async
+        # into the TMA box layout (one granule per thread per key) instead of one box per page. The K/V full barriers then
+        # count the 128 gather threads, and the consumers fence the async proxy after them.
+        # The producer warpgroup's 128 threads must cover whole K and V rows: D64 to D512 (not D576's 72 granules).
+        # D512 gathers only one-token pages: at pages 2 and 4 the per-page TMA box is faster there.
+        self.page_gather = (
+            0 < page_size < (2 if self.QK_TILE == 512 else 8)
+            and (self.QK_TILE, self.HEAD_TILE) in ((128, 128), (256, 256), (512, 512))
+            and self.Q_TILE == self.KV_TILE == 64
+        )
+        # A gather wider than 128 columns spills at the producer's 24 registers; 56 + 224 + 224 keeps the SM's total.
+        self.reg_budgets = (56, 224, 224) if self.page_gather and self.QK_TILE > 128 else self.REG_BUDGETS
         self.thd_origins = thd_origins if thd_varlen else None
         self.thd_split = thd_varlen and split_kv > 1
         # Dense graphs clamp per-sequence device lengths to the declared envelope; THD
@@ -357,6 +370,8 @@ class SM90FusedMultiHeadAttentionForward:
         if self.bi_split and (not self.bi_merge or (thd_varlen and not page_size)):
             raise ValueError("prefill_d512_f16_sm90: the batch-invariant split needs merged chunks (head tile <= 256) and dense queries or paged K/V")
         self.qk_steps = (self.QK_TILE if d_qk is None else min(self.QK_TILE, -(-d_qk // 16) * 16)) // 16
+        self.d_qk = self.QK_TILE if d_qk is None else d_qk
+        self.d_v = self.HEAD_TILE if d_v is None else d_v
         # WG2's O half holds no real column: WG1 runs the walk alone. Merged batch-invariant chunks keep WG2.
         self.wg2_idle = d_v is not None and d_v <= self.HEAD_TILE // 2 and not self.bi_merge
 
@@ -499,7 +514,24 @@ class SM90FusedMultiHeadAttentionForward:
             table = work.block_table_v if is_v else work.block_table
             parts = self.KV_TILE // self.kv_tma_rows
             mbar.arrive(n_bytes=tma_desc.global_tx_bytes() * s_dst.tma_loads_per_tile * parts, pred=prims.elect_sync())
-            for part in cutlass.range_constexpr(parts):
+            if cutlass.const_expr(self.kv_tma_rows < 8):
+                # Pages below the swizzle atom take one box per page: each lane reads its own table entries and issues its
+                # own boxes, instead of one elected lane issuing all of them.
+                lane = cute.arch.lane_idx()
+                desc_ptr = tma_desc.get_ptr()
+                for rnd in cutlass.range_constexpr((parts + cute.arch.WARP_SIZE - 1) // cute.arch.WARP_SIZE):
+                    part = lane + cutlass.Int32(rnd * cute.arch.WARP_SIZE)
+                    if part < parts:
+                        token = kv_seq_idx + part * self.kv_tma_rows
+                        page = cutlass.Int32(-1)
+                        if token < work.kv_len:
+                            page = table[work.batch, token // self.page_size]
+                        source = self.tma_slice(tma_desc, None, work.kv_head, token % self.page_size, page, self.tma_orders[2 if is_v else 1], batched=True)
+                        base = s_dst.base.subview(part * (self.kv_tma_rows * self.swizzle_chunk_elems))
+                        for i in cutlass.range_constexpr(s_dst.tma_loads_per_tile):
+                            coords = [source.coord_d + cutlass.Int32(i * s_dst.tma_granu_elems)] + list(source.coords[1:])
+                            prims.cp_async_bulk_tensor_shared_cta_global(base.subview(i * s_dst.tma_subtile_stride_elems), desc_ptr, coords, mbar.smem_ptr)
+            for part in cutlass.range_constexpr(parts if self.kv_tma_rows >= 8 else 0):
                 token = kv_seq_idx + part * self.kv_tma_rows
                 # Dead subpages, and those before the request's first visible page, still
                 # issue zero-filling TMA boxes, preserving the barrier byte count without
@@ -524,7 +556,7 @@ class SM90FusedMultiHeadAttentionForward:
             tma_load_tile(s_dst, source, mbar.smem_ptr, acquire=self.thd_origins is None)
 
     @cute.jit
-    def tmaldg_warp_group(self, sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, work):
+    def tmaldg_warp_group(self, sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, work, k_pool=None, v_pool=None):
         """Load resident Q once, then the reverse K/V tiles both PV halves consume.
 
         Warp 0 of producer warpgroup WG0 owns the waits, the reverse walk and the drain.
@@ -549,20 +581,50 @@ class SM90FusedMultiHeadAttentionForward:
                 bars.mb_tma_q_empty.wait(q_empty_state.phase)
                 q_empty_state = advance(q_empty_state, 1)
                 self.load_q_tile_tma(sQ, tma_q_desc, bars.mb_tma_q_full, work)
-                for kv_step in cutlass.range(work.iterations, unroll=1):
-                    kv_seq_idx = (work.kv_right - 1 - kv_step) * self.KV_TILE
-                    slot = kv_empty_state.idx
-                    bars.mb_tma_k_empty[slot].wait(kv_empty_state.phase)
-                    self.load_one_kv_tile(sK.shifted(slot * self.qk_tile_elems), tma_k_desc, bars.mb_tma_k_full[slot], work, kv_seq_idx, is_v=False)
-                    bars.mb_tma_v_empty[slot].wait(kv_empty_state.phase)
-                    self.load_one_kv_tile(sV.shifted(slot * self.kv_tile_elems), tma_v_desc, bars.mb_tma_v_full[slot], work, kv_seq_idx, is_v=True)
-                    kv_empty_state = advance(kv_empty_state, self.KV_STAGES)
+                if cutlass.const_expr(self.page_gather):
+                    kv_empty_state = self.gather_kv_tiles(sK, sV, bars, work, k_pool, v_pool, tid)
+                else:
+                    for kv_step in cutlass.range(work.iterations, unroll=1):
+                        kv_seq_idx = (work.kv_right - 1 - kv_step) * self.KV_TILE
+                        slot = kv_empty_state.idx
+                        bars.mb_tma_k_empty[slot].wait(kv_empty_state.phase)
+                        self.load_one_kv_tile(sK.shifted(slot * self.qk_tile_elems), tma_k_desc, bars.mb_tma_k_full[slot], work, kv_seq_idx, is_v=False)
+                        bars.mb_tma_v_empty[slot].wait(kv_empty_state.phase)
+                        self.load_one_kv_tile(sV.shifted(slot * self.kv_tile_elems), tma_v_desc, bars.mb_tma_v_full[slot], work, kv_seq_idx, is_v=True)
+                        kv_empty_state = advance(kv_empty_state, self.KV_STAGES)
                 bars.mb_tma_q_empty.wait(q_empty_state.phase)
                 # A slot never filled passes at once (EMPTY starts at phase 1).
                 for _ in cutlass.range_constexpr(self.KV_STAGES):
                     bars.mb_tma_k_empty[kv_empty_state.idx].wait(kv_empty_state.phase)
                     bars.mb_tma_v_empty[kv_empty_state.idx].wait(kv_empty_state.phase)
                     kv_empty_state = advance(kv_empty_state, self.KV_STAGES)
+            elif cutlass.const_expr(self.page_gather):
+                self.gather_kv_tiles(sK, sV, bars, work, k_pool, v_pool, tid)
+                gather_wait_all()
+
+    @cute.jit
+    def gather_kv_tiles(self, sK, sV, bars, work, k_pool, v_pool, ltid):
+        """``page_gather``: gather thread ``ltid`` of the producer warpgroup fills K then V of each tile in the reverse walk,
+        each after its slot's EMPTY wait; returns the ring state past the last tile."""
+        bpe = self.storage_dtype.width // 8
+        n_pages = (work.kv_len + cutlass.Int32(self.page_size - 1)) // cutlass.Int32(self.page_size)
+        first = work.kv_first // cutlass.Int32(self.page_size)
+        k_src = PagedSource(k_pool, work.block_table, n_pages, work.kv_head, self.page_size, self.d_qk, first)
+        v_src = PagedSource(v_pool, work.block_table_v, n_pages, work.kv_head, self.page_size, self.d_v, first)
+        k_ring = Ring(
+            self.KV_STAGES, self.qk_tile_elems * bpe, self.KV_TILE, self.QK_TILE, bpe, sK.base.data_ptr().toint(), bars.mb_tma_k_full, bars.mb_tma_k_empty
+        )
+        v_ring = Ring(
+            self.KV_STAGES, self.kv_tile_elems * bpe, self.KV_TILE, self.HEAD_TILE, bpe, sV.base.data_ptr().toint(), bars.mb_tma_v_full, bars.mb_tma_v_empty
+        )
+        key_stride = gather_key_stride(cute.arch.WARPS_PER_WARPGROUP, self.QK_TILE, bpe, self.KV_TILE)
+        state = PipelineState.start(phase=1)
+        for kv_step in cutlass.range(work.iterations, unroll=1):
+            tile = work.kv_right - 1 - kv_step
+            after = gather_tile(state, k_src, k_ring, work.batch, tile, ltid, key_stride)
+            gather_tile(state, v_src, v_ring, work.batch, tile, ltid, key_stride)
+            state = after
+        return state
 
     @cute.jit
     def online_softmax(
@@ -1000,6 +1062,8 @@ class SM90FusedMultiHeadAttentionForward:
             self.stage_bias_tile(work, local_tid, softmax_params.bias_tensor, softmax_params.bias, kv_seq_idx)
         slot = kv_full_state.idx
         bars.mb_tma_k_full[slot].wait(kv_full_state.phase)
+        if cutlass.const_expr(self.page_gather):
+            prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
         mma_qk(
             SimpleNamespace(q_desc=mma_params.q_desc, k_desc=mma_params.k_desc + slot * self.k_slot_units),
             s_regs,
@@ -1051,6 +1115,8 @@ class SM90FusedMultiHeadAttentionForward:
             rescale_output(output, alpha)
         if not v_ready:
             bars.mb_tma_v_full[slot].wait(kv_full_state.phase)
+        if cutlass.const_expr(self.page_gather):
+            prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
         if cutlass.const_expr(self.sanitize_kv_tail and is_first_kv_tile):
             # The first visited tile always fills slot 0.
             self.sanitize_v_tail(basic_params.sV_raw, work, local_tid, half=0)
@@ -1122,6 +1188,8 @@ class SM90FusedMultiHeadAttentionForward:
         bars.mb_p_xfer_full[p_state.idx].wait(p_state.phase)
         if not v_ready:
             bars.mb_tma_v_full[slot].wait(v_full_state.phase)
+        if cutlass.const_expr(self.page_gather):
+            prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
         if cutlass.const_expr(self.sanitize_kv_tail and is_first_kv_tile):
             self.sanitize_v_tail(basic_params.sV_raw, basic_params.work, local_tid, half=1)
         mma_pv(
@@ -1254,6 +1322,8 @@ class SM90FusedMultiHeadAttentionForward:
         sBias_raw=None,
         sMerge_xfer_raw=None,
         o_partial=None,
+        k_pool=None,
+        v_pool=None,
     ):
         """Resolve one (Q tile, head, batch) work tile and run this thread's role on it.
 
@@ -1401,10 +1471,10 @@ class SM90FusedMultiHeadAttentionForward:
             o_partial=o_partial,
         )
         if wg == 0:
-            prims.setmaxregister(self.REG_BUDGETS[0], prims.SetMaxRegisterAction.DECREASE)
-            self.tmaldg_warp_group(sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, work)
+            prims.setmaxregister(self.reg_budgets[0], prims.SetMaxRegisterAction.DECREASE)
+            self.tmaldg_warp_group(sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, work, k_pool, v_pool)
         elif wg == 1:
-            prims.setmaxregister(self.REG_BUDGETS[1], prims.SetMaxRegisterAction.INCREASE)
+            prims.setmaxregister(self.reg_budgets[1], prims.SetMaxRegisterAction.INCREASE)
             # The compute warpgroups start at threads 128 and 256, so every helper's
             # warpgroup-local index is the global one modulo the warpgroup.
             local_tid = cute.arch.thread_idx()[0] % cute.arch.THREADS_PER_WARPGROUP
@@ -1702,7 +1772,7 @@ class SM90FusedMultiHeadAttentionForward:
                                     lse.iterator[origin + row_offset] = lse_out
                 self.epilogue(bars, work, tma_o_desc, sO, bi_state.o if cutlass.const_expr(self.bi_merge) else output, row_sum_inv_values, local_tid, half=0)
         else:
-            prims.setmaxregister(self.REG_BUDGETS[2], prims.SetMaxRegisterAction.INCREASE)
+            prims.setmaxregister(self.reg_budgets[2], prims.SetMaxRegisterAction.INCREASE)
             # The WG1 arm's warpgroup-local index and predicate.
             local_tid = cute.arch.thread_idx()[0] % cute.arch.THREADS_PER_WARPGROUP
             if work.q_base < work.q_output_limit:
@@ -1782,6 +1852,8 @@ class SM90FusedMultiHeadAttentionForward:
         block_table_v=None,
         bias=None,
         o_partial=None,
+        k_pool=None,
+        v_pool=None,
     ):
         """Run one work tile per CTA: allocate, decode, then run the three roles.
 
@@ -1826,7 +1898,7 @@ class SM90FusedMultiHeadAttentionForward:
             mb_tma_k_full=MBarrier(
                 cutlass.Array(cutlass.Int64, self.KV_STAGES, alignment=16, space=cutlass.AddressSpace.smem),
                 stages=self.KV_STAGES,
-                init_count=1,
+                init_count=cute.arch.THREADS_PER_WARPGROUP if self.page_gather else 1,
                 producer=Producer.TMA_LOAD,
             ),
             mb_tma_k_empty=MBarrier(
@@ -1838,7 +1910,7 @@ class SM90FusedMultiHeadAttentionForward:
             mb_tma_v_full=MBarrier(
                 cutlass.Array(cutlass.Int64, self.KV_STAGES, alignment=16, space=cutlass.AddressSpace.smem),
                 stages=self.KV_STAGES,
-                init_count=1,
+                init_count=cute.arch.THREADS_PER_WARPGROUP if self.page_gather else 1,
                 producer=Producer.TMA_LOAD,
             ),
             mb_tma_v_empty=MBarrier(
@@ -2011,6 +2083,8 @@ class SM90FusedMultiHeadAttentionForward:
             sBias_raw,
             sMerge_xfer_raw,
             o_partial,
+            k_pool,
+            v_pool,
         )
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -2215,6 +2289,16 @@ class SM90FusedMultiHeadAttentionForward:
         # Only a length tensor some role reads reaches the kernel; THD's is the metadata.
         read_q_lens = seq_q_lens if cutlass.const_expr(self.dense_q_lengths) else None
         read_kv_lens = seq_kv_lens if cutlass.const_expr(self.thd_varlen or self.dense_kv_lengths) else None
+
+        def gather_pool(pool):
+            # The gather stage's (page, row, head, d) view of a (page, head, row, d) pool.
+            return cute.make_tensor(
+                pool.iterator,
+                cute.make_layout(
+                    (pool.shape[0], pool.shape[2], pool.shape[1], pool.shape[3]), stride=(pool.stride[0], pool.stride[2], pool.stride[1], pool.stride[3])
+                ),
+            )
+
         if cutlass.const_expr(self.page_size > 0):
             self.kernel(
                 tma_q_desc,
@@ -2228,7 +2312,8 @@ class SM90FusedMultiHeadAttentionForward:
                 scale,
                 block_table,
                 block_table_v,
-                *((None, o_partial) if cutlass.const_expr(self.bi_split) else ()),
+                *((None, o_partial) if cutlass.const_expr(self.bi_split or self.page_gather) else ()),
+                *((gather_pool(k), gather_pool(v)) if cutlass.const_expr(self.page_gather) else ()),
             ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream)
         elif cutlass.const_expr(self.has_bias):
             self.kernel(tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, read_q_lens, read_kv_lens, scale, None, None, bias).launch(
