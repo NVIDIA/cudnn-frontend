@@ -272,6 +272,22 @@ def test_thd_mha_four_launches_no_allocation_or_host_reads(dtype, causal, monkey
     check_case(case, workspace)
 
 
+@pytest.mark.parametrize("kv_heads", [None, 8], ids=["mha", "grouped"])
+def test_thd_aux_grid_capped_below_capacity(kv_heads):
+    """32 heads and a 2x packed capacity cap the Delta / dQ-cast grids below the live rows, so their CTAs stride over the live total
+    (more live rows than the capped grid covers in one pass, fewer than the capacity)."""
+    _require_accumulation()
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.kernel import AUX_GRID_CTAS, ROWS_PER_CTA
+
+    lens_q, lens_kv = (1500, 1, 1700, 0, 1200, 900), (600, 9, 700, 33, 500, 300)
+    assert AUX_GRID_CTAS // 32 * ROWS_PER_CTA < sum(lens_q) < 2 * sum(lens_q)
+    case = make_case(lens_q, lens_kv, heads=32, kv_heads=kv_heads, stats_layout="HN", envelope=(2048, 1024), capacities=(2 * sum(lens_q), 2 * sum(lens_kv)))
+    graph, _, pack, workspace = _graph_case(case)
+    poison(case, workspace)
+    graph.execute(pack, workspace.tensor)
+    check_case(case, workspace)
+
+
 @pytest.mark.parametrize("layout", ["HN"])
 def test_thd_mha_compile_key_excludes_runtime_metadata(layout, tmp_path, monkeypatch):
     _require_accumulation()
@@ -296,10 +312,15 @@ def test_thd_mha_compile_key_excludes_runtime_metadata(layout, tmp_path, monkeyp
     monkeypatch.setattr(cute, "compile", forbidden)
     # All seven partial-bound runtime scalars change: compact/physical Q/KV
     # capacities, both sequence envelopes and (for HN) the declared head pitch.
-    # No dtype, B/H, mask, layout or offset-contract compile fact changes.
+    # No dtype, H, mask, layout or offset-contract compile fact changes.
     second = make_case((257, 0, 65), (513, 0, 129), seed=159, layout_shift=11, stats_layout=layout, envelope=(385, 513), capacities=(1536, 2048))
     graph2, _, pack2, workspace2 = _graph_case(second)
     graph2.execute(pack2, workspace2.tensor)
     check_case(second, workspace2)
+    # The batch size is a runtime scalar too.
+    third = make_case((65, 129, 0, 33, 1), (129, 257, 0, 65, 3), seed=160, stats_layout=layout, envelope=(257, 257), capacities=(1024, 1024))
+    graph3, _, pack3, workspace3 = _graph_case(third)
+    graph3.execute(pack3, workspace3.tensor)
+    check_case(third, workspace3)
     final = compiled_cache.stats()
     assert final["misses"] == initial["misses"] and final["hits"] > initial["hits"], (initial, final)

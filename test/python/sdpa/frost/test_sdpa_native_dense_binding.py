@@ -247,6 +247,7 @@ def test_native_dense_graph_hot_path_does_not_materialize_python_facts(monkeypat
     launch._indices = None
     launch._native_indices = None
     launch._runtime_scale = launch._scale_uid = launch._scale_index = None
+    launch._kv_descale = None
     monkeypatch.setattr(prep, "facts_of_roles", lambda *args: pytest.fail("native graph path rebuilt Python facts"))
     monkeypatch.setattr(prep, "bind_dense", lambda *args: pytest.fail("native graph path used Python binder"), raising=False)
     launch.execute(SimpleNamespace(native=_pack(facts), index_of=launch._uids.index), 0, 17, 17)
@@ -601,23 +602,21 @@ def test_native_dense_graph_fresh_bindings_and_changed_replay(
         check()
     completions.clear()
 
-    # Unsplit permits a smaller effective batch. Split partial workspace is
-    # declared-size and must reject that override before either launch.
+    # A smaller effective batch runs on the same artifact, split or not: the split partials of a smaller batch are a prefix of the
+    # declared-size slab.
     smaller = tuple(t if (paged and i in (1, 2)) or (has_sink and i == len(inputs) - 1) else t[:1] for i, t in enumerate((*inputs, o, lse)))
     poison()
+    # The length tensors ride the pack on every case but are graph operands only when the graph declares them.
+    declared = [i for i in range(len(smaller)) if use_lengths or i not in (3, 4)]
     overrides = dict(
-        buffers=smaller, override_uids=uids, override_shapes=tuple(tuple(t.shape) for t in smaller), override_strides=tuple(tuple(t.stride()) for t in smaller)
+        buffers=smaller,
+        override_uids=tuple(uids[i] for i in declared),
+        override_shapes=tuple(tuple(smaller[i].shape) for i in declared),
+        override_strides=tuple(tuple(smaller[i].stride()) for i in declared),
     )
-    if splits > 1:
-        with pytest.raises(ValueError):
-            call(**overrides)
-        torch.cuda.synchronize()
-        assert torch.all(workspace == 37).item()
-        assert torch.all(o_storage == 123).item()
-    else:
-        call(**overrides)
-        check(active_batch=1)
-        assert torch.all(o_storage[1:] == 123).item()
+    call(**overrides)
+    check(active_batch=1)
+    assert torch.all(o_storage[1:] == 123).item()
     call()
     check()
     assert not completions or splits > 1

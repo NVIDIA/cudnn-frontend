@@ -1173,8 +1173,8 @@ def test_2cta_stail_host_renders_stats_forms_for_sm_100a(tmp_path):
     """Lever S1's two stats forms (header section 11): "tma_ring" named explicitly IS the default rendering (the default census: the ring's 43 inits, one plain `cp.async.bulk` global -> shared, no `bar.sync 1,256`, no stats STS); "ldg" (the previous default) renders a
     DIFFERENT PTX whose census differs EXACTLY by the rows the skeleton names (resources/s1-barrier-table.md 14.6): `bar.sync 1,256` 0 -> 4 and the two
     stats STS 0 -> 4 (the `_stats` block back), the plain bulk copy 1 -> 0, the two ring rows' inits (-4), the ring's arm (expect_tx -1) and its release
-    (-1 plain arrive = arrive 42 -> 40), the two ring waits (try_wait 70 -> 68, bar.warp.sync 69 -> 67); the chain-level global-load count is equal
-    (the softmax's six loads against the loader's one and the setup / delta launches' five); every other row of the module census identical (no proxy
+    (-1 plain arrive = arrive 42 -> 40), the two ring waits (try_wait 70 -> 68, bar.warp.sync 69 -> 67); the chain-level global-load count is six higher
+    (the softmax's six loads against the loader's one, the setup / delta launches' six fewer, the ldg delta launch's capped-grid stride seven more); every other row of the module census identical (no proxy
     fence, no tcgen05 fence, no LDS.128 moved, the 144 / 144 / 80 split, no local memory, no nanosleep); the default x ``debug_clk`` renders with the ring's barrier census + the clock reads only.
     """
     from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import CFG_RING, STATS_RING_ROWS
@@ -1196,8 +1196,9 @@ def test_2cta_stail_host_renders_stats_forms_for_sm_100a(tmp_path):
         # the chain-level count (the module census spans the five launches): the MAIN kernel's two `_stats` sites load six words (origin word,
         # LSE, delta x 2) where the ring's loader loads one (rowoff[b] per item) = +5; the setup kernel's row-offset loop (-2) and the pre-scaling
         # delta launch's LSE / row-offset search / row-offset / length loads (-4, its padded-row decode against the ldg delta launch's packed-row
-        # search) take six away: net -1 (per-kernel split: the host census of the writer's section)
-        ld_global=census_d["ld_global"] - 1,
+        # search) take six away: net -1 (per-kernel split: the host census of the writer's section); the ldg delta launch's capped-grid stride over
+        # the live rows (the two live-total loads and the row body's second site) adds seven: net +6
+        ld_global=census_d["ld_global"] + 6,
         fence_proxy_async=census_d["fence_proxy_async"],  # neither form needs a proxy fence for the stats (async write -> mbarrier -> generic read)
     )
     assert census_l == expected_ldg, {
