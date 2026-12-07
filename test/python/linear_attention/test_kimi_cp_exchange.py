@@ -929,16 +929,16 @@ def test_short_boundary_schedule(weight):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("size, documents, tail_divisor, expected", [(4, 64, 16, None), (8, 40, 2, "isolated")])
-def test_short_boundary_near_tie(size, documents, tail_divisor, expected):
-    from cudnn.linear_attention._kimi_cp_schedule import packed_schedule
+@pytest.mark.parametrize("left,right,expected", [(64, 512, None), (512, 64, None), (512, 512, "isolated")])
+def test_short_boundary_near_tie(monkeypatch, left, right, expected):
+    from cudnn.linear_attention import _kimi_cp_schedule as schedule
 
-    total = 1 << 20
-    width = total // documents
-    # Each internal rank edge lies tail tokens before a document ends.
-    tail = width // tail_divisor
-    bounds = [0, *(total * i // documents + tail for i in range(1, documents)), total]
-    assert packed_schedule(bounds, size, 0.25) == (expected, ())
+    # Hold the cost gap at 0.8%. Only the balance of the crossed edge varies.
+    costs = iter((100.0, 100.8))
+    monkeypatch.setattr(schedule, "_neighbor_cost", lambda groups: next(costs))
+    slab = 8192
+    bounds = [0, slab - left, slab + right, 2 * slab]
+    assert schedule.packed_schedule(bounds, 2, 0.25) == (expected, ())
 
 
 @pytest.mark.L0
