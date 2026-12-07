@@ -1156,6 +1156,10 @@ class SdpaFwdDsl(APIBase):
         # only on its own inputs, never on the batch, its neighbours, the phase or the plan's placement. Served by the
         # SM90 three-warpgroup body (config_sm90.TemplateParams.batch_invariant); every other adapter refuses it.
         batch_invariant: bool = False,
+        # APPENDED: the batch-invariant class's per-row key mask -- int32 keep words (B, 1, S_q, W), row (b, s) sees key k iff
+        # bit k % 32 of word k // 32 is set (ANDed with padding, window and causal). Served by the SM100 single-Q class over
+        # dense or padded queries; declined typed elsewhere.
+        sample_key_mask: Optional[torch.Tensor | TensorDesc] = None,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1300,6 +1304,7 @@ class SdpaFwdDsl(APIBase):
         # Additive bias / per-key boolean mask (the resident-block arm); None = the arm is compiled out.
         self.bias_desc = self._make_tensor_desc(sample_bias, name="bias")
         self.kv_mask_desc = self._make_tensor_desc(sample_kv_mask, name="kv_mask")
+        self.key_mask_desc = self._make_tensor_desc(sample_key_mask, name="key_mask")
         self.n_chunk = None if n_chunk is None else int(n_chunk)
         # The bias FORM (APPENDED; the resident-bias arm): None = the pick (config_sm107.sm107_bias_mode_pick: the resident block
         # where it holds S_kv, else the streamed ring), 1 / 2 = a request honoured where that form fits and declined typed elsewhere;
@@ -2707,6 +2712,21 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 chunk_keys = _sm100_bi.chunk_tiles(d_qk) * _sm100_bi.TILE_KEYS
                 chunks = -(-s_kv // chunk_keys)
                 self._value_error_if(self.split_kv != chunks, f"SM100 batch-invariant split_kv must be the chunk count ceil(S_kv / {chunk_keys}) = {chunks}")
+        if self.key_mask_desc is not None:
+            from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
+
+            selected = getattr(self, "_selected_kernel", None)
+            self._not_implemented_error_if(
+                not self.batch_invariant or self.thd or selected is None or not (selected.implementation == _sm100_bi.NAME or getattr(selected, "bi", False)),
+                "key_mask is served by the SM100 batch-invariant single-Q and swap-AB bodies over dense or padded queries",
+            )
+            self._check_dtype(self.key_mask_desc, [torch.int32], name="key_mask")
+            _md, _ms = tuple(int(x) for x in self.key_mask_desc.shape), tuple(int(x) for x in self.key_mask_desc.stride)
+            _words = -(-int(s_kv) // 128) * 4
+            self._value_error_if(
+                len(_md) != 4 or _md[:3] != (int(b), 1, int(s_qo)) or _md[3] < _words or _ms[3] != 1,
+                f"key_mask must be (B, 1, S_q, W >= {_words}) = ({b}, 1, {s_qo}, >= {_words}) int32 words with a contiguous word dim; got {_md} / {_ms}",
+            )
 
         for label, val in (
             ("B", b),
@@ -4664,7 +4684,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # A replayed engine record already names its pipeline. Keep the
             # shared parameter derivation above, but never apply the legacy
             # standalone body's dual-KV or late swap-AB selection below.
-            return selected.configure_params(params) if hasattr(selected, "configure_params") else params
+            params = selected.configure_params(params) if hasattr(selected, "configure_params") else params
+            return replace(params, key_mask=1) if self.key_mask_desc is not None else params
         if self._d64_decode_tile():
             params = replace(params, decode_tile=True)
         if self._decode_early_q(params):
@@ -4921,6 +4942,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # The bias / kv_mask operand slots of the host entry (the arm itself is the TemplateParams').
             kw["has_bias"] = self.bias_desc is not None
             kw["has_kv_mask"] = self.kv_mask_desc is not None
+        if "has_key_mask" in accepted:
+            kw["has_key_mask"] = self.key_mask_desc is not None
+        elif self.key_mask_desc is not None:
+            raise NotImplementedError(f"{km.__name__}: this kernel carries no key_mask arm")
         if "static_lse_strides" in accepted and self.lse_desc is not None and not self.thd and self.split_kv == 1:
             # Plan metadata only. The compiled host retains a generic branch
             # for other legal runtime Stats strides. SM100 D512 half outputs
@@ -5015,6 +5040,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         score_sum_exp=None,
         bias=None,
         kv_mask=None,
+        key_mask=None,
     ) -> None:
         """Dense (padded) launch through the prepared native binder from this call's
         torch tensors. A split writes the
@@ -5049,6 +5075,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 score_sum_exp,
                 bias,
                 kv_mask,
+                key_mask,
             )
 
     def _execute_dense_prepared_on_stream(
@@ -5074,6 +5101,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         score_sum_exp=None,
         bias=None,
         kv_mask=None,
+        key_mask=None,
     ) -> None:
         from cudnn.sdpa.fwd.prepared import bind_dense, bind_dense_split, execute_native_dense_tensors, facts_of_tensor
 
@@ -5157,6 +5185,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # The resident-block arms (bias / kv_mask) likewise bind through this python frame only.
             bias=facts_of_tensor(bias),
             kv_mask=facts_of_tensor(kv_mask),
+            key_mask=facts_of_tensor(key_mask),
         )
         if ragged is not None:
             facts.update(ragged_q=facts_of_tensor(ragged[0]), ragged_o=facts_of_tensor(ragged[1]), ragged_lse=facts_of_tensor(ragged[2]))
@@ -5274,8 +5303,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         ragged_v: Optional[torch.Tensor] = None,
         descale_s: Optional[torch.Tensor] = None,
         scale_s: Optional[torch.Tensor] = None,
+        key_mask_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         """Launch the compiled kernel.
+
+        ``key_mask_tensor`` (APPENDED): the int32 keep words of a specialization constructed with ``sample_key_mask``;
+        required iff the sample was given.
 
         ``descale_s`` / ``scale_s`` (APPENDED, per-tensor FP8): one-element fp32 device scalars; O is scaled by their
         product, as on the backend engines (1 when omitted). P keeps the kernel's own cast scale.
@@ -5452,7 +5485,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             score_max_tensor = self._checked_row_stat_view(score_max_tensor, "score_max_tensor", self._score_strides.get("score_max"))
         if score_sum_exp_tensor is not None:
             score_sum_exp_tensor = self._checked_row_stat_view(score_sum_exp_tensor, "score_sum_exp_tensor", self._score_strides.get("score_sum_exp"))
-        for _name, _desc, _t in (("bias", getattr(self, "bias_desc", None), bias_tensor), ("kv_mask", getattr(self, "kv_mask_desc", None), kv_mask_tensor)):
+        for _name, _desc, _t in (
+            ("bias", getattr(self, "bias_desc", None), bias_tensor),
+            ("kv_mask", getattr(self, "kv_mask_desc", None), kv_mask_tensor),
+            ("key_mask", getattr(self, "key_mask_desc", None), key_mask_tensor),
+        ):
             self._value_error_if(
                 _desc is not None and _t is None, f"{_name}_tensor is required by this compiled specialization (constructed with sample_{_name})"
             )
@@ -5568,6 +5605,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             score_sum_exp=score_sum_exp_tensor,
             bias=bias_tensor,
             kv_mask=kv_mask_tensor,
+            key_mask=key_mask_tensor,
         )
 
     def _kernel_compile_accepts(self) -> frozenset:

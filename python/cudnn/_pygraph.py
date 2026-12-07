@@ -4924,7 +4924,10 @@ _CAPTURED_OPS = {
         # O = 0 and Stats = -inf, the FROST empty-row contract).  The Q/K/V dtype or
         # FLOAT: an ADDITIVE per-key vector added to the scaled scores (the models'
         # finite -1e9 fold as a value; S_kv % 8 == 0, 16-byte strides).
-        python_only_in_kwargs=("kv_mask",),
+        # ``key_mask``: int32 keep words ``(B, 1, S_q, W)``, one row per query token, shared by the heads: row ``(b, s)`` sees
+        # key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
+        # walk in whole 128-key tiles.  Python engines only (the SM100 batch-invariant class).
+        python_only_in_kwargs=("kv_mask", "key_mask"),
     ),
     "sdpa_backward": dict(
         node_type=NodeType.SDPA_BWD,
