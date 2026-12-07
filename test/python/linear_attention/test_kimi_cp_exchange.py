@@ -304,6 +304,45 @@ def test_grouped_kv_cp_backward_summary_frost():
             dist.destroy_process_group()
 
 
+def _check_packed_head_dispatch(group, device, choose):
+    import torch.distributed as dist
+    from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
+
+    size = dist.get_world_size(group)
+    slab = 1024 * size  # Four padded piece rows per rank fit the wire budget.
+    bounds = [0, *(t for edge in range(slab, size * slab, slab) for t in (edge - 32, edge + 16)), size * slab]
+    cuts = tuple(r * slab + slab // 2 for r in range(size))
+    # Force the collective switch at a small token count. Planner geometry
+    # and the chunk alignment of its real cuts have separate CPU coverage.
+    choose.setattr("cudnn.linear_attention._kimi_cp_schedule.packed_schedule", lambda *_: ("pieces", cuts))
+    plan = prepare_kda_cp(torch.tensor(bounds), group)
+    with _collective_checks(group):
+        assert plan.compact_pieces is None
+        assert (plan.strategy_for_heads(32), plan.strategy_for_heads(64)) == ("doc_boundary", "pieces")
+    frames = []
+    for heads in (32, 64):
+        q, k = (torch.nn.functional.normalize(torch.randn(slab, heads, 128, device=device), dim=-1).bfloat16() for _ in range(2))
+        v, dy = torch.randn_like(q), torch.randn_like(q)
+        g, beta = -torch.rand_like(q, dtype=torch.float32), torch.rand(slab, heads, device=device)
+        args = (q, k, v, g, beta)
+        ref, first = kda_cp_forward(*args, plan=plan)
+        grads = kda_cp_backward(dy, first)
+        out, second = kda_cp_forward(*args, plan=plan)
+        with _collective_checks(group):
+            assert torch.equal(out, ref)
+        frames.append((dy, second, grads))
+
+    consumer = torch.cuda.Stream()
+    consumer.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(consumer):
+        for dy, saved, expected in reversed(frames):
+            got = kda_cp_backward(dy, saved)
+            with _collective_checks(group):
+                assert all(torch.equal(a, b) for a, b in zip(got, expected, strict=True))
+    consumer.synchronize()
+    plan.close()
+
+
 @pytest.mark.L0
 def test_auto_distributed_replay(monkeypatch):
     """Run under torchrun on four or eight SM100 ranks."""
@@ -331,6 +370,8 @@ def test_auto_distributed_replay(monkeypatch):
         _require_cp_frost(q, k, v, g, beta)
         with monkeypatch.context() as choose:
             _check_default_head_dispatch(dist.group.WORLD, device, choose)
+        with monkeypatch.context() as choose:
+            _check_packed_head_dispatch(dist.group.WORLD, device, choose)
         # The interior ranks send and receive gradients for different documents.
         adjacent = [0, *(t for edge in range(64, 64 * size, 64) for t in (edge - 16, edge + 16)), 64 * size]
         isolated = [0, 48, 80, *range(128, 64 * size + 1, 64)]
@@ -775,3 +816,50 @@ def test_exact_chunk_checkpoint_batches():
     assert len(batches) == 800
     rows = sum((batch[-1] - batch[0]) // 16 + len(batch) - 1 for batch, short in batches if not short)
     assert rows == 800
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("weight,expected", [(8, "isolated"), (15, "pieces")])
+def test_short_boundary_schedule(weight, expected):
+    from cudnn.linear_attention._kimi_cp_pieces import PieceExchange
+    from cudnn.linear_attention._kimi_cp_schedule import packed_schedule
+    from cudnn.linear_attention.kimi_cp import Plan, _auto_boundary_split
+
+    size, slab = 4, 131072
+    bounds = {0, size * slab}
+    for rank in range(size):
+        lo, hi = rank * slab + 127, (rank + 1) * slab - 63
+        bounds.update((lo, lo + (hi - lo) * weight // 16, hi))
+    bounds = sorted(bounds)
+    route, cuts = packed_schedule(bounds, size, _auto_boundary_split(bounds, size))
+    assert route == expected
+    layout = Layout.from_bounds(bounds, size, 1)
+    parent = Plan(layout, None, (), torch.tensor(layout.offsets), "doc_boundary")
+    parent.doc_boundary = object()
+    if route == "pieces":
+        parent.boundaries_by_heads[64] = None
+        ex = PieceExchange(bounds, size, 1, 1, torch.device("cpu"), extra_cuts=cuts)
+        parent.piece_exchange = ex
+        assert len(cuts) == size and ex.compact is None
+        assert ex.cu.tolist() == sorted([*layout.offsets, cuts[1] - slab])
+        assert all((cut - max(x for x in bounds if x < cut)) % 16 == 0 for cut in cuts)
+        assert parent.boundary_for_heads(64) is None
+        assert parent.strategy_for_heads(64) == "pieces"
+    else:
+        assert not cuts
+        parent.boundaries_by_heads[64] = object()
+        assert parent.boundary_for_heads(64) is parent.boundaries_by_heads[64]
+    assert parent.boundary_for_heads(32) is parent.doc_boundary
+    assert parent.strategy_for_heads(32) == "doc_boundary"
+
+
+@pytest.mark.L0
+def test_short_boundary_planner_fallbacks():
+    from cudnn.linear_attention._kimi_cp_schedule import packed_schedule
+
+    n = 131072
+    assert packed_schedule([0, 4 * n], 4, 0.25) == (None, ())
+    assert packed_schedule([0, n, 2 * n], 2, 0.5) == (None, ())
+    # Only rank zero is fragmented. Every rank must decline the alternative.
+    bounds = [*range(500), n - 17, n + 31, 2 * n]
+    assert packed_schedule(bounds, 2, 0.5) == (None, ())

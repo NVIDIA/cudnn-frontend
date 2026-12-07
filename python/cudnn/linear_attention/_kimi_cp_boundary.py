@@ -64,7 +64,7 @@ def _middle_piece_count(tokens, heads, sms):
 
 
 class BoundaryExchange:
-    def __init__(self, plan, device, *, batched, fraction=None, middle_pieces=1):
+    def __init__(self, plan, device, *, batched, fraction=None, middle_pieces=1, links=None):
         self.batched = batched
         self.fraction = fraction
         self.runs = []
@@ -99,10 +99,10 @@ class BoundaryExchange:
                 self.by_role.setdefault(role, run)
         self.device = device
         rank = dist.get_rank(plan.group)
-        self.links = {}
+        self.links = {} if links is None else links
         # Use the existing CP group. Creating overlapping NCCL groups here would require participation outside this plan.
         for direction, needed in ((-1, plan.layout.preceding), (1, plan.layout.following)):
-            if needed:
+            if needed and links is None:
                 peer = plan.ranks[rank + direction]
                 self.links[direction] = (peer, plan.group, torch.cuda.Stream(device=device))
         self.forward_summary_tokens = 0

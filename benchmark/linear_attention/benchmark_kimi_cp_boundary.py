@@ -73,15 +73,16 @@ def make_inputs(n, heads, rank, stress=False):
     return (q, k, v, g, beta), rand()
 
 
-def make_plan(bounds, mode):
+def make_plan(bounds, mode, heads=64):
     if mode == "separate":
         plan = make_plan(bounds, "auto")
         slab = bounds[-1] // dist.get_world_size()
         crosses = any((stop - 1) // slab != start // slab for start, stop in zip(bounds, bounds[1:]))
-        if not (plan.doc_boundary and plan.doc_boundary.batched and crosses):
+        boundary = plan.boundary_for_heads(heads)
+        if not (boundary and boundary.batched and crosses):
             plan.close()
             raise ValueError("--compare-p2p requires an automatic batched neighbor route with a crossing edge")
-        plan.doc_boundary.batched = False
+        boundary.batched = False
         return plan
     cu = torch.tensor(bounds, dtype=torch.int64, device="cpu")
     if mode == "auto":
@@ -226,15 +227,19 @@ def benchmark(a, bounds, xs, dy):
         cu = torch.tensor(bounds, dtype=torch.int64, device="cpu")
         plans = {k: _prepare_kda_cp(cu, dist.group.WORLD, **opt) if opt else prepare_kda_cp(cu, dist.group.WORLD) for k, opt in options.items()}
     else:
-        plans = {mode: make_plan(bounds, mode) for mode in (baseline, candidate)}
+        plans = {mode: make_plan(bounds, mode, a.heads) for mode in (baseline, candidate)}
     aliases = {}
     if a.compare_middle:
         # Benchmark identical distributed schedules once per layout.
         seen = {}
         for name, plan in plans.items():
-            middle = plan.doc_boundary.middle_run(a.heads) if plan.doc_boundary else None
-            runs = tuple((r.role, r.tokens.start, r.tokens.stop) for r in plan.doc_boundary.execution_runs(a.heads)) if plan.doc_boundary else ()
-            local = (plan.strategy, middle.cu.numel() - 1 if middle else 0, runs)
+            boundary = plan.boundary_for_heads(a.heads)
+            middle = boundary.middle_run(a.heads) if boundary else None
+            runs = tuple((r.role, r.tokens.start, r.tokens.stop) for r in boundary.execution_runs(a.heads)) if boundary else ()
+            # Adaptive pieces may cut inside a different document.
+            ex = plan.piece_exchange
+            cuts = tuple(ex.cu.tolist()) if boundary is None and ex is not None else ()
+            local = (plan.strategy_for_heads(a.heads), middle.cu.numel() - 1 if middle else 0, runs, cuts)
             keys = [None] * size
             dist.all_gather_object(keys, local)
             aliases[name] = seen.setdefault(tuple(keys), name)
@@ -268,7 +273,8 @@ def benchmark(a, bounds, xs, dy):
             torch.cuda.reset_peak_memory_stats()
             times = []
             sent, recv = plan.sent_bytes, plan.received_bytes
-            edge = plan.doc_boundary or plan.compact_pieces
+            boundary = plan.boundary_for_heads(a.heads)
+            edge = boundary or plan.compact_pieces
             f = edge.forward_summary_tokens if edge else 0
             b = edge.backward_summary_tokens if edge else 0
             for i in range(a.steps):
@@ -297,8 +303,8 @@ def benchmark(a, bounds, xs, dy):
             rows.append(
                 dict(
                     mode=key,
-                    strategy=plan.strategy,
-                    middle_pieces=(edge.middle_run(a.heads).cu.numel() - 1 if plan.doc_boundary and "middle" in edge.by_role else 0),
+                    strategy=plan.strategy_for_heads(a.heads),
+                    middle_pieces=(edge.middle_run(a.heads).cu.numel() - 1 if boundary and "middle" in edge.by_role else 0),
                     repeat=rep,
                     ms=times,
                     peak_GiB=torch.cuda.max_memory_allocated() / 2**30,

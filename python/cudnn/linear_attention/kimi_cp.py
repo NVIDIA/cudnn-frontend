@@ -26,6 +26,10 @@ class Layout:
         slab, remainder = divmod(bounds[-1], size)
         if not slab or remainder:
             raise ValueError("packed stream must divide into nonempty equal slabs")
+        return cls._from_validated(bounds, slab, rank)
+
+    @classmethod
+    def _from_validated(cls, bounds, slab, rank):
         lo, hi = rank * slab, (rank + 1) * slab
         first, stop = bisect_right(bounds, lo), bisect_left(bounds, hi)
         offsets = (0, *(x - lo for x in bounds[first:stop]), slab)
@@ -127,6 +131,16 @@ class Plan:
     closed: bool = False
     graphs: dict = field(default_factory=dict, repr=False)
 
+    # A None boundary selects the prepared piece exchange for that head count.
+    boundaries_by_heads: dict = field(default_factory=dict, repr=False)
+
+    def boundary_for_heads(self, heads):
+        return self.boundaries_by_heads.get(heads, self.doc_boundary)
+
+    def strategy_for_heads(self, heads):
+        """Communication route selected for this output head count."""
+        return "pieces" if self.piece_exchange is not None and self.boundary_for_heads(heads) is None else self.strategy
+
     def close(self):
         """Drop private communication streams after the last backward."""
         if self.doc_boundary is not None:
@@ -141,10 +155,12 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group):
     All members of the NCCL process group supply identical 1D CPU int32 or int64
     document offsets, strictly increasing from zero to the global token count.
     Set the current CUDA device before calling. Preparation initializes the
-    communicator, selects a schedule from the layout and collectively confirms
-    that every rank built its plan with matching offsets. Interior neighbor shards select their local
-    cuts using the head count of each forward. Close the plan after its last
-    explicit backward.
+    communicator and confirms that all ranks built their plans from matching
+    offsets. Each forward must use the same output head count on all ranks.
+    In eligible short-boundary packs, a 64-head forward can select a different
+    prepared route. Inspect plan.strategy_for_heads(Hout) for the route used.
+    Interior neighbor shards also select local cuts by head count. Close the
+    plan after its last explicit backward.
     """
     return _prepare_kda_cp(global_cu_seqlens_cpu, cp_group)
 
@@ -219,9 +235,22 @@ def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
         batched = all((b - 1) // slab - a // slab <= 1 for a, b in zip(bounds, bounds[1:]))
         # Each packed sequence can need an additional FP32 state row (256 BF16
         # token rows per head). Keep at least 1K tokens per row on this rank.
-        if automatic and batched and len(layout.offsets) - 1 <= slab // 1024:
-            boundary_split = _auto_boundary_split(bounds, size)
+        split = _auto_boundary_split(bounds, size) if automatic and batched else boundary_split
+        if automatic and len(layout.offsets) - 1 <= slab // 1024:
+            boundary_split = split
         plan.doc_boundary = BoundaryExchange(plan, cu.device, batched=batched, fraction=boundary_split, middle_pieces=pieces_per_rank)
+        if automatic and split is not None and pieces_per_rank is None:
+            from ._kimi_cp_schedule import packed_schedule
+
+            # Only global inputs may choose between collectives.
+            alternative, cuts = packed_schedule(bounds, size, split)
+            if alternative == "isolated" and boundary_split is not None:
+                plan.boundaries_by_heads[64] = BoundaryExchange(plan, cu.device, batched=batched, links=plan.doc_boundary.links)
+            if alternative == "pieces":
+                from ._kimi_cp_pieces import PieceExchange
+
+                plan.piece_exchange = PieceExchange(bounds, size, rank, 1, cu.device, extra_cuts=cuts)
+                plan.boundaries_by_heads[64] = None
     if strategy == "pieces":
         from ._kimi_cp_pieces import PieceExchange
 
@@ -235,6 +264,9 @@ def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
         plan.offset_tensors += tuple(block.cu for block in plan.rank_blocks.blocks)
     if plan.doc_boundary is not None:
         plan.offset_tensors += tuple(run.cu for run in plan.doc_boundary.runs)
+    for boundary in plan.boundaries_by_heads.values():
+        if boundary is not None:
+            plan.offset_tensors += tuple(run.cu for run in boundary.runs)
     if plan.piece_exchange is not None:
         plan.compact_pieces = plan.piece_exchange.compact
         if plan.compact_pieces is not None:
@@ -345,8 +377,9 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
     else:
         beta = beta.contiguous()
     tensors = (q, k, v, g, beta)
-    if plan.doc_boundary is not None:
-        return plan.doc_boundary.forward(tensors, plan, scale, cadence)
+    boundary = plan.boundary_for_heads(heads)
+    if boundary is not None:
+        return boundary.forward(tensors, plan, scale, cadence)
     if plan.compact_pieces is not None:
         return plan.compact_pieces.apply(tensors, plan, scale, cadence)
     if plan.piece_exchange is not None:
@@ -396,10 +429,11 @@ def kda_cp_backward(dO, saved):
                 if tensor is not None:
                     tensor.record_stream(current)
     dO = _aligned_thd(dO)
+    boundary = plan.boundary_for_heads(saved.inputs[3].shape[1])
+    if boundary is not None:
+        return boundary.backward(dO, saved)
     if plan.compact_pieces is not None:
         return plan.compact_pieces.apply(saved.inputs, plan, saved.scale, saved.cadence, dO, saved)
-    if plan.doc_boundary is not None:
-        return plan.doc_boundary.backward(dO, saved)
     if saved.piece_transitions is not None:
         return plan.piece_exchange.backward(dO, saved)
     rows, trans, ctx = _rank_boundary(plan, saved.inputs, True, saved.scale, saved.cadence, dO)

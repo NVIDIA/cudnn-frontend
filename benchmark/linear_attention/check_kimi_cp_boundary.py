@@ -110,11 +110,16 @@ def main():
             dist.destroy_process_group()
             p.error("--middle requires at least one interior rank with two or more pieces for this layout and head count")
     else:
-        base = make_plan(cu, "separate" if a.compare_p2p else "pieces")
+        base = make_plan(cu, "separate" if a.compare_p2p else "pieces", heads)
         if a.auto:
             auto = make_plan(cu, "auto")
-            fraction = auto.doc_boundary.fraction if auto.doc_boundary else None
-            candidate = _prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary", boundary_split=fraction)
+            boundary = auto.boundary_for_heads(heads)
+            if auto.doc_boundary is not None and boundary is None:
+                # Validate the actual adaptive cuts against fixed cuts and the FP64 oracle.
+                candidate, auto = auto, None
+            else:
+                fraction = boundary.fraction if boundary else None
+                candidate = _prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary", boundary_split=fraction)
         else:
             candidate = make_plan(cu, "auto" if a.compare_p2p else "boundary")
     xs, dy = make_inputs(n, heads, rank, stress=True)

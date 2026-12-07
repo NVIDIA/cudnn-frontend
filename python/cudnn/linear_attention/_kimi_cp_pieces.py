@@ -65,11 +65,11 @@ class PieceScan:
 
 
 class PieceExchange(PieceScan):
-    def __init__(self, bounds, size, rank, pieces_per_rank, device):
+    def __init__(self, bounds, size, rank, pieces_per_rank, device, *, extra_cuts=()):
         slab = bounds[-1] // size
         # Keep the original document boundaries and add cuts on KDA chunk boundaries.
         pieces_per_rank = min(pieces_per_rank, slab)
-        cuts = set(bounds)
+        cuts = set(bounds).union(extra_cuts)
         for r in range(size):
             start = r * slab
             stop = start + slab
