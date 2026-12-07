@@ -668,6 +668,30 @@ stats.set_output(True).set_data_type(cudnn.data_type.FLOAT)
 # Build and execute
 graph.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
 ```
+#### Batch-invariant forward (SM90)
+
+Request the `BATCH_INVARIANT` numerical note on the forward graph:
+
+```python
+o, stats = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask_bottom_right=True)
+...
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+g.build_operation_graph()
+g.create_execution_plans([cudnn.heur_mode.A])
+```
+
+On Hopper (cc 9.0) the note selects `sdpa_fwd_sm90_bi`, and the backend is not consulted. A token's O and Stats bits then
+depend only on its own Q, K, V and position: the same token computes the same bits in a training forward, a ragged or
+paged prefill, a chunked prefill and a decode step, whatever the batch around it, the plan's knobs or the SM count. The
+engine serves the three-warpgroup body's layouts (dense, THD, dense-Q and THD-Q paged K/V, sinks, windows, PackGQA) with a
+positive `attn_scale` and no additive bias. For dense queries, and THD queries over paged K/V, up to D256 the `KV_CHUNK_SPLIT` knob splits the KV range by
+absolute 512-key chunk for decode parallelism; split and fused plans store the same bits. Dense, uniform-length D128 prefill also runs
+on the dedicated D128 body's 128 x 128 tile, again with the same bits. A graph it cannot serve raises
+`cudnnGraphNotSupportedError`
+instead of running a non-invariant plan. The class and its proofs are described in
+[the SM90 support page](../../python/cudnn/sdpa/frost/support/sm90.md#batch-invariant-class) and
+[determinism](determinism.md#sm90-batch-invariant-sdpa-forward).
+
 ### SDPA FP16/BF16 Backward
 
 This operation computes gradient tensors for scaled dot product attention (SDPA) using the FlashAttention-2 algorithm as described in the paper [FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning](https://arxiv.org/abs/2307.08691). You are required to pass the stats tensor from the forward operation to the backward operation as input.
@@ -812,6 +836,7 @@ graph.sdpa_backward(
 - All masking and dropout configurations must exactly match the forward pass to ensure correct gradients.
 - Omitting a bound is not equivalent to explicitly passing $B \times S_q$ or $B \times S_{kv}$. With no bound, the native backward path uses padded intermediate workspace layouts instead of copying ragged offsets into those intermediates. Behavior depends on the engine and backend: the native path discards explicit bounds on cuDNN older than 9.6.0, when a head dimension is not a multiple of 16, and on SM8x/SM12x GPUs with cuDNN 9.18.1 or newer, falling back to padded layouts; some FROST THD backward engines reject graphs that do not declare both totals. Where a bound is kept, it enables packed intermediate layouts and must cover their addressed span.
 - When setting `max_total_seq_len_q` and `max_total_seq_len_kv`, use an upper bound on the **physical token span**, including gaps and any nonzero starting offset. For a fully packed buffer starting at token zero, the sum of sequence lengths suffices. For a partially packed buffer, use at least `max(start_token[b] + seq_len[b])` over all sequences and all tensors on the corresponding side; convert ragged element offsets to token positions using each tensor's layout first.
+- `max_total_seq_len_q` / `max_total_seq_len_kv` bound the token count, not the allocation: for THD ports addressed at ragged offsets the caller guarantees each buffer holds at least `offsets[B]` rows, and the frontend does not read the offsets on the host, so it cannot detect a shorter buffer.
 - For example, two 128-token sequences beginning at token positions 0 and 256 need a bound of at least **384**, although their lengths sum to 256. Passing 256 can under-allocate intermediate workspace and corrupt gradients or memory. The frontend cannot infer this span while building a graph because ragged offsets reside in device memory.
 
 
@@ -922,6 +947,14 @@ aten contract cannot express:
 - **bottom-right causal alignment** — inference-style diagonals
 - **padded batches** — per-batch actual lengths via `seq_len_q` / `seq_len_kv`
 - **THD / varlen packing** — FlashAttention-style `(T, H, D)` + `cu_seqlens`
+- **paged KV caches** — `block_table` `(B, max_pages)` int32 over K/V page pools
+  `(num_pages, page_size, H_kv, D)` (FlashAttention's layout), with per-sequence
+  KV lengths in `seq_len_kv`; queries are dense BHSD (with `seq_len_q`) or THD
+  (with `cu_seqlens_q`). The declared KV extent is the table's capacity
+  (`max_pages * page_size`). Forward only.
+- **batch invariance** — `batch_invariant=True` selects plans with the
+  `BATCH_INVARIANT` numerical note (a sequence's bytes do not depend on the
+  rest of the batch); the call raises when no plan has it.
 
 The ops build cuDNN pygraph `sdpa` / `sdpa_backward` nodes; the engine Router
 picks the best serving plan (FROST OSS kernels or cuDNN-backend engines) per
@@ -947,6 +980,10 @@ o, lse = torch.ops.cudnn.sdpa_fwd(q, k, v, scale, is_causal=True,
                                   max_seqlen_q=mx, max_seqlen_kv=mx,
                                   return_lse=True)
 o.backward(grad)  # routes through cudnn::sdpa_bwd via register_autograd
+
+# Paged KV cache (decode): one query per sequence, as dense (B, H, 1, D)
+o, _ = torch.ops.cudnn.sdpa_fwd(q_bh1d, k_pages, v_pages, scale, is_causal=True, causal_bottom_right=True,
+                                seq_len_q=ones, seq_len_kv=cache_lens, block_table=block_table)
 
 # Or through the python wrapper (same op underneath). It defaults to
 # return_lse=False; autograd needs the stats, so ask for them explicitly:
@@ -1210,6 +1247,7 @@ Where:
 A data-derived `scale_s` gains nothing over `448.f`. `Amax_S` is the maximum of $S = \text{softmax}(P)$ over the whole tensor, before `scale_s`. Without dropout, every entry of $S$ is at most 1, so deriving `scale_s` from the E4M3 maximum and an amax of 1 (`448.f`) never saturates $S$, whatever the previous step's value was. With dropout probability $p$, the graph scales kept entries by $1/(1-p)$ before `scale_s`, so `scale_s` = $448(1-p)$ is a conservative choice that keeps the same guarantee. A custom dropout mask $m$ with scale $c$ multiplies kept entries by $c \cdot m$, so $448 / (|c| \cdot \max |m|)$ keeps it. If, in addition, there is no `sink_token` and every row has at least one unmasked key, every row of $S$ sums to 1 and the value is at least $1/S_{kv}$; for example, row 0 of a top-left causal mask (one key) gives exactly 1.
 
 - E4M3 is a floating-point format, so a `scale_s` above `448.f` (from an `Amax_S` below 1) does not change the relative precision of $S$; it only moves the underflow threshold lower.
+- Every engine scales O by `scale_s * descale_s`, so a pair whose product is not 1 scales O by that product. The FROST FP8 rows quantize P with their own internal scale, so on those rows `scale_s` does not change the precision of $S$.
 - A graph that declares `Amax_S` is declined by every FROST FP8 row, so it runs only if a cuDNN backend engine supports it; otherwise the graph has no supported plan (for example the FP8 decode cases in [#1415](https://github.com/NVIDIA/cudnn-frontend/issues/1415)).
 - On SM100, the backend currently reports a value below the true maximum when $S_{q}$ is short ([#1613](https://github.com/NVIDIA/cudnn-frontend/issues/1613)).
 

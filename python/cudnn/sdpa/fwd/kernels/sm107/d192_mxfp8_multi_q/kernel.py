@@ -95,6 +95,7 @@ from typing import NamedTuple
 # parameters travel as typed dataclasses). The loader injects
 # FROST_TEMPLATE_PARAMS before this body runs; the default keeps a plain
 # `import` usable as a standalone driver.
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.config_sm107 import TemplateParams, make_cfg_d192_mxfp8
 from cudnn.sdpa.fwd.kernels.sm107.d192_mxfp8_multi_q import contract as _implementation_contract
 
@@ -210,6 +211,17 @@ elif CFG.DTYPE_QKV == 1:
     P_STORAGE_DTYPE = cutlass.Float8E5M2
 else:
     raise ValueError(f"prefill_sdpa_mxfp8: DTYPE_QKV={CFG.DTYPE_QKV} not supported " f"(expected 0=E4M3 or 1=E5M2)")
+
+# E4M3 P is cast as P * 2**P_CAST_LOG2_SCALE (config_common.E4M3_P_CAST_LOG2_SCALE) so a long row's
+# small probabilities stay above the subnormal floor. The bias rides the exp offset and total_sum
+# carries the same factor, so O_acc / total_sum cancels it; the published max is lowered to match,
+# which keeps the LSE and the sink fold unchanged.
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 0.0
+
+
+def _p_cast_offset(row_max):
+    return row_max - cutlass.Float32(P_CAST_LOG2_SCALE) if P_CAST_LOG2_SCALE else row_max
+
 
 MMA_KIND = nvvm.MMABlockScaleKind.MXF8F6F4
 # softmax_precision=cudnn.data_type.HALF (TemplateParams.softmax_f16): the exponent runs as MUFU
@@ -2138,6 +2150,7 @@ def _softmax_kv_body(
     total_max, alpha, new_total_max = running_max_step_finite_sentinel(
         raw_max, current_max, total_max, NEG_INF, RESCALE_THRESHOLD, masked=CFG.MASK_FLAGS != MASK_NONE
     )
+    new_total_max = _p_cast_offset(new_total_max)
 
     if cutlass.const_expr(_PSLOT):
         Pointer(sStats_raw.subview((cutlass.Int32(sub_tile_id * CFG.TILE_M) + tid_in_wg) * cutlass.Int32(2)).data_ptr(), dtype=cutlass.Float32).store(
@@ -2426,7 +2439,7 @@ def _softmax_warp_group(
                 p_free_phase = p_free_phase ^ 1
         total_sum_scalar = total_sum[0] + total_sum[1]
 
-        stats_vec_epi = cutlass.Vector.from_elements((total_max, total_sum_scalar), cutlass.Float32)
+        stats_vec_epi = cutlass.Vector.from_elements((_p_cast_offset(total_max), total_sum_scalar), cutlass.Float32)
         if cutlass.const_expr(_PSLOT):
             Pointer(sStats_raw.subview((cutlass.Int32(sub_tile_id * CFG.TILE_M) + tid_in_wg) * cutlass.Int32(2)).data_ptr(), dtype=cutlass.Float32).store(
                 stats_vec_epi, alignment=8

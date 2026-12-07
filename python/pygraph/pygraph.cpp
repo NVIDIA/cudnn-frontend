@@ -702,7 +702,10 @@ PyGraph::serialize() const {
 }
 
 void
-PyGraph::deserialize(std::optional<std::intptr_t> handle_, py::object const& pyobj, bool const enforce_precompiled) {
+PyGraph::deserialize(std::optional<std::intptr_t> handle_,
+                     py::object const& pyobj,
+                     bool const enforce_precompiled,
+                     bool const run_warmup) {
     if (py::isinstance<py::str>(pyobj)) {
         json j = json::parse(py::cast<std::string>(pyobj));
 
@@ -728,16 +731,16 @@ PyGraph::deserialize(std::optional<std::intptr_t> handle_, py::object const& pyo
             // Uses explicit handle if provided, otherwise falls back to the construction-time handle.
             cudnnHandle_t handle =
                 handle_.has_value() ? static_cast<cudnnHandle_t>((void*)(handle_.value())) : this->handle;
-            auto status = graph->deserialize(handle, data, enforce_precompiled);
+            auto status = graph->deserialize(handle, data, enforce_precompiled, run_warmup);
             throw_if(status.is_bad(), status.get_code(), status.get_message());
         }
     }
 }
 
 void
-PyGraph::deserialize(py::object const& pyobj, bool const enforce_precompiled) {
+PyGraph::deserialize(py::object const& pyobj, bool const enforce_precompiled, bool const run_warmup) {
     // Call the overloaded version with default handle (nullopt)
-    deserialize(std::nullopt, pyobj, enforce_precompiled);
+    deserialize(std::nullopt, pyobj, enforce_precompiled, run_warmup);
 }
 
 void
@@ -837,6 +840,11 @@ PyGraph::get_variant_pack_scalar_defaults() {
             scalar);
     }
     return result;
+}
+
+std::vector<int64_t>
+PyGraph::get_unrecorded_scalar_uids() const {
+    return graph->get_unrecorded_scalar_uids();
 }
 
 void
@@ -1589,6 +1597,7 @@ init_pygraph_submodule(py::module_& m) {
         .def("_prepare_variant_pack_template", &PyGraph::prepare_variant_pack_template)
         .def("_get_variant_pack_uids_sorted", &PyGraph::get_variant_pack_uids_sorted)
         .def("_get_variant_pack_scalar_defaults", &PyGraph::get_variant_pack_scalar_defaults)
+        .def("_get_unrecorded_scalar_uids", &PyGraph::get_unrecorded_scalar_uids)
         .def("_execute_with_raw_ptrs",
              &PyGraph::execute_with_raw_ptrs,
              py::arg("user_ptrs_array"),
@@ -1628,14 +1637,17 @@ init_pygraph_submodule(py::module_& m) {
             py::kw_only(),
             py::arg("as_bytes") = false)
         .def("deserialize",
-             (void (PyGraph::*)(std::optional<std::intptr_t>, py::object const&, bool const))&PyGraph::deserialize,
+             (void (PyGraph::*)(
+                 std::optional<std::intptr_t>, py::object const&, bool const, bool const))&PyGraph::deserialize,
              py::arg("handle_"),
              py::arg("pyobj"),
-             py::arg("enforce_precompiled") = false)
+             py::arg("enforce_precompiled") = false,
+             py::arg("run_warmup")          = true)
         .def("deserialize",
-             (void (PyGraph::*)(py::object const&, bool const))&PyGraph::deserialize,
+             (void (PyGraph::*)(py::object const&, bool const, bool const))&PyGraph::deserialize,
              py::arg("pyobj"),
-             py::arg("enforce_precompiled") = false)
+             py::arg("enforce_precompiled") = false,
+             py::arg("run_warmup")          = true)
         .def("_execute_plan_at_index",
              &PyGraph::execute_plan_at_index,
              py::arg("var_pack"),

@@ -43,7 +43,15 @@ def _case(*, split=3, pack=True, dtype=torch.float8_e4m3fn, output=torch.bfloat1
         stats=stats,
         sink=sinks,
     )
+    from cudnn.engines.manifest import family_for
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+    from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.contract import NAME as MULTI_Q, Geometry as MultiQ
+
     eid, knobs = g.get_engine_and_knobs_at_index(g._plan_index)
+    multi_q = family_for(g).offered_ids()[MULTI_Q]
+    if eid != multi_q:
+        # Decode defaults to the swap-AB record, and this test covers the native multi-Q body.
+        eid, knobs = multi_q, MultiQ(d_flavor=128, cga=1).canonical_knobs(SdpaFwdKnobs.from_public(knobs)).to_public()
     knobs.update({cudnn.knob_type.TILE_CGA_M: 1, cudnn.knob_type.PACK_GQA: int(pack), cudnn.knob_type.SPLIT_KV: split, cudnn.knob_type.SCHED_POLICY: 0})
     g.create_execution_plan(eid, knobs)
     g.select_plan(g.get_execution_plan_count() - 1)

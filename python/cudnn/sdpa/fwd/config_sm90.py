@@ -24,6 +24,7 @@ from functools import lru_cache
 from typing import NamedTuple, Optional
 
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
+from cudnn.sdpa.fwd.config_common import pack_gqa_group_size
 
 SCALE_POSITIVE = 1
 SCALE_ZERO = 0
@@ -35,6 +36,7 @@ SCALE_NEGATIVE = -1
 # extents, with zero-filled loads and clipped stores at head tails. Eight elements
 # satisfy the TMA 16-byte global-stride rule for both half types.
 D_TILE = 512
+MLA_DECODE_SHAPE = (576, 512)
 D_ALIGN = 8
 # Sequence tile geometry shared by the native head widths.
 TILE_M = 64
@@ -70,7 +72,6 @@ D128_NOT_SERVED = {
     "sink": "attention sinks",
     "window_left": "a sliding window",
     "window_right": "a widened right band",
-    "lengths": "per-batch lengths",
     "pack_gqa": "PackGQA",
     "bias_fp32": "an FP32 additive bias",
 }
@@ -425,8 +426,14 @@ def native_d64_mismatch(
     return None
 
 
-def head_dims_mismatch(d_qk, d_v) -> str | None:
-    """Why ``(d_qk, d_v)`` is outside the D envelope, or None; D_QK != D_V is served."""
+def head_dims_mismatch(d_qk, d_v, *, h_kv=0, s_q=0, thd=False, sink=False, bias=False, causal=False, bottom_right=False, windowed=False) -> str | None:
+    """Why ``(d_qk, d_v)`` is outside the D envelope, or None; D_QK != D_V is served. Exact D576/V512 is MLA decode: the
+    head count, page size and dense or paged K/V follow the D512 body's own rules (PackGQA, paged KV)."""
+    if (d_qk, d_v) == MLA_DECODE_SHAPE and all(isinstance(d, numbers.Integral) for d in (d_qk, d_v)):
+        plain_decode = not (thd or sink or bias or windowed) and (not causal or bottom_right)
+        if h_kv == 1 and 1 <= s_q <= 8 and plain_decode:
+            return None
+        return "SM90 D576/V512 requires dense Q, H_KV=1, S_q <= 8 and unmasked or bottom-right causal decode"
     for value in (d_qk, d_v):
         if isinstance(value, bool) or not isinstance(value, numbers.Integral) or not 0 < value <= D_TILE or value % D_ALIGN:
             return (
@@ -469,6 +476,18 @@ def d128_decline(d_qk: int, d_v: int, declared: frozenset[str] = frozenset()) ->
     return None
 
 
+def declares_lengths(facts) -> bool:
+    """Whether the graph declares per-batch lengths (a padding mask, a Q trim, or seq_len / cu_seq_len tensors)."""
+    return bool(
+        facts.seq_q_trim
+        or facts.padded
+        or facts.seq_q_t is not None
+        or facts.cu_seq_q_t is not None
+        or facts.seq_kv_t is not None
+        or facts.cu_seq_kv_t is not None
+    )
+
+
 def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
     """Why the SM90 row's 128 x 128 tile, the dedicated D128 template (#378), cannot run this graph with this packing
     and split, or None: :func:`d128_decline` on the graph's declared features, then the two declines that are the
@@ -484,14 +503,7 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
         sink=facts.has_sink,
         window_left=facts.window_left,
         window_right=(facts.right_bound or 1) if facts.right_band_widening else None,
-        lengths=bool(
-            facts.seq_q_trim
-            or facts.padded
-            or facts.seq_q_t is not None
-            or facts.cu_seq_q_t is not None
-            or facts.seq_kv_t is not None
-            or facts.cu_seq_kv_t is not None
-        ),
+        lengths=declares_lengths(facts),
         pack_gqa=pack_gqa,
         paged=facts.has_paged_kv,
         split_kv=split_kv,
@@ -502,7 +514,7 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
         return why
     if facts.s_q == 1:
         return "s_q == 1 (decode) is outside the SM90 D128 template's scope; the 64 x 64 tile serves it"
-    if facts.causal and facts.bottom_right and facts.s_q > facts.s_kv:
+    if facts.causal and facts.bottom_right and facts.s_q > facts.s_kv and "lengths" not in declared:
         return "unpadded bottom-right S_q > S_kv is not yet supported on SM90"
     return None
 
@@ -605,6 +617,47 @@ class TemplateParams:
     # tile fits beside neither that storage nor the D128 template's, D128_NOT_SERVED); validate_params refuses the rest.
     has_bias: bool = False
     bias_fp32: bool = False
+    # The batch-invariant class (the BATCH_INVARIANT numerical note), appended so every earlier specialization keeps
+    # its defaults. A row's bits then depend only on its own Q, K, V, position and the class: absolute 64-key tiles,
+    # explicitly rounded exponents and sums, a per-tile row-sum tree, and an ordered merge of absolute BI_CHUNK_TILES
+    # chunks (bi_chunk_tiles). D512/D576 storage has no room for the merged accumulator, so its class folds every tile
+    # into one chunk. Positive scale only; score-scale overflow is outside the class.
+    batch_invariant: bool = False
+    # PackGQA packs the WHOLE group of qh_per_kh heads (packs_whole_group), appended so every earlier specialization keeps its
+    # defaults. False packs pack_group's divisor form.
+    pack_whole: bool = False
+
+
+# The measured whole-group band: unwindowed exact D128 / D256 MTP graphs (declared S_q, a THD envelope included) pack a
+# group that does not divide the 64-row tile whole, 64 // G tokens per tile, the rows past (64 // G) * G dead. Every other
+# graph keeps the divisor pack gcd(G, 64), which leaves no dead rows.
+PACK_WHOLE_S_Q = (2, 16)
+PACK_WHOLE_D_SHAPES = frozenset({(128, 128), (256, 256)})
+
+
+def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, windowed: bool, tile_m: int = TILE_M) -> bool:
+    """Whether PackGQA packs the whole non-dividing group (the adapter, engines and heuristics ask this)."""
+    return (
+        1 < qh_per_kh <= tile_m
+        and tile_m % qh_per_kh != 0
+        and PACK_WHOLE_S_Q[0] <= s_q <= PACK_WHOLE_S_Q[1]
+        and (d_qk, d_v) in PACK_WHOLE_D_SHAPES
+        and not windowed
+    )
+
+
+def pack_group(qh_per_kh: int, pack_whole: bool, tile_m: int = TILE_M) -> int:
+    """Heads one packed Q tile row-group holds: the whole group under ``pack_whole``, else its largest divisor of the tile."""
+    return pack_gqa_group_size(qh_per_kh, tile_m, partial=True, requires_divisible=not pack_whole)
+
+
+# Tiles per merged chunk of the batch-invariant class: 512 keys.
+BI_CHUNK_TILES = 8
+
+
+def bi_chunk_tiles(params) -> int:
+    """Tiles per merged chunk of a batch-invariant specialization; 0 folds the whole row as one chunk."""
+    return BI_CHUNK_TILES if params.head_tile <= 256 else 0
 
 
 # The ports of ``TemplateParams.thd_origins``, in order.
@@ -661,6 +714,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             split_kv=params.split_kv,
             bias_fp32=params.bias_fp32,
         )
+        if params.persistent and (params.seq_q_lens_present or params.seq_kv_lens_present):
+            raise ValueError("SM90 D128 per-batch lengths require one work tile per CTA")
         for feature, label in D128_NOT_SERVED.items():
             if feature in declared:
                 raise ValueError(f"SM90 D128 does not serve {label}; the D512 body (tile 64) serves such declarations")
@@ -697,10 +752,14 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         p = params.page_size
         if p % 8 or (p < TILE_N and TILE_N % p) or (p >= TILE_N and p % TILE_N):
             raise ValueError("SM90 page_size must be divisible by 8 and divide 64 or be a multiple of 64")
-        if params.thd_varlen or not params.seq_kv_lens_present:
-            raise ValueError("SM90 paged KV requires dense Q and device KV lengths")
-    if type(params.head_tile) is not int or params.head_tile not in (128, 256, 512):
-        raise ValueError("SM90 head_tile must be 128, 256 or 512")
+        if not params.seq_kv_lens_present:
+            raise ValueError("SM90 paged KV requires device KV lengths")
+        if params.thd_origins is not None and (params.thd_origins[1] is not None or params.thd_origins[2] is not None):
+            raise ValueError("SM90 paged K/V origins are described by the page tables, not THD offsets")
+    if type(params.head_tile) is not int or params.head_tile not in (128, 256, 512, 576):
+        raise ValueError("SM90 head_tile must be 128, 256, 512 or 576")
+    if params.head_tile == 576 and (flavor != D512_FLAVOR or params.thd_varlen):
+        raise ValueError("SM90 D576 requires dense Q and the three-warpgroup D512 body")
     if params.bias_fp32 and not params.has_bias:
         raise ValueError(f"{name} bias_fp32 names the dtype of a bias the specialization does not bind")
     if params.has_bias and (params.thd_varlen or params.page_size or params.split_kv != 1 or params.pack_gqa):
@@ -711,14 +770,24 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         raise ValueError(f"{name} additive bias binds through the python dense frame, which has no claim counter; a bias plan keeps the static schedules")
     if type(params.split_kv) is not int or not 1 <= params.split_kv <= 65535:
         raise ValueError("SM90 split_kv must be an integer in [1, 65535]")
-    if params.thd_varlen and params.split_kv > 1:
-        raise ValueError("SM90 split-KV requires dense Q")
+    if params.batch_invariant:
+        if flavor == D128_FLAVOR and (params.intra_wg_overlap or params.persistent or params.split_kv != 1):
+            raise ValueError(f"{name} batch-invariant placement runs the one-tile v1 loop, unsplit")
+        if flavor == D128_FLAVOR and (params.seq_q_lens_present or params.seq_kv_lens_present):
+            # Its step masks scores past kv_len but does not clear the V tail, so a NaN there would reach O.
+            raise ValueError(f"{name} batch-invariant placement serves uniform lengths only")
+        if params.scale_mode != SCALE_POSITIVE or params.has_bias:
+            raise ValueError(f"{name} batch-invariant class requires a positive scale and no bias")
+        if params.split_kv != 1 and (bi_chunk_tiles(params) == 0 or (params.thd_varlen and not params.page_size)):
+            raise ValueError(f"{name} batch-invariant split needs merged chunks (head tile <= 256) and dense queries or paged K/V")
+    if params.thd_varlen and params.split_kv > 1 and not params.page_size:
+        raise ValueError("SM90 THD split-KV requires paged KV")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         raise ValueError(f"{name} requires uniform FP16 or BF16 Q/K/V/O")
-    from .config_sm100 import pack_gqa_supported
-
-    if params.qh_per_kh < 1 or (params.pack_gqa and not pack_gqa_supported(params.qh_per_kh, 1, tile_m, partial=True)):
+    if params.qh_per_kh < 1 or (params.pack_gqa and pack_group(params.qh_per_kh, params.pack_whole, tile_m) in (0, 1) and params.qh_per_kh != 1):
         raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}")
+    if params.pack_whole and not (params.pack_gqa and tile_m == TILE_M):
+        raise ValueError(f"{name} whole-group PackGQA needs pack_gqa on the 64-row tile")
     if params.sched_policy not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2):
         raise ValueError(f"{name} supports only NATURAL/LPT/LPT_L2 single-tile scheduling")
     if params.thd_varlen and params.sched_policy != SCHED_NATURAL:

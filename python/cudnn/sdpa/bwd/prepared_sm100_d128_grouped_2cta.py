@@ -48,11 +48,12 @@ from .d128_grouped_2cta_contract import (
     validate_thd_bounds,
 )
 from .d128_grouped_contract import dsl_version_decline
-from .d128_thd_contract import KV_PORTS, validate_launch
-from .prepared import ATTRIBUTES, ROLES, BwdLaunchSpec, Operand
+from .d128_thd_contract import KV_PORTS, ORIGIN_PORTS, validate_launch
+from .prepared import ATTRIBUTES, ROLES, BwdLaunchSpec, Operand, guard_bytes, origin_min_span
 from .prepared_sm100_d128_grouped import check_support as _check_support_grouped
 from .prepared_sm100_d128_grouped import dkv_accum
-from .prepared_sm100_d128_thd import THD_ATTRIBUTES, THD_ROLES, _GuardedEntry
+from .prepared_sm100_d128_thd import THD_ATTRIBUTES, THD_ROLES
+from .thd_plan import GuardedFrame
 
 
 def cta_pair(api):
@@ -357,7 +358,7 @@ def check_support(api):
         # the kernel writes every record at exit, so no zeroing; the caller's workspace grows by the region only under the lever; the record's
         # size follows the stats form (96 words under ldg, 88 under tma_ring: the re-based bar block's spare).
         offset = dbg_clk_region_offset(thd_workspace_offsets(b, h, api._thd_t_q, api._thd_t_kv, ring)[-2])
-        n_rec = dbg_clk_records(b, h, sk)
+        n_rec = dbg_clk_records(b, h, api._thd_t_kv)
         api._dbg_clk_region = (offset, n_rec)
         api._grouped_workspace_bytes = max(api._grouped_workspace_bytes, offset + n_rec * debug_clk_record(api).BYTES + WORKSPACE_SLACK)
     api._implementation = IMPLEMENTATIONS[layout_form(api)]
@@ -376,7 +377,7 @@ class _GuardedDenseEntry:
     def __init__(self, entry, prefix, operands, workspace_bytes):
         self.entry = entry
         self.prefix = tuple(prefix)
-        self.spans = tuple(op.span * op.itemsize for op in operands)
+        self.spans = tuple(guard_bytes(op) for op in operands)
         self.workspace_bytes = workspace_bytes
 
     def __call__(self, q, k, v, o, do, lse, dq, dk, dv, workspace, scale, stream):
@@ -397,6 +398,7 @@ def compile_plan(api):
     dense = layout == "dense"
     # the packed Stats field describes a THD declaration only (check_support): the dense form binds head-major Stats whatever the field says
     token_major = bool(api.thd_stats_token_major) and not dense
+    bound = set() if dense else {port for port, spec in zip(ORIGIN_PORTS, api._thd_origins) if spec is not None}
     operands = []
     for role in ROLES[:9]:
         desc = getattr(api, role + "_desc")
@@ -414,7 +416,8 @@ def compile_plan(api):
             span = b * h * api._thd_head_pitch
         if span * desc.dtype.itemsize > 2**63 - 1:
             raise NotImplementedError(f"{api._NAME}: grouped {role} exceeds the signed pointer range")
-        operands.append(Operand(str(desc.dtype).split(".")[-1], shape, strides, span, 4 if role == "stats" else 16, desc.dtype.itemsize))
+        min_span = -1 if dense else origin_min_span(role, span, bound, token_major)
+        operands.append(Operand(str(desc.dtype).split(".")[-1], shape, strides, span, 4 if role == "stats" else 16, desc.dtype.itemsize, min_span=min_span))
     dtype = cutlass.BFloat16 if api.dtype == torch.bfloat16 else cutlass.Float16
     device = resolve_device(api.q_desc.device)
     cc = compute_capability(device)
@@ -449,7 +452,7 @@ def compile_plan(api):
     if fn is None:
         raise NotImplementedError("grouped 2-CTA d128 requires a positional tvm-ffi entry")
     prefix = (api._thd_t_q, api._thd_t_kv, api._thd_t_q_phys, api._thd_t_kv_phys, api.s_q_max, api.s_k_max, api._thd_head_pitch)
-    fn = _GuardedDenseEntry(fn, prefix, operands, required) if dense else _GuardedEntry(partial(fn, *prefix), operands, required)
+    fn = _GuardedDenseEntry(fn, prefix, operands, required) if dense else GuardedFrame(partial(fn, *prefix), operands, required)
     owner = SimpleNamespace(
         entry=entry,
         workspace_bytes=required,

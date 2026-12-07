@@ -185,6 +185,7 @@ def _run(
     capture_first: bool = False,
     negate_q: bool = False,
     poison_sf_padding: bool = False,
+    qkv_float=None,
 ):
     """Quantize, build the sdpa_mxfp8 graph, route to the frost engine, execute.
 
@@ -209,13 +210,16 @@ def _run(
 
     dev = "cuda"
     fp8 = _FP8[in_key]
-    Qf = torch.randn(B, H_q, S, d_qk, device=dev) * 0.5
+    if qkv_float is None:
+        Qf = torch.randn(B, H_q, S, d_qk, device=dev) * 0.5
+        Kf = torch.randn(B, H_kv, S, d_qk, device=dev) * 0.5
+        Vf = torch.randn(B, H_kv, S, d_v, device=dev) * 0.5
+    else:
+        Qf, Kf, Vf = qkv_float
     if negate_q:
         Qf = -Qf
-    Kf = torch.randn(B, H_kv, S, d_qk, device=dev) * 0.5
     if k_tile_growth != 1.0:
         Kf = Kf * (k_tile_growth ** (torch.arange(S, device=dev) // 128).float()).view(1, 1, S, 1)
-    Vf = torch.randn(B, H_kv, S, d_v, device=dev) * 0.5
     Q8, sfq, dqq, (sqp, dsc) = _quantize(Qf, B, H_q, S, d_qk, fp8, columnwise=False)
     K8, sfk, dqk, (skp, _) = _quantize(Kf, B, H_kv, S, d_qk, fp8, columnwise=False)
     V8, sfv, dqv, (ssc, dvp) = _quantize(Vf, B, H_kv, S, d_v, fp8, columnwise=True)
@@ -2345,8 +2349,11 @@ def test_mxfp8_thd_unported_shapes_offer_no_rubin_plan(d_qk, d_v):
     suite's engine pin finds none (its assertion names the plan list) and no unported body is ever launched.  The
     typed text behind it is mismatch()'s, pinned by the rows-iterating host test; the standalone wrapper's twin
     decline is pinned next to it."""
+    from cudnn import cudnnGraphNotSupportedError
+
     assert (d_qk, d_v) not in SM107_MXFP8_THD_SHAPES
-    with pytest.raises(AssertionError, match="no plan for engine"):
+    # With no Rubin plan, the backend decides which error surfaces: the pin finds no plan, or no engine offers any.
+    with pytest.raises((AssertionError, cudnnGraphNotSupportedError), match="no plan for engine|no engine"):
         _run_thd([160, 96], [160, 96], 8, 8, "e4m3", torch.float16, scale=1.0 / math.sqrt(d_qk), causal=True, d_qk=d_qk, d_v=d_v)
 
 

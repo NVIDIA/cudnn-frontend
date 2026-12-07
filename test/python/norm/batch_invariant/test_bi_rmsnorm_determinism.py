@@ -3,7 +3,9 @@
 
 """Bitwise determinism and batch invariance of the RMSNorm forward under the BATCH_INVARIANT note.
 
-Forward only: the note selects a forward engine, and the backward graph does not take it.
+Forward only: the note selects a forward engine, and the backward graph does not take it. Tests parametrized by
+``residual`` also run the residual add + RMSNorm graph, ``h = x + residual`` (an output) then ``rmsnorm(h)``, whose sum
+is ``add.rn`` rounded to the input dtype and whose Y and inverse RMS are those of the class over the written sum.
 """
 
 from pathlib import Path
@@ -11,7 +13,19 @@ from pathlib import Path
 import pytest
 import torch
 
-from bi_rmsnorm_utils import EPS, adversarial, build, exact, weight
+from bi_rmsnorm_utils import (
+    CLUSTER_CLASSES,
+    EPS,
+    add_rounded,
+    adversarial,
+    assert_placements,
+    build,
+    build_add,
+    cluster_placements,
+    exact,
+    row_group_placements,
+    weight,
+)
 from determinism_utils import assert_bitwise, assert_golden, assert_replays
 
 pytestmark = pytest.mark.L0
@@ -28,9 +42,35 @@ CASES = [
     pytest.param(torch.bfloat16, torch.float32, 1002, id="bf16-fp32w-h1002-4byte-granules"),
     pytest.param(torch.float16, torch.float16, 4097, id="fp16-h4097-2byte-granules"),
     pytest.param(torch.float32, torch.float32, 2049, id="fp32-h2049-4byte-granules"),
+    pytest.param(torch.bfloat16, torch.bfloat16, 131072, id="bf16-h131072-cluster"),
 ]
 ROWS = 135
 GOLDENS = Path(__file__).with_name("goldens")
+RESIDUAL = pytest.mark.parametrize("residual", [False, True], ids=["rmsnorm", "add-rmsnorm"])
+
+
+def _residual(x, seed, residual):
+    """With ``residual``, rows of the shape and dtype of ``x`` to add into it; otherwise None."""
+    return adversarial(x.shape[0], x.shape[-1], x.dtype, seed, x.device) if residual else None
+
+
+def _build(x, r, w, **kwargs):
+    """The RMSNorm graph of ``x``, or with a residual ``r`` the graph of ``x + r`` then RMSNorm, which outputs the sum."""
+    return build(x, w, **kwargs) if r is None else build_add(x, r, w, **kwargs)
+
+
+def _expected(x, r, w, training):
+    """The class's exact outputs; with a residual, those over the sum rounded to the input dtype, and the sum."""
+    total = x if r is None else add_rounded(x, r)
+    y, rstd = exact(total, w)
+    out = {"y": y, "rstd": rstd} if training else {"y": y}
+    if r is not None:
+        out["sum"] = total
+    return out
+
+
+def _rows(t, index):
+    return None if t is None else t[index]
 
 
 def _reference_close(x, w, out):
@@ -41,67 +81,120 @@ def _reference_close(x, w, out):
     torch.testing.assert_close(out.double(), ref, atol=tol, rtol=tol)
 
 
+@RESIDUAL
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
 @pytest.mark.parametrize("in_dtype,w_dtype,hidden", CASES)
-def test_replays_and_exact_model(bi_device, in_dtype, w_dtype, hidden, training):
+def test_replays_and_exact_model(bi_device, in_dtype, w_dtype, hidden, training, residual):
     x = adversarial(ROWS, hidden, in_dtype, 11, bi_device)
     w = weight(hidden, w_dtype, 12, bi_device)
-    graph, run = build(x, w, training=training)
+    r = _residual(x, 13, residual)
+    graph, run = _build(x, r, w, training=training)
     assert graph.selected_engine.name == "batch_invariant_rmsnorm"
     got = assert_replays(run)
-    y, rstd = exact(x, w)
-    expected = {"y": y, "rstd": rstd} if training else {"y": y}
-    assert_bitwise(got, expected, "exact model")
-    _reference_close(x, w, got["y"])
+    assert_bitwise(got, _expected(x, r, w, training), "exact model")
+    if r is not None:
+        assert torch.equal(got["sum"], x + r), "the sum differs from torch.add"
+    _reference_close(x if r is None else got["sum"], w, got["y"])
 
 
+@RESIDUAL
 @pytest.mark.parametrize("in_dtype,w_dtype,hidden", CASES)
-def test_rows_are_batch_invariant(bi_device, in_dtype, w_dtype, hidden):
+def test_rows_are_batch_invariant(bi_device, in_dtype, w_dtype, hidden, residual):
     x = adversarial(ROWS, hidden, in_dtype, 21, bi_device)
     w = weight(hidden, w_dtype, 22, bi_device)
-    full = build(x, w, training=True)[1]()
+    r = _residual(x, 24, residual)
+    full = _build(x, r, w, training=True)[1]()
 
     def rows_of(index):
         return {name: value[index] for name, value in full.items()}
 
+    def run(index):
+        return _build(x[index], _rows(r, index), w, training=True)[1]()
+
     rows = [129, 0, 129, 134, 17]
-    assert_bitwise(build(x[rows], w, training=True)[1](), rows_of(rows), "reordered and duplicated rows")
-    assert_bitwise(build(x[129:130], w, training=True)[1](), rows_of(slice(129, 130)), "one row")
-    assert_bitwise(build(x[:64], w, training=True)[1](), rows_of(slice(0, 64)), "leading rows")
+    assert_bitwise(run(rows), rows_of(rows), "reordered and duplicated rows")
+    assert_bitwise(run(slice(129, 130)), rows_of(slice(129, 130)), "one row")
+    assert_bitwise(run(slice(0, 64)), rows_of(slice(0, 64)), "leading rows")
     neighbours = adversarial(ROWS, hidden, in_dtype, 23, bi_device)
     neighbours[129] = x[129]
-    changed = build(neighbours, w, training=True)[1]()
+    r_neighbours = _residual(x, 25, residual)
+    if r is not None:
+        r_neighbours[129] = r[129]
+    changed = _build(neighbours, r_neighbours, w, training=True)[1]()
     assert_bitwise({name: value[129] for name, value in changed.items()}, rows_of(129), "changed neighbours")
 
 
+@RESIDUAL
 @pytest.mark.parametrize("in_dtype,w_dtype,hidden", CASES)
-def test_training_matches_inference(bi_device, in_dtype, w_dtype, hidden):
+def test_training_matches_inference(bi_device, in_dtype, w_dtype, hidden, residual):
     x = adversarial(ROWS, hidden, in_dtype, 31, bi_device)
     w = weight(hidden, w_dtype, 32, bi_device)
-    assert_bitwise({"y": build(x, w, training=True)[1]()["y"]}, build(x, w)[1](), "training y vs inference y")
+    r = _residual(x, 33, residual)
+    inference = _build(x, r, w)[1]()
+    training = _build(x, r, w, training=True)[1]()
+    assert_bitwise({name: training[name] for name in inference}, inference, "training vs inference")
 
 
 @pytest.mark.parametrize("hidden", [128, 4096, 4800, 7168, 100, 1002, 4100, 4097])
 def test_every_placement_computes_the_class(bi_device, hidden):
-    """Every placement, at granules of 16, 8, 4 and 2 bytes (H = 4096, 100, 1002 and 4097)."""
+    """Every placement, clusters included, at granules of 16, 8, 4 and 2 bytes (H = 4096, 100, 1002 and 4097)."""
     from cudnn.norm.batch_invariant._knobs import knob_space
-    from cudnn.norm.batch_invariant.kernel import build as build_kernel
 
-    x = adversarial(ROWS, hidden, torch.bfloat16, 41, bi_device)
-    w = weight(hidden, torch.bfloat16, 42, bi_device)
+    assert_placements(bi_device, ROWS, hidden, torch.bfloat16, knob_space)
+
+
+@pytest.mark.parametrize("hidden, dtype", CLUSTER_CLASSES)
+def test_cluster_placements_compute_the_class(bi_device, hidden, dtype):
+    """Placements of every cluster size the device launches, for classes beyond one CTA and the widest one-CTA class."""
+    assert_placements(bi_device, ROWS, hidden, dtype, cluster_placements)
+
+
+@pytest.mark.parametrize(
+    "hidden, heads, choose_placements",
+    [pytest.param(128, 8, row_group_placements, id="bf16-8x128-row-groups"), pytest.param(65536, 2, cluster_placements, id="bf16-2x65536-clusters")],
+)
+def test_placements_with_token_and_head_strides(bi_device, hidden, heads, choose_placements):
+    """Rows ``heads`` per token of a fused projection, addressed through a token stride and a head stride, under CTAs
+    that hold rows of several tokens and heads, staged and direct loads, and every cluster size."""
+    assert_placements(bi_device, 17 * heads, hidden, torch.bfloat16, choose_placements, heads=heads)
+
+
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_cluster_group_sum_refill(bi_device):
+    """A cluster refills each of its two group-sum buffers every second row group, from its peers' pushes: warm and
+    poisoned launches with two CTAs per SM keep the model's bytes."""
+    from cudnn._device import device_info
+    from cudnn.norm.batch_invariant._knobs import Knobs
+    from cudnn.norm.batch_invariant.kernel import build as build_kernel
+    from warm_stress import StressCase, assert_warm_stress, stress_validation
+
+    hidden, rows, cluster = 16384, 4096, 4
+    knobs = Knobs(128, 1, 0, True, True, cluster)  # 128-thread CTAs, so that several share an SM
+    sm_count = device_info(bi_device.index).sm_count
+    grid = 2 * sm_count // cluster  # two CTAs per SM, each cluster walking many row groups
+    x = adversarial(rows, hidden, torch.bfloat16, 91, bi_device)
+    w = weight(hidden, torch.bfloat16, 92, bi_device)
     y_ref, rstd_ref = exact(x, w)
-    schedule, _ = build_kernel(ROWS, hidden, "bf16", "bf16", "bf16", True, bi_device.index)
-    placements = knob_space(schedule.cls)
-    assert len(placements) > 1
+    _, compiled = build_kernel(rows, hidden, "bf16", "bf16", "bf16", True, bi_device.index, knobs)
+    y = torch.empty_like(x)
+    rstd = torch.empty((rows, 1), dtype=torch.float32, device=bi_device)
     stream = torch.cuda.current_stream()
-    for knobs in placements:
-        sched, compiled = build_kernel(ROWS, hidden, "bf16", "bf16", "bf16", True, bi_device.index, knobs)
-        # The scheduled grid, and small grids that make each CTA walk many row groups (the staged prefetch path).
-        for grid in (sched.grid, 1, 7):
-            y = torch.full_like(x, float("nan"))
-            rstd = torch.full((ROWS, 1), float("nan"), dtype=torch.float32, device=bi_device)
-            compiled.execute(x.data_ptr(), w.data_ptr(), y.data_ptr(), rstd.data_ptr(), ROWS, hidden, hidden, EPS, grid, stream.cuda_stream)
-            assert_bitwise({"y": y, "rstd": rstd}, {"y": y_ref, "rstd": rstd_ref}, f"placement {knobs}, grid {grid}")
+
+    def launch():
+        compiled.execute(x.data_ptr(), w.data_ptr(), y.data_ptr(), rstd.data_ptr(), rows, hidden, hidden, EPS, grid, stream.cuda_stream)
+
+    assert_warm_stress(
+        StressCase(
+            "batch_invariant_rmsnorm_cluster_exchange",
+            launch,
+            {"y": y, "rstd": rstd},
+            thread_blocks=grid * cluster,
+            refills_per_launch=-(-rows // grid) // 2,
+            reference={"y": y_ref, "rstd": rstd_ref},
+        ),
+        validation=stress_validation(bi_device, cluster=cluster),
+    )
 
 
 def test_rows_across_waves(bi_device):
@@ -111,7 +204,7 @@ def test_rows_across_waves(bi_device):
 
     hidden, rows = 4096, 24576
     schedule = select_schedule(rows, hidden, "bf16", bi_device.index)
-    part, sm_count = part_for(bi_device.index)
+    part, sm_count = part_for(bi_device.index, schedule.cls)
     wave = resident_ctas(schedule.knobs, schedule.cls, part) * sm_count * schedule.knobs.rows_per_cta
     assert wave < rows // 2, "the launch must span several waves"
     x = adversarial(rows, hidden, torch.bfloat16, 51, bi_device)
@@ -121,26 +214,29 @@ def test_rows_across_waves(bi_device):
     assert_bitwise(build(x[picks], w)[1](), {"y": full["y"][picks]}, "rows of later waves")
 
 
+@RESIDUAL
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-def test_row_count_overrides(bi_device, training):
-    """One graph runs every row count through shape overrides, with the bytes of a graph built for that count."""
+@pytest.mark.parametrize("hidden, most", [(4096, 24576), (65536, 2048)], ids=["h4096", "h65536-clusters"])
+def test_row_count_overrides(bi_device, hidden, most, training, residual):
+    """One graph runs every row count through shape overrides (of every row operand and the inverse RMS), with the bytes
+    of a graph built for that count."""
     from cudnn.norm.batch_invariant._heuristic import reachable
     from cudnn.norm.batch_invariant._schedule import part_for, select_schedule
 
-    hidden, most = 4096, 24576
     x = adversarial(most, hidden, torch.bfloat16, 71, bi_device)
     w = weight(hidden, torch.bfloat16, 72, bi_device)
-    graph, run = build(x, w, training=training, override=True)
+    r = _residual(x, 73, residual)
+    graph, run = _build(x, r, w, training=training, override=True)
     # One row count per placement the plan may pick, the smallest that picks it, and the declared count.
     first = {}
     for rows in range(1, most + 1):
-        first.setdefault(select_schedule(rows, hidden, "bf16", bi_device.index).knobs, rows)
-    assert set(first) == reachable(select_schedule(most, hidden, "bf16", bi_device.index).cls, *part_for(bi_device.index))
+        first.setdefault(select_schedule(rows, hidden, "bf16", bi_device.index, residual=residual).knobs, rows)
+    cls = select_schedule(most, hidden, "bf16", bi_device.index, residual=residual).cls
+    assert set(first) == reachable(cls, *part_for(bi_device.index, cls))
     for rows in sorted({*first.values(), most}):
-        y_ref, rstd_ref = exact(x[:rows], w)
-        expected = {"y": y_ref, "rstd": rstd_ref} if training else {"y": y_ref}
+        expected = _expected(x[:rows], _rows(r, slice(rows)), w, training)
         assert_bitwise(run(rows), expected, f"{rows} rows through overrides")
-        assert_bitwise(run(rows), build(x[:rows], w, training=training)[1](), f"{rows} rows against a graph built for them")
+        assert_bitwise(run(rows), _build(x[:rows], _rows(r, slice(rows)), w, training=training)[1](), f"{rows} rows against a graph built for them")
 
 
 @pytest.mark.parametrize(
@@ -235,13 +331,15 @@ def test_kernel_row_strides(bi_device):
     assert torch.isnan(y_store[:, hidden:].float()).all(), "the kernel wrote outside its rows"
 
 
+@RESIDUAL
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-def test_known_bytes(bi_device, training):
-    hidden = 4096
+@pytest.mark.parametrize("hidden", [4096, 131072])
+def test_known_bytes(bi_device, hidden, training, residual):
     x = adversarial(37, hidden, torch.bfloat16, 71, bi_device)
     w = weight(hidden, torch.bfloat16, 72, bi_device)
-    out = assert_replays(build(x, w, training=training)[1])
-    y, rstd = exact(x, w)
-    assert_bitwise(out, {"y": y, "rstd": rstd} if training else {"y": y}, "exact model")
-    name = f"batch_invariant_rmsnorm_bf16_h4096_{'training' if training else 'inference'}"
-    assert_golden(name, {"x": x, "w": w}, out, baseline_dir=GOLDENS)
+    r = _residual(x, 73, residual)
+    out = assert_replays(_build(x, r, w, training=training)[1])
+    assert_bitwise(out, _expected(x, r, w, training), "exact model")
+    op = "add_rmsnorm" if residual else "rmsnorm"
+    inputs = {"x": x, "w": w} if r is None else {"x": x, "residual": r, "w": w}
+    assert_golden(f"batch_invariant_{op}_bf16_h{hidden}_{'training' if training else 'inference'}", inputs, out, baseline_dir=GOLDENS)

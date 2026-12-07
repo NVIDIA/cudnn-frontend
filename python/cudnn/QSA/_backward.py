@@ -35,16 +35,20 @@ from .kernels.bprop_sm100 import (
     F32,
     GQ,
     I32,
+    INDEX_TILE_KEYS,
+    KEY_GROUPS,
     PART_W,
     POS,
     PREP_ROWS,
     QB,
     QR,
     RANGE_PAIRS,
+    SCAN_TILE_W,
     SPARSE_FOLD,
     SPARSE_WINDOW_QUERIES,
     _bitmap_host,
     _dpair_host,
+    _dq_pad,
     _fill_host,
     _fin_host,
     _pad,
@@ -94,7 +98,8 @@ class LaunchPlan:
     ``seq_mode`` SEQ_SINGLE treats the T rows as one sequence, SEQ_CU takes the caller's ``cu_seqlens`` of ``num_seqs``
     sequences, SEQ_ORIGIN derives the sequences on the device from the per-token origins (at most ``num_seqs`` of
     them). The per-sequence dense / sparse split is decided on the device. ``rubin`` runs the key-major and dense pair
-    kernels of ``bprop_sm107`` (SM107 only).
+    kernels of ``bprop_sm107`` (SM107 only). ``query_len`` queries are the last rows of the ``seq_len`` K/V rows, all
+    of them when unset; the sequences and every position are those of the K/V rows.
     """
 
     def __init__(
@@ -109,8 +114,13 @@ class LaunchPlan:
         gq: int = GQ,
         rubin: bool = False,
         deterministic: bool = False,
+        query_len: Optional[int] = None,
     ):
         T = int(seq_len)
+        TQ = T if query_len is None else int(query_len)
+        assert 1 <= TQ <= T, f"{TQ} queries for {T} K/V rows"
+        assert TQ == T or (seq_mode != SEQ_ORIGIN and not rubin), "queries behind other K/V rows need the SM100 kernels and SEQ_SINGLE or SEQ_CU"
+        Q0 = T - TQ
         assert hkv in (1, 2), f"{hkv} KV heads"
         assert gq == GQ or (gq == 6 and hkv == 1), f"{gq} query heads per KV head with {hkv} KV heads"
         assert 1 <= T <= max_packed_len(hkv, gq), f"sequence length {T} outside [1, {max_packed_len(hkv, gq)}]"
@@ -125,15 +135,20 @@ class LaunchPlan:
         self.gq = gq
         self.arch = int(arch)
         self.seq_len = T
+        self.query_len = TQ
+        self.query_offset = Q0
+        # rows ahead of the first query in the dQ accumulator, where the dense kernel reduces the zero rows of the group
+        # that holds Q0
+        self.dq_pad = _dq_pad(Q0)
         self.seq_mode = seq_mode
         self.seq_count = max(int(num_seqs), 1)
         max_len = T if max_seq_len is None else min(int(max_seq_len), T)
         dense_cap = _dense_cap(max_len, seq_mode == SEQ_SINGLE)
         self.has_sparse = dense_cap < max_len
-        # one selection bit per key token of the dense prefix, a row per dense query: the first dense_cap rows of one
-        # sequence, any row of packed ones
+        # one selection bit per key token of the dense prefix, a row per dense query: the queries among the first
+        # dense_cap rows of one sequence, any query of packed ones
         self.nw = (dense_cap + 31) // 32
-        bitmap_rows = min(T, dense_cap) if seq_mode == SEQ_SINGLE else T
+        bitmap_rows = max(0, min(TQ, dense_cap - Q0)) if seq_mode == SEQ_SINGLE else TQ
         self.nsel = (bitmap_rows * self.nw + 64 + 3) // 4 * 4
         # Key tiles of the dense pair kernel cover the buffer, or only its dense prefix when the rows are one sequence.
         dense_tokens = T if seq_mode != SEQ_SINGLE else min(T, dense_cap)
@@ -157,8 +172,10 @@ class LaunchPlan:
         self.pass_tokens = KV_PASS
         self.num_passes = (T + self.pass_tokens - 1) // self.pass_tokens
         assert self.num_passes < POS, f"sequence length {T} needs {self.num_passes} KV passes, the offset rows hold {POS - 1}"
-        # Sparse queries: exactly T - dense_cap of a single sequence, up to T of packed ones (counted on the device).
-        nsq = 0 if not self.has_sparse else (T - dense_cap if seq_mode == SEQ_SINGLE else T)
+        # Sparse queries: exactly the queries past dense_cap of a single sequence. Packed ones (counted on the device)
+        # keep at least their first DENSE_QUERIES_MAX queries dense, so they hold at most T - DENSE_QUERIES_MAX, and
+        # none before the first query.
+        nsq = 0 if not self.has_sparse else T - max(dense_cap if seq_mode == SEQ_SINGLE else DENSE_QUERIES_MAX, Q0)
         self.window_capacity = min(nsq, SPARSE_WINDOW_QUERIES)
         self.query_windows = tuple((lo, min(lo + SPARSE_WINDOW_QUERIES, nsq)) for lo in range(0, nsq, SPARSE_WINDOW_QUERIES))
         # the query-major kernel's item is a query, or a pair of queries with one KV head
@@ -178,7 +195,7 @@ class LaunchPlan:
         nz = T * HKV * D if self.sum_sparse else 0
         dense_dkv_size = T * HKV * D + 64
         keys = (self.num_keys + 31) // 16 * 16
-        prep_vecs = max(T * HQ // PREP_ROWS, nz // 8, (self.nsel + 4) // 4, keys // 4, T * HQ * D // 8, dense_dkv_size // 8, dense_sync_size // 4)
+        prep_vecs = max(TQ * HQ // PREP_ROWS, nz // 8, (self.nsel + 4) // 4, keys // 4, TQ * HQ * D // 8, dense_dkv_size // 8, dense_sync_size // 4)
         self.prep_blocks = min(num_sms * 8, (prep_vecs + 255) // 256)
         self.fin_blocks = min(num_sms * 8, (T * HKV * D // 8 + 255) // 256)
         sp = self.has_sparse
@@ -187,11 +204,11 @@ class LaunchPlan:
         # Without the sparse path its buffers shrink to nothing, except the dK/dV accumulators, which keep one
         # never-read PAD chunk that both kernels alias unless the dense bands write them.
         self.chunks = [
-            ("delta", (T, HQ), torch.float32),
+            ("delta", (TQ, HQ), torch.float32),
             ("sparse_dk_acc", (nz + PAD,), torch.float32),
             ("sparse_dv_acc", (nz + PAD if self.sum_sparse else 0,), torch.float32),
             ("dense_block_bitmap", (self.nsel + 4,), torch.int32),
-            ("dq_acc", (T * HQ * D,), torch.float32),
+            ("dq_acc", ((self.dq_pad + TQ) * HQ * D,), torch.float32),
             ("dense_dk_acc", (dense_dkv_size,), torch.float32),
             ("dense_dv_acc", (dense_dkv_size,), torch.float32),
             ("dense_sync", (dense_sync_size,), torch.int32),
@@ -212,6 +229,9 @@ class LaunchPlan:
             ("key_pair_counts", (keys if sp else 0,), torch.int32),
             ("key_slot_offsets", (keys if sp else 0,), torch.int32),
             ("key_query_bits", (keys * QB if sp else 0,), torch.int32),
+            ("key_group_base", (keys * KEY_GROUPS if sp else 0,), torch.int32),
+            # the index scan's ticket, then one look-back state per tile
+            ("scan_state", ((1 + (self.keys_per_range + INDEX_TILE_KEYS - 1) // INDEX_TILE_KEYS) * SCAN_TILE_W if sp else 0,), torch.int32),
             # the tokens of one range, padded to a multiple of the key-major grid
             ("active_keys", ((self.keys_per_range + self.key_ctas + 3) // 4 * 4 if sp else 0,), torch.int32),
             ("slot_queries", ((self.num_pairs + 31) // 16 * 16 if sp else 0,), torch.int32),
@@ -246,10 +266,12 @@ def plan_for(
     gq: int = GQ,
     max_seq_len: Optional[int] = None,
     deterministic: bool = False,
+    query_len: Optional[int] = None,
 ) -> LaunchPlan:
     """The plan of a geometry, kept for the most recent geometries of the process."""
     key = (
         int(seq_len),
+        int(seq_len) if query_len is None else int(query_len),
         hkv,
         seq_mode,
         int(num_seqs),
@@ -280,6 +302,7 @@ def plan_for(
                 gq=gq,
                 rubin=rubin,
                 deterministic=deterministic,
+                query_len=query_len,
             )
             if len(_PLANS) >= _PLANS_MAX:
                 _PLANS.pop(next(iter(_PLANS)))
@@ -302,9 +325,10 @@ def _compile_args(dtype, hkv: int, gq: int, rubin: bool, det: int) -> dict:
         from .kernels import bprop_sm107
 
         key_host, dense_host = bprop_sm107._sparse_key_host, bprop_sm107._dpair_host
-    sym_t = cute.sym_int64()
+    # the queries (sym_t) may be the last rows of more K/V rows (sym_k)
+    sym_t, sym_k = cute.sym_int64(), cute.sym_int64()
     f_q = _fake(dtype, (None, HQ, D), sym_t)
-    f_kv = _fake(dtype, (None, hkv, D), sym_t)
+    f_kv = _fake(dtype, (None, hkv, D), sym_k)
     f_out = _fake(F32, (None, HQ, D), sym_t)
     f_lse = _fake(F32, (HQ, None), sym_t, align=4)
     f_delta = _fake(F32, (None, HQ), sym_t)
@@ -349,12 +373,13 @@ def _compile_args(dtype, hkv: int, gq: int, rubin: bool, det: int) -> dict:
         I32(1),
         I32(1),
         I32(0),
+        *(() if rubin else (I32(0),)),
         F32(1),
     )
     fin_fakes = (f_h, f_h, f_dense_dkv, f_dense_dkv, f_dq_acc, f_kv, f_kv, f_q, I32(1))
     builders = {
-        "seq_scan": lambda: (_seq_scan_host, f_c(), f_c(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(0), I32(0), I32(1), I32(1), I32(1), stream),
-        "seq_fill": lambda: (_seq_fill_host, f_c(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), stream),
+        "seq_scan": lambda: (_seq_scan_host, f_c(), f_c(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(0), I32(1), I32(0), I32(0), I32(1), I32(1), I32(1), stream),
+        "seq_fill": lambda: (_seq_fill_host, f_c(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(0), stream),
         "prep": lambda: (
             _prep_host,
             f_out,
@@ -370,12 +395,13 @@ def _compile_args(dtype, hkv: int, gq: int, rubin: bool, det: int) -> dict:
             f_i(),
             f_i(),
             I32(1),
+            I32(0),
             hkv,
             gq,
             stream,
         ),
-        "bitmap": lambda: (_bitmap_host, f_ids(), f_c(), f_c(), f_c(), f_c(), f_i(), f_i(), f_i(), f_i(), f_dq_acc, I32(1), I32(8), stream),
-        "window": lambda: (_window_host, f_i(), f_i(), f_i(), f_i(), I32(0), I32(1), stream),
+        "bitmap": lambda: (_bitmap_host, f_ids(), f_c(), f_c(), f_c(), f_c(), f_i(), f_i(), f_i(), f_i(), f_dq_acc, I32(1), I32(8), I32(0), stream),
+        "window": lambda: (_window_host, f_i(), f_i(), f_i(), f_i(), f_i(), I32(0), I32(1), stream),
         "part": lambda: (
             _part_host,
             f_ids(),
@@ -396,7 +422,7 @@ def _compile_args(dtype, hkv: int, gq: int, rubin: bool, det: int) -> dict:
             gq,
             stream,
         ),
-        "scan": lambda: (_scan_host, f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
+        "scan": lambda: (_scan_host, f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
         "fill": lambda: (_fill_host, f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
         "query": lambda: (
             _sparse_query_host,
@@ -484,11 +510,14 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
 
     ``ids`` [T, capacity] holds every query's block keys, ``counts`` [T] their number, ``first`` [NB] the first token
     of a block key, ``lo`` / ``hi`` [T] the inclusive key bounds. ``cu_seqlens`` (SEQ_CU) or ``tok_base`` (SEQ_ORIGIN)
-    describe the packed sequences.
+    describe the packed sequences. With the plan's ``query_offset``, the T queries are the last rows of the K/V.
     """
-    s = scratch
     T = plan.seq_len
+    Q0 = plan.query_offset
     HKV = plan.hkv
+    # the dense kernel reduces into the whole accumulator, every other kernel reads and writes the query rows
+    padded_dq_acc = scratch["dq_acc"]
+    s = {**scratch, "dq_acc": padded_dq_acc[plan.dq_pad * plan.gq * HKV * D :]}
     scale = F32(scale)
     dense_done_count = s["dense_block_bitmap"][plan.nsel :]
     cu = cu_seqlens if plan.seq_mode == SEQ_CU else s["seq_lens"]
@@ -502,6 +531,7 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
         s["seq_sparse_base"],
         s["sparse_count"],
         T,
+        Q0,
         num_seqs,
         plan.seq_mode,
         plan.dense_unit if plan.has_sparse else 0,
@@ -510,7 +540,7 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
         plan.dense_parts if plan.deterministic else 0,
         stream,
     )
-    fns["seq_fill"](cu, s["nseq"], s["seq_sparse_base"], s["seq_start"], s["dense_hi"], s["sparse_queries"], s["first_group"], T, stream)
+    fns["seq_fill"](cu, s["nseq"], s["seq_sparse_base"], s["seq_start"], s["dense_hi"], s["sparse_queries"], s["first_group"], T, Q0, stream)
     fns["prep"](
         out,
         dout,
@@ -525,10 +555,24 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
         s["dense_hi"],
         s["dense_sync"],
         plan.prep_blocks,
+        Q0,
         stream,
     )
     fns["bitmap"](
-        ids, counts, first, lo, hi, s["seq_start"], s["dense_hi"], s["dense_block_bitmap"], s["first_group"], s["dq_acc"], plan.nw, plan.gq * HKV * D, stream
+        ids,
+        counts,
+        first,
+        lo,
+        hi,
+        s["seq_start"],
+        s["dense_hi"],
+        s["dense_block_bitmap"],
+        s["first_group"],
+        s["dq_acc"],
+        plan.nw,
+        plan.gq * HKV * D,
+        Q0,
+        stream,
     )
     dense_args = (
         k,
@@ -538,7 +582,7 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
         lse,
         s["delta"],
         s["dense_block_bitmap"],
-        s["dq_acc"],
+        padded_dq_acc,
         s["dense_dk_acc"],
         s["dense_dv_acc"],
         dense_done_count,
@@ -554,6 +598,7 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
         plan.dense_unit,
         plan.dense_parts,
         0 if plan.has_sparse else 1,
+        *(() if plan.rubin else (Q0,)),
         scale,
     )
     fin_args = (
@@ -573,7 +618,7 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
         KR = plan.keys_per_range
         for qlo, qhi in plan.query_windows:
             queries = s["sparse_queries"][qlo : (qhi + 3) // 4 * 4]
-            fns["window"](s["sparse_count"], window_count, s["key_pair_counts"], s["key_query_bits"], qlo, qhi - qlo, stream)
+            fns["window"](s["sparse_count"], window_count, s["key_pair_counts"], s["key_query_bits"], s["scan_state"], qlo, qhi - qlo, stream)
             fns["part"](
                 ids,
                 counts,
@@ -594,7 +639,10 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
             fns["scan"](
                 window_count,
                 s["key_pair_counts"],
+                s["scan_state"],
                 s["key_slot_offsets"],
+                s["key_group_base"],
+                s["key_query_bits"],
                 s["active_keys"],
                 s["active_count"],
                 KR,
@@ -607,7 +655,7 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
                 window_count,
                 s["sparse_blocks"],
                 s["sparse_pass_offsets"],
-                s["key_slot_offsets"],
+                s["key_group_base"],
                 s["key_query_bits"],
                 s["sparse_block_slots"],
                 s["slot_queries"],

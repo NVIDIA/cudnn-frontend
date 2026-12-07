@@ -167,7 +167,7 @@ cudnn_frontend::graph::Graph& cudnn_frontend::graph::Plans::deselect_behavior_no
 cudnn_frontend::graph::Graph& cudnn_frontend::graph::Plans::deselect_workspace_greater_than(int64_t const workspace);
 ```
 
-A Python graph with no `deselect_workspace_greater_than` limit skips any plan that needs more workspace than the GPU's memory, since that workspace can never be allocated. Set a limit to replace this default.
+A Python graph with no `deselect_workspace_greater_than` limit skips any plan that needs more workspace than the GPU's memory, since that workspace can never be allocated. Set a limit to replace this default. Without a limit, the default plan walk of an SDPA graph (forward or backward, any precision) also passes over a plan that needs more than half of the GPU's memory when a later plan in the ranked list builds within it, and comes back to the first such plan when none does: a workspace that size leaves too little memory for the graph's operands and the rest of the model. Other graphs keep the first plan that builds. An explicit plan choice is never overridden: `select_plan()` (including an engine pinned through it), `build_plan_at_index()` and `build_plan_policy.ALL` build exactly what the caller asked for.
 
 ### Autotuning
 
@@ -238,9 +238,11 @@ The frontend API provides two flavors of serialization. One is to checkpoint aft
 The above two APIs are meant to capture the user-specified input tensors and nodes into the graph. This can be used to generate the log (for debugging) or to visualize the graph being created.
 
 - `error_t serialize(std::vector<uint8_t> &data) const`
-- `error_t deserialize(cudnnHandle_t handle, std::vector<uint8_t> const &data)`
+- `error_t deserialize(cudnnHandle_t handle, std::vector<uint8_t> const &data, bool enforce_precompiled = false, bool run_warmup = true)`
 
 A fully built graph can be serialized into a binary blob of data with the above two APIs.
+`deserialize` ends with a warmup: it records one execution in a throwaway CUDA graph capture, so the plan's kernels are loaded before the first real execution.
+`run_warmup = false` (Python: `deserialize(handle, data, run_warmup=False)`) skips it, and the kernels load on the first execution instead.
 
 <Note>
 - Not all engine configs support serialization.
