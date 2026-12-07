@@ -567,9 +567,15 @@ def _device_sm_count(device) -> int:
     return n
 
 
-def _causal_sched_policy(s_kv: int, d_qk: int, d_v: int, elem_bytes: int) -> int:
-    """SCHED_LPT_L2 vs SCHED_LPT for a causal graph (see _SCHED_L2_BUDGET_BYTES)."""
+def _causal_sched_policy(s_kv: int, d_qk: int, d_v: int, elem_bytes: int, kv_heads: Optional[int] = None, l2_bytes: Optional[int] = None) -> int:
+    """SCHED_LPT_L2 vs SCHED_LPT for a causal graph (see _SCHED_L2_BUDGET_BYTES).
+
+    Given ``kv_heads`` (batch x KV heads) and the device's ``l2_bytes``, a graph whose whole K/V fits L2 takes plain LPT:
+    the L2-grouped walk only pays once K/V spills. Callers that pass neither keep the per-head rule alone.
+    """
     one_head_bytes = int(s_kv) * (int(d_qk) + int(d_v)) * int(elem_bytes)
+    if kv_heads and l2_bytes and int(kv_heads) * one_head_bytes <= int(l2_bytes):
+        return SCHED_LPT
     return SCHED_LPT_L2 if _SCHED_L2_BUDGET_BYTES >= one_head_bytes else SCHED_LPT
 
 
