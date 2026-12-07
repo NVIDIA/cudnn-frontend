@@ -1790,6 +1790,8 @@ def test_d128_swap_ab_decode_splits_at_least_as_deep_as_its_d256_twin(device_cc)
     """A packed D128 paged decode runs on the swap-AB decode tile, the D256 tile's machine at half the bytes per KV tile:
     twice as many of its streams fit under HBM saturation, so on the same grid it never splits less than the D256 graph,
     and a longer cache never splits it less."""
+    from dataclasses import replace
+
     from cudnn.engines.manifest import MANIFEST
 
     names = {i: n for n, i in next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids().items()}
@@ -1802,3 +1804,6 @@ def test_d128_swap_ab_decode_splits_at_least_as_deep_as_its_d256_twin(device_cc)
             assert d128[2].split_kv >= d256[2].split_kv, f"{cell}: D128 split {d128[2].split_kv} < D256 split {d256[2].split_kv}"
             assert d128[2].split_kv >= prev, f"{cell}: split {d128[2].split_kv} below the shorter cache's {prev}"
             prev = d128[2].split_kv
+            # a top-left causal single query sees only the first key: it never splits deeper than the full cache
+            top_left = _first_plan(replace(d128[0], causal=True, bottom_right=False))
+            assert top_left[2].split_kv <= d128[2].split_kv, f"{cell}: top-left causal split {top_left[2].split_kv} past the full cache's"

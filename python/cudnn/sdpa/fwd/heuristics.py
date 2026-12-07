@@ -3359,9 +3359,12 @@ def _split_points(
         _sm100_f16(caps, facts)
         and _selected_d_shape(caps, facts) == (128, 128)
         and sm100_d128_paged_swap_ab(facts, facts.s_q * swap_pack_g, cga)
-        # the measured domain: single-token decode, no window or sink, every unit owning its KV head's stream (packed, or
-        # MHA); an unpacked GQA unit shares the stream with its group's other heads, and that sharing is not modeled
+        # the measured domain: single-token D128 / D128 decode over the whole cache (no top-left causal diagonal, which
+        # leaves only the first key visible), no window or sink, every unit owning its KV head's stream (packed, or MHA);
+        # an unpacked GQA unit shares the stream with its group's other heads, and that sharing is not modeled
         and facts.s_q == 1
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and (not facts.causal or facts.bottom_right)
         and swap_pack_g * facts.h_kv == facts.h_q
         and facts.window_left is None
         and not facts.has_sink
