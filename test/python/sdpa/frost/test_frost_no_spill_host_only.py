@@ -138,7 +138,7 @@ _ALLOWED = {
     ("sm_103a", "sm100_fwd", 128, 128): (112, "pre-existing: 64-bit values of one role's item loop go to the stack on every supported DSL"),
     ("sm_100a", "sm100_fwd", 256, 256): (24, "pre-existing frame on every supported DSL"),
     ("sm_100a", "sm100_fwd_decode", 128, 128): (8, "pre-existing frame on every supported DSL"),
-    ("sm_120a", "sm120_bwd", 256, 256): (160, "pre-existing frame on every supported DSL"),
+    ("sm_120a", "sm120_bwd", 256, 256): (160, "pre-existing register pressure in the d256 KV loop on every supported DSL; it costs time"),
 }
 
 # The DSL's IEEE-division slow path is a called subroutine with a frame of its own; it runs only for operands the fast
