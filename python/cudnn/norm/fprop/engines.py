@@ -61,6 +61,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.NormGraphFacts", requested: 
     """First reason this engine cannot serve these facts, or None if it can."""
     if facts.invalid:
         return facts.invalid
+    if facts.x_addends:
+        return "engine does not fuse an add into X"
     reason = ga.rowwise_axes_mismatch(facts)
     if reason is not None:
         return reason

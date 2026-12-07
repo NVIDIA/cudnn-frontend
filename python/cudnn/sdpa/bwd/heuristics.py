@@ -270,8 +270,12 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
 
 def _lists_last(spec: EngineSpec, facts) -> bool:
     """Rows listed after the other eligible rows: the d192 half row on a dense graph, where the d256 row's native
-    192/128 geometry serves the same declaration."""
-    return policy_name(spec) == "sdpa_bwd_sm100_d192" and not facts.thd
+    192/128 geometry serves the same declaration, and the d256 row on a head pair below its native geometries, which
+    the rows native to that pair serve first."""
+    name = policy_name(spec)
+    if name == "sdpa_bwd_sm100_d256":
+        return (facts.d_qk, facts.d_v) not in ((256, 256), (192, 128))
+    return name == "sdpa_bwd_sm100_d192" and not facts.thd
 
 
 def _default_rank(spec: EngineSpec, facts) -> int:

@@ -8,8 +8,7 @@ its own Q, K, V, position, the head dims, the mask and the dtype: never on the b
 paged or dense layout, the SM count or the plan's placement knobs. Per row, with ``c = scale * log2(e)`` and the state in
 scaled units:
 
-- absolute 128-key tiles, folded in ascending order inside absolute 512-key chunks (``CHUNK_TILES`` tiles) from
-  ``(-inf, 0, +0)``; the chunks are merged in ascending order (``kernel._bi_merge``, ``bi_fixup``);
+- absolute 128-key tiles, folded in ascending order inside absolute 512-key chunks from ``(-inf, 0, +0)``; the chunks are merged in ascending order (``kernel._bi_merge``, ``bi_fixup``);
 - the tile step: ``m := mul(rowmax, c)`` when it exceeds the running max by more than the rescale threshold (8), else
   the running max stays; ``alpha = ex2(min(m_safe_old - m_safe, 0))``; ``p = ex2(fma(s, c, -m_safe))``;
   ``l = fma(l, alpha, row_sum_sigma(p))``;
@@ -29,6 +28,14 @@ NAME = "sdpa_fwd_sm100_bi"
 TILE_KEYS = 128
 CHUNK_TILES = 4
 CHUNK_KEYS = CHUNK_TILES * TILE_KEYS
+
+
+def chunk_tiles(d: int) -> int:
+    """The class's absolute chunk length in 128-key tiles at head dim ``d``: the same at every head dim. A longer D256
+    chunk would save its prefill a merged-O round trip per chunk, but caps a short cache's decode split count."""
+    return CHUNK_TILES
+
+
 # The FMA-pipe exp2 on a quarter of each row's columns at D64 (pointwise.exp2_mixed). Off: it speeds the B200 up but
 # slows the B300 down, and the class must compute the same bits on both.
 E2E_D64 = False
@@ -49,7 +56,7 @@ def chunk_count(facts) -> int:
     s_kv = facts.s_kv
     if facts.has_paged_kv and facts.page_size:
         s_kv = -(-s_kv // facts.page_size) * facts.page_size
-    return max(1, -(-s_kv // CHUNK_KEYS))
+    return max(1, -(-s_kv // (chunk_tiles(facts.d_qk) * TILE_KEYS)))
 
 
 def _thd_pack_builds(facts) -> bool:
@@ -76,6 +83,11 @@ def mismatch(facts, knobs):
         return "serves only graphs that request the BATCH_INVARIANT numerical note"
     if not in_domain(facts):
         return "requires an SM100 / SM103 FP16/BF16 forward graph"
+    return class_mismatch(facts, knobs)
+
+
+def class_mismatch(facts, knobs):
+    """The class's rules on a graph its architecture serves; shared with the Rubin row, which runs this body too."""
     if max(facts.d_qk, facts.d_v) > 128:
         return "the SM100 batch-invariant class serves head dims up to 128"
     if facts.softmax_precision is not None and facts.softmax_precision != data_type.FLOAT:

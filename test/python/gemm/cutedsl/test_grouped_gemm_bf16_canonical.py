@@ -438,10 +438,6 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path)
     import subprocess
     import sys
 
-    if operation == "dglu_signal":
-        from gemm.cutedsl._streaming_signal_blockscaled import require_kind
-
-        require_kind("dglu_bf16")
     sm90 = {"CUTE_DSL_ARCH": "sm_90a"} if operation.startswith("wgrad_sm90") else {}
     env = dict(
         os.environ,
