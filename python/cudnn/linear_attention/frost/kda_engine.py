@@ -21,6 +21,8 @@ from ..graph_analyzer import analyze
 from .common.context import backward_context, forward_apply_context
 from .engine import FrostLaPlan, context_gate, frost_la_gate, summary_support_gates
 
+TMA_PORTS = frozenset({"q", "k", "v", "O", "dO", "dQ", "dK", "dV", "g", "dG", "state_checkpoints"})
+
 # the d_v split takes the prep path up to this fraction of the SM count in (sequence, head) tiles
 PREP_TILE_FRACTION = 0.475
 _KDA_STATE_WAVE_BYTES = 1024**3
@@ -174,6 +176,8 @@ class CompiledKda:
     summary, an fp32 state chain seeding every piece, the prefill over the pieces storing every piece's final state, the
     last filled piece gathered into ``final_state``).  A rectangular state chains like a square one: the transition
     summary runs k in place of v, so M is (DK, DK) while H and X are (DV, DK)."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, kernel_module):
         """Resolve graph attributes and select the forward scheduling family."""
@@ -802,6 +806,8 @@ class CompiledKdaBwd:
     the pieces as independent sequences: H, M, X from the fused summary and the forward chain (M alone when the series
     is passed back), G from the bprop summary, a reverse fp32 chain seeding every piece's outgoing gradient, piece 0 of
     every sequence gathered into ``d_initial_state``."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, bwd_module, recompute_module):
         """Resolve graph attributes and select the backward scheduling family."""
@@ -1659,6 +1665,8 @@ class CompiledKdaSummary:
     ``final_state`` and whose running product is ``transition``.  Without ``transition`` the state-only recompute kernel
     writes ``final_state`` alone."""
 
+    tma_ports = TMA_PORTS
+
     def __init__(self, node, recompute_module):
         """Resolve graph attributes and select the forward-summary schedule."""
         from .common.host import tensormap_workspace_bytes
@@ -1996,6 +2004,8 @@ class CompiledKdaSummaryBwd:
     ``d_final_state`` (zero when unbound) writes ``d_initial_state``; a bound ``transition`` receives ``M^T`` from the
     recompute's transition arm.  ``chain`` summarizes every filled piece (G, M) and composes them with one reverse fp32
     state chain whose tail is ``d_initial_state`` and whose running product is ``transition``."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, summary_module):
         """Resolve graph attributes and select the backward-summary schedule."""
