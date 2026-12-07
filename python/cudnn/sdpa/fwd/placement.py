@@ -755,7 +755,7 @@ SM90_D128_MHA_TRAIL_MAX_L = 3.5  # exact dense d128, causal MHA with at most 3.5
 # 9.24 leads eng8, about 4x slower there).
 SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES = frozenset({9})
 # ... and the share of that engine's launched tile capacity doing useful work (_sm90_backend_tile_use) from which it leads them.
-SM90_PAGED_THD_D256_MAX_BACKEND_TILE_USE = 2 / 3
+SM90_PAGED_THD_D256_MAX_BACKEND_TILE_USE = 0.9
 SM90_BIAS_MIN_S_Q = 32  # biased dense d128 / d256: the smallest query length study sm90_bias_fwd_20261123 timed
 D512_SWA_MIN_S_Q = 128  # d512 sliding-window prefill: measured from this query length ...
 D512_SWA_MIN_KV = 1024  # ... and this cache length (B200 / H100 / Rubin 0.18-0.97, module docstring)
