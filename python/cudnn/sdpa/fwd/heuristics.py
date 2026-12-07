@@ -4522,6 +4522,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     from .kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_bi_quad
     from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap
     from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead
+    from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi
 
     # Per class owner: (tile rows, tile keys, the split placement's domain).
     owners = {
@@ -4530,6 +4531,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         _sm100_bi_quad.NAME: (_sm100_bi_quad, 128, 128, _sm100_bi_quad.split_domain),
         _sm100_bi_swap.NAME: (_sm100_bi_swap, _sm100_bi_swap.QUERY_TILE, 128, _sm100_bi_swap.split_domain),
         _sm100_bi_lookahead.NAME: (_sm100_bi_lookahead, _sm100_bi_lookahead.QUERY_TILE, 128, _sm100_bi_lookahead.split_domain),
+        _sm107_bi.NAME: (_sm107_bi, 128, 128, _sm107_bi.split_domain),
     }
     out = []
     for spec in ENGINE_SPECS:
@@ -4553,7 +4555,9 @@ def _recommend_batch_invariant(kind, facts, offered):
         if chunks > 1:
             g = facts.h_q // facts.h_kv
             pack_g = 1
-            if packs[0]:
+            # Units count packed only when the engine serves the packed plan (the swap-AB body declines more live rows than
+            # it holds, e.g. a multi-token step at a wide group); otherwise the plans run the unpacked grid.
+            if packs[0] and mismatch(spec.capabilities, facts, SdpaFwdKnobs(pack_gqa=True)) is None:
                 # The launched group: the swap-AB placement packs a KV head's whole group into one unit, the SM90 body its
                 # launched group (whole on its MTP band), the 128-row bodies a divisor of the tile.
                 if spec.name == _sm100_bi_swap.NAME:

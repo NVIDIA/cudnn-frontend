@@ -1419,6 +1419,7 @@ def test_fp8_thd_scratch_plan_is_the_packed_carve(knob, monkeypatch):
     extra buffers, and the amax scratch.  ``regions[seq_kv].numel`` is pinned to the family's map-slot count."""
     from cudnn.frost.tile_dsl.thd import THD_BWD_MAPS_META_WORDS
     from cudnn.sdpa.bwd import api_dsl_sm107 as sm107
+    from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
     from cudnn.sdpa.fwd.api_dsl import ws_align
 
     monkeypatch.setattr(sm107, "FP8_DS_DTYPE", knob)
@@ -1448,7 +1449,7 @@ def test_fp8_thd_scratch_plan_is_the_packed_carve(knob, monkeypatch):
     assert all(
         name not in plan for name in ("q_pad", "do_pad", "lse_pad", "k_pad", "v_pad")
     ), "no staging under THD: the packed path reads the caller's buffers"
-    assert api.scratch_workspace_bytes() == sum(ws_align(math.prod(s) * dt.itemsize) for s, dt in plan.values())
+    assert api.scratch_workspace_bytes() == sum(ws_align(math.prod(s) * dt.itemsize) for s, dt in plan.values()) + WORKSPACE_SLACK
     # the external-delta plan: the SAME carve minus its first region, exactly
     ext = _thd_adapter(b=b, h=h, hkv=hkv, external_delta=True, **_TOTALS)
     assert ext.check_support() and [n for n, _s, _d in ext._scratch_shapes()] == names[1:]
