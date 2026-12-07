@@ -437,6 +437,10 @@ max, `ex2` on every column (the FMA-pipe columns, `e2e`, are off on SM100 / SM10
 def sm100Class (win : Int) (causal : Bool) : Class :=
   ⟨7, 4, sm100SumOrder, win, causal, true, true, false⟩
 
+/-- The SM100 class at D256: the D64 / D128 class, 4-tile (512-key) chunks included. -/
+def sm100D256Class (win : Int) (causal : Bool) : Class :=
+  sm100Class win causal
+
 theorem sm100SumOrder_perm : sm100SumOrder.length = 128 ∧ sm100SumOrder.Nodup ∧ ∀ k ∈ sm100SumOrder, k < 128 := by
   native_decide
 

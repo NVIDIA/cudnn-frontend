@@ -316,6 +316,7 @@ def _thd_case(
     window_left=None,
     window_right=None,
     hkv=None,
+    tail_underflow=False,
 ):
     """Packed Q/K/V/dO plus the forward's O and packed LSE, per sequence in fp64.
 
@@ -350,6 +351,15 @@ def _thd_case(
     o_p = torch.full_like(q_p, float("nan") if poison else 0.0)
     lse_p = torch.full((1, h, cap_q), float("nan") if poison else 0.0, device=dev, dtype=torch.float32)
     scale = 1.0 / math.sqrt(d)
+    if tail_underflow:
+        # The last q row of every sequence has all scores far below the fp32 exp2 range (LSE about -350): a padded lane of
+        # the same tile reuses that LSE, so its exp2(score - LSE) overflows.
+        k_p[..., 0] = 1.0
+        for i in range(b):
+            if lens_q[i]:
+                row = cu_q[i] + lens_q[i] - 1
+                q_p[0, row] = 0.0
+                q_p[0, row, :, 0] = -8000.0
     for i in range(b):
         if lens_q[i] == 0 or lens_kv[i] == 0:
             continue
@@ -421,7 +431,7 @@ def _check(case, dq, dk, dv, hkv=None):
     assert not failures, "\n".join(bad)
 
 
-def _build_thd_bwd_graph(case, *, stats_layout="head_major", declare_totals=True, hkv=None, **sdpa_kwargs):
+def _build_thd_bwd_graph(case, *, stats_layout="head_major", declare_totals=True, hkv=None, packed_kv=False, **sdpa_kwargs):
     """A ragged backward graph over ``case``'s packed buffers.
 
     Everything is declared as the ENVELOPE (B, H, S_max, D) plus a per-tensor
@@ -434,11 +444,12 @@ def _build_thd_bwd_graph(case, *, stats_layout="head_major", declare_totals=True
     io = cudnn.data_type.HALF if case.dtype == torch.float16 else cudnn.data_type.BFLOAT16
     s_max_q, s_max_kv = max(max(case.lens_q), 1), max(max(case.lens_kv), 1)
     st_q = [s_max_q * h * d, d, h * d, 1]
-    st_kv = [s_max_kv * hkv * d, d, hkv * d, 1]
+    kv_width = 2 if packed_kv else 1  # packed_kv: K/V (and dK/dV) are the two halves of a [T, 2, H, D] record
+    st_kv = [s_max_kv * kv_width * hkv * d, d, kv_width * hkv * d, 1]
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
 
     ro_q_t = (torch.tensor(case.cu_q, dtype=torch.int64, device=dev) * (h * d)).view(b + 1, 1, 1, 1)
-    ro_k_t = (torch.tensor(case.cu_k, dtype=torch.int64, device=dev) * (hkv * d)).view(b + 1, 1, 1, 1)
+    ro_k_t = (torch.tensor(case.cu_k, dtype=torch.int64, device=dev) * (kv_width * hkv * d)).view(b + 1, 1, 1, 1)
     vp, t = {}, {}
 
     def _ragged(name, s_max, stride, nh, ro_t):

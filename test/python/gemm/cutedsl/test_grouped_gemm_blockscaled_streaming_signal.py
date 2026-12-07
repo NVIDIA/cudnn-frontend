@@ -4,7 +4,9 @@
 """Streaming signal options of the SM100 block-scaled grouped GEMMs, through their wrappers: N_CHUNK output notify on
 the MXFP8 quant GEMM (FC2, ``grouped_gemm_quant_wrapper_sm100``); the input signal on the MXFP8 SwiGLU GEMM (FC1,
 ``grouped_gemm_glu_wrapper_sm100``), with stock SF atoms or ``compact_sfa_sf_warp``, and on the BF16 and MXFP8 dSwiGLU
-GEMMs (``grouped_gemm_dglu_wrapper_sm100``).
+GEMMs (``grouped_gemm_dglu_wrapper_sm100``).  On SM107 the quant, GLU and MXFP8 dGLU cases run the Rubin twins through
+the same wrappers (stock SF atoms, or the compact rows in the 128-lane SFA TMEM layout).  The "nvfp4_" variants run the
+NVFP4 recipe on the Rubin GLU only.
 
 The options reorder tiles, wait and count; they never change the tile math, so every output must be raw-byte equal to
 the stock dynamic scheduler's.  Input direction: the producer writes A (dY) and its scales, then releases ``signal[t] =
@@ -17,11 +19,14 @@ one case per behaviour; the remaining shapes, routings and cluster shapes are L1
 caller-owned workspace and of the option combinations they reject are at the end.
 """
 
+import os
+
 import pytest
 import torch
 
 from gemm.cutedsl import _streaming_signal_blockscaled as bs
 from gemm.cutedsl._streaming_signal_blockscaled import require_sm10x  # noqa: F401  (autouse fixture)
+from gemm.cutedsl.test_grouped_gemm_streaming_signal import skip_unless_sm10x
 
 # ---- N_CHUNK output notify (FC2) ----
 
@@ -222,6 +227,11 @@ MATCH_CASES = [
     ("dglu_bf16", "signal", "small_experts_64"),
     ("dglu", "signal", "small_experts_64"),
     ("dglu", "compact_signal", "small_experts_64"),
+    ("glu", "nvfp4_signal", "uneven"),
+    ("glu", "nvfp4_compact", "uneven"),
+    ("glu", "nvfp4_compact", "big_expert"),
+    ("glu", "nvfp4_compact_trigger", "uneven"),
+    ("glu", "nvfp4_compact_signal", "small_experts_64"),
 ]
 MATCH_L0 = [
     ("glu", "trigger", "uneven"),
@@ -233,6 +243,7 @@ MATCH_L0 = [
     ("glu", "signal", "small_experts_64"),
     ("dglu_bf16", "signal", "small_experts_64"),
     ("dglu", "signal", "small_experts_64"),
+    ("glu", "nvfp4_compact", "uneven"),
 ]
 
 
@@ -241,13 +252,56 @@ def test_signal_matches_dynamic(kind, variant, routing):
     """Every M tile ready at launch: the outputs equal the stock dynamic scheduler's bytes (an atomic dprob within
     ``ATOMIC_DPROB_TOLERANCE``)."""
     tokens = bs.ROUTINGS[routing]
-    problem = bs.make_problem(kind, tokens, seed=len(routing))
+    problem = bs.make_problem(kind, tokens, seed=len(routing), recipe=bs.variant_recipe(variant))
     expected, _ = bs.stock(kind, len(tokens))(problem)
     gemm = bs.Gemm(kind, len(tokens), **bs.variant_options(kind, problem, variant))
     got, _ = gemm(problem)
     torch.cuda.synchronize()
     bs.assert_same_bytes(got, expected, f"{kind} {variant}", gemm)
     assert not bs.has_nan(got)
+
+
+# (kind, variant, K): several compact SFA boxes per tile (SM107; MXFP8: 4 K tiles of 128 per box; NVFP4: 2 K tiles of
+# 256), so boxes are handed to the MMA within a tile as well as across tiles; on SM100 the SF warp's longer K loop.
+LONG_K_CASES = [("glu", "compact", 1536), ("dglu", "compact_signal", 2048), ("glu", "nvfp4_compact_signal", 2560)]
+
+
+@pytest.mark.parametrize("kind, variant, k", bs.levels(LONG_K_CASES, LONG_K_CASES, lambda kind, variant, k: f"{bs.KIND_IDS[kind]}-{variant}-k{k}"))
+def test_compact_sfa_long_k_matches_dynamic(kind, variant, k):
+    """Compact SFA over 12 to 16 K tiles: the outputs equal the stock dynamic scheduler's bytes."""
+    tokens = bs.ROUTINGS["uneven"]
+    problem = bs.make_problem(kind, tokens, k=k, seed=k, recipe=bs.variant_recipe(variant))
+    expected, _ = bs.stock(kind, len(tokens))(problem)
+    gemm = bs.Gemm(kind, len(tokens), **bs.variant_options(kind, problem, variant))
+    got, _ = gemm(problem)
+    torch.cuda.synchronize()
+    bs.assert_same_bytes(got, expected, f"{kind} {variant} K = {k}", gemm)
+    assert not bs.has_nan(got)
+
+
+@pytest.mark.L0
+def test_compact_sfa_tmem_layout_bit_reaches_d(monkeypatch):
+    """SM107 negative control: the compact rows sit in TMEM in the 128-lane SFA layout, which the MMA reads only with the
+    instruction descriptor's SFA layout bit (26) set.  The same GEMM with that bit cleared reads them as the stock
+    layout, and its D differs from the stock bytes, so the byte comparisons above see a wrong SFA layout.  NVFP4 only:
+    with the bit cleared the MXFP8 kernel faults (misaligned shared address) instead of returning a D.  The wrapper's
+    caches are swapped for empty ones, so the cleared-bit GEMM is compiled here and never reused."""
+    import cutlass
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+    from cudnn.gemm.cutedsl.grouped.glu.moe_blockscaled_grouped_gemm_glu_rubin import BlockScaledMoEGroupedGemmGluKernel
+
+    if not bs.is_rubin():
+        pytest.skip("the 128-lane SFA TMEM layout is SM107's")
+    tokens = bs.ROUTINGS["uneven"]
+    problem = bs.make_problem("glu", tokens, seed=5, recipe="nvfp4")
+    expected, _ = bs.stock("glu", len(tokens))(problem)
+    layout_bit_set = BlockScaledMoEGroupedGemmGluKernel._compact_sfa_idesc
+    monkeypatch.setattr(BlockScaledMoEGroupedGemmGluKernel, "_compact_sfa_idesc", lambda self: cutlass.Int32(layout_bit_set(self)) & ~(1 << 26))
+    monkeypatch.setattr(glu_api, "_cache_of_GroupedGemmGluSm100Objects", {})
+    monkeypatch.setattr(glu_api, "_glu_wrapper_memo", {})
+    got, _ = bs.Gemm("glu", len(tokens), compact_sfa_sf_warp=True)(problem)
+    torch.cuda.synchronize()
+    assert not torch.equal(got["d"].view(torch.int16), expected["d"].view(torch.int16)), "nvfp4: D is the stock bytes without the SFA layout bit"
 
 
 @pytest.mark.L0
@@ -270,23 +324,30 @@ def test_dglu_signal_without_column_outputs():
 
 
 POISON_CASES = [
-    ("glu", "a", False),
-    ("glu", "sfa", False),
-    ("glu", "sfa", True),
-    ("dglu_bf16", "a", False),
-    ("dglu", "a", False),
-    ("dglu", "sfa", False),
-    ("dglu", "sfa", True),
+    ("glu", "a", False, "mxfp8"),
+    ("glu", "sfa", False, "mxfp8"),
+    ("glu", "sfa", True, "mxfp8"),
+    ("dglu_bf16", "a", False, "mxfp8"),
+    ("dglu", "a", False, "mxfp8"),
+    ("dglu", "sfa", False, "mxfp8"),
+    ("dglu", "sfa", True, "mxfp8"),
+    ("glu", "sfa", False, "nvfp4"),
+    ("glu", "sfa", True, "nvfp4"),
 ]
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("kind, late, compact", POISON_CASES, ids=[f"{bs.KIND_IDS[k]}-late_{late}{'-compact' * c}" for k, late, c in POISON_CASES])
-def test_poison_reaches_d(kind, late, compact):
+@pytest.mark.parametrize(
+    "kind, late, compact, recipe",
+    POISON_CASES,
+    ids=[f"{bs.KIND_IDS[k]}-late_{late}{'-compact' * c}{'-nvfp4' * (r == 'nvfp4')}" for k, late, c, r in POISON_CASES],
+)
+def test_poison_reaches_d(kind, late, compact, recipe):
     """The detector works: with A (dY) codes, SFA atoms or compact SFA rows poisoned, the stock scheduler's D (or its
-    scales) holds NaN, so the producer tests see an early read of any of them."""
+    scales) holds NaN, so the producer tests see an early read of any of them.  NVFP4 codes have no NaN, so there the
+    scales carry it."""
     tokens = bs.ROUTINGS["uneven"]
-    problem = bs.make_problem(kind, tokens, seed=1)
+    problem = bs.make_problem(kind, tokens, seed=1, recipe=recipe)
     bs.poison_inputs(problem, late)
     out, _ = bs.Gemm(kind, len(tokens), compact_sfa_sf_warp=compact)(problem)
     torch.cuda.synchronize()
@@ -307,7 +368,12 @@ def rejected(kind, compact, problem):
     """(wrapper keywords, exception, message) of the rejected input-signal calls of ``kind``."""
     if compact:
         one_cta = dict(mma_tiler_mn=(128, 256), cluster_shape_mn=(1, 1))
-        options = [one_cta] + ([dict(glu_layout="gate_then_up", d_dtype=torch.float8_e4m3fn)] if kind == "glu" else [])
+        if bs.is_rubin():
+            # The Rubin GLU also takes NVFP4 and has no gate_then_up layout, but takes MXFP8 rows only with an FP8 D; the
+            # Rubin dGLU is MXFP8 only (``test_input_signal_rejects_invalid`` adds an NVFP4 dGLU problem).
+            options = [one_cta] + ([] if kind == "dglu" else [dict(d_dtype=torch.bfloat16)])
+        else:
+            options = [one_cta] + ([dict(glu_layout="gate_then_up", d_dtype=torch.float8_e4m3fn)] if kind == "glu" else [])
         return [(dict(compact_sfa_sf_warp=True, **extra), ValueError, "compact_sfa_sf_warp") for extra in options]
     signal = dict(streaming_signal_capacity=4)
     discrete = bs.discrete_weights(problem)
@@ -338,10 +404,15 @@ def test_input_signal_rejects_invalid(kind, compact):
         with pytest.raises(error, match=message):
             gemm.call(problem, workspace)
     if kind == "glu" and compact:
-        # K = 384 is a whole number of SF atoms but not of the SF warp's 4-K-tile loads.
-        problem = bs.make_problem("glu", [256, 0, 0, 0], k=384)
+        # K = 384 is a whole number of SF atoms but not of the SF warp's 4-K-tile loads (on SM107, NVFP4: of the 512-deep
+        # boxes of 2 K tiles).
+        problem = bs.make_problem("glu", [256, 0, 0, 0], k=384, recipe="nvfp4" if bs.is_rubin() else "mxfp8")
         with pytest.raises(Exception, match="K % 512"):
             bs.Gemm("glu", 4, compact_sfa_sf_warp=True).call(problem)
+    if kind == "dglu" and compact and bs.is_rubin():
+        problem = bs.make_problem("dglu", [256, 256, 0, 0], recipe="nvfp4", require=False)
+        with pytest.raises(ValueError, match="compact_sfa_sf_warp"):
+            bs.Gemm("dglu", 4, compact_sfa_sf_warp=True).call(problem)
 
 
 @pytest.mark.L0
@@ -350,7 +421,7 @@ def test_pdl_rejected_behind_helper_kernel():
     launch is the GEMM's own helper_kernel (discrete B descriptors, dynamic claim counter reset) the GEMM would read
     them unsynchronized: rejected at construction where the constructor can tell, else (the GLU and quant GEMMs, whose
     helper also depends on ``scheduler_counter``) at trace time.  The input signal and the quant GEMM's own N_CHUNK
-    reset keep use_pdl."""
+    reset keep use_pdl.  On SM107 the quant, GLU and dGLU are the Rubin twins."""
     for kind in ("glu", "dglu_bf16", "dglu", "quant"):
         problem = bs.make_problem(kind, [256, 256, 0, 0])
         discrete = bs.discrete_weights(problem)
@@ -362,7 +433,7 @@ def test_pdl_rejected_behind_helper_kernel():
                 bs.Gemm(kind, 4, use_pdl=True).call(problem)
             out, _ = bs.Gemm(kind, 4, streaming_signal_capacity=problem["rows"] // bs.ROWS_ALIGNMENT, use_pdl=True)(problem)
             assert not bs.has_nan({"d": out["d"]})
-        problem = bs.make_problem("quant", [256, 256, 0, 0])
+    problem = bs.make_problem("quant", [256, 256, 0, 0])
     with pytest.raises(ValueError, match="helper_kernel"):
         bs.Gemm("quant", 4, use_pdl=True).call(problem)
     gemm = bs.notify_gemm(4, 1024, 256, caller_reset=True, use_pdl=True)
@@ -439,6 +510,23 @@ def test_wrappers_reject_unsupported_streaming_options():
     ):
         with pytest.raises(NotImplementedError, match="BF16 GLU backend"):
             grouped_gemm_glu_wrapper_sm100(**common, **options)
+
+
+@pytest.mark.L0
+def test_rubin_wrapper_streaming_options():
+    """The SM107 (Rubin) wrappers take the input signal on the GLU and dGLU twins and N_CHUNK with its PDL options on the
+    quant twin, and reject, naming them, the options a twin does not take (the dGLU's ``device_layout``).  The option
+    table is checked on any GPU."""
+    from cudnn.gemm.cutedsl.grouped.backend_utils import RUBIN_STREAMING_OPTION_NAMES, reject_rubin_streaming_options
+
+    glu = {name: True for name in RUBIN_STREAMING_OPTION_NAMES["glu"]}
+    reject_rubin_streaming_options(glu, "glu")
+    reject_rubin_streaming_options({name: glu[name] for name in RUBIN_STREAMING_OPTION_NAMES["dglu"]}, "dglu")
+    reject_rubin_streaming_options(dict(streaming_output_notify=object(), use_pdl=True, launch_pdl_dependents_at_entry=True), "quant")
+    with pytest.raises(NotImplementedError, match="device_layout: the streaming options are not supported on Rubin"):
+        reject_rubin_streaming_options(dict(streaming_signal_capacity=4, device_layout=True), "dglu")
+    with pytest.raises(NotImplementedError, match="streaming_signal_capacity: the streaming options are not supported on Rubin"):
+        reject_rubin_streaming_options(dict(streaming_signal_capacity=4, use_pdl=True), "quant")
 
 
 def bf16_glu_kwargs(problem):
@@ -554,3 +642,212 @@ def test_streaming_signal_capacity_covers_allocated_rows(kind, monkeypatch):
             plan.execute(a, None, None, None, problem["offsets"], problem["alpha"], streaming_signal_workspace=workspace)
         else:
             plan.execute(a, problem["c"], None, None, None, problem["offsets"], problem["alpha"], problem["beta"], None, None, workspace=workspace)
+
+
+# ---- The operands' GPU, not the current one ----
+
+#: (operand GPU, current GPU) capabilities: SM107 operands with an SM100 current, and the reverse.
+OPERAND_GPUS = {"sm107-operands": ((10, 7), (10, 0)), "sm100-operands": ((10, 0), (10, 7))}
+
+
+class CompiledOnly(Exception):
+    """Raised by the recorded compile when a test stops before the launch."""
+
+
+@pytest.fixture
+def operand_gpu_not_current(monkeypatch):
+    """Operands on one GPU while a GPU of another architecture is current (test_utils.OperandGpuNotCurrent: the real
+    GPU holds the operands, a fake second ordinal is current).  The block-scaled GLU, dGLU and quant compiles also build
+    the kernel object, whose constructor checks the kernel options, and record its class in ``gpus.kernels``; with
+    ``stop=True`` the compile then raises CompiledOnly (nothing is launched)."""
+    from test_utils import OperandGpuNotCurrent
+    from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
+    from cudnn.gemm.cutedsl.grouped.dglu._blockscaled_api import GroupedGemmDgluBlockScaledAPI
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+    from cudnn.gemm.cutedsl.grouped.glu._blockscaled_api import GroupedGemmGluBlockScaledAPI
+    from cudnn.gemm.cutedsl.grouped.quant import api as quant_api
+
+    def install(operand, current, stop=False):
+        quant_class = quant_api.GroupedGemmQuantSm100
+        quant_compile, quant_kernel_instance = quant_class.compile, quant_class._kernel_instance
+        classes = [GroupedGemmGluBlockScaledAPI, GroupedGemmDgluBlockScaledAPI]
+        gpus = OperandGpuNotCurrent(monkeypatch, operand, current, [*classes, quant_class], [glu_api, dglu_api, quant_api])
+        gpus.kernels = []
+        # The quant API is the public class itself, so its own compile (and device scope) runs; only the dense kernel
+        # compile it ends in is recorded.
+        recorded_quant = quant_class.compile
+        monkeypatch.setattr(quant_class, "compile", quant_compile)
+
+        def kernel_instance(api):
+            kernel = quant_kernel_instance(api)
+            gpus.kernels.append(api._kernel)
+            if stop:
+                raise CompiledOnly
+            return kernel
+
+        monkeypatch.setattr(quant_class, "_kernel_instance", kernel_instance)
+        monkeypatch.setattr(quant_class, "_compile_dense", lambda api, *args: recorded_quant(api))
+        for api_class in classes:
+
+            def compile(api, recorded=api_class.compile):
+                api._kernel_instance()
+                gpus.kernels.append(api._kernel)
+                if stop:
+                    raise CompiledOnly
+                recorded(api)
+
+            monkeypatch.setattr(api_class, "compile", compile)
+        return gpus
+
+    return install
+
+
+def operand_gpu_call(kind, problem, compact):
+    """The wrapper and its keywords for ``problem`` (``bs.Gemm.call``'s, without a stream: current_stream=None takes
+    the default stream; the dGLU deterministic; the quant GEMM with N_CHUNK, use_pdl and the dependents at entry)."""
+    from cudnn import grouped_gemm_dglu_wrapper_sm100, grouped_gemm_glu_wrapper_sm100, grouped_gemm_quant_wrapper_sm100
+    from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import streaming_output_notify_offsets
+
+    device = problem["a"].device
+    kwargs = dict(
+        a_tensor=problem["a"],
+        sfa_tensor=bs.scales(problem, problem["a_exp"] if compact else problem["sfa"]),
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        prob_tensor=problem["prob"].view(-1),
+        b_tensor=problem["b"],
+        sfb_tensor=bs.scales(problem, problem["sfb"]),
+        sf_vec_size=bs.SF_VEC_SIZES[problem["recipe"]],
+        mma_tiler_mn=(256, 256),
+        cluster_shape_mn=(2, 1),
+        vector_f32=True,
+        use_dynamic_sched=True,
+    )
+    if kind == "quant":
+        notify = bs.notify_config(problem["n"], 256)
+        workspace = torch.zeros(streaming_output_notify_offsets(streaming_output_notify=notify)["total_bytes"], device=device, dtype=torch.uint8)
+        kwargs.update(
+            d_dtype=torch.bfloat16,
+            generate_amax=False,
+            streaming_output_notify=notify,
+            streaming_signal_workspace=workspace,
+            use_pdl=True,
+            launch_pdl_dependents_at_entry=True,
+        )
+        return grouped_gemm_quant_wrapper_sm100, kwargs
+    kwargs["compact_sfa_sf_warp"] = compact
+    if problem["recipe"] == "mxfp8":
+        kwargs["norm_const_tensor"] = torch.ones(1, device=device, dtype=torch.float32)
+    if kind == "glu":
+        kwargs.update(c_dtype=torch.bfloat16, d_dtype=torch.bfloat16, generate_c=True, act_func="swiglu")
+        return grouped_gemm_glu_wrapper_sm100, kwargs
+    kwargs.update(
+        c_tensor=problem["c"],
+        beta_tensor=problem["beta"],
+        dprob_tensor=torch.zeros(problem["rows"], device=device, dtype=torch.float32),
+        d_dtype=torch.float8_e4m3fn,
+        act_func="dswiglu",
+        deterministic=True,
+    )
+    return grouped_gemm_dglu_wrapper_sm100, kwargs
+
+
+def operand_gpu_case(kind, operand):
+    """(problem, compact) of a case: the GLU with compact SFA rows (NVFP4 on SM107 operands: the Rubin GLU only; MXFP8
+    on SM100), the dGLU and the quant GEMM with MXFP8 and stock SF atoms."""
+    if kind == "glu":
+        return bs.make_problem("glu", [256, 0], recipe="nvfp4" if operand == (10, 7) else "mxfp8", require=False), True
+    return bs.make_problem(kind, [256, 0]), False
+
+
+def rubin_kernel(kernel):
+    return kernel.__module__.endswith("_rubin")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("entry", ["wrapper", "api"])
+@pytest.mark.parametrize("gpus_id", list(OPERAND_GPUS))
+@pytest.mark.parametrize("kind", ["glu", "dglu", "quant"])
+def test_block_scaled_glu_runs_on_the_operand_gpu(operand_gpu_not_current, kind, gpus_id, entry):
+    """The kernel (Rubin twin or SM100), support checks, compile and default stream follow a_tensor's GPU, not the
+    current one, and the caller's current device is restored: SM107 operands take the Rubin GLU with compact NVFP4 SFA
+    rows (which the SM100 kernel rejects), the Rubin dGLU and the Rubin quant twin with N_CHUNK while an SM100 GPU is
+    current, and the reverse.  "wrapper" calls the wrapper; "api" runs the wrapper's body without the wrapper's own
+    device scope, so the public API classes (GroupedGemmGluSm100 / GroupedGemmDgluSm100 / GroupedGemmQuantSm100) and the
+    block-scaled implementations carry the device themselves."""
+    import inspect
+
+    operand, current = OPERAND_GPUS[gpus_id]
+    problem, compact = operand_gpu_case(kind, operand)
+    wrapper, kwargs = operand_gpu_call(kind, problem, compact)
+    run = wrapper if entry == "wrapper" else inspect.unwrap(wrapper)
+    gpus = operand_gpu_not_current(operand, current)
+    run(**kwargs)
+    assert torch.cuda.current_device() == gpus.other
+    assert [rubin_kernel(kernel) for kernel in gpus.kernels] == [operand == (10, 7)]
+    assert gpus.events == gpus.expected_events()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("kind", ["glu", "dglu", "quant"])
+def test_block_scaled_glu_on_the_current_gpu_is_detected(operand_gpu_not_current, monkeypatch, kind):
+    """The check above detects a kernel chosen on the current GPU: with the operand-device scope turned off, SM107
+    operands with an SM100 GPU current get the SM100 kernels, whose constructor rejects compact NVFP4 SFA rows."""
+    from cudnn.gemm.cutedsl.grouped import backend_utils
+    from contextlib import nullcontext
+
+    problem, compact = operand_gpu_case(kind, (10, 7))
+    wrapper, kwargs = operand_gpu_call(kind, problem, compact)
+    monkeypatch.setattr(backend_utils, "device_context", lambda device: nullcontext())
+    gpus = operand_gpu_not_current((10, 7), (10, 0), stop=True)
+    if kind == "glu":
+        with pytest.raises(ValueError, match="compact_sfa_sf_warp requires"):
+            wrapper(**kwargs)
+        assert gpus.kernels == []
+    else:
+        with pytest.raises(CompiledOnly):
+            wrapper(**kwargs)
+        assert [rubin_kernel(kernel) for kernel in gpus.kernels] == [False]
+
+
+def skip_unless_gpu_1_compiles():
+    """Skip unless GPU 1 is SM10x and CuTe DSL compiles for it with GPU 0 current: GPUs 0 and 1 have the same compute
+    capability, or CUTE_DSL_ARCH names GPU 1's architecture.  CuTe DSL's default compile target and its occupancy query
+    follow the process's default target, not the operands' GPU, so on a host with GPUs of different architectures the
+    call fails with CUDA_ERROR_NO_BINARY_FOR_GPU unless CUTE_DSL_ARCH is set."""
+    skip_unless_sm10x(1)
+    major, minor = torch.cuda.get_device_capability(1)
+    target = f"sm_{major}{minor}a"
+    arch = os.environ.get("CUTE_DSL_ARCH")
+    if arch is None and torch.cuda.get_device_capability(0) != (major, minor):
+        pytest.skip(f"GPUs 0 and 1 have different architectures: set CUTE_DSL_ARCH={target} (GPU 1's) to run")
+    if arch is not None and arch != target:
+        pytest.skip(f"CUTE_DSL_ARCH={arch} is not GPU 1's architecture: set CUTE_DSL_ARCH={target} to run")
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+@pytest.mark.parametrize("kind", ["glu", "dglu"])
+# The module's autouse check reads the current GPU (GPU 0); this test launches on GPU 1 and checks that GPU itself.
+@pytest.mark.parametrize("require_sm10x", [pytest.param(None, id="gpu1")])
+def test_block_scaled_glu_on_another_gpu(kind):
+    """Operands on GPU 1 while GPU 0 is current give the bytes of the same call with GPU 1 current, on GPU 1, and GPU 0
+    stays current.  Runs with two or more GPUs when GPU 1 is SM10x and either GPUs 0 and 1 have the same compute
+    capability or CUTE_DSL_ARCH names GPU 1's architecture (e.g. CUTE_DSL_ARCH=sm_100a); otherwise it skips (see
+    skip_unless_gpu_1_compiles)."""
+    skip_unless_gpu_1_compiles()
+    with torch.cuda.device(1):
+        problem, compact = operand_gpu_case(kind, tuple(torch.cuda.get_device_capability()))
+        wrapper, kwargs = operand_gpu_call(kind, problem, compact)
+        expected = wrapper(**kwargs)
+    names = ("c_tensor", "d_tensor") if kind == "glu" else ("d_row_tensor", "dprob_tensor")
+    with torch.cuda.device(0):
+        if kind == "dglu":
+            kwargs["dprob_tensor"] = torch.zeros_like(kwargs["dprob_tensor"])
+        actual = wrapper(**kwargs)
+        assert torch.cuda.current_device() == 0
+    torch.cuda.synchronize(1)
+    rows = bs.valid_rows(problem)
+    for name in names:
+        assert actual[name].device == problem["a"].device, name
+        assert torch.equal(bs.raw(actual[name][:rows]), bs.raw(expected[name][:rows])), name

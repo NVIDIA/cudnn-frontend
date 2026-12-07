@@ -179,7 +179,7 @@ def dkv_reduce_thd_origins_host(
     dv,
     meta,
     origins,
-    n_batch: cutlass.Constexpr[int],
+    n_batch,
     max_skv,
     dk_origin: cutlass.Constexpr[int],
     dv_origin: cutlass.Constexpr[int],
@@ -195,7 +195,7 @@ def dkv_reduce_thd_origins_host(
     feature stride and vector-aligned token/head strides. D is the dK width;
     dV retains its own declared width. Both are divisible by eight. The output
     origins may differ independently. ``t_kv`` (the declared packed KV total; ``None`` = the per-sequence envelope grid) sizes a packed
-    grid over the KV tokens instead.
+    grid over the KV tokens instead. ``n_batch`` may be a runtime Int32 only with ``t_kv``; the envelope grid needs a Python int.
     """
     width = cutlass.const_expr(max(D, dv.shape[3]))
     if cutlass.const_expr(t_kv is not None):

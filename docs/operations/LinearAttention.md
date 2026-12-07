@@ -49,7 +49,7 @@ On SM90, `GDN` and `GDN_BWD` run on `gdn_hopper_cuda`, a CUDA engine compiled wi
 
 All operands use the packed THD layout, where the tokens of every sequence are concatenated with `cu_seqlens` (`[N + 1]`) giving the sequence boundaries. For example, a dense batch of `N` equal-length sequences is `cu_seqlens = [0, T, 2T, ...]`.
 
-Operands may be strided views, as the engines build their TMA descriptors from the buffer strides, and the only requirement is a contiguous innermost (head-dim) axis. A column slice of a wider per-token buffer (for example the `q`, `k`, `v` pieces of one fused projection) is accepted directly, forward and backward, without `.contiguous()`. Tensors are rank 3 (`[T, heads, dim]`).
+Operands may be strided views, as the engines build their TMA descriptors from the buffer strides. The innermost (head-dim) axis must be contiguous, and a `[T, heads, dim]` tensor, which the kernels move through TMA, needs a 16-byte aligned base and outer strides; the engine raises a `ValueError` otherwise. A column slice of a wider per-token buffer (for example the `q`, `k`, `v` pieces of one fused projection) whose token pitch and column offset are multiples of 16 bytes is accepted directly, forward and backward, without `.contiguous()`. Tensors are rank 3 (`[T, heads, dim]`).
 
 ## Additional Semantics
 

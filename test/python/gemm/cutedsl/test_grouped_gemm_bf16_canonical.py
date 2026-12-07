@@ -548,10 +548,6 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, arch, tmp
 
     from cudnn.frost.buffers import cutedsl_arch_requirement_error
 
-    if operation == "dglu_signal":
-        from gemm.cutedsl._streaming_signal_blockscaled import require_kind
-
-        require_kind("dglu_bf16")
     env = dict(
         os.environ,
         CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
