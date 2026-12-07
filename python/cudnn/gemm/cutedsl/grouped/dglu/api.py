@@ -29,6 +29,8 @@ from ..backend_utils import (
     allocate_wrapper_workspace,
     backend_cache_key,
     block_scaled_sfd_tensors,
+    on_operand_device,
+    operand_device_index,
     row_major_layout,
     select_grouped_gemm_backend,
     wrapper_operand_meta,
@@ -36,6 +38,7 @@ from ..backend_utils import (
     reject_streaming_options,
     streaming_kernel_options,
     streaming_needs_static_shapes,
+    wrapper_on_operand_device,
 )
 from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace
 from contextlib import nullcontext
@@ -287,7 +290,9 @@ class GroupedGemmDgluSm100(APIBase):
             self._pending_init_kwargs["acc_dtype"] = cutlass.Float32
         self._pending_init_kwargs["mma_tiler_mn"] = _default_mma_tiler(mma_tiler_mn, self._ARCH)
         self._implementation = None
+        self._device_index = operand_device_index(sample_a)
 
+    @on_operand_device
     def check_support(self) -> bool:
         if self._implementation is None:
             kwargs = self._pending_init_kwargs
@@ -384,6 +389,7 @@ class GroupedGemmDgluSm100(APIBase):
             self._pending_init_kwargs = None
         return supported
 
+    @on_operand_device
     def compile(self) -> None:
         if self._implementation is None:
             self.check_support()
@@ -393,6 +399,7 @@ class GroupedGemmDgluSm100(APIBase):
         self._is_supported = self._implementation._is_supported
         self._compiled_kernel = self._implementation._compiled_kernel
 
+    @on_operand_device
     def scratch_workspace_bytes(self) -> int:
         """Bytes of caller-owned, 128-byte-aligned scratch ``execute(workspace=)`` requires."""
         if self._implementation is None:
@@ -452,6 +459,7 @@ class GroupedGemmDgluSm100(APIBase):
         sfh_col_tensor: Optional[torch.Tensor] = None,
     ) -> None: ...
 
+    @on_operand_device
     def execute(
         self,
         a_tensor: torch.Tensor,
@@ -1787,6 +1795,7 @@ def _grouped_gemm_dglu_wrapper(
 
 
 @cpp_launched(env=LAUNCHER_ENV, stream="current_stream")
+@wrapper_on_operand_device
 def grouped_gemm_dglu_wrapper_sm100(
     a_tensor: torch.Tensor,
     c_tensor: torch.Tensor,
@@ -1850,7 +1859,7 @@ def grouped_gemm_dglu_wrapper_sm100(
     ``generate_d_col=False`` (block-scaled MXFP8 D) skips the column-quantized D: ``d_col_tensor`` and
     ``sfd_col_tensor`` are None and the other outputs are unchanged.
 
-    Streaming input (SM100, BF16 or MXFP8, dense weights, use_dynamic_sched=True; see
+    Streaming input (SM100 BF16 or block-scaled, SM107 block-scaled; dense weights, use_dynamic_sched=True; see
     docs/operations/moe/streaming_signal_contract.md, section 4c): ``streaming_signal_capacity``
     lets a concurrent backward dispatch release dY (``a_tensor``) and its scales one 256-row M
     tile at a time through ``signal[]`` in ``streaming_signal_workspace``, a caller-owned CUDA

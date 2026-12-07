@@ -31,9 +31,12 @@ from ..backend_utils import (
     select_grouped_gemm_backend,
     wrapper_operand_meta,
     execute_with_wrapper_workspace,
+    on_operand_device,
+    operand_device_index,
     reject_streaming_options,
     streaming_kernel_options,
     streaming_needs_static_shapes,
+    wrapper_on_operand_device,
 )
 from ..canonical import b_nkl, check_canonical_contiguous, check_packed_sf, is_canonical_b, is_flat_sf
 from ..moe_utils import MoEWeightMode
@@ -268,7 +271,9 @@ class GroupedGemmGluSm100(APIBase):
             self._pending_init_kwargs["acc_dtype"] = cutlass.Float32
         self._pending_init_kwargs["mma_tiler_mn"] = _default_mma_tiler(mma_tiler_mn, self._ARCH)
         self._implementation = None
+        self._device_index = operand_device_index(sample_a)
 
+    @on_operand_device
     def check_support(self) -> bool:
         if self._implementation is None:
             kwargs = self._pending_init_kwargs
@@ -347,6 +352,7 @@ class GroupedGemmGluSm100(APIBase):
             self._pending_init_kwargs = None
         return supported
 
+    @on_operand_device
     def compile(self) -> None:
         if self._implementation is None:
             self.check_support()
@@ -398,6 +404,7 @@ class GroupedGemmGluSm100(APIBase):
         norm_const_tensor: Optional[torch.Tensor] = None,
     ) -> None: ...
 
+    @on_operand_device
     def execute(
         self,
         a_tensor: torch.Tensor,
@@ -1653,6 +1660,7 @@ def _grouped_gemm_glu_wrapper(
 
 
 @cpp_launched(env=LAUNCHER_ENV, stream="current_stream")
+@wrapper_on_operand_device
 def grouped_gemm_glu_wrapper_sm100(
     a_tensor: torch.Tensor,
     sfa_tensor: Optional[torch.Tensor],
@@ -1716,7 +1724,7 @@ def grouped_gemm_glu_wrapper_sm100(
     for dense dynamic scheduling. Initialize it to zero on the execution stream
     before each call; use distinct counters for overlapping invocations and GEMMs.
 
-    Streaming input (SM100 block-scaled, dense weights, use_dynamic_sched=True; see
+    Streaming input (block-scaled on SM100 and SM107, dense weights, use_dynamic_sched=True; see
     docs/operations/moe/streaming_signal_contract.md, section 4c):
     streaming_signal_capacity lets a concurrent producer release A and SFA one 256-row
     M tile at a time through signal[] in streaming_signal_workspace, a caller-owned
@@ -1728,7 +1736,8 @@ def grouped_gemm_glu_wrapper_sm100(
     (no amax is allocated, so nothing is enqueued ahead of the GEMM);
     launch_pdl_dependents_at_entry lets the GEMM's own dependent launch at entry.
     compact_sfa_sf_warp takes sfa_tensor as compact E8M0 rows [M, K / 32] (MXFP8,
-    K % 512 == 0). The defaults leave the call and its compiled kernel unchanged.
+    K % 512 == 0; on SM107 also NVFP4 E4M3 rows [M, K / 16]). The defaults leave the
+    call and its compiled kernel unchanged.
     """
     return _grouped_gemm_glu_wrapper(GroupedGemmGluSm100, **locals())
 

@@ -19,6 +19,14 @@ This kernel performs:
 2. **Per-row gating**: Multiplies output by per-row gating probability
 3. **Optional quantized output**: Produces row and column scale factors for downstream quantization
 
+With Torch tensors, the kernel is selected, compiled and launched for the GPU
+that holds the operands, even when another GPU is current, and the caller's
+current device is restored on return. On a host with GPUs of different
+architectures, CuTe DSL's default compile target and its occupancy query follow
+the process's default target, not the operands' GPU, and the call can fail
+with `CUDA_ERROR_NO_BINARY_FOR_GPU`. In that case set `CUTE_DSL_ARCH` to the
+operands' architecture (for example `CUTE_DSL_ARCH=sm_100a`) in that process.
+
 ### Shapes
 
 - **Inputs**
