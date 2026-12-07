@@ -14,7 +14,10 @@ This tool copies the modules reachable from the requested entry modules and rena
 * the on-disk cache directories (``~/.cache/cudnn_frontend/...``), so neither copy prunes or reads the
   other's entries.
 
-The kernel symbol prefix (``set_name_prefix("cudnn", ...)``) and the environment variables are kept.
+The kernel symbol prefix (``set_name_prefix("cudnn", ...)``) and the environment variables are kept. Any other
+string that names the package (``"cudnn"``, or a ``"cudnn.x"`` path that is not a module) fails the export with its
+location: a reference the exporter cannot classify would otherwise reach the copy unchanged and point at the
+original package.
 
 Which modules are copied: every module imported by an ``import`` statement (at any depth, also inside
 functions) of a copied module, transitively, plus the parent packages. A module named only in a string
@@ -57,6 +60,7 @@ SOURCE_DIR = Path(__file__).resolve().parent.parent / "python" / SOURCE_ROOT
 OP_NAMESPACE = "cudnn"
 CACHE_NAME = "cudnn_frontend"
 DATA_SUFFIXES = (".json", ".yaml", ".yml", ".txt", ".csv")
+_KEPT_CALLS = ("set_name_prefix",)  # calls whose "cudnn" argument is not the package (the kernel symbol prefix)
 _MODULE_PATH = re.compile(r"^cudnn(\.[A-Za-z_][A-Za-z0-9_]*)+(:[A-Za-z_][A-Za-z0-9_.]*)?$")
 
 
@@ -137,6 +141,7 @@ class Renames:
     cache_name: str
     edits: List[Tuple[int, int, str]] = field(default_factory=list)
     dangling: Set[str] = field(default_factory=set)
+    unclassified: List[str] = field(default_factory=list)
 
 
 def _offsets(source: bytes) -> List[int]:
@@ -226,9 +231,13 @@ def rewrite(source_dir: Path, path: Path, kept: Set[str], r: Renames) -> str:
                     begin, end = _span(starts, parents[node])
                     segment = raw[begin:end].decode()
                     edits.append((begin, end, segment.replace(node.value, new, 1)))
+                elif parents[node].values[0] is node and re.fullmatch(rf"{SOURCE_ROOT}(\.[A-Za-z_][A-Za-z0-9_]*)*\.?", node.value):
+                    r.unclassified.append(f"{path}:{node.lineno}: f-string starting {node.value!r}")
                 continue
             keyword, call = call_context(node)
             new = _rename_string(r, source_dir, kept, node.value, keyword, call)
+            if new is None and ((node.value == SOURCE_ROOT and call not in _KEPT_CALLS) or _MODULE_PATH.match(node.value)):
+                r.unclassified.append(f"{path}:{node.lineno}: {node.value!r}")
             if new is not None:
                 begin, end = _span(starts, node)
                 literal = raw[begin:end].decode()
@@ -263,6 +272,8 @@ def export(args: argparse.Namespace) -> Dict[str, object]:
         for data in pkg.iterdir():
             if data.is_file() and data.suffix in DATA_SUFFIXES:
                 shutil.copy2(data, out_dir / data.relative_to(source_dir))
+    if r.unclassified:
+        raise SystemExit("error: strings naming the package that the exporter cannot classify:\n  " + "\n  ".join(r.unclassified))
     # Namespace parents of the root (torch/_vendor/...) are the embedding project's, not created here.
     if args.extension:
         shutil.copy2(args.extension, out_dir / Path(args.extension).name)
