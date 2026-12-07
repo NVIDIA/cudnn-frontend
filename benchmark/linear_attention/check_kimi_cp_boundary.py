@@ -77,6 +77,8 @@ def main():
         if a.compare_p2p or a.auto or a.middle or a.small:
             p.error("--recipe checks its own shape and route")
         report = json.loads(a.recipe.read_text())
+        if report.get("gate", "log") != "log":
+            p.error("recipe verification supports --gate log only. Use the grouped-KV FP64 tests for native safe gate.")
         if report["cp_size"] != size:
             p.error("recipe requires the original CP size")
         cu, heads = report["offsets"], report["heads"]

@@ -631,6 +631,26 @@ def test_calibration_rejects_invalid_rank_samples(invalid):
 
 
 @pytest.mark.L0
+def test_recipe_rejects_unsupported_gate_before_device_setup(tmp_path, monkeypatch, capsys):
+    import runpy
+    import sys
+    from pathlib import Path
+
+    bench = Path(__file__).resolve().parents[3] / "benchmark" / "linear_attention"
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text('{"cp_size":4,"gate":"safe-learned","case":"single","heads":4,"offsets":[0,128],"tuning":{"options":{}}}')
+    monkeypatch.syspath_prepend(str(bench))
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(torch.cuda, "set_device", lambda *_: pytest.fail("unsupported recipe reached CUDA setup"))
+    monkeypatch.setattr(sys, "argv", ["check_kimi_cp_boundary.py", "--recipe", str(recipe), "--output", str(tmp_path / "check.json")])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(bench / "check_kimi_cp_boundary.py"), run_name="__main__")
+    assert exc.value.code == 2
+    assert "recipe verification supports --gate log" in capsys.readouterr().err
+
+
+@pytest.mark.L0
 def test_calibration_includes_adaptive_interiors():
     import runpy
     from pathlib import Path
