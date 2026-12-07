@@ -488,12 +488,14 @@ def test_decode_head_dims_every_plan(d):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("page", [1, 2, 4])
-@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("d", [64, 128, 256, 512])
 @pytest.mark.skipif(_SM not in (90, 100, 103), reason="small pages are served on SM90 and the SM100 / SM103 swap-AB placement")
 def test_small_pages_keep_the_page16_rows(d, page):
-    """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage; SM90: a cp.async gather
-    at D64 / D128, one TMA box per page at D256) store the bytes the same rows store at page 16, under every offered plan
+    """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage; SM90: the producer
+    warpgroup's cp.async gather through D256 and at D512 page 1, one TMA box per page otherwise) store the bytes the same rows store at page 16, under every offered plan
     and CUDA graph replay, for decode and multi-token decode."""
+    if d == 512 and _SM != 90:
+        pytest.skip("D512 is in the SM90 class only")
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
@@ -521,12 +523,14 @@ def test_small_pages_keep_the_page16_rows(d, page):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM != 90, reason="the SM90 three-WG producer's cp.async page gather")
-def test_sm90_page_gather_under_warm_stress():
-    """SM90, D128, page 1: the four producer warps gather K/V rows with cp.async into a ring each CTA refills many times.
-    Warm launches and launches behind a shared-memory poison store the page-16 bytes."""
+@pytest.mark.parametrize("d", [128, 256])
+def test_sm90_page_gather_under_warm_stress(d):
+    """SM90, page 1: the four producer warps gather K/V rows with cp.async into a ring each CTA refills many times (D256:
+    four keys per pass, the swizzle term per copy). Warm launches and launches behind a shared-memory poison store the
+    page-16 bytes."""
     import warm_stress
 
-    dtype, d = torch.bfloat16, 128
+    dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     segments = [(0, 1096, 1100), (1, 513, 517), (2, 60, 64), (0, 4, 8)] * 50  # four tokens each, no padded rows; ~3 CTAs per SM
     reference = _dense(reqs, segments, d, dtype, page=16)
@@ -541,7 +545,7 @@ def test_sm90_page_gather_under_warm_stress():
     torch.cuda.synchronize()
     # One CTA per (segment, KV head) walks its keys 64 at a time; every step refills a K slot and a V slot.
     case = warm_stress.StressCase(
-        name="BI SM90 cp.async page gather (multi-token decode, page 1)",
+        name=f"BI SM90 cp.async page gather (D{d} multi-token decode, page 1)",
         launch=lambda: run.g.execute(run.vp, run.ws),
         outputs={"o": run.out["o"], "stats": run.out["stats"]},
         thread_blocks=len(segments) * H_KV,

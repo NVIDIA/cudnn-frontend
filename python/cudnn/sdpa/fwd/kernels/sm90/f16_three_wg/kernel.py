@@ -311,7 +311,15 @@ class SM90FusedMultiHeadAttentionForward:
         # Pages below the 8-row swizzle atom on 128-column tiles: the producer warpgroup gathers K/V rows with 16 B cp.async
         # into the TMA box layout (one granule per thread per key) instead of one box per page. The K/V full barriers then
         # count the 128 gather threads, and the consumers fence the async proxy after them.
-        self.page_gather = 0 < page_size < 8 and self.QK_TILE == 128 and self.Q_TILE == self.KV_TILE == 64
+        # The producer warpgroup's 128 threads must cover whole K and V rows: D64 to D512 (not D576's 72 granules).
+        # D512 gathers only one-token pages: at pages 2 and 4 the per-page TMA box is faster there.
+        self.page_gather = (
+            0 < page_size < (2 if self.QK_TILE == 512 else 8)
+            and (self.QK_TILE, self.HEAD_TILE) in ((128, 128), (256, 256), (512, 512))
+            and self.Q_TILE == self.KV_TILE == 64
+        )
+        # A gather wider than 128 columns spills at the producer's 24 registers; 56 + 224 + 224 keeps the SM's total.
+        self.reg_budgets = (56, 224, 224) if self.page_gather and self.QK_TILE > 128 else self.REG_BUDGETS
         self.thd_origins = thd_origins if thd_varlen else None
         self.thd_split = thd_varlen and split_kv > 1
         # Dense graphs clamp per-sequence device lengths to the declared envelope; THD
@@ -1456,10 +1464,10 @@ class SM90FusedMultiHeadAttentionForward:
             o_partial=o_partial,
         )
         if wg == 0:
-            prims.setmaxregister(self.REG_BUDGETS[0], prims.SetMaxRegisterAction.DECREASE)
+            prims.setmaxregister(self.reg_budgets[0], prims.SetMaxRegisterAction.DECREASE)
             self.tmaldg_warp_group(sQ, sK, sV, bars, tma_q_desc, tma_k_desc, tma_v_desc, work, k_pool, v_pool)
         elif wg == 1:
-            prims.setmaxregister(self.REG_BUDGETS[1], prims.SetMaxRegisterAction.INCREASE)
+            prims.setmaxregister(self.reg_budgets[1], prims.SetMaxRegisterAction.INCREASE)
             # The compute warpgroups start at threads 128 and 256, so every helper's
             # warpgroup-local index is the global one modulo the warpgroup.
             local_tid = cute.arch.thread_idx()[0] % cute.arch.THREADS_PER_WARPGROUP
@@ -1757,7 +1765,7 @@ class SM90FusedMultiHeadAttentionForward:
                                     lse.iterator[origin + row_offset] = lse_out
                 self.epilogue(bars, work, tma_o_desc, sO, bi_state.o if cutlass.const_expr(self.bi_merge) else output, row_sum_inv_values, local_tid, half=0)
         else:
-            prims.setmaxregister(self.REG_BUDGETS[2], prims.SetMaxRegisterAction.INCREASE)
+            prims.setmaxregister(self.reg_budgets[2], prims.SetMaxRegisterAction.INCREASE)
             # The WG1 arm's warpgroup-local index and predicate.
             local_tid = cute.arch.thread_idx()[0] % cute.arch.THREADS_PER_WARPGROUP
             if work.q_base < work.q_output_limit:
