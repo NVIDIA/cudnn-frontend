@@ -445,6 +445,58 @@ def test_bi_swap_split_leads_by_its_own_unit_count(group, batch):
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_bi_swap_split_leads_a_gathered_decode_past_half_the_sms(device_cc, d):
+    """Over gathered pages a D64 / D128 swap-AB decode grid past half the SMs leads split once the cache spans enough
+    chunks and the grid is not too large; a TMA-loaded page, a short cache, a large grid or D256 keeps the fused lead."""
+    from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
+    from cudnn.sdpa.fwd.heuristics import BI_GATHER_SPLIT_MAX_UNITS
+
+    hk = 8
+    b = -(-B200_SMS // hk)  # 2 * units > SMs: the half-SM rule alone keeps this grid fused
+    assert 2 * b * hk > B200_SMS and b * hk <= BI_GATHER_SPLIT_MAX_UNITS
+    common = dict(h_q=4 * hk, h_kv=hk, d_qk=d, d_v=d, device_cc=device_cc)
+
+    def lead(**kw):
+        plans = _bi_plans(**{**common, **kw})
+        assert plans and (plans[0][0] == "sdpa_fwd_sm100_bi_swap" or kw["page_size"] not in BI_GATHER_PAGES), plans[:2]
+        return bool(plans[0][1].kv_chunk_split)
+
+    for page in BI_GATHER_PAGES:
+        assert lead(b=b, s_kv=32768, page_size=page) == (d <= 128), page
+        assert not lead(b=b, s_kv=2048, page_size=page), page
+    assert not lead(b=b, s_kv=32768, page_size=16)
+    big = BI_GATHER_SPLIT_MAX_UNITS // hk + 1
+    assert not lead(b=big, s_kv=32768, page_size=1)
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("page", [1, 2, 4])
+@pytest.mark.parametrize("d", [128, 256])
+def test_bi_gathered_decode_split_stays_within_the_split_workspace_budget(device_cc, page, d):
+    """A gathered swap-AB decode that the chunk and unit bounds would split, but whose split partials exceed
+    BI_SPLIT_ALTERNATIVE_BYTES, neither leads nor offers the split."""
+    from cudnn import data_type
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.heuristics import (
+        BI_GATHER_SPLIT_MAX_UNITS,
+        BI_GATHER_SPLIT_MIN_CHUNKS,
+        BI_SPLIT_ALTERNATIVE_BYTES,
+        bi_split_partial_bytes,
+    )
+
+    shape = dict(h_q=64, h_kv=8, s_q=1, s_kv=262144, d_qk=d, d_v=d, page_size=page, device_cc=device_cc)
+    chunks = next(k.split_kv for _, k in _bi_plans(**shape, b=1) if k.kv_chunk_split)
+    b = 64
+    facts = ga.SdpaGraphFacts(dtype=data_type.BFLOAT16, b=b, **{k: v for k, v in shape.items() if k != "device_cc"})
+    assert chunks >= BI_GATHER_SPLIT_MIN_CHUNKS and b * 8 <= BI_GATHER_SPLIT_MAX_UNITS
+    assert bi_split_partial_bytes(facts, chunks) > BI_SPLIT_ALTERNATIVE_BYTES
+    plans = _bi_plans(**shape, b=b)
+    assert plans and plans[0][0] == "sdpa_fwd_sm100_bi_swap", plans[:2]
+    assert not any(k.kv_chunk_split for _, k in plans), plans[:3]
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("paged", [False, True])
 @pytest.mark.parametrize("s", [128, 512, 4096])
 @pytest.mark.parametrize("d", [64, 128])

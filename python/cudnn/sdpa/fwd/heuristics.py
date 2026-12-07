@@ -63,6 +63,7 @@ from cudnn.frost.tile_dsl.constants import (
 )
 from cudnn.sdpa.fwd import config_sm80 as _sm80_config
 from cudnn.sdpa.fwd.config_sm90 import d128_causal_route as _sm90_d128_causal_route, pack_group as sm90_pack_group
+from cudnn.sdpa.fwd.config_swap_ab import BI_GATHER_PAGES
 from cudnn.sdpa.fwd.config_sm100 import (
     d256_mxfp8_pair_leg,
     FP8_DUAL_KV_STREAM_MAX_ROWS,
@@ -4505,6 +4506,10 @@ BI_SPLIT_ALTERNATIVE_BYTES = 1 << 30
 BI_SPLIT_ROWS_PER_CHUNK = 512
 # The longest cache over which an unsplit D128 swap-AB grid smaller than the SM count still leads the single-Q body.
 BI_SWAP_D128_PARTIAL_WAVE_MAX_KV = 4096
+# A swap-AB decode over gathered pages (config_swap_ab.BI_GATHER_PAGES) also leads split from this many absolute chunks,
+# while its unsplit grid is at most BI_GATHER_SPLIT_MAX_UNITS units.
+BI_GATHER_SPLIT_MIN_CHUNKS = 16
+BI_GATHER_SPLIT_MAX_UNITS = 512
 
 
 def bi_split_partial_bytes(facts, chunks: int) -> int:
@@ -4519,7 +4524,8 @@ def _recommend_batch_invariant(kind, facts, offered):
     PackGQA (row-local), the scheduler order and KV_CHUNK_SPLIT. GQA queries lead packed (on SM90 only short ones); a
     causal graph leads with its load-balancing order; the split placement (one absolute chunk per CTA, then the
     ordered fixup) leads when the fused grid fills at most half the SMs (a third for prefill units of more than 128 rows,
-    which also need enough chunks per unit).
+    which also need enough chunks per unit), and for a swap-AB decode over gathered pages also past that (D64 / D128), over a
+    cache of enough chunks on a grid of bounded size whose partials fit BI_SPLIT_ALTERNATIVE_BYTES.
     """
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
@@ -4582,8 +4588,14 @@ def _recommend_batch_invariant(kind, facts, offered):
             # D128 body a shorter unit's split also needs at most BI_SPLIT_ROWS_PER_CHUNK live query rows of the grid per
             # chunk: past that the partials cost more than the shorter walk saves.
             if facts.s_q * pack_g <= 128:
+                # The gather warps copy every key one page at a time, so a gathered unit is latency-bound: more CTAs per
+                # unit hide it even past half the SMs once the cache spans enough chunks, within the split workspace budget.
+                # D256 is outside it: its partials are twice as wide, and its gathered split measured slower at pages 2 / 4.
+                gathered = spec.name == _sm100_bi_swap.NAME and facts.page_size in BI_GATHER_PAGES and facts.d_qk <= 128
+                gathered_split = chunks >= BI_GATHER_SPLIT_MIN_CHUNKS and units <= BI_GATHER_SPLIT_MAX_UNITS
+                gathered_split = gathered and gathered_split and bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES
                 rows_fit = owner is not _sm100_bi or units * facts.s_q * pack_g <= BI_SPLIT_ROWS_PER_CHUNK * chunks
-                split_leads = 2 * units <= sms and rows_fit
+                split_leads = (2 * units <= sms and rows_fit) or gathered_split
             else:
                 split_leads = 3 * units <= sms and 4 * chunks >= units
             if split_leads:
