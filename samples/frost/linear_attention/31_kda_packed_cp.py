@@ -17,6 +17,7 @@ from itertools import accumulate
 import torch
 import torch.distributed as dist
 
+from cudnn.linear_attention.frost.engine import check_frost_la_runtime
 from cudnn.linear_attention.ops import kimi_delta_attention
 from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
 
@@ -31,6 +32,19 @@ def run(layout, device):
     tokens = sum(lengths)
     if size != tokens // 64:
         raise ValueError(f"{layout} requires {tokens // 64} ranks, got {size}")
+    # The sample runner skips unsupported hosts. All ranks must take the same
+    # branch before any participant enters collective plan preparation.
+    reason = None
+    try:
+        check_frost_la_runtime("KDA CP")
+    except NotImplementedError as exc:
+        reason = str(exc)
+    reasons = [None] * size
+    dist.all_gather_object(reasons, reason, group=group)
+    if any(reasons):
+        if rank == 0:
+            print(f"[31] SKIP  {next(message for message in reasons if message)}")
+        return
     global_offsets = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32, device="cpu")
     slab = slice(64 * rank, 64 * (rank + 1))
 
@@ -72,7 +86,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--layout", choices=LAYOUTS, default="crossing")
     args = parser.parse_args()
-    if not torch.cuda.is_available() or "LOCAL_RANK" not in os.environ:
+    if not torch.cuda.is_available() or not dist.is_nccl_available() or "LOCAL_RANK" not in os.environ:
         print("[31] SKIP  launch with torchrun on SM100 GPUs")
     else:
         device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
