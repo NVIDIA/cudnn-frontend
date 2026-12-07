@@ -55,7 +55,8 @@ class Ring:
 @dataclass(frozen=True)
 class PagedSource:
     """One operand's rows in a page pool ``(n_pages, page_size, H_kv, head_dim)`` through ``table[batch, page]``; ``n_pages``
-    is the request's live page count (later pages read as zeros)."""
+    is the request's live page count (later pages read as zeros). Pages before ``first_page`` (wholly before a sliding
+    window) also read as zeros: their keys get P = +0, and 0 * NaN from a stale page would still reach O."""
 
     pool: Any
     table: Any
@@ -63,6 +64,7 @@ class PagedSource:
     kv_head: Any
     page_size: int
     head_dim: int
+    first_page: Any = 0
 
 
 def gather_key_stride(warps: int, tile_k: int, bpe: int, tile_n: int) -> int:
@@ -107,7 +109,7 @@ def _page_ids(
     pages = []
     for i in cutlass.range_constexpr(i_lo, i_hi):
         slot = (tile * cutlass.Int32(ring.tile_n) + key0 + cutlass.Int32(i * key_stride)) // cutlass.Int32(src.page_size)
-        live = slot < src.n_pages
+        live = (slot >= cutlass.Int32(src.first_page)) & (slot < src.n_pages)
         pages.append(_select_i32(live, cutlass.Int32(bt[batch_idx, _select_i32(live, slot, cutlass.Int32(0))]), cutlass.Int32(-1)))
     return pages
 
