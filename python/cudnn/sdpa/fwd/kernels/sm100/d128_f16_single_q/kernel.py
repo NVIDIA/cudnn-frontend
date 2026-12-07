@@ -263,7 +263,9 @@ vBufferElems = CFG.TILE_O * CFG.TILE_N
 RAW_KV_ELEMS = max(kBufferElems, vBufferElems) // KV_PACK
 SF_SLOT_BYTES = CFG.TILE_N * max(SF_ROW_K, SF_ROW_V) if NVFP4_KV else 0
 # Raw slots per side: K slot i at i * RAW_KV_ELEMS, V slot i at (RAW_STAGES + i) * RAW_KV_ELEMS; tile t uses slot t % RAW_STAGES.
-RAW_STAGES = int(getattr(CFG, "RAW_STAGES", 1))
+RAW_STAGES = int(getattr(CFG, "RAW_STAGES", 0))
+if LOW_BIT_KV and RAW_STAGES < 1:
+    raise ValueError(f"low-bit K/V needs at least one raw slot per side; got RAW_STAGES={RAW_STAGES}")
 if NVFP4_KV and (CFG.K_SWZ_BYTES != 128 or CFG.V_SWZ_BYTES != 128):
     raise ValueError("NVFP4 K/V: the packed raw tiles use the 32-byte swizzle under the half ring's 128-byte one")
 oBufferElems = CFG.TILE_M * CFG.TILE_O
