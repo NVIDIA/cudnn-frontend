@@ -11,6 +11,8 @@ from cutlass.experimental.cuda import tensor_map as tmap
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16
 from cudnn.frost.tile_dsl.thd import (
     TENSOR_MAP_QWORDS,
+    THD_CU_K_TOTAL_OFF,
+    THD_CU_Q_TOTAL_OFF,
     THD_REMAP_OFF,
     THD_SETUP_THREADS,
     THD_WORK_PREFIX_OFF,
@@ -193,29 +195,10 @@ def setup_thd_d128_kernel(
 setup_thd_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
-@cute.kernel
-def delta_zero_thd_d128_kernel(
-    o: cute.Tensor,
-    do: cute.Tensor,
-    delta: cute.Tensor,
-    dq_accum: cute.Tensor,
-    meta: cute.Tensor,
-    origins: cute.Tensor,
-    n_batch: cutlass.Int32,
-    origin_specs: cutlass.Constexpr,
-    dk_acc: Optional[cute.Tensor] = None,
-    dv_acc: Optional[cute.Tensor] = None,
-):
-    """Eight packed rows per CTA over grid (ceil(T / 8), 1, Hq), T the declared packed total; all lanes participate in the unchanged FP32 dot
-    tree.
-
-    ``dk_acc`` / ``dv_acc`` (dkv_accum = fp32_reduce; ``None`` = dropped, the shipping rendering): the per-KV-head fp32 accumulators are
-    zero-filled over the live kv rows by the blocks whose head index is a kv head (T covers both packed totals)."""
-    block, _, head = cute.arch.block_idx()
-    tid = cute.arch.thread_idx()[0]
-    ptoken = cutlass.Int32(block) * ROWS_PER_CTA + cutlass.Int32(tid // LANES_PER_ROW)
-    column = cutlass.Int64(tid % LANES_PER_ROW) * ELEMENTS_PER_LANE
-    data = cutlass.make_array_view(meta)
+@cute.jit
+def _delta_zero_rows(o, do, delta, dq_accum, data, origins, n_batch, origin_specs: cutlass.Constexpr, dk_acc, dv_acc, head, tid, column, row_block):
+    """One ROWS_PER_CTA-row block of ``delta_zero_thd_d128_kernel``; rows at or past the live total are no-ops."""
+    ptoken = row_block * ROWS_PER_CTA + cutlass.Int32(tid // LANES_PER_ROW)
     batch = thd_token_batch(data, n_batch, n_batch, ptoken)
     start = cutlass.Int32(data[n_batch + batch])
     row = ptoken - start
@@ -260,35 +243,70 @@ def delta_zero_thd_d128_kernel(
             _zero_group_vector(dv_acc, cutlass.Int64(ptoken), head, column)
 
 
-delta_zero_thd_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
-
-
 @cute.kernel
-def cast_dq_thd_d128_kernel(
+def delta_zero_thd_d128_kernel(
+    o: cute.Tensor,
+    do: cute.Tensor,
+    delta: cute.Tensor,
     dq_accum: cute.Tensor,
-    dq_out: cute.Tensor,
     meta: cute.Tensor,
     origins: cute.Tensor,
     n_batch: cutlass.Int32,
-    dq_origin: cutlass.Constexpr[int],
-    io_dtype: cutlass.Constexpr,
+    origin_specs: cutlass.Constexpr,
     dk_acc: Optional[cute.Tensor] = None,
     dv_acc: Optional[cute.Tensor] = None,
-    dk_out: Optional[cute.Tensor] = None,
-    dv_out: Optional[cute.Tensor] = None,
-    dk_origin: cutlass.Constexpr[int] = -1,
-    dv_origin: cutlass.Constexpr[int] = -1,
 ):
-    """Cast compact FP32 dQ once into each external sequence's own native rows.
+    """Eight packed rows per CTA over grid (ceil(T / 8), 1, Hq), T the declared packed total; all lanes participate in the unchanged FP32 dot
+    tree.
 
-    ``dk_acc`` / ``dv_acc`` -> ``dk_out`` / ``dv_out`` (dkv_accum = fp32_reduce; ``None`` = dropped, the shipping rendering): the per-KV-head fp32
-    dK / dV accumulators are converted ONCE to the IO dtype into each output's own ragged-origin rows in the same streaming pass (the blocks
-    whose head index is a kv head) -- the fold launch's job without its read of 2 x Hq / Hkv partials. Grid as ``delta_zero_thd_d128_kernel``."""
+    ``dk_acc`` / ``dv_acc`` (dkv_accum = fp32_reduce; ``None`` = dropped, the shipping rendering): the per-KV-head fp32 accumulators are
+    zero-filled over the live kv rows by the blocks whose head index is a kv head (T covers both packed totals)."""
     block, _, head = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
-    ptoken = cutlass.Int32(block) * ROWS_PER_CTA + cutlass.Int32(tid // LANES_PER_ROW)
     column = cutlass.Int64(tid % LANES_PER_ROW) * ELEMENTS_PER_LANE
     data = cutlass.make_array_view(meta)
+    # The CTA's own row block first, with no wait on the live total. Only a grid capped below the token extent (``dq_accum`` / ``dk_acc``
+    # row extents) reads it and strides over the remaining LIVE rows; a full grid is the unchanged launch.
+    _delta_zero_rows(o, do, delta, dq_accum, data, origins, n_batch, origin_specs, dk_acc, dv_acc, head, tid, column, cutlass.Int32(block))
+    grid_x = cutlass.Int32(cute.arch.grid_dim()[0])
+    extent = cutlass.Int32(dq_accum.shape[1])
+    if cutlass.const_expr(dk_acc is not None):
+        extent = cute.math.max(extent, cutlass.Int32(dk_acc.shape[1]))
+    live_blocks = cutlass.Int32(0)
+    if grid_x * ROWS_PER_CTA < extent:
+        live_rows = cute.math.min(cutlass.Int32(data[THD_CU_Q_TOTAL_OFF(n_batch)]), cutlass.Int32(dq_accum.shape[1]))
+        if cutlass.const_expr(dk_acc is not None):
+            live_rows = cute.math.max(live_rows, cute.math.min(cutlass.Int32(data[THD_CU_K_TOTAL_OFF(n_batch)]), cutlass.Int32(dk_acc.shape[1])))
+        live_blocks = (live_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+    for row_block in cutlass.range(cutlass.Int32(block) + grid_x, live_blocks, grid_x, unroll=1):
+        _delta_zero_rows(o, do, delta, dq_accum, data, origins, n_batch, origin_specs, dk_acc, dv_acc, head, tid, column, row_block)
+
+
+delta_zero_thd_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+
+
+@cute.jit
+def _cast_dq_rows(
+    dq_accum,
+    dq_out,
+    data,
+    origins,
+    n_batch,
+    dq_origin: cutlass.Constexpr,
+    io_dtype: cutlass.Constexpr,
+    dk_acc,
+    dv_acc,
+    dk_out,
+    dv_out,
+    dk_origin: cutlass.Constexpr,
+    dv_origin: cutlass.Constexpr,
+    head,
+    tid,
+    column,
+    row_block,
+):
+    """One ROWS_PER_CTA-row block of ``cast_dq_thd_d128_kernel``; rows at or past the live total are no-ops."""
+    ptoken = row_block * ROWS_PER_CTA + cutlass.Int32(tid // LANES_PER_ROW)
     batch = thd_token_batch(data, n_batch, n_batch, ptoken)
     start = cutlass.Int32(data[n_batch + batch])
     row = ptoken - start
@@ -316,6 +334,68 @@ def cast_dq_thd_d128_kernel(
             kv_start = cutlass.Int32(data[2 * n_batch + 1 + kv_batch])
             _cast_group_vector(dk_acc, dk_out, origins, dk_origin, kv_batch, kv_start, ptoken - kv_start, head, column, io_dtype)
             _cast_group_vector(dv_acc, dv_out, origins, dv_origin, kv_batch, kv_start, ptoken - kv_start, head, column, io_dtype)
+
+
+@cute.kernel
+def cast_dq_thd_d128_kernel(
+    dq_accum: cute.Tensor,
+    dq_out: cute.Tensor,
+    meta: cute.Tensor,
+    origins: cute.Tensor,
+    n_batch: cutlass.Int32,
+    dq_origin: cutlass.Constexpr[int],
+    io_dtype: cutlass.Constexpr,
+    dk_acc: Optional[cute.Tensor] = None,
+    dv_acc: Optional[cute.Tensor] = None,
+    dk_out: Optional[cute.Tensor] = None,
+    dv_out: Optional[cute.Tensor] = None,
+    dk_origin: cutlass.Constexpr[int] = -1,
+    dv_origin: cutlass.Constexpr[int] = -1,
+):
+    """Cast compact FP32 dQ once into each external sequence's own native rows.
+
+    ``dk_acc`` / ``dv_acc`` -> ``dk_out`` / ``dv_out`` (dkv_accum = fp32_reduce; ``None`` = dropped, the shipping rendering): the per-KV-head fp32
+    dK / dV accumulators are converted ONCE to the IO dtype into each output's own ragged-origin rows in the same streaming pass (the blocks
+    whose head index is a kv head) -- the fold launch's job without its read of 2 x Hq / Hkv partials. Grid as ``delta_zero_thd_d128_kernel``."""
+    block, _, head = cute.arch.block_idx()
+    tid = cute.arch.thread_idx()[0]
+    column = cutlass.Int64(tid % LANES_PER_ROW) * ELEMENTS_PER_LANE
+    data = cutlass.make_array_view(meta)
+    # The CTA's own row block first, with no wait on the live total. Only a grid capped below the token extent (``dq_accum`` / ``dk_acc``
+    # row extents) reads it and strides over the remaining LIVE rows; a full grid is the unchanged launch.
+    _cast_dq_rows(
+        dq_accum,
+        dq_out,
+        data,
+        origins,
+        n_batch,
+        dq_origin,
+        io_dtype,
+        dk_acc,
+        dv_acc,
+        dk_out,
+        dv_out,
+        dk_origin,
+        dv_origin,
+        head,
+        tid,
+        column,
+        cutlass.Int32(block),
+    )
+    grid_x = cutlass.Int32(cute.arch.grid_dim()[0])
+    extent = cutlass.Int32(dq_accum.shape[1])
+    if cutlass.const_expr(dk_acc is not None):
+        extent = cute.math.max(extent, cutlass.Int32(dk_acc.shape[1]))
+    live_blocks = cutlass.Int32(0)
+    if grid_x * ROWS_PER_CTA < extent:
+        live_rows = cute.math.min(cutlass.Int32(data[THD_CU_Q_TOTAL_OFF(n_batch)]), cutlass.Int32(dq_accum.shape[1]))
+        if cutlass.const_expr(dk_acc is not None):
+            live_rows = cute.math.max(live_rows, cute.math.min(cutlass.Int32(data[THD_CU_K_TOTAL_OFF(n_batch)]), cutlass.Int32(dk_acc.shape[1])))
+        live_blocks = (live_rows + ROWS_PER_CTA - 1) // ROWS_PER_CTA
+    for row_block in cutlass.range(cutlass.Int32(block) + grid_x, live_blocks, grid_x, unroll=1):
+        _cast_dq_rows(
+            dq_accum, dq_out, data, origins, n_batch, dq_origin, io_dtype, dk_acc, dv_acc, dk_out, dv_out, dk_origin, dv_origin, head, tid, column, row_block
+        )
 
 
 cast_dq_thd_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)

@@ -6,7 +6,7 @@ from functools import partial
 from types import SimpleNamespace
 
 from cudnn.frost.compiled_cache import positional_entry
-from .prepared import ATTRIBUTES, ROLES, BwdLaunchSpec, Operand, _same_geometry
+from .prepared import ATTRIBUTES, ROLES, BwdLaunchSpec, Operand, _same_geometry, origin_min_span
 from .d128_contract import ACCUMULATION_CCS, ACCUMULATION_PARTS, validate_accumulation_scale
 from .d128_grouped_contract import (
     DENSE,
@@ -190,6 +190,7 @@ def compile_plan(api):
 
     b, h, hk = api.batch_size, api.h_q, api.h_kv
     geometry, operands = [], []
+    bound = {port for port, spec in zip(ORIGIN_PORTS, api._thd_origins) if spec is not None} if api.thd else set()
     for role in ROLES[:9]:
         desc = getattr(api, role + "_desc")
         if api.thd:
@@ -216,7 +217,8 @@ def compile_plan(api):
         if span * desc.dtype.itemsize > 2**63 - 1:
             raise NotImplementedError(f"{api._NAME}: grouped {role} exceeds the signed pointer range")
         geometry.append((shape, strides))
-        operands.append(Operand(str(desc.dtype).split(".")[-1], shape, strides, span, 4 if role == "stats" else 16, desc.dtype.itemsize))
+        min_span = origin_min_span(role, span, bound, api.thd_stats_token_major) if api.thd else -1
+        operands.append(Operand(str(desc.dtype).split(".")[-1], shape, strides, span, 4 if role == "stats" else 16, desc.dtype.itemsize, min_span=min_span))
     dtype = cutlass.BFloat16 if api.dtype == torch.bfloat16 else cutlass.Float16
     device = resolve_device(api.q_desc.device)
     cc = compute_capability(device)

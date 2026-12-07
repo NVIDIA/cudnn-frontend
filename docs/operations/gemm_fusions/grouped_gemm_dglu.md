@@ -53,6 +53,14 @@ bounds, and linear offset on both Blackwell and Rubin in dense and discrete
 weight modes. These values are constructor configuration and remain part of
 the backward wrapper's compiled-kernel cache key.
 
+With Torch tensors, the kernel is selected, compiled and launched for the GPU
+that holds the operands, even when another GPU is current, and the caller's
+current device is restored on return. On a host with GPUs of different
+architectures, CuTe DSL's default compile target and its occupancy query follow
+the process's default target, not the operands' GPU, and the call can fail
+with `CUDA_ERROR_NO_BINARY_FOR_GPU`. In that case set `CUTE_DSL_ARCH` to the
+operands' architecture (for example `CUTE_DSL_ARCH=sm_100a`) in that process.
+
 ## BF16 contract
 
 Pass `sfa_tensor=None`, `sfb_tensor=None` (or `sfb_ptrs=None`), and
@@ -443,8 +451,8 @@ h = prob * silu(beta * gate) * (beta * up)
 ```
 
 - `h`: FP8 codes in D's dtype (E4M3 for MXFP8), shape `(valid_m, N, 1)`
-  (or `(valid_m, N)` with canonical layouts), N-major. Each 32-row block of
-  a column is scaled by one E8M0 scale.
+  (or `(valid_m, N)` with canonical layouts), N-major, with a 32-byte aligned
+  data pointer. Each 32-row block of a column is scaled by one E8M0 scale.
 - `sfh_col`: the column scales, a contiguous 1-D E8M0 buffer of
   `valid_m * N / 32` bytes, per expert in the block-scaled MMA scale-factor
   layout of an `N x rows` operand (the layout the FC2 weight gradient reads).
@@ -453,9 +461,9 @@ h = prob * silu(beta * gate) * (beta * up)
   `c` is at byte
   `N*s/32 + (c//128)*4*n + (r//128)*512 + (c%32)*16 + ((c//32)%4)*4 + (r//32)%4`.
 
-Requires SM100/SM103, `act_func="dswiglu"`, `glu_layout="interleaved_32"`,
-FP8 A/B with E8M0 scales and an FP8 D with row and column SFD (MXFP8), and N
-divisible by 128; anything else, including SM107, raises `ValueError`. D_row,
+Requires SM100/SM103 or SM107, `act_func="dswiglu"`, `glu_layout="interleaved_32"`,
+FP8 A/B with E8M0 scales and an FP8 D with E8M0 scales (MXFP8), and N
+divisible by 128; anything else raises `ValueError`. D_row,
 D_col and both SFD planes are byte-equal with and without h. With
 deterministic dprob, dprob agrees with the run without h to FP32 rounding.
 
@@ -844,7 +852,7 @@ in a fixed order already, so only the slots change. On SM100, at the DeepSeek-V3
 Qwen3-2.4T FC2 shapes (EP4 and EP8, 8192 tokens), the flag adds 8-10 us (0.4-1.6%) of GPU time and
 10-19 us (0.6-2.0%) back to back.
 
-### Streaming input (SM100)
+### Streaming input (SM100 and SM107)
 
 The wrapper can run as the consumer of a concurrent backward dispatch that writes dY (`a_tensor`) and, for MXFP8, its
 scales while the GEMM already runs. Keywords, appended at the end of the signature (defaults leave the call and its
@@ -864,9 +872,9 @@ compiled kernel unchanged):
 - `launch_pdl_dependents_at_entry=False`: let the GEMM's own dependent launch at its entry.
 - `compact_sfa_sf_warp=False` (MXFP8 only): take `sfa_tensor` as compact E8M0 rows `[M, K / 32]` (`K % 512 == 0`).
 
-They apply to the SM100 BF16 and MXFP8 kernels with dense weights and `use_dynamic_sched=True`, join the compile-cache
-and memo keys, and raise `NotImplementedError` on Rubin (SM107) and with JAX arrays. Without `use_pdl`,
-`deterministic=True` keeps dprob bitwise independent of the producer's release order. They combine with
+They apply to the SM100 BF16 and MXFP8 kernels and the SM107 (Rubin) block-scaled kernel with dense weights and
+`use_dynamic_sched=True`, join the compile-cache and memo keys, and raise `NotImplementedError` with JAX arrays. Without
+`use_pdl`, `deterministic=True` keeps dprob bitwise independent of the producer's release order. They combine with
 `generate_d_col=False`, which leaves out the column-quantized D and its scales as without them. The contract is in the
 [streaming signal contract](../moe/streaming_signal_contract.md) (sections 1, 4a and 4c). Tests:
 `test/python/gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal.py` and

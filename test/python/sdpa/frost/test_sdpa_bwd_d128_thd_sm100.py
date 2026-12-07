@@ -272,6 +272,22 @@ def test_thd_mha_four_launches_no_allocation_or_host_reads(dtype, causal, monkey
     check_case(case, workspace)
 
 
+@pytest.mark.parametrize("kv_heads", [None, 8], ids=["mha", "grouped"])
+def test_thd_aux_grid_capped_below_capacity(kv_heads):
+    """32 heads and a 2x packed capacity cap the Delta / dQ-cast grids below the live rows, so their CTAs stride over the live total
+    (more live rows than the capped grid covers in one pass, fewer than the capacity)."""
+    _require_accumulation()
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.kernel import AUX_GRID_CTAS, ROWS_PER_CTA
+
+    lens_q, lens_kv = (1500, 1, 1700, 0, 1200, 900), (600, 9, 700, 33, 500, 300)
+    assert AUX_GRID_CTAS // 32 * ROWS_PER_CTA < sum(lens_q) < 2 * sum(lens_q)
+    case = make_case(lens_q, lens_kv, heads=32, kv_heads=kv_heads, stats_layout="HN", envelope=(2048, 1024), capacities=(2 * sum(lens_q), 2 * sum(lens_kv)))
+    graph, _, pack, workspace = _graph_case(case)
+    poison(case, workspace)
+    graph.execute(pack, workspace.tensor)
+    check_case(case, workspace)
+
+
 @pytest.mark.parametrize("layout", ["HN"])
 def test_thd_mha_compile_key_excludes_runtime_metadata(layout, tmp_path, monkeypatch):
     _require_accumulation()
