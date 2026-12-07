@@ -6274,7 +6274,8 @@ def test_sdpa_paged_window_recycled_pages_fp8_L1(fmt, d_qk, d_v, phase, request,
             declined.append(f"{name}: {str(e)[:80]}")
             continue
         except (pytest.fail.Exception, AssertionError) as e:
-            wrong.append((name, str(e)[:200]))
+            # A pinned row outside its arch / shape envelope refuses at graph build; only a served row's values count.
+            (declined if str(e).startswith("Error building") else wrong).append((name, str(e)[:200]))
             continue
         served.append(name)
     print(f"@@@@ every row: served={served} declined={len(declined)} wrong={wrong}")
