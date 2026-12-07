@@ -112,8 +112,8 @@ def summary_support_gates(engine: str, facts, graph) -> None:
 def dense_layout_message(plan_name, ports, offender, rule="must have a stride-1 innermost dim (buffers pass straight to the kernel)") -> str:
     """Name the port behind ``all_dense_layout``'s failing slot. Buffers pass
     straight to the stride-plumbed kernels, so the execute-time rules are a
-    stride-1 innermost dim and, for the operands the kernels fetch through TMA,
-    16-byte aligned outer strides and base; this walk only runs on the way to raising."""
+    stride-1 innermost dim and, for the operands the kernels fetch through TMA (the
+    compiled object's ``tma_ports``), 16-byte aligned outer strides and base; this walk only runs on the way to raising."""
     for slots in ports.values():
         for direction in (slots.inputs, slots.outputs):
             for port, slot in direction.items():
@@ -132,8 +132,10 @@ class FrostLaPlan(CompiledPlan):
     def __init__(self, compiled, *, scalar_beta=False):
         self.compiled = compiled
         self.scalar_beta = scalar_beta
+        self.beta_slot = -1
         self.scalar_beta_slot = -1
         self.ports = None
+        self.tma_indices = []
         self.indices = None
         self.context_size = int(getattr(compiled, "context_size", 0))
 
@@ -155,18 +157,24 @@ class FrostLaPlan(CompiledPlan):
             (slots,) = ports.values()
             names = list(slots.inputs) + list(slots.outputs)
             self.indices = list(slots.inputs.values()) + list(slots.outputs.values())
+            tma_ports = getattr(self.compiled, "tma_ports", frozenset())
+            self.tma_indices = [slot for direction in (slots.inputs, slots.outputs) for port, slot in direction.items() if port in tma_ports]
             if self.scalar_beta:
-                beta = slots.inputs["beta"]
-                # A slot shared with a TMA port still needs the descriptor check.
-                if self.indices.count(beta) == 1:
-                    self.scalar_beta_slot = beta
+                self.beta_slot = slots.inputs["beta"]
+                # A shared slot must also satisfy its other port's dense layout.
+                if self.indices.count(self.beta_slot) == 1:
+                    self.scalar_beta_slot = self.beta_slot
             self.compiled.bind(names)
         ok, offender = variant_pack.all_dense_layout(self.scalar_beta_slot)
         if not ok:
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender))
-        ok, offender = variant_pack.all_tma_layout(self.scalar_beta_slot)
+        ok, offender = variant_pack.all_tma_layout(self.tma_indices, self.beta_slot)
         if not ok:
-            rule = "needs a 16-byte aligned base" if offender == self.scalar_beta_slot else "needs 16-byte aligned outer strides and base (TMA)"
+            rule = (
+                "needs a 16-byte aligned base"
+                if offender == self.beta_slot and offender not in self.tma_indices
+                else "needs 16-byte aligned outer strides and base (TMA)"
+            )
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender, rule))
         views = variant_pack.operands(self.indices)
         workspace = Workspace.over(variant_pack, self.compiled.workspace_size, type(self.compiled).__name__)

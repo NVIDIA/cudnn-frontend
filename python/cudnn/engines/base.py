@@ -197,10 +197,10 @@ class VariantPack:
         ok, offender = self.native.all_dense_layout(scalar_slot)
         return ok, (int(offender) if offender else -1)
 
-    def all_tma_layout(self, scalar_slot=-1):
-        """Check 16-byte base and outer-stride alignment for rank 3 and above.
-        The scalar slot needs only base alignment."""
-        ok, offender = self.native.all_tma_layout(scalar_slot)
+    def all_tma_layout(self, indices, base_only_slot=-1):
+        """Check 16-byte base and outer-stride alignment for rank 3 and above at TMA slots.
+        The optional scalar slot also needs a 16-byte aligned base."""
+        ok, offender = self.native.all_tma_layout(list(indices), base_only_slot)
         return ok, (int(offender) if offender else -1)
 
     @property
