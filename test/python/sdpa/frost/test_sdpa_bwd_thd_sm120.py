@@ -178,7 +178,7 @@ def test_frost_thd_standalone_prefixes_stay_independent(prefix_q, prefix_kv, off
     check_case(case, workspace)
 
 
-@pytest.mark.parametrize("invalid", ["missing_length", "short_length", "stats_dtype", "short_origin", "short_dv", "gradient_alias", "workspace"])
+@pytest.mark.parametrize("invalid", ["missing_length", "short_length", "stats_dtype", "short_origin", "empty_dv", "gradient_alias", "workspace"])
 def test_frost_thd_current_bindings_validate_before_writes(invalid):
     case = make_case((65, 0, 3), (17, 129, 0), stats_layout="HN")
     graph, refs, pack, workspace = _graph_case(case)
@@ -197,8 +197,10 @@ def test_frost_thd_current_bindings_validate_before_writes(invalid):
         pack[refs["stats"]] = case.tensors["stats"].half()
     elif invalid == "short_origin":
         pack[refs["q_ro"]] = case.offsets["q"][:-1]
-    elif invalid == "short_dv":
-        pack[refs["dv"]] = torch.empty(16, dtype=case.dtype, device="cuda")
+    elif invalid == "empty_dv":
+        # A gradient at ragged offsets may hold only the rows below offsets[B], which the host does not read; empty is the
+        # one size it can refuse.
+        pack[refs["dv"]] = torch.empty(0, dtype=case.dtype, device="cuda")
     elif invalid == "gradient_alias":
         pack[refs["dv"]] = case.tensors["dk"]
     else:

@@ -18,12 +18,14 @@ Kernels:
   (`quant/grouped_gemm_quant.py`, FC2 forward) in the output direction (section 4b).
 - dGLU backward on SM100, input direction (section 4a): `MoEGroupedGemmDgluDbiasBf16Kernel` (BF16) and
   `BlockScaledMoEGroupedGemmDgluDbiasKernel` (MXFP8).
-- Rubin (SM107), input direction only (section 4a): the block-scaled GLU twin `BlockScaledMoEGroupedGemmGluKernel` and
-  dGLU twin `BlockScaledMoEGroupedGemmDgluKernel`. The Rubin quant kernel does not take `N_CHUNK` yet.
+- Rubin (SM107): the block-scaled GLU twin `BlockScaledMoEGroupedGemmGluKernel` and dGLU twin
+  `BlockScaledMoEGroupedGemmDgluKernel` in the input direction (section 4a), and the quant twin
+  `BlockScaledMoEGroupedGemmQuantKernel` (`quant/moe_blockscaled_grouped_gemm_quant_rubin.py`) in the output direction
+  (section 4b).
 
 The GLU-forward, dGLU-backward and quant-forward wrappers (`grouped_gemm_glu_wrapper_sm100`,
 `grouped_gemm_dglu_wrapper_sm100`, `grouped_gemm_quant_wrapper_sm100`) take the options as keyword arguments
-(section 4c), on SM107 for the Rubin GLU and dGLU twins too.
+(section 4c), on SM107 for the Rubin GLU, dGLU and quant twins too.
 
 Both directions need `use_dynamic_sched=True`. Every option is off by default; with the defaults the generated code is the
 same as without this feature.
@@ -192,8 +194,8 @@ routing.
 
 On SM100 the block-scaled GLU kernel (FC1 forward) and the BF16 and MXFP8 dGLU kernels (backward) take the input
 direction (4a), and the block-scaled quant kernel (FC2 forward) the output direction (4b). On Rubin (SM107) the
-block-scaled GLU and dGLU twins take the input direction with stock SF atoms or compact SFA rows; the Rubin quant kernel
-is not wired for the output direction yet.
+block-scaled GLU and dGLU twins take the input direction with stock SF atoms or compact SFA rows, and the quant twin the
+output direction.
 
 ### 4a. Input direction: GLU and dGLU kernels
 
@@ -282,7 +284,8 @@ ordinary inputs that must be complete before the GEMM starts.
 
 The SM100 block-scaled quant kernel `BlockScaledMoEGroupedGemmQuantKernel` takes the output direction with the same
 options as the BF16 plain kernel: `streaming_output_notify`, `use_pdl` and `launch_pdl_dependents_at_entry`. Section 3
-holds unchanged, with these limits. The Rubin (SM107) quant kernel does not take these options yet.
+holds unchanged, with these limits. The Rubin (SM107) quant twin (`quant/moe_blockscaled_grouped_gemm_quant_rubin.py`)
+takes the same options with the same contract.
 
 | Item | Contract |
 |---|---|
@@ -295,8 +298,8 @@ holds unchanged, with these limits. The Rubin (SM107) quant kernel does not take
 
 The GLU-forward, dGLU-backward and quant-forward wrappers take the options of sections 4a and 4b as keyword arguments
 appended at the end of their signatures: on SM100 every option, on SM107 (Rubin) the input-direction options of the GLU
-and dGLU twins (section 4a). The defaults leave the call, its compiled kernel and its generated
-code unchanged.
+and dGLU twins (section 4a) and the output-direction options of the quant twin (section 4b). The defaults leave the
+call, its compiled kernel and its generated code unchanged.
 
 | Wrapper | Keywords (defaults) |
 |---|---|
@@ -306,7 +309,7 @@ code unchanged.
 
 | Item | Contract |
 |---|---|
-| backends | SM100 block-scaled GLU (FC1 forward), BF16 and MXFP8 dGLU (backward), block-scaled quant (FC2 forward); SM107 block-scaled GLU and dGLU (the Rubin twins); dense weights, `use_dynamic_sched=True`. The BF16 GLU backend, the SM107 quant wrapper (no `N_CHUNK` yet) and JAX arrays raise `NotImplementedError` naming the options set. Prepared calls (`prepare_grouped_gemm`) reject them too. |
+| backends | SM100 block-scaled GLU (FC1 forward), BF16 and MXFP8 dGLU (backward), block-scaled quant (FC2 forward); SM107 block-scaled GLU, dGLU and quant (the Rubin twins); dense weights, `use_dynamic_sched=True`. The BF16 GLU backend and JAX arrays raise `NotImplementedError` naming the options set. Prepared calls (`prepare_grouped_gemm`) reject them too. |
 | SM107 | The Rubin twins' limits of section 4a hold: `compact_sfa_sf_warp` takes MXFP8 or NVFP4 rows on the GLU and MXFP8 rows on the dGLU (otherwise `ValueError` naming the option); the MXFP8 GLU takes them only with an FP8 D, since with a 16-bit D the SFD outputs of the MXFP8 recipe leave fewer than the 6 A/B stages the rows need (`ValueError`), and the Rubin GLU writes C (`generate_c=True`; without C it raises `NotImplementedError` with or without the options). |
 | workspace | **Caller-owned.** With `streaming_signal_capacity` (or an enabled `streaming_output_notify`) pass `streaming_signal_workspace`: a contiguous CUDA `torch.uint8` tensor on the operands' device, 128-byte aligned, of at least `total_bytes` from the kernel-free `streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)` (quant: `streaming_output_notify_offsets(streaming_output_notify=)`). The wrapper never allocates, resets or keeps it; a wrong one raises `ValueError` before any launch, as does a workspace passed without its option. The caller resets it before every call (`reset_streaming_signal_workspace(..., streaming_signal_capacity=, num_experts=)`); the N_CHUNK `signal[]` resets itself unless `caller_reset` (section 3). Use one workspace per GEMM in flight. |
 | `signal[]` | A view of the workspace at the offsets above, handed to the producer (input) or the consumer (N_CHUNK) zero-copy. |
@@ -402,7 +405,7 @@ Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py` (B
 - `device_layout` requires `streaming_signal_capacity`.
 - Covered today: the BF16 plain and GLU grouped GEMM forward kernels (sections 1-3); the input direction on the
   block-scaled GLU forward kernel and the BF16 and MXFP8 dGLU kernels, SM100 and the Rubin twins (section 4a);
-  `N_CHUNK` on the SM100 block-scaled quant forward kernel with BF16 D (section 4b; not the Rubin quant kernel yet); and
+  `N_CHUNK` on the block-scaled quant forward kernel with BF16 D, SM100 and the Rubin twin (section 4b); and
   all of them through the GLU, dGLU and quant wrappers (section 4c). Other recipes are not wired up yet.
 
 ## 7. BF16 wgrad, input direction

@@ -1304,9 +1304,9 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
             geglu_alpha,
             glu_clamp_max,
             glu_clamp_min,
+            Int32(0) if self.use_streaming_signal_sched else None,
             h_tensor,
             sfh_col_tensor,
-            Int32(0) if self.use_streaming_signal_sched else None,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -2335,16 +2335,16 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
         geglu_alpha: cutlass.Constexpr = 1.702,
         glu_clamp_max: cutlass.Constexpr = 7.0,
         glu_clamp_min: cutlass.Constexpr = -7.0,
+        release_zero_arg: Optional[Int32] = None,
         mH_mnl: Optional[cute.Tensor] = None,
         mSFHCol: Optional[cute.Tensor] = None,
-        release_zero_arg: Optional[Int32] = None,
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation.
 
-        ``mH_mnl`` / ``mSFHCol``: the activation h and its column scales (see ``__call__``), or None.
         ``release_zero_arg``: with the signal scheduler, the release-zero (consume-then-arrive slot release): the host passes
         the literal 0 and its only use is ``release_zero()``; None otherwise.
+        ``mH_mnl`` / ``mSFHCol``: the activation h and its column scales (see ``__call__``), or None.
         """
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = tidx // 32

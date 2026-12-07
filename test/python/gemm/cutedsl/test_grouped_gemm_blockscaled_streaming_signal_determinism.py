@@ -11,8 +11,8 @@ clusters that stop early or never stop, chunk sizes, producer release orders, ne
 scheduler.  The dGLU's trigger variants (``use_pdl``) reject deterministic dprob: their dprob is accumulated atomically,
 so it is left out of the byte comparison and checked against the stock dprob within ``ATOMIC_DPROB_TOLERANCE``.
 
-On SM107 the GLU and MXFP8 dGLU cases run the Rubin twins through the same wrappers (stock SF atoms, or the compact rows
-in the 128-lane SFA TMEM layout), and the "nvfp4_" variants the NVFP4 recipe on the Rubin GLU; the N_CHUNK cases skip.
+On SM107 the quant, GLU and MXFP8 dGLU cases run the Rubin twins through the same wrappers (stock SF atoms, or the
+compact rows in the 128-lane SFA TMEM layout), and the "nvfp4_" variants the NVFP4 recipe on the Rubin GLU.
 The Rubin dGLU takes ``deterministic=True`` as the SM100 one does, so its dprob slots are compared byte for byte too.
 
 Directions: FC2 and FC1 are forward kernels, whose backward is unsupported by contract, not untested; the dGLU is FC1's

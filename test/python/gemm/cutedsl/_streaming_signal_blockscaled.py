@@ -15,8 +15,8 @@ Kinds (K = 512, cluster (2, 1) with the 2-CTA 256 x 256 tile unless ``one_cta``,
   D [rows, 2N] (BF16; the MXFP8 one E4M3 row and column quantized, with their E8M0 scales) and dprob [rows]
   (``deterministic=True``: reduced from per-N-tile slots); the input signal.
 
-On SM107 the same wrappers run the Rubin twins of "glu" and "dglu" (with ``compact_sfa_sf_warp`` they read the compact
-rows in the 128-lane SFA TMEM layout, no SF warp); "quant" skips there (no N_CHUNK yet).  The Rubin dGLU takes
+On SM107 the same wrappers run the Rubin twins of "quant", "glu" and "dglu" (with ``compact_sfa_sf_warp`` the GLU and
+dGLU read the compact rows in the 128-lane SFA TMEM layout, no SF warp).  The Rubin dGLU takes
 ``deterministic=True`` too (one dprob slot per N tile), so dprob is compared byte for byte on both, except with
 ``use_pdl`` (atomic, within ``ATOMIC_DPROB_TOLERANCE``).
 
@@ -68,12 +68,6 @@ ATOMIC_DPROB_TOLERANCE = 1e-5
 
 def is_rubin():
     return tuple(torch.cuda.get_device_capability()) == (10, 7)
-
-
-def require_kind(kind):
-    """Skip what this GPU's GEMM of ``kind`` does not take: on SM107 the quant GEMM's N_CHUNK."""
-    if is_rubin() and kind == "quant":
-        pytest.skip("N_CHUNK on the SM107 (Rubin) quant GEMM is not wired yet")
 
 
 def require_recipe(kind, recipe):
@@ -261,12 +255,9 @@ def discrete_weights(problem):
 class Gemm:
     """One wrapper configuration of ``kind``.  ``options`` are the wrapper's streaming keywords (and any other wrapper
     keyword: the rejection tests); ``clusters`` caps the persistent grid; ``deterministic`` (the dGLU) defaults to True,
-    and to False with ``use_pdl``, whose dprob is then accumulated atomically into the caller's zeroed buffer.  The recipe is the problem's.  ``require=False`` builds a GEMM this GPU does not take (the rejection
-    tests)."""
+    and to False with ``use_pdl``, whose dprob is then accumulated atomically into the caller's zeroed buffer.  The recipe is the problem's."""
 
-    def __init__(self, kind, experts, one_cta=False, clusters=None, require=True, **options):
-        if require:
-            require_kind(kind)
+    def __init__(self, kind, experts, one_cta=False, clusters=None, **options):
         self.kind, self.experts, self.one_cta, self.clusters = kind, experts, one_cta, clusters
         self.use_pdl = bool(options.get("use_pdl"))
         if kind.startswith("dglu"):
@@ -496,12 +487,12 @@ def notify_config(d_cols, chunk, clusters_beside_consumer=1, caller_reset=False)
     )
 
 
-def notify_gemm(experts, d_cols, chunk, one_cta=False, clusters_beside_consumer=1, caller_reset=False, clusters=None, require=True, **options):
+def notify_gemm(experts, d_cols, chunk, one_cta=False, clusters_beside_consumer=1, caller_reset=False, clusters=None, **options):
     """The quant GEMM with N_CHUNK output notify over D's ``d_cols`` columns in chunks of ``chunk``; ``options`` override
     the wrapper keywords (the dependent launch at entry by default; the rejection tests)."""
     options = {"launch_pdl_dependents_at_entry": True, **options}
     notify = notify_config(d_cols, chunk, clusters_beside_consumer, caller_reset)
-    return Gemm("quant", experts, one_cta, clusters, require, streaming_output_notify=notify, **options)
+    return Gemm("quant", experts, one_cta, clusters, streaming_output_notify=notify, **options)
 
 
 def cluster_id(one_cta):

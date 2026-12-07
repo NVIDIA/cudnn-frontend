@@ -354,12 +354,12 @@ def reject_streaming_options(options: dict, where: str) -> None:
 
 
 #: The streaming options each SM107 (Rubin) twin takes through its wrapper: the input signal on the block-scaled GLU and
-#: dGLU (the kernels check the rest: compact SFA rows are MXFP8 or NVFP4 on the GLU, MXFP8 on the dGLU; dense weights,
-#: cluster (2, 1) with the 2-CTA MMA).  The Rubin quant kernel takes none: no N_CHUNK output notify yet.
+#: dGLU, N_CHUNK output notify on the quant GEMM (the kernels check the rest: compact SFA rows are MXFP8 or NVFP4 on the
+#: GLU, MXFP8 on the dGLU; dense weights; the cluster shape).
 RUBIN_STREAMING_OPTION_NAMES = {
     "glu": ("streaming_signal_capacity", "device_layout", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp"),
     "dglu": ("streaming_signal_capacity", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp"),
-    "quant": (),
+    "quant": ("streaming_output_notify", "use_pdl", "launch_pdl_dependents_at_entry"),
 }
 
 

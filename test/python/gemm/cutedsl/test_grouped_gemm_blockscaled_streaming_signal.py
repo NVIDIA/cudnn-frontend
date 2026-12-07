@@ -4,9 +4,9 @@
 """Streaming signal options of the SM100 block-scaled grouped GEMMs, through their wrappers: N_CHUNK output notify on
 the MXFP8 quant GEMM (FC2, ``grouped_gemm_quant_wrapper_sm100``); the input signal on the MXFP8 SwiGLU GEMM (FC1,
 ``grouped_gemm_glu_wrapper_sm100``), with stock SF atoms or ``compact_sfa_sf_warp``, and on the BF16 and MXFP8 dSwiGLU
-GEMMs (``grouped_gemm_dglu_wrapper_sm100``).  On SM107 the GLU and MXFP8 dGLU cases run the Rubin twins through the same
-wrappers (stock SF atoms, or the compact rows in the 128-lane SFA TMEM layout; the N_CHUNK cases skip there).  The
-"nvfp4_" variants run the NVFP4 recipe on the Rubin GLU only.
+GEMMs (``grouped_gemm_dglu_wrapper_sm100``).  On SM107 the quant, GLU and MXFP8 dGLU cases run the Rubin twins through
+the same wrappers (stock SF atoms, or the compact rows in the 128-lane SFA TMEM layout).  The "nvfp4_" variants run the
+NVFP4 recipe on the Rubin GLU only.
 
 The options reorder tiles, wait and count; they never change the tile math, so every output must be raw-byte equal to
 the stock dynamic scheduler's.  Input direction: the producer writes A (dY) and its scales, then releases ``signal[t] =
@@ -421,8 +421,8 @@ def test_pdl_rejected_behind_helper_kernel():
     launch is the GEMM's own helper_kernel (discrete B descriptors, dynamic claim counter reset) the GEMM would read
     them unsynchronized: rejected at construction where the constructor can tell, else (the GLU and quant GEMMs, whose
     helper also depends on ``scheduler_counter``) at trace time.  The input signal and the quant GEMM's own N_CHUNK
-    reset keep use_pdl.  On SM107 the GLU and dGLU are the Rubin twins; the quant GEMM takes no N_CHUNK there."""
-    for kind in ("glu", "dglu_bf16", "dglu") if bs.is_rubin() else ("glu", "dglu_bf16", "dglu", "quant"):
+    reset keep use_pdl.  On SM107 the quant, GLU and dGLU are the Rubin twins."""
+    for kind in ("glu", "dglu_bf16", "dglu", "quant"):
         problem = bs.make_problem(kind, [256, 256, 0, 0])
         discrete = bs.discrete_weights(problem)
         with pytest.raises(ValueError, match="helper_kernel"):
@@ -433,8 +433,6 @@ def test_pdl_rejected_behind_helper_kernel():
                 bs.Gemm(kind, 4, use_pdl=True).call(problem)
             out, _ = bs.Gemm(kind, 4, streaming_signal_capacity=problem["rows"] // bs.ROWS_ALIGNMENT, use_pdl=True)(problem)
             assert not bs.has_nan({"d": out["d"]})
-    if bs.is_rubin():
-        return
     problem = bs.make_problem("quant", [256, 256, 0, 0])
     with pytest.raises(ValueError, match="helper_kernel"):
         bs.Gemm("quant", 4, use_pdl=True).call(problem)
@@ -487,10 +485,9 @@ def test_wrappers_reject_unsupported_streaming_options():
     (NotImplementedError)."""
     from cudnn import grouped_gemm_glu_wrapper_sm100
 
-    if not bs.is_rubin():
-        problem = bs.make_problem("quant", [256, 256, 0, 0])
-        with pytest.raises(ValueError, match="generate_amax=False"):
-            bs.Gemm("quant", 4, use_pdl=True, generate_amax=True).call(problem)
+    problem = bs.make_problem("quant", [256, 256, 0, 0])
+    with pytest.raises(ValueError, match="generate_amax=False"):
+        bs.Gemm("quant", 4, use_pdl=True, generate_amax=True).call(problem)
     problem = bs.make_problem("dglu", [256, 256, 0, 0])
     with pytest.raises(ValueError, match="generate_dbias"):
         bs.Gemm("dglu", 4, use_pdl=True, generate_dbias=True).call(problem)
@@ -517,26 +514,19 @@ def test_wrappers_reject_unsupported_streaming_options():
 
 @pytest.mark.L0
 def test_rubin_wrapper_streaming_options():
-    """The SM107 (Rubin) wrappers take the input signal on the GLU and dGLU twins and reject, naming them, the options a
-    twin does not take: N_CHUNK and its PDL options on the quant GEMM.  The option table is checked on any GPU, the
-    wrapper calls on SM107."""
+    """The SM107 (Rubin) wrappers take the input signal on the GLU and dGLU twins and N_CHUNK with its PDL options on the
+    quant twin, and reject, naming them, the options a twin does not take (the dGLU's ``device_layout``).  The option
+    table is checked on any GPU."""
     from cudnn.gemm.cutedsl.grouped.backend_utils import RUBIN_STREAMING_OPTION_NAMES, reject_rubin_streaming_options
 
     glu = {name: True for name in RUBIN_STREAMING_OPTION_NAMES["glu"]}
     reject_rubin_streaming_options(glu, "glu")
     reject_rubin_streaming_options({name: glu[name] for name in RUBIN_STREAMING_OPTION_NAMES["dglu"]}, "dglu")
+    reject_rubin_streaming_options(dict(streaming_output_notify=object(), use_pdl=True, launch_pdl_dependents_at_entry=True), "quant")
     with pytest.raises(NotImplementedError, match="device_layout: the streaming options are not supported on Rubin"):
         reject_rubin_streaming_options(dict(streaming_signal_capacity=4, device_layout=True), "dglu")
-    with pytest.raises(NotImplementedError, match="streaming_output_notify, use_pdl: the streaming options are not supported on Rubin"):
-        reject_rubin_streaming_options(dict(streaming_output_notify=object(), use_pdl=True), "quant")
-    if not bs.is_rubin():
-        return
-    problem = bs.make_problem("quant", [256, 256, 0, 0])
-    gemm = bs.notify_gemm(4, 1024, 256, require=False)
-    with pytest.raises(NotImplementedError, match="streaming_output_notify"):
-        gemm.call(problem, gemm.new_workspace())
-    with pytest.raises(NotImplementedError, match="use_pdl"):
-        bs.Gemm("quant", 4, require=False, use_pdl=True, generate_amax=False).call(problem)
+    with pytest.raises(NotImplementedError, match="streaming_signal_capacity: the streaming options are not supported on Rubin"):
+        reject_rubin_streaming_options(dict(streaming_signal_capacity=4, use_pdl=True), "quant")
 
 
 def bf16_glu_kwargs(problem):
@@ -667,19 +657,36 @@ class CompiledOnly(Exception):
 @pytest.fixture
 def operand_gpu_not_current(monkeypatch):
     """Operands on one GPU while a GPU of another architecture is current (test_utils.OperandGpuNotCurrent: the real
-    GPU holds the operands, a fake second ordinal is current).  The block-scaled GLU and dGLU compiles also build the
-    kernel object, whose constructor checks the kernel options, and record its class in ``gpus.kernels``; with
+    GPU holds the operands, a fake second ordinal is current).  The block-scaled GLU, dGLU and quant compiles also build
+    the kernel object, whose constructor checks the kernel options, and record its class in ``gpus.kernels``; with
     ``stop=True`` the compile then raises CompiledOnly (nothing is launched)."""
     from test_utils import OperandGpuNotCurrent
     from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
     from cudnn.gemm.cutedsl.grouped.dglu._blockscaled_api import GroupedGemmDgluBlockScaledAPI
     from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
     from cudnn.gemm.cutedsl.grouped.glu._blockscaled_api import GroupedGemmGluBlockScaledAPI
+    from cudnn.gemm.cutedsl.grouped.quant import api as quant_api
 
     def install(operand, current, stop=False):
+        quant_class = quant_api.GroupedGemmQuantSm100
+        quant_compile, quant_kernel_instance = quant_class.compile, quant_class._kernel_instance
         classes = [GroupedGemmGluBlockScaledAPI, GroupedGemmDgluBlockScaledAPI]
-        gpus = OperandGpuNotCurrent(monkeypatch, operand, current, classes, [glu_api, dglu_api])
+        gpus = OperandGpuNotCurrent(monkeypatch, operand, current, [*classes, quant_class], [glu_api, dglu_api, quant_api])
         gpus.kernels = []
+        # The quant API is the public class itself, so its own compile (and device scope) runs; only the dense kernel
+        # compile it ends in is recorded.
+        recorded_quant = quant_class.compile
+        monkeypatch.setattr(quant_class, "compile", quant_compile)
+
+        def kernel_instance(api):
+            kernel = quant_kernel_instance(api)
+            gpus.kernels.append(api._kernel)
+            if stop:
+                raise CompiledOnly
+            return kernel
+
+        monkeypatch.setattr(quant_class, "_kernel_instance", kernel_instance)
+        monkeypatch.setattr(quant_class, "_compile_dense", lambda api, *args: recorded_quant(api))
         for api_class in classes:
 
             def compile(api, recorded=api_class.compile):
@@ -697,8 +704,9 @@ def operand_gpu_not_current(monkeypatch):
 
 def operand_gpu_call(kind, problem, compact):
     """The wrapper and its keywords for ``problem`` (``bs.Gemm.call``'s, without a stream: current_stream=None takes
-    the default stream; the dGLU deterministic)."""
-    from cudnn import grouped_gemm_dglu_wrapper_sm100, grouped_gemm_glu_wrapper_sm100
+    the default stream; the dGLU deterministic; the quant GEMM with N_CHUNK, use_pdl and the dependents at entry)."""
+    from cudnn import grouped_gemm_dglu_wrapper_sm100, grouped_gemm_glu_wrapper_sm100, grouped_gemm_quant_wrapper_sm100
+    from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import streaming_output_notify_offsets
 
     device = problem["a"].device
     kwargs = dict(
@@ -714,8 +722,20 @@ def operand_gpu_call(kind, problem, compact):
         cluster_shape_mn=(2, 1),
         vector_f32=True,
         use_dynamic_sched=True,
-        compact_sfa_sf_warp=compact,
     )
+    if kind == "quant":
+        notify = bs.notify_config(problem["n"], 256)
+        workspace = torch.zeros(streaming_output_notify_offsets(streaming_output_notify=notify)["total_bytes"], device=device, dtype=torch.uint8)
+        kwargs.update(
+            d_dtype=torch.bfloat16,
+            generate_amax=False,
+            streaming_output_notify=notify,
+            streaming_signal_workspace=workspace,
+            use_pdl=True,
+            launch_pdl_dependents_at_entry=True,
+        )
+        return grouped_gemm_quant_wrapper_sm100, kwargs
+    kwargs["compact_sfa_sf_warp"] = compact
     if problem["recipe"] == "mxfp8":
         kwargs["norm_const_tensor"] = torch.ones(1, device=device, dtype=torch.float32)
     if kind == "glu":
@@ -734,10 +754,10 @@ def operand_gpu_call(kind, problem, compact):
 
 def operand_gpu_case(kind, operand):
     """(problem, compact) of a case: the GLU with compact SFA rows (NVFP4 on SM107 operands: the Rubin GLU only; MXFP8
-    on SM100), the dGLU with MXFP8 and stock SF atoms."""
+    on SM100), the dGLU and the quant GEMM with MXFP8 and stock SF atoms."""
     if kind == "glu":
         return bs.make_problem("glu", [256, 0], recipe="nvfp4" if operand == (10, 7) else "mxfp8", require=False), True
-    return bs.make_problem("dglu", [256, 0]), False
+    return bs.make_problem(kind, [256, 0]), False
 
 
 def rubin_kernel(kernel):
@@ -747,13 +767,14 @@ def rubin_kernel(kernel):
 @pytest.mark.L0
 @pytest.mark.parametrize("entry", ["wrapper", "api"])
 @pytest.mark.parametrize("gpus_id", list(OPERAND_GPUS))
-@pytest.mark.parametrize("kind", ["glu", "dglu"])
+@pytest.mark.parametrize("kind", ["glu", "dglu", "quant"])
 def test_block_scaled_glu_runs_on_the_operand_gpu(operand_gpu_not_current, kind, gpus_id, entry):
     """The kernel (Rubin twin or SM100), support checks, compile and default stream follow a_tensor's GPU, not the
     current one, and the caller's current device is restored: SM107 operands take the Rubin GLU with compact NVFP4 SFA
-    rows (which the SM100 kernel rejects) and the Rubin dGLU while an SM100 GPU is current, and the reverse.  "wrapper"
-    calls the wrapper; "api" runs the wrapper's body without the wrapper's own device scope, so the public API classes
-    (GroupedGemmGluSm100 / GroupedGemmDgluSm100) and their block-scaled implementations carry the device themselves."""
+    rows (which the SM100 kernel rejects), the Rubin dGLU and the Rubin quant twin with N_CHUNK while an SM100 GPU is
+    current, and the reverse.  "wrapper" calls the wrapper; "api" runs the wrapper's body without the wrapper's own
+    device scope, so the public API classes (GroupedGemmGluSm100 / GroupedGemmDgluSm100 / GroupedGemmQuantSm100) and the
+    block-scaled implementations carry the device themselves."""
     import inspect
 
     operand, current = OPERAND_GPUS[gpus_id]
@@ -768,7 +789,7 @@ def test_block_scaled_glu_runs_on_the_operand_gpu(operand_gpu_not_current, kind,
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("kind", ["glu", "dglu"])
+@pytest.mark.parametrize("kind", ["glu", "dglu", "quant"])
 def test_block_scaled_glu_on_the_current_gpu_is_detected(operand_gpu_not_current, monkeypatch, kind):
     """The check above detects a kernel chosen on the current GPU: with the operand-device scope turned off, SM107
     operands with an SM100 GPU current get the SM100 kernels, whose constructor rejects compact NVFP4 SFA rows."""
