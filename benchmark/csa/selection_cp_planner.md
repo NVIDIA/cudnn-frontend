@@ -26,6 +26,8 @@ Single node, B300 CP8, BF16 Q/K/weights, 64 index heads, D128, Top-K 512, compre
 
 The short case saves about 0.16 ms on the busiest native kernel path. Even the smallest NCCL sum exceeds that saving. At 262,144 tokens the compute imbalance is large enough to pay for the exchange. The highest per-rank scoring-kernel sum drops from 22.52 to 11.38 ms and the Top-K kernel sum from 7.01 to 4.24 ms. An exploratory 65,536-token case was close to the crossover. The heuristic originally admitted a paired layout at cost 0.942, which took 1.77 ms versus 1.71 ms for contiguous. The 10% margin was fixed before the separate benchmark below.
 
+A second trace at 196,608 tokens compared the selected rank-paired layout on the same inputs as both fixed layouts. Peak per-rank native work was 15.566 ms contiguous, 8.753 ms paired and 8.552 ms zigzag. NCCL kernel residence peaked at 2.336 ms paired and 3.202 ms zigzag. Both redistributions cut the compute tail, and pairing retained more locality.
+
 ## Independent B300 CP8 comparison
 
 The eight packed shapes below were timed without Nsight after fixing the heuristic. Each value is milliseconds per warm selection forward, with nine repetitions, rotating the four modes on identical activations. The baseline uses the native fused indexer from develop through contiguous CP ownership. The best measured value per row includes all four modes.
@@ -43,9 +45,11 @@ The eight packed shapes below were timed without Nsight after fixing the heurist
 
 Summing the eight medians gives 219.78 ms for the heuristic and 214.03 ms for the per-case best, a 2.69% gap. The median per-case gap is 1.22% and the maximum is 4.51%. Fixed contiguous totals 406.50 ms, fixed zigzag 216.29 ms and calibrated auto 230.57 ms. The two largest packs dominate these sums. Fixed zigzag wins the aggregate by 1.61% over the heuristic when expressed as heuristic overhead relative to zigzag. Seven packs select the same layout as the fastest measured mode. At 524,288 tokens rank pairing trails zigzag by 2.29%. Repeated timings of the same layout account for some observed differences, including the largest percentage gap on the near-uniform pack.
 
+A four-layer training check on the 196,608-token pack compared outputs, KL and seven gradients with contiguous. Warm median complete forward/backward time over three repeats was 288.22 ms contiguous, 260.70 ms zigzag and 258.46 ms rank-paired. Caller workspace rose from 512 MiB contiguous to 1,403 MiB paired. Shared scratch was reused across layers.
+
 ## Reproduction
 
-Use `bench_selection_cp_layouts.py` with one `--lengths` list per pack. The benchmark uses shared activations and caller-owned output and scratch, warms each layout, rotates the order, synchronizes every forward, and reports the median of the per-iteration maximum over ranks. The selection measurements exclude preparation, pooling, key gather, attention and backward. The benchmark prints preparation separately. The first preparation in a fresh process can include device initialization.
+Use `bench_selection_cp_layouts.py` with one `--lengths` list per pack. The benchmark uses shared activations and caller-owned output and scratch, warms each layout, rotates the order, synchronizes every forward, and reports the median of the per-iteration maximum over ranks. The selection measurements exclude preparation, pooling, key gather, attention and backward. If a fixed zigzag exceeds the production destination-row cap, the benchmark records the skipped mode and continues timing the feasible layouts. For example, eight four-token documents on CP8 send all 32 zigzag rows to one rank against a cap of eight. The benchmark prints preparation separately. The first preparation in a fresh process can include device initialization.
 
 ```bash
 torchrun --standalone --nproc-per-node=8 benchmark/csa/bench_selection_cp_layouts.py \

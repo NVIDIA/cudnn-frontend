@@ -29,7 +29,15 @@ def benchmark(lengths, args, profile, device, group):
         dist.barrier(group=group)
         torch.cuda.synchronize(device)
         start = time.perf_counter()
-        plans[name] = dsa.prepare_selection_cp(cu, group=group, policy=name if name in ("contiguous", "zigzag") else "auto", **kwargs)
+        try:
+            plans[name] = dsa.prepare_selection_cp(cu, group=group, policy=name if name in ("contiguous", "zigzag") else "auto", **kwargs)
+        except ValueError as error:
+            # Every rank validates the same global layout before exchanging rows.
+            if name != "zigzag" or str(error) != "selected layout exceeds max_tokens_per_rank":
+                raise
+            if rank == 0:
+                print(json.dumps(dict(lengths=lengths, mode=name, skipped=str(error))), flush=True)
+            continue
         torch.cuda.synchronize(device)
         prep[name] = 1000 * (time.perf_counter() - start)
 
