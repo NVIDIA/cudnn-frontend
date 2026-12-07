@@ -819,13 +819,25 @@ def _sm90_d128_tile_mismatch(facts: "ga.SdpaGraphFacts", knobs: "SdpaFwdKnobs") 
     refusal with the knobs' split and packing (config_sm90.d128_graph_decline: config_sm90.d128_decline's exact
     (128, 128) head dims and nothing in config_sm90.D128_NOT_SERVED, then the row's S_q == 1 and unpadded bottom-right
     S_q > S_kv declines)."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, D192_128_FLAVOR, FLAVOR_TILES, d128_graph_decline, d192_128_graph_decline
+    from cudnn.sdpa.fwd.config_sm90 import (
+        D128_FLAVOR,
+        D192_128_FLAVOR,
+        FLAVOR_TILES,
+        MULTI_Q_GEOMETRY,
+        d128_graph_decline,
+        d192_128_graph_decline,
+        multi_q_graph_decline,
+    )
 
-    d192 = (facts.d_qk, facts.d_v) == D192_128_FLAVOR
-    tile_m, tile_n = FLAVOR_TILES[D192_128_FLAVOR if d192 else D128_FLAVOR]
+    shape = (facts.d_qk, facts.d_v)
+    d192 = shape == D192_128_FLAVOR
+    wide = shape in MULTI_Q_GEOMETRY and shape != D128_FLAVOR
+    tile_m, tile_n = FLAVOR_TILES[shape if d192 or wide else D128_FLAVOR]
     if knobs.tile_m not in (None, tile_m) or knobs.tile_n not in (None, tile_n):
-        return f"SM90's {'D192/V128' if d192 else 'D128'} template runs a {tile_m} x {tile_n} tile; requested tile_m={knobs.tile_m}/tile_n={knobs.tile_n}"
-    return (d192_128_graph_decline if d192 else d128_graph_decline)(facts, pack_gqa=knobs.pack_gqa is True, split_kv=knobs.split_kv or 1)
+        name = "D192/V128" if d192 else f"D{shape[0]} multi-Q" if wide else "D128"
+        return f"SM90's {name} template runs a {tile_m} x {tile_n} tile; requested tile_m={knobs.tile_m}/tile_n={knobs.tile_n}"
+    decline = d192_128_graph_decline if d192 else multi_q_graph_decline if wide else d128_graph_decline
+    return decline(facts, pack_gqa=knobs.pack_gqa is True, split_kv=knobs.split_kv or 1)
 
 
 def _has_kv_descale(facts: "ga.SdpaGraphFacts") -> bool:
@@ -6530,6 +6542,7 @@ def _sm90_specs():
     from .kernels.sm90.f16_three_wg.host import lower as three_wg_lower
     from .kernels.sm90.d128_f16_multi_q.host import lower as d128_lower
     from .kernels.sm90.d192x128_f16_multi_q.host import lower as d192_128_lower
+    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_GEOMETRY
 
     legacy = _sm90_spec().capabilities
     specs = []
@@ -6552,13 +6565,19 @@ def _sm90_specs():
             dim = 64 if owner is _sm90_d64_owner else 128
             shape = (192, 128) if owner is _sm90_d192_128_owner else (dim, dim)
             tile_m, tile_n = (_sm90_d192_128_owner.QUERY_TILE, _sm90_d192_128_owner.KV_TILE) if owner is _sm90_d192_128_owner else (dim, dim)
+            shapes, tiles_n = frozenset({shape}), ()
+            if owner is _sm90_d128_owner:
+                # The multi-Q body's wide geometries, each on its own KV tile (config_sm90.MULTI_Q_GEOMETRY).
+                shapes = frozenset(MULTI_Q_GEOMETRY)
+                tiles_n = tuple((key, frozenset({geometry[0]})) for key, geometry in sorted(MULTI_Q_GEOMETRY.items()))
             capabilities = replace(
                 capabilities,
-                d_shapes=frozenset({shape}),
+                d_shapes=shapes,
                 d_pad_multiple=0,
                 d_envelope_floors=(),
                 tile_ms=frozenset({tile_m}),
-                tile_ns=frozenset({tile_n}),
+                tile_ns=frozenset({tile_n} | {geometry[0] for geometry in MULTI_Q_GEOMETRY.values()} if owner is _sm90_d128_owner else {tile_n}),
+                tile_ns_by_d_shape=tiles_n,
                 pack_gqa_partial_d_shapes=None,
                 pack_gqas=frozenset({False}),
                 split_kv_supported=False,

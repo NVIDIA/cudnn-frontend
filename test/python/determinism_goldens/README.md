@@ -781,6 +781,21 @@ reorder and insertion carry each request's lengths. Command, from `test/python`:
 (cc 9.0), cuDNN 9.28.1.4, CuTe DSL 4.8.0: 8 passed. H200 has not run the
 `lengths` cases.
 
+2026-12-07: a `dims` parametrization adds the multi-Q body's exact D192 and D256
+geometries (engine 20541 under `TILE_M=128`, `sm90/d128_f16_multi_q/kernel.py`,
+128 x 64 tile) beside D192/V128, 24 cases in all. Each geometry runs the record
+the adapter ships (D192 overlapped, persistent when dense; D256 the v1 loop),
+and its `lengths` cases straddle the 64-key tile (300/65, 129/63, 257/128).
+`test_multi_q_wide_kv_ring_warm_stress` in `sdpa/frost/test_sdpa_fwd_d128_sm90.py`
+(2 L0 cases) stresses each geometry's K/V ring (about 3,900 refills per launch)
+against the other loop's bytes: 0 wrong of 256 warm and 256 poisoned launches
+each, the control reproducing; at one thread block per SM the zero bounds little.
+Commands, from `test/python`:
+`CUBLAS_WORKSPACE_CONFIG=:4096:8 pytest -n0 -m L0 -rs sdpa/frost/test_sdpa_fwd_d192x128_sm90_determinism.py`
+(24 passed) and `pytest -n0 -rs sdpa/frost/test_sdpa_fwd_d128_sm90.py -k wide_kv_ring`
+(2 passed). H100 NVL (cc 9.0, 132 SMs), cuDNN 9.29.0, PyTorch 2.14.1+cu130,
+CuTe DSL 4.8.0. Other SM90 parts are unverified for the new geometries.
+
 ### H100 SM90 BF16 grouped GEMM determinism (2026-11-22)
 
 Forward and dgrad have no golden record. Replay, batch invariance and warm stress cover both

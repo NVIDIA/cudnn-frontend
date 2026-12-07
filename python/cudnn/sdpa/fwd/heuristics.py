@@ -4408,7 +4408,7 @@ def select_sm90_geometry(facts, knobs):
         return native.Geometry()
     if d192_128.in_domain(facts) and knobs.tile_m == d192_128.QUERY_TILE:
         return d192_128.Geometry()
-    return d128.Geometry() if 128 in (knobs.tile_m, knobs.tile_n) else three_wg.Geometry()
+    return d128.geometry(facts) if 128 in (knobs.tile_m, knobs.tile_n) else three_wg.Geometry()
 
 
 def select_sm100_d192_half_geometry(facts, knobs):

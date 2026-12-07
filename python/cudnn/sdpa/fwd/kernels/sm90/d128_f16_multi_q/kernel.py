@@ -455,9 +455,7 @@ class SM90FusedMultiHeadAttentionForward:
         if head_dims not in MULTI_Q_GEOMETRY:
             raise ValueError(f"prefill_d128_f16_sm90: no geometry for head dims {head_dims}; served: {sorted(MULTI_Q_GEOMETRY)}")
         self.HEAD_QK, self.HEAD_V = head_dims
-        self.KV_TILE, self.KV_STAGES, overlap_fits = MULTI_Q_GEOMETRY[head_dims]
-        if intra_wg_overlap and not overlap_fits:
-            raise ValueError(f"prefill_d128_f16_sm90: head dims {head_dims} run the v1 loop only; intra_wg_overlap does not fit the register budget")
+        self.KV_TILE, self.KV_STAGES, _ = MULTI_Q_GEOMETRY[head_dims]
         if head_dims != D128_FLAVOR and (has_bias or batch_invariant):
             raise ValueError(f"prefill_d128_f16_sm90: bias and the batch-invariant class are (128, 128) only; got head dims {head_dims}")
         _, h_q, h_kv, _, _ = shape

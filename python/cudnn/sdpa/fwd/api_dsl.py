@@ -42,6 +42,10 @@ from cudnn.sdpa.fwd.config_sm90 import (
     BAND_COORDINATE_LIMIT as _SM90_BAND_COORDINATE_LIMIT,
     D128_FLAVOR as _SM90_D128_FLAVOR,
     D192_128_FLAVOR as _SM90_D192_128_FLAVOR,
+    D192_FLAVOR as _SM90_D192_FLAVOR,
+    D256_FLAVOR as _SM90_D256_FLAVOR,
+    FLAVOR_PINNED_ONLY as _SM90_FLAVOR_PINNED_ONLY,
+    MULTI_Q_GEOMETRY as _SM90_MULTI_Q_GEOMETRY,
     D128_CLAIM_NATURAL as _SM90_D128_CLAIM_NATURAL,
     D128_CLAIM_OFF as _SM90_D128_CLAIM_OFF,
     D128_CLAIM_WORKSPACE_BYTES as _SM90_D128_CLAIM_WORKSPACE_BYTES,
@@ -506,6 +510,8 @@ _SM90_KERNEL_FILES = {
     _SM90_D512_FLAVOR: "sm90/f16_three_wg/kernel.py",
     _SM90_D128_FLAVOR: "sm90/d128_f16_multi_q/kernel.py",
     _SM90_D192_128_FLAVOR: "sm90/d192x128_f16_multi_q/kernel.py",
+    _SM90_D192_FLAVOR: "sm90/d128_f16_multi_q/kernel.py",
+    _SM90_D256_FLAVOR: "sm90/d128_f16_multi_q/kernel.py",
 }
 
 
@@ -592,7 +598,9 @@ def _sm90_d128_persistence(flavor: tuple[int, int], causal: bool) -> tuple[bool,
     walk = D128_PERSISTENT_CAUSAL_WALK
     if type(walk) is not int or walk not in (0, 1, 2):
         raise ValueError(f"api_dsl.D128_PERSISTENT_CAUSAL_WALK must be 0, 1 or 2; got {walk!r}")
-    persistent = flavor == _SM90_D128_FLAVOR and D128_INTRA_WG_OVERLAP and D128_PERSISTENT and (not causal or walk > 0)
+    # The wider multi-Q geometries persist on non-causal plans only: the causal walk's plan reads D128's tile.
+    overlap = flavor in _SM90_MULTI_Q_GEOMETRY and _SM90_MULTI_Q_GEOMETRY[flavor][2] and D128_INTRA_WG_OVERLAP
+    persistent = overlap and D128_PERSISTENT and (not causal or (walk > 0 and flavor == _SM90_D128_FLAVOR))
     return persistent, int(persistent and causal and walk == 2)
 
 
@@ -6221,13 +6229,16 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         pool = tuple(
             flavor
             for flavor in _SM90_FLAVORS
-            if flavor in _SM90_KERNEL_FILES and self.tile_m in (None, _SM90_FLAVOR_TILES[flavor][0]) and self.tile_n in (None, _SM90_FLAVOR_TILES[flavor][1])
+            if flavor in _SM90_KERNEL_FILES
+            and self.tile_m in (None, _SM90_FLAVOR_TILES[flavor][0])
+            and self.tile_n in (None, _SM90_FLAVOR_TILES[flavor][1])
+            and (flavor not in _SM90_FLAVOR_PINNED_ONLY or self.tile_m == _SM90_FLAVOR_TILES[flavor][0])
             # The batch-invariant class runs the three-warpgroup body, or the D128 body when its 128 tile is pinned.
             and (not self.batch_invariant or flavor == _SM90_D512_FLAVOR or self.tile_m == 128)
         )
         selected_kernel = getattr(self, "_selected_kernel", None)
         self.flavor = selected_kernel.flavor if selected_kernel is not None else _sm90_pick_flavor(d_qk, d_v, pool, declared)
-        if pool and _SM90_D512_FLAVOR not in pool and self.flavor == _SM90_D512_FLAVOR and _sm90_d128_decline(d_qk, d_v) is None:
+        if _SM90_D128_FLAVOR in pool and _SM90_D512_FLAVOR not in pool and self.flavor == _SM90_D512_FLAVOR and _sm90_d128_decline(d_qk, d_v) is None:
             # At (128, 128) the pinned tile names the D128 template, refused with the feature it does not serve. Other
             # head dims keep the D512 body and meet its tile refusal below ("tiles other than 64/64").
             self._not_implemented_error_if(True, f"SM90 SDPA: {_sm90_d128_decline(d_qk, d_v, declared)}")
@@ -6464,7 +6475,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             seq_kv_lens_present=self.seq_kv_lens_present,
             page_size=self.paged_page_size,
             # D192/V128 has only the overlapped loop; D128's overlap switch is read at call time (module constant above).
-            intra_wg_overlap=self.flavor == _SM90_D192_128_FLAVOR or (self.flavor == _SM90_D128_FLAVOR and D128_INTRA_WG_OVERLAP and not self.batch_invariant),
+            intra_wg_overlap=self.flavor == _SM90_D192_128_FLAVOR
+            or (self.flavor in _SM90_MULTI_Q_GEOMETRY and _SM90_MULTI_Q_GEOMETRY[self.flavor][2] and D128_INTRA_WG_OVERLAP and not self.batch_invariant),
             # D128 only: the persistent-loop switch and, on a causal plan, its walk. The class's D128 placement is the
             # one-tile v1 loop.
             persistent=persistent and not self.batch_invariant,
