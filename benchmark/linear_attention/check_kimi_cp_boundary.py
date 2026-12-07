@@ -90,7 +90,6 @@ def main():
     dist.init_process_group("nccl", device_id=torch.device("cuda", local_rank))
     rank = dist.get_rank()
     n = total // size
-    xs, dy = make_inputs(n, heads, rank, stress=True)
     auto = None
     if a.recipe is not None:
         base = make_plan(cu, "auto")
@@ -102,6 +101,14 @@ def main():
         base = make_plan(cu, "boundary")
         opt = {"pieces_per_rank": 2} if a.small else {}
         candidate = _prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary", **opt)
+        interior = candidate.doc_boundary.middle_run(heads)
+        pieces = torch.tensor(0 if interior is None else interior.cu.numel() - 1, dtype=torch.int32, device=candidate.cu.device)
+        dist.all_reduce(pieces, op=dist.ReduceOp.MAX, group=candidate.group)
+        if pieces.item() < 2:
+            candidate.close()
+            base.close()
+            dist.destroy_process_group()
+            p.error("--middle requires at least one interior rank with two or more pieces for this layout and head count")
     else:
         base = make_plan(cu, "separate" if a.compare_p2p else "pieces")
         if a.auto:
@@ -110,6 +117,7 @@ def main():
             candidate = _prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary", boundary_split=fraction)
         else:
             candidate = make_plan(cu, "auto" if a.compare_p2p else "boundary")
+    xs, dy = make_inputs(n, heads, rank, stress=True)
     old, new = apply(xs, dy, base), apply(xs, dy, candidate)
     rms = full_errors(old, new)
     repeat = check_frames(xs, dy, candidate, new) if a.small else None

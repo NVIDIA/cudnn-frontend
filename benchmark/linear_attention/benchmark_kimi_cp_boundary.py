@@ -176,7 +176,7 @@ def main():
     comparison.add_argument("--reference", action="store_true", help="Time the develop rank-summary reference and the public automatic plan independently")
     comparison.add_argument("--auto", action="store_true", help="Compare the automatic plan with the fixed two-piece plan")
     comparison.add_argument("--tune", action="store_true", help="Select explicit prepare options on one extra round, then validate against every candidate")
-    p.add_argument("--profile", action="store_true")
+    comparison.add_argument("--profile", action="store_true", help="Profile only the fixed document-boundary route")
     comparison.add_argument("--local-control", action="store_true", help="Time ordinary local packed KDA on a boundary-aligned layout")
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args()
@@ -185,8 +185,6 @@ def main():
         p.error("launch with four or eight ranks using torchrun")
     if min(a.steps, a.repeats, a.heads, a.tokens) < 1 or a.tokens % size:
         p.error("dimensions and repeat counts must be positive with global tokens divisible by the CP size")
-    if (a.tune or a.compare_middle or a.local_control) and a.profile:
-        p.error("multi-schedule comparisons require unprofiled timings")
     bounds = offsets(a.case, a.tokens // 4) if a.offsets is None else json.loads(a.offsets.read_text())
     if not isinstance(bounds, list) or len(bounds) < 2 or bounds[0] != 0 or any(type(x) is not int for x in bounds):
         p.error("expected integer offsets starting at zero")

@@ -2025,13 +2025,15 @@ The impulse uses exactly representable inputs and closed-form expected values fo
 
 On B200 with PyTorch 2.11.0+cu130, CUDA 13.0 and CuTeDSL 4.8.1, revision `d2b66ed8c` (2026-12-07) passed all 36 tests on each of four CP4 ranks and each of eight CP8 ranks. On the same packed layout, the suite injects half- and quarter-slab choices and checks byte replay against independently prepared fixed plans. The unmodified selector is checked numerically against rank summaries. Grouped K/V outputs and gradients are checked against the independent FP64 recurrence. The tests also exercise odd token cuts with misaligned BF16 and FP16 beta, isolated and overlapping forward frames, a delayed producer and a consumer on a second stream, rank-local preparation failures and fragmented-checkpoint planning.
 
+The original qualification log did not capture the native compiler path or driver. A subsequent probe of the B200 regression environment on 2026-12-07 found driver 580.95.05 and PyTorch 2.11.0+cu130. The virtual environment contained `nvidia-cutlass-dsl` and its `-libs-base`, `-libs-core`, `-libs-cu12` and `-libs-cu13` distributions at 4.8.1. The system site-packages also exposed the DSL, base and cu13 distributions at 4.5.1. After importing Cutlass, the process mapped `$VIRTUAL_ENV/lib/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/_mlir/_mlir_libs/_cutlass_ir.cu13.cpython-312-x86_64-linux-gnu.so`. The loaded `cutlass.base_dsl.version_info.CUDA_VERSION.major` and `.minor` were 13 and 4.
+
 The 1,048,576-token harness additionally checked CP4 `mixed96` and CP8 `short256` with 64 heads. For the output and all five gradients, both layouts had zero full-tensor RMS difference from two-piece AllGather and byte-identical replay against the selected fixed schedule. The largest relative RMS error against FP64 across the sampled windows on the first two heads was 0.00425 or less for both layouts.
 
 From `test/python`, run the following commands with the FROST engines enabled.
 
 ```bash
-torchrun --standalone --nproc-per-node=4 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py linear_attention/frost/test_kda_execution.py::test_grouped_kv_cp_backward_summary
-torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py linear_attention/frost/test_kda_execution.py::test_grouped_kv_cp_backward_summary
+torchrun --standalone --nproc-per-node=4 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py
+torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py
 ```
 
 ### KDA compact batch-invariant workspace — B300, 2026-11-13–14

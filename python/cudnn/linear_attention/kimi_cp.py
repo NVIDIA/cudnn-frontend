@@ -3,6 +3,9 @@
 
 """Experimental explicit distributed KDA. Ranks call forward/backward in matching order."""
 
+import hashlib
+import sys
+from array import array
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 
@@ -139,7 +142,7 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group):
     document offsets, strictly increasing from zero to the global token count.
     Set the current CUDA device before calling. Preparation initializes the
     communicator, selects a schedule from the layout and collectively confirms
-    that every rank built its plan. Interior neighbor shards select their local
+    that every rank built its plan with matching offsets. Interior neighbor shards select their local
     cuts using the head count of each forward. Close the plan after its last
     explicit backward.
     """
@@ -148,21 +151,31 @@ def prepare_kda_cp(global_cu_seqlens_cpu, cp_group):
 
 def _prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, strategy=None, pieces_per_rank=None, boundary_split=None):
     """Shared preparation with schedule overrides for benchmarks and reference checks."""
-    # Reuse the setup collective to agree on readiness before any rank can enter
-    # forward. A recoverable local allocation/build error propagates after the
-    # vote, preserving its original traceback on the failing rank.
-    ready = torch.zeros((), dtype=torch.int32, device="cuda")
+    # Reserve the NCCL vote before building the route so a local preparation
+    # failure can still participate. The first byte is the success flag.
+    size = dist.get_world_size(cp_group)
+    vote = torch.zeros((size + 1, 17), device="cuda", dtype=torch.uint8)
+    local, gathered = vote[:1], vote[1:]
     try:
         strategy = _prepare_strategy(strategy, pieces_per_rank, boundary_split)
         if global_cu_seqlens_cpu.device.type != "cpu" or global_cu_seqlens_cpu.ndim != 1 or global_cu_seqlens_cpu.dtype not in (torch.int32, torch.int64):
             raise ValueError("expected 1D CPU integer document offsets")
-        plan = _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, boundary_split)
-        ready.fill_(1)
+        bounds = global_cu_seqlens_cpu.tolist()
+        plan = _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split)
+        # Equal offsets in either supported integer dtype have the same signature.
+        offsets = array("q", bounds)
+        if sys.byteorder != "little":
+            offsets.byteswap()
+        signature = hashlib.blake2b(repr((strategy, pieces_per_rank, boundary_split)).encode("ascii"), digest_size=16)
+        signature.update(offsets)
+        local.copy_(torch.tensor([[1, *signature.digest()]], dtype=torch.uint8, device="cpu"))
     finally:
-        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=cp_group)
-        all_ready = ready.item()
-    if not all_ready:
+        dist.all_gather_into_tensor(gathered, local, group=cp_group)
+    reports = gathered.tolist()
+    if any(report[0] == 0 for report in reports):
         raise RuntimeError("KDA CP preparation failed on another rank")
+    if any(report != reports[0] for report in reports[1:]):
+        raise ValueError("KDA CP ranks must supply identical document offsets and preparation options")
     return plan
 
 
@@ -182,12 +195,11 @@ def _prepare_strategy(strategy=None, pieces_per_rank=None, boundary_split=None):
     return strategy
 
 
-def _prepare_local(global_cu_seqlens_cpu, cp_group, strategy, pieces_per_rank, boundary_split):
+def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
     from .frost.engine import check_frost_la_runtime
 
     check_frost_la_runtime("KDA CP")
     size, rank = dist.get_world_size(cp_group), dist.get_rank(cp_group)
-    bounds = global_cu_seqlens_cpu.tolist()
     layout = Layout.from_bounds(bounds, size, rank)
     if layout.offsets[-1] > torch.iinfo(torch.int32).max:
         raise ValueError("local token slab exceeds int32 offsets")
@@ -353,7 +365,7 @@ def _aligned_thd(tensor):
     # A contiguous view may still have a misaligned storage offset.
     unit = 16 // tensor.element_size()
     strides = tensor.stride()
-    if tensor.data_ptr() % 16 or strides[-1] != 1 or 0 in strides or any(n > 1 and s % unit for n, s in zip(tensor.shape[:-1], strides[:-1])):
+    if tensor.data_ptr() % 16 or strides[-1] != 1 or 0 in strides or any(s % unit for s in strides[:-1]):
         return tensor.clone(memory_format=torch.contiguous_format)
     return tensor
 

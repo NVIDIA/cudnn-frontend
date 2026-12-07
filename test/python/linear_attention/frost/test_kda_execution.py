@@ -4,7 +4,6 @@
 """KDA execution and output-layout regressions through the public ops and graph API."""
 
 import math
-import os
 
 import pytest
 import torch
@@ -74,62 +73,6 @@ def test_kda_retains_history_under_tiny_channel_gates():
     relative_l2 = ((observed - expected).square().mean() / expected.square().mean()).sqrt().item()
     assert relative_l2 < 0.03, f"history under tiny channel gates was lost: relative L2 {relative_l2:.5f}"
     assert alpha**16 < math.exp(-10), "every fixed channel's gate product over a chunk must be negligible"
-
-
-def test_grouped_kv_cp_backward_summary():
-    """Exercise the rank summary on one GPU and interior document summaries under four-rank torchrun."""
-    import torch.distributed as dist
-    from linear_attention.reference_kda import kda_reference
-    from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
-    from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
-
-    if not dist.is_nccl_available():
-        pytest.skip("requires NCCL")
-    device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", torch.cuda.current_device())))
-    torch.cuda.set_device(device)
-    own_group = not dist.is_initialized()
-    if own_group:
-        if "RANK" in os.environ:
-            store, rank, size = next(dist.rendezvous("env://"))
-            # Other distributed tests can reuse torchrun's store in the same process.
-            store = dist.PrefixStore("test_grouped_kv_cp_backward_summary", store)
-        else:
-            store, rank, size = dist.HashStore(), 0, 1
-        dist.init_process_group("nccl", store=store, rank=rank, world_size=size, device_id=device)
-    try:
-        size, rank = dist.get_world_size(), dist.get_rank()
-        case = make_case(
-            "kda", torch.bfloat16, seq_lens=[19, 64 * size - 19], H=4, HK=2, HV=2, K=128, V=128, gate_dtype=torch.float32, beta_dtype=torch.float32
-        )
-        inputs = list(thd_tensors(case))
-        for x in inputs:
-            dist.broadcast(x, src=0)
-        leaves = [x.detach().double().requires_grad_() for x in inputs]
-        full, _ = kda_reference(*(x.unsqueeze(0) for x in leaves), cu_seqlens=case.cu)
-        reference = full.squeeze(0)
-        dy = torch.randn(reference.shape, device=device, dtype=inputs[0].dtype)
-        dist.broadcast(dy, src=0)
-        expected = (reference, *torch.autograd.grad(reference, leaves, dy.double()))
-        slab = slice(64 * rank, 64 * (rank + 1))
-        local = [x.detach()[slab] for x in inputs]
-        for options in ({}, {"strategy": "baseline"}, {"pieces_per_rank": 2}, {"strategy": "doc_boundary"}):
-            plan = _prepare_kda_cp(case.cu.cpu(), dist.group.WORLD, **options) if options else prepare_kda_cp(case.cu.cpu(), dist.group.WORLD)
-            try:
-                output, saved = kda_cp_forward(*local, plan=plan, checkpoint_every_n_tokens=16)
-                actual = (output, *kda_cp_backward(dy[slab], saved))
-                errors = []
-                for value, ref in zip(actual, expected, strict=True):
-                    target = ref.detach()[slab].float()
-                    error = (value.float() - target).norm() / target.norm().clamp_min(1e-12) if value.shape == target.shape else target.new_tensor(float("inf"))
-                    errors.append(error)
-                worst = torch.stack(errors)
-                dist.all_reduce(worst, op=dist.ReduceOp.MAX)
-                assert (worst <= worst.new_tensor([0.02] + [0.05] * 5)).all(), (options, worst.tolist())
-            finally:
-                plan.close()
-    finally:
-        if own_group:
-            dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("heads", [(1, 1, 2), (2, 2, 1)], ids=["fold_qk", "fold_v"])

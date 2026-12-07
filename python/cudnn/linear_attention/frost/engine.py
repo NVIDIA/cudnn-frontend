@@ -23,6 +23,9 @@ def check_frost_la_runtime(engine: str) -> None:
     if buffers.cutedsl_too_old(version):
         want = ".".join(str(v) for v in buffers.CUTEDSL_MIN_VERSION)
         raise NotImplementedError(f"{engine} requires nvidia-cutlass-dsl >= {want}; found {version[1]}")
+    target_error = buffers.cutedsl_arch_requirement_error(divmod(sm, 10))
+    if target_error:
+        raise NotImplementedError(f"{engine}: {target_error}")
 
 
 def frost_la_gate(engine: str, facts, op: str) -> None:

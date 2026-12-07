@@ -17,7 +17,8 @@ def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tok
 
     Each rank supplies local Q/K/V as [T, H, 128] in the same FP16 or BF16
     dtype. Hout is max(Hq, Hv), the smaller count must divide the larger and
-    Hk must equal Hq or Hv. Log gates [T, Hout, 128] accept FP16, BF16 or FP32.
+    Hk must equal Hq or Hv. Hout must match across CP ranks.
+    Log gates [T, Hout, 128] accept FP16, BF16 or FP32.
     Activated beta [T, Hout] accepts the Q dtype or FP32. Half-precision
     beta with odd Hout uses FP32 storage for four-byte-aligned token cuts.
     Aligned THD views are retained. Incompatible views are packed before communication. The newly allocated

@@ -144,16 +144,19 @@ def test_middle_pieces():
 
 @contextmanager
 def _collective_checks(group):
-    """Report local assertion failures on every rank before starting the next collective."""
+    """Share local check failures before any rank starts the next collective."""
     import torch.distributed as dist
 
-    failure = None
+    failure = error = None
     try:
         yield
-    except AssertionError as exc:
-        failure = f"rank {dist.get_rank(group)}: {exc}"
+    except (Exception, pytest.fail.Exception) as exc:
+        error = exc
+        failure = f"rank {dist.get_rank(group)}: {type(exc).__name__}: {exc}"
     failures = [None] * dist.get_world_size(group)
     dist.all_gather_object(failures, failure, group=group)
+    if error is not None and not isinstance(error, AssertionError):
+        raise error
     assert not any(failures), "\n".join(message for message in failures if message)
 
 
@@ -233,6 +236,75 @@ def _require_cp_frost(q, k, v, g, beta):
 
 
 @pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+def test_grouped_kv_cp_backward_summary_frost():
+    """Check all CP routes against a grouped-KV FP64 recurrence on one or more ranks."""
+    import os
+
+    import torch.distributed as dist
+    from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
+    from cudnn.ops import kda_cp_backward, kda_cp_forward, prepare_kda_cp
+
+    if not torch.cuda.is_available() or not dist.is_nccl_available():
+        pytest.skip("requires CUDA and NCCL")
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]) if "LOCAL_RANK" in os.environ else torch.cuda.current_device())
+    torch.cuda.set_device(device)
+    own_group = not dist.is_initialized()
+    if own_group:
+        if "RANK" in os.environ:
+            store, rank, size = next(dist.rendezvous("env://"))
+            # Other distributed tests can reuse torchrun's store in the same process.
+            store = dist.PrefixStore("test_grouped_kv_cp_backward_summary", store)
+        else:
+            store, rank, size = dist.HashStore(), 0, 1
+        dist.init_process_group("nccl", store=store, rank=rank, world_size=size, device_id=device)
+    try:
+        _require_cp_runtime(device)
+        from linear_attention.reference_kda import kda_reference
+        from linear_attention.test_la import make_case, thd_tensors
+
+        size, rank = dist.get_world_size(), dist.get_rank()
+        case = make_case(
+            "kda", torch.bfloat16, seq_lens=[19, 64 * size - 19], H=4, HK=2, HV=2, K=128, V=128, gate_dtype=torch.float32, beta_dtype=torch.float32
+        )
+        inputs = list(thd_tensors(case))
+        for x in inputs:
+            dist.broadcast(x, src=0)
+        leaves = [x.detach().double().requires_grad_() for x in inputs]
+        full, _ = kda_reference(*(x.unsqueeze(0) for x in leaves), cu_seqlens=case.cu)
+        reference = full.squeeze(0)
+        dy = torch.randn(reference.shape, device=device, dtype=inputs[0].dtype)
+        dist.broadcast(dy, src=0)
+        expected = (reference, *torch.autograd.grad(reference, leaves, dy.double()))
+        slab = slice(64 * rank, 64 * (rank + 1))
+        local = [x.detach()[slab] for x in inputs]
+        for options in ({}, {"strategy": "baseline"}, {"pieces_per_rank": 2}, {"strategy": "doc_boundary"}):
+            plan = _prepare_kda_cp(case.cu.cpu(), dist.group.WORLD, **options) if options else prepare_kda_cp(case.cu.cpu(), dist.group.WORLD)
+            try:
+                output, saved = kda_cp_forward(*local, plan=plan, checkpoint_every_n_tokens=16)
+                actual = (output, *kda_cp_backward(dy[slab], saved))
+                with _collective_checks(dist.group.WORLD):
+                    for name, value, ref, dtype, limit in zip(
+                        ("output", "dq", "dk", "dv", "dg", "dbeta"),
+                        actual,
+                        expected,
+                        (inputs[0].dtype, *(x.dtype for x in inputs)),
+                        (0.02, *([0.05] * 5)),
+                        strict=True,
+                    ):
+                        target = ref.detach()[slab]
+                        assert value.dtype == dtype and value.shape == target.shape, (options, name, value.dtype, dtype, value.shape, target.shape)
+                        error = (value.double() - target).norm() / target.norm().clamp_min(1e-12)
+                        assert error <= limit, (options, name, error.item(), limit)
+            finally:
+                plan.close()
+    finally:
+        if own_group:
+            dist.destroy_process_group()
+
+
+@pytest.mark.L0
 def test_auto_distributed_replay(monkeypatch):
     """Run under torchrun on four or eight SM100 ranks."""
     import os
@@ -303,7 +375,7 @@ def test_auto_distributed_replay(monkeypatch):
             reference = execute(_prepare_kda_cp(cu, group, strategy="baseline"))
             identical = all(torch.isfinite(x).all() and torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for x, y in zip(expected, replay, strict=True))
             accurate = all(
-                (x.float() - ref.float()).norm() <= limit * ref.float().norm().clamp_min(1e-12)
+                torch.isfinite(x).all() and torch.isfinite(ref).all() and (x.float() - ref.float()).norm() <= limit * ref.float().norm().clamp_min(1e-12)
                 for outputs in (expected, actual)
                 for x, ref, limit in zip(outputs, reference, [0.02] + [0.05] * 5, strict=True)
             )
@@ -321,9 +393,13 @@ def test_auto_distributed_replay(monkeypatch):
                 upstream = dy[:, :heads].to(dtype)
                 expected_out, ref = kda_cp_forward(*operands, half_beta.float(), plan=plan)
                 expected = (expected_out, *kda_cp_backward(upstream, ref))
+                if heads == 1 and dist.get_rank(group) == 1:
+                    operands[0] = torch.empty_strided((64, 1, 128), (128, 129, 1), device=device, dtype=dtype).copy_(operands[0])
                 out, frame = kda_cp_forward(*operands, half_beta, plan=plan)
                 actual = (out, *kda_cp_backward(upstream, frame))
                 with _collective_checks(group):
+                    if heads == 1 and dist.get_rank(group) == 1:
+                        assert frame.inputs[0].data_ptr() != operands[0].data_ptr()
                     assert actual[-1].dtype == dtype, "dbeta dtype"
                     assert frame.inputs[-1].data_ptr() % 4 == frame.inputs[-1][19:].data_ptr() % 4 == 0, "beta alignment"
                     for name, x, ref in zip(("output", "dq", "dk", "dv", "dg", "dbeta"), actual, expected, strict=True):
@@ -338,7 +414,8 @@ def test_auto_distributed_replay(monkeypatch):
             isolated_frames = []
             for values, upstream in ((v, dy), (-v, -dy)):
                 out, saved = kda_cp_forward(q, k, values, g, beta, plan=plan)
-                isolated_frames.extend((out, *kda_cp_backward(upstream, saved)))
+                isolated_frames.append(out.clone())
+                isolated_frames.extend(grad.clone() for grad in kda_cp_backward(upstream, saved))
             first, saved_first = kda_cp_forward(q, k, v, g, beta, plan=plan)
             second, saved_second = kda_cp_forward(q, k, -v, g, beta, plan=plan)
             consumer = torch.cuda.Stream()
@@ -483,6 +560,13 @@ def test_kda_upstream_alignment():
         out = _aligned_thd(x)
         assert out.data_ptr() != x.data_ptr() and out.data_ptr() % 16 == 0 and out.is_contiguous()
         assert torch.equal(out, dense)
+    for shape, strides in (((64, 1, 128), (128, 129, 1)), ((1, 2, 128), (257, 128, 1))):
+        expected = dense[: shape[0], : shape[1]].contiguous()
+        x = torch.empty_strided(shape, strides, dtype=dense.dtype).copy_(expected)
+        assert x.is_contiguous() and _aligned_thd(expected) is expected
+        out = _aligned_thd(x)
+        assert out.data_ptr() != x.data_ptr() and all(s * out.element_size() % 16 == 0 for s in out.stride()[:-1])
+        assert torch.equal(out, expected)
 
 
 @pytest.mark.L0
@@ -605,7 +689,7 @@ def test_cp_exact_impulse_golden(dtype):
 @pytest.mark.L0
 def test_collective_prepare_failure():
     import os
-    from contextlib import nullcontext
+    from contextlib import ExitStack, nullcontext
     from unittest.mock import patch
 
     import torch.distributed as dist
@@ -624,19 +708,34 @@ def test_collective_prepare_failure():
         _require_cp_runtime(device)
         failing = dist.get_rank() == 1
         bounds = torch.tensor([0, 64 * size])
-        with pytest.raises(ValueError if failing else RuntimeError, match="CPU integer" if failing else "another rank"):
-            prepare_kda_cp(bounds.to(device) if failing else bounds, dist.group.WORLD)
-        with pytest.raises(ValueError if failing else RuntimeError, match="strictly increasing" if failing else "another rank"):
-            prepare_kda_cp(torch.tensor([0, 0]) if failing else bounds, dist.group.WORLD)
-        no_runtime = patch("cudnn.linear_attention.frost.engine.check_frost_la_runtime", side_effect=NotImplementedError("incompatible DSL"))
-        with no_runtime if failing else nullcontext():
-            with pytest.raises(NotImplementedError if failing else RuntimeError, match="incompatible DSL" if failing else "another rank"):
-                prepare_kda_cp(bounds, dist.group.WORLD)
+        group = dist.group.WORLD
+
+        @contextmanager
+        def expect_prepare_error(kind, message):
+            # A wrong type, a missing error or a bad message must fail all
+            # participants before anyone can enter the next preparation vote.
+            with _collective_checks(group), pytest.raises(kind, match=message):
+                yield
+
+        with expect_prepare_error(ValueError if failing else RuntimeError, "CPU integer" if failing else "another rank"):
+            prepare_kda_cp(bounds.to(device) if failing else bounds, group)
+        with expect_prepare_error(ValueError if failing else RuntimeError, "strictly increasing" if failing else "another rank"):
+            prepare_kda_cp(torch.tensor([0, 0]) if failing else bounds, group)
+        # Both layouts are locally valid, have the same length and token count,
+        # and select the same route, but disagree about the first document.
+        with expect_prepare_error(ValueError, "identical"):
+            prepare_kda_cp(torch.tensor([0, 16 + int(failing), 64 * size]), group)
+        with ExitStack() as stack:
+            if failing:
+                stack.enter_context(patch("cudnn.frost.buffers.current_sm", return_value=107))
+                stack.enter_context(patch("cudnn.frost.buffers._cutedsl_has_sm107", return_value=False))
+            with expect_prepare_error(NotImplementedError if failing else RuntimeError, "sm_107a" if failing else "another rank"):
+                prepare_kda_cp(bounds, group)
         for target in ("kimi_cp.Layout.from_bounds", "_kimi_cp_boundary.BoundaryExchange"):
             inject = patch("cudnn.linear_attention." + target, side_effect=torch.OutOfMemoryError("injected setup failure"))
             with inject if failing else nullcontext():
-                with pytest.raises(torch.OutOfMemoryError if failing else RuntimeError, match="injected setup failure" if failing else "another rank"):
-                    prepare_kda_cp(torch.arange(size + 1) * 64, dist.group.WORLD)
+                with expect_prepare_error(torch.OutOfMemoryError if failing else RuntimeError, "injected setup failure" if failing else "another rank"):
+                    prepare_kda_cp(torch.arange(size + 1) * 64, group)
     finally:
         if own_group:
             dist.destroy_process_group()
