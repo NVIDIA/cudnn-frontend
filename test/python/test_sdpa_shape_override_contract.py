@@ -456,6 +456,8 @@ def _streamk_decode_plan_without_the_flag():
 
 
 def _assert_declared_runs_and_override_is_refused(run, o, override, ref_declared):
+    # The inputs and the NaN fill were enqueued on Torch's stream; the handle may run on another one.
+    torch.cuda.synchronize()
     run({})
     torch.cuda.synchronize()
     assert (o.float() - ref_declared).abs().max().item() <= 1e-2

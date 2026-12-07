@@ -41,6 +41,29 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_gold
 
 Record goldens with `CUDNN_DETERMINISM_RECORD=<dir>` in place of `CUDNN_DETERMINISM_GOLDENS`.
 
+### JAX sparse indexer backward: BSHD and packed THD (2026-11-23)
+
+On B200 (SM100), cuDNN 92700, CuTe DSL 4.8.0 and JAX 0.12 development
+builds, the focused DSA/compressor files passed 17 cases before the THD
+extension. The final backward selection passed 11 cases without skips,
+including six packed THD cases with clipped/unclipped gradients, unequal
+and empty segments, poisoned capacity and independent JAX KL gradients.
+Validation used source baseline `3b7cd6ca` plus this change.
+
+From `test/python`:
+
+```bash
+python -m pytest deepseek_sparse_attention/jax/test_dsa_jax.py compressed_sparse_attention/jax/test_csa_compressor_jax.py -v
+python -m pytest deepseek_sparse_attention/jax/test_dsa_jax.py -k indexer_backward_jax -v
+```
+
+The THD cases verify raw-byte replay of dQ/dWeights with fresh input buffers
+and numerical replay of atomic FP32 dK. The underflow case checks unchanged
+default clipping and small-case raw-byte replay of all three gradients.
+Input preservation is bytewise, including deliberately poisoned BF16 NaNs.
+These cases do not establish general atomic-dK bitwise replay, batch
+invariance or other GPU targets; those remain unverified. No goldens changed.
+
 ### SM107 packed D192/V128 forward
 
 The dedicated D192 two-CTA body matches both existing O and Stats fixtures.
@@ -214,6 +237,14 @@ FP8) is covered by `test_phases_agree_fp8_kv`, `test_phases_agree_fp8_kv_with_si
 **5 passed**. On a B300 SXM6 AC (cc 10.3, 148 SMs, same stack) `-k "fp8 or e4m3 or every_plan or warm_stress"`
 passed: **21 passed**. Warm stress saw 0 wrong of 6000 launches on both parts and its control failed 200 of 200; the
 kernel runs one thread block per SM, below the control's geometry, so the zero bounds little.
+
+Per-tensor FP8 K/V descales (`descale_k` / `descale_v`, pass-by-value FP32 over a static `attn_scale`) are covered by
+`test_fp8_kv_unit_descales_keep_the_bits` (descales of 1 store the bytes of the same graph without them, plan for plan),
+`test_fp8_kv_descales_phases_plans_and_rebind` (E4M3 and E5M2: every phase and every plan, the split placement's ordered
+fixup included, stores the THD fused rows; rewriting the bound scalars between launches gives the rows of a graph built
+for the new values; FP64 tolerance over the descaled K / V), `test_fp8_kv_descales_default_heuristics_numerics` and the
+refusal cases. On 2026-12-05 these and the existing every-plan, FP8 K/V, warm-stress and D128 phase selections passed on a
+cc 10.0 part (68 SMs, PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0): **34 passed**. SM103 unverified.
 
 With pages of 1, 2 and 4 keys on engine 20573 (the gather stage), `test_small_pages_keep_the_page16_rows` (decode and
 multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay, raw bytes equal to page 16) passed on a B200

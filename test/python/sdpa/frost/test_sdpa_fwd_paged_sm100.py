@@ -805,19 +805,15 @@ def _sm_count():
     return device_info(torch.cuda.current_device()).sm_count
 
 
-_B200_SMS = 148  # the part the split choices below were measured on
+# The cc 10.0 SM counts the split tests plan for whatever GPU runs them: a 68-SM part, B200 (148; the split model has its own
+# decode constants there) and GB200 (152). Planning is host-only, so every lane covers each part's model.
+_SM100_SPLIT_PARTS = (68, 148, 152)
 
 
-def _device_lead_split(B, H, KH, s_kv, *, s_q=1, causal_br=False, dtype=torch.float16, page_size=16):
-    """The KV split the heuristics lead with for this paged graph ON THIS DEVICE:
-    ``recommend`` fed the graph's facts and the device's SM count. A split is a
-    wave-count decision -- the 64-CTA launch that idles half of a 148-SM part
-    and splits in two fills a 68-SM part and stays unsplit -- so the graph
-    tests below assert the lead against the model rather than against one
-    part's number (the fixed 148-SM choices stay pinned in
-    test_sdpa_fwd_heuristics) and run whatever the device leads with."""
+def _lead_knobs(B, H, KH, s_kv, *, s_q=1, causal_br=False, dtype=torch.float16, page_size=16, device_cc=None, sm_count=None):
+    """The knobs the heuristics lead with for this paged graph: ``recommend`` fed the graph's facts, on the
+    given part (default: the device running the test)."""
     import cudnn
-    from cudnn.sdpa.fwd.engines import engine_name
     from cudnn.sdpa.fwd.heuristics import recommend
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
@@ -836,31 +832,33 @@ def _device_lead_split(B, H, KH, s_kv, *, s_q=1, causal_br=False, dtype=torch.fl
         has_paged_kv=True,
         page_size=page_size,
         wants_stats=True,
-        device_cc=torch.cuda.get_device_capability(),
-        device_sm_count=_sm_count(),
+        device_cc=device_cc or torch.cuda.get_device_capability(),
+        device_sm_count=sm_count or _sm_count(),
     )
     plans = recommend("A", facts, {name: i for i, name in enumerate(half_engine_names())})
     assert plans, "the f16 row must serve this graph"
-    return plans[0].knobs.split_kv
+    return plans[0].knobs
+
+
+def _device_lead_split(B, H, KH, s_kv, **kw):
+    """The KV split the heuristics lead with for this paged graph ON THIS DEVICE. A split is a wave-count decision, so the
+    graph tests below run whatever the device leads with and check properties of the lead on each part, not one part's
+    number."""
+    return _lead_knobs(B, H, KH, s_kv, **kw).split_kv
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("s_q,b200_split,cga", [(64, 1, 2), (16, 2, 1)], ids=["chunk64_unsplit_prefill_tile", "chunk16_split2_decode_tile"])
-def test_paged_graph_small_batch_chunk_splits_only_where_the_combine_is_cheap(s_q, b200_split, cga):
-    """b=8, GQA 32:8 (PACK_G=4), bottom-right causal over a 4k paged cache: a
-    launch that leaves half of a B200 idle. The S_q=16 chunk (64 rows per
-    unit) rides the decode tile and the wave model splits it in two (4096
-    combine rows); the S_q=64 chunk (256 rows, one cga2 cluster) rides the
-    prefill tile on the plain scheduler -- the one-cluster rule -- and stays
-    unsplit: the unsplit leg pays no combine (16384 combine rows; see
-    heuristics.choose_split_kv for the B200 measurements). The ids name those
-    148-SM choices, pinned when the device is that part; on any other part
-    the lead is the model's own for its SM count (a 68-SM part fills with the
-    64 CTAs and leaves both chunks unsplit). Both run under the sync-debug
-    guard and check every row, keyless ones included."""
+@pytest.mark.parametrize("s_q,cga", [(64, 2), (16, 1)], ids=["chunk64_prefill_tile", "chunk16_decode_tile"])
+def test_paged_graph_small_batch_chunk_splits_only_where_the_combine_is_cheap(s_q, cga):
+    """b=8, GQA 32:8 (PACK_G=4), bottom-right causal over a 4k paged cache. The S_q=16 chunk (64 rows per unit) rides the
+    decode tile; the S_q=64 chunk (256 rows, one cga2 cluster) rides the prefill tile on the plain scheduler -- the
+    one-cluster rule -- and its split pays four times the combine rows. On every SM100 part the S_q=64 chunk therefore
+    never splits more than the S_q=16 one. Both run the device's lead under the sync-debug guard and check every row,
+    keyless ones included."""
+    for sms in _SM100_SPLIT_PARTS:
+        chunk = {q: _device_lead_split(8, 32, 8, 4096, s_q=q, causal_br=True, device_cc=(10, 0), sm_count=sms) for q in (16, 64)}
+        assert chunk[64] <= chunk[16], f"{sms} SMs: the cluster chunk splits more than the decode chunk: {chunk}"
     lead_split = _device_lead_split(8, 32, 8, 4096, s_q=s_q, causal_br=True)
-    if _sm_count() == _B200_SMS:
-        assert lead_split == b200_split, f"the measured 148-SM choice moved: split_kv={lead_split}"
     plan = _run_graph(
         8, 32, 8, D, 16, 256, [4096, 3000, 77, 0, 1, 4095, 129, 2048], hnd=False, stats=True, s_q=s_q, causal_br=True, want_cga=cga, lead_split=lead_split
     )
@@ -868,20 +866,21 @@ def test_paged_graph_small_batch_chunk_splits_only_where_the_combine_is_cheap(s_
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("H,KH,s_kv,b200_split", [(16, 2, 32768, 32), (64, 4, 4096, 8)], ids=["b1_16_2_32k_split32", "b1_64_4_4k_split8"])
-def test_paged_graph_few_unit_long_kv_splits_to_the_latency_floor(H, KH, s_kv, b200_split):
-    """b=1 decode with two or four KV heads: the whole launch is a handful of
-    decode-tile CTAs (cga1), so the wave model splits the KV loop across the idle SMs -- and
-    stops where a finer split's partials cost the lone combine block more than
-    the loop saves (choose_split_kv's COMBINE_FLOOR): on a B200, 32 splits over
-    the 32k cache (39.7 us; 64 measured 50.8) and 8 over the 4k one (20.3 us;
-    16 measured 22.3) -- the ids name those 148-SM choices, pinned when the
-    device is that part; on any other part the lead is the model's own for its
-    SM count. Runs the lead under the sync-debug guard and checks O and Stats
-    against the fp32 gather reference."""
+@pytest.mark.parametrize("H,KH,s_kv", [(16, 2, 32768), (64, 4, 4096)], ids=["b1_16_2_32k", "b1_64_4_4k"])
+def test_paged_graph_few_unit_long_kv_splits_to_the_latency_floor(H, KH, s_kv):
+    """b=1 decode with two or four KV heads: the whole launch is a handful of decode-tile CTAs (cga1), so the wave model
+    splits the KV loop across the idle SMs and stops where a finer split's partials cost the lone combine block more than
+    the loop saves (choose_split_kv's COMBINE_FLOOR). On every SM100 part the lead splits, keeps the split grid within one
+    wave, and never splits a twice-longer cache less. Runs the device's lead under the sync-debug guard and checks O and
+    Stats against the fp32 gather reference."""
+    for sms in _SM100_SPLIT_PARTS:
+        knobs = _lead_knobs(1, H, KH, s_kv, dtype=torch.bfloat16, device_cc=(10, 0), sm_count=sms)
+        longer = _device_lead_split(1, H, KH, 2 * s_kv, dtype=torch.bfloat16, device_cc=(10, 0), sm_count=sms)
+        units = KH * -(-(H // KH) // knobs.tile_m)
+        assert knobs.split_kv > 1, f"{sms} SMs: {units} units over {s_kv} keys left unsplit"
+        assert units * knobs.split_kv <= sms, f"{sms} SMs: split {knobs.split_kv} of {units} units spills past one wave"
+        assert longer >= knobs.split_kv, f"{sms} SMs: {2 * s_kv} keys split {longer}, fewer than {s_kv} keys' {knobs.split_kv}"
     lead_split = _device_lead_split(1, H, KH, s_kv, dtype=torch.bfloat16)
-    if _sm_count() == _B200_SMS:
-        assert lead_split == b200_split, f"the measured 148-SM choice moved: split_kv={lead_split}"
     plan = _run_graph(1, H, KH, D, 16, s_kv // 16, [s_kv], hnd=False, dtype=torch.bfloat16, stats=True, want_cga=1, lead_split=lead_split)
     assert plan.knobs.pack_gqa is True and plan.knobs.sched_policy == 0, plan.knobs
 
