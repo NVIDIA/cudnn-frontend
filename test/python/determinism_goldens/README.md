@@ -226,6 +226,10 @@ passed on a B200-class cc 10.0 part with the small-page and decode suites (28 pa
 D256 decode, live-columns and pointer-ABI suites passed on a B300 SXM6 AC (driver 620.70.10, cuDNN 9.24.0): **417 passed,
 225 skipped**.
 
+Engine 20577 (`sdpa_fwd_sm107_bi`) passed the same suite on a Rubin part (cc 10.7, 204 SMs, PyTorch 2.14.1+cu130, cuDNN
+9.30 nightly, CuTe DSL 4.8.0): 12 passed, with D256 and D512 skipped as outside the class. The 16-configuration byte
+hash matched the B200 / B300 values.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```
@@ -326,6 +330,58 @@ Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21
 0 skipped** (9 replay and int32 equality, 4 dtype rejections). On `0e21e7cde` alone all 11 int64 cases fail (int64
 rejected). On SM100 the 9 replay and int32 equality cases pass (independent review run, same kernels and tests). On
 Rubin (SM107) the file passes. SM100 dtype rejections are unverified.
+
+### Batch-invariant residual add + RMSNorm forward (2026-12-02)
+
+The graph is `h = x + residual`, a graph output, then `rmsnorm(h)`, under the `BATCH_INVARIANT` note. All 227 L0 cases
+of the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), 81 of them new for the residual add, passed
+on SM100 (148 SMs, driver 590.47) with goldens compared strictly. The run used cuDNN 9.28.1, CuTe DSL 4.8.1,
+PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3. The 8 L1 cases (every placement of three QK-norm classes) passed
+too. SM103 and SM107 were not run.
+
+With the sum written during the reduction and the residual placements of the heuristic (2026-12-04), the 227 L0 and 8
+L1 cases passed again on SM100 (B100, 148 SMs, driver 620.70) with the known-bytes goldens deselected, and the 8
+known-bytes cases passed with goldens compared strictly on the runtime that recorded them. Plain RMSNorm kernels
+compile to the same instructions apart from six unused kernel parameters, and their placements are unchanged.
+
+With the operand checks prepared when the plan is built, the sum written over the staged X that the store pass reads
+back, and direct loads issued before the first store of the sum (2026-12-06, rebased on `433a7b6`), the 231 L0 and 8
+L1 cases passed on SM100 (148 SMs, driver 590.47) with goldens compared strictly, on cuDNN 9.28.1, CuTe DSL 4.8.1,
+PyTorch 2.13.0+cu130 and TVM-FFI 0.1.13.post3. None of the 104 kernels the run compiled holds `.ftz` or `.approx`,
+and a plain RMSNorm kernel (BF16, H=4096, two stages) compiles to the same PTX as before. SM103 and SM107 were not
+run.
+
+Coverage:
+
+- Inference and training forward over BF16, FP16 and FP32 addends with BF16, FP16 and FP32 weights, at the hidden sizes
+  of the RMSNorm cases: 128 (sub-warp), 2048, 4096, 4800 (unequal lane loads), 5120, 8192, granules of 8, 4 and 2
+  bytes (100, 1002, 2049, 7 and 4097) and 131072 (a cluster).
+- Each case matched the exact CPU model byte for byte: the sum is `add.rn` rounded to the input dtype, and Y and the
+  inverse RMS are those of the class over the sum. The sum also equalled `torch.add`, Y was within dtype tolerance
+  of an FP64 reference over the sum. For BF16 4096 and FP32 2049 the fused graph matched `torch.add` followed by the
+  RMSNorm graph byte for byte. Inputs included signed zeros, subnormals and a wide exponent range.
+- Replays used fresh outputs and side-stream work. A row matched its bytes after reordering, duplication and
+  truncation of the batch and after changed neighbour rows (both addends). Training matched inference.
+- Writing in place (the sum over the residual and Y over X) gave the bytes of fresh outputs for BF16 4096, FP16 4097,
+  FP32 2048 and BF16 131072, for X sliced from wider rows, and for X read as 8 heads of 128 of a fused projection.
+  Plain RMSNorm with Y over X did too, and so did the sum over X with Y over the residual (BF16 4096). An output over
+  an input at another address, element size or row layout, the inverse RMS over X, Y over the scale and an output over
+  another output were rejected.
+- The placements that stage both rows matched the model, sum included, at their scheduled grid and at grids of 1
+  and 7: the first placement of each cluster size, staging depth, register choice and rows-per-CTA count at H=4096,
+  128, 100, 1002 and 4097 (BF16) and 2049 (FP32); the first and last placement of each cluster size at H=65536 and
+  131072; and rows of several tokens and heads (8 heads of 128) with the residual and the sum as head views, which
+  left the rest of the sum's projection untouched.
+- One graph built with overrides ran a row count for each placement it can pick, at H=4096 (up to 24576 rows,
+  several waves) and H=65536 (clusters), for inference and training, through overrides of X, the residual, the sum,
+  Y and the inverse RMS. Each matched the model and a graph built for that count byte for byte.
+- A virtual sum, a broadcast residual and addends of different dtypes were declined.
+- The four new [goldens](../norm/batch_invariant/goldens/) (H=4096 and 131072, inference and training) passed strict
+  comparison. They hold the same X and scale bytes as the RMSNorm goldens and exist for this runtime only.
+
+The PTX of residual kernels (BF16, FP16 and FP32; direct, staged and cluster placements) holds only round-to-nearest
+floating-point operations (`add.rn`, including its mixed-precision `.f32.bf16` and `.f32.f16` forms, `fma.rn`,
+`mul.rn`, `div.rn` and `sqrt.rn`) and `cvt.rn` conversions, with no `.ftz` or `.approx`.
 
 ### Batch-invariant RMSNorm forward (2026-12-02)
 
@@ -467,7 +523,33 @@ python -m pytest gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.
 
 Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21e7cde` plus this change: **8 passed,
 0 skipped** (L0: 3 column-free cases and 2 one-sided rejections; L1: 3 cases). With `0e21e7cde`'s kernel all 8 fail.
-SM100 and SM107 are unverified.
+On VR NVL72 (SM107), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `f27d7bd74` plus this change: **11 passed,
+0 skipped** at L0, including both cases with h. SM107 L1 and SM100 are unverified.
+
+### MXFP8 GLU on SM107 without its column outputs (2026-12-03)
+
+Two tests in `gemm/cutedsl/test_grouped_gemm_glu.py` launch the SM107 MXFP8 SwiGLU kernel
+(`BlockScaledMoEGroupedGemmGluKernel`) with `d_col` and `sfd_col_tensor` None, on poisoned outputs:
+
+- `test_rubin_mxfp8_glu_without_column_outputs` (dense weights, 2-CTA 256x256, dynamic scheduler, both
+  `discrete_col_sfd` settings): C, D_row and SFD_row equal the bytes of the launch with the column outputs, and the
+  poisoned column D stays untouched. Giving only one of the pair is rejected. Routing: four experts with 256, 100,
+  512 and 300 rows.
+- `test_rubin_mxfp8_glu_without_column_outputs_partial_n_cluster` (discrete weights, 128x256 tiles, one N tile under
+  an N cluster of 2, static and dynamic schedulers): C, D_row, SFD_row and amax equal the bytes of an N cluster of 1
+  on each of three launches, and the column D and SFD stay untouched. Routing: three experts with 256, 0 and 700 rows.
+
+Leaving out the column pair does not change which tiles run, so batch invariance is expected to be that of the full
+kernel; it is not tested.
+
+```bash
+python -m pytest gemm/cutedsl/test_grouped_gemm_glu.py -m L0 -q -rs -k without_column_outputs
+```
+
+Measured on VR (SM107), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, cuDNN 9.28, on `e874598ac` plus this change:
+**4 passed, 0 skipped**, and compute-sanitizer racecheck reports no hazard. With only the kernel hunk of `5e7344de8`
+(the store guard for excess N-cluster CTAs) reverted, both partial-N cases fail with `launch 0: c_tensor differs`: the
+excess CTA overwrites the live tile's C. SM100 and SM103 do not run this kernel.
 
 ### Batch-invariant MXFP8, MXFP4 and NVFP4 quantization (2026-11-26)
 

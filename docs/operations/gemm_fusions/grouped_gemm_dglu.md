@@ -443,8 +443,8 @@ h = prob * silu(beta * gate) * (beta * up)
 ```
 
 - `h`: FP8 codes in D's dtype (E4M3 for MXFP8), shape `(valid_m, N, 1)`
-  (or `(valid_m, N)` with canonical layouts), N-major. Each 32-row block of
-  a column is scaled by one E8M0 scale.
+  (or `(valid_m, N)` with canonical layouts), N-major, with a 32-byte aligned
+  data pointer. Each 32-row block of a column is scaled by one E8M0 scale.
 - `sfh_col`: the column scales, a contiguous 1-D E8M0 buffer of
   `valid_m * N / 32` bytes, per expert in the block-scaled MMA scale-factor
   layout of an `N x rows` operand (the layout the FC2 weight gradient reads).
@@ -453,9 +453,9 @@ h = prob * silu(beta * gate) * (beta * up)
   `c` is at byte
   `N*s/32 + (c//128)*4*n + (r//128)*512 + (c%32)*16 + ((c//32)%4)*4 + (r//32)%4`.
 
-Requires SM100/SM103, `act_func="dswiglu"`, `glu_layout="interleaved_32"`,
-FP8 A/B with E8M0 scales and an FP8 D with row and column SFD (MXFP8), and N
-divisible by 128; anything else, including SM107, raises `ValueError`. D_row,
+Requires SM100/SM103 or SM107, `act_func="dswiglu"`, `glu_layout="interleaved_32"`,
+FP8 A/B with E8M0 scales and an FP8 D with E8M0 scales (MXFP8), and N
+divisible by 128; anything else raises `ValueError`. D_row,
 D_col and both SFD planes are byte-equal with and without h. With
 deterministic dprob, dprob agrees with the run without h to FP32 rounding.
 
