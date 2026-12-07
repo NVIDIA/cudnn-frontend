@@ -49,3 +49,79 @@ def torch_fork_set_rng(seed=None):
         return wrapper_
 
     return decorator_
+
+
+class OperandGpuNotCurrent:
+    """A two-GPU process on one GPU, for the cudnn.ops entries that run on their operands' GPU.
+
+    The real GPU holds the operands and reports ``operand_capability``; a second, fake ordinal reporting
+    ``current_capability`` is torch's current device. ``torch.cuda.device`` switches between the two, so code that
+    leaves the fake one current reads its capability (and, on a one-GPU host, fails to query its stream). Each class in
+    ``api_classes`` records its compile and its kernel launch (the current device and the launch's CUDA streams) in
+    ``events`` instead of building and running the kernel, and the module-level caches of ``api_modules`` start empty.
+    """
+
+    def __init__(self, monkeypatch, operand_capability, current_capability, api_classes, api_modules):
+        import sys
+
+        import cudnn._device as cudnn_device
+        from cuda.bindings import driver as cuda
+
+        operand = self.operand = torch.cuda.current_device()
+        self.other = operand + 1
+        self.events = []
+        capability = {operand: tuple(operand_capability), self.other: tuple(current_capability)}
+        state = {"current": self.other}
+
+        def index(device=None):
+            if device is None:
+                return state["current"]
+            if isinstance(device, int):
+                return device
+            device = torch.device(device)
+            return state["current"] if device.index is None else device.index
+
+        class Device:
+            def __init__(self, device):
+                self.index = index(device)
+
+            def __enter__(self):
+                self.saved, state["current"] = state["current"], self.index
+
+            def __exit__(self, *exc):
+                state["current"] = self.saved
+
+        real_info = cudnn_device.device_info
+
+        class Info:
+            def __init__(self, ordinal):
+                self.compute_capability, self._info = capability[int(ordinal)], real_info(operand)
+
+            def __getattr__(self, name):
+                return getattr(self._info, name)
+
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: state["current"])
+        monkeypatch.setattr(torch.cuda, "device", Device)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability[index(device)])
+        for module in [module for name, module in sys.modules.items() if name.startswith("cudnn") and module is not None]:
+            if getattr(module, "device_info", None) is real_info:
+                monkeypatch.setattr(module, "device_info", Info)
+        for module in api_modules:
+            for name, value in list(vars(module).items()):
+                if isinstance(value, dict) and (name.startswith("_cache_of_") or name.endswith("_memo")):
+                    monkeypatch.setattr(module, name, {})
+
+        def launch(*args, **kwargs):
+            streams = [int(value) for value in (*args, *kwargs.values()) if isinstance(value, cuda.CUstream)]
+            self.events.append(("launch", state["current"], streams))
+
+        def compile(api):
+            self.events.append(("compile", state["current"]))
+            api._compiled_kernel = launch
+
+        for api_class in api_classes:
+            monkeypatch.setattr(api_class, "compile", compile)
+
+    def expected_events(self):
+        """One compile and one launch, both with the operands' GPU current, the launch on its current stream."""
+        return [("compile", self.operand), ("launch", self.operand, [torch.cuda.current_stream(self.operand).cuda_stream])]

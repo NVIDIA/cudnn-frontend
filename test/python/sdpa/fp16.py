@@ -1387,15 +1387,7 @@ def _nonpositive_scale(cfg):
     return cfg.attn_scale_value is not None and cfg.attn_scale_value <= 0
 
 
-def _thd_bwd(cfg, d=None):
-    return not cfg.is_infer and cfg.is_ragged and (d is None or cfg.d_qk in d)
-
-
 _SM10X = ((10, 0), (10, 3))
-
-
-def _capacity_above_buffers(cfg):
-    return _thd_bwd(cfg) and cfg.declared_token_slack > 0
 
 
 def _paged_window_nan(cfg, cc):
@@ -1438,48 +1430,6 @@ KNOWN_ISSUES = [
         r"^sdpa_fwd_sm100_d128_multi_q",
         r"mismatches",
         lambda cfg, cc: cc == (10, 0) and cfg.is_infer and cfg.is_ragged and bool(cfg.ragged_origin_rows) and cfg.d_qk == 64,
-    ),
-    # A declared capacity above the bound buffers fails at execute instead of serving or declining.
-    KnownIssue(
-        "#3171",
-        r"^sdpa_bwd_sm(80|89)(_|$)",
-        r"backing storage is too small",
-        lambda cfg, cc: cc in ((8, 0), (8, 9)) and _capacity_above_buffers(cfg) and cfg.d_qk <= 256 and not cfg.runtime_attn_scale,
-    ),
-    KnownIssue(
-        "#3171",
-        r"^sdpa_bwd_sm120_f16_two_subgroup",
-        r"backing storage is too small",
-        lambda cfg, cc: cc == (12, 0) and _capacity_above_buffers(cfg) and not cfg.runtime_attn_scale,
-    ),
-    KnownIssue(
-        "#3171",
-        r"^sdpa_bwd_sm100_d(128|256)",
-        r"backing storage is too small",
-        lambda cfg, cc: (cc in _SM10X or cc == (10, 7))
-        and _capacity_above_buffers(cfg)
-        and not cfg.ragged_origin_rows
-        and not cfg.runtime_attn_scale
-        and ((cfg.d_qk == 128 and cfg.data_type == torch.bfloat16) or (cfg.d_qk == 256 and cc in _SM10X)),
-    ),
-    # The d256 row also serves d128 THD backward on cc 10.0 / 10.3 (not the head-interleaved th2d / th3d layouts); bf16
-    # without padded offsets fails on the d128 row first.
-    KnownIssue(
-        "#3171",
-        r"^sdpa_bwd_sm100_d256",
-        r"backing storage is too small",
-        lambda cfg, cc: cc in _SM10X
-        and _capacity_above_buffers(cfg)
-        and cfg.d_qk == 128
-        and not cfg.runtime_attn_scale
-        and cfg.te_layout in ("thd", "thd_t2hd", "thd_t3hd")
-        and (bool(cfg.ragged_origin_rows) or cfg.data_type == torch.float16),
-    ),
-    KnownIssue(
-        "#3171",
-        r"^sdpa_bwd_sm107_d(256|512)",
-        r"backing storage is too small",
-        lambda cfg, cc: cc == (10, 7) and _capacity_above_buffers(cfg) and (cfg.d_qk == 256 or (cfg.d_qk == 512 and not cfg.runtime_attn_scale)),
     ),
 ]
 

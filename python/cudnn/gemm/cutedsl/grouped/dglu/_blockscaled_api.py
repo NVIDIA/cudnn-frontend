@@ -22,7 +22,16 @@ from __future__ import annotations
 from .moe_blockscaled_grouped_gemm_dglu_dbias import BlockScaledMoEGroupedGemmDgluDbiasKernel
 from ..moe_utils import MoEWeightMode
 from ..glu_layout import GLU_LAYOUTS, validate_glu_layout
-from ..backend_utils import kernel_stream, reject_streaming_options, rubin_single_group_offsets_kwarg, streaming_kernel_options, streaming_needs_static_shapes
+from ..backend_utils import (
+    kernel_stream,
+    on_operand_device,
+    operand_device_index,
+    operand_device_scope,
+    reject_rubin_streaming_options,
+    rubin_single_group_offsets_kwarg,
+    streaming_kernel_options,
+    streaming_needs_static_shapes,
+)
 from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace, streaming_signal_workspace_offsets
 from ..canonical import (
     b_nkl,
@@ -171,9 +180,10 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         """Initialize the GroupedGemmDgluSm100 API.
 
         ``streaming_signal_capacity``, ``use_pdl``, ``launch_pdl_dependents_at_entry`` and ``compact_sfa_sf_warp`` are the
-        SM100 streaming input options (dense weights, ``use_dynamic_sched``); see
-        docs/operations/moe/streaming_signal_contract.md (sections 4a and 4c). With ``streaming_signal_capacity`` the
-        ``execute`` workspace is the caller's signal workspace, which the caller resets before every call.
+        streaming input options of the SM100 kernel and its SM107 (Rubin) twin (dense weights, ``use_dynamic_sched``;
+        compact SFA rows: MXFP8); see docs/operations/moe/streaming_signal_contract.md (sections 4a and 4c). With
+        ``streaming_signal_capacity`` the ``execute`` workspace is the caller's signal workspace, which the caller resets
+        before every call.
 
         :param sample_a: Sample A tensor (valid_m, k, 1)
         :param sample_c: Sample C tensor -- forward activations (valid_m, n, 1)
@@ -244,7 +254,10 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
 
         if acc_dtype is None:
             acc_dtype = torch.float32
-        super().__init__()
+        # The architecture (Rubin twin or SM100 kernel) and every later device read follow sample_a's GPU.
+        self._device_index = operand_device_index(sample_a)
+        with operand_device_scope(self._device_index):
+            super().__init__()
 
         self._warn_experimental_api()
         self._logger.debug("Entering __init__")
@@ -384,7 +397,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             compact_sfa_sf_warp=compact_sfa_sf_warp,
         )
         if self._is_rubin_kernel:
-            reject_streaming_options(self.streaming_options, "on Rubin (SM107)")
+            reject_rubin_streaming_options(self.streaming_options, "dglu")
         self.streaming_workspace_bytes = (
             None
             if streaming_signal_capacity is None
@@ -427,6 +440,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             )
         return self._kernel_obj
 
+    @on_operand_device
     def scratch_workspace_bytes(self) -> int:
         """Caller-provided scratch (TMA descriptor slots + scheduler counter) ``execute()`` carves (recipe R2)."""
         self._ensure_support_checked()
@@ -495,6 +509,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
     #  check_support
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def check_support(self) -> bool:
         """Check if the kernel configuration is supported.
 
@@ -938,6 +953,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
     #  compile
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def compile(self) -> None:
         """Compile the kernel."""
         self._logger.debug("Entering compile")
@@ -1523,6 +1539,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
     #  execute
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def execute(
         self,
         a_tensor: torch.Tensor,
