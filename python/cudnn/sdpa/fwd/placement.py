@@ -751,6 +751,9 @@ _SM120_PAGED_WINDOW_SQ1_D192_CLASS = ("sdpa_fwd_prefill_sm120", (12, 0), "bf16",
 SM90_SQ1_MIN_Q_ROWS = 512  # s_q == 1 (no split-KV on SM90): b * h_q >= 512 wins 0.25-0.95; 256 is parity, below loses up to 33x
 SM90_D128_MHA_TRAIL_MAX_SQ = 128  # exact dense d128, MHA with s_q <= 128 (memory-bound): 1.03 of the backend's time
 SM90_D128_MHA_TRAIL_MAX_L = 3.5  # exact dense d128, causal MHA with at most 3.5 KV tiles per Q tile: 1.00-1.06
+# Backend engines that lead SM90 paged THD D256 prefill past 64 query rows faster than the packed body (eng9 from cuDNN 9.25 on;
+# 9.24 leads eng8, about 4x slower there).
+SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES = frozenset({9})
 SM90_BIAS_MIN_S_Q = 32  # biased dense d128 / d256: the smallest query length study sm90_bias_fwd_20261123 timed
 D512_SWA_MIN_S_Q = 128  # d512 sliding-window prefill: measured from this query length ...
 D512_SWA_MIN_KV = 1024  # ... and this cache length (B200 / H100 / Rubin 0.18-0.97, module docstring)
@@ -1880,12 +1883,16 @@ def _place_sm90_f16(caps: Capabilities, facts) -> str:
 
     if _sm90_paged_thd_split(caps, facts):
         # Packed and split by the SM90 model (study sm90_paged_thd_split_20261130). Past 64 query rows D64 (on the D128 storage tile)
-        # and D256 trail: the backend's 128-row tiles are full there (D256 re-timed against cuDNN 9.29, study
-        # sm90_paged_thd_retime_20261207); D128 leads up to 128 query rows while its packed 64-row tiles fill less than one wave.
-        if facts.s_q > 64:
+        # trails at every split; D128 leads up to 128 query rows while its packed 64-row tiles fill less than one wave. D256 trails
+        # there only behind a backend engine that runs these graphs fast (SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES): behind any
+        # other the packed body is the faster plan (study sm90_paged_thd_retime_20261207).
+        if facts.s_q > 64 and facts.d_qk == 256:
+            if facts.backend_lead_engine in SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES:
+                return TRAIL
+        elif facts.s_q > 64:
             launch = _split_launch(caps, facts, 64, 64, 1, facts.h_q // facts.h_kv)
             under_one_wave = launch.q_tiles * launch.heads_q * facts.b < (facts.device_sm_count or 0)
-            if facts.d_qk in (64, 256) or facts.s_q > 128 or not under_one_wave:
+            if facts.d_qk == 64 or facts.s_q > 128 or not under_one_wave:
                 return TRAIL
         return LEAD
     if (facts.d_qk, facts.d_v) == (576, 512) and sm90_wide_head_mismatch(facts) is None:

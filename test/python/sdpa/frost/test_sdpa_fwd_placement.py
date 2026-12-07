@@ -947,8 +947,9 @@ def test_sm90_ragged_score_graph_leads_only_while_the_backend_plan_is_guarded_of
 @pytest.mark.L0
 def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
     """SM90 paged THD causal graphs on D 64 / 128 / 256 with groups 4 / 8 / 16 pack and take the SM90 split model; other groups keep
-    the unpacked, unsplit plan. Placement properties over the domain: short queries (up to 64 rows) lead; a shape that trails at
-    one query length trails at every longer one; and a wider head never leads where a narrower one of the same shape trails."""
+    the unpacked, unsplit plan. Placement properties over the domain, behind a backend whose lead engine runs these graphs fast:
+    short queries (up to 64 rows) lead; a shape that trails at one query length trails at every longer one; and a wider head never
+    leads where a narrower one of the same shape trails. Behind any other backend lead (or none) D256 keeps the packed body."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch, sm100_legacy_policy_spec
 
     row = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
@@ -964,12 +965,16 @@ def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
     assert heuristics._sm90_paged_thd_packed(row.capabilities, short)
     assert first(short).pack_gqa is True and first(short).split_kv > 1
     lengths = (16, 32, 64, 128, 256, 512, 2048)
+    fast = next(iter(placement.SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES))
     for (h_q, h_kv), b, s_kv in itertools.product(((8, 2), (32, 4), (32, 2)), (1, 4, 16), (8192, 65536)):
         leads = {}
         for d in (64, 128, 256):
-            leads[d] = [
-                placement.place(row, f(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, s_q=q, max_total_seq_len_q=4 * q)) == placement.LEAD for q in lengths
-            ]
+            shape = dict(d_qk=d, d_v=d, h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv)
+            at = lambda q, lead_engine: placement.place(row, f(**shape, s_q=q, max_total_seq_len_q=4 * q, backend_lead_engine=lead_engine))
+            leads[d] = [at(q, fast) == placement.LEAD for q in lengths]
+            if d == 256:
+                for other in (None, 8):
+                    assert all(at(q, other) == placement.LEAD for q in lengths), f"{h_q}/{h_kv} b{b} {s_kv} keys: D256 trails behind {other}"
             cell = f"D{d} {h_q}/{h_kv} b{b} {s_kv} keys"
             assert all(leads[d][: lengths.index(64) + 1]), f"{cell}: a query of up to 64 rows trails: {leads[d]}"
             assert leads[d] == sorted(leads[d], reverse=True), f"{cell}: leads again past a trailing length: {leads[d]}"
