@@ -2917,7 +2917,7 @@ slab = torch.randn(T, N, device="cuda", dtype=dt); gate = slab[:, : h * d].view(
 lens_t = torch.tensor(lens, dtype=torch.int32, device="cuda")
 ws = torch.empty(gated.scratch_workspace_bytes(), dtype=torch.uint8, device="cuda")
 roles = prepared._NATIVE_THD_ROLES
-buffers = (q, k, v, o, lens_t, lens_t, lse, None, None, None)
+buffers = (q, k, v, o, lens_t, lens_t, lse, None, None, None, None, None)  # ..., block_table_v, score_max, score_sum_exp
 def frame_of(sp, gate_t):
     bufs = buffers + ((gate_t,) if gate_t is not None else ())
     pack, unread = _pybind_module._read_buffer_sequence(bufs)

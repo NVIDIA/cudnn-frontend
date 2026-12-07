@@ -396,6 +396,10 @@ class TemplateParams:
     # O before its one rounding. Read by the SM100 half single-Q body over mixed FP8 K/V only; 0 renders every record
     # byte-identically.
     o_scale: int = 0
+    # The batch-invariant class's per-row key mask (APPENDED; the graph input ``key_mask``): 1 = every walked tile ANDs the
+    # row's keep words into its mask. Served by the SM100 half single-Q (D64 / D128) and swap-AB bodies over dense or padded
+    # queries.
+    key_mask: int = 0
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -450,6 +454,8 @@ def _validate_params(
         raise ValueError(
             f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V) and lookahead (D256, half K/V) bodies"
         )
+    if k.key_mask and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and not k.thd_varlen and k.dtype_kv == -1):
+        raise ValueError(f"{flavor}: key_mask is served by the batch-invariant single-Q and swap-AB bodies over dense or padded queries and half K/V")
     if k.causal_exclude_own_block:
         # The one body that reads the field is the MXFP8 d128 prefill (dense, unpadded, unpaged).
         if k.causal_exclude_own_block != 32:
