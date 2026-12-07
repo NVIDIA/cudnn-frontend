@@ -567,9 +567,15 @@ def _device_sm_count(device) -> int:
     return n
 
 
-def _causal_sched_policy(s_kv: int, d_qk: int, d_v: int, elem_bytes: int) -> int:
-    """SCHED_LPT_L2 vs SCHED_LPT for a causal graph (see _SCHED_L2_BUDGET_BYTES)."""
+def _causal_sched_policy(s_kv: int, d_qk: int, d_v: int, elem_bytes: int, kv_heads: Optional[int] = None, l2_bytes: Optional[int] = None) -> int:
+    """SCHED_LPT_L2 vs SCHED_LPT for a causal graph (see _SCHED_L2_BUDGET_BYTES).
+
+    Given ``kv_heads`` (batch x KV heads) and the device's ``l2_bytes``, a graph whose whole K/V fits L2 takes plain LPT:
+    the L2-grouped walk only pays once K/V spills. Callers that pass neither keep the per-head rule alone.
+    """
     one_head_bytes = int(s_kv) * (int(d_qk) + int(d_v)) * int(elem_bytes)
+    if kv_heads and l2_bytes and int(kv_heads) * one_head_bytes <= int(l2_bytes):
+        return SCHED_LPT
     return SCHED_LPT_L2 if _SCHED_L2_BUDGET_BYTES >= one_head_bytes else SCHED_LPT
 
 
@@ -1156,6 +1162,9 @@ class SdpaFwdDsl(APIBase):
         # only on its own inputs, never on the batch, its neighbours, the phase or the plan's placement. Served by the
         # SM90 three-warpgroup body (config_sm90.TemplateParams.batch_invariant); every other adapter refuses it.
         batch_invariant: bool = False,
+        # APPENDED: FP8 K/V's per-tensor V descale applied in-kernel (the graph's descale_v): O times the execute-time
+        # o_scale before its one rounding. Served by the SM100 single-Q body over mixed FP8 K/V; every other adapter refuses it.
+        o_scale: bool = False,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1392,6 +1401,9 @@ class SdpaFwdDsl(APIBase):
         if batch_invariant and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100)):
             raise NotImplementedError("the batch-invariant SDPA forward class is served by the SM90 three-warpgroup and SM100 single-Q bodies")
         self.batch_invariant = bool(batch_invariant)
+        if o_scale and not isinstance(self, SdpaFwdDslSm100):
+            raise NotImplementedError("the in-kernel V descale (o_scale) is served by the SM100 single-Q body over FP8 K/V")
+        self.o_scale = bool(o_scale)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -2690,10 +2702,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         self._check_tensor_shape(self.o_desc, (b, h_qo, s_qo, d_v), name="O")
         if self.batch_invariant:
             from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
+            from cudnn.sdpa.fwd.kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi
 
             selected = getattr(self, "_selected_kernel", None)
             self._not_implemented_error_if(
-                selected is None or not (selected.implementation == _sm100_bi.NAME or getattr(selected, "bi", False)),
+                selected is None or not (selected.implementation in (_sm100_bi.NAME, _sm107_bi.NAME) or getattr(selected, "bi", False)),
                 "SM100 batch-invariant SDPA runs the class's single-Q or swap-AB placement",
             )
             self._not_implemented_error_if(self.thd and self.split_kv > 1, "SM100 batch-invariant THD queries run the fused fold")
@@ -4453,6 +4466,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         params = Sm100TemplateParams(
             dtype_qkv=_SM100_DTYPE_QKV_CODE[self.dtype],
             dtype_kv=_SM100_DTYPE_QKV_CODE[self.k_desc.dtype] if self._mixed_fp8_kv else -1,
+            o_scale=int(self.o_scale),
             # A quantized-O split compiles the kernel to write HALF partials;
             # the combine performs the single cast to the real O dtype.
             dtype_o=(_SM100_DTYPE_QKV_CODE[torch.float16] if self._quantized_split() else self._dtype_o_code),

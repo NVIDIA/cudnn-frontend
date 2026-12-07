@@ -103,6 +103,13 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 
 ## Code, comments and tests
 
+**Value versus complexity.** A change should pay for the complexity it adds, because the project carries that cost long after the change lands.
+- The PR description states the value: which callers, shapes or arches gain what (measured), or which bug class it closes. It also states the cost: net product and test LOC (`git diff --numstat`) and any new concepts (public kwargs, knobs, capability fields, placement keys, engines, test files). When a concept is added and none removed, say why.
+- Prefer fixing a weakness where it lives. A slow kernel is usually fixed in the kernel rather than routed around with a placement key, heuristic rule or special-case branch. Placement and heuristics tables should grow delete-to-add.
+- A gain of a few percent that needs a new concept, or a feature with no named caller, is usually better recorded as an issue than merged. Exceptions exist; the PR says why it is one.
+- Judge tests the same way. Cost: CI time per lane, LOC, fragility (edits forced by unrelated changes, false reds). Value: how severe, likely and hard to diagnose the bug it catches is, minus what other tests already catch. Silent wrong output, hangs and nondeterminism rank highest. Delete a low-value test rather than polish it.
+- Reviewers, human or agent, cite this section when a diff's cost is not matched by its stated value. Detector: the description has no value or cost line, or `--numstat` shows growth with no deletion and no reason.
+
 **One concept, one definition.**
 - The graph API keeps each concept in one place: engine registry (`engines/manifest.py`), execute contract, public symbol lists, device facts (`cudnn._device`, reached as `Handle.device`), stream conversion (`cudnn._torch_stream`), DSL version (`cudnn.frost.buffers`), compiled cache (`cudnn.frost.compiled_cache`), dtype maps (`cudnn.datatypes`). Grep for the owner before adding a helper.
 - Engines may duplicate implementation. They may not answer the same public call differently (stream, device, overrides, error type). Fix a divergence; leave a duplicate that behaves the same.
