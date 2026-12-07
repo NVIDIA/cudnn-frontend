@@ -83,6 +83,8 @@ import cutlass.experimental.cuda as cuda
 import cutlass.cute as cute
 
 from cutlass.experimental import primitives as prims
+from cudnn.frost.tile_dsl.constants import MASK_SWA
+from cudnn.frost.tile_dsl.mask import swa_first_page
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, DTYPE_E4M3, DTYPE_E5M2
 from cudnn.frost.tile_dsl.scheduler import (
     SCHED_LPT_L2,
@@ -408,6 +410,13 @@ class SM120FusedMultiHeadAttentionForward:
         self.k_tma_swizzle, self.k_tma_swizzle_chunks, self.k_swizzle_chunk_elems = get_swizzle(self.head_tile_qk)
         self.v_tma_swizzle, self.v_tma_swizzle_chunks, self.v_swizzle_chunk_elems = get_swizzle(self.head_tile_v)
 
+    def kv_first_row(self, seqlen_q, seqlen_k):
+        """First K/V row of the request's first visible page under a left window (paged only; see swa_first_page)."""
+        if cutlass.const_expr(self.page_size == 0):
+            return None
+        mask = MASK_SWA if self.window_size_left is not None else 0
+        return swa_first_page(seqlen_q, seqlen_k, self.window_size_left or 0, mask, self.page_size, self.bottom_right) * cutlass.Int32(self.page_size)
+
     @cute.jit
     def load_one_kv_tile(
         self,
@@ -422,6 +431,7 @@ class SM120FusedMultiHeadAttentionForward:
         pool: cute.Tensor,
         page_table,
         seqlen_k: cutlass.Int32,
+        first_row=None,
     ) -> None:
         """Launch the TMA load(s) for a complete K/V tile into swizzled SMEM.
 
@@ -465,6 +475,7 @@ class SM120FusedMultiHeadAttentionForward:
                 self.kv_tile,
                 self.head_tile_v if is_v else self.head_tile_qk,
                 self.v_swizzle_chunk_elems if is_v else self.k_swizzle_chunk_elems,
+                first_row=first_row,
             )
         else:
             chunks = self.v_tma_swizzle_chunks if is_v else self.k_tma_swizzle_chunks
@@ -1059,6 +1070,7 @@ class SM120FusedMultiHeadAttentionForward:
                     pool=basic_params.k_pool,
                     page_table=basic_params.block_table,
                     seqlen_k=basic_params.seqlen_k,
+                    first_row=basic_params.kv_first_row,
                 )
         else:
             prims.barrier_cta_arrive(self.bar_k_consumed, self.threads_kv_pipeline)
@@ -1113,6 +1125,7 @@ class SM120FusedMultiHeadAttentionForward:
                     pool=basic_params.v_pool,
                     page_table=basic_params.block_table_v,
                     seqlen_k=basic_params.seqlen_k,
+                    first_row=basic_params.kv_first_row,
                 )
         else:
             prims.barrier_cta_arrive(self.bar_v_consumed, self.threads_kv_pipeline)
@@ -1396,7 +1409,9 @@ class SM120FusedMultiHeadAttentionForward:
         for i in cutlass.range_constexpr(self.pv_d_frags * 4):
             o_regs[i] = 0.0
 
+        kv_first_row = self.kv_first_row(seqlen_q, seqlen_k)
         basic_params = SimpleNamespace(
+            kv_first_row=kv_first_row,
             phase_base=phase_base,
             seqlen_q=seqlen_q,
             seqlen_k=seqlen_k,
@@ -1485,6 +1500,7 @@ class SM120FusedMultiHeadAttentionForward:
                 pool=k,
                 page_table=block_table,
                 seqlen_k=seqlen_k,
+                first_row=kv_first_row,
             )
             self.load_one_kv_tile(
                 sV,
@@ -1498,6 +1514,7 @@ class SM120FusedMultiHeadAttentionForward:
                 pool=v,
                 page_table=block_table_v,
                 seqlen_k=seqlen_k,
+                first_row=kv_first_row,
             )
 
         # Load Q into registers.
