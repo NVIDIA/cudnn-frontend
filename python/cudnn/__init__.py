@@ -797,16 +797,17 @@ def _load_optional_symbol(name: str) -> Any:
 
 # `cuda` (cuda-python) is deliberately NOT here: it is a separate dependency the
 # `[cutedsl]` extra installs, so a missing `cuda` wants that install, not a DSL upgrade.
-_DSL_STACK_MODULES = ("cutlass", "tvm_ffi", "nvidia_cutlass_dsl", "cudnn")
+_DSL_STACK_MODULES = ("cutlass", "tvm_ffi", "nvidia_cutlass_dsl")
 
 
 def _missing_non_dsl_module(error: BaseException):
     """Name of the missing module when the failure is a ModuleNotFoundError outside
     the CuTe DSL stack, else None.
 
-    Walks the exception chain; the first ModuleNotFoundError decides. ``cudnn``
+    Walks the exception chain; the first ModuleNotFoundError decides. This package
     counts as the DSL stack because a kernel package failing to import on an old
-    DSL surfaces as a missing cudnn.* submodule.
+    DSL surfaces as a missing submodule of it. The package is matched by its own
+    name, which differs in a vendored copy.
     """
     seen = set()
     while error is not None and id(error) not in seen:
@@ -814,7 +815,8 @@ def _missing_non_dsl_module(error: BaseException):
         if isinstance(error, ModuleNotFoundError):
             name = error.name or ""
             top = name.split(".", 1)[0]
-            return name if top and top not in _DSL_STACK_MODULES else None
+            ours = name == __name__ or name.startswith(__name__ + ".")
+            return name if top and not ours and top not in _DSL_STACK_MODULES else None
         error = error.__cause__ or error.__context__
     return None
 

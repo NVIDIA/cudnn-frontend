@@ -92,6 +92,19 @@ def test_follow_copies_the_whole_subpackage():
     assert {"cudnn.sdpa.fwd.engine", "cudnn.sdpa.bwd.engine", "cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.kernel"} <= kept
 
 
+def test_fails_on_references_it_cannot_classify(tmp_path):
+    """A string naming the package outside the recognized spellings fails the export instead of reaching the copy."""
+    src = tmp_path / "src" / "cudnn"
+    src.mkdir(parents=True)
+    (src / "__init__.py").write_text("")
+    (src / "kernels.py").write_text('set_name_prefix = print\nset_name_prefix("cudnn", "kept: the kernel symbol prefix")\n')
+    (src / "torch.py").write_text('from cudnn import kernels\nOWN_PACKAGES = ("cudnn", "_compiled_module")\nNAME = f"cudnn.templates.{1}"\n')
+    args = ["--out", str(tmp_path / "out"), "--root", _ROOT, "--op-namespace", _NAMESPACE, "--cache-name", _CACHE]
+    with pytest.raises(SystemExit, match=r"(?s)cannot classify.*torch\.py:2: 'cudnn'.*torch\.py:3: f-string") as failed:
+        exporter.main([*args, "--entry", "cudnn.torch", "--source", str(src)])
+    assert "kernels.py" not in str(failed.value)
+
+
 def test_rejects_names_that_would_collide(tmp_path):
     for flag, value in (("--root", "cudnn"), ("--op-namespace", "cudnn"), ("--cache-name", "cudnn_frontend"), ("--follow", "sdpa")):
         args = {"--root": _ROOT, "--op-namespace": _NAMESPACE, "--cache-name": _CACHE, flag: value}
