@@ -524,11 +524,14 @@ def test_small_pages_keep_the_page16_rows(d, page):
 
 
 def _check_small_pages_window(d, page):
-    """Pools of 1, 2 and 4 keys per page (the swap-AB placement's gather stage) under a left band bound: the pages wholly
+    """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage; SM90: one TMA box per
+    page) under a left band bound: the pages wholly
     before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
     key gets P = +0, but 0 * NaN read from such a page would still reach O."""
-    if _SM not in (100, 103):
-        pytest.skip("small pages are an SM100 / SM103 swap-AB placement")
+    if _SM not in (90, 100, 103):
+        pytest.skip("small pages are served on SM90 and the SM100 / SM103 swap-AB placement")
+    if d == 512 and _SM != 90:
+        pytest.skip("D512 is in the SM90 class only")
     dtype, window = torch.bfloat16, 200
     reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
@@ -550,7 +553,7 @@ def test_small_pages_skip_pages_before_the_window():
 
 
 @pytest.mark.L1
-@pytest.mark.parametrize("d, page", [(128, 2), (128, 4), (256, 1), (256, 2), (256, 4)])
+@pytest.mark.parametrize("d, page", [(128, 2), (128, 4), (256, 1), (256, 2), (256, 4), (512, 1)])
 def test_small_pages_skip_pages_before_the_window_sweep(d, page):
     _check_small_pages_window(d, page)
 
