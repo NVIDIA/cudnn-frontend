@@ -324,6 +324,45 @@ def _bi_plans(**kw):
     return [(names[p.engine_id], p.knobs) for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)]
 
 
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("d", [64, 128])
+def test_bi_short_unit_split_leads_only_while_grid_rows_per_chunk_fit(device_cc, d):
+    """An SM100 / SM103 BI grid of short units (at most 128 query rows each) on at most half the SMs leads its split only
+    while the grid's live query rows per KV chunk stay within BI_SPLIT_ROWS_PER_CHUNK; one row more and it leads fused."""
+    from cudnn.sdpa.fwd.heuristics import BI_SPLIT_ROWS_PER_CHUNK
+
+    b, h, s_kv = 4, 8, 2048
+    shape = dict(device_cc=device_cc, b=b, h_q=h, h_kv=h, d_qk=d, d_v=d, page_size=64, s_kv=s_kv)
+    chunks = next(k.split_kv for _, k in _bi_plans(**shape, s_q=1) if (k.split_kv or 1) > 1)
+    s_q = BI_SPLIT_ROWS_PER_CHUNK * chunks // (b * h)
+    assert 1 <= s_q < 128
+    fits = _bi_plans(**shape, s_q=s_q)
+    over = _bi_plans(**shape, s_q=s_q + 1)
+    assert (fits[0][1].split_kv or 1) == chunks, fits[:2]
+    assert (over[0][1].split_kv or 1) == 1 and any((k.split_kv or 1) > 1 for _, k in over), over[:3]
+
+
+@pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3)])
+@pytest.mark.parametrize("thd", [False, True])
+def test_bi_causal_prefill_leads_plain_lpt_while_kv_fits_l2(device_cc, thd):
+    """A causal SM100 / SM103 BI prefill whose whole K/V fits the device L2 leads plain LPT; one byte less of L2 and it
+    leads the per-head L2 choice again. SM90 keeps the per-head choice whatever the L2."""
+    from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_LPT_L2
+
+    b, h_kv, s, d = 4, 8, 2048, 128
+    kv_bytes = b * h_kv * s * 2 * d * 2
+    shape = dict(device_cc=device_cc, b=b, h_q=32, h_kv=h_kv, d_qk=d, d_v=d, page_size=64, s_q=s, s_kv=s, thd=thd)
+    fits = _bi_plans(**shape, device_l2_bytes=kv_bytes)
+    spills = _bi_plans(**shape, device_l2_bytes=kv_bytes - 1)
+    unknown = _bi_plans(**shape)
+    assert fits and spills and unknown
+    lead = [p[0][1].sched_policy for p in (fits, spills, unknown)]
+    if device_cc == (9, 0):
+        assert len(set(lead)) == 1, lead
+    else:
+        assert lead == [SCHED_LPT, SCHED_LPT_L2, SCHED_LPT_L2], lead
+
+
 @pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3), (10, 7)])
 @pytest.mark.parametrize("d", [64, 128])
 def test_bi_causal_thd_prefill_leads_the_dense_scheduler_order(device_cc, d):
