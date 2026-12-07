@@ -8,6 +8,7 @@ Supports:
     - Dense (contiguous 3-D B) / Discrete (per-expert pointer array B) weight layout
     - FP8/FP4 output quantization with row/column scale factors (SFD)
     - Optional C output (generate_c)
+    - Optional column-quantized D and its SFD (d_col / sfd_col_tensor None skips them)
     - AMAX reduction for FP8 calibration
     - GLU activation fusion (SwiGLU / GeGLU)
 
@@ -796,7 +797,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         workspace_ptr,
         c: cute.Tensor,
         d: cute.Tensor,
-        d_col: cute.Tensor,
+        d_col: Optional[cute.Tensor],
         sfa: cute.Tensor,
         sfd_row_tensor: Optional[cute.Tensor],
         sfd_col_tensor: Optional[cute.Tensor],
@@ -832,6 +833,12 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
 
         The optional routing probability multiplies this result. Stored C
         retains the GEMM-plus-bias values before activation clamping.
+
+        ``d_col`` and ``sfd_col_tensor`` None with an FP8 D and scale generation
+        on (``sfd_row_tensor`` and ``norm_const_tensor`` given): the
+        column-quantized D and its scales are not written; the other outputs are
+        unchanged. With scale generation on, giving only one of them raises
+        ValueError.
         """
         self.check_streaming_input_scheduler_counter(scheduler_counter)
         if cutlass.const_expr(scheduler_counter is not None):
@@ -896,17 +903,22 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
 
         # Setup sfd tensor by filling D tensor to scale factor atom layout
         self.generate_sfd = sfd_row_tensor is not None and norm_const_tensor is not None
-        if cutlass.const_expr(self.generate_sfd == False):
-            self.discrete_col_sfd = False
+        # The column-quantized D and its SFD are written when sfd_col_tensor is given.
+        self.generate_sfd_col = self.generate_sfd and sfd_col_tensor is not None
+        if cutlass.const_expr(self.generate_sfd and (d_col is None) != (sfd_col_tensor is None)):
+            raise ValueError("d_col and sfd_col_tensor: give both or neither")
+        # Set per trace, so discrete_col_sfd keeps its constructor value across compiles.
+        self.use_discrete_col_sfd = self.generate_sfd_col and self.discrete_col_sfd
         if cutlass.const_expr(self.generate_sfd):
             sfd_row_layout = blockscaled_utils.tile_atom_to_shape_SF(d.shape, self.sf_vec_size)
             sfd_row_tensor = cute.make_tensor(sfd_row_tensor.iterator, sfd_row_layout)
+        if cutlass.const_expr(self.generate_sfd_col):
             sfd_col_layout = cute.tile_to_shape(
                 blockscaled_utils.BlockScaledBasicChunk(self.sf_vec_size, OperandMajorMode.MN).layout,
                 d.shape,
                 (1, 2, 3),
             )
-            if cutlass.const_expr(self.discrete_col_sfd):
+            if cutlass.const_expr(self.use_discrete_col_sfd):
                 sfd_col_layout = sfd_row_layout
             sfd_col_tensor = cute.make_tensor(sfd_col_tensor.iterator, sfd_col_layout)
 
@@ -1070,9 +1082,10 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             d_smem_layout,
             self.epi_tile,
         )
+        # Without d_col the d_col atom is an unused placeholder over d.
         tma_atom_d_col, tma_tensor_d_col = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileS2GOp(),
-            d_col,
+            d if cutlass.const_expr(d_col is None) else d_col,
             d_smem_layout,
             self.epi_tile,
         )
@@ -1123,8 +1136,8 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         self.buffer_align_bytes = 1024
 
         # Define shared storage for kernel
-        # sD_col is only needed when generating SFD; use size 0 to avoid wasting smem
-        sD_col_size = cute.cosize(self.d_smem_layout_staged.outer) if self.generate_sfd else 0
+        # sD_col is only needed when generating the column SFD; use size 0 to avoid wasting smem
+        sD_col_size = cute.cosize(self.d_smem_layout_staged.outer) if self.generate_sfd_col else 0
         SchedulerStorage = MoEPersistentTileScheduler.make_storage_struct(self.num_tile_stage, self.use_dynamic_sched)
 
         @cute.struct
@@ -1767,7 +1780,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                 cpasync.prefetch_descriptor(tma_atom_sfb)
             cpasync.prefetch_descriptor(tma_atom_c)
             cpasync.prefetch_descriptor(tma_atom_d)
-            if cutlass.const_expr(self.generate_sfd):
+            if cutlass.const_expr(self.generate_sfd_col):
                 cpasync.prefetch_descriptor(tma_atom_d_col)
 
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
@@ -1886,7 +1899,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         sD = storage.sD.get_tensor(d_smem_layout_staged.outer, swizzle=d_smem_layout_staged.inner)
         # (EPI_TILE_M, EPI_TILE_N, STAGE)
         sD_col = sD
-        if cutlass.const_expr(self.generate_sfd):
+        if cutlass.const_expr(self.generate_sfd_col):
             sD_col = storage.sD_col.get_tensor(d_smem_layout_staged.outer, swizzle=d_smem_layout_staged.inner)
         # (MMA, MMA_M, MMA_K, STAGE)
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
@@ -2687,6 +2700,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                 tCrSFDRow_pvscale = cute.make_rmem_tensor_like(tCrSFDRow, cutlass.Float32)
                 d_rcp_limits = get_dtype_rcp_limits(self.d_dtype)
 
+            if cutlass.const_expr(self.generate_sfd_col):
                 # both SFDs are stored in row major mode.
                 sfd_col_tile = sfd_row_tile
                 gSFDCol_mnl = cute.local_tile(mSFDCol_mnl, sfd_col_tile, (None, None, None))
@@ -2784,7 +2798,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                 real_c, _ = epi_ext.get_gmem_tensor("c", mC_mnl, padded_offsets, epi_work_tile_info)
                 real_d, _ = epi_ext.get_gmem_tensor("d", mD_mnl, padded_offsets, epi_work_tile_info)
                 real_d_col = real_d
-                if cutlass.const_expr(self.generate_sfd):
+                if cutlass.const_expr(self.generate_sfd_col):
                     real_d_col, _ = epi_ext.get_gmem_tensor("d_col", mD_col_mnl, padded_offsets, epi_work_tile_info)
 
                 # local_tile + partition on per-expert tensors
@@ -2814,7 +2828,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
 
                 gD_col_mnl_loop = gD_mnl_loop
                 tCgD_col_loop = tCgD_loop
-                if cutlass.const_expr(self.generate_sfd):
+                if cutlass.const_expr(self.generate_sfd_col):
                     gD_col_mnl_loop = cute.local_tile(real_d_col, cute.slice_(self.mma_tiler_d, (None, None, 0)), (None, None, None))
                     tCgD_col_loop = thr_mma_epi_loop.partition_C(gD_col_mnl_loop)
                 if cutlass.const_expr(self.enable_breuse):
@@ -2880,8 +2894,9 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                             0,
                         )
                     ]
+                if cutlass.const_expr(self.generate_sfd_col):
                     tCgSFDCol_mnl_new = tCgSFDCol_mnl
-                    if cutlass.const_expr(self.discrete_col_sfd):
+                    if cutlass.const_expr(self.use_discrete_col_sfd):
                         tCgSFDCol_mnl_new = self.create_and_partition_new_SFDCol(tile_info, mSFDCol_mnl, padded_offsets)
                     tCgSFDCol_mn = tCgSFDCol_mnl_new[
                         (
@@ -3090,8 +3105,9 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                                 thread_tile_amax = amax_reduction_per_thread(tCompute, thread_tile_amax)
 
                         if cutlass.const_expr(self.generate_sfd):
-                            tCompute_col = cute.make_rmem_tensor(tCompute.layout, tCompute.element_type)
-                            tCompute_col.store(tCompute.load())
+                            if cutlass.const_expr(self.generate_sfd_col):
+                                tCompute_col = cute.make_rmem_tensor(tCompute.layout, tCompute.element_type)
+                                tCompute_col.store(tCompute.load())
                             #
                             # Generate row major SFD
                             #
@@ -3108,16 +3124,17 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                             #
                             # Generate col major SFD
                             #
-                            self.quant_sfd_col(
-                                real_subtile_idx,
-                                tiled_copy_r2s,
-                                tCompute_col,
-                                tCrSFDCol_pvscale,
-                                norm_const,
-                                d_rcp_limits,
-                                tRS_rD_col,
-                                tile_info,
-                            )
+                            if cutlass.const_expr(self.generate_sfd_col):
+                                self.quant_sfd_col(
+                                    real_subtile_idx,
+                                    tiled_copy_r2s,
+                                    tCompute_col,
+                                    tCrSFDCol_pvscale,
+                                    norm_const,
+                                    d_rcp_limits,
+                                    tRS_rD_col,
+                                    tile_info,
+                                )
 
                             # tile_m_idx is CTA-level (like bidx), use directly as raw_tile_m
                             cta_group_size = cute.size(tiled_mma.thr_id.shape)
@@ -3129,7 +3146,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                                 epi_work_tile_info.tile_n_idx,
                             )
                             sfd_col_idx_mn = sfd_row_idx_mn
-                            if cutlass.const_expr(self.discrete_col_sfd):
+                            if cutlass.const_expr(self.use_discrete_col_sfd):
                                 sfd_col_idx_mn = (
                                     raw_tile_m,
                                     epi_work_tile_info.tile_n_idx,
@@ -3142,22 +3159,24 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                                     *sfd_row_idx_mn,
                                 )
                             ]
-                            tCgSFDCol = tCgSFDCol_mn[
-                                (
-                                    None,
-                                    None,
-                                    None,
-                                    *sfd_col_idx_mn,
-                                )
-                            ]
+                            if cutlass.const_expr(self.generate_sfd_col):
+                                tCgSFDCol = tCgSFDCol_mn[
+                                    (
+                                        None,
+                                        None,
+                                        None,
+                                        *sfd_col_idx_mn,
+                                    )
+                                ]
 
                             if subtile_idx == 6:
                                 if sfd_row_idx_mn[1] * 32 * regPerSubtile < cute.size(cute.shape(mSFDRow_mnl.layout, mode=[1])):
                                     tCrSFDRow.store(tCrSFDRow_pvscale.load().to(self.sf_dtype))
                                     cute.autovec_copy(tCrSFDRow, tCgSFDRow)
-                                if sfd_col_idx_mn[1] * 32 * regPerSubtile < cute.size(cute.shape(mSFDCol_mnl.layout, mode=[1])):
-                                    tCrSFDCol.store(tCrSFDCol_pvscale.load().to(self.sf_dtype))
-                                    cute.autovec_copy(tCrSFDCol, tCgSFDCol)
+                                if cutlass.const_expr(self.generate_sfd_col):
+                                    if sfd_col_idx_mn[1] * 32 * regPerSubtile < cute.size(cute.shape(mSFDCol_mnl.layout, mode=[1])):
+                                        tCrSFDCol.store(tCrSFDCol_pvscale.load().to(self.sf_dtype))
+                                        cute.autovec_copy(tCrSFDCol, tCgSFDCol)
                         else:
                             #
                             # Convert to D type
@@ -3175,7 +3194,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                             tRS_rD,
                             tRS_sD[(None, None, None, d_buffer)],
                         )
-                        if cutlass.const_expr(self.generate_sfd):
+                        if cutlass.const_expr(self.generate_sfd_col):
                             cute.copy(
                                 tiled_copy_r2s,
                                 tRS_rD_col,
@@ -3201,7 +3220,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
                                     bSG_sD[(None, d_buffer)],
                                     _bSG_gD_h[(None, real_subtile_idx)],
                                 )
-                                if cutlass.const_expr(self.generate_sfd):
+                                if cutlass.const_expr(self.generate_sfd_col):
                                     cute.copy(
                                         tma_atom_d_col,
                                         bSG_sD_col[(None, d_buffer)],

@@ -239,7 +239,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             keeps gate/up halves contiguous, including both output scale directions.
         :param sample_h: Optional h output (valid_m, n, 1) in D's FP8 dtype: the forward activation
             prob * silu(beta * gate) * (beta * up), column-quantized for the FC2 weight gradient.
-            Requires dswiglu, FP8 D with E8M0 scales, interleaved_32 and SM100/103. Give both or neither.
+            Requires dswiglu, FP8 D with E8M0 scales, interleaved_32 and SM100/103/107. Give both or neither.
         :param sample_sfh_col: Column scales of h, 1-D E8M0 (valid_m * n / 32,): one scale per 32-row block
             of a column, per expert in the MMA scale-factor layout of an n x rows operand
         """
@@ -493,6 +493,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         self._value_error_if(tuple(h_tensor.shape) != h_shape, f"h_tensor must have shape {h_shape}, got {tuple(h_tensor.shape)}")
         self._value_error_if(not h_tensor.is_contiguous(), f"h_tensor must be dense and n-major, got stride {tuple(h_tensor.stride())}")
         self._value_error_if(h_tensor.dtype != self.h_desc.dtype, f"h_tensor must have dtype {self.h_desc.dtype}, got {h_tensor.dtype}")
+        # The kernel writes h with 32-byte vector stores.
+        self._value_error_if(h_tensor.data_ptr() % 32 != 0, "h_tensor must have a 32-byte aligned data pointer")
         sfh_shape = (rows * n // 32,)
         self._value_error_if(tuple(sfh_col_tensor.shape) != sfh_shape, f"sfh_col_tensor must have shape {sfh_shape}, got {tuple(sfh_col_tensor.shape)}")
         self._value_error_if(not sfh_col_tensor.is_contiguous(), f"sfh_col_tensor must be contiguous, got stride {tuple(sfh_col_tensor.stride())}")
@@ -809,7 +811,6 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         # ---- Optional h output ----
         if self.h_desc is not None or self.sfh_col_desc is not None:
             self._value_error_if(self.h_desc is None or self.sfh_col_desc is None, "sample_h and sample_sfh_col must be given together")
-            self._value_error_if(self._is_rubin_kernel, "sample_h (the h output) requires SM100/103")
             self._value_error_if(
                 self.act_func != "dswiglu" or not self.generate_sfd or self.glu_layout != "interleaved_32",
                 "sample_h requires dswiglu, an MXFP8 D (FP8 D with E8M0 scales) and the interleaved_32 GLU layout",
@@ -1293,7 +1294,14 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
                 dprob_tensor,
             )
             if self._is_rubin_kernel:
-                launch(_compiled_kernel, *kernel_args, cutlass.Float32(self.linear_offset), dbias_tensor, kernel_stream(stream))
+                launch(
+                    _compiled_kernel,
+                    *kernel_args,
+                    cutlass.Float32(self.linear_offset),
+                    dbias_tensor,
+                    kernel_stream(stream),
+                    *(() if h_tensor is None else (h_tensor, sfh_col_tensor)),
+                )
             else:
                 launch(_compiled_kernel, *kernel_args, dbias_tensor, kernel_stream(stream), *(() if h_tensor is None else (h_tensor, sfh_col_tensor)))
 
@@ -1514,7 +1522,14 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
                 dprob_tensor,
             )
             if self._is_rubin_kernel:
-                launch(_compiled_kernel, *kernel_args, cutlass.Float32(self.linear_offset), dbias_tensor, kernel_stream(stream))
+                launch(
+                    _compiled_kernel,
+                    *kernel_args,
+                    cutlass.Float32(self.linear_offset),
+                    dbias_tensor,
+                    kernel_stream(stream),
+                    *(() if h_tensor is None else (h_tensor, sfh_col_tensor)),
+                )
             else:
                 launch(_compiled_kernel, *kernel_args, dbias_tensor, kernel_stream(stream), *(() if h_tensor is None else (h_tensor, sfh_col_tensor)))
 
@@ -1582,7 +1597,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         :param current_stream: CUDA stream
         :param workspace: Device buffer of at least ``scratch_workspace_bytes()`` bytes,
             128-byte aligned, that the launch carves (recipe R2). Required.
-        :param h_tensor: h output; given exactly when ``sample_h`` was
+        :param h_tensor: h output, 32-byte aligned; given exactly when ``sample_h`` was
         :param sfh_col_tensor: Column scales of h; given exactly when ``sample_sfh_col`` was
         """
         self._logger.debug("Entering execute")
