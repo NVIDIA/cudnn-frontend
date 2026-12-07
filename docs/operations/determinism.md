@@ -1064,7 +1064,7 @@ unsupported, and the split placement serves dense queries, and THD queries over 
 ## SM100 / SM103 batch-invariant SDPA forward
 
 `pygraph.sdpa` with the `BATCH_INVARIANT` numerical note runs engine 20572 (`sdpa_fwd_sm100_bi`) on SM100 and SM103, and
-engine 20573 (`sdpa_fwd_sm100_bi_swap`, the same class's swap-AB decode placement) for decode steps of at most eight live
+engine 20573 (`sdpa_fwd_sm100_bi_swap`, the same class's swap-AB decode placement) for decode steps of at most 16 live
 query rows over paged KV, engine 20578 (`sdpa_fwd_sm100_bi_quad`, its quadrant placement) for D64 steps of at most 32 live
 query rows, and engine 20574 (`sdpa_fwd_sm100_bi_lookahead`) for D256 graphs the swap-AB placement does not take, and engine
 20577 (`sdpa_fwd_sm107_bi`, the same class on the same single-Q kernel) on SM107 at D64 and D128. A row's O and Stats keep their bytes across the dense padded, THD ragged, dense-Q paged and THD-Q paged layouts, full
@@ -1072,7 +1072,7 @@ prefill, chunked prefill, decode and multi-token decode of the same token, permu
 every plan the note offers (PackGQA, scheduler order, the fused fold or the `KV_CHUNK_SPLIT` split placement with its
 ordered fixup), any SM count the planner reads, repeated launches and CUDA Graph replay, for FP16 and BF16 at D64 and
 D128 and D256 (512-key chunks), with request lengths that cross the chunks, sinks and a left window;
-D64 and D256 paged decode rows also keep their bytes across every plan, batch order, sub-batches and duplicates. Paged decode and multi-token decode over pages of 1, 2 and 4 keys, on SM100 / SM103, store the bytes page 16 stores, at D64, D128 and D256, under every plan and CUDA Graph replay; so do D128 verify-width steps (up to 64 tokens) and chunked prefill. Unused paged-pool rows hold
+D64 and D256 paged decode rows also keep their bytes across every plan, batch order, sub-batches and duplicates. Paged decode and multi-token decode over pages of 1, 2 and 4 keys, on SM100 / SM103, store the bytes page 16 stores, at D64, D128 and D256, under every plan and CUDA Graph replay; so do D128 verify-width steps (up to 64 tokens) and chunked prefill. Units of 9 to 16 live rows (multi-token decode unpacked, or packed GQA groups) run the swap-AB placement's 16-column tile and store the bytes every other plan stores, at pages 16 and 1. Unused paged-pool rows hold
 NaN in these checks. A B200 (cc 10.0), a B300 (cc 10.3) and, at D64 and D128, a Rubin part (cc 10.7) store the same bytes. Outputs stay within the usual
 tolerance of an FP64 reference.
 
