@@ -176,17 +176,26 @@ def test_selection_cp_reference(cp_group, tiny, policy, weight_dtype, determinis
         start = max(b for b in cu if b <= row)
         visible = (row - start + 1) // 4
         expected = {j: float((start // 4 + j) % 101 + 1) * float(1 + row % 3) * float(1 + row % 2) for j in range(visible)}
-        winners = sorted(expected, key=expected.get, reverse=True)[:k]
-        actual = {int(j): s for j, s in zip(current.block_ids[idx].tolist(), current.scores[idx].tolist()) if j >= 0}
-        assert int((current.block_ids[idx] >= 0).sum()) == len(winners)
-        assert actual == {j: expected[j] for j in winners}
+        slots = current.block_ids[idx].tolist()
+        valid_ids = [j for j in slots if j >= 0]
+        assert len(valid_ids) == len(set(valid_ids)) == min(k, visible)
+        actual = [s for j, s in zip(slots, current.scores[idx].tolist()) if j >= 0]
+        assert actual == [expected[j] for j in valid_ids]
+        assert sorted(actual, reverse=True) == sorted(expected.values(), reverse=True)[:k]
     assert torch.equal(current.scores == -torch.inf, current.block_ids == -1)
     keys.zero_()
     ties = dsa.selection_cp_forward(q, keys, weights, plan=plan, workspace=ws, deterministic=deterministic)
-    if deterministic:
-        for idx, row in enumerate(range(lo, hi)):
-            start = max(b for b in cu if b <= row)
-            assert sorted(i for i in ties.block_ids[idx].tolist() if i >= 0) == list(range(min(k, (row - start + 1) // 4)))
+    for idx, row in enumerate(range(lo, hi)):
+        start = max(b for b in cu if b <= row)
+        visible = (row - start + 1) // 4
+        slots = ties.block_ids[idx].tolist()
+        logits = ties.scores[idx].tolist()
+        valid_ids = [j for j in slots if j >= 0]
+        assert len(valid_ids) == len(set(valid_ids)) == min(k, visible)
+        assert all(j == -1 or 0 <= j < visible for j in slots)
+        assert logits == [0.0 if j >= 0 else -torch.inf for j in slots]
+        if deterministic:
+            assert sorted(valid_ids) == list(range(min(k, visible)))
     assert all(torch.equal(val, old) for val, old in zip(saved, snapshot))
     with pytest.raises(ValueError, match="overlap"):
         dsa.selection_cp_forward(q, keys, weights, plan=plan, workspace=ws, out_block_ids=outputs[0], out_scores=outputs[0].view(torch.float32))
