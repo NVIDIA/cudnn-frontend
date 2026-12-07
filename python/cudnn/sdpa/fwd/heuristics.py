@@ -4523,7 +4523,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     causal graph leads with its load-balancing order; the split placement (one absolute chunk per CTA, then the
     ordered fixup) leads when the fused grid fills at most half the SMs (a third for prefill units of more than 128 rows,
     which also need enough chunks per unit), and for a swap-AB decode over gathered pages also past that, over a cache of
-    enough chunks on a grid of bounded size.
+    enough chunks on a grid of bounded size whose partials fit BI_SPLIT_ALTERNATIVE_BYTES.
     """
     from cudnn.sdpa.fwd.api_dsl import _causal_sched_policy
     from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi
@@ -4584,9 +4584,11 @@ def _recommend_batch_invariant(kind, facts, offered):
             # over a grid of at most a third of the SMs with at least a quarter as many chunks as units.
             if facts.s_q * pack_g <= 128:
                 # The gather warps copy every key one page at a time, so a gathered unit is latency-bound: more CTAs per
-                # unit hide it even past half the SMs once the cache spans enough chunks.
+                # unit hide it even past half the SMs once the cache spans enough chunks, within the split workspace budget.
                 gathered = spec.name == _sm100_bi_swap.NAME and facts.page_size in BI_GATHER_PAGES
-                split_leads = 2 * units <= sms or (gathered and chunks >= BI_GATHER_SPLIT_MIN_CHUNKS and units <= BI_GATHER_SPLIT_MAX_UNITS)
+                gathered_split = chunks >= BI_GATHER_SPLIT_MIN_CHUNKS and units <= BI_GATHER_SPLIT_MAX_UNITS
+                gathered_split = gathered and gathered_split and bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES
+                split_leads = 2 * units <= sms or gathered_split
             else:
                 split_leads = 3 * units <= sms and 4 * chunks >= units
             if split_leads:
