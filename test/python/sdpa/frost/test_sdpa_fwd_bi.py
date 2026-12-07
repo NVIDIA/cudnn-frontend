@@ -1530,8 +1530,9 @@ def _low_bit_window_runs(fmt, d, page):
         reqs = _nvfp4_problem(d)
         build = lambda segs, pg: _nvfp4_dense(reqs, segs, d, page=pg, window=window, nan_before_window=pg is not None)
     else:
-        reqs = _problem(torch.bfloat16, d, kv_dtype=torch.float8_e4m3fn)
-        build = lambda segs, pg: _dense(reqs, segs, d, torch.bfloat16, window=window, page=pg, descale=_DESCALE, nan_before_window=pg is not None)
+        reqs = _th_problem(d) if fmt == "fp8_per_key" else _problem(torch.bfloat16, d, kv_dtype=torch.float8_e4m3fn)
+        descale = None if fmt == "fp8_per_key" else _DESCALE
+        build = lambda segs, pg: _dense(reqs, segs, d, torch.bfloat16, window=window, page=pg, descale=descale, nan_before_window=pg is not None)
     n = reqs[0][0].shape[0]
     steps = {"decode": [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517)], "multi-token decode": [(0, n - 4, n), (1, 513, 517)]}
     return {phase: (build(segs, None), build(segs, page)) for phase, segs in steps.items()}
@@ -1540,7 +1541,7 @@ def _low_bit_window_runs(fmt, d, page):
 @pytest.mark.L0
 @pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
 @pytest.mark.parametrize("page", [16, 64])
-@pytest.mark.parametrize("fmt", ["fp8", "nvfp4"])
+@pytest.mark.parametrize("fmt", ["fp8", "fp8_per_key", "nvfp4"])
 def test_low_bit_kv_skips_pages_before_the_window(fmt, page):
     """Low-bit K / V under a left window: the pages wholly before each segment's window hold NaN (codes and scales),
     and every offered plan stores the bytes the dense K / V rows store. A masked key gets P = +0, but 0 * a NaN read
