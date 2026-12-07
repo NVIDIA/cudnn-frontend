@@ -399,6 +399,7 @@ def indexer_forward_top_k_wrapper(
     deterministic: bool = False,
     block_table: Optional[torch.Tensor] = None,
     kv_lens: Optional[torch.Tensor] = None,
+    tie_break: int = 0,
 ) -> TupleDict:
     """Combined indexer score generation and Top-K selection API.
 
@@ -428,9 +429,12 @@ def indexer_forward_top_k_wrapper(
     capture-safe but uses the graph's private pool. Leave ``microbatch_rows``
     at ``-1`` for the compatible BSHD long-sequence auto policy, or pass ``0``
     to force a single launch.
-    Set ``deterministic=True`` to resolve exact-value ties at the K-th boundary
-    toward the smallest local KV indices. This makes the selected set
-    reproducible, although output slot order remains unspecified.
+    ``tie_break`` chooses among exact-value ties at the K-th boundary: 0
+    (arbitrary, default), 1 (smallest local KV indices), or 2 (largest local KV
+    indices). Setting ``deterministic=True`` with ``tie_break=0`` resolves ties
+    toward the smallest local KV indices (equivalent to ``tie_break=1``). This
+    makes the selected set reproducible, although output slot order remains
+    unspecified.
 
     SM90 CUDA Graph capture requires an eager warmup plus caller-owned
     ``cand_batch_offsets``, ``cand_buffer``, output buffers, and any requested
@@ -450,6 +454,8 @@ def indexer_forward_top_k_wrapper(
     ``kv_lens[b]`` keys. ``cu_seqlens_k`` must be ``None``, and the ids are
     local, so pass ``topk_indices_global=False``.
     """
+    if isinstance(tie_break, bool) or tie_break not in (0, 1, 2):
+        raise ValueError(f"tie_break must be 0 (none), 1 (small), or 2 (large), got {tie_break!r}")
     capability = device_capability(q.device)
     major = capability[0]
     if capability == (9, 0):
@@ -497,6 +503,7 @@ def indexer_forward_top_k_wrapper(
             return_lse=return_lse,
             lse_out=lse_out,
             deterministic=deterministic,
+            tie_break=tie_break,
             stream=stream,
         )
     elif major < 10:
@@ -538,6 +545,7 @@ def indexer_forward_top_k_wrapper(
             return_softmax=return_softmax,
             softmax_out=softmax_out,
             deterministic=deterministic,
+            tie_break=tie_break,
             block_table=block_table,
             kv_lens=kv_lens,
             current_stream=stream,

@@ -181,6 +181,74 @@ def test_sm90_compressed_indexer_deterministic_ties_choose_smallest_indices():
         assert torch.equal(selected, torch.arange(valid, device="cuda", dtype=torch.int32))
 
 
+@pytest.mark.parametrize("tie_break", [1, 2], ids=["small", "large"])
+def test_sm90_compressed_indexer_tie_break_wrapper_and_plan(tie_break):
+    _require_sm90()
+    sample = _sample(32, 8, "bf16", 24)
+    sample["q"].zero_()
+    sample["k"].zero_()
+    packed = _pack([sample], [0])
+    offsets, count = DSA.compress_topk_cand_buffer_size_thd(packed["cu_q"], packed["cu_k"], 4, packed["q_causal_offsets"])
+    wrapper_out = DSA.indexer_forward_top_k_wrapper(
+        packed["q"],
+        packed["k"],
+        packed["w"],
+        top_k=4,
+        ratio=4,
+        qhead_per_kv_head=64,
+        cu_seqlens_q=packed["cu_q"],
+        cu_seqlens_k=packed["cu_k"],
+        max_seqlen_q=packed["max_q"],
+        max_seqlen_k=packed["max_k"],
+        q_causal_offsets=packed["q_causal_offsets"],
+        topk_indices_global=False,
+        return_softmax=False,
+        tie_break=tie_break,
+    )["indices"]
+    plan = DSA.prepare_indexer_forward_top_k(
+        packed["q"],
+        packed["k"],
+        packed["w"],
+        packed["cu_q"],
+        packed["cu_k"],
+        offsets,
+        top_k=4,
+        max_seqlen_q=packed["max_q"],
+        max_seqlen_k=packed["max_k"],
+        max_candidate_count=count,
+        ratio=4,
+        sample_q_causal_offsets=packed["q_causal_offsets"],
+        return_softmax=False,
+        tie_break=tie_break,
+    )
+    out_idx = torch.empty((32, 4), dtype=torch.int32, device="cuda")
+    out_val = torch.empty((32, 4), dtype=torch.float32, device="cuda")
+    ws = torch.empty(plan.get_workspace_size(), dtype=torch.uint8, device="cuda")
+    plan.execute(
+        packed["q"],
+        packed["k"],
+        packed["w"],
+        packed["cu_q"],
+        packed["cu_k"],
+        offsets,
+        out_idx,
+        out_val,
+        workspace=ws,
+        q_causal_offsets=packed["q_causal_offsets"],
+    )
+    for row in range(32):
+        visible = min(8, (row + 1) // 4)
+        valid = min(4, visible)
+        expected = (
+            torch.arange(visible - valid, visible, device="cuda", dtype=torch.int32)
+            if tie_break == 2
+            else torch.arange(valid, device="cuda", dtype=torch.int32)
+        )
+        for actual in (wrapper_out[row], out_idx[row]):
+            selected = actual[actual >= 0].sort().values
+            assert torch.equal(selected, expected)
+
+
 def test_sm90_compressed_indexer_caller_lse_buffer_enables_lse():
     _require_sm90()
     samples = [_sample(7, 2, "bf16", 29)]

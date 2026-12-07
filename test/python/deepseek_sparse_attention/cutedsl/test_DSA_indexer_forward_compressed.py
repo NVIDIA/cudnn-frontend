@@ -1339,3 +1339,215 @@ def test_DSA_compressed_indexer_forward_reuses_compile_across_sm_scale(precision
     valid = idx_a >= 0
     assert bool(valid.any())
     torch.testing.assert_close(logits_b[valid], logits_a[valid] * 3, rtol=1e-6, atol=0)
+
+
+def _ref_stage2_tie_break(scores: torch.Tensor, top_k: int, tie_break: int) -> torch.Tensor:
+    """Reference local top-k indices for a 1D row under tie_break=1 (small) or 2 (large)."""
+    n = scores.numel()
+    if n <= top_k:
+        out = torch.full((top_k,), -1, dtype=torch.int32, device=scores.device)
+        out[:n] = torch.arange(n, dtype=torch.int32, device=scores.device)
+        return out
+    if tie_break == 2:
+        rev = scores.flip(0)
+        idx = (n - 1 - torch.argsort(rev, descending=True, stable=True)[:top_k]).to(torch.int32)
+    else:
+        idx = torch.argsort(scores, descending=True, stable=True)[:top_k].to(torch.int32)
+    return idx
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("tie_break", [1, 2], ids=["small", "large"])
+@pytest.mark.parametrize("deterministic", [False, True], ids=["det0", "det1"])
+@pytest.mark.parametrize(
+    "seqlen_k,top_k,block_threads,pattern",
+    [
+        # Single boundary tie where idx==0 is the sole candidate (exercises signed atomic_max(-1, 0)).
+        (4, 1, 256, "idx0_only"),
+        # Single boundary tie with multiple tied candidates (thr_count2 == 1).
+        (128, 8, 256, "single_tie"),
+        # Multi-tie inside shrink buffer (thr_count2 > 1, use_shrink=True).
+        (1024, 32, 256, "all_equal"),
+        (1024, 64, 512, "mixed"),
+        # Shrink overflow fallback (seg_len > 4096, use_shrink=False) with thr_count2 == 1 and > 1.
+        (8193, 1, 512, "all_equal"),
+        (8193, 64, 512, "all_equal"),
+        (8193, 64, 256, "mixed"),
+    ],
+)
+def test_DSA_compressed_stage2_tie_break_policies(tie_break, deterministic, seqlen_k, top_k, block_threads, pattern):
+    """Stage-2 honors tie_break=1 (smaller id) and tie_break=2 (larger id) across shrink/fallback paths."""
+    _require_sm100()
+    from cudnn.deepseek_sparse_attention.indexer_top_k import compress_top_k_sm100
+
+    device = torch.device("cuda")
+    if pattern == "idx0_only":
+        candidates = torch.tensor([1.0, -1.0, -2.0, -3.0], dtype=torch.float32, device=device)
+    elif pattern == "single_tie":
+        candidates = torch.full((seqlen_k,), -1.0, dtype=torch.float32, device=device)
+        # top_k - 1 strict winners, plus tied boundary candidates across low & high columns.
+        candidates[1:top_k] = 5.0
+        candidates[0] = 2.0
+        candidates[seqlen_k // 2] = 2.0
+        candidates[seqlen_k - 1] = 2.0
+    elif pattern == "all_equal":
+        candidates = torch.zeros(seqlen_k, dtype=torch.float32, device=device)
+    else:
+        positions = torch.arange(seqlen_k, device=device)
+        candidates = torch.where(positions % 8 < 4, 1.0, torch.where(positions % 32 == 4, 3.0, -positions.float()))
+
+    cand_batch_offsets = torch.tensor([0, seqlen_k], dtype=torch.int64, device=device)
+    q_causal_offsets = torch.tensor([seqlen_k - 1], dtype=torch.int32, device=device)
+    indices, logits = compress_top_k_sm100.compress_stage2_topk(
+        candidates,
+        1,
+        1,
+        seqlen_k,
+        top_k,
+        1,
+        block_threads=block_threads,
+        cand_batch_offsets=cand_batch_offsets,
+        q_causal_offsets=q_causal_offsets,
+        deterministic=deterministic,
+        tie_break=tie_break,
+    )
+    torch.cuda.synchronize()
+
+    expected_idx = _ref_stage2_tie_break(candidates, top_k, tie_break)
+    got_idx = indices[0, 0]
+    assert torch.equal(got_idx.sort().values, expected_idx.sort().values)
+    valid = got_idx >= 0
+    torch.testing.assert_close(logits[0, 0, valid], candidates[got_idx[valid].long()], atol=0, rtol=0)
+    if pattern != "idx0_only":
+        other_idx = _ref_stage2_tie_break(candidates, top_k, 3 - tie_break)
+        assert not torch.equal(got_idx.sort().values, other_idx.sort().values), "test must distinguish tie_break=1 from tie_break=2"
+
+
+@pytest.mark.L0
+def test_DSA_compressed_stage2_tie_break_cache_and_validation():
+    """Verify cache key sharing for (det=True, tb=0) == (det=False, tb=1), separate tb=2, and invalid rejection."""
+    _require_sm100()
+    from cudnn import DSA
+    from cudnn.deepseek_sparse_attention.indexer_forward import _interface
+    from cudnn.deepseek_sparse_attention.indexer_top_k import compress_top_k_sm100
+
+    device = torch.device("cuda")
+    seqlen_k, top_k = 73, 12
+    cand = torch.zeros(seqlen_k, dtype=torch.float32, device=device)
+    cbo = torch.tensor([0, seqlen_k], dtype=torch.int64, device=device)
+    qco = torch.tensor([seqlen_k - 1], dtype=torch.int32, device=device)
+    cu_q = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, seqlen_k], dtype=torch.int32, device=device)
+
+    for bad in (-1, 3, True):
+        with pytest.raises(ValueError, match="tie_break"):
+            compress_top_k_sm100.compress_stage2_topk(cand, 1, 1, seqlen_k, top_k, 1, cand_batch_offsets=cbo, q_causal_offsets=qco, tie_break=bad)
+        with pytest.raises(ValueError, match="tie_break"):
+            compress_top_k_sm100.compress_stage2_topk_varlen(cand, cu_q, cu_k, cbo, 1, 1, seqlen_k, top_k, 1, q_causal_offsets=qco, tie_break=bad)
+        with pytest.raises(ValueError, match="tie_break"):
+            compress_top_k_sm100.precompile_compress_stage2_topk_varlen(cu_q, cu_k, cbo, 1, seqlen_k, top_k, 1, tie_break=bad)
+
+    idx_det, _ = compress_top_k_sm100.compress_stage2_topk(
+        cand, 1, 1, seqlen_k, top_k, 1, cand_batch_offsets=cbo, q_causal_offsets=qco, deterministic=True, tie_break=0
+    )
+    cache_after_det = len(compress_top_k_sm100._compile_cache)
+    idx_tb1, _ = compress_top_k_sm100.compress_stage2_topk(
+        cand, 1, 1, seqlen_k, top_k, 1, cand_batch_offsets=cbo, q_causal_offsets=qco, deterministic=False, tie_break=1
+    )
+    assert len(compress_top_k_sm100._compile_cache) == cache_after_det, "det=True,tb=0 and det=False,tb=1 must share one compile entry"
+    idx_tb2, _ = compress_top_k_sm100.compress_stage2_topk(
+        cand, 1, 1, seqlen_k, top_k, 1, cand_batch_offsets=cbo, q_causal_offsets=qco, deterministic=False, tie_break=2
+    )
+    assert len(compress_top_k_sm100._compile_cache) == cache_after_det + 1, "tie_break=2 must compile its own specialization"
+    torch.cuda.synchronize()
+
+    expected_small = torch.arange(top_k, dtype=torch.int32, device=device)
+    expected_large = torch.arange(seqlen_k - top_k, seqlen_k, dtype=torch.int32, device=device)
+    assert torch.equal(idx_det[0, 0].sort().values, expected_small)
+    assert torch.equal(idx_tb1[0, 0].sort().values, expected_small)
+    assert torch.equal(idx_tb2[0, 0].sort().values, expected_large)
+
+    q = torch.zeros((1, 4, 64, 128), dtype=torch.bfloat16, device=device)
+    k = torch.zeros((1, 4, 1, 128), dtype=torch.bfloat16, device=device)
+    w = torch.ones((1, 4, 64), dtype=torch.bfloat16, device=device)
+    for bad in (-1, 3, True):
+        with pytest.raises(ValueError, match="tie_break"):
+            DSA.indexer_forward_top_k_wrapper(q, k, w, top_k=2, ratio=1, tie_break=bad)
+    with pytest.raises(ValueError, match="tie_break"):
+        _interface.indexer_fwd(q, k, w, ratio=1, is_compressed_logits=False, tie_break=1)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("tie_break", [1, 2], ids=["small", "large"])
+def test_DSA_compressed_indexer_forward_tie_break_bshd_microbatch_and_thd(tie_break):
+    """Public indexer_forward_top_k_wrapper honors tie_break across BSHD, microbatch BSHD, and THD."""
+    _require_sm100()
+    from cudnn import DSA
+
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(29)
+    batch, seqlen_q, seqlen_k, h_q, head_dim = 2, 512, 128, 64, 128
+    ratio, top_k = 4, 32
+    codebook = torch.randn(6, head_dim, generator=generator, device=device, dtype=torch.bfloat16)
+    code_ids = torch.randint(0, 6, (batch, seqlen_k), generator=generator, device=device)
+    q = torch.randn(batch, seqlen_q, h_q, head_dim, generator=generator, device=device, dtype=torch.bfloat16)
+    k = codebook[code_ids].unsqueeze(2).contiguous()
+    w = torch.randn(batch, seqlen_q, h_q, generator=generator, device=device, dtype=torch.bfloat16).abs() * 0.1
+
+    dense = DSA.indexer_forward_wrapper(q, k, w, ratio=ratio, sm_scale=head_dim**-0.5)["scores"]
+    single = DSA.indexer_forward_top_k_wrapper(
+        q,
+        k,
+        w,
+        top_k=top_k,
+        ratio=ratio,
+        sm_scale=head_dim**-0.5,
+        microbatch_rows=0,
+        topk_indices_global=False,
+        return_softmax=False,
+        tie_break=tie_break,
+    )["indices"]
+    windowed = DSA.indexer_forward_top_k_wrapper(
+        q,
+        k,
+        w,
+        top_k=top_k,
+        ratio=ratio,
+        sm_scale=head_dim**-0.5,
+        microbatch_rows=256,
+        topk_indices_global=False,
+        return_softmax=False,
+        tie_break=tie_break,
+    )["indices"]
+
+    cu_q = torch.tensor([0, seqlen_q, 2 * seqlen_q], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, seqlen_k, 2 * seqlen_k], dtype=torch.int32, device=device)
+    thd = DSA.indexer_forward_top_k_wrapper(
+        q.reshape(batch * seqlen_q, h_q, head_dim),
+        k.reshape(batch * seqlen_k, 1, head_dim),
+        w.reshape(batch * seqlen_q, h_q),
+        top_k=top_k,
+        ratio=ratio,
+        sm_scale=head_dim**-0.5,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        max_seqlen_q=seqlen_q,
+        max_seqlen_k=seqlen_k,
+        topk_indices_global=False,
+        return_softmax=False,
+        tie_break=tie_break,
+    )["indices"].view(batch, seqlen_q, top_k)
+    torch.cuda.synchronize()
+
+    expected = torch.empty_like(single)
+    alt = torch.empty_like(single)
+    for b in range(batch):
+        for r in range(seqlen_q):
+            row_end = min(seqlen_k, (r + 1) // ratio)
+            expected[b, r] = _ref_stage2_tie_break(dense[b, r, :row_end], top_k, tie_break)
+            alt[b, r] = _ref_stage2_tie_break(dense[b, r, :row_end], top_k, 3 - tie_break)
+
+    assert torch.equal(single.sort(dim=-1).values, expected.sort(dim=-1).values)
+    assert torch.equal(windowed.sort(dim=-1).values, expected.sort(dim=-1).values)
+    assert torch.equal(thd.sort(dim=-1).values, expected.sort(dim=-1).values)
+    assert not torch.equal(single.sort(dim=-1).values, alt.sort(dim=-1).values), "codebook keys must produce observable boundary ties"

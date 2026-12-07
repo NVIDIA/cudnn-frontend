@@ -119,7 +119,7 @@ def _compile_topk(device, capability, max_pools, selected_pools, mode):
 
 
 @lru_cache(maxsize=64)
-def _compile_pooled_select(device, capability, max_pools, selected_pools, pool_size, position_dtype, mode, score_dtype=torch.float32):
+def _compile_pooled_select(device, capability, max_pools, selected_pools, pool_size, position_dtype, mode, score_dtype=torch.float32, tie_break=0):
     _require_dsl()
     import cutlass
     import cutlass.cute as cute
@@ -127,6 +127,8 @@ def _compile_pooled_select(device, capability, max_pools, selected_pools, pool_s
     from cudnn.deepseek_sparse_attention.utils.compiler import compile_options
     from ._select_sm100 import PooledSelectKernel
 
+    if isinstance(tie_break, bool) or tie_break not in (0, 1, 2):
+        raise ValueError(f"tie_break must be 0 (none), 1 (small), or 2 (large), got {tie_break!r}")
     rows, columns = cute.sym_int(64), cute.sym_int(64)
     if score_dtype not in (torch.float32, torch.bfloat16):
         raise ValueError("pooled selection requires FP32 or BF16 scores")
@@ -136,7 +138,7 @@ def _compile_pooled_select(device, capability, max_pools, selected_pools, pool_s
     pos_type = cutlass.Int32 if position_dtype == torch.int32 else cutlass.Int64
     positions = make_fake_tensor(pos_type, (rows,), (cute.sym_int(64),), assumed_align=4)
     output = make_fake_tensor(cutlass.Int32, (cute.sym_int(64), cute.sym_int(64)), (cute.sym_int(64), 1), assumed_align=4)
-    kernel = PooledSelectKernel(1 << (max_pools - 1).bit_length(), selected_pools, pool_size, mode, score_type)
+    kernel = PooledSelectKernel(1 << (max_pools - 1).bit_length(), selected_pools, pool_size, mode, score_type, tie_break=tie_break)
     with torch.cuda.device(device):
         return cute.compile(kernel, scores, scratch, positions, output, make_fake_stream(use_tvm_ffi_env_stream=False), options=compile_options())
 
@@ -175,11 +177,13 @@ class IndexerForward(APIBase):
         pool_slots=None,
         tail_slots=None,
         fp8_scale_format="fp32",
+        tie_break=0,
     ):
         super().__init__()
         self.pool_size, self.page_size, self.selected_pools = int(pool_size), int(page_size), int(selected_pools)
         self.cache_dtype, self.mode = cache_dtype, mode
         self.fp8_scale_format = fp8_scale_format
+        self.tie_break = tie_break
         self._weight_dtype, self._q_dtype = weights.dtype, q.dtype
         self.max_pools = int(max_pools) if max_pools is not None else block_table.shape[1] * self.page_size
         tensors = (q, weights, cache, block_table, cu_query, positions, output, q_scale)
@@ -282,6 +286,8 @@ class IndexerForward(APIBase):
             raise ValueError("fp8_scale_format must be fp32, or ue8m0 with an FP8 cache")
         if not 1 <= self.selected_pools <= 2048 or self.selected_pools % 32 or not 1 <= self.max_pools <= 32768:
             raise ValueError("selected_pools must be a multiple of 32 up to 2048, and max_pools in 1..32768")
+        if isinstance(self.tie_break, bool) or self.tie_break not in (0, 1, 2):
+            raise ValueError(f"tie_break must be 0 (none), 1 (small), or 2 (large), got {self.tie_break!r}")
         rows, columns = self._validate(self._descs, descriptors=True)
         self._workspace_layout(rows, columns)
         if self._update is not None:
@@ -310,7 +316,15 @@ class IndexerForward(APIBase):
             self.fp8_scale_format,
         )
         self._select = _compile_pooled_select(
-            self._device.index, self._capability, self.max_pools, self.selected_pools, self.pool_size, self._position_dtype, self.mode, self._weight_dtype
+            self._device.index,
+            self._capability,
+            self.max_pools,
+            self.selected_pools,
+            self.pool_size,
+            self._position_dtype,
+            self.mode,
+            self._weight_dtype,
+            self.tie_break,
         )
         self._compiled_kernel = True
 
@@ -476,6 +490,7 @@ def indexer_forward_wrapper(
     pool_slots=None,
     tail_slots=None,
     fp8_scale_format="fp32",
+    tie_break=0,
 ):
     """Allocate optional output/workspace and run the prepared indexer."""
     with stream_context(current_stream, q.device):
@@ -503,6 +518,7 @@ def indexer_forward_wrapper(
             pool_slots=pool_slots,
             tail_slots=tail_slots,
             fp8_scale_format=fp8_scale_format,
+            tie_break=tie_break,
         )
         plan.compile()
         if workspace is None:

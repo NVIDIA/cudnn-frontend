@@ -178,6 +178,18 @@ def _block_reduce_f32(
     return s_bcast[0]
 
 
+def _resolve_tie_break(tie_break: int, deterministic: bool) -> int:
+    """Validate ``tie_break`` and resolve the effective stage-2 tie policy.
+
+    Returns 0 (arbitrary), 1 (smaller local KV id), or 2 (larger local KV id).
+    ``deterministic=True`` with ``tie_break=0`` resolves to 1 to match
+    ``IndexerTopK`` and preserve existing ``deterministic=True`` behavior.
+    """
+    if isinstance(tie_break, bool) or tie_break not in (0, 1, 2):
+        raise ValueError(f"tie_break must be 0 (none), 1 (small), or 2 (large), got {tie_break!r}")
+    return 1 if (deterministic and tie_break == 0) else int(tie_break)
+
+
 class CompressTopkStage2:
     """Stage-2 radix top-k over the compact cand_buffer (BSHD).
 
@@ -191,6 +203,7 @@ class CompressTopkStage2:
         block_threads: int = 512,
         is_varlen: bool = False,
         deterministic: bool = False,
+        tie_break: int = 0,
     ):
         assert block_threads % 32 == 0
         assert _NUM_BINS_11 % block_threads == 0 and _NUM_BINS_10 % block_threads == 0, "block_threads must divide both 2048 and 1024"
@@ -203,9 +216,11 @@ class CompressTopkStage2:
         # cand_batch_offsets.  BSHD (default): grid=(seqlen_q, bs), uniform layout.
         self.is_varlen = bool(is_varlen)
         # Compile-time opt-in: exact-value ties at the K-th boundary select the
-        # smallest local KV indices. The default path keeps its existing shared
-        # memory footprint and scheduling-dependent tie-break.
-        self.deterministic = bool(deterministic)
+        # smallest (tie_break=1) or largest (tie_break=2) local KV indices.
+        # The default path (tie_break=0, deterministic=False) keeps its existing
+        # shared memory footprint and scheduling-dependent tie-break.
+        self.tie_break = _resolve_tie_break(tie_break, deterministic)
+        self.deterministic = self.tie_break != 0
 
     # ----- compact-layout arithmetic (Int64) -----
     @cute.jit
@@ -474,9 +489,9 @@ class CompressTopkStage2:
                 if thr_count1 > Int32(0):
                     thr_bin2, thr_count2 = self._find_threshold(s_hist, _NUM_BINS_10, thr_count1, s_warp_sums, s_thr, tidx)
 
-                    if const_expr(self.deterministic):
+                    if const_expr(self.tie_break != 0):
                         if tidx == 0:
-                            s_ctl[1] = seg_len
+                            s_ctl[1] = Int32(-1) if const_expr(self.tie_break == 2) else seg_len
                         cute.arch.barrier()
 
                     # ---- Pass 4: emit bin2 winners (gt) + exactly thr_count2 (eq) ----
@@ -494,9 +509,12 @@ class CompressTopkStage2:
                                         mVal[ob, oq, dst] = v
                                         mIdx[ob, oq, dst] = idx
                                 elif b2 == thr_bin2:
-                                    if const_expr(self.deterministic):
+                                    if const_expr(self.tie_break == 1):
                                         if thr_count2 == Int32(1):
                                             cute.arch.atomic_min(s_ctl.iterator + Int32(1), idx, sem="relaxed", scope="cta")
+                                    elif const_expr(self.tie_break == 2):
+                                        if thr_count2 == Int32(1):
+                                            cute.arch.atomic_max(s_ctl.iterator + Int32(1), idx, sem="relaxed", scope="cta")
                                     else:
                                         slot = atomicAdd(s_ctl.iterator + Int32(1), Int32(1))
                                         if slot < thr_count2:
@@ -519,9 +537,12 @@ class CompressTopkStage2:
                                             mVal[ob, oq, dst] = v
                                             mIdx[ob, oq, dst] = Int32(i)
                                     elif b2 == thr_bin2:
-                                        if const_expr(self.deterministic):
+                                        if const_expr(self.tie_break == 1):
                                             if thr_count2 == Int32(1):
                                                 cute.arch.atomic_min(s_ctl.iterator + Int32(1), Int32(i), sem="relaxed", scope="cta")
+                                        elif const_expr(self.tie_break == 2):
+                                            if thr_count2 == Int32(1):
+                                                cute.arch.atomic_max(s_ctl.iterator + Int32(1), Int32(i), sem="relaxed", scope="cta")
                                         else:
                                             slot = atomicAdd(s_ctl.iterator + Int32(1), Int32(1))
                                             if slot < thr_count2:
@@ -530,12 +551,12 @@ class CompressTopkStage2:
                                                     mVal[ob, oq, dst] = v
                                                     mIdx[ob, oq, dst] = Int32(i)
                     cute.arch.barrier()
-                    if const_expr(self.deterministic):
+                    if const_expr(self.tie_break != 0):
                         strict_count = s_ctl[0]
                         cute.arch.barrier()
                         if thr_count2 == Int32(1):
                             tie_idx = s_ctl[1]
-                            if (tidx == 0) & (tie_idx < seg_len) & (strict_count < Int32(K)):
+                            if (tidx == 0) & (tie_idx >= Int32(0)) & (tie_idx < seg_len) & (strict_count < Int32(K)):
                                 mVal[ob, oq, strict_count] = mCand[row_base + Int64(tie_idx)]
                                 mIdx[ob, oq, strict_count] = tie_idx
                                 s_ctl[0] = strict_count + Int32(1)
@@ -544,10 +565,15 @@ class CompressTopkStage2:
                             tie_count = Int32(0)
                             tile_start = Int32(0)
                             while (tie_count < thr_count2) & (tile_start < seg_len):
-                                column = tile_start + tidx
+                                if const_expr(self.tie_break == 2):
+                                    column = seg_len - Int32(1) - (tile_start + tidx)
+                                    in_bounds = column >= Int32(0)
+                                else:
+                                    column = tile_start + tidx
+                                    in_bounds = column < seg_len
                                 value = Float32(0.0)
                                 matching = Int32(0)
-                                if column < seg_len:
+                                if in_bounds:
                                     value = mCand[row_base + Int64(column)]
                                     matching = Int32(self._twiddle(value) == threshold_key)
                                 rank = _block_scan_inclusive(matching, s_warp_sums, tidx, BT, self.num_warps)
@@ -736,6 +762,7 @@ def compress_stage2_topk(
     return_softmax: bool = False,
     deterministic: bool = False,
     kv_lens: Optional[torch.Tensor] = None,
+    tie_break: int = 0,
 ) -> tuple[torch.Tensor, ...]:
     """Run the stage-2 radix top-k over a compact cand_buffer.
 
@@ -759,15 +786,19 @@ def compress_stage2_topk(
     kernel also emits the FP32 softmax over the selected logits. Padding maps
     to zero. ``out_softmax`` follows the same buffer rules as ``out_logits``.
 
-    When ``deterministic`` is true, exact-value ties at the K-th boundary select
-    the smallest local KV indices, making the selected set reproducible. The
-    within-row slot order remains unspecified. The default false path retains
-    the faster scheduling-dependent tie-break.
+    ``tie_break`` chooses among exact-value ties at the K-th boundary: 0
+    (arbitrary, default), 1 (smallest local KV indices), or 2 (largest local KV
+    indices). When ``deterministic`` is true and ``tie_break=0``, ties resolve
+    toward the smallest local KV indices (equivalent to ``tie_break=1``). This
+    makes the selected set reproducible, while the within-row slot order
+    remains unspecified. The default ``tie_break=0, deterministic=False`` path
+    retains the faster scheduling-dependent tie-break.
 
     Returns (topk_indices (bs, sq, topk) int32 local KV ids; -1 padded,
              topk_logits  (bs, sq, topk) fp32; -inf padded), plus
     topk_softmax (bs, sq, topk) fp32 when requested.
     """
+    effective_tie_break = _resolve_tie_break(tie_break, deterministic)
     if device_major() < 9:
         raise RuntimeError("CuTeDSL compress stage-2 topk requires SM90+")
     if not cand_buffer.is_cuda or cand_buffer.dtype != torch.float32:
@@ -825,12 +856,17 @@ def compress_stage2_topk(
         cand_batch_offsets is not None,
         q_causal_offsets is not None,
         want_softmax,
-        bool(deterministic),
+        effective_tie_break,
     )
     if kv_lens is not None:
         compile_key = ("paged", *compile_key)
     if compile_key not in _compile_cache:
-        kernel_obj = CompressTopkStage2(topk=topk, ratio=ratio, block_threads=block_threads, deterministic=deterministic)
+        kernel_obj = CompressTopkStage2(
+            topk=topk,
+            ratio=ratio,
+            block_threads=block_threads,
+            tie_break=effective_tie_break,
+        )
         _compile_cache[compile_key] = cute.compile(
             kernel_obj,
             _to_cute_tensor(cand_buffer, leading_dim=0),
@@ -885,8 +921,10 @@ def _compile_stage2_topk_varlen(
     val_cute,
     softmax_cute,
     deterministic: bool,
+    tie_break: int = 0,
 ):
     """Compile/cache the varlen radix kernel without binding live output storage."""
+    effective_tie_break = _resolve_tie_break(tie_break, deterministic)
     device_index = device.index
     assert device_index is not None
     capability = device_capability(device)
@@ -900,7 +938,7 @@ def _compile_stage2_topk_varlen(
         block_threads,
         q_causal_offsets is not None,
         want_softmax,
-        bool(deterministic),
+        effective_tie_break,
     )
     if compile_key not in _compile_cache:
         if is_capturing(stream):
@@ -910,7 +948,7 @@ def _compile_stage2_topk_varlen(
             ratio=ratio,
             block_threads=block_threads,
             is_varlen=True,
-            deterministic=deterministic,
+            tie_break=effective_tie_break,
         )
         gpu_arch = gpu_arch_flag(device)
         qco_cute = _to_cute_tensor(q_causal_offsets, leading_dim=0) if q_causal_offsets is not None else None
@@ -950,8 +988,10 @@ def precompile_compress_stage2_topk_varlen(
     q_causal_offsets: Optional[torch.Tensor] = None,
     return_softmax: bool = False,
     deterministic: bool = False,
+    tie_break: int = 0,
 ):
     """Prepare the varlen stage-2 artifact from metadata only; launch nothing."""
+    _resolve_tie_break(tie_break, deterministic)
     device = cu_seqlens_q.device
     if not cu_seqlens_q.is_cuda or not cu_seqlens_k.is_cuda or device != cu_seqlens_k.device:
         raise ValueError("cu_seqlens_q/k must be CUDA tensors on one device")
@@ -991,6 +1031,7 @@ def precompile_compress_stage2_topk_varlen(
         val_cute=fake_cute_tensor(cutlass.Float32, 3, assumed_align=4),
         softmax_cute=fake_cute_tensor(cutlass.Float32, 3, assumed_align=4) if return_softmax else None,
         deterministic=bool(deterministic),
+        tie_break=tie_break,
     )
 
 
@@ -1014,6 +1055,7 @@ def compress_stage2_topk_varlen(
     deterministic: bool = False,
     kv_lens: Optional[torch.Tensor] = None,
     _compiled_kernel=None,
+    tie_break: int = 0,
 ) -> tuple[torch.Tensor, ...]:
     """Native varlen/THD stage-2 top-k over the tight per-batch compact cand_buffer.
 
@@ -1034,8 +1076,9 @@ def compress_stage2_topk_varlen(
     (total_q, topk) fp32 when ``return_softmax`` is true or ``out_softmax``
     is supplied.
 
-    ``deterministic=True`` applies the smallest-local-index tie-break described
-    by :func:`compress_stage2_topk`.
+    ``tie_break`` (0 arbitrary, 1 smallest local KV id, 2 largest local KV id)
+    and ``deterministic=True`` apply the local-index tie policy described by
+    :func:`compress_stage2_topk`.
 
     VALUE CONTRACT (caller-guaranteed; the kernel batch-scans cu_seqlens_q per token
     and would read past the end / mis-slab otherwise): cu_seqlens_q/k start at 0 and
@@ -1044,6 +1087,7 @@ def compress_stage2_topk_varlen(
     ``compress_topk_cand_buffer_size_thd`` (consistent with cu_seqlens / ratio).  The
     interface validates metadata only and never reads these device values back to
     the host."""
+    _resolve_tie_break(tie_break, deterministic)
     if not cand_buffer.is_cuda or cand_buffer.dtype != torch.float32:
         raise ValueError("cand_buffer must be a CUDA float32 tensor")
     if not cand_buffer.is_contiguous():
@@ -1126,6 +1170,7 @@ def compress_stage2_topk_varlen(
             val_cute=_out_cute(val3),
             softmax_cute=softmax3_cute,
             deterministic=deterministic,
+            tie_break=tie_break,
         )
     with torch.cuda.device(device):
         compiled(
