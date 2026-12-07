@@ -975,8 +975,10 @@ class SdpaThdBinder {
             hs = decl[3];
             es = decl[4];
         } else if (f.shape.size() == 4) {
-            if (f.shape[0] != b || f.shape[1] != h || f.shape[3] != d)
-                invalid(std::string(name) + ": effective shape must be (B, H, S, D) for this plan");
+            // (1, H, T, D) is the one-batch view of the packed buffer; ragged offsets and observed storage bound the
+            // tokens.
+            if ((f.shape[0] != b && f.shape[0] != 1) || f.shape[1] != h || f.shape[3] != d)
+                invalid(std::string(name) + ": effective shape must be (B, H, S, D) or (1, H, T, D) for this plan");
             ts = stride(f, 2);
             hs = stride(f, 1);
             es = stride(f, 3);
