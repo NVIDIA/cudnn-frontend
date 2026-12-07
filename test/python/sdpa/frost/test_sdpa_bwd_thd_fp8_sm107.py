@@ -1131,11 +1131,12 @@ def test_prepared_thd_fp8_artifact_reloads_in_fresh_process(tmp_path):
 # --------------------------------------------------------------------------- the graph path: ragged fp8 tensors -> lower_dsl_bwd_fp8 -> packed views
 
 
-def _build_thd_fp8_graph(case, *, stats_layout="head_major", declare_totals=True, envelope_q=None, request_amax=_AMAX, **sdpa_kwargs):
+def _build_thd_fp8_graph(case, *, stats_layout="head_major", declare_totals=True, envelope_q=None, request_amax=_AMAX, origins=None, **sdpa_kwargs):
     """A ragged ``sdpa_fp8_backward`` graph over ``case``'s packed buffers: everything declared as the ENVELOPE (B, H, S_max, D)
     plus a per-tensor ragged offset -- how cuDNN spells a packed tensor -- the twelve scalars as (1, 1, 1, 1) fp32 tensors, the
     requested amax ports real.  ``declare_totals`` passes ``max_total_seq_len_q/kv`` (the python-native graph captures the kwarg;
-    the C++ replay needs the node attribute -- ``_binding_declares_totals``)."""
+    the C++ replay needs the node attribute -- ``_binding_declares_totals``).  ``origins`` maps a port name to its own row offsets
+    (default: ``case.cu_q`` / ``case.cu_k`` by side; Stats stays at ``case.cu_q``)."""
     b, h, hkv, d, dev = case.b, case.h, case.hkv, case.d, case.q.device
     grad = _CUDNN_GRAD[case.grad_dtype]
     s_max_q, s_max_kv = envelope_q or max(max(case.lens_q), 1), max(max(case.lens_kv), 1)
@@ -1145,10 +1146,12 @@ def _build_thd_fp8_graph(case, *, stats_layout="head_major", declare_totals=True
     st_o = [s_max_q * h * dv, dv, h * dv, 1]
     st_v = [s_max_kv * hkv * dv, dv, hkv * dv, 1]
     g = cudnn.pygraph(io_data_type=_FP8, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
-    ro_q_t = (torch.tensor(case.cu_q, dtype=torch.int64, device=dev) * (h * d)).view(b + 1, 1, 1, 1)
-    ro_k_t = (torch.tensor(case.cu_k, dtype=torch.int64, device=dev) * (hkv * d)).view(b + 1, 1, 1, 1)
-    ro_o_t = (torch.tensor(case.cu_q, dtype=torch.int64, device=dev) * (h * dv)).view(b + 1, 1, 1, 1)
-    ro_v_t = (torch.tensor(case.cu_k, dtype=torch.int64, device=dev) * (hkv * dv)).view(b + 1, 1, 1, 1)
+    origins = origins or {}
+
+    def _ro(port, row_elems):
+        cu = origins.get(port, case.cu_k if port in ("k", "v", "dK", "dV") else case.cu_q)
+        return (torch.tensor(cu, dtype=torch.int64, device=dev) * row_elems).view(b + 1, 1, 1, 1)
+
     vp, t = {}, {}
 
     def _ragged(name, s_max, stride, nh, ro_t, width):
@@ -1158,11 +1161,11 @@ def _build_thd_fp8_graph(case, *, stats_layout="head_major", declare_totals=True
         vp[ro] = ro_t
         return x
 
-    t["q"] = _ragged("q", s_max_q, st_q, h, ro_q_t, d)
+    t["q"] = _ragged("q", s_max_q, st_q, h, _ro("q", h * d), d)
     for n in ("o", "dO"):
-        t[n] = _ragged(n, s_max_q, st_o, h, ro_o_t, dv)
-    t["k"] = _ragged("k", s_max_kv, st_kv, hkv, ro_k_t, d)
-    t["v"] = _ragged("v", s_max_kv, st_v, hkv, ro_v_t, dv)
+        t[n] = _ragged(n, s_max_q, st_o, h, _ro(n, h * dv), dv)
+    t["k"] = _ragged("k", s_max_kv, st_kv, hkv, _ro("k", hkv * d), d)
+    t["v"] = _ragged("v", s_max_kv, st_v, hkv, _ro("v", hkv * dv), dv)
     t_cap = max(64, -(-case.cap_q // 64) * 64)
     if stats_layout == "head_major":
         stats_stride = [h * t_cap, t_cap, 1, 1]
@@ -1192,9 +1195,9 @@ def _build_thd_fp8_graph(case, *, stats_layout="head_major", declare_totals=True
     outs = g.sdpa_fp8_backward(**{k: t[k] for k in ("q", "k", "v", "o", "dO", *_SCALARS)}, stats=st, **kw)
     t.update(zip(("dQ", "dK", "dV") + _AMAX, outs))
     for name, s_max, stride, nh, ro_t, width in (
-        ("dQ", s_max_q, st_q, h, ro_q_t, d),
-        ("dK", s_max_kv, st_kv, hkv, ro_k_t, d),
-        ("dV", s_max_kv, st_v, hkv, ro_v_t, dv),
+        ("dQ", s_max_q, st_q, h, _ro("dQ", h * d), d),
+        ("dK", s_max_kv, st_kv, hkv, _ro("dK", hkv * d), d),
+        ("dV", s_max_kv, st_v, hkv, _ro("dV", hkv * dv), dv),
     ):
         t[name].set_output(True).set_data_type(grad).set_dim([b, nh, s_max, width]).set_stride(stride)
         ro = g.tensor(name=f"{name}_ro", dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64)
@@ -1416,6 +1419,7 @@ def test_fp8_thd_scratch_plan_is_the_packed_carve(knob, monkeypatch):
     extra buffers, and the amax scratch.  ``regions[seq_kv].numel`` is pinned to the family's map-slot count."""
     from cudnn.frost.tile_dsl.thd import THD_BWD_MAPS_META_WORDS
     from cudnn.sdpa.bwd import api_dsl_sm107 as sm107
+    from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
     from cudnn.sdpa.fwd.api_dsl import ws_align
 
     monkeypatch.setattr(sm107, "FP8_DS_DTYPE", knob)
@@ -1445,7 +1449,7 @@ def test_fp8_thd_scratch_plan_is_the_packed_carve(knob, monkeypatch):
     assert all(
         name not in plan for name in ("q_pad", "do_pad", "lse_pad", "k_pad", "v_pad")
     ), "no staging under THD: the packed path reads the caller's buffers"
-    assert api.scratch_workspace_bytes() == sum(ws_align(math.prod(s) * dt.itemsize) for s, dt in plan.values())
+    assert api.scratch_workspace_bytes() == sum(ws_align(math.prod(s) * dt.itemsize) for s, dt in plan.values()) + WORKSPACE_SLACK
     # the external-delta plan: the SAME carve minus its first region, exactly
     ext = _thd_adapter(b=b, h=h, hkv=hkv, external_delta=True, **_TOTALS)
     assert ext.check_support() and [n for n, _s, _d in ext._scratch_shapes()] == names[1:]
@@ -1739,14 +1743,16 @@ def _exec_fp8_graph(case, *, stats_layout="token_major", out_fill=float("nan"), 
     return dq, dk, dv, {name[len("amax_") :]: a.item() for name, a in amax_t.items()}, (g, vp, t)
 
 
-def _assert_same_sequences_and_untouched_gaps(packed_case, pad_case, packed_out, pad_out):
+def _assert_same_sequences_and_untouched_gaps(packed_case, pad_case, packed_out, pad_out, out_origins=None):
     """Each sequence's dQ / dK / dV bytes at its padded origin equal the packed run's, every gap row keeps the NaN prefill, and the
-    amax values match: the origins move addresses, never the arithmetic, the work split or the live region the amax folds."""
+    amax values match: the origins move addresses, never the arithmetic, the work split or the live region the amax folds.
+    ``out_origins`` gives an output its own offsets (default: the padded case's side offsets)."""
+    o = out_origins or {}
     for k, (name, cu_p, cu_x, lens) in enumerate(
         (
-            ("dQ", packed_case.cu_q, pad_case.cu_q, packed_case.lens_q),
-            ("dK", packed_case.cu_k, pad_case.cu_k, packed_case.lens_kv),
-            ("dV", packed_case.cu_k, pad_case.cu_k, packed_case.lens_kv),
+            ("dQ", packed_case.cu_q, o.get("dQ", pad_case.cu_q), packed_case.lens_q),
+            ("dK", packed_case.cu_k, o.get("dK", pad_case.cu_k), packed_case.lens_kv),
+            ("dV", packed_case.cu_k, o.get("dV", pad_case.cu_k), packed_case.lens_kv),
         )
     ):
         a, x = packed_out[k], pad_out[k]
@@ -1794,6 +1800,44 @@ def test_graph_thd_fp8_origins_rebind():
         if key.get_name() in by_name:
             vp[key] = by_name[key.get_name()]
     _assert_same_sequences_and_untouched_gaps(case, second, packed_out, _exec_fp8_graph(second, graph=(g, vp, t)))
+
+
+def _relaid(case, port_gaps, fill):
+    """``case`` with each named port moved to its own layout (``gaps[i]`` filler rows after sequence i, same total capacity);
+    returns the case and the per-port origins for ``_build_thd_fp8_graph``."""
+    attr = {"q": "q", "k": "k", "v": "v", "o": "o", "dO": "do"}
+    moved, origins = {}, {}
+    for port, gaps in port_gaps.items():
+        lens, cu_now = (case.lens_kv, case.cu_k) if port in ("k", "v", "dK", "dV") else (case.lens_q, case.cu_q)
+        cu = [0]
+        for n, g in zip(lens, gaps):
+            cu.append(cu[-1] + n + g)
+        assert cu[-1] == cu_now[-1], f"{port}: a layout of one side keeps that side's capacity"
+        origins[port] = cu
+        if port in attr:
+            x = getattr(case, attr[port])
+            out = torch.full_like(x, fill)
+            for i, n in enumerate(lens):
+                out[:, cu[i] : cu[i] + n].copy_(x[:, cu_now[i] : cu_now[i] + n])
+            moved[attr[port]] = out
+    return type(case)(**{**vars(case), **moved}), origins
+
+
+@requires_rubin
+@pytest.mark.parametrize("causal", [False, True], ids=["unmasked", "causal"])
+def test_graph_thd_fp8_independent_port_origins(causal):
+    """GQA with an empty middle sequence (a repeated prefix), every port at its own gap pattern: dK and dV differ from each other
+    and from K / V, so a swapped or shared origin row in the stage-4 GQA fold, or any port read at another port's offsets, fails."""
+    lens = (300, 0, 200)
+    case = _thd_fp8_case(lens, lens, 4, 2, causal=causal)
+    kw = dict(use_causal_mask=True) if causal else {}
+    packed_out = _exec_fp8_graph(case, **kw)
+    _check_fp8(case, *packed_out[:3], packed_out[3])
+    base = padded(case, [5, 0, 9], float("nan"))
+    port_gaps = {"o": [0, 14, 0], "dO": [14, 0, 0], "v": [0, 0, 14], "dQ": [7, 7, 0], "dK": [0, 3, 11], "dV": [11, 0, 3]}
+    pad_case, origins = _relaid(base, port_gaps, float("nan"))
+    pad_out = _exec_fp8_graph(pad_case, origins=origins, **kw)
+    _assert_same_sequences_and_untouched_gaps(case, base, packed_out, pad_out, out_origins=origins)
 
 
 @requires_sm80

@@ -52,7 +52,8 @@ from .d128_thd_contract import KV_PORTS, validate_launch
 from .prepared import ATTRIBUTES, ROLES, BwdLaunchSpec, Operand
 from .prepared_sm100_d128_grouped import check_support as _check_support_grouped
 from .prepared_sm100_d128_grouped import dkv_accum
-from .prepared_sm100_d128_thd import THD_ATTRIBUTES, THD_ROLES, _GuardedEntry
+from .prepared_sm100_d128_thd import THD_ATTRIBUTES, THD_ROLES
+from .thd_plan import GuardedFrame
 
 
 def cta_pair(api):
@@ -449,7 +450,7 @@ def compile_plan(api):
     if fn is None:
         raise NotImplementedError("grouped 2-CTA d128 requires a positional tvm-ffi entry")
     prefix = (api._thd_t_q, api._thd_t_kv, api._thd_t_q_phys, api._thd_t_kv_phys, api.s_q_max, api.s_k_max, api._thd_head_pitch)
-    fn = _GuardedDenseEntry(fn, prefix, operands, required) if dense else _GuardedEntry(partial(fn, *prefix), operands, required)
+    fn = _GuardedDenseEntry(fn, prefix, operands, required) if dense else GuardedFrame(partial(fn, *prefix), operands, required)
     owner = SimpleNamespace(
         entry=entry,
         workspace_bytes=required,
