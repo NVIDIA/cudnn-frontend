@@ -42,7 +42,7 @@ def _graph(b, h, S, D):
     g = cudnn.pygraph(io_data_type=cudnn.data_type.HALF, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     stride = [S * h * D, D, h * D, 1]
     q, k, v = (g.tensor(name=n, dim=[b, h, S, D], stride=stride, data_type=cudnn.data_type.HALF) for n in "qkv")
-    o, _ = g.sdpa(q, k, v, is_inference=True, attn_scale=1.0 / math.sqrt(D))
+    o, _ = g.sdpa(q, k, v, generate_stats=False, attn_scale=1.0 / math.sqrt(D))
     o.set_output(True).set_data_type(cudnn.data_type.HALF).set_dim([b, h, S, D]).set_stride(stride)
     g.validate()
     g.build_operation_graph()

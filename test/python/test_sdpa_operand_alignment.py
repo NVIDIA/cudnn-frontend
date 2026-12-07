@@ -61,7 +61,7 @@ def _pin_native(g):
 def _forward_graph(pitch, **graph_kwargs):
     g = pygraph(io_data_type=cudnn.data_type.HALF, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT, **graph_kwargs)
     q, k, v = (g.tensor(name=n, dim=[B, H, S, D], stride=_strides(pitch), data_type=cudnn.data_type.HALF) for n in "qkv")
-    o, _ = g.sdpa(q, k, v, is_inference=True, attn_scale=SCALE)
+    o, _ = g.sdpa(q, k, v, generate_stats=False, attn_scale=SCALE)
     o.set_output(True).set_data_type(cudnn.data_type.HALF).set_dim([B, H, S, D]).set_stride(_strides(pitch))
     g.validate()
     g.build_operation_graph()
@@ -221,7 +221,7 @@ def _legacy_slice_graph(start):
     q_full = g.tensor(name="q_full", dim=[B, H, S, _WIDTH], stride=_strides(_WIDTH), data_type=cudnn.data_type.HALF)
     q = g.slice(q_full, [slice(None), slice(None), slice(None), slice(start, start + D)])
     k, v = (g.tensor(name=n, dim=[B, H, S, D], stride=_strides(_WIDTH), data_type=cudnn.data_type.HALF) for n in "kv")
-    o, _ = g.sdpa(q, k, v, is_inference=True, attn_scale=SCALE)
+    o, _ = g.sdpa(q, k, v, generate_stats=False, attn_scale=SCALE)
     o.set_output(True).set_data_type(cudnn.data_type.HALF).set_dim([B, H, S, D]).set_stride(_strides(_WIDTH))
     g.validate()
     g.build_operation_graph()
