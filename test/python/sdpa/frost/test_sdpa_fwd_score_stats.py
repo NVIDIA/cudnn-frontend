@@ -186,7 +186,8 @@ def test_adapter_signatures_append_the_score_kwargs():
 
     ctor = inspect.signature(SdpaFwdDsl.__init__).parameters
     # ... followed by the resident-block operands of the Rubin small tiles (sample_bias / sample_kv_mask) and their knobs,
-    # then the in-launch reduction of a split (cluster_reduce), then the batch-invariant classes' switch.
+    # then the in-launch reduction of a split (cluster_reduce), then the batch-invariant classes' switch, then the FP8 K/V
+    # output rescale (o_scale), then the device-chosen THD split count (split_kv_runtime).
     j = list(ctor).index("sample_score_max")
     assert list(ctor)[j:] == [
         "sample_score_max",
@@ -205,6 +206,7 @@ def test_adapter_signatures_append_the_score_kwargs():
         "cluster_reduce",
         "batch_invariant",
         "o_scale",
+        "split_kv_runtime",
     ], list(ctor)[j:]
     assert ctor["sample_score_max"].default is None and ctor["sample_score_sum_exp"].default is None
     ex = inspect.signature(SdpaFwdDslSm100.execute).parameters
