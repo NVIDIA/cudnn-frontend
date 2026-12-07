@@ -1101,9 +1101,9 @@ class VariantPackNative {
     }
 
     bool
-    all_tma_layout(std::string &offender) const {
-        for (size_t i = 0; i < operands_.size(); i++) {
-            const Operand &operand = operands_[i];
+    all_tma_layout(const std::vector<size_t> &indices, std::string &offender) const {
+        for (size_t i : indices) {
+            const Operand &operand = operands_.at(i);
             if (!operand.filled || operand.ndim < 3) continue;
             const int64_t bytes = (static_cast<int64_t>(operand.dtype.bits) * operand.dtype.lanes) / 8;
             if (bytes <= 0 || 16 % bytes != 0) continue;
@@ -1934,9 +1934,9 @@ its parts.
                  bool ok = self.all_dense_layout(offender);
                  return py::make_tuple(ok, offender);
              })
-        .def("all_tma_layout", [](const VariantPackNative &self) {
+        .def("all_tma_layout", [](const VariantPackNative &self, const std::vector<size_t> &indices) {
             std::string offender;
-            bool ok = self.all_tma_layout(offender);
+            bool ok = self.all_tma_layout(indices, offender);
             return py::make_tuple(ok, offender);
         });
     init_sdpa_thd_binding(m);

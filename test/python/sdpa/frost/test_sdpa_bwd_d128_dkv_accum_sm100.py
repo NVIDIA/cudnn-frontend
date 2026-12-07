@@ -82,7 +82,7 @@ _PROBE = textwrap.dedent(r"""
         compile_host((B, H, HK, True), specs, dtypes, cutlass.BFloat16, True, 100, **fields)
     else:
         from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.prepared_host import compile_host_grouped_thd as compile_host
-        compile_host((B, H, HK, True), specs, dtypes, cutlass.BFloat16, True, 100, **fields)
+        compile_host((H, HK, True), specs, dtypes, cutlass.BFloat16, True, 100, **fields)
     ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
     if not ptxs:
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
@@ -329,6 +329,20 @@ def test_dkv_accum_fp32_n_q_one_more_items_than_sms(body):
     hq, b = 8, 2
     skv = 256 * ((sms // (hq * b)) + 2) + 128
     case = make_case((128, 64), (skv, skv - 256), hq=hq, hkv=1, dtype=torch.bfloat16, causal=True, stats_layout="TH1")
+    _run(case, body, **_FP32)
+
+
+@pytest.mark.parametrize("body", _BODY_IDS)
+def test_dkv_accum_fp32_capped_aux_grid_strides_over_the_kv_total(body):
+    """32 heads cap the 1-CTA chain's dQ-zero / cast grid below the live KV rows while the live Q rows fit one pass, so only the KV total
+    drives the fp32 dK / dV zeroing and cast past the first pass (empty sides on both ports, a 2x declared KV capacity). The pair chain
+    launches the cast on its full declared grid, so its case is the uncapped numerical control."""
+    _require_accumulation()
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.kernel import AUX_GRID_CTAS, ROWS_PER_CTA
+
+    lq, lk = (20, 1, 40, 0, 30, 25, 0), (1500, 9, 2900, 33, 2600, 1555, 0)
+    assert sum(lq) < AUX_GRID_CTAS // 32 * ROWS_PER_CTA * 2 < sum(lk)
+    case = make_case(lq, lk, hq=32, hkv=8, dtype=torch.bfloat16, causal=False, stats_layout="HN", capacities=(2 * sum(lq), 2 * sum(lk)))
     _run(case, body, **_FP32)
 
 

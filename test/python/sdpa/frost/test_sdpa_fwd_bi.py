@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103) through the public graph API.
+"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103; SM107) through the public graph API.
 
 One token-level problem -- requests whose lengths cross the class's 512-key chunks -- runs through every graph form
 that requests the ``BATCH_INVARIANT`` numerical note. A segment ``(request, q_lo, kv_len)`` runs the request's query
@@ -24,8 +24,9 @@ _CLASSES = {
     90: ("sdpa_fwd_sm90_bi", True, (64, 256, 512, (192, 128)), True),
     100: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
     103: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
+    107: ("sdpa_fwd_sm107_bi", True, (64,), False),
 }
-pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100 or SM103")]
+pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100, SM103 or SM107")]
 
 BI, THD_Q, EXTRA_DIMS, THD_SPLIT = _CLASSES.get(_SM, (None, False, (), False))
 THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if THD_SPLIT else set()
@@ -214,9 +215,11 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before_window=None):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
-    segment's length NaN. ``page_pitch`` (elements) pads the pages apart; the live pages then follow one NaN page 0."""
+    segment's length NaN. ``page_pitch`` (elements) pads the pages apart; the live pages then follow one NaN page 0.
+    ``nan_before_window``: a left band bound; the pages wholly before the first key a segment's first query row sees
+    under it stay NaN too (the pages serving engines recycle behind a sliding window)."""
     gen = torch.Generator().manual_seed(77)
     max_pages = max(-(-kv // page) for _, _, kv in segments)
     live = sum(-(-kv // page) for _, _, kv in segments)
@@ -233,12 +236,14 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None):
             pools.append(flat.as_strided((count, H_KV, page, w), (page_pitch, page * w, w, 1)))
     table = torch.full((len(segments), 1, max_pages, 1), count - 1, dtype=torch.int32)
     used = 0
-    for i, (r, _, kv) in enumerate(segments):
+    for i, (r, q_lo, kv) in enumerate(segments):
         for p in range(-(-kv // page)):
             phys = order[used]
             used += 1
             table[i, 0, p, 0] = phys
             lo, hi = p * page, min(kv, (p + 1) * page)
+            if nan_before_window is not None and hi <= q_lo - nan_before_window + 1:
+                continue
             for pool, idx in zip(pools, (1, 2)):
                 pool[phys, :, : hi - lo] = reqs[r][idx][lo:hi].transpose(0, 1)
     table = table.cuda()
@@ -254,7 +259,7 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None):
     return nodes, dict(paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=max_pages * page)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, page_pitch=None):
+def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, page_pitch=None, nan_before_window=False):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
@@ -277,7 +282,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, page_pit
             kv[name] = g.tensor_like(store)
             vp[kv[name]] = store
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch, window if nan_before_window else None)
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -553,6 +558,38 @@ def test_small_pages_keep_a_4gib_page_pitch():
         _assert_rows_equal(reference, wide.launch(plan), f"4 GiB page pitch, plan {wide.g.get_plan_name_at_index(plan)}")
 
 
+def _check_small_pages_window(d, page):
+    """Pools of 1, 2 and 4 keys per page (the swap-AB placement's gather stage) under a left band bound: the pages wholly
+    before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
+    key gets P = +0, but 0 * NaN read from such a page would still reach O."""
+    if _SM not in (100, 103):
+        pytest.skip("small pages are an SM100 / SM103 swap-AB placement")
+    dtype, window = torch.bfloat16, 200
+    reqs = _problem(dtype, d, lengths=_lengths_for(d))
+    n = reqs[0][0].shape[0]
+    steps = {
+        "decode": [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517)],
+        "multi-token decode": [(0, n - 4, n), (1, 513, 517)],
+    }
+    for phase, segments in steps.items():
+        reference = _dense(reqs, segments, d, dtype, window=window).launch()
+        small = _dense(reqs, segments, d, dtype, window=window, page=page, nan_before_window=True)
+        assert small.plans, f"{phase}: no plan at page {page}"
+        for plan in small.plans:
+            _assert_rows_equal(reference, small.launch(plan), f"{phase}, page {page}, plan {small.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+def test_small_pages_skip_pages_before_the_window():
+    _check_small_pages_window(128, 1)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("d, page", [(128, 2), (128, 4), (256, 1), (256, 2), (256, 4)])
+def test_small_pages_skip_pages_before_the_window_sweep(d, page):
+    _check_small_pages_window(d, page)
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("page", [64, None], ids=["paged", "dense"])
 def test_d64_quadrant_placement_stores_the_single_q_rows(page):
@@ -704,21 +741,26 @@ def test_unserved_request_raises_instead_of_falling_back(when):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 class's admission")
-@pytest.mark.parametrize("case", ["d96", "fp8_kv_d256", "runtime_scale_d256"])
+@pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's admission, on SM100 / SM103 and the Rubin row")
+@pytest.mark.parametrize("case", ["d96", "fp8_kv_d256", "fp8_kv_d128", "runtime_scale_d256", "bias"])
 def test_note_declines_what_the_class_does_not_serve(case):
-    """The class serves exact head dims with a positive build-time scale, and FP8 K/V only on its single-Q row body: a D96
-    graph, BF16 Q over FP8 K/V at D256 and a runtime (pass-by-value) attn_scale, whose sign is unknown at build, get no
-    plan from the note."""
-    d = {"d96": 96}.get(case, 256)
-    io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case == "fp8_kv_d256" else cudnn.data_type.BFLOAT16
+    """The class serves exact head dims with a positive build-time scale and no bias, and FP8 K/V only on the SM100 / SM103
+    single-Q row body: a D96 graph, BF16 Q over FP8 K/V at D256 (and at D128 on the Rubin row), a runtime (pass-by-value)
+    attn_scale, whose sign is unknown at build, and an additive bias get no plan from the note."""
+    if case == "fp8_kv_d128" and _SM != 107:
+        pytest.skip("SM100 / SM103 serve FP8 K/V at D128")
+    d = {"d96": 96, "fp8_kv_d128": 128, "bias": 128}.get(case, 256)
+    io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case.startswith("fp8_kv") else cudnn.data_type.BFLOAT16
     g = _graph(torch.bfloat16)
     q = g.tensor(dim=[2, H_Q, 256, d], stride=[256 * H_Q * d, d, H_Q * d, 1], data_type=io)
     k, v = (g.tensor(dim=[2, H_KV, 256, d], stride=[256 * H_KV * d, d, H_KV * d, 1], data_type=kv) for _ in range(2))
     scale = d**-0.5
     if case == "runtime_scale_d256":
         scale = g.tensor(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
-    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True)
+    extra = {}
+    if case == "bias":
+        extra["bias"] = g.tensor(dim=[2, H_Q, 256, 256], stride=[H_Q * 256 * 256, 256 * 256, 256, 1], data_type=io)
+    o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True, **extra)
     o.set_output(True).set_dim([2, H_Q, 256, d]).set_stride([256 * H_Q * d, d, H_Q * d, 1]).set_data_type(io)
     st.set_output(True).set_dim([2, H_Q, 256, 1]).set_stride([256 * H_Q, 256, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
     g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
