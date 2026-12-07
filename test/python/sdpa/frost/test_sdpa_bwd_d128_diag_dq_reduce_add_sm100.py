@@ -59,10 +59,10 @@ _PROBE = textwrap.dedent(r"""
     kw = {"diag_delete_dq_reduce_add": True} if flag else {}
     if host == "grouped_thd":
         from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.prepared_host import compile_host_grouped_thd as compile_host
-        compile_host((B, H, HK, True), spec_for(H, HK), dtypes, cutlass.BFloat16, True, sm, **kw)
+        compile_host((H, HK, True), spec_for(H, HK), dtypes, cutlass.BFloat16, True, sm, **kw)
     else:
         from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.prepared_host import compile_host_thd as compile_host
-        compile_host((B, H, True), spec_for(H, H), dtypes, cutlass.BFloat16, True, sm, **kw)
+        compile_host((H, True), spec_for(H, H), dtypes, cutlass.BFloat16, True, sm, **kw)
     ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
     if not ptxs:
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
