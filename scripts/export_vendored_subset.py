@@ -19,8 +19,11 @@ The kernel symbol prefix (``set_name_prefix("cudnn", ...)``) and the environment
 Which modules are copied: every module imported by an ``import`` statement (at any depth, also inside
 functions) of a copied module, transitively, plus the parent packages. A module named only in a string
 (the lazy export tables, the engine manifest) is copied only when something imports it; otherwise the
-string stays a dangling reference, which the lazy tables report as an ``ImportError`` when used.
-``--include`` adds modules explicitly.
+string stays a dangling reference, which the lazy tables and the manifest report as unavailable when
+used. ``--follow PACKAGE`` copies every module of a subpackage, with what those import: FROST engines
+are named only in the manifest, and their kernels are templates loaded by file path, so neither is
+reached by imports. ``--follow cudnn.sdpa`` lets the copy serve FROST SDPA plans wherever the CuTe DSL
+runtime is installed. ``--include`` adds modules explicitly.
 
 The native extension (``_compiled_module``) is not built here. Build it with
 ``CUDNN_FRONTEND_PYTHON_NB_DOMAIN`` set to a domain of your own and pass it with ``--extension``.
@@ -29,7 +32,7 @@ Usage::
 
     export_vendored_subset.py --out DIR --root torch._vendor.cudnn_frontend \\
         --op-namespace torch_vendor_cudnn --cache-name torch_vendor_cudnn_frontend \\
-        --entry cudnn.torch [--include MODULE ...] [--extension PATH] [--check]
+        --entry cudnn.torch [--follow PREFIX ...] [--include MODULE ...] [--extension PATH] [--check]
 
 ``--check`` then imports every entry module of the copy in a fresh interpreter (with ``DIR`` on
 ``sys.path``) and fails if anything imports the original ``cudnn`` package.
@@ -100,6 +103,14 @@ def imported_modules(source_dir: Path, module: str, tree: ast.AST) -> Set[str]:
     return {m for m in found if module_file(source_dir, m)}
 
 
+def package_modules(source_dir: Path, package: str) -> List[str]:
+    """Every module of ``package`` (``cudnn.a``) and its subpackages."""
+    init = module_file(source_dir, package)
+    if init is None or init.name != "__init__.py":
+        raise SystemExit(f"error: --follow {package} is not a package of {source_dir}")
+    return sorted(module_name(source_dir, f) for f in init.parent.rglob("*.py") if "__pycache__" not in f.parts)
+
+
 def closure(source_dir: Path, entries: Iterable[str]) -> Set[str]:
     todo = list(entries)
     seen: Set[str] = set()
@@ -109,6 +120,8 @@ def closure(source_dir: Path, entries: Iterable[str]) -> Set[str]:
             continue
         path = module_file(source_dir, mod)
         if path is None:
+            if source_dir.joinpath(*mod.split(".")[1:]).is_dir():
+                continue  # a namespace package (no __init__.py): its modules are copied, it has no file
             raise SystemExit(f"error: {mod} is not a module of {source_dir}")
         seen.add(mod)
         parts = mod.split(".")
@@ -232,7 +245,8 @@ def rewrite(source_dir: Path, path: Path, kept: Set[str], r: Renames) -> str:
 
 def export(args: argparse.Namespace) -> Dict[str, object]:
     source_dir = Path(args.source).resolve()
-    modules = closure(source_dir, [*args.entry, *args.include, SOURCE_ROOT])
+    followed = [m for package in args.follow for m in package_modules(source_dir, package)]
+    modules = closure(source_dir, [*args.entry, *args.include, *followed, SOURCE_ROOT])
     r = Renames(args.root, args.op_namespace, args.cache_name)
     out_dir = Path(args.out).resolve().joinpath(*args.root.split("."))
     if out_dir.exists():
@@ -287,6 +301,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--op-namespace", required=True, help="torch.library namespace of the copy")
     p.add_argument("--cache-name", required=True, help="replaces 'cudnn_frontend' in on-disk cache directory names")
     p.add_argument("--entry", action="append", required=True, help="module the embedding project imports (repeatable)")
+    p.add_argument("--follow", action="append", default=[], help="copy every module of this subpackage, e.g. cudnn.sdpa (repeatable)")
     p.add_argument("--include", action="append", default=[], help="extra module to copy with its imports (repeatable)")
     p.add_argument("--extension", help="a _compiled_module built with CUDNN_FRONTEND_PYTHON_NB_DOMAIN set")
     p.add_argument("--source", default=str(SOURCE_DIR), help=argparse.SUPPRESS)
@@ -298,6 +313,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.error("--op-namespace must be an identifier other than 'cudnn'")
     if not re.fullmatch(r"[A-Za-z0-9_]+", args.cache_name) or args.cache_name == CACHE_NAME:
         p.error("--cache-name must be a directory name other than 'cudnn_frontend'")
+    if any(f != SOURCE_ROOT and not f.startswith(SOURCE_ROOT + ".") for f in args.follow):
+        p.error("--follow takes a subpackage of 'cudnn', e.g. cudnn.sdpa")
     report = export(args)
     print(json.dumps(report, indent=2))
     if args.check:
