@@ -25,7 +25,15 @@ in the launch: every other cluster has made its failing claim before it, and a c
 and is still running its tile never touches the counter again.  That claim stores 0, so the counter is 0 at every
 launch boundary without a memset (CUDA graphs replay the launch as it is).  Every cluster of the grid -- a
 communication cluster after its stream -- has to claim at least once for the count to hold: the grids are sized to
-the resident clusters (``resident_clusters``), never past them, so no cluster waits for another to exit.
+the resident cluster capacity (``resident_clusters``), never past it, so within an uncontended SM partition no
+cluster waits for another to exit.
+
+Residency assumption: ``resident_clusters`` queries the hardware occupancy capacity of the stream's device or
+Green Context SM partition, not a dynamic SM reservation.  Because communication roles are assigned by physical
+``cluster_idx < comm_clusters`` and producer/consumer progress requires all launched clusters to be co-resident,
+each megakernel expects exclusive use of its stream's device or Green Context SM partition while executing (do
+not overlap independent long-running kernels on the same SM partition; isolate concurrent work in a separate
+Green Context).
 
 Host side (no CUTLASS import); the device operations are in ``_task_claim_device``.
 """
@@ -144,9 +152,11 @@ def _resolve_stream_and_context(device_index: int, stream):
 def resident_clusters(device, cluster_size: int, stream=None) -> int:
     """Clusters of ``cluster_size`` CTAs (one CTA per SM, the megakernels' shared memory) the device/context
     holds at once: ``cuOccupancyMaxActiveClusters`` through CUTLASS's ``HardwareInfo`` on the launch ``stream``
-    (respecting green-context SM partitions), cached per ``(device, cluster_size, partition_key)``.  Never
-    silently falls back to ``SM_count // cluster_size`` or omits ``stream=``, and refuses cold occupancy queries
-    during CUDA Graph capture."""
+    (respecting green-context SM partitions), cached per ``(device, cluster_size, partition_key)``.  This reports
+    partition capacity rather than reserving SMs at runtime, so callers must give the megakernel exclusive use of
+    that device or Green Context SM partition while it runs.  Never silently falls back to
+    ``SM_count // cluster_size`` or omits ``stream=``, and refuses cold occupancy queries during CUDA Graph
+    capture."""
     import inspect
     import torch
     from cuda.bindings import driver as cuda

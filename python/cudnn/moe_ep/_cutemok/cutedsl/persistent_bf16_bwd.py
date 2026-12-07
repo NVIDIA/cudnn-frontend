@@ -1645,7 +1645,7 @@ def compile_backward_bf16(
 
     placeholder = shared_placeholder(device)
     shared = (lambda *shape: bf16(*shape)) if has_shared else (lambda *shape: placeholder)
-    words = torch.zeros(2 * capacity + 8, dtype=torch.int32, device=device)
+    words = torch.zeros(2 * capacity + 12, dtype=torch.int32, device=device)
     inputs = PersistentBf16BwdInputs(
         x_shared=bf16(tokens, h),
         x_routed=bf16(macro, r),
@@ -1671,7 +1671,7 @@ def compile_backward_bf16(
         d_x_peer_ptrs=tuple(workspace.d_x_routed_buffer_ptrs),
         router_peer_ptrs=tuple(workspace.router_weight_buffer_ptrs),
         d_router_peer_ptrs=tuple(workspace.d_router_weight_buffer_ptrs),
-        valid_tokens_per_expert=words[2 * capacity + 5 : 2 * capacity + 6],
+        valid_tokens_per_expert=words[2 * capacity + 8 : 2 * capacity + 9],
     )
     main_grads = None
     if main_grad_dtype is not None:
