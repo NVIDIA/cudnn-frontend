@@ -485,10 +485,6 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, tmp_path)
     import subprocess
     import sys
 
-    if operation == "dglu_signal":
-        from gemm.cutedsl._streaming_signal_blockscaled import require_kind
-
-        require_kind("dglu_bf16")
     env = dict(
         os.environ,
         CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
