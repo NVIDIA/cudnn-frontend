@@ -472,12 +472,16 @@ def pooled_indexer_select(
     sm_scale: float = 1.0,
     deterministic: bool = False,
     stream=None,
+    tie_break: int = 0,
 ) -> TupleDict:
     """Select the top pools and return their softmax in one launch. Returns ``{'pool_ids' (B, S, K) INT32 local, 'predict' (B, S, K) FP32, 'logits'}``.
 
     The ratio-causal rule of the compressed indexer forward with ``ratio = pool_size``
     is the pooled eligibility rule; ``predict`` feeds ``pooled_indexer_backward``
-    directly, so the backward needs no predict recompute.
+    directly, so the backward needs no predict recompute. ``tie_break`` selects
+    how exact-value ties at the K-th boundary are broken: 0 (arbitrary;
+    smallest when ``deterministic=True``), 1 (smaller pool id), or 2 (larger
+    pool id).
     """
     from cudnn.deepseek_sparse_attention.indexer_forward.api import indexer_forward_top_k_wrapper
 
@@ -492,6 +496,7 @@ def pooled_indexer_select(
             return_softmax=True,
             topk_indices_global=False,
             deterministic=deterministic,
+            tie_break=tie_break,
             stream=handle,
         )
     return TupleDict(pool_ids=result["indices"], predict=result["softmax"], logits=result["logits"])

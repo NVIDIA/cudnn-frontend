@@ -13,8 +13,8 @@ from cudnn.deepseek_sparse_attention.indexer_top_k.indexer_top_k_decode_varlen i
 
 
 class PooledSelectKernel(IndexerTopKKernelVarlenDecode):
-    def __init__(self, max_pools, selected_pools, pool_size, mode, score_dtype=cutlass.Float32):
-        super().__init__(score_dtype, max_pools, selected_pools, return_val=False, large_occupancy=mode == "prefill")
+    def __init__(self, max_pools, selected_pools, pool_size, mode, score_dtype=cutlass.Float32, tie_break=0):
+        super().__init__(score_dtype, max_pools, selected_pools, return_val=False, large_occupancy=mode == "prefill", tie_break=tie_break)
         if score_dtype == cutlass.BFloat16 and 8192 <= max_pools <= 32768:
             # BF16 uses one shared candidate buffer; keep it on chip.
             self.indexer_topk_smem_input_size = max_pools
