@@ -1319,8 +1319,10 @@ def _nvfp4_graph(case):
     k, v = (g.tensor(dim=[2, H_KV, s_kv, d], stride=[s_kv * H_KV * d, d, H_KV * d, 1], data_type=kv_io) for _ in range(2))
     ds = d // 16
     sf = dict(dim=[2, H_KV, s_kv, ds], stride=[s_kv * H_KV * ds, ds, H_KV * ds, 1], data_type=e4m3)
-    bdsc_k = g.tensor(**dict(sf, data_type=f32) if case == "block_descale_fp32" else sf)
-    bdsc_v = g.tensor(**dict(sf, dim=[2, H_KV, s_kv, d // 32]) if case == "block_descale_dims" else sf)
+    # An interleaved view: the right dims, every other byte of a twice-as-wide buffer.
+    strided = dict(sf, stride=[2 * s_kv * H_KV * ds, 2 * ds, 2 * H_KV * ds, 2])
+    bdsc_k = g.tensor(**{"block_descale_fp32": dict(sf, data_type=f32), "block_descale_k_strided": strided}.get(case, sf))
+    bdsc_v = g.tensor(**{"block_descale_dims": dict(sf, dim=[2, H_KV, s_kv, d // 32]), "block_descale_v_strided": strided}.get(case, sf))
     host = dict(dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=f32, is_pass_by_value=True)
     kw = dict(descale_k=g.tensor(**host), descale_v=g.tensor(**host), block_descale_k=bdsc_k, block_descale_v=bdsc_v)
     if case == "missing_descale_k":
@@ -1344,6 +1346,8 @@ _NVFP4_REFUSALS = {
     "missing_block_descale_v": "block_descale_v",
     "block_descale_fp32": "block_descale_k",
     "block_descale_dims": "block_descale_v",
+    "block_descale_k_strided": "block_descale_k",
+    "block_descale_v_strided": "block_descale_v",
     "swizzle_dense": "block_descale_v_layout",
     "bad_layout": "block_descale_v_layout",
 }
@@ -1353,8 +1357,8 @@ _NVFP4_REFUSALS = {
 @pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
 @pytest.mark.parametrize("case", sorted(_NVFP4_REFUSALS))
 def test_nvfp4_kv_contract_refused(case):
-    """FP4_E2M1 K / V need both per-tensor descales and E4M3 block scales shaped like K / V with D -> D / 16; block
-    scales and their layout apply to FP4 K / V only, and the 4-token swizzle to paged caches only."""
+    """FP4_E2M1 K / V need both per-tensor descales and E4M3 block scales shaped like K / V with D -> D / 16 and a
+    contiguous scale axis; block scales and their layout apply to FP4 K / V only, and the 4-token swizzle to paged caches only."""
     g = _nvfp4_graph(case)
     with pytest.raises(Exception, match=_NVFP4_REFUSALS[case]):
         g.validate()
