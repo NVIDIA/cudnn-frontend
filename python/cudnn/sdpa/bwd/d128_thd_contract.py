@@ -84,10 +84,11 @@ def validate_bounds(batch, heads, max_sq, max_skv, t_q, t_kv, t_q_phys, t_kv_phy
         raise ValueError("THD FP32 dQ byte stride exceeds the tensor-map stride range")
 
 
-def validate_launch(pointers, spans, workspace, workspace_bytes, scale, n_offsets=len(ORIGIN_PORTS), *, signed_scale=False):
+def validate_launch(pointers, spans, workspace, workspace_bytes, scale, n_offsets=len(ORIGIN_PORTS), rows=None, *, signed_scale=False):
     """Validate the scale and all pointer relationships before setup can write any scratch.  ``n_offsets`` (appended) is the
-    origin table's length: nine, or the MXFP8 row's thirteen.  ``signed_scale``: the body serves any finite attn_scale, zero and
-    negative included."""
+    origin table's length: nine, or the MXFP8 row's thirteen.  ``rows`` (appended) gives per pointer an optional ``(pitch, width)``
+    in bytes for token-row views; a gradient whose extent meets another such view is accepted when their rows are disjoint.
+    ``signed_scale``: the body serves any finite attn_scale, zero and negative included."""
     (validate_signed_scale if signed_scale else validate_accumulation_scale)(scale)
     if len(pointers) != 11 + n_offsets or len(spans) != 11 + n_offsets:
         raise ValueError(f"THD requires nine tensors, two lengths and {n_offsets} optional offset slots")
@@ -105,8 +106,24 @@ def validate_launch(pointers, spans, workspace, workspace_bytes, scale, n_offset
         if pointer < workspace + workspace_bytes and workspace < pointer + span:
             raise ValueError("THD caller workspace overlaps an operand")
         extents.append((pointer, pointer + span))
+    rows = rows or ()
     for i in (6, 7, 8):
         lo, hi = extents[i]
         for j, extent in enumerate(extents):
             if i != j and extent is not None and lo < extent[1] and extent[0] < hi:
+                if _rows_disjoint(pointers[i], pointers[j], rows[i] if i < len(rows) else None, rows[j] if j < len(rows) else None):
+                    continue
                 raise ValueError("THD gradient output overlaps another operand or metadata")
+
+
+def _rows_disjoint(a, b, row_a, row_b):
+    """True when two token-row views share no byte: each ``(pitch, width)`` (bytes) covers ``width`` bytes every ``pitch``,
+    so equal pitches with the start difference (mod pitch) clearing both widths never meet, e.g. the K and V halves of a
+    ``[T, 2, H, D]`` record."""
+    if row_a is None or row_b is None or row_a[0] != row_b[0]:
+        return False
+    pitch, wa, wb = row_a[0], row_a[1], row_b[1]
+    if wa > pitch or wb > pitch:
+        return False
+    delta = (b - a) % pitch
+    return wa <= delta and delta + wb <= pitch

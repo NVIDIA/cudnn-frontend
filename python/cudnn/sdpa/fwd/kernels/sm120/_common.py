@@ -118,6 +118,7 @@ def copy_paged_half_tile(
     head_tile: cutlass.Constexpr[int],
     chunk_elems: cutlass.Constexpr[int],
     producer_warps: cutlass.Constexpr[int] = 1,
+    first_row=None,
 ) -> None:
     """Producer warps fill a half MMA tile from half or FP8 page storage.
 
@@ -162,6 +163,9 @@ def copy_paged_half_tile(
         # 16-byte vector is either live or zero-filled; head padding
         # must never read the next head or poisoned storage slack.
         live = cutlass.Int32((logical_row < seqlen_k) & (col < pool.shape[3]))
+        if cutlass.const_expr(first_row is not None):
+            # Rows before the request's first visible page (see swa_first_page) zero-fill like dead rows.
+            live = live * cutlass.Int32(logical_row >= first_row)
         offset = cutlass.Int64(0)
         if live != 0:
             if cutlass.const_expr(cache_pages):
@@ -196,10 +200,23 @@ def load_paged_half_tile(
     chunk_elems: cutlass.Constexpr[int],
     producer_warps: cutlass.Constexpr[int] = 1,
     async_publication: cutlass.Constexpr[bool] = False,
+    first_row=None,
 ) -> None:
     """Fill one paged half tile, then publish every producer arrival."""
     copy_paged_half_tile(
-        s_dst.data_ptr(), pool, page_table, batch_idx, head_idx, seq_coord, seqlen_k, page_size, kv_tile, head_tile, chunk_elems, producer_warps
+        s_dst.data_ptr(),
+        pool,
+        page_table,
+        batch_idx,
+        head_idx,
+        seq_coord,
+        seqlen_k,
+        page_size,
+        kv_tile,
+        head_tile,
+        chunk_elems,
+        producer_warps,
+        first_row=first_row,
     )
     if cutlass.const_expr(pool.element_type in (cutlass.Float8E4M3FN, cutlass.Float8E5M2)):
         # Ordinary release arrivals publish the generic widening stores.

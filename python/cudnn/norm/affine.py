@@ -37,6 +37,8 @@ def _roles(f):
 
 def mismatch(f):
     """Check declarations before importing or compiling kernels."""
+    if f.x_addends:
+        return "adaptive/zero-centered norm does not fuse an add into X"
     if f.compute_dtype not in (None, cudnn.data_type.FLOAT):
         return "adaptive/zero-centered norm requires fp32 computation"
     if not f.normalized_shape or not f.scale_t:

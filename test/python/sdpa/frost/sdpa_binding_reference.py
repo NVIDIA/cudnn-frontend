@@ -24,6 +24,7 @@ from cudnn.sdpa.fwd.prepared import (
     _dense_role_layout,
     _dense_lse_layout,
     _ragged_lse_layout,
+    _split_partial,
     _DLPACK_CUDA,
     _ALIGN_TMA,
     _ALIGN_F32,
@@ -283,8 +284,8 @@ def resolve_thd_geometry(spec: ThdLaunchSpec, facts: Dict[str, Optional[BufferFa
             # plan's declared strides, as the pre-prepared path did.
             ts, hs, es = decl[2], decl[3], decl[4]
         elif len(st) == 4:  # the graph's (B, H, S, D) declaration, possibly overridden
-            if int(sh[0]) != b or int(sh[1]) != h or int(sh[3]) != d:
-                raise ValueError(f"cudnn.sdpa: " + (f"{name}: effective shape {tuple(sh)} must be ({b}, {h}, S, {d}) for this plan"))
+            if int(sh[0]) not in (b, 1) or int(sh[1]) != h or int(sh[3]) != d:
+                raise ValueError(f"cudnn.sdpa: " + (f"{name}: effective shape {tuple(sh)} must be ({b}, {h}, S, {d}) or (1, {h}, T, {d}) for this plan"))
             ts, hs, es = int(st[2]), int(st[1]), int(st[3])
         elif len(st) == 3:  # the caller's packed (T, H, D)
             if int(sh[1]) != h or int(sh[2]) != d:
@@ -880,6 +881,7 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
     if not workspace_ptr or workspace_ptr % _ALIGN_TMA:
         raise ValueError("cudnn.sdpa: split workspace must be non-null and 16-byte aligned")
     ragged_args = ()  # the dense pointer ABI is unchanged; the ragged entry appends offsets / divisors / capacities
+    batch = spec.b  # the ragged leg runs the declared batch; a dense leg may run fewer
     if getattr(spec, "ragged", False):
         # Ragged-Q leg: the final O / Stats are the caller's PACKED buffers; the
         # combine places row ``offset[b] / div + q_row`` with batch coord 0, so only
@@ -908,15 +910,20 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         )
     else:
         q = facts.get("q")
-        if q is None or len(q.shape) != 4 or (q.shape[0], q.shape[2]) != (spec.b, spec.s_q_max):
-            raise ValueError(f"cudnn.sdpa: a split launch runs the declared (B, S_q) = ({spec.b}, {spec.s_q_max})")
+        if q is None or len(q.shape) != 4 or q.shape[2] != spec.s_q_max or not 1 <= q.shape[0] <= spec.b:
+            raise ValueError(f"cudnn.sdpa: a split launch runs the declared S_q = {spec.s_q_max} and a batch of 1..{spec.b}")
+        batch = int(q.shape[0])
+        # Quantized scalars and a combine gate are bound at the declared shape.
+        if batch != spec.b and (spec.quant is not None or combine.gate is not None):
+            raise ValueError(f"cudnn.sdpa: a split launch of a quantized or gate-in-combine plan runs exactly the declared batch {spec.b}")
         o = _dense_role(spec, facts, "o", spec.qh, spec.d_v, spec.s_q_max, combine.output_dtype, tma=False)
-        if (o.b, o.s) != (spec.b, spec.s_q_max):
-            raise ValueError("cudnn.sdpa: split output must match the declared (B, S_q)")
+        if (o.b, o.s) != (batch, spec.s_q_max):
+            raise ValueError("cudnn.sdpa: split output must match q's batch and the declared S_q")
         o_ptr, o_strides = o.ptr, (*o.strides, 1)
-        lse_ptr, lse_strides = _dense_lse(spec, facts.get("lse"), spec.b, spec.s_q_max, required=combine.has_stats)
+        lse_ptr, lse_strides = _dense_lse(spec, facts.get("lse"), batch, spec.s_q_max, required=combine.has_stats)
     if spec.quant is None:
-        workspace_end = workspace_ptr + combine.lse_offset + combine.lse.numel * 4
+        # A batch-invariant split reserves two FP32 Stats planes (m, l) per partial row, as the native binder does.
+        workspace_end = workspace_ptr + combine.lse_offset + combine.lse.numel * (8 if getattr(spec, "bi_split", False) else 4)
         for name, fact in facts.items():
             if fact is None or fact.numel == 0:
                 continue
@@ -924,14 +931,14 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
             if workspace_ptr < fact.ptr + span * _buffers.DTYPE_ITEMSIZE[fact.dtype] and fact.ptr < workspace_end:
                 raise ValueError(f"cudnn.sdpa: split workspace overlaps {name}")
     lse_partial_ptr = workspace_ptr + combine.lse_offset
-    partials = dict(facts, o=combine.o._replace(ptr=workspace_ptr), lse=combine.lse._replace(ptr=lse_partial_ptr))
+    partials = dict(facts, o=_split_partial(combine.o, workspace_ptr, spec, batch), lse=_split_partial(combine.lse, lse_partial_ptr, spec, batch))
     frame = bind_dense(spec, partials, stream, stream_int)
     combine_args = (
         workspace_ptr,
         lse_partial_ptr,
         o_ptr,
         lse_ptr,
-        (spec.b, spec.qh, spec.s_q_max, spec.d_v),
+        (batch, spec.qh, spec.s_q_max, spec.d_v),
         spec.split,
         o_strides,
         lse_strides,
