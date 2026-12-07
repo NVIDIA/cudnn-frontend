@@ -29,7 +29,7 @@ import torch
 import cudnn  # noqa: F401 -- import-order requirement, see test/python/conftest.py
 from cudnn.linear_attention import kimi_delta_attention
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
-from linear_attention.reference_kda import kda_reference
+from linear_attention.reference_kda import kda_reference, rms_ratio
 
 pytestmark = [
     pytest.mark.L0,
@@ -355,6 +355,55 @@ def test_steep_log_gate_matches_fp64(magnitude, length):
     assert torch.isfinite(final_state).all()
     torch.testing.assert_close(out.float(), ref_out[0].float(), atol=3e-2, rtol=3e-2)
     torch.testing.assert_close(final_state, ref_final_state.float(), atol=3e-2, rtol=3e-2)
+
+
+@requires_hopper
+@pytest.mark.parametrize("magnitude", [16, 91], ids=["m16", "m91"])
+def test_steep_log_gate_backward_matches_fp64(magnitude):
+    """The public autograd path returns every finite, accurate steep-gate gradient."""
+    length, heads = 64, 2
+    gen = torch.Generator(device="cuda").manual_seed(20261208 + magnitude)
+    q = torch.randn(length, heads, 128, generator=gen, device="cuda", dtype=torch.float32)
+    k = torch.randn(length, heads, 128, generator=gen, device="cuda", dtype=torch.float32)
+    q = torch.nn.functional.normalize(q, dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(k, dim=-1).bfloat16()
+    v = torch.randn(length, heads, 128, generator=gen, device="cuda", dtype=torch.bfloat16)
+    gate = torch.full((length, heads, 128), -float(magnitude), device="cuda", dtype=torch.float32)
+    beta = torch.full((length, heads), 0.5, device="cuda", dtype=torch.float32)
+    initial_state = torch.randn(1, heads, 128, 128, generator=gen, device="cuda", dtype=torch.float32) * 0.05
+    cu = torch.tensor([0, length], device="cuda", dtype=torch.int32)
+    tensors = (q, k, v, gate, beta)
+    leaves = [tensor.detach().clone().requires_grad_(True) for tensor in tensors]
+    state = initial_state.detach().clone().requires_grad_(True)
+
+    out, final_state = kimi_delta_attention(*leaves, cu, initial_state=state, output_final_state=True, plan_name=ENGINE)[:2]
+    d_out = torch.randn(out.shape, generator=gen, device=out.device, dtype=out.dtype)
+    d_final_state = torch.randn(final_state.shape, generator=gen, device=final_state.device, dtype=final_state.dtype) * 0.1
+    grads = torch.autograd.grad((out, final_state), (*leaves, state), (d_out, d_final_state))
+
+    ref_leaves = [tensor.detach().double().requires_grad_(True) for tensor in tensors]
+    ref_state = initial_state.double().requires_grad_(True)
+    ref_out, ref_final_state = kda_reference(
+        ref_leaves[0].unsqueeze(0),
+        ref_leaves[1].unsqueeze(0),
+        ref_leaves[2].unsqueeze(0),
+        ref_leaves[3].unsqueeze(0),
+        ref_leaves[4].unsqueeze(0),
+        initial_state=ref_state,
+        cu_seqlens=cu,
+    )
+    ref_grads = torch.autograd.grad(
+        (ref_out, ref_final_state),
+        (*ref_leaves, ref_state),
+        (d_out.double().unsqueeze(0), d_final_state.double()),
+    )
+    for name, actual, expected in zip(("q", "k", "v", "gate", "beta", "initial_state"), grads, ref_grads):
+        assert torch.isfinite(actual).all(), f"d{name} contains non-finite values"
+        error = rms_ratio(actual, expected)
+        assert error < 0.08, f"d{name} exceeds the BF16 gradient budget: {error:.6g}"
+        for head in range(heads):
+            head_error = rms_ratio(actual[:, head], expected[:, head])
+            assert head_error < 0.08, f"d{name} head {head} exceeds the BF16 gradient budget: {head_error:.6g}"
 
 
 @requires_hopper
