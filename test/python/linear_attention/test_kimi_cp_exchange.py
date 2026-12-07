@@ -909,6 +909,19 @@ def test_short_boundary_schedule(weight):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("size, documents, tail_divisor, expected", [(4, 64, 16, None), (8, 40, 2, "isolated")])
+def test_short_boundary_near_tie(size, documents, tail_divisor, expected):
+    from cudnn.linear_attention._kimi_cp_schedule import packed_schedule
+
+    total = 1 << 20
+    width = total // documents
+    # Each internal rank edge lies tail tokens before a document ends.
+    tail = width // tail_divisor
+    bounds = [0, *(total * i // documents + tail for i in range(1, documents)), total]
+    assert packed_schedule(bounds, size, 0.25) == (expected, ())
+
+
+@pytest.mark.L0
 def test_short_boundary_planner_fallbacks():
     from cudnn.linear_attention._kimi_cp_schedule import packed_schedule
 

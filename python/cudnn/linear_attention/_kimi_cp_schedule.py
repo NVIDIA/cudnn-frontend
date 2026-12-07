@@ -94,6 +94,11 @@ def packed_schedule(bounds, size, fraction):
     gather_cost = 6.6 * longest_wave + 320 * max_rows * (size - 1)
     if size * max_rows * 256 <= slab and gather_cost < 0.97 * min(group_cost, isolated_cost):
         return "pieces", tuple(cuts)
-    if isolated_cost <= 1.01 * group_cost:
+    # Near a tie, early sends help in both directions only to the extent
+    # that both ends have work to overlap. Scale the 1% tie margin by the
+    # least balanced crossed edge, since the step waits for its slowest rank.
+    ends = ((slab - a % slab, (b - 1) % slab + 1) for a, b in crossing)
+    balance = min(min(left, right) / max(left, right) for left, right in ends)
+    if isolated_cost <= (1 + 0.01 * balance) * group_cost:
         return "isolated", ()
     return None, ()

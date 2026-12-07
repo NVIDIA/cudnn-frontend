@@ -54,7 +54,7 @@ def offsets(case, n):
     return bounds
 
 
-def make_inputs(n, heads, rank, stress=False):
+def make_inputs(n, heads, rank, stress=False, *, gate_logits=False):
     torch.manual_seed(918 + rank)
 
     def rand(normalize=False):
@@ -65,7 +65,11 @@ def make_inputs(n, heads, rank, stress=False):
         return out
 
     q, k, v = rand(True), rand(True), rand()
-    g = torch.empty_like(q, dtype=torch.float32).uniform_(0.98, 1).log_()
+    g = torch.empty_like(q, dtype=torch.float32)
+    if gate_logits:
+        g.uniform_(-7, -5)
+    else:
+        g.uniform_(0.98, 1).log_()
     beta = torch.rand(n, heads, device="cuda")
     if stress:
         g[:, 0].mul_(0.001)
@@ -154,8 +158,8 @@ def evaluate_routes(records, options):
     )
 
 
-def step(xs, dy, plan):
-    _, s = kda_cp_forward(*xs, plan=plan, safe_gate=False)
+def step(xs, dy, plan, *, safe_gate=False, a_log=None, dt_bias=None):
+    _, s = kda_cp_forward(*xs, plan=plan, safe_gate=safe_gate, a_log=a_log, dt_bias=dt_bias)
     kda_cp_backward(dy, s)
     if plan.compact_pieces is not None:
         return sum(m.nbytes for _, _, m in s.frames.values() if m is not None)
@@ -171,6 +175,12 @@ def main():
     p.add_argument("--heads", type=int, default=64)
     p.add_argument("--steps", type=int, default=30)
     p.add_argument("--repeats", type=int, default=3)
+    p.add_argument(
+        "--gate",
+        choices=("log", "matched-log", "safe", "safe-learned"),
+        default="log",
+        help="Historical log decay, preactivated matching logits, native safe gate, or native safe gate with replicated FP32 parameters",
+    )
     comparison = p.add_mutually_exclusive_group()
     comparison.add_argument("--compare-p2p", action="store_true", help="Compare separate and batched sends and receives with identical automatic routing")
     comparison.add_argument("--compare-middle", action="store_true", help="Compare head-aware auto and interior splitting with the original CP routes")
@@ -195,13 +205,20 @@ def main():
     torch.cuda.set_device(local_rank)
     dist.init_process_group("nccl", device_id=torch.device("cuda", local_rank))
     try:
-        xs, dy = make_inputs(a.tokens // size, a.heads, dist.get_rank())
+        xs, dy = make_inputs(a.tokens // size, a.heads, dist.get_rank(), gate_logits=a.gate != "log")
+        if a.gate == "matched-log":
+            xs[3].sigmoid_().mul_(-5.0)
         benchmark(a, bounds, xs, dy)
     finally:
         dist.destroy_process_group()
 
 
 def benchmark(a, bounds, xs, dy):
+    gate = dict(safe_gate=a.gate in ("safe", "safe-learned"))
+    if a.gate == "safe-learned":
+        # Zero-valued learned parameters preserve the default decay but require
+        # both rank-local gradients. The training reducer belongs to the caller.
+        gate.update(a_log=xs[3].new_zeros(a.heads), dt_bias=xs[3].new_zeros(a.heads, xs[3].shape[-1]))
     size, rank = dist.get_world_size(), dist.get_rank()
     n = a.tokens // size
     baseline = "baseline" if a.reference else ("separate" if a.compare_p2p else "pieces")
@@ -252,8 +269,8 @@ def benchmark(a, bounds, xs, dy):
         cu = plans["boundary"].cu
 
         def local_step():
-            out, _, checkpoints = ops.kimi_delta_attention(*xs, cu, checkpoint_every_n_tokens=16)
-            torch.ops.cudnn.kimi_delta_attention_bwd(dy, *xs, cu, 128**-0.5, state_checkpoints=checkpoints, checkpoint_every_n_tokens=16)
+            out, _, checkpoints = ops.kimi_delta_attention(*xs, cu, checkpoint_every_n_tokens=16, **gate)
+            torch.ops.cudnn.kimi_delta_attention_bwd(dy, *xs, cu, 128**-0.5, state_checkpoints=checkpoints, checkpoint_every_n_tokens=16, **gate)
 
     modes = tuple(dict.fromkeys(aliases.values())) if aliases else tuple(plans)
     if a.local_control:
@@ -267,7 +284,7 @@ def benchmark(a, bounds, xs, dy):
                 if key == "local":
                     local_step()
                 else:
-                    step(xs, dy, plan)
+                    step(xs, dy, plan, **gate)
             torch.cuda.synchronize()
             dist.barrier()
             torch.cuda.reset_peak_memory_stats()
@@ -288,7 +305,7 @@ def benchmark(a, bounds, xs, dy):
                         local_step()
                         m = 0
                     else:
-                        m = step(xs, dy, plan)
+                        m = step(xs, dy, plan, **gate)
                 end.record()
                 end.synchronize()
                 if a.profile:
@@ -318,7 +335,7 @@ def benchmark(a, bounds, xs, dy):
     records = [None] * size
     dist.all_gather_object(records, rows)
     if not rank:
-        report = dict(case=a.case, cp_size=size, heads=a.heads, offsets=bounds, ranks=records)
+        report = dict(case=a.case, gate=a.gate, cp_size=size, heads=a.heads, offsets=bounds, ranks=records)
         if aliases:
             report["schedules"] = aliases
         if a.tune:
