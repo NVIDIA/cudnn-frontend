@@ -259,7 +259,6 @@ def test_multi_q_wide_runs_only_where_its_tile_is_pinned(d):
 def test_multi_q_wide_engine_declines_what_it_does_not_serve(d, extra):
     """The multi-Q engine admits a dense wide graph on its own tile and declines every feature the body does not
     implement, so those graphs keep their previous plan; PackGQA, split-KV and a 128-key tile decline too."""
-    import cudnn
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 

@@ -477,8 +477,8 @@ def test_pick_flavor_without_features_takes_d128_at_exactly_128():
     assert {c.pick_flavor(*pair) for pair in pairs} == {c.D512_FLAVOR}
     assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == c.D128_FLAVOR} == {(128, 128)}
     assert c.pick_flavor(520, 512, c.FLAVORS) == c.D512_FLAVOR, "total: head_dims_mismatch, not the picker, declines it"
-    for flavor in c.FLAVOR_EXACT:
-        assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == flavor} == {flavor}
+    for flavor in (c.D192_128_FLAVOR, c.D192_FLAVOR, c.D256_FLAVOR):
+        assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == flavor} == {flavor}, flavor
     assert set(c.FLAVOR_TILES) == set(c.FLAVORS) and c.FLAVORS[-1] == c.D512_FLAVOR
 
 
