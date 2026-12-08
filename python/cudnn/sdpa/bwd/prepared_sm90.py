@@ -24,7 +24,7 @@ class _GuardedEntry:
         def overlaps(i, j):
             return _gradients_overlap((pointers[i], self.spans[i], self.operands[i]), (pointers[j], self.spans[j], self.operands[j]))
 
-        validate_launch(pointers, self.spans, workspace, self.workspace_bytes, scale, overlaps)
+        validate_launch(pointers, self.spans, workspace, self.workspace_bytes, scale, overlaps, signed_scale=True)
         self.entry(q, k, v, o, do, lse, dq, dk, dv, workspace, scale, stream)
 
 

@@ -79,6 +79,23 @@ def test_declaration_declines_grid_limits(b, hq, hkv):
     assert _sm90_declaration_mismatch(facts(b=min(b, 65535), h_q=min(hq, 65535), h_kv=min(hkv, 65535)), version) is None
 
 
+def test_unaligned_pitch_declined_when_ranking():
+    """A non-overlapping Q whose head pitch is 258 bytes has no TMA tile: the row declines it from the graph's facts, before
+    any plan is built."""
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS, mismatch
+    from test_sdpa_bwd_dsl_sm107 import _half_bwd_graph
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _ENGINE)
+
+    def reason(q_stride):
+        g, _, _ = _half_bwd_graph(b=2, hq=2, hkv=2, sq=128, skv=128, d=128, use_causal_mask=True, stride_fn={"q": lambda shape: list(q_stride)})
+        return mismatch(spec.capabilities, ga.analyze(g))
+
+    assert "pitches" in reason((33024, 129, 258, 1))
+    assert reason((32768, 128, 256, 1)) is None
+
+
 def _dims(d):
     """``d`` is one head width or a (D_QK, D_V) pair."""
     return (d, d) if isinstance(d, int) else d
