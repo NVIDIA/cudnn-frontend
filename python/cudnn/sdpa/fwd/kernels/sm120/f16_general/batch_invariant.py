@@ -62,17 +62,23 @@ def mismatch(facts, knobs):
     # An omitted scale is 1/sqrt(d_qk).
     if facts.scale is not None and not facts.scale > 0:
         return "the batch-invariant class requires a positive attn_scale"
-    if knobs is not None:
-        if knobs.tile_m not in (None, *QUERY_TILES):
-            return f"the SM120 batch-invariant class runs the general body's {QUERY_TILES}-row query tiles"
-        if knobs.tile_n not in (None, TILE_KEYS):
-            return f"the SM120 batch-invariant class walks {TILE_KEYS}-key tiles"
-        if knobs.cga not in (None, 1):
-            return "the batch-invariant class runs one-CTA clusters"
-        if knobs.kv_chunk_split or (knobs.split_kv or 1) != 1:
-            return "the SM120 batch-invariant class does not split KV"
-        if knobs.pack_gqa and facts.thd:
-            return "PackGQA on the SM120 general body serves dense queries"
+    return knob_mismatch(facts, knobs)
+
+
+def knob_mismatch(facts, knobs):
+    """Why a supplied knob value is one the class does not run; an omitted one is filled by ``Geometry``."""
+    if knobs is None:
+        return None
+    if knobs.tile_m not in (None, *QUERY_TILES):
+        return f"the SM120 batch-invariant class runs the general body's {QUERY_TILES}-row query tiles"
+    if knobs.tile_n not in (None, TILE_KEYS):
+        return f"the SM120 batch-invariant class walks {TILE_KEYS}-key tiles"
+    if knobs.cga not in (None, 1):
+        return "the batch-invariant class runs one-CTA clusters"
+    if knobs.kv_chunk_split or (knobs.split_kv or 1) != 1:
+        return "the SM120 batch-invariant class does not split KV"
+    if knobs.pack_gqa and facts.thd:
+        return "PackGQA on the SM120 general body serves dense queries"
     return None
 
 

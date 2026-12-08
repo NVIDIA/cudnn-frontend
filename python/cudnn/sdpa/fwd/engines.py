@@ -2234,12 +2234,18 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             # A partial record runs the owner's fixed Q tile, not the legacy row's default.
             knobs = replace(knobs, tile_m=_sm120_half_exact_explicit_geometry(capabilities.implementation, knobs).query_tile)
     if capabilities.implementation == _sm120_bi_owner.NAME:
-        # The class runs the general body: its own admission first.
-        reason = _sm120_half_exact_mismatch(_SM120_F16_GENERAL, facts, knobs)
+        # Supplied knobs are judged before omitted ones are filled: a value the class does not run is declined, never
+        # rewritten. Then the general body's own admission.
+        reason = _sm120_bi_owner.knob_mismatch(facts, knobs) or _sm120_half_exact_mismatch(_SM120_F16_GENERAL, facts, knobs)
         if reason is not None:
             return reason
         if isinstance(knobs, SdpaFwdKnobs):
-            knobs = replace(knobs, tile_m=knobs.tile_m or _sm120_bi_owner.QUERY_TILES[-1], tile_n=_sm120_bi_owner.TILE_KEYS, split_kv=1)
+            knobs = replace(
+                knobs,
+                tile_m=knobs.tile_m or _sm120_bi_owner.QUERY_TILES[-1],
+                tile_n=knobs.tile_n or _sm120_bi_owner.TILE_KEYS,
+                split_kv=knobs.split_kv or 1,
+            )
     if capabilities.implementation in _SM120_QUANT_GENERAL_IMPLEMENTATIONS:
         reason = _sm120_quant_general_mismatch(capabilities.implementation, facts, knobs)
         if reason is not None:
