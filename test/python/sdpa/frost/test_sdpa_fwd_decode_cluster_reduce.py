@@ -611,7 +611,7 @@ def test_standalone_adapter_declines_like_the_row_and_adds_the_installation_chec
     half = SimpleNamespace(dtype="bfloat16", device=SimpleNamespace(index=0))
     api = SimpleNamespace(
         _fp8=False,
-        _mixed_fp8_kv=False,
+        _low_bit_kv=False,
         _device_cc=(10, 7) if change == "rubin" else (10, 0),
         _decode_q_tile=lambda: 0 if change == "prefill" else 16,
         flavor=(256, 256),
