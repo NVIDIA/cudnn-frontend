@@ -131,7 +131,7 @@ THD queries over paged K/V (D <= 128, the half general tile) are placed by head 
 replay, FROST against cuDNN 9.24.0.43 / 9.30.0.22): D64 leads everywhere (0.68 / 0.72 geomean on gpt-oss, worst 1.04 / 1.12);
 wider heads trail short queries (s_q <= 128: 1.6x, the unpacked 128-row tile walks the cache once per query head), sliding
 windows (1.01-1.20) and a single sequence behind eng11 (1.05-1.16), and lead elsewhere (ragged batches 0.52-0.60 behind eng11,
-long-cache prefixes behind eng8 0.99-1.02). The placed default runs 0.892 / 0.917 of the backend's time, regret 1.003 geomean. Paged
+long-cache prefixes behind eng8 0.99-1.02). The placed default measured 0.896 / 0.923 of the backend's time (regret 1.007 / 1.011). Paged
 decode-shaped graphs that fit the decode tile keep the rules below and study sm120_decode_20261112's entries. The rule covers
 head dims the decode tile can take (d <= 256): wide paged MLA (d512 / D576xV512) runs a different body and leads its MTP rows,
 0.04-0.40 of the backend over 108 nightly cells (deepseek_v4, kimi_k3, s_q 2-4, groups 8-128, run 534 and run 540).
@@ -755,8 +755,8 @@ SM120_PAGED_WINDOW_SQ1_D192_MAX_LOG2_TILES = 6.5  # bf16 paged d192 x 192 window
 _SM120_PAGED_WINDOW_SQ1_D192_CLASS = ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa")
 SM120_PAGED_THD_NARROW_HEAD = 64  # THD over paged KV: heads up to this width lead at every measured shape (module docstring) ...
 SM120_PAGED_THD_SHORT_Q = 128  # ... wider heads trail queries up to this length: the unpacked 128-row tile reads the cache per query head
-# Backend engines that run single-sequence SM120 paged THD prefill faster than the half general tile (eng11, the TMA page-gather
-# kernel 9.30 leads with; 9.24 leads eng8).
+# Backend engines that run single-sequence SM120 paged THD prefill faster than the half general tile (eng11, which cuDNN 9.30
+# leads with; 9.24 leads eng8).
 SM120_PAGED_THD_FAST_BACKEND_ENGINES = frozenset({11})
 
 
