@@ -58,7 +58,7 @@ def get_cudnn_gqa_fwd(batch_size, seq_len, heads_q, heads_kv, dim, dtype):
             k=k_gpu,
             v=v_gpu,
             attn_scale=attn_scale,
-            is_inference=False,
+            generate_stats=True,
             use_causal_mask=True,
         )
         # set output, inv_var must be float32 tensor

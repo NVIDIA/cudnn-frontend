@@ -125,7 +125,7 @@ def _check_single_sequence(graph, nodes, values, origins, nq, stats_layout, expe
         k=decl["k"],
         v=decl["v"],
         attn_scale=256**-0.5,
-        is_inference=False,
+        generate_stats=True,
         diagonal_band_right_bound=0,
         use_padding_mask=True,
         seq_len_q=decl["ql"],
