@@ -1339,7 +1339,12 @@ TABLE: Dict[Tuple, Entry] = {
         "le", 5.5, "sm107_window_gaps_20261118", "q"
     ),
     # (128, 128) mtp paged window gqa on the tile: retired; the SM107 hand rule decides it (sm107_d128_window_mtp_v4_20261118).
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry("ge", 33.293, "sm107_window_gaps_20261118"),
+    # (128, 128) mtp paged window gqa off the tile: study sm107_d128_window_whole_pack_20261205 (Rubin 204 SMs, cuDNN 9.30.0.21; every
+    # GQA group packed whole; 960 train cells at groups 2-16, windows 128-2048; 100 holdout cells at fresh head pairs and windows 256 /
+    # 768 / 1536, scored once): 8 changed holdout cells at 0.397 of the default, worst 0.801. The on-tile twin had no feasible rule.
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry(
+        "ge", 9.696, "sm107_d128_window_whole_pack_20261205", "rows"
+    ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", False): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", True): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "window", False, "gqa", False): Entry(

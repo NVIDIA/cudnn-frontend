@@ -56,8 +56,10 @@ def _operands(
         if cutlass.const_expr(not getattr(kernel, "page_size", 0)):
             k_extent, v_extent = k_capacity, v_capacity
     q = _bshd(q_ptr, b, q_extent, qh, d_qk, q_strides, kernel.thd_varlen)
-    k = _bshd(k_ptr, b, k_extent, kh, d_qk, k_strides, kernel.thd_varlen)
-    v = _bshd(v_ptr, b, v_extent, kh, d_v, v_strides, kernel.thd_varlen)
+    # Paged K/V are page pools (page, row, head, D) under THD queries too.
+    kv_packed = kernel.thd_varlen and not getattr(kernel, "page_size", 0)
+    k = _bshd(k_ptr, b, k_extent, kh, d_qk, k_strides, kv_packed)
+    v = _bshd(v_ptr, b, v_extent, kh, d_v, v_strides, kv_packed)
     o = _bshd(o_ptr, b * kernel.split_kv, o_extent, qh, d_v // (2 if getattr(kernel, "o_block_scale", 0) == 16 else 1), o_strides, kernel.thd_varlen)
     lse = None
     if cutlass.const_expr(lse_ptr is not None):

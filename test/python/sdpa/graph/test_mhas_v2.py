@@ -742,6 +742,54 @@ def test_sdpa_fwd_paged_thd_decode_frost_L0(env_info, test_no, request, cudnn_ha
     _exec_sdpa_on_frost(test.cfg, request, cudnn_handle, cga=1, template="decode_d128_f16")
 
 
+def _require_frost_sm120(engine="sdpa_fwd_sm120_f16_general"):
+    """Skip unless ``engine`` is offered on an SM120-family part (cc 12.x) with a usable CuTe DSL."""
+    if not _frost_engines_enabled(engine):
+        pytest.skip(f"{engine} is not offered by the manifest (opt-in row without CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1)")
+    if torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip(f"{engine} serves cc 12.x only")
+    from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
+
+    installed, version = cutedsl_state()
+    if not installed or cutedsl_too_old(version):
+        pytest.skip("needs the cutedsl extra (nvidia-cutlass-dsl) at the FROST floor")
+
+
+@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=48, rng_seed=120120), ids=lambda p: f"test{p[0]}")
+@pytest.mark.L0
+def test_sdpa_fwd_paged_thd_prefill_frost_sm120_L0(env_info, test_no, request, cudnn_handle):
+    """The serving prefill graph on SM120: ragged Q/O/Stats over page pools and block tables
+    (per-batch KV lengths, recycled pages), with causal, sliding-window and sink variants."""
+
+    _require_frost_sm120()
+
+    test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
+
+    geom_seed = abs(hash(test_no))
+    data_seed = test_no[2]
+
+    rng = random.Random(geom_seed)
+
+    with RandomizationContext(
+        batches=RandomBatchSize(min=1, max=8, with_high_probability=[1, 4]),
+        s_q_s_kv = RandomSequenceLength(s_q_min=2, s_q_max=1024, s_kv_min=16, s_kv_max=4096, s_q_distribution={"s_q=1":0, "s_q=s_kv":2, "s_q=random":3}),
+        d_qk_d_v=RandomHiddenDimSize(d_qk_min=64, d_qk_max=128, d_v_min=64, d_v_max=128, head_dim_distribution={"d_qk=d_v":3, "d_qk=random":1}, with_high_probability=[(64, 64), (128, 128)]),
+        head_count=RandomChoice({(64, 8, 8) : 2, (32, 8, 8) : 1, (8, 1, 1) : 1, (16, 16, 16) : 1}),
+        data_type=RandomChoice({torch.float16 : 1, torch.bfloat16 : 2}),
+        with_sliding_mask=SlidingWindowMaskGenerator(causal=3, left_window_only=1, no_mask=1),
+        diag_align=RandomChoice({cudnn.diagonal_alignment.TOP_LEFT : 1, cudnn.diagonal_alignment.BOTTOM_RIGHT : 2}),
+        is_ragged_or_padded_or_full=RandomChoice({"ragged" : 1}),
+        with_sink_token=RandomChoice({True : 1, False : 3}),
+        block_size=RandomBlockSize(min=16, max=128, with_high_probability=[16, 32, 64]),
+    ) as randomization_ctx:
+        test.cfg = randomization_ctx(rng, data_seed, geom_seed)
+
+    test.cfg.is_paged = True
+    test.showConfig(test_no, request)
+
+    _exec_sdpa_on_frost(test.cfg, request, cudnn_handle, engine="sdpa_fwd_sm120_f16_general")
+
+
 PARTIAL_PACK_PINNED_S_Q = [1, 2]
 
 
