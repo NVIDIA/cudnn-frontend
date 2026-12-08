@@ -25,7 +25,7 @@ from gemm.cutedsl.test_grouped_gemm_srelu_bf16_utils import (
     CLAMP_SCALE,
     DEVICE_VALUES_ENV,
     CompileSpy,
-    NEMOTRON3_SHAPE,
+    PARTIAL_N_SHAPE,
     PUBLIC_DEFAULT,
     RENDER_CHILD_PRELUDE,
     SMALL_K_SHAPE,
@@ -314,7 +314,7 @@ def test_srelu_bf16_n_major_discrete_weights():
 
 @pytest.mark.L1
 @pytest.mark.parametrize("clamp_scale, tanh_mode", [(None, "approx"), (CLAMP_SCALE, "accurate")], ids=["plain", "clamped-accurate"])
-@pytest.mark.parametrize("shape", [NEMOTRON3_SHAPE, SMALL_K_SHAPE], ids=["nemotron3", "e8-k512-n3584"])
+@pytest.mark.parametrize("shape", [PARTIAL_N_SHAPE, SMALL_K_SHAPE], ids=["partial-n", "e8-k512-n3584"])
 def test_srelu_bf16_model_shapes(shape, clamp_scale, tanh_mode):
     experts, k, n = shape["experts"], shape["k"], shape["n"]
     counts = [256 * ((3 * e) % 5) for e in range(experts)]  # uneven, with empty experts

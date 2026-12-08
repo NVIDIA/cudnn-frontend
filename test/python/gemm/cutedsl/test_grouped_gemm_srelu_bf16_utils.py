@@ -43,9 +43,8 @@ import pytest
 import torch
 
 CLAMP_SCALE = 16.0
-# L1 expert shapes: Nemotron 3 per rank (16 local experts, hidden 2688, expert FFN 1856, so N is not a
-# multiple of the 256-column tile) and a small-K shape whose N is a whole number of 256-column tiles.
-NEMOTRON3_SHAPE = {"experts": 16, "k": 2688, "n": 1856}
+# L1 shapes cover partial N tiles and a small reduction dimension.
+PARTIAL_N_SHAPE = {"experts": 16, "k": 2688, "n": 1856}
 SMALL_K_SHAPE = {"experts": 8, "k": 512, "n": 3584}
 # Relative slack on the native rel L2 error (different FP32 accumulation orders flip a few BF16
 # roundings either way).

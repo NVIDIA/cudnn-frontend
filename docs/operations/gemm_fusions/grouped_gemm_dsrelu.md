@@ -540,7 +540,7 @@ with `D` as the reduction dimension:
   too, and the deterministic slot buffer, like the workspace, must not be shared by launches that
   can overlap.
 
-### Example: Nemotron 3 expert FC2 backward
+### Example: grouped expert FC2 backward
 
 ```python
 import torch

@@ -655,13 +655,10 @@ def _dsl_record(dist, package):
 def _loaded_dsl_owner(origin):
     """The distribution in ``_DSL_DISTS`` whose recorded files are the ``cutlass`` package at ``origin``, or None.
 
-    An internal build installed over the public wheel shares its directory and leaves the public metadata (e.g.
-    nvidia-cutlass-dsl 4.6.0) behind, so the version that names the code ``import cutlass`` runs is that of the
-    distribution whose recorded hashes match the files on disk. A file names its owner only where the two records
-    differ, so the initializer decides when its bytes differ; otherwise up to ``_OWNER_PROBES`` other small files that
-    both record with different bytes are hashed, and every one of them must name the same distribution. A namespace
-    package (no initializer), identical or unreadable records, or files matching neither record give None, and the
-    caller keeps the public-first order: an ambiguous install is held to the public version floor.
+    Overlapping installs can leave metadata from both distributions. Only files recorded by both with different
+    hashes can identify the payload; an entry missing from one RECORD is not evidence for the other. Probe the
+    initializer first, then up to ``_OWNER_PROBES`` small shared files. Conflicting or unavailable evidence returns
+    None so the caller applies the public version floor.
     """
     import os
 
@@ -671,11 +668,8 @@ def _loaded_dsl_owner(origin):
         init = os.path.realpath(origin)
         package = os.path.dirname(init)
         records = {dist: _dsl_record(dist, package) for dist in _DSL_DISTS}
-        listing = [dist for dist in _DSL_DISTS if init in records[dist]]
-        if len(listing) == 1:  # only one distribution installed this package: it owns it while the bytes are its own
-            return listing[0] if _sha256_record_digest(init) == records[listing[0]][init][0] else None
-        if not listing:
-            return None
+        # A metapackage may record no payload files. Absence from its RECORD
+        # cannot establish ownership by the other distribution.
         public, internal = (records[dist] for dist in _DSL_DISTS)
         telling = [p for p in public.keys() & internal.keys() if public[p][0] != internal[p][0] and max(public[p][1], internal[p][1]) <= _OWNER_PROBE_BYTES]
         telling.sort(key=lambda p: (p != init, public[p][1], p))

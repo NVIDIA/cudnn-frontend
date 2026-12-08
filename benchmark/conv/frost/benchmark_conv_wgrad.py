@@ -37,10 +37,11 @@ plan, so a fixed-configuration comparison has to pin it. Both engines are
 prepared and launched through the same graph contract, exactly as a caller would.
 
 The result is a table on stdout: one section per tile configuration with the
-FROST and cuDNN kernel time, achieved TFLOPS, speedup and the SM clock sampled
-while that measurement ran (from nvidia-smi, reported as ``-`` when that is
-unavailable). No JSON, CSV or Markdown artifact is written and no run directory
-is created; nsys reports are temporary unless ``-o PREFIX`` retains them.
+split-K slice count, FROST and cuDNN kernel time, achieved TFLOPS, speedup and
+the SM clock sampled while that measurement ran (from nvidia-smi, reported as
+``-`` when that is unavailable). No JSON, CSV or Markdown artifact is written
+and no run directory is created; nsys reports are temporary unless ``-o PREFIX``
+retains them.
 
 Examples:
 
@@ -167,7 +168,7 @@ def _declaration(case: Case, fe_dtype, args):
     return graph, (x, dy, dw)
 
 
-def _knobs(config: ConvTileConfig) -> dict:
+def _knobs(config: ConvTileConfig, split_k: int) -> dict:
     k = cudnn.knob_type
     return {
         k.TILE_M: config.cta_tile_m,
@@ -175,7 +176,18 @@ def _knobs(config: ConvTileConfig) -> dict:
         k.TILEK: config.cta_tile_k_bytes,
         k.CTA_GROUP: config.cta_group,
         k.STAGES: 6,
+        k.SPLIT_K_SLC: split_k,
     }
+
+
+def _resolve_split_k(config: ConvTileConfig, case: Case, fe_dtype, args) -> int:
+    if args.split_k is not None:
+        return args.split_k
+    from cudnn.conv.frost.wgrad_heuristics import _min_split_k
+
+    length = case.shape.n * case.spatial[0] * case.spatial[1] * case.spatial[2]
+    tile_k = config.cta_tile_k(FROST_OUTPUT_DTYPE[args.dtype].width)
+    return _min_split_k(length, fe_dtype, tile_k)
 
 
 def _build_frost(config_name: str, case: Case, fe_dtype, args):
@@ -183,7 +195,9 @@ def _build_frost(config_name: str, case: Case, fe_dtype, args):
     graph, (x, dy, dw) = _declaration(case, fe_dtype, args)
     graph.validate()
     graph.build_operation_graph()
-    graph.create_execution_plan(FROST_CONV_WGRAD_ID_BASE, _knobs(by_name(config_name)))
+    config = by_name(config_name)
+    split_k = _resolve_split_k(config, case, fe_dtype, args)
+    graph.create_execution_plan(FROST_CONV_WGRAD_ID_BASE, _knobs(config, split_k))
     graph.select_plan(len(graph.plans) - 1)
     graph.check_support()
     graph.build_plans()
@@ -224,13 +238,14 @@ def _check_correctness(args, case: Case, data, torch_dtype, fe_dtype) -> None:
     _, frost_execute = _build_frost(args._tile_config, case, fe_dtype, args)
     frost_execute((image, loss, weight))
     torch.cuda.synchronize()
+    split_k = _resolve_split_k(by_name(args._tile_config), case, fe_dtype, args)
     tolerance = 2 * torch.finfo(torch_dtype).eps
     try:
         torch.testing.assert_close(weight, reference, rtol=tolerance, atol=tolerance)
     except AssertionError as exc:
         print(str(exc), file=sys.stderr, flush=True)
-        raise RuntimeError(f"correctness FAILED: {args._tile_config} vs cuDNN backend (rtol=atol={tolerance})") from exc
-    print(f"[correctness] {args._tile_config}: PASS vs cuDNN backend (rtol=atol={tolerance})", flush=True)
+        raise RuntimeError(f"correctness FAILED: {args._tile_config} (split_k={split_k}) vs cuDNN backend (rtol=atol={tolerance})") from exc
+    print(f"[correctness] {args._tile_config} (split_k={split_k}): PASS vs cuDNN backend (rtol=atol={tolerance})", flush=True)
 
 
 def _worker(args, case: Case, nbuf: int) -> int:
@@ -409,11 +424,12 @@ def _clock_text(record: Optional[dict]) -> str:
 
 def _row(case: Case, frost: dict, baseline: Optional[dict]) -> str:
     frost_us = frost["kernel_ms"] * 1e3
+    split_k = frost["split_k"]
     if baseline is None:
-        return f"  {case.name:6s} {frost_us:10.1f} {frost['tflops']:10.2f} {'':>10s} {'':>10s} {'':>8s} {_clock_text(frost)}"
+        return f"  {case.name:6s} {split_k:7d} {frost_us:10.1f} {frost['tflops']:10.2f} {'':>10s} {'':>10s} {'':>8s} {_clock_text(frost)}"
     base_us = baseline["kernel_ms"] * 1e3
     return (
-        f"  {case.name:6s} {frost_us:10.1f} {frost['tflops']:10.2f} "
+        f"  {case.name:6s} {split_k:7d} {frost_us:10.1f} {frost['tflops']:10.2f} "
         f"{base_us:10.1f} {baseline['tflops']:10.2f} {baseline['kernel_ms'] / frost['kernel_ms']:7.2f}x {_clock_text(frost)}"
     )
 
@@ -460,6 +476,12 @@ def _parser() -> argparse.ArgumentParser:
         help="keep the nsys reports under PREFIX, one per shape and tile configuration (default: temporary reports)",
     )
     parser.add_argument("--check-correctness", action="store_true", help="check each FROST config against the cuDNN backend before timing")
+    parser.add_argument(
+        "--split-k",
+        type=int,
+        default=None,
+        help="SPLIT_K_SLC knob value (default: 1, or minimum needed when L >= 131072 for bf16 / 65536 for fp16)",
+    )
     parser.add_argument("--_nsys-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--_implementation", choices=("frost", "cudnn"), help=argparse.SUPPRESS)
     parser.add_argument("--_tile-config", help=argparse.SUPPRESS)
@@ -469,7 +491,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _print_table(cases: Sequence[Case], configs: Sequence[str], cudnn_results: dict, per_config: dict) -> None:
     """Print one FROST-versus-cuDNN table per tile configuration."""
-    header = f"  {'shape':6s} {'FROST µs':>10s} {'TFLOPS':>10s} {'cuDNN µs':>10s} {'TFLOPS':>10s} {'speedup':>8s} {'SM MHz':>7s}"
+    header = f"  {'shape':6s} {'split_k':>7s} {'FROST µs':>10s} {'TFLOPS':>10s} {'cuDNN µs':>10s} {'TFLOPS':>10s} {'speedup':>8s} {'SM MHz':>7s}"
     rule = "=" * len(header)
     print("\n" + rule)
     for index, config_name in enumerate(configs):
@@ -481,7 +503,7 @@ def _print_table(cases: Sequence[Case], configs: Sequence[str], cudnn_results: d
         for case in cases:
             frost = measured.get(case.name)
             if frost is None:
-                print(f"  {case.name:6s} {'FAILED':>10s}")
+                print(f"  {case.name:6s} {'':>7s} {'FAILED':>10s}")
                 continue
             print(_row(case, frost, cudnn_results.get(case.name)))
         ratios = [
@@ -582,14 +604,20 @@ def main() -> int:
                     print(str(exc), file=sys.stderr, flush=True)
                 print(f"  [native cuDNN baseline unavailable: {str(exc).splitlines()[-1][:160]}]")
 
+            _, fe_dtype = DTYPES[args.dtype]
             for index, config_name in enumerate(configs, start=1):
-                print(f"  [{index:02d}/{len(configs):02d}] profiling {config_name}", flush=True)
+                split_k = _resolve_split_k(by_name(config_name), case, fe_dtype, args)
+                print(f"  [{index:02d}/{len(configs):02d}] profiling {config_name} (split_k={split_k})", flush=True)
                 started = time.monotonic()
                 try:
-                    stats = profile(__file__, "frost", args, shape, nbuf, tile_config=config_name, extra_inner=["--dtype", args.dtype])
+                    extra_inner = ["--dtype", args.dtype]
+                    if args.split_k is not None:
+                        extra_inner.extend(["--split-k", str(args.split_k)])
+                    stats = profile(__file__, "frost", args, shape, nbuf, tile_config=config_name, extra_inner=extra_inner)
                     kernel_ms = sum(item.total_ms for item in stats) / args.iters
                     tflops = _tflops(case.flops, kernel_ms)
                     per_config[config_name][case.name] = {
+                        "split_k": split_k,
                         "kernel_ms": kernel_ms,
                         "tflops": tflops,
                         "clock": sampler.window(started, time.monotonic()),

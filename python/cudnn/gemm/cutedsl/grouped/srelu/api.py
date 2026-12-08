@@ -302,7 +302,7 @@ class GroupedGemmSreluSm100(APIBase):
         sfa_tensor: Optional[torch.Tensor],
         padded_offsets: torch.Tensor,
         alpha_tensor: Optional[torch.Tensor],
-        c_tensor: torch.Tensor,
+        c_tensor: Optional[torch.Tensor],
         d_tensor: torch.Tensor,
         # Dense mode:
         b_tensor: Optional[torch.Tensor] = None,
@@ -323,8 +323,10 @@ class GroupedGemmSreluSm100(APIBase):
     ) -> None:
         """Execute the compiled kernel; see the backend implementation for each argument.
 
-        The BF16 backend takes ``sfa_tensor=None`` and ``alpha_tensor=None``, writes ``c_tensor``
-        (the BF16 pre-activation) and ``d_tensor``, requires ``prob_tensor``, and requires
+        The BF16 backend takes ``sfa_tensor=None`` and ``alpha_tensor=None`` and writes ``d_tensor``.
+        ``c_tensor`` must match the build-time ``sample_c`` choice: pass None when ``sample_c=None``
+        to omit the pre-activation output, or a BF16 tensor when ``sample_c`` was provided.
+        The backend requires ``prob_tensor`` and
         ``workspace``: a caller-owned, 128-byte-aligned device buffer of at least
         ``scratch_workspace_bytes()`` bytes, never allocated here; launches that can overlap need
         distinct workspaces. The block-scaled backend takes no ``workspace``.

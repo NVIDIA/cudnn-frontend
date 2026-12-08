@@ -8,7 +8,7 @@ import torch
 import cudnn
 from cudnn.sdpa.bwd import api_dsl_sm107 as shared, engines
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
-from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell, select_engine
+from frost_test_utils import packed_offsets_rows, requires_dsl, requires_pre_rubin_blackwell, select_engine  # noqa: F401
 
 pytestmark = pytest.mark.L0
 _ROUTES = [
@@ -126,25 +126,23 @@ def test_sm100_head_envelope_and_grid_compose(monkeypatch, kind, d, dv, mode):
     bad_grid = mode.endswith("bad-grid")
     b = 65536 if thd and bad_grid else 1
     h = 65536 if not thd and bad_grid else 2
-    native = (d, dv) in ((256, 256), (192, 128))
-    accepted = not bad_grid and (not thd or native)
+    accepted = not bad_grid
     api, facts, spec = _api(monkeypatch, kind, b=b, h=h, hk=1, thd=thd, dtype=torch.float16, d=d, dv=dv)
     reason = engines.mismatch(spec.capabilities, facts)
     assert (reason is None) == accepted, reason
     if accepted:
         assert api.check_support()
     else:
-        # Both checks matter: a valid head pair must still meet launch bounds,
-        # and valid launch dimensions must not widen the packed head envelope.
+        # A head pair of the envelope, dense or packed, must still meet the launch bounds.
         with pytest.raises(ValueError):
             api.check_support()
-        if not thd or native:
-            assert "grid" in reason, reason
+        assert "grid" in reason, reason
 
 
 @pytest.mark.parametrize("kind,dtype", [route for route in _ROUTES if route.values[0] != "mx"])
 @pytest.mark.parametrize("b", [32767, 32768])
 @pytest.mark.parametrize("entry", ["graph", "standalone"])
+@pytest.mark.usefixtures("packed_offsets_rows")
 def test_d192_sibling_checks_final_gemm_grid(monkeypatch, kind, dtype, b, entry):
     api, facts, spec = _api(monkeypatch, kind, b=b, h=2, hk=1, thd=True, dtype=dtype, d=192, dv=128)
     if entry == "graph":
@@ -160,6 +158,7 @@ def test_d192_sibling_checks_final_gemm_grid(monkeypatch, kind, dtype, b, entry)
 @pytest.mark.parametrize("kind,dtype", _ROUTES)
 @pytest.mark.parametrize("b,h,hk,accepted", [(65535, 1, 1, True), (65536, 1, 1, False), (32767, 2, 1, True), (32768, 2, 1, False)])
 @pytest.mark.parametrize("entry", ["graph", "standalone"])
+@pytest.mark.usefixtures("packed_offsets_rows")
 def test_thd_actual_batch_and_indivisible_group(monkeypatch, kind, dtype, b, h, hk, accepted, entry):
     api, facts, spec = _api(monkeypatch, kind, b=b, h=h, hk=hk, thd=True, dtype=dtype)
     if entry == "graph":
@@ -170,6 +169,18 @@ def test_thd_actual_batch_and_indivisible_group(monkeypatch, kind, dtype, b, h, 
     else:
         with pytest.raises(ValueError, match="grid.*65535"):
             api.check_support()
+
+
+@pytest.mark.parametrize("kind,dtype", _ROUTES)
+def test_prefix_only_rows_decline_thd_graphs(monkeypatch, kind, dtype):
+    """The chunk tests above drive the row's THD lowering under ``packed_offsets_rows``; in production a row without
+    ``thd_ragged_offsets`` declines every THD graph (the backend serves it), whatever the chunking would allow."""
+    _, facts, spec = _api(monkeypatch, kind, b=2, h=2, hk=1, thd=True, dtype=dtype)
+    reason = engines.mismatch(spec.capabilities, facts)
+    if spec.capabilities.thd_ragged_offsets:
+        assert reason is None, reason
+    else:
+        assert reason is not None and "ragged offsets" in reason, reason
 
 
 @pytest.mark.parametrize("kind,dtype", _ROUTES)
@@ -187,6 +198,7 @@ def test_dense_large_batch_depends_on_batch_chunking(monkeypatch, kind, dtype):
 
 
 @pytest.mark.parametrize("kind,dtype", _ROUTES)
+@pytest.mark.usefixtures("packed_offsets_rows")
 def test_thd_chunk_uses_sequence_count_not_storage_batch(monkeypatch, kind, dtype):
     api, facts, spec = _api(monkeypatch, kind, b=256, h=256, hk=256, thd=True, dtype=dtype)
     assert api.check_support()

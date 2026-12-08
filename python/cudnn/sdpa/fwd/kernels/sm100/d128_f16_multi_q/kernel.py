@@ -210,11 +210,17 @@ else:
 
 
 MIXED_FP8_KV = PARAMS.dtype_kv in (0, 1)
+if PARAMS.dtype_kv not in (-1, 0, 1):
+    raise ValueError(f"this body widens FP8 K/V only; dtype_kv={PARAMS.dtype_kv} (NVFP4 K/V is the single-Q body's)")
 KV_STORAGE_DTYPE = (cutlass.Float8E4M3FN if PARAMS.dtype_kv == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE
 from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_smem_tile
 
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
+    runtime_scale_log2_magnitude,
+    runtime_scale_magnitude,
+    runtime_scale_q_col,
+    runtime_scale_negate_bit,
     sdpa_operand_tensors,
     sdpa_score_tensor,
     Bars,
@@ -236,14 +242,16 @@ from cudnn.frost.tile_dsl.bias import (
     issue_bias_ring_tile,
     load_bias_row_chunk,
     bias_fma_chunk,
+    additive_row_offset,
     additive_vec_granules,
     additive_vec_fma_chunk,
     max_f16x2_word,
     packed_row_max_words,
     packed_pair_max_f32,
 )
-from cudnn.frost.tile_dsl.mask import kv_mask_keep_words
+from cudnn.frost.tile_dsl.mask import kv_mask_keep_words, swa_first_page
 from cudnn.sdpa.fwd.config_d128_family import (
+    BIAS_MODE_GMEM,
     BIAS_MODE_RESIDENT,
     BIAS_STREAMED_MODES,
     BIAS_MODE_STREAMED_MULTICAST,
@@ -619,7 +627,10 @@ LAYOUT = KernelTmemLayout()
 # The SM100 budget (227 KiB usable, the derived carveout of config_d128_family.bias_resident_tiles at SM100_ARCH) sizes the block:
 # 2 tiles (S_kv 256) on the 32-wide tile's one-batch-entry item at cga1, 1 tile (128) on the 64-wide tile at cga2, none on the 64-wide
 # tile at cga1 (the factory declines that typed).
-_BIAS_ARM = bool(CFG.BIAS_MODE)
+# The bias read per lane from GMEM (CFG.BIAS_MODE == 4, the 128-wide tile): no block, no barrier row, no TMA descriptor -- the -inf body
+# with one more FFMA per pair.  _BIAS_ARM names the SMEM-staged forms only.
+_BIAS_GMEM = CFG.BIAS_MODE == BIAS_MODE_GMEM
+_BIAS_ARM = bool(CFG.BIAS_MODE) and not _BIAS_GMEM
 _BIAS_RESIDENT = CFG.BIAS_MODE == BIAS_MODE_RESIDENT
 _BIAS_STREAMED = CFG.BIAS_MODE in BIAS_STREAMED_MODES
 _BIAS_MCAST = CFG.BIAS_MODE == BIAS_MODE_STREAMED_MULTICAST
@@ -628,7 +639,7 @@ _KV_MASK_BOOL = CFG.KV_MASK_FORM == KV_MASK_BOOL_WORD
 _KV_MASK_ADD = CFG.KV_MASK_FORM in (KV_MASK_ADDITIVE_16, KV_MASK_ADDITIVE_F32)
 # The kv_mask operand's element type at the tvm-ffi boundary: bytes for the bit word, the io dtype / fp32 for the additive vector.
 KV_MASK_DTYPE = cutlass.Int8 if _KV_MASK_BOOL else (cutlass.Float32 if CFG.KV_MASK_FORM == KV_MASK_ADDITIVE_F32 else STORAGE_DTYPE)
-_INF_MASK_ARM = _BIAS_ARM or _KV_MASK_ARM
+_INF_MASK_ARM = _BIAS_ARM or _KV_MASK_ARM or _BIAS_GMEM
 # The ROW-MAX FORM of the -inf body (CFG.BIAS_MAX_FORM): 0 = the software row_max_reduction over the biased, masked scores; 1 = the
 # HARDWARE UPPER BOUND -- max_k S_raw * scale_log2 + max_k bias_row * (inv_scale * scale_log2) >= the true row max (the bit-word mask
 # can only lower it; any m >= the true max is valid for the online softmax, the slack is the row's raw score range inside the tile).
@@ -644,6 +655,10 @@ if _INF_MASK_ARM and IS_TF32:
     raise ValueError("prefill_d128_f16_sm100: the bias / kv_mask arms are wired for the 16-bit dtypes only")
 if _BIAS_ARM and (_BIAS_RESIDENT == _BIAS_STREAMED):
     raise ValueError(f"prefill_d128_f16_sm100: CFG.BIAS_MODE={CFG.BIAS_MODE} is neither the resident block (1) nor the streamed ring (2 / 3)")
+if _BIAS_GMEM and (PARAMS.d_flavor != 128 or _HW_UPPER_MAX or CFG.KV_MASK_FORM == KV_MASK_ADDITIVE_F32):
+    raise ValueError(
+        "prefill_d128_f16_sm100: the bias read from GMEM is the 128-wide tile's form (software row max; a kv_mask as the bit word or the io-dtype vector)"
+    )
 if _HW_UPPER_MAX and not _INF_MASK_ARM:
     raise ValueError("prefill_d128_f16_sm100: CFG.BIAS_MAX_FORM=1 is the row-max form of the bias / kv_mask body; this config has neither arm")
 if _HW_UPPER_MAX and _KV_MASK_ADD:
@@ -713,6 +728,10 @@ if CFG.N_BMM2_CHUNKS not in (1, 2):
 
 
 # === Kernel ===
+
+
+# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
+RUNTIME_SCALE_SIGN = True
 
 
 @cute.kernel
@@ -967,6 +986,9 @@ def _kernel(
     tma_mcast_mask = (cutlass.Int16(1) << cta_in_pair) if cutlass.const_expr(CFG.CTA_MMA == 2) else cutlass.Int16(0)
     is_leader = cta_in_pair == cutlass.Int32(0)
 
+    # A runtime attn_scale may be negative: BMM1 negates S for it (the MMA role) and every per-score constant runs at
+    # |scale|; each role derives its part (runtime_scale_magnitude).
+
     # === Per-warp role dispatch ===
     # Service roles form one warpgroup and must release at one common
     # instruction before branching into MMA, load, store and scheduler.
@@ -975,11 +997,14 @@ def _kernel(
 
     if warp_idx >= CFG.SOFTMAX_WG0_BASE and warp_idx < CFG.SOFTMAX_WG0_BASE + CFG.SOFTMAX_WG_WARPS:
         nvvm.setmaxregister(CFG.SOFTMAX_REGS, nvvm.SetMaxRegisterAction.INCREASE)
+        inv_scale_role = inv_scale_softmax
+        if cutlass.const_expr(inv_scale_softmax is not None):
+            inv_scale_role = runtime_scale_magnitude(inv_scale_softmax)
         _softmax_warp_group(
             sub_tile_id=0,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
-            scale_log2=scale_softmax_log2,
+            scale_log2=runtime_scale_log2_magnitude(scale_softmax_log2),
             tmem_ptr_i32=tmem_ptr_i32,
             sQ=sQ,
             bars=bars,
@@ -995,16 +1020,20 @@ def _kernel(
             track_true_max=_score_stats,
             sBias=sBias,
             kv_mask_tensor=kv_mask_tensor,
-            inv_scale=inv_scale_softmax,
+            inv_scale=inv_scale_role,
+            bias_tensor=bias_tensor if _BIAS_GMEM else None,
         )
 
     elif warp_idx >= CFG.SOFTMAX_WG1_BASE and warp_idx < CFG.SOFTMAX_WG1_BASE + CFG.SOFTMAX_WG_WARPS:
         nvvm.setmaxregister(CFG.SOFTMAX_REGS, nvvm.SetMaxRegisterAction.INCREASE)
+        inv_scale_role = inv_scale_softmax
+        if cutlass.const_expr(inv_scale_softmax is not None):
+            inv_scale_role = runtime_scale_magnitude(inv_scale_softmax)
         _softmax_warp_group(
             sub_tile_id=1,
             seqlen_q=seqlen_q,
             seqlen_kv=seqlen_kv,
-            scale_log2=scale_softmax_log2,
+            scale_log2=runtime_scale_log2_magnitude(scale_softmax_log2),
             tmem_ptr_i32=tmem_ptr_i32,
             sQ=sQ,
             bars=bars,
@@ -1020,7 +1049,8 @@ def _kernel(
             track_true_max=_score_stats,
             sBias=sBias,
             kv_mask_tensor=kv_mask_tensor,
-            inv_scale=inv_scale_softmax,
+            inv_scale=inv_scale_role,
+            bias_tensor=bias_tensor if _BIAS_GMEM else None,
         )
 
     elif warp_idx >= CFG.CORR_WARP_BASE and warp_idx < CFG.CORR_WARP_BASE + CFG.CORRECTION_WARPS:
@@ -1071,6 +1101,7 @@ def _kernel(
                     mcast_mask=mcast_mask,
                     cta_in_pair=cta_in_pair,
                     qh_per_kh=qh_per_kh,
+                    qk_negate_bit=runtime_scale_negate_bit(scale_softmax_log2),
                 )
             else:
                 _mma_warp_quiet(tmem_ptr_i32, bars)
@@ -1092,6 +1123,7 @@ def _kernel(
                 mcast_mask=mcast_mask,
                 cta_in_pair=cta_in_pair,
                 qh_per_kh=qh_per_kh,
+                qk_negate_bit=runtime_scale_negate_bit(scale_softmax_log2),
             )
 
     elif warp_idx == CFG.TMALDG_WARP_ID:
@@ -1103,6 +1135,7 @@ def _kernel(
         _tmaldg_warp_group(
             thd_origins=thd_origins,
             tma_q_desc=tma_q_desc,
+            q_col=runtime_scale_q_col(scale_softmax_log2),
             tma_k_desc=tma_k_desc,
             tma_v_desc=tma_v_desc,
             sQ=sQ,
@@ -1196,6 +1229,7 @@ def _paged_load_tile(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     row_off,
     d_coord,
@@ -1235,7 +1269,7 @@ def _paged_load_tile(
             page_live = cute.arch.shuffle_sync(lane_page, j)
         else:
             page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages_b
+        in_range = (slot >= first_page_b) & (slot < n_pages_b)
         page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
         tma_load_tile(
             smem_tile.shifted(j * box_rows * granu_elems),
@@ -1280,6 +1314,7 @@ def _mixed_fp8_load_tile(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     row_off,
     d_coord,
@@ -1309,6 +1344,7 @@ def _mixed_fp8_load_tile(
             batch_idx,
             kv_head_idx,
             n_pages_b,
+            first_page_b,
             kv_tile,
             row_off,
             d_coord,
@@ -1335,6 +1371,7 @@ def _tmaldg_warp_group(
     tma_q_desc,
     tma_k_desc,
     tma_v_desc,
+    q_col,
     sQ,
     sK,
     sV,
@@ -1470,8 +1507,10 @@ def _tmaldg_warp_group(
     # Paged KV: this batch's live page count bounds the block-table walk (MASK_PADDED
     # is mandatory under PAGED_KV, so eff_seqlen_kv is always defined here).
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1532,7 +1571,7 @@ def _tmaldg_warp_group(
             tma_load_tile(
                 sQ[0],
                 tma_q(
-                    cutlass.Int32(0),
+                    q_col,
                     q_head_idx,
                     q_row_base + cutlass.Int32(0 * TOKENS_PER_TILE) + q_seq_off,
                     tma_batch,
@@ -1558,6 +1597,7 @@ def _tmaldg_warp_group(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_left,
                     K_ROW_OFFSET_PEER,
                     cutlass.Int32(0),
@@ -1581,6 +1621,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_left,
                         K_ROW_OFFSET_PEER,
                         cutlass.Int32(0),
@@ -1618,7 +1659,7 @@ def _tmaldg_warp_group(
             tma_load_tile(
                 sQ[1],
                 tma_q(
-                    cutlass.Int32(0),
+                    q_col,
                     q_head_idx,
                     q_row_base + cutlass.Int32(1 * TOKENS_PER_TILE) + q_seq_off,
                     tma_batch,
@@ -1659,6 +1700,7 @@ def _tmaldg_warp_group(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_left,
                     cutlass.Int32(0),
                     V_COL_OFFSET_PEER,
@@ -1682,6 +1724,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_left,
                         cutlass.Int32(0),
                         V_COL_OFFSET_PEER,
@@ -1732,6 +1775,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         K_ROW_OFFSET_PEER,
                         cutlass.Int32(0),
@@ -1755,6 +1799,7 @@ def _tmaldg_warp_group(
                             batch_idx,
                             kv_head_idx,
                             n_pages_b,
+                            first_page_b,
                             kv_loop,
                             K_ROW_OFFSET_PEER,
                             cutlass.Int32(0),
@@ -1800,6 +1845,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         cutlass.Int32(0),
                         V_COL_OFFSET_PEER,
@@ -1823,6 +1869,7 @@ def _tmaldg_warp_group(
                             batch_idx,
                             kv_head_idx,
                             n_pages_b,
+                            first_page_b,
                             kv_loop,
                             cutlass.Int32(0),
                             V_COL_OFFSET_PEER,
@@ -1883,6 +1930,7 @@ def _tmaldg_warp_group(
             kv_right = bounds_next.right
             if cutlass.const_expr(PAGED_KV):
                 n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     # cga2: drain trailing empty mbar arrives so SMEM isn't torn down while
     # leader's multicast commits are still in-flight.
@@ -2091,6 +2139,7 @@ def _mma_warp_group(
     mcast_mask,
     cta_in_pair,
     qh_per_kh,
+    qk_negate_bit=None,
 ):
     """Unified MMA warp — cga1 / cga2-leader x MASK_NONE / PADDED / CAUSAL / SWA,
     spill-free in CFG.OTHER_REGS (40).  Non-leader under cga2 uses _mma_warp_quiet.
@@ -2111,6 +2160,8 @@ def _mma_warp_group(
         m_dim=CFG.TILE_M * CFG.CTA_MMA,
         a_negate=int(PARAMS.negate_scores),
     )
+    if cutlass.const_expr(qk_negate_bit is not None):
+        idesc_qk = idesc_qk ^ qk_negate_bit
     idesc_pv = prims.Tcgen05InstrDesc.build(
         c_dtype=cutlass.Float32,
         a_dtype=STORAGE_DTYPE,
@@ -2709,6 +2760,8 @@ def _softmax_kv_body_inf(
     kv_mask_tensor,
     bias_ring_state=None,
     tail_premask=None,
+    bias_tensor=None,
+    bias_row=None,
 ):
     """The per-iter kv body of the BIAS / KV_MASK arms (CFG.BIAS_MODE or CFG.KV_MASK_FORM): every kv tile of the item takes this path.
     The Rubin twin's body on this file's plain ``_softmax_kv_body(apply_mask=True)`` skeleton (the same waits, publishes and fences;
@@ -2803,6 +2856,15 @@ def _softmax_kv_body_inf(
             # Chunk c's words: pre-loaded ahead of the wait, or loaded here (a Python ternary on a trace-time bool).
             bias_words = bias_pre[c] if c < _BIAS_PRELOAD_EFF else load_bias_row_chunk(sBias.base, _BIAS_GG, bias_tile, c, block_row)
             s_chunk = bias_fma_chunk(raw, bias_words, inv_scale, CHUNK, dtype=STORAGE_DTYPE)
+        elif cutlass.const_expr(_BIAS_GMEM):
+            # The calling lane's bias row, this chunk's 64 values straight from GMEM.
+            s_chunk = additive_vec_fma_chunk(
+                raw,
+                additive_vec_granules(bias_tensor, batch_idx, kv_col_base + cutlass.Int32(c * CHUNK), eff_seqlen_kv, CHUNK, dtype=STORAGE_DTYPE, row=bias_row),
+                inv_scale,
+                CHUNK,
+                dtype=STORAGE_DTYPE,
+            )
         else:
             s_chunk = raw
         if cutlass.const_expr(_KV_MASK_ADD):
@@ -2984,6 +3046,7 @@ def _softmax_warp_group(
     sBias=None,
     kv_mask_tensor=None,
     inv_scale=None,
+    bias_tensor=None,
 ):
     """Softmax warp group (one of two): online softmax per kv iter.
 
@@ -3088,6 +3151,12 @@ def _softmax_warp_group(
             # item (the TMA-LDG warp arms it once; the predicate is the SAME kv range both decodes produced, so an empty item
             # touches neither bias barrier on either side).
             item_live = bounds.right > bounds.left
+            # The lane's row of the GMEM bias (a row past the entry's S_q reads the last live one: its scores are never stored).
+            bias_row = (
+                additive_row_offset(bias_tensor, batch_idx, head_idx, cute.math.min(q_abs, cute.math.max(eff_seqlen_q - cutlass.Int32(1), cutlass.Int32(0))))
+                if _BIAS_GMEM
+                else None
+            )
             if cutlass.const_expr(_BIAS_RESIDENT):
                 if item_live:
                     bars.mb_bias_full.wait(bias_full_phase)
@@ -3133,6 +3202,8 @@ def _softmax_warp_group(
                     kv_mask_tensor,
                     bias_ring_state,
                     tail_premask=(kv_loop >= bounds.unmasked_hi) if _PADDED_TAIL_PREMASK else None,
+                    bias_tensor=bias_tensor,
+                    bias_row=bias_row,
                 )
                 if cutlass.const_expr(_BIAS_STREAMED):
                     # One ring stage consumed per kv tile (the body waited and released it): advance in lockstep with the fill.
@@ -3898,7 +3969,7 @@ def _host(
             swizzle=_tma_swz(_BIAS_GG.swz_bytes),
             l2_promotion=tmap.TensorMapL2Promotion.l2_128b,
         )
-        if cutlass.const_expr(bias_tensor is not None)
+        if cutlass.const_expr(_BIAS_ARM)
         else None
     )
     bias_b_ext = cutlass.Int32(bias_extents[0]) if cutlass.const_expr(bias_tensor is not None) else None
@@ -4071,7 +4142,7 @@ def compile(  # noqa: A001
         # such slot (the combine writes no score outputs), and the paged specialization is not validated
         # with them.  Declined by the engine row first; a backstop here.
         raise ValueError("score_max / score_sum_exp are served on dense, unsplit, unpaged builds only (no THD, no split_kv > 1, no paged KV)")
-    if has_bias != _BIAS_ARM or has_kv_mask != _KV_MASK_ARM:
+    if has_bias != (_BIAS_ARM or _BIAS_GMEM) or has_kv_mask != _KV_MASK_ARM:
         raise ValueError(
             f"compile(has_bias={has_bias}, has_kv_mask={has_kv_mask}) disagrees with the module's CFG.BIAS_MODE={CFG.BIAS_MODE} / "
             f"CFG.KV_MASK_FORM={CFG.KV_MASK_FORM}: the TemplateParams decide the traced arm, the key must bind the operands it reads"
@@ -4138,5 +4209,7 @@ def compile(  # noqa: A001
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
+        # Template params in the key carry every device fact this kernel uses; SM count and L2 are not baked.
+        portable=True,
         symbol="frost_sdpa_fwd",
     )

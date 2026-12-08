@@ -25,7 +25,7 @@ from gemm.cutedsl.test_grouped_gemm_srelu_bf16_utils import (
     CLAMP_SCALE,
     DEVICE_VALUES_ENV,
     CompileSpy,
-    NEMOTRON3_SHAPE,
+    PARTIAL_N_SHAPE,
     PUBLIC_DEFAULT,
     RENDER_CHILD_PRELUDE,
     SMALL_K_SHAPE,
@@ -416,7 +416,7 @@ def test_dsrelu_bf16_tile_configs(mma_tiler_mn, cluster_shape_mn):
 @pytest.mark.L1
 @pytest.mark.parametrize("deterministic", [True, False], ids=["deterministic", "atomic"])
 @pytest.mark.parametrize("clamp_scale, tanh_mode", [(None, "approx"), (CLAMP_SCALE, "accurate")], ids=["plain", "clamped-accurate"])
-@pytest.mark.parametrize("shape", [NEMOTRON3_SHAPE, SMALL_K_SHAPE], ids=["nemotron3", "e8-k512-n3584"])
+@pytest.mark.parametrize("shape", [PARTIAL_N_SHAPE, SMALL_K_SHAPE], ids=["partial-n", "e8-k512-n3584"])
 def test_dsrelu_bf16_model_shapes(shape, clamp_scale, tanh_mode, deterministic):
     experts, d, n = shape["experts"], shape["k"], shape["n"]
     counts = [256 * ((3 * e) % 5) for e in range(experts)]  # uneven, with empty experts

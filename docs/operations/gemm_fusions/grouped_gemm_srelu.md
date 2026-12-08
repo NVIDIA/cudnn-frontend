@@ -567,7 +567,7 @@ captured wrapper call allocates its own scratch from the graph's memory pool. A 
 keeps using its workspace for as long as the graph can replay, and graphs that can replay
 concurrently need distinct workspaces.
 
-### Example: Nemotron 3 expert FC1
+### Example: grouped expert FC1
 
 ```python
 import torch
@@ -588,7 +588,7 @@ out = grouped_gemm_srelu_wrapper_sm100(
     b_dtype=torch.bfloat16,
     padded_offsets=padded_offsets,
     prob_tensor=prob,
-    tanh_clamp_scale=None,  # Nemotron 3: plain relu(z) ** 2; e.g. 16.0 for the tanh-clamped variant
+    tanh_clamp_scale=None,  # Plain relu(z) ** 2; use a positive scale for the tanh-clamped variant
 )
 z_save, h = out["c_tensor"], out["d_tensor"]  # (valid_m, N, 1) BF16 each
 ```

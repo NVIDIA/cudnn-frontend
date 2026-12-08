@@ -328,7 +328,7 @@ def test_grouped_gemm_dglu_dense_compile_execute_fp8(
     ids=["2cta", "1cta", "2cta_scalar"],
 )
 def test_grouped_gemm_dglu_dense_compile_execute_with_h(mma_tiler_mn, cluster_shape_mn, vector_f32, use_dynamic_sched, request):
-    """sample_h / sample_sfh_col (MXFP8 dSwiGLU, SM100/103): h and its scales match the reference, and dH and both SFD
+    """sample_h / sample_sfh_col (MXFP8 dSwiGLU, SM100/103/107): h and its scales match the reference, and dH and both SFD
     planes are byte-equal to the run without h on the same inputs. The experts include an empty, a one-row and a multi-tile
     one."""
     runs = []
@@ -1607,8 +1607,7 @@ def _test_grouped_gemm_dglu_discrete_wrapper(
 @with_scheduler_modes
 @pytest.mark.parametrize("b_major", ["k", "n"])
 def test_grouped_gemm_dglu_deterministic_dprob_discrete(b_major, use_dynamic_sched, request):
-    """deterministic=True with discrete weights (MXFP8): bit-exact and reference-correct dprob on
-    SM100, and the explicit rejection on SM107."""
+    """deterministic=True with discrete weights (MXFP8): bit-exact and reference-correct dprob."""
     run = functools.partial(
         _test_grouped_gemm_dglu_discrete_wrapper,
         ab_dtype=torch.float8_e4m3fn,
@@ -1628,10 +1627,6 @@ def test_grouped_gemm_dglu_deterministic_dprob_discrete(b_major, use_dynamic_sch
         b_major=b_major,
         deterministic=True,
     )
-    if torch.cuda.get_device_capability() == (10, 7):
-        with pytest.raises(NotImplementedError, match=_DGLU_DETERMINISTIC_REJECTION):
-            run()
-        return
     run()
 
 
@@ -2742,8 +2737,6 @@ def test_rubin_mxfp8_clamped_dgeglu_wrapper_quantization_cache(discrete, monkeyp
 # ---------------------------------------------------------------------------
 
 _DGLU_FP8_ARGS = (torch.float8_e4m3fn, torch.bfloat16, torch.float8_e4m3fn, 32, torch.float8_e8m0fnu, False, True)
-# SM107 (Rubin) still rejects deterministic dprob; dense and discrete tests expect this message there.
-_DGLU_DETERMINISTIC_REJECTION = "deterministic dprob is implemented only for the SM100 kernel without dbias"
 
 
 def _build_dglu_case(request, ab_dtype, c_dtype, d_dtype, sf_vec_size, sf_dtype, vector_f32, discrete_col_sfd, overrides=None):
@@ -2840,12 +2833,8 @@ def _assert_dprob_deterministic(case, use_dynamic_sched, dprob_tol=1e-4):
 @torch_fork_set_rng(seed=17)
 @pytest.mark.parametrize("use_dynamic_sched", [False, True], ids=["static_sched", "dynamic_sched"])
 def test_grouped_gemm_dglu_deterministic_dprob(request, use_dynamic_sched):
-    """Check deterministic dprob on SM100 and its explicit rejection on SM107."""
+    """Check deterministic dprob on the SM100 and SM107 block-scaled kernels."""
     case = _build_dglu_case(request, *_DGLU_FP8_ARGS)
-    if torch.cuda.get_device_capability() == (10, 7):
-        with pytest.raises(NotImplementedError, match=_DGLU_DETERMINISTIC_REJECTION):
-            _run_dglu_case(case, use_dynamic_sched=use_dynamic_sched, deterministic=True)
-        return
     _assert_dprob_deterministic(case, use_dynamic_sched)
 
     # The default 256x256 tile overlaps the accumulator, so the per-subtile ordering is compiled in.
@@ -2863,8 +2852,6 @@ def test_grouped_gemm_dglu_deterministic_dprob(request, use_dynamic_sched):
 def test_grouped_gemm_dglu_deterministic_dprob_at_scale(request, use_dynamic_sched):
     """DSv3-like shape (n=2048, 8 experts x 1024 tokens), where the default path's dprob
     differs from launch to launch, so the bitwise check above can actually fail."""
-    if torch.cuda.get_device_capability() == (10, 7):
-        pytest.skip("SM107 deterministic dprob is unsupported; the L0 case checks its rejection")
     case = _build_dglu_case(request, *_DGLU_FP8_ARGS, overrides={"n": 2048, "group_m_list": [1024] * 8})
     # dprob sums n terms, so fp32 reordering against the (itself run-to-run varying) default path
     # grows with n: 1e-4 is calibrated at n=512, and here 2-3 elements in 8192 land at ~5e-4.
@@ -2954,13 +2941,13 @@ def test_grouped_gemm_dglu_dbias_cache_keys_on_n(request, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-#  Optional h output (MXFP8 dSwiGLU, SM100/103): wrapper and rejections
+#  Optional h output (MXFP8 dSwiGLU, SM100/103/107): wrapper and rejections
 # ---------------------------------------------------------------------------
 
 
-def _skip_unless_sm100():
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("the h output requires SM100/103")
+def _skip_unless_h_supported():
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("the h output requires SM100/103/107")
 
 
 @pytest.mark.L0
@@ -2970,7 +2957,7 @@ def test_grouped_gemm_dglu_wrapper_generate_h(request, monkeypatch, dynamic_mnkl
     """generate_h=True with the deterministic dprob returns the default results unchanged (dprob to FP32 rounding) plus
     h_tensor and sfh_col_tensor (checked against the reference), from one plan keyed as the default plan plus "h" that a
     call with other data reuses."""
-    _skip_unless_sm100()
+    _skip_unless_h_supported()
     from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
 
     monkeypatch.setenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", dynamic_mnkl)
@@ -2999,11 +2986,10 @@ def test_grouped_gemm_dglu_wrapper_generate_h(request, monkeypatch, dynamic_mnkl
 
 @pytest.mark.L0
 @torch_fork_set_rng(seed=43)
-def test_grouped_gemm_dglu_h_rejections(request, monkeypatch):
+def test_grouped_gemm_dglu_h_rejections(request):
     """Invalid h requests raise ValueError: at check_support, at execute when the h tensors do not match the plan, and
     in the wrapper."""
-    _skip_unless_sm100()
-    import cudnn.api_base
+    _skip_unless_h_supported()
 
     inputs, cfg = case = _build_dglu_case(request, *_DGLU_FP8_ARGS)
     rows, n = inputs["tensor_m"], cfg["n"]
@@ -3078,11 +3064,13 @@ def test_grouped_gemm_dglu_h_rejections(request, monkeypatch):
     h, sfh = tensors["h_tensor"], tensors["sfh_col_tensor"]
     h_strided = torch.empty((rows, 2 * n, *h.shape[2:]), dtype=h.dtype, device=h.device)[:, :n]
     sfh_strided = torch.empty(2 * sfh.numel(), dtype=sfh.dtype, device=sfh.device)[::2]
+    h_misaligned = torch.empty(h.numel() + 16, dtype=h.dtype, device=h.device)[16:].view(h.shape)
     for match, overrides in [
         ("h_tensor must have shape", {"h_tensor": h[:1]}),
         ("h_tensor must have shape", {"h_tensor": h[:, : n // 2]}),
         ("h_tensor must be dense", {"h_tensor": h_strided}),
         ("h_tensor must have dtype", {"h_tensor": h.view(torch.float8_e5m2)}),
+        ("h_tensor must have a 32-byte aligned", {"h_tensor": h_misaligned}),
         ("sfh_col_tensor must have shape", {"sfh_col_tensor": sfh[:1]}),
         ("sfh_col_tensor must be contiguous", {"sfh_col_tensor": sfh_strided}),
         ("sfh_col_tensor must have dtype", {"sfh_col_tensor": sfh.view(torch.uint8)}),
@@ -3128,10 +3116,6 @@ def test_grouped_gemm_dglu_h_rejections(request, monkeypatch):
             d_dtype=torch.bfloat16,
             generate_h=True,
         )
-
-    # SM107 (Rubin): the h output is SM100/103 only.
-    monkeypatch.setattr(cudnn.api_base, "get_device_type", lambda: "rubin")
-    rejected("SM100/103")
 
 
 # BF16 dSwiGLU recomputed activation past 2^31 elements (rows x N).

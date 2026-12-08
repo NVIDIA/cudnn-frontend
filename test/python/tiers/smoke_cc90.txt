@@ -25,6 +25,9 @@ sdpa/frost/test_sdpa_fwd_d128_sm90.py::test_d128_persistent_is_bitwise_ov[pa-rin
 sdpa/frost/test_sdpa_fwd_d128_sm90.py::test_d128_paired_walk_is_bitwise_ov[pairs-t10-grid1]
 sdpa/frost/test_sdpa_fwd_d128_sm90.py::test_d128_natural_stride_is_bitwise_ov[t1-tl-mha-grid3]
 sdpa/frost/test_sdpa_fwd_d128_sm90.py::test_d128_claim_counter_is_bitwise_ov[pc1-t8-br-gqa-grid1]
+# --- forward, sdpa_fwd_sm90_d192x128_multi_q (20579): exact (192,128) -- dense, uniform lengths, causal top-left / bottom-right ---
+sdpa/frost/test_sdpa_fwd_d192x128_sm90.py::test_d192x128_graph_api[causal-bf16]
+sdpa/frost/test_sdpa_fwd_d192x128_sm90.py::test_d192x128_direct_matches_the_reference[causal-fp16]
 # --- forward, sdpa_fwd_sm90_f16_three_wg (20540): D128 / D256 / D512 and their envelopes -- dense / THD / dense-Q paged, masks, bands, lengths, sinks, decode, split-KV, PackGQA ---
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_native_graph[full-fp16-dims0]
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_native_graph[causal-bf16-dims1]

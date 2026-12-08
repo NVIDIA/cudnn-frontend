@@ -222,6 +222,14 @@ def rank(graph, engines: List[BaseEngine], backend_plans: List[PlanConfig], mode
     # as an illegal memory access when the KDA hook first ranked its 128-only
     # sm90 engines ahead of a head-dim-64 graph.
     offered = {e.name: e.engine_id for e in engines if accepts(e, graph)}
+    if "backend_lead_engine" in getattr(type(facts), "__dataclass_fields__", {}):
+        # A family whose facts carry the backend's lead engine places against the plan the backend would actually run.
+        import dataclasses
+
+        import cudnn
+
+        lead = next((c.engine_id for c in backend_plans if c.mode in (cudnn.heur_mode.A, cudnn.heur_mode.B)), None)
+        facts = dataclasses.replace(facts, backend_lead_engine=None if lead is None else int(lead))
     plans = _assemble(modes, lambda kind: list(recommend(kind, facts, offered)), backend_plans)
     own = set(offered.values())
     for cfg in plans:
