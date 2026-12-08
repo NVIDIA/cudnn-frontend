@@ -1059,8 +1059,9 @@ prefill, decode and multi-token decode of the same token, permuted, isolated and
 offers (PackGQA, scheduler order, the fused fold, the `KV_CHUNK_SPLIT` split placement with its ordered fixup, or the
 dedicated D128 body's 128 x 128 placement for dense, uniform-length D128 prefill), repeated
 launches and CUDA Graph replay, on H100 SXM and H200 (cc 9.0), for FP16 and BF16 at
-D64, D128, (192, 128), D256 and D512, with request lengths that cross the class's 512-key chunks, sinks and a left window. Unused
-paged-pool rows hold NaN in these checks. Outputs stay within the usual tolerance of an FP64 reference.
+D64, D128, (192, 128), D256 and D512, with request lengths that cross the class's 512-key chunks, sinks and a left window. Paged decode and multi-token decode
+over pages of 1, 2 and 4 keys store the bytes page 16 stores, at D64, D128 and D256, under every plan and CUDA Graph
+replay. Unused paged-pool rows hold NaN in these checks. Outputs stay within the usual tolerance of an FP64 reference.
 
 The class is defined per GPU architecture and software stack: bytes are not promised across other architectures or
 across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the class. Additive bias is
