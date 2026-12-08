@@ -144,7 +144,7 @@ class _FakeEntry:
 
 
 _PKG = "nvidia_cutlass_dsl/dsl_packages/cutlass/"
-_VERSIONS = {"nvidia-cutlass-dsl": "4.6.0", "nvidia-cutlass-dsl-internal": "0.3.0+test"}
+_VERSIONS = {"nvidia-cutlass-dsl": "4.6.0", "nvidia-cutlass-dsl-libs-base": "4.6.0", "nvidia-cutlass-dsl-internal": "0.3.0+test"}
 _SHARED_INIT = b"from ._version import __version__\n"
 
 
@@ -258,3 +258,31 @@ def test_payload_record_without_initializer_can_identify_owner(monkeypatch, tmp_
     recorded["nvidia-cutlass-dsl-internal"]["__init__.py"] = _SHARED_INIT
     on_disk = {"__init__.py": _SHARED_INIT, "_version.py": versions[owner]}
     _assert_reports(_fake_dsl(monkeypatch, tmp_path, on_disk, recorded), owner)
+
+
+@pytest.mark.parametrize("owner", ["nvidia-cutlass-dsl", "nvidia-cutlass-dsl-internal"])
+def test_split_wheel_payload_record_identifies_loaded_distribution(monkeypatch, tmp_path, owner):
+    versions = {"nvidia-cutlass-dsl": b"__version__ = '4.6.0'\n", "nvidia-cutlass-dsl-internal": b"__version__ = '0.3.0'\n"}
+    recorded = {
+        "nvidia-cutlass-dsl": {},
+        "nvidia-cutlass-dsl-libs-base": {"__init__.py": _SHARED_INIT, "_version.py": versions["nvidia-cutlass-dsl"]},
+        "nvidia-cutlass-dsl-internal": {"__init__.py": _SHARED_INIT, "_version.py": versions["nvidia-cutlass-dsl-internal"]},
+    }
+    on_disk = {"__init__.py": _SHARED_INIT, "_version.py": versions[owner]}
+    _assert_reports(_fake_dsl(monkeypatch, tmp_path, on_disk, recorded), owner)
+
+
+def test_mismatched_split_wheel_version_keeps_public_floor(monkeypatch, tmp_path):
+    monkeypatch.setitem(_VERSIONS, "nvidia-cutlass-dsl-libs-base", "4.8.0")
+    public = {"__init__.py": _SHARED_INIT, "_version.py": b"__version__ = '4.8.0'\n"}
+    internal = {"__init__.py": _SHARED_INIT, "_version.py": b"__version__ = '0.3.0'\n"}
+    recorded = {"nvidia-cutlass-dsl": {}, "nvidia-cutlass-dsl-libs-base": public, "nvidia-cutlass-dsl-internal": internal}
+    _assert_reports(_fake_dsl(monkeypatch, tmp_path, internal, recorded), "nvidia-cutlass-dsl")
+
+
+def test_conflicting_public_payload_records_keep_public_floor(monkeypatch, tmp_path):
+    public = {"__init__.py": _SHARED_INIT, "_version.py": b"__version__ = '4.6.0'\n"}
+    internal = {"__init__.py": _SHARED_INIT, "_version.py": b"__version__ = '0.3.0'\n"}
+    payload = {"__init__.py": _SHARED_INIT, "_version.py": b"__version__ = 'different'\n"}
+    recorded = {"nvidia-cutlass-dsl": public, "nvidia-cutlass-dsl-libs-base": payload, "nvidia-cutlass-dsl-internal": internal}
+    _assert_reports(_fake_dsl(monkeypatch, tmp_path, internal, recorded), "nvidia-cutlass-dsl")
