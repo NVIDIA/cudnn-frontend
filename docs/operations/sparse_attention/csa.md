@@ -640,6 +640,10 @@ The default policy is contiguous. Zigzag pairs early and late document fragments
 The [planner study](../../../benchmark/csa/selection_cp_planner.md) gives the decision rule, profiling methodology and measured results.
 With `policy="auto"`, the profile-free planner counts causal query/block pairs, balances light and heavy
 source ranks by exchanging parts of long documents, and considers per-document zigzag for compact packs.
+For mixed packs, it also considers moving just the suffixes of long documents from ranks above the mean
+workload to ranks below it. Short documents stay on their source ranks. Each transfer fits the receiver's
+row capacity and moves at most the work needed by both ranks to reach the mean. The plan reports
+`long-tail` for this group-wide assignment or `domain-long-tail` for balancing within each fast domain.
 Optional `rank_domain_ids` is a host sequence of nonnegative integers in CP-group rank order. Give ranks on the
 same fast interconnect the same ID. Distinct IDs can be interleaved. Without a hint, every rank is treated
 as a separate domain. All ranks must supply the same map. The heuristic accounts for critical-rank compute,

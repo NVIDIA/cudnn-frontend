@@ -63,6 +63,37 @@ def test_profile_free_layout(world):
 
 
 @pytest.mark.parametrize(
+    "domains, expected",
+    [((0,) * 8, "long-tail"), ((0, 0, 1, 1, 2, 2, 3, 3), "domain-long-tail"), ((0, 1) * 4, "contiguous")],
+)
+def test_mixed_long_tails(domains, expected):
+    # Four long documents each start on a heavy rank. Uniform short documents occupy its neighbor.
+    lengths = ([4096] * 32 + [131072]) * 4
+    cu = tuple(accumulate(lengths, initial=0))
+    opts = dict(rank=0, world_size=8, top_k=512, rank_domain_ids=domains, config=THDPlannerConfig(min_chunk_tokens=1024))
+    plan = CsaCPSelectionPlan.from_cu_seqlens(cu, policy="auto", **opts)
+    assert plan.policy == expected
+    cursor = 0
+    moved = 0
+    for start, end, doc, dst in sorted((s.token_start, s.token_end, s.sequence, r.rank) for r in plan.ranks for s in r.spans):
+        assert start == cursor and cu[doc] <= start < end <= cu[doc + 1]
+        assert start % 4 == end % 4 == 0 and end - start >= 1024
+        src = start // 131072
+        if dst != src:
+            assert lengths[doc] == 131072 and domains[dst] == domains[src]
+            moved += end - start
+        cursor = end
+    assert cursor == cu[-1]
+    if expected != "contiguous":
+        # The costly suffix takes less than half of each long document to balance the pair.
+        assert 0 < moved < 4 * 65536
+        assert dict(plan.candidate_costs)[expected] < 0.90
+        capped = CsaCPSelectionPlan.from_cu_seqlens(cu, policy="auto", max_tokens_per_rank=131072, **opts)
+        assert max(r.local_tokens for r in capped.ranks) == 131072
+        assert expected not in dict(capped.candidate_costs)
+
+
+@pytest.mark.parametrize(
     "tokens, expected", [(65536, "contiguous"), (393216, "rank-paired"), (412940, "rank-paired"), (412944, "zigzag"), (524288, "zigzag"), (524292, "zigzag")]
 )
 def test_single_document_auto_crossover(tokens, expected):

@@ -44,6 +44,66 @@ def _pair_ranks(source, work, groups, config):
     return tuple(THDRankLayout(r, tuple(sorted(parts, key=lambda s: s.token_start))) for r, parts in enumerate(spans))
 
 
+def _suffix_rows(span, budget, capacity, block, top_k, floor):
+    """Largest aligned suffix within the receiver's work and row budgets."""
+    lo, hi = 0, min(span.tokens, capacity) // block
+    end = span.causal_offset + span.tokens
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        rows = mid * block
+        if _candidate_work(end - rows, rows, block) + rows * top_k <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    rows = lo * block
+    if rows < span.tokens:
+        rows = min(rows, span.tokens - floor)
+        if rows < floor:
+            return 0
+    return rows
+
+
+def _balance_long_tails(source, work, groups, config, top_k, capacity):
+    """Move expensive suffixes from overloaded source ranks to underloaded peers."""
+    spans = [[] for _ in source]
+    block = config.block_size
+    floor = max(block, config.min_chunk_tokens)
+    for group in groups:
+        mean = sum(work[r] for r in group) // len(group)
+        deficit = {r: mean - work[r] for r in group if work[r] < mean}
+        room = {r: capacity - source[r].local_tokens for r in deficit}
+        for rank in sorted(group, key=work.__getitem__, reverse=True):
+            excess = work[rank] - mean
+            movable = []
+            for span in source[rank].spans:
+                if excess > 0 and span.sequence_end - span.sequence_start >= 2 * config.min_split_tokens:
+                    movable.append(span)
+                else:
+                    spans[rank].append(span)
+            # Later causal positions provide the most work relief per row moved.
+            for span in sorted(movable, key=lambda s: s.causal_offset + s.tokens, reverse=True):
+                for dst in sorted(deficit, key=deficit.__getitem__, reverse=True):
+                    budget = min(excess, deficit[dst])
+                    if budget <= 0:
+                        break
+                    rows = _suffix_rows(span, budget, room[dst], block, top_k, floor)
+                    if not rows:
+                        continue
+                    split = span.token_end - rows
+                    moved = _candidate_work(split - span.sequence_start, rows, block) + rows * top_k
+                    spans[dst].append(replace(span, token_start=split, owner=dst))
+                    excess -= moved
+                    deficit[dst] -= moved
+                    room[dst] -= rows
+                    if split == span.token_start:
+                        span = None
+                        break
+                    span = replace(span, token_end=split)
+                if span is not None:
+                    spans[rank].append(span)
+    return tuple(THDRankLayout(r, tuple(sorted(parts, key=lambda s: s.token_start))) for r, parts in enumerate(spans))
+
+
 def _routing_cost(ranks, offsets, domains, payload):
     # Relative penalties in candidate-equivalent units. Count the busiest endpoint
     # in each direction and aggregate traffic sharing a domain's external links.
@@ -91,10 +151,16 @@ def choose_layout(source, cu, offsets, domains, payload, top_k, config, capacity
     for rank, domain in enumerate(domains):
         groups[domain].append(rank)
 
+    mixed_long = len(cu) > 2 and any(b - a >= 2 * config.min_split_tokens for a, b in zip(cu, cu[1:]))
+
     def candidates():
         if 1 < len(groups) < world:
             yield "domain-paired", _pair_ranks(source, work, groups.values(), config)
         yield "rank-paired", _pair_ranks(source, work, [range(world)], config)
+        if mixed_long:
+            if 1 < len(groups) < world:
+                yield "domain-long-tail", _balance_long_tails(source, work, groups.values(), config, top_k, capacity)
+            yield "long-tail", _balance_long_tails(source, work, [range(world)], config, top_k, capacity)
         # Avoid O(documents * CP) construction for packs dominated by short docs.
         if (len(cu) - 1) * world <= 4 * (world + len(cu) - 1):
             zigzag = zigzag_thd_layout(cu, world_size=world, block_size=config.block_size)
