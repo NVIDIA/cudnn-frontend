@@ -8,7 +8,8 @@ launch start -> push -> last CTA waits for every rank's rows, resets the per-lau
 rank owns has landed. 28 CTAs reach 1.08-1.14 TB/s one way (copy engine ~1.07 TB/s).
 
 Arguments (identical every launch, CUDA-graph capturable):
-  ``src_pool``    (P, row_bytes) pool rows, per expert a ``pad``-row block with the valid rows first;
+  ``src_pool``    (P, row_bytes) byte pool with strides (row_bytes, 1), per expert a ``pad``-row block with the valid
+                  rows first;
   ``metadata``    (P,) Int64 ``TokenSrcMetadata`` (src_rank, src_token, src_topk) per row;
   ``counts``      (experts,) Int32 valid rows per local expert (device only);
   ``pre_reduced`` (T, topk, row_bytes) symmetric landing buffer; its reader must be stream-ordered before the next
@@ -66,6 +67,7 @@ class CombinePush:
     @cute.jit
     def __call__(self, src_pool: cute.Tensor, metadata: cute.Tensor, counts: cute.Tensor, pre_reduced: cute.Tensor,
                  counter: cute.Tensor, aux: cute.Tensor, mapper_host, my_rank: Int32, stream: cuda.CUstream) -> None:
+        self.role.validate_src_pool(src_pool)
         mapper = mapper_host.make_device_object()
         self._kernel(src_pool, metadata, counts, pre_reduced, counter, aux, mapper, my_rank).launch(
             grid=[self.push_ctas, 1, 1], block=[self.role.warps * 32, 1, 1], stream=stream)

@@ -1669,6 +1669,7 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
             raise ValueError("combine_gate_release_percent must lie in [1, 100].")
         if self.gate_release_percent != 100 and self.combine_gated_warps == 0:
             raise ValueError("combine_gate_release_percent requires combine_gated_warps > 0.")
+        self.dispatch_gate_threshold = self.dispatch_cta_count * self.dispatch_warp_count * self.gate_release_percent // 100
 
         self._validate_configuration()
         self._router = self._make_router(problem_desc, impl_desc)
@@ -1773,6 +1774,9 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                 token_back_schedule_mode=self.token_back_schedule_mode,
                 token_back_mode=self.token_back_mode,
             )
+            # Dispatch may need a token-back retirement before any dispatch warp can finish.
+            if self.fc2_output_in_ring and self.combine_gated_warps == self.combine_warp_count and self.dispatch_gate_threshold > 0:
+                raise ValueError("A ring holding FC2 output requires a combine warp that can run before any dispatch warp finishes.")
             if self.fc2_output_in_ring and self.token_back_ready_granularity != "token_tile":
                 # token_back finds the ring rows of a token through its ready slot, the token block, which it
                 # has only where FC2 completion is counted per token tile. The kernel that owns the ring sets
@@ -3336,9 +3340,7 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                 )
             if is_gated:
                 dispatch_done = self._device_workspace.ptr(self.dispatch_done_region)
-                while cute.arch.load(dispatch_done, Int32, sem="relaxed", scope="gpu") < Int32(
-                    self.dispatch_cta_count * self.dispatch_warp_count * self.gate_release_percent // 100
-                ):
+                while cute.arch.load(dispatch_done, Int32, sem="relaxed", scope="gpu") < Int32(self.dispatch_gate_threshold):
                     nanosleep(2000)
             cute.arch.sync_warp()
 

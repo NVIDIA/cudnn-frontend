@@ -28,19 +28,19 @@ def padded_expert_rows(token_count: IntegerType, padding_block: IntegerType) -> 
 
 
 def worst_case_padded_rows(source_tokens: int, local_experts: int, topk: int, padding_block: int) -> int:
-    """Worst-case rows of a block-padded pool: ``source_tokens`` tokens, each routed to at most ``topk`` of the
-    ``local_experts`` experts of this rank, every expert padded to whole ``padding_block`` rows.
+    """Worst-case rows of a block-padded pool, with up to ``topk`` route entries per source token.
 
-    The single definition of that bound: the routers size their pools with it, and a kernel asks it before it has
-    a router (ring_token_blocks_in_effect).
+    Route entries can repeat expert IDs. Each populated local expert needs one block
+    for its first entry and another block for each full padding block of remaining entries.
     """
     if padding_block <= 0:
         raise ValueError(f"The padding block of a pool must be positive, got {padding_block}.")
-    route_capacity = source_tokens * min(topk, local_experts)
+    if local_experts == 0:
+        return 0
+    route_capacity = source_tokens * topk
     active_expert_capacity = min(local_experts, route_capacity)
-    route_budget_blocks = active_expert_capacity + (route_capacity - active_expert_capacity) // padding_block
-    expert_bound_blocks = active_expert_capacity * int(ceil_div(source_tokens, padding_block))
-    return min(route_budget_blocks, expert_bound_blocks) * padding_block
+    padded_blocks = active_expert_capacity + (route_capacity - active_expert_capacity) // padding_block
+    return padded_blocks * padding_block
 
 
 def ring_token_blocks_in_effect(

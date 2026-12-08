@@ -24,7 +24,7 @@ documented in the parent backend `README.md`.
 - **Raw exported source files**: 71 (plus 22 generated package markers).
 - **Expected vendored Python files**: 93 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `f5de8cc1bb0be68e9c3f72c4b2eb7e0bfa0e48b347096ac987ec999e78fb84d6`.
+  `b20973bb47cfcfccf302f6cd61edf862e628f69a5764641ba4201e4389f07f27`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -94,6 +94,8 @@ Blackwell backward retains the waits already present in its upstream caller.
   column-requantization overlays are carried in the Rubin and Blackwell
   kernel copies. Remove the corresponding overlays and this exception once
   upstream provides equivalent options.
+- The three PR #3277 correctness fixes below are carried locally until
+  equivalent upstream fixes are synchronized.
 
 The synchronized Python sources use BSD-3-Clause SPDX identifiers.
 `LICENSE.Apache-2.0` is retained as historical snapshot metadata.
@@ -132,6 +134,24 @@ The synchronized Python sources use BSD-3-Clause SPDX identifiers.
   changing the logical route limit. Removal: the upstream
   physical-capacity mode, once it is synchronized and MoeEP passes only the
   physical row count.
+- `communication/nvlink_domain/combine_push/` and
+  `kernel_src/rubin/training/mega/combine_wgrad/kernel.py` validate the shared
+  packed `src_pool` contract before either launch. The byte copies require
+  rank-2 byte tensors (Uint8 or Int8) with row width `row_bytes` and strides
+  `(row_bytes, 1)`.
+  Remove the overlay when both upstream launchers enforce the same layout
+  or account for the source strides.
+  [PR #3277 review](https://github.com/NVIDIA/cudnn-frontend/pull/3277#discussion_r4833904973)
+- `communication/nvlink_domain/token_comm.py` rejects ring configurations
+  that hold FC2 output and gate all combine warps on a positive dispatch
+  completion count. Dispatch can need a token-back retirement before any
+  dispatch warp finishes. Remove the overlay when upstream rejects this
+  configuration or can retire ring slots before the gate opens.
+  [PR #3277 review](https://github.com/NVIDIA/cudnn-frontend/pull/3277#discussion_r4833905051)
+- `helpers/utils.py` sizes block-padded receive pools for all top-k route
+  entries, including repeated expert IDs. Remove the overlay when upstream
+  sizing covers repeated IDs or its callers enforce unique IDs per token.
+  [PR #3277 review](https://github.com/NVIDIA/cudnn-frontend/pull/3277#discussion_r4833905081)
 - Repository-required copyright and BSD-3-Clause SPDX headers are added to
   generated empty package markers, `communication/nvlink_domain/cta_split.py`
   and the Blackwell `kernel_src/blackwell/training/mega/bwd_dglu/dgrad_config.py`.
@@ -150,16 +170,19 @@ Blackwell training MegaMoE closure.
 
 1. Export the six kernels listed above at the target upstream commit into an
    empty directory.
-2. Reapply every local difference listed above to the Rubin and the Blackwell
-   copies, and carry over the wording-only changes to comments, docstrings
-   and error messages from the previously vendored tree.
-3. Diff each Rubin and Blackwell MegaMoE kernel against the export. Verify
+2. Reapply the local differences that still meet the criteria above to the
+   affected files, and carry over the wording-only changes to comments,
+   docstrings and error messages from the previously vendored tree.
+3. Diff the vendored tree against the export. Verify
    both architectures' physical token capacity and row-major forward
    outputs, including the Blackwell clearing behavior documented above.
    Verify that training token-back write completion comes from the current
    upstream communication component.
 4. Run `test_vendored_mega_kernels_keep_data_token_capacity_overlay` in
-   `test/python/moe_ep/test_moe_ep_forward.py`.
+   `test/python/moe_ep/test_moe_ep_forward.py` and the layout, ring progress
+   and pool capacity checks in
+   `test/python/moe_ep/test_megamoe_vendor_contracts.py`. Update those checks
+   if an upstream fix changes the supported contract.
 5. Update the upstream commit, file counts and tree SHA256 in this file.
 
 Public `nvidia-cutlass-dsl` 4.8.0 and 4.8.1 do not provide

@@ -38,7 +38,7 @@ from .wgrad_role import DualWgradRole, DualWgradScheduler, WgradOperands, gemm_v
 class CombineBuffers(NamedTuple):
     """Buffers of the push and the reduce. ``counter`` / ``aux`` are zeroed once, before the first launch."""
 
-    src_pool: cute.Tensor   # (pool rows, row_bytes) uint8: the rows to push, CombinePush's row format
+    src_pool: cute.Tensor   # (pool rows, row_bytes) byte tensor with strides (row_bytes, 1)
     metadata: cute.Tensor   # the pool rows' token source metadata
     counts: cute.Tensor     # Int32[experts]: the producer's per-expert row counts (device)
     landing: cute.Tensor    # (T, topk, row_bytes) uint8, symmetric
@@ -123,6 +123,7 @@ class CombineWgradKernel:
     @cute.jit
     def __call__(self, dw1: WgradOperands, dw2: WgradOperands, combine: CombineBuffers, workspace: cute.Pointer,
                  stream: cuda.CUstream) -> None:
+        self.push.validate_src_pool(combine.src_pool)
         v1 = gemm_views(self.wgrad.dw1, dw1.a, dw1.b, dw1.sfa, dw1.sfb, dw1.out)
         v2 = gemm_views(self.wgrad.dw2, dw2.a, dw2.b, dw2.sfa, dw2.sfb, dw2.out)
         v1f = gemm_views(self.wgrad.dw1f, dw1.a, dw1.b, dw1.sfa, dw1.sfb, dw1.out)   # 2x1-cluster TMA atoms

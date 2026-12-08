@@ -55,6 +55,19 @@ class CombinePushRole:
                 f"{self.row_bytes} B rows, {p.total} / {self.span_bytes} B SMEM, landing free "
                 f"{self.sync.free_release}")
 
+    def validate_src_pool(self, src_pool: cute.Tensor) -> None:
+        """Check the byte layout at trace time before the linear bulk copies are launched."""
+        shape = src_pool.shape
+        # CuTe can expose signless byte storage as Int8.
+        if src_pool.element_type not in (cutlass.Uint8, cutlass.Int8) or cute.rank(shape) != 2:
+            raise ValueError("src_pool must be a rank-2 byte tensor (uint8 or int8)")
+        width = shape[1]
+        if not isinstance(width, int) or width != self.row_bytes:
+            raise ValueError(f"src_pool must have a static row width of {self.row_bytes} bytes")
+        stride = src_pool.stride
+        if not all(isinstance(step, int) for step in stride) or stride != (self.row_bytes, 1):
+            raise ValueError(f"src_pool must have packed byte strides ({self.row_bytes}, 1)")
+
     # ------------------------------------------------------------------ route table
     @cute.jit
     def _warp_inclusive_sum(self, value, lane) -> Int32:
