@@ -138,11 +138,15 @@ windowed included); one sequence behind eng11 runs 0.91-1.16 and trails, as does
 measured 0.898 / 0.919 of the backend's time on the 150 cells (worst 1.007 / 1.000).
 Heads past D128 (D192, D192xV128, D256xV128 on the general tile, D256 on the D256 tile) follow ``_sm120_paged_thd_wide_lead``
 (study sm120_paged_thd_wide_20261208, same GPU and backends, 409 / 369 cells: s_q 16-32768, b 1-16, KV 512-131k, windows 128 /
-512 / 1024, sinks). They lead from 64 query rows once the units fill half the SMs; 250 / 218 cells led at 0.30-1.05 of the
+512 / 1024, sinks). They lead from 64 query rows once the units fill half the SMs; 246 / 214 cells led at 0.30-1.05 of the
 backend's time (geomean 0.62 / 0.61). They trail 16 query rows (the backend at 0.45-1.14 of FROST's time), fewer units
 (0.64-1.14), and D_v < D_qk under a band shorter than 512 (0.74-0.94; a 512 band led at 0.87, a sink alone does not matter).
-The placed default measured 0.746 / 0.746 of the backend's time over all cells (worst 1.05). Dense queries over paged K/V at
-these widths were not measured and trail with the rule above. Paged
+Up to 256 query rows they also trail a band, a sink and caches under 512 keys. Two seeded holdouts set that clause: the
+first (64 cells) led four such cells at 1.08-1.23 of the backend's time (96-key caches, bands 512-2048), the second (48)
+led banded short cells at 0.43-0.89 and a sink at 1.18, so the region is mixed and only plain short cells lead (0.45-0.83
+over 27 fit cells). The placed default measured 0.748 / 0.749 of the backend's time over the fit cells (worst 1.05); under
+the final rule the holdouts lead 36 / 16 cells at 0.66, worst 1.02 / 1.00. Dense queries over paged K/V at these widths
+were not measured and trail with the rule above. Paged
 decode-shaped graphs that fit the decode tile keep the rules below and study sm120_decode_20261112's entries. The rule covers
 head dims the decode tile can take (d <= 256): wide paged MLA (d512 / D576xV512) runs a different body and leads its MTP rows,
 0.04-0.40 of the backend over 108 nightly cells (deepseek_v4, kimi_k3, s_q 2-4, groups 8-128, run 534 and run 540).
@@ -795,12 +799,16 @@ SM120_PAGED_THD_FAST_BACKEND_ENGINES = frozenset({11})
 SM120_PAGED_THD_WIDE_HEAD = 128  # wider heads (D192 / D256 tiles) follow _sm120_paged_thd_wide_lead
 SM120_PAGED_THD_WIDE_MIN_SQ = 64  # wide heads: 16 query rows lost at every size
 SM120_PAGED_THD_WIDE_MIN_WINDOW = 512  # wide heads with d_v < d_qk: a shorter band (cuDNN length) trails
+SM120_PAGED_THD_WIDE_SHORT_MIN_KV = 512  # wide heads, s_q <= SM120_PAGED_THD_SHORT_Q: fewer keys trail, as do a band and a sink
 
 
 def _sm120_paged_thd_wide_lead(facts) -> bool:
     """Whether FROST leads a THD-query, paged-KV half graph with max(D) > 128 on SM120 (module docstring)."""
     units = facts.b * facts.h_q * -(-facts.s_q // SM120_PAGED_THD_Q_TILE)
     if not facts.device_sm_count or facts.s_q < SM120_PAGED_THD_WIDE_MIN_SQ or units < facts.device_sm_count // 2:
+        return False
+    short_plain = facts.window_left is None and not facts.has_sink and facts.s_kv >= SM120_PAGED_THD_WIDE_SHORT_MIN_KV
+    if facts.s_q <= SM120_PAGED_THD_SHORT_Q and not short_plain:
         return False
     narrow_band = facts.window_left is not None and facts.window_left + 1 < SM120_PAGED_THD_WIDE_MIN_WINDOW
     return not (facts.d_v < facts.d_qk and narrow_band)
