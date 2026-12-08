@@ -390,6 +390,9 @@ def _kernel(
     first_token_arr = cutlass.make_array_view(first_token_offset)
 
     if warp_idx == scheduler_warp_id:
+        if cutlass.const_expr(USE_PDL):
+            # Before the ticket claim and the offset reads: the counter's zero and the offsets are earlier launches' writes.
+            nvvm.griddepcontrol("wait")
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
         full_warp_mask = 0xFFFFFFFF
         shfl_idx_clamp = 0x1F
