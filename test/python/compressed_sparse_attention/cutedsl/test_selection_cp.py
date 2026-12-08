@@ -273,6 +273,49 @@ def test_selection_cp_reference(cp_group, tiny, policy, weight_dtype, determinis
         )
 
 
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
+def test_selection_cp_deterministic_pairs(cp_group, weight_dtype):
+    from determinism_utils import assert_bitwise, assert_replays
+
+    group, device = cp_group
+    world, rank = dist.get_world_size(group), dist.get_rank(group)
+    rng = torch.Generator().manual_seed(20261208)
+
+    def document(rows):
+        def values(shape, dtype):
+            return torch.randn(shape, generator=rng).to(device=device, dtype=dtype)
+
+        return values((rows, 64, 128), torch.bfloat16), values((rows // 4, 1, 128), torch.bfloat16), values((rows, 64), weight_dtype)
+
+    subject, neighbor, changed = (document(rows * world) for rows in (132, 28, 28))
+
+    def select(documents):
+        lengths = [len(q) for q, _, _ in documents]
+        plan = dsa.prepare_selection_cp(tuple(accumulate(lengths, initial=0)), group=group, policy="zigzag", top_k_blocks=8, weight_dtype=weight_dtype)
+        lo, hi = plan.source_offsets[rank : rank + 2]
+        q, k, weights = (torch.cat(parts) for parts in zip(*documents))
+        ws = torch.empty(plan.workspace_bytes, device=device, dtype=torch.uint8)
+        ids, scores = dsa.selection_cp_forward(q[lo:hi], k, weights[lo:hi], plan=plan, workspace=ws, deterministic=True)
+        # Slot order is unspecified. Keep each raw logit paired with its document-local ID.
+        order = ids.argsort(dim=1)
+        result = {}
+        for name, local in (("ids", ids), ("scores", scores)):
+            full = local.new_empty((sum(lengths), local.size(1)))
+            dist.all_gather_into_tensor(full, local.gather(1, order), group=group)
+            result[name] = full
+        return result
+
+    expected = assert_replays(lambda: select([subject]), allowed_inf={"scores": -torch.inf})
+    for pack in ([neighbor, subject], [subject, neighbor], [changed, subject, subject]):
+        actual = select(pack)
+        start = 0
+        for doc in pack:
+            end = start + len(doc[0])
+            if doc is subject:
+                assert_bitwise({name: t[start:end] for name, t in actual.items()}, expected, "repacked document")
+            start = end
+
+
 def test_prepare_rejections(cp_group):
     group, device = cp_group
     cu = (0, 4 * dist.get_world_size(group) + 16)

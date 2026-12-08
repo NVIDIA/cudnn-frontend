@@ -4907,6 +4907,22 @@ empty-row locations. Snapshots own their storage. Helper controls reject
 changed signed zeros, NaN payloads, missing gradients, wrong infinity signs,
 and golden mutations.
 
+## Packed CSA context-parallel selection
+
+The L0 [selection suite](../compressed_sparse_attention/cutedsl/test_selection_cp.py) checks the deterministic
+forward at Top-K 8, ratio 4 and H64/D128. Each row's document-local int32 IDs and paired FP32 logits are
+sorted by ID before raw-byte comparison because the API leaves slot order unspecified. The suite also checks
+causal visibility, raw scores and exact ties against a separate reference. The selector has no backward API.
+
+| GPU and runtime | Tested paths | Result |
+| --- | --- | --- |
+| B300, CUDA 13.0, PyTorch 2.12.1+cu130, CuTe DSL 4.8.1 | CP1 and two disjoint CP4 groups, zigzag, BF16 Q/K and BF16 or FP32 weights | Eight replays under side-stream work and document insertion, replacement, duplication and reordering matched bytewise. |
+
+From `test/python`, run `python -m pytest -q compressed_sparse_attention/cutedsl/test_selection_cp.py`
+(26 passed at CP1), or `python -m torch.distributed.run --standalone --nproc-per-node=8 -m pytest -q compressed_sparse_attention/cutedsl/test_selection_cp.py -k 'reference or rejections or deterministic_pairs'`
+(8 passed per rank). The test uses fresh plans, activation buffers and outputs on each replay.
+Strict goldens, other layouts and hardware runs on SM90 and SM100 remain unverified.
+
 ## Block-sparse attention blk64 — SM90 and SM103 validation, 2026-11-10 (UTC)
 
 Change under test: the SM90 blk64 forward and backward kernels of the

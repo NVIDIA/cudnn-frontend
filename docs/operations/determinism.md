@@ -1660,5 +1660,7 @@ This does not establish determinism for frontend kernel plans.
 
 Packed CSA context-parallel selection returns document-local IDs and paired raw logits.
 Its deterministic boundary tie rule selects the lowest IDs. Output slot ordering is
-unspecified. Bitwise replay and batch invariance for the complete distributed operation
-are unverified on SM90 and SM100/SM103.
+unspecified. On B300 (SM103), the deterministic forward returned byte-identical pairs after sorting by ID
+for the tested zigzag layouts at CP1 and CP4, with BF16 Q/K and BF16 or FP32 weights. The checks covered
+fresh allocations and repacking the same document with different neighbors. SM90 and SM100 hardware and
+other configurations remain unverified. The discrete selector has no backward entry point.
