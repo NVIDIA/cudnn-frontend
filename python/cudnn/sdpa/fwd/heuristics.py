@@ -1403,7 +1403,9 @@ def _sm120_tiles(caps: Capabilities, facts) -> Tuple[int, int]:
         grid //= 2
     kv_tiles = -(-facts.s_kv // 128)
     fine = sm_count > 0 and (grid * 2 <= sm_count or (grid * 2 <= 3 * sm_count and kv_tiles >= 12))
-    preferred_tile_m = 64 if fine else 128
+    # THD over paged KV runs a persistent machine-sized grid that claims units, so a
+    # smaller Q tile adds no occupancy and only doubles the K/V page gathers.
+    preferred_tile_m = 64 if fine and not (facts.thd and facts.has_paged_kv) else 128
     kv_order = kv_tile_preference(facts.d_qk, mxfp8=facts.is_mxfp8)
     # Prefer the selected query tile, then larger query tiles and faster KV tiles.
     candidate_tiles = sorted(
@@ -4711,12 +4713,18 @@ def _recommend_batch_invariant(kind, facts, offered):
     # placement, which exponentiates and merges only the live rows, leads when a KV head's packed rows fit one unit and
     # either the grid is small (its split leads), or the head dim is 128 or 256 (the single-Q body and the lookahead pair
     # leave most of their 128-row tiles empty on a decode step). An unsplit D128 grid of fewer units than SMs over a long
-    # cache is the exception: each unit streams its whole cache alone, and the single-Q body streams it faster.
+    # cache is the exception: each unit streams its whole cache alone, and the single-Q body streams it faster -- by TMA;
+    # over pages its warps gather one at a time it streams slower than the swap-AB placement, which keeps the lead.
     swap_id = offered.get(_sm100_bi_swap.NAME)
     quad_id = offered.get(_sm100_bi_quad.NAME)
     lead = next((plan for plan in out if plan.engine_id == swap_id), None)
     swap_units = facts.b * (facts.h_kv if lead is not None and lead.knobs.pack_gqa else facts.h_q)
-    d128_long_partial_wave = facts.d_qk == 128 and swap_units < (facts.device_sm_count or 132) and facts.s_kv > BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
+    d128_long_partial_wave = (
+        facts.d_qk == 128
+        and swap_units < (facts.device_sm_count or 132)
+        and facts.s_kv > BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
+        and not _sm100_bi.warp_gathered(facts)
+    )
 
     # Only a quadrant plan that keeps the GQA group leads: unpacked, it streams each KV head once per query head, which
     # loses to the packed single-Q plan once the group's rows pass the quadrant's 32.
@@ -4727,7 +4735,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     swap_leads = (
         not quad_leads
         and lead is not None
-        and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS
+        and facts.s_q * (facts.h_q // facts.h_kv) <= 8
         and (bool(lead.knobs.kv_chunk_split) or (facts.d_qk == 128 and not d128_long_partial_wave) or facts.d_qk == 256)
     )
 
