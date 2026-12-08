@@ -547,7 +547,7 @@ of key ranges. A query with no visible key follows the empty-row convention (`O 
 
 The mask never narrows the KV walk: a row walks the tiles its causal and padding bounds give it, so a mask equal to the
 causal pattern stores the causal graph's bits. The cuDNN backend has no field for `key_mask`; the SM100 / SM103
-batch-invariant class (numerical note `BATCH_INVARIANT`, engines 20572 and 20573) serves it over dense or padded queries, and
+batch-invariant class (numerical note `BATCH_INVARIANT`, engines 20572, 20573 and 20578) serves it over dense or padded queries, and
 any other graph that binds it is unsupported rather than silently unmasked.
 
 #### Score side outputs (`score_max`, `score_sum_exp`)
