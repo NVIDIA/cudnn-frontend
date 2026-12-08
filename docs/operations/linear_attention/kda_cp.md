@@ -38,7 +38,7 @@ The plan owns the NCCL group reference, peer/stream information for neighbor exc
 
 ### Automatic scheduling
 
-Preparation chooses a default route on all ranks from the global document offsets. An isolated crossing document no longer than one rank's slab uses neighbor exchange. For other layouts, an end fragment longer than half a slab selects an AllGather route. If the real fragments alone exceed the padded state budget and multiple distinct documents cross rank boundaries, the planner uses rank summaries to avoid a separate collective round for each crossing document. Otherwise it uses two-piece AllGather. The remaining layouts use neighbor exchange. The selector uses layout geometry without timing the training step. Inspect `plan.strategy_for_heads(Hout)` for the route used by a forward. `plan.strategy` reports the layout-only selection.
+Preparation chooses a default route on all ranks from the global document offsets. An isolated crossing document no longer than one rank's slab uses neighbor exchange. For other layouts, an end fragment longer than half a slab selects an AllGather route. If the padded summary rows for the actual chunk-aligned cuts exceed the state budget and multiple distinct documents cross rank boundaries, the planner uses rank summaries to avoid a separate collective round for each crossing document. Otherwise it uses two-piece AllGather. The remaining layouts use neighbor exchange. The selector uses layout geometry without timing the training step. Inspect `plan.strategy_for_heads(Hout)` for the route used by a forward. `plan.strategy` reports the layout-only selection.
 
 | Internal route | Work and communication |
 | --- | --- |

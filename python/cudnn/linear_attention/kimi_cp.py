@@ -59,23 +59,6 @@ def _select_strategy(bounds, size):
     return "doc_boundary"
 
 
-def _padded_gather_exceeds_slab(rows, size, slab):
-    # One FP32 128 x 128 state row per head costs as much as 256 BF16 token rows.
-    return size * rows * 256 > slab
-
-
-def _prefer_rank_summary(bounds, size):
-    slab = bounds[-1] // size
-    # Real document fragments give a lower bound on padded piece rows before
-    # artificial cuts. Above this budget, pieces gather each crossing document
-    # separately; every rank participates even when it owns no fragment.
-    max_rows = max(1 + bisect_left(bounds, end) - bisect_right(bounds, end - slab) for end in range(slab, bounds[-1] + 1, slab))
-    if not _padded_gather_exceeds_slab(max_rows, size, slab):
-        return False
-    # Several boundaries inside one document still share one collective round.
-    return sum(start // slab != (stop - 1) // slab for start, stop in zip(bounds, bounds[1:])) > 1
-
-
 def _auto_boundary_split(bounds, size):
     """Choose a document grouping for adjacent-rank exchange from the packed offsets."""
     slab = bounds[-1] // size
@@ -239,7 +222,7 @@ def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
     automatic = strategy == "auto"
     if automatic:
         strategy = _select_strategy(bounds, size)
-        if strategy == "pieces" and (pieces_per_rank == 1 or (pieces_per_rank is None and _prefer_rank_summary(bounds, size))):
+        if strategy == "pieces" and pieces_per_rank == 1:
             strategy = "baseline"
     cu = torch.tensor(layout.offsets, device="cuda", dtype=torch.int32)
     ranks = tuple(dist.get_global_rank(cp_group, i) for i in range(size))
@@ -269,9 +252,14 @@ def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
                 plan.piece_exchange = PieceExchange(bounds, size, rank, 1, cu.device, extra_cuts=cuts)
                 plan.boundaries_by_heads[64] = None
     if strategy == "pieces":
-        from ._kimi_cp_pieces import PieceExchange
+        from ._kimi_cp_pieces import PieceExchange, PiecePartition
 
-        plan.piece_exchange = PieceExchange(bounds, size, rank, pieces_per_rank or 2, cu.device)
+        count = pieces_per_rank or 2
+        partition = PiecePartition(bounds, size, count)
+        if automatic and pieces_per_rank is None and partition.prefer_rank_summary(bounds):
+            plan.strategy = strategy = "baseline"
+        else:
+            plan.piece_exchange = PieceExchange(bounds, size, rank, count, cu.device, partition=partition)
     if strategy == "baseline" and _fragmented(layout.offsets):
         from ._kimi_cp_pieces import RankSummaryBlocks
 

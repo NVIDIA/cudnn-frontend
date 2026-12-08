@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
-from .kimi_cp import _accumulate_gate_grads, _local_batches, _padded_gather_exceeds_slab
+from .kimi_cp import _accumulate_gate_grads, _local_batches
 
 
 class PieceScan:
@@ -64,8 +64,10 @@ class PieceScan:
         return local[0] if len(local) == 1 else torch.cat(local)
 
 
-class PieceExchange(PieceScan):
-    def __init__(self, bounds, size, rank, pieces_per_rank, device, *, extra_cuts=()):
+class PiecePartition:
+    """Global CPU cuts and padded gather geometry, shared by route selection and execution."""
+
+    def __init__(self, bounds, size, pieces_per_rank, extra_cuts=()):
         slab = bounds[-1] // size
         # Keep the original document boundaries and add cuts on KDA chunk boundaries.
         pieces_per_rank = min(pieces_per_rank, slab)
@@ -91,6 +93,23 @@ class PieceExchange(PieceScan):
         cuts = sorted(cuts)
         rank_bases = [bisect_left(cuts, r * slab) for r in range(size + 1)]
         self.counts = [hi - lo for lo, hi in zip(rank_bases, rank_bases[1:])]
+        self.cuts = cuts
+        self.rank_bases = rank_bases
+        self.slab = slab
+        # One FP32 128 x 128 state row per head occupies 256 BF16 token rows.
+        self.compact = len(bounds) > 2 and size * max(self.counts) * 256 > slab
+
+    def prefer_rank_summary(self, bounds):
+        # Compact exchange gathers each distinct crossing document in order,
+        # including on ranks with no fragment. One rank summary covers them all.
+        return self.compact and sum(a // self.slab != (b - 1) // self.slab for a, b in zip(bounds, bounds[1:])) > 1
+
+
+class PieceExchange(PieceScan):
+    def __init__(self, bounds, size, rank, pieces_per_rank, device, *, extra_cuts=(), partition=None):
+        part = partition if partition is not None else PiecePartition(bounds, size, pieces_per_rank, extra_cuts)
+        cuts, rank_bases, slab = part.cuts, part.rank_bases, part.slab
+        self.counts = part.counts
         self.capacity = max(self.counts)
         self.device = device
         first, stop = rank_bases[rank : rank + 2]
@@ -105,7 +124,7 @@ class PieceExchange(PieceScan):
         # A padded FP32 matrix collective would be larger than a local BF16 THD
         # slab per head. Isolate split documents before allocating any state rows.
         self.compact = None
-        if len(bounds) > 2 and _padded_gather_exceeds_slab(self.capacity, size, slab):
+        if part.compact:
             self.compact = CompactPieces(bounds, cuts, rank_bases, rank, device)
 
     def forward(self, inputs, plan, scale, cadence, gate):

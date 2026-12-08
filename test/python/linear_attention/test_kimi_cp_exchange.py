@@ -84,15 +84,20 @@ def test_packed_boundary_runs():
 
 @pytest.mark.L0
 def test_rank_summary_accounts_for_distinct_crossing_documents_and_padded_rows():
-    from cudnn.linear_attention.kimi_cp import _prefer_rank_summary
+    from cudnn.linear_attention._kimi_cp_pieces import PiecePartition
 
-    # With four 4K slabs, four padded rows exactly fit the BF16 slab budget.
+    # Four 4K slabs allow four padded rows per rank. Placing the third cut
+    # on the midpoint fits exactly. Moving it off that cut adds a fifth row.
     size, slab = 4, 4096
-    for cuts, expected in (([16, 32, 48], False), ([16, 32, 48, 64], True)):
-        bounds = [0, *cuts, slab + 32, 2 * slab + 64, 3 * slab, 4 * slab]
-        assert _prefer_rank_summary(bounds, size) == expected
-    # The same fragmented rank and three crossed edges, all in one document.
-    assert not _prefer_rank_summary([0, 16, 32, 48, 64, 4 * slab], size)
+    for third, expected in ((slab // 2, False), (48, True)):
+        bounds = [0, 16, 32, third, slab + 32, 2 * slab + 64, 3 * slab, 4 * slab]
+        partition = PiecePartition(bounds, size, 2)
+        assert partition.counts[0] == (5 if expected else 4)
+        assert partition.prefer_rank_summary(bounds) == expected
+    # Three crossed edges in one document still share a single set of gathers.
+    bounds = [0, 16, 32, 48, 4 * slab]
+    partition = PiecePartition(bounds, size, 2)
+    assert partition.compact and not partition.prefer_rank_summary(bounds)
 
 
 @pytest.mark.L0
