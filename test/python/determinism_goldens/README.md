@@ -16,23 +16,21 @@ This report holds test coverage, measured results, and failure diagnostics.
 | Internal amax canonical NaN replay (`0x7FC1`/`0x7E01`/`0xFFFF` payloads, 8 replays) | `0x7FC00000` bytewise on every replay |
 | CUDA Graph capture and mutated-input replay (single auto-amax, inline `E=4`, chunked `E=10`, `ptr_table` `E=10`) | Matched eager execution bytewise |
 | Independent references (standalone PyTorch reference + live Transformer Engine `NVFP4Quantizer`) | Zero-tolerance `uint16`/`int32` bit-exact across standard NVFP4 and full Four Over Six matrix (`e4m3_max in {256, 448}`, `MAE`/`MSE`, exact and FP16 error) |
-| Strict goldens (`test/python/quantize/cutedsl/goldens/f73c6cc82f26210a/`, 12 JSON files: 10 single across `CORE_QDQ_CONFIGS` x `{bf16, fp16}` + 2 grouped) | Recorded and strictly re-checked with `CUDNN_DETERMINISM_GOLDENS` |
+| Hardware golden JSONs | None committed — every distinct numerical path is pinned bit-for-bit (`uint16`, zero tolerance) against both the independent pure-PyTorch reference and live Transformer Engine across all runtimes |
 
 Configurations tested: BF16 and FP16; standard NVFP4 (`std_e448`) and all 8 Four Over Six combinations (`e4m3_max in {256, 448}`, `MAE`/`MSE`, `error_use_fast_math in {False, True}`); 16-byte and 32-byte pointer alignment.
 
 | GPU | Runtime | Result |
 | --- | --- | --- |
-| NVIDIA B300 SXM6 AC (SM103, 148 SMs, driver `595.91.07`) | `f73c6cc82f26210a` (PyTorch `2.14.1+cu130`, CUDA `13.0`, cuDNN `92400`, CuTe DSL `4.8.0` / CUDA `13.4`, `tvm-ffi 0.1.11`, image `radixark/miles:dev-202612071938`) | L0: `368 passed, 450 deselected`; L0+L1: `818 passed, 0 failed, 0 skipped` (12 strict goldens) |
+| NVIDIA B300 SXM6 AC (SM103, 148 SMs, driver `595.91.07`) | PyTorch `2.14.1+cu130`, CUDA `13.0`, cuDNN `92400`, CuTe DSL `4.8.0` / CUDA `13.4`, `tvm-ffi 0.1.11`, image `radixark/miles:dev-202612071938` | L0: `356 passed` (`368` incl. 12 golden checks before golden cleanup); L0+L1: `806 passed` (`818` incl. 12 golden checks) |
 | SM100 (B200) | Unverified at runtime | Compile-only verified (`sm_100a`: 40/40 specializations) |
 | SM107 (Rubin) | Unverified at runtime | Compile-only verified (`sm_107a`: 40/40 specializations) |
 
 From `test/python`:
 
 ```bash
-CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
-  python3 -m pytest -q -rs -m L0 quantize/cutedsl/test_nvfp4_qdq.py
-CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" \
-  python3 -m pytest -q -rs -m "L0 or L1" quantize/cutedsl/test_nvfp4_qdq.py
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python3 -m pytest -q -rs -m L0 quantize/cutedsl/test_nvfp4_qdq.py
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python3 -m pytest -q -rs -m "L0 or L1" quantize/cutedsl/test_nvfp4_qdq.py
 ```
 
 Not covered here: SM100 and SM107 runtime execution (unavailable on this host; marked unverified in [docs/operations/determinism.md](../../../docs/operations/determinism.md)) and backward (NVFP4 QDQ is a forward-only op; QAT callers supply an identity straight-through estimator).

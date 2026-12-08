@@ -21,7 +21,7 @@ from cudnn.quantize.nvfp4_qdq.api import (
     _compute_nvfp4_amaxes_homogeneous,
     _cutedsl_support_error,
 )
-from determinism_utils import assert_bitwise, assert_golden, assert_replays
+from determinism_utils import assert_bitwise, assert_replays
 
 from nvfp4_qdq_reference import (
     ALL_QDQ_CONFIGS,
@@ -58,7 +58,6 @@ requires_sm10x = pytest.mark.skipif(
     _RUNTIME_SUPPORT_ERROR is not None,
     reason=_RUNTIME_SUPPORT_ERROR or "",
 )
-_GOLDENS_DIR = Path(__file__).with_name("goldens")
 
 
 def _ref_amax(x: torch.Tensor) -> torch.Tensor:
@@ -778,55 +777,3 @@ def test_internal_amax_canonical_nan_replay(dtype):
     for _ in range(8):
         cur_bits = _compute_nvfp4_amax(nan_x).view(torch.int32)
         assert torch.equal(cur_bits, first_bits)
-
-
-@requires_sm10x
-@pytest.mark.L0
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-@pytest.mark.parametrize("cfg", CORE_QDQ_CONFIGS, ids=config_id)
-@torch.inference_mode()
-def test_nvfp4_qdq_single_golden(dtype, cfg):
-    """Small golden check per distinct numerical path (dyadic inputs, reference + replay verified first)."""
-    device = torch.device("cuda", torch.cuda.current_device())
-    g = torch.Generator(device="cpu").manual_seed(1501)
-    # Dyadic rationals held exactly in BF16 and FP16 so hashes are independent of float RNG streams.
-    x = (torch.randint(-64, 65, (16, 128), generator=g).float() / 8.0).to(device=device, dtype=dtype).contiguous()
-    expected = nvfp4_qdq_reference(x, _ref_amax(x), **cfg)
-    replayed = assert_replays(lambda: {"y": cudnn.ops.nvfp4_qdq_forward(x, **cfg)})
-    assert_bitwise(replayed, {"y": expected}, f"golden ref {dtype} {config_id(cfg)}")
-    dtype_tag = "bf16" if dtype == torch.bfloat16 else "fp16"
-    assert_golden(
-        f"nvfp4_qdq_single_{dtype_tag}_{config_id(cfg)}",
-        {"x": x},
-        replayed,
-        baseline_dir=_GOLDENS_DIR,
-    )
-
-
-@requires_sm10x
-@pytest.mark.L0
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-@torch.inference_mode()
-def test_nvfp4_qdq_grouped_golden(dtype):
-    """Small golden check for grouped QDQ (inline auto-amax and pointer-table paths)."""
-    device = torch.device("cuda", torch.cuda.current_device())
-    cfg = {"use_4over6": True, "e4m3_max": 256, "error_mode": "MSE", "error_use_fast_math": True}
-    g = torch.Generator(device="cpu").manual_seed(1502)
-    xs = [(torch.randint(-64, 65, (8, 128), generator=g).float() / 8.0).to(device=device, dtype=dtype).contiguous() for _ in range(4)]
-    amaxes = [_ref_amax(w) for w in xs]
-    expected = {f"e{i}": nvfp4_qdq_reference(w, a, **cfg) for i, (w, a) in enumerate(zip(xs, amaxes, strict=True))}
-
-    replayed_inline = assert_replays(lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg))})
-    assert_bitwise(replayed_inline, expected, f"grouped inline golden ref {dtype}")
-
-    ptr_table = torch.tensor([w.data_ptr() for w in xs] + [a.data_ptr() for a in amaxes], dtype=torch.int64, device=device)
-    replayed_meta = assert_replays(lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, ptr_table=ptr_table, **cfg))})
-    assert_bitwise(replayed_meta, expected, f"grouped ptr_table golden ref {dtype}")
-
-    dtype_tag = "bf16" if dtype == torch.bfloat16 else "fp16"
-    assert_golden(
-        f"nvfp4_qdq_grouped_{dtype_tag}_{config_id(cfg)}",
-        {f"x{i}": w for i, w in enumerate(xs)},
-        replayed_meta,
-        baseline_dir=_GOLDENS_DIR,
-    )
