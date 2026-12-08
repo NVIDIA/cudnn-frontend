@@ -155,7 +155,7 @@ def _build_and_run(b, h_q, h_k, s_q, s_kv, d, freqs, output_scale, attn_scale, d
     Kr = g.rope(input=K, freqs=F, output_scale=output_scale, name="RoPE_K")
     Kr.set_data_type(cdt).set_dim(list(k.shape)).set_stride(list(k.stride()))
 
-    O, _ = g.sdpa(q=Qr, k=Kr, v=V, is_inference=True, attn_scale=attn_scale, name="SDPA")
+    O, _ = g.sdpa(q=Qr, k=Kr, v=V, generate_stats=False, attn_scale=attn_scale, name="SDPA")
     O.set_output(True).set_data_type(cdt).set_dim([b, h_q, s_q, d]).set_stride(list(q.stride()))
     g.build([cudnn.heur_mode.A])
 
@@ -276,7 +276,7 @@ def _build_and_run_partial(b, h_q, h_k, s_q, s_kv, head_dim, rope_dim, freqs, ou
     Kr = g.rope(input=K, freqs=F, output_scale=output_scale, rope_dim=rope_dim, name="RoPE_K")
     Kr.set_data_type(cdt).set_dim(list(k.shape)).set_stride(list(k.stride()))
 
-    O, _ = g.sdpa(q=Qr, k=Kr, v=V, is_inference=True, attn_scale=attn_scale, name="SDPA")
+    O, _ = g.sdpa(q=Qr, k=Kr, v=V, generate_stats=False, attn_scale=attn_scale, name="SDPA")
     O.set_output(True).set_data_type(cdt).set_dim([b, h_q, s_q, head_dim]).set_stride(list(q.stride()))
     g.build([cudnn.heur_mode.A])
 

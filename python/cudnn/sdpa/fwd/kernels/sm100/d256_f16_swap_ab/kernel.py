@@ -124,14 +124,13 @@ from cudnn.frost.tile_dsl.mma import mma_ss
 from cudnn.frost.tile_dsl.tma import tma_load_tile
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
-from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_PADDED, MASK_SWA, compute_kv_loop_bounds
+from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_PADDED, MASK_SWA, compute_kv_loop_bounds, swa_first_page
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16
 from cudnn.frost.tile_dsl import fp_rn
 from cudnn.frost.tile_dsl.tma import st_shared_v4
 from cudnn.sdpa.fwd.kernels.sm100 import bi_arith
-from cudnn.sdpa.fwd.kernels._common_blackwell import row_max_for_exp2, sdpa_operand_tensors
+from cudnn.sdpa.fwd.kernels._common_blackwell import row_max_for_exp2, sdpa_key_mask_tensor, sdpa_operand_tensors
 from cudnn.sdpa.fwd.kernels._load_stage import GATHER_CONSUMER_FENCE, PagedSource, Ring, gather_k_ahead_of_v, gather_key_stride
-from cudnn.frost.tile_dsl.mask import swa_first_page
 from cudnn.sdpa.fwd.kernels.sm100.split_combine import G_LEAN_SMALL as _FOLD_MAX_SPLITS, lean_fold_quad, lean_fold_stats
 
 if CFG.DTYPE_QKV == 2:
@@ -266,11 +265,15 @@ LN2 = 0.6931471805599453
 # The SM100 batch-invariant class's decode placement (kernels/sm100/d128_f16_single_q/batch_invariant.py): the same per-row
 # terms as the single-Q body. Raw scores, the lazy max in scaled units (bi_arith.tile_step), p = ex2(fma(s, c, -m_safe)),
 # the row sum as each warp's butterfly over its 32 keys (the sigma block tree) then the group's four blocks pairwise,
-# absolute chunks of BI_CT tiles folded from the init state and merged in order into registers (8 columns per d lane).
+# absolute chunks of BI_CT tiles folded from the init state and merged in order into registers (COLS columns per d lane).
 BI = bool(getattr(CFG, "BI", 0))
 BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))
-if BI and (COLS != 8 or N_Q != 16 or TILE_O not in (128, 256)):
-    raise ValueError("swap-AB batch-invariant: the eight-column, 16-row tile at the D128 envelope or D256")
+if BI and (N_Q != 16 or TILE_O not in (128, 256)):
+    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256")
+# The class's per-row key mask (graph input ``key_mask``): each column's word for the tile's 32-key group, bit = the lane's key.
+KEY_MASK = bool(getattr(CFG, "KEY_MASK", 0))
+if KEY_MASK and not BI:
+    raise ValueError("key_mask is served by the batch-invariant class only")
 
 
 class DecodeBars(NamedTuple):
@@ -383,6 +386,7 @@ def _paged_load_tile(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     mbar,
     box_rows: cutlass.Constexpr[int],
@@ -399,7 +403,7 @@ def _paged_load_tile(
         slot = g // cutlass.Int32(PAGE_SIZE)
         row_in_page = g % cutlass.Int32(PAGE_SIZE)
         page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages_b
+        in_range = (slot >= first_page_b) & (slot < n_pages_b)
         page = _select_i32(in_range, page_live, cutlass.Int32(-1))
         tma_load_tile(
             smem_tile.shifted(j * box_rows * granu_elems),
@@ -410,11 +414,11 @@ def _paged_load_tile(
 
 
 @cute.jit
-def _load_kv(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, kv_tile, mbar):
+def _load_kv(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar):
     """One K or V tile (TILE_N keys x TILE_K) into ``smem_tile``: dense TMA box or
     the paged block-table walk."""
     if cutlass.const_expr(PAGED_KV):
-        _paged_load_tile(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, kv_tile, mbar, KV_BOX_ROWS, KV_BOXES, GRANU_ELEMS)
+        _paged_load_tile(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar, KV_BOX_ROWS, KV_BOXES, GRANU_ELEMS)
     else:
         tma_load_tile(smem_tile, tma(cutlass.Int32(0), kv_head_idx, kv_tile * cutlass.Int32(TILE_N), batch_idx), mbar, cta_group=1)
 
@@ -475,8 +479,10 @@ def _tmaldg_warp_group(
     q_head_base = head_idx * cutlass.Int32(HEADS_PER_TILE)
     kv_head_idx = head_idx if cutlass.const_expr(CFG.PACK_GQA) else head_idx // cutlass.Int32(CFG.QH_PER_KH)
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(_eq, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     if n_tiles > cutlass.Int32(0):
         bars.mb_q_full.arrive(n_bytes=Q_TX_BYTES, pred=nvvm.elect_sync())
@@ -494,7 +500,7 @@ def _tmaldg_warp_group(
             bars.mb_kv_full[kv_state.idx].arrive(n_bytes=0, pred=nvvm.elect_sync())
         else:
             bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
-            _load_kv(sKV[kv_state.idx], tma_k, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, lo, bars.mb_kv_full[kv_state.idx].smem_ptr)
+            _load_kv(sKV[kv_state.idx], tma_k, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, lo, bars.mb_kv_full[kv_state.idx].smem_ptr)
         kv_state = advance(kv_state, STAGES)
         for i in cutlass.range(0, n_tiles, 1, unroll=1):
             kv_tile = lo + i
@@ -511,6 +517,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_tile + cutlass.Int32(1),
                         bars.mb_kv_full[kv_state.idx].smem_ptr,
                     )
@@ -521,7 +528,17 @@ def _tmaldg_warp_group(
                 bars.mb_kv_full[kv_state.idx].arrive(n_bytes=0, pred=nvvm.elect_sync())
             else:
                 bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
-                _load_kv(sKV[kv_state.idx], tma_v, block_table_v_tensor, batch_idx, kv_head_idx, n_pages_b, kv_tile, bars.mb_kv_full[kv_state.idx].smem_ptr)
+                _load_kv(
+                    sKV[kv_state.idx],
+                    tma_v,
+                    block_table_v_tensor,
+                    batch_idx,
+                    kv_head_idx,
+                    n_pages_b,
+                    first_page_b,
+                    kv_tile,
+                    bars.mb_kv_full[kv_state.idx].smem_ptr,
+                )
             kv_state = advance(kv_state, STAGES)
 
 
@@ -836,6 +853,7 @@ def _softmax_warp_group(
     use_pdl: cutlass.Constexpr[bool] = False,
     # In-launch reduction: this role's code is followed by the reduction, behind the tensor-memory release at its end.
     reduce_follows: cutlass.Constexpr[bool] = False,
+    key_mask=None,
 ):
     nvvm.barrier_cta_sync(barrier_id=_BAR_TMEM, thread_count=32 * (SOFTMAX_WARPS + 1))
     tidx = cute.arch.thread_idx()[0]
@@ -904,7 +922,7 @@ def _softmax_warp_group(
         for j in cutlass.range_constexpr(COLS):
             # The class reduces the raw scores (its max is scaled once, per row).
             v = cutlass.Float32(s_raw[j]) if cutlass.const_expr(BI) else cutlass.Float32(s_raw[j]) * scale_log2
-            if cutlass.const_expr(CFG.MASK_FLAGS != 0):
+            if cutlass.const_expr(CFG.MASK_FLAGS != 0 or KEY_MASK):
                 q_abs = tok0 + (col0 + cutlass.Int32(j)) // G
                 masked = None
                 if cutlass.const_expr(CFG.MASK_FLAGS & MASK_PADDED):
@@ -914,6 +932,11 @@ def _softmax_warp_group(
                     masked = term if masked is None else (masked | term)
                 if cutlass.const_expr(CFG.MASK_FLAGS & MASK_SWA):
                     term = key_abs < (q_abs + causal_diag - cutlass.Int32(CFG.WINDOW_LEFT))
+                    masked = term if masked is None else (masked | term)
+                if cutlass.const_expr(KEY_MASK):
+                    # Columns past S_q read the last row's word (never stored).
+                    word = cutlass.Uint32(key_mask[batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)), key_abs // cutlass.Int32(32)])
+                    term = ((word >> cutlass.Uint32(key_abs % cutlass.Int32(32))) & cutlass.Uint32(1)) == cutlass.Uint32(0)
                     masked = term if masked is None else (masked | term)
                 v = _select_f32(masked, NEG_INF, v)
             s_cols.append(v)
@@ -1239,6 +1262,8 @@ def _kernel(
     # lse_tensor are then the split-major partial slabs.  None (None-specialized) is the two-launch form, whose traced code is unchanged.
     final_o_tensor: Optional[cute.Tensor] = None,
     final_lse_tensor: Optional[cute.Tensor] = None,
+    # KEY_MASK only: the (B, S_q, words) keep-bit view of the graph's key_mask.
+    key_mask: Optional[cute.Tensor] = None,
     # Gather body (GATHER): the K / V page pools (n_pages, page_size, H_kv, d) the gather warps copy from; None otherwise.
     k_pool: Optional[cute.Tensor] = None,
     v_pool: Optional[cute.Tensor] = None,
@@ -1377,6 +1402,7 @@ def _kernel(
             scale_log2=scale_softmax_log2,
             use_pdl=use_pdl,
             reduce_follows=final_o_tensor is not None,
+            **({"key_mask": key_mask} if KEY_MASK else {}),
         )
     elif warp_idx == MMA_WARP_ID:
         _mma_warp_group(
@@ -1471,7 +1497,7 @@ _kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit
-def _host(
+def _host_chain(
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
     v_ptr: cute.Pointer,
@@ -1508,6 +1534,8 @@ def _host(
     final_o_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     final_lse_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     stream: _cuda_driver.CUstream = None,
+    key_mask_ptr: Optional[cute.Pointer] = None,
+    key_mask_strides=None,
 ) -> None:
     """Bind the shared explicit SDPA ABI and launch the existing decode kernel.
 
@@ -1625,10 +1653,19 @@ def _host(
     # The gather body's page pools ride as explicit arguments too (a closure inside the staged `if` below is refused).
     pools = (k_tensor, v_tensor) if cutlass.const_expr(GATHER) else ()
 
-    def launch(args, k_table, v_table, hnd, pdl, grid, current_stream, pools):
+    def launch(args, k_table, v_table, hnd, pdl, grid, current_stream, km, pools):
         # pdl: the programmatic-stream-serialization launch attribute, paired with the kernel's griddepcontrol sites.
         # The in-launch reduction launches the split axis (grid z) as one thread-block cluster per unit.
-        _kernel(*args[:-2], k_table, v_table, hnd, pdl, *args[-2:], *pools).launch(
+        _kernel(
+            *args[:-2],
+            k_table,
+            v_table,
+            hnd,
+            pdl,
+            *args[-2:],
+            **({"key_mask": km} if KEY_MASK else {}),
+            **({"k_pool": pools[0], "v_pool": pools[1]} if GATHER else {}),
+        ).launch(
             grid=grid,
             block=[CFG.THREADS_PER_CTA, 1, 1],
             stream=current_stream,
@@ -1636,16 +1673,18 @@ def _host(
             cluster=(1, 1, SPLIT_KV) if args[-2] is not None else None,
         )
 
-    def launch_tables(args, kt, vt, kp, vp, strides, batch, kv_extent, hnd, pdl, grid, current_stream, pools):
+    def launch_tables(args, kt, vt, kp, vp, strides, batch, kv_extent, hnd, pdl, grid, current_stream, km, pools):
         if cutlass.const_expr(PAGED_KV):
             # Keep the common unit page-column stride static in the device code.
             if strides[1] == cutlass.Int64(1):
                 layout = cute.make_layout((batch, kv_extent // cutlass.Int32(PAGE_SIZE)), stride=(strides[0], 1))
-                launch(args, cute.make_tensor(kp, layout), cute.make_tensor(vp, layout), hnd, pdl, grid, current_stream, pools)
+                launch(args, cute.make_tensor(kp, layout), cute.make_tensor(vp, layout), hnd, pdl, grid, current_stream, km, pools)
             else:
-                launch(args, kt, vt, hnd, pdl, grid, current_stream, pools)
+                launch(args, kt, vt, hnd, pdl, grid, current_stream, km, pools)
         else:
-            launch(args, kt, vt, hnd, pdl, grid, current_stream, pools)
+            launch(args, kt, vt, hnd, pdl, grid, current_stream, km, pools)
+
+    key_mask_tensor = sdpa_key_mask_tensor(key_mask_ptr, problem_size, key_mask_strides)
 
     compact_inner = o_strides[2] == cutlass.Int64(d_v)
     if cutlass.const_expr(lse_ptr is not None):
@@ -1669,6 +1708,7 @@ def _host(
             use_pdl,
             grid_shape,
             stream,
+            key_mask_tensor,
             pools,
         )
     else:
@@ -1685,8 +1725,174 @@ def _host(
             use_pdl,
             grid_shape,
             stream,
+            key_mask_tensor,
             pools,
         )
+
+
+@cute.jit
+def _host(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    lse_ptr: Optional[cute.Pointer],
+    sinks_ptr: cute.Pointer,
+    meta_ptr: cute.Pointer,
+    o_desc_ptr: cute.Pointer,
+    problem_size: Tuple[int, int, int, int, int, int],
+    q_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    k_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    v_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_ext: cutlass.Int64,
+    scale_softmax_log2: cutlass.Float32,
+    n_thd_units: cutlass.Int32,
+    seq_q_lens_addr: cutlass.Int64,
+    thd_q_lens_ptr: Optional[cute.Pointer],
+    thd_kv_lens_ptr: Optional[cute.Pointer],
+    thd_lens_form: Optional[cutlass.Int32],
+    o_partial_ptr: Optional[cute.Pointer],
+    block_table_ptr: Optional[cute.Pointer],
+    block_table_v_ptr: Optional[cute.Pointer],
+    table_strides: Tuple[cutlass.Int64, cutlass.Int64],
+    n_pages: cutlass.Int32,
+    d_qk: cutlass.Constexpr[int],
+    d_v: cutlass.Constexpr[int],
+    lse_kind: cutlass.Constexpr[str],
+    paged_hnd: cutlass.Constexpr[bool],
+    use_pdl: cutlass.Constexpr[bool] = False,
+    final_o_ptr: Optional[cute.Pointer] = None,
+    final_lse_ptr: Optional[cute.Pointer] = None,
+    final_o_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    final_lse_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    stream: _cuda_driver.CUstream = None,
+) -> None:
+    """The plain host entry: :func:`_host_chain` without a key mask."""
+    _host_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        lse_ptr,
+        sinks_ptr,
+        meta_ptr,
+        o_desc_ptr,
+        problem_size,
+        q_strides,
+        k_strides,
+        v_strides,
+        o_strides,
+        lse_strides,
+        lse_ext,
+        scale_softmax_log2,
+        n_thd_units,
+        seq_q_lens_addr,
+        thd_q_lens_ptr,
+        thd_kv_lens_ptr,
+        thd_lens_form,
+        o_partial_ptr,
+        block_table_ptr,
+        block_table_v_ptr,
+        table_strides,
+        n_pages,
+        d_qk,
+        d_v,
+        lse_kind,
+        paged_hnd,
+        use_pdl=use_pdl,
+        final_o_ptr=final_o_ptr,
+        final_lse_ptr=final_lse_ptr,
+        final_o_strides=final_o_strides,
+        final_lse_strides=final_lse_strides,
+        stream=stream,
+    )
+
+
+@cute.jit
+def _host_key_mask(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    lse_ptr: Optional[cute.Pointer],
+    sinks_ptr: cute.Pointer,
+    meta_ptr: cute.Pointer,
+    o_desc_ptr: cute.Pointer,
+    problem_size: Tuple[int, int, int, int, int, int],
+    q_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    k_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    v_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    lse_ext: cutlass.Int64,
+    scale_softmax_log2: cutlass.Float32,
+    n_thd_units: cutlass.Int32,
+    seq_q_lens_addr: cutlass.Int64,
+    thd_q_lens_ptr: Optional[cute.Pointer],
+    thd_kv_lens_ptr: Optional[cute.Pointer],
+    thd_lens_form: Optional[cutlass.Int32],
+    o_partial_ptr: Optional[cute.Pointer],
+    block_table_ptr: Optional[cute.Pointer],
+    block_table_v_ptr: Optional[cute.Pointer],
+    table_strides: Tuple[cutlass.Int64, cutlass.Int64],
+    n_pages: cutlass.Int32,
+    key_mask_ptr: cute.Pointer,
+    key_mask_strides: Tuple[cutlass.Int64, cutlass.Int64],
+    d_qk: cutlass.Constexpr[int],
+    d_v: cutlass.Constexpr[int],
+    lse_kind: cutlass.Constexpr[str],
+    paged_hnd: cutlass.Constexpr[bool],
+    use_pdl: cutlass.Constexpr[bool] = False,
+    final_o_ptr: Optional[cute.Pointer] = None,
+    final_lse_ptr: Optional[cute.Pointer] = None,
+    final_o_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    final_lse_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    stream: _cuda_driver.CUstream = None,
+) -> None:
+    """The KEY_MASK host entry: the key_mask pointer (int32 words) and its (batch, row) element strides follow the page
+    count."""
+    _host_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        lse_ptr,
+        sinks_ptr,
+        meta_ptr,
+        o_desc_ptr,
+        problem_size,
+        q_strides,
+        k_strides,
+        v_strides,
+        o_strides,
+        lse_strides,
+        lse_ext,
+        scale_softmax_log2,
+        n_thd_units,
+        seq_q_lens_addr,
+        thd_q_lens_ptr,
+        thd_kv_lens_ptr,
+        thd_lens_form,
+        o_partial_ptr,
+        block_table_ptr,
+        block_table_v_ptr,
+        table_strides,
+        n_pages,
+        d_qk,
+        d_v,
+        lse_kind,
+        paged_hnd,
+        use_pdl=use_pdl,
+        final_o_ptr=final_o_ptr,
+        final_lse_ptr=final_lse_ptr,
+        final_o_strides=final_o_strides,
+        final_lse_strides=final_lse_strides,
+        stream=stream,
+        key_mask_ptr=key_mask_ptr,
+        key_mask_strides=key_mask_strides,
+    )
 
 
 EXPLICIT_ABI = True  # pointer/int host entry; the adapter builds the argument list itself
@@ -1727,6 +1933,7 @@ def compile(  # noqa: A001
     use_pdl: bool = False,
     cluster_combine: bool = False,
     has_final_lse: bool = True,
+    has_key_mask: bool = False,
 ) -> Callable:
     """Compile the shared pointer ABI for dense or paged decode. Shapes and strides
     are runtime arguments; head-dim envelopes, Stats presence and pool layout
@@ -1737,6 +1944,8 @@ def compile(  # noqa: A001
     host entry then takes the final O / Stats pointers and strides after the partial slabs.  ``has_final_lse`` is read with it only:
     False compiles the final Stats store out (a graph without a Stats output still reduces through the partial Stats)."""
     _cache_key = _template_key(globals(), locals(), "compile")
+    if has_key_mask != KEY_MASK:
+        raise ValueError(f"compile(has_key_mask={has_key_mask}) disagrees with the module's KEY_MASK={KEY_MASK}")
     if not (0 < d_qk <= CFG.TILE_K and 0 < d_v <= CFG.TILE_O):
         raise ValueError(f"d256 envelope: need 0 < d_qk <= {CFG.TILE_K} and 0 < d_v <= {CFG.TILE_O}; got ({d_qk}, {d_v})")
     if (d_qk * CFG.BPE) % 16 != 0 or (d_v * CFG.BPE_O) % 16 != 0:
@@ -1759,8 +1968,9 @@ def compile(  # noqa: A001
 
     i32 = cutlass.Int32(0)
     i64_3 = (cutlass.Int64(0),) * 3  # stride slots: Int64 leaves, see _host
+    key_mask_slots = (P(cutlass.Int32, 4), (cutlass.Int64(0), cutlass.Int64(0))) if has_key_mask else ()
     return _compile_cached(
-        _host,
+        _host_key_mask if has_key_mask else _host,
         P(STORAGE_DTYPE),
         P(STORAGE_DTYPE),
         P(STORAGE_DTYPE),
@@ -1787,6 +1997,7 @@ def compile(  # noqa: A001
         P(cutlass.Int32, 4) if PAGED_KV else None,
         (cutlass.Int64(0), cutlass.Int64(0)),
         i32,
+        *key_mask_slots,
         d_qk,
         d_v,
         lse_kind,

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <string>
 
@@ -127,6 +128,8 @@ constexpr std::array<const char *, NumSlots> slot_names = {"q_ptr",           "k
                                                            "gate_ptr",        "gate_strides",
                                                            "final_o_ptr",     "final_lse_ptr",
                                                            "final_o_strides", "final_lse_strides"};
+// NVFP4 K/V block-scale host slots, in the order of sf_index_.
+constexpr std::array<const char *, 4> sf_slot_names = {"sf_k_ptr", "sf_v_ptr", "sf_k_strides", "sf_v_strides"};
 struct BoundGeometry {
     int64_t extent0 = 0, extent1 = 0, need = 0;
     py::tuple bound;
@@ -150,6 +153,10 @@ class SdpaDenseBinder {
         auto flag        = [&](const char *name) { return py::cast<bool>(spec.attr(name)); };
         const auto quant = spec.attr("quant");
         quantized_       = !quant.is_none();
+        // NVFP4 K/V: K / V bind as packed bytes (two values each) and the E4M3 block scales arrive per call.
+        kv_pack_ = py::hasattr(spec, "nvfp4_kv") && flag("nvfp4_kv") ? 2 : 1;
+        // Per-(token, KV head) FP32 K / V scales over FP8 K / V: bound per call through the same four slots.
+        side_scales_ = kv_pack_ == 2 || (py::hasattr(spec, "kv_scale_th") && flag("kv_scale_th"));
         if (quantized_) {
             const auto sf_count = py::len(py::object(quant.attr("sf_sizes")));
             if (sf_count != 0 && sf_count != 2 && sf_count != 3)
@@ -275,10 +282,17 @@ class SdpaDenseBinder {
         // Plain sdpa may retain half Q/O while the compiled kernel reads FP8 K/V.
         // Cache each port's declared type; runtime binding still checks it exactly.
         for (size_t i = Q; i <= O; ++i) {
-            const auto dtype    = i == O && split_ > 1 ? py::cast<std::string>(combine.attr("output_dtype"))
-                                                       : py::cast<std::string>(expect[names[i]]);
-            const bool fp8      = dtype == "float8_e4m3fn" || dtype == "float8_e5m2";
-            const bool packed_o = i == O && block_output_ && output_pack_ == 2 && dtype == "uint8";
+            const auto dtype     = i == O && split_ > 1 ? py::cast<std::string>(combine.attr("output_dtype"))
+                                                        : py::cast<std::string>(expect[names[i]]);
+            const bool fp8       = dtype == "float8_e4m3fn" || dtype == "float8_e5m2";
+            const bool packed_o  = i == O && block_output_ && output_pack_ == 2 && dtype == "uint8";
+            const bool packed_kv = kv_pack_ == 2 && (i == K || i == V);
+            if (packed_kv) {
+                if (dtype != "uint8") invalid("NVFP4 K/V bind as packed bytes");
+                dtype_code_[i] = kDLUInt;
+                dtype_bits_[i] = 8;
+                continue;
+            }
             if (i == O && block_output_ && !(output_pack_ == 2 ? packed_o : fp8))
                 invalid("block-scaled O dtype does not match its compiled packing");
             if ((quantized_ && i != O && !(pv_bf16_ && i == V))
@@ -335,6 +349,20 @@ class SdpaDenseBinder {
                 invalid(std::string("native dense host has no argument ") + slot_names[slot]);
             index_[slot] = static_cast<size_t>(found - order.begin());
         }
+        // FP8 K/V descale_v: an O multiplier the kernel reads per call; a None template slot means it is compiled out.
+        // The batch-invariant fixup's frame always ends with its slot (None when compiled out).
+        if (auto found = std::find(order.begin(), order.end(), "o_scale");
+            found != order.end() && !template_[static_cast<size_t>(found - order.begin())].is_none())
+            o_scale_index_ = static_cast<size_t>(found - order.begin());
+        combine_o_scale_ = py::hasattr(spec, "combine_o_scale") && flag("combine_o_scale");
+        for (size_t i = 0; i < sf_slot_names.size(); ++i) {
+            auto found = std::find(order.begin(), order.end(), sf_slot_names[i]);
+            if (side_scales_ && found == order.end()) invalid("a K/V side-scale plan's host has no scale slots");
+            sf_index_[i] = found == order.end() ? SIZE_MAX : static_cast<size_t>(found - order.begin());
+        }
+        if (side_scales_ && (quantized_ || ragged_)) invalid("K/V side scales bind a half plan with dense Q");
+        if (combine_o_scale_ && (split_ < 2 || quantized_ || ragged_q_lens_ || fused_split_))
+            invalid("a combine o_scale slot needs an unfused split half plan");
         if (quantized_) {
             for (size_t role = first_scalar_role(); role <= last_scalar_role(); ++role) {
                 const auto name = std::string(names[role]) + "_ptr";
@@ -390,6 +418,12 @@ class SdpaDenseBinder {
             // The observer already normalized FP4 metadata to byte slots.
             // Change only its storage type, never divide shape/strides twice.
             facts[O].dtype = DLDataType{static_cast<uint8_t>(kDLUInt), 8, 1};
+        }
+        for (size_t i : {static_cast<size_t>(K), static_cast<size_t>(V)}) {
+            // NVFP4 K/V: the observer already holds byte geometry for an FP4 container; bind its bytes.
+            if (kv_pack_ == 2 && facts[i].filled && facts[i].dtype.code == kDLFloat4_e2m1fn &&
+                facts[i].dtype.bits == 4 && facts[i].dtype.lanes == 2)
+                facts[i].dtype = DLDataType{static_cast<uint8_t>(kDLUInt), 8, 1};
         }
         if (split_ > 1) {
             // Adapters check observed workspace bytes; arithmetic is checked here
@@ -626,15 +660,39 @@ class SdpaDenseBinder {
     execute(const py::handle &pack,
             const std::vector<int64_t> &indices,
             py::object stream,
-            py::object scale  = py::none(),
-            int64_t workspace = 0) {
+            py::object scale           = py::none(),
+            int64_t workspace          = 0,
+            py::object o_scale         = py::none(),
+            py::object kv_block_scales = py::none()) {
+        if (o_scale.is_none() != (o_scale_index_ == SIZE_MAX))
+            invalid(o_scale.is_none() ? "this plan needs its o_scale (descale_v) per call"
+                                      : "this plan takes no o_scale");
+        if (kv_block_scales.is_none() == side_scales_)
+            invalid(kv_block_scales.is_none() ? "this K/V plan needs its side scales per call"
+                                              : "this plan takes no K/V side scales");
         auto bound  = bind_launch(pack, indices, stream, workspace);
         auto &frame = bound.first;
         if (frame.size() == 0) return false;
-        if (!scale.is_none()) {
+        if (!scale.is_none() || !o_scale.is_none() || !kv_block_scales.is_none()) {
             py::list args(frame);
-            put(args, Scale, std::move(scale));
+            if (!scale.is_none()) put(args, Scale, std::move(scale));
+            if (!o_scale.is_none()) args[o_scale_index_] = o_scale;
+            if (!kv_block_scales.is_none()) {
+                // (sf_k_ptr, sf_k_strides, sf_v_ptr, sf_v_strides), validated against the graph's declaration in
+                // Python.
+                auto sf = py::cast<py::tuple>(kv_block_scales);
+                if (sf.size() != 4) invalid("K/V side scales are (k_ptr, k_strides, v_ptr, v_strides)");
+                args[sf_index_[0]] = sf[0];
+                args[sf_index_[2]] = sf[1];
+                args[sf_index_[1]] = sf[2];
+                args[sf_index_[3]] = sf[3];
+            }
             frame = py::tuple(args);
+        }
+        if (combine_o_scale_ && bound.second.size() != 0) {
+            py::list cf(bound.second);
+            cf.append(o_scale);
+            bound.second = py::tuple(cf);
         }
         if (bound.identity) fill_word_(bound.identity, 1, 0x3f800000, py::int_(stream));
         if (claim_counter_) reset_words(workspace, 1, stream, "the work-item claim counter");
@@ -671,7 +729,9 @@ class SdpaDenseBinder {
         // Supplied workspace is observed even when this bounded plan needs no
         // scratch. Python completes unsupported producer protocols before the
         // same binder runs; malformed buffers never trigger another executor.
-        if (quantized_ || split_ > 1 || !py::cast<py::list>(read[1]).empty() || read[2].is_none()) return read;
+        if (quantized_ || split_ > 1 || o_scale_index_ != SIZE_MAX || side_scales_ ||
+            !py::cast<py::list>(read[1]).empty() || read[2].is_none())
+            return read;
         int64_t claim_workspace = 0;
         if (claim_counter_ || bi_om_bytes_) {
             // The claim counter's workspace, checked as the THD binder checks its scratch: the shared reader's extent
@@ -918,7 +978,7 @@ class SdpaDenseBinder {
                                                           role == V ? v_hnd_ : hnd_,
                                                           kh_,
                                                           page_size_,
-                                                          role == K ? d_qk_ : d_v_));
+                                                          (role == K ? d_qk_ : d_v_) / kv_pack_));
             result.bound   = py::cast<py::tuple>(value[0]);
             result.need    = py::cast<int64_t>(value[1]);
             result.extent0 = result.shape[0];
@@ -926,9 +986,11 @@ class SdpaDenseBinder {
             auto value     = py::cast<py::tuple>(dense_layout_(shape_tuple,
                                                            stride_tuple,
                                                            role == Q || role == O || role == Gate ? qh_ : kh_,
-                                                           role == Q || role == K ? d_qk_
-                                                               : role == O            ? d_v_ / output_pack_
-                                                                                      : d_v_,
+                                                           role == Q   ? d_qk_
+                                                               : role == K ? d_qk_ / kv_pack_
+                                                               : role == O ? d_v_ / output_pack_
+                                                               : role == V ? d_v_ / kv_pack_
+                                                                           : d_v_,
                                                            role == Q || role == O || role == Gate ? sq_ : sk_,
                                                            b_,
                                                            role == Gate ? 2 : dtype_bits_[role] / 8,
@@ -1035,8 +1097,13 @@ class SdpaDenseBinder {
     int64_t ragged_q_lens_ = 0;
     bool paged_, hnd_, v_hnd_, has_lse_, has_sink_, seq_kv_, seq_q_, shape_fixed_, lpt_fixed_, tail_native_, causal_,
         bottom_right_, fp32_partial_, dense_flex_, bi_split_ = false, combine_gate_ = false;
-    bool combine_q_lens_ = false;
-    bool fused_split_    = false;
+    bool combine_q_lens_  = false;
+    bool combine_o_scale_ = false;
+    size_t o_scale_index_ = SIZE_MAX;
+    int64_t kv_pack_      = 1;
+    bool side_scales_     = false;
+    std::array<size_t, 4> sf_index_{SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
+    bool fused_split_ = false;
 };
 }  // namespace
 void
@@ -1061,6 +1128,9 @@ init_sdpa_dense_binding(py::module_ &m) {
         // reduction of such a decode plan on an extension without it).
         .def_prop_ro_static("supports_fused_split_paged", [](py::object) { return true; })
         .def_prop_ro_static("supports_mixed_fp8_kv", [](py::object) { return true; })
+        .def_prop_ro_static("supports_o_scale", [](py::object) { return true; })
+        .def_prop_ro_static("supports_nvfp4_kv", [](py::object) { return true; })
+        .def_prop_ro_static("supports_kv_scale_th", [](py::object) { return true; })
         .def_prop_ro_static("supports_fp8_s_scales", [](py::object) { return true; })
         // The SM90 D128 causal claim counter's binder role (claim_counter spec flag): the adapter keeps a causal plan
         // on its static schedules on an older extension instead of launching a counter kernel whose counter pointer is
@@ -1090,7 +1160,9 @@ init_sdpa_dense_binding(py::module_ &m) {
              py::arg("indices"),
              py::arg("stream"),
              py::arg("scale_softmax_log2") = py::none(),
-             py::arg("workspace")          = 0)
+             py::arg("workspace")          = 0,
+             py::arg("o_scale")            = py::none(),
+             py::arg("kv_block_scales")    = py::none())
         .def("execute_ordered",
              &SdpaDenseBinder::execute_ordered,
              py::arg("schema"),

@@ -609,6 +609,21 @@ def vec_fma_pair(vec, a, c, N):
     return cutlass.Vector(vector.shape_cast(flat_ty, result), dtype=cutlass.Float32)
 
 
+def vec_mul_vec_pair(a, b, N):
+    """``mul.rn.f32x2(a, b)`` per element pair of two ``N``-element fp32 Vectors: one rounding per element."""
+    assert N % 2 == 0, f"vec_mul_vec_pair: N={N} must be even"
+    paired_ty = _ir.VectorType.get([N // 2, 2], T_.f32())
+    flat_ty = _ir.VectorType.get([N], T_.f32())
+    pa = vector.shape_cast(paired_ty, a.ir_value())
+    pb = vector.shape_cast(paired_ty, b.ir_value())
+    result = pa
+    for i in range(N // 2):
+        x = vector.extract(pa, dynamic_position=[], static_position=[i])
+        y = vector.extract(pb, dynamic_position=[], static_position=[i])
+        result = vector.insert(_packed_f32x2(nvvm_ops.mul_packed_f32x2, x, y), result, dynamic_position=[], static_position=[i])
+    return cutlass.Vector(vector.shape_cast(flat_ty, result), dtype=cutlass.Float32)
+
+
 def vec_fma_vec_pair(a, b, c):
     """``fma.rn.f32x2(a, b, c)`` on three 2-element fp32 Vectors: one explicit FFMA2, never left to contraction."""
     if _PACKED_RES_FIRST:

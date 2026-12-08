@@ -135,14 +135,15 @@ def _code_lines(src):
     return "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
 
 
-_BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|GATHER\)|GATHER_FENCE\))")
+_BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|KEY_MASK\)|GATHER\)|GATHER_FENCE\))")
 
 
 def _without_bi_branches(src):
     """The SM100 body with the batch-invariant class's branches taken false: every ``if cutlass.const_expr(BI...)`` body
-    (and its small-page gather stage's ``GATHER`` / ``GATHER_FENCE`` branches) dropped and its ``else:`` body kept, dedented.
-    ``BI`` and ``GATHER`` are compile-time constants that are false whenever the config has no ``BI`` / ``GATHER_WARPS``
-    field (every SM107 config), so the kept text is what both arches compile and stays compared line for line."""
+    (and its ``key_mask`` input's ``KEY_MASK`` branches and its small-page gather stage's ``GATHER`` / ``GATHER_FENCE``
+    branches) dropped and its ``else:`` body kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
+    that are false whenever the config has no ``BI`` / ``KEY_MASK`` / ``GATHER_WARPS`` field (every SM107 config), so the
+    kept text is what both arches compile and stays compared line for line."""
     lines, out, i = src.splitlines(), [], 0
 
     def depth(ln):
@@ -235,8 +236,9 @@ def test_sm107_decode_body_matches_the_sm100_body():
     keyword on the ring waits, the SM100-only live-column specialization, the SM100-only
     hooks of its in-launch reduction (the fold's import, the ``reduce_follows`` flag with
     the epilogue's per-thread load guard, the knob marker), the SM100 batch-invariant class (its
-    ``const_expr(BI)`` branches taken false, its ``_bi_*`` functions, and its pinned hooks), the class's small-page gather
-    stage (its ``const_expr(GATHER)`` branches taken false and its pinned hooks), and the header prose. The
+    ``const_expr(BI)`` branches taken false, its ``_bi_*`` functions, and its pinned hooks), the class's ``key_mask`` input
+    (its ``const_expr(KEY_MASK)`` branches taken false, its host entries and its pinned hooks), the class's small-page
+    gather stage (its ``const_expr(GATHER)`` branches taken false and its pinned hooks), and the header prose. The
     optional cluster reducer and
     its host/compiler bindings are separate implementations, exercised by the cluster
     binding/GPU suites. A change to the shared partial producer still fails here."""
@@ -250,7 +252,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
         lines = src.splitlines(keepends=True)
         omitted = set()
         for node in ast.parse(src).body:
-            if isinstance(node, ast.FunctionDef) and (node.name in ("_host", "compile", "cluster_combine_supported") or node.name.startswith("_bi_")):
+            if isinstance(node, ast.FunctionDef) and (node.name in ("compile", "cluster_combine_supported") or node.name.startswith(("_bi_", "_host"))):
                 start = min([node.lineno] + [d.lineno for d in node.decorator_list])
                 omitted.update(range(start, node.end_lineno + 1))
             if isinstance(node, ast.FunctionDef) and node.name == "_kernel":
@@ -314,8 +316,8 @@ def test_sm107_decode_body_matches_the_sm100_body():
             (
                 'BI = bool(getattr(CFG, "BI", 0))',
                 'BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))',
-                "if BI and (COLS != 8 or N_Q != 16 or TILE_O not in (128, 256)):",
-                '    raise ValueError("swap-AB batch-invariant: the eight-column, 16-row tile at the D128 envelope or D256")',
+                "if BI and (N_Q != 16 or TILE_O not in (128, 256)):",
+                '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256")',
             )
         ): "",
         "\n".join(
@@ -335,9 +337,21 @@ def test_sm107_decode_body_matches_the_sm100_body():
             )
         ): "",
         "RED_WORDS * (2 if BI else 1)": "RED_WORDS",
+        # The batch-invariant class's key_mask input outside its branches.
+        "import row_max_for_exp2, sdpa_key_mask_tensor, sdpa_operand_tensors": "import row_max_for_exp2, sdpa_operand_tensors",
+        "\n".join(
+            (
+                'KEY_MASK = bool(getattr(CFG, "KEY_MASK", 0))',
+                "if KEY_MASK and not BI:",
+                '    raise ValueError("key_mask is served by the batch-invariant class only")',
+            )
+        ): "",
+        "\n    key_mask=None,": "",
+        "CFG.MASK_FLAGS != 0 or KEY_MASK": "CFG.MASK_FLAGS != 0",
+        "\n    key_mask: Optional[cute.Tensor] = None,": "",
+        '\n            **({"key_mask": key_mask} if KEY_MASK else {}),': "",
         # The batch-invariant class's small-page gather stage (kernels/_load_stage.py) outside its branches.
         "from cudnn.sdpa.fwd.kernels._load_stage import GATHER_CONSUMER_FENCE, PagedSource, Ring, gather_k_ahead_of_v, gather_key_stride": "",
-        "from cudnn.frost.tile_dsl.mask import swa_first_page": "",
         "\n".join(
             (
                 'GATHER_WARPS = int(getattr(CFG, "GATHER_WARPS", 0))',
