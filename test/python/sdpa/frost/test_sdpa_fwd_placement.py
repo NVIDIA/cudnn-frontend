@@ -610,22 +610,22 @@ def test_fp8_decode_half_o_takes_the_e4m3_o_verdict(name, cc):
 
 
 @pytest.mark.L0
-def test_sm100_fp8_paged_d128_q1_bound_is_per_o_dtype():
-    """cc 10.0 paged d128 decode at s_q == 1: past the E4M3-O KV-token bound and inside the BF16-O one, a BF16 or FP16 O leads
-    and an E4M3 O keeps the backend."""
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+def test_sm100_fp8_paged_d128_q1_unit_cap_per_o_dtype(cc):
+    """cc 10.0 / 10.3 paged d128 decode at s_q == 1 over a long cache: a packed graph at its O dtype's KV-unit cap leads and one more
+    request past it keeps the backend; an FP16 O takes the BF16 verdict."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100_fp8")
-    e4m3_kind, e4m3_bound = placement.SM100_FP8_PAGED_D128_Q1_BOUND[((10, 0), "FP8_E4M3")]
-    bf16_kind, bf16_bound = placement.SM100_FP8_PAGED_D128_Q1_BOUND[((10, 0), "BFLOAT16")]
-    assert e4m3_kind == bf16_kind == "tokens" and e4m3_bound < bf16_bound
-    h_kv, s_kv = 8, 16384
-    b = e4m3_bound // (h_kv * s_kv) + 1
-    assert e4m3_bound < b * h_kv * s_kv <= bf16_bound
-    graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": (10, 0), "device_sm_count": 148, "s_q": 1, "b": b, "h_kv": h_kv, "s_kv": s_kv}
-    place = lambda o: placement.place(spec, _facts(**{**graph, "dtype_o": o}))
-    assert place(cudnn.data_type.FP8_E4M3) == placement.TRAIL
-    assert place(cudnn.data_type.BFLOAT16) == place(cudnn.data_type.HALF) == placement.LEAD
+    h_kv = 8
+    for o, half in ((cudnn.data_type.FP8_E4M3, False), (cudnn.data_type.BFLOAT16, True)):
+        max_units = placement.SM100_FP8_PAGED_D128_Q1[(cc, o.name)][0]
+        b = max_units // h_kv
+        graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": cc, "device_sm_count": 148, "s_q": 1, "h_kv": h_kv, "s_kv": 65536}
+        for b_, want in ((b, placement.LEAD), (b + 1, placement.TRAIL)):
+            dtypes = (o, cudnn.data_type.HALF) if half else (o,)
+            for dtype_o in dtypes:
+                assert placement.place(spec, _facts(**{**graph, "b": b_, "dtype_o": dtype_o})) == want, (cc, dtype_o, b_)
 
 
 @pytest.mark.L0

@@ -208,14 +208,16 @@ its own windowed d128 unpacked rule, from 12 KV units (b * h_kv), fit on B300 an
 packed floor. cuDNN 9.24 builds no FP8 plan for dense or paged d192 x
 128 or paged d256, so there FROST is the only plan either way.
 Paged d128 decode with an E4M3, BF16 or FP16 O at ``s_q == 1`` (``_sm100_fp8_paged_d128_decode_leads``; study
-sm100_fp8_paged_d128_decode_20261205, B200 and B300, cuDNN 9.29, CUDA-graph replay, 640 train + 160 holdout cells per part, GQA
-2-16 including 5-7, b 1-128, KV 1k-128k, pages 16 / 32 / 64, equal and uneven lengths; every group packed): ``s_q`` 2-16 FROST runs
-at 0.02-0.76 of the backend's time on both parts and leads through the decode rule above. ``s_q == 1`` leads up to a bound per
-O dtype, because the E4M3 and BF16 crossovers were measured apart and differ; an FP16 O takes the BF16 bound. The bound is on KV tokens
-(b * h_kv * s_kv): past it a long cache over many requests loses up to 1.4x. On cc 10.3 with an E4M3 O that bound failed its holdout
-(1.23, many units over a short uneven cache); refit on the pooled cells it leads up to 112 KV units (b * h_kv), passing a fresh 64-cell
-holdout. The backend's ``eng10`` fails to build (NVRTC) on 92 of 208 ``s_q == 1`` train shapes on either part and is farther from an
-fp32 reference than FROST.
+sm100_fp8_paged_d128_decode_20261205, B200 and B300, CUDA-graph replay, GQA 2-16, b 1-128, KV 1k-128k, pages 16 / 32 / 64, equal
+and uneven lengths; every group packed): ``s_q`` 2-16 FROST runs at 0.02-0.76 of the backend's time on both parts and leads through
+the decode rule above. ``s_q == 1`` was refit in study sm100_fp8_paged_d128_q1_refit_20261207 (B200 1000 W and B300 1100 W, cuDNN
+9.24.0.43 and 9.30.0.22, ABBA replay, 1407 train cells with each O dtype, criterion: no led cell more than 5% slower than the backend
+on either version). Each (cc, O dtype) leads up to a cap on KV units (b * h_kv): past it a long cache over many requests loses. On
+cc 10.3 one partly filled wave of CTAs (0.7-1.0 of the SMs) over a cache below 4k loses, and a half O also trails below 32 units
+over a cache below 16k. FP16 and BF16 O time the same (geomean 1.00), so FP16 takes the BF16 box. Holdout (288 cells per part; B300
+refit once on pooled cells and scored on a fresh 288): led cells run at 0.70 / 0.71 (B200 E4M3 / half, worst 1.02) and 0.75 / 0.81
+(B300, worst 1.00) of the backend's time. cuDNN 9.24's ``eng3`` writes a wrong BF16 O on this graph (rel_rms 10-161 against an
+fp32 reference; FP16 / E4M3 O and 9.30's ``eng10`` agree with FROST within 3%).
 Half O (``_fp8_decode_dtypes``): the decode classes above take a BF16 or FP16 O (what serving callers bind over an E4M3 cache)
 with the verdict of the same graph with E4M3 O; the body is the same and only the epilogue store differs. The paged d128 ``s_q == 1``
 class above is the exception: its bound is per O dtype. Study
@@ -841,13 +843,13 @@ SM100_FP8_D128_WIN_PACKED_MIN_TOKENS = 1048  # windowed paged d128, packed: b * 
 SM100_FP8_D192_PAGED_SINK_PACKED_MIN_UNITS = 24  # windowed paged d192 x 128 + sink, packed: b * h_kv
 SM100_FP8_D192_PAGED_SINK_UNPACKED_MIN_TOKENS = 6464  # the same, unpacked (cc 10.0): b * h_kv * keys per row
 SM103_FP8_D128_WIN_UNPACKED_MIN_UNITS = 12  # cc 10.3 windowed paged d128, unpacked: b * h_kv (study sm103_fp8_d128_win_unpacked_20261122)
-# _sm100_fp8_paged_d128_decode_leads (study sm100_fp8_paged_d128_decode_20261205): s_q == 1 leads up to a bound per (cc, O dtype),
-# halfway between measured train values, on KV tokens b * h_kv * s_kv or on KV units b * h_kv; an FP16 O takes the BF16 bound
-SM100_FP8_PAGED_D128_Q1_BOUND = {
-    ((10, 0), "BFLOAT16"): ("tokens", 12582912),
-    ((10, 0), "FP8_E4M3"): ("tokens", 3145728),
-    ((10, 3), "BFLOAT16"): ("tokens", 3145728),
-    ((10, 3), "FP8_E4M3"): ("units", 112),  # refit on pooled train + holdout after the token bound failed its holdout
+# _sm100_fp8_paged_d128_decode_leads (study sm100_fp8_paged_d128_q1_refit_20261207), per (cc, O dtype; an FP16 O takes BF16's):
+# (most KV units b * h_kv led, (fewest KV units led, below this KV) or None, (partial-wave floor ctas / SMs, below this KV) or None)
+SM100_FP8_PAGED_D128_Q1 = {
+    ((10, 0), "FP8_E4M3"): (136, None, None),
+    ((10, 0), "BFLOAT16"): (112, None, None),
+    ((10, 3), "FP8_E4M3"): (72, None, (0.7, 4096)),
+    ((10, 3), "BFLOAT16"): (72, (32, 16384), (0.7, 4096)),
 }
 SM100_FP8_PAGED_D128_PAGES = (16, 32, 64)  # measured page sizes
 FP8_SYNTH_KV_MIN_TILE_KV = 2**21  # S_kv off the KV tile, mask-free: Q tiles * s_kv from which FROST wins (0.41-0.89)
@@ -1551,10 +1553,10 @@ def _sm100_fp8_decode_gap(caps: Capabilities, facts) -> Optional[str]:
     return LEAD if lead else None
 
 
-def _sm100_fp8_paged_d128_decode_leads(caps: Capabilities, facts) -> bool:
+def _sm100_fp8_paged_d128_decode_leads(caps: Capabilities, facts, knobs=None) -> bool:
     """Study sm100_fp8_paged_d128_decode_20261205 (module docstring, "SM100 per-tensor FP8 row"): whether FROST leads cc 10.0 / 10.3
-    paged d128 decode at s_q == 1 with E4M3 Q/K/V and an E4M3, BF16 or FP16 O, up to a bound per O dtype. s_q >= 2 leads in
-    ``_sm100_fp8_decode_leads``. Every measured group packed whole; an unpacked graph keeps the backend."""
+    paged d128 decode at s_q == 1 with E4M3 Q/K/V and an E4M3, BF16 or FP16 O, inside the class box of ``SM100_FP8_PAGED_D128_Q1``.
+    s_q >= 2 leads in ``_sm100_fp8_decode_leads``. Every measured group packed whole; an unpacked graph keeps the backend."""
     if facts.device_cc not in ((10, 0), (10, 3)) or (facts.d_qk, facts.d_v) != (128, 128) or not facts.h_kv or facts.s_q != 1:
         return False
     if not (facts.has_paged_kv and facts.padded) or (facts.causal and not facts.bottom_right) or facts.thd or facts.right_band_widening:
@@ -1575,9 +1577,15 @@ def _sm100_fp8_paged_d128_decode_leads(caps: Capabilities, facts) -> bool:
     if _pack_gqa_group(caps, facts, 128, _pack_gqa_eligible(caps, facts, 128)) != group:
         return False
     o = "FP8_E4M3" if facts.dtype_o == cudnn.data_type.FP8_E4M3 else "BFLOAT16"
-    feature, bound = SM100_FP8_PAGED_D128_Q1_BOUND[(facts.device_cc, o)]
+    max_units, floor, wave = SM100_FP8_PAGED_D128_Q1[(facts.device_cc, o)]
     units = facts.b * facts.h_kv
-    return (units * facts.s_kv if feature == "tokens" else units) <= bound
+    if units > max_units or (floor is not None and units < floor[0] and facts.s_kv < floor[1]):
+        return False
+    if wave is not None and facts.s_kv < wave[1]:
+        # one partly filled wave of CTAs over a short cache loses to the backend
+        fill = units * _planned_split("sdpa_fwd_prefill_sm100_fp8", facts, knobs) / (facts.device_sm_count or 148)
+        return not wave[0] <= fill < 1
+    return True
 
 
 def _sm100_quant_window_square_leads(caps: Capabilities, facts, mxfp8: bool) -> bool:
@@ -1626,7 +1634,7 @@ def _place_sm100_fp8(caps: Capabilities, facts, knobs=None) -> str:
     gap = _sm100_fp8_decode_gap(caps, facts)
     if gap is not None:
         return gap
-    if _sm100_fp8_paged_d128_decode_leads(caps, facts):
+    if _sm100_fp8_paged_d128_decode_leads(caps, facts, knobs):
         return LEAD
     if facts.s_q <= DECODE_SHAPED_MAX_S_Q and _sm100_fp8_decode_leads(facts, knobs):
         return LEAD
