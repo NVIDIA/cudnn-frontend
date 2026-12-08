@@ -341,6 +341,7 @@ def test_the_controls_have_no_dependent_arrive(renders, arch, form):
     assert not sites[0].dependent, f"{form}: {sites[0]}"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("form", HELPER_FORMS + CONTROL_FORMS)
 @pytest.mark.parametrize("arch", ARCHS)
 def test_disassembly_reads_the_loaded_registers_in_front_of_the_release(renders, arch, form):

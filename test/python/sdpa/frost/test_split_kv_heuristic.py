@@ -1115,6 +1115,7 @@ def test_every_combine_call_site_matches_the_compiled_arity(kind, stats):
     assert len(seen) == 1, "no prepared combine frame checked"
 
 
+@pytest.mark.host_only(80)
 def test_every_split_capable_sm100_kernel_has_the_slot():
     """A split-capable SM100 kernel either carries the o_partial_f32 slot, or the
     adapter must know it does not.
@@ -1522,6 +1523,7 @@ _SWAP_SPLIT_GEOMEAN_BOUND = 1.03
 _SWAP_SPLIT_CELL_BOUND = 1.25
 
 
+@pytest.mark.host_only(80)
 def test_sm100_fp8_paged_d64_swap_split_is_near_best_on_recorded_ladders():
     import json
     import math
