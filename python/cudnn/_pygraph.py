@@ -4374,6 +4374,7 @@ _STRUCTURED_OPS = {
             "batch_invariant",
             "overwrite_initial_state",
             "output_context",
+            "enable_gate_decay_split",
         ),
         outputs=("O", "final_state", "state_checkpoints", "composed_initial_state"),
         maybe={

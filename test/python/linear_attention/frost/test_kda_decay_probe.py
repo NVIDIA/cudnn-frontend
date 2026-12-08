@@ -91,7 +91,14 @@ def test_cross_channel_history_at_piece_boundary(dim):
     gate = torch.zeros_like(q, dtype=torch.float32)
     beta = torch.zeros_like(q[:, :, 0]).contiguous()
     cu = torch.tensor([0, t], dtype=torch.int32, device="cuda")
-    options = dict(plan_name="kda_frost", safe_gate=True, use_beta_sigmoid_in_kernel=True, use_qk_l2norm_in_kernel=True, output_final_state=True)
+    options = dict(
+        plan_name="kda_frost",
+        safe_gate=True,
+        use_beta_sigmoid_in_kernel=True,
+        use_qk_l2norm_in_kernel=True,
+        output_final_state=True,
+        enable_gate_decay_split=True,
+    )
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -110,3 +117,33 @@ def test_cross_channel_history_at_piece_boundary(dim):
             want = -0.0625 if keep else 0.0
             assert out[-1, 0, 0].item() == pytest.approx(want / dim**0.5, rel=0.02, abs=1e-9)
             assert state[0, 0, 0, 1].item() == pytest.approx(want, rel=0.02, abs=1e-9)
+
+
+def test_summary_decay_requires_opt_in(monkeypatch):
+    """Changing only the opt-in selects another plan; omission and False share the uncut plan."""
+    from cudnn.linear_attention import kimi_delta_attention
+    from cudnn.linear_attention.frost import kda_engine
+    from cudnn.linear_attention.ops import kda
+
+    reason = frost_la_unavailable()
+    if reason:
+        pytest.skip(reason)
+    # Exercise the SM100 admission decision on every supported FROST test lane.
+    monkeypatch.setattr(kda_engine, "compute_capability", lambda device: (10, 0))
+    monkeypatch.setattr(kda, "fprop_cache", {})
+    built = []
+    build = kda_engine.build_kda
+
+    def record(graph):
+        plan = build(graph)
+        built.append(plan.prune_prefix)
+        return plan
+
+    monkeypatch.setattr(kda_engine, "build_kda", record)
+    q = torch.zeros((8195, 1, 64), dtype=torch.bfloat16, device="cuda")
+    beta = torch.zeros(q.shape[:2], dtype=q.dtype, device=q.device)
+    cu = torch.tensor([0, len(q)], dtype=torch.int32, device=q.device)
+    options = dict(plan_name="kda_frost", safe_gate=True, use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True)
+    for flags, expected in (({}, [False]), ({"enable_gate_decay_split": True}, [False, True]), ({"enable_gate_decay_split": False}, [False, True])):
+        kimi_delta_attention(q, q, q, q, beta, cu, **options, **flags)
+        assert built == expected

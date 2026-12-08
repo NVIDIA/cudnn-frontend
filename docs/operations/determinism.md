@@ -564,7 +564,8 @@ for replay, batch-invariance, and stress-test results.
   other unmeasured GPU paths remain unverified.
 - Linear attention: select the FROST plan with `batch_invariant=True`.
   Initial/final state and state gradients use FP32.
-  With batch invariance disabled, the SM100 KDA forward can shorten internal
+  With `enable_gate_decay_split=True` (default `False`) and batch invariance disabled,
+  the SM100 KDA forward can shorten internal
   piece summaries for normalized keys, sigmoid beta and a negative safe gate.
   It sums each token's largest channel log decay over the retained suffix.
   Batch-invariant forward, checkpoint output, and public context/transition

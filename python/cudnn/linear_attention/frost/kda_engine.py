@@ -3,7 +3,7 @@
 
 """FROST KDA engine: KDA / KDA_BWD nodes on the chunked prefill and backward kernels (SM100 / SM103 / SM107, bf16/fp16, BT=16);
 the backward regenerates the checkpoint series with the recompute kernel when the graph carries none.  Long sequences on
-few (sequence, head) tiles use a piece chain (``common/piece_chain.py``). On SM100 an internal forward summary can start
+few (sequence, head) tiles use a piece chain (``common/piece_chain.py``). With enable_gate_decay_split on SM100, an internal forward summary can start
 from zero inside a piece if its retained suffix contracts every finite fp32 incoming state below fp32 range."""
 
 from __future__ import annotations
@@ -329,7 +329,8 @@ class CompiledKda:
             # Probe only private forward summaries with internally normalized keys
             # and sigmoid beta. Short pieces cannot repay a separate grid launch.
             self.prune_prefix = (
-                total >= 32 * self.b_t * B * self.pieces
+                bool(node.params.get("enable_gate_decay_split", False))
+                and total >= 32 * self.b_t * B * self.pieces
                 and self.use_qk_l2norm
                 and self.use_beta_sigmoid
                 and not self.allow_neg_eigval
