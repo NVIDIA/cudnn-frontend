@@ -8,6 +8,7 @@ must launch its occupancy-sized persistent grid for A, not for the whole device,
 Exclusive GPU: another process's kernels run on B's SMs too and would delay the probe.
 """
 
+import contextlib
 import ctypes
 import gc
 import math
@@ -196,9 +197,8 @@ def _dense_graph():
     return g
 
 
-@pytest.mark.parametrize("key_first", ["no_key", "key_in_partition", "key_on_whole_device"])
-def test_the_ranking_sees_the_partition_whatever_reached_the_facts_first(monkeypatch, key_first):
-    """``key()`` lowers the graph, and the backend guards read the family facts there: the ranking on A must still see A's SMs."""
+def _spy_ranked_sm_counts(monkeypatch):
+    """The SM count every heuristics call ranks with, in call order."""
     from cudnn.engines import manifest
 
     seen = []
@@ -216,6 +216,54 @@ def test_the_ranking_sees_the_partition_whatever_reached_the_facts_first(monkeyp
         return recorded
 
     monkeypatch.setattr(manifest, "resolve_heuristics", spying)
+    return seen
+
+
+def _plan(g):
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    return g
+
+
+def test_a_failed_scope_setup_does_not_leak_into_the_next_graph(monkeypatch):
+    """One planning attempt whose partition query raises; the next handleless graph on A still ranks with A's SMs."""
+    import cudnn._device as device_mod
+
+    class Injected(Exception):
+        pass
+
+    query = device_mod.execution_partition
+    calls = []
+
+    def failing_once(stream, device):
+        calls.append(stream)
+        if len(calls) == 1:
+            raise Injected("injected scope-setup failure")
+        return query(stream, device)
+
+    torch.cuda.init()
+    partitions = _complementary_partitions(torch.cuda.current_device())
+    _, stream_a, sms_a = partitions[0]
+    try:
+        with torch.cuda.stream(stream_a):
+            monkeypatch.setattr(device_mod, "execution_partition", failing_once)
+            with contextlib.suppress(Injected):  # raised, or absorbed by a caller as a decline: either way it happened
+                _plan(_dense_graph())
+            assert calls, "the injected failure never ran"
+            seen = _spy_ranked_sm_counts(monkeypatch)
+            assert len(_plan(_dense_graph()).plans) > 0
+    finally:
+        torch.cuda.synchronize()
+        for green, _, _ in partitions:
+            _ck(drv.cuGreenCtxDestroy(green))
+    assert seen and set(seen) == {sms_a}
+
+
+@pytest.mark.parametrize("key_first", ["no_key", "key_in_partition", "key_on_whole_device"])
+def test_the_ranking_sees_the_partition_whatever_reached_the_facts_first(monkeypatch, key_first):
+    """``key()`` lowers the graph, and the backend guards read the family facts there: the ranking on A must still see A's SMs."""
+    seen = _spy_ranked_sm_counts(monkeypatch)
     torch.cuda.init()
     partitions = _complementary_partitions(torch.cuda.current_device())
     _, stream_a, sms_a = partitions[0]

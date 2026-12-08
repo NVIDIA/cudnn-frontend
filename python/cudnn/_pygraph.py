@@ -83,18 +83,23 @@ def _device_scope(handle: Any, stream: Any = None):
 
     device = getattr(handle, "device", None)
     scope = ExitStack()
-    scope.callback(_IN_DEVICE_SCOPE.reset, _IN_DEVICE_SCOPE.set(True))
-    if device is not None:
-        scope.enter_context(build_device(device.ordinal))
-    try:
-        ordinal = device.ordinal if device is not None else current_device()
-    except (NotImplementedError, RuntimeError):  # no visible device: nothing to partition
-        return scope
-    if stream is None:
-        stream = getattr(handle, "stream", None)
-    if stream is None:
-        stream = _current_stream(ordinal)
-    scope.enter_context(build_partition(execution_partition(stream, ordinal)))
+    try:  # a failed setup must not leave its half-entered scope (or the flag) behind for the next graph
+        if device is not None:
+            scope.enter_context(build_device(device.ordinal))
+        try:
+            ordinal = device.ordinal if device is not None else current_device()
+        except (NotImplementedError, RuntimeError):  # no visible device: nothing to partition
+            ordinal = None
+        if ordinal is not None:
+            if stream is None:
+                stream = getattr(handle, "stream", None)
+            if stream is None:
+                stream = _current_stream(ordinal)
+            scope.enter_context(build_partition(execution_partition(stream, ordinal)))
+        scope.callback(_IN_DEVICE_SCOPE.reset, _IN_DEVICE_SCOPE.set(True))
+    except BaseException:
+        scope.close()
+        raise
     return scope
 
 
