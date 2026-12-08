@@ -85,13 +85,14 @@ def test_declaration_declines_grid_limits(b, hq, hkv):
     assert _sm90_declaration_mismatch(facts(b=min(b, 65535), h_q=min(hq, 65535), h_kv=min(hkv, 65535)), version) is None
 
 
-def test_unaligned_pitch_declined_when_ranking():
+def test_unaligned_pitch_declined_when_ranking(monkeypatch):
     """A non-overlapping Q whose head pitch is 258 bytes has no TMA tile: the row declines it from the graph's facts, before
-    any plan is built."""
+    any plan is built. The device is faked as cc 9.0 so the pitch, not the arch gate, answers."""
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS, mismatch
     from test_sdpa_bwd_dsl_sm107 import _half_bwd_graph
 
+    monkeypatch.setattr(ga, "_device_cc", lambda: (9, 0))
     spec = next(s for s in ENGINE_SPECS if s.name == _ENGINE)
 
     def reason(q_stride):
@@ -410,18 +411,19 @@ def test_batch_invariance(dt, d, causal, hq, hkv, bottom_right):
 
 
 @requires_hopper
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "unmasked"])
 @pytest.mark.parametrize("d", [128, _WIDE], ids=["d128", "d192x128"])
-def test_runtime_scale_changes_between_executes(d):
+def test_runtime_scale_changes_between_executes(d, causal):
     """One plan of a graph whose attn_scale is a pass-by-value FP32 tensor (the form TransformerEngine binds) runs with scales
     that change between executes, negative and zero included. Each matches fp64; each nonzero one also matches the plan of a
     graph declaring the same scale statically, byte for byte."""
     dt, (dqk, dv) = torch.bfloat16, _dims(d)
     b, hq, hkv, sq, sk = 2, 4, 2, 257, 385
-    tensors, _, keep = _tensors(dt, d, True, b, hq, hkv, sq, sk)
+    tensors, _, keep = _tensors(dt, d, causal, b, hq, hkv, sq, sk)
 
     def build(scale):
         graph, refs, outputs = _build_graph(
-            b=b, hq=hq, hkv=hkv, sq=sq, skv=sk, d=dqk, d_v=dv, dt=dt, use_causal_mask=True, scale=scale, use_deterministic_algorithm=True
+            b=b, hq=hq, hkv=hkv, sq=sq, skv=sk, d=dqk, d_v=dv, dt=dt, use_causal_mask=causal, scale=scale, use_deterministic_algorithm=True
         )
         select_engine(graph, _ENGINE)
         graph.check_support()
