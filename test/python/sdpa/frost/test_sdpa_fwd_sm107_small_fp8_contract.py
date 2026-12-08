@@ -127,6 +127,21 @@ def test_paged_d128_decode_takes_swap_with_its_group_packed(pack):
     assert engines.mismatch(SPECS[swap.NAME].capabilities, replace(f, h_q=2), replace(knobs, pack_gqa=False)) is None
 
 
+def test_paged_windowed_decode_below_the_unit_floor_keeps_multi_q():
+    """A windowed paged decode over few KV units keeps multi-Q on an auto pick; from the floor on, or when swap-AB is
+    requested, it takes swap-AB. The full cache takes swap-AB at any batch."""
+    floor = heuristics.SM107_FP8_PAGED_SWAP_WINDOW_MIN_KV_UNITS
+    knobs = engines.SdpaFwdKnobs(pack_gqa=True, split_kv=1)
+    for b, window in ((1, 511), (floor - 1, 511), (floor, 511), (1, None)):
+        f = facts(b=b, h_q=8, h_kv=1, s_q=1, has_paged_kv=True, page_size=16, padded=True, window_left=window)
+        geometry = heuristics.select_sm107_small_fp8_geometry(f, knobs)
+        if window is not None and b < floor:
+            assert isinstance(geometry, native.Geometry), b
+            assert heuristics.select_sm107_small_fp8_geometry(f, replace(knobs, swap_ab=1)) == swap.Geometry(d_flavor=128)
+        else:
+            assert geometry == swap.Geometry(d_flavor=128), (b, window)
+
+
 @pytest.mark.parametrize("width", [64, 128])
 def test_decode_defaults_to_swap_unless_swap_ab_is_zero(width):
     f = facts(d_qk=width, d_v=width, h_q=16, h_kv=2, s_q=1)
