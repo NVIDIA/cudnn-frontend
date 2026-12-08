@@ -215,6 +215,8 @@ ENGINE_REPLAYS = [
     # a sparse sequence packed between dense ones, origins off the 4-token grid
     pytest.param("indexed", (3, 26633, 2051), 12, 1, id="sparse-packed-indexed-q12-kv1"),
     pytest.param("indexed", (26632,), 24, 2, id="sparse-windows-indexed-q24-kv2"),
+    pytest.param("indexed", (4, 22529), 8, 1, id="sparse-packed-indexed-q8-kv1"),
+    pytest.param("indexed", (4, 22529), 16, 2, id="sparse-packed-indexed-q16-kv2"),
 ]
 
 
