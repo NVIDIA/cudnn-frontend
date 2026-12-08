@@ -195,6 +195,8 @@ class ThdLaunchSpec:
         "expect",
         "gate_expect",
         "has_lse",
+        "has_score_max",
+        "has_score_sum_exp",
         "has_sink",
         "lse_padded",
         "lse_fill_plan",
@@ -280,6 +282,10 @@ def _positional_order(api) -> Tuple[Any, Any, List[str]]:
         host = km._host_bias
     if getattr(api, "kv_mask_desc", None) is not None and hasattr(km, "_host_kv_mask"):
         host = km._host_kv_mask
+    if (getattr(api, "score_max_desc", None) is not None or getattr(api, "score_sum_exp_desc", None) is not None) and hasattr(km, "_host_scores"):
+        host = km._host_scores
+    if getattr(api, "key_mask_desc", None) is not None:
+        host = km._host_key_mask
     if getattr(api, "packed_thd_split", False):
         host = km._host_thd_split
     raw = positional_entry(compiled)
@@ -324,7 +330,10 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     s.gate_expect = str(api.gate_desc.dtype).split(".")[-1] if getattr(api, "gate_desc", None) is not None else None
     if s.gate_expect is not None:
         s.decl["gate"] = api._thd_decl(api.gate_desc)
-    s.has_lse, s.has_sink = api.lse_desc is not None, bool(api.has_sink)
+    # ``has_lse`` names the Stats-layout reference operand: the Stats tensor, else the first score tensor (the score
+    # outputs share Stats' declared layout, so one set of packing facts serves all three).
+    s.has_score_max, s.has_score_sum_exp = api.score_max_desc is not None, api.score_sum_exp_desc is not None
+    s.has_lse, s.has_sink = api.lse_desc is not None or s.has_score_max or s.has_score_sum_exp, bool(api.has_sink)
     s.lse_padded, s.lse_head_major = bool(api.thd_stats_padded), bool(api.thd_stats_head_major)
     s.lse_head_stride = int(api.thd_stats_head_stride or 0)
     s.lse_stride_override = False
@@ -390,7 +399,7 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     put("n_pages", 0)
     put("gate_ptr", None)  # gate-capable hosts declare the slots; a GATED plan's binder fills both per call (s.gate_expect)
     put("gate_strides", (0, 0, 0))
-    # Score side outputs: the dense-only slots of the shared host entry; a THD build never binds them (compile() declines).
+    # Score side outputs: absent unless the plan declares them; the binder fills them per call (SM90 THD score plans).
     put("score_max_ptr", None)
     put("score_sum_exp_ptr", None)
     put("score_max_strides", (0, 0, 0))
@@ -426,6 +435,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     if s.origin_specs is not None and "thd_origin_caps" in s.index and not getattr(_pybind_module._SdpaThdBinder, "supports_physical_origin_caps", False):
         # The SM90 D512 host clamps origins into each port's own buffer; an older binder would leave the slot at None.
         raise NotImplementedError("per-port physical THD origin capacities require rebuilding the native extension")
+    if (s.has_score_max or s.has_score_sum_exp) and not getattr(_pybind_module._SdpaThdBinder, "supports_thd_score_outputs", False):
+        raise NotImplementedError("THD score_max / score_sum_exp outputs require rebuilding the native extension")
     if s.origin_specs is not None and s.paged and not getattr(_pybind_module._SdpaThdBinder, "supports_paged_physical_origins", False):
         raise NotImplementedError("paged physical THD origins require rebuilding the native extension")
     if (
@@ -535,7 +546,7 @@ def thd_split_workspace(base_bytes: int, splits: int, capacity: int, heads: int,
     return ThdSplitWorkspace(splits, capacity, off_o, off_lse), scratch_bytes
 
 
-_NATIVE_THD_ROLES = ("q", "k", "v", "o", "q_lens", "kv_lens", "lse", "sinks", "block_table", "block_table_v")
+_NATIVE_THD_ROLES = ("q", "k", "v", "o", "q_lens", "kv_lens", "lse", "sinks", "block_table", "block_table_v", "score_max", "score_sum_exp")
 _NATIVE_THD_INDICES = tuple(range(len(_NATIVE_THD_ROLES)))
 
 
@@ -554,7 +565,7 @@ def _native_pack_from_facts(facts, roles=_NATIVE_THD_ROLES):
     return _pybind_module._native_pack_from_facts(facts, roles, _buffers.DTYPES, _buffers.DTYPE_ITEMSIZE)
 
 
-def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, lse_bhs_geometry=None, gate=None):
+def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, lse_bhs_geometry=None, gate=None, scores=(None, None)):
     """Standalone observation, shared native validation/launch with graph.execute.
 
     Each invocation owns its pack and frame. Frameworks without the DLPack
@@ -563,6 +574,8 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
     of the pack OUTSIDE the role tuple and handed to the binder by its index -- the binder validates it like Q / O
     (dtype, device, alignment, declared strides, a capacity covering the packed Q tokens) and refuses a gate on an
     ungated plan or a missing one on a gated plan.
+    ``scores`` (appended): ``(score_max, score_sum_exp)``. ``buffers`` keeps the ten-role prefix followed by the quant /
+    origin suffix, so a caller that has no score outputs is unchanged; the score slots are spliced in after the prefix here.
     """
     from cudnn import _pybind_module
 
@@ -571,7 +584,10 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
         from .thd_origins import ROLES
 
         roles += ROLES
-    buffers = tuple(buffers) + (None,) * (len(roles) - len(buffers))
+    buffers = tuple(buffers)
+    prefix = len(_NATIVE_THD_ROLES) - 2
+    buffers = buffers[:prefix] + (None,) * (prefix - len(buffers)) + tuple(scores) + buffers[prefix:]
+    buffers += (None,) * (len(roles) - len(buffers))
     gate_index = -1
     if gate is not None:
         gate_index = len(buffers)
@@ -579,13 +595,17 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
     pack, unread = _pybind_module._read_buffer_sequence(buffers)
     for index in unread:
         _set_native_fact(pack, index, facts_of_tensor(buffers[index]))
-    if lse_bhs_geometry is not None and buffers[6] is not None:
-        lse = pack._facts_as((6,), BufferFacts, _DTYPE_BY_CODE)[0]
+    if lse_bhs_geometry is not None:
         shape, strides = lse_bhs_geometry
-        if len(lse.shape) == 3 and lse.shape == shape and lse.strides[1:] == strides[1:]:
-            # Standalone BHS and packed TH1 can have identical shapes at S=1.
-            # Disambiguate metadata using the declaration, without a tensor view.
-            _set_native_fact(pack, 6, lse._replace(shape=(*lse.shape, 1), strides=(*lse.strides, 1)))
+        # The score outputs share Stats' layout, so they take the same (B, H, S) -> (B, H, S, 1) rewrite.
+        for index in (6, prefix, prefix + 1):
+            if buffers[index] is None:
+                continue
+            lse = pack._facts_as((index,), BufferFacts, _DTYPE_BY_CODE)[0]
+            if len(lse.shape) == 3 and lse.shape == shape and lse.strides[1:] == strides[1:]:
+                # Standalone BHS and packed TH1 can have identical shapes at S=1.
+                # Disambiguate metadata using the declaration, without a tensor view.
+                _set_native_fact(pack, index, lse._replace(shape=(*lse.shape, 1), strides=(*lse.strides, 1)))
     if gate_index >= 0:
         return spec.native.execute(pack, tuple(range(len(roles))), workspace_ptr, stream, scale, gate_index)
     return spec.native.execute(pack, tuple(range(len(roles))), workspace_ptr, stream, scale)
@@ -692,8 +712,14 @@ class PreparedThdLaunch:
             "q_lens": (binding.cu_seq_len_q if spec.lens_form & 1 else binding.seq_len_q).get_uid(),
             "kv_lens": (binding.cu_seq_len_kv if spec.lens_form & 2 else binding.seq_len_kv).get_uid(),
         }
-        if binding.stats is not None:
-            uids["lse"] = binding.stats.get_uid()
+        # The Stats-layout reference: Stats, else the first score tensor.
+        reference = next((t for t in (binding.stats, getattr(binding, "score_max", None), getattr(binding, "score_sum_exp", None)) if t is not None), None)
+        if reference is not None:
+            uids["lse"] = reference.get_uid()
+        if getattr(spec, "has_score_max", False):
+            uids["score_max"] = binding.score_max.get_uid()
+        if getattr(spec, "has_score_sum_exp", False):
+            uids["score_sum_exp"] = binding.score_sum_exp.get_uid()
         if spec.has_sink:
             uids["sinks"] = binding.sink_token.get_uid()
         if spec.paged:
@@ -758,14 +784,14 @@ _FILLED_AT_BUILD_DENSE = frozenset(
     "lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units seq_q_lens_addr thd_q_lens_ptr thd_kv_lens_ptr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
-    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale "
+    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale key_mask_ptr key_mask_strides "
     "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides".split()
 )
 _FILLED_PER_CALL_DENSE = frozenset(
     "q_ptr k_ptr v_ptr o_ptr q_strides k_strides v_strides o_strides lse_ptr lse_strides sinks_ptr meta_ptr o_desc_ptr problem_size seq_q_lens_addr "
     "o_partial_ptr block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr stream "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
-    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax".split()
+    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax key_mask_ptr key_mask_strides".split()
 )
 
 
@@ -884,6 +910,8 @@ class DenseLaunchSpec:
         "bias_granules",
         "has_kv_mask",
         "kv_mask_expect",
+        # The batch-invariant class's per-row key mask (int32 keep words): python frame only, like the kv_mask.
+        "has_key_mask",
         "seq_kv_present",
         "seq_q_present",
         "gate_expect",
@@ -1032,6 +1060,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.has_kv_mask = _kv_mask_desc is not None
     # The kv_mask's declared dtype: a byte mask (bool / int8 / uint8 -> the bit word) or the ADDITIVE vector's io / fp32 dtype.
     s.kv_mask_expect = str(_kv_mask_desc.dtype).split(".")[-1] if _kv_mask_desc is not None else None
+    s.has_key_mask = getattr(api, "key_mask_desc", None) is not None
     s.seq_kv_present, s.seq_q_present = bool(api.seq_kv_lens_present), bool(api.seq_q_lens_present)
     # The kernel's epilogue gate.  A gate that rides the split COMBINE instead
     # (api._gate_in_combine: the d256 decode tile, split > 1) is NOT the binder's
@@ -1192,6 +1221,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     put("bias_extents", (1, 1))
     put("kv_mask_ptr", None)
     put("kv_mask_batch_stride", 0)
+    put("key_mask_ptr", None)
+    put("key_mask_strides", (0, 0))
     # Plans with negate_scores (SM100/SM107/SM120) run at |scale| (#1435): BMM1 negates S, and EVERY per-score constant of the kernel is
     # bound at that one effective positive magnitude -- the exp2 scale and the additive arms' 1 / scale alike.  The bias / additive kv_mask
     # arms fold their operand pre-scale as ``S_raw + bias * inv_scale``; with S_raw = -(Q.K) and inv_scale = 1 / |scale| that is
@@ -1231,7 +1262,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     # (``bind_dense`` below) -- the native binder's slot vocabulary predates their host slots (it copies the template's
     # None / zero slots untouched), so a plan that requests them keeps ``native`` None and ``bind_dense`` fills the
     # pointer / stride slots per call.
-    if s.has_score_max or s.has_score_sum_exp or s.has_bias or s.has_kv_mask:
+    if s.has_score_max or s.has_score_sum_exp or s.has_bias or s.has_kv_mask or s.has_key_mask:
         if s.claim_counter or s.bi_om_bytes:
             raise NotImplementedError(f"{km.__name__}: a work-item claim counter or merged-O scratch binds through the native dense binder only")
         s.native = None
@@ -1502,6 +1533,32 @@ def _kv_mask_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]]
     return f.ptr, batch_stride
 
 
+def _key_mask_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], b: int, s_q: int, s_kv: int):
+    """The batch-invariant class's per-row key mask: ``(ptr, (batch, row) element strides)``.  int32 words ``(b, 1, s_q, W)``
+    (or ``(b, s_q, W)``), the word dim contiguous, ``W >= ceil(s_kv / 128) * 4`` for the launch's KV walk (paged: the table
+    capacity in keys); row ``(b, s)`` keeps key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set."""
+    f = facts.get("key_mask")
+    if f is None:
+        raise ValueError("cudnn.sdpa: key_mask_tensor is required by this compiled specialization (constructed with sample_key_mask)")
+    if f.dtype != "int32":
+        raise ValueError(f"cudnn.sdpa: key_mask must be int32 words; got {f.dtype}")
+    _on_plan_device(spec, "key_mask", f)
+    shape, st = tuple(int(x) for x in f.shape), tuple(int(x) for x in f.strides)
+    if len(shape) == 4 and shape[1] == 1:
+        shape, st = (shape[0], shape[2], shape[3]), (st[0], st[2], st[3])
+    words = -(-s_kv // 128) * 4
+    if len(shape) != 3 or shape[0] != b or shape[1] != s_q or shape[2] < words or st[2] != 1:
+        raise ValueError(
+            f"cudnn.sdpa: key_mask must be ({b}, 1, {s_q}, W >= {words}) words with a contiguous word dim; got shape {f.shape} strides {f.strides}"
+        )
+    if f.ptr % _ALIGN_F32:
+        raise ValueError("cudnn.sdpa: key_mask must be 4-byte aligned")
+    need = (b - 1) * st[0] + (s_q - 1) * st[1] + words
+    if f.span >= 0 and f.span < need:
+        raise ValueError(f"cudnn.sdpa: key_mask spans {f.span} words; this launch reads {need}")
+    return f.ptr, (st[0], st[1])
+
+
 def _ragged_offsets_role(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], name: str, *, required: bool = True) -> Optional[int]:
     """A (B+1,) int32 ragged-offset operand of the ragged-Q leg: device, dtype, alignment, extent."""
     f = facts.get(name)
@@ -1761,6 +1818,10 @@ def bind_dense(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFacts]], s
         frame[ix["kv_mask_ptr"]], frame[ix["kv_mask_batch_stride"]] = _kv_mask_role(spec, facts, b, s_kv)
     elif facts.get("kv_mask") is not None:
         raise ValueError("cudnn.sdpa: this specialization was compiled without a kv_mask; construct the API with sample_kv_mask")
+    if getattr(spec, "has_key_mask", False):
+        frame[ix["key_mask_ptr"]], frame[ix["key_mask_strides"]] = _key_mask_role(spec, facts, b, s_q, s_kv)
+    elif facts.get("key_mask") is not None:
+        raise ValueError("cudnn.sdpa: this specialization was compiled without a key_mask; construct the API with sample_key_mask")
     frame[ix["stream"]] = stream
     return frame
 
@@ -1846,6 +1907,9 @@ def bind_dense_split(spec: DenseLaunchSpec, facts: Dict[str, Optional[BufferFact
         o_strides,
         lse_strides,
         *ragged_args,
+        # The native binder's order: the combine folds a split sink, and over padded queries also takes the Q lengths.
+        *((facts["sinks"].ptr,) if spec.has_sink and spec.quant is None else ()),
+        *((facts["seq_q_lens"].ptr,) if getattr(spec, "combine_q_lens", False) and spec.quant is None else ()),
         stream,
         *((facts["seq_q_lens"].ptr,) if getattr(spec, "ragged_q_lens", 0) else ()),
         *((None,) if getattr(spec, "combine_o_scale", False) else ()),  # descale plans always bind natively
@@ -1932,6 +1996,8 @@ class PreparedDenseLaunch:
             uids["bias"] = binding.bias.get_uid()
         if getattr(spec, "has_kv_mask", False):
             uids["kv_mask"] = binding.kv_mask.get_uid()
+        if getattr(spec, "has_key_mask", False):
+            uids["key_mask"] = binding.key_mask.get_uid()
         if spec.ragged:
             uids["ragged_q"] = binding.ragged_q.get_uid()
             uids["ragged_o"] = binding.ragged_o.get_uid()

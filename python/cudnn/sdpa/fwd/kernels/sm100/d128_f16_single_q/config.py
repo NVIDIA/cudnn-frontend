@@ -126,6 +126,7 @@ class CfgD128Decode:
     BI: int = 0
     BI_CHUNK_TILES: int = 0
     BI_E2E: int = 0
+    KEY_MASK: int = 0
     # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
     CONVERT_WARPS: int = 0
     CONVERT_WARP_BASE: int = 0
@@ -227,6 +228,7 @@ class CfgD64Decode:
     BI: int = 0
     BI_CHUNK_TILES: int = 0
     BI_E2E: int = 0
+    KEY_MASK: int = 0
     # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
     CONVERT_WARPS: int = 0
     CONVERT_WARP_BASE: int = 0
@@ -243,7 +245,13 @@ def _bi_fields(params: TemplateParams, d: int) -> dict:
         raise ValueError("single-Q batch-invariant: D64 / D128 over half, FP8 or NVFP4 K/V; THD queries run fused")
     # Half K/V: 240 (softmax) + 224 + 40 (service) = 504, the launch's 168 registers x 3 warpgroups. FP8 K/V adds the
     # converter warpgroup at 40 (four warpgroups at 128): 240 + 192 + 40 + 40 = 512.
-    return dict(BI=1, BI_CHUNK_TILES=CHUNK_TILES, BI_E2E=int(e2e_for(d)), CORRECTION_REGS=192 if params.dtype_kv in (0, 1, DTYPE_KV_NVFP4) else 224)
+    return dict(
+        BI=1,
+        BI_CHUNK_TILES=CHUNK_TILES,
+        BI_E2E=int(e2e_for(d)),
+        CORRECTION_REGS=192 if params.dtype_kv in (0, 1, DTYPE_KV_NVFP4) else 224,
+        KEY_MASK=int(params.key_mask),
+    )
 
 
 def _convert_fields(params: TemplateParams) -> dict:

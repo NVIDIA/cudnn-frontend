@@ -109,6 +109,11 @@ def _device_sm_count() -> Optional[int]:
     return _device_fact("sm_count")
 
 
+def _device_l2_bytes() -> Optional[int]:
+    """L2 size in bytes of the device the facts describe, or None without CUDA."""
+    return _device_fact("l2_cache_bytes")
+
+
 def _stride_order(dim: tuple, stride: tuple) -> tuple:
     return tuple(i for i, _ in sorted(enumerate(stride), key=lambda x: (x[1], dim[x[0]])))
 
@@ -310,6 +315,7 @@ class SdpaGraphFacts:
     scale: Optional[float] = None
     device_cc: Optional[tuple] = None  # current CUDA device capability
     device_sm_count: Optional[int] = None  # current CUDA device SM count
+    device_l2_bytes: Optional[int] = None  # current CUDA device L2 size
 
     # IR tensor refs for binding
     q_t: Any = None
@@ -473,6 +479,13 @@ class SdpaGraphFacts:
     paged_pool_counts: tuple[int, int] = (0, 0)  # independent K/V physical page capacities
     # The graph requests the BATCH_INVARIANT numerical note: only a batch-invariant row may serve it.
     batch_invariant: bool = False
+    # The per-row key mask (the python-only ``key_mask`` input of ``sdpa``): int32 keep words ``(B, 1, S_q, W)``, row ``(b, s)``
+    # sees key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
+    # walk in whole 128-key tiles.  Judged by the rows that fold it (``Capabilities.key_mask``).
+    has_key_mask: bool = False
+    key_mask_t: Any = None
+    key_mask_dim: tuple = ()
+    key_mask_stride: tuple = ()
 
     @property
     def band(self) -> "band.BandFacts":
@@ -737,6 +750,17 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     if kv_mask is not None:
         if len(kv_mask_dim) != 4 or len(kv_mask_stride) != 4 or kv_mask_dim[1:3] != (1, 1) or kv_mask_dim[3] != s_kv or kv_mask_dim[0] not in (1, b):
             return _invalid(f"kv_mask dims {kv_mask_dim} must be (1|B, 1, 1, S_kv) = (1|{b}, 1, 1, {s_kv})")
+    key_mask = rec.get("key_mask")
+    key_mask_dim = tuple(int(x) for x in key_mask.get_dim()) if key_mask is not None else ()
+    key_mask_stride = tuple(int(x) for x in key_mask.get_stride()) if key_mask is not None else ()
+    if key_mask is not None:
+        words = -(-(max_pages * page_size if page_size else s_kv) // 128) * 4
+        if len(key_mask_dim) != 4 or len(key_mask_stride) != 4 or key_mask_dim[:3] != (b, 1, s_q) or key_mask_dim[3] < words:
+            return _invalid(
+                f"key_mask dims {key_mask_dim} must be (B, 1, S_q, W >= {words}) = ({b}, 1, {s_q}, >= {words}): W covers the KV walk in 128-key tiles"
+            )
+        if key_mask.get_data_type() != cudnn.data_type.INT32 or key_mask_stride[3] != 1:
+            return _invalid(f"key_mask must be int32 words with a contiguous word dim; got {key_mask.get_data_type()} / strides {key_mask_stride}")
 
     # Epilogue gate (the sdpa -> sigmoid(G) -> mul tail).  G is described, never
     # judged: its shape / dtype / layout become facts the gate-claiming rows
@@ -1052,6 +1076,7 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         scale=scale,
         device_cc=_device_cc(),
         device_sm_count=_device_sm_count(),
+        device_l2_bytes=_device_l2_bytes(),
         q_t=q,
         k_t=k,
         v_t=v,
@@ -1071,6 +1096,10 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         kv_mask_dim=kv_mask_dim,
         kv_mask_stride=kv_mask_stride,
         kv_mask_dtype=kv_mask_dtype,
+        has_key_mask=key_mask is not None,
+        key_mask_t=key_mask,
+        key_mask_dim=key_mask_dim,
+        key_mask_stride=key_mask_stride,
         block_mask_t=rec.get("block_mask"),
         score_max_t=rec.get("score_max"),
         score_sum_exp_t=rec.get("score_sum_exp"),
@@ -1448,6 +1477,8 @@ class SdpaBinding:
     ragged_k_T: Any = None
     ragged_do_T: Any = None
     ragged_do_f16: Any = None
+    # The per-row key mask (python-only ``key_mask`` input): a bound operand of the rows that fold it.
+    key_mask: Any = None
 
     # Built once on first use and reused. Rebuilding it per execute cost ~1.3 us
     # per bound operand: three passes over the bound list and five dict
@@ -1536,6 +1567,7 @@ class SdpaBinding:
                 self.ragged_k_T,
                 self.ragged_do_T,
                 self.ragged_do_f16,
+                self.key_mask,
             )
             if t is not None
         ]
