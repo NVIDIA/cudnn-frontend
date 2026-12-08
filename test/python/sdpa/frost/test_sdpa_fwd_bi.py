@@ -1298,6 +1298,36 @@ def test_fp8_kv_descales_default_heuristics_numerics():
         assert worst_o < 2e-2 and worst_lse < 1e-4, (run.g.get_plan_name_at_index(plan), worst_o, worst_lse)
 
 
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+def test_fp8_kv_descales_packed_thd_split_numerics():
+    """Without the note, long paged THD prefixes take the packed THD split; its plans carry descale_v into every split's
+    partial O and agree with FP64 over the descaled K / V, also after descale_v is rewritten between launches."""
+    dtype, d = torch.bfloat16, 128
+    dk, dv = _DESCALE
+    reqs = _problem(dtype, d, lengths=(4096, 2050), kv_dtype=torch.float8_e4m3fn)
+    segments = [(0, 4096 - 17, 4096), (1, 2050 - 18, 2050)]
+    run = _thd(reqs, segments, d, dtype, page=64, descale=_DESCALE, bi=False)
+    split = [p for p in run.plans if run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.SPLIT_KV, 1) > 1]
+    assert split, [run.g.get_plan_name_at_index(p) for p in run.plans]
+    g = H_Q // H_KV
+    exact = {}
+    for r, lo, kv in segments:
+        q, k, v = (x.double() for x in reqs[r])
+        s = torch.einsum("qhd,khd->hqk", q[lo:kv], (k * dk).repeat_interleave(g, 1)) / math.sqrt(d)
+        s = s.masked_fill(torch.arange(kv, device="cuda")[None, :] > torch.arange(lo, kv, device="cuda")[:, None], -torch.inf)
+        lse = s.logsumexp(-1)
+        o = torch.einsum("hqk,khd->qhd", torch.exp(s - lse[..., None]), (v * dv).repeat_interleave(g, 1))
+        exact.update({(r, lo + j): (o[j], lse[:, j]) for j in range(kv - lo)})
+    for value in (dv, 0.6):
+        _descale_bufs(run)[1].fill_(value)
+        for plan in split:
+            rows = run.launch(plan)
+            worst_o = max((o.double() - exact[key][0] * (value / dv)).abs().max().item() for key, (o, _) in rows.items()) / value
+            worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
+            assert worst_o < 2e-2 and worst_lse < 1e-4, (run.g.get_plan_name_at_index(plan), value, worst_o, worst_lse)
+
+
 def _descale_graph(case):
     """A small dense graph declaring descales in one way the class refuses."""
     d = 128
