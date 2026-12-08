@@ -82,7 +82,7 @@ class Gdn2Config:
 
 
 @dataclass(frozen=True)
-class GdpConfig:
+class GatedDeltaProductConfig:
     num_householder: int = 1
     output_final_state: bool = False
     scale: float | None = None
@@ -117,7 +117,7 @@ class Residual:
     primals: tuple
     checkpoints: jax.Array | None
     pre_gate: jax.Array | None
-    config: KdaConfig | GdnConfig | Gdn2Config | GdpConfig | Mamba2Config
+    config: KdaConfig | GdnConfig | Gdn2Config | GatedDeltaProductConfig | Mamba2Config
 
 
 class DeltaGradients(NamedTuple):
@@ -272,7 +272,7 @@ GDN2 = Family(
 )
 GDP = Family(
     "gdp",
-    GdpConfig,
+    GatedDeltaProductConfig,
     ("q", "k", "v", "g", "beta", "cu_seqlens", "initial_state", "a_log", "dt_bias"),
     ("dQ", "dK", "dV", "dG", "dBeta", "d_initial_state", "d_a_log", "d_dt_bias"),
     DeltaGradients,
@@ -977,7 +977,7 @@ def gated_delta_product_fwd(
     gate_domain="log",
 ):
     """Return ``(output, final_state_or_None, residual)``; see the JAX linear-attention guide."""
-    config = GdpConfig(
+    config = GatedDeltaProductConfig(
         num_householder=num_householder,
         output_final_state=output_final_state,
         scale=scale,
@@ -1028,7 +1028,7 @@ def gated_delta_product(
     Options are static under jit. Forward AD, higher derivatives, vmap and
     distributed execution are not supported.
     """
-    config = GdpConfig(
+    config = GatedDeltaProductConfig(
         num_householder=num_householder,
         output_final_state=output_final_state,
         scale=scale,

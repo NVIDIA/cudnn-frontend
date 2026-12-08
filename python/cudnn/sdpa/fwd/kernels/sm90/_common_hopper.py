@@ -174,8 +174,8 @@ def rescale_output(output, factors: cutlass.Vector):
 
 
 @cute.jit
-def store_fragment(words: cutlass.Vector, region: cutlass.Array, tid):
-    """Store one m64 fragment to SW128 slabs with ``stmatrix.x4``.
+def store_fragment(words: cutlass.Vector, region: cutlass.Array, tid, column0: cutlass.Constexpr = 0):
+    """Store one m64 fragment to SW128 slabs with ``stmatrix.x4``, from tile column ``column0`` (a multiple of 16).
 
     All 128 lanes participate; four packed words per lane cover one 16x16 warp
     tile. The caller owns conversion, readiness, and proxy publication.
@@ -183,7 +183,7 @@ def store_fragment(words: cutlass.Vector, region: cutlass.Array, tid):
     for block in cutlass.range_constexpr(words.shape[0] // 4):
         lane = tid % cute.arch.WARP_SIZE
         row = 16 * (tid // cute.arch.WARP_SIZE) + lane % 8 + 8 * ((lane // 8) % 2)
-        column = 16 * block + 8 * (lane // 16)
+        column = column0 + 16 * block + 8 * (lane // 16)
         offset = (column // 64) * 4096 + row * 64 + swizzle_xor_128b(row, column % 64)
         prims.stmatrix(region.data_ptr() + offset, words[4 * block : 4 * block + 4], prims.MMALayout.ROW)
 
@@ -227,6 +227,20 @@ def normalize_row(anchor, scale, scale_log2, total, scale_mode: cutlass.Constexp
                 cutlass.Float64(anchor) * cutlass.Float64(scale) + cutlass.Float64(cute.math.log2(total, fastmath=True)) * cutlass.Float64(LN2)
             )
     return inv, value
+
+
+@cute.jit
+def score_row(anchor, scale, total, scale_mode: cutlass.Constexpr):
+    """Return the natural-unit ``(score_max, score_sum_exp)`` of a row; a keyless row returns ``(-inf, 0)``.
+
+    ``anchor`` is the exact raw-score extremum and ``total`` the row's sum of ``exp(scale * (s - anchor))``, so
+    ``Stats == score_max + ln(score_sum_exp)``. A zero scale scores every key 0.
+    """
+    smax, ssum = cutlass.Float32(-cutlass.Float32.inf), cutlass.Float32(0.0)
+    if total > cutlass.Float32(0.0):
+        ssum = total
+        smax = cutlass.Float32(0.0) if cutlass.const_expr(scale_mode == SCALE_ZERO) else cutlass.Float32(cutlass.Float64(anchor) * cutlass.Float64(scale))
+    return smax, ssum
 
 
 @cute.jit

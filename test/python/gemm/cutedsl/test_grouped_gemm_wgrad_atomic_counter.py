@@ -532,6 +532,256 @@ def test_counter_clustered_exhaustion_stress(monkeypatch, precision, config):
 
 
 # ---------------------------------------------------------------------------
+# Caller-owned scheduler_counter (BF16 kernel class; the wrapper does not take one)
+# ---------------------------------------------------------------------------
+
+
+# The wide kernel's 256 x 512 tile per CTA pair; its dW bytes are the stock 256 x 256 kernel's.
+WIDE_CONFIG = ((256, 512), (2, 1))
+
+
+def _bf16_kernel(config, *, counter=True, **options):
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad_wide import MoEGroupedGemmWgradWideBF16Kernel
+
+    tile, cluster = config
+    if config == WIDE_CONFIG:
+        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+            pytest.skip("The wide BF16 wgrad is SM100/SM103/SM107 only")
+        return MoEGroupedGemmWgradWideBF16Kernel(expert_cnt=len(BF16_GROUPS), atomic_counter_claim=counter, **options)
+    return MoEGroupedGemmWgradBF16Kernel(
+        use_2cta_instrs=tile[0] == 256,
+        mma_tiler_mn=tile,
+        cluster_shape_mn=cluster,
+        expert_cnt=len(BF16_GROUPS),
+        atomic_counter_claim=counter,
+        **options,
+    )
+
+
+def _compile_bf16_kernel(kernel, problem, workspace, clusters, scheduler_counter):
+    """Dense output, compiled as the wrapper does, plus ``scheduler_counter``."""
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack, make_fake_stream
+
+    def operand(tensor, align):
+        return from_dlpack(tensor, assumed_align=align, enable_tvm_ffi=True)
+
+    return cute.compile(
+        kernel,
+        operand(problem["a"], 16),
+        operand(problem["b"], 16),
+        operand(problem["output"], 16),
+        operand(problem["offsets"], 4),
+        operand(workspace, 128),
+        clusters,
+        make_fake_stream(use_tvm_ffi_env_stream=False),
+        None,
+        operand(scheduler_counter, 4) if isinstance(scheduler_counter, torch.Tensor) else scheduler_counter,
+        options="--enable-tvm-ffi",
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("config", L0_CONFIGS + [WIDE_CONFIG], ids=_config_id)
+def test_caller_scheduler_counter_bf16(config):
+    """With a caller's scheduler_counter the clusters claim from it and the helper kernel never resets it: a launch
+    claims the tiles from the counter's value to the end of the tile list, and each cluster takes one final empty
+    claim, so the counter ends at tiles + clusters. Launches that share the counter split one tile list, and the bytes
+    equal CLC's. The workspace counter is neither reset nor claimed from."""
+    import cutlass
+    from cuda.bindings import driver as cuda
+
+    problem = _problem("bf16")
+    expected = snapshot({"wgrad": _bf16_wrapper(problem, ((256, 256), (2, 1)) if config == WIDE_CONFIG else config, counter=False)})
+    _, (cluster_m, cluster_n) = config
+    clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster_m * cluster_n)
+    tiles = _cluster_tiles(config, len(BF16_GROUPS), M, N)
+    expert_tiles = _cluster_tiles(config, 1, M, N)
+    kernel = _bf16_kernel(config)
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+    workspaces = [torch.full((kernel.get_workspace_bytes(),), 0xA5, dtype=torch.uint8, device="cuda") for _ in range(2)]
+    poison = workspaces[0].clone()
+    compiled = _compile_bf16_kernel(kernel, problem, workspaces[0], clusters, counter)
+    current = torch.cuda.current_stream()
+
+    def launch(output, workspace, stream):
+        compiled(problem["a"], problem["b"], output, problem["offsets"], workspace, cuda.CUstream(stream.cuda_stream), None, counter)
+
+    def claims():
+        torch.cuda.synchronize()
+        return int(counter.item())
+
+    # From zero, one launch claims every tile.
+    output = torch.full_like(problem["output"], float("nan"))
+    launch(output, workspaces[0], current)
+    assert claims() == tiles + clusters
+    assert_bitwise({"wgrad": output}, expected, "caller counter vs CLC")
+
+    # Not reset: every claim is past the last tile, so nothing is written.
+    output.fill_(float("nan"))
+    launch(output, workspaces[0], current)
+    assert claims() == tiles + 2 * clusters
+    assert torch.isnan(output).all(), "a launch on an exhausted caller counter wrote tiles"
+
+    # Preset to the first tile of expert 2: experts 0 and 1 stay unwritten.
+    counter.fill_(2 * expert_tiles)
+    launch(output, workspaces[0], current)
+    assert claims() == tiles + clusters
+    assert torch.isnan(output[:2]).all(), "tiles in front of the caller counter's value were written"
+    assert_bitwise({"wgrad": output[2:]}, {"wgrad": expected["wgrad"][2:]}, "caller counter from expert 2 vs CLC")
+
+    # One reset shared by two launches on two streams: each tile is written by exactly one of them.
+    counter.zero_()
+    outputs = [torch.full_like(problem["output"], float("nan")) for _ in range(2)]
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    for output, workspace, stream in zip(outputs, workspaces, streams):
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            launch(output, workspace, stream)
+    for stream in streams:
+        current.wait_stream(stream)
+    assert claims() == tiles + 2 * clusters
+    written = [~torch.isnan(output) for output in outputs]
+    assert torch.equal(written[0] ^ written[1], torch.ones_like(written[0])), "a tile was written by both launches or by neither"
+    merged = torch.where(written[0], outputs[0], outputs[1])
+    assert_bitwise({"wgrad": merged}, expected, "two launches sharing a caller counter vs CLC")
+    for workspace in workspaces:
+        assert torch.equal(workspace, poison), "the workspace counter was written"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("use_pdl", [False, True], ids=["no_pdl", "pdl"])
+def test_wide_caller_scheduler_counter_launches_one_kernel(use_pdl):
+    """The wide kernel's helper only resets the workspace counter, so with a caller's scheduler_counter it is not
+    launched: one kernel per call. The launch still claims from the value the stream left in the counter, with or
+    without PDL."""
+    import cutlass
+    from cuda.bindings import driver as cuda
+
+    problem = _problem("bf16")
+    expected = snapshot({"wgrad": _bf16_wrapper(problem, ((256, 256), (2, 1)), counter=False)})
+    clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(2)
+    expert_tiles = _cluster_tiles(WIDE_CONFIG, 1, M, N)
+    kernel = _bf16_kernel(WIDE_CONFIG, use_pdl=use_pdl)
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+    workspace = torch.zeros(kernel.get_workspace_bytes(), dtype=torch.uint8, device="cuda")
+    compiled = _compile_bf16_kernel(kernel, problem, workspace, clusters, counter)
+    output = torch.full_like(problem["output"], float("nan"))
+
+    def launch(stream):
+        compiled(problem["a"], problem["b"], output, problem["offsets"], workspace, cuda.CUstream(stream.cuda_stream), None, counter)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph, stream=stream):
+        launch(stream)
+    raw = cuda.CUgraph(graph.raw_cuda_graph())
+    error, _, count = cuda.cuGraphGetNodes(raw, 0)
+    assert error == cuda.CUresult.CUDA_SUCCESS
+    error, nodes, count = cuda.cuGraphGetNodes(raw, count)
+    kinds = [cuda.cuGraphNodeGetType(node)[1].name for node in nodes[:count]]
+    assert kinds == ["CU_GRAPH_NODE_TYPE_KERNEL"], kinds
+    graph.reset()
+
+    # The fill runs on the launch stream just before the kernel: experts 0 and 1 stay unwritten.
+    current = torch.cuda.current_stream()
+    counter.fill_(2 * expert_tiles)
+    launch(current)
+    torch.cuda.synchronize()
+    assert torch.isnan(output[:2]).all(), "tiles in front of the caller counter's value were written"
+    assert_bitwise({"wgrad": output[2:]}, {"wgrad": expected["wgrad"][2:]}, "caller counter from expert 2 vs CLC")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("input_order", ["tensor2d", "tensor_ragged"])
+def test_caller_scheduler_counter_helper_launch_and_pdl(input_order):
+    """The helper kernel launches only when it has work: with a caller's scheduler_counter only to build the TensorRagged
+    descriptors, so not at all for dense Tensor2D operands; with the workspace counter always, to reset it. With use_pdl
+    the main kernel then waits for the kernel right before it: the helper, or the caller's own predecessor. Here that
+    predecessor is ``EarlyReleaseWriter`` resetting the counter: it releases its dependents first and reaches the counter
+    last, from a value past the last tile, so a claim in front of the wait would write nothing. The bytes equal the CLC
+    launch with use_pdl on and off, eager and replayed from a CUDA graph. The positive control (a dependent copy without
+    a wait behind the same writer) shows the early start reproduces."""
+    import cutlass
+    from cuda.bindings import driver as cuda
+    from cudnn.gemm.cutedsl.grouped.moe_utils import WGradInputOrder
+    from launch_records import kernel_records
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    config = L0_CONFIGS[0]
+    order = WGradInputOrder.TensorRagged if input_order == "tensor_ragged" else WGradInputOrder.Tensor2D
+    problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=BF16_GROUPS, m=M, n=N, input_order=input_order)
+    expected = snapshot({"wgrad": _bf16_wrapper(problem, config, counter=False, input_order=input_order)})
+    _, (cluster_m, cluster_n) = config
+    clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster_m * cluster_n)
+    counter_buf = torch.zeros((1 << 20) + 1, dtype=torch.int32, device="cuda")
+    counter = counter_buf[-1:]
+    reset = torch.zeros_like(counter_buf)
+    exhausted = torch.full_like(counter_buf, _cluster_tiles(config, len(BF16_GROUPS), M, N))
+
+    def compiled(use_pdl, scheduler_counter):
+        kernel = _bf16_kernel(config, input_order=order, use_pdl=use_pdl)
+        workspace = torch.zeros(kernel.get_workspace_bytes(), dtype=torch.uint8, device="cuda")
+        fn = _compile_bf16_kernel(kernel, problem, workspace, clusters, scheduler_counter)
+
+        def launch(output):
+            stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+            fn(problem["a"], problem["b"], output, problem["offsets"], workspace, stream, None, scheduler_counter)
+
+        return launch
+
+    plain, pdl, own_counter = compiled(False, counter), compiled(True, counter), compiled(False, None)
+    output = torch.full_like(problem["output"], float("nan"))
+    helper = 1 if input_order == "tensor_ragged" else 0
+    for name, launch, helpers in (("caller counter", plain, helper), ("caller counter, use_pdl", pdl, helper), ("workspace counter", own_counter, 1)):
+        records = kernel_records(lambda: launch(output))
+        if not records:
+            pytest.skip("the profiler recorded no kernel launch on this node")
+        assert len(records) == 1 + helpers, f"{name}: {[r.name for r in records]}"
+
+    writer = EarlyReleaseWriter(torch.device("cuda"), passes=1)
+    unwaited = DependentCopy(torch.device("cuda"), wait=False)
+    seen = torch.empty_like(counter_buf)
+    chains = {"plain": lambda: (writer(reset, counter_buf), plain(output)), "use_pdl": lambda: (writer(reset, counter_buf), pdl(output))}
+
+    def control():
+        writer(reset, counter_buf)
+        unwaited(counter_buf, seen)
+
+    def run(chain):
+        counter_buf.copy_(exhausted)
+        output.fill_(float("nan"))
+        torch.cuda.synchronize()
+        chain()
+        torch.cuda.synchronize()
+
+    for chain in (*chains.values(), control):  # warm every launch
+        run(chain)
+    early_starts = 0
+    for mode in ("eager", "graph"):
+        graphs = {}
+        if mode == "graph":
+            for key, chain in (*chains.items(), ("control", control)):
+                graphs[key] = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graphs[key]):
+                    chain()
+        try:
+            for _ in range(3):
+                run(graphs["control"].replay if graphs else control)
+                early_starts += not torch.equal(seen, reset)
+                for key, chain in chains.items():
+                    run(graphs[key].replay if graphs else chain)
+                    assert_bitwise({"wgrad": output}, expected, f"{key} behind a counter reset, {mode}: caller counter vs CLC")
+        finally:
+            for graph in graphs.values():
+                graph.reset()
+    if early_starts == 0:
+        pytest.skip("the outputs match, but the early start of a dependent did not reproduce on this device (a coverage gap)")
+
+
+# ---------------------------------------------------------------------------
 # API surface, sizes and rejections
 # ---------------------------------------------------------------------------
 
@@ -541,13 +791,14 @@ def test_atomic_counter_claim_api_surface():
     wrapper = inspect.signature(cudnn.grouped_gemm_wgrad_wrapper_sm100).parameters["atomic_counter_claim"]
     assert wrapper.kind is inspect.Parameter.KEYWORD_ONLY and wrapper.default is False
     init = list(inspect.signature(cudnn.GroupedGemmWgradSm100.__init__).parameters.values())
-    # Appended after input_order, so earlier positional calls keep their meaning; only the PDL options follow it.
+    # Appended after input_order, so earlier positional calls keep their meaning; only the PDL options and the streaming
+    # signal follow it.
     names = [p.name for p in init]
     at = names.index("atomic_counter_claim")
-    after = ["use_pdl", "launch_pdl_dependents_at_entry", "pdl_mode", "sample_scheduler_counter"]
+    after = ["use_pdl", "launch_pdl_dependents_at_entry", "pdl_mode", "sample_scheduler_counter", "streaming_signal_rows"]
     assert names[at - 1] == "input_order" and names[at + 1 :] == after
     assert all(p.default is False for p in init[at : at + 3])
-    assert init[at + 3].default == "wait_at_start" and init[at + 4].default is None
+    assert init[at + 3].default == "wait_at_start" and init[at + 4].default is None and init[at + 5].default == 0
     counter = inspect.signature(cudnn.grouped_gemm_wgrad_wrapper_sm100).parameters["scheduler_counter_tensor"]
     assert counter.kind is inspect.Parameter.KEYWORD_ONLY and counter.default is None
     size = inspect.signature(cudnn.get_grouped_gemm_wgrad_workspace_size_sm100).parameters["atomic_counter_claim"]
@@ -605,6 +856,30 @@ def test_atomic_counter_claim_rejections(precision):
             _class_execute(precision, op, problem, torch.empty_like(problem["output"]), short)
     else:
         assert op._implementation._scratch_nbytes == default_op._implementation._scratch_nbytes + 4
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("config", [((128, 128), (1, 1)), WIDE_CONFIG], ids=_config_id)
+@pytest.mark.parametrize(
+    "counter, dtype, shape",
+    [(False, torch.int32, (1,)), (True, torch.int64, (1,)), (True, torch.int32, (0,)), (True, torch.int32, (2,)), (True, torch.int32, None)],
+    ids=["without_claim", "int64", "empty", "two_elements", "dynamic_shape"],
+)
+def test_scheduler_counter_rejections(config, counter, dtype, shape):
+    """A caller's scheduler_counter needs atomic_counter_claim, int32 and a static shape of one element (every claim adds
+    to it); the kernel refuses it when it traces."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_fake_tensor
+
+    problem = make_grouped_gemm_wgrad_bf16_problem(m=256, n=256)
+    workspace = torch.zeros(128, dtype=torch.uint8, device="cuda")
+    if shape is None:
+        scheduler_counter = make_fake_tensor(cutlass.Int32, (cute.sym_int(),), stride=(1,), assumed_align=4)
+    else:
+        scheduler_counter = torch.zeros(shape, dtype=dtype, device="cuda")
+    with pytest.raises(ValueError, match="scheduler_counter"):
+        _compile_bf16_kernel(_bf16_kernel(config, counter=counter), problem, workspace, 1, scheduler_counter)
 
 
 @pytest.mark.L0

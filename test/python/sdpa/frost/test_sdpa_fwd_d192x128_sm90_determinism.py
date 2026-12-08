@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM90 D192/V128 forward (engine 20572) O/Stats repeatability and batch invariance; backward is unsupported.
+"""SM90 D192/V128 forward (engine 20579) O/Stats repeatability and batch invariance; backward is unsupported.
 
 Fixed plans are compared within one GPU/compiler/runtime. No cross-runtime byte identity is claimed, and no golden is
 recorded. The query and key tails are partial tiles of the 128 x 96 tile; the ``lengths`` cases give each request its

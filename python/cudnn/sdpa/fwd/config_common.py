@@ -26,6 +26,7 @@ from cudnn.frost.tile_dsl.constants import (
     SCHED_LPT,
     SCHED_LPT_L2,
     SCHED_NATURAL,
+    DTYPE_KV_NVFP4,
 )
 
 
@@ -104,6 +105,8 @@ class TemplateParams:
     # pack_gqa_group_size); ``qh_per_kh`` is always the graph's GQA ratio.
     pack_gqa: bool = False
     qh_per_kh: int = 1
+    # The half D128 decode tile packs the whole group; True selects the divisor form instead (decode_tile_packs_whole).
+    pack_g_divisor: bool = False
     # KV split: each Q tile's KV loop range is cut into ``split_kv`` contiguous
     # chunks, each run as its own persistent tile writing a partial (O, LSE)
     # that kernels/sm100/split_combine.py reduces.  1 = off (byte-identical
@@ -383,6 +386,29 @@ class TemplateParams:
     # template-key field: the mask band and the empty-row geometry are traced from it.  Read by the SM100 MXFP8 d128
     # body only (kernels/sm100/d128_mxfp8_multi_q/kernel.py); _validate_params refuses it everywhere else.
     causal_exclude_own_block: int = 0
+    # The batch-invariant class (APPENDED; the graph's BATCH_INVARIANT numerical note): 1 = a row's bits depend only on its own
+    # inputs -- absolute 512-key chunks merged in order, pinned rounding, one exp2 form per head dim. Served by the SM100 half
+    # single-Q (D64 / D128) and D256 lookahead bodies; _validate_params refuses it elsewhere. 0 renders every record
+    # byte-identically.
+    batch_invariant: int = 0
+    # The batch-invariant D256 prefill's merged-O scratch: one slot per SM (the device's SM count); 0 elsewhere.
+    bi_om_slots: int = 0
+    # FP8 K/V's per-tensor V descale (APPENDED; the graph's descale_v): 1 = the host takes an FP32 ``o_scale`` that multiplies
+    # O before its one rounding. Read by the SM100 half single-Q body over mixed FP8 K/V only; 0 renders every record
+    # byte-identically.
+    o_scale: int = 0
+    # The batch-invariant class's per-row key mask (APPENDED; the graph input ``key_mask``): 1 = every walked tile ANDs the
+    # row's keep words into its mask. Served by the SM100 half single-Q (D64 / D128) and swap-AB bodies over dense or padded
+    # queries.
+    key_mask: int = 0
+    # NVFP4 K/V's V block scales in the 4-token in-page swizzle (APPENDED; the graph's block_descale_v_layout=
+    # "token_swizzle_4"): 1 = the load warp undoes the swizzle while staging the scales. Paged NVFP4 only; 0 renders every
+    # record byte-identically.
+    v_sf_swizzle: int = 0
+    # FP32 per-(token, KV head) K / V scales over FP8 K/V (APPENDED; the graph's per-key descale_k / descale_v): 1 = the load
+    # warp stages each tile's scales, the score of key k is mul(s_k, ks_k) and its PV operand cvt(mul(p_k, vs_k)). SM100
+    # half single-Q body only; 0 renders every record byte-identically.
+    kv_scale_th: int = 0
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -403,6 +429,12 @@ _D512_2X2_TILE_M = 64
 def _validate_params(
     flavor: str, k: TemplateParams, *, scale_prefolded_wired: bool = False, d512_partial_pack_wired: bool = False, d512_paged_2x2_wired: bool = False
 ) -> None:
+    if k.v_sf_swizzle and not (k.dtype_kv == DTYPE_KV_NVFP4 and k.paged_kv):
+        raise ValueError("v_sf_swizzle (the 4-token NVFP4 V scale layout) needs paged NVFP4 K/V")
+    if k.kv_scale_th and (k.dtype_kv not in (0, 1) or k.o_scale):
+        raise ValueError("kv_scale_th (per-key K / V scales) needs FP8 K/V storage and no o_scale")
+    if k.o_scale and k.dtype_kv == -1:
+        raise ValueError("o_scale (the V descale of low-bit K/V) needs low-bit K/V storage (dtype_kv)")
     if k.qsa_block_topk or k.qsa_block_size or k.qsa_softmax_groups:
         # The loader routes an index-list record (qsa_block_topk != 0) to the cc 10.7 sparse kernel
         # (config_sm107.make_cfg_d256_sparse); a dense template must never consume one -- it would read K/V densely and
@@ -415,8 +447,9 @@ def _validate_params(
     if k.dtype_qkv not in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16):
         raise ValueError(f"{flavor}: DTYPE_QKV must be E4M3/E5M2/BF16/FP16 (0..3); got {k.dtype_qkv}")
     fp8 = k.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2)
-    if k.dtype_kv != -1 and not (flavor == "d128" and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)):
-        raise ValueError(f"{flavor}: independent FP8 KV storage is wired only on the half-input d128 pipeline")
+    mixed_kv_flavor = flavor == "d128" or (flavor == "d64" and k.batch_invariant and k.cta_mma == 1)
+    if k.dtype_kv != -1 and not (mixed_kv_flavor and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4)):
+        raise ValueError(f"{flavor}: independent FP8 KV storage is wired only on the half-input d128 pipeline (and the batch-invariant d64 single-Q body)")
     if fp8 and flavor not in ("d64", "d128", "d192", "d256", "d512"):
         raise ValueError(f"{flavor}: FP8/MXFP8 inputs (DTYPE_QKV 0/1) are only supported on d64, d128, d192, d256, and d512")
     if k.softmax_f16 and not fp8:
@@ -427,6 +460,15 @@ def _validate_params(
         raise ValueError(f"{flavor}: softmax_scale_prefolded is served by the cc 10.7 kernels only (this line applies the scale in-kernel)")
     if k.pv_bf16 and (not fp8 or flavor not in ("d128", "d192")):
         raise ValueError(f"{flavor}: pv_bf16 is an experimental MXFP8 D128/D192 specialization")
+    bi_body = (k.cta_mma == 1 and flavor in ("d64", "d128")) or (k.cta_mma == 2 and flavor == "d256")
+    # FP8 K/V is widened exactly into the single-Q body's half KV ring; the lookahead body takes uniform half K/V only.
+    bi_kv = k.dtype_kv == -1 or (k.cta_mma == 1 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4))
+    if k.batch_invariant and not (bi_body and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and bi_kv):
+        raise ValueError(
+            f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V) and lookahead (D256, half K/V) bodies"
+        )
+    if k.key_mask and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and not k.thd_varlen and k.dtype_kv == -1):
+        raise ValueError(f"{flavor}: key_mask is served by the batch-invariant single-Q and swap-AB bodies over dense or padded queries and half K/V")
     if k.causal_exclude_own_block:
         # The one body that reads the field is the MXFP8 d128 prefill (dense, unpadded, unpaged).
         if k.causal_exclude_own_block != 32:
@@ -542,11 +584,12 @@ def _validate_params(
                 )
                 or (flavor == "d256" and k.paged_kv and k.cta_mma == 2)
                 or (flavor == "d512" and k.d_flavor == 576 and k.cta_mma == 2)
+                or (flavor == "d512" and k.paged_kv and k.cta_mma == 2 and k.split_kv == 1)
             )
         ):
             raise ValueError(
                 f"{flavor}: THD PackGQA requires half d128 cga2 unsplit/cga1 split, half d64 cga1/2 unsplit or cga1 split, "
-                "paged half d256 cga2, or native half d576 cga2"
+                "paged half d256 cga2, paged half d512 cga2 unsplit, or native half d576 cga2"
             )
     if k.ragged_q:
         # The decode tile's ragged-Q leg (sm100/d128_f16_single_q/kernel.py): dense grid
@@ -678,6 +721,13 @@ def rescale_threshold(dtype_qkv: int, *, fp8_p: bool = True) -> float:
     if dtype_qkv == 0 and fp8_p:
         return 0.75
     return 4.0 if dtype_qkv <= 1 else 8.0
+
+
+def decode_tile_packs_whole(b: int, h_kv: int, windowed: bool, sm_count: int) -> bool:
+    """Whether the SM100 / SM103 half D128 decode tile packs a whole GQA group (else the divisor form, ``pack_g_divisor``).
+    Every graph but a windowed launch below one wave (``b x h_kv < SM count``): there the window bounds a short walk and
+    the divisor form's more, narrower CTAs (their dead softmax warps skipped) lead."""
+    return not (windowed and b * h_kv < sm_count)
 
 
 def pack_gqa_group_size(qh_per_kh: int, tile_m: int = 128, *, partial: bool = False, requires_divisible: bool = True) -> int:

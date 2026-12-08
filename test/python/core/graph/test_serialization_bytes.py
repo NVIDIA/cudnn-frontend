@@ -49,16 +49,17 @@ class BytesSubclass(bytes):
 
 @pytest.mark.parametrize("payload_type", [list, tuple, bytes, BytesSubclass])
 @pytest.mark.parametrize("handle_form", ["implicit", "positional", "keyword"])
-def test_deserialize_bytes_executes(serialized_conv, cudnn_handle, payload_type, handle_form):
+@pytest.mark.parametrize("run_warmup", [True, False])
+def test_deserialize_bytes_executes(serialized_conv, cudnn_handle, payload_type, handle_form, run_warmup):
     graph, x, w, y = serialized_conv
     payload = payload_type(graph.serialize())
     restored = cudnn.pygraph(handle=cudnn_handle)
     if handle_form == "positional":
-        restored.deserialize(cudnn_handle, payload, enforce_precompiled=True)
+        restored.deserialize(cudnn_handle, payload, enforce_precompiled=True, run_warmup=run_warmup)
     elif handle_form == "keyword":
-        restored.deserialize(handle_=cudnn_handle, pyobj=payload, enforce_precompiled=True)
+        restored.deserialize(handle_=cudnn_handle, pyobj=payload, enforce_precompiled=True, run_warmup=run_warmup)
     else:
-        restored.deserialize(payload, enforce_precompiled=True)
+        restored.deserialize(payload, enforce_precompiled=True, run_warmup=run_warmup)
     stream = torch.cuda.ExternalStream(cudnn.get_stream(cudnn_handle))
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):

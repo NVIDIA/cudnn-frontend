@@ -257,6 +257,13 @@ def test_origins_rebind_and_replay(monkeypatch, dt, token_major, surface):
     check_origins_rebind_and_replay(monkeypatch, dt, token_major, surface)
 
 
+def _workspace_16b(nbytes):
+    """A valid caller workspace that is 16-B aligned but not 64-B aligned; a plan rounds its own carve base."""
+    raw = torch.empty(nbytes + 512, dtype=torch.uint8, device="cuda")
+    start = 256 + (16 - raw.data_ptr()) % 256
+    return raw[start : start + nbytes]
+
+
 def check_origins_rebind_and_replay(
     monkeypatch,
     dt,
@@ -288,7 +295,7 @@ def check_origins_rebind_and_replay(
     else:
         plan, execute = make_graph(p, token_major, cudnn_handle, deterministic=deterministic, engine=engine)
         ws_bytes = plan.get_workspace_size()
-    p["ws"] = torch.empty(ws_bytes, dtype=torch.uint8, device="cuda")
+    p["ws"] = _workspace_16b(ws_bytes)
     poison(p)
     p["snapshots"] = snapshots(p)
     execute(p)
@@ -304,7 +311,7 @@ def check_origins_rebind_and_replay(
     try:
         for binding in range(2):
             p = payload(dt, token_major, (257, 93, 128), (383, 129, 267), binding, surface == "standalone" and bool(binding))
-            p["ws"] = torch.empty(ws_bytes, dtype=torch.uint8, device="cuda")
+            p["ws"] = _workspace_16b(ws_bytes)
             poison(p)
             p["snapshots"] = snapshots(p)
             stream.wait_stream(torch.cuda.current_stream())
@@ -363,11 +370,12 @@ def test_origin_integer_types_separate_compiled_artifacts(monkeypatch, tmp_path,
     """Offset width changes the compiled pointer ABI even when every stride/multiplier is identical."""
     from cudnn.frost import compiled_cache
 
-    previous_cache = compiled_cache.get_cache_dir()
     monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_COMPILED_CACHE", "0")
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE_INPROCESS_MEMO", "1")
     compiled_cache.clear_memo()
-    compiled_cache.set_cache_dir(tmp_path)
+    # Patch the override itself so teardown restores "no override": set_cache_dir(get_cache_dir()) would pin the
+    # resolved root and hide every later test's $CUDNN_FRONTEND_COMPILED_CACHE.
+    monkeypatch.setattr(compiled_cache, "_dir_override", tmp_path)
     second_dtype = torch.int64 if first_dtype == torch.int32 else torch.int32
     plans, payloads, entries = [], [], []
     captures = []
@@ -422,4 +430,3 @@ def test_origin_integer_types_separate_compiled_artifacts(monkeypatch, tmp_path,
         for capture in captures:
             capture.reset()
         compiled_cache.clear_memo()
-        compiled_cache.set_cache_dir(previous_cache)

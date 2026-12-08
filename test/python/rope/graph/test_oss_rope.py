@@ -80,7 +80,7 @@ def test_rope_sdpa_smoke():
     K_rot = graph.rope(input=K, freqs=FREQS, name="RoPE_K")
     K_rot.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_dim([B, H, S, D]).set_stride(bhsd_stride)
 
-    O, stats = graph.sdpa(q=Q_rot, k=K_rot, v=V, is_inference=True, name="SDPA")
+    O, stats = graph.sdpa(q=Q_rot, k=K_rot, v=V, generate_stats=False, name="SDPA")
     O.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_dim([B, H, S, D]).set_stride(bhsd_stride)
     if stats is not None:
         stats.set_output(True).set_data_type(cudnn.data_type.FLOAT)
@@ -118,7 +118,7 @@ def _run_rope_sdpa(B, H_q, H_k, S_q, S_kv, D, output_scale_q, output_scale_k, at
     K_rot = graph.rope(input=K, freqs=FREQS, output_scale=output_scale_k, name="RoPE_K")
     K_rot.set_data_type(cudnn_dtype).set_dim(list(k.shape)).set_stride(list(k.stride()))
 
-    O, _ = graph.sdpa(q=Q_rot, k=K_rot, v=V, is_inference=True, attn_scale=attn_scale, name="SDPA")
+    O, _ = graph.sdpa(q=Q_rot, k=K_rot, v=V, generate_stats=False, attn_scale=attn_scale, name="SDPA")
     O.set_output(True).set_data_type(cudnn_dtype).set_dim([B, H_q, S_q, D]).set_stride(list(q.stride()))
     graph.build([cudnn.heur_mode.A])
 

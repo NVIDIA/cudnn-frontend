@@ -42,6 +42,8 @@ from .graph_types import NodeType, Tensor, byte_size as _byte_size, describing_t
 from .nodes import Node, _row_major_stride
 
 _LOG = logging.getLogger("cudnn.pygraph")
+# Share of a GPU's memory above which a built plan's workspace makes an SDPA graph's default walk try the later entries first.
+_WORKSPACE_SOFT_SHARE = 0.5
 
 # A handle-less graph used to let the C++ PyGraph cudnnCreate a handle of its own
 # at lowering and cudnnDestroy it from the destructor: a GC-timed backend release
@@ -1676,6 +1678,25 @@ class pygraph:
             device = self._python_plan_device(handle)
         return None if device is None else device_info(device).total_memory
 
+    def _workspace_soft_cap_applies(self) -> bool:
+        """The soft cap is SDPA placement: an SDPA graph's ranked list holds a FROST plan with a small workspace behind a backend
+        plan whose deterministic workspace grows with S^2. Other graphs keep the first plan that builds."""
+        from .sdpa.graph_analyzer import _sdpa_node_and_tail
+
+        return _sdpa_node_and_tail(self)[0] is not None
+
+    def _defers_for_workspace(self, index: int, ctx: Any = None) -> bool:
+        """Whether the default walk of an SDPA graph passes over built plan ``index`` for now: with no
+        deselect_workspace_greater_than() limit, a plan whose workspace exceeds _WORKSPACE_SOFT_SHARE of its GPU's memory leaves
+        too little for the operands and the rest of the model, so a later entry that fits is preferred; the walk returns to the
+        first such plan when none builds. A select_plan() pin (strict) never reaches here."""
+        if self._workspace_limit is not None or not self._workspace_soft_cap_applies():
+            return False
+        handle = ctx.handle if ctx is not None else self._handle
+        device = self._plan_devices.get(index) if self._engine_for(self._plans[index]) is not None else None
+        cap = self._workspace_cap(handle, device)
+        return cap is not None and self.get_workspace_size_plan_at_index(index, handle) > cap * _WORKSPACE_SOFT_SHARE
+
     def _check_python_plan_workspace(self, index: int, ctx: Any = None) -> None:
         # A compiled plan is checked against the GPU it was built for: a rebuild reuses it there, whatever device is current.
         cap = self._workspace_cap(ctx.handle if ctx is not None else self._handle, self._plan_devices.get(index))
@@ -2116,6 +2137,7 @@ class pygraph:
         failures = []
         previous_index = self._plan_index
         selected_index = None
+        deferred = None  # the first built plan over the workspace soft cap, kept as the fallback
         self._is_built = False  # requalify the selection against the current filters
         for index in range(0 if build_all else previous_index, len(self._plans)):
             if index in barred:
@@ -2136,11 +2158,21 @@ class pygraph:
                 _LOG.info("plan %d declined at build time (%s); trying the next entry", index, exc)
                 continue
             if not build_all:
+                # the last entry needs no size check unless an earlier one is already waiting as the fallback
+                if not strict and (deferred is not None or index < len(self._plans) - 1) and self._defers_for_workspace(index, ctx):
+                    _LOG.info("plan %d needs over %.0f%% of the GPU's memory as workspace; trying the next entry first", index, 100 * _WORKSPACE_SOFT_SHARE)
+                    deferred = index if deferred is None else deferred
+                    continue
                 self._plan_index = index
                 self._is_built = True
                 return
             if selected_index is None or index == previous_index:
                 selected_index = index
+        if deferred is not None:
+            # Nothing within the soft cap built: rebuild the deferred plan, as later native builds changed C++'s candidate.
+            self._build_plan_at(deferred, *args, ctx=ctx, **kwargs)
+            self._plan_index, self._is_built = deferred, True
+            return
         if selected_index is not None:
             if self._engine_for(self._plans[selected_index]) is None:
                 # Each native build changes C++'s candidate. Re-select the
@@ -3109,7 +3141,7 @@ class pygraph:
 
     def deserialize(self, *args, **kwargs) -> None:
         """Deserialize a graph. This is the one genuinely ambiguous classic
-        overload -- ``(data)`` or ``(handle, data, enforce_precompiled=...)`` --
+        overload -- ``(data)`` or ``(handle, data, enforce_precompiled=..., run_warmup=...)`` --
         so it stays a passthrough. The handle can arrive as the first positional
         or as the ``handle_`` keyword (the pybind overload's name); unwrap a
         Handle to its backend int and leave the ``data`` blob (the other overload)
@@ -4883,7 +4915,7 @@ _CAPTURED_OPS = {
         # states that the caller pre-multiplied Q by attn_scale * log2(e): the
         # engine applies no softmax scale (attn_scale must stay unset); False
         # counts as unset.  Served by the cc 10.7 python engines only.
-        python_only_attrs=("softmax_precision", "attn_scale_prefolded"),
+        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "block_descale_v_layout"),
         # ``kv_mask``: a per-key mask ``(1|B, 1, 1, S_kv)`` (broadcast over the heads
         # and the query rows) the backend has no field for -- an INPUT python engines
         # fold in-kernel; a graph that binds it is python-engines-only (see
@@ -4892,7 +4924,17 @@ _CAPTURED_OPS = {
         # O = 0 and Stats = -inf, the FROST empty-row contract).  The Q/K/V dtype or
         # FLOAT: an ADDITIVE per-key vector added to the scaled scores (the models'
         # finite -1e9 fold as a value; S_kv % 8 == 0, 16-byte strides).
-        python_only_in_kwargs=("kv_mask",),
+        # ``descale_k`` / ``descale_v``: per-tensor dequantization factors of FP8 K / V
+        # (pass-by-value FLOAT (1, 1, 1, 1) scalars): the scores use
+        # attn_scale * descale_k and O is multiplied by descale_v before its one
+        # rounding.  Unset keeps the pre-folded contract (scale folded by the caller).
+        # ``key_mask``: int32 keep words ``(B, 1, S_q, W)``, one row per query token, shared by the heads: row ``(b, s)`` sees
+        # key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
+        # walk in whole 128-key tiles.  Python engines only (the SM100 batch-invariant class).
+        # ``block_descale_k`` / ``block_descale_v``: FP4_E2M1 K / V's E4M3 block scales
+        # (one per 16 elements along D); ``block_descale_v_layout`` (attr) names the
+        # V scales' in-page layout.  Rules: graph_analyzer.validate_low_bit_kv.
+        python_only_in_kwargs=("kv_mask", "descale_k", "descale_v", "key_mask", "block_descale_k", "block_descale_v"),
     ),
     "sdpa_backward": dict(
         node_type=NodeType.SDPA_BWD,

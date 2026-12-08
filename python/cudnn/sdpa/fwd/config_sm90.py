@@ -24,6 +24,7 @@ from functools import lru_cache
 from typing import NamedTuple, Optional
 
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
+from cudnn.sdpa.fwd.config_common import pack_gqa_group_size
 
 SCALE_POSITIVE = 1
 SCALE_ZERO = 0
@@ -484,6 +485,18 @@ def d128_decline(d_qk: int, d_v: int, declared: frozenset[str] = frozenset()) ->
     return None
 
 
+def declares_lengths(facts) -> bool:
+    """Whether the graph declares per-batch lengths (a padding mask, a Q trim, or seq_len / cu_seq_len tensors)."""
+    return bool(
+        facts.seq_q_trim
+        or facts.padded
+        or facts.seq_q_t is not None
+        or facts.cu_seq_q_t is not None
+        or facts.seq_kv_t is not None
+        or facts.cu_seq_kv_t is not None
+    )
+
+
 def _graph_declared(facts, pack_gqa: bool, split_kv: int) -> frozenset[str]:
     import cudnn
 
@@ -492,14 +505,7 @@ def _graph_declared(facts, pack_gqa: bool, split_kv: int) -> frozenset[str]:
         sink=facts.has_sink,
         window_left=facts.window_left,
         window_right=(facts.right_bound or 1) if facts.right_band_widening else None,
-        lengths=bool(
-            facts.seq_q_trim
-            or facts.padded
-            or facts.seq_q_t is not None
-            or facts.cu_seq_q_t is not None
-            or facts.seq_kv_t is not None
-            or facts.cu_seq_kv_t is not None
-        ),
+        lengths=declares_lengths(facts),
         pack_gqa=pack_gqa,
         paged=facts.has_paged_kv,
         split_kv=split_kv,
@@ -651,6 +657,31 @@ class TemplateParams:
     # chunks (bi_chunk_tiles). D512/D576 storage has no room for the merged accumulator, so its class folds every tile
     # into one chunk. Positive scale only; score-scale overflow is outside the class.
     batch_invariant: bool = False
+    # PackGQA packs the WHOLE group of qh_per_kh heads (packs_whole_group), appended so every earlier specialization keeps its
+    # defaults. False packs pack_group's divisor form.
+    pack_whole: bool = False
+    # Score side outputs (the graph's ``score_max`` / ``score_sum_exp`` fp32 rows, stored beside the Stats at the same
+    # row addresses): the three-warpgroup body's finalization holds the row's exact raw-score extremum and its sum
+    # relative to it. Appended so every earlier specialization keeps its defaults.
+    has_score_max: bool = False
+    has_score_sum_exp: bool = False
+
+
+# The measured whole-group band: MTP graphs (declared S_q 2-16, a THD envelope included) with equal Q/K and V head dims,
+# left-windowed or not, pack a group that does not divide the 64-row tile whole, 64 // G tokens per tile, the rows past
+# (64 // G) * G dead. A widened right band, unequal head dims and longer graphs keep the divisor pack gcd(G, 64), which leaves no
+# dead rows.
+PACK_WHOLE_S_Q = (2, 16)
+
+
+def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, right_widened: bool, tile_m: int = TILE_M) -> bool:
+    """Whether PackGQA packs the whole non-dividing group (the adapter, engines and heuristics ask this)."""
+    return 1 < qh_per_kh <= tile_m and tile_m % qh_per_kh != 0 and PACK_WHOLE_S_Q[0] <= s_q <= PACK_WHOLE_S_Q[1] and d_qk == d_v and not right_widened
+
+
+def pack_group(qh_per_kh: int, pack_whole: bool, tile_m: int = TILE_M) -> int:
+    """Heads one packed Q tile row-group holds: the whole group under ``pack_whole``, else its largest divisor of the tile."""
+    return pack_gqa_group_size(qh_per_kh, tile_m, partial=True, requires_divisible=not pack_whole)
 
 
 # Tiles per merged chunk of the batch-invariant class: 512 keys.
@@ -778,20 +809,28 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if type(params.split_kv) is not int or not 1 <= params.split_kv <= 65535:
         raise ValueError("SM90 split_kv must be an integer in [1, 65535]")
     if params.batch_invariant:
-        if flavor != D512_FLAVOR:
-            raise ValueError(f"{name} has no batch-invariant class; the three-warpgroup body serves it")
+        if flavor == D128_FLAVOR and (params.intra_wg_overlap or params.persistent or params.split_kv != 1):
+            raise ValueError(f"{name} batch-invariant placement runs the one-tile v1 loop, unsplit")
+        if flavor == D128_FLAVOR and (params.seq_q_lens_present or params.seq_kv_lens_present):
+            # Its step masks scores past kv_len but does not clear the V tail, so a NaN there would reach O.
+            raise ValueError(f"{name} batch-invariant placement serves uniform lengths only")
         if params.scale_mode != SCALE_POSITIVE or params.has_bias:
             raise ValueError(f"{name} batch-invariant class requires a positive scale and no bias")
-        if params.split_kv != 1 and (bi_chunk_tiles(params) == 0 or params.thd_varlen):
-            raise ValueError(f"{name} batch-invariant split needs merged chunks (head tile <= 256) and dense queries")
+        if params.split_kv != 1 and (bi_chunk_tiles(params) == 0 or (params.thd_varlen and not params.page_size)):
+            raise ValueError(f"{name} batch-invariant split needs merged chunks (head tile <= 256) and dense queries or paged K/V")
     if params.thd_varlen and params.split_kv > 1 and not params.page_size:
         raise ValueError("SM90 THD split-KV requires paged KV")
+    if params.has_score_max or params.has_score_sum_exp:
+        if flavor != D512_FLAVOR:
+            raise ValueError(f"{name} has no score outputs; the three-warpgroup body serves them")
+        if params.split_kv != 1 or params.page_size or params.has_bias or params.has_sink or params.batch_invariant or params.pack_gqa:
+            raise ValueError(f"{name} score outputs are served on unsplit, unpaged, unpacked plans without bias, sink or the batch-invariant class")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         raise ValueError(f"{name} requires uniform FP16 or BF16 Q/K/V/O")
-    from .config_sm100 import pack_gqa_supported
-
-    if params.qh_per_kh < 1 or (params.pack_gqa and not pack_gqa_supported(params.qh_per_kh, 1, tile_m, partial=True)):
+    if params.qh_per_kh < 1 or (params.pack_gqa and pack_group(params.qh_per_kh, params.pack_whole, tile_m) in (0, 1) and params.qh_per_kh != 1):
         raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}")
+    if params.pack_whole and not (params.pack_gqa and tile_m == TILE_M):
+        raise ValueError(f"{name} whole-group PackGQA needs pack_gqa on the 64-row tile")
     if params.sched_policy not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2):
         raise ValueError(f"{name} supports only NATURAL/LPT/LPT_L2 single-tile scheduling")
     if params.thd_varlen and params.sched_policy != SCHED_NATURAL:
@@ -809,8 +848,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         for port, entry in zip(THD_ORIGIN_PORTS, params.thd_origins):
             if entry is not None and (len(entry) != 2 or entry[0] not in (32, 64) or type(entry[1]) is not int or entry[1] < 1):
                 raise ValueError(f"{name} thd_origins[{port}] must be (32 or 64, multiplier >= 1)")
-        if params.thd_origins[4] is not None and not params.has_lse:
-            raise ValueError(f"{name} Stats origins require has_lse")
+        if params.thd_origins[4] is not None and not (params.has_lse or params.has_score_max or params.has_score_sum_exp):
+            raise ValueError(f"{name} Stats origins require has_lse or a score output")
     if params.causal and params.window_right is not None:
         raise ValueError(f"{name} plain causal is causal=True; window_right holds only a widened right bound")
     for bound_name, bound, low in (("window_left", params.window_left, 0), ("window_right", params.window_right, 1)):

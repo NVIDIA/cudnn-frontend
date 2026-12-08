@@ -197,9 +197,13 @@ from cudnn.frost.tile_dsl.tma import (
 )
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
-from cudnn.frost.tile_dsl.mask import apply_mask_chunk, MASK_NONE
+from cudnn.frost.tile_dsl.mask import apply_mask_chunk, MASK_NONE, swa_first_page
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
+    runtime_scale_log2_magnitude,
+    runtime_scale_magnitude,
+    runtime_scale_q_col,
+    runtime_scale_negate_bit,
     sdpa_operand_tensors,
     store_fp32_partial_tile_coalesced,
     make_split_helpers,
@@ -439,6 +443,10 @@ def _poll_wait(mb, phase):
     wait_poll(mb, phase, tight_iters=POLL_TIGHT_ITERS, sleep_ns=POLL_SLEEP_NS)
 
 
+# The kernel derives the sign of a runtime attn_scale itself (runtime_scale_negate_bit).
+RUNTIME_SCALE_SIGN = True
+
+
 @cute.kernel
 def _kernel(
     tma_q_desc: cutlass.GridConstant[tmap.TensorMap],
@@ -620,6 +628,15 @@ def _kernel(
     cga_arrive()
     cga_wait()
 
+    # A runtime attn_scale may be negative: BMM1 negates S for it and every per-score constant runs at |scale|. Under
+    # SCALE_PREFOLDED the argument is dead (Q carries the scale), so it decides nothing.
+    qk_negate_bit = None
+    q_col = cutlass.Int32(0)
+    if cutlass.const_expr(not SCALE_PREFOLDED):
+        qk_negate_bit = runtime_scale_negate_bit(scale_softmax_log2)
+        q_col = runtime_scale_q_col(scale_softmax_log2)
+        scale_softmax_log2 = runtime_scale_log2_magnitude(scale_softmax_log2)
+
     # Service roles form one warpgroup and must release at one common
     # instruction before branching into MMA, load, store and scheduler.
     if warp_idx >= CFG.MMA_WARP_ID:
@@ -691,6 +708,7 @@ def _kernel(
                 kv_empty_mask=kv_empty_mask,
                 cta_id_x=cta_id_x,
                 qh_per_kh=qh_per_kh,
+                qk_negate_bit=qk_negate_bit,
             )
         else:
             _mma_warp_quiet(tmem_ptr_i32, bars)
@@ -702,6 +720,7 @@ def _kernel(
         _tmaldg_warp_group(
             thd_origins=thd_origins,
             tma_q_desc=tma_q_desc,
+            q_col=q_col,
             tma_k_desc=tma_k_desc,
             tma_v_desc=tma_v_desc,
             sQ=sQ,
@@ -775,6 +794,7 @@ def _paged_load_share(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     row_off,
     d_coord,
@@ -788,7 +808,8 @@ def _paged_load_share(
 ):
     """Page-sized row boxes for this twin's column share, with unchanged pair credits.
 
-    Invalid page slots use TMA OOB zero fill while completing the full byte count.
+    Page slots past the live pages or before ``first_page_b`` (wholly before the window) use TMA OOB zero fill while
+    completing the full byte count.
     The subtile SMEM stride remains a whole K/V chunk's row extent, not box_rows.
     """
     table = cutlass.make_array_view(table_tensor)
@@ -797,7 +818,7 @@ def _paged_load_share(
         row = kv_tile * cutlass.Int32(CFG.TILE_N) + row_off + cutlass.Int32(box * box_rows)
         slot = row // cutlass.Int32(PAGE_SIZE)
         page_live = cutlass.Int32(table[batch_idx, cute.math.min(slot, last_live)])
-        valid = slot < n_pages_b
+        valid = (slot >= first_page_b) & (slot < n_pages_b)
         page = cutlass.Int32(arith.select(valid.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
         tma_load_subtiles(
             smem_tile.shifted(box * box_rows * granu_elems),
@@ -822,6 +843,7 @@ def _mixed_load_chunk(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     row_off,
     d_coord,
@@ -849,6 +871,7 @@ def _mixed_load_chunk(
             batch_idx,
             kv_head_idx,
             n_pages_b,
+            first_page_b,
             kv_tile,
             row_off,
             d_coord,
@@ -887,6 +910,7 @@ def _tma_issue_k(
     block_table_tensor,
     batch_idx,
     n_pages_b,
+    first_page_b,
     sKV_copy=None,
     mb_kv_copy=None,
     acquire: cutlass.Constexpr[bool] = True,
@@ -908,6 +932,7 @@ def _tma_issue_k(
                 batch_idx,
                 kv_head_idx,
                 n_pages_b,
+                first_page_b,
                 kv_loop,
                 row_off,
                 cutlass.Int32(dh * K_SUB_COLS),
@@ -929,6 +954,7 @@ def _tma_issue_k(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_loop,
                     row_off,
                     cutlass.Int32(dh * K_SUB_COLS) + k_share_col,
@@ -981,6 +1007,7 @@ def _tma_issue_v(
     block_table_v_tensor,
     batch_idx,
     n_pages_b,
+    first_page_b,
     sKV_copy=None,
     mb_kv_copy=None,
     acquire: cutlass.Constexpr[bool] = True,
@@ -1001,6 +1028,7 @@ def _tma_issue_v(
                 batch_idx,
                 kv_head_idx,
                 n_pages_b,
+                first_page_b,
                 kv_loop,
                 cutlass.Int32(0),
                 v_col_off + cutlass.Int32(c * V_SUB_COLS),
@@ -1022,6 +1050,7 @@ def _tma_issue_v(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_loop,
                     cutlass.Int32(0),
                     v_col_off + cutlass.Int32(c * V_SUB_COLS) + v_share_col,
@@ -1061,6 +1090,7 @@ def _tmaldg_warp_group(
     tma_q_desc,
     tma_k_desc,
     tma_v_desc,
+    q_col,
     sQ,
     sK,
     sV,
@@ -1163,9 +1193,12 @@ def _tmaldg_warp_group(
                 tma_tensormap_acquire(origin_map_ptr(o_desc_words, 3, n_batch, batch_idx))
             q_seq_off, kv_seq_off, tma_batch = cutlass.Int32(0), cutlass.Int32(0), batch_idx
         n_pages_b = cutlass.Int32(0)
+        first_page_b = cutlass.Int32(0)
         if cutlass.const_expr(PAGED_KV):
             live_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
             n_pages_b = (live_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+            live_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
+            first_page_b = swa_first_page(live_q, live_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
         read_tile_id_arrive(sched.mb_read_tile_id.subview(sched_state.idx), CGA_SIZE)
 
         if cutlass.const_expr(MAY_BE_EMPTY) and (kv_right <= kv_left):
@@ -1178,7 +1211,7 @@ def _tmaldg_warp_group(
             bars.mb_q_full.arrive(n_bytes=qTmaTransactionBytes, pred=is_leader & nvvm.elect_sync())
             tma_load_tile(
                 sQ[0],
-                tma_q(cutlass.Int32(0), q_head_idx, q_row_base + q_seq_off, tma_batch),
+                tma_q(q_col, q_head_idx, q_row_base + q_seq_off, tma_batch),
                 bars.mb_q_full.smem_ptr,
                 cta_group=CFG.CTA_MMA,
                 mcast_mask=q_mcast_mask,
@@ -1207,6 +1240,7 @@ def _tmaldg_warp_group(
                 block_table_tensor,
                 batch_idx,
                 n_pages_b,
+                first_page_b,
                 sKV_copy=sKV_copy,
                 mb_kv_copy=mb_kv_copy,
                 acquire=thd_origins is None,
@@ -1233,6 +1267,7 @@ def _tmaldg_warp_group(
                     block_table_tensor,
                     batch_idx,
                     n_pages_b,
+                    first_page_b,
                     sKV_copy=sKV_copy,
                     mb_kv_copy=mb_kv_copy,
                     acquire=thd_origins is None,
@@ -1254,6 +1289,7 @@ def _tmaldg_warp_group(
                     block_table_v_tensor,
                     batch_idx,
                     n_pages_b,
+                    first_page_b,
                     sKV_copy=sKV_copy,
                     mb_kv_copy=mb_kv_copy,
                     acquire=thd_origins is None,
@@ -1275,6 +1311,7 @@ def _tmaldg_warp_group(
                 block_table_v_tensor,
                 batch_idx,
                 n_pages_b,
+                first_page_b,
                 sKV_copy=sKV_copy,
                 mb_kv_copy=mb_kv_copy,
                 acquire=thd_origins is None,
@@ -1479,6 +1516,7 @@ def _mma_warp_group(
     kv_empty_mask,
     cta_id_x,
     qh_per_kh,
+    qk_negate_bit=None,
 ):
     tmem_alloc(tmem_ptr_i32, LAYOUT.TOTAL_COLS, CTA_GROUP_KIND)
     nvvm.barrier_cta_arrive(1, 32 * (CFG.SOFTMAX_WG_WARPS + 1))
@@ -1494,6 +1532,8 @@ def _mma_warp_group(
         m_dim=CFG.TILE_M * CFG.CTA_MMA,
         a_negate=int(PARAMS.negate_scores),
     )
+    if cutlass.const_expr(qk_negate_bit is not None):
+        idesc_qk = idesc_qk ^ qk_negate_bit
     idesc_pv = prims.Tcgen05InstrDesc.build(
         c_dtype=cutlass.Float32,
         a_dtype=STORAGE_DTYPE,
@@ -2285,12 +2325,12 @@ def _correction_warp_group(
                     _stats_base = thd_port_origin(thd_origins, 4, batch_idx, _cu_q_b) if cutlass.const_expr(thd_origins is not None) else _cu_q_b
                     lse_arr = cutlass.make_array_view(lse_tensor)
                     if cutlass.const_expr(len(lse_tensor.shape) == 2):
-                        lse_arr[_stats_base + q_row_global, head_idx] = lse  # token-major packed (T, H)
+                        lse_arr[_stats_base + q_row_global, row_head_idx] = lse  # token-major packed (T, H)
                     else:
                         if cutlass.const_expr(len(lse_tensor.shape) == 4):
-                            lse_arr[batch_idx, head_idx, q_row_global, 0] = lse  # per-batch padded Stats
+                            lse_arr[batch_idx, row_head_idx, q_row_global, 0] = lse  # per-batch padded Stats
                         else:
-                            lse_arr[cutlass.Int32(0), head_idx, _stats_base + q_row_global] = lse  # head-major packed
+                            lse_arr[cutlass.Int32(0), row_head_idx, _stats_base + q_row_global] = lse  # head-major packed
             else:
                 if q_row_global < seqlen_q:
                     lse_arr = cutlass.make_array_view(lse_tensor)

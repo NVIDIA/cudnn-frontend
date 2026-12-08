@@ -183,3 +183,75 @@ def test_d192x128_keeps_its_overlapped_loop_when_d128_turns_overlap_off(monkeypa
     o = torch.empty(1, 128, 2, _DV, dtype=q.dtype, device="cuda").transpose(1, 2)
     api = api_dsl.SdpaFwdDslSm90(q, k, v, o, scale_softmax=_SCALE)
     assert api.check_support() and api.flavor == (_DQK, _DV) and api.params.intra_wg_overlap
+
+
+def _d192_facts(**over):
+    import cudnn
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    values = dict(b=2, h_q=8, h_kv=2, s_q=512, s_kv=512, d_qk=_DQK, d_v=_DV, dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0))
+    values.update(over)
+    return SdpaGraphFacts(**values)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "extra",
+    [
+        dict(thd=True),
+        dict(has_paged_kv=True, page_size=64),
+        dict(window_left=64),
+        dict(has_sink=True),
+        dict(right_band_widening=True),
+        dict(has_dropout=True),
+        dict(has_bias=True),
+        dict(d_qk=_DQK + 8),
+    ],
+    ids=["thd", "paged", "window", "sink", "band", "dropout", "bias", "d200"],
+)
+def test_d192x128_engine_declines_what_it_does_not_serve(extra):
+    """The dedicated engine admits the dense (192, 128) graph and declines every feature its body does not implement, so those
+    graphs keep their previous plan; PackGQA and split-KV knobs decline too."""
+    from cudnn.sdpa.fwd import engines
+
+    caps = next(spec.capabilities for spec in engines.ENGINE_SPECS if spec.name == _OWNER)
+    assert engines.mismatch(caps, _d192_facts()) is None
+    assert engines.mismatch(caps, _d192_facts(**extra)) is not None
+    for knobs in (engines.SdpaFwdKnobs(pack_gqa=True), engines.SdpaFwdKnobs(split_kv=2)):
+        assert engines.mismatch(caps, _d192_facts(), knobs) is not None
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", _DTYPES, ids=["fp16", "bf16"])
+@pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
+@torch_fork_set_rng(seed=11)
+def test_d192x128_graph_api_offers_and_serves_the_engine(dtype, causal):
+    """Through the public graph API alone (no pinned family, no monkeypatch), a dense (192, 128) graph's ranked plans include
+    this engine, and selecting that plan runs it and matches the reference."""
+    import cudnn
+    from cudnn.engines import manifest
+
+    engine_id = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_OWNER]
+    io = {torch.float16: cudnn.data_type.HALF, torch.bfloat16: cudnn.data_type.BFLOAT16}[dtype]
+    b, h_q, h_kv, s = 2, 8, 2, 640
+    q, k, v = _inputs(b, h_q, h_kv, s, s, dtype)
+    o = torch.full((b, s, h_q, _DV), float("nan"), dtype=dtype, device="cuda").transpose(1, 2)
+
+    g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    tq, tk, tv = (g.tensor_like(t) for t in (q, k, v))
+    to, _ = g.sdpa(name="sdpa", q=tq, k=tk, v=tv, attn_scale=_SCALE, use_causal_mask=causal, generate_stats=False)
+    to.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride()))
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    index = next((i for i, p in enumerate(g.plans) if p.engine_id == engine_id), None)
+    assert index is not None, f"engine {engine_id} ({_OWNER}) is not among the ranked plans {names}"
+    assert names[index].startswith(_OWNER), names[index]
+    g.select_plan(index)
+    g.check_support()
+    g.build_plans()
+    workspace = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    g.execute({tq: q, tk: k, tv: v, to: o}, workspace)
+    torch.cuda.synchronize()
+    _check(o, None, q, k, v, is_causal=causal)

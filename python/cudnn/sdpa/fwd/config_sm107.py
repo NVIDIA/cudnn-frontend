@@ -342,6 +342,15 @@ def supports_paged_thd_envelope(d_shape, *, device_cc, fp8, paged):
     return device_cc == (10, 7) and not fp8 and paged and d_shape == (256, 256)
 
 
+def supports_paged_thd_pack_gqa(d_shape, *, device_cc, fp8, thd, paged, split_kv, cga=None):
+    """Unsplit half THD over page pools packs query heads on the D512 2x2 body and the shared D256 lookahead (CGA2).
+
+    ``d_shape`` is the selected flavor, so the D256 envelopes (D192/V192) pack too; ``cga`` None = some plan. The 2x2's
+    physical cluster is checked by its owner, so only the lookahead's CGA is bounded here. The row's THD pack clause,
+    the heuristics' eligibility and the standalone adapter's gate all read this (rule 8b')."""
+    return device_cc == (10, 7) and not fp8 and thd and paged and split_kv == 1 and (d_shape == (512, 512) or (d_shape == (256, 256) and cga in (None, 2)))
+
+
 # MXFP8 flavor names whose kernel body carries the FROST THD contract (the 14-arg
 # build_thd_meta_o_descs_kernel setup launch, the 4B+4 metadata, the persistent
 # claim-counter scheduler, the dead-unit O-store guard, the packed-total-clamped
@@ -2233,7 +2242,7 @@ def _validate_q_in_tmem(cfg, flavor: str) -> None:
     _validate_q_in_tmem_shared(cfg, flavor, arch=SM107_ARCH)
 
 
-def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, tile_o: int, mxfp8: bool):
+def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, tile_o: int, mxfp8: bool, pack_requires_divisible: bool = True):
     # Per-tensor FP8 D64/D128/D192, half D64/D128/D192 and MXFP8 D128 share FP32 split partials.
     if mxfp8:
         split_shapes = SM107_MXFP8_SPLIT_SHAPES
@@ -2439,7 +2448,7 @@ def _make_cfg_d128_family(params: TemplateParams, *, flavor: str, tile_k: int, t
         HAS_SINK=has_sink,
         STATS_LOG2=int(params.stats_log2),
         PACK_GQA=int(params.pack_gqa),
-        PACK_G=_pack_g(params, tile_m, partial=params.dtype_qkv > _DTYPE_E5M2),
+        PACK_G=_pack_g(params, tile_m, partial=params.dtype_qkv > _DTYPE_E5M2, requires_divisible=pack_requires_divisible or params.dtype_qkv <= _DTYPE_E5M2),
         QH_PER_KH=params.qh_per_kh,
         SPLIT_KV=params.split_kv or 1,
         SEQ_KV_LENS_PRESENT=1 if params.thd_varlen else int(params.seq_kv_lens_present),
@@ -4119,7 +4128,8 @@ def make_cfg_d256_decode(params: TemplateParams) -> Tuple[CfgD256Decode, TmaIter
     CTA per unit, nothing to schedule).  Not served by this tile, declined here so a mis-routed record
     cannot trace a silently incomplete kernel: the fused epilogue gate (no gate seams on the decode
     tile; the Rubin d256 PREFILL kernel serves gated graphs), the pre-folded softmax scale (the tile
-    applies the scale in-kernel), the d512 2x2 / d64 decode / ragged-Q records of other templates.
+    applies the scale in-kernel), the d512 2x2 / d64 decode / ragged-Q records of other templates, and the
+    SM100 batch-invariant record (``batch_invariant``), whose arithmetic the Rubin body does not carry.
     """
     flavor = _D256_DECODE_FLAVOR
     if params.epilogue_gate:
@@ -4128,6 +4138,8 @@ def make_cfg_d256_decode(params: TemplateParams) -> Tuple[CfgD256Decode, TmaIter
         raise ValueError(f"{flavor}: softmax_scale_prefolded is not wired on the decode tile (it applies the scale in-kernel)")
     if getattr(params, "mma_2x2", False) or params.decode_tile or params.ragged_q:
         raise ValueError(f"{flavor}: mma_2x2 / decode_tile / ragged_q select other templates; the d256 decode tile does not consume them")
+    if getattr(params, "batch_invariant", 0):
+        raise ValueError(f"{flavor}: the batch-invariant class is SM100 / SM103 only; the Rubin decode tile has no BI arithmetic")
     cfg, tma = _make_cfg_d256_decode_record(params, _D256_DECODE_Q_TILES_SM107)
     _validate_cfg_d256_decode_sm107(cfg, flavor)
     return cfg, tma

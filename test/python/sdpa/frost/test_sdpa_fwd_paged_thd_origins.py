@@ -19,6 +19,7 @@ pytestmark = [requires_dsl]
         pytest.param((512, 512), "float16", "mixed", "token", None, 1, False, marks=pytest.mark.L1, id="rubin_d512_2x2_fp16_mixed"),
         pytest.param((192, 192), "bfloat16", "hnd", "head", None, 1, False, marks=pytest.mark.L0, id="d192x192_paged_lookahead"),
         pytest.param((192, 192), "float16", "nhd", "token", None, 1, False, marks=pytest.mark.L1, id="d192x192_paged_lookahead_fp16"),
+        pytest.param((512, 512), "bfloat16", "nhd", "token", None, 1, True, marks=pytest.mark.L0, id="rubin_d512_2x2_packed"),
         pytest.param(256, "bfloat16", "nhd", "head", None, 1, False, marks=pytest.mark.L1, id="rubin_d256_lookahead"),
         pytest.param((576, 512), "bfloat16", "mixed", "token", 2, 1, True, marks=pytest.mark.L0, id="d576_partial_pack_mixed"),
         pytest.param((576, 512), "bfloat16", "hnd", "head", 2, 1, False, marks=pytest.mark.L0, id="d576_unpacked_hnd"),
@@ -66,6 +67,7 @@ def test_paged_thd_origins_rebind_and_capture(
     independent_table_strides=False,
     single_q=False,
     heads_override=None,
+    kv_heads_override=None,
     q_bound=None,
     batch_override=None,
     allow_sm90=False,
@@ -130,6 +132,8 @@ def test_paged_thd_origins_rebind_and_capture(
         kv_max = kv_bound
     if heads_override is not None:
         heads = heads_override
+    if kv_heads_override is not None:
+        kv_heads = kv_heads_override
     scale = d_qk**-0.5 if attention_scale is None else attention_scale
     pages_per_sequence, page_count = kv_max // page, batch * kv_max // page
     dtype = getattr(torch, dtype_name)
@@ -263,7 +267,7 @@ def test_paged_thd_origins_rebind_and_capture(
         q=nodes["q"],
         k=nodes["k"],
         v=nodes["v"],
-        is_inference=False,
+        generate_stats=True,
         attn_scale=scale,
         **mask_options,
         diagonal_band_left_bound=window_left,
@@ -288,7 +292,8 @@ def test_paged_thd_origins_rebind_and_capture(
     graph.build_operation_graph()
     if cga is None:
         graph.create_execution_plans([cudnn.heur_mode.A])
-        graph.select_plan(next(i for i in range(len(graph.plans)) if graph.get_plan_name_at_index(i).startswith(engine)))
+        names = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
+        graph.select_plan(next(i for i, n in enumerate(names) if n.startswith(engine) and (not (rubin and wide) or f"PACK_GQA={int(pack_gqa)}" in n)))
     else:
         knobs = {cudnn.knob_type.TILE_CGA_M: cga, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.PACK_GQA: int(pack_gqa)}
         if tile_n is not None:
@@ -324,6 +329,7 @@ def test_paged_thd_origins_rebind_and_capture(
         api = inspect.getclosurevars(graph._compiled_plans[graph._plan_index]._compiled.default_stream).nonlocals["api"]
         assert api._k_mod.__file__.endswith("sm107/d512_f16_2x2/kernel.py" if dim == (512, 512) else "sm100/d256_f16_lookahead/kernel.py")
         assert api._k_mod.CFG.PAGED_KV and api._k_mod.CFG.THD_VARLEN
+        assert bool(api._k_mod.CFG.PACK_GQA) == pack_gqa
         assert getattr(api, "_thd_origin_specs", None) is not None, "physical THD origins are not wired"
     elif rubin:
         import inspect
@@ -448,6 +454,17 @@ def test_paged_thd_origins_rebind_and_capture(
     finally:
         for captured, _, _ in captures:
             captured.reset()
+
+
+@pytest.mark.L0
+def test_rubin_d192x192_lookahead_packed_origins():
+    """The shared lookahead packs a D192/V192 group that divides its 128-row tile: 48/6 (the parametrized 24/2 cannot pack;
+    a head count that is a multiple of 3 keeps the wide rebinding's O offsets whole multiples of D_V)."""
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("Rubin packs THD over pages at D192/V192")
+    test_paged_thd_origins_rebind_and_capture((192, 192), "bfloat16", "mixed", "head", None, 1, True, heads_override=48, kv_heads_override=6)
 
 
 @pytest.mark.L1
