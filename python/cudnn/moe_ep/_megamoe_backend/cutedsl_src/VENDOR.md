@@ -10,21 +10,21 @@ documented in the parent backend `README.md`.
 - **Source tree**: `sources` at the repository root (formerly
   `next/sources`).
 - **Current synchronized commit**:
-  `141e289df1b724657a273da89df8887b397d5687`.
+  `08f5a3f52d3b0ef4fc67ba769748e3869ba8a804`.
 - **Discrete-weight implementation ancestor**:
   `7cc8d2eb2fb2fc9643ccd6244d6c810ed9f4341b`.
-- **Last synced**: 2026-12-07.
+- **Last synced**: 2026-12-08.
 - **Vendored subset**: the exact export closure produced for
   `RubinTrainingFwdGluMegaMoE`, `RubinTrainingBwdDgluMegaMoE`,
-  `RubinTrainingWgrad`, `BlackwellTrainingFwdGluMegaMoE`, and
+  `RubinTrainingWgrad`, `RubinTrainingCombineWgrad`, `BlackwellTrainingFwdGluMegaMoE`, and
   `BlackwellTrainingBwdDgluMegaMoE`, including the materialized source copy
   `kernel_src/rubin/custom_mix_cga_helpers.py` (from
   `kernel_src/blackwell/custom_mix_cga_helpers.py`). Adding the Blackwell
   kernels to the export leaves the Rubin and shared source bodies unchanged.
-- **Raw exported source files**: 66 (plus 21 generated package markers).
-- **Expected vendored Python files**: 87 after the local overlay.
+- **Raw exported source files**: 71 (plus 22 generated package markers).
+- **Expected vendored Python files**: 93 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `a5da6a43e096c0847ceeece777e6d751320c96cff3aae76ef68579da920c280c`.
+  `f5de8cc1bb0be68e9c3f72c4b2eb7e0bfa0e48b347096ac987ec999e78fb84d6`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -33,7 +33,7 @@ The export command, run from the upstream repository root, is:
 ```bash
 python export_src.py \
   --kernels RubinTrainingFwdGluMegaMoE RubinTrainingBwdDgluMegaMoE \
-    RubinTrainingWgrad \
+    RubinTrainingWgrad RubinTrainingCombineWgrad \
     BlackwellTrainingFwdGluMegaMoE BlackwellTrainingBwdDgluMegaMoE \
   --dst_dir <empty-directory>
 ```
@@ -43,6 +43,10 @@ The WGrad closure adds `helpers/cute_py_helpers.py`,
 `kernel_src/schedulers/wgrad_scheduler.py`, and the four
 `kernel_src/rubin/training/traditional/wgrad/block_scaled_moe_wgrad_*.py`
 modules.
+
+The Combine–WGrad export adds the six Python files under
+`kernel_src/rubin/training/mega/combine_wgrad/`. The existing source bodies
+and local capacity and row-major overlays were carried over byte for byte.
 
 The forward closure also includes `helpers/training_fwd_batch_invariant.py`.
 Upstream's `batch_invariant` and `is_inference` constructor options retain
@@ -144,7 +148,7 @@ Blackwell training MegaMoE closure.
 
 ## Synchronization procedure
 
-1. Export the five kernels listed above at the target upstream commit into an
+1. Export the six kernels listed above at the target upstream commit into an
    empty directory.
 2. Reapply every local difference listed above to the Rubin and the Blackwell
    copies, and carry over the wording-only changes to comments, docstrings
