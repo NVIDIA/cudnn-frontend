@@ -1,9 +1,8 @@
 # Fused NVFP4 Quantize-Dequantize (QDQ)
 
-**Experimental.** `cudnn.ops.nvfp4_qdq_forward`, `cudnn.ops.nvfp4_qdq_grouped_forward`,
-`cudnn.ops.nvfp4_amax_forward`, and `cudnn.ops.nvfp4_amax_grouped_forward` provide
-register-resident 1x16 NVFP4 quantize-dequantize (QDQ) and per-tensor amax reduction
-for fake quantization-aware training (fake QAT) and W4A16 reinforcement learning recipes.
+**Experimental.** `cudnn.ops.nvfp4_qdq_forward` and `cudnn.ops.nvfp4_qdq_grouped_forward`
+provide register-resident 1x16 NVFP4 quantize-dequantize (QDQ) for fake
+quantization-aware training (fake QAT) and W4A16 reinforcement learning recipes.
 
 The QDQ kernels keep the E4M3 block scale and packed E2M1 values in registers and write
 only the dequantized BF16 or FP16 tensor, avoiding intermediate FP4 and block-scale
@@ -65,14 +64,14 @@ elementwise `|dq_j - x_j|` (`MAE`) or `(dq_j - x_j)^2` (`MSE`), either in exact 
 ## Tensor contract
 
 - `input`: contiguous CUDA tensor of dtype `torch.bfloat16` or `torch.float16`, rank >= 1,
-  shape `(..., K)` with `K` a positive multiple of 16 (`nvfp4_amax*_forward` requires
-  `numel % 16 == 0`), `0 < numel <= 2^31 - 1`, and 16-byte aligned base pointer (32-byte
-  alignment selects the 256-bit vectorized `v8.u32` load/store specialization; 16-byte
-  alignment falls back to 128-bit `v4.u32`).
-- `amax`: optional 1-element FP32 CUDA tensor on `input.device`. Computed via
-  `nvfp4_amax_forward` / `nvfp4_amax_grouped_forward` when omitted.
+  shape `(..., K)` with `K` a positive multiple of 16, `0 < numel <= 2^31 - 1`, and
+  16-byte aligned base pointer (32-byte alignment selects the 256-bit vectorized `v8.u32`
+  load/store specialization; 16-byte alignment falls back to 128-bit `v4.u32`).
+- `amax`: optional 1-element FP32 CUDA tensor on `input.device`. When omitted, per-tensor
+  FP32 amax is computed internally via a fast NaN-propagating, bitwise-deterministic
+  CuTe DSL reduction kernel (zero H2D copies, CUDA-graph capture safe).
 - `out`: optional preallocated contiguous output buffer on `input.device` (exact in-place
-  `out is input` is supported for QDQ; partial or cross-expert overlap is rejected).
+  `out is input` is supported; partial or cross-expert overlap is rejected).
 - `ptr_table` (`nvfp4_qdq_grouped_forward`): optional caller-owned 1-D contiguous
   `torch.int64` CUDA tensor of length `2 * E` laid out as
   `[in_0, ..., in_{E-1}, amax_0, ..., amax_{E-1}]`. When provided for homogeneous groups,
@@ -87,21 +86,19 @@ elementwise `|dq_j - x_j|` (`MAE`) or `(dq_j - x_j)^2` (`MSE`), either in exact 
 import torch
 import cudnn
 
-# Single tensor (4over6 MSE, E4M3 max 256, FP16 candidate-error math)
+# Single tensor with automatic internal amax (4over6 MSE, E4M3 max 256, FP16 candidate-error math)
 w = torch.randn(2048, 7168, device="cuda", dtype=torch.bfloat16)
-amax = cudnn.ops.nvfp4_amax_forward(w)
 w_qdq = cudnn.ops.nvfp4_qdq_forward(
     w,
-    amax,
     use_4over6=True,
     e4m3_max=256,
     error_mode="MSE",
     error_use_fast_math=True,
 )
 
-# MoE expert group with caller-owned pointer table (single launch, CUDA-graph safe)
+# MoE expert group with precomputed amaxes and caller-owned pointer table (single launch, CUDA-graph safe)
 experts = [torch.randn(2048, 7168, device="cuda", dtype=torch.bfloat16) for _ in range(32)]
-amaxes = cudnn.ops.nvfp4_amax_grouped_forward(experts)
+amaxes = [torch.linalg.vector_norm(t, ord=float("inf"), dtype=torch.float32) for t in experts]
 ptr_table = torch.tensor(
     [t.data_ptr() for t in experts] + [a.data_ptr() for a in amaxes],
     dtype=torch.int64,
@@ -120,13 +117,10 @@ experts_qdq = cudnn.ops.nvfp4_qdq_grouped_forward(
 
 ## Guarantees
 
-- Every operation executes on PyTorch's current CUDA stream for `input.device` and
-  restores the caller's active CUDA device when operating on a non-current GPU.
+- Both operations execute on PyTorch's current CUDA stream for `input.device` and restore
+  the caller's active CUDA device when operating on a non-current GPU.
 - Bitwise repeatable across launches and scheduling pressure; QDQ output for a tensor (and
   for each 1x16 block at fixed `amax`) is invariant to group size, ordering, and neighbor
   values.
-- `nvfp4_amax_forward` and `nvfp4_amax_grouped_forward` propagate NaN deterministically as
-  canonical quiet NaN (`0x7FC00000`) and return `+0.0` (`0x00000000`) for all-negative-zero
-  inputs.
 - See the [determinism support matrix](/operations/determinism) for per-GPU verification
   status.

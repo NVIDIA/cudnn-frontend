@@ -1761,8 +1761,6 @@ cudnn.ops.nsa.selection_attention_forward_jax
 cudnn.ops.nsa.sliding_window_attention_forward
 cudnn.ops.nsa.top_k_reduction_forward
 cudnn.ops.nsa.top_k_reduction_forward_jax
-cudnn.ops.nvfp4_amax_forward
-cudnn.ops.nvfp4_amax_grouped_forward
 cudnn.ops.nvfp4_block_scale_dequantize_forward
 cudnn.ops.nvfp4_block_scale_quantize_forward
 cudnn.ops.nvfp4_qdq_forward

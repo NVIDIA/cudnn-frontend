@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Zero-tolerance, bit-exact tests for fused CuTe DSL NVFP4 QDQ and amax operations."""
+"""Zero-tolerance, bit-exact tests for fused CuTe DSL NVFP4 QDQ operations."""
 
 from __future__ import annotations
 
-from pathlib import Path
 import inspect
+from pathlib import Path
 import subprocess
 import sys
 
@@ -15,6 +15,8 @@ import torch
 
 import cudnn
 from cudnn.frost.buffers import cutedsl_requirement_error
+from cudnn.quantize.nvfp4_qdq.api import _compute_nvfp4_amax, _compute_nvfp4_amaxes_homogeneous
+from determinism_utils import assert_bitwise, assert_replays
 
 from nvfp4_qdq_reference import (
     ALL_QDQ_CONFIGS,
@@ -45,19 +47,25 @@ requires_sm10x = pytest.mark.skipif(
 )
 
 
+def _ref_amax(x: torch.Tensor) -> torch.Tensor:
+    return torch.linalg.vector_norm(x, ord=float("inf"), dtype=torch.float32)
+
+
 @pytest.mark.L0
 def test_nvfp4_qdq_exposed_through_semantic_ops_namespace():
-    expected = (
-        "nvfp4_qdq_forward",
-        "nvfp4_qdq_grouped_forward",
-        "nvfp4_amax_forward",
-        "nvfp4_amax_grouped_forward",
-    )
+    expected = ("nvfp4_qdq_forward", "nvfp4_qdq_grouped_forward")
     for name in expected:
         fn = getattr(cudnn.ops, name)
         assert inspect.isfunction(fn) and fn.__name__ == name
         assert name in cudnn.ops.__all__
-    for forbidden in ("NVFP4QDQConfig", "NVFP4QDQErrorMode", "Nvfp4Qdq", "nvfp4_qdq_wrapper"):
+    for forbidden in (
+        "nvfp4_amax_forward",
+        "nvfp4_amax_grouped_forward",
+        "NVFP4QDQConfig",
+        "NVFP4QDQErrorMode",
+        "Nvfp4Qdq",
+        "nvfp4_qdq_wrapper",
+    ):
         assert not hasattr(cudnn.ops, forbidden)
 
 
@@ -77,9 +85,9 @@ x = torch.randn(4, 16, device="cuda", dtype=torch.bfloat16)
 amax = torch.ones((), device="cuda", dtype=torch.float32)
 for fn, args in (
     (cudnn.ops.nvfp4_qdq_forward, (x, amax)),
+    (cudnn.ops.nvfp4_qdq_forward, (x,)),
     (cudnn.ops.nvfp4_qdq_grouped_forward, ([x, x], [amax, amax])),
-    (cudnn.ops.nvfp4_amax_forward, (x,)),
-    (cudnn.ops.nvfp4_amax_grouped_forward, ([x, x],)),
+    (cudnn.ops.nvfp4_qdq_grouped_forward, ([x, x],)),
 ):
     try:
         fn(*args)
@@ -104,13 +112,15 @@ def test_nvfp4_qdq_bit_exact_core_L0(dtype, shape, mode, cfg):
     device = torch.device("cuda", torch.cuda.current_device())
     x = make_test_tensor(shape, dtype, mode, device, seed=101)
     x_orig = x.clone()
-    amax = cudnn.ops.nvfp4_amax_forward(x)
-    ref_amax = torch.linalg.vector_norm(x, ord=float("inf"), dtype=torch.float32)
-    assert_bit_exact_f32(amax, ref_amax, f"amax {dtype} {shape} {mode}")
+    amax = _ref_amax(x)
 
     expected = nvfp4_qdq_reference(x, amax, **cfg)
     actual = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)
     assert_bit_exact_half(actual, expected, f"qdq {dtype} {shape} {mode} {config_id(cfg)}")
+
+    # Auto-amax path (amax=None) must produce bit-identical output via the internal amax kernel.
+    actual_auto = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
+    assert_bit_exact_half(actual_auto, expected, f"auto-amax {dtype} {shape} {mode} {config_id(cfg)}")
     assert_bit_exact_half(x, x_orig, "input must not be mutated")
 
 
@@ -124,12 +134,11 @@ def test_nvfp4_qdq_bit_exact_core_L0(dtype, shape, mode, cfg):
 def test_nvfp4_qdq_bit_exact_full_matrix_L1(dtype, shape, mode, cfg):
     device = torch.device("cuda", torch.cuda.current_device())
     x = make_test_tensor(shape, dtype, mode, device, seed=202)
-    amax = cudnn.ops.nvfp4_amax_forward(x)
+    amax = _ref_amax(x)
     expected = nvfp4_qdq_reference(x, amax, **cfg)
     actual = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)
     assert_bit_exact_half(actual, expected, f"full {dtype} {shape} {mode} {config_id(cfg)}")
 
-    # Also verify auto-amax path (amax=None) produces identical bits.
     actual_auto = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
     assert_bit_exact_half(actual_auto, expected, f"auto-amax {dtype} {shape} {mode} {config_id(cfg)}")
 
@@ -149,12 +158,14 @@ def test_nvfp4_qdq_bit_exact_against_transformer_engine(dtype, mode, cfg):
     except TypeError as exc:
         pytest.skip(f"installed Transformer Engine lacks NVFP4 4over6 arguments: {exc}")
 
-    amax = cudnn.ops.nvfp4_amax_forward(x)
-    assert_bit_exact_f32(amax, te_amax, f"te amax {dtype} {mode} {config_id(cfg)}")
+    internal_amax = _compute_nvfp4_amax(x)
+    assert_bit_exact_f32(internal_amax, te_amax, f"te amax {dtype} {mode} {config_id(cfg)}")
 
-    actual = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)
-    ref = nvfp4_qdq_reference(x, amax, **cfg)
+    actual = cudnn.ops.nvfp4_qdq_forward(x, internal_amax, **cfg)
+    actual_auto = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
+    ref = nvfp4_qdq_reference(x, internal_amax, **cfg)
     assert_bit_exact_half(actual, te_out, f"cudnn vs TE {dtype} {mode} {config_id(cfg)}")
+    assert_bit_exact_half(actual_auto, te_out, f"cudnn(auto-amax) vs TE {dtype} {mode} {config_id(cfg)}")
     assert_bit_exact_half(ref, te_out, f"torch ref vs TE {dtype} {mode} {config_id(cfg)}")
 
 
@@ -166,7 +177,7 @@ def test_nvfp4_qdq_bit_exact_against_transformer_engine(dtype, mode, cfg):
 def test_nvfp4_qdq_preallocated_out_and_inplace(dtype, cfg):
     device = torch.device("cuda", torch.cuda.current_device())
     x = make_test_tensor((32, 128), dtype, "boundary", device, seed=404)
-    amax = cudnn.ops.nvfp4_amax_forward(x)
+    amax = _ref_amax(x)
     expected = nvfp4_qdq_reference(x, amax, **cfg)
 
     disjoint = torch.full_like(x, float("nan"))
@@ -196,13 +207,13 @@ def test_nvfp4_qdq_16byte_aligned_fallback(dtype, cfg):
     x.copy_(make_test_tensor((m, k), dtype, "boundary", device, seed=505))
     assert x.is_contiguous() and x.data_ptr() % 16 == 0 and x.data_ptr() % 32 == 16
 
-    amax = cudnn.ops.nvfp4_amax_forward(x)
-    ref_amax = torch.linalg.vector_norm(x, ord=float("inf"), dtype=torch.float32)
-    assert_bit_exact_f32(amax, ref_amax, "16B amax")
+    amax = _ref_amax(x)
+    assert_bit_exact_f32(_compute_nvfp4_amax(x), amax, "16B internal amax")
 
     expected = nvfp4_qdq_reference(x, amax, **cfg)
     actual = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)
     assert_bit_exact_half(actual, expected, "16B single qdq")
+    assert_bit_exact_half(cudnn.ops.nvfp4_qdq_forward(x, **cfg), expected, "16B single qdq auto-amax")
 
     # Also test 16B-aligned output buffer and grouped paths.
     out_storage = torch.empty(m * k + 8, dtype=dtype, device=device)
@@ -212,10 +223,9 @@ def test_nvfp4_qdq_16byte_aligned_fallback(dtype, cfg):
     assert_bit_exact_half(out_16, expected, "16B out qdq")
 
     xs = [x, make_test_tensor((m, k), dtype, "random", device, seed=506)]
-    amaxes = cudnn.ops.nvfp4_amax_grouped_forward(xs)
-    grouped = cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, **cfg)
-    for idx, (got, w, a) in enumerate(zip(grouped, xs, amaxes, strict=True)):
-        assert_bit_exact_half(got, nvfp4_qdq_reference(w, a, **cfg), f"16B grouped[{idx}]")
+    grouped = cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg)
+    for idx, (got, w) in enumerate(zip(grouped, xs, strict=True)):
+        assert_bit_exact_half(got, nvfp4_qdq_reference(w, _ref_amax(w), **cfg), f"16B grouped[{idx}]")
 
 
 @requires_sm10x
@@ -230,8 +240,7 @@ def test_nvfp4_qdq_grouped_all_paths(dtype, num_experts, cfg):
     modes = ("random", "boundary", "zeros", "maxes")
     xs = [make_test_tensor(shape, dtype, modes[i % len(modes)], device, seed=600 + i) for i in range(num_experts)]
 
-    amaxes = cudnn.ops.nvfp4_amax_grouped_forward(xs)
-    assert len(amaxes) == num_experts
+    amaxes = [_ref_amax(w) for w in xs]
     expected = [nvfp4_qdq_reference(w, a, **cfg) for w, a in zip(xs, amaxes, strict=True)]
 
     # 1. Default path (ptr_table=None): single / inline-8 / chunked inline-8.
@@ -240,7 +249,7 @@ def test_nvfp4_qdq_grouped_all_paths(dtype, num_experts, cfg):
     for idx, (got, want) in enumerate(zip(got_default, expected, strict=True)):
         assert_bit_exact_half(got, want, f"default E={num_experts}[{idx}]")
 
-    # 2. Auto-amax path (amaxes=None, ptr_table=None).
+    # 2. Auto-amax path (amaxes=None, ptr_table=None) using internal batched amax kernel.
     got_auto = cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg)
     for idx, (got, want) in enumerate(zip(got_auto, expected, strict=True)):
         assert_bit_exact_half(got, want, f"auto-amax E={num_experts}[{idx}]")
@@ -285,29 +294,29 @@ def test_nvfp4_qdq_grouped_heterogeneous_shapes():
         make_test_tensor((16, 64), torch.bfloat16, "boundary", device, seed=702),
         make_test_tensor((3, 48), torch.float16, "zeros", device, seed=703),
     ]
-    amaxes = cudnn.ops.nvfp4_amax_grouped_forward(xs)
-    for w, a in zip(xs, amaxes, strict=True):
-        assert_bit_exact_f32(a, torch.linalg.vector_norm(w, ord=float("inf"), dtype=torch.float32))
-
+    amaxes = [_ref_amax(w) for w in xs]
     cfg = {"use_4over6": True, "e4m3_max": 256, "error_mode": "MSE", "error_use_fast_math": True}
-    outputs = cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, **cfg)
-    for idx, (got, w, a) in enumerate(zip(outputs, xs, amaxes, strict=True)):
-        assert_bit_exact_half(got, nvfp4_qdq_reference(w, a, **cfg), f"hetero[{idx}]")
+
+    for got_list, label in (
+        (cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, **cfg), "hetero explicit"),
+        (cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg), "hetero auto-amax"),
+    ):
+        for idx, (got, w, a) in enumerate(zip(got_list, xs, amaxes, strict=True)):
+            assert_bit_exact_half(got, nvfp4_qdq_reference(w, a, **cfg), f"{label}[{idx}]")
 
 
 @requires_sm10x
 @pytest.mark.L0
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @torch.inference_mode()
-def test_nvfp4_amax_edge_values_bit_exact(dtype):
+def test_internal_amax_edge_values_bit_exact(dtype):
+    """Verify the private amax kernel used by ``amax=None`` across -0.0, subnormals, maxes, inf, and NaN."""
     device = torch.device("cuda", torch.cuda.current_device())
     cases: list[tuple[str, torch.Tensor]] = []
 
-    # All -0.0 -> must return +0.0 (0x00000000).
     neg_zeros = torch.full((4, 64), 0x8000, dtype=torch.uint16, device=device).view(dtype)
     cases.append(("neg_zeros", neg_zeros))
 
-    # Smallest positive and negative subnormals (0x0001 and 0x8001).
     sub_pos = torch.zeros((4, 64), dtype=torch.uint16, device=device)
     sub_pos[2, 17] = 0x0001
     cases.append(("smallest_pos_subnormal", sub_pos.view(dtype)))
@@ -316,17 +325,15 @@ def test_nvfp4_amax_edge_values_bit_exact(dtype):
     sub_neg[3, 63] = 0x8001
     cases.append(("smallest_neg_subnormal", sub_neg.view(dtype)))
 
-    # Finite max, -inf, +inf, large shape (multi-CTA grid-stride).
     cases.append(("maxes", make_test_tensor((256, 512), dtype, "maxes", device, seed=801)))
     cases.append(("infs", make_test_tensor((64, 256), dtype, "infs", device, seed=802)))
 
-    # Positive and negative NaN payloads must propagate as canonical quiet NaN 0x7FC00000.
     nan_pos = make_test_tensor((32, 128), dtype, "random", device, seed=803)
     nan_pos[19, 73] = float("nan")
     cases.append(("nan_pos", nan_pos))
 
     nan_neg = make_test_tensor((32, 128), dtype, "random", device, seed=804)
-    nan_neg.view(torch.uint16)[7, 15] = 0xFFFF  # negative NaN payload
+    nan_neg.view(torch.uint16)[7, 15] = 0xFFFF
     cases.append(("nan_neg", nan_neg))
 
     nan_and_inf = make_test_tensor((32, 128), dtype, "infs", device, seed=805)
@@ -334,25 +341,25 @@ def test_nvfp4_amax_edge_values_bit_exact(dtype):
     cases.append(("nan_and_inf", nan_and_inf))
 
     for name, x in cases:
-        ref = torch.linalg.vector_norm(x, ord=float("inf"), dtype=torch.float32)
-        got = cudnn.ops.nvfp4_amax_forward(x)
-        assert_bit_exact_f32(got, ref, f"amax {dtype} {name}")
+        ref = _ref_amax(x)
+        got = _compute_nvfp4_amax(x)
+        assert_bit_exact_f32(got, ref, f"internal amax {dtype} {name}")
 
-        # Preallocated out= poisoned with +inf before call must be overwritten cleanly.
-        out = torch.full((), float("inf"), dtype=torch.float32, device=device)
-        ret = cudnn.ops.nvfp4_amax_forward(x, out=out)
-        assert ret is out
-        assert_bit_exact_f32(out, ref, f"amax out= {dtype} {name}")
-
-    # Grouped amax across 12 tensors (exercises multiple inline-8 chunks + preallocated out).
+    # Batched internal amax across 12 tensors (multiple inline-8 chunks).
     group = [make_test_tensor((64, 128), dtype, "random", device, seed=810 + i) for i in range(12)]
     group[5][3, 7] = float("nan")
     group[9].view(torch.uint16).fill_(0x8000)
-    out_buf = torch.full((12,), float("inf"), dtype=torch.float32, device=device)
-    got_group = cudnn.ops.nvfp4_amax_grouped_forward(group, out=out_buf)
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    got_group = _compute_nvfp4_amaxes_homogeneous(
+        tuple(t.data_ptr() for t in group),
+        device=device,
+        device_index=device.index,
+        sm_count=sm_count,
+        dtype=dtype,
+        num_elements=group[0].numel(),
+    )
     for idx, (got, w) in enumerate(zip(got_group, group, strict=True)):
-        ref = torch.linalg.vector_norm(w, ord=float("inf"), dtype=torch.float32)
-        assert_bit_exact_f32(got, ref, f"grouped amax[{idx}] {dtype}")
+        assert_bit_exact_f32(got, _ref_amax(w), f"internal batched amax[{idx}] {dtype}")
 
 
 @requires_sm10x
@@ -425,8 +432,8 @@ def test_nvfp4_qdq_cuda_graph_capture_and_replay():
     xs10_new = [make_test_tensor((16, 128), torch.bfloat16, "boundary", device, seed=1050 + i) for i in range(10)]
     _capture_and_check(lambda: cudnn.ops.nvfp4_qdq_grouped_forward(xs10, **cfg), xs10, xs10_new)
 
-    # 4. Grouped ptr_table (E=10, single launch with preallocated amax buffer updated inside capture).
-    amax_buf = torch.empty(10, dtype=torch.float32, device=device)
+    # 4. Grouped ptr_table (E=10, single launch with preallocated amaxes updated inside capture).
+    amax_buf = torch.stack([_ref_amax(w) for w in xs10], dim=0).contiguous()
     amax_views = list(amax_buf.unbind(0))
     ptr_table = torch.tensor(
         [w.data_ptr() for w in xs10] + [a.data_ptr() for a in amax_views],
@@ -435,7 +442,8 @@ def test_nvfp4_qdq_cuda_graph_capture_and_replay():
     )
 
     def _run_meta():
-        cudnn.ops.nvfp4_amax_grouped_forward(xs10, out=amax_buf)
+        for i, w in enumerate(xs10):
+            amax_buf[i].copy_(torch.linalg.vector_norm(w, ord=float("inf"), dtype=torch.float32))
         return cudnn.ops.nvfp4_qdq_grouped_forward(xs10, None, ptr_table=ptr_table, **cfg)
 
     xs10_new2 = [make_test_tensor((16, 128), torch.bfloat16, "random", device, seed=1070 + i) for i in range(10)]
@@ -488,23 +496,16 @@ def test_nvfp4_qdq_non_current_device_restores_context():
             xs = [make_test_tensor((32, 128), torch.bfloat16, "random", dev2, seed=1102 + i) for i in range(4)]
 
         assert torch.cuda.current_device() == primary
-        amax = cudnn.ops.nvfp4_amax_forward(x)
-        assert torch.cuda.current_device() == primary
-        assert amax.device == dev2
-        assert_bit_exact_f32(amax, torch.linalg.vector_norm(x, ord=float("inf"), dtype=torch.float32))
-
-        out = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)
+        out = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
         assert torch.cuda.current_device() == primary
         assert out.device == dev2
-        assert_bit_exact_half(out, nvfp4_qdq_reference(x, amax, **cfg), "cross-device single")
+        assert_bit_exact_half(out, nvfp4_qdq_reference(x, _ref_amax(x), **cfg), "cross-device single")
 
-        amaxes = cudnn.ops.nvfp4_amax_grouped_forward(xs)
+        outs = cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg)
         assert torch.cuda.current_device() == primary
-        outs = cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, **cfg)
-        assert torch.cuda.current_device() == primary
-        for idx, (got, w, a) in enumerate(zip(outs, xs, amaxes, strict=True)):
+        for idx, (got, w) in enumerate(zip(outs, xs, strict=True)):
             assert got.device == dev2
-            assert_bit_exact_half(got, nvfp4_qdq_reference(w, a, **cfg), f"cross-device grouped[{idx}]")
+            assert_bit_exact_half(got, nvfp4_qdq_reference(w, _ref_amax(w), **cfg), f"cross-device grouped[{idx}]")
 
 
 @requires_sm10x
@@ -532,8 +533,6 @@ def test_nvfp4_qdq_validation_errors():
     assert misaligned.is_contiguous() and misaligned.data_ptr() % 16 != 0
     with pytest.raises(ValueError, match="16-byte-aligned"):
         cudnn.ops.nvfp4_qdq_forward(misaligned, amax)
-    with pytest.raises(ValueError, match="16-byte-aligned"):
-        cudnn.ops.nvfp4_amax_forward(misaligned)
 
     # Amax checks.
     with pytest.raises(ValueError, match="CUDA device"):
@@ -566,8 +565,6 @@ def test_nvfp4_qdq_validation_errors():
     # Grouped / ptr_table checks.
     with pytest.raises(TypeError, match="sequence of tensors"):
         cudnn.ops.nvfp4_qdq_grouped_forward(good)
-    with pytest.raises(TypeError, match="sequence of tensors"):
-        cudnn.ops.nvfp4_amax_grouped_forward(good)
     with pytest.raises(ValueError, match="equal counts"):
         cudnn.ops.nvfp4_qdq_grouped_forward([good, good], [amax])
     with pytest.raises(TypeError, match="int64"):
@@ -577,3 +574,106 @@ def test_nvfp4_qdq_validation_errors():
     with pytest.raises(ValueError, match="share device, dtype, and shape"):
         other = torch.randn((8, 32), dtype=torch.bfloat16, device=device)
         cudnn.ops.nvfp4_qdq_grouped_forward([good, other], [amax, amax], ptr_table=torch.zeros(4, dtype=torch.int64, device=device))
+
+
+@requires_sm10x
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("cfg", CORE_QDQ_CONFIGS, ids=config_id)
+@torch.inference_mode()
+def test_nvfp4_qdq_single_replay_and_row_invariance(dtype, cfg):
+    device = torch.device("cuda", torch.cuda.current_device())
+    x = make_test_tensor((135, 256), dtype, "boundary", device, seed=1201)
+    amax = _ref_amax(x)
+
+    # Bitwise replay under concurrent GPU scheduling pressure (both explicit amax and auto-amax).
+    full = assert_replays(lambda: {"y": cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)})["y"]
+    full_auto = assert_replays(lambda: {"y": cudnn.ops.nvfp4_qdq_forward(x, **cfg)})["y"]
+    assert_bitwise({"y": full_auto}, {"y": full}, f"auto-amax vs explicit {dtype} {config_id(cfg)}")
+
+    # With per-tensor amax held fixed, each row's QDQ bytes depend only on that row.
+    rows = [129, 0, 129, 134, 17]
+    assert_bitwise(
+        {"y": cudnn.ops.nvfp4_qdq_forward(x[rows].contiguous(), amax, **cfg)},
+        {"y": full[rows]},
+        f"row reorder/duplicate {dtype} {config_id(cfg)}",
+    )
+    assert_bitwise(
+        {"y": cudnn.ops.nvfp4_qdq_forward(x[129:130].contiguous(), amax, **cfg)},
+        {"y": full[129:130]},
+        f"single row {dtype} {config_id(cfg)}",
+    )
+
+    # Mutating neighbor rows while holding amax fixed must not change target rows.
+    y = x.clone()
+    y[:129] = make_test_tensor((129, 256), dtype, "random", device, seed=1202)
+    mutated = cudnn.ops.nvfp4_qdq_forward(y, amax, **cfg)
+    assert_bitwise({"y": mutated[129:]}, {"y": full[129:]}, f"neighbor mutation {dtype} {config_id(cfg)}")
+
+
+@requires_sm10x
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("cfg", CORE_QDQ_CONFIGS, ids=config_id)
+@torch.inference_mode()
+def test_nvfp4_qdq_grouped_replay_and_expert_invariance(dtype, cfg):
+    device = torch.device("cuda", torch.cuda.current_device())
+    num_experts = 12
+    xs = [make_test_tensor((64, 256), dtype, "boundary" if i % 2 == 0 else "random", device, seed=1300 + i) for i in range(num_experts)]
+    xs_orig = [x.clone() for x in xs]
+    amaxes = [_ref_amax(x) for x in xs]
+    ptr_table = torch.tensor(
+        [w.data_ptr() for w in xs] + [a.data_ptr() for a in amaxes],
+        dtype=torch.int64,
+        device=device,
+    )
+
+    # Replay under scheduling pressure for chunked inline, auto-amax, and pointer-table paths.
+    ref_chunked = assert_replays(lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, **cfg))})
+    ref_auto = assert_replays(lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg))})
+    ref_meta = assert_replays(lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, ptr_table=ptr_table, **cfg))})
+    assert_bitwise(ref_auto, ref_chunked, f"auto-amax vs chunked {dtype} {config_id(cfg)}")
+    assert_bitwise(ref_meta, ref_chunked, f"meta vs chunked {dtype} {config_id(cfg)}")
+
+    # Expert invariance: alone, inline-5 subset, reordered, duplicated, and with mutated/non-finite neighbors.
+    order = [11, 0, 11, 7, 3]
+    reordered = cudnn.ops.nvfp4_qdq_grouped_forward([xs[i] for i in order], [amaxes[i] for i in order], **cfg)
+    assert_bitwise(
+        {f"r{pos}": out for pos, out in enumerate(reordered)},
+        {f"r{pos}": ref_chunked[f"e{i}"] for pos, i in enumerate(order)},
+        f"expert reorder/duplicate {dtype} {config_id(cfg)}",
+    )
+    assert_bitwise(
+        {"alone": cudnn.ops.nvfp4_qdq_forward(xs[7], amaxes[7], **cfg)},
+        {"alone": ref_chunked["e7"]},
+        f"single vs grouped {dtype} {config_id(cfg)}",
+    )
+
+    # Replace neighbors with infs/zeros (using auto-amax); expert 7 must remain bit-exact.
+    noisy = list(xs)
+    noisy[0] = make_test_tensor((64, 256), dtype, "infs", device, seed=1399)
+    noisy[6] = make_test_tensor((64, 256), dtype, "zeros", device, seed=1398)
+    noisy_outs = cudnn.ops.nvfp4_qdq_grouped_forward(noisy, **cfg)
+    assert_bitwise({"e7": noisy_outs[7]}, {"e7": ref_chunked["e7"]}, f"noisy neighbor isolation {dtype} {config_id(cfg)}")
+
+    # Inputs were not mutated.
+    for orig, cur in zip(xs_orig, xs, strict=True):
+        assert_bitwise({"x": cur}, {"x": orig}, "input non-mutation")
+
+
+@requires_sm10x
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@torch.inference_mode()
+def test_internal_amax_canonical_nan_replay(dtype):
+    """Verify the internal amax kernel canonicalizes arbitrary NaN payloads deterministically."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    nan_x = make_test_tensor((256, 512), dtype, "random", device, seed=1499)
+    nan_u16 = nan_x.view(torch.uint16)
+    nan_u16[1, 3] = 0x7FC1 if dtype == torch.bfloat16 else 0x7E01
+    nan_u16[200, 500] = 0xFFFF
+    first_bits = _compute_nvfp4_amax(nan_x).view(torch.int32).clone()
+    assert int(first_bits.item()) == 0x7FC00000
+    for _ in range(8):
+        cur_bits = _compute_nvfp4_amax(nan_x).view(torch.int32)
+        assert torch.equal(cur_bits, first_bits)
