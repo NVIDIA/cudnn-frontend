@@ -1920,3 +1920,30 @@ def test_decode_tile_pdl_waits_behind_an_early_releasing_writer(split):
 
     runs(chain, same)
     runs(replayed(chain), same)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("pdl", [False, True])
+def test_packed_thd_split_declines_a_requested_pdl_form(pdl):
+    """The packed THD split hosts carry no programmatic-dependent-launch form, so a plan that requests one is declined at
+    its compile key instead of launching the serial form."""
+    from types import SimpleNamespace
+
+    from cudnn.api_base import APIBase
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    plan = SimpleNamespace(
+        packed_thd_split=True,
+        paged=False,
+        use_pdl=pdl,
+        lse_desc=object(),
+        thd_stats_head_major=True,
+        flavor=(128, 128),
+        has_sink=False,
+        _not_implemented_error_if=lambda cond, msg: APIBase._not_implemented_error_if(None, cond, msg),
+    )
+    if pdl:
+        with pytest.raises(NotImplementedError, match="use_pdl"):
+            SdpaFwdDslSm100._explicit_compile_kwargs(plan)
+    else:
+        assert "use_pdl" not in SdpaFwdDslSm100._explicit_compile_kwargs(plan)

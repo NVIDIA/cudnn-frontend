@@ -4976,6 +4976,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         """The compile key of an explicit-ABI template: only what specializes the
         traced code (every extent and stride is a runtime argument)."""
         if self.packed_thd_split:
+            # The packed hosts trace their combine without the programmatic-dependent-launch form; a requested PDL plan is
+            # declined here rather than silently launched serially.
+            self._not_implemented_error_if(
+                self.use_pdl, "use_pdl=True: the packed THD split host carries no programmatic-dependent-launch form; declare use_pdl=False"
+            )
             ps = self._paged_pool_stride(self.k_desc) if self.paged else None
             return dict(
                 has_lse=self.lse_desc is not None,
