@@ -106,6 +106,8 @@ else:
 
 
 MIXED_FP8_KV = PARAMS.dtype_kv in (0, 1)
+if PARAMS.dtype_kv not in (-1, 0, 1):
+    raise ValueError(f"this body widens FP8 K/V only; dtype_kv={PARAMS.dtype_kv} (NVFP4 K/V is the single-Q body's)")
 KV_STORAGE_DTYPE = (cutlass.Float8E4M3FN if PARAMS.dtype_kv == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE
 from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_smem_tile
 
