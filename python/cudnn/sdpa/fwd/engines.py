@@ -6545,7 +6545,7 @@ def _sm90_spec() -> EngineSpec:
     D128 template (#378), beside the D512 body's 64 x 64: mismatch() declines that tile for what the template does not
     serve (_sm90_d128_tile_mismatch, config_sm90.d128_decline), so those graphs keep the D512 body. The D128 tile comes
     from the config_sm90 constants the adapter reads (rule 8b')."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, D192_128_FLAVOR, D_ALIGN, D_TILE, MLA_DECODE_SHAPE, FLAVOR_TILES, TILE_M, TILE_N
+    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, D192_128_FLAVOR, D256_FLAVOR, D_ALIGN, D_TILE, MLA_DECODE_SHAPE, FLAVOR_TILES, TILE_M, TILE_N
 
     d128_tile_m, d128_tile_n = FLAVOR_TILES[D128_FLAVOR]
     d192_tile_m, d192_tile_n = FLAVOR_TILES[D192_128_FLAVOR]
@@ -6595,7 +6595,12 @@ def _sm90_spec() -> EngineSpec:
             # instead; a knob of 128 on either axis is judged by _sm90_d128_tile_mismatch.
             tile_ms=frozenset({TILE_M}),
             tile_ns=frozenset({TILE_N}),
-            tile_ms_by_d_shape=((D128_FLAVOR, frozenset({TILE_M, d128_tile_m})), (D192_128_FLAVOR, frozenset({TILE_M, d192_tile_m}))),
+            # The D256 multi-Q geometry's 128-row tile (128 x TILE_N), proposed only inside config_sm90.multi_q_d256_lead.
+            tile_ms_by_d_shape=(
+                (D128_FLAVOR, frozenset({TILE_M, d128_tile_m})),
+                (D192_128_FLAVOR, frozenset({TILE_M, d192_tile_m})),
+                (D256_FLAVOR, frozenset({TILE_M, FLAVOR_TILES[D256_FLAVOR][0]})),
+            ),
             tile_ns_by_d_shape=((D128_FLAVOR, frozenset({TILE_N, d128_tile_n})), (D192_128_FLAVOR, frozenset({TILE_N, d192_tile_n}))),
             cgas=frozenset({1}),
             pack_gqas=frozenset({False, True}),

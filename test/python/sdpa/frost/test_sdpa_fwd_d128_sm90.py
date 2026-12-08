@@ -280,8 +280,9 @@ def test_multi_q_wide_engine_declines_what_it_does_not_serve(d, extra):
 @pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
 @torch_fork_set_rng(seed=0)
 def test_multi_q_wide_graph_runs_only_an_explicit_record(d, causal):
-    """Through the public graph API: the ranked plans of an exact wide graph do not include the multi-Q engine (placement
-    does not offer it yet), and an explicit TILE_M=128 / TILE_N=64 record selects it and matches the reference."""
+    """Through the public graph API: outside the D256 lead domain (config_sm90.multi_q_d256_lead) the ranked plans of an
+    exact wide graph do not include the multi-Q engine, and an explicit TILE_M=128 / TILE_N=64 record selects it and
+    matches the reference."""
     from cudnn.engines import manifest
 
     engine_id = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_D128_OWNER]
@@ -312,8 +313,51 @@ def test_multi_q_wide_graph_runs_only_an_explicit_record(d, causal):
     _check(o, None, q, k, v, scale=d**-0.5, is_causal=causal, bottom_right=causal)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (4, 16, 16, 4096, 4096, False),
+        (4, 16, 16, 4096, 4096, True),
+        (2, 32, 4, 8192, 8192, True),
+        (8, 16, 16, 2048, 2048, False),
+        (1, 2, 2, 4096, 4096, False),
+        (4, 16, 16, 2048, 8192, True),
+        (2, 8, 2, 640, 640, True),
+    ],
+    ids=["dense-4k", "causal-4k", "gqa-causal-8k", "dense-2k", "few-tiles", "chunk", "short"],
+)
+def test_multi_q_d256_ranks_first_exactly_in_its_lead_domain(shape):
+    """Placement and the SM90 row's knob sets read one predicate (config_sm90.multi_q_d256_lead): inside it the graph
+    API's first plan is the multi-Q engine on its 128 x 64 tile; outside it the engine is not ranked at all."""
+    from cudnn.engines import manifest
+    from cudnn.sdpa.fwd.config_sm90 import multi_q_d256_lead
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    b, h_q, h_kv, s_q, s_kv, causal = shape
+    d = 256
+    engine_id = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_D128_OWNER]
+    q = torch.empty(b, s_q, h_q, d, dtype=torch.bfloat16, device="cuda").transpose(1, 2)
+    kv = torch.empty(b, s_kv, h_kv, d, dtype=torch.bfloat16, device="cuda").transpose(1, 2)
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    tq, tk, tv = (g.tensor_like(t) for t in (q, kv, kv))
+    to, _ = g.sdpa(name="sdpa", q=tq, k=tk, v=tv, attn_scale=d**-0.5, use_causal_mask=causal, generate_stats=False)
+    to.set_output(True).set_dim(list(q.shape)).set_stride(list(q.stride()))
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    facts = SdpaGraphFacts(
+        b=b, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=s_kv, d_qk=d, d_v=d, causal=causal, bottom_right=causal, dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0)
+    )
+    if multi_q_d256_lead(facts):
+        assert g.plans[0].engine_id == engine_id and "TILE_M=128" in names[0] and "TILE_N=64" in names[0], names[:3]
+    else:
+        assert all(p.engine_id != engine_id for p in g.plans), names[:3]
+
+
 # The wide geometries' K/V ring under warm stress (Rule 11's run-time detector): 128 Q tiles over 2048 keys, so each
-# tile walks 32 key tiles through a ring of one (D256) or two (D192) stages and refills it about 30 times per launch.
+# tile walks 32 key tiles through a ring of two stages and refills it 30 times per launch.
 _WIDE_STRESS = (2, 16, 4, 512, 2048)
 
 

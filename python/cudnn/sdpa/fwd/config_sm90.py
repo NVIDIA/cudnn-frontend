@@ -587,6 +587,27 @@ def multi_q_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -
     return _row_graph_declines(facts, declared)
 
 
+# Where the D256 multi-Q geometry leads the SM90 row (placement._place_sm90 and heuristics._sm90_d128_knob_sets): square
+# graphs from this many tokens per sequence, with at least this many 128-row Q tiles across batch and heads. Both are the
+# measured domain's edges (H100 SXM against eng9 on cuDNN 9.24 and 9.30; ledger in the PR that set them): 0.94-1.02 of the
+# backend's time from S 4096, and every measured cell launched at least 512 tiles; at S 1024-2048 it ran 1.00-1.17.
+MULTI_Q_D256_LEAD_MIN_S = 4096
+MULTI_Q_D256_LEAD_MIN_ITEMS = 512
+
+
+def multi_q_d256_lead(facts) -> bool:
+    """Whether a graph lies in the D256 multi-Q geometry's lead domain: exact dense (256, 256) that the geometry serves
+    unsplit and unpacked, without per-batch lengths, a key mask or a bias, on a square of at least
+    ``MULTI_Q_D256_LEAD_MIN_S`` tokens with at least ``MULTI_Q_D256_LEAD_MIN_ITEMS`` Q tiles. Unmeasured graphs keep the
+    backend first."""
+    if (facts.d_qk, facts.d_v) != D256_FLAVOR or multi_q_graph_decline(facts) is not None:
+        return False
+    if facts.padded or facts.has_kv_mask or facts.has_bias or not facts.h_kv or facts.h_q % facts.h_kv:
+        return False
+    q_tiles = (facts.s_q + FLAVOR_TILES[D256_FLAVOR][0] - 1) // FLAVOR_TILES[D256_FLAVOR][0]
+    return facts.s_q == facts.s_kv >= MULTI_Q_D256_LEAD_MIN_S and facts.b * facts.h_q * q_tiles >= MULTI_Q_D256_LEAD_MIN_ITEMS
+
+
 def dense_bind_strides(shape: tuple, strides: tuple, elem_bytes: int) -> tuple | None:
     """SM90 binds every covering dense permutation with TMA-aligned live strides."""
     from cudnn.sdpa.graph_analyzer import dense_layout_ok

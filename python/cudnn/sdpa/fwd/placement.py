@@ -1213,6 +1213,8 @@ def place(spec, facts, knobs=None) -> str:
         object.__setattr__(facts, "bottom_right", True)
     if _sm107_divisor_lead(spec, facts):
         return LEAD
+    if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
+        return LEAD
     measured = placement_table.lookup(spec.name, facts)
     if measured is not None:
         return LEAD if measured else TRAIL
@@ -1345,6 +1347,14 @@ def _sm107_paged_gqa_prefill(facts) -> bool:
     )
     square = facts.s_q == facts.s_kv and 768 <= facts.s_q <= 8192
     return chunk or square
+
+
+def _sm90_multi_q_d256_lead(facts) -> bool:
+    """The SM90 row's D256 multi-Q geometry leads its domain (config_sm90.multi_q_d256_lead) ahead of the table: the
+    table's d256 chunk entries were fitted on the three-warpgroup body, before this geometry ran unpinned."""
+    from cudnn.sdpa.fwd.config_sm90 import multi_q_d256_lead
+
+    return multi_q_d256_lead(facts)
 
 
 def _sm107_divisor_lead(spec, facts) -> bool:
