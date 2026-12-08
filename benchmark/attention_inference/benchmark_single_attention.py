@@ -491,7 +491,7 @@ def setup_cudnn_fp8(args, cudnn, oss=False, auto=False):
         descale_s=scalars["ds"],
         scale_s=scalars["ss"],
         scale_o=scalars["so"],
-        is_inference=True,
+        generate_stats=False,
         attn_scale=args.sm_scale,
         name="sdpa_fp8",
         **paged_kwargs,

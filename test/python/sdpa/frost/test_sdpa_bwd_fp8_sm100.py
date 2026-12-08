@@ -73,7 +73,7 @@ def test_engine_is_registered():
     assert c.d == frozenset({64, 128}) and not c.d_envelope and not c.dqk_ge_dv
     assert c.dtypes == frozenset({cudnn.data_type.FP8_E4M3})
     assert c.out_dtypes == frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16})
-    assert c.amax_dgrad and c.causal and c.gqa and c.swa and c.deterministic and not c.bottom_right and not c.thd
+    assert c.amax_dgrad and c.causal and c.gqa and c.swa and c.deterministic and not c.bottom_right and c.thd and c.thd_ragged_offsets
     assert (c.sm_lo, c.sm_hi) == (100, 107)
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS
 
@@ -212,6 +212,35 @@ def test_negative_scale_declined_at_check():
     assert api(0.1).check_support()
     with pytest.raises(NotImplementedError, match="finite and positive"):
         api(-0.1).check_support()
+
+
+@requires_accumulation
+@pytest.mark.parametrize("scale", [0.0, -0.125], ids=["zero", "negative"])
+def test_execute_time_non_positive_scale_is_refused(scale):
+    """A plan compiled at a positive scale refuses a zero or negative scale at execute instead of writing non-finite
+    gradients: this body serves positive scales only."""
+    from cudnn.sdpa.bwd.api_dsl_sm100_d128_fp8 import SdpaBwdDslSm100D128Fp8
+    from cudnn.sdpa.bwd.kernels.sm100.prepared_d128_accum_fp8_host import FP8_SCALARS
+
+    b, h, s, d = 1, 2, 256, 64
+
+    def bshd(dtype):
+        return torch.randn(b, s, h, d, device="cuda").to(dtype).permute(0, 2, 1, 3)
+
+    t = {n: bshd(torch.float8_e4m3fn) for n in ("q", "k", "v", "o", "do")}
+    t.update(stats=torch.zeros(b, h, s, 1, dtype=torch.float32, device="cuda"), **{n: bshd(torch.bfloat16) for n in ("dq", "dk", "dv")})
+    api = SdpaBwdDslSm100D128Fp8(**{"sample_" + n: x for n, x in t.items()}, is_causal=True, scale_softmax=0.125)
+    assert api.check_support()
+    api.compile()
+    workspace = torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device="cuda")
+    scalars = {n: torch.ones(1, dtype=torch.float32, device="cuda") for n in FP8_SCALARS}
+    for n in ("dq", "dk", "dv"):
+        t[n].fill_(0.0)
+    with pytest.raises(ValueError, match="positive"):
+        api.execute(*(t[n] for n in ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv")), scale_softmax=scale, workspace=workspace, **scalars)
+    torch.cuda.synchronize()
+    for n in ("dq", "dk", "dv"):
+        assert torch.isfinite(t[n].float()).all(), n
 
 
 @requires_pair

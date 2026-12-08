@@ -27,12 +27,18 @@ FFN = 512
 def require_sm10x():
     """Every test here: an SM10x GPU (compute capability 10.x) with tcgen05, and a CuTe DSL that is new enough and
     targets the device."""
+    skip_unless_sm10x()
+
+
+def skip_unless_sm10x(device=None):
+    """Skip unless ``device`` (default: the current GPU) is SM10x with tcgen05 and the CuTe DSL is new enough and
+    targets it."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
     from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_state, cutedsl_too_old
     from cudnn.tensor_adapter import has_tcgen05
 
-    cc = torch.cuda.get_device_capability()
+    cc = torch.cuda.get_device_capability(device)
     if cc[0] != 10 or not has_tcgen05(cc[0]):
         pytest.skip("an SM10x GPU (compute capability 10.x) is required")
     if cutedsl_too_old(cutedsl_state()[1]):
@@ -382,8 +388,10 @@ def test_signal_schedulers_take_int64_offsets(variant):
 @pytest.mark.L0
 def test_signal_slot_release_warm_stress():
     """The claim slot each cluster broadcasts is released only after every lane read it (consume-then-arrive slot release):
-    back-to-back and shared-memory-poisoned launches of a shape with many claims per cluster, every byte against stock."""
-    from warm_stress import StressCase, assert_warm_stress
+    back-to-back and shared-memory-poisoned launches of a shape with many claims per cluster, every byte against stock.
+    Any differing byte fails.  The warm-stress calibration control (the unsafe twin ring of ``stress_validation``) is not
+    launched in this suite, so by ``assert_warm_stress``'s rule a clean run reports a skip (a coverage gap), not a pass."""
+    from warm_stress import StressCase, Validation, assert_warm_stress
 
     routing = ROUTINGS["big_expert"]
     problem = make_problem(routing, FFN, HIDDEN, seed=13)
@@ -403,6 +411,7 @@ def test_signal_slot_release_warm_stress():
             reference={"c": stock_c, "d": stock_d},
             reset=lambda: reset_workspace(workspace),
         ),
+        validation=Validation(False, "the calibration control (the unsafe twin ring) is not run in this suite"),
         warm=500,
         poisoned=500,
         budget_s=30.0,

@@ -117,6 +117,17 @@ class TestE4M3PeakedRowTailMass:
 
 
 @requires_rubin
+class TestSignedRuntimeScale:
+    """Keep the signed and zero attn_scale regressions in the selected SM107 CI entry."""
+
+    from sdpa.frost import test_sdpa_bwd_dsl_sm107 as _bwd
+    from sdpa.frost import test_sdpa_fwd_dsl_sm107 as _fwd
+
+    test_runtime_attn_scale = staticmethod(_bwd.test_runtime_attn_scale_on_the_sm107_lane)
+    test_standalone_zero_attn_scale = staticmethod(_fwd.test_standalone_zero_attn_scale_on_the_sm107_lane)
+
+
+@requires_rubin
 class TestD256HalfSplitOrigins:
     """Keep the shared half D256 origin regression in the selected SM107 CI entry."""
 
@@ -136,6 +147,17 @@ class TestD128Fp8PhysicalOrigins:
     test_independent_origins_rebind_replay = staticmethod(_origins.test_independent_origins_rebind_replay)
     test_origins_without_total_hints = staticmethod(_origins.test_origins_without_total_hints)
     test_origin_golden = staticmethod(_origins.test_origin_golden)
+
+
+@requires_rubin
+class TestNativeFp8WholeGroupPack:
+    """Whole-group PackGQA on the paged D64 / D128 per-tensor FP8 multi-Q body: dead tail rows write nothing."""
+
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+    from sdpa.frost import native_fp8_decode_determinism as _determinism
+
+    test_whole_group_pack = staticmethod(_decode.test_native_fp8_whole_group_pack)
+    test_whole_group_replay_batch = staticmethod(_determinism.test_whole_group_replay_batch)
 
 
 @requires_rubin
@@ -2700,6 +2722,26 @@ class TestD512Mxfp8Backward:
     test_graph_numerics = staticmethod(d512_mx_checks.test_graph_numerics)
     test_declines_unsupported = staticmethod(d512_mx_checks.test_declines_unsupported)
     test_replay_batch_and_golden = staticmethod(d512_mx_checks.test_replay_batch_and_golden)
+
+
+# Half D512 THD backward on the cc 10.7 row: one case per variant, run on the row's own stage-2 arm.
+import test_sdpa_bwd_sm107_d512_determinism as _d512_half_det
+import test_sdpa_bwd_thd_origins_sm100 as _thd_origins
+import test_sdpa_bwd_thd_sm100 as _thd_bwd
+
+stage2_datapath = _thd_bwd.stage2_datapath  # fixture of the re-exported tests
+
+
+@requires_rubin
+class TestD512HalfThdBackward:
+    test_packed = staticmethod(_thd_bwd.test_graph_thd_self_attention)
+    test_stats_packings = staticmethod(_thd_bwd.test_graph_thd_stats_packings)
+    test_gqa = staticmethod(_thd_bwd.test_graph_thd_gqa)
+    test_bottom_right = staticmethod(_thd_bwd.test_graph_thd_causal_bottom_right)
+    test_head_chunk_claim_reset = staticmethod(_thd_bwd.test_graph_thd_forced_head_chunks_publish_live_and_reseed_the_claim_counter)
+    test_ragged_offsets_rebind_and_replay = staticmethod(_thd_origins.test_origins_rebind_and_replay)
+    test_ragged_offsets_replay_and_batch_invariance = staticmethod(_d512_half_det.test_thd_origins_replay_and_batch_invariance)
+    test_ragged_offsets_golden = staticmethod(_d512_half_det.test_thd_origins_golden)
 
 
 @pytest.mark.L0

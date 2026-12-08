@@ -505,9 +505,11 @@ def test_dsl_sm100_omitted_attn_scale_is_no_scaling(d):
 
 
 @pytest.mark.L0
-def test_dsl_sm100_zero_attn_scale_is_refused():
-    """An explicit scale_softmax = 0.0 is a zero scale, not the 1/sqrt(d) default the adapter used to substitute. The kernel
-    cannot run it (0 * -inf on masked scores, #1435), so plan and execute both refuse it."""
+def test_dsl_sm100_zero_attn_scale():
+    """An explicit scale_softmax = 0.0 is a zero scale, not the 1/sqrt(d) default the adapter used to substitute. A plan is
+    not compiled for it (0 * -inf on masked scores, #1435); a positive plan whose kernel takes a signed runtime scale serves
+    it at execute, and one whose kernel does not (the Rubin body) raises ValueError. Every valid key gets equal weight even
+    when the raw logits are +-2^100."""
     _require_dsl()
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
@@ -519,8 +521,23 @@ def test_dsl_sm100_zero_attn_scale_is_refused():
     api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, scale_softmax=d**-0.5)
     assert api.check_support()
     api.compile()
-    with pytest.raises(ValueError, match="#1435"):
-        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
+    if not api.runtime_scale_sign:
+        # Rubin loads its own body, whose attn_scale sign is fixed at compile time: an execute-time zero is a ValueError.
+        assert torch.cuda.get_device_capability() == (10, 7)
+        with pytest.raises(ValueError, match="#1435"):
+            api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
+        return
+    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=0.0), atol=5e-2, rtol=3e-2)
+    # Logits +-2^100 over two equal halves of the keys, V +1 / -1 on them: at scale 0, O is exactly 0.
+    half = (torch.arange(s, device="cuda") < s // 2)[None, None, :]
+    q[..., 0] = 2.0**50
+    k[..., 0] = torch.where(half, 2.0**50, -(2.0**50))
+    v.copy_(torch.where(half, 1.0, -1.0)[..., None].expand_as(v))
+    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=0.0)
+    torch.cuda.synchronize()
+    assert torch.equal(o, torch.zeros_like(o))
 
 
 @pytest.mark.L0
@@ -574,8 +591,10 @@ def test_dsl_sm100_decode_negative_attn_scale(d, s_q):
 
 
 @pytest.mark.L0
-def test_dsl_sm100_execute_scale_sign_must_match_the_plan():
-    """The scale's sign is compiled into BMM1, so an execute-time scale of the other sign is refused."""
+def test_dsl_sm100_execute_scale_sign():
+    """A positive plan whose kernel takes a signed runtime scale serves an execute-time scale of either sign; a plan
+    compiled for a negative scale (negate_scores) keeps that sign and refuses a positive one, and so does a positive plan
+    whose kernel fixes the sign at compile time (the Rubin D128 body)."""
     _require_dsl()
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
@@ -586,8 +605,14 @@ def test_dsl_sm100_execute_scale_sign_must_match_the_plan():
         api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, scale_softmax=planned)
         assert api.check_support()
         api.compile()
-        with pytest.raises(ValueError, match="sign"):
+        if planned > 0 and api.runtime_scale_sign:
             api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=other)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=other), atol=5e-2, rtol=3e-2)
+        else:
+            assert planned < 0 or torch.cuda.get_device_capability() == (10, 7)
+            with pytest.raises(ValueError, match="sign"):
+                api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=other)
         api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, scale_softmax=2 * planned)
         torch.cuda.synchronize()
         torch.testing.assert_close(o, _ref_sdpa_full(q, k, v, scale=2 * planned), atol=5e-2, rtol=3e-2)

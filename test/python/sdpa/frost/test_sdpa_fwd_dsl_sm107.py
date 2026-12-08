@@ -392,7 +392,9 @@ def test_sm107_d512_2x2_prefolded_scale_arm_is_a_const_expr_elision():
     definition = "SCALE_PREFOLDED = int(PARAMS.softmax_scale_prefolded)"
     assert code.count(definition) == 1, "one PARAMS-derived definition"
     body = code.split(definition, 1)[1]
-    assert body.count("SCALE_PREFOLDED") == body.count("cutlass.const_expr(SCALE_PREFOLDED)") == 2, "exactly the two folded sites, no runtime read"
+    assert body.count("cutlass.const_expr(SCALE_PREFOLDED)") == 2, "exactly the two folded sites"
+    # The third read skips the runtime-scale sign derivation under the fold (the scale argument is dead there).
+    assert body.count("SCALE_PREFOLDED") == 3 and body.count("cutlass.const_expr(not SCALE_PREFOLDED)") == 1, "no runtime read"
     assert body.count("        current_max = current_max_raw\n") == 1 and body.count("current_max = current_max_raw * scale_log2") == 1
     assert body.count("cute.math.exp2(reg_S - total_max_safe, fastmath=True)") == 1
     assert body.count("cute.math.exp2(reg_S * scale_log2 - total_max_safe, fastmath=True)") == 1
@@ -2915,7 +2917,7 @@ slab = torch.randn(T, N, device="cuda", dtype=dt); gate = slab[:, : h * d].view(
 lens_t = torch.tensor(lens, dtype=torch.int32, device="cuda")
 ws = torch.empty(gated.scratch_workspace_bytes(), dtype=torch.uint8, device="cuda")
 roles = prepared._NATIVE_THD_ROLES
-buffers = (q, k, v, o, lens_t, lens_t, lse, None, None, None)
+buffers = (q, k, v, o, lens_t, lens_t, lse, None, None, None, None, None)  # ..., block_table_v, score_max, score_sum_exp
 def frame_of(sp, gate_t):
     bufs = buffers + ((gate_t,) if gate_t is not None else ())
     pack, unread = _pybind_module._read_buffer_sequence(bufs)
@@ -3220,14 +3222,17 @@ def test_shared_d256_body_gate_is_wired_through_every_layer():
     assert "epilogue_gate=EPILOGUE_GATE" in src and src.count("issue_gate_load(") == 0  # the issue sites live in the TMA-LDG group
     assert inspect.getsource(mod._tmaldg_warp_group).count("issue_gate_load(sGate, tma_gate, bars.mb_gate_full") == 2, "both arms of the tile loop"
     kparams = inspect.signature(mod._kernel).parameters
-    assert list(kparams)[-2:] == ["tma_gate_desc", "thd_origins"] and kparams["tma_gate_desc"].default is None
+    # the gate descriptor and the origins, then the bias / kv_mask operands appended after them
+    assert list(kparams)[-5:] == ["tma_gate_desc", "thd_origins", "kv_mask_tensor", "inv_scale_softmax", "bias_tensor"]
+    assert kparams["tma_gate_desc"].default is None
     hparams = list(inspect.signature(mod._host).parameters)
     assert hparams[-5:] == ["gate_ptr", "gate_strides", "thd_origin_ptrs", "thd_origin_specs", "stream"]
     # Both slots are REQUIRED (the sm107 d256 body's convention): gate_strides is a runtime tuple slot on every rendering (the binders
     # fill zeros), and a Python default cannot stand in -- None reaches the compiled tuple slot as a type mismatch, a non-None default
     # is one the compiled-plan cache cannot carry (the cc 10.0 direct launches saw both).
     assert all(inspect.signature(mod._host).parameters[n].default is inspect.Parameter.empty for n in ("gate_ptr", "gate_strides"))
-    assert "thd=bool(CFG.THD_VARLEN)" in inspect.getsource(mod._host) and "HEADS_PER_TILE, _GG.tma_granu_elems)" in inspect.getsource(mod._host)
+    host_src = inspect.getsource(mod._host_chain)  # the body both host entries share
+    assert "thd=bool(CFG.THD_VARLEN)" in host_src and "HEADS_PER_TILE, _GG.tma_granu_elems)" in host_src
     # the binders' role and the adapter's tripwire
     assert getattr(_pybind_module._SdpaThdBinder, "supports_paged_epilogue_gate", False) is True
     assert getattr(_pybind_module._SdpaDenseBinder, "supports_paged_epilogue_gate", False) is True
@@ -8620,3 +8625,12 @@ def test_dense_paged_decode_tile_keeps_the_divisor_pack(monkeypatch, owner):
 
     assert pack(12, 2) == (True, 2)
     assert pack(16, 2) == (False, 8)
+
+
+@requires_rubin
+def test_standalone_zero_attn_scale_on_the_sm107_lane():
+    """``test_sdpa_fwd_dsl_sm100.py::test_dsl_sm100_zero_attn_scale`` through the SM107 CI entry: the standalone SM100 API
+    loads the Rubin body, whose compile-time scale sign makes an execute-time zero a ValueError."""
+    import test_sdpa_fwd_dsl_sm100 as fwd_sm100
+
+    fwd_sm100.test_dsl_sm100_zero_attn_scale()

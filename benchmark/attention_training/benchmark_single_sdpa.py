@@ -414,7 +414,7 @@ def parse_args():
         default="bshd",
         choices=["bshd", "thd"],
         help="thd: packed variable-length (ragged) Q/K/V/O/Stats with per-sequence lengths and a padding mask; "
-        "cudnn / cudnn_oss / cudnn_auto at bfloat16 / float16 only. --batch_size is the sequence count, "
+        "cudnn / cudnn_oss / cudnn_auto at bfloat16 / float16 / fp8 only. --batch_size is the sequence count, "
         "--q_seqlen / --kv_seqlen the longest sequence",
     )
     parser.add_argument(
@@ -746,8 +746,12 @@ else:
     thd = args.layout == "thd"
     thd_buffers = {}
     if thd:
-        if not is_cudnn_fe or args.data_type not in ("bfloat16", "float16"):
-            exit_unsupported("--layout thd is wired for the cudnn / cudnn_oss / cudnn_auto legs at bfloat16 / float16 only")
+        if not is_cudnn_fe or args.data_type not in ("bfloat16", "float16", "fp8"):
+            # MXFP8 THD needs per-sequence 128-row scale-factor tiles, and the backend's THD MXFP8 forward is known to
+            # return NaN or hang (see exec_sdpa_mxfp8_thd in test/python/sdpa/mxfp8.py), so it is not wired here.
+            exit_unsupported("--layout thd is wired for the cudnn / cudnn_oss / cudnn_auto legs at bfloat16 / float16 / fp8 only")
+        if o_block_scale:
+            exit_unsupported("--layout thd does not serve a block-scaled O (fp8_nvfp4 / fp8_mxfp8); the forward engines decline it")
         args.skip_ref = True  # the reference path is dense
         _lo = max(1, math.ceil(args.thd_min_fill * q_seqlen))
         thd_q_lens = torch.randint(_lo, q_seqlen + 1, (batch_size,), generator=torch.Generator().manual_seed(0))
@@ -941,6 +945,12 @@ else:
             q_fwd = graph_fwd.tensor_like(query).set_data_type(cudnn.data_type.FP8_E4M3)
             k_fwd = graph_fwd.tensor_like(key).set_data_type(cudnn.data_type.FP8_E4M3)
             v_fwd = graph_fwd.tensor_like(value).set_data_type(cudnn.data_type.FP8_E4M3)
+            thd_kwargs = {}
+            if thd:
+                thd_fwd = {name: graph_fwd.tensor_like(t) for name, t in thd_buffers.items()}
+                for t, name in ((q_fwd, "q"), (k_fwd, "k"), (v_fwd, "v")):
+                    t.set_ragged_offset(thd_fwd[name])
+                thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_fwd["seq_len_q"], seq_len_kv=thd_fwd["seq_len_kv"], **thd_totals)
 
             descale_q_fwd = graph_fwd.tensor_like(descale_q_gpu)
             descale_k_fwd = graph_fwd.tensor_like(descale_k_gpu)
@@ -966,14 +976,14 @@ else:
                 descale_s=descale_s_fwd,
                 scale_s=scale_s_fwd,
                 scale_o=scale_o_fwd,
-                # generate_stats=not is_infer,
-                is_inference=is_infer,
+                generate_stats=not is_infer,
                 attn_scale=attn_scale,
                 diagonal_alignment=diagonal_align,
                 left_bound=left_bound,
                 right_bound=right_bound,
                 # dropout=dropout_tuple if is_dropout else None,
                 **({"sf_o": sf_o_fwd} if o_block_scale else {}),
+                **thd_kwargs,
             )
         elif args.data_type == "mxfp8":
             q_fwd = graph_fwd.tensor_like(query)
@@ -1037,8 +1047,7 @@ else:
                 q=q_fwd,
                 k=k_fwd,
                 v=v_fwd,
-                # generate_stats=not is_infer,
-                is_inference=is_infer,
+                generate_stats=not is_infer,
                 attn_scale=attn_scale,
                 diagonal_alignment=diagonal_align,
                 diagonal_band_left_bound=left_bound,
@@ -1058,7 +1067,7 @@ else:
                 o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride())
                 (stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT) if not is_infer else None)
         else:
-            # The graph is built as a training forward (is_inference=False), so
+            # The graph is built as a training forward (generate_stats=True), so
             # stats IS an output — mark it real in fwd-only mode too (mxfp8
             # already did; bf16/fp8 relied on the native backend pruning the
             # unmarked tensor, which the FROST engines' variant-pack binding
@@ -1184,6 +1193,12 @@ else:
                 scale_dK_bwd = graph_bwd.tensor_like(scale_dK_gpu)
                 scale_dV_bwd = graph_bwd.tensor_like(scale_dV_gpu)
                 scale_dP_bwd = graph_bwd.tensor_like(scale_dP_gpu)
+                thd_kwargs = {}
+                if thd:
+                    thd_bwd = {name: graph_bwd.tensor_like(t) for name, t in thd_buffers.items()}
+                    for t, name in ((q_bwd, "q"), (k_bwd, "k"), (v_bwd, "v"), (o_bwd, "o"), (dO_bwd, "o"), (stats_bwd, "stats")):
+                        t.set_ragged_offset(thd_bwd[name])
+                    thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_bwd["seq_len_q"], seq_len_kv=thd_bwd["seq_len_kv"], **thd_totals)
 
                 (
                     dQ_bwd,
@@ -1222,6 +1237,7 @@ else:
                     left_bound=left_bound,
                     dropout=dropout_tuple if is_dropout else None,
                     use_deterministic_algorithm=args.deterministic_bwd,
+                    **thd_kwargs,
                 )
             elif args.data_type == "mxfp8":
                 # MXFP8 backward requires transposed tensor views and scale factors
@@ -1369,6 +1385,9 @@ else:
                 amax_dK_bwd.set_output(True).set_dim(amax_dK_gpu.size()).set_stride(amax_dK_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
                 amax_dV_bwd.set_output(True).set_dim(amax_dV_gpu.size()).set_stride(amax_dV_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
                 amax_dP_bwd.set_output(True).set_dim(amax_dP_gpu.size()).set_stride(amax_dP_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
+                if thd:
+                    for t, name in ((dQ_bwd, "q"), (dK_bwd, "k"), (dV_bwd, "v")):
+                        t.set_ragged_offset(thd_bwd[name])
             elif args.data_type == "mxfp8":
                 # MXFP8 backward outputs in BFLOAT16
                 dQ_bwd.set_output(True).set_dim(dQuery.size()).set_stride(dQuery.stride()).set_data_type(cudnn.data_type.BFLOAT16)

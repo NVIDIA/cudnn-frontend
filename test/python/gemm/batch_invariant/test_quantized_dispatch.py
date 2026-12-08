@@ -82,3 +82,47 @@ def test_swizzled_scale_checks_physical_capacity_dtype_and_layout(gemm_device, m
         with pytest.raises(ValueError, match=reason):
             g.execute({**buffers, sa: invalid}, None)
     assert len(launched) == 1
+
+
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 7)])
+@pytest.mark.parametrize("raw_pointer", [False, True])
+def test_mixed_weight_alignment_is_checked_before_launch(gemm_device, monkeypatch, cc, raw_pointer):
+    from cudnn.gemm.batch_invariant import engine, quantized
+    from cudnn.gemm.batch_invariant._quantized import config
+    from .quantized_matmul import make_case, quantized_graph
+
+    launched = []
+
+    class Kernel:
+        workspace_bytes = 0
+
+        def execute(self, *args):
+            launched.append(args)
+
+    monkeypatch.setattr(engine.devices, "compute_capability", lambda device: cc)
+    monkeypatch.setattr(config, "schedule_for", lambda op, device: None)
+    monkeypatch.setattr(quantized, "build", lambda op, device: Kernel())
+    case = make_case("mxfp8_mxfp4", gemm_device, m=8, n=128, k=256)
+    inputs = case.inputs()
+    out = torch.full((8, 128), 17, device=gemm_device, dtype=torch.bfloat16)
+    g, bindings = quantized_graph(case, inputs, out)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.build()
+    assert g.selected_engine.name == "batch_invariant_gemm"
+    weight_desc = next(t for t, value in bindings.items() if value is inputs[1])
+    storage = torch.empty(case.weight.numel() + 128, device=gemm_device, dtype=torch.uint8)
+    assert storage.data_ptr() % 32 == 0
+    for offset in (0, 32, 64, 96, 16, 48, 8):
+        weight = storage[offset : offset + case.weight.numel()].view_as(case.weight).T
+        pack = {**bindings, weight_desc: weight.data_ptr() if raw_pointer else weight}
+        before = len(launched)
+        alignment = 16 if cc == (10, 7) else 32
+        if offset % alignment:
+            with pytest.raises(ValueError, match=f"{alignment}-byte aligned"):
+                g.execute(pack, None)
+            assert len(launched) == before
+        else:
+            g.execute(pack, None)
+            assert len(launched) == before + 1
+            assert launched[-1][1] == weight.data_ptr()
+    assert torch.equal(out, torch.full_like(out, 17))
