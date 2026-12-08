@@ -497,8 +497,8 @@ def test_non_causal_rows_agree(d, dtype):
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (120, 121), reason="the SM120 / SM121 class runs one fixed KV tile, unsplit")
 def test_pinned_knobs_outside_the_class_are_declined():
-    """A pinned record round-trips with its offered knobs; a SPLIT_KV or TILE_N the class does not run is declined, never
-    rewritten to the value it would run."""
+    """A pinned record round-trips with its offered knobs; a SPLIT_KV (0 included) or TILE_N the class does not run is
+    declined, never rewritten to the value it would run."""
     reqs = _problem(torch.bfloat16, 128)
     run = _dense(reqs, _full(reqs), 128, torch.bfloat16, causal=False)
     reference = run.launch(run.plans[0])
@@ -509,7 +509,8 @@ def test_pinned_knobs_outside_the_class_are_declined():
     run.g.check_support()
     assert tuple(run.g.get_engine_and_knobs_at_index(pinned)) == (engine, knobs)
     _assert_rows_equal(reference, run.launch(pinned), "pinned offered plan")
-    for change, reason in (({cudnn.knob_type.SPLIT_KV: 2}, "split"), ({cudnn.knob_type.TILE_N: 64}, "128-key")):
+    refused = (({cudnn.knob_type.SPLIT_KV: 2}, "split"), ({cudnn.knob_type.SPLIT_KV: 0}, "split"), ({cudnn.knob_type.TILE_N: 64}, "128-key"))
+    for change, reason in refused:
         with pytest.raises((cudnn.cudnnGraphNotSupportedError, ValueError, NotImplementedError, RuntimeError), match="(?i)" + reason):
             run.g.create_execution_plan(engine, {**knobs, **change})
             run.g.select_plan(run.g.get_execution_plan_count() - 1)

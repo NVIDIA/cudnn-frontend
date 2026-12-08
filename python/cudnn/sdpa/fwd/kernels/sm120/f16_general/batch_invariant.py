@@ -75,7 +75,7 @@ def knob_mismatch(facts, knobs):
         return f"the SM120 batch-invariant class walks {TILE_KEYS}-key tiles"
     if knobs.cga not in (None, 1):
         return "the batch-invariant class runs one-CTA clusters"
-    if knobs.kv_chunk_split or (knobs.split_kv or 1) != 1:
+    if knobs.kv_chunk_split or knobs.split_kv not in (None, 1):
         return "the SM120 batch-invariant class does not split KV"
     if knobs.pack_gqa and facts.thd:
         return "PackGQA on the SM120 general body serves dense queries"
