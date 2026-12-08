@@ -26,8 +26,8 @@ cuDNN graphs multiply a virtual FP32 Y by the ``reciprocal`` of a one-element sc
 (``--fp8-op div`` divides instead, the correctly rounded quotient), ``flashinfer`` is
 the quantizing FlashInfer op with ``enable_pdl=False``, and ``cudnn_bi_unquantized`` is the
 batch-invariant graph that stores Y in the input dtype instead, the cost of the same norm without the
-quantization. With ``--quant nvfp4``, ``mxfp4`` or ``mxfp8`` the graphs end in ``block_scale_quantize`` of Y (after
-``mul(Y, gs)`` for NVFP4) with 128x4 scale bytes: ``flashinfer`` is ``rmsnorm_fp4quant`` / ``add_rmsnorm_fp4quant`` with
+quantization. With ``--quant nvfp4``, ``mxfp4`` or ``mxfp8`` the graphs end in ``block_scale_quantize`` of Y (with its
+``global_scale`` input for NVFP4) with 128x4 scale bytes: ``flashinfer`` is ``rmsnorm_fp4quant`` / ``add_rmsnorm_fp4quant`` with
 swizzled scales (none for MXFP8), ``cudnn_bi_unfused`` the batch-invariant graph storing an FP32 Y followed by the
 batch-invariant quantizer of ``cudnn.ops``, and ``cudnn_bi_unquantized`` as above.
 
@@ -167,8 +167,9 @@ def _block_buffers(x, recipe):
 
 
 def _block_graph(x, residual, w, q, scale, eps, batch_invariant, recipe):
-    """``q, sf = block_scale_quantize(rmsnorm(x) [* gs])`` with 128x4 scales (``scale`` is the NVFP4 global scale); with
-    ``residual``, of ``residual = x + residual`` (in place) instead. ``q`` is the pair of code and scale buffers."""
+    """``q, sf = block_scale_quantize(rmsnorm(x)[, global_scale=gs])`` with 128x4 scales (``scale`` is the NVFP4 global
+    scale); with ``residual``, of ``residual = x + residual`` (in place) instead. ``q`` is the pair of code and scale
+    buffers."""
     block, code_dtype, sf_dtype = _BLOCK[recipe]
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     xt = graph.tensor_like(x)
@@ -182,12 +183,11 @@ def _block_graph(x, residual, w, q, scale, eps, batch_invariant, recipe):
         norm_input.set_output(True).set_data_type(x.dtype)
         bindings.update({rt: residual, norm_input: residual})
     y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=norm_input, scale=wt, bias=None, epsilon=et)
-    source = y
+    st = None
     if recipe == "nvfp4":
         st = graph.tensor_like(scale.view(1, 1))
-        source = graph.mul(y, st)
         bindings[st] = scale.view(1, 1)
-    qt, sft = graph.block_scale_quantize(source, block_size=block)
+    qt, sft = graph.block_scale_quantize(y, block_size=block, global_scale=st)
     qt.set_output(True).set_data_type(code_dtype)
     sft.set_output(True).set_data_type(sf_dtype).set_reordering_type(cudnn.tensor_reordering.F8_128x4)
     bindings.update({qt: q[0], sft: q[1]})

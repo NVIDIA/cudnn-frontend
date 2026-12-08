@@ -77,17 +77,17 @@ each encoded with one scale byte from the block's ``amax``, the largest
 classes of ``cudnn.quantize.batch_invariant``:
 
 - NVFP4 (``B = 16``, e2m1 codes, e4m3 scales), class ``nvfp4.quant`` of
-  ``nvfp4_spec``, with the global scale ``gs`` the FP32 operand of a
-  ``mul(Y, gs)`` before the quantize (1 without it)::
+  ``nvfp4_spec``, with the global scale ``gs`` the quantize's ``global_scale``
+  input (1 without it)::
 
       sf  = cvt.rn.satfinite.e4m3(mul.rn(amax, mul.rn(gs, rn(1/6))))
       inv = fmin(div.rn(1, mul.rn(sf, div.rn(1, gs))), FLT_MAX)
       q   = cvt.rn.satfinite.e2m1(mul.rn(leaf, inv))
 
-  The ``mul`` is read as the quantizer's global scale, not computed: the chain
-  applies ``gs`` once, to the scale, rather than rounding ``y * gs``, so the
-  codes and scales are those ``nvfp4_quantize_forward(Y, gs)`` writes for the
-  RMSNorm's Y, and they decode as ``q * sf / gs``.
+  The chain applies ``gs`` once, to the scale, rather than rounding
+  ``y * gs``, so the codes and scales are those
+  ``nvfp4_quantize_forward(Y, gs)`` writes for the RMSNorm's Y, and they
+  decode as ``q * sf / gs``.
 - MXFP8 (e4m3 codes) and MXFP4 (e2m1 codes), ``B = 32`` with UE8M0 scales,
   classes ``mxfp8.quant`` and ``mxfp4.quant`` of ``mx_spec`` under its default
   rule::
@@ -130,7 +130,7 @@ FACTOR_OPS = ("mul", "div", "mul_rcp", "")
 #: Per recipe: elements per scale byte (0 for one scale per tensor), the code formats and the scale ops it defines.
 RECIPES = {
     "tensor": (0, ("e4m3", "e5m2"), FACTOR_OPS),
-    "nvfp4": (16, ("e2m1",), ("mul", "")),
+    "nvfp4": (16, ("e2m1",), ("gs", "")),
     "mx": (32, ("e4m3", "e2m1"), ("",)),
 }
 #: Entries of the table of encode scales a block-scaled kernel keeps per CTA: one per scale byte.
@@ -143,7 +143,7 @@ class QuantEpilogue:
 
     ``recipe`` is a key of ``RECIPES``: ``"tensor"``, one FP32 scale for the whole tensor, or the block-scaled
     ``"nvfp4"`` and ``"mx"``; ``fmt`` the code format (a key of ``QUANT_ELEMENT_BITS``); ``factor_op`` the op applying
-    the tensor's FP32 scale (one of ``FACTOR_OPS``; the NVFP4 global scale is a ``mul``); ``leaf_dtype`` the dtype Y
+    the tensor's FP32 scale (one of ``FACTOR_OPS``; ``"gs"`` for the NVFP4 global scale); ``leaf_dtype`` the dtype Y
     is declared in, to which ``y`` is rounded before it is quantized.
     """
 

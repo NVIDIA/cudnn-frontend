@@ -473,11 +473,11 @@ BLOCK_RECIPES = {
 
 def block_epilogue(recipe):
     """The class's quantization (``_spec.QuantEpilogue``) of the block-scaled graph of ``recipe``, a key of
-    ``BLOCK_RECIPES``, with a virtual FP32 Y (NVFP4 after the global scale's ``mul``)."""
+    ``BLOCK_RECIPES``, with a virtual FP32 Y (NVFP4 with the quantize's ``global_scale``)."""
     from cudnn.norm.batch_invariant._spec import QuantEpilogue
 
     fmt = "e2m1" if BLOCK_RECIPES[recipe][1] == cudnn.data_type.FP4_E2M1 else "e4m3"
-    return QuantEpilogue("nvfp4" if recipe == "nvfp4" else "mx", fmt, "mul" if recipe == "nvfp4" else "", "fp32")
+    return QuantEpilogue("nvfp4" if recipe == "nvfp4" else "mx", fmt, "gs" if recipe == "nvfp4" else "", "fp32")
 
 
 def build_block_quant(
@@ -500,8 +500,8 @@ def build_block_quant(
     must zero stands out): Q as its raw bytes (``uint8``, two FP4 codes per byte), the scale bytes flat, in ``layout``
     (``"128x4"`` or ``"linear"``).
 
-    ``recipe`` is a key of ``BLOCK_RECIPES``; with ``global_scale`` (by default, for NVFP4 alone) the quantize reads
-    ``mul(Y, gs)`` for a one-element FP32 ``gs`` bound to ``run``'s value. Y is declared ``leaf`` (virtual, or also an
+    ``recipe`` is a key of ``BLOCK_RECIPES``; with ``global_scale`` (by default, for NVFP4 alone) the quantize takes a
+    one-element FP32 ``global_scale`` bound to ``run``'s value. Y is declared ``leaf`` (virtual, or also an
     output with ``y_output``); ``residual``, ``training`` and ``override`` are as in :func:`build_quant`. ``run(rows,
     keep_sf=True)`` overrides every row operand but the scale bytes.
     """
@@ -531,11 +531,9 @@ def build_block_quant(
     if y_output:
         y.set_output(True).set_dim(list(x.shape)).set_stride(_packed(x.shape))
     gt = None
-    source = y
     if global_scale:
         gt = graph.tensor(name="global_scale", dim=[1] * x.dim(), stride=[1] * x.dim(), data_type=torch.float32)
-        source = graph.mul(a=y, b=gt, name="global_scale_mul")
-    q, sf = graph.block_scale_quantize(source, block_size=block, name="quantize")
+    q, sf = graph.block_scale_quantize(y, block_size=block, global_scale=gt, name="quantize")
     q.set_output(True).set_data_type(code_dtype)
     sf.set_output(True).set_data_type(sf_dtype)
     if layout == "128x4":

@@ -69,17 +69,18 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
   BF16 or host scale, Y as a divisor, a BF16 reciprocal of the scale or one the graph outputs, a non-FP8 output, and a
   scale the norm itself writes, its inverse RMS).
 - [Block-scaled quantization](test_bi_rmsnorm_block_quant.py) covers RMSNorm with Y quantized by `block_scale_quantize`
-  to NVFP4 (with and without the global-scale `mul`), MXFP4 and MXFP8, against the exact Y quantized by the standalone
+  to NVFP4 (with and without its `global_scale` input), MXFP4 and MXFP8, against the exact Y quantized by the standalone
   batch-invariant quantizers (`cudnn.ops`), codes and the whole scale buffer byte for byte: BF16, FP16 and FP32 inputs,
   padded scale columns, rows sharing warps and a cluster row, in the 128x4 and linear layouts at 135 rows (padded scale
   rows), with replays; Y declared BF16 and also an output; global-scale values bound at execute (an ordinary and a
   saturating one; more at L1); the residual add; row-count overrides across the 128-row padding boundary, and scale bytes left at the declared rows when X is
   overridden (rejected); QK-norm head views; staged and shared-memory placements at grids of 1 and 7, with the residual
   add too (the store pass reading the sum back); the 128x4 padding pass at the end of a grid of 2^31 threads (no write
-  outside the scale bytes); the quantizations the engine declines (a scale before an MX quantize, a divided global
-  scale, a global-scaled Y or a quantize computed in BF16, MX E5M2 codes, a column quantize, NVFP4 with UE8M0 scales,
+  outside the scale bytes); the quantizations the engine declines (a pointwise `mul` or `div` before the quantize, a
+  global scale on an MX quantize, a BF16 global scale or one the norm writes, a quantize computed in BF16, MX E5M2
+  codes, a column quantize, NVFP4 with UE8M0 scales,
   scale bytes not packed by row: 128x4 planes set apart, declared or through an override, and linear bytes ordered by
-  head); and that without the note no frontend norm engine takes the graph. Replays, batch invariance, training against
+  head); that without the note no frontend norm engine takes the graph, and nothing serves one with a global scale. Replays, batch invariance, training against
   inference, row-count overrides and known bytes of these graphs run in the determinism tests above.
 - [Quantization sweeps](test_bi_rmsnorm_quant_sweeps.py) (L1) run every combination of input case and encoding of the
   two files above, which run one case per input path and one per encoding at L0, the division codes of both formats

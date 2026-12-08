@@ -77,7 +77,7 @@ def test_quantized_classes_reach_every_scheduled_placement(residual, recipe):
 
     quant = {
         "tensor": QuantEpilogue("tensor", "e4m3", "mul_rcp", "fp32"),
-        "nvfp4": QuantEpilogue("nvfp4", "e2m1", "mul", "fp32"),
+        "nvfp4": QuantEpilogue("nvfp4", "e2m1", "gs", "fp32"),
         "mx": QuantEpilogue("mx", "e4m3", "", "fp32"),
     }[recipe]
     part = PART_TABLE["sm_100"]

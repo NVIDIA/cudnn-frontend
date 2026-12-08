@@ -10,9 +10,9 @@ the written sum.
 
 Y may be quantized (``_spec`` states the arithmetic): a pointwise ``mul`` or ``div`` of Y by a one-element FP32 device
 tensor (or a ``mul`` by the pointwise ``reciprocal`` of one) whose output Q is FP8_E4M3 or FP8_E5M2, a Y declared FP8
-itself, or a ``block_scale_quantize`` of Y along its last axis to NVFP4 (blocks of 16, FP4_E2M1 codes, FP8_E4M3 scales, after an optional ``mul`` by a one-element FP32
-global scale), MXFP4 or MXFP8 (blocks of 32, FP4_E2M1 or FP8_E4M3 codes, FP8_E8M0 scales), with its scale bytes linear
-or in the F8_128x4 layout, padding zeroed. Q is then written in place of Y, which is also written when it is a graph
+itself, or a ``block_scale_quantize`` of Y along its last axis to NVFP4 (blocks of 16, FP4_E2M1 codes, FP8_E4M3
+scales, with an optional one-element FP32 ``global_scale`` input), MXFP4 or MXFP8 (blocks of 32, FP4_E2M1 or FP8_E4M3
+codes, FP8_E8M0 scales), with its scale bytes linear or in the F8_128x4 layout, padding zeroed. Q is then written in place of Y, which is also written when it is a graph
 output; Y is rounded to its declared dtype (for a virtual Y, the graph's intermediate dtype) before it is quantized.
 
 An output may overwrite an input in place: Y or the sum may be bound to the buffer of X or of the residual when it
@@ -301,7 +301,9 @@ _BLOCK_RECIPES = {
 
 
 def _match_block_quantization(facts, operands: dict) -> _Quantized:
-    """A ``block_scale_quantize`` of Y along its normalized axis, after a ``mul`` by the NVFP4 global scale or directly."""
+    """A ``block_scale_quantize`` of Y along its normalized axis, NVFP4 with or without its ``global_scale`` input. A
+    pointwise op between Y and the quantize is declined: the fused kernel would not round its product as the graph
+    does, and the NVFP4 global scale has its own input."""
     y, epilogue = facts.y_t, facts.y_epilogue
     q, sf = epilogue.q_t, epilogue.sf_t
     rank = len(y.get_dim())
@@ -314,18 +316,21 @@ def _match_block_quantization(facts, operands: dict) -> _Quantized:
             f"FP8_E8M0 scales (MXFP4, MXFP8); got block {key[0]}, {key[1]} codes and {key[2]} scales"
         )
     recipe, fmt = _BLOCK_RECIPES[key]
-    factor = epilogue.factor_t
+    if epilogue.factor_op is not None:
+        raise NotImplementedError(
+            f"{NAME} does not fuse a pointwise {epilogue.factor_op} before a block_scale_quantize; an NVFP4 global scale is "
+            "the quantize's global_scale input"
+        )
+    factor = epilogue.global_scale_t
     if factor is not None:
-        if recipe != "nvfp4" or epilogue.factor_op != "mul" or epilogue.factor_reciprocal:
-            raise NotImplementedError(f"{NAME} applies a scale before a block_scale_quantize only as the NVFP4 global scale, a mul")
-        if not epilogue.scaled_t.is_virtual or epilogue.scaled_t.get_data_type() != data_type.FLOAT:
-            raise NotImplementedError(f"{NAME} requires the global-scaled Y before an NVFP4 quantize to be virtual and FP32")
+        if recipe != "nvfp4":
+            raise NotImplementedError(f"{NAME} applies a block_scale_quantize global_scale to NVFP4 (blocks of 16) only")
         _check_factor(factor)
     layout = {None: "linear", tensor_reordering.NONE: "linear", tensor_reordering.F8_128x4: "128x4"}.get(sf.reordering_type)
     if layout is None or sf.is_virtual or sf.is_pass_by_value or sf.ragged_offset is not None:
         raise NotImplementedError(f"{NAME} requires the quantize's scale output in device memory, linear or in the F8_128x4 layout")
     operands["Q"] = q
-    return _Quantized(QuantEpilogue(recipe, fmt, epilogue.factor_op or "", _leaf_dtype(y, operands)), factor, sf, layout)
+    return _Quantized(QuantEpilogue(recipe, fmt, "gs" if factor is not None else "", _leaf_dtype(y, operands)), factor, sf, layout)
 
 
 def _fp4_elements(dims, strides) -> tuple:

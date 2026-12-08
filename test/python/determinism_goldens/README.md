@@ -372,12 +372,12 @@ Rubin (SM107) the file passes. SM100 dtype rejections are unverified.
 
 The graphs are `rmsnorm` (optionally after the residual add) followed by a `mul` or `div` of Y by a one-element FP32
 scale (or a `mul` by its `reciprocal`) into an FP8 output, or by `block_scale_quantize` of Y along its last axis to
-NVFP4 (after an optional `mul` by the global scale), MXFP4 or MXFP8, under the `BATCH_INVARIANT` note. All 536 L0
-cases of the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), 305 of them new for the quantization,
+NVFP4 (with an optional `global_scale` input), MXFP4 or MXFP8, under the `BATCH_INVARIANT` note. All 540 L0
+cases of the [batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), 309 of them new for the quantization,
 passed on SM100 (148 SMs, driver 590.47) with goldens compared strictly, under the placements the heuristic picks for
 quantized classes, and so did the 87 L1 cases (every placement of the cluster and QK-norm classes and of five
 block-scaled quantizations, one with the residual add; every combination of input case and encoding of the
-quantization checks): 623 passed, none skipped. The run used cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch 2.13.0+cu130 and
+quantization checks): 627 passed, none skipped. The run used cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch 2.13.0+cu130 and
 TVM-FFI 0.1.13.post3. SM103 and SM107 were not run.
 
 Coverage:
@@ -393,8 +393,8 @@ Coverage:
   and takes `div.rn` near a code boundary or for a scale outside [2^-126, 2^126]; over 4.2 million adversarial
   values under each of 13 scales per format (normal, powers of two, out of range, subnormal) every code matched the
   exact model.
-- Block-scaled: every determinism check of the RMSNorm and residual add graphs also ran with NVFP4 (after the global
-  scale's `mul`) and MXFP4 in the 128x4 layout and MXFP8 in the linear layout, from a virtual FP32 Y, for BF16 4096,
+- Block-scaled: every determinism check of the RMSNorm and residual add graphs also ran with NVFP4 (with its
+  `global_scale` input) and MXFP4 in the 128x4 layout and MXFP8 in the linear layout, from a virtual FP32 Y, for BF16 4096,
   FP32 2048 (4-element granules), BF16 128 (rows sharing warps) and BF16 131072 (a cluster row), inference and
   training: the codes and scale bytes as rows matched the exact model byte for byte, and the decoded values an FP64
   reference within the code spacing; replays, reordered, duplicated and truncated rows, changed neighbours, training

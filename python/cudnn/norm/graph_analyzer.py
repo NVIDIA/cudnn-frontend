@@ -85,8 +85,9 @@ class NormEpilogue:
     divisor of a ``div``, whose numerator is Y), or with ``factor_reciprocal`` the input of the pointwise
     ``reciprocal`` node whose output ``reciprocal_t`` that operand is; ``scaled_t`` is the mul's or div's output. ``block_size`` is set when a
     ``block_scale_quantize`` ends the chain, with its ``axis`` and ``transpose`` attributes as declared (None and False
-    when unset), its ``group_offset_t`` input and its ``sf_t`` scale output. ``q_t`` is the chain's last data output: the
-    quantize's Y, else the pointwise output. Y itself may be virtual or also a graph output (``NormGraphFacts.y_t``).
+    when unset), its ``group_offset_t`` and ``global_scale_t`` inputs and its ``sf_t`` scale output. ``q_t`` is the
+    chain's last data output: the quantize's Y, else the pointwise output. Y itself may be virtual or also a graph
+    output (``NormGraphFacts.y_t``).
     """
 
     factor_op: Optional[str] = None
@@ -98,6 +99,7 @@ class NormEpilogue:
     axis: Optional[int] = None
     transpose: bool = False
     group_offset_t: Any = None
+    global_scale_t: Any = None
     sf_t: Any = None
     q_t: Any = None
 
@@ -426,8 +428,8 @@ def _pointwise_mode(node: Any) -> Optional[str]:
 def _epilogue(facts: NormGraphFacts, nodes: list, norm: Any) -> tuple:
     """``(epilogue, rest)``: the :class:`NormEpilogue` that the nodes reading Y form and the nodes left over, ``(None,
     nodes)`` when no node reads Y, or ``(None, None)`` when nodes read Y without forming an epilogue. ``nodes`` are the
-    graph's nodes but the ``norm`` node; the scale the epilogue applies (or the tensor its reciprocal is taken of) is a
-    tensor no node produces, the norm's own outputs included."""
+    graph's nodes but the ``norm`` node; the scale the epilogue applies (or the tensor its reciprocal is taken of) and
+    the quantize's global scale are tensors no node produces, the norm's own outputs included."""
     after = _consumers(nodes, facts.y_t)
     if not after:
         return None, nodes
@@ -471,12 +473,16 @@ def _epilogue(facts: NormGraphFacts, nodes: list, norm: Any) -> tuple:
         q, sf = _port(outputs, "Y"), _port(outputs, "scale")
         if q is None or sf is None or _consumers(nodes, q) or _consumers(nodes, sf):
             return None, None
+        global_scale = _port(dict(node.inputs), "global_scale")
+        if global_scale is not None and _producers([norm, *nodes], global_scale):
+            return None, None
         axis = params.get("axis")
         fields.update(
             block_size=int(params.get("block_size") or 0),
             axis=None if axis is None else int(axis),
             transpose=bool(params.get("transpose", False)),
             group_offset_t=_port(dict(node.inputs), "group_offset"),
+            global_scale_t=global_scale,
             sf_t=sf,
             q_t=q,
         )

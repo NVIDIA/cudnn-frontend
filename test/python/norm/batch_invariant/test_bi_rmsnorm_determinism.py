@@ -7,8 +7,8 @@ Forward only: the note selects a forward engine, and the backward graph does not
 graph also run the residual add + RMSNorm graph, ``h = x + residual`` (an output) then ``rmsnorm(h)``, whose sum is
 ``add.rn`` rounded to the input dtype and whose Y and inverse RMS are those of the class over the written sum, and both
 graphs with a virtual FP32 Y quantized: to FP8 E4M3 as ``div(Y, scale)``, whose codes are
-``cvt.rn.satfinite.e4m3(div.rn(y, scale))``, and by ``block_scale_quantize`` to NVFP4 (after the global scale's
-``mul``), MXFP4 and MXFP8, whose codes and scale bytes are those of the batch-invariant quantizers applied to Y. The
+``cvt.rn.satfinite.e4m3(div.rn(y, scale))``, and by ``block_scale_quantize`` to NVFP4 (with its ``global_scale``
+input), MXFP4 and MXFP8, whose codes and scale bytes are those of the batch-invariant quantizers applied to Y. The
 block-scaled graphs run over ``BLOCK_CASES``, one input per code path of the encode, and are compared as rows: the codes
 and the scale bytes of each row (the 128x4 layout's padding is checked in ``test_bi_rmsnorm_block_quant.py``).
 """

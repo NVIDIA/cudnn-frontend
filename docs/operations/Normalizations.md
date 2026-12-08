@@ -432,27 +432,27 @@ g.execute({x: x_buf, w: w_buf, eps: eps_cpu, s: s_buf, q: q_buf}, workspace)
 The engine also serves `block_scale_quantize` of Y along its last axis, which must be the whole normalized axis, with
 or without the residual add:
 
-| Recipe | `block_size` | Codes | Scales | Before the quantize |
+| Recipe | `block_size` | Codes | Scales | Global scale |
 | --- | --- | --- | --- | --- |
-| NVFP4 | 16 | FP4_E2M1 | FP8_E4M3 | an optional `mul(Y, gs)` by a one-element FP32 device tensor, the global scale |
-| MXFP4 | 32 | FP4_E2M1 | FP8_E8M0 | nothing |
-| MXFP8 | 32 | FP8_E4M3 | FP8_E8M0 | nothing |
+| NVFP4 | 16 | FP4_E2M1 | FP8_E4M3 | the quantize's optional `global_scale` input, a one-element FP32 device tensor |
+| MXFP4 | 32 | FP4_E2M1 | FP8_E8M0 | none |
+| MXFP8 | 32 | FP8_E4M3 | FP8_E8M0 | none |
 
 The codes and scale bytes are bit for bit those of the batch-invariant quantizers `cudnn.ops.nvfp4_quantize_forward(Y,
 gs)`, `mxfp4_quantize_forward(Y)` and `mxfp8_quantize_forward(Y)` applied to the batch-invariant RMSNorm graph's Y, in
-its declared dtype as above. In these graphs the `mul` before an NVFP4 quantize is the quantizer's global scale, not
-a product the graph rounds: the recipe applies `gs` once, inside the block scale chain, so the scale bytes can differ
-from those of quantizing the FP32 product `Y * gs`, and the codes decode as `q * sf / gs`. `gs` is a positive, finite input of the graph; without the `mul`, `gs` is 1. The scale bytes
-are declared with the dims `block_scale_quantize` infers, `[..., hidden / block_size]`, packed by row, and laid out
+its declared dtype as above. The NVFP4 recipe applies the global scale `gs` once, inside the block scale chain, and
+the codes decode as `q * sf / gs`; `gs` is a positive, finite input of the graph, and 1 without the input. A pointwise
+op between Y and the quantize is not fused: the graph rounds its product before the quantize, which the recipe does
+not form, so such a graph is declined. The scale bytes are declared with the dims `block_scale_quantize` infers, `[..., hidden / block_size]`, packed by row, and laid out
 over the flattened rows: linear, or, with the F8_128x4 reordering type, in the 128x4 layout with rows padded to 128 and
 columns to 4, every padding byte written as zero; the buffer bound to them must hold the padded size. Each row of X
 (each head, for QK-norm head views) is a row of the scale layout.
 
 ```python
-# q, sf = nvfp4(rmsnorm(x) * w, gs)
+# q, sf = nvfp4(rmsnorm(x) * w, global scale gs)
 y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=x, scale=w, bias=None, epsilon=eps)
 gs = g.tensor(dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT)
-q, sf = g.block_scale_quantize(g.mul(a=y, b=gs), block_size=16)
+q, sf = g.block_scale_quantize(y, block_size=16, global_scale=gs)
 q.set_output(True).set_data_type(cudnn.data_type.FP4_E2M1)
 sf.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3).set_reordering_type(cudnn.tensor_reordering.F8_128x4)
 ```

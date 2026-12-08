@@ -3,8 +3,8 @@
 
 """RMSNorm with Y block-scale quantized (NVFP4, MXFP4, MXFP8) under the BATCH_INVARIANT note.
 
-The graph is ``rmsnorm`` (optionally after a residual add), an optional ``mul`` of Y by the NVFP4 global scale, then
-``block_scale_quantize`` along the last axis. The codes and scale bytes are those of the batch-invariant quantizer
+The graph is ``rmsnorm`` (optionally after a residual add), then ``block_scale_quantize`` of Y along the last axis,
+NVFP4 with or without its ``global_scale`` input. The codes and scale bytes are those of the batch-invariant quantizer
 classes (``nvfp4.quant``, ``mxfp4.quant``, ``mxfp8.quant``) over Y in its declared dtype, so every check compares the
 fused graph byte for byte, padding of the 128x4 scale layout included, with the RMSNorm class's exact Y quantized by
 the standalone quantizers of ``cudnn.ops``. Replays, batch invariance, training against inference, row counts through
@@ -236,23 +236,40 @@ def _declined_graph(case):
     eps = graph.tensor_like(torch.full((1, 1), 1e-6), name="epsilon")
     y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=xt, scale=wt, bias=None, epsilon=eps)
     source = y
-    if case in ("mx-after-mul", "div-global-scale", "bf16-global-scaled-y"):
-        st = graph.tensor(name="gs", dim=[1, 1], stride=[1, 1], data_type=torch.float32)
-        source = graph.div(a=y, b=st) if case == "div-global-scale" else graph.mul(a=y, b=st)
-        if case == "bf16-global-scaled-y":
-            source.set_data_type(cudnn.data_type.BFLOAT16)
-    block = 32 if case in ("mx-after-mul", "e5m2-mx") else 16
+    if case in ("mul-before-nvfp4", "mul-before-mx", "div-before-nvfp4"):
+        st = graph.tensor(name="s", dim=[1, 1], stride=[1, 1], data_type=torch.float32)
+        source = graph.div(a=y, b=st) if case == "div-before-nvfp4" else graph.mul(a=y, b=st)
+    block = 32 if case in ("mul-before-mx", "global-scale-on-mx", "e5m2-mx") else 16
     kwargs = {"transpose": True, "axis": 0} if case == "column-quantize" else {}
     if case == "bf16-quantize":
         kwargs = {"compute_data_type": cudnn.data_type.BFLOAT16}
+    if case in ("global-scale-on-mx", "bf16-global-scale"):
+        gs_dtype = torch.bfloat16 if case == "bf16-global-scale" else torch.float32
+        kwargs["global_scale"] = graph.tensor(name="gs", dim=[1, 1], stride=[1, 1], data_type=gs_dtype)
     q, sf = graph.block_scale_quantize(source, block_size=block, **kwargs)
     q.set_output(True).set_data_type(cudnn.data_type.FP8_E5M2 if case == "e5m2-mx" else cudnn.data_type.FP4_E2M1)
     sf.set_output(True).set_data_type(cudnn.data_type.FP8_E8M0 if block == 32 or case == "nvfp4-ue8m0" else cudnn.data_type.FP8_E4M3)
     return graph
 
 
-@pytest.mark.parametrize("case", ["mx-after-mul", "div-global-scale", "bf16-global-scaled-y", "bf16-quantize", "e5m2-mx", "column-quantize", "nvfp4-ue8m0"])
+DECLINED = [
+    "mul-before-nvfp4",
+    "mul-before-mx",
+    "div-before-nvfp4",
+    "global-scale-on-mx",
+    "bf16-global-scale",
+    "bf16-quantize",
+    "e5m2-mx",
+    "column-quantize",
+    "nvfp4-ue8m0",
+]
+
+
+@pytest.mark.parametrize("case", DECLINED)
 def test_unsupported_block_quantization_raises(bi_device, case):
+    """Declined with the engine's reason. A pointwise ``mul`` or ``div`` between Y and the quantize is declined rather
+    than read as a global scale: the graph rounds that product, which the NVFP4 recipe does not form; the global scale
+    is the quantize's own input."""
     graph = _declined_graph(case)
     graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="batch_invariant_rmsnorm"):
@@ -282,6 +299,31 @@ def test_head_major_linear_scale_bytes_are_declined(bi_device):
     graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="packed by row"):
         graph.build([cudnn.heur_mode.A])
+
+
+def test_a_global_scale_the_norm_produces_is_declined(bi_device):
+    """A one-row training graph's inverse RMS is a one-element FP32 tensor, but the norm writes it: it is not a global
+    scale of the graph, and no frontend norm engine builds the quantize."""
+    graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    xt = graph.tensor(name="X", dim=[1, 256], stride=[256, 1], data_type=torch.bfloat16)
+    wt = graph.tensor(name="W", dim=[1, 256], stride=[256, 1], data_type=torch.bfloat16)
+    eps = graph.tensor_like(torch.full((1, 1), 1e-6), name="epsilon")
+    y, inv = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.TRAINING, input=xt, scale=wt, bias=None, epsilon=eps)
+    inv.set_output(True).set_data_type(torch.float32).set_dim([1, 1]).set_stride([1, 1])
+    q, sf = graph.block_scale_quantize(y, block_size=16, global_scale=inv)
+    q.set_output(True).set_data_type(cudnn.data_type.FP4_E2M1)
+    sf.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        graph.build([cudnn.heur_mode.A])
+
+
+def test_the_global_scale_needs_the_note(bi_device):
+    """The backend's ``block_scale_quantize`` has no global scale, so without the note nothing serves a quantize that
+    binds one."""
+    x, w = _inputs(128, 1024, torch.bfloat16, 83, bi_device)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        build_block_quant(x, w, recipe="nvfp4", note=False)
 
 
 def test_without_the_note_no_frontend_engine_serves_the_quantize(bi_device):
