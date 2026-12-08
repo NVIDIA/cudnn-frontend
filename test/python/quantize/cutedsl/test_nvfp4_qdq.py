@@ -17,8 +17,7 @@ import cudnn
 from cudnn.frost.buffers import cutedsl_requirement_error
 from cudnn.quantize.nvfp4_qdq.api import (
     NVFP4_QDQ_ARCHS,
-    _compute_nvfp4_amax,
-    _compute_nvfp4_amaxes_homogeneous,
+    _compute_amaxes_on_current_device,
     _cutedsl_support_error,
 )
 from determinism_utils import assert_bitwise, assert_replays
@@ -62,6 +61,24 @@ requires_sm10x = pytest.mark.skipif(
 
 def _ref_amax(x: torch.Tensor) -> torch.Tensor:
     return torch.linalg.vector_norm(x, ord=float("inf"), dtype=torch.float32)
+
+
+def _internal_amax(xs: list[torch.Tensor]) -> torch.Tensor:
+    first = xs[0]
+    ptrs = tuple(t.data_ptr() for t in xs)
+    ptr_or = 0
+    for ptr in ptrs:
+        ptr_or |= ptr
+    sm_count = torch.cuda.get_device_properties(first.device).multi_processor_count
+    return _compute_amaxes_on_current_device(
+        ptrs,
+        device=first.device,
+        device_index=first.device.index,
+        sm_count=sm_count,
+        is_bfloat16=first.dtype == torch.bfloat16,
+        blocks_per_weight=first.numel() // 16,
+        align32=(ptr_or & 31) == 0,
+    )
 
 
 @pytest.mark.L0
@@ -200,7 +217,7 @@ def test_nvfp4_qdq_bit_exact_against_transformer_engine(dtype, mode, cfg):
     except TypeError as exc:
         pytest.skip(f"installed Transformer Engine lacks NVFP4 4over6 arguments: {exc}")
     else:
-        internal_amax = _compute_nvfp4_amax(x)
+        internal_amax = _internal_amax([x]).squeeze(0)
         assert_bit_exact_f32(internal_amax, te_amax, f"te amax {dtype} {mode} {config_id(cfg)}")
 
         actual = cudnn.ops.nvfp4_qdq_forward(x, internal_amax, **cfg)
@@ -250,7 +267,7 @@ def test_nvfp4_qdq_16byte_aligned_fallback(dtype, cfg):
     assert x.is_contiguous() and x.data_ptr() % 16 == 0 and x.data_ptr() % 32 == 16
 
     amax = _ref_amax(x)
-    assert_bit_exact_f32(_compute_nvfp4_amax(x), amax, "16B internal amax")
+    assert_bit_exact_f32(_internal_amax([x]).squeeze(0), amax, "16B internal amax")
 
     expected = nvfp4_qdq_reference(x, amax, **cfg)
     actual = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)
@@ -384,22 +401,14 @@ def test_internal_amax_edge_values_bit_exact(dtype):
 
     for name, x in cases:
         ref = _ref_amax(x)
-        got = _compute_nvfp4_amax(x)
+        got = _internal_amax([x]).squeeze(0)
         assert_bit_exact_f32(got, ref, f"internal amax {dtype} {name}")
 
     # Batched internal amax across 12 tensors (multiple inline-8 chunks).
     group = [make_test_tensor((64, 128), dtype, "random", device, seed=810 + i) for i in range(12)]
     group[5][3, 7] = float("nan")
     group[9].view(torch.uint16).fill_(0x8000)
-    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-    got_group = _compute_nvfp4_amaxes_homogeneous(
-        tuple(t.data_ptr() for t in group),
-        device=device,
-        device_index=device.index,
-        sm_count=sm_count,
-        dtype=dtype,
-        num_elements=group[0].numel(),
-    )
+    got_group = _internal_amax(group).unbind(0)
     for idx, (got, w) in enumerate(zip(got_group, group, strict=True)):
         assert_bit_exact_f32(got, _ref_amax(w), f"internal batched amax[{idx}] {dtype}")
 
@@ -772,8 +781,40 @@ def test_internal_amax_canonical_nan_replay(dtype):
     nan_u16 = nan_x.view(torch.uint16)
     nan_u16[1, 3] = 0x7FC1 if dtype == torch.bfloat16 else 0x7E01
     nan_u16[200, 500] = 0xFFFF
-    first_bits = _compute_nvfp4_amax(nan_x).view(torch.int32).clone()
+    first_bits = _internal_amax([nan_x]).squeeze(0).view(torch.int32).clone()
     assert int(first_bits.item()) == 0x7FC00000
     for _ in range(8):
-        cur_bits = _compute_nvfp4_amax(nan_x).view(torch.int32)
+        cur_bits = _internal_amax([nan_x]).squeeze(0).view(torch.int32)
         assert torch.equal(cur_bits, first_bits)
+
+
+@requires_sm10x
+@pytest.mark.L0
+@torch.inference_mode()
+def test_nvfp4_qdq_warm_out_allocates_nothing_and_never_syncs():
+    """Warm preallocated single and grouped launches perform zero CUDA allocations and zero host syncs (Rule 8 R9)."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    cfg = {"use_4over6": True, "e4m3_max": 256, "error_mode": "MSE", "error_use_fast_math": True}
+    x = make_test_tensor((32, 128), torch.bfloat16, "random", device, seed=1601)
+    amax = _ref_amax(x)
+    out = torch.empty_like(x)
+
+    xs = [make_test_tensor((16, 128), torch.bfloat16, "random", device, seed=1610 + i) for i in range(10)]
+    amaxes = [_ref_amax(w) for w in xs]
+    ptr_table = torch.tensor([w.data_ptr() for w in xs] + [a.data_ptr() for a in amaxes], dtype=torch.int64, device=device)
+    stacked_out = torch.empty((10, 16, 128), dtype=torch.bfloat16, device=device)
+
+    # Warm up both specializations before enabling allocation/sync checks.
+    cudnn.ops.nvfp4_qdq_forward(x, amax, out=out, **cfg)
+    cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, ptr_table=ptr_table, out=stacked_out, **cfg)
+    torch.cuda.synchronize(device)
+
+    alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        for _ in range(3):
+            cudnn.ops.nvfp4_qdq_forward(x, amax, out=out, **cfg)
+            cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, ptr_table=ptr_table, out=stacked_out, **cfg)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == alloc_before

@@ -305,7 +305,11 @@ def _te_nvfp4_env(cfg: dict):
 
 
 def te_nvfp4_qdq_reference(x: torch.Tensor, cfg: dict) -> tuple[torch.Tensor, torch.Tensor]:
-    """Transformer Engine 1D 1x16 per-tensor NVFP4 QDQ oracle (NVIDIA/TransformerEngine#2972, #3068)."""
+    """Transformer Engine 1D 1x16 per-tensor NVFP4 QDQ oracle.
+
+    Matches https://github.com/NVIDIA/TransformerEngine/pull/2972 and
+    https://github.com/NVIDIA/TransformerEngine/pull/3068.
+    """
     import transformer_engine.pytorch as te
 
     m, n = x.shape

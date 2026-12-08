@@ -2,22 +2,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Adapted from radixark/miles (miles/kernels/quant/nvfp4_qdq.py, PRs #2864 and #5206).
-# Vectorized load, FP4 conversion, and Four Over Six structure adapted from FlashInfer's
-# CuTe DSL NVFP4 quantizer.
+# Adapted from radixark/miles (miles/kernels/quant/nvfp4_qdq.py):
+#   https://github.com/radixark/miles/pull/2864
+#   https://github.com/radixark/miles/pull/5206
+# Vectorized load, FP4 conversion, and Four Over Six structure adapted from
+# FlashInfer's CuTe DSL NVFP4 quantizer:
+#   https://github.com/flashinfer-ai/flashinfer/pull/3448
 
-"""Fused CuTe DSL NVFP4 quantize-dequantize (QDQ) and amax kernels for SM10x.
+"""Fused CuTe DSL NVFP4 quantize-dequantize (QDQ) and internal amax kernels for SM10x.
 
-The QDQ kernels keep the E4M3 block scale and packed E2M1 values in registers
-and write only the dequantized BF16/FP16 result, supplying fake-quantized
-weights for W4A16 QAT/RL recipes (see
-https://humansand.ai/blog/faster-than-light-nvfp4-decode).
-
-Arithmetic order mirrors Transformer Engine's 1D, 1x16, per-tensor NVFP4
-implementation (``NVIDIA/TransformerEngine#2972`` and
-``NVIDIA/TransformerEngine#3068``) across standard NVFP4 and the full Four Over
-Six matrix (MAE/MSE, E4M3-max 256/448, exact and FP16 candidate-error
-evaluation).
+The QDQ kernels keep E4M3 block scales and packed E2M1 codes in registers and
+write only the dequantized BF16/FP16 result. Arithmetic order matches
+Transformer Engine's 1D, 1x16, per-tensor NVFP4 recipe across standard NVFP4
+and the full Four Over Six matrix (MAE/MSE, E4M3-max 256/448, exact and FP16
+candidate-error evaluation).
 """
 
 from __future__ import annotations
@@ -30,17 +28,14 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
+from cutlass.base_dsl.version_info import CUDA_VERSION
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from cudnn._cutlass_compat import SmemAllocator as _SmemAllocator
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.device import compute_capability, device_context
 
 from ..config import NVFP4QDQConfig, NVFP4QDQErrorMode
-
-try:
-    from cutlass.memory import SmemAllocator as _SmemAllocator
-except ImportError:  # pragma: no cover - older CUTLASS fallback
-    from cutlass.utils import SmemAllocator as _SmemAllocator
 
 FP4_BLOCK_SIZE = 16
 FP4_BLOCK_BYTES = FP4_BLOCK_SIZE * 2
@@ -64,7 +59,7 @@ _EXACT_4OVER6_MIN_BLOCKS_PER_SM = 8
 _EXACT_4OVER6_BLOCKS_PER_THREAD = 1
 _AMAX_UNROLL = 4
 
-_HAS_DIRECT_FP4_TO_BF16_CVT = cutlass.CUDA_VERSION.major > 13 or (cutlass.CUDA_VERSION.major == 13 and cutlass.CUDA_VERSION.minor >= 2)
+_HAS_DIRECT_FP4_TO_BF16_CVT = (int(CUDA_VERSION.major), int(CUDA_VERSION.minor)) >= (13, 2)
 
 _QDQ_CACHE_MODULE = "nvfp4_qdq"
 _AMAX_CACHE_MODULE = "nvfp4_amax"

@@ -7,24 +7,24 @@ quantization-aware training (fake QAT) and W4A16 reinforcement learning recipes.
 The QDQ kernels keep the E4M3 block scale and packed E2M1 values in registers and write
 only the dequantized BF16 or FP16 tensor, avoiding intermediate FP4 and block-scale
 global memory traffic. Their numerical contract matches Transformer Engine's 1D, 1x16,
-per-tensor NVFP4 implementation ([`NVIDIA/TransformerEngine#2972`](https://github.com/NVIDIA/TransformerEngine/pull/2972)
-and [`NVIDIA/TransformerEngine#3068`](https://github.com/NVIDIA/TransformerEngine/pull/3068))
-bit-for-bit across standard NVFP4 and the full Four Over Six matrix (MAE/MSE, E4M3-max
-256/448, exact and FP16 candidate-error evaluation).
+per-tensor NVFP4 implementation (https://github.com/NVIDIA/TransformerEngine/pull/2972
+and https://github.com/NVIDIA/TransformerEngine/pull/3068) bit-for-bit across standard
+NVFP4 and the full Four Over Six matrix (MAE/MSE, E4M3-max 256/448, exact and FP16
+candidate-error evaluation).
 
 These kernels originate from the W4A16 RL fake-QAT recipe described in
 ["Faster-than-light NVFP4 decode—with precision"](https://humansand.ai/blog/faster-than-light-nvfp4-decode)
-and were developed in [`radixark/miles#2864`](https://github.com/radixark/miles/pull/2864)
-and [`radixark/miles#5206`](https://github.com/radixark/miles/pull/5206), with vectorized
-I/O, FP4 conversion, and Four Over Six structure adapted from FlashInfer's CuTe DSL NVFP4
-quantizer ([`flashinfer-ai/flashinfer#3448`](https://github.com/flashinfer-ai/flashinfer/pull/3448)).
+and were developed in https://github.com/radixark/miles/pull/2864 and
+https://github.com/radixark/miles/pull/5206, with vectorized I/O, FP4 conversion, and
+Four Over Six structure adapted from FlashInfer's CuTe DSL NVFP4 quantizer
+(https://github.com/flashinfer-ai/flashinfer/pull/3448).
 
 ## Requirements
 
-- CuTe DSL >= 4.8.0 (`nvidia-cutlass-dsl[cu13]>=4.8.0`). Older versions are rejected with
+- CuTe DSL ≥ 4.8.0 (`nvidia-cutlass-dsl[cu13]>=4.8.0`). Older versions are rejected with
   an `ImportError` naming the version before the kernel module is imported.
 - Datacenter Blackwell / Rubin compute capability: SM100, SM103, or SM107 (SM107 requires
-  a CuTe DSL bound to CUDA >= 13.4).
+  a CuTe DSL bound to CUDA ≥ 13.4).
 
 ## Recipes
 
@@ -63,7 +63,7 @@ elementwise `|dq_j - x_j|` (`MAE`) or `(dq_j - x_j)^2` (`MSE`), either in exact 
 
 ## Tensor contract
 
-- `input`: contiguous CUDA tensor of dtype `torch.bfloat16` or `torch.float16`, rank >= 1,
+- `input`: contiguous CUDA tensor of dtype `torch.bfloat16` or `torch.float16`, `rank >= 1`,
   shape `(..., K)` with `K` a positive multiple of 16, `0 < numel <= 2^31 - 1`, and
   16-byte aligned base pointer (32-byte alignment selects the 256-bit vectorized `v8.u32`
   load/store specialization; 16-byte alignment falls back to 128-bit `v4.u32`).

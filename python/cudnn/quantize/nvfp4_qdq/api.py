@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Adapted from radixark/miles (miles/kernels/quant/nvfp4_qdq.py, PRs #2864 and #5206).
+# Adapted from radixark/miles (miles/kernels/quant/nvfp4_qdq.py):
+#   https://github.com/radixark/miles/pull/2864
+#   https://github.com/radixark/miles/pull/5206
 
 """PyTorch entry points for fused CuTe DSL NVFP4 quantize-dequantize (QDQ).
 
@@ -19,14 +21,16 @@ reduction kernel.
 from __future__ import annotations
 
 import functools
-from collections.abc import Sequence
-from typing import Optional
+from collections.abc import Callable, Sequence
+from typing import Optional, TypeVar
 
 import torch
 
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error
 
 from .config import NVFP4QDQConfig, NVFP4QDQErrorMode, parse_nvfp4_qdq_config
+
+_T = TypeVar("_T")
 
 #: Supported compute capabilities: SM100 (B200), SM103 (B300), and SM107 (Rubin).
 NVFP4_QDQ_ARCHS = ((10, 0), (10, 3), (10, 7))
@@ -184,27 +188,36 @@ def _validate_ptr_table(ptr_table: torch.Tensor, num_weights: int, device: torch
     return ptr
 
 
-def _launch_amax_chunks_on_current_device(
-    amaxes_out: torch.Tensor,
+def _run_on_device(device_index: int, fn: Callable[[], _T]) -> _T:
+    """Invoke ``fn`` with ``device_index`` active, restoring the caller's device."""
+    if torch.cuda.current_device() == device_index:
+        return fn()
+    with torch.cuda.device(device_index):
+        return fn()
+
+
+def _compute_amaxes_on_current_device(
     in_ptrs: Sequence[int],
     *,
+    device: torch.device,
     device_index: int,
     sm_count: int,
     is_bfloat16: bool,
     blocks_per_weight: int,
     align32: bool,
-) -> None:
+) -> torch.Tensor:
+    """Compute per-tensor FP32 amaxes on ``device_index`` into a fresh 1-D buffer."""
     from .cutedsl.kernels import get_amax_specialization
 
-    # Resolve specialization before zeroing so an unwarmed capture never records a stray memset.
+    # Resolve specialization before allocating/zeroing so an unwarmed capture never records stray work.
     kernel_fn = get_amax_specialization(
         device_index,
         is_bfloat16,
         align32,
         is_capturing=torch.cuda.is_current_stream_capturing,
     )
-    amaxes_out.zero_()
     num_weights = len(in_ptrs)
+    amaxes_out = torch.zeros(num_weights, dtype=torch.float32, device=device)
     for start in range(0, num_weights, _INLINE_BATCH_MAX):
         end = min(start + _INLINE_BATCH_MAX, num_weights)
         chunk = in_ptrs[start:end]
@@ -220,68 +233,7 @@ def _launch_amax_chunks_on_current_device(
         ptr_args = (*chunk, *(0,) * pad) if pad else tuple(chunk)
         target = amaxes_out if chunk_len == num_weights else amaxes_out[start:end]
         kernel_fn(target, chunk_len, blocks_per_weight, ctas_per_weight, *ptr_args)
-
-
-def _compute_nvfp4_amax(input: torch.Tensor) -> torch.Tensor:
-    """Internal fast NaN-propagating FP32 amax for a validated BF16/FP16 CUDA tensor."""
-    device_index, _, sm_count, num_elements, x_ptr = _validate_tensor(input, "nvfp4_qdq_forward")
-    blocks_per_weight = num_elements // _FP4_BLOCK_SIZE
-    is_bfloat16 = input.dtype == torch.bfloat16
-    align32 = (x_ptr & 31) == 0
-
-    def _run() -> torch.Tensor:
-        buf = torch.empty(1, dtype=torch.float32, device=input.device)
-        _launch_amax_chunks_on_current_device(
-            buf,
-            (x_ptr,),
-            device_index=device_index,
-            sm_count=sm_count,
-            is_bfloat16=is_bfloat16,
-            blocks_per_weight=blocks_per_weight,
-            align32=align32,
-        )
-        return buf.squeeze(0)
-
-    if torch.cuda.current_device() == device_index:
-        return _run()
-    with torch.cuda.device(device_index):
-        return _run()
-
-
-def _compute_nvfp4_amaxes_homogeneous(
-    in_ptrs: Sequence[int],
-    *,
-    device: torch.device,
-    device_index: int,
-    sm_count: int,
-    dtype: torch.dtype,
-    num_elements: int,
-) -> tuple[torch.Tensor, ...]:
-    """Internal fast batched NaN-propagating FP32 amax for validated homogeneous tensors."""
-    ptr_or = 0
-    for ptr in in_ptrs:
-        ptr_or |= ptr
-    align32 = (ptr_or & 31) == 0
-    blocks_per_weight = num_elements // _FP4_BLOCK_SIZE
-    is_bfloat16 = dtype == torch.bfloat16
-
-    def _run() -> tuple[torch.Tensor, ...]:
-        target = torch.empty(len(in_ptrs), dtype=torch.float32, device=device)
-        _launch_amax_chunks_on_current_device(
-            target,
-            in_ptrs,
-            device_index=device_index,
-            sm_count=sm_count,
-            is_bfloat16=is_bfloat16,
-            blocks_per_weight=blocks_per_weight,
-            align32=align32,
-        )
-        return target.unbind(0)
-
-    if torch.cuda.current_device() == device_index:
-        return _run()
-    with torch.cuda.device(device_index):
-        return _run()
+    return amaxes_out
 
 
 def _launch_single_qdq_on_current_device(
@@ -377,10 +329,9 @@ def nvfp4_qdq_forward(
             is_capturing=torch.cuda.is_current_stream_capturing,
         )
         if amax is None:
-            buf = torch.empty(1, dtype=torch.float32, device=input.device)
-            _launch_amax_chunks_on_current_device(
-                buf,
+            buf = _compute_amaxes_on_current_device(
                 (x_ptr,),
+                device=input.device,
                 device_index=device_index,
                 sm_count=sm_count,
                 is_bfloat16=input.dtype == torch.bfloat16,
@@ -398,10 +349,7 @@ def nvfp4_qdq_forward(
             caller_out=out,
         )
 
-    if torch.cuda.current_device() == device_index:
-        return _run()
-    with torch.cuda.device(device_index):
-        return _run()
+    return _run_on_device(device_index, _run)
 
 
 def nvfp4_qdq_grouped_forward(
@@ -585,10 +533,9 @@ def nvfp4_qdq_grouped_forward(
             amax_ptr_0 = amax_ptrs_list[0] if amaxes is not None else 0
             computed_buf: Optional[torch.Tensor] = None
             if amaxes is None:
-                computed_buf = torch.empty(1, dtype=torch.float32, device=first.device)
-                _launch_amax_chunks_on_current_device(
-                    computed_buf,
+                computed_buf = _compute_amaxes_on_current_device(
                     in_ptrs,
+                    device=first.device,
                     device_index=first_device_index,
                     sm_count=first_sm_count,
                     is_bfloat16=is_bfloat16,
@@ -606,10 +553,7 @@ def nvfp4_qdq_grouped_forward(
             )
             return (res,)
 
-        if torch.cuda.current_device() == first_device_index:
-            return _run_single()
-        with torch.cuda.device(first_device_index):
-            return _run_single()
+        return _run_on_device(first_device_index, _run_single)
 
     def _run_batched() -> tuple[torch.Tensor, ...]:
         from .cutedsl.kernels import get_qdq_specialization
@@ -629,10 +573,9 @@ def nvfp4_qdq_grouped_forward(
         )
         computed_amaxes: Optional[torch.Tensor] = None
         if meta_ptr == 0 and amaxes is None:
-            computed_amaxes = torch.empty(num_weights, dtype=torch.float32, device=first.device)
-            _launch_amax_chunks_on_current_device(
-                computed_amaxes,
+            computed_amaxes = _compute_amaxes_on_current_device(
                 in_ptrs,
+                device=first.device,
                 device_index=first_device_index,
                 sm_count=first_sm_count,
                 is_bfloat16=is_bfloat16,
@@ -672,10 +615,7 @@ def nvfp4_qdq_grouped_forward(
                     _bump_output_version(out)
         return output_buf.unbind(0)
 
-    if torch.cuda.current_device() == first_device_index:
-        return _run_batched()
-    with torch.cuda.device(first_device_index):
-        return _run_batched()
+    return _run_on_device(first_device_index, _run_batched)
 
 
 __all__ = [

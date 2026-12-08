@@ -22,7 +22,7 @@ Configurations tested: BF16 and FP16; standard NVFP4 (`std_e448`) and all 8 Four
 
 | GPU | Runtime | Result |
 | --- | --- | --- |
-| NVIDIA B300 SXM6 AC (SM103, 148 SMs, driver `595.91.07`) | PyTorch `2.14.1+cu130`, CUDA `13.0`, cuDNN `92400`, CuTe DSL `4.8.0` / CUDA `13.4`, `tvm-ffi 0.1.11`, image `radixark/miles:dev-202612071938` | L0: `356 passed` (`368` incl. 12 golden checks before golden cleanup); L0+L1: `806 passed` (`818` incl. 12 golden checks) |
+| NVIDIA B300 SXM6 AC (SM103, 148 SMs, driver `595.91.07`) | PyTorch `2.14.1+cu130`, CUDA `13.0`, cuDNN `92400`, CuTe DSL `4.8.0` / CUDA `13.4`, image `radixark/miles:dev-202612080746` | L0: `357 passed, 450 deselected`; L0+L1: `807 passed, 0 failed, 0 skipped` |
 | SM100 (B200) | Unverified at runtime | Compile-only verified (`sm_100a`: 40/40 specializations) |
 | SM107 (Rubin) | Unverified at runtime | Compile-only verified (`sm_107a`: 40/40 specializations) |
 

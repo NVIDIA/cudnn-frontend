@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Adapted from radixark/miles (miles/kernels/quant/nvfp4_qdq.py, PRs #2864 and #5206).
+# Adapted from radixark/miles (miles/kernels/quant/nvfp4_qdq.py):
+#   https://github.com/radixark/miles/pull/2864
+#   https://github.com/radixark/miles/pull/5206
 
 """Compile-time numerical configuration for fused NVFP4 QDQ (no framework imports)."""
 
@@ -22,9 +24,8 @@ class NVFP4QDQErrorMode(IntEnum):
 class NVFP4QDQConfig:
     """Compile-time numerical configuration for fused NVFP4 QDQ.
 
-    ``error_use_fast_math`` retains Transformer Engine's public knob name; per
-    ``NVIDIA/TransformerEngine#2972`` and ``NVIDIA/TransformerEngine#3068``, it
-    selects FP16-rounded candidate-error evaluation.
+    ``error_use_fast_math`` retains Transformer Engine's knob name and selects
+    FP16-rounded Four Over Six candidate-error evaluation.
     """
 
     use_4over6: bool = False
