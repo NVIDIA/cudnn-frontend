@@ -66,7 +66,7 @@ def main():
     comparison = p.add_mutually_exclusive_group()
     comparison.add_argument("--compare-p2p", action="store_true", help="Require byte equality between separate and batched P2P on the automatic route")
     comparison.add_argument("--middle", action="store_true", help="Check locally split interior shards against uncut neighbor exchange")
-    comparison.add_argument("--auto", action="store_true", help="Also compare automatic routing byte-for-byte with the selected plan")
+    comparison.add_argument("--auto", action="store_true", help="Check public auto against fixed pieces and FP64, and byte-replay its selected schedule")
     p.add_argument("--small", action="store_true")
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args()
@@ -92,7 +92,7 @@ def main():
     dist.init_process_group("nccl", device_id=torch.device("cuda", local_rank))
     rank = dist.get_rank()
     n = total // size
-    auto = None
+    replay = None
     if a.recipe is not None:
         base = make_plan(cu, "auto")
         options = dict(report["tuning"]["options"])
@@ -113,17 +113,16 @@ def main():
             p.error("--middle requires at least one interior rank with two or more pieces for this layout and head count")
     else:
         base = make_plan(cu, "separate" if a.compare_p2p else "pieces", heads)
+        candidate = make_plan(cu, "auto" if a.auto or a.compare_p2p else "boundary", heads)
         if a.auto:
-            auto = make_plan(cu, "auto")
-            boundary = auto.boundary_for_heads(heads)
-            if auto.doc_boundary is not None and boundary is None:
-                # Validate the actual adaptive cuts against fixed cuts and the FP64 oracle.
-                candidate, auto = auto, None
+            if candidate.strategy == "baseline":
+                replay = make_plan(cu, "baseline", heads)
+            elif candidate.strategy == "pieces":
+                replay = base
             else:
-                fraction = boundary.fraction if boundary else None
-                candidate = _prepare_kda_cp(torch.tensor(cu), dist.group.WORLD, strategy="doc_boundary", boundary_split=fraction)
-        else:
-            candidate = make_plan(cu, "auto" if a.compare_p2p else "boundary")
+                # Head-specific cuts and rank-local grouping belong to the plan.
+                # Recreate them from the global offsets on every participant.
+                replay = make_plan(cu, "auto", heads)
     xs, dy = make_inputs(n, heads, rank, stress=True)
     old, new = apply(xs, dy, base), apply(xs, dy, candidate)
     rms = full_errors(old, new)
@@ -134,11 +133,12 @@ def main():
             packed_oracle(xs, dy, (old, new), h, cu) if a.small else sampled_oracle(xs, dy, (old, new), h, [0, 16, n // 2 - 16, n // 2, n - 32, n - 16], cu)
         )
     identical = same_bytes(old, new) if a.compare_p2p else None
-    if auto is not None:
-        reference = old if auto.strategy == "pieces" else new
-        del old, new
-        identical = same_bytes(reference, apply(xs, dy, auto))
-        auto.close()
+    if replay is base:
+        identical = same_bytes(old, new)
+    elif replay is not None:
+        del old
+        identical = same_bytes(new, apply(xs, dy, replay))
+        replay.close()
     errors = [rms, *[row for pair in oracle.values() for row in pair]]
     passed = (
         all(math.isfinite(v) and v < lim for vec in errors for v, lim in zip(vec, [0.02] + [0.05] * 5, strict=True))
