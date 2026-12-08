@@ -4379,7 +4379,8 @@ def select_sm107_small_fp8_geometry(facts, knobs):
         h_q=facts.h_q,
         h_kv=facts.h_kv,
         pack_gqa=knobs.pack_gqa,
-        cga=1 if knobs.cga is None else knobs.cga,
+        # swap-AB is one CTA; on a paged auto pick the policy's CGA (2 at D128) describes the multi-Q fallback
+        cga=1 if knobs.cga is None or (facts.has_paged_kv and knobs.swap_ab is None) else knobs.cga,
         tile_n=knobs.tile_n,
     ):
         return SwapAB(d_flavor=shape[0])
