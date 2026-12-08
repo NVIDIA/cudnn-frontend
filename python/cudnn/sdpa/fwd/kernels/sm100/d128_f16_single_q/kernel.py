@@ -4475,6 +4475,7 @@ def compile_thd_split(*, has_lse: bool = True, lse_kind: str = "head", paged_hnd
         o_scale=O_SCALE,
         runtime_split=RUNTIME_SPLIT,
         device_split=DEVICE_SPLIT,
+        side_scales=(cutlass.Uint8, 1) if NVFP4_KV else (cutlass.Float32, 4) if TH_KV else None,
     )
 
 
