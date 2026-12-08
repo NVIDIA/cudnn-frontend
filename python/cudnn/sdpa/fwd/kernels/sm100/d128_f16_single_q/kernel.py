@@ -902,6 +902,7 @@ def _paged_load_tile(
     kv_tile,
     mbar,
     granu_elems: cutlass.Constexpr[int],
+    pages=None,
 ):
     """Issue one paged K or V tile (TILE_N rows) as ``KV_BOXES`` row boxes through the block table.
 
@@ -910,17 +911,21 @@ def _paged_load_tile(
     box rows are a multiple of 8, so stacked boxes equal one tall box).  A box
     whose page slot is at or past this batch's live page count gets page ``-1``:
     TMA-OOB, zero-filled, bytes still credited to ``mbar``.  The block-table read
-    itself is clamped into the live range so it never leaves the row.
+    itself is clamped into the live range so it never leaves the row. ``pages``: the
+    tile's page ids, read earlier by :func:`_tile_pages` (else read here).
     """
     bt = cutlass.make_array_view(block_table_tensor)
     last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
     for j in cutlass.range_constexpr(KV_BOXES):
         g = kv_tile * cutlass.Int32(CFG.TILE_N) + cutlass.Int32(j * KV_BOX_ROWS)
-        slot = g // cutlass.Int32(PAGE_SIZE)
         row_in_page = g % cutlass.Int32(PAGE_SIZE)
-        page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = (slot >= first_page_b) & (slot < n_pages_b)
-        page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
+        if cutlass.const_expr(pages is None):
+            slot = g // cutlass.Int32(PAGE_SIZE)
+            page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
+            in_range = (slot >= first_page_b) & (slot < n_pages_b)
+            page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
+        else:
+            page = pages[j]
         tma_load_tile(
             smem_tile.shifted(j * KV_BOX_ROWS * granu_elems),
             tma(cutlass.Int32(0), kv_head_idx, row_in_page, page),
@@ -928,6 +933,32 @@ def _paged_load_tile(
             cta_group=1,
             mcast_mask=cutlass.Int16(0),
         )
+
+
+def _tile_pages(block_table_tensor, batch_idx, n_pages_b, first_page_b, kv_tile):
+    """The ``KV_BOXES`` page ids of one paged tile, all block-table reads issued before any use: a page slot at or past
+    the batch's live page count, or wholly before the sliding window (below ``first_page_b``), gets ``-1`` (TMA-OOB),
+    and the read is clamped into the live range."""
+    bt = cutlass.make_array_view(block_table_tensor)
+    last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
+    pages = []
+    for j in range(KV_BOXES):
+        slot = (kv_tile * cutlass.Int32(CFG.TILE_N) + cutlass.Int32(j * KV_BOX_ROWS)) // cutlass.Int32(PAGE_SIZE)
+        page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
+        in_range = (slot >= first_page_b) & (slot < n_pages_b)
+        pages.append(cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value())))
+    return pages
+
+
+def _key_page(pages, key, kk: int):
+    """The page id (``-1`` past the live pages) of tile-relative ``key`` = lane + 32 * ``kk`` from the tile's
+    :func:`_tile_pages`. Only boxes ``(32 kk) // KV_BOX_ROWS .. (32 kk + 31) // KV_BOX_ROWS`` can hold it."""
+    j = key // cutlass.Int32(KV_BOX_ROWS)
+    lo, hi = (32 * kk) // KV_BOX_ROWS, (32 * kk + 31) // KV_BOX_ROWS
+    page = pages[lo]
+    for b in range(lo + 1, hi + 1):
+        page = cutlass.Int32(arith.select((j == cutlass.Int32(b)).ir_value(), pages[b].ir_value(), page.ir_value()))
+    return page
 
 
 def _raw_tile(like, raw):
@@ -945,7 +976,7 @@ def _raw_tile(like, raw):
 
 @cute.jit
 def _stage_block_scales(
-    sf, side, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, dense_row, tma_batch, sf_row: cutlass.Constexpr[int], bar
+    sf, side, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, dense_row, tma_batch, sf_row: cutlass.Constexpr[int], bar, pages=None
 ):
     """NVFP4: copy the E4M3 block-scale rows (``sf_row`` = D / 16 bytes per key, in the cache's own layout, linear or the
     4-token swizzle) of one K or V tile into ``side``, key-major, with ``cp.async``: lane l takes keys l, l + 32, ...
@@ -959,7 +990,11 @@ def _stage_block_scales(
     base = sf.iterator.toint()
     for kk in cutlass.range_constexpr(CFG.TILE_N // 32):
         key = lane + cutlass.Int32(kk * 32)
-        if cutlass.const_expr(PAGED_KV):
+        if cutlass.const_expr(PAGED_KV and pages is not None):
+            page = _key_page(pages, key, kk)
+            live = cutlass.Int32(page >= cutlass.Int32(0))
+            first, second = cute.math.max(page, cutlass.Int32(0)), (kv_tile * cutlass.Int32(CFG.TILE_N) + key) % cutlass.Int32(PAGE_SIZE)
+        elif cutlass.const_expr(PAGED_KV):
             bt = cutlass.make_array_view(block_table)
             g = kv_tile * cutlass.Int32(CFG.TILE_N) + key
             slot = g // cutlass.Int32(PAGE_SIZE)
@@ -1037,6 +1072,7 @@ def _mixed_fp8_issue(
     side=None,
     sf_row: cutlass.Constexpr[int] = 0,
     th=None,
+    pages=None,
 ):
     """TMA one low-bit tile into its raw slot (``like`` gives the half tile's geometry; the raw tile is its bytes).
 
@@ -1045,7 +1081,9 @@ def _mixed_fp8_issue(
     before the elected lane's expect_tx arrive, so the phase completes only once the scales and the raw bytes landed."""
     src = _raw_tile(like, raw)
     if cutlass.const_expr(NVFP4_KV):
-        _stage_block_scales(sf, side, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, dense_row, tma_batch, sf_row, copy_bar.smem_ptr)
+        _stage_block_scales(
+            sf, side, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, dense_row, tma_batch, sf_row, copy_bar.smem_ptr, pages
+        )
         cute.arch.sync_warp()
     if cutlass.const_expr(th is not None):
         # TH_KV (the K tile's issue): the tile's K and V per-key scales ride the raw K slot's barrier.
@@ -1055,7 +1093,7 @@ def _mixed_fp8_issue(
         cute.arch.sync_warp()
     copy_bar.arrive(n_bytes=src.elems_per_stage, pred=nvvm.elect_sync())
     if cutlass.const_expr(PAGED_KV):
-        _paged_load_tile(src, tma, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, copy_bar.smem_ptr, granu_elems // KV_PACK)
+        _paged_load_tile(src, tma, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, copy_bar.smem_ptr, granu_elems // KV_PACK, pages)
     else:
         tma_load_tile(src, tma(cutlass.Int32(0), kv_head_idx, dense_row, tma_batch), copy_bar.smem_ptr, cta_group=1, acquire=False)
 
@@ -1322,6 +1360,10 @@ def _tmaldg_warp_group(
 
                 if cutlass.const_expr(LOW_BIT_KV):
                     # The converter warpgroup owns the half ring's credits; this warp only refills the raw slots.
+                    # Paged: read the tile's K and V page ids before waiting, so the reads overlap the conversion.
+                    pages_k = pages_v = None
+                    if cutlass.const_expr(PAGED_KV):
+                        pages_k = _tile_pages(block_table_tensor, batch_idx, n_pages_b, first_page_b, kv_loop)
                     mb_raw_empty[0].wait(k_raw_phase)
                     k_raw_phase = k_raw_phase ^ cutlass.Int32(1)
                     _mixed_fp8_issue(
@@ -1342,7 +1384,10 @@ def _tmaldg_warp_group(
                         sSF,
                         SF_ROW_K,
                         (sf_k_tensor, sf_v_tensor, th[0], block_table_v_tensor) if cutlass.const_expr(TH_KV) else None,
+                        pages_k,
                     )
+                    if cutlass.const_expr(PAGED_KV):
+                        pages_v = _tile_pages(block_table_v_tensor, batch_idx, n_pages_b, first_page_b, kv_loop)
                     mb_raw_empty[1].wait(v_raw_phase)
                     v_raw_phase = v_raw_phase ^ cutlass.Int32(1)
                     _mixed_fp8_issue(
@@ -1362,6 +1407,8 @@ def _tmaldg_warp_group(
                         sf_v_tensor,
                         sSF.subview(SF_SLOT_BYTES) if cutlass.const_expr(NVFP4_KV) else None,
                         SF_ROW_V,
+                        None,
+                        pages_v,
                     )
                 else:
                     bars.mb_k_empty[kv_state.idx].wait(kv_state.phase)
