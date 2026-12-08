@@ -2087,12 +2087,12 @@ class pygraph:
         what makes "backend first, python next" actually reachable; if nothing
         builds, the walk raises with every failure listed.
         """
-        from .engines.base import decline_types
+        from .engines.base import check_engine_support, decline_types
 
         eng = self.selected_engine
         if eng is not None:
             with self._planning_scope():
-                eng.check_support(self)
+                check_engine_support(eng, self)
             return
         if self._plans and self._plans[self._plan_index].cpp_index is None:
             self._materialize_backend_plan(self._plan_index)  # else C++ is asked about a plan it has never seen
@@ -2241,8 +2241,11 @@ class pygraph:
         ambient device."""
         from .frost import compiled_cache
 
+        from .engines.base import refuse_unhonored_carveout
+
         handle = ctx.handle if ctx is not None else self._handle
         with _device_scope(handle):
+            refuse_unhonored_carveout(eng, self)  # a pinned or deserialized entry skipped the ranking's check
             device = self._python_plan_device(handle)
             if ctx is None:
                 ctx = ExecutionContext(handle=handle, stream=self._resolve_stream(handle, device))

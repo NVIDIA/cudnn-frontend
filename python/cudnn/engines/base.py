@@ -97,6 +97,47 @@ class PlanConfig:
     mode: Any = None
 
 
+def sm_carveout(graph) -> "tuple[int, int] | None":
+    """``(T, device_sms)`` when the graph's ``sm_count`` leaves SMs to other work, else None.
+
+    ``T = min(sm_count, device_sms)`` on the device the graph builds for, the backend's clamp.
+    ``sm_count`` unset or 0 requests nothing; ``sm_count >= device_sms`` reserves nothing."""
+    requested = getattr(graph, "_cpp_graph_kwargs", {}).get("sm_count")
+    if requested is None or int(requested) == 0:
+        return None
+    from cudnn._device import device_info
+    from cudnn.frost.device import current_device
+
+    device_sms = device_info(current_device()).sm_count
+    budget = min(int(requested), device_sms)
+    return None if budget == device_sms else (budget, device_sms)
+
+
+def check_engine_support(engine: "BaseEngine", graph) -> None:
+    """``engine.check_support(graph)``, then :func:`refuse_unhonored_carveout` (so a decline names
+    the engine's own reason first)."""
+    engine.check_support(graph)
+    refuse_unhonored_carveout(engine, graph)
+
+
+def refuse_unhonored_carveout(engine: "BaseEngine", graph) -> None:
+    """Decline a graph whose ``sm_count`` reserves SMs unless ``engine`` honors it.
+
+    A graph's ``sm_count`` is honored or the plan is declined, never ignored (the backend
+    declines it per engine the same way)."""
+    carve = sm_carveout(graph)
+    if carve is not None:
+        import cudnn
+
+        budget, device_sms = carve
+        if budget < 0:
+            raise cudnn.cudnnGraphNotSupportedError(f"{engine.name}: sm_count={budget} is negative")
+        if not engine.honors_sm_count:
+            raise cudnn.cudnnGraphNotSupportedError(
+                f"{engine.name}: sm_count={budget} reserves SMs on a {device_sms}-SM device; this engine does not honor an SM carve-out"
+            )
+
+
 def require_stream(stream: Any, owner: str) -> int:
     """``ExecutionContext.stream`` as the int a launch takes. The graph always resolves one; a None
     here is a caller that bypassed it, refused rather than launched on stream 0."""
@@ -413,6 +454,11 @@ class BaseEngine(ABC):
     engine_id: Any = None
     behavior_notes: tuple = ()
     numerical_notes: tuple = ()
+    # True when the engine enforces sm_carveout() itself: every kernel a plan it
+    # offers launches occupies at most T = min(graph sm_count, device SMs) SMs,
+    # and its check_support declines the graphs it cannot keep to T. False:
+    # check_engine_support declines every graph that reserves SMs.
+    honors_sm_count: bool = False
 
     def __init__(self):
         pass
