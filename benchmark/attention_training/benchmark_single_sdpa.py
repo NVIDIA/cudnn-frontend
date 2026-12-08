@@ -976,8 +976,7 @@ else:
                 descale_s=descale_s_fwd,
                 scale_s=scale_s_fwd,
                 scale_o=scale_o_fwd,
-                # generate_stats=not is_infer,
-                is_inference=is_infer,
+                generate_stats=not is_infer,
                 attn_scale=attn_scale,
                 diagonal_alignment=diagonal_align,
                 left_bound=left_bound,
@@ -1048,8 +1047,7 @@ else:
                 q=q_fwd,
                 k=k_fwd,
                 v=v_fwd,
-                # generate_stats=not is_infer,
-                is_inference=is_infer,
+                generate_stats=not is_infer,
                 attn_scale=attn_scale,
                 diagonal_alignment=diagonal_align,
                 diagonal_band_left_bound=left_bound,
@@ -1069,7 +1067,7 @@ else:
                 o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride())
                 (stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT) if not is_infer else None)
         else:
-            # The graph is built as a training forward (is_inference=False), so
+            # The graph is built as a training forward (generate_stats=True), so
             # stats IS an output — mark it real in fwd-only mode too (mxfp8
             # already did; bf16/fp8 relied on the native backend pruning the
             # unmarked tensor, which the FROST engines' variant-pack binding

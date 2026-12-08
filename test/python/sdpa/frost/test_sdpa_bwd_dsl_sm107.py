@@ -309,7 +309,8 @@ def _half_bwd_graph(
 ):
     """An ``sdpa_backward`` graph over BSHD-physical tensors with every output's dims / strides set (standing in for
     build_operation_graph, so the analyzer can read it host-side).  ``scale=None`` omits attn_scale -- it is optional
-    on the graph and the engine must default it to 1/sqrt(d).  ``bias`` is True (a compact ``[1, 1, S_q, S_kv]`` bias in the io
+    on the graph and the engine must default it to 1/sqrt(d); ``scale="runtime"`` declares it as a pass-by-value FP32
+    (1, 1, 1, 1) tensor, returned as ``attn_scale``.  ``bias`` is True (a compact ``[1, 1, S_q, S_kv]`` bias in the io
     dtype) or its ``(dim, stride, data_type)`` declaration.  ``stride_fn`` may map port names (q, k, v, o, do, dq,
     dk, dv) to stride functions; a port it leaves out stays BSHD-physical.  Returns
     ``(graph, {port: tensor}, (dQ, dK, dV))``."""
@@ -330,7 +331,10 @@ def _half_bwd_graph(
     else:
         t["stats"] = g.tensor(name="stats", dim=[b, hq, sq, 1], stride=[hq * sq, sq, 1, 1], data_type=cudnn.data_type.FLOAT)
     kw = dict(sdpa_kwargs)
-    if scale is not None:
+    if scale == "runtime":
+        t["attn_scale"] = g.tensor(name="attn_scale", dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+        kw["attn_scale"] = t["attn_scale"]
+    elif scale is not None:
         kw["attn_scale"] = 1.0 / math.sqrt(d) if scale == "default" else scale
     if bias:
         dim, stride, bias_dt = ([1, 1, sq, skv], [sq * skv, sq * skv, skv, 1], None) if bias is True else bias
