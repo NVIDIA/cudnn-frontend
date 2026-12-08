@@ -41,6 +41,29 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_gold
 
 Record goldens with `CUDNN_DETERMINISM_RECORD=<dir>` in place of `CUDNN_DETERMINISM_GOLDENS`.
 
+### JAX sparse indexer backward: BSHD and packed THD (2026-11-23)
+
+On B200 (SM100), cuDNN 92700, CuTe DSL 4.8.0 and JAX 0.12 development
+builds, the focused DSA/compressor files passed 17 cases before the THD
+extension. The final backward selection passed 11 cases without skips,
+including six packed THD cases with clipped/unclipped gradients, unequal
+and empty segments, poisoned capacity and independent JAX KL gradients.
+Validation used source baseline `3b7cd6ca` plus this change.
+
+From `test/python`:
+
+```bash
+python -m pytest deepseek_sparse_attention/jax/test_dsa_jax.py compressed_sparse_attention/jax/test_csa_compressor_jax.py -v
+python -m pytest deepseek_sparse_attention/jax/test_dsa_jax.py -k indexer_backward_jax -v
+```
+
+The THD cases verify raw-byte replay of dQ/dWeights with fresh input buffers
+and numerical replay of atomic FP32 dK. The underflow case checks unchanged
+default clipping and small-case raw-byte replay of all three gradients.
+Input preservation is bytewise, including deliberately poisoned BF16 NaNs.
+These cases do not establish general atomic-dK bitwise replay, batch
+invariance or other GPU targets; those remain unverified. No goldens changed.
+
 ### SM107 packed D192/V128 forward
 
 The dedicated D192 two-CTA body matches both existing O and Stats fixtures.
@@ -227,6 +250,11 @@ With pages of 1, 2 and 4 keys on engine 20573 (the gather stage), `test_small_pa
 multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay, raw bytes equal to page 16) passed on a B200
 (9 passed), and the BI suite with the D128 / D256 decode and live-columns suites passed on a B300 SXM6 AC (driver
 620.70.10, cuDNN 9.24.0): **322 passed, 75 skipped**.
+
+With the per-row `key_mask` input (engines 20572 and 20573, D64 / D128, dense or padded Q), the key-mask cases
+(a causal-pattern mask stores the causal bytes; hashed key-set masks across phases, every plan, CUDA Graph replay, a
+keyless row and the FP64 reference; THD declined) passed on a cc 10.0 part, and the BI suite with the D128 / D256 decode,
+live-columns and pointer-ABI suites passed on a B300 SXM6 AC (driver 615.71.10, cuDNN 9.24.0): **374 passed, 83 skipped**.
 
 Engine 20577 (`sdpa_fwd_sm107_bi`) passed the same suite on a Rubin part (cc 10.7, 204 SMs, PyTorch 2.14.1+cu130, cuDNN
 9.30 nightly, CuTe DSL 4.8.0): 12 passed, with D256 and D512 skipped as outside the class. The 16-configuration byte
@@ -12088,6 +12116,23 @@ Sanitizers use `CUDNN_TEST_NO_ISOLATION=1`, `--report-api-errors no`,
 `--target-processes all`, `--error-exitcode 99`, and pytest `-m L0 -k
 'interleave128_boundaries or default_and_advertised_geometry' -s` on the
 ordinary GLU, H+amax layout and H+quant gate-order suites.
+
+### SM90 THD forward with score_max / score_sum_exp (issue #3085)
+
+`sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py` adds 2 L0 forward-only cases (FP16 and BF16) for the three-WG
+D512 body (engine 20540) on a causal THD graph with Stats, `score_max` and `score_sum_exp` bound at one shared offset
+tensor: 5 sequences of 1100, 64, 0, 1 and 777 tokens, 4 heads (more than one wave of 64-row units on 132 SMs). Eight replays under concurrent GPU work, then each sequence alone,
+reordered, duplicated and with a different neighbour, compared byte for byte on O, Stats and both score outputs, with
+the inputs checked unchanged. The graph class has no FROST backward, so no backward case exists. No golden files are
+recorded and the kernel has no refilled shared-memory stage beyond the existing body, so no warm-stress case was added.
+
+Runtime: NVIDIA H100 NVL (132 SMs), PyTorch 2.14.1+cu130, CUDA 13.2, cuDNN 92801, CuTe DSL 4.8.0 (compiles with CUDA 13.4).
+Branch `yanxu/i3085-sm90-score-outputs-thd`. Other GPUs unverified.
+
+```
+cd test/python
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py   # 2 passed
+```
 
 ### SM107 canonical dGLU optional column outputs - 2026-12-03
 

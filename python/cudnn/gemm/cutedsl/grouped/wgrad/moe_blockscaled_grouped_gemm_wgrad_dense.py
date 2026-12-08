@@ -29,6 +29,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
@@ -558,7 +559,7 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
         # barrier is aligned, so every warp must reach it at the same instruction.
         tmem.allocate(self.num_tmem_alloc_cols)
         if warp_idx <= self.mma_warp_id:
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(tmem_alloc_barrier.barrier_id, tmem_alloc_barrier.num_threads)
 
         # =================================================================
         # Scheduler warp
@@ -945,7 +946,7 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
 
             cute.arch.cp_async_bulk_wait_group(0, read=True)
             tmem.relinquish_alloc_permit()
-            pipeline.NamedBarrier(barrier_id=self.epilog_sync_bar_id, num_threads=32 * len(self.epilogue_warp_id)).arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_bar_id, 32 * len(self.epilogue_warp_id))
             tmem.free(acc_tmem_ptr)
 
         # pdl_mode='trigger_then_wait_at_exit': every thread waits for the grid before this one last, so this grid ends

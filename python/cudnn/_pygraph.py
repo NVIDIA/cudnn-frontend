@@ -4928,10 +4928,13 @@ _CAPTURED_OPS = {
         # (pass-by-value FLOAT (1, 1, 1, 1) scalars): the scores use
         # attn_scale * descale_k and O is multiplied by descale_v before its one
         # rounding.  Unset keeps the pre-folded contract (scale folded by the caller).
+        # ``key_mask``: int32 keep words ``(B, 1, S_q, W)``, one row per query token, shared by the heads: row ``(b, s)`` sees
+        # key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
+        # walk in whole 128-key tiles.  Python engines only (the SM100 batch-invariant class).
         # ``block_descale_k`` / ``block_descale_v``: FP4_E2M1 K / V's E4M3 block scales
         # (one per 16 elements along D); ``block_descale_v_layout`` (attr) names the
         # V scales' in-page layout.  Rules: graph_analyzer.validate_low_bit_kv.
-        python_only_in_kwargs=("kv_mask", "descale_k", "descale_v", "block_descale_k", "block_descale_v"),
+        python_only_in_kwargs=("kv_mask", "descale_k", "descale_v", "key_mask", "block_descale_k", "block_descale_v"),
     ),
     "sdpa_backward": dict(
         node_type=NodeType.SDPA_BWD,

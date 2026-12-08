@@ -35,7 +35,7 @@ def _build_causal_sdpa(dtype=cudnn.data_type.HALF, d=D, **sdpa_kwargs):
     q = g.tensor(dim=dims, stride=strides, data_type=dtype, name="q")
     k = g.tensor(dim=dims, stride=strides, data_type=dtype, name="k")
     v = g.tensor(dim=dims, stride=strides, data_type=dtype, name="v")
-    o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / (d**0.5), is_inference=True, use_causal_mask=True, **sdpa_kwargs)
+    o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / (d**0.5), generate_stats=False, use_causal_mask=True, **sdpa_kwargs)
     o.set_output(True).set_dim(dims).set_stride(strides)
     return g, q, k, v, o
 
@@ -303,7 +303,7 @@ def test_workspace_carve_no_per_execute_allocs_and_guards():
         k=k,
         v=v,
         attn_scale=1.0 / (D**0.5),
-        is_inference=True,
+        generate_stats=False,
         use_causal_mask=True,
         use_padding_mask=True,
         seq_len_q=sq,

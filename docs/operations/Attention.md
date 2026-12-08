@@ -464,7 +464,7 @@ or causal flag, does not enable masking.
     - $K_{cache}[b,h,s,d] = K_{container}[page\_table\_k[b,1,s / bs_k, 1], h, s \mod bs_k, d]$
     - $V_{cache}[b,h,s,d] = V_{container}[page\_table\_v[b,1,s / bs_v, 1], h, s \mod bs_v, d]$
   - **Packed page tables**: Page tables can also use ragged offsets to pack only the necessary block indices, useful for frameworks that prefer packed representations.
-  - **Pages a request cannot see**: every table entry must still name a valid page, but the contents of a whole page that no query row of the request can attend to do not affect `O` or `stats`, so they may hold anything, NaN included. Those are the slots past `ceil(seq_len_kv / page_size)` and, under a left window (`diagonal_band_left_bound`), the pages wholly before the first key the request's first query row sees: serving engines recycle both. The FROST FP16/BF16 engines zero-fill these loads; the FROST FP8 engines do not yet for pages before the window ([#3269](https://github.com/NVIDIA/cudnn-frontend/issues/3269)). Keys inside a live page that a row masks still enter `P @ V` with weight 0 and must be finite. That includes the unwritten rows past `seq_len_kv` in the last live page, so a pool allocated uninitialized (`torch.empty`) or recycled must have those rows zeroed or written; only the batch-invariant engines zero them themselves. The cuDNN backend engines do not yet honor this for pages before the window ([#3194](https://github.com/NVIDIA/cudnn-frontend/issues/3194)) or, with FP8 caches, for the slots past the live pages ([#1416](https://github.com/NVIDIA/cudnn-frontend/issues/1416)).
+  - **Pages a request cannot see**: every table entry must still name a valid page, but the contents of a whole page that no query row of the request can attend to do not affect `O` or `stats`, so they may hold anything, NaN included. Those are the slots past `ceil(seq_len_kv / page_size)` and, under a left window (`diagonal_band_left_bound`), the pages wholly before the first key the request's first query row sees: serving engines recycle both. The FROST engines (FP16/BF16, FP8 and MXFP8) zero-fill these loads. Keys inside a live page that a row masks still enter `P @ V` with weight 0 and must be finite. That includes the unwritten rows past `seq_len_kv` in the last live page, so a pool allocated uninitialized (`torch.empty`) or recycled must have those rows zeroed or written; only the batch-invariant engines zero them themselves. The cuDNN backend engines do not yet honor this for pages before the window ([#3194](https://github.com/NVIDIA/cudnn-frontend/issues/3194)) or, with FP8 caches, for the slots past the live pages ([#1416](https://github.com/NVIDIA/cudnn-frontend/issues/1416)).
 
 - **Implementation**: Select the underlying SDPA implementation:
   - `AUTO` (default): Auto-selects the best implementation. Recommended for most users.
@@ -535,6 +535,20 @@ that names the operand. The cuDNN backend does not take descales on this path. T
 row and the batch-invariant class (engine 20572) serve them; see the
 [SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md).
 
+#### Per-row key mask (`key_mask`, batch-invariant class only)
+
+`key_mask` is an optional int32 input of shape $(B, 1, S_q, W)$, one row of keep bits per query token shared by every head,
+contiguous along $W$: row $(b, s)$ sees key $k$ iff bit $k \bmod 32$ of word $\lfloor k / 32 \rfloor$ is set. The bits are
+ANDed with the padding mask, the diagonal band and causal masking, so a bit past `seq_len_kv` or past the causal edge is
+ignored. $W$ covers the KV walk in whole 128-key tiles: $W \ge 4 \lceil S_{kv} / 128 \rceil$, where paged K/V count the
+block table's capacity (`max_pages * page_size`). One mask expresses a speculative-decoding tree, an explicit key set or a set
+of key ranges. A query with no visible key follows the empty-row convention (`O = 0`, `stats = −inf`, or the sink logit).
+
+The mask never narrows the KV walk: a row walks the tiles its causal and padding bounds give it, so a mask equal to the
+causal pattern stores the causal graph's bits. The cuDNN backend has no field for `key_mask`; the SM100 / SM103
+batch-invariant class (numerical note `BATCH_INVARIANT`, engines 20572 and 20573) serves it over dense or padded queries, and
+any other graph that binds it is unsupported rather than silently unmasked.
+
 #### Score side outputs (`score_max`, `score_sum_exp`)
 
 The two optional ports expose the operands the softmax statistics are built from, per query row and in natural units:
@@ -598,7 +612,7 @@ the gated value. The per-engine claims are tracked in
 [`python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md`](../../python/cudnn/sdpa/frost/SUPPORT_MATRIX_TRACKER.md).
 
 ```python
-o, stats = graph.sdpa(name="sdpa", q=q, k=k, v=v, is_inference=False, attn_scale=scale, use_causal_mask=True)
+o, stats = graph.sdpa(name="sdpa", q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask=True)
 o.set_dim(o_dims).set_stride(o_strides)          # the sdpa output stays VIRTUAL but declared; the mul output is the real O
 gate = graph.tensor(name="gate", dim=o_dims, stride=o_strides, data_type=cudnn.data_type.BFLOAT16)
 o_gated = graph.mul(a=o, b=graph.sigmoid(input=gate, name="sig"), name="gated")   # the tail the engine fuses
@@ -1509,7 +1523,7 @@ g = cudnn.pygraph(
 Q = g.tensor(name="q", dim=[B, H, 256, D], stride=[H * 256 * D, 256 * D, D, 1], data_type=cudnn.data_type.HALF)
 K = g.tensor(name="k", dim=[B, H, 256, D], stride=[H * 256 * D, 256 * D, D, 1], data_type=cudnn.data_type.HALF)
 V = g.tensor(name="v", dim=[B, H, 256, D], stride=[H * 256 * D, 256 * D, D, 1], data_type=cudnn.data_type.HALF)
-O, _ = g.sdpa(Q, K, V, is_inference=True, attn_scale=1.0 / (D ** 0.5))
+O, _ = g.sdpa(Q, K, V, generate_stats=False, attn_scale=1.0 / (D ** 0.5))
 O.set_output(True).set_data_type(cudnn.data_type.HALF)
 g.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
 
