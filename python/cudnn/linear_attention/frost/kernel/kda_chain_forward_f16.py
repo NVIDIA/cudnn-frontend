@@ -34,6 +34,7 @@ from typing import Optional
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import cutlass.experimental.primitives as nvvm
 from cutlass.cute.runtime import from_dlpack
 
 from cudnn import cpp_launcher
@@ -84,6 +85,64 @@ CHAIN_FORWARD_BUFFERS = (
 )
 
 chain_forward_cache = {}
+
+
+@cute.kernel
+def prune_summary_prefix(
+    cfg: cutlass.Constexpr, gate: cute.Tensor, a_log: Optional[cute.Tensor], dt_bias: Optional[cute.Tensor], items: cute.Tensor, count: cute.Tensor
+):
+    """Write the first retained chunk into eligible summary rows. A positive start seeds both H and M with zero.
+
+    A cut needs sum_t max_d log2(alpha[t,d]) <= -300. This budgets the norm of the discarded state,
+    not the magnitude of individual channels after their keys have mixed them.
+    """
+    row = cute.arch.block_idx()[0]
+    tid = cute.arch.thread_idx()[0]
+    warp, lane = tid // 32, tid % 32
+    partial = cutlass.Array(cutlass.Float32, 16, space=cutlass.AddressSpace.smem, alignment=16)
+    if row < count[0]:
+        head = items[row, 1]
+        begin, end = items[row, 6], items[row, 7]
+        chunks = (end - begin) // 16
+        if chunks > 4 and (end - begin) % 16 == 0:
+            rate = cutlass.Float32(1)
+            if cutlass.const_expr(a_log is not None):
+                rate = cute.math.exp2(a_log[head].to(cutlass.Float32) * kda_summary_f16.LOG2_E, fastmath=True)
+            remaining = chunks
+            log_bound = cutlass.Float32(0)
+            # Four chunks per probe. A bounded probe leaves long-memory inputs on the exact path.
+            worthwhile = cutlass.Boolean(True)
+            while worthwhile and remaining > 4 and chunks - remaining < 64 and log_bound > -300.0:
+                remaining -= 4
+                local = cutlass.Float32(0)
+                for j in cutlass.range_constexpr(4):
+                    token = cutlass.Int64(begin) + remaining * 16 + warp + 16 * j
+                    smallest = cutlass.Float32(3.4028234e38)
+                    for col in cutlass.range_constexpr(cfg.d_k // 32):
+                        d = lane + 32 * col
+                        raw = gate[token, head, d].to(cutlass.Float32)
+                        if cutlass.const_expr(dt_bias is not None):
+                            raw += dt_bias[head, d].to(cutlass.Float32)
+                        smallest = cutlass.min(smallest, raw)
+                    for step in cutlass.range_constexpr(5):
+                        smallest = cutlass.min(smallest, cute.arch.shuffle_sync_bfly(smallest, offset=1 << step))
+                    # The negative safe-gate scale maps the least logit to the largest log gate.
+                    local += kda_summary_f16.gate_scale(cfg, rate * smallest)
+                if lane == 0:
+                    partial[warp] = local
+                nvvm.barrier_cta_sync()
+                for w in cutlass.range_constexpr(16):
+                    log_bound += partial[w]
+                nvvm.barrier_cta_sync()
+                if chunks - remaining == 4:
+                    # Decline early when this sample would need most of the piece or
+                    # exceed the probe budget. Only the observed sum authorizes a cut.
+                    budget = cutlass.min(chunks // 2, 64)
+                    worthwhile = log_bound * cutlass.Float32(budget) <= -1200.0
+            # Each token's normalized delta update is non-expansive. With at most 128
+            # key channels, 2^-300 * sqrt(128) * max_f32 is below the fp32 subnormal floor.
+            if tid == 0 and log_bound <= -300.0:
+                items[row, 4] = remaining
 
 
 @cute.jit
@@ -239,6 +298,10 @@ def chain_forward_host(
         tail_enable=tail_enable,
         summary_skip=1,
     )
+    if cutlass.const_expr(summary_cfg.prune_prefix):
+        prune_summary_prefix(summary_cfg, gate, a_log, dt_bias, work_items_summary, summary_count).launch(
+            grid=(work_items_summary.shape[0], 1, 1), block=(512, 1, 1), stream=stream
+        )
     for state_phase in cutlass.range(state_head_divisor):
         active_main_count = main_count
         active_summary_count = summary_count
@@ -404,6 +467,7 @@ def build_chain_forward(
     fold_buffers=(None,) * 4,
     state_head_divisor=1,
     state_wave_counts=None,
+    prune_prefix=False,
     compile_host=None,
 ):
     """Compile a forward chain for static dtypes, dimensions, gates, output presence and head divisor.
@@ -411,6 +475,7 @@ def build_chain_forward(
     Piece/head/sequence counts and buffer addresses are runtime data. A divisor
     greater than one requires compact H/M/X views and two caller-owned wave
     counters; public states and checkpoints retain the original head count.
+    With prune_prefix, a separate grid sets compute_start only on private summaries whose suffix meets the decay bound.
     The prepared host launches on the supplied stream without allocating.
     """
     _HQ, DK = q.shape[1], q.shape[2]
@@ -464,6 +529,8 @@ def build_chain_forward(
         (int(fold_rows), tuple(str(buffer.dtype) if buffer is not None else None for buffer in fold_buffers)),
         int(state_head_divisor),
     )
+    if prune_prefix:
+        key += ("prune_summary_prefix",)
     if compile_host is not None or key not in chain_forward_cache:
         summary_cfg, prefill_cfg = build_configs(
             io_dtype,
@@ -484,6 +551,7 @@ def build_chain_forward(
             d_v=DV,
         )
 
+        summary_cfg.prune_prefix = prune_prefix
         summary_cfg.state_head_divisor = state_head_divisor
         prefill_cfg.state_head_divisor = state_head_divisor
 

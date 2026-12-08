@@ -564,6 +564,11 @@ for replay, batch-invariance, and stress-test results.
   other unmeasured GPU paths remain unverified.
 - Linear attention: select the FROST plan with `batch_invariant=True`.
   Initial/final state and state gradients use FP32.
+  With batch invariance disabled, the SM100 KDA forward can shorten internal
+  piece summaries for normalized keys, sigmoid beta and a negative safe gate.
+  It sums each token's largest channel log decay over the retained suffix.
+  Batch-invariant forward, checkpoint output, and public context/transition
+  summaries continue to use the full recurrence.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;
   it preserves the per-sequence split rule and arithmetic. Compact-workspace
   output, gradient and CP-summary byte parity is additionally checked on SM103

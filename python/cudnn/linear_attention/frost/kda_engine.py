@@ -3,7 +3,8 @@
 
 """FROST KDA engine: KDA / KDA_BWD nodes on the chunked prefill and backward kernels (SM100 / SM103 / SM107, bf16/fp16, BT=16);
 the backward regenerates the checkpoint series with the recompute kernel when the graph carries none.  Long sequences on
-few (sequence, head) tiles run as an exact piece chain (``common/piece_chain.py``)."""
+few (sequence, head) tiles use a piece chain (``common/piece_chain.py``). On SM100 an internal forward summary can start
+from zero inside a piece if its retained suffix contracts every finite fp32 incoming state below fp32 range."""
 
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ import cudnn
 from cudnn import cpp_launcher
 from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 
-from cudnn.frost.device import current_device, multiprocessor_count
+from cudnn.frost.device import compute_capability, current_device, multiprocessor_count
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
 from ..graph_analyzer import analyze
 from .common.context import backward_context, forward_apply_context
@@ -324,6 +325,21 @@ class CompiledKda:
             live_state_bytes = self.num_pieces * HO * (V * K + K * K) * 4
             self.state_head_divisor = (
                 1 if self.output_piece_transitions else _forward_head_divisor(HO, state_bytes, self.num_pieces, self.num_sm, live_state_bytes)
+            )
+            # Probe only private forward summaries with internally normalized keys
+            # and sigmoid beta. Short pieces cannot repay a separate grid launch.
+            self.prune_prefix = (
+                total >= 32 * self.b_t * B * self.pieces
+                and self.use_qk_l2norm
+                and self.use_beta_sigmoid
+                and not self.allow_neg_eigval
+                and self.safe_gate
+                and self.gate_lower_bound < 0
+                and not self.batch_invariant
+                and not self.output_context
+                and not self.has_state_checkpoints
+                and self.state_head_divisor == 1
+                and compute_capability(self.device) == (10, 0)
             )
             state_heads = HO // self.state_head_divisor
             if self.state_head_divisor > 1:
@@ -783,6 +799,7 @@ class CompiledKda:
                 checkpoint_after_block=self.checkpoint_after_block,
                 scale=self.scale,
                 chain_rows=self.chain_rows_per_cta(state_h.shape[2], state_h.shape[3], self.num_seqs, self.n_heads_out, self.num_sm),
+                prune_prefix=self.prune_prefix,
                 state_head_divisor=self.state_head_divisor,
                 device=self.device,
                 num_sm=self.num_sm,

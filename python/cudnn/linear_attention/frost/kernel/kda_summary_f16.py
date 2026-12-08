@@ -2565,6 +2565,7 @@ class KdaSummaryCfg:
     d_k: int
     d_v: int
     state_head_divisor: int = 1
+    prune_prefix: bool = False
     state_table: bool = True
     has_composed: bool = False
     tiles_per_head: int = 1
