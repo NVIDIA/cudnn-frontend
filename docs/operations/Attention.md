@@ -501,7 +501,7 @@ $S_{kv}$ -- neither form stages anything in shared memory; the same tiles take t
 to the sequence lengths listed in the support matrix, and the heuristics then pick the narrowest cluster width whose block
 holds the sequence); binding it on any other configuration makes the graph unsupported rather than silently unmasked.
 
-#### Low-bit K/V storage (`descale_k`, `descale_v`, python engines only)
+#### Low-bit K/V storage (`descale_k`, `descale_v`, `block_descale_k`, `block_descale_v`, python engines only)
 
 **Which SDPA node.** Choose by MMA precision. `sdpa` runs a 16-bit MMA: FP16 or BF16 Q and O, with K/V in Q's dtype or
 stored in a low-bit format that the kernel widens exactly into the 16-bit MMA. `sdpa_fp8` runs an FP8 MMA (per-tensor
@@ -515,6 +515,13 @@ mode flag. The two scales multiply the stored values: the graph computes attenti
 |---|---|---|
 | Q's dtype (FP16 / BF16) | must be unset | -- |
 | FP8 E4M3 / E5M2 | optional, each independently; unset means 1 | per tensor: a (1, 1, 1, 1) pass-by-value FLOAT, positive and finite at execute |
+| FP4 E2M1 | required (1.0 allowed), plus `block_descale_k` / `block_descale_v`, both required | `descale_*`: per tensor, as above. `block_descale_*`: FP8 E4M3 block scales, one per 16 elements along D, with the K / V dims and D replaced by D / 16, addressed like K / V (the same page tables when paged) |
+
+FP4 K / V are declared with logical element dims `(..., D)` and element strides. `block_descale_v_layout` names the V
+scales' layout inside a page: `"linear"` (the default) or `"token_swizzle_4"`, the 4-token swizzle FlashInfer's NVFP4 KV
+cache uses (`v_sf_swizzled`). The scale bytes cannot tell the two apart, so the layout is declared. The swizzle is valid
+only for a paged cache whose page size is a multiple of 4. An FP4 value times its E4M3 block scale has at most 6
+significant bits, so the widening into the 16-bit MMA is exact.
 
 `descale_k` multiplies the softmax scale. `descale_v` multiplies O inside the kernel before its one output rounding, so
 there is no separate scaling pass. Descales need a static `attn_scale` (not a tensor, not `attn_scale_prefolded`) and are

@@ -209,6 +209,7 @@ def test_adapter_signatures_append_the_score_kwargs():
         "batch_invariant",
         "o_scale",
         "sample_key_mask",
+        "nvfp4_v_sf_swizzled",
     ], list(ctor)[j:]
     assert ctor["sample_score_max"].default is None and ctor["sample_score_sum_exp"].default is None
     ex = inspect.signature(SdpaFwdDslSm100.execute).parameters

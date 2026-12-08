@@ -30,6 +30,7 @@ from cudnn.frost.template_loader import load_template
 from cudnn.frost.tile_dsl.constants import (
     DTYPE_BF16,
     DTYPE_E4M3,
+    DTYPE_KV_NVFP4,
     DTYPE_E5M2,
     DTYPE_FP16,
     DTYPE_O_MXFP8,
@@ -1169,6 +1170,9 @@ class SdpaFwdDsl(APIBase):
         # bit k % 32 of word k // 32 is set (ANDed with padding, window and causal). Served by the SM100 single-Q class over
         # dense or padded queries; declined typed elsewhere.
         sample_key_mask: Optional[torch.Tensor | TensorDesc] = None,
+        # APPENDED: NVFP4 K/V's V block scales in the 4-token in-page swizzle (the graph's block_descale_v_layout=
+        # "token_swizzle_4"). Paged NVFP4 K/V on the SM100 single-Q body only.
+        nvfp4_v_sf_swizzled: bool = False,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1409,6 +1413,9 @@ class SdpaFwdDsl(APIBase):
         if o_scale and not isinstance(self, SdpaFwdDslSm100):
             raise NotImplementedError("the in-kernel V descale (o_scale) is served by the SM100 single-Q body over FP8 K/V")
         self.o_scale = bool(o_scale)
+        if nvfp4_v_sf_swizzled and not isinstance(self, SdpaFwdDslSm100):
+            raise NotImplementedError("NVFP4 K/V (nvfp4_v_sf_swizzled) is served by the SM100 single-Q body")
+        self.nvfp4_v_sf_swizzled = bool(nvfp4_v_sf_swizzled)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -1787,7 +1794,7 @@ class SdpaFwdDsl(APIBase):
         from cudnn.sdpa.fwd.config_sm100 import dense_bind_strides
 
         shape, stride, width = tuple(desc.shape), tuple(desc.stride), desc.dtype.itemsize
-        if desc is self.o_desc and self.o_block_scale == 16:
+        if (desc is self.o_desc and self.o_block_scale == 16) or (getattr(self, "_nvfp4_kv", False) and (desc is self.k_desc or desc is self.v_desc)):
             import cudnn
             from cudnn.graph_types import storage_geometry
 
@@ -2784,7 +2791,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         self.dtype = self._check_dtype(self.q_desc, [torch.float16, torch.bfloat16, *_SM100_FP8_DTYPES], name="Q")
         self._fp8 = self.dtype in _SM100_FP8_DTYPES
         self._mixed_fp8_kv = not self._fp8 and self.k_desc.dtype in _SM100_FP8_DTYPES
-        kv_dtype = self.k_desc.dtype if self._mixed_fp8_kv else self.dtype
+        # NVFP4 K/V: packed e2m1 (logical D, two values per byte) widened with E4M3 block scales bound at execute.
+        self._nvfp4_kv = not self._fp8 and _torch_fp4() is not None and self.k_desc.dtype == _torch_fp4()
+        self._low_bit_kv = self._mixed_fp8_kv or self._nvfp4_kv
+        kv_dtype = self.k_desc.dtype if self._low_bit_kv else self.dtype
         self._not_implemented_error_if(
             self.amax_o_desc is not None and (not self._fp8 or self._pertensor),
             "sample_amax_o is supported only by the block-scale MXFP8 path",
@@ -2796,7 +2806,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             "(see the PackGQA note in sm100/d128_mxfp8_multi_q/kernel.py)",
         )
         self._check_dtype(
-            self.k_desc, kv_dtype, name=self.k_desc.name, extra_error_msg=f"{self.k_desc.name} must match Q dtype or use supported FP8 KV storage"
+            self.k_desc, kv_dtype, name=self.k_desc.name, extra_error_msg=f"{self.k_desc.name} must match Q dtype or use supported FP8 / NVFP4 KV storage"
         )
         if self.pv_bf16:
             self._not_implemented_error_if(not self._fp8 or self._pertensor, "pv_bf16 requires block-scale MXFP8 Q/K")
@@ -2905,6 +2915,31 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self._not_implemented_error_if(
                 not self._can_prepare_dense_layout(),
                 "mixed half-Q/FP8-KV requires native prepared layouts with each operand's own TMA byte alignment",
+            )
+        self._not_implemented_error_if(self.nvfp4_v_sf_swizzled and not (self._nvfp4_kv and self.paged), "nvfp4_v_sf_swizzled needs paged NVFP4 K/V")
+        if self._nvfp4_kv:
+            from cudnn import _pybind_module
+
+            self._not_implemented_error_if(
+                not getattr(_pybind_module._SdpaDenseBinder, "supports_nvfp4_kv", False),
+                "half-Q/NVFP4-KV requires the matching native cuDNN Frontend extension",
+            )
+            nvfp4_flavors = ((64, 64), (128, 128)) if self.batch_invariant else ((128, 128),)
+            self._not_implemented_error_if(
+                major != 10 or self._device_cc == (10, 7) or (int(d_qk), int(d_v)) not in nvfp4_flavors,
+                "half-Q/NVFP4-KV requires SM100/SM103 D128 (D64 too in the batch-invariant class)",
+            )
+            self._not_implemented_error_if(
+                self.thd or self.cu_seq_kv_lens,
+                "half-Q/NVFP4-KV serves dense or paged K/V with dense Q (no ragged addressing for the block scales yet)",
+            )
+            self._not_implemented_error_if(
+                self.paged and self.nvfp4_v_sf_swizzled and self.paged_page_size % 4 != 0,
+                "nvfp4_v_sf_swizzled needs a page size that is a multiple of 4",
+            )
+            self._not_implemented_error_if(
+                not self._can_prepare_dense_layout(),
+                "half-Q/NVFP4-KV requires native prepared layouts with each operand's own TMA byte alignment",
             )
         # The Rubin route's width cap is validated ONCE, here, before the early returns of _decode_q_tile_for: a cap on another arch line
         # is a typed decline whatever the graph (the table it caps is the cc 10.7 lowering's), while on cc 10.7 a graph that never consults
@@ -4176,7 +4211,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from cudnn.frost import occupancy
         from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import cluster_reduce_decline
 
-        tile = 0 if (self._fp8 or self._mixed_fp8_kv or self._device_cc == (10, 7)) else self._decode_q_tile()
+        tile = 0 if (self._fp8 or self._low_bit_kv or self._device_cc == (10, 7)) else self._decode_q_tile()
         if tile == 0:
             return "CLUSTER_K_REDUCE=1 is a form of the SM100 D256 swap-AB split decode tile; this plan does not lower onto it"
         reason = cluster_reduce_decline(
@@ -4242,7 +4277,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         selected_kernel = getattr(self, "_selected_kernel", None)
         if selected_kernel is not None:
             return selected_kernel.decode_q_tile
-        if self._fp8 or self._mixed_fp8_kv or self.thd or self.flavor != (256, 256):
+        if self._fp8 or self._low_bit_kv or self.thd or self.flavor != (256, 256):
             return 0
         if self.softmax_scale_prefolded:
             # Not wired on the decode tile (the scale is applied in-kernel): the d256
@@ -4357,7 +4392,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         d128 keys the same
         tile off cga1; d64 cannot, because cga1 IS its prefill width.
         """
-        if self._fp8 or getattr(self, "_mixed_fp8_kv", False) or self.flavor != (64, 64):
+        if self._fp8 or getattr(self, "_low_bit_kv", False) or self.flavor != (64, 64):
             return False
         if self.thd and self.packed_thd_split:
             return True  # D64 split uses the same physical-width single-Q body for either KV layout.
@@ -4485,8 +4520,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
         params = Sm100TemplateParams(
             dtype_qkv=_SM100_DTYPE_QKV_CODE[self.dtype],
-            dtype_kv=_SM100_DTYPE_QKV_CODE[self.k_desc.dtype] if self._mixed_fp8_kv else -1,
+            dtype_kv=DTYPE_KV_NVFP4 if self._nvfp4_kv else _SM100_DTYPE_QKV_CODE[self.k_desc.dtype] if self._mixed_fp8_kv else -1,
             o_scale=int(self.o_scale),
+            v_sf_swizzle=int(self.nvfp4_v_sf_swizzled),
             # A quantized-O split compiles the kernel to write HALF partials;
             # the combine performs the single cast to the real O dtype.
             dtype_o=(_SM100_DTYPE_QKV_CODE[torch.float16] if self._quantized_split() else self._dtype_o_code),
@@ -4752,7 +4788,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and params.cta_mma == 1
             and self.paged
             and not self.thd
-            and not self._mixed_fp8_kv
+            and not self._low_bit_kv
             and (0 < decode_rows <= 8 or fp8_d64_decode)
             and (
                 (not self._fp8 and params.dtype_o in (-1, params.dtype_qkv))
