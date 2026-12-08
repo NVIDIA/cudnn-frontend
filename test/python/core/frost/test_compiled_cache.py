@@ -59,7 +59,8 @@ def test_portable_manifest_keeps_only_what_every_object_depends_on(monkeypatch):
     monkeypatch.setattr(dev, "device_name", lambda d: "another part")
     assert cc.environment_manifest(portable=True) == portable
     assert cc.environment_manifest() != full
-    monkeypatch.setattr(dev, "compute_capability", lambda d: (9, 0))
+    other_cc = (10, 0) if full["compute_capability"] == "9.0" else (9, 0)
+    monkeypatch.setattr(dev, "compute_capability", lambda d: other_cc)
     assert cc.environment_manifest(portable=True) != portable
 
 
