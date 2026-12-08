@@ -70,8 +70,9 @@ HALF_ROWS = STEP_ROWS // SPLIT
 STAGES = 1 if HALVES > 1 else 2 if WIDE else 3
 DS_BUFS = 1 if WIDE or HALVES > 1 else 2
 THREADS = 384
-PRODUCER_REGS = 24 if WIDE else 32
-CONSUMER_REGS = 240 if WIDE else 232
+# at 232 consumer registers ptxas spills the D 192 x 128 and D 256 step loops to the stack
+PRODUCER_REGS = 24 if WIDE or HALVES > 1 else 32
+CONSUMER_REGS = 240 if WIDE or HALVES > 1 else 232
 LOG2E = 1.4426950408889634
 RESIDENT_K_BYTES = OWNED_ROWS * DQK * BPE
 RESIDENT_V_BYTES = OWNED_ROWS * DV * BPE

@@ -3740,6 +3740,11 @@ The full file passed 116 cases at L0 and L1 on the same GPU. `compute-sanitizer 
 `_case(torch.bfloat16, 256, True, 1, 4, 2, 200, 300, bottom_right=True)`. That is where warpgroup 0 stages its dQ slab over
 the dS^T tile.
 
+D256 then moved to the 24 / 240 producer / consumer register split, which removes a 24 to 48 byte stack frame from the
+consumer loop. With kernel source blob `404e88d95656`, the full file passed 116 cases at L0 and L1 on H100 SXM 80GB
+(cc 9.0, 132 SMs) with the same cuDNN, PyTorch and DSL versions. The three sanitizer cases above again reported 0 hazards
+and 0 errors on that GPU.
+
 ### SM90 bottom-right causal backward — validation, 2026-11-18 (UTC)
 
 On GH200 (cc 9.0), the opt-in `sdpa_bwd_sm90` chain passed the 57-case suite
