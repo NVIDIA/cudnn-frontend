@@ -1240,22 +1240,41 @@ def _thd_sink_reference_fp64(q, k, v, dout, sink, seq_lens, causal, scale):
     return o.detach(), (qd.grad, kd.grad, vd.grad, sd.grad)
 
 
+# The FE declines a padded Stats with ragged Q/O and a dSink output only where the backend misreads it: cuDNN
+# 9.26.0 <= version < 9.30.0, more than one sequence (sequence 0 is read at offset 0 either way).
+_PADDED_DSINK_DECLINE = "padded Stats and a dSink_token"
+_SEQ_LENS = pytest.mark.parametrize("seq_lens", [[97, 117], [117]], ids=["two_seqs", "one_seq"])
+
+
+def _fe_declines_padded_dsink(stats_layout, seq_lens):
+    return stats_layout == "padded" and len(seq_lens) > 1 and 92600 <= cudnn.backend_version() < 93000
+
+
+def _check_decline(e, stats_layout, seq_lens):
+    """A backward decline is the FE's padded-Stats gate exactly where that gate applies, else a backend limit."""
+    if _PADDED_DSINK_DECLINE in str(e):
+        assert _fe_declines_padded_dsink(stats_layout, seq_lens), str(e)
+        return
+    pytest.skip(f"backward with {stats_layout} Stats is not served here: {e}")
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("stats_layout", ["padded", "ragged"])
 @pytest.mark.parametrize("causal", [False, True], ids=["no_mask", "causal"])
-def test_sdpa_thd_bwd_dsink_matches_fp64_or_declines(cudnn_handle, stats_layout, causal):
+@_SEQ_LENS
+def test_sdpa_thd_bwd_dsink_matches_fp64_or_declines(cudnn_handle, stats_layout, causal, seq_lens):
     """THD backward with a sink: dSink matches fp64 or the graph declines; it is never silently wrong.
 
     "padded" is the (B, H, S_max, 1) Stats TransformerEngine declares on SM120 for packed Q/O; "ragged" is the packed
-    token-major Stats. Two sequences of unequal length, both shorter than S_max, so the padded and packed batch offsets
-    differ for the second sequence.
+    token-major Stats. Sequences are shorter than S_max, so with two of them the padded and packed batch offsets differ
+    for the second; a single sequence is served on every backend version.
     """
     if cudnn.backend_version() < 92600:
         pytest.skip("ragged SDPA backward with a sink token requires cuDNN 9.26.0")
     if torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("SDPA with THD layout requires SM80 or higher")
 
-    seq_lens, h_q, h_kv, d, s_max = [97, 117], 8, 2, 64, 128
+    h_q, h_kv, d, s_max = 8, 2, 64, 128
     b, total = len(seq_lens), sum(seq_lens)
     scale = d**-0.5
     gen = torch.Generator(device="cuda").manual_seed(5678)
@@ -1344,11 +1363,8 @@ def test_sdpa_thd_bwd_dsink_matches_fp64_or_declines(cudnn_handle, stats_layout,
     try:
         run(backward=True)
     except cudnn.cudnnGraphNotSupportedError as e:
-        if stats_layout == "padded":
-            return  # declining is the safe outcome
-        # A ragged Stats is declined only by the backend's own arch limits (SM8x / SM12x), never as unsafe.
-        assert "needs a ragged Stats" not in str(e), str(e)
-        pytest.skip(f"backward with ragged Stats is not served here: {e}")
+        _check_decline(e, stats_layout, seq_lens)
+        return
 
     torch.testing.assert_close(o.double(), o_ref, atol=2e-2, rtol=2e-2)
     for name, got, ref in zip(("dQ", "dK", "dV"), (dq, dk, dv), grads_ref[:3]):
@@ -1358,16 +1374,17 @@ def test_sdpa_thd_bwd_dsink_matches_fp64_or_declines(cudnn_handle, stats_layout,
 
 @pytest.mark.L0
 @pytest.mark.parametrize("stats_layout", ["padded", "ragged"])
-def test_sdpa_thd_fp8_bwd_dsink_matches_closed_form_or_declines(cudnn_handle, stats_layout):
+@_SEQ_LENS
+def test_sdpa_thd_fp8_bwd_dsink_matches_closed_form_or_declines(cudnn_handle, stats_layout, seq_lens):
     """Per-tensor FP8 THD backward with a sink: dSink matches its closed form or the graph declines.
 
     The graph is fed FP8 O / dO and an fp64 Stats (unit descales), so the expected dSink is exact over those buffers:
-    -sum over valid tokens of exp(sink - Stats) * rowsum(O * dO). Sequences of 97 and 117 tokens with S_max 128.
+    -sum over valid tokens of exp(sink - Stats) * rowsum(O * dO). S_max is 128.
     """
     if cudnn.backend_version() < 92600:
         pytest.skip("ragged SDPA backward with a sink token requires cuDNN 9.26.0")
 
-    seq_lens, h_q, h_kv, d, s_max = [97, 117], 8, 2, 128, 128
+    h_q, h_kv, d, s_max = 8, 2, 128, 128
     b, total = len(seq_lens), sum(seq_lens)
     scale = d**-0.5
     f8 = torch.float8_e4m3fn
@@ -1472,10 +1489,8 @@ def test_sdpa_thd_fp8_bwd_dsink_matches_closed_form_or_declines(cudnn_handle, st
     try:
         graph.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     except cudnn.cudnnGraphNotSupportedError as e:
-        if stats_layout == "padded":
-            return  # declining is the safe outcome
-        assert "needs a ragged Stats" not in str(e), str(e)
-        pytest.skip(f"FP8 backward with ragged Stats is not served here: {e}")
+        _check_decline(e, stats_layout, seq_lens)
+        return
     workspace = torch.empty(max(int(graph.get_workspace_size()), 1), dtype=torch.uint8, device="cuda")
     cudnn.set_stream(handle=cudnn_handle, stream=torch.cuda.current_stream().cuda_stream)
     graph.execute(bindings, workspace, handle=cudnn_handle)
