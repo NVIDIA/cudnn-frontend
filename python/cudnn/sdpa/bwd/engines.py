@@ -2671,7 +2671,7 @@ def _sm100_d128_pair_spec() -> EngineSpec:
     )
 
 
-_SM90_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128))
+_SM90_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128), (256, 256))
 
 
 def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2712,7 +2712,7 @@ def _sm90_spec() -> EngineSpec:
         capabilities=Capabilities(
             sm_lo=90,
             sm_hi=90,
-            d=frozenset({64, 128, 192}),
+            d=frozenset({64, 128, 192, 256}),
             dqk_ge_dv=True,
             causal=True,
             bottom_right=True,

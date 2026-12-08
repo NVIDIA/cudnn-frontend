@@ -208,13 +208,20 @@ def validate_relay_launch(batch, heads):
         raise ValueError("relay chain batch and query-head counts must be at most 65535")
 
 
+def relay_halves(d):
+    """The head-dim halves the relay chain splits a head into: two 128-column halves at D 256, otherwise one."""
+    return 2 if d == 256 else 1
+
+
 def relay_workspace_layout(batch, heads, sq, d):
     """The ordered-relay chain's scratch: the fp32 dQ accumulator and delta rows over the 128-row-rounded S_q, then one
-    int32 turn counter per (batch, query head, 64-row query tile) and one key-tile ticket per (batch, query head)."""
-    if any(type(n) is not int or n <= 0 for n in (batch, heads, sq)) or d not in (64, 128, 192):
-        raise ValueError("relay workspace dimensions must be positive integers with a head dimension of 64, 128 or 192")
+    int32 turn counter per (batch, query head, 64-row query tile) and one key-tile ticket per (batch, query head), both
+    repeated per 128-column head-dim half at D 256."""
+    if any(type(n) is not int or n <= 0 for n in (batch, heads, sq)) or d not in (64, 128, 192, 256):
+        raise ValueError("relay workspace dimensions must be positive integers with a head dimension of 64, 128, 192 or 256")
     rounded = (sq + 127) // 128 * 128
-    slots = rounded // 64 + 1  # one turn counter per 64-row query tile, then the head's key-tile ticket
+    # per half: one turn counter per 64-row query tile, then the head's key-tile ticket
+    slots = relay_halves(d) * (rounded // 64 + 1)
     dq_bytes = 4 * batch * rounded * heads * d
     delta_bytes = 4 * batch * heads * rounded
     turn_bytes = 4 * batch * heads * slots
