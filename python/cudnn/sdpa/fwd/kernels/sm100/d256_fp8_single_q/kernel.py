@@ -83,6 +83,7 @@ from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
+    swa_first_page,
     apply_mask_chunk,
     MASK_NONE,
     MASK_CAUSAL,
@@ -1010,6 +1011,7 @@ def _paged_load_tile(
     batch,
     head,
     n_pages,
+    first_page,
     tile,
     row_off,
     mbar,
@@ -1025,7 +1027,9 @@ def _paged_load_tile(
     Each descriptor loads one dimension subtile per box; partial heads use
     rank-4 maps to preserve the logical head bound. Short page boxes must not
     pack adjacent dimension slabs at the page height: the MMA consumer still
-    expects each slab to span the full K/V tile height.
+    expects each slab to span the full K/V tile height. A box past the live
+    pages or before ``first_page`` (wholly before the window) reads page -1:
+    TMA-OOB zeros, bytes still credited.
     """
     bt = cutlass.make_array_view(table)
     last_live = cute.math.max(n_pages - cutlass.Int32(1), cutlass.Int32(0))
@@ -1033,7 +1037,7 @@ def _paged_load_tile(
         row = tile * cutlass.Int32(CFG.TILE_N) + row_off + cutlass.Int32(j * box_rows)
         slot = row // cutlass.Int32(PAGE_SIZE)
         page_live = cutlass.Int32(bt[batch, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages
+        in_range = (slot >= first_page) & (slot < n_pages)
         page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
         for d in cutlass.range_constexpr(d_iters):
             tma_load_tile(
@@ -1144,6 +1148,11 @@ def _tmaldg_warp_group(
         kv_right = bounds_init.right
 
     n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE) if cutlass.const_expr(PAGED_KV) else cutlass.Int32(0)
+    first_page_b = (
+        swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
+        if cutlass.const_expr(PAGED_KV)
+        else cutlass.Int32(0)
+    )
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1180,6 +1189,7 @@ def _tmaldg_warp_group(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_left,
                     K_ROW_OFFSET_PEER,
                     bars.mb_k_full[kv_state.idx].smem_ptr,
@@ -1219,6 +1229,7 @@ def _tmaldg_warp_group(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_left,
                     cutlass.Int32(0),
                     bars.mb_v_full[kv_state.idx].smem_ptr,
@@ -1262,6 +1273,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_second,
                         K_ROW_OFFSET_PEER,
                         bars.mb_k_full[kv_state.idx].smem_ptr,
@@ -1301,6 +1313,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_second,
                         cutlass.Int32(0),
                         bars.mb_v_full[kv_state.idx].smem_ptr,
@@ -1364,6 +1377,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         K_ROW_OFFSET_PEER,
                         bars.mb_k_full[kv_state.idx].smem_ptr,
@@ -1403,6 +1417,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         cutlass.Int32(0),
                         bars.mb_v_full[kv_state.idx].smem_ptr,
@@ -1446,9 +1461,10 @@ def _tmaldg_warp_group(
         # (this role binds them only under a mask; the no-mask path reads seqlen_kv directly)
         if cutlass.const_expr(CFG.MASK_FLAGS != 0):
             eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
+            eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
             if cutlass.const_expr(PAGED_KV):
                 n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
-            eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
+                first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
         q_head_idx = head_idx * cutlass.Int32(HEADS_PER_TILE)
         kv_head_idx = cute.arch.make_warp_uniform(head_idx if cutlass.const_expr(CFG.PACK_GQA) else head_idx // qh_per_kh)
         q_row_base = cute.arch.make_warp_uniform(q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE))
