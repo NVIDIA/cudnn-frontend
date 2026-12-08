@@ -121,10 +121,17 @@ runs 0.16-0.70 of the backend over b 1-128 and KV 2k-131k, and 0.16-0.37 on two 
 128-row tile holds with rows to spare stay TRAIL: 96/1 won the train lattice (0.26-0.78), but 112/1 at b 96 and KV 49k-100k
 ran 1.27-1.30x (split 4-8 there; split 1 at KV 20k ran 0.79).
 
-The SM120 hand rule TRAILs paged K/V on the prefill body (no 16 / 32-row decode tile); generated table entries still answer
-first for the classes they measured. On the RTX PRO 6000 (cuDNN 9.30.0.4, profiler kernel time)
-paged d128 runs 15-27x behind the backend at s_q 8-2048 (b1 q2048 kv2048 32/8: 2.92 ms vs 0.159 ms, against 0.133 ms on FROST's
-dense body), and a 72-cell seeded holdout's verify rows came out 0.04-0.09x of today's default with the backend. Paged
+The SM120 hand rule TRAILs dense-query paged K/V on the prefill body (no 16 / 32-row decode tile); generated table entries still
+answer first for the classes they measured. That rule was measured before the four-warp cooperative page loader, when paged d128
+ran 15-27x behind the backend; on cuDNN 9.24.0.43 the same b1 q2048 kv2048 32/8 graph now runs 0.159 ms against eng11's 0.160 ms,
+so the dense-query rule awaits a re-placement study. A 72-cell seeded holdout's verify rows came out 0.04-0.09x of today's default
+with the backend.
+THD queries over paged K/V (D <= 128, the half general tile) are placed by head width and the backend's lead engine
+(``_sm120_paged_thd_lead``; study sm120_paged_thd_prefill_20261207, RTX PRO 6000 Server, 150 nightly-shaped cells, CUDA-graph
+replay, FROST against cuDNN 9.24.0.43 / 9.30.0.22): D64 leads everywhere (0.68 / 0.72 geomean on gpt-oss, worst 1.04 / 1.12);
+wider heads trail short queries (s_q <= 128: 1.6x, the unpacked 128-row tile walks the cache once per query head), sliding
+windows (1.01-1.20) and a single sequence behind eng11 (1.05-1.16), and lead elsewhere (ragged batches 0.52-0.60 behind eng11,
+long-cache prefixes behind eng8 0.99-1.02). The placed default runs 0.892 / 0.917 of the backend's time, regret 1.003 geomean. Paged
 decode-shaped graphs that fit the decode tile keep the rules below and study sm120_decode_20261112's entries. The rule covers
 head dims the decode tile can take (d <= 256): wide paged MLA (d512 / D576xV512) runs a different body and leads its MTP rows,
 0.04-0.40 of the backend over 108 nightly cells (deepseek_v4, kimi_k3, s_q 2-4, groups 8-128, run 534 and run 540).
@@ -746,6 +753,21 @@ SM120_PAGED_MTP_D128_MAX_LOG2_TILES = 5.5  # ... and a smaller group up to 2^5.5
 _SM120_PAGED_MTP_D128_CLASS = ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa")
 SM120_PAGED_WINDOW_SQ1_D192_MAX_LOG2_TILES = 6.5  # bf16 paged d192 x 192 windowed decode leads up to 2^6.5 KV-head tiles ...
 _SM120_PAGED_WINDOW_SQ1_D192_CLASS = ("sdpa_fwd_prefill_sm120", (12, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa")
+SM120_PAGED_THD_NARROW_HEAD = 64  # THD over paged KV: heads up to this width lead at every measured shape (module docstring) ...
+SM120_PAGED_THD_SHORT_Q = 128  # ... wider heads trail queries up to this length: the unpacked 128-row tile reads the cache per query head
+# Backend engines that run single-sequence SM120 paged THD prefill faster than the half general tile (eng11, the TMA page-gather
+# kernel 9.30 leads with; 9.24 leads eng8).
+SM120_PAGED_THD_FAST_BACKEND_ENGINES = frozenset({11})
+
+
+def _sm120_paged_thd_lead(facts) -> bool:
+    """Whether FROST leads a THD-query, paged-KV half graph with D <= 128 on SM120 (module docstring)."""
+    if max(facts.d_qk, facts.d_v) <= SM120_PAGED_THD_NARROW_HEAD:
+        return True
+    if facts.s_q <= SM120_PAGED_THD_SHORT_Q or facts.window_left is not None:
+        return False
+    return not (facts.b == 1 and facts.backend_lead_engine in SM120_PAGED_THD_FAST_BACKEND_ENGINES)
+
 
 # SM90 f16/bf16 thresholds.
 SM90_SQ1_MIN_Q_ROWS = 512  # s_q == 1 (no split-KV on SM90): b * h_q >= 512 wins 0.25-0.95; 256 is parity, below loses up to 33x
@@ -1917,7 +1939,9 @@ def _place_sm120_f16(caps: Capabilities, facts) -> str:
         return LEAD
     narrow_paged = facts.has_paged_kv and max(facts.d_qk, facts.d_v) <= _SM120_GENERAL_HEAD_TILE_MAX
     if narrow_paged and _sm120_decode_tile_m(caps, facts) == 0:
-        return TRAIL  # paged KV on the prefill body: 15-27x behind the backend at s_q 8-2048 (module docstring)
+        if facts.thd:
+            return LEAD if _sm120_paged_thd_lead(facts) else TRAIL
+        return TRAIL  # dense-query paged KV on the prefill body (module docstring)
     if not facts.thd and facts.s_q == 1:
         units = facts.b * facts.h_kv
         paged_mla = facts.has_paged_kv and (facts.d_qk, facts.d_v) == (576, 512)  # same group shape as paged d512 (D576 transfer check)
