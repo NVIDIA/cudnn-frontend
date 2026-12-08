@@ -11,6 +11,7 @@ K/V under THD or dense Q), batch composition, plan and launch, and stay within t
 """
 
 import math
+import sys
 
 import pytest
 import torch
@@ -2009,4 +2010,50 @@ def test_fp8_kv_token_head_scales_contract_refused(case):
         g.validate()
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
+
+
+def _paged_thd_graph(fmt, monkeypatch):
+    """The paged D128 THD graph of one K/V format (fp8: per-tensor descales; fp8_per_key; nvfp4), long enough to split,
+    with no plan requested yet."""
+    graphs = []
+    monkeypatch.setattr(sys.modules[__name__], "_plans", lambda g, bi=True: graphs.append(g) or range(0))
+    d = 128
+    if fmt == "nvfp4":
+        reqs = _nvfp4_problem(d)
+        _nvfp4_dense(reqs, [(0, 1100 - 17, 1100), (1, 517 - 18, 517)], d, page=64, bi=False, thd=True)
+    else:
+        reqs = _th_problem(d) if fmt == "fp8_per_key" else _problem(torch.bfloat16, d, kv_dtype=torch.float8_e4m3fn)
+        _thd(reqs, [(0, 1100 - 17, 1100), (1, 517 - 18, 517)], d, torch.bfloat16, page=64, descale=None if fmt == "fp8_per_key" else _DESCALE, bi=False)
+    (g,) = graphs
+    g.validate()
+    g.build_operation_graph()
+    return g
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the device-chosen THD split count is served on SM100 / SM103")
+@pytest.mark.parametrize("fmt", ["fp8", "fp8_per_key", "nvfp4"])
+def test_device_split_count_declined_for_kv_side_scales(fmt, monkeypatch):
+    """SPLIT_KV_RUNTIME (the THD split count chosen on the device) serves paged D128 THD over FP8 K/V with per-tensor
+    descales. NVFP4 and per-key-scale K/V keep a compile-time count: the pinned knob is declined while plans are ranked,
+    and the default plans never carry it."""
+    from cudnn.engines.manifest import family_for
+
+    g = _paged_thd_graph(fmt, monkeypatch)
+    g.create_execution_plans([cudnn.heur_mode.A])
+    side_scales = fmt != "fp8"
+    if side_scales:
+        for i in range(len(g.plans)):
+            assert not g.get_engine_and_knobs_at_index(i)[1].get(cudnn.knob_type.SPLIT_KV_RUNTIME, 0), g.get_plan_name_at_index(i)
+    eid = family_for(g).offered_ids()["sdpa_fwd_sm100_d128_single_q"]
+    pinned = {cudnn.knob_type.SPLIT_KV: 2, cudnn.knob_type.SPLIT_KV_RUNTIME: 1}
+    if side_scales:
+        with pytest.raises(Exception, match="SPLIT_KV_RUNTIME"):
+            g.create_execution_plan(eid, pinned)
+            g.select_plan(g.get_execution_plan_count() - 1)
+            g.check_support()
+    else:
+        g.create_execution_plan(eid, pinned)
+        g.select_plan(g.get_execution_plan_count() - 1)
         g.check_support()
