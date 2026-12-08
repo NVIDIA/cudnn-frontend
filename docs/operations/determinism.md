@@ -171,6 +171,7 @@ arbitrary user callbacks.
 | `pygraph.sdpa`, FROST SM90 native D64 owner (dense, unpadded, unsplit, unpacked; fixed scheduler; O and FP32 Stats) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested noncausal and top-left causal configurations) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM90 dedicated D128 owner (exact dense D128, 128 x 128 tile; unpadded, unsplit, unpacked, no sink or window) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested configurations) | Unsupported | Unsupported |
 | FROST SM90 dedicated D128 owner with additive bias (engine 20541; exact dense D128, 128 x 128 tile; unsplit, unpacked) | fprop | matching FP16/BF16 Q/K/V/O; bias in the Q/K/V dtype; FP32 Stats | Supported (tested noncausal and top-left causal configurations) | Unsupported for this owner | Unsupported for this owner |
+| FROST SM90 dedicated D192/V128 owner (engine 20579; exact dense (192,128), 128 x 96 tile; unsplit, unpacked, no bias) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Supported (tested noncausal and top-left causal, GQA 4, with and without per-request Q/KV lengths) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM100/SM103 D128 multi-Q, D192/V128 multi-Q and D256 lookahead with additive bias and/or boolean per-key KV mask (engines 20535, 20531, 20519; dense, unsplit, unpacked) | fprop | matching FP16/BF16 Q/K/V/O; bias in the Q/K/V dtype; FP32 Stats | Unsupported for these owners | SM100: Supported (tested unmasked and top-left causal configurations); SM103 unverified | Unsupported for these owners |
 | FROST grid / lean-walk split-combine component (fixed reducer form and split count) | fprop combine only | FP32 partial O/LSE, FP16/BF16 O | Unverified | Supported (tested configurations) | Supported (tested configurations) |
 | FROST dedicated D192/V128 two-CTA packed, dense-Q paged forward (fixed split, standalone) | fprop | matching FP16/BF16 Q/K/V/O, FP32 Stats | Unverified | Unverified | Supported (tested configurations) |
@@ -1078,7 +1079,7 @@ prefill, chunked prefill, decode and multi-token decode of the same token, permu
 every plan the note offers (PackGQA, scheduler order, the fused fold or the `KV_CHUNK_SPLIT` split placement with its
 ordered fixup), any SM count the planner reads, repeated launches and CUDA Graph replay, for FP16 and BF16 at D64 and
 D128 and D256 (512-key chunks), with request lengths that cross the chunks, sinks and a left window;
-D64 and D256 paged decode rows also keep their bytes across every plan, batch order, sub-batches and duplicates. Paged decode and multi-token decode over pages of 1, 2 and 4 keys, on SM100 / SM103, store the bytes page 16 stores, at D64, D128 and D256, under every plan and CUDA Graph replay. Unused paged-pool rows hold
+D64 and D256 paged decode rows also keep their bytes across every plan, batch order, sub-batches and duplicates. Paged decode and multi-token decode over pages of 1, 2 and 4 keys, on SM100 / SM103, store the bytes page 16 stores, at D64, D128 and D256, under every plan and CUDA Graph replay; so do D128 verify-width steps (up to 64 tokens) and chunked prefill. Unused paged-pool rows hold
 NaN in these checks. A B200 (cc 10.0), a B300 (cc 10.3) and, at D64 and D128, a Rubin part (cc 10.7) store the same bytes. Outputs stay within the usual
 tolerance of an FP64 reference.
 
@@ -1106,6 +1107,17 @@ This covers dense, unpaged, unsplit, unpacked forward. D512 with a bias, other
 runtimes and cross-GPU byte identity are unverified; bias backward is
 unsupported. The bias-free specializations of this body compile to identical
 PTX, so their earlier results are unchanged.
+
+## SM90 dedicated D192/V128 forward
+
+FP16/BF16 dense forward on the SM90 dedicated D192/V128 template (engine 20579) is
+repeatable and batch invariant for the tested configurations, unmasked and
+top-left causal, with GQA 4. O and FP32 Stats keep their bytes across fresh
+outputs under concurrent GPU work, isolated, reordered and duplicated batches,
+changed neighbors and CUDA Graph replay on H200 (cc 9.0), with partial query and
+key tiles of the 128 x 96 tile. With per-request Q/KV lengths over NaN padding the
+same properties hold on H100 NVL (cc 9.0). The record is one work tile per CTA. No golden is
+recorded, and other runtimes and cross-GPU byte identity are not claimed.
 
 ## SM90 dedicated D128 additive-bias forward
 
@@ -1182,6 +1194,13 @@ fixed-plan O/Stats bytes for half and FP8 K/V on RTX PRO 6000. The producer
 warps retain their copy completion waits, and publication/reuse barriers
 count every participating thread. The coverage report records refill stress
 and sanitizer results; backward and SM121 remain unverified by these checks.
+
+THD (ragged) queries over paged K/V on the FP16/BF16 general tile (engine
+20544, D64/D128, unsplit and unpacked) preserve O and Stats bytes across replay,
+reordered/duplicated batches, a sequence alone and changed neighbors on
+RTX PRO 6000, with M64 and M128 query tiles held fixed. A float64 reference
+checks the values independently. SM121, split THD-paged plans and
+cross-runtime identity remain unverified.
 
 The SM120 paged16/32-row decode tiles additionally have eight fixed-runtime
 replay/batch goldens for FP16/BF16 D64/V64 and D120/V88 with split1/3.

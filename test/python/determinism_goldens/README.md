@@ -4,6 +4,24 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM120 THD-Q paged-KV half forward (2026-12-07 PT)
+
+`sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_determinism` runs the compact THD batch harness of
+`native_d64_paged_thd_determinism.py` (`arch="sm120"`) on engine 20544 with the query tile pinned: FP16 D64 M64/N64,
+BF16 D128 M128/N64, BF16 D64 M128/N128 and FP16 D128 M64/N128; H8/KH2, page 16 over 17-block tables, causal bottom-right
+with a 73-token left window and a sink, unsplit and unpacked. Each case compares O and Stats bytes across repeat execution,
+reordered and duplicated sequences (up to 129), a sequence alone, empty sequences and changed neighbors, checks
+untouched capacity tails and inputs, checks a float64 reference, and compares against a runtime-keyed golden
+(`9e65719bf18ebccb/sdpa-half-d{64,128}-thd-paged-*-sm120-m{64,128}.json`, four new files, recorded with
+`CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k thd_determinism` | 4 passed |
+
+Not covered: SM121, split THD-paged plans (declined), D>128 THD-paged (declined), FP8 K/V under THD queries (declined) and
+equality across different query tiles.
+
 ### SM100 packed THD FP8 pair backward (2026-12-02 PT)
 
 Packed (THD) `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair`. Outputs: dQ, dK and dV over the live packed rows and
@@ -256,6 +274,11 @@ With the per-row `key_mask` input (engines 20572 and 20573, D64 / D128, dense or
 (a causal-pattern mask stores the causal bytes; hashed key-set masks across phases, every plan, CUDA Graph replay, a
 keyless row and the FP64 reference; THD declined) passed on a cc 10.0 part, and the BI suite with the D128 / D256 decode,
 live-columns and pointer-ABI suites passed on a B300 SXM6 AC (driver 615.71.10, cuDNN 9.24.0): **374 passed, 83 skipped**.
+
+With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K / V with `cp.async`),
+`test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
+4 and 16 stored the dense reference's bytes (64 of 64), and the BI L0 suite passed on a cc 10.0 part (PyTorch
+2.14.1+cu130, cuDNN 9.24.0): **53 passed, 5 skipped**.
 
 Engine 20577 (`sdpa_fwd_sm107_bi`) passed the same suite on a Rubin part (cc 10.7, 204 SMs, PyTorch 2.14.1+cu130, cuDNN
 9.30 nightly, CuTe DSL 4.8.0): 12 passed, with D256 and D512 skipped as outside the class. The 16-configuration byte
@@ -761,6 +784,26 @@ check each tuned forward output against an independent reference, and against
 the default tuning's output bytes over repeated calls. These checks do not
 cover replay under concurrent work, batch invariance, warm stress or goldens,
 and no golden files are recorded.
+
+### SM90 dedicated D192/V128 forward (2026-12-02)
+
+`sdpa/frost/test_sdpa_fwd_d192x128_sm90_determinism.py` adds 4 L0 forward-only
+cases for the dedicated SM90 D192/V128 template (engine 20579,
+`sm90/d192x128_f16_multi_q/kernel.py`): FP16 and BF16, unmasked and top-left
+causal, GQA 4, on the one-tile-per-CTA record the standalone `SdpaFwdDslSm90`
+builds. Each case asserts the loaded kernel, then checks replays under concurrent
+work, batch isolation (alone, reordered, duplicated with changed neighbors) and
+captured replay by raw bytes of O and Stats, plus an FP64 reference. Run on
+H200 (cc 9.0) with 4 passed; other GPUs are unverified. No golden is recorded.
+Backward does not exist for this owner.
+
+2026-12-05: a `lengths` parametrization doubles the suite to 8 cases. Each
+request carries its own Q and KV length (300/97, 129/95, 257/96: key counts
+around the 96-key tile, Q tails inside the 128-row tile) over NaN padding, and
+reorder and insertion carry each request's lengths. Command, from `test/python`:
+`pytest sdpa/frost/test_sdpa_fwd_d192x128_sm90_determinism.py`. H100 NVL
+(cc 9.0), cuDNN 9.28.1.4, CuTe DSL 4.8.0: 8 passed. H200 has not run the
+`lengths` cases.
 
 ### H100 SM90 BF16 grouped GEMM determinism (2026-11-22)
 

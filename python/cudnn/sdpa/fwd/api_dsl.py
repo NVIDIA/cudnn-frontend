@@ -42,6 +42,7 @@ from cudnn.frost.tile_dsl.constants import (
 from cudnn.sdpa.fwd.config_sm90 import (
     BAND_COORDINATE_LIMIT as _SM90_BAND_COORDINATE_LIMIT,
     D128_FLAVOR as _SM90_D128_FLAVOR,
+    D192_128_FLAVOR as _SM90_D192_128_FLAVOR,
     D128_CLAIM_NATURAL as _SM90_D128_CLAIM_NATURAL,
     D128_CLAIM_OFF as _SM90_D128_CLAIM_OFF,
     D128_CLAIM_WORKSPACE_BYTES as _SM90_D128_CLAIM_WORKSPACE_BYTES,
@@ -502,7 +503,11 @@ _SM120_MXFP8_KERNEL_FILES = {_SM120_D512_FLAVOR: "sm120/d512_mxfp8_paired/kernel
 # Keyed by kernel flavor (config_sm90.FLAVORS), as the SM120 maps above. A flavor is
 # selectable only once it has an entry here: SdpaFwdDslSm90.check_support builds the
 # config_sm90.pick_flavor pool from these keys.
-_SM90_KERNEL_FILES = {_SM90_D512_FLAVOR: "sm90/f16_three_wg/kernel.py", _SM90_D128_FLAVOR: "sm90/d128_f16_multi_q/kernel.py"}
+_SM90_KERNEL_FILES = {
+    _SM90_D512_FLAVOR: "sm90/f16_three_wg/kernel.py",
+    _SM90_D128_FLAVOR: "sm90/d128_f16_multi_q/kernel.py",
+    _SM90_D192_128_FLAVOR: "sm90/d192x128_f16_multi_q/kernel.py",
+}
 
 
 _SM120_DTYPE_QKV_CODE = {
@@ -6268,6 +6273,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             paged=self.paged,
             split_kv=self.split_kv,
             bias_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
+            bias=self.bias_desc is not None,
         )
         pool = tuple(
             flavor
@@ -6464,9 +6470,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self.thd and sched != SCHED_NATURAL,
             "SM90 SDPA: THD walks its live units with the natural single-tile work decoder; SCHED_LPT and SCHED_LPT_L2 are dense-only",
         )
-        windowed = band.get("window_left") is not None or band.get("window_right") is not None
+        right_widened = band.get("window_right") is not None
         pack_whole = (
-            self.pack_gqa and tile_m == _SM90_TILE_M and h_kv > 0 and h_q % h_kv == 0 and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, windowed)
+            self.pack_gqa and tile_m == _SM90_TILE_M and h_kv > 0 and h_q % h_kv == 0 and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened)
         )
         self._not_implemented_error_if(
             self.pack_gqa and not (pack_whole or pack_gqa_supported(h_q, h_kv, tile_m, partial=True)),
@@ -6514,8 +6520,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             seq_q_lens_present=self.seq_q_lens_present,
             seq_kv_lens_present=self.seq_kv_lens_present,
             page_size=self.paged_page_size,
-            # D128 only: the overlap switch, read at call time (module constant above).
-            intra_wg_overlap=self.flavor == _SM90_D128_FLAVOR and D128_INTRA_WG_OVERLAP and not self.batch_invariant,
+            # D192/V128 has only the overlapped loop; D128's overlap switch is read at call time (module constant above).
+            intra_wg_overlap=self.flavor == _SM90_D192_128_FLAVOR or (self.flavor == _SM90_D128_FLAVOR and D128_INTRA_WG_OVERLAP and not self.batch_invariant),
             # D128 only: the persistent-loop switch and, on a causal plan, its walk. The class's D128 placement is the
             # one-tile v1 loop.
             persistent=persistent and not self.batch_invariant,
@@ -6982,9 +6988,19 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             "causal_exclude_own_block is served by the SM100 (cc 10.0 / 10.3) MXFP8 D128 kernel only",
         )
         if self.paged:
-            self._not_implemented_error_if(self.thd, "SM120 paged KV requires dense Q")
             # Per-tensor FP8 pages on the general tiles through 256 (page-box TMA loads in sm120/fp8_general).
             fp8_paged = self._pertensor and self.q_desc.dtype in _SM100_FP8_DTYPES
+            self._not_implemented_error_if(
+                self.thd
+                and (
+                    fp8_paged
+                    or self.tile_m in _SM120_DECODE_Q_TILES
+                    or self.q_desc.ndim != 4
+                    or self.v_desc.ndim != 4
+                    or not _sm120_paged_head_dims_supported(self.q_desc.shape[3], self.v_desc.shape[3])
+                ),
+                "SM120 THD queries over paged KV are served by the FP16/BF16 general tile with head dims through 128, divisible by 8",
+            )
             self._not_implemented_error_if(
                 self.q_desc.ndim != 4
                 or self.v_desc.ndim != 4
@@ -7041,7 +7057,7 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                 desc.ndim != 4,
                 f"{desc.name} must be rank-4 (B, H, S, D); got {desc.ndim}",
             )
-            if self.thd:
+            if self.thd and any(desc is t for t in self._thd_descs()):
                 # Same rule as the sm100 adapter and the engine gate: the packed
                 # path reads token, head and element strides; the batch stride
                 # is never stepped under ragged offsets.
@@ -7742,6 +7758,8 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                 workspace=workspace,
                 current_stream=current_stream,
                 origins=origins,
+                block_table=block_table,
+                block_table_v=block_table_v,
             )
             return
         raise RuntimeError("SM120 forward has no compiled prepared launch")
@@ -7767,7 +7785,21 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         )
 
     def _execute_thd(
-        self, q_buf, k_buf, v_buf, o_buf, scale_softmax_log2, sinks, seq_kv_lens, seq_q_lens, lse_tensor=None, workspace=None, current_stream=None, origins=None
+        self,
+        q_buf,
+        k_buf,
+        v_buf,
+        o_buf,
+        scale_softmax_log2,
+        sinks,
+        seq_kv_lens,
+        seq_q_lens,
+        lse_tensor=None,
+        workspace=None,
+        current_stream=None,
+        origins=None,
+        block_table=None,
+        block_table_v=None,
     ):
         """Execute every half THD plan through its prepared pointer binding."""
         if self._thd_spec is None:
@@ -7783,9 +7815,9 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         if workspace.device != q_buf.device or not workspace.is_contiguous():
             raise ValueError("cudnn.sdpa: THD workspace must be contiguous and on the Q tensor's CUDA device")
         ws_ptr = self._scratch_base(workspace, "SdpaFwdDslSm120 (THD)", spec.scratch_bytes)
-        buffers = (q_buf, k_buf, v_buf, o_buf, seq_q_lens, seq_kv_lens, lse_tensor, sinks)
+        buffers = (q_buf, k_buf, v_buf, o_buf, seq_q_lens, seq_kv_lens, lse_tensor, sinks, block_table, block_table_v)
         if spec.origin_specs is not None:
-            buffers += (None, None) + (origins if origins is not None else (None,) * 5)
+            buffers += origins if origins is not None else (None,) * 5
         execute_native_thd_tensors(spec, buffers, ws_ptr, current_stream, scale_softmax_log2)
         self._logger.debug("execute completed (prepared THD)")
 
