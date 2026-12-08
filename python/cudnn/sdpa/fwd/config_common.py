@@ -405,6 +405,10 @@ class TemplateParams:
     # "token_swizzle_4"): 1 = the load warp undoes the swizzle while staging the scales. Paged NVFP4 only; 0 renders every
     # record byte-identically.
     v_sf_swizzle: int = 0
+    # FP32 per-(token, KV head) K / V scales over FP8 K/V (APPENDED; the graph's per-key descale_k / descale_v): 1 = the load
+    # warp stages each tile's scales, the score of key k is mul(s_k, ks_k) and its PV operand cvt(mul(p_k, vs_k)). SM100
+    # half single-Q body only; 0 renders every record byte-identically.
+    kv_scale_th: int = 0
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -427,6 +431,8 @@ def _validate_params(
 ) -> None:
     if k.v_sf_swizzle and not (k.dtype_kv == DTYPE_KV_NVFP4 and k.paged_kv):
         raise ValueError("v_sf_swizzle (the 4-token NVFP4 V scale layout) needs paged NVFP4 K/V")
+    if k.kv_scale_th and (k.dtype_kv not in (0, 1) or k.o_scale):
+        raise ValueError("kv_scale_th (per-key K / V scales) needs FP8 K/V storage and no o_scale")
     if k.o_scale and k.dtype_kv == -1:
         raise ValueError("o_scale (the V descale of low-bit K/V) needs low-bit K/V storage (dtype_kv)")
     if k.qsa_block_topk or k.qsa_block_size or k.qsa_softmax_groups:

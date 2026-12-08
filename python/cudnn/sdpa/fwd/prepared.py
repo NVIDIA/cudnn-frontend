@@ -649,19 +649,22 @@ class KvDescale:
 
 
 class KvBlockScales:
-    """NVFP4 K / V's E4M3 block scales: the graph-declared geometry (fixed at plan time) and, per call, the bound
-    addresses, as ``(sf_k_ptr, sf_k_strides, sf_v_ptr, sf_v_strides)`` for the native dense binder. Strides are the
-    kernel's (batch-or-page, seq-or-row, head) bytes; the D / 16 axis is unit-stride (checked by the engine row)."""
+    """K / V side scales bound per call: NVFP4's E4M3 block scales, or (``per_key``) the FP32 per-(token, KV head)
+    scales of FP8 K / V. Holds the graph-declared geometry (fixed at plan time) and, per call, the bound addresses, as
+    ``(sf_k_ptr, sf_k_strides, sf_v_ptr, sf_v_strides)`` for the native dense binder. Strides are the kernel's
+    (batch-or-page, seq-or-row, head) elements; the last axis is unit-stride or extent 1 (checked by the engine row)."""
 
-    __slots__ = ("_uids", "_index", "_strides", "_spans")
+    __slots__ = ("_uids", "_index", "_strides", "_spans", "_names")
 
-    def __init__(self, sf_k, sf_v):
+    def __init__(self, sf_k, sf_v, per_key: bool = False):
         self._uids = (sf_k.get_uid(), sf_v.get_uid())
+        self._names = ("descale_k", "descale_v") if per_key else ("block_descale_k", "block_descale_v")
+        itemsize = 4 if per_key else 1
         self._strides, self._spans = [], []
         for t in (sf_k, sf_v):
             dims, st = [int(d) for d in t.get_dim()], [int(x) for x in t.get_stride()]
             self._strides.append((st[0], st[2], st[1]))
-            self._spans.append(1 + sum((d - 1) * x for d, x in zip(dims, st)))
+            self._spans.append(itemsize * (1 + sum((d - 1) * x for d, x in zip(dims, st))))
         self._index = None
 
     def prepare(self, index_of) -> None:
@@ -669,7 +672,7 @@ class KvBlockScales:
 
     def read(self, pack) -> tuple:
         out = []
-        for name, i, strides, span in zip(("block_descale_k", "block_descale_v"), self._index, self._strides, self._spans):
+        for name, i, strides, span in zip(self._names, self._index, self._strides, self._spans):
             ptr = pack.native.pointer(i)
             kind, _ = pack.observed_device(i)
             if not ptr or kind == 1:
@@ -930,6 +933,8 @@ class DenseLaunchSpec:
         "combine_o_scale",
         # NVFP4 K/V: K / V bind as packed bytes and the block scales arrive per call (KvBlockScales).
         "nvfp4_kv",
+        # Per-(token, KV head) FP32 K / V scales over FP8 K / V: bound per call through the block-scale slots (KvBlockScales).
+        "kv_scale_th",
         "ragged_q_lens",
         "tile_n",
         "kv_tail_native",
@@ -1040,6 +1045,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.bi_om_lock_words = int(getattr(api, "_bi_om_lock_words", lambda: 0)())
     s.expect = {n: str(getattr(api, f"{n}_desc").dtype).split(".")[-1] for n in ("q", "k", "v", "o")}
     s.nvfp4_kv = bool(getattr(api, "_nvfp4_kv", False))
+    s.kv_scale_th = bool(getattr(api, "kv_scale_th", False))
     if s.nvfp4_kv:  # packed e2m1 K / V bind as their bytes (two values each)
         s.expect["k"] = s.expect["v"] = "uint8"
     if s.split > 1:  # the main kernel writes the split-major partial slabs, in the partial dtype
@@ -1955,8 +1961,9 @@ class PreparedDenseLaunch:
         self, spec: DenseLaunchSpec, binding, *, seq_kv_src=None, seq_q_src=None, gate_src=None, runtime_scale=None, kv_descale=None, kv_block_scales=None
     ):
         self.spec = spec
-        if (kv_block_scales is not None) != bool(getattr(spec, "nvfp4_kv", False)) or (kv_block_scales is not None and kv_descale is None):
-            raise NotImplementedError("cudnn.sdpa: an NVFP4 K/V plan binds its block scales and its descales per call")
+        nvfp4, per_key = bool(getattr(spec, "nvfp4_kv", False)), bool(getattr(spec, "kv_scale_th", False))
+        if (kv_block_scales is not None) != (nvfp4 or per_key) or (nvfp4 and kv_descale is None):
+            raise NotImplementedError("cudnn.sdpa: an NVFP4 or per-key-scale K/V plan binds its side scales (and NVFP4 its descales) per call")
         self._kv_block_scales = kv_block_scales
         # runtime_scale, kv_descale: as on PreparedThdLaunch.
         if runtime_scale is not None and kv_descale is not None:
@@ -2033,7 +2040,7 @@ class PreparedDenseLaunch:
     @property
     def reads_runtime_scale(self) -> bool:
         """Whether execute reads a runtime scalar (attn_scale, K / V descales) from the pack (the plan then skips the ordered native lane)."""
-        return self._runtime_scale is not None or self._kv_descale is not None
+        return self._runtime_scale is not None or self._kv_descale is not None or self._kv_block_scales is not None
 
     def execute(self, pack, workspace_ptr: int, stream, stream_int: int) -> None:
         indices = self._indices
@@ -2043,8 +2050,10 @@ class PreparedDenseLaunch:
         if self._combine_gate_index is not None:
             # One native crossing for G's facts, bound to the gated combine for this launch (no sync, no allocation).
             self.spec.combine.gate.bind(facts_of_roles(pack, [self._combine_gate_index])[0])
-        if self._kv_descale is not None:
-            scale, o_scale = self._kv_descale.read(pack)
+        if self._kv_descale is not None or self._kv_block_scales is not None:
+            o_scale = None
+            if self._kv_descale is not None:
+                scale, o_scale = self._kv_descale.read(pack)
             extra = {} if self._kv_block_scales is None else {"kv_block_scales": self._kv_block_scales.read(pack)}
             self.spec.native.execute(pack.native, self._native_indices, stream, scale, workspace=workspace_ptr, o_scale=o_scale, **extra)
             return

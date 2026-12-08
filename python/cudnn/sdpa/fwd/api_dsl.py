@@ -1173,6 +1173,9 @@ class SdpaFwdDsl(APIBase):
         # APPENDED: NVFP4 K/V's V block scales in the 4-token in-page swizzle (the graph's block_descale_v_layout=
         # "token_swizzle_4"). Paged NVFP4 K/V on the SM100 single-Q body only.
         nvfp4_v_sf_swizzled: bool = False,
+        # APPENDED: FP32 per-(token, KV head) K / V scales over FP8 K / V (the graph's per-key descale_k / descale_v), bound
+        # per call. SM100 single-Q body, dense or paged K/V with dense Q, one-warpgroup softmax.
+        kv_scale_th: bool = False,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1416,6 +1419,9 @@ class SdpaFwdDsl(APIBase):
         if nvfp4_v_sf_swizzled and not isinstance(self, SdpaFwdDslSm100):
             raise NotImplementedError("NVFP4 K/V (nvfp4_v_sf_swizzled) is served by the SM100 single-Q body")
         self.nvfp4_v_sf_swizzled = bool(nvfp4_v_sf_swizzled)
+        if kv_scale_th and not isinstance(self, SdpaFwdDslSm100):
+            raise NotImplementedError("per-key K / V scales (kv_scale_th) are served by the SM100 single-Q body over FP8 K/V")
+        self.kv_scale_th = bool(kv_scale_th)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -2917,6 +2923,18 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 "mixed half-Q/FP8-KV requires native prepared layouts with each operand's own TMA byte alignment",
             )
         self._not_implemented_error_if(self.nvfp4_v_sf_swizzled and not (self._nvfp4_kv and self.paged), "nvfp4_v_sf_swizzled needs paged NVFP4 K/V")
+        if self.kv_scale_th:
+            from cudnn import _pybind_module
+
+            self._not_implemented_error_if(not self._mixed_fp8_kv or self.o_scale, "kv_scale_th needs FP8 K/V without a per-tensor descale_v")
+            self._not_implemented_error_if(
+                not getattr(_pybind_module._SdpaDenseBinder, "supports_kv_scale_th", False),
+                "per-key K / V scales require the matching native cuDNN Frontend extension",
+            )
+            self._not_implemented_error_if(
+                major != 10 or self._device_cc == (10, 7) or self.thd or self.cu_seq_kv_lens,
+                "per-key K / V scales serve SM100/SM103 dense or paged K/V with dense Q (no ragged addressing yet)",
+            )
         if self._nvfp4_kv:
             from cudnn import _pybind_module
 
@@ -4523,6 +4541,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             dtype_kv=DTYPE_KV_NVFP4 if self._nvfp4_kv else _SM100_DTYPE_QKV_CODE[self.k_desc.dtype] if self._mixed_fp8_kv else -1,
             o_scale=int(self.o_scale),
             v_sf_swizzle=int(self.nvfp4_v_sf_swizzled),
+            kv_scale_th=int(self.kv_scale_th),
             # A quantized-O split compiles the kernel to write HALF partials;
             # the combine performs the single cast to the real O dtype.
             dtype_o=(_SM100_DTYPE_QKV_CODE[torch.float16] if self._quantized_split() else self._dtype_o_code),
@@ -4740,7 +4759,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         if self._decode_early_q(params):
             params = replace(params, early_q=True)
         if self._d64_decode_tile():
-            params = replace(params, decode_quad=self._d64_decode_quad())
+            params = replace(params, decode_quad=self._d64_decode_quad() and not self.kv_scale_th)
         if self._fp8_dual_kv_stream():
             params = replace(params, dual_kv_stream=True)
         if self.flavor == SM100_NATIVE_D576_SHAPE and not self._fp8:
