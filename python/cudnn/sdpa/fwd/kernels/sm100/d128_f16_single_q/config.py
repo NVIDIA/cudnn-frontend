@@ -130,6 +130,8 @@ class CfgD128Decode:
     # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
     CONVERT_WARPS: int = 0
     CONVERT_WARP_BASE: int = 0
+    # Low-bit K/V: raw staging slots per side (K and V), filled by the load warp ahead of the converters (0: no raw slots).
+    RAW_STAGES: int = 0
 
 
 @dataclass(frozen=True)
@@ -232,6 +234,8 @@ class CfgD64Decode:
     # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
     CONVERT_WARPS: int = 0
     CONVERT_WARP_BASE: int = 0
+    # Low-bit K/V: raw staging slots per side (K and V), filled by the load warp ahead of the converters (0: no raw slots).
+    RAW_STAGES: int = 0
 
 
 def _bi_fields(params: TemplateParams, d: int) -> dict:
@@ -259,6 +263,18 @@ def _convert_fields(params: TemplateParams) -> dict:
     if params.dtype_kv not in (0, 1, DTYPE_KV_NVFP4):
         return {}
     return dict(CONVERT_WARPS=4, CONVERT_WARP_BASE=12, TOTAL_WARPS=16, THREADS_PER_CTA=16 * 32)
+
+
+def _raw_stages(params: TemplateParams, d: int) -> int:
+    """Raw low-bit slots per side: two let the load warp's TMA for the next tile overlap the converters widening this
+    one. Per-key scales at d128 keep one (a second slot and its scale staging exceed the SMEM cap), and so does NVFP4
+    below 64-key pages or without a page table (one slot measured faster at page 16; unpaged not measured). Half K/V
+    has no raw slots: 0."""
+    if params.dtype_kv in (0, 1):
+        return 1 if getattr(params, "kv_scale_th", 0) and d != 64 else 2
+    if params.dtype_kv == DTYPE_KV_NVFP4:
+        return 2 if params.paged_kv and params.page_size >= 64 else 1
+    return 0
 
 
 def _d128_smem_bytes(cfg) -> int:
@@ -289,7 +305,7 @@ def _d128_smem_bytes(cfg) -> int:
     if cfg.DTYPE_KV == DTYPE_KV_NVFP4 and cfg.DTYPE_QKV > 1:
         # Packed bytes (two values each) plus the slot's E4M3 block scales (D / 16 per key).
         raw_kv = max(cfg.TILE_N * cfg.TILE_K, cfg.TILE_O * cfg.TILE_N) // 2 + cfg.TILE_N * max(cfg.TILE_K, cfg.TILE_O) // 16
-    return qo + k + v + p + 2 * raw_kv  # one raw low-bit slot each for K and V
+    return qo + k + v + p + 2 * raw_kv * getattr(cfg, "RAW_STAGES", 0)  # RAW_STAGES raw low-bit slots each for K and V
 
 
 def _validate_cfg_d128_decode(cfg: CfgD128Decode) -> None:
@@ -422,6 +438,7 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
         RAGGED_Q=int(params.ragged_q),
         **_bi_fields(params, d_qk),
         **_convert_fields(params),
+        RAW_STAGES=_raw_stages(params, d_qk),
     )
     _validate_cfg_d128_decode(cfg)
     return cfg, _tma_iters(cfg)
@@ -541,6 +558,7 @@ def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]
         PAGE_SIZE=int(params.page_size),
         **_bi_fields(params, 64),
         **_convert_fields(params),
+        RAW_STAGES=_raw_stages(params, 64),
     )
     _validate_cfg_d64_decode(cfg)
     return cfg, _tma_iters(cfg)

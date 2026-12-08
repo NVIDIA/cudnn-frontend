@@ -940,14 +940,16 @@ def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
-def test_fp8_kv_raw_slots_under_warm_stress():
+@pytest.mark.parametrize("d", [128, 64])
+def test_fp8_kv_raw_slots_under_warm_stress(d):
     """FP8 K/V: the converter warps hand each raw slot back to the load warp's TMA right after widening it (AGENTS.md
-    Rule 11). A paged prefill that refills both slots many times per CTA stores the same O and Stats bytes across warm
-    launches and launches behind a shared-memory poison."""
+    Rule 11). A paged prefill that refills the slots many times per CTA stores the same O and Stats bytes across warm
+    launches and launches behind a shared-memory poison. D64 runs a ring of two raw slots per side."""
     import warm_stress
 
-    dtype, d = torch.bfloat16, 128
+    if d not in FP8_KV_DIMS:
+        pytest.skip(f"the class takes FP8 K/V at D{d} on SM100 / SM103")
+    dtype = torch.bfloat16
     reqs = _problem(dtype, d, kv_dtype=torch.float8_e4m3fn)
     run = _dense(reqs, _full(reqs), d, dtype, page=64)
     run.g.select_plan(0)
@@ -956,7 +958,7 @@ def test_fp8_kv_raw_slots_under_warm_stress():
     # Causal prefill: query tile t of a request reads K/V tiles [0, t]; each read refills the K slot and the V slot once.
     refills = sum(t + 1 for q, _, _ in reqs for t in range(-(-q.shape[0] // 128)))
     case = warm_stress.StressCase(
-        name="BI FP8 K/V raw slots (paged prefill, page 64)",
+        name=f"BI FP8 K/V raw slots (D{d} paged prefill, page 64)",
         launch=lambda: run.g.execute(run.vp, run.ws),
         outputs={"o": run.out["o"], "stats": run.out["stats"]},
         thread_blocks=torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count,
