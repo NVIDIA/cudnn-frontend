@@ -387,8 +387,6 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         # compact_sfa_sf_warp: the SF warp goes last; it consumes tile_info like the TMA warp.
         self.sf_warp_id = len(all_warps) if compact_sfa_sf_warp else None
         if compact_sfa_sf_warp:
-            if self.glu_layout != "interleaved_32":
-                raise ValueError("compact_sfa_sf_warp requires the interleaved GLU layout")
             all_warps.append(self.sf_warp_id)
             warps_wo_sched.append(self.sf_warp_id)
         self.threads_per_cta = self.threads_per_warp * len(all_warps)
