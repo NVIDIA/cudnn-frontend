@@ -768,7 +768,8 @@ def test_sm120_paged_thd_half_placement_properties():
 def test_sm120_paged_thd_wide_placement_properties():
     """SM120 THD queries over paged K/V past D128. Decode and 16-row queries trail, and short queries trail a band, a sink and a
     short cache; more batch or a longer band never turns a lead into a trail, nor does a smaller GPU; D_v < D_qk under a short band
-    trails; dense queries over the same pages trail; and every width leads somewhere."""
+    or with a half-empty last tile of up to eight trails; V wider than a QK past D64 trails short queries; dense queries over the
+    same pages trail; and every width leads somewhere."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
@@ -780,9 +781,10 @@ def test_sm120_paged_thd_wide_placement_properties():
         facts = _facts(**{**paged, **over, "thd": thd, "device_sm_count": sms, "backend_lead_engine": 8})
         return placement.place(spec, facts) == placement.LEAD
 
-    for (d_qk, d_v), s_kv in itertools.product(((192, 128), (192, 192), (256, 128), (256, 256)), (512, 8192, 131072)):
+    widths = ((192, 128), (192, 192), (256, 128), (256, 256), (64, 192), (64, 256), (128, 192), (128, 256))
+    for (d_qk, d_v), s_kv in itertools.product(widths, (512, 8192, 131072)):
         led = False
-        for q in (1, 16, placement.SM120_PAGED_THD_WIDE_MIN_SQ, 128, 512, 2048, 8192):
+        for q in (1, 16, placement.SM120_PAGED_THD_WIDE_MIN_SQ, 128, 129, 257, 384, 512, 777, 2048, 8192):
             grid = [[at(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v, window_left=w) for w in bands] for b in batches]
             where = f"d{d_qk}x{d_v} kv{s_kv} q{q}"
             led |= any(map(any, grid))
@@ -792,6 +794,10 @@ def test_sm120_paged_thd_wide_placement_properties():
                 assert not any(any(row[:-1]) for row in grid), f"{where}: a short query leads under a band"
                 assert not at(s_q=q, b=batches[-1], s_kv=s_kv, d_qk=d_qk, d_v=d_v, has_sink=True), f"{where}: a short query leads with a sink"
                 assert s_kv >= placement.SM120_PAGED_THD_WIDE_SHORT_MIN_KV or not any(map(any, grid)), f"{where}: a short query leads a short cache"
+            if d_v < d_qk and q in (placement.SM120_PAGED_THD_WIDE_MIN_SQ, 129, 257, 777):
+                assert not any(map(any, grid)), f"{where}: D_v < D_qk leads with a half-empty last tile"
+            if d_v > d_qk > placement.SM120_PAGED_THD_NARROW_HEAD and q < placement.SM120_PAGED_THD_WIDE_V_MIN_SQ:
+                assert not any(map(any, grid)), f"{where}: V wider than QK leads a short query"
             for row in grid:
                 assert row == sorted(row), f"{where}: a longer band turns a lead into a trail"
                 if d_v < d_qk:
