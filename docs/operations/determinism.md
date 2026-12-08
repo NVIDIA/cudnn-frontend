@@ -78,7 +78,7 @@ arbitrary user callbacks.
 | Scaled `pygraph.matmul` with numerical note `BATCH_INVARIANT` | fprop | Per-tensor E4M3/E5M2, groupwise E4M3, MXFP8, NVFP4, MXFP4, MXFP8 × MXFP4. FP16/BF16 output. [MXFP8 split-K coverage](../../test/python/determinism_goldens/README.md#mxfp8-batch-invariant-split-k-2026-12-01) | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Supported for the tested configurations |
 | `pygraph.rmsnorm` with numerical note `BATCH_INVARIANT`, over packed or strided rows, QK-norm head views included ([layouts](/operations/Normalizations#batch-invariant-forward), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#batch-invariant-forward)) | fprop | FP32, FP16 or BF16 input, scale and output; FP32 arithmetic and inverse RMS | Unsupported | Supported on SM100 and SM103 for the tested configurations | Supported for the tested configurations |
 | `pygraph.add` into `pygraph.rmsnorm` with numerical note `BATCH_INVARIANT` (residual add + RMSNorm, in place included; [usage](/operations/Normalizations#residual-add--rmsnorm), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#residual-add--rmsnorm)) | fprop | FP32, FP16 or BF16 addends, sum, scale and output; sum rounded to the input dtype; FP32 arithmetic and inverse RMS | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Unverified |
-| `pygraph.sdpa` with numerical note `BATCH_INVARIANT` | fprop | FP16 or BF16 Q/K/V/O; FP32 Stats. On SM100 / SM103 also E4M3 or E5M2 K/V with FP16 or BF16 Q/O at D64 and D128, optionally with per-tensor or per-(token, KV head) `descale_k` / `descale_v`, and FP4_E2M1 K/V with E4M3 block scales (per-key and block scales: dense K/V, or paged K/V under dense or THD Q) | Supported for the tested configurations ([SM90 batch-invariant SDPA forward](#sm90-batch-invariant-sdpa-forward)) | Supported on SM100 and SM103 for the tested configurations, D64, D128 and D256, and on SM107 for D64 and D128 ([SM100 / SM103 batch-invariant SDPA forward](#sm100--sm103-batch-invariant-sdpa-forward)) | Unsupported |
+| `pygraph.sdpa` with numerical note `BATCH_INVARIANT` | fprop | FP16 or BF16 Q/K/V/O; FP32 Stats. On SM100 / SM103 also E4M3 or E5M2 K/V with FP16 or BF16 Q/O at D64 and D128, optionally with per-tensor or per-(token, KV head) `descale_k` / `descale_v`, and FP4_E2M1 K/V with E4M3 block scales (per-key and block scales: dense K/V, or paged K/V under dense or THD Q) | Supported for the tested configurations ([SM90 batch-invariant SDPA forward](#sm90-batch-invariant-sdpa-forward)) | Supported on SM100 and SM103 for the tested configurations, D64, D128 and D256, and on SM107 for D64 and D128 ([SM100 / SM103 batch-invariant SDPA forward](#sm100--sm103-batch-invariant-sdpa-forward)) | Unsupported. SM120: Supported on RTX PRO 6000 (cc 12.0) for the tested configurations, D64 and D128 ([SM120 batch-invariant SDPA forward](#sm120-batch-invariant-sdpa-forward)); SM121 unverified |
 | `ops.mxfp8_quantize_forward`, `ops.mxfp4_quantize_forward`, `ops.nvfp4_quantize_forward` (per tensor and per token) | fprop | BF16, FP16 and FP32 inputs. E4M3 or E2M1 codes with UE8M0 or E4M3 scales in the 128x4, 8x4 and linear layouts | Unsupported | Supported on SM100 for the tested configurations. SM103 unverified | Unverified |
 | `Conv3dRawSm100`, `Conv3dRmsNormSiluSm100`, `Conv3dRmsNormSiluPadSm100`, `Conv3dBiasResidualPadSm100`, `CausalConv3dWithCacheSm100` and their wrappers | fprop | BF16; FP32 with `allow_tf32=True` | Unsupported | Supported on SM100 | Unsupported |
 | `RmsNormSiluPadSm100` and its wrapper | fprop | BF16, FP32 | Unsupported | Supported on SM100 | Unsupported |
@@ -1093,6 +1093,23 @@ The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, dense or 
 row walks the tiles its causal and padding bounds give it whatever its bits, so a row's bytes depend only on its own key
 set, and a mask equal to the causal pattern stores the causal graph's bytes. Tested on cc 10.0 across every plan, phases,
 CUDA Graph replay and a keyless row (`O = +0`, `Stats = -inf`). THD queries and the D256 lookahead decline it.
+
+## SM120 batch-invariant SDPA forward
+
+`pygraph.sdpa` with the `BATCH_INVARIANT` numerical note runs engine 20580 (`sdpa_fwd_sm120_bi`) on cc 12.0 and 12.1:
+the general half body with its KV tile fixed at 128 keys and no KV split. A row's O and Stats keep their bytes across the
+dense padded, THD ragged, dense-Q paged and THD-Q paged layouts, full prefill, chunked prefill, decode and multi-token
+decode of the same token, permuted, isolated and duplicated batches, every plan the note offers (TILE_M 64 or 128,
+PackGQA on dense queries, scheduler order), any SM count the planner reads, repeated launches and CUDA Graph replay, for
+FP16 and BF16 at D64 and D128, bottom-right causal and unmasked (bidirectional), with request lengths that cross many
+128-key tiles, sinks and a left window. Unused paged-pool rows hold NaN in these checks. Outputs stay within the usual
+tolerance of an FP64 reference. Tested on an RTX PRO 6000 Blackwell Server Edition (cc 12.0, 188 SMs); SM121 (GB10) is
+unverified.
+
+The class differs from the SM90 and SM100 classes: bytes are not promised across architecture families or across a change
+of the class. Positive `attn_scale` only. Additive bias, FP8 or mixed FP8 K/V, padded head envelopes, D other than 64 and
+128, and split-KV are unsupported; with no split, a decode step over a long cache runs one CTA per (request, head) row
+block. Backward graphs do not take the note.
 
 ## SM90 D512-body additive-bias forward
 

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103; SM107) through the public graph API.
+"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103; SM107; SM120 / SM121) through the public graph API.
 
 One token-level problem -- requests whose lengths cross the class's 512-key chunks -- runs through every graph form
 that requests the ``BATCH_INVARIANT`` numerical note. A segment ``(request, q_lo, kv_len)`` runs the request's query
@@ -26,11 +26,15 @@ _CLASSES = {
     100: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
     103: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
     107: ("sdpa_fwd_sm107_bi", True, (64,), False),
+    120: ("sdpa_fwd_sm120_bi", True, (64,), False),
+    121: ("sdpa_fwd_sm120_bi", True, (64,), False),
 }
-pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100, SM103 or SM107")]
+pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100, SM103, SM107, SM120 or SM121")]
 
 BI, THD_Q, EXTRA_DIMS, THD_SPLIT = _CLASSES.get(_SM, (None, False, (), False))
 THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if THD_SPLIT else set()
+# Whether the class has a split placement (KV_CHUNK_SPLIT); the SM120 class walks a row's whole KV range in one CTA.
+HAS_SPLIT = _SM in (90, 100, 103, 107)
 # Head dims whose paged decode is also checked across every plan and batch composition: the quadrant placement's D64 and
 # the swap-AB placement's own width.
 DECODE_PLAN_DIMS = {100: (64, 256), 103: (64, 256)}.get(_SM, ())
@@ -93,14 +97,14 @@ def _descales(g, vp, descale):
     return kw
 
 
-def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, **paging):
+def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, causal=True, **paging):
     return g.sdpa(
         q=q,
         k=k,
         v=v,
         generate_stats=True,
         attn_scale=1.0 / math.sqrt(_dims(d)[0]),
-        use_causal_mask_bottom_right=True,
+        use_causal_mask_bottom_right=causal,
         use_padding_mask=True,
         seq_len_q=ql,
         seq_len_kv=kl,
@@ -185,7 +189,7 @@ def _store(parts, starts, gap):
     return out
 
 
-def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0), descale=None, bi=True):
+def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0), descale=None, bi=True, causal=True):
     """THD (ragged) queries; K/V ragged too, or paged with permuted tables and NaN-filled spare pages. ``gaps`` puts the
     Q, K, V, O and Stats sequences at independent, noncompact origins: that many spare tokens before each sequence."""
     g, vp = _graph(dtype), {}
@@ -218,7 +222,7 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     descales = dict(descale_k=kv["ks"], descale_v=kv["vs"]) if "ks" in kv else _descales(g, vp, descale)
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, **paging)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, **paging)
     starts_o, starts_st = _starts(q_lens, gaps[3]), _starts(q_lens, gaps[4])
     out = {"o": torch.empty(starts_o[-1], H_Q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(starts_st[-1], H_Q, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim([b, H_Q, s_q, dv]).set_stride([s_q * H_Q * dv, dv, H_Q * dv, 1])
@@ -292,7 +296,20 @@ def _key_mask_words(reqs, segments, key_mask, walk):
 
 
 def _dense(
-    reqs, segments, d, dtype, sink=None, window=None, page=None, page_pitch=None, descale=None, bi=True, nan_before_window=False, key_mask=None, capacity=1
+    reqs,
+    segments,
+    d,
+    dtype,
+    sink=None,
+    window=None,
+    page=None,
+    page_pitch=None,
+    descale=None,
+    bi=True,
+    nan_before_window=False,
+    key_mask=None,
+    capacity=1,
+    causal=True,
 ):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V. ``key_mask(n, r)``: the request's [n, n]
     visibility matrix, bound as the graph's key_mask."""
@@ -330,7 +347,7 @@ def _dense(
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     descales = dict(descale_k=kv["ks"], descale_v=kv["vs"]) if "ks" in kv else _descales(g, vp, descale)
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, **paging)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, **paging)
     out = {"o": torch.empty(b, H_Q, s_q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
@@ -353,16 +370,16 @@ def _assert_rows_equal(reference, rows, label):
         assert torch.equal(_bits(st), _bits(ref_st)), f"{label}: Stats bits differ at (request, token) {key}"
 
 
-def _reference(reqs, d, sink=None, window=None, key_mask=None):
+def _reference(reqs, d, sink=None, window=None, key_mask=None, causal=True):
     """FP64 rows of every (request, token). A left band bound ``window`` shows the row its last ``window`` keys;
-    ``key_mask(n, r)`` hides the keys its [n, n] matrix clears."""
+    ``key_mask(n, r)`` hides the keys its [n, n] matrix clears; ``causal`` False shows every row all its request's keys."""
     out = {}
     for r, (q, k, v) in enumerate(reqs):
         n = q.shape[0]
         g = H_Q // H_KV
         s = torch.einsum("qhd,khd->hqk", q.double(), k.double().repeat_interleave(g, 1)) / math.sqrt(_dims(d)[0])
         qi, ki = torch.arange(n, device="cuda")[:, None], torch.arange(n, device="cuda")[None, :]
-        masked = ki > qi
+        masked = ki > qi if causal else torch.zeros_like(ki > qi)
         if window is not None:
             masked |= ki <= qi - window
         if key_mask is not None:
@@ -429,6 +446,47 @@ def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_phases_agree_d128(dtype):
     _check_phases(dtype, 128)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("d", [128, 64])
+def test_non_causal_rows_agree(d, dtype):
+    """Bidirectional attention (no causal mask: every query token sees all its request's keys, as a diffusion LM's
+    all-prefill step does): each row keeps its bits in every layout, batch order, sub-batch, duplicate, query sub-range
+    and plan, and stays within tolerance of FP64."""
+    if d != 128 and d not in EXTRA_DIMS:
+        pytest.skip(f"head dim {d} is outside this arch's class")
+    reqs = _problem(dtype, d)
+    kw = dict(causal=False)
+    base = _layout()(reqs, _full(reqs), d, dtype, **kw)
+    reference = base.launch()
+    exact = _reference(reqs, d, causal=False)
+    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
+    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) and worst_lse < 1e-4, (worst_o, worst_lse)
+    for plan in base.plans:
+        _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
+    n = reqs[0][0].shape[0]
+    # A query sub-range over the request's whole KV: the same rows as the full request without a causal mask.
+    tails = [(0, 300, n), (0, n - 1, n), (1, 516, 517), (2, 0, 64), (3, 0, 1)]
+    phases = {
+        "dense, batch reversed": _dense(reqs, _full(reqs)[::-1], d, dtype, **kw),
+        "dense over paged K/V": _dense(reqs, _full(reqs), d, dtype, page=16, **kw),
+        "dense query sub-ranges over paged K/V": _dense(reqs, tails, d, dtype, page=64, **kw),
+        "dense sub-batch and duplicates": _dense(reqs, [(2, 0, 64), (0, 0, n), (2, 0, 64)], d, dtype, **kw),
+    }
+    if THD_Q:
+        phases.update(
+            {
+                "THD, batch permuted": _thd(reqs, [_full(reqs)[i] for i in (3, 0, 2, 1)], d, dtype, **kw),
+                "THD over paged K/V": _thd(reqs, _full(reqs), d, dtype, page=16, **kw),
+                "THD query sub-ranges": _thd(reqs, tails, d, dtype, **kw),
+            }
+        )
+    for label, run in phases.items():
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L0
@@ -560,7 +618,7 @@ def test_decode_bits_do_not_depend_on_the_table_capacity():
     for plan in wide.plans:
         split_seen |= wide.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
         _assert_rows_equal(reference, wide.launch(plan), f"capacity 8, plan {wide.g.get_plan_name_at_index(plan)}")
-    assert split_seen
+    assert split_seen or not HAS_SPLIT
 
 
 @pytest.mark.L0
@@ -1049,7 +1107,10 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
             if knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1:
                 split_labels.add(label)
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
-    assert {"paged decode"} | THD_SPLIT_LABELS <= split_labels, split_labels
+    if HAS_SPLIT:
+        assert {"paged decode"} | THD_SPLIT_LABELS <= split_labels, split_labels
+    else:
+        assert not split_labels, split_labels
 
 
 @pytest.mark.L1
@@ -1145,6 +1206,8 @@ def test_sm_count_does_not_change_bits(monkeypatch):
 def test_split_fold_matches_fused_past_one_fold_segment():
     """A decode step over 137 absolute chunks: the split plans' ordered fixup (folded in segments of slots) stores the
     fused fold's rows."""
+    if not HAS_SPLIT:
+        pytest.skip("the class has no split placement on this arch")
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d, lengths=(70000,), seed=9)
     run = _dense(reqs, [(0, 69999, 70000)], d, dtype, page=64)
@@ -1287,7 +1350,7 @@ def test_keyless_paged_decode_row_stores_the_sink(d):
     vp[o], vp[st] = out["o"], out["stats"]
     run = _Run(g, vp, out, [], _plans(g))
     splits = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) for plan in run.plans}
-    assert splits == {0, 1}, splits
+    assert splits == ({0, 1} if HAS_SPLIT else {0}), splits
     first = None
     for plan in run.plans:
         run.launch(plan)
@@ -1358,7 +1421,7 @@ def test_every_plan_restores_precompiled_in_a_fresh_process(tmp_path):
     """Every plan the note offers, the split placement's ordered fixup included, serializes with all its kernels: a fresh
     process with an empty compiled cache restores it with compilation refused and stores the same bits."""
     produced = _serdes_child(tmp_path / "producer_cache", "produce", tmp_path)
-    assert any(p["split"] for p in produced.values()), produced
+    assert any(p["split"] for p in produced.values()) or not HAS_SPLIT, produced
     restored = _serdes_child(tmp_path / "consumer_cache", "consume", tmp_path, *produced)
     for i, plan in produced.items():
         assert restored[i]["digest"] == plan["digest"], plan["name"]

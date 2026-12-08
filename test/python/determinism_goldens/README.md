@@ -301,6 +301,27 @@ re-checked in a new process: 2 passed each, and both GPUs stored the same output
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```
 
+### SM120 batch-invariant SDPA forward
+
+Engine 20580 (`sdpa_fwd_sm120_bi`) passed the suite on an RTX PRO 6000 Blackwell Server Edition (cc 12.0, 188 SMs, driver
+620.70.10, PyTorch 2.14.1+cu130, cuDNN 9.29.0, CuTe DSL 4.8.0), with the THD full prefill as the reference layout: the
+phase matrix (dense padded, dense-Q and THD-Q paged at pages 8, 16 and 64, chunked THD prefill, dense and THD decode,
+multi-token decode), every offered plan (TILE_M 64 / 128, PackGQA on dense queries, scheduler order), permuted / isolated /
+duplicated batches, CUDA Graph replay, SM counts 1, 8 and 1000 in the planner, THD ports at independent origins, the
+keyless-row sink contract, the note-timing and no-fallback checks, FP16 and BF16 at D128 and D64, BF16 with sinks and a
+200-key left window, and `test_non_causal_rows_agree` (unmasked rows across layouts, batch orders, query sub-ranges and
+plans, FP16 / BF16 at D64 / D128). Outputs stayed within the FP64 tolerances above. The class has no split placement, so
+the split-only checks skip. SM121 (GB10) was not run.
+
+From `test/python`, with the SM120 forward suites that share the general body (`test_sdpa_fwd_dsl_sm120.py`,
+`test_sdpa_fwd_paged_sm120.py`, `test_sdpa_fwd_sm120_half_exact_contract.py`, `test_sdpa_fwd_decode_sm120.py`):
+**1442 passed, 257 skipped**.
+
+```bash
+pytest -q -n 8 -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_fwd_dsl_sm120.py \
+  sdpa/frost/test_sdpa_fwd_paged_sm120.py sdpa/frost/test_sdpa_fwd_sm120_half_exact_contract.py sdpa/frost/test_sdpa_fwd_decode_sm120.py
+```
+
 ### SM90 paged MLA decode forward
 
 Engine 20540 produced repeatable, batch-invariant O and FP32 Stats on H100 80 GB HBM3

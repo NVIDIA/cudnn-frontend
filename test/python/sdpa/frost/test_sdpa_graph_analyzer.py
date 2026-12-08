@@ -1243,6 +1243,9 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     # The Rubin class runs the shared single-Q body, so it packs as that row does.
     sm107_bi = "sdpa_fwd_sm107_bi"
     assert by_name[sm107_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm107_shared_single_q"].pack_gqa_partial_d_shapes
+    # The SM120 class runs the general body, so it packs as that row does.
+    sm120_bi = "sdpa_fwd_sm120_bi"
+    assert by_name[sm120_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm120_f16_general"].pack_gqa_partial_d_shapes
     native_sm120 = engines.engine_name(arch="sm120")
     assert by_name[native_sm120].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
     assert by_name["sdpa_fwd_sm120_d512_paired"].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
@@ -1278,6 +1281,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             sm90_bi,
             sm100_bi,
             sm107_bi,
+            sm120_bi,
             native_sm120,
             "sdpa_fwd_sm120_d512_paired",
             *small_half_owners,
