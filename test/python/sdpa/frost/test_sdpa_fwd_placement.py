@@ -624,28 +624,6 @@ def test_sm100_fp8_windowed_d64_sink_decode_leads_at_any_batch(cc):
 
 
 @pytest.mark.L0
-def test_sm100_fp8_d128_single_row_paged_decode_leads_inside_its_band():
-    """cc 10.0 paged d128 s_q == 1: FROST leads up to SM100_FP8_D128_SQ1_MAX_UNITS KV units with at least
-    SM100_FP8_D128_SQ1_MIN_TOKENS keys in flight; outside the band, on cc 10.3, dense or windowed it keeps the backend."""
-    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
-
-    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100_fp8")
-    units, tokens = placement.SM100_FP8_D128_SQ1_MAX_UNITS, placement.SM100_FP8_D128_SQ1_MIN_TOKENS
-    base = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": (10, 0), "device_sm_count": 148, "d_qk": 128, "d_v": 128}
-    base.update(s_q=1, causal=False, bottom_right=False, h_q=64, h_kv=8)
-
-    def place(b, s_kv, **over):
-        return placement.place(spec, _facts(**{**base, "b": b, "s_kv": s_kv, **over}))
-
-    b = units // 8
-    assert place(b, tokens // units) == placement.LEAD
-    assert place(b, tokens // units - 16) == placement.TRAIL
-    assert place(b * 2, tokens // units) == placement.TRAIL
-    for over in (dict(device_cc=(10, 3)), dict(has_paged_kv=False, page_size=0, padded=False), dict(window_left=1023)):
-        assert place(b, 4 * tokens // units, **over) == placement.TRAIL, over
-
-
-@pytest.mark.L0
 @pytest.mark.parametrize("kind", ["A", "FALLBACK"])
 def test_propose_ranks_the_rubin_fp8_row_first_without_the_flag(monkeypatch, kind):
     """The arm is wired into place(): with recommend mocked and the flag deleted, propose puts the row ahead of the backend

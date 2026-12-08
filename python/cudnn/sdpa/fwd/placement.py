@@ -184,11 +184,8 @@ hold-out scored once, 0.51-0.62 geomean, worst 0.78) -> LEAD on cc 10.0 / 10.3. 
 (studies sm100_fp8_sink_split_20261126 and sm100_fp8_sink_place_v2_20261126, B200 and B300, S_q 1-16, b 1-128, dense and
 paged, cuDNN 9.24.0.43 and a newer build: 0.03-0.36 of the backend). An unsplit plan keeps the bound: a dense KV tail the
 chooser leaves unsplit, or mode B's fallback knobs.
-d128 ``s_q == 1`` lost (1.48 dense, 1.88 paged geo); with the swap-AB decode body (cc 10.0), study deca_fp8_d128_sq1_20261207
-(B200, cuDNN 9.24.0.43 and 9.30.0.22, paged, GQA 2-16, b 1-256, KV 2k-128k, 166 cells) leads at most
-``SM100_FP8_D128_SQ1_MAX_UNITS`` KV units with ``SM100_FP8_D128_SQ1_MIN_TOKENS`` keys in flight (0.47-0.90; a 35-cell hold-out
-at fresh head pairs 0.71-0.78 geomean, worst 0.89) -> LEAD there. 128 units (1.02-1.21), short caches (0.89-1.25), cc 10.3
-(B300 parity, 0.98-1.00 geomean), dense and windowed graphs -> TRAIL. THD, MHA, d64 without a sink, a window off the d64 sink graph and block-scaled O were not measured
+d128 ``s_q == 1`` still loses (1.48 dense, 1.88
+paged geo) -> TRAIL. THD, MHA, d64 without a sink, a window off the d64 sink graph and block-scaled O were not measured
 -> TRAIL, as do caches below 1k. FROST declines paged d256 today, so leading it
 changes nothing. d512 MTP rows (``2 <= s_q <= 16`` under the bottom-right diagonal, dense unpadded E4M3 KV,
 MLA-absorbed ``h_kv`` 1 and GQA 4-8; measured 2026-11-09 against cuDNN 9.30.0.2 on a B100, 456 cases, b 1-64, KV
@@ -824,9 +821,6 @@ SM100_FP8_DECODE_MIN_KV = 1024  # the measured decode caches: 4k / 64k grid, 1k-
 SM100_FP8_D512_MTP_FLOOR_HEADS = 45  # b * h_q
 SM100_FP8_D512_MTP_FLOOR_KV = 1448
 SM100_FP8_SINK_DECODE_MIN_KV_UNITS = 32  # d64 sink below 32 KV units, unsplit, full cache: s_q == 1 loses 1.20-1.23
-# cc 10.0 paged d128 s_q == 1 (study deca_fp8_d128_sq1_20261207): FROST leads where the backend's split leaves SMs idle
-SM100_FP8_D128_SQ1_MAX_UNITS = 64  # b * h_kv; 128 units (a partial wave) lose 1.02-1.21
-SM100_FP8_D128_SQ1_MIN_TOKENS = 1 << 18  # b * h_kv * S_kv; below it the cells straddle parity (0.89-1.25)
 # _sm100_fp8_decode_gap (study sm100_fp8_decode_gaps_20261118): each bound sits halfway between measured train values
 SM100_FP8_GAP_MAX_GROUP = 16  # measured GQA groups 2-16
 SM100_FP8_GAP_PAGE = 16  # measured page size
@@ -1488,15 +1482,6 @@ def _sm100_fp8_decode_leads(facts, knobs=None) -> bool:
         # few KV units lose unsplit
         windowed = facts.window_left is not None and (facts.s_q == 1 or facts.device_cc in ((10, 0), (10, 3)))
         return facts.b * facts.h_kv >= SM100_FP8_SINK_DECODE_MIN_KV_UNITS or windowed
-    if shape == (128, 128) and facts.s_q == 1:
-        units = facts.b * facts.h_kv
-        return (
-            facts.device_cc == (10, 0)
-            and facts.has_paged_kv
-            and facts.window_left is None
-            and units <= SM100_FP8_D128_SQ1_MAX_UNITS
-            and units * facts.s_kv >= SM100_FP8_D128_SQ1_MIN_TOKENS
-        )
     return facts.s_q >= 2 and shape in ((128, 128), (256, 256))
 
 
