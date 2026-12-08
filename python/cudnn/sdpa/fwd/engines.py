@@ -3692,6 +3692,8 @@ def _sm100_d192_half_specs():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         key_mask=True,  # dense or padded queries; _sm100_bi_owner.mismatch declines THD
+        # D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
+        small_pages=frozenset({1, 2, 4}),
     )
     bi_spec = EngineSpec(
         _sm100_bi_owner.NAME,
@@ -6684,6 +6686,8 @@ def _sm90_specs():
         score_max=False,
         score_sum_exp=False,
         score_stats_thd=False,
+        # Pages below the 8-row swizzle atom: a cp.async gather through D256 and at D512 page 1, one TMA box per page otherwise (slower as pages shrink).
+        small_pages=frozenset({1, 2, 4}),
     )
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))
