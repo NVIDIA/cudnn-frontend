@@ -1859,6 +1859,17 @@ def sdpa_kv_mask_tensor(kv_mask_ptr, problem_size, kv_mask_batch_stride):
     return cute.make_tensor(kv_mask_ptr, cute.make_layout((B, SKV), stride=(cutlass.Int64(kv_mask_batch_stride), 1)))
 
 
+def sdpa_key_mask_tensor(key_mask_ptr, problem_size, key_mask_strides):
+    """The batch-invariant class's per-row key mask ``[B, S_q, words]``: int32 keep words in the caller's (batch, row)
+    element strides, the word contiguous; row ``(b, s)`` keeps key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set.
+    None folds the key-mask path out (the module's KEY_MASK must agree)."""
+    if key_mask_ptr is None:
+        return None
+    B, _, _, SQ, SKV, _ = problem_size
+    sb, sr = key_mask_strides
+    return cute.make_tensor(key_mask_ptr, cute.make_layout((B, SQ, (SKV + 31) // 32), stride=(cutlass.Int64(sb), cutlass.Int64(sr), 1)))
+
+
 def sdpa_score_tensor(score_ptr, problem_size, score_strides):
     """One score side output (``score_max`` or ``score_sum_exp``): a dense fp32 ``(B, QH, SQ)`` row
     statistic in the caller's declared (batch, head, row) element strides -- the Stats geometry

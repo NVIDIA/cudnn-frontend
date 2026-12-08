@@ -237,16 +237,24 @@ def test_paged_partial_pack_groups(h, kh):
 
 
 @pytest.mark.parametrize(
-    "h,kh,dims,sq,split",
+    "h,kh,dims,sq,split,mask",
     [
-        pytest.param(10, 2, (128, 128), 4, 3, id="g5-d128-q4-split3"),
-        pytest.param(12, 2, (128, 128), 16, 2, id="g6-d128-q16-two-tiles"),
-        pytest.param(20, 2, (128, 128), 8, 1, id="g10-d128-q8-two-tiles"),
-        pytest.param(12, 2, (256, 256), 4, 4, id="g6-d256-q4"),
+        pytest.param(10, 2, (128, 128), 4, 3, "br", id="g5-d128-q4-split3"),
+        pytest.param(12, 2, (128, 128), 16, 2, "br", id="g6-d128-q16-two-tiles"),
+        pytest.param(20, 2, (128, 128), 8, 1, "br", id="g10-d128-q8-two-tiles"),
+        pytest.param(12, 2, (256, 256), 4, 4, "br", id="g6-d256-q4"),
+        pytest.param(12, 2, (128, 128), 8, 2, "br_swa", id="g6-d128-q8-window-split2"),
+        pytest.param(10, 2, (64, 64), 8, 2, "br", id="g5-d64-q8-split2"),
+        pytest.param(20, 2, (64, 64), 4, 1, "br_swa", id="g10-d64-q4-window"),
+        pytest.param(10, 2, (128, 128), 2, 3, "br", id="g5-d128-q2-split3"),
+        pytest.param(12, 2, (256, 256), 2, 2, "br_swa", id="g6-d256-q2-window"),
+        pytest.param(12, 2, (192, 192), 4, 1, "br_swa", id="g6-d192-q4-window"),
+        pytest.param(12, 2, (512, 512), 8, 1, "br", id="g6-d512-q8"),
     ],
 )
-def test_paged_whole_group_pack(h, kh, dims, sq, split):
-    """An MTP group that does not divide the 64-row tile packs whole on D128 / D256; its dead tail rows write no O or Stats."""
+def test_paged_whole_group_pack(h, kh, dims, sq, split, mask):
+    """An MTP group that does not divide the 64-row tile packs whole at equal head dims, windowed or not; its dead tail rows write no
+    O or Stats."""
     graph, nodes, bufs, ws, _, _ = paging._case(
         torch.bfloat16,
         kh,
@@ -256,7 +264,7 @@ def test_paged_whole_group_pack(h, kh, dims, sq, split):
         h=h,
         dims=dims,
         sq=sq,
-        mask="br",
+        mask=mask,
         packed=True,
         split_kv=split,
         sink=True,
@@ -264,4 +272,4 @@ def test_paged_whole_group_pack(h, kh, dims, sq, split):
         independent_tables=True,
     )
     graph.execute({nodes[name]: tensor for name, tensor in bufs.items()}, ws)
-    paging._check(bufs, 16, mask="br")
+    paging._check(bufs, 16, mask=mask)
