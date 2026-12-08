@@ -1647,6 +1647,17 @@ def test_nvfp4_kv_with_key_mask_gets_no_plan():
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_nvfp4_kv_over_small_pages_gets_no_plan(page):
+    """Pages below 8 keys are gathered for FP16 / BF16 K/V only: an FP4_E2M1 K / V decode over them is declined while
+    plans are ranked."""
+    reqs = _nvfp4_problem(128)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        _nvfp4_dense(reqs, _paged_decode(reqs), 128, page=page)
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
 @pytest.mark.parametrize("value", [0.0, -1.0, float("inf")], ids=["zero", "negative", "inf"])
 def test_fp8_kv_descale_value_refused_at_execute(value):
