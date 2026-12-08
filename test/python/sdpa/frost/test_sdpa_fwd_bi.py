@@ -636,6 +636,8 @@ def _check_small_pages_window(d, page):
     steps = {
         "decode": [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517)],
         "multi-token decode": [(0, n - 4, n), (1, 513, 517)],
+        # 16 and 12 unpacked rows: the swap-AB placement's 16-column tile.
+        "16-row multi-token decode": [(0, n - 16, n), (1, 505, 517)],
     }
     if d == 128:
         steps["verify width"] = [(0, n - 64, n), (1, 453, 517)]
@@ -656,6 +658,67 @@ def test_small_pages_skip_pages_before_the_window():
 @pytest.mark.parametrize("d, page", [(128, 2), (128, 4), (256, 1), (256, 2), (256, 4), (512, 1)])
 def test_small_pages_skip_pages_before_the_window_sweep(d, page):
     _check_small_pages_window(d, page)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [16, 1])
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_swap_ab_sixteen_live_rows(d, page):
+    """Units of 9 to 16 live query rows (multi-token decode unpacked, and packed GQA groups) run the swap-AB placement's
+    16-column tile and store the bytes every other plan stores for the same rows at page 16, also under CUDA graph replay."""
+    if _SM not in (100, 103):
+        pytest.skip("the swap-AB decode placement is SM100 / SM103")
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, lengths=_lengths_for(d))
+    n = reqs[0][0].shape[0]
+    steps = {
+        # S_q 16 / 12 / 9 / 1: unpacked units of up to 16 rows.
+        "unpacked": [(0, n - 16, n), (1, 505, 517), (2, 55, 64), (3, 0, 1)],
+        # S_q 4 x G 4 = 16 packed rows; S_q 3 x G 4 = 12.
+        "packed": [(0, n - 4, n), (1, 514, 517), (2, 61, 64)],
+    }
+    for phase, segments in steps.items():
+        base = _dense(reqs, segments, d, dtype, page=16)
+        reference = base.launch()
+        runs = [base] if page == 16 else [base, _dense(reqs, segments, d, dtype, page=page)]
+        swap_seen = False
+        for run in runs:
+            assert run.plans, f"{phase}: no plan at page {page}"
+            for plan in run.plans:
+                name = run.g.get_plan_name_at_index(plan)
+                swap_seen |= name.startswith("sdpa_fwd_sm100_bi_swap")
+                _assert_rows_equal(reference, run.launch(plan), f"{phase}, page {page}, plan {name}")
+        assert swap_seen, f"{phase}: the swap-AB placement is not offered at page {page}"
+        run = runs[-1]
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            run.launch()
+            cuda_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cuda_graph, stream=stream):
+                run.g.execute(run.vp, run.ws)
+        run.out["o"].fill_(float("nan"))
+        cuda_graph.replay()
+        torch.cuda.synchronize()
+        _assert_rows_equal(reference, run.rows(), f"{phase}, page {page}, CUDA graph replay")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("window", [93, None], ids=["window", "no-window"])
+def test_swap_ab_odd_group_offers_only_buildable_plans(window, monkeypatch):
+    """GQA 6/2 (a group of 3, no factor in common with the 128-row tile), D128, S_q 3 at page 1: every offered plan builds
+    and stores the dense rows' bytes. A windowed launch below one wave compiles the D128 envelope's divisor PackGQA form,
+    which cannot pack this group, so the class must not offer a packed swap-AB plan there."""
+    if _SM not in (100, 103):
+        pytest.skip("the swap-AB decode placement is SM100 / SM103")
+    monkeypatch.setitem(globals(), "H_Q", 6)
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d, lengths=(533,))
+    segments = [(0, 530, 533)]
+    reference = _dense(reqs, segments, d, dtype, window=window).launch()
+    run = _dense(reqs, segments, d, dtype, window=window, page=1)
+    assert any(run.g.get_plan_name_at_index(plan).startswith("sdpa_fwd_sm100_bi_swap") for plan in run.plans)
+    for plan in run.plans:
+        _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L0

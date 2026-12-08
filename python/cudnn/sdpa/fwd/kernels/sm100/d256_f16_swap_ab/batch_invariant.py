@@ -4,8 +4,8 @@
 """The swap-AB decode placement of the SM100 / SM103 batch-invariant class.
 
 The same class as ``d128_f16_single_q/batch_invariant.py`` (the same rows, bit for bit), computed with keys on the MMA
-M axis and at most eight live query rows on N, so a decode step exponentiates and merges only its live rows. Served for
-exact D64 and D128 over paged K/V with dense queries and at most eight live rows per unit, both on the body's 128-wide head
+M axis and at most 16 live query rows on N, so a decode step exponentiates and merges only its live rows. Served for
+exact D64 and D128 over paged K/V with dense queries and at most 16 live rows per unit, both on the body's 128-wide head
 envelope (zero K-steps leave the D64 class's scores unchanged), and D256 at the body's native width; fused, or one absolute chunk per CTA (``KV_CHUNK_SPLIT``)
 with the ordered fixup.
 """
@@ -13,12 +13,12 @@ with the ordered fixup.
 from dataclasses import dataclass, replace
 
 from ..d128_f16_single_q import batch_invariant as _class
-from cudnn.sdpa.fwd.config_common import pack_gqa_supported
+from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole, pack_gqa_supported
 from ..d256_f16_contract import SWAP_AB, D256Geometry
 
 NAME = "sdpa_fwd_sm100_bi_swap"
 QUERY_TILE = 16
-LIVE_COLUMNS = 8
+LIVE_COLUMNS = 16
 
 
 def split_domain(facts) -> bool:
@@ -36,10 +36,11 @@ def _live_rows(facts, knobs) -> int:
 
 def _packs(facts) -> bool:
     """The adapter's PackGQA rule for this placement (``api_dsl`` check_support, 128-row ``tile_m``): the D128 envelope
-    packs the whole group; D256 needs a group sharing a factor with the tile, D64 one dividing it."""
-    if facts.d_qk == 128:
+    packs the whole group, except on a windowed launch below one wave, where it compiles the divisor form
+    (``decode_tile_packs_whole``); that form and D256 need a group sharing a factor with the tile, D64 one dividing it."""
+    if facts.d_qk == 128 and decode_tile_packs_whole(facts.b, facts.h_kv, facts.window_left is not None, facts.device_sm_count or 0):
         return True
-    return pack_gqa_supported(facts.h_q, facts.h_kv, 128, partial=facts.d_qk == 256)
+    return pack_gqa_supported(facts.h_q, facts.h_kv, 128, partial=facts.d_qk != 64)
 
 
 def mismatch(facts, knobs):
@@ -61,7 +62,7 @@ def mismatch(facts, knobs):
     if facts.h_kv <= 0 or facts.h_q % facts.h_kv:
         return "the batch-invariant swap-AB placement needs an integral Q/KV head ratio"
     if not 0 < _live_rows(facts, knobs) <= LIVE_COLUMNS:
-        return "the batch-invariant swap-AB placement serves at most eight live query rows per unit"
+        return "the batch-invariant swap-AB placement serves at most 16 live query rows per unit"
     if knobs is not None and knobs.pack_gqa and not _packs(facts):
         return "PackGQA on the batch-invariant swap-AB placement needs a group the adapter packs at this head dim"
     if knobs is not None:
@@ -98,5 +99,7 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     knobs = knobs or knob_type()
     knobs = replace(knobs, sched_policy=0, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
     head_dim = 256 if facts.d_qk == 256 else 128
-    geometry = Geometry(SWAP_AB, QUERY_TILE, head_dim=head_dim, live_columns=LIVE_COLUMNS, early_q=True)
+    # Eight live columns whenever the rows fit them, so those plans keep the eight-column cubin.
+    live_columns = 8 if _live_rows(facts, knobs) <= 8 else LIVE_COLUMNS
+    geometry = Geometry(SWAP_AB, QUERY_TILE, head_dim=head_dim, live_columns=live_columns, early_q=True)
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)
