@@ -59,6 +59,23 @@ def _select_strategy(bounds, size):
     return "doc_boundary"
 
 
+def _padded_gather_exceeds_slab(rows, size, slab):
+    # One FP32 128 x 128 state row per head costs as much as 256 BF16 token rows.
+    return size * rows * 256 > slab
+
+
+def _prefer_rank_summary(bounds, size):
+    slab = bounds[-1] // size
+    # Real document fragments give a lower bound on padded piece rows before
+    # artificial cuts. Above this budget, pieces gather each crossing document
+    # separately; every rank participates even when it owns no fragment.
+    max_rows = max(1 + bisect_left(bounds, end) - bisect_right(bounds, end - slab) for end in range(slab, bounds[-1] + 1, slab))
+    if not _padded_gather_exceeds_slab(max_rows, size, slab):
+        return False
+    # Several boundaries inside one document still share one collective round.
+    return sum(start // slab != (stop - 1) // slab for start, stop in zip(bounds, bounds[1:])) > 1
+
+
 def _auto_boundary_split(bounds, size):
     """Choose a document grouping for adjacent-rank exchange from the packed offsets."""
     slab = bounds[-1] // size
@@ -222,7 +239,7 @@ def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
     automatic = strategy == "auto"
     if automatic:
         strategy = _select_strategy(bounds, size)
-        if strategy == "pieces" and pieces_per_rank == 1:
+        if strategy == "pieces" and (pieces_per_rank == 1 or (pieces_per_rank is None and _prefer_rank_summary(bounds, size))):
             strategy = "baseline"
     cu = torch.tensor(layout.offsets, device="cuda", dtype=torch.int32)
     ranks = tuple(dist.get_global_rank(cp_group, i) for i in range(size))

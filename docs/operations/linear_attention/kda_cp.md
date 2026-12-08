@@ -38,10 +38,11 @@ The plan owns the NCCL group reference, peer/stream information for neighbor exc
 
 ### Automatic scheduling
 
-Preparation chooses a default route on all ranks from the global document offsets. An isolated crossing document no longer than one rank's slab uses neighbor exchange. For other layouts, an end fragment longer than half a slab selects two-piece AllGather. The remaining layouts use neighbor exchange. The selector uses layout geometry without timing the training step. Inspect `plan.strategy_for_heads(Hout)` for the route used by a forward. `plan.strategy` reports the layout-only selection.
+Preparation chooses a default route on all ranks from the global document offsets. An isolated crossing document no longer than one rank's slab uses neighbor exchange. For other layouts, an end fragment longer than half a slab selects an AllGather route. If the real fragments alone exceed the padded state budget and multiple distinct documents cross rank boundaries, the planner uses rank summaries to avoid a separate collective round for each crossing document. Otherwise it uses two-piece AllGather. The remaining layouts use neighbor exchange. The selector uses layout geometry without timing the training step. Inspect `plan.strategy_for_heads(Hout)` for the route used by a forward. `plan.strategy` reports the layout-only selection.
 
 | Internal route | Work and communication |
 | --- | --- |
+| Rank-summary AllGather | Each rank summarizes its last fragment in forward and its first in backward. All ranks gather one update and one transition in each direction, independent of the number of crossing documents. |
 | Two-piece AllGather | Add chunk-aligned cuts within slabs, run parallel summaries, gather them and fold within each document. Save each local transition for backward. If rank padding would make a matrix gather larger per head than a local activation slab, process crossing documents separately and keep local documents off the wire. |
 | Neighbor exchange | Run wholly local documents together. A document's first rank sends its forward final state and its last rank sends its backward initial-state gradient. Only interior ranks compute independent summaries. |
 

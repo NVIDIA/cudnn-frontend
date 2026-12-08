@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
-from .kimi_cp import _accumulate_gate_grads, _local_batches
+from .kimi_cp import _accumulate_gate_grads, _local_batches, _padded_gather_exceeds_slab
 
 
 class PieceScan:
@@ -105,7 +105,7 @@ class PieceExchange(PieceScan):
         # A padded FP32 matrix collective would be larger than a local BF16 THD
         # slab per head. Isolate split documents before allocating any state rows.
         self.compact = None
-        if size * self.capacity * 2 * 128 > slab and len(bounds) > 2:
+        if len(bounds) > 2 and _padded_gather_exceeds_slab(self.capacity, size, slab):
             self.compact = CompactPieces(bounds, cuts, rank_bases, rank, device)
 
     def forward(self, inputs, plan, scale, cadence, gate):

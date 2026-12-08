@@ -83,6 +83,19 @@ def test_packed_boundary_runs():
 
 
 @pytest.mark.L0
+def test_rank_summary_accounts_for_distinct_crossing_documents_and_padded_rows():
+    from cudnn.linear_attention.kimi_cp import _prefer_rank_summary
+
+    # With four 4K slabs, four padded rows exactly fit the BF16 slab budget.
+    size, slab = 4, 4096
+    for cuts, expected in (([16, 32, 48], False), ([16, 32, 48, 64], True)):
+        bounds = [0, *cuts, slab + 32, 2 * slab + 64, 3 * slab, 4 * slab]
+        assert _prefer_rank_summary(bounds, size) == expected
+    # The same fragmented rank and three crossed edges, all in one document.
+    assert not _prefer_rank_summary([0, 16, 32, 48, 64, 4 * slab], size)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize(
     "bounds",
     [[0, 4, 8, 12, 16], [0, 2, 6, 8, 12, 16], [0, 1, 5, 8, 12, 16], [0, 3, 9, 16], [0, 16], [0, 3, 9, 12, 16]],
