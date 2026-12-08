@@ -1754,11 +1754,13 @@ def compile_qdq_specialization(
     dtype_tag = "bf16" if is_bfloat16 else "fp16"
     align = 32 if align32 else 16
     cvt_tag = "bf16cvt1" if _HAS_DIRECT_FP4_TO_BF16_CVT else "bf16cvt0"
-    cache_key = f"{_QDQ_CACHE_MODULE}_v1_{kind}_{dtype_tag}_{canonical.tag()}_a{align}_{cvt_tag}"
+    cache_key = f"{_QDQ_CACHE_MODULE}_v2_{kind}_{dtype_tag}_{canonical.tag()}_a{align}_{cvt_tag}"
     options = _compile_options(device_index, gpu_arch=gpu_arch)
 
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    output_fake = cute.runtime.make_fake_compact_tensor(element_type, (cute.sym_int(),), assumed_align=align)
+    # Use a 64-bit symbolic extent so grouped stacked outputs spanning >= 2^31 elements
+    # (e.g. 128 x 4096 x 4096) pass TVM-FFI shape validation cleanly.
+    output_fake = cute.runtime.make_fake_compact_tensor(element_type, (cute.sym_int64(),), assumed_align=align)
 
     if kind == "single":
         kernel_obj = _NVFP4QDQKernel(is_bfloat16, canonical, align32)

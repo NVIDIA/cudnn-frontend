@@ -112,6 +112,8 @@ def _validate_tensor(x: torch.Tensor, op_name: str) -> tuple[int, tuple[int, int
         raise ValueError(f"{op_name}: requires an input of rank >= 1; got shape {tuple(x.shape)}.")
     if not x.is_contiguous():
         raise ValueError(f"{op_name}: requires a contiguous tensor.")
+    if x.is_neg():
+        raise ValueError(f"{op_name}: negative tensor views are not supported; call .resolve_neg() first.")
     x_ptr = x.data_ptr()
     if x_ptr % 16 != 0:
         raise ValueError(f"{op_name}: requires a 16-byte-aligned input tensor; got address 0x{x_ptr:x}.")
@@ -133,6 +135,8 @@ def _validate_amax_tensor(amax: torch.Tensor, device: torch.device, op_name: str
         raise ValueError(f"{op_name}: FP32 per-tensor amax must reside on the input tensor's CUDA device ({device}); got {amax.device}.")
     if amax.dtype != torch.float32 or amax.numel() != 1:
         raise TypeError(f"{op_name}: per-tensor amax must be a 1-element FP32 tensor; got dtype={amax.dtype}, shape={tuple(amax.shape)}.")
+    if amax.is_neg():
+        raise ValueError(f"{op_name}: amax negative views are not supported; call .resolve_neg() first.")
     return amax.data_ptr()
 
 
@@ -166,6 +170,8 @@ def _validate_qdq_out(out: torch.Tensor, shape: tuple[int, ...], dtype: torch.dt
         raise ValueError(f"{op_name}: out shape must be {shape}; got {tuple(out.shape)}.")
     if not out.is_contiguous():
         raise ValueError(f"{op_name}: out must be contiguous.")
+    if out.is_neg():
+        raise ValueError(f"{op_name}: out negative views are not supported; pass a materialized buffer.")
     out_ptr = out.data_ptr()
     if out_ptr % 16 != 0:
         raise ValueError(f"{op_name}: out must be 16-byte aligned; got address 0x{out_ptr:x}.")
@@ -183,6 +189,8 @@ def _validate_ptr_table(ptr_table: torch.Tensor, num_weights: int, device: torch
         raise ValueError(f"{op_name}: ptr_table must be 1-D with {2 * num_weights} int64 entries; got shape {tuple(ptr_table.shape)}.")
     if not ptr_table.is_contiguous():
         raise ValueError(f"{op_name}: ptr_table must be contiguous.")
+    if ptr_table.is_neg():
+        raise ValueError(f"{op_name}: ptr_table negative views are not supported; call .resolve_neg() first.")
     ptr = ptr_table.data_ptr()
     if ptr % 8 != 0:
         raise ValueError(f"{op_name}: ptr_table must be 8-byte aligned; got address 0x{ptr:x}.")
@@ -427,8 +435,8 @@ def nvfp4_qdq_grouped_forward(
             raise ValueError(f"{op_name}: expected equal counts of inputs and amaxes, got 0 and {len(amaxes)}.")
         if ptr_table is not None:
             raise ValueError(f"{op_name}: ptr_table must be None when inputs is empty.")
-        if out is not None and (not isinstance(out, torch.Tensor) or not out.is_cuda or out.shape[:1] != (0,)):
-            raise ValueError(f"{op_name}: for empty inputs, out must have leading dimension 0 on CUDA.")
+        if out is not None and (not isinstance(out, torch.Tensor) or not out.is_cuda or out.shape[:1] != (0,) or out.is_neg()):
+            raise ValueError(f"{op_name}: for empty inputs, out must be a non-negative-view CUDA tensor with leading dimension 0.")
         return TupleDict(outputs=())
     if num_weights > _CUDA_GRID_Y_MAX:
         raise ValueError(f"{op_name}: supports at most {_CUDA_GRID_Y_MAX} tensors per call; got {num_weights}.")

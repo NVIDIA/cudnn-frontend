@@ -658,6 +658,77 @@ def test_nvfp4_qdq_validation_errors():
         other = torch.randn((8, 32), dtype=torch.bfloat16, device=device)
         cudnn.ops.nvfp4_qdq_grouped_forward([good, other], [amax, amax], ptr_table=torch.zeros(4, dtype=torch.int64, device=device))
 
+    # Lazy negative views (torch._neg_view) must be declined across all raw-pointer operands.
+    fp16_pos = torch.full((2, 16), 2.0, dtype=torch.float16, device=device)
+    neg_view = torch._neg_view(fp16_pos)
+    assert neg_view.is_contiguous() and neg_view.is_neg()
+    with pytest.raises(ValueError, match="negative.*view"):
+        cudnn.ops.nvfp4_qdq_forward(neg_view, amax)
+    with pytest.raises(ValueError, match="negative.*view"):
+        cudnn.ops.nvfp4_qdq_forward(fp16_pos, torch._neg_view(amax))
+    with pytest.raises(ValueError, match="negative.*view"):
+        cudnn.ops.nvfp4_qdq_forward(fp16_pos, amax, out=torch._neg_view(torch.empty_like(fp16_pos)))
+    with pytest.raises(ValueError, match="negative.*view"):
+        cudnn.ops.nvfp4_qdq_grouped_forward([fp16_pos, neg_view], [amax, amax])
+    neg_ptr_table = torch._neg_view(torch.tensor([fp16_pos.data_ptr()] * 2 + [amax.data_ptr()] * 2, dtype=torch.int64, device=device))
+    with pytest.raises(ValueError, match="negative.*view"):
+        cudnn.ops.nvfp4_qdq_grouped_forward([fp16_pos, fp16_pos], None, ptr_table=neg_ptr_table)
+    (resolved_out,) = cudnn.ops.nvfp4_qdq_forward(neg_view.resolve_neg())
+    assert_bit_exact_half(resolved_out, torch.full_like(fp16_pos, -2.0), "resolved negative view")
+
+
+@requires_sm10x
+@pytest.mark.L0
+@torch.inference_mode()
+def test_nvfp4_qdq_grouped_stacked_output_exceeds_int32_numel():
+    """Grouped stacked outputs with >= 2^31 total elements (e.g. 128 x 4096 x 4096) succeed across 64-bit offsets."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if free_bytes < 7 * 1024**3:
+        pytest.skip(f"requires >= 7 GiB free GPU memory for 2^31-element stacked output boundary check; found {free_bytes / 1024**3:.1f} GiB")
+
+    # Allocate one 4 GiB (2^31 BF16 elements) buffer reused across both ptr_table (E=128) and inline (E=8) paths.
+    flat_out = torch.empty(1 << 31, dtype=torch.bfloat16, device=device)
+    try:
+        # 1. Pointer-table single launch: E=128 experts of (4096, 4096) -> 2^31 total output elements.
+        x128_a = make_test_tensor((4096, 4096), torch.bfloat16, "boundary", device, seed=1701)
+        x128_b = make_test_tensor((4096, 4096), torch.bfloat16, "random", device, seed=1702)
+        amax128_a, amax128_b = _ref_amax(x128_a), _ref_amax(x128_b)
+        (expected128_a,) = cudnn.ops.nvfp4_qdq_forward(x128_a, amax128_a)
+        (expected128_b,) = cudnn.ops.nvfp4_qdq_forward(x128_b, amax128_b)
+        xs128 = [x128_a if i % 2 == 0 else x128_b for i in range(128)]
+        amaxes128 = [amax128_a if i % 2 == 0 else amax128_b for i in range(128)]
+        ptr_table128 = torch.tensor([t.data_ptr() for t in xs128] + [a.data_ptr() for a in amaxes128], dtype=torch.int64, device=device)
+        stacked128 = flat_out.view(128, 4096, 4096)
+        for idx in (0, 64, 127):
+            stacked128[idx].fill_(float("nan"))
+        (outs128,) = cudnn.ops.nvfp4_qdq_grouped_forward(xs128, amaxes128, ptr_table=ptr_table128, out=stacked128)
+        assert len(outs128) == 128
+        assert_bit_exact_half(outs128[0], expected128_a, "ptr_table 2^31 boundary expert[0]")
+        assert_bit_exact_half(outs128[64], expected128_a, "ptr_table 2^31 boundary expert[64]")
+        assert_bit_exact_half(outs128[127], expected128_b, "ptr_table 2^31 boundary expert[127]")
+        del x128_a, x128_b, expected128_a, expected128_b, xs128, amaxes128, ptr_table128, stacked128, outs128
+
+        # 2. Inline-8 single launch: E=8 experts of (16384, 16384) -> 2^31 total output elements.
+        x8_a = make_test_tensor((16384, 16384), torch.bfloat16, "random", device, seed=1703)
+        x8_b = make_test_tensor((16384, 16384), torch.bfloat16, "boundary", device, seed=1704)
+        amax8_a, amax8_b = _ref_amax(x8_a), _ref_amax(x8_b)
+        (expected8_a,) = cudnn.ops.nvfp4_qdq_forward(x8_a, amax8_a)
+        (expected8_b,) = cudnn.ops.nvfp4_qdq_forward(x8_b, amax8_b)
+        xs8 = [x8_a if i % 2 == 0 else x8_b for i in range(8)]
+        amaxes8 = [amax8_a if i % 2 == 0 else amax8_b for i in range(8)]
+        stacked8 = flat_out.view(8, 16384, 16384)
+        for idx in (0, 4, 7):
+            stacked8[idx].fill_(float("nan"))
+        (outs8,) = cudnn.ops.nvfp4_qdq_grouped_forward(xs8, amaxes8, out=stacked8)
+        assert len(outs8) == 8
+        assert_bit_exact_half(outs8[0], expected8_a, "inline-8 2^31 boundary expert[0]")
+        assert_bit_exact_half(outs8[4], expected8_a, "inline-8 2^31 boundary expert[4]")
+        assert_bit_exact_half(outs8[7], expected8_b, "inline-8 2^31 boundary expert[7]")
+    finally:
+        del flat_out
+        torch.cuda.empty_cache()
+
 
 @requires_sm10x
 @pytest.mark.L0

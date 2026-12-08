@@ -63,10 +63,13 @@ elementwise `|dq_j - x_j|` (`MAE`) or `(dq_j - x_j)^2` (`MSE`), either in exact 
 
 ## Tensor contract
 
-- `input`: contiguous CUDA tensor of dtype `torch.bfloat16` or `torch.float16`, `rank >= 1`,
-  shape `(..., K)` with `K` a positive multiple of 16, `0 < numel <= 2^31 - 1`, and
-  16-byte aligned base pointer (32-byte alignment selects the 256-bit vectorized `v8.u32`
-  load/store specialization; 16-byte alignment falls back to 128-bit `v4.u32`).
+- `input`: contiguous, non-negative-view (`not input.is_neg()`) CUDA tensor of dtype
+  `torch.bfloat16` or `torch.float16`, `rank >= 1`, shape `(..., K)` with `K` a positive
+  multiple of 16, `0 < numel <= 2^31 - 1` per tensor, and 16-byte aligned base pointer
+  (32-byte alignment selects the 256-bit vectorized `v8.u32` load/store specialization;
+  16-byte alignment falls back to 128-bit `v4.u32`). Lazy negative views (`is_neg()`) are
+  rejected across `input`, `amax`/`amaxes`, `out`, and `ptr_table` because kernels read and
+  write raw storage pointers.
 - `amax` / `amaxes`: optional 1-element FP32 CUDA tensor(s) on `input.device`. When
   omitted (and `ptr_table` is not provided), per-tensor FP32 amax is computed internally
   via a fast NaN-propagating, bitwise-deterministic CuTe DSL reduction kernel (zero H2D
