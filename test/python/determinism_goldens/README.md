@@ -4927,6 +4927,19 @@ reported 147 passed / 71 skipped / 0 failed CSA cases on SM90, 218 passed / 0 sk
 0 failed on SM100, and 218 passed / 0 skipped / 0 failed on SM107. The separate SM100
 ratio-128 contract gate passed all 21 cases and every shipped forward/backward schedule.
 
+The segment lookup and the zero-block sweep do not depend on the `cu_seqlens` slot count.
+`test_numerics_vs_references` covers trailing zero-length slots at ratios 4 and 128.
+- **Runtime:** SM100 (GB200, 152 SMs; driver 620.78 with CUDA 13.5, cuDNN 9.24.0, PyTorch
+  2.14.1+cu130, CUTLASS DSL 4.8.1).
+- **Full file:** `pytest compressed_sparse_attention/cutedsl/test_CSA_compressor.py -m L0` reported
+  245 passed, 1 skipped, 1 xfailed and 6 failed, against 243 passed on the parent revision.
+- **Determinism subset:** reported 23 passed, 1 xfailed and 6 failed on both revisions.
+- **Failures:** all six are `test_determinism_golden` cases with no committed GB200 baseline.
+- **Golden cross-check:** goldens recorded on the parent revision matched byte for byte with both
+  the CUDA 12.9 and CUDA 13.4 DSL compiler flavors.
+- **dAPE with `deterministic=True`:** byte-identical with and without trailing empty slots.
+- **SM103:** unverified for this change.
+
 Replay checks use fresh inputs and side-stream contention. Batch
 checks reuse exact sequence data and upstream gradients while removing,
 reordering, and inserting neighbors. They include nonaligned lengths, partial
@@ -6597,7 +6610,7 @@ at K=512 passed for all three dtypes and both tie directions. Memcheck reported
 driver API errors during compilation, so the SM100 sanitizer result is inconclusive.
 SM107 and SM12x interval coverage remains unverified.
 
-### DSA BF16 indexer: 46 cases
+### DSA BF16 indexer: 48 cases
 
 The suite lives in `deepseek_sparse_attention/cutedsl/test_DSA_indexer_determinism.py`.
 Q/K are BF16. Forward weights use BF16 or FP32; scores are FP32. Backward
@@ -6609,7 +6622,7 @@ normalizers and the loss gradient are FP32. This BF16-input suite is separate fr
 | `test_replay` | Forward | H32/H64 × BF16/FP32 weights × ratio 1/4; eight executions and FP64 reference | 8 |
 | `test_batch_invariance` | Forward | Same eight combinations; standalone, packed, reversed, duplicate | 8 |
 | `test_boundary` | Forward | Q/K lengths 127/128/129; all-masked rows; four executions, reference, batch checks | 4 |
-| `test_ragged_batch` | Forward | BF16/FP32 weights; packed query/key lengths (3,7)/(17,129), reorder/duplicate, mask padding | 2 |
+| `test_ragged_batch` | Forward | BF16/FP32 weights × no or 40 trailing zero-length slots; packed query/key lengths (3,7)/(17,129), reorder/duplicate, mask padding | 4 |
 | `test_neighbor_isolation` | Forward | Fixed target with changed neighboring Q/K/weights | 1 |
 | `test_golden` | Forward | BF16 weights, three queries; reference, three executions, saved hash | 1 |
 | `test_replay` | Backward | Sparse H32/H64 and dense H64 × BF16/FP32 dK; reference then eight executions | 6 |
@@ -6620,7 +6633,7 @@ normalizers and the loss gradient are FP32. This BF16-input suite is separate fr
 | `test_neighbor_isolation` | Both backward APIs | Fixed target and loss scale with changed neighbors | 2 |
 | `test_golden` | Both backward APIs | One query, FP32 dK; reference, three executions, saved hashes | 2 |
 
-All 46 cases are L0. Sparse backward sets `deterministic=True`; dense backward
+All 48 cases are L0. Sparse backward sets `deterministic=True`; dense backward
 has no determinism switch. Each call restores mutable score inputs and checks
 immutable inputs. Gradient buffers start at NaN; sparse deterministic workspace
 starts at `0xA5`. Results include all three gradients and each mutated score
@@ -6633,6 +6646,19 @@ removing a batch member does not change its gradient scale. Local Top-K IDs
 stay local. Global IDs are rebuilt for each batch order; negative padding stays
 invalid. The 193-row cases force a persistent producer to process a third row. Golden backward cases have one query; their passes do not
 establish determinism for multi-query reductions.
+
+`test_ragged_batch[trailing-empty-slots-*]` packs the sequences ahead of 40 zero-length
+slots, as callers with a static sequence capacity pass them, so the varlen score kernels
+take their token-ordered tile grid. On SM100 (GB200, 152 SMs; driver 620.78 with CUDA 13.5,
+cuDNN 9.24.0, PyTorch 2.14.1+cu130, CUTLASS DSL 4.8.1), with
+`pytest deepseek_sparse_attention/cutedsl/test_DSA_indexer_determinism.py
+deepseek_sparse_attention/cutedsl/test_DSA_indexer_fp8_determinism.py
+deepseek_sparse_attention/cutedsl/test_DSA_determinism.py -m L0`, one file per process,
+the BF16 indexer suite reported 38 passed, 7 skipped and 3 failed. The FP8 suite reported
+32 passed, 17 skipped and 2 failed, and the DSA suite 94 passed, 5 skipped and 2 failed.
+Every failure was a `test_golden` case with no committed GB200 baseline, the same as on the
+parent revision. Goldens recorded on the parent revision matched byte for byte (7 cases)
+with both the CUDA 12.9 and CUDA 13.4 DSL compiler flavors. SM103 is unverified for this change.
 
 See the [API-by-dtype results](#api-and-datatype-results) and
 [SM100 indexer failures](#indexer-failures-sm100) below.
