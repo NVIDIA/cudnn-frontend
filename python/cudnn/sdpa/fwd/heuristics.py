@@ -1402,7 +1402,9 @@ def _sm120_tiles(caps: Capabilities, facts) -> Tuple[int, int]:
         grid //= 2
     kv_tiles = -(-facts.s_kv // 128)
     fine = sm_count > 0 and (grid * 2 <= sm_count or (grid * 2 <= 3 * sm_count and kv_tiles >= 12))
-    preferred_tile_m = 64 if fine else 128
+    # THD over paged KV runs a persistent machine-sized grid that claims units, so a
+    # smaller Q tile adds no occupancy and only doubles the K/V page gathers.
+    preferred_tile_m = 64 if fine and not (facts.thd and facts.has_paged_kv) else 128
     kv_order = kv_tile_preference(facts.d_qk, mxfp8=facts.is_mxfp8)
     # Prefer the selected query tile, then larger query tiles and faster KV tiles.
     candidate_tiles = sorted(
@@ -3383,8 +3385,8 @@ def _split_points(
     if (
         _sm100_f16(caps, facts)
         and _selected_d_shape(caps, facts) == (128, 128)
-        and sm100_d128_paged_swap_ab(facts, facts.s_q * swap_pack_g, cga)
-        # the measured domain: single-token D128 / D128 decode over the whole cache (no top-left causal diagonal, which
+        and sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8
+        # the measured domain: eight live columns, single-token D128 / D128 decode over the whole cache (no top-left causal diagonal, which
         # leaves only the first key visible), no window or sink, every unit owning its KV head's stream (packed, or MHA);
         # an unpacked GQA unit shares the stream with its group's other heads, and that sharing is not modeled
         and facts.s_q == 1
@@ -3975,10 +3977,11 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     graphs on H100 SXM, so the remaining slots go to the D512 body's sets, split and packed runners among them. Empty on
     every other row and graph, and below config_sm90.D128_LEAD_MIN_SQ query rows, where the D512 body's 64-row and
     packed decode tiles keep the row's order (the template stays reachable by pinning its tile)."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ
+    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, D192_128_FLAVOR, FLAVOR_TILES
 
     caps = spec.capabilities
-    lead = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1)
+    tile_m, tile_n = FLAVOR_TILES[D192_128_FLAVOR if (facts.d_qk, facts.d_v) == D192_128_FLAVOR else (128, 128)]
+    lead = SdpaFwdKnobs(tile_m=tile_m, tile_n=tile_n, cga=1, pack_gqa=False, split_kv=1)
     if caps.sm_lo != 90 or 128 not in effective_tile_ms(caps, facts, lead) or mismatch(caps, facts, lead) is not None:
         return []
     if facts.s_q < D128_LEAD_MIN_SQ:
@@ -4414,19 +4417,21 @@ def resolve_sm100_half_multi_q_geometry(facts, knobs, *, d_flavor):
     return Geometry(d_flavor=d_flavor, cga=cga, tile_n=tile_n)
 
 
-def sm100_d128_paged_swap_ab(facts, rows: int, cga: Optional[int]) -> bool:
-    """Whether a D128 half set of ``rows`` packed Q rows (S_q x the packed group) at ``cga`` runs on the swap-AB decode
-    tile (sm100/d256_f16_swap_ab at head_dim 128): the body :func:`select_sm100_small_half_geometry` picks and the split
-    model prices (:func:`_split_points`)."""
-    return (
+def sm100_d128_paged_swap_ab(facts, s_q: int, group: int, cga: Optional[int]) -> int:
+    """The live Q columns of the swap-AB decode tile (sm100/d256_f16_swap_ab at head_dim 128) a D128 half set of ``s_q``
+    rows x the packed ``group`` at ``cga`` runs on, 0 when it does not: the body :func:`select_sm100_small_half_geometry`
+    picks and the split model prices (:func:`_split_points`)."""
+    from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
+
+    eligible = (
         cga == 1
         and facts.has_paged_kv
         and not facts.thd
         and facts.uniform_dtype
         and facts.dtype_o in (None, facts.dtype)
-        and 0 < rows <= 8
         and not (facts.has_epilogue_gate or facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp or facts.attn_scale_prefolded)
     )
+    return d128_live_columns(s_q, group, facts.device_cc) if eligible else 0
 
 
 def select_sm100_small_half_geometry(facts, knobs):
@@ -4468,8 +4473,9 @@ def select_sm100_small_half_geometry(facts, knobs):
                 decode_tile = facts.has_paged_kv and split == 1 and not knobs.pack_gqa and facts.s_q <= 128
             else:
                 decode_tile = rows <= 128
-    if flavor == (128, 128) and sm100_d128_paged_swap_ab(facts, rows, cga):
-        return D256Geometry(SWAP_AB, 16, head_dim=128, live_columns=8, early_q=True)
+    live = sm100_d128_paged_swap_ab(facts, facts.s_q, group, cga) if flavor == (128, 128) else 0
+    if live:
+        return D256Geometry(SWAP_AB, 16, head_dim=128, live_columns=live, early_q=True)
     if decode_tile and not facts.thd and rows <= 32:
         return Quadrant()
     if decode_tile or (flavor == (128, 128) and cga == 1 and (not facts.thd or split > 1)):
@@ -4482,9 +4488,12 @@ def select_sm90_geometry(facts, knobs):
     from .kernels.sm90.d64_f16_one_wg import contract as native
     from .kernels.sm90.f16_three_wg import contract as three_wg
     from .kernels.sm90.d128_f16_multi_q import contract as d128
+    from .kernels.sm90.d192x128_f16_multi_q import contract as d192_128
 
     if native.in_domain(facts) and not (knobs.pack_gqa or (knobs.split_kv or 1) > 1) and native.declaration_mismatch(facts) is None:
         return native.Geometry()
+    if d192_128.in_domain(facts) and knobs.tile_m == d192_128.QUERY_TILE:
+        return d192_128.Geometry()
     return d128.Geometry() if 128 in (knobs.tile_m, knobs.tile_n) else three_wg.Geometry()
 
 
@@ -4707,12 +4716,18 @@ def _recommend_batch_invariant(kind, facts, offered):
     # placement, which exponentiates and merges only the live rows, leads when a KV head's packed rows fit one unit and
     # either the grid is small (its split leads), or the head dim is 128 or 256 (the single-Q body and the lookahead pair
     # leave most of their 128-row tiles empty on a decode step). An unsplit D128 grid of fewer units than SMs over a long
-    # cache is the exception: each unit streams its whole cache alone, and the single-Q body streams it faster.
+    # cache is the exception: each unit streams its whole cache alone, and the single-Q body streams it faster -- by TMA;
+    # over pages its warps gather one at a time it streams slower than the swap-AB placement, which keeps the lead.
     swap_id = offered.get(_sm100_bi_swap.NAME)
     quad_id = offered.get(_sm100_bi_quad.NAME)
     lead = next((plan for plan in out if plan.engine_id == swap_id), None)
     swap_units = facts.b * (facts.h_kv if lead is not None and lead.knobs.pack_gqa else facts.h_q)
-    d128_long_partial_wave = facts.d_qk == 128 and swap_units < (facts.device_sm_count or 132) and facts.s_kv > BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
+    d128_long_partial_wave = (
+        facts.d_qk == 128
+        and swap_units < (facts.device_sm_count or 132)
+        and facts.s_kv > BI_SWAP_D128_PARTIAL_WAVE_MAX_KV
+        and not _sm100_bi.warp_gathered(facts)
+    )
 
     # Only a quadrant plan that keeps the GQA group leads: unpacked, it streams each KV head once per query head, which
     # loses to the packed single-Q plan once the group's rows pass the quadrant's 32.
@@ -4723,7 +4738,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     swap_leads = (
         not quad_leads
         and lead is not None
-        and facts.s_q * (facts.h_q // facts.h_kv) <= _sm100_bi_swap.LIVE_COLUMNS
+        and facts.s_q * (facts.h_q // facts.h_kv) <= 8
         and (bool(lead.knobs.kv_chunk_split) or (facts.d_qk == 128 and not d128_long_partial_wave) or facts.d_qk == 256)
     )
 
