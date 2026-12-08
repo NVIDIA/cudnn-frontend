@@ -49,7 +49,9 @@ region as two 64-row halves of two slabs, one per compute warpgroup, so each sto
 alone. 196,704 B in all, and 64 B more for a claim-counter record's two id slots and their
 four mbarriers. A bias record adds one 64 x 128 tile per compute warpgroup (two SW128 slabs
 each, 32,768 B) and its four mbarriers; an FP32 tile would not fit, so the bias is in the
-Q/K/V dtype.
+Q/K/V dtype. Where a separate O region would overflow shared memory (D256 with two stages),
+each compute warpgroup stages its O half in its own 64 rows of the Q slabs (``o_in_q``), and
+a persistent record releases Q after the O store has read it instead of in the walk.
 
 Constraints:
 - FP16/BF16 in, O in the input dtype, FP32 accumulation.
