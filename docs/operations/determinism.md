@@ -1060,8 +1060,9 @@ prefill, decode and multi-token decode of the same token, permuted, isolated and
 offers (PackGQA, scheduler order, the fused fold, the `KV_CHUNK_SPLIT` split placement with its ordered fixup, or the
 dedicated D128 body's 128 x 128 placement for dense, uniform-length D128 prefill), repeated
 launches and CUDA Graph replay, on H100 SXM and H200 (cc 9.0), for FP16 and BF16 at
-D64, D128, (192, 128), D256 and D512, with request lengths that cross the class's 512-key chunks, sinks and a left window. Unused
-paged-pool rows hold NaN in these checks. Outputs stay within the usual tolerance of an FP64 reference.
+D64, D128, (192, 128), D256 and D512, with request lengths that cross the class's 512-key chunks, sinks and a left window. Paged decode and multi-token decode
+over pages of 1, 2 and 4 keys store the bytes page 16 stores, at D64, D128 and D256, under every plan and CUDA Graph
+replay. Unused paged-pool rows hold NaN in these checks. Outputs stay within the usual tolerance of an FP64 reference.
 
 The class is defined per GPU architecture and software stack: bytes are not promised across other architectures or
 across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the class. Additive bias is
@@ -1078,7 +1079,7 @@ prefill, chunked prefill, decode and multi-token decode of the same token, permu
 every plan the note offers (PackGQA, scheduler order, the fused fold or the `KV_CHUNK_SPLIT` split placement with its
 ordered fixup), any SM count the planner reads, repeated launches and CUDA Graph replay, for FP16 and BF16 at D64 and
 D128 and D256 (512-key chunks), with request lengths that cross the chunks, sinks and a left window;
-D64 and D256 paged decode rows also keep their bytes across every plan, batch order, sub-batches and duplicates. Paged decode and multi-token decode over pages of 1, 2 and 4 keys, on SM100 / SM103, store the bytes page 16 stores, at D64, D128 and D256, under every plan and CUDA Graph replay. Units of 9 to 16 live rows (multi-token decode unpacked, or packed GQA groups) run the swap-AB placement's 16-column tile and store the bytes every other plan stores, at pages 16 and 1. Unused paged-pool rows hold
+D64 and D256 paged decode rows also keep their bytes across every plan, batch order, sub-batches and duplicates. Paged decode and multi-token decode over pages of 1, 2 and 4 keys, on SM100 / SM103, store the bytes page 16 stores, at D64, D128 and D256, under every plan and CUDA Graph replay; so do D128 verify-width steps (up to 64 tokens) and chunked prefill. Units of 9 to 16 live rows (multi-token decode unpacked, or packed GQA groups) run the swap-AB placement's 16-column tile and store the bytes every other plan stores, at pages 16 and 1. Unused paged-pool rows hold
 NaN in these checks. A B200 (cc 10.0), a B300 (cc 10.3) and, at D64 and D128, a Rubin part (cc 10.7) store the same bytes. Outputs stay within the usual
 tolerance of an FP64 reference.
 
@@ -1193,6 +1194,13 @@ fixed-plan O/Stats bytes for half and FP8 K/V on RTX PRO 6000. The producer
 warps retain their copy completion waits, and publication/reuse barriers
 count every participating thread. The coverage report records refill stress
 and sanitizer results; backward and SM121 remain unverified by these checks.
+
+THD (ragged) queries over paged K/V on the FP16/BF16 general tile (engine
+20544, D64/D128, unsplit and unpacked) preserve O and Stats bytes across replay,
+reordered/duplicated batches, a sequence alone and changed neighbors on
+RTX PRO 6000, with M64 and M128 query tiles held fixed. A float64 reference
+checks the values independently. SM121, split THD-paged plans and
+cross-runtime identity remain unverified.
 
 The SM120 paged16/32-row decode tiles additionally have eight fixed-runtime
 replay/batch goldens for FP16/BF16 D64/V64 and D120/V88 with split1/3.

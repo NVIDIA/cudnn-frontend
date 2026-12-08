@@ -1213,9 +1213,10 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
     ):
         return "prepared FP8 serves SM100, SM107 or SM120 scalar-scaled outputs"
     if capabilities.sm_lo == 120 and facts.has_paged_kv:
+        if facts.thd and (facts.is_fp8 or facts.is_mxfp8 or capabilities.is_fp8 or not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v)):
+            return "SM120 THD queries over paged KV are served by the FP16/BF16 general tile with head dims through 128, divisible by 8"
         if (
-            facts.thd
-            or facts.is_mxfp8
+            facts.is_mxfp8
             or (facts.is_fp8 and not (capabilities.is_fp8 and capabilities.paged_kv))
             or not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, decode=True, d512=True, d576=True)
         ):
@@ -3689,6 +3690,8 @@ def _sm100_d192_half_specs():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         key_mask=True,  # dense or padded queries; _sm100_bi_owner.mismatch declines THD
+        # D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
+        small_pages=frozenset({1, 2, 4}),
     )
     bi_spec = EngineSpec(
         _sm100_bi_owner.NAME,
@@ -6681,6 +6684,8 @@ def _sm90_specs():
         score_max=False,
         score_sum_exp=False,
         score_stats_thd=False,
+        # One TMA box per page: pages below the 8-row swizzle atom load correctly, at a per-key cost that grows as pages shrink.
+        small_pages=frozenset({1, 2, 4}),
     )
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))
