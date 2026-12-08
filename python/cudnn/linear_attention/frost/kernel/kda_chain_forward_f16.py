@@ -45,6 +45,7 @@ from ..common.host import get_dtype
 from ..common.head_wave import state_wave_items
 from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain
 from . import kda_chain_prologue_f16, kda_prefill_f16, kda_summary_f16
+from cudnn.frost.pdl import graph_pdl_default
 
 CHAIN_FORWARD_BUFFERS = (
     "q",
@@ -258,7 +259,7 @@ def chain_forward_host(
                 active_main_count,
                 active_summary_count,
                 scheduler_all,
-            ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=True)
+            ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=graph_pdl_default())
         kda_summary_f16.host(
             summary_cfg,
             k,

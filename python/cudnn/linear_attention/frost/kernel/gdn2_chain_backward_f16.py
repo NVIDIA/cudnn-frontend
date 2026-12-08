@@ -41,6 +41,7 @@ from ..common.host import get_dtype
 from ..common.head_wave import head_wave_items, state_wave_items
 from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain
 from . import gdn2_bprop_f16, gdn2_bprop_summary_f16, gdn2_chain_prologue_f16, gdn2_recompute_f16, gdn2_summary_f16
+from cudnn.frost.pdl import graph_pdl_default
 
 chain_backward_cache = {}
 
@@ -285,7 +286,7 @@ def chain_backward_host(
                 active_main_count,
                 active_summary_count,
                 scheduler_all,
-            ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=True)
+            ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=graph_pdl_default())
         if cutlass.const_expr(fused_h_m):
             gdn2_summary_f16.host(
                 summary_cfg,
@@ -422,7 +423,7 @@ def chain_backward_host(
                     summary_count,
                     scheduler_series,
                     scheduler_bwd,
-                ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=True)
+                ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=graph_pdl_default())
                 wave_items = work_items_summary
                 wave_count = summary_count
             if cutlass.const_expr(series):
