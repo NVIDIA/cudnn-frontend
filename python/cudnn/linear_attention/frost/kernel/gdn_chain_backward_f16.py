@@ -928,7 +928,7 @@ def build_chain_backward(
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_update is not None else 0
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
-    key = (
+    disk_key = (
         str(q.dtype),
         str(seed_checkpoints.dtype) if coarse else "none",
         str(cu_seqlens.dtype),
@@ -942,7 +942,6 @@ def build_chain_backward(
         dseed_name,
         composed is not None,
         dcomposed is not None,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -985,6 +984,7 @@ def build_chain_backward(
         l2norm_k_expand_num,
         m_count is not None,
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_backward_cache:
         tinv_cfg, summary_cfg, transition_cfg, series_cfg, bwd_summary_cfg, bprop_cfg = build_configs(
             bprop_module,
@@ -1170,7 +1170,7 @@ def build_chain_backward(
             cutlass.Int32(int(gate_blocks)),
             *post_placeholders,
             from_dlpack(m_count, assumed_align=4).mark_layout_dynamic() if m_count is not None else None,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn_chain_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -1689,7 +1689,7 @@ def build_chain_summary_backward(
     l2norm_k = l2norm_buffers[1]
     l2norm_k_slots = family_slots(l2norm_k, expand_num, 3) if l2norm_k is not None else 1
     l2norm_k_expand_num = int(l2norm_k.shape[1]) if l2norm_k is not None and len(l2norm_k.shape) == 4 else 1
-    key = (
+    disk_key = (
         str(q.dtype),
         str(cu_seqlens.dtype),
         str(gate.dtype),
@@ -1699,7 +1699,6 @@ def build_chain_summary_backward(
         seed_name,
         tail_name,
         summary_name,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1725,6 +1724,7 @@ def build_chain_summary_backward(
         l2norm_k_slots,
         l2norm_k_expand_num,
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_summary_backward_cache:
         tinv_cfg = gdn_tinv_f16.build_cfg(
             io_dtype,
@@ -1837,7 +1837,7 @@ def build_chain_summary_backward(
                 for buffer in l2norm_buffers
             ),
             float(l2norm_eps),
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn_chain_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
