@@ -169,6 +169,7 @@ class TestNativeFp8PagedSwapAB:
     test_replay_batch = staticmethod(_determinism.test_replay_batch)
     test_golden = staticmethod(_determinism.test_golden)
     test_warm_refill = staticmethod(_determinism.test_warm_refill)
+    test_whole_group_swap_ab_replay_batch = staticmethod(_determinism.test_whole_group_swap_ab_replay_batch)
 
 
 @requires_rubin

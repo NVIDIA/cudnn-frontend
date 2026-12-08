@@ -257,6 +257,17 @@ def test_whole_group_replay_batch(body, dtype, out_dtype, sq, h, d, split, cga):
     run([0, 1, 2, 3, 4], capture=True)
 
 
+@pytest.mark.parametrize("h", [5, 6, 7], ids=["g5", "g6", "g7"])
+def test_whole_group_swap_ab_replay_batch(h):
+    """A group that does not divide the eight-column unit packs whole on the swap-AB body through an explicit request."""
+    run, _, _, _, _ = _runner(torch.float8_e4m3fn, torch.bfloat16, 1, h, 128, 128, 4, True, True, False)
+    target = assert_replays(lambda: run([0]), repeats=2)
+    names = [name for name in target if name != "amax"]
+    actual = snapshot(run([1, 0, 2, 0]))
+    for row in (1, 3):
+        assert_bitwise({name: actual[name][row : row + 1] for name in names}, {name: target[name] for name in names}, f"batch row {row}")
+
+
 @pytest.mark.parametrize("dtype,out_dtype,sq,h,d,dv,split,amax,stats,log2", CASES, ids=IDS)
 def test_golden(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2):
     run, inputs, _, _, _ = _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2)
