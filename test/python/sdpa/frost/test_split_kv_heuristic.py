@@ -1782,3 +1782,28 @@ def test_sm103_fp8_decode_first_plan_is_near_best(cell):
     plan = (int(bool(first.pack_gqa)), first.split_kv or 1, first.cga or 1)
     assert plan in times, f"first plan {plan} was not timed"
     assert times[plan] <= 1.10 * min(times.values()), (plan, times[plan], min(times.values()))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
+def test_d128_swap_ab_decode_splits_at_least_as_deep_as_its_d256_twin(device_cc):
+    """A packed D128 paged decode runs on the swap-AB decode tile, the D256 tile's machine at half the bytes per KV tile:
+    twice as many of its streams fit under HBM saturation, so on the same grid it never splits less than the D256 graph,
+    and a longer cache never splits it less."""
+    from dataclasses import replace
+
+    from cudnn.engines.manifest import MANIFEST
+
+    names = {i: n for n, i in next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids().items()}
+    for b, hq, hkv in ((1, 8, 1), (1, 16, 2), (2, 32, 4), (4, 64, 8)):
+        prev = 1
+        for s_kv in (16384, 32768, 65536):
+            d128, d256 = (_first_plan(_bf16_facts(device_cc, B200_SMS, b, hq, hkv, 1, s_kv, d, d, paged=True)) for d in (128, 256))
+            assert "swap_ab" in names[d128[1]] and d128[2].pack_gqa, (b, hq, hkv, s_kv, d128[2])
+            cell = f"b{b} {hq}/{hkv} {s_kv} keys"
+            assert d128[2].split_kv >= d256[2].split_kv, f"{cell}: D128 split {d128[2].split_kv} < D256 split {d256[2].split_kv}"
+            assert d128[2].split_kv >= prev, f"{cell}: split {d128[2].split_kv} below the shorter cache's {prev}"
+            prev = d128[2].split_kv
+            # a top-left causal single query sees only the first key: it never splits deeper than the full cache
+            top_left = _first_plan(replace(d128[0], causal=True, bottom_right=False))
+            assert top_left[2].split_kv <= d128[2].split_kv, f"{cell}: top-left causal split {top_left[2].split_kv} past the full cache's"
