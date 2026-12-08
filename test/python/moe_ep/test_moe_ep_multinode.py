@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import socket
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -238,36 +239,42 @@ def test_mxfp8_forward_multinode_matches_reference(
 
 
 @pytest.mark.parametrize(
-    ("ep_size", "required_world_size", "combine_format"),
+    ("ep_size", "required_world_size", "combine_format", "dedup_transport"),
     [
         pytest.param(
             8,
             8,
             "bf16",
+            False,
             id="backward-ep8-world8-bf16",
         ),
         pytest.param(
             8,
             8,
             "mxfp8",
+            False,
             id="backward-ep8-world8-mxfp8",
         ),
+        pytest.param(8, 8, "mxfp8", True, id="backward-ep8-world8-rolling-standalone-rank-dedup"),
         pytest.param(
             16,
             16,
             "bf16",
+            False,
             id="backward-ep16-world16-bf16",
         ),
         pytest.param(
             32,
             32,
             "bf16",
+            False,
             id="backward-ep32-world32-bf16-minimal",
         ),
         pytest.param(
             32,
             32,
             "mxfp8",
+            False,
             id="backward-ep32-world32-mxfp8",
         ),
     ],
@@ -277,10 +284,21 @@ def test_stateless_training_multinode_matches_independent_reference(
     ep_size,
     required_world_size,
     combine_format,
+    dedup_transport,
 ):
     world = torchrun_world
     if world.world_size != required_world_size:
         pytest.skip(f"EP{ep_size} requires torchrun WORLD_SIZE={required_world_size}; " f"got WORLD_SIZE={world.world_size}")
+    if dedup_transport:
+        rank_layout = [None] * world.world_size
+        local_layout = (socket.gethostname(), world.local_world_size, torch.cuda.get_device_capability(world.device))
+        dist.all_gather_object(rank_layout, local_layout)
+        if any(local_size != 4 for _, local_size, _ in rank_layout):
+            pytest.skip("EP8 rank deduplication requires two nodes with four ranks each")
+        if any(capability != (10, 7) for _, _, capability in rank_layout):
+            pytest.skip("EP8 rank deduplication requires Rubin SM107")
+        hosts = [hostname for hostname, _, _ in rank_layout]
+        assert all(hosts[index] != hosts[index + 4] for index in range(4)), f"EP8 routes must cross nodes: {hosts}"
 
     _run_backward_reference_case(
         device=world.device,
@@ -288,6 +306,9 @@ def test_stateless_training_multinode_matches_independent_reference(
         ep_rank=world.rank,
         ep_size=ep_size,
         combine_format=combine_format,
+        backward_tuning_kwargs=dict(dgrad_optimization="rolling", token_back_mode="standalone_warps", input_dedup_mode="rank") if dedup_transport else None,
+        dedup_peer_stride=world.local_world_size if dedup_transport else None,
+        graph_replay=dedup_transport,
     )
 
 

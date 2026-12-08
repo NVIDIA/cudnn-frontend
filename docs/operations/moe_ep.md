@@ -146,12 +146,11 @@ The old constructor accepted negative `gate_up_clamp` values and used their
 absolute magnitude. The config-only API rejects negatives; callers must pass
 the intended non-negative magnitude explicitly.
 
-The three phase tuning fields are independent. Training backward accepts only
-`token_back_mode="epi_warps"`. `dgrad_optimization` is a backward-only tuning
-choice; inference and training forward require its default value,
-`"baseline"`. Conversely, `scheduling`, `fc2_bulk_store`, and `mixed_cga`
-select forward-kernel implementations: inference and training forward accept
-them, and training backward requires their defaults.
+The three phase tuning fields are independent. `dgrad_optimization` and rank
+input deduplication apply to training backward. Inference and training forward
+require `dgrad_optimization="baseline"` and deduplication disabled.
+`scheduling`, `fc2_bulk_store`, and `mixed_cga` select implementations for
+inference and training forward. Training backward requires their defaults.
 
 ### Dgrad optimization profiles
 
@@ -205,11 +204,41 @@ depends only on the configuration that all ranks share. Use `"baseline"` for
 such models.
 
 DS3 owns its scheduling and transport preset fields. It requires
-`token_back_mode="epi_warps"`, `token_in_flag_batch=1`, and `group_hint=None`.
+`token_back_mode="epi_warps"`, rank input deduplication,
+`token_in_flag_batch=1`, and `group_hint=None`.
 The default `epi_flag_batch=(1, 1)` is treated
 as handing that field to the preset and is canonicalized to `(4, 2)`;
 explicit `(4, 2)` is equivalent. Other values are rejected instead of
 creating a custom DS3 variant.
+
+### Backward combine and dispatch
+
+Training backward defaults to `token_back_mode="epi_warps"`. On Rubin SM107,
+`"standalone_warps"` uses dedicated warps to return the per-route input
+gradients for combine. Both combine modes support the `"baseline"` and
+`"rolling"` profiles.
+
+`input_dedup_mode="rank"` allows backward dispatch to fetch one input per
+source token and destination rank when several experts on that rank use it.
+Use `"off"` to disable deduplication. Omitting the field or passing `None`
+selects the profile default, which is `"rank"` for `"ds3_ep4_pattern"` and
+`"off"` for the other profiles. The DS3 preset requires `"rank"`.
+
+For example, set `training_backward_tuning` to the following on Rubin:
+
+```python
+MoeEpTuningConfig(
+    dgrad_optimization="rolling",
+    token_back_mode="standalone_warps",
+    input_dedup_mode="rank",
+)
+```
+
+Rank deduplication requires a receive pool large enough for all routes in the
+EP topology. Use `physical_recv_pool_rows=None` to size it automatically, or
+set an explicit capacity that meets the same bound. Training preparation
+raises `NotImplementedError` if the required padded capacity reaches
+`2**22` rows.
 
 ### Forward kernel scheduling and transport
 
@@ -749,6 +778,10 @@ clipped.
   launch order and required CUDA-event dependencies on every EP rank.
 - All EP ranks must submit distributed forward/backward calls in identical
   order.
+- Use the same wheel build on every rank in an EP group. For NCCL groups, bind
+  each rank to its CUDA device before calling training preparation or training
+  autotuning. This lets ranks exchange preparation errors before entering the
+  NVSHMEM runtime.
 - Concurrent replay of multiple graphs from one instance is unsupported,
   including replay on independent CUDA streams. For multiple instances on
   different streams, the caller must establish the same total device-execution
@@ -819,12 +852,16 @@ new operator preparation; caller-address changes require recapture.
 ## Execution support
 
 - NVIDIA Rubin SM107 GPUs (compute capability 10.7): inference and training,
-  including `training_wgrad`.
+  including `training_wgrad`, backward standalone combine, and backward rank
+  deduplication with `"baseline"` and `"rolling"`.
 - NVIDIA Blackwell SM100 GPUs (compute capability 10.0): training only
   (`prepare_training`, `training_forward`, `training_backward`). Inference
   raises `NotImplementedError`, and `training_wgrad` raises `RuntimeError`
   because no WGrad kernel is vendored for SM100; the grouped WGrad API
-  remains available as the consumer of the WGrad operands. Other compute
+  remains available as the consumer of the WGrad operands. Training backward
+  uses epilogue combine, with rank deduplication available through the DS3
+  preset. Training preparation raises `NotImplementedError` for other
+  backward transport configurations on SM100. Other compute
   capabilities, including SM103, are declined with `NotImplementedError`.
 - `CUTE_DSL_ARCH` must name the device's target (`sm_107a` or `sm_100a`, with
   or without the `a` suffix). When it is unset, MoeEp sets it from the

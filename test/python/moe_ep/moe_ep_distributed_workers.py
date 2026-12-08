@@ -5,12 +5,17 @@
 
 from __future__ import annotations
 
+import faulthandler
 import os
+from contextlib import ExitStack
 from datetime import timedelta
+from unittest.mock import patch
 
+import pytest
 import torch
 import torch.distributed as dist
 
+from determinism_utils import assert_bitwise, snapshot
 from moe_ep.moe_ep_test_support import (
     _BACKWARD_CLOSE_KWARGS,
     _WGRAD_CLOSE_KWARGS,
@@ -36,7 +41,9 @@ from moe_ep.moe_ep_test_support import (
     _poison_training_outputs_for_test,
     _reference_forward,
     _replay_cuda_graph,
+    _run_stateless_training_step,
     _run_training_wgrad,
+    _training_replay_tensors,
     make_distributed_forward_inputs,
     quantize_mxfp8,
 )
@@ -538,11 +545,14 @@ def _make_distributed_backward_inputs(
     ep_size: int,
     device: torch.device,
     hidden: int = 128,
+    *,
+    token_count: int = 2,
+    dedup_peer_stride: int | None = None,
 ):
-    """Build a minimal local/remote/drop case with one empty local expert."""
+    """Build the legacy routing case or send each token to two experts on one peer."""
 
     generator = torch.Generator(device=device).manual_seed(20260828 + ep_rank)
-    local_experts, token_count, intermediate = 2, 2, 256
+    local_experts, intermediate = 2, 256
     activation = (
         torch.randn(
             token_count,
@@ -586,6 +596,12 @@ def _make_distributed_backward_inputs(
         dtype=torch.float32,
         device=device,
     )
+    if dedup_peer_stride is not None:
+        destination = ((ep_rank + dedup_peer_stride) % ep_size) * local_experts
+        topk_idx = torch.tensor([[destination, destination + 1], [destination + 1, destination]], dtype=torch.int32, device=device)
+        repeats = (token_count + 1) // 2
+        topk_idx = topk_idx.repeat(repeats, 1)[:token_count]
+        topk_weights = topk_weights.repeat(repeats, 1)[:token_count]
     grad_output = _grad_output(
         device,
         token_count,
@@ -634,6 +650,58 @@ def _make_distributed_uneven_backward_inputs(
     return args, grad_output
 
 
+def _check_training_on_all_ranks(ep_group, check):
+    """Propagate an assertion before peers start the next collective launch."""
+    if ep_group is None:
+        check()
+        return
+    error = None
+    try:
+        check()
+    except Exception as exc:
+        error = exc
+    failures = [None] * dist.get_world_size(ep_group)
+    dist.all_gather_object(failures, None if error is None else repr(error), group=ep_group)
+    if error is not None:
+        raise error
+    assert not any(failures), f"training comparison failed on an EP peer: {failures}"
+
+
+def _check_training_graph_replays(run, cases, *, device, ep_group):
+    graphs = []
+    for args, grad_output, reference, expected_wgrads in cases:
+        y, dx, dprob, operands, wgrads = run(args, grad_output)
+        torch.cuda.synchronize(device)
+        eager = {}
+
+        def check_eager():
+            _assert_matches_reference(y, reference[0])
+            _assert_backward_matches((dx, dprob), (reference[1], reference[2]), args[3])
+            _assert_wgrads_match_reference(operands, reference[3], expected_dense=expected_wgrads)
+            _assert_training_wgrads_match(wgrads, expected_wgrads)
+            eager.update(snapshot(_training_replay_tensors(y, dx, operands, wgrads)))
+
+        _check_training_on_all_ranks(ep_group, check_eager)
+        expected_dprob = dprob.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(args, grad_output)
+        graphs.append((graph, captured, eager, expected_dprob))
+
+    # Captures of different shapes share caller buffers and the prepared state.
+    for _ in range(3):
+        for graph, outputs, expected, expected_dprob in graphs:
+            graph.replay()
+            torch.cuda.synchronize(device)
+
+            def check_replay():
+                y, dx, dprob, operands, wgrads = outputs
+                assert_bitwise(_training_replay_tensors(y, dx, operands, wgrads), expected, "training Graph replay")
+                torch.testing.assert_close(dprob, expected_dprob, rtol=1e-5, atol=1e-4)
+
+            _check_training_on_all_ranks(ep_group, check_replay)
+
+
 def _run_backward_reference_case(
     *,
     device: torch.device,
@@ -647,6 +715,11 @@ def _run_backward_reference_case(
     uneven_token_input: bool = False,
     forward_tuning_kwargs: dict | None = None,
     hidden: int = 128,
+    backward_tuning_kwargs: dict | None = None,
+    dedup_peer_stride: int | None = None,
+    empty_source_rank: bool = False,
+    graph_replay: bool = False,
+    token_count: int = 2,
 ) -> None:
     """Run stateless training after the independent distributed oracle."""
 
@@ -685,10 +758,18 @@ def _run_backward_reference_case(
             ep_size,
             device,
             hidden=hidden,
+            token_count=token_count,
+            dedup_peer_stride=dedup_peer_stride,
         )
         max_tokens_per_rank = int(args[0].shape[0])
         physical_recv_pool_rows = 128
         token_counts = None
+        if empty_source_rank and ep_rank == 0:
+            args = (args[0][:0], args[1], args[2], args[3][:0], args[4][:0])
+            grad_output = grad_output[:0]
+        if dedup_peer_stride is not None:
+            physical_recv_pool_rows = None
+    drop_on_overflow = dedup_peer_stride is None
     num_experts = 2 * ep_size
 
     # Finish all collective reference work, including dense local dW, before
@@ -703,7 +784,7 @@ def _run_backward_reference_case(
         num_experts=num_experts,
         max_tokens_per_rank=max_tokens_per_rank,
         physical_recv_pool_rows=physical_recv_pool_rows,
-        drop_on_overflow=True,
+        drop_on_overflow=drop_on_overflow,
     )
     expected_y, expected_dx, expected_dprob, expected_wgrads = expected
     expected_fc1_wgrad, expected_fc2_wgrad = expected_wgrads.dense_wgrads()
@@ -722,12 +803,13 @@ def _run_backward_reference_case(
             ep_group=ep_group,
             max_tokens_per_rank=max_tokens_per_rank,
             physical_recv_pool_rows=physical_recv_pool_rows,
-            drop_on_overflow=True,
+            drop_on_overflow=drop_on_overflow,
             combine_format=combine_format,
             gate_up_clamp=gate_up_clamp,
             fc1_weight_layout=(MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32),
             training_weight_storage_mode=MoeEpNativeWeightStorageMode(native_weight_storage_mode),
             training_forward_tuning=MoeEpTuningConfig(**(forward_tuning_kwargs or {})),
+            training_backward_tuning=MoeEpTuningConfig(**(backward_tuning_kwargs or {})),
         )
     )
     try:
@@ -755,50 +837,48 @@ def _run_backward_reference_case(
             op.training_symmetric_buffers(),
         )
         _poison_training_outputs_for_test(forward_out, backward_out)
-        actual_y = op.training_forward(
-            args[0],
-            args[3],
-            args[4],
-            weights=native_forward,
-            out=forward_out,
+        actual_y, actual_dx, actual_dprob, actual_wgrads = _run_stateless_training_step(
+            op, args, grad_output, (native_forward, native_backward), (forward_out, backward_out)
         )
-        actual_dx, actual_dprob, actual_wgrads = op.training_backward(
-            grad_output,
-            args[3],
-            args[4],
-            weights=native_backward,
-            fc1_preact=forward_out.fc1_preact,
-            fc1_a=forward_out.fc1_a,
-            fc1_sfa=forward_out.fc1_sfa,
-            valid_route_counts=forward_out.valid_route_counts,
-            expert_offsets=forward_out.expert_offsets,
-            out=backward_out,
-        )
-        grouped_wgrads = _dense_wgrads_from_grouped_kernel(actual_wgrads)
+        grouped_wgrads = None if empty_source_rank else _dense_wgrads_from_grouped_kernel(actual_wgrads)
+        wgrad_outputs = _allocate_training_wgrad_outputs(expected_dense_wgrads if grouped_wgrads is None else grouped_wgrads)
         training_wgrads = _run_training_wgrad(
             op,
             actual_wgrads,
-            _allocate_training_wgrad_outputs(grouped_wgrads),
+            wgrad_outputs,
         )
         torch.cuda.synchronize(device)
 
-        # No rank may enter a local assertion while a peer is still inside a
-        # collective kernel. A second barrier keeps cleanup aligned on failure.
-        dist.barrier(group=ep_group)
-        assertion_error = None
-        try:
+        # Finish collective kernels before checking rank-local outputs.
+        if ep_group is not None:
+            dist.barrier(group=ep_group)
+
+        def check_eager():
             assert op.ep_rank == ep_rank
             assert op.ep_size == ep_size
             if expected_global_ranks is not None:
                 assert op.ep_global_ranks == expected_global_ranks
-            assert args[3][0, 0] // 2 == ep_rank
-            assert args[3][0, 1] // 2 == (ep_rank + 1) % ep_size
-            if uneven_token_input:
-                assert token_counts == tuple(range(1, ep_size + 1))
-                assert len(set(token_counts)) == ep_size
+            if dedup_peer_stride is None:
+                assert args[3][0, 0] // 2 == ep_rank
+                assert args[3][0, 1] // 2 == (ep_rank + 1) % ep_size
+                if uneven_token_input:
+                    assert token_counts == tuple(range(1, ep_size + 1))
+                    assert len(set(token_counts)) == ep_size
+                else:
+                    assert expected_wgrads.valid_route_counts[1].eq(0)
+                    assert actual_wgrads.valid_route_counts[1].eq(0)
             else:
-                assert expected_wgrads.valid_route_counts[1].eq(0)
-                assert actual_wgrads.valid_route_counts[1].eq(0)
+                tuning = op.training_backward_tuning
+                kernel = op._training_state.backward_prepared.kernel
+                assert kernel.token_back_mode == tuning.token_back_mode
+                assert kernel.input_dedup_mode == tuning._effective_input_dedup_mode
+                assert kernel.token_comm.input_dedup_mode == tuning._effective_input_dedup_mode
+                destination = (ep_rank + dedup_peer_stride) % ep_size
+                assert (args[3] // 2 == destination).all()
+                assert (args[3][:, 0] != args[3][:, 1]).all()
+                source = (ep_rank - dedup_peer_stride) % ep_size
+                incoming_count = 0 if empty_source_rank and source == 0 else max_tokens_per_rank
+                assert (actual_wgrads.valid_route_counts == incoming_count).all()
             _assert_matches_reference(actual_y, expected_y)
             _assert_backward_matches(
                 (actual_dx, actual_dprob),
@@ -826,22 +906,40 @@ def _run_backward_reference_case(
                 rtol=0,
                 atol=0,
             )
-            _assert_grouped_wgrads_match_reference(
-                grouped_wgrads,
-                expected_dense_wgrads,
-                reference_name="the independent PyTorch MXFP8 reference",
-            )
+            if grouped_wgrads is not None:
+                _assert_grouped_wgrads_match_reference(
+                    grouped_wgrads,
+                    expected_dense_wgrads,
+                    reference_name="the independent PyTorch MXFP8 reference",
+                )
             _assert_wgrad_padding_rows_contribute_zero(actual_wgrads)
             _assert_training_wgrads_match(
                 training_wgrads,
                 expected_dense_wgrads,
                 grouped=grouped_wgrads,
             )
-        except BaseException as error:
-            assertion_error = error
-        dist.barrier(group=ep_group)
-        if assertion_error is not None:
-            raise assertion_error
+
+        _check_training_on_all_ranks(ep_group, check_eager)
+        if graph_replay:
+
+            def run(graph_args, graph_grad):
+                _poison_training_outputs_for_test(forward_out, backward_out)
+                y, dx, dprob, operands = _run_stateless_training_step(
+                    op, graph_args, graph_grad, (native_forward, native_backward), (forward_out, backward_out)
+                )
+                return y, dx, dprob, operands, _run_training_wgrad(op, operands, wgrad_outputs)
+
+            cases = [(args, grad_output, expected, expected_dense_wgrads)]
+            if ep_size == 1:
+                for count in (0, 1):
+                    sliced = (args[0][:count], args[1], args[2], args[3][:count], args[4][:count])
+                    grad = grad_output[:count]
+                    reference = _fixed_training_reference(
+                        sliced, grad, combine_format=combine_format, gate_up_clamp=gate_up_clamp, max_tokens_per_rank=max_tokens_per_rank
+                    )
+                    fc1, fc2 = reference[3].dense_wgrads()
+                    cases.append((sliced, grad, reference, (_interleave_fc1_wgrad(fc1), fc2)))
+            _check_training_graph_replays(run, cases, device=device, ep_group=ep_group)
     finally:
         op.close()
 
@@ -852,6 +950,8 @@ def _distributed_backward_worker(
     init_file: str,
     native_weight_storage_mode: str = "contiguous",
     forward_tuning_kwargs: dict | None = None,
+    backward_tuning_kwargs: dict | None = None,
+    empty_source_rank: bool = False,
 ) -> None:
     """Run one WORLD-scoped distributed training parity case."""
 
@@ -874,10 +974,96 @@ def _distributed_backward_worker(
             expected_global_ranks=tuple(range(world_size)),
             native_weight_storage_mode=native_weight_storage_mode,
             forward_tuning_kwargs=forward_tuning_kwargs,
+            backward_tuning_kwargs=backward_tuning_kwargs,
+            dedup_peer_stride=1 if backward_tuning_kwargs is not None else None,
+            empty_source_rank=empty_source_rank,
+            graph_replay=backward_tuning_kwargs is not None,
         )
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
+
+
+def _distributed_training_preflight_worker(rank: int, world_size: int, init_file: str, mode: str) -> None:
+    """Inject a single-rank failure while the peers use real NCCL collectives."""
+    from cudnn import MoeEp, MoeEpFc1WeightLayout, MoeEpTuningConfig
+    from cudnn.moe_ep import _backend
+    from cudnn.moe_ep._megamoe_backend._runtime import RuntimeManager
+    from cudnn.moe_ep._megamoe_backend.mxfp8 import _training_resources
+
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    faulthandler.dump_traceback_later(100)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        device_id=device,
+        timeout=timedelta(seconds=120),
+    )
+    try:
+        tuning = MoeEpTuningConfig()
+        if mode == "config" and rank == 0:
+            tuning = MoeEpTuningConfig(token_back_mode="standalone_warps", input_dedup_mode="rank")
+        config = _moe_ep_config(
+            num_experts=world_size * 2,
+            hidden_size=128,
+            intermediate_size=256,
+            top_k=2,
+            max_tokens_per_rank=2,
+            ep_group=dist.group.WORLD,
+            physical_recv_pool_rows=None,
+            fc1_weight_layout=MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32,
+            training_backward_tuning=tuning,
+        )
+        expected = {
+            "config": "config must match on every expert-parallel rank",
+            "device": "training device must be CUDA",
+            "create": "injected backend creation failure",
+            "construct": "injected state construction failure",
+            "autotune-create": "injected backend creation failure",
+        }[mode]
+        error_type = ValueError if mode == "device" and rank == 0 else RuntimeError
+
+        with MoeEp(config) as op, ExitStack() as stack:
+            acquire = stack.enter_context(patch.object(RuntimeManager, "acquire", side_effect=AssertionError("entered NVSHMEM after preflight failed")))
+            if rank == 0:
+                if mode in ("create", "autotune-create"):
+                    stack.enter_context(patch.object(_backend, "create_backend", side_effect=RuntimeError(expected)))
+                elif mode == "construct":
+                    stack.enter_context(patch.object(_training_resources, "_Mxfp8TrainingState", side_effect=RuntimeError(expected)))
+            if mode == "autotune-create":
+                args, grad = _make_distributed_backward_inputs(rank, world_size, device)
+                weights = _fixed_training_weights(args)
+                forward_out, backward_out = _allocate_training_weight_staging(weights)
+                native_forward = op.pack_forward_weights(weights[0], out=forward_out)
+                native_backward = op.pack_backward_weights(weights[1], out=backward_out)
+                with pytest.raises(error_type, match=expected):
+                    op.autotune_training_backward(
+                        args[0],
+                        grad,
+                        args[3],
+                        args[4],
+                        forward_weights=native_forward,
+                        backward_weights=native_backward,
+                        candidates=[tuning],
+                        warmup_iters=0,
+                        timed_iters=1,
+                    )
+            else:
+                requested_device = "cpu" if mode == "device" and rank == 0 else device
+                with pytest.raises(error_type, match=expected):
+                    op.prepare_training(device=requested_device)
+            acquire.assert_not_called()
+            assert op._execution_state.backend is None
+            assert op._training_state is None
+        dist.barrier()
+    finally:
+        try:
+            dist.destroy_process_group()
+        finally:
+            faulthandler.cancel_dump_traceback_later()
 
 
 # Qualified DS3 EP4 workload of the upstream ds3_ep4_v1 dgrad preset.

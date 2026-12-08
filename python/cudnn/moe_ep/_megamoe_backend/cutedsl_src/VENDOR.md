@@ -61,8 +61,10 @@ vendored because the exporter follows their imports:
   operand checks run only for narrow-token inference, which MoeEP does not
   use.
 - `communication/nvlink_domain/combine_push/` is imported lazily by the
-  backward dGLU kernel only when `token_back_mode=None`. MoeEP always runs
-  the backward kernel with `token_back_mode="epi_warps"`.
+  backward dGLU kernel only when `token_back_mode=None`. MoeEP uses
+  `"epi_warps"` by default and also exposes `"standalone_warps"` for the
+  Rubin baseline and rolling backward profiles. The standalone path returns
+  gradients within the backward kernel.
 - `communication/nvlink_domain/cta_split.py` is shared by the token
   communication components. MoeEP keeps its existing fused CTA placement and
   routing defaults.
@@ -184,6 +186,11 @@ per-expert buffers nor the pointer tables.
 The vendored routing metadata record stores the source token index in 16 bits,
 so the communication component rejects `max_tokens_per_rank > 65536`. The
 MegaMoE capability check declines such configurations before compilation.
+
+For backward dispatch, the frontend resolves `input_dedup_mode` before
+selecting the vendored kernel. DS3 requires rank deduplication. On Rubin,
+baseline and rolling can also enable it explicitly, with a receive pool sized
+for all routes and a required padded capacity below `2**22` rows.
 
 The vendored Rubin sources require a CUTLASS DSL distribution that provides
 `cutlass.utils.rubin_helpers`. The executable backend enforces

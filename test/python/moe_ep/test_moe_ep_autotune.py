@@ -30,6 +30,7 @@ from moe_ep.moe_ep_test_support import (
     _reference_forward,
     _replay_cuda_graph,
     _require_distributed_sm107,
+    _run_stateless_training_step,
     _sm107_device,
     _training_device,
     make_forward_inputs,
@@ -759,7 +760,7 @@ def test_autotune_sm107_inference_training_and_graph():
             intermediate_size=256,
             top_k=2,
             max_tokens_per_rank=training_args[0].shape[0],
-            physical_recv_pool_rows=2 * 128,
+            physical_recv_pool_rows=None,
             drop_on_overflow=True,
             combine_format="bf16",
             fc1_weight_layout=(MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32),
@@ -783,10 +784,12 @@ def test_autotune_sm107_inference_training_and_graph():
             warmup_iters=1,
             timed_iters=2,
         )
-        # Training backward accepts neither dispatch token-back modes nor forward-kernel knobs.
+        # Sweep the existing transport knobs and the new Rubin backward path.
         backward_candidates = [
             candidate for candidate in candidates if candidate.token_back_mode == "epi_warps" and candidate.scheduling == "static" and not candidate.mixed_cga
         ]
+        transport = MoeEpTuningConfig(dgrad_optimization="rolling", token_back_mode="standalone_warps", input_dedup_mode="rank", token_in_flag_batch=2)
+        backward_candidates.append(transport)
         backward_result = op.autotune_training_backward(
             training_args[0],
             grad_output,
@@ -801,43 +804,38 @@ def test_autotune_sm107_inference_training_and_graph():
         _print_candidate_timings("training forward", forward_result)
         _print_candidate_timings("training backward", backward_result)
         requirements = op.prepare_training(device=device)
-        forward_out, backward_out = _allocate_stateless_training_outputs(
+        outputs = _allocate_stateless_training_outputs(
             requirements,
             device,
             op.training_symmetric_buffers(),
         )
-        actual_y = op.training_forward(
-            training_args[0],
-            training_args[3],
-            training_args[4],
-            weights=native_forward,
-            out=forward_out,
-        )
-        actual_dx, actual_dprob, _ = op.training_backward(
-            grad_output,
-            training_args[3],
-            training_args[4],
-            weights=native_backward,
-            fc1_preact=forward_out.fc1_preact,
-            fc1_a=forward_out.fc1_a,
-            fc1_sfa=forward_out.fc1_sfa,
-            valid_route_counts=forward_out.valid_route_counts,
-            expert_offsets=forward_out.expert_offsets,
-            out=backward_out,
-        )
-        torch.cuda.synchronize(device)
+        assert any(candidate.tuning == transport and len(candidate.samples_ms) == 2 for candidate in backward_result.candidates)
         assert forward_result.evaluated_candidates == len(candidates) == 8
         assert forward_result.winner in candidates
         assert backward_result.evaluated_candidates == len(backward_candidates)
         assert backward_result.winner in backward_candidates
         assert op.training_forward_tuning == forward_result.winner
         assert op.training_backward_tuning == backward_result.winner
-        _assert_matches_reference(actual_y, training_expected[0])
-        _assert_backward_matches(
-            (actual_dx, actual_dprob),
-            (training_expected[1], training_expected[2]),
-            training_args[3],
-        )
+        kernel = op._training_state.backward_prepared.kernel
+        assert kernel.token_back_mode == backward_result.winner.token_back_mode
+        assert kernel.input_dedup_mode == backward_result.winner._effective_input_dedup_mode
+
+        def run():
+            return _run_stateless_training_step(op, training_args, grad_output, (native_forward, native_backward), outputs)
+
+        def check(result):
+            _assert_matches_reference(result[0], training_expected[0])
+            _assert_backward_matches(result[1:3], training_expected[1:3], training_args[3])
+
+        eager = run()
+        torch.cuda.synchronize(device)
+        check(eager)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+        graph.replay()
+        torch.cuda.synchronize(device)
+        check(captured)
 
 
 @pytest.mark.L1

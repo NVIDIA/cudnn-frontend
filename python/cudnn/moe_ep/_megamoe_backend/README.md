@@ -8,6 +8,13 @@ SM107 and Blackwell SM100.
 - Rubin SM107 supports inference and training, including `training_wgrad`.
 - Blackwell SM100 supports training forward and backward. Grouped WGrad can
   consume the resulting operands.
+- Rubin SM107 training backward supports epilogue and standalone combine and
+  independent rank input deduplication with the baseline and rolling profiles.
+  Blackwell SM100 uses epilogue combine and supports rank deduplication
+  through the DS3 preset. DS3 requires epilogue combine and rank deduplication
+  on both architectures.
+- Rank input deduplication requires a full-topology receive pool and fewer
+  than `2**22` required padded rows.
 - BF16 output with BF16 or MXFP8 combine
 - `hidden_size % 128 == 0`
 - `intermediate_size % 256 == 0`

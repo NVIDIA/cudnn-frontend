@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Forward replay checks for partially populated routing vectors."""
+"""MoeEP replay checks for forward and backward transport."""
 
 import pytest
 import torch
 
 from determinism_utils import assert_bitwise, assert_replays, snapshot
+from moe_ep.moe_ep_distributed_workers import _run_backward_reference_case
 from moe_ep.moe_ep_test_support import (
     _assert_matches_reference,
     _forward_config,
@@ -55,3 +56,19 @@ def test_inference_router_tail_replays_bitwise(tokens, index_dtype):
         actual = assert_replays(lambda: {"output": op(*args)}, repeats=8)
         _assert_matches_reference(actual["output"], expected)
         assert_bitwise(inputs, before, "inputs after replay")
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+def test_rubin_backward_rank_dedup_replays_graphs_with_different_token_counts():
+    _run_backward_reference_case(
+        device=_sm107_device(),
+        ep_group=None,
+        ep_rank=0,
+        ep_size=1,
+        combine_format="mxfp8",
+        backward_tuning_kwargs=dict(dgrad_optimization="rolling", token_back_mode="standalone_warps", input_dedup_mode="rank", token_in_flag_batch=2),
+        dedup_peer_stride=0,
+        graph_replay=True,
+        token_count=33,
+    )

@@ -75,6 +75,8 @@ from cudnn.moe_ep.api import _resolve_training_device
 from moe_ep.moe_ep_distributed_workers import (
     _distributed_backward_worker,
     _distributed_ds3_numerics_worker,
+    _distributed_training_preflight_worker,
+    _run_backward_reference_case,
 )
 from moe_ep.moe_ep_test_support import (
     _allocate_stateless_training_outputs,
@@ -2745,6 +2747,64 @@ def test_discrete_training_forward_backward_and_graph_match_reference(
             (expected[1], expected[2]),
             args[3],
         )
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+@pytest.mark.parametrize("profile", ("baseline", "rolling"))
+@pytest.mark.parametrize("combine_format", ("bf16", "mxfp8"))
+@pytest.mark.parametrize("weight_storage_mode", ("contiguous", "discrete"))
+@pytest.mark.parametrize("token_back_mode", ("epi_warps", "standalone_warps"))
+@pytest.mark.parametrize("input_dedup_mode", ("off", "rank"), ids=("dedup-off", "dedup-rank"))
+def test_rubin_ep1_backward_transport_matches_reference(profile, combine_format, weight_storage_mode, token_back_mode, input_dedup_mode):
+    _run_backward_reference_case(
+        device=_sm107_device(),
+        ep_group=None,
+        ep_rank=0,
+        ep_size=1,
+        combine_format=combine_format,
+        native_weight_storage_mode=weight_storage_mode,
+        backward_tuning_kwargs=dict(dgrad_optimization=profile, token_back_mode=token_back_mode, input_dedup_mode=input_dedup_mode),
+        dedup_peer_stride=0,
+    )
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+@pytest.mark.parametrize("world_size", [2, 4], ids=["ep2", "ep4"])
+@pytest.mark.parametrize(
+    "token_back_mode, input_dedup_mode",
+    [
+        pytest.param("standalone_warps", "rank", id="standalone-rank"),
+        pytest.param("standalone_warps", "off", id="standalone-off"),
+        pytest.param("epi_warps", "rank", id="epi-rank"),
+    ],
+)
+def test_rubin_multigpu_backward_transport_matches_reference(world_size, token_back_mode, input_dedup_mode, tmp_path):
+    _require_distributed_sm107(world_size)
+    os.environ.setdefault("NVIDIA_IMEX_CHANNELS", "0")
+    tuning = dict(dgrad_optimization="rolling", token_back_mode=token_back_mode, input_dedup_mode=input_dedup_mode)
+    context = mp.spawn(
+        _distributed_backward_worker,
+        args=(world_size, str(tmp_path / "transport.init"), "contiguous", None, tuning, world_size == 2 and input_dedup_mode == "rank"),
+        nprocs=world_size,
+        join=False,
+    )
+    _join_spawned_with_deadline(context, what=f"Rubin EP{world_size} backward {token_back_mode}/{input_dedup_mode}")
+
+
+@pytest.mark.L1
+@pytest.mark.gpu_exclusive
+@pytest.mark.parametrize("mode", ["config", "device", "create", "construct", "autotune-create"])
+def test_rubin_ep2_training_preflight_failure_agrees_across_ranks(mode, tmp_path):
+    _require_distributed_sm107(2)
+    context = mp.spawn(
+        _distributed_training_preflight_worker,
+        args=(2, str(tmp_path / "preflight.init"), mode),
+        nprocs=2,
+        join=False,
+    )
+    _join_spawned_with_deadline(context, timeout_seconds=180, what=f"Rubin EP2 training preflight {mode}")
 
 
 @pytest.mark.L1
