@@ -14,6 +14,9 @@ from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
 from test_sdpa_fwd_decode_d256_sm100 import DECODE, _run_graph
 
 pytestmark = [pytest.mark.L0, requires_pre_rubin_blackwell, requires_dsl]
+requires_cc100 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0), reason="sixteen live D128 columns are selected on cc 10.0"
+)
 
 
 @pytest.fixture
@@ -82,9 +85,8 @@ def test_live_columns_graph_features(feature, live_column_route):
     [(2, 8, 1, 16, True), (4, 8, 2, 64, False), (5, 4, 2, 32, True), (9, 2, 2, 16, False), (16, 1, 1, 16, True)],
     ids=["mtp2-g8", "mtp4-g4", "mtp5-g2", "mtp9-mha", "mtp16-mha"],
 )
+@requires_cc100
 def test_live16_columns_graph(dtype, sq, h, kh, page, hnd, live_column_route):
-    if torch.cuda.get_device_capability() != (10, 0):
-        pytest.skip("sixteen live D128 columns are selected on cc 10.0")
     live_column_route["cols"] = 16
     _run_graph(
         B=4,
