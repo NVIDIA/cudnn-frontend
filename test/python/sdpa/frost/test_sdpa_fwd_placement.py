@@ -599,12 +599,35 @@ def test_fp8_decode_half_o_takes_the_e4m3_o_verdict(name, cc):
             graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": cc, "device_sm_count": sms, "d_qk": d_qk, "d_v": d_v, "has_sink": sink}
             graph.update({"s_q": s_q, "b": b, "window_left": window, "has_paged_kv": False, "page_size": 0, **layouts[layout]})
             e4m3 = placement.place(spec, _facts(**{**graph, "dtype_o": cudnn.data_type.FP8_E4M3}))
-            for dtype_o in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF):
-                assert placement.place(spec, _facts(**{**graph, "dtype_o": dtype_o})) == e4m3, (graph, dtype_o)
+            half = [placement.place(spec, _facts(**{**graph, "dtype_o": o})) for o in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)]
+            if cc != (10, 7) and (d_qk, sink, window, layout, s_q) == (128, False, None, "paged", 1):
+                # cc 10.0 / 10.3 paged d128 s_q == 1 keeps a bound per O dtype (study sm100_fp8_paged_d128_decode_20261205)
+                assert half[0] == half[1], graph
+            else:
+                assert half == [e4m3, e4m3], graph
             verdicts.setdefault((d_qk, layout), []).append(e4m3)
     assert placement.LEAD in verdicts[(128, "paged")]
     if cc != (10, 7):
         assert placement.LEAD in verdicts[(192, "dense")], "the dense unpadded D192 x 128 gap class must be exercised"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+def test_sm100_fp8_paged_d128_q1_unit_cap_per_o_dtype(cc):
+    """cc 10.0 / 10.3 paged d128 decode at s_q == 1 over a long cache: a packed graph at its O dtype's KV-unit cap leads and one more
+    request past it keeps the backend; an FP16 O takes the BF16 verdict."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100_fp8")
+    h_kv = 8
+    for o, half in ((cudnn.data_type.FP8_E4M3, False), (cudnn.data_type.BFLOAT16, True)):
+        max_units = placement.SM100_FP8_PAGED_D128_Q1[(cc, o.name)][0]
+        b = max_units // h_kv
+        graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": cc, "device_sm_count": 148, "s_q": 1, "h_kv": h_kv, "s_kv": 65536}
+        for b_, want in ((b, placement.LEAD), (b + 1, placement.TRAIL)):
+            dtypes = (o, cudnn.data_type.HALF) if half else (o,)
+            for dtype_o in dtypes:
+                assert placement.place(spec, _facts(**{**graph, "b": b_, "dtype_o": dtype_o})) == want, (cc, dtype_o, b_)
 
 
 @pytest.mark.L0
