@@ -576,6 +576,59 @@ def test_sm107_fp8_paged_decode_placement_structure():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("name,cc", [("sdpa_fwd_prefill_sm100_fp8", (10, 0)), ("sdpa_fwd_prefill_sm100_fp8", (10, 3)), ("sdpa_fwd_prefill_sm107_fp8", (10, 7))])
+def test_fp8_decode_half_o_takes_the_e4m3_o_verdict(name, cc):
+    """SM10x per-tensor FP8 decode / MTP: a BF16 or FP16 O (what FlashInfer and vLLM bind) takes the verdict of the same graph
+    with E4M3 O, and some of those graphs lead."""
+    import itertools
+
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == name)
+    sms = 216 if cc == (10, 7) else 148
+    heads = [(64, 64, True, None), (64, 64, True, 128), (64, 64, False, 128), (128, 128, False, None), (128, 128, False, 128), (256, 256, False, None)]
+    if cc != (10, 7):
+        # cc 10.7 keeps its own E4M3-O rule for dense D192 x 128 (study sm107_fp8_d192_decode_20261118)
+        heads += [(192, 128, False, None), (512, 512, False, None)]
+    layouts = {"paged": dict(has_paged_kv=True, page_size=16), "dense": dict(padded=False), "dense_padded": dict(padded=True)}
+    verdicts = {}
+    for (d_qk, d_v, sink, window), layout in itertools.product(heads, layouts):
+        for s_q, b in itertools.product((1, 2, 4, 8, 16), (1, 4, 64)):
+            graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": cc, "device_sm_count": sms, "d_qk": d_qk, "d_v": d_v, "has_sink": sink}
+            graph.update({"s_q": s_q, "b": b, "window_left": window, "has_paged_kv": False, "page_size": 0, **layouts[layout]})
+            e4m3 = placement.place(spec, _facts(**{**graph, "dtype_o": cudnn.data_type.FP8_E4M3}))
+            half = [placement.place(spec, _facts(**{**graph, "dtype_o": o})) for o in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)]
+            if cc != (10, 7) and (d_qk, sink, window, layout, s_q) == (128, False, None, "paged", 1):
+                # cc 10.0 / 10.3 paged d128 s_q == 1 keeps a bound per O dtype (study sm100_fp8_paged_d128_decode_20261205)
+                assert half[0] == half[1], graph
+            else:
+                assert half == [e4m3, e4m3], graph
+            verdicts.setdefault((d_qk, layout), []).append(e4m3)
+    assert placement.LEAD in verdicts[(128, "paged")]
+    if cc != (10, 7):
+        assert placement.LEAD in verdicts[(192, "dense")], "the dense unpadded D192 x 128 gap class must be exercised"
+
+
+@pytest.mark.L0
+def test_sm100_fp8_paged_d128_q1_bound_is_per_o_dtype():
+    """cc 10.0 paged d128 decode at s_q == 1: past the E4M3-O KV-token bound and inside the BF16-O one, a BF16 or FP16 O leads
+    and an E4M3 O keeps the backend."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100_fp8")
+    e4m3_kind, e4m3_bound = placement.SM100_FP8_PAGED_D128_Q1_BOUND[((10, 0), "FP8_E4M3")]
+    bf16_kind, bf16_bound = placement.SM100_FP8_PAGED_D128_Q1_BOUND[((10, 0), "BFLOAT16")]
+    assert e4m3_kind == bf16_kind == "tokens" and e4m3_bound < bf16_bound
+    h_kv, s_kv = 8, 16384
+    b = e4m3_bound // (h_kv * s_kv) + 1
+    assert e4m3_bound < b * h_kv * s_kv <= bf16_bound
+    graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": (10, 0), "device_sm_count": 148, "s_q": 1, "b": b, "h_kv": h_kv, "s_kv": s_kv}
+    place = lambda o: placement.place(spec, _facts(**{**graph, "dtype_o": o}))
+    assert place(cudnn.data_type.FP8_E4M3) == placement.TRAIL
+    assert place(cudnn.data_type.BFLOAT16) == place(cudnn.data_type.HALF) == placement.LEAD
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("kind", ["A", "FALLBACK"])
 def test_propose_ranks_the_rubin_fp8_row_first_without_the_flag(monkeypatch, kind):
     """The arm is wired into place(): with recommend mocked and the flag deleted, propose puts the row ahead of the backend
@@ -912,6 +965,34 @@ def test_sm90_d128_declined_graphs_trail(monkeypatch, over, want):
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_sm90_f16_three_wg")
     shape = dict(b=8, d_qk=128, d_v=128, dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0), device_sm_count=132, causal=True, bottom_right=True)
     assert placement.place(spec, _facts(**{**shape, **over})) == want
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "version, fixed_in, over, want",
+    [
+        pytest.param(92801, None, {}, placement.LEAD, id="guarded-backend-leads"),
+        pytest.param(92801, None, dict(has_score_sum_exp=False), placement.LEAD, id="max-only-leads"),
+        pytest.param(93000, 92900, {}, placement.TRAIL, id="fixed-backend-flips-back"),
+        pytest.param(91900, None, {}, placement.TRAIL, id="before-the-regression"),
+        pytest.param(92801, None, dict(has_score_max=False, has_score_sum_exp=False), placement.TRAIL, id="stats-only-unchanged"),
+    ],
+)
+def test_sm90_ragged_score_graph_leads_only_while_the_backend_plan_is_guarded_off(monkeypatch, version, fixed_in, over, want):
+    """FROST's SM90 body leads a ragged score-output graph exactly while ``backend_guard`` keeps the backend's SM90 plan off it
+    (NVIDIA/cudnn-frontend#3085); the backend leads again once a fixed build is recorded."""
+    from cudnn.sdpa.fwd import backend_guard
+    from cudnn.sdpa.fwd.engines import sm100_legacy_policy_spec
+
+    monkeypatch.setattr(cudnn, "backend_version", lambda: version)
+    monkeypatch.setattr(backend_guard, "SM90_RAGGED_SCORE_NVRTC_FIXED_IN", fixed_in)
+    spec = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
+    graph = dict(
+        b=2, h_q=4, h_kv=4, s_q=8192, s_kv=8192, d_qk=192, d_v=128, thd=True, padded=True, has_score_max=True, has_score_sum_exp=True,
+        device_cc=(9, 0), device_sm_count=132,
+    )  # fmt: skip
+    facts = _facts(**{**graph, **over})
+    assert placement.place(spec, facts) == want
 
 
 @pytest.mark.L0

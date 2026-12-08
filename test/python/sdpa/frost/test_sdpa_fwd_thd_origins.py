@@ -213,7 +213,7 @@ def test_independent_thd_origins_rebind_and_capture(
     extra.update({name: nodes[name] for name in scale_values})
     if mxfp8:
         extra.update({"descale_" + name: nodes["sf_" + name] for name in ("q", "k", "v")})
-    extra.update(dict(generate_stats=True) if quantized else dict(is_inference=False))
+    extra.update(dict(generate_stats=True) if quantized else dict(generate_stats=True))
     outputs = (graph.sdpa_mxfp8 if mxfp8 else graph.sdpa_fp8 if fp8 else graph.sdpa)(
         q=nodes["q"],
         k=nodes["k"],
@@ -474,7 +474,7 @@ def test_compact_thd_origins_use_single_load_maps(dim):
         q=nodes["q"],
         k=nodes["k"],
         v=nodes["v"],
-        is_inference=False,
+        generate_stats=True,
         attn_scale=dim**-0.5,
         diagonal_band_right_bound=0,
         use_padding_mask=True,

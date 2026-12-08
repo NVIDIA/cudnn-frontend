@@ -263,8 +263,23 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp, nan_before_window=None):
     return nodes, dict(paged_attention_k_table=tables[0], paged_attention_v_table=tables[1], paged_attention_max_seq_len_kv=max_pages * page)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, descale=None, bi=True, nan_before_window=False):
-    """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V."""
+def _key_mask_words(reqs, segments, key_mask, walk):
+    """The graph's key_mask: int32 words (B, 1, S_q, W) over the ``walk`` keys, row (segment, token) taken from the
+    request's ``key_mask(n, r)`` [n, n] matrix; keys past a segment's length keep their bit set (padding masks them)."""
+    s_q = max(kv - lo for _, lo, kv in segments)
+    w = -(-walk // 128) * 4
+    bits = torch.zeros(len(segments), s_q, w * 32, dtype=torch.bool, device="cuda")
+    for i, (r, lo, kv) in enumerate(segments):
+        m = key_mask(reqs[r][0].shape[0], r)
+        bits[i, : kv - lo, :kv] = m[lo:kv, :kv]
+        bits[i, : kv - lo, kv:] = True
+    words = (bits.view(len(segments), s_q, w, 32).to(torch.int64) << torch.arange(32, device="cuda")).sum(-1)
+    return torch.where(words >= 2**31, words - 2**32, words).to(torch.int32).view(len(segments), 1, s_q, w)
+
+
+def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, descale=None, bi=True, nan_before_window=False, key_mask=None):
+    """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V. ``key_mask(n, r)``: the request's [n, n]
+    visibility matrix, bound as the graph's key_mask."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
     b = len(segments)
@@ -287,6 +302,11 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, descale=
             vp[kv[name]] = store
     else:
         kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, window if nan_before_window else None)
+    if key_mask is not None:
+        walk = max(-(-n // page) for n in kv_lens) * page if page else s_kv
+        words = _key_mask_words(reqs, segments, key_mask, walk)
+        paging["key_mask"] = g.tensor_like(words)
+        vp[paging["key_mask"]] = words
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -299,6 +319,8 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, descale=
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
     vp[o], vp[st] = out["o"], out["stats"]
     out["row"] = lambda i, j: (out["o"][i, :, j], out["stats"][i, :, j, 0])
+    if key_mask is not None:
+        out["key_mask"] = words
     return _Run(g, vp, out, segments, _plans(g, bi))
 
 
@@ -314,8 +336,9 @@ def _assert_rows_equal(reference, rows, label):
         assert torch.equal(_bits(st), _bits(ref_st)), f"{label}: Stats bits differ at (request, token) {key}"
 
 
-def _reference(reqs, d, sink=None, window=None):
-    """FP64 rows of every (request, token). A left band bound ``window`` shows the row its last ``window`` keys."""
+def _reference(reqs, d, sink=None, window=None, key_mask=None):
+    """FP64 rows of every (request, token). A left band bound ``window`` shows the row its last ``window`` keys;
+    ``key_mask(n, r)`` hides the keys its [n, n] matrix clears."""
     out = {}
     for r, (q, k, v) in enumerate(reqs):
         n = q.shape[0]
@@ -325,6 +348,8 @@ def _reference(reqs, d, sink=None, window=None):
         masked = ki > qi
         if window is not None:
             masked |= ki <= qi - window
+        if key_mask is not None:
+            masked |= ~key_mask(n, r)
         s = s.masked_fill(masked, -torch.inf)
         lse = s.logsumexp(-1)
         if sink is not None:
@@ -1302,6 +1327,172 @@ def test_fp8_kv_descales_refused(case):
     with pytest.raises(Exception, match="low-bit K / V dtypes must match" if case == "kv_dtypes_differ" else "descale_k"):
         g.validate()
         g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
+
+
+def _causal_key_mask(n, r):
+    return torch.ones(n, n, dtype=torch.bool, device="cuda").tril()
+
+
+def _tree_key_mask(n, r):
+    """A hashed per-row key set (each row keeps its own key): every multiple-of-3 row of a long request drops its whole
+    first 512-key chunk, request 2's row 37 sees no key, and the bits past the causal edge stay set (causal still masks)."""
+    p, k = torch.arange(n, device="cuda")[:, None], torch.arange(n, device="cuda")[None, :]
+    keep = (k == p) | (((r * 1000003 + p * 7919 + k * 104729) % 5 != 0) & ~((p % 3 == 0) & (k < 512)))
+    if r == 2 and n > 37:
+        keep[37] = False
+    return keep
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+@pytest.mark.parametrize("d", [128, 64])
+def test_key_mask_of_the_causal_pattern_keeps_the_causal_bits(d):
+    """A key_mask equal to the causal pattern stores the unmasked causal graph's bits under every plan: the mask only ANDs
+    into the band, and the walk stays the causal / padding bound."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d)
+    n = reqs[0][0].shape[0]
+    decode = [(0, p, p + 1) for p in (0, 63, 511, 512, 1023, n - 1)] + [(1, 516, 517), (3, 0, 1)]
+    mtp = [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)]
+    for label, segments, page in (("dense prefill", _full(reqs), None), ("paged decode", decode, 64), ("paged multi-token decode", mtp, 16)):
+        reference = _dense(reqs, segments, d, dtype, page=page).launch()
+        masked = _dense(reqs, segments, d, dtype, page=page, key_mask=_causal_key_mask)
+        for plan in masked.plans:
+            _assert_rows_equal(reference, masked.launch(plan), f"{label}, plan {masked.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+@pytest.mark.parametrize("d", [128, 64])
+def test_key_mask_rows_keep_their_bits(d):
+    """Tree-shaped key masks (speculative verify): a row's bits depend only on its own key set, across phases, batch
+    composition, page size, every plan and CUDA graph replay, within the usual tolerance of FP64; a row with no visible
+    key stores O = +0 and Stats = -inf."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d)
+    kw = dict(key_mask=_tree_key_mask)
+    base = _dense(reqs, _full(reqs), d, dtype, **kw)
+    reference = base.launch()
+    keyless = reference.pop((2, 37))
+    assert torch.equal(_bits(keyless[0]), _bits(torch.zeros_like(keyless[0]))), "a keyless row's O is +0"
+    assert bool((keyless[1] == float("-inf")).all()), "a keyless row's Stats is -inf"
+    exact = _reference(reqs, d, key_mask=_tree_key_mask)
+    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
+    assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    reference[(2, 37)] = keyless
+    n = reqs[0][0].shape[0]
+    decode = [(0, p, p + 1) for p in (0, 63, 510, 511, 512, 1023, n - 1)] + [(1, 516, 517), (2, 37, 38), (3, 0, 1)]
+    mtp = [(0, 1020, 1025), (0, 509, 513), (1, 513, 517), (2, 34, 40)]
+    phases = {
+        "dense prefill, batch reversed": (_full(reqs)[::-1], None),
+        "prefill over paged K/V": (_full(reqs), 16),
+        "chunked prefill": ([(0, 0, 300), (0, 300, 512), (0, 512, 700), (0, 700, n)], None),
+        "paged decode": (decode, 64),
+        "paged decode, reversed": (decode[::-1], 8),
+        "paged multi-token decode": (mtp, 16),
+        "dense multi-token decode": (mtp, None),
+    }
+    names = set()
+    for label, (segments, page) in phases.items():
+        run = _dense(reqs, segments, d, dtype, page=page, **kw)
+        for plan in run.plans:
+            names.add(run.g.get_plan_name_at_index(plan).split("[")[0])
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+    assert {BI, BI + "_swap"} <= names, names
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        base.launch()
+        cuda_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cuda_graph, stream=stream):
+            base.g.execute(base.vp, base.ws)
+    base.out["o"].fill_(float("nan"))
+    cuda_graph.replay()
+    torch.cuda.synchronize()
+    _assert_rows_equal(reference, base.rows(), "CUDA graph replay")
+    # The mask buffer rewritten in place between replays (a captured verify step taking the next tree): the replay reads
+    # the new bits, here the causal pattern, and stores the unmasked causal graph's bytes.
+    walk = base.out["key_mask"].shape[-1] * 32
+    base.out["key_mask"].copy_(_key_mask_words(reqs, _full(reqs), _causal_key_mask, walk))
+    base.out["o"].fill_(float("nan"))
+    cuda_graph.replay()
+    torch.cuda.synchronize()
+    _assert_rows_equal(_dense(reqs, _full(reqs), d, dtype).launch(), base.rows(), "CUDA graph replay, mask rewritten in place")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+@pytest.mark.parametrize("d", [128, 256])
+def test_key_mask_with_a_sink_over_padded_queries(d):
+    """key_mask, a finite sink and padded query lengths on paged multi-token decode: every plan, the split ones whose
+    combine folds the sink and keeps the padded rows dead included, matches FP64; the keyless row stores O = +0 and the
+    sink logit as Stats."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, _lengths_for(d))
+    n0, n1 = _lengths_for(d)[:2]
+    sink = torch.linspace(-0.75, 0.9375, H_Q, device="cuda")
+    segments = [(0, n0 - 4, n0), (1, n1 - 2, n1), (2, 34, 40)]
+    run = _dense(reqs, segments, d, dtype, sink=sink, page=16, key_mask=_tree_key_mask)
+    splits = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) for plan in run.plans}
+    assert 1 in splits, splits
+    exact = _reference(reqs, d, sink=sink, key_mask=_tree_key_mask)
+    for plan in run.plans:
+        rows = run.launch(plan)
+        name = run.g.get_plan_name_at_index(plan)
+        o, st = rows[(2, 37)]
+        assert torch.equal(_bits(o), _bits(torch.zeros_like(o))), f"{name}: a keyless row's O is +0"
+        assert torch.equal(st, sink), f"{name}: a keyless row's Stats is its sink logit"
+        assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) < 2e-2, name
+        assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items()) < 1e-4, name
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+def test_key_mask_declines_thd_queries():
+    """key_mask serves dense or padded queries: a THD graph that binds one gets no plan from the note."""
+    dtype, d = torch.bfloat16, 128
+    g, vp = _graph(dtype), {}
+    q = g.tensor(dim=[2, H_Q, 300, d], stride=[300 * H_Q * d, d, H_Q * d, 1], data_type=_io(dtype))
+    _ragged(g, q, H_Q * d, [0, 300, 364], vp)
+    k, v = (g.tensor(dim=[2, H_KV, 300, d], stride=[300 * H_KV * d, d, H_KV * d, 1], data_type=_io(dtype)) for _ in range(2))
+    _ragged(g, k, H_KV * d, [0, 300, 364], vp)
+    _ragged(g, v, H_KV * d, [0, 300, 364], vp)
+    ql, kl = _lengths(g, [300, 64], vp), _lengths(g, [300, 64], vp)
+    words = torch.zeros(2, 1, 300, 12, dtype=torch.int32, device="cuda")
+    o, st = _sdpa(g, q, k, v, ql, kl, d, key_mask=g.tensor_like(words))
+    o.set_output(True).set_dim([2, H_Q, 300, d]).set_stride([300 * H_Q * d, d, H_Q * d, 1])
+    _ragged(g, o, H_Q * d, [0, 300, 364], vp)
+    st.set_output(True).set_dim([2, H_Q, 300, 1]).set_stride([300 * H_Q, 1, H_Q, 1]).set_data_type(cudnn.data_type.FLOAT)
+    _ragged(g, st, H_Q, [0, 300, 364], vp)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("note", [False, True])
+def test_key_mask_has_no_other_engine(note):
+    """key_mask is served by the SM100 / SM103 batch-invariant rows only: without the note, or on any other
+    architecture, the graph gets no plan (the backend has no field for it), rather than a plan that drops the mask."""
+    if note and _SM in (100, 103):
+        pytest.skip("the batch-invariant rows serve this graph")
+    dtype, d, s = torch.bfloat16, 128, 256
+    g = _graph(dtype)
+    q, k, v = (torch.randn(1, h, s, d, dtype=dtype, device="cuda") for h in (H_Q, H_KV, H_KV))
+    nodes = [g.tensor_like(t) for t in (q, k, v)]
+    words = torch.full((1, 1, s, s // 32), -1, dtype=torch.int32, device="cuda")
+    o, _ = g.sdpa(q=nodes[0], k=nodes[1], v=nodes[2], generate_stats=True, attn_scale=1.0 / math.sqrt(d), use_causal_mask=True, key_mask=g.tensor_like(words))
+    o.set_output(True)
+    if note:
+        g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
 
