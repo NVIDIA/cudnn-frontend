@@ -26,20 +26,9 @@ after the fold (the fixup applies it for the workspace split; the in-CTA fold af
 
 Each class has a biased variant (``BIAS_NOTE``): the bias of the output column, widened from bf16 to binary32 exactly, is
 added once with ``add.rn`` to the fully reduced accumulator before the single ``cvt.rn``; the fold is untouched.
-
-The block-scale fp8 class ``gemm.e4m3.kblock128`` (format key ``e4m3_bs``; :func:`flashinfer.gemm_fp8_nt_groupwise` with
-``scale_granularity_mnk = (1, 128, 128)``): the same e4m3 ``mma32`` step, but K is folded in blocks of ``BLOCK_K`` elements
-(one fp8 smem stage: 4 steps), each block an ``mma32`` fold from +0, and the block partials are folded in block order from +0
-with ``fma.rn(mul.rn(s_a[m, kb], s_b[n // SCALE_BLOCK_N, kb]), P_kb, acc)``: A's fp32 scale of the row's 1x128 block and B's
-fp32 scale of the 128x128 weight block, leaves of the fold (:func:`reduction_blockscale`). No chain scalar (the conversion
-alone), no split variant. A different term from the per-tensor fp8 fold at every K (Lean ``kblock128_ne_kfold32``).
 """
 
 from __future__ import annotations
-
-FP8_BLOCKSCALE_FMTS = ("e4m3_bs",)
-
-BLOCK_K = 128  # elements of K per scale block: the class constant (scale_granularity_mnk = (1, 128, 128))
 
 NVFP4_FMTS = ("nvfp4", "nvfp4_k128")
 
@@ -67,7 +56,6 @@ MMA_K_OF = {
     "mxfp4_k128": 128,
     "mxfp4w8a": 32,
     "mxfp4w8a_k64": 64,
-    "e4m3_bs": 32,
 }
 
 MMA_OP_OF = {
@@ -82,7 +70,6 @@ MMA_OP_OF = {
     "mxfp4_k128": "mma_mxfp4_k128",
     "mxfp4w8a": "mma_mxfp4w8a_k32",
     "mxfp4w8a_k64": "mma_mxfp4w8a_k64",
-    "e4m3_bs": "mma_fp8_k32",
 }
 
 ELEM_BITS_OF = {
@@ -97,7 +84,6 @@ ELEM_BITS_OF = {
     "mxfp4_k128": 4,
     "mxfp4w8a": 8,
     "mxfp4w8a_k64": 8,
-    "e4m3_bs": 8,
 }
 
 A_ELEM_BITS_OF = dict(ELEM_BITS_OF)
@@ -116,7 +102,6 @@ MMA_RATE_OF = {
     "mxfp4_k128": 4.0,
     "mxfp4w8a": 2.0,  # the mixed step runs on the ``kind::mxf8f6f4`` pipeline: the 8-bit kind's rate
     "mxfp4w8a_k64": 2.0,
-    "e4m3_bs": 2.0,
 }
 
 SF_VEC = {

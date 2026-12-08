@@ -15,7 +15,7 @@ from typing import Dict, Optional, Tuple
 
 from cudnn.gemm.batch_invariant._heuristic import CONSTANTS, PART_TABLE, decode_sane as decode_sane, hbm_traffic
 from cudnn.moe.batch_invariant._gemm.generator import Knobs
-from cudnn.moe.batch_invariant._gemm.spec import A_ELEM_BITS_OF, B_ELEM_BITS_OF, BLOCK_K, FP8_BLOCKSCALE_FMTS, MMA_K_OF, MMA_RATE_OF
+from cudnn.moe.batch_invariant._gemm.spec import A_ELEM_BITS_OF, B_ELEM_BITS_OF, MMA_K_OF, MMA_RATE_OF
 
 FAMILY_OF_CC = {(10, 0): "sm_100", (10, 3): "sm_103", (10, 7): "sm_107"}
 
@@ -101,24 +101,6 @@ def estimate_cycles(
     a_bytes = rows * kk * ea / (cn ** p["mcast_pow"])
     b_bytes = tn * kk * eb / (cm ** p["mcast_pow"]) / b_eff
     step = max(mma_cycles, (a_bytes + b_bytes) / part.load_bytes_per_clk) + p["step_floor"]
-    if in_fmt in FP8_BLOCKSCALE_FMTS:
-        # the block-scale class promotes every accumulator element of the CTA tile once per K block (two promotion warpgroups:
-        # a TMEM read and a packed fma per element pair) and ends every block in an accumulator hand-off: the promotion warps
-        # wait for the stage, load it, fold, fence and release it before the MMA warp may reuse it. The pass is one more
-        # per-k-step term next to the MMA and the operand traffic: a fixed hand-off chain (its latency does not shrink with
-        # the tile, so at decode every tile of one wave costs the same per block and the narrowest one-wave tile wins) plus
-        # the tile's bytes at the pass rate. In the 2-CTA pair the stage is released by both CTAs' promotion warps and the
-        # leader's MMA waits for the peer's arrive across the cluster, so the pair's chain is longer by that remote arrive.
-        handoff = p["promote_handoff_clk"] + (p["promote_pair_clk"] if k.use_2cta_instrs else 0.0)
-        promote = (handoff + rows * tn * 4.0 / p["promote_bytes_per_clk"]) / (BLOCK_K // kk)
-        step = (
-            max(
-                mma_cycles,
-                (a_bytes + b_bytes) / part.load_bytes_per_clk,
-                promote,
-            )
-            + p["step_floor"]
-        )
     body = waves * max(ksteps * step, epi_tile_cycles)
     active = ctas_m * n_tiles * items * k.cluster_k
     l2_total = active * ksteps * (a_bytes + b_bytes) / (part.load_bytes_per_clk * sms * p["l2_frac"])
@@ -171,8 +153,6 @@ def estimate_cycles(
             t *= p["sw_gain"] if (waves > 1 and min(m_tiles, n_tiles) >= 8) else p["sw_pen"]
             if axis % sw:
                 t *= p["sw_partial"]
-    if k.use_2cta_instrs and in_fmt not in FP8_BLOCKSCALE_FMTS:
-        # the pair's halved per-CTA issue; not for the block-scale class, whose pair runs its promotion in lockstep (the
-        # accumulator hand-off above is pair-wide: the block cannot be shorter than either CTA's promotion pass)
+    if k.use_2cta_instrs:
         t *= p["two_cta"]
     return t

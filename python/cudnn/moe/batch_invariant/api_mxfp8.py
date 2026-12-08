@@ -107,7 +107,7 @@ def padded_sf_cols(K: int) -> int:
 
 def check_shape_mxfp8(H: int, I: int, E: int, k: Optional[int] = None, gated: bool = True) -> None:
     """The complete acceptance rule of the class on ``(H, I, E, k)``; anything else raises
-    :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`. Everything else about a shape (the padded group
+    :class:`cudnn.moe.batch_invariant._support.BatchInvariantUnsupportedError`. Everything else about a shape (the padded group
     layout, the tile scheduler, the records, the per-expert tensor maps) is a placement.
 
     * ``H`` and ``I`` positive multiples of 32: whole 32-element scale blocks of the quantized ``x`` (K = H), of the
@@ -604,8 +604,14 @@ def fused_moe_mxfp8(
     mixed = getattr(w, "pair", None) is not None
     name = "fused_moe_mxfp4w8a" if mixed else "fused_moe_mxfp8"
     if isinstance(x, torch.Tensor):
-        if x.dtype != torch.bfloat16 or x.dim() != 2 or x.shape[1] != H:
-            raise TypeError(f"{name}: x must be a bf16 [T, {H}] or the quantized pack (xq, xsf)")
+        if x.dtype != torch.bfloat16 or x.dim() != 2 or x.stride(1) != 1 or (x.shape[0] > 1 and x.stride(0) % 8) or x.shape[1] != H:
+            raise TypeError(f"{name}: x must be a row-major, 16-byte-aligned bf16 [T, {H}] or the quantized pack (xq, xsf)")
+        if x.shape[0] > 0 and x.data_ptr() % 16:
+            raise unsupported(
+                w.pair.cls if mixed else CLASS,
+                "bf16 rows at a storage offset that is not a multiple of 16 bytes",
+                "16-byte aligned rows (the kernels' vector loads and TMA boxes)",
+            )
         dev, T = x.device, x.shape[0]
         if T:
             xq, xsf = quantize_activations_mxfp8(x)
@@ -615,8 +621,8 @@ def fused_moe_mxfp8(
     else:
         xq, xsf = x
         dev, T = xq.device, xq.shape[0]
-    if xq.dtype != torch.float8_e4m3fn or tuple(xq.shape) != (T, H):
-        raise TypeError(f"{name}: xq must be an e4m3 [T, {H}]")
+    if xq.dtype != torch.float8_e4m3fn or tuple(xq.shape) != (T, H) or not xq.is_contiguous():
+        raise TypeError(f"{name}: xq must be a contiguous e4m3 [T, {H}]")
     xsf8 = _bytes(xsf, "xsf")
     if T == 0 and xsf8.numel() == 0:
         xsf8 = xsf8.reshape(0, H // BLOCK)  # the empty pack: no scale byte, whatever its shape

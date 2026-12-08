@@ -43,6 +43,7 @@ import cutlass.cute as cute
 
 from cutlass import Boolean, Int32, Uint32
 
+from cudnn._cutlass_compat import SmemAllocator
 from cudnn.moe.batch_invariant import _compile as jit
 import torch
 
@@ -138,7 +139,7 @@ class PlanKernel:
         classes' plan + quantizer launch (:class:`.blocks.fp8bs_small.PlanQuantKernel`) in its first ``E`` CTAs."""
         warp = tidx // LANES
         lane = cute.arch.lane_idx()
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         hist = smem.allocate_tensor(Int32, cute.make_layout((MAX_E,)), byte_alignment=16)
         s_off = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)
         s_pre = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)
@@ -263,7 +264,7 @@ class PlanBlocksKernel:
         warp = tidx // LANES
         lane = cute.arch.lane_idx()
         cute.arch.griddepcontrol_wait()  # no trigger: the dependent is a one-wave grid whose waiting CTAs would crowd this one out
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         wcnt = smem.allocate_tensor(Int32, cute.make_layout((PLAN_WARPS * MAX_E,)), byte_alignment=16)
         base_w = b * PLAN_BLOCK + warp * (PLAN_IDS_PER_THREAD * LANES)
         # the lane's ids first, every load in flight together (one memory latency per CTA instead of one per chunk)
@@ -366,7 +367,7 @@ class PlanFinishKernel:
         b, _, _ = cute.arch.block_idx()
         warp = tidx // LANES
         cute.arch.griddepcontrol_wait()  # no trigger: the dependent is a one-wave grid whose waiting CTAs would crowd this one out
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         hist = smem.allocate_tensor(Int32, cute.make_layout((MAX_E,)), byte_alignment=16)
         pre_b = smem.allocate_tensor(Int32, cute.make_layout((MAX_E,)), byte_alignment=16)
         s_off = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)

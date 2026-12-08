@@ -5,19 +5,17 @@
 """Compile wrapper for the grouped GEMM bodies, every operand format: one TVM-FFI object per (knobs, chain[, packing]) with
 dynamic Tk, N, K and E, the chain naming its operand format (``bf16`` for the bf16 classes' :class:`GroupedChain`, ``e4m3``
 for the fp8 per-tensor classes' :class:`Fp8Chain`, the NVFP4 instruction classes for :class:`W4A4Chain`, the MXFP8 ones
-for :class:`.epilogue_mx.MxChain`, ``e4m3_bs`` for the block-scale fp8 classes' :class:`.epilogue_fp8bs.Fp8BsChain`,
-which also carries the scale block and the weight interleave), the output format
-and the parameters; cache module ``batch_invariant_moe`` in FlashInfer's CuTe-DSL disk cache (this file, the routing,
+for :class:`.epilogue_mx.MxChain`), the output format
+and the parameters; cache module ``bi_moe`` in cuDNN Frontend's compiled cache (this file, the routing,
 permutation, combine and scatter kernels are its roots; the bodies of every format are one source closure, so an edit to
 any moves every object's key). The persistent grid is a dynamic ``Int32`` argument of the compiled kernel
 (``GRID_PLACEHOLDER`` at compile time; the launch passes the device's co-resident cluster count,
-``flashinfer.gemm.batch_invariant.api.persistent_clusters``), so one object serves every grid. The chain's declared operands
+``cudnn.moe.batch_invariant._hardware.persistent_clusters``), so one object serves every grid. The chain's declared operands
 select the bodies' entry: the plain one (``kernel(a3, b3, out2, counts, grid)``), ``with_scales`` (``kernel(a3, b3, out2,
 counts, alpha, sa, si, grid)``), ``block_scaled`` (``kernel(a3, b3, sfa, sfb, out2, counts, alpha, pts, grid)``),
 ``block_scaled_static`` (``kernel(a3, b3, sfa, sfb, out2, out_sf, counts, alpha, pts, aux, grid)``), or the MX chains'
 ``block_scaled_plain`` (``kernel(a3, b3, sfa, sfb, out2, counts, rows_sf, grid)``) and ``block_scaled_quant`` (``kernel(a3,
-b3, sfa, sfb, out2, out_sf, counts, rows_sf, grid)``: the fused requantization's codes and scale bytes); the block-scale fp8
-chains take the same two entries with their fp32 block scales (``rows_sf`` unread; ``out_sf`` the fp32 scales).
+b3, sfa, sfb, out2, out_sf, counts, rows_sf, grid)``: the fused requantization's codes and scale bytes).
 """
 
 from __future__ import annotations
@@ -25,7 +23,7 @@ from __future__ import annotations
 import dataclasses
 
 
-from typing import Any, Callable, TypeGuard, Union
+from typing import Any, Callable, Union
 
 import cutlass
 
@@ -38,9 +36,8 @@ import torch
 
 from cudnn.gemm.batch_invariant._quantized.operands import ALIGN, IN_DT, OUT_DT
 from cudnn.moe.batch_invariant._gemm.generator import TILES_N, Knobs
-from cudnn.moe.batch_invariant._gemm.spec import A_ELEM_BITS_OF, BLOCK_K, B_ELEM_BITS_OF, BLOCK_SCALED, SF_ATOM_KBLOCKS, SF_ATOM_ROWS, SF_VEC, k_granule
+from cudnn.moe.batch_invariant._gemm.spec import A_ELEM_BITS_OF, B_ELEM_BITS_OF, BLOCK_SCALED, SF_ATOM_KBLOCKS, SF_ATOM_ROWS, SF_VEC, k_granule
 from cudnn.moe.batch_invariant.blocks.epilogue import GROUP, OUT_FMTS_W4A4, GroupedChain, GroupedEpilogueBlock, Mxfp4Chain, W4A4Chain
-from cudnn.moe.batch_invariant.blocks.epilogue_fp8bs import IN_FMT_BS, Fp8BsChain
 from cudnn.moe.batch_invariant.blocks.epilogue_mx import MX_OUT_FMTS, MxChain
 from cudnn.moe.batch_invariant.blocks.kernel import CHAINS, GROUP_ALIGN, GroupedBlockGemm
 from cudnn.moe.batch_invariant.blocks.operands import PACKINGS
@@ -56,10 +53,9 @@ OUT_DT_OF = dict(
     e4m3=cutlass.Uint8,
     mxfp8=cutlass.Uint8,
     nvfp4=cutlass.Uint8,
-    e4m3bs=cutlass.Uint8,
 )
 
-OUT_ALIGN_OF = dict(ALIGN, mxfp8=32, nvfp4=32, e4m3bs=16)
+OUT_ALIGN_OF = dict(ALIGN, mxfp8=32, nvfp4=32)
 
 SF_BUFFER_DIVISIBILITY = SF_ATOM_ROWS * SF_ATOM_KBLOCKS
 
@@ -94,11 +90,6 @@ def fmt_tag(in_fmt: str) -> str:
 
 def _is_block_scaled(chain: GroupedEpilogueBlock) -> bool:
     return chain.in_fmt in BLOCK_SCALED
-
-
-def _is_promoted(chain: GroupedEpilogueBlock) -> TypeGuard[Fp8BsChain]:
-    """The block-scale fp8 chains (:class:`.epilogue_fp8bs.Fp8BsChain`): the promoted operand block."""
-    return chain.in_fmt == IN_FMT_BS
 
 
 def blockscaled_k_align(in_fmt: str) -> int:
@@ -171,7 +162,7 @@ def can_implement_grouped(
     elif knobs.tile_n not in TILES_N:
         return False
     if not chain.record_ok(knobs):
-        return False  # the chain's own record rule (the block-scale fp8 chains' promotion tiles)
+        return False
     return _operands_ok(chain, N, K, E)
 
 
@@ -187,63 +178,6 @@ def _fakes(chain: GroupedEpilogueBlock, packing: str = "dense"):
     sym_no = cute.sym_int(32, divisibility=oal)
     c_fake = cute.runtime.make_fake_tensor(Int32, (sym_e,), (1,), assumed_align=4)
     f = dict(counts=c_fake, scales=())
-    if _is_promoted(chain):
-        # the block-scale fp8 operands: e4m3 elements, K in whole smem stages, N in whole scale blocks; the fp32 block scales
-        # of the rows (any strides) and of the experts (K-contiguous); the fused requantization's fp32 scale output
-        sym_r, sym_m = cute.sym_int(32), cute.sym_int(32)
-        sym_n = cute.sym_int(32, divisibility=chain.block)
-        sym_k = cute.sym_int(32, divisibility=BLOCK_K)
-        sym_kb, sym_nb, sym_ob = cute.sym_int(32), cute.sym_int(32), cute.sym_int(32)
-
-        def rows3(sym_rows):
-            return cute.runtime.make_fake_tensor(
-                in_dt,
-                (sym_rows, sym_k, 1),
-                (cute.sym_int64(divisibility=al), 1, cute.sym_int64(divisibility=al)),
-                assumed_align=16,
-            )
-
-        f["a"], f["rows"] = rows3(sym_m), rows3(sym_r)
-        f["b"] = cute.runtime.make_fake_tensor(
-            in_dt,
-            (sym_n, sym_k, sym_e),
-            (cute.sym_int64(divisibility=al), 1, cute.sym_int64(divisibility=al)),
-            assumed_align=16,
-        )
-        f["sfa"] = cute.runtime.make_fake_tensor(
-            Float32,
-            (sym_m, sym_kb),
-            (cute.sym_int64(), cute.sym_int64()),
-            assumed_align=4,
-        )
-        f["sfb"] = cute.runtime.make_fake_tensor(
-            Float32,
-            (sym_e, sym_nb, sym_kb),
-            (cute.sym_int64(), cute.sym_int64(), 1),
-            assumed_align=4,
-        )
-        f["out"] = cute.runtime.make_fake_tensor(
-            out_dt,
-            (sym_m, sym_no),
-            (cute.sym_int64(divisibility=oal), 1),
-            assumed_align=16,
-        )
-        f["out_sf"] = cute.runtime.make_fake_tensor(Float32, (sym_ob, cute.sym_int(32)), (cute.sym_int64(), 1), assumed_align=4)
-        # the gather form's unpermuted rows and their scales (any strides), the plan's row map
-        f["x"] = cute.runtime.make_fake_tensor(
-            in_dt,
-            (sym_r, sym_k),
-            (cute.sym_int64(divisibility=al), 1),
-            assumed_align=16,
-        )
-        f["sfa_u"] = cute.runtime.make_fake_tensor(
-            Float32,
-            (sym_r, sym_kb),
-            (cute.sym_int64(), cute.sym_int64()),
-            assumed_align=4,
-        )
-        f["src"] = cute.runtime.make_fake_tensor(Int32, (cute.sym_int(32),), (1,), assumed_align=16)
-        return f
     if _is_block_scaled(chain):
         dense_a = packing == "dense"
         sym_m = cute.sym_int(32) if dense_a else cute.sym_int(32, divisibility=GROUP_ALIGN)
@@ -351,9 +285,9 @@ def compile_grouped_fn(cfg: Knobs, chain: GroupedEpilogueBlock, packing: str = "
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         grid = GRID_PLACEHOLDER  # a dynamic argument of the kernel: the launch passes the device's value
         body = GroupedBlockGemm(cfg, chain, packing=packing)
-        if _is_block_scaled(chain) or _is_promoted(chain):
-            if isinstance(chain, (MxChain, Mxfp4Chain)) or _is_promoted(chain):
-                # the MX chains (MXFP8, MXFP4) and the block-scale fp8 chains: no operand beyond the output (the quantising chain
+        if _is_block_scaled(chain):
+            if isinstance(chain, (MxChain, Mxfp4Chain)):
+                # the MX chains (MXFP8, MXFP4): no operand beyond the output (the quantising chain
                 # writes its scales as a second output); the W4A4 unscaled oracle keeps ``block_scaled`` (alpha / pts unread)
                 if chain.quant:
                     return jit.compile_cached(
@@ -466,7 +400,6 @@ def get_compiled_grouped(
         packing,
         chain,
     )
-    assert not isinstance(chain, Fp8BsChain) or packing == "dense", chain
     return compile_grouped_fn(cfg, chain, packing)(kernel_name(cfg, chain, packing=packing))
 
 
@@ -674,27 +607,9 @@ def compile_swapped_fn(
                 symbol="bi_moe",
                 options=jit.compile_options(torch.cuda.current_device()),
             )
-        if _is_promoted(chain) and gather:
-            # the block-scale fp8 gather form: the unpermuted rows and scales through the plan's map (the bf16 / f32 chains)
-            return jit.compile_cached(
-                body.promoted_gathered,
-                f["x"],
-                f["sfa_u"],
-                f["src"],
-                Int32(1),
-                f["b"],
-                f["sfb"],
-                f["out"],
-                f["counts"],
-                grid,
-                stream_fake,
-                cache_key="bi_moe_v1_" + cache_name,
-                symbol="bi_moe",
-                options=jit.compile_options(torch.cuda.current_device()),
-            )
-        if _is_block_scaled(chain) or _is_promoted(chain):
-            if isinstance(chain, (MxChain, Mxfp4Chain)) or _is_promoted(chain):
-                # the MX and the block-scale fp8 chains' entries; the W4A4 unscaled oracle keeps ``block_scaled`` (alpha / pts unread)
+        if _is_block_scaled(chain):
+            if isinstance(chain, (MxChain, Mxfp4Chain)):
+                # the MX chains' entries; the W4A4 unscaled oracle keeps ``block_scaled`` (alpha / pts unread)
                 if chain.quant:
                     return jit.compile_cached(
                         body.block_scaled_quant,

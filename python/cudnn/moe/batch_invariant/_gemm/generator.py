@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from cudnn.quantize.batch_invariant import canon
-from cudnn.moe.batch_invariant._gemm.spec import BLOCK_SCALED, ELEM_BITS_OF, FP8_BLOCKSCALE_FMTS, MMA_K_OF, MMA_OP_OF, MX_MIXED_FMTS, SF_FMT, SF_VEC, k_steps
+from cudnn.moe.batch_invariant._gemm.spec import BLOCK_SCALED, ELEM_BITS_OF, MMA_K_OF, MMA_OP_OF, MX_MIXED_FMTS, SF_FMT, SF_VEC, k_steps
 
 MMA_K_BLOCKS = 4  # instruction K-steps per smem stage: the static inner radix of the mainloop's blocked fold
 
@@ -89,16 +89,11 @@ CTA_CHUNKS_MAX_TN = {
     "mxfp4_k128": 256,
     "mxfp4w8a": 192,
     "mxfp4w8a_k64": 256,
-    "e4m3_bs": 128,
 }
 
 TILES_N_BLOCKSCALED = (64, 128, 192, 256)
 
 TILES_M_BLOCKSCALED = {False: (128,), True: (256,)}
-
-TILES_N_FP8BS = (16, 32, 64, 128, 256)
-
-TILES_M_FP8BS = TILES_M_BLOCKSCALED
 
 MAX_CLUSTER_DIM_BLOCKSCALED = 4
 
@@ -192,16 +187,6 @@ class Knobs:
             and self.use_tma_store
             and (self.k_block == 0 or self.k_block in K_BLOCK_VALUES.get(in_fmt, ()))
         )
-        if in_fmt in FP8_BLOCKSCALE_FMTS:
-            return (
-                ok
-                and self.tile_m in TILES_M_FP8BS[two]
-                and self.tile_n in TILES_N_FP8BS
-                and (self.tile_n >= 32 or not two)
-                and self.cluster_k == 1
-                and not self.swap_ab
-                and not self.cta_chunks
-            )
         if in_fmt in BLOCK_SCALED:
             tm_ok = self.tile_m in TILES_M_BLOCKSCALED[two] or (self.b_reuse and in_fmt in BREUSE_FMTS and two and not self.swap_ab and self.cluster_k == 1)
             ok = ok and tm_ok and cm <= MAX_CLUSTER_DIM_BLOCKSCALED and cn <= MAX_CLUSTER_DIM_BLOCKSCALED and self.cluster_k in CLUSTER_K

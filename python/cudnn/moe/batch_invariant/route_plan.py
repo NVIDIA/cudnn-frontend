@@ -31,6 +31,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int16, Int32, Uint32
 
+from cudnn._cutlass_compat import SmemAllocator
 from cudnn.quantize.batch_invariant import canon
 from . import _compile as jit
 from cudnn.quantize.batch_invariant.fp_interface.cute import get_cutlass_dtype
@@ -134,7 +135,7 @@ class RoutePlanKernel:
         warp = tidx // LANES
         lane = cute.arch.lane_idx()
         cute.arch.griddepcontrol_wait()
-        smem = cutlass.utils.SmemAllocator()
+        smem = SmemAllocator()
         s_exp = smem.allocate_tensor(Int32, cute.make_layout((ROUTE_PLAN_MAX_SLOTS,)), byte_alignment=16)
         hist = smem.allocate_tensor(Int32, cute.make_layout((MAX_E,)), byte_alignment=16)
         s_off = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)

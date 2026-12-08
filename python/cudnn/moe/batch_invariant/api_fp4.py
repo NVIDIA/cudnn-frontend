@@ -667,9 +667,8 @@ def gather_sf_layout(
     """The layout of a scale operand of ``T`` rows of ``K`` elements: ``layout`` names it (``"128x4"`` / ``"linear"``, a tensor
     named linear with another shape refused); otherwise the shape does where it can -- a tensor that is not a 2-D
     ``[T, K / block]`` is the flat 128x4 buffer, a 2-D ``[T, K / block]`` tensor the linear layout, unless the swizzled buffer
-    has that shape too (:func:`sf_layouts_collide`), which is refused: the caller names the layout
-    (``QuantConfig(swizzled_scale_factors=...)`` through the layer, ``sf_layout`` on the op) or flattens the quantizer's
-    buffer. An empty pack (``T == 0``) is the 128x4 buffer of no rows: the two layouts are one empty buffer."""
+    has that shape too (:func:`sf_layouts_collide`), which is refused: the caller names ``sf_layout`` on the op or flattens the
+    quantizer's buffer. An empty pack (``T == 0``) is the 128x4 buffer of no rows: the two layouts are one empty buffer."""
     if layout is not None:
         if layout not in SF_LAYOUTS:
             raise ValueError(f"sf_layout must be one of {SF_LAYOUTS}, not {layout!r}")
@@ -677,7 +676,7 @@ def gather_sf_layout(
             raise unsupported(
                 cls,
                 f"scale factors of shape {tuple(a_sf.shape)} for {T} rows named linear",
-                f"the linear [{T}, {K // block}] layout (QuantConfig(swizzled_scale_factors=False) through the layer, " "sf_layout='linear' on the op)",
+                f"the linear [{T}, {K // block}] layout (sf_layout='linear')",
             )
         return layout
     if T == 0 or a_sf.dim() != 2 or tuple(a_sf.shape) != (T, K // block):
@@ -686,9 +685,8 @@ def gather_sf_layout(
         raise unsupported(
             cls,
             f"scale factors of shape {tuple(a_sf.shape)} for {T} rows without a named layout",
-            "the layout named by the caller: the quantizer's 128x4 buffer flattened, or QuantConfig(swizzled_scale_factors="
-            "True / False) through the layer and sf_layout='128x4' / 'linear' on the op (at a row count that is a multiple "
-            "of 128 the swizzled buffer and the linear layout have the same shape)",
+            "the layout named by the caller: the quantizer's 128x4 buffer flattened, or sf_layout='128x4' / 'linear' "
+            "(at a row count that is a multiple of 128 the swizzled buffer and the linear layout have the same shape)",
         )
     return "linear"
 
@@ -811,15 +809,24 @@ def _device_key(device) -> str:
 
 
 def _const(cache: Dict, key, fill, device: torch.device) -> torch.Tensor:
-    """A constant operand of the kernels, cached per device: built on the host (``fill(cpu)``) and copied with a blocking copy,
-    so its bytes are on the device before the call returns and any stream may read it -- a captured call too (no node in the
-    graph). First met under CUDA graph capture it is a device fill (``fill(device)``): a graph-pool allocation whose fill runs
-    only at replay, so it serves that capture alone and is not cached (as the bf16 op's ``_const``)."""
+    """A constant operand of the kernels, cached per device: filled on the device and ordered across streams through
+    ``cudnn.frost.init_order``. First met under CUDA graph capture it is a device fill (``fill(device)``): a graph-pool
+    allocation whose fill runs only at replay, so it serves that capture alone and is not cached (as the bf16 op's ``_const``)."""
+    from cudnn.frost import init_order
+
+    d = torch.device(device)
+    resolved = torch.device("cuda", torch.cuda.current_device() if d.index is None else d.index) if d.type == "cuda" else d
+    pending = init_order.pending_of(resolved) if resolved.type == "cuda" else None
     t = cache.get(key)
     if t is None:
-        if torch.cuda.is_current_stream_capturing():
-            return fill(device)
-        t = cache[key] = fill(torch.device("cpu")).to(device)
+        if resolved.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return fill(resolved)
+        t = fill(resolved)
+        if pending is not None:
+            init_order.record(pending, (t,))
+        cache[key] = t
+    if pending:
+        init_order.order_behind(pending, torch.cuda.current_stream(resolved), (init_order.span(t),))
     return t
 
 
@@ -979,17 +986,17 @@ def _input(w: MoEWeightsFp4, x, gs_inv, dev_hint=None, sf_layout: Optional[str] 
     pair, H = w.pair, w.hidden_size
     op = f"fused_moe_{pair.name}"
     if isinstance(x, torch.Tensor):
-        if x.dtype != torch.bfloat16 or x.dim() != 2 or x.stride(1) != 1 or x.stride(0) % 8:
+        if x.dtype != torch.bfloat16 or x.dim() != 2 or x.stride(1) != 1 or (x.shape[0] > 1 and x.stride(0) % 8):
             raise TypeError(f"{op}: x must be a row-major, 16-byte-aligned bf16 [T, H] or a quantized pack")
         if x.shape[1] != H:
             raise ValueError(f"{op}: x has H = {x.shape[1]}, the weights H = {H}")
-        x = x.contiguous()
-        if x.data_ptr() % 16:
+        if x.shape[0] > 0 and x.data_ptr() % 16:
             raise unsupported(
                 pair.cls,
                 "bf16 rows at a storage offset that is not a multiple of 16 bytes",
                 "16-byte aligned rows (the kernels' vector loads and TMA boxes)",
             )
+        x = x.contiguous()
         return x.shape[0], x.device, x, None, None, None, "128x4", False
     if pair.scaled:
         x4, x_sf, x_pts = x
@@ -1000,20 +1007,27 @@ def _input(w: MoEWeightsFp4, x, gs_inv, dev_hint=None, sf_layout: Optional[str] 
         x_pts = None
     T = x4.shape[0]
     sf_src = gather_sf_layout(x_sf, T, H, pair.block, sf_layout, pair.cls)
-    x_sf = x_sf.contiguous().reshape(-1)
+    if sf_src == "128x4" and x_sf.dim() == 2:
+        pcols = pair.sf_cols(H)
+        if x_sf.shape[1] != pcols or x_sf.shape[0] * pcols < pair.sf_numel(T, H):
+            raise TypeError(f"{op}: 2-D 128x4 x_sf must have {pcols} scale columns and at least {pair.sf_numel(T, H) // pcols} rows, got {tuple(x_sf.shape)}")
+    elif sf_src == "128x4" and x_sf.dim() != 1:
+        raise TypeError(f"{op}: 128x4 x_sf must be a 1-D byte buffer or a 2-D (padded_rows, {pair.sf_cols(H)}) view, got {tuple(x_sf.shape)}")
     unit_pts = x_pts is None
     if (
         x4.dtype != torch.uint8
         or tuple(x4.shape) != (T, H // 2)
         or not x4.is_contiguous()
         or x_sf.dtype != torch.uint8
+        or not x_sf.is_contiguous()
         or (sf_src == "128x4" and x_sf.numel() < pair.sf_numel(T, H))
         or (not unit_pts and (tuple(x_pts.shape) != (T,) or x_pts.dtype != torch.float32))
     ):
         raise TypeError(
-            f"{op}: the quantized pack is (x4 [T, H/2] uint8, x_sf 128x4 uint8 of >= sf_numel(T, H) bytes or the linear "
+            f"{op}: the quantized pack is (x4 [T, H/2] uint8, contiguous x_sf 128x4 uint8 of >= sf_numel(T, H) bytes or the linear "
             f"[T, H/{pair.block}] bytes" + (", x_pts [T] f32 or None)" if pair.scaled else ")")
         )
+    x_sf = x_sf.reshape(-1)
     if x4.data_ptr() % 16 or x_sf.data_ptr() % 16:
         raise unsupported(
             pair.cls,

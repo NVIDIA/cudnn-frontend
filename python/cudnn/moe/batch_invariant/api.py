@@ -17,7 +17,25 @@ def _device(device):
     return torch.cuda.device(device)
 
 
-def prepare_batch_invariant_moe_weights(fc1, fc2, *, recipe, gated=True, activation=None, activation_params=(), **recipe_options):
+def _is_strict_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def prepare_batch_invariant_moe_weights(
+    fc1,
+    fc2,
+    *,
+    recipe,
+    gated=True,
+    activation=None,
+    activation_params=(),
+    hidden_states_scale_global=None,
+    intermediate_scale_global=None,
+    global_scales=None,
+    intermediate="per_token",
+    intermediate_scales=None,
+    device=None,
+):
     """Prepare expert weights for reuse across batches. fc1 is [E, 2I, H] (up then gate) or [E, I, H], fc2 is [E, H, I].
 
     recipe is bf16, fp8_per_tensor, nvfp4, mxfp4, or mxfp4_mxfp8 (weight then activation).
@@ -28,6 +46,8 @@ def prepare_batch_invariant_moe_weights(fc1, fc2, *, recipe, gated=True, activat
     """
     if recipe not in ("bf16", "fp8_per_tensor", "nvfp4", "mxfp4", "mxfp4_mxfp8"):
         raise ValueError(f"unsupported MoE recipe {recipe!r}")
+    if not isinstance(fc1, torch.Tensor) or not isinstance(fc2, torch.Tensor):
+        raise TypeError("fc1 and fc2 must be torch.Tensor expert weights")
     if fc1.ndim != 3 or fc2.ndim != 3 or min(fc1.shape) <= 0 or min(fc2.shape) <= 0:
         raise ValueError("fc1 and fc2 must be nonempty rank-three expert weights")
     if gated and fc1.shape[1] % 2:
@@ -35,23 +55,38 @@ def prepare_batch_invariant_moe_weights(fc1, fc2, *, recipe, gated=True, activat
     fp4 = recipe in ("nvfp4", "mxfp4", "mxfp4_mxfp8")
     if fc1.device != fc2.device:
         raise ValueError("fc1 and fc2 must be on the same device")
-    device = recipe_options.get("device", fc1.device) if fp4 else fc1.device
-    with _device(device):
+    if not fp4 and device is not None:
+        raise ValueError("device option applies only to FP4 recipes")
+    if recipe != "fp8_per_tensor" and (hidden_states_scale_global is not None or intermediate_scale_global is not None):
+        raise ValueError("hidden_states_scale_global and intermediate_scale_global apply only to fp8_per_tensor")
+    if recipe != "nvfp4" and (intermediate != "per_token" or intermediate_scales is not None or global_scales is not None):
+        raise ValueError("intermediate, intermediate_scales and global_scales apply only to nvfp4")
+    if recipe == "fp8_per_tensor" and (hidden_states_scale_global is None or intermediate_scale_global is None):
+        raise ValueError("fp8_per_tensor requires hidden_states_scale_global and intermediate_scale_global")
+    pack_device = fc1.device if device is None else torch.device(device)
+    with _device(pack_device):
         common = dict(gated=gated, act=activation, params=activation_params)
         if recipe == "bf16":
             from ._bf16 import MoEWeights
 
-            return MoEWeights.prepare(fc1, fc2, **common, **recipe_options)
+            return MoEWeights.prepare(fc1, fc2, **common)
         if recipe == "fp8_per_tensor":
             from .api_fp8 import MoEWeightsE4M3
 
-            return MoEWeightsE4M3.prepare(fc1, fc2, **common, **recipe_options)
+            return MoEWeightsE4M3.prepare(fc1, fc2, hidden_states_scale_global, intermediate_scale_global, **common)
         from .api_fp4 import MoEWeightsFp4, MXFP4, MXFP4W8A, NVFP4
 
         pair = {"nvfp4": NVFP4, "mxfp4": MXFP4, "mxfp4_mxfp8": MXFP4W8A}[recipe]
-        if not pair.scaled and {"intermediate", "intermediate_scales", "global_scales"}.intersection(recipe_options):
-            raise ValueError("intermediate and global scales apply only to NVFP4")
-        return MoEWeightsFp4.prepare(pair, fc1, fc2, **common, **recipe_options)
+        return MoEWeightsFp4.prepare(
+            pair,
+            fc1,
+            fc2,
+            **common,
+            global_scales=global_scales,
+            intermediate=intermediate,
+            intermediate_scales=intermediate_scales,
+            device=device,
+        )
 
 
 def _route_logits(logits, k, method, bias, factor, weights, offset):
@@ -104,25 +139,36 @@ def _inputs(x, weights, kind, ids, scales, packed, logits, k, method, bias, fact
     hidden = tensor.shape[1] * (2 if tensor.dtype == torch.uint8 else 1)
     if hidden != weights.hidden_size:
         raise ValueError("input hidden size must match the prepared weights")
-    if isinstance(x, tuple) and any(t is not None and t.device != tensor.device for t in x):
-        raise ValueError("activation scales must be on the input device")
+    if isinstance(x, tuple) and any(t is not None and (not isinstance(t, torch.Tensor) or t.device != tensor.device) for t in x):
+        raise ValueError("activation scales must be tensors on the input device")
     if num_experts is None:
         num_experts = weights.num_experts
+    elif not _is_strict_int(num_experts):
+        raise TypeError("num_experts must be an integer")
+    if not _is_strict_int(offset):
+        raise TypeError("local_expert_offset must be an integer")
     if offset < 0 or offset + weights.num_experts > num_experts or num_experts > MAX_E:
         raise ValueError("invalid local_expert_offset or num_experts")
     plan = None
     if logits is not None:
         if ids is not None or scales is not None or packed or k is None:
             raise ValueError("routing_logits requires top_k and excludes precomputed routing")
-        if logits.shape != (tensor.shape[0], num_experts) or logits.device != tensor.device:
+        if not isinstance(logits, torch.Tensor) or logits.shape != (tensor.shape[0], num_experts) or logits.device != tensor.device:
             raise ValueError("routing_logits must be [T, num_experts] on the input device")
+        if not _is_strict_int(k):
+            raise TypeError("top_k must be an integer")
         if not 1 <= k <= min(MAX_TOP_K, num_experts):
             raise ValueError(f"top_k must be in [1, {min(MAX_TOP_K, num_experts)}]")
         ids, scales, plan = _route_logits(logits, k, method, bias, factor, weights, offset)
     else:
         if any(v is not None for v in (method, bias, factor, k)):
             raise ValueError("routing method, bias, scaling factor and top_k require routing_logits")
-        if ids is None or scales is None or ids.dtype != torch.int32 or scales.dtype not in (torch.float32, torch.bfloat16):
+        if (
+            not isinstance(ids, torch.Tensor)
+            or not isinstance(scales, torch.Tensor)
+            or ids.dtype != torch.int32
+            or scales.dtype not in (torch.float32, torch.bfloat16)
+        ):
             raise ValueError("precomputed routing requires int32 topk_ids and bf16 or fp32 topk_weights")
         if ids.ndim != 2 or ids.shape != scales.shape or ids.shape[0] != tensor.shape[0] or not 1 <= ids.shape[1] <= min(MAX_TOP_K, num_experts):
             raise ValueError("topk_ids and topk_weights must be [T, k] with supported k")
@@ -154,8 +200,10 @@ def batch_invariant_moe_bf16_forward(
     packed=True uses BF16 routing-weight rounding. local_expert_offset and num_experts select a local shard.
     Return output [T,H], or with finalize=False return GEMM2 rows, expert weights and the flat token-slot map (-1 for dropped slots).
     """
+    if not isinstance(input, torch.Tensor):
+        raise TypeError("input must be a torch.Tensor")
     with _device(input.device):
-        from ._bf16 import fused_moe, MoEWeights
+        from ._bf16 import _check_fused_inputs, fused_moe, MoEWeights
 
         ids, scales, dtype, plan = _inputs(
             input,
@@ -172,10 +220,9 @@ def batch_invariant_moe_bf16_forward(
             local_expert_offset,
             num_experts,
         )
-        if input.dtype != torch.bfloat16:
-            raise TypeError("input must have dtype bfloat16")
-        if input.shape[0] == 0:
-            output = input.new_empty(input.shape)
+        T, _, _, _, _, _ = _check_fused_inputs("fused_moe", input, ids, scales, None, weights.hidden_size, torch.bfloat16, 8, "bf16")
+        if T == 0:
+            output = torch.empty_like(input, memory_format=torch.contiguous_format)
             if finalize:
                 return TupleDict(output=output)
             return TupleDict(gemm2_output=output, expert_weights=scales.to(dtype), expanded_idx_to_permuted_idx=ids.reshape(-1))
@@ -202,6 +249,8 @@ def batch_invariant_moe_fp8_per_tensor_forward(
     """Run E4M3 W8A8 expert FFNs with prepared static scales. input is the encoded E4M3 [T,H] matrix.
     Routing arguments have the BF16 forward semantics. Returns the finalized BF16 output [T,H] for a full expert set.
     """
+    if not isinstance(input, torch.Tensor):
+        raise TypeError("input must be a torch.Tensor")
     with _device(input.device):
         from .api_fp8 import fused_moe_fp8, MoEWeightsE4M3
 
@@ -233,9 +282,13 @@ def batch_invariant_moe_fp4_forward(
         if len(input) not in (2, 3):
             raise ValueError("input pack must contain codes, block scales and optionally per-token scales")
         tensor = input[0]
+        if not isinstance(tensor, torch.Tensor) or not isinstance(input[1], torch.Tensor):
+            raise TypeError("input pack codes and block scales must be torch.Tensor")
     else:
         if sf_layout is not None:
             raise ValueError("sf_layout applies to prequantized input")
+        if not isinstance(input, torch.Tensor):
+            raise TypeError("input must be a torch.Tensor or an activation pack tuple")
         tensor = input
     with _device(tensor.device):
         from .api_fp4 import fused_moe_fp4, MoEWeightsFp4

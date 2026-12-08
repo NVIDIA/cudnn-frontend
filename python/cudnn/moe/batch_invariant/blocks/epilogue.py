@@ -203,7 +203,7 @@ class GroupedEpilogueBlock:
     @property
     def dead_lane_select(self) -> bool:
         """Whether the grouped epilogue replaces a dead row's accumulators by a constant after the TMEM load (the bf16 and fp8
-        chains: the division's slow path on garbage operands); the W4A4 chains leave the dead lanes as they are."""
+        chains: the division's slow path on arbitrary operands); the W4A4 chains leave the dead lanes as they are."""
         return True
 
     @property
@@ -875,7 +875,7 @@ def grouped_epilogue_loop(
                 crd0 = cC_sub[((0, 0), 0, 0)]
                 # a dead row's accumulators (past the group's end) are replaced by a benign constant right after the TMEM
                 # load (a choice, no arithmetic): its lanes would otherwise run the division's slow path on the padded rows'
-                # zero or garbage operands, and its values are never stored, so the chain runs unconditionally on every lane
+                # zero or arbitrary operands, and its values are never stored, so the chain runs unconditionally on every lane
                 # (a per-lane region instead costs the compiler the interleaving of the chains)
                 live = {m: (crd0[0] - Int32(offs[0][0]) + Int32(m)) < rows_left for m in rows_in_frag}
                 if cutlass.const_expr(chain.dead_lane_select):

@@ -40,25 +40,28 @@ _CONST_VALUES = (
 def _const(dev: torch.device, n: int, value: float) -> torch.Tensor:
     """An fp32 constant tensor (``value`` repeated ``n`` times) the route kernel reads for an absent bias or scale. The
     defaults (``+0`` per expert count, ``1``) are cached per device, so the cache is bounded by the devices and the expert
-    counts seen; a cached constant is built on the host and copied with a blocking copy, so its bytes are on the device
-    before the call returns and any stream may read it -- a captured call reads it too (no node in the graph). Any other
-    value, and a default first met under CUDA graph capture (a graph-pool allocation whose fill runs only at replay: it
-    serves that capture alone and is not cached), is a fresh device fill, one more kernel in the caller's stream or graph
-    (a tensor argument, or one call outside capture, avoids it)."""
+    counts seen; each cached constant is filled on the device and ordered across streams through ``cudnn.frost.init_order``.
+    Any other value, and a default first met under CUDA graph capture (a graph-pool allocation whose fill runs only at
+    replay: it serves that capture alone and is not cached), is a fresh device fill, one more kernel in the caller's stream
+    or graph (a tensor argument, or one call outside capture, avoids it)."""
+    from cudnn.frost import init_order
+
     cacheable = value in _CONST_VALUES and math.copysign(1.0, value) > 0
     if not cacheable:
         return torch.full((n,), value, dtype=torch.float32, device=dev)
-    key = (
-        dev.index if dev.index is not None else torch.cuda.current_device(),
-        n,
-        value,
-    )
+    ordinal = dev.index if dev.index is not None else torch.cuda.current_device()
+    resolved = torch.device("cuda", ordinal)
+    key = (ordinal, n, value)
+    pending = init_order.pending_of(resolved)
     t = _CONST.get(key)
     if t is None:
         if torch.cuda.is_current_stream_capturing():
-            return torch.full((n,), value, dtype=torch.float32, device=dev)
-        t = torch.full((n,), value, dtype=torch.float32).to(dev)
+            return torch.full((n,), value, dtype=torch.float32, device=resolved)
+        t = torch.full((n,), value, dtype=torch.float32, device=resolved)
+        init_order.record(pending, (t,))
         _CONST[key] = t
+    if pending:
+        init_order.order_behind(pending, torch.cuda.current_stream(resolved), (init_order.span(t),))
     return t
 
 
@@ -459,13 +462,24 @@ def _routing_args(
     if (scaling_factor is not None) != method.scaled:
         raise ValueError(f"{name}: a scaling factor is given iff the method scales the weights")
     dev = logits.device
-    b = bias.to(device=dev, dtype=torch.float32).contiguous() if bias is not None else _const(dev, E, 0.0)
+    if bias is not None:
+        if not isinstance(bias, torch.Tensor) or not bias.is_floating_point() or bias.device != dev:
+            raise ValueError(f"{name}: bias must be a floating-point tensor on logits.device ({dev})")
+        b = bias.to(dtype=torch.float32).contiguous()
+    else:
+        b = _const(dev, E, 0.0)
     if tuple(b.shape) != (E,):
         raise ValueError(f"{name}: bias must be [E] = [{E}]")
     if scaling_factor is None:
         s = _const(dev, 1, 1.0)
     elif isinstance(scaling_factor, torch.Tensor):
-        s = scaling_factor.to(device=dev, dtype=torch.float32).reshape(1)
+        if not scaling_factor.is_floating_point() or scaling_factor.device != dev:
+            raise ValueError(f"{name}: scaling_factor tensor must be a floating-point tensor on logits.device ({dev})")
+        if scaling_factor.numel() != 1:
+            raise ValueError(f"{name}: scaling_factor tensor must have 1 element, got shape {tuple(scaling_factor.shape)}")
+        s = scaling_factor.to(dtype=torch.float32).reshape(1)
+    elif isinstance(scaling_factor, bool):
+        raise TypeError(f"{name}: scaling_factor must be a float or 1-element tensor, not bool")
     else:
         s = _const(dev, 1, float(scaling_factor))
     return method, T, E, b, s
@@ -598,7 +612,7 @@ def _check_fused_inputs(
     ``dtype``, row-major and 16-byte-aligned (``align`` elements), its H the weights', ``token_selected_experts [T, k]`` int32
     with ``1 <= k <= MAX_TOP_K`` (a shard's k is the global routing's, so E does not bound it here), ``token_final_scales [T,
     k]`` fp32, ``out`` a row-major 16-byte-aligned bf16 ``[T, H]`` (allocated when not given)."""
-    if x.dtype != dtype or x.dim() != 2 or x.stride(1) != 1 or x.stride(0) % align or x.data_ptr() % 16:
+    if x.dtype != dtype or x.dim() != 2 or x.stride(1) != 1 or (x.shape[0] > 1 and x.stride(0) % align) or (x.shape[0] > 0 and x.data_ptr() % 16):
         raise TypeError(f"{name}: x must be a row-major, 16-byte-aligned {kind} [T, H]")
     T, H = x.shape
     if w_hidden != H:

@@ -24,6 +24,7 @@ import cutlass.cute as cute
 
 from cutlass import Float32, Int32, Int64, Uint8, Uint32
 
+from cudnn._cutlass_compat import SmemAllocator
 from cudnn.quantize.batch_invariant import canon
 from cudnn.moe.batch_invariant import _compile as jit
 import torch
@@ -133,7 +134,7 @@ class RowMappedNvFP4QuantKernel(NvFP4QuantKernel):
 
         xbuf = None
         if cutlass.const_expr(self.needs_xbuf):
-            smem = cutlass.utils.SmemAllocator()
+            smem = SmemAllocator()
             xbuf = smem.allocate_tensor(Float32, cute.make_layout((rows, 1, W, LANES)), byte_alignment=16)
         peers = _CutePeers(xbuf, row_in_cta, w, lane_idx)
 
@@ -274,7 +275,7 @@ class ScatterQuantNvFP4Quantizer(NvFP4QuantKernel):
 
         xbuf = None
         if cutlass.const_expr(self.needs_xbuf):
-            smem = cutlass.utils.SmemAllocator()
+            smem = SmemAllocator()
             xbuf = smem.allocate_tensor(Float32, cute.make_layout((rows, 1, W, LANES)), byte_alignment=16)
         peers = _CutePeers(xbuf, row_in_cta, w, lane_idx)
 

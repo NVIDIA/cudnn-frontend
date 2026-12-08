@@ -4,6 +4,7 @@
 """Forward-only routed experts. The rollout API has no gradient entry."""
 
 import re
+import warnings
 from pathlib import Path
 
 import pytest
@@ -19,11 +20,12 @@ RECIPES = ("bf16", "fp8_per_tensor", "nvfp4", "nvfp4_static", "mxfp4", "mxfp4_mx
 def supported():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {(10, 0), (10, 3), (10, 7)}:
         pytest.skip("requires SM100, SM103 or SM107")
-    from cudnn.frost.buffers import cutedsl_requirement_error
+    from cudnn.quantize.batch_invariant.api import _require_cutedsl
 
-    reason = cutedsl_requirement_error("batch-invariant MoE", floor=(4, 8, 0))
-    if reason:
-        pytest.skip(reason)
+    try:
+        _require_cutedsl("batch-invariant MoE", torch.cuda.current_device())
+    except ImportError as exc:
+        pytest.skip(str(exc))
 
 
 def make_inputs(identity=False):
@@ -180,6 +182,50 @@ def test_flashinfer_layer_parity(recipe):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("recipe", RECIPES)
+def test_gated_swiglu_logits_decode_and_prefill_invariance(recipe):
+    x, w1, w2, ids, scales = make_inputs()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        w = prepare(recipe, w1, w2)
+        fn = forward(recipe)
+        inp = (x.float() * 2).clamp(-448, 448).to(torch.float8_e4m3fn) if recipe == "fp8_per_tensor" else x
+        logits = x[:, :4].float().contiguous()
+
+        for args in (dict(routing_logits=logits, top_k=2), dict(topk_ids=ids, topk_weights=scales, packed=True)):
+            full = assert_replays(lambda: fn(inp, w, **args), repeats=3)
+            for idx in ([0, 1, 2], [9, 2, 0, 9, 136]):
+                sub = inp.view(torch.uint8)[idx].view(inp.dtype)
+                sub_args = (
+                    dict(routing_logits=logits[idx], top_k=2) if "routing_logits" in args else dict(topk_ids=ids[idx], topk_weights=scales[idx], packed=True)
+                )
+                assert_bitwise(fn(sub, w, **sub_args), {"output": full["output"][idx]}, f"{recipe} {idx}")
+
+        # Reference check in FP64 (up rows then gate rows, SiLU(gate) * up -> fc2, slot-order combine).
+        top_vals, top_idx = torch.topk(torch.softmax(logits.double(), dim=-1), k=2, dim=-1)
+        top_w = top_vals / top_vals.sum(dim=-1, keepdim=True)
+        x_d = inp.double() / 2.0 if recipe == "fp8_per_tensor" else x.double()
+        ref = torch.zeros((x.shape[0], w2.shape[1]), dtype=torch.float64, device=x.device)
+        I = w2.shape[2]
+        for s in range(2):
+            for e in range(w1.shape[0]):
+                mask = top_idx[:, s] == e
+                if mask.any():
+                    proj = x_d[mask] @ w1[e].double().T
+                    inter = torch.nn.functional.silu(proj[:, I:]) * proj[:, :I]
+                    out_e = inter @ w2[e].double().T
+                    ref[mask] += out_e * top_w[mask, s : s + 1]
+        out_logits = fn(inp, w, routing_logits=logits, top_k=2)["output"]
+        assert torch.isfinite(out_logits).all()
+        tol = {"bf16": 0.02, "fp8_per_tensor": 0.035, "nvfp4": 0.12, "nvfp4_static": 0.12, "mxfp4": 0.18, "mxfp4_mxfp8": 0.12}[recipe]
+        scale = max(ref.abs().max().item(), 1.0)
+        torch.testing.assert_close(out_logits.double(), ref, rtol=tol, atol=tol * scale)
+
+    moe_deprecations = [w_item for w_item in caught if "cudnn/moe/batch_invariant" in (w_item.filename or "")]
+    assert not moe_deprecations, [str(w_item.message) for w_item in moe_deprecations]
+
+
+@pytest.mark.L0
 def test_bf16_shard_unfinalized():
     x, w1, w2, ids, scales = make_inputs(identity=True)
     fn = forward("bf16")
@@ -211,15 +257,33 @@ def test_empty_batch(recipe):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("recipe", ("nvfp4", "mxfp4"))
+@pytest.mark.parametrize("recipe", ("nvfp4", "mxfp4", "mxfp4_mxfp8"))
 def test_prequantized_input(recipe):
     x, w1, w2, ids, scales = make_inputs()
     w = prepare(recipe, w1, w2)
     fn = forward(recipe)
     reference = fn(x, w, ids, scales)
+    if recipe == "mxfp4_mxfp8":
+        pack = cudnn.ops.mxfp8_quantize_forward(x, sf_layout="linear")
+        xsf_linear = pack["sf"].reshape(x.shape[0], -1)
+        assert_bitwise(fn((pack["x_q"], xsf_linear), w, ids, scales), reference, "mxfp4_mxfp8 linear")
+        assert_bitwise(fn((pack["x_q"], xsf_linear), w, ids, scales, sf_layout="linear"), reference, "mxfp4_mxfp8 explicit linear")
+        with pytest.raises(TypeError, match="linear"):
+            fn((pack["x_q"], pack["sf"]), w, ids, scales)
+        with pytest.raises(ValueError, match="linear"):
+            fn((pack["x_q"], xsf_linear), w, ids, scales, sf_layout="128x4")
+        return
     for layout in ("linear", "128x4"):
         if recipe == "nvfp4":
             pack = cudnn.ops.nvfp4_quantize_forward(x, 1 / (448 * 6), sf_layout=layout, per_token=True)
+            # Also exercise the 2-tuple unit-per-token-scale form at T=128 where 2-D linear and 128x4 shapes collide.
+            unit_pack = cudnn.ops.nvfp4_quantize_forward(x[:128], 1.0, sf_layout=layout, per_token=False)
+            if layout == "linear":
+                with pytest.raises(ValueError, match="sf_layout"):
+                    fn((unit_pack["fp4"], unit_pack["sf"]), w, ids[:128], scales[:128])
+            unit_out = fn((unit_pack["fp4"], unit_pack["sf"]), w, ids[:128], scales[:128], sf_layout=layout)
+            unit_ones = fn((unit_pack["fp4"], unit_pack["sf"], torch.ones(128, device=x.device)), w, ids[:128], scales[:128], sf_layout=layout)
+            assert_bitwise(unit_out, unit_ones, f"nvfp4 unit 2-tuple {layout}")
         else:
             pack = cudnn.ops.mxfp4_quantize_forward(x, sf_layout=layout)
         assert_bitwise(fn(tuple(pack), w, ids, scales, sf_layout=layout), reference, layout)
@@ -247,18 +311,110 @@ def test_nvfp4_global_scales():
 
 
 @pytest.mark.L0
-def test_routing_and_input_validation():
+def test_routing_and_input_validation(monkeypatch):
     x, w1, w2, ids, scales = make_inputs()
     w = prepare("bf16", w1, w2)
     fn = forward("bf16")
+    with pytest.raises(TypeError, match="torch.Tensor"):
+        fn([1.0], w, ids, scales)
     with pytest.raises(ValueError, match="topk_ids"):
         fn(x, w, ids.long(), scales)
     with pytest.raises(ValueError, match="routing_logits"):
         fn(x, w, ids, scales, routing_logits=x[:, :4], top_k=2)
+    with pytest.raises(TypeError, match="top_k"):
+        fn(x, w, routing_logits=x[:, :4].float(), top_k=True)
+    with pytest.raises(TypeError, match="top_k"):
+        fn(x, w, routing_logits=x[:, :4].float(), top_k=2.0)
+    with pytest.raises(TypeError, match="local_expert_offset"):
+        fn(x, w, ids, scales, local_expert_offset=False, num_experts=4)
+    with pytest.raises(TypeError, match="num_experts"):
+        fn(x, w, ids, scales, local_expert_offset=0, num_experts=True)
     with pytest.raises(ValueError, match="local_expert_offset"):
         fn(x, w, ids, scales, local_expert_offset=1, num_experts=4)
     with pytest.raises(TypeError, match="aligned"):
         fn(x.flatten()[1 : 1 + 128].reshape(1, 128), w, ids[:1], scales[:1])
+    with pytest.raises(TypeError, match="bf16"):
+        fn(x[:0].float(), w, ids[:0], scales[:0])
+    with pytest.raises(TypeError, match="aligned"):
+        fn(torch.as_strided(x, (0, 128), (128, 2)), w, ids[:0], scales[:0])
+
+    # Routing bias and scaling_factor dtype/device/bool validation.
+    logits = x[:4, :4].float().contiguous()
+    with pytest.raises(ValueError, match="bias"):
+        fn(
+            x[:4],
+            w,
+            routing_logits=logits,
+            top_k=2,
+            routing_method="sigmoid_renorm_bias_scaled",
+            routing_bias=torch.zeros(4, dtype=torch.int32, device=x.device),
+            routing_scale=1.0,
+        )
+    with pytest.raises(ValueError, match="device"):
+        fn(
+            x[:4],
+            w,
+            routing_logits=logits,
+            top_k=2,
+            routing_method="sigmoid_renorm_bias_scaled",
+            routing_bias=torch.zeros(4, dtype=torch.float32),
+            routing_scale=1.0,
+        )
+    with pytest.raises(TypeError, match="scaling_factor"):
+        fn(
+            x[:4],
+            w,
+            routing_logits=logits,
+            top_k=2,
+            routing_method="sigmoid_renorm_bias_scaled",
+            routing_bias=torch.zeros(4, dtype=torch.float32, device=x.device),
+            routing_scale=True,
+        )
+    with pytest.raises(ValueError, match="scaling_factor"):
+        fn(
+            x[:4],
+            w,
+            routing_logits=logits,
+            top_k=2,
+            routing_method="sigmoid_renorm_bias_scaled",
+            routing_bias=torch.zeros(4, dtype=torch.float32, device=x.device),
+            routing_scale=torch.ones(2, device=x.device),
+        )
+
+    # Cross-recipe option rejection in prepare_batch_invariant_moe_weights.
+    with pytest.raises(ValueError, match="fp8_per_tensor"):
+        cudnn.ops.prepare_batch_invariant_moe_weights(w1, w2, recipe="bf16", hidden_states_scale_global=1.0)
+    with pytest.raises(ValueError, match="nvfp4"):
+        cudnn.ops.prepare_batch_invariant_moe_weights(w1, w2, recipe="mxfp4", intermediate="static")
+    with pytest.raises(ValueError, match="FP4"):
+        cudnn.ops.prepare_batch_invariant_moe_weights(w1, w2, recipe="bf16", device=x.device)
+
+    # Misaligned / non-contiguous FP4 and MXFP8 activation packs.
+    w_mxfp4 = prepare("mxfp4", w1, w2)
+    pack4 = cudnn.ops.mxfp4_quantize_forward(x[:8], sf_layout="128x4")
+    with pytest.raises(TypeError, match="2-D 128x4"):
+        forward("mxfp4")((pack4["fp4"], pack4["sf"].reshape(64, 8)), w_mxfp4, ids[:8], scales[:8], sf_layout="128x4")
+    w_mixed = prepare("mxfp4_mxfp8", w1, w2)
+    pack8 = cudnn.ops.mxfp8_quantize_forward(x[:8], sf_layout="linear")
+    strided_xq = torch.empty((8, 256), dtype=torch.float8_e4m3fn, device=x.device)[:, :128]
+    with pytest.raises(TypeError, match="contiguous"):
+        forward("mxfp4_mxfp8")((strided_xq, pack8["sf"].reshape(8, -1)), w_mixed, ids[:8], scales[:8])
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        forward("mxfp4_mxfp8")(x.flatten()[1 : 1 + 8 * 128].reshape(8, 128), w_mixed, ids[:8], scales[:8])
+
+    # Rule 7: runtime DSL version and SM107 compiler floor gates raise ImportError naming the version.
+    from cudnn.quantize.batch_invariant import api as qapi
+
+    monkeypatch.setattr(qapi, "cutedsl_requirement_error", lambda what, floor=None: f"{what} requires CuTe DSL >= 99.0.0")
+    with pytest.raises(ImportError, match="99.0.0"):
+        cudnn.ops.prepare_batch_invariant_moe_weights(w1, w2, recipe="bf16")
+    monkeypatch.undo()
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (10, 7))
+    monkeypatch.setattr(qapi, "cutedsl_arch_requirement_error", lambda cc: None)
+    monkeypatch.setattr(qapi, "_dsl_compiler_version", lambda: (12, 9))
+    with pytest.raises(ImportError, match="13.4"):
+        cudnn.ops.prepare_batch_invariant_moe_weights(w1, w2, recipe="bf16")
 
 
 @pytest.mark.L0
@@ -267,20 +423,43 @@ def test_current_stream_and_cuda_graph(recipe):
     x, w1, w2, ids, scales = make_inputs()
     w = prepare(recipe, w1, w2)
     inp = (x.float() * 2).to(torch.float8_e4m3fn) if recipe == "fp8_per_tensor" else x
+    logits = x[:, :4].float().contiguous()
     fn = forward(recipe)
+    # Warm up both precomputed and logits routing on the default stream first so entry-owned constants are populated.
+    fn(inp, w, ids, scales)
+    fn(inp[:3], w, routing_logits=logits[:3], top_k=2)
+
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        ref = fn(inp, w, ids, scales)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            output = fn(inp, w, ids, scales)
-        graph.replay()
-        assert_bitwise(output, ref, "capture")
-        scales.zero_()
-        graph.replay()
-        assert torch.count_nonzero(output["output"]).item() == 0
-    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.stream(stream):
+            ref = fn(inp, w, ids, scales)
+            ref_logits = fn(inp[:3], w, routing_logits=logits[:3], top_k=2)
+            prev_mode = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                warm = fn(inp, w, ids, scales)
+                warm_logits = fn(inp[:3], w, routing_logits=logits[:3], top_k=2)
+            finally:
+                torch.cuda.set_sync_debug_mode(prev_mode)
+            assert_bitwise(warm, ref, "warm sync-free")
+            assert_bitwise(warm_logits, ref_logits, "warm logits sync-free")
+            with torch.cuda.graph(graph, stream=stream):
+                prev_mode = torch.cuda.get_sync_debug_mode()
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    output = fn(inp, w, ids, scales)
+                finally:
+                    torch.cuda.set_sync_debug_mode(prev_mode)
+            graph.replay()
+            assert_bitwise(output, ref, "capture")
+            scales.zero_()
+            graph.replay()
+            assert torch.count_nonzero(output["output"]).item() == 0
+        torch.cuda.current_stream().wait_stream(stream)
+    finally:
+        graph.reset()
 
 
 @pytest.mark.L1

@@ -1,6 +1,6 @@
 # Batch-invariant routed MoE forward
 
-These experimental PyTorch entry points execute two expert GEMMs, the activation between them, and the weighted sum over the selected experts. For fixed weights, routing and numerical recipe, a token produces the same output bytes when other tokens are added, removed or reordered. Each forward runs on the current CUDA stream for the input device and returns BF16 output of shape `[T, H]`. The three entry points cover forward inference.
+These experimental `cudnn.ops` entry points accept PyTorch tensors and execute two expert GEMMs, the activation between them, and the weighted sum over the selected experts. For fixed weights, routing and numerical recipe, a token produces the same output bytes when other tokens are added, removed or reordered. Each forward runs on the current CUDA stream for the input device and returns BF16 output of shape `[T, H]`. Run one eager warmup call outside capture before recording a `torch.cuda.graph` so kernel compilation and device occupancy queries complete ahead of stream capture. The three forward entry points cover inference.
 
 | `cudnn.ops` function | Prepared weight recipe | Activation input |
 | --- | --- | --- |
@@ -10,7 +10,7 @@ These experimental PyTorch entry points execute two expert GEMMs, the activation
 
 ## Prepare weights once
 
-The first weight has shape `[E, 2*I, H]` with the up rows followed by the gate rows. The second weight has shape `[E, H, I]`. The default activation is SwiGLU. For an ungated first projection use `gated=False`, an `[E, I, H]` first weight, and an activation such as `"identity"` or `"relu2"`. The returned object holds the layout, activation and scales used on every forward. Reuse it while the weights and calibration remain fixed.
+The first weight has shape `[E, 2*I, H]` with the up rows followed by the gate rows. The second weight has shape `[E, H, I]`. Gated projections (`gated=True`, the default) support `activation` in `"silu"` (default SwiGLU), `"gelu_tanh"`, `"gelu"`, `"swiglu_oai"` (`activation_params=(alpha, beta, limit)`), `"swiglu_step"` (`(limit,)`), `"situ"` (`(gate_scale, linear_scale, clamp_limit)`) and `"powlu"` (`(m, limit)`). Ungated projections (`gated=False`, `[E, I, H]` first weight) support `"relu2"` (default), `"identity"`, `"relu"`, `"silu"` and `"gelu"`. The returned object holds the layout, activation and scales used on every forward. Reuse it while the weights and calibration remain fixed.
 
 ```python
 import cudnn
@@ -29,7 +29,7 @@ y = result["output"]
 
 - **Per-tensor FP8.** Pass `hidden_states_scale_global` and `intermediate_scale_global` when preparing BF16 weights. Both are positive, finite FP32 encoding multipliers. Encode the input as `(x.float() * hidden_states_scale_global).clamp(-448, 448).to(torch.float8_e4m3fn)`. Each expert matrix receives a separate weight scale.
 - **NVFP4.** The default intermediate quantization is per token. To use calibrated intermediate scales pass `intermediate="static"` and `intermediate_scales` of shape `[E]`. Supply `global_scales=(fc1_scales, fc2_scales)` to set the weight multipliers. Each member of the pair can contain one multiplier shared by all experts or a vector of `E` per-expert multipliers. The prequantized activation form is `(codes, block_scales, per_token_scale)`, or `(codes, block_scales)` for unit per-token factors.
-- **MXFP4 and mixed MX.** The recipe names put the weight first. `mxfp4` takes packed E2M1 activation bytes and UE8M0 block scales. `mxfp4_mxfp8` takes E4M3 activations and linear `[T, H/32]` UE8M0 scales. Pass the two tensors as a tuple. For packed NVFP4 or MXFP4 activations use `sf_layout="linear"` or `"128x4"` when the shape admits both interpretations.
+- **MXFP4 and mixed MX.** The recipe names put the weight first. `mxfp4` takes packed E2M1 activation bytes and UE8M0 block scales. `mxfp4_mxfp8` takes E4M3 activations and linear `[T, H/32]` UE8M0 scales. Pass the two tensors as a tuple. For packed NVFP4 or MXFP4 activations use `sf_layout="linear"` or `"128x4"` when the shape admits both interpretations. FP4 weight preparation also accepts `device=` to pack CPU-resident or foreign-device floating weights onto the target CUDA device one expert at a time.
 
 ## Routing and expert shards
 

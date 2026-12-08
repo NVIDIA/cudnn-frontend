@@ -1,11 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+
+@pytest.mark.L0
+def test_lean_sources_have_no_unproved_placeholders():
+    project = Path(__file__).with_name("lean")
+    files = sorted(project.rglob("*.lean"))
+    assert files
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        text = re.sub(r"/-.*?-/", " ", text, flags=re.DOTALL)
+        text = re.sub(r"--[^\n]*", " ", text)
+        assert not re.search(r"\b(sorry|admit|native_decide)\b", text), f"forbidden proof shortcut in {path.name}"
 
 
 @pytest.mark.L1
