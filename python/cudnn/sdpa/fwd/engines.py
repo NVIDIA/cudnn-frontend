@@ -6684,7 +6684,7 @@ def _sm90_specs():
         score_max=False,
         score_sum_exp=False,
         score_stats_thd=False,
-        # One TMA box per page: pages below the 8-row swizzle atom load correctly, at a per-key cost that grows as pages shrink.
+        # Pages below the 8-row swizzle atom: a cp.async gather through D256 and at D512 page 1, one TMA box per page otherwise (slower as pages shrink).
         small_pages=frozenset({1, 2, 4}),
     )
     specs.append(
