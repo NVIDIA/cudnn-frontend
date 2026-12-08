@@ -225,12 +225,25 @@ parity against the backend (+1.6 % at 16K, noise at 8K) and trail, as on cc 10.0
 
 SM100_D256_BWD_RAGGED_MASKFREE_MAX_S_Q = 4095  # mask-free ragged THD d256 past this length: 0.95-1.10 of the backend
 
+SM100_D256_CAPACITY_MIN_B = 4
+
+
+def thd_capacity_shaped(facts, min_b: int) -> bool:
+    """A THD graph whose per-sequence extent S_q spans the whole declared token total, over at least ``min_b`` sequences
+    (TransformerEngine's backward declares B a bucket of 32 and S_q the token capacity). The d256 backward's grids follow
+    B x S_q, not the packed totals, so its lead box leaves such graphs to the backend. (The d128 backward sizes its grids by
+    the packed totals and keeps them.)"""
+    total = facts.max_total_seq_len_q
+    return bool(facts.thd and total is not None and facts.s_q >= int(total) and facts.b >= min_b)
+
 
 def _d256_leads(facts) -> bool:
     """The measured d256 lead box for ``sdpa_bwd_sm100_d256`` (see :func:`_leads`)."""
     if (facts.d_qk, facts.d_v) != (256, 256) or facts.device_cc != (10, 0):
         return False
     if facts.deterministic or facts.has_bias or facts.has_dropout or facts.has_sink or facts.window_left is not None:
+        return False
+    if thd_capacity_shaped(facts, SM100_D256_CAPACITY_MIN_B):
         return False
     ragged = facts.thd and facts.max_total_seq_len_q is not None and facts.max_total_seq_len_q < facts.b * facts.s_q
     return not (ragged and not facts.causal and facts.s_q > SM100_D256_BWD_RAGGED_MASKFREE_MAX_S_Q)
@@ -257,8 +270,12 @@ def propose(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
 
 def _lists_last(spec: EngineSpec, facts) -> bool:
     """Rows listed after the other eligible rows: the d192 half row on a dense graph, where the d256 row's native
-    192/128 geometry serves the same declaration."""
-    return policy_name(spec) == "sdpa_bwd_sm100_d192" and not facts.thd
+    192/128 geometry serves the same declaration, and the d256 row on a head pair below its native geometries, which
+    the rows native to that pair serve first."""
+    name = policy_name(spec)
+    if name == "sdpa_bwd_sm100_d256":
+        return (facts.d_qk, facts.d_v) not in ((256, 256), (192, 128))
+    return name == "sdpa_bwd_sm100_d192" and not facts.thd
 
 
 def _default_rank(spec: EngineSpec, facts) -> int:

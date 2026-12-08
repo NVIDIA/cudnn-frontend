@@ -19,7 +19,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 
 import cutlass.cute as cute
-from cudnn._experimental_warnings import warn_experimental_api_once
+from cudnn._experimental_warnings import is_lowering_graph_plan, warn_experimental_api_once
 from cudnn._buffer_utils import check_buffers_disjoint, tensor_byte_span
 
 # ``TupleDict`` lives in the DSL-free ``cudnn._tupledict`` (the QSA front doors return it without importing this module, whose import
@@ -429,6 +429,8 @@ class APIBase(ABC):
         self._logger = logging.getLogger(self.__class__.__name__)
 
     def _warn_experimental_api(self) -> None:
+        if is_lowering_graph_plan():
+            return
         warn_experimental_api_once(self._logger, self.__class__.__name__)
 
     @abstractmethod

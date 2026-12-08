@@ -60,6 +60,7 @@ cudnn.GroupedGemmGluHadamardSm100
 cudnn.GroupedGemmGluSm100
 cudnn.GroupedGemmQuantSm100
 cudnn.GroupedGemmSm100
+cudnn.GroupedGemmSm90
 cudnn.GroupedGemmSreluSm100
 cudnn.GroupedGemmSwigluSm100
 cudnn.GroupedGemmWgradSm100
@@ -849,13 +850,16 @@ cudnn.gemm.cutedsl.discrete_grouped.discrete_grouped_gemm_dswiglu_wrapper_sm100
 cudnn.gemm.cutedsl.discrete_grouped.discrete_grouped_gemm_swiglu_jax_sm100
 cudnn.gemm.cutedsl.discrete_grouped.discrete_grouped_gemm_swiglu_wrapper_sm100
 cudnn.gemm.cutedsl.grouped
+cudnn.gemm.cutedsl.grouped.BF16_WGRAD_STREAMING_SIGNAL
 cudnn.gemm.cutedsl.grouped.DGLU_OPTIONAL_SFD_COL
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.compile
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.execute
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.scratch_workspace_bytes
+cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.supports_gate_then_up_archs
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.supports_gate_then_up_precisions
+cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.supports_glu_layouts
 cudnn.gemm.cutedsl.grouped.GroupedGemmDsreluSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmDsreluSm100.check_support
@@ -882,11 +886,13 @@ cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_u
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_launch_configs_by_arch
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_mma_tilers
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_precisions
+cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_glu_layouts
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.compile
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.execute
+cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.supports_gate_then_up_archs
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.supports_gate_then_up_mma_tilers
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.supports_gate_then_up_precisions
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.supports_glu_layouts
@@ -895,7 +901,9 @@ cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.compile
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.execute
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.preferred_gate_then_up_mma_tiler
+cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.supports_gate_then_up_archs
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.supports_gate_then_up_precisions
+cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.supports_glu_layouts
 cudnn.gemm.cutedsl.grouped.GroupedGemmQuantSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmQuantSm100.check_support
@@ -905,6 +913,10 @@ cudnn.gemm.cutedsl.grouped.GroupedGemmSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmSm100.compile
 cudnn.gemm.cutedsl.grouped.GroupedGemmSm100.execute
+cudnn.gemm.cutedsl.grouped.GroupedGemmSm90
+cudnn.gemm.cutedsl.grouped.GroupedGemmSm90.check_support
+cudnn.gemm.cutedsl.grouped.GroupedGemmSm90.compile
+cudnn.gemm.cutedsl.grouped.GroupedGemmSm90.execute
 cudnn.gemm.cutedsl.grouped.GroupedGemmSreluSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmSreluSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmSreluSm100.compile
@@ -948,6 +960,7 @@ cudnn.gemm.cutedsl.grouped.grouped_gemm_swiglu_wrapper_sm100
 cudnn.gemm.cutedsl.grouped.grouped_gemm_wgrad_jax_sm100
 cudnn.gemm.cutedsl.grouped.grouped_gemm_wgrad_wrapper_sm100
 cudnn.gemm.cutedsl.grouped.grouped_gemm_wrapper_sm100
+cudnn.gemm.cutedsl.grouped.grouped_gemm_wrapper_sm90
 cudnn.gemm.cutedsl.grouped.prepare_grouped_gemm
 cudnn.gemm.mhc_projection_backward
 cudnn.gemm.mhc_projection_bwd
@@ -1044,6 +1057,7 @@ cudnn.grouped_gemm_swiglu_wrapper_sm100
 cudnn.grouped_gemm_wgrad_jax_sm100
 cudnn.grouped_gemm_wgrad_wrapper_sm100
 cudnn.grouped_gemm_wrapper_sm100
+cudnn.grouped_gemm_wrapper_sm90
 cudnn.heur_mode
 cudnn.heur_mode.A
 cudnn.heur_mode.B
@@ -1701,6 +1715,7 @@ cudnn.ops.gqa_attention_backward
 cudnn.ops.gqa_attention_forward
 cudnn.ops.gqa_attention_workspace_size
 cudnn.ops.grouped_gemm_dglu_backward
+cudnn.ops.grouped_gemm_wgrad_backward
 cudnn.ops.hstu_attention_backward
 cudnn.ops.hstu_attention_backward_jax
 cudnn.ops.hstu_attention_forward
@@ -2064,6 +2079,8 @@ cudnn.sdpa.fwd.SdpaFwdDslSm100.check_support
 cudnn.sdpa.fwd.SdpaFwdDslSm100.compile
 cudnn.sdpa.fwd.SdpaFwdDslSm100.execute
 cudnn.sdpa.fwd.SdpaFwdDslSm100.paged
+cudnn.sdpa.fwd.SdpaFwdDslSm100.runtime_scale_arg
+cudnn.sdpa.fwd.SdpaFwdDslSm100.runtime_scale_sign
 cudnn.sdpa.fwd.SdpaFwdDslSm100.scratch_workspace_bytes
 cudnn.sdpa.fwd.SdpaFwdDslSm100.template_params
 cudnn.sdpa.fwd.SdpaFwdDslSm120

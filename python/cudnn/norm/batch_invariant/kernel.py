@@ -23,13 +23,29 @@ copies each thread's granules of the current and the next ``stages - 1`` row
 groups into shared memory with ``cp.async`` and reads back only what it copied
 itself, so the copies need no barrier.
 
-Every row of X and Y starts on a granule boundary, and the scale is aligned to
-its granules (the engine checks both), so each granule is one aligned access.
+With a residual add the row is the sum of two input rows: each granule of both
+is loaded (or staged, into twin buffers), summed and rounded to the input dtype
+as the class defines, and written out as the sum while the reduction folds it,
+so that the store of the sum overlaps the reduction; the store pass writes Y. A
+staged row the store pass reads back gets the sum written over its staged X
+granule, so the store pass reads one buffer and does not add again; a row read
+straight from global memory is loaded whole before the first granule of the
+sum is stored, since a load after a store that may alias it waits for it. Every
+thread reads a granule of an input row before it writes the same granule of an
+output row, a store pass that reads the row back reads the staged copy, and
+only the thread that owns a granule touches it, so an output may overwrite an
+input of the same layout in place. A row past the end reads the last row,
+whose values it discards; in place, that row may be rewritten meanwhile.
+
+Every row of X, the residual, the sum and Y starts on a granule boundary, and
+the scale is aligned to its granules (the engine checks both), so each granule
+is one aligned access.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -73,6 +89,10 @@ class KernelConfig:
     stages: int
     x_regs: bool
     cluster: int
+    #: Rows per token: row ``r`` lies at ``(r // heads) * token stride + (r % heads) * head stride``.
+    heads: int = 1
+    #: Each row is the rounded sum of a row of X and a row of the residual, written out next to Y.
+    residual: bool = False
 
     @property
     def cta_threads(self) -> int:
@@ -119,7 +139,7 @@ class KernelConfig:
         return min(4, self.vector * ELEMENT_BYTES[self.w_dtype])
 
 
-def make_config(cls: RmsNormClass, knobs: Knobs, w_dtype: str, out_dtype: str, with_rstd: bool) -> KernelConfig:
+def make_config(cls: RmsNormClass, knobs: Knobs, w_dtype: str, out_dtype: str, with_rstd: bool, heads: int = 1) -> KernelConfig:
     return KernelConfig(
         hidden=cls.hidden,
         vector=cls.vector,
@@ -138,7 +158,22 @@ def make_config(cls: RmsNormClass, knobs: Knobs, w_dtype: str, out_dtype: str, w
         stages=knobs.stages,
         x_regs=knobs.x_regs,
         cluster=knobs.cluster,
+        heads=heads,
+        residual=cls.residual,
     )
+
+
+@cute.jit
+def _row_offset(cfg: cutlass.Constexpr, row, token_stride, head_stride):
+    """Element offset of row ``row``: ``row * token_stride``, or with ``heads`` rows per token
+    ``(row // heads) * token_stride + (row % heads) * head_stride``."""
+    offset = Int64(row) * token_stride
+    if cutlass.const_expr(cfg.heads > 1):
+        # Rows are never negative, and unsigned division by the constant head count skips the sign corrections of
+        # signed division; the kernel issues near its instruction limit on short rows.
+        r = cutlass.Uint32(row)
+        offset = Int64(r // cfg.heads) * token_stride + Int64(r % cfg.heads) * head_stride
+    return offset
 
 
 @cute.jit
@@ -174,8 +209,19 @@ def _load_words(ptr, offset, count: cutlass.Constexpr, out, out_base: cutlass.Co
 
 
 @cute.jit
-def _stage_rows(cfg: cutlass.Constexpr, xbuf, buf, x_ptr, x_stride, gi, rows, r_in, t, lo):
-    """Start copying the granules this thread owns of row group ``gi`` into buffer ``buf``, as one commit group.
+def _copy_granule(cfg: cutlass.Constexpr, xbuf, resbuf, s_off, x_ptr, x_off, res, r_off, modifier: cutlass.Constexpr):
+    """Copy a granule of X at ``x_ptr + x_off`` into ``xbuf`` at ``s_off``, and with a residual add the same granule of the
+    residual at ``res[0] + r_off`` into ``resbuf`` at ``s_off``."""
+    nvvm.cp_async_shared_global(xbuf.iterator + s_off, x_ptr + x_off, cfg.x_align, modifier)
+    if cutlass.const_expr(cfg.residual):
+        nvvm.cp_async_shared_global(resbuf.iterator + s_off, res[0] + r_off, cfg.x_align, modifier)
+
+
+@cute.jit
+def _stage_rows(cfg: cutlass.Constexpr, xbuf, resbuf, buf, x_ptr, x_stride, x_head_stride, res, gi, rows, r_in, t, lo):
+    """Start copying the granules this thread owns of row group ``gi`` into buffer ``buf``, as one commit group; with a
+    residual add, the residual's granules into ``resbuf`` at the same offsets (``res`` holds its pointer, token stride
+    and head stride).
 
     Every thread commits a group, possibly empty, so ``cp.async.wait_group`` counts alike in all threads.
     Each thread later reads only the shared-memory granules it copied itself.
@@ -187,7 +233,11 @@ def _stage_rows(cfg: cutlass.Constexpr, xbuf, buf, x_ptr, x_stride, gi, rows, r_
     # cp.async.cg copies 16 bytes only; smaller granules go through L1.
     modifier: cutlass.Constexpr = "cg" if cfg.x_align == VECTOR_BYTES else "ca"
     if gi * R < rows:
-        x_base = Int64(cutlass.min(gi * R + r_in, rows - 1)) * x_stride
+        clamped = cutlass.min(gi * R + r_in, rows - 1)
+        x_base = _row_offset(cfg, clamped, x_stride, x_head_stride)
+        r_base = x_base
+        if cutlass.const_expr(cfg.residual):
+            r_base = _row_offset(cfg, clamped, res[1], res[2])
         s_base = (buf * R + r_in) * cfg.staged_elements
         for i in cutlass.range_constexpr(cfg.lanes_per_thread):
             for j in cutlass.range_constexpr(cfg.granules_per_lane):
@@ -199,16 +249,68 @@ def _stage_rows(cfg: cutlass.Constexpr, xbuf, buf, x_ptr, x_stride, gi, rows, r_
                     # A lane without this granule copies nothing: a thread writes only the granules it reads, so a
                     # single buffer can be refilled while other threads still read their part of it.
                     if g < cfg.granules:
-                        nvvm.cp_async_shared_global(xbuf.iterator + (s_base + lg * V), x_ptr + (x_base + Int64(g * V)), cfg.x_align, modifier)
+                        _copy_granule(cfg, xbuf, resbuf, s_base + lg * V, x_ptr, x_base + Int64(g * V), res, r_base + Int64(g * V), modifier)
                 else:
-                    nvvm.cp_async_shared_global(xbuf.iterator + (s_base + lg * V), x_ptr + (x_base + Int64(g * V)), cfg.x_align, modifier)
+                    _copy_granule(cfg, xbuf, resbuf, s_base + lg * V, x_ptr, x_base + Int64(g * V), res, r_base + Int64(g * V), modifier)
     cute.arch.cp_async_commit_group()
 
 
 @cute.jit
-def _fold_granule(cfg: cutlass.Constexpr, x_src, x_base, g, xs, slot: cutlass.Constexpr, acc, i: cutlass.Constexpr):
-    """Load granule ``g`` into ``xs[slot:]`` and fold the squares of its elements into ``acc[i]``."""
-    _load_floats(x_src, x_base + g * cfg.vector, cfg.vector, cfg.in_dtype, xs, slot)
+def _load_granule(cfg: cutlass.Constexpr, x_src, x_base, r_src, r_base, g, xs, slot: cutlass.Constexpr):
+    """Widen granule ``g`` of the row at ``x_src + x_base`` into ``xs[slot:]``; with a residual add, the sum of it and
+    granule ``g`` of the residual row at ``r_src + r_base``, rounded to the input dtype."""
+    V: cutlass.Constexpr = cfg.vector
+    _load_floats(x_src, x_base + g * V, V, cfg.in_dtype, xs, slot)
+    if cutlass.const_expr(cfg.residual):
+        rs = cute.make_rmem_tensor((V,), Float32)
+        _load_floats(r_src, r_base + g * V, V, cfg.in_dtype, rs, 0)
+        _add_granule(cfg, xs, slot, rs, 0)
+
+
+@cute.jit
+def _add_granule(cfg: cutlass.Constexpr, xs, slot: cutlass.Constexpr, rs, rslot: cutlass.Constexpr):
+    """Replace ``xs[slot:]`` by its sum with ``rs[rslot:]``, rounded to the input dtype."""
+    for e in cutlass.range_constexpr(cfg.vector):
+        total = cute.math.add(xs[slot + e], rs[rslot + e], rounding=RN)
+        if cutlass.const_expr(cfg.in_dtype != "fp32"):
+            total = total.to(_ELEMENT[cfg.in_dtype]).to(Float32)
+        xs[slot + e] = total
+
+
+@cute.jit
+def _store_granule(cfg: cutlass.Constexpr, xs, slot: cutlass.Constexpr, ptr, base, g):
+    """Store ``xs[slot:]``, values of the input dtype, as granule ``g`` of the row at ``ptr + base``."""
+    V: cutlass.Constexpr = cfg.vector
+    et: cutlass.Constexpr = _ELEMENT[cfg.in_dtype]
+    if cutlass.const_expr(V == 1):
+        one = cute.make_tensor(cute.recast_ptr(ptr + (base + Int64(g)), dtype=et), cute.make_layout(1))
+        one[0] = xs[slot].to(et)
+    else:
+        values = []
+        for e in cutlass.range_constexpr(V):
+            values.append(xs[slot + e].to(et))
+        words = cutlass.Vector.from_elements(tuple(values), et).bitcast(_WORD[ELEMENT_BYTES[cfg.in_dtype]])
+        nvvm.store_ext(words, ptr + (base + Int64(g * V)))
+
+
+@cute.jit
+def _fold_granule(
+    cfg: cutlass.Constexpr, x_src, x_base, r_src, r_base, gx, xs, slot: cutlass.Constexpr, acc, i: cutlass.Constexpr, h_out, h_base, g, store, rs
+):
+    """Load granule ``gx`` into ``xs[slot:]`` (see :func:`_load_granule`) and fold the squares of its elements into
+    ``acc[i]``. With a residual add and ``store``, the sum is also written as granule ``g`` of the row at
+    ``h_out[0] + h_base``, so that the store overlaps the reduction. With ``rs`` both granules are already in
+    ``xs[slot:]`` and ``rs[slot:]`` (see :func:`_load_rows`)."""
+    if cutlass.const_expr(rs is None):
+        _load_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, slot)
+    else:
+        _add_granule(cfg, xs, slot, rs, slot)
+    if cutlass.const_expr(cfg.residual):
+        if store:
+            _store_granule(cfg, xs, slot, h_out[0], h_base, g)
+        if cutlass.const_expr(not cfg.x_regs):
+            # The store pass reads the sum back from X's staged granule, which only this thread reads and refills.
+            _store_granule(cfg, xs, slot, x_src, x_base, gx)
     for e in cutlass.range_constexpr(cfg.vector):
         acc[i] = cute.math.fma(xs[slot + e], xs[slot + e], acc[i], rounding=RN)
 
@@ -251,9 +353,62 @@ def _wait_cluster(mbar, phase):
 
 
 @cute.jit
-def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb, phase):
-    """Reduce and store the row group whose rows this thread's row is read from ``x_src + x_base``; ``rbuf`` picks
-    the group-sum buffer, whose mbarrier completes ``phase`` in a cluster."""
+def _load_rows(cfg: cutlass.Constexpr, x_src, x_base, r_src, r_base, xs, t, lo):
+    """Load every granule this thread owns of the row at ``x_src + x_base`` into ``xs`` and of the residual row at
+    ``r_src + r_base`` into the returned registers, at the slots the fold reads them from.
+
+    A placement that loads rows straight from global memory loads both rows before it stores the first granule of the
+    sum: the sum may alias either row, so a load after a store would wait for it."""
+    T: cutlass.Constexpr = cfg.threads_per_row
+    J: cutlass.Constexpr = cfg.granules_per_lane
+    V: cutlass.Constexpr = cfg.vector
+    rs = cute.make_rmem_tensor((cfg.lanes_per_thread * J * V,), Float32)
+    for i in cutlass.range_constexpr(cfg.lanes_per_thread):
+        for j in cutlass.range_constexpr(J):
+            g = t + (i * T + j * cfg.lanes)
+            if cutlass.const_expr(cfg.cluster > 1):
+                g = lo + g
+            slot: cutlass.Constexpr = (i * J + j) * V
+            if cutlass.const_expr(cfg.ragged and j == J - 1):
+                if g < cfg.granules:
+                    _load_floats(x_src, x_base + g * V, V, cfg.in_dtype, xs, slot)
+                    _load_floats(r_src, r_base + g * V, V, cfg.in_dtype, rs, slot)
+            else:
+                _load_floats(x_src, x_base + g * V, V, cfg.in_dtype, xs, slot)
+                _load_floats(r_src, r_base + g * V, V, cfg.in_dtype, rs, slot)
+    return rs
+
+
+@cute.jit
+def _row_group(
+    cfg: cutlass.Constexpr,
+    x_src,
+    x_base,
+    r_src,
+    r_base,
+    row,
+    rows,
+    rbuf,
+    t,
+    lane,
+    r_in,
+    xs,
+    acc,
+    ww,
+    red,
+    y_ptr,
+    y_stride,
+    y_head_stride,
+    h_out,
+    rstd_out,
+    eps,
+    lo,
+    mb,
+    phase,
+):
+    """Reduce and store the row group whose rows this thread's row is read from ``x_src + x_base`` (and with a residual
+    add from ``r_src + r_base``); ``rbuf`` picks the group-sum buffer, whose mbarrier completes ``phase`` in a cluster.
+    ``h_out`` holds the pointer, token stride and head stride the sum is written at."""
     T: cutlass.Constexpr = cfg.threads_per_row
     K: cutlass.Constexpr = cfg.lanes_per_thread
     J: cutlass.Constexpr = cfg.granules_per_lane
@@ -264,6 +419,12 @@ def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, 
     WPG: cutlass.Constexpr = V * ELEMENT_BYTES[cfg.w_dtype] // cfg.w_word
     hidden = Float32(cfg.hidden)
     g = Int32(0)
+    h_base = Int64(0)
+    if cutlass.const_expr(cfg.residual):
+        h_base = _row_offset(cfg, cutlass.min(row, rows - 1), h_out[1], h_out[2])
+    rs = None
+    if cutlass.const_expr(cfg.residual and cfg.stages == 0):
+        rs = _load_rows(cfg, x_src, x_base, r_src, r_base, xs, t, lo)
     # Lane folds: granules in ascending order, elements in ascending order, fma.rn from +0. A staged row is read at the
     # CTA's local granule index, a row in global memory at the class granule index.
     for i in cutlass.range_constexpr(K):
@@ -277,9 +438,9 @@ def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, 
             slot: cutlass.Constexpr = (i * J + j) * V if XR else 0
             if cutlass.const_expr(cfg.ragged and j == J - 1):
                 if g < cfg.granules:
-                    _fold_granule(cfg, x_src, x_base, gx, xs, slot, acc, i)
+                    _fold_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, slot, acc, i, h_out, h_base, g, row < rows, rs)
             else:
-                _fold_granule(cfg, x_src, x_base, gx, xs, slot, acc, i)
+                _fold_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, slot, acc, i, h_out, h_base, g, row < rows, rs)
 
     # Butterfly inside each group, offsets ascending. Every lane ends with the group sum.
     for i in cutlass.range_constexpr(K):
@@ -330,7 +491,7 @@ def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, 
                         rstd_out[row] = rstd
                 else:
                     rstd_out[row] = rstd
-        y_base = Int64(row) * y_stride
+        y_base = _row_offset(cfg, row, y_stride, y_head_stride)
         for i in cutlass.range_constexpr(K):
             for j in cutlass.range_constexpr(J):
                 lg = t + (i * T + j * CL)
@@ -342,13 +503,18 @@ def _row_group(cfg: cutlass.Constexpr, x_src, x_base, row, rows, rbuf, t, lane, 
                 wslot: cutlass.Constexpr = (i * J + j) * WPG
                 if cutlass.const_expr(cfg.ragged and j == J - 1):
                     if g < cfg.granules:
-                        if cutlass.const_expr(not XR):
-                            _load_floats(x_src, x_base + gx * V, V, cfg.in_dtype, xs, 0)
-                        _store_row_granule(cfg, xs, ww, slot, wslot, y_ptr, y_base, g, rstd)
+                        _store_granules(cfg, x_src, x_base, gx, xs, ww, slot, wslot, y_ptr, y_base, g, rstd)
                 else:
-                    if cutlass.const_expr(not XR):
-                        _load_floats(x_src, x_base + gx * V, V, cfg.in_dtype, xs, 0)
-                    _store_row_granule(cfg, xs, ww, slot, wslot, y_ptr, y_base, g, rstd)
+                    _store_granules(cfg, x_src, x_base, gx, xs, ww, slot, wslot, y_ptr, y_base, g, rstd)
+
+
+@cute.jit
+def _store_granules(cfg: cutlass.Constexpr, x_src, x_base, gx, xs, ww, slot: cutlass.Constexpr, wslot: cutlass.Constexpr, y_ptr, y_base, g, rstd):
+    """Store granule ``g`` of Y from ``xs[slot:]``, or from granule ``gx`` of the staged row (with a residual add, the
+    sum the fold pass wrote over it) when the row is not held in registers."""
+    if cutlass.const_expr(not cfg.x_regs):
+        _load_floats(x_src, x_base + gx * cfg.vector, cfg.vector, cfg.in_dtype, xs, 0)
+    _store_row_granule(cfg, xs, ww, slot, wslot, y_ptr, y_base, g, rstd)
 
 
 @cute.kernel
@@ -363,6 +529,14 @@ def _rmsnorm_kernel(
     y_ld: Int64,
     eps: Float32,
     grid: Int32,
+    x_hs: Int64,
+    y_hs: Int64,
+    r_addr: Int64,
+    h_addr: Int64,
+    r_ld: Int64,
+    h_ld: Int64,
+    r_hs: Int64,
+    h_hs: Int64,
 ):
     T: cutlass.Constexpr = cfg.threads_per_row
     K: cutlass.Constexpr = cfg.lanes_per_thread
@@ -383,6 +557,9 @@ def _rmsnorm_kernel(
     out_word: cutlass.Constexpr = _WORD[ELEMENT_BYTES[cfg.out_dtype]]
     x_ptr = cute.make_ptr(in_word, x_addr, cute.AddressSpace.gmem, assumed_align=cfg.x_align)
     y_ptr = cute.make_ptr(out_word, y_addr, cute.AddressSpace.gmem, assumed_align=cfg.y_align)
+    # The residual and the sum are rows of the input dtype, aligned like X.
+    r_ptr = cute.make_ptr(in_word, r_addr, cute.AddressSpace.gmem, assumed_align=cfg.x_align)
+    h_ptr = cute.make_ptr(in_word, h_addr, cute.AddressSpace.gmem, assumed_align=cfg.x_align)
     rstd_out = None
     if cutlass.const_expr(cfg.with_rstd):
         rstd_out = cute.make_tensor(cute.make_ptr(Float32, rstd_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((rows,)))
@@ -397,6 +574,9 @@ def _rmsnorm_kernel(
     if cutlass.const_expr(STG > 0):
         # STG row-group buffers: the next STG - 1 row groups stream in while this one is reduced and stored.
         xbuf = smem.allocate_tensor(in_word, cute.make_layout(STG * R * cfg.staged_elements), byte_alignment=16)
+    resbuf = None
+    if cutlass.const_expr(STG > 0 and cfg.residual):
+        resbuf = smem.allocate_tensor(in_word, cute.make_layout(STG * R * cfg.staged_elements), byte_alignment=16)
 
     # A cluster of C CTAs holds one row: CTA c takes the class lanes from lo = c * L / C and walks the row groups of its
     # cluster. Both group-sum buffers get an mbarrier that the peers' pushes complete; every peer's mbarriers are
@@ -436,8 +616,49 @@ def _rmsnorm_kernel(
             _load_words(w_words, Int64(g * WPG), WPG, ww, (i * J + j) * WPG)
     x_stride = cute.assume(x_ld, divby=V)
     y_stride = cute.assume(y_ld, divby=V)
+    x_head_stride = x_hs
+    y_head_stride = y_hs
+    if cutlass.const_expr(cfg.heads > 1):
+        x_head_stride = cute.assume(x_hs, divby=V)
+        y_head_stride = cute.assume(y_hs, divby=V)
+    res = None
+    h_out = None
+    if cutlass.const_expr(cfg.residual):
+        r_head_stride = r_hs
+        h_head_stride = h_hs
+        if cutlass.const_expr(cfg.heads > 1):
+            r_head_stride = cute.assume(r_hs, divby=V)
+            h_head_stride = cute.assume(h_hs, divby=V)
+        res = (r_ptr, cute.assume(r_ld, divby=V), r_head_stride)
+        h_out = (h_ptr, cute.assume(h_ld, divby=V), h_head_stride)
 
-    _walk_row_groups(cfg, x_ptr, x_stride, xbuf, gi, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb)
+    _walk_row_groups(
+        cfg,
+        x_ptr,
+        x_stride,
+        x_head_stride,
+        res,
+        xbuf,
+        resbuf,
+        gi,
+        grid,
+        rows,
+        t,
+        lane,
+        r_in,
+        xs,
+        acc,
+        ww,
+        red,
+        y_ptr,
+        y_stride,
+        y_head_stride,
+        h_out,
+        rstd_out,
+        eps,
+        lo,
+        mb,
+    )
     if cutlass.const_expr(C > 1):
         # No CTA exits while a peer's push into it may still be in flight.
         cute.arch.cluster_arrive_relaxed(aligned=True)
@@ -448,28 +669,88 @@ _rmsnorm_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit
-def _walk_row_groups(cfg: cutlass.Constexpr, x_ptr, x_stride, xbuf, gi, grid, rows, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb):
-    """The CTA's (or cluster's) row groups ``gi, gi + grid, ...``, each staged ``stages - 1`` groups ahead."""
+def _walk_row_groups(
+    cfg: cutlass.Constexpr,
+    x_ptr,
+    x_stride,
+    x_head_stride,
+    res,
+    xbuf,
+    resbuf,
+    gi,
+    grid,
+    rows,
+    t,
+    lane,
+    r_in,
+    xs,
+    acc,
+    ww,
+    red,
+    y_ptr,
+    y_stride,
+    y_head_stride,
+    h_out,
+    rstd_out,
+    eps,
+    lo,
+    mb,
+):
+    """The CTA's (or cluster's) row groups ``gi, gi + grid, ...``, each staged ``stages - 1`` groups ahead. ``res`` and
+    ``h_out`` hold the pointer, token stride and head stride of the residual and the sum of a residual add."""
     R: cutlass.Constexpr = cfg.rows_per_cta
     STG: cutlass.Constexpr = cfg.stages
     it = Int32(0)  # row groups this CTA has finished
     if cutlass.const_expr(STG > 0):
         for s in cutlass.range_constexpr(STG - 1):
-            _stage_rows(cfg, xbuf, Int32(s), x_ptr, x_stride, gi + s * grid, rows, r_in, t, lo)
+            _stage_rows(cfg, xbuf, resbuf, Int32(s), x_ptr, x_stride, x_head_stride, res, gi + s * grid, rows, r_in, t, lo)
     while gi * R < rows:
         row = gi * R + r_in
-        x_base = Int64(cutlass.min(row, rows - 1)) * x_stride
+        x_base = _row_offset(cfg, cutlass.min(row, rows - 1), x_stride, x_head_stride)
         x_src = x_ptr
+        r_src = x_ptr
+        r_base = x_base
+        if cutlass.const_expr(cfg.residual):
+            r_src = res[0]
+            r_base = _row_offset(cfg, cutlass.min(row, rows - 1), res[1], res[2])
         if cutlass.const_expr(STG > 0):
             # The buffer refilled here was read by this thread one iteration ago.
-            _stage_rows(cfg, xbuf, (it + (STG - 1)) % STG, x_ptr, x_stride, gi + (STG - 1) * grid, rows, r_in, t, lo)
+            _stage_rows(cfg, xbuf, resbuf, (it + (STG - 1)) % STG, x_ptr, x_stride, x_head_stride, res, gi + (STG - 1) * grid, rows, r_in, t, lo)
             cute.arch.cp_async_wait_group(STG - 1)  # this thread's copies of the current row group have landed
             x_src = xbuf.iterator
             x_base = ((it % STG) * R + r_in) * cfg.staged_elements
+            if cutlass.const_expr(cfg.residual):
+                r_src = resbuf.iterator
+                r_base = x_base
         phase = 0
         if cutlass.const_expr(cfg.cluster > 1):
             phase = (it // 2) % 2  # each buffer's mbarrier completes every second row group
-        _row_group(cfg, x_src, x_base, row, rows, it % 2, t, lane, r_in, xs, acc, ww, red, y_ptr, y_stride, rstd_out, eps, lo, mb, phase)
+        _row_group(
+            cfg,
+            x_src,
+            x_base,
+            r_src,
+            r_base,
+            row,
+            rows,
+            it % 2,
+            t,
+            lane,
+            r_in,
+            xs,
+            acc,
+            ww,
+            red,
+            y_ptr,
+            y_stride,
+            y_head_stride,
+            h_out,
+            rstd_out,
+            eps,
+            lo,
+            mb,
+            phase,
+        )
         gi = gi + grid
         it = it + 1
 
@@ -514,9 +795,17 @@ def _launch(
     y_ld: Int64,
     eps: Float32,
     grid: Int32,
+    x_hs: Int64,
+    y_hs: Int64,
+    r_addr: Int64,
+    h_addr: Int64,
+    r_ld: Int64,
+    h_ld: Int64,
+    r_hs: Int64,
+    h_hs: Int64,
     stream: cuda.CUstream,
 ):
-    kernel = _rmsnorm_kernel(cfg, x_addr, w_addr, y_addr, rstd_addr, rows, x_ld, y_ld, eps, grid)
+    kernel = _rmsnorm_kernel(cfg, x_addr, w_addr, y_addr, rstd_addr, rows, x_ld, y_ld, eps, grid, x_hs, y_hs, r_addr, h_addr, r_ld, h_ld, r_hs, h_hs)
     if cutlass.const_expr(cfg.cluster > 1):
         # ``grid`` counts clusters.
         kernel.launch(grid=(grid * cfg.cluster, 1, 1), block=(cfg.cta_threads, 1, 1), cluster=(cfg.cluster, 1, 1), stream=stream)
@@ -526,13 +815,68 @@ def _launch(
 
 @dataclass(frozen=True)
 class Compiled:
-    """A compiled launch of one class, placement and dtype combination; rows, strides and grid are runtime."""
+    """A compiled launch of one class, placement and dtype combination; rows, strides and grid are runtime.
+
+    ``x_ld`` and ``y_ld`` are the token strides and ``x_hs`` and ``y_hs`` the head strides of a config with several rows
+    per token; with one row per token the head strides are unused. A config with a residual add also reads the residual
+    ``residual`` and writes the sum ``h``, at token strides ``r_ld`` / ``h_ld`` and head strides ``r_hs`` / ``h_hs``.
+    """
 
     launch: object
     config: KernelConfig
 
-    def execute(self, x: int, w: int, y: int, rstd: int, rows: int, x_ld: int, y_ld: int, eps: float, grid: int, stream) -> None:
-        self.launch(x, w, y, rstd or 0, rows, x_ld, y_ld, eps, grid, cuda.CUstream(stream))
+    def execute(
+        self,
+        x: int,
+        w: int,
+        y: int,
+        rstd: int,
+        rows: int,
+        x_ld: int,
+        y_ld: int,
+        eps: float,
+        grid: int,
+        stream,
+        x_hs: Optional[int] = None,
+        y_hs: Optional[int] = None,
+        residual: int = 0,
+        h: int = 0,
+        r_ld: Optional[int] = None,
+        h_ld: Optional[int] = None,
+        r_hs: Optional[int] = None,
+        h_hs: Optional[int] = None,
+    ) -> None:
+        """Launch on ``rows`` rows at token strides ``x_ld`` / ``y_ld``; a kernel compiled for several heads per token
+        also takes their head strides ``x_hs`` / ``y_hs``, and one compiled with a residual add the residual and sum
+        pointers and strides."""
+        cfg = self.config
+        if cfg.heads > 1 and (x_hs is None or y_hs is None):
+            raise ValueError(f"batch_invariant_rmsnorm: a kernel compiled for {cfg.heads} heads per token needs the head strides of X and Y")
+        if cfg.residual:
+            if not residual or not h or r_ld is None or h_ld is None or (cfg.heads > 1 and (r_hs is None or h_hs is None)):
+                raise ValueError("batch_invariant_rmsnorm: a kernel compiled with a residual add needs the residual and sum pointers and strides")
+        elif residual or h:
+            raise ValueError("batch_invariant_rmsnorm: a kernel compiled without a residual add takes no residual or sum")
+        self.launch(
+            x,
+            w,
+            y,
+            rstd or 0,
+            rows,
+            x_ld,
+            y_ld,
+            eps,
+            grid,
+            x_hs or 0,
+            y_hs or 0,
+            residual,
+            h,
+            r_ld or 0,
+            h_ld or 0,
+            r_hs or 0,
+            h_hs or 0,
+            cuda.CUstream(stream),
+        )
 
 
 def compile_config(cfg: KernelConfig, device: int) -> Compiled:
@@ -546,16 +890,32 @@ def compile_config(cfg: KernelConfig, device: int) -> Compiled:
             Int64(cfg.hidden),
             Float32(0.0),
             Int32(1),
+            Int64(cfg.hidden),
+            Int64(cfg.hidden),
+            *([Int64(0)] * 2),
+            *([Int64(cfg.hidden)] * 4),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
-            cache_key=f"batch_invariant_rmsnorm_v1_{cfg}",
+            cache_key=f"batch_invariant_rmsnorm_v2_{cfg}",
             symbol="batch_invariant_rmsnorm",
             options="--enable-tvm-ffi",
         )
     return Compiled(launch, cfg)
 
 
-def build(rows: int, hidden: int, in_dtype: str, w_dtype: str, out_dtype: str, with_rstd: bool, device: int, knobs: Knobs | None = None):
-    """The schedule and compiled launch for ``rows`` rows of ``hidden`` elements."""
-    schedule = select_schedule(rows, hidden, in_dtype, device, knobs)
-    cfg = make_config(schedule.cls, schedule.knobs, w_dtype, out_dtype, with_rstd)
+def build(
+    rows: int,
+    hidden: int,
+    in_dtype: str,
+    w_dtype: str,
+    out_dtype: str,
+    with_rstd: bool,
+    device: int,
+    knobs: Knobs | None = None,
+    heads: int = 1,
+    residual: bool = False,
+):
+    """The schedule and compiled launch for ``rows`` rows of ``hidden`` elements, ``heads`` rows per token, each the sum of
+    a row of X and a row of the residual with ``residual``."""
+    schedule = select_schedule(rows, hidden, in_dtype, device, knobs, residual)
+    cfg = make_config(schedule.cls, schedule.knobs, w_dtype, out_dtype, with_rstd, heads)
     return schedule, compile_config(cfg, device)

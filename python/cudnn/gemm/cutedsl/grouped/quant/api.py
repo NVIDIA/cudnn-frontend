@@ -40,11 +40,20 @@ from ..backend_utils import (
     LAUNCHER_ENV,
     _torch_stream_context,
     kernel_stream,
+    on_operand_device,
+    operand_device_index,
+    operand_device_scope,
     rubin_single_group_offsets_kwarg,
+    wrapper_on_operand_device,
     wrapper_operand_meta,
     block_scaled_sfd_tensors,
     row_major_layout,
+    reject_rubin_streaming_options,
+    reject_streaming_options,
+    streaming_kernel_options,
+    streaming_needs_static_shapes,
 )
+from ..moe_kernel_helpers import check_streaming_signal_workspace, streaming_output_notify_offsets
 from ..canonical import (
     b_nkl,
     check_canonical_contiguous,
@@ -130,8 +139,17 @@ class GroupedGemmQuantSm100(APIBase):
         use_single_group_runtime_offsets: bool = False,
         *,
         sample_scheduler_counter: Optional[torch.Tensor] = None,
+        streaming_output_notify=None,
+        use_pdl: bool = False,
+        launch_pdl_dependents_at_entry: bool = False,
     ):
         """Initialize the GroupedGemmQuantSm100 API.
+
+        ``streaming_output_notify`` (a ``StreamingOutputNotifyConfig``), ``use_pdl`` and
+        ``launch_pdl_dependents_at_entry`` are the streaming output options (dense weights,
+        ``use_dynamic_sched``, BF16 D without SFD or amax); see
+        docs/operations/moe/streaming_signal_contract.md (sections 4b and 4c). With
+        ``streaming_output_notify`` ``execute`` takes the caller-owned ``streaming_signal_workspace``.
 
         :param sample_a: Sample A tensor (valid_m, k, 1)
         :param sample_sfa: Sample scale factor A tensor
@@ -177,7 +195,10 @@ class GroupedGemmQuantSm100(APIBase):
             raise ValueError(f"Unsupported tensor framework '{framework}' for GroupedGemmQuantSm100; pass torch tensors")
         if acc_dtype is None:
             acc_dtype = cutlass.Float32
-        super().__init__()
+        # The architecture (Rubin twin or SM100 kernel) and every later device read follow sample_a's GPU.
+        self._device_index = operand_device_index(sample_a)
+        with operand_device_scope(self._device_index):
+            super().__init__()
         self._framework = framework
 
         self._warn_experimental_api()
@@ -280,15 +301,32 @@ class GroupedGemmQuantSm100(APIBase):
         self._interpret_uint8_as_fp4x2 = True
         self._has_bias = self.bias_desc is not None
         self._kernel = _get_rubin_kernel() if self._is_rubin_kernel else BlockScaledMoEGroupedGemmQuantKernel
+        self.streaming_options = streaming_kernel_options(
+            streaming_output_notify=streaming_output_notify if streaming_output_notify is not None and streaming_output_notify.enabled else None,
+            use_pdl=use_pdl,
+            launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+        )
+        if self._is_rubin_kernel:
+            reject_rubin_streaming_options(self.streaming_options, "quant")
+        self.streaming_workspace_bytes = (
+            streaming_output_notify_offsets(streaming_output_notify=streaming_output_notify)["total_bytes"]
+            if "streaming_output_notify" in self.streaming_options
+            else None
+        )
 
         self.num_cluster_overlap_margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
         self._logger.debug(f"setting num_cluster_overlap_margin: {self.num_cluster_overlap_margin}")
         validate_scheduler_counter(sample_scheduler_counter, sample_a, sample_b is not None and use_dynamic_sched)
         self.scheduler_counter_desc = self._make_tensor_desc(sample_scheduler_counter, name="scheduler_counter", canonical=True)
         self._workspace = None
-        self._use_full_dynamic_mnkl = os.environ.get("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0"
+        self._use_full_dynamic_mnkl = self._full_dynamic_mnkl()
         self._logger.debug("__init__ completed")
 
+    def _full_dynamic_mnkl(self) -> bool:
+        # N_CHUNK checks its capacity against a build-time N.
+        return os.environ.get("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0" and not streaming_needs_static_shapes(self.streaming_options)
+
+    @on_operand_device
     def check_support(self) -> bool:
         """Check if the kernel configuration is supported.
 
@@ -633,19 +671,8 @@ class GroupedGemmQuantSm100(APIBase):
         self._logger.debug("check_support completed successfully")
         return True
 
-    def compile(self) -> None:
-        """Compile the kernel."""
-        self._logger.debug("Entering compile")
-        self._ensure_support_checked()
-        if self._compiled_kernel is not None:
-            self._logger.debug("Kernel already compiled; skipping recompilation")
-            return
-        if self.a_desc.shape[0] == 0:
-            self._logger.debug("sample valid_m is zero, skipping kernel compilation")
-            return
-
-        self._use_full_dynamic_mnkl = os.environ.get("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0"
-
+    def _kernel_instance(self):
+        """The quant kernel for this configuration; its constructor checks the kernel options."""
         kernel_kwargs = dict(
             sf_vec_size=self.sf_vec_size,
             acc_dtype=_convert_to_cutlass_data_type(self.acc_dtype),
@@ -659,6 +686,7 @@ class GroupedGemmQuantSm100(APIBase):
             expert_cnt=self.expert_cnt,
             weight_mode=self.weight_mode,
             use_dynamic_sched=self.use_dynamic_sched,
+            **self.streaming_options,
             **rubin_single_group_offsets_kwarg(self._is_rubin_kernel, self.use_single_group_runtime_offsets),
             # Only the Rubin kernel accepts sf_fp8_dtype_override, and check_support
             # rejects "e5m3" unless _is_rubin_kernel -- the same flag that selected
@@ -670,7 +698,23 @@ class GroupedGemmQuantSm100(APIBase):
             # The Rubin quant kernel supports optional C materialization, but
             # this cuDNN FE wrapper only exposes quantized D/D_col outputs.
             kernel_kwargs["generate_c"] = False
-        gemm_quant = self._kernel(**kernel_kwargs)
+        return self._kernel(**kernel_kwargs)
+
+    @on_operand_device
+    def compile(self) -> None:
+        """Compile the kernel."""
+        self._logger.debug("Entering compile")
+        self._ensure_support_checked()
+        if self._compiled_kernel is not None:
+            self._logger.debug("Kernel already compiled; skipping recompilation")
+            return
+        if self.a_desc.shape[0] == 0:
+            self._logger.debug("sample valid_m is zero, skipping kernel compilation")
+            return
+
+        self._use_full_dynamic_mnkl = self._full_dynamic_mnkl()
+
+        gemm_quant = self._kernel_instance()
 
         hardware_info = cutlass.utils.HardwareInfo()
         max_active_clusters = hardware_info.get_max_active_clusters(self.cluster_shape_mn[0] * self.cluster_shape_mn[1])
@@ -959,8 +1003,13 @@ class GroupedGemmQuantSm100(APIBase):
             bias_tensor: Optional[torch.Tensor],
             stream: cuda.CUstream,
             scheduler_counter_tensor: Optional[torch.Tensor] = None,
+            streaming_signal_workspace: Optional[torch.Tensor] = None,
         ) -> None:
-            scratch(self._workspace)
+            if streaming_signal_workspace is None:
+                scratch(self._workspace)
+                workspace_ptr = cached_workspace_ptr
+            else:
+                workspace_ptr = from_dlpack(streaming_signal_workspace, assumed_align=128).iterator
             norm_const_tensor = self._unpad_tensor_to_ndim(norm_const_tensor, 1, "norm_const")
             if self._is_rubin_kernel:
                 launch(
@@ -971,7 +1020,7 @@ class GroupedGemmQuantSm100(APIBase):
                     0,
                     0,
                     0,
-                    cached_workspace_ptr,
+                    workspace_ptr,
                     d_tensor,
                     d_tensor,
                     d_col_tensor,
@@ -996,7 +1045,7 @@ class GroupedGemmQuantSm100(APIBase):
                     0,
                     0,
                     0,
-                    cached_workspace_ptr,
+                    workspace_ptr,
                     d_tensor,
                     d_col_tensor,
                     sfa_tensor,
@@ -1237,6 +1286,7 @@ class GroupedGemmQuantSm100(APIBase):
 
         self._compiled_kernel = tensor_api
 
+    @on_operand_device
     def execute(
         self,
         a_tensor: torch.Tensor,
@@ -1261,6 +1311,7 @@ class GroupedGemmQuantSm100(APIBase):
         current_stream: Optional[cuda.CUstream] = None,
         *,
         scheduler_counter_tensor: Optional[torch.Tensor] = None,
+        streaming_signal_workspace: Optional[torch.Tensor] = None,
     ) -> None:
         """Execute the compiled kernel.
 
@@ -1292,7 +1343,11 @@ class GroupedGemmQuantSm100(APIBase):
             initialized to zero on the execution stream before each invocation.
             Dense dynamic scheduling only; presence must match construction.
             Overlapping invocations require distinct counters.
+        :param streaming_signal_workspace: With ``streaming_output_notify``, the caller-owned uint8 workspace that
+            holds the claim counter and the N_CHUNK ``signal[]`` (``streaming_output_notify_offsets``); the kernel resets
+            ``signal[]`` itself unless ``caller_reset``. Never allocated here.
         """
+        check_streaming_signal_workspace(streaming_signal_workspace, self.streaming_workspace_bytes, a_tensor, "streaming_output_notify")
         if (scheduler_counter_tensor is None) != (self.scheduler_counter_desc is None):
             raise ValueError("scheduler_counter_tensor presence must match sample_scheduler_counter at compilation")
         validate_scheduler_counter(scheduler_counter_tensor, a_tensor)
@@ -1366,6 +1421,7 @@ class GroupedGemmQuantSm100(APIBase):
                 bias_tensor=bias_tensor,
                 stream=current_stream,
                 scheduler_counter_tensor=scheduler_counter_tensor,
+                **({} if streaming_signal_workspace is None else {"streaming_signal_workspace": streaming_signal_workspace}),
             )
         else:
             self._compiled_kernel(
@@ -1447,6 +1503,7 @@ def quant_run(
     current_stream,
     scheduler_counter_tensor,
     d_tensor=None,
+    streaming_signal_workspace=None,
 ):
     if outputs is None:
         outputs = quant_outputs(spec, a_tensor.device, d_tensor, current_stream)
@@ -1467,6 +1524,7 @@ def quant_run(
         row_scale_tensor=row_scale_tensor,
         current_stream=current_stream,
         scheduler_counter_tensor=scheduler_counter_tensor,
+        streaming_signal_workspace=streaming_signal_workspace,
         d_tensor=outputs["d_tensor"],
         d_col_tensor=outputs["d_col_tensor"],
         amax_tensor=outputs["amax_tensor"],
@@ -1477,6 +1535,7 @@ def quant_run(
 
 
 @cpp_launched(env=LAUNCHER_ENV, stream="current_stream")
+@wrapper_on_operand_device
 def grouped_gemm_quant_wrapper_sm100(
     a_tensor: torch.Tensor,
     sfa_tensor: torch.Tensor,
@@ -1510,6 +1569,10 @@ def grouped_gemm_quant_wrapper_sm100(
     *,
     generate_amax: bool = True,
     scheduler_counter_tensor: Optional[torch.Tensor] = None,
+    streaming_output_notify=None,
+    streaming_signal_workspace: Optional[torch.Tensor] = None,
+    use_pdl: bool = False,
+    launch_pdl_dependents_at_entry: bool = False,
 ) -> TupleDict:
     """Convenience wrapper for grouped GEMM Quant operation.
 
@@ -1570,6 +1633,17 @@ def grouped_gemm_quant_wrapper_sm100(
         current_stream: CUDA stream
         generate_amax: Generate per-expert amax for BF16/FP16 output (default True).
             False omits allocation, initialization, reduction, and atomic updates.
+        streaming_output_notify: Optional ``StreamingOutputNotifyConfig`` (mode ``N_CHUNK``): the
+            GEMM (SM100 or SM107) publishes each finished N chunk of BF16 D to a concurrent consumer through
+            ``signal[]`` in ``streaming_signal_workspace`` (dense weights, ``use_dynamic_sched=True``,
+            ``generate_amax=False``; see docs/operations/moe/streaming_signal_contract.md, section 4c).
+        streaming_signal_workspace: With ``streaming_output_notify``, the caller-owned CUDA uint8
+            workspace of ``streaming_output_notify_offsets(streaming_output_notify=)["total_bytes"]``
+            bytes. The wrapper never allocates or resets it.
+        use_pdl: Launch the GEMM as the programmatic dependent of the kernel before it on the
+            stream (requires ``generate_amax=False``, so nothing is enqueued ahead of the GEMM).
+        launch_pdl_dependents_at_entry: Let the GEMM's own programmatic dependent (an N_CHUNK
+            consumer) launch at the GEMM's entry.
 
     Returns:
         TupleDict: A dictionary-like object containing output tensors that can also be unpacked as a tuple.
@@ -1592,6 +1666,18 @@ def grouped_gemm_quant_wrapper_sm100(
                 # Integer indexing
                 d = result[0]  # d_tensor
     """
+    notify_enabled = streaming_output_notify is not None and streaming_output_notify.enabled
+    check_streaming_signal_workspace(streaming_signal_workspace, 0 if notify_enabled else None, a_tensor, "streaming_output_notify")
+    streaming_options = streaming_kernel_options(
+        streaming_output_notify=streaming_output_notify if notify_enabled else None,
+        use_pdl=use_pdl,
+        launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+    )
+    if detect_framework(a_tensor) == "jax":
+        reject_streaming_options(streaming_options, "with JAX arrays")
+    if generate_amax and (notify_enabled or use_pdl):
+        # N_CHUNK publishes D only; use_pdl: the amax initialization would be the launch right before the GEMM.
+        raise ValueError("streaming_output_notify and use_pdl require generate_amax=False")
     if b_tensor is not None and detect_framework(a_tensor) == "jax":
         from ..canonical_jax import check_jax_wrapper_options
         from .jax_api import grouped_gemm_quant_jax_forward
@@ -1669,6 +1755,10 @@ def grouped_gemm_quant_wrapper_sm100(
         use_dynamic_sched,
         use_single_group_runtime_offsets,
         generate_amax,
+        _notify_key(streaming_output_notify if notify_enabled else None),
+        bool(use_pdl),
+        bool(launch_pdl_dependents_at_entry),
+        streaming_signal_workspace is not None,
         os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"),
         os.getenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0",
     )
@@ -1691,6 +1781,7 @@ def grouped_gemm_quant_wrapper_sm100(
             row_scale_tensor=row_scale_tensor,
             current_stream=current_stream,
             scheduler_counter_tensor=scheduler_counter_tensor,
+            streaming_signal_workspace=streaming_signal_workspace,
         )
 
     from cudnn.gemm.cutedsl.grouped.unfused._bf16_api import _validate_pointer_tensor
@@ -1833,7 +1924,7 @@ def grouped_gemm_quant_wrapper_sm100(
             return (rest_k, 1), ("flat", sfa_tensor.ndim), sfa_tensor.dtype
         return dynamic_m_tensor_signature(sfa_tensor, (sfa_tensor.shape[4], 1) if sfa_tensor is not None else None, dynamic_stride_dims=(5,))
 
-    use_full_dynamic = is_dense and os.environ.get("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0"
+    use_full_dynamic = is_dense and os.environ.get("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0" and not streaming_needs_static_shapes(streaming_options)
 
     if is_dense:
         cache_key = (
@@ -1917,6 +2008,7 @@ def grouped_gemm_quant_wrapper_sm100(
         a_tensor.device,
         wrapper_operand_meta(scheduler_counter_tensor),
         generate_amax,
+        _streaming_key(streaming_options),
         is_flat_sf(sfa_tensor),
         is_flat_sf(sfb_tensor),
         b_major if is_canonical_b(b_tensor) else None,
@@ -1957,6 +2049,7 @@ def grouped_gemm_quant_wrapper_sm100(
                 use_dynamic_sched=use_dynamic_sched,
                 use_single_group_runtime_offsets=use_single_group_runtime_offsets,
                 b_major=b_major,
+                **streaming_options,
             )
         else:
             grouped_gemm_quant = GroupedGemmQuantSm100(
@@ -1988,6 +2081,7 @@ def grouped_gemm_quant_wrapper_sm100(
                 use_dynamic_sched=use_dynamic_sched,
                 use_single_group_runtime_offsets=use_single_group_runtime_offsets,
                 b_major=b_major,
+                **streaming_options,
             )
 
         assert grouped_gemm_quant.check_support(), "Unsupported configuration"
@@ -2013,6 +2107,19 @@ def grouped_gemm_quant_wrapper_sm100(
         row_scale_tensor=row_scale_tensor,
         current_stream=current_stream,
         scheduler_counter_tensor=scheduler_counter_tensor,
+        streaming_signal_workspace=streaming_signal_workspace,
+    )
+
+
+def _notify_key(streaming_output_notify) -> Optional[tuple]:
+    """A hashable key of an enabled N_CHUNK config, by its fields (None when off)."""
+    return None if streaming_output_notify is None else tuple(sorted(vars(streaming_output_notify).items()))
+
+
+def _streaming_key(streaming_options: dict) -> tuple:
+    """A hashable key of the streaming options: the N_CHUNK config by its fields."""
+    return tuple(
+        sorted((name, tuple(sorted(vars(value).items())) if name == "streaming_output_notify" else value) for name, value in streaming_options.items())
     )
 
 

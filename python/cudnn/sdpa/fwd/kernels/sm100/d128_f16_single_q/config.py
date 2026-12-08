@@ -9,7 +9,7 @@ Graph owners separately bound which geometries are admitted in this migration.
 
 from dataclasses import dataclass
 from typing import Tuple
-from cudnn.frost.tile_dsl.constants import DTYPE_FP16, DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, MASK_NONE, SCHED_NATURAL
+from cudnn.frost.tile_dsl.constants import DTYPE_FP16, DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4, MASK_NONE, SCHED_NATURAL
 from cudnn.sdpa.fwd.config_common import (
     TemplateParams,
     TmaIters,
@@ -122,6 +122,16 @@ class CfgD128Decode:
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
     RAGGED_Q: int = 0
+    # The batch-invariant class (TemplateParams.batch_invariant): BI = 1, the absolute chunk in tiles, and the exp2 form.
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_E2E: int = 0
+    KEY_MASK: int = 0
+    # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
+    CONVERT_WARPS: int = 0
+    CONVERT_WARP_BASE: int = 0
+    # Low-bit K/V: raw staging slots per side (K and V), filled by the load warp ahead of the converters (0: no raw slots).
+    RAW_STAGES: int = 0
 
 
 @dataclass(frozen=True)
@@ -217,6 +227,54 @@ class CfgD64Decode:
     PAGED_KV: int = 0
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_E2E: int = 0
+    KEY_MASK: int = 0
+    # Mixed FP8 K/V: a converter warpgroup (warps 12..15) widens the raw FP8 slots into the half KV ring.
+    CONVERT_WARPS: int = 0
+    CONVERT_WARP_BASE: int = 0
+    # Low-bit K/V: raw staging slots per side (K and V), filled by the load warp ahead of the converters (0: no raw slots).
+    RAW_STAGES: int = 0
+
+
+def _bi_fields(params: TemplateParams, d: int) -> dict:
+    """The batch-invariant record fields: the class's chunk, its exp2 form for head dim ``d`` and the correction warps'
+    registers for the merged-chunk accumulator they hold (``kernel._bi_merge``)."""
+    if not params.batch_invariant:
+        return {}
+    from .batch_invariant import CHUNK_TILES, e2e_for
+
+    if d not in (64, 128) or params.ragged_q or params.dtype_kv not in (-1, 0, 1, DTYPE_KV_NVFP4) or (params.thd_varlen and params.split_kv > 1):
+        raise ValueError("single-Q batch-invariant: D64 / D128 over half, FP8 or NVFP4 K/V; THD queries run fused")
+    # Half K/V: 240 (softmax) + 224 + 40 (service) = 504, the launch's 168 registers x 3 warpgroups. FP8 K/V adds the
+    # converter warpgroup at 40 (four warpgroups at 128): 240 + 192 + 40 + 40 = 512.
+    return dict(
+        BI=1,
+        BI_CHUNK_TILES=CHUNK_TILES,
+        BI_E2E=int(e2e_for(d)),
+        CORRECTION_REGS=192 if params.dtype_kv in (0, 1, DTYPE_KV_NVFP4) else 224,
+        KEY_MASK=int(params.key_mask),
+    )
+
+
+def _convert_fields(params: TemplateParams) -> dict:
+    """Low-bit (FP8 / NVFP4) K/V: sixteen warps, the fourth warpgroup converting."""
+    if params.dtype_kv not in (0, 1, DTYPE_KV_NVFP4):
+        return {}
+    return dict(CONVERT_WARPS=4, CONVERT_WARP_BASE=12, TOTAL_WARPS=16, THREADS_PER_CTA=16 * 32)
+
+
+def _raw_stages(params: TemplateParams, d: int) -> int:
+    """Raw low-bit slots per side: two let the load warp's TMA for the next tile overlap the converters widening this
+    one. Per-key scales at d128 keep one (a second slot and its scale staging exceed the SMEM cap), and so does NVFP4
+    below 64-key pages or without a page table (one slot measured faster at page 16; unpaged not measured). Half K/V
+    has no raw slots: 0."""
+    if params.dtype_kv in (0, 1):
+        return 1 if getattr(params, "kv_scale_th", 0) and d != 64 else 2
+    if params.dtype_kv == DTYPE_KV_NVFP4:
+        return 2 if params.paged_kv and params.page_size >= 64 else 1
+    return 0
 
 
 def _d128_smem_bytes(cfg) -> int:
@@ -244,7 +302,10 @@ def _d128_smem_bytes(cfg) -> int:
     # step's QK^T can overlap the softmax; counted for every quantized row (pessimistic for MXFP8).
     p = cfg.TILES_Q * cfg.TILE_M * cfg.TILE_N * cfg.BPE if cfg.DTYPE_QKV <= 1 else 0
     raw_kv = max(cfg.TILE_N * cfg.TILE_K, cfg.TILE_O * cfg.TILE_N) // cfg.CTA_MMA if cfg.DTYPE_KV in (DTYPE_E4M3, DTYPE_E5M2) and cfg.DTYPE_QKV > 1 else 0
-    return qo + k + v + p + raw_kv
+    if cfg.DTYPE_KV == DTYPE_KV_NVFP4 and cfg.DTYPE_QKV > 1:
+        # Packed bytes (two values each) plus the slot's E4M3 block scales (D / 16 per key).
+        raw_kv = max(cfg.TILE_N * cfg.TILE_K, cfg.TILE_O * cfg.TILE_N) // 2 + cfg.TILE_N * max(cfg.TILE_K, cfg.TILE_O) // 16
+    return qo + k + v + p + 2 * raw_kv * getattr(cfg, "RAW_STAGES", 0)  # RAW_STAGES raw low-bit slots each for K and V
 
 
 def _validate_cfg_d128_decode(cfg: CfgD128Decode) -> None:
@@ -257,7 +318,10 @@ def _validate_cfg_d128_decode(cfg: CfgD128Decode) -> None:
         (cfg.DTYPE_QKV in (DTYPE_BF16, DTYPE_FP16), "d128 decode: f16/bf16 only (the fp8 families keep the prefill tile)"),
         (cfg.DTYPE_O == cfg.DTYPE_QKV, "d128 decode: DTYPE_O must equal DTYPE_QKV"),
         (cfg.MMA_REGS == cfg.TMALDG_REGS == cfg.TMASTG_REGS == cfg.SCHEDULER_REGS, "d128 decode: MMA/TMALDG/TMASTG/SCHEDULER regs must match"),
-        (cfg.MMA_REGS + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS <= 512, "d128 decode: register budget over 512"),
+        (
+            cfg.MMA_REGS * (1 + cfg.CONVERT_WARPS // 4) + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS <= 512,
+            "d128 decode: register budget over 512",
+        ),
         (cfg.MMA_REGS % 8 == 0 and cfg.CORRECTION_REGS % 8 == 0 and cfg.SOFTMAX_REGS % 8 == 0, "d128 decode: per-role regs must be multiples of 8"),
         (cfg.CGA_M == 1 and cfg.CTA_MMA == 1, "d128 decode: one independent CTA per tile (cga1)"),
         (cfg.QO_ALIAS == 1, "d128 decode: Q and O share one SMEM slab (pays for the third KV stage)"),
@@ -269,7 +333,12 @@ def _validate_cfg_d128_decode(cfg: CfgD128Decode) -> None:
             f"d128 decode: SMEM {_d128_smem_bytes(cfg) // 1024} KiB over the SM100 {_SM100_MAX_DYN_SMEM // 1024} KiB per-CTA cap",
         ),
         (cfg.SOFTMAX_WARPGROUPS == 1 and cfg.CORRECTION_WARPS == 4, "d128 decode: one softmax warpgroup, four correction warps"),
-        (cfg.TOTAL_WARPS == 12 and cfg.THREADS_PER_CTA == 384, "d128 decode: 12 warps / 384 threads"),
+        (
+            cfg.TOTAL_WARPS == 12 + cfg.CONVERT_WARPS
+            and cfg.THREADS_PER_CTA == 32 * cfg.TOTAL_WARPS
+            and cfg.CONVERT_WARP_BASE == (12 if cfg.CONVERT_WARPS else 0),
+            "d128 decode: 12 warps (+ the converters) / 32 threads each",
+        ),
         (
             cfg.SOFTMAX_WG0_BASE == 0
             and cfg.CORR_WARP_BASE == 4
@@ -282,8 +351,8 @@ def _validate_cfg_d128_decode(cfg: CfgD128Decode) -> None:
         (cfg.READ_TILE_ARRIVERS == 11, f"d128 decode: expected READ_TILE_ARRIVERS=11, got {cfg.READ_TILE_ARRIVERS}"),
         (cfg.TILE_K_HW_BMM1 == 16 and cfg.TILE_K_HW_BMM2 == 16, "d128 decode: f16 K=16 MMA phases"),
         (
-            not cfg.THD_VARLEN or ((cfg.TILE_K == 128 and cfg.SPLIT_KV > 1) or (cfg.TILE_K == 192 and not cfg.PAGED_KV and not cfg.PACK_GQA)),
-            "single-Q THD: D128 split or unpacked nonpaged D192",
+            not cfg.THD_VARLEN or ((cfg.TILE_K == 128 and (cfg.SPLIT_KV > 1 or cfg.BI)) or (cfg.TILE_K == 192 and not cfg.PAGED_KV and not cfg.PACK_GQA)),
+            "single-Q THD: D128 split (or the batch-invariant class's fused THD) or unpacked nonpaged D192",
         ),
         (
             cfg.RAGGED_Q == 0 or (cfg.SPLIT_KV >= 2 and cfg.PAGED_KV == 1 and cfg.SEQ_Q_LENS_PRESENT == 0),
@@ -323,7 +392,7 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
         raise ValueError("single-Q tile: QK width must be 128 or 192")
     if d_qk == 192 and not (params.thd_varlen and not params.paged_kv and not params.pack_gqa):
         raise ValueError("D192 single-Q tile requires unpacked nonpaged THD")
-    if params.thd_varlen and not ((d_qk == 192 and not params.paged_kv) or (d_qk == 128 and params.split_kv > 1)):
+    if params.thd_varlen and not ((d_qk == 192 and not params.paged_kv) or (d_qk == 128 and (params.split_kv > 1 or params.batch_invariant))):
         raise ValueError("single-Q THD: D128 split or unpacked nonpaged D192")
     if params.pv_bf16 or not params.emit_amax_o:
         raise ValueError("d128 decode: pv_bf16 / emit_amax_o are MXFP8-only experiment axes")
@@ -331,8 +400,8 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
     dtype_o = params.dtype_qkv if params.dtype_o < 0 else params.dtype_o
     cfg = CfgD128Decode(
         TILE_K=d_qk,
-        # A raw FP8 tile shares the local load warp between K and V. Two
-        # converted stages leave room for that16KiB slab; uniform half keeps3.
+        # FP8 K/V adds one raw slot each for K and V; two converted stages
+        # leave room for them, uniform half keeps three.
         STAGES_KV=3 if d_qk == 128 and params.dtype_kv == -1 else 2,
         DTYPE_KV=params.dtype_kv,
         THD_VARLEN=int(params.thd_varlen),
@@ -367,6 +436,9 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         RAGGED_Q=int(params.ragged_q),
+        **_bi_fields(params, d_qk),
+        **_convert_fields(params),
+        RAW_STAGES=_raw_stages(params, d_qk),
     )
     _validate_cfg_d128_decode(cfg)
     return cfg, _tma_iters(cfg)
@@ -387,7 +459,10 @@ def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
         (cfg.DTYPE_QKV in (DTYPE_BF16, DTYPE_FP16), "d64 decode: f16/bf16 only"),
         (cfg.DTYPE_O == cfg.DTYPE_QKV, "d64 decode: DTYPE_O must equal DTYPE_QKV"),
         (cfg.MMA_REGS == cfg.TMALDG_REGS == cfg.TMASTG_REGS == cfg.SCHEDULER_REGS, "d64 decode: MMA/TMALDG/TMASTG/SCHEDULER regs must match"),
-        (cfg.MMA_REGS + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS <= 512, "d64 decode: register budget over 512"),
+        (
+            cfg.MMA_REGS * (1 + cfg.CONVERT_WARPS // 4) + cfg.CORRECTION_REGS + cfg.SOFTMAX_WARPGROUPS * cfg.SOFTMAX_REGS <= 512,
+            "d64 decode: register budget over 512",
+        ),
         (cfg.MMA_REGS % 8 == 0 and cfg.CORRECTION_REGS % 8 == 0 and cfg.SOFTMAX_REGS % 8 == 0, "d64 decode: per-role regs must be multiples of 8"),
         (cfg.CGA_M == 1 and cfg.CTA_MMA == 1, "d64 decode: one independent CTA per tile (cga1)"),
         (cfg.QO_ALIAS == 1, "d64 decode: Q and O share one SMEM slab"),
@@ -399,7 +474,12 @@ def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
             f"d64 decode: SMEM {_d128_smem_bytes(cfg) // 1024} KiB over the SM100 {_SM100_MAX_DYN_SMEM // 1024} KiB per-CTA cap",
         ),
         (cfg.SOFTMAX_WARPGROUPS == 1 and cfg.CORRECTION_WARPS == 4, "d64 decode: one softmax warpgroup, four correction warps"),
-        (cfg.TOTAL_WARPS == 12 and cfg.THREADS_PER_CTA == 384, "d64 decode: 12 warps / 384 threads"),
+        (
+            cfg.TOTAL_WARPS == 12 + cfg.CONVERT_WARPS
+            and cfg.THREADS_PER_CTA == 32 * cfg.TOTAL_WARPS
+            and cfg.CONVERT_WARP_BASE == (12 if cfg.CONVERT_WARPS else 0),
+            "d64 decode: 12 warps (+ the converters) / 32 threads each",
+        ),
         (
             cfg.SOFTMAX_WG0_BASE == 0
             and cfg.CORR_WARP_BASE == 4
@@ -411,7 +491,7 @@ def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
         ),
         (cfg.READ_TILE_ARRIVERS == 11, f"d64 decode: expected READ_TILE_ARRIVERS=11, got {cfg.READ_TILE_ARRIVERS}"),
         (cfg.TILE_K_HW_BMM1 == 16 and cfg.TILE_K_HW_BMM2 == 16, "d64 decode: f16 K=16 MMA phases"),
-        (not cfg.THD_VARLEN or cfg.PAGED_KV or cfg.SPLIT_KV > 1, "d64 decode: unsplit THD requires paged KV"),
+        (not cfg.THD_VARLEN or cfg.PAGED_KV or cfg.SPLIT_KV > 1 or cfg.BI, "d64 decode: unsplit THD requires paged KV"),
         (cfg.N_BMM2_CHUNKS * cfg.BMM2_CHUNK_SIZE == cfg.TILE_N, "d64 decode: BMM2 chunking is TILE_N-derived"),
         (
             cfg.Q_SWZ_BYTES == 128 and cfg.K_SWZ_BYTES == 128 and cfg.V_SWZ_BYTES == 128 and cfg.O_SWZ_BYTES == 128,
@@ -425,9 +505,10 @@ def _validate_cfg_d64_decode(cfg: CfgD64Decode) -> None:
 
 def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]:
     """Config for ``sm100/d128_f16_single_q/kernel.py`` at ``d_flavor=64`` -- the d64
-    flavor at ``cta_mma=1``.  Backstop, like every ``make_cfg_*``."""
-    if params.decode_quad:
-        raise ValueError("single-Q configuration cannot select the quadrant implementation")
+    flavor at ``cta_mma=1``.  Backstop, like every ``make_cfg_*``.  Under ``batch_invariant``, ``decode_quad`` selects
+    the class's quadrant placement (``kernel.BI_QUAD``); the non-BI quadrant softmax is ``sm100/d64_f16_quadrant``."""
+    if params.decode_quad and not (params.batch_invariant and params.early_q and not params.thd_varlen):
+        raise ValueError("single-Q configuration runs the quadrant form only as the batch-invariant placement (early Q, not THD)")
     _validate_params("d64", params)
     if not params.decode_tile:
         raise ValueError("d64 decode: this tile is selected by decode_tile=True (the d64 prefill leg also runs cga1)")
@@ -435,7 +516,7 @@ def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]
         raise ValueError(f"d64 decode: the decode tile is cga1 only (cta_mma=1); got cta_mma={params.cta_mma}")
     if params.dtype_qkv not in (DTYPE_BF16, DTYPE_FP16):
         raise ValueError(f"d64 decode: f16/bf16 inputs only (DTYPE_QKV 2/3); got {params.dtype_qkv}")
-    if params.thd_varlen and not params.paged_kv and params.split_kv == 1:
+    if params.thd_varlen and not params.paged_kv and params.split_kv == 1 and not params.batch_invariant:
         # Nonpaged split loads use compact or per-sequence input descriptors;
         # the shared combine owns final O/Stats origins. Unsplit stays on prefill.
         raise ValueError("d64 decode: unsplit THD requires paged KV")
@@ -475,6 +556,9 @@ def make_cfg_d64_decode(params: TemplateParams) -> Tuple[CfgD64Decode, TmaIters]
         PACK_G=_pack_g(params, CfgD64Decode.TILE_M, partial=True),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
+        **_bi_fields(params, 64),
+        **_convert_fields(params),
+        RAW_STAGES=_raw_stages(params, 64),
     )
     _validate_cfg_d64_decode(cfg)
     return cfg, _tma_iters(cfg)

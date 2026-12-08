@@ -51,6 +51,69 @@ def packed_token_capacity(seq_lens):
     return (sum(seq_lens) // 64 + 1) * 64
 
 
+# TE qkv_layout -> (outer dims, interleave count) per port. "t" is THD: packed tokens addressed by ragged offsets.
+_TE_LAYOUTS = {
+    "sbhd": {"q": ("sb", 1), "k": ("sb", 1), "v": ("sb", 1), "o": ("sb", 1)},
+    "bshd_bs2hd": {"q": ("bs", 1), "k": ("bs", 2), "v": ("bs", 2), "o": ("bs", 1)},
+    "sbhd_sb2hd": {"q": ("sb", 1), "k": ("sb", 2), "v": ("sb", 2), "o": ("sb", 1)},
+    "bs3hd": {"q": ("bs", 3), "k": ("bs", 3), "v": ("bs", 3), "o": ("bs", 1)},
+    "sb3hd": {"q": ("sb", 3), "k": ("sb", 3), "v": ("sb", 3), "o": ("sb", 1)},
+    "thd": {"q": ("t", 1), "k": ("t", 1), "v": ("t", 1), "o": ("t", 1)},
+    "thd_t2hd": {"q": ("t", 1), "k": ("t", 2), "v": ("t", 2), "o": ("t", 1)},
+    "thd_t3hd": {"q": ("t", 3), "k": ("t", 3), "v": ("t", 3), "o": ("t", 1)},
+    # Head-interleaved records [.., H, n, D]: the n tensors alternate inside each head.
+    "bsh3d": {"q": ("bs", 3, "h"), "k": ("bs", 3, "h"), "v": ("bs", 3, "h"), "o": ("bs", 1)},
+    "sbh3d": {"q": ("sb", 3, "h"), "k": ("sb", 3, "h"), "v": ("sb", 3, "h"), "o": ("sb", 1)},
+    "bshd_bsh2d": {"q": ("bs", 1), "k": ("bs", 2, "h"), "v": ("bs", 2, "h"), "o": ("bs", 1)},
+    "sbhd_sbh2d": {"q": ("sb", 1), "k": ("sb", 2, "h"), "v": ("sb", 2, "h"), "o": ("sb", 1)},
+    "th3d": {"q": ("t", 3, "h"), "k": ("t", 3, "h"), "v": ("t", 3, "h"), "o": ("t", 1)},
+    "thd_th2d": {"q": ("t", 1), "k": ("t", 2, "h"), "v": ("t", 2, "h"), "o": ("t", 1)},
+}
+
+
+def te_layout_strides(layout, shapes):
+    """BHSD-ordered strides of each port's view into TE's physical buffer. An interleave count n > 1 is one
+    tensor of an [.., n, H, D] record (K and V of a fused KV projection, or Q/K/V of a fused QKV), so every
+    port of the record must share H and D. The harness allocates each port separately with these strides and
+    NaN-fills the record's other slots, so a read or write of a sibling slot is caught."""
+    ports = {name: (spec + ("token",))[:3] for name, spec in _TE_LAYOUTS[layout].items()}
+    for n in (2, 3):
+        group = [name for name, (_, count, _) in ports.items() if count == n]
+        assert len({(shapes[name][1], shapes[name][3]) for name in group}) <= 1, f"{layout}: {group} must share heads and head_dim"
+    strides = {}
+    for name, (outer, count, where) in ports.items():
+        b, h, s, d = shapes[name]
+        token, head = count * h * d, count * d if where == "h" else d
+        if outer == "t":
+            strides[name] = compute_packed_strides(shapes[name], token_gap=token - h * head, head_gap=head - d)
+        elif outer == "bs":
+            strides[name] = (s * token, head, token, 1)
+        else:
+            strides[name] = (token, head, b * token, 1)
+    return strides
+
+
+def te_natural_view(layout, view):
+    """The tensor TE binds for a port: the same storage as the declared (B, H, S, D) view, in the layout's natural
+    shape -- (B, S, H, D) for bs, (S, B, H, D) for sb. THD binds the (T, H, D) storage, which the caller holds."""
+    outer = _TE_LAYOUTS[layout]["q"][0]
+    return view.permute(0, 2, 1, 3) if outer == "bs" else view.permute(2, 0, 1, 3)
+
+
+def padded_origin_rows(seq_lens, rng, max_gap=17):
+    """B+1 physical start rows: sequence i at [rows[i], rows[i] + seq_lens[i]), then 0..max_gap filler rows
+    (TE's cu_seqlens_padded). With two or more sequences an interior gap is nonzero, so some sequence starts
+    away from its length prefix sum."""
+    gaps = [rng.randint(0, max_gap) for _ in seq_lens]
+    interior = gaps[:-1] if len(gaps) > 1 else gaps
+    if interior and not any(interior):
+        gaps[0] = rng.randint(1, max_gap)
+    rows = [0]
+    for length, gap in zip(seq_lens, gaps):
+        rows.append(rows[-1] + length + gap)
+    return rows
+
+
 def get_strides_from_layout(shape, layout, gaps=[0, 0, 0, 0], rng_geom=None):
     """Compute strides for a given layout string (e.g. 'bshd', 'bhsd')."""
     assert "".join(sorted(layout)) == "bdhs", f"wrong layout '{layout}'"
@@ -264,6 +327,27 @@ class ExecConfig:
     # Missing ports retain compact prefixes. Serialized with --repro; these are
     # storage rows, before each port's token stride and offset multiplier.
     ragged_origin_rows: dict[str, list[int]] = None
+    # TransformerEngine's declaration contracts (the te_* cases of test_mhas_v2).
+    #   attn_scale_value      the softmax scale; None = ATTN_SCALE of the harness. Negative and 0 are legal.
+    #   runtime_attn_scale    attn_scale is a pass-by-value graph tensor bound at execute, not a graph constant.
+    #   declared_token_slack  max_total_seq_len_q/kv declared this many tokens above total_q/total_kv while every
+    #                         buffer stays sized to total_q/total_kv (TE's bucketed capacity). The forward declares
+    #                         only under declare_total_seq_len; the backward always declares.
+    #   te_layout             a TE qkv_layout (keys of _TE_LAYOUTS): fills the Q/K/V/O strides left None.
+    #   te_bind_natural       execute binds each port as TE does: the declared storage in the layout's natural shape
+    #                         ((B, S, H, D), (S, B, H, D) or the (T, H, D) storage), not the declared (B, H, S, D) view.
+    attn_scale_value: float = None
+    runtime_attn_scale: bool = False
+    declared_token_slack: int = 0
+    te_layout: str = None
+    te_bind_natural: bool = False
+    # Paged forward under a left window: NaN-fill every K/V pool page wholly before the first key ANY query row of its
+    # request sees (the pages serving engines recycle behind a sliding window, #3194).
+    paged_nan_before_window: bool = False
+    # Paged forward: NaN-fill the unwritten rows past seq_len_kv inside each request's last live page.
+    paged_nan_tail_rows: bool = False
+    # Request the BATCH_INVARIANT numerical note on the graph under test (exec_sdpa_every_plan).
+    batch_invariant: bool = False
 
     @property
     def is_train(self):
@@ -317,6 +401,12 @@ class ExecConfig:
                 self.total_kv = packed_token_capacity([minimum_kv])
             assert self.total_q >= minimum_q, f"total_q={self.total_q} < required physical rows {minimum_q}"
             assert self.total_kv >= minimum_kv, f"total_kv={self.total_kv} < required physical rows {minimum_kv}"
+
+        if self.te_layout is not None:
+            assert self.is_ragged == (_TE_LAYOUTS[self.te_layout]["q"][0] == "t"), f"te_layout={self.te_layout} needs is_ragged={not self.is_ragged}"
+            for name, stride in te_layout_strides(self.te_layout, {n: getattr(self, f"shape_{n}") for n in ("q", "k", "v", "o")}).items():
+                if getattr(self, f"stride_{name}") is None:
+                    setattr(self, f"stride_{name}", stride)
 
         # Compute strides if not provided (packed for ragged, default BHSD otherwise).
         # with_ragged_token_gap (default True): per-tensor token-stride gaps,

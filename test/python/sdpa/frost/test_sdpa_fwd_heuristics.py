@@ -151,8 +151,12 @@ def test_split_model_sees_the_launched_pack_group(monkeypatch):
             # The combine still reduces the graph's own (S_q, H, B) rows.
             assert kw["combine_rows"] == 1 * 96 * b
         assert f16[0].knobs.pack_gqa is True and f16[0].knobs.cga == 1, (b, f16[0].knobs)
-        # Exactly the split the model gives the 8-packed-head geometry on the decode tile.
-        assert f16[0].knobs.split_kv == real(q_tiles=1, heads_q=8, batch=b, kv_tiles=32, sm_count=148, combine_rows=96 * b, ctas_per_tile=1)
+        # Exactly the split the model gives the 8-packed-head geometry on the decode tile, under whatever per-domain
+        # constants the planner hands it.
+        packed = [kw for kw in seen if kw["heads_q"] == 8]
+        for kw in packed:
+            assert (kw["batch"], kw["kv_tiles"], kw["sm_count"], kw["ctas_per_tile"]) == (b, 32, 148, 1), kw
+        assert {real(**kw) for kw in packed} == {f16[0].knobs.split_kv}
 
 
 @pytest.mark.L0
@@ -650,10 +654,9 @@ def test_sm120_fp8_dense_layouts_and_split_output(dim):
     ("mxfp8", "d_qk", "d_v", "expected_cga"),
     # Per-tensor FP8 d128 runs its unsplit leg at cga1 (one 256-row CTA, the
     # geometry cuDNN's fp8 kernel uses; B200: llama causal S=2K 1.18x -> 1.14x,
-    # AR-DiT no-split 1.07x -> 1.05x); MXFP8 d128 keeps the cga2 pair on a dense
-    # unsplit graph -- its cga1 serves only the packed-GQA banded leg while the
-    # per-tile K/V walk is at most _SM100_MXFP8_D128_CGA1_MAX_WALK keys; the split
-    # leg and the unpacked legs keep the pair (heuristics._auto_sched_cga).
+    # AR-DiT no-split 1.07x -> 1.05x); MXFP8 d128 keeps the cga2 pair on this
+    # sub-wave unsplit graph (the cga1 legs are covered by
+    # test_sm100_mxfp8_d128_causal_cga_and_scheduler_per_class).
     [(False, 128, 128, 1), (True, 128, 128, 2), (False, 256, 256, 1), (True, 256, 256, 1)],
     ids=["per_tensor-d128", "block_scale-d128", "per_tensor-d256", "block_scale-d256"],
 )
@@ -683,7 +686,7 @@ def test_quantized_cga_follows_selected_native_flavor(mxfp8, d_qk, d_v, expected
     if (d_qk, d_v) == (128, 128):
         # Both d128 quantized rows offer both widths (per-tensor: a dense graph runs
         # cga1 split or unsplit, the paged / THD legs keep the row's cga2; MXFP8: cga1
-        # only for the short-walk packed banded leg, the split leg keeps the pair), so
+        # on some unsplit legs, the split leg keeps the pair), so
         # the plan list may carry both.
         assert {plan.knobs.cga for plan in plans} <= {1, 2}
         if not mxfp8:
@@ -701,6 +704,38 @@ def test_quantized_cga_follows_selected_native_flavor(mxfp8, d_qk, d_v, expected
     else:
         reason = "requires TILE_CGA_M=1"
         assert reason in engines.mismatch(spec.capabilities, facts, engines.SdpaFwdKnobs(cga=wrong_cga))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)], ids=["cc100", "cc103"])
+@pytest.mark.parametrize(
+    ("b", "h_q", "h_kv", "s", "expected"),
+    [
+        (4, 32, 32, 4096, (1, SCHED_LPT_L2)),  # MHA whose cga1 grid fills a wave
+        (1, 48, 8, 8192, (1, SCHED_LPT_L2)),  # a GQA ratio that does not divide the tile, full wave
+        (1, 8, 8, 2048, (2, SCHED_LPT)),  # sub-wave MHA keeps the pair
+        (2, 64, 8, 2048, (2, SCHED_LPT)),  # packed GQA, short walk: dense causal keeps the pair
+    ],
+    ids=["mha-wave", "gqa6-wave", "mha-subwave", "packed"],
+)
+def test_sm100_mxfp8_d128_causal_cga_and_scheduler_per_class(cc, b, h_q, h_kv, s, expected):
+    """One cell per class of the SM100 MXFP8 d128 dense causal forward: the primary set's (cga, scheduler)."""
+    from frost_test_utils import mxfp8_engine_name
+
+    facts = _facts(
+        b=b,
+        h_q=h_q,
+        h_kv=h_kv,
+        s_q=s,
+        s_kv=s,
+        dtype=cudnn.data_type.FP8_E4M3,
+        dtype_o=cudnn.data_type.BFLOAT16,
+        is_mxfp8=True,
+        device_cc=cc,
+    )
+    plans = recommend("A", facts, {mxfp8_engine_name("sm100", 128, 128): 20510})
+    assert plans and (plans[0].knobs.split_kv or 1) == 1
+    assert (plans[0].knobs.cga, plans[0].knobs.sched_policy) == expected, plans[0].knobs
 
 
 @pytest.mark.L0
@@ -1069,7 +1104,7 @@ def _build_decodeish_graph(*, causal=True):
     q = g.tensor(dim=(B, H, SQ, D), stride=(SQ * H * D, D, H * D, 1), data_type=cudnn.data_type.HALF, name="q")
     k = g.tensor(dim=(B, H, SKV, D), stride=(SKV * H * D, D, H * D, 1), data_type=cudnn.data_type.HALF, name="k")
     v = g.tensor(dim=(B, H, SKV, D), stride=(SKV * H * D, D, H * D, 1), data_type=cudnn.data_type.HALF, name="v")
-    o, st = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / math.sqrt(D), is_inference=False, use_causal_mask=causal)
+    o, st = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / math.sqrt(D), generate_stats=True, use_causal_mask=causal)
     o.set_output(True).set_dim((B, H, SQ, D)).set_stride((SQ * H * D, D, H * D, 1))
     st.set_output(True).set_data_type(cudnn.data_type.FLOAT)
     g.validate()
