@@ -1719,7 +1719,7 @@ _SASS_PROBE = inspect.getsource(kernel_sass) + inspect.getsource(ptx_entry) + te
         print("REJECT", c, "->", (proc.stderr.strip().splitlines() or [str(proc.returncode)])[-1])
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
-    symbol, ptx = ptx_entry(open(ptxs[-1], encoding="utf-8", errors="replace").read(), "cudnn_sdpa_fwd_sm90_d128_multi_q")
+    symbol, ptx = ptx_entry(open(ptxs[-1], encoding="utf-8", errors="replace").read(), "cudnn_" + mod._template_contract.NAME)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
     sass = kernel_sass(sass, symbol)
     text = [ln for ln in sass if re.match(r"\s+/\*[0-9a-f]{4,}\*/", ln)]
@@ -1909,6 +1909,7 @@ def _assert_bias_release_rendering(case, dump):
     assert last is not None and all(site.parameter == last for site in dependent), f"{case}: the mask is not the kernel's last parameter ({last}):\n{listing}"
 
 
+@pytest.mark.host_only(90)
 @pytest.mark.parametrize("case", [pytest.param(c, marks=_level(c in _L0_SASS)) for c in _SASS_CASES])
 def test_d128_register_split_no_spills_and_no_wgmma_serialization(tmp_path, case):
     """The register partition and spill budget apply to every scheduler and body. Subset barriers must

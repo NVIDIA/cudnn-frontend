@@ -90,7 +90,6 @@ class TestHalfForwardOwnerRegressions:
     test_wide_thd_batch_and_golden = staticmethod(_paged_thd.test_wide_thd_batch_and_golden)
 
 
-@requires_rubin
 @pytest.mark.L0
 class TestSparseDecodeForwardRegressions:
     """Exercise the reference ABI and explicit decode body through the CI entry."""

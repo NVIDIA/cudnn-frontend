@@ -94,7 +94,7 @@ _PROBE_SRC = inspect.getsource(ptx_entry) + textwrap.dedent('''
 
 
     @cute.kernel
-    def probe(mWord: cute.Tensor, mData: cute.Tensor, mOut: cute.Tensor, form: cutlass.Constexpr[int], units: cutlass.Constexpr[int], rz_arg: cutlass.Int32):
+    def probe(mWord: cute.Tensor, mData: cute.Tensor, mOut: cute.Tensor, form: cutlass.Constexpr[int], units: cutlass.Constexpr[int], rz_arg: cutlass.Int32, duplicate: cutlass.Constexpr[bool]):
         rz = release_zero(rz_arg)
         tidx = cutlass.Int32(cute.arch.thread_idx()[0])
         bidx = cutlass.Int32(cute.arch.block_idx()[0])
@@ -107,6 +107,8 @@ _PROBE_SRC = inspect.getsource(ptx_entry) + textwrap.dedent('''
                 dst = (mData.iterator + tidx * cutlass.Int32(4)).raw_ptr()
                 dst.store(cutlass.Vector.from_elements(tuple(mOut[tidx + cutlass.Int32(g)] for g in range(4)), cutlass.Float32), alignment=16)
                 release_add(word, 1, form == FORM_HANDOVER_COUNT_ZERO)
+                if cutlass.const_expr(duplicate):
+                    release_add(word, 1, form == FORM_HANDOVER_COUNT_ZERO)
             else:
                 count = poll_then_acquire(word, cutlass.Int32(LANES), form != FORM_HANDOVER)
                 zero = acquired_zero(count, LANES) if cutlass.const_expr(form == FORM_HANDOVER_COUNT_ZERO) else consumed_zero(count, rz)
@@ -120,7 +122,12 @@ _PROBE_SRC = inspect.getsource(ptx_entry) + textwrap.dedent('''
 
     @cute.jit
     def launch(word: cute.Tensor, data: cute.Tensor, out: cute.Tensor, form: cutlass.Constexpr[int], units: cutlass.Constexpr[int], stream: cuda.CUstream):
-        probe(word, data, out, form, units, cutlass.Int32(0)).launch(grid=(2, 1, 1), block=(LANES, 1, 1), stream=stream)
+        probe(word, data, out, form, units, cutlass.Int32(0), False).launch(grid=(2, 1, 1), block=(LANES, 1, 1), stream=stream)
+
+
+    @cute.jit
+    def launch_writer(word: cute.Tensor, data: cute.Tensor, out: cute.Tensor, duplicate: cutlass.Constexpr[bool], stream: cuda.CUstream):
+        probe(word, data, out, FORM_HANDOVER, 0, cutlass.Int32(0), duplicate).launch(grid=(1, 1, 1), block=(LANES, 1, 1), stream=stream)
 
 
     if __name__ == "__main__":
@@ -195,6 +202,36 @@ def handover(request, tmp_path_factory):
     if not arch_known_to_the_dsl(ARCH):
         pytest.skip(f"this cutlass-dsl has no {ARCH}")
     return (*_run_probe(tmp_path_factory.mktemp("handover"), request.param), request.param)
+
+
+def test_writer_contributes_one_credit_per_lane(tmp_path):
+    """Read the completed writer's count without starting a reader that could spin on a bad count."""
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+    import torch
+
+    probe_file = tmp_path / "writer.py"
+    probe_file.write_text(_PROBE_SRC)
+    spec = importlib.util.spec_from_file_location("_handover_writer", probe_file)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    word = torch.zeros(1, dtype=torch.int32, device="cuda")
+    data = torch.empty(4 * mod.LANES, dtype=torch.float32, device="cuda")
+    out = torch.ones_like(data)
+    args = tuple(from_dlpack(t, assumed_align=16) for t in (word, data, out))
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+
+    def check_credits(duplicate):
+        word.zero_()
+        writer = cute.compile(mod.launch_writer, *args, duplicate, stream)
+        writer(*args, stream)
+        actual = word.item()
+        assert actual == mod.LANES, f"writer credits: {actual} for {mod.LANES} lanes"
+
+    check_credits(False)
+    with pytest.raises(AssertionError, match=rf"writer credits: {2 * mod.LANES} for {mod.LANES} lanes"):
+        check_credits(True)
 
 
 @pytest.mark.host_only(80)

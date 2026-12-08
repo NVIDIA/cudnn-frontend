@@ -6767,7 +6767,7 @@ _D256_PTX_PROBE = inspect.getsource(ptx_entry) + textwrap.dedent("""
     ptx = sorted(glob.glob(os.path.join(dump, "**", "*.ptx"), recursive=True), key=os.path.getmtime)
     if not ptx:
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
-    _, text = ptx_entry(open(ptx[-1], encoding="utf-8").read(), "cudnn_kernel__kernel")
+    _, text = ptx_entry(open(ptx[-1], encoding="utf-8").read(), "cudnn_" + mod._implementation_contract.NAME + "_kernel__kernel")
     for name, pat in (
         ("EX2_F32", r"ex2\\.approx(?:\\.ftz)?\\.f32\\b"),
         ("EX2_F16X2", r"ex2\\.approx(?:\\.ftz)?\\.f16x2\\b"),

@@ -129,7 +129,9 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 
 ### General
 
-- Do not pin PTX, SASS or module hashes or exact mnemonic counts. Assert a kernel-scoped ordering or register-balance property whose violation can cause wrong output or a hang, and run host-only checks on one CI lane with `@pytest.mark.host_only(owner_cc)`. Detect pins by searching for `md5`, `hashlib` or `sha` near `ptx`, `sass` or `cubin`, and `== <integer>` on mnemonic counts.
+- Do not pin PTX, SASS or module hashes or exact mnemonic counts. Assert a kernel-scoped ordering or register-balance property whose violation can cause wrong output or a hang. Detect pins by searching for `md5`, `hashlib` or `sha` near `ptx`, `sass` or `cubin`, and `== <integer>` on mnemonic counts.
+
+- Mark every test that only compiles, disassembles or inspects generated code (PTX, SASS, cubin, registers or instructions) and never launches a kernel with `@pytest.mark.host_only(owner_cc)`. Keep it beside the kernel it tests and select its owner in the shared pytest collection hook so the suite can move to a CPU-only runner through one selector change. Collection rejects compile/disassembly helper use without a launch or an owner marker.
 
 - **A regression test must be seen RED.** Restore the old line, confirm the test fails, restore the fix.
 - Gate on capability: skip via `check_support()` failures, `cudnn.backend_version()`, `torch.cuda.get_device_capability()`. Architecture-specific adjustments use device capability, not engine-name suffixes.

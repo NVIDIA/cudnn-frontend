@@ -270,6 +270,7 @@ def test_native_d576_long_cache_split_replay():
         graph.reset()
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @requires_dsl
 @requires_pre_rubin_blackwell

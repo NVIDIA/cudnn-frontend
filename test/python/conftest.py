@@ -43,6 +43,8 @@ except (ImportError, OSError):
 
 import cudnn
 
+from host_only_checks import require_host_only_markers
+
 # Caller-owned DSA plan contracts: host-sync and compile-allocation detectors.
 from rule8_detector import _execute_never_blocks_the_host, compile_allocates_nothing  # noqa: E402,F401
 
@@ -498,6 +500,7 @@ def pytest_collection_modifyitems(config, items):
     # (pinned by test_tiers.py).  The JAX skip markers are order-independent.
     _require_level_markers(items)
     _apply_tier_markers(config, items)
+    require_host_only_markers(items)
     _select_host_only_tests(config, items)
     _skip_jax_tests_when_xla_cannot_compile(items)
 

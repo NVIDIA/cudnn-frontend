@@ -658,7 +658,11 @@ def kernel_sass(lines, symbol_prefix="cudnn_kernel__kernel"):
         if re.match(r"\s*\.section\s+", line):
             match = re.match(r"\s*\.section\s+\.text\.([^,\s]+)", line)
             current = match.group(1) if match else None
-            if current is not None and (current == symbol_prefix or current.startswith(symbol_prefix + "_")):
+            if current is None:
+                continue
+            # Implementation-owned attention kernels add their public name before the kernel symbol.
+            owned = symbol_prefix == "cudnn_kernel__kernel" and re.match(r"cudnn_sdpa_(?:fwd|bwd)_\w+_kernel__kernel(?:_|$)", current)
+            if owned or current == symbol_prefix or current.startswith(symbol_prefix + "_"):
                 if current in entries:
                     raise AssertionError(f"duplicate attention text section {current}")
                 entries[current] = []

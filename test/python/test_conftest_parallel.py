@@ -75,6 +75,34 @@ def test_host_only_selection_preserves_device_tests_and_local_collection(top_con
         assert reported == [case for case in items if case not in expected]
 
 
+def test_collection_requires_an_owner_for_an_offline_probe(top_conftest, request):
+    from sdpa.frost.frost_test_utils import run_sass_probe
+
+    def probe():
+        run_sass_probe()
+
+    def mixed():
+        run_sass_probe()
+        graph = SimpleNamespace()
+        graph.execute()
+
+    def uncalled_launch():
+        run_sass_probe()
+        graph = SimpleNamespace()
+        return graph.execute
+
+    def make_item(fn):
+        return pytest.Function.from_parent(request.node.parent, name=fn.__name__, callobj=fn)
+
+    offline = make_item(probe)
+    with pytest.raises(pytest.UsageError, match=r"host_only\(owner_cc\)"):
+        top_conftest.require_host_only_markers([offline])
+    with pytest.raises(pytest.UsageError, match="uncalled_launch"):
+        top_conftest.require_host_only_markers([make_item(uncalled_launch)])
+    offline.add_marker(pytest.mark.host_only(80))
+    top_conftest.require_host_only_markers([offline, make_item(mixed)])
+
+
 def test_routing_dir_is_keyed_by_this_host_and_this_runs_id(top_conftest):
     base, path, run_id = top_conftest._FROST_ROUTING_BASE, top_conftest._FROST_ROUTING_DIR, top_conftest._FROST_RUN_ID
     assert run_id and path == f"{base}_{_host_tag()}_{run_id}", (base, path, run_id)
