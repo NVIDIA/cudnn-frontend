@@ -1171,6 +1171,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 # The fold follows the class's fused walk: SM90 descending, the SM100 class ascending.
                 ascending=type(api).__name__ != "SdpaFwdDslSm90",
                 has_o_scale=bool(getattr(api, "o_scale", False)),
+                # The plan's programmatic-dependent-launch form reaches the fixup as it reaches the combine.
+                use_pdl=bool(getattr(api, "use_pdl", False)),
             )
             s.combine_o_scale = True  # the fixup frame ends with o_scale (None unless compiled in)
             fn = positional_entry(owner)
