@@ -1949,7 +1949,7 @@ class Graph : public ICudnn, public INode {
         CHECK_CUDNN_FRONTEND_ERROR(plans.is_plan_index_executable(plan_index));
         RETURN_CUDNN_FRONTEND_ERROR_IF(!override_uids.empty() && plans.refuses_shape_overrides(plan_index),
                                        error_code_t::GRAPH_EXECUTION_FAILED,
-                                       "The streamK decode config of engine 8 ignores execute-time shape overrides "
+                                       "The SDPA streamK decode config ignores execute-time shape overrides "
                                        "(#3224); rebuild the plan with is_override_shape_enabled.");
 
         // Every mapping/ordered/raw-pointer entry reaches here. Reject a missing
