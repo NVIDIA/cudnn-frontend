@@ -1366,6 +1366,20 @@ def _sm120_decode_tile_m(caps: Capabilities, facts) -> int:
     return tile_m or (32 if multi_q else 0)
 
 
+def _sm120_prefers_tile_m_64(facts) -> bool:
+    """The prefill grid cannot fill the machine and each CTA has enough KV tiles to amortize the extra Q-tile loop (see
+    :func:`_sm120_tiles`)."""
+    sm_count = facts.device_sm_count or 0
+    grid = -(-facts.s_q // 128) * facts.h_q * facts.b
+    if facts.causal:
+        grid //= 2
+    kv_tiles = -(-facts.s_kv // 128)
+    fine = sm_count > 0 and (grid * 2 <= sm_count or (grid * 2 <= 3 * sm_count and kv_tiles >= 12))
+    # THD over paged KV runs a persistent machine-sized grid that claims units, so a
+    # smaller Q tile adds no occupancy and only doubles the K/V page gathers.
+    return fine and not (facts.thd and facts.has_paged_kv)
+
+
 def _sm120_tiles(caps: Capabilities, facts) -> Tuple[int, int]:
     """(tile_m, tile_n) for the SM120 SDPA-forward prefill cell.
 
@@ -1396,15 +1410,7 @@ def _sm120_tiles(caps: Capabilities, facts) -> Tuple[int, int]:
     decode_tile_m = _sm120_decode_tile_m(caps, facts)
     if decode_tile_m:
         return decode_tile_m, _sm120_decode_kv_stage(*_sm120_envelope(facts))
-    sm_count = facts.device_sm_count or 0
-    grid = -(-facts.s_q // 128) * facts.h_q * facts.b
-    if facts.causal:
-        grid //= 2
-    kv_tiles = -(-facts.s_kv // 128)
-    fine = sm_count > 0 and (grid * 2 <= sm_count or (grid * 2 <= 3 * sm_count and kv_tiles >= 12))
-    # THD over paged KV runs a persistent machine-sized grid that claims units, so a
-    # smaller Q tile adds no occupancy and only doubles the K/V page gathers.
-    preferred_tile_m = 64 if fine and not (facts.thd and facts.has_paged_kv) else 128
+    preferred_tile_m = 64 if _sm120_prefers_tile_m_64(facts) else 128
     kv_order = kv_tile_preference(facts.d_qk, mxfp8=facts.is_mxfp8)
     # Prefer the selected query tile, then larger query tiles and faster KV tiles.
     candidate_tiles = sorted(
@@ -4699,20 +4705,25 @@ def _recommend_batch_invariant(kind, facts, offered):
             knobs = SdpaFwdKnobs(sched_policy=scheds[0], tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1)
             if mismatch(spec.capabilities, facts, knobs) is None:
                 out.append(PlanConfig(engine_id, knobs))
+        tile_ms = [tile_m]
+        if owner is _sm120_bi:
+            # The query tile does not reach the SM120 class's bits; it leads with the general prefill row's choice.
+            tile_ms = [64, 128] if _sm120_prefers_tile_m_64(facts) else [128, 64]
         for split in splits:
             for pack in packs:
                 for sched in scheds:
-                    knobs = SdpaFwdKnobs(
-                        sched_policy=sched,
-                        tile_m=tile_m,
-                        tile_n=tile_n,
-                        cga=2 if spec.name == _sm100_bi_lookahead.NAME else 1,
-                        pack_gqa=pack,
-                        split_kv=chunks if split else 1,
-                        kv_chunk_split=split or None,
-                    )
-                    if mismatch(spec.capabilities, facts, knobs) is None:
-                        out.append(PlanConfig(engine_id, knobs))
+                    for tm in tile_ms:
+                        knobs = SdpaFwdKnobs(
+                            sched_policy=sched,
+                            tile_m=tm,
+                            tile_n=tile_n,
+                            cga=2 if spec.name == _sm100_bi_lookahead.NAME else 1,
+                            pack_gqa=pack,
+                            split_kv=chunks if split else 1,
+                            kv_chunk_split=split or None,
+                        )
+                        if mismatch(spec.capabilities, facts, knobs) is None:
+                            out.append(PlanConfig(engine_id, knobs))
     # A D64 decode-shaped unit leads with the quadrant placement: the single-Q body has one warp exponentiate every live
     # row, and the quadrant placement spreads those exponentials over the four softmax warps. Elsewhere the swap-AB
     # placement, which exponentiates and merges only the live rows, leads when a KV head's packed rows fit one unit and
