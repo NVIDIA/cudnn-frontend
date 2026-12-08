@@ -231,13 +231,14 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g, bi))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before_window=None):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before_window=None, capacity=1):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
     segment's length NaN. ``page_pitch`` (elements) pads the pages apart; the live pages then follow one NaN page 0.
     ``nan_before_window``: a left band bound; the pages wholly before the first key a segment's first query row sees
-    under it stay NaN too (the pages serving engines recycle behind a sliding window)."""
+    under it stay NaN too (the pages serving engines recycle behind a sliding window). ``capacity`` widens the table and
+    paged_attention_max_seq_len_kv past the longest segment, as a CUDA-graph caller sizes them by its pool."""
     gen = torch.Generator().manual_seed(77)
-    max_pages = max(-(-kv // page) for _, _, kv in segments)
+    max_pages = max(-(-kv // page) for _, _, kv in segments) * capacity
     live = sum(-(-kv // page) for _, _, kv in segments)
     cols = tuple(zip(_dims(d), (1, 2))) + (((1, 3), (1, 4)) if len(reqs[0]) == 5 else ())
     if page_pitch is None:
@@ -290,7 +291,9 @@ def _key_mask_words(reqs, segments, key_mask, walk):
     return torch.where(words >= 2**31, words - 2**32, words).to(torch.int32).view(len(segments), 1, s_q, w)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, page_pitch=None, descale=None, bi=True, nan_before_window=False, key_mask=None):
+def _dense(
+    reqs, segments, d, dtype, sink=None, window=None, page=None, page_pitch=None, descale=None, bi=True, nan_before_window=False, key_mask=None, capacity=1
+):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V. ``key_mask(n, r)``: the request's [n, n]
     visibility matrix, bound as the graph's key_mask."""
     g, vp = _graph(dtype), {}
@@ -314,7 +317,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, page_pit
             kv[name] = g.tensor_like(store)
             vp[kv[name]] = store
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch, window if nan_before_window else None)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch, window if nan_before_window else None, capacity)
     if key_mask is not None:
         walk = max(-(-n // page) for n in kv_lens) * page if page else s_kv
         words = _key_mask_words(reqs, segments, key_mask, walk)
@@ -541,6 +544,23 @@ def test_decode_head_dims_every_plan(d):
         assert any(base.g.get_plan_name_at_index(plan).startswith(QUAD) for plan in base.plans)
     for order in (decode[::-1], decode[5:6], decode + decode[:3]):
         _assert_rows_equal(reference, _dense(reqs, order, d, dtype, page=64).launch(), f"segments {order}")
+
+
+@pytest.mark.L0
+def test_decode_bits_do_not_depend_on_the_table_capacity():
+    """A CUDA-graph caller sizes the block table and paged_attention_max_seq_len_kv by its pool, so a split plan runs
+    chunks no request reaches. Every plan keeps the rows of the tightly sized graph."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    n = reqs[0][0].shape[0]
+    decode = [(0, n - 1, n), (1, 516, 517), (3, 0, 1)]
+    reference = _dense(reqs, decode, d, dtype, page=64).launch()
+    wide = _dense(reqs, decode, d, dtype, page=64, capacity=8)
+    split_seen = False
+    for plan in wide.plans:
+        split_seen |= wide.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
+        _assert_rows_equal(reference, wide.launch(plan), f"capacity 8, plan {wide.g.get_plan_name_at_index(plan)}")
+    assert split_seen
 
 
 @pytest.mark.L0

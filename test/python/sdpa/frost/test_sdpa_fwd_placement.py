@@ -70,6 +70,7 @@ def test_known_default_and_opt_in_rows_are_offered(monkeypatch):
         "sdpa_fwd_sm90_d64_one_wg",
         "sdpa_fwd_sm90_f16_three_wg",
         "sdpa_fwd_sm90_d128_multi_q",
+        "sdpa_fwd_sm90_d192x128_multi_q",
         "sdpa_fwd_prefill_sm100_fp8",
         "sdpa_fwd_prefill_sm107_fp8",
         "sdpa_fwd_prefill_sm107_mxfp8",
@@ -599,12 +600,35 @@ def test_fp8_decode_half_o_takes_the_e4m3_o_verdict(name, cc):
             graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": cc, "device_sm_count": sms, "d_qk": d_qk, "d_v": d_v, "has_sink": sink}
             graph.update({"s_q": s_q, "b": b, "window_left": window, "has_paged_kv": False, "page_size": 0, **layouts[layout]})
             e4m3 = placement.place(spec, _facts(**{**graph, "dtype_o": cudnn.data_type.FP8_E4M3}))
-            for dtype_o in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF):
-                assert placement.place(spec, _facts(**{**graph, "dtype_o": dtype_o})) == e4m3, (graph, dtype_o)
+            half = [placement.place(spec, _facts(**{**graph, "dtype_o": o})) for o in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)]
+            if cc != (10, 7) and (d_qk, sink, window, layout, s_q) == (128, False, None, "paged", 1):
+                # cc 10.0 / 10.3 paged d128 s_q == 1 keeps a bound per O dtype (study sm100_fp8_paged_d128_decode_20261205)
+                assert half[0] == half[1], graph
+            else:
+                assert half == [e4m3, e4m3], graph
             verdicts.setdefault((d_qk, layout), []).append(e4m3)
     assert placement.LEAD in verdicts[(128, "paged")]
     if cc != (10, 7):
         assert placement.LEAD in verdicts[(192, "dense")], "the dense unpadded D192 x 128 gap class must be exercised"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+def test_sm100_fp8_paged_d128_q1_unit_cap_per_o_dtype(cc):
+    """cc 10.0 / 10.3 paged d128 decode at s_q == 1 over a long cache: a packed graph at its O dtype's KV-unit cap leads and one more
+    request past it keeps the backend; an FP16 O takes the BF16 verdict."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100_fp8")
+    h_kv = 8
+    for o, half in ((cudnn.data_type.FP8_E4M3, False), (cudnn.data_type.BFLOAT16, True)):
+        max_units = placement.SM100_FP8_PAGED_D128_Q1[(cc, o.name)][0]
+        b = max_units // h_kv
+        graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": cc, "device_sm_count": 148, "s_q": 1, "h_kv": h_kv, "s_kv": 65536}
+        for b_, want in ((b, placement.LEAD), (b + 1, placement.TRAIL)):
+            dtypes = (o, cudnn.data_type.HALF) if half else (o,)
+            for dtype_o in dtypes:
+                assert placement.place(spec, _facts(**{**graph, "b": b_, "dtype_o": dtype_o})) == want, (cc, dtype_o, b_)
 
 
 @pytest.mark.L0
@@ -1025,7 +1049,7 @@ def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
 @pytest.mark.L0
 def test_sm90_paged_thd_decode_splits_and_places():
     """Study sm90_paged_thd_decode_20261201: SM90 THD-Q paged decode / MTP (S_q <= 16) of any group, causal or mask-free, takes
-    the SM90 split model (packed where the group divides the 64-row tile) and leads ahead of the padded-Q paged table, except
+    the SM90 split model (packed where the group divides the 64-row tile or packs whole) and leads ahead of the padded-Q paged table, except
     single-row graphs of an unpackable group, single-row and unpacked graphs past one wave of unsplit CTAs. One cell per class."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch, sm100_legacy_policy_spec
 
@@ -1044,7 +1068,9 @@ def test_sm90_paged_thd_decode_splits_and_places():
     mha = f(h_q=16, h_kv=16, s_q=4, max_total_seq_len_q=4)
     assert first(mha).pack_gqa is not True and first(mha).split_kv > 1
     assert placement.place(row, mha) == placement.LEAD
-    assert placement.place(row, f(h_q=40, h_kv=8, s_q=4, max_total_seq_len_q=4)) == placement.LEAD  # group 5 MTP, unpacked
+    g5_mtp = f(h_q=40, h_kv=8, s_q=4, max_total_seq_len_q=4)  # group 5 MTP: the three-WG body packs it whole
+    assert heuristics._sm90_paged_thd_packed(row.capabilities, g5_mtp) and first(g5_mtp).pack_gqa is True
+    assert placement.place(row, g5_mtp) == placement.LEAD
     assert placement.place(row, f(h_q=40, h_kv=8)) == placement.TRAIL  # group 5 single row
     wide = f(b=64, s_kv=4096, max_total_seq_len_q=64)  # 512 unsplit CTAs
     assert placement.place(row, wide) == placement.TRAIL

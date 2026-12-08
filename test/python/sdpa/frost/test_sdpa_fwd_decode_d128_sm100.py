@@ -1069,8 +1069,11 @@ def _paged_graph(
     require_prepared=False,
     sink=None,
     expected_template="decode_d128_f16",
+    replay=False,
+    check_template=False,
 ):
-    """Build + run cuDNN's paged-cache graph; return (plan, o [B,H,s_q,d], stats or None, inputs)."""
+    """Build + run cuDNN's paged-cache graph; return (plan, o [B,H,s_q,d], stats or None, inputs). ``replay`` declares a
+    caller that replays the execute under a CUDA graph (``is_cuda_graph_replay_expected``)."""
     import cudnn
     import cudnn.sdpa  # noqa: F401 — registers the FROST engines
 
@@ -1090,7 +1093,9 @@ def _paged_graph(
     slq = torch.full((B, 1, 1, 1), s_q, dtype=torch.int32, device=dev)
 
     io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
-    g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    g = cudnn.pygraph(
+        io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT, is_cuda_graph_replay_expected=replay
+    )
     q, k, v = g.tensor_like(q_gpu), g.tensor_like(k_c), g.tensor_like(v_c)
     tk, tv = g.tensor_like(bt4), g.tensor_like(bt4)
     sq_t, sk_t = g.tensor_like(slq), g.tensor_like(slk)
@@ -1141,11 +1146,12 @@ def _paged_graph(
         plan = g.plans[len(g.plans) - 1]
     g.check_support()
     g.build_plans()
+    if require_prepared or check_template:
+        compiled = g._compiled_plans[g._plan_index]
+        assert compiled._compiled.kernel_template == expected_template
     if require_prepared:
         from cudnn.sdpa.fwd.prepared import PreparedDenseLaunch
 
-        compiled = g._compiled_plans[g._plan_index]
-        assert compiled._compiled.kernel_template == expected_template
         assert isinstance(compiled._prepared, PreparedDenseLaunch)
     ws = torch.empty(max(g.get_workspace_size(), 1), device=dev, dtype=torch.uint8)
     vp = {q: q_gpu, k: k_c, v: v_c, tk: bt4, tv: bt4, sq_t: slq, sk_t: slk, o: o_gpu}
@@ -1189,17 +1195,21 @@ def test_graph_decode_prepared_keeps_int64_page_table_batch_stride():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("replay", [False, True], ids=["eager", "replay"])
 @pytest.mark.parametrize("hnd", [False, True], ids=["NHD", "HND"])
-def test_graph_decode_selects_the_decode_tile(hnd):
-    """S_q=1 GQA 8:2 over a paged cache: the heuristics' first plan is the
-    decode tile (TILE_CGA_M=1, packed), Stats out, lengths incl. 0 and 1.  The
-    split follows the wave-cost model: b=5 x 2 KV heads underfills the SMs and
-    the declared KV max (70 pages x 16 = 1120, not a 128-multiple) no longer
-    withholds the split since #1092, so the decode tile runs split + combine
-    here (Stats recombined too)."""
-    plan = _paged_graph(5, 8, 2, D, 16, 70, [300, 77, 0, 1, 1024], hnd, stats=True)
+def test_graph_decode_selects_the_decode_tile(hnd, replay):
+    """S_q=1 GQA 8:2 over a paged cache (b=5, 70 pages x 16 = 1120 keys declared, lengths incl. 0 and 1): the first
+    matching FROST plan compiles the swap-AB decode tile's template (TILE_CGA_M=1, packed) with a split it can run, Stats
+    out. The split is the launch-mode model's: an eager caller pays the combine's second launch on every execute, a caller
+    that replays a CUDA graph pays it once, so only the replayed graph splits here, and the replay twin runs split +
+    combine with Stats recombined."""
+    from cudnn.sdpa.fwd.heuristics import decode_tile_split_candidates
+
+    plan = _paged_graph(5, 8, 2, D, 16, 70, [300, 77, 0, 1, 1024], hnd, stats=True, replay=replay, check_template=True, expected_template="decode_d256_f16")
     assert (plan.knobs.cga, plan.knobs.pack_gqa) == (1, True), plan.knobs
-    assert plan.knobs.split_kv > 1, plan.knobs
+    assert plan.knobs.split_kv in decode_tile_split_candidates(sm_count=torch.cuda.get_device_properties(0).multi_processor_count, kv_tiles=-(-70 * 16 // 128))
+    if replay:
+        assert plan.knobs.split_kv > 1, plan.knobs
 
 
 @pytest.mark.L0

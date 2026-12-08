@@ -233,6 +233,7 @@ def test_zero_attn_scale_claims():
         "sdpa_fwd_sm90_d64_one_wg",
         "sdpa_fwd_sm90_f16_three_wg",
         "sdpa_fwd_sm90_d128_multi_q",
+        "sdpa_fwd_sm90_d192x128_multi_q",
     }
     assert bwd == {
         "sdpa_bwd_sm80",
