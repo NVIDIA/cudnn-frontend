@@ -61,6 +61,14 @@ def training_collective_device(group: dist.ProcessGroup | None, device: torch.de
     return nullcontext()
 
 
+def validate_training_device(config: ResolvedMoeEpConfig, device: torch.device) -> None:
+    """Keep the working device consistent with an explicitly bound EP group."""
+    group = config.public_config.parallel.ep_group
+    bound_device = getattr(group, "bound_device_id", None)
+    if bound_device is not None and bound_device.type == "cuda" and device != bound_device:
+        raise ValueError(f"MoeEp EP group is bound to {bound_device}, got training device {device}")
+
+
 def gather_training_preflight(
     config: ResolvedMoeEpConfig,
     value: object = None,
@@ -107,6 +115,13 @@ def validate_config(config: ResolvedMoeEpConfig) -> None:
     validate(config)
 
 
+def validate_training_config(config: ResolvedMoeEpConfig) -> None:
+    """Check training-only limits without changing inference admission."""
+    from ._megamoe_backend._capability import validate_training_config as validate
+
+    validate(config)
+
+
 def validate_request(
     config: ResolvedMoeEpConfig,
     request: _ForwardCall,
@@ -135,4 +150,5 @@ __all__ = [
     "create_backend",
     "validate_config",
     "validate_request",
+    "validate_training_config",
 ]

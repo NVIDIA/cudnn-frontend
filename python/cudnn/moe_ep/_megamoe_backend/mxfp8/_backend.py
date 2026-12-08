@@ -295,11 +295,13 @@ class Mxfp8Backend:
                     architecture, launch_cluster_count = self._ensure_prepare_context()
                     forward_tuning = self.resolved_config.public_config.training_forward_tuning
                     # Before the mixed-CGA occupancy query and any allocation, so every rank declines alike.
-                    architecture_for(architecture).validate_forward_tuning(
+                    kernel_architecture = architecture_for(architecture)
+                    kernel_architecture.validate_forward_tuning(
                         "training_forward_tuning",
                         forward_tuning,
                         self.resolved_config.public_config.data_path.combine_format,
                     )
+                    kernel_architecture.validate_backward_tuning(self.resolved_config.public_config.training_backward_tuning)
                     forward_kernel_config = Mxfp8KernelConfig.for_training_forward(
                         self.resolved_config,
                         launch_cluster_count=launch_cluster_count,

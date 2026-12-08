@@ -93,7 +93,7 @@ def _dgrad_selector_kwargs(
     ds3 = config.dgrad_optimization == "ds3_ep4_pattern"
     return {
         "schedule_mode": "grouped" if config.dgrad_optimization == "baseline" else "phase_interleave",
-        "input_dedup_mode": "rank" if ds3 else "off",
+        "input_dedup_mode": config.input_dedup_mode,
         "token_in_async_flags": ds3,
     }
 
@@ -163,6 +163,8 @@ def _validate_resolved_dgrad_profile(
 
     profiles = _BLACKWELL_RESOLVED_DGRAD_PROFILES if kernel_architecture is BLACKWELL_SM100 else _RESOLVED_DGRAD_PROFILES
     expected = profiles[config.dgrad_optimization]
+    if kernel_architecture is not BLACKWELL_SM100:
+        expected = {**expected, "input_dedup_mode": config.input_dedup_mode}
     resolved_dgrad = kernel.resolved_dgrad_config
     actual = {name: resolved_dgrad[name] for name in expected}
     if actual != expected:
@@ -237,6 +239,10 @@ def prepare_backward_kernel(
         raise NotImplementedError(
             "MoeEp training backward dgrad_optimization='ds3_ep4_pattern' is qualified on " f"{kernel_architecture.name} only for the DS3 EP4 workload: {error}"
         ) from error
+    for name in ("token_back_mode", "input_dedup_mode"):
+        actual, expected = getattr(kernel, name), getattr(config, name)
+        if actual != expected:
+            raise RuntimeError(f"MegaMoE backward {name} resolved to {actual!r}, expected {expected!r}")
     _validate_resolved_dgrad_profile(config, kernel, kernel_architecture)
     local_bytes, shared_bytes = kernel.get_workspace_sizes()
     local_zero, shared_zero = kernel.require_zero_workspace_leading_bytes

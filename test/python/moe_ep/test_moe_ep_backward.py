@@ -1199,8 +1199,11 @@ def _vendored_dgrad_kernel_class():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("profile", ("baseline", "rolling", "ds3_ep4_pattern"))
-def test_vendored_dgrad_resolver_matches_moe_ep_profiles(profile):
+@pytest.mark.parametrize(
+    "profile, dedup_mode",
+    (("baseline", "off"), ("rolling", "off"), ("ds3_ep4_pattern", "rank"), ("baseline", "rank"), ("rolling", "rank")),
+)
+def test_vendored_dgrad_resolver_matches_moe_ep_profiles(profile, dedup_mode):
     from cudnn.moe_ep._megamoe_backend.mxfp8._backward_compile import (
         _RESOLVED_DGRAD_PROFILES,
         _dgrad_selector_kwargs,
@@ -1247,14 +1250,203 @@ def test_vendored_dgrad_resolver_matches_moe_ep_profiles(profile):
         "weight_storage_mode": "contiguous",
         "load_balance_mode": "static" if profile == "baseline" else "atomic_counter",
         "epi_flag_batch": (4, 2) if ds3 else (1, 1),
-        **_dgrad_selector_kwargs(SimpleNamespace(dgrad_optimization=profile)),
+        **_dgrad_selector_kwargs(SimpleNamespace(dgrad_optimization=profile, input_dedup_mode=dedup_mode)),
     }
 
-    expected = _RESOLVED_DGRAD_PROFILES[profile]
+    expected = {**_RESOLVED_DGRAD_PROFILES[profile], "input_dedup_mode": dedup_mode}
     for description in (problem, expanded_problem):
         resolved = kernel_class._resolve_tuning(description, implementation)
         assert {name: resolved[name] for name in expected} == expected
         assert resolved["load_balance_mode"] == implementation["load_balance_mode"]
+
+
+@pytest.mark.L0
+def test_backward_transport_tuning_defaults_and_phase_isolation():
+    from cudnn import MoeEpTuningConfig
+    from cudnn.moe_ep._megamoe_backend.mxfp8._arch import BLACKWELL_SM100, RUBIN_SM107
+
+    ordinary = MoeEpTuningConfig()
+    ds3 = MoeEpTuningConfig(dgrad_optimization="ds3_ep4_pattern")
+    assert ordinary.input_dedup_mode is ds3.input_dedup_mode is None
+    assert ordinary._effective_input_dedup_mode == "off"
+    assert ds3._effective_input_dedup_mode == "rank"
+    assert replace(ds3, dgrad_optimization="rolling")._effective_input_dedup_mode == "off"
+    with pytest.raises(ValueError, match="ds3_ep4_pattern.*requires input_dedup_mode='rank'"):
+        replace(ds3, input_dedup_mode="off")
+    with pytest.raises(ValueError, match="input_dedup_mode"):
+        replace(ordinary, input_dedup_mode="auto")
+
+    rank_dedup = replace(ordinary, input_dedup_mode="rank")
+    for phase in ("inference_tuning", "training_forward_tuning"):
+        with pytest.raises(ValueError, match=f"{phase}.input_dedup_mode"):
+            _training_config(**{phase: rank_dedup})
+    with pytest.raises(ValueError, match="padded full-topology capacity"):
+        _training_config(training_backward_tuning=rank_dedup)
+    with pytest.raises(ValueError, match="training_backward_tuning.*token_back_mode"):
+        _training_config(training_backward_tuning=replace(ordinary, token_back_mode="reuse_dispatch_warps"))
+
+    standalone = replace(ordinary, token_back_mode="standalone_warps")
+    for tuning, field in ((standalone, "token_back_mode"), (rank_dedup, "input_dedup_mode")):
+        RUBIN_SM107.validate_backward_tuning(tuning)
+        with pytest.raises(NotImplementedError, match=f"{field}.*Blackwell SM100"):
+            BLACKWELL_SM100.validate_backward_tuning(tuning)
+    BLACKWELL_SM100.validate_backward_tuning(ds3)
+    BLACKWELL_SM100.validate_backward_tuning(ordinary)
+
+    combined = replace(standalone, input_dedup_mode="rank")
+    resolved = _training_config(training_backward_tuning=combined, physical_recv_pool_rows=None)
+    assert resolved.receive_capacity.training_logical_route_capacity == resolved.receive_capacity.raw_route_count
+    backward = Mxfp8KernelConfig.for_training_backward(resolved, launch_cluster_count=16)
+    for config in (
+        Mxfp8KernelConfig.for_inference(resolved, launch_cluster_count=16),
+        Mxfp8KernelConfig.for_training_forward(resolved, launch_cluster_count=16),
+    ):
+        assert (config.token_back_mode, config.input_dedup_mode) == ("epi_warps", "off")
+        assert len(config.tuning_signature()) == 10
+    assert (backward.token_back_mode, backward.input_dedup_mode) == ("standalone_warps", "rank")
+    changed = replace(backward, input_dedup_mode="off")
+    device = torch.device("cuda", 0)
+    assert backward.compile_key(device, (10, 7), ()) != changed.compile_key(device, (10, 7), ())
+    assert canonical_json_sha256(backward.effective_config()) != canonical_json_sha256(changed.effective_config())
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("profile", ["baseline", "rolling"])
+@pytest.mark.parametrize("combine_format", ["bf16", "mxfp8"])
+def test_rubin_backward_kernel_prepares_standalone_and_rank_dedup(combine_format, profile, monkeypatch):
+    from cudnn import MoeEpTuningConfig
+    from cudnn.moe_ep._megamoe_backend.mxfp8._backward_compile import prepare_backward_kernel
+    from cudnn.moe_ep._megamoe_backend.mxfp8._training_resources import _prepared_kernel_abi
+
+    _vendored_dgrad_kernel_class()
+    from cutlass.base_dsl import Arch
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    # Kernel preparation normally selects the target after querying a GPU.
+    monkeypatch.setattr(CuTeDSL._get_dsl(), "get_arch_enum", lambda: Arch.from_string("sm_107a"))
+    resolved = _training_config(
+        hidden_size=1024,
+        physical_recv_pool_rows=None,
+        combine_format=combine_format,
+        training_backward_tuning=MoeEpTuningConfig(
+            dgrad_optimization=profile,
+            token_back_mode="standalone_warps",
+            input_dedup_mode="rank",
+            group_hint=256,
+            token_in_flag_batch=2,
+        ),
+    )
+    config = Mxfp8KernelConfig.for_training_backward(resolved, launch_cluster_count=16)
+    prepared = prepare_backward_kernel(resolved, config, torch.device("cuda", 0), architecture=(10, 7))
+    assert prepared.kernel.token_back_mode == "standalone_warps"
+    assert prepared.kernel.token_comm.input_dedup_mode == "rank"
+    assert prepared.kernel.threads_per_cta == 544
+    wire_config = _prepared_kernel_abi(prepared)["effective_config"]
+    assert wire_config["token_back_mode"] == "standalone_warps"
+    assert wire_config["input_dedup_mode"] == "rank"
+
+
+@pytest.mark.L0
+def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
+    from cudnn.moe_ep import _backend
+
+    communication_device = torch.device("cuda", 1)
+    op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
+    _attach_mock_training_group(op, SimpleNamespace(bound_device_id=communication_device))
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+
+    @contextlib.contextmanager
+    def device_context(selected):
+        assert selected == communication_device
+        yield
+
+    def gather(output, value, *, group):
+        assert isinstance(value, _backend._TrainingPreflightError)
+        output[:] = [value, "contiguous"]
+
+    monkeypatch.setattr(torch.cuda, "device", device_context)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with pytest.raises(ValueError, match="EP group is bound to cuda:1, got training device cuda:0"):
+        op.prepare_training(device=0)
+    assert op._execution_state.backend is None
+
+
+@pytest.mark.L0
+def test_training_agreement_rejects_different_effective_transport(monkeypatch):
+    from cudnn import MoeEpTuningConfig
+    from cudnn.moe_ep import _backend
+    from cudnn.moe_ep import api as api_module
+
+    device = torch.device("cuda", 1)
+    op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
+    _attach_mock_training_group(op, SimpleNamespace(bound_device_id=device))
+    resolved = op._execution_state.resolved_config
+    peer = replace(
+        resolved,
+        public_config=replace(
+            op.config,
+            training_backward_tuning=MoeEpTuningConfig(token_back_mode="standalone_warps", input_dedup_mode="rank"),
+        ),
+    )
+    exchanges = iter(("contiguous", api_module._training_prepare_signature(peer)))
+
+    def gather(output, value, *, group):
+        assert group is op.ep_group
+        output[:] = [value, next(exchanges)]
+
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "device", lambda selected: contextlib.nullcontext())
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    monkeypatch.setattr(_backend, "create_backend", lambda *args: pytest.fail("backend creation should not follow unequal requests"))
+    with pytest.raises(RuntimeError, match="config must match on every expert-parallel rank"):
+        op.prepare_training(device=device)
+    assert next(exchanges, None) is None
+
+
+@pytest.mark.L0
+def test_rank_dedup_route_limit_is_checked_only_in_training(monkeypatch):
+    from cudnn import MoeEpTuningConfig
+    from cudnn.moe_ep import _backend
+    from cudnn.moe_ep import api as api_module
+
+    resolved = _training_config(
+        num_experts=64,
+        ep_size=64,
+        top_k=1,
+        max_tokens_per_rank=65536,
+        physical_recv_pool_rows=None,
+        training_backward_tuning=MoeEpTuningConfig(input_dedup_mode="rank"),
+    )
+    assert resolved.receive_capacity.training_required_padded_rows == 1 << 22
+    just_below = replace(
+        resolved,
+        public_config=replace(resolved.public_config, parallel=replace(resolved.public_config.parallel, max_tokens_per_rank=65534)),
+    )
+    assert just_below.receive_capacity.training_required_padded_rows < 1 << 22
+    _backend.validate_training_config(just_below)
+    _backend.validate_config(resolved)
+    with pytest.raises(NotImplementedError, match=r"padded receive capacity < 2\*\*22"):
+        _backend.validate_training_config(resolved)
+
+    op = MoeEp(resolved.public_config)
+    op._execution_state = replace(op._execution_state, resolved_config=resolved)
+    device = torch.device("cuda", 0)
+    monkeypatch.setattr(api_module, "_resolve_training_device", lambda requested: device)
+    monkeypatch.setattr(torch.cuda, "device", lambda selected: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    with pytest.raises(NotImplementedError, match="rank input deduplication"):
+        op.prepare_training(device=device)
+    with pytest.raises(RuntimeError, match="training_backward candidate 0.*preflight.*rank input deduplication") as exc:
+        op.autotune_training_backward(
+            SimpleNamespace(device=device),
+            object(),
+            None,
+            None,
+            forward_weights=object(),
+            backward_weights=object(),
+            candidates=[op.training_backward_tuning],
+        )
+    assert isinstance(exc.value.__cause__, NotImplementedError)
 
 
 @pytest.mark.L0

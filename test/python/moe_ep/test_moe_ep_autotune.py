@@ -211,6 +211,34 @@ def test_autotune_core_contracts(monkeypatch):
 
 
 @pytest.mark.L0
+def test_training_dedup_candidate_keys_use_effective_mode():
+    from dataclasses import replace
+
+    from cudnn import MoeEpTuningConfig
+    from cudnn.moe_ep._autotune import normalize_candidates
+    from cudnn.moe_ep.api import _training_prepare_signature, _training_tuning_key
+    from moe_ep.moe_ep_test_support import _training_config
+
+    baseline = MoeEpTuningConfig()
+    explicit_off = replace(baseline, input_dedup_mode="off")
+    explicit_rank = replace(baseline, input_dedup_mode="rank")
+    ds3 = replace(baseline, dgrad_optimization="ds3_ep4_pattern")
+    ds3_rank = replace(ds3, input_dedup_mode="rank")
+    standalone = replace(explicit_rank, token_back_mode="standalone_warps")
+    candidates = [explicit_off, explicit_rank, ds3, ds3_rank, standalone]
+    assert normalize_candidates(baseline, candidates, warmup_iters=0, timed_iters=1, max_candidates=4, key=_training_tuning_key) == (
+        baseline,
+        explicit_rank,
+        ds3,
+        standalone,
+    )
+    for implicit, explicit in ((baseline, explicit_off), (ds3, ds3_rank)):
+        implicit_config = _training_config(physical_recv_pool_rows=None, training_backward_tuning=implicit)
+        explicit_config = _training_config(physical_recv_pool_rows=None, training_backward_tuning=explicit)
+        assert _training_prepare_signature(implicit_config) == _training_prepare_signature(explicit_config)
+
+
+@pytest.mark.L0
 def test_autotune_lifecycle_state_excludes_rank_local_device(monkeypatch):
     import cudnn.moe_ep._autotune as autotune_module
     import cudnn.moe_ep.api as api_module

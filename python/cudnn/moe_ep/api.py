@@ -122,6 +122,11 @@ def _resolve_training_device(
     return resolved
 
 
+def _training_tuning_key(tuning: MoeEpTuningConfig) -> MoeEpTuningConfig:
+    mode = tuning._effective_input_dedup_mode
+    return tuning if tuning.input_dedup_mode == mode else replace(tuning, input_dedup_mode=mode)
+
+
 def _training_prepare_signature(resolved: ResolvedMoeEpConfig) -> tuple[object, ...]:
     """Rank-independent request facts needed before preparing either kernel."""
     config = resolved.public_config
@@ -131,8 +136,8 @@ def _training_prepare_signature(resolved: ResolvedMoeEpConfig) -> tuple[object, 
         config.data_path,
         config.validation_mode,
         config.training_weight_storage_mode,
-        config.training_forward_tuning,
-        config.training_backward_tuning,
+        _training_tuning_key(config.training_forward_tuning),
+        _training_tuning_key(config.training_backward_tuning),
         resolved.receive_capacity,
         resolved.topology.ep_global_ranks,
         parallel.max_tokens_per_rank,
@@ -774,9 +779,10 @@ class MoeEp:
             # Training candidates coexist with the active inference backend;
             # only a successful winner commit retires that backend.
             group = resolved.public_config.parallel.ep_group
-            device = None
-            entry_error = None
-            normalized = ()
+            device: torch.device | None = None
+            entry_error: BaseException | None = None
+            normalized: tuple[MoeEpTuningConfig, ...] = ()
+            tuning_key = _training_tuning_key if phase_name == "training_backward" else None
             try:
                 if self._closed:
                     raise RuntimeError("MoeEp is closed")
@@ -790,6 +796,7 @@ class MoeEp:
                 if activation_device.type != "cuda":
                     raise ValueError(f"autotune_{phase_name} requires CUDA inputs, got {activation_device}")
                 device = activation_device
+                _backend.validate_training_device(resolved, device)
                 baseline_tuning = (
                     resolved.public_config.training_forward_tuning if phase_name == "training_forward" else resolved.public_config.training_backward_tuning
                 )
@@ -799,12 +806,13 @@ class MoeEp:
                     warmup_iters=warmup_iters,
                     timed_iters=timed_iters,
                     max_candidates=max_candidates,
+                    key=tuning_key,
                 )
             except BaseException as exc:
                 entry_error = exc
             with _backend.training_collective_device(group, device):
                 raise_preflight_errors(entry_error, phase=f"{phase_name} entry", group=group)
-                verify_candidates_across_ranks(normalized, group)
+                verify_candidates_across_ranks(tuple(map(tuning_key, normalized)) if tuning_key is not None else normalized, group)
                 verify_state_across_ranks(
                     (execution_state.backend is not None, self._training_state is not None, weight_storage_mode.value),
                     group,
@@ -838,6 +846,7 @@ class MoeEp:
                         )
                         _validate_training_assert_capability(config)
                         _backend.validate_config(config)
+                        _backend.validate_training_config(config)
                         activation_tokens = validate_training_input(
                             config,
                             "activation",
@@ -1204,6 +1213,7 @@ class MoeEp:
                 if self.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
                     raise ValueError("prepare_training requires fc1_weight_layout=GATE_UP_INTERLEAVED_32")
                 resolved_device = _resolve_training_device(device)
+                _backend.validate_training_device(resolved, resolved_device)
             except BaseException as exc:
                 entry_error = exc
             modes = _backend.gather_training_preflight(resolved, weight_storage_mode, device=resolved_device, stage="prepare_training entry", error=entry_error)
@@ -1222,6 +1232,7 @@ class MoeEp:
                 with _backend.training_preflight(resolved, device=resolved_device, stage="prepare_training backend creation"):
                     _validate_training_assert_capability(resolved)
                     _backend.validate_config(resolved)
+                    _backend.validate_training_config(resolved)
                     if backend is None:
                         backend = _backend.create_backend(resolved, resolved_device)
                         next_execution_state = replace(execution_state, backend=backend)
