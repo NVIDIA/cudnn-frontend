@@ -213,6 +213,7 @@ from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_sli
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
 from cudnn.frost.tile_dsl.mask import (
+    swa_first_page,
     apply_mask_chunk,
     MASK_NONE,
     MASK_PADDED,
@@ -1194,8 +1195,10 @@ def _tmaldg_warp_group(
 
     # Paged KV implies a padding mask (config), so eff_seqlen_kv exists here.
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1342,6 +1345,7 @@ def _tmaldg_warp_group(
                             K_BOXES,
                             TMA_QK_GRANU_ELEMS,
                             CFG.CTA_MMA,
+                            first_page_b=first_page_b,
                         )
                     else:
                         tma_load_tile(
@@ -1378,6 +1382,7 @@ def _tmaldg_warp_group(
                             V_BOXES,
                             TMA_VO_GRANU_ELEMS,
                             CFG.CTA_MMA,
+                            first_page_b=first_page_b,
                         )
                     else:
                         tma_load_tile(
@@ -1433,6 +1438,7 @@ def _tmaldg_warp_group(
             kv_right = bounds_next.right
         if cutlass.const_expr(PAGED_KV):
             n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+            first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     # cga2 drain — trailing empty mbar arrives from leader's multicast commits
     if cutlass.const_expr(CFG.CTA_MMA == 2):

@@ -1324,14 +1324,14 @@ _FP16_IDS = {torch.float16: "fp16", torch.bfloat16: "bf16"}
 _WINDOW_LENS = {"prefill": ([256, 100, 256], [3000, 1337, 520]), "decode": ([1, 1, 1], [3000, 1337, 129])}
 
 
-def _paged_window_cfg(*, dtype, d, phase, batch_invariant, tail=False, h_q=32, h_kv=8, seed=3194):
+def _paged_window_cfg(*, dtype, d, phase, batch_invariant, tail=False, h_q=32, h_kv=8, seed=3194, block_size=16, d_v=None):
     lens_q, lens_kv = _WINDOW_LENS[phase]
     cfg = ExecConfig(
         data_type=dtype, rng_geom_seed=seed, rng_data_seed=seed + 1,
         is_alibi=False, is_infer=True, is_paged=True, is_bias=False, is_block_mask=False, is_padding=True,
         is_ragged=False, is_dropout=False, is_determin=False,
-        batches=len(lens_q), d_qk=d, d_v=d, s_q=max(lens_q), s_kv=max(lens_kv), h_q=h_q, h_k=h_kv, h_v=h_kv,
-        block_size=16, diag_align=cudnn.diagonal_alignment.BOTTOM_RIGHT, left_bound=128, right_bound=0,
+        batches=len(lens_q), d_qk=d, d_v=d if d_v is None else d_v, s_q=max(lens_q), s_kv=max(lens_kv), h_q=h_q, h_k=h_kv, h_v=h_kv,
+        block_size=block_size, diag_align=cudnn.diagonal_alignment.BOTTOM_RIGHT, left_bound=128, right_bound=0,
         seq_len_q=list(lens_q), seq_len_kv=list(lens_kv),
         paged_nan_dead_pages=True, paged_nan_before_window=True, paged_nan_tail_rows=tail, batch_invariant=batch_invariant,
     )
@@ -6228,8 +6228,71 @@ def test_sdpa_paged_window_recycled_pages_L0(dtype, phase, batch_invariant, tail
 @pytest.mark.L1
 @pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "bi"])
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
-@pytest.mark.parametrize("d", [64, 256])
+@pytest.mark.parametrize("d,d_v", [(64, 64), (192, 128), (192, 192), (256, 256), (512, 512)], ids=lambda d: f"d{d}")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
-def test_sdpa_paged_window_recycled_pages_head_dims_L1(dtype, d, phase, batch_invariant, request, cudnn_handle, monkeypatch):
-    cfg = _paged_window_cfg(dtype=dtype, d=d, phase=phase, batch_invariant=batch_invariant)
+def test_sdpa_paged_window_recycled_pages_head_dims_L1(dtype, d, d_v, phase, batch_invariant, request, cudnn_handle, monkeypatch):
+    cfg = _paged_window_cfg(dtype=dtype, d=d, d_v=d_v, phase=phase, batch_invariant=batch_invariant)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+def _frost_fwd_engines(fmt):
+    """The FROST forward rows of one quantized format (every arch: a row for another arch declines)."""
+    from cudnn.engines.manifest import MANIFEST
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
+    return sorted(name for name in family.offered_ids() if ("mxfp8" in name) == (fmt == "mxfp8") and "fp8" in name)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("d_qk,d_v", [(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)], ids=lambda d: f"d{d}")
+@pytest.mark.parametrize("fmt", ["fp8", "mxfp8"])
+def test_sdpa_paged_window_recycled_pages_fp8_L1(fmt, d_qk, d_v, phase, request, cudnn_handle, monkeypatch):
+    """FP8 / MXFP8 pools under a sliding window, every FROST row of the format pinned in turn: K/V pages wholly before each
+    request's window and dead table slots hold NaN (MXFP8: NaN scales too), and O must not change (#3269)."""
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    monkeypatch.setenv("CUDNN_RESCALE_THRESHOLD", "4.0")
+    lens_q, lens_kv = _WINDOW_LENS[phase]
+    mx = fmt == "mxfp8"
+    cfg = ExecConfig(
+        data_type=torch.float8_e4m3fn, output_type=torch.bfloat16, is_mxfp8=mx, rng_geom_seed=3269, rng_data_seed=3270,
+        is_alibi=False, is_infer=True, is_paged=True, is_bias=False, is_block_mask=False, is_padding=True,
+        is_ragged=False, is_dropout=False, is_determin=False,
+        batches=len(lens_q), d_qk=d_qk, d_v=d_v, s_q=max(lens_q), s_kv=max(lens_kv), h_q=32, h_k=8, h_v=8,
+        block_size=128 if mx else 16, diag_align=cudnn.diagonal_alignment.BOTTOM_RIGHT, left_bound=128, right_bound=0,
+        seq_len_q=list(lens_q), seq_len_kv=list(lens_kv), rescale_threshold=4.0,
+        paged_nan_dead_pages=True, paged_nan_before_window=True,
+    )
+    cfg.fill_derived_fields()
+    from cudnn.engines.base import decline_types
+
+    run = exec_sdpa_mxfp8 if mx else exec_sdpa_fp8
+    served, declined, wrong = [], [], []
+    for name in _frost_fwd_engines(fmt):
+        cfg.plan_pin = {"engine": name}
+        try:
+            run(cfg, request, cudnn_handle)
+        except pytest.skip.Exception as e:
+            declined.append(f"{name}: {str(e)[:80]}")
+            continue
+        except (pytest.fail.Exception, AssertionError) as e:
+            # The harness wraps a strict pin's build-time decline in pytest.fail; the original rides on __context__.
+            # Only a decline type is a row outside its envelope -- any other build error is a regression.
+            (declined if isinstance(e.__context__, decline_types()) else wrong).append((name, str(e)[:200]))
+            continue
+        served.append(name)
+    print(f"@@@@ every row: served={served} declined={len(declined)} wrong={wrong}")
+    if wrong:
+        pytest.fail(f"rows that mis-serve the graph: {wrong}", pytrace=False)
+    if not served:
+        pytest.skip(f"no FROST {fmt} row serves the graph: {declined[:4]}")
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("block_size", [1, 2, 4])
+@pytest.mark.parametrize("d", [128, 256])
+def test_sdpa_paged_window_recycled_pages_gather_L1(d, block_size, request, cudnn_handle, monkeypatch):
+    """Batch-invariant paged decode on pages of 1 / 2 / 4 keys (the gather stage) under a sliding window, NaN in the
+    pages wholly before the window."""
+    cfg = _paged_window_cfg(dtype=torch.bfloat16, d=d, phase="decode", batch_invariant=True, block_size=block_size)
     _run_te_case(cfg, request, cudnn_handle, monkeypatch)

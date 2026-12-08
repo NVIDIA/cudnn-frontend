@@ -230,6 +230,20 @@ def normalize_row(anchor, scale, scale_log2, total, scale_mode: cutlass.Constexp
 
 
 @cute.jit
+def score_row(anchor, scale, total, scale_mode: cutlass.Constexpr):
+    """Return the natural-unit ``(score_max, score_sum_exp)`` of a row; a keyless row returns ``(-inf, 0)``.
+
+    ``anchor`` is the exact raw-score extremum and ``total`` the row's sum of ``exp(scale * (s - anchor))``, so
+    ``Stats == score_max + ln(score_sum_exp)``. A zero scale scores every key 0.
+    """
+    smax, ssum = cutlass.Float32(-cutlass.Float32.inf), cutlass.Float32(0.0)
+    if total > cutlass.Float32(0.0):
+        ssum = total
+        smax = cutlass.Float32(0.0) if cutlass.const_expr(scale_mode == SCALE_ZERO) else cutlass.Float32(cutlass.Float64(anchor) * cutlass.Float64(scale))
+    return smax, ssum
+
+
+@cute.jit
 def normalize_sink_row(anchor, scale, total, row_sink, scale_mode: cutlass.Constexpr):
     """Return inverse mass and LSE after adding a natural-log sink logit.
 

@@ -352,7 +352,6 @@ def test_sm107_decode_body_matches_the_sm100_body():
         '\n            **({"key_mask": key_mask} if KEY_MASK else {}),': "",
         # The batch-invariant class's small-page gather stage (kernels/_load_stage.py) outside its branches.
         "from cudnn.sdpa.fwd.kernels._load_stage import GATHER_CONSUMER_FENCE, PagedSource, Ring, gather_k_ahead_of_v, gather_key_stride": "",
-        "from cudnn.frost.tile_dsl.mask import swa_first_page": "",
         "\n".join(
             (
                 'GATHER_WARPS = int(getattr(CFG, "GATHER_WARPS", 0))',
