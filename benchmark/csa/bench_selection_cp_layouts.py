@@ -30,7 +30,9 @@ def benchmark(lengths, args, profile, device, group):
         torch.cuda.synchronize(device)
         start = time.perf_counter()
         try:
-            plans[name] = dsa.prepare_selection_cp(cu, group=group, policy=name if name in ("contiguous", "zigzag") else "auto", **kwargs)
+            plans[name] = dsa.prepare_selection_cp(
+                cu, group=group, policy=name if name in ("contiguous", "zigzag") else "auto", min_chunk_tokens=args.min_chunk_tokens, **kwargs
+            )
         except ValueError as error:
             # Every rank validates the same global layout before exchanging rows.
             if name != "zigzag" or str(error) != "selected layout exceeds max_tokens_per_rank":
@@ -100,6 +102,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lengths", nargs="+", type=int, action="append", required=True, help="One packed case. Repeat for additional cases.")
     parser.add_argument("--rank-domain-ids", nargs="+", type=int)
+    parser.add_argument("--min-chunk-tokens", type=int, default=0, help="Minimum new adaptive fragment size in tokens (multiple of four)")
     parser.add_argument("--profile", type=Path, help="Include calibrated auto as a comparison")
     parser.add_argument("--repeats", type=int, default=9)
     parser.add_argument("--nvtx", action="store_true")

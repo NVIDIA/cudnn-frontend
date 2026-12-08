@@ -77,7 +77,7 @@ nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none -o selection \
     --rank-domain-ids 0 0 0 0 0 0 0 0 --lengths 32768 --lengths 262144 --nvtx
 ```
 
-Pass the [cuLA B300 CP8 profile](https://github.com/inclusionAI/cuLA/blob/8ceeabdedbac76700c339a80e51b7ad9eb40cc3f/benchmarks/profiles/thd_selection_b300_cp8.json) with `--profile` to include calibrated auto. Its published absolute migration threshold is 20 ms. The benchmark preserves that setting.
+Pass the [cuLA B300 CP8 profile](https://github.com/inclusionAI/cuLA/blob/8ceeabdedbac76700c339a80e51b7ad9eb40cc3f/benchmarks/profiles/thd_selection_b300_cp8.json) with `--profile` to include calibrated auto. Its published absolute migration threshold is 20 ms. The benchmark preserves that setting. For the mixed 1M-token comparison above, pass `--min-chunk-tokens 1024`, eight zero domain IDs and the selected case’s original `lengths` from the linked results file. Extract its `manifest.model` object into a JSON file for `--profile`; that experiment used `min_gain_ms=0`. To compare a previous revision, use the same benchmark driver with each FE checkout.
 
 ## Larger process groups
 
