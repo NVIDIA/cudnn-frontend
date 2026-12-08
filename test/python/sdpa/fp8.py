@@ -30,7 +30,7 @@ from .helpers import (
     note_frost_routing,
 )
 from .random_config import packed_token_capacity
-from .fp16 import _apply_plan_pin, kv_packed
+from .fp16 import _apply_plan_pin, _first_visible_keys, kv_packed
 
 # fmt: off
 
@@ -793,7 +793,7 @@ def assert_amax_o(amax_o_gpu, o_amax_ref, *, torch_itype, torch_otype, o_gpu=Non
         pytest.xfail(f"{known_issue}: {exc}")
 
 
-def create_paged_container_and_block_table(tensor, block_size, seq_lens=None):
+def create_paged_container_and_block_table(tensor, block_size, seq_lens=None, first_keys=None):
     """Page a dense [B, H, S, D] tensor: container [B*blocks, H, block_size, D] (page p of
     batch b at pool index p*B + b) + a row-major (B, 1, blocks, 1) int32 table.
 
@@ -806,7 +806,10 @@ def create_paged_container_and_block_table(tensor, block_size, seq_lens=None):
     table and masks the scores, so it needs finite data in every table slot (its default
     ``exec_sdpa_fp8`` path passes ``seq_lens=None``; see ``ExecConfig.paged_nan_dead_pages``).
     Rows INSIDE the last live page but past the length keep their finite data either way:
-    the paged-attention contract lets a kernel load and mask them."""
+    the paged-attention contract lets a kernel load and mask them.
+
+    ``first_keys`` (per-batch first key any query row sees under a left window) NaN-fills every page wholly before it:
+    the pages serving engines recycle behind a sliding window (#3269)."""
     B, H, S, D = tensor.shape
     blocks_per_batch = math.ceil(S / block_size)
 
@@ -822,6 +825,10 @@ def create_paged_container_and_block_table(tensor, block_size, seq_lens=None):
         for b, length in enumerate(seq_lens):
             live_pages = math.ceil(int(length) / block_size)
             for p in range(live_pages, blocks_per_batch):
+                container[p * B + b] = float("nan")
+    if first_keys is not None:
+        for b, first in enumerate(first_keys):
+            for p in range(min(int(first) // block_size, blocks_per_batch)):
                 container[p * B + b] = float("nan")
 
     table_size = math.ceil(S / block_size)
@@ -1057,8 +1064,9 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         # paged tests set it; the default path serves the backend engine, whose
         # contract lets it read (and mask) every page the table names.
         poison_lens = paged_seq_len_kv if getattr(cfg, "paged_nan_dead_pages", False) else None
-        container_k_gpu, k_block_table_gpu = create_paged_container_and_block_table(k_gpu_bhsd, block_size, seq_lens=poison_lens)
-        container_v_gpu, v_block_table_gpu = create_paged_container_and_block_table(v_gpu_bhsd, block_size, seq_lens=poison_lens)
+        first_keys = _first_visible_keys(cfg) if getattr(cfg, "paged_nan_before_window", False) else None
+        container_k_gpu, k_block_table_gpu = create_paged_container_and_block_table(k_gpu_bhsd, block_size, seq_lens=poison_lens, first_keys=first_keys)
+        container_v_gpu, v_block_table_gpu = create_paged_container_and_block_table(v_gpu_bhsd, block_size, seq_lens=poison_lens, first_keys=first_keys)
 
     # Allocate forward output tensors
     if is_ragged:

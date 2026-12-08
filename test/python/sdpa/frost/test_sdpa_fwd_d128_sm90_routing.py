@@ -33,8 +33,8 @@ def _two_flavor_row(**over):
     shipped row (test_two_flavor_policy_retains_the_historical_geometry); ``over`` varies one field."""
     row = dataclasses.replace(
         _caps(),
-        tile_ms_by_d_shape=((_D128, frozenset({64, 128})),),
-        tile_ns_by_d_shape=((_D128, frozenset({64, 128})),),
+        tile_ms_by_d_shape=((_D128, frozenset({64, 128})), ((192, 128), frozenset({64, 128}))),
+        tile_ns_by_d_shape=((_D128, frozenset({64, 128})), ((192, 128), frozenset({64, 96}))),
     )
     return dataclasses.replace(row, **over)
 
@@ -473,8 +473,20 @@ def test_pick_flavor_without_features_takes_d128_at_exactly_128():
     assert {c.pick_flavor(*pair) for pair in pairs} == {c.D512_FLAVOR}
     assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == c.D128_FLAVOR} == {(128, 128)}
     assert c.pick_flavor(520, 512, c.FLAVORS) == c.D512_FLAVOR, "total: head_dims_mismatch, not the picker, declines it"
-    assert c.FLAVORS == (c.D128_FLAVOR, c.D512_FLAVOR)
-    assert c.FLAVOR_TILES == {c.D512_FLAVOR: (c.TILE_M, c.TILE_N), c.D128_FLAVOR: (128, 128)}
+    assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == c.D192_128_FLAVOR} == {(192, 128)}
+    assert c.FLAVORS == (c.D128_FLAVOR, c.D192_128_FLAVOR, c.D512_FLAVOR)
+    assert c.FLAVOR_TILES == {c.D512_FLAVOR: (c.TILE_M, c.TILE_N), c.D128_FLAVOR: (128, 128), c.D192_128_FLAVOR: (128, 96)}
+
+
+@pytest.mark.parametrize("feature", ["thd", "paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32", "bias"])
+def test_pick_flavor_keeps_each_not_served_feature_on_d512_at_d192(feature):
+    """The D192/V128 template's table: a (192, 128) declaration naming a feature it does not serve (any additive bias
+    included) selects D512, and validate_params refuses the same declaration for flavor D192/V128."""
+    from cudnn.sdpa.fwd import config_sm90 as c
+
+    assert feature in c.D192_128_NOT_SERVED
+    assert c.pick_flavor(192, 128, c.FLAVORS, frozenset({feature})) == c.D512_FLAVOR
+    assert c.pick_flavor(192, 128, c.FLAVORS, frozenset({"lengths"})) == c.D192_128_FLAVOR
 
 
 @pytest.mark.parametrize("feature", ["thd", "paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32"])
@@ -676,9 +688,12 @@ def test_d128_template_fits_the_shared_sm90_prepared_host():
 
     # Both templates take an additive bias, so both import the bias host and append the bias operand to __call__.
     assert {("host", "_host"), ("host_bias", "_host_bias")} <= set(host_imports(d512)), host_imports(d512)
-    assert host_imports(d128) == host_imports(d512), (host_imports(d128), host_imports(d512))
+    # D512 alone serves score outputs, so it additionally imports the score host; every other entry is shared.
+    assert ("host_scores", "_host_scores") in host_imports(d512) and ("host_scores", "_host_scores") not in host_imports(d128)
+    assert [i for i in host_imports(d512) if i[0] != "host_scores"] == host_imports(d128), (host_imports(d128), host_imports(d512))
     assert exports(d512) and exports(d128) == exports(d512), (exports(d128), exports(d512))
-    assert call_args(d128) == call_args(d512) and call_args(d512)[-1] == "bias", (call_args(d128), call_args(d512))
+    scores = ["score_max", "score_sum_exp"]
+    assert call_args(d512)[-2:] == scores and call_args(d128) == call_args(d512)[:-2] and call_args(d128)[-1] == "bias", (call_args(d128), call_args(d512))
     head, extra = compile_args(d128)[: len(compile_args(d512))], compile_args(d128)[len(compile_args(d512)) :]
     assert head == compile_args(d512) and set(extra) <= {"persistent_ctas"}, (compile_args(d128), compile_args(d512))
     reads = {n.attr for n in ast.walk(host) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "kernel"}

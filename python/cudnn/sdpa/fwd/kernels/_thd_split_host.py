@@ -92,6 +92,7 @@ def host_independent_kv(
     thd_origin_specs: cutlass.Constexpr = None,
     paged_v_hnd: cutlass.Constexpr = None,
     table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
+    o_scale: Optional[cutlass.Float32] = None,
     n_splits: cutlass.Int32 = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
@@ -149,11 +150,13 @@ def host_independent_kv(
         args += (paged_v_hnd, table_v_strides)
     # `stream` BY KEYWORD: the kernel host's `stream` is its last, defaulted slot; the keyword keeps it there whatever a host appends
     # ahead of it.
+    # FP8 K/V's descale_v scales every split's partial O; the combine weighs the partials linearly.
+    scale_kw = {"o_scale": o_scale} if cutlass.const_expr(o_scale is not None) else {}
     count = {"n_splits": n_splits} if cutlass.const_expr(runtime_splits) else {}
     if cutlass.const_expr(thd_origin_ptrs is not None):
-        kernel_host(*args, thd_origin_ptrs=thd_origin_ptrs, thd_origin_specs=thd_origin_specs, stream=stream, **count)
+        kernel_host(*args, thd_origin_ptrs=thd_origin_ptrs, thd_origin_specs=thd_origin_specs, **scale_kw, **count, stream=stream)
     else:
-        kernel_host(*args, stream=stream, **count)
+        kernel_host(*args, **scale_kw, **count, stream=stream)
     final_stats_strides = (
         (cutlass.Int64(0), cutlass.Int64(lse_ext), cutlass.Int64(1)) if cutlass.const_expr(lse_kind == "head") else (cutlass.Int64(0), cutlass.Int64(1), heads)
     )
@@ -298,6 +301,7 @@ def host(
     gate_slots: cutlass.Constexpr[bool] = False,
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
+    o_scale: Optional[cutlass.Float32] = None,
     n_splits: cutlass.Int32 = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
@@ -337,6 +341,7 @@ def host(
         gate_slots,
         thd_origin_ptrs,
         thd_origin_specs,
+        o_scale=o_scale,
         n_splits=n_splits,
         stream=stream,
     )
@@ -357,9 +362,11 @@ def compile_host(
     thd_origin_specs=None,
     paged_v_hnd=None,
     kv_dtype=None,
+    o_scale=False,
     runtime_split=False,
 ):
-    """Specialize one common pointer host; extents and strides stay dynamic."""
+    """Specialize one common pointer host; extents and strides stay dynamic. ``o_scale``: the kernel host takes FP8 K/V's
+    descale_v, bound per call."""
     if lse_kind not in ("head", "token"):
         raise ValueError("prepared packed split Stats must be head- or token-major")
 
@@ -408,9 +415,12 @@ def compile_host(
         ),
         thd_origin_specs=thd_origin_specs,
         **({"paged_v_hnd": paged_v_hnd, "table_v_strides": (cutlass.Int64(0), cutlass.Int64(0)) if cfg.PAGED_KV else None} if paged_v_hnd is not None else {}),
+        o_scale=cutlass.Float32(1.0) if o_scale else None,
         n_splits=cutlass.Int32(0),
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=cache_key,
+        # Template params in the key carry every device fact this kernel uses; SM count and L2 are not baked.
+        portable=True,
         symbol="frost_sdpa_fwd_thd_split",
     )
