@@ -4080,10 +4080,11 @@ def compile(  # noqa: A001
         raise ValueError("ragged_i64 is a RAGGED_Q specialization")
     if LOW_BIT_KV and (d_qk, d_v) not in (((128, 128), (64, 64)) if BI else ((128, 128),)):
         raise ValueError("independent FP8 KV storage requires exact D128 head dimensions (D64 or D128 in the batch-invariant class)")
-    if NVFP4_KV and (CFG.THD_VARLEN or RAGGED_Q or thd_origin_specs is not None):
-        raise ValueError("NVFP4 K/V: dense or paged K/V with dense Q (the block-scale staging has no ragged addressing yet)")
-    if TH_KV and (CFG.THD_VARLEN or RAGGED_Q or thd_origin_specs is not None or QUAD):
-        raise ValueError("per-key K / V scales: dense or paged K/V with dense Q on the one-warpgroup softmax body")
+    # The scale staging addresses keys through the page table or the dense (batch, row) view, so ragged Q needs paged K/V.
+    if NVFP4_KV and (CFG.THD_VARLEN or RAGGED_Q or thd_origin_specs is not None) and not PAGED_KV:
+        raise ValueError("NVFP4 K/V: dense K/V with dense Q, or paged K/V (the block-scale staging has no ragged K/V addressing)")
+    if TH_KV and ((CFG.THD_VARLEN or RAGGED_Q or thd_origin_specs is not None) and not PAGED_KV or QUAD):
+        raise ValueError("per-key K / V scales: dense K/V with dense Q, or paged K/V, on the one-warpgroup softmax body")
     if not (0 < d_qk <= CFG.TILE_K and 0 < d_v <= CFG.TILE_O):
         raise ValueError(f"d128 envelope: need 0 < d_qk <= {CFG.TILE_K} and 0 < d_v <= {CFG.TILE_O}; got ({d_qk}, {d_v})")
     if (d_qk * CFG.BPE) % 16 != 0 or (d_v * CFG.BPE_O) % 16 != 0:

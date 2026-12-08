@@ -53,6 +53,7 @@ _CUDNN_DTYPES = {
     torch.float16: cudnn.data_type.HALF,
     torch.float8_e4m3fn: cudnn.data_type.FP8_E4M3,
     torch.float8_e5m2: cudnn.data_type.FP8_E5M2,
+    torch.float32: cudnn.data_type.FLOAT,
 }
 
 
@@ -201,8 +202,8 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     paging = {}
     if page is None:
         kv = {}
-        for idx, name, w in ((1, "k", dq), (2, "v", dv)):
-            starts_kv = _starts(kv_lens, gaps[idx])
+        for idx, name, w in ((1, "k", dq), (2, "v", dv)) + (((3, "ks", 1), (4, "vs", 1)) if len(reqs[0]) == 5 else ()):
+            starts_kv = _starts(kv_lens, gaps[min(idx, 2)])
             store = _store([reqs[r][idx][:n] for r, _, n in segments], starts_kv, gaps[idx])
             node = g.tensor(dim=[b, H_KV, s_kv, w], stride=[s_kv * H_KV * w, w, H_KV * w, 1], data_type=_io(store.dtype))
             _ragged(g, node, H_KV * w, starts_kv, vp)
@@ -216,7 +217,8 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
         sink_t = sink.view(1, H_Q, 1, 1)
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=_descales(g, vp, descale), **paging)
+    descales = dict(descale_k=kv["ks"], descale_v=kv["vs"]) if "ks" in kv else _descales(g, vp, descale)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, **paging)
     starts_o, starts_st = _starts(q_lens, gaps[3]), _starts(q_lens, gaps[4])
     out = {"o": torch.empty(starts_o[-1], H_Q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(starts_st[-1], H_Q, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim([b, H_Q, s_q, dv]).set_stride([s_q * H_Q * dv, dv, H_Q * dv, 1])
@@ -1658,10 +1660,10 @@ def _poisoned(shape, gen, scales):
     return torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8).cuda()
 
 
-def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, window=None, nan_before_window=False):
-    """Dense padded Q over dense padded or paged NVFP4 K / V (``swizzle``: V scales in the 4-token in-page layout).
-    ``nan_before_window``: the pages wholly before the first key a segment's first query row sees under ``window`` keep
-    their poison (NaN scales), as recycled pages would."""
+def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, thd=False, window=None, nan_before_window=False):
+    """Dense padded Q over dense padded or paged NVFP4 K / V (``swizzle``: V scales in the 4-token in-page layout);
+    ``thd``: ragged Q, O and Stats instead (paged K / V only). ``nan_before_window``: the pages wholly before the first
+    key a segment's first query row sees under ``window`` keep their poison (NaN scales), as recycled pages would."""
     dtype, fp4, e4m3 = torch.bfloat16, cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3
     g, vp = _graph(dtype), {}
     gen = torch.Generator().manual_seed(99)
@@ -1669,11 +1671,17 @@ def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, 
     q_lens = [kv - lo for _, lo, kv in segments]
     kv_lens = [kv for _, _, kv in segments]
     s_q, s_kv = max(q_lens), max(kv_lens)
-    q_store = torch.full((b, H_Q, s_q, d), float("nan"), dtype=dtype, device="cuda")
-    for i, (r, lo, kv) in enumerate(segments):
-        q_store[i, :, : kv - lo] = reqs[r][0][lo:kv].transpose(0, 1)
-    q = g.tensor_like(q_store)
-    vp[q] = q_store
+    if thd:
+        starts_q = _starts(q_lens, 0)
+        q = g.tensor(dim=[b, H_Q, s_q, d], stride=[s_q * H_Q * d, d, H_Q * d, 1], data_type=_io(dtype))
+        _ragged(g, q, H_Q * d, starts_q, vp)
+        vp[q] = _store([reqs[r][0][lo:kv] for r, lo, kv in segments], starts_q, 0)
+    else:
+        q_store = torch.full((b, H_Q, s_q, d), float("nan"), dtype=dtype, device="cuda")
+        for i, (r, lo, kv) in enumerate(segments):
+            q_store[i, :, : kv - lo] = reqs[r][0][lo:kv].transpose(0, 1)
+        q = g.tensor_like(q_store)
+        vp[q] = q_store
     paging = {}
     if page is None:
         rows, fill = (b, s_kv), lambda store, i, n, x: store[i, :, :n].copy_(x[:n].transpose(0, 1))
@@ -1715,11 +1723,19 @@ def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, 
     if swizzle:
         kw["block_descale_v_layout"] = "token_swizzle_4"
     o, st = _sdpa(g, q, nodes["k"], nodes["v"], ql, kl, d, window=window, descales=kw, **paging)
-    out = {"o": torch.empty(b, H_Q, s_q, d, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
-    o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
-    st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
+    if thd:
+        out = {"o": torch.empty(starts_q[-1], H_Q, d, dtype=dtype, device="cuda"), "stats": torch.empty(starts_q[-1], H_Q, dtype=torch.float32, device="cuda")}
+        o.set_output(True).set_dim([b, H_Q, s_q, d]).set_stride([s_q * H_Q * d, d, H_Q * d, 1])
+        _ragged(g, o, H_Q * d, starts_q, vp)
+        st.set_output(True).set_dim([b, H_Q, s_q, 1]).set_stride([s_q * H_Q, 1, H_Q, 1]).set_data_type(cudnn.data_type.FLOAT)
+        _ragged(g, st, H_Q, starts_q, vp)
+        out["row"] = lambda i, j: (out["o"][starts_q[i] + j], out["stats"][starts_q[i] + j])
+    else:
+        out = {"o": torch.empty(b, H_Q, s_q, d, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
+        o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
+        st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
+        out["row"] = lambda i, j: (out["o"][i, :, j], out["stats"][i, :, j, 0])
     vp[o], vp[st] = out["o"], out["stats"]
-    out["row"] = lambda i, j: (out["o"][i, :, j], out["stats"][i, :, j, 0])
     return _Run(g, vp, out, segments, _plans(g, bi))
 
 
@@ -1755,6 +1771,14 @@ def test_nvfp4_kv_phases_agree(d):
         "decode over paged K/V, swizzled V scales": _nvfp4_dense(reqs, _paged_decode(reqs), d, page=64, swizzle=True),
         "multi-token decode over paged K/V": _nvfp4_dense(reqs, mtp, d, page=8, swizzle=True),
     }
+    if THD_Q:
+        phases.update(
+            {
+                "THD prefill over paged K/V": _nvfp4_dense(reqs, _full(reqs), d, page=16, thd=True),
+                "multi-token THD decode over paged K/V, swizzled V scales": _nvfp4_dense(reqs, mtp, d, page=8, swizzle=True, thd=True),
+                "THD decode over paged K/V": _nvfp4_dense(reqs, _paged_decode(reqs), d, page=64, thd=True),
+            }
+        )
     for label, run in phases.items():
         assert not any(run.g.get_plan_name_at_index(p).startswith(QUAD) for p in run.plans), label
         for plan in run.plans:
@@ -1858,10 +1882,27 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
         "decode over paged K/V": _dense(reqs, _paged_decode(reqs), d, dtype, page=64),
         "multi-token decode over paged K/V": _dense(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8),
     }
+    if THD_Q:
+        phases.update(
+            {
+                "THD prefill over paged K/V": _thd(reqs, _full(reqs), d, dtype, page=16),
+                "multi-token THD decode over paged K/V": _thd(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8),
+                "THD decode over paged K/V": _thd(reqs, _paged_decode(reqs), d, dtype, page=64),
+            }
+        )
     for label, run in phases.items():
         assert not any(run.g.get_plan_name_at_index(p).startswith(QUAD) for p in run.plans), label
         for plan in run.plans:
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS or not THD_Q, reason="the class takes FP8 K/V and THD queries on SM100 / SM103")
+def test_fp8_kv_token_head_scales_ragged_kv_refused():
+    """Per-key scales address keys through the page table or the dense (batch, row) view: ragged K / V are refused."""
+    reqs = _th_problem(128)
+    with pytest.raises(Exception, match="descale_k / descale_v"):
+        _thd(reqs, _full(reqs), 128, torch.bfloat16)
 
 
 @pytest.mark.L0

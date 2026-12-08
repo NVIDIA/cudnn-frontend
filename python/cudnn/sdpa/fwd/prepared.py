@@ -175,6 +175,8 @@ class ThdLaunchSpec:
     build with immutable declared geometry."""
 
     __slots__ = (
+        "nvfp4_kv",
+        "kv_scale_th",
         "fn",
         "owner",
         "order",
@@ -323,6 +325,11 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     s.paged_v_hnd = _declared_paged_hnd(api, which_v=True) if s.paged else False
     s.decl = dict(q=plan.q, k=plan.k, v=plan.v, o=plan.o)  # (h, d, token_stride, head_stride, elem_stride, row_span)
     s.expect = {n: str(getattr(api, f"{n}_desc").dtype).split(".")[-1] for n in ("q", "k", "v", "o")}
+    # K / V side scales (NVFP4 block scales, per-key FP32 scales): bound per call (KvBlockScales), paged K / V only.
+    s.nvfp4_kv = bool(getattr(api, "_nvfp4_kv", False))
+    s.kv_scale_th = bool(getattr(api, "kv_scale_th", False))
+    if s.nvfp4_kv:  # packed e2m1 K / V bind as their bytes (two values each)
+        s.expect["k"] = s.expect["v"] = "uint8"
     # The kernel's epilogue gate on a THD plan (the f16/bf16 d256 prefill is the only THD body with the gate seams; it
     # maps G through the same packed [1, T, H, D] form as Q / O): G is a PER-CALL operand the native binder validates and
     # binds like Q / O -- the template keeps gate_ptr / gate_strides at None and the binder fills them from the gate's
@@ -524,6 +531,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
         raise NotImplementedError("paged FP8 THD requires rebuilding the native extension")
     if s.bi_om_offset >= 0 and not getattr(_pybind_module._SdpaThdBinder, "supports_bi_om_locks", False):
         raise NotImplementedError("this extension's native THD binder does not reset the merged-O scratch's slot locks")
+    if (s.nvfp4_kv or s.kv_scale_th) and not getattr(_pybind_module._SdpaThdBinder, "supports_kv_side_scales", False):
+        raise NotImplementedError("THD K / V side scales (NVFP4 block scales, per-key scales) require rebuilding the native extension")
     _require_s_scale_roles(s.quant, _pybind_module._SdpaThdBinder)
     s.native = _pybind_module._SdpaThdBinder(s)
     return s
@@ -687,11 +696,16 @@ class KvBlockScales:
 class PreparedThdLaunch:
     """The graph plan's THD f16 launch: the spec plus this graph's operand uids."""
 
-    def __init__(self, spec: ThdLaunchSpec, binding, *, stats_stride_override=False, runtime_scale=None, kv_descale=None):
+    def __init__(self, spec: ThdLaunchSpec, binding, *, stats_stride_override=False, runtime_scale=None, kv_descale=None, kv_block_scales=None):
         # runtime_scale: the adapter's conversion of a runtime attn_scale (read from the pack at every execute) to the
         # kernel's scale argument; None for a plan with a static scale.  kv_descale: a KvDescale (never with runtime_scale).
+        # kv_block_scales: a KvBlockScales, exactly when the spec takes K / V side scales.
         if runtime_scale is not None and kv_descale is not None:
             raise NotImplementedError("cudnn.sdpa: FP8 K / V descales need a static attn_scale")
+        nvfp4, per_key = bool(getattr(spec, "nvfp4_kv", False)), bool(getattr(spec, "kv_scale_th", False))
+        if (kv_block_scales is not None) != (nvfp4 or per_key) or (nvfp4 and kv_descale is None):
+            raise NotImplementedError("cudnn.sdpa: this THD launch's K / V scales are not bound by the plan")
+        self._kv_block_scales = kv_block_scales
         self._runtime_scale = runtime_scale
         self._kv_descale = kv_descale
         self._scale_uid = binding.attn_scale.get_uid() if runtime_scale is not None else None
@@ -760,18 +774,23 @@ class PreparedThdLaunch:
             self._scale_index = index_of(self._scale_uid)
         if self._kv_descale is not None:
             self._kv_descale.prepare(index_of)
+        if self._kv_block_scales is not None:
+            self._kv_block_scales.prepare(index_of)
 
     @property
     def reads_runtime_scale(self) -> bool:
         """Whether execute reads a runtime scalar (attn_scale, K / V descales) from the pack (the plan then skips the ordered native lane)."""
-        return self._runtime_scale is not None or self._kv_descale is not None
+        return self._runtime_scale is not None or self._kv_descale is not None or self._kv_block_scales is not None
 
     def execute(self, pack, workspace_ptr: int, stream, stream_int: int) -> None:
         if self._native_indices is None:
             self._prepare_indices(pack.index_of)
-        if self._kv_descale is not None:
-            scale, o_scale = self._kv_descale.read(pack)
-            self.spec.native.execute(pack.native, self._native_indices, workspace_ptr, stream, scale, o_scale=o_scale)
+        if self._kv_descale is not None or self._kv_block_scales is not None:
+            scale = o_scale = None
+            if self._kv_descale is not None:
+                scale, o_scale = self._kv_descale.read(pack)
+            extra = {} if self._kv_block_scales is None else {"kv_block_scales": self._kv_block_scales.read(pack)}
+            self.spec.native.execute(pack.native, self._native_indices, workspace_ptr, stream, scale, o_scale=o_scale, **extra)
             return
         scale = None if self._runtime_scale is None else self._runtime_scale(read_runtime_scale(pack, self._scale_index))
         self.spec.native.execute(pack.native, self._native_indices, workspace_ptr, stream, scale)
