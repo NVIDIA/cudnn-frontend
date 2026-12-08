@@ -115,6 +115,10 @@ def host_independent_kv(
     n_splits: cutlass.Int32 = None,
     split_rows: cutlass.Int32 = None,
     split_sm_count: cutlass.Int32 = None,
+    sf_k_ptr: Optional[cute.Pointer] = None,
+    sf_v_ptr: Optional[cute.Pointer] = None,
+    sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """One prepared host owns setup, split attention and final packed combine.
@@ -174,6 +178,9 @@ def host_independent_kv(
     # ahead of it.
     # FP8 K/V's descale_v scales every split's partial O; the combine weighs the partials linearly.
     scale_kw = {"o_scale": o_scale} if cutlass.const_expr(o_scale is not None) else {}
+    if cutlass.const_expr(sf_k_ptr is not None):
+        # K/V side scales (NVFP4 block scales, per-key FP32 scales): every split reads its keys' scales.
+        scale_kw.update(sf_k_ptr=sf_k_ptr, sf_v_ptr=sf_v_ptr, sf_k_strides=sf_k_strides, sf_v_strides=sf_v_strides)
     count = {}
     if cutlass.const_expr(runtime_splits):
         count = {"n_splits": n_splits}
@@ -258,6 +265,10 @@ def host(
     n_splits: cutlass.Int32 = None,
     split_rows: cutlass.Int32 = None,
     split_sm_count: cutlass.Int32 = None,
+    sf_k_ptr: Optional[cute.Pointer] = None,
+    sf_v_ptr: Optional[cute.Pointer] = None,
+    sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
+    sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """Retain the existing packed-split host ABI for shared-table kernels."""
@@ -300,6 +311,10 @@ def host(
         n_splits=n_splits,
         split_rows=split_rows,
         split_sm_count=split_sm_count,
+        sf_k_ptr=sf_k_ptr,
+        sf_v_ptr=sf_v_ptr,
+        sf_k_strides=sf_k_strides,
+        sf_v_strides=sf_v_strides,
         stream=stream,
     )
 
@@ -322,9 +337,11 @@ def compile_host(
     o_scale=False,
     runtime_split=False,
     device_split=False,
+    side_scales=None,
 ):
     """Specialize one common pointer host; extents and strides stay dynamic. ``o_scale``: the kernel host takes FP8 K/V's
-    descale_v, bound per call."""
+    descale_v, bound per call. ``side_scales``: ``(dtype, align)`` of the K/V side-scale pointers the kernel host takes
+    (NVFP4 block scales, per-key FP32 scales), bound per call; None: no side scales."""
     if lse_kind not in ("head", "token"):
         raise ValueError("prepared packed split Stats must be head- or token-major")
 
@@ -377,6 +394,10 @@ def compile_host(
         n_splits=cutlass.Int32(0),
         split_rows=cutlass.Int32(0),
         split_sm_count=cutlass.Int32(0),
+        sf_k_ptr=P(*side_scales) if side_scales is not None else None,
+        sf_v_ptr=P(*side_scales) if side_scales is not None else None,
+        sf_k_strides=strides if side_scales is not None else None,
+        sf_v_strides=strides if side_scales is not None else None,
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=cache_key,
