@@ -220,7 +220,7 @@ GLU kernel takes `sfa` as those rows and builds the atoms itself:
 
 | Item | Contract |
 |---|---|
-| SFA | Compact E8M0 rows `[M, K / 32]` (row r = A row r's scales, K order); MXFP8 only, `K % 512 == 0`, at least 4 A/B stages, the interleaved GLU layout. |
+| SFA | Compact E8M0 rows `[M, K / 32]` (row r = A row r's scales, K order); MXFP8 only, `K % 512 == 0`, at least 4 A/B stages. |
 | M tile t | A rows and compact SFA rows `[256 t, 256 (t + 1))`: the contiguous bytes `[t * 256 * K / 32, (t + 1) * 256 * K / 32)`. |
 | producer | Writes both, padding rows included, before the release store of `signal[t]`. |
 | GEMM | A dedicated SF warp (the last warp of each CTA) reads the tile's rows with L2-only loads (`ld.global.cg`) after the tile's acquire, and stores each row's 4-scale word of a K tile into the stage's SF atom. The TMA warp loads no SFA. |
