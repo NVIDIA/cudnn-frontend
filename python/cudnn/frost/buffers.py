@@ -678,6 +678,7 @@ def _loaded_dsl_owner(origin):
                     return None
                 records[public_dist].update(payload)
         except importlib.metadata.PackageNotFoundError:
+            # The split payload wheel is optional; keep the distributions' own records when it is absent.
             pass
         # A metapackage may record no payload files. Absence from its RECORD
         # cannot establish ownership by the other distribution.
