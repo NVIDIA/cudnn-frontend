@@ -626,24 +626,23 @@ class TemplateParams:
     # PackGQA packs the WHOLE group of qh_per_kh heads (packs_whole_group), appended so every earlier specialization keeps its
     # defaults. False packs pack_group's divisor form.
     pack_whole: bool = False
+    # Score side outputs (the graph's ``score_max`` / ``score_sum_exp`` fp32 rows, stored beside the Stats at the same
+    # row addresses): the three-warpgroup body's finalization holds the row's exact raw-score extremum and its sum
+    # relative to it. Appended so every earlier specialization keeps its defaults.
+    has_score_max: bool = False
+    has_score_sum_exp: bool = False
 
 
-# The measured whole-group band: unwindowed exact D128 / D256 MTP graphs (declared S_q, a THD envelope included) pack a
-# group that does not divide the 64-row tile whole, 64 // G tokens per tile, the rows past (64 // G) * G dead. Every other
-# graph keeps the divisor pack gcd(G, 64), which leaves no dead rows.
+# The measured whole-group band: MTP graphs (declared S_q 2-16, a THD envelope included) with equal Q/K and V head dims,
+# left-windowed or not, pack a group that does not divide the 64-row tile whole, 64 // G tokens per tile, the rows past
+# (64 // G) * G dead. A widened right band, unequal head dims and longer graphs keep the divisor pack gcd(G, 64), which leaves no
+# dead rows.
 PACK_WHOLE_S_Q = (2, 16)
-PACK_WHOLE_D_SHAPES = frozenset({(128, 128), (256, 256)})
 
 
-def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, windowed: bool, tile_m: int = TILE_M) -> bool:
+def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, right_widened: bool, tile_m: int = TILE_M) -> bool:
     """Whether PackGQA packs the whole non-dividing group (the adapter, engines and heuristics ask this)."""
-    return (
-        1 < qh_per_kh <= tile_m
-        and tile_m % qh_per_kh != 0
-        and PACK_WHOLE_S_Q[0] <= s_q <= PACK_WHOLE_S_Q[1]
-        and (d_qk, d_v) in PACK_WHOLE_D_SHAPES
-        and not windowed
-    )
+    return 1 < qh_per_kh <= tile_m and tile_m % qh_per_kh != 0 and PACK_WHOLE_S_Q[0] <= s_q <= PACK_WHOLE_S_Q[1] and d_qk == d_v and not right_widened
 
 
 def pack_group(qh_per_kh: int, pack_whole: bool, tile_m: int = TILE_M) -> int:
@@ -782,6 +781,11 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError(f"{name} batch-invariant split needs merged chunks (head tile <= 256) and dense queries or paged K/V")
     if params.thd_varlen and params.split_kv > 1 and not params.page_size:
         raise ValueError("SM90 THD split-KV requires paged KV")
+    if params.has_score_max or params.has_score_sum_exp:
+        if flavor != D512_FLAVOR:
+            raise ValueError(f"{name} has no score outputs; the three-warpgroup body serves them")
+        if params.split_kv != 1 or params.page_size or params.has_bias or params.has_sink or params.batch_invariant or params.pack_gqa:
+            raise ValueError(f"{name} score outputs are served on unsplit, unpaged, unpacked plans without bias, sink or the batch-invariant class")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         raise ValueError(f"{name} requires uniform FP16 or BF16 Q/K/V/O")
     if params.qh_per_kh < 1 or (params.pack_gqa and pack_group(params.qh_per_kh, params.pack_whole, tile_m) in (0, 1) and params.qh_per_kh != 1):
@@ -805,8 +809,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         for port, entry in zip(THD_ORIGIN_PORTS, params.thd_origins):
             if entry is not None and (len(entry) != 2 or entry[0] not in (32, 64) or type(entry[1]) is not int or entry[1] < 1):
                 raise ValueError(f"{name} thd_origins[{port}] must be (32 or 64, multiplier >= 1)")
-        if params.thd_origins[4] is not None and not params.has_lse:
-            raise ValueError(f"{name} Stats origins require has_lse")
+        if params.thd_origins[4] is not None and not (params.has_lse or params.has_score_max or params.has_score_sum_exp):
+            raise ValueError(f"{name} Stats origins require has_lse or a score output")
     if params.causal and params.window_right is not None:
         raise ValueError(f"{name} plain causal is causal=True; window_right holds only a widened right bound")
     for bound_name, bound, low in (("window_left", params.window_left, 0), ("window_right", params.window_right, 1)):

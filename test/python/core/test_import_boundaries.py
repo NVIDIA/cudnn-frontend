@@ -393,7 +393,7 @@ g = cudnn.pygraph(
 )
 dim, stride = (2, 8, 256, 128), (256 * 8 * 128, 128, 8 * 128, 1)
 q, k, v = [g.tensor(dim=dim, stride=stride, data_type=cudnn.data_type.HALF, name=n) for n in "qkv"]
-o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
 o.set_output(True).set_dim(dim).set_stride(stride).set_data_type(cudnn.data_type.HALF)
 g.validate()
 """),
