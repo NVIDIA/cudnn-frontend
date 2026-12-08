@@ -31,3 +31,11 @@ def dense_layout_ok(dim: tuple, stride: tuple) -> bool:
             return False
         span = st * sz
     return True
+
+
+def tma_dense_layout_ok(dim: tuple, stride: tuple) -> bool:
+    """``dense_layout_ok`` plus the pitch a 16-bit TMA tile needs: every extent above one at a multiple of 8 elements."""
+    dim, stride = tuple(int(x) for x in dim), tuple(int(x) for x in stride)
+    if not dense_layout_ok(dim, stride):
+        return False
+    return all(n == 1 or st % 8 == 0 for n, st in zip(dim[:-1], stride[:-1]))

@@ -97,6 +97,30 @@ def test_d192x128_schedulers_are_bitwise_equal(sched):
     assert torch.equal(o, o_ref) and torch.equal(lse, lse_ref)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("s_q", [65, 129], ids=["one_tile", "one_row_past"])
+@torch_fork_set_rng(seed=3)
+def test_d192x128_incomplete_q_tile_stays_inside_its_rows(s_q):
+    """An incomplete last Q tile runs unpredicated interior KV tiles: its rows past S_q stay row-local and unstored.
+
+    Bottom-right causal over 1000 keys, so the tile crosses several interior KV tiles. O and Stats live inside larger
+    NaN buffers; the rows past S_q must keep their NaN.
+    """
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    q, k, v = _inputs(1, 4, 4, s_q, 1000, torch.bfloat16)
+    o_buf = torch.full((1, s_q + 128, 4, _DV), float("nan"), dtype=q.dtype, device="cuda")
+    lse_buf = torch.full((1, 4, s_q + 128), float("nan"), dtype=torch.float32, device="cuda")
+    o, lse = o_buf[:, :s_q].transpose(1, 2), lse_buf[:, :, :s_q]
+    api = SdpaFwdDslSm90(q, k, v, o, sample_lse=lse, is_causal=True, causal_bottom_right=True, scale_softmax=_SCALE)
+    assert api.check_support() and api.flavor == (_DQK, _DV), api.flavor
+    api.compile()
+    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, lse_tensor=lse)
+    torch.cuda.synchronize()
+    _check(o, lse, q, k, v, is_causal=True, bottom_right=True)
+    assert torch.isnan(o_buf[:, s_q:]).all() and torch.isnan(lse_buf[:, :, s_q:]).all(), "a row past S_q was stored"
+
+
 @pytest.fixture
 def graph_d192(sm100, monkeypatch):
     """``sm100`` pinned to this engine, plus a record of every template the case loads, checked when the case ends: this body's file only."""

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the ordered dQ relay, its selection, workspace, numerics
-and replay."""
+"""Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the dQ relay (ordered under
+use_deterministic_algorithm), its selection, workspace, numerics and replay."""
 
 from types import SimpleNamespace
 
@@ -23,7 +23,7 @@ def test_geometry():
 
     assert (kernel.DQK, kernel.DV, kernel.RATIO, kernel.STAGES, kernel.THREADS) == (128, 128, 1, 3, 384)
     wide = load_template(kernel.__file__, (*_WIDE, 1), tag="test_sm90_wide_geometry")
-    assert (wide.DQK, wide.DV, wide.STAGES, wide.SPLIT, wide.DS_BUFS, wide.DQ_WIDTH) == (192, 128, 2, 2, 1, 64)
+    assert (wide.DQK, wide.DV, wide.STAGES, wide.SPLIT, wide.DS_BUFS) == (192, 128, 2, 2, 1)
     for k in (kernel, wide):
         assert k.SMEM_BYTES <= 227 * 1024 and k.SMEM_BYTES % 1024 == 0
         assert k.BARS == k.RESIDENT_K_BYTES + k.RESIDENT_V_BYTES + k.STAGES * k.STAGE_BYTES + k.DS_BUFS * k.DS_BYTES + k.DQS_BYTES + k.STAGES * k.STATS_BYTES
@@ -77,6 +77,24 @@ def test_declaration_declines_grid_limits(b, hq, hkv):
     assert "S_q <= S_kv" in _sm90_declaration_mismatch(facts(bottom_right=True, s_q=3, s_kv=2), version)
     assert "65535" in _sm90_declaration_mismatch(facts(), version)
     assert _sm90_declaration_mismatch(facts(b=min(b, 65535), h_q=min(hq, 65535), h_kv=min(hkv, 65535)), version) is None
+
+
+def test_unaligned_pitch_declined_when_ranking(monkeypatch):
+    """A non-overlapping Q whose head pitch is 258 bytes has no TMA tile: the row declines it from the graph's facts, before
+    any plan is built. The device is faked as cc 9.0 so the pitch, not the arch gate, answers."""
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS, mismatch
+    from test_sdpa_bwd_dsl_sm107 import _half_bwd_graph
+
+    monkeypatch.setattr(ga, "_device_cc", lambda: (9, 0))
+    spec = next(s for s in ENGINE_SPECS if s.name == _ENGINE)
+
+    def reason(q_stride):
+        g, _, _ = _half_bwd_graph(b=2, hq=2, hkv=2, sq=128, skv=128, d=128, use_causal_mask=True, stride_fn={"q": lambda shape: list(q_stride)})
+        return mismatch(spec.capabilities, ga.analyze(g))
+
+    assert "pitches" in reason((33024, 129, 258, 1))
+    assert reason((32768, 128, 256, 1)) is None
 
 
 def _dims(d):
@@ -200,6 +218,26 @@ def test_chain_matches_fp64(dt, d, causal, hq, hkv, sq, sk):
 
 
 @requires_hopper
+@pytest.mark.parametrize(
+    "d,causal,hq,hkv,sq,sk",
+    [(64, True, 4, 2, 1024, 1024), (128, False, 3, 3, 257, 385), (128, True, 8, 1, 640, 640), (_WIDE, True, 4, 2, 513, 513)],
+    ids=["d64-causal-gqa", "d128-dense-tail", "d128-mqa8-causal", "d192x128-causal-gqa"],
+)
+def test_default_request_matches_fp64_with_repeatable_dk_dv(d, causal, hq, hkv, sq, sk):
+    """Without use_deterministic_algorithm the dQ adds land as staged, so only dQ's summation order varies: dK and dV are
+    owned per key tile and repeat bitwise; all three match fp64."""
+    case = _case(torch.bfloat16, d, causal, 2, hq, hkv, sq, sk, deterministic=False)
+    first = {name: case.tensors[name].clone() for name in ("dk", "dv")}
+    for name in ("dq", "dk", "dv"):
+        case.tensors[name].fill_(float("nan"))
+    case.graph.execute(case.pack, case.workspace)
+    torch.cuda.synchronize()
+    _check_case(case)
+    for name, expected in first.items():
+        assert torch.equal(case.tensors[name].contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)), f"{name} changed across executions"
+
+
+@requires_hopper
 @pytest.mark.parametrize("sq", [128, 129, 133])
 def test_d192_cast_at_the_scratch_row_boundary(sq):
     """D192 casts five 24-lane rows per block, so the grid runs past the last row; one head and batch put the scratch's end there.
@@ -228,9 +266,8 @@ def test_bottom_right_and_top_left_at_the_same_geometry():
 
 @requires_hopper
 @pytest.mark.parametrize("bottom_right", [False, True], ids=["top-left", "bottom-right"])
-@pytest.mark.parametrize("deterministic", [True, False])
-def test_both_requests_take_the_chain_bitwise(deterministic, bottom_right):
-    case = _case(torch.bfloat16, 128, True, 2, 4, 2, 640, 833 if bottom_right else 640, deterministic=deterministic, bottom_right=bottom_right)
+def test_deterministic_request_replays_bitwise(bottom_right):
+    case = _case(torch.bfloat16, 128, True, 2, 4, 2, 640, 833 if bottom_right else 640, deterministic=True, bottom_right=bottom_right)
     expected_bits = {name: case.tensors[name].clone() for name in ("dq", "dk", "dv")}
     stream = torch.cuda.Stream()
     graph = torch.cuda.CUDAGraph()
@@ -357,6 +394,102 @@ def test_batch_invariance(dt, d, causal, hq, hkv, bottom_right):
 
 
 @requires_hopper
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "unmasked"])
+@pytest.mark.parametrize("d", [128, _WIDE], ids=["d128", "d192x128"])
+def test_runtime_scale_changes_between_executes(d, causal):
+    """One plan of a graph whose attn_scale is a pass-by-value FP32 tensor (the form TransformerEngine binds) runs with scales
+    that change between executes, negative and zero included. Each matches fp64; each nonzero one also matches the plan of a
+    graph declaring the same scale statically, byte for byte."""
+    dt, (dqk, dv) = torch.bfloat16, _dims(d)
+    b, hq, hkv, sq, sk = 2, 4, 2, 257, 385
+    tensors, _, keep = _tensors(dt, d, causal, b, hq, hkv, sq, sk)
+
+    def build(scale):
+        graph, refs, outputs = _build_graph(
+            b=b, hq=hq, hkv=hkv, sq=sq, skv=sk, d=dqk, d_v=dv, dt=dt, use_causal_mask=causal, scale=scale, use_deterministic_algorithm=True
+        )
+        select_engine(graph, _ENGINE)
+        graph.check_support()
+        graph.build_plans()
+        refs.update(zip(("dq", "dk", "dv"), outputs))
+        return graph, refs, torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+
+    def run(graph, refs, workspace, value=None):
+        pack = {refs[n]: tensors[n] for n in ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv")}
+        if value is not None:
+            pack[refs["attn_scale"]] = torch.full((1, 1, 1, 1), value, dtype=torch.float32)
+        for name in ("dq", "dk", "dv"):
+            tensors[name].fill_(float("nan"))
+        graph.execute(pack, workspace)
+        torch.cuda.synchronize()
+        return {name: tensors[name].clone() for name in ("dq", "dk", "dv")}
+
+    runtime = build("runtime")
+    for scale in (dqk**-0.5, 2 * dqk**-0.5, -(dqk**-0.5), 0.0):
+        o64, lse, _, *expected = _reference64(tensors["q"], tensors["k"], tensors["v"], tensors["do"], keep, group=hq // hkv, scale=scale)
+        tensors["o"].copy_(o64)
+        tensors["stats"].copy_(lse.float().unsqueeze(-1))
+        got = run(*runtime, scale)
+        for name, want in zip(("dq", "dk", "dv"), expected):
+            _check(name, got[name], want, dt)
+        if scale != 0.0:
+            static = run(*build(scale))
+            for name in got:
+                assert torch.equal(got[name].view(torch.uint8), static[name].view(torch.uint8)), f"scale {scale}: {name} differs from the static plan"
+
+
+@requires_hopper
+@pytest.mark.parametrize("d", [64, 128, _WIDE], ids=["d64", "d128", "d192x128"])
+@pytest.mark.parametrize("layout", ["bs3hd", "sb3hd", "bshd_bs2hd"])
+def test_packed_views_bind_as_declared(layout, d):
+    """TransformerEngine binds Q / K / V and dQ / dK / dV as strided slices of one interleaved buffer (``bs3hd`` / ``sb3hd``, or
+    Q apart and K / V in ``bs2hd``), each declared (B, H, S, D) with its own strides; O and dO follow the leading layout."""
+    dt, (dqk, dv) = torch.bfloat16, _dims(d)
+    b, h, s = 2, 4, 257
+    gen = torch.Generator(device="cpu").manual_seed(11)
+    lead = (s, b) if layout.startswith("sb") else (b, s)
+
+    def bhsd(t):
+        return t.permute(1, 2, 0, 3) if layout.startswith("sb") else t.permute(0, 2, 1, 3)
+
+    def buffer(widths, fill):
+        # one buffer holding ``len(widths)`` interleaved slots per token and head group; slot i has width widths[i]
+        if fill is None:
+            buf = torch.randn(*lead, h, sum(widths), generator=gen).to(device="cuda", dtype=dt)
+        else:
+            buf = torch.full((*lead, h, sum(widths)), fill, device="cuda", dtype=dt)
+        starts = [sum(widths[:i]) for i in range(len(widths))]
+        if len(set(widths)) == 1:  # [.., n, h, d]: slots are whole head groups apart, as TransformerEngine packs them
+            buf = buf.view(*lead, len(widths), h, widths[0])
+            return [bhsd(buf[:, :, i]) for i in range(len(widths))]
+        return [bhsd(buf[..., st : st + w]) for st, w in zip(starts, widths)]
+
+    def operands(fill=None):
+        if layout == "bshd_bs2hd" or dqk != dv:
+            return buffer([dqk], fill) + buffer([dqk, dv], fill)
+        return buffer([dqk, dqk, dv], fill)
+
+    q, k, v = operands()
+    dq, dk, dv_ = operands(float("nan"))
+    (do,), (o,) = buffer([dv], None), buffer([dv], 0.0)
+    keep = _causal_keep(s, s)
+    o64, lse, _, *expected = _reference64(q, k, v, do, keep)
+    o.copy_(o64)
+    tensors = dict(q=q, k=k, v=v, o=o, do=do, stats=lse.float().unsqueeze(-1).contiguous(), dq=dq, dk=dk, dv=dv_)
+    strides = {name: (lambda shape, t=t: list(t.stride())) for name, t in tensors.items() if name != "stats"}
+    graph, refs, outputs = _build_graph(b=b, hq=h, hkv=h, sq=s, skv=s, d=dqk, d_v=dv, dt=dt, use_causal_mask=True, stride_fn=strides)
+    select_engine(graph, _ENGINE)
+    graph.check_support()
+    graph.build_plans()
+    refs.update(zip(("dq", "dk", "dv"), outputs))
+    workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    graph.execute({refs[n]: t for n, t in tensors.items()}, workspace)
+    torch.cuda.synchronize()
+    for name, want in zip(("dq", "dk", "dv"), expected):
+        _check(name, tensors[name], want, dt)
+
+
+@requires_hopper
 def test_three_launches_without_allocation_or_sync():
     case = _case(torch.bfloat16, 64, True, 2, 3, 3, 257, 385)
     torch.cuda.synchronize()
@@ -405,7 +538,7 @@ def _adapter(b, hq, hkv, s, d, **kw):
         (dict(causal_bottom_right=True, is_causal=False), "bottom-right"),
         (dict(hkv=3), "integral head ratio"),
         (dict(d=256), "D_QK, D_V"),
-        (dict(scale_softmax=-0.125), "positive"),
+        (dict(scale_softmax=float("inf")), "finite"),
         (dict(b=65536, hq=1, hkv=1, s=2, d=64), "65535"),
         (dict(hq=65536, hkv=65536, s=2, d=64), "65535"),
     ],
