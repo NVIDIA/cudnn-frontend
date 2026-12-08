@@ -394,7 +394,7 @@ TEST_CASE("SDPA THD backward dSink with a padded Stats declines at validate on a
 
             auto status = graph->validate();
             INFO(status.get_message());
-            if (!ragged_stats && b > 1 && version >= 92600 && version < 93000) {
+            if (!ragged_stats && version >= 92600 && version < 93000) {
                 REQUIRE(status.get_code() == fe::error_code_t::GRAPH_NOT_SUPPORTED);
                 REQUIRE(status.get_message().find(id) != std::string::npos);
             } else {

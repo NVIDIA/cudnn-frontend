@@ -1240,20 +1240,17 @@ def _thd_sink_reference_fp64(q, k, v, dout, sink, seq_lens, causal, scale):
     return o.detach(), (qd.grad, kd.grad, vd.grad, sd.grad)
 
 
-# The FE declines a padded Stats with ragged Q/O and a dSink output only where the backend misreads it: cuDNN
-# 9.26.0 <= version < 9.30.0, more than one sequence (sequence 0 is read at offset 0 either way).
+# The FE declines a padded Stats with ragged Q/O and a dSink output where the backend misreads it: cuDNN
+# 9.26.0 <= version < 9.30.0, at any batch size (a single sequence may start at a nonzero ragged offset).
 _PADDED_DSINK_DECLINE = "padded Stats and a dSink_token"
-_SEQ_LENS = pytest.mark.parametrize("seq_lens", [[97, 117], [117]], ids=["two_seqs", "one_seq"])
+# (sequence lengths, first token): two packed sequences from token 0, or one sequence after one leading token.
+_SEQS = pytest.mark.parametrize("seq_lens, origin", [([97, 117], 0), ([80], 1)], ids=["two_seqs", "one_seq_origin1"])
 
 
-def _fe_declines_padded_dsink(stats_layout, seq_lens):
-    return stats_layout == "padded" and len(seq_lens) > 1 and 92600 <= cudnn.backend_version() < 93000
-
-
-def _check_decline(e, stats_layout, seq_lens):
+def _check_decline(e, stats_layout):
     """A backward decline is the FE's padded-Stats gate exactly where that gate applies, else a backend limit."""
     if _PADDED_DSINK_DECLINE in str(e):
-        assert _fe_declines_padded_dsink(stats_layout, seq_lens), str(e)
+        assert stats_layout == "padded" and 92600 <= cudnn.backend_version() < 93000, str(e)
         return
     pytest.skip(f"backward with {stats_layout} Stats is not served here: {e}")
 
@@ -1261,13 +1258,13 @@ def _check_decline(e, stats_layout, seq_lens):
 @pytest.mark.L0
 @pytest.mark.parametrize("stats_layout", ["padded", "ragged"])
 @pytest.mark.parametrize("causal", [False, True], ids=["no_mask", "causal"])
-@_SEQ_LENS
-def test_sdpa_thd_bwd_dsink_matches_fp64_or_declines(cudnn_handle, stats_layout, causal, seq_lens):
+@_SEQS
+def test_sdpa_thd_bwd_dsink_matches_fp64_or_declines(cudnn_handle, stats_layout, causal, seq_lens, origin):
     """THD backward with a sink: dSink matches fp64 or the graph declines; it is never silently wrong.
 
     "padded" is the (B, H, S_max, 1) Stats TransformerEngine declares on SM120 for packed Q/O; "ragged" is the packed
     token-major Stats. Sequences are shorter than S_max, so with two of them the padded and packed batch offsets differ
-    for the second; a single sequence is served on every backend version.
+    for the second. The single sequence starts after one leading token, so its ragged offset is nonzero too.
     """
     if cudnn.backend_version() < 92600:
         pytest.skip("ragged SDPA backward with a sink token requires cuDNN 9.26.0")
@@ -1275,7 +1272,8 @@ def test_sdpa_thd_bwd_dsink_matches_fp64_or_declines(cudnn_handle, stats_layout,
         pytest.skip("SDPA with THD layout requires SM80 or higher")
 
     h_q, h_kv, d, s_max = 8, 2, 64, 128
-    b, total = len(seq_lens), sum(seq_lens)
+    b, total = len(seq_lens), origin + sum(seq_lens)  # total is the physical token span
+    live = slice(origin, total)
     scale = d**-0.5
     gen = torch.Generator(device="cuda").manual_seed(5678)
     q = torch.randn(total, h_q, d, device="cuda", dtype=torch.bfloat16, generator=gen) * 0.25
@@ -1283,9 +1281,9 @@ def test_sdpa_thd_bwd_dsink_matches_fp64_or_declines(cudnn_handle, stats_layout,
     v = torch.randn(total, h_kv, d, device="cuda", dtype=torch.bfloat16, generator=gen) * 0.25 + 1
     dout = torch.ones_like(q)
     sink = torch.linspace(-0.5, 0.5, h_q, device="cuda", dtype=torch.float32).view(1, h_q, 1, 1)
-    o_ref, grads_ref = _thd_sink_reference_fp64(q, k, v, dout, sink, seq_lens, causal, scale)
+    o_ref, grads_ref = _thd_sink_reference_fp64(q[live], k[live], v[live], dout[live], sink, seq_lens, causal, scale)
 
-    cu = torch.tensor([0] + torch.tensor(seq_lens).cumsum(0).tolist(), device="cuda", dtype=torch.int64)
+    cu = origin + torch.tensor([0] + torch.tensor(seq_lens).cumsum(0).tolist(), device="cuda", dtype=torch.int64)
     seq_len = torch.tensor(seq_lens, device="cuda", dtype=torch.int32).view(b, 1, 1, 1)
     offsets = {"q": cu * h_q * d, "kv": cu * h_kv * d, "stats": cu * h_q}
     if stats_layout == "padded":
@@ -1294,7 +1292,7 @@ def test_sdpa_thd_bwd_dsink_matches_fp64_or_declines(cudnn_handle, stats_layout,
     else:
         stats = torch.empty(total, h_q, 1, device="cuda", dtype=torch.float32)
         stats_stride = (s_max * h_q, 1, h_q, 1)
-    o = torch.empty_like(q)
+    o = torch.zeros_like(q)
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     dsink = torch.full_like(sink, float("nan"))
     cudnn.set_stream(handle=cudnn_handle, stream=torch.cuda.current_stream().cuda_stream)
@@ -1363,29 +1361,30 @@ def test_sdpa_thd_bwd_dsink_matches_fp64_or_declines(cudnn_handle, stats_layout,
     try:
         run(backward=True)
     except cudnn.cudnnGraphNotSupportedError as e:
-        _check_decline(e, stats_layout, seq_lens)
+        _check_decline(e, stats_layout)
         return
 
-    torch.testing.assert_close(o.double(), o_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(o[live].double(), o_ref, atol=2e-2, rtol=2e-2)
     for name, got, ref in zip(("dQ", "dK", "dV"), (dq, dk, dv), grads_ref[:3]):
-        torch.testing.assert_close(got.double(), ref, atol=1e-1, rtol=5e-2, msg=lambda m, name=name: f"{name}: {m}")
+        torch.testing.assert_close(got[live].double(), ref, atol=1e-1, rtol=5e-2, msg=lambda m, name=name: f"{name}: {m}")
     torch.testing.assert_close(dsink.double(), grads_ref[3], atol=4e-2, rtol=2e-2)
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("stats_layout", ["padded", "ragged"])
-@_SEQ_LENS
-def test_sdpa_thd_fp8_bwd_dsink_matches_closed_form_or_declines(cudnn_handle, stats_layout, seq_lens):
+@_SEQS
+def test_sdpa_thd_fp8_bwd_dsink_matches_closed_form_or_declines(cudnn_handle, stats_layout, seq_lens, origin):
     """Per-tensor FP8 THD backward with a sink: dSink matches its closed form or the graph declines.
 
     The graph is fed FP8 O / dO and an fp64 Stats (unit descales), so the expected dSink is exact over those buffers:
-    -sum over valid tokens of exp(sink - Stats) * rowsum(O * dO). S_max is 128.
+    -sum over valid tokens of exp(sink - Stats) * rowsum(O * dO). S_max is 128; leading tokens before the first
+    sequence belong to no sequence.
     """
     if cudnn.backend_version() < 92600:
         pytest.skip("ragged SDPA backward with a sink token requires cuDNN 9.26.0")
 
     h_q, h_kv, d, s_max = 8, 2, 128, 128
-    b, total = len(seq_lens), sum(seq_lens)
+    b, total = len(seq_lens), origin + sum(seq_lens)  # total is the physical token span
     scale = d**-0.5
     f8 = torch.float8_e4m3fn
     gen = torch.Generator(device="cuda").manual_seed(5678)
@@ -1393,9 +1392,9 @@ def test_sdpa_thd_fp8_bwd_dsink_matches_closed_form_or_declines(cudnn_handle, st
     k = torch.randn(total, h_kv, d, device="cuda", generator=gen).to(f8)
     v = (torch.randn(total, h_kv, d, device="cuda", generator=gen) * 0.25 + 1).to(f8)
     sink = torch.linspace(-0.5, 0.5, h_q, device="cuda", dtype=torch.float32).view(1, h_q, 1, 1)
-    cu = [0] + torch.tensor(seq_lens).cumsum(0).tolist()
+    cu = [origin + c for c in [0] + torch.tensor(seq_lens).cumsum(0).tolist()]
 
-    o = torch.empty(total, h_q, d, device="cuda", dtype=torch.float64)
+    o = torch.zeros(total, h_q, d, device="cuda", dtype=torch.float64)
     lse_rows = []
     for i, n in enumerate(seq_lens):
         rows = slice(cu[i], cu[i] + n)
@@ -1419,7 +1418,9 @@ def test_sdpa_thd_fp8_bwd_dsink_matches_closed_form_or_declines(cudnn_handle, st
             stats[i, :, :n, 0] = lse_rows[i].float()
         stats_stride = (h_q * s_max, s_max, 1, 1)
     else:
-        stats = torch.cat([r.float().T for r in lse_rows], 0).reshape(total, h_q, 1).contiguous()
+        stats = torch.full((total, h_q, 1), float("-inf"), device="cuda")
+        for i, n in enumerate(seq_lens):
+            stats[cu[i] : cu[i] + n, :, 0] = lse_rows[i].float().T
         stats_stride = (s_max * h_q, 1, h_q, 1)
     cu_t = torch.tensor(cu, device="cuda", dtype=torch.int64)
     dq, dk, dv = (torch.empty_like(x) for x in (q, k, v))
@@ -1489,7 +1490,7 @@ def test_sdpa_thd_fp8_bwd_dsink_matches_closed_form_or_declines(cudnn_handle, st
     try:
         graph.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
     except cudnn.cudnnGraphNotSupportedError as e:
-        _check_decline(e, stats_layout, seq_lens)
+        _check_decline(e, stats_layout)
         return
     workspace = torch.empty(max(int(graph.get_workspace_size()), 1), dtype=torch.uint8, device="cuda")
     cudnn.set_stream(handle=cudnn_handle, stream=torch.cuda.current_stream().cuda_stream)
