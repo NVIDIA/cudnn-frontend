@@ -712,9 +712,9 @@ def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(monkeypatch):
     )
 
     def gather(output, value, *, group):
-        assert value == "discrete"
+        assert value == ("discrete", False)
         assert group is op.config.parallel.ep_group
-        output[:] = ["discrete", "contiguous"]
+        output[:] = [value, ("contiguous", False)]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     with pytest.raises(RuntimeError, match="must match on every"):
@@ -742,8 +742,9 @@ def test_prepare_training_exchanges_entry_error_on_bound_device(monkeypatch, loc
         assert group is op.ep_group
         assert entered_devices == [device]
         error = _backend._TrainingPreflightError("ValueError", "training device must be CUDA, got cpu")
-        assert value == (error if local_failure else "contiguous")
-        output[:] = [error, "contiguous"]
+        mode = ("contiguous", False)
+        assert value == (error if local_failure else mode)
+        output[:] = [error, mode]
 
     monkeypatch.setattr(torch.cuda, "device", device_context)
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
@@ -1364,7 +1365,7 @@ def test_training_rejects_a_working_device_outside_the_bound_group(monkeypatch):
 
     def gather(output, value, *, group):
         assert isinstance(value, _backend._TrainingPreflightError)
-        output[:] = [value, "contiguous"]
+        output[:] = [value, ("contiguous", False)]
 
     monkeypatch.setattr(torch.cuda, "device", device_context)
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
@@ -1390,7 +1391,7 @@ def test_training_agreement_rejects_different_effective_transport(monkeypatch):
             training_backward_tuning=MoeEpTuningConfig(token_back_mode="standalone_warps", input_dedup_mode="rank"),
         ),
     )
-    exchanges = iter(("contiguous", api_module._training_prepare_signature(peer)))
+    exchanges = iter((("contiguous", False), api_module._training_prepare_signature(peer)))
 
     def gather(output, value, *, group):
         assert group is op.ep_group
