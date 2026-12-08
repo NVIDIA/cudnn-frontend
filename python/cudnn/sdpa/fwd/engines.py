@@ -4255,10 +4255,10 @@ def _sm107_bi_spec():
         implementation=_sm107_bi_owner.NAME,
         d_shapes=bi_shapes,
         d_pad_multiple=0,  # exact D64 and D128, no envelope
-        # The SM100 body's low-bit K/V path, as on SM100's row: widened exactly into the half KV ring.
+        # The SM100 body's FP8 K/V path, widened exactly into the half KV ring, with per-tensor descales. NVFP4 and
+        # per-(token, KV head) scales stay SM100 / SM103: their native binders and adapter checks are not open on SM107.
         mixed_fp8_kv_d_shapes=bi_shapes,
-        nvfp4_kv_d_shapes=bi_shapes,
-        kv_descales=frozenset({"tensor", "token_head"}),
+        kv_descales=frozenset({"tensor"}),
         # The shared body's bias / KV-mask arms are excluded by its own owner, keyed on its name; the class has neither.
         bias=False,
         kv_mask=False,
