@@ -470,16 +470,16 @@ def test_the_shipped_row_proposes_each_flavors_own_geometry(kind):
 def test_pick_flavor_without_features_takes_d128_at_exactly_128():
     """Over the default pool (D512 alone) every declaration selects D512. Over the full pool, with no
     declared feature, D128 is picked at exactly (128, 128), its floor of 127 as the row will declare
-    it, and D512 everywhere else."""
+    it, each exact flavor at its own pair, and D512 everywhere else."""
     from cudnn.sdpa.fwd import config_sm90 as c
 
     pairs = [(a, b) for a in range(8, 513, 8) for b in range(8, 513, 8)]
     assert {c.pick_flavor(*pair) for pair in pairs} == {c.D512_FLAVOR}
     assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == c.D128_FLAVOR} == {(128, 128)}
     assert c.pick_flavor(520, 512, c.FLAVORS) == c.D512_FLAVOR, "total: head_dims_mismatch, not the picker, declines it"
-    assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == c.D192_128_FLAVOR} == {(192, 128)}
-    assert c.FLAVORS == (c.D128_FLAVOR, c.D192_128_FLAVOR, c.D512_FLAVOR)
-    assert c.FLAVOR_TILES == {c.D512_FLAVOR: (c.TILE_M, c.TILE_N), c.D128_FLAVOR: (128, 128), c.D192_128_FLAVOR: (128, 96)}
+    for flavor in c.FLAVOR_EXACT:
+        assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == flavor} == {flavor}
+    assert set(c.FLAVOR_TILES) == set(c.FLAVORS) and c.FLAVORS[-1] == c.D512_FLAVOR
 
 
 @pytest.mark.parametrize("feature", ["thd", "paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32", "bias"])
@@ -628,8 +628,8 @@ def test_d128_template_params_accept_the_dense_subset_under_their_own_name():
     c.validate_params(dataclasses.replace(c.TemplateParams(), qh_per_kh=8, sched_policy=SCHED_LPT_L2), flavor=c.D128_FLAVOR)
     with pytest.raises(ValueError, match=r"^SM90 D128 scale mode must be positive, zero, or negative$"):
         c.validate_params(dataclasses.replace(c.TemplateParams(), scale_mode=2), flavor=c.D128_FLAVOR)
-    with pytest.raises(ValueError, match=r"^SM90 has no \(256, 256\) template"):
-        c.validate_params(c.TemplateParams(), flavor=(256, 256))
+    with pytest.raises(ValueError, match=r"^SM90 has no \(96, 96\) template"):
+        c.validate_params(c.TemplateParams(), flavor=(96, 96))
 
 
 # --- The shared SM90 prepared host (read from source: no trace, no device) -------
