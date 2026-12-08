@@ -500,10 +500,6 @@ BLOCKSCALED_KERNELS = {
 }
 
 
-# The SM100 block-scaled GLU kernel waits on every role barrier unaligned, as the BF16 kernels do.
-SM100_GLU_MODULE = "moe_blockscaled_grouped_gemm_glu_bias"
-
-
 def role_barrier_pairs(operands):
     """Every distinct (barrier id, participating threads) pair of the ``barrier.sync id, threads`` operand strings."""
     return {tuple(int(value) for value in operand.split(",")) for operand in operands}
@@ -583,8 +579,6 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, arch, tmp
     cta_threads = found["cta_threads"]
     expected = ROLE_BARRIERS[kind]
     aligned_role = {f"{bar},{count}" for bar, count in BLOCKSCALED_ALIGNED_BARRIERS.get(kind, {}).items()}
-    if found.get("kernel") == SM100_GLU_MODULE:
-        expected, aligned_role = ROLE_BARRIERS["glu"], set()
     assert all(operands.split(",")[1:] in ([], [str(cta_threads)]) or operands in aligned_role for operands in found["aligned"]), found
     assert aligned_role <= set(found["aligned"]), found
     assert role_barrier_pairs(found["unaligned"]) == set(expected.items()), found
