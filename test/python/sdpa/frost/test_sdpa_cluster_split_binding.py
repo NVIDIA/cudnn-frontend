@@ -110,6 +110,7 @@ def test_cluster_compile_selection_preserves_other_plans(monkeypatch, stats, cha
         paged=False,
         use_pdl=change == "pdl",
         stats_log2=change == "log2",
+        key_mask_desc=None,
         gate_desc=object() if change == "gate" else None,
         _device_cc=(10, 0) if change == "cc" else (10, 7),
         s_q_max=2 if change == "sq" else 1,
