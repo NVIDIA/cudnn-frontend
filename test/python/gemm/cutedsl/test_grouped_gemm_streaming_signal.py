@@ -27,12 +27,18 @@ FFN = 512
 def require_sm10x():
     """Every test here: an SM10x GPU (compute capability 10.x) with tcgen05, and a CuTe DSL that is new enough and
     targets the device."""
+    skip_unless_sm10x()
+
+
+def skip_unless_sm10x(device=None):
+    """Skip unless ``device`` (default: the current GPU) is SM10x with tcgen05 and the CuTe DSL is new enough and
+    targets it."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
     from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_state, cutedsl_too_old
     from cudnn.tensor_adapter import has_tcgen05
 
-    cc = torch.cuda.get_device_capability()
+    cc = torch.cuda.get_device_capability(device)
     if cc[0] != 10 or not has_tcgen05(cc[0]):
         pytest.skip("an SM10x GPU (compute capability 10.x) is required")
     if cutedsl_too_old(cutedsl_state()[1]):

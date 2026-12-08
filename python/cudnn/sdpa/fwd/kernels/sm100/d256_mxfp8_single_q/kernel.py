@@ -77,6 +77,7 @@ from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
+    swa_first_page,
     apply_mask_chunk,
     MASK_NONE,
     MASK_CAUSAL,
@@ -1124,12 +1125,12 @@ _kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit
-def _paged_page(block_table_tensor, batch_idx, slot, n_pages_b):
-    """Slots past the live pages read page -1 so TMA zero-fills instead of reading a stale page."""
+def _paged_page(block_table_tensor, batch_idx, slot, n_pages_b, first_page_b):
+    """Slots past the live pages, or before the window's first page, read page -1 so TMA zero-fills instead of reading a stale page."""
     bt = cutlass.make_array_view(block_table_tensor)
     last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
     page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-    in_range = slot < n_pages_b
+    in_range = (slot >= first_page_b) & (slot < n_pages_b)
     return cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
 
 
@@ -1144,6 +1145,7 @@ def _kv_tile_coords(
     n_kh,
     kv_sf_num_tiles,
     n_pages_b,
+    first_page_b,
     block_table_tensor,
     block_table_v_tensor,
 ):
@@ -1153,8 +1155,8 @@ def _kv_tile_coords(
         slot = kv_tile // cutlass.Int32(TILES_PER_PAGE)
         tile_in_page = kv_tile % cutlass.Int32(TILES_PER_PAGE)
         row = tile_in_page * cutlass.Int32(CFG.TILE_N)
-        k_page = _paged_page(block_table_tensor, batch_idx, slot, n_pages_b)
-        v_page = _paged_page(block_table_v_tensor, batch_idx, slot, n_pages_b)
+        k_page = _paged_page(block_table_tensor, batch_idx, slot, n_pages_b, first_page_b)
+        v_page = _paged_page(block_table_v_tensor, batch_idx, slot, n_pages_b, first_page_b)
         v_sf_group = (v_page * n_kh + kv_head_idx) * kv_sf_num_tiles + tile_in_page
         return row, k_page, tile_in_page, row, v_page, v_sf_group
     row = kv_tile * cutlass.Int32(CFG.TILE_N) + kv_seq_off
@@ -1267,8 +1269,10 @@ def _tmaldg_warp_group(
 
     # eff_seqlen_kv exists here because PAGED_KV implies MASK_PADDED.
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1290,7 +1294,18 @@ def _tmaldg_warp_group(
             # before waiting for Q/O ownership so its latency overlaps the
             # previous tile's output store and the alias handoff.
             k_row, k_page, k_sf_tile, v_row, v_page, v_sf_group = _kv_tile_coords(
-                kv_left, batch_idx, tma_batch, kv_seq_off, cu_sf_k_base, kv_head_idx, n_kh, kv_sf_num_tiles, n_pages_b, block_table_tensor, block_table_v_tensor
+                kv_left,
+                batch_idx,
+                tma_batch,
+                kv_seq_off,
+                cu_sf_k_base,
+                kv_head_idx,
+                n_kh,
+                kv_sf_num_tiles,
+                n_pages_b,
+                first_page_b,
+                block_table_tensor,
+                block_table_v_tensor,
             )
             _producer_wait_k_empty(bars, kv_state, kv_load_count)
             if cutlass.const_expr(CFG.CTA_MMA == 2):
@@ -1356,6 +1371,7 @@ def _tmaldg_warp_group(
                     n_kh,
                     kv_sf_num_tiles,
                     n_pages_b,
+                    first_page_b,
                     block_table_tensor,
                     block_table_v_tensor,
                 )
@@ -1461,6 +1477,7 @@ def _tmaldg_warp_group(
                     n_kh,
                     kv_sf_num_tiles,
                     n_pages_b,
+                    first_page_b,
                     block_table_tensor,
                     block_table_v_tensor,
                 )
@@ -1534,6 +1551,7 @@ def _tmaldg_warp_group(
             eff_seqlen_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
             if cutlass.const_expr(PAGED_KV):
                 n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
         kv_head_idx = cute.arch.make_warp_uniform(head_idx // qh_per_kh)
         q_row_base = cute.arch.make_warp_uniform(q_super_idx * cutlass.Int32(CFG.TILES_Q * CFG.TILE_M))
         q_seq_off, kv_seq_off, tma_batch = _thd_tma_offsets(seq_kv_lens_tensor, batch_idx, n_batch)
