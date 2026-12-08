@@ -321,8 +321,9 @@ def test_deterministic_request_replays_bitwise(bottom_right, d):
         (torch.float16, 64, True, 3, 8, 4, 1536, 1536, False),
         (torch.bfloat16, 64, True, 2, 8, 4, 129, 2177, True),
         (torch.bfloat16, _WIDE, True, 2, 8, 8, 1536, 1536, False),
+        (torch.float16, 256, True, 2, 8, 4, 1536, 2177, True),
     ],
-    ids=["d128-dense-256cta", "d64-causal-144cta", "d64-bottom-right-gqa-144cta", "d192x128-causal-192cta"],
+    ids=["d128-dense-256cta", "d64-causal-144cta", "d64-bottom-right-gqa-144cta", "d192x128-causal-192cta", "d256-bottom-right-gqa-288cta"],
 )
 def test_multiwave_grid_matches_fp64_and_repeats(dt, d, causal, b, hq, hkv, sq, sk, bottom_right):
     assert (sk + 127) // 128 * hkv * b > torch.cuda.get_device_properties(0).multi_processor_count
@@ -351,6 +352,8 @@ def test_multiwave_grid_matches_fp64_and_repeats(dt, d, causal, b, hq, hkv, sq, 
         (torch.bfloat16, 128, True, 4, 2, True),
         (torch.bfloat16, _WIDE, True, 4, 2, False),
         (torch.float16, _WIDE, False, 4, 4, False),
+        (torch.bfloat16, 256, True, 4, 2, False),
+        (torch.float16, 256, False, 4, 4, False),
     ],
     ids=[
         "bf16-d128-causal-gqa",
@@ -361,6 +364,8 @@ def test_multiwave_grid_matches_fp64_and_repeats(dt, d, causal, b, hq, hkv, sq, 
         "bf16-d128-bottom-right",
         "bf16-d192x128-causal-gqa",
         "fp16-d192x128-dense-mha",
+        "bf16-d256-causal-gqa",
+        "fp16-d256-dense-mha",
     ],
 )
 def test_batch_invariance(dt, d, causal, hq, hkv, bottom_right):
@@ -412,7 +417,7 @@ def test_batch_invariance(dt, d, causal, hq, hkv, bottom_right):
 
 @requires_hopper
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "unmasked"])
-@pytest.mark.parametrize("d", [128, _WIDE], ids=["d128", "d192x128"])
+@pytest.mark.parametrize("d", [128, _WIDE, 256], ids=["d128", "d192x128", "d256"])
 def test_runtime_scale_changes_between_executes(d, causal):
     """One plan of a graph whose attn_scale is a pass-by-value FP32 tensor (the form TransformerEngine binds) runs with scales
     that change between executes, negative and zero included. Each matches fp64; each nonzero one also matches the plan of a
@@ -456,7 +461,7 @@ def test_runtime_scale_changes_between_executes(d, causal):
 
 
 @requires_hopper
-@pytest.mark.parametrize("d", [64, 128, _WIDE], ids=["d64", "d128", "d192x128"])
+@pytest.mark.parametrize("d", [64, 128, _WIDE, 256], ids=["d64", "d128", "d192x128", "d256"])
 @pytest.mark.parametrize("layout", ["bs3hd", "sb3hd", "bshd_bs2hd"])
 def test_packed_views_bind_as_declared(layout, d):
     """TransformerEngine binds Q / K / V and dQ / dK / dV as strided slices of one interleaved buffer (``bs3hd`` / ``sb3hd``, or
