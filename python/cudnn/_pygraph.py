@@ -20,7 +20,7 @@ Example (pass torch tensors directly):
 """
 
 import atexit
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import ctypes
 from dataclasses import dataclass
 import logging
@@ -70,14 +70,26 @@ def _default_backend_handle() -> int:
     return to_backend_handle(_default_handle(ambient_device()))
 
 
-def _device_scope(handle: Any):
-    """Scope device facts and JIT builds to ``handle``'s GPU; no scope without a handle."""
-    device = getattr(handle, "device", None)
-    if device is None:
-        return nullcontext()
-    from .frost.device import build_device
+def _device_scope(handle: Any, stream: Any = None):
+    """Scope device facts and JIT builds to ``handle``'s GPU (no device scope without a handle) and
+    to the green-context partition of ``stream`` (default: the handle's, else the caller's)."""
+    from ._device import execution_partition
+    from .frost.device import build_device, build_partition, current_device
 
-    return build_device(device.ordinal)
+    device = getattr(handle, "device", None)
+    scope = ExitStack()
+    if device is not None:
+        scope.enter_context(build_device(device.ordinal))
+    try:
+        ordinal = device.ordinal if device is not None else current_device()
+    except (NotImplementedError, RuntimeError):  # no visible device: nothing to partition
+        return scope
+    if stream is None:
+        stream = getattr(handle, "stream", None)
+    if stream is None:
+        stream = _current_stream(ordinal)
+    scope.enter_context(build_partition(execution_partition(stream, ordinal)))
+    return scope
 
 
 def _destroy_default_handles() -> None:
@@ -1312,7 +1324,7 @@ class pygraph:
         (an execute-supplied handle)."""
         from .frost.device import build_scope_device
 
-        if self._handle is None or build_scope_device() is not None:
+        if build_scope_device() is not None:
             return nullcontext()
         return _device_scope(self._handle)
 
@@ -2244,11 +2256,11 @@ class pygraph:
         from .engines.base import refuse_unhonored_carveout
 
         handle = ctx.handle if ctx is not None else self._handle
-        with _device_scope(handle):
+        device = self._python_plan_device(handle)
+        if ctx is None:
+            ctx = ExecutionContext(handle=handle, stream=self._resolve_stream(handle, device))
+        with _device_scope(handle, ctx.stream):
             refuse_unhonored_carveout(eng, self)  # a pinned or deserialized entry skipped the ranking's check
-            device = self._python_plan_device(handle)
-            if ctx is None:
-                ctx = ExecutionContext(handle=handle, stream=self._resolve_stream(handle, device))
             with compiled_cache.record_entries() as entries:
                 plan = eng.build_plan(self, self._plans[index], ctx)
         self._compiled_plans[index] = plan

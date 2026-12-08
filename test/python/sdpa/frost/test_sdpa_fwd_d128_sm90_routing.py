@@ -962,15 +962,14 @@ def test_d128_compile_takes_a_cta_count_exactly_when_persistent():
 
 
 def test_sm90_persistent_cta_count_is_the_sm_count_and_ignores_the_thd_overrides(monkeypatch):
-    """SdpaFwdDslSm90._persistent_ctas is the device's SM count (_device_sm_count, cached per device), and the THD grid
-    overrides FROST_THD_CTAS / FROST_THD_CTAS_PER_SM do not reach it (a forced THD count must neither resize nor re-key
-    a D128 grid). Host-only: the cache answers."""
+    """SdpaFwdDslSm90._persistent_ctas is the SM count a plan may use (_device_sm_count, via
+    frost.device.multiprocessor_count), and the THD grid overrides FROST_THD_CTAS / FROST_THD_CTAS_PER_SM do not reach
+    it (a forced THD count must not resize a D128 grid). Host-only: the patched count answers."""
     import torch
     from cudnn.sdpa.fwd import api_dsl
 
-    # Not 132 (an H100's count), so a hard-coded count cannot pass: only a read of the cached SM count returns 77.
-    monkeypatch.setattr(api_dsl, "_THD_SMS_CACHE", {0: 77})
-    monkeypatch.setattr(api_dsl, "_THD_CTAS_CACHE", {})
+    # Not 132 (an H100's count), so a hard-coded count cannot pass: only a read of the SM count returns 77.
+    monkeypatch.setattr("cudnn.frost.device.multiprocessor_count", lambda device: 77)
     monkeypatch.setenv("FROST_THD_CTAS", "3")
     monkeypatch.setenv("FROST_THD_CTAS_PER_SM", "2")
     assert api_dsl.SdpaFwdDslSm90._persistent_ctas(None, torch.device("cuda", 0)) == 77

@@ -546,14 +546,6 @@ def _torch_stream_context(
 # reverse-row LPT.
 _SCHED_L2_BUDGET_BYTES = 50 * 1024 * 1024
 
-# SM count per device for the persistent THD grid. A device property cannot
-# change under a live process, and the query costs ~7 us on the execute hot
-# path, so resolve it once per device.
-_THD_CTAS_CACHE: dict = {}
-# Raw multi_processor_count, cached separately: _THD_CTAS_CACHE holds an
-# already-scaled CTA count, so the two cannot share a key.
-_THD_SMS_CACHE: dict = {}
-
 
 def _thd_cache_key(device):
     """Cache key for a device. ``torch.device("cuda")`` carries index None and
@@ -564,13 +556,10 @@ def _thd_cache_key(device):
 
 
 def _device_sm_count(device) -> int:
-    """``multi_processor_count``, resolved once per device (see above)."""
-    key = _thd_cache_key(device)
-    n = _THD_SMS_CACHE.get(key)
-    if n is None:
-        n = torch.cuda.get_device_properties(device).multi_processor_count
-        _THD_SMS_CACHE[key] = n
-    return n
+    """SMs a plan on ``device`` may use: the build's green-context partition, else the device's."""
+    from cudnn.frost.device import multiprocessor_count
+
+    return multiprocessor_count(_thd_cache_key(device))
 
 
 def _causal_sched_policy(s_kv: int, d_qk: int, d_v: int, elem_bytes: int, kv_heads: Optional[int] = None, l2_bytes: Optional[int] = None) -> int:
@@ -6663,9 +6652,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         return thd_split_workspace(base, self.split_kv, capacity, self.h_q, self.head_dim_v, stats_slabs=2 if self.batch_invariant else 1)
 
     def _persistent_ctas(self, device) -> int:
-        """The persistent D128 grid cap: the device's SM count. One CTA per SM fits (min_blocks_per_mp=1, 196,704 B of
-        SMEM), and a CTA with no item left just retires, so more would only queue behind the first wave. A device
-        property, cached per device by _device_sm_count: plan-time (python/cudnn/AGENTS.md Rule 4). Deliberately not
+        """The persistent D128 grid cap: the SMs the plan may use (_device_sm_count: the build's green-context
+        partition, else the device). One CTA per SM fits (min_blocks_per_mp=1, 196,704 B of SMEM), and a CTA with no
+        item left just retires, so more would only queue behind the first wave. Read at plan time (python/cudnn/AGENTS.md Rule 4). Deliberately not
         SdpaFwdDslSm120._persistent_ctas: FROST_THD_CTAS and FROST_THD_CTAS_PER_SM tune THD grids and must not resize
         this one. Tests force a count by patching this method or by calling the template's compile() directly."""
         return _device_sm_count(device)
@@ -7830,18 +7819,11 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         under-launching only costs parallelism. One CTA per SM matches the
         kernel's ``min_blocks_per_mp``.
         """
-        key = _thd_cache_key(device)
-        n = _THD_CTAS_CACHE.get(key)
-        if n is None:
-            forced = int(os.environ.get("FROST_THD_CTAS", "0"))
-            if forced > 0:
-                n = forced
-            else:
-                sms = torch.cuda.get_device_properties(device).multi_processor_count
-                per_sm = int(os.environ.get("FROST_THD_CTAS_PER_SM", "1"))
-                n = max(1, sms * max(1, per_sm))
-            _THD_CTAS_CACHE[key] = n
-        return n
+        forced = int(os.environ.get("FROST_THD_CTAS", "0"))
+        if forced > 0:
+            return forced
+        per_sm = int(os.environ.get("FROST_THD_CTAS_PER_SM", "1"))
+        return max(1, _device_sm_count(device) * max(1, per_sm))
 
     def _can_prepare_layout(self):
         operands = (self.q_desc,) + (() if self.paged else (self.k_desc, self.v_desc)) + (() if self.split_kv > 1 else (self.o_desc,))
