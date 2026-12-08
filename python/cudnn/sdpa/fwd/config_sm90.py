@@ -73,12 +73,13 @@ FLAVOR_TILES = {
 }
 # The multi-Q body (sm90/d128_f16_multi_q) per (D_QK, D_V) head pair: (kv_tile, kv_stages, overlapped record ships).
 # The 128-row Q tile is fixed. A wider head takes a narrower KV tile so that the 64-row O accumulator and the score
-# fragment stay under the 240-register budget, and fewer K/V stages so that Q, K, V and O fit shared memory. Every
-# geometry compiles both loops; the third field is the record the adapter selects (overlapped and persistent, or v1).
+# fragment stay under the 240-register budget. Where Q, two K/V stages and a separate O region overflow shared memory
+# (D256), each compute warpgroup stages its O rows in its own Q rows, dead after its last QK. Every geometry compiles
+# both loops; the third field is the record the adapter selects (overlapped and persistent, or v1).
 MULTI_Q_GEOMETRY = {
     D128_FLAVOR: (128, 2, True),
     D192_FLAVOR: (64, 2, True),
-    D256_FLAVOR: (64, 1, False),
+    D256_FLAVOR: (64, 2, False),
 }
 # Native-range floor per flavor, in the engine row's d_envelope_floors vocabulary: D128
 # serves head dims in (127, 128], i.e. exactly (128, 128). D512 has no template floor: it

@@ -382,6 +382,8 @@ class SM90FusedMultiHeadAttentionForward:
     WG_ROWS = 64
     # setmaxnreg budgets per warpgroup: 128 * (24 + 240 + 240) fits the SM's 65,536.
     REG_BUDGETS = (24, 240, 240)
+    # Dynamic shared memory one SM90 CTA may claim (227 KiB): O stages in Q's rows when a separate region overflows it.
+    SMEM_BYTES = 232448
     # A claim-counter record's id ring (causal_claim): two 16-byte slots, each with a FULL mbarrier (the producer warp's
     # one arrival) and an EMPTY one (one arrival per compute warp), so the producer can publish the next item while the
     # compute warpgroups still read the previous one.
@@ -554,6 +556,12 @@ class SM90FusedMultiHeadAttentionForward:
         self.v_tile_elems = self.KV_TILE * self.HEAD_V
         self.o_tile_elems = self.Q_TILE * self.HEAD_V
         self.wg_tile_elems = self.WG_ROWS * self.HEAD_V
+        # O in Q: compute warpgroup w stages its O rows in rows 64*w .. 64*w+63 of the Q slabs, which only its own QK
+        # reads; with HEAD_QK == HEAD_V each 64-row O slab is one half of a 128-row Q slab.
+        separate_o = self.q_tile_elems + self.KV_STAGES * (self.k_tile_elems + self.v_tile_elems) + self.o_tile_elems
+        self.o_in_q = separate_o * self.storage_dtype.bytes > self.SMEM_BYTES
+        if self.o_in_q:
+            assert self.HEAD_QK == self.HEAD_V
 
         # MMA, per 128-thread warpgroup: a thread's QK C slots per row, and its O C slots.
         self.qk_row_slots = self.WG_ROWS * self.KV_TILE // cute.arch.THREADS_PER_WARPGROUP // 2
@@ -595,6 +603,8 @@ class SM90FusedMultiHeadAttentionForward:
         self.q_slab_elems = self.Q_TILE * self.swizzle_chunk_elems
         self.kv_slab_elems = self.KV_TILE * self.swizzle_chunk_elems
         self.o_slab_elems = self.WG_ROWS * self.swizzle_chunk_elems
+        # Where compute warpgroup w's O half starts: past w O halves, or w 64-row halves into the first Q slab.
+        self.o_half_offset = self.o_slab_elems if self.o_in_q else self.wg_tile_elems
         # The bias tile (has_bias): each compute warpgroup's WG_ROWS x KV_TILE half in SW128 slabs of 128-byte rows, the
         # Q/K/V atom, written by WG0's TMA boxes (one per slab) and read by the warpgroup's own lanes. A row's 16-byte
         # chunk c sits at c ^ (row % 8) inside its slab, so a quad's four 4-byte reads of eight rows hit eight bank groups.
@@ -1363,7 +1373,7 @@ class SM90FusedMultiHeadAttentionForward:
                 warpgroup_barrier_sync(self.bar_o_stage_base, cute.arch.THREADS_PER_WARPGROUP)
             else:
                 warpgroup_barrier_sync(self.bar_o_stage_base + 1, cute.arch.THREADS_PER_WARPGROUP)
-        store_fragment(words, sO.base.subview(w * self.wg_tile_elems), local_tid)
+        store_fragment(words, sO.base.subview(w * self.o_half_offset), local_tid, slab_elems=sO.tma_subtile_stride_elems)
         prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
         # All four staging warps finish before warp 0 issues the TMA store. The branch is
         # warpgroup-uniform, and each arm names its barrier id at compile time.
@@ -1374,10 +1384,22 @@ class SM90FusedMultiHeadAttentionForward:
         if local_tid < cute.arch.WARP_SIZE:
             if row_base < work.q_output_limit:
                 if prims.elect_sync():
-                    tma_store_tile(sO.shifted(w * self.wg_tile_elems), self.tma_slice(tma_o_desc, work.head, row_base, work.batch, self.tma_orders[3]))
+                    tma_store_tile(sO.shifted(w * self.o_half_offset), self.tma_slice(tma_o_desc, work.head, row_base, work.batch, self.tma_orders[3]))
                     tma_store_commit()
                     if cutlass.const_expr(not persistent):
                         tma_store_wait(0)
+        if cutlass.const_expr(persistent and self.o_in_q):
+            # O in Q: the next item's Q load overwrites this half, so Q is released here, once the store has read it,
+            # instead of in the walk. Every lane of warp 0 waits its own bulk group; the barrier holds warps 1 to 3.
+            if local_tid < cute.arch.WARP_SIZE:
+                tma_store_wait(0)
+            if w == 0:
+                warpgroup_barrier_sync(self.bar_o_stage_base, cute.arch.THREADS_PER_WARPGROUP)
+            else:
+                warpgroup_barrier_sync(self.bar_o_stage_base + 1, cute.arch.THREADS_PER_WARPGROUP)
+            prims.bar_warp_sync(cute.arch.FULL_MASK)
+            if prims.elect_sync():
+                bars.mb_tma_q_empty.arrive()
 
     @cute.jit
     def compute_warp_group(self, tma_o_desc, lse, scale, sQ, sK, sV, sO, bars, work, w, bias=None):
@@ -1924,15 +1946,33 @@ class SM90FusedMultiHeadAttentionForward:
         masked_end, unmasked_end = self.phase_ends(work)
         for kv_step in cutlass.range(1, masked_end, unroll=1):
             k_state, v_state = self.overlap_kv_step(
-                basic_params, mma_params, softmax_params, qk, p_words, kv_step, k_state, v_state, active_masks=self.mask_flags | MASK_PADDED, release_q=True
+                basic_params,
+                mma_params,
+                softmax_params,
+                qk,
+                p_words,
+                kv_step,
+                k_state,
+                v_state,
+                active_masks=self.mask_flags | MASK_PADDED,
+                release_q=not self.o_in_q,
             )
         for kv_step in cutlass.range(masked_end, unmasked_end, unroll=1):
             k_state, v_state = self.overlap_kv_step(
-                basic_params, mma_params, softmax_params, qk, p_words, kv_step, k_state, v_state, active_masks=MASK_NONE, release_q=True
+                basic_params, mma_params, softmax_params, qk, p_words, kv_step, k_state, v_state, active_masks=MASK_NONE, release_q=not self.o_in_q
             )
         for kv_step in cutlass.range(unmasked_end, work.iterations, unroll=1):
             k_state, v_state = self.overlap_kv_step(
-                basic_params, mma_params, softmax_params, qk, p_words, kv_step, k_state, v_state, active_masks=self.mask_flags | MASK_PADDED, release_q=True
+                basic_params,
+                mma_params,
+                softmax_params,
+                qk,
+                p_words,
+                kv_step,
+                k_state,
+                v_state,
+                active_masks=self.mask_flags | MASK_PADDED,
+                release_q=not self.o_in_q,
             )
         return k_state, v_state
 
@@ -2060,7 +2100,7 @@ class SM90FusedMultiHeadAttentionForward:
             bars.mb_tma_q_full.wait(q_full_phase)
             # V trails K by one tile inside an item and restarts from K at each item (the drain does not advance it).
             v_state = kv_full_state
-            kv_full_state = self.overlap_first_tile(basic_params, mma_params, cta.softmax_params, cta.qk, cta.p_words, kv_full_state, release_q=True)
+            kv_full_state = self.overlap_first_tile(basic_params, mma_params, cta.softmax_params, cta.qk, cta.p_words, kv_full_state, release_q=not self.o_in_q)
             kv_full_state, v_state = self.item_steps(basic_params, mma_params, cta.softmax_params, cta.qk, cta.p_words, kv_full_state, v_state)
             self.overlap_drain(basic_params, mma_params, cta.softmax_params, cta.p_words, v_state)
             q_full_phase = self.next_q_phase(q_full_phase)
@@ -2212,7 +2252,9 @@ class SM90FusedMultiHeadAttentionForward:
         sQ_raw = cutlass.Array(self.storage_dtype, self.q_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
         sK_raw = cutlass.Array(self.storage_dtype, self.KV_STAGES * self.k_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
         sV_raw = cutlass.Array(self.storage_dtype, self.KV_STAGES * self.v_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
-        sO_raw = cutlass.Array(self.storage_dtype, self.o_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
+        sO_raw = sQ_raw
+        if cutlass.const_expr(not self.o_in_q):
+            sO_raw = cutlass.Array(self.storage_dtype, self.o_tile_elems, alignment=1024, space=cutlass.AddressSpace.smem)
         # The bias slots (has_bias): one WG_ROWS x KV_TILE tile per compute warpgroup, written by WG0's TMA and read by
         # that warpgroup's lanes (load_bias_words). Allocated beside the other tiles, ahead of the barriers.
         sBias_raw = None
@@ -2338,7 +2380,7 @@ class SM90FusedMultiHeadAttentionForward:
             layout=prims.Tcgen05SmemSwizzle.SWIZZLE_128B,
             tma_loads_per_tile=self.vo_swizzle_chunks,
             tma_granu_elems=self.swizzle_chunk_elems,
-            tma_subtile_stride_elems=self.o_slab_elems,
+            tma_subtile_stride_elems=self.q_slab_elems if self.o_in_q else self.o_slab_elems,
         )
         if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == 0:
             if prims.elect_sync():
