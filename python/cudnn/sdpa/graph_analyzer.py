@@ -316,6 +316,10 @@ class SdpaGraphFacts:
     device_cc: Optional[tuple] = None  # current CUDA device capability
     device_sm_count: Optional[int] = None  # current CUDA device SM count
     device_l2_bytes: Optional[int] = None  # current CUDA device L2 size
+    # The engine of the backend's own first (mode A / B) plan for this graph, set by engines.heuristics.rank from the backend's
+    # plan list (None: the backend proposes nothing, or no plan list was asked for). Placement reads it where the backend's
+    # speed depends on which engine it picks.
+    backend_lead_engine: Optional[int] = None
 
     # IR tensor refs for binding
     q_t: Any = None

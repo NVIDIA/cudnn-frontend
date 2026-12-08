@@ -3769,6 +3769,7 @@ def compile_thd_split(*, has_lse: bool = True, lse_kind: str = "head", paged_hnd
         has_sink=has_sink,
         thd_origin_specs=thd_origin_specs,
         kv_dtype=KV_STORAGE_DTYPE,
+        o_scale=O_SCALE,
     )
 
 
