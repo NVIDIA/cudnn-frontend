@@ -83,7 +83,7 @@ def check_reference(inputs, actual, backward):
 @pytest.mark.usefixtures("supported_gpu")
 class TestQSA:
     @pytest.mark.L0
-    @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)], ids=["q12-kv1", "q24-kv2", "q6-kv1"])
+    @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1), (8, 1), (16, 2)], ids=["q12-kv1", "q24-kv2", "q6-kv1", "q8-kv1", "q16-kv2"])
     @pytest.mark.parametrize("backward", [False, True], ids=["fprop", "bprop"])
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
     def test_replay(self, heads, backward, dtype):
@@ -94,7 +94,7 @@ class TestQSA:
         assert_bitwise(tensors, before, "inputs changed")
 
     @pytest.mark.L0
-    @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)], ids=["q12-kv1", "q24-kv2", "q6-kv1"])
+    @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1), (8, 1), (16, 2)], ids=["q12-kv1", "q24-kv2", "q6-kv1", "q8-kv1", "q16-kv2"])
     @pytest.mark.parametrize("backward", [False, True], ids=["fprop", "bprop"])
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
     def test_batch_invariance(self, heads, backward, dtype):
