@@ -410,6 +410,32 @@ def test_sm120_frost_paged_scope_declines_before_compile(monkeypatch):
         validate_params(TemplateParams(page_size=16, thd_varlen=True, seq_kv_lens_present=True), allow_paged=True)
 
 
+@pytest.mark.parametrize("d_qk,d_v", [(512, 512), (576, 512), (256, 256), (192, 128)])
+def test_sm120_frost_paged_thd_wide_heads_decline_at_support(d_qk, d_v, monkeypatch):
+    """THD queries over paged KV past D128 decline at check_support (the wide dense-query paged envelopes do not take THD)."""
+    import cutlass.cute as cute
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm120
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs, _sm120_spec, mismatch
+    from cudnn.sdpa.fwd.heuristics import sm100_legacy_policy_spec
+    from cudnn.sdpa.graph_analyzer import analyze
+
+    g, _, _, _, _, _ = _case(torch.float16, 2, 16, True, False)
+    thd = replace(analyze(g), thd=True, d_qk=d_qk, d_v=d_v)
+    caps = sm100_legacy_policy_spec(_sm120_spec().name).capabilities
+    assert mismatch(caps, thd, SdpaFwdKnobs(tile_m=64, tile_n=64, split_kv=1)) is not None
+    monkeypatch.setattr(cute, "compile", lambda *a, **k: pytest.fail("unsupported plans must not compile"))
+    b, h, kh, sq, page, blocks = 2, 8, 1, 16, 64, 2
+    q = torch.zeros(b, sq, h, d_qk, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    o = torch.zeros(b, sq, h, d_v, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    k = torch.zeros(b * blocks, kh, page, d_qk, device="cuda", dtype=torch.bfloat16)
+    v = torch.zeros(b * blocks, page, kh, d_v, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    api = SdpaFwdDslSm120(
+        q, k, v, o, thd=True, is_causal=True, causal_bottom_right=True, seq_kv_lens_present=True, paged_page_size=page, paged_max_seq_len_kv=page * blocks
+    )
+    with pytest.raises(NotImplementedError, match="SM120 THD queries over paged KV"):
+        api.check_support()
+
+
 def test_sm120_frost_paged_single_query(monkeypatch):
     test_sm120_frost_paged_native_rebind_replay(torch.bfloat16, 1, False, True, 16, monkeypatch, sq=1)
 

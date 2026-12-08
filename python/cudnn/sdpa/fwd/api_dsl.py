@@ -6928,8 +6928,15 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             # Per-tensor FP8 pages on the general tiles through 256 (page-box TMA loads in sm120/fp8_general).
             fp8_paged = self._pertensor and self.q_desc.dtype in _SM100_FP8_DTYPES
             self._not_implemented_error_if(
-                self.thd and (fp8_paged or self.tile_m in _SM120_DECODE_Q_TILES),
-                "SM120 THD queries over paged KV are served by the FP16/BF16 general tile",
+                self.thd
+                and (
+                    fp8_paged
+                    or self.tile_m in _SM120_DECODE_Q_TILES
+                    or self.q_desc.ndim != 4
+                    or self.v_desc.ndim != 4
+                    or not _sm120_paged_head_dims_supported(self.q_desc.shape[3], self.v_desc.shape[3])
+                ),
+                "SM120 THD queries over paged KV are served by the FP16/BF16 general tile with head dims through 128, divisible by 8",
             )
             self._not_implemented_error_if(
                 self.q_desc.ndim != 4
