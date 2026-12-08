@@ -1195,7 +1195,8 @@ count every participating thread. The coverage report records refill stress
 and sanitizer results; backward and SM121 remain unverified by these checks.
 
 THD (ragged) queries over paged K/V on the FP16/BF16 general tile (engine
-20544, D64/D128, unsplit and unpacked) preserve O and Stats bytes across replay,
+20544, D64 through D256/V128, unsplit and unpacked) and the D256 tile (engine
+20537, D256, page-box TMA loads) preserve O and Stats bytes across replay,
 reordered/duplicated batches, a sequence alone and changed neighbors on
 RTX PRO 6000, with M64 and M128 query tiles held fixed. A float64 reference
 checks the values independently. SM121, split THD-paged plans and

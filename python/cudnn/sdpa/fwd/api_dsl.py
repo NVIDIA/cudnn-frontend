@@ -6923,8 +6923,8 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
 
     FP16/BF16 head dims divisible by 8 through D256 additionally accept dense or THD queries over independent
     HND/NHD K/V page pools, with independent block tables and device KV lengths.
-    This native paged leg uses unsplit 64/128-row prefill tiles on the general template (the
-    D256 template does not page) or 16/32-row decode tiles with optional split-KV.
+    This native paged leg uses unsplit 64/128-row prefill tiles or 16/32-row decode tiles with
+    optional split-KV; FP8 pages under half queries widen on the general and decode tiles only.
     It retains equal K/V page capacities
     and the shared page-size domain.
 
@@ -6997,16 +6997,14 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                     or self.v_desc.ndim != 4
                     or not _sm120_paged_head_dims_supported(self.q_desc.shape[3], self.v_desc.shape[3])
                 ),
-                "SM120 THD queries over paged KV are served by the FP16/BF16 general tile with head dims through 256, divisible by 8, outside the D256 template",
+                "SM120 THD queries over paged KV are served by the FP16/BF16 prefill tiles with head dims through 256, divisible by 8",
             )
             self._not_implemented_error_if(
                 self.q_desc.ndim != 4
                 or self.v_desc.ndim != 4
                 or (self.q_desc.dtype not in (torch.float16, torch.bfloat16) and not fp8_paged)
-                or not _sm120_paged_head_dims_supported(
-                    self.q_desc.shape[3], self.v_desc.shape[3], decode=fp8_paged or self.tile_m in _SM120_DECODE_Q_TILES, d512=not fp8_paged, d576=not fp8_paged
-                ),
-                "SM120 paged KV requires FP16/BF16 head dims divisible by 8 through 256 (prefill outside the D256 template), or D512/D576-V512 wide envelopes; per-tensor FP8 through 256",
+                or not _sm120_paged_head_dims_supported(self.q_desc.shape[3], self.v_desc.shape[3], d512=not fp8_paged, d576=not fp8_paged),
+                "SM120 paged KV requires FP16/BF16 head dims divisible by 8 through 256, or D512/D576-V512 wide envelopes; per-tensor FP8 through 256",
             )
             self._not_implemented_error_if(
                 self.split_kv > 1
@@ -7149,6 +7147,10 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             self._not_implemented_error_if(
                 not getattr(_pybind_module._SdpaDenseBinder, "supports_mixed_fp8_kv", False),
                 "mixed half-Q/FP8-KV requires the matching native cuDNN Frontend extension",
+            )
+            self._not_implemented_error_if(
+                self.tile_m not in _SM120_DECODE_Q_TILES and _sm120_pick_flavor(int(d_q), int(d_v), False) == _SM120_D256_FLAVOR,
+                "SM120 mixed FP8 paged KV on the D256 template requires a decode tile (tile_m=16 or 32)",
             )
         # Kernel flavor (config_sm120.F16_FLAVORS / FP8_FLAVORS); None = the general template.
         self.flavor = _sm120_pick_flavor(int(d_q), int(d_v), self._fp8)

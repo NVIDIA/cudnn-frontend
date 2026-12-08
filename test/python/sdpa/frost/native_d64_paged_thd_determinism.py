@@ -82,7 +82,8 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
             api.check_support()
             api.compile()
             if arch == "sm120":
-                assert api._k_mod.__file__.endswith("sm120/f16_general/kernel.py")
+                expected = "sm120/d256_f16_all_compute/kernel.py" if min(d, d_v) > 240 else "sm120/f16_general/kernel.py"
+                assert api._k_mod.__file__.endswith(expected), api._k_mod.__file__
                 assert api._k_mod.PARAMS.page_size == page and api._k_mod.PARAMS.thd_varlen
             else:
                 if d == 64:
