@@ -4,6 +4,24 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM120 THD-Q paged-KV half forward (2026-12-07 PT)
+
+`sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_determinism` runs the compact THD batch harness of
+`native_d64_paged_thd_determinism.py` (`arch="sm120"`) on engine 20544 with the query tile pinned: FP16 D64 M64/N64,
+BF16 D128 M128/N64, BF16 D64 M128/N128 and FP16 D128 M64/N128; H8/KH2, page 16 over 17-block tables, causal bottom-right
+with a 73-token left window and a sink, unsplit and unpacked. Each case compares O and Stats bytes across repeat execution,
+reordered and duplicated sequences (up to 129), a sequence alone, empty sequences and changed neighbors, checks
+untouched capacity tails and inputs, checks a float64 reference, and compares against a runtime-keyed golden
+(`9e65719bf18ebccb/sdpa-half-d{64,128}-thd-paged-*-sm120-m{64,128}.json`, four new files, recorded with
+`CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k thd_determinism` | 4 passed |
+
+Not covered: SM121, split THD-paged plans (declined), D>128 THD-paged (declined), FP8 K/V under THD queries (declined) and
+equality across different query tiles.
+
 ### SM100 packed THD FP8 pair backward (2026-12-02 PT)
 
 Packed (THD) `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair`. Outputs: dQ, dK and dV over the live packed rows and

@@ -1194,6 +1194,13 @@ warps retain their copy completion waits, and publication/reuse barriers
 count every participating thread. The coverage report records refill stress
 and sanitizer results; backward and SM121 remain unverified by these checks.
 
+THD (ragged) queries over paged K/V on the FP16/BF16 general tile (engine
+20544, D64/D128, unsplit and unpacked) preserve O and Stats bytes across replay,
+reordered/duplicated batches, a sequence alone and changed neighbors on
+RTX PRO 6000, with M64 and M128 query tiles held fixed. A float64 reference
+checks the values independently. SM121, split THD-paged plans and
+cross-runtime identity remain unverified.
+
 The SM120 paged16/32-row decode tiles additionally have eight fixed-runtime
 replay/batch goldens for FP16/BF16 D64/V64 and D120/V88 with split1/3.
 The split count is held fixed across batch changes; the common fixed-order

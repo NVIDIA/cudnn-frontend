@@ -355,7 +355,10 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
             assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, tile_n=32, split_kv=split)) is None
         for dims in ((256, 512), (512, 256), (513, 512), (257, 512)):
             assert engines._prepared_decline_reason(spec.capabilities, replace(paged, d_qk=dims[0], d_v=dims[1]), 1) is not None
-    for change in (dict(thd=True), dict(is_fp8=True), dict(is_mxfp8=True)):
+    # THD queries over the paged pool bind on the half general tile through D128 only.
+    thd_paged = engines._prepared_decline_reason(spec.capabilities, replace(paged, thd=True), 1)
+    assert (thd_paged is None) == (d <= 128), thd_paged
+    for change in (dict(is_fp8=True), dict(is_mxfp8=True)):
         assert engines._prepared_decline_reason(spec.capabilities, replace(paged, **change), 1) is not None, change
     if d <= 256:
         # Per-tensor FP8 pools bind on the FP8 row's general tiles, not on a half row.
