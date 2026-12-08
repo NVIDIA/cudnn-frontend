@@ -1356,6 +1356,133 @@ def test_sdpa_thd_bwd_dsink_matches_fp64_or_declines(cudnn_handle, stats_layout,
     torch.testing.assert_close(dsink.double(), grads_ref[3], atol=4e-2, rtol=2e-2)
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("stats_layout", ["padded", "ragged"])
+def test_sdpa_thd_fp8_bwd_dsink_matches_closed_form_or_declines(cudnn_handle, stats_layout):
+    """Per-tensor FP8 THD backward with a sink: dSink matches its closed form or the graph declines.
+
+    The graph is fed FP8 O / dO and an fp64 Stats (unit descales), so the expected dSink is exact over those buffers:
+    -sum over valid tokens of exp(sink - Stats) * rowsum(O * dO). Sequences of 97 and 117 tokens with S_max 128.
+    """
+    if cudnn.backend_version() < 92600:
+        pytest.skip("ragged SDPA backward with a sink token requires cuDNN 9.26.0")
+
+    seq_lens, h_q, h_kv, d, s_max = [97, 117], 8, 2, 128, 128
+    b, total = len(seq_lens), sum(seq_lens)
+    scale = d**-0.5
+    f8 = torch.float8_e4m3fn
+    gen = torch.Generator(device="cuda").manual_seed(5678)
+    q = (torch.randn(total, h_q, d, device="cuda", generator=gen) * 0.5).to(f8)
+    k = torch.randn(total, h_kv, d, device="cuda", generator=gen).to(f8)
+    v = (torch.randn(total, h_kv, d, device="cuda", generator=gen) * 0.25 + 1).to(f8)
+    sink = torch.linspace(-0.5, 0.5, h_q, device="cuda", dtype=torch.float32).view(1, h_q, 1, 1)
+    cu = [0] + torch.tensor(seq_lens).cumsum(0).tolist()
+
+    o = torch.empty(total, h_q, d, device="cuda", dtype=torch.float64)
+    lse_rows = []
+    for i, n in enumerate(seq_lens):
+        rows = slice(cu[i], cu[i] + n)
+        qh = q[rows].double().transpose(0, 1)
+        kh, vh = [x[rows].double().transpose(0, 1).repeat_interleave(h_q // h_kv, 0) for x in (k, v)]
+        scores = (qh @ kh.transpose(-1, -2)) * scale
+        scores = scores.masked_fill(~torch.ones(n, n, dtype=torch.bool, device="cuda").tril(), float("-inf"))
+        scores = torch.cat((scores, sink.double().reshape(h_q, 1, 1).expand(h_q, n, 1)), -1)
+        lse_rows.append(scores.logsumexp(-1))
+        o[rows] = (scores.softmax(-1)[..., :-1] @ vh).transpose(0, 1)
+    o = o.to(f8)
+    dout = torch.ones(total, h_q, d, device="cuda").to(f8)
+    delta = (o.double() * dout.double()).sum(-1)
+    expected = torch.zeros(h_q, dtype=torch.float64, device="cuda")
+    for i, n in enumerate(seq_lens):
+        expected -= ((sink.flatten().double()[:, None] - lse_rows[i]).exp() * delta[cu[i] : cu[i] + n].T).sum(-1)
+
+    if stats_layout == "padded":
+        stats = torch.full((b, h_q, s_max, 1), float("-inf"), device="cuda")
+        for i, n in enumerate(seq_lens):
+            stats[i, :, :n, 0] = lse_rows[i].float()
+        stats_stride = (h_q * s_max, s_max, 1, 1)
+    else:
+        stats = torch.cat([r.float().T for r in lse_rows], 0).reshape(total, h_q, 1).contiguous()
+        stats_stride = (s_max * h_q, 1, h_q, 1)
+    cu_t = torch.tensor(cu, device="cuda", dtype=torch.int64)
+    dq, dk, dv = (torch.empty_like(x) for x in (q, k, v))
+    dsink = torch.full_like(sink, float("nan"))
+
+    graph = cudnn.pygraph(
+        io_data_type=cudnn.data_type.FP8_E4M3,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        handle=cudnn_handle,
+    )
+    bindings = {}
+
+    def tensor(data, dim, stride, dtype=cudnn.data_type.FP8_E4M3, ragged=None):
+        t = graph.tensor(dim=dim, stride=stride, data_type=dtype)
+        if ragged is not None:
+            t.set_ragged_offset(ragged)
+        bindings[t] = data
+        return t
+
+    def index(data, dtype=cudnn.data_type.INT64):
+        return tensor(data, (data.numel(), 1, 1, 1), (1, 1, 1, 1), dtype)
+
+    def unit():
+        return tensor(torch.ones(1, 1, 1, 1, device="cuda"), (1, 1, 1, 1), (1, 1, 1, 1), cudnn.data_type.FLOAT)
+
+    q_off, kv_off = index(cu_t * h_q * d), index(cu_t * h_kv * d)
+    stats_off = index(cu_t * h_q) if stats_layout == "ragged" else None
+    q_geom = (b, h_q, s_max, d), (s_max * h_q * d, d, h_q * d, 1)
+    kv_geom = (b, h_kv, s_max, d), (s_max * h_kv * d, d, h_kv * d, 1)
+    seq_len = torch.tensor(seq_lens, device="cuda", dtype=torch.int32).view(b, 1, 1, 1)
+    outs = graph.sdpa_fp8_backward(
+        tensor(q, *q_geom, ragged=q_off),
+        tensor(k, *kv_geom, ragged=kv_off),
+        tensor(v, *kv_geom, ragged=kv_off),
+        tensor(o, *q_geom, ragged=q_off),
+        tensor(dout, *q_geom, ragged=q_off),
+        tensor(stats, (b, h_q, s_max, 1), stats_stride, cudnn.data_type.FLOAT, ragged=stats_off),
+        descale_q=unit(),
+        descale_k=unit(),
+        descale_v=unit(),
+        descale_o=unit(),
+        descale_dO=unit(),
+        descale_s=unit(),
+        descale_dP=unit(),
+        scale_s=unit(),
+        scale_dQ=unit(),
+        scale_dK=unit(),
+        scale_dV=unit(),
+        scale_dP=unit(),
+        attn_scale=scale,
+        use_padding_mask=True,
+        seq_len_q=index(seq_len, cudnn.data_type.INT32),
+        seq_len_kv=index(seq_len, cudnn.data_type.INT32),
+        right_bound=0,
+        max_total_seq_len_q=total,
+        max_total_seq_len_kv=total,
+        sink_token=tensor(sink, (1, h_q, 1, 1), (h_q, 1, 1, 1), cudnn.data_type.FLOAT),
+        dSink_token=tensor(dsink, (1, h_q, 1, 1), (h_q, 1, 1, 1), cudnn.data_type.FLOAT),
+    )
+    for grad, buf, geom, off in zip(outs[:3], (dq, dk, dv), (q_geom, kv_geom, kv_geom), (q_off, kv_off, kv_off)):
+        grad.set_output(True).set_dim(geom[0]).set_stride(geom[1]).set_ragged_offset(off).set_data_type(cudnn.data_type.FP8_E4M3)
+        bindings[grad] = buf
+    for amax in outs[3:]:
+        amax.set_output(True).set_dim((1, 1, 1, 1)).set_stride((1, 1, 1, 1)).set_data_type(cudnn.data_type.FLOAT)
+        bindings[amax] = torch.empty(1, 1, 1, 1, device="cuda")
+    try:
+        graph.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    except cudnn.cudnnGraphNotSupportedError as e:
+        if stats_layout == "padded":
+            return  # declining is the safe outcome
+        assert "needs a ragged Stats" not in str(e), str(e)
+        pytest.skip(f"FP8 backward with ragged Stats is not served here: {e}")
+    workspace = torch.empty(max(int(graph.get_workspace_size()), 1), dtype=torch.uint8, device="cuda")
+    cudnn.set_stream(handle=cudnn_handle, stream=torch.cuda.current_stream().cuda_stream)
+    graph.execute(bindings, workspace, handle=cudnn_handle)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(dsink.flatten().double(), expected, atol=1e-2, rtol=1e-4)
+
+
 if __name__ == "__main__":
     print("This is a pytest script.")
     print("Run with: pytest -vv -s -rA test_sdpa_dynamic_shapes.py")
