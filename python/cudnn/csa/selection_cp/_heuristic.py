@@ -8,6 +8,10 @@ from dataclasses import replace
 
 from ._planner import THDLayoutPlan, THDRankLayout, _candidate_work, _source_intersections, zigzag_thd_layout
 
+_LOCAL_BYTE_COST = 0.25
+_REMOTE_BYTE_COST = 2
+_PEER_STARTUP = 1 << 19
+
 
 def _work(layout, block_size, top_k):
     # Include query/output processing even when few compressed blocks are visible.
@@ -54,7 +58,7 @@ def _routing_cost(ranks, offsets, domains, payload):
                     continue
                 cross_domain = domains[src] != domains[dst]
                 # Charge one candidate per four local bytes or two per remote byte.
-                units = rows * payload * (2 if cross_domain else 0.25)
+                units = rows * payload * (_REMOTE_BYTE_COST if cross_domain else _LOCAL_BYTE_COST)
                 outgoing[src] += units
                 incoming[dst] += units
                 peers_out[src].add(dst)
@@ -68,7 +72,7 @@ def _routing_cost(ranks, offsets, domains, payload):
     transfer = max(max(outgoing), max(incoming), max(domain_out.values(), default=0), max(domain_in.values(), default=0))
     # Even retained rows can be staged by a nonidentity collective.
     staged = max(max(b - a, rank.local_tokens) for rank, a, b in zip(ranks, offsets, offsets[1:]))
-    return transfer + staged * payload / 8 + (1 << 23) + peer_count * (1 << 19), bool(domain_out)
+    return transfer + staged * payload / 8 + (1 << 23) + peer_count * _PEER_STARTUP, bool(domain_out)
 
 
 def choose_layout(source, cu, offsets, domains, payload, top_k, config, capacity):
@@ -102,6 +106,7 @@ def choose_layout(source, cu, offsets, domains, payload, top_k, config, capacity
 
     local_best = (1.0, "contiguous", source)
     cross_best = None
+    single_doc_zigzag = None
     for name, ranks in candidates():
         if ranks == source or any(rank.local_tokens > capacity for rank in ranks):
             continue
@@ -111,6 +116,8 @@ def choose_layout(source, cu, offsets, domains, payload, top_k, config, capacity
         scores.append((name, cost))
         if cost >= migration_limit:
             continue
+        if name == "zigzag" and len(cu) == 2:
+            single_doc_zigzag = (cost, name, ranks, crosses_domains)
         if crosses_domains:
             if cross_best is None or cost < cross_best[0]:
                 cross_best = (cost, name, ranks)
@@ -118,4 +125,15 @@ def choose_layout(source, cu, offsets, domains, payload, top_k, config, capacity
             local_best = (cost, name, ranks)
     # A marginal advantage over a local alternative does not warrant inter-domain traffic.
     chosen = cross_best if cross_best is not None and cross_best[0] < 0.95 * local_best[0] else local_best
+    # Pairing retains about half a source shard. For a single document, compare
+    # the extra half-shard and peer startups of canonical zigzag with mean
+    # causal work. This length gate is smooth across block/shard remainders.
+    # The actual layout scores still guard irregular splits and domain traffic.
+    if single_doc_zigzag is not None:
+        cost, name, ranks, crosses_domains = single_doc_zigzag
+        byte_cost = _REMOTE_BYTE_COST if crosses_domains else _LOCAL_BYTE_COST
+        extra_route = cu[-1] * payload * byte_cost / (2 * world) + min(3, world - 1) * _PEER_STARTUP
+        domain_ok = not crosses_domains or cost < 0.95 * local_best[0]
+        if domain_ok and cost <= 1.05 * chosen[0] and extra_route <= 0.05 * sum(work) / world:
+            chosen = cost, name, ranks
     return THDLayoutPlan(chosen[1], chosen[2], tuple(scores))

@@ -62,6 +62,22 @@ def test_profile_free_layout(world):
     assert unknown.candidate_costs == separate.candidate_costs
 
 
+@pytest.mark.parametrize(
+    "tokens, expected", [(65536, "contiguous"), (393216, "rank-paired"), (412940, "rank-paired"), (412944, "zigzag"), (524288, "zigzag"), (524292, "zigzag")]
+)
+def test_single_document_auto_crossover(tokens, expected):
+    args = dict(rank=3, world_size=8, top_k=512)
+    plan = CsaCPSelectionPlan.from_cu_seqlens((0, tokens), policy="auto", rank_domain_ids=(0,) * 8, **args)
+    assert plan.policy == expected
+    if expected == "zigzag":
+        fixed = CsaCPSelectionPlan.from_cu_seqlens((0, tokens), policy="zigzag", **args)
+        assert (plan.ranks, plan.exchange, plan.selection) == (fixed.ranks, fixed.exchange, fixed.selection)
+        costs = dict(plan.candidate_costs)
+        assert costs["zigzag"] < 0.90 and costs["zigzag"] <= 1.05 * min(costs.values())
+        unknown = CsaCPSelectionPlan.from_cu_seqlens((0, tokens), policy="auto", **args)
+        assert unknown.policy != "zigzag"
+
+
 def test_profile_free_fragment_floor():
     # Neither paired halves nor zigzag may introduce a sub-floor fragment.
     plan = CsaCPSelectionPlan.from_cu_seqlens(

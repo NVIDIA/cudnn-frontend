@@ -28,9 +28,15 @@ The short case saves about 0.16 ms on the busiest native kernel path. Even the s
 
 A second trace at 196,608 tokens compared the selected rank-paired layout on the same inputs as both fixed layouts. Peak per-rank native work was 15.566 ms contiguous, 8.753 ms paired and 8.552 ms zigzag. NCCL kernel residence peaked at 2.336 ms paired and 3.202 ms zigzag. Both redistributions cut the compute tail, and pairing retained more locality.
 
+## Single-document crossover in auto
+
+For a single document with equal block-aligned chunks, the rank-paired layout assigns the same early/late chunk pairs as fixed zigzag, up to a permutation of destination ranks. Canonical zigzag may move more rows. Its compute grows quadratically with document length, while the additional payload grows linearly. Auto now prefers the canonical assignment when its extra route fits 5% of mean work, its actual relative score is within 5% of the otherwise chosen layout, and it clears capacity, fragment and domain checks.
+
+For length `L`, group size `P` and round-trip bytes per query `B`, the extra route allowance uses `(L / (2P)) * B * byte_cost + min(3, P-1) * peer_startup`. The comparator is 5% of mean query/block work including the per-query Top-K term. The peer count is a conservative allowance for split boundaries. The full routing score separately evaluates the actual peers and shared-domain traffic. On a single declared domain with CP8, ratio 4, H64/D128, BF16 weights and Top-K 512, the host decision changes between 412,940 and 412,944 tokens. A scan covering the immediate boundary and 3,560 block-aligned lengths at or above it found canonical zigzag throughout the sampled upper range. The available GPU samples bracket this modeled crossover: on B300 CP8, 393,216 tokens measured 40.07 ms paired and 41.05 ms zigzag, whereas 524,288 measured 73.27 ms paired and 71.63 ms zigzag in the experiments below. Calibration and multi-document packs retain their previous decisions.
+
 ## Independent B300 CP8 comparison
 
-The eight packed shapes below were timed without Nsight after fixing the heuristic. Each value is milliseconds per warm selection forward, with nine repetitions, rotating the four modes on identical activations. The baseline uses the native fused indexer from develop through contiguous CP ownership. The best measured value per row includes all four modes.
+The eight packed shapes below were timed without Nsight on the original profile-free heuristic (commit `b623cddc1`, before the single-document crossover preference). Each value is milliseconds per warm selection forward, with nine repetitions, rotating the four modes on identical activations. The baseline uses the native fused indexer from develop through contiguous CP ownership. The best measured value per row includes all four modes.
 
 | Document lengths (tokens) | Contiguous | Zigzag | Calibrated | Heuristic | Selected layout | Gap to best |
 | --- | ---: | ---: | ---: | ---: | --- | ---: |

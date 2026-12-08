@@ -647,6 +647,12 @@ outgoing and incoming bytes, shared cross-domain traffic, local staging and peer
 unless the relative score improves by more than 10%. A cross-domain candidate must also improve on the best
 admitted domain-local alternative by more than 5%.
 
+For a single document, auto can settle on the fixed zigzag assignment as length grows.
+It compares the extra half-shard of traffic and peer startup with the mean causal work per rank.
+Once that premium fits 5% of the work, a feasible zigzag within 5% of the chosen score can take precedence.
+The same migration and domain guards apply. The crossover depends on group size, topology and payload.
+An explicit calibrated model uses its own selection rule.
+
 Alternatively, supply a calibrated `cost_model` for the adaptive layout search.
 The model mapping accepts `candidate_ns`, `query_ns`, `span_us`, effective `intra_node_gbps` and `inter_node_gbps`,
 and `rank_node_ids` in subgroup order. Optional coefficients include `peer_gbps`, `inter_node_aggregate_gbps`,
