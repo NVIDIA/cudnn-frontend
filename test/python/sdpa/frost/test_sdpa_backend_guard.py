@@ -1207,3 +1207,124 @@ def test_sm90_ragged_score_engine_guard_is_current(monkeypatch):
         )
     elif cudnn.backend_version() >= recorded:
         assert not failed, f"cuDNN {cudnn.backend_version()} engine {engine} plans {failed} fail at or above the recorded fix {recorded}"
+
+
+# --- per-tensor FP8 paged d128 decode with a BF16 O (NVIDIA/cudnn-frontend#3303) ----------------------------------------
+
+_FP8_PAGED_DECODE = dict(
+    b=1, h_q=8, h_kv=1, s_q=1, s_kv=2048, d_qk=128, d_v=128, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16,
+    is_fp8=True, is_mxfp8=False, has_paged_kv=True, padded=True, page_size=64, device_cc=(10, 0), device_sm_count=148,
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("over", [{}, dict(h_q=32, h_kv=8, b=32, s_kv=4096), dict(s_kv=131072, page_size=16)])
+def test_fp8_paged_bf16_o_engine_guard_arms_below_9_25_1(monkeypatch, cc, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92400)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.24.0")
+    excluded = _bg.backend_engine_guard(None, _facts(**{**_FP8_PAGED_DECODE, **over, "device_cc": cc}))
+    assert set(excluded) == set(_bg.FP8_PAGED_SQ1_BF16_O_WRONG_ENGINES)
+    assert all("cuDNN 9.24.0 engine" in r and "BF16 O" in r for r in excluded.values())
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(dtype_o=cudnn.data_type.HALF),
+        dict(dtype_o=cudnn.data_type.FP8_E4M3),
+        dict(is_fp8=False, is_mxfp8=True),
+        dict(s_q=2),
+        dict(has_paged_kv=False, page_size=0),
+        dict(thd=True),
+        dict(d_qk=64, d_v=64),
+        dict(device_cc=(10, 7), device_sm_count=216),
+        dict(device_cc=(9, 0), device_sm_count=132),
+    ],
+)
+def test_fp8_paged_bf16_o_engine_guard_leaves_other_graphs_alone(monkeypatch, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92400)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.24.0")
+    assert _bg.backend_engine_guard(None, _facts(**{**_FP8_PAGED_DECODE, **over})) == {}
+
+
+def test_fp8_paged_bf16_o_engine_guard_version_bound(monkeypatch):
+    facts = _facts(**_FP8_PAGED_DECODE)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.25.x")
+    monkeypatch.setattr(cudnn, "backend_version", lambda: _bg.FP8_PAGED_SQ1_BF16_O_FIXED_IN - 1)
+    assert set(_bg.backend_engine_guard(None, facts)) == set(_bg.FP8_PAGED_SQ1_BF16_O_WRONG_ENGINES)
+    monkeypatch.setattr(cudnn, "backend_version", lambda: _bg.FP8_PAGED_SQ1_BF16_O_FIXED_IN)
+    assert _bg.backend_engine_guard(None, facts) == {}
+
+
+def _fp8_paged_decode_graph(b, hq, hkv, s_kv, page):
+    """Per-tensor E4M3 Q / K / V (unit descales), d128, one query per sequence over a head-major page pool, BF16 O + Amax_O,
+    and the fp32 reference of O."""
+    import torch
+
+    d, f8 = 128, torch.float8_e4m3fn
+    gen = torch.Generator(device="cuda").manual_seed(1234)
+    width = -(-s_kv // page)
+    pool = b * width + 1
+
+    def fill(shape):
+        return (torch.randn(shape, device="cuda", generator=gen) * 2).to(f8)
+
+    k, v = fill((pool, hkv, page, d)), fill((pool, hkv, page, d))
+    q = fill((b, 1, hq, d)).transpose(1, 2)  # BSHD physical, [B, H_q, 1, D] logical
+    table = torch.randperm(pool, device="cuda", generator=gen)[: b * width].view(b, 1, width, 1).to(torch.int32)
+    len_q = torch.ones(b, 1, 1, 1, device="cuda", dtype=torch.int32)
+    len_kv = torch.full((b, 1, 1, 1), s_kv, device="cuda", dtype=torch.int32)
+    ones = [torch.ones(1, 1, 1, 1, device="cuda") for _ in range(6)]
+    g = pygraph(io_data_type=cudnn.data_type.FP8_E4M3, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    Q, K, V, TK, TV, LQ, LKV = (g.tensor_like(t) for t in (q, k, v, table, table, len_q, len_kv))
+    S = [g.tensor_like(t) for t in ones]
+    O, _, _, AMAX = g.sdpa_fp8(
+        q=Q, k=K, v=V, descale_q=S[0], descale_k=S[1], descale_v=S[2], scale_s=S[3], descale_s=S[4], scale_o=S[5],
+        generate_stats=False, attn_scale=d**-0.5, use_padding_mask=True, seq_len_q=LQ, seq_len_kv=LKV,
+        paged_attention_k_table=TK, paged_attention_v_table=TV, paged_attention_max_seq_len_kv=s_kv,
+    )  # fmt: skip
+    o = torch.empty(b, 1, hq, d, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    O.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride())).set_data_type(cudnn.data_type.BFLOAT16)
+    AMAX.set_output(True).set_dim([1, 1, 1, 1]).set_stride([1, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    g.validate()
+    g.build_operation_graph()
+    refs = []
+    for i in range(b):
+        rows = table[i, 0, :, 0].long()
+        ki = k[rows].float().permute(1, 0, 2, 3).reshape(hkv, -1, d)[:, :s_kv].repeat_interleave(hq // hkv, 0)
+        vi = v[rows].float().permute(1, 0, 2, 3).reshape(hkv, -1, d)[:, :s_kv].repeat_interleave(hq // hkv, 0)
+        s = q[i].float() @ ki.transpose(1, 2) * d**-0.5
+        refs.append(torch.softmax(s, -1) @ vi)
+    pack = {Q: q, K: k, V: v, TK: table, TV: table, LQ: len_q, LKV: len_kv, O: o, AMAX: torch.zeros(1, 1, 1, 1, device="cuda")}
+    pack.update(dict(zip(S, ones)))
+    return g, pack, o, torch.stack(refs)
+
+
+def _rel_rms(o, ref):
+    return ((o.float() - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()
+
+
+@pytest.mark.parametrize("b, hq, hkv, s_kv, page", [(1, 8, 1, 2048, 64), (1, 32, 2, 131072, 16), (32, 32, 8, 4096, 16)])
+def test_fp8_paged_bf16_o_offers_no_wrong_backend_plan(monkeypatch, b, hq, hkv, s_kv, page):
+    """#3303's cells: every backend plan this graph offers, and its default plan, return O within FP8 rounding of an fp32
+    reference. Without the guard, cuDNN 9.24.0.43 (engine 3) and 9.25.0.15 (engine 10) are off by rel_rms 10-161."""
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _bg.FP8_PAGED_SQ1_BF16_O_DEVICES:
+        pytest.skip("the FP8 paged BF16-O engine guard covers cc 10.0 / 10.3 devices")
+    if cudnn.backend_version() >= _bg.FP8_PAGED_SQ1_BF16_O_FIXED_IN:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} is not affected (fixed in 9.25.1.1)")
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    g, pack, o, ref = _fp8_paged_decode_graph(b, hq, hkv, s_kv, page)
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    errors = {}
+    for index, plan in enumerate(g.plans):
+        if is_python_engine(int(plan.engine_id)) and index > 0:
+            continue  # the backend's plans, plus the default (plan 0) whatever it is
+        try:
+            _run_plan(g, pack, index)
+        except cudnn.cudnnGraphNotSupportedError:
+            continue
+        errors[g.get_plan_name_at_index(index)] = _rel_rms(o, ref)
+    assert errors, "no plan built"
+    assert all(err < 0.05 for err in errors.values()), f"cuDNN {cudnn.backend_version()}: rel_rms per plan {errors}"

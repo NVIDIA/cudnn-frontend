@@ -989,16 +989,18 @@ def _decode_tile_cost(
     token_units: int = 1,
     wave_term: bool = True,
     blackwell: bool = False,
+    stream_bytes: float = 1.0,
 ) -> float:
     """One split's cost on either line.  ``blackwell`` prices the Blackwell line: every CTA streams at a
     lone CTA's rate or at the rate the launch's streams set against the saturation point, one tile of
     fixed cost per CTA, the combine at ``per_split`` per partial (its decode or serial form's price) --
-    the B200 / B300 fit, which ignores ``grid`` / ``q_tile`` / ``token_units``.  Otherwise the cc 10.7
+    the B200 / B300 fit, which ignores ``grid`` / ``q_tile`` / ``token_units``; ``stream_bytes`` scales each stream's
+    bytes per KV tile against that fit's d256 tile.  Otherwise the cc 10.7
     line: the wave term (below) with the per-width CTA cost, or -- ``wave_term=False`` -- the
     saturation-only pricing (:func:`_decode_tile_saturation_cost`), both pricing the combine by the form
     its ``grid`` takes (:func:`_decode_tile_combine_cost`, ``per_split`` the lean forms' per-partial)."""
     if blackwell:
-        streams = units * split
+        streams = units * split * stream_bytes
         per_tile = max(tile_cost, streams / (_DECODE_TILE_SATURATION_FRACTION * sm_count))
         cost = (_ceil_div(kv_tiles, split) + _DECODE_TILE_UNIT_CTA_COST) * per_tile
         if split > 1:
@@ -1104,6 +1106,7 @@ def choose_decode_tile_split_kv(
     device_cc: Optional[Tuple[int, int]] = None,
     combine_grid: Optional[Tuple[int, int, int]] = None,
     token_units: int = 1,
+    stream_bytes: float = 1.0,
 ) -> int:
     """How many KV chunks the d256 decode tile cuts each unit into; 1 = do not split.
 
@@ -1218,6 +1221,10 @@ def choose_decode_tile_split_kv(
       smaller split, and a non-power-of-two split is taken only when it beats
       the best power of two by more than _DECODE_TILE_ODD_SPLIT_MARGIN.
 
+    ``stream_bytes`` (Blackwell line only) is one unit's HBM bytes per KV tile against the d256 tile the fit
+    measured: the D128 swap-AB tile (:func:`sm100_d128_paged_swap_ab`) streams half of them, so twice as
+    many of its streams saturate HBM.
+
     ``launch_cost=0`` on either line is the optimum of a caller replaying a
     captured CUDA graph (the LEADING entry of a graph created with
     ``is_cuda_graph_replay_expected=True``, see :func:`_split_points`; the
@@ -1232,7 +1239,16 @@ def choose_decode_tile_split_kv(
         tile_cost = _DECODE_TILE_WIDE_Q_TILE_COST if q_tile > 16 else 1.0
         if per_split is None:
             per_split = _DECODE_TILE_SERIAL_COMBINE_PER_SPLIT if serial_combine else _DECODE_TILE_COMBINE_PER_SPLIT
-        kw = dict(units=units, kv_tiles=kv_tiles, sm_count=sm_count, tile_cost=tile_cost, launch_cost=launch_cost, per_split=per_split, blackwell=True)
+        kw = dict(
+            units=units,
+            kv_tiles=kv_tiles,
+            sm_count=sm_count,
+            tile_cost=tile_cost,
+            launch_cost=launch_cost,
+            per_split=per_split,
+            blackwell=True,
+            stream_bytes=stream_bytes,
+        )
         best, best_cost = 1, _decode_tile_cost(1, **kw)
         for split in split_kv_candidates(sm_count=sm_count, kv_tiles=kv_tiles):
             if split <= 1:
@@ -3338,6 +3354,41 @@ def _split_points(
             paged=facts.has_paged_kv,
         )
         return [split, no_split] if split > 1 else [no_split]
+    swap_pack_g = _decode_tile_pack_g(facts, pack_g)
+    if (
+        _sm100_f16(caps, facts)
+        and _selected_d_shape(caps, facts) == (128, 128)
+        and sm100_d128_paged_swap_ab(facts, facts.s_q * swap_pack_g, cga)
+        # the measured domain: single-token D128 / D128 decode over the whole cache (no top-left causal diagonal, which
+        # leaves only the first key visible), no window or sink, every unit owning its KV head's stream (packed, or MHA);
+        # an unpacked GQA unit shares the stream with its group's other heads, and that sharing is not modeled
+        and facts.s_q == 1
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and (not facts.causal or facts.bottom_right)
+        and swap_pack_g * facts.h_kv == facts.h_q
+        and facts.window_left is None
+        and not facts.has_sink
+    ):
+        # The D128 swap-AB decode tile is the d256 decode tile's machine at half the bytes per KV tile: one CTA per
+        # (KV-head group, batch, split) streaming 128-key tiles, HBM-bound. The shared wave model (fitted on the single-Q
+        # tile) under-splits it; its own model does not.
+        geometry = dict(
+            units=facts.b * (facts.h_q // swap_pack_g),
+            kv_tiles=_ceil_div(facts.s_kv, 128),
+            sm_count=sm_count,
+            q_tile=16,
+            device_cc=decode_tile_line_cc(caps),
+            combine_grid=(int(facts.b), int(facts.h_q), int(facts.s_q)),
+            stream_bytes=facts.d_v / 256,
+        )
+        eager = choose_decode_tile_split_kv(**geometry, launch_cost=decode_tile_split_launch_cost(caps))
+        captured = choose_decode_tile_split_kv(**geometry, launch_cost=0.0)
+        lead, runner = (captured, eager) if facts.cuda_graph_replay else (eager, captured)
+        points = [lead]
+        for split in (runner, no_split):
+            if split not in points:
+                points.append(split)
+        return points
     unsplit_pack_g = None
     if unsplit_knobs is not None:
         unsplit_pack_g = _pack_gqa_group(caps, facts, unsplit_knobs.tile_m, unsplit_knobs.pack_gqa)
@@ -4338,6 +4389,21 @@ def resolve_sm100_half_multi_q_geometry(facts, knobs, *, d_flavor):
     return Geometry(d_flavor=d_flavor, cga=cga, tile_n=tile_n)
 
 
+def sm100_d128_paged_swap_ab(facts, rows: int, cga: Optional[int]) -> bool:
+    """Whether a D128 half set of ``rows`` packed Q rows (S_q x the packed group) at ``cga`` runs on the swap-AB decode
+    tile (sm100/d256_f16_swap_ab at head_dim 128): the body :func:`select_sm100_small_half_geometry` picks and the split
+    model prices (:func:`_split_points`)."""
+    return (
+        cga == 1
+        and facts.has_paged_kv
+        and not facts.thd
+        and facts.uniform_dtype
+        and facts.dtype_o in (None, facts.dtype)
+        and 0 < rows <= 8
+        and not (facts.has_epilogue_gate or facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp or facts.attn_scale_prefolded)
+    )
+
+
 def select_sm100_small_half_geometry(facts, knobs):
     """Resolve small-half main bodies centrally, preserving the existing policy.
 
@@ -4377,17 +4443,7 @@ def select_sm100_small_half_geometry(facts, knobs):
                 decode_tile = facts.has_paged_kv and split == 1 and not knobs.pack_gqa and facts.s_q <= 128
             else:
                 decode_tile = rows <= 128
-    swap_ab = (
-        flavor == (128, 128)
-        and cga == 1
-        and facts.has_paged_kv
-        and not facts.thd
-        and facts.uniform_dtype
-        and facts.dtype_o in (None, facts.dtype)
-        and 0 < rows <= 8
-        and not (facts.has_epilogue_gate or facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp or facts.attn_scale_prefolded)
-    )
-    if swap_ab:
+    if flavor == (128, 128) and sm100_d128_paged_swap_ab(facts, rows, cga):
         return D256Geometry(SWAP_AB, 16, head_dim=128, live_columns=8, early_q=True)
     if decode_tile and not facts.thd and rows <= 32:
         return Quadrant()
@@ -4676,7 +4732,15 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
     # only generates knobs.
     policy_facts = replace(facts, dynamic_scale=False, scale_t=None) if facts.dynamic_scale else facts
     if facts.kv_descale_k_t is not None or facts.kv_descale_v_t is not None:
-        policy_facts = replace(policy_facts, kv_descale_k_t=None, kv_descale_v_t=None)
+        policy_facts = replace(policy_facts, kv_descale_k_t=None, kv_descale_v_t=None, kv_descale_token_head=False)
+    if facts.kv_block_descale_k_t is not None:
+        # NVFP4 K/V generates the knob sets of FP8 K/V (the same widen-into-the-half-ring pipeline); only the single-Q
+        # body admits the real facts.
+        from cudnn import data_type
+
+        policy_facts = replace(
+            policy_facts, kv_block_descale_k_t=None, kv_block_descale_v_t=None, kv_block_descale_v_swizzled=False, kv_dtype=data_type.FP8_E4M3
+        )
     if mismatch(policy.capabilities, policy_facts) is not None:
         return []
     sets = _knob_sets(policy, policy_facts) if kind == "A" else [_fallback_knobs(policy, policy_facts)]
