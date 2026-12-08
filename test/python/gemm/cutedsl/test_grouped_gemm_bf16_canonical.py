@@ -469,8 +469,8 @@ ROLE_BARRIERS = {
     "wgrad_wide_counter_pdl": {1: 256, 2: 288},
     # The readiness wait adds no named barrier.
     "wgrad_ready_signal": {1: 128, 2: 160},
-    # The block-scaled kernels, any precision: only the TMEM-allocation wait, which the epilogue warp that allocates reaches
-    # lane-diverged. Their epilogue and scheduler barriers are aligned, see BLOCKSCALED_ALIGNED_BARRIERS.
+    # The block-scaled kernels, any precision: only the TMEM-allocation wait of the MMA and epilogue warps (two sites, one in
+    # wgrad_dense and wgrad_reuse). Their epilogue and scheduler barriers are aligned, see BLOCKSCALED_ALIGNED_BARRIERS.
     "blockscaled_glu": {3: 160},
     "blockscaled_dglu": {3: 160},
     "blockscaled_quant": {3: 160},
