@@ -316,8 +316,8 @@ def test_sm107_decode_body_matches_the_sm100_body():
             (
                 'BI = bool(getattr(CFG, "BI", 0))',
                 'BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))',
-                "if BI and (COLS != 8 or N_Q != 16 or TILE_O not in (128, 256)):",
-                '    raise ValueError("swap-AB batch-invariant: the eight-column, 16-row tile at the D128 envelope or D256")',
+                "if BI and (N_Q != 16 or TILE_O not in (128, 256)):",
+                '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256")',
             )
         ): "",
         "\n".join(

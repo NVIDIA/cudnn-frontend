@@ -700,22 +700,16 @@ class TemplateParams:
     has_score_sum_exp: bool = False
 
 
-# The measured whole-group band: unwindowed exact D128 / D256 MTP graphs (declared S_q, a THD envelope included) pack a
-# group that does not divide the 64-row tile whole, 64 // G tokens per tile, the rows past (64 // G) * G dead. Every other
-# graph keeps the divisor pack gcd(G, 64), which leaves no dead rows.
+# The measured whole-group band: MTP graphs (declared S_q 2-16, a THD envelope included) with equal Q/K and V head dims,
+# left-windowed or not, pack a group that does not divide the 64-row tile whole, 64 // G tokens per tile, the rows past
+# (64 // G) * G dead. A widened right band, unequal head dims and longer graphs keep the divisor pack gcd(G, 64), which leaves no
+# dead rows.
 PACK_WHOLE_S_Q = (2, 16)
-PACK_WHOLE_D_SHAPES = frozenset({(128, 128), (256, 256)})
 
 
-def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, windowed: bool, tile_m: int = TILE_M) -> bool:
+def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, right_widened: bool, tile_m: int = TILE_M) -> bool:
     """Whether PackGQA packs the whole non-dividing group (the adapter, engines and heuristics ask this)."""
-    return (
-        1 < qh_per_kh <= tile_m
-        and tile_m % qh_per_kh != 0
-        and PACK_WHOLE_S_Q[0] <= s_q <= PACK_WHOLE_S_Q[1]
-        and (d_qk, d_v) in PACK_WHOLE_D_SHAPES
-        and not windowed
-    )
+    return 1 < qh_per_kh <= tile_m and tile_m % qh_per_kh != 0 and PACK_WHOLE_S_Q[0] <= s_q <= PACK_WHOLE_S_Q[1] and d_qk == d_v and not right_widened
 
 
 def pack_group(qh_per_kh: int, pack_whole: bool, tile_m: int = TILE_M) -> int:
@@ -829,8 +823,9 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         raise ValueError("SM90 page_size must be a nonnegative integer")
     if params.page_size:
         p = params.page_size
-        if p % 8 or (p < TILE_N and TILE_N % p) or (p >= TILE_N and p % TILE_N):
-            raise ValueError("SM90 page_size must be divisible by 8 and divide 64 or be a multiple of 64")
+        small_page = params.batch_invariant and p in (1, 2, 4)
+        if not small_page and (p % 8 or (p < TILE_N and TILE_N % p) or (p >= TILE_N and p % TILE_N)):
+            raise ValueError("SM90 page_size must be divisible by 8 and divide 64 or be a multiple of 64 (batch-invariant: also 1, 2 or 4)")
         if not params.seq_kv_lens_present:
             raise ValueError("SM90 paged KV requires device KV lengths")
         if params.thd_origins is not None and (params.thd_origins[1] is not None or params.thd_origins[2] is not None):

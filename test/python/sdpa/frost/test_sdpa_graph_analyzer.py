@@ -222,7 +222,7 @@ def test_zero_attn_scale_declined_where_the_kernel_cannot_run_it(attn_scale):
 
 def test_zero_attn_scale_claims():
     """The rows claiming zero_scale are those qualified at zero scale on GPU, masked and unmasked: SM80 / SM90 forward
-    (score_sign / SCALE_ZERO) and the SM80 / SM89 / SM100 / SM107 backward families. A new row claims it only with that qualification."""
+    (score_sign / SCALE_ZERO) and the SM80 / SM89 / SM90 / SM100 / SM107 backward families. A new row claims it only with that qualification."""
     fwd = {s.name for s in engines.ENGINE_SPECS if s.capabilities.zero_scale}
     bwd = {s.name for s in bwd_engines.ENGINE_SPECS if s.capabilities.zero_scale}
     assert fwd == {
@@ -239,6 +239,7 @@ def test_zero_attn_scale_claims():
         "sdpa_bwd_sm80",
         "sdpa_bwd_sm89",
         "sdpa_bwd_sm89_f16_d64",
+        "sdpa_bwd_sm90",
         "sdpa_bwd_sm80_f16_d64",
         "sdpa_bwd_sm80_f16_two_subgroup",
         "sdpa_bwd_sm100",
@@ -355,7 +356,10 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
             assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, tile_n=32, split_kv=split)) is None
         for dims in ((256, 512), (512, 256), (513, 512), (257, 512)):
             assert engines._prepared_decline_reason(spec.capabilities, replace(paged, d_qk=dims[0], d_v=dims[1]), 1) is not None
-    for change in (dict(thd=True), dict(is_fp8=True), dict(is_mxfp8=True)):
+    # THD queries over the paged pool bind on the half general tile through D128 only.
+    thd_paged = engines._prepared_decline_reason(spec.capabilities, replace(paged, thd=True), 1)
+    assert (thd_paged is None) == (d <= 128), thd_paged
+    for change in (dict(is_fp8=True), dict(is_mxfp8=True)):
         assert engines._prepared_decline_reason(spec.capabilities, replace(paged, **change), 1) is not None, change
     if d <= 256:
         # Per-tensor FP8 pools bind on the FP8 row's general tiles, not on a half row.
@@ -1549,7 +1553,7 @@ def test_kv_mask_is_described_with_its_dtype_and_makes_the_node_python_only(dtyp
     the ONE python-only ``sdpa`` input registered, and a graph without it reads ``has_kv_mask`` False."""
     from cudnn import _pygraph
 
-    assert _pygraph._CAPTURED_OPS["sdpa"]["python_only_in_kwargs"] == ("kv_mask", "descale_k", "descale_v", "key_mask")
+    assert _pygraph._CAPTURED_OPS["sdpa"]["python_only_in_kwargs"] == ("kv_mask", "descale_k", "descale_v", "key_mask", "block_descale_k", "block_descale_v")
     assert _facts(_mk_small_d_graph()).has_kv_mask is False
     for dims in ((B, 1, 1, S), (1, 1, 1, S)):
         g = _mk_small_d_graph(kv_mask=(dims, _compact(dims), dt))
