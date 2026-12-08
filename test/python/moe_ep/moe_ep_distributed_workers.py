@@ -8,6 +8,7 @@ from __future__ import annotations
 import faulthandler
 import os
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -628,9 +629,11 @@ def _run_combine_wgrad_case(
     peer_stride,
     replays,
     empty_source=False,
+    all_empty=False,
     small_pool=False,
     cover_boundaries=False,
     rank_dedup=None,
+    check_contracts=False,
 ):
     """Compare the real fused entry with independent and legacy training steps."""
 
@@ -654,7 +657,7 @@ def _run_combine_wgrad_case(
         local_experts=experts,
         intermediate=intermediate,
     )
-    if empty_source and rank == 0:
+    if all_empty or (empty_source and rank == 0):
         args = (args[0][:0], *args[1:3], args[3][:0], args[4][:0])
         grad = grad[:0]
     route = args[3]
@@ -722,6 +725,21 @@ def _run_combine_wgrad_case(
     baseline = []
     with make_op(False) as legacy:
         native, outputs, gradients = buffers(legacy, False)
+        if check_contracts:
+            with pytest.raises(RuntimeError, match=r"requires prepare_training\(enable_combine_wgrad=True\)"):
+                legacy.training_backward_with_wgrad(
+                    grad,
+                    route,
+                    gates,
+                    weights=native[1],
+                    fc1_preact=None,
+                    fc1_a=None,
+                    fc1_sfa=None,
+                    valid_route_counts=None,
+                    expert_offsets=None,
+                    out=outputs[1],
+                    wgrad_out=gradients,
+                )
         for case in range(2):
             select(case)
             y, dx, dprob, operands = _run_stateless_training_step(legacy, args, grad, native, outputs)
@@ -736,6 +754,12 @@ def _run_combine_wgrad_case(
         assert producer.token_back_mode is None
         assert producer.input_dedup_mode == ("rank" if rank_dedup else "off")
         assert op._training_state.combine_prepared.entry.fused.wgrad.dw1.a_major_mode.name == "MN"
+        combine = op._training_state.combine_buffers
+
+        if check_contracts:
+            select(0)
+            op.training_forward(args[0], route, gates, weights=native[0], out=forward)
+            _check_combine_wgrad_output_contracts(op, grad, route, gates, native[1], forward, backward, gradients)
 
         def step(take=None):
             active = slice(0, take)
@@ -756,7 +780,8 @@ def _run_combine_wgrad_case(
                 out=backward,
                 wgrad_out=gradients,
             )
-            return y, dx, dprob, gradients.fc1, gradients.fc2, forward.expert_offsets, op._training_state.combine_buffers.ends2
+            result = (y, dx, dprob, gradients.fc1, gradients.fc2, forward.expert_offsets, combine.ends2)
+            return (*result, combine.metadata, combine.counts) if world == 8 else result
 
         eager = []
         for case in range(2):
@@ -793,7 +818,7 @@ def _run_combine_wgrad_case(
         error = None
         try:
             if world == 8:
-                for lhs, rhs in zip(eager[0][5:], eager[1][5:], strict=True):
+                for lhs, rhs in zip(eager[0][5:7], eager[1][5:7], strict=True):
                     assert lhs[-1].item() == rhs[-1].item() and not torch.equal(lhs, rhs)
             for case, actual in enumerate(eager):
                 torch.testing.assert_close(actual[2], baseline[case][2], rtol=1e-5, atol=1e-4)
@@ -803,6 +828,8 @@ def _run_combine_wgrad_case(
                     assert torch.isfinite(result).all()
                     torch.testing.assert_close(result.float(), reference.float(), rtol=0.1, atol=0.1)
                     torch.testing.assert_close(result, legacy, rtol=0.1, atol=0.1)
+                if all_empty:
+                    assert all(value.count_nonzero().item() == 0 for value in (*actual[3:5], *actual[5:7]))
             for case, actual in snapshots:
                 reference = eager[case]
                 outputs = ((0, "y"), (1, "dx"), (3, "dW1"), (4, "dW2"), (5, "dW1 ends"), (6, "dW2 ends"))
@@ -812,6 +839,8 @@ def _run_combine_wgrad_case(
                     label=f"Combine–WGrad replay case {case}",
                 )
                 torch.testing.assert_close(actual[2], reference[2], rtol=1e-5, atol=1e-4)
+                if world == 8:
+                    _check_combine_wgrad_routes(actual[6:], routes[case], rank, world, peer_stride, experts)
         except BaseException as exc:
             error = exc
         if ep_group is not None:
@@ -847,6 +876,71 @@ def _run_combine_wgrad_case(
                 finally:
                     short_graph.reset()
             assert op._training_state.combine_callable is compiled
+
+
+def _check_combine_wgrad_output_contracts(op, grad, route, gates, weight, forward, backward, gradients):
+    backward_kwargs = dict(
+        weights=weight,
+        fc1_preact=forward.fc1_preact,
+        fc1_a=forward.fc1_a,
+        fc1_sfa=forward.fc1_sfa,
+        valid_route_counts=forward.valid_route_counts,
+        expert_offsets=forward.expert_offsets,
+        out=backward,
+    )
+    with pytest.raises(RuntimeError, match="fused training instance requires training_backward_with_wgrad"):
+        op.training_backward(grad, route, gates, **backward_kwargs)
+    with pytest.raises(RuntimeError, match="fused training instance requires training_backward_with_wgrad"):
+        op.training_wgrad(None, out=gradients)
+    with pytest.raises(ValueError, match="dense BF16 GEMM_ROW_MAJOR"):
+        op.training_backward_with_wgrad(
+            grad,
+            route,
+            gates,
+            **backward_kwargs,
+            wgrad_out=replace(gradients, fc1=gradients.fc1.float()),
+        )
+
+    for name, tensor in (("fc1_preact", forward.fc1_preact), ("out.fc1_b", backward.fc1_b)):
+        # Preserve the real layout and alignment when constructing overlapping views.
+        span = (1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride(), strict=True))) * tensor.element_size()
+        grad_bytes = gradients.fc1.numel() * gradients.fc1.element_size()
+        slab = torch.empty(grad_bytes + span, dtype=torch.uint8, device=grad.device)
+        aliased_gradients = replace(gradients, fc1=slab[:grad_bytes].view(gradients.fc1.dtype).view(gradients.fc1.shape))
+
+        def arguments(offset):
+            view = torch.as_strided(slab.view(tensor.dtype), tensor.shape, tensor.stride(), storage_offset=offset // tensor.element_size())
+            if name == "fc1_preact":
+                return {**backward_kwargs, name: view}
+            return {**backward_kwargs, "out": replace(backward, fc1_b=view)}
+
+        with pytest.raises(ValueError, match=rf"wgrad_out\.fc1 must not alias {name}"):
+            op.training_backward_with_wgrad(grad, route, gates, **arguments(0), wgrad_out=aliased_gradients)
+        separate = arguments(grad_bytes)
+        if name == "fc1_preact":
+            separate[name].copy_(tensor)
+        aliased_gradients.fc1.fill_(float("nan"))
+        op.training_backward_with_wgrad(grad, route, gates, **separate, wgrad_out=aliased_gradients)
+        assert torch.isfinite(aliased_gradients.fc1).all()
+
+
+def _check_combine_wgrad_routes(snapshots, source_routes, rank, world, peer_stride, experts):
+    """Verify every active producer pool row against the deterministic fixture."""
+
+    ends, metadata, counts = (tensor.tolist() for tensor in snapshots)
+    source_rank = (rank - peer_stride) % world
+    # Every sender uses the same local expert pattern on its one destination rank.
+    expected = [[] for _ in range(experts)]
+    for token, expert_ids in enumerate(source_routes.tolist()):
+        for slot, expert_id in enumerate(expert_ids):
+            expected[expert_id % experts].append((source_rank, token, slot))
+    start = 0
+    for expert, (end, count) in enumerate(zip(ends, counts, strict=True)):
+        assert count == len(expected[expert]) and start + count <= end
+        # TokenSrcMetadata stores token at bits 0–15, top-k slot at 16–23, and rank at 24–31.
+        observed = [((word >> 24) & 0xFF, word & 0xFFFF, (word >> 16) & 0xFF) for word in metadata[start : start + count]]
+        assert sorted(observed) == expected[expert], (expert, observed, expected[expert])
+        start = end
 
 
 def _combine_small_pool_routes(rank, device, *, overflow=False):
