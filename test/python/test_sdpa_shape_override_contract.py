@@ -92,7 +92,7 @@ class OverrideCase:
             self.o, self.st = g.sdpa(self.q, self.k, self.v, use_causal_mask=causal, attn_scale=_SCALE, generate_stats=True)
             self.st.set_output(True).set_data_type(cudnn.data_type.FLOAT)
         else:
-            self.o, self.st = g.sdpa(self.q, self.k, self.v, is_inference=True, use_causal_mask=causal, attn_scale=_SCALE)
+            self.o, self.st = g.sdpa(self.q, self.k, self.v, generate_stats=False, use_causal_mask=causal, attn_scale=_SCALE)
         self.o.set_output(True).set_data_type(DT)
         g.validate()
         g.build_operation_graph()
@@ -388,7 +388,7 @@ def test_streamk_decode_config_is_declined_under_overrides(causal_bottom_right):
     q_t = g.tensor(name="q", dim=[b, h_q, 1, d], stride=[h_q * d, d, d, 1], data_type=dt)
     k_t = g.tensor(name="k", dim=kv_dim, stride=kv_stride, data_type=dt)
     v_t = g.tensor(name="v", dim=kv_dim, stride=kv_stride, data_type=dt)
-    o_t, _ = g.sdpa(q_t, k_t, v_t, is_inference=True, attn_scale=1.0 / math.sqrt(d), use_causal_mask_bottom_right=causal_bottom_right)
+    o_t, _ = g.sdpa(q_t, k_t, v_t, generate_stats=False, attn_scale=1.0 / math.sqrt(d), use_causal_mask_bottom_right=causal_bottom_right)
     o_t.set_output(True).set_data_type(dt)
     g.validate()
     g.build_operation_graph()
@@ -431,7 +431,7 @@ def _streamk_decode_plan_without_the_flag():
     q_t = g.tensor(name="q", dim=[b, h_q, 1, d], stride=[h_q * d, d, d, 1], data_type=dt)
     k_t = g.tensor(name="k", dim=kv_dim, stride=kv_stride, data_type=dt)
     v_t = g.tensor(name="v", dim=kv_dim, stride=kv_stride, data_type=dt)
-    o_t, _ = g.sdpa(q_t, k_t, v_t, is_inference=True, attn_scale=1.0 / math.sqrt(d))
+    o_t, _ = g.sdpa(q_t, k_t, v_t, generate_stats=False, attn_scale=1.0 / math.sqrt(d))
     o_t.set_output(True).set_data_type(dt)
     g.validate()
     g.build_operation_graph()
@@ -456,6 +456,8 @@ def _streamk_decode_plan_without_the_flag():
 
 
 def _assert_declared_runs_and_override_is_refused(run, o, override, ref_declared):
+    # The inputs and the NaN fill were enqueued on Torch's stream; the handle may run on another one.
+    torch.cuda.synchronize()
     run({})
     torch.cuda.synchronize()
     assert (o.float() - ref_declared).abs().max().item() <= 1e-2

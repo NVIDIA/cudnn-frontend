@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
+#include <tuple>
 #include <string>
 #include <vector>
 
@@ -101,6 +103,8 @@ enum Role : size_t {
     Sinks,
     KTable,
     VTable,
+    ScoreMax,
+    ScoreSumExp,
     DescaleQ,
     DescaleK,
     DescaleV,
@@ -125,6 +129,8 @@ constexpr std::array<const char *, NumRoles> names = {"q",
                                                       "sinks",
                                                       "paged_attention_k_table",
                                                       "paged_attention_v_table",
+                                                      "score_max",
+                                                      "score_sum_exp",
                                                       "descale_q",
                                                       "descale_k",
                                                       "descale_v",
@@ -169,6 +175,8 @@ enum HostSlot : size_t {
     OPartialPtr,
     LSEPartialPtr,
     PartialOStrides,
+    ScoreMaxPtr,
+    ScoreSumExpPtr,
     GatePtr,
     GateStrides,
     OriginPtrs,
@@ -201,12 +209,16 @@ constexpr std::array<const char *, NumHostSlots> host_slot_names = {"q_ptr",
                                                                     "o_partial_ptr",
                                                                     "lse_partial_ptr",
                                                                     "partial_o_strides",
+                                                                    "score_max_ptr",
+                                                                    "score_sum_exp_ptr",
                                                                     "gate_ptr",
                                                                     "gate_strides",
                                                                     "thd_origin_ptrs",
                                                                     "thd_origin_caps"};
 constexpr std::array<HostSlot, 4> pointer_slots                  = {QPtr, KPtr, VPtr, OPtr};
-constexpr std::array<HostSlot, 4> stride_slots                   = {QStrides, KStrides, VStrides, OStrides};
+// K/V side-scale host slots, in the order of sf_index_.
+constexpr std::array<const char *, 4> sf_slot_names = {"sf_k_ptr", "sf_v_ptr", "sf_k_strides", "sf_v_strides"};
+constexpr std::array<HostSlot, 4> stride_slots      = {QStrides, KStrides, VStrides, OStrides};
 
 struct BoundLaunch {
     py::object frame;
@@ -246,21 +258,32 @@ class SdpaThdBinder {
             paged_ && (py::hasattr(spec, "paged_v_hnd") ? py::cast<bool>(spec.attr("paged_v_hnd")) : paged_hnd_);
         page_size_ = paged_ ? integer(spec, "page_size") : 0;
         if (paged_ && page_size_ <= 0) invalid("page_size must be positive for a paged plan");
+        // K / V side scales, bound per call: NVFP4 (K / V bind as packed bytes, two values each, plus E4M3 block
+        // scales) or per-(token, KV head) FP32 scales over FP8 K / V. The kernel addresses them through the page table.
+        kv_pack_     = py::hasattr(spec, "nvfp4_kv") && py::cast<bool>(spec.attr("nvfp4_kv")) ? 2 : 1;
+        side_scales_ = kv_pack_ == 2 || (py::hasattr(spec, "kv_scale_th") && py::cast<bool>(spec.attr("kv_scale_th")));
+        if (side_scales_ && (quantized_ || !paged_)) invalid("THD K/V side scales bind a half plan over paged K/V");
         fixed_batch_         = py::hasattr(spec, "fixed_batch") && py::cast<bool>(spec.attr("fixed_batch"));
         workspace_alignment_ = py::hasattr(spec, "workspace_alignment") ? integer(spec, "workspace_alignment") : 16;
         if (workspace_alignment_ < 16 || (workspace_alignment_ & (workspace_alignment_ - 1)))
             invalid("native THD workspace alignment must be a power of two of at least 16 bytes");
-        b_               = integer(spec, "b");
-        qh_              = integer(spec, "qh");
-        kh_              = integer(spec, "kh");
-        device_          = integer(spec, "device_index");
-        lens_form_       = integer(spec, "lens_form");
-        off_o_desc_      = integer(spec, "off_o_desc");
-        cga_tile_m_      = integer(spec, "cga_tile_m");
-        total_q_         = optional_integer(spec, "total_q");
-        total_kv_        = optional_integer(spec, "total_kv");
-        has_lse_         = py::cast<bool>(spec.attr("has_lse"));
-        has_sink_        = py::cast<bool>(spec.attr("has_sink"));
+        b_          = integer(spec, "b");
+        qh_         = integer(spec, "qh");
+        kh_         = integer(spec, "kh");
+        device_     = integer(spec, "device_index");
+        lens_form_  = integer(spec, "lens_form");
+        off_o_desc_ = integer(spec, "off_o_desc");
+        cga_tile_m_ = integer(spec, "cga_tile_m");
+        total_q_    = optional_integer(spec, "total_q");
+        total_kv_   = optional_integer(spec, "total_kv");
+        has_lse_    = py::cast<bool>(spec.attr("has_lse"));
+        has_sink_   = py::cast<bool>(spec.attr("has_sink"));
+        // Score side outputs share the Stats operand's declared layout; ``has_lse`` then names that layout reference
+        // (the Stats tensor, or the first score tensor when the graph has no Stats).
+        has_score_max_     = py::hasattr(spec, "has_score_max") && py::cast<bool>(spec.attr("has_score_max"));
+        has_score_sum_exp_ = py::hasattr(spec, "has_score_sum_exp") && py::cast<bool>(spec.attr("has_score_sum_exp"));
+        if ((has_score_max_ || has_score_sum_exp_) && (!py::cast<bool>(spec.attr("has_lse")) || lse_padded_))
+            invalid("score outputs need an unpadded Stats-layout reference operand");
         lse_head_major_  = py::cast<bool>(spec.attr("lse_head_major"));
         lse_head_stride_ = integer(spec, "lse_head_stride");
         lse_stride_override_ =
@@ -315,15 +338,18 @@ class SdpaThdBinder {
         // Plain sdpa may retain half Q/O while the compiled kernel reads FP8 K/V.
         // Cache each port's declared type; runtime binding still checks it exactly.
         for (size_t i = Q; i <= O; ++i) {
-            const auto dtype = py::cast<std::string>(expect[names[i]]);
-            const bool fp8   = dtype == "float8_e4m3fn" || dtype == "float8_e5m2";
-            if ((quantized_ && i != O)
-                    ? !fp8
-                    : (dtype != "float16" && dtype != "bfloat16" && !(fp8 && (quantized_ || i == K || i == V))))
+            const auto dtype     = py::cast<std::string>(expect[names[i]]);
+            const bool fp8       = dtype == "float8_e4m3fn" || dtype == "float8_e5m2";
+            const bool packed_kv = kv_pack_ == 2 && (i == K || i == V);
+            if (packed_kv ? dtype != "uint8"
+                          : ((quantized_ && i != O) ? !fp8
+                                                    : (dtype != "float16" && dtype != "bfloat16" &&
+                                                       !(fp8 && (quantized_ || i == K || i == V)))))
                 invalid("native THD binding has an unsupported operand dtype");
-            dtype_code_[i]       = fp8 ? (dtype == "float8_e4m3fn" ? kDLFloat8_e4m3fn : kDLFloat8_e5m2)
-                                       : (dtype == "float16" ? kDLFloat : kDLBfloat);
-            dtype_bits_[i]       = fp8 ? 8 : 16;
+            dtype_code_[i]       = packed_kv ? kDLUInt
+                                   : fp8     ? (dtype == "float8_e4m3fn" ? kDLFloat8_e4m3fn : kDLFloat8_e5m2)
+                                             : (dtype == "float16" ? kDLFloat : kDLBfloat);
+            dtype_bits_[i]       = fp8 || packed_kv ? 8 : 16;
             declarations_[i]     = py::cast<std::array<int64_t, 6>>(decl[names[i]]);
             const auto &geometry = declarations_[i];
             if (geometry[0] <= 0 || geometry[1] <= 0 || geometry[2] <= 0 || geometry[3] <= 0 || geometry[4] != 1)
@@ -410,6 +436,15 @@ class SdpaThdBinder {
             }
         }
         if (order.size() != template_.size()) invalid("native THD host argument template has the wrong size");
+        // FP8 K/V descale_v: an O multiplier the kernel reads per call; a None template slot means it is compiled out.
+        if (auto found = std::find(order.begin(), order.end(), "o_scale");
+            found != order.end() && !template_[static_cast<size_t>(found - order.begin())].is_none())
+            o_scale_index_ = static_cast<size_t>(found - order.begin());
+        for (size_t i = 0; i < sf_slot_names.size(); ++i) {
+            auto found = std::find(order.begin(), order.end(), sf_slot_names[i]);
+            if (side_scales_ && found == order.end()) invalid("a K/V side-scale plan's host has no scale slots");
+            sf_index_[i] = found == order.end() ? SIZE_MAX : static_cast<size_t>(found - order.begin());
+        }
         // The batch-invariant D256 prefill's merged-O scratch, at this workspace offset, bound in o_partial_ptr. Its
         // leading bi_om_lock_words Int32 slot locks are zeroed on the launch stream before every launch.
         bi_om_offset_     = py::hasattr(spec, "bi_om_offset") ? integer(spec, "bi_om_offset") : -1;
@@ -440,6 +475,7 @@ class SdpaThdBinder {
             if (splits_ == 1 && slot >= OPartialPtr && slot <= PartialOStrides &&
                 !(slot == OPartialPtr && bi_om_offset_ >= 0))
                 continue;
+            if ((slot == ScoreMaxPtr && !has_score_max_) || (slot == ScoreSumExpPtr && !has_score_sum_exp_)) continue;
             // Only a gated plan addresses the gate slots (an ungated gate-capable host keeps the template's None
             // there).
             if (!has_gate_ && (slot == GatePtr || slot == GateStrides)) continue;
@@ -544,7 +580,10 @@ class SdpaThdBinder {
         std::array<Geometry, 4> geometry;
         for (size_t i = Q; i <= O; ++i) {
             const auto &f = required(facts, i);
-            if (!dtype_is(f, dtype_code_[i], dtype_bits_[i]))
+            // NVFP4 K/V: an FP4 container's observed geometry is already in bytes; bind its bytes.
+            const bool fp4_bytes = kv_pack_ == 2 && (i == K || i == V) && f.dtype.code == kDLFloat4_e2m1fn &&
+                                   f.dtype.bits == 4 && f.dtype.lanes == 2;
+            if (!fp4_bytes && !dtype_is(f, dtype_code_[i], dtype_bits_[i]))
                 invalid(std::string(names[i]) + ": runtime buffer dtype does not match its declaration");
             on_device(f, names[i]);
             if (f.pointer % 16 != 0)
@@ -635,6 +674,28 @@ class SdpaThdBinder {
         } else if (lse.filled) {
             invalid("this specialization was compiled without a Stats output; construct the API without sample_lse");
         }
+        const std::array<std::tuple<Role, bool, const char *>, 2> score_roles{
+            std::tuple<Role, bool, const char *>{ScoreMax, has_score_max_, "score_max"},
+            std::tuple<Role, bool, const char *>{ScoreSumExp, has_score_sum_exp_, "score_sum_exp"}};
+        for (const auto &[role, present, label] : score_roles) {
+            const auto &score = facts[role];
+            if (!present) {
+                if (score.filled)
+                    invalid(std::string("this specialization was compiled without ") + label +
+                            "; construct the API without it");
+                continue;
+            }
+            if (!score.filled) invalid(std::string(label) + " is required by this compiled specialization");
+            on_device(score, label);
+            if (!dtype_is(score, kDLFloat, 32)) invalid(std::string(label) + " must be float32");
+            if (score.pointer % 4 != 0) invalid(std::string(label) + " must be 4-byte aligned");
+            bool same = score.shape.size() == lse.shape.size();
+            for (size_t i = 0; same && i < score.shape.size(); ++i)
+                same = score.shape[i] == lse.shape[i] && (score.shape[i] == 1 || stride(score, i) == stride(lse, i));
+            if (!same) invalid(std::string(label) + " must have the same shape and strides as the Stats operand");
+            if (span(score) >= 0 ? (span(lse) >= 0 && span(score) < span(lse)) : (!lse_head_major_ && !lse_padded_))
+                invalid(std::string(label) + " observed storage must cover the Stats operand's");
+        }
         int64_t tq = std::min(capacity(facts[Q], geometry[Q], "q"), capacity(facts[O], geometry[O], "o"));
         if (total_q_ >= 0) tq = std::min(tq, total_q_);
         if (lse_capacity >= 0) tq = std::min(tq, lse_capacity);
@@ -701,6 +762,8 @@ class SdpaThdBinder {
         put(frame, QLensPtr, py::int_(q_lens.pointer));
         put(frame, KVLensPtr, py::int_(kv_lens.pointer));
         if (has_lse_) put(frame, LSEPtr, py::int_(lse.pointer));
+        if (has_score_max_) put(frame, ScoreMaxPtr, py::int_(facts[ScoreMax].pointer));
+        if (has_score_sum_exp_) put(frame, ScoreSumExpPtr, py::int_(facts[ScoreSumExp].pointer));
         if (has_gate_) {
             put(frame, GatePtr, py::int_(gate->pointer));
             put(frame, GateStrides, py::make_tuple(gate_geometry.token, gate_geometry.token, gate_geometry.head));
@@ -751,8 +814,31 @@ class SdpaThdBinder {
             int64_t workspace,
             py::object stream,
             py::object scale,
-            int64_t gate_index) const {
+            int64_t gate_index,
+            py::object o_scale         = py::none(),
+            py::object kv_block_scales = py::none()) const {
+        if (o_scale.is_none() != (o_scale_index_ == SIZE_MAX))
+            invalid(o_scale.is_none() ? "this plan needs its o_scale (descale_v) per call"
+                                      : "this plan takes no o_scale");
+        if (kv_block_scales.is_none() == side_scales_)
+            invalid(kv_block_scales.is_none() ? "this K/V plan needs its side scales per call"
+                                              : "this plan takes no K/V side scales");
         auto bound = bind_launch(pack, indices, workspace, stream, std::move(scale), gate_index);
+        if ((!o_scale.is_none() || !kv_block_scales.is_none()) && !bound.frame.is_none()) {
+            py::list args(bound.frame);
+            if (!o_scale.is_none()) args[o_scale_index_] = o_scale;
+            if (!kv_block_scales.is_none()) {
+                // (sf_k_ptr, sf_k_strides, sf_v_ptr, sf_v_strides), validated against the graph's declaration in
+                // Python.
+                auto sf = py::cast<py::tuple>(kv_block_scales);
+                if (sf.size() != 4) invalid("K/V side scales are (k_ptr, k_strides, v_ptr, v_strides)");
+                args[sf_index_[0]] = sf[0];
+                args[sf_index_[2]] = sf[1];
+                args[sf_index_[1]] = sf[2];
+                args[sf_index_[3]] = sf[3];
+            }
+            bound.frame = py::tuple(args);
+        }
         // Binding (including all quantized scalars) finishes before any write.
         // The seed is an existing declared operation, including empty Q.
         if (bound.padded_lse)
@@ -819,7 +905,9 @@ class SdpaThdBinder {
                                          &workspace_device);
         // Complete unsupported producer protocols in the existing shared Python
         // normalizer. Never re-read supported operands or discard observations.
-        if (scratch_bytes_ < 0 || !py::cast<py::list>(read[1]).empty() || read[2].is_none()) return read;
+        if (scratch_bytes_ < 0 || o_scale_index_ != SIZE_MAX || side_scales_ || !py::cast<py::list>(read[1]).empty() ||
+            read[2].is_none())
+            return read;
         const auto extent = py::cast<py::tuple>(read[2]);
         const int64_t ptr = py::cast<int64_t>(extent[0]);
         if (scratch_bytes_) {
@@ -1047,7 +1135,7 @@ class SdpaThdBinder {
     std::array<int64_t, 3>
     pool_geometry(const NativeOperandView &f, size_t role) const {
         const auto name = std::string(names[role]);
-        const auto d    = declarations_[role][1];
+        const auto d    = declarations_[role][1] / kv_pack_;  // NVFP4: the pool's bytes per key and head
         const bool hnd  = role == V ? paged_v_hnd_ : paged_hnd_;
         if (f.shape.size() != 4 || f.shape[0] <= 0 || f.shape[1] != kh_ || f.shape[2] != page_size_ || f.shape[3] != d)
             invalid(name + ": a page pool must be (n_pages, H_kv, page_size, D)");
@@ -1100,6 +1188,10 @@ class SdpaThdBinder {
     py::object fn_, owner_, fill_word_, zero_word_;
     py::object lse_fill_plan_, seed_stats_, neg_inf_;
     py::tuple template_;
+    size_t o_scale_index_ = SIZE_MAX;
+    int64_t kv_pack_      = 1;
+    bool side_scales_     = false;
+    std::array<size_t, 4> sf_index_{SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
     std::array<size_t, NumHostSlots> index_;
     std::array<std::array<int64_t, 6>, 4> declarations_;
     std::array<int, 4> dtype_code_, dtype_bits_;
@@ -1125,7 +1217,8 @@ class SdpaThdBinder {
     int64_t splits_ = 1, split_capacity_ = 0, off_partial_o_ = 0, off_partial_lse_ = 0;
     int64_t sq_max_ = 0, lse_elements_ = 0, lse_span_ = 0, live_sq_max_ = -1;
     std::array<int64_t, 3> lse_strides_{};
-    bool lse_padded_ = false;
+    bool lse_padded_    = false;
+    bool has_score_max_ = false, has_score_sum_exp_ = false;
     bool has_lse_, has_sink_, lse_head_major_, lse_stride_override_, paged_, paged_hnd_, paged_v_hnd_, fixed_batch_;
 };
 
@@ -1160,8 +1253,11 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_nonpaged_mxfp8_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_native_d576", [](py::object) { return true; })
         .def_prop_ro_static("supports_mixed_fp8_kv", [](py::object) { return true; })
+        .def_prop_ro_static("supports_o_scale", [](py::object) { return true; })
+        .def_prop_ro_static("supports_kv_side_scales", [](py::object) { return true; })
         .def_prop_ro_static("supports_native_d576_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_physical_origins", [](py::object) { return true; })
+        .def_prop_ro_static("supports_thd_score_outputs", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_fp8_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_fp8_s_scales", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_split_physical_origins", [](py::object) { return true; })
@@ -1210,8 +1306,10 @@ init_sdpa_thd_binding(py::module_ &m) {
              py::arg("indices"),
              py::arg("workspace"),
              py::arg("stream"),
-             py::arg("scale") = py::none(),
-             py::arg("gate")  = -1);
+             py::arg("scale")           = py::none(),
+             py::arg("gate")            = -1,
+             py::arg("o_scale")         = py::none(),
+             py::arg("kv_block_scales") = py::none());
 }
 
 }  // namespace python_bindings

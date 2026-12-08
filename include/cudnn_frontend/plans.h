@@ -484,6 +484,13 @@ class Execution_plan_list {
         reorder(numeric_notes);
         reorder(behavior_notes);
         reorder(barred_indices);
+
+        // A pruned plan's address can be reused by a later plan, which must not inherit its refusal.
+        std::unordered_set<ExecutionPlan const*> retained;
+        for (auto const& plan : execution_plans) {
+            if (override_refusing_plans.count(plan.get()) != 0) retained.insert(plan.get());
+        }
+        override_refusing_plans = std::move(retained);
     }
 
     error_t
@@ -801,6 +808,7 @@ class Execution_plan_list {
 
     error_t
     build_plans(cudnnHandle_t handle, std::string const& json) {
+        override_refusing_plans.clear();
         execution_plans.resize(1);
         auto const& fe_status =
             detail::create_cudnn_execution_plan(execution_plans[0], json, handle, cuda_graph_retention);
@@ -817,6 +825,7 @@ class Execution_plan_list {
         RETURN_CUDNN_FRONTEND_ERROR_IF(device_properties == nullptr,
                                        error_code_t::ATTRIBUTE_NOT_SET,
                                        "build_plans: device_properties must not be null");
+        override_refusing_plans.clear();
         execution_plans.resize(1);
         auto const& fe_status = detail::create_cudnn_execution_plan(
             execution_plans[0], json, std::move(device_properties), cuda_graph_retention);
