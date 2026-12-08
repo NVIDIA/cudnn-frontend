@@ -135,6 +135,7 @@ from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_sli
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.bias import additive_row_offset, additive_vec_fma_chunk, additive_vec_granules
 from cudnn.frost.tile_dsl.mask import (
+    swa_first_page,
     apply_mask_chunk,
     kv_mask_keep_words,
     MASK_NONE,
@@ -1131,6 +1132,7 @@ def _paged_load_tile(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     row_off,
     d_coord,
@@ -1146,8 +1148,9 @@ def _paged_load_tile(
     and lands at that row offset in SMEM (``shifted`` keeps the D-subtile
     iteration of ``tma_load_tile`` intact; 128 B swizzle repeats every 8 rows
     and box_rows is a multiple of 8, so stacked boxes equal one tall box).  A
-    box whose page slot is at or past this batch's live page count gets page
-    ``-1``: TMA-OOB, zero-filled, bytes still credited to ``mbar``.  The block
+    box whose page slot is at or past this batch's live page count, or before
+    ``first_page_b`` (wholly before the window), gets page ``-1``: TMA-OOB,
+    zero-filled, bytes still credited to ``mbar``.  The block
     table read itself is clamped into the live range so it never leaves the
     row, whatever the caller left in the padding slots.  (Duplicated per flavor
     file on purpose — python/cudnn/AGENTS.md, CuTeDSL kernel bodies.)
@@ -1159,7 +1162,7 @@ def _paged_load_tile(
         slot = g // cutlass.Int32(PAGE_SIZE)
         row_in_page = g % cutlass.Int32(PAGE_SIZE)
         page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages_b
+        in_range = (slot >= first_page_b) & (slot < n_pages_b)
         page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
         tma_load_tile(
             smem_tile.shifted(j * box_rows * granu_elems),
@@ -1295,8 +1298,10 @@ def _tmaldg_warp_group(
     # Paged KV: this batch's live page count bounds the block-table walk (MASK_PADDED
     # is mandatory under PAGED_KV, so eff_seqlen_kv is always defined here).
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1368,6 +1373,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_left,
                         K_ROW_OFFSET_PEER,
                         cutlass.Int32(k_d * TMA_QK_GRANU_ELEMS),
@@ -1412,6 +1418,7 @@ def _tmaldg_warp_group(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_left,
                     cutlass.Int32(0),
                     V_COL_OFFSET_PEER,
@@ -1507,6 +1514,7 @@ def _tmaldg_warp_group(
                             batch_idx,
                             kv_head_idx,
                             n_pages_b,
+                            first_page_b,
                             kv_loop,
                             K_ROW_OFFSET_PEER,
                             cutlass.Int32(k_d * TMA_QK_GRANU_ELEMS),
@@ -1543,6 +1551,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         cutlass.Int32(0),
                         V_COL_OFFSET_PEER,
@@ -1623,6 +1632,7 @@ def _tmaldg_warp_group(
                 # page count with its bounds (PAGED_KV folds the predecoded
                 # THD+SWA path off, so this branch is the one taken).
                 n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
         # L2 prefetch of the next tile's Q slabs and its first K/V tile (skipped behind a short tile).
         if cutlass.const_expr(_PF_Q):

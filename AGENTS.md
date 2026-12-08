@@ -14,7 +14,6 @@ Directory-specific guides: [include/cudnn_frontend/AGENTS.md](include/cudnn_fron
 | `samples/` | C++ samples (Catch2 binaries `samples`, `legacy_samples`) and Python notebooks |
 | `test/` | `test/cpp` (Catch2 binary `tests`) and `test/python` (pytest) |
 | `benchmark/` | Standalone perf harnesses (SDPA training, norms, DSA, CuTeDSL fusions); each has a README |
-| `tools/cudnn_repro/` | Standalone CLI that parses cuDNN logs into repro commands (own pyproject) |
 | `docs/` | Markdown docs: `operations/` (graph and OSS API reference), how-to guides |
 | `cmake/cuDNN.cmake` | Locates the cuDNN backend library (or reuses existing `CUDNN::` targets) |
 | `skills/` | Agent skills (see [Agent skills](#agent-skills)) |
@@ -102,6 +101,13 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 - Changing any FROST SDPA `Capabilities` field that affects graph eligibility, or adding/retiring an `EngineSpec`, updates the affected architecture section under [python/cudnn/sdpa/frost/support/](python/cudnn/sdpa/frost/support/README.md) in the same commit. Use its template and SM90 example for sections not yet migrated; mark unchecked scopes pending. The old `SUPPORT_MATRIX_TRACKER.md` is historical reference. A change confined to knob domains (`tile_ms`, `sched_policies`, ...) is exempt; a support-preserving refactor still updates moved source links and engine identities. [python/cudnn/sdpa/AGENTS.md](python/cudnn/sdpa/AGENTS.md) **Rule S2** is canonical for the exact scope; cite it in review.
 
 ## Code, comments and tests
+
+**Value versus complexity.** A change should pay for the complexity it adds, because the project carries that cost long after the change lands.
+- The PR description states the value: which callers, shapes or arches gain what (measured), or which bug class it closes. It also states the cost: net product and test LOC (`git diff --numstat`) and any new concepts (public kwargs, knobs, capability fields, placement keys, engines, test files). When a concept is added and none removed, say why.
+- Prefer fixing a weakness where it lives. A slow kernel is usually fixed in the kernel rather than routed around with a placement key, heuristic rule or special-case branch. Placement and heuristics tables should grow delete-to-add.
+- A gain of a few percent that needs a new concept, or a feature with no named caller, is usually better recorded as an issue than merged. Exceptions exist; the PR says why it is one.
+- Judge tests the same way. Cost: CI time per lane, LOC, fragility (edits forced by unrelated changes, false reds). Value: how severe, likely and hard to diagnose the bug it catches is, minus what other tests already catch. Silent wrong output, hangs and nondeterminism rank highest. Delete a low-value test rather than polish it.
+- Reviewers, human or agent, cite this section when a diff's cost is not matched by its stated value. Detector: the description has no value or cost line, or `--numstat` shows growth with no deletion and no reason.
 
 **One concept, one definition.**
 - The graph API keeps each concept in one place: engine registry (`engines/manifest.py`), execute contract, public symbol lists, device facts (`cudnn._device`, reached as `Handle.device`), stream conversion (`cudnn._torch_stream`), DSL version (`cudnn.frost.buffers`), compiled cache (`cudnn.frost.compiled_cache`), dtype maps (`cudnn.datatypes`). Grep for the owner before adding a helper.

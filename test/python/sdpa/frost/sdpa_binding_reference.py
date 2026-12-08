@@ -284,8 +284,8 @@ def resolve_thd_geometry(spec: ThdLaunchSpec, facts: Dict[str, Optional[BufferFa
             # plan's declared strides, as the pre-prepared path did.
             ts, hs, es = decl[2], decl[3], decl[4]
         elif len(st) == 4:  # the graph's (B, H, S, D) declaration, possibly overridden
-            if int(sh[0]) != b or int(sh[1]) != h or int(sh[3]) != d:
-                raise ValueError(f"cudnn.sdpa: " + (f"{name}: effective shape {tuple(sh)} must be ({b}, {h}, S, {d}) for this plan"))
+            if int(sh[0]) not in (b, 1) or int(sh[1]) != h or int(sh[3]) != d:
+                raise ValueError(f"cudnn.sdpa: " + (f"{name}: effective shape {tuple(sh)} must be ({b}, {h}, S, {d}) or (1, {h}, T, {d}) for this plan"))
             ts, hs, es = int(st[2]), int(st[1]), int(st[3])
         elif len(st) == 3:  # the caller's packed (T, H, D)
             if int(sh[1]) != h or int(sh[2]) != d:
@@ -542,6 +542,28 @@ def _bind_thd_python(spec: ThdLaunchSpec, facts: Dict[str, Optional[BufferFacts]
     else:
         if lse is not None:
             raise ValueError(f"cudnn.sdpa: " + ("this specialization was compiled without a Stats output; construct the API without sample_lse"))
+    # Score outputs share the Stats-layout reference (the lse role): same dtype, shape and strides, covering its storage.
+    for role in ("score_max", "score_sum_exp"):
+        score = facts.get(role)
+        if not getattr(spec, "has_" + role, False):
+            if score is not None:
+                raise ValueError(f"cudnn.sdpa: this specialization was compiled without {role}; construct the API without it")
+            continue
+        if score is None:
+            raise ValueError(f"cudnn.sdpa: {role} is required by this compiled specialization")
+        on_plan_device(role, score)
+        if score.dtype != "float32":
+            raise ValueError(f"cudnn.sdpa: {role} must be float32")
+        if score.ptr % _ALIGN_F32 != 0:
+            raise ValueError(f"cudnn.sdpa: {role} must be 4-byte aligned")
+        same = len(score.shape) == len(lse.shape) and all(
+            a == b and (a == 1 or sa == sb) for a, b, sa, sb in zip(score.shape, lse.shape, score.strides, lse.strides)
+        )
+        if not same:
+            raise ValueError(f"cudnn.sdpa: {role} must have the same shape and strides as the Stats operand")
+        if (score.span >= 0 and lse.span >= 0 and score.span < lse.span) or (score.span < 0 and not spec.lse_head_major):
+            raise ValueError(f"cudnn.sdpa: {role} observed storage must cover the Stats operand's")
+        frame[ix[role + "_ptr"]] = score.ptr
 
     t_q = min(_capacity(q, geo.roles["q"], "q"), _capacity(o, geo.roles["o"], "o"))
     if spec.total_q is not None:

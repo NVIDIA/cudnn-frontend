@@ -115,13 +115,15 @@ def tma_load_paged_tile(
     n_boxes: cutlass.Constexpr[int],
     granu_elems: cutlass.Constexpr[int],
     cta_group: cutlass.Constexpr[int],
+    first_page_b=None,
 ):
     """One paged K or V tile as ``n_boxes`` row boxes through a ``(B, max_pages)`` block table.
 
     Box ``j`` covers sequence rows ``[kv_tile*tile_n + row_off + j*box_rows, +box_rows)`` and lands at that row offset
     in SMEM. ``box_rows`` must be a multiple of 8 so stacked boxes equal one tall box under the swizzle, and must
     not straddle a page. ``tma(d, head, row_in_page, page)`` addresses the pool. A box whose page slot is at or past
-    the batch's live page count gets page ``-1``: TMA-OOB zero fill, bytes still credited to ``mbar``. Table reads
+    the batch's live page count, or before ``first_page_b`` (cudnn.frost.tile_dsl.mask.swa_first_page), gets page ``-1``:
+    TMA-OOB zero fill, bytes still credited to ``mbar``. Table reads
     are clamped into the live range. Call with the whole warp: the table is read with one coalesced warp load.
     """
     bt = cutlass.make_array_view(block_table)
@@ -139,6 +141,8 @@ def tma_load_paged_tile(
         else:
             page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
         in_range = slot < n_pages_b
+        if cutlass.const_expr(first_page_b is not None):
+            in_range = in_range & (slot >= first_page_b)
         page = cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
         tma_load_tile(
             smem_tile.shifted(j * box_rows * granu_elems),
