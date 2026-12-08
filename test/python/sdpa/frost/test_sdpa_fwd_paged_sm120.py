@@ -386,12 +386,12 @@ def test_sm120_frost_paged_scope_declines_before_compile(monkeypatch):
     facts = analyze(g)
     caps = sm100_legacy_policy_spec(_sm120_spec().name).capabilities  # the row's combined contract
     assert mismatch(caps, facts, SdpaFwdKnobs(tile_m=64, tile_n=64, split_kv=1)) is None
-    # THD queries over the pools ride the half general tile, unsplit, through D128.
+    # THD queries over the pools ride the half general tile, unsplit.
     thd = replace(facts, thd=True)
     assert mismatch(caps, thd, SdpaFwdKnobs(tile_m=64, tile_n=64, split_kv=1)) is None
     for knobs in (SdpaFwdKnobs(tile_m=64, tile_n=64, split_kv=2), SdpaFwdKnobs(tile_m=16, split_kv=1)):
         assert mismatch(caps, thd, knobs) is not None
-    for changes in ({"d_qk": 136}, {"d_v": 136}, {"d_qk": 65}, {"is_fp8": True}, {"is_mxfp8": True}):
+    for changes in ({"d_qk": 264}, {"d_v": 264}, {"d_qk": 256, "d_v": 256}, {"d_qk": 65}, {"is_fp8": True}, {"is_mxfp8": True}):
         assert mismatch(caps, replace(facts, **changes), SdpaFwdKnobs(tile_m=64, tile_n=64, split_kv=1)) is not None
         assert mismatch(caps, replace(thd, **changes), SdpaFwdKnobs(tile_m=64, tile_n=64, split_kv=1)) is not None
     for knobs in (SdpaFwdKnobs(tile_m=64, split_kv=2), SdpaFwdKnobs(tile_m=128, split_kv=2)):
@@ -410,9 +410,9 @@ def test_sm120_frost_paged_scope_declines_before_compile(monkeypatch):
         validate_params(TemplateParams(page_size=16, thd_varlen=True, seq_kv_lens_present=True), allow_paged=True)
 
 
-@pytest.mark.parametrize("d_qk,d_v", [(512, 512), (576, 512), (256, 256), (192, 128)])
+@pytest.mark.parametrize("d_qk,d_v", [(512, 512), (576, 512), (256, 256), (248, 256)])
 def test_sm120_frost_paged_thd_wide_heads_decline_at_support(d_qk, d_v, monkeypatch):
-    """THD queries over paged KV past D128 decline at check_support (the wide dense-query paged envelopes do not take THD)."""
+    """THD queries over paged KV decline at check_support on the D256 template and the wide envelopes, which have no THD page loader."""
     import cutlass.cute as cute
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm120
     from cudnn.sdpa.fwd.engines import SdpaFwdKnobs, _sm120_spec, mismatch
@@ -478,7 +478,26 @@ def test_sm120_frost_paged_wide_page_product(monkeypatch):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("dims", [(8, 8), (16, 32), (24, 40), (32, 24), (48, 56), (56, 64), (64, 64), (64, 128), (72, 120), (96, 88), (120, 128), (128, 120)])
+@pytest.mark.parametrize(
+    "dims",
+    [
+        (8, 8),
+        (16, 32),
+        (24, 40),
+        (32, 24),
+        (48, 56),
+        (56, 64),
+        (64, 64),
+        (64, 128),
+        (72, 120),
+        (96, 88),
+        (120, 128),
+        (128, 120),
+        (192, 128),
+        (192, 192),
+        (256, 128),
+    ],
+)
 @pytest.mark.parametrize("mode", ["decode", "packed_sink", "band"])
 def test_sm120_frost_paged_widths(dtype, dims, mode, monkeypatch):
     test_sm120_frost_paged_native_rebind_replay(
@@ -1099,3 +1118,14 @@ def test_sm120_frost_paged_thd_determinism(dtype_name, d, tile_m, tile_n):
     from native_d64_paged_thd_determinism import test_thd_batch_and_golden
 
     test_thd_batch_and_golden(dtype_name, 1, False, tile_n, d=d, arch="sm120", tile_m=tile_m)
+
+
+@pytest.mark.parametrize(
+    "dtype_name,d,d_v,tile_m,tile_n",
+    [("bfloat16", 192, 128, 128, 64), ("float16", 192, 128, 64, 128), ("bfloat16", 192, 192, 64, 64), ("float16", 256, 128, 128, 64)],
+)
+def test_sm120_frost_paged_thd_wide_determinism(dtype_name, d, d_v, tile_m, tile_n):
+    """THD queries over page pools past D128 on the half general tile: replay, batch invariance and goldens."""
+    from native_d64_paged_thd_determinism import test_thd_batch_and_golden
+
+    test_thd_batch_and_golden(dtype_name, 1, False, tile_n, d=d, arch="sm120", tile_m=tile_m, d_v=d_v)

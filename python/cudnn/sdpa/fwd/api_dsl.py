@@ -6921,10 +6921,10 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
     per-Q-head attention-sink logits; and THD (ragged / fully packed
     variable-length) batches, compiled at plan time with runtime token totals.
 
-    FP16/BF16 head dims divisible by 8 through D128 additionally accept dense queries over independent
+    FP16/BF16 head dims divisible by 8 through D256 additionally accept dense or THD queries over independent
     HND/NHD K/V page pools, with independent block tables and device KV lengths.
-    This native paged leg uses unsplit 64/128-row prefill tiles or 16/32-row
-    decode tiles with optional split-KV. Decode additionally serves independently sized head dims through256.
+    This native paged leg uses unsplit 64/128-row prefill tiles on the general template (the
+    D256 template does not page) or 16/32-row decode tiles with optional split-KV.
     It retains equal K/V page capacities
     and the shared page-size domain.
 
@@ -6997,7 +6997,7 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                     or self.v_desc.ndim != 4
                     or not _sm120_paged_head_dims_supported(self.q_desc.shape[3], self.v_desc.shape[3])
                 ),
-                "SM120 THD queries over paged KV are served by the FP16/BF16 general tile with head dims through 128, divisible by 8",
+                "SM120 THD queries over paged KV are served by the FP16/BF16 general tile with head dims through 256, divisible by 8, outside the D256 template",
             )
             self._not_implemented_error_if(
                 self.q_desc.ndim != 4
@@ -7006,7 +7006,7 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                 or not _sm120_paged_head_dims_supported(
                     self.q_desc.shape[3], self.v_desc.shape[3], decode=fp8_paged or self.tile_m in _SM120_DECODE_Q_TILES, d512=not fp8_paged, d576=not fp8_paged
                 ),
-                "SM120 paged KV requires FP16/BF16 head dims divisible by 8 through 128 for prefill, 256 for decode, or D512/D576-V512 wide envelopes; per-tensor FP8 through 256",
+                "SM120 paged KV requires FP16/BF16 head dims divisible by 8 through 256 (prefill outside the D256 template), or D512/D576-V512 wide envelopes; per-tensor FP8 through 256",
             )
             self._not_implemented_error_if(
                 self.split_kv > 1
