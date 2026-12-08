@@ -445,7 +445,6 @@ def test_domain(cc):
         dict(b=0),
         dict(s_q=2),
         dict(thd=True),
-        dict(has_paged_kv=True),
         dict(d_qk=192),
         dict(device_cc=(12, 0)),
         dict(h_q=32),
@@ -460,6 +459,8 @@ def test_domain(cc):
         dict(softmax_precision=cudnn.data_type.BFLOAT16),
     ):
         assert engines.effective_swap_abs(caps, replace(facts, **change), knobs) == frozenset(), change
+    paged = replace(facts, has_paged_kv=True, page_size=16, padded=True)
+    assert engines.effective_swap_abs(caps, paged, knobs) == (frozenset({0, 1}) if cc == (10, 7) else frozenset())
     for change in (dict(cga=2), dict(cga=None), dict(tile_n=64)):
         assert engines.effective_swap_abs(caps, facts, replace(knobs, **change)) == frozenset(), change
     whole_group = actual_mismatch(replace(facts, h_q=6), knobs)
