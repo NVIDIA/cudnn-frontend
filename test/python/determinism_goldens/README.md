@@ -685,8 +685,7 @@ python -m pytest moe_ep/test_moe_ep_determinism.py moe_ep/test_moe_ep_wgrad.py -
 python -m pytest moe_ep -m "(L0 or L1) and not moe_ep_multinode" -q -rs
 ```
 
-The multi-node suite additionally requires the `torchrun` command in the
-MoeEP agent guide, with one process per GPU and
+Run the multi-node suite with `torchrun`, one process per GPU, and
 `CUDNN_TEST_NO_ISOLATION=1`.
 
 ### MoeEp backward transport on snapshot `141e289d`
