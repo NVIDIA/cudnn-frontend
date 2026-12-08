@@ -247,6 +247,8 @@ def test_native_dense_graph_hot_path_does_not_materialize_python_facts(monkeypat
     launch._indices = None
     launch._native_indices = None
     launch._runtime_scale = launch._scale_uid = launch._scale_index = None
+    launch._kv_descale = None
+    launch._kv_block_scales = None
     monkeypatch.setattr(prep, "facts_of_roles", lambda *args: pytest.fail("native graph path rebuilt Python facts"))
     monkeypatch.setattr(prep, "bind_dense", lambda *args: pytest.fail("native graph path used Python binder"), raising=False)
     launch.execute(SimpleNamespace(native=_pack(facts), index_of=launch._uids.index), 0, 17, 17)

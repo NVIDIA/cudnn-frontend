@@ -33,7 +33,7 @@ def _build_causal_sdpa(d, *, bhsd_output=False):
     q = g.tensor(dim=dims, stride=strides, data_type=_HALF, name="q")
     k = g.tensor(dim=dims, stride=strides, data_type=_HALF, name="k")
     v = g.tensor(dim=dims, stride=strides, data_type=_HALF, name="v")
-    o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / (d**0.5), is_inference=True, use_causal_mask=True)
+    o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / (d**0.5), generate_stats=False, use_causal_mask=True)
     o_strides = (_H * _S * d, _S * d, d, 1) if bhsd_output else strides
     o.set_output(True).set_dim(dims).set_stride(o_strides)
     return g, q, k, v, o

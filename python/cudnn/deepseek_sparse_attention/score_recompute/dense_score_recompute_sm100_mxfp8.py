@@ -183,7 +183,7 @@ class BwdDenseAttnScoreSm100Mxfp8(BlockScaledScoreSm100Mixin, ScoreKernelSm100):
         self.tma_copy_bytes = {"Q": NKC * (b["q_data"] + b["q_scale"]), "KV": b["k_data"] + b["k_scale"]}
         seqlen_q_static = max_seqlen_q if const_expr(is_varlen) else ops["seqlen_q"]
         batch_size = cute.size(mCuSeqlensQ.shape[0]) - 1 if const_expr(is_varlen) else cute.size(ops["mQ"].shape[3])
-        tile_sched_params, grid_dim = self._tile_scheduler(seqlen_q_static, batch_size)
+        tile_sched_params, grid_dim = self._tile_scheduler(seqlen_q_static, batch_size, ops["seqlen_q"] if const_expr(is_varlen) else None)
         self.kernel(
             ops["mQ"],
             ops["mK"],
@@ -398,8 +398,10 @@ class BwdDenseAttnScoreSm100Mxfp8(BlockScaledScoreSm100Mixin, ScoreKernelSm100):
                 q_scale_m_block = Int32(0)
                 k_scale_n_block = Int32(0)
                 KV_producer_state = make_pipeline_state(PipelineUserType.Producer, self.num_kv_stages)
+                seq_hint = Int32(0)
                 while work_tile.is_valid_tile:
-                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets)
+                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+                    seq_hint = batch_idx
                     scale_l_idx, scale_batch_idx, q_scale_m_block, k_scale_n_block = self._scale_offsets(
                         batch_idx, scale_batch_idx, q_scale_m_block, k_scale_n_block, mCuSeqlensQScalePadded, mCuSeqlensKScalePadded
                     )
@@ -472,8 +474,10 @@ class BwdDenseAttnScoreSm100Mxfp8(BlockScaledScoreSm100Mixin, ScoreKernelSm100):
                 KV_sf_state = make_pipeline_state(PipelineUserType.Consumer, self.num_kv_stages)
                 sf_ctr = Int32(0)
                 sf_empty_bits = Int32((1 << NSF) - 1)
+                seq_hint = Int32(0)
                 while work_tile.is_valid_tile:
-                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets)
+                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+                    seq_hint = batch_idx
                     if valid:
                         num_n_blocks = self._dense_compute_n_blocks(m_block, seqlen.seqlen_q, seqlen.seqlen_k, q_causal_offset)
                         n_chunks = num_n_blocks * NKC
@@ -510,8 +514,10 @@ class BwdDenseAttnScoreSm100Mxfp8(BlockScaledScoreSm100Mixin, ScoreKernelSm100):
                 acc = Int32(0)  # block counter mod NUM_ACC, carried across tiles
                 tSrK = tiled_mma_qk.make_fragment_A(sK)
                 tSrQ = tiled_mma_qk.make_fragment_B(sQ)
+                seq_hint = Int32(0)
                 while work_tile.is_valid_tile:
-                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets)
+                    valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+                    seq_hint = batch_idx
                     if valid:
                         num_n_blocks = self._dense_compute_n_blocks(m_block, seqlen.seqlen_q, seqlen.seqlen_k, q_causal_offset)
                         handle_Q = Q_consumer.wait_and_advance()
@@ -639,8 +645,10 @@ class BwdDenseAttnScoreSm100Mxfp8(BlockScaledScoreSm100Mixin, ScoreKernelSm100):
         t_full_phase = Int32(0)
         acc_base = Int32(0)  # counter mod NUM_ACC of this tile's first block
         tile_parity = Int32(0)
+        seq_hint = Int32(0)
         while work_tile.is_valid_tile:
-            valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets)
+            valid, m_block, seqlen, batch_idx, q_causal_offset = self._tile_info(work_tile, SeqlenInfoCls, mQCausalOffsets, seq_hint)
+            seq_hint = batch_idx
             if valid:
                 num_n_blocks = self._dense_compute_n_blocks(m_block, seqlen.seqlen_q, seqlen.seqlen_k, q_causal_offset)
                 mOut_cur = seqlen.offset_batch_Q(mOut, batch_idx, dim=2)
