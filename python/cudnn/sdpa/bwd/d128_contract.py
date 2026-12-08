@@ -229,9 +229,10 @@ def relay_workspace_layout(batch, heads, sq, d):
     return regions, total
 
 
-def validate_launch(pointers, spans, workspace, workspace_bytes, scale):
-    """Validate current addresses and scale before any of the three launches."""
-    validate_accumulation_scale(scale)
+def validate_launch(pointers, spans, workspace, workspace_bytes, scale, overlaps=None):
+    """Validate current addresses and scale before any of the three launches. ``overlaps(i, j)`` refines a gradient whose
+    extent meets operand ``j``'s (interleaved runs of one buffer share an extent without sharing an address)."""
+    validate_signed_scale(scale)
     if len(pointers) != 9 or len(spans) != 9:
         raise ValueError("dense d128 accumulation requires nine bound operands")
     if workspace <= 0 or workspace % 16 or workspace + workspace_bytes > 2**63 - 1:
@@ -243,5 +244,5 @@ def validate_launch(pointers, spans, workspace, workspace_bytes, scale):
             raise ValueError("dense d128 caller workspace overlaps an operand")
         if i >= 6:
             for j in range(i):
-                if ptr < pointers[j] + spans[j] and pointers[j] < ptr + span:
+                if ptr < pointers[j] + spans[j] and pointers[j] < ptr + span and (overlaps is None or overlaps(i, j)):
                     raise ValueError("dense d128 gradient output overlaps another operand")

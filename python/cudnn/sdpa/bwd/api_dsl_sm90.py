@@ -97,7 +97,9 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
         from cudnn import _pybind_module
         from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_state, cutedsl_too_old
         from cudnn.frost.device import compute_capability, resolve_device
-        from .prepared import ROLES, _same_geometry
+        from cudnn.sdpa.layout import tma_dense_layout_ok
+
+        from .prepared import ROLES
 
         def require(condition, reason):
             if not condition:
@@ -150,14 +152,14 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
                 expected = (b, hk if kv else h, s, width)
                 require(tuple(desc.shape) == expected and desc.dtype == self.dtype, f"{role} must have shape {expected} and Q's dtype")
                 require(
-                    _same_geometry((desc.shape, desc.stride), (expected, (s * expected[1] * width, width, expected[1] * width, 1))),
-                    f"{role} must use compact BSHD storage",
+                    tma_dense_layout_ok(desc.shape, desc.stride),
+                    f"{role} needs non-overlapping dense strides with D stride 1 and 16-byte outer pitches; got stride {tuple(desc.stride)}",
                 )
         self.batch_size, self.h_q, self.h_kv = b, h, hk
         self.s_q_max, self.s_k_max = sq, sk
         self.head_dim_qk, self.head_dim_v = d, dv
         self.scale_softmax = d**-0.5 if self.scale_softmax is None else float(self.scale_softmax)
-        require(math.isfinite(self.scale_softmax) and self.scale_softmax > 0, "attn_scale must be finite and positive")
+        require(math.isfinite(self.scale_softmax), "attn_scale must be finite")
         self._implementation = RELAY
         self._is_supported = True
         return True

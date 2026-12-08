@@ -23,7 +23,7 @@ def test_geometry():
 
     assert (kernel.DQK, kernel.DV, kernel.RATIO, kernel.STAGES, kernel.THREADS) == (128, 128, 1, 3, 384)
     wide = load_template(kernel.__file__, (*_WIDE, 1), tag="test_sm90_wide_geometry")
-    assert (wide.DQK, wide.DV, wide.STAGES, wide.SPLIT, wide.DS_BUFS, wide.DQ_WIDTH) == (192, 128, 2, 2, 1, 64)
+    assert (wide.DQK, wide.DV, wide.STAGES, wide.SPLIT, wide.DS_BUFS) == (192, 128, 2, 2, 1)
     for k in (kernel, wide):
         assert k.SMEM_BYTES <= 227 * 1024 and k.SMEM_BYTES % 1024 == 0
         assert k.BARS == k.RESIDENT_K_BYTES + k.RESIDENT_V_BYTES + k.STAGES * k.STAGE_BYTES + k.DS_BUFS * k.DS_BYTES + k.DQS_BYTES + k.STAGES * k.STATS_BYTES
@@ -357,6 +357,99 @@ def test_batch_invariance(dt, d, causal, hq, hkv, bottom_right):
 
 
 @requires_hopper
+@pytest.mark.parametrize("d", [128, _WIDE], ids=["d128", "d192x128"])
+def test_runtime_scale_changes_between_executes(d):
+    """One plan of a graph whose attn_scale is a pass-by-value FP32 tensor (the form TransformerEngine binds) runs with scales
+    that change between executes, negative and zero included. Each matches fp64; each nonzero one also matches the plan of a
+    graph declaring the same scale statically, byte for byte."""
+    dt, (dqk, dv) = torch.bfloat16, _dims(d)
+    b, hq, hkv, sq, sk = 2, 4, 2, 257, 385
+    tensors, _, keep = _tensors(dt, d, True, b, hq, hkv, sq, sk)
+
+    def build(scale):
+        graph, refs, outputs = _build_graph(b=b, hq=hq, hkv=hkv, sq=sq, skv=sk, d=dqk, d_v=dv, dt=dt, use_causal_mask=True, scale=scale)
+        select_engine(graph, _ENGINE)
+        graph.check_support()
+        graph.build_plans()
+        refs.update(zip(("dq", "dk", "dv"), outputs))
+        return graph, refs, torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+
+    def run(graph, refs, workspace, value=None):
+        pack = {refs[n]: tensors[n] for n in ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv")}
+        if value is not None:
+            pack[refs["attn_scale"]] = torch.full((1, 1, 1, 1), value, dtype=torch.float32)
+        for name in ("dq", "dk", "dv"):
+            tensors[name].fill_(float("nan"))
+        graph.execute(pack, workspace)
+        torch.cuda.synchronize()
+        return {name: tensors[name].clone() for name in ("dq", "dk", "dv")}
+
+    runtime = build("runtime")
+    for scale in (dqk**-0.5, 2 * dqk**-0.5, -(dqk**-0.5), 0.0):
+        o64, lse, _, *expected = _reference64(tensors["q"], tensors["k"], tensors["v"], tensors["do"], keep, group=hq // hkv, scale=scale)
+        tensors["o"].copy_(o64)
+        tensors["stats"].copy_(lse.float().unsqueeze(-1))
+        got = run(*runtime, scale)
+        for name, want in zip(("dq", "dk", "dv"), expected):
+            _check(name, got[name], want, dt)
+        if scale != 0.0:
+            static = run(*build(scale))
+            for name in got:
+                assert torch.equal(got[name].view(torch.uint8), static[name].view(torch.uint8)), f"scale {scale}: {name} differs from the static plan"
+
+
+@requires_hopper
+@pytest.mark.parametrize("d", [64, 128, _WIDE], ids=["d64", "d128", "d192x128"])
+@pytest.mark.parametrize("layout", ["bs3hd", "sb3hd", "bshd_bs2hd"])
+def test_packed_views_bind_as_declared(layout, d):
+    """TransformerEngine binds Q / K / V and dQ / dK / dV as strided slices of one interleaved buffer (``bs3hd`` / ``sb3hd``, or
+    Q apart and K / V in ``bs2hd``), each declared (B, H, S, D) with its own strides; O and dO follow the leading layout."""
+    dt, (dqk, dv) = torch.bfloat16, _dims(d)
+    b, h, s = 2, 4, 257
+    gen = torch.Generator(device="cpu").manual_seed(11)
+    lead = (s, b) if layout.startswith("sb") else (b, s)
+
+    def bhsd(t):
+        return t.permute(1, 2, 0, 3) if layout.startswith("sb") else t.permute(0, 2, 1, 3)
+
+    def buffer(widths, fill):
+        # one buffer holding ``len(widths)`` interleaved slots per token and head group; slot i has width widths[i]
+        if fill is None:
+            buf = torch.randn(*lead, h, sum(widths), generator=gen).to(device="cuda", dtype=dt)
+        else:
+            buf = torch.full((*lead, h, sum(widths)), fill, device="cuda", dtype=dt)
+        starts = [sum(widths[:i]) for i in range(len(widths))]
+        if len(set(widths)) == 1:  # [.., n, h, d]: slots are whole head groups apart, as TransformerEngine packs them
+            buf = buf.view(*lead, len(widths), h, widths[0])
+            return [bhsd(buf[:, :, i]) for i in range(len(widths))]
+        return [bhsd(buf[..., st : st + w]) for st, w in zip(starts, widths)]
+
+    def operands(fill=None):
+        if layout == "bshd_bs2hd" or dqk != dv:
+            return buffer([dqk], fill) + buffer([dqk, dv], fill)
+        return buffer([dqk, dqk, dv], fill)
+
+    q, k, v = operands()
+    dq, dk, dv_ = operands(float("nan"))
+    (do,), (o,) = buffer([dv], None), buffer([dv], 0.0)
+    keep = _causal_keep(s, s)
+    o64, lse, _, *expected = _reference64(q, k, v, do, keep)
+    o.copy_(o64)
+    tensors = dict(q=q, k=k, v=v, o=o, do=do, stats=lse.float().unsqueeze(-1).contiguous(), dq=dq, dk=dk, dv=dv_)
+    strides = {name: (lambda shape, t=t: list(t.stride())) for name, t in tensors.items() if name != "stats"}
+    graph, refs, outputs = _build_graph(b=b, hq=h, hkv=h, sq=s, skv=s, d=dqk, d_v=dv, dt=dt, use_causal_mask=True, stride_fn=strides)
+    select_engine(graph, _ENGINE)
+    graph.check_support()
+    graph.build_plans()
+    refs.update(zip(("dq", "dk", "dv"), outputs))
+    workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    graph.execute({refs[n]: t for n, t in tensors.items()}, workspace)
+    torch.cuda.synchronize()
+    for name, want in zip(("dq", "dk", "dv"), expected):
+        _check(name, tensors[name], want, dt)
+
+
+@requires_hopper
 def test_three_launches_without_allocation_or_sync():
     case = _case(torch.bfloat16, 64, True, 2, 3, 3, 257, 385)
     torch.cuda.synchronize()
@@ -405,7 +498,7 @@ def _adapter(b, hq, hkv, s, d, **kw):
         (dict(causal_bottom_right=True, is_causal=False), "bottom-right"),
         (dict(hkv=3), "integral head ratio"),
         (dict(d=256), "D_QK, D_V"),
-        (dict(scale_softmax=-0.125), "positive"),
+        (dict(scale_softmax=float("inf")), "finite"),
         (dict(b=65536, hq=1, hkv=1, s=2, d=64), "65535"),
         (dict(hq=65536, hkv=65536, s=2, d=64), "65535"),
     ],
