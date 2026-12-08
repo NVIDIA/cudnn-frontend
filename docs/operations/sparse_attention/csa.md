@@ -672,8 +672,12 @@ An unchanged packed layout can reuse its plan and scratch across layers. Changed
 Explicit outputs `out_block_ids` and `out_scores` support writing into a layer's saved storage.
 Default outputs survive subsequent workspace reuse. Distributed CUDA Graph replay is unverified.
 
-The [training example](../../../benchmark/csa/selection_cp_training.py) gathers pooled keys and attention KV across
-unequal source lengths, expands selected blocks and appends the causal tail, and computes the detached teacher and
-globally normalized KL. Its backward reduces attention KV gradients to their owners and applies the compressor
+The [training example](../../../benchmark/csa/selection_cp_training.py) gathers pooled indexer keys and uncompressed main attention KV across
+unequal source lengths. Sparse attention reads four original KV rows per selected block plus the incomplete causal
+tail. The example computes the detached teacher and globally normalized KL. Its backward reduces main attention
+KV gradients to their owners and applies the indexer compressor
 backward separately to each loss rank's BF16 gradient before FP32 accumulation. It uses nonoverlapping pooling
 (`coff=1`). Overlapping pooling at a document-internal rank seam needs the preceding block.
+
+**TODO** Extend CP training to gather compressed main attention KV, use selected block IDs to address its rows,
+and propagate attention gradients through the main KV compressor. Validate this path across rank boundaries.
