@@ -231,18 +231,27 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g, bi))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp, nan_before_window=None, capacity=1):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before_window=None, capacity=1):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
-    segment's length NaN. ``nan_before_window``: a left band bound; the pages wholly before the first key a segment's
-    first query row sees under it stay NaN too (the pages serving engines recycle behind a sliding window). ``capacity``
-    widens the table and paged_attention_max_seq_len_kv past the longest segment, as a CUDA-graph caller sizes them by
-    its pool."""
+    segment's length NaN. ``page_pitch`` (elements) pads the pages apart; the live pages then follow one NaN page 0.
+    ``nan_before_window``: a left band bound; the pages wholly before the first key a segment's first query row sees
+    under it stay NaN too (the pages serving engines recycle behind a sliding window). ``capacity`` widens the table and
+    paged_attention_max_seq_len_kv past the longest segment, as a CUDA-graph caller sizes them by its pool."""
     gen = torch.Generator().manual_seed(77)
     max_pages = max(-(-kv // page) for _, _, kv in segments) * capacity
-    count = sum(-(-kv // page) for _, _, kv in segments) + 3
-    order = torch.randperm(count, generator=gen).tolist()
+    live = sum(-(-kv // page) for _, _, kv in segments)
     cols = tuple(zip(_dims(d), (1, 2))) + (((1, 3), (1, 4)) if len(reqs[0]) == 5 else ())
-    pools = [torch.full((count, H_KV, page, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda") for w, idx in cols]
+    if page_pitch is None:
+        count = live + 3
+        order = torch.randperm(count, generator=gen).tolist()
+        pools = [torch.full((count, H_KV, page, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda") for w, idx in cols]
+    else:
+        count = live + 1
+        order = list(range(1, count))
+        pools = []
+        for w, idx in cols:
+            flat = torch.full(((count - 1) * page_pitch + H_KV * page * w,), float("nan"), dtype=reqs[0][idx].dtype, device="cuda")
+            pools.append(flat.as_strided((count, H_KV, page, w), (page_pitch, page * w, w, 1)))
     table = torch.full((len(segments), 1, max_pages, 1), count - 1, dtype=torch.int32)
     used = 0
     for i, (r, q_lo, kv) in enumerate(segments):
@@ -282,7 +291,9 @@ def _key_mask_words(reqs, segments, key_mask, walk):
     return torch.where(words >= 2**31, words - 2**32, words).to(torch.int32).view(len(segments), 1, s_q, w)
 
 
-def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, descale=None, bi=True, nan_before_window=False, key_mask=None, capacity=1):
+def _dense(
+    reqs, segments, d, dtype, sink=None, window=None, page=None, page_pitch=None, descale=None, bi=True, nan_before_window=False, key_mask=None, capacity=1
+):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V. ``key_mask(n, r)``: the request's [n, n]
     visibility matrix, bound as the graph's key_mask."""
     g, vp = _graph(dtype), {}
@@ -306,7 +317,7 @@ def _dense(reqs, segments, d, dtype, sink=None, window=None, page=None, descale=
             kv[name] = g.tensor_like(store)
             vp[kv[name]] = store
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, window if nan_before_window else None, capacity)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch, window if nan_before_window else None, capacity)
     if key_mask is not None:
         walk = max(-(-n // page) for n in kv_lens) * page if page else s_kv
         words = _key_mask_words(reqs, segments, key_mask, walk)
@@ -554,12 +565,15 @@ def test_decode_bits_do_not_depend_on_the_table_capacity():
 
 @pytest.mark.L0
 @pytest.mark.parametrize("page", [1, 2, 4])
-@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("d", [64, 128, 256, 512])
+@pytest.mark.skipif(_SM not in (90, 100, 103), reason="small pages are served on SM90 and the SM100 / SM103 swap-AB placement")
 def test_small_pages_keep_the_page16_rows(d, page):
-    """Pools of 1, 2 and 4 keys per page (the swap-AB placement's gather stage) store the bytes the same rows store at
-    page 16, under every offered plan and CUDA graph replay, for decode and multi-token decode."""
-    if _SM not in (100, 103):
-        pytest.skip("small pages are an SM100 / SM103 swap-AB placement")
+    """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage; SM90: the producer
+    warpgroup's cp.async gather through D256 and at D512 page 1, one TMA box per page otherwise) store the bytes the same
+    rows store at page 16, under every offered plan and CUDA graph replay, for decode and multi-token decode; on SM100 /
+    SM103 at D128 also verify-width steps and chunked prefill (the single-Q body's TMA-LDG warp gather)."""
+    if d == 512 and _SM != 90:
+        pytest.skip("D512 is in the SM90 class only")
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
@@ -567,10 +581,15 @@ def test_small_pages_keep_the_page16_rows(d, page):
         "decode": [(0, p, p + 1) for p in (0, 511, 512, n - 1)] + [(1, 516, 517), (3, 0, 1)],
         "multi-token decode": [(0, n - 4, n), (1, 513, 517), (2, 60, 64)],
     }
+    if d == 128 and _SM != 90:
+        steps["verify"] = [(0, n - 32, n), (1, 517 - 64, 517), (2, 48, 64)]
+        steps["chunked prefill"] = [(0, 300, 700), (1, 0, 517), (3, 0, 1)]
     for phase, segments in steps.items():
         reference = _dense(reqs, segments, d, dtype, page=16).launch()
         small = _dense(reqs, segments, d, dtype, page=page)
         assert small.plans, f"{phase}: no plan at page {page}"
+        if phase in ("verify", "chunked prefill"):
+            assert any(small.g.get_plan_name_at_index(plan).startswith(BI + "[") for plan in small.plans), phase
         for plan in small.plans:
             _assert_rows_equal(reference, small.launch(plan), f"{phase}, page {page}, plan {small.g.get_plan_name_at_index(plan)}")
         stream = torch.cuda.Stream()
@@ -585,19 +604,46 @@ def test_small_pages_keep_the_page16_rows(d, page):
         _assert_rows_equal(reference, small.rows(), f"{phase}, page {page}, CUDA graph replay")
 
 
-def _check_small_pages_window(d, page):
-    """Pools of 1, 2 and 4 keys per page (the swap-AB placement's gather stage) under a left band bound: the pages wholly
-    before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
-    key gets P = +0, but 0 * NaN read from such a page would still reach O."""
+@pytest.mark.L1
+def test_small_pages_keep_a_4gib_page_pitch():
+    """A padded pool whose page pitch is 4 GiB (2**31 BF16 elements) stores the compact pool's bytes under every plan,
+    including the single-Q body's warp gather: the page offset must not wrap at 32 bits onto the NaN page 0."""
     if _SM not in (100, 103):
         pytest.skip("small pages are an SM100 / SM103 swap-AB placement")
+    pitch = 2**31
+    if torch.cuda.mem_get_info()[0] < 2 * 2 * pitch + 2**30:
+        pytest.skip("needs two 4 GiB pools")
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, 128, lengths=(4,))
+    segments = [(0, 0, 4)]
+    reference = _dense(reqs, segments, 128, dtype, page=4).launch()
+    wide = _dense(reqs, segments, 128, dtype, page=4, page_pitch=pitch)
+    assert any(wide.g.get_plan_name_at_index(plan).startswith(BI + "[") for plan in wide.plans)
+    for plan in wide.plans:
+        _assert_rows_equal(reference, wide.launch(plan), f"4 GiB page pitch, plan {wide.g.get_plan_name_at_index(plan)}")
+
+
+def _check_small_pages_window(d, page):
+    """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage, and at D128 the single-Q
+    body's warp gather, which serves the verify-width step; SM90: the producer warpgroup's cp.async gather, or one TMA box
+    per page where it does not gather) under a left band bound: the pages wholly
+    before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
+    key gets P = +0, but 0 * NaN read from such a page would still reach O."""
+    if _SM not in (90, 100, 103):
+        pytest.skip("small pages are served on SM90 and the SM100 / SM103 swap-AB placement")
+    if d == 512 and _SM != 90:
+        pytest.skip("D512 is in the SM90 class only")
     dtype, window = torch.bfloat16, 200
     reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
     steps = {
         "decode": [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517)],
         "multi-token decode": [(0, n - 4, n), (1, 513, 517)],
+        # 16 and 12 unpacked rows: the swap-AB placement's 16-column tile.
+        "16-row multi-token decode": [(0, n - 16, n), (1, 505, 517)],
     }
+    if d == 128:
+        steps["verify width"] = [(0, n - 64, n), (1, 453, 517)]
     for phase, segments in steps.items():
         reference = _dense(reqs, segments, d, dtype, window=window).launch()
         small = _dense(reqs, segments, d, dtype, window=window, page=page, nan_before_window=True)
@@ -612,9 +658,104 @@ def test_small_pages_skip_pages_before_the_window():
 
 
 @pytest.mark.L1
-@pytest.mark.parametrize("d, page", [(128, 2), (128, 4), (256, 1), (256, 2), (256, 4)])
+@pytest.mark.parametrize("d, page", [(128, 2), (128, 4), (256, 1), (256, 2), (256, 4), (512, 1)])
 def test_small_pages_skip_pages_before_the_window_sweep(d, page):
     _check_small_pages_window(d, page)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("page", [16, 1])
+@pytest.mark.parametrize("d", [64, 128, 256])
+def test_swap_ab_sixteen_live_rows(d, page):
+    """Units of 9 to 16 live query rows (multi-token decode unpacked, and packed GQA groups) run the swap-AB placement's
+    16-column tile and store the bytes every other plan stores for the same rows at page 16, also under CUDA graph replay."""
+    if _SM not in (100, 103):
+        pytest.skip("the swap-AB decode placement is SM100 / SM103")
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d, lengths=_lengths_for(d))
+    n = reqs[0][0].shape[0]
+    steps = {
+        # S_q 16 / 12 / 9 / 1: unpacked units of up to 16 rows.
+        "unpacked": [(0, n - 16, n), (1, 505, 517), (2, 55, 64), (3, 0, 1)],
+        # S_q 4 x G 4 = 16 packed rows; S_q 3 x G 4 = 12.
+        "packed": [(0, n - 4, n), (1, 514, 517), (2, 61, 64)],
+    }
+    for phase, segments in steps.items():
+        base = _dense(reqs, segments, d, dtype, page=16)
+        reference = base.launch()
+        runs = [base] if page == 16 else [base, _dense(reqs, segments, d, dtype, page=page)]
+        swap_seen = False
+        for run in runs:
+            assert run.plans, f"{phase}: no plan at page {page}"
+            for plan in run.plans:
+                name = run.g.get_plan_name_at_index(plan)
+                swap_seen |= name.startswith("sdpa_fwd_sm100_bi_swap")
+                _assert_rows_equal(reference, run.launch(plan), f"{phase}, page {page}, plan {name}")
+        assert swap_seen, f"{phase}: the swap-AB placement is not offered at page {page}"
+        run = runs[-1]
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            run.launch()
+            cuda_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cuda_graph, stream=stream):
+                run.g.execute(run.vp, run.ws)
+        run.out["o"].fill_(float("nan"))
+        cuda_graph.replay()
+        torch.cuda.synchronize()
+        _assert_rows_equal(reference, run.rows(), f"{phase}, page {page}, CUDA graph replay")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("window", [93, None], ids=["window", "no-window"])
+def test_swap_ab_odd_group_offers_only_buildable_plans(window, monkeypatch):
+    """GQA 6/2 (a group of 3, no factor in common with the 128-row tile), D128, S_q 3 at page 1: every offered plan builds
+    and stores the dense rows' bytes. A windowed launch below one wave compiles the D128 envelope's divisor PackGQA form,
+    which cannot pack this group, so the class must not offer a packed swap-AB plan there."""
+    if _SM not in (100, 103):
+        pytest.skip("the swap-AB decode placement is SM100 / SM103")
+    monkeypatch.setitem(globals(), "H_Q", 6)
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d, lengths=(533,))
+    segments = [(0, 530, 533)]
+    reference = _dense(reqs, segments, d, dtype, window=window).launch()
+    run = _dense(reqs, segments, d, dtype, window=window, page=1)
+    assert any(run.g.get_plan_name_at_index(plan).startswith("sdpa_fwd_sm100_bi_swap") for plan in run.plans)
+    for plan in run.plans:
+        _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM != 90, reason="the SM90 three-WG producer's cp.async page gather")
+@pytest.mark.parametrize("d", [128, 256])
+def test_sm90_page_gather_under_warm_stress(d):
+    """SM90, page 1: the four producer warps gather K/V rows with cp.async into a ring each CTA refills many times (D256:
+    four keys per pass, the swizzle term per copy). Warm launches and launches behind a shared-memory poison store the
+    page-16 bytes."""
+    import warm_stress
+
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d)
+    segments = [(0, 1096, 1100), (1, 513, 517), (2, 60, 64), (0, 4, 8)] * 50  # four tokens each, no padded rows; ~3 CTAs per SM
+    reference = _dense(reqs, segments, d, dtype, page=16)
+    reference.g.select_plan(0)
+    reference.g.build_plans()
+    reference.ws = torch.empty(max(reference.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    run = _dense(reqs, segments, d, dtype, page=1)
+    run.g.select_plan(0)
+    run.g.build_plans()
+    run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    reference.g.execute(reference.vp, reference.ws)
+    torch.cuda.synchronize()
+    # One CTA per (segment, KV head) walks its keys 64 at a time; every step refills a K slot and a V slot.
+    case = warm_stress.StressCase(
+        name=f"BI SM90 cp.async page gather (D{d} multi-token decode, page 1)",
+        launch=lambda: run.g.execute(run.vp, run.ws),
+        outputs={"o": run.out["o"], "stats": run.out["stats"]},
+        thread_blocks=len(segments) * H_KV,
+        refills_per_launch=H_KV * sum(-(-kv // 64) for _, _, kv in segments),
+        reference={"o": reference.out["o"].clone(), "stats": reference.out["stats"].clone()},
+    )
+    warm_stress.assert_warm_stress(case)
 
 
 @pytest.mark.L0
@@ -1625,6 +1766,17 @@ def test_nvfp4_kv_with_key_mask_gets_no_plan():
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_nvfp4_kv_over_small_pages_gets_no_plan(page):
+    """Pages below 8 keys are gathered for FP16 / BF16 K/V only: an FP4_E2M1 K / V decode over them is declined while
+    plans are ranked."""
+    reqs = _nvfp4_problem(128)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        _nvfp4_dense(reqs, _paged_decode(reqs), 128, page=page)
 
 
 @pytest.mark.L0

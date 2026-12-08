@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fixed-payload compact THD batch checks for SM107 page loads: native D64, and the D512 2x2 and shared D256-envelope bodies."""
+"""Fixed-payload compact THD batch checks for page loads: SM107 native D64, the D512 2x2 and shared D256-envelope bodies, and the
+SM120 half general tile (``arch="sm120"``)."""
 
 import pytest
 import torch
@@ -18,10 +19,11 @@ from sm107_half_test_utils import _rubin_only
         ("bfloat16", 1, True, 64),
     ],
 )
-def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1, d=64):
-    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1, d=64, arch="sm107", tile_m=None):
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100, SdpaFwdDslSm120
 
-    _rubin_only()
+    if arch == "sm107":
+        _rubin_only()
     dtype = getattr(torch, dtype_name)
     kv_dtype = getattr(torch, kv_name or dtype_name)
     h, kh, sq, page, blocks = 8, 2, 17, 16, 17
@@ -56,7 +58,7 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
         ql = torch.tensor(lengths, dtype=torch.int32, device="cuda")
         kl = torch.tensor(kv_lengths, dtype=torch.int32, device="cuda")
         if b not in plans:
-            api = SdpaFwdDslSm100(
+            api = (SdpaFwdDslSm120 if arch == "sm120" else SdpaFwdDslSm100)(
                 qbind,
                 k,
                 v,
@@ -74,16 +76,21 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
                 split_kv=split_kv,
                 pack_gqa=packed,
                 tile_n=tile_n,
+                **({"tile_m": tile_m} if tile_m is not None else {}),
             )
             api.check_support()
             api.compile()
-            if d == 64:
-                flavor, expected = (64, 64), "sm100/d128_f16_single_q/kernel.py" if split_kv > 1 else "sm107/d128_f16_multi_q/kernel.py"
+            if arch == "sm120":
+                assert api._k_mod.__file__.endswith("sm120/f16_general/kernel.py")
+                assert api._k_mod.PARAMS.page_size == page and api._k_mod.PARAMS.thd_varlen
             else:
-                flavor, expected = ((512, 512), "sm107/d512_f16_2x2/kernel.py") if d == 512 else ((256, 256), "sm100/d256_f16_lookahead/kernel.py")
-            assert api.flavor == flavor
-            assert api._k_mod.__file__.endswith(expected)
-            assert api._k_mod.CFG.PAGED_KV and api._k_mod.CFG.THD_VARLEN
+                if d == 64:
+                    flavor, expected = (64, 64), "sm100/d128_f16_single_q/kernel.py" if split_kv > 1 else "sm107/d128_f16_multi_q/kernel.py"
+                else:
+                    flavor, expected = ((512, 512), "sm107/d512_f16_2x2/kernel.py") if d == 512 else ((256, 256), "sm100/d256_f16_lookahead/kernel.py")
+                assert api.flavor == flavor
+                assert api._k_mod.__file__.endswith(expected)
+                assert api._k_mod.CFG.PAGED_KV and api._k_mod.CFG.THD_VARLEN
             plans[b] = api
         api = plans[b]
         ws = torch.empty(max(1, api.scratch_workspace_bytes()), dtype=torch.uint8, device="cuda")
@@ -136,7 +143,8 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
     actual = assert_replays(lambda: run([0, 1, 2]), repeats=3)
     storage = f"-{kv_name}" if kv_name is not None else ""
     split_tag = f"-split{split_kv}" if split_kv > 1 else ""
-    assert_golden(f"sdpa-half-d{d}-thd-paged-{dtype_name}{storage}-cga{cga}-pack{int(packed)}-n{tile_n}{split_tag}", inputs, actual)
+    arch_tag = f"-{arch}-m{tile_m}" if arch != "sm107" else ""
+    assert_golden(f"sdpa-half-d{d}-thd-paged-{dtype_name}{storage}-cga{cga}-pack{int(packed)}-n{tile_n}{split_tag}{arch_tag}", inputs, actual)
 
 
 @pytest.mark.parametrize("dtype_name,packed,split_kv", [("float16", False, 2), ("bfloat16", True, 9)])
