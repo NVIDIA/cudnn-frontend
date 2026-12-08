@@ -11,6 +11,10 @@ clusters that stop early or never stop, chunk sizes, producer release orders, ne
 scheduler.  The dGLU's trigger variants (``use_pdl``) reject deterministic dprob: their dprob is accumulated atomically,
 so it is left out of the byte comparison and checked against the stock dprob within ``ATOMIC_DPROB_TOLERANCE``.
 
+On SM107 the quant, GLU and MXFP8 dGLU cases run the Rubin twins through the same wrappers (stock SF atoms, or the
+compact rows in the 128-lane SFA TMEM layout), and the "nvfp4_" variants the NVFP4 recipe on the Rubin GLU.
+The Rubin dGLU takes ``deterministic=True`` as the SM100 one does, so its dprob slots are compared byte for byte too.
+
 Directions: FC2 and FC1 are forward kernels, whose backward is unsupported by contract, not untested; the dGLU is FC1's
 backward.  Inputs are quantized once and reused unchanged across every replay, packing and release order.
 """
@@ -64,12 +68,13 @@ def test_mxfp8_output_notify_chunk_size_invariance():
 # ---- The input signal (FC1 GLU, dGLU) ----
 
 # Variants (``variant_options``): the signal, with its trigger (the PDL trigger at entry, the GLU's also with its device
-# layout), and with the compact SF warp.
+# layout), and with compact SFA (SM100: the SF warp; SM107: the 128-lane SFA copy); NVFP4 on the Rubin GLU.
 REPLAY_CASES = [("glu", v, r) for v in ("signal", "trigger", "compact_signal", "compact_trigger") for r in ("many_experts_64", "big_expert")]
 REPLAY_CASES += [
     (k, v, "many_experts_64")
     for k, v in [("dglu_bf16", "signal"), ("dglu_bf16", "trigger"), ("dglu", "signal"), ("dglu", "trigger"), ("dglu", "compact_signal")]
 ]
+REPLAY_CASES += [("glu", "nvfp4_compact_signal", "many_experts_64"), ("glu", "nvfp4_compact_trigger", "big_expert")]
 
 
 @pytest.mark.L0
@@ -78,7 +83,7 @@ def test_signal_replays_match_dynamic(kind, variant, routing):
     """Every M tile ready: replays on fresh buffers beside concurrent work give the same bytes, which equal the stock
     scheduler's (an atomic dprob: within ``ATOMIC_DPROB_TOLERANCE`` of it)."""
     tokens = bs.ROUTINGS[routing]
-    problem = bs.make_problem(kind, tokens, seed=len(routing))
+    problem = bs.make_problem(kind, tokens, seed=len(routing), recipe=bs.variant_recipe(variant))
     stock = run(bs.stock(kind, len(tokens)), problem)
     gemm = bs.Gemm(kind, len(tokens), **bs.variant_options(kind, problem, variant))
     outputs = {}
@@ -93,6 +98,7 @@ def test_signal_replays_match_dynamic(kind, variant, routing):
 
 RELEASE_CASES = [("glu", "signal"), ("glu", "trigger"), ("glu", "compact_signal"), ("glu", "compact_trigger")]
 RELEASE_CASES += [("dglu_bf16", "signal"), ("dglu", "signal"), ("dglu", "compact_signal")]
+RELEASE_CASES += [("glu", "nvfp4_signal"), ("glu", "nvfp4_compact_signal"), ("glu", "nvfp4_compact_trigger")]
 
 
 @pytest.mark.L0
@@ -100,11 +106,13 @@ RELEASE_CASES += [("dglu_bf16", "signal"), ("dglu", "signal"), ("dglu", "compact
 def test_signal_producer_release_order_invariance(kind, variant):
     """The GEMM starts while every M tile reads not-ready and A (dY) and its scales (SF atoms or compact rows) hold NaN,
     with ``device_layout`` also the expert layout; a producer stream writes each M tile and releases it, in order, in
-    reverse and in a seeded random order, over 64 experts.  Every order gives the stock scheduler's bytes."""
-    _, expected, results = bs.producer_case(kind, variant, "many_experts_64")
-    expected = snapshot(expected)
+    reverse and in a seeded random order, over 64 experts.  Every order gives the stock scheduler's bytes (an atomic
+    dprob: within ``ATOMIC_DPROB_TOLERANCE`` of them)."""
+    gemm, stock, results = bs.producer_case(kind, variant, "many_experts_64")
+    expected = snapshot(bs.exact(gemm, stock))
     for order, got in results.items():
-        assert_bitwise(snapshot(got), expected, f"{order} release vs stock")
+        assert_bitwise(snapshot(bs.exact(gemm, got)), expected, f"{order} release vs stock")
+        bs.assert_same_bytes(got, stock, f"{order} release vs stock", gemm)
 
 
 # ---- Batch invariance and claim-slot warm stress, every kernel ----
@@ -125,15 +133,16 @@ def test_target_expert_batch_invariance(kind, variant):
         gemm = bs.notify_gemm(bs.SLOTS, 768, 512, one_cta)
     else:
         gemm = bs.Gemm(kind, bs.SLOTS, **bs.variant_options(kind, alone, variant))
-    stock = run(bs.stock(kind, bs.SLOTS, one_cta), alone)
+    stock = bs.exact(gemm, run(bs.stock(kind, bs.SLOTS, one_cta), alone))
     expected = snapshot(bs.select_rows(stock, alone_rows[0]))
     for name, (problem, target_rows) in problems.items():
-        out = run(gemm, problem)
+        out = bs.exact(gemm, run(gemm, problem))
         for copy, rows in enumerate(target_rows):
             assert_bitwise(snapshot(bs.select_rows(out, rows)), expected, f"target in {name} (copy {copy})")
 
 
 WARM_CASES = [("quant", "n_chunk"), ("glu", "signal"), ("glu", "compact_signal"), ("dglu_bf16", "signal"), ("dglu", "signal"), ("dglu", "compact_signal")]
+WARM_CASES += [("glu", "nvfp4_compact_signal")]
 
 
 @pytest.mark.L1
@@ -147,7 +156,7 @@ def test_claim_slot_release_warm_stress(kind, variant):
     from warm_stress import SENTINEL_BYTE, StressCase, Validation, assert_warm_stress
 
     clusters, tokens = 4, bs.ROUTINGS["big_expert"]
-    problem = bs.make_problem(kind, tokens, seed=13)
+    problem = bs.make_problem(kind, tokens, seed=13, recipe=bs.variant_recipe(variant))
     assert problem["rows"] == sum(bs.padded(t) for t in tokens), "every output row is written, so the sentinel fill is overwritten"
     stock, _ = bs.stock(kind, len(tokens))(problem)
     if kind == "quant":
@@ -155,8 +164,8 @@ def test_claim_slot_release_warm_stress(kind, variant):
     else:
         gemm = bs.Gemm(kind, len(tokens), clusters=clusters, **bs.variant_options(kind, problem, variant))
     workspace = gemm.new_workspace()
-    reference = {name: value.contiguous() for name, value in stock.items()}
-    outputs = {name: torch.empty(value.shape, device="cuda", dtype=value.dtype) for name, value in stock.items()}
+    reference = {name: value.contiguous() for name, value in bs.exact(gemm, stock).items()}
+    outputs = {name: torch.empty(value.shape, device="cuda", dtype=value.dtype) for name, value in reference.items()}
     dprob = torch.zeros(problem["rows"], device="cuda", dtype=torch.float32)
 
     def launch():
@@ -170,7 +179,7 @@ def test_claim_slot_release_warm_stress(kind, variant):
             return
         dprob.zero_()  # every launch starts from the same zeros
         result = gemm.call(problem, workspace, dprob=dprob)
-        for name, value in gemm.outputs(problem, result).items():
+        for name, value in bs.exact(gemm, gemm.outputs(problem, result)).items():
             outputs[name].copy_(value)
         for value in result.values():
             if value is not None and value is not dprob:
