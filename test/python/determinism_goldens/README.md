@@ -32,7 +32,7 @@ checks match the section above; goldens are `9e65719bf18ebccb/sdpa-half-d{192,25
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k thd_wide_determinism` | RESULT_PENDING |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_wide_determinism or thd_determinism"` | 10 passed (the six cases above plus the four D64 / D128 cases) |
 
 Not covered: SM121, split plans and mixed FP8 pages on the D256 tile (declined), and equality across query tiles.
 
