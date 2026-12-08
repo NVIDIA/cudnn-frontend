@@ -186,8 +186,8 @@ replay of the graph API's default plan against the backend-only plan (eng9); squ
 batch ladder, MHA 16/16 and GQA 32/4, unmasked and causal, BF16 (FP16 at S 4096). From S 4096 with at least 512 Q tiles,
 16 cells: 0.917-0.996 of the backend's time, geomean 0.964 (9.24) and 0.965 (9.30) -> LEAD. S 1024-2048 ran 1.00-1.17
 on the multi-Q body -> the backend. Per-batch lengths, masks, bias, chunks (S_q != S_kv), fewer Q tiles and D192 (causal
-1.02-1.38, unmasked at parity) were not led. The backend-only plan against itself spread 0.94-1.08 per cell in the same
-run.
+1.02-1.38, unmasked at parity) were not led. Cells the default left on eng9 (eng9 against itself) spread 0.92-1.09 in
+the same run.
 
 SM100 per-tensor FP8 row (B200, E4M3 Q/K/V/O, Amax_O; FROST does not produce Amax_S, so graphs
 requesting it keep the backend): prefill d256 0.47-0.58 and d512 0.34-0.49 -> LEAD; d192 0.92-0.99 and
