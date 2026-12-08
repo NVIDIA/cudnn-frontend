@@ -4916,7 +4916,7 @@ causal visibility, raw scores and exact ties against a separate reference. The s
 
 | GPU and runtime | Tested paths | Result |
 | --- | --- | --- |
-| B300, CUDA 13.0, PyTorch 2.12.1+cu130, CuTe DSL 4.8.1 | CP1 and two disjoint CP4 groups, zigzag, BF16 Q/K and BF16 or FP32 weights | Eight replays under side-stream work and document insertion, replacement, duplication and reordering matched bytewise. |
+| B300, CUDA 13.0, PyTorch 2.12.1+cu130, CuTe DSL 4.8.1 | CP1 and two disjoint CP4 groups, zigzag, BF16 Q/K and BF16 or FP32 weights | One baseline and seven replays under side-stream work matched bytewise, as did repacking with inserted, replaced, duplicated and reordered documents. |
 
 From `test/python`, run `python -m pytest -q compressed_sparse_attention/cutedsl/test_selection_cp.py`
 (26 passed at CP1), or `python -m torch.distributed.run --standalone --nproc-per-node=8 -m pytest -q compressed_sparse_attention/cutedsl/test_selection_cp.py -k 'reference or rejections or deterministic_pairs'`
