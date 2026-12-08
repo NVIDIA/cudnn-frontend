@@ -656,10 +656,11 @@ def _loaded_dsl_owner(origin):
     """The distribution in ``_DSL_DISTS`` whose recorded files are the ``cutlass`` package at ``origin``, or None.
 
     Overlapping installs can leave metadata from both distributions. Only files recorded by both with different
-    hashes can identify the payload; an entry missing from one RECORD is not evidence for the other. Probe the
-    initializer first, then up to ``_OWNER_PROBES`` small shared files. Conflicting or unavailable evidence returns
+    hashes can identify the payload; an entry missing from one RECORD is not evidence for the other. The public
+    metapackage's matching-version libs-base wheel supplies its payload records. Probe the initializer first, then up to ``_OWNER_PROBES`` small shared files. Conflicting or unavailable evidence returns
     None so the caller applies the public version floor.
     """
+    import importlib.metadata
     import os
 
     if not isinstance(origin, str) or not os.path.isfile(origin):
@@ -668,6 +669,16 @@ def _loaded_dsl_owner(origin):
         init = os.path.realpath(origin)
         package = os.path.dirname(init)
         records = {dist: _dsl_record(dist, package) for dist in _DSL_DISTS}
+        public_dist = _DSL_DISTS[0]
+        payload_dist = public_dist + "-libs-base"
+        try:
+            if importlib.metadata.version(payload_dist) == importlib.metadata.version(public_dist):
+                payload = _dsl_record(payload_dist, package)
+                if any(path in records[public_dist] and records[public_dist][path][0] != entry[0] for path, entry in payload.items()):
+                    return None
+                records[public_dist].update(payload)
+        except importlib.metadata.PackageNotFoundError:
+            pass
         # A metapackage may record no payload files. Absence from its RECORD
         # cannot establish ownership by the other distribution.
         public, internal = (records[dist] for dist in _DSL_DISTS)
