@@ -6,10 +6,11 @@ for block selection, bitmap training and the backward engine.
 
 `cudnn.ops.qsa_indexed_forward` and `qsa_indexed_backward` accept packed token
 indices directly. The implementation lives in `cudnn.QSA.indexed` and shares
-QSA's attention kernels. It supports BF16 or FP16
-24Q/2KV, 12Q/1KV and 6Q/1KV (each KV head shared by twelve or six query heads) with head
-dimension 256 on SM100/SM103 with CuTeDSL >= 4.8 and on SM107 with
-CuTeDSL >= 4.8 (the backward needs the CUDA 13 build of the DSL).
+QSA's attention kernels. It supports BF16 and FP16 with head dimension 256
+on Blackwell SM100/SM103 and Rubin SM107. The supported Q/KV head counts are
+24Q/2KV, 12Q/1KV, and 6Q/1KV for Qwen3.8-Flash-Next, and 16Q/2KV and 8Q/1KV
+for Qwen4-35B-A3B. CuTe DSL 4.8 or newer is required. Backward requires the
+CUDA 13 build.
 
 ```python
 from cudnn.ops import qsa_indexed_forward, qsa_indexed_backward

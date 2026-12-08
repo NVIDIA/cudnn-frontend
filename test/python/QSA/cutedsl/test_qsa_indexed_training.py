@@ -55,12 +55,12 @@ def test_indexed_packed_reference(supported_gpu, lengths):
     check_case(inputs, indices_for(inputs))
 
 
-@pytest.mark.parametrize("hq", [12, 6])
+@pytest.mark.parametrize("hq,hkv", [(12, 1), (6, 1), (8, 1), (16, 2)])
 @pytest.mark.parametrize("lengths", [(3, 5, 7), (2049,)])
-def test_indexed_fp16(supported_gpu, lengths, hq):
+def test_indexed_fp16(supported_gpu, lengths, hq, hkv):
     """BF16 and FP16 calls of one shape alternate in one process, so each must build its own plan."""
     for dtype in (torch.bfloat16, torch.float16, torch.bfloat16):
-        inputs = make_inputs(lengths, hq, 1, empty=True, all_selected=True, dtype=dtype)
+        inputs = make_inputs(lengths, hq, hkv, empty=True, all_selected=True, dtype=dtype)
         out, grads = check_case(inputs, indices_for(inputs))
         assert all(tensor.dtype == dtype for tensor in (out["out"], *grads))
 
@@ -208,10 +208,11 @@ def _canonical_call(inputs, **kwargs):
 
 
 @pytest.mark.parametrize("total, bounds", [(4099, None), (32769, None), (32769, [0, 3, 3, 32769])])
-def test_public_causal_topk_uses_native_saved_state(canonical_inputs, total, bounds):
+@pytest.mark.parametrize("h_q,h_kv", [(12, 1), (8, 1), (16, 2)])
+def test_public_causal_topk_uses_native_saved_state(canonical_inputs, total, bounds, h_q, h_kv):
     from QSA.cutedsl.qsa_index_list_reference import reference_backward, assert_grads_close
 
-    inputs = canonical_inputs(total, 71, h_kv=1, cu_seqlens=bounds, width=2052, saved_output_dtype=torch.float32)
+    inputs = canonical_inputs(total, 71, h_q=h_q, h_kv=h_kv, cu_seqlens=bounds, width=2052, saved_output_dtype=torch.float32)
     # Use saved state from the actual public forward, not a private test-only path.
     out = qsa_indexed_forward(inputs["q"], inputs["k"], inputs["v"], inputs["topk_idxs"])
     inputs["out"], inputs["lse"] = out["out_fp32"], out["lse"]
