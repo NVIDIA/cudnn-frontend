@@ -782,9 +782,9 @@ tensors' dtype, rank and dynamic marks; same hook once it does.
 A python-engine kernel launched with programmatic dependent launch (PDL) may start
 before its predecessor on the stream finishes. Every such kernel issues
 `griddepcontrol.wait` before its first global read or write, on every warp role.
-`CUDNN_FRONTEND_DISABLE_PDL=1` launches all of them plainly, both the graph-API plans
-and the families that launch with PDL unconditionally (GEMM, convolution, linear
-attention, SDPA backward chains). It is read when a plan is built or a kernel module
+`CUDNN_FRONTEND_DISABLE_PDL=1` launches plainly the graph-API plans and the families
+whose launch constants read it (the FROST GEMM templates, convolution wgrad, the
+linear-attention `USE_PDL` modules, the SDPA backward chains). It is read when a plan is built or a kernel module
 is loaded, so set it before the process builds a plan. The compiled-plan cache keys
 on it.
 

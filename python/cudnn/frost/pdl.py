@@ -7,8 +7,9 @@ A kernel launched with PDL (the programmatic-stream-serialization attribute) may
 finishes; it executes ``griddepcontrol.wait`` before its first global read or write. PDL changes when a kernel may start, never
 what it computes.
 
-``CUDNN_FRONTEND_DISABLE_PDL=1`` launches every FROST kernel that would use PDL without it: the graph-API plans and the kernel
-families that launch with PDL unconditionally (GEMM, convolution, linear attention, SDPA backward chains). It is read when a plan
+``CUDNN_FRONTEND_DISABLE_PDL=1`` launches without PDL the kernels that read it: the graph-API plans and the families whose
+launch constants read it (the FROST GEMM templates, convolution wgrad, the linear-attention ``USE_PDL`` modules, the SDPA backward
+chains). It is read when a plan
 is built or a kernel module is loaded, so set it before the process builds any plan. The compiled-kernel cache keys on it.
 
 Importable without torch and without the CuTe DSL."""
