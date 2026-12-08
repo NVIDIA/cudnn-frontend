@@ -211,12 +211,13 @@ Paged d128 decode with an E4M3, BF16 or FP16 O at ``s_q == 1`` (``_sm100_fp8_pag
 sm100_fp8_paged_d128_decode_20261205, B200 and B300, CUDA-graph replay, GQA 2-16, b 1-128, KV 1k-128k, pages 16 / 32 / 64, equal
 and uneven lengths; every group packed): ``s_q`` 2-16 FROST runs at 0.02-0.76 of the backend's time on both parts and leads through
 the decode rule above. ``s_q == 1`` was refit in study sm100_fp8_paged_d128_q1_refit_20261207 (B200 1000 W and B300 1100 W, cuDNN
-9.24.0.43 and 9.30.0.22, ABBA replay, 1407 train cells with each O dtype, criterion: no led cell more than 5% slower than the backend
-on either version). Each (cc, O dtype) leads up to a cap on KV units (b * h_kv): past it a long cache over many requests loses. On
+9.24.0.43 and 9.30.0.22, ABBA replay, 3789 cells per part with each O dtype, 2385 of them a dense grid of 64-144 KV units over
+2k-12k caches; criterion: no led cell more than 5% slower than the backend on either version). Each (cc, O dtype) leads up to a cap
+on KV units (b * h_kv): past it, more units over a short or intermediate cache lose to the backend's decode plan by up to 1.11. On
 cc 10.3 one partly filled wave of CTAs (0.7-1.0 of the SMs) over a cache below 4k loses, and a half O also trails below 32 units
-over a cache below 16k. FP16 and BF16 O time the same (geomean 1.00), so FP16 takes the BF16 box. Holdout (288 cells per part; B300
-refit once on pooled cells and scored on a fresh 288): led cells run at 0.70 / 0.71 (B200 E4M3 / half, worst 1.02) and 0.75 / 0.81
-(B300, worst 1.00) of the backend's time. cuDNN 9.24's ``eng3`` writes a wrong BF16 O on this graph (rel_rms 10-161 against an
+over a cache below 16k. FP16 and BF16 O time the same (geomean 1.00), so FP16 takes the BF16 box. Fresh holdout (288 cells per part):
+led cells run at 0.76 / 0.67 (B200 E4M3 / half) and 0.81 / 0.81 (B300) of the backend's time, worst 1.01.
+cuDNN 9.24's ``eng3`` writes a wrong BF16 O on this graph (rel_rms 10-161 against an
 fp32 reference; FP16 / E4M3 O and 9.30's ``eng10`` agree with FROST within 3%).
 Half O (``_fp8_decode_dtypes``): the decode classes above take a BF16 or FP16 O (what serving callers bind over an E4M3 cache)
 with the verdict of the same graph with E4M3 O; the body is the same and only the epilogue store differs. The paged d128 ``s_q == 1``
@@ -846,10 +847,10 @@ SM103_FP8_D128_WIN_UNPACKED_MIN_UNITS = 12  # cc 10.3 windowed paged d128, unpac
 # _sm100_fp8_paged_d128_decode_leads (study sm100_fp8_paged_d128_q1_refit_20261207), per (cc, O dtype; an FP16 O takes BF16's):
 # (most KV units b * h_kv led, (fewest KV units led, below this KV) or None, (partial-wave floor ctas / SMs, below this KV) or None)
 SM100_FP8_PAGED_D128_Q1 = {
-    ((10, 0), "FP8_E4M3"): (136, None, None),
-    ((10, 0), "BFLOAT16"): (112, None, None),
+    ((10, 0), "FP8_E4M3"): (108, None, None),
+    ((10, 0), "BFLOAT16"): (76, None, None),
     ((10, 3), "FP8_E4M3"): (72, None, (0.7, 4096)),
-    ((10, 3), "BFLOAT16"): (72, (32, 16384), (0.7, 4096)),
+    ((10, 3), "BFLOAT16"): (66, (32, 16384), (0.7, 4096)),
 }
 SM100_FP8_PAGED_D128_PAGES = (16, 32, 64)  # measured page sizes
 FP8_SYNTH_KV_MIN_TILE_KV = 2**21  # S_kv off the KV tile, mask-free: Q tiles * s_kv from which FROST wins (0.41-0.89)
