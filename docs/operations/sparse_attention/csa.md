@@ -663,6 +663,8 @@ for this pack and topology. The score is dimensionless. Fixed layouts report `fi
 
 `max_tokens_per_rank` caps destination rows and defaults to twice the largest source. `min_chunk_tokens`
 constrains newly created adaptive fragments. `candidate_budget_bytes` limits compact FP32 logits per window.
+Preparation records the maximum query and key lengths for each window and caps it at 65,535 packed spans
+to fit the native SM90 launch grid.
 `plan.workspace_bytes` additionally accounts for live communication buffers, used row permutations and repacked key
 values. The plan holds immutable device metadata. Allocate separate disjoint workspace for concurrent executions,
 order cross-stream use explicitly, and keep the group, metadata and operands alive until work completes.
@@ -672,7 +674,8 @@ Default outputs survive subsequent workspace reuse. Distributed CUDA Graph repla
 
 The [training example](../../../benchmark/csa/selection_cp_training.py) gathers pooled indexer keys and uncompressed main attention KV across
 unequal source lengths. Sparse attention reads four original KV rows per selected block plus the incomplete causal
-tail. The example computes the detached teacher and globally normalized KL. Its backward reduces main attention
+tail. The example computes the detached teacher and globally normalized KL. On SM90 its teacher accepts up to
+2,176 token slots, so the largest supported `--top-k` in the example’s 128-block increments is 512. Its backward reduces main attention
 KV gradients to their owners and applies the indexer compressor
 backward separately to each loss rank's BF16 gradient before FP32 accumulation. It uses nonoverlapping pooling
 (`coff=1`). Overlapping pooling at a document-internal rank seam needs the preceding block.

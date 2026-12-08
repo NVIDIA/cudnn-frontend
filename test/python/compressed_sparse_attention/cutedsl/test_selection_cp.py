@@ -12,6 +12,7 @@ from cudnn.ops import dsa
 from cudnn.csa.selection_cp import _exchange
 from cudnn.csa.selection_cp._layout import CsaCPSelectionPlan
 from cudnn.csa.selection_cp._planner import THDPlannerConfig
+from cudnn.csa.selection_cp._windows import DsaSelectionPlan
 
 pytestmark = pytest.mark.L0
 
@@ -111,6 +112,18 @@ def test_profile_free_fragment_floor():
     assert plan.exchange.identity
 
 
+@pytest.mark.parametrize("documents, expected_sizes", [(65_535, [65_535]), (65_536, [65_535, 1])])
+def test_window_sequence_limit(documents, expected_sizes):
+    plan = DsaSelectionPlan.from_cu_seqlens(range(0, 4 * documents + 1, 4), range(documents + 1), top_k=8)
+    assert [len(w.cu_seqlens_q) - 1 for w in plan.windows] == expected_sizes
+    first = 0
+    for w, size in zip(plan.windows, expected_sizes):
+        assert (w.query_start, w.query_end) == (4 * first, 4 * (first + size))
+        assert (w.key_start, w.key_end) == (first, first + size)
+        assert (w.max_seqlen_q, w.max_seqlen_k, w.candidate_floats) == (4, 1, size)
+        first += size
+
+
 @pytest.mark.parametrize("policy", ["contiguous", "zigzag"])
 def test_host_windows(policy):
     cu = (0, 4, 8, 12, 16, 20, 24, 28, 32, 100)
@@ -124,6 +137,8 @@ def test_host_windows(policy):
             windows = p.selection.windows
             assert sum(w.query_end - w.query_start for w in windows) == p.exchange.target_rows
             for w in windows:
+                assert w.max_seqlen_q == max(b - a for a, b in zip(w.cu_seqlens_q, w.cu_seqlens_q[1:]))
+                assert w.max_seqlen_k == max(b - a for a, b in zip(w.cu_seqlens_k, w.cu_seqlens_k[1:]))
                 counts = [sum((o + i + 1) // 4 for i in range(b - a)) for a, b, o in zip(w.cu_seqlens_q, w.cu_seqlens_q[1:], w.q_causal_offsets)]
                 assert tuple(b - a for a, b in zip(w.candidate_offsets, w.candidate_offsets[1:])) == tuple(counts)
 

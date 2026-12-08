@@ -219,7 +219,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lengths", type=int, nargs="+", default=[516, 512])
     parser.add_argument("--layers", type=int, default=4)
-    parser.add_argument("--top-k", type=int, default=512, choices=range(128, 2049, 128), help="Selected blocks (indexer backward requires a multiple of 128)")
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=512,
+        choices=range(128, 2049, 128),
+        help="Selected blocks in multiples of 128. The SM90 teacher supports up to 512 selected blocks in this example.",
+    )
     parser.add_argument("--rank-domain-ids", nargs="+", type=int, help="Fast interconnect domain of each CP rank for profile-free auto")
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()

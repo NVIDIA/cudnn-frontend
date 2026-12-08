@@ -13,6 +13,9 @@ import torch
 
 from ._metadata import as_boundaries
 
+# The SM90 indexer uses one grid.z coordinate per packed sequence.
+_MAX_SEQUENCES_PER_WINDOW = 65_535
+
 
 def _as_nonnegative(values: torch.Tensor | Sequence[int], *, entries: int, name: str) -> tuple[int, ...]:
     if isinstance(values, torch.Tensor):
@@ -85,18 +88,12 @@ class DsaSelectionWindow:
     cu_seqlens_k: tuple[int, ...]
     q_causal_offsets: tuple[int, ...]
     candidate_offsets: tuple[int, ...]
+    max_seqlen_q: int
+    max_seqlen_k: int
 
     @property
     def candidate_floats(self) -> int:
         return self.candidate_offsets[-1]
-
-    @property
-    def max_seqlen_q(self) -> int:
-        return max(right - left for left, right in zip(self.cu_seqlens_q, self.cu_seqlens_q[1:]))
-
-    @property
-    def max_seqlen_k(self) -> int:
-        return max(right - left for left, right in zip(self.cu_seqlens_k, self.cu_seqlens_k[1:]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,7 +208,7 @@ class DsaSelectionPlan:
             group = [atoms[atom]]
             group_candidates = candidates
             atom += 1
-            while whole and atom < len(atoms):
+            while whole and atom < len(atoms) and len(group) < _MAX_SEQUENCES_PER_WINDOW:
                 next_atom = atoms[atom]
                 next_sequence, next_start, next_end, _, _, next_candidates, next_length = next_atom
                 if next_sequence != group[-1][0] + 1 or next_start != 0 or next_end != next_length or group_candidates + next_candidates > budget_floats:
@@ -230,7 +227,10 @@ class DsaSelectionPlan:
             window_cu_k = [0]
             window_offsets = []
             candidate_offsets = [0]
-            for seq, start, end, seq_key_length, seq_position, seq_candidates, _ in group:
+            max_seqlen_q = max_seqlen_k = 0
+            for _, start, end, seq_key_length, seq_position, seq_candidates, _ in group:
+                max_seqlen_q = max(max_seqlen_q, end - start)
+                max_seqlen_k = max(max_seqlen_k, seq_key_length)
                 window_cu_q.append(window_cu_q[-1] + end - start)
                 window_cu_k.append(window_cu_k[-1] + seq_key_length)
                 window_offsets.append(seq_position)
@@ -245,6 +245,8 @@ class DsaSelectionPlan:
                     cu_seqlens_k=tuple(window_cu_k),
                     q_causal_offsets=tuple(window_offsets),
                     candidate_offsets=tuple(candidate_offsets),
+                    max_seqlen_q=max_seqlen_q,
+                    max_seqlen_k=max_seqlen_k,
                 )
             )
 
