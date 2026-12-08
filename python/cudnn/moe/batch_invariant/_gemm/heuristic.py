@@ -17,6 +17,8 @@ from cudnn.gemm.batch_invariant._heuristic import CONSTANTS, PART_TABLE, decode_
 from cudnn.moe.batch_invariant._gemm.generator import Knobs
 from cudnn.moe.batch_invariant._gemm.spec import A_ELEM_BITS_OF, B_ELEM_BITS_OF, MMA_K_OF, MMA_RATE_OF
 
+__all__ = ["FAMILY_OF_CC", "decode_sane", "estimate_cycles", "family_of"]
+
 FAMILY_OF_CC = {(10, 0): "sm_100", (10, 3): "sm_103", (10, 7): "sm_107"}
 
 

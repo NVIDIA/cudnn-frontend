@@ -487,10 +487,11 @@ def _grouped_gemm_mxfp8_gather(
     grid_n = launch_grid(a.device, config, rows, E, N)
     kernel_of = lambda: get_compiled_swapped(config, chain, sf_src="linear", plan_in_kernel=in_kernel is not None)  # noqa: E731
 
-    def args(*outs):
+    def launch(*outs):
+        kernel = kernel_of()
         if in_kernel is not None:
             ids, n_slots, dest = in_kernel
-            return (
+            kernel(
                 a.unsqueeze(-1),
                 a_sf8.reshape(-1),
                 ids,
@@ -503,17 +504,18 @@ def _grouped_gemm_mxfp8_gather(
                 dest,
                 grid_n,
             )
-        return (
-            a.unsqueeze(-1),
-            a_sf8.reshape(-1),
-            src,
-            k_div,
-            w.permute(1, 2, 0),
-            w_sf8,
-            *outs,
-            counts,
-            grid_n,
-        )
+        else:
+            kernel(
+                a.unsqueeze(-1),
+                a_sf8.reshape(-1),
+                src,
+                k_div,
+                w.permute(1, 2, 0),
+                w_sf8,
+                *outs,
+                counts,
+                grid_n,
+            )
 
     if chain.quant:
         if out is not None:
@@ -521,11 +523,11 @@ def _grouped_gemm_mxfp8_gather(
         codes = _grouped_out("grouped_gemm_mxfp8", None, rows, n_out, torch.uint8, a.device)
         sf = _quant_sf_buffer(sf_rows, n_out, a.device)
         if rows and T:
-            kernel_of()(*args(codes, sf))
+            launch(codes, sf)
         return codes.view(torch.float8_e4m3fn), sf
     out = _grouped_out("grouped_gemm_mxfp8", out, rows, n_out, _OUT[chain.out_fmt], a.device)
     if rows and T:
-        kernel_of()(*args(out))
+        launch(out)
     return out
 
 

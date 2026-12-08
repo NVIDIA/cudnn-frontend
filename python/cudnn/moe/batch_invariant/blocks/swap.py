@@ -1365,7 +1365,7 @@ def swap_tma_producer_loop(
     tTgTok_slice = tTgTok[(None, 0, None, 0)]
     tma_producer.reset()
     tok_producer = tma_producer.clone()  # the same stages, walked again for the token boxes
-    for _k_tile in cutlass.range(0, n_pre, 1, unroll=1):
+    for _ in cutlass.range(0, n_pre, 1, unroll=1):
         handle = tma_producer.acquire_and_advance()
         cute.copy(
             tma_atom_w,
@@ -1381,7 +1381,7 @@ def swap_tma_producer_loop(
                 tma_bar_ptr=handle.barrier,
             )
     cute.arch.griddepcontrol_wait()  # the token rows are the predecessor's
-    for _k_tile in cutlass.range(0, n_pre, 1, unroll=1):
+    for _ in cutlass.range(0, n_pre, 1, unroll=1):
         handle = tok_producer.current_handle()
         cute.copy(
             tma_atom_tok,
@@ -1409,7 +1409,7 @@ def swap_tma_producer_loop(
         peek_empty = cutlass.Boolean(1)
         if k_start < k_tile_cnt:
             peek_empty = tma_producer.try_acquire()
-        for _k_tile in cutlass.range(k_start, k_tile_cnt, 1, unroll=1):
+        for _ in cutlass.range(k_start, k_tile_cnt, 1, unroll=1):
             handle = tma_producer.acquire_and_advance(peek_empty)
             cute.copy(
                 tma_atom_w,
@@ -1486,7 +1486,7 @@ def swap_gather_producer_loop(
         tWgSFW_slice = tWgSFW[(None, work_tile.n_tile, None, work_tile.e)]
     tma_producer.reset()
     tok_producer = tma_producer.clone()
-    for _k_tile in cutlass.range(0, n_pre, 1, unroll=1):
+    for _ in cutlass.range(0, n_pre, 1, unroll=1):
         handle = tma_producer.acquire_and_advance()
         cute.copy(
             tma_atom_w,
@@ -1516,7 +1516,7 @@ def swap_gather_producer_loop(
         sTok_plain,
         [cute.group_modes(gX, 0, 2), cute.group_modes(gI, 0, 2)],
     )
-    for _k_tile in cutlass.range(0, n_pre, 1, unroll=1):
+    for _ in cutlass.range(0, n_pre, 1, unroll=1):
         handle = tok_producer.current_handle()
         cute.copy(
             tma_atom_tok,
@@ -1545,7 +1545,7 @@ def swap_gather_producer_loop(
         peek_empty = cutlass.Boolean(1)
         if k_start < k_tile_cnt:
             peek_empty = tma_producer.try_acquire()
-        for _k_tile in cutlass.range(k_start, k_tile_cnt, 1, unroll=1):
+        for _ in cutlass.range(k_start, k_tile_cnt, 1, unroll=1):
             handle = tma_producer.acquire_and_advance(peek_empty)
             cute.copy(
                 tma_atom_w,

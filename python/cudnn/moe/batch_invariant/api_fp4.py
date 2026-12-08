@@ -41,16 +41,13 @@ from cudnn.moe.batch_invariant import spec as S
 from cudnn.moe.batch_invariant._bf16 import interleave_fc1, padded_rows_bound, permute_plan
 from cudnn.moe.batch_invariant.blocks.epilogue import MXFP4_GEMM2_CHAIN, GroupedEpilogueBlock, Mxfp4Chain, W4A4Chain
 from cudnn.moe.batch_invariant.blocks.epilogue_mx import MxChain
-from cudnn.moe.batch_invariant.pair_fp4 import MXFP4, MXFP4W8A, NVFP4, Fp4Pair
+from cudnn.moe.batch_invariant.pair_fp4 import ALIGN_FP4, MXFP4, MXFP4W8A, NVFP4, Fp4Pair, check_shape_fp4
 from cudnn.moe.batch_invariant.schedule import launch_tile_bound
 from cudnn.moe.batch_invariant.spec_mxfp4 import MX_BLOCK
-from cudnn.moe.batch_invariant.spec_mxfp4w8a import granule_of
 from cudnn.moe.batch_invariant.spec_nvfp4 import CLASS as NV_CLASS
 from cudnn.moe.batch_invariant.spec_nvfp4 import E2M1_MAX, E4M3_MAX, INTERMEDIATES, TE_GS_INV
 
 Fp4Chain = Union[W4A4Chain, Mxfp4Chain, MxChain]
-
-ALIGN_FP4 = 32
 
 
 PATHS = ("dense", "padded")
@@ -84,60 +81,6 @@ def pair_of(chain: GroupedEpilogueBlock) -> Fp4Pair:
     if isinstance(chain, MxChain) and chain.in_fmt in MX_MIXED_FMTS:
         return MXFP4W8A
     raise TypeError(f"not a block-scaled chain of the fp4 pairs: {chain!r}")
-
-
-def check_shape_fp4(
-    pair: Fp4Pair,
-    H: Optional[int],
-    I: int,
-    E: int,
-    k: Optional[int] = None,
-    gated: bool = True,
-    in_fmt: Optional[str] = None,
-) -> None:
-    """The complete acceptance rule of a pair's classes on ``(H, I, E, k)``: ``H`` and ``I`` positive multiples of 32 (16-byte
-    rows of the packed fp4 operands, whole scale blocks) -- and, for the mixed pair on the instruction class ``in_fmt``, of the
-    class's K granule (128 on the SM100 / SM103 class, whose TMA unpacks the e2m1 weight in 128-element runs; ``in_fmt`` None:
-    the 32-element rule alone, the class entering where the device is known) -- ``1 <= E <= 1024``, ``1 <= k <= min(E, 16)``,
-    and the expert weight shapes unsplit by the dense class's chunk rule (the grouped classes take one fold per weight).
-    Everything else about a shape is placement. ``H=None`` checks the rules the layer's configuration fixes (the hidden size
-    enters at the first call). Raises :class:`BatchInvariantUnsupportedError`; the class never routes a shape elsewhere."""
-    from cudnn.moe.batch_invariant.blocks.scheduler import MAX_E
-
-    if in_fmt is not None and (not pair.mixed or in_fmt not in pair.fmts):
-        raise ValueError(f"{pair.name}: no instruction class {in_fmt!r}")
-    gran = granule_of(in_fmt) if in_fmt is not None else ALIGN_FP4
-
-    def bad(what: str, limit: str):
-        raise unsupported(
-            pair.cls,
-            f"{what} (" + (f"H={H}, " if H is not None else "") + f"I={I}, E={E}" + (f", k={k}" if k is not None else "") + ")",
-            limit,
-        )
-
-    if I <= 0 or I % ALIGN_FP4 or (H is not None and (H <= 0 or H % ALIGN_FP4)):
-        bad(
-            f"hidden size {H} / intermediate size {I}" if H is not None else f"intermediate size {I}",
-            f"positive multiples of {ALIGN_FP4} (16-byte rows of the quantized activations and weights)",
-        )
-    if gran != ALIGN_FP4 and (I % gran or (H is not None and H % gran)):
-        bad(
-            f"hidden size {H} / intermediate size {I} on the {in_fmt} class" if H is not None else f"intermediate size {I} on the {in_fmt} class",
-            f"multiples of {gran} (the SM100 / SM103 instruction reads the e2m1 weight through the TMA's unpacking format in " f"{gran}-element runs)",
-        )
-    if not 1 <= E <= MAX_E:
-        bad(f"{E} experts", f"1 <= num_experts <= {MAX_E}")
-    if k is not None and not 1 <= k <= min(E, S.MAX_TOP_K):
-        bad(f"top_k {k}", f"1 <= top_k <= min(num_experts, {S.MAX_TOP_K})")
-    if H is None:
-        return
-    n1 = 2 * I if gated else I
-    fmt = in_fmt if in_fmt is not None else (pair.fmts[0] if pair.mixed else pair.name)
-    if chunks_for(n1, H, fmt) != 1 or chunks_for(H, I, fmt) != 1:
-        bad(
-            "the expert weight shapes",
-            "unsplit expert weights (the dense class would K-split this shape)",
-        )
 
 
 def _require_cuda_pack(pair: Fp4Pair, dev: torch.device) -> None:
@@ -195,7 +138,7 @@ def fp4_global_scales(w: torch.Tensor, name: str, device: Optional[torch.device]
     and cast, and its fp32 magnitudes live alone: never a full-size copy of the experts (CPU-resident and fp32 weights
     included)."""
     dev = w.device if device is None else torch.device(device)
-    amax = torch.stack([w[e].detach().to(device=dev, dtype=torch.bfloat16).to(torch.float32).abs().amax() for e in range(w.shape[0])])
+    amax = torch.stack([w[e].detach().to(device=dev, dtype=torch.bfloat16).abs().amax() for e in range(w.shape[0])]).to(torch.float32)
     gs = _global_scale_of(amax)
     tiny = torch.finfo(torch.float32).tiny
     bad = ~(torch.isfinite(gs) & (gs >= tiny))
@@ -897,6 +840,18 @@ def quantize_rows_mx(x: torch.Tensor, out: Optional[Tuple[torch.Tensor, torch.Te
     return x4, sf.reshape(-1)
 
 
+def _quantize_pair(
+    pair: Fp4Pair,
+    x: torch.Tensor,
+    gs_inv: Union[float, torch.Tensor] = TE_GS_INV,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    if pair.scaled:
+        return quantize_activations(x, gs_inv, out)
+    x4, sf = quantize_rows_mx(x, out)
+    return x4, sf, None
+
+
 def quantize_rows_mapped(
     x: torch.Tensor,
     gs_inv: Union[float, torch.Tensor],
@@ -1112,7 +1067,7 @@ def fused_moe_fp4(
     fused_in = x_rows is not None and scaled and path == "dense" and INPUT_SCATTER == "fused"
     gsi = _gs_inv(gs_inv, dev)
     if x_rows is not None and not fused_in:
-        x4, x_sf, x_pts = pair.quantize(x_rows, gsi)
+        x4, x_sf, x_pts = _quantize_pair(pair, x_rows, gsi)
     explicit1 = config1 is not None  # the caller's record (a gather record is a request for the form)
     if config1 is None or config2 is None:
         ranked1 = config1 is None
@@ -1216,7 +1171,7 @@ def fused_moe_fp4(
         if gather1:
             # the gather form: GEMM1 reads the token rows through the plan's map; a bf16 input is quantized over its T rows
             if x4 is None:
-                x4, x_sf, x_pts = pair.quantize(x_rows, gsi)
+                x4, x_sf, x_pts = _quantize_pair(pair, x_rows, gsi)
             g_a, g_pts = x4, x_pts
             g_sf = x_sf.view(T, H // pair.block) if sf_src == "linear" else x_sf
         else:
@@ -1344,7 +1299,7 @@ def fused_moe_fp4(
         a = grouped_gemm_fp4(
             x_perm4, x_perm_sf, w.w1, w.w1_sf, counts, config1, chain1, in1, pts=x_perm_pts, alpha=alpha1
         )  # fmt: skip
-        a4, a_sf, a_pts = pair.quantize(a, gsi)
+        a4, a_sf, a_pts = _quantize_pair(pair, a, gsi)
         y = grouped_gemm_fp4(
             a4, a_sf, w.w2, w.w2_sf, counts, config2, chain2, in2, pts=a_pts, alpha=alpha2
         )  # fmt: skip

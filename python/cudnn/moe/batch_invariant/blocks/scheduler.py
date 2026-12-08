@@ -347,8 +347,6 @@ class GroupScheduler:
             e = lo
             local = L - self.s_pre[e] * self.n_tiles
             mb = cutlass.max(self.s_pre[e + Int32(1)] - self.s_pre[e], Int32(1))
-            m_block = Int32(0)
-            n_block = Int32(0)
             if cutlass.const_expr(self.raster_m):
                 m_block = local % mb
                 n_block = local // mb
@@ -380,8 +378,6 @@ class GroupScheduler:
                 e = lo
                 local = L - self.s_pre[e] * self.n_tiles
                 mb = self.s_pre[e + Int32(1)] - self.s_pre[e]
-                m_block = Int32(0)
-                n_block = Int32(0)
                 if cutlass.const_expr(self.raster_m):
                     m_block = local % mb
                     n_block = local // mb

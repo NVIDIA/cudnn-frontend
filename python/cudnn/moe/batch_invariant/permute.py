@@ -143,7 +143,7 @@ class PlanKernel:
         hist = smem.allocate_tensor(Int32, cute.make_layout((MAX_E,)), byte_alignment=16)
         s_off = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)
         s_pre = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)
-        s_off_pad = None
+        s_off_pad = s_pre_pad = None
         if cutlass.const_expr(self.dual):
             s_off_pad = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)
             s_pre_pad = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)
@@ -372,7 +372,7 @@ class PlanFinishKernel:
         pre_b = smem.allocate_tensor(Int32, cute.make_layout((MAX_E,)), byte_alignment=16)
         s_off = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)
         s_pre = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)
-        s_off_pad = None
+        s_off_pad = s_pre_pad = None
         if cutlass.const_expr(self.dual):
             s_off_pad = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)
             s_pre_pad = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)

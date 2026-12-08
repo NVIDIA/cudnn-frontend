@@ -604,7 +604,7 @@ def swap_sf_producer_loop(
         peek = Boolean(1)
         if state.count < k_tile_cnt:
             peek = sf_pipeline.producer_try_acquire(state)
-        for _k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+        for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
             sf_pipeline.producer_acquire(state, peek)
             gather_sf_row_padded(
                 sf_atom,

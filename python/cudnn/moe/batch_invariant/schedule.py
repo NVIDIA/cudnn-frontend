@@ -23,10 +23,6 @@ autotuner profiles under ``batch_invariant``.
 """
 
 from __future__ import annotations
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .blocks.epilogue import GroupedEpilogueBlock
 
 import functools
 

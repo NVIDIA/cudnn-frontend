@@ -58,8 +58,11 @@ _OUT_DTYPE = {"bf16": torch.bfloat16, "f32": torch.float32, "e4m3": torch.float8
 def weight_multipliers(w: torch.Tensor) -> torch.Tensor:
     """FlashInfer's per-expert E4M3 multipliers of ``w [E, N, K]``: ``448 / amax`` (1 for an all-zero expert), fp32; an
     expert whose amax is below ``448 / FLT_MAX`` takes the largest finite multiplier, so finite weights never quantize through
-    an infinite multiplier."""
-    amax = w.detach().to(torch.float32).abs().amax(dim=(-1, -2))
+    an infinite multiplier. Reduced in bounded expert chunks in ``w``'s dtype before widening the maxima to fp32 so temporary
+    memory stays bounded instead of materialising full-bank fp32 copies."""
+    expert_bytes = max(1, w[0].numel() * w.element_size())
+    step = max(1, (1 << 20) // expert_bytes)
+    amax = torch.cat([w[i : i + step].detach().abs().amax(dim=(-1, -2)) for i in range(0, w.shape[0], step)]).to(torch.float32)
     if not bool(torch.isfinite(amax).all()):
         raise ValueError(f"{CLASS}: the expert weights must be finite")
     finite_floor = E4M3_MAX / torch.finfo(torch.float32).max
@@ -129,12 +132,15 @@ class MoEWeightsE4M3:
             raise ValueError(f"fc2 {tuple(fc2.shape)} does not match fc1 {tuple(fc1.shape)} (gated={gated})")
         check_shape_e4m3(H, I, E)
         dev = fc1.device
-        w1i = fc1.contiguous() if (interleaved or not gated) else interleave_fc1(fc1)
-        m_w1, m_w2 = weight_multipliers(w1i), weight_multipliers(fc2)
-        # per expert: the vectorised rounding holds several fp32-sized temporaries, so a whole [E, N, K] at once would need
-        # a multiple of the bf16 weights' memory
-        w1q = torch.stack([quantize_e4m3_static(w1i[e], m_w1[e]) for e in range(E)]).contiguous()
-        w2q = torch.stack([quantize_e4m3_static(fc2[e], m_w2[e]) for e in range(E)]).contiguous()
+        m_w1, m_w2 = weight_multipliers(fc1), weight_multipliers(fc2)
+        # Quantize one expert at a time into the preallocated E4M3 tensors so neither a full-bank interleaved BF16 copy nor a
+        # full-bank FP32 temporary is materialised during checkpoint preparation.
+        w1q = torch.empty((E, N1, H), dtype=torch.float8_e4m3fn, device=dev)
+        w2q = torch.empty((E, H, I), dtype=torch.float8_e4m3fn, device=dev)
+        for e in range(E):
+            fc1_e = fc1[e] if (interleaved or not gated) else interleave_fc1(fc1[e : e + 1])[0]
+            w1q[e].copy_(quantize_e4m3_static(fc1_e, m_w1[e]))
+            w2q[e].copy_(quantize_e4m3_static(fc2[e], m_w2[e]))
         m_x = _scale_tensor(hidden_states_scale_global, "hidden_states_scale_global", dev)
         m_inter = _scale_tensor(intermediate_scale_global, "intermediate_scale_global", dev)
         return MoEWeightsE4M3(

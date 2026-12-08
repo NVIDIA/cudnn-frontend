@@ -12,6 +12,8 @@ from cudnn.frost.compiled_cache import compile_cached as compile_cached
 from cudnn.quantize.batch_invariant.blocks import compile_options as compile_options
 from cudnn.quantize.batch_invariant.layout import sanitize_symbol_name as sanitize_symbol_name
 
+__all__ = ["compile_cached", "compile_options", "device_cache", "sanitize_symbol_name"]
+
 
 def device_cache(fn):
     @cache

@@ -491,7 +491,7 @@ class GroupedBlockGemm:
         )
         s_off = storage.group_off.get_tensor(cute.make_layout((MAX_E + 1,)))
         s_pre = storage.group_pre.get_tensor(cute.make_layout((MAX_E + 1,)))
-        s_off_pad = None
+        s_off_pad = s_pre_pad = None
         if cutlass.const_expr(bs and ops.dense_a):
             # the padded (atom-aligned) group offsets: the scale-factor and row-scale positions of the dense rows
             s_off_pad = smem.allocate_tensor(Int32, cute.make_layout((MAX_E + 1,)), byte_alignment=16)
@@ -627,8 +627,6 @@ class GroupedBlockGemm:
             )
         mma_m_in_cluster = block_in_cluster_coord_vmnk[1]
         cta_n_in_cluster = block_in_cluster_coord_vmnk[2]
-        # this CTA's first row inside the cluster tile: the M coordinate's block of the MMA tile's rows, then the pair member's half
-        cta_row_rel = mma_m_in_cluster * Int32(st.mma_tiler[0]) + mma_tile_coord_v * Int32(st.cta_tile_shape_mnk[0])
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
         cute.arch.barrier()  # the group tables are complete
 
@@ -872,7 +870,7 @@ def grouped_tma_producer_loop(
         tBgB_slice = tBgB[(None, work_tile.n_tile, None, work_tile.e)]
         ab_producer.reset()
         peek_empty = ab_producer.try_acquire()
-        for _k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+        for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
             handle = ab_producer.acquire_and_advance(peek_empty)
             cute.copy(
                 tma_atom_a,
@@ -968,7 +966,7 @@ def grouped_blockscaled_producer_loop(
         tBgSFB_slice = tBgSFB[(None, sfb_n, None, e)]
         ab_producer.reset()
         peek_empty = ab_producer.try_acquire()
-        for _k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+        for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
             handle = ab_producer.acquire_and_advance(peek_empty)
             cute.copy(
                 tma_atom_a,

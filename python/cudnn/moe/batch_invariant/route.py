@@ -253,7 +253,7 @@ def route_token(
                 g = nan
             gsc.append(g)
         gtaken = Int32(0)
-        for _r in cutlass.range_constexpr(topk_group):
+        for _ in cutlass.range_constexpr(topk_group):
             bgv = neg_inf
             bgj = Int32(0x7FFFFFFF)
             for j in cutlass.range_constexpr(n_group):
@@ -282,7 +282,7 @@ def route_token(
     taken = Int32(0)
     sel_e = []
     sel_w = []
-    for _r in cutlass.range_constexpr(k):
+    for _ in cutlass.range_constexpr(k):
         bv = neg_inf
         bi = Int32(0x7FFFFFFF)
         for i in cutlass.range_constexpr(P):

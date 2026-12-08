@@ -311,6 +311,42 @@ def test_nvfp4_global_scales():
 
 
 @pytest.mark.L0
+def test_fp8_weight_calibration_bounded_memory():
+    g = torch.Generator().manual_seed(2208)
+    fc1 = torch.randn(32, 512, 256, generator=g, dtype=torch.bfloat16).cuda()
+    fc2 = torch.randn(32, 256, 256, generator=g, dtype=torch.bfloat16).cuda()
+    fc1[0].zero_()
+    fc1[1].fill_(torch.finfo(torch.bfloat16).tiny)
+
+    def peak_temp_bytes(n_experts: int):
+        w1_sub, w2_sub = fc1[:n_experts], fc2[:n_experts]
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        packed = cudnn.ops.prepare_batch_invariant_moe_weights(
+            w1_sub, w2_sub, recipe="fp8_per_tensor", hidden_states_scale_global=2.0, intermediate_scale_global=1.5
+        )
+        retained = torch.cuda.memory_allocated() - base
+        temp_overhead = torch.cuda.max_memory_allocated() - base - retained
+        return packed, temp_overhead
+
+    _, temp_8 = peak_temp_bytes(8)
+    packed_32, temp_32 = peak_temp_bytes(32)
+    # Full-bank FP32 abs/interleave temporaries would grow by ~24 MiB from E=8 to E=32; bounded per-expert calibration stays flat.
+    assert temp_32 < 4 * 1024 * 1024 and (temp_32 - temp_8) < 2 * 1024 * 1024, (temp_8, temp_32)
+
+    for e in (0, 1, 7, 31):
+        single = cudnn.ops.prepare_batch_invariant_moe_weights(
+            fc1[e : e + 1], fc2[e : e + 1], recipe="fp8_per_tensor", hidden_states_scale_global=2.0, intermediate_scale_global=1.5
+        )
+        assert_bitwise(
+            {"w1q": packed_32.w1q[e], "w2q": packed_32.w2q[e], "s_w1": packed_32.s_w1[e : e + 1], "s_w2": packed_32.s_w2[e : e + 1]},
+            {"w1q": single.w1q[0], "w2q": single.w2q[0], "s_w1": single.s_w1, "s_w2": single.s_w2},
+            f"fp8 per-expert calibration expert {e}",
+        )
+
+
+@pytest.mark.L0
 def test_routing_and_input_validation(monkeypatch):
     x, w1, w2, ids, scales = make_inputs()
     w = prepare("bf16", w1, w2)

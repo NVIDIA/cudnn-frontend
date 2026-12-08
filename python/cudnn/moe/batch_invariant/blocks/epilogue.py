@@ -770,7 +770,7 @@ def grouped_epilogue_loop(
     staged = sC is not None and cta_v is not None and out_dt.width in (8, 16)
     tn = st.mma_tiler[1]
     cta_m = st.cta_tile_shape_mnk[0]
-    epi_m = epi_n = CH = RS = SM = SN = 1  # (stable Python types on both paths of the static branch)
+    epi_m = CH = SM = SN = 1  # (stable Python types on both paths of the static branch)
     N_out = N
     if cutlass.const_expr(staged):
         epi_m, epi_n = cute.size(epi_tile[0]), cute.size(epi_tile[1])
