@@ -45,6 +45,7 @@ from cutlass.cute.runtime import make_fake_compact_tensor
 from cutlass.cute.runtime import make_fake_stream
 from cuda.bindings import driver as _cuda
 from cutlass.cute.arch import clc as cute_clc
+from cudnn.frost.pdl import graph_pdl_default
 
 # Tile config: CONFIG_sm100_128x256x128_128x256x32_cluster2x1_2ctamma
 mma_inst_shape_mnk = (256, 256, 16)
@@ -236,7 +237,7 @@ _cta_group_shift = cta_group.bit_length() - 1
 CLC_SCHED_STAGES = PARAMS.clc_stages
 
 # Programmatic Dependent Launch (PDL, sm_90+).
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 # Double-buffer for the TMA-store epilogue path.
 EPI_SMEM_STAGES = 2

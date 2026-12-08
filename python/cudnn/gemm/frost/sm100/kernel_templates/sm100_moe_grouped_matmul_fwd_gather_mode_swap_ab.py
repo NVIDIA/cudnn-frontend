@@ -45,6 +45,7 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor
 from cutlass.cute.runtime import make_fake_stream
 from cuda.bindings import driver as _cuda
+from cudnn.frost.pdl import graph_pdl_default
 
 
 # A TMA tensormap is 128 bytes = 16 int64 qwords.
@@ -91,7 +92,7 @@ SCHED_BCAST_STAGES = 2
 SCHED_SLOT_WORDS = 8
 
 # Programmatic Dependent Launch (PDL, sm_90+).
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 # Double-buffer for the TMA-store epilogue path.
 EPI_SMEM_STAGES = 2

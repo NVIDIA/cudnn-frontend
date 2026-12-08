@@ -49,6 +49,7 @@ from cutlass.cute.runtime import make_fake_stream
 from cuda.bindings import driver as _cuda
 
 from cudnn.gemm.frost.tile_helpers import moe_gather_row
+from cudnn.frost.pdl import graph_pdl_default
 
 
 @cute.jit
@@ -167,7 +168,7 @@ SCHED_STAGES = 2
 SCHED_BCAST_STAGES = 2
 SCHED_SLOT_WORDS = 8
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 EPI_SMEM_STAGES = 2
 EPI_SYNC_BAR_ID = 1
 TMEM_ALLOC_BARRIER_ID = 2

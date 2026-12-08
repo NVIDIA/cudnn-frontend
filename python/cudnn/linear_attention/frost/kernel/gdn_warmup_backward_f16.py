@@ -43,8 +43,9 @@ from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_ch
 from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, gen_interval_items, order_body
 from ..common.tail import gate_body
 from . import gdn_bprop_f16, gdn_bprop_summary_f16, gdn_chain_backward_f16, gdn_recompute_f16, gdn_tinv_f16, gdp_bprop_v64_f16
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 warmup_backward_cache = {}
 
 TAIL_BUFFERS = (

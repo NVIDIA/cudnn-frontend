@@ -42,8 +42,9 @@ from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, gen_
 from ..common.tail import gate_body
 from ..common.state_snapshot import snapshot_states
 from . import gdn2_bprop_f16, gdn2_bprop_summary_f16, gdn2_chain_backward_f16, gdn2_recompute_f16, gdn2_summary_f16
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 TAIL_BUFFERS = (
     "beta_recompute",

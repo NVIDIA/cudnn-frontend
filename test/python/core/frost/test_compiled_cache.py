@@ -39,10 +39,23 @@ def test_manifest_names_every_dependency_and_is_deterministic():
         "compute_capability",
         "sm_count",
         "l2_bytes",
+        "pdl",
     ):
         assert field in m and isinstance(m[field], str) and m[field], field
     assert m["schema"] == cc._SCHEMA and m["cudnn_frontend"] == cudnn.__version__
     assert cc.environment_manifest() == m  # same process, same answer
+
+
+def test_manifest_separates_the_pdl_opt_out(monkeypatch):
+    """Kernel modules read the PDL opt-out when they load, so a kernel compiled under it must not serve a process without it."""
+    from cudnn.frost.pdl import ENV_DISABLE
+
+    monkeypatch.delenv(ENV_DISABLE, raising=False)
+    on = cc.environment_manifest(portable=True)
+    monkeypatch.setenv(ENV_DISABLE, "1")
+    off = cc.environment_manifest(portable=True)
+    assert on["pdl"] != off["pdl"]
+    assert {k: v for k, v in on.items() if k != "pdl"} == {k: v for k, v in off.items() if k != "pdl"}
 
 
 def test_portable_manifest_keeps_only_what_every_object_depends_on(monkeypatch):

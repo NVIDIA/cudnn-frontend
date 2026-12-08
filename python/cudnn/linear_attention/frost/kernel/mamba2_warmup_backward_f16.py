@@ -43,8 +43,9 @@ from ..common.piece_chain import CHAIN_THREADS, dtype_name, launch_scalar_state_
 from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, gen_interval_items, order_body
 from ..common.tail import gate_body
 from . import mamba2_bprop_f16, mamba2_bprop_summary_f16, mamba2_chain_backward_f16, mamba2_recompute_f16
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 TAIL_BUFFERS = (
     "cu_pieces",

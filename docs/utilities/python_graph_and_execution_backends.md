@@ -777,6 +777,17 @@ remaining linear-attention `chunk_*` launchers, the SDPA adapters' `_dot_fn` /
 `_reduce_fn` / `_setup_fn` helpers): a key for them has to spell the traced
 tensors' dtype, rank and dynamic marks; same hook once it does.
 
+### Programmatic dependent launch
+
+A python-engine kernel launched with programmatic dependent launch (PDL) may start
+before its predecessor on the stream finishes. Every such kernel issues
+`griddepcontrol.wait` before its first global read or write, on every warp role.
+`CUDNN_FRONTEND_DISABLE_PDL=1` launches all of them plainly, both the graph-API plans
+and the families that launch with PDL unconditionally (GEMM, convolution, linear
+attention, SDPA backward chains). It is read when a plan is built or a kernel module
+is loaded, so set it before the process builds a plan. The compiled-plan cache keys
+on it.
+
 ### Serializing a python-engine plan
 
 `serialize()` / `deserialize()` keep their classic signatures and follow the
