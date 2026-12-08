@@ -79,7 +79,7 @@ FLAVOR_TILES = {
 MULTI_Q_GEOMETRY = {
     D128_FLAVOR: (128, 2, True),
     D192_FLAVOR: (64, 2, True),
-    D256_FLAVOR: (64, 2, False),
+    D256_FLAVOR: (64, 2, True),
 }
 # Native-range floor per flavor, in the engine row's d_envelope_floors vocabulary: D128
 # serves head dims in (127, 128], i.e. exactly (128, 128). D512 has no template floor: it

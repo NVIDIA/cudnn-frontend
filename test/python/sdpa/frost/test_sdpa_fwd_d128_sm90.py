@@ -51,7 +51,7 @@ _L0_STRIDE = frozenset({("t1-tl-mha", 2), ("t1-tl-mha", 3), ("t8-br-gqa", 2), ("
 _L0_CLAIM = frozenset({"t8-br-gqa", "t32-tl-gqa"})
 # pc1-causal and pw-causal-bias carry the claim ring's and the bias slots' release-dependence pins; the wide-head cases are
 # the only register and spill gate of their geometries.
-_L0_SASS = frozenset({"pc1-causal", "pw-causal-bias", "d192-ov", "d256-v1"})
+_L0_SASS = frozenset({"pc1-causal", "pw-causal-bias", "d192-ov", "d256-ov"})
 _L0_WATCHDOG = frozenset({"pa"})
 
 
@@ -2029,10 +2029,11 @@ _SASS_CASES = {
     "d192-ov": ("ov", True),
     "d256-v1": ("v1", True),
     "d256-ov": ("ov", True),
+    "d256-pa-dense": ("pa", False),
 }
-# The wide-head geometries (config_sm90.MULTI_Q_GEOMETRY) on the probe's causal body: each shipped record (D192 overlapped,
-# D256 v1) at L0, and D256's overlapped loop. Held to the rules every case is held to; no body counts are pinned.
-_SASS_DIMS = {"d192-ov": (192, 192), "d256-v1": (256, 256), "d256-ov": (256, 256)}
+# The wide-head geometries (config_sm90.MULTI_Q_GEOMETRY) on the probe's causal body: each shipped record (the overlapped
+# loop) at L0, and D256's v1 loop and persistent dense loop (its O stages in Q, which it releases after the O store). Held to the rules every case is held to; no body counts are pinned.
+_SASS_DIMS = {"d192-ov": (192, 192), "d256-v1": (256, 256), "d256-ov": (256, 256), "d256-pa-dense": (256, 256)}
 # The bias records (has_bias, the bias in the probe's bf16): the one-tile kernels and the persistent loop's dense and
 # paired-walk bodies on the probe's shapes, each held to the rules every case is held to and to the bias slots' Rule 11
 # rendering pin (_assert_bias_release_rendering). A bias record keeps the static schedules (no claim counter).
