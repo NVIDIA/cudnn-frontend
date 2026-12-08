@@ -15,12 +15,12 @@ SM90_DSL_FLOOR = (4, 8, 0)
 
 
 class SdpaBwdDslSm90(SdpaBwdDsl):
-    """Dense compact-BSHD MHA / GQA / MQA at D64 / D128 / D_QK 192 with D_V 128 on cc 9.0: unmasked or causal in either
-    alignment, BF16 / FP16.
+    """Dense MHA / GQA / MQA at D64 / D128 / D_QK 192 with D_V 128 on cc 9.0, in any non-overlapping B/H/S stride order:
+    unmasked or causal in either alignment, BF16 / FP16.
 
-    The key-owner kernel accumulates dK / dV in registers and adds its dQ partials in a fixed per-query-tile turn
-    order, so every request, deterministic or not, runs the same bitwise-repeatable chain; the workspace holds the
-    FP32 dQ accumulator, the delta rows and the turn counters.
+    The key-owner kernel accumulates dK / dV in registers and adds each step's dQ into an FP32 accumulator; a
+    deterministic request adds them in a fixed per-query-tile turn order (bitwise repeatable), the default request as
+    they are staged. The workspace holds the FP32 dQ accumulator, the delta rows and the turn counters.
     """
 
     _NAME = "sdpa_bwd_sm90"

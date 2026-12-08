@@ -29,9 +29,9 @@ Three launches serve every graph:
    rows. Its two consumer warpgroups recompute `S^T` and `dP^T`, keep `P^T` and `dS^T` in registers as the
    A operands of `dV += P^T dO` and `dK += dS^T Q`, and stage `dS^T` in shared memory. Once both halves are
    staged, each warpgroup contracts all 128 key rows into whole 64-column slabs of the step's fp32 `dQ`
-   (slab `s` goes to warpgroup `s % 2`), so no partial is folded. A relay warp adds the step's dQ into the fp32 accumulator
-   with a TMA reduction once the query tile's turn counter reaches the key tile index, so every query tile
-   accumulates its key tiles in index order. Tickets hand out key tiles in CTA start order, so a CTA only
+   (slab `s` goes to warpgroup `s % 2`), so no partial is folded. A relay warp adds the step's dQ into the fp32 accumulator with a TMA reduction; under
+   `use_deterministic_algorithm=True` it first waits until the query tile's turn counter reaches the key tile index,
+   so every query tile accumulates its key tiles in index order. Tickets hand out key tiles in CTA start order, so a CTA only
    ever waits for CTAs that are already running; causal CTAs walk the query tiles from the sequence end
    down to their diagonal, unmasked CTAs walk them upward, and the query heads of a group interleave
    inside the walk. Consecutive CTAs take consecutive key tiles of one head, so the CTAs resident together share
@@ -40,8 +40,10 @@ Three launches serve every graph:
    shared-memory budget;
 3. the **dQ cast** from the fp32 accumulator to the output type.
 
-Every reduction has a fixed summation order, so repeated executions return identical bits;
-`use_deterministic_algorithm=True` and the default request run the same chain. The workspace holds the
+With `use_deterministic_algorithm=True` every reduction has a fixed summation order, so repeated executions
+return identical bits. The default request adds each step's dQ as soon as it is staged, without the turn wait, as the
+backend's default does: dK and dV still repeat bitwise (each key tile owns its rows), dQ's last bits may vary between
+runs. The workspace holds the
 fp32 dQ accumulator and the fp32 delta rows over the 128-row-rounded `S_q`, then one int32 turn counter
 per (batch, query head, 64-row query tile) and one ticket per (batch, query head)
 (`d128_contract.relay_workspace_layout`); always query the plan's size. Repeatability and batch

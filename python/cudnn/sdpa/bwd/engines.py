@@ -2704,8 +2704,8 @@ def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[
 def _sm90_spec() -> EngineSpec:
     """Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the ordered dQ relay (cc 9.0 only).
 
-    Every request runs the same ordered chain, so the row claims ``deterministic`` for free. Offered by default behind the
-    backend (``heuristics.TRAIL_ONLY_ROWS``).
+    A deterministic request compiles the relay that orders the dQ adds per query tile; the default request adds them as
+    staged. Offered by default behind the backend (``heuristics.TRAIL_ONLY_ROWS``).
     """
     return EngineSpec(
         name="sdpa_bwd_sm90",

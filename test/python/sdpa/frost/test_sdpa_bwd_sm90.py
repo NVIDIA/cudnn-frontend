@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the ordered dQ relay, its selection, workspace, numerics
-and replay."""
+"""Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the dQ relay (ordered under
+use_deterministic_algorithm), its selection, workspace, numerics and replay."""
 
 from types import SimpleNamespace
 
@@ -200,6 +200,26 @@ def test_chain_matches_fp64(dt, d, causal, hq, hkv, sq, sk):
 
 
 @requires_hopper
+@pytest.mark.parametrize(
+    "d,causal,hq,hkv,sq,sk",
+    [(64, True, 4, 2, 1024, 1024), (128, False, 3, 3, 257, 385), (128, True, 8, 1, 640, 640), (_WIDE, True, 4, 2, 513, 513)],
+    ids=["d64-causal-gqa", "d128-dense-tail", "d128-mqa8-causal", "d192x128-causal-gqa"],
+)
+def test_default_request_matches_fp64_with_repeatable_dk_dv(d, causal, hq, hkv, sq, sk):
+    """Without use_deterministic_algorithm the dQ adds land as staged, so only dQ's summation order varies: dK and dV are
+    owned per key tile and repeat bitwise; all three match fp64."""
+    case = _case(torch.bfloat16, d, causal, 2, hq, hkv, sq, sk, deterministic=False)
+    first = {name: case.tensors[name].clone() for name in ("dk", "dv")}
+    for name in ("dq", "dk", "dv"):
+        case.tensors[name].fill_(float("nan"))
+    case.graph.execute(case.pack, case.workspace)
+    torch.cuda.synchronize()
+    _check_case(case)
+    for name, expected in first.items():
+        assert torch.equal(case.tensors[name].contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)), f"{name} changed across executions"
+
+
+@requires_hopper
 @pytest.mark.parametrize("sq", [128, 129, 133])
 def test_d192_cast_at_the_scratch_row_boundary(sq):
     """D192 casts five 24-lane rows per block, so the grid runs past the last row; one head and batch put the scratch's end there.
@@ -228,9 +248,8 @@ def test_bottom_right_and_top_left_at_the_same_geometry():
 
 @requires_hopper
 @pytest.mark.parametrize("bottom_right", [False, True], ids=["top-left", "bottom-right"])
-@pytest.mark.parametrize("deterministic", [True, False])
-def test_both_requests_take_the_chain_bitwise(deterministic, bottom_right):
-    case = _case(torch.bfloat16, 128, True, 2, 4, 2, 640, 833 if bottom_right else 640, deterministic=deterministic, bottom_right=bottom_right)
+def test_deterministic_request_replays_bitwise(bottom_right):
+    case = _case(torch.bfloat16, 128, True, 2, 4, 2, 640, 833 if bottom_right else 640, deterministic=True, bottom_right=bottom_right)
     expected_bits = {name: case.tensors[name].clone() for name in ("dq", "dk", "dv")}
     stream = torch.cuda.Stream()
     graph = torch.cuda.CUDAGraph()
@@ -367,7 +386,9 @@ def test_runtime_scale_changes_between_executes(d):
     tensors, _, keep = _tensors(dt, d, True, b, hq, hkv, sq, sk)
 
     def build(scale):
-        graph, refs, outputs = _build_graph(b=b, hq=hq, hkv=hkv, sq=sq, skv=sk, d=dqk, d_v=dv, dt=dt, use_causal_mask=True, scale=scale)
+        graph, refs, outputs = _build_graph(
+            b=b, hq=hq, hkv=hkv, sq=sq, skv=sk, d=dqk, d_v=dv, dt=dt, use_causal_mask=True, scale=scale, use_deterministic_algorithm=True
+        )
         select_engine(graph, _ENGINE)
         graph.check_support()
         graph.build_plans()

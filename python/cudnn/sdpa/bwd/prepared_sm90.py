@@ -62,7 +62,8 @@ def compile_plan(api):
     if api.is_causal:
         diagonal_offset = api.s_k_max - api.s_q_max if api.causal_bottom_right else 0
     with torch.cuda.device(device):
-        entry = compile_host(tuple(geometry), regions, dtype, diagonal_offset, api.h_q // api.h_kv)
+        # a deterministic request orders the dQ adds; otherwise they land as staged, as the backend's default does
+        entry = compile_host(tuple(geometry), regions, dtype, diagonal_offset, api.h_q // api.h_kv, ordered=bool(api.deterministic))
     fn = positional_entry(entry)
     if fn is None:
         raise NotImplementedError("sdpa_bwd_sm90 requires a positional tvm-ffi entry")
