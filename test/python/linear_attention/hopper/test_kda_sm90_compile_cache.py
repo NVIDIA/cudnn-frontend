@@ -31,8 +31,8 @@ def test_compile_count(monkeypatch):
 
 @pytest.mark.parametrize(
     "batches",
-    [[(1, 15), (3, 14), (16, 17), (2, 63)], [(513,), (545,)]],
-    ids=["ragged-single-segment", "single-sequence-four-segments"],
+    [[(1, 15), (3, 14), (16, 17), (2, 63)], [(513,), (545,)], [(8193,), (8177,)]],
+    ids=["ragged-single-segment", "single-sequence-four-segments", "split-prep-shrinking-grid"],
 )
 def test_reuse_across_ragged_totals(monkeypatch, batches):
     from cudnn.linear_attention.hopper.kernel import kda_prefill_sm90 as kda
