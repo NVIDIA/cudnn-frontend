@@ -20,6 +20,7 @@ Example (pass torch tensors directly):
 """
 
 import atexit
+import contextvars
 from contextlib import ExitStack, nullcontext
 import ctypes
 from dataclasses import dataclass
@@ -70,6 +71,10 @@ def _default_backend_handle() -> int:
     return to_backend_handle(_default_handle(ambient_device()))
 
 
+# Set inside _device_scope, so a nested planning step (each facts lookup) reuses the scope instead of re-querying the driver.
+_IN_DEVICE_SCOPE: contextvars.ContextVar = contextvars.ContextVar("cudnn_pygraph_in_device_scope", default=False)
+
+
 def _device_scope(handle: Any, stream: Any = None):
     """Scope device facts and JIT builds to ``handle``'s GPU (no device scope without a handle) and
     to the green-context partition of ``stream`` (default: the handle's, else the caller's)."""
@@ -78,6 +83,7 @@ def _device_scope(handle: Any, stream: Any = None):
 
     device = getattr(handle, "device", None)
     scope = ExitStack()
+    scope.callback(_IN_DEVICE_SCOPE.reset, _IN_DEVICE_SCOPE.set(True))
     if device is not None:
         scope.enter_context(build_device(device.ordinal))
     try:
@@ -387,7 +393,7 @@ class pygraph:
         self._reserved_uids: set = set()  # user-specified uids _alloc_uid must skip
         self._ambiguous_names: set = set()  # duplicate labels: excluded from the name index
         self._candidates: Optional[List["BaseEngine"]] = None  # manifest matches + registered
-        self._facts: Dict[Any, Any] = {}  # analyzer callable -> its record; see _facts_for()
+        self._facts: Dict[Any, Any] = {}  # analyzer (and SM partition) -> its record; see _facts_for()
         self._backend_declined: Optional[Exception] = None  # why the backend has no entries
         self._backend_entries: Optional[List[Any]] = None  # backend_plan_entries(), once
         self._backend_mode_spans: List[Any] = []  # (mode, lo, hi) over the C++ plan list
@@ -1325,7 +1331,7 @@ class pygraph:
         (an execute-supplied handle)."""
         from .frost.device import build_scope_device
 
-        if build_scope_device() is not None:
+        if build_scope_device() is not None or _IN_DEVICE_SCOPE.get():
             return nullcontext()
         return _device_scope(self._handle)
 
@@ -1390,20 +1396,31 @@ class pygraph:
                 self._facts_for(analyzer)
 
     def _facts_for(self, analyzer):
-        """The record ``analyzer`` produced for this graph, computing it once.
+        """The record ``analyzer`` produced for this graph, computing it once per SM partition.
 
         Keyed by the analyzer itself so the ranking and the engine reach ONE
         record with no name to keep in sync -- two extractions of a graph is
-        how a feature vector drifts from what the kernel does.
+        how a feature vector drifts from what the kernel does. Always computed
+        in the planning scope, and keyed by its green-context partition: a
+        caller that reaches the facts first (``key()`` lowering runs the backend
+        guards) must not fix the SM count the ranking sees.
         """
-        if not self._frozen:
-            # Still mutable (a direct engine probe before planning): answer, but
-            # do not remember. Memoizing a graph that can still change is what
-            # made facts go stale across two validate() calls.
-            return analyzer(self)
-        if analyzer not in self._facts:
-            self._facts[analyzer] = analyzer(self)
-        return self._facts[analyzer]
+        from .frost.device import build_scope_partition, current_device
+
+        with self._planning_scope():
+            if not self._frozen:
+                # Still mutable (a direct engine probe before planning): answer, but
+                # do not remember. Memoizing a graph that can still change is what
+                # made facts go stale across two validate() calls.
+                return analyzer(self)
+            try:
+                partition = build_scope_partition(current_device())
+            except (NotImplementedError, RuntimeError):  # no visible device
+                partition = None
+            key = analyzer if partition is None else (analyzer, int(partition.context), partition.sm_count)
+            if key not in self._facts:
+                self._facts[key] = analyzer(self)
+            return self._facts[key]
 
     def _unlowerable_node(self) -> Optional[Node]:
         """The first node with no C++ lowering, or None when the whole graph has one.

@@ -184,3 +184,54 @@ def test_a_plan_planned_in_a_green_context_sizes_itself_to_the_partition():
     # B stays free: every probe CTA (one per SM of B) starts before the plan on A ends.
     late = [s for s in starts if s >= t1]
     assert not late, f"{len(late)} of {sms_b} probe CTAs on the other partition waited for the plan ({(t1 - t0) / 1e3:.0f} us)"
+
+
+def _dense_graph():
+    dt = cudnn.data_type.BFLOAT16
+    g = cudnn.pygraph(io_data_type=dt, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    b, h, s = 2, 8, 1024
+    q, k, v = (g.tensor(dim=[b, h, s, D], stride=[s * h * D, D, h * D, 1], data_type=dt, name=n) for n in "qkv")
+    o, _ = g.sdpa(q=q, k=k, v=v, generate_stats=False, attn_scale=1.0 / math.sqrt(D), use_causal_mask=True)
+    o.set_output(True).set_dim([b, h, s, D]).set_stride([s * h * D, D, h * D, 1])
+    return g
+
+
+@pytest.mark.parametrize("key_first", ["no_key", "key_in_partition", "key_on_whole_device"])
+def test_the_ranking_sees_the_partition_whatever_reached_the_facts_first(monkeypatch, key_first):
+    """``key()`` lowers the graph, and the backend guards read the family facts there: the ranking on A must still see A's SMs."""
+    from cudnn.engines import manifest
+
+    seen = []
+    resolve = manifest.resolve_heuristics
+
+    def spying(family):
+        recommend = resolve(family)
+        if recommend is None:
+            return None
+
+        def recorded(kind, facts, offered):
+            seen.append(facts.device_sm_count)
+            return recommend(kind, facts, offered)
+
+        return recorded
+
+    monkeypatch.setattr(manifest, "resolve_heuristics", spying)
+    torch.cuda.init()
+    partitions = _complementary_partitions(torch.cuda.current_device())
+    _, stream_a, sms_a = partitions[0]
+    try:
+        g = _dense_graph()
+        g.validate()
+        if key_first == "key_on_whole_device":
+            g.key()
+        with torch.cuda.stream(stream_a):
+            if key_first == "key_in_partition":
+                g.key()
+            g.build_operation_graph()
+            g.create_execution_plans([cudnn.heur_mode.A])
+        assert len(g.plans) > 0
+    finally:
+        torch.cuda.synchronize()
+        for green, _, _ in partitions:
+            _ck(drv.cuGreenCtxDestroy(green))
+    assert seen and set(seen) == {sms_a}

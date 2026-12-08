@@ -266,6 +266,20 @@ class DeviceInfo:
         return f"DeviceInfo(cuda:{self.ordinal})"
 
 
+# Green contexts and cuCtxGetDevResource first ship in the CUDA 12.4 driver.
+_GREEN_CONTEXT_DRIVER_VERSION = 12040
+
+
+@functools.lru_cache(maxsize=None)
+def _has_green_contexts() -> bool:
+    """The bindings expose cuCtxGetDevResource and the loaded driver is new enough to serve it."""
+    drv = _driver()
+    if drv is None or not hasattr(drv, "cuCtxGetDevResource"):
+        return False
+    err, version = drv.cuDriverGetVersion()
+    return int(err) == 0 and int(version) >= _GREEN_CONTEXT_DRIVER_VERSION
+
+
 class ExecutionPartition(NamedTuple):
     """The SMs work launched in ``context`` may use on ``device``: a green context's partition, or the
     whole device. ``context`` is the ``CUcontext`` (None for the whole device)."""
@@ -286,7 +300,7 @@ def execution_partition(stream, device: int) -> ExecutionPartition:
     device = int(device)
     whole = ExecutionPartition(device, None, device_info(device).sm_count)
     drv = _driver()
-    if drv is None or not hasattr(drv, "cuCtxGetDevResource"):
+    if drv is None or not _has_green_contexts():
         return whole
     stream = 0 if stream is None else int(stream)
     if stream not in _default_streams():
@@ -297,7 +311,12 @@ def execution_partition(stream, device: int) -> ExecutionPartition:
             return whole
     if int(err) != 0 or not int(ctx):
         return whole
-    resource = _ck(*drv.cuCtxGetDevResource(ctx, drv.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM))
+    try:
+        err, resource = drv.cuCtxGetDevResource(ctx, drv.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM)
+    except RuntimeError:  # the bindings know the entry point but the loaded driver lacks it
+        return whole
+    if int(err) != 0:
+        return whole
     count = int(resource.sm.smCount)
     return whole if count >= whole.sm_count else ExecutionPartition(device, ctx, count)
 
