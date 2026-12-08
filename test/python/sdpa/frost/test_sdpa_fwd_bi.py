@@ -2019,11 +2019,11 @@ def test_nvfp4_kv_default_heuristics_numerics():
 _TH_MAX = 4 * 1.0123
 
 
-def _th_problem(d, kv_dtype=torch.float8_e4m3fn, unit=False, seed=2468):
+def _th_problem(d, kv_dtype=torch.float8_e4m3fn, unit=False, seed=2468, lengths=LENGTHS):
     """``_problem``'s requests plus per-key K and V scales ``[n, H_kv, 1]`` FP32 (spread over 2^-2 .. 2^2, not powers of two)."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
     out = []
-    for q, k, v in _problem(torch.bfloat16, d, kv_dtype=kv_dtype):
+    for q, k, v in _problem(torch.bfloat16, d, lengths=lengths, kv_dtype=kv_dtype):
         n = q.shape[0]
         scales = [
             torch.ones(n, H_KV, 1, device="cuda") if unit else torch.exp2(torch.rand(n, H_KV, 1, generator=gen, device="cuda") * 4 - 2) * 1.0123
@@ -2170,13 +2170,15 @@ def _paged_thd_graph(fmt, monkeypatch):
     with no plan requested yet."""
     graphs = []
     monkeypatch.setattr(sys.modules[__name__], "_plans", lambda g, bi=True: graphs.append(g) or range(0))
-    d = 128
+    monkeypatch.setattr(sys.modules[__name__], "_Run", lambda *args: None)
+    d, lengths = 128, (4096, 2050)
+    segments = [(0, 4096 - 17, 4096), (1, 2050 - 18, 2050)]
     if fmt == "nvfp4":
-        reqs = _nvfp4_problem(d)
-        _nvfp4_dense(reqs, [(0, 1100 - 17, 1100), (1, 517 - 18, 517)], d, page=64, bi=False, thd=True)
+        _nvfp4_dense(_nvfp4_problem(d, lengths=lengths), segments, d, page=64, bi=False, thd=True)
     else:
-        reqs = _th_problem(d) if fmt == "fp8_per_key" else _problem(torch.bfloat16, d, kv_dtype=torch.float8_e4m3fn)
-        _thd(reqs, [(0, 1100 - 17, 1100), (1, 517 - 18, 517)], d, torch.bfloat16, page=64, descale=None if fmt == "fp8_per_key" else _DESCALE, bi=False)
+        per_key = fmt == "fp8_per_key"
+        reqs = _th_problem(d, lengths=lengths) if per_key else _problem(torch.bfloat16, d, lengths=lengths, kv_dtype=torch.float8_e4m3fn)
+        _thd(reqs, segments, d, torch.bfloat16, page=64, descale=None if per_key else _DESCALE, bi=False)
     (g,) = graphs
     g.validate()
     g.build_operation_graph()
@@ -2188,24 +2190,23 @@ def _paged_thd_graph(fmt, monkeypatch):
 @pytest.mark.parametrize("fmt", ["fp8", "fp8_per_key", "nvfp4"])
 def test_device_split_count_declined_for_kv_side_scales(fmt, monkeypatch):
     """SPLIT_KV_RUNTIME (the THD split count chosen on the device) serves paged D128 THD over FP8 K/V with per-tensor
-    descales. NVFP4 and per-key-scale K/V keep a compile-time count: the pinned knob is declined while plans are ranked,
-    and the default plans never carry it."""
+    descales. NVFP4 and per-key-scale K/V keep a compile-time count: their default plans split with a compiled count, and
+    the pinned knob is declined before anything is compiled."""
     from cudnn.engines.manifest import family_for
 
     g = _paged_thd_graph(fmt, monkeypatch)
     g.create_execution_plans([cudnn.heur_mode.A])
-    side_scales = fmt != "fp8"
-    if side_scales:
-        for i in range(len(g.plans)):
-            assert not g.get_engine_and_knobs_at_index(i)[1].get(cudnn.knob_type.SPLIT_KV_RUNTIME, 0), g.get_plan_name_at_index(i)
+    knobs = [g.get_engine_and_knobs_at_index(i)[1] for i in range(len(g.plans))]
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    runtime = [k.get(cudnn.knob_type.SPLIT_KV_RUNTIME, 0) for k in knobs]
+    if fmt == "fp8":
+        assert any(runtime), names
+        return
+    assert not any(runtime), names
+    assert any(k.get(cudnn.knob_type.SPLIT_KV, 1) > 1 for k in knobs), names
     eid = family_for(g).offered_ids()["sdpa_fwd_sm100_d128_single_q"]
-    pinned = {cudnn.knob_type.SPLIT_KV: 2, cudnn.knob_type.SPLIT_KV_RUNTIME: 1}
-    if side_scales:
-        with pytest.raises(Exception, match="SPLIT_KV_RUNTIME"):
-            g.create_execution_plan(eid, pinned)
-            g.select_plan(g.get_execution_plan_count() - 1)
-            g.check_support()
-    else:
-        g.create_execution_plan(eid, pinned)
+    with pytest.raises(Exception, match="SPLIT_KV_RUNTIME"):
+        g.create_execution_plan(eid, {cudnn.knob_type.SPLIT_KV: 2, cudnn.knob_type.SPLIT_KV_RUNTIME: 1})
         g.select_plan(g.get_execution_plan_count() - 1)
         g.check_support()
+        g.build_plans()
