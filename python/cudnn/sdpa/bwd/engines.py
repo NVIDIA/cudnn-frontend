@@ -2676,6 +2676,8 @@ _SM90_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128), (256, 256))
 
 def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     """The Hopper chain serves dense half-precision graphs: unmasked or causal in either alignment, MHA or an integral head ratio."""
+    from cudnn.sdpa.layout import tma_dense_layout_ok
+
     from .d128_contract import validate_dense_bounds, validate_relay_launch, validate_signed_scale
 
     if (facts.d_qk, facts.d_v) not in _SM90_HEAD_PAIRS:
@@ -2690,6 +2692,9 @@ def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[
         return "the SM90 backward chain serves graphs without bias, sinks or dropout"
     if facts.h_kv <= 0 or facts.h_q % facts.h_kv:
         return "the SM90 backward chain requires an integral head ratio"
+    for name, dim, stride in facts.port_layouts:
+        if not tma_dense_layout_ok(dim, stride):
+            return f"the SM90 backward chain needs 16-byte outer pitches on {name}; got stride {tuple(stride)}"
     if version is None or cutedsl_too_old(version, floor=(4, 8, 0)):
         return f"the SM90 backward chain requires nvidia-cutlass-dsl >= 4.8.0; found {version}"
     try:
