@@ -15,11 +15,17 @@ order-preserving keys compute, bit for bit; `add` is IEEE round-to-nearest, comm
 * **Quadrant** (`kernels/sm100/d128_f16_single_q/kernel.py` under `BI_QUAD`, D64 decode): warp `w` owns keys
   `[32w, 32w + 32)` of each 128-key tile; the row max is the max of the four block maxima; the row sum is
   `(S0 + S1) + (S2 + S3)` over the sigma block sums.
-* **Swap-AB** (`kernels/sm100/d256_f16_swap_ab/kernel.py` under `BI`, decode at D64 / D128 / D256): the max is a
-  32-lane butterfly per warp, then `red.shared.max` across the group's four warps in any arrival order; the row sum is
-  the per-warp butterfly over a 32-key block, then the four blocks as the quadrant combines them.
+* **Swap-AB** (`kernels/sm100/d256_f16_swap_ab/kernel.py` under `BI`, decode at D64 / D128 / D256, up to 16 live
+  query rows, one per column): per column, the max is a 32-lane butterfly per warp, then `red.shared.max` across the
+  group's four warps in any arrival order; the row sum is the per-warp butterfly over a 32-key block, then the four
+  blocks as the quadrant combines them.
 * **Lookahead CTA pair** (`kernels/sm100/d256_f16_lookahead/`, D256): the single-Q tile step; absolute chunks fold from
   the init state and merge, in order, into a per-SM merged-O workspace slot.
+
+The theorems quantify over the row, its `key_mask` keep bits included (`Row.keep`), so they cover every placement
+that serves `key_mask`. The steps read the class's per-key K / V scales (`Core.scoreOf`, `Core.operands`), though no placement here
+serves low-bit K/V (it runs on the single-Q body). Pages of 1, 2 or 4 keys change only how K and V reach shared memory
+(the gather stage), not the keys or their positions, so they are the same rows of the model.
 
 Not modelled, and covered by the bitwise GPU tests (`test/python/sdpa/frost/test_sdpa_fwd_bi.py`): the bare
 compare-and-select max (`cute.math.max` without `ftz`) with which the single-Q body and the quadrant combine their leaf
@@ -289,9 +295,27 @@ theorem pvFold_congr {o0 o0' : ATerm} (ho : TermEquiv o0 o0') {h h' : Nat → AT
   | nil => exact ho
   | cons j js ih => exact ih (.pv _ _ ho (slice_congr hh _))
 
+/-- The PV operand of tile column `i` from its probability `p` (`Core.operands`, column by column). -/
+def Core.operand (G : Core) (t i : Nat) (p : ATerm) : ATerm :=
+  .cvt (if G.th && G.visible (t * G.T + i) then .mul p (.vscale G.row (t * G.T + i)) else p)
+
+theorem operands_range (G : Core) (t n : Nat) (f : Nat → ATerm) :
+    G.operands t ((List.range n).map f) = (List.range n).map (fun i => G.operand t i (f i)) := by
+  unfold Core.operands Core.operand
+  rw [List.length_map, List.length_range]
+  apply List.map_congr_left
+  intro i hi
+  simp [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range (List.mem_range.mp hi)]
+
+theorem operand_congr (G : Core) (t i : Nat) {p p' : ATerm} (h : TermEquiv p p') : TermEquiv (G.operand t i p) (G.operand t i p') := by
+  unfold Core.operand
+  split
+  · exact .cvt (.mul h (.refl _))
+  · exact .cvt h
+
 /-- The scores of tile `t` (absent: invisible key). -/
 def tileScores (G : Core) (t : Nat) : List (Option ATerm) :=
-  ((List.range G.T).map (fun i => t * G.T + i)).map (fun k => if G.visible k then some (.score G.row k) else none)
+  ((List.range G.T).map (fun i => t * G.T + i)).map (fun k => if G.visible k then some (G.scoreOf k) else none)
 
 def tileProb (G : Core) (t : Nat) (mNew : ATerm) (i : Nat) : ATerm :=
   match (tileScores G t).getD i none with
@@ -304,7 +328,7 @@ def lazyStep (mT : ATerm) (rT : (Nat → ATerm) → ATerm) (G : Core) (st : Stat
   let mNew := ATerm.lazyMax st.m (.mul mT c)
   let alpha := ATerm.ex2 (.fmin (.add (.safe st.m) (neg (.safe mNew))) zero)
   let probs := (List.range G.T).map (tileProb G t mNew)
-  ⟨mNew, .fma st.l alpha (rT (fun i => probs.getD i zero)), pvFold (.mul st.o alpha) (probs.map ATerm.cvt) (t * G.T) G.d⟩
+  ⟨mNew, .fma st.l alpha (rT (fun i => probs.getD i zero)), pvFold (.mul st.o alpha) (G.operands t probs) (t * G.T) G.d⟩
 
 def classMax (G : Core) (t : Nat) : ATerm := (ptree ATerm.fmax G.tbits (tileScores G t)).getD negInf
 def classSum (G : Core) (P : Nat → ATerm) : ATerm := (ptree ATerm.add G.tbits (G.sumOrder.map (fun i => some (P i)))).getD zero
@@ -335,8 +359,8 @@ theorem lazyStep_congr (G : Core) (t : Nat) {mT mT' : ATerm} (hm : TermEquiv mT 
       · rw [if_neg hc, if_neg hc]; exact .ex2 h
   dsimp only [lazyStep]
   refine ⟨hmNew, .fma hst.2.1 halpha (hr _ _ (getD_map_congr hp _)), ?_⟩
-  rw [List.map_map, List.map_map]
-  exact pvFold_congr (.mul hst.2.2 halpha) (fun i => .cvt (hp i)) _ _ _
+  rw [operands_range, operands_range]
+  exact pvFold_congr (.mul hst.2.2 halpha) (fun i => operand_congr G t i (hp i)) _ _ _
 
 theorem merge_congr {a a' b b' : State} (ha : StateEquiv a a') (hb : StateEquiv b b') : StateEquiv (merge a b) (merge a' b') := by
   have hm := TermEquiv.fmax ha.1 hb.1
@@ -424,7 +448,7 @@ def tileSum (blk : Shape) (P : Nat → ATerm) : ATerm :=
 /-- A placement's tile step: the max over the reduction shape `mx` (masked keys read `-inf`), the row sum over the
 block tree `blk`, and the class step around them. -/
 def placeStep (mx blk : Shape) (G : Core) (st : State) (t : Nat) : State :=
-  lazyStep (mx.evalMax (fun i => G.visible (t * G.T + i)) (fun i => .score G.row (t * G.T + i))) (tileSum blk) G st t
+  lazyStep (mx.evalMax (fun i => G.visible (t * G.T + i)) (fun i => G.scoreOf (t * G.T + i))) (tileSum blk) G st t
 
 /-- `row_max_reduction` (`frost/tile_dsl/pointwise.py`): rounds of groups of three, each folded left. -/
 def group3 : List Shape → List Shape
@@ -484,9 +508,9 @@ theorem tileSum_bfly (l : Fin 32) (P : Nat → ATerm) : TermEquiv (tileSum (bfly
 
 theorem classMax_flat (G : Core) (hT : G.tbits = 7) (t : Nat) :
     TermEquiv (classMax G t)
-      (foldMax (((List.range 128).filter (fun i => G.visible (t * G.T + i))).map (fun i => .score G.row (t * G.T + i)))) := by
+      (foldMax (((List.range 128).filter (fun i => G.visible (t * G.T + i))).map (fun i => G.scoreOf (t * G.T + i)))) := by
   have h128 : G.T = 128 := by simp [Core.T, hT]
-  have hs : tileScores G t = (List.range 128).map (fun i => if G.visible (t * G.T + i) then some (.score G.row (t * G.T + i)) else none) := by
+  have hs : tileScores G t = (List.range 128).map (fun i => if G.visible (t * G.T + i) then some (G.scoreOf (t * G.T + i)) else none) := by
     unfold tileScores; rw [h128, List.map_map]; rfl
   unfold classMax
   have hl : (tileScores G t).length ≤ 2 ^ G.tbits := by rw [hs, hT]; simp
@@ -500,7 +524,7 @@ theorem placeStep_equiv (mx blk : Shape) (hmx : mx.leaves.Perm (List.range 128))
     ∀ st st' t, StateEquiv st st' → StateEquiv (placeStep mx blk G st t) (tileStep G st' t) := by
   intro st st' t hst
   rw [tileStep_lazy G hl]
-  have hmax : TermEquiv (mx.evalMax (fun i => G.visible (t * G.T + i)) (fun i => .score G.row (t * G.T + i))) (classMax G t) :=
+  have hmax : TermEquiv (mx.evalMax (fun i => G.visible (t * G.T + i)) (fun i => G.scoreOf (t * G.T + i))) (classMax G t) :=
     .trans (mx.evalMax_flat _ _) (.trans (foldMax_perm ((hmx.filter _).map _)) (.symm (classMax_flat G hT t)))
   refine lazyStep_congr G t hmax (fun P P' hP => ?_) hst
   rw [classSum_sm100 G hT hs]
