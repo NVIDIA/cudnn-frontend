@@ -688,43 +688,60 @@ def test_nvfp4_qdq_grouped_stacked_output_exceeds_int32_numel():
         pytest.skip(f"requires >= 7 GiB free GPU memory for 2^31-element stacked output boundary check; found {free_bytes / 1024**3:.1f} GiB")
 
     # Allocate one 4 GiB (2^31 BF16 elements) buffer reused across both ptr_table (E=128) and inline (E=8) paths.
+    # Place distinct sentinel blocks at the first and last 1x16 blocks of each expert and compare against
+    # single-block QDQ at fixed amax so peak PyTorch allocation stays ~5.0 GiB (well below the 7 GiB guard).
     flat_out = torch.empty(1 << 31, dtype=torch.bfloat16, device=device)
+    amax = torch.tensor(6.0, dtype=torch.float32, device=device)
+    head_a = make_test_tensor((1, 16), torch.bfloat16, "boundary", device, seed=1701).clamp(-6.0, 6.0)
+    tail_a = make_test_tensor((1, 16), torch.bfloat16, "random", device, seed=1702).clamp(-6.0, 6.0)
+    head_b = make_test_tensor((1, 16), torch.bfloat16, "random", device, seed=1703).clamp(-6.0, 6.0)
+    tail_b = make_test_tensor((1, 16), torch.bfloat16, "boundary", device, seed=1704).clamp(-6.0, 6.0)
+    (exp_head_a,) = cudnn.ops.nvfp4_qdq_forward(head_a, amax)
+    (exp_tail_a,) = cudnn.ops.nvfp4_qdq_forward(tail_a, amax)
+    (exp_head_b,) = cudnn.ops.nvfp4_qdq_forward(head_b, amax)
+    (exp_tail_b,) = cudnn.ops.nvfp4_qdq_forward(tail_b, amax)
+
+    def _make_expert(shape: tuple[int, int], fill: float, head: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
+        t = torch.full(shape, fill, dtype=torch.bfloat16, device=device)
+        t[0, :16].copy_(head[0])
+        t[-1, -16:].copy_(tail[0])
+        return t
+
+    def _check_expert(out_slice: torch.Tensor, exp_head: torch.Tensor, exp_tail: torch.Tensor, label: str) -> None:
+        assert_bit_exact_half(out_slice[0, :16].contiguous(), exp_head[0], f"{label} first block")
+        assert_bit_exact_half(out_slice[-1, -16:].contiguous(), exp_tail[0], f"{label} last block")
+
     try:
         # 1. Pointer-table single launch: E=128 experts of (4096, 4096) -> 2^31 total output elements.
-        x128_a = make_test_tensor((4096, 4096), torch.bfloat16, "boundary", device, seed=1701)
-        x128_b = make_test_tensor((4096, 4096), torch.bfloat16, "random", device, seed=1702)
-        amax128_a, amax128_b = _ref_amax(x128_a), _ref_amax(x128_b)
-        (expected128_a,) = cudnn.ops.nvfp4_qdq_forward(x128_a, amax128_a)
-        (expected128_b,) = cudnn.ops.nvfp4_qdq_forward(x128_b, amax128_b)
+        x128_a = _make_expert((4096, 4096), 1.5, head_a, tail_a)
+        x128_b = _make_expert((4096, 4096), -2.0, head_b, tail_b)
         xs128 = [x128_a if i % 2 == 0 else x128_b for i in range(128)]
-        amaxes128 = [amax128_a if i % 2 == 0 else amax128_b for i in range(128)]
-        ptr_table128 = torch.tensor([t.data_ptr() for t in xs128] + [a.data_ptr() for a in amaxes128], dtype=torch.int64, device=device)
+        amaxes128 = [amax] * 128
+        ptr_table128 = torch.tensor([t.data_ptr() for t in xs128] + [amax.data_ptr()] * 128, dtype=torch.int64, device=device)
         stacked128 = flat_out.view(128, 4096, 4096)
         for idx in (0, 64, 127):
-            stacked128[idx].fill_(float("nan"))
+            stacked128[idx, 0, :16].fill_(float("nan"))
+            stacked128[idx, -1, -16:].fill_(float("nan"))
         (outs128,) = cudnn.ops.nvfp4_qdq_grouped_forward(xs128, amaxes128, ptr_table=ptr_table128, out=stacked128)
         assert len(outs128) == 128
-        assert_bit_exact_half(outs128[0], expected128_a, "ptr_table 2^31 boundary expert[0]")
-        assert_bit_exact_half(outs128[64], expected128_a, "ptr_table 2^31 boundary expert[64]")
-        assert_bit_exact_half(outs128[127], expected128_b, "ptr_table 2^31 boundary expert[127]")
-        del x128_a, x128_b, expected128_a, expected128_b, xs128, amaxes128, ptr_table128, stacked128, outs128
+        _check_expert(outs128[0], exp_head_a, exp_tail_a, "ptr_table 2^31 expert[0]")
+        _check_expert(outs128[64], exp_head_a, exp_tail_a, "ptr_table 2^31 expert[64]")
+        _check_expert(outs128[127], exp_head_b, exp_tail_b, "ptr_table 2^31 expert[127]")
+        del x128_a, x128_b, xs128, amaxes128, ptr_table128, stacked128, outs128
 
         # 2. Inline-8 single launch: E=8 experts of (16384, 16384) -> 2^31 total output elements.
-        x8_a = make_test_tensor((16384, 16384), torch.bfloat16, "random", device, seed=1703)
-        x8_b = make_test_tensor((16384, 16384), torch.bfloat16, "boundary", device, seed=1704)
-        amax8_a, amax8_b = _ref_amax(x8_a), _ref_amax(x8_b)
-        (expected8_a,) = cudnn.ops.nvfp4_qdq_forward(x8_a, amax8_a)
-        (expected8_b,) = cudnn.ops.nvfp4_qdq_forward(x8_b, amax8_b)
+        x8_a = _make_expert((16384, 16384), 1.5, head_a, tail_a)
+        x8_b = _make_expert((16384, 16384), -2.0, head_b, tail_b)
         xs8 = [x8_a if i % 2 == 0 else x8_b for i in range(8)]
-        amaxes8 = [amax8_a if i % 2 == 0 else amax8_b for i in range(8)]
         stacked8 = flat_out.view(8, 16384, 16384)
         for idx in (0, 4, 7):
-            stacked8[idx].fill_(float("nan"))
-        (outs8,) = cudnn.ops.nvfp4_qdq_grouped_forward(xs8, amaxes8, out=stacked8)
+            stacked8[idx, 0, :16].fill_(float("nan"))
+            stacked8[idx, -1, -16:].fill_(float("nan"))
+        (outs8,) = cudnn.ops.nvfp4_qdq_grouped_forward(xs8, [amax] * 8, out=stacked8)
         assert len(outs8) == 8
-        assert_bit_exact_half(outs8[0], expected8_a, "inline-8 2^31 boundary expert[0]")
-        assert_bit_exact_half(outs8[4], expected8_a, "inline-8 2^31 boundary expert[4]")
-        assert_bit_exact_half(outs8[7], expected8_b, "inline-8 2^31 boundary expert[7]")
+        _check_expert(outs8[0], exp_head_a, exp_tail_a, "inline-8 2^31 expert[0]")
+        _check_expert(outs8[4], exp_head_a, exp_tail_a, "inline-8 2^31 expert[4]")
+        _check_expert(outs8[7], exp_head_b, exp_tail_b, "inline-8 2^31 expert[7]")
     finally:
         del flat_out
         torch.cuda.empty_cache()
