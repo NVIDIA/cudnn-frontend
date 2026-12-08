@@ -109,16 +109,17 @@ def summary_support_gates(engine: str, facts, graph) -> None:
         raise NotImplementedError(f"{engine}: d_final_state and d_initial_state dtypes must match")
 
 
-def dense_layout_message(plan_name, ports, offender) -> str:
+def dense_layout_message(plan_name, ports, offender, rule="must have a stride-1 innermost dim (buffers pass straight to the kernel)") -> str:
     """Name the port behind ``all_dense_layout``'s failing slot. Buffers pass
-    straight to the stride-plumbed kernels, so the one execute-time rule is a
-    stride-1 innermost dim; this walk only runs on the way to raising."""
+    straight to the stride-plumbed kernels, so the execute-time rules are a
+    stride-1 innermost dim and, for the operands the kernels fetch through TMA (the
+    compiled object's ``tma_ports``), 16-byte aligned outer strides and base; this walk only runs on the way to raising."""
     for slots in ports.values():
         for direction in (slots.inputs, slots.outputs):
             for port, slot in direction.items():
                 if slot == offender:
-                    return f"{plan_name}: buffer for {port!r} must have a stride-1 innermost dim (buffers pass straight to the kernel)"
-    return f"{plan_name}: the buffer at variant-pack slot {offender} must have a stride-1 innermost dim"
+                    return f"{plan_name}: buffer for {port!r} {rule}"
+    return f"{plan_name}: the buffer at variant-pack slot {offender} {rule}"
 
 
 class FrostLaPlan(CompiledPlan):
@@ -131,6 +132,7 @@ class FrostLaPlan(CompiledPlan):
     def __init__(self, compiled):
         self.compiled = compiled
         self.ports = None
+        self.tma_indices = []
         self.indices = None
         self.context_size = int(getattr(compiled, "context_size", 0))
 
@@ -152,15 +154,18 @@ class FrostLaPlan(CompiledPlan):
             (slots,) = ports.values()
             names = list(slots.inputs) + list(slots.outputs)
             self.indices = list(slots.inputs.values()) + list(slots.outputs.values())
+            tma_ports = getattr(self.compiled, "tma_ports", frozenset())
+            self.tma_indices = [slot for direction in (slots.inputs, slots.outputs) for port, slot in direction.items() if port in tma_ports]
             self.compiled.bind(names)
         ok, offender = variant_pack.all_dense_layout()
         if not ok:
             raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender))
+        ok, offender = variant_pack.all_tma_layout(self.tma_indices)
+        if not ok:
+            raise ValueError(dense_layout_message(self.compiled.plan_name, ports, offender, "needs 16-byte aligned outer strides and base (TMA)"))
         views = variant_pack.operands(self.indices)
         workspace = Workspace.over(variant_pack, self.compiled.workspace_size, type(self.compiled).__name__)
         if not self.context_size:
-            if ctx.context is not None:
-                raise ValueError(f"{self.compiled.plan_name}: this plan has no context (get_context_size() is 0)")
             self.compiled.run(views, workspace, ctx.stream)
             return
         if ctx.context is None:

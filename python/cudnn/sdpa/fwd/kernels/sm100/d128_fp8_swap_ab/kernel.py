@@ -60,12 +60,17 @@ from cudnn.frost.tile_dsl.mma import mma_ss
 from cudnn.frost.tile_dsl.tma import tma_load_tile
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
-from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_PADDED, MASK_SWA, compute_kv_loop_bounds
-from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16, fp32_to_fp8_pack
+from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_PADDED, MASK_SWA, compute_kv_loop_bounds, swa_first_page
+from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16, fp32_to_fp8_pack, opaque_f32_zero
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.kernels._common_blackwell import row_max_for_exp2
-from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax
+from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax, _s_gain
 
 STORAGE_DTYPE = cutlass.Float8E4M3FN if CFG.DTYPE_QKV == 0 else cutlass.Float8E5M2
+# The running max is exact here (P <= 1), so P is cast as P * 2**P_CAST_LOG2_SCALE and the value
+# scale divides it back out. E4M3 takes 2^8 so a long row's small probabilities stay above the
+# subnormal floor (config_common.E4M3_P_CAST_LOG2_SCALE).
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 else 4.0
 MMA_KIND = nvvm.Tcgen05MMAKind.F8F6F4
 CTA_GROUP_KIND = nvvm.CTAGroup.CTA_1
 OUT_STORAGE_DTYPE = (cutlass.Float8E4M3FN, cutlass.Float8E5M2, cutlass.BFloat16, cutlass.Float16)[CFG.DTYPE_O]
@@ -286,6 +291,7 @@ def _paged_load_tile(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     mbar,
     box_rows: cutlass.Constexpr[int],
@@ -294,7 +300,7 @@ def _paged_load_tile(
 ):
     """One paged K or V tile as ``n_boxes`` row boxes through the block table
     (same contract as prefill_d256_f16._paged_load_tile: boxes past the batch's
-    live pages take page -1 = TMA-OOB zeros, bytes still credited)."""
+    live pages or before ``first_page_b`` take page -1 = TMA-OOB zeros, bytes still credited)."""
     bt = cutlass.make_array_view(block_table_tensor)
     last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
     for j in cutlass.range_constexpr(n_boxes):
@@ -302,7 +308,7 @@ def _paged_load_tile(
         slot = g // cutlass.Int32(PAGE_SIZE)
         row_in_page = g % cutlass.Int32(PAGE_SIZE)
         page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages_b
+        in_range = (slot >= first_page_b) & (slot < n_pages_b)
         page = _select_i32(in_range, page_live, cutlass.Int32(-1))
         tma_load_tile(
             smem_tile.shifted(j * box_rows * granu_elems),
@@ -313,11 +319,11 @@ def _paged_load_tile(
 
 
 @cute.jit
-def _load_kv(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, kv_tile, mbar):
+def _load_kv(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar):
     """One K or V tile (TILE_N keys x TILE_K) into ``smem_tile``: dense TMA box or
     the paged block-table walk."""
     if cutlass.const_expr(PAGED_KV):
-        _paged_load_tile(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, kv_tile, mbar, KV_BOX_ROWS, KV_BOXES, GRANU_ELEMS)
+        _paged_load_tile(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar, KV_BOX_ROWS, KV_BOXES, GRANU_ELEMS)
     else:
         tma_load_tile(smem_tile, tma(cutlass.Int32(0), kv_head_idx, kv_tile * cutlass.Int32(TILE_N), batch_idx), mbar, cta_group=1)
 
@@ -378,8 +384,10 @@ def _tmaldg_warp_group(
     q_head_base = head_idx * cutlass.Int32(HEADS_PER_TILE)
     kv_head_idx = head_idx if cutlass.const_expr(CFG.PACK_GQA) else head_idx // cutlass.Int32(CFG.QH_PER_KH)
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(_eq, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     if n_tiles > cutlass.Int32(0):
         bars.mb_q_full.arrive(n_bytes=Q_TX_BYTES, pred=nvvm.elect_sync())
@@ -393,7 +401,7 @@ def _tmaldg_warp_group(
         kv_state = PipelineState.start(phase=1)
         bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
         bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
-        _load_kv(sKV[kv_state.idx], tma_k, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, lo, bars.mb_kv_full[kv_state.idx].smem_ptr)
+        _load_kv(sKV[kv_state.idx], tma_k, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, lo, bars.mb_kv_full[kv_state.idx].smem_ptr)
         kv_state = advance(kv_state, STAGES)
         for i in cutlass.range(0, n_tiles, 1, unroll=1):
             kv_tile = lo + i
@@ -407,13 +415,16 @@ def _tmaldg_warp_group(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_tile + cutlass.Int32(1),
                     bars.mb_kv_full[kv_state.idx].smem_ptr,
                 )
                 kv_state = advance(kv_state, STAGES)
             bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
             bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
-            _load_kv(sKV[kv_state.idx], tma_v, block_table_v_tensor, batch_idx, kv_head_idx, n_pages_b, kv_tile, bars.mb_kv_full[kv_state.idx].smem_ptr)
+            _load_kv(
+                sKV[kv_state.idx], tma_v, block_table_v_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, bars.mb_kv_full[kv_state.idx].smem_ptr
+            )
             kv_state = advance(kv_state, STAGES)
 
 
@@ -602,6 +613,8 @@ def _softmax_warp_group(
     amax_o_tensor: Optional[cute.Tensor],
     rz,
     use_pdl: cutlass.Constexpr[bool] = False,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
 ):
     nvvm.barrier_cta_sync(barrier_id=_BAR_TMEM, thread_count=32 * (SOFTMAX_WARPS + 1))
     tidx = cute.arch.thread_idx()[0]
@@ -620,7 +633,7 @@ def _softmax_warp_group(
         # PDL: the TMEM handshake above is this role's prologue; its first global read (the lengths) is below.
         wait_on_dependent_grids()
     scale_log2 = scale_log2 * cutlass.Float32(cutlass.make_array_view(descale_q_t)[0]) * cutlass.Float32(cutlass.make_array_view(descale_k_t)[0])
-    value_scale = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0]) * cutlass.Float32(0.0625)
+    value_scale = cutlass.Float32(cutlass.make_array_view(descale_v_t)[0]) * _s_gain(scale_s_t, descale_s_t) * cutlass.Float32(2.0**-P_CAST_LOG2_SCALE)
     output_scale = cutlass.Float32(1.0)
     if cutlass.const_expr(scale_o_t is not None):
         output_scale = cutlass.Float32(cutlass.make_array_view(scale_o_t)[0])
@@ -716,7 +729,7 @@ def _softmax_warp_group(
             l_new.append(cutlass.Float32(l_vec[j]) * alpha_j + p_j)
             m_new.append(m_new_j)
             alpha.append(alpha_j)
-            p_cols.append(p_j * cutlass.Float32(16.0) if cutlass.const_expr(FP8) else p_j)
+            p_cols.append(p_j * cutlass.Float32(2.0**P_CAST_LOG2_SCALE) if cutlass.const_expr(FP8) else p_j)
             is_one = alpha_j == ONE
             all_one = is_one if all_one is None else (all_one & is_one)
         m_vec = cutlass.Vector.from_elements(tuple(m_new), cutlass.Float32)
@@ -728,8 +741,10 @@ def _softmax_warp_group(
         p_words = []
         if cutlass.const_expr(FP8):
             # The shared packer takes one full 16-byte FP8 atom.
+            # Float literals cannot be immediate operands of its inline PTX.
+            pack_zero = opaque_f32_zero()
             for _ in cutlass.range_constexpr(16 - COLS):
-                p_cols.append(ZERO)
+                p_cols.append(pack_zero)
             packed = fp32_to_fp8_pack(p_cols, dtype=STORAGE_DTYPE)
             for w in cutlass.range_constexpr(P_GROUP_WORDS):
                 p_words.append(packed[w])
@@ -837,6 +852,11 @@ def _softmax_warp_group(
                 new_sum = l_tot * scale + cute.math.exp(sink_logit - new_max, fastmath=True)
                 lse_j = new_max + cute.math.log(new_sum, fastmath=True)
                 inv_j = scale / new_sum
+                # Infinite sinks have no finite exponential origin: +inf owns all mass, and -inf leaves a keyless row dead.
+                sink_owns = sink_logit == -NEG_INF
+                sink_off = row_dead & (sink_logit == NEG_INF)
+                lse_j = _select_f32(sink_owns, -NEG_INF, _select_f32(sink_off, NEG_INF, lse_j))
+                inv_j = _select_f32(sink_owns | sink_off, ZERO, inv_j)
             else:
                 lse_j = m_nat + cute.math.log(cute.math.max(l_tot, TINY), fastmath=True)
                 inv_j = ONE / cute.math.max(l_tot, TINY)
@@ -936,6 +956,8 @@ def _kernel(
     # dependent grid right after its own prologue and before its first global read, and the TMA role releases the dependent grid.
     use_pdl: cutlass.Constexpr[bool] = False,
     rz_arg: cutlass.Int32 = 0,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
 ) -> None:
     rz = release_zero(rz_arg)
     # The following combine owns the reduction; one producer initializes it.
@@ -1079,6 +1101,8 @@ def _kernel(
             amax_o_tensor=amax_o_tensor,
             rz=rz,
             use_pdl=use_pdl,
+            descale_s_t=descale_s_t,
+            scale_s_t=scale_s_t,
         )
     elif warp_idx == MMA_WARP_ID:
         _mma_warp_group(
@@ -1154,6 +1178,8 @@ def _host(
     block_table_v_tensor: Optional[cute.Tensor] = None,
     paged_hnd_prepared: cutlass.Constexpr[bool] = False,
     prepared: cutlass.Constexpr[bool] = True,
+    descale_s_t: Optional[cute.Tensor] = None,
+    scale_s_t: Optional[cute.Tensor] = None,
     stream: _cuda_driver.CUstream = None,
 ):
     B, QH, KH, SQ, SKV, _ = problem_size
@@ -1208,7 +1234,7 @@ def _host(
         n_tok_units,
     )
 
-    _kernel(*kernel_args, block_table_tensor, block_table_v_tensor, paged_hnd, False, cutlass.Int32(0)).launch(
+    _kernel(*kernel_args, block_table_tensor, block_table_v_tensor, paged_hnd, False, cutlass.Int32(0), descale_s_t=descale_s_t, scale_s_t=scale_s_t).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
         stream=stream,

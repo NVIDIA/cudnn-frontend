@@ -289,6 +289,7 @@ from cudnn.sdpa.bwd.config_sm100 import (
     MatmulTemplateParams,
     vec_bytes_epi_for,
 )
+from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
 from cudnn.sdpa.fwd.api_dsl import ws_align
 
 _SM107_D = 256
@@ -651,6 +652,17 @@ def _bshd_physical_ok(desc: TensorDesc, *, allow_batch_padding: bool = False) ->
     return bs >= s * h * d and bs % 8 == 0 if allow_batch_padding else bs == s * h * d
 
 
+def _dense_flex_ok(desc: TensorDesc) -> bool:
+    """Dense rows in any nonoverlapping B/H/S stride order, padded pitches included: element stride 1 and 16-byte
+    pitches on every extent above 1."""
+    from cudnn.sdpa.layout import dense_layout_ok
+
+    shape, stride = tuple(int(x) for x in desc.shape), tuple(int(x) for x in desc.stride)
+    if (shape[-1] != 1 and stride[-1] != 1) or not dense_layout_ok(shape, stride):
+        return False
+    return all(n == 1 or st % 8 == 0 for n, st in zip(shape[:-1], stride[:-1]))
+
+
 def _thd_packed_ok(desc: TensorDesc) -> bool:
     """True when a ragged port's envelope desc describes PACKED BSHD rows the THD chain addresses with its own strides -- what
     ``engines.mismatch()`` admits for a row without ``thd_head_stride``: element stride 1, head stride D (wildcarded at one head),
@@ -671,6 +683,10 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
     _NAME = "sdpa_bwd_sm107"
     _BATCH_CHUNKING = True
     _BATCH_PADDED_BSHD = False
+    # Dense operands in any nonoverlapping B/H/S stride order with 16-byte pitches, not only BSHD-physical ones.
+    _DENSE_FLEX_IO = False
+    # The main body adds a dense additive bias to the scaled scores.
+    _BIAS_ARM = False
     _IO_DTYPES = (torch.bfloat16, torch.float16)
     # The body reads ``seq_kv_lens[batch]`` under its padded-mask arm (``_resolve_seqlen_kv``), so the caller's per-batch kv
     # lengths are served (module doc) -- on all three rows.
@@ -679,8 +695,10 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
     # dS workspace, per-sequence lengths and the device claim counter from the metadata buffer -- ``sm107/d256_f16_4x1/kernel.py``
     # "THD / varlen"; the fp8 and MXFP8 bodies carry the same leg -- the MXFP8 one over packed per-sequence-tile-padded scale factors).
     _THD_SUPPORTED = True
-    _THD_ORIGINS_SUPPORTED = False
-    _DETERMINISTIC_SUPPORTED = False
+    # The half body reads each port's bound ragged offsets (independent physical origins); the quantized rows do not yet.
+    _THD_ORIGINS_SUPPORTED = True
+    _DETERMINISTIC_SUPPORTED = True
+    _DETERMINISTIC_THD = False
 
     def __init__(
         self,
@@ -806,16 +824,23 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
             f"{self._NAME}: d_qk = d_v = {_SM107_D} exactly; got {self.head_dim_qk} / {self.head_dim_v}",
         )
 
+    # The row's origin table (row i of the materialized origins = port i); the MXFP8 row appends its four extra payloads.
+    _THD_ORIGIN_PORTS = _prepared.THD_ORIGIN_PORTS
+
+    def _thd_origins_supported(self) -> bool:
+        """Whether this body reads each port's bound THD ragged offsets (independent physical origins)."""
+        return self._THD_ORIGINS_SUPPORTED or self._native_half_d192()
+
     # --- capability backstop ---------------------------------------------------------
     def check_support(self) -> bool:
         """Re-check what the Capabilities row promised (backstops, never the gate)."""
         n = self._NAME
         self._value_error_if(
-            bool(self._thd_ro_spec) and (not self.thd or not (self._THD_ORIGINS_SUPPORTED or self._native_half_d192())),
+            bool(self._thd_ro_spec) and (not self.thd or not self._thd_origins_supported()),
             f"{n}: independent THD origins are not implemented on this row",
         )
         if self._thd_ro_spec:
-            _prepared.check_thd_origins(self)
+            _prepared.check_thd_origins(self, self._THD_ORIGIN_PORTS)
 
         self._check_head_dims()
         self._value_error_if(self.h_kv < 1 or self.h_q % self.h_kv != 0, f"{n}: h_q ({self.h_q}) must be a multiple of h_kv ({self.h_kv})")
@@ -841,6 +866,11 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
                     not _thd_packed_ok(desc),
                     f"{n}: {name} must be packed BSHD rows under THD (element stride 1, head stride D, token stride >= H * D and a multiple of 8 "
                     f"elements); got stride {tuple(desc.stride)}",
+                )
+            elif self._DENSE_FLEX_IO:
+                self._value_error_if(
+                    not _dense_flex_ok(desc),
+                    f"{n}: {name} needs non-overlapping dense strides with D stride 1 and 16-byte outer pitches; got stride {tuple(desc.stride)}",
                 )
             else:
                 self._value_error_if(
@@ -913,8 +943,13 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
             self.deterministic and not (self._DETERMINISTIC_SUPPORTED or self._native_half_d192()),
             f"{n}: use_deterministic_algorithm is not claimed yet (the chain has no atomics; the two-run bitwise test decides)",
         )
+        self._value_error_if(
+            self.deterministic and self.thd and not (self._DETERMINISTIC_THD or self._native_half_d192()),
+            f"{n}: use_deterministic_algorithm is served on dense graphs only",
+        )
         self._value_error_if(self.sink_desc is not None or self.dsink_desc is not None, f"{n}: sink / dSink are not implemented")
-        self._value_error_if(self.bias_desc is not None or self.dbias_desc is not None, f"{n}: bias / dBias are not implemented")
+        self._value_error_if(self.dbias_desc is not None, f"{n}: dBias is not implemented")
+        self._check_bias()
         self._value_error_if(
             self.window_size_right not in (None, 0), f"{n}: causal right-band widening (window_right={self.window_size_right}) is not implemented"
         )
@@ -979,7 +1014,7 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
                 ("desc_words", ((2 * b + 1 if self._native_half_d192() else 2 * b if self._thd_ro_spec else b + 1) * 16,), torch.int64),
             ]
             if self._thd_ro_spec:
-                plan.append(("thd_origins", (9, b), torch.int64))
+                plan.append(("thd_origins", (len(self._THD_ORIGIN_PORTS), b), torch.int64))
             return plan + self._thd_family_scratch_shapes(tq, tkv, gqa)
         plan = []
         if not self.external_delta:
@@ -1037,8 +1072,9 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
 
     def scratch_workspace_bytes(self) -> int:
         """A pure function of the compile geometry (delta -- unless ``external_delta`` -- + one dS chunk +
-        padded staging + GQA partials): the artifact carves all of it from the caller's buffer."""
-        return sum(ws_align(numel * dtype.itemsize) for _name, numel, dtype in self._scratch_plan())
+        padded staging + GQA partials): the artifact carves all of it from the caller's buffer, after rounding its base up to
+        ``WORKSPACE_ALIGNMENT`` (the slack is included)."""
+        return sum(ws_align(numel * dtype.itemsize) for _name, numel, dtype in self._scratch_plan()) + WORKSPACE_SLACK
 
     @property
     def external_delta_shape(self) -> tuple:
@@ -1253,9 +1289,33 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
         return self._compiled
 
     # --- execution ---------------------------------------------------------------------
+    def _check_bias(self) -> None:
+        """A dense additive bias ``[1|B, 1|H_q, 1|S_q, S_kv]`` in the io dtype or fp32; a stride-0 leading axis broadcasts."""
+        desc, n = self.bias_desc, self._NAME
+        if desc is None:
+            return
+        self._value_error_if(not self._BIAS_ARM or self.thd, f"{n}: bias is not implemented")
+        shape, stride = tuple(int(x) for x in desc.shape), tuple(int(x) for x in desc.stride)
+        full = (self.batch_size, self.h_q, self.s_q_max, self.s_k_max)
+        self._value_error_if(
+            len(shape) != 4 or shape[3] != full[3] or any(got not in (1, want) for got, want in zip(shape[:3], full[:3])),
+            f"{n}: bias must be (1|B, 1|H_q, 1|S_q, S_kv) = (1|{full[0]}, 1|{full[1]}, 1|{full[2]}, {full[3]}); got {shape}",
+        )
+        self._value_error_if(
+            any(st < 0 for st in stride) or (shape[3] > 1 and stride[3] == 0),
+            f"{n}: bias strides must be non-negative with a stepping key axis; got {stride}",
+        )
+        self._value_error_if(desc.dtype not in (self.dtype, torch.float32), f"{n}: bias must be fp32 or the io dtype {self.dtype}; got {desc.dtype}")
+        self._value_error_if(desc.device != self.q_desc.device, f"{n}: bias must be on {self.q_desc.device} (with Q); got {desc.device}")
+
     def _refuse_unclaimed(self, seq_q_lens, seq_kv_lens, sink_tensor, dsink_tensor, bias_tensor, dbias_tensor) -> None:
-        for name, t in (("sink", sink_tensor), ("dSink", dsink_tensor), ("bias", bias_tensor), ("dBias", dbias_tensor)):
+        for name, t in (("sink", sink_tensor), ("dSink", dsink_tensor), ("dBias", dbias_tensor)):
             self._value_error_if(t is not None, f"{self._NAME}: {name} is not implemented")
+        self._value_error_if(
+            (bias_tensor is not None) != (self.bias_desc is not None),
+            f"{self._NAME}: bias must be given exactly when the plan was built with one "
+            f"(built with: {self.bias_desc is not None}, given: {bias_tensor is not None})",
+        )
         if self.thd:
             # Both per-sequence length tensors are REQUIRED under THD ((B,) lengths or (B+1,) prefixes, int32, contiguous; bind()
             # derives the form from numel): the setup launch builds the metadata from them.
@@ -1318,6 +1378,8 @@ class SdpaBwdDslSm107(SdpaBwdDsl):
             tensors = (q_tensor, k_tensor, v_tensor, o_tensor, do_tensor, stats_tensor, dq_tensor, dk_tensor, dv_tensor, seq_q_lens, seq_kv_lens, delta_tensor)
         else:
             tensors = (q_tensor, k_tensor, v_tensor, o_tensor, do_tensor, stats_tensor, dq_tensor, dk_tensor, dv_tensor, seq_kv_lens, delta_tensor)
+            if self.bias_desc is not None:
+                tensors += (bias_tensor,)  # slot 11 of a plan declared with a bias (`prepared_sm107.ROLES_F16_BIAS`)
         if self._thd_ro_spec:
             tensors += tuple(offsets.get(port) for port in _prepared.THD_ORIGIN_PORTS)
         _prepared.execute_standalone(self, tensors, workspace, current_stream, scale_softmax)
@@ -1342,6 +1404,8 @@ class SdpaBwdDslSm107Fp8(SdpaBwdDslSm107):
     ``amax_dQ / dK / dV / dP`` out.  See the module doc for where each scalar is applied.
     """
 
+    _DETERMINISTIC_SUPPORTED = False
+
     _FAMILY = _cfg.FAMILY_FP8
     _NAME = "sdpa_bwd_sm107_fp8"
     _BATCH_CHUNKING = False  # the fp8 body has no batch_base: the whole batch is in-grid
@@ -1350,6 +1414,11 @@ class SdpaBwdDslSm107Fp8(SdpaBwdDslSm107):
     _PER_BATCH_KV_LENS = True
     # The fp8 body carries the half body's THD leg in e4m3 (module doc, "THD / varlen on the fp8 row").
     _THD_SUPPORTED = True
+    _THD_ORIGINS_SUPPORTED = True
+
+    def _thd_origins_supported(self) -> bool:
+        # The shipped e4m3-dS chain reads every port's bound offsets; the bf16-dS twin casts compact operands only.
+        return self._ds_fp8
 
     def __init__(
         self,
@@ -1575,6 +1644,7 @@ class SdpaBwdDslSm107Fp8(SdpaBwdDslSm107):
         amax_dV: Optional[torch.Tensor] = None,
         amax_dP: Optional[torch.Tensor] = None,
         delta_tensor: Optional[torch.Tensor] = None,
+        thd_ragged_offsets=None,
     ) -> None:
         """The standalone twin of the graph plan over the ``sdpa_fp8_backward`` operand set: the
         twelve scalars are 1-element fp32 DEVICE tensors (read in-kernel), an amax tensor is
@@ -1584,9 +1654,12 @@ class SdpaBwdDslSm107Fp8(SdpaBwdDslSm107):
         FINITE -- device data, not validated here); ``delta_tensor`` (appended) exactly when it
         was built with ``external_delta=True``: fp32 contiguous ``external_delta_shape`` in TRUE
         units (module doc; under THD the PACKED head-major ``[1, H_q, ceil128(T_q)]``).  Under THD
-        both length tensors are required in place of the per-batch kv lengths."""
+        both length tensors are required in place of the per-batch kv lengths.  ``thd_ragged_offsets`` (port -> offset tensor)
+        binds exactly the ports the plan declared."""
         self._refuse_unclaimed(seq_q_lens, seq_kv_lens, sink_tensor, dsink_tensor, bias_tensor, dbias_tensor)
         self._check_external_delta(delta_tensor)
+        offsets = dict(thd_ragged_offsets or {})
+        self._value_error_if(set(offsets) != set(self._thd_ro_spec), f"{self._NAME}: bind exactly the declared THD ragged-offset ports")
         given = dict(
             descale_q=descale_q,
             descale_k=descale_k,
@@ -1616,6 +1689,8 @@ class SdpaBwdDslSm107Fp8(SdpaBwdDslSm107):
             # The THD spec's slots 9 / 10 are the two length tensors, then the scalars and the amax, then the delta LAST (slot 27,
             # `prepared_sm107.ROLES_FP8_THD`): bound exactly when the plan was built with external_delta, None-specialized otherwise.
             tensors += (seq_q_lens, seq_kv_lens) + quant + (delta_tensor,)
+            if self._thd_ro_spec:
+                tensors += tuple(offsets.get(port) for port in _prepared.THD_ORIGIN_PORTS)
         else:
             # The dense spec's two appended slots (25 / 26) follow the scalars and the amax (`prepared_sm107.ROLES_FP8`).
             tensors += quant + (seq_kv_lens, delta_tensor)
@@ -1640,6 +1715,8 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
     of the fused scaled cvt that assembles -- the ``cvt.u8.u32`` immediate of the 16-pack), so any other value is a typed decline, not a parameter.
     """
 
+    _DETERMINISTIC_SUPPORTED = False
+
     _FAMILY = _cfg.FAMILY_MXFP8
     _NAME = "sdpa_bwd_sm107_mxfp8"
     _BATCH_CHUNKING = False  # the MXFP8 body (the fp8 body's pipeline) has no batch_base: the whole batch is in-grid
@@ -1649,6 +1726,12 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
     # the MXFP8 row"): the five hazard SF tensors are re-staged with their pad bytes zeroed per execute, the packed tile counts are
     # per-call facts of the bound buffers.
     _THD_SUPPORTED = True
+    _THD_ORIGINS_SUPPORTED = True
+    _THD_ORIGIN_PORTS = _prepared.THD_ORIGIN_PORTS_MXFP8
+
+    def _thd_origins_supported(self) -> bool:
+        # The block-scaled P-b chain reads every port's bound offsets; the bf16-dS twin (P-c) stages compact dequantized copies.
+        return self._ds_policy == _cfg.DS_SF_P_B
 
     def __init__(
         self,
@@ -1972,8 +2055,9 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
     def _thd_map_slots(self, b: int) -> int:
         """The MXFP8 THD main kernel writes TEN packed-total-clamped input maps (the five payload descriptors of the other bodies plus
         the five scale-factor maps Q-SF / K-SF / V-SF / dO-SF / dO_T-SF, their tile extent clamped to the live SF tile total) and one
-        clipped dV descriptor per sequence: ``10 + B`` slots (``sm107/d256_mxfp8/kernel.py`` ``THD_MAP_SLOTS``)."""
-        return 10 + b
+        clipped dV descriptor per sequence: ``10 + B`` slots; under bound ragged offsets the five payload maps are also per sequence,
+        ``10 + 6 B`` (``sm107/d256_mxfp8/kernel.py`` ``THD_MAP_SLOTS``)."""
+        return 10 + (6 if self._thd_ro_spec else 1) * b
 
     def _thd_family_scratch_shapes(self, tq: int, tkv: int, gqa: bool):
         """The MXFP8 row's THD regions over the PACKED token capacities: the per-sequence SF TILE prefixes ``sf_meta``
@@ -2094,6 +2178,7 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
         sf_do: Optional[torch.Tensor] = None,
         sf_do_T: Optional[torch.Tensor] = None,
         delta_tensor: Optional[torch.Tensor] = None,
+        thd_ragged_offsets=None,
     ) -> None:
         """The standalone twin of the graph plan over the ``sdpa_mxfp8_backward`` operand set: ``o_tensor`` is ``o_f16``,
         ``do_tensor`` the rowwise e4m3 dO; the SF tensors are the F8_128x4 uint8 blobs (byte count checked, dims free).
@@ -2106,6 +2191,8 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
         capacity -- each a typed ``ValueError`` at bind)."""
         self._refuse_unclaimed(seq_q_lens, seq_kv_lens, sink_tensor, dsink_tensor, bias_tensor, dbias_tensor)
         self._check_external_delta(delta_tensor)
+        offsets = dict(thd_ragged_offsets or {})
+        self._value_error_if(set(offsets) != set(self._thd_ro_spec), f"{self._NAME}: bind exactly the declared THD ragged-offset ports")
         extras = dict(
             q_T=q_T_tensor,
             k_T=k_T_tensor,
@@ -2127,6 +2214,8 @@ class SdpaBwdDslSm107Mxfp8(SdpaBwdDslSm107):
             # The THD spec's slots 9 / 10 are the two length tensors, then the payloads and the packed SF blobs, then the delta LAST
             # (slot 22, `prepared_sm107.ROLES_MXFP8_THD`): bound exactly when the plan was built with external_delta.
             tensors += (seq_q_lens, seq_kv_lens) + tuple(extras[name] for name in _prepared.MXFP8_PAYLOADS + _prepared.MXFP8_SF) + (delta_tensor,)
+            if self._thd_ro_spec:
+                tensors += tuple(offsets.get(port) for port in self._THD_ORIGIN_PORTS)
         else:
             tensors += tuple(extras[name] for name in _prepared.MXFP8_PAYLOADS + _prepared.MXFP8_SF)
             # The two appended slots (20 / 21): the per-batch kv lengths, then the delta (`prepared_sm107.ROLES_MXFP8`).

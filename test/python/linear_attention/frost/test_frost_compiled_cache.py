@@ -20,6 +20,8 @@ def setup_module():
 
 
 class _Compiled:
+    tma_ports = frozenset()
+
     def __init__(self, device):
         self.device = device
         self.plan_name = "test FROST LA plan"
@@ -45,6 +47,10 @@ class _VariantPack:
         return self._device
 
     def all_dense_layout(self):
+        return True, -1
+
+    def all_tma_layout(self, indices):
+        assert indices == []
         return True, -1
 
     def operands(self, indices):

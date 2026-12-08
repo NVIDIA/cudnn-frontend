@@ -815,6 +815,12 @@ class PyGraph {
     void
     prepare_variant_pack_template();
 
+    py::dict
+    get_variant_pack_scalar_defaults();
+
+    std::vector<int64_t>
+    get_unrecorded_scalar_uids() const;
+
     std::vector<int64_t>
     get_variant_pack_uids_sorted() {
         return graph->get_variant_pack_uids_sorted();
@@ -908,10 +914,13 @@ class PyGraph {
     serialize() const;
 
     void
-    deserialize(std::optional<std::intptr_t> handle_, py::object const& pyobj, bool const enforce_precompiled = false);
+    deserialize(std::optional<std::intptr_t> handle_,
+                py::object const& pyobj,
+                bool const enforce_precompiled = false,
+                bool const run_warmup          = true);
 
     void
-    deserialize(py::object const& pyobj, bool const enforce_precompiled = false);
+    deserialize(py::object const& pyobj, bool const enforce_precompiled = false, bool const run_warmup = true);
 
     int64_t
     get_execution_plan_count() const {

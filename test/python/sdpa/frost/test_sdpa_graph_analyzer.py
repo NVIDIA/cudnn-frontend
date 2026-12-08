@@ -135,7 +135,7 @@ def test_cuda_graph_replay_hint_is_a_fact():
     for expected, kwargs in ((True, dict(is_cuda_graph_replay_expected=True)), (False, {})):
         g = _mk_graph(**kwargs)
         q, k, v, dims, strides = _mk_qkv(g)
-        o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask=True)
+        o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask=True)
         _finish_output(o, dims, strides)
         assert _facts(g).cuda_graph_replay is expected
         assert "is_cuda_graph_replay_expected" not in g._cpp_graph_kwargs
@@ -144,7 +144,7 @@ def test_cuda_graph_replay_hint_is_a_fact():
 def test_single_sdpa_node_found():
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask=True)
     _finish_output(o, dims, strides)
     node = ga._single_sdpa_node(g)
     assert node is not None
@@ -162,10 +162,46 @@ def test_omitted_attn_scale_is_no_scaling(attn_scale, expected):
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
     kw = {} if attn_scale is None else {"attn_scale": attn_scale}
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, is_inference=True, **kw)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, generate_stats=False, **kw)
     _finish_output(o, dims, strides)
     facts = _facts(g)
     assert facts.scale == expected and not facts.dynamic_scale
+
+
+@pytest.mark.parametrize("by_value", [True, False], ids=["pass_by_value", "device"])
+def test_tensor_attn_scale_is_runtime(by_value):
+    """A tensor attn_scale is a runtime scale: the facts keep the tensor, and only the pass-by-value FP32 scalar (read on the
+    host at execute, the form TransformerEngine binds) is servable without a device sync."""
+    g = _mk_graph()
+    q, k, v, dims, strides = _mk_qkv(g)
+    scale = g.tensor(dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=by_value, name="scale")
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=scale, generate_stats=False)
+    _finish_output(o, dims, strides)
+    facts = _facts(g)
+    assert facts.dynamic_scale and facts.scale is None and facts.scale_t is scale
+    reason = ga.runtime_scale_decline(facts)
+    assert (reason is None) == by_value, reason
+
+
+def test_constant_attn_scale_is_static():
+    """A graph constant (tensor_scalar) embeds its value: a static scale like a literal."""
+    g = _mk_graph()
+    q, k, v, dims, strides = _mk_qkv(g)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=g.tensor_scalar(0.125, cudnn.data_type.FLOAT), generate_stats=False)
+    _finish_output(o, dims, strides)
+    facts = _facts(g)
+    assert facts.scale == 0.125 and not facts.dynamic_scale and facts.scale_t is None
+
+
+def test_runtime_scale_buffer_is_host_only():
+    """The tensor-resolved lane reads a host scalar and refuses a device buffer rather than syncing on it."""
+    assert ga.read_runtime_scale_buffer(torch.tensor([0.25], dtype=torch.float32)) == 0.25
+    assert ga.read_runtime_scale_buffer(-0.5) == -0.5
+    with pytest.raises(ValueError, match="attn_scale"):
+        ga.read_runtime_scale_buffer(float("nan"))
+    if torch.cuda.device_count():
+        with pytest.raises(ValueError, match="attn_scale"):
+            ga.read_runtime_scale_buffer(torch.ones(1, device="cuda"))
 
 
 @pytest.mark.parametrize("attn_scale", [0.1, 0.0], ids=["nonzero", "zero"])
@@ -174,7 +210,7 @@ def test_zero_attn_scale_declined_where_the_kernel_cannot_run_it(attn_scale):
     backend serves the graph."""
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=attn_scale, is_inference=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=attn_scale, generate_stats=False)
     _finish_output(o, dims, strides)
     spec = next(s for s in engines.ENGINE_SPECS if s.name == _sm100_half_owner(g))
     reason = engines.analyze_for(spec, g, None)[1]
@@ -221,7 +257,7 @@ def test_zero_attn_scale_claims():
 def test_probe_accepts_dsv4_causal():
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask=True)
     _finish_output(o, dims, strides)
     assert _sm100_half_owner(g) in _eligible(g)
 
@@ -249,7 +285,7 @@ def test_fwd_override_legacy_graph_declines_before_lowering(monkeypatch, unsuppo
     for enabled in (False, True):
         graph = _mk_graph(is_override_shape_enabled=enabled)
         q, k, v, dims, strides = _mk_qkv(graph, d=128)
-        o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+        o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
         _finish_output(o, dims, strides)
         if not enabled:
             engine.check_support(graph)
@@ -288,7 +324,7 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
     engine = FrostSdpaFwdEngine(replace(spec, lower=lower), 20511)
     graph = _mk_graph(is_override_shape_enabled=True)
     q, k, v, dims, strides = _mk_qkv(graph, d=d)
-    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     engine.check_support(graph)
     lower.assert_not_called()
@@ -320,6 +356,11 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
             assert engines._prepared_decline_reason(spec.capabilities, replace(paged, d_qk=dims[0], d_v=dims[1]), 1) is not None
     for change in (dict(thd=True), dict(is_fp8=True), dict(is_mxfp8=True)):
         assert engines._prepared_decline_reason(spec.capabilities, replace(paged, **change), 1) is not None, change
+    if d <= 256:
+        # Per-tensor FP8 pools bind on the FP8 row's general tiles, not on a half row.
+        fp8_caps = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == engines.engine_name(arch="sm120", fp8=True))
+        assert engines._prepared_decline_reason(fp8_caps, replace(paged, is_fp8=True, dtype=cudnn.data_type.FP8_E4M3), 1) is None
+        assert engines._prepared_decline_reason(fp8_caps, replace(paged, is_fp8=True, dtype=cudnn.data_type.FP8_E4M3, thd=True), 1) is not None
     assert engines._prepared_decline_reason(spec.capabilities, replace(facts, is_mxfp8=True), 1) is not None
 
 
@@ -330,7 +371,7 @@ def test_override_filter_preserves_compatible_split_candidates(monkeypatch, d):
 
     graph = _mk_graph(is_override_shape_enabled=True)
     q, k, v, dims, strides = _mk_qkv(graph, d=d)
-    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     # Native-only admission rejects an unaligned pitch before proposing plans.
     output_strides = (H * S * (d + 1), S * (d + 1), d + 1, 1)
     _finish_output(o, dims, output_strides)
@@ -360,7 +401,7 @@ def test_prepared_override_capability_declines_legacy_features(feature):
 
     graph = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(graph, d=128)
-    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     facts = _facts(graph)
     caps = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == engines.engine_name())
@@ -373,7 +414,8 @@ def test_prepared_override_capability_declines_legacy_features(feature):
     assert engines._prepared_decline_reason(legacy_caps, replace(facts, **changed), 1) is not None
     if feature == "bias" and caps.bias_d_shapes is not None:
         assert engines._prepared_decline_reason(caps, replace(facts, **changed), 1) is None
-        assert engines._bias_arm_decline(caps, replace(facts, **changed), None) is not None  # d 128 is outside the row's bias tiles
+        assert engines._bias_arm_decline(caps, replace(facts, **changed), None) is None  # the 128-wide tile reads the bias from global memory
+        assert engines._bias_arm_decline(caps, replace(facts, d_qk=512, d_v=512, **changed), None) is not None  # d 512 is outside the row's bias shapes
     # A mask-free S_kv off the KV tile masks its tail in-kernel, so overrides keep the prepared launch (#1425).
     assert engines._prepared_decline_reason(caps, replace(facts, s_kv=129), 1) is None
 
@@ -388,7 +430,7 @@ def test_prepared_fp8_override_capability_envelope(dtype_o, feature, d_qk, d_v, 
 
     graph = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(graph, d=128)
-    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     facts = replace(_facts(graph), is_fp8=True, dtype=cudnn.data_type.FP8_E4M3, dtype_o=dtype_o, d_qk=d_qk, d_v=d_v)
     caps = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == engines.engine_name(arch=arch, fp8=True))
@@ -409,14 +451,21 @@ def test_prepared_fp8_override_capability_envelope(dtype_o, feature, d_qk, d_v, 
         table = graph.tensor(dim=(B, 1, 8, 1), stride=(8, 8, 1, 1), data_type=cudnn.data_type.INT32)
         changed.update(paged_k_table_t=table, paged_v_table_t=table)
     reason = engines._prepared_decline_reason(caps, replace(facts, **changed), 2 if feature == "split" else 1)
-    if feature in ("supported", "split", "head_dim", "sm107") or (arch == "sm100" and feature == "paged"):
+    if feature in ("supported", "split", "head_dim", "sm107", "paged"):
         assert reason is None
     else:
         assert reason is not None
-        if arch == "sm120" and feature == "paged":
-            assert "SM120 paged KV requires FP16/BF16" in reason
+        assert "prepared" in reason
+    if arch == "sm120" and feature == "paged":
+        # The prepared binder represents the tables at every width; the general FP8 tiles page through D256 and the D512 tile does not.
+        paged = replace(facts, **changed, padded=True, page_size=16, device_cc=(12, 0))
+        if (d_qk, d_v) == (512, 512):
+            d512 = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm120_d512_fp8_paired")
+            assert "paged" in engines.mismatch(d512, paged)
         else:
-            assert "prepared" in reason
+            general = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm120_fp8_general")
+            reason = engines.mismatch(general, paged)
+            assert reason is None or "paged" not in reason, reason
 
 
 @pytest.mark.parametrize("d,dv", [(64, 64), (112, 96), (384, 320)])
@@ -425,7 +474,7 @@ def test_prepared_fp8_dense_envelopes_do_not_expand_thd(d, dv):
 
     graph = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(graph, d=128)
-    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     facts = replace(_facts(graph), is_fp8=True, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16, d_qk=d, d_v=dv, thd=True)
     caps = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == _sm100_fp8_owner(facts))
@@ -468,7 +517,7 @@ def test_probe_accepts_bf16():
     q = g.tensor(dim=dims, stride=strides, data_type=cudnn.data_type.BFLOAT16, name="q")
     k = g.tensor(dim=dims, stride=strides, data_type=cudnn.data_type.BFLOAT16, name="k")
     v = g.tensor(dim=dims, stride=strides, data_type=cudnn.data_type.BFLOAT16, name="v")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides, dtype=cudnn.data_type.BFLOAT16)
     assert _sm100_half_owner(g) in _eligible(g)
 
@@ -476,7 +525,7 @@ def test_probe_accepts_bf16():
 def test_probe_rejects_uncoverable_head_dim():
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g, d=520)  # beyond the largest (d512) envelope
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     assert not _eligible(g)
 
@@ -486,7 +535,7 @@ def test_probe_rejects_misaligned_head_dim():
     # at 2 bytes/elem); d=60 is covered by every flavor but misaligned.
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g, d=60)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     assert not _eligible(g)
 
@@ -495,7 +544,7 @@ def test_probe_envelope_covers_small_head_dim():
     # Non-exact d=56 uses the D64 covering geometry of the explicit bodies.
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g, d=56)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     elig = _eligible(g)
     assert engines.engine_name() not in elig
@@ -512,7 +561,7 @@ def test_probe_envelope_mixed_dims_pick_covering_flavor():
     q = g.tensor(dim=(B, H, S, d_qk), stride=(S * H * d_qk, d_qk, H * d_qk, 1), data_type=DTYPE, name="q")
     k = g.tensor(dim=(B, H, S, d_qk), stride=(S * H * d_qk, d_qk, H * d_qk, 1), data_type=DTYPE, name="k")
     v = g.tensor(dim=(B, H, S, d_v), stride=(S * H * d_v, d_v, H * d_v, 1), data_type=DTYPE, name="v")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, (B, H, S, d_v), (S * H * d_v, d_v, H * d_v, 1))
     elig = _eligible(g)
     owner = _sm100_half_owner(g)
@@ -551,7 +600,7 @@ def test_probe_rejects_wrong_device_family(monkeypatch, device_cc, expected):
     monkeypatch.setattr(ga, "_device_cc", lambda: device_cc)
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     # SM80 now supports this D512 graph; engines for other families must decline.
     assert _eligible(g) == expected
@@ -561,7 +610,7 @@ def test_probe_rejects_bias():
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
     bias = g.tensor(dim=(1, H, S, S), stride=(H * S * S, S * S, S, 1), data_type=cudnn.data_type.FLOAT, name="bias")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, bias=bias)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, bias=bias)
     _finish_output(o, dims, strides)
     assert not _eligible(g)
 
@@ -569,7 +618,7 @@ def test_probe_rejects_bias():
 def test_probe_rejects_alibi():
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_alibi_mask=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_alibi_mask=True)
     _finish_output(o, dims, strides)
     assert not _eligible(g)
 
@@ -591,7 +640,7 @@ def test_probe_stats_log2_keeps_eligibility(stats_use_log2):
 def test_probe_rejects_second_op_on_graph():
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     r = g.relu(input=o, name="r")
     r.set_output(True).set_dim(dims).set_stride(strides)
@@ -601,7 +650,7 @@ def test_probe_rejects_second_op_on_graph():
 def test_probe_rejects_padding_mask_without_seq_len_kv():
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_padding_mask=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_padding_mask=True)
     _finish_output(o, dims, strides)
     assert not _eligible(g)
 
@@ -618,7 +667,7 @@ def test_probe_accepts_seq_len_q_with_padding_mask():
         k=k,
         v=v,
         attn_scale=0.1,
-        is_inference=True,
+        generate_stats=False,
         use_padding_mask=True,
         seq_len_kv=seq_kv,
         seq_len_q=seq_q,
@@ -639,7 +688,7 @@ def test_probe_rejects_non_int32_seq_len():
         k=k,
         v=v,
         attn_scale=0.1,
-        is_inference=True,
+        generate_stats=False,
         use_padding_mask=True,
         seq_len_kv=seq_kv,
     )
@@ -662,7 +711,7 @@ def test_probe_accepts_bottom_right_with_padded_seq_len_q():
         k=k,
         v=v,
         attn_scale=0.1,
-        is_inference=True,
+        generate_stats=False,
         use_causal_mask_bottom_right=True,
         use_padding_mask=True,
         seq_len_kv=seq_kv,
@@ -683,7 +732,7 @@ def test_probe_rejects_seq_len_q_without_padding_mask():
         k=k,
         v=v,
         attn_scale=0.1,
-        is_inference=True,
+        generate_stats=False,
         seq_len_q=seq_q,
     )
     _finish_output(o, dims, strides)
@@ -703,7 +752,7 @@ def _mk_thd_qkvo(g, *, mask_kwargs, d: int = D):
     v.set_ragged_offset(ro)
     seq_q = g.tensor(dim=(B, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.INT32, name="sq")
     seq_kv = g.tensor(dim=(B, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.INT32, name="skv")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_padding_mask=True, seq_len_q=seq_q, seq_len_kv=seq_kv, **mask_kwargs)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_padding_mask=True, seq_len_q=seq_q, seq_len_kv=seq_kv, **mask_kwargs)
     o.set_output(True).set_dim(dims).set_stride(strides)
     o.set_data_type(DTYPE)
     o.set_ragged_offset(ro)
@@ -765,7 +814,7 @@ def test_probe_accepts_right_band_widening():
     # BAND_RIGHT diagonal offset.
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, diagonal_band_right_bound=16)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, diagonal_band_right_bound=16)
     _finish_output(o, dims, strides)
     assert _sm100_half_owner(g) in _eligible(g)
     facts = ga.analyze(g)
@@ -776,7 +825,7 @@ def test_probe_rejects_negative_right_band():
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
     try:
-        o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, diagonal_band_right_bound=-4)
+        o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, diagonal_band_right_bound=-4)
     except (RuntimeError, ValueError):
         return  # the pygraph binding may reject it before the probe ever runs
     _finish_output(o, dims, strides)
@@ -788,7 +837,7 @@ def test_probe_rejects_bad_sink_shape():
     q, k, v, dims, strides = _mk_qkv(g)
     bad_sink = g.tensor(dim=(1, H, 2, 1), stride=(2 * H, 2, 1, 1), data_type=cudnn.data_type.FLOAT, name="badsink")
     try:
-        o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, sink_token=bad_sink)
+        o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, sink_token=bad_sink)
     except TypeError:
         pytest.skip("this cuDNN wheel's sdpa() binding predates sink_token")
     _finish_output(o, dims, strides)
@@ -802,7 +851,7 @@ def test_probe_rejects_non_fp32_sink():
     q, k, v, dims, strides = _mk_qkv(g)
     bad_sink = g.tensor(dim=(1, H, 1, 1), stride=(H, 1, 1, 1), data_type=cudnn.data_type.BFLOAT16, name="bf16sink")
     try:
-        o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, sink_token=bad_sink)
+        o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, sink_token=bad_sink)
     except TypeError:
         pytest.skip("this cuDNN wheel's sdpa() binding predates sink_token")
     _finish_output(o, dims, strides)
@@ -818,7 +867,7 @@ def test_resolve_causal_plus_swa():
         k=k,
         v=v,
         attn_scale=0.1,
-        is_inference=True,
+        generate_stats=False,
         use_causal_mask=True,
         sliding_window_length=128,
     )
@@ -834,7 +883,7 @@ def test_resolve_causal_plus_swa():
 def test_resolve_plain_swa_no_causal():
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, sliding_window_length=64)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, sliding_window_length=64)
     _finish_output(o, dims, strides)
     cfg = _facts(g)
     assert cfg.causal is False
@@ -844,7 +893,7 @@ def test_resolve_plain_swa_no_causal():
 def test_resolve_causal_bottom_right():
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask_bottom_right=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask_bottom_right=True)
     _finish_output(o, dims, strides)
     cfg = _facts(g)
     assert cfg.causal is True
@@ -855,7 +904,7 @@ def test_resolve_padding_mask_with_seq_len_kv():
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
     seq_kv = g.tensor(dim=(B, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.INT32, name="seq_kv")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_padding_mask=True, seq_len_kv=seq_kv)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_padding_mask=True, seq_len_kv=seq_kv)
     _finish_output(o, dims, strides)
     cfg = _facts(g)
     assert cfg.padded is True
@@ -886,7 +935,7 @@ def test_probe_rejects_bottom_right_swa_only():
         k=k,
         v=v,
         attn_scale=0.1,
-        is_inference=True,
+        generate_stats=False,
         diagonal_band_left_bound=64,
         diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT,
     )
@@ -903,7 +952,7 @@ def test_probe_accepts_ragged_skv_via_synth_padding():
     q = g.tensor(dim=(B, H, S, D), stride=(S * H * D, D, H * D, 1), data_type=DTYPE, name="q")
     k = g.tensor(dim=(B, H, s_kv, D), stride=(s_kv * H * D, D, H * D, 1), data_type=DTYPE, name="k")
     v = g.tensor(dim=(B, H, s_kv, D), stride=(s_kv * H * D, D, H * D, 1), data_type=DTYPE, name="v")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, (B, H, S, D), (S * H * D, D, H * D, 1))
     assert _sm100_half_owner(g) in _eligible(g)
 
@@ -915,7 +964,7 @@ def test_probe_accepts_ragged_skv_with_top_left_causal():
     q = g.tensor(dim=(B, H, S, D), stride=(S * H * D, D, H * D, 1), data_type=DTYPE, name="q")
     k = g.tensor(dim=(B, H, s_kv, D), stride=(s_kv * H * D, D, H * D, 1), data_type=DTYPE, name="k")
     v = g.tensor(dim=(B, H, s_kv, D), stride=(s_kv * H * D, D, H * D, 1), data_type=DTYPE, name="v")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask=True)
     _finish_output(o, (B, H, S, D), (S * H * D, D, H * D, 1))
     assert _sm100_half_owner(g) in _eligible(g)
 
@@ -923,7 +972,7 @@ def test_probe_accepts_ragged_skv_with_top_left_causal():
 def _mk_eligible_graph():
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask=True)
     _finish_output(o, dims, strides)
     return g
 
@@ -942,7 +991,7 @@ def test_knob_request_outside_domain_rejects_engine():
 def _mk_softmax_precision_graph(precision):
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask=True, softmax_precision=precision)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask=True, softmax_precision=precision)
     _finish_output(o, dims, strides)
     return g
 
@@ -979,7 +1028,7 @@ def _mk_prefolded_graph(flag, attn_scale=None):
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
     kw = {} if attn_scale is None else {"attn_scale": attn_scale}
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, is_inference=True, use_causal_mask=True, attn_scale_prefolded=flag, **kw)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, generate_stats=False, use_causal_mask=True, attn_scale_prefolded=flag, **kw)
     _finish_output(o, dims, strides)
     return g
 
@@ -1118,7 +1167,7 @@ def _mk_gqa_graph(h_q, h_kv, d=128):
     q = g.tensor(dim=dims_q, stride=strides_q, data_type=DTYPE, name="q")
     k = g.tensor(dim=dims_kv, stride=strides_kv, data_type=DTYPE, name="k")
     v = g.tensor(dim=dims_kv, stride=strides_kv, data_type=DTYPE, name="v")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask=True)
     _finish_output(o, dims_q, strides_q)
     return g
 
@@ -1137,12 +1186,11 @@ def test_knob_request_pack_gqa_on_mha_is_identity():
     assert _sm100_half_owner(g) in _eligible(g, engines.SdpaFwdKnobs(pack_gqa=True))
 
 
-def test_knob_request_pack_gqa_no_pow2_group_rejects_engine():
-    # GQA ratios 3 and 5 share no factor with tile_m (128): nothing can be
-    # packed, so an explicit pack_gqa=True is not honorable (never degraded).
-    g = _mk_gqa_graph(6, 2)
-    assert not _eligible(g, engines.SdpaFwdKnobs(pack_gqa=True))
-    assert not _eligible(_mk_gqa_graph(10, 2), engines.SdpaFwdKnobs(pack_gqa=True))
+def test_knob_request_pack_gqa_no_pow2_group_packs_whole_on_the_single_q_tile_only():
+    # GQA ratios 3 and 5 share no factor with tile_m (128): only the D128 single-Q
+    # decode tile packs them, whole (dead tail rows); every other owner declines.
+    for h_q, h_kv in ((6, 2), (10, 2)):
+        assert _eligible(_mk_gqa_graph(h_q, h_kv), engines.SdpaFwdKnobs(pack_gqa=True)) == {"sdpa_fwd_sm100_d128_single_q"}
 
 
 def test_knob_request_pack_gqa_partial_group_on_wired_flavors_only():
@@ -1169,7 +1217,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     # the two together so the gate cannot drift: the f16 SM100 row declares
     # exactly the adapter's flavors. Native SM107 admits D64, paged D192/V128, D512 and D576/V512;
     # native SM107 D128 uses a shared route predicate because dense CGA1 still
-    # requires whole groups. Native SM90 D128/D256/D512 admit gcd-based subgroups.
+    # requires whole groups. Native SM90 D128/D256/D512 and exact paged D576/V512 admit gcd-based subgroups.
     # SM120 wide half flavors admit larger groups as subgroups; quantized gates are unchanged.
     from cudnn.sdpa.fwd.api_dsl import _SM100_PARTIAL_PACK_GQA_FLAVORS
 
@@ -1179,7 +1227,17 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     native_sm107 = engines.engine_name(arch="sm107")
     assert by_name[native_sm107].pack_gqa_partial_d_shapes == frozenset({(64, 64), (192, 128), (512, 512), (576, 512)})
     native_sm90 = "sdpa_fwd_sm90_f16_three_wg"
-    assert by_name[native_sm90].pack_gqa_partial_d_shapes == frozenset({(128, 128), (256, 256), (512, 512)})
+    assert by_name[native_sm90].pack_gqa_partial_d_shapes == frozenset({(128, 128), (256, 256), (512, 512), (576, 512)})
+    # The SM90 batch-invariant class runs the three-WG body, so it packs as that row does.
+    sm90_bi = "sdpa_fwd_sm90_bi"
+    assert by_name[sm90_bi].pack_gqa_partial_d_shapes == by_name[native_sm90].pack_gqa_partial_d_shapes
+    # The SM100 class runs the single-Q body, so it packs as that row does.
+    sm100_bi = "sdpa_fwd_sm100_bi"
+    assert by_name[sm100_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_single_q"].pack_gqa_partial_d_shapes
+    assert by_name["sdpa_fwd_sm100_bi_lookahead"].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d256_lookahead"].pack_gqa_partial_d_shapes
+    # The Rubin class runs the shared single-Q body, so it packs as that row does.
+    sm107_bi = "sdpa_fwd_sm107_bi"
+    assert by_name[sm107_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm107_shared_single_q"].pack_gqa_partial_d_shapes
     native_sm120 = engines.engine_name(arch="sm120")
     assert by_name[native_sm120].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
     assert by_name["sdpa_fwd_sm120_d512_paired"].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
@@ -1197,7 +1255,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     sm107_half_owners = tuple(s.name for s in engines.ENGINE_SPECS if s.capabilities.implementation in engines._SM107_HALF_IMPLEMENTATIONS)
     for name in sm107_half_owners:
         assert by_name[name].pack_gqa_partial_d_shapes == by_name[native_sm107].pack_gqa_partial_d_shapes
-    no_partial_owners = ("sdpa_fwd_sm100_d192_multi_q",)
+    no_partial_owners = ("sdpa_fwd_sm100_d192_multi_q", "sdpa_fwd_sm100_bi_quad")
     for name in no_partial_owners:
         assert by_name[name].pack_gqa_partial_d_shapes == frozenset()
     others = {
@@ -1207,10 +1265,14 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
         not in (
             engines.engine_name(),
             "sdpa_fwd_sm100_d256_lookahead",
+            "sdpa_fwd_sm100_bi_lookahead",
             "sdpa_fwd_sm100_d512_2x2",
             native_sm107,
             "sdpa_fwd_sm107_d512_2x2",
             native_sm90,
+            sm90_bi,
+            sm100_bi,
+            sm107_bi,
             native_sm120,
             "sdpa_fwd_sm120_d512_paired",
             *small_half_owners,
@@ -1328,6 +1390,8 @@ def test_capabilities_positional_prefix_is_append_only():
     assert names[: len(legacy_order)] == list(legacy_order), names
     caps = engines.Capabilities(*[legacy_value(n) for n in legacy_order])
     assert caps.thd_padded_stats is True
+    assert caps.dense_cu_seq_len is False
+    assert names.index("dense_cu_seq_len") > names.index("cluster_reduces")
     assert caps.pack_gqa_partial_d_shapes is None
     assert caps.paged_d_shapes is None
     assert caps.thd_pack_gqa_d_shapes == frozenset()
@@ -1412,7 +1476,7 @@ def _mk_small_d_graph(d: int = 32, *, s_q: int = 256, s_kv: int = 256, dtype=cud
     q = g.tensor(dim=dims_q, stride=(s_q * H * d, d, H * d, 1), data_type=dtype, name="q")
     k = g.tensor(dim=dims_kv, stride=(s_kv * H * d, d, H * d, 1), data_type=dtype, name="k")
     v = g.tensor(dim=dims_kv, stride=(s_kv * H * d, d, H * d, 1), data_type=dtype, name="v")
-    kw = dict(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, **sdpa_kwargs)
+    kw = dict(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, **sdpa_kwargs)
     if bias is not None:
         kw["bias"] = g.tensor(dim=bias[0], stride=bias[1], data_type=bias[2], name="bias")
     if kv_mask is not None:
@@ -1484,7 +1548,7 @@ def test_kv_mask_is_described_with_its_dtype_and_makes_the_node_python_only(dtyp
     the ONE python-only ``sdpa`` input registered, and a graph without it reads ``has_kv_mask`` False."""
     from cudnn import _pygraph
 
-    assert _pygraph._CAPTURED_OPS["sdpa"]["python_only_in_kwargs"] == ("kv_mask",)
+    assert _pygraph._CAPTURED_OPS["sdpa"]["python_only_in_kwargs"] == ("kv_mask", "descale_k", "descale_v", "key_mask")
     assert _facts(_mk_small_d_graph()).has_kv_mask is False
     for dims in ((B, 1, 1, S), (1, 1, 1, S)):
         g = _mk_small_d_graph(kv_mask=(dims, _compact(dims), dt))
@@ -1583,7 +1647,7 @@ def test_sm107_small_tile_row_accepts_the_bias_and_kv_mask_in_their_served_forms
     pk = pad.tensor(dim=(B, H, S, d), stride=st, data_type=dt, name="k")
     pv = pad.tensor(dim=(B, H, S, d), stride=st, data_type=dt, name="v")
     pm = pad.tensor(dim=(B, 1, 1, S), stride=_compact((B, 1, 1, S)), data_type=cudnn.data_type.BOOLEAN, name="kv_mask")
-    po, _ = pad.sdpa(name="s", q=pq, k=pk, v=pv, attn_scale=0.1, is_inference=True, kv_mask=pm)
+    po, _ = pad.sdpa(name="s", q=pq, k=pk, v=pv, attn_scale=0.1, generate_stats=False, kv_mask=pm)
     _finish_output(po, (B, H, S, d), (S * H * d, d, H * d, 1), dtype=dt)
     why = engines.mismatch(caps, _facts(pad))
     assert why is not None and "q:" in why and "16-byte" in why, why
@@ -1731,18 +1795,19 @@ def test_thd_pack_gqa_admission_agrees_with_adapter(monkeypatch, cc, dtype, h_q,
         (6, 2, 1, 128, True),
         (12, 2, 1, 128, True),
         (24, None, 1, 128, True),
-        (3, 2, 1, 128, False),
-        (6, 1, 1, 128, False),
+        (3, 2, 1, 128, True),
+        (6, 1, 1, 128, True),
         (6, 1, 2, 128, False),
         (6, 2, 2, 128, False),
         (6, 2, 1, 256, False),
     ],
 )
 def test_sm107_paged_partial_pack_admission_agrees_with_adapter(monkeypatch, dtype, group, cga, split, dim, accepted):
-    """Both entry points admit the same paged partial-group domain before compilation."""
+    """The graph checker and the adapter carrying the route's Rubin body admit the same paged packed-group domain."""
     from cudnn.api_base import TensorDesc
     from cudnn.frost import buffers
-    from cudnn.sdpa.fwd import api_dsl, config_sm100
+    from cudnn.sdpa.fwd import api_dsl
+    from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q import config as multi_q
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 7))
@@ -1767,7 +1832,8 @@ def test_sm107_paged_partial_pack_admission_agrees_with_adapter(monkeypatch, dty
     caps = next(
         s.capabilities for s in engines.ENGINE_SPECS if s.name == ("sdpa_fwd_sm107_d128_multi_q" if dim == 128 else "sdpa_fwd_sm107_shared_d256_lookahead")
     )
-    reason = engines.mismatch(caps, facts, engines.SdpaFwdKnobs(cga=cga, split_kv=split, pack_gqa=True))
+    knobs = engines.SdpaFwdKnobs(cga=cga, split_kv=split, pack_gqa=True)
+    reason = engines.mismatch(caps, facts, knobs)
     assert (reason is None) == accepted, reason
 
     def desc(heads, tokens):
@@ -1789,14 +1855,84 @@ def test_sm107_paged_partial_pack_admission_agrees_with_adapter(monkeypatch, dty
         paged_page_size=16,
         paged_max_seq_len_kv=640,
     )
+    if dim == 128:
+        # The graph route attaches the Rubin body before admission; a bare adapter compiles the shared SM100 body.
+        api._selected_kernel = engines.select_sm107_half_geometry(facts, knobs)
     if accepted:
         assert api.check_support()
-        cfg, _ = config_sm100.make_cfg_d128(api.template_params())
-        assert cfg.PACK_G == math.gcd(group, 128)
+        cfg, _ = multi_q.make_cfg_d128(api.template_params())
+        assert cfg.PACK_G == group
         assert cfg.PACK_GQA and cfg.PAGED_KV and cfg.THD_VARLEN
     else:
         with pytest.raises((ValueError, NotImplementedError), match="PackGQA|split"):
             api.check_support()
+
+
+@pytest.mark.parametrize("group,cga", [(5, 2), (96, 2), (10, 1)])
+def test_sm107_whole_group_policy_matches_selected_config(monkeypatch, group, cga):
+    """The Rubin half policy row models the pack the selected multi-Q config launches: the same group at every S_q, offered
+    by default while S_q fits one cluster's tokens (``TILE_M // PACK_G`` per slab, as the kernel's grid counts them)."""
+    from cudnn.api_base import TensorDesc
+    from cudnn.frost import buffers
+    from cudnn.sdpa.fwd import api_dsl
+    from cudnn.sdpa.fwd.heuristics import _pack_gqa_eligible, _pack_gqa_group, _requires_divisible, _split_launch
+    from cudnn.sdpa.fwd.kernels.sm107.d128_f16_multi_q import config as multi_q
+
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 7))
+
+    def facts(s_q, thd):
+        io = cudnn.data_type.BFLOAT16
+        return ga.SdpaGraphFacts(
+            b=3 if thd else 2,
+            h_q=group,
+            h_kv=1,
+            s_q=s_q,
+            s_kv=640 if thd else 4096,
+            d_qk=128,
+            d_v=128,
+            dtype=io,
+            dtype_o=io,
+            causal=True,
+            thd=thd,
+            has_paged_kv=True,
+            padded=True,
+            page_size=16,
+            device_cc=(10, 7),
+        )
+
+    def desc(heads, tokens):
+        return TensorDesc(torch.bfloat16, (3, heads, tokens, 128), (tokens * heads * 128, 128, heads * 128, 1), (3, 1, 2, 0), "cuda:0")
+
+    api = api_dsl.SdpaFwdDslSm100(
+        desc(group, 513),
+        desc(1, 16),
+        desc(1, 16),
+        desc(group, 513),
+        is_causal=True,
+        seq_kv_lens_present=True,
+        cu_seq_q_lens=True,
+        thd=True,
+        cga=cga,
+        split_kv=1,
+        pack_gqa=True,
+        paged_page_size=16,
+        paged_max_seq_len_kv=640,
+    )
+    api._selected_kernel = engines.select_sm107_half_geometry(facts(513, True), engines.SdpaFwdKnobs(cga=cga, split_kv=1, pack_gqa=True))
+    assert api.check_support()
+    cfg, _ = multi_q.make_cfg_d128(api.template_params())
+    tokens = cfg.TILES_Q * (cfg.TILE_M // cfg.PACK_G) * cfg.CTA_MMA
+    row = engines.sm100_legacy_policy_spec("sdpa_fwd_prefill_sm107").capabilities
+    for s_q in (tokens, tokens + 1):
+        decode = facts(s_q, False)
+        assert _pack_gqa_group(row, decode, 128, True, 1) == cfg.PACK_G == group, s_q
+        assert _requires_divisible(row, decode, engines.SdpaFwdKnobs(cga=cga, split_kv=1)) == (s_q > tokens), s_q
+        if math.gcd(group, 128) == 1:
+            assert _pack_gqa_eligible(row, decode, 128, 1, cga) == (s_q == tokens), s_q
+        if cga == 2:
+            # At cga1 the split cost keeps the 128-row tile its constants were fitted with, for every group.
+            assert _split_launch(row, decode, 128, 128, cga, group).q_tiles == (1 if s_q == tokens else 2), s_q
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -1916,7 +2052,7 @@ def _mk_sm120_graph(d: int = 128, *, d_v: int | None = None, **sdpa_kwargs):
     q = g.tensor(dim=q_dims, stride=q_strides, data_type=DTYPE, name="q")
     k = g.tensor(dim=q_dims, stride=q_strides, data_type=DTYPE, name="k")
     v = g.tensor(dim=dims, stride=strides, data_type=DTYPE, name="v")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, **sdpa_kwargs)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, **sdpa_kwargs)
     _finish_output(o, dims, strides)
     return g
 
@@ -2003,7 +2139,7 @@ def test_probe_accepts_bottom_right_with_swa():
     # same causal_diag offset to the SWA lower limit as to the causal upper one.
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask_bottom_right=True, sliding_window_length=64)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask_bottom_right=True, sliding_window_length=64)
     _finish_output(o, dims, strides)
     assert _sm100_half_owner(g) in _eligible(g)
 
@@ -2081,7 +2217,7 @@ def test_sm120_probe_accepts_right_band_widening(monkeypatch):
             k=k,
             v=v,
             attn_scale=0.1,
-            is_inference=True,
+            generate_stats=False,
             diagonal_band_right_bound=16,
             diagonal_alignment=align,
         )
@@ -2100,7 +2236,7 @@ def test_sm120_probe_accepts_ragged_skv_without_padding_or_causal(monkeypatch):
     q = g.tensor(dim=(B, H, S, d), stride=(S * H * d, d, H * d, 1), data_type=DTYPE, name="q")
     k = g.tensor(dim=(B, H, s_kv, d), stride=(s_kv * H * d, d, H * d, 1), data_type=DTYPE, name="k")
     v = g.tensor(dim=(B, H, s_kv, d), stride=(s_kv * H * d, d, H * d, 1), data_type=DTYPE, name="v")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, (B, H, S, d), (S * H * d, d, H * d, 1))
     assert _SM120_HALF_FAMILY & _eligible(g)
 
@@ -2112,7 +2248,7 @@ def test_sm120_probe_accepts_mixed_head_dims(monkeypatch):
     q = g.tensor(dim=(B, H, S, d_qk), stride=(S * H * d_qk, d_qk, H * d_qk, 1), data_type=DTYPE, name="q")
     k = g.tensor(dim=(B, H, S, d_qk), stride=(S * H * d_qk, d_qk, H * d_qk, 1), data_type=DTYPE, name="k")
     v = g.tensor(dim=(B, H, S, d_v), stride=(S * H * d_v, d_v, H * d_v, 1), data_type=DTYPE, name="v")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask=True)
     _finish_output(o, (B, H, S, d_v), (S * H * d_v, d_v, H * d_v, 1))
     assert _SM120_HALF_FAMILY & _eligible(g)
 
@@ -2206,7 +2342,7 @@ def test_sm120_probe_accepts_sink(monkeypatch):
     q, k, v, dims, strides = _mk_qkv(g, d=128)
     sink = g.tensor(dim=(1, H, 1, 1), stride=(H, 1, 1, 1), data_type=cudnn.data_type.FLOAT, name="sink")
     try:
-        o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, sink_token=sink)
+        o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, sink_token=sink)
     except TypeError:
         pytest.skip("this cuDNN wheel's sdpa() binding predates sink_token")
     _finish_output(o, dims, strides)
@@ -2283,7 +2419,7 @@ def _mk_thd_cu_graph(*, extra_seq_len=False):
     if extra_seq_len:
         skv = g.tensor(dim=(B, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.INT32, name="skv")
         kw["seq_len_kv"] = skv
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask=True, use_padding_mask=True, **kw)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask=True, use_padding_mask=True, **kw)
     _finish_output(o, dims, strides)
     o.set_ragged_offset(ro)
     return g
@@ -2322,7 +2458,7 @@ def test_cu_seq_len_is_declined(side):
         k=k,
         v=v,
         attn_scale=0.1,
-        is_inference=True,
+        generate_stats=False,
         use_padding_mask=True,
         seq_len_kv=seq_kv,
         seq_len_q=seq_q,
@@ -2347,7 +2483,7 @@ def test_sm120_probe_accepts_padding_mask_with_seq_lens(monkeypatch):
         k=k,
         v=v,
         attn_scale=0.1,
-        is_inference=True,
+        generate_stats=False,
         use_padding_mask=True,
         seq_len_kv=seq_kv,
         seq_len_q=seq_q,
@@ -2362,7 +2498,7 @@ def _mk_sm120_layout_graph(strides, d=128):
     q = g.tensor(dim=dims, stride=strides, data_type=DTYPE, name="q")
     k = g.tensor(dim=dims, stride=strides, data_type=DTYPE, name="k")
     v = g.tensor(dim=dims, stride=strides, data_type=DTYPE, name="v")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     return g
 
@@ -2529,7 +2665,7 @@ def test_bwd_probe_rejects_forward_graph(monkeypatch):
     monkeypatch.setattr(ga, "_device_cc", lambda: (12, 0))
     g = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(g, d=_BWD_D)
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     assert not _bwd_eligible(g)
     # ... and symmetrically, the forward engines decline a backward graph.
@@ -2740,7 +2876,7 @@ def _mk_paged_graph(*, d=128, d_v=None, page_size=16, max_pages=8, hnd=True, pad
         kw["paged_attention_max_seq_len_kv"] = max_seq_len
     if sink:
         kw["sink_token"] = g.tensor(dim=(1, h, 1, 1), stride=(h, 1, 1, 1), data_type=cudnn.data_type.FLOAT, name="sink")
-    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_padding_mask=padding, seq_len_q=slq, seq_len_kv=slk, **kw)
+    o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_padding_mask=padding, seq_len_q=slq, seq_len_kv=slk, **kw)
     _finish_output(o, (b, h, 1, d_v), (h * d_v, d_v, d_v, 1))
     return g
 
@@ -2910,7 +3046,7 @@ def test_paged_quantized_rows_mismatch_reasons():
     rubin_small = spec["sdpa_fwd_sm107_d128_fp8_multi_q"].capabilities
     small_envelope = paged_facts(is_fp8=True, device_cc=(10, 7), d_qk=96, d_v=96)
     assert "owned by" in engines.mismatch(legacy_fp8_rubin, small_envelope)
-    assert "paged" in engines.mismatch(rubin_small, small_envelope)
+    assert engines.mismatch(rubin_small, small_envelope) is None  # the D128 multi-Q body pages its envelopes
     assert engines.mismatch(rubin_small, paged_facts(is_fp8=True, device_cc=(10, 7), d_qk=96, d_v=96, has_paged_kv=False)) is None
     assert "D512/V512 per-tensor FP8 envelope" in engines.mismatch(fp8_rubin, paged_facts(is_fp8=True, device_cc=(10, 7)))
     rubin_d512 = paged_facts(is_fp8=True, device_cc=(10, 7), d_qk=512, d_v=512)
@@ -3039,7 +3175,7 @@ def _mk_gated_graph(
     gdims = tuple(gate_dims) if gate_dims is not None else dims
     gstrides = tuple(gate_strides) if gate_strides is not None else _bshd_strides(*gdims[1:])  # default: G rides O's BSHD layout
     gate = g.tensor(dim=gdims, stride=gstrides, data_type=dtype, name="gate")
-    o_v, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True, use_causal_mask=True, **(sdpa_kwargs or {}))
+    o_v, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False, use_causal_mask=True, **(sdpa_kwargs or {}))
     if declare_o_v:
         o_v.set_dim(dims).set_stride(strides)
     if o_v_dtype is not None:
@@ -3123,7 +3259,7 @@ def _malformed_cases():
         g = _mk_graph()
         q, k, v, dims, strides = _mk_qkv(g, d=_D256)
         gate = g.tensor(dim=dims, stride=strides, data_type=DTYPE, name="gate")
-        o_v, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+        o_v, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
         o_v.set_dim(dims).set_stride(strides)
         o = g.mul(a=g.sigmoid(input=o_v), b=gate)
         _finish_output(o, dims, strides)
@@ -3146,7 +3282,7 @@ def _malformed_cases():
 
     def second_sdpa():
         g, ts = _mk_gated_graph()
-        o2, _ = g.sdpa(name="s2", q=ts["q"], k=ts["k"], v=ts["v"], attn_scale=0.1, is_inference=True)
+        o2, _ = g.sdpa(name="s2", q=ts["q"], k=ts["k"], v=ts["v"], attn_scale=0.1, generate_stats=False)
         _finish_output(o2, (B, H, S, _D256), (S * H * _D256, _D256, H * _D256, 1))
         return g
 
@@ -3160,7 +3296,7 @@ def _malformed_cases():
         g = _mk_graph()
         q, k, v, dims, strides = _mk_qkv(g, d=_D256)
         gate = g.tensor(dim=dims, stride=strides, data_type=DTYPE, name="gate")
-        o_v, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+        o_v, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
         o_v.set_dim(dims).set_stride(strides)
         _finish_output(g.mul(a=o_v, b=gate), dims, strides)
         return g
@@ -3360,7 +3496,7 @@ def test_override_admission_does_not_load_tensor_or_compiler(monkeypatch):
 
     graph = _mk_graph(is_override_shape_enabled=True)
     q, k, v, dims, strides = _mk_qkv(graph, d=128)
-    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     facts = _facts(graph)
     spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_multi_q")
@@ -3427,7 +3563,7 @@ def test_prepared_mxfp8_override_contract(thd, override, split, accepted, rubin_
 
     graph = _mk_graph()
     q, k, v, dims, strides = _mk_qkv(graph, d=128)
-    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+    o, _ = graph.sdpa(q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
     _finish_output(o, dims, strides)
     facts = replace(_facts(graph), is_mxfp8=True, thd=thd, shape_overrides=override)
     caps = next(s.capabilities for s in engines.ENGINE_SPECS if s.name == engines.engine_name(mxfp8=True))
@@ -3699,16 +3835,16 @@ def test_fp8_bwd_dtype_facts():
     assert (facts.h_q, facts.h_kv) == (H, H // 4)
 
 
-@pytest.mark.parametrize("cc", [(10, 7), (10, 0), (12, 0), (8, 0)], ids=["sm107", "sm100", "sm120", "sm80"])
+@pytest.mark.parametrize("cc", [(10, 7), (10, 0), (10, 3), (12, 0), (8, 0)], ids=["sm107", "sm100", "sm103", "sm120", "sm80"])
 def test_fp8_bwd_every_other_row_declines_by_message(monkeypatch, cc):
-    """The native Rubin and SM120 rows serve D256 per-tensor FP8 backward;
+    """SM100/103, SM107 and SM120 each serve D256 per-tensor FP8 backward;
     every other backward row and every forward row declines with a reason.
     A row in the device's SM range reaches the quantization-family gate.
     """
     monkeypatch.setattr(ga, "_device_cc", lambda: cc)
     g, _ = _mk_fp8_bwd_graph(use_causal_mask=True)
     facts = _facts(g)
-    served = {(10, 7): {"sdpa_bwd_sm107_fp8"}, (12, 0): {"sdpa_bwd_sm120_fp8"}}.get(cc, set())
+    served = {(10, 0): {"sdpa_bwd_d512_fp8"}, (10, 3): {"sdpa_bwd_d512_fp8"}, (10, 7): {"sdpa_bwd_sm107_fp8"}, (12, 0): {"sdpa_bwd_sm120_fp8"}}.get(cc, set())
     assert _bwd_eligible(g) == served and not _eligible(g)
     sm = cc[0] * 10 + cc[1]
     for spec in bwd_engines.ENGINE_SPECS:

@@ -6,11 +6,14 @@
 // native pack's observed storage/device and effective geometry are kept separate.
 #include "variant_pack.h"
 #include "sdpa_mxfp8_binding.h"
+#include "sdpa_memset_d32.h"
 #include <memory>
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
+#include <tuple>
 #include <string>
 #include <vector>
 
@@ -100,11 +103,15 @@ enum Role : size_t {
     Sinks,
     KTable,
     VTable,
+    ScoreMax,
+    ScoreSumExp,
     DescaleQ,
     DescaleK,
     DescaleV,
     ScaleO,
     AmaxO,
+    DescaleS,
+    ScaleS,
     SfQ,
     SfK,
     SfV,
@@ -122,11 +129,15 @@ constexpr std::array<const char *, NumRoles> names = {"q",
                                                       "sinks",
                                                       "paged_attention_k_table",
                                                       "paged_attention_v_table",
+                                                      "score_max",
+                                                      "score_sum_exp",
                                                       "descale_q",
                                                       "descale_k",
                                                       "descale_v",
                                                       "scale_o",
                                                       "amax_o",
+                                                      "descale_s",
+                                                      "scale_s",
                                                       "sf_q",
                                                       "sf_k",
                                                       "sf_v"};
@@ -164,6 +175,8 @@ enum HostSlot : size_t {
     OPartialPtr,
     LSEPartialPtr,
     PartialOStrides,
+    ScoreMaxPtr,
+    ScoreSumExpPtr,
     GatePtr,
     GateStrides,
     OriginPtrs,
@@ -196,6 +209,8 @@ constexpr std::array<const char *, NumHostSlots> host_slot_names = {"q_ptr",
                                                                     "o_partial_ptr",
                                                                     "lse_partial_ptr",
                                                                     "partial_o_strides",
+                                                                    "score_max_ptr",
+                                                                    "score_sum_exp_ptr",
                                                                     "gate_ptr",
                                                                     "gate_strides",
                                                                     "thd_origin_ptrs",
@@ -245,17 +260,23 @@ class SdpaThdBinder {
         workspace_alignment_ = py::hasattr(spec, "workspace_alignment") ? integer(spec, "workspace_alignment") : 16;
         if (workspace_alignment_ < 16 || (workspace_alignment_ & (workspace_alignment_ - 1)))
             invalid("native THD workspace alignment must be a power of two of at least 16 bytes");
-        b_               = integer(spec, "b");
-        qh_              = integer(spec, "qh");
-        kh_              = integer(spec, "kh");
-        device_          = integer(spec, "device_index");
-        lens_form_       = integer(spec, "lens_form");
-        off_o_desc_      = integer(spec, "off_o_desc");
-        cga_tile_m_      = integer(spec, "cga_tile_m");
-        total_q_         = optional_integer(spec, "total_q");
-        total_kv_        = optional_integer(spec, "total_kv");
-        has_lse_         = py::cast<bool>(spec.attr("has_lse"));
-        has_sink_        = py::cast<bool>(spec.attr("has_sink"));
+        b_          = integer(spec, "b");
+        qh_         = integer(spec, "qh");
+        kh_         = integer(spec, "kh");
+        device_     = integer(spec, "device_index");
+        lens_form_  = integer(spec, "lens_form");
+        off_o_desc_ = integer(spec, "off_o_desc");
+        cga_tile_m_ = integer(spec, "cga_tile_m");
+        total_q_    = optional_integer(spec, "total_q");
+        total_kv_   = optional_integer(spec, "total_kv");
+        has_lse_    = py::cast<bool>(spec.attr("has_lse"));
+        has_sink_   = py::cast<bool>(spec.attr("has_sink"));
+        // Score side outputs share the Stats operand's declared layout; ``has_lse`` then names that layout reference
+        // (the Stats tensor, or the first score tensor when the graph has no Stats).
+        has_score_max_     = py::hasattr(spec, "has_score_max") && py::cast<bool>(spec.attr("has_score_max"));
+        has_score_sum_exp_ = py::hasattr(spec, "has_score_sum_exp") && py::cast<bool>(spec.attr("has_score_sum_exp"));
+        if ((has_score_max_ || has_score_sum_exp_) && (!py::cast<bool>(spec.attr("has_lse")) || lse_padded_))
+            invalid("score outputs need an unpadded Stats-layout reference operand");
         lse_head_major_  = py::cast<bool>(spec.attr("lse_head_major"));
         lse_head_stride_ = integer(spec, "lse_head_stride");
         lse_stride_override_ =
@@ -292,9 +313,12 @@ class SdpaThdBinder {
                 cga_tile_m_ == 128 && split_dv == 128 && (split_dq == 128 || (!paged_ && split_dq == 192));
             const bool d256_split = cga_tile_m_ == 256 && split_dq == 256 && split_dv == 256;
             const bool d576_split = cga_tile_m_ == 128 && split_dq == 576 && split_dv == 512;
-            if ((has_sink_ && !(d576_split || (paged_ && d128_split && split_dq == 128))) || splits_ <= 1 ||
-                split_capacity_ <= 0 || split_capacity_ > INT32_MAX || off_partial_o_ < 0 || off_partial_lse_ < 0 ||
-                off_partial_o_ % 16 || off_partial_lse_ % 16 || !(d64_split || d128_split || d256_split || d576_split))
+            // SM90 three-WG paged split: 64-row tiles, any admitted head pair through D512; the combine folds sinks.
+            const bool sm90_split = cga_tile_m_ == 64 && paged_ && split_dq <= 512 && split_dv <= 512;
+            if ((has_sink_ && !(d576_split || sm90_split || (paged_ && d128_split && split_dq == 128))) ||
+                splits_ <= 1 || split_capacity_ <= 0 || split_capacity_ > INT32_MAX || off_partial_o_ < 0 ||
+                off_partial_lse_ < 0 || off_partial_o_ % 16 || off_partial_lse_ % 16 ||
+                !(d64_split || d128_split || d256_split || d576_split || sm90_split))
                 invalid("invalid prepared packed split geometry");
             const int64_t partial_rows = multiply(multiply(splits_, split_capacity_), qh_);
             if (off_partial_o_ < add(off_o_desc_, multiply(add(b_, 3), 128)) ||
@@ -361,11 +385,14 @@ class SdpaThdBinder {
                                     integer(spec, "d_v") == 256 && splits_ > 1;
             const bool d576_split = !quantized_ && cga_tile_m_ == 128 && integer(spec, "d_qk") == 576 &&
                                     integer(spec, "d_v") == 512 && splits_ > 1;
+            const bool sm90_split = !quantized_ && paged_ && cga_tile_m_ == 64 && splits_ > 1;
             if ((quantized_ && !nonpaged_fp8_origin_caps && mx_scales_ && paged_) ||
-                (splits_ != 1 && !d64_split && !d128_split && !d192_split && !d256_split && !d576_split) || has_gate_)
+                (splits_ != 1 && !d64_split && !d128_split && !d192_split && !d256_split && !d576_split &&
+                 !sm90_split) ||
+                has_gate_)
                 invalid(
                     "physical THD origins require ungated half unsplit/D64/D128 split/nonpaged D192 split/D256 "
-                    "split/native D576 "
+                    "split/native D576 split/SM90 paged "
                     "split or unsplit "
                     "per-tensor FP8/nonpaged MXFP8 map or FP8/MXFP8 per-port-capacity pointer-origin plans");
             auto specs = py::cast<py::tuple>(spec.attr("origin_specs"));
@@ -399,6 +426,23 @@ class SdpaThdBinder {
             }
         }
         if (order.size() != template_.size()) invalid("native THD host argument template has the wrong size");
+        // FP8 K/V descale_v: an O multiplier the kernel reads per call; a None template slot means it is compiled out.
+        if (auto found = std::find(order.begin(), order.end(), "o_scale");
+            found != order.end() && !template_[static_cast<size_t>(found - order.begin())].is_none())
+            o_scale_index_ = static_cast<size_t>(found - order.begin());
+        // The batch-invariant D256 prefill's merged-O scratch, at this workspace offset, bound in o_partial_ptr. Its
+        // leading bi_om_lock_words Int32 slot locks are zeroed on the launch stream before every launch.
+        bi_om_offset_     = py::hasattr(spec, "bi_om_offset") ? integer(spec, "bi_om_offset") : -1;
+        bi_om_lock_words_ = py::hasattr(spec, "bi_om_lock_words") ? integer(spec, "bi_om_lock_words") : 0;
+        if (bi_om_offset_ >= 0 &&
+            (splits_ > 1 || bi_om_offset_ % 16 || bi_om_offset_ < add(off_o_desc_, multiply(add(b_, 3), 128)) ||
+             (scratch_bytes_ >= 0 && bi_om_offset_ >= scratch_bytes_)))
+            invalid("a merged-O scratch needs an unsplit plan and a region after the THD metadata");
+        if (bi_om_offset_ >= 0
+                ? (bi_om_lock_words_ <= 0 ||
+                   (scratch_bytes_ >= 0 && add(bi_om_offset_, multiply(bi_om_lock_words_, 4)) >= scratch_bytes_))
+                : bi_om_lock_words_ != 0)
+            invalid("a merged-O scratch needs its slot locks inside it");
         for (size_t slot = 0; slot < NumHostSlots; ++slot) {
             if (slot == OriginPtrs && !has_origins_) continue;
             if (slot == OriginCaps) {
@@ -413,7 +457,10 @@ class SdpaThdBinder {
             }
             // Nonpaged hosts (including SM120) need not expose paged ABI slots.
             if (!paged_ && slot >= KTablePtr && slot <= NumPages) continue;
-            if (splits_ == 1 && slot >= OPartialPtr && slot <= PartialOStrides) continue;
+            if (splits_ == 1 && slot >= OPartialPtr && slot <= PartialOStrides &&
+                !(slot == OPartialPtr && bi_om_offset_ >= 0))
+                continue;
+            if ((slot == ScoreMaxPtr && !has_score_max_) || (slot == ScoreSumExpPtr && !has_score_sum_exp_)) continue;
             // Only a gated plan addresses the gate slots (an ungated gate-capable host keeps the template's None
             // there).
             if (!has_gate_ && (slot == GatePtr || slot == GateStrides)) continue;
@@ -431,7 +478,7 @@ class SdpaThdBinder {
             if (has_v_table_strides_) table_v_strides_index_ = static_cast<size_t>(found - order.begin());
         }
         if (quantized_) {
-            for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= AmaxO; ++role) {
+            for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= last_scalar_role(); ++role) {
                 const auto name  = std::string(names[role]) + "_ptr";
                 const auto found = std::find(order.begin(), order.end(), name);
                 if (found == order.end()) invalid("native THD FP8 host has no argument " + name);
@@ -469,6 +516,8 @@ class SdpaThdBinder {
          py::object stream,
          py::object scale,
          int64_t gate_index) const {
+        if (bi_om_offset_ >= 0)
+            invalid("a plan with a merged-O scratch binds through execute (its slot locks are reset there)");
         return bind_launch(pack, indices, workspace, std::move(stream), std::move(scale), gate_index).frame;
     }
 
@@ -607,6 +656,28 @@ class SdpaThdBinder {
         } else if (lse.filled) {
             invalid("this specialization was compiled without a Stats output; construct the API without sample_lse");
         }
+        const std::array<std::tuple<Role, bool, const char *>, 2> score_roles{
+            std::tuple<Role, bool, const char *>{ScoreMax, has_score_max_, "score_max"},
+            std::tuple<Role, bool, const char *>{ScoreSumExp, has_score_sum_exp_, "score_sum_exp"}};
+        for (const auto &[role, present, label] : score_roles) {
+            const auto &score = facts[role];
+            if (!present) {
+                if (score.filled)
+                    invalid(std::string("this specialization was compiled without ") + label +
+                            "; construct the API without it");
+                continue;
+            }
+            if (!score.filled) invalid(std::string(label) + " is required by this compiled specialization");
+            on_device(score, label);
+            if (!dtype_is(score, kDLFloat, 32)) invalid(std::string(label) + " must be float32");
+            if (score.pointer % 4 != 0) invalid(std::string(label) + " must be 4-byte aligned");
+            bool same = score.shape.size() == lse.shape.size();
+            for (size_t i = 0; same && i < score.shape.size(); ++i)
+                same = score.shape[i] == lse.shape[i] && (score.shape[i] == 1 || stride(score, i) == stride(lse, i));
+            if (!same) invalid(std::string(label) + " must have the same shape and strides as the Stats operand");
+            if (span(score) >= 0 ? (span(lse) >= 0 && span(score) < span(lse)) : (!lse_head_major_ && !lse_padded_))
+                invalid(std::string(label) + " observed storage must cover the Stats operand's");
+        }
         int64_t tq = std::min(capacity(facts[Q], geometry[Q], "q"), capacity(facts[O], geometry[O], "o"));
         if (total_q_ >= 0) tq = std::min(tq, total_q_);
         if (lse_capacity >= 0) tq = std::min(tq, lse_capacity);
@@ -673,6 +744,8 @@ class SdpaThdBinder {
         put(frame, QLensPtr, py::int_(q_lens.pointer));
         put(frame, KVLensPtr, py::int_(kv_lens.pointer));
         if (has_lse_) put(frame, LSEPtr, py::int_(lse.pointer));
+        if (has_score_max_) put(frame, ScoreMaxPtr, py::int_(facts[ScoreMax].pointer));
+        if (has_score_sum_exp_) put(frame, ScoreSumExpPtr, py::int_(facts[ScoreSumExp].pointer));
         if (has_gate_) {
             put(frame, GatePtr, py::int_(gate->pointer));
             put(frame, GateStrides, py::make_tuple(gate_geometry.token, gate_geometry.token, gate_geometry.head));
@@ -704,6 +777,7 @@ class SdpaThdBinder {
         put(frame, SinksPtr, py::int_(has_sink_ ? facts[Sinks].pointer : 0));
         put(frame, MetaPtr, py::int_(workspace));
         put(frame, ODescPtr, py::int_(add(workspace, off_o_desc_)));
+        if (bi_om_offset_ >= 0) put(frame, OPartialPtr, py::int_(add(workspace, bi_om_offset_)));
         if (splits_ > 1) {
             put(frame, OPartialPtr, py::int_(add(workspace, off_partial_o_)));
             put(frame, LSEPartialPtr, py::int_(add(workspace, off_partial_lse_)));
@@ -722,8 +796,17 @@ class SdpaThdBinder {
             int64_t workspace,
             py::object stream,
             py::object scale,
-            int64_t gate_index) const {
+            int64_t gate_index,
+            py::object o_scale = py::none()) const {
+        if (o_scale.is_none() != (o_scale_index_ == SIZE_MAX))
+            invalid(o_scale.is_none() ? "this plan needs its o_scale (descale_v) per call"
+                                      : "this plan takes no o_scale");
         auto bound = bind_launch(pack, indices, workspace, stream, std::move(scale), gate_index);
+        if (!o_scale.is_none() && !bound.frame.is_none()) {
+            py::list args(bound.frame);
+            args[o_scale_index_] = o_scale;
+            bound.frame          = py::tuple(args);
+        }
         // Binding (including all quantized scalars) finishes before any write.
         // The seed is an existing declared operation, including empty Q.
         if (bound.padded_lse)
@@ -736,6 +819,7 @@ class SdpaThdBinder {
             if (quantized_) zero_word_(bound.amax, 4, py::int_(stream));
             return false;
         }
+        if (bi_om_offset_ >= 0) reset_bi_om_locks(add(workspace, bi_om_offset_), stream);
         // Retain the official Python tvm-ffi entry: it owns error conversion and
         // the stable tuple/stream ABI. No private TVM object layouts or new build
         // dependency. Observation and validation stay entirely native above.
@@ -747,6 +831,23 @@ class SdpaThdBinder {
     int64_t
     ordered_workspace_bytes() const {
         return scratch_bytes_;
+    }
+
+    void
+    reset_bi_om_locks(int64_t locks, const py::object &stream) const {
+        // Every slot starts free for this launch, on its stream. Never left to the kernel: the caller's workspace is
+        // uninitialized at first use and other plans write it between launches.
+        const auto fn = memset_d32_async();
+        if (!fn)
+            invalid("resetting the merged-O scratch's slot locks needs the CUDA driver entry point cuMemsetD32Async");
+        const int64_t handle = stream.is_none() ? 0 : py::cast<int64_t>(py::int_(stream));
+        const auto status    = fn(static_cast<CUdeviceptr>(locks),
+                               0u,
+                               static_cast<size_t>(bi_om_lock_words_),
+                               reinterpret_cast<CUstream>(static_cast<intptr_t>(handle)));
+        if (status != CUDA_SUCCESS)
+            invalid("cuMemsetD32Async failed resetting the merged-O scratch's slot locks (CUresult " +
+                    std::to_string(static_cast<int>(status)) + ")");
     }
 
     py::object
@@ -772,7 +873,9 @@ class SdpaThdBinder {
                                          &workspace_device);
         // Complete unsupported producer protocols in the existing shared Python
         // normalizer. Never re-read supported operands or discard observations.
-        if (scratch_bytes_ < 0 || !py::cast<py::list>(read[1]).empty() || read[2].is_none()) return read;
+        if (scratch_bytes_ < 0 || o_scale_index_ != SIZE_MAX || !py::cast<py::list>(read[1]).empty() ||
+            read[2].is_none())
+            return read;
         const auto extent = py::cast<py::tuple>(read[2]);
         const int64_t ptr = py::cast<int64_t>(extent[0]);
         if (scratch_bytes_) {
@@ -793,12 +896,17 @@ class SdpaThdBinder {
     }
 
    private:
+    // Per-tensor FP8 also binds Scale_S / Descale_S (the kernels scale O by their product).
+    size_t
+    last_scalar_role() const {
+        return mx_scales_ ? AmaxO : ScaleS;
+    }
     void
     bind_quantized_scalars(const std::vector<NativeOperandView> &facts, BoundLaunch &bound, int64_t workspace) const {
         if (!workspace || workspace % 16) invalid("prepared FP8 requires an aligned caller workspace");
         const auto scratch = add(workspace, quant_offset_), identity = add(scratch, 4), end = add(identity, 4);
-        std::array<int64_t, 5> pointers{};
-        for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= AmaxO; ++role) {
+        std::array<int64_t, 7> pointers{};
+        for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= last_scalar_role(); ++role) {
             const auto &f = facts[role];
             int64_t ptr;
             if (!f.filled) {
@@ -851,7 +959,7 @@ class SdpaThdBinder {
         if (!bound.frame.is_none()) {
             py::list frame(bound.frame);
             if (mx_scales_) mx_scales_->bind(facts, SfQ, &frame, true, false, b_, 0, 0, 0);
-            for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= AmaxO; ++role)
+            for (size_t role = mx_scales_ ? AmaxO : DescaleQ; role <= last_scalar_role(); ++role)
                 frame[quant_indices_[role - DescaleQ]] = py::int_(pointers[role - DescaleQ]);
             bound.frame = py::tuple(frame);
         }
@@ -907,8 +1015,10 @@ class SdpaThdBinder {
             hs = decl[3];
             es = decl[4];
         } else if (f.shape.size() == 4) {
-            if (f.shape[0] != b || f.shape[1] != h || f.shape[3] != d)
-                invalid(std::string(name) + ": effective shape must be (B, H, S, D) for this plan");
+            // (1, H, T, D) is the one-batch view of the packed buffer; ragged offsets and observed storage bound the
+            // tokens.
+            if ((f.shape[0] != b && f.shape[0] != 1) || f.shape[1] != h || f.shape[3] != d)
+                invalid(std::string(name) + ": effective shape must be (B, H, S, D) or (1, H, T, D) for this plan");
             ts = stride(f, 2);
             hs = stride(f, 1);
             es = stride(f, 3);
@@ -1046,6 +1156,7 @@ class SdpaThdBinder {
     py::object fn_, owner_, fill_word_, zero_word_;
     py::object lse_fill_plan_, seed_stats_, neg_inf_;
     py::tuple template_;
+    size_t o_scale_index_ = SIZE_MAX;
     std::array<size_t, NumHostSlots> index_;
     std::array<std::array<int64_t, 6>, 4> declarations_;
     std::array<int, 4> dtype_code_, dtype_bits_;
@@ -1055,7 +1166,7 @@ class SdpaThdBinder {
     bool has_gate_ = false;
     int gate_code_ = kDLBfloat;
     std::array<int64_t, 6> gate_decl_{};
-    std::array<size_t, 5> quant_indices_;
+    std::array<size_t, 7> quant_indices_;
     bool has_v_table_strides_     = false;
     size_t table_v_strides_index_ = 0;
     std::unique_ptr<SdpaMxScaleBinding> mx_scales_;
@@ -1063,13 +1174,16 @@ class SdpaThdBinder {
     int64_t quant_offset_  = 0;
     bool quantized_ = false, has_amax_ = false;
     int64_t b_, qh_, kh_, device_, lens_form_, off_o_desc_, total_q_, total_kv_, lse_head_stride_;
+    int64_t bi_om_offset_     = -1;
+    int64_t bi_om_lock_words_ = 0;
     int64_t cga_tile_m_, units_, page_size_, workspace_alignment_;
     int64_t wave_envelope_ = 0, resident_units_ = 0, initial_wave_limit_ = 0;
     int64_t unit_rows_, unit_heads_;
     int64_t splits_ = 1, split_capacity_ = 0, off_partial_o_ = 0, off_partial_lse_ = 0;
     int64_t sq_max_ = 0, lse_elements_ = 0, lse_span_ = 0, live_sq_max_ = -1;
     std::array<int64_t, 3> lse_strides_{};
-    bool lse_padded_ = false;
+    bool lse_padded_    = false;
+    bool has_score_max_ = false, has_score_sum_exp_ = false;
     bool has_lse_, has_sink_, lse_head_major_, lse_stride_override_, paged_, paged_hnd_, paged_v_hnd_, fixed_batch_;
 };
 
@@ -1093,6 +1207,10 @@ init_sdpa_thd_binding(py::module_ &m) {
              py::arg("indices"),
              py::arg("stream").none())
         .def_prop_ro_static("supports_physical_origins", [](py::object) { return true; })
+        // The batch-invariant D256 prefill's merged-O scratch (bi_om_offset spec attribute) in o_partial_ptr.
+        .def_prop_ro_static("supports_bi_om_scratch", [](py::object) { return true; })
+        // ... and the reset of its leading slot locks (bi_om_lock_words) before every launch.
+        .def_prop_ro_static("supports_bi_om_locks", [](py::object) { return true; })
         .def_prop_ro_static("supports_physical_origin_caps", [](py::object) { return true; })
         .def_prop_ro_static("supports_nonpaged_fp8_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_nonpaged_fp8_origin_maps", [](py::object) { return true; })
@@ -1100,9 +1218,12 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_nonpaged_mxfp8_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_native_d576", [](py::object) { return true; })
         .def_prop_ro_static("supports_mixed_fp8_kv", [](py::object) { return true; })
+        .def_prop_ro_static("supports_o_scale", [](py::object) { return true; })
         .def_prop_ro_static("supports_native_d576_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_physical_origins", [](py::object) { return true; })
+        .def_prop_ro_static("supports_thd_score_outputs", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_fp8_physical_origins", [](py::object) { return true; })
+        .def_prop_ro_static("supports_fp8_s_scales", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_split_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_nonpaged_d128_split_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_nonpaged_d192_split_physical_origins", [](py::object) { return true; })
@@ -1110,6 +1231,7 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_initial_wave_geometry", [](py::object) { return true; })
         .def_prop_ro_static("supports_stats_stride_override", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_packed_split", [](py::object) { return true; })
+        .def_prop_ro_static("supports_sm90_paged_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_split_sink", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_d64_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_d64_split_physical_origins", [](py::object) { return true; })
@@ -1148,8 +1270,9 @@ init_sdpa_thd_binding(py::module_ &m) {
              py::arg("indices"),
              py::arg("workspace"),
              py::arg("stream"),
-             py::arg("scale") = py::none(),
-             py::arg("gate")  = -1);
+             py::arg("scale")   = py::none(),
+             py::arg("gate")    = -1,
+             py::arg("o_scale") = py::none());
 }
 
 }  // namespace python_bindings

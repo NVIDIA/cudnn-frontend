@@ -508,7 +508,8 @@ def test_cluster_barrier_is_one_ordered_pair_behind_every_role():
     assert ast.unparse(first) == f"nvvm.{arrive}()" and ast.unparse(second) == f"nvvm.{wait}()"
     for role in roles:
         assert not any(isinstance(n, ast.Return) for n in ast.walk(_function(tree, role))), f"{role} must not return early"
-    host = _function(tree, "_host")
+    # Both host entries (_host, _host_key_mask) launch through _host_chain.
+    host = _function(tree, "_host_chain")
     clusters = [k for n in ast.walk(host) if isinstance(n, ast.Call) for k in n.keywords if k.arg == "cluster"]
     assert len(clusters) == 1 and ast.unparse(clusters[0].value) == "(1, 1, SPLIT_KV) if args[-2] is not None else None"
     # in this form the tensor-memory load in front of the release is issued only where its thread stores from it
@@ -560,6 +561,7 @@ def test_adapter_passes_the_keywords_only_for_a_requested_plan(stats, requested)
         k_desc=None,
         use_pdl=False,
         stats_log2=False,
+        key_mask_desc=None,
         gate_desc=None,
         _device_cc=(10, 0),
         s_q_max=2,

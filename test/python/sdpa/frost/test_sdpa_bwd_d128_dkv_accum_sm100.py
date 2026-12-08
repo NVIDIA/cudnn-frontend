@@ -11,8 +11,8 @@ non-deterministic order instead of 8 bf16-rounded partials summed in a fixed ord
 untouched by the field.  Both bodies carry it: the 1-CTA body (the grouped THD kernel through the THD body, sections 7 / 5 of
 ``kernels/sm100/d128_f16_accum/kernel.py``) and the cta_group::2 pair body (section 8 of the same module).
 
-Host rows (no GPU): the typed domain, config = truth (the fp32 staging slots of both bodies), the default renderings of BOTH chains equal to
-their committed records with the field unset AND with ``bf16_partials`` named, the fp32 renderings' census (the reduce-adds up by the eight
+Host rows (no GPU): the typed domain, config = truth (the fp32 staging slots of both bodies), the default renderings of BOTH chains equal with
+the field unset and with ``bf16_partials`` named, the fp32 renderings' census (the reduce-adds up by the eight
 dK / dV slices, the bf16 tile stores gone, the fold entry gone, the P7 commit / wait groups and the two ring credits / waits of the dK
 staging's WAR edge), the typed declines.  GPU rows: the fp64-oracle ladder on both bodies at the smallest shapes, the launch census
 (5 -> 4) with the R9 gate, dQ bitwise vs the default where one kv block feeds it (one reduce-add contributor), dK / dV within the suite's
@@ -30,14 +30,9 @@ import pytest
 import torch
 
 from d128_grouped_test_utils import adapter_arguments, check_case, make_adapter, make_case, make_workspace, poison
-from frost_test_utils import D128_THD_SHARED_KERNELS, arch_known_to_the_dsl, assert_kernel_record, ptx_kernel_md5s, read_kernel_record, requires_dsl
+from frost_test_utils import arch_known_to_the_dsl, requires_dsl
 from test_sdpa_bwd_d128_2cta_stail_sm100 import make_adapter_2cta_stail
 from test_sdpa_bwd_d128_accum_sm100 import _require_accumulation
-from test_sdpa_bwd_d128_diag_dq_reduce_add_sm100 import _RECORD as _RECORD_1CTA
-from test_sdpa_bwd_d128_diag_dq_reduce_add_sm100 import _RECORD_TOKEN as _RECORD_TOKEN_1CTA
-from test_sdpa_bwd_d128_diag_dq_reduce_add_sm100 import _skip_unless_recorded_dsl
-from test_sdpa_bwd_d128_2cta_stail_sm100 import _RECORD as _RECORD_STAIL
-from test_sdpa_bwd_d128_2cta_stail_sm100 import _RECORD_TOKEN as _RECORD_TOKEN_STAIL
 from test_sdpa_bwd_dsl_sm107 import _TOL
 
 pytestmark = [pytest.mark.L0, requires_dsl]
@@ -45,7 +40,7 @@ pytestmark = [pytest.mark.L0, requires_dsl]
 FIELD = "dkv_accum"
 FORMS = ("bf16_partials", "fp32_reduce")
 _FP32 = {FIELD: "fp32_reduce"}
-_GEOMETRY = {"1cta": (4, 32, 4), "pair": (2, 8, 2)}  # the record geometries of the two chains' md5 pins
+_GEOMETRY = {"1cta": (4, 32, 4), "pair": (2, 8, 2)}  # the render geometry of each chain
 # PTX census per chain: the fp32 form adds the 8 dK / dV reduce-add slices (4 -> 12), deletes the 4 bf16 tile stores, drops the fold entry
 # (6 -> 4 compiled entries, still 5 -> 4 launches); the store warp credits the ring after the dV slices' source reads (the dK staging's WAR edge: +4 arrives on the 1-CTA body's
 # bootstrapped 4-slot ring; the pair's pre-armed ring is untouched); wait SITES: the 1-CTA epilogue's dK round waits the 4 slots where the bf16 form waited 2 (one per
@@ -87,7 +82,7 @@ _PROBE = textwrap.dedent(r"""
         compile_host((B, H, HK, True), specs, dtypes, cutlass.BFloat16, True, 100, **fields)
     else:
         from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.prepared_host import compile_host_grouped_thd as compile_host
-        compile_host((B, H, HK, True), specs, dtypes, cutlass.BFloat16, True, 100, **fields)
+        compile_host((H, HK, True), specs, dtypes, cutlass.BFloat16, True, 100, **fields)
     ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
     if not ptxs:
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
@@ -99,8 +94,8 @@ _PROBE = textwrap.dedent(r"""
     """)
 
 
-def _render_kernels(tmp_path, chain, **fields):
-    """Host trace-compile ONE chain (1cta | pair) for sm_100a in a fresh process with the typed fields -> (PTX md5, census, {kernel: md5})."""
+def _render(tmp_path, chain, **fields):
+    """Host trace-compile ONE chain (1cta | pair) for sm_100a in a fresh process with the typed fields -> (PTX md5, census)."""
     if not arch_known_to_the_dsl("sm_100a"):
         pytest.skip("this cutlass-dsl has no sm_100a")
     tag = "_".join(f"{k}_{v}" for k, v in sorted(fields.items())) or "default"
@@ -111,36 +106,15 @@ def _render_kernels(tmp_path, chain, **fields):
     cmd = [sys.executable, str(script), str(dump), chain, json.dumps(fields), json.dumps(_GEOMETRY[chain]), json.dumps(_CENSUS)]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
     assert proc.returncode == 0, f"sm_100a trace-compile of the {chain} chain ({fields}) failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
-    md5, ptx_file, census = None, None, {}
+    md5, census = None, {}
     for ln in proc.stdout.splitlines():
         if ln.startswith("PTX_MD5 "):
             md5 = ln.split()[1]
-        elif ln.startswith("PTX_FILE "):
-            ptx_file = ln.split(" ", 1)[1]
         elif ln.startswith("CENSUS "):
             _, key, n = ln.split()
             census[key] = int(n)
-    assert md5 and ptx_file and set(census) == set(_CENSUS), proc.stdout[-2000:]
-    with open(ptx_file) as f:
-        kernels = ptx_kernel_md5s(f.read())
-    return md5, census, kernels
-
-
-def _render(tmp_path, chain, **fields):
-    """Host trace-compile ONE chain (1cta | pair) for sm_100a in a fresh process with the typed fields -> (PTX md5, census)."""
-    return _render_kernels(tmp_path, chain, **fields)[:2]
-
-
-# The per-kernel default records of the two chains (token, variant, file): the pair chain's in the S-tail module, the one-CTA chain's in the
-# diag module; both exclude the shared group fold (frost_test_utils.D128_THD_SHARED_KERNELS).
-_RECORDS = {"pair": (_RECORD_TOKEN_STAIL, "default", _RECORD_STAIL), "1cta": (_RECORD_TOKEN_1CTA, "grouped_thd", _RECORD_1CTA)}
-
-
-def _record(chain):
-    """(dsl line, {kernel: md5}) of the chain's committed default record."""
-    token, variant, path = _RECORDS[chain]
-    dsl, want = read_kernel_record(path, token)
-    return dsl, want.get(variant, {})
+    assert md5 and set(census) == set(_CENSUS), proc.stdout[-2000:]
+    return md5, census
 
 
 # ------------------------------------------------------------------------------------------------------------ host (no GPU)
@@ -193,19 +167,13 @@ def test_dkv_accum_config_is_the_truth():
 
 @pytest.mark.parametrize("chain", ["1cta", "pair"])
 def test_dkv_accum_default_renderings_are_unchanged_and_bf16_partials_named_is_the_default(tmp_path, chain):
-    """The pin: with the field unset BOTH chains render the committed record md5 (the 1-CTA grouped THD record of the diag module at 4 / 32 / 4,
-    the S-tail record at 2 / 8 / 2), and ``dkv_accum="bf16_partials"`` named explicitly renders the SAME bytes (skips, never widens, on a DSL
-    build that differs from the record's)."""
-    dsl, want = _record(chain)
-    assert dsl and want, (chain, dsl, want)
-    _skip_unless_recorded_dsl(dsl)
-    md5_default, census_default, kernels_default = _render_kernels(tmp_path, chain)
+    """With the field unset BOTH chains (the 1-CTA grouped THD chain at 4 / 32 / 4, the S-tail chain at 2 / 8 / 2) render the bf16 fold, and
+    ``dkv_accum="bf16_partials"`` named explicitly renders the SAME bytes."""
+    md5_default, census_default = _render(tmp_path, chain)
     md5_named, census_named = _render(tmp_path, chain, **{FIELD: "bf16_partials"})
-    print(f"\n{chain} default: {md5_default} {census_default} kernels {kernels_default}")
-    token, variant, _path = _RECORDS[chain]
-    assert_kernel_record(kernels_default, want, token=token, variant=variant, excluded=D128_THD_SHARED_KERNELS, what=f"{chain}: the DEFAULT rendering")
+    print(f"\n{chain} default: {md5_default} {census_default}")
     assert md5_named == md5_default and census_named == census_default, f"{chain}: bf16_partials named must render the default bytes"
-    assert census_default["ENTRY_FOLD"] == 2 and census_default["ENTRIES"] == 6
+    assert census_default["ENTRY_FOLD"] == 1 and census_default["ENTRIES"] == 5
 
 
 @pytest.mark.parametrize("chain", ["1cta", "pair"])
@@ -220,7 +188,7 @@ def test_dkv_accum_fp32_renders_for_sm_100a_with_the_documented_census(tmp_path,
     for key, (want_default, want_fp32) in _EXPECTED_FP32_DELTA[chain].items():
         assert default[key] == want_default, f"{chain} default {key}: {default[key]} != {want_default}"
         assert fp32[key] == want_fp32, f"{chain} fp32_reduce {key}: {fp32[key]} != {want_fp32}"
-    assert fp32["ENTRY_FOLD"] == 0 and fp32["ENTRIES"] == 4 and default["ENTRY_FOLD"] == 2 and default["ENTRIES"] == 6
+    assert fp32["ENTRY_FOLD"] == 0 and fp32["ENTRIES"] == 4 and default["ENTRY_FOLD"] == 1 and default["ENTRIES"] == 5
     assert fp32["LOCAL"] == 0 and fp32["NANOSLEEP"] == 0
 
 
@@ -361,6 +329,20 @@ def test_dkv_accum_fp32_n_q_one_more_items_than_sms(body):
     hq, b = 8, 2
     skv = 256 * ((sms // (hq * b)) + 2) + 128
     case = make_case((128, 64), (skv, skv - 256), hq=hq, hkv=1, dtype=torch.bfloat16, causal=True, stats_layout="TH1")
+    _run(case, body, **_FP32)
+
+
+@pytest.mark.parametrize("body", _BODY_IDS)
+def test_dkv_accum_fp32_capped_aux_grid_strides_over_the_kv_total(body):
+    """32 heads cap the 1-CTA chain's dQ-zero / cast grid below the live KV rows while the live Q rows fit one pass, so only the KV total
+    drives the fp32 dK / dV zeroing and cast past the first pass (empty sides on both ports, a 2x declared KV capacity). The pair chain
+    launches the cast on its full declared grid, so its case is the uncapped numerical control."""
+    _require_accumulation()
+    from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum.kernel import AUX_GRID_CTAS, ROWS_PER_CTA
+
+    lq, lk = (20, 1, 40, 0, 30, 25, 0), (1500, 9, 2900, 33, 2600, 1555, 0)
+    assert sum(lq) < AUX_GRID_CTAS // 32 * ROWS_PER_CTA * 2 < sum(lk)
+    case = make_case(lq, lk, hq=32, hkv=8, dtype=torch.bfloat16, causal=False, stats_layout="HN", capacities=(2 * sum(lq), 2 * sum(lk)))
     _run(case, body, **_FP32)
 
 

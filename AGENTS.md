@@ -14,7 +14,6 @@ Directory-specific guides: [include/cudnn_frontend/AGENTS.md](include/cudnn_fron
 | `samples/` | C++ samples (Catch2 binaries `samples`, `legacy_samples`) and Python notebooks |
 | `test/` | `test/cpp` (Catch2 binary `tests`) and `test/python` (pytest) |
 | `benchmark/` | Standalone perf harnesses (SDPA training, norms, DSA, CuTeDSL fusions); each has a README |
-| `tools/cudnn_repro/` | Standalone CLI that parses cuDNN logs into repro commands (own pyproject) |
 | `docs/` | Markdown docs: `operations/` (graph and OSS API reference), how-to guides |
 | `cmake/cuDNN.cmake` | Locates the cuDNN backend library (or reuses existing `CUDNN::` targets) |
 | `skills/` | Agent skills (see [Agent skills](#agent-skills)) |
@@ -103,11 +102,18 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 
 ## Code, comments and tests
 
+**Value versus complexity.** A change should pay for the complexity it adds, because the project carries that cost long after the change lands.
+- The PR description states the value: which callers, shapes or arches gain what (measured), or which bug class it closes. It also states the cost: net product and test LOC (`git diff --numstat`) and any new concepts (public kwargs, knobs, capability fields, placement keys, engines, test files). When a concept is added and none removed, say why.
+- Prefer fixing a weakness where it lives. A slow kernel is usually fixed in the kernel rather than routed around with a placement key, heuristic rule or special-case branch. Placement and heuristics tables should grow delete-to-add.
+- A gain of a few percent that needs a new concept, or a feature with no named caller, is usually better recorded as an issue than merged. Exceptions exist; the PR says why it is one.
+- Judge tests the same way. Cost: CI time per lane, LOC, fragility (edits forced by unrelated changes, false reds). Value: how severe, likely and hard to diagnose the bug it catches is, minus what other tests already catch. Silent wrong output, hangs and nondeterminism rank highest. Delete a low-value test rather than polish it.
+- Reviewers, human or agent, cite this section when a diff's cost is not matched by its stated value. Detector: the description has no value or cost line, or `--numstat` shows growth with no deletion and no reason.
+
 **One concept, one definition.**
 - The graph API keeps each concept in one place: engine registry (`engines/manifest.py`), execute contract, public symbol lists, device facts (`cudnn._device`, reached as `Handle.device`), stream conversion (`cudnn._torch_stream`), DSL version (`cudnn.frost.buffers`), compiled cache (`cudnn.frost.compiled_cache`), dtype maps (`cudnn.datatypes`). Grep for the owner before adding a helper.
 - Engines may duplicate implementation. They may not answer the same public call differently (stream, device, overrides, error type). Fix a divergence; leave a duplicate that behaves the same.
 - No `__getattr__` forwarding to another object. No broad `except` that silently changes the result.
-- A graph-API engine builds for the device in scope (`frost.device.current_device()` inside the graph's `build_device`, or `ctx.handle.device`) and launches on `ctx.stream`. It never calls `torch.cuda.current_device()`, reads device 0, or falls back with `stream or 0`. Detector: `engines.base.require_stream` refuses a missing stream.
+- A graph-API engine builds for the device in scope (`frost.device.current_device()` inside the graph's `build_device`, or `ctx.handle.device`) and launches on `ctx.stream`. It never calls `torch.cuda.current_device()`, reads device 0, or falls back with `stream or 0`. Detectors: `engines.base.require_stream` refuses a missing stream; the `python-source-invariants` pre-commit hook flags a device-0 property query.
 - Every `execute()` argument (`context`, overrides, workspace) is honored or rejected by the graph; a plan never drops one silently.
 - A cache of device facts (arch, SM count, shared memory) or of handles is keyed by device ordinal; a handle cache is also per thread. Detector: grep `lru_cache` and module globals next to `get_device_capability` / `get_device_properties` / `create_handle`.
 - License headers: NVIDIA-only code is `SPDX-License-Identifier: Apache-2.0`. Code derived from a third party keeps its upstream license and is listed in [LICENSING.md](LICENSING.md).
@@ -118,7 +124,7 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 **Tests**
 - Every test function has exactly one level marker. L0 covers one case per dtype × arch code path; sweeps go to L1 and above.
 - Test behavior through public entry points. Do not assert on repository source or doc text; a source-level invariant belongs in a pre-commit or lint check.
-- Do not re-encode measured tables (placement, heuristics, scheduler constants) or PTX/SASS hashes. Assert properties: well-formed, admissible, monotone. Append-only integer contracts (knob values) are the exception.
+- Do not re-encode measured tables (placement, heuristics, scheduler constants) or PTX/SASS hashes. Assert properties: well-formed, admissible, monotone, near-best (a regret bound against recorded timings). Append-only integer contracts (knob values) are the exception.
 - No wall-clock thresholds in unit tests. `pytest.raises(match=...)` matches a stable token such as the parameter name.
 - A new family, dtype or arch extends an existing parametrized harness instead of copying a test file.
 

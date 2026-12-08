@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from functools import partial
 
 from cudnn.frost.compiled_cache import positional_entry, template_key
-from .prepared import ATTRIBUTES, BwdLaunchSpec, Operand, ROLES, execute
+from .prepared import ATTRIBUTES, BwdLaunchSpec, Operand, ROLES, execute, origin_min_span
 
 # Bound ragged-offset operands, in ORIGIN_PORTS order; also the SdpaBinding
 # field names the graph lowering fills.
@@ -107,7 +107,8 @@ def build_spec(api, d64_module):
                             shape, strides = (1, api.h_q, api._t_q_phys), (api.h_q * hs, hs, 1)
                 span = 1 + sum((int(n) - 1) * int(st) for n, st in zip(shape, strides))
                 alignment = 16 if role in ROLES[:5] + ROLES[6:9] else desc.dtype.itemsize
-                op = Operand(str(desc.dtype).split(".")[-1], shape, strides, span, alignment, desc.dtype.itemsize)
+                min_span = origin_min_span(role, span, api._thd_ro_spec, api._thd_lse_token_major) if api.thd else -1
+                op = Operand(str(desc.dtype).split(".")[-1], shape, strides, span, alignment, desc.dtype.itemsize, min_span=min_span)
         operands.append(op)
         if op is None:
             geometry.append(None)

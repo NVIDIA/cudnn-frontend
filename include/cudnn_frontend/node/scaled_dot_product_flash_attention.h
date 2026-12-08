@@ -44,18 +44,6 @@ promote_1d_index_tensor_to_4d(std::shared_ptr<Tensor_attributes> const& tensor) 
     }
 }
 
-// Byte span of a workspace tensor packed (ragged) over the token axis: the sequence axis is
-// bounded by max_total_seq_len instead of dim[2], every other axis contributes its own extent.
-// Sizing from stride[2] alone under-allocates any layout whose per-token footprint is not
-// stride[2] -- e.g. head-major [h, t] stats, where stride[2] == 1.
-inline int64_t
-ragged_workspace_size(int64_t max_total_seq_len,
-                      std::vector<int64_t> const& dim,
-                      std::vector<int64_t> const& stride,
-                      int64_t elem_size) {
-    return ((max_total_seq_len - 1) * stride[2] + (dim[1] - 1) * stride[1] + (dim[3] - 1) * stride[3] + 1) * elem_size;
-}
-
 namespace attn::score_modifiers {
 
 // clang-format off
@@ -202,6 +190,21 @@ class SDPANodeBase : public NodeCRTP<DerivedT> {
         auto const& descale_q = descale_q_it->second;
         return (descale_q->get_data_type() == DataType_t::FP8_E8M0 &&
                 descale_q->get_reordering_type() == TensorReordering_t::F8_128x4);
+    }
+
+    // A bottom-right band with no left bound masks nothing when Q holds at most one row per sequence (Q's row dim
+    // bounds every sequence's rows in the padded, ragged and paged layouts alike). The expansion leaves it out:
+    // with it, the backend picks a decode plan up to ~50x slower than for the unmasked graph (GitHub #3024).
+    bool
+    is_single_row_sdpa_forward() const override final {
+        return attributes.inputs.at(input_names::Q)->get_dim()[2] == 1;
+    }
+
+    bool
+    band_masks_nothing() const {
+        return attributes.inputs.at(input_names::Q)->get_dim()[2] == 1 && !attributes.left_bound.has_value() &&
+               attributes.diagonal_alignment == DiagonalAlignment_t::BOTTOM_RIGHT &&
+               attributes.right_bound.has_value() && attributes.right_bound.value() >= 0;
     }
 
     // Helper function to infer KV sequence length
@@ -654,63 +657,6 @@ class SDPANodeBase : public NodeCRTP<DerivedT> {
         return {error_code_t::OK, ""};
     }
 
-    error_t
-    collect_tensors_to_dump_node(
-        std::vector<std::pair<std::shared_ptr<Tensor_attributes>, char>>& tensors_to_dump) const override final {
-        auto add_tensor = [&tensors_to_dump](std::shared_ptr<Tensor_attributes> const& tensor) {
-            if (tensor == nullptr) {
-                return;
-            }
-            tensors_to_dump.emplace_back(tensor, 'd');
-        };
-
-        auto const seq_len_q_it = attributes.inputs.find(input_names::SEQ_LEN_Q);
-        if (seq_len_q_it != attributes.inputs.end()) {
-            add_tensor(seq_len_q_it->second);
-        }
-
-        auto const seq_len_kv_it = attributes.inputs.find(input_names::SEQ_LEN_KV);
-        if (seq_len_kv_it != attributes.inputs.end()) {
-            add_tensor(seq_len_kv_it->second);
-        }
-
-        auto const cu_seq_len_q_it = attributes.inputs.find(input_names::CU_SEQ_LEN_Q);
-        if (cu_seq_len_q_it != attributes.inputs.end()) {
-            add_tensor(cu_seq_len_q_it->second);
-        }
-
-        auto const cu_seq_len_kv_it = attributes.inputs.find(input_names::CU_SEQ_LEN_KV);
-        if (cu_seq_len_kv_it != attributes.inputs.end()) {
-            add_tensor(cu_seq_len_kv_it->second);
-        }
-
-        for (auto const& tensor : {attributes.inputs.at(input_names::Q),
-                                   attributes.inputs.at(input_names::K),
-                                   attributes.inputs.at(input_names::V),
-                                   attributes.outputs.at(output_names::O)}) {
-            if (tensor != nullptr) {
-                add_tensor(tensor->get_ragged_offset());
-            }
-        }
-
-        auto const stats_it = attributes.outputs.find(output_names::Stats);
-        if (stats_it != attributes.outputs.end() && stats_it->second != nullptr) {
-            add_tensor(stats_it->second->get_ragged_offset());
-        }
-
-        auto const max_it = attributes.outputs.find(output_names::Max);
-        if (max_it != attributes.outputs.end() && max_it->second != nullptr) {
-            add_tensor(max_it->second->get_ragged_offset());
-        }
-
-        auto const sum_exp_it = attributes.outputs.find(output_names::Sum_exp);
-        if (sum_exp_it != attributes.outputs.end() && sum_exp_it->second != nullptr) {
-            add_tensor(sum_exp_it->second->get_ragged_offset());
-        }
-
-        return {error_code_t::OK, ""};
-    }
-
 #ifndef CUDNN_FRONTEND_SKIP_JSON_LIB
     virtual void
     serialize(json& j) const override final {
@@ -989,7 +935,7 @@ class CompositeSDPANode : public SDPANodeBase<CompositeSDPANode> {
         }
 
         // Apply (bottom-right) causal masking (with right bound) and/or set the left bound
-        if (attributes.left_bound.has_value() || attributes.right_bound.has_value()) {
+        if ((attributes.left_bound.has_value() || attributes.right_bound.has_value()) && !band_masks_nothing()) {
             auto graph_                  = std::make_shared<Graph>();
             std::shared_ptr<INode> node_ = std::static_pointer_cast<INode>(graph_);
             node_->context               = this->context;
@@ -1241,6 +1187,19 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
     int64_t softmax_sum_size = 0;
     std::shared_ptr<Tensor_attributes> alibi_slopes;
     int64_t alibi_slopes_size = 0;
+
+    // Byte span of a workspace tensor packed (ragged) over the token axis: the sequence axis is
+    // bounded by max_total_seq_len instead of dim[2], every other axis contributes its own extent.
+    // Sizing from stride[2] alone under-allocates any layout whose per-token footprint is not
+    // stride[2] -- e.g. head-major [h, t] stats, where stride[2] == 1.
+    static int64_t
+    ragged_workspace_size(int64_t max_total_seq_len,
+                          std::vector<int64_t> const& dim,
+                          std::vector<int64_t> const& stride,
+                          int64_t elem_size) {
+        return ((max_total_seq_len - 1) * stride[2] + (dim[1] - 1) * stride[1] + (dim[3] - 1) * stride[3] + 1) *
+               elem_size;
+    }
 
     mutable bool has_workaround_padding_mask         = false;  // Will be edited in pre_validate_node()
     mutable int32_t s_q_for_workaround_padding_mask  = 0;      // Will be edited in pre_validate_node()
@@ -2461,47 +2420,6 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
         return {error_code_t::OK, ""};
     }
 
-    error_t
-    collect_tensors_to_dump_node(
-        std::vector<std::pair<std::shared_ptr<Tensor_attributes>, char>>& tensors_to_dump) const override final {
-        auto add_tensor = [&tensors_to_dump](std::shared_ptr<Tensor_attributes> const& tensor) {
-            if (tensor != nullptr) {
-                tensors_to_dump.emplace_back(tensor, 'd');
-            }
-        };
-        auto add_input = [&](input_names name) {
-            auto it = attributes.inputs.find(name);
-            if (it != attributes.inputs.end()) {
-                add_tensor(it->second);
-            }
-        };
-        auto add_input_offset = [&](input_names name) {
-            auto it = attributes.inputs.find(name);
-            if (it != attributes.inputs.end() && it->second != nullptr) {
-                add_tensor(it->second->get_ragged_offset());
-            }
-        };
-        auto add_output_offset = [&](output_names name) {
-            auto it = attributes.outputs.find(name);
-            if (it != attributes.outputs.end() && it->second != nullptr) {
-                add_tensor(it->second->get_ragged_offset());
-            }
-        };
-
-        add_input(input_names::SEQ_LEN_Q);
-        add_input(input_names::SEQ_LEN_KV);
-
-        for (auto name :
-             {input_names::Q, input_names::K, input_names::V, input_names::O, input_names::dO, input_names::Stats}) {
-            add_input_offset(name);
-        }
-        for (auto name : {output_names::dQ, output_names::dK, output_names::dV}) {
-            add_output_offset(name);
-        }
-
-        return {error_code_t::OK, ""};
-    }
-
 #ifndef CUDNN_FRONTEND_SKIP_JSON_LIB
     virtual void
     serialize(json& j) const override final {
@@ -2561,7 +2479,7 @@ class UnifiedSDPANode : public SDPANodeBase<UnifiedSDPANode> {
         }
 
         // Optional casual masking
-        if (attributes.left_bound.has_value() || attributes.right_bound.has_value()) {
+        if ((attributes.left_bound.has_value() || attributes.right_bound.has_value()) && !band_masks_nothing()) {
             if (!subgraph) init_subgraph();
 
             auto s_q         = attributes.inputs[input_names::Q]->get_dim()[2];

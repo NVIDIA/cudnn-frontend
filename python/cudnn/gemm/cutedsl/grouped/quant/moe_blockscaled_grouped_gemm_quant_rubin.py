@@ -24,6 +24,7 @@ import cutlass
 import cutlass.cute as cute
 from cudnn._cutlass_helpers.warp_reduce import warp_amax_with_nan
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes, OperandMajorMode
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import CollectorOp
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
@@ -43,6 +44,7 @@ from ..moe_utils import (
     compute_expert_token_range,
     MoEWeightMode,
     TensormapWorkspace,
+    reject_pdl_behind_helper,
     store_tma_desc,
 )
 from ..moe_sched_extension import (
@@ -62,8 +64,12 @@ from ..moe_kernel_helpers import (
     is_valid_dtypes_and_scale_factor_vec_size,
     is_valid_layouts,
     is_valid_tensor_alignment,
+    check_dynamic_sched_cluster_shape,
     FIX_PAD_SIZE,
 )
+from ..moe_streaming_output_chunk_tile_scheduler import StreamingOutputNotifyConfig
+
+QUANT_PDL_USE_INSTEAD = "N_CHUNK and its own reset, or a scheduler_counter that the caller resets"
 
 
 class EpilogueType(Enum):
@@ -96,6 +102,15 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         torch has no e5m3 dtype -- only the CuTe element type is overridden.
     :param weight_mode: ``MoEWeightMode.DENSE`` or ``MoEWeightMode.DISCRETE``.
     :param use_dynamic_sched: Enable dynamic tile scheduling.
+    :param streaming_output_notify: ``StreamingOutputNotifyConfig``; ``N_CHUNK`` publishes each finished chunk of BF16 D
+        columns to a streaming consumer (``MoEStreamingOutputChunkSignalTileScheduler``). Needs ``use_dynamic_sched``,
+        dense weights, BF16 D with no SFD, C or amax, and cluster (2, 1) with the 2-CTA MMA or (1, 1) with the 1-CTA MMA.
+    :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream; every thread waits
+        for that grid before it exits. With ``N_CHUNK`` and its own reset (not ``caller_reset``), that grid is the
+        reset, and every thread waits for it at entry instead, before any signal[] update or dependent launch. Rejected
+        whenever the helper kernel would be that grid (discrete weights, or the dynamic scheduler with no
+        ``scheduler_counter``) other than with that own reset.
+    :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry.
     """
 
     FIX_PAD_SIZE = 256
@@ -196,6 +211,9 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         epilogue_type: int = EpilogueType.NONE.value,
         sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
         use_single_group_runtime_offsets: bool = False,
+        streaming_output_notify: Optional[StreamingOutputNotifyConfig] = None,
+        use_pdl: bool = False,
+        launch_pdl_dependents_at_entry: bool = False,
     ):
         # Hardware MMA instruction M: 2CTA → 256, 1CTA → 128
         mma_inst_m = 256 if use_2cta_instrs else 128
@@ -291,6 +309,28 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         self.epilogue_use_functor = False
 
         self.num_epilog_warps = len(self.epilog_warp_id)
+
+        self.use_pdl = use_pdl
+        self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
+        self.streaming_output_notify = (streaming_output_notify or StreamingOutputNotifyConfig()).bind(
+            (mma_tiler_mn[0] // (2 if use_2cta_instrs else 1), mma_tiler_mn[1]), expert_cnt, False
+        )
+        if self.streaming_output_notify.enabled:
+            if not use_dynamic_sched:
+                raise ValueError("streaming_output_notify requires use_dynamic_sched=True")
+            # signal[] counts D's bulk stores only: C, SFD and amax are not published per chunk.
+            if generate_sfd or generate_c or weight_mode != MoEWeightMode.DENSE or use_single_group_runtime_offsets:
+                raise ValueError(
+                    "streaming_output_notify requires BF16 D without generate_sfd or generate_c, dense weights and padded_offsets in global memory"
+                )
+            check_dynamic_sched_cluster_shape(use_2cta_instrs, cluster_shape_mn)
+        # Discrete weights and N_CHUNK with caller_reset always launch the helper; the dynamic counter reset otherwise also
+        # needs no scheduler_counter (__call__).  With its own N_CHUNK reset, the reset is the primary, waited for at entry.
+        reject_pdl_behind_helper(
+            use_pdl,
+            weight_mode == MoEWeightMode.DISCRETE or (self.streaming_output_notify.enabled and self.streaming_output_notify.caller_reset),
+            QUANT_PDL_USE_INSTEAD,
+        )
 
     # ------------------------------------------------------------------
     # _setup_attributes
@@ -407,14 +447,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
 
         self.epi_tile = (128, 32)
 
-        (
-            self.num_acc_stage,
-            self.num_ab_stage,
-            self.num_c_stage,
-            self.num_d_stage,
-            self.num_tile_stage,
-            self.num_bias_stage,
-        ) = self._compute_stages(
+        stage_args = (
             tiled_mma,
             self.mma_tiler,
             self.a_dtype,
@@ -429,10 +462,25 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             self.num_smem_capacity,
             self.occupancy,
             self.generate_sfd,
-            self.generate_c,
-            self.bias_dtype if self.enable_bias else None,
-            self.enable_breuse,
         )
+        stage_kwargs = dict(bias_dtype=self.bias_dtype if self.enable_bias else None, enable_breuse=self.enable_breuse)
+        stages = self._compute_stages(*stage_args, **stage_kwargs)
+        # Without a C store the C stages are unused.  Their shared memory goes to the A/B stages when that adds a whole
+        # stage and leaves at least 2 D stages (MXFP8 with E4M3 D + SFD at 256x256: A/B 8 -> 9, D 6 -> 2).  A single D
+        # stage exposes the epilogue and costs more than the A/B stage gains (NVFP4 with FP32 D at 256x256: A/B 7 -> 8,
+        # D 2 -> 1), so otherwise the layout stays as is, extra D stages included.
+        if not self.generate_c:
+            no_c_stages = self._compute_stages(*stage_args, num_c_stage=0, **stage_kwargs)
+            if no_c_stages[1] > stages[1] and no_c_stages[3] >= 2:
+                stages = no_c_stages
+        (
+            self.num_acc_stage,
+            self.num_ab_stage,
+            self.num_c_stage,
+            self.num_d_stage,
+            self.num_tile_stage,
+            self.num_bias_stage,
+        ) = stages
 
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
             tiled_mma,
@@ -458,11 +506,12 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             self.sf_vec_size,
             self.num_ab_stage,
         )
+        # With no C stages the layout still shapes the C TMA atom and partitions (one stage, never allocated).
         self.c_smem_layout_staged = sm100_utils.make_smem_layout_epi(
             self.c_dtype,
             self.c_layout,
             self.epi_tile,
-            self.num_c_stage,
+            max(self.num_c_stage, 1),
         )
         self.d_smem_layout_staged = sm100_utils.make_smem_layout_epi(
             self.d_dtype,
@@ -527,12 +576,13 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         num_smem_capacity,
         occupancy,
         generate_sfd,
-        generate_c,
         bias_dtype,
         enable_breuse=False,
+        num_c_stage=None,
     ):
         num_acc_stage = 1 if (mma_tiler_mnk[1] == 256 or (enable_breuse and mma_tiler_mnk[1] == 192)) else 2
-        num_c_stage = 2 if generate_sfd else 1
+        if num_c_stage is None:
+            num_c_stage = 2 if generate_sfd else 1
         num_d_stage = 2 if generate_sfd else 1
         num_tile_stage = 2
 
@@ -626,7 +676,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
     def get_workspace_bytes(self) -> int:
         desc_workspace_bytes = self.get_desc_workspace_bytes()
         dynamic_sched_bytes = 4 if self.use_dynamic_sched else 0
-        return desc_workspace_bytes + dynamic_sched_bytes
+        return desc_workspace_bytes + dynamic_sched_bytes + self.streaming_output_notify.workspace_bytes
 
     @cute.jit
     def _get_sched_counter_ptr(self, workspace_ptr):
@@ -769,6 +819,12 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         arrays of per-expert base addresses; ``n``, ``k``, ``b_stride_size``,
         ``b_major_mode`` describe the uniform per-expert layout.
         """
+        if cutlass.const_expr(self.streaming_output_notify.enabled):
+            # signal[] ends the workspace, and the consumer reads BF16 D columns only.
+            if cutlass.const_expr(scheduler_counter is not None or amax_tensor is not None or sfd_row_tensor is not None):
+                raise ValueError("streaming_output_notify: pass no scheduler_counter, amax or SFD")
+            if cutlass.const_expr(d.element_type != cutlass.BFloat16):
+                raise ValueError(f"streaming_output_notify requires BF16 D, got {d.element_type}")
         if cutlass.const_expr(scheduler_counter is not None):
             workspace_ptr = scheduler_counter.iterator
         a = kernel_facing_mx(a)
@@ -996,6 +1052,8 @@ class BlockScaledMoEGroupedGemmQuantKernel:
 
         # ---- Helper kernel: TMA desc init (discrete) + sched counter reset (dynamic) ----
         _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and scheduler_counter is None))
+        _own_n_chunk_reset = self.streaming_output_notify.enabled and not self.streaming_output_notify.caller_reset
+        reject_pdl_behind_helper(self.use_pdl, _need_helper and not _own_n_chunk_reset, QUANT_PDL_USE_INSTEAD)
         if cutlass.const_expr(_need_helper):
             _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
             _helper_args = (
@@ -1019,6 +1077,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+        self.streaming_output_notify.launch_reset(workspace_ptr, self.get_workspace_bytes(), stream)
 
         # ---- Grid computation via MoE scheduler ----
         if cutlass.const_expr(self.weight_mode == MoEWeightMode.DENSE):
@@ -1026,6 +1085,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             sched_expert_shape = (self.expert_cnt, b_n, b_k)
         else:
             sched_expert_shape = (self.expert_cnt, n, k)
+        self.streaming_output_notify.check_output_cols(sched_expert_shape[1])
 
         sched_params = MoESchedulerParams(
             scenario="2Dx3D",
@@ -1052,7 +1112,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
             sC: cute.struct.Align[
-                cute.struct.MemRange[self.c_dtype, cute.cosize(self.c_smem_layout_staged.outer)],
+                cute.struct.MemRange[self.c_dtype, cute.cosize(self.c_smem_layout_staged.outer) if self.num_c_stage else 0],
                 self.buffer_align_bytes,
             ]
             sD: cute.struct.Align[
@@ -1140,6 +1200,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             smem=self.shared_storage.size_in_bytes(),
             stream=stream,
             min_blocks_per_mp=1,
+            use_pdl=self.use_pdl,
         )
         return
 
@@ -1176,7 +1237,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         warp_amax = warp_amax_with_nan(amax_fp32)
         if cute.arch.lane_idx() == 0:
             amax_smem[warp_idx] = cutlass.Float32(warp_amax)
-        self.epilog_sync_barrier.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
         if warp_idx == self.epilog_warp_id[0] and cute.arch.lane_idx() == 0:
             block_amax = cutlass.Float32(0.0)
             for i in cutlass.range(self.num_epilog_warps):
@@ -1204,12 +1265,12 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         tTR_rC.store(tTR_rAcc.load().to(self.c_dtype))
         cute.copy(tiled_copy_r2s, tRS_rC[(None, None, 0)], tRS_sC[(None, None, 0, c_buffer)])
         cute.arch.fence_proxy("async.shared", space="cta")
-        self.epilog_sync_barrier.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
         if warp_idx == self.epilog_warp_id[0]:
             cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, real_subtile_idx)])
             c_pipeline.producer_commit()
             c_pipeline.producer_acquire()
-        self.epilog_sync_barrier.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
     @cute.jit
     def quant_sfd_row(self, tile_idx, tiled_copy_r2s, src, pvscale, norm_const, rcp_limit, tRSrD):
@@ -1421,7 +1482,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             runtime_padded_offsets = cute.make_rmem_tensor((1,), cutlass.Int32)
             runtime_padded_offsets[0] = cutlass.Int32(cute.size(mA_mkl.shape[0]))
             padded_offsets = runtime_padded_offsets
-        total_token = padded_offsets[self.expert_cnt - 1]
+        total_token = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         bidx, bidy, bidz = cute.arch.block_idx()
         mma_tile_coord_v = bidx % cute.size(tiled_mma.thr_id.shape)
@@ -1430,6 +1491,12 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         block_in_cluster_coord_vmnk = cluster_layout_vmnk.get_flat_coord(cta_rank_in_cluster)
         block_in_cluster_coord_sfb_vmnk = cluster_layout_sfb_vmnk.get_flat_coord(cta_rank_in_cluster)
         tidx, _, _ = cute.arch.thread_idx()
+        # With its own N_CHUNK reset, this kernel is the programmatic dependent of that reset: wait for it before any
+        # count lands on signal[] and before a dependent consumer can poll signal[].
+        if cutlass.const_expr(self.use_pdl and self.streaming_output_notify.enabled and not self.streaming_output_notify.caller_reset):
+            cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.launch_pdl_dependents_at_entry):
+            cute.arch.griddepcontrol_launch_dependents()
 
         smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
@@ -1489,6 +1556,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
             counter_ptr=self._get_sched_counter_ptr(workspace_ptr),
             sched_storage=sched_storage,
         )
+        scheduler = self.streaming_output_notify.tile_order(scheduler)
         scheduler.internal_init()
 
         tmem = TmemAllocator(
@@ -1503,7 +1571,11 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         if cute.size(self.cluster_shape_mn) > 1:
             cute.arch.cluster_arrive_relaxed()
 
-        sC = storage.sC.get_tensor(c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner)
+        if cutlass.const_expr(self.num_c_stage > 0):
+            sC = storage.sC.get_tensor(c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner)
+        else:
+            # No C stages: sC only shapes the C partitions, which are never read or written without a C store.
+            sC = storage.sA.get_tensor(c_smem_layout_staged.outer, swizzle=c_smem_layout_staged.inner, dtype=self.c_dtype)
         sD = storage.sD.get_tensor(d_smem_layout_staged.outer, swizzle=d_smem_layout_staged.inner)
         sD_col = sD
         if cutlass.const_expr(self.generate_sfd):
@@ -1596,7 +1668,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                     sInfo[(2, tile_info_producer_state.index)] = work_tile_info.tile_n_idx
                     sInfo[(3, tile_info_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
-                self.sched_sync_barrier.arrive_and_wait()
+                named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
                 tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
                 work_tile_info = scheduler.advance_to_next_work()
@@ -1608,7 +1680,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                 sInfo[(2, tile_info_producer_state.index)] = cutlass.Int32(0)
                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(0)
             cute.arch.fence_proxy("async.shared", space="cta")
-            self.sched_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -1836,7 +1908,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         # MMA warp
         # ==============================================================
         if warp_idx == self.mma_warp_id:
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
 
@@ -2024,7 +2096,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         # ==============================================================
         if warp_idx < self.mma_warp_id and total_token > 0:
             tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
 
@@ -2107,7 +2179,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
 
             acc_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_acc_stage)
             c_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(self.epilog_warp_id))
-            c_pipeline = pipeline.PipelineTmaStore.create(num_stages=self.num_c_stage, producer_group=c_producer_group)
+            c_pipeline = pipeline.PipelineTmaStore.create(num_stages=max(self.num_c_stage, 1), producer_group=c_producer_group)
             d_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(self.epilog_warp_id))
             d_pipeline = pipeline.PipelineTmaStore.create(num_stages=self.num_d_stage, producer_group=d_producer_group)
 
@@ -2126,6 +2198,8 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                 bias_s2r_tom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), self.bias_dtype, num_bits_per_copy=128)
                 tTR_rBias = cute.make_rmem_tensor(cute.make_layout(self.epi_tile[1]), self.bias_dtype)
 
+            streaming_output_notifier = self.streaming_output_notify.make_notifier(workspace_ptr, self.get_workspace_bytes(), sched_params.intermediate)
+            streaming_output_notify_state = streaming_output_notifier.make_state()
             num_prev_subtiles = cutlass.Int32(0)
             while is_valid_tile:
                 epi_work_tile_info = MoEWorkTileInfo(
@@ -2275,6 +2349,8 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                 tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_stage_index)]
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
 
+                if warp_idx == self.epilog_warp_id[0]:
+                    streaming_output_notify_state = streaming_output_notifier.begin_tile(streaming_output_notify_state, epi_work_tile_info, padded_offsets)
                 acc_pipeline.consumer_wait(acc_consumer_state)
 
                 subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
@@ -2518,14 +2594,16 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                     if cutlass.const_expr(self.generate_sfd):
                         cute.copy(tiled_copy_r2s, tRS_rD_col, tRS_sD_col[(None, None, None, d_buffer)])
                     cute.arch.fence_proxy("async.shared", space="cta")
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
                     if warp_idx == self.epilog_warp_id[0]:
                         cute.copy(tma_atom_d, bSG_sD[(None, d_buffer)], bSG_gD[(None, real_subtile_idx)])
                         if cutlass.const_expr(self.generate_sfd):
                             cute.copy(tma_atom_d_col, bSG_sD_col[(None, d_buffer)], bSG_gD_col[(None, real_subtile_idx)])
                         d_pipeline.producer_commit()
                         d_pipeline.producer_acquire()
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+                if warp_idx == self.epilog_warp_id[0]:
+                    streaming_output_notify_state = streaming_output_notifier.end_tile(streaming_output_notify_state)
 
                 if cutlass.const_expr(not self.overlapping_accum):
                     with cute.arch.elect_one():
@@ -2549,11 +2627,17 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                     self.amax_reduction_per_warp_and_cta(thread_tile_amax, warp_idx, sAmax, gAmax)
 
             tmem.relinquish_alloc_permit()
-            self.epilog_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
             tmem.free(tmem_ptr)
+            if warp_idx == self.epilog_warp_id[0]:
+                streaming_output_notifier.finalize(streaming_output_notify_state, padded_offsets)
             if cutlass.const_expr(self.generate_c):
                 c_pipeline.producer_tail()
             d_pipeline.producer_tail()
+
+        # Work after this kernel on the stream must also follow the grid this launch overlapped.
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 

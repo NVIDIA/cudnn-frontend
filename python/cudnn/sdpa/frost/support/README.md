@@ -16,7 +16,7 @@ features.** It means this new reference has not yet been checked for that scope.
 | SM80 (cc 8.0; cc 8.6 within the shared-memory budget; cc 8.9 forward) | [SM80 support](sm80.md) | FP16/BF16 forward and backward implementation identities and the cc 8.6 / 8.9 shared-memory budget documented; full backward feature reference pending |
 | SM89 (cc 8.9) | [SM89 support](sm89.md) | FP16/BF16 backward fixed-body identities and inherited feature scope documented; forward served by the SM80 rows |
 | SM90 (cc 9.0) | [SM90 support](sm90.md) | Forward and the opt-in FP16/BF16 D64/D128 backward chain documented |
-| SM100 / SM103 (cc 10.0 / 10.3) and Thor (SM110, cc 11.0) | [SM100 / SM103 support](sm100.md) | Thor admission, forward and FP16/BF16 D64/D128 recompute/pair/accumulation, D192/V128 accumulation, D192/V128–D256 two-by-two and D264–D512 backward documented; other backward paths pending migration |
+| SM100 / SM103 (cc 10.0 / 10.3) and Thor (SM110, cc 11.0) | [SM100 / SM103 support](sm100.md) | Thor admission, forward and FP16/BF16 D64/D128 recompute/pair/accumulation, D192/V128 accumulation, D192/V128–D256 two-by-two and D264–D512 half backward documented, plus D256 per-tensor FP8 backward on SM100/SM103; other backward paths pending migration |
 | SM107 (cc 10.7) | [SM107 support](sm107.md) | Forward, shared D64/D128 recompute and D128 accumulation, native D192/V128, D256 and D264–D512 half backward, plus native per-tensor FP8 and MXFP8 backward documented; shared quantized feature reference pending |
 | SM120 / SM121 (cc 12.0, 12.1) | [SM120 support](sm120.md) | Forward and backward implementation identities documented; full backward feature reference pending |
 
@@ -36,6 +36,40 @@ The shared graph analyzer preserves mixed-layout facts because backend support
 is independent; version-specific backend correctness guards still apply.
 Detector: `test_mixed_ragged_layout_is_provider_support_not_invalid` in
 `test_sdpa_bwd_backend_guard.py`.
+
+## THD and the bound ragged offsets
+
+A THD graph always binds ragged offsets, and whether they equal `prefix(lengths)` or carry gaps (`cu_seqlens_padded`)
+is runtime data, so plan time cannot tell the two apart. A backward row with `thd` and without `thd_ragged_offsets`
+addresses sequences at the length prefixes and therefore declines every THD graph; a row serves THD only if it reads
+the offsets. Every SM107 D256 backward row now reads them. Forward rows are
+audited per leg, see the architecture pages. Detector: `test_sdpa_bwd_thd_offset_contract.py`.
+
+On every backward row, `max_total_seq_len_q/kv` bounds the token count, not the allocation: a port addressed at bound
+ragged offsets may be bound to storage holding only the rows below `offsets[B]`, as TransformerEngine does when it
+declares a bucketed capacity. Head-major Stats keeps its capacity-sized head stride. The binder still checks such a
+port against the workspace, and a gradient against the other gradients, by the storage it was bound with; the
+launch-time checks cover its first element only. Detectors: `test_sdpa_bwd_thd_capacity.py` and
+`test_bucketed_gradients_are_checked_pairwise_on_every_row` in `test_sdpa_native_bwd_binding.py`.
+
+## Compile target on a host with different GPUs
+
+The CuTe DSL builds a kernel for CUDA device 0 unless `CUTE_DSL_ARCH` names
+another target. When the device a plan is built for has a different compute
+capability than device 0, every forward and backward FROST row declines before
+compilation, with a reason that names both devices; backend plans are
+unaffected. To keep the FROST rows there, set `CUTE_DSL_ARCH` to the plan
+device's target (`sm_100a`, for example) or expose that device as device 0.
+A named target that does not serve the plan's device declines the rows the
+same way. Plans on device 0 are not checked against a named target: that is
+the caller's cross-compilation.
+Enforcement: `dsl_target_error` in [frost/device.py](../../../frost/device.py),
+read by the forward `mismatch` and the backward `_declared_mismatch`.
+Detectors: `test_dsl_target_error_names_a_device_zero_of_another_part` and
+`test_dsl_target_error_checks_a_named_target_against_the_current_device` in
+`test/python/core/test_device_info.py`, and
+`test_every_row_declines_when_the_dsl_targets_another_part` in
+`test_band_capabilities.py`.
 
 ## Reading a support page
 

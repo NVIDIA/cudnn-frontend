@@ -24,6 +24,7 @@ plus the MXFP8 TMEM scale-factor (SF) relayout:
 
 TEMPLATE_NAME = "prefill_d192_d128_mxfp8"
 
+from cudnn.sdpa.fwd.config_common import E4M3_P_CAST_LOG2_SCALE
 from cudnn.sdpa.fwd.kernels._quantized import _initialize_split_amax
 
 from cudnn.frost.compiled_cache import template_key as _template_key
@@ -136,6 +137,7 @@ from cudnn.frost.tile_dsl.tma import (
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
+    swa_first_page,
     apply_mask_chunk,
     MASK_NONE,
     MASK_PADDED,
@@ -320,6 +322,17 @@ else:
 # retained in TMEM as BF16 and V is fetched/stored as BF16, so BMM2 is a
 # non-block-scale BF16 MMA.  The Q/K SF machinery below remains unchanged.
 P_STORAGE_DTYPE = cutlass.BFloat16 if CFG.PV_BF16 else STORAGE_DTYPE
+# E4M3 P is cast as P * 2**P_CAST_LOG2_SCALE (config_common.E4M3_P_CAST_LOG2_SCALE) so a long row's
+# small probabilities stay above the subnormal floor. The bias rides the exp offset and total_sum
+# carries the same factor, so O_acc / total_sum cancels it; the published max is lowered to match,
+# which keeps the LSE and the sink fold unchanged. A BF16 P is unbiased.
+P_CAST_LOG2_SCALE = E4M3_P_CAST_LOG2_SCALE if CFG.DTYPE_QKV == 0 and not CFG.PV_BF16 else 0.0
+
+
+def _p_cast_offset(row_max):
+    return row_max - cutlass.Float32(P_CAST_LOG2_SCALE) if P_CAST_LOG2_SCALE else row_max
+
+
 V_STORAGE_DTYPE = cutlass.BFloat16 if CFG.PV_BF16 else STORAGE_DTYPE
 
 MMA_KIND = nvvm.MMABlockScaleKind.MXF8F6F4
@@ -1349,25 +1362,25 @@ _kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit
-def _paged_page(block_table_tensor, batch_idx, slot, n_pages_b):
-    """Slots past the live pages read page -1 so TMA zero-fills instead of reading a stale page."""
+def _paged_page(block_table_tensor, batch_idx, slot, n_pages_b, first_page_b):
+    """Slots past the live pages, or before the window's first page, read page -1 so TMA zero-fills instead of reading a stale page."""
     bt = cutlass.make_array_view(block_table_tensor)
     last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
     page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-    in_range = slot < n_pages_b
+    in_range = (slot >= first_page_b) & (slot < n_pages_b)
     return cutlass.Int32(arith.select(in_range.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
 
 
 @cute.jit
-def _kv_tile_coords(kv_tile, batch_idx, tma_batch, kv_seq_off, cu_sf_k_base, n_pages_b, block_table_tensor, block_table_v_tensor):
+def _kv_tile_coords(kv_tile, batch_idx, tma_batch, kv_seq_off, cu_sf_k_base, n_pages_b, first_page_b, block_table_tensor, block_table_v_tensor):
     """TMA coordinates of KV tile ``kv_tile``: (k_row, k_page, k_sf_tile, v_row, v_page, v_sf_tile).
     Dense graphs use the batch as the page."""
     if cutlass.const_expr(PAGED_KV):
         slot = kv_tile // cutlass.Int32(TILES_PER_PAGE)
         tile_in_page = kv_tile % cutlass.Int32(TILES_PER_PAGE)
         row = tile_in_page * cutlass.Int32(CFG.TILE_N)
-        k_page = _paged_page(block_table_tensor, batch_idx, slot, n_pages_b)
-        v_page = _paged_page(block_table_v_tensor, batch_idx, slot, n_pages_b)
+        k_page = _paged_page(block_table_tensor, batch_idx, slot, n_pages_b, first_page_b)
+        v_page = _paged_page(block_table_v_tensor, batch_idx, slot, n_pages_b, first_page_b)
         return row, k_page, tile_in_page, row, v_page, tile_in_page
     row = kv_tile * cutlass.Int32(CFG.TILE_N) + kv_seq_off
     sf_tile = cu_sf_k_base + kv_tile
@@ -1491,8 +1504,10 @@ def _tmaldg_warp_group(
 
     # eff_seqlen_kv exists here because PAGED_KV implies MASK_PADDED.
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1517,7 +1532,7 @@ def _tmaldg_warp_group(
         else:
             q_sf_tile_base = q_row_base // cutlass.Int32(CFG.TILE_M)
             k_row, k_page, k_sf_tile, v_row, v_page, v_sf_tile = _kv_tile_coords(
-                kv_left, batch_idx, tma_batch, kv_seq_off, cu_sf_k_base, n_pages_b, block_table_tensor, block_table_v_tensor
+                kv_left, batch_idx, tma_batch, kv_seq_off, cu_sf_k_base, n_pages_b, first_page_b, block_table_tensor, block_table_v_tensor
             )
 
             # Prologue: Q[0] / K[first] / Q[1] / V[first] interleaved.
@@ -1642,7 +1657,7 @@ def _tmaldg_warp_group(
 
             for kv_loop in cutlass.range(kv_left + cutlass.Int32(1), kv_right, 1, unroll=2):
                 k_row, k_page, k_sf_tile, v_row, v_page, v_sf_tile = _kv_tile_coords(
-                    kv_loop, batch_idx, tma_batch, kv_seq_off, cu_sf_k_base, n_pages_b, block_table_tensor, block_table_v_tensor
+                    kv_loop, batch_idx, tma_batch, kv_seq_off, cu_sf_k_base, n_pages_b, first_page_b, block_table_tensor, block_table_v_tensor
                 )
 
                 bars.mb_k_empty[kv_state.idx].wait(kv_state.phase)
@@ -1744,6 +1759,7 @@ def _tmaldg_warp_group(
             kv_right = bounds_next.right
             if cutlass.const_expr(PAGED_KV):
                 n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     # cga2 drain — TMA warp cga2 drain at kernel exit (cga2-mma.md).
     if cutlass.const_expr(CFG.CTA_MMA == 2):
@@ -2754,8 +2770,9 @@ def _softmax_kv_body(
     sStats_raw.subview(stats_base + tid_in_wg).store(alpha)
     bars.mb_stat_full[sub_tile_id].arrive()
 
-    reg_S_a = reg_S_a * scale_log2 - new_total_max
-    reg_S_b = reg_S_b * scale_log2 - new_total_max
+    p_offset = _p_cast_offset(new_total_max)
+    reg_S_a = reg_S_a * scale_log2 - p_offset
+    reg_S_b = reg_S_b * scale_log2 - p_offset
     if cutlass.const_expr(CFG.DTYPE_QKV == 0 and CFG.MASK_FLAGS == MASK_NONE and sub_tile_id == 1):
         reg_P_a = _exp2_chunk0_e4_6pairs(reg_S_a)
     else:
@@ -3077,7 +3094,7 @@ def _softmax_warp_group(
         total_sum_scalar = total_sum[0] + total_sum[1]
 
         stats_base = cutlass.Int32(sub_tile_id * 2 * CFG.TILE_M)
-        sStats_raw.subview(stats_base + tid_in_wg).store(total_max)
+        sStats_raw.subview(stats_base + tid_in_wg).store(_p_cast_offset(total_max))
         sStats_raw.subview(stats_base + cutlass.Int32(CFG.TILE_M) + tid_in_wg).store(total_sum_scalar)
         bars.mb_stat_full[sub_tile_id].arrive()
 

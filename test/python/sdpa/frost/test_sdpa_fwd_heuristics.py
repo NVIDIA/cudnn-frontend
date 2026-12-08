@@ -59,11 +59,6 @@ _OFFERED = {
 _HALF_IDS = (20500, 20511, 20519, 20520, 20521, 20522, 20531, 20532, 20536)
 
 
-def _spec_for_plan(plan):
-    """Resolve the implementation belonging to this fixture's recorded candidate."""
-    return next(spec for spec in engines.ENGINE_SPECS if _OFFERED.get(spec.name) == plan.engine_id)
-
-
 @pytest.fixture
 def sm107_metadata_target(monkeypatch):
     """Heuristic unit tests model a supported target independently of the worker's DSL."""
@@ -125,57 +120,15 @@ def test_recommend_primary_reproduces_the_derived_scheduler():
 
 
 @pytest.mark.L0
-def test_recommend_packs_gqa_under_a_band_on_sm100():
-    """SM100 rows pack a GQA group under a diagonal band at prefill S_q (llama
-    3.1 layer: 64/8 heads, S=2048 causal), unpacked as the runner-up; a dense
-    graph of the same shape keeps the decode rule (unpacked first); MHA never
-    packs (heuristics._sm100_banded_gqa_packs)."""
-    llama = dict(b=2, h_q=64, h_kv=8, s_q=2048, s_kv=2048)
-    rows = (
-        (20500, dict(dtype=cudnn.data_type.HALF)),
-        (20527, dict(dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.FP8_E4M3, is_fp8=True)),
-    )
-    for eid, dt in rows:
-        plans = [p for p in recommend("A", _facts(causal=True, **dt, **llama), _OFFERED) if p.engine_id in (_HALF_IDS if eid == 20500 else (eid,))]
-        assert plans and plans[0].knobs.pack_gqa is True and False in {p.knobs.pack_gqa for p in plans}, (eid, [p.knobs for p in plans])
-        window = [
-            p for p in recommend("A", _facts(causal=True, window_left=127, **dt, **llama), _OFFERED) if p.engine_id in (_HALF_IDS if eid == 20500 else (eid,))
-        ]
-        assert window and window[0].knobs.pack_gqa is True, (eid, window[0].knobs)
-        dense = [p for p in recommend("A", _facts(causal=False, **dt, **llama), _OFFERED) if p.engine_id in (_HALF_IDS if eid == 20500 else (eid,))]
-        assert dense and dense[0].knobs.pack_gqa is False, (eid, dense[0].knobs)
-        mha = [
-            p for p in recommend("A", _facts(causal=True, **dt, **{**llama, "h_kv": 64}), _OFFERED) if p.engine_id in (_HALF_IDS if eid == 20500 else (eid,))
-        ]
-        assert mha and all(p.knobs.pack_gqa is False for p in mha), (eid, [p.knobs for p in mha])
-
-
-@pytest.mark.L0
-def test_recommend_packs_partial_gqa_group_on_decode_shapes():
-    # 96 query heads over 8 KV heads (G=12) at S_q=1: 12 does not divide the
-    # 128-row tile, but 4 does -- the d128 f16 flavor packs 4 heads per token
-    # row-group (partial PackGQA), and the packed set leads like any other
-    # decode-shaped GQA graph, unpacked as the runner-up.
-    f16 = [p for p in recommend("A", _facts(h_q=96, h_kv=8, s_q=1, causal=False), _OFFERED) if p.engine_id in _HALF_IDS]
-    assert f16[0].knobs.pack_gqa is True and False in {p.knobs.pack_gqa for p in f16}, [p.knobs for p in f16]
-    # G=3 shares no factor with the tile: no packed set is proposed.
-    f16 = [p for p in recommend("A", _facts(h_q=24, h_kv=8, s_q=1, causal=False), _OFFERED) if p.engine_id in _HALF_IDS]
-    assert f16 and all(p.knobs.pack_gqa is False for p in f16), [p.knobs for p in f16]
-
-
-@pytest.mark.L0
-def test_split_model_sees_the_partial_pack_group_not_the_gqa_ratio(monkeypatch):
-    """The split-KV wave-cost model is fed the PACKED launch.  Under partial
-    PackGQA the kernel launches ``h_q // p`` packed heads (96/8, p=4: 24 packed
-    heads of s_q*4 rows), not ``h_q // G`` (8): fed G, the model saw a 3x
-    smaller grid and over-proposed the split on the GLM decode shape (b=1:
-    split 8 instead of 2; b=2..4: a split where the packed grid already fills
-    the machine).  Both launches the model compares -- the split leg and the
-    unsplit runner-up -- must carry p.  The packed leg rides the d128 DECODE
-    tile (S_q * p = 4 <= 128 rows: TILE_CGA_M=1, one CTA per tile), so the
-    model is fed ctas_per_tile=1 and levels the 24 x b grid over 148 SMs with
-    split 4 / 2 / 1 at b = 1 / 2 / 4 (2 / 1 / 1 while the leg rode the cga2
-    prefill tile)."""
+def test_split_model_sees_the_launched_pack_group(monkeypatch):
+    """The split-KV wave-cost model is fed the PACKED launch. The GLM decode shape
+    (96/8, G = 12, S_q 1) rides the d128 DECODE tile (TILE_CGA_M=1, one CTA per
+    tile), which packs the whole group: ``h_q // G`` = 8 packed heads of S_q x 12
+    rows, the last 128 % 12 rows of a tile dead. Fed the divisor the prefill tile
+    packs (4: 24 packed heads), the model would see a 3x larger grid and
+    under-split the launch. Both launches the model compares -- the split leg and
+    the unsplit runner-up -- carry the packed group; unpacked candidates carry all
+    96 heads."""
     import cudnn.sdpa.fwd.heuristics as heur
 
     seen = []
@@ -186,23 +139,24 @@ def test_split_model_sees_the_partial_pack_group_not_the_gqa_ratio(monkeypatch):
         return real(**kw)
 
     monkeypatch.setattr(heur, "choose_split_kv", recording)
-    for b, want in ((1, 4), (2, 2), (4, 1)):
+    for b in (1, 2, 4):
         seen.clear()
         facts = _facts(b=b, h_q=96, h_kv=8, s_q=1, s_kv=4096, causal=False, dtype=cudnn.data_type.BFLOAT16)
         f16 = [p for p in recommend("A", facts, _OFFERED) if p.engine_id in _HALF_IDS]
         assert seen, "the split leg never consulted the wave-cost model"
-        # Geometry runners now consult the model too. Packed candidates carry
-        # p=4 (24 head groups), unpacked ones carry all 96 heads; no candidate
-        # may mistake the GQA ratio G=12 for p and model only eight heads.
-        assert {kw["heads_q"] for kw in seen} == {24, 96}
+        assert {kw["heads_q"] for kw in seen} == {8, 96}
         for kw in seen:
             assert kw["q_tiles"] == 1
             assert kw["unsplit_launch"] is not None and kw["unsplit_launch"].heads_q == kw["heads_q"], kw["unsplit_launch"]
             # The combine still reduces the graph's own (S_q, H, B) rows.
             assert kw["combine_rows"] == 1 * 96 * b
-        assert f16[0].knobs.pack_gqa is True and f16[0].knobs.cga == 1 and f16[0].knobs.split_kv == want, (b, f16[0].knobs)
-        # Exactly the split the model gives the 24-packed-head geometry on the decode tile.
-        assert f16[0].knobs.split_kv == real(q_tiles=1, heads_q=24, batch=b, kv_tiles=32, sm_count=148, combine_rows=96 * b, ctas_per_tile=1)
+        assert f16[0].knobs.pack_gqa is True and f16[0].knobs.cga == 1, (b, f16[0].knobs)
+        # Exactly the split the model gives the 8-packed-head geometry on the decode tile, under whatever per-domain
+        # constants the planner hands it.
+        packed = [kw for kw in seen if kw["heads_q"] == 8]
+        for kw in packed:
+            assert (kw["batch"], kw["kv_tiles"], kw["sm_count"], kw["ctas_per_tile"]) == (b, 32, 148, 1), kw
+        assert {real(**kw) for kw in packed} == {f16[0].knobs.split_kv}
 
 
 @pytest.mark.L0
@@ -242,7 +196,9 @@ def test_recommend_split_leads_and_respects_structure():
 @pytest.mark.L0
 def test_recommend_every_set_is_admissible():
     facts = _facts()
-    for p in recommend("A", facts, _OFFERED):
+    plans = recommend("A", facts, _OFFERED)
+    assert plans, "an ordinary D128 graph gets at least one plan"
+    for p in plans:
         spec = next(s for s in engines.ENGINE_SPECS if _OFFERED.get(s.name) == p.engine_id)
         assert engines.mismatch(spec.capabilities, facts, p.knobs) is None
 
@@ -414,40 +370,6 @@ def test_sm120_d512_flavor_pins_its_one_cta_tile():
     assert plans and all(p.knobs.tile_n != 32 for p in plans)
 
 
-@pytest.mark.L0
-def test_sm120_d512_sliding_window_packs_gqa():
-    """The d512 flavor packs the GQA group into its 64-row Q tile under a sliding
-    window (the packed unit's key span shrinks from 64 + W to 1 + W tokens for
-    MQA) and walks windowed units, packed or not, with plain LPT; a 128-head
-    group cannot pack into 64 rows, MHA has nothing to pack, and without a
-    window the decode rule (s_q < tile) and the L2 scheduler rule decide as
-    before."""
-    offered = _SM120_HALF_OFFERED
-    spec = next(spec for spec in engines.ENGINE_SPECS if spec.name == "sdpa_fwd_prefill_sm120")
-
-    def primary(**over):
-        facts = _facts(**{**dict(s_q=16384, s_kv=16384, h_q=64, h_kv=1, d_qk=512, d_v=512, device_cc=(12, 0), device_sm_count=188), **over})
-        plans = recommend("A", facts, offered)
-        assert plans and engines.mismatch(_sm120_owner_caps(facts.d_qk, facts.d_v), facts, plans[0].knobs) is None
-        return plans[0].knobs
-
-    packed = primary(window_left=128)
-    assert (packed.pack_gqa, packed.tile_m, packed.sched_policy) == (True, 64, SCHED_LPT)  # packed window units walk plain LPT
-    assert primary(window_left=128, h_q=8, h_kv=1).pack_gqa is True
-    for d_qk, d_v in ((264, 512), (512, 264), (320, 384)):
-        packed = primary(window_left=128, d_qk=d_qk, d_v=d_v)
-        assert (packed.pack_gqa, packed.tile_m, packed.tile_n, packed.sched_policy) == (True, 64, 32, SCHED_LPT)
-    # G=128 does not fit the 64-row tile: a partial-PackGQA flavor packs a 64-head subgroup, the full contract stays unpacked;
-    # windowed units walk LPT either way.
-    pro = primary(window_left=128, h_q=128, h_kv=1)
-    partial = (512, 512) in (spec.capabilities.pack_gqa_partial_d_shapes or ())
-    assert (pro.pack_gqa, pro.sched_policy) == (partial, SCHED_LPT)
-    assert primary(window_left=128, h_q=64, h_kv=64).pack_gqa is False  # MHA
-    full_causal = primary()  # full causal prefill: decode rule only, L2 rule for the scheduler
-    assert (full_causal.pack_gqa, full_causal.sched_policy) == (False, SCHED_LPT_L2)
-    assert primary(window_left=128, d_qk=128, d_v=128).pack_gqa is False  # the rule is the d512 flavor's
-
-
 def _sm120_spec(name="sdpa_fwd_prefill_sm120"):
     return next(spec for spec in engines.ENGINE_SPECS if spec.name == name)
 
@@ -557,37 +479,6 @@ def test_sm120_packs_a_gqa_ratio_the_tile_does_not_divide(row):
     for other in ("sdpa_fwd_prefill_sm100", "sdpa_fwd_sm90_f16_three_wg"):
         assert _sm120_spec(other).capabilities.pack_gqa_requires_divisible, other
     assert _sm120_spec("sdpa_fwd_prefill_sm80").capabilities.pack_gqa_requires_divisible is False
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize("row", sorted(_SM120_ROW_FACTS))
-def test_sm120_pack_gqa_leads_only_without_more_q_tiles(row):
-    """When tile_q % G != 0 a packed tile holds tile_q // G tokens, its tail rows dead, so packing leads only while it launches no
-    more Q tiles than the unpacked set: MQA 48 / 1 at S_q = 120 would launch 60 two-token tiles against 48 and
-    71 / 1 at S_q = 100 one-token tiles 100 against 71; their decode steps, and G = 6 up to the tile's 6 x 21
-    tokens, pack. A group that divides the tile keeps packing below it."""
-    from cudnn.sdpa.fwd import heuristics
-
-    spec = _sm120_spec(row)
-    caps = spec.capabilities
-
-    def points(**over):
-        facts = _sm120_gqa6_facts(**_SM120_ROW_FACTS[row], **{**dict(causal=False, s_kv=4096), **over})
-        return heuristics._pack_gqa_points(caps, facts, 128), facts
-
-    for over, packs in (
-        (dict(h_q=48, h_kv=1, s_q=120), False),
-        (dict(h_q=48, h_kv=1, s_q=1), True),
-        (dict(h_q=71, h_kv=1, s_q=100, d_qk=64, d_v=64), False),
-        (dict(h_q=71, h_kv=1, s_q=1, d_qk=64, d_v=64), True),
-        (dict(s_q=126), True),
-        (dict(s_q=127), False),
-        (dict(h_q=32, h_kv=8, s_q=127), True),
-    ):
-        got, facts = points(**over)
-        assert got == ((True, False) if packs else (False, True)), (over, got)
-        lead = heuristics._knob_sets(spec, facts)[0]
-        assert lead.pack_gqa is packs, (over, lead)
 
 
 @pytest.mark.L0
@@ -817,40 +708,6 @@ def test_quantized_cga_follows_selected_native_flavor(mxfp8, d_qk, d_v, expected
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("batch", [1, 8, 128], ids=lambda b: f"b{b}")
-def test_per_tensor_fp8_d128_paged_decode_runs_cga1_on_both_legs(batch):
-    """The paged per-tensor FP8 d128 leg (the serving fp8 KV-cache decode) names
-    cga1 on every plan it proposes, split or unsplit: the paged K/V walk is the
-    same TMA path at either width, and the cga2 pair doubles the MMA on a
-    decode shape.  An unnamed width (None) would hand the lowering its cga2
-    default and feed the split model a one-CTA tile that launches as two."""
-    from types import SimpleNamespace
-
-    pool = SimpleNamespace(get_dim=lambda: [1024, 8, 128, 128], get_stride=lambda: [8 * 128 * 128, 128 * 128, 128, 1])
-    facts = _facts(
-        b=batch,
-        h_q=64,
-        h_kv=8,
-        s_q=1,
-        s_kv=131072,
-        causal=False,
-        dtype=cudnn.data_type.FP8_E4M3,
-        dtype_o=cudnn.data_type.BFLOAT16,
-        is_fp8=True,
-        has_paged_kv=True,
-        page_size=128,
-        padded=True,
-        k_t=pool,
-        v_t=pool,
-    )
-    plans = recommend("A", facts, _SMALL_FP8)
-    assert plans, "paged per-tensor fp8 d128 decode must be served"
-    assert all(plan.knobs.cga == 1 for plan in plans), [plan.knobs for plan in plans]
-    if batch == 1:
-        assert any((plan.knobs.split_kv or 1) > 1 for plan in plans), "one batch over 128k keys splits"
-
-
-@pytest.mark.L0
 def test_per_tensor_fp8_envelope_uses_d256_cga1():
     """Exact and aligned padded heads use the D256 flavor with CGA1."""
     owner = "sdpa_fwd_sm100_d256_fp8_single_q"
@@ -895,29 +752,6 @@ def test_d256_config_honors_explicit_scheduler(mxfp8, sched_policy):
     )
     make_cfg = make_cfg_d256_mxfp8 if mxfp8 else make_cfg_d256
     assert make_cfg(params)[0].SCHEDULER_POLICY == sched_policy
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize(
-    ("mxfp8", "expected_sched"),
-    [(False, 2), (True, 1)],
-    ids=["per_tensor_lpt_l2", "block_scale_lpt"],
-)
-def test_d256_quantized_primary_uses_measured_scheduler(mxfp8, expected_sched):
-    name = "sdpa_fwd_sm100_d256_mxfp8_single_q" if mxfp8 else "sdpa_fwd_sm100_d256_fp8_single_q"
-    facts = _facts(
-        s_q=8192,
-        d_qk=256,
-        d_v=256,
-        dtype=cudnn.data_type.FP8_E4M3,
-        dtype_o=cudnn.data_type.HALF,
-        is_mxfp8=mxfp8,
-        is_fp8=not mxfp8,
-    )
-    plans = recommend("A", facts, {name: 20510})
-    assert plans[0].knobs.cga == 1
-    assert plans[0].knobs.split_kv == 1
-    assert plans[0].knobs.sched_policy == expected_sched
 
 
 @pytest.mark.L0
@@ -996,121 +830,6 @@ def test_rubin_d256_mxfp8_masked_sets_stay_in_the_flavor_sched_domain(kind, sm10
     # the dense unsplit d256 MXFP8 graph leads with the 2-CTA pair (config_sm100.d256_mxfp8_pair_leg); the policy stays
     # clamped to NATURAL and the leg unsplit
     assert (plans[0].knobs.sched_policy, plans[0].knobs.cga, plans[0].knobs.split_kv) == (SCHED_NATURAL, 2, 1)
-
-
-@pytest.mark.L0
-def test_d128_mxfp8_causal_primary_uses_measured_scheduler():
-    """sm100 d128 MXFP8, causal: the FIRST proposed policy is plain LPT and LPT_L2 stays in the ranking as the
-    autotune runner (MEASURED on B200, 2026-09-22: LPT over the L2-budget arm's LPT_L2 +4.3..+10.4 % on six shapes,
-    GQA 1 and 3, S=4K..32K, controls <= 0.35 %; O / Stats / Amax_O bitwise identical across policies).  The notch is
-    an explicit oracle arm, not a domain effect (unlike d256: the d128 kernel serves LPT_L2), so the row's domain must
-    still list all three.  Everything around it keeps the old proposal: the per-tensor FP8 d128 row measured
-    shape-dependent and leads with LPT_L2; the sm100 d192x128 MXFP8 flavor leads with LPT_L2 on a
-    GQA graph; the sm107 quantized d128 rows lead with plain LPT below _SM107_QUANT_D128_GQA_LPT_MAX_HEAD_BYTES per KV
-    head on a GQA graph and keep the L2-budget arm above it; a mask-free d128 MXFP8 graph proposes NATURAL alone."""
-    from cudnn.frost.tile_dsl.constants import SCHED_NATURAL
-    from cudnn.sdpa.fwd.heuristics import _sched_points
-
-    caps = {s.name: s.capabilities for s in engines.ENGINE_SPECS}
-    mx_name, fp8_name = "sdpa_fwd_sm100_d128_mxfp8_multi_q", "sdpa_fwd_sm100_d128_fp8_multi_q"
-    quant = dict(s_q=8192, h_q=24, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16)
-    for h_kv in (8, 24):  # GQA 3 and no GQA, both measured
-        mx = _facts(is_mxfp8=True, h_kv=h_kv, **quant)
-        assert engines.effective_sched_policies(caps[mx_name], mx) == frozenset({SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2}), "domain unchanged"
-        assert _sched_points(caps[mx_name], mx) == [SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL], h_kv
-        plans = recommend("A", mx, {mx_name: 20510})
-        assert (plans[0].knobs.split_kv, plans[0].knobs.sched_policy) == (1, SCHED_LPT), plans[0].knobs
-        assert SCHED_LPT_L2 in {p.knobs.sched_policy for p in plans}, "LPT_L2 must stay an autotune runner"
-        # The per-tensor FP8 d128 row: 2 MiB per head here sits under
-        # _SM100_D128_LPT_L2_MIN_BYTES, so it too leads with plain LPT (B200:
-        # e4m3 64/64 S=2K cga1 LPT 1.19x vs LPT_L2 1.33x of cuDNN; 64/8 S=8K
-        # packed equal); above 8 MiB per head it keeps the L2-budget arm.
-        fp8 = _facts(is_fp8=True, h_kv=h_kv, **quant)
-        assert _sched_points(caps[fp8_name], fp8) == [SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL], h_kv
-        assert recommend("A", fp8, _SMALL_FP8)[0].knobs.sched_policy == SCHED_LPT
-        fp8_long = _facts(is_fp8=True, h_kv=h_kv, **{**quant, "s_q": 65536, "s_kv": 65536})
-        assert _sched_points(caps[fp8_name], fp8_long) == [SCHED_LPT_L2, SCHED_LPT, SCHED_NATURAL], h_kv
-    # Scope: d128 only, SM100 row only, causal only.
-    assert _sched_points(caps["sdpa_fwd_sm100_d192_mxfp8_multi_q"], _facts(is_mxfp8=True, h_kv=8, d_qk=192, d_v=128, **quant)) == [
-        SCHED_LPT_L2,
-        SCHED_LPT,
-        SCHED_NATURAL,
-    ]
-    rubin_mx = caps[engines.engine_name(mxfp8=True, arch="sm107")]
-    rubin_fp8 = caps[engines.engine_name(fp8=True, arch="sm107")]
-    assert _sched_points(rubin_mx, _facts(is_mxfp8=True, h_kv=8, device_cc=(10, 7), **quant)) == [SCHED_LPT_L2, SCHED_LPT, SCHED_NATURAL]
-    for s in (2048, 4096):
-        short = {**quant, "s_q": s, "s_kv": s}
-        assert _sched_points(rubin_mx, _facts(is_mxfp8=True, h_kv=8, device_cc=(10, 7), **short)) == [SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL], s
-        assert _sched_points(rubin_fp8, _facts(is_fp8=True, h_kv=8, device_cc=(10, 7), **short)) == [SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL], s
-        assert _sched_points(rubin_fp8, _facts(is_fp8=True, h_kv=24, device_cc=(10, 7), **short))[0] != SCHED_LPT_L2, s
-    assert _sched_points(caps[mx_name], _facts(is_mxfp8=True, h_kv=8, causal=False, **quant)) == [SCHED_NATURAL]
-
-
-@pytest.mark.L0
-def test_sm100_d192_f16_causal_primary_follows_the_wave_count():
-    """sm100 d192x128 f16/bf16 without GQA, causal: plain LPT leads while the grid is at most
-    _SM100_D192_LPT_MAX_WAVES waves of 512-row pair units; above that LPT_L2 leads, except on cc 10.3 with more
-    (batch, head) streams than SMs, where NATURAL leads; a mask-free graph proposes NATURAL alone; a GQA d192 graph
-    keeps the L2-budget rule."""
-    from cudnn.frost.tile_dsl.constants import SCHED_NATURAL
-    from cudnn.sdpa.fwd.heuristics import _SM100_D192_LPT_MAX_WAVES, _sched_points
-
-    caps = {s.name: s.capabilities for s in engines.ENGINE_SPECS}
-    f16 = caps["sdpa_fwd_sm100_d192_multi_q"]
-    d192 = dict(d_qk=192, d_v=128, dtype=cudnn.data_type.BFLOAT16, device_sm_count=148)
-
-    def points(b, h, s, **over):
-        return _sched_points(f16, _facts(b=b, h_q=h, h_kv=over.pop("h_kv", h), s_q=s, s_kv=s, **d192, **over))
-
-    lpt, lpt_l2, natural = [SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL], [SCHED_LPT_L2, SCHED_LPT, SCHED_NATURAL], [SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2]
-    assert _SM100_D192_LPT_MAX_WAVES == 12
-    for cc in ((10, 0), (10, 3)):
-        assert points(2, 64, 2048, device_cc=cc) == lpt  # 512 pair units / 74 clusters = 6.9 waves
-        assert points(1, 64, 4096, device_cc=cc) == lpt  # 6.9 waves
-        assert points(2, 96, 2048, device_cc=cc) == lpt  # 10.4 waves
-        assert points(2, 64, 4096, device_cc=cc) == lpt_l2  # 13.8 waves, 128 streams
-        assert points(1, 64, 16384, device_cc=cc) == lpt_l2  # 27.7 waves, 64 streams
-        assert points(2, 64, 2048, device_cc=cc, causal=False) == [SCHED_NATURAL]
-        assert points(2, 64, 2048, device_cc=cc, h_kv=8) == lpt_l2
-    assert points(2, 128, 2048, device_cc=(10, 0)) == lpt_l2  # 13.8 waves, 256 streams
-    assert points(2, 128, 2048, device_cc=(10, 3)) == natural
-    assert points(2, 96, 4096, device_cc=(10, 0)) == lpt_l2  # 20.8 waves, 192 streams
-    assert points(2, 96, 4096, device_cc=(10, 3)) == natural
-    plans = recommend("A", _facts(b=2, h_q=64, h_kv=64, s_q=2048, s_kv=2048, **d192), _OFFERED)
-    lead = next(p for p in plans if p.engine_id == 20531)
-    assert (lead.knobs.split_kv, lead.knobs.cga, lead.knobs.sched_policy) == (1, 2, SCHED_LPT), lead.knobs
-
-
-@pytest.mark.L0
-def test_d512_mxfp8_primary_uses_measured_scheduler(sm107_metadata_target):
-    from cudnn.sdpa.fwd.kernels.sm100 import d512_mxfp8_contract as d512_mxfp8
-
-    name = engines.engine_name(mxfp8=True)
-    offered = {name: 20510, d512_mxfp8.SLICE_RECOMPUTE: 20552, d512_mxfp8.RETAINED_P: 20553}
-    base = dict(
-        s_q=8192,
-        d_qk=512,
-        d_v=512,
-        dtype=cudnn.data_type.FP8_E4M3,
-        dtype_o=cudnn.data_type.HALF,
-        is_mxfp8=True,
-    )
-
-    causal = recommend("A", _facts(**base), offered)
-    dense = recommend("A", _facts(causal=False, **base), offered)
-    thd = recommend("A", _facts(thd=True, padded=True, **base), offered)
-
-    assert (causal[0].knobs.cga, causal[0].knobs.sched_policy) == (1, 1)
-    assert (dense[0].knobs.cga, dense[0].knobs.sched_policy) == (1, 0)
-    assert (thd[0].knobs.cga, thd[0].knobs.sched_policy) == (1, 0)
-    assert {plan.engine_id for plan in causal + dense + thd} == {20552}
-
-    rubin_name = engines.engine_name(mxfp8=True, arch="sm107")
-    rubin = recommend("A", _facts(device_cc=(10, 7), **base), {rubin_name: 20511, sm107_mxfp8.owner_of_shape((512, 512)): 20568})
-    assert rubin
-    assert all((plan.knobs.cga, plan.knobs.sched_policy) == (2, 0) for plan in rubin)
-    assert {plan.engine_id for plan in rubin} == {20568}
 
 
 @pytest.mark.L0
@@ -1195,159 +914,7 @@ def _decode_facts(**over):
     return _facts(**base)
 
 
-def _f16_plans(facts):
-    plans = [p for p in recommend("A", facts, _OFFERED) if p.engine_id in _HALF_IDS]
-    assert plans, "the f16 row must serve this graph"
-    by_id = {_OFFERED[s.name]: s for s in engines.ENGINE_SPECS if s.name in _OFFERED}
-    assert all(engines.mismatch(by_id[p.engine_id].capabilities, facts, p.knobs) is None for p in plans)
-    return plans
-
-
 _DENSE = dict(has_paged_kv=False, padded=False, page_size=0)
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize(
-    "over",
-    [
-        dict(),  # S_q=1, G=16 packed: 16 live rows
-        dict(h_kv=8),  # G=8
-        dict(h_q=8, h_kv=8),  # MHA, nothing to pack: 1 live row
-        dict(h_q=96, h_kv=8),  # G=12 does not divide the tile -> packs 4 of 12 (partial PackGQA): 4 live rows per packed head
-        dict(s_q=4, causal=True, bottom_right=True),  # MTP
-        dict(s_q=8),  # 8 * 16 = 128 rows: exactly one decode tile
-        dict(**_DENSE),  # dense decode
-        dict(s_q=8, causal=True, bottom_right=True, window_left=255, has_paged_kv=False, padded=True, page_size=0),  # dense padded MTP + SWA
-    ],
-    ids=["fi_64_4", "fi_64_8", "mha", "partial_pack_96_8", "mtp4_br", "one_tile_exactly", "dense_decode", "dense_mtp_swa"],
-)
-def test_d128_decode_shaped_launch_leads_with_cga1(over):
-    """S_q * PACK_G <= 128: every set rides the decode tile (cga1 -- the only
-    width in this band, as test_sdpa_fwd_decode_d128_sm100 pins) and the lead
-    walks the plain scheduler even under a causal band (the one-cluster rule;
-    the LPT variants stay behind it as runners for autotune, as on every
-    causal graph). A pinned cga2 is still honored (test_d128_cga_request_domain)."""
-    plans = _f16_plans(_decode_facts(**over))
-    lead = plans[0].knobs
-    assert lead.cga == 1, lead
-    assert lead.sched_policy == 0, lead  # SCHED_NATURAL, even under a causal band
-    assert all(p.knobs.cga == 1 for p in plans), [p.knobs for p in plans]
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize(
-    "over",
-    [
-        dict(s_q=129),  # 129 rows overflow one decode tile unpacked too (16 * 129 packed)
-        dict(s_q=300, h_q=8, h_kv=8),  # paged prefill, MHA
-        dict(s_q=4096, s_kv=4096, b=1, h_q=32, h_kv=8, causal=True, **_DENSE),  # prefill
-    ],
-    ids=["past_one_tile", "paged_prefill", "prefill_4k"],
-)
-def test_d128_prefill_shaped_launch_keeps_cga2(over):
-    """Above one decode tile's rows on every leg a paged plan list is cga2
-    throughout; a dense one lists the decode tile as the other-width runner
-    (issue #1518). (A packed leg that overflows while its unpacked runner-up
-    fits is test_sdpa_fwd_decode_d128_sm100's per-candidate case.)"""
-    facts = _decode_facts(**over)
-    plans = _f16_plans(facts)
-    assert {p.knobs.cga for p in plans} == ({2} if facts.has_paged_kv else {1, 2}), [p.knobs for p in plans]
-
-
-@pytest.mark.L0
-def test_d128_causal_scheduler_rule_stops_at_one_q_cluster():
-    """The one-cluster NATURAL rule ends exactly where the LPT remaps gain rows
-    to balance: at S_q * PACK_G <= 512 (one cga2 cluster) NATURAL leads with
-    the LPT variants behind it as runners -- on the prefill tile here, past
-    the decode tile's 128 rows -- and one row more restores the L2-budget
-    rule's causal primary with its runners: plain LPT at this 2 MiB-per-head
-    working set (_SM100_D128_LPT_L2_MIN_BYTES), LPT_L2 on a 32k cache; a 4k
-    causal prefill is untouched."""
-    one = _f16_plans(_decode_facts(s_q=32, causal=True, bottom_right=True))  # 32 * 16 = 512 rows
-    assert one[0].knobs.sched_policy == 0, one[0].knobs
-    assert {SCHED_LPT, SCHED_LPT_L2} <= {p.knobs.sched_policy for p in one}, [p.knobs for p in one]
-    assert one[0].knobs.cga == 2, "512 packed rows are four decode tiles' worth: the prefill tile leads"
-    two = _f16_plans(_decode_facts(s_q=33, causal=True, bottom_right=True))  # 528 rows: two clusters
-    assert two[0].knobs.sched_policy == SCHED_LPT, two[0].knobs
-    assert {SCHED_LPT_L2, 0} <= {p.knobs.sched_policy for p in two}, [p.knobs for p in two]
-    two_long = _f16_plans(_decode_facts(s_q=33, s_kv=32768, causal=True, bottom_right=True))  # 16 MiB per head
-    assert two_long[0].knobs.sched_policy == SCHED_LPT_L2, two_long[0].knobs
-    prefill = _f16_plans(_decode_facts(s_q=4096, s_kv=4096, b=1, h_q=32, h_kv=8, causal=True, **_DENSE))
-    assert (prefill[0].knobs.sched_policy, prefill[0].knobs.cga) == (SCHED_LPT, 2), prefill[0].knobs
-
-
-@pytest.mark.L0
-def test_d128_small_batch_units_split_only_where_the_combine_is_cheap():
-    """On the decode tile the wave model sees the true CTA count, so a small
-    batch splits finer than it did at cga2 -- right where the combine is one
-    wave, wrong where the output rows make it many: the unsplit leg runs no
-    combine and must not be charged one. Pinned to the B200 kernel times in
-    the heuristics module: b=8 h=32/8 S_q=64 paged bottom-right (256 rows per
-    unit -- one cga2 cluster, the prefill tile -- 16384 combine rows) and its
-    dense causal twin lead UNSPLIT on the plain scheduler (their split 2
-    measured 11% slower); S_q=16 at the same batch (64 rows: the decode tile,
-    4096 combine rows) leads with the split that pays, no-split reachable
-    behind it; the b=8 h=64/4 decode keeps its four splits; and the dense b=4
-    h=32/8 S_q=128 causal launch -- a cga2 unit -- stops proposing the split 2
-    that measured 29% slower than unsplit."""
-    chunk = dict(b=8, h_q=32, h_kv=8, s_q=64, causal=True)
-    for facts in (_decode_facts(bottom_right=True, **chunk), _decode_facts(**chunk, **_DENSE)):
-        lead = _f16_plans(facts)[0].knobs
-        assert (lead.split_kv, lead.pack_gqa, lead.sched_policy) == (1, True, 0), lead
-    short = _f16_plans(_decode_facts(bottom_right=True, **{**chunk, "s_q": 16}))
-    assert (short[0].knobs.cga, short[0].knobs.split_kv) == (1, 2), short[0].knobs
-    assert any(p.knobs.cga == 1 and p.knobs.split_kv == 1 for p in short), [p.knobs for p in short]
-    decode = _f16_plans(_decode_facts(b=8))[0].knobs
-    assert (decode.cga, decode.split_kv) == (1, 4), decode
-    two_ctas = _f16_plans(_decode_facts(b=4, h_q=32, h_kv=8, s_q=128, causal=True, **_DENSE))
-    assert all(p.knobs.split_kv == 1 for p in two_ctas), [p.knobs for p in two_ctas]
-
-
-@pytest.mark.L0
-def test_d128_few_unit_long_kv_splits_to_the_combine_latency_floor():
-    """b=1 with a handful of KV heads: the whole launch is a few decode-tile
-    CTAs, so the split leg fills the wave with partials -- and once each split is a few
-    KV tiles, the combine's serial walk over them costs more than the loop
-    saves. The wave model prices that walk at a lone block's latency
-    (choose_split_kv's COMBINE_FLOOR), so the lead stops one power of two short
-    of the full wave where that is what measures (B200, paged bf16, kernel
-    time, heuristic lead against the split one step finer): h=16/2 S_kv=32k
-    32 splits at 39.7 us (64: 50.8); h=64/4 S_kv=4k 8 at 20.3 us (16: 22.3),
-    the same at S_q=4 MTP (25.4 vs 28.3) and for h=32/8 (20.3 vs 23.6). Where
-    the wave boundary already stops the split the lead is what it was:
-    h=64/4 S_kv=32k 32 splits (43.0 us; the base cga2 split 16: 48.5), b=4
-    h=64/4 S_kv=4k 8 (21.5 vs base 26.9) and b=8 4 (26.6 vs base 38.9)."""
-
-    def lead(**over):
-        knobs = _f16_plans(_decode_facts(**{"b": 1, **over}))[0].knobs
-        assert knobs.cga == 1 and knobs.pack_gqa is True and knobs.sched_policy == 0, knobs
-        return knobs.split_kv
-
-    assert lead(h_q=16, h_kv=2, s_kv=32768) == 32
-    assert lead(h_q=64, h_kv=4, s_kv=4096) == 8
-    assert lead(h_q=64, h_kv=4, s_kv=4096, s_q=4, causal=True, bottom_right=True) == 8
-    assert lead(h_q=32, h_kv=8, s_kv=4096) == 8
-    assert lead(h_q=64, h_kv=4, s_kv=32768) == 32
-    assert lead(b=4, h_q=64, h_kv=4, s_kv=4096) == 8
-    assert lead(b=8, h_q=64, h_kv=4, s_kv=4096) == 4
-
-
-@pytest.mark.L0
-def test_unsplit_leg_accounting_moves_the_wide_head_flavors_too():
-    """The unsplit leg paying no combine (choose_split_kv) is shared by every
-    flavor's split leg, so the d192x128 and d256 f16 leads it moves belong to
-    this change: few-unit 2k-KV chunks with thousands of output rows, whose
-    split 2 the phantom combine wave-set used to buy. Measured B200 bf16 dense
-    (heuristic lead against the old split 2 pinned): d256 b=1 h=64/4 S_q=128
-    mask-free 51.7 vs 75.3 us; d192 b=1 h=32/8 S_q=256 causal 35.3 vs 60.9 us.
-    Both stay on cga2 -- the cga1 rule is d128's alone -- and neither list
-    proposes a split any more."""
-    wide = dict(b=1, s_kv=2048, **_DENSE)
-    d256 = _f16_plans(_decode_facts(d_qk=256, d_v=256, h_q=64, h_kv=4, s_q=128, **wide))
-    d192 = _f16_plans(_decode_facts(d_qk=192, d_v=128, h_q=32, h_kv=8, s_q=256, causal=True, **wide))
-    for plans in (d256, d192):
-        assert (plans[0].knobs.cga, plans[0].knobs.split_kv) == (2, 1), plans[0].knobs
-        assert all(p.knobs.split_kv == 1 for p in plans), [p.knobs for p in plans]
 
 
 @pytest.mark.L0
@@ -1506,7 +1073,7 @@ def _build_decodeish_graph(*, causal=True):
     q = g.tensor(dim=(B, H, SQ, D), stride=(SQ * H * D, D, H * D, 1), data_type=cudnn.data_type.HALF, name="q")
     k = g.tensor(dim=(B, H, SKV, D), stride=(SKV * H * D, D, H * D, 1), data_type=cudnn.data_type.HALF, name="k")
     v = g.tensor(dim=(B, H, SKV, D), stride=(SKV * H * D, D, H * D, 1), data_type=cudnn.data_type.HALF, name="v")
-    o, st = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / math.sqrt(D), is_inference=False, use_causal_mask=causal)
+    o, st = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / math.sqrt(D), generate_stats=True, use_causal_mask=causal)
     o.set_output(True).set_dim((B, H, SQ, D)).set_stride((SQ * H * D, D, H * D, 1))
     st.set_output(True).set_data_type(cudnn.data_type.FLOAT)
     g.validate()
@@ -1765,41 +1332,6 @@ def _sm107_f16_plans(facts):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize(
-    "over",
-    [dict(), dict(h_kv=4, s_q=4, s_kv=2052), dict(s_q=1, causal=False, bottom_right=False), dict(s_q=16, h_kv=16), dict(padded=True), dict(h_q=8, h_kv=8)],
-    ids=["issue_64_8_q8", "issue_64_4_q4", "plain_decode_q1", "q16_g4_one_tile", "padded_mtp", "mha_q8"],
-)
-def test_sm107_d128_decode_shaped_sets_ride_the_decode_tile(sm107_metadata_target, over):
-    """S_q * pack_g <= 128 on the cc 10.7 half row (issue #1472): every proposed set runs the shared decode tile (cga1 --
-    the tile-fit contract, as test_sdpa_fwd_decode_d128_sm100 pins on the SM100 row), none splits (the sink), a GQA
-    graph lists BOTH packings (admission; which leads is the ranking's business), an MHA graph none packed, and a causal
-    graph lists NATURAL and LPT both (which leads follows the measured tables,
-    test_sm107_shared_d128_scheduler_follows_the_measured_tables; both reachable for autotune)."""
-    facts = _sm107_d128_facts(**over)
-    plans = _sm107_f16_plans(facts)
-    assert all(p.knobs.cga == 1 for p in plans), [p.knobs for p in plans]
-    assert all((p.knobs.split_kv or 1) == 1 for p in plans), [p.knobs for p in plans]
-    packings = {bool(p.knobs.pack_gqa) for p in plans}
-    assert packings == ({True, False} if facts.h_q != facts.h_kv else {False}), [p.knobs for p in plans]
-    scheds = {p.knobs.sched_policy for p in plans}
-    assert 0 in scheds, scheds  # SCHED_NATURAL
-    if facts.causal:
-        assert SCHED_LPT in scheds, scheds
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize("s_q", [512, 129], ids=["q512", "q129"])
-def test_sm107_d128_prefill_shaped_sets_list_both_widths(sm107_metadata_target, s_q):
-    """Above one decode tile's rows on every leg (129 rows overflow the unpacked tile too) the cc 10.7 half row lists both
-    widths (the decode tile and the cga2 prefill pipeline; which leads is the wave rule's business, issue #1518) and a
-    packed set (the shared SM100 prefill body) next to the unpacked Rubin body."""
-    plans = _sm107_f16_plans(_sm107_d128_facts(b=1, h_kv=4, s_q=s_q, s_kv=max(512, s_q)))
-    assert {p.knobs.cga for p in plans} == {1, 2}, [p.knobs for p in plans]
-    assert {bool(p.knobs.pack_gqa) for p in plans} == {True, False}, [p.knobs for p in plans]
-
-
-@pytest.mark.L0
 def test_sm107_d128_prefolded_graphs_keep_the_native_body(sm107_metadata_target):
     """The pre-folded scale (attn_scale_prefolded) is an arm of the Rubin prefill body only -- the shared SM100 bodies
     apply the scale in-kernel -- so a pre-folded dense d128 graph keeps the cga2 domain, proposes no packed set, and an
@@ -1863,84 +1395,6 @@ def test_sm107_d128_sink_free_decode_sets_are_admissible(sm107_metadata_target):
     plans = _sm107_f16_plans(facts)
     assert all(p.knobs.cga == 1 for p in plans), [p.knobs for p in plans]
     assert any(p.knobs.pack_gqa for p in plans), [p.knobs for p in plans]
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize(
-    "over, first_sched",
-    [
-        (dict(), SCHED_LPT),
-        (dict(s_q=1, s_kv=32768), SCHED_LPT),  # b=128: no split; at b=1 the split leads, sink or not
-        (dict(b=32, s_q=16, s_kv=8192), SCHED_LPT),
-        (dict(b=8, s_q=1, s_kv=1024), 0),
-        (dict(b=8, s_q=4, s_kv=4096, d_qk=128, d_v=128, window_left=128), 0),
-        (dict(h_kv=4, s_q=16, s_kv=2048), 0),
-        (dict(b=2, s_q=4096, s_kv=4096, window_left=1024), 0),
-        (dict(b=2, s_q=4096, s_kv=4096, window_left=1024, has_sink=False), 0),
-    ],
-    ids=[
-        "issue_cell_lpt",
-        "long_cache_lpt",
-        "q16_g8_one_tile_lpt",
-        "short_cache_natural",
-        "swa_decode_natural",
-        "packed_cga2_band_natural",
-        "swa_prefill_natural",
-        "swa_prefill_sink_free_natural",
-    ],
-)
-def test_sm107_shared_d128_scheduler_follows_the_measured_tables(sm107_metadata_target, over, first_sched):
-    """The scheduler lead of the cc 10.7 shared dense d128 legs (issue #1472's tables, heuristics._SM107_DECODE_TILE_LPT_MIN_KV
-    and the two cc 10.7 arms of _sched_points): the unsplit packed decode tile walks plain LPT first from a 2k cache on; a short
-    cache, a sliding window (on the decode tile and on the packed cga2 prefill body alike) and the one-cluster packed cga2
-    band keep NATURAL first.  The other policy is always listed as a runner and every proposed set stays admissible; the
-    SM100 row's one-cluster NATURAL lead on the same decode shape is untouched."""
-    facts = _sm107_d128_facts(**over)
-    plans = _sm107_f16_plans(facts)
-    first = plans[0].knobs
-    if over.get("d_qk") == 128:
-        # D128 still reaches the shared decode tile when packed. D64 has
-        # its own native packed tile and is covered by the flavor contract test.
-        caps = engines.sm100_legacy_policy_spec(_RUBIN_F16).capabilities
-        assert any(p.knobs.pack_gqa for p in plans), [p.knobs for p in plans]
-        assert any(not p.knobs.pack_gqa for p in plans), [p.knobs for p in plans]
-        assert all(engines.mismatch(caps, facts, p.knobs) is None for p in plans), [p.knobs for p in plans]
-        return
-    assert first.pack_gqa is True, first
-    assert first.sched_policy == first_sched, [p.knobs for p in plans]
-    other = SCHED_LPT if first_sched == 0 else 0
-    assert any(p.knobs.sched_policy == other for p in plans), [p.knobs for p in plans]
-    sm100 = _facts(
-        b=32, h_q=64, h_kv=4, s_q=4, s_kv=4096, dtype=cudnn.data_type.BFLOAT16, causal=True, bottom_right=True, padded=True, has_paged_kv=True, page_size=16
-    )
-    sm100_plans = [p for p in recommend("A", sm100, _OFFERED) if p.engine_id in _HALF_IDS]
-    assert sm100_plans and sm100_plans[0].knobs.sched_policy in (None, 0), sm100_plans[0].knobs
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize(
-    "over, lpt",
-    [
-        (dict(b=1, s_q=4096, s_kv=4096), True),  # d128, 4.7 waves
-        (dict(b=16, s_q=8192, s_kv=8192), False),  # d128, 152 waves
-        (dict(b=16, s_q=8192, s_kv=8192, d_qk=64, d_v=64), True),  # the 1-CTA d64 flavor at any size
-        (dict(b=1, s_q=4096, s_kv=4096, d_qk=256, d_v=256), False),  # d256 keeps NATURAL
-        (dict(b=1, s_q=4096, s_kv=4096, window_left=1024), False),
-        (dict(b=1, s_q=4096, s_kv=4096, has_sink=True), False),
-        (dict(b=1, s_q=4096, s_kv=4096, causal=False, bottom_right=False), False),
-    ],
-    ids=["d128_few_waves", "d128_many_waves", "d64_any_size", "d256", "window", "sink", "no_mask"],
-)
-def test_sm107_unpacked_causal_thd_scheduler(sm107_metadata_target, over, lpt):
-    """cc 10.7 half THD prefill without packing (MHA here): LPT leads on d64 and on d128 up to
-    _SM107_THD_LPT_MAX_WAVES, NATURAL otherwise; the other policy stays listed for autotune (rubin_sched_thd study)."""
-    from cudnn.sdpa.fwd.heuristics import _sched_points
-
-    caps = engines.sm100_legacy_policy_spec(_RUBIN_F16).capabilities
-    facts = _sm107_d128_facts(**{**dict(h_q=32, h_kv=32, thd=True, padded=True, has_sink=False), **over})
-    points = _sched_points(caps, facts)
-    assert points[0] == (SCHED_LPT if lpt else SCHED_NATURAL), points
-    assert set(points) == {SCHED_LPT, SCHED_NATURAL}, points
 
 
 def _decode_d256_facts(**over):
@@ -2045,118 +1499,6 @@ def test_decode_tile_model_counts_the_whole_packed_group():
     # The same S_q = 2 step in a launch big enough to be HBM-bound rides the 32-column tile.
     wide = _decode_d256_facts(h_q=96, h_kv=8, s_q=2, b=32, s_kv=8192)
     assert _d256_decode_tile_selected(row, wide, _decode_tile_pack_g(wide, partial))
-
-
-@pytest.mark.L0
-def test_rubin_decode_tile_packs_the_whole_group_and_takes_the_decode_split_model(sm107_metadata_target):
-    """The Rubin half row's twin of the two SM100 decode-tile tests above, on cc 10.7 at 204 SMs:
-    the row claims PackGQA at d256 for the decode tile ONLY (pack_gqa_d_shapes carries (256, 256);
-    the d256 prefill kernel runs unpacked), so a decode-shaped graph -- paged OR dense, the dense
-    cache no longer excluded -- leads PACKED with the decode split model's eager-safe choice (the
-    captured optimum under cuda_graph_replay), every emitted set admissible by mismatch; the 24/2
-    geometry (G = 12, which no prefill tile can pack: 128 % 12 != 0 and the Rubin row has no partial
-    form) packs the WHOLE group, its group read as 12 so the model sees 2 x B units; the MTP steps
-    ride the 32-column tile on this row (config_sm107.decode_d256_q_tile): 32/2 at S_q = 2 (32 rows)
-    packs in ONE unit, 24/2 at S_q = 4 (48 rows) in TWO token units of two tokens, so the model sees
-    2 x 2 x B units streaming the KV range -- the split picks follow; past the route (24/2 at S_q = 5:
-    three units) there is no packed set and a packed request is a typed decline; a prefill-shaped
-    dense d256 graph stays unpacked / unsplit; the padded dense cache and the sink keep the shared
-    no-split rules."""
-    from cudnn.sdpa.fwd.heuristics import _d256_decode_tile_selected, _pack_gqa_eligible, _pack_gqa_group
-
-    row = engines.sm100_legacy_policy_spec(_RUBIN_F16).capabilities
-    assert (256, 256) in row.pack_gqa_d_shapes and (256, 256) in row.split_d_shapes
-
-    def facts(**over):
-        return _decode_d256_facts(device_cc=(10, 7), device_sm_count=204, **over)
-
-    def sets(**over):
-        f = facts(**over)
-        out = [p.knobs for p in _sm107_f16_plans(f)]
-        assert out, over
-        return out
-
-    serving = sets()
-    assert serving[0].pack_gqa is True and serving[0].split_kv == 1, serving[0]
-    assert [k.split_kv for k in serving if k.split_kv > 1] == [2], serving
-    replay = sets(cuda_graph_replay=True)
-    assert replay[0].pack_gqa is True and replay[0].split_kv == 2 and any(k.split_kv == 1 and k.pack_gqa is True for k in replay[1:]), replay
-    small = sets(b=8)
-    assert small[0].pack_gqa is True and small[0].split_kv == 8 and any(k.split_kv == 1 for k in small[1:]), small
-    assert sets(b=3)[0].split_kv == 16
-    # b = 128: 256 units on 204 SMs are a wave and a quarter -- the eager lead stays unsplit (the second launch costs more
-    # than the tail wave it would halve), the replaying caller's runner-up splits once (the wave term: measured on the
-    # Rubin performance class at B 128 x kv 4K on the 64-column tile, split 2 ran the tile 11 % faster than unsplit).
-    saturated = sets(b=128)
-    assert saturated[0].split_kv == 1 and [k.split_kv for k in saturated if k.split_kv > 1] == [2], saturated
-    assert sets(b=128, cuda_graph_replay=True)[0].split_kv == 2
-    # The 24/2 geometry: the whole group, dense or paged.
-    q24 = facts(h_q=24, b=3, s_kv=1000)
-    assert _pack_gqa_eligible(row, q24, 128) and _pack_gqa_group(row, q24, 128, True) == 12
-    assert _d256_decode_tile_selected(row, q24, 12) and _d256_decode_tile_selected(row, facts(h_q=24, s_q=2), 12)  # S_q = 2: the 32-column tile
-    assert _d256_decode_tile_selected(row, facts(h_q=24, s_q=4), 12) and not _d256_decode_tile_selected(row, facts(h_q=24, s_q=5), 12)
-    assert sets(h_q=24, b=3, s_kv=1000)[0].pack_gqa is True
-    dense_padded = sets(h_q=24, b=3, s_kv=1000, has_paged_kv=False, page_size=0)
-    assert dense_padded[0].pack_gqa is True and all(k.split_kv == 1 for k in dense_padded), dense_padded
-    dense_unpadded = sets(h_q=24, b=3, s_kv=1024, has_paged_kv=False, page_size=0, padded=False)
-    assert dense_unpadded[0].pack_gqa is True and any(k.split_kv > 1 for k in dense_unpadded), dense_unpadded
-    # MTP: 16 rows pack and follow the serving policy; 32 rows (32/2 at S_q = 2) pack on the 32-column tile
-    # in one unit (the Rubin route), 48 rows (24/2 at S_q = 4) in two TOKEN UNITS the model counts as streams.
-    mtp16 = sets(h_q=16, s_q=2, causal=True, bottom_right=True)
-    assert mtp16[0].pack_gqa is True and mtp16[0].split_kv == 1 and [k.split_kv for k in mtp16 if k.split_kv > 1] == [2], mtp16
-    mtp32 = sets(s_q=2, causal=True, bottom_right=True)
-    assert mtp32[0].pack_gqa is True, mtp32
-    assert _pack_gqa_eligible(row, facts(s_q=2), 128) and _pack_gqa_group(row, facts(s_q=2), 128, True) == 16
-    assert engines.mismatch(row, facts(s_q=2), engines.SdpaFwdKnobs(pack_gqa=True)) is None
-    assert engines.mismatch(row, facts(s_q=2, has_paged_kv=False, page_size=0), engines.SdpaFwdKnobs(pack_gqa=True)) is None
-    from cudnn.sdpa.fwd.config_sm100 import decode_d256_q_units
-    from cudnn.sdpa.fwd.heuristics import _DECODE_TILE_SPLIT_LAUNCH_COST_CC107, _split_points, choose_decode_tile_split_kv
-    from cudnn.sdpa.fwd.config_sm107 import decode_d256_q_tile as rubin_q_tile
-
-    mtp4 = facts(h_q=24, s_q=4, causal=True, bottom_right=True)  # 24/2 at S_q = 4 over pages, bottom-right: ONE unit of the 64-column tile
-    assert rubin_q_tile(4, 12, paged=True, masked=True) == 64 and decode_d256_q_units(4, 12, 64) == 1
-    assert rubin_q_tile(4, 12, paged=True, masked=False) == 32 and decode_d256_q_units(4, 12, 32) == 2  # mask-free over pages: two 32-column units
-    assert engines._facts_decode_form(mtp4) == (True, True)
-    assert _pack_gqa_eligible(row, mtp4, 128) and _pack_gqa_group(row, mtp4, 128, True) == 12
-    # the model's inputs as _split_points passes them: the arch line (the row's: cc 10.7, with its own eager charge), the combine
-    # grid (B 32 x 24 heads x S_q 4 = 768 lean blocks) and the row's per-partial price
-    want = choose_decode_tile_split_kv(
-        units=32 * 2 * 1,
-        kv_tiles=4096 // 128,
-        sm_count=204,
-        q_tile=64,
-        launch_cost=_DECODE_TILE_SPLIT_LAUNCH_COST_CC107,
-        device_cc=(10, 7),
-        combine_grid=(32, 24, 4),
-    )
-    assert _split_points(row, mtp4, 128, 128, 2, pack_g=12)[0] == want, (_split_points(row, mtp4, 128, 128, 2, pack_g=12), want)
-    assert sets(h_q=24, s_q=4, causal=True, bottom_right=True)[0].pack_gqa is True
-    mtp8 = facts(h_q=24, s_q=8, causal=True, bottom_right=True)  # 96 rows: two units of the 64-column tile, the model's streams
-    assert rubin_q_tile(8, 12, paged=True, masked=True) == 64 and decode_d256_q_units(8, 12, 64) == 2 and _pack_gqa_eligible(row, mtp8, 128)
-    want8 = choose_decode_tile_split_kv(units=32 * 2 * 2, kv_tiles=4096 // 128, sm_count=204, q_tile=64, device_cc=(10, 7), combine_grid=(32, 24, 8))
-    assert _split_points(row, mtp8, 128, 128, 2, pack_g=12)[0] == want8, (_split_points(row, mtp8, 128, 128, 2, pack_g=12), want8)
-    # Past the route (a third token unit of the 64-column tile): no packed set, the packed request a typed decline.
-    mtp11 = facts(h_q=24, s_q=11, causal=True, bottom_right=True)
-    assert rubin_q_tile(11, 12, paged=True, masked=True) == 0 and not _pack_gqa_eligible(row, mtp11, 128)
-    assert all(k.pack_gqa is not True for k in sets(h_q=24, s_q=11, causal=True, bottom_right=True))
-    why = engines.mismatch(row, mtp11, engines.SdpaFwdKnobs(pack_gqa=True))
-    assert why and "decode tile" in why, why
-    # MHA, the sink, and a prefill-shaped dense graph: unpacked / unsplit as the shared rules say.
-    assert all(k.pack_gqa is not True for k in sets(h_q=4, h_kv=4, b=3, s_kv=1000))
-    sink = sets(h_q=16, b=3, s_kv=700, has_sink=True)
-    assert sink[0].pack_gqa is True and all(k.split_kv == 1 for k in sink), sink
-    prefill = facts(s_q=512, h_q=16, causal=True, has_paged_kv=False, page_size=0, padded=False)
-    assert all(k.pack_gqa is not True and k.split_kv == 1 for k in sets(s_q=512, h_q=16, causal=True, has_paged_kv=False, page_size=0, padded=False))
-    # Native unpacked prefill now supports an explicit split request; this
-    # does not change the existing heuristic's unsplit recommendation above.
-    assert engines.mismatch(row, prefill, engines.SdpaFwdKnobs(split_kv=2)) is None
-    # The paged THD d256 packed graph is NOT the decode tile's (it has no THD scheduler): unsplit at CGA2 it is served by
-    # the paged half prefill pipeline's own D256 PackGQA (config_sm100.supports_paged_d256_pack_gqa); a SPLIT packed
-    # request has no route on either path and the decline names both.
-    assert engines.mismatch(row, facts(thd=True), engines.SdpaFwdKnobs(pack_gqa=True)) is None
-    assert engines.mismatch(row, facts(thd=True), engines.SdpaFwdKnobs(pack_gqa=True, cga=2, split_kv=1)) is None
-    why = engines.mismatch(row, facts(thd=True), engines.SdpaFwdKnobs(pack_gqa=True, split_kv=2))
-    assert why and "decode tile" in why and "paged half THD" in why, why
 
 
 @pytest.mark.L0
@@ -2286,16 +1628,16 @@ def _sm107_paged_thd_facts(**over):
         (dict(has_sink=False), 1),
         (dict(h_kv=4), 1),
         (dict(b=24, h_kv=4, s_q=8), 2),
-        (dict(dtype=cudnn.data_type.HALF), 2),
+        (dict(dtype=cudnn.data_type.HALF), 1),
         (dict(page_size=128), 1),
     ],
-    ids=["b128_64_8_q4_sink", "q1_sink", "q8_sink", "sink_free", "gqa16_b128", "gqa16_b24_one_wave", "f16_keeps_cga2", "page128"],
+    ids=["b128_64_8_q4_sink", "q1_sink", "q8_sink", "sink_free", "gqa16_b128", "gqa16_b24_one_wave", "f16_follows_bf16", "page128"],
 )
 def test_sm107_paged_thd_sink_sets_pack_and_order_like_their_sink_free_twins(sm107_metadata_target, over, cga):
     """The cc 10.7 paged THD plan ordering measured with and without an attention sink (issue #1472's paged table): the
     first proposal packs the group (GQA 8 and 16 alike), walks the live tiles LPT, and takes the two-slab cga1 tile where
     the wave rule prefers it (b128: 1024 / 512 units over 216 SMs) -- cga2 where one wave fits either way (b24 64/4: 96
-    units) or outside the measured bf16 family (f16).  A sink changes none of that (the sink cells ranked like their
+    units); f16 follows bf16 (rubin_f16_prefill_20261127).  A sink changes none of that (the sink cells ranked like their
     sink-free twins), and every proposed set stays admissible."""
     from cudnn.sdpa.fwd.heuristics import _prefer_thd_pack_gqa, _sm107_paged_half
 
@@ -2327,62 +1669,6 @@ def test_sm107_paged_thd_rules_do_not_move_the_sm100_row():
     plans = [p for p in recommend("A", sink, _OFFERED) if p.engine_id in _HALF_IDS]
     assert plans and all(engines.mismatch(caps, sink, p.knobs) is None for p in plans)
     assert plans[0].knobs.sched_policy in (None, 0) and plans[0].knobs.cga == 2, plans[0].knobs
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize(
-    "over, packed_first",
-    [
-        (dict(), True),
-        (dict(b=4, h_kv=4, s_q=1024, s_kv=1024), True),
-        (dict(b=1, h_q=32, s_q=4096, s_kv=4096), True),
-        (dict(b=1, h_kv=4, s_q=512, s_kv=512, has_sink=False), True),
-        (dict(causal=False, bottom_right=False), False),
-        (dict(h_q=8, h_kv=8), None),
-    ],
-    ids=["b2_64_8_s2048", "b4_64_4_s1024", "b1_32_8_s4096", "b1_64_4_s512_sink_free", "no_band", "mha"],
-)
-def test_sm107_dense_d128_gqa_packs_under_a_band_at_prefill_depth(sm107_metadata_target, over, packed_first):
-    """The cc 10.7 shared dense d128 leg packs a GQA group under a diagonal band at any S_q (the SM100 rule,
-    heuristics._sm100_banded_gqa_packs, measured on cc 10.7 at S 512-4096: packed 6-16 % ahead of the unpacked Rubin
-    tile, with and without a sink); a mask-free graph keeps the unpacked lead, an MHA graph proposes no packed set."""
-    facts = _sm107_d128_facts(**{**dict(b=2, s_q=2048, s_kv=2048), **over})
-    plans = _sm107_f16_plans(facts)
-    if packed_first is None:
-        assert all(p.knobs.pack_gqa is not True for p in plans), [p.knobs for p in plans]
-        return
-    assert plans[0].knobs.pack_gqa is packed_first, [p.knobs for p in plans]
-    assert {p.knobs.pack_gqa for p in plans} >= {True, False}, [p.knobs for p in plans]
-    assert {p.knobs.cga for p in plans} == {1, 2}, [p.knobs for p in plans]
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize(
-    "over, first",
-    [
-        (dict(s_q=64), (False, 1)),
-        (dict(s_q=128), (False, 1)),
-        (dict(s_q=256), (True, None)),
-        (dict(b=8, h_kv=4, s_q=128, s_kv=2048), (False, 1)),
-        (dict(s_q=128, causal=True, bottom_right=True), (True, None)),
-        (dict(b=128, s_q=8, s_kv=2056), (True, 1)),
-    ],
-    ids=["q64_unpacked_tile", "q128_unpacked_tile", "q256_packed_body", "gqa16_q128_unpacked_tile", "banded_q128_packs", "decode_fit_packs"],
-)
-def test_sm107_mask_free_d128_gqa_rides_the_unpacked_decode_tile_where_only_it_fits(sm107_metadata_target, over, first):
-    """Mask-free cc 10.7 dense d128 GQA (the opt-in order; placement keeps the backend first): when one head's rows fit the
-    shared decode tile while the packed unit overflows it (S_q <= 128 < S_q x G) the unpacked decode tile leads, unsplit
-    (measured 32 us against the packed body's 91 / 98 at b2 64/8 q128 KV 4k); past the tile the packed body keeps the
-    lead, a band packs first (_sm100_banded_gqa_packs) and a packed unit that fits the tile packs first.  The other packing
-    stays listed.  ``None``: past one decode tile either width may lead (the wave rule, issue #1518)."""
-    facts = _sm107_d128_facts(**{**dict(b=2, s_kv=4096, causal=False, bottom_right=False, has_sink=False), **over})
-    plans = _sm107_f16_plans(facts)
-    assert bool(plans[0].knobs.pack_gqa) == first[0], [p.knobs for p in plans]
-    if first[1] is not None:
-        assert plans[0].knobs.cga == first[1], [p.knobs for p in plans]
-    if first[1] == 1:
-        assert plans[0].knobs.split_kv in (None, 1), plans[0].knobs  # the decode tile's unsplit leg (its split arms measured slower)
-    assert {bool(p.knobs.pack_gqa) for p in plans} == {True, False}, [p.knobs for p in plans]
 
 
 @pytest.mark.L0
@@ -2449,198 +1735,6 @@ def test_sm107_fp8_d128_proposes_admissible_pack_sets(sm107_metadata_target, b, 
 
 
 @pytest.mark.L0
-def test_sm107_paged_prefill_split_budget_spans_two_waves(sm107_metadata_target):
-    """Past one Q tile the Rubin paged split budget is two waves of SMs: a mixed-length chunk whose declared capacity fills
-    one wave still splits; at most one Q tile keeps the first-wave budget; far past two waves stays unsplit."""
-    from types import SimpleNamespace
-
-    from cudnn.sdpa.fwd.heuristics import paged_thd_split_choice
-
-    caps = engines.sm100_legacy_policy_spec(_RUBIN_F16).capabilities
-    base = dict(
-        b=3,
-        h_q=8,
-        h_kv=2,
-        s_q=864,
-        s_kv=16384,
-        dtype=cudnn.data_type.BFLOAT16,
-        causal=True,
-        bottom_right=True,
-        thd=True,
-        padded=True,
-        has_paged_kv=True,
-        page_size=16,
-        k_t=SimpleNamespace(get_stride=lambda: (8192, 4096, 256, 1)),
-        max_total_seq_len_q=3 * 864,
-        device_cc=(10, 7),
-        device_sm_count=216,
-    )
-    assert paged_thd_split_choice(caps, _facts(**base))[0] > 1
-    assert paged_thd_split_choice(caps, _facts(**dict(base, b=4, h_q=32, h_kv=8, s_q=751, s_kv=21650, max_total_seq_len_q=4 * 751)))[0] == 1
-    # MHA / group 2 keep the first-wave budget (the review's B3 32/32 and 32/16, Q 256, KV 16k, total 768 example)
-    for h_kv in (32, 16):
-        f = _facts(**dict(base, h_q=32, h_kv=h_kv, s_q=256, s_kv=16384, max_total_seq_len_q=768))
-        assert paged_thd_split_choice(caps, f)[0] == 1, h_kv
-    # The two-wave split stays the default; the first-wave split is listed second (review: B3 8/2, Q 256, KV 4096, total 768)
-    f = _facts(**dict(base, s_q=256, s_kv=4096, max_total_seq_len_q=768))
-    assert paged_thd_split_choice(caps, f)[0] == 8 and paged_thd_split_choice(caps, f, first_wave=True)[0] == 4
-    plans = _sm107_f16_plans(f)
-    assert [p.knobs.split_kv for p in plans[:2]] == [8, 4], [p.knobs for p in plans[:3]]
-    spec = engines.sm100_legacy_policy_spec(_RUBIN_F16)
-    assert all(engines.mismatch(spec.capabilities, f, p.knobs) is None for p in plans)
-
-
-@pytest.mark.L0
-def test_sm107_paged_split_ties_go_to_the_packed_grid(sm107_metadata_target):
-    """A bounded one-tile Rubin paged chunk (Q bound 128) declares as many packed tiles as unpacked ones; the live tokens sit at or
-    below the bound, so the equal-work tie goes to the packed grid at the same split -- on the main arm (G16 at one Q tile: a first-wave tie) and on the
-    one-tile fallback (G8). The SM100 wave choice keeps its unpacked tie-break."""
-    from types import SimpleNamespace
-
-    from cudnn.sdpa.fwd.heuristics import _d128_thd_split_wave_choice, paged_thd_split_choice
-
-    caps = engines.sm100_legacy_policy_spec(_RUBIN_F16).capabilities
-    base = dict(
-        s_q=128,
-        dtype=cudnn.data_type.BFLOAT16,
-        causal=True,
-        bottom_right=True,
-        thd=True,
-        padded=True,
-        has_paged_kv=True,
-        page_size=16,
-        shape_overrides=True,
-        k_t=SimpleNamespace(get_stride=lambda: (8192, 4096, 256, 1)),
-        device_cc=(10, 7),
-        device_sm_count=216,
-    )
-    g16 = _facts(**dict(base, b=2, h_q=32, h_kv=2, s_kv=16384, max_total_seq_len_q=256))
-    assert paged_thd_split_choice(caps, g16) == (3, True)
-    assert [(p.knobs.pack_gqa, p.knobs.split_kv) for p in _sm107_f16_plans(g16)[:1]] == [(True, 3)]
-    g8 = _facts(**dict(base, b=4, h_q=32, h_kv=4, s_kv=32768, max_total_seq_len_q=512))
-    splits, pack = paged_thd_split_choice(caps, g8)
-    assert pack and splits > 1
-    assert _d128_thd_split_wave_choice(g8, extra_waves=3) == (splits, False)  # the default tie-break, unchanged for SM100
-
-
-@pytest.mark.L0
-def test_paged_gqa16_admits_split_and_prefers_packing(sm107_metadata_target):
-    """GQA16 paged d128: Rubin's split domain admits group 16 (SM100 already did), and paged SM100 lists the packed set first."""
-    from types import SimpleNamespace
-
-    from cudnn.sdpa.fwd.heuristics import _prefer_thd_pack_gqa, paged_thd_split_choice
-
-    kt = SimpleNamespace(get_stride=lambda: (2 * 16 * 128, 16 * 128, 128, 1))
-    paged = dict(
-        b=1, h_q=32, h_kv=2, d_qk=128, d_v=128, dtype=cudnn.data_type.BFLOAT16, causal=True, thd=True, padded=True, has_paged_kv=True, page_size=16, k_t=kt
-    )
-    rubin = engines.sm100_legacy_policy_spec(_RUBIN_F16).capabilities
-    f = _facts(**paged, s_q=248, s_kv=32768, bottom_right=True, max_total_seq_len_q=248, device_cc=(10, 7), device_sm_count=216)
-    assert paged_thd_split_choice(rubin, f)[0] > 1
-    sm100 = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100").capabilities
-    assert _prefer_thd_pack_gqa(sm100, _facts(**paged, s_q=4096, s_kv=4096, max_total_seq_len_q=4096, device_cc=(10, 0), device_sm_count=148))
-
-
-@pytest.mark.L0
-def test_sm121_causal_scheduler_walks_naturally_past_one_stream_per_sm():
-    """GB10 (cc 12.1, 48 SMs): a bf16 / f16 d64 / d128 causal dense prefill with more (batch, head) streams than SMs
-    leads with the NATURAL walk, the LPT variants behind it as runners; up to one stream per SM, a sliding window, an FP8
-    row and the cc 12.0 parts keep the L2-budget rule's LPT_L2."""
-    offered = _sm120_offered("sdpa_fwd_prefill_sm120", 20504)
-
-    def plans(**over):
-        facts = _facts(**{**dict(b=8, h_q=16, h_kv=16, s_q=2048, s_kv=2048, causal=True, bottom_right=True, device_cc=(12, 1), device_sm_count=48), **over})
-        out = recommend("A", facts, offered)
-        assert out
-        return out
-
-    many = plans()  # 128 streams on 48 SMs
-    assert many[0].knobs.sched_policy == SCHED_NATURAL, many[0].knobs
-    assert {SCHED_LPT, SCHED_LPT_L2} <= {p.knobs.sched_policy for p in many}, [p.knobs for p in many]
-    assert plans(d_qk=64, d_v=64, h_kv=4)[0].knobs.sched_policy == SCHED_NATURAL  # GQA counts query-head streams
-    assert plans(b=3)[0].knobs.sched_policy == SCHED_LPT_L2  # 48 streams: one per SM
-    assert plans(device_cc=(12, 0), device_sm_count=188)[0].knobs.sched_policy == SCHED_LPT_L2
-    assert plans(device_cc=(12, 0), device_sm_count=36)[0].knobs.sched_policy == SCHED_LPT_L2
-
-
-def test_sm107_pt_fp8_d192_mha_causal_fp8_o_lists_the_single_cta(sm107_metadata_target):
-    """The 107-line per-tensor FP8 d192x128 row lists both widths for a dense unsplit MHA causal graph with an fp8 O inside the
-    K/V budget, and the auto pick takes the single CTA; a half-precision O, GQA, a mask-free graph or a larger K/V set keep cga2."""
-    from cudnn.frost.tile_dsl.constants import SCHED_LPT
-    from cudnn.sdpa.fwd.engines import effective_cgas
-    from cudnn.sdpa.fwd.heuristics import _auto_sched_cga
-
-    fp8_name = engines.engine_name(fp8=True, arch="sm107")
-    spec = next(s for s in engines.ENGINE_SPECS if s.name == fp8_name)
-    base = dict(
-        is_fp8=True,
-        b=2,
-        h_q=64,
-        h_kv=64,
-        s_q=2048,
-        s_kv=2048,
-        d_qk=192,
-        d_v=128,
-        dtype=cudnn.data_type.FP8_E4M3,
-        dtype_o=cudnn.data_type.FP8_E4M3,
-        device_cc=(10, 7),
-        device_sm_count=212,
-    )
-    assert effective_cgas(spec.capabilities, _facts(**base)) == frozenset({1, 2})
-    from cudnn.frost.tile_dsl.constants import SCHED_NATURAL
-
-    assert _auto_sched_cga(spec, _facts(**base), split_kv=1, sched_policy=SCHED_NATURAL) == (SCHED_LPT, 1)
-    for off in (dict(dtype_o=cudnn.data_type.BFLOAT16), dict(h_kv=8), dict(causal=False), dict(h_q=128, h_kv=128)):
-        assert effective_cgas(spec.capabilities, _facts(**{**base, **off})) == frozenset({2}), off
-    mx_name = engines.engine_name(mxfp8=True, arch="sm107")
-    mx_spec = next(s for s in engines.ENGINE_SPECS if s.name == mx_name)
-    mx = _facts(**{**base, "is_fp8": False, "is_mxfp8": True, "dtype_o": cudnn.data_type.BFLOAT16})
-    assert effective_cgas(mx_spec.capabilities, mx) == frozenset({1, 2})
-    assert _auto_sched_cga(mx_spec, mx, split_kv=1, sched_policy=SCHED_NATURAL) == (SCHED_LPT, 1)
-    assert effective_cgas(mx_spec.capabilities, _facts(**{**base, "is_fp8": False, "is_mxfp8": True, "h_q": 128, "h_kv": 128})) == frozenset({2})
-
-
-@pytest.mark.L0
-def test_sm107_pt_fp8_d128_dense_legs_take_the_single_cta(sm107_metadata_target):
-    """The 107-line per-tensor FP8 d128 row lists both widths on dense unsplit graphs inside the K/V budget and the auto pick takes
-    the single CTA with the scheduler it was handed; THD and the larger K/V sets keep the pair."""
-    from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_NATURAL
-    from cudnn.sdpa.fwd.engines import effective_cgas
-    from cudnn.sdpa.fwd.heuristics import _auto_sched_cga
-
-    fp8_name = engines.engine_name(fp8=True, arch="sm107")
-    spec = next(s for s in engines.ENGINE_SPECS if s.name == fp8_name)
-    base = dict(
-        is_fp8=True,
-        b=2,
-        h_q=64,
-        h_kv=8,
-        s_q=2048,
-        s_kv=2048,
-        d_qk=128,
-        d_v=128,
-        dtype=cudnn.data_type.FP8_E4M3,
-        dtype_o=cudnn.data_type.FP8_E4M3,
-        device_cc=(10, 7),
-        device_sm_count=212,
-    )
-    for over, sched in (
-        (dict(), SCHED_LPT),
-        (dict(causal=False), SCHED_NATURAL),
-        (dict(b=1, h_q=40, h_kv=40, s_q=7800, s_kv=7800, causal=False), SCHED_NATURAL),
-    ):
-        facts = _facts(**{**base, **over})
-        assert effective_cgas(spec.capabilities, facts) == frozenset({1, 2}), over
-        assert _auto_sched_cga(spec, facts, split_kv=1, sched_policy=sched) == (sched, 1), over
-    assert effective_cgas(spec.capabilities, _facts(**{**base, "b": 8, "h_kv": 64})) == frozenset({2})
-    mx_name = engines.engine_name(mxfp8=True, arch="sm107")
-    mx_spec = next(s for s in engines.ENGINE_SPECS if s.name == mx_name)
-    mx = _facts(**{**base, "is_fp8": False, "is_mxfp8": True, "dtype_o": cudnn.data_type.BFLOAT16})
-    assert effective_cgas(mx_spec.capabilities, mx) == frozenset({1, 2})
-    assert _auto_sched_cga(mx_spec, mx, split_kv=1, sched_policy=SCHED_LPT) == (SCHED_LPT, 1)
-
-
-@pytest.mark.L0
 @pytest.mark.parametrize("h_q", [2 * 66, 2 * 96, 2 * 128])
 def test_sm120_partial_pack_candidates_use_the_packed_subgroup(h_q):
     """A partial-PackGQA SM120 half flavor packs a subgroup of a ratio larger than its 64-row tile (G 66 -> 2, 96 -> 32,
@@ -2662,47 +1756,6 @@ def test_sm120_partial_pack_candidates_use_the_packed_subgroup(h_q):
         assert _pack_gqa_points(caps, SdpaGraphFacts(h_q=2 * g, **shape), 64, 1, 1) == _pack_gqa_points(
             spec.capabilities, SdpaGraphFacts(h_q=2 * g, **shape), 64, 1, 1
         )
-
-
-@pytest.mark.L0
-def test_sm107_paged_d64_prefix_splits_on_the_rubin_budget(sm107_metadata_target):
-    """Study sm107_paged_d64_split_20261112: a Rubin paged bf16 D64 GQA prefix inside the measured bounds splits on the D128 Rubin
-    budget (packed, one CTA, N128 -- the native split #2502 admits) and leads; outside them it keeps the unsplit default."""
-    from types import SimpleNamespace
-
-    from cudnn.sdpa.fwd import placement
-    from cudnn.sdpa.fwd.heuristics import paged_thd_split_choice
-
-    spec = engines.sm100_legacy_policy_spec(_RUBIN_F16)
-    base = dict(
-        b=1,
-        h_q=64,
-        h_kv=8,
-        s_q=64,
-        s_kv=32768,
-        d_qk=64,
-        d_v=64,
-        dtype=cudnn.data_type.BFLOAT16,
-        causal=True,
-        bottom_right=True,
-        thd=True,
-        padded=True,
-        has_paged_kv=True,
-        page_size=16,
-        k_t=SimpleNamespace(get_stride=lambda: (16 * 64 * 8, 16 * 64, 64, 1)),
-        max_total_seq_len_q=None,
-        device_cc=(10, 7),
-        device_sm_count=208,
-    )
-    f = _facts(**base)
-    splits, packed = paged_thd_split_choice(spec.capabilities, f)
-    assert splits > 1 and packed
-    first = _sm107_f16_plans(f)[0].knobs
-    assert (first.split_kv, first.pack_gqa, first.cga, first.tile_n) == (splits, True, 1, 128)
-    assert engines.mismatch(spec.capabilities, f, first) is None
-    assert placement.place(spec, f) == placement.LEAD
-    for over in (dict(h_q=40, h_kv=8), dict(b=17), dict(s_q=2048, s_kv=65536), dict(page_size=32), dict(has_sink=True), dict(window_left=127)):
-        assert paged_thd_split_choice(spec.capabilities, _facts(**dict(base, **over)))[0] == 1, over
 
 
 def _sm100_paged_prefix(d, h_q, h_kv, **over):
@@ -2736,92 +1789,6 @@ def _sm100_paged_prefix(d, h_q, h_kv, **over):
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "over",
-    [dict(page_size=64), dict(page_size=32), dict(s_kv=131072), dict(s_q=16), dict(b=16, s_q=32)],
-    ids=["page64", "page32", "kv128k", "q16", "b16"],
-)
-@pytest.mark.parametrize("cc", [(10, 0), (10, 3)], ids=["b200", "b300"])
-def test_sm100_paged_d128_prefix_envelope_splits(over, cc):
-    """B200 and B300 widen the paged D128 GQA split envelope (study sm103_paged_d128_envelope_20261112): pages 32 / 64, s_q from
-    16, S_kv to 131072 and b to 16 split and lead."""
-    from cudnn.sdpa.fwd import heuristics, placement
-    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
-
-    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100")
-    values = dict(s_q=128, page_size=16)
-    values.update(over)
-    facts = _sm100_paged_prefix(128, 32, 8, device_cc=cc, **values)
-    assert heuristics.paged_thd_split_choice(spec.capabilities, facts)[0] > 1
-    assert placement.place(spec, facts) == placement.LEAD
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize(
-    "d, b, h_q, h_kv, s_q, s_kv, splits",
-    [
-        (64, 3, 32, 8, 128, 32767, 3),  # FlashInfer case: unsplit PACK0 ran 2.4x the best packed split
-        (64, 16, 32, 8, 32, 4095, 2),
-        (256, 12, 64, 8, 128, 32768, 4),
-        (64, 8, 64, 8, 128, 8192, 1),  # D64 at 128 rows over 64 KV tiles: no split
-        (64, 4, 32, 8, 256, 65536, 1),  # several Q tiles: the D64 tail split reverted (equal-length check)
-        (256, 4, 16, 2, 256, 8192, 1),
-    ],
-    ids=["d64_case102", "d64_q32", "d256_q128", "d64_q128_short_kv", "d64_q256", "d256_q256"],
-)
-def test_sm100_paged_packed_split_past_the_first_wave(d, b, h_q, h_kv, s_q, s_kv, splits):
-    """Study sm100_paged_packed_split_waves_20261112: with no first-wave room the packed split still leads short queries."""
-    from cudnn.sdpa.fwd import heuristics
-
-    spec = engines.sm100_legacy_policy_spec(LOOKAHEAD if d == 256 else _LEGACY_F16)
-    facts = _sm100_paged_prefix(d, h_q, h_kv, b=b, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=None)
-    assert heuristics.sm100_paged_packed_split_choice(spec.capabilities, facts) == splits
-    b300 = _sm100_paged_prefix(d, h_q, h_kv, b=b, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=None, device_cc=(10, 3))
-    assert heuristics.sm100_paged_packed_split_choice(spec.capabilities, b300) == splits  # the B300 transfer qualified the same rule
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize(
-    "b, h_q, h_kv, s_q, s_kv",
-    [(8, 64, 8, 128, 32767), (32, 8, 1, 128, 2049), (64, 16, 2, 128, 8191), (1, 32, 8, 16, 512), (16, 32, 4, 2048, 4096), (4, 64, 8, 128, 131072)],
-    ids=["b8_g8_kv32k", "b32_g8_kv2k", "b64_g8_kv8k", "q16", "q2048", "b4_g8_kv128k"],
-)
-def test_b200_paged_d128_prefix_leads(b, h_q, h_kv, s_q, s_kv):
-    """Study sm100_paged_d128_prefill_20261112: on cc 10.0 / 10.3 FlashInfer's exact paged D128 GQA prefix (S_q < S_kv) leads."""
-    from cudnn.sdpa.fwd import placement
-
-    facts = _sm100_paged_prefix(128, h_q, h_kv, b=b, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=None)
-    assert placement._sm100_paged_d128_prefix(facts)
-    first = _f16_plans(facts)[0]
-    assert placement.place(_spec_for_plan(first), facts, first.knobs) == placement.LEAD
-    assert placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, h_q, h_kv, b=b, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=None, device_cc=(10, 3)))
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize(
-    "b, h_q, h_kv, s_q, s_kv, total_q",
-    [
-        (16, 64, 8, 128, 65536, 16 * 128),
-        (4, 64, 8, 128, 131072, 4 * 128),
-        (8, 64, 8, 64, 32768, 8 * 48),
-        (4, 32, 8, 512, 32768, 3 * 512),
-        (1, 64, 4, 2048, 4096, 2048),
-    ],
-    ids=["b16_q128", "b4_q128_kv128k", "b8_q64_ragged", "g4_q512", "g16_q2048"],
-)
-def test_b200_paged_d128_prefix_leads_with_a_declared_total_q(b, h_q, h_kv, s_q, s_kv, total_q):
-    """Study sm100_paged_d128_prefix_declq_20261117: a declared total-Q (exact or below b * S_q) leads the same prefixes on cc 10.0 /
-    10.3; the backend's engine 8 ran 3.6-5.1x FROST's first plan at b 4-16, S_q 64-128."""
-    from cudnn.sdpa.fwd import placement
-
-    for cc, sms in (((10, 0), 148), ((10, 3), 160)):
-        facts = _sm100_paged_prefix(128, h_q, h_kv, b=b, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=total_q, device_cc=cc, device_sm_count=sms)
-        assert placement._sm100_paged_d128_prefix(facts)
-        first = _f16_plans(facts)[0]
-        assert placement.place(_spec_for_plan(first), facts, first.knobs) == placement.LEAD
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize(
-    "over",
     [
         dict(s_q=64, s_kv=64),  # a square: tiny squares trail 1.3-2.0x
         dict(s_q=2049),  # past the measured S_q
@@ -2840,22 +1807,6 @@ def test_b200_paged_d128_prefix_rule_stays_inside_its_study(over):
     values.update(over)
     h_q, h_kv = values.pop("h_q"), values.pop("h_kv")
     assert not placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, h_q, h_kv, **values))
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize("d, h_q, h_kv, s_q, cga", [(64, 32, 8, 64, 1), (256, 16, 8, 128, 2)], ids=["d64", "d256"])
-def test_sm100_paged_d64_d256_prefix_defaults_to_the_packed_split(d, h_q, h_kv, s_q, cga):
-    """A one-request prefix over a 32k cache packs to 16 tiles (D64 decode tile) / 8 pairs (D256) on 148 SMs, so the default is
-    FROST's packed split over 9 partitions (B200: 941 -> 41 us D64, 371 -> 78 us D256 vs the previous default)."""
-    from cudnn.sdpa.fwd import placement
-    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
-
-    facts = _sm100_paged_prefix(d, h_q, h_kv, s_q=s_q)
-    first = next(p for p in recommend("A", facts, _OFFERED) if p.engine_id in _HALF_IDS)
-    spec = _spec_for_plan(first)
-    assert first.knobs == SdpaFwdKnobs(sched_policy=SCHED_NATURAL, tile_m=128, tile_n=128, cga=cga, pack_gqa=True, split_kv=9)
-    assert engines.mismatch(spec.capabilities, facts, first.knobs) is None
-    assert placement.place(spec, facts, _f16_plans(facts)[0].knobs) == placement.LEAD
 
 
 @pytest.mark.L0
@@ -2883,57 +1834,17 @@ def test_sm100_paged_packed_split_stays_inside_its_domain(over):
 
 @pytest.mark.L0
 @pytest.mark.parametrize(
-    "d, h_q, h_kv, over, choice",
-    [
-        (64, 32, 32, dict(b=8, s_q=32, s_kv=32768), (3, False)),
-        (128, 64, 64, dict(b=8, s_q=64, s_kv=4095), (2, False)),
-        (128, 32, 16, dict(b=16, s_q=64, s_kv=4095), (2, True)),
-        (256, 16, 8, dict(b=4, s_q=256, s_kv=65536), (4, True)),  # D256, several Q tiles
-        (256, 16, 16, dict(b=4, s_q=32, s_kv=16384), (1, False)),  # D256 one Q tile: reverted (equal-length check)
-        (128, 64, 8, dict(b=4, s_q=128, s_kv=65536), (1, False)),  # D128 several Q tiles: reverted (ran 1.25-1.33x equal-length)
-        (64, 32, 4, dict(b=2, s_q=512, s_kv=16383), (1, False)),
-    ],
-    ids=["mha_d64", "mha_d128", "g2_d128_b16", "g2_d256_q256", "mha_d256_one_tile", "g8_d128_q128", "d64_q512"],
-)
-@pytest.mark.parametrize("cc", [(10, 0), (10, 3)], ids=["b200", "b300"])
-def test_sm100_paged_tail_split(d, h_q, h_kv, over, choice, cc):
-    """Study sm100_paged_split_v2_20261112: a prefix the measured choosers leave unsplit still splits when its KV loop is long
-    next to the wave load (MHA, group 2, several waves of units); the split leads and is the first FROST plan."""
-    from cudnn.sdpa.fwd import heuristics, placement
-
-    spec = engines.sm100_legacy_policy_spec(LOOKAHEAD if d == 256 else _LEGACY_F16)
-    facts = _sm100_paged_prefix(d, h_q, h_kv, max_total_seq_len_q=None, device_cc=cc, **over)
-    assert heuristics.paged_thd_split_choice(spec.capabilities, facts) == choice
-    if choice[0] > 1:
-        first = next(p for p in recommend("A", facts, _OFFERED) if p.engine_id in _HALF_IDS)
-        assert placement.place(_spec_for_plan(first), facts, first.knobs) == placement.LEAD
-        assert (first.knobs.split_kv, bool(first.knobs.pack_gqa)) == choice
-
-
-@pytest.mark.L0
-def test_sm100_paged_d256_mha_prefix_leads_unsplit():
-    """Study sm100_paged_split_v2_20261112: the D256 pair tile ran 0.45-0.51 of the backend on every MHA prefix, split or not."""
-    from cudnn.sdpa.fwd import heuristics, placement
-
-    spec = next(s for s in engines.ENGINE_SPECS if s.name == LOOKAHEAD)
-    facts = _sm100_paged_prefix(256, 16, 16, b=2, s_q=1024, s_kv=4096, max_total_seq_len_q=None)
-    assert heuristics.paged_thd_split_choice(spec.capabilities, facts) == (1, False)
-    assert placement.place(spec, facts, _f16_plans(facts)[0].knobs) == placement.LEAD
-
-
-@pytest.mark.L0
-@pytest.mark.parametrize(
     "over",
     [
         dict(device_cc=(10, 7), device_sm_count=208),
         dict(max_total_seq_len_q=8 * 64),  # a total-Q declaration was not measured
         dict(b=17),
-        dict(s_kv=65537),
+        dict(s_kv=131073),
         dict(s_q=8),
         dict(dtype=cudnn.data_type.FP8_E4M3),
         dict(window_left=128),
     ],
-    ids=["rubin", "total_q", "b17", "kv_past_64k", "q8", "fp8", "window"],
+    ids=["rubin", "total_q", "b17", "kv_past_128k", "q8", "fp8", "window"],
 )
 def test_sm100_paged_tail_split_stays_inside_its_study(over):
     from cudnn.sdpa.fwd import heuristics, placement

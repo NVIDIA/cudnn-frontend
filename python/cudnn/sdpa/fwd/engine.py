@@ -19,7 +19,7 @@ only the engine contract around them.
 
 from typing import TYPE_CHECKING, List, Optional
 
-from cudnn import behavior_note
+from cudnn import behavior_note, numerical_note
 from cudnn.engines.base import BaseEngine, CompiledPlan, ExecutionContext, PlanConfig
 from cudnn.sdpa._plan import _FrostSdpaPlan, _check_workspace
 
@@ -63,6 +63,8 @@ class FrostSdpaFwdEngine(BaseEngine):
         self._spec = spec
         self.name = spec.name
         self.engine_id = engine_id
+        if spec.capabilities.batch_invariant:
+            self.numerical_notes = (numerical_note.BATCH_INVARIANT,)
 
     def _decline_reason(self, graph: "pygraph", knobs) -> Optional[str]:
         from .engines import analyze_for

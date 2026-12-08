@@ -57,6 +57,16 @@ def validate_accumulation_scale(scale):
         raise ValueError("dense d128 accumulation requires scale and scale*log2(e) finite and positive in FP32") from None
 
 
+def validate_signed_scale(scale):
+    """Check the FP32 scales of a body that serves any sign of attn_scale, zero included."""
+    try:
+        rounded = _float32(scale)
+        if not math.isfinite(scale) or not math.isfinite(rounded) or not math.isfinite(_float32(rounded * _float32(1.4426950408889634))):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError, struct.error):
+        raise ValueError("attn_scale requires scale and scale*log2(e) finite in FP32") from None
+
+
 # The parts the accumulation chain (dense, THD and grouped) is admitted on, BY NAME: GB200 (cc 10.0, the measured part), GB300 (cc 10.3,
 # admitted 2026-10-28: the same tcgen05 / cta_group::2 / TMEM / CLC feature set) and Rubin (cc 10.7, admitted 2026-11-03: the same bodies,
 # unchanged).  The compile target follows the device in every prepared host (``--gpu-arch sm_{sm}a`` with ``sm = cc[0] * 10 + cc[1]``), so
@@ -80,7 +90,7 @@ def dense_part_admitted(cc) -> bool:
 
 
 # The parts the deterministic kernel pair is measured on; elsewhere a deterministic dense MHA request keeps the recompute body.
-PAIR_CCS = ((10, 0), (10, 3))
+PAIR_CCS = ((10, 0), (10, 3), (10, 7))
 D192_FP8_CCS = ACCUMULATION_CCS
 
 
@@ -201,8 +211,8 @@ def validate_relay_launch(batch, heads):
 def relay_workspace_layout(batch, heads, sq, d):
     """The ordered-relay chain's scratch: the fp32 dQ accumulator and delta rows over the 128-row-rounded S_q, then one
     int32 turn counter per (batch, query head, 64-row query tile) and one key-tile ticket per (batch, query head)."""
-    if any(type(n) is not int or n <= 0 for n in (batch, heads, sq)) or d not in (64, 128):
-        raise ValueError("relay workspace dimensions must be positive integers with a head dimension of 64 or 128")
+    if any(type(n) is not int or n <= 0 for n in (batch, heads, sq)) or d not in (64, 128, 192):
+        raise ValueError("relay workspace dimensions must be positive integers with a head dimension of 64, 128 or 192")
     rounded = (sq + 127) // 128 * 128
     slots = rounded // 64 + 1  # one turn counter per 64-row query tile, then the head's key-tile ticket
     dq_bytes = 4 * batch * rounded * heads * d

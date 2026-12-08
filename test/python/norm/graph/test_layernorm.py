@@ -372,6 +372,21 @@ def test_layernorm_forward_without_scale_or_bias(phase, cudnn_handle):
 
 
 @pytest.mark.L0
+def test_layernorm_validated_after_build_keeps_its_layout(cudnn_handle):
+    """validate() on a built graph leaves the dims and strides its plan was built for immutable, the inferred
+    statistics included."""
+    x = make_seeded_randn((4, 64), torch.float32, 2109)
+    graph, _, _, _, Y, mean, inv_var = _layernorm_graph(cudnn_handle, x, scale_shape=(1, 64), bias_shape=(1, 64))
+    graph.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    graph.validate()
+    for tensor in (Y, mean, inv_var):
+        with pytest.raises(TypeError):
+            tensor.dim[0] = 1
+        with pytest.raises(TypeError):
+            tensor.stride[0] = 1
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("phase", _PHASES, ids=["inference", "training"])
 def test_layernorm_refuses_bias_without_scale(phase, cudnn_handle):
     """The backend rejects a bias without a scale (``hasBiasDesc() && !hasScaleDesc()``); the node says so at validate()."""

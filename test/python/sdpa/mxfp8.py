@@ -22,7 +22,7 @@ from .helpers import (
 )
 from .mxfp8_ref import compute_ref, compute_ref_backward
 from .fp8 import BACKEND_AMAX_O_ISSUE, assert_amax_o, assert_close_fp8_grad, block_scaled_o_sf_dims, p_code_step
-from .fp16 import _apply_plan_pin
+from .fp16 import _apply_plan_pin, _first_visible_keys
 from .softmax_knobs import LN2, prefold_factor
 
 # Torch-only MXFP8 block quantization + F8_128x4 swizzle (replicates the
@@ -1166,9 +1166,14 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
         block_table_gpu.copy_(torch.arange(num_pages, device="cuda", dtype=torch.int32).reshape(nblocks, 1, b, 1).transpose(0, 2))
         # The logical page id (K's slot) -> V's physical slot; the identity without the lever (one table bound twice).
         block_table_v_gpu = v_slot.to(torch.int32)[block_table_gpu.long()] if getattr(cfg, "paged_distinct_v_table", False) else block_table_gpu
+        poison_pages = []  # (batch, page): pages no per-batch length reaches, and (opt-in) pages wholly before the window
         if getattr(cfg, "paged_nan_dead_pages", False):
-            # Dead pool pages (no per-batch length reaches them): NaN data, 0xFF (E8M0 NaN) scales -- the kernel promises
-            # TMA-OOB page -1 there (mirror of fp8.create_paged_container_and_block_table's opt-in poison).  The dense
+            poison_pages += [(bi, p) for bi, L in enumerate(seq_len_kv_list) for p in range(ceil_div(int(L), paged_block_size), nblocks)]
+        if getattr(cfg, "paged_nan_before_window", False):
+            poison_pages += [(bi, p) for bi, first in enumerate(_first_visible_keys(cfg)) for p in range(min(int(first) // paged_block_size, nblocks))]
+        if poison_pages:
+            # Dead pool pages (no per-batch length reaches them) and pages wholly before the window: NaN data, 0xFF (E8M0 NaN)
+            # scales -- the kernel promises TMA-OOB page -1 there (mirror of fp8.create_paged_container_and_block_table's opt-in poison).  The dense
             # reference operands above are already extracted, so only the bound pools are poisoned.  K SF: one slab of
             # h_k * (page / 128) F8_128x4 atom sets per page; V SF: D-plane-major ACROSS THE POOL, group (page*KH + head)*m + tile.
             m = paged_block_size // 128
@@ -1177,14 +1182,13 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
             sfv_groups = sf_v_s_swizzle.view(torch.uint8).reshape(planes, num_pages * h_v * m, -1)
             assert sfk_pages.data_ptr() == sf_k_d_swizzle.data_ptr() and sfv_groups.data_ptr() == sf_v_s_swizzle.data_ptr(), "SF views must alias the bound bytes"
             v_slot_list = v_slot.tolist()
-            for bi, L in enumerate(seq_len_kv_list):
-                for p in range(ceil_div(int(L), paged_block_size), nblocks):
-                    slot_k = p * b + bi
-                    slot_v = v_slot_list[slot_k]
-                    k_pool_fp8[slot_k] = float("nan")
-                    v_pool_fp8[slot_v] = float("nan")
-                    sfk_pages[slot_k] = 0xFF
-                    sfv_groups[:, slot_v * h_v * m : (slot_v + 1) * h_v * m] = 0xFF
+            for bi, p in poison_pages:
+                slot_k = p * b + bi
+                slot_v = v_slot_list[slot_k]
+                k_pool_fp8[slot_k] = float("nan")
+                v_pool_fp8[slot_v] = float("nan")
+                sfk_pages[slot_k] = 0xFF
+                sfv_groups[:, slot_v * h_v * m : (slot_v + 1) * h_v * m] = 0xFF
         if getattr(cfg, "paged_pool_layout", None) == "nhd":
             # NHD pools: the same [num_pages, H_kv, page, D] dims over (page, head)-major storage -- EXACTLY the strides
             # generate_graph_fwd declares.  Built explicitly rather than by .permute().contiguous(): at H_kv == 1 torch treats

@@ -1184,18 +1184,18 @@ def dbg_clk_for_stats_form(name=None, roles=None, tmem_map=None, smem_map=None):
     return DBG_CLK_BY_GEOMETRY[(resolve_stats_form(name, roles), tmap, smap)]
 
 
-def dbg_clk_records(n_batch, nheads, max_skv):
-    """CTA records per launch = the s_tail MAIN kernel's DECLARED grid (header section 14: ceil(max_skv / THD_UNIT_ROWS) pairs, at least one, x
-    CGA_M CTAs x nheads x n_batch).  Every CTA that RUNS writes its record at exit (a zero-trip CTA writes zeros + the magic); a cluster the CLC
+def dbg_clk_records(n_batch, nheads, t_kv):
+    """CTA records per launch = the s_tail MAIN kernel's DECLARED grid (header section 14: ceil(t_kv / THD_UNIT_ROWS) + n_batch - 1 pair units per
+    head, t_kv the declared packed KV total, x CGA_M CTAs x nheads).  Every CTA that RUNS writes its record at exit (a zero-trip CTA writes zeros + the magic); a cluster the CLC
     scheduler cancelled never launches and leaves its two records unwritten (the region is not zeroed: the execute path allocates / converts
     nothing), so a reader keeps the records whose first word is DBG_CLK.MAGIC (the decoder reports the never-launched count)."""
-    if any(type(n) is not int or n <= 0 for n in (n_batch, nheads, max_skv)):
-        raise ValueError("dbg_clk_records wants positive ints (n_batch, nheads, max_skv)")
-    return max((max_skv + CFG.THD_UNIT_ROWS - 1) // CFG.THD_UNIT_ROWS, 1) * CFG.CGA_M * nheads * n_batch
+    if any(type(n) is not int or n <= 0 for n in (n_batch, nheads, t_kv)):
+        raise ValueError("dbg_clk_records wants positive ints (n_batch, nheads, t_kv)")
+    return ((t_kv + CFG.THD_UNIT_ROWS - 1) // CFG.THD_UNIT_ROWS + n_batch - 1) * CFG.CGA_M * nheads
 
 
-def dbg_clk_bytes(n_batch, nheads, max_skv, stats_form=None, tmem_map=None, smem_map=None):
-    return dbg_clk_records(n_batch, nheads, max_skv) * dbg_clk_for_stats_form(stats_form, None, tmem_map, smem_map).BYTES
+def dbg_clk_bytes(n_batch, nheads, t_kv, stats_form=None, tmem_map=None, smem_map=None):
+    return dbg_clk_records(n_batch, nheads, t_kv) * dbg_clk_for_stats_form(stats_form, None, tmem_map, smem_map).BYTES
 
 
 def dbg_clk_region_offset(regions_end):
@@ -1529,7 +1529,7 @@ def validate_config():
     assert (d.TAG_BACK_IN_TILE, d.TAG_BACK_TAIL, d.TAG_BACK_RELAY) == (2, 1, 1)  # the handshake's tag arithmetic (DbgClk's comment)
     assert (
         dbg_clk_records(1, 1, 1) == c.CGA_M == 2
-        and dbg_clk_records(4, 32, 16384) == 64 * 2 * 32 * 4
+        and dbg_clk_records(4, 32, 16384) == (64 + 3) * 2 * 32
         and dbg_clk_bytes(1, 1, 256, "ldg") == 2 * DBG_CLK.BYTES == 2 * 384
         and dbg_clk_bytes(1, 1, 256) == dbg_clk_bytes(1, 1, 256, "tma_ring") == 2 * DBG_CLK_RING.BYTES == 2 * 352  # the default form's record
     )

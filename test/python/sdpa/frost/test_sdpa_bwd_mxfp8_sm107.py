@@ -1338,15 +1338,15 @@ def test_reject_other_arch_lines(monkeypatch, cc):
     assert reason is not None and f"SM{_SM_RANGE[0]}-{_SM_RANGE[1]}" in reason, reason
 
 
-@pytest.mark.parametrize("dsl_version", ["4.7.0", "0.3.0+internal"])
+@pytest.mark.parametrize("dsl_version", ["4.8.0rc1", "0.3.0+internal"])
 def test_reject_missing_sm107a_dsl_target_before_compile(monkeypatch, dsl_version):
-    """AGENTS.md Rule 7 (review 2026-09-30): a cc 10.7 box on a DSL that does not know ``sm_107a`` (4.7.x is above FROST's floor
-    yet below Rubin's need) gets a TYPED decline at eligibility from every sm107 backward row -- never ``KeyError: 'sm_107a'``
+    """AGENTS.md Rule 7 (review 2026-09-30): a cc 10.7 box on a DSL that does not know ``sm_107a`` (a build at FROST's floor
+    can still lack it) gets a TYPED decline at eligibility from every sm107 backward row -- never ``KeyError: 'sm_107a'``
     out of ``Arch.from_string`` inside the template compile after the plan is ranked (fwd/engines.py has had this gate; the
     bwd copy lacked it).  The SM100 D256 MXFP8 engine, which owns this graph on a cc 10.0 device, is untouched."""
     from cudnn.frost import buffers
 
-    dist = "nvidia-cutlass-dsl" if dsl_version == "4.7.0" else "nvidia-cutlass-dsl-internal"
+    dist = "nvidia-cutlass-dsl" if dsl_version == "4.8.0rc1" else "nvidia-cutlass-dsl-internal"
     monkeypatch.setattr(buffers, "_DSL_STATE", (True, (dist, dsl_version)))
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: False)
     for engine in (_ENGINE, "sdpa_bwd_sm107_d256_f16_4x1", "sdpa_bwd_sm107_fp8"):
@@ -1406,7 +1406,7 @@ def test_reject_tile_knob_requests(monkeypatch):
 
 
 def test_every_other_row_declines_this_graph(monkeypatch):
-    """On a cc 10.7 device the d256 ``sdpa_mxfp8_backward`` graph is served by THIS row alone: the SM100 MXFP8 row (sm 100-106),
+    """On a cc 10.7 device the d256 ``sdpa_mxfp8_backward`` graph is served by THIS row alone: the SM100 MXFP8 row (its pair heads only),
     the half / per-tensor sm107 rows ("serves only") and every other arch's row decline it typed (engine-contract 8b')."""
     from cudnn.sdpa import graph_analyzer as ga
     from cudnn.sdpa.bwd.engines import ENGINE_SPECS, mismatch
@@ -1418,7 +1418,7 @@ def test_every_other_row_declines_this_graph(monkeypatch):
     verdicts = {s.name: mismatch(s.capabilities, facts) for s in ENGINE_SPECS}
     assert verdicts.pop(_ENGINE) is None
     assert all(v is not None for v in verdicts.values()), verdicts
-    assert "SM100-106" in verdicts["sdpa_bwd_sm100_mxfp8"] or "requires" in verdicts["sdpa_bwd_sm100_mxfp8"], verdicts["sdpa_bwd_sm100_mxfp8"]
+    assert "sdpa_bwd_sm107_mxfp8 serves D256" in verdicts["sdpa_bwd_sm100_mxfp8"], verdicts["sdpa_bwd_sm100_mxfp8"]
 
 
 def test_reject_foreign_quantization_families(monkeypatch):
@@ -1518,6 +1518,7 @@ def test_workspace_plan_carries_the_sf_pad_slabs_exactly_when_padded(monkeypatch
     """The bf16-dS chain's scratch plan (the artifact carves it identically): the dequantized q_T / k_T slabs always; the dO_T staging
     + three Q-side SF pad slabs iff S_q % 128 != 0; the two kv-side SF pad slabs (at the kernel's 256-row extent) iff S_kv % 256 != 0.
     (The shipped block-scaled chain's plan is pinned by ``test_p_b_adapter_carves_the_payload_and_atom_workspaces_per_the_contract``.)"""
+    from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
     from cudnn.sdpa.fwd.api_dsl import ws_align
 
     _p_c(monkeypatch)
@@ -1534,7 +1535,7 @@ def test_workspace_plan_carries_the_sf_pad_slabs_exactly_when_padded(monkeypatch
     assert plan["sf_q_pad"] == ((1, 4, 256, 8), torch.uint8) and plan["sf_doT_pad"] == ((1, 4, 8, 256), torch.uint8)
     assert plan["sf_k_pad"] == ((1, 2, 1024, 8), torch.uint8), "the kv slab grows to the kernel's 256-row pad (800 -> 1024), not the atoms' 896"
     assert plan["q_T_bf16"] == ((1, 129, 4, _D), torch.bfloat16) and plan["k_T_bf16"] == ((1, 800, 2, _D), torch.bfloat16)
-    assert ragged.scratch_workspace_bytes() == sum(ws_align(math.prod(shape) * dt.itemsize) for shape, dt in plan.values())
+    assert ragged.scratch_workspace_bytes() == sum(ws_align(math.prod(shape) * dt.itemsize) for shape, dt in plan.values()) + WORKSPACE_SLACK
     kv_only = _mxfp8_adapter(sq=256, skv=1000)
     kv_only.check_support()
     names = [n for n, _shape, _dt in kv_only._scratch_shapes()]
@@ -1569,6 +1570,7 @@ def test_both_policies_chunk_against_the_one_8_gib_budget_and_the_8k_h128_chunk_
     there is no adapter-side device-memory refusal, the caller allocates what the plan reports, or bounds the plan with the graph's
     ``deselect_workspace_greater_than`` for a typed decline) is pinned next to it."""
     from cudnn.sdpa.bwd import api_dsl_sm107 as sm107, config_sm107 as cfg
+    from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
     from cudnn.sdpa.fwd.api_dsl import ws_align
 
     pb = _mxfp8_adapter(hq=128, hkv=128, sq=8192, skv=8192)
@@ -1584,7 +1586,7 @@ def test_both_policies_chunk_against_the_one_8_gib_budget_and_the_8k_h128_chunk_
     assert (pc._b_chunk, pc._qh_chunk) == (1, 64) and pc._ds_chunk_bytes_per_elem() == 2, "the bf16-dS twin at 8K H=128: 64-head chunks (2 launches)"
     for api in (pb, pc):
         api.check_support()
-        assert api.scratch_workspace_bytes() == sum(ws_align(math.prod(shape) * dt.itemsize) for _n, shape, dt in api._scratch_shapes())
+        assert api.scratch_workspace_bytes() == sum(ws_align(math.prod(shape) * dt.itemsize) for _n, shape, dt in api._scratch_shapes()) + WORKSPACE_SLACK
 
 
 def test_p_b_adapter_carves_the_payload_and_atom_workspaces_per_the_contract(monkeypatch):
@@ -1594,6 +1596,7 @@ def test_p_b_adapter_carves_the_payload_and_atom_workspaces_per_the_contract(mon
     pads the block-scale GEMMs' SFB reads exactly when the shape is ragged (at the SF tensor's own ceil128 extent, not the kernel's
     256-row pad); ``ds_ws`` itself becomes the e4m3 ``ds_dk``; the chunking budgets 2 + 2/32 bytes per dS element."""
     from cudnn.sdpa.bwd import config_sm107 as cfg
+    from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
     from cudnn.sdpa.fwd.api_dsl import ws_align
 
     _p_b(monkeypatch)
@@ -1608,7 +1611,7 @@ def test_p_b_adapter_carves_the_payload_and_atom_workspaces_per_the_contract(mon
     assert math.prod(plan["sf_ds_dk"][0]) == cfg.sf_workspace_bytes(c, 1, 2, 256, 512) == math.prod(plan["ds_ws"][0]) // cfg.MX_BLOCK
     assert not any(n in plan for n in ("q_T_bf16", "k_T_bf16", "sf_qT_pad", "sf_kT_pad")), sorted(plan)
     assert dense._ds_chunk_bytes_per_elem() == c.DS_PAYLOADS * c.BPE_DS + c.DS_SF_ATOMS / c.SF_BLOCK == 2 + 2 / 32
-    assert dense.scratch_workspace_bytes() == sum(ws_align(math.prod(shape) * dt.itemsize) for shape, dt in plan.values())
+    assert dense.scratch_workspace_bytes() == sum(ws_align(math.prod(shape) * dt.itemsize) for shape, dt in plan.values()) + WORKSPACE_SLACK
     assert dense._template_params().ds_sf_policy == cfg.DS_SF_P_B
     ragged = _mxfp8_adapter(sq=129, skv=800, hq=4, hkv=2)
     ragged.check_support()
@@ -3089,6 +3092,7 @@ def test_mxfp8_gqa_dk_partials_are_fp32_on_the_block_scale_chain_and_dv_bf16(mon
     from cudnn.sdpa.bwd import config_sm107 as cfg
     from cudnn.sdpa.bwd.config_sm100 import EPI_NONE, matmul_out_dtype, validate_matmul_params
     from cudnn.sdpa.bwd.kernels.sm107 import prepared_host as ph
+    from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
     from cudnn.sdpa.fwd.api_dsl import ws_align
 
     block_scaled = ds_policy == cfg.DS_SF_P_B
@@ -3102,7 +3106,9 @@ def test_mxfp8_gqa_dk_partials_are_fp32_on_the_block_scale_chain_and_dv_bf16(mon
     part = torch.float32 if block_scaled else torch.bfloat16
     assert plan_gqa["dk_part"] == ((1, 512, 4, _D), part) and plan_gqa["dv_part"] == ((1, 512, 4, _D), torch.bfloat16)
     assert "dk_part" not in plan_mha and "dv_part" not in plan_mha, "MHA without kv padding: the GEMM and the kernel write the caller's dK / dV"
-    assert gqa.scratch_workspace_bytes() == sum(ws_align(math.prod(s) * dt.itemsize) for s, dt in plan_gqa.values()), "the carve pays for the fp32 partial"
+    assert (
+        gqa.scratch_workspace_bytes() == sum(ws_align(math.prod(s) * dt.itemsize) for s, dt in plan_gqa.values()) + WORKSPACE_SLACK
+    ), "the carve pays for the fp32 partial"
 
     class _Mod:
         pass
@@ -3122,7 +3128,7 @@ def test_mxfp8_gqa_dk_partials_are_fp32_on_the_block_scale_chain_and_dv_bf16(mon
     assert dk_m.dtype_out == -1 and matmul_out_dtype(dk_m) == DTYPE_BF16, "MHA: the caller's bf16 dK, the same rendering as before"
     # the host: the dtype of the R_MX_DK_PART view is DERIVED from (policy, group) on both arms, and no compile entry grew a flag
     code = _code_only(open(ph.__file__, encoding="utf-8").read())
-    for name in ("host_mxfp8", "host_mxfp8_thd"):
+    for name in ("host_mxfp8", "_host_mxfp8_thd_chain"):
         body = _def_body(code, name)
         assert (
             "dk_part_dtype = cutlass.Float32 if (p_b and group > 1) else half" in body
@@ -3136,6 +3142,7 @@ def test_mxfp8_gqa_dk_partials_are_fp32_on_the_block_scale_chain_and_dv_bf16(mon
     ]  # fmt: skip
     assert list(inspect.signature(ph.compile_host_mxfp8_thd).parameters) == [
         "main", "mm_dk", "mm_dq", "config", "geometry", "regions", "sm", "cache_key", "stage_sf_pads", "ds_sf_policy", "external_delta",
+        "origin_specs", "origin_dtypes",
     ]  # fmt: skip
 
 
