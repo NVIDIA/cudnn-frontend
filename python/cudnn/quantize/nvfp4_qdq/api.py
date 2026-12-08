@@ -73,8 +73,8 @@ def _check_device(device: torch.device, op_name: str) -> tuple[int, tuple[int, i
     return device_index, cc, sm_count
 
 
-def _require_cutedsl(what: str, cc: tuple[int, int]) -> None:
-    """Decline a missing or sub-floor CuTe DSL before importing kernel modules."""
+def _cutedsl_support_error(what: str, cc: tuple[int, int]) -> Optional[str]:
+    """Return a user-facing error string if the installed CuTe DSL cannot target ``cc``."""
     error = cutedsl_requirement_error(what, floor=CUTEDSL_FLOOR, require_installed=True)
     if error is None:
         error = cutedsl_arch_requirement_error(cc)
@@ -86,6 +86,12 @@ def _require_cutedsl(what: str, cc: tuple[int, int]) -> None:
             f"{compiler_floor[0]}.{compiler_floor[1]} or newer; the installed DSL compiles with "
             f"CUDA {compiler[0]}.{compiler[1]}."
         )
+    return error
+
+
+def _require_cutedsl(what: str, cc: tuple[int, int]) -> None:
+    """Decline a missing or sub-floor CuTe DSL before importing kernel modules."""
+    error = _cutedsl_support_error(what, cc)
     if error is not None:
         raise ImportError(error)
 
@@ -125,12 +131,23 @@ def _validate_amax_tensor(amax: torch.Tensor, device: torch.device, op_name: str
     return amax.data_ptr()
 
 
+def _ranges_overlap(a_ptr: int, a_nbytes: int, b_ptr: int, b_nbytes: int) -> bool:
+    """Return whether byte ranges ``[a_ptr, a_ptr + a_nbytes)`` and ``[b_ptr, b_ptr + b_nbytes)`` intersect."""
+    return a_ptr < b_ptr + b_nbytes and b_ptr < a_ptr + a_nbytes
+
+
 def _check_no_partial_overlap(in_ptr: int, out_ptr: int, nbytes: int, op_name: str) -> None:
     """Allow exact in-place aliasing while rejecting unsafe partial overlap."""
     if in_ptr == out_ptr:
         return
-    if in_ptr < out_ptr + nbytes and out_ptr < in_ptr + nbytes:
+    if _ranges_overlap(in_ptr, nbytes, out_ptr, nbytes):
         raise ValueError(f"{op_name}: out tensor partially overlaps an input tensor; pass a disjoint or exact in-place buffer.")
+
+
+def _bump_output_version(out: torch.Tensor) -> None:
+    """Notify PyTorch autograd that a caller-owned output buffer was mutated in place."""
+    if not out.is_inference():
+        torch.autograd.graph.increment_version(out)
 
 
 def _validate_qdq_out(out: torch.Tensor, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device, op_name: str) -> int:
@@ -177,15 +194,16 @@ def _launch_amax_chunks_on_current_device(
     blocks_per_weight: int,
     align32: bool,
 ) -> None:
-    from .kernels import get_amax_specialization
+    from .cutedsl.kernels import get_amax_specialization
 
-    amaxes_out.zero_()
+    # Resolve specialization before zeroing so an unwarmed capture never records a stray memset.
     kernel_fn = get_amax_specialization(
         device_index,
         is_bfloat16,
         align32,
         is_capturing=torch.cuda.is_current_stream_capturing,
     )
+    amaxes_out.zero_()
     num_weights = len(in_ptrs)
     for start in range(0, num_weights, _INLINE_BATCH_MAX):
         end = min(start + _INLINE_BATCH_MAX, num_weights)
@@ -267,31 +285,20 @@ def _compute_nvfp4_amaxes_homogeneous(
 
 
 def _launch_single_qdq_on_current_device(
-    x: torch.Tensor,
+    output: torch.Tensor,
     x_ptr: int,
     amax_ptr: int,
     *,
-    device_index: int,
     num_elements: int,
-    config: NVFP4QDQConfig,
-    out: Optional[torch.Tensor],
+    spec: object,
+    caller_out: Optional[torch.Tensor],
 ) -> torch.Tensor:
-    from .kernels import get_qdq_specialization
-
-    output = torch.empty_like(x) if out is None else out
-    align32 = ((x_ptr | output.data_ptr()) & 31) == 0
-    spec = get_qdq_specialization(
-        "single",
-        device_index,
-        x.dtype == torch.bfloat16,
-        config,
-        align32,
-        is_capturing=torch.cuda.is_current_stream_capturing,
-    )
     total_blocks = num_elements // _FP4_BLOCK_SIZE
     blocks_per_cta = spec.blocks_per_cta
     num_ctas = (total_blocks + blocks_per_cta - 1) // blocks_per_cta
-    spec.launch(output.view(-1), x_ptr, amax_ptr, total_blocks, num_ctas)
+    spec.launch(output.detach().view(-1), x_ptr, amax_ptr, total_blocks, num_ctas)
+    if caller_out is not None:
+        _bump_output_version(caller_out)
     return output
 
 
@@ -328,8 +335,9 @@ def nvfp4_qdq_forward(
             candidate-error evaluation (matching Transformer Engine's
             ``NVTE_NVFP4_4OVER6_ERR_USE_FAST_MATH=1`` contract).
         out: Optional preallocated contiguous output tensor matching ``input``'s
-            shape, dtype, and device (exact in-place ``out is input`` is safe;
-            partial overlap is rejected).
+            shape, dtype, and device (exact in-place ``out is input`` is safe
+            when ``amax`` storage is disjoint; partial overlap with ``input``
+            or any overlap with ``amax`` is rejected).
 
     Returns:
         De-quantized BF16 or FP16 tensor with the same shape and dtype as
@@ -343,14 +351,31 @@ def nvfp4_qdq_forward(
         error_use_fast_math=error_use_fast_math,
     )
     device_index, cc, sm_count, num_elements, x_ptr = _validate_tensor(input, op_name)
-    if out is not None:
-        out_ptr = _validate_qdq_out(out, tuple(input.shape), input.dtype, input.device, op_name)
-        _check_no_partial_overlap(x_ptr, out_ptr, num_elements * input.element_size(), op_name)
     amax_ptr = _validate_amax_tensor(amax, input.device, op_name) if amax is not None else 0
+    if out is not None:
+        out_nbytes = num_elements * input.element_size()
+        out_ptr = _validate_qdq_out(out, tuple(input.shape), input.dtype, input.device, op_name)
+        _check_no_partial_overlap(x_ptr, out_ptr, out_nbytes, op_name)
+        if amax is not None and _ranges_overlap(out_ptr, out_nbytes, amax_ptr, amax.element_size()):
+            raise ValueError(f"{op_name}: out tensor overlaps amax; pass a disjoint amax buffer.")
     _require_cutedsl("NVFP4 QDQ", cc)
 
     def _run() -> torch.Tensor:
+        from .cutedsl.kernels import get_qdq_specialization
+
         nonlocal amax, amax_ptr
+        output = torch.empty_like(input) if out is None else out
+        align32 = ((x_ptr | output.data_ptr()) & 31) == 0
+        # Resolve QDQ specialization before any internal amax launch so an
+        # unwarmed CUDA graph capture raises before recording partial work.
+        spec = get_qdq_specialization(
+            "single",
+            device_index,
+            input.dtype == torch.bfloat16,
+            config,
+            align32,
+            is_capturing=torch.cuda.is_current_stream_capturing,
+        )
         if amax is None:
             buf = torch.empty(1, dtype=torch.float32, device=input.device)
             _launch_amax_chunks_on_current_device(
@@ -365,13 +390,12 @@ def nvfp4_qdq_forward(
             amax = buf
             amax_ptr = buf.data_ptr()
         return _launch_single_qdq_on_current_device(
-            input,
+            output,
             x_ptr,
             amax_ptr,
-            device_index=device_index,
             num_elements=num_elements,
-            config=config,
-            out=out,
+            spec=spec,
+            caller_out=out,
         )
 
     if torch.cuda.current_device() == device_index:
@@ -406,8 +430,11 @@ def nvfp4_qdq_grouped_forward(
 
     When ``ptr_table is None`` and ``amaxes is None``, per-tensor amaxes are
     computed internally via the batched CuTe DSL NaN-propagating amax kernel.
-    When ``ptr_table`` is provided and ``amaxes is None``, the kernel reads the
-    pre-populated amax addresses from ``ptr_table[E:2E]``.
+    When ``ptr_table`` is provided and ``amaxes is None``, omitted amaxes are
+    **not** computed automatically — the kernel reads the pre-populated amax
+    addresses from ``ptr_table[E:2E]``. Callers using that form must update the
+    referenced amax buffers whenever inputs change (including during CUDA graph
+    replay) and ensure those buffers remain live and disjoint from ``out``.
 
     Heterogeneous sequences (when ``ptr_table is None`` and ``out is None``)
     validate every tensor upfront and dispatch per-tensor QDQ launches.
@@ -418,13 +445,17 @@ def nvfp4_qdq_grouped_forward(
         amaxes: Optional sequence of 1-element FP32 CUDA tensors matching
             ``inputs``.
         ptr_table: Optional caller-owned 1-D contiguous ``int64`` CUDA tensor of
-            shape ``(2 * len(inputs),)`` holding input and amax device addresses.
+            shape ``(2 * len(inputs),)`` holding input and amax device addresses;
+            must not overlap ``out``.
         use_4over6: Enable Four Over Six adaptive scale selection.
         e4m3_max: E4M3 scale ceiling (``256`` or ``448``).
         error_mode: Four Over Six candidate error metric (``"MAE"`` or ``"MSE"``).
         error_use_fast_math: Enable FP16-rounded 4over6 candidate-error evaluation.
         out: Optional preallocated contiguous stacked output tensor of shape
-            ``(len(inputs), *inputs[0].shape)`` on ``inputs[0].device``.
+            ``(len(inputs), *inputs[0].shape)`` on ``inputs[0].device``. Exact
+            in-place aliasing (``out[i]`` matching ``inputs[i]``) is safe;
+            partial/cross-expert overlap or overlap with ``amaxes``/``ptr_table``
+            is rejected.
 
     Returns:
         Tuple of dequantized BF16/FP16 tensors matching ``inputs``.
@@ -479,6 +510,18 @@ def nvfp4_qdq_grouped_forward(
             raise ValueError(f"{op_name}: ptr_table requires all inputs to share device, dtype, and shape.")
         if out is not None:
             raise ValueError(f"{op_name}: stacked out tensor requires all inputs to share device, dtype, and shape.")
+        # Pre-check specializations for every slice during graph capture so a later
+        # unwarmed slice cannot leave earlier slices recorded in the capture.
+        from .cutedsl.kernels import get_amax_specialization, get_qdq_specialization
+
+        for x, (dev_idx, _, _, _, x_ptr) in zip(inputs, validated, strict=True):
+            is_bf16 = x.dtype == torch.bfloat16
+            align32 = (x_ptr & 31) == 0
+            with torch.cuda.device(dev_idx):
+                if torch.cuda.is_current_stream_capturing():
+                    get_qdq_specialization("single", dev_idx, is_bf16, config, align32, is_capturing=lambda: True)
+                    if amaxes is None:
+                        get_amax_specialization(dev_idx, is_bf16, align32, is_capturing=lambda: True)
         return tuple(
             nvfp4_qdq_forward(
                 x,
@@ -492,6 +535,8 @@ def nvfp4_qdq_grouped_forward(
         )
 
     out_shape = (num_weights, *first_shape)
+    out_ptr = 0
+    total_out_bytes = 0
     if out is not None:
         out_ptr = _validate_qdq_out(out, out_shape, first.dtype, first.device, op_name)
         slice_bytes = first_numel * first.element_size()
@@ -500,51 +545,20 @@ def nvfp4_qdq_grouped_forward(
             in_ptr = item[4]
             if in_ptr == out_ptr + idx * slice_bytes:
                 continue
-            if in_ptr < out_ptr + total_out_bytes and out_ptr < in_ptr + slice_bytes:
+            if _ranges_overlap(in_ptr, slice_bytes, out_ptr, total_out_bytes):
                 raise ValueError(f"{op_name}: out tensor overlaps input[{idx}]; pass a disjoint or exact in-place buffer.")
+        if amaxes is not None:
+            for idx, (amax_tensor, amax_ptr) in enumerate(zip(amaxes, amax_ptrs_list, strict=True)):
+                if _ranges_overlap(out_ptr, total_out_bytes, amax_ptr, amax_tensor.element_size()):
+                    raise ValueError(f"{op_name}: out tensor overlaps amaxes[{idx}]; pass disjoint amax buffers.")
 
     in_ptrs = tuple(item[4] for item in validated)
     meta_ptr = 0
-    computed_amaxes: Optional[tuple[torch.Tensor, ...]] = None
     if ptr_table is not None:
         meta_ptr = _validate_ptr_table(ptr_table, num_weights, first.device, op_name)
-    elif amaxes is None:
-        computed_amaxes = _compute_nvfp4_amaxes_homogeneous(
-            in_ptrs,
-            device=first.device,
-            device_index=first_device_index,
-            sm_count=first_sm_count,
-            dtype=first.dtype,
-            num_elements=first_numel,
-        )
-        amax_ptrs_list = [a.data_ptr() for a in computed_amaxes]
+        if out is not None and _ranges_overlap(out_ptr, total_out_bytes, meta_ptr, ptr_table.numel() * ptr_table.element_size()):
+            raise ValueError(f"{op_name}: out tensor overlaps ptr_table; pass a disjoint pointer table.")
 
-    if num_weights == 1 and ptr_table is None:
-        single_out = out[0] if out is not None else None
-        if torch.cuda.current_device() == first_device_index:
-            res = _launch_single_qdq_on_current_device(
-                first,
-                in_ptrs[0],
-                amax_ptrs_list[0],
-                device_index=first_device_index,
-                num_elements=first_numel,
-                config=config,
-                out=single_out,
-            )
-        else:
-            with torch.cuda.device(first_device_index):
-                res = _launch_single_qdq_on_current_device(
-                    first,
-                    in_ptrs[0],
-                    amax_ptrs_list[0],
-                    device_index=first_device_index,
-                    num_elements=first_numel,
-                    config=config,
-                    out=single_out,
-                )
-        return (res,)
-
-    amax_ptrs = tuple(amax_ptrs_list)
     ptr_or = 0
     for ptr in in_ptrs:
         ptr_or |= ptr
@@ -552,12 +566,59 @@ def nvfp4_qdq_grouped_forward(
     blocks_per_weight = first_numel // _FP4_BLOCK_SIZE
     is_bfloat16 = first.dtype == torch.bfloat16
 
+    if num_weights == 1 and ptr_table is None:
+        single_out = out[0] if out is not None else None
+
+        def _run_single() -> tuple[torch.Tensor, ...]:
+            from .cutedsl.kernels import get_qdq_specialization
+
+            output_slice = torch.empty_like(first) if single_out is None else single_out
+            align32 = ((in_ptrs[0] | output_slice.data_ptr()) & 31) == 0
+            spec = get_qdq_specialization(
+                "single",
+                first_device_index,
+                is_bfloat16,
+                config,
+                align32,
+                is_capturing=torch.cuda.is_current_stream_capturing,
+            )
+            amax_ptr_0 = amax_ptrs_list[0] if amaxes is not None else 0
+            computed_buf: Optional[torch.Tensor] = None
+            if amaxes is None:
+                computed_buf = torch.empty(1, dtype=torch.float32, device=first.device)
+                _launch_amax_chunks_on_current_device(
+                    computed_buf,
+                    in_ptrs,
+                    device_index=first_device_index,
+                    sm_count=first_sm_count,
+                    is_bfloat16=is_bfloat16,
+                    blocks_per_weight=blocks_per_weight,
+                    align32=align32_inputs,
+                )
+                amax_ptr_0 = computed_buf.data_ptr()
+            res = _launch_single_qdq_on_current_device(
+                output_slice,
+                in_ptrs[0],
+                amax_ptr_0,
+                num_elements=first_numel,
+                spec=spec,
+                caller_out=out,
+            )
+            return (res,)
+
+        if torch.cuda.current_device() == first_device_index:
+            return _run_single()
+        with torch.cuda.device(first_device_index):
+            return _run_single()
+
     def _run_batched() -> tuple[torch.Tensor, ...]:
-        from .kernels import get_qdq_specialization
+        from .cutedsl.kernels import get_qdq_specialization
 
         output_buf = torch.empty(out_shape, dtype=first.dtype, device=first.device) if out is None else out
         align32 = align32_inputs and ((output_buf.data_ptr() & 31) == 0)
         kind = "batched_meta" if meta_ptr != 0 else "batched_inline"
+        # Resolve QDQ specialization before any internal amax launch so an
+        # unwarmed capture raises before recording partial work.
         spec = get_qdq_specialization(
             kind,
             first_device_index,
@@ -566,25 +627,49 @@ def nvfp4_qdq_grouped_forward(
             align32,
             is_capturing=torch.cuda.is_current_stream_capturing,
         )
+        computed_amaxes: Optional[torch.Tensor] = None
+        if meta_ptr == 0 and amaxes is None:
+            computed_amaxes = torch.empty(num_weights, dtype=torch.float32, device=first.device)
+            _launch_amax_chunks_on_current_device(
+                computed_amaxes,
+                in_ptrs,
+                device_index=first_device_index,
+                sm_count=first_sm_count,
+                is_bfloat16=is_bfloat16,
+                blocks_per_weight=blocks_per_weight,
+                align32=align32_inputs,
+            )
+            amax_ptrs = tuple(computed_amaxes.data_ptr() + idx * 4 for idx in range(num_weights))
+        else:
+            amax_ptrs = tuple(amax_ptrs_list)
+
         blocks_per_cta = spec.blocks_per_cta
         ctas_per_weight = (blocks_per_weight + blocks_per_cta - 1) // blocks_per_cta
         if meta_ptr != 0:
-            spec.launch(output_buf.view(-1), meta_ptr, num_weights, blocks_per_weight, ctas_per_weight)
+            spec.launch(output_buf.detach().view(-1), meta_ptr, num_weights, blocks_per_weight, ctas_per_weight)
+            if out is not None:
+                _bump_output_version(out)
         else:
-            for start in range(0, num_weights, _INLINE_BATCH_MAX):
-                end = min(start + _INLINE_BATCH_MAX, num_weights)
-                chunk_in = in_ptrs[start:end]
-                chunk_am = amax_ptrs[start:end]
-                count = len(chunk_in)
-                pad = _INLINE_BATCH_MAX - count
-                if pad:
-                    in_args = (*chunk_in, *(0,) * pad)
-                    am_args = (*chunk_am, *(0,) * pad)
-                else:
-                    in_args = chunk_in
-                    am_args = chunk_am
-                target = output_buf if count == num_weights else output_buf[start:end]
-                spec.launch(target.view(-1), count, blocks_per_weight, ctas_per_weight, *in_args, *am_args)
+            launched = False
+            try:
+                for start in range(0, num_weights, _INLINE_BATCH_MAX):
+                    end = min(start + _INLINE_BATCH_MAX, num_weights)
+                    chunk_in = in_ptrs[start:end]
+                    chunk_am = amax_ptrs[start:end]
+                    count = len(chunk_in)
+                    pad = _INLINE_BATCH_MAX - count
+                    if pad:
+                        in_args = (*chunk_in, *(0,) * pad)
+                        am_args = (*chunk_am, *(0,) * pad)
+                    else:
+                        in_args = chunk_in
+                        am_args = chunk_am
+                    target = output_buf if count == num_weights else output_buf[start:end]
+                    spec.launch(target.detach().view(-1), count, blocks_per_weight, ctas_per_weight, *in_args, *am_args)
+                    launched = True
+            finally:
+                if out is not None and launched:
+                    _bump_output_version(out)
         return output_buf.unbind(0)
 
     if torch.cuda.current_device() == first_device_index:

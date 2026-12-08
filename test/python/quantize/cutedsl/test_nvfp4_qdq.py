@@ -15,8 +15,13 @@ import torch
 
 import cudnn
 from cudnn.frost.buffers import cutedsl_requirement_error
-from cudnn.quantize.nvfp4_qdq.api import _compute_nvfp4_amax, _compute_nvfp4_amaxes_homogeneous
-from determinism_utils import assert_bitwise, assert_replays
+from cudnn.quantize.nvfp4_qdq.api import (
+    NVFP4_QDQ_ARCHS,
+    _compute_nvfp4_amax,
+    _compute_nvfp4_amaxes_homogeneous,
+    _cutedsl_support_error,
+)
+from determinism_utils import assert_bitwise, assert_golden, assert_replays
 
 from nvfp4_qdq_reference import (
     ALL_QDQ_CONFIGS,
@@ -34,17 +39,26 @@ if _dsl_error is not None:
     pytest.skip(_dsl_error, allow_module_level=True)
 
 
-def _active_cc() -> tuple[int, int] | None:
+def _device_support_error(device_index: int) -> str | None:
+    cc = tuple(torch.cuda.get_device_capability(device_index))
+    if cc not in NVFP4_QDQ_ARCHS:
+        names = ", ".join(f"SM{major}{minor}" for major, minor in NVFP4_QDQ_ARCHS)
+        return f"NVFP4 QDQ requires one of {names}; found SM{cc[0]}{cc[1]}."
+    return _cutedsl_support_error("NVFP4 QDQ", cc)
+
+
+def _active_support_error() -> str | None:
     if not torch.cuda.is_available():
-        return None
-    return tuple(torch.cuda.get_device_capability())
+        return "NVFP4 QDQ requires CUDA"
+    return _device_support_error(torch.cuda.current_device())
 
 
-_CC = _active_cc()
+_RUNTIME_SUPPORT_ERROR = _active_support_error()
 requires_sm10x = pytest.mark.skipif(
-    _CC not in ((10, 0), (10, 3), (10, 7)),
-    reason="NVFP4 QDQ requires SM100, SM103, or SM107; found " + ("no CUDA" if _CC is None else f"SM{_CC[0]}{_CC[1]}"),
+    _RUNTIME_SUPPORT_ERROR is not None,
+    reason=_RUNTIME_SUPPORT_ERROR or "",
 )
+_GOLDENS_DIR = Path(__file__).with_name("goldens")
 
 
 def _ref_amax(x: torch.Tensor) -> torch.Tensor:
@@ -95,7 +109,36 @@ for fn, args in (
         assert "4.8.0" in str(exc) and "4.6.2" in str(exc), str(exc)
     else:
         raise AssertionError(f"{{fn.__name__}} accepted unsupported DSL 4.6.2")
-assert "cudnn.quantize.nvfp4_qdq.kernels" not in sys.modules
+assert "cudnn.quantize.nvfp4_qdq.cutedsl.kernels" not in sys.modules
+assert "cudnn.quantize.nvfp4_qdq.cutedsl" not in sys.modules
+"""
+    run = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+
+
+@pytest.mark.L0
+@requires_sm10x
+def test_nvfp4_qdq_declines_sm107_below_cuda134_compiler_before_kernel_import():
+    pkg_parent = str(Path(cudnn.__file__).resolve().parent.parent)
+    probe = f"""
+import sys
+sys.path.insert(0, {pkg_parent!r})
+import torch
+import cudnn.ops
+from cudnn.quantize.nvfp4_qdq import api
+
+api._device_meta = lambda _idx: ((10, 7), 148)
+api._dsl_compiler_version = lambda: (13, 3)
+api.cutedsl_arch_requirement_error = lambda _cc: None
+x = torch.randn(4, 16, device="cuda", dtype=torch.bfloat16)
+amax = torch.ones((), device="cuda", dtype=torch.float32)
+try:
+    cudnn.ops.nvfp4_qdq_forward(x, amax)
+except ImportError as exc:
+    assert "SM107" in str(exc) and "13.4" in str(exc) and "13.3" in str(exc), str(exc)
+else:
+    raise AssertionError("nvfp4_qdq_forward accepted SM107 with CUDA 13.3 DSL compiler")
+assert "cudnn.quantize.nvfp4_qdq.cutedsl.kernels" not in sys.modules
 """
     run = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
@@ -157,16 +200,16 @@ def test_nvfp4_qdq_bit_exact_against_transformer_engine(dtype, mode, cfg):
         te_out, te_amax = te_nvfp4_qdq_reference(x, cfg)
     except TypeError as exc:
         pytest.skip(f"installed Transformer Engine lacks NVFP4 4over6 arguments: {exc}")
+    else:
+        internal_amax = _compute_nvfp4_amax(x)
+        assert_bit_exact_f32(internal_amax, te_amax, f"te amax {dtype} {mode} {config_id(cfg)}")
 
-    internal_amax = _compute_nvfp4_amax(x)
-    assert_bit_exact_f32(internal_amax, te_amax, f"te amax {dtype} {mode} {config_id(cfg)}")
-
-    actual = cudnn.ops.nvfp4_qdq_forward(x, internal_amax, **cfg)
-    actual_auto = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
-    ref = nvfp4_qdq_reference(x, internal_amax, **cfg)
-    assert_bit_exact_half(actual, te_out, f"cudnn vs TE {dtype} {mode} {config_id(cfg)}")
-    assert_bit_exact_half(actual_auto, te_out, f"cudnn(auto-amax) vs TE {dtype} {mode} {config_id(cfg)}")
-    assert_bit_exact_half(ref, te_out, f"torch ref vs TE {dtype} {mode} {config_id(cfg)}")
+        actual = cudnn.ops.nvfp4_qdq_forward(x, internal_amax, **cfg)
+        actual_auto = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
+        ref = nvfp4_qdq_reference(x, internal_amax, **cfg)
+        assert_bit_exact_half(actual, te_out, f"cudnn vs TE {dtype} {mode} {config_id(cfg)}")
+        assert_bit_exact_half(actual_auto, te_out, f"cudnn(auto-amax) vs TE {dtype} {mode} {config_id(cfg)}")
+        assert_bit_exact_half(ref, te_out, f"torch ref vs TE {dtype} {mode} {config_id(cfg)}")
 
 
 @requires_sm10x
@@ -392,7 +435,7 @@ def test_nvfp4_qdq_cuda_graph_capture_and_replay():
 
     def _capture_and_check(run_fn, inputs_to_mutate, new_values):
         # Warm up outside capture so all specializations are compiled and cached.
-        warm = run_fn()
+        run_fn()
         torch.cuda.synchronize(device)
         stream = torch.cuda.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
@@ -415,7 +458,6 @@ def test_nvfp4_qdq_cuda_graph_capture_and_replay():
                     assert_bit_exact_half(g, e, f"graph replay[{i}]")
         finally:
             graph.reset()
-            del warm
 
     # 1. Single tensor (with auto-amax inside capture!).
     x1 = make_test_tensor((32, 128), torch.bfloat16, "random", device, seed=1001)
@@ -486,7 +528,12 @@ finally:
 @torch.inference_mode()
 def test_nvfp4_qdq_non_current_device_restores_context():
     primary = torch.cuda.current_device()
-    secondary = (primary + 1) % torch.cuda.device_count()
+    secondary = next(
+        (idx for idx in range(torch.cuda.device_count()) if idx != primary and _device_support_error(idx) is None),
+        None,
+    )
+    if secondary is None:
+        pytest.skip("requires a second CUDA device that satisfies NVFP4 QDQ hardware and runtime requirements")
     cfg = {"use_4over6": True, "e4m3_max": 256, "error_mode": "MSE", "error_use_fast_math": True}
 
     with torch.cuda.device(primary):
@@ -542,9 +589,18 @@ def test_nvfp4_qdq_validation_errors():
     with pytest.raises(TypeError, match="1-element FP32"):
         cudnn.ops.nvfp4_qdq_forward(good, torch.ones((2,), dtype=torch.float32, device=device))
 
-    # Config checks.
+    # Config checks (including non-int / CUDA scalar tensor e4m3_max with zero D2H sync).
     with pytest.raises(ValueError, match="256 or 448"):
         cudnn.ops.nvfp4_qdq_forward(good, amax, use_4over6=True, e4m3_max=128)
+    with pytest.raises(TypeError, match="int"):
+        cudnn.ops.nvfp4_qdq_forward(good, amax, use_4over6=True, e4m3_max=True)
+    cuda_scalar_e4m3 = torch.tensor(256, dtype=torch.int64, device=device)
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        with pytest.raises(TypeError, match="int"):
+            cudnn.ops.nvfp4_qdq_forward(good, amax, use_4over6=True, e4m3_max=cuda_scalar_e4m3)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
     with pytest.raises(ValueError, match="use_4over6=True"):
         cudnn.ops.nvfp4_qdq_forward(good, amax, use_4over6=False, e4m3_max=256)
     with pytest.raises(ValueError, match="use_4over6=True"):
@@ -552,15 +608,33 @@ def test_nvfp4_qdq_validation_errors():
     with pytest.raises(ValueError, match="MAE.*MSE"):
         cudnn.ops.nvfp4_qdq_forward(good, amax, use_4over6=True, error_mode="L2")
 
-    # Partial overlap and cross-expert overlap checks for out=.
+    # Partial overlap, cross-expert overlap, and amax/ptr_table overlap checks for out=.
     buf = torch.randn((8, 32), dtype=torch.bfloat16, device=device)
     with pytest.raises(ValueError, match="overlaps"):
         cudnn.ops.nvfp4_qdq_forward(buf[0:4], amax, out=buf[2:6])
+
+    overlap_amax = buf[0, :2].view(torch.float32).reshape(())
+    with pytest.raises(ValueError, match="overlaps amax"):
+        cudnn.ops.nvfp4_qdq_forward(good, overlap_amax, out=buf[0:4])
+    with pytest.raises(ValueError, match="overlaps amax"):
+        cudnn.ops.nvfp4_qdq_forward(buf[0:4], overlap_amax, out=buf[0:4])
 
     stack = torch.randn((2, 4, 32), dtype=torch.bfloat16, device=device)
     with pytest.raises(ValueError, match="overlaps"):
         # Reversed slices alias the wrong expert slots -> cross-expert data race.
         cudnn.ops.nvfp4_qdq_grouped_forward([stack[1], stack[0]], [amax, amax], out=stack)
+
+    overlap_group_amax = stack[1, 0, :2].view(torch.float32).reshape(())
+    with pytest.raises(ValueError, match="overlaps amaxes"):
+        cudnn.ops.nvfp4_qdq_grouped_forward([good, good], [amax, overlap_group_amax], out=stack)
+
+    overlap_ptr_table = stack.view(torch.int64).reshape(-1)[:4]
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        with pytest.raises(ValueError, match="overlaps ptr_table"):
+            cudnn.ops.nvfp4_qdq_grouped_forward([good, good], None, ptr_table=overlap_ptr_table, out=stack)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
 
     # Grouped / ptr_table checks.
     with pytest.raises(TypeError, match="sequence of tensors"):
@@ -574,6 +648,33 @@ def test_nvfp4_qdq_validation_errors():
     with pytest.raises(ValueError, match="share device, dtype, and shape"):
         other = torch.randn((8, 32), dtype=torch.bfloat16, device=device)
         cudnn.ops.nvfp4_qdq_grouped_forward([good, other], [amax, amax], ptr_table=torch.zeros(4, dtype=torch.int64, device=device))
+
+
+@requires_sm10x
+@pytest.mark.L0
+def test_nvfp4_qdq_out_increments_autograd_version():
+    """Writing into a caller-provided out= buffer notifies PyTorch autograd version tracking."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    x = make_test_tensor((16, 64), torch.bfloat16, "random", device, seed=1150).detach().requires_grad_(True)
+    amax = _ref_amax(x.detach())
+
+    # Single in-place write after saving x for backward must cause backward to detect the mutation.
+    loss = x.square().sum()
+    v_before = x._version
+    cudnn.ops.nvfp4_qdq_forward(x, amax, out=x)
+    assert x._version > v_before
+    with pytest.raises(RuntimeError, match="inplace operation"):
+        loss.backward()
+
+    # Grouped paths (single-expert, inline-4, chunked-10, and ptr_table) also increment out._version.
+    for count, use_ptr_table in ((1, False), (4, False), (10, False), (10, True)):
+        xs = [make_test_tensor((8, 64), torch.bfloat16, "random", device, seed=1160 + i) for i in range(count)]
+        amaxes = [_ref_amax(t) for t in xs]
+        stacked_out = torch.empty((count, 8, 64), dtype=torch.bfloat16, device=device)
+        ptr_table = torch.tensor([t.data_ptr() for t in xs] + [a.data_ptr() for a in amaxes], dtype=torch.int64, device=device) if use_ptr_table else None
+        v0 = stacked_out._version
+        cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, ptr_table=ptr_table, out=stacked_out)
+        assert stacked_out._version > v0, f"grouped out._version did not increment (E={count}, ptr_table={use_ptr_table})"
 
 
 @requires_sm10x
@@ -677,3 +778,55 @@ def test_internal_amax_canonical_nan_replay(dtype):
     for _ in range(8):
         cur_bits = _compute_nvfp4_amax(nan_x).view(torch.int32)
         assert torch.equal(cur_bits, first_bits)
+
+
+@requires_sm10x
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("cfg", CORE_QDQ_CONFIGS, ids=config_id)
+@torch.inference_mode()
+def test_nvfp4_qdq_single_golden(dtype, cfg):
+    """Small golden check per distinct numerical path (dyadic inputs, reference + replay verified first)."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    g = torch.Generator(device="cpu").manual_seed(1501)
+    # Dyadic rationals held exactly in BF16 and FP16 so hashes are independent of float RNG streams.
+    x = (torch.randint(-64, 65, (16, 128), generator=g).float() / 8.0).to(device=device, dtype=dtype).contiguous()
+    expected = nvfp4_qdq_reference(x, _ref_amax(x), **cfg)
+    replayed = assert_replays(lambda: {"y": cudnn.ops.nvfp4_qdq_forward(x, **cfg)})
+    assert_bitwise(replayed, {"y": expected}, f"golden ref {dtype} {config_id(cfg)}")
+    dtype_tag = "bf16" if dtype == torch.bfloat16 else "fp16"
+    assert_golden(
+        f"nvfp4_qdq_single_{dtype_tag}_{config_id(cfg)}",
+        {"x": x},
+        replayed,
+        baseline_dir=_GOLDENS_DIR,
+    )
+
+
+@requires_sm10x
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@torch.inference_mode()
+def test_nvfp4_qdq_grouped_golden(dtype):
+    """Small golden check for grouped QDQ (inline auto-amax and pointer-table paths)."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    cfg = {"use_4over6": True, "e4m3_max": 256, "error_mode": "MSE", "error_use_fast_math": True}
+    g = torch.Generator(device="cpu").manual_seed(1502)
+    xs = [(torch.randint(-64, 65, (8, 128), generator=g).float() / 8.0).to(device=device, dtype=dtype).contiguous() for _ in range(4)]
+    amaxes = [_ref_amax(w) for w in xs]
+    expected = {f"e{i}": nvfp4_qdq_reference(w, a, **cfg) for i, (w, a) in enumerate(zip(xs, amaxes, strict=True))}
+
+    replayed_inline = assert_replays(lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg))})
+    assert_bitwise(replayed_inline, expected, f"grouped inline golden ref {dtype}")
+
+    ptr_table = torch.tensor([w.data_ptr() for w in xs] + [a.data_ptr() for a in amaxes], dtype=torch.int64, device=device)
+    replayed_meta = assert_replays(lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, ptr_table=ptr_table, **cfg))})
+    assert_bitwise(replayed_meta, expected, f"grouped ptr_table golden ref {dtype}")
+
+    dtype_tag = "bf16" if dtype == torch.bfloat16 else "fp16"
+    assert_golden(
+        f"nvfp4_qdq_grouped_{dtype_tag}_{config_id(cfg)}",
+        {f"x{i}": w for i, w in enumerate(xs)},
+        replayed_meta,
+        baseline_dir=_GOLDENS_DIR,
+    )

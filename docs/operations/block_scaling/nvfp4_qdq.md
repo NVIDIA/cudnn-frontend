@@ -67,18 +67,31 @@ elementwise `|dq_j - x_j|` (`MAE`) or `(dq_j - x_j)^2` (`MSE`), either in exact 
   shape `(..., K)` with `K` a positive multiple of 16, `0 < numel <= 2^31 - 1`, and
   16-byte aligned base pointer (32-byte alignment selects the 256-bit vectorized `v8.u32`
   load/store specialization; 16-byte alignment falls back to 128-bit `v4.u32`).
-- `amax`: optional 1-element FP32 CUDA tensor on `input.device`. When omitted, per-tensor
-  FP32 amax is computed internally via a fast NaN-propagating, bitwise-deterministic
-  CuTe DSL reduction kernel (zero H2D copies, CUDA-graph capture safe).
+- `amax` / `amaxes`: optional 1-element FP32 CUDA tensor(s) on `input.device`. When
+  omitted (and `ptr_table` is not provided), per-tensor FP32 amax is computed internally
+  via a fast NaN-propagating, bitwise-deterministic CuTe DSL reduction kernel (zero H2D
+  copies; CUDA-graph capture safe once warmed up). **Exception for `ptr_table`:** when
+  `ptr_table` is passed to `nvfp4_qdq_grouped_forward` with `amaxes=None`, omitted amaxes
+  are **not** computed automatically — the kernel reads the pre-populated amax device
+  addresses already stored in `ptr_table[E:2E]`. Callers must update the referenced amax
+  buffers whenever inputs change (including during CUDA graph replay) and ensure those
+  referenced amax buffers remain live and disjoint from `out`.
 - `out`: optional preallocated contiguous output buffer on `input.device` (exact in-place
-  `out is input` is supported; partial or cross-expert overlap is rejected).
+  `out is input` / `out[i]` matching `inputs[i]` is supported when amax and pointer-table
+  storage are disjoint; partial/cross-expert overlap and overlap with supplied `amax`,
+  `amaxes`, or `ptr_table` are rejected).
 - `ptr_table` (`nvfp4_qdq_grouped_forward`): optional caller-owned 1-D contiguous
   `torch.int64` CUDA tensor of length `2 * E` laid out as
-  `[in_0, ..., in_{E-1}, amax_0, ..., amax_{E-1}]`. When provided for homogeneous groups,
-  all `E` tensors (`1 <= E <= 65535`) execute in a single 2D-grid launch with zero
-  host-to-device copies. When omitted, `2 <= E <= 8` executes in a single inline-argument
-  launch and `E > 8` executes in `ceil(E / 8)` inline-argument chunks (also zero H2D
-  copies and CUDA-graph capture safe).
+  `[in_0, ..., in_{E-1}, amax_0, ..., amax_{E-1}]` (must not overlap `out`). When provided
+  for homogeneous groups, all `E` tensors (`1 <= E <= 65535`) execute in a single 2D-grid
+  launch with zero host-to-device copies. When omitted, `2 <= E <= 8` executes in a single
+  inline-argument launch and `E > 8` executes in `ceil(E / 8)` inline-argument chunks (also
+  zero H2D copies).
+- **CUDA graph capture warmup:** all paths are CUDA-graph capture safe once warmed up.
+  Callers must warm up each required operation path (single, inline grouped, pointer-table
+  grouped, and internal amax when `amax`/`amaxes` is omitted), dtype (`bfloat16`/`float16`),
+  QDQ configuration, and pointer-alignment specialization (`16`-byte vs `32`-byte) outside
+  capture; uncached specializations are rejected with `RuntimeError` during capture.
 
 ## Use
 
@@ -122,5 +135,6 @@ experts_qdq = cudnn.ops.nvfp4_qdq_grouped_forward(
 - Bitwise repeatable across launches and scheduling pressure; QDQ output for a tensor (and
   for each 1x16 block at fixed `amax`) is invariant to group size, ordering, and neighbor
   values.
-- See the [determinism support matrix](/operations/determinism) for per-GPU verification
-  status.
+- See the [determinism support matrix](/operations/determinism)
+  ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/determinism.md))
+  for per-GPU verification status.

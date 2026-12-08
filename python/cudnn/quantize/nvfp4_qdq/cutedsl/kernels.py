@@ -35,7 +35,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.device import compute_capability, device_context
 
-from .config import NVFP4QDQConfig, NVFP4QDQErrorMode
+from ..config import NVFP4QDQConfig, NVFP4QDQErrorMode
 
 try:
     from cutlass.memory import SmemAllocator as _SmemAllocator

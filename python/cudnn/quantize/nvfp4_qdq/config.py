@@ -35,7 +35,9 @@ class NVFP4QDQConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.use_4over6, bool):
             raise TypeError(f"use_4over6 must be a bool, got {type(self.use_4over6).__name__}.")
-        if isinstance(self.e4m3_max, bool) or self.e4m3_max not in (256, 448):
+        if isinstance(self.e4m3_max, bool) or not isinstance(self.e4m3_max, int):
+            raise TypeError(f"NVFP4 E4M3 max must be an int (256 or 448), got {type(self.e4m3_max).__name__}.")
+        if self.e4m3_max not in (256, 448):
             raise ValueError(f"NVFP4 E4M3 max must be 256 or 448, got {self.e4m3_max!r}.")
         if not isinstance(self.error_mode, NVFP4QDQErrorMode):
             raise TypeError(f"error_mode must be an NVFP4QDQErrorMode, got {type(self.error_mode).__name__}.")
