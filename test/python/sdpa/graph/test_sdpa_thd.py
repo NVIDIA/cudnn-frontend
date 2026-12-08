@@ -1218,6 +1218,144 @@ def test_sdpa_thd_seq1_gqa_ragged_stats(cudnn_handle, request):
     torch.testing.assert_close(stats, ref, rtol=2e-2, atol=2e-2)
 
 
+def _thd_sink_reference_fp64(q, k, v, dout, sink, seq_lens, causal, scale):
+    """Per-sequence fp64 attention with a sink logit; returns packed O and (dQ, dK, dV, dSink)."""
+    h_q, h_kv = q.shape[1], k.shape[1]
+    qd, kd, vd = [x.double().requires_grad_() for x in (q, k, v)]
+    sd = sink.double().requires_grad_()
+    outs, start = [], 0
+    for n in seq_lens:
+        qh = qd[start : start + n].transpose(0, 1)
+        kh = kd[start : start + n].transpose(0, 1).repeat_interleave(h_q // h_kv, 0)
+        vh = vd[start : start + n].transpose(0, 1).repeat_interleave(h_q // h_kv, 0)
+        scores = (qh @ kh.transpose(-1, -2)) * scale
+        if causal:
+            keep = torch.ones(n, n, dtype=torch.bool, device=q.device).tril()
+            scores = scores.masked_fill(~keep, float("-inf"))
+        scores = torch.cat((scores, sd.reshape(h_q, 1, 1).expand(h_q, n, 1)), -1)
+        outs.append((scores.softmax(-1)[..., :-1] @ vh).transpose(0, 1))
+        start += n
+    o = torch.cat(outs, 0)
+    o.backward(dout.double())
+    return o.detach(), (qd.grad, kd.grad, vd.grad, sd.grad)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("stats_layout", ["padded", "ragged"])
+@pytest.mark.parametrize("causal", [False, True], ids=["no_mask", "causal"])
+def test_sdpa_thd_bwd_dsink_matches_fp64_or_declines(cudnn_handle, stats_layout, causal):
+    """THD backward with a sink: dSink matches fp64 or the graph declines; it is never silently wrong.
+
+    "padded" is the (B, H, S_max, 1) Stats TransformerEngine declares on SM120 for packed Q/O; "ragged" is the packed
+    token-major Stats. Two sequences of unequal length, both shorter than S_max, so the padded and packed batch offsets
+    differ for the second sequence.
+    """
+    if cudnn.backend_version() < 92600:
+        pytest.skip("ragged SDPA backward with a sink token requires cuDNN 9.26.0")
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("SDPA with THD layout requires SM80 or higher")
+
+    seq_lens, h_q, h_kv, d, s_max = [97, 117], 8, 2, 64, 128
+    b, total = len(seq_lens), sum(seq_lens)
+    scale = d**-0.5
+    gen = torch.Generator(device="cuda").manual_seed(5678)
+    q = torch.randn(total, h_q, d, device="cuda", dtype=torch.bfloat16, generator=gen) * 0.25
+    k = torch.randn(total, h_kv, d, device="cuda", dtype=torch.bfloat16, generator=gen)
+    v = torch.randn(total, h_kv, d, device="cuda", dtype=torch.bfloat16, generator=gen) * 0.25 + 1
+    dout = torch.ones_like(q)
+    sink = torch.linspace(-0.5, 0.5, h_q, device="cuda", dtype=torch.float32).view(1, h_q, 1, 1)
+    o_ref, grads_ref = _thd_sink_reference_fp64(q, k, v, dout, sink, seq_lens, causal, scale)
+
+    cu = torch.tensor([0] + torch.tensor(seq_lens).cumsum(0).tolist(), device="cuda", dtype=torch.int64)
+    seq_len = torch.tensor(seq_lens, device="cuda", dtype=torch.int32).view(b, 1, 1, 1)
+    offsets = {"q": cu * h_q * d, "kv": cu * h_kv * d, "stats": cu * h_q}
+    if stats_layout == "padded":
+        stats = torch.empty(b, h_q, s_max, 1, device="cuda", dtype=torch.float32)
+        stats_stride = (h_q * s_max, s_max, 1, 1)
+    else:
+        stats = torch.empty(total, h_q, 1, device="cuda", dtype=torch.float32)
+        stats_stride = (s_max * h_q, 1, h_q, 1)
+    o = torch.empty_like(q)
+    dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+    dsink = torch.full_like(sink, float("nan"))
+    cudnn.set_stream(handle=cudnn_handle, stream=torch.cuda.current_stream().cuda_stream)
+
+    def run(backward):
+        graph = cudnn.pygraph(
+            io_data_type=cudnn.data_type.BFLOAT16,
+            intermediate_data_type=cudnn.data_type.FLOAT,
+            compute_data_type=cudnn.data_type.FLOAT,
+            handle=cudnn_handle,
+        )
+        bindings = {}
+
+        def tensor(data, dim, stride, dtype=cudnn.data_type.BFLOAT16, ragged=None):
+            t = graph.tensor(dim=dim, stride=stride, data_type=dtype)
+            if ragged is not None:
+                t.set_ragged_offset(ragged)
+            bindings[t] = data
+            return t
+
+        def index(data):
+            dtype = cudnn.data_type.INT64 if data.dtype == torch.int64 else cudnn.data_type.INT32
+            return tensor(data, (data.numel(), 1, 1, 1), (1, 1, 1, 1), dtype)
+
+        q_off, kv_off = index(offsets["q"]), index(offsets["kv"])
+        stats_off = index(offsets["stats"]) if stats_layout == "ragged" else None
+        q_geom = (b, h_q, s_max, d), (s_max * h_q * d, d, h_q * d, 1)
+        kv_geom = (b, h_kv, s_max, d), (s_max * h_kv * d, d, h_kv * d, 1)
+        stats_geom = (b, h_q, s_max, 1), stats_stride
+        Q, K, V = tensor(q, *q_geom, ragged=q_off), tensor(k, *kv_geom, ragged=kv_off), tensor(v, *kv_geom, ragged=kv_off)
+        kwargs = dict(
+            attn_scale=scale,
+            use_padding_mask=True,
+            seq_len_q=index(seq_len),
+            seq_len_kv=index(seq_len),
+            sink_token=tensor(sink, (1, h_q, 1, 1), (h_q, 1, 1, 1), cudnn.data_type.FLOAT),
+        )
+        if causal:
+            kwargs["diagonal_band_right_bound"] = 0
+        if not backward:
+            O, ST = graph.sdpa(Q, K, V, generate_stats=True, **kwargs)
+            O.set_output(True).set_dim(q_geom[0]).set_stride(q_geom[1]).set_ragged_offset(q_off)
+            ST.set_output(True).set_dim(stats_geom[0]).set_stride(stats_geom[1]).set_data_type(cudnn.data_type.FLOAT)
+            if stats_off is not None:
+                ST.set_ragged_offset(stats_off)
+            bindings[O], bindings[ST] = o, stats
+        else:
+            O, dO = tensor(o, *q_geom, ragged=q_off), tensor(dout, *q_geom, ragged=q_off)
+            ST = tensor(stats, *stats_geom, cudnn.data_type.FLOAT, ragged=stats_off)
+            kwargs["dSink_token"] = tensor(dsink, (1, h_q, 1, 1), (h_q, 1, 1, 1), cudnn.data_type.FLOAT)
+            kwargs.update(max_total_seq_len_q=total, max_total_seq_len_kv=total)
+            for grad, buf, geom, off in zip(
+                graph.sdpa_backward(Q, K, V, O, dO, ST, **kwargs), (dq, dk, dv), (q_geom, kv_geom, kv_geom), (q_off, kv_off, kv_off)
+            ):
+                grad.set_output(True).set_dim(geom[0]).set_stride(geom[1]).set_ragged_offset(off)
+                bindings[grad] = buf
+        graph.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        workspace = torch.empty(max(int(graph.get_workspace_size()), 1), dtype=torch.uint8, device="cuda")
+        graph.execute(bindings, workspace, handle=cudnn_handle)
+        torch.cuda.synchronize()
+
+    try:
+        run(backward=False)
+    except cudnn.cudnnGraphNotSupportedError as e:
+        pytest.skip(f"forward with {stats_layout} Stats is not served here: {e}")
+    try:
+        run(backward=True)
+    except cudnn.cudnnGraphNotSupportedError as e:
+        if stats_layout == "padded":
+            return  # declining is the safe outcome
+        # A ragged Stats is declined only by the backend's own arch limits (SM8x / SM12x), never as unsafe.
+        assert "needs a ragged Stats" not in str(e), str(e)
+        pytest.skip(f"backward with ragged Stats is not served here: {e}")
+
+    torch.testing.assert_close(o.double(), o_ref, atol=2e-2, rtol=2e-2)
+    for name, got, ref in zip(("dQ", "dK", "dV"), (dq, dk, dv), grads_ref[:3]):
+        torch.testing.assert_close(got.double(), ref, atol=1e-1, rtol=5e-2, msg=lambda m, name=name: f"{name}: {m}")
+    torch.testing.assert_close(dsink.double(), grads_ref[3], atol=4e-2, rtol=2e-2)
+
+
 if __name__ == "__main__":
     print("This is a pytest script.")
     print("Run with: pytest -vv -s -rA test_sdpa_dynamic_shapes.py")

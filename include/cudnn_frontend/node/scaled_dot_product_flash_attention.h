@@ -1412,11 +1412,26 @@ class CompositeSDPABackwardNode : public NodeCRTP<CompositeSDPABackwardNode> {
             "SDPA backward with ragged offsets and a sink token requires cuDNN 9.26.0 or newer "
             "(older versions hit an out-of-bounds read in the compute_dot_do_o pre-pass).");
 
+        // The backend's dSink reduction reads a padded (non-ragged) Stats at the ragged batch offset of Q/O, so dSink is
+        // wrong for every sequence after the first while dQ/dK/dV stay right. No backend version is known to be fixed;
+        // gate this on the first fixed version once one is measured.
+        auto const& dsink_token = attributes.outputs.find(output_names::DSINK_TOKEN);
+        bool const has_dsink    = (dsink_token != attributes.outputs.end() && dsink_token->second != nullptr);
+        bool const is_ragged_q_o = attributes.inputs.at(input_names::Q)->get_ragged_offset() ||
+                                   attributes.inputs.at(input_names::O)->get_ragged_offset() ||
+                                   attributes.inputs.at(input_names::dO)->get_ragged_offset();
+        RETURN_CUDNN_FRONTEND_ERROR_IF(
+            has_dsink && is_ragged_q_o && !attributes.inputs.at(input_names::Stats)->get_ragged_offset(),
+            error_code_t::GRAPH_NOT_SUPPORTED,
+            "SDPA backward with ragged Q/O and a dSink_token output needs a ragged Stats: with a padded Stats the "
+            "backend returns a wrong dSink for every sequence after the first. Declare Stats ragged, or omit "
+            "dSink_token and reduce dSink = -sum(exp(sink - Stats) * rowsum(O * dO)) over the valid tokens.");
+
         CHECK_CUDNN_FRONTEND_ERROR(context.populate_sm_version_from_device());
         int32_t const sm_version = context.get_sm_version();
         int32_t const prop_major = sm_version / 10;
 
-        if (prop_major == 9) { 
+        if (prop_major == 9) {
             // validate basic dimension requirements
 
             if ((detail::get_backend_version() >= 91100) && (detail::get_backend_version() < 91300)) {
