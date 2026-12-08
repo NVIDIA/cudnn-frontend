@@ -180,6 +180,15 @@ train 0.35-0.97, holdout geomean 0.58-0.69 per class, worst 0.90 -> LEAD. FP32 b
 sinks, paged or THD K/V, causal off the square and S_q below ``SM90_BIAS_MIN_S_Q`` were not measured -> the rules
 above, as before.
 
+SM90 f16/bf16 row, exact dense d256 on the multi-Q body's 128 x 64 tile (``config_sm90.multi_q_d256_lead``), ahead of
+the table (whose d256 chunk entries were fitted on the three-warpgroup body): H100 SXM, cuDNN 9.24 and 9.30, ABBA graph
+replay of the graph API's default plan against the backend-only plan (eng9); squares of S 1024-16384 on a 16k-token
+batch ladder, MHA 16/16 and GQA 32/4, unmasked and causal, BF16 (FP16 at S 4096). From S 4096 with at least 512 Q tiles,
+16 cells: 0.917-0.996 of the backend's time, geomean 0.964 (9.24) and 0.965 (9.30) -> LEAD. S 1024-2048 ran 1.00-1.17
+on the multi-Q body -> the backend. Per-batch lengths, masks, bias, chunks (S_q != S_kv), fewer Q tiles and D192 (causal
+1.02-1.38, unmasked at parity) were not led. The backend-only plan against itself spread 0.94-1.08 per cell in the same
+run.
+
 SM100 per-tensor FP8 row (B200, E4M3 Q/K/V/O, Amax_O; FROST does not produce Amax_S, so graphs
 requesting it keep the backend): prefill d256 0.47-0.58 and d512 0.34-0.49 -> LEAD; d192 0.92-0.99 and
 d128 0.98-1.03 squares -> TRAIL. ``s_q == 1``: d128 loses 1.3-2.7x; for d192-d512 the backend has no

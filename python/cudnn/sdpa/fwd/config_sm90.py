@@ -587,10 +587,9 @@ def multi_q_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -
     return _row_graph_declines(facts, declared)
 
 
-# Where the D256 multi-Q geometry leads the SM90 row (placement._place_sm90 and heuristics._sm90_d128_knob_sets): square
-# graphs from this many tokens per sequence, with at least this many 128-row Q tiles across batch and heads. Both are the
-# measured domain's edges (H100 SXM against eng9 on cuDNN 9.24 and 9.30; ledger in the PR that set them): 0.94-1.02 of the
-# backend's time from S 4096, and every measured cell launched at least 512 tiles; at S 1024-2048 it ran 1.00-1.17.
+# Where the D256 multi-Q geometry leads the SM90 row (placement._sm90_multi_q_d256_lead, heuristics._sm90_d128_knob_sets):
+# squares of at least this many tokens per sequence with at least this many 128-row Q tiles, the measured domain's edges
+# (placement module docstring).
 MULTI_Q_D256_LEAD_MIN_S = 4096
 MULTI_Q_D256_LEAD_MIN_ITEMS = 512
 
