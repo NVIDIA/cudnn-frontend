@@ -30,6 +30,10 @@ upstream Apache-2.0 license and attribution; entry 12 identifies the sources.
 The SDPA gather stage in `python/cudnn/sdpa/fwd/kernels/_load_stage.py` adapts the gather warps of FlashInfer's
 batch-invariant swap-AB attention. It retains the upstream Apache-2.0 license and attribution; entry 12 identifies the source.
 
+The packed CSA layout, routing and selection-window helpers in `python/cudnn/csa/selection_cp/`
+and the training example in `benchmark/csa/selection_cp_training.py` adapt cuLA under Apache-2.0.
+Entry 15 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the upstream revision.
+
 ## Apache-2.0 modifications to existing licensed code
 
 The OSS warning cleanup licenses its NVIDIA modifications under Apache-2.0,

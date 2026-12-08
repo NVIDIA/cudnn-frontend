@@ -483,3 +483,17 @@ The port contains no code from Mixture-of-Kittens' ThunderKittens dependency.
 Copyright 2026 Cursor Research
 
 License: Apache License 2.0 (same text as this repository's LICENSE.txt)
+
+-------------------------------------------------------------------------------
+15. cuLA (inclusionAI/cuLA)
+    https://github.com/inclusionAI/cuLA/tree/8ceeabdedbac76700c339a80e51b7ad9eb40cc3f
+
+The host helpers _layout.py, _metadata.py, _planner.py, _routing.py and
+_windows.py under python/cudnn/csa/selection_cp/ adapt cuLA's packed THD
+layouts, row redistribution and causal selection windows. The training
+example in benchmark/csa/selection_cp_training.py adapts the upstream
+benchmarks/bench_full_csa_cp.py example.
+
+Copyright 2025-2026 Ant Group Co., Ltd.
+
+License: Apache License 2.0 (same text as this repository's LICENSE.txt)
