@@ -219,13 +219,46 @@ def test_paged_half_swap_ab_keeps_physical_and_live_columns_separate():
         (64, 1, 129, False, "sdpa_fwd_sm100_d128_multi_q"),
         (64, 2, 1, False, "sdpa_fwd_sm100_d128_multi_q"),
         (128, 1, 8, True, "sdpa_fwd_sm100_d256_swap_ab"),
-        (128, 1, 9, True, "sdpa_fwd_sm100_d128_single_q"),
+        (128, 1, 16, True, "sdpa_fwd_sm100_d256_swap_ab"),
+        (128, 1, 17, True, "sdpa_fwd_sm100_d128_single_q"),
     ],
 )
 def test_central_selection_retains_live_row_boundaries(shape, cga, sq, paged, expected):
     facts = half_facts(d_qk=shape, d_v=shape, s_q=sq, has_paged_kv=paged)
     selected = heuristics.select_sm100_small_half_geometry(facts, engines.SdpaFwdKnobs(cga=cga, pack_gqa=False))
     assert selected.implementation == expected
+
+
+@pytest.mark.parametrize(
+    "cc,sq,h_q,h_kv,live",
+    [
+        ((10, 0), 4, 8, 2, 16),  # G4, 16 rows
+        ((10, 0), 5, 4, 2, 16),  # G2, 10 rows
+        ((10, 0), 4, 6, 2, 0),  # G3 does not divide the 16-row tile: the single-Q tile packs it whole
+        ((10, 0), 3, 8, 2, 16),  # G4, 12 rows
+        ((10, 0), 5, 8, 2, 0),  # 20 rows: past the tile
+        ((10, 3), 4, 8, 2, 0),
+        ((10, 3), 2, 8, 2, 8),
+    ],
+)
+def test_d128_swap_ab_live_columns_follow_the_contract(cc, sq, h_q, h_kv, live):
+    """The selector, the explicit geometry and the swap-AB contract agree on the D128 live columns: eight up to eight packed
+    rows, sixteen for nine to sixteen rows of a group dividing the tile on cc 10.0, otherwise the single-Q tile."""
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_contract import explicit_geometry
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import contract as swap_ab
+
+    facts = half_facts(d_qk=128, d_v=128, s_q=sq, h_q=h_q, h_kv=h_kv, has_paged_kv=True, page_size=16, device_cc=cc)
+    knobs = engines.SdpaFwdKnobs(cga=1, pack_gqa=True, tile_m=16)
+    assert swap_ab.d128_live_columns(sq, h_q // h_kv, cc) == live
+    selected = heuristics.select_sm100_small_half_geometry(facts, engines.SdpaFwdKnobs(cga=1, pack_gqa=True))
+    if live:
+        assert selected.implementation == "sdpa_fwd_sm100_d256_swap_ab"
+        assert selected.configure_params(own.TemplateParams()).decode_live_columns == live
+        assert explicit_geometry("sdpa_fwd_sm100_d256_swap_ab", knobs, facts=facts).live_columns == live
+        assert swap_ab.mismatch(facts, knobs) is None
+    else:
+        assert selected.implementation != "sdpa_fwd_sm100_d256_swap_ab"
+        assert swap_ab.mismatch(facts, knobs) is not None
 
 
 def test_mixed_fp8_kv_does_not_take_the_uniform_half_swap_ab_route():
