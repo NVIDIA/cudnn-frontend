@@ -211,7 +211,7 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
             vp[node] = store
             kv[name] = node
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, nan_tail=bi)
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -232,9 +232,10 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g, bi))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before_window=None, capacity=1):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before_window=None, capacity=1, nan_tail=True):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
-    segment's length NaN. ``page_pitch`` (elements) pads the pages apart; the live pages then follow one NaN page 0.
+    segment's length NaN. ``nan_tail=False``: the rows past a segment's length inside its last live page stay finite
+    (zero), as the paged contract requires outside the batch-invariant class; only batch-invariant plans ignore them. ``page_pitch`` (elements) pads the pages apart; the live pages then follow one NaN page 0.
     ``nan_before_window``: a left band bound; the pages wholly before the first key a segment's first query row sees
     under it stay NaN too (the pages serving engines recycle behind a sliding window). ``capacity`` widens the table and
     paged_attention_max_seq_len_kv past the longest segment, as a CUDA-graph caller sizes them by its pool."""
@@ -265,6 +266,8 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before
                 continue
             for pool, (_, idx) in zip(pools, cols):
                 pool[phys, :, : hi - lo] = reqs[r][idx][lo:hi].transpose(0, 1)
+                if not nan_tail and hi - lo < page:
+                    pool[phys, :, hi - lo :] = 0
     table = table.cuda()
     nodes = {}
     for name, pool in zip(("k", "v", "ks", "vs"), pools):
@@ -312,13 +315,14 @@ def _dense(
     if page is None:
         kv = {}
         for idx, name, w in ((1, "k", dq), (2, "v", dv)) + (((3, "ks", 1), (4, "vs", 1)) if len(reqs[0]) == 5 else ()):
-            store = torch.full((b, H_KV, s_kv, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda")
+            # Padding rows past a request's length take part in P @ V with weight 0: NaN only where the class ignores them.
+            store = torch.full((b, H_KV, s_kv, w), float("nan") if bi else 0.0, dtype=reqs[0][idx].dtype, device="cuda")
             for i, (r, _, n) in enumerate(segments):
                 store[i, :, :n] = reqs[r][idx][:n].transpose(0, 1)
             kv[name] = g.tensor_like(store)
             vp[kv[name]] = store
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch, window if nan_before_window else None, capacity)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch, window if nan_before_window else None, capacity, nan_tail=bi)
     if key_mask is not None:
         walk = max(-(-n // page) for n in kv_lens) * page if page else s_kv
         words = _key_mask_words(reqs, segments, key_mask, walk)
@@ -352,6 +356,13 @@ def _assert_rows_equal(reference, rows, label):
         ref_o, ref_st = reference[key]
         assert torch.equal(_bits(o), _bits(ref_o)), f"{label}: O bits differ at (request, token) {key}"
         assert torch.equal(_bits(st), _bits(ref_st)), f"{label}: Stats bits differ at (request, token) {key}"
+
+
+def _worst(errors):
+    """The largest of ``errors`` (0-d tensors), NaN when any is NaN: Python's max keeps its first value against a NaN, so
+    a non-finite row after a finite one would pass."""
+    errors = torch.stack(list(errors))
+    return float("nan") if torch.isnan(errors).any() else errors.max().item()
 
 
 def _reference(reqs, d, sink=None, window=None, key_mask=None):
@@ -394,8 +405,8 @@ def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
     reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
     # Accuracy, against FP64.
     exact = _reference(reqs, d, sink, window)
-    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
-    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    worst_o = _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in reference.items())
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in reference.items())
     assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) and worst_lse < 1e-4, (worst_o, worst_lse)
     long_r = 0
     n = reqs[long_r][0].shape[0]
@@ -534,8 +545,8 @@ def test_decode_head_dims_every_plan(d):
     base = _dense(reqs, decode, d, dtype, page=64)
     reference = base.launch()
     exact = _reference(reqs, d)
-    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
-    assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    assert _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in reference.items()) < 2e-2
+    assert _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in reference.items()) < 1e-4
     split_seen = False
     for plan in base.plans:
         split_seen |= base.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
@@ -1084,8 +1095,8 @@ def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
     sink = torch.linspace(-2.0, 2.0, h_q, device="cuda")
     reference = _thd(reqs, _full(reqs), d, dtype, sink=sink).launch()
     exact = _reference(reqs, d, sink)
-    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
-    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    worst_o = _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in reference.items())
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in reference.items())
     assert worst_o < 2e-2 and worst_lse < 1e-4, (worst_o, worst_lse)
     # 5, 10, 16 and 4 tokens: one tile, and sequences that cross a tile edge (G5 holds 12 tokens per tile, G6 10).
     mtp = [(0, 1020, 1025), (0, 1090, 1100), (1, 501, 517), (2, 60, 64)]
@@ -1424,8 +1435,8 @@ def test_fp8_kv_descales_phases_plans_and_rebind(kv_dtype):
     reqs = _problem(dtype, d, kv_dtype=kv_dtype)
     reference = _thd(reqs, _full(reqs), d, dtype, descale=_DESCALE).launch()
     exact = _reference(_scaled(reqs, dk, dv), d)
-    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) / dv
-    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    worst_o = _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in reference.items()) / dv
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in reference.items())
     assert worst_o < 2e-2 and worst_lse < 1e-4, (worst_o, worst_lse)
     split = 0
     for label, run in (
@@ -1458,8 +1469,8 @@ def test_fp8_kv_descales_default_heuristics_numerics():
     run = _dense(reqs, _paged_decode(reqs), d, dtype, page=64, descale=_DESCALE, bi=False)
     for plan in run.plans:
         rows = run.launch(plan)
-        worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) / dv
-        worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
+        worst_o = _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in rows.items()) / dv
+        worst_lse = _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in rows.items())
         assert worst_o < 2e-2 and worst_lse < 1e-4, (run.g.get_plan_name_at_index(plan), worst_o, worst_lse)
 
 
@@ -1488,8 +1499,8 @@ def test_fp8_kv_descales_packed_thd_split_numerics():
         _descale_bufs(run)[1].fill_(value)
         for plan in split:
             rows = run.launch(plan)
-            worst_o = max((o.double() - exact[key][0] * (value / dv)).abs().max().item() for key, (o, _) in rows.items()) / value
-            worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
+            worst_o = _worst((o.double() - exact[key][0] * (value / dv)).abs().max() for key, (o, _) in rows.items()) / value
+            worst_lse = _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in rows.items())
             assert worst_o < 2e-2 and worst_lse < 1e-4, (run.g.get_plan_name_at_index(plan), value, worst_o, worst_lse)
 
 
@@ -1579,8 +1590,8 @@ def test_key_mask_rows_keep_their_bits(d):
     assert torch.equal(_bits(keyless[0]), _bits(torch.zeros_like(keyless[0]))), "a keyless row's O is +0"
     assert bool((keyless[1] == float("-inf")).all()), "a keyless row's Stats is -inf"
     exact = _reference(reqs, d, key_mask=_tree_key_mask)
-    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
-    assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    assert _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in reference.items()) < 2e-2
+    assert _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in reference.items()) < 1e-4
     reference[(2, 37)] = keyless
     n = reqs[0][0].shape[0]
     decode = [(0, p, p + 1) for p in (0, 63, 510, 511, 512, 1023, n - 1)] + [(1, 516, 517), (2, 37, 38), (3, 0, 1)]
@@ -1643,8 +1654,8 @@ def test_key_mask_with_a_sink_over_padded_queries(d):
         o, st = rows[(2, 37)]
         assert torch.equal(_bits(o), _bits(torch.zeros_like(o))), f"{name}: a keyless row's O is +0"
         assert torch.equal(st, sink), f"{name}: a keyless row's Stats is its sink logit"
-        assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) < 2e-2, name
-        assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items()) < 1e-4, name
+        assert _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in rows.items()) < 2e-2, name
+        assert _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in rows.items()) < 1e-4, name
 
 
 @pytest.mark.L0
@@ -1887,6 +1898,12 @@ def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, 
         for i, r, span in sources:
             fill(packed, i, span, reqs[r][idx][0])
             fill(sf, i, span, reqs[r][idx][1])
+            # Outside the batch-invariant class the rows past a segment's length (its last live page, or the dense padding)
+            # stay finite.
+            live = span if page is None else span[1] - span[0]
+            if not bi and live < rows[1]:
+                packed[i, :, live:] = 0
+                sf[i, :, live:] = 0
         if swizzle and name == "v":
             sf = _swizzle_sf(sf)
         nodes[name] = g.tensor(dim=[rows[0], H_KV, rows[1], d], stride=[H_KV * rows[1] * d, rows[1] * d, d, 1], data_type=fp4)
@@ -1919,8 +1936,8 @@ def _nvfp4_exact(reqs, d, descale=_DESCALE):
 
 
 def _assert_close_to(exact, rows, label, dv=_DESCALE[1]):
-    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) / dv
-    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
+    worst_o = _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in rows.items()) / dv
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in rows.items())
     assert worst_o < 2e-2 and worst_lse < 1e-4, (label, worst_o, worst_lse)
 
 
