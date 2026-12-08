@@ -467,9 +467,9 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         stages = self._compute_stages(*stage_args, **stage_kwargs)
         # Without a C store the C stages are unused; the layout without them keeps at least 2 D stages.  Their shared
         # memory goes to the A/B stages when that adds a whole stage (MXFP8 with E4M3 D + SFD at 256x256: A/B 8 -> 9,
-        # D 6 -> 2), or else to a second D stage where the layout has one: a single D stage exposes the epilogue (MXFP8
-        # with BF16 D at 256x256: C 1 -> 0, D 1 -> 2).  Otherwise the layout stays as is, extra D stages included (NVFP4
-        # with FP32 D at 256x256: A/B 7, C 1, D 2).
+        # D 6 -> 2), or else, where the layout with C has a single D stage, to D stages: one D stage exposes the
+        # epilogue (MXFP8 with BF16 D at 256x256: C 1 -> 0, D 1 -> 2).  Otherwise the layout stays as is, extra D stages
+        # included (NVFP4 with FP32 D at 256x256: A/B 7, C 1, D 2).
         if not self.generate_c:
             no_c_stages = self._compute_stages(*stage_args, num_c_stage=0, **stage_kwargs)
             if no_c_stages[1] > stages[1] or (no_c_stages[1] == stages[1] and stages[3] == 1):
