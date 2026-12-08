@@ -161,6 +161,17 @@ class TestNativeFp8WholeGroupPack:
 
 
 @requires_rubin
+class TestNativeFp8PagedSwapAB:
+    """Paged D128 per-tensor FP8 decode on the swap-AB body: replay, batch-order and warm-refill bytes."""
+
+    from sdpa.frost import native_fp8_decode_determinism as _determinism
+
+    test_replay_batch = staticmethod(_determinism.test_replay_batch)
+    test_golden = staticmethod(_determinism.test_golden)
+    test_warm_refill = staticmethod(_determinism.test_warm_refill)
+
+
+@requires_rubin
 class TestD192Fp8PhysicalOrigins:
     """Native rank-4 maps keep physical offsets separate from logical lengths."""
 

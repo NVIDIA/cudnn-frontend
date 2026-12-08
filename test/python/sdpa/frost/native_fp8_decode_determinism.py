@@ -34,9 +34,11 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
     arch = "sm107" if torch.cuda.get_device_capability() == (10, 7) else "sm100"
-    if arch == "sm107" and body != "multi_q":
-        pytest.skip("cc 10.7 serves paged per-tensor FP8 D64 / D128 on its multi-Q body only")
-    if arch == "sm107" and d == 128 and cga != 2:
+    if arch == "sm107" and body == "swap_ab" and max(d, dv) <= 64:
+        pytest.skip("cc 10.7 serves paged per-tensor FP8 D64 on its multi-Q body only")
+    if arch == "sm107" and body not in ("swap_ab", "multi_q"):
+        pytest.skip("cc 10.7 serves paged per-tensor FP8 on its swap-AB and multi-Q bodies")
+    if arch == "sm107" and body == "multi_q" and d == 128 and cga != 2:
         pytest.skip("the cc 10.7 D128 multi-Q body runs two-CTA clusters")
 
     if arch == "sm100" and body == "swap_ab" and torch.cuda.get_device_capability() != (10, 0) and max(d, dv) > 64:
@@ -140,7 +142,7 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
                 cga=cga,
                 split_kv=split,
                 pack_gqa=True,
-                swap_ab=1 if body == "swap_ab" and max(d, dv) <= 64 else None,
+                swap_ab=1 if body == "swap_ab" and (max(d, dv) <= 64 or arch == "sm107") else None,
             )
             if body != "swap_ab":
                 # The fixed implementation record the graph engine binds before support: it owns the packing contract.
@@ -155,7 +157,8 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
                     api._selected_kernel = {"dual_kv": DualKv(), "d256": D256()}.get(body) or MultiQ(d_flavor=d, cga=cga)
             api.check_support()
             api.compile()
-            assert api._k_mod.__file__.endswith("sm100/d256_fp8_single_q/kernel.py" if body == "d256" else f"{arch}/d128_fp8_{body}/kernel.py")
+            source = "sm100" if body == "swap_ab" else arch
+            assert api._k_mod.__file__.endswith("sm100/d256_fp8_single_q/kernel.py" if body == "d256" else f"{source}/d128_fp8_{body}/kernel.py")
             if body == "swap_ab":
                 assert api._k_mod.STAGES == 5 and api._k_mod.COLS == 8
             assert api._amax_folded_out == (not amax)
