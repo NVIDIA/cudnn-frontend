@@ -184,3 +184,65 @@ def test_mixed_conversion_all_encodings(qdtype, kvdtype, swizzle):
     assert torch.equal(torch.isinf(actual.float()), torch.isinf(expected.float()))
     non_nan = ~torch.isnan(expected.float())
     assert torch.equal(torch.signbit(actual.float())[non_nan], torch.signbit(expected.float())[non_nan])
+
+
+@pytest.mark.L0
+@requires_dsl
+@pytest.mark.skipif(_SM not in (100, 103), reason="native SM100/SM103 low-bit KV")
+@pytest.mark.parametrize("qdtype", [torch.bfloat16, torch.float16])
+def test_nvfp4_conversion_all_encodings(qdtype):
+    """Every e2m1 code times every finite E4M3 block scale lands exactly, at its swizzled half-layout address."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+    from cudnn.frost.tile_dsl.handles import SmemTile
+    from cudnn.sdpa.fwd.kernels._mixed_kv import convert_nvfp4_smem_tile
+
+    n, width, rows = 16384, 64, 128
+    sf_row = 2 * width // 16
+
+    @cute.kernel
+    def convert_kernel(inp: cute.Tensor, sfs: cute.Tensor, out: cute.Tensor):
+        lane = cute.arch.thread_idx()[0]
+        raw = cutlass.Array(cutlass.Uint8, n // 2, alignment=1024, space=cutlass.AddressSpace.smem)
+        sf = cutlass.Array(cutlass.Uint8, rows * sf_row, alignment=16, space=cutlass.AddressSpace.smem)
+        dest = cutlass.Array(out.element_type, n, alignment=1024, space=cutlass.AddressSpace.smem)
+        for i in cutlass.range(lane, n // 2, 32):
+            raw[i] = inp[i]
+        for i in cutlass.range(lane, rows * sf_row, 32):
+            sf[i] = sfs[i]
+        cute.arch.barrier()
+        src = SmemTile(raw, n // 2, 16, 1024, 0, tma_granu_elems=width // 2, tma_subtile_stride_elems=width * rows // 2)
+        dst = SmemTile(dest, n, 16, 1024, 0, tma_granu_elems=width, tma_subtile_stride_elems=width * rows)
+        convert_nvfp4_smem_tile(src, dst, sf, sf_row, 2 * width, out.element_type)
+        cute.arch.barrier()
+        for i in cutlass.range(lane, n, 32):
+            out[i] = dest[i]
+
+    @cute.jit
+    def convert_host(inp: cute.Tensor, sfs: cute.Tensor, out: cute.Tensor):
+        convert_kernel(inp, sfs, out).launch(grid=(1, 1, 1), block=(32, 1, 1))
+
+    # The reference addresses implement the packed-byte and half-SMEM layouts independently.
+    g = torch.Generator().manual_seed(0)
+    raw = torch.randint(0, 256, (n // 2,), dtype=torch.uint8, generator=g)
+    finite_e4m3 = torch.tensor([c for c in range(256) if c & 0x7F != 0x7F], dtype=torch.uint8)
+    sf = finite_e4m3[torch.arange(rows * sf_row) % finite_e4m3.numel()]
+    ix = torch.arange(n)
+    sub, row, col = ix // (width * rows), (ix // width) % rows, ix % width
+    cb = col // 2
+    byte = sub * (width * rows // 2) + row * (width // 2) + ((cb // 16) ^ ((row >> 2) & 1)) * 16 + cb % 16
+    nib = (raw.long()[byte] >> (4 * (col % 2))) & 0xF
+    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    value = e2m1[nib & 7] * torch.where(nib >= 8, -1.0, 1.0)
+    scale = sf.view(torch.float8_e4m3fn).float()[row * sf_row + (sub * width + col) // 16]
+    dst = sub * (width * rows) + row * width + (col ^ ((row & 7) * 8))
+    expected = torch.empty(n, dtype=qdtype)
+    expected[dst] = (value * scale).to(qdtype)
+    assert torch.equal((value * scale).to(qdtype).float(), value * scale), "the products must be exact in the half type"
+
+    x, s, y = raw.cuda(), sf.cuda(), torch.empty(n, dtype=qdtype, device="cuda")
+    tx, ts, ty = from_dlpack(x), from_dlpack(s), from_dlpack(y)
+    fn = cute.compile(convert_host, tx, ts, ty)
+    fn(tx, ts, ty)
+    assert torch.equal(y.cpu().view(torch.int16), expected.view(torch.int16))
