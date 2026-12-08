@@ -677,6 +677,35 @@ def test_sm120_mxfp8_placement_leads_everywhere(over):
 
 
 @pytest.mark.L0
+def test_sm120_paged_thd_half_placement_properties():
+    """SM120 THD queries over paged K/V on the half general tile. D64 leads whatever the backend leads with; for wider heads
+    the verdict is monotone in the query length (longer queries never flip a lead to a trail), a sliding window never turns a
+    trail into a lead, and a backend engine measured fast never makes FROST lead where a slower lead engine trails."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+    fast = next(iter(placement.SM120_PAGED_THD_FAST_BACKEND_ENGINES))
+    paged = dict(thd=True, has_paged_kv=True, page_size=16, device_cc=(12, 0), device_sm_count=188, dtype=cudnn.data_type.BFLOAT16)
+    lengths = (16, 64, 128, 129, 512, 2048, 8192)
+
+    def at(engine, **over):
+        return placement.place(spec, _facts(**{**paged, **over, "backend_lead_engine": engine})) == placement.LEAD
+
+    for (h_q, h_kv), b, s_kv, d, window in itertools.product(((8, 1), (32, 4), (64, 8)), (1, 4), (8192, 131072), (64, 128), (None, 127)):
+        cell = dict(h_q=h_q, h_kv=h_kv, b=b, s_kv=s_kv, d_qk=d, d_v=d, window_left=window)
+        for engine in (None, 8, fast):
+            leads = [at(engine, s_q=q, **cell) for q in lengths]
+            assert leads == sorted(leads), f"{cell} behind {engine}: a longer query trails where a shorter one leads"
+            if d == 64:
+                assert all(leads), f"{cell} behind {engine}: D64 trails"
+            if window is not None:
+                unwindowed = [at(engine, s_q=q, **{**cell, "window_left": None}) for q in lengths]
+                assert all(u or not w for u, w in zip(unwindowed, leads)), f"{cell} behind {engine}: a window turns a trail into a lead"
+        for q in lengths:
+            assert at(fast, s_q=q, **cell) <= at(8, s_q=q, **cell), f"{cell} q{q}: a fast backend lead engine hands FROST the lead"
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("kind", ["A", "FALLBACK"])
 def test_propose_ranks_the_sm120_fp8_row_per_its_band_without_the_flag(monkeypatch, kind):
     """The arm is wired into place(): with recommend mocked and the flag deleted, propose puts the row ahead of the backend
