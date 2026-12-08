@@ -84,9 +84,10 @@ classes of ``cudnn.quantize.batch_invariant``:
       inv = fmin(div.rn(1, mul.rn(sf, div.rn(1, gs))), FLT_MAX)
       q   = cvt.rn.satfinite.e2m1(mul.rn(leaf, inv))
 
-  The chain applies ``gs`` once, to the scale, rather than rounding ``y * gs``:
-  the codes and scales are those ``nvfp4_quantize_forward(Y, gs)`` writes for
-  the RMSNorm's Y, and they decode as ``q * sf / gs``.
+  The ``mul`` is read as the quantizer's global scale, not computed: the chain
+  applies ``gs`` once, to the scale, rather than rounding ``y * gs``, so the
+  codes and scales are those ``nvfp4_quantize_forward(Y, gs)`` writes for the
+  RMSNorm's Y, and they decode as ``q * sf / gs``.
 - MXFP8 (e4m3 codes) and MXFP4 (e2m1 codes), ``B = 32`` with UE8M0 scales,
   classes ``mxfp8.quant`` and ``mxfp4.quant`` of ``mx_spec`` under its default
   rule::
@@ -132,6 +133,8 @@ RECIPES = {
     "nvfp4": (16, ("e2m1",), ("mul", "")),
     "mx": (32, ("e4m3", "e2m1"), ("",)),
 }
+#: Entries of the table of encode scales a block-scaled kernel keeps per CTA: one per scale byte.
+SCALE_TABLE_ENTRIES = 256
 
 
 @dataclass(frozen=True)

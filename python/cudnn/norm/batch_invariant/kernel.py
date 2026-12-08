@@ -44,7 +44,10 @@ read from device memory once per thread. Under a block-scaled recipe the lanes
 holding a block share its amax by xor shuffles, so every thread runs the store
 pass of every row group and only the stores are predicated; the first lane of a
 block writes its scale byte, and after the walk the grid zeroes the padding rows
-of the 128x4 scale layout.
+of the 128x4 scale layout. A block's encode scale is a function of its scale
+byte (and of the NVFP4 global scale), so each CTA's first row group fills a
+shared-memory table of the recipe's encode scale for every byte value, and the
+blocks look theirs up instead of dividing.
 
 Every row of X, the residual, the sum, Y and Q starts on a granule boundary, and
 the scale is aligned to its granules (the engine checks both), so each granule
@@ -61,9 +64,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.primitives as nvvm
 from cutlass import Float32, Int32, Int64
-from cutlass._mlir.dialects import llvm
 from cutlass.cute.math import RoundingMode
-from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.memory import SmemAllocator
 
 from cudnn.frost.compiled_cache import compile_cached
@@ -76,7 +77,7 @@ from cudnn.quantize.batch_invariant.layout import SF_COL_TILE, SF_ROW_TILE, padd
 
 from ._knobs import Knobs
 from ._schedule import select_schedule
-from ._spec import ELEMENT_BYTES, GROUPS_PER_BLOCK, VECTOR_BYTES, QuantEpilogue, RmsNormClass
+from ._spec import ELEMENT_BYTES, GROUPS_PER_BLOCK, SCALE_TABLE_ENTRIES, VECTOR_BYTES, QuantEpilogue, RmsNormClass
 
 RN = RoundingMode.NEAREST_EVEN
 _ELEMENT = {"bf16": cutlass.BFloat16, "fp16": cutlass.Float16, "fp32": cutlass.Float32}
@@ -467,11 +468,13 @@ def _row_group(
     lo,
     mb,
     phase,
+    first,
 ):
     """Reduce and store the row group whose rows this thread's row is read from ``x_src + x_base`` (and with a residual
     add from ``r_src + r_base``); ``rbuf`` picks the group-sum buffer, whose mbarrier completes ``phase`` in a cluster.
-    ``h_out`` holds the pointer, token stride and head stride the sum is written at, and ``q_out`` those of Q and the
-    FP8 scale."""
+    ``h_out`` holds the pointer, token stride and head stride the sum is written at, and ``q_out`` those of Q, the
+    FP8 scale, the scale bytes and the encode-scale table; ``first`` is set for the CTA's first row group, which fills
+    the table."""
     T: cutlass.Constexpr = cfg.threads_per_row
     K: cutlass.Constexpr = cfg.lanes_per_thread
     J: cutlass.Constexpr = cfg.granules_per_lane
@@ -504,6 +507,14 @@ def _row_group(
                     _fold_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, slot, acc, i, h_out, h_base, g, row < rows, rs)
             else:
                 _fold_granule(cfg, x_src, x_base, r_src, r_base, gx, xs, slot, acc, i, h_out, h_base, g, row < rows, rs)
+
+    if cutlass.const_expr(cfg.block > 0):
+        # After the fold, so that the global scale the table depends on has landed. The reduction's barrier below orders
+        # the fill before the first lookup; a row group that reduces within its warp has none and takes one here.
+        if first:
+            _fill_scale_table(cfg, q_out[5], q_out[3], r_in * T + t)
+            if cutlass.const_expr(cfg.groups == 1 and cfg.cluster == 1):
+                cute.arch.sync_threads()
 
     # Butterfly inside each group, offsets ascending. Every lane ends with the group sum.
     for i in cutlass.range_constexpr(K):
@@ -583,21 +594,14 @@ def _row_group(
             q_at = q_at >> 1
         sf_row = _sf_row(cfg, row)
         at = (x_src, x_base, y_ptr, y_base, q_at, sf_row)
-        if cutlass.const_expr(cfg.quant.recipe == "nvfp4"):
-            # One branch per row group, on a per-tensor flag: every thread takes the same side.
-            if q_out[5][2] != 0:
-                _block_row_group(cfg, at, row, rows, t, lo, xs, ww, q_out, rstd_out, rstd, True)
-            else:
-                _block_row_group(cfg, at, row, rows, t, lo, xs, ww, q_out, rstd_out, rstd, False)
-        else:
-            _block_row_group(cfg, at, row, rows, t, lo, xs, ww, q_out, rstd_out, rstd, False)
+        _block_row_group(cfg, at, row, rows, t, lo, xs, ww, q_out, rstd_out, rstd)
 
 
 @cute.jit
-def _block_row_group(cfg: cutlass.Constexpr, at, row, rows, t, lo, xs, ww, q_out, rstd_out, rstd, in_range: cutlass.Constexpr):
+def _block_row_group(cfg: cutlass.Constexpr, at, row, rows, t, lo, xs, ww, q_out, rstd_out, rstd):
     """Encode every granule of a thread's row (see :func:`_encode_block_granule`), then, for a row of the launch, store
     them and the inverse RMS. ``at`` holds the row's X source and offset, Y pointer and offset, Q byte offset and scale
-    byte offset; ``in_range`` is passed to :func:`_encode_block`."""
+    byte offset."""
     T: cutlass.Constexpr = cfg.threads_per_row
     K: cutlass.Constexpr = cfg.lanes_per_thread
     J: cutlass.Constexpr = cfg.granules_per_lane
@@ -617,7 +621,7 @@ def _block_row_group(cfg: cutlass.Constexpr, at, row, rows, t, lo, xs, ww, q_out
             slot: cutlass.Constexpr = (i * J + j) * V if XR else 0
             wslot: cutlass.Constexpr = (i * J + j) * WPG
             ragged: cutlass.Constexpr = cfg.ragged and j == J - 1
-            encoded.append((g, ragged, _encode_block_granule(cfg, x_src, x_base, gx, xs, ww, slot, wslot, q_out, g, rstd, ragged, in_range)))
+            encoded.append((g, ragged, _encode_block_granule(cfg, x_src, x_base, gx, xs, ww, slot, wslot, q_out, g, rstd, ragged)))
     if row < rows:
         _store_rstd(cfg, rstd_out, row, t, lo, rstd)
         for k in cutlass.range_constexpr(len(encoded)):
@@ -666,13 +670,11 @@ def _encode_block_granule(
     g,
     rstd,
     ragged: cutlass.Constexpr,
-    in_range: cutlass.Constexpr,
 ):
     """Y and its block-scaled encoding (see :func:`_encode_block`) for granule ``g`` of the row held at ``xs[slot:]``, or
     read back from granule ``gx`` of the staged row (with a residual add, the sum the fold pass wrote over it) when the
     row is not held in registers. Every lane encodes; a lane reads its granule back only when the row has it
-    (``ragged`` marks the slot where it may not); ``in_range`` is passed to :func:`_encode_block`. Returns ``(leaves,
-    codes, scale byte, scale word)``."""
+    (``ragged`` marks the slot where it may not). Returns ``(leaves, codes, scale byte, scale word)``."""
     V: cutlass.Constexpr = cfg.vector
     if cutlass.const_expr(not cfg.x_regs):
         if cutlass.const_expr(ragged):
@@ -681,7 +683,7 @@ def _encode_block_granule(
         else:
             _load_floats(x_src, x_base + gx * V, V, cfg.in_dtype, xs, 0)
     leaves = _y_values(cfg, xs, ww, slot, wslot, rstd)
-    return (leaves, *_encode_block(cfg, leaves, q_out, g, ragged, in_range))
+    return (leaves, *_encode_block(cfg, leaves, q_out, g, ragged))
 
 
 @cute.kernel
@@ -751,6 +753,10 @@ def _rmsnorm_kernel(
     resbuf = None
     if cutlass.const_expr(STG > 0 and cfg.residual):
         resbuf = smem.allocate_tensor(in_word, cute.make_layout(STG * R * cfg.staged_elements), byte_alignment=16)
+    table = None
+    if cutlass.const_expr(cfg.block > 0):
+        # The encode scale of every scale byte, filled by the CTA's first row group (_fill_scale_table).
+        table = smem.allocate_tensor(Float32, cute.make_layout(SCALE_TABLE_ENTRIES), byte_alignment=16)
 
     # A cluster of C CTAs holds one row: CTA c takes the class lanes from lo = c * L / C and walks the row groups of its
     # cluster. Both group-sum buffers get an mbarrier that the peers' pushes complete; every peer's mbarriers are
@@ -811,14 +817,14 @@ def _rmsnorm_kernel(
         if cutlass.const_expr(cfg.heads > 1):
             q_head_stride = cute.assume(q_hs, divby=V)
         # The FP8 scale (or the NVFP4 global scale), loaded once per thread for all row groups. The terms of the encoding
-        # formed from it (_quant_terms) wait for the load, so each row group forms them after its reduction, by when the
-        # load has landed, rather than holding up the first row's loads.
+        # formed from it (_quant_terms, _fill_scale_table) wait for the load, so they are formed after a row group's
+        # fold, by when the load has landed, rather than holding up the first row's loads.
         factor = Float32(1.0)
         if cutlass.const_expr(cfg.quant.factor_op != ""):
             factor = cute.make_tensor(cute.make_ptr(Float32, s_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(1))[0]
         # Scale bytes of a block-scaled Q: one byte per block, and 16-byte zero chunks in the padding rows.
         sf_ptr = cute.make_ptr(cutlass.Uint8, sf_addr, cute.AddressSpace.gmem, assumed_align=cfg.sf_align)
-        q_out = (q_ptr, cute.assume(q_ld, divby=V), q_head_stride, factor, sf_ptr)
+        q_out = (q_ptr, cute.assume(q_ld, divby=V), q_head_stride, factor, sf_ptr, table)
 
     _walk_row_groups(
         cfg,
@@ -890,14 +896,15 @@ def _walk_row_groups(
 ):
     """The CTA's (or cluster's) row groups ``gi, gi + grid, ...``, each staged ``stages - 1`` groups ahead. ``res`` and
     ``h_out`` hold the pointer, token stride and head stride of the residual and the sum of a residual add, ``q_out``
-    those of Q and the FP8 scale."""
+    those of Q, the FP8 scale, the scale bytes and the encode-scale table."""
     R: cutlass.Constexpr = cfg.rows_per_cta
     STG: cutlass.Constexpr = cfg.stages
     it = Int32(0)  # row groups this CTA has finished
     if cutlass.const_expr(STG > 0):
         for s in cutlass.range_constexpr(STG - 1):
             _stage_rows(cfg, xbuf, resbuf, Int32(s), x_ptr, x_stride, x_head_stride, res, gi + s * grid, rows, r_in, t, lo)
-    while gi * R < rows:
+    # 64-bit: after a one-group CTA's iteration ``gi * R`` reaches about twice the row count, past 2^31 from 2^30 rows.
+    while Int64(gi) * R < rows:
         row = gi * R + r_in
         x_base = _row_offset(cfg, cutlass.min(row, rows - 1), x_stride, x_head_stride)
         x_src = x_ptr
@@ -944,6 +951,7 @@ def _walk_row_groups(
             lo,
             mb,
             phase,
+            it == 0,
         )
         gi = gi + grid
         it = it + 1
@@ -997,15 +1005,15 @@ def _store_row_granule(cfg: cutlass.Constexpr, xs, ww, slot: cutlass.Constexpr, 
 
 
 @cute.jit
-def _encode_block(cfg: cutlass.Constexpr, leaves, q_out, g, ragged: cutlass.Constexpr, in_range: cutlass.Constexpr = False):
+def _encode_block(cfg: cutlass.Constexpr, leaves, q_out, g, ragged: cutlass.Constexpr):
     """Encode granule ``g`` of a row, its ``V`` values ``leaves`` in Y's declared dtype, by the block-scaled recipe of
     ``_spec``: ``(codes, scale byte, scale word)``, the codes as the words :func:`_store_block_granule` stores.
 
     The block amax folds the granule's ``fabs`` values, then the lanes that share the block (consecutive, aligned
     lanes) by xor shuffles; every lane of the warp takes part. The scale and element chains are the quantizer classes'
-    own functions (``nvfp4_spec``, ``mx_spec``) on ``CuteF32``, so the bytes are those the standalone quantizers write.
-    Where the scale bytes go out a column tile (four blocks) per word, the tile's first lane gathers the word. With
-    ``in_range`` the NVFP4 encode scale divides through :class:`_InRangeF32`.
+    own functions (``nvfp4_spec``, ``mx_spec``) on ``CuteF32``, so the bytes are those the standalone quantizers write;
+    the encode scale is the spec's of the block's scale byte, looked up in the CTA's table (:func:`_fill_scale_table`).
+    Where the scale bytes go out a column tile (four blocks) per word, the tile's first lane gathers the word.
     """
     V: cutlass.Constexpr = cfg.vector
     quant: cutlass.Constexpr = cfg.quant
@@ -1018,17 +1026,17 @@ def _encode_block(cfg: cutlass.Constexpr, leaves, q_out, g, ragged: cutlass.Cons
     for _ in cutlass.range_constexpr(LPB.bit_length() - 1):
         amax = CuteF32.fmaxc(amax, nvvm.shfl_sync(_FULL, amax, offset, 0x1F, nvvm.Shfl.BFLY))
         offset = offset * 2
+    table = q_out[5]
     if cutlass.const_expr(quant.recipe == "nvfp4"):
         # The spec's chain, with its terms of the global scale formed once per row group (_quant_terms).
-        terms = q_out[5]
-        sf_byte, sf_d = cvt_f32_to_e4m3(nvfp4_spec.sf_value(CuteF32, amax, None, terms))
-        inv = nvfp4_spec.inv_scale(_InRangeF32 if in_range else CuteF32, sf_d, None, terms)
+        sf_byte, _ = cvt_f32_to_e4m3(nvfp4_spec.sf_value(CuteF32, amax, None, q_out[6]))
+        inv = table[sf_byte.to(Int32)]
         ys = [nvfp4_spec.quant_pre(CuteF32, v, inv) for v in vals]
     else:
         fmt: cutlass.Constexpr = mx_spec.FORMATS["mxfp8" if quant.fmt == "e4m3" else "mxfp4"]
         rule: cutlass.Constexpr = mx_spec.DEFAULT_RULE
-        sf_byte, sf_d = cvt_f32_to_ue8m0(mx_spec.scale_norm(CuteF32, amax, fmt, rule), rule.round)
-        inv = mx_spec.inv_scale(CuteF32, sf_d, rule)
+        sf_byte, _ = cvt_f32_to_ue8m0(mx_spec.scale_norm(CuteF32, amax, fmt, rule), rule.round)
+        inv = table[sf_byte.to(Int32)]
         ys = [mx_spec.saturate(CuteF32, mx_spec.quant_pre(CuteF32, v, inv, rule), fmt, rule) for v in vals]
     if cutlass.const_expr(quant.fmt == "e2m1"):
         # Two codes per byte, element 2k in the low nibble: a granule of 8 codes is one word, of 4 a half word.
@@ -1160,10 +1168,11 @@ def _zero_sf_padding(cfg: cutlass.Constexpr, sf, rows, cta, tid, ctas):
     TILES: cutlass.Constexpr = PC // SF_COL_TILE
     first = rows % SF_ROW_TILE  # the first padding row in the last row tile; 0: no padding
     tile = Int64(rows // SF_ROW_TILE) * (SF_ROW_TILE * PC)
-    items = Int32(0)
+    items = Int64(0)
     if first != 0:
-        items = Int32(TILES * SF_TILE_CHUNKS)
-    item = cta * cfg.cta_threads + tid
+        items = Int64(TILES * SF_TILE_CHUNKS)
+    # 64-bit: the grid may hold 2^31 threads or more.
+    item = Int64(cta) * cfg.cta_threads + Int64(tid)
     zero = cutlass.Vector.from_elements((cutlass.Uint32(0),) * 4, cutlass.Uint32)
     while item < items:
         chunk = item % SF_TILE_CHUNKS
@@ -1175,7 +1184,7 @@ def _zero_sf_padding(cfg: cutlass.Constexpr, sf, rows, cta, tid, ctas):
                 if chunk + 32 * k >= first:
                     word = cute.make_tensor(cute.recast_ptr(base + 4 * k, dtype=cutlass.Uint32), cute.make_layout(1))
                     word[0] = cutlass.Uint32(0)
-        item = item + ctas * cfg.cta_threads
+        item = item + Int64(ctas) * cfg.cta_threads
 
 
 @cute.jit
@@ -1191,10 +1200,10 @@ def _store_codes(cfg: cutlass.Constexpr, leaves, q_out, q_base, g):
         if cutlass.const_expr(quant.factor_op == "mul"):
             v = cute.math.mul(v, q_out[3], rounding=RN)
         elif cutlass.const_expr(quant.factor_op == "mul_rcp"):
-            v = cute.math.mul(v, q_out[5], rounding=RN)
+            v = cute.math.mul(v, q_out[6], rounding=RN)
         vals.append(v)
     if cutlass.const_expr(quant.factor_op == "div"):
-        vals = _divided(cfg, vals, q_out[3], q_out[5])
+        vals = _divided(cfg, vals, q_out[3], q_out[6])
     addr = q_out[0] + (q_base + Int64(g * V))
     if cutlass.const_expr(V == 1):
         # The pair's low byte is the code of its first value.
@@ -1224,63 +1233,38 @@ _DIV_LOW_MASK = (1 << 19) - 1
 _F32_EXPONENT = 0x7F800000
 
 
-#: Bounds of ``div.rn(1, gs)`` within which every NVFP4 block divisor ``mul.rn(sf, div.rn(1, gs))``, ``sf`` an E4M3 scale
-#: (zero, or in ``[2^-9, 448]``), is zero or lies in ``[2^-125, 2^125)``, the range of :func:`_reciprocal`.
-_RCP_TERM_MIN = 2.0**-100
-_RCP_TERM_MAX = 2.0**100
-
-
-@dsl_user_op
-def _reciprocal(d, *, loc=None, ip=None):
-    """``div.rn(1, d)`` for ``|d|`` in ``[2^-125, 2^125)``: the correctly rounded division's fast path (the approximate
-    reciprocal refined by two FMA steps) without the range check that calls its slow path; that call keeps the encodings
-    of a thread's granules from overlapping. Every FP32 value of the range gives the bits of ``div.rn``
-    (``test_bi_rmsnorm_block_quant.py`` checks each on the device). At ``d = +0`` it gives NaN, which ``fmin(.,
-    FLT_MAX)`` turns into FLT_MAX, as it turns ``div.rn(1, +0)``."""
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(d).ir_value(loc=loc, ip=ip)],
-            """{
-            .reg .f32 r, t, nd;
-            rcp.approx.ftz.f32 r, $1;
-            neg.f32 nd, $1;
-            fma.rn.f32 t, r, nd, 0f3F800000;
-            fma.rn.f32 r, r, t, r;
-            fma.rn.f32 t, r, nd, 0f3F800000;
-            fma.rn.f32 $0, r, t, r;
-            }""",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
-
-
-class _InRangeF32(CuteF32):
-    """``CuteF32`` whose division is :func:`_reciprocal` of the divisor, for a spec chain that divides one by a value the
-    caller keeps zero or in its range (the NVFP4 encode scale, :func:`_quant_terms`)."""
-
-    @staticmethod
-    def div(a, b):
-        return _reciprocal(b)
+@cute.jit
+def _fill_scale_table(cfg: cutlass.Constexpr, table, factor, tid):
+    """Fill the CTA's encode-scale table: ``table[b]`` is the recipe's encode scale of a block whose scale byte is
+    ``b``, the spec's ``inv_scale`` of the byte's value (for NVFP4 under the global scale ``factor``), so a lookup gives
+    the bits the block's chain computes: the byte's value is its exact widening, as the chain's conversion returns it.
+    Thread ``tid`` of the CTA fills the entries ``tid, tid + cta_threads, ...``. Every byte has an entry, those the
+    chains never produce included."""
+    N: cutlass.Constexpr = cfg.cta_threads
+    quant: cutlass.Constexpr = cfg.quant
+    terms = None
+    if cutlass.const_expr(quant.recipe == "nvfp4"):
+        terms = nvfp4_spec.tensor_terms(CuteF32, factor)
+    for k in cutlass.range_constexpr(-(-SCALE_TABLE_ENTRIES // N)):
+        b = tid + k * N
+        if b < SCALE_TABLE_ENTRIES:
+            byte = cutlass.Vector.from_elements((cutlass.Uint8(b),), cutlass.Uint8)
+            if cutlass.const_expr(quant.recipe == "nvfp4"):
+                sf_d = byte.bitcast(cutlass.Float8E4M3FN)[0].to(Float32)
+                table[b] = nvfp4_spec.inv_scale(CuteF32, sf_d, None, terms)
+            else:
+                sf_d = byte.bitcast(cutlass.Float8E8M0FNU)[0].to(Float32)
+                table[b] = mx_spec.inv_scale(CuteF32, sf_d, mx_spec.DEFAULT_RULE)
 
 
 @cute.jit
 def _quant_terms(cfg: cutlass.Constexpr, factor):
     """The per-tensor terms of the encoding, formed from the scale ``factor``: the NVFP4 chain's ``mul(gs, 1/6)`` and
-    ``div(1, gs)``, the reciprocal ``div.rn(1, s)`` a ``mul_rcp`` applies, or for a division the reciprocal and whether
-    the scale lies where :func:`_divided` may use it; otherwise None. The NVFP4 terms end with whether ``div(1, gs)``
-    keeps every block's divisor in the range of :func:`_reciprocal`."""
+    ``div(1, gs)`` (``nvfp4_spec.tensor_terms``), the reciprocal ``div.rn(1, s)`` a ``mul_rcp`` applies, or for a division
+    the reciprocal and whether the scale lies where :func:`_divided` may use it; otherwise None."""
     terms = None
     if cutlass.const_expr(cfg.quant.recipe == "nvfp4"):
-        gs_sixth, gs_inv = nvfp4_spec.tensor_terms(CuteF32, factor)
-        in_range = Int32(0)
-        if gs_inv >= Float32(_RCP_TERM_MIN):
-            if gs_inv <= Float32(_RCP_TERM_MAX):
-                in_range = Int32(1)
-        terms = (gs_sixth, gs_inv, in_range)
+        terms = nvfp4_spec.tensor_terms(CuteF32, factor)
     elif cutlass.const_expr(cfg.quant.factor_op == "mul_rcp"):
         terms = CuteF32.div(Float32(1.0), factor)
     elif cutlass.const_expr(cfg.quant.factor_op == "div"):

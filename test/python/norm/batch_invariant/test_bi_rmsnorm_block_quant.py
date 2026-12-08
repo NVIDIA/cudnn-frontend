@@ -7,7 +7,8 @@ The graph is ``rmsnorm`` (optionally after a residual add), an optional ``mul`` 
 ``block_scale_quantize`` along the last axis. The codes and scale bytes are those of the batch-invariant quantizer
 classes (``nvfp4.quant``, ``mxfp4.quant``, ``mxfp8.quant``) over Y in its declared dtype, so every check compares the
 fused graph byte for byte, padding of the 128x4 scale layout included, with the RMSNorm class's exact Y quantized by
-the standalone quantizers of ``cudnn.ops``.
+the standalone quantizers of ``cudnn.ops``. Replays, batch invariance, training against inference, row counts through
+overrides and the known bytes of the block-scaled graphs run in the determinism harness (``test_bi_rmsnorm_determinism.py``).
 """
 
 import pytest
@@ -84,54 +85,23 @@ def test_bf16_leaf_and_y_output(bi_device, recipe, global_scale):
     assert_bitwise({k: fused[k] for k in ("q", "sf")}, quantize_blocks(unfused["y"], recipe, "128x4", global_scale=global_scale), "fused vs quantized Y")
 
 
-@pytest.mark.parametrize("gs", [1.0, 2.0**-7, 448.0 * 6 / 3.5, 1e5, 2.0**100, 2.0**110, 2.0**-110])
+#: NVFP4 global scales bound at execute: an ordinary one and one that saturates every scale byte (L0), then scales far
+#: from one, including one whose scale bytes all flush to zero (L1, ``test_bi_rmsnorm_quant_sweeps.py``).
+GLOBAL_SCALES = [448.0 * 6 / 3.5, 2.0**110, 1.0, 2.0**-7, 1e5, 2.0**100, 2.0**-110]
+
+
+@pytest.mark.parametrize("gs", GLOBAL_SCALES[:2])
 def test_global_scale_values(bi_device, gs):
-    """The NVFP4 global scale is read at execute: one plan quantizes with every bound value, saturating ones included,
-    and scales whose reciprocal leaves ``[2^-100, 2^100]``, which the kernel encodes with ``div.rn`` itself."""
-    x, w = _inputs(ROWS, 2048, torch.bfloat16, 31, bi_device)
+    """The NVFP4 global scale is read at execute: one plan quantizes with every bound value (the encode-scale table is
+    filled from it), saturating ones included."""
+    check_global_scale(bi_device, gs)
+
+
+def check_global_scale(device, gs):
+    """The codes and scale bytes of one plan, bound to the NVFP4 global scale ``gs``, against the exact model."""
+    x, w = _inputs(ROWS, 2048, torch.bfloat16, 31, device)
     run = build_block_quant(x, w, recipe="nvfp4")[1]
     assert_bitwise(run(gs=gs), exact_block_quant(x, w, recipe="nvfp4", gs=gs, training=False), f"gs {gs}")
-
-
-def test_in_range_reciprocal_is_div_rn(bi_device):
-    """The kernel's reciprocal of the NVFP4 encode scale has the bits of ``div.rn(1, d)`` for every FP32 ``d`` with
-    ``|d|`` in ``[2^-125, 2^125)``, and at ``d = +0`` the value that ``fmin(., FLT_MAX)`` turns into FLT_MAX."""
-    import cutlass
-    import cutlass.cute as cute
-    from cutlass import Float32, Int32, Int64
-
-    from cudnn.norm.batch_invariant.kernel import RN, _reciprocal
-
-    @cute.kernel
-    def kernel(first: Int32, sign: Int32, ref_addr: Int64, got_addr: Int64, n: Int32):
-        tid, _, _ = cute.arch.thread_idx()
-        bid, _, _ = cute.arch.block_idx()
-        i = bid * 256 + tid
-        if i < n:
-            d = cutlass.Vector.from_elements((Int32((first + i) | sign),), Int32).bitcast(Float32)[0]
-            ref = cute.make_tensor(cute.make_ptr(Float32, ref_addr, cute.AddressSpace.gmem), cute.make_layout(n))
-            got = cute.make_tensor(cute.make_ptr(Float32, got_addr, cute.AddressSpace.gmem), cute.make_layout(n))
-            ref[i] = cute.math.div(Float32(1.0), d, rounding=RN)
-            got[i] = _reciprocal(d)
-
-    @cute.jit
-    def launch(first: Int32, sign: Int32, ref_addr: Int64, got_addr: Int64, n: Int32):
-        kernel(first, sign, ref_addr, got_addr, n).launch(grid=[(n + 255) // 256, 1, 1], block=[256, 1, 1])
-
-    chunk = 1 << 26
-    ref = torch.empty(chunk, dtype=torch.float32, device=bi_device)
-    got = torch.empty(chunk, dtype=torch.float32, device=bi_device)
-    run = cute.compile(launch, Int32(0), Int32(0), Int64(ref.data_ptr()), Int64(got.data_ptr()), Int32(chunk))
-    begin, end = (127 - 125) << 23, (127 + 125) << 23
-    for sign in (0, -(1 << 31)):
-        for first in range(begin, end, chunk):
-            n = min(chunk, end - first)
-            run(Int32(first), Int32(sign), Int64(ref.data_ptr()), Int64(got.data_ptr()), Int32(n))
-            mismatched = (ref[:n].view(torch.int32) != got[:n].view(torch.int32)).sum().item()
-            assert mismatched == 0, f"{mismatched} reciprocals differ from div.rn from bits {first | (sign & 0xFFFFFFFF):#x}"
-    run(Int32(0), Int32(0), Int64(ref.data_ptr()), Int64(got.data_ptr()), Int32(1))
-    top = torch.tensor(torch.finfo(torch.float32).max, device=bi_device)
-    assert torch.equal(torch.fmin(got[:1], top), torch.fmin(ref[:1], top))
 
 
 @pytest.mark.parametrize("recipe,global_scale", [pytest.param("nvfp4", True, id="nvfp4-gs"), pytest.param("mxfp8", False, id="mxfp8")])
@@ -141,21 +111,6 @@ def test_residual_add(bi_device, recipe, global_scale):
     r = adversarial(ROWS, 4096, torch.bfloat16, 43, bi_device)
     got = build_block_quant(x, w, recipe=recipe, global_scale=global_scale, residual=r, training=True)[1]()
     assert_bitwise(got, exact_block_quant(x, w, recipe=recipe, global_scale=global_scale, residual=r), f"add + RMSNorm + {recipe}")
-
-
-@pytest.mark.parametrize("layout", ["128x4", "linear"])
-def test_rows_are_batch_invariant(bi_device, layout):
-    """A row's codes and scale bytes do not depend on the rows around it: reordered, duplicated and truncated batches
-    and changed neighbours give the row's bytes, in either scale layout."""
-    x, w = _inputs(ROWS, 4096, torch.bfloat16, 51, bi_device)
-    full = exact_block_quant(x, w, layout="linear", training=False)
-    for index in ([129, 0, 129, 134, 17], slice(129, 130), slice(0, 64)):
-        rows = x[index]
-        got = build_block_quant(rows, w, layout=layout)[1]()
-        expected = exact_block_quant(rows, w, layout=layout, training=False)
-        assert_bitwise(got, expected, f"rows {index}")
-        linear = got if layout == "linear" else build_block_quant(rows, w, layout="linear")[1]()
-        assert torch.equal(linear["q"], full["q"][index]) and torch.equal(linear["sf"].view(-1, 256), full["sf"].view(ROWS, 256)[index])
 
 
 def test_overrides(bi_device):
@@ -168,6 +123,92 @@ def test_overrides(bi_device):
     # The scale bytes must follow X's row count: kept at the declared rows, they no longer describe the rows written.
     with pytest.raises(ValueError, match="row count"):
         run(64, keep_sf=True)
+
+
+def _batched_quantize(sf_strides, override=False):
+    """MXFP8 of a ``[2, 128, 128]`` X, its scale bytes ``[2, 128, 4]`` in the 128x4 layout at ``sf_strides``: the built
+    graph and its tensors."""
+    graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT, is_override_shape_enabled=override)
+    xt = graph.tensor(name="X", dim=[2, 128, 128], stride=[128 * 128, 128, 1], data_type=torch.bfloat16)
+    wt = graph.tensor(name="W", dim=[1, 1, 128], stride=[128, 128, 1], data_type=torch.bfloat16)
+    eps = graph.tensor_like(torch.full((1, 1, 1), 1e-6), name="epsilon")
+    y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=xt, scale=wt, bias=None, epsilon=eps)
+    q, sf = graph.block_scale_quantize(y, block_size=32)
+    q.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3)
+    sf.set_output(True).set_data_type(cudnn.data_type.FP8_E8M0).set_reordering_type(cudnn.tensor_reordering.F8_128x4)
+    sf.set_dim([2, 128, 4]).set_stride(sf_strides)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    graph.build([cudnn.heur_mode.A])
+    return graph, (xt, wt, eps, q, sf)
+
+
+def test_scale_bytes_override_must_stay_packed(bi_device):
+    """The kernel lays the 128x4 tiles over the flattened rows, so an override that sets the scale bytes' planes apart
+    is rejected rather than written as if packed."""
+    graph, (xt, wt, eps, q, sf) = _batched_quantize([512, 4, 1], override=True)
+    x, w = _inputs(256, 128, torch.bfloat16, 65, bi_device)
+    sf_buf = torch.full((2048,), 0x5A, dtype=torch.uint8, device=bi_device)
+    pack = {
+        xt: x.view(2, 128, 128),
+        wt: w.view(1, 1, 128),
+        eps: torch.full((1, 1, 1), 1e-6),
+        q: torch.empty(2, 128, 128, dtype=torch.float8_e4m3fn, device=bi_device),
+        sf: sf_buf,
+    }
+    overrides = dict(override_uids=[sf.get_uid()], override_shapes=[[2, 128, 4]], override_strides=[[1024, 4, 1]])
+    with pytest.raises(ValueError, match="packed by row"):
+        graph.execute(pack, torch.empty(0, dtype=torch.uint8, device=bi_device), **overrides)
+    assert (sf_buf == 0x5A).all(), "the rejected execute wrote scale bytes"
+
+
+#: The probe of :func:`test_scale_padding_index_is_64_bit`: two CTAs of the 128x4 padding pass, launched as the last of
+#: a grid of 2^31 threads and more, for 129 rows (one row of real scale bytes in the last tile).
+_PADDING_PROBE = """
+import sys
+import torch
+import cutlass, cutlass.cute as cute
+from cutlass import Int32, Int64
+from cudnn.norm.batch_invariant._spec import QuantEpilogue
+from cudnn.norm.batch_invariant.kernel import _zero_sf_padding, build
+
+device = int(sys.argv[1])
+torch.cuda.set_device(device)
+_, compiled = build(129, 128, "bf16", "bf16", "fp32", False, device, quant=QuantEpilogue("mx", "e4m3", "", "fp32"), store_y=False, sf_layout="128x4")
+cfg = compiled.config
+
+
+@cute.kernel
+def kernel(sf_addr: Int64, rows: Int32, first: Int32, ctas: Int32):
+    tid, _, _ = cute.arch.thread_idx()
+    bid, _, _ = cute.arch.block_idx()
+    sf = cute.make_ptr(cutlass.Uint8, sf_addr, cute.AddressSpace.gmem, assumed_align=16)
+    _zero_sf_padding(cfg, sf, rows, first + bid, tid, ctas)
+
+
+@cute.jit
+def launch(sf_addr: Int64, rows: Int32, first: Int32, ctas: Int32):
+    kernel(sf_addr, rows, first, ctas).launch(grid=[2, 1, 1], block=[cfg.cta_threads, 1, 1])
+
+
+sf = torch.full((2 * 128 * 4,), 0x5A, dtype=torch.uint8, device=device)
+ctas = (1 << 31) // cfg.cta_threads + 2
+launch(Int64(sf.data_ptr()), Int32(129), Int32(ctas - 2), Int32(ctas))
+torch.cuda.synchronize()
+assert (sf == 0x5A).all(), "CTAs past the padding items wrote scale bytes"
+"""
+
+
+def test_scale_padding_index_is_64_bit(bi_device, tmp_path):
+    """The grid zeroes the 128x4 padding with one item per thread of the whole grid; at 2^31 threads and more the item
+    and its stride must not wrap, or the pass writes before the scale bytes. The probe runs in a fresh process, so that
+    a stray write cannot fault this one (from a file: the DSL compiles a kernel from its source)."""
+    import subprocess
+    import sys
+
+    probe = tmp_path / "padding_probe.py"
+    probe.write_text(_PADDING_PROBE)
+    run = subprocess.run([sys.executable, str(probe), str(bi_device.index)], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr[-2000:]
 
 
 def test_head_views(bi_device):
@@ -185,19 +226,6 @@ def test_placements_compute_the_class(bi_device, recipe, residual):
     """Placements that stage rows, read them back from shared memory (with the residual add, the sum the fold wrote
     over the staged X), and hold several rows per warp or per CTA give the bytes of the standalone quantizer."""
     assert_placements(bi_device, ROWS, 4096, torch.bfloat16, staging_placements, residual=residual, quant=recipe)
-
-
-@pytest.mark.parametrize("recipe,global_scale", RECIPES[:1] + RECIPES[2:])
-def test_known_bytes(bi_device, recipe, global_scale):
-    """The codes and scale bytes of a fixed input match the committed golden of this runtime."""
-    from pathlib import Path
-
-    from determinism_utils import assert_golden
-
-    x, w = _inputs(37, 4096, torch.bfloat16, 71, bi_device)
-    out = assert_replays(build_block_quant(x, w, recipe=recipe, global_scale=global_scale, training=True)[1])
-    assert_bitwise(out, exact_block_quant(x, w, recipe=recipe, global_scale=global_scale), "exact model")
-    assert_golden(f"batch_invariant_rmsnorm_{recipe}_bf16_h4096_training", {"x": x, "w": w}, out, baseline_dir=Path(__file__).with_name("goldens"))
 
 
 def _declined_graph(case):
@@ -231,6 +259,13 @@ def test_unsupported_block_quantization_raises(bi_device, case):
         graph.build([cudnn.heur_mode.A])
 
 
+def test_pitched_scale_bytes_are_declined(bi_device):
+    """Scale bytes in the 128x4 layout are tiled over the flattened rows; a declaration that sets a batch's planes apart
+    is declined rather than written as if packed."""
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="packed by row"):
+        _batched_quantize([1024, 4, 1])
+
+
 def test_head_major_linear_scale_bytes_are_declined(bi_device):
     """Linear scale bytes of QK-norm heads are rows ``token * heads + head`` of ``hidden / block`` bytes, packed; a
     declaration that orders them by head first is declined rather than written in the packed order."""
@@ -245,7 +280,7 @@ def test_head_major_linear_scale_bytes_are_declined(bi_device):
     q.set_output(True).set_data_type(cudnn.data_type.FP4_E2M1)
     sf.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3).set_dim([tokens, heads, nb]).set_stride([nb, tokens * nb, 1])
     graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
-    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="packed linear scale bytes"):
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="packed by row"):
         graph.build([cudnn.heur_mode.A])
 
 

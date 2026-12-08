@@ -139,13 +139,11 @@ def _assert_block_placements(device, rows, hidden, dtype, choose_placements, rec
     from determinism_utils import assert_bitwise
 
     from cudnn.norm.batch_invariant._schedule import part_for
-    from cudnn.norm.batch_invariant._spec import QuantEpilogue
     from cudnn.norm.batch_invariant.kernel import build as build_kernel
     from cudnn.quantize.batch_invariant.layout import sf_numel
 
-    block, code_dtype, _ = BLOCK_RECIPES[recipe]
-    fmt = "e2m1" if code_dtype == cudnn.data_type.FP4_E2M1 else "e4m3"
-    quant = QuantEpilogue("nvfp4" if recipe == "nvfp4" else "mx", fmt, "mul" if recipe == "nvfp4" else "", "fp32")
+    block = BLOCK_RECIPES[recipe][0]
+    quant = block_epilogue(recipe)
     tag = TAGS[dtype]
     x = adversarial(rows, hidden, dtype, 41, device)
     w = weight(hidden, dtype, 42, device)
@@ -471,6 +469,15 @@ BLOCK_RECIPES = {
     "mxfp4": (32, cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E8M0),
     "mxfp8": (32, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E8M0),
 }
+
+
+def block_epilogue(recipe):
+    """The class's quantization (``_spec.QuantEpilogue``) of the block-scaled graph of ``recipe``, a key of
+    ``BLOCK_RECIPES``, with a virtual FP32 Y (NVFP4 after the global scale's ``mul``)."""
+    from cudnn.norm.batch_invariant._spec import QuantEpilogue
+
+    fmt = "e2m1" if BLOCK_RECIPES[recipe][1] == cudnn.data_type.FP4_E2M1 else "e4m3"
+    return QuantEpilogue("nvfp4" if recipe == "nvfp4" else "mx", fmt, "mul" if recipe == "nvfp4" else "", "fp32")
 
 
 def build_block_quant(

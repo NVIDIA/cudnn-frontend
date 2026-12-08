@@ -287,6 +287,8 @@ def _match_quantization(facts, operands: dict) -> Optional[_Quantized]:
             raise NotImplementedError(f"{NAME} applies the reciprocal of a scale to Y only by a mul")
         if epilogue.reciprocal_t.get_data_type() != data_type.FLOAT:
             raise NotImplementedError(f"{NAME} requires the reciprocal of the scale to be FP32, got {epilogue.reciprocal_t.get_data_type()}")
+        if not epilogue.reciprocal_t.is_virtual:
+            raise NotImplementedError(f"{NAME} forms the reciprocal of the scale in the kernel and writes no reciprocal output; declare it virtual")
     return _Quantized(QuantEpilogue("tensor", fmt, op, _leaf_dtype(y, operands)), factor)
 
 
@@ -357,21 +359,20 @@ def _leaf_dtype(y, operands: dict) -> str:
 
 def _check_scale_bytes(sf, x, hidden: int, block: int) -> None:
     """Raise unless the rows the quantize scales are the norm's rows (X's last axis is the whole normalized axis) and the
-    scale bytes are declared with the dims a ``block_scale_quantize`` infers, ``hidden / block`` per row: packed in the
-    linear layout, while the 128x4 layout orders the bytes itself."""
+    scale bytes are declared with the dims a ``block_scale_quantize`` infers, ``hidden / block`` per row, packed by row:
+    the kernel lays out the bytes, linear or in 128x4 tiles, over the flattened rows."""
     if x.get_dim()[-1] != hidden:
         raise NotImplementedError(f"{NAME} quantizes blocks of rows normalized over X's last axis alone, got X dims {list(x.get_dim())} over {hidden} elements")
     expected = [*x.get_dim()[:-1], hidden // block]
     if list(sf.get_dim()) != expected:
         raise NotImplementedError(f"{NAME} requires scale dims {expected} for X dims {list(x.get_dim())}, got {list(sf.get_dim())}")
-    linear = sf.reordering_type in (None, tensor_reordering.NONE)
-    if linear and not _packed_rows(_row_layout(sf.get_dim(), sf.get_stride(), expected[-1], "scale bytes"), expected[-1]):
-        raise NotImplementedError(f"{NAME} requires packed linear scale bytes, got strides {list(sf.get_stride())}")
+    if not _packed_rows(_row_layout(sf.get_dim(), sf.get_stride(), expected[-1], "scale bytes"), expected[-1]):
+        raise NotImplementedError(f"{NAME} requires scale bytes packed by row, got strides {list(sf.get_stride())}")
 
 
 def _packed_rows(layout: RowLayout, width: int) -> bool:
-    """Whether row ``r`` of ``layout`` (row ``t * heads + h`` for token ``t`` and head ``h``) starts at ``r * width``,
-    as the kernel writes linear scale bytes."""
+    """Whether row ``r`` of ``layout`` (row ``t * heads + h`` for token ``t`` and head ``h``) starts at ``r * width``:
+    the flattened rows the kernel lays scale bytes out over."""
     return (layout.heads == 1 or layout.head_stride == width) and (layout.tokens == 1 or layout.token_stride == layout.heads * width)
 
 
@@ -547,6 +548,12 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         for tensor, what in ((op.scale, "scale"), (op.eps, "epsilon"), (op.factor, "scale of the quantized Y")):
             if tensor is not None and pack.index_of(tensor) in pack.overridden:
                 raise ValueError(f"{NAME}: the {what} takes no shape override")
+        # Every other override must reach an operand the plan reads its rows from; a bound tensor the plan does not
+        # address (a virtual Y the kernel never writes) would otherwise drop its override silently.
+        addressed = {pack.index_of(t) for t in (*op.operands.values(), op.rstd, op.sf) if t is not None}
+        for index in pack.overridden:
+            if index not in addressed:
+                raise ValueError(f"{NAME}: tensor UID {pack.uids[index]} is not addressed by this plan and takes no shape override")
         layouts = {what: self._overridden_heads(pack, tensor, what) or op.layouts[what] for what, tensor in op.operands.items()}
         rows = layouts["X"].rows
         for what, lay in layouts.items():
@@ -562,8 +569,8 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         if op.sf is not None:
             width = op.hidden // op.quant.block
             scales = self._overridden_rows(pack, op.sf, width, "scale bytes") or RowLayout(op.rows, 1, width, width)
-            if op.sf_layout == "linear" and not _packed_rows(scales, width):
-                raise ValueError(f"{NAME} requires packed linear scale bytes, got (tokens, heads, strides) {scales}")
+            if not _packed_rows(scales, width):
+                raise ValueError(f"{NAME} requires scale bytes packed by row, got (tokens, heads, strides) {scales}")
             if scales.rows != rows:
                 raise ValueError(f"{NAME}: the scale bytes must have the row count of X, {rows}, got {scales.rows}")
         reason = _geometry_error(layouts, op.hidden, op.vector)

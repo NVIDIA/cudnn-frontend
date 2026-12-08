@@ -92,32 +92,45 @@ def test_matches_the_exact_model(bi_device, hidden, dtype, fmt, op, leaf):
     check_exact_model(bi_device, hidden, dtype, fmt, op, leaf)
 
 
-@pytest.mark.parametrize("scale_value", [1.0, 2.0**-9, 3.0e5, 7.0e-3])
+#: Scales bound at execute: one in range and one that saturates most codes (L0), then a power of two and one that
+#: flushes codes toward zero (L1, ``test_bi_rmsnorm_quant_sweeps.py``).
+SCALE_VALUES = [1.0, 3.0e5, 2.0**-9, 7.0e-3]
+
+
+@pytest.mark.parametrize("scale_value", SCALE_VALUES[:2])
 def test_scale_values(bi_device, scale_value):
     """The scale is read at execute: one plan quantizes with every bound value, including scales that saturate most
     codes and scales that flush them toward zero."""
-    x, w = _inputs(ROWS, 1024, torch.bfloat16, 21, bi_device)
+    check_scale_value(bi_device, scale_value)
+
+
+def check_scale_value(device, scale_value):
+    """The codes of one ``div`` plan, bound to ``scale_value``, against the exact model."""
+    x, w = _inputs(ROWS, 1024, torch.bfloat16, 21, device)
     run = build_quant(x, w, op="div")[1]
     assert_bitwise(run(scale_value=scale_value), exact_quant(x, w, op="div", scale_value=scale_value, training=False), f"scale {scale_value}")
 
 
-def check_division_codes(device, fmt):
-    """Every code of ``div(Y, s)`` is that of ``div.rn`` over millions of adversarial values, under scales across the
-    range (normal, power of two, out of range, subnormal)."""
+#: Scales of the division-code check: in range (the reciprocal's quotient, ``div.rn`` near a code boundary) and outside
+#: ``[2^-126, 2^126]`` (``div.rn`` throughout) first (L0), then powers of two, subnormal and other values (L1).
+DIVISION_SCALES = [0.37, 2.0**127, 1.0, 3.0, 2.0**-9, 1.0 / 3.0, 7.5e-3, 6.1e4, 2.0**30 * 1.7, 2.0**-30 * 1.3, 2.0**-126, 2.0**126, 2.0**-127 * 1.5]
+
+
+def check_division_codes(device, fmt, scales=DIVISION_SCALES):
+    """Every code of ``div(Y, s)`` is that of ``div.rn`` over millions of adversarial values, under each of ``scales``."""
     rows, hidden = 512, 8192
     x, w = _inputs(rows, hidden, torch.bfloat16, 91, device)
     run = build_quant(x, w, fmt=fmt, op="div")[1]
     y, _ = exact(x, w, out_dtype=torch.float32)
-    scales = [0.37, 1.0, 3.0, 2.0**-9, 1.0 / 3.0, 7.5e-3, 6.1e4, 2.0**30 * 1.7, 2.0**-30 * 1.3, 2.0**-126, 2.0**126, 2.0**127, 2.0**-127 * 1.5]
     for s in scales:
         assert_bitwise(run(scale_value=s), {"q": quantize_tensor(y, fmt, "div", s)}, f"{fmt} scale {s}")
 
 
-def test_division_codes_across_scales(bi_device):
+def test_division_codes(bi_device):
     """The kernel encodes ``div(Y, s)`` from the reciprocal's quotient and takes ``div.rn`` where the quotient's
     neighbourhood spans two codes, or the scale lies outside [2^-126, 2^126]: every E4M3 code is that of ``div.rn``
-    (E5M2 in the L1 sweep)."""
-    check_division_codes(bi_device, "e4m3")
+    under a scale of each path (every scale and E5M2 in the L1 sweep)."""
+    check_division_codes(bi_device, "e4m3", DIVISION_SCALES[:2])
 
 
 @pytest.mark.parametrize("leaf", [torch.bfloat16, torch.float32])
@@ -206,18 +219,59 @@ def _declined_graph(case, device):
         q = graph.div(a=st, b=y)
     elif case == "bf16-reciprocal":
         q = graph.mul(a=y, b=graph.reciprocal(input=st).set_data_type(cudnn.data_type.BFLOAT16))
+    elif case == "reciprocal-output":
+        q = graph.mul(a=y, b=graph.reciprocal(input=st).set_output(True).set_data_type(cudnn.data_type.FLOAT))
     else:
         q = graph.mul(a=y, b=st)
     q.set_output(True).set_data_type(torch.bfloat16 if case == "bf16-output" else torch.float8_e4m3fn)
     return graph
 
 
-@pytest.mark.parametrize("case", ["per-channel-scale", "bf16-scale", "host-scale", "y-divides", "bf16-reciprocal", "bf16-output"])
+@pytest.mark.parametrize("case", ["per-channel-scale", "bf16-scale", "host-scale", "y-divides", "bf16-reciprocal", "reciprocal-output", "bf16-output"])
 def test_unsupported_quantization_raises(bi_device, case):
+    """Declined with the engine's reason; a reciprocal the graph outputs is declined because the kernel forms it in
+    registers and writes no output for it."""
     graph = _declined_graph(case, bi_device)
     graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="batch_invariant_rmsnorm"):
         graph.build([cudnn.heur_mode.A])
+
+
+def test_a_scale_the_norm_produces_is_declined(bi_device):
+    """A one-row training graph's inverse RMS is a one-element FP32 tensor, but the norm writes it: Y scaled by it is
+    not the quantization of an external scale, and no frontend norm engine builds the graph."""
+    graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    xt = graph.tensor(name="X", dim=[1, 128], stride=[128, 1], data_type=torch.bfloat16)
+    wt = graph.tensor(name="W", dim=[1, 128], stride=[128, 1], data_type=torch.bfloat16)
+    eps = graph.tensor_like(torch.full((1, 1), 1e-6), name="epsilon")
+    y, inv = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.TRAINING, input=xt, scale=wt, bias=None, epsilon=eps)
+    inv.set_output(True).set_data_type(torch.float32).set_dim([1, 1]).set_stride([1, 1])
+    q = graph.mul(a=y, b=inv)
+    q.set_output(True).set_data_type(torch.float8_e4m3fn)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        graph.build([cudnn.heur_mode.A])
+
+
+def test_an_override_the_plan_cannot_honor_is_rejected(bi_device):
+    """A bound virtual Y is not addressed by the plan, which writes only Q: an override of its shape is rejected rather
+    than dropped."""
+    x, w = _inputs(5, 256, torch.bfloat16, 77, bi_device)
+    graph, _ = build_quant(x, w, op="mul", override=True)
+    norm, quant = graph.nodes
+    y = quant.inputs["IN_0"]
+    pack = {
+        norm.inputs["input"]: x,
+        norm.inputs["scale"]: w.view(1, -1),
+        norm.inputs["epsilon"]: torch.full((1, 1), 1e-6),
+        quant.inputs["IN_1"]: torch.full((1, 1), 0.37, device=bi_device),
+        quant.outputs["OUT_0"]: fp8_buffer((5, 256), "e4m3", bi_device),
+        y: torch.empty(5, 256, device=bi_device),
+    }
+    with pytest.raises(ValueError, match="takes no shape override"):
+        graph.execute(
+            pack, torch.empty(0, dtype=torch.uint8, device=bi_device), override_uids=[y.get_uid()], override_shapes=[[2, 256]], override_strides=[[256, 1]]
+        )
 
 
 def test_without_the_note_no_frontend_engine_serves_the_quantization(bi_device):

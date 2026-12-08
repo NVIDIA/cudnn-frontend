@@ -253,7 +253,11 @@ def _add_graph_fp32(x, residual, w, y, eps):
 
 
 def _check_block_rows(x, residual, w, scale, eps, recipe):
-    """``_check_rows`` for a block-scaled graph, on copies: the codes (and the sum with a residual) of sampled rows."""
+    """``_check_rows`` for a block-scaled graph, on copies: the codes, the scale bytes of the sampled rows (unswizzled
+    from the 128x4 layout) and, with a residual, the sum."""
+    from cudnn.quantize.batch_invariant.layout import unswizzle_sf
+
+    block = _BLOCK[recipe][0]
     rows = torch.linspace(0, x.shape[0] - 1, min(x.shape[0], 16)).long().unique().to(x.device)
     results = []
     for index in (slice(None), rows):
@@ -261,24 +265,25 @@ def _check_block_rows(x, residual, w, scale, eps, recipe):
         rs = residual[index].clone() if residual is not None else None
         q = _block_buffers(xs, recipe)
         _block_graph(xs, rs, w, q, scale, eps, True, recipe)[1]()
-        results.append((q[0], rs))
+        results.append((q[0], unswizzle_sf(q[1], xs.shape[0], xs.shape[1], block), rs))
     torch.cuda.synchronize()
-    (q_full, r_full), (q_alone, r_alone) = results
-    pairs = [(q_alone, q_full[rows])] + ([(r_alone, r_full[rows])] if residual is not None else [])
+    (q_full, sf_full, r_full), (q_alone, sf_alone, r_alone) = results
+    pairs = [(q_alone, q_full[rows]), (sf_alone, sf_full[rows])] + ([(r_alone, r_full[rows])] if residual is not None else [])
     for got, ref in pairs:
         if not torch.equal(got, ref.contiguous()):
             raise RuntimeError("cudnn_bi is not batch invariant: rows run as their own batch differ from the full batch")
 
 
-def _check_quant_rows(x, residual, w, scale, eps):
-    """``_check_rows`` for the quantized graph, on copies: compares the codes (and the sum with a residual)."""
+def _check_quant_rows(x, residual, w, scale, eps, op):
+    """``_check_rows`` for the quantized graph applying the scale by ``op``, on copies: compares the codes (and the sum
+    with a residual)."""
     rows = torch.linspace(0, x.shape[0] - 1, min(x.shape[0], 16)).long().unique().to(x.device)
     results = []
     for index in (slice(None), rows):
         xs = x[index].clone()  # a copy even of the whole batch: the residual is updated in place
         rs = residual[index].clone() if residual is not None else None
         q = torch.empty(xs.shape, dtype=torch.float8_e4m3fn, device=x.device)
-        _quant_graph(xs, rs, w, q, scale, eps, batch_invariant=True)[1]()
+        _quant_graph(xs, rs, w, q, scale, eps, batch_invariant=True, op=op)[1]()
         results.append((q, rs))
     torch.cuda.synchronize()
     (q_full, r_full), (q_alone, r_alone) = results
@@ -426,7 +431,7 @@ def main():
                     if args.quant in _BLOCK:
                         _check_block_rows(x, r_all[:rows] if args.residual else None, w, scale, args.eps, args.quant)
                     elif args.quant:
-                        _check_quant_rows(x, r_all[:rows] if args.residual else None, w, scale, args.eps)
+                        _check_quant_rows(x, r_all[:rows] if args.residual else None, w, scale, args.eps, args.fp8_op)
                     elif args.residual:
                         _check_add_rows(x, r_all[:rows], w, args.eps)
                     else:

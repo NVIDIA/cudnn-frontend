@@ -49,7 +49,7 @@ from dataclasses import dataclass, replace
 from typing import Dict, Optional
 
 from ._knobs import CLUSTERS, ROWS_PER_CTA, Knobs, stageable, staged_bytes, well_formed
-from ._spec import CTA_LANES, ELEMENT_BYTES, RmsNormClass
+from ._spec import CTA_LANES, ELEMENT_BYTES, SCALE_TABLE_ENTRIES, RmsNormClass
 
 
 @dataclass(frozen=True)
@@ -128,9 +128,11 @@ RESIDUAL_DIRECT_WAVES = 16
 
 
 def shared_bytes(knobs: Knobs, cls: RmsNormClass) -> int:
-    """Shared memory of one CTA: the staged row-group buffers and the double-buffered group sums."""
+    """Shared memory of one CTA: the staged row-group buffers, the double-buffered group sums and, under a block-scaled
+    quantization, the table of encode scales."""
     groups = 2 * knobs.rows_per_cta * cls.groups * 4 if cls.groups > 1 else 0
-    return staged_bytes(knobs, cls) + groups
+    table = SCALE_TABLE_ENTRIES * 4 if cls.quant is not None and cls.quant.block else 0
+    return staged_bytes(knobs, cls) + groups + table
 
 
 def resident_ctas(knobs: Knobs, cls: RmsNormClass, part: Part) -> int:

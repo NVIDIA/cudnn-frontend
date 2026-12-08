@@ -333,9 +333,10 @@ use the usual `rmsnorm_backward` graph with the saved `INV_VARIANCE` and does no
 spread over a thread-block cluster of up to 16 CTAs, and a wide row of a short launch may be too; the cluster size is
 chosen like the rest of the placement and does not change the bits.
 
-The engine accepts FP32, FP16 or BF16 input, scale and output. A row of more than 65536 elements takes at least one
-CTA per 65536 elements, rounded up to a power of two, and a cluster has at most 16 CTAs, or as many as the device
-co-schedules if fewer; a row that needs a larger cluster than the device runs is not supported. The normalized axes
+The engine accepts FP32, FP16 or BF16 input, scale and Y; the quantizing graphs below also write FP8 and FP4 outputs.
+A row of more than 65536 elements takes at least one CTA per 65536 elements, rounded up to a power of two, and a
+cluster has at most 16 CTAs, or as many as the device co-schedules if fewer; a row that needs a larger cluster than
+the device runs is not supported. The normalized axes
 must be packed and trailing. The row axes must collapse to one row stride, so rows may be slices of wider rows, such
 as the first 512 elements of rows of 576 (`stride=[576, 1]`), or to a token stride and a head stride, as in a
 `[tokens, heads, head_dim]` view of the query or key heads of a fused QKV projection (QK-norm). Y may have other row
@@ -399,10 +400,12 @@ g.execute({x: x_buf, residual: r_buf, h: r_buf, w: w_buf, eps: eps_cpu, y: x_buf
 
 The engine also quantizes Y to FP8 in the same kernel, with or without the residual add. The graph applies a pointwise
 `mul` or `div` of Y by a one-element FP32 device tensor `s`, or a `mul` of Y by `reciprocal(s)`, and declares that
-output FP8_E4M3 or FP8_E5M2; a Y declared FP8 itself is quantized without a scale. Each code is
-`cvt.rn.satfinite(op(y, s))`, where `op` is the correctly rounded `mul` or `div`, or for the reciprocal
-`mul.rn(y, div.rn(1, s))`, and the conversion rounds to nearest even and saturates to the largest finite value. The correctly rounded `div` is slower than
-the other forms, because the kernel checks every quotient against the rounding boundaries of its code. The value
+output FP8_E4M3 or FP8_E5M2; a Y declared FP8 itself is quantized without a scale. `s` is an input of the graph, not a
+tensor a node computes (such as the inverse RMS), and the reciprocal is virtual: the kernel forms it and writes no
+output for it. Each code is `cvt.rn.satfinite(op(y, s))`, where `op` is the correctly rounded `mul` or `div`, or for
+the reciprocal `mul.rn(y, div.rn(1, s))`, and the conversion rounds to nearest even and saturates to the largest finite
+value. The correctly rounded `div` is slower than the other forms, because the kernel checks every quotient against
+the rounding boundaries of its code. The value
 quantized is Y rounded to the dtype the graph declares for it: a virtual Y takes the graph's intermediate dtype, so with
 `intermediate_data_type=FLOAT` the unrounded FP32 Y is quantized. Y may also be a graph output; Q then quantizes the Y
 written. Either way the codes are those of the same quantization applied to the batch-invariant RMSNorm graph's Y, and
@@ -437,12 +440,13 @@ or without the residual add:
 
 The codes and scale bytes are bit for bit those of the batch-invariant quantizers `cudnn.ops.nvfp4_quantize_forward(Y,
 gs)`, `mxfp4_quantize_forward(Y)` and `mxfp8_quantize_forward(Y)` applied to the batch-invariant RMSNorm graph's Y, in
-its declared dtype as above: the NVFP4 recipe applies `gs` once, inside the block scale chain, rather than rounding
-`Y * gs` first, so the codes decode as `q * sf / gs`; without the `mul`, `gs` is 1. The scale bytes are linear
-(declared with the dims `block_scale_quantize` infers, `[..., hidden / block_size]`, packed) or, with the F8_128x4
-reordering type, in the 128x4 layout with rows padded to 128 and columns to 4, every padding byte written as zero; the
-buffer bound to them must hold the padded size. Each row of X (each head, for QK-norm head views) is a row of the
-scale layout.
+its declared dtype as above. In these graphs the `mul` before an NVFP4 quantize is the quantizer's global scale, not
+a product the graph rounds: the recipe applies `gs` once, inside the block scale chain, so the scale bytes can differ
+from those of quantizing the FP32 product `Y * gs`, and the codes decode as `q * sf / gs`. `gs` is a positive, finite input of the graph; without the `mul`, `gs` is 1. The scale bytes
+are declared with the dims `block_scale_quantize` infers, `[..., hidden / block_size]`, packed by row, and laid out
+over the flattened rows: linear, or, with the F8_128x4 reordering type, in the 128x4 layout with rows padded to 128 and
+columns to 4, every padding byte written as zero; the buffer bound to them must hold the padded size. Each row of X
+(each head, for QK-norm head views) is a row of the scale layout.
 
 ```python
 # q, sf = nvfp4(rmsnorm(x) * w, gs)

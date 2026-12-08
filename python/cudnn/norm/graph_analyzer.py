@@ -410,6 +410,11 @@ def _consumers(nodes: list, tensor: Any) -> list:
     return [n for n in nodes if any(t is tensor for t in (getattr(n, "inputs", {}) or {}).values())]
 
 
+def _producers(nodes: list, tensor: Any) -> list:
+    """The nodes of ``nodes`` that write ``tensor``."""
+    return [n for n in nodes if any(t is tensor for t in (getattr(n, "outputs", {}) or {}).values())]
+
+
 def _pointwise_mode(node: Any) -> Optional[str]:
     """The lower-cased mode of a pointwise node, or None for any other node."""
     if _node_type_name(node) != "POINTWISE":
@@ -418,9 +423,11 @@ def _pointwise_mode(node: Any) -> Optional[str]:
     return str(getattr(mode, "name", mode)).lower()
 
 
-def _epilogue(facts: NormGraphFacts, nodes: list) -> tuple:
+def _epilogue(facts: NormGraphFacts, nodes: list, norm: Any) -> tuple:
     """``(epilogue, rest)``: the :class:`NormEpilogue` that the nodes reading Y form and the nodes left over, ``(None,
-    nodes)`` when no node reads Y, or ``(None, None)`` when nodes read Y without forming an epilogue."""
+    nodes)`` when no node reads Y, or ``(None, None)`` when nodes read Y without forming an epilogue. ``nodes`` are the
+    graph's nodes but the ``norm`` node; the scale the epilogue applies (or the tensor its reciprocal is taken of) is a
+    tensor no node produces, the norm's own outputs included."""
     after = _consumers(nodes, facts.y_t)
     if not after:
         return None, nodes
@@ -440,11 +447,13 @@ def _epilogue(facts: NormGraphFacts, nodes: list) -> tuple:
         factor = operands[1] if operands[0] is facts.y_t else operands[0]
         fields.update(factor_op=mode, factor_t=factor, scaled_t=outputs[0], q_t=outputs[0])
         # The factor may be computed in the graph as the reciprocal of a tensor, which then joins the epilogue.
-        producers = [n for n in nodes if any(t is factor for t in (getattr(n, "outputs", {}) or {}).values())]
+        producers = _producers([norm, *nodes], factor)
         if producers:
             source = producers[0]
             inputs = list(source.inputs.values())
             if len(producers) != 1 or _pointwise_mode(source) != "reciprocal" or len(inputs) != 1 or len(_consumers(nodes, factor)) != 1:
+                return None, None
+            if _producers([norm, *nodes], inputs[0]):
                 return None, None
             if getattr(source, "compute_data_type", None) not in (None, cudnn.data_type.FLOAT):
                 return None, None
@@ -491,7 +500,7 @@ def _analyze(graph: "cudnn.pygraph") -> Optional[NormGraphFacts]:
     facts = _extract_facts(node)
     if facts.invalid or len(graph.nodes) == 1:
         return facts
-    epilogue, others = _epilogue(facts, [n for n in graph.nodes if n is not node])
+    epilogue, others = _epilogue(facts, [n for n in graph.nodes if n is not node], node)
     if others is None or len(others) > 1:
         return None
     if epilogue is not None:
