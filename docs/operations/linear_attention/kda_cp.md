@@ -38,7 +38,7 @@ The plan owns the NCCL group reference, peer/stream information for neighbor exc
 
 ### Automatic scheduling
 
-Preparation chooses a default route on all ranks from the global document offsets. An isolated crossing document no longer than one rank's slab uses neighbor exchange. For other layouts, an end fragment longer than half a slab selects an AllGather route. If the padded summary rows for the actual chunk-aligned cuts exceed the state budget and multiple distinct documents cross rank boundaries, the planner uses rank summaries to avoid a separate collective round for each crossing document. Otherwise it uses two-piece AllGather. The remaining layouts use neighbor exchange. The selector uses layout geometry without timing the training step. Inspect `plan.strategy_for_heads(Hout)` for the route used by a forward. `plan.strategy` reports the layout-only selection.
+Preparation chooses a default route on all ranks from the global document offsets. An isolated crossing document no longer than one rank's slab uses neighbor exchange. For other layouts, an end fragment longer than half a slab selects an AllGather route. If the padded summary rows for the actual chunk-aligned cuts exceed the state budget and multiple distinct documents cross rank boundaries, the planner avoids a collective round per crossing document. It uses neighbor exchange when the first and last fragments of each crossing document together fit in one rank slab. Otherwise it uses rank summaries to bound the wait for a long producer and consumer. Otherwise it uses two-piece AllGather. The remaining layouts use neighbor exchange. The selector uses layout geometry without timing the training step. Inspect `plan.strategy_for_heads(Hout)` for the route used by a forward. `plan.strategy` reports the layout-only selection.
 
 | Internal route | Work and communication |
 | --- | --- |
@@ -95,7 +95,7 @@ torchrun --standalone --nproc-per-node=8 check_kimi_cp_boundary.py --compare-p2p
 
 ## Compare internal schedules
 
-The `--tune` run times fixed AllGather schedules and neighbor groupings. Its `within_3pct` field compares the selected recipe with the other timed recipes. Use `--auto` to measure the public automatic schedule against two-piece AllGather, or `--compare-middle` to include the other reference paths. The accuracy harness can replay a selected `--gate log` recipe. The grouped-KV FP64 and replay tests in `test_kimi_cp_exchange.py` check the native safe gate and parameter gradients. Changing cuts or document grouping can change floating-point association.
+The `--tune` run times fixed AllGather schedules and neighbor groupings. Its `within_3pct` field compares the selected recipe with the other timed recipes. Use `--auto` to measure the public automatic schedule against two-piece AllGather, or `--compare-middle` to include the other reference paths. Use `check_kimi_cp_boundary.py --report timing.json --output accuracy.json` to check the public plan on the timing report’s exact layout, head count and gate inputs against example 22 and an FP64 recurrence. The checker also accepts selected recipes for log, matched-log and native safe gates. The grouped-KV FP64 and replay tests in `test_kimi_cp_exchange.py` check the native safe gate and parameter gradients. Changing cuts or document grouping can change floating-point association.
 
 ```bash
 torchrun --standalone --nproc-per-node=8 benchmark_kimi_cp_boundary.py --tune --case head32 --output timing.json

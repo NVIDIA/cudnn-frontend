@@ -89,6 +89,13 @@ def make_plan(bounds, mode, heads=64):
         boundary.batched = False
         return plan
     cu = torch.tensor(bounds, dtype=torch.int64, device="cpu")
+    if mode == "develop":
+        plan = _prepare_kda_cp(cu, dist.group.WORLD, strategy="baseline")
+        # Example 22 calls local KDA once per slab, even on fragmented ranks.
+        plan.strategy = "develop"
+        plan.rank_blocks = None
+        plan.offset_tensors = (plan.cu,)
+        return plan
     if mode == "auto":
         return prepare_kda_cp(cu, dist.group.WORLD)
     options = {"baseline": {"strategy": "baseline"}, "pieces": {"pieces_per_rank": 2}, "boundary": {"strategy": "doc_boundary", "pieces_per_rank": 1}}[mode]
@@ -158,7 +165,51 @@ def evaluate_routes(records, options):
     )
 
 
+def develop_reference(xs, dy, plan, **gate):
+    """Distributed translation of develop sample 22, using one KDA call per slab."""
+    from cudnn.linear_attention import ops
+    from cudnn.linear_attention.ops.kda import _use_cp_graphs
+
+    def gather(row, peers):
+        wire = row.new_empty((len(plan.ranks), *row.shape[1:]))
+        dist.all_gather_into_tensor(wire, row.contiguous(), group=plan.group)
+        plan.sent_bytes += wire.nbytes - row.nbytes
+        plan.received_bytes += wire.nbytes - row.nbytes
+        return wire[peers.start : peers.stop]
+
+    q, k, v, g, beta = xs
+    cu = plan.cu
+    scale = k.shape[-1] ** -0.5
+    with torch.no_grad(), _use_cp_graphs(plan.graphs):
+        h, m = ops.kimi_delta_attention_summary(k, v, g, beta, cu[-2:], **gate)
+        h, m = (gather(row, plan.layout.preceding) for row in (h, m))
+        output, _, checkpoints, seed = ops.kimi_delta_attention(
+            *xs, cu, scale, preceding_state_update=h, preceding_transition=m, checkpoint_every_n_tokens=16, **gate
+        )
+        grad, trans, context = ops.kimi_delta_attention_summary_bwd(
+            q, k, g, beta, dy, cu[:2], scale=scale, output_transition=True, output_context=True, checkpoint_every_n_tokens=16, **gate
+        )
+        grad, trans = (gather(row, plan.layout.following) for row in (grad, trans))
+        gradients = torch.ops.cudnn.kimi_delta_attention_bwd(
+            dy,
+            *xs,
+            cu,
+            scale,
+            composed_initial_state=seed if seed.numel() else None,
+            following_state_grad=grad,
+            following_transition=trans,
+            state_checkpoints=checkpoints if checkpoints.numel() else None,
+            checkpoint_every_n_tokens=16,
+            context=context,
+            **gate,
+        )
+    return (output, *gradients[:5])
+
+
 def step(xs, dy, plan, *, safe_gate=False, a_log=None, dt_bias=None):
+    if plan.strategy == "develop":
+        develop_reference(xs, dy, plan, safe_gate=safe_gate, a_log=a_log, dt_bias=dt_bias)
+        return 0
     _, s = kda_cp_forward(*xs, plan=plan, safe_gate=safe_gate, a_log=a_log, dt_bias=dt_bias)
     kda_cp_backward(dy, s)
     if plan.compact_pieces is not None:
@@ -221,7 +272,7 @@ def benchmark(a, bounds, xs, dy):
         gate.update(a_log=xs[3].new_zeros(a.heads), dt_bias=xs[3].new_zeros(a.heads, xs[3].shape[-1]))
     size, rank = dist.get_world_size(), dist.get_rank()
     n = a.tokens // size
-    baseline = "baseline" if a.reference else ("separate" if a.compare_p2p else "pieces")
+    baseline = "develop" if a.reference else ("separate" if a.compare_p2p else "pieces")
     candidate = "auto" if a.reference or a.auto or a.compare_p2p else "boundary"
     if a.compare_middle or a.tune:
         slab = bounds[-1] // size
@@ -315,7 +366,7 @@ def benchmark(a, bounds, xs, dy):
             if edge is not None:
                 forward_tokens = (edge.forward_summary_tokens - f) // a.steps
                 backward_tokens = (edge.backward_summary_tokens - b) // a.steps
-            elif plan.strategy == "baseline":
+            elif plan.strategy in ("baseline", "develop"):
                 forward_tokens, backward_tokens = n - plan.layout.offsets[-2], plan.layout.offsets[1]
             rows.append(
                 dict(

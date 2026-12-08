@@ -11,14 +11,16 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from benchmark_kimi_cp_boundary import CASES, CONTROL, make_inputs, make_plan, offsets
+from benchmark_kimi_cp_boundary import CASES, CONTROL, develop_reference, make_inputs, make_plan, offsets
 from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
 from cudnn.ops import kda_cp_backward, kda_cp_forward
 from kimi_cp_fp64_reference import packed_oracle, sampled_oracle
 
 
-def apply(xs, dy, plan):
-    o, s = kda_cp_forward(*xs, plan=plan, safe_gate=False)
+def apply(xs, dy, plan, safe_gate=False):
+    if plan.strategy == "develop":
+        return develop_reference(xs, dy, plan, safe_gate=safe_gate)
+    o, s = kda_cp_forward(*xs, plan=plan, safe_gate=safe_gate)
     return (o, *kda_cp_backward(dy, s))
 
 
@@ -42,13 +44,13 @@ def same_bytes(expected, actual):
     return bool(equal.item())
 
 
-def check_frames(xs, dy, plan, a):
+def check_frames(xs, dy, plan, a, safe_gate=False):
     xs2 = (*xs[:2], -xs[2], 0.5 * xs[3], xs[4])
     dy2 = -dy
     a = tuple(x.clone() for x in a)
-    b = tuple(x.clone() for x in apply(xs2, dy2, plan))
-    o1, s1 = kda_cp_forward(*xs, plan=plan, safe_gate=False)
-    o2, s2 = kda_cp_forward(*xs2, plan=plan, safe_gate=False)
+    b = tuple(x.clone() for x in apply(xs2, dy2, plan, safe_gate))
+    o1, s1 = kda_cp_forward(*xs, plan=plan, safe_gate=safe_gate)
+    o2, s2 = kda_cp_forward(*xs2, plan=plan, safe_gate=safe_gate)
     consumer = torch.cuda.Stream()
     consumer.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(consumer):
@@ -63,6 +65,7 @@ def main():
     layout = p.add_mutually_exclusive_group(required=True)
     layout.add_argument("--case", choices=(*CASES, CONTROL))
     layout.add_argument("--recipe", type=Path, help="Check the selected options and exact layout in a --tune timing report against auto and FP64")
+    layout.add_argument("--report", type=Path, help="Check auto against distributed example 22 and FP64 using a benchmark report's layout, heads and gate")
     comparison = p.add_mutually_exclusive_group()
     comparison.add_argument("--compare-p2p", action="store_true", help="Require byte equality between separate and batched P2P on the automatic route")
     comparison.add_argument("--middle", action="store_true", help="Check locally split interior shards against uncut neighbor exchange")
@@ -73,12 +76,15 @@ def main():
     size = int(os.environ.get("WORLD_SIZE", "0"))
     if size not in (4, 8):
         p.error("launch with four or eight ranks using torchrun")
-    if a.recipe is not None:
+    report_path = a.recipe or a.report
+    gate = "log"
+    if report_path is not None:
         if a.compare_p2p or a.auto or a.middle or a.small:
-            p.error("--recipe checks its own shape and route")
-        report = json.loads(a.recipe.read_text())
-        if report.get("gate", "log") != "log":
-            p.error("recipe verification supports --gate log only. Use the grouped-KV FP64 tests for native safe gate.")
+            p.error("report and recipe checks use their own shape and route")
+        report = json.loads(report_path.read_text())
+        gate = report.get("gate", "log")
+        if gate not in ("log", "matched-log", "safe"):
+            p.error("use the grouped-KV FP64 tests to check learned gate parameter gradients")
         if report["cp_size"] != size:
             p.error("recipe requires the original CP size")
         cu, heads = report["offsets"], report["heads"]
@@ -93,7 +99,9 @@ def main():
     rank = dist.get_rank()
     n = total // size
     replay = None
-    if a.recipe is not None:
+    if a.report is not None:
+        base, candidate = make_plan(cu, "develop"), make_plan(cu, "auto")
+    elif a.recipe is not None:
         base = make_plan(cu, "auto")
         options = dict(report["tuning"]["options"])
         if options.get("strategy") == "doc_boundary":
@@ -123,21 +131,26 @@ def main():
                 # Head-specific cuts and rank-local grouping belong to the plan.
                 # Recreate them from the global offsets on every participant.
                 replay = make_plan(cu, "auto", heads)
-    xs, dy = make_inputs(n, heads, rank, stress=True)
-    old, new = apply(xs, dy, base), apply(xs, dy, candidate)
+    safe_gate = gate == "safe"
+    xs, dy = make_inputs(n, heads, rank, stress=report_path is None, gate_logits=gate != "log")
+    if gate == "matched-log":
+        xs[3].sigmoid_().mul_(-5.0)
+    old, new = apply(xs, dy, base, safe_gate), apply(xs, dy, candidate, safe_gate)
     rms = full_errors(old, new)
-    repeat = check_frames(xs, dy, candidate, new) if a.small else None
+    repeat = check_frames(xs, dy, candidate, new, safe_gate) if a.small else None
     oracle = {}
     for h in range(heads if a.small else min(heads, 2)):
         oracle[h] = (
-            packed_oracle(xs, dy, (old, new), h, cu) if a.small else sampled_oracle(xs, dy, (old, new), h, [0, 16, n // 2 - 16, n // 2, n - 32, n - 16], cu)
+            packed_oracle(xs, dy, (old, new), h, cu, safe_gate=safe_gate)
+            if a.small
+            else sampled_oracle(xs, dy, (old, new), h, [0, 16, n // 2 - 16, n // 2, n - 32, n - 16], cu, safe_gate=safe_gate)
         )
     identical = same_bytes(old, new) if a.compare_p2p else None
     if replay is base:
         identical = same_bytes(old, new)
     elif replay is not None:
         del old
-        identical = same_bytes(new, apply(xs, dy, replay))
+        identical = same_bytes(new, apply(xs, dy, replay, safe_gate))
         replay.close()
     errors = [rms, *[row for pair in oracle.values() for row in pair]]
     passed = (
@@ -146,7 +159,7 @@ def main():
         and identical is not False
     )
     if not rank:
-        a.output.write_text(json.dumps(dict(case=a.case, passed=passed, rms=rms, fp64=oracle, frames_equal=repeat, auto_equal=identical)) + "\n")
+        a.output.write_text(json.dumps(dict(case=a.case, gate=gate, passed=passed, rms=rms, fp64=oracle, frames_equal=repeat, auto_equal=identical)) + "\n")
     candidate.close()
     base.close()
     dist.destroy_process_group()

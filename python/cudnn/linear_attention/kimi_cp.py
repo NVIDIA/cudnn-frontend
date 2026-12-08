@@ -227,6 +227,18 @@ def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
     cu = torch.tensor(layout.offsets, device="cuda", dtype=torch.int32)
     ranks = tuple(dist.get_global_rank(cp_group, i) for i in range(size))
     plan = Plan(layout, cp_group, ranks, cu, strategy)
+    if strategy == "pieces":
+        from ._kimi_cp_pieces import PieceExchange, PiecePartition
+
+        count = pieces_per_rank or 2
+        partition = PiecePartition(bounds, size, count)
+        alternative = partition.compact_route(bounds) if automatic and pieces_per_rank is None else None
+        if alternative is None:
+            plan.piece_exchange = PieceExchange(bounds, size, rank, count, cu.device, partition=partition)
+        else:
+            plan.strategy = strategy = alternative
+            # Keep the edge fragments separate: the cost bound used their true lengths.
+            automatic = False
     if strategy == "doc_boundary":
         from ._kimi_cp_boundary import BoundaryExchange
 
@@ -251,15 +263,6 @@ def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
 
                 plan.piece_exchange = PieceExchange(bounds, size, rank, 1, cu.device, extra_cuts=cuts)
                 plan.boundaries_by_heads[64] = None
-    if strategy == "pieces":
-        from ._kimi_cp_pieces import PieceExchange, PiecePartition
-
-        count = pieces_per_rank or 2
-        partition = PiecePartition(bounds, size, count)
-        if automatic and pieces_per_rank is None and partition.prefer_rank_summary(bounds):
-            plan.strategy = strategy = "baseline"
-        else:
-            plan.piece_exchange = PieceExchange(bounds, size, rank, count, cu.device, partition=partition)
     if strategy == "baseline" and _fragmented(layout.offsets):
         from ._kimi_cp_pieces import RankSummaryBlocks
 
@@ -342,8 +345,8 @@ def _rank_boundary(plan, inputs, reverse, scale, cadence, gate, dout=None):
 def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tokens=None, safe_gate=True, gate_lower_bound=None, a_log=None, dt_bias=None):
     """Run explicit THD forward and return (output, per-invocation saved state).
 
-    Accepts BF16 Q/K/V, gate logits (or log gates with safe_gate=False) and activated beta, equal 128-wide
-    heads, and checkpoint cadence 16. The smaller of Hq and Hv must divide the
+    Accepts matching FP16 or BF16 Q/K/V, gate logits (or log gates with safe_gate=False) and activated beta, equal 128-wide
+    heads, and checkpoint intervals divisible by 16 (default 16, zero disables periodic checkpoints). The smaller of Hq and Hv must divide the
     larger. Hk must equal either count, and output and dO have max(Hq, Hv) heads.
     Inputs remain live and unmodified through backward. Each process issues calls
     on its current CUDA stream in group order.

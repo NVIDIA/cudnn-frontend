@@ -99,10 +99,17 @@ class PiecePartition:
         # One FP32 128 x 128 state row per head occupies 256 BF16 token rows.
         self.compact = len(bounds) > 2 and size * max(self.counts) * 256 > slab
 
-    def prefer_rank_summary(self, bounds):
-        # Compact exchange gathers each distinct crossing document in order,
-        # including on ranks with no fragment. One rank summary covers them all.
-        return self.compact and sum(a // self.slab != (b - 1) // self.slab for a, b in zip(bounds, bounds[1:])) > 1
+    def compact_route(self, bounds):
+        """Choose how to avoid one group-wide gather per crossing document."""
+        if not self.compact:
+            return None
+        slab = self.slab
+        endpoints = [slab - start % slab + (stop - 1) % slab + 1 for start, stop in zip(bounds, bounds[1:]) if start // slab != (stop - 1) // slab]
+        if len(endpoints) < 2:
+            return None
+        # Each document serializes its producer and consumer. Interior ranks
+        # precompute summaries and can forward a state before finishing local KDA.
+        return "doc_boundary" if max(endpoints) <= slab else "baseline"
 
 
 class PieceExchange(PieceScan):

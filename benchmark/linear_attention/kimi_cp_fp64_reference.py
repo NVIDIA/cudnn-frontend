@@ -56,7 +56,7 @@ def _sample_intervals(docs, origin, n, windows, width):
     return intervals
 
 
-def sampled_oracle(xs, dy, outputs, head, windows, doc_bounds=None):
+def sampled_oracle(xs, dy, outputs, head, windows, doc_bounds=None, *, safe_gate=False):
     n = len(dy)
     rank = dist.get_rank()
     size = dist.get_world_size()
@@ -71,7 +71,14 @@ def sampled_oracle(xs, dy, outputs, head, windows, doc_bounds=None):
         lo, hi = max(zip(local, local[1:]), key=lambda span: span[1] - span[0])
         windows, width = [lo], min(width, hi - lo)
     intervals = _sample_intervals(docs, rank * n, n, windows, width)
-    packed = torch.stack([triple([x[i:j, head] for x in xs], dy[i:j, head]) for i, j in intervals])
+
+    def interval_summary(i, j):
+        inputs = [x[i:j, head] for x in xs]
+        if safe_gate:
+            inputs[3] = -5.0 * inputs[3].double().sigmoid()
+        return triple(inputs, dy[i:j, head])
+
+    packed = torch.stack([interval_summary(i, j) for i, j in intervals])
     starts = [None] * size
     dist.all_gather_object(starts, [rank * n + i for i, _ in intervals])
     count = max(map(len, starts))
@@ -109,8 +116,9 @@ def sampled_oracle(xs, dy, outputs, head, windows, doc_bounds=None):
             q, k, v, g, b = [x[t : t + width, head].double().detach().requires_grad_() for x in xs]
             s = seeds[t]
             o = []
+            decay = (-5.0 * g.sigmoid() if safe_gate else g).exp()
             for i in range(width):
-                sd = s * g[i].exp()
+                sd = s * decay[i]
                 s = sd + b[i] * (v[i] - sd @ k[i])[:, None] * k[i][None, :]
                 o.append(s @ q[i] / math.sqrt(128))
             o = torch.stack(o)
@@ -125,7 +133,7 @@ def sampled_oracle(xs, dy, outputs, head, windows, doc_bounds=None):
     return (errs[:, :, 0] / errs[:, :, 1].clamp_min(1e-100)).sqrt().tolist()
 
 
-def packed_oracle(xs, dy, outputs, head, bounds):
+def packed_oracle(xs, dy, outputs, head, bounds, *, safe_gate=False):
     def collect(x):
         x = x[:, head].contiguous()
         parts = [torch.empty_like(x) for _ in range(dist.get_world_size())]
@@ -138,11 +146,12 @@ def packed_oracle(xs, dy, outputs, head, bounds):
     rank = dist.get_rank()
     with torch.enable_grad():
         q, k, v, g, b = [x.detach().requires_grad_() for x in full]
+        decay = (-5.0 * g.sigmoid() if safe_gate else g).exp()
         ys = []
         for lo, hi in zip(bounds, bounds[1:]):
             s = torch.zeros((128, 128), device="cuda", dtype=torch.float64)
             for i in range(lo, hi):
-                sd = s * g[i].exp()
+                sd = s * decay[i]
                 s = sd + b[i] * (v[i] - sd @ k[i])[:, None] * k[i][None, :]
                 ys.append(s @ q[i] / math.sqrt(128))
         out = torch.stack(ys)

@@ -89,15 +89,18 @@ def test_rank_summary_accounts_for_distinct_crossing_documents_and_padded_rows()
     # Four 4K slabs allow four padded rows per rank. Placing the third cut
     # on the midpoint fits exactly. Moving it off that cut adds a fifth row.
     size, slab = 4, 4096
-    for third, expected in ((slab // 2, False), (48, True)):
+    for third, expected in ((slab // 2, None), (48, "baseline")):
         bounds = [0, 16, 32, third, slab + 32, 2 * slab + 64, 3 * slab, 4 * slab]
         partition = PiecePartition(bounds, size, 2)
         assert partition.counts[0] == (5 if expected else 4)
-        assert partition.prefer_rank_summary(bounds) == expected
+        assert partition.compact_route(bounds) == expected
+    # Two independent crossing documents serialize at most one slab each.
+    bounds = [0, 16, 32, 48, slab + 32, slab + 80, 2 * slab + 64, 3 * slab, 4 * slab]
+    assert PiecePartition(bounds, size, 2).compact_route(bounds) == "doc_boundary"
     # Three crossed edges in one document still share a single set of gathers.
     bounds = [0, 16, 32, 48, 4 * slab]
     partition = PiecePartition(bounds, size, 2)
-    assert partition.compact and not partition.prefer_rank_summary(bounds)
+    assert partition.compact and partition.compact_route(bounds) is None
 
 
 @pytest.mark.L0
@@ -182,6 +185,17 @@ def _check_default_head_dispatch(group, device, choose):
     import torch.distributed as dist
     from cudnn.linear_attention.kimi_cp import _prepare_kda_cp
     from cudnn.ops import prepare_kda_cp, kda_cp_forward, kda_cp_backward
+
+    # The compact fallback bounds the two endpoints but leaves the interior
+    # rank free to choose summary pieces for each forward's head count.
+    slab, size = 8192, dist.get_world_size(group)
+    packed = [0, *range(16, 1024, 16), 3 * slab // 4, 2 * slab + 5 * slab // 8, 3 * slab - 48, 3 * slab + 48, *(r * slab for r in range(4, size + 1))]
+    compact = prepare_kda_cp(torch.tensor(packed), group)
+    with _collective_checks(group):
+        assert compact.strategy_for_heads(16) == "doc_boundary"
+        if dist.get_rank(group) == 1:
+            assert compact.doc_boundary.middle_run(16).cu.numel() > compact.doc_boundary.middle_run(96).cu.numel()
+    compact.close()
 
     n, size = 2048, dist.get_world_size(group)
     bounds = torch.tensor([0, n * 3 // 4, n * 2 + n // 4, *(r * n for r in range(3, size + 1))])
@@ -665,7 +679,31 @@ def test_recipe_rejects_unsupported_gate_before_device_setup(tmp_path, monkeypat
     with pytest.raises(SystemExit) as exc:
         runpy.run_path(str(bench / "check_kimi_cp_boundary.py"), run_name="__main__")
     assert exc.value.code == 2
-    assert "recipe verification supports --gate log" in capsys.readouterr().err
+    assert "check learned gate parameter gradients" in capsys.readouterr().err
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("flag", ["--recipe", "--report"])
+def test_native_safe_gate_report_reaches_device_setup(tmp_path, monkeypatch, flag):
+    import runpy
+    import sys
+    from pathlib import Path
+
+    bench = Path(__file__).resolve().parents[3] / "benchmark" / "linear_attention"
+    report = tmp_path / "safe.json"
+    report.write_text('{"cp_size":8,"gate":"safe","case":"packed","heads":96,"offsets":[0,65,512],"tuning":{"options":{}}}')
+    monkeypatch.syspath_prepend(str(bench))
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(sys, "argv", ["check_kimi_cp_boundary.py", flag, str(report), "--output", str(tmp_path / "check.json")])
+
+    def device_setup(rank):
+        assert rank == 0
+        raise RuntimeError("reached CUDA setup")
+
+    monkeypatch.setattr(torch.cuda, "set_device", device_setup)
+    with pytest.raises(RuntimeError, match="reached CUDA setup"):
+        runpy.run_path(str(bench / "check_kimi_cp_boundary.py"), run_name="__main__")
 
 
 @pytest.mark.L0
