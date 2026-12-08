@@ -14,6 +14,7 @@ import pytest
 import torch
 
 import cudnn
+from cudnn._tupledict import TupleDict
 from cudnn.frost.buffers import cutedsl_requirement_error
 from cudnn.quantize.nvfp4_qdq.api import (
     NVFP4_QDQ_ARCHS,
@@ -174,11 +175,11 @@ def test_nvfp4_qdq_bit_exact_core_L0(dtype, shape, mode, cfg):
     amax = _ref_amax(x)
 
     expected = nvfp4_qdq_reference(x, amax, **cfg)
-    actual = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)
+    (actual,) = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)
     assert_bit_exact_half(actual, expected, f"qdq {dtype} {shape} {mode} {config_id(cfg)}")
 
     # Auto-amax path (amax=None) must produce bit-identical output via the internal amax kernel.
-    actual_auto = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
+    (actual_auto,) = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
     assert_bit_exact_half(actual_auto, expected, f"auto-amax {dtype} {shape} {mode} {config_id(cfg)}")
     assert_bit_exact_half(x, x_orig, "input must not be mutated")
 
@@ -195,10 +196,10 @@ def test_nvfp4_qdq_bit_exact_full_matrix_L1(dtype, shape, mode, cfg):
     x = make_test_tensor(shape, dtype, mode, device, seed=202)
     amax = _ref_amax(x)
     expected = nvfp4_qdq_reference(x, amax, **cfg)
-    actual = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)
+    (actual,) = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)
     assert_bit_exact_half(actual, expected, f"full {dtype} {shape} {mode} {config_id(cfg)}")
 
-    actual_auto = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
+    (actual_auto,) = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
     assert_bit_exact_half(actual_auto, expected, f"auto-amax {dtype} {shape} {mode} {config_id(cfg)}")
 
 
@@ -220,8 +221,8 @@ def test_nvfp4_qdq_bit_exact_against_transformer_engine(dtype, mode, cfg):
         internal_amax = _internal_amax([x]).squeeze(0)
         assert_bit_exact_f32(internal_amax, te_amax, f"te amax {dtype} {mode} {config_id(cfg)}")
 
-        actual = cudnn.ops.nvfp4_qdq_forward(x, internal_amax, **cfg)
-        actual_auto = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
+        (actual,) = cudnn.ops.nvfp4_qdq_forward(x, internal_amax, **cfg)
+        (actual_auto,) = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
         ref = nvfp4_qdq_reference(x, internal_amax, **cfg)
         assert_bit_exact_half(actual, te_out, f"cudnn vs TE {dtype} {mode} {config_id(cfg)}")
         assert_bit_exact_half(actual_auto, te_out, f"cudnn(auto-amax) vs TE {dtype} {mode} {config_id(cfg)}")
@@ -241,13 +242,13 @@ def test_nvfp4_qdq_preallocated_out_and_inplace(dtype, cfg):
 
     disjoint = torch.full_like(x, float("nan"))
     ret = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg, out=disjoint)
-    assert ret is disjoint
+    assert isinstance(ret, TupleDict) and ret["out"] is disjoint
     assert_bit_exact_half(disjoint, expected, "disjoint out")
 
     # Exact in-place execution (out is input) is safe because each thread owns one 1x16 block.
     inplace = x.clone()
     ret_in = cudnn.ops.nvfp4_qdq_forward(inplace, amax, **cfg, out=inplace)
-    assert ret_in is inplace
+    assert isinstance(ret_in, TupleDict) and ret_in["out"] is inplace
     assert_bit_exact_half(inplace, expected, "in-place out")
 
 
@@ -270,9 +271,9 @@ def test_nvfp4_qdq_16byte_aligned_fallback(dtype, cfg):
     assert_bit_exact_f32(_internal_amax([x]).squeeze(0), amax, "16B internal amax")
 
     expected = nvfp4_qdq_reference(x, amax, **cfg)
-    actual = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)
+    (actual,) = cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)
     assert_bit_exact_half(actual, expected, "16B single qdq")
-    assert_bit_exact_half(cudnn.ops.nvfp4_qdq_forward(x, **cfg), expected, "16B single qdq auto-amax")
+    assert_bit_exact_half(cudnn.ops.nvfp4_qdq_forward(x, **cfg)["out"], expected, "16B single qdq auto-amax")
 
     # Also test 16B-aligned output buffer and grouped paths.
     out_storage = torch.empty(m * k + 8, dtype=dtype, device=device)
@@ -282,7 +283,7 @@ def test_nvfp4_qdq_16byte_aligned_fallback(dtype, cfg):
     assert_bit_exact_half(out_16, expected, "16B out qdq")
 
     xs = [x, make_test_tensor((m, k), dtype, "random", device, seed=506)]
-    grouped = cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg)
+    (grouped,) = cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg)
     for idx, (got, w) in enumerate(zip(grouped, xs, strict=True)):
         assert_bit_exact_half(got, nvfp4_qdq_reference(w, _ref_amax(w), **cfg), f"16B grouped[{idx}]")
 
@@ -303,13 +304,13 @@ def test_nvfp4_qdq_grouped_all_paths(dtype, num_experts, cfg):
     expected = [nvfp4_qdq_reference(w, a, **cfg) for w, a in zip(xs, amaxes, strict=True)]
 
     # 1. Default path (ptr_table=None): single / inline-8 / chunked inline-8.
-    got_default = cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, **cfg)
+    (got_default,) = cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, **cfg)
     assert len(got_default) == num_experts
     for idx, (got, want) in enumerate(zip(got_default, expected, strict=True)):
         assert_bit_exact_half(got, want, f"default E={num_experts}[{idx}]")
 
     # 2. Auto-amax path (amaxes=None, ptr_table=None) using internal batched amax kernel.
-    got_auto = cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg)
+    (got_auto,) = cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg)
     for idx, (got, want) in enumerate(zip(got_auto, expected, strict=True)):
         assert_bit_exact_half(got, want, f"auto-amax E={num_experts}[{idx}]")
 
@@ -320,25 +321,25 @@ def test_nvfp4_qdq_grouped_all_paths(dtype, num_experts, cfg):
             dtype=torch.int64,
             device=device,
         )
-        got_meta = cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, ptr_table=ptr_table, **cfg)
+        (got_meta,) = cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, ptr_table=ptr_table, **cfg)
         for idx, (got, want) in enumerate(zip(got_meta, expected, strict=True)):
             assert_bit_exact_half(got, want, f"ptr_table E={num_experts}[{idx}]")
 
         # 4. Pointer table with amaxes=None (reads pre-populated amax addresses from ptr_table[E:2E]).
-        got_meta_no_amaxes = cudnn.ops.nvfp4_qdq_grouped_forward(xs, None, ptr_table=ptr_table, **cfg)
+        (got_meta_no_amaxes,) = cudnn.ops.nvfp4_qdq_grouped_forward(xs, None, ptr_table=ptr_table, **cfg)
         for idx, (got, want) in enumerate(zip(got_meta_no_amaxes, expected, strict=True)):
             assert_bit_exact_half(got, want, f"ptr_table(amaxes=None) E={num_experts}[{idx}]")
 
         # 5. Preallocated stacked out buffer and exact in-place stacked buffer.
         stacked_out = torch.full((num_experts, *shape), float("nan"), dtype=dtype, device=device)
-        got_out = cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, ptr_table=ptr_table, out=stacked_out, **cfg)
+        (got_out,) = cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, ptr_table=ptr_table, out=stacked_out, **cfg)
         for idx, (got, want) in enumerate(zip(got_out, expected, strict=True)):
             assert got.data_ptr() == stacked_out[idx].data_ptr()
             assert_bit_exact_half(got, want, f"stacked out E={num_experts}[{idx}]")
 
         inplace_stack = torch.stack(xs, dim=0).contiguous()
         inplace_views = list(inplace_stack.unbind(0))
-        got_inplace = cudnn.ops.nvfp4_qdq_grouped_forward(inplace_views, amaxes, out=inplace_stack, **cfg)
+        (got_inplace,) = cudnn.ops.nvfp4_qdq_grouped_forward(inplace_views, amaxes, out=inplace_stack, **cfg)
         for idx, (got, want) in enumerate(zip(got_inplace, expected, strict=True)):
             assert_bit_exact_half(got, want, f"inplace stacked E={num_experts}[{idx}]")
 
@@ -357,8 +358,8 @@ def test_nvfp4_qdq_grouped_heterogeneous_shapes():
     cfg = {"use_4over6": True, "e4m3_max": 256, "error_mode": "MSE", "error_use_fast_math": True}
 
     for got_list, label in (
-        (cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, **cfg), "hetero explicit"),
-        (cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg), "hetero auto-amax"),
+        (cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, **cfg)["outputs"], "hetero explicit"),
+        (cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg)["outputs"], "hetero auto-amax"),
     ):
         for idx, (got, w, a) in enumerate(zip(got_list, xs, amaxes, strict=True)):
             assert_bit_exact_half(got, nvfp4_qdq_reference(w, a, **cfg), f"{label}[{idx}]")
@@ -420,7 +421,7 @@ def test_nvfp4_qdq_runs_on_current_stream():
     device = torch.device("cuda", torch.cuda.current_device())
     cfg = {"use_4over6": True, "e4m3_max": 256, "error_mode": "MSE", "error_use_fast_math": True}
     x = make_test_tensor((64, 1024), torch.bfloat16, "boundary", device, seed=901)
-    expected = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
+    (expected,) = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
 
     side = torch.cuda.Stream(device=device)
     side.wait_stream(torch.cuda.current_stream(device))
@@ -428,7 +429,7 @@ def test_nvfp4_qdq_runs_on_current_stream():
         y = torch.zeros_like(x)
         torch.cuda._sleep(50_000_000)  # keep copy pending on side stream when QDQ enqueues
         y.copy_(x)
-        got = cudnn.ops.nvfp4_qdq_forward(y, **cfg)
+        (got,) = cudnn.ops.nvfp4_qdq_forward(y, **cfg)
     torch.cuda.current_stream(device).wait_stream(side)
     side.synchronize()
     assert_bit_exact_half(got, expected, "side stream ordering")
@@ -470,17 +471,17 @@ def test_nvfp4_qdq_cuda_graph_capture_and_replay():
     # 1. Single tensor (with auto-amax inside capture!).
     x1 = make_test_tensor((32, 128), torch.bfloat16, "random", device, seed=1001)
     x1_new = make_test_tensor((32, 128), torch.bfloat16, "boundary", device, seed=1002)
-    _capture_and_check(lambda: cudnn.ops.nvfp4_qdq_forward(x1, **cfg), [x1], [x1_new])
+    _capture_and_check(lambda: cudnn.ops.nvfp4_qdq_forward(x1, **cfg)["out"], [x1], [x1_new])
 
     # 2. Grouped inline (E=4, ptr_table=None).
     xs4 = [make_test_tensor((32, 128), torch.bfloat16, "random", device, seed=1010 + i) for i in range(4)]
     xs4_new = [make_test_tensor((32, 128), torch.bfloat16, "boundary", device, seed=1020 + i) for i in range(4)]
-    _capture_and_check(lambda: cudnn.ops.nvfp4_qdq_grouped_forward(xs4, **cfg), xs4, xs4_new)
+    _capture_and_check(lambda: cudnn.ops.nvfp4_qdq_grouped_forward(xs4, **cfg)["outputs"], xs4, xs4_new)
 
     # 3. Grouped chunked (E=10, ptr_table=None, zero H2D copies).
     xs10 = [make_test_tensor((16, 128), torch.bfloat16, "random", device, seed=1030 + i) for i in range(10)]
     xs10_new = [make_test_tensor((16, 128), torch.bfloat16, "boundary", device, seed=1050 + i) for i in range(10)]
-    _capture_and_check(lambda: cudnn.ops.nvfp4_qdq_grouped_forward(xs10, **cfg), xs10, xs10_new)
+    _capture_and_check(lambda: cudnn.ops.nvfp4_qdq_grouped_forward(xs10, **cfg)["outputs"], xs10, xs10_new)
 
     # 4. Grouped ptr_table (E=10, single launch with preallocated amaxes updated inside capture).
     amax_buf = torch.stack([_ref_amax(w) for w in xs10], dim=0).contiguous()
@@ -494,7 +495,7 @@ def test_nvfp4_qdq_cuda_graph_capture_and_replay():
     def _run_meta():
         for i, w in enumerate(xs10):
             amax_buf[i].copy_(torch.linalg.vector_norm(w, ord=float("inf"), dtype=torch.float32))
-        return cudnn.ops.nvfp4_qdq_grouped_forward(xs10, None, ptr_table=ptr_table, **cfg)
+        return cudnn.ops.nvfp4_qdq_grouped_forward(xs10, None, ptr_table=ptr_table, **cfg)["outputs"]
 
     xs10_new2 = [make_test_tensor((16, 128), torch.bfloat16, "random", device, seed=1070 + i) for i in range(10)]
     _capture_and_check(_run_meta, xs10, xs10_new2)
@@ -551,12 +552,12 @@ def test_nvfp4_qdq_non_current_device_restores_context():
             xs = [make_test_tensor((32, 128), torch.bfloat16, "random", dev2, seed=1102 + i) for i in range(4)]
 
         assert torch.cuda.current_device() == primary
-        out = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
+        (out,) = cudnn.ops.nvfp4_qdq_forward(x, **cfg)
         assert torch.cuda.current_device() == primary
         assert out.device == dev2
         assert_bit_exact_half(out, nvfp4_qdq_reference(x, _ref_amax(x), **cfg), "cross-device single")
 
-        outs = cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg)
+        (outs,) = cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg)
         assert torch.cuda.current_device() == primary
         for idx, (got, w) in enumerate(zip(outs, xs, strict=True)):
             assert got.device == dev2
@@ -696,19 +697,19 @@ def test_nvfp4_qdq_single_replay_and_row_invariance(dtype, cfg):
     amax = _ref_amax(x)
 
     # Bitwise replay under concurrent GPU scheduling pressure (both explicit amax and auto-amax).
-    full = assert_replays(lambda: {"y": cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg)})["y"]
-    full_auto = assert_replays(lambda: {"y": cudnn.ops.nvfp4_qdq_forward(x, **cfg)})["y"]
+    full = assert_replays(lambda: cudnn.ops.nvfp4_qdq_forward(x, amax, **cfg))["out"]
+    full_auto = assert_replays(lambda: cudnn.ops.nvfp4_qdq_forward(x, **cfg))["out"]
     assert_bitwise({"y": full_auto}, {"y": full}, f"auto-amax vs explicit {dtype} {config_id(cfg)}")
 
     # With per-tensor amax held fixed, each row's QDQ bytes depend only on that row.
     rows = [129, 0, 129, 134, 17]
     assert_bitwise(
-        {"y": cudnn.ops.nvfp4_qdq_forward(x[rows].contiguous(), amax, **cfg)},
+        {"y": cudnn.ops.nvfp4_qdq_forward(x[rows].contiguous(), amax, **cfg)["out"]},
         {"y": full[rows]},
         f"row reorder/duplicate {dtype} {config_id(cfg)}",
     )
     assert_bitwise(
-        {"y": cudnn.ops.nvfp4_qdq_forward(x[129:130].contiguous(), amax, **cfg)},
+        {"y": cudnn.ops.nvfp4_qdq_forward(x[129:130].contiguous(), amax, **cfg)["out"]},
         {"y": full[129:130]},
         f"single row {dtype} {config_id(cfg)}",
     )
@@ -716,7 +717,7 @@ def test_nvfp4_qdq_single_replay_and_row_invariance(dtype, cfg):
     # Mutating neighbor rows while holding amax fixed must not change target rows.
     y = x.clone()
     y[:129] = make_test_tensor((129, 256), dtype, "random", device, seed=1202)
-    mutated = cudnn.ops.nvfp4_qdq_forward(y, amax, **cfg)
+    (mutated,) = cudnn.ops.nvfp4_qdq_forward(y, amax, **cfg)
     assert_bitwise({"y": mutated[129:]}, {"y": full[129:]}, f"neighbor mutation {dtype} {config_id(cfg)}")
 
 
@@ -738,22 +739,24 @@ def test_nvfp4_qdq_grouped_replay_and_expert_invariance(dtype, cfg):
     )
 
     # Replay under scheduling pressure for chunked inline, auto-amax, and pointer-table paths.
-    ref_chunked = assert_replays(lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, **cfg))})
-    ref_auto = assert_replays(lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg))})
-    ref_meta = assert_replays(lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, ptr_table=ptr_table, **cfg))})
+    ref_chunked = assert_replays(lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, **cfg)["outputs"])})
+    ref_auto = assert_replays(lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, **cfg)["outputs"])})
+    ref_meta = assert_replays(
+        lambda: {f"e{i}": t for i, t in enumerate(cudnn.ops.nvfp4_qdq_grouped_forward(xs, amaxes, ptr_table=ptr_table, **cfg)["outputs"])}
+    )
     assert_bitwise(ref_auto, ref_chunked, f"auto-amax vs chunked {dtype} {config_id(cfg)}")
     assert_bitwise(ref_meta, ref_chunked, f"meta vs chunked {dtype} {config_id(cfg)}")
 
     # Expert invariance: alone, inline-5 subset, reordered, duplicated, and with mutated/non-finite neighbors.
     order = [11, 0, 11, 7, 3]
-    reordered = cudnn.ops.nvfp4_qdq_grouped_forward([xs[i] for i in order], [amaxes[i] for i in order], **cfg)
+    (reordered,) = cudnn.ops.nvfp4_qdq_grouped_forward([xs[i] for i in order], [amaxes[i] for i in order], **cfg)
     assert_bitwise(
         {f"r{pos}": out for pos, out in enumerate(reordered)},
         {f"r{pos}": ref_chunked[f"e{i}"] for pos, i in enumerate(order)},
         f"expert reorder/duplicate {dtype} {config_id(cfg)}",
     )
     assert_bitwise(
-        {"alone": cudnn.ops.nvfp4_qdq_forward(xs[7], amaxes[7], **cfg)},
+        {"alone": cudnn.ops.nvfp4_qdq_forward(xs[7], amaxes[7], **cfg)["out"]},
         {"alone": ref_chunked["e7"]},
         f"single vs grouped {dtype} {config_id(cfg)}",
     )
@@ -762,7 +765,7 @@ def test_nvfp4_qdq_grouped_replay_and_expert_invariance(dtype, cfg):
     noisy = list(xs)
     noisy[0] = make_test_tensor((64, 256), dtype, "infs", device, seed=1399)
     noisy[6] = make_test_tensor((64, 256), dtype, "zeros", device, seed=1398)
-    noisy_outs = cudnn.ops.nvfp4_qdq_grouped_forward(noisy, **cfg)
+    (noisy_outs,) = cudnn.ops.nvfp4_qdq_grouped_forward(noisy, **cfg)
     assert_bitwise({"e7": noisy_outs[7]}, {"e7": ref_chunked["e7"]}, f"noisy neighbor isolation {dtype} {config_id(cfg)}")
 
     # Inputs were not mutated.

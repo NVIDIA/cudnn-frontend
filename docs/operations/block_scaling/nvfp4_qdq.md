@@ -80,6 +80,11 @@ elementwise `|dq_j - x_j|` (`MAE`) or `(dq_j - x_j)^2` (`MSE`), either in exact 
   `out is input` / `out[i]` matching `inputs[i]` is supported when amax and pointer-table
   storage are disjoint; partial/cross-expert overlap and overlap with supplied `amax`,
   `amaxes`, or `ptr_table` are rejected).
+- **Return contract (`TupleDict`):** both operations return a `TupleDict`:
+  `nvfp4_qdq_forward` returns `TupleDict(out=...)` (unpacks as `(w_qdq,) = ...` or accesses
+  `result["out"]`), and `nvfp4_qdq_grouped_forward` returns `TupleDict(outputs=...)` where
+  `outputs` is a tuple of dequantized tensors matching `inputs` (unpacks as
+  `(experts_qdq,) = ...` or accesses `result["outputs"]`).
 - `ptr_table` (`nvfp4_qdq_grouped_forward`): optional caller-owned 1-D contiguous
   `torch.int64` CUDA tensor of length `2 * E` laid out as
   `[in_0, ..., in_{E-1}, amax_0, ..., amax_{E-1}]` (must not overlap `out`). When provided
@@ -101,13 +106,13 @@ import cudnn
 
 # Single tensor with automatic internal amax (4over6 MSE, E4M3 max 256, FP16 candidate-error math)
 w = torch.randn(2048, 7168, device="cuda", dtype=torch.bfloat16)
-w_qdq = cudnn.ops.nvfp4_qdq_forward(
+(w_qdq,) = cudnn.ops.nvfp4_qdq_forward(
     w,
     use_4over6=True,
     e4m3_max=256,
     error_mode="MSE",
     error_use_fast_math=True,
-)
+)  # or result["out"]
 
 # MoE expert group with precomputed amaxes and caller-owned pointer table (single launch, CUDA-graph safe)
 experts = [torch.randn(2048, 7168, device="cuda", dtype=torch.bfloat16) for _ in range(32)]
@@ -117,7 +122,7 @@ ptr_table = torch.tensor(
     dtype=torch.int64,
     device="cuda",
 )
-experts_qdq = cudnn.ops.nvfp4_qdq_grouped_forward(
+(experts_qdq,) = cudnn.ops.nvfp4_qdq_grouped_forward(
     experts,
     amaxes,
     ptr_table=ptr_table,
@@ -125,7 +130,7 @@ experts_qdq = cudnn.ops.nvfp4_qdq_grouped_forward(
     e4m3_max=256,
     error_mode="MSE",
     error_use_fast_math=True,
-)
+)  # or result["outputs"]
 ```
 
 ## Guarantees

@@ -26,6 +26,7 @@ from typing import Optional, TypeVar
 
 import torch
 
+from cudnn._tupledict import TupleDict
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error
 
 from .config import NVFP4QDQConfig, NVFP4QDQErrorMode, parse_nvfp4_qdq_config
@@ -263,7 +264,7 @@ def nvfp4_qdq_forward(
     error_mode: str | NVFP4QDQErrorMode = "MAE",
     error_use_fast_math: bool = False,
     out: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
+) -> TupleDict:
     """Apply register-resident 1x16 NVFP4 quantize-dequantize (QDQ) to ``input``.
 
     Keeps the E4M3 block scale and packed E2M1 codes in registers and writes
@@ -292,8 +293,9 @@ def nvfp4_qdq_forward(
             or any overlap with ``amax`` is rejected).
 
     Returns:
-        De-quantized BF16 or FP16 tensor with the same shape and dtype as
-        ``input``.
+        :class:`TupleDict` ``(out,)`` (unpacks as a 1-tuple; ``result["out"]``
+        by name): dequantized BF16 or FP16 tensor with the same shape and dtype
+        as ``input``.
     """
     op_name = "nvfp4_qdq_forward"
     config = parse_nvfp4_qdq_config(
@@ -349,7 +351,7 @@ def nvfp4_qdq_forward(
             caller_out=out,
         )
 
-    return _run_on_device(device_index, _run)
+    return TupleDict(out=_run_on_device(device_index, _run))
 
 
 def nvfp4_qdq_grouped_forward(
@@ -362,7 +364,7 @@ def nvfp4_qdq_grouped_forward(
     error_mode: str | NVFP4QDQErrorMode = "MAE",
     error_use_fast_math: bool = False,
     out: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, ...]:
+) -> TupleDict:
     """Apply register-resident 1x16 NVFP4 QDQ across a sequence of discrete tensors.
 
     Homogeneous groups (matching shape, dtype, and CUDA device) execute via
@@ -406,7 +408,9 @@ def nvfp4_qdq_grouped_forward(
             is rejected.
 
     Returns:
-        Tuple of dequantized BF16/FP16 tensors matching ``inputs``.
+        :class:`TupleDict` ``(outputs,)`` (unpacks as a 1-tuple;
+        ``result["outputs"]`` by name): tuple of dequantized BF16/FP16 tensors
+        matching ``inputs``.
     """
     op_name = "nvfp4_qdq_grouped_forward"
     if isinstance(inputs, torch.Tensor):
@@ -425,7 +429,7 @@ def nvfp4_qdq_grouped_forward(
             raise ValueError(f"{op_name}: ptr_table must be None when inputs is empty.")
         if out is not None and (not isinstance(out, torch.Tensor) or not out.is_cuda or out.shape[:1] != (0,)):
             raise ValueError(f"{op_name}: for empty inputs, out must have leading dimension 0 on CUDA.")
-        return ()
+        return TupleDict(outputs=())
     if num_weights > _CUDA_GRID_Y_MAX:
         raise ValueError(f"{op_name}: supports at most {_CUDA_GRID_Y_MAX} tensors per call; got {num_weights}.")
     if amaxes is not None:
@@ -470,16 +474,18 @@ def nvfp4_qdq_grouped_forward(
                     get_qdq_specialization("single", dev_idx, is_bf16, config, align32, is_capturing=lambda: True)
                     if amaxes is None:
                         get_amax_specialization(dev_idx, is_bf16, align32, is_capturing=lambda: True)
-        return tuple(
-            nvfp4_qdq_forward(
-                x,
-                None if amaxes is None else amaxes[idx],
-                use_4over6=config.use_4over6,
-                e4m3_max=config.e4m3_max,
-                error_mode=config.error_mode,
-                error_use_fast_math=config.error_use_fast_math,
+        return TupleDict(
+            outputs=tuple(
+                nvfp4_qdq_forward(
+                    x,
+                    None if amaxes is None else amaxes[idx],
+                    use_4over6=config.use_4over6,
+                    e4m3_max=config.e4m3_max,
+                    error_mode=config.error_mode,
+                    error_use_fast_math=config.error_use_fast_math,
+                )["out"]
+                for idx, x in enumerate(inputs)
             )
-            for idx, x in enumerate(inputs)
         )
 
     out_shape = (num_weights, *first_shape)
@@ -553,7 +559,7 @@ def nvfp4_qdq_grouped_forward(
             )
             return (res,)
 
-        return _run_on_device(first_device_index, _run_single)
+        return TupleDict(outputs=_run_on_device(first_device_index, _run_single))
 
     def _run_batched() -> tuple[torch.Tensor, ...]:
         from .cutedsl.kernels import get_qdq_specialization
@@ -615,7 +621,7 @@ def nvfp4_qdq_grouped_forward(
                     _bump_output_version(out)
         return output_buf.unbind(0)
 
-    return _run_on_device(first_device_index, _run_batched)
+    return TupleDict(outputs=_run_on_device(first_device_index, _run_batched))
 
 
 __all__ = [
