@@ -788,7 +788,7 @@ def _strip_symbols(text):
     return re.sub(r"cudnn_kernel_frost_attention_gate_quant_\w+", "ENTRY", text)
 
 
-def test_entry_binding_compiles_the_pinned_rendering(tmp_path):
+def test_entry_binding_compiles_the_pinned_rendering(tmp_path_factory):
     """Rule 4 on the compiled kernel: the launch arguments the ENTRY builds from CUDA tensors -- of 1 row and of 160 rows -- compile to the
     PTX text of the fake-tensor rendering pinned above, byte for byte, the kernel symbol and its parameter block included.  So the kernel
     the entry ships is the pinned one whatever the first call's row count is: no extent of an operand enters it, and a launch at another
@@ -801,9 +801,10 @@ def test_entry_binding_compiles_the_pinned_rendering(tmp_path):
     if msg is not None:
         pytest.skip(msg)
     specs = ["256:0", "bind:1", "bind:160"]
-    _, kept = _render(tmp_path, "sm_100a", specs)
     texts = {}
     for spec in specs:
+        # Equivalent bindings can overwrite the same PTX filename. Compile each in a fresh process and dump directory.
+        _, kept = _render(tmp_path_factory.mktemp("gate_binding"), "sm_100a", [spec])
         ptx_files = [f for f in kept.get(spec, []) if f.endswith(".ptx")]
         assert len(ptx_files) == 1, f"{spec}: expected one PTX, kept {kept.get(spec)}"
         texts[spec] = Path(ptx_files[0]).read_text()
