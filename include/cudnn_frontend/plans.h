@@ -9,6 +9,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -325,6 +326,36 @@ class Execution_plan_list {
     std::vector<std::string> barred_engine_names = {};
     EngineConfigList engine_configs;
 
+    // The streamK decode config of engine 8 ignores an execute-time s_kv override and returns wrong O on every cuDNN
+    // that accepts overrides (9.21 through 9.30; #3224). cuDNN 9.21 and 9.22 spell it KERNEL_CFG 35, later ones
+    // STREAM_K 1.
+    bool decline_streamk_decode  = false;
+    bool single_row_sdpa_forward = false;
+    // Built or restored plans of that config. Execute refuses shape overrides on them: the build-time decline needs
+    // is_override_shape_enabled, which neither a restored plan nor a graph that omits the flag goes through.
+    std::unordered_set<ExecutionPlan const*> override_refusing_plans;
+
+    static bool
+    _is_streamk_decode_config(ManagedOpaqueDescriptor const& config) {
+        int64_t engine_id = -1;
+        std::vector<std::pair<cudnnBackendKnobType_t, int64_t>> knobs;
+        if (detail::get_engine_id_and_knobs(config, engine_id, knobs) != CUDNN_STATUS_SUCCESS || engine_id != 8) {
+            return false;
+        }
+        for (auto const& [type, value] : knobs) {
+#if (CUDNN_VERSION >= 90700)
+            if (type == CUDNN_KNOB_TYPE_STREAM_K && value != 0) return true;
+#endif
+            if (type == CUDNN_KNOB_TYPE_KERNEL_CFG && value == 35 && detail::get_backend_version() < 92300) return true;
+        }
+        return false;
+    }
+
+    bool
+    _is_declined_streamk_decode(ManagedOpaqueDescriptor const& config) const {
+        return decline_streamk_decode && _is_streamk_decode_config(config);
+    }
+
     error_t
     _get_restored_engine_config_at_index(int64_t index, ManagedOpaqueDescriptor& config) const {
         RETURN_CUDNN_FRONTEND_ERROR_IF(!engine_configs.empty() || index < 0 ||
@@ -354,6 +385,12 @@ class Execution_plan_list {
 
     error_t
     _build_plan_at_index_impl(int64_t index) {
+        if (index < static_cast<int64_t>(engine_configs.size()) && _is_declined_streamk_decode(engine_configs[index])) {
+            barred_indices[index] = true;
+            return {error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED,
+                    "[cudnn_frontend] Error: Deselecting the streamK decode config at position " +
+                        std::to_string(index) + ": it ignores execute-time shape overrides (#3224)"};
+        }
         if (execution_plans[index] == nullptr) {
             CHECK_CUDNN_FRONTEND_ERROR(detail::create_cudnn_execution_plan(
                 execution_plans[index], engine_configs[index], operation_tag, kernel_cache, cuda_graph_retention));
@@ -383,6 +420,10 @@ class Execution_plan_list {
                 return {error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED,
                         "[cudnn_frontend] Error: Workspace size is too large."};
             }
+        }
+
+        if (single_row_sdpa_forward && _is_streamk_decode_config(engine_configs[index])) {
+            override_refusing_plans.insert(execution_plans[index].get());
         }
 
         // Sets candidate in case user does not call execute with plan_index later.
@@ -443,6 +484,13 @@ class Execution_plan_list {
         reorder(numeric_notes);
         reorder(behavior_notes);
         reorder(barred_indices);
+
+        // A pruned plan's address can be reused by a later plan, which must not inherit its refusal.
+        std::unordered_set<ExecutionPlan const*> retained;
+        for (auto const& plan : execution_plans) {
+            if (override_refusing_plans.count(plan.get()) != 0) retained.insert(plan.get());
+        }
+        override_refusing_plans = std::move(retained);
     }
 
     error_t
@@ -577,6 +625,32 @@ class Execution_plan_list {
     }
 
     void
+    set_decline_streamk_decode(bool decline) {
+        decline_streamk_decode = decline;
+    }
+
+    void
+    set_single_row_sdpa_forward(bool value) {
+        single_row_sdpa_forward = value;
+    }
+
+    // A restored plan has no frontend nodes; the caller reads the SDPA forward mode from its backend op graph.
+    error_t
+    mark_restored_streamk_decode(bool is_sdpa_forward) {
+        if (!is_sdpa_forward) return {error_code_t::OK, ""};
+        ManagedOpaqueDescriptor config;
+        CHECK_CUDNN_FRONTEND_ERROR(_get_restored_engine_config_at_index(0, config));
+        if (_is_streamk_decode_config(config)) override_refusing_plans.insert(execution_plans[0].get());
+        return {error_code_t::OK, ""};
+    }
+
+    bool
+    refuses_shape_overrides(int64_t index) const {
+        return index >= 0 && index < static_cast<int64_t>(execution_plans.size()) &&
+               override_refusing_plans.count(execution_plans[index].get()) != 0;
+    }
+
+    void
     set_barred_names(std::vector<std::string> const& engine_names) {
         barred_engine_names = engine_names;
     }
@@ -661,7 +735,7 @@ class Execution_plan_list {
             return false;
         };
         auto cfg_tag = detail::get_engine_tag(engine_configs[index]);
-        if (is_blocked(cfg_tag, barred_engine_names)) {
+        if (is_blocked(cfg_tag, barred_engine_names) || _is_declined_streamk_decode(engine_configs[index])) {
             barred_indices[index] = true;
             return {error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED,
                     "[cudnn_frontend] Error: Deselecting execution plan with name " + cfg_tag + " at position " +
@@ -734,6 +808,7 @@ class Execution_plan_list {
 
     error_t
     build_plans(cudnnHandle_t handle, std::string const& json) {
+        override_refusing_plans.clear();
         execution_plans.resize(1);
         auto const& fe_status =
             detail::create_cudnn_execution_plan(execution_plans[0], json, handle, cuda_graph_retention);
@@ -750,6 +825,7 @@ class Execution_plan_list {
         RETURN_CUDNN_FRONTEND_ERROR_IF(device_properties == nullptr,
                                        error_code_t::ATTRIBUTE_NOT_SET,
                                        "build_plans: device_properties must not be null");
+        override_refusing_plans.clear();
         execution_plans.resize(1);
         auto const& fe_status = detail::create_cudnn_execution_plan(
             execution_plans[0], json, std::move(device_properties), cuda_graph_retention);

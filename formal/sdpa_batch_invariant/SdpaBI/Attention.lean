@@ -45,6 +45,8 @@ inductive ATerm where
   | const (c : String)
   | sym (s : String)
   | score (row k : Nat)
+  | kscale (row k : Nat)
+  | vscale (row k : Nat)
   | add (a b : ATerm)
   | mul (a b : ATerm)
   | fma (a b c : ATerm)
@@ -96,6 +98,7 @@ structure Params where
   asc : Bool
   lazy : Bool
   e2e : Bool
+  th : Bool
 
 def loOf (p : Nat) (win : Int) : Nat := if win < 0 then 0 else ((p : Int) - win).toNat
 def loMode (causal : Bool) (p : Nat) (win : Int) : Nat := if causal then loOf p win else 0
@@ -113,10 +116,11 @@ structure Core where
   asc : Bool
   lazy : Bool
   e2e : Bool
+  th : Bool
 
 def Params.lo (P : Params) : Nat := loMode P.causal P.p P.win
 def Params.L (P : Params) : Nat := LMode P.causal P.p P.kvLen
-def Params.core (P : Params) : Core := ⟨P.tbits, P.cpt, P.sumOrder, P.lo, P.L, P.row, P.d, P.asc, P.lazy, P.e2e⟩
+def Params.core (P : Params) : Core := ⟨P.tbits, P.cpt, P.sumOrder, P.lo, P.L, P.row, P.d, P.asc, P.lazy, P.e2e, P.th⟩
 
 def Core.T (G : Core) : Nat := 2 ^ G.tbits
 
@@ -165,12 +169,23 @@ def neg (a : ATerm) : ATerm := .mul a (.const "-1.0")
 /-- The exp2 of tile column `i`: under `e2e`, the last 4 of every 16 columns run the FMA-pipe polynomial (`ex2e`). -/
 def ex2Col (e2e : Bool) (i : Nat) (a : ATerm) : ATerm := if e2e = true ∧ i % 16 ≥ 12 then .ex2e a else .ex2 a
 
+/-- The score of visible key `k`: the opaque fold, times the key's own K scale under `th` (the per-(token, KV head)
+classes: one `mul` per key, before the maximum). -/
+def Core.scoreOf (G : Core) (k : Nat) : ATerm := if G.th then .mul (.score G.row k) (.kscale G.row k) else .score G.row k
+
+/-- The PV operands of tile `t`: each column's probability cast once, under `th` first times the key's own V scale, with
+`+0` for an invisible key whatever its scale. The row sum reads the probabilities, not these. -/
+def Core.operands (G : Core) (t : Nat) (probs : List ATerm) : List ATerm :=
+  (List.range probs.length).map (fun i =>
+    let k := t * G.T + i
+    .cvt (if G.th && G.visible k then .mul (probs.getD i zero) (.vscale G.row k) else probs.getD i zero))
+
 /-- The tile step on a present tile `t`. SM90 (`online_softmax_bi`): the exact max in raw score units. SM100 (`lazy`,
 `kernels/sm100/d128_f16_single_q/kernel.py` under `BI`): the max in scaled units, updated only past the rescale
 threshold (`lazyMax`), with its 0-substituted form (`safe`) in the exponents. -/
 def tileStep (G : Core) (st : State) (t : Nat) : State :=
   let keys := (List.range G.T).map (fun i => t * G.T + i)
-  let scores : List (Option ATerm) := keys.map (fun k => if G.visible k then some (.score G.row k) else none)
+  let scores : List (Option ATerm) := keys.map (fun k => if G.visible k then some (G.scoreOf k) else none)
   let mT := (ptree ATerm.fmax G.tbits scores).getD (.const "-inf")
   if G.lazy then
     let mNew := ATerm.lazyMax st.m (.mul mT c)
@@ -178,14 +193,14 @@ def tileStep (G : Core) (st : State) (t : Nat) : State :=
     let probs : List ATerm :=
       (List.range G.T).map (fun i => match scores.getD i none with | some s => ex2Col G.e2e i (.fma s c (neg (.safe mNew))) | none => zero)
     let rT := (ptree ATerm.add G.tbits (G.sumOrder.map (fun i => some (probs.getD i zero)))).getD zero
-    ⟨mNew, .fma st.l alpha rT, pvFold (.mul st.o alpha) (probs.map ATerm.cvt) (t * G.T) G.d⟩
+    ⟨mNew, .fma st.l alpha rT, pvFold (.mul st.o alpha) (G.operands t probs) (t * G.T) G.d⟩
   else
     let mNew := ATerm.fmax st.m mT
     let alpha := ATerm.ex2 (.add (.mul st.m c) (.mul mNew nc))
     let nms := ATerm.mul mNew nc
     let probs : List ATerm := scores.map (fun s => match s with | some s => .ex2 (.fma s c nms) | none => zero)
     let rT := (ptree ATerm.add G.tbits (G.sumOrder.map (fun i => some (probs.getD i zero)))).getD zero
-    ⟨mNew, .fma st.l alpha rT, pvFold (.mul st.o alpha) (probs.map ATerm.cvt) (t * G.T) G.d⟩
+    ⟨mNew, .fma st.l alpha rT, pvFold (.mul st.o alpha) (G.operands t probs) (t * G.T) G.d⟩
 
 /-- `bi_merge_state` / `bi_merge_output`: the running state `a` with the finished chunk `b`. -/
 def merge (a b : State) : State :=
@@ -323,9 +338,10 @@ structure Class where
   asc : Bool
   lazy : Bool
   e2e : Bool
+  th : Bool
 
 def Class.params (K : Class) (d : Nat) (r : Row) : Params :=
-  ⟨K.tbits, K.cpt, K.sumOrder, r.p, K.win, r.row, d, K.causal, r.kvLen, K.asc, K.lazy, K.e2e⟩
+  ⟨K.tbits, K.cpt, K.sumOrder, r.p, K.win, r.row, d, K.causal, r.kvLen, K.asc, K.lazy, K.e2e, K.th⟩
 
 def rowOutput (K : Class) (d : Nat) (r : Row) : ATerm := output (K.params d r)
 def rowLse (K : Class) (r : Row) : ATerm := lse2 (K.params 0 r)
@@ -417,7 +433,7 @@ def sm90SumOrder : List Nat :=
 /-- The classes `three_wg` computes: 64-key tiles, 8 tiles per 512-key chunk up to a 256-column head tile, and one chunk
 per row for the D512/D576 storage. -/
 def sm90Class (headTile : Nat) (win : Int) (causal : Bool) : Class :=
-  ⟨6, if headTile ≤ 256 then 8 else 0, sm90SumOrder, win, causal, false, false, false⟩
+  ⟨6, if headTile ≤ 256 then 8 else 0, sm90SumOrder, win, causal, false, false, false, false⟩
 
 theorem sm90SumOrder_perm : sm90SumOrder.length = 64 ∧ sm90SumOrder.Nodup ∧ ∀ k ∈ sm90SumOrder, k < 64 := by
   native_decide
@@ -435,11 +451,15 @@ def sm100SumOrder : List Nat :=
 /-- The classes the single-Q body computes under `BI`: 128-key tiles, 4 tiles per 512-key chunk, ascending, the lazy
 max, `ex2` on every column (the FMA-pipe columns, `e2e`, are off on SM100 / SM103). -/
 def sm100Class (win : Int) (causal : Bool) : Class :=
-  ⟨7, 4, sm100SumOrder, win, causal, true, true, false⟩
+  ⟨7, 4, sm100SumOrder, win, causal, true, true, false, false⟩
 
-/-- The SM100 class at D256: the same steps over 16-tile (2048-key) chunks. -/
+/-- The per-(token, KV head) scale classes on the same body (FP8 K / V with FP32 `descale_k` / `descale_v` per key). -/
+def sm100ThClass (win : Int) (causal : Bool) : Class :=
+  ⟨7, 4, sm100SumOrder, win, causal, true, true, false, true⟩
+
+/-- The SM100 class at D256: the D64 / D128 class, 4-tile (512-key) chunks included. -/
 def sm100D256Class (win : Int) (causal : Bool) : Class :=
-  ⟨7, 16, sm100SumOrder, win, causal, true, true, false⟩
+  sm100Class win causal
 
 theorem sm100SumOrder_perm : sm100SumOrder.length = 128 ∧ sm100SumOrder.Nodup ∧ ∀ k ∈ sm100SumOrder, k < 128 := by
   native_decide
