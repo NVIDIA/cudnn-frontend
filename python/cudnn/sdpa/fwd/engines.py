@@ -6684,6 +6684,8 @@ def _sm90_specs():
         score_max=False,
         score_sum_exp=False,
         score_stats_thd=False,
+        # One TMA box per page: pages below the 8-row swizzle atom load correctly, at a per-key cost that grows as pages shrink.
+        small_pages=frozenset({1, 2, 4}),
     )
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))
