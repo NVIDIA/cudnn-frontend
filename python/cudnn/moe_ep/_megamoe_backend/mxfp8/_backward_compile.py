@@ -34,7 +34,7 @@ class PreparedMxfp8BackwardKernel:
     launch_cluster_count: int
     workspace_requirements: WorkspaceRequirements
     pool_token_capacity: int
-    pre_reduced_activation_offset: int
+    pre_reduced_activation_offset: int | None
     pre_reduced_activation_bytes_per_token: int
     pre_reduced_activation_sf_offset: int | None
     pre_reduced_activation_sf_bytes_per_token: int
@@ -285,18 +285,13 @@ def prepare_backward_kernel(
         backward_aux_data_bytes=aux_data_bytes,
         backward_aux_scale_bytes=aux_scale_bytes,
     )
-    pre_reduced_offset, pre_reduced_bytes_per_token = _pre_reduced_workspace_metadata(
-        device_workspace,
-        config,
-        shared_bytes,
-    )
-    if pre_reduced_offset is None or pre_reduced_bytes_per_token <= 0:
-        raise RuntimeError("MegaMoE MXFP8 backward requires standalone pre-reduced activation")
-    pre_reduced_sf_offset, pre_reduced_sf_bytes_per_token = _pre_reduced_sf_workspace_metadata(
-        device_workspace,
-        config,
-        shared_bytes,
-    )
+    pre_reduced_offset, pre_reduced_bytes_per_token = None, 0
+    pre_reduced_sf_offset, pre_reduced_sf_bytes_per_token = None, 0
+    if config.token_back_mode is not None:
+        pre_reduced_offset, pre_reduced_bytes_per_token = _pre_reduced_workspace_metadata(device_workspace, config, shared_bytes)
+        if pre_reduced_offset is None or pre_reduced_bytes_per_token <= 0:
+            raise RuntimeError("MegaMoE MXFP8 backward requires standalone pre-reduced activation")
+        pre_reduced_sf_offset, pre_reduced_sf_bytes_per_token = _pre_reduced_sf_workspace_metadata(device_workspace, config, shared_bytes)
     return PreparedMxfp8BackwardKernel(
         config=config,
         device=torch.device(device),

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+from dataclasses import replace
 
 import torch
 import torch.distributed as dist
@@ -279,7 +280,7 @@ class Mxfp8Backend:
                 self._warmed_up = True
                 return output
 
-    def prepare_training(self):
+    def prepare_training(self, *, enable_combine_wgrad: bool = False):
         """Allocate private instance state for stateless training calls."""
 
         with self._lock:
@@ -292,6 +293,10 @@ class Mxfp8Backend:
                         raise RuntimeError("MoeEp training is already prepared")
                     if torch.cuda.is_current_stream_capturing():
                         raise RuntimeError("private training state must be prepared before CUDA graph capture")
+                    if enable_combine_wgrad:
+                        from ._combine_wgrad_compile import validate_combine_wgrad
+
+                        validate_combine_wgrad(self.resolved_config, torch.cuda.get_device_capability(self.device))
                     architecture, launch_cluster_count = self._ensure_prepare_context()
                     forward_tuning = self.resolved_config.public_config.training_forward_tuning
                     # Before the mixed-CGA occupancy query and any allocation, so every rank declines alike.
@@ -311,6 +316,8 @@ class Mxfp8Backend:
                         self.resolved_config,
                         launch_cluster_count=launch_cluster_count,
                     )
+                    if enable_combine_wgrad:
+                        backward_kernel_config = replace(backward_kernel_config, token_back_mode=None)
                     forward = prepare_kernel(
                         self.resolved_config,
                         forward_kernel_config,
@@ -330,7 +337,15 @@ class Mxfp8Backend:
                     # without a DSL that has Rubin TMA overrides, forward/backward still
                     # prepare and training_wgrad reports why.
                     wgrad = None
-                    wgrad_reason = wgrad_unavailable_reason(architecture)
+                    combine = combine_callable = None
+                    if enable_combine_wgrad:
+                        from ._combine_wgrad_compile import compile_combine_wgrad_or_get, prepare_combine_wgrad
+
+                        combine = prepare_combine_wgrad(backward)
+                        combine_callable = compile_combine_wgrad_or_get(combine)
+                        wgrad_reason = "standalone training_wgrad is unavailable for a fused training instance"
+                    else:
+                        wgrad_reason = wgrad_unavailable_reason(architecture)
                     if wgrad_reason is None:
                         wgrad = prepare_wgrad(
                             self.resolved_config,
@@ -347,7 +362,11 @@ class Mxfp8Backend:
                         backward,
                         wgrad=wgrad,
                         wgrad_unavailable_reason=wgrad_reason,
+                        combine=combine,
+                        combine_callable=combine_callable,
                     )
+                    if combine is not None:
+                        state.public_requirements()
                 assert state is not None
                 state.prepare()
             except BaseException:

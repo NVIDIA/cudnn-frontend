@@ -16,6 +16,7 @@ import torch.distributed as dist
 
 from moe_ep.moe_ep_distributed_workers import (
     _run_backward_reference_case,
+    _run_combine_wgrad_case,
     _run_forward_output_case,
 )
 from moe_ep.moe_ep_test_support import (
@@ -314,6 +315,33 @@ def test_stateless_training_multinode_matches_independent_reference(
 
 # Mixed-CGA acceptance (G3/G4): upstream CI covers training-GLU mixed CGA only at EP1.
 _MIXED_CGA_PHASE_INTERLEAVE = {"mixed_cga": True, "scheduling": "phase_interleave"}
+
+
+@pytest.mark.parametrize(
+    "combine_format",
+    [
+        pytest.param("bf16", id="combine-wgrad-ep8-world8-rolling-rank-bf16"),
+        pytest.param("mxfp8", id="combine-wgrad-ep8-world8-rolling-rank-mxfp8"),
+    ],
+)
+def test_combine_wgrad_multinode(torchrun_world, combine_format):
+    world = torchrun_world
+    if world.world_size != 8 or world.local_world_size != 4:
+        pytest.skip("Combine–WGrad EP8 requires two nodes with four ranks each")
+    layout = [None] * 8
+    dist.all_gather_object(layout, (socket.gethostname(), torch.cuda.get_device_capability(world.device)))
+    assert all(capability == (10, 7) for _, capability in layout), layout
+    hosts = [host for host, _ in layout]
+    assert hosts[:4] == [hosts[0]] * 4 and hosts[4:] == [hosts[4]] * 4 and hosts[0] != hosts[4], hosts
+    _run_combine_wgrad_case(
+        device=world.device,
+        ep_group=dist.group.WORLD,
+        rank=world.rank,
+        world=8,
+        combine_format=combine_format,
+        peer_stride=4,
+        replays=20,
+    )
 
 
 def _skip_unless_inference(world) -> None:

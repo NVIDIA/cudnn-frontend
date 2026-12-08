@@ -6,6 +6,12 @@ SM107 and Blackwell SM100.
 ## Capability
 
 - Rubin SM107 supports inference and training, including `training_wgrad`.
+- Rubin SM107 also supports opt-in `training_backward_with_wgrad` with CuTe
+  DSL Rubin TMA overrides and a CUDA 13.4 or newer compiler. The fused path
+  requires contiguous native weights, `drop_on_overflow=False`, hidden and
+  intermediate sizes divisible by 512, and up to eight EP ranks in one
+  NVLink domain. It accepts `baseline + off` or `rolling + rank` backward
+  tuning with the default `token_back_mode`.
 - Blackwell SM100 supports training forward and backward. Grouped WGrad can
   consume the resulting operands.
 - Rubin SM107 training backward supports epilogue and standalone combine and
@@ -128,6 +134,24 @@ created in `prepare_training()` only when the installed DSL has Rubin TMA
 descriptor overrides (`_cutedsl.rubin_wgrad_cutedsl_error`). Kernels compile
 lazily per output specialization through `aot_compile()` (dynamic token
 extent), and a first compile during capture raises.
+
+## Fused backward and WGrad
+
+`prepare_training(enable_combine_wgrad=True)` checks mode agreement across
+the EP group and compiles the fused consumer. The workspace keeps stable
+landing and counter storage in the symmetric slab and the device work state
+and dW2 boundaries in the local slab. After the group allocates the symmetric
+root, ranks coordinate peer mapping and bindings before publishing the
+prepared state. A recoverable rank-local mapping failure releases the root
+in the same order across the group and permits the same instance to retry.
+
+`training_backward_with_wgrad()` launches producer-only dGLU on the caller's
+stream. The fused kernel reads its local row pool, shared route metadata,
+and counts. It binds dW1 A through an MN-major view and uses the saved dW1
+boundaries and this backward call's computed dW2 boundaries. The group-wide
+overflow check follows the fused launch. Warm each input geometry before
+Graph capture. The fused consumer can reuse its compiled callable across
+active token counts within the prepared capacity.
 
 ## Overflow and distributed ordering
 

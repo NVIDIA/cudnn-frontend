@@ -700,6 +700,20 @@ offsets, valid WGrad payloads and scales, and dense weight gradients as bytes.
 The FP32 `dprob` comparison uses a numerical tolerance for reduction-order
 variation. GPU results and goldens for these configurations are unverified.
 
+### MoeEp fused backward and WGrad
+
+On Rubin with CuTe DSL 4.8.0 and 4.8.1, the EP1, EP2 and EP4 full-step Graph
+replay cases passed for BF16 and MXFP8 combine at hidden size 1024 and
+intermediate size 512. EP1 covered `baseline + off` and `rolling + rank` with
+0, 1 and 129 active tokens. The distributed cases used `rolling + rank`.
+Two-node EP8 also passed on both DSL versions with 20 alternating full-step
+replays per format. The EP8 test fixes the shapes and storage addresses
+while changing cross-node routes and expert boundaries.
+The checks compare output, activation gradient and both dense weight
+gradients by raw bytes, and FP32 dprob by numerical tolerance. Independent
+reference checks run separately. Batch invariance and golden recording are
+unverified.
+
 ### MoeEp.training_wgrad: replay, expert invariance and warm stress (2026-11-30)
 
 `MoeEp.training_wgrad` runs the vendored Rubin WGrad kernel. Each output tile is reduced by one CTA over its expert's

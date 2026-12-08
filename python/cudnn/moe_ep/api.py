@@ -1182,6 +1182,7 @@ class MoeEp:
         self,
         *,
         device: torch.device | str | int | None = None,
+        enable_combine_wgrad: bool = False,
     ) -> Mapping[
         str,
         tuple[tuple[int, ...], tuple[int, ...], torch.dtype, int],
@@ -1191,6 +1192,10 @@ class MoeEp:
         ``device`` defaults to the current CUDA device. No weights are retained.
         Stable symmetric input and final-output buffers are available through
         :meth:`training_symmetric_buffers`.
+
+        Set ``enable_combine_wgrad=True`` on every EP rank to prepare the
+        fused backward entry on Rubin. The prepared mode is fixed for the
+        lifetime of the training instance.
 
         All training work for this instance must execute sequentially on one
         CUDA stream. This contract is documented but not checked at runtime.
@@ -1210,15 +1215,20 @@ class MoeEp:
                     raise RuntimeError("MoeEp is unusable after an autotune runtime failure")
                 if self._training_state is not None:
                     raise RuntimeError("MoeEp training is already prepared")
+                if not isinstance(enable_combine_wgrad, bool):
+                    raise TypeError("enable_combine_wgrad must be a bool")
                 if self.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
                     raise ValueError("prepare_training requires fc1_weight_layout=GATE_UP_INTERLEAVED_32")
                 resolved_device = _resolve_training_device(device)
                 _backend.validate_training_device(resolved, resolved_device)
             except BaseException as exc:
                 entry_error = exc
-            modes = _backend.gather_training_preflight(resolved, weight_storage_mode, device=resolved_device, stage="prepare_training entry", error=entry_error)
-            if any(mode != weight_storage_mode for mode in modes):
+            mode = (weight_storage_mode, enable_combine_wgrad)
+            modes = _backend.gather_training_preflight(resolved, mode, device=resolved_device, stage="prepare_training entry", error=entry_error)
+            if any(value[0] != weight_storage_mode for value in modes):
                 raise RuntimeError("MoeEpConfig.training_weight_storage_mode must match " "on every expert-parallel rank; modes by rank: " f"{modes}")
+            if any(value != mode for value in modes):
+                raise RuntimeError("enable_combine_wgrad must match on every expert-parallel rank")
             assert resolved_device is not None
             signature = _training_prepare_signature(resolved)
             if any(
@@ -1240,7 +1250,7 @@ class MoeEp:
                         raise ValueError(f"MoeEp backend is bound to {backend.device}; got {resolved_device}")
                 assert backend is not None
                 with torch.cuda.device(resolved_device):
-                    training_state = backend.prepare_training()
+                    training_state = backend.prepare_training(enable_combine_wgrad=True) if enable_combine_wgrad else backend.prepare_training()
                 requirements = training_state.public_requirements()
             except BaseException:
                 if backend is not None and backend is not execution_state.backend:
@@ -1408,9 +1418,80 @@ class MoeEp:
     ]:
         """Run backward sequentially using explicit caller-owned forward state."""
 
+        return self._training_backward_impl(
+            grad_output,
+            topk_idx,
+            topk_weights,
+            weights=weights,
+            fc1_preact=fc1_preact,
+            fc1_a=fc1_a,
+            fc1_sfa=fc1_sfa,
+            valid_route_counts=valid_route_counts,
+            expert_offsets=expert_offsets,
+            out=out,
+        )
+
+    def training_backward_with_wgrad(
+        self,
+        grad_output: MoeTensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        weights: MoeEpNativeBackwardWeights,
+        fc1_preact: torch.Tensor,
+        fc1_a: torch.Tensor,
+        fc1_sfa: torch.Tensor,
+        valid_route_counts: torch.Tensor,
+        expert_offsets: torch.Tensor,
+        out: MoeEpTrainingBackwardOutputs,
+        wgrad_out: MoeEpTrainingWgradOutputs,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run fused backward and overwrite caller-owned dense BF16 weight gradients.
+
+        Prepare with ``enable_combine_wgrad=True``. Keep forward state and weights
+        alive on the launch stream until its backward completes. The returned
+        grad-activation and dprob views share instance storage.
+        """
+
+        return self._training_backward_impl(
+            grad_output,
+            topk_idx,
+            topk_weights,
+            weights=weights,
+            fc1_preact=fc1_preact,
+            fc1_a=fc1_a,
+            fc1_sfa=fc1_sfa,
+            valid_route_counts=valid_route_counts,
+            expert_offsets=expert_offsets,
+            out=out,
+            combined=True,
+            wgrad_out=wgrad_out,
+        )
+
+    def _training_backward_impl(
+        self,
+        grad_output,
+        topk_idx,
+        topk_weights,
+        *,
+        weights,
+        fc1_preact,
+        fc1_a,
+        fc1_sfa,
+        valid_route_counts,
+        expert_offsets,
+        out,
+        combined=False,
+        wgrad_out=None,
+    ):
         with self._lifecycle_lock:
             self._require_training_prepared()
             assert self._training_state is not None
+            prepared_for_combine = getattr(self._training_state, "combine_prepared", None) is not None
+            if combined and not prepared_for_combine:
+                raise RuntimeError("training_backward_with_wgrad requires prepare_training(enable_combine_wgrad=True)")
+            if not combined and prepared_for_combine:
+                raise RuntimeError("a fused training instance requires training_backward_with_wgrad")
             execution_state = self._execution_state
             assert execution_state.backend is not None
             device = execution_state.backend.device
@@ -1473,27 +1554,31 @@ class MoeEp:
                 ),
                 device=device,
             )
-            validate_training_non_aliasing(
-                {
-                    **_named_moe_tensors("grad_output", grad_output),
-                    "topk_idx": topk_idx,
-                    "topk_weights": topk_weights,
-                    **self._native_weight_tensors(weights),
-                    "fc1_preact": fc1_preact,
-                    "fc1_a": fc1_a,
-                    "fc1_sfa": fc1_sfa,
-                    "valid_route_counts": valid_route_counts,
-                    "expert_offsets": expert_offsets,
-                    "out.grad_activation": backward_output.grad_activation,
-                    "out.dprob": backward_output.dprob,
-                    "out.fc1_b": backward_output.fc1_b,
-                    "out.fc1_sfb": backward_output.fc1_sfb,
-                    "out.fc2_a": backward_output.fc2_a,
-                    "out.fc2_sfa": backward_output.fc2_sfa,
-                    "out.fc2_b": backward_output.fc2_b,
-                    "out.fc2_sfb": backward_output.fc2_sfb,
-                }
-            )
+            aliases = {
+                **_named_moe_tensors("grad_output", grad_output),
+                "topk_idx": topk_idx,
+                "topk_weights": topk_weights,
+                **self._native_weight_tensors(weights),
+                "fc1_preact": fc1_preact,
+                "fc1_a": fc1_a,
+                "fc1_sfa": fc1_sfa,
+                "valid_route_counts": valid_route_counts,
+                "expert_offsets": expert_offsets,
+                "out.grad_activation": backward_output.grad_activation,
+                "out.dprob": backward_output.dprob,
+                "out.fc1_b": backward_output.fc1_b,
+                "out.fc1_sfb": backward_output.fc1_sfb,
+                "out.fc2_a": backward_output.fc2_a,
+                "out.fc2_sfa": backward_output.fc2_sfa,
+                "out.fc2_b": backward_output.fc2_b,
+                "out.fc2_sfb": backward_output.fc2_sfb,
+            }
+            if combined:
+                layouts = validate_training_wgrad_outputs(execution_state.resolved_config, wgrad_out, device=device)
+                if any(contract != (torch.bfloat16, MoeEpWgradLayout.GEMM_ROW_MAJOR) for contract in layouts.values()):
+                    raise ValueError("wgrad_out must use dense BF16 GEMM_ROW_MAJOR buffers")
+                aliases.update({"wgrad_out.fc1": wgrad_out.fc1, "wgrad_out.fc2": wgrad_out.fc2})
+            validate_training_non_aliasing(aliases)
             from ._megamoe_backend.mxfp8._training_execute import (
                 launch_training_backward,
             )
@@ -1515,6 +1600,7 @@ class MoeEp:
                     valid_route_counts=valid_route_counts,
                     expert_offsets=expert_offsets,
                     out=backward_output,
+                    **({"wgrad_out": wgrad_out} if combined else {}),
                 )
 
     def training_wgrad(
@@ -1539,6 +1625,8 @@ class MoeEp:
         with self._lifecycle_lock:
             self._require_training_prepared()
             assert self._training_state is not None
+            if getattr(self._training_state, "combine_prepared", None) is not None:
+                raise RuntimeError("a fused training instance requires training_backward_with_wgrad")
             execution_state = self._execution_state
             assert execution_state.backend is not None
             device = execution_state.backend.device

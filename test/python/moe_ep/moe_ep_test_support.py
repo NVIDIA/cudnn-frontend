@@ -1705,6 +1705,7 @@ def _fixed_training_reference(
     gate_up_clamp,
     ep_group=None,
     num_experts=None,
+    quantized_router_grad=False,
     **config_overrides,
 ):
     """Run the standalone oracle for EP1 or a distributed EP group."""
@@ -1742,6 +1743,7 @@ def _fixed_training_reference(
         fc1_c,
         route_metadata,
         wgrad_forward_stash=forward_stash,
+        quantized_router_grad=quantized_router_grad,
     )
     return (
         output,

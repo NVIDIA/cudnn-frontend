@@ -8,7 +8,8 @@ Inference and training share one `MoeEp` object but use separate call
 surfaces:
 
 - `MoeEp.__call__` and `warmup` for inference;
-- `prepare_training`, `training_forward`, and `training_backward` for training.
+- `prepare_training`, `training_forward`, `training_backward`, and the opt-in Rubin
+  `training_backward_with_wgrad` for training.
 
 Training is stateless with respect to caller tensors. The operator retains
 compiled kernels, runtime state, and one instance-owned NVSHMEM workspace, but it does not
@@ -689,6 +690,24 @@ defined. For local expert `e`, let `begin` be zero when `e == 0` and
 `MoeEp.training_wgrad` (below) and the grouped WGrad API both derive each
 expert's K extent from adjacent `expert_offsets`, so both consume these
 operands directly.
+
+### Rubin fused backward and WGrad
+
+Set `enable_combine_wgrad=True` in `op.prepare_training(device=device)` on
+every EP rank. Use `training_backward_with_wgrad` with the same forward
+state and backward output buffers shown above, plus `wgrad_out` with dense,
+row-major BF16 buffers of shapes `(E_local, H, 2I)` and `(E_local, I, H)`.
+The method returns the active grad-activation and dprob views and overwrites
+both weight gradients. Use the same CUDA stream for the forward and backward.
+Warm the requested input geometry before CUDA Graph capture and keep the same
+buffer addresses and token count during replay.
+
+Fused training requires Rubin SM107, a CuTe DSL CUDA compiler version 13.4 or
+later with Rubin TMA overrides, contiguous native weights, and
+`drop_on_overflow=False`. Use up to eight EP ranks within one NVLink domain.
+Hidden and intermediate sizes must be multiples of 512. Use `baseline + off`
+or `rolling + rank` backward tuning with the default `token_back_mode`.
+Prepare a separate instance for the standalone training path.
 
 ### Training WGrad
 

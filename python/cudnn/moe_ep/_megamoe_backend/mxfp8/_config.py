@@ -108,7 +108,7 @@ class Mxfp8KernelConfig:
     combine_format: str
     weight_storage_mode: str
     group_hint: int
-    token_back_mode: str
+    token_back_mode: str | None
     epi_flag_batch: tuple[int, int]
     flag_batch: int
     mma_tiler_mnk: tuple[int, int, int] = (256, 256, 128)

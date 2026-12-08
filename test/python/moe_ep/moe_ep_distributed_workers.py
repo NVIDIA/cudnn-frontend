@@ -548,11 +548,12 @@ def _make_distributed_backward_inputs(
     *,
     token_count: int = 2,
     dedup_peer_stride: int | None = None,
+    local_experts: int = 2,
+    intermediate: int = 256,
 ):
     """Build the legacy routing case or send each token to two experts on one peer."""
 
     generator = torch.Generator(device=device).manual_seed(20260828 + ep_rank)
-    local_experts, intermediate = 2, 256
     activation = (
         torch.randn(
             token_count,
@@ -615,6 +616,369 @@ def _make_distributed_backward_inputs(
         topk_idx,
         topk_weights,
     ), grad_output
+
+
+def _run_combine_wgrad_case(
+    *,
+    device,
+    ep_group,
+    rank,
+    world,
+    combine_format,
+    peer_stride,
+    replays,
+    empty_source=False,
+    small_pool=False,
+    cover_boundaries=False,
+    rank_dedup=None,
+):
+    """Compare the real fused entry with independent and legacy training steps."""
+
+    import time
+
+    from cudnn import MoeEp, MoeEpFc1WeightLayout, MoeEpTuningConfig
+
+    max_tokens = 128 if small_pool else (129 if cover_boundaries else 3)
+    experts = 2 if small_pool else 4
+    if rank_dedup is None:
+        rank_dedup = world > 1 and not small_pool
+    hidden, intermediate = 1024, 512
+    tokens = (65, 64)[rank] if small_pool else max_tokens
+    args, grad = _make_distributed_backward_inputs(
+        rank,
+        world,
+        device,
+        hidden,
+        token_count=tokens,
+        dedup_peer_stride=peer_stride,
+        local_experts=experts,
+        intermediate=intermediate,
+    )
+    if empty_source and rank == 0:
+        args = (args[0][:0], *args[1:3], args[3][:0], args[4][:0])
+        grad = grad[:0]
+    route = args[3]
+    gates = args[4]
+    if small_pool:
+        route.copy_(_combine_small_pool_routes(rank, device))
+    swapped = route.flip(1).contiguous()
+    if not small_pool:
+        swapped.add_(1)
+    if cover_boundaries:
+        swapped[:2].masked_fill_(swapped[:2] == 1, 3)
+        swapped[2:3].masked_fill_(swapped[2:3] == 2, 0)
+    routes = (route.clone(), swapped)
+    weights_per_route = (gates.clone(), gates.flip(1).contiguous())
+    shapes = dict(
+        num_experts=world * experts, max_tokens_per_rank=max_tokens, physical_recv_pool_rows=None, drop_on_overflow=False, combine_format=combine_format
+    )
+    independent = []
+    for indices, gate in zip(routes, weights_per_route, strict=True):
+        y, dx, dprob, operands = _fixed_training_reference(
+            (*args[:3], indices, gate),
+            grad,
+            ep_group=ep_group,
+            gate_up_clamp=None,
+            quantized_router_grad=True,
+            **shapes,
+        )
+        dw1, dw2 = operands.dense_wgrads()
+        independent.append((y, dx, dprob, _interleave_fc1_wgrad(dw1).contiguous(), dw2.contiguous()))
+    if small_pool:
+        shapes["physical_recv_pool_rows"] = 256
+
+    weights = _fixed_training_weights(args)
+
+    def make_op(fused):
+        tuning = MoeEpTuningConfig(
+            dgrad_optimization="rolling" if rank_dedup else "baseline",
+            input_dedup_mode="rank" if rank_dedup else "off",
+            token_back_mode="standalone_warps" if rank_dedup and not fused else "epi_warps",
+        )
+        return MoeEp(
+            _moe_ep_config(
+                **shapes,
+                hidden_size=hidden,
+                intermediate_size=intermediate,
+                top_k=2,
+                ep_group=ep_group,
+                validation_mode="trusted",
+                fc1_weight_layout=MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32,
+                training_backward_tuning=tuning,
+            )
+        )
+
+    def buffers(op, fused):
+        contracts = op.prepare_training(device=device, enable_combine_wgrad=fused)
+        staging = _allocate_training_weight_staging(weights)
+        native = (op.pack_forward_weights(weights[0], out=staging[0]), op.pack_backward_weights(weights[1], out=staging[1]))
+        outputs = _allocate_stateless_training_outputs(contracts, device, op.training_symmetric_buffers())
+        return native, outputs, _allocate_training_wgrad_outputs(independent[0][3:])
+
+    def select(case):
+        route.copy_(routes[case])
+        gates.copy_(weights_per_route[case])
+
+    baseline = []
+    with make_op(False) as legacy:
+        native, outputs, gradients = buffers(legacy, False)
+        for case in range(2):
+            select(case)
+            y, dx, dprob, operands = _run_stateless_training_step(legacy, args, grad, native, outputs)
+            legacy.training_wgrad(operands, out=gradients)
+            baseline.append(tuple(value.clone() for value in (y, dx, dprob, gradients.fc1, gradients.fc2)))
+        torch.cuda.synchronize(device)
+
+    with make_op(True) as op:
+        native, outputs, gradients = buffers(op, True)
+        forward, backward = outputs
+        producer = op._training_state.backward_prepared.kernel
+        assert producer.token_back_mode is None
+        assert producer.input_dedup_mode == ("rank" if rank_dedup else "off")
+        assert op._training_state.combine_prepared.entry.fused.wgrad.dw1.a_major_mode.name == "MN"
+
+        def step(take=None):
+            active = slice(0, take)
+            _poison_training_outputs_for_test(forward, backward)
+            gradients.fc1.fill_(float("nan"))
+            gradients.fc2.fill_(float("nan"))
+            y = op.training_forward(args[0][active], route[active], gates[active], weights=native[0], out=forward)
+            dx, dprob = op.training_backward_with_wgrad(
+                grad[active],
+                route[active],
+                gates[active],
+                weights=native[1],
+                fc1_preact=forward.fc1_preact,
+                fc1_a=forward.fc1_a,
+                fc1_sfa=forward.fc1_sfa,
+                valid_route_counts=forward.valid_route_counts,
+                expert_offsets=forward.expert_offsets,
+                out=backward,
+                wgrad_out=gradients,
+            )
+            return y, dx, dprob, gradients.fc1, gradients.fc2, forward.expert_offsets, op._training_state.combine_buffers.ends2
+
+        eager = []
+        for case in range(2):
+            select(case)
+            eager.append(tuple(value.clone() for value in step()))
+            if cover_boundaries:
+                expected_counts = (129, 129, 0, 0) if case == 0 else (1, 127, 128, 2)
+                assert tuple(forward.valid_route_counts.tolist()) == expected_counts
+            if small_pool:
+                counts = (128, 1) if rank == 0 else (65, 64)
+                assert tuple(op._training_state.combine_buffers.counts.tolist()) == counts
+                assert op._execution_state.resolved_config.receive_capacity.training_logical_route_capacity == 129
+                assert op._training_state.views(token_count=tokens).scratch.backward_overflow.item() == 0
+        torch.cuda.synchronize(device)
+        if ep_group is not None:
+            dist.barrier(group=ep_group)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            select(0)
+            with torch.cuda.graph(graph):
+                captured = step()
+            snapshots = []
+            for index in range(replays):
+                case = index % 2
+                if (rank + index) % 3 == 0:
+                    time.sleep(0.002)
+                select(case)
+                graph.replay()
+                snapshots.append((case, tuple(value.clone() for value in captured)))
+            torch.cuda.synchronize(device)
+        finally:
+            graph.reset()
+
+        error = None
+        try:
+            if world == 8:
+                for lhs, rhs in zip(eager[0][5:], eager[1][5:], strict=True):
+                    assert lhs[-1].item() == rhs[-1].item() and not torch.equal(lhs, rhs)
+            for case, actual in enumerate(eager):
+                torch.testing.assert_close(actual[2], baseline[case][2], rtol=1e-5, atol=1e-4)
+                _assert_matches_reference(actual[0], independent[case][0])
+                _assert_backward_matches(actual[1:3], independent[case][1:3], routes[case])
+                for result, reference, legacy in zip(actual[3:5], independent[case][3:], baseline[case][3:], strict=True):
+                    assert torch.isfinite(result).all()
+                    torch.testing.assert_close(result.float(), reference.float(), rtol=0.1, atol=0.1)
+                    torch.testing.assert_close(result, legacy, rtol=0.1, atol=0.1)
+            for case, actual in snapshots:
+                reference = eager[case]
+                outputs = ((0, "y"), (1, "dx"), (3, "dW1"), (4, "dW2"), (5, "dW1 ends"), (6, "dW2 ends"))
+                assert_bitwise(
+                    {name: actual[index] for index, name in outputs},
+                    {name: reference[index] for index, name in outputs},
+                    label=f"Combine–WGrad replay case {case}",
+                )
+                torch.testing.assert_close(actual[2], reference[2], rtol=1e-5, atol=1e-4)
+        except BaseException as exc:
+            error = exc
+        if ep_group is not None:
+            errors = [None] * world
+            dist.all_gather_object(errors, None if error is None else repr(error), group=ep_group)
+            if error is None and any(errors):
+                raise AssertionError(f"Combine–WGrad checks failed on peers: {errors}")
+        if error is not None:
+            raise error
+        if cover_boundaries:
+            compiled = op._training_state.combine_callable
+            select(0)
+            for active_tokens in (0, 1):
+                eager_short = tuple(value.clone() for value in step(active_tokens))
+                torch.cuda.synchronize(device)
+                assert eager_short[0].shape[0] == eager_short[1].shape[0] == active_tokens
+                assert all(torch.isfinite(value).all() for value in eager_short[:5])
+                if active_tokens == 0:
+                    assert not eager_short[3].count_nonzero().item() and not eager_short[4].count_nonzero().item()
+                short_graph = torch.cuda.CUDAGraph()
+                try:
+                    with torch.cuda.graph(short_graph):
+                        short = step(active_tokens)
+                    short_graph.replay()
+                    torch.cuda.synchronize(device)
+                    indices = (0, 1, 3, 4, 5, 6)
+                    assert_bitwise(
+                        {str(index): short[index] for index in indices},
+                        {str(index): eager_short[index] for index in indices},
+                        label=f"EP1 T={active_tokens}",
+                    )
+                    torch.testing.assert_close(short[2], eager_short[2], rtol=1e-5, atol=1e-4)
+                finally:
+                    short_graph.reset()
+            assert op._training_state.combine_callable is compiled
+
+
+def _combine_small_pool_routes(rank, device, *, overflow=False):
+    if rank == 0:
+        route = torch.tensor([[0, 2]], dtype=torch.int32, device=device).repeat(65, 1)
+    else:
+        route = torch.tensor([[0, 3]], dtype=torch.int32, device=device).repeat(64, 1)
+        route[-1, 0] = 1
+        if overflow:
+            route[-1, 1] = 0
+    return route
+
+
+def _combine_wgrad_overflow_worker(rank, init_file, evidence, combine_format, use_graph, probe):
+    """Run an isolated overflow check with one more route on EP rank zero."""
+
+    import os
+    from pathlib import Path
+
+    from cudnn import MoeEp, MoeEpFc1WeightLayout, MoeEpTrainingWgradOutputs
+
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        "nccl",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        device_id=device,
+        timeout=timedelta(seconds=120),
+    )
+    args, grad = _make_distributed_backward_inputs(rank, 2, device, 1024, token_count=(65, 64)[rank], dedup_peer_stride=1, intermediate=512)
+    weights = _fixed_training_weights(args)
+    route, gates = args[3:]
+    route.copy_(_combine_small_pool_routes(rank, device))
+    excessive = _combine_small_pool_routes(rank, device, overflow=True)
+    op = MoeEp(
+        _moe_ep_config(
+            num_experts=4,
+            hidden_size=1024,
+            intermediate_size=512,
+            top_k=2,
+            ep_group=dist.group.WORLD,
+            max_tokens_per_rank=128,
+            physical_recv_pool_rows=256,
+            drop_on_overflow=False,
+            combine_format=combine_format,
+            fc1_weight_layout=MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32,
+            validation_mode="trusted",
+        )
+    )
+    requirements = op.prepare_training(device=device, enable_combine_wgrad=True)
+    staging = _allocate_training_weight_staging(weights)
+    forward_weight = op.pack_forward_weights(weights[0], out=staging[0])
+    backward_weight = op.pack_backward_weights(weights[1], out=staging[1])
+    forward, backward = _allocate_stateless_training_outputs(requirements, device, op.training_symmetric_buffers())
+    wgrad = MoeEpTrainingWgradOutputs(
+        fc1=torch.empty(2, 1024, 1024, dtype=torch.bfloat16, device=device),
+        fc2=torch.empty(2, 512, 1024, dtype=torch.bfloat16, device=device),
+    )
+    state = op._training_state
+    original_apply = state.apply_overflow
+    original_assert = torch._assert_async
+    recorded = torch.ones(1, dtype=torch.bool, device=device)
+    backward_check = []
+
+    def record_assert(predicate, message):
+        assert "receive route-pool overflow" in message and "backward" in message
+        backward_check.append(message)
+        if probe:
+            recorded.copy_(predicate)
+        else:
+            original_assert(predicate, message)
+
+    def apply_overflow(*, phase):
+        if phase == "backward":
+            with patch.object(torch, "_assert_async", record_assert):
+                original_apply(phase=phase)
+
+    state.apply_overflow = apply_overflow
+
+    def step():
+        op.training_forward(args[0], route, gates, weights=forward_weight, out=forward)
+        op.training_backward_with_wgrad(
+            grad,
+            route,
+            gates,
+            weights=backward_weight,
+            fc1_preact=forward.fc1_preact,
+            fc1_a=forward.fc1_a,
+            fc1_sfa=forward.fc1_sfa,
+            valid_route_counts=forward.valid_route_counts,
+            expert_offsets=forward.expert_offsets,
+            out=backward,
+            wgrad_out=wgrad,
+        )
+
+    step()
+    torch.cuda.synchronize(device)
+    if probe:
+        assert recorded.item(), "valid warm-up triggered the backward overflow predicate"
+    backward_check.clear()
+    dist.barrier()
+    graph = None
+    if use_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            step()
+    route.copy_(excessive)
+    try:
+        if graph is None:
+            step()
+        else:
+            graph.replay()
+        torch.cuda.synchronize(device)
+    except RuntimeError as error:
+        if probe or not backward_check or "device-side assert" not in str(error):
+            raise
+        assert (Path(evidence) / f"probe-{rank}").is_file()
+        (Path(evidence) / f"assert-{rank}").write_text(backward_check[-1])
+        # A device assert leaves a sticky context. The parent validates both
+        # ranks and each worker exits without collective device cleanup.
+        os._exit(0)
+
+    assert probe, "expected a device assert from the fused backward overflow check"
+    assert backward_check and not recorded.item(), "fused backward did not report overflow"
+    assert int(state.combine_buffers.ends2[-1].item()) <= 256
+    if graph is not None:
+        graph.reset()
+    (Path(evidence) / f"probe-{rank}").write_text(backward_check[-1])
+    op.close()
+    dist.destroy_process_group()
 
 
 def _make_distributed_uneven_backward_inputs(
