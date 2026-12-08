@@ -4214,7 +4214,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         if self.swap_ab is not None:
             self._not_implemented_error_if(
                 not self._fp8_swap_ab_leg(),
-                "SWAP_AB requires per-tensor FP8 SM100 D64 paged or SM100/SM103/SM107 D128 dense decode, CGA1 and supported query geometry, without extra epilogues",
+                "SWAP_AB requires per-tensor FP8 SM100 D64 paged, SM107 D128 paged (group packed) or SM100/SM103/SM107 D128 dense decode, CGA1 and supported query geometry, without extra epilogues",
             )
         if self.cluster_reduce:
             reason = self._cluster_reduce_decline()
@@ -4806,7 +4806,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # prefill sub-tiles. D128 keeps its existing one-unit envelope.
         explicit_fp8_decode = self.swap_ab == 1 and self._fp8_swap_ab_leg()
         fp8_d64_decode = explicit_fp8_decode and self.flavor == (64, 64)
-        if explicit_fp8_decode and not self.paged:
+        if explicit_fp8_decode and (not self.paged or self._device_cc == (10, 7)):
             params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=8)
         elif (
             self._device_cc in ((10, 0), (10, 3))
