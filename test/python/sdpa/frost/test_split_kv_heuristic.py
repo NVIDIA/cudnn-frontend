@@ -1836,3 +1836,34 @@ def test_bi_d128_decode_over_warp_gathered_pages_leads_swap_ab(device_cc, page):
         for s_kv in (8192, 32768):
             plans = _bi_plans(b=b, h_q=32, h_kv=8, s_kv=s_kv, d_qk=128, d_v=128, page_size=page, causal=False, bottom_right=False, device_cc=device_cc)
             assert plans and plans[0][0] == "sdpa_fwd_sm100_bi_swap", (b, s_kv, plans[:2])
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
+def test_d128_swap_ab_full_cache_split_model_skips_top_left_diagonals(device_cc, monkeypatch):
+    """The D128 swap-AB decode split model prices a stream over the whole cache. A top-left diagonal leaves a single query
+    only the first keys (causal: one; right bound r: r + 1), so neither spelling may reach it; bottom-right and unmasked do."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics as H
+
+    priced = []
+    model = H.choose_decode_tile_split_kv
+
+    def spy(**kw):
+        priced.append(kw.get("stream_bytes", 1.0))
+        return model(**kw)
+
+    monkeypatch.setattr(H, "choose_decode_tile_split_kv", spy)
+    full = _bf16_facts(device_cc, B200_SMS, 1, 16, 2, 1, 32768, 128, 128, paged=True)
+    masks = {
+        "unmasked": (full, True),
+        "bottom-right causal": (replace(full, causal=True, bottom_right=True), True),
+        "bottom-right, right bound 16": (replace(full, bottom_right=True, right_band_widening=True, right_bound=16), True),
+        "top-left causal": (replace(full, causal=True, bottom_right=False), False),
+        "top-left, right bound 16": (replace(full, causal=False, bottom_right=False, right_band_widening=True, right_bound=16), False),
+    }
+    for mask, (facts, whole_cache) in masks.items():
+        priced.clear()
+        assert _first_plan(facts) is not None, mask
+        assert (0.5 in priced) == whole_cache, f"{mask}: D128 full-cache model {'skipped' if whole_cache else 'consulted'}"
