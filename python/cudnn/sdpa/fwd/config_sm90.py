@@ -50,12 +50,16 @@ TILE_N = 64
 # NOT_SERVED. The adapter, the engine row and the tests share these spellings.
 D512_FLAVOR = (D_TILE, D_TILE)
 D128_FLAVOR = (128, 128)
-FLAVORS = (D128_FLAVOR, D512_FLAVOR)
+# The dedicated 128 x 96 MLA-width template: exact (192, 128) heads, dense, without a bias or the D128 NOT_SERVED features.
+D192_128_FLAVOR = (192, 128)
+FLAVORS = (D128_FLAVOR, D192_128_FLAVOR, D512_FLAVOR)
+# Flavors that serve only their own (D_QK, D_V) pair; the others serve every pair up to theirs above FLAVOR_FLOORS.
+FLAVOR_EXACT = frozenset({D192_128_FLAVOR})
 # Each flavor's fixed CTA tile, (tile_m, tile_n): Q rows by keys. A pinned tile names the
 # flavor whose tile it is (a 128 tile the D128 template, a 64 tile the D512 body), and the
 # adapter refuses a tile no flavor of the declaration has; the engine row states the same
 # (Capabilities.tile_ms_by_d_shape / tile_ns_by_d_shape).
-FLAVOR_TILES = {D512_FLAVOR: (TILE_M, TILE_N), D128_FLAVOR: (128, 128)}
+FLAVOR_TILES = {D512_FLAVOR: (TILE_M, TILE_N), D128_FLAVOR: (128, 128), D192_128_FLAVOR: (128, 96)}
 # Native-range floor per flavor, in the engine row's d_envelope_floors vocabulary: D128
 # serves head dims in (127, 128], i.e. exactly (128, 128). D512 has no template floor: it
 # serves every pair up to its tile (the engine row's floors are ROW decisions,
@@ -75,7 +79,8 @@ D128_NOT_SERVED = {
     "pack_gqa": "PackGQA",
     "bias_fp32": "an FP32 additive bias",
 }
-NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED}
+D192_128_NOT_SERVED = {**D128_NOT_SERVED, "bias": "an additive bias"}
+NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED, D192_128_FLAVOR: D192_128_NOT_SERVED}
 
 # The route's cutoff on L, a causal plan's mean KV tiles per Q tile: from L 48 every causal D128 plan of the walk's rule
 # goes one tile per CTA, whatever kind the rule picks (d128_causal_route). On H100 SXM GPUs (#1159's harness, bf16,
@@ -375,7 +380,7 @@ def d128_claim_coords(item: int, q_tiles: int, heads: int) -> tuple[int, int, in
 
 
 def declared_features(
-    *, thd=False, sink=False, window_left=None, window_right=None, lengths=False, pack_gqa=False, paged=False, split_kv=1, bias_fp32=False
+    *, thd=False, sink=False, window_left=None, window_right=None, lengths=False, pack_gqa=False, paged=False, split_kv=1, bias_fp32=False, bias=False
 ) -> frozenset[str]:
     """The features one declaration names, in the vocabulary of ``NOT_SERVED``.
 
@@ -383,7 +388,7 @@ def declared_features(
     each None when absent; a ``window_right`` of 0 is plain causal and names nothing.
     ``lengths`` is any per-batch Q or KV length tensor, ``paged`` a paged K/V pool and
     ``split_kv`` the KV partition count (1, unsplit, names nothing) and ``bias_fp32`` an
-    additive score bias in FP32 (one in the Q/K/V dtype names nothing).
+    additive score bias in FP32 (one in the Q/K/V dtype names nothing unless ``bias`` is set, which names any bias).
     """
     named = (
         ("thd", thd),
@@ -395,6 +400,7 @@ def declared_features(
         ("lengths", lengths),
         ("pack_gqa", pack_gqa),
         ("bias_fp32", bias_fp32),
+        ("bias", bias),
     )
     return frozenset(feature for feature, on in named if on)
 
@@ -458,7 +464,10 @@ def pick_flavor(d_qk: int, d_v: int, flavors: tuple[tuple[int, int], ...] = (D51
     for flavor in FLAVORS:
         if flavor == D512_FLAVOR or flavor not in flavors or declared & NOT_SERVED.get(flavor, {}).keys():
             continue
-        if d_qk <= flavor[0] and d_v <= flavor[1] and min(d_qk, d_v) > FLAVOR_FLOORS.get(flavor, 0):
+        if flavor in FLAVOR_EXACT:
+            if (d_qk, d_v) == flavor:
+                return flavor
+        elif d_qk <= flavor[0] and d_v <= flavor[1] and min(d_qk, d_v) > FLAVOR_FLOORS.get(flavor, 0):
             return flavor
     return D512_FLAVOR
 
@@ -488,17 +497,10 @@ def declares_lengths(facts) -> bool:
     )
 
 
-def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
-    """Why the SM90 row's 128 x 128 tile, the dedicated D128 template (#378), cannot run this graph with this packing
-    and split, or None: :func:`d128_decline` on the graph's declared features, then the two declines that are the
-    row's alone: S_q == 1 (decode is outside the scope #378 accepted; the D512 body keeps it, while the direct adapter
-    serves it on D128), and the adapter's pending unpadded bottom-right S_q > S_kv, declined as native_d64_mismatch
-    declines it for D64 so the row ranks no D128 plan that cannot build. ``facts`` is the graph's
-    ``graph_analyzer.SdpaGraphFacts``. It lives here, beside the decline it extends, so the row's placement can ask it
-    without importing the engines module."""
+def _graph_declared(facts, pack_gqa: bool, split_kv: int) -> frozenset[str]:
     import cudnn
 
-    declared = declared_features(
+    return declared_features(
         thd=facts.thd,
         sink=facts.has_sink,
         window_left=facts.window_left,
@@ -508,15 +510,47 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
         paged=facts.has_paged_kv,
         split_kv=split_kv,
         bias_fp32=bool(facts.has_bias and facts.bias_t is not None and facts.bias_t.get_data_type() == cudnn.data_type.FLOAT),
+        bias=bool(facts.has_bias),
     )
-    why = d128_decline(facts.d_qk, facts.d_v, declared)
-    if why is not None:
-        return why
+
+
+def _row_graph_declines(facts, declared: frozenset[str]) -> str | None:
     if facts.s_q == 1:
         return "s_q == 1 (decode) is outside the SM90 D128 template's scope; the 64 x 64 tile serves it"
     if facts.causal and facts.bottom_right and facts.s_q > facts.s_kv and "lengths" not in declared:
         return "unpadded bottom-right S_q > S_kv is not yet supported on SM90"
     return None
+
+
+def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
+    """Why the SM90 row's 128 x 128 tile, the dedicated D128 template (#378), cannot run this graph with this packing
+    and split, or None: :func:`d128_decline` on the graph's declared features, then the two declines that are the
+    row's alone: S_q == 1 (decode is outside the scope #378 accepted; the D512 body keeps it, while the direct adapter
+    serves it on D128), and the adapter's pending unpadded bottom-right S_q > S_kv, declined as native_d64_mismatch
+    declines it for D64 so the row ranks no D128 plan that cannot build. ``facts`` is the graph's
+    ``graph_analyzer.SdpaGraphFacts``. It lives here, beside the decline it extends, so the row's placement can ask it
+    without importing the engines module."""
+    declared = _graph_declared(facts, pack_gqa, split_kv)
+    why = d128_decline(facts.d_qk, facts.d_v, declared)
+    return why if why is not None else _row_graph_declines(facts, declared)
+
+
+def d192_128_decline(d_qk: int, d_v: int, declared: frozenset[str] = frozenset()) -> str | None:
+    """Why the D192/V128 template does not serve a ``(d_qk, d_v)`` declaration naming ``declared``, or None."""
+    if pick_flavor(d_qk, d_v, FLAVORS) != D192_128_FLAVOR:
+        return f"SM90's 128 x 96 tile (the D192/V128 template) serves exact (192, 128) head dims; graph has D_QK={d_qk}/D_V={d_v}"
+    for feature, label in D192_128_NOT_SERVED.items():
+        if feature in declared:
+            return f"SM90's 128 x 96 tile (the D192/V128 template) does not serve {label}"
+    return None
+
+
+def d192_128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
+    """:func:`d128_graph_decline` for the D192/V128 template: its declined features, then the row's S_q == 1 and
+    unpadded bottom-right S_q > S_kv declines."""
+    declared = _graph_declared(facts, pack_gqa, split_kv)
+    why = d192_128_decline(facts.d_qk, facts.d_v, declared)
+    return why if why is not None else _row_graph_declines(facts, declared)
 
 
 def dense_bind_strides(shape: tuple, strides: tuple, elem_bytes: int) -> tuple | None:
@@ -573,8 +607,8 @@ class TemplateParams:
     # Overlap switch of the D128 template (sm90/d128_f16_multi_q/kernel.py), appended so every earlier specialization
     # keeps its defaults: False renders the v1 loop. intra_wg_overlap issues QK(t) and PV(t-1) as two WGMMA groups in
     # flight together inside each compute warpgroup, and computes the same O and Stats bit for bit, up to the sign of a
-    # zero O element. SdpaFwdDslSm90 sets the shipped value (api_dsl.D128_INTRA_WG_OVERLAP) for the D128 flavor only;
-    # D512 refuses it.
+    # zero O element. SdpaFwdDslSm90 sets the shipped value (api_dsl.D128_INTRA_WG_OVERLAP) for the D128 flavor; the
+    # D192/V128 template requires it and D512 refuses it.
     intra_wg_overlap: bool = False
     # Persistent switch of the D128 template, appended after the overlap one so every earlier specialization keeps its
     # default (False: one work tile per CTA). persistent launches min(work items, persistent_ctas) CTAs that each loop
@@ -701,7 +735,7 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     other than 0, 1 and 2 or outside a persistent causal NATURAL record without the
     walk, then runs the same checks under its own name.
     """
-    if flavor == D128_FLAVOR:
+    if flavor in (D128_FLAVOR, D192_128_FLAVOR):
         declared = declared_features(
             thd=params.thd_varlen,
             sink=params.has_sink,
@@ -712,12 +746,17 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             paged=params.page_size != 0,
             split_kv=params.split_kv,
             bias_fp32=params.bias_fp32,
+            bias=params.has_bias,
         )
         if params.persistent and (params.seq_q_lens_present or params.seq_kv_lens_present):
             raise ValueError("SM90 D128 per-batch lengths require one work tile per CTA")
-        for feature, label in D128_NOT_SERVED.items():
+        for feature, label in NOT_SERVED[flavor].items():
             if feature in declared:
-                raise ValueError(f"SM90 D128 does not serve {label}; the D512 body (tile 64) serves such declarations")
+                raise ValueError(f"SM90 D{flavor[0]} does not serve {label}; the D512 body (tile 64) serves such declarations")
+        if flavor == D192_128_FLAVOR and not params.intra_wg_overlap:
+            raise ValueError("SM90 D192 runs the overlapped loop only (intra_wg_overlap)")
+        if flavor == D192_128_FLAVOR and (params.persistent or params.causal_walk or params.causal_claim):
+            raise ValueError("SM90 D192 runs one work tile per CTA: no persistent loop, causal walk or claim counter")
     elif flavor != D512_FLAVOR:
         raise ValueError(f"SM90 has no {flavor} template; flavors: {sorted(FLAVORS)}")
     if flavor == D512_FLAVOR and params.intra_wg_overlap:
