@@ -428,7 +428,7 @@ def build_chain_forward(
     seed_name = dtype_name(seed.dtype) if has_seed else "float32"
     gate_scale_log2 = float(gate_lower_bound) * kda_summary_f16.LOG2_E
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_buffers[0] is not None else 0
-    key = (
+    disk_key = (
         str(q.dtype),
         str(state_x.dtype),
         str(final_state.dtype) if final_state is not None else "none",
@@ -438,7 +438,6 @@ def build_chain_forward(
         str(dt_bias.dtype) if dt_bias is not None else "none",
         str(beta.dtype),
         seed_name,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -465,6 +464,7 @@ def build_chain_forward(
         (int(fold_rows), tuple(str(buffer.dtype) if buffer is not None else None for buffer in fold_buffers)),
         int(state_head_divisor),
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_forward_cache:
         summary_cfg, prefill_cfg = build_configs(
             io_dtype,
@@ -572,7 +572,7 @@ def build_chain_forward(
             *fold_placeholders,
             int(state_head_divisor),
             from_dlpack(state_wave_counts, assumed_align=4).mark_layout_dynamic() if state_wave_counts is not None else None,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_kda_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -893,7 +893,7 @@ def build_chain_summary(
     tail_name = dtype_name(final_state.dtype)
     summary_name = dtype_name(transition.dtype) if emit_summary else "float32"
     gate_scale_log2 = float(gate_lower_bound) * kda_summary_f16.LOG2_E
-    key = (
+    disk_key = (
         str(k.dtype),
         str(cu_seqlens.dtype),
         str(gate.dtype),
@@ -903,7 +903,6 @@ def build_chain_summary(
         seed_name,
         tail_name,
         summary_name,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -922,6 +921,7 @@ def build_chain_summary(
         bool(tail),
         tail_enable is not None,
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_summary_cache:
         summary_cfg = kda_summary_f16.build_cfg(
             io_dtype,
@@ -986,7 +986,7 @@ def build_chain_summary(
             ),
             cuda.CUstream(int(stream)),
             from_dlpack(tail_enable, assumed_align=16).mark_layout_dynamic() if tail_enable is not None else None,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_kda_chain_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
