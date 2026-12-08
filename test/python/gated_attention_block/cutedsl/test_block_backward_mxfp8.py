@@ -1143,6 +1143,16 @@ def _oracle_seeded(res) -> dict:
     return _oracle(res, modelled=True, seeded=seed)
 
 
+def _band_frac(got: torch.Tensor, band_ref: torch.Tensor) -> torch.Tensor:
+    """Per cell, a bf16 band against its fp64 reference as a fraction of the bf16 block's bound (``_ATOL_FRAC x max|ref| + _RTOL x |ref|``).
+    An all-zero reference band has a zero bound: an exact match is 0 of it and any other value is infinitely outside -- never ``0 / 0``,
+    whose NaN would propagate through a row maximum across bands and compare False against 1.0, hiding another band's miss."""
+    ref64 = band_ref.double()
+    bound = _ATOL_FRAC[got.dtype] * ref64.abs().max() + _RTOL[got.dtype] * ref64.abs()
+    diff = (got.double() - ref64).abs()
+    return torch.where(bound > 0, diff / bound, torch.where(diff == 0, 0.0, math.inf))
+
+
 def _report_seeded_intermediates(res, v: dict, ref: dict) -> dict:
     """Localisation between B4 and the outputs (no new bound): the block's bf16 ``dqkvg`` bands (B3's dG, B5+B6's dQ_pre / dK_pre)
     against the seeded oracle's fp64 bands as a fraction of the bf16 block's bound, PRINTED; the slab's V band ``torch.equal`` the
@@ -1169,8 +1179,7 @@ def _report_seeded_intermediates(res, v: dict, ref: dict) -> dict:
         _report_close(_cols(dqkvg, off, heads, d), ref[key], f"band {name} vs the seeded oracle")
         band_ref = ref[key].reshape(t, heads * d)
         ref_slab[:, off : off + heads * d] = band_ref
-        band_bound = _ATOL_FRAC[dqkvg.dtype] * band_ref.abs().max() + _RTOL[dqkvg.dtype] * band_ref.abs()
-        band_frac = (_cols(dqkvg, off, heads, d).reshape(t, heads * d).double() - band_ref).abs() / band_bound
+        band_frac = _band_frac(_cols(dqkvg, off, heads, d).reshape(t, heads * d), band_ref)
         band_col_worst[off : off + heads * d] = band_frac.amax(dim=0)
         band_row_worst = torch.maximum(band_row_worst, band_frac.amax(dim=1))
     assert torch.equal(_cols(dqkvg, o_v, g.h_kv, d).contiguous(), v["dv"]), "the slab's V band is not bitwise the block's own dV slot"
@@ -1300,7 +1309,7 @@ def _assert_seeded_dh_flip_attributed(
     n_flips = flips.sum(dim=1)
     band_row_worst = band_row_worst.to(rows_out.device)
     unexplained = rows_out[n_flips[rows_out] == 0]
-    not_the_casts = rows_out[band_row_worst[rows_out] > 1.0]
+    not_the_casts = rows_out[~(band_row_worst[rows_out] <= 1.0)]  # NaN-safe: an unmeasurable pre-cast row is not inside
     for nn in rows_out.tolist():
         print(
             f"{what}: row {nn} outside the bf16 bound -- worst {before[nn].item():.3f} of the bound, {int(n_flips[nn])} dqkvg8 flips in its row, "
@@ -1346,7 +1355,8 @@ def test_seeded_dh_flip_attributed_form_rejects_what_the_cast_does_not_explain()
     ``dh`` row outside the bf16 bound: the plain form (``_assert_grad_close``) REJECTS it, the flip-attributed form accepts it.  The same
     inputs with (a) a cell of an UNFLIPPED row moved, (b) the flipped row's pre-cast slab row outside its bands' bound, (c) a second
     error in the flipped row on top of the flip must each be REJECTED, by the attribution, the pre-cast condition and the post-flip
-    residual respectively."""
+    residual respectively; so must (d) a band miss on that row next to an all-zero reference band (``_band_frac``: 0 for an exact
+    match of a zero band, infinite otherwise, never NaN) and (e) a NaN pre-cast row maximum."""
     got, ref64, deq, deq_ref, deq_w_t, band_row_worst = _dh_flip_fixture()
     outside = torch.nonzero(_rows_outside_mask(got, ref64)).flatten().tolist()
     assert outside == [3], f"the flipped row (and only it) must be outside the bf16 bound, got {outside}"
@@ -1365,6 +1375,22 @@ def test_seeded_dh_flip_attributed_form_rejects_what_the_cast_does_not_explain()
     on_top[3, 1] += 1000.0
     with pytest.raises(AssertionError, match="flips' term is removed"):
         _assert_seeded_dh_flip_attributed(on_top, ref64, deq, deq_ref, deq_w_t, band_row_worst, "mutant (c): an error on top of the flip")
+    # an all-zero reference band next to a missed one on the flipped row: the row maximum must stay the miss, never NaN
+    t = got.shape[0]
+    zero_band = _band_frac(torch.zeros(t, 8, dtype=torch.bfloat16), torch.zeros(t, 8, dtype=torch.float64))
+    assert bool((zero_band == 0).all()), "an exact match of an all-zero band is 0 of its bound"
+    moved = torch.zeros(t, 8, dtype=torch.bfloat16)
+    moved[3, 2] = 2.0**-20
+    assert math.isinf(_band_frac(moved, torch.zeros(t, 8, dtype=torch.float64))[3, 2].item()), "any value against an all-zero band is outside it"
+    missed = band_row_worst.clone()
+    missed[3] = 1.2
+    across = torch.maximum(zero_band.amax(dim=1), missed)
+    with pytest.raises(AssertionError, match="PRE-cast slab rows"):
+        _assert_seeded_dh_flip_attributed(got, ref64, deq, deq_ref, deq_w_t, across, "mutant (d): a band miss next to an all-zero band")
+    unmeasured = band_row_worst.clone()
+    unmeasured[3] = math.nan
+    with pytest.raises(AssertionError, match="PRE-cast slab rows"):
+        _assert_seeded_dh_flip_attributed(got, ref64, deq, deq_ref, deq_w_t, unmeasured, "mutant (e): a NaN pre-cast row")
 
 
 # ---------------------------------------------------------------------------
