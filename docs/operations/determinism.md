@@ -171,6 +171,7 @@ arbitrary user callbacks.
 | `pygraph.sdpa`, FROST SM90 native D64 owner (dense, unpadded, unsplit, unpacked; fixed scheduler; O and FP32 Stats) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested noncausal and top-left causal configurations) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM90 dedicated D128 owner (exact dense D128, 128 x 128 tile; unpadded, unsplit, unpacked, no sink or window) | fprop | matching FP16/BF16 Q/K/V/O | Supported (tested configurations) | Unsupported | Unsupported |
 | FROST SM90 dedicated D128 owner with additive bias (engine 20541; exact dense D128, 128 x 128 tile; unsplit, unpacked) | fprop | matching FP16/BF16 Q/K/V/O; bias in the Q/K/V dtype; FP32 Stats | Supported (tested noncausal and top-left causal configurations) | Unsupported for this owner | Unsupported for this owner |
+| FROST SM90 dedicated D192/V128 owner (engine 20579; exact dense (192,128), 128 x 96 tile; unsplit, unpacked, no bias) | fprop | matching FP16/BF16 Q/K/V/O; FP32 Stats | Supported (tested noncausal and top-left causal, GQA 4, with and without per-request Q/KV lengths) | Unsupported for this owner | Unsupported for this owner |
 | FROST SM100/SM103 D128 multi-Q, D192/V128 multi-Q and D256 lookahead with additive bias and/or boolean per-key KV mask (engines 20535, 20531, 20519; dense, unsplit, unpacked) | fprop | matching FP16/BF16 Q/K/V/O; bias in the Q/K/V dtype; FP32 Stats | Unsupported for these owners | SM100: Supported (tested unmasked and top-left causal configurations); SM103 unverified | Unsupported for these owners |
 | FROST grid / lean-walk split-combine component (fixed reducer form and split count) | fprop combine only | FP32 partial O/LSE, FP16/BF16 O | Unverified | Supported (tested configurations) | Supported (tested configurations) |
 | FROST dedicated D192/V128 two-CTA packed, dense-Q paged forward (fixed split, standalone) | fprop | matching FP16/BF16 Q/K/V/O, FP32 Stats | Unverified | Unverified | Supported (tested configurations) |
@@ -1106,6 +1107,17 @@ This covers dense, unpaged, unsplit, unpacked forward. D512 with a bias, other
 runtimes and cross-GPU byte identity are unverified; bias backward is
 unsupported. The bias-free specializations of this body compile to identical
 PTX, so their earlier results are unchanged.
+
+## SM90 dedicated D192/V128 forward
+
+FP16/BF16 dense forward on the SM90 dedicated D192/V128 template (engine 20579) is
+repeatable and batch invariant for the tested configurations, unmasked and
+top-left causal, with GQA 4. O and FP32 Stats keep their bytes across fresh
+outputs under concurrent GPU work, isolated, reordered and duplicated batches,
+changed neighbors and CUDA Graph replay on H200 (cc 9.0), with partial query and
+key tiles of the 128 x 96 tile. With per-request Q/KV lengths over NaN padding the
+same properties hold on H100 NVL (cc 9.0). The record is one work tile per CTA. No golden is
+recorded, and other runtimes and cross-GPU byte identity are not claimed.
 
 ## SM90 dedicated D128 additive-bias forward
 
