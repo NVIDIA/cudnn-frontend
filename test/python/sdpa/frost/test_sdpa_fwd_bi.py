@@ -545,13 +545,15 @@ def test_decode_head_dims_every_plan(d):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("page", [1, 2, 4])
-@pytest.mark.parametrize("d", [64, 128, 256])
+@pytest.mark.parametrize("d", [64, 128, 256, 512])
 @pytest.mark.skipif(_SM not in (90, 100, 103), reason="small pages are served on SM90 and the SM100 / SM103 swap-AB placement")
 def test_small_pages_keep_the_page16_rows(d, page):
-    """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage; SM90: one TMA box per
-    page) store the bytes the same rows store at page 16, under every offered plan and CUDA graph replay, for decode and
-    multi-token decode; on SM100 / SM103 at D128 also verify-width steps and chunked prefill (the single-Q body's TMA-LDG
-    warp gather)."""
+    """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage; SM90: the producer
+    warpgroup's cp.async gather through D256 and at D512 page 1, one TMA box per page otherwise) store the bytes the same
+    rows store at page 16, under every offered plan and CUDA graph replay, for decode and multi-token decode; on SM100 /
+    SM103 at D128 also verify-width steps and chunked prefill (the single-Q body's TMA-LDG warp gather)."""
+    if d == 512 and _SM != 90:
+        pytest.skip("D512 is in the SM90 class only")
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, lengths=_lengths_for(d))
     n = reqs[0][0].shape[0]
@@ -603,7 +605,8 @@ def test_small_pages_keep_a_4gib_page_pitch():
 
 def _check_small_pages_window(d, page):
     """Pools of 1, 2 and 4 keys per page (SM100 / SM103: the swap-AB placement's gather stage, and at D128 the single-Q
-    body's warp gather, which serves the verify-width step; SM90: one TMA box per page) under a left band bound: the pages wholly
+    body's warp gather, which serves the verify-width step; SM90: the producer warpgroup's cp.async gather, or one TMA box
+    per page where it does not gather) under a left band bound: the pages wholly
     before each segment's window hold NaN, and every offered plan stores the bytes the dense K/V rows store. A masked
     key gets P = +0, but 0 * NaN read from such a page would still reach O."""
     if _SM not in (90, 100, 103):
@@ -699,6 +702,40 @@ def test_swap_ab_odd_group_offers_only_buildable_plans(window, monkeypatch):
     assert any(run.g.get_plan_name_at_index(plan).startswith("sdpa_fwd_sm100_bi_swap") for plan in run.plans)
     for plan in run.plans:
         _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM != 90, reason="the SM90 three-WG producer's cp.async page gather")
+@pytest.mark.parametrize("d", [128, 256])
+def test_sm90_page_gather_under_warm_stress(d):
+    """SM90, page 1: the four producer warps gather K/V rows with cp.async into a ring each CTA refills many times (D256:
+    four keys per pass, the swizzle term per copy). Warm launches and launches behind a shared-memory poison store the
+    page-16 bytes."""
+    import warm_stress
+
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d)
+    segments = [(0, 1096, 1100), (1, 513, 517), (2, 60, 64), (0, 4, 8)] * 50  # four tokens each, no padded rows; ~3 CTAs per SM
+    reference = _dense(reqs, segments, d, dtype, page=16)
+    reference.g.select_plan(0)
+    reference.g.build_plans()
+    reference.ws = torch.empty(max(reference.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    run = _dense(reqs, segments, d, dtype, page=1)
+    run.g.select_plan(0)
+    run.g.build_plans()
+    run.ws = torch.empty(max(run.g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    reference.g.execute(reference.vp, reference.ws)
+    torch.cuda.synchronize()
+    # One CTA per (segment, KV head) walks its keys 64 at a time; every step refills a K slot and a V slot.
+    case = warm_stress.StressCase(
+        name=f"BI SM90 cp.async page gather (D{d} multi-token decode, page 1)",
+        launch=lambda: run.g.execute(run.vp, run.ws),
+        outputs={"o": run.out["o"], "stats": run.out["stats"]},
+        thread_blocks=len(segments) * H_KV,
+        refills_per_launch=H_KV * sum(-(-kv // 64) for _, _, kv in segments),
+        reference={"o": reference.out["o"].clone(), "stats": reference.out["stats"].clone()},
+    )
+    warm_stress.assert_warm_stress(case)
 
 
 @pytest.mark.L0

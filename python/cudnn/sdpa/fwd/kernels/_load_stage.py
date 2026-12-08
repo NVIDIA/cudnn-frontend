@@ -68,10 +68,11 @@ class PagedSource:
 
 
 def gather_key_stride(warps: int, tile_k: int, bpe: int, tile_n: int) -> int:
-    """Keys between one gather thread's copies: the threads cover a key's granules, then the next keys. It must be a
-    multiple of 8 (so each thread's swizzle term is fixed) dividing ``tile_n``."""
-    stride = 32 * warps // (tile_k * bpe // GRAN_BYTES)
-    if not (stride > 0 and stride % 8 == 0 and tile_n % stride == 0):
+    """Keys between one gather thread's copies: the threads cover a key's granules, then the next keys. It must divide
+    ``tile_n``; a stride that is not a multiple of 8 recomputes the swizzle term per copy."""
+    granules = tile_k * bpe // GRAN_BYTES
+    stride = 32 * warps // granules
+    if not (stride > 0 and (32 * warps) % granules == 0 and tile_n % stride == 0):
         raise ValueError(f"gather stage: {warps} warps do not tile a {tile_n}-key slot of {tile_k}-element rows")
     return stride
 
@@ -110,7 +111,7 @@ def _thread_terms(src: PagedSource, ring: Ring, ltid, key_stride: cutlass.Conste
     key0 = ltid // cutlass.Int32(key_granules)
     sub = col // cutlass.Int32(8)
     gran = col % cutlass.Int32(8)
-    # key_stride is a multiple of 8: every key of this thread shares key0 % 8, so the swizzle term is fixed.
+    # The swizzle term of key0; a key_stride that is a multiple of 8 keeps it on every key of this thread.
     dst_off = (
         sub * cutlass.Int32(ring.tile_n * SUBTILE_ELEMS) + key0 * cutlass.Int32(SUBTILE_ELEMS) + (gran ^ (key0 % cutlass.Int32(8))) * cutlass.Int32(elems)
     ) * cutlass.Int32(ring.bpe)
@@ -123,7 +124,8 @@ def _thread_terms(src: PagedSource, ring: Ring, ltid, key_stride: cutlass.Conste
     ) * cutlass.Int64(ring.bpe)
     page_bytes = cutlass.Int64(s_page) * cutlass.Int64(ring.bpe)
     size = _select_i32(col_ok, cutlass.Int32(GRAN_BYTES), cutlass.Int32(0))
-    return key0 // cutlass.Int32(src.page_size), dst_off, src_rest, page_bytes, size
+    sub_off = sub * cutlass.Int32(ring.tile_n * SUBTILE_ELEMS)
+    return key0 // cutlass.Int32(src.page_size), dst_off, src_rest, page_bytes, size, key0, sub_off, gran
 
 
 @cute.jit
@@ -144,14 +146,22 @@ def _page_ids(src: PagedSource, ring: Ring, batch_idx, tile, slot0, key_lo: cutl
 def _copy_slot(ring: Ring, terms, pages, slot_addr, mbar, key_lo: cutlass.Constexpr[int], key_stride: cutlass.Constexpr[int]):
     """The thread's copies of keys ``[key_lo, tile_n)`` into one slot, then its arrival. Destination: key ``k``, granule ``g``
     of subtile ``s`` at element ``s * tile_n * 64 + k * 64 + 8 * (g ^ k % 8)`` (SW128)."""
-    _slot0, dst_off, src_rest, page_bytes, size = terms
+    _slot0, dst_off, src_rest, page_bytes, size, key0, sub_off, gran = terms
     dst0 = slot_addr + dst_off.to(cutlass.Int64)
     i0 = key_lo // key_stride
     for i in cutlass.range_constexpr(i0, ring.tile_n // key_stride):
         page = pages[i - i0]
         live = page >= cutlass.Int32(0)
         addr = src_rest + _select_i32(live, page, cutlass.Int32(0)).to(cutlass.Int64) * page_bytes
-        _copy16(dst0 + cutlass.Int64(i * key_stride * SUBTILE_ELEMS * ring.bpe), addr, _select_i32(live, size, cutlass.Int32(0)))
+        if cutlass.const_expr(key_stride % 8 == 0):
+            dst = dst0 + cutlass.Int64(i * key_stride * SUBTILE_ELEMS * ring.bpe)
+        else:
+            key = key0 + cutlass.Int32(i * key_stride)
+            dst = slot_addr + (
+                (sub_off + key * cutlass.Int32(SUBTILE_ELEMS) + (gran ^ (key % cutlass.Int32(8))) * cutlass.Int32(GRAN_BYTES // ring.bpe))
+                * cutlass.Int32(ring.bpe)
+            ).to(cutlass.Int64)
+        _copy16(dst, addr, _select_i32(live, size, cutlass.Int32(0)))
     _arrive_noinc(mbar)
 
 
@@ -171,6 +181,19 @@ def _gather_step(state, src: PagedSource, ring: Ring, terms, batch_idx, tile, ke
         key_stride,
     )
     return advance(state, ring.stages)
+
+
+@cute.jit
+def gather_tile(state, src: PagedSource, ring: Ring, batch_idx, tile, ltid, key_stride: cutlass.Constexpr[int]):
+    """One whole tile into the slot ``state`` names, as gather thread ``ltid``; returns the next slot's state. For a body
+    that walks its own ring order."""
+    return _gather_step(state, src, ring, _thread_terms(src, ring, ltid, key_stride), batch_idx, tile, 0, key_stride)
+
+
+@cute.jit
+def gather_wait_all():
+    """Wait for this thread's gather copies: a gather thread that leaves before the CTA's last full wait calls it."""
+    inline_ptx("cp.async.wait_all;", write_only_types=[], read_only_args=[])
 
 
 @cute.jit
