@@ -69,9 +69,9 @@ class WorkTileInfo:
         self._is_valid_tile = Boolean(is_valid_tile)
 
     def __extract_mlir_values__(self) -> list[ir.Value]:
-        values = extract_mlir_values(self.tile_idx)
+        values = extract_mlir_values(self._tile_idx)
         self._tile_idx_width = len(values)
-        values.extend(extract_mlir_values(self.is_valid_tile))
+        values.extend(extract_mlir_values(self._is_valid_tile))
         return values
 
     def __new_from_mlir_values__(self, values: list[ir.Value]) -> "WorkTileInfo":
