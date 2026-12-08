@@ -1523,6 +1523,8 @@ def _nvfp4_graph(case):
     if case in ("fp8_kv_layout", "swizzle_dense", "bad_layout"):
         kw = dict(descale_k=kw["descale_k"], descale_v=kw["descale_v"]) if case == "fp8_kv_layout" else kw
         kw["block_descale_v_layout"] = "swizzle4" if case == "bad_layout" else "token_swizzle_4"
+    if case == "key_mask":
+        kw["key_mask"] = g.tensor(dim=[2, 1, 64, 4], stride=[256, 256, 4, 1], data_type=cudnn.data_type.INT32)
     o, st = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=d**-0.5, use_causal_mask=True, **kw)
     o.set_output(True).set_dim([2, H_Q, 64, d]).set_stride([64 * H_Q * d, d, H_Q * d, 1]).set_data_type(cudnn.data_type.BFLOAT16)
     st.set_output(True).set_dim([2, H_Q, 64, 1]).set_stride([64 * H_Q, 64, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
@@ -1554,6 +1556,18 @@ def test_nvfp4_kv_contract_refused(case):
     with pytest.raises(Exception, match=_NVFP4_REFUSALS[case]):
         g.validate()
         g.build_operation_graph()
+        g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+def test_nvfp4_kv_with_key_mask_gets_no_plan():
+    """key_mask serves half K/V only: an FP4_E2M1 K / V graph that binds one is declined while plans are ranked."""
+    g = _nvfp4_graph("key_mask")
+    g.validate()
+    g.build_operation_graph()
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
 
