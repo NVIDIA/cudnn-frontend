@@ -353,6 +353,7 @@ def validate_params(
     decode_tile: bool = False,
     allow_paged: bool = False,
     allow_paged_split: bool = False,
+    allow_paged_thd: bool = False,
 ) -> None:
     """Validate the SM120 template specialization.
 
@@ -379,8 +380,10 @@ def validate_params(
             raise NotImplementedError("SM120 paged KV requires a page-capable half template")
         if params.page_size % 8 or params.page_size < 8:
             raise ValueError("SM120 paged KV requires a positive page size divisible by 8")
-        if params.thd_varlen or (params.split_kv != 1 and not (decode_tile or allow_paged_split)):
-            raise NotImplementedError("SM120 paged KV serves dense queries; split KV requires a decode, D512/D576 or FP8 general tile")
+        if params.thd_varlen and not allow_paged_thd:
+            raise NotImplementedError("SM120 THD queries over paged KV require the half general tile")
+        if params.split_kv != 1 and not (decode_tile or allow_paged_split):
+            raise NotImplementedError("SM120 paged KV split requires a decode, D512/D576 or FP8 general tile")
 
     if params.dtype_qkv not in allowed_dtypes:
         raise ValueError(f"SM120 SDPA: dtype_qkv must be one of {allowed_dtypes}; got {params.dtype_qkv}")

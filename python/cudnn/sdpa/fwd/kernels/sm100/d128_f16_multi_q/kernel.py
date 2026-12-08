@@ -210,6 +210,8 @@ else:
 
 
 MIXED_FP8_KV = PARAMS.dtype_kv in (0, 1)
+if PARAMS.dtype_kv not in (-1, 0, 1):
+    raise ValueError(f"this body widens FP8 K/V only; dtype_kv={PARAMS.dtype_kv} (NVFP4 K/V is the single-Q body's)")
 KV_STORAGE_DTYPE = (cutlass.Float8E4M3FN if PARAMS.dtype_kv == 0 else cutlass.Float8E5M2) if MIXED_FP8_KV else STORAGE_DTYPE
 from cudnn.sdpa.fwd.kernels._mixed_kv import convert_fp8_smem_tile
 
@@ -4207,5 +4209,7 @@ def compile(  # noqa: A001
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
+        # Template params in the key carry every device fact this kernel uses; SM count and L2 are not baked.
+        portable=True,
         symbol="frost_sdpa_fwd",
     )

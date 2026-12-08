@@ -1498,6 +1498,110 @@ def test_sdpa_thd_fp8_bwd_dsink_matches_closed_form_or_declines(cudnn_handle, st
     torch.testing.assert_close(dsink.flatten().double(), expected, atol=1e-2, rtol=1e-4)
 
 
+@pytest.mark.L0
+def test_sdpa_thd_bwd_q_stride_differs_from_dq(cudnn_handle, request):
+    """THD backward with Q sliced from fused QKV storage, so Q's token stride (3 * h * d) differs from dQ's (h * d).
+
+    Regression guard for NVIDIA/cudnn-frontend#2762: the composite backward placed the dQ accumulator with Q's
+    ragged offsets, so dQ was wrong for every document after the first. Fixed in cuDNN 9.29.
+    """
+    if cudnn.backend_version() < 91000:
+        pytest.skip("THD layout requires cuDNN 9.10.0 or higher")
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("the packed backward with mismatched Q / dQ strides is covered on SM90 and newer")
+    if cudnn.backend_version() < 92900:
+        request.applymarker(pytest.mark.xfail(strict=False, reason="#2762: composite backward used Q's ragged offsets for dQ before cuDNN 9.29"))
+
+    t, h, d = 256, 8, 128
+    docs = [0, 97, 160, 256]
+    b = len(docs) - 1
+    s = max(end - start for start, end in zip(docs, docs[1:]))
+    scale = d**-0.5
+    gen = torch.Generator(device="cuda").manual_seed(2762)
+    q, k, v = torch.randn(t, 3, h, d, device="cuda", dtype=torch.bfloat16, generator=gen).unbind(1)
+    d_o = torch.randn(t, h, d, device="cuda", dtype=torch.bfloat16, generator=gen)
+    cu_seq = torch.tensor(docs, dtype=torch.int32, device="cuda")
+    seq_len = cu_seq.diff().reshape(b, 1, 1, 1).contiguous()
+
+    # fp32 reference per document (causal): O and natural-log Stats feed the backward, gradients are the expectation.
+    q_ref, k_ref, v_ref = (x.float().clone().requires_grad_() for x in (q, k, v))
+    outs, lses = [], []
+    for start, end in zip(docs, docs[1:]):
+        qd, kd, vd = (x[start:end].transpose(0, 1) for x in (q_ref, k_ref, v_ref))
+        scores = (qd @ kd.transpose(1, 2)) * scale
+        n = end - start
+        scores = scores.masked_fill(torch.triu(torch.ones(n, n, dtype=torch.bool, device="cuda"), 1), float("-inf"))
+        lses.append(torch.logsumexp(scores, -1).transpose(0, 1))
+        outs.append((torch.softmax(scores, -1) @ vd).transpose(0, 1))
+    o_ref = torch.cat(outs)
+    o_ref.backward(d_o.float())
+    o = o_ref.detach().to(torch.bfloat16).contiguous()
+    stats = torch.cat(lses).detach().reshape(t, h, 1).contiguous()
+    dq, dk, dv = (torch.full((t, h, d), float("nan"), device="cuda", dtype=torch.bfloat16) for _ in range(3))
+
+    graph = cudnn.pygraph(
+        io_data_type=cudnn.data_type.BFLOAT16,
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        handle=cudnn_handle,
+    )
+    pack = {}
+    seq = graph.tensor(name="seq_len", dim=[b, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32)
+    pack[seq] = seq_len
+
+    def ragged(name, data, tensor=None):
+        offsets = graph.tensor(name=name + "_offsets", dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32)
+        pack[offsets] = (cu_seq * data.stride(0)).to(torch.int32).contiguous()
+        dim = [b, data.size(1), s, data.size(2)]
+        stride = [t * data.stride(0), data.stride(1), data.stride(0), data.stride(2)]
+        data_type = cudnn.data_type.FLOAT if data.dtype == torch.float32 else cudnn.data_type.BFLOAT16
+        if tensor is None:
+            tensor = graph.tensor(name=name, dim=dim, stride=stride, data_type=data_type)
+        else:
+            tensor.set_name(name).set_dim(dim).set_stride(stride).set_data_type(data_type)
+        tensor.set_ragged_offset(offsets)
+        pack[tensor] = data
+        return tensor
+
+    Q, K, V, O, dO, Stats = (ragged(n, x) for n, x in zip(("Q", "K", "V", "O", "dO", "Stats"), (q, k, v, o, d_o, stats)))
+    grads = graph.sdpa_backward(
+        name="sdpa_thd_bwd",
+        q=Q,
+        k=K,
+        v=V,
+        o=O,
+        dO=dO,
+        stats=Stats,
+        attn_scale=scale,
+        use_padding_mask=True,
+        seq_len_q=seq,
+        seq_len_kv=seq,
+        max_total_seq_len_q=t,
+        max_total_seq_len_kv=t,
+        use_causal_mask=True,
+    )
+    for name, tensor, data in zip(("dQ", "dK", "dV"), grads, (dq, dk, dv)):
+        ragged(name, data, tensor).set_output(True)
+
+    try:
+        graph.validate()
+        graph.build_operation_graph()
+        graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        graph.check_support()
+        graph.build_plans()
+    except cudnn.cudnnGraphNotSupportedError as e:
+        pytest.skip(f"backward not supported here: {e}")
+
+    workspace = torch.empty(max(int(graph.get_workspace_size()), 1), dtype=torch.uint8, device="cuda")
+    cudnn.set_stream(handle=cudnn_handle, stream=torch.cuda.current_stream().cuda_stream)
+    graph.execute(pack, workspace, handle=cudnn_handle)
+    torch.cuda.synchronize()
+
+    for name, got, ref in (("dQ", dq, q_ref.grad), ("dK", dk, k_ref.grad), ("dV", dv, v_ref.grad)):
+        for i, (start, end) in enumerate(zip(docs, docs[1:])):
+            torch.testing.assert_close(got[start:end].float(), ref[start:end], atol=5e-2, rtol=2e-2, msg=lambda m: f"{name} document {i}: {m}")
+
+
 if __name__ == "__main__":
     print("This is a pytest script.")
     print("Run with: pytest -vv -s -rA test_sdpa_dynamic_shapes.py")

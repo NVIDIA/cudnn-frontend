@@ -595,6 +595,23 @@ def test_bi_packed_plans_follow_the_launched_group(h_q, s_q, b):
         assert plans[0].knobs.pack_gqa and bool(plans[0].knobs.kv_chunk_split) == (2 * units <= 132), (plans[0], units)
 
 
+def test_sm90_whole_group_band():
+    """The SM90 three-WG body packs a non-dividing group whole on MTP graphs (S_q 2-16) at equal head dims, left-windowed or not;
+    single-row graphs, a widened right band, unequal head dims, longer graphs and dividing groups keep the divisor pack."""
+    from cudnn.sdpa.fwd.config_sm90 import pack_group, packs_whole_group
+
+    for d in (64, 128, 192, 256, 512):
+        for s_q in (2, 4, 16):
+            assert packs_whole_group(6, s_q, d, d, False)
+    assert not packs_whole_group(6, 1, 128, 128, False)
+    assert not packs_whole_group(6, 17, 128, 128, False)
+    assert not packs_whole_group(6, 4, 192, 128, False)
+    assert not packs_whole_group(6, 4, 128, 128, True)
+    assert not packs_whole_group(8, 4, 128, 128, False)
+    assert pack_group(6, packs_whole_group(6, 4, 64, 64, False)) == 6
+    assert pack_group(6, packs_whole_group(6, 4, 192, 128, False)) == 2
+
+
 def test_split_domains_match_the_wired_lowerings():
     """Guards the pairing: a row sets split_kv_supported exactly when its
     adapter forwards the knob into TemplateParams and launches the combine.
@@ -1807,3 +1824,15 @@ def test_d128_swap_ab_decode_splits_at_least_as_deep_as_its_d256_twin(device_cc)
             # a top-left causal single query sees only the first key: it never splits deeper than the full cache
             top_left = _first_plan(replace(d128[0], causal=True, bottom_right=False))
             assert top_left[2].split_kv <= d128[2].split_kv, f"{cell}: top-left causal split {top_left[2].split_kv} past the full cache's"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_bi_d128_decode_over_warp_gathered_pages_leads_swap_ab(device_cc, page):
+    """Over pages the single-Q body's warps gather one at a time, a D128 decode leads the swap-AB placement whatever the
+    grid: the single-Q body leads an under-full grid over a long cache only where it streams the pages by TMA."""
+    for b in (1, 4, 16, 64):
+        for s_kv in (8192, 32768):
+            plans = _bi_plans(b=b, h_q=32, h_kv=8, s_kv=s_kv, d_qk=128, d_v=128, page_size=page, causal=False, bottom_right=False, device_cc=device_cc)
+            assert plans and plans[0][0] == "sdpa_fwd_sm100_bi_swap", (b, s_kv, plans[:2])
