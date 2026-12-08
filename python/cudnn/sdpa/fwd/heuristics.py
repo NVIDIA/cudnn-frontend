@@ -3988,7 +3988,7 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     return [replace(lead, sched_policy=first)]
 
 
-def _knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
+def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> List[SdpaFwdKnobs]:
     """The cell's ordered COMPLETE knob assignments.
 
     The baseline takes the best value on every axis; runners-up deviate on ONE
@@ -3999,6 +3999,9 @@ def _knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     and a split set rides the plain scheduler. Axis
     interactions the kernels cannot serve are the generators'/mismatch's job
     — nothing here multiplies domains together.
+
+    ``device_split`` overrides :func:`device_split_domain` on ``facts``: a policy row's facts drop the K/V side scales, so
+    the caller decides on the real graph's facts.
     """
     caps = spec.capabilities
     tiles = _tile_points(spec, facts)
@@ -4170,7 +4173,7 @@ def _knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
         unique.insert(
             0, replace(base, cga=1, pack_gqa=nonpaged_packed, split_kv=nonpaged_splits, sched_policy=SCHED_NATURAL if caps.sm_lo == 107 else SCHED_LPT)
         )
-    if device_split_domain(caps, facts):
+    if device_split_domain(caps, facts) if device_split is None else device_split:
         # The split count is not a placement axis here: the kernel picks it per launch from the live lengths.
         unique = list(dict.fromkeys(replace(knobs, split_kv=2, split_kv_runtime=True) if (knobs.split_kv or 1) > 1 else knobs for knobs in unique))
     if caps.sm_lo == 90 and facts.has_bias:
@@ -4774,7 +4777,11 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         )
     if mismatch(policy.capabilities, policy_facts) is not None:
         return []
-    sets = _knob_sets(policy, policy_facts) if kind == "A" else [_fallback_knobs(policy, policy_facts)]
+    sets = (
+        _knob_sets(policy, policy_facts, device_split=device_split_domain(policy.capabilities, facts))
+        if kind == "A"
+        else [_fallback_knobs(policy, policy_facts)]
+    )
     by_name = {s.name: s for s in ENGINE_SPECS}
     out = []
     for knobs in sets:
