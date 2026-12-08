@@ -1297,7 +1297,8 @@ class pygraph:
             why = []
             if self._backend_declined is not None:
                 why.append(f"the backend declined: {self._backend_declined}")
-            declined, accepted = decline_reasons(self._candidate_engines(), self)
+            with self._planning_scope():  # the device the ranking judged, not the ambient one
+                declined, accepted = decline_reasons(self._candidate_engines(), self)
             if declined:
                 why.append("python engines declined: " + "; ".join(msg if msg.startswith(name) else f"{name}: {msg}" for name, msg in declined.items()))
             if accepted:

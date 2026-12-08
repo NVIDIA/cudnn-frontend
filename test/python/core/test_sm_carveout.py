@@ -104,3 +104,22 @@ def test_an_explicitly_appended_plan_does_not_build_under_a_carveout(monkeypatch
     g.select_plan(0)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="sm_count"):
         g.build_plans()
+
+
+def test_the_no_plan_explanation_judges_the_device_the_ranking_judged(monkeypatch):
+    """The explanation re-runs the declines in the planning scope: a budget that reserves SMs only on the graph's
+    handle device must be named as the reason, not reported as an engine that accepted the graph."""
+    import cudnn.engines.base as base
+    from cudnn.frost.device import build_scope_device
+
+    real = base.sm_carveout
+    monkeypatch.setattr(base, "sm_carveout", lambda g: real(g) if build_scope_device() is not None else None)
+    _offer(monkeypatch, _Ignores())
+    g = pygraph(handle=cudnn.create_handle(), sm_count=_device_sms() // 2)
+    g.matmul(g.tensor(dim=[4, 8], name="A"), g.tensor(dim=[8, 4], name="B"), name="mm")
+    monkeypatch.setattr(g, "backend_plan_entries", lambda: [])
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError) as raised:
+        g.create_execution_plans()
+    message = str(raised.value)
+    assert f"{_Ignores.name}: sm_count=" in message
+    assert "accepted the graph" not in message
