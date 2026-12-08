@@ -11,6 +11,8 @@ commutativity of `add`, and the commutativity, associativity and `-inf` identity
 under the total order of non-NaN fp32 values with `-0 < +0` (masked keys score `-inf`; NaN scores are outside the
 contract). That is what the ftz `FMNMX` leaf reductions, `cute.arch.fmax` and swap-AB's `red.shared.max.s32` on
 order-preserving keys compute, bit for bit; `add` is IEEE round-to-nearest, commutative bit for bit.
+Under ftz the `-inf` identity needs normalized inputs: `FMNMX.FTZ` flushes a denormal operand to a signed zero, so
+`fmax(-inf, d)` is not `d` for a denormal `d`.
 
 * **Quadrant** (`kernels/sm100/d128_f16_single_q/kernel.py` under `BI_QUAD`, D64 decode): warp `w` owns keys
   `[32w, 32w + 32)` of each 128-key tile; the row max is the max of the four block maxima; the row sum is

@@ -25,7 +25,9 @@ Swap-AB's theorem holds at any live column count (up to 16 query rows per unit),
 row's keys.
 
 Here `fmax` is the maximum under the total order of non-NaN fp32 values with `-0 < +0`, which is what the ftz `FMNMX`
-leaf reductions, `cute.arch.fmax` and `red.shared.max.s32` on order-preserving keys compute. Each placement's output,
+leaf reductions, `cute.arch.fmax` and `red.shared.max.s32` on order-preserving keys compute. Under ftz the `-inf`
+identity needs normalized inputs: `FMNMX.FTZ` flushes a denormal operand to a signed zero, so `fmax(-inf, d)` is not
+`d` for a denormal `d`. Each placement's output,
 Stats and sink terms are equivalent to the class's, and so all the theorems above hold for every placement.
 
 A row carries the keep bits of the SM100 class's per-row `key_mask` (`Row.keep`). A key is visible if it is in the row's range and kept, while the tiles and chunks walked
