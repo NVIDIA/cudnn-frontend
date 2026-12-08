@@ -4349,6 +4349,7 @@ def select_sm100_small_half_geometry(facts, knobs):
     from .kernels.sm100.d128_f16_single_q.contract import small_geometry as single_q
     from .kernels.sm100.d64_f16_quadrant.contract import Geometry as Quadrant
     from .kernels.sm100.d256_f16_contract import D256Geometry, SWAP_AB
+    from .kernels.sm100.d256_f16_swap_ab import contract as swap_ab_contract
 
     if not in_domain(facts):
         raise ValueError("small-head half selection requires SM100/SM103 queries covered by the D32/D64/D128 half geometries")
@@ -4384,11 +4385,11 @@ def select_sm100_small_half_geometry(facts, knobs):
         and not facts.thd
         and facts.uniform_dtype
         and facts.dtype_o in (None, facts.dtype)
-        and 0 < rows <= 8
+        and swap_ab_contract.d128_live_columns(facts.s_q, group, facts.device_cc)
         and not (facts.has_epilogue_gate or facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp or facts.attn_scale_prefolded)
     )
     if swap_ab:
-        return D256Geometry(SWAP_AB, 16, head_dim=128, live_columns=8, early_q=True)
+        return D256Geometry(SWAP_AB, 16, head_dim=128, live_columns=swap_ab_contract.d128_live_columns(facts.s_q, group, facts.device_cc), early_q=True)
     if decode_tile and not facts.thd and rows <= 32:
         return Quadrant()
     if decode_tile or (flavor == (128, 128) and cga == 1 and (not facts.thd or split > 1)):

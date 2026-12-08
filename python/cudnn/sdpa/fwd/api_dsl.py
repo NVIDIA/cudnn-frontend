@@ -4738,6 +4738,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # independently addressable KV head in that body.
         decode_pack = int(params.qh_per_kh) if self.pack_gqa else 1
         decode_rows = self.s_q_max * decode_pack
+        from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
+
         # D64 uses the same 128-element physical envelope: TMA zero-fills
         # the extra columns, with no staging copy. Up to four eight-column
         # token units cover short MTP queries without running both 128-row
@@ -4753,7 +4755,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.paged
             and not self.thd
             and not self._mixed_fp8_kv
-            and (0 < decode_rows <= 8 or fp8_d64_decode)
+            and (0 < decode_rows <= 8 or fp8_d64_decode or (not self._fp8 and d128_live_columns(self.s_q_max, decode_pack, self._device_cc)))
             and (
                 (not self._fp8 and params.dtype_o in (-1, params.dtype_qkv))
                 or (
@@ -4778,7 +4780,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.score_max_desc is None
             and self.score_sum_exp_desc is None
         ):
-            params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=8)
+            live = 8 if self._fp8 else d128_live_columns(self.s_q_max, decode_pack, self._device_cc)
+            params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live)
         return params
 
     def compile(self) -> None:
