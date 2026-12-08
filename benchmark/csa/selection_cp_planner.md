@@ -1,6 +1,6 @@
 # Profile-free packed CSA selection
 
-The planner runs once per packed microbatch. It counts query/block pairs from the document boundaries and uses the declared communication domains in CP-group rank order. It does no device probing or trial collectives. The calibrated planner remains available through `cost_model`.
+The planner runs once per packed microbatch. It counts query/block pairs from the document boundaries and uses the declared communication domains in CP-group rank order. It does no device probing or trial collectives. Hardware-calibrated profile files are deferred to a future extension.
 
 ## Decision rule
 
@@ -32,36 +32,36 @@ A second trace at 196,608 tokens compared the selected rank-paired layout on the
 
 For a single document with equal block-aligned chunks, the rank-paired layout assigns the same early/late chunk pairs as fixed zigzag, up to a permutation of destination ranks. Canonical zigzag may move more rows. Its compute grows quadratically with document length, while the additional payload grows linearly. Auto now prefers the canonical assignment when its extra route fits 5% of mean work, its actual relative score is within 5% of the otherwise chosen layout, and it clears capacity, fragment and domain checks.
 
-For length `L`, group size `P` and round-trip bytes per query `B`, the extra route allowance uses `(L / (2P)) * B * byte_cost + min(3, P-1) * peer_startup`. The comparator is 5% of mean query/block work including the per-query Top-K term. The peer count is a conservative allowance for split boundaries. The full routing score separately evaluates the actual peers and shared-domain traffic. On a single declared domain with CP8, ratio 4, H64/D128, BF16 weights and Top-K 512, the host decision changes between 412,940 and 412,944 tokens. A scan covering the immediate boundary and 3,560 block-aligned lengths at or above it found canonical zigzag throughout the sampled upper range. The available GPU samples bracket this modeled crossover: on B300 CP8, 393,216 tokens measured 40.07 ms paired and 41.05 ms zigzag, whereas 524,288 measured 73.27 ms paired and 71.63 ms zigzag in the experiments below. This single-document preference applies only to the profile-free planner.
+For length `L`, group size `P` and round-trip bytes per query `B`, the extra route allowance uses `(L / (2P)) * B * byte_cost + min(3, P-1) * peer_startup`. The comparator is 5% of mean query/block work including the per-query Top-K term. The peer count is a conservative allowance for split boundaries. The full routing score separately evaluates the actual peers and shared-domain traffic. On a single declared domain with CP8, ratio 4, H64/D128, BF16 weights and Top-K 512, the host decision changes between 412,940 and 412,944 tokens. A scan covering the immediate boundary and 3,560 block-aligned lengths at or above it found canonical zigzag throughout the sampled upper range. The available GPU samples bracket this modeled crossover: on B300 CP8, 393,216 tokens measured 40.07 ms paired and 41.05 ms zigzag, whereas 524,288 measured 73.27 ms paired and 71.63 ms zigzag in the experiments below.
 
 ## Independent B300 CP8 comparison
 
-The eight packed shapes below were timed without Nsight on the original profile-free heuristic (commit `b623cddc1`, before the single-document crossover preference). Each value is milliseconds per warm selection forward, with nine repetitions, rotating the four modes on identical activations. The baseline uses the native fused indexer from develop through contiguous CP ownership. The best measured value per row includes all four modes.
+The eight packed shapes below were timed without Nsight on the original profile-free heuristic (commit `b623cddc1`, before the single-document crossover preference). Each value is milliseconds per warm selection forward, with nine repetitions per mode on identical activations. The baseline uses the native fused indexer from develop through contiguous CP ownership. The best measured value per row uses the three modes shown.
 
-| Document lengths (tokens) | Contiguous | Zigzag | Calibrated | Heuristic | Selected layout | Gap to best |
-| --- | ---: | ---: | ---: | ---: | --- | ---: |
-| 24,576 | 0.393 | 0.767 | 0.395 | 0.408 | contiguous | 3.88% |
-| 98,304 | 3.847 | 3.411 | 3.876 | 3.233 | rank-paired | 0.00% |
-| 196,608 | 16.470 | 11.025 | 16.510 | 10.566 | rank-paired | 0.00% |
-| 524,288 | 130.716 | 71.631 | 74.781 | 73.273 | rank-paired | 2.29% |
-| 15 × 8,192 + 8,196 | 0.518 | 1.353 | 0.521 | 0.541 | contiguous | 4.51% |
-| 3,072, 20,480, 147,456 | 10.227 | 7.437 | 10.096 | 7.302 | zigzag | 0.00% |
-| 524,288, 128, 2,048, 131,072, 391,040 | 238.167 | 114.226 | 118.197 | 118.283 | zigzag | 3.55% |
-| 3 × (32,768 + 65,536) | 6.162 | 6.439 | 6.193 | 6.171 | contiguous | 0.15% |
+| Document lengths (tokens) | Contiguous | Zigzag | Heuristic | Selected layout | Gap to best |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 24,576 | 0.393 | 0.767 | 0.408 | contiguous | 3.88% |
+| 98,304 | 3.847 | 3.411 | 3.233 | rank-paired | 0.00% |
+| 196,608 | 16.470 | 11.025 | 10.566 | rank-paired | 0.00% |
+| 524,288 | 130.716 | 71.631 | 73.273 | rank-paired | 2.29% |
+| 15 × 8,192 + 8,196 | 0.518 | 1.353 | 0.541 | contiguous | 4.51% |
+| 3,072, 20,480, 147,456 | 10.227 | 7.437 | 7.302 | zigzag | 0.00% |
+| 524,288, 128, 2,048, 131,072, 391,040 | 238.167 | 114.226 | 118.283 | zigzag | 3.55% |
+| 3 × (32,768 + 65,536) | 6.162 | 6.439 | 6.171 | contiguous | 0.15% |
 
-Summing the eight medians gives 219.78 ms for the heuristic and 214.03 ms for the per-case best, a 2.69% gap. The median per-case gap is 1.22% and the maximum is 4.51%. Fixed contiguous totals 406.50 ms, fixed zigzag 216.29 ms and calibrated auto 230.57 ms. The two largest packs dominate these sums. Fixed zigzag wins the aggregate by 1.61% over the heuristic when expressed as heuristic overhead relative to zigzag. Seven packs select the same layout as the fastest measured mode. At 524,288 tokens rank pairing trails zigzag by 2.29%. Repeated timings of the same layout account for some observed differences, including the largest percentage gap on the near-uniform pack.
+Summing the eight medians gives 219.78 ms for the heuristic and 214.03 ms for the per-case best, a 2.69% gap. The median per-case gap is 1.22% and the maximum is 4.51%. Fixed contiguous totals 406.50 ms, fixed zigzag totals 216.29 ms. The two largest packs dominate these sums. Fixed zigzag wins the aggregate by 1.61% over the heuristic when expressed as heuristic overhead relative to zigzag. Seven packs select the same layout as the fastest measured mode. At 524,288 tokens rank pairing trails zigzag by 2.29%. Repeated timings of the same layout account for some observed differences, including the largest percentage gap on the near-uniform pack.
 
 A four-layer training check on the 196,608-token pack compared outputs, KL and seven gradients with contiguous. Warm median complete forward/backward time over three repeats was 288.22 ms contiguous, 260.70 ms zigzag and 258.46 ms rank-paired. Caller workspace rose from 512 MiB contiguous to 1,403 MiB paired. Shared scratch was reused across layers.
 
 ## Mixed 1M-token packs
 
-On the [cuLA #140 packs](https://github.com/inclusionAI/cuLA/blob/8ceeabdedbac76700c339a80e51b7ad9eb40cc3f/docs/results/csa_cp_1m_local_copy_20261117.json), long-tail balancing was selected for all six fixed-count mixed packs and all six held-out tiny-tail/trimodal packs. The following B300 CP8 measurements compare the previous auto policy, long-tail auto and the manifest's calibrated planner in the same run. Values are mean synchronized forward milliseconds over two warm observations with reversed order, taking the maximum rank per observation. All layouts used the same BF16 inputs, ratio 4, Top-K 512, a 1,024-token new-fragment floor and one fast domain.
+On the [cuLA #140 packs](https://github.com/inclusionAI/cuLA/blob/8ceeabdedbac76700c339a80e51b7ad9eb40cc3f/docs/results/csa_cp_1m_local_copy_20261117.json), long-tail balancing was selected for all six fixed-count mixed packs and all six held-out tiny-tail/trimodal packs. The following B300 CP8 measurements compare the previous auto policy and long-tail auto in the same run. Values are mean synchronized forward milliseconds over two warm observations with reversed order, taking the maximum rank per observation. All layouts used the same BF16 inputs, ratio 4, Top-K 512, a 1,024-token new-fragment floor and one fast domain.
 
-| Pack | Previous auto | Long-tail auto | Calibrated |
-|---|---:|---:|---:|
-| count-mixed-512-4long | 28.05 | 21.55 | 23.37 |
-| count-mixed-512-2long-descending | 63.47 | 39.05 | 39.11 |
-| heldout-tiny-tail-768-seed20261115 | 89.34 | 45.51 | 42.98 |
+| Pack | Previous auto | Long-tail auto |
+|---|---:|---:|
+| count-mixed-512-4long | 28.05 | 21.55 |
+| count-mixed-512-2long-descending | 63.47 | 39.05 |
+| heldout-tiny-tail-768-seed20261115 | 89.34 | 45.51 |
 
 The four-long-document pack moved 89,480 rows with this assignment. The same score and migration threshold that previously retained contiguous now admit the lower-traffic layout.
 
@@ -77,7 +77,7 @@ nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none -o selection \
     --rank-domain-ids 0 0 0 0 0 0 0 0 --lengths 32768 --lengths 262144 --nvtx
 ```
 
-Pass the [cuLA B300 CP8 profile](https://github.com/inclusionAI/cuLA/blob/8ceeabdedbac76700c339a80e51b7ad9eb40cc3f/benchmarks/profiles/thd_selection_b300_cp8.json) with `--profile` to include calibrated auto. Its published absolute migration threshold is 20 ms. The benchmark preserves that setting. For the mixed 1M-token comparison above, pass `--min-chunk-tokens 1024`, eight zero domain IDs and the selected case’s original `lengths` from the linked results file. Extract its `manifest.model` object into a JSON file for `--profile`; that experiment used `min_gain_ms=0`. To compare a previous revision, use the same benchmark driver with each FE checkout.
+For the mixed 1M-token comparison, pass `--min-chunk-tokens 1024`, eight zero domain IDs and the selected case’s original `lengths` from the linked results file. To compare a previous revision, use the same benchmark driver with each FE checkout.
 
 ## Larger process groups
 

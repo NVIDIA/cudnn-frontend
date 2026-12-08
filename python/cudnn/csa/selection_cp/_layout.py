@@ -17,9 +17,7 @@ from ._routing import THDRedistributionPlan
 from ._planner import (
     THDPlannerConfig,
     THDRankLayout,
-    THDSelectionCostModel,
     THDSpan,
-    plan_thd_selection,
     zigzag_thd_layout,
 )
 from ._windows import DsaSelectionPlan
@@ -30,7 +28,7 @@ class CsaCPSelectionPlan:
     """Host-only selection plan for one rank of a packed THD batch.
 
     Source tokens are contiguous, balanced in complete pooling blocks. All
-    ranks must use identical global boundaries, policy, capacity and costs.
+    ranks must use identical global boundaries, policy, capacity and rank topology.
     Documents must be block-aligned; selection destinations may be empty.
     No CUDA metadata is read, hardware probed, or process group accessed here.
     Build once per packed layout and reuse across compatible CSA layers;
@@ -47,7 +45,6 @@ class CsaCPSelectionPlan:
     exchange: THDRedistributionPlan
     selection: DsaSelectionPlan | None
     key_ranges: tuple[tuple[int, int], ...]
-    cost_model: THDSelectionCostModel | None
 
     @classmethod
     def from_cu_seqlens(
@@ -58,7 +55,6 @@ class CsaCPSelectionPlan:
         world_size: int,
         top_k: int,
         policy: str = "auto",
-        cost_model: THDSelectionCostModel | None = None,
         rank_domain_ids: Sequence[int] | None = None,
         weight_bytes: int = 2,
         max_tokens_per_rank: int | None = None,
@@ -67,8 +63,8 @@ class CsaCPSelectionPlan:
     ) -> CsaCPSelectionPlan:
         """Choose a layout, then prepare native selection-window metadata.
 
-        ``auto`` uses a topology heuristic or caller-supplied calibrated costs. Fixed ``contiguous``
-        and complete per-document ``zigzag`` policies need no cost model.
+        ``auto`` uses a topology-aware heuristic. Fixed ``contiguous``
+        and complete per-document ``zigzag`` policies use their specified assignment.
         The default destination row cap is twice the largest source shard;
         it is separate from the native compact-logit scratch budget.
         """
@@ -85,13 +81,9 @@ class CsaCPSelectionPlan:
             raise ValueError("config.block_size must be a positive integer")
         if policy not in ("contiguous", "zigzag", "auto"):
             raise ValueError("policy must be contiguous, zigzag, or auto")
-        if cost_model is not None and not isinstance(cost_model, THDSelectionCostModel):
-            raise TypeError("cost_model must be a THDSelectionCostModel")
-        if cost_model is not None and len(cost_model.rank_node_ids) != world_size:
-            raise ValueError("cost-model node map must match the process-group size")
         if rank_domain_ids is not None:
-            if cost_model is not None or policy != "auto":
-                raise ValueError("rank_domain_ids applies only to auto without a calibrated cost_model")
+            if policy != "auto":
+                raise ValueError("rank_domain_ids applies only to auto")
             if not isinstance(rank_domain_ids, Sequence) or len(rank_domain_ids) != world_size or any(type(d) is not int or d < 0 for d in rank_domain_ids):
                 raise ValueError("rank_domain_ids must contain one nonnegative host integer per group rank")
         if candidate_budget_bytes is not None and (
@@ -107,10 +99,7 @@ class CsaCPSelectionPlan:
         if isinstance(cap, bool) or not isinstance(cap, int) or cap < source_cap or cap % block:
             raise ValueError("max_tokens_per_rank must be block-aligned and fit every source shard")
         costs = ()
-        if policy == "auto" and cost_model is not None:
-            planned = plan_thd_selection(cu, world_size=world_size, max_tokens_per_rank=cap, cost_model=cost_model, config=config)
-            ranks, policy, costs = planned.ranks, planned.policy, planned.candidate_costs
-        elif policy == "zigzag":
+        if policy == "zigzag":
             ranks = zigzag_thd_layout(cu, world_size=world_size, block_size=block)
         else:
             ranks = tuple(
@@ -158,5 +147,4 @@ class CsaCPSelectionPlan:
             THDRedistributionPlan.build(ranks, offsets, rank),
             native,
             ranges,
-            cost_model,
         )

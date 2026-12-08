@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from dataclasses import replace
 from itertools import accumulate
 import os
 
@@ -12,29 +11,16 @@ import torch.distributed as dist
 from cudnn.ops import dsa
 from cudnn.csa.selection_cp import _exchange
 from cudnn.csa.selection_cp._layout import CsaCPSelectionPlan
-from cudnn.csa.selection_cp._planner import THDSelectionCostModel, THDPlannerConfig, plan_thd_selection
+from cudnn.csa.selection_cp._planner import THDPlannerConfig
 
 pytestmark = pytest.mark.L0
 
 
-def test_adaptive_layout():
-    # With effectively free transport, a single long causal document should move.
-    model = THDSelectionCostModel(
-        candidate_ns=16, query_ns=0, span_us=0, bytes_per_query=20608, intra_node_gbps=1e6, inter_node_gbps=1e6, rank_node_ids=(0,) * 4
-    )
-    opts = dict(rank=0, world_size=4, top_k=512, policy="auto", cost_model=model)
-    p = CsaCPSelectionPlan.from_cu_seqlens([0, 65536], **opts)
-    assert p.policy != "contiguous"
-    costs = dict(p.candidate_costs)
-    assert costs["contiguous"] == 1.0
-    assert 0 < costs[p.policy] < 1.0
-    assert max(r.local_tokens for r in p.ranks) <= 2 * 16384
-    p = CsaCPSelectionPlan.from_cu_seqlens([0, 16, 32, 48, 64], **opts)
-    assert p.policy == "contiguous"
-    free = CsaCPSelectionPlan.from_cu_seqlens([0, 65536], **{**opts, "cost_model": replace(model, candidate_ns=0)})
-    assert free.candidate_costs == (("contiguous", 1.0),)
+def test_auto_policy_arguments():
+    with pytest.raises(TypeError, match="cost_model"):
+        dsa.prepare_selection_cp((0, 16), group=None, policy="auto", cost_model={})
     with pytest.raises(ValueError, match="rank_domain_ids"):
-        CsaCPSelectionPlan.from_cu_seqlens([0, 128], rank_domain_ids=[0] * 4, **opts)
+        CsaCPSelectionPlan.from_cu_seqlens((0, 16), rank=0, world_size=1, top_k=8, policy="zigzag", rank_domain_ids=[0])
 
 
 @pytest.mark.parametrize("world", [8, 32, 64])
@@ -125,41 +111,6 @@ def test_profile_free_fragment_floor():
     assert plan.exchange.identity
 
 
-@pytest.mark.parametrize(
-    "lengths, policy, score, rows",
-    [
-        ([1 << 20], "selection-local-2x", 244.55018576379067, (131072,) * 8),
-        ([16384] * 64, "contiguous", 3.7837525951213915, (131072,) * 8),
-        ([512] * 512 + [262144, 524288], "selection-local-6x", 82.55985004323989, (218460, 218452, 109220, 109228, 87380, 87380, 109232, 109224)),
-    ],
-)
-def test_calibrated_planner_parity(lengths, policy, score, rows):
-    # Generated independently with cuLA #140 (8ceeabd), B300 CP8 profile and amortized setup.
-    model = THDSelectionCostModel(
-        candidate_ns=0.01381271460590644,
-        query_ns=0,
-        span_us=9.547858289905301,
-        bytes_per_query=20608,
-        rank_node_ids=(0,) * 8,
-        intra_node_gbps=661.3111749180831,
-        inter_node_gbps=661.3111749180831,
-        packing_ns_per_query=28.482437529561206,
-        exchange_us=185.84198535775175,
-        peer_gbps=407.8016423963969,
-        peer_startup_us=2.0219781415624504e-17,
-        local_copy_gbps=3594.331337476197,
-    )
-    result = plan_thd_selection(
-        tuple(accumulate(lengths, initial=0)), world_size=8, max_tokens_per_rank=262144, config=THDPlannerConfig(min_chunk_tokens=1024), cost_model=model
-    )
-    assert result.policy == policy
-    assert tuple(r.local_tokens for r in result.ranks) == rows
-    assert model.estimate_ms(result.ranks, block_size=4) == pytest.approx(score, rel=1e-12)
-    baseline = CsaCPSelectionPlan.from_cu_seqlens(tuple(accumulate(lengths, initial=0)), rank=0, world_size=8, top_k=512, policy="contiguous")
-    baseline_ms = model.estimate_ms(baseline.ranks, block_size=4)
-    assert dict(result.candidate_costs)[policy] == pytest.approx(score / baseline_ms, rel=1e-12)
-
-
 @pytest.mark.parametrize("policy", ["contiguous", "zigzag"])
 def test_host_windows(policy):
     cu = (0, 4, 8, 12, 16, 20, 24, 28, 32, 100)
@@ -226,23 +177,18 @@ def test_selection_cp_reference(cp_group, tiny, policy, weight_dtype, determinis
     rank, world = dist.get_rank(group), dist.get_world_size(group)
     cu = tuple(range(0, 4 * (world + 2), 4)) if tiny else (0, 12, 16, 4 * (world * 17 + 5))
     k = 8
-    model = (
-        dict(candidate_ns=10, query_ns=0, span_us=0, intra_node_gbps=100, inter_node_gbps=25, rank_node_ids=[0] * world)
-        if policy == "auto" and weight_dtype == torch.bfloat16
-        else None
-    )
     plan = dsa.prepare_selection_cp(
         cu,
         group=group,
         top_k_blocks=k,
         weight_dtype=weight_dtype,
         policy=policy,
-        cost_model=model,
+        rank_domain_ids=(0,) * world if policy == "auto" and weight_dtype == torch.bfloat16 else None,
         candidate_budget_bytes=cu[-1] + 256,
         max_tokens_per_rank=cu[-1],
     )
     if policy == "auto":
-        assert plan.cost_source == ("calibrated" if model else "heuristic")
+        assert plan.cost_source == "heuristic"
         assert dict(plan.candidate_costs)["contiguous"] == 1.0
     else:
         assert plan.cost_source == "fixed"

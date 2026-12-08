@@ -7,7 +7,6 @@ import argparse
 from itertools import accumulate
 import json
 import os
-from pathlib import Path
 import statistics
 import time
 
@@ -17,14 +16,12 @@ import torch.distributed as dist
 from cudnn.ops import dsa
 
 
-def benchmark(lengths, args, profile, device, group):
+def benchmark(lengths, args, device, group):
     cu = tuple(accumulate(lengths, initial=0))
     rank = dist.get_rank(group)
     plans = {}
     prep = {}
     options = {"contiguous": {}, "zigzag": {}, "heuristic": {"rank_domain_ids": args.rank_domain_ids}}
-    if profile is not None:
-        options["calibrated"] = {"cost_model": profile}
     for name, kwargs in options.items():
         dist.barrier(group=group)
         torch.cuda.synchronize(device)
@@ -103,22 +100,17 @@ def main():
     parser.add_argument("--lengths", nargs="+", type=int, action="append", required=True, help="One packed case. Repeat for additional cases.")
     parser.add_argument("--rank-domain-ids", nargs="+", type=int)
     parser.add_argument("--min-chunk-tokens", type=int, default=0, help="Minimum new adaptive fragment size in tokens (multiple of four)")
-    parser.add_argument("--profile", type=Path, help="Include calibrated auto as a comparison")
     parser.add_argument("--repeats", type=int, default=9)
     parser.add_argument("--nvtx", action="store_true")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    profile = None
-    if args.profile:
-        data = json.loads(args.profile.read_text())
-        profile = data.get("model", data)
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
     try:
         for lengths in args.lengths:
-            benchmark(lengths, args, profile, device, dist.group.WORLD)
+            benchmark(lengths, args, device, dist.group.WORLD)
     finally:
         dist.destroy_process_group()
 

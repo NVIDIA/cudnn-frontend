@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 from typing import NamedTuple
@@ -17,7 +16,7 @@ from cudnn._torch_stream import record_streams
 
 from ._layout import CsaCPSelectionPlan
 from ._metadata import _range_indices, as_boundaries
-from ._planner import THDPlannerConfig, THDSelectionCostModel
+from ._planner import THDPlannerConfig
 from ._routing import _permutations
 
 
@@ -48,9 +47,7 @@ class _Plan:
 
     @property
     def cost_source(self):
-        if not self.candidate_costs:
-            return "fixed"
-        return "calibrated" if self.layout.cost_model is not None else "heuristic"
+        return "heuristic" if self.candidate_costs else "fixed"
 
     @property
     def source_offsets(self):
@@ -105,7 +102,6 @@ def prepare_selection_cp(
     index_head_dim=128,
     weight_dtype=torch.bfloat16,
     policy="contiguous",
-    cost_model=None,
     rank_domain_ids=None,
     candidate_budget_bytes=512 << 20,
     max_tokens_per_rank=None,
@@ -122,16 +118,15 @@ def prepare_selection_cp(
     policy is contiguous, zigzag, or auto. Auto uses a relative-work heuristic. Optional
     rank_domain_ids is a host sequence of nonnegative integer labels in group order.
     Use the same label for ranks sharing a fast interconnect. With no hint
-    each rank is its own domain. Alternatively supply calibrated cost_model coefficients
-    (including group-relative rank_node_ids). Payload bytes are derived
+    each rank is its own domain. Payload bytes are derived
     from the input/output types. max_tokens_per_rank bounds destination rows (default:
     twice the largest source shard). min_chunk_tokens limits new adaptive fragments.
     candidate_budget_bytes bounds compact FP32 logits in each window.
 
     Returns a reusable plan with source_offsets (tokens), policy, candidate_costs,
-    and workspace_bytes. cost_source is fixed, heuristic, or calibrated. Auto
+    and workspace_bytes. cost_source is fixed or heuristic. Auto
     reports (layout name, relative cost) pairs with
-    contiguous set to 1.0 for this pack and cost model. Lower costs are cheaper.
+    contiguous set to 1.0 for this pack. Lower costs are cheaper.
     Fixed policies return an empty tuple of costs. Prepare outside the layer loop
     and order GPU metadata preparation before use on another stream.
     """
@@ -153,16 +148,6 @@ def prepare_selection_cp(
     minimum = max(b - a for a, b in zip(boundaries, boundaries[1:])) // ratio * 4
     if type(candidate_budget_bytes) is not int or candidate_budget_bytes < max(4, minimum):
         raise ValueError(f"candidate_budget_bytes must hold at least {max(4,minimum)} bytes for one row")
-    model = None
-    if cost_model is not None:
-        if not isinstance(cost_model, Mapping):
-            raise TypeError("cost_model must be a mapping of calibrated model coefficients")
-        payload = num_index_heads * (index_head_dim * 2 + weight_dtype.itemsize) + top_k_blocks * 8
-        args = dict(cost_model)
-        if args.pop("bytes_per_query", payload) != payload:
-            raise ValueError("cost_model.bytes_per_query differs from the selection payload")
-        args["rank_node_ids"] = tuple(args["rank_node_ids"])
-        model = THDSelectionCostModel(bytes_per_query=payload, **args)
     layout = CsaCPSelectionPlan.from_cu_seqlens(
         boundaries,
         rank=rank,
@@ -170,7 +155,6 @@ def prepare_selection_cp(
         top_k=top_k_blocks,
         config=THDPlannerConfig(block_size=ratio, min_chunk_tokens=min_chunk_tokens),
         policy=policy,
-        cost_model=model,
         rank_domain_ids=rank_domain_ids,
         weight_bytes=weight_dtype.itemsize,
         max_tokens_per_rank=max_tokens_per_rank,

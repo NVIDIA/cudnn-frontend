@@ -655,17 +655,11 @@ For a single document, auto can settle on the fixed zigzag assignment as length 
 It compares the extra half-shard of traffic and peer startup with the mean causal work per rank.
 Once that premium fits 5% of the work, a feasible zigzag within 5% of the chosen score can take precedence.
 The same migration and domain guards apply. The crossover depends on group size, topology and payload.
-An explicit calibrated model uses its own selection rule.
 
-Alternatively, supply a calibrated `cost_model` for the adaptive layout search.
-The model mapping accepts `candidate_ns`, `query_ns`, `span_us`, effective `intra_node_gbps` and `inter_node_gbps`,
-and `rank_node_ids` in subgroup order. Optional coefficients include `peer_gbps`, `inter_node_aggregate_gbps`,
-`packing_ns_per_query`, `exchange_us`, `peer_startup_us`, `local_copy_gbps`, `min_gain_fraction` and `min_gain_ms`.
-The query payload includes outgoing Q/W and returning IDs/logits. `plan.policy` and `plan.candidate_costs`
-expose the selected layout and a tuple of (layout name, relative cost) pairs for evaluated candidates.
-Contiguous has cost 1.0. Read `plan.cost_source` to distinguish `heuristic` (dimensionless work and traffic),
-`calibrated` (relative cost under the supplied profile), and `fixed` (empty tuple). A heuristic cost of 0.8
-indicates a 20% lower score. Actual latency depends on the kernel and transport. Calibrate for the indexer geometry, message sizes and deployment topology. The preparation cost can matter at small batch sizes.
+`plan.policy` reports the selected layout. With auto, `plan.cost_source` is `heuristic` and
+`plan.candidate_costs` contains (layout name, relative cost) pairs for evaluated candidates.
+Contiguous has cost 1.0. A cost of 0.8 means the heuristic scores that layout 20% below contiguous
+for this pack and topology. The score is dimensionless. Fixed layouts report `fixed` and an empty tuple.
 
 `max_tokens_per_rank` caps destination rows and defaults to twice the largest source. `min_chunk_tokens`
 constrains newly created adaptive fragments. `candidate_budget_bytes` limits compact FP32 logits per window.
