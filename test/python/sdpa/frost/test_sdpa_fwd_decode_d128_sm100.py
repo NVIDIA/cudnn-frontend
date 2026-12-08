@@ -1828,3 +1828,95 @@ def test_adapter_decode_tile_cuda_graph_replay_no_host_sync():
                 torch.testing.assert_close(lse[b][live], ref_lse[live], atol=5e-3, rtol=0)
     finally:
         g.reset()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("split", [1, 4])
+def test_decode_tile_pdl_waits_behind_an_early_releasing_writer(split):
+    """The d128 single-Q decode tile's programmatic-dependent-launch form reads no Q / K / V in front of its wait. Q, K
+    and V share one buffer that a predecessor writes after releasing its dependents first (``pdl_dependent_copy.
+    EarlyReleaseWriter``: one thread block, many passes, only the last leaves the written bytes), so the attention kernel
+    may start while its operands hold other bytes. The PDL plan (and, split, its PDL combine) must store the plain plan's
+    O and Stats bytes, eager and under CUDA graph replay. A control without a wait must see the early start first; where
+    it does not reproduce, the cell skips (a coverage gap, not a pass)."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    dev = torch.device("cuda")
+    b, h, kh, s_kv = 4, 8, 2, 512
+    sizes = (b * h * D, b * s_kv * kh * D, b * s_kv * kh * D)
+    gen = torch.Generator(device="cpu").manual_seed(29)
+    values = (torch.randn(sum(sizes), generator=gen) * 0.5).to(torch.bfloat16)
+    new_bytes = values.view(torch.uint8).to(dev)
+    stale = torch.zeros_like(new_bytes)
+    buf = stale.clone()
+    flat = buf.view(torch.bfloat16)
+    q = flat[: sizes[0]].view(b, 1, h, D).transpose(1, 2)
+    k = flat[sizes[0] : sizes[0] + sizes[1]].view(b, s_kv, kh, D).transpose(1, 2)
+    v = flat[sizes[0] + sizes[1] :].view(b, s_kv, kh, D).transpose(1, 2)
+    o = torch.empty(b, 1, h, D, device=dev, dtype=torch.bfloat16).transpose(1, 2)
+    lse = torch.empty(b, h, 1, device=dev)
+
+    def plan(pdl):
+        api = SdpaFwdDslSm100(sample_q=q, sample_k=k, sample_v=v, sample_o=o, sample_lse=lse, split_kv=split, use_pdl=pdl)
+        assert api.check_support()
+        api.compile()
+        assert api.kernel_template == "decode_d128_f16", api.kernel_template
+        return api, torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device=dev)
+
+    plain, pdl = plan(False), plan(True)
+
+    def attend(p):
+        p[0].execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, lse_tensor=lse, workspace=p[1])
+
+    buf.copy_(new_bytes)
+    attend(plain)
+    torch.cuda.synchronize()
+    want = (o.clone(), lse.clone())
+
+    writer, unwaited = EarlyReleaseWriter(dev, passes=2), DependentCopy(dev, wait=False)
+    tail = 4096
+    seen = torch.zeros(tail, dtype=torch.uint8, device=dev)
+
+    def control():
+        writer(new_bytes, buf)
+        unwaited(buf[-tail:], seen)
+
+    def runs(run, check):
+        hits = 0
+        for _ in range(4):
+            buf.copy_(stale)
+            seen.zero_()
+            o.fill_(float("nan"))
+            lse.fill_(float("nan"))
+            torch.cuda.synchronize()
+            run()
+            torch.cuda.synchronize()
+            assert torch.equal(buf, new_bytes), "the writer leaves the written bytes"
+            hits += check()
+        return hits
+
+    def replayed(body):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            body()
+        return graph.replay
+
+    control()
+    torch.cuda.synchronize()
+    early = runs(control, lambda: int(not torch.equal(seen, new_bytes[-tail:])))
+    early += runs(replayed(control), lambda: int(not torch.equal(seen, new_bytes[-tail:])))
+    if early == 0:
+        pytest.skip("a dependent without a wait never started early on this device (a coverage gap, not a pass)")
+
+    def chain():
+        writer(new_bytes, buf)
+        attend(pdl)
+
+    def same():
+        assert torch.equal(o.view(torch.int16), want[0].view(torch.int16)), "O bytes differ from the plain plan's"
+        assert torch.equal(lse.view(torch.int32), want[1].view(torch.int32)), "Stats bytes differ from the plain plan's"
+        return 0
+
+    runs(chain, same)
+    runs(replayed(chain), same)
