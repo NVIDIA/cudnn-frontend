@@ -665,33 +665,11 @@ def test_strict_discrete_pointer_tables_must_be_warmed_before_capture(
     op.close()
 
 
-@pytest.mark.L0
-def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(
-    monkeypatch,
-):
-    import cudnn.moe_ep.api as api_module
-
-    op = MoeEp(
-        _training_public_config(
-            physical_recv_pool_rows=256,
-            training_weight_storage_mode=(MoeEpNativeWeightStorageMode.DISCRETE),
-        )
-    )
-    group = object()
+def _attach_mock_training_group(op, group):
     parallel = object.__new__(type(op.config.parallel))
-    for name in (
-        "max_tokens_per_rank",
-        "physical_recv_pool_rows",
-        "drop_on_overflow",
-        "token_padding_size",
-        "sf_padding_size",
-    ):
-        object.__setattr__(
-            parallel,
-            name,
-            getattr(op.config.parallel, name),
-        )
-    object.__setattr__(parallel, "ep_group", group)
+    for field in fields(parallel):
+        value = group if field.name == "ep_group" else getattr(op.config.parallel, field.name)
+        object.__setattr__(parallel, field.name, value)
     resolved = replace(
         op._execution_state.resolved_config,
         public_config=replace(op.config, parallel=parallel),
@@ -706,6 +684,20 @@ def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(
         op._execution_state,
         resolved_config=resolved,
     )
+
+
+@pytest.mark.L0
+def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(monkeypatch):
+    import cudnn.moe_ep.api as api_module
+
+    op = MoeEp(
+        _training_public_config(
+            physical_recv_pool_rows=256,
+            training_weight_storage_mode=(MoeEpNativeWeightStorageMode.DISCRETE),
+        )
+    )
+    group = object()
+    _attach_mock_training_group(op, group)
     monkeypatch.setattr(
         api_module,
         "_resolve_training_device",
@@ -726,6 +718,136 @@ def test_prepare_training_rejects_cross_rank_storage_mode_mismatch(
     with pytest.raises(RuntimeError, match="must match on every"):
         op.prepare_training()
     op.close()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("local_failure", [True, False], ids=["failing-rank", "peer-rank"])
+def test_prepare_training_exchanges_entry_error_on_bound_device(monkeypatch, local_failure):
+    from cudnn.moe_ep import _backend
+
+    device = torch.device("cuda", 1)
+    op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
+    _attach_mock_training_group(op, SimpleNamespace(bound_device_id=device))
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    entered_devices = []
+
+    @contextlib.contextmanager
+    def device_context(selected):
+        entered_devices.append(selected)
+        yield
+
+    def gather(output, value, *, group):
+        assert group is op.ep_group
+        assert entered_devices == [device]
+        error = _backend._TrainingPreflightError("ValueError", "training device must be CUDA, got cpu")
+        assert value == (error if local_failure else "contiguous")
+        output[:] = [error, "contiguous"]
+
+    monkeypatch.setattr(torch.cuda, "device", device_context)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with pytest.raises(ValueError if local_failure else RuntimeError, match="training device must be CUDA"):
+        op.prepare_training(device="cpu" if local_failure else device)
+    assert op._execution_state.backend is None
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("mode", ["prepare", "autotune"])
+def test_training_peer_creation_error_closes_only_new_backend(monkeypatch, mode):
+    from cudnn.moe_ep import _backend
+    from cudnn.moe_ep import api as api_module
+
+    device = torch.device("cuda", 1)
+    op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
+    _attach_mock_training_group(op, SimpleNamespace(bound_device_id=device))
+    original_state = op._execution_state
+    closed = []
+
+    def fail_if_prepared():
+        pytest.fail("a rank entered backend preparation after its peer failed creation")
+
+    new_backend = SimpleNamespace(
+        device=device,
+        resolved_config=original_state.resolved_config,
+        close=lambda: closed.append("new"),
+        prepare_training=fail_if_prepared,
+    )
+    if mode == "autotune":
+        old_backend = SimpleNamespace(device=device, resolved_config=original_state.resolved_config, close=lambda: closed.append("old"))
+        original_state = replace(original_state, backend=old_backend)
+        op._execution_state = original_state
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "device", lambda selected: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(_backend, "validate_config", lambda config: None)
+    monkeypatch.setattr(_backend, "create_backend", lambda config, target: new_backend)
+    monkeypatch.setattr(api_module, "validate_native_forward_weights", lambda *args, **kwargs: None)
+    monkeypatch.setattr(api_module, "validate_training_input", lambda *args, **kwargs: 1)
+    phases = iter(("storage", "config", "creation") if mode == "prepare" else ("entry", "candidates", "lifecycle", "preflight", "config", "creation"))
+
+    def gather(output, value, *, group):
+        assert group is op.ep_group
+        peer = _backend._TrainingPreflightError("RuntimeError", "creation failed") if next(phases) == "creation" else value
+        output[:] = [value, peer]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with pytest.raises(RuntimeError, match="backend creation.*rank 1.*creation failed"):
+        if mode == "prepare":
+            op.prepare_training(device=device)
+        else:
+            op.autotune_training_forward(
+                SimpleNamespace(device=device),
+                None,
+                None,
+                forward_weights=object(),
+                candidates=[op.training_forward_tuning],
+            )
+    assert next(phases, None) is None
+    assert closed == ["new"]
+    assert op._execution_state is original_state
+    assert op._training_state is None
+    op.close()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("local_failure", [True, False], ids=["failing-rank", "peer-rank"])
+def test_training_state_construction_error_is_agreed_before_runtime(monkeypatch, local_failure):
+    from cudnn.moe_ep import _backend
+    from cudnn.moe_ep._megamoe_backend.mxfp8 import _backend as mxfp8
+    from cudnn.moe_ep._megamoe_backend.mxfp8 import _training_resources, _wgrad_compile
+
+    device = torch.device("cuda", 1)
+    op = MoeEp(_training_public_config(physical_recv_pool_rows=256))
+    _attach_mock_training_group(op, SimpleNamespace(bound_device_id=device))
+    backend = mxfp8.Mxfp8Backend(op._execution_state.resolved_config, device)
+    backend._prepare_context = ((10, 7), 4)
+    closed = []
+
+    def build_state(*args, **kwargs):
+        if local_failure:
+            raise ValueError("state construction failed")
+        return SimpleNamespace(
+            close=lambda: closed.append(True),
+            prepare=lambda: pytest.fail("NVSHMEM preparation should not be reached"),
+        )
+
+    def gather(output, value, *, group):
+        assert group is op.ep_group
+        error = _backend._TrainingPreflightError("ValueError", "state construction failed")
+        assert value == (error if local_failure else None)
+        output[:] = [error, None]
+
+    monkeypatch.setattr(torch.cuda, "device", lambda selected: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    monkeypatch.setattr(mxfp8, "prepare_kernel", lambda *args, **kwargs: object())
+    monkeypatch.setattr(mxfp8, "prepare_backward_kernel", lambda *args, **kwargs: object())
+    monkeypatch.setattr(_wgrad_compile, "wgrad_unavailable_reason", lambda arch: "test setup")
+    monkeypatch.setattr(_training_resources, "_Mxfp8TrainingState", build_state)
+    with pytest.raises(ValueError if local_failure else RuntimeError, match="state construction failed"):
+        backend.prepare_training()
+    assert backend._training_state is None
+    assert closed == ([] if local_failure else [True])
 
 
 @pytest.mark.L0

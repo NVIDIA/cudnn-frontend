@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 
 import torch
 import torch.distributed as dist
 
-from ..._backend import BackendUnavailableError
+from ..._backend import BackendUnavailableError, training_preflight
 from ..._config import ResolvedMoeEpConfig
 from ..._contracts import _ForwardCall
 from .._plan import _InferenceRuntimeWorkspaceOwner
@@ -282,68 +283,75 @@ class Mxfp8Backend:
         """Allocate private instance state for stateless training calls."""
 
         with self._lock:
-            if self._closed:
-                raise RuntimeError("MoeEp MXFP8 backend is closed")
-            if self._training_state is not None:
-                raise RuntimeError("MoeEp training is already prepared")
-            architecture, launch_cluster_count = self._ensure_prepare_context()
-            forward_tuning = self.resolved_config.public_config.training_forward_tuning
-            # Before the mixed-CGA occupancy query and any allocation, so every rank declines alike.
-            architecture_for(architecture).validate_forward_tuning(
-                "training_forward_tuning",
-                forward_tuning,
-                self.resolved_config.public_config.data_path.combine_format,
-            )
-            forward_kernel_config = Mxfp8KernelConfig.for_training_forward(
-                self.resolved_config,
-                launch_cluster_count=launch_cluster_count,
-                mixed_cga_launch=self._mixed_cga_launch_for(forward_tuning),
-            )
-            backward_kernel_config = Mxfp8KernelConfig.for_training_backward(
-                self.resolved_config,
-                launch_cluster_count=launch_cluster_count,
-            )
-            forward = prepare_kernel(
-                self.resolved_config,
-                forward_kernel_config,
-                self.device,
-                architecture=architecture,
-            )
-            backward = prepare_backward_kernel(
-                self.resolved_config,
-                backward_kernel_config,
-                self.device,
-                architecture=architecture,
-            )
-            from ._training_resources import _Mxfp8TrainingState
-            from ._wgrad_compile import prepare_wgrad, wgrad_unavailable_reason
-
-            # WGrad is optional: on an architecture without a WGrad kernel or
-            # without a DSL that has Rubin TMA overrides, forward/backward still
-            # prepare and training_wgrad reports why.
-            wgrad = None
-            wgrad_reason = wgrad_unavailable_reason(architecture)
-            if wgrad_reason is None:
-                wgrad = prepare_wgrad(
-                    self.resolved_config,
-                    pool_rows=backward.pool_token_capacity,
-                    token_padding=backward_kernel_config.token_padding_block,
-                    sf_padding=backward_kernel_config.sf_padding_block,
-                    device=self.device,
-                    architecture=architecture,
-                )
-            state = _Mxfp8TrainingState(
-                self.resolved_config,
-                self.device,
-                forward,
-                backward,
-                wgrad=wgrad,
-                wgrad_unavailable_reason=wgrad_reason,
-            )
+            state = None
             try:
+                with training_preflight(self.resolved_config, device=self.device, stage="prepare_training local state"):
+                    if self._closed:
+                        raise RuntimeError("MoeEp MXFP8 backend is closed")
+                    if self._training_state is not None:
+                        raise RuntimeError("MoeEp training is already prepared")
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError("private training state must be prepared before CUDA graph capture")
+                    architecture, launch_cluster_count = self._ensure_prepare_context()
+                    forward_tuning = self.resolved_config.public_config.training_forward_tuning
+                    # Before the mixed-CGA occupancy query and any allocation, so every rank declines alike.
+                    architecture_for(architecture).validate_forward_tuning(
+                        "training_forward_tuning",
+                        forward_tuning,
+                        self.resolved_config.public_config.data_path.combine_format,
+                    )
+                    forward_kernel_config = Mxfp8KernelConfig.for_training_forward(
+                        self.resolved_config,
+                        launch_cluster_count=launch_cluster_count,
+                        mixed_cga_launch=self._mixed_cga_launch_for(forward_tuning),
+                    )
+                    backward_kernel_config = Mxfp8KernelConfig.for_training_backward(
+                        self.resolved_config,
+                        launch_cluster_count=launch_cluster_count,
+                    )
+                    forward = prepare_kernel(
+                        self.resolved_config,
+                        forward_kernel_config,
+                        self.device,
+                        architecture=architecture,
+                    )
+                    backward = prepare_backward_kernel(
+                        self.resolved_config,
+                        backward_kernel_config,
+                        self.device,
+                        architecture=architecture,
+                    )
+                    from ._training_resources import _Mxfp8TrainingState
+                    from ._wgrad_compile import prepare_wgrad, wgrad_unavailable_reason
+
+                    # WGrad is optional: on an architecture without a WGrad kernel or
+                    # without a DSL that has Rubin TMA overrides, forward/backward still
+                    # prepare and training_wgrad reports why.
+                    wgrad = None
+                    wgrad_reason = wgrad_unavailable_reason(architecture)
+                    if wgrad_reason is None:
+                        wgrad = prepare_wgrad(
+                            self.resolved_config,
+                            pool_rows=backward.pool_token_capacity,
+                            token_padding=backward_kernel_config.token_padding_block,
+                            sf_padding=backward_kernel_config.sf_padding_block,
+                            device=self.device,
+                            architecture=architecture,
+                        )
+                    state = _Mxfp8TrainingState(
+                        self.resolved_config,
+                        self.device,
+                        forward,
+                        backward,
+                        wgrad=wgrad,
+                        wgrad_unavailable_reason=wgrad_reason,
+                    )
+                assert state is not None
                 state.prepare()
-            except Exception:
-                state.close()
+            except BaseException:
+                if state is not None:
+                    with contextlib.suppress(Exception):
+                        state.close()
                 raise
             self._training_state = state
             return state

@@ -10,9 +10,12 @@ initialize CUDA.
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from typing import Protocol
 
 import torch
+import torch.distributed as dist
 
 from ._config import ResolvedMoeEpConfig
 from ._contracts import _ForwardCall
@@ -39,6 +42,61 @@ class MoeEpBackend(Protocol):
 
 class BackendUnavailableError(RuntimeError):
     """The requested supported path has no executable runtime backend yet."""
+
+
+@dataclass(frozen=True)
+class _TrainingPreflightError:
+    kind: str
+    message: str
+
+
+def training_collective_device(group: dist.ProcessGroup | None, device: torch.device | None):
+    """Use the rank's bound group device even when its working device is invalid."""
+    bound_device = getattr(group, "bound_device_id", None)
+    if bound_device is not None and bound_device.type == "cuda":
+        return torch.cuda.device(bound_device)
+    if group is not None and device is not None and device.type == "cuda":
+        return torch.cuda.device(device)
+    # An unbound NCCL group needs a valid CUDA device selected by the caller.
+    return nullcontext()
+
+
+def gather_training_preflight(
+    config: ResolvedMoeEpConfig,
+    value: object = None,
+    *,
+    device: torch.device | None,
+    stage: str,
+    error: BaseException | None = None,
+) -> list[object]:
+    """Exchange rank-local status while preserving the original local exception."""
+    group = config.public_config.parallel.ep_group
+    if group is None:
+        if error is not None:
+            raise error
+        return [value]
+
+    payload = value if error is None else _TrainingPreflightError(type(error).__name__, str(error))
+    gathered: list[object] = [None] * config.topology.ep_size
+    with training_collective_device(group, device):
+        dist.all_gather_object(gathered, payload, group=group)
+    if error is not None:
+        raise error
+    failures = [f"rank {rank}: {result.kind}: {result.message}" for rank, result in enumerate(gathered) if isinstance(result, _TrainingPreflightError)]
+    if failures:
+        raise RuntimeError(f"MoeEp {stage} failed before runtime entry: " + "; ".join(failures))
+    return gathered
+
+
+@contextmanager
+def training_preflight(config: ResolvedMoeEpConfig, *, device: torch.device, stage: str):
+    """Coordinate one local preparation block before proceeding as a group."""
+    error = None
+    try:
+        yield
+    except BaseException as exc:
+        error = exc
+    gather_training_preflight(config, device=device, stage=stage, error=error)
 
 
 def validate_config(config: ResolvedMoeEpConfig) -> None:
