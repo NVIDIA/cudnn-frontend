@@ -464,6 +464,7 @@ def _apply_plan_pin(graph, cfg, fuzz=True):
         if name != pin["name"]:
             pytest.fail(f"plan_pin index {pin['index']} is {name!r} here, the pin recorded {pin['name']!r}", pytrace=False)
         graph.select_plan(pin["index"])
+        print(f"@@@@ plan pin: {name}")
         return
     from cudnn.engines.engine_ids import is_backend_engine
 
