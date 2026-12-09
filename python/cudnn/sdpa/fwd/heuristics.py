@@ -1509,7 +1509,7 @@ def _sm90_d128_causal_walks(facts) -> bool:
     return not (route and _sm90_d128_causal_route(shape, bool(facts.bottom_right), int(facts.device_sm_count or _SM90_MEASURED_SMS)))
 
 
-def _sm107_fp8_window_swap_decode(caps: Capabilities, facts) -> bool:
+def _sm107_fp8_swap_decode(caps: Capabilities, facts) -> bool:
     """A cc 10.7 per-tensor FP8 graph whose packed NATURAL candidate select_sm107_small_fp8_geometry resolves to swap-AB."""
     if not (caps.sm_lo == 107 and facts.is_fp8 and not facts.is_mxfp8 and facts.h_kv and facts.s_q * (facts.h_q // facts.h_kv) <= 8):
         return False
@@ -1690,9 +1690,9 @@ def _sched_points(caps: Capabilities, facts, *, d128: bool = False) -> List[Opti
         # Windowed per-tensor FP8 decode on the SM100 / SM103 D64 / D128 bodies, one Q tile per (KV head, batch) unit: every
         # unit walks the same window, so neither LPT variant has load to balance or a head's K / V to keep in L2.
         primary = SCHED_NATURAL
-    elif causal_ish and facts.window_left is not None and _sm107_fp8_window_swap_decode(caps, facts):
-        # The cc 10.7 windowed per-tensor FP8 decode the swap-AB body serves: it schedules only NATURAL, so an LPT set
-        # would fall back to multi-Q for a walk with nothing to balance.
+    elif causal_ish and (facts.window_left is not None or not facts.bottom_right) and _sm107_fp8_swap_decode(caps, facts):
+        # The cc 10.7 windowed or top-left per-tensor FP8 decode the swap-AB body serves: it schedules only NATURAL, so an LPT
+        # set would fall back to multi-Q for a walk with nothing to balance.
         primary = SCHED_NATURAL
     elif _sm100_mxfp8_d128_unpacked_causal_cga1(caps, facts):
         # Its cga1 leg runs LPT_L2 first (measured with the width, see the predicate); LPT stays the runner.
