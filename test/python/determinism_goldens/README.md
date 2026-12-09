@@ -761,6 +761,32 @@ reproduced on both devices. Fourteen small quantized forward cases per GPU
 also passed strict [golden comparison](../gemm/batch_invariant/goldens/). SM103 hardware execution
 remains unverified.
 
+### BF16 batch-invariant matmul, FP32 output (2026-12-08 PT)
+
+The FP32 output of `batch_invariant_gemm` stores the FP32 sum that the BF16 output
+rounds. On SM100 (148 SMs and the 68-SM P2021) with cuDNN 9.29.0, CuTe DSL 4.8.0
+and PyTorch 2.14.1+cu130, the BF16 output equalled the FP32 output rounded to
+BF16 byte for byte, on biased and unbiased graphs. The FP32 output also met an FP64
+reference within 1e-4 and replayed bitwise. On inputs with exact dyadic values, it
+equalled the exact result. The router cases (1000 tokens, N = 64/128/256 experts,
+K = 2048/4096/7168) take the in-CTA chunk fold, the workspace split at M <= 33 with
+the in-CTA fold at larger M, and the unsplit kernel. Token ranges 0:1, 1:8, 8:41
+and 41:1000, reordered rows and duplicated rows matched the full batch byte for byte.
+With the `BATCH_INVARIANT` note, the FP32-output graph offers only
+`batch_invariant_gemm`. An FP16-input graph with FP32 output is declined rather than
+routed to another engine.
+
+The whole suite reported **60 passed, 31 skipped** on the P2021. The skips were
+goldens absent for this runtime and FlashInfer not installed. The 148-SM part ran
+`test_dispatch.py` and `test_matmul_determinism.py` (19 passed; the two golden
+comparisons have no baseline for this runtime). No FP32-output goldens were
+recorded, because no runtime here matches a committed golden key. SM103 and SM107
+remain unverified for the FP32 output.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 -q -rs gemm/batch_invariant/
+```
+
 ### BF16 batch-invariant matmul (2026-11-23)
 
 On 2026-11-24, all 27 cases in the [batch-invariant test suite](../gemm/batch_invariant/README.md) passed on
