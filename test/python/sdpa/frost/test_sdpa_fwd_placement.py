@@ -579,6 +579,40 @@ def test_sm107_fp8_paged_decode_placement_structure():
 
 
 @pytest.mark.L0
+def test_sm107_fp8_paged_d128_q1_placement_structure():
+    """cc 10.7 per-tensor FP8 paged d128 single-row decode: a packed group in the measured range leads, except a short full cache
+    below one unit per SM, where each tier of the module's staircase trails from its unit count; a window leads at any length, and a
+    sink takes the verdict of the same graph without it. This pins the gate's structure, not a measured boundary."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107_fp8")
+    sms = 208
+    base = dict(_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, d_qk=128, d_v=128, device_cc=(10, 7), s_q=1, causal=False, bottom_right=False)
+    lo, hi = placement.SM107_FP8_PAGED_D128_Q1_GROUPS
+    tiers = placement.SM107_FP8_PAGED_D128_Q1_TRAIL_KV_FROM_UNITS
+
+    def place(units, s_kv, group=hi, **over):
+        graph = {**base, "device_sm_count": sms, "b": units, "h_kv": 1, "h_q": group, "s_kv": s_kv}
+        return placement.place(spec, _facts(**{**graph, **over}))
+
+    L, T = placement.LEAD, placement.TRAIL
+    assert [keys for keys, _ in tiers] == sorted(keys for keys, _ in tiers) and [u for _, u in tiers] == sorted(u for _, u in tiers)
+    for keys, few in tiers:
+        assert [place(u, keys) for u in (few, sms - 1, sms)] == [T, T, L], (keys, few)
+        if few > 1:
+            assert place(few - 1, keys) == L, (keys, few)
+    longest = tiers[-1][0]
+    assert [place(u, longest + 1) for u in (1, sms - 1)] == [L, L]
+    assert [place(u, tiers[0][0], window_left=511) for u in (1, sms - 1)] == [L, L]
+    for keys, few in tiers:
+        # a bottom-right window as wide as the cache, or wider, walks the full cache
+        assert [place(few, keys, window_left=w) for w in (keys - 1, 2 * keys, keys - 2)] == [T, T, L], (keys, few)
+    assert [place(sms - 1, 4 * longest, group=g) for g in (1, lo - 1, lo, hi, hi * 2)] == [T, T, L, L, T]
+    for units, s_kv in ((sms - 1, longest), (sms - 1, 4 * longest), (1, tiers[0][0])):
+        assert place(units, s_kv, has_sink=True) == place(units, s_kv), (units, s_kv)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("name,cc", [("sdpa_fwd_prefill_sm100_fp8", (10, 0)), ("sdpa_fwd_prefill_sm100_fp8", (10, 3)), ("sdpa_fwd_prefill_sm107_fp8", (10, 7))])
 def test_fp8_decode_half_o_takes_the_e4m3_o_verdict(name, cc):
     """SM10x per-tensor FP8 decode / MTP: a BF16 or FP16 O (what FlashInfer and vLLM bind) takes the verdict of the same graph
