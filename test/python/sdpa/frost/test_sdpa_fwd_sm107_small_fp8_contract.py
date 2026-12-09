@@ -127,19 +127,44 @@ def test_paged_d128_decode_takes_swap_with_its_group_packed(pack):
     assert engines.mismatch(SPECS[swap.NAME].capabilities, replace(f, h_q=2), replace(knobs, pack_gqa=False)) is None
 
 
-def test_paged_windowed_decode_below_the_unit_floor_keeps_multi_q():
-    """A windowed paged decode over few KV units keeps multi-Q on an auto pick; from the floor on, or when swap-AB is
-    requested, it takes swap-AB. The full cache takes swap-AB at any batch."""
-    floor = heuristics.SM107_FP8_PAGED_SWAP_WINDOW_MIN_KV_UNITS
-    knobs = engines.SdpaFwdKnobs(pack_gqa=True, split_kv=1)
-    for b, window in ((1, 511), (floor - 1, 511), (floor, 511), (1, None)):
-        f = facts(b=b, h_q=8, h_kv=1, s_q=1, has_paged_kv=True, page_size=16, padded=True, window_left=window)
-        geometry = heuristics.select_sm107_small_fp8_geometry(f, knobs)
-        if window is not None and b < floor:
-            assert isinstance(geometry, native.Geometry), b
-            assert heuristics.select_sm107_small_fp8_geometry(f, replace(knobs, swap_ab=1)) == swap.Geometry(d_flavor=128)
-        else:
-            assert geometry == swap.Geometry(d_flavor=128), (b, window)
+def _paged_decode(b, s_kv, window=None):
+    return facts(
+        b=b,
+        h_q=8,
+        h_kv=1,
+        s_q=1,
+        s_kv=s_kv,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        window_left=window,
+        causal=window is not None,
+        bottom_right=window is not None,
+    )
+
+
+def _lead(f):
+    knobs = heuristics._knob_sets(engines.sm100_legacy_policy_spec(native.LEGACY_ROW), f)[0]
+    return heuristics.select_sm107_small_fp8_geometry(f, knobs), knobs.split_kv or 1
+
+
+@pytest.mark.parametrize("b", [1, 4, 64])
+def test_paged_windowed_decode_takes_swap_with_a_window_bounded_split(b):
+    """A windowed paged decode takes swap-AB at any batch, and its split cuts only the KV tiles the window reaches."""
+    window = 511
+    geometry, split = _lead(_paged_decode(b, 131072, window))
+    assert geometry == swap.Geometry(d_flavor=128)
+    assert split <= -(-(window + 1) // 128) + 1, split
+
+
+def test_paged_full_cache_split_does_not_grow_with_batch():
+    """On the full cache a smaller launch splits at least as deep as a larger one, and a long cache at batch 1 splits."""
+    splits = []
+    for b in (1, 4, 16, 64, 128):
+        geometry, split = _lead(_paged_decode(b, 32768))
+        assert geometry == swap.Geometry(d_flavor=128), b
+        splits.append(split)
+    assert splits == sorted(splits, reverse=True) and splits[0] > 1, splits
 
 
 @pytest.mark.parametrize("width", [64, 128])
