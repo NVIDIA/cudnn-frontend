@@ -412,7 +412,8 @@ a row alone and inside a batch under the entry's own picks.
 
 ## Required settings and precision limits
 
-The SM90 CUDA KDA qualification uses `batch_invariant=True`, K=V=128, equal
+The SM90 CUDA KDA qualification uses `batch_invariant=True`, which retains the full history
+even when `enable_gate_decay_split=True`. It uses K=V=128, equal
 head counts, FP32 log gates/beta/state, and fixed upstream gradients. It covers
 full and partial 64-token chunks, empty documents inside nonempty packs,
 sequence isolation/reordering/duplication, changed neighbors, fresh-buffer

@@ -90,6 +90,95 @@ def launched_kernels(fn):
 
 
 @requires_hopper
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_decay_split_preserves_moving_history(opt_in):
+    # Each chunk hands the impulse to the new slowly decaying channel halfway
+    # through. Even a -300 log2 budget fails with the fixed-channel reduction.
+    import math
+
+    t, d = 129, 128
+    k = torch.zeros(t, d)
+    v = torch.zeros_like(k)
+    q = torch.zeros_like(k)
+    raw = torch.full_like(k, 8)
+    k[:, 4] = 1
+    k[15, 4], k[15, 0], v[15, 0] = 0, 1, 1
+    for token in range(16, t):
+        chunk, offset = divmod(token - 16, 16)
+        source = chunk % 2
+        survivor = source if offset < 8 else 1 - source
+        raw[token, survivor] = -8
+        if offset == 7:
+            k[token, :4], k[token, 4] = 0.5, 0
+        q[token, survivor] = 1
+
+    # Reference for the first value dimension, entirely on CPU. The five
+    # nonzero key channels suffice and the constructed keys are unit vectors.
+    beta_logit = math.log(7)
+    beta = 0.875
+    state = torch.zeros(5, dtype=torch.float64)
+    expected = torch.empty(t, dtype=torch.float64)
+    decay = (-5 * raw[:, :5].double().sigmoid()).exp()
+    for token, key in enumerate(k[:, :5].double()):
+        state *= decay[token]
+        state += beta * key * (v[token, 0] - key.dot(state))
+        expected[token] = q[token, :5].double().dot(state) / math.sqrt(d)
+    q, k, v = (x[:, None].to(device="cuda", dtype=torch.bfloat16) for x in (q, k, v))
+    kwargs = {"enable_gate_decay_split": True} if opt_in else {}
+    out, final = kimi_delta_attention(
+        q,
+        k,
+        v,
+        raw[:, None].cuda(),
+        torch.full((t, 1), beta_logit, device="cuda"),
+        torch.tensor([0, t], dtype=torch.int32, device="cuda"),
+        use_qk_l2norm_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        safe_gate=True,
+        a_log=torch.zeros(1, device="cuda"),
+        dt_bias=torch.zeros(1, d, device="cuda"),
+        output_final_state=True,
+        plan_name=ENGINE,
+        **kwargs,
+    )
+    torch.testing.assert_close(out[32:, 0, 0].cpu().double(), expected[32:], rtol=0.03, atol=0)
+    torch.testing.assert_close(final[0, 0, 0, 1].item(), state[1].item(), rtol=0.03, atol=0)
+
+
+@requires_hopper
+def test_decay_split_requires_opt_in_and_bounded_inputs(monkeypatch):
+    from cudnn.linear_attention.hopper import cuda_host
+
+    launch = cuda_host.launch
+    pieces = []
+
+    def record(**kwargs):
+        pieces.append(kwargs["pieces"])
+        return launch(**kwargs)
+
+    monkeypatch.setattr(cuda_host, "launch", record)
+    q, k, v, g, beta, cu, _ = make_case(T=129, H=1)
+    fused = dict(
+        use_qk_l2norm_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        safe_gate=True,
+        a_log=torch.zeros(1, device="cuda"),
+        dt_bias=torch.zeros(1, 128, device="cuda"),
+    )
+    for flags, expected in [
+        ({}, 1),
+        ({"enable_gate_decay_split": False}, 1),
+        ({"enable_gate_decay_split": True}, 0),
+        ({"enable_gate_decay_split": True, "batch_invariant": True}, 1),
+        ({"enable_gate_decay_split": True, "use_qk_l2norm_in_kernel": False}, 1),
+        ({"enable_gate_decay_split": True, "use_beta_sigmoid_in_kernel": False}, 1),
+        ({"enable_gate_decay_split": True, "safe_gate": False, "a_log": None, "dt_bias": None}, 1),
+    ]:
+        kimi_delta_attention(q, k, v, g, beta, cu, plan_name=ENGINE, **(fused | flags))
+        assert pieces[-1] == expected
+
+
+@requires_hopper
 def test_is_the_default_on_hopper():
     """An unpinned call picks the fused CUDA engine, not cuTile."""
     q, k, v, g, beta, cu, s0 = make_case()

@@ -128,6 +128,16 @@ class KdaHopperCudaPlan(CompiledPlan):
             self.flags |= cuda_host.FLAG_BETA_SIGMOID
         lb = params.get("gate_lower_bound", None)
         self.gate_lower_bound = -5.0 if lb is None else float(lb)
+        # A split may drop incoming state. Only fused, bounded gates, normalized
+        # keys and sigmoid beta establish the contract without inspecting inputs.
+        self.pieces = 1
+        if (
+            params.get("enable_gate_decay_split", False)
+            and not params.get("batch_invariant", False)
+            and self.flags == (cuda_host.FLAG_L2NORM | cuda_host.FLAG_SAFE_GATE | cuda_host.FLAG_BETA_SIGMOID)
+            and self.gate_lower_bound < 0
+        ):
+            self.pieces = 0  # let the launcher choose the number of segments
         # The kernel takes the query scale as an argument, so any scale is served.
         scale = params.get("scale", None)
         self.q_scale = cuda_host.DEFAULT_Q_SCALE if scale is None else float(scale)
@@ -223,6 +233,7 @@ class KdaHopperCudaPlan(CompiledPlan):
             flags=self.flags,
             q_scale=self.q_scale,
             n_qk_heads=self.h_qk,
+            pieces=self.pieces,
         )
         # A bf16 final_state was written through an fp32 staging buffer.
         marshal.write_back(staged_fs, caller_fs, stream)

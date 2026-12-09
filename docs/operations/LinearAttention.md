@@ -45,6 +45,16 @@ On SM90, `GDN` and `GDN_BWD` run on `gdn_hopper_cuda`, a CUDA engine compiled wi
 - Of those, `use_qk_l2norm_in_kernel` and a forward `safe_gate` run on the cuTile engine `gdn_cutile`, which needs the `cuda.tile` runtime, CUDA 13.3 or newer and an FP32 state. It also serves FP16 `q` / `k` / `v` and head dims other than 128 (up to 256). The rest have no SM90 engine, and those graphs raise `cudnnGraphNotSupportedError` on SM90.
 - KDA has its own SM90 engines (`kda_hopper_cuda`, then `kda_hopper`, forward only), not described here. GDN-2, GDP and Mamba-2 have no SM90 engine.
 
+### KDA history on Hopper (SM90)
+
+The `kda_hopper_cuda` prefill keeps the full history of each sequence by default.
+Set `enable_gate_decay_split=True` on `kimi_delta_attention` or `graph.kda` to
+allow parallel segments whose incoming state can be truncated. The plan requires
+in-kernel Q/K normalization, safe gate with a negative lower bound, and in-kernel
+beta sigmoid. Each segment walks back until its retained history bounds the incoming
+state below FP32 range, or it reaches the start of the sequence. With prepared inputs
+or `batch_invariant=True`, the plan always uses the full recurrence.
+
 ## Layout
 
 All operands use the packed THD layout, where the tokens of every sequence are concatenated with `cu_seqlens` (`[N + 1]`) giving the sequence boundaries. For example, a dense batch of `N` equal-length sequences is `cu_seqlens = [0, T, 2T, ...]`.
