@@ -14,7 +14,7 @@ The checks match the section below, window and sink included; goldens are
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or thd_wide_determinism or thd_determinism"` | GOLDEN_RESULT |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or thd_wide_determinism or thd_determinism"` | 12 passed (the two cases above plus the ten THD cases below) |
 
 Not covered: SM121, packed THD at widths other than D64 / D128 (declined), and equality between packed and unpacked plans.
 
