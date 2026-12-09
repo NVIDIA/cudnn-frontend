@@ -1019,7 +1019,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         """
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
-        if cutlass.const_expr(self.launch_pdl_dependents_at_entry):
+        if cutlass.const_expr(self.launch_pdl_dependents_at_entry and not self.use_streaming_signal_sched):
             cute.arch.griddepcontrol_launch_dependents()
 
         #
@@ -1107,6 +1107,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 rows_alignment=self.FIX_PAD_SIZE,
                 release_zero=release_zero(release_zero_arg),
                 device_layout=self.device_layout,
+                release_after_last_claim=self.launch_pdl_dependents_at_entry,
             )
         else:
             scheduler = MoEPersistentTileScheduler.create(

@@ -262,6 +262,74 @@ def test_signal_consumer_waits_for_producer(glu, routing, order):
     assert torch.equal(d[:valid], stock_d[:valid])
 
 
+@pytest.mark.L0
+def test_dependent_launch_leaves_the_producer_its_sms():
+    """``launch_pdl_dependents_at_entry`` behind the signal scheduler, with the producer on another stream and a dependent
+    grid that fills every SM and waits: the GEMM must not let the dependent launch while it still waits on the producer,
+    or the producer finds no SM and the GEMM never ends.  A hang kills the worker."""
+    import os
+    import sys
+    import time
+
+    from pdl_dependent_copy import DependentCopy
+    from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import reset_streaming_signal_workspace, streaming_signal_workspace_offsets
+
+    tokens_per_expert = PRODUCER_ROUTINGS["four_experts"]
+    problem = make_problem(tokens_per_expert, FFN, HIDDEN, seed=7)
+    capacity = problem["rows"] // ROWS_ALIGNMENT
+    final_a = problem["a"].clone()
+    experts = len(tokens_per_expert)
+    stock_c, stock_d, _, _ = run(make_kernel(False, experts=experts, use_dynamic_sched=True), problem, False)
+    kernel = make_kernel(False, experts=experts, use_dynamic_sched=True, streaming_signal_capacity=capacity, use_pdl=True, launch_pdl_dependents_at_entry=True)
+    gemm_stream, producer_stream = torch.cuda.Stream(), torch.cuda.Stream()
+    c, d, workspace, launch = run(kernel, problem, False, max_active_clusters=4, stream=gemm_stream, defer_launch=True)
+    signal_word = streaming_signal_workspace_offsets(kernel)["signal"] // 4
+    signal = workspace.view(torch.int32)[signal_word : signal_word + capacity]
+    dependent = DependentCopy(torch.device("cuda"))
+    # Far more 256-thread blocks than the device holds: the resident ones sit in their wait and take every free SM.
+    dependent_src = torch.zeros(torch.cuda.get_device_properties(0).multi_processor_count * 64 * 256, dtype=torch.uint8, device="cuda")
+    dependent_dst = torch.empty_like(dependent_src)
+    # Load every module first (lazy loading makes a first launch wait for running work): the GEMM, the dependent, the producer's.
+    with torch.cuda.stream(gemm_stream):
+        reset_streaming_signal_workspace(workspace, kernel, all_complete=True)
+        launch()
+        dependent(dependent_src, dependent_dst)
+    with torch.cuda.stream(producer_stream):
+        problem["a"][:ROWS_ALIGNMENT].copy_(final_a[:ROWS_ALIGNMENT])
+        signal[0].fill_(0)
+    torch.cuda.synchronize()
+    c.fill_(float("nan"))
+    d.fill_(float("nan"))
+    problem["a"].fill_(float("nan"))
+    gemm_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(gemm_stream):
+        reset_streaming_signal_workspace(workspace, kernel)
+    producer_stream.wait_stream(gemm_stream)
+    # The sleep holds the producer back until the dependent could have filled the device.
+    with torch.cuda.stream(producer_stream):
+        torch.cuda._sleep(50_000_000)
+        for tile in range(capacity):
+            rows_of_tile = slice(tile * ROWS_ALIGNMENT, (tile + 1) * ROWS_ALIGNMENT)
+            problem["a"][rows_of_tile].copy_(final_a[rows_of_tile])
+            signal[tile].fill_(tile)
+    done = torch.cuda.Event()
+    with torch.cuda.stream(gemm_stream):
+        launch()
+        dependent(dependent_src, dependent_dst)
+        done.record()
+    deadline = time.monotonic() + 60
+    while not done.query():
+        if time.monotonic() > deadline:
+            # A deadlocked context cannot be torn down; end the worker with the reason.
+            print("the GEMM, its producer and its dependent deadlocked", file=sys.stderr, flush=True)
+            os._exit(1)
+        time.sleep(0.01)
+    torch.cuda.synchronize()
+    valid = valid_rows(problem)
+    assert torch.equal(c[:valid], stock_c[:valid])
+    assert torch.equal(d[:valid], stock_d[:valid])
+
+
 @pytest.mark.parametrize("glu", levels([(False,), (True,)], {(True,)}, lambda glu: "glu" if glu else "plain"))
 def test_device_layout_waits_for_producer(glu):
     """The GEMM starts while the layout reads -1, every signal[] entry reads not-ready and A holds NaN; a later kernel on

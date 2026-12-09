@@ -838,7 +838,7 @@ class MoEGroupedGemmBf16Kernel:
         # count lands on signal[] and before a dependent consumer can poll signal[].
         if cutlass.const_expr(self.use_pdl and self.streaming_output_notify.enabled and not self.streaming_output_notify.caller_reset):
             cute.arch.griddepcontrol_wait()
-        if cutlass.const_expr(self.launch_pdl_dependents_at_entry):
+        if cutlass.const_expr(self.launch_pdl_dependents_at_entry and not self.use_streaming_signal_sched):
             cute.arch.griddepcontrol_launch_dependents()
 
         smem = SmemAllocator()
@@ -903,6 +903,7 @@ class MoEGroupedGemmBf16Kernel:
                 rows_alignment=self.FIX_PAD_SIZE,
                 release_zero=release_zero(release_zero_arg),
                 device_layout=self.device_layout,
+                release_after_last_claim=self.launch_pdl_dependents_at_entry,
             )
         else:
             scheduler = MoEPersistentTileScheduler.create(
