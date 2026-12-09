@@ -51,6 +51,18 @@ launches.
 
 Not covered: H100 SXM / H200, pages under 8 keys, the 128 x 128 placement and bias with FP8 K/V (declined).
 
+Per-(token, KV head) FP32 `descale_k` / `descale_v` on the same placement (2026-12-09 PT): the token_head cells store the
+dense prefill's O and Stats bytes across a reversed batch, paged K/V (pages 8, 16, 64), chunked prefill, decode and
+multi-token decode over dense and paged K/V, THD prefill and decode over paged K/V, and fused and split plans; unit
+scales store the bytes of the same graph without scales; pages wholly before a left window hold NaN codes and scales and
+change no byte. Outputs stay within the usual tolerance of an FP64 reference over the scaled K/V.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| H100 NVL (SM90, 132 SMs) | cuDNN 9.27.0.42, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 -rs sdpa/frost/test_sdpa_fwd_bi.py` | 89 passed, 65 skipped (architecture and format guards) |
+
+Not covered: H100 SXM / H200, packed (non-paged) THD K/V and per-tensor `descale_v` together with per-key scales (declined).
+
 ### SM100 packed THD FP8 pair backward (2026-12-02 PT)
 
 Packed (THD) `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair`. Outputs: dQ, dK and dV over the live packed rows and

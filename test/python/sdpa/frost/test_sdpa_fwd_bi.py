@@ -44,6 +44,8 @@ QUAD = "sdpa_fwd_sm100_bi_quad"
 FP8_KV_DIMS = {90: (64, 128), 100: (64, 128), 103: (64, 128), 107: (64, 128)}.get(_SM, ())
 # NVFP4 K/V and per-(token, KV head) FP8 scales: the SM100 / SM103 class only (the Rubin row takes per-tensor FP8).
 LOW_BIT_EXT_DIMS = FP8_KV_DIMS if _SM in (100, 103) else ()
+# Per-(token, KV head) FP8 scales in the class: SM90 / SM100 / SM103.
+TH_KV_DIMS = FP8_KV_DIMS if _SM in (90, 100, 103) else ()
 # Low-bit K/V without the note runs on the SM100 / SM103 single-Q row; SM107 has no non-invariant low-bit provider here.
 NON_BI_LOW_BIT = _SM in (100, 103)
 H_Q, H_KV = 8, 2
@@ -2108,8 +2110,8 @@ def test_low_bit_kv_skips_pages_before_the_window(fmt, page):
     """Low-bit K / V under a left window: the pages wholly before each segment's window hold NaN (codes and scales),
     and every offered plan stores the bytes the dense K / V rows store. A masked key gets P = +0, but 0 * a NaN read
     from such a page (a raw value or its scale) would still reach O."""
-    if fmt != "fp8" and 128 not in LOW_BIT_EXT_DIMS:
-        pytest.skip(f"the class takes {fmt} K/V on SM100 / SM103")
+    if fmt == "nvfp4" and 128 not in LOW_BIT_EXT_DIMS or fmt == "fp8_per_key" and 128 not in TH_KV_DIMS:
+        pytest.skip(f"the class takes {fmt} K/V on {'SM90 / ' if fmt == 'fp8_per_key' else ''}SM100 / SM103")
     for phase, (dense, paged) in _low_bit_window_runs(fmt, 128, page).items():
         reference = dense.launch()
         assert paged.plans, f"{phase}: no plan at page {page}"
@@ -2165,7 +2167,7 @@ def _th_exact(reqs, d):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("d,kv_dtype", [(128, torch.float8_e4m3fn), (64, torch.float8_e5m2)], ids=["d128-e4m3", "d64-e5m2"])
 def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
     """Per-key K / V scales in the class: every phase, storage form and plan stores the dense prefill's rows bit for bit,
@@ -2198,7 +2200,7 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="the class takes FP8 K/V and THD queries on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="the class takes FP8 K/V and THD queries on SM90 / SM100 / SM103")
 def test_fp8_kv_token_head_scales_ragged_kv_refused():
     """Per-key scales address keys through the page table or the dense (batch, row) view: ragged K / V are refused."""
     reqs = _th_problem(128)
@@ -2207,7 +2209,7 @@ def test_fp8_kv_token_head_scales_ragged_kv_refused():
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103")
 def test_fp8_kv_unit_token_head_scales_keep_the_bits():
     """Per-key scales of 1 store, plan for plan, the bits of the same FP8 graph without scales (both multiplies are
     identities and the chain is otherwise the FP8 class's)."""
@@ -2280,7 +2282,7 @@ _TH_REFUSALS = {
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("case", sorted(_TH_REFUSALS))
 def test_fp8_kv_token_head_scales_contract_refused(case):
     """Per-key scales come in pairs over FP8 K / V, FLOAT, each with its K / V dims and D -> 1."""
