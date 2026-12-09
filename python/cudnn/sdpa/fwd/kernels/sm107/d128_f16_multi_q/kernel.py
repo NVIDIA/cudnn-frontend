@@ -89,6 +89,7 @@ from cudnn.sdpa.fwd.config_sm107 import (
     sm107_bias_preload_chunks,
 )
 from cudnn.sdpa.fwd.config_sm107 import BIAS_MAX_HW_UPPER_BOUND
+from cudnn.frost.pdl import graph_pdl_default
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
 # A plain import retains the default D128 geometry.
@@ -135,7 +136,7 @@ SPIN_RING_WAITS: bool = True
 # Overlap THD setup with the main kernel's independent barrier initialization.
 # This internal dependency changes neither admission nor the caller's PDL
 # contract. Dense and other head-size bodies stay unchanged.
-THD_SETUP_PDL: bool = bool(CFG.THD_VARLEN and CFG.TILE_K == 128 and CFG.TILE_O == 128)
+THD_SETUP_PDL: bool = bool(CFG.THD_VARLEN and CFG.TILE_K == 128 and CFG.TILE_O == 128) and graph_pdl_default()
 # exp2 MUFU / FMA split -- the Rubin small-D PROBE (an experiment, never a default on cc 10.7).  ``tile_dsl.pointwise.exp2_emul_pair``
 # evaluates a compile-time subset of every row's exp2 on the FMA pipe (6 packed FP32 / INT instructions per pair, no MUFU.EX2): the
 # sm100 d128 kernels' ``_E2E_*`` block (pattern (16, 4, TILE_N): the LAST 4 of every 16 columns; shipped there on cc 10.0 only), which

@@ -1369,10 +1369,10 @@ class SM120FusedMultiHeadAttentionForward:
                         new_sum = row_sum[row_half] * alpha + cute.math.exp(sink_logit - new_max, fastmath=True)
                         row_sum_inv[row_half] = alpha / new_sum
                         row_lse[row_half] = new_max + cute.math.log(new_sum, fastmath=True)
-                    if cutlass.const_expr(self.page_size > 0):
+                    if cutlass.const_expr(bias is None):
                         # Extended sink limits: +inf owns all virtual-key mass;
-                        # -inf contributes none, including an empty denominator.
-                        # Keep the established unpaged epilogue unchanged.
+                        # -inf contributes none, including an empty denominator
+                        # (a keyless row stores O = 0, Stats = -inf, not 0/0).
                         if sink_logit == cutlass.Float32.inf:
                             row_sum_inv[row_half] = cutlass.Float32(0.0)
                             row_lse[row_half] = cutlass.Float32.inf
@@ -2008,7 +2008,7 @@ def compile(  # noqa: A001
     if not prepared or any(st is not None for st in (q_stride, k_stride, v_stride, o_stride)):
         raise ValueError("SM120 tensor compilation was retired; bind runtime strides through the prepared pointer entry")
     if PARAMS.page_size and not paged_head_dims_supported(d_qk, d_v):
-        raise NotImplementedError("SM120 paged KV requires head dims divisible by 8 through 128")
+        raise NotImplementedError("SM120 paged KV requires head dims divisible by 8 through 256")
     if bias_dtype is not None and (
         (d_qk, d_v) != (128, 128) or PARAMS.thd_varlen or PARAMS.page_size or PARAMS.pack_gqa or PARAMS.split_kv != 1 or thd_origin_specs is not None
     ):

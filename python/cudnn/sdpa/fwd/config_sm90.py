@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import NamedTuple, Optional
 
-from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
+from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
 from cudnn.sdpa.fwd.config_common import pack_gqa_group_size
 
 SCALE_POSITIVE = 1
@@ -52,14 +52,34 @@ D512_FLAVOR = (D_TILE, D_TILE)
 D128_FLAVOR = (128, 128)
 # The dedicated 128 x 96 MLA-width template: exact (192, 128) heads, dense, without a bias or the D128 NOT_SERVED features.
 D192_128_FLAVOR = (192, 128)
-FLAVORS = (D128_FLAVOR, D192_128_FLAVOR, D512_FLAVOR)
+# Exact D192 and D256 heads on the multi-Q body (MULTI_Q_GEOMETRY), selected only where a 128-row tile is pinned
+# (FLAVOR_PINNED_ONLY): unpinned declarations keep the D512 body until placement measures the new geometries.
+D192_FLAVOR = (192, 192)
+D256_FLAVOR = (256, 256)
+FLAVORS = (D128_FLAVOR, D192_128_FLAVOR, D192_FLAVOR, D256_FLAVOR, D512_FLAVOR)
 # Flavors that serve only their own (D_QK, D_V) pair; the others serve every pair up to theirs above FLAVOR_FLOORS.
-FLAVOR_EXACT = frozenset({D192_128_FLAVOR})
+FLAVOR_EXACT = frozenset({D192_128_FLAVOR, D192_FLAVOR, D256_FLAVOR})
+FLAVOR_PINNED_ONLY = frozenset({D192_FLAVOR, D256_FLAVOR})
 # Each flavor's fixed CTA tile, (tile_m, tile_n): Q rows by keys. A pinned tile names the
 # flavor whose tile it is (a 128 tile the D128 template, a 64 tile the D512 body), and the
 # adapter refuses a tile no flavor of the declaration has; the engine row states the same
 # (Capabilities.tile_ms_by_d_shape / tile_ns_by_d_shape).
-FLAVOR_TILES = {D512_FLAVOR: (TILE_M, TILE_N), D128_FLAVOR: (128, 128), D192_128_FLAVOR: (128, 96)}
+FLAVOR_TILES = {
+    D512_FLAVOR: (TILE_M, TILE_N),
+    D128_FLAVOR: (128, 128),
+    D192_128_FLAVOR: (128, 96),
+    D192_FLAVOR: (128, 64),
+    D256_FLAVOR: (128, 64),
+}
+# The multi-Q body (sm90/d128_f16_multi_q) per (D_QK, D_V) head pair: (kv_tile, kv_stages, overlapped record ships).
+# The 128-row Q tile is fixed. A wider head takes a narrower KV tile so that the 64-row O accumulator and the score
+# fragment stay under the 240-register budget, and fewer K/V stages so that Q, K, V and O fit shared memory. Every
+# geometry compiles both loops; the third field is the record the adapter selects (overlapped and persistent, or v1).
+MULTI_Q_GEOMETRY = {
+    D128_FLAVOR: (128, 2, True),
+    D192_FLAVOR: (64, 2, True),
+    D256_FLAVOR: (64, 1, False),
+}
 # Native-range floor per flavor, in the engine row's d_envelope_floors vocabulary: D128
 # serves head dims in (127, 128], i.e. exactly (128, 128). D512 has no template floor: it
 # serves every pair up to its tile (the engine row's floors are ROW decisions,
@@ -80,7 +100,7 @@ D128_NOT_SERVED = {
     "bias_fp32": "an FP32 additive bias",
 }
 D192_128_NOT_SERVED = {**D128_NOT_SERVED, "bias": "an additive bias"}
-NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED, D192_128_FLAVOR: D192_128_NOT_SERVED}
+NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED, D192_128_FLAVOR: D192_128_NOT_SERVED, D192_FLAVOR: D192_128_NOT_SERVED, D256_FLAVOR: D192_128_NOT_SERVED}
 
 # The route's cutoff on L, a causal plan's mean KV tiles per Q tile: from L 48 every causal D128 plan of the walk's rule
 # goes one tile per CTA, whatever kind the rule picks (d128_causal_route). On H100 SXM GPUs (#1159's harness, bf16,
@@ -553,6 +573,19 @@ def d192_128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) 
     return why if why is not None else _row_graph_declines(facts, declared)
 
 
+def multi_q_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
+    """:func:`d128_graph_decline` for a wide multi-Q geometry (``MULTI_Q_GEOMETRY`` past D128): its declined features
+    (``NOT_SERVED``), then the row's S_q == 1 and unpadded bottom-right S_q > S_kv declines."""
+    shape = (facts.d_qk, facts.d_v)
+    if shape not in MULTI_Q_GEOMETRY or shape == D128_FLAVOR:
+        return f"SM90's wide multi-Q geometries serve exact (D_QK, D_V) in {sorted(set(MULTI_Q_GEOMETRY) - {D128_FLAVOR})}; graph has D_QK={facts.d_qk}/D_V={facts.d_v}"
+    declared = _graph_declared(facts, pack_gqa, split_kv)
+    for feature, label in NOT_SERVED[shape].items():
+        if feature in declared:
+            return f"SM90's 128 x {MULTI_Q_GEOMETRY[shape][0]} tile (the D{shape[0]} multi-Q geometry) does not serve {label}"
+    return _row_graph_declines(facts, declared)
+
+
 def dense_bind_strides(shape: tuple, strides: tuple, elem_bytes: int) -> tuple | None:
     """SM90 binds every covering dense permutation with TMA-aligned live strides."""
     from cudnn.sdpa.graph_analyzer import dense_layout_ok
@@ -665,6 +698,12 @@ class TemplateParams:
     # relative to it. Appended so every earlier specialization keeps its defaults.
     has_score_max: bool = False
     has_score_sum_exp: bool = False
+    # Low-bit K/V of the batch-invariant three-warpgroup body, appended so every earlier specialization keeps its
+    # defaults: -1 keeps K/V in dtype_qkv; DTYPE_E4M3 / DTYPE_E5M2 load FP8 K/V into raw slots that the producer
+    # warpgroup widens exactly into the half ring. ``o_scale`` binds the per-tensor V descale, multiplied into O before
+    # its one rounding.
+    dtype_kv: int = -1
+    o_scale: bool = False
 
 
 # The measured whole-group band: MTP graphs (declared S_q 2-16, a THD envelope included) with equal Q/K and V head dims,
@@ -735,7 +774,7 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     other than 0, 1 and 2 or outside a persistent causal NATURAL record without the
     walk, then runs the same checks under its own name.
     """
-    if flavor in (D128_FLAVOR, D192_128_FLAVOR):
+    if flavor in FLAVORS and flavor != D512_FLAVOR:
         declared = declared_features(
             thd=params.thd_varlen,
             sink=params.has_sink,
@@ -757,6 +796,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError("SM90 D192 runs the overlapped loop only (intra_wg_overlap)")
         if flavor == D192_128_FLAVOR and (params.persistent or params.causal_walk or params.causal_claim):
             raise ValueError("SM90 D192 runs one work tile per CTA: no persistent loop, causal walk or claim counter")
+        if flavor in MULTI_Q_GEOMETRY and flavor != D128_FLAVOR and params.batch_invariant:
+            raise ValueError(f"SM90 D{flavor[0]} has no batch-invariant placement; the three-warpgroup body serves it")
     elif flavor != D512_FLAVOR:
         raise ValueError(f"SM90 has no {flavor} template; flavors: {sorted(FLAVORS)}")
     if flavor == D512_FLAVOR and params.intra_wg_overlap:
@@ -828,6 +869,12 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError(f"{name} score outputs are served on unsplit, unpaged, unpacked plans without bias, sink or the batch-invariant class")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         raise ValueError(f"{name} requires uniform FP16 or BF16 Q/K/V/O")
+    if params.dtype_kv not in (-1, DTYPE_E4M3, DTYPE_E5M2):
+        raise ValueError(f"{name} dtype_kv must be -1 (Q/K/V dtype), DTYPE_E4M3 or DTYPE_E5M2")
+    if params.o_scale and params.dtype_kv == -1:
+        raise ValueError(f"{name} o_scale is the V descale of FP8 K/V")
+    if params.dtype_kv != -1 and (flavor != D512_FLAVOR or not params.batch_invariant or params.head_tile != 128 or 0 < params.page_size < 8):
+        raise ValueError(f"{name} FP8 K/V runs on the batch-invariant three-warpgroup body at head tile 128 (paged: pages of at least 8)")
     if params.qh_per_kh < 1 or (params.pack_gqa and pack_group(params.qh_per_kh, params.pack_whole, tile_m) in (0, 1) and params.qh_per_kh != 1):
         raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}")
     if params.pack_whole and not (params.pack_gqa and tile_m == TILE_M):

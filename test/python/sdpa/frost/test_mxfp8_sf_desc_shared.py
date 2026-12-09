@@ -70,6 +70,7 @@ def test_peer_split_refuses_a_split_that_is_not_whole_tma_rows(bad):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("rel", ["sm107/d256_mxfp8_single_q/kernel.py", "sm107/d192_mxfp8_multi_q/kernel.py"])
 def test_forward_kernels_take_the_sf_descriptors_and_the_peer_split_from_the_shared_module(rel):
     src = _kernel_source(rel)
@@ -83,6 +84,7 @@ def test_forward_kernels_take_the_sf_descriptors_and_the_peer_split_from_the_sha
         assert "_v_plane_stride_16" not in src, "the columnwise stride arithmetic must live in the shared module"
 
 
+@pytest.mark.host_only(80)
 def test_d128_forward_takes_the_rowwise_sf_descriptor_from_the_shared_module():
     """The Rubin d128 MXFP8 forward builds its three rowwise SF descriptors through the shared module too (moved with
     the paged-KV port, which sizes the K / V descriptors per POOL PAGE: ``num_batches = n_pages``, ``num_tiles =

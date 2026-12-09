@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103; SM107) through the public graph API.
+"""The batch-invariant SDPA forward classes (SM90; SM100 / SM103; SM107; SM120 / SM121) through the public graph API.
 
 One token-level problem -- requests whose lengths cross the class's 512-key chunks -- runs through every graph form
 that requests the ``BATCH_INVARIANT`` numerical note. A segment ``(request, q_lo, kv_len)`` runs the request's query
@@ -11,6 +11,7 @@ K/V under THD or dense Q), batch composition, plan and launch, and stay within t
 """
 
 import math
+import sys
 
 import pytest
 import torch
@@ -26,18 +27,26 @@ _CLASSES = {
     100: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
     103: ("sdpa_fwd_sm100_bi", True, (64, 256), False),
     107: ("sdpa_fwd_sm107_bi", True, (64,), False),
+    120: ("sdpa_fwd_sm120_bi", True, (64,), False),
+    121: ("sdpa_fwd_sm120_bi", True, (64,), False),
 }
-pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100, SM103 or SM107")]
+pytestmark = [requires_dsl, pytest.mark.skipif(_SM not in _CLASSES, reason="requires native SM90, SM100, SM103, SM107, SM120 or SM121")]
 
 BI, THD_Q, EXTRA_DIMS, THD_SPLIT = _CLASSES.get(_SM, (None, False, (), False))
 THD_SPLIT_LABELS = {"THD-Q paged decode", "THD-Q paged multi-token decode"} if THD_SPLIT else set()
+# Whether the class has a split placement (KV_CHUNK_SPLIT); the SM120 class walks a row's whole KV range in one CTA.
+HAS_SPLIT = _SM in (90, 100, 103, 107)
 # Head dims whose paged decode is also checked across every plan and batch composition: the quadrant placement's D64 and
 # the swap-AB placement's own width.
 DECODE_PLAN_DIMS = {100: (64, 256), 103: (64, 256)}.get(_SM, ())
 # The SM100 / SM103 class's quadrant placement (D64 decode-shaped units of at most 32 live rows).
 QUAD = "sdpa_fwd_sm100_bi_quad"
 # Head dims whose class takes FP8 K/V (widened exactly into the half KV ring; the caller folds the scales).
-FP8_KV_DIMS = {100: (64, 128), 103: (64, 128)}.get(_SM, ())
+FP8_KV_DIMS = {90: (64, 128), 100: (64, 128), 103: (64, 128), 107: (64, 128)}.get(_SM, ())
+# NVFP4 K/V and per-(token, KV head) FP8 scales: the SM100 / SM103 class only (the Rubin row takes per-tensor FP8).
+LOW_BIT_EXT_DIMS = FP8_KV_DIMS if _SM in (100, 103) else ()
+# Low-bit K/V without the note runs on the SM100 / SM103 single-Q row; SM107 has no non-invariant low-bit provider here.
+NON_BI_LOW_BIT = _SM in (100, 103)
 H_Q, H_KV = 8, 2
 LENGTHS = (1100, 517, 64, 1)
 # D256 requests cross many chunks, and so the merged-O scratch's merges.
@@ -93,14 +102,14 @@ def _descales(g, vp, descale):
     return kw
 
 
-def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, **paging):
+def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, causal=True, **paging):
     return g.sdpa(
         q=q,
         k=k,
         v=v,
         generate_stats=True,
         attn_scale=1.0 / math.sqrt(_dims(d)[0]),
-        use_causal_mask_bottom_right=True,
+        use_causal_mask_bottom_right=causal,
         use_padding_mask=True,
         seq_len_q=ql,
         seq_len_kv=kl,
@@ -185,7 +194,7 @@ def _store(parts, starts, gap):
     return out
 
 
-def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0), descale=None, bi=True):
+def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0), descale=None, bi=True, causal=True):
     """THD (ragged) queries; K/V ragged too, or paged with permuted tables and NaN-filled spare pages. ``gaps`` puts the
     Q, K, V, O and Stats sequences at independent, noncompact origins: that many spare tokens before each sequence."""
     g, vp = _graph(dtype), {}
@@ -210,7 +219,7 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
             vp[node] = store
             kv[name] = node
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, finite_tail=not bi)
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -218,7 +227,7 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     descales = dict(descale_k=kv["ks"], descale_v=kv["vs"]) if "ks" in kv else _descales(g, vp, descale)
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, **paging)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, **paging)
     starts_o, starts_st = _starts(q_lens, gaps[3]), _starts(q_lens, gaps[4])
     out = {"o": torch.empty(starts_o[-1], H_Q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(starts_st[-1], H_Q, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim([b, H_Q, s_q, dv]).set_stride([s_q * H_Q * dv, dv, H_Q * dv, 1])
@@ -231,9 +240,10 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g, bi))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before_window=None, capacity=1):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before_window=None, capacity=1, finite_tail=False):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
-    segment's length NaN. ``page_pitch`` (elements) pads the pages apart; the live pages then follow one NaN page 0.
+    segment's length NaN; ``finite_tail`` zeroes the rows past the length in the last live page instead, as the paged
+    contract requires of callers outside the batch-invariant class. ``page_pitch`` (elements) pads the pages apart; the live pages then follow one NaN page 0.
     ``nan_before_window``: a left band bound; the pages wholly before the first key a segment's first query row sees
     under it stay NaN too (the pages serving engines recycle behind a sliding window). ``capacity`` widens the table and
     paged_attention_max_seq_len_kv past the longest segment, as a CUDA-graph caller sizes them by its pool."""
@@ -264,6 +274,8 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before
                 continue
             for pool, (_, idx) in zip(pools, cols):
                 pool[phys, :, : hi - lo] = reqs[r][idx][lo:hi].transpose(0, 1)
+                if finite_tail:
+                    pool[phys, :, hi - lo :] = 0
     table = table.cuda()
     nodes = {}
     for name, pool in zip(("k", "v", "ks", "vs"), pools):
@@ -292,7 +304,20 @@ def _key_mask_words(reqs, segments, key_mask, walk):
 
 
 def _dense(
-    reqs, segments, d, dtype, sink=None, window=None, page=None, page_pitch=None, descale=None, bi=True, nan_before_window=False, key_mask=None, capacity=1
+    reqs,
+    segments,
+    d,
+    dtype,
+    sink=None,
+    window=None,
+    page=None,
+    page_pitch=None,
+    descale=None,
+    bi=True,
+    nan_before_window=False,
+    key_mask=None,
+    capacity=1,
+    causal=True,
 ):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V. ``key_mask(n, r)``: the request's [n, n]
     visibility matrix, bound as the graph's key_mask."""
@@ -311,13 +336,13 @@ def _dense(
     if page is None:
         kv = {}
         for idx, name, w in ((1, "k", dq), (2, "v", dv)) + (((3, "ks", 1), (4, "vs", 1)) if len(reqs[0]) == 5 else ()):
-            store = torch.full((b, H_KV, s_kv, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda")
+            store = torch.full((b, H_KV, s_kv, w), float("nan") if bi else 0.0, dtype=reqs[0][idx].dtype, device="cuda")
             for i, (r, _, n) in enumerate(segments):
                 store[i, :, :n] = reqs[r][idx][:n].transpose(0, 1)
             kv[name] = g.tensor_like(store)
             vp[kv[name]] = store
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch, window if nan_before_window else None, capacity)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch, window if nan_before_window else None, capacity, not bi)
     if key_mask is not None:
         walk = max(-(-n // page) for n in kv_lens) * page if page else s_kv
         words = _key_mask_words(reqs, segments, key_mask, walk)
@@ -330,7 +355,7 @@ def _dense(
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     descales = dict(descale_k=kv["ks"], descale_v=kv["vs"]) if "ks" in kv else _descales(g, vp, descale)
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, **paging)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, **paging)
     out = {"o": torch.empty(b, H_Q, s_q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
@@ -353,16 +378,16 @@ def _assert_rows_equal(reference, rows, label):
         assert torch.equal(_bits(st), _bits(ref_st)), f"{label}: Stats bits differ at (request, token) {key}"
 
 
-def _reference(reqs, d, sink=None, window=None, key_mask=None):
+def _reference(reqs, d, sink=None, window=None, key_mask=None, causal=True):
     """FP64 rows of every (request, token). A left band bound ``window`` shows the row its last ``window`` keys;
-    ``key_mask(n, r)`` hides the keys its [n, n] matrix clears."""
+    ``key_mask(n, r)`` hides the keys its [n, n] matrix clears; ``causal`` False shows every row all its request's keys."""
     out = {}
     for r, (q, k, v) in enumerate(reqs):
         n = q.shape[0]
         g = H_Q // H_KV
         s = torch.einsum("qhd,khd->hqk", q.double(), k.double().repeat_interleave(g, 1)) / math.sqrt(_dims(d)[0])
         qi, ki = torch.arange(n, device="cuda")[:, None], torch.arange(n, device="cuda")[None, :]
-        masked = ki > qi
+        masked = ki > qi if causal else torch.zeros_like(ki > qi)
         if window is not None:
             masked |= ki <= qi - window
         if key_mask is not None:
@@ -375,6 +400,17 @@ def _reference(reqs, d, sink=None, window=None, key_mask=None):
         for p in range(n):
             out[(r, p)] = (o[p], lse[:, p])
     return out
+
+
+def _worst(errors):
+    """The largest error, NaN if any is NaN: Python's max() drops a NaN that is not first."""
+    errors = list(errors)
+    return math.nan if any(e != e for e in errors) else max(errors)
+
+
+@pytest.mark.L0
+def test_worst_error_keeps_a_later_row_nan():
+    assert math.isnan(_worst(iter([0.0, math.nan])))
 
 
 def _full(reqs):
@@ -393,8 +429,8 @@ def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
     reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
     # Accuracy, against FP64.
     exact = _reference(reqs, d, sink, window)
-    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
-    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    worst_o = _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
     assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) and worst_lse < 1e-4, (worst_o, worst_lse)
     long_r = 0
     n = reqs[long_r][0].shape[0]
@@ -429,6 +465,70 @@ def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_phases_agree_d128(dtype):
     _check_phases(dtype, 128)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("d", [128, 64])
+def test_non_causal_rows_agree(d, dtype):
+    """Bidirectional attention (no causal mask: every query token sees all its request's keys): each row keeps its bits in every layout, batch order, sub-batch, duplicate, query sub-range
+    and plan, and stays within tolerance of FP64."""
+    if d != 128 and d not in EXTRA_DIMS:
+        pytest.skip(f"head dim {d} is outside this arch's class")
+    reqs = _problem(dtype, d)
+    kw = dict(causal=False)
+    base = _layout()(reqs, _full(reqs), d, dtype, **kw)
+    reference = base.launch()
+    exact = _reference(reqs, d, causal=False)
+    worst_o = _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) and worst_lse < 1e-4, (worst_o, worst_lse)
+    for plan in base.plans:
+        _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
+    n = reqs[0][0].shape[0]
+    # A query sub-range over the request's whole KV: the same rows as the full request without a causal mask.
+    tails = [(0, 300, n), (0, n - 1, n), (1, 516, 517), (2, 0, 64), (3, 0, 1)]
+    phases = {
+        "dense, batch reversed": _dense(reqs, _full(reqs)[::-1], d, dtype, **kw),
+        "dense over paged K/V": _dense(reqs, _full(reqs), d, dtype, page=16, **kw),
+        "dense query sub-ranges over paged K/V": _dense(reqs, tails, d, dtype, page=64, **kw),
+        "dense sub-batch and duplicates": _dense(reqs, [(2, 0, 64), (0, 0, n), (2, 0, 64)], d, dtype, **kw),
+    }
+    if THD_Q:
+        phases.update(
+            {
+                "THD, batch permuted": _thd(reqs, [_full(reqs)[i] for i in (3, 0, 2, 1)], d, dtype, **kw),
+                "THD over paged K/V": _thd(reqs, _full(reqs), d, dtype, page=16, **kw),
+                "THD query sub-ranges": _thd(reqs, tails, d, dtype, **kw),
+            }
+        )
+    for label, run in phases.items():
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (120, 121), reason="the SM120 / SM121 class runs one fixed KV tile, unsplit")
+def test_pinned_knobs_outside_the_class_are_declined():
+    """A pinned record round-trips with its offered knobs; a SPLIT_KV (0 included) or TILE_N the class does not run is
+    declined, never rewritten to the value it would run."""
+    reqs = _problem(torch.bfloat16, 128)
+    run = _dense(reqs, _full(reqs), 128, torch.bfloat16, causal=False)
+    reference = run.launch(run.plans[0])
+    engine, knobs = run.g.get_engine_and_knobs_at_index(run.plans[0])
+    run.g.create_execution_plan(engine, knobs)
+    pinned = run.g.get_execution_plan_count() - 1
+    run.g.select_plan(pinned)
+    run.g.check_support()
+    assert tuple(run.g.get_engine_and_knobs_at_index(pinned)) == (engine, knobs)
+    _assert_rows_equal(reference, run.launch(pinned), "pinned offered plan")
+    refused = (({cudnn.knob_type.SPLIT_KV: 2}, "split"), ({cudnn.knob_type.SPLIT_KV: 0}, "split"), ({cudnn.knob_type.TILE_N: 64}, "128-key"))
+    for change, reason in refused:
+        with pytest.raises((cudnn.cudnnGraphNotSupportedError, ValueError, NotImplementedError, RuntimeError), match="(?i)" + reason):
+            run.g.create_execution_plan(engine, {**knobs, **change})
+            run.g.select_plan(run.g.get_execution_plan_count() - 1)
+            run.g.check_support()
+            run.g.build_plans()
 
 
 @pytest.mark.L0
@@ -553,8 +653,8 @@ def test_decode_head_dims_every_plan(d):
     base = _dense(reqs, decode, d, dtype, page=64)
     reference = base.launch()
     exact = _reference(reqs, d)
-    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
-    assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
+    assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
     split_seen = False
     for plan in base.plans:
         split_seen |= base.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
@@ -580,7 +680,7 @@ def test_decode_bits_do_not_depend_on_the_table_capacity():
     for plan in wide.plans:
         split_seen |= wide.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
         _assert_rows_equal(reference, wide.launch(plan), f"capacity 8, plan {wide.g.get_plan_name_at_index(plan)}")
-    assert split_seen
+    assert split_seen or not HAS_SPLIT
 
 
 @pytest.mark.L0
@@ -945,14 +1045,12 @@ def test_unserved_request_raises_instead_of_falling_back(when):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's admission, on SM100 / SM103 and the Rubin row")
-@pytest.mark.parametrize("case", ["d96", "fp8_kv_d256", "fp8_kv_d128", "runtime_scale_d256", "bias"])
+@pytest.mark.parametrize("case", ["d96", "fp8_kv_d256", "runtime_scale_d256", "bias"])
 def test_note_declines_what_the_class_does_not_serve(case):
-    """The class serves exact head dims with a positive build-time scale and no bias, and FP8 K/V only on the SM100 / SM103
-    single-Q row body: a D96 graph, BF16 Q over FP8 K/V at D256 (and at D128 on the Rubin row), a runtime (pass-by-value)
-    attn_scale, whose sign is unknown at build, and an additive bias get no plan from the note."""
-    if case == "fp8_kv_d128" and _SM != 107:
-        pytest.skip("SM100 / SM103 serve FP8 K/V at D128")
-    d = {"d96": 96, "fp8_kv_d128": 128, "bias": 128}.get(case, 256)
+    """The class serves exact head dims with a positive build-time scale and no bias, and FP8 K/V only on the single-Q
+    body's D64 / D128: a D96 graph, BF16 Q over FP8 K/V at D256, a runtime (pass-by-value) attn_scale, whose sign is
+    unknown at build, and an additive bias get no plan from the note."""
+    d = {"d96": 96, "bias": 128}.get(case, 256)
     io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case.startswith("fp8_kv") else cudnn.data_type.BFLOAT16
     g = _graph(torch.bfloat16)
     q = g.tensor(dim=[2, H_Q, 256, d], stride=[256 * H_Q * d, d, H_Q * d, 1], data_type=io)
@@ -1052,7 +1150,7 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
     order -- stores the THD fused rows. Each decode form offers a split plan."""
     d = 128
     if kv_dtype is not None and d not in FP8_KV_DIMS:
-        pytest.skip("the class takes FP8 K/V on SM100 / SM103")
+        pytest.skip("the class takes FP8 K/V on SM90 / SM100 / SM103 / SM107")
     reqs = _problem(dtype, d, kv_dtype=kv_dtype)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
     reference = _layout()(reqs, _full(reqs), d, dtype, sink=sink).launch()
@@ -1069,7 +1167,10 @@ def test_every_plan_matches_the_fused_rows(dtype, sink_value, kv_dtype):
             if knobs.get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1:
                 split_labels.add(label)
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
-    assert {"paged decode"} | THD_SPLIT_LABELS <= split_labels, split_labels
+    if HAS_SPLIT:
+        assert {"paged decode"} | THD_SPLIT_LABELS <= split_labels, split_labels
+    else:
+        assert not split_labels, split_labels
 
 
 @pytest.mark.L1
@@ -1103,8 +1204,8 @@ def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
     sink = torch.linspace(-2.0, 2.0, h_q, device="cuda")
     reference = _thd(reqs, _full(reqs), d, dtype, sink=sink).launch()
     exact = _reference(reqs, d, sink)
-    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
-    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    worst_o = _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
     assert worst_o < 2e-2 and worst_lse < 1e-4, (worst_o, worst_lse)
     # 5, 10, 16 and 4 tokens: one tile, and sequences that cross a tile edge (G5 holds 12 tokens per tile, G6 10).
     mtp = [(0, 1020, 1025), (0, 1090, 1100), (1, 501, 517), (2, 60, 64)]
@@ -1128,7 +1229,7 @@ def test_fp8_kv_raw_slots_under_warm_stress(d):
     import warm_stress
 
     if d not in FP8_KV_DIMS:
-        pytest.skip(f"the class takes FP8 K/V at D{d} on SM100 / SM103")
+        pytest.skip(f"the class takes FP8 K/V at D{d} on SM100 / SM103 / SM107")
     dtype = torch.bfloat16
     reqs = _problem(dtype, d, kv_dtype=torch.float8_e4m3fn)
     run = _dense(reqs, _full(reqs), d, dtype, page=64)
@@ -1165,6 +1266,8 @@ def test_sm_count_does_not_change_bits(monkeypatch):
 def test_split_fold_matches_fused_past_one_fold_segment():
     """A decode step over 137 absolute chunks: the split plans' ordered fixup (folded in segments of slots) stores the
     fused fold's rows."""
+    if not HAS_SPLIT:
+        pytest.skip("the class has no split placement on this arch")
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d, lengths=(70000,), seed=9)
     run = _dense(reqs, [(0, 69999, 70000)], d, dtype, page=64)
@@ -1307,7 +1410,7 @@ def test_keyless_paged_decode_row_stores_the_sink(d):
     vp[o], vp[st] = out["o"], out["stats"]
     run = _Run(g, vp, out, [], _plans(g))
     splits = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) for plan in run.plans}
-    assert splits == {0, 1}, splits
+    assert splits == ({0, 1} if HAS_SPLIT else {0}), splits
     first = None
     for plan in run.plans:
         run.launch(plan)
@@ -1378,7 +1481,7 @@ def test_every_plan_restores_precompiled_in_a_fresh_process(tmp_path):
     """Every plan the note offers, the split placement's ordered fixup included, serializes with all its kernels: a fresh
     process with an empty compiled cache restores it with compilation refused and stores the same bits."""
     produced = _serdes_child(tmp_path / "producer_cache", "produce", tmp_path)
-    assert any(p["split"] for p in produced.values()), produced
+    assert any(p["split"] for p in produced.values()) or not HAS_SPLIT, produced
     restored = _serdes_child(tmp_path / "consumer_cache", "consume", tmp_path, *produced)
     for i, plan in produced.items():
         assert restored[i]["digest"] == plan["digest"], plan["name"]
@@ -1410,10 +1513,12 @@ def _paged_decode(reqs):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103 / SM107")
 @pytest.mark.parametrize("bi", [True, False], ids=["bi", "default"])
 def test_fp8_kv_unit_descales_keep_the_bits(bi):
     """descale_k = descale_v = 1 stores, plan for plan, the bits of the same graph without descales."""
+    if not bi and not NON_BI_LOW_BIT:
+        pytest.skip("low-bit K/V without the note runs on the SM100 / SM103 single-Q row")
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d, kv_dtype=torch.float8_e4m3fn)
     builds = [("dense paged decode", lambda **kw: _dense(reqs, _paged_decode(reqs), d, dtype, page=64, bi=bi, **kw))]
@@ -1432,7 +1537,7 @@ def test_fp8_kv_unit_descales_keep_the_bits(bi):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103 / SM107")
 @pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=["e4m3", "e5m2"])
 def test_fp8_kv_descales_phases_plans_and_rebind(kv_dtype):
     """With descales, every phase and every plan (the split placement's ordered fixup included) stores the THD fused
@@ -1443,8 +1548,8 @@ def test_fp8_kv_descales_phases_plans_and_rebind(kv_dtype):
     reqs = _problem(dtype, d, kv_dtype=kv_dtype)
     reference = _thd(reqs, _full(reqs), d, dtype, descale=_DESCALE).launch()
     exact = _reference(_scaled(reqs, dk, dv), d)
-    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) / dv
-    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    worst_o = _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) / dv
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
     assert worst_o < 2e-2 and worst_lse < 1e-4, (worst_o, worst_lse)
     split = 0
     for label, run in (
@@ -1467,7 +1572,7 @@ def test_fp8_kv_descales_phases_plans_and_rebind(kv_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(not NON_BI_LOW_BIT or 128 not in FP8_KV_DIMS, reason="low-bit K/V without the note runs on the SM100 / SM103 single-Q row")
 def test_fp8_kv_descales_default_heuristics_numerics():
     """Without the note, the plans that take descales (the single-Q row) agree with FP64 over the descaled K / V."""
     dtype, d = torch.bfloat16, 128
@@ -1477,13 +1582,13 @@ def test_fp8_kv_descales_default_heuristics_numerics():
     run = _dense(reqs, _paged_decode(reqs), d, dtype, page=64, descale=_DESCALE, bi=False)
     for plan in run.plans:
         rows = run.launch(plan)
-        worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) / dv
-        worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
+        worst_o = _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) / dv
+        worst_lse = _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
         assert worst_o < 2e-2 and worst_lse < 1e-4, (run.g.get_plan_name_at_index(plan), worst_o, worst_lse)
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(not NON_BI_LOW_BIT or 128 not in FP8_KV_DIMS, reason="low-bit K/V without the note runs on the SM100 / SM103 single-Q row")
 def test_fp8_kv_descales_packed_thd_split_numerics():
     """Without the note, long paged THD prefixes take the packed THD split; its plans carry descale_v into every split's
     partial O and agree with FP64 over the descaled K / V, also after descale_v is rewritten between launches."""
@@ -1507,8 +1612,8 @@ def test_fp8_kv_descales_packed_thd_split_numerics():
         _descale_bufs(run)[1].fill_(value)
         for plan in split:
             rows = run.launch(plan)
-            worst_o = max((o.double() - exact[key][0] * (value / dv)).abs().max().item() for key, (o, _) in rows.items()) / value
-            worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
+            worst_o = _worst((o.double() - exact[key][0] * (value / dv)).abs().max().item() for key, (o, _) in rows.items()) / value
+            worst_lse = _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
             assert worst_o < 2e-2 and worst_lse < 1e-4, (run.g.get_plan_name_at_index(plan), value, worst_o, worst_lse)
 
 
@@ -1537,7 +1642,7 @@ def _descale_graph(case):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103 / SM107")
 @pytest.mark.parametrize("case", ["half_kv", "device_descale", "token_head_descale", "rank1_descale", "runtime_scale", "kv_dtypes_differ"])
 def test_fp8_kv_descales_refused(case):
     """Descales apply to FP8 K / V of one dtype only, as per-tensor pass-by-value FP32 (1, 1, 1, 1) scalars, over a static
@@ -1598,8 +1703,8 @@ def test_key_mask_rows_keep_their_bits(d):
     assert torch.equal(_bits(keyless[0]), _bits(torch.zeros_like(keyless[0]))), "a keyless row's O is +0"
     assert bool((keyless[1] == float("-inf")).all()), "a keyless row's Stats is -inf"
     exact = _reference(reqs, d, key_mask=_tree_key_mask)
-    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
-    assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
+    assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
     reference[(2, 37)] = keyless
     n = reqs[0][0].shape[0]
     decode = [(0, p, p + 1) for p in (0, 63, 510, 511, 512, 1023, n - 1)] + [(1, 516, 517), (2, 37, 38), (3, 0, 1)]
@@ -1619,7 +1724,7 @@ def test_key_mask_rows_keep_their_bits(d):
         for plan in run.plans:
             names.add(run.g.get_plan_name_at_index(plan).split("[")[0])
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
-    assert {BI, BI + "_swap"} <= names, names
+    assert {BI, BI + "_swap"} | ({QUAD} if d == 64 else set()) <= names, names
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         base.launch()
@@ -1662,8 +1767,8 @@ def test_key_mask_with_a_sink_over_padded_queries(d):
         o, st = rows[(2, 37)]
         assert torch.equal(_bits(o), _bits(torch.zeros_like(o))), f"{name}: a keyless row's O is +0"
         assert torch.equal(st, sink), f"{name}: a keyless row's Stats is its sink logit"
-        assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) < 2e-2, name
-        assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items()) < 1e-4, name
+        assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) < 2e-2, name
+        assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items()) < 1e-4, name
 
 
 @pytest.mark.L0
@@ -1763,7 +1868,7 @@ _NVFP4_REFUSALS = {
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
 @pytest.mark.parametrize("case", sorted(_NVFP4_REFUSALS))
 def test_nvfp4_kv_contract_refused(case):
     """FP4_E2M1 K / V need both per-tensor descales and E4M3 block scales shaped like K / V with D -> D / 16 and a
@@ -1777,7 +1882,7 @@ def test_nvfp4_kv_contract_refused(case):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
 def test_nvfp4_kv_with_key_mask_gets_no_plan():
     """key_mask serves half K/V only: an FP4_E2M1 K / V graph that binds one is declined while plans are ranked."""
     g = _nvfp4_graph("key_mask")
@@ -1789,7 +1894,7 @@ def test_nvfp4_kv_with_key_mask_gets_no_plan():
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
 @pytest.mark.parametrize("page", [1, 2, 4])
 def test_nvfp4_kv_over_small_pages_gets_no_plan(page):
     """Pages below 8 keys are gathered for FP16 / BF16 K/V only: an FP4_E2M1 K / V decode over them is declined while
@@ -1800,7 +1905,7 @@ def test_nvfp4_kv_over_small_pages_gets_no_plan(page):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103 / SM107")
 @pytest.mark.parametrize("value", [0.0, -1.0, float("inf")], ids=["zero", "negative", "inf"])
 def test_fp8_kv_descale_value_refused_at_execute(value):
     """A descale that is not positive and finite is refused at execute, naming the operand."""
@@ -1906,6 +2011,8 @@ def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, 
         for i, r, span in sources:
             fill(packed, i, span, reqs[r][idx][0])
             fill(sf, i, span, reqs[r][idx][1])
+            if not bi:
+                sf[i, :, (span if page is None else span[1] - span[0]) :] = 0
         if swizzle and name == "v":
             sf = _swizzle_sf(sf)
         nodes[name] = g.tensor(dim=[rows[0], H_KV, rows[1], d], stride=[H_KV * rows[1] * d, rows[1] * d, d, 1], data_type=fp4)
@@ -1938,13 +2045,13 @@ def _nvfp4_exact(reqs, d, descale=_DESCALE):
 
 
 def _assert_close_to(exact, rows, label, dv=_DESCALE[1]):
-    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) / dv
-    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
+    worst_o = _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) / dv
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
     assert worst_o < 2e-2 and worst_lse < 1e-4, (label, worst_o, worst_lse)
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
 @pytest.mark.parametrize("d", [128, 64])
 def test_nvfp4_kv_phases_agree(d):
     """NVFP4 K / V in the class: every phase, storage form and V-scale layout stores the dense prefill's rows bit for
@@ -1995,13 +2102,15 @@ def _low_bit_window_runs(fmt, d, page):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103 / SM107")
 @pytest.mark.parametrize("page", [16, 64])
 @pytest.mark.parametrize("fmt", ["fp8", "fp8_per_key", "nvfp4"])
 def test_low_bit_kv_skips_pages_before_the_window(fmt, page):
     """Low-bit K / V under a left window: the pages wholly before each segment's window hold NaN (codes and scales),
     and every offered plan stores the bytes the dense K / V rows store. A masked key gets P = +0, but 0 * a NaN read
     from such a page (a raw value or its scale) would still reach O."""
+    if fmt != "fp8" and 128 not in LOW_BIT_EXT_DIMS:
+        pytest.skip(f"the class takes {fmt} K/V on SM100 / SM103")
     for phase, (dense, paged) in _low_bit_window_runs(fmt, 128, page).items():
         reference = dense.launch()
         assert paged.plans, f"{phase}: no plan at page {page}"
@@ -2010,7 +2119,7 @@ def test_low_bit_kv_skips_pages_before_the_window(fmt, page):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
 def test_nvfp4_kv_default_heuristics_numerics():
     """Without the note, the plans that take NVFP4 K / V (the single-Q row) agree with FP64; the descales are read at
     every execute."""
@@ -2038,11 +2147,11 @@ def test_nvfp4_kv_default_heuristics_numerics():
 _TH_MAX = 4 * 1.0123
 
 
-def _th_problem(d, kv_dtype=torch.float8_e4m3fn, unit=False, seed=2468):
+def _th_problem(d, kv_dtype=torch.float8_e4m3fn, unit=False, seed=2468, lengths=LENGTHS):
     """``_problem``'s requests plus per-key K and V scales ``[n, H_kv, 1]`` FP32 (spread over 2^-2 .. 2^2, not powers of two)."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
     out = []
-    for q, k, v in _problem(torch.bfloat16, d, kv_dtype=kv_dtype):
+    for q, k, v in _problem(torch.bfloat16, d, lengths=lengths, kv_dtype=kv_dtype):
         n = q.shape[0]
         scales = [
             torch.ones(n, H_KV, 1, device="cuda") if unit else torch.exp2(torch.rand(n, H_KV, 1, generator=gen, device="cuda") * 4 - 2) * 1.0123
@@ -2057,7 +2166,7 @@ def _th_exact(reqs, d):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
 @pytest.mark.parametrize("d,kv_dtype", [(128, torch.float8_e4m3fn), (64, torch.float8_e5m2)], ids=["d128-e4m3", "d64-e5m2"])
 def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
     """Per-key K / V scales in the class: every phase, storage form and plan stores the dense prefill's rows bit for bit,
@@ -2090,7 +2199,7 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS or not THD_Q, reason="the class takes FP8 K/V and THD queries on SM100 / SM103")
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="the class takes FP8 K/V and THD queries on SM100 / SM103")
 def test_fp8_kv_token_head_scales_ragged_kv_refused():
     """Per-key scales address keys through the page table or the dense (batch, row) view: ragged K / V are refused."""
     reqs = _th_problem(128)
@@ -2099,7 +2208,7 @@ def test_fp8_kv_token_head_scales_ragged_kv_refused():
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
 def test_fp8_kv_unit_token_head_scales_keep_the_bits():
     """Per-key scales of 1 store, plan for plan, the bits of the same FP8 graph without scales (both multiplies are
     identities and the chain is otherwise the FP8 class's)."""
@@ -2119,7 +2228,7 @@ def test_fp8_kv_unit_token_head_scales_keep_the_bits():
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
 def test_fp8_kv_token_head_scales_default_heuristics_numerics():
     """Without the note, the plans that take per-key scales (the single-Q row) agree with FP64 over the scaled K / V."""
     dtype, d = torch.bfloat16, 128
@@ -2172,7 +2281,7 @@ _TH_REFUSALS = {
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
 @pytest.mark.parametrize("case", sorted(_TH_REFUSALS))
 def test_fp8_kv_token_head_scales_contract_refused(case):
     """Per-key scales come in pairs over FP8 K / V, FLOAT, each with its K / V dims and D -> 1."""
@@ -2182,3 +2291,177 @@ def test_fp8_kv_token_head_scales_contract_refused(case):
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
+
+
+def _paged_thd_graph(fmt, monkeypatch):
+    """The paged D128 THD graph of one K/V format (fp8: per-tensor descales; fp8_per_key; nvfp4), long enough to split,
+    with no plan requested yet."""
+    graphs = []
+    monkeypatch.setattr(sys.modules[__name__], "_plans", lambda g, bi=True: graphs.append(g) or range(0))
+    monkeypatch.setattr(sys.modules[__name__], "_Run", lambda *args: None)
+    d, lengths = 128, (4096, 2050)
+    segments = [(0, 4096 - 17, 4096), (1, 2050 - 18, 2050)]
+    if fmt == "nvfp4":
+        _nvfp4_dense(_nvfp4_problem(d, lengths=lengths), segments, d, page=64, bi=False, thd=True)
+    else:
+        per_key = fmt == "fp8_per_key"
+        reqs = _th_problem(d, lengths=lengths) if per_key else _problem(torch.bfloat16, d, lengths=lengths, kv_dtype=torch.float8_e4m3fn)
+        _thd(reqs, segments, d, torch.bfloat16, page=64, descale=None if per_key else _DESCALE, bi=False)
+    (g,) = graphs
+    g.validate()
+    g.build_operation_graph()
+    return g
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the device-chosen THD split count is served on SM100 / SM103")
+@pytest.mark.parametrize("fmt", ["fp8", "fp8_per_key", "nvfp4"])
+def test_device_split_count_declined_for_kv_side_scales(fmt, monkeypatch):
+    """SPLIT_KV_RUNTIME (the THD split count chosen on the device) serves paged D128 THD over FP8 K/V with per-tensor
+    descales. NVFP4 and per-key-scale K/V keep a compile-time count: their default plans split with a compiled count, and
+    the pinned knob is declined before anything is compiled."""
+    from cudnn.engines.manifest import family_for
+
+    g = _paged_thd_graph(fmt, monkeypatch)
+    g.create_execution_plans([cudnn.heur_mode.A])
+    knobs = [g.get_engine_and_knobs_at_index(i)[1] for i in range(len(g.plans))]
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    runtime = [k.get(cudnn.knob_type.SPLIT_KV_RUNTIME, 0) for k in knobs]
+    if fmt == "fp8":
+        assert any(runtime), names
+        return
+    assert not any(runtime), names
+    assert any(k.get(cudnn.knob_type.SPLIT_KV, 1) > 1 for k in knobs), names
+    eid = family_for(g).offered_ids()["sdpa_fwd_sm100_d128_single_q"]
+    with pytest.raises(Exception, match="SPLIT_KV_RUNTIME"):
+        g.create_execution_plan(eid, {cudnn.knob_type.SPLIT_KV: 2, cudnn.knob_type.SPLIT_KV_RUNTIME: 1})
+        g.select_plan(g.get_execution_plan_count() - 1)
+        g.check_support()
+        g.build_plans()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the packed THD split over low-bit K/V is served on SM100 / SM103")
+@pytest.mark.parametrize("fmt", ["fp8_per_key", "nvfp4"])
+def test_kv_side_scales_packed_thd_split_numerics(fmt):
+    """Without the note, long paged D128 THD prefixes over NVFP4 or per-key-scale K/V take the packed THD split with a
+    compiled count; every offered plan builds, binds the side scales and agrees with FP64 over the scaled K / V."""
+    d, lengths = 128, (4096, 2050)
+    segments = [(0, 4096 - 17, 4096), (1, 2050 - 18, 2050)]
+    if fmt == "nvfp4":
+        reqs = _nvfp4_problem(d, lengths=lengths)
+        run = _nvfp4_dense(reqs, segments, d, page=64, bi=False, thd=True)
+        dk, dv = _DESCALE
+        kv = [(q, k[2].double() * dk, v[2].double() * dv) for q, k, v in reqs]
+        o_unit = dv
+    else:
+        reqs = _th_problem(d, lengths=lengths)
+        run = _thd(reqs, segments, d, torch.bfloat16, page=64, bi=False)
+        kv = [(q, k.double() * ks.double(), v.double() * vs.double()) for q, k, v, ks, vs in reqs]
+        o_unit = _TH_MAX
+    names = [run.g.get_plan_name_at_index(p) for p in run.plans]
+    assert any(run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.SPLIT_KV, 1) > 1 for p in run.plans), names
+    g = H_Q // H_KV
+    exact = {}
+    for r, lo, n in segments:
+        q, k, v = kv[r]
+        s = torch.einsum("qhd,khd->hqk", q[lo:n].double(), k[:n].repeat_interleave(g, 1)) / math.sqrt(d)
+        s = s.masked_fill(torch.arange(n, device="cuda")[None, :] > torch.arange(lo, n, device="cuda")[:, None], -torch.inf)
+        lse = s.logsumexp(-1)
+        o = torch.einsum("hqk,khd->qhd", torch.exp(s - lse[..., None]), v[:n].repeat_interleave(g, 1))
+        exact.update({(r, lo + j): (o[j], lse[:, j]) for j in range(n - lo)})
+    for plan, name in zip(run.plans, names):
+        _assert_close_to(exact, run.launch(plan), f"{fmt}, plan {name}", dv=o_unit)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("ascending", [True, False], ids=["sm100-ascending", "sm90-descending"])
+def test_fixup_pdl_waits_behind_an_early_releasing_split(ascending):
+    """The ordered fixup's programmatic-dependent-launch form reads no partial in front of its wait. The predecessor releases
+    its dependents first and only then writes the partial slabs (``pdl_dependent_copy.EarlyReleaseWriter``: one thread
+    block, many passes, only the last leaves the written bytes), so the fixup may start while the slabs hold other bytes.
+    The PDL fixup must store the plain fixup's O and Stats bytes, eager and under CUDA graph replay. A control without a
+    wait must see the early start first; where it does not reproduce, the cell skips (a coverage gap, not a pass)."""
+    from cudnn.frost.compiled_cache import positional_entry
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    dev = torch.device("cuda")
+    B, H, SQ, D, n = 2, 4, 1, 128, 5
+    gen = torch.Generator(device="cpu").manual_seed(91)
+    o_part = torch.randn(B * n, SQ, H, D, generator=gen)
+    ms = torch.randn(B * n, H, SQ, generator=gen) * 4
+    ell = torch.rand(B * n, H, SQ, generator=gen) * 50 + 1
+    o_bytes = o_part.numel() * 4
+    new_bytes = torch.cat([o_part.reshape(-1), ms.reshape(-1), ell.reshape(-1)]).view(torch.uint8).to(dev)
+    stale = torch.full_like(new_bytes, 0x7F)  # FP32 0x7F7F7F7F: finite, far from every written value
+    buf = stale.clone()
+    o_partial, ml_partial = buf[:o_bytes].view(torch.float32), buf[o_bytes:].view(torch.float32)
+
+    def entry(pdl):
+        return positional_entry(bi_fixup.compile_ptr(dtype_o="bf16", d_v=D, has_lse=True, ascending=ascending, use_pdl=pdl))
+
+    plain, pdl = entry(False), entry(True)
+    o_out = torch.empty(B, SQ, H, D, dtype=torch.bfloat16, device=dev)
+    lse_out = torch.empty(B, H, SQ, dtype=torch.float32, device=dev)
+
+    def fixup(fn):
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        # The fixup frame ends with o_scale (None unless compiled in), as the native binder passes it.
+        fn(o_partial.data_ptr(), ml_partial.data_ptr(), o_out.data_ptr(), lse_out.data_ptr(), (B, H, SQ, D), n, o_out.stride(), lse_out.stride(), stream, None)
+
+    buf.copy_(new_bytes)
+    fixup(plain)
+    torch.cuda.synchronize()
+    want = (o_out.clone(), lse_out.clone())
+
+    writer, unwaited = EarlyReleaseWriter(dev), DependentCopy(dev, wait=False)
+    tail = 4096
+    seen = torch.zeros(tail, dtype=torch.uint8, device=dev)
+
+    def control():
+        writer(new_bytes, buf)
+        unwaited(buf[-tail:], seen)
+
+    def runs(run, check):
+        hits = 0
+        for _ in range(4):
+            buf.copy_(stale)
+            seen.zero_()
+            o_out.fill_(float("nan"))
+            lse_out.fill_(float("nan"))
+            torch.cuda.synchronize()
+            run()
+            torch.cuda.synchronize()
+            assert torch.equal(buf, new_bytes), "the writer leaves the written bytes"
+            hits += check()
+        return hits
+
+    def replayed(body):
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                body()
+            return graph.replay
+        except Exception:
+            graph.reset()
+            raise
+
+    control()
+    torch.cuda.synchronize()
+    early = runs(control, lambda: int(not torch.equal(seen, new_bytes[-tail:])))
+    early += runs(replayed(control), lambda: int(not torch.equal(seen, new_bytes[-tail:])))
+    if early == 0:
+        pytest.skip("a dependent without a wait never started early on this device (a coverage gap, not a pass)")
+
+    def chain():
+        writer(new_bytes, buf)
+        fixup(pdl)
+
+    def same():
+        assert torch.equal(o_out.view(torch.int16), want[0].view(torch.int16)), "O bytes differ from the plain fixup's"
+        assert torch.equal(lse_out.view(torch.int32), want[1].view(torch.int32)), "Stats bytes differ from the plain fixup's"
+        return 0
+
+    runs(chain, same)
+    runs(replayed(chain), same)

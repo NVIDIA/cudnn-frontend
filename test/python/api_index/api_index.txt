@@ -465,6 +465,7 @@ cudnn.engines.BaseEngine.engine_id
 cudnn.engines.BaseEngine.execute
 cudnn.engines.BaseEngine.get_behavior_notes
 cudnn.engines.BaseEngine.get_workspace_size
+cudnn.engines.BaseEngine.honors_sm_count
 cudnn.engines.BaseEngine.knobs_from_public
 cudnn.engines.BaseEngine.knobs_to_public
 cudnn.engines.BaseEngine.name
@@ -1127,6 +1128,7 @@ cudnn.knob_type.SPLIT_COLS
 cudnn.knob_type.SPLIT_H
 cudnn.knob_type.SPLIT_K
 cudnn.knob_type.SPLIT_KV
+cudnn.knob_type.SPLIT_KV_RUNTIME
 cudnn.knob_type.SPLIT_K_BUF
 cudnn.knob_type.SPLIT_K_SLC
 cudnn.knob_type.SPLIT_P_SLC

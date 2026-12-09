@@ -129,6 +129,10 @@ pytest gemm/cutedsl/                  # CuTe DSL kernel tests
 
 ### General
 
+- Do not pin PTX, SASS or module hashes or exact mnemonic counts. Assert a kernel-scoped ordering or register-balance property whose violation can cause wrong output or a hang. Detect pins by searching for `md5`, `hashlib` or `sha` near `ptx`, `sass` or `cubin`, and `== <integer>` on mnemonic counts.
+
+- Mark every test that only compiles, disassembles or inspects generated code (PTX, SASS, cubin, registers or instructions) and never launches a kernel with `@pytest.mark.host_only(owner_cc)`. Keep it beside the kernel it tests and select its owner in the shared pytest collection hook so the suite can move to a CPU-only runner through one selector change. Collection rejects compile/disassembly helper use without a launch or an owner marker.
+
 - **A regression test must be seen RED.** Restore the old line, confirm the test fails, restore the fix.
 - Gate on capability: skip via `check_support()` failures, `cudnn.backend_version()`, `torch.cuda.get_device_capability()`. Architecture-specific adjustments use device capability, not engine-name suffixes.
 - **Family checks compare a range.** CI `sm120` lanes include GB10 (SM 12.1). In `gemm/frost`, branch on `active_family() == "sm120"` (or `120 <= arch < 130`). Detector: `git grep -nE '_current_arch\(\) *== *12[0-9]' test/python/gemm`. A helper that looks for one engine's plan must catch `cudnnGraphNotSupportedError` from `create_execution_plans` (raised when no engine proposes a plan).
@@ -283,7 +287,7 @@ A read past a caller tensor's end usually lands in a neighbouring allocation and
 - When splitting a template or body: keep module-load refusals (`test_per_tensor_body_refuses_mxfp8_only_mask_at_load`), pin each body's barrier sites separately, and identify bodies by owner directory (a `kernel.py` basename is generic).
 - When retiring a fake-tensor builder, move negative guards to `cute.runtime.make_fake_tensor` / `make_fake_compact_tensor`; patching a deleted helper with `raising=False` proves nothing.
 - After a kernel consolidation, trace each public wrapper to the kernel it compiles and run regressions through the public wrapper.
-- PTX probes keep earlier arguments live so parameter positions do not renumber. Before refreshing a PTX hash record, render historical and current source/probe with the same compiler distribution and compare (`test_fork_rendering_ptx_md5_is_recorded`). A store-order optimization for one width keeps other widths' lowering (SM107 bias/off/streamed records). Compiled PTX entries are not launch counts; keep a launch-counter test.
+- Keep earlier PTX probe arguments live when parameter positions matter. Measure launch counts with a launch-counter test.
 - Unchanged device-function ASTs do not imply unchanged code; a unit-stride fast path also exercises nonunit strides (`test_d256_paged_host_rebinds_table_column_stride`).
 - Compiled DSL call arity excludes `cutlass.Constexpr` parameters and the stream keyword (`test_every_combine_call_site_matches_the_compiled_arity`).
 - A standalone FROST adapter compiles at plan time: every driver calls `compile()` before `execute()`. Detector: an `.execute(` without a preceding `.compile(` in the same driver (`sdpa/frost/test_sdpa_fwd_sparse_sm107.py`, `sdpa/frost/sparse_item_sequences.py`).

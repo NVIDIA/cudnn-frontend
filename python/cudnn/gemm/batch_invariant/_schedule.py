@@ -14,7 +14,7 @@ from cudnn._device import device_info, execution_context
 
 from ._formats import FP8_BLOCKSCALE_FMTS, MX_MIXED_FMTS, chunk_unit
 from ._heuristic import PART_TABLE, TOKEN_BOX_ROWS, decode_sane, estimate_cycles
-from ._knobs import CLUSTERS, Knobs, can_implement, knob_product
+from ._knobs import CLUSTER_K_DENSE, CLUSTERS, Knobs, can_implement, knob_product
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,10 @@ SPLIT_MIN_KC = 256  # elements of K per chunk at least
 MIXED_SPLIT_MAX_N = 512
 MIXED_SPLIT_MIN_K = 16384
 MIXED_SPLIT_MIN_CHUNKS = 8
+# bf16 weights of at most CHAIN_MAX_N columns (routers): split K, as far as the granules and SPLIT_MAX_CHUNKS allow, until no
+# chunk's fp32 chain exceeds CHAIN_MAX_K elements. Decode on such a weight is bound by that chain; on wider weights the in-CTA fold's cost at large M outweighs it
+CHAIN_MAX_K = 2048
+CHAIN_MAX_N = 256
 
 
 def chunks_for(N: int, K: int, in_fmt: str = "bf16") -> int:
@@ -41,6 +45,9 @@ def chunks_for(N: int, K: int, in_fmt: str = "bf16") -> int:
     C = 1
     while min(budget, SPLIT_MAX_CHUNKS) >= C * 2 and K % (step * C * 2) == 0 and K // (C * 2) >= SPLIT_MIN_KC:
         C *= 2
+    if in_fmt == "bf16" and N <= CHAIN_MAX_N:
+        while K // C > CHAIN_MAX_K and C * 2 <= SPLIT_MAX_CHUNKS and K % (step * C * 2) == 0 and K // (C * 2) >= SPLIT_MIN_KC:
+            C *= 2
     if in_fmt in MX_MIXED_FMTS and N <= MIXED_SPLIT_MAX_N and K >= MIXED_SPLIT_MIN_K and K % (MIXED_SPLIT_MIN_CHUNKS * step) == 0:
         C = max(C, MIXED_SPLIT_MIN_CHUNKS)
     return C
@@ -97,7 +104,7 @@ def _hardware(device):
         raise NotImplementedError(f"batch_invariant_gemm requires SM100, SM103 or SM107, got {info.compute_capability}")
     part = PART_TABLE[family]
     capacity = {}
-    for size in sorted({cm * cn for cm, cn in CLUSTERS}):
+    for size in sorted({cm * cn for cm, cn in CLUSTERS} | set(CLUSTER_K_DENSE)):
         try:
             capacity[size] = _active_clusters(device, size)
         except (RuntimeError, ValueError) as exc:
@@ -129,7 +136,8 @@ def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity):
         guarded = wide or guarded
 
     # min preserves enumeration order for ties, including the order of raster and swizzle choices.
-    return min(guarded or candidates, key=lambda knobs: estimate_cycles(knobs, m, n, k, chunks, fmt, part, sm_count, capacity, l2))
+    partials = fmt == "bf16" and n <= CHAIN_MAX_N
+    return min(guarded or candidates, key=lambda knobs: estimate_cycles(knobs, m, n, k, chunks, fmt, part, sm_count, capacity, l2, partials))
 
 
 def select_schedule(m, n, k, b_major, device, *, in_fmt="bf16", batch=1):

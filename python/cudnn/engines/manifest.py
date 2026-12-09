@@ -400,6 +400,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm100_bi_lookahead": EngineSlot(74, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm107_bi": EngineSlot(77, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm100_bi_quad": EngineSlot(78, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm120_bi": EngineSlot(80, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         heuristics=("cudnn.sdpa.fwd.heuristics", "propose"),

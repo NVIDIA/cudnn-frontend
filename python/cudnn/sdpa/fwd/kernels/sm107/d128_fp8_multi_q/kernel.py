@@ -2603,6 +2603,9 @@ def _correction_warp_group(
         qh_per_kh,
         seqlen_kv,
     )
+    # Carry the CTA's Q row base as a uniform value through the tile loop.
+    # Only the per-thread offset in the epilogue varies within the warp.
+    q_row_base = cute.arch.make_warp_uniform(q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE))
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
 
@@ -2764,9 +2767,7 @@ def _correction_warp_group(
             # 'not dead'; the branches below override it where it is meaningful.
             row_dead = cutlass.Float32(0.0) > cutlass.Float32(1.0)
             lse_val = cutlass.Float32(0.0)  # pre-declare; computed in both branches
-            q_row_global = (
-                q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE) + cutlass.Int32(qs * TOKENS_PER_TILE) + (tid_in_wg // cutlass.Int32(HEADS_PER_TILE))
-            )
+            q_row_global = q_row_base + cutlass.Int32(qs * TOKENS_PER_TILE) + (tid_in_wg // cutlass.Int32(HEADS_PER_TILE))
             row_head_idx = head_idx * cutlass.Int32(HEADS_PER_TILE) + (tid_in_wg % cutlass.Int32(HEADS_PER_TILE))
             LN2 = cutlass.Float32(0.6931471805599453)
             total_max_nat = total_max_scaled * LN2
@@ -3101,6 +3102,7 @@ def _correction_warp_group(
             qh_per_kh,
             seqlen_kv,
         )
+        q_row_base = cute.arch.make_warp_uniform(q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE))
         is_valid_tile = nxt_v & cutlass.Int32(1)
         sched_state = advance(sched_state, CFG.SCHEDULER_STAGES)
         eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)

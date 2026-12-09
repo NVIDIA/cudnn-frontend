@@ -27,6 +27,7 @@ class _Matmul:
     k: int
     lda: int
     b_major: str
+    out_fmt: str
 
 
 def _match(graph) -> _Matmul | ScaledMatmul:
@@ -82,9 +83,12 @@ def _match(graph) -> _Matmul | ScaledMatmul:
             raise NotImplementedError("batch_invariant_gemm requires a contiguous bias vector broadcast over rows")
         out = add.outputs["OUT_0"]
 
-    for tensor in (a, b, out) + ((bias,) if bias is not None else ()):
+    for tensor in (a, b) + ((bias,) if bias is not None else ()):
         if tensor.is_virtual or tensor.get_data_type() != data_type.BFLOAT16:
-            raise NotImplementedError("batch_invariant_gemm requires BF16 input, output and bias buffers")
+            raise NotImplementedError("batch_invariant_gemm requires BF16 input and bias buffers")
+    if out.is_virtual or out.get_data_type() not in (data_type.BFLOAT16, data_type.FLOAT):
+        raise NotImplementedError("batch_invariant_gemm requires a BF16 or FP32 output buffer")
+    for tensor in (a, b, out) + ((bias,) if bias is not None else ()):
         if tensor.is_pass_by_value or tensor.ragged_offset is not None or tensor.reordering_type not in (None, tensor_reordering.NONE):
             raise NotImplementedError("batch_invariant_gemm requires dense device tensors without storage reordering")
     if tuple(out.dim) != matrix_shape or out.stride[-1] != 1 or (m > 1 and out.stride[-2] != n):
@@ -98,7 +102,7 @@ def _match(graph) -> _Matmul | ScaledMatmul:
         b_major = "k"
     else:
         raise NotImplementedError("batch_invariant_gemm requires compact row-major or column-major B")
-    return _Matmul(a, b, out, bias, m, n, k, lda, b_major)
+    return _Matmul(a, b, out, bias, m, n, k, lda, b_major, "f32" if out.get_data_type() == data_type.FLOAT else "bf16")
 
 
 def _geometry(shape, strides):
@@ -120,7 +124,8 @@ class _BatchInvariantGemmPlan(CompiledPlan):
             layout = _geometry(shape, strides)
             nbytes = storage_slot_bytes(dtype) * (1 + sum((size - 1) * step for size, step in layout))
             reordered = tensor.get_reordering_type() == tensor_reordering.F8_128x4
-            alignment = 4 if dtype == data_type.FLOAT else 16
+            # FP32 scalars and scales need 4 bytes; matrix operands and the output are TMA boxes.
+            alignment = 4 if dtype == data_type.FLOAT and tensor is not op.out else 16
             if self.scaled and tensor is op.b and op.kind == "mxfp8_mxfp4" and devices.compute_capability(device) != (10, 7):
                 # The SM100/SM103 TMA unpacking format requires a 32-byte weight base.
                 alignment = 32
@@ -228,5 +233,5 @@ class BatchInvariantGemmEngine(BaseEngine):
         else:
             from .kernel import build
 
-            kernel = build(op.m, op.n, op.k, op.lda, op.b_major, op.bias is not None, device)
+            kernel = build(op.m, op.n, op.k, op.lda, op.b_major, op.bias is not None, device, op.out_fmt)
         return _BatchInvariantGemmPlan(op, kernel, device)
