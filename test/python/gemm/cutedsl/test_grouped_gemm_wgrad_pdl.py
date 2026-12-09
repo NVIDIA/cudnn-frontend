@@ -8,7 +8,8 @@
   with TensorRagged inputs, discrete output or ``atomic_counter_claim``), the helper launches the same way and waits for its
   predecessor at its start, so the chain is: producer, helper, main kernel.
 * ``launch_pdl_dependents_at_entry``: the main kernel lets its own dependent launch at its entry.
-* ``pdl_mode`` (MXFP8): ``"wait_at_start"`` is the ``use_pdl`` placement above; ``"wait_then_trigger"`` waits, then lets the
+* ``pdl_mode`` (MXFP8 and the BF16 kernel classes; the wide BF16 kernel has no ``"trigger_then_wait_at_exit"``):
+  ``"wait_at_start"`` is the ``use_pdl`` placement above; ``"wait_then_trigger"`` waits, then lets the
   dependent launch; ``"trigger_then_wait_at_exit"`` lets it launch at entry and waits only at the end, so the caller
   guarantees that no input comes from the grid right before it.
 
@@ -119,6 +120,39 @@ def test_pdl_mode_kernel_rejections():
             cls(**common, use_pdl=True, pdl_mode="trigger_then_wait_at_exit")
     for cls in descriptor_free:
         assert cls(**common, use_pdl=True, pdl_mode="trigger_then_wait_at_exit").pdl_mode == "trigger_then_wait_at_exit"
+
+
+@pytest.mark.L0
+def test_bf16_pdl_mode_kernel_rejections():
+    """pdl_mode on the BF16 kernel classes (stock and wide): a known value; a non-default mode needs use_pdl and excludes
+    launch_pdl_dependents_at_entry. wait_then_trigger waits at the start, so the stock kernel takes it with every helper
+    kernel in front (TensorRagged input, discrete output, the counter reset); the wide kernel takes no other mode."""
+    from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode, WGradInputOrder
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad_wide import MoEGroupedGemmWgradWideBF16Kernel
+
+    def stock(**options):
+        return MoEGroupedGemmWgradBF16Kernel(mma_tiler_mn=(128, 256), expert_cnt=4, **options)
+
+    def wide(**options):
+        return MoEGroupedGemmWgradWideBF16Kernel(expert_cnt=4, **options)
+
+    for make, modes in ((stock, ("wait_then_trigger", "trigger_then_wait_at_exit")), (wide, ("wait_then_trigger",))):
+        assert make().pdl_mode == "wait_at_start"
+        assert make(use_pdl=True, launch_pdl_dependents_at_entry=True).pdl_mode == "wait_at_start"
+        with pytest.raises(ValueError, match="pdl_mode must be one of"):
+            make(use_pdl=True, pdl_mode="exit")
+        for mode in modes:
+            with pytest.raises(ValueError, match="requires use_pdl"):
+                make(pdl_mode=mode)
+            with pytest.raises(ValueError, match="requires use_pdl"):
+                make(use_pdl=True, launch_pdl_dependents_at_entry=True, pdl_mode=mode)
+    with pytest.raises(ValueError, match="pdl_mode must be one of"):
+        wide(use_pdl=True, pdl_mode="trigger_then_wait_at_exit")
+    for options in ({}, dict(weight_mode=MoEWeightMode.DISCRETE), dict(input_order=WGradInputOrder.TensorRagged), dict(atomic_counter_claim=True)):
+        assert stock(**options, use_pdl=True, pdl_mode="wait_then_trigger").pdl_mode == "wait_then_trigger"
+    for counter in (False, True):
+        assert wide(atomic_counter_claim=counter, use_pdl=True, pdl_mode="wait_then_trigger").pdl_mode == "wait_then_trigger"
 
 
 def _cpu_mxfp8_sample(experts=4, m=256, n=256, tokens=1024):
@@ -687,3 +721,98 @@ def test_pdl_mode_behind_producer_of_a(impl, mode):
     for arrangement, kind in arrangements.items():
         if kind == "unsafe":
             assert not all(report[arrangement]), f"{arrangement}: no stale read although dependents start early: {report}"
+
+
+# ---------------------------------------------------------------------------
+# BF16 wait_then_trigger behind a producer of A
+# ---------------------------------------------------------------------------
+
+# A persistent grid small enough that every CTA is resident at once, so a trigger in front of the wait lets the
+# dependent start while the producer still writes.
+BF16_PDL_CLUSTERS = 2
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("helper", [False, True], ids=["caller_counter", "counter_reset"])
+@pytest.mark.parametrize("kernel", ["stock", "wide"])
+def test_bf16_wait_then_trigger_behind_producer_of_a(kernel, helper):
+    """BF16 pdl_mode="wait_then_trigger" (the stock 2-CTA 256x256 kernel and the wide one) behind an early-releasing
+    producer of A, eager and replayed from a CUDA graph: producer -> GEMM -> a dependent copy of A that does NOT wait.
+    The copy starts only when the GEMM triggers, which is after the GEMM's wait, so it copies the final A; dW is the
+    isolated launch's bytes every time, and that launch matches the reference. With a caller's scheduler_counter no
+    helper kernel runs, so the producer is the GEMM's direct predecessor; with the workspace counter the counter reset
+    runs in between. The positive control (the copy right behind the producer) shows the early start reproduces."""
+    _require_sm100()
+    if kernel == "wide" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("The wide BF16 wgrad is SM100/SM103/SM107 only")
+    from cuda.bindings import driver as cuda
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad_wide import MoEGroupedGemmWgradWideBF16Kernel
+    from gemm.cutedsl.test_grouped_gemm_wgrad_atomic_counter import _compile_bf16_kernel
+    from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import assert_grouped_gemm_wgrad_close, grouped_gemm_wgrad_bf16_reference
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    problem = _problem("bf16")
+    counter = None if helper else torch.zeros(1, dtype=torch.int32, device="cuda")
+
+    options = dict(expert_cnt=len(BF16_GROUPS), atomic_counter_claim=True, use_pdl=True, pdl_mode="wait_then_trigger")
+    if kernel == "wide":
+        wgrad = MoEGroupedGemmWgradWideBF16Kernel(**options)
+    else:
+        tile, cluster = CONFIGS[1]
+        wgrad = MoEGroupedGemmWgradBF16Kernel(use_2cta_instrs=True, mma_tiler_mn=tile, cluster_shape_mn=cluster, **options)
+    workspace = torch.zeros(wgrad.get_workspace_bytes(), dtype=torch.uint8, device="cuda")
+    compiled = _compile_bf16_kernel(wgrad, problem, workspace, BF16_PDL_CLUSTERS, counter)
+
+    def gemm(a, out):
+        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        compiled(a, problem["b"], out, problem["offsets"], workspace, stream, None, counter)
+
+    a_final = problem["a"].clone()
+    expected = torch.full_like(problem["output"], float("nan"))
+    gemm(a_final, expected)  # a caller's counter starts at zero
+    torch.cuda.synchronize()
+    assert_grouped_gemm_wgrad_close(expected, grouped_gemm_wgrad_bf16_reference(problem))
+
+    a_buf = torch.empty_like(a_final)
+    stale = torch.empty_like(a_final)
+    stale.view(torch.uint8).copy_(~a_final.view(torch.uint8))  # zero-free and far from A
+    out = torch.empty_like(expected)
+    seen = torch.empty_like(a_final)
+    writer = EarlyReleaseWriter(torch.device("cuda"))
+    unwaited = DependentCopy(torch.device("cuda"), wait=False)
+
+    def chain():
+        if counter is not None:
+            counter.zero_()  # in front of the producer: the GEMM's only predecessor stays the producer
+        writer(a_final, a_buf)
+        gemm(a_buf, out)
+        unwaited(a_buf, seen)
+
+    def control():
+        writer(a_final, a_buf)
+        unwaited(a_buf, seen)
+
+    for launch in (chain, control):  # warm every launch
+        launch()
+    torch.cuda.synchronize()
+
+    def run(launch):
+        """(dW is the isolated launch's, the copy holds the final A)."""
+        a_buf.copy_(stale)
+        out.fill_(float("nan"))
+        seen.copy_(stale)
+        torch.cuda.synchronize()
+        launch()
+        torch.cuda.synchronize()
+        return _same(out, expected), torch.equal(seen.view(torch.uint8), a_final.view(torch.uint8))
+
+    early_starts = sum(not run(control)[1] for _ in range(3))
+    graph = _graph(chain)
+    try:
+        report = [run(launch) for launch in (chain, chain, chain, graph.replay, graph.replay)]
+    finally:
+        graph.reset()
+    assert all(o and s for o, s in report), f"(dW is the isolated launch's, the copy holds the final A) per run: {report}"
+    if early_starts == 0:
+        pytest.skip(f"the outputs match, but the early start of a dependent did not reproduce on this device (a coverage gap); runs: {report}")

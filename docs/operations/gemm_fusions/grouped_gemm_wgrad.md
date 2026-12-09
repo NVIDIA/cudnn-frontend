@@ -365,7 +365,11 @@ the grid from the device; the kernel classes take `max_active_clusters` per
 launch.
 
 `MoEGroupedGemmWgradBF16Kernel` also takes `pdl_mode`. The default,
-`"wait_at_start"`, is the `use_pdl` wait above. `"trigger_then_wait_at_exit"`
+`"wait_at_start"`, is the `use_pdl` wait above. `"wait_then_trigger"` (with
+`use_pdl`, without `launch_pdl_dependents_at_entry`) waits the same way, then
+lets the kernel's own dependent launch, as for MXFP8; the wide-tile kernel
+`MoEGroupedGemmWgradWideBF16Kernel` takes only these two.
+`"trigger_then_wait_at_exit"`
 (with `use_pdl`, without `launch_pdl_dependents_at_entry`) lets the kernel's own
 dependent launch at entry and moves the wait to the kernel's end, so the GEMM
 runs beside the grid before it. That grid must write no input of the GEMM other
