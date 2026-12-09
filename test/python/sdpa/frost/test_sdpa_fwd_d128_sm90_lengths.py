@@ -299,3 +299,85 @@ def test_d128_thd_per_sequence(dtype, bi, mask):
             torch.cuda.synchronize()
             assert torch.equal(bhsd(o[rows]).contiguous().view(torch.int16), o_alone.contiguous().view(torch.int16)), i
             assert torch.equal(stats[rows].t().unsqueeze(0).contiguous().view(torch.int32), stats_alone.contiguous().view(torch.int32)), i
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch_fork_set_rng(seed=1741)
+def test_d128_thd_graph_engine_pin(dtype):
+    """A graph-API THD declaration (ragged offsets, per-sequence lengths, bottom-right causal) pinned to the public D128
+    engine at TILE_M = 128 builds and matches an FP64 reference per sequence; unpinned, the same graph's first plan is
+    not that engine (THD placement on it is pin-only)."""
+    import cudnn
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+
+    h_q, h_kv, d = 4, 2, 128
+    b, s_q, s_kv = len(_THD_Q), max(_THD_Q), max(_THD_KV)
+    io = cudnn.data_type.HALF if dtype == torch.float16 else cudnn.data_type.BFLOAT16
+    cu = {n: torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device="cuda") for n, lens in (("q", _THD_Q), ("kv", _THD_KV))}
+    q = torch.randn(int(cu["q"][-1]), h_q, d, dtype=dtype, device="cuda")
+    k, v = (torch.randn(int(cu["kv"][-1]), h_kv, d, dtype=dtype, device="cuda") for _ in range(2))
+    o = torch.full_like(q, float("nan"))
+    stats = torch.full((q.shape[0], h_q, 1), float("nan"), dtype=torch.float32, device="cuda")
+    d128_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()["sdpa_fwd_sm90_d128_multi_q"]
+
+    def graph(pin):
+        g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+        vp = {}
+
+        def ragged(node, per_token, which):
+            ro = g.tensor(dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32)
+            node.set_ragged_offset(ro)
+            vp[ro] = (cu[which] * per_token).contiguous()
+
+        nodes = {}
+        for name, heads, seq, which in (("q", h_q, s_q, "q"), ("k", h_kv, s_kv, "kv"), ("v", h_kv, s_kv, "kv")):
+            nodes[name] = g.tensor(dim=[b, heads, seq, d], stride=[seq * heads * d, d, heads * d, 1], data_type=io)
+            ragged(nodes[name], heads * d, which)
+        vp.update({nodes["q"]: q, nodes["k"]: k, nodes["v"]: v})
+        lens = {}
+        for name, values in (("q", _THD_Q), ("kv", _THD_KV)):
+            lens[name] = g.tensor(dim=[b, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32)
+            vp[lens[name]] = torch.tensor(values, dtype=torch.int32, device="cuda").view(b, 1, 1, 1)
+        out, st = g.sdpa(
+            q=nodes["q"],
+            k=nodes["k"],
+            v=nodes["v"],
+            attn_scale=d**-0.5,
+            generate_stats=True,
+            use_padding_mask=True,
+            seq_len_q=lens["q"],
+            seq_len_kv=lens["kv"],
+            use_causal_mask_bottom_right=True,
+        )
+        out.set_output(True).set_dim([b, h_q, s_q, d]).set_stride([s_q * h_q * d, d, h_q * d, 1])
+        ragged(out, h_q * d, "q")
+        st.set_output(True).set_data_type(cudnn.data_type.FLOAT).set_dim([b, h_q, s_q, 1]).set_stride([s_q * h_q, 1, h_q, 1])
+        ragged(st, h_q, "q")
+        vp.update({out: o, st: stats})
+        g.validate()
+        g.build_operation_graph()
+        if pin:
+            g.create_execution_plan(d128_id, SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1))
+            g.select_plan(len(g.plans) - 1)
+        else:
+            g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
+        return g, vp
+
+    auto, _ = graph(pin=False)
+    assert auto.get_engine_and_knobs_at_index(0)[0] != d128_id
+    g, vp = graph(pin=True)
+    assert g.get_engine_and_knobs_at_index(g._plan_index)[0] == d128_id
+    g.build_plans()
+    ws = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for i, (qlen, klen) in enumerate(zip(_THD_Q, _THD_KV)):
+        rows, keys = slice(int(cu["q"][i]), int(cu["q"][i + 1])), slice(int(cu["kv"][i]), int(cu["kv"][i + 1]))
+        qs, ks, vs = (t[r].permute(1, 0, 2).double() for t, r in ((q, rows), (k, keys), (v, keys)))
+        scores = (qs @ ks.repeat_interleave(h_q // h_kv, 0).transpose(-1, -2)) * d**-0.5
+        scores.masked_fill_(torch.ones(qlen, klen, dtype=torch.bool, device="cuda").triu(klen - qlen + 1), -float("inf"))
+        expected = torch.softmax(scores, -1) @ vs.repeat_interleave(h_q // h_kv, 0)
+        torch.testing.assert_close(o[rows].permute(1, 0, 2).double(), expected, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(stats[rows, :, 0].t().double(), torch.logsumexp(scores, -1), atol=1e-3, rtol=1e-4)

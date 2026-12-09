@@ -6758,8 +6758,9 @@ def _sm90_specs():
                 pack_gqa_partial_d_shapes=None,
                 pack_gqas=frozenset({False}),
                 split_kv_supported=False,
-                thd=False,
-                cu_seq_len=False,
+                # The exact D128 owner serves nonpaged THD (config_sm90.D128_PINNED_ONLY keeps it pin-only); its wide geometries decline it.
+                thd=owner is _sm90_d128_owner,
+                cu_seq_len=owner is _sm90_d128_owner,
                 right_band_widening=False,
                 swa=False,
                 padded=owner in (_sm90_d128_owner, _sm90_d192_128_owner),
