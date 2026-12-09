@@ -116,3 +116,60 @@ def _permutations(ranges, rows, device):
     inverse = torch.empty_like(order)
     inverse[order] = torch.arange(rows, device=device)
     return order, inverse
+
+
+@dataclass(frozen=True)
+class _SparseRoute:
+    """Coalesced local copies and off-rank payload in collective peer order."""
+
+    kept: tuple[tuple[int, int, int, int], ...]
+    sends: tuple[tuple[int, int], ...]
+    receives: tuple[tuple[int, int], ...]
+    send_counts: tuple[int, ...]
+    receive_counts: tuple[int, ...]
+
+
+def _coalesce(ranges):
+    result = []
+    for start, end in ranges:
+        if result and result[-1][1] == start:
+            result[-1] = (result[-1][0], end)
+        else:
+            result.append((start, end))
+    return tuple(result)
+
+
+def _off_rank(ranges, counts, rank):
+    offset = 0
+    left = sum(counts[:rank])
+    right = left + counts[rank]
+    kept, moved = [], []
+    for a, b in ranges:
+        (kept if left <= offset < right else moved).append((a, b))
+        offset += b - a
+    return kept, _coalesce(moved)
+
+
+def _sparse_route(exchange):
+    rank = exchange.rank
+    kept = exchange.send_counts[rank]
+    if exchange.identity or 2 * kept < max(exchange.source_rows, exchange.target_rows) or not kept:
+        return None
+    source, sends = _off_rank(exchange.send_ranges, exchange.send_counts, rank)
+    target, receives = _off_rank(exchange.receive_ranges, exchange.receive_counts, rank)
+    # A self-transfer has the same span order on both sides. Merge adjacent
+    # copies only when both views are contiguous.
+    copies = []
+    for (a, b), (c, d) in zip(source, target):
+        if copies and copies[-1][1] == a and copies[-1][3] == c:
+            copies[-1] = (copies[-1][0], b, copies[-1][2], d)
+        else:
+            copies.append((a, b, c, d))
+    # Bound eager copy launches; fragmented permutations use the indexed path.
+    if len(copies) + len(sends) + len(receives) > 24:
+        return None
+    # This is a rank-local choice. Only the diagonal split changes, so
+    # a peer using the full permutation still agrees on every wire count.
+    sc, rc = list(exchange.send_counts), list(exchange.receive_counts)
+    sc[rank] = rc[rank] = 0
+    return _SparseRoute(tuple(copies), sends, receives, tuple(sc), tuple(rc))

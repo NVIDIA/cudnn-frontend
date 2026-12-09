@@ -104,7 +104,7 @@ def _balance_long_tails(source, work, groups, config, top_k, capacity):
     return tuple(THDRankLayout(r, tuple(sorted(parts, key=lambda s: s.token_start))) for r, parts in enumerate(spans))
 
 
-def _mixed_zigzag(source, cu, offsets, config):
+def _mixed_zigzag(source, cu, config):
     """Stripe dominant documents evenly across ranks and retain shorter source spans."""
     world = len(source)
     floor = max(config.min_chunk_tokens, config.block_size)
@@ -113,10 +113,6 @@ def _mixed_zigzag(source, cu, offsets, config):
     if not long_docs or len(long_docs) * world > 4 * (world + len(cu) - 1):
         return None
     retained = cu[-1] - sum(cu[i + 1] - cu[i] for i in long_docs)
-    # When several long documents share the pack, a full source shard of
-    # retained rows can dominate a receiver. Let suffix balancing handle it.
-    if len(long_docs) > 1 and retained > max(b - a for a, b in zip(offsets, offsets[1:])):
-        return None
     spans = [[s for s in rank.spans if s.sequence not in long_docs] for rank in source]
     for i in sorted(long_docs):
         _append_zigzag(spans, i, cu[i], cu[i + 1], config.block_size)
@@ -124,9 +120,10 @@ def _mixed_zigzag(source, cu, offsets, config):
     return name, tuple(THDRankLayout(i, tuple(sorted(parts, key=lambda s: s.token_start))) for i, parts in enumerate(spans))
 
 
-def _routing_cost(ranks, offsets, domains, payload):
+def _routing_cost(ranks, offsets, domains, payload, domain_sizes):
     # Relative penalties in candidate-equivalent units. Count the busiest endpoint
     # in each direction and aggregate traffic sharing a domain's external links.
+    kept = [0] * len(ranks)
     outgoing, incoming = [0] * len(ranks), [0] * len(ranks)
     domain_out, domain_in = defaultdict(int), defaultdict(int)
     peers_out, peers_in = [set() for _ in ranks], [set() for _ in ranks]
@@ -135,10 +132,10 @@ def _routing_cost(ranks, offsets, domains, payload):
         for span in layout.spans:
             for src, rows in _source_intersections(span, offsets):
                 if src == dst:
+                    kept[dst] += rows
                     continue
                 cross_domain = domains[src] != domains[dst]
-                # Charge one candidate per four local bytes or two per remote byte.
-                units = rows * payload * (_REMOTE_BYTE_COST if cross_domain else _LOCAL_BYTE_COST)
+                units = rows * payload
                 outgoing[src] += units
                 incoming[dst] += units
                 peers_out[src].add(dst)
@@ -148,11 +145,33 @@ def _routing_cost(ranks, offsets, domains, payload):
                     domain_in[domains[dst]] += rows * payload
     peer_count = max(map(len, peers_out + peers_in))
     if not peer_count:
-        return 0, False
-    transfer = max(max(outgoing), max(incoming), max(domain_out.values(), default=0), max(domain_in.values(), default=0))
-    # Even retained rows can be staged by a nonidentity collective.
-    staged = max(max(b - a, rank.local_tokens) for rank, a, b in zip(ranks, offsets, offsets[1:]))
-    return transfer + staged * payload / 8 + (1 << 23) + peer_count * _PEER_STARTUP, bool(domain_out)
+        return 0, 0.0
+    # Charge every endpoint for the routed payload. Model external bandwidth
+    # per participating rank in the declared domain; an uneven sender still
+    # pays the endpoint charge. Singleton (including unknown) domains share
+    # no links with peers and retain the full external penalty.
+    external = max(
+        (
+            max(domain_out.get(d, 0), domain_in.get(d, 0)) * (_REMOTE_BYTE_COST if size == 1 else 2 * _LOCAL_BYTE_COST) / size
+            for d, size in domain_sizes.items()
+        ),
+        default=0,
+    )
+    # When most rows are retained, only peer payload has to be packed; local
+    # copies use device memory bandwidth. Fragmented routes may need staging.
+    staged = transfer = 0
+    for rank, a, b, local, sent, received in zip(ranks, offsets, offsets[1:], kept, outgoing, incoming):
+        rows = max(b - a, rank.local_tokens)
+        sparse = local > 0 and 2 * local >= rows
+        # Sparse routes exchange peer rows directly or pack only the selected
+        # ranges. Dense routes permute and stage the entire shard.
+        endpoint = max(sent, received) * _LOCAL_BYTE_COST
+        transfer = max(transfer, endpoint / 2 if sparse else endpoint)
+        staged = max(staged, rows - local + local / 8 if sparse else rows)
+    # A half-pack exchange (as in global rank pairing) pays the full
+    # uncertainty margin. Scale the guard down for sparse external edges.
+    exposure = min(1.0, 2 * sum(domain_out.values()) / (offsets[-1] * payload))
+    return transfer + external + staged * payload / 8 + (1 << 23) + peer_count * _PEER_STARTUP, exposure
 
 
 def choose_layout(source, cu, offsets, domains, payload, top_k, config, capacity):
@@ -171,6 +190,7 @@ def choose_layout(source, cu, offsets, domains, payload, top_k, config, capacity
     for rank, domain in enumerate(domains):
         groups[domain].append(rank)
 
+    domain_sizes = {domain: len(peers) for domain, peers in groups.items()}
     mixed_long = len(cu) > 2 and any(b - a >= 2 * config.min_split_tokens for a, b in zip(cu, cu[1:]))
 
     def candidates():
@@ -190,52 +210,57 @@ def choose_layout(source, cu, offsets, domains, payload, top_k, config, capacity
                     return
             yield "zigzag", zigzag
 
+    # If work is already balanced between domains, require the full migration
+    # margin before adding external traffic. A skewed domain has no local
+    # way to share its excess work, so allow the smaller cross-domain margin.
+    domain_peak = max(sum(work[r] for r in group) / len(group) for group in groups.values())
+    domain_margin = 1 - migration_limit if sum(work) >= migration_limit * domain_peak * world else 0.05
     local_best = (1.0, "contiguous", source)
-    cross_best = None
+    cross_candidates = []
     single_doc_zigzag = None
     for name, ranks in candidates():
         if ranks == source or any(rank.local_tokens > capacity for rank in ranks):
             continue
         compute = max(_work(r, config.block_size, top_k) for r in ranks)
-        route, crosses_domains = _routing_cost(ranks, offsets, domains, payload)
+        route, exposure = _routing_cost(ranks, offsets, domains, payload, domain_sizes)
         cost = (compute + route) / baseline
         scores.append((name, cost))
         if cost >= migration_limit:
             continue
         if name == "zigzag" and len(cu) == 2:
-            single_doc_zigzag = (cost, name, ranks, crosses_domains)
-        if crosses_domains:
-            if cross_best is None or cost < cross_best[0]:
-                cross_best = (cost, name, ranks)
+            single_doc_zigzag = (cost, name, ranks, exposure)
+        if exposure:
+            cross_candidates.append((cost, name, ranks, exposure))
         elif cost < local_best[0]:
             local_best = (cost, name, ranks)
-    # A marginal advantage over a local alternative does not warrant inter-domain traffic.
-    chosen = cross_best if cross_best is not None and cross_best[0] < 0.95 * local_best[0] else local_best
+    chosen = local_best
+    for cost, name, ranks, exposure in cross_candidates:
+        if cost < chosen[0] and cost < (1 - domain_margin * exposure) * local_best[0]:
+            chosen = cost, name, ranks
     # Pairing retains about half a source shard. For a single document, compare
     # the extra half-shard and peer startups of canonical zigzag with mean
     # causal work. This length gate is smooth across block/shard remainders.
     # The actual layout scores still guard irregular splits and domain traffic.
     if single_doc_zigzag is not None:
-        cost, name, ranks, crosses_domains = single_doc_zigzag
-        byte_cost = _REMOTE_BYTE_COST if crosses_domains else _LOCAL_BYTE_COST
-        extra_route = cu[-1] * payload * byte_cost / (2 * world) + min(3, world - 1) * _PEER_STARTUP
-        domain_ok = not crosses_domains or cost < 0.95 * local_best[0]
+        cost, name, ranks, exposure = single_doc_zigzag
+        extra_route = cu[-1] * payload * _LOCAL_BYTE_COST / (2 * world) + min(3, world - 1) * _PEER_STARTUP
+        domain_ok = not exposure or cost < (1 - domain_margin * exposure) * local_best[0]
         if domain_ok and cost <= 1.05 * chosen[0] and extra_route <= 0.05 * sum(work) / world:
             chosen = cost, name, ranks
     # Moving only suffixes can equalize causal pair counts while leaving early
     # and late rows on different ranks. For compute-heavy mixed packs, allow
     # balanced early/late pieces the same margin reserved for migration jitter.
-    if len(groups) == 1 and chosen[1] == "long-tail":
-        candidate = _mixed_zigzag(source, cu, offsets, config)
+    if len(groups) < world and mixed_long:
+        candidate = _mixed_zigzag(source, cu, config)
         if candidate is not None:
             name, ranks = candidate
             if all(r.local_tokens <= capacity for r in ranks):
                 cost = dict(scores).get(name)
+                route, exposure = _routing_cost(ranks, offsets, domains, payload, domain_sizes)
                 if cost is None:
-                    route, _ = _routing_cost(ranks, offsets, domains, payload)
                     cost = (max(_work(r, config.block_size, top_k) for r in ranks) + route) / baseline
                     scores.append((name, cost))
                 premium = (1 - migration_limit) * sum(work) / (world * baseline)
-                if cost < migration_limit and cost <= chosen[0] + premium:
+                if cost < migration_limit and cost <= chosen[0] + premium and (not exposure or cost < (1 - domain_margin * exposure) * local_best[0]):
                     chosen = cost, name, ranks
     return THDLayoutPlan(chosen[1], chosen[2], tuple(scores))

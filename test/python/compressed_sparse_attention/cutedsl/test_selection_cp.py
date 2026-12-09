@@ -3,6 +3,7 @@
 
 from itertools import accumulate
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -10,8 +11,10 @@ import torch.distributed as dist
 
 from cudnn.ops import dsa
 from cudnn.csa.selection_cp import _exchange
+from cudnn.csa.selection_cp._heuristic import _routing_cost
 from cudnn.csa.selection_cp._layout import CsaCPSelectionPlan
-from cudnn.csa.selection_cp._planner import THDPlannerConfig
+from cudnn.csa.selection_cp._planner import THDPlannerConfig, THDRankLayout, THDSpan
+from cudnn.csa.selection_cp._routing import THDRedistributionPlan, _permutations, _sparse_route
 from cudnn.csa.selection_cp._windows import DsaSelectionPlan
 
 pytestmark = pytest.mark.L0
@@ -51,7 +54,7 @@ def test_profile_free_layout(world):
 
 @pytest.mark.parametrize(
     "domains, expected",
-    [((0,) * 8, "long-tail"), ((0, 0, 1, 1, 2, 2, 3, 3), "domain-long-tail"), ((0, 1) * 4, "contiguous")],
+    [((0,) * 8, "long-tail"), ((0, 0, 1, 1, 2, 2, 3, 3), "domain-long-tail"), ((0, 1) * 4, "long-tail")],
 )
 def test_mixed_long_tails(domains, expected):
     # Four long documents each start on a heavy rank. Uniform short documents occupy its neighbor.
@@ -67,7 +70,9 @@ def test_mixed_long_tails(domains, expected):
         assert start % 4 == end % 4 == 0 and end - start >= 1024
         src = start // 131072
         if dst != src:
-            assert lengths[doc] == 131072 and domains[dst] == domains[src]
+            assert lengths[doc] == 131072
+            if expected.startswith("domain"):
+                assert domains[dst] == domains[src]
             moved += end - start
         cursor = end
     assert cursor == cu[-1]
@@ -78,6 +83,51 @@ def test_mixed_long_tails(domains, expected):
         capped = CsaCPSelectionPlan.from_cu_seqlens(cu, policy="auto", max_tokens_per_rank=131072, **opts)
         assert max(r.local_tokens for r in capped.ranks) == 131072
         assert expected not in dict(capped.candidate_costs)
+
+
+def test_cross_domain_skew_and_fragment_floor():
+    # Both long documents are on the first node. Local balancing alone cannot
+    # distribute their causal work to the other eight ranks.
+    lengths = [262144] * 2 + [1024] * 512
+    cu = tuple(accumulate(lengths, initial=0))
+    domains = (0,) * 8 + (1,) * 8
+    opts = dict(world_size=16, top_k=512, rank_domain_ids=domains, config=THDPlannerConfig(min_chunk_tokens=1024))
+    plan = CsaCPSelectionPlan.from_cu_seqlens(cu, rank=0, **opts)
+    costs = dict(plan.candidate_costs)
+    assert costs[plan.policy] < 0.95 * min(value for name, value in costs.items() if name.startswith("domain") or name == "contiguous")
+    assert any(domains[r.rank] != domains[s.token_start // 65536] for r in plan.ranks for s in r.spans)
+    for r in plan.ranks:
+        assert r.local_tokens <= 131072
+        for s in r.spans:
+            assert s.tokens >= 1024
+            if s.sequence >= 2:
+                assert s.owner == s.token_start // 65536
+
+
+@pytest.mark.parametrize("moved, expected", [(0, 0.0), (4, 0.125), (32, 1.0)])
+def test_cross_domain_margin_scales_with_rows(moved, expected):
+    def span(start, end, owner):
+        return THDSpan(0, start, end, 0, 64, owner)
+
+    ranks = (THDRankLayout(0, (span(0, 32 - moved, 0),) if moved < 32 else ()), THDRankLayout(1, (span(32 - moved, 64, 1),)))
+    _, exposure = _routing_cost(ranks, (0, 32, 64), (0, 1), 20608, {0: 1, 1: 1})
+    assert exposure == expected
+    _, local = _routing_cost(ranks, (0, 32, 64), (0, 0), 20608, {0: 2})
+    assert local == 0
+
+
+def test_sparse_route_coalesces_only_adjacent_self_views():
+    # Source 0 retains three disjoint ranges. Two local ranges become
+    # neighbors at their destination after the remote rows move.
+    assignments = (((0, 4), (8, 12), (16, 32), (36, 40)), ((4, 8), (12, 16), (32, 36), (40, 64)))
+    ranks = tuple(THDRankLayout(r, tuple(THDSpan(0, a, b, 0, 64, r) for a, b in parts)) for r, parts in enumerate(assignments))
+    routes = [_sparse_route(THDRedistributionPlan.build(ranks, (0, 32, 64), r)) for r in range(2)]
+    assert routes[0].kept == ((0, 4, 0, 4), (8, 12, 4, 8), (16, 32, 8, 24))
+    assert routes[0].sends == ((4, 8), (12, 16))
+    assert routes[0].receives == ((24, 28),)
+    for r, route in enumerate(routes):
+        assert route.send_counts[r] == route.receive_counts[r] == 0
+        assert route.send_counts[1 - r] == routes[1 - r].receive_counts[r]
 
 
 def test_mixed_zigzag_keeps_short_source_spans():
@@ -215,6 +265,39 @@ def cp_group(tmp_path_factory):
     yield group, device
     if owned:
         dist.destroy_process_group()
+
+
+def test_sparse_and_dense_ranks_share_collective(cp_group):
+    group, device = cp_group
+    rank, world = dist.get_rank(group), dist.get_world_size(group)
+    if world < 3:
+        pytest.skip("requires three CP ranks")
+    parts = [[(0, 8), (12, 20), (24, 32), (32, 48)], [(8, 12), (20, 24), (56, 64)], [(48, 56), (64, 96)]]
+    parts.extend([[(32 * r, 32 * (r + 1))] for r in range(3, world)])
+    ranks = tuple(THDRankLayout(r, tuple(THDSpan(0, a, b, 0, 32 * world, r) for a, b in spans)) for r, spans in enumerate(parts))
+    exchange = THDRedistributionPlan.build(ranks, tuple(range(0, 32 * (world + 1), 32)), rank)
+    route = _sparse_route(exchange)
+    assert (route is None) == (rank == 1)
+    send, send_inv = _permutations(exchange.send_ranges, exchange.source_rows, device)
+    recv, recv_inv = _permutations(exchange.receive_ranges, exchange.target_rows, device)
+    plan = SimpleNamespace(
+        layout=SimpleNamespace(exchange=exchange),
+        group=group,
+        sparse_route=route,
+        send_order=send,
+        send_inverse=send_inv,
+        receive_order=recv,
+        receive_inverse=recv_inv,
+    )
+    scratch = {
+        name: torch.empty(8 * max(exchange.source_rows, exchange.target_rows), dtype=torch.uint8, device=device)
+        for name in ("sparse_source", "sparse_target", "source_staging", "target_staging")
+    }
+    rows = torch.arange(32 * rank, 32 * (rank + 1), device=device)
+    routed = rows.new_empty(exchange.target_rows)
+    _exchange(rows, routed, plan, scratch)
+    assert routed.tolist() == [v for a, b in parts[rank] for v in range(a, b)]
+    assert torch.equal(_exchange(routed, torch.empty_like(rows), plan, scratch, reverse=True), rows)
 
 
 @pytest.mark.parametrize(

@@ -645,17 +645,26 @@ For mixed packs, it also considers moving just the suffixes of long documents fr
 workload to ranks below it. Short documents stay on their source ranks. Each transfer fits the receiver's
 row capacity and moves at most the work needed by both ranks to reach the mean. The plan reports
 `long-tail` for this group-wide assignment or `domain-long-tail` for balancing within each fast domain.
-On a single declared fast domain, `long-zigzag` can pair early and late pieces of each dominant
-long document across ranks while leaving shorter spans in source order. Each new piece must meet
-the fragment floor. Auto compares this alternative with suffix balancing when one document qualifies,
-or when all remaining rows together fit in one source shard. This spreads both early and late
-queries across ranks when the extra estimated cost is small.
+With a declared fast domain, auto also considers `long-zigzag` when dominant documents can be
+striped into early/late pieces above the fragment floor. Shorter spans retain their source owners.
+Auto checks actual destination row capacity and peak work even when retained rows span several
+source shards. A small premium over the cheapest layout is allowed to distribute early and late
+queries more evenly.
 Optional `rank_domain_ids` is a host sequence of nonnegative integers in CP-group rank order. Give ranks on the
 same fast interconnect the same ID. Distinct IDs can be interleaved. Without a hint, every rank is treated
 as a separate domain. All ranks must supply the same map. The heuristic accounts for critical-rank compute,
-outgoing and incoming bytes, shared cross-domain traffic, local staging and peer count. It retains contiguous
-unless the relative score improves by more than 10%. A cross-domain candidate must also improve on the best
-admitted domain-local alternative by more than 5%.
+outgoing and incoming bytes, cross-domain payload per rank in each declared domain, staging and peer
+count. This assumes ranks can share external traffic across a domain. An endpoint carrying most of
+the payload still contributes its full traffic to the endpoint estimate. Auto requires more than
+10% estimated savings to migrate. Cross-domain candidates must also improve on the best admitted
+local layout. The extra margin increases with the fraction of rows that cross domains and reaches
+its full value when half the pack moves externally. The maximum margin is 5% for skewed domain
+loads and 10% when domain-average work is already balanced.
+
+For a rank retaining at least half of both its source and destination rows in a small number of
+contiguous ranges, selection copies retained rows locally. The collective exchanges only off-rank
+rows at that endpoint. Single contiguous peer buffers are passed as views. Forward and return
+use the same range mapping in opposite directions; every rank still joins each collective.
 
 For a single document, auto can settle on the fixed zigzag assignment as length grows.
 It compares the extra half-shard of traffic and peer startup with the mean causal work per rank.

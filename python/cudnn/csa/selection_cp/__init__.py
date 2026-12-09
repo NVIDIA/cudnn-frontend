@@ -18,7 +18,7 @@ from cudnn._torch_stream import record_streams
 from ._layout import CsaCPSelectionPlan
 from ._metadata import _range_indices, as_boundaries
 from ._planner import THDPlannerConfig
-from ._routing import _permutations
+from ._routing import _SparseRoute, _permutations, _sparse_route
 
 
 @dataclass(frozen=True)
@@ -29,6 +29,7 @@ class _Plan:
     heads: int
     dim: int
     weight_dtype: torch.dtype
+    sparse_route: _SparseRoute | None
     send_order: torch.Tensor | None
     send_inverse: torch.Tensor | None
     receive_order: torch.Tensor | None
@@ -59,7 +60,7 @@ class _Result(NamedTuple):
     scores: torch.Tensor
 
 
-def _workspace(layout, gathered_key_rows, heads, dim, weight_dtype, send_order, receive_order):
+def _workspace(layout, gathered_key_rows, heads, dim, weight_dtype, send_order, receive_order, sparse_route):
     exchange = layout.exchange
     rows, k = exchange.target_rows, layout.top_k
     specs = []
@@ -78,6 +79,13 @@ def _workspace(layout, gathered_key_rows, heads, dim, weight_dtype, send_order, 
         )
         # The same permutation is used to pack outgoing Q/W and unpack incoming IDs/scores.
         row_bytes = max(heads * dim * 2, heads * weight_dtype.itemsize, k * 4)
+        if sparse_route is not None:
+            for name, ranges, counts in (
+                ("sparse_source", sparse_route.sends, sparse_route.send_counts),
+                ("sparse_target", sparse_route.receives, sparse_route.receive_counts),
+            ):
+                if len(ranges) > 1:
+                    specs.append((name, (sum(counts) * row_bytes,), torch.uint8))
         if send_order is not None:
             specs.append(("source_staging", (exchange.source_rows * row_bytes,), torch.uint8))
         if receive_order is not None:
@@ -166,8 +174,11 @@ def prepare_selection_cp(
     if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
     exchange = layout.exchange
-    send, send_inv = _permutations(exchange.send_ranges, exchange.source_rows, device)
-    recv, recv_inv = _permutations(exchange.receive_ranges, exchange.target_rows, device)
+    sparse_route = _sparse_route(exchange)
+    send = send_inv = recv = recv_inv = None
+    if sparse_route is None:
+        send, send_inv = _permutations(exchange.send_ranges, exchange.source_rows, device)
+        recv, recv_inv = _permutations(exchange.receive_ranges, exchange.target_rows, device)
     windows = []
     gathered_key_rows = 0
     if layout.selection:
@@ -193,15 +204,53 @@ def prepare_selection_cp(
                     torch.tensor(w.candidate_offsets, device=device, dtype=torch.int64),
                 )
             )
-    buffers, size = _workspace(layout, gathered_key_rows, num_index_heads, index_head_dim, weight_dtype, send, recv)
-    return _Plan(layout, group, device, num_index_heads, index_head_dim, weight_dtype, send, send_inv, recv, recv_inv, tuple(windows), buffers, size)
+    buffers, size = _workspace(layout, gathered_key_rows, num_index_heads, index_head_dim, weight_dtype, send, recv, sparse_route)
+    return _Plan(
+        layout, group, device, num_index_heads, index_head_dim, weight_dtype, sparse_route, send, send_inv, recv, recv_inv, tuple(windows), buffers, size
+    )
 
 
 def _staging(buffer, like):
     return buffer[: like.numel() * like.element_size()].view(like.dtype).view(like.shape)
 
 
+def _wire_buffer(tensor, ranges, storage, count):
+    if not ranges:
+        return tensor[:0]
+    if len(ranges) == 1:
+        start, end = ranges[0]
+        return tensor[start:end]
+    shape = (count, *tensor.shape[1:])
+    return storage[: count * tensor.stride(0) * tensor.element_size()].view(tensor.dtype).view(shape)
+
+
+def _sparse_exchange(x, out, route, group, scratch, reverse):
+    sends, receives = route.sends, route.receives
+    sc, rc = route.send_counts, route.receive_counts
+    src, dst = "sparse_source", "sparse_target"
+    if reverse:
+        sends, receives, sc, rc, src, dst = receives, sends, rc, sc, dst, src
+    packed = _wire_buffer(x, sends, scratch.get(src), sum(sc))
+    received = _wire_buffer(out, receives, scratch.get(dst), sum(rc))
+    if len(sends) > 1:
+        torch.cat([x[a:b] for a, b in sends], out=packed)
+    for a, b, c, d in route.kept:
+        if reverse:
+            out[a:b].copy_(x[c:d])
+        else:
+            out[c:d].copy_(x[a:b])
+    dist.all_to_all_single(received, packed, list(rc), list(sc), group=group)
+    if len(receives) > 1:
+        pos = 0
+        for a, b in receives:
+            out[a:b].copy_(received[pos : pos + b - a])
+            pos += b - a
+    return out
+
+
 def _exchange(x, out, plan, scratch, reverse=False):
+    if plan.sparse_route is not None:
+        return _sparse_exchange(x, out, plan.sparse_route, plan.group, scratch, reverse)
     e = plan.layout.exchange
     if reverse:
         order, inverse = plan.receive_order, plan.send_inverse
