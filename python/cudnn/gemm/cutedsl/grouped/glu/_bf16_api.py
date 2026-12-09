@@ -587,9 +587,7 @@ class GroupedGemmGluBf16API(APIBase):
             if not math.isfinite(situ_beta2) or situ_beta2 <= 0.0:
                 raise ValueError(f"situ_beta2 must be finite and positive, got {situ_beta2}")
             if situ_beta1_val != self.situ_beta1:
-                raise ValueError(
-                    "situ_beta1 is specialized at compile time; construct and compile " f"the API with situ_beta1={situ_beta1}"
-                )
+                raise ValueError(f"situ_beta1 is specialized at compile time; construct and compile the API with situ_beta1={situ_beta1}")
 
         operands = (a_tensor, c_tensor, d_tensor, padded_offsets, alpha_tensor, b_tensor, b_ptrs, bias_tensor, prob_tensor)
         validate_once(self._validated_signatures, self.validate_live_operands, operands)
