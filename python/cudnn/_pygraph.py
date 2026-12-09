@@ -3939,6 +3939,8 @@ _STRUCTURED_OPS = {
     "block_scale_quantize": dict(
         node_type=NodeType.BLOCK_SCALE_QUANTIZE,
         inputs=("input", "group_offset"),
+        keyword_inputs=("global_scale",),
+        python_only_in_kwargs=("global_scale",),
         attrs=("block_size", "axis", "transpose"),
         outputs=("Y", "scale"),
         infer={"Y": _like("input"), "scale": _block_quant_scale_dims},

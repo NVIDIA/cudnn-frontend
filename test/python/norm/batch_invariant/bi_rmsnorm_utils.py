@@ -50,14 +50,20 @@ def qk_view(fused, first_head, heads, head_dim):
     return fused[:, first_head * head_dim : (first_head + heads) * head_dim].view(fused.shape[0], heads, head_dim)
 
 
-def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, residual=False):
+def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, residual=False, quant=None):
     """Each placement ``choose_placements(class)`` returns, among those the device launches, computes the class: at its
     scheduled grid, and at grids of 1 and 7 CTAs (or clusters) that make each walk many row groups.
 
     With ``heads`` above 1 the rows are ``heads`` per token of a fused projection, read and written through a token
     stride and a head stride; the rest of the output projection must stay untouched. With ``residual`` each row is the
     sum of a row of X and a row of a residual, which the kernel writes out too; with heads, the residual and the sum
-    are heads of projections of their own."""
+    are heads of projections of their own. With ``quant``, a key of ``BLOCK_RECIPES``, the kernel writes the FP32 Y
+    block-scale quantized (with the NVFP4 global scale 0.75) instead of Y, its scale bytes in the 128x4 layout."""
+    if quant is not None:
+        if heads > 1:
+            raise ValueError("assert_placements checks a block-scaled quantization over packed rows only")
+        _assert_block_placements(device, rows, hidden, dtype, choose_placements, quant, residual)
+        return
     from determinism_utils import assert_bitwise
 
     from cudnn.norm.batch_invariant._schedule import part_for
@@ -125,6 +131,51 @@ def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, r
                 assert torch.isnan(out[:, : 2 * hidden].float()).all(), f"placement {knobs} wrote outside the rows of Y"
                 if residual:
                     assert torch.isnan(h_out[:, :hidden].float()).all(), f"placement {knobs} wrote outside the rows of the sum"
+
+
+def _assert_block_placements(device, rows, hidden, dtype, choose_placements, recipe, residual=False):
+    """:func:`assert_placements` of a block-scaled Q, against the standalone quantizer of the exact FP32 Y; with
+    ``residual`` of the sum of X and a residual, which the kernel also writes out."""
+    from determinism_utils import assert_bitwise
+
+    from cudnn.norm.batch_invariant._schedule import part_for
+    from cudnn.norm.batch_invariant.kernel import build as build_kernel
+    from cudnn.quantize.batch_invariant.layout import sf_numel
+
+    block = BLOCK_RECIPES[recipe][0]
+    quant = block_epilogue(recipe)
+    tag = TAGS[dtype]
+    x = adversarial(rows, hidden, dtype, 41, device)
+    w = weight(hidden, dtype, 42, device)
+    r = adversarial(rows, hidden, dtype, 43, device) if residual else None
+    h_ref = add_rounded(x, r) if residual else None
+    y32, rstd_ref = exact(h_ref if residual else x, w, out_dtype=torch.float32)
+    expected = {**quantize_blocks(y32, recipe, "128x4"), "rstd": rstd_ref}
+    if residual:
+        expected["sum"] = h_ref
+    gs = torch.full((1,), 0.75, dtype=torch.float32, device=device)
+    kw = dict(residual=residual, quant=quant, store_y=False, sf_layout="128x4")
+    schedule, _ = build_kernel(rows, hidden, tag, tag, "fp32", True, device.index, **kw)
+    part, _ = part_for(device.index, schedule.cls)
+    placements = [k for k in choose_placements(schedule.cls) if k.cluster <= part.max_cluster]
+    assert len(placements) > 1
+    stream = torch.cuda.current_stream()
+    for knobs in placements:
+        sched, compiled = build_kernel(rows, hidden, tag, tag, "fp32", True, device.index, knobs, **kw)
+        for grid in (sched.grid, 1, 7):
+            q = torch.full((rows, hidden * quant.element_bits // 8), 0x5A, dtype=torch.uint8, device=device)
+            sf = torch.full((sf_numel(rows, hidden, block, "128x4"),), 0x5A, dtype=torch.uint8, device=device)
+            rstd = torch.full((rows, 1), float("nan"), dtype=torch.float32, device=device)
+            scale = gs.data_ptr() if recipe == "nvfp4" else 0
+            added, got = {}, {}
+            if residual:
+                h = torch.full((rows, hidden), float("nan"), dtype=dtype, device=device)
+                added, got = dict(residual=r.data_ptr(), h=h.data_ptr(), r_ld=hidden, h_ld=hidden), {"sum": h}
+            compiled.execute(
+                x.data_ptr(), w.data_ptr(), 0, rstd.data_ptr(), rows, hidden, hidden, EPS, grid, stream.cuda_stream,
+                q=q.data_ptr(), q_ld=hidden, scale=scale, sf=sf.data_ptr(), **added,
+            )  # fmt: skip
+            assert_bitwise({"q": q, "sf": sf, "rstd": rstd, **got}, expected, f"{recipe} placement {knobs}, grid {grid}")
 
 
 def cluster_placements(cls):
@@ -289,6 +340,302 @@ def build_add(x, residual, w, *, training=False, out_dtype=None, note=True, eps=
     return graph, run
 
 
+FP8 = {"e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}
+
+
+def fp8_buffer(shape, fmt, device, strides=None):
+    """An FP8 buffer of ``shape`` (at ``strides``) filled with NaN codes, so that bytes the kernel skips stand out."""
+    strides = list(strides) if strides is not None else _packed(shape)
+    raw = torch.empty_strided(tuple(shape), strides, dtype=torch.uint8, device=device)
+    return raw.fill_(0x7F).view(FP8[fmt])
+
+
+def build_quant(
+    x, w, *, fmt="e4m3", op="mul", leaf=torch.float32, y_output=False, residual=None, training=False, note=True, eps=EPS, override=False, q_strides=None
+):
+    """A built graph that quantizes Y per tensor to FP8, and ``run(rows=None, scale_value=0.37) -> {"q", ["y"], ["sum"],
+    ["rstd"]}`` over freshly allocated outputs, with the scale bound to a one-element tensor of ``scale_value``.
+
+    ``op`` (``"mul"``, ``"div"``, or ``"mul_rcp"``: a mul by the ``reciprocal`` of the scale) applies a one-element FP32
+    scale to Y, declared in ``leaf`` (virtual, or also an output with ``y_output``), and the op's output Q is FP8
+    ``fmt``; with ``op=None`` Y itself is declared FP8. With
+    ``residual`` the norm reads ``x + residual``, written out as the sum. Q is packed or at ``q_strides``. With
+    ``override`` the graph is built for ``x`` and ``run(rows)`` takes the leading ``rows`` entries of its first axis
+    through execute-time shape overrides of every row operand and the inverse RMS.
+    """
+    graph = cudnn.pygraph(
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        is_override_shape_enabled=override,
+    )
+    xt = graph.tensor(name="X", dim=x.size(), stride=x.stride(), data_type=x.dtype)
+    rt = ht = None
+    norm_input = xt
+    if residual is not None:
+        rt = graph.tensor(name="residual", dim=residual.size(), stride=residual.stride(), data_type=residual.dtype)
+        ht = norm_input = graph.add(a=xt, b=rt, name="residual_add")
+        ht.set_output(True).set_data_type(x.dtype)
+    scale = w.view(*([1] * (x.dim() - 1)), -1)
+    wt = graph.tensor(name="scale", dim=scale.size(), stride=scale.stride(), data_type=w.dtype)
+    eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
+    et = graph.tensor_like(eps_cpu, name="epsilon")
+    phase = cudnn.norm_forward_phase.TRAINING if training else cudnn.norm_forward_phase.INFERENCE
+    y, inv = graph.rmsnorm(name="rmsnorm", norm_forward_phase=phase, input=norm_input, scale=wt, bias=None, epsilon=et)
+    st = None
+    if op is None:
+        q = y
+    else:
+        y.set_data_type(leaf)
+        if y_output:
+            y.set_output(True).set_dim(list(x.shape)).set_stride(_packed(x.shape))
+        st = graph.tensor(name="qscale", dim=[1] * x.dim(), stride=[1] * x.dim(), data_type=torch.float32)
+        if op == "mul_rcp":
+            q = graph.mul(a=y, b=graph.reciprocal(input=st, name="qscale_rcp"), name="quantize")
+        else:
+            q = getattr(graph, op)(a=y, b=st, name="quantize")
+    q_strides = list(q_strides) if q_strides is not None else None
+    q.set_output(True).set_data_type(FP8[fmt]).set_dim(list(x.shape)).set_stride(q_strides or _packed(x.shape))
+    stats_shape = (*x.shape[:-1], 1)
+    if inv is not None:
+        inv.set_output(True).set_data_type(torch.float32).set_dim(list(stats_shape)).set_stride(_packed(stats_shape))
+    if note:
+        graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    graph.build([cudnn.heur_mode.A])
+
+    def run(rows=None, scale_value=0.37):
+        n = x.shape[0] if rows is None else rows
+        shape, stats = (n, *x.shape[1:]), (n, *stats_shape[1:])
+        rows_of = [(xt, x[:n])]
+        out = {"q": fp8_buffer(shape, fmt, x.device, q_strides)}
+        if residual is not None:
+            out["sum"] = torch.full(shape, float("nan"), dtype=x.dtype, device=x.device)
+            rows_of += [(rt, residual[:n]), (ht, out["sum"])]
+        if y_output and op is not None:
+            out["y"] = torch.full(shape, float("nan"), dtype=leaf, device=x.device)
+            rows_of.append((y, out["y"]))
+        rows_of.append((q, out["q"]))
+        if inv is not None:
+            out["rstd"] = torch.full(stats, float("nan"), dtype=torch.float32, device=x.device)
+            rows_of.append((inv, out["rstd"]))
+        pack = {t: buf for t, buf in rows_of}
+        pack.update({wt: scale, et: eps_cpu})
+        if st is not None:
+            pack[st] = torch.full((1,) * x.dim(), scale_value, dtype=torch.float32, device=x.device)
+        overrides = {}
+        if rows is not None:
+            overrides = dict(
+                override_uids=[t.get_uid() for t, _ in rows_of],
+                override_shapes=[list(buf.shape) for _, buf in rows_of],
+                override_strides=[list(buf.stride()) for _, buf in rows_of],
+            )
+        graph.execute(pack, torch.empty(graph.get_workspace_size(), dtype=torch.uint8, device=x.device), **overrides)
+        return out
+
+    return graph, run
+
+
+def quantize_tensor(leaves, fmt, op, scale_value):
+    """The per-tensor FP8 recipe of the class over ``leaves`` (fp32 values of Y in its declared dtype):
+    ``cvt.rn.satfinite(op(leaf, s))``. Saturation is a clamp to the largest finite value before the round-to-nearest-even
+    conversion, which agrees with ``satfinite`` on every value but NaN."""
+    v = leaves.float().cpu().numpy()
+    if op == "mul":
+        v = mul_rn(v, np.float32(scale_value))
+    elif op == "mul_rcp":
+        v = mul_rn(v, div_rn(np.float32(1.0), np.float32(scale_value)))
+    elif op == "div":
+        v = div_rn(v, np.float32(scale_value))
+    top = torch.finfo(FP8[fmt]).max
+    return torch.from_numpy(np.asarray(v, np.float32)).clamp(-top, top).to(FP8[fmt]).to(leaves.device)
+
+
+def exact_quant(x, w, *, fmt="e4m3", op="mul", leaf=torch.float32, y_output=False, residual=None, scale_value=0.37, training=True):
+    """What :func:`build_quant`'s ``run(scale_value=...)`` returns, from the exact model; the inverse RMS with ``training``."""
+    total = add_rounded(x, residual) if residual is not None else x
+    y, rstd = exact(total, w, out_dtype=torch.float32 if op is None else leaf)
+    out = {"q": quantize_tensor(y, fmt, op, scale_value)}
+    if training:
+        out["rstd"] = rstd
+    if residual is not None:
+        out["sum"] = total
+    if y_output and op is not None:
+        out["y"] = y
+    return out
+
+
+#: The block-scaled recipes the engine serves: elements per scale, the code dtype and the scale dtype of the graph.
+BLOCK_RECIPES = {
+    "nvfp4": (16, cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3),
+    "mxfp4": (32, cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E8M0),
+    "mxfp8": (32, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E8M0),
+}
+
+
+def block_epilogue(recipe):
+    """The class's quantization (``_spec.QuantEpilogue``) of the block-scaled graph of ``recipe``, a key of
+    ``BLOCK_RECIPES``, with a virtual FP32 Y (NVFP4 with the quantize's ``global_scale``)."""
+    from cudnn.norm.batch_invariant._spec import QuantEpilogue
+
+    fmt = "e2m1" if BLOCK_RECIPES[recipe][1] == cudnn.data_type.FP4_E2M1 else "e4m3"
+    return QuantEpilogue("nvfp4" if recipe == "nvfp4" else "mx", fmt, "gs" if recipe == "nvfp4" else "", "fp32")
+
+
+def build_block_quant(
+    x,
+    w,
+    *,
+    recipe="nvfp4",
+    global_scale=None,
+    layout="128x4",
+    leaf=torch.float32,
+    y_output=False,
+    residual=None,
+    training=False,
+    note=True,
+    eps=EPS,
+    override=False,
+):
+    """A built graph that quantizes Y by ``block_scale_quantize`` along its last axis, and ``run(rows=None, gs=0.75) ->
+    {"q", "sf", ["y"], ["sum"], ["rstd"]}`` over freshly allocated outputs filled with ``0x5A`` (so that padding the kernel
+    must zero stands out): Q as its raw bytes (``uint8``, two FP4 codes per byte), the scale bytes flat, in ``layout``
+    (``"128x4"`` or ``"linear"``).
+
+    ``recipe`` is a key of ``BLOCK_RECIPES``; with ``global_scale`` (by default, for NVFP4 alone) the quantize takes a
+    one-element FP32 ``global_scale`` bound to ``run``'s value. Y is declared ``leaf`` (virtual, or also an
+    output with ``y_output``); ``residual``, ``training`` and ``override`` are as in :func:`build_quant`. ``run(rows,
+    keep_sf=True)`` overrides every row operand but the scale bytes.
+    """
+    from cudnn.quantize.batch_invariant.layout import sf_numel
+
+    block, code_dtype, sf_dtype = BLOCK_RECIPES[recipe]
+    global_scale = recipe == "nvfp4" if global_scale is None else global_scale
+    graph = cudnn.pygraph(
+        intermediate_data_type=cudnn.data_type.FLOAT,
+        compute_data_type=cudnn.data_type.FLOAT,
+        is_override_shape_enabled=override,
+    )
+    xt = graph.tensor(name="X", dim=x.size(), stride=x.stride(), data_type=x.dtype)
+    rt = ht = None
+    norm_input = xt
+    if residual is not None:
+        rt = graph.tensor(name="residual", dim=residual.size(), stride=residual.stride(), data_type=residual.dtype)
+        ht = norm_input = graph.add(a=xt, b=rt, name="residual_add")
+        ht.set_output(True).set_data_type(x.dtype)
+    scale = w.view(*([1] * (x.dim() - 1)), -1)
+    wt = graph.tensor(name="scale", dim=scale.size(), stride=scale.stride(), data_type=w.dtype)
+    eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
+    et = graph.tensor_like(eps_cpu, name="epsilon")
+    phase = cudnn.norm_forward_phase.TRAINING if training else cudnn.norm_forward_phase.INFERENCE
+    y, inv = graph.rmsnorm(name="rmsnorm", norm_forward_phase=phase, input=norm_input, scale=wt, bias=None, epsilon=et)
+    y.set_data_type(leaf)
+    if y_output:
+        y.set_output(True).set_dim(list(x.shape)).set_stride(_packed(x.shape))
+    gt = None
+    if global_scale:
+        gt = graph.tensor(name="global_scale", dim=[1] * x.dim(), stride=[1] * x.dim(), data_type=torch.float32)
+    q, sf = graph.block_scale_quantize(y, block_size=block, global_scale=gt, name="quantize")
+    q.set_output(True).set_data_type(code_dtype)
+    sf.set_output(True).set_data_type(sf_dtype)
+    if layout == "128x4":
+        sf.set_reordering_type(cudnn.tensor_reordering.F8_128x4)
+    stats_shape = (*x.shape[:-1], 1)
+    if inv is not None:
+        inv.set_output(True).set_data_type(torch.float32).set_dim(list(stats_shape)).set_stride(_packed(stats_shape))
+    if note:
+        graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    graph.build([cudnn.heur_mode.A])
+    hidden = x.shape[-1]
+    code_bytes = hidden // 2 if code_dtype == cudnn.data_type.FP4_E2M1 else hidden
+
+    def run(rows=None, gs=0.75, keep_sf=False):
+        n = x.shape[0] if rows is None else rows
+        shape, stats = (n, *x.shape[1:]), (n, *stats_shape[1:])
+        lead = shape[:-1]
+        tokens = int(np.prod(lead))
+        out = {
+            "q": torch.full((*lead, code_bytes), 0x5A, dtype=torch.uint8, device=x.device),
+            "sf": torch.full((sf_numel(tokens, hidden, block, layout),), 0x5A, dtype=torch.uint8, device=x.device),
+        }
+        rows_of = [(xt, x[:n], shape)]
+        if residual is not None:
+            out["sum"] = torch.full(shape, float("nan"), dtype=x.dtype, device=x.device)
+            rows_of += [(rt, residual[:n], shape), (ht, out["sum"], shape)]
+        if y_output:
+            out["y"] = torch.full(shape, float("nan"), dtype=leaf, device=x.device)
+            rows_of.append((y, out["y"], shape))
+        rows_of += [(q, out["q"], shape), (sf, out["sf"], (*lead, hidden // block))]
+        if inv is not None:
+            out["rstd"] = torch.full(stats, float("nan"), dtype=torch.float32, device=x.device)
+            rows_of.append((inv, out["rstd"], stats))
+        pack = {t: buf for t, buf, _ in rows_of}
+        pack.update({wt: scale, et: eps_cpu})
+        if gt is not None:
+            pack[gt] = torch.full((1,) * x.dim(), gs, dtype=torch.float32, device=x.device)
+        overrides = {}
+        if rows is not None:
+            # With keep_sf the scale bytes keep their declared rows while the other row operands take ``rows``.
+            changed = [(t, dims) for t, _, dims in rows_of if not (keep_sf and t is sf)]
+            overrides = dict(
+                override_uids=[t.get_uid() for t, _ in changed],
+                override_shapes=[list(dims) for _, dims in changed],
+                override_strides=[_packed(dims) for _, dims in changed],
+            )
+        graph.execute(pack, torch.empty(graph.get_workspace_size(), dtype=torch.uint8, device=x.device), **overrides)
+        return out
+
+    return graph, run
+
+
+def quantize_blocks(leaves, recipe, layout, gs=0.75, global_scale=True):
+    """The block-scaled recipe of the class over ``leaves`` (Y in its declared dtype), by the standalone
+    batch-invariant quantizers (``cudnn.ops``), whose classes the fused kernel computes: ``{"q", "sf"}`` as raw bytes.
+
+    The quantizers take rows of at most 128 KiB; a block's bytes depend on its elements alone, so a wider row is
+    quantized in column slices of whole blocks, whose linear scale bytes are then laid out in ``layout``."""
+    from cudnn.quantize.batch_invariant.layout import swizzle_sf
+
+    def quantize(part, part_layout):
+        if recipe == "nvfp4":
+            q, sf = cudnn.ops.nvfp4_quantize_forward(part, gs if global_scale else 1.0, sf_layout=part_layout)
+        elif recipe == "mxfp4":
+            q, sf = cudnn.ops.mxfp4_quantize_forward(part, sf_layout=part_layout)
+        else:
+            q, sf = cudnn.ops.mxfp8_quantize_forward(part, sf_layout=part_layout)
+        return q.view(torch.uint8).reshape(part.shape[0], -1), sf.reshape(-1)
+
+    block = BLOCK_RECIPES[recipe][0]
+    hidden = leaves.shape[-1]
+    rows = leaves.reshape(-1, hidden)
+    width = 131072 // leaves.element_size()
+    if hidden <= width:
+        q, sf = quantize(rows, layout)
+        return {"q": q.reshape(*leaves.shape[:-1], -1), "sf": sf}
+    codes, scales = [], []
+    for start in range(0, hidden, width):
+        q, sf = quantize(rows[:, start : start + width].contiguous(), "linear")
+        codes.append(q)
+        scales.append(sf.view(rows.shape[0], -1))
+    sf_rows = torch.cat(scales, dim=1)
+    sf = sf_rows.reshape(-1) if layout == "linear" else swizzle_sf(sf_rows, rows.shape[0], hidden, block, layout)
+    return {"q": torch.cat(codes, dim=1).reshape(*leaves.shape[:-1], -1), "sf": sf}
+
+
+def exact_block_quant(x, w, *, recipe="nvfp4", global_scale=None, layout="128x4", leaf=torch.float32, y_output=False, residual=None, gs=0.75, training=True):
+    """What :func:`build_block_quant`'s ``run(gs=...)`` returns: the exact model of the norm, quantized by
+    :func:`quantize_blocks`; the inverse RMS with ``training``."""
+    global_scale = recipe == "nvfp4" if global_scale is None else global_scale
+    total = add_rounded(x, residual) if residual is not None else x
+    y, rstd = exact(total, w, out_dtype=leaf)
+    out = quantize_blocks(y, recipe, layout, gs, global_scale)
+    if training:
+        out["rstd"] = rstd
+    if residual is not None:
+        out["sum"] = total
+    if y_output:
+        out["y"] = y
+    return out
+
+
 def exact(x, w, out_dtype=None, eps=EPS):
     """The class's exact result: ``y`` rounded to the output dtype and fp32 ``rstd``, both on the input's device."""
     hidden = x.shape[-1]
@@ -317,11 +664,12 @@ def add_rn(a, b) -> np.ndarray:
 
 
 def mul_rn(a, b) -> np.ndarray:
-    return _f32(np.asarray(a, np.float64) * np.asarray(b, np.float64))
+    with np.errstate(over="ignore"):  # a product beyond FP32 rounds to infinity, as mul.rn does
+        return _f32(np.asarray(a, np.float64) * np.asarray(b, np.float64))
 
 
 def div_rn(a, b) -> np.ndarray:
-    with np.errstate(divide="ignore", invalid="ignore"):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         return _f32(np.asarray(a, np.float64) / np.asarray(b, np.float64))
 
 
