@@ -125,6 +125,7 @@ def _routing_cost(ranks, offsets, domains, payload, domain_sizes):
     # in each direction and aggregate traffic sharing a domain's external links.
     kept = [0] * len(ranks)
     outgoing, incoming = [0] * len(ranks), [0] * len(ranks)
+    cross_out, cross_in = [0] * len(ranks), [0] * len(ranks)
     domain_out, domain_in = defaultdict(int), defaultdict(int)
     peers_out, peers_in = [set() for _ in ranks], [set() for _ in ranks]
     for layout in ranks:
@@ -141,8 +142,10 @@ def _routing_cost(ranks, offsets, domains, payload, domain_sizes):
                 peers_out[src].add(dst)
                 peers_in[dst].add(src)
                 if cross_domain:
-                    domain_out[domains[src]] += rows * payload
-                    domain_in[domains[dst]] += rows * payload
+                    cross_out[src] += units
+                    cross_in[dst] += units
+                    domain_out[domains[src]] += units
+                    domain_in[domains[dst]] += units
     peer_count = max(map(len, peers_out + peers_in))
     if not peer_count:
         return 0, 0.0
@@ -157,6 +160,9 @@ def _routing_cost(ranks, offsets, domains, payload, domain_sizes):
         ),
         default=0,
     )
+    # A domain average can hide a single rank carrying most of the external
+    # payload. Its traffic has to pass its own endpoint in either direction.
+    external = max(external, 2 * _LOCAL_BYTE_COST * max(max(cross_out), max(cross_in)))
     # When most rows are retained, only peer payload has to be packed; local
     # copies use device memory bandwidth. Fragmented routes may need staging.
     staged = transfer = 0
@@ -168,6 +174,10 @@ def _routing_cost(ranks, offsets, domains, payload, domain_sizes):
         endpoint = max(sent, received) * _LOCAL_BYTE_COST
         transfer = max(transfer, endpoint / 2 if sparse else endpoint)
         staged = max(staged, rows - local + local / 8 if sparse else rows)
+    # An idle rank prevents group-wide batched P2P. Reserve a shard copy
+    # for staging through the split-size collective on multi-domain jobs.
+    if len(domain_sizes) > 1 and any(not sent and not received for sent, received in zip(outgoing, incoming)):
+        transfer += _LOCAL_BYTE_COST * payload * max(b - a for a, b in zip(offsets, offsets[1:]))
     # A half-pack exchange (as in global rank pairing) pays the full
     # uncertainty margin. Scale the guard down for sparse external edges.
     exposure = min(1.0, 2 * sum(domain_out.values()) / (offsets[-1] * payload))
@@ -182,13 +192,18 @@ def choose_layout(source, cu, offsets, domains, payload, top_k, config, capacity
     scores = [("contiguous", 1.0)]
     # Leave headroom for communication jitter around the short-context crossover.
     migration_limit = 0.90
-    # Even perfect compute balance could not clear the migration threshold.
-    if sum(work) >= migration_limit * baseline * world:
-        return THDLayoutPlan("contiguous", source, tuple(scores))
-
     groups = defaultdict(list)
     for rank, domain in enumerate(domains):
         groups[domain].append(rank)
+    mean_work = sum(work) / world
+    domain_peak = max(sum(work[r] for r in group) / len(group) for group in groups.values())
+    domain_skew = mean_work < migration_limit * domain_peak
+    # Mixed packs can move just a suffix. Pairing a single document on
+    # skewed domains sends entire half-shards in each direction.
+    byte_cost = _REMOTE_BYTE_COST if len(cu) == 2 and domain_skew else _LOCAL_BYTE_COST
+    copy_allowance = byte_cost * payload * max(r.local_tokens for r in source) if len(groups) > 1 else 0
+    if mean_work + copy_allowance >= migration_limit * baseline:
+        return THDLayoutPlan("contiguous", source, tuple(scores))
 
     domain_sizes = {domain: len(peers) for domain, peers in groups.items()}
     mixed_long = len(cu) > 2 and any(b - a >= 2 * config.min_split_tokens for a, b in zip(cu, cu[1:]))
@@ -213,8 +228,7 @@ def choose_layout(source, cu, offsets, domains, payload, top_k, config, capacity
     # If work is already balanced between domains, require the full migration
     # margin before adding external traffic. A skewed domain has no local
     # way to share its excess work, so allow the smaller cross-domain margin.
-    domain_peak = max(sum(work[r] for r in group) / len(group) for group in groups.values())
-    domain_margin = 1 - migration_limit if sum(work) >= migration_limit * domain_peak * world else 0.05
+    domain_margin = 0.05 if domain_skew else 1 - migration_limit
     local_best = (1.0, "contiguous", source)
     cross_candidates = []
     single_doc_zigzag = None

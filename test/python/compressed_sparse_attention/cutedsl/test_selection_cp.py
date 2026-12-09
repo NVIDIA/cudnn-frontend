@@ -85,6 +85,29 @@ def test_mixed_long_tails(domains, expected):
         assert expected not in dict(capped.candidate_costs)
 
 
+@pytest.mark.parametrize("long_first", [False, True])
+def test_multi_domain_copy_allowance(long_first):
+    lengths = ([1024] * 256 + [49152]) * 3
+    if long_first:
+        lengths.sort(reverse=True)
+    plan = CsaCPSelectionPlan.from_cu_seqlens(
+        tuple(accumulate(lengths, initial=0)),
+        rank=0,
+        world_size=16,
+        top_k=512,
+        rank_domain_ids=(0,) * 8 + (1,) * 8,
+        config=THDPlannerConfig(min_chunk_tokens=1024),
+    )
+    assert plan.exchange.identity
+    assert plan.candidate_costs == (("contiguous", 1.0),)
+
+
+@pytest.mark.parametrize("tokens, expected", [(131072, "contiguous"), (262144, "contiguous"), (524288, "rank-paired"), (1048576, "rank-paired")])
+def test_single_document_across_two_nodes(tokens, expected):
+    plan = CsaCPSelectionPlan.from_cu_seqlens((0, tokens), rank=0, world_size=16, top_k=512, rank_domain_ids=(0,) * 8 + (1,) * 8)
+    assert plan.policy == expected
+
+
 def test_cross_domain_skew_and_fragment_floor():
     # Both long documents are on the first node. Local balancing alone cannot
     # distribute their causal work to the other eight ranks.
@@ -114,6 +137,44 @@ def test_cross_domain_margin_scales_with_rows(moved, expected):
     assert exposure == expected
     _, local = _routing_cost(ranks, (0, 32, 64), (0, 0), 20608, {0: 2})
     assert local == 0
+
+
+def test_busiest_external_endpoint_has_a_cost():
+    offsets = tuple(4096 * i for i in range(9))
+    domains = (0,) * 4 + (1,) * 4
+    costs = []
+    for concentrated in (False, True):
+        ranks = [[] for _ in range(8)]
+        for src in range(8):
+            peers = (src ^ 1, src ^ 4)
+            if concentrated:
+                peers = (src ^ 4, src ^ 5) if src % 4 < 2 else (src ^ 1, src ^ 1)
+            for lo, hi, dst in ((0, 1024, peers[0]), (1024, 2048, peers[1]), (2048, 4096, src)):
+                ranks[dst].append(THDSpan(0, offsets[src] + lo, offsets[src] + hi, 0, offsets[-1], dst))
+        layouts = tuple(THDRankLayout(i, tuple(spans)) for i, spans in enumerate(ranks))
+        costs.append(_routing_cost(layouts, offsets, domains, 20608, {0: 4, 1: 4}))
+    # Identical retained rows, aggregate external bytes and maximum peer count.
+    assert costs[0][1] == costs[1][1]
+    assert costs[0][0] < costs[1][0]
+
+
+def test_idle_ranks_charge_collective_staging():
+    offsets = tuple(1024 * i for i in range(9))
+    domains = (0,) * 4 + (1,) * 4
+
+    def cost(active):
+        ranks = [[] for _ in range(8)]
+        for src in range(8):
+            start = offsets[src]
+            other = src ^ 1 if src < active else src
+            for a, b, dst in ((start, start + 512, src), (start + 512, start + 1024, other)):
+                ranks[dst].append(THDSpan(0, a, b, 0, offsets[-1], dst))
+        layouts = tuple(THDRankLayout(i, tuple(parts)) for i, parts in enumerate(ranks))
+        return _routing_cost(layouts, offsets, domains, 20608, {0: 4, 1: 4})[0]
+
+    # Same busiest endpoint, peer count and external bytes. With two active
+    # ranks the remaining six must participate in the split-size collective.
+    assert cost(2) > cost(8)
 
 
 def test_sparse_route_coalesces_only_adjacent_self_views():

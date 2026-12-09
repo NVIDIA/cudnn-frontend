@@ -654,8 +654,10 @@ Optional `rank_domain_ids` is a host sequence of nonnegative integers in CP-grou
 same fast interconnect the same ID. Distinct IDs can be interleaved. Without a hint, every rank is treated
 as a separate domain. All ranks must supply the same map. The heuristic accounts for critical-rank compute,
 outgoing and incoming bytes, cross-domain payload per rank in each declared domain, staging and peer
-count. This assumes ranks can share external traffic across a domain. An endpoint carrying most of
-the payload still contributes its full traffic to the endpoint estimate. Auto requires more than
+count. Before searching across domains, auto compares even perfect compute balance plus one shard's
+copy allowance against the source layout. Single-document pairing uses an external allowance
+when domain means are skewed. This keeps low-work packs local. The routing estimate accounts
+for shared external traffic and the busiest individual external sender or receiver. Auto requires more than
 10% estimated savings to migrate. Cross-domain candidates must also improve on the best admitted
 local layout. The extra margin increases with the fraction of rows that cross domains and reaches
 its full value when half the pack moves externally. The maximum margin is 5% for skewed domain
