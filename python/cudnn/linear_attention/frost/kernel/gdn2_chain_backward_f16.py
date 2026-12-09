@@ -41,6 +41,7 @@ from ..common.host import get_dtype
 from ..common.head_wave import head_wave_items, state_wave_items
 from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain
 from . import gdn2_bprop_f16, gdn2_bprop_summary_f16, gdn2_chain_prologue_f16, gdn2_recompute_f16, gdn2_summary_f16
+from cudnn.frost.pdl import graph_pdl_default
 
 chain_backward_cache = {}
 
@@ -285,7 +286,7 @@ def chain_backward_host(
                 active_main_count,
                 active_summary_count,
                 scheduler_all,
-            ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=True)
+            ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=graph_pdl_default())
         if cutlass.const_expr(fused_h_m):
             gdn2_summary_f16.host(
                 summary_cfg,
@@ -422,7 +423,7 @@ def chain_backward_host(
                     summary_count,
                     scheduler_series,
                     scheduler_bwd,
-                ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=True)
+                ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=graph_pdl_default())
                 wave_items = work_items_summary
                 wave_count = summary_count
             if cutlass.const_expr(series):
@@ -624,6 +625,7 @@ def build_chain_backward(
     checkpoint_head_divisor=1,
     state_head_divisor=1,
     state_wave_counts=None,
+    compile_host=None,
 ):
     """Compile (cached per static config) the chain backward launch over the buffers of one plan; ``pieces``, ``heads_out``
     and ``num_seqs`` are launch arguments.  The placeholders repeat the marks of the standalone modules' builds so every
@@ -647,7 +649,7 @@ def build_chain_backward(
     dseed_name = dtype_name(dseed.dtype) if has_dseed else "float32"
     fold_update, fold_transition, fold_seed, fold_composed = lead_buffers
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_update is not None else 0
-    key = (
+    disk_key = (
         str(q.dtype),
         str(seed_checkpoints.dtype) if coarse else "none",
         str(cu_seqlens.dtype),
@@ -659,7 +661,6 @@ def build_chain_backward(
         str(dstate0.dtype) if dstate0 is not None else "none",
         seed_name,
         dseed_name,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -692,7 +693,8 @@ def build_chain_backward(
         int(checkpoint_head_divisor),
         int(state_head_divisor),
     )
-    if key not in chain_backward_cache:
+    key = (*disk_key, int(device))
+    if compile_host is not None or key not in chain_backward_cache:
         flags = dict(
             l2norm=use_qk_l2norm,
             safe_gate=safe_gate,
@@ -787,7 +789,7 @@ def build_chain_backward(
             from_dlpack(buffer, assumed_align=4).mark_layout_dynamic(leading_dim=len(buffer.shape) - 1) if buffer is not None else None
             for buffer in post_buffers[2:]
         ]
-        chain_backward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_backward_host,
             int(unit_chunks),
             int(b_t),
@@ -895,10 +897,13 @@ def build_chain_backward(
             int(checkpoint_head_divisor),
             int(state_head_divisor),
             from_dlpack(state_wave_counts, assumed_align=4).mark_layout_dynamic() if state_wave_counts is not None else None,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn2_chain_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_backward_cache[key] = compiled
+        return compiled
     return chain_backward_cache[key]
 
 
@@ -1341,6 +1346,7 @@ def build_chain_summary_backward(
     stream,
     tail=False,
     tail_enable=None,
+    compile_host=None,
 ):
     """Compile (cached per static config) the backward summary chain launch over the buffers of one plan; ``pieces``,
     ``heads_out`` and ``num_seqs`` are launch arguments."""
@@ -1358,7 +1364,7 @@ def build_chain_summary_backward(
     seed_name = dtype_name(dstate_in.dtype) if has_seed else "float32"
     tail_name = dtype_name(dstate0.dtype)
     summary_name = dtype_name(transition.dtype) if emit_summary else "float32"
-    key = (
+    disk_key = (
         str(q.dtype),
         str(do.dtype),
         str(cu_seqlens.dtype),
@@ -1369,7 +1375,6 @@ def build_chain_summary_backward(
         seed_name,
         tail_name,
         summary_name,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1389,7 +1394,8 @@ def build_chain_summary_backward(
         bool(tail),
         tail_enable is not None,
     )
-    if key not in chain_summary_backward_cache:
+    key = (*disk_key, int(device))
+    if compile_host is not None or key not in chain_summary_backward_cache:
         flags = dict(
             l2norm=use_qk_l2norm,
             safe_gate=safe_gate,
@@ -1424,7 +1430,7 @@ def build_chain_summary_backward(
         )
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        chain_summary_backward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_summary_backward_host,
             int(unit_chunks),
             int(b_t),
@@ -1478,10 +1484,13 @@ def build_chain_summary_backward(
             ),
             cuda.CUstream(int(stream)),
             from_dlpack(tail_enable, assumed_align=16).mark_layout_dynamic() if tail_enable is not None else None,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn2_chain_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_summary_backward_cache[key] = compiled
+        return compiled
     return chain_summary_backward_cache[key]
 
 

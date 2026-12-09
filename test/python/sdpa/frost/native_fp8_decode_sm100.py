@@ -246,6 +246,35 @@ def test_native_fp8_decode_features(feature, monkeypatch):
     _assert_decode(loaded[-1], envelope=d != dv or d not in (64, 128))
 
 
+@pytest.mark.parametrize("split", [1, 4])
+@pytest.mark.parametrize("sq,group", [(1, 8), (2, 4)])
+def test_d64_paged_decode_takes_swap_ab_with_sink_and_window(sq, group, split, monkeypatch):
+    """Paged D64 decode with every live row in one eight-column unit takes the swap-AB tile without a swap-AB request,
+    on cc 10.0 and cc 10.3, with a sink and a window together (the split walks the window-clipped range)."""
+    loaded = _observe_loader(monkeypatch)
+    paged._run_graph_fp8(
+        3,
+        2 * group,
+        2,
+        64,
+        16,
+        33,
+        [513, 77, 0],
+        False,
+        in_key="e4m3",
+        out_dt=torch.bfloat16,
+        s_q=sq,
+        q_lens=[sq, 1, 0],
+        causal="bottom_right",
+        window_left=73,
+        sinks=torch.linspace(-12, 12, 2 * group, device="cuda").view(1, -1, 1, 1),
+        explicit_pack=True,
+        explicit_split=split,
+        explicit_cga=1,
+    )
+    _assert_decode(loaded[-1])
+
+
 @pytest.mark.parametrize("sq,group,cga,d", [(1, 16, 1, 128), (9, 1, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64)])
 def test_native_fp8_decode_route_boundaries(sq, group, cga, d, monkeypatch):
     loaded = _observe_loader(monkeypatch)
@@ -336,11 +365,102 @@ def test_native_fp8_decode_config():
             make_cfg_d128_fp8_decode(replace(params, **change))
 
 
-def test_native_fp8_decode_keeps_packed_g3_decline():
-    # The FP8 public row still requires a group dividing TILE_M. The native
-    # lowering must not widen graph eligibility as a side effect.
-    with pytest.raises(NotImplementedError, match="PackGQA requires h_q/h_kv to divide tile_m"):
-        paged._run_graph_fp8(3, 6, 2, 128, 16, 33, [513, 77, 0], False, s_q=2, explicit_pack=True, explicit_split=1, explicit_cga=1)
+@pytest.mark.parametrize(
+    "d,group,sq,cga,split,swap,out_dtype",
+    [
+        (128, 6, 4, 1, 4, None, torch.bfloat16),
+        (128, 3, 4, 1, 1, None, torch.float8_e4m3fn),
+        (128, 10, 8, 2, 1, None, torch.bfloat16),
+        (128, 6, 4, 2, 4, None, torch.bfloat16),
+        (128, 6, 44, 2, 2, None, torch.bfloat16),  # several Q tiles: a dead lane names the next tile's live row
+        (64, 5, 8, 1, 4, None, torch.float8_e4m3fn),
+        (128, 5, 1, 1, 4, 1, torch.bfloat16),
+        (256, 6, 4, 1, 4, None, torch.bfloat16),
+        (256, 6, 1, 1, 1, None, torch.float8_e4m3fn),
+        (256, 10, 8, 1, 2, None, torch.bfloat16),
+        (256, 6, 44, 1, 2, None, torch.bfloat16),  # three Q tiles: a dead lane names the next tile's live row
+    ],
+)
+def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, monkeypatch):
+    """A group that does not divide the 128-row tile packs whole: dead tail rows write no output, Stats or amax."""
+    if swap and torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("paged small-head swap-AB retains its SM100-only contract")
+    rubin = torch.cuda.get_device_capability() == (10, 7)
+    if rubin and d == 128 and cga != 2:
+        pytest.skip("the cc 10.7 D128 multi-Q body runs two-CTA clusters")
+    if rubin and d == 256:
+        pytest.skip("cc 10.7 packs D256 FP8 only for dividing groups")
+    loaded = _observe_loader(monkeypatch)
+    b, kh, page, pages = 3, 2, 16, 33
+    torch.manual_seed(918)
+    graph, vp, ws, buf, _ = paged._run_graph_fp8(
+        b,
+        kh * group,
+        kh,
+        d,
+        page,
+        pages,
+        [513, 77, 0],
+        False,
+        in_key="e4m3",
+        out_dt=out_dtype,
+        s_q=sq,
+        stats=True,
+        explicit_split=split,
+        explicit_pack=True,
+        explicit_cga=cga,
+        explicit_swap_ab=None if d == 256 else swap or (None if rubin else 0),
+        v_table_layout="strided",
+        q_lens=[sq, max(0, sq - 1), sq],
+        return_case=True,
+        override=True,
+    )
+    mod = loaded[-1]
+    if swap:
+        _assert_decode(mod)
+    else:
+        body = f"sm100/d128_fp8_{'multi_q' if cga == 2 or d == 64 else 'dual_kv'}"
+        body = "sm107/d128_fp8_multi_q" if rubin else "sm100/d256_fp8_single_q" if d == 256 else body
+        assert mod.__file__.endswith(f"{body}/kernel.py"), mod.__file__
+        assert mod.LIVE_Q_ROWS == (128 // group) * group
+    torch.cuda.synchronize()
+    q = buf["q"].cpu().double()
+    k, v = (buf[n].cpu().double() for n in ("k", "v"))
+    kt, vt = (buf[n].cpu().reshape(b, -1).long() for n in ("k_table", "v_table"))
+    ql, kl = (buf[n].cpu().reshape(b).tolist() for n in ("seq_q", "seq_kv"))
+    dq, dk, dv, so = (buf[n].item() for n in ("descale_q", "descale_k", "descale_v", "scale_o"))
+    ref = torch.zeros_like(q)
+    logs = torch.full((b, kh * group, sq), -torch.inf, dtype=torch.float64)
+    for bi in range(b):
+        if not ql[bi] or not kl[bi]:
+            continue
+        kk = k[kt[bi]].permute(1, 0, 2, 3).reshape(kh, -1, d)[:, : kl[bi]].repeat_interleave(group, dim=0)
+        vv = v[vt[bi]].permute(1, 0, 2, 3).reshape(kh, -1, d)[:, : kl[bi]].repeat_interleave(group, dim=0)
+        scores = q[bi, :, : ql[bi]] @ kk.transpose(-1, -2) * (d**-0.5 * dq * dk)
+        ref[bi, :, : ql[bi]] = scores.softmax(-1) @ vv * dv
+        logs[bi, :, : ql[bi]] = scores.logsumexp(-1)
+    amax = ref.abs().max().item()
+    ref = ref * so
+    got = buf["o"].cpu().double()
+    floor = (ref - ref.to(out_dtype).double()).abs().max().item()
+    tolerance = max(0.04, 3 * floor) if out_dtype == torch.float8_e4m3fn else 0.04
+    assert torch.isfinite(got).all()
+    assert (got - ref).abs().max().item() <= tolerance
+    assert abs(buf["amax_o"].item() - amax) <= 0.03
+    # The D256 body's polynomial exp2 (ex2_emulation_2) biases its row sums; its suites hold Stats to 0.01 (sdpa_fp8_d256_padding).
+    torch.testing.assert_close(buf["lse"].cpu().double().reshape_as(logs), logs, atol=0.01 if d == 256 else 6e-4, rtol=0)
+    expected = {name: buf[name].clone() for name in ("o", "lse", "amax_o")}
+    capture = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(capture):
+            graph.execute(vp, ws)
+        for name in expected:
+            buf[name].view(torch.uint8).fill_(127)
+        capture.replay()
+        for name, output in expected.items():
+            assert torch.equal(buf[name].view(torch.uint8), output.view(torch.uint8)), name
+    finally:
+        capture.reset()
 
 
 @pytest.mark.parametrize(
@@ -453,6 +573,7 @@ def check_architecture_route(monkeypatch):
     assert loaded[-1].__file__.endswith("sm100/" + expected)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("dtype_qkv,dtype_o,split", [(0, 0, 1), (1, 2, 4), (0, 3, 4), (1, 0, 1)])
 def test_native_fp8_decode_score_release(tmp_path, dtype_qkv, dtype_o, split):
     """The production score-credit address must depend on all eight TMEM words."""

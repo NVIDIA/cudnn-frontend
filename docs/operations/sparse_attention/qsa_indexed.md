@@ -6,10 +6,11 @@ for block selection, bitmap training and the backward engine.
 
 `cudnn.ops.qsa_indexed_forward` and `qsa_indexed_backward` accept packed token
 indices directly. The implementation lives in `cudnn.QSA.indexed` and shares
-QSA's attention kernels. It supports BF16
-12Q/1KV and 6Q/1KV (one KV head shared by twelve or six query heads) with head
-dimension 256 on SM100/SM103 with CuTeDSL >= 4.7 and on SM107 with
-CuTeDSL >= 4.8 (the backward needs the CUDA 13 build of the DSL).
+QSA's attention kernels. It supports BF16 and FP16 with head dimension 256
+on Blackwell SM100/SM103 and Rubin SM107. The supported Q/KV head counts are
+24Q/2KV, 12Q/1KV, and 6Q/1KV for Qwen3.8-Flash-Next, and 16Q/2KV and 8Q/1KV
+for Qwen4-35B-A3B. CuTe DSL 4.8 or newer is required. Backward requires the
+CUDA 13 build.
 
 ```python
 from cudnn.ops import qsa_indexed_forward, qsa_indexed_backward
@@ -20,7 +21,7 @@ dq, dk, dv = qsa_indexed_backward(grad_out, q, k, v, out_fp32, lse, indices, sca
 
 These explicit calls return `TupleDict` objects in the order shown. They do not
 register an autograd function. Save the original FP32 output and natural-log
-LSE; casting the BF16 output back to FP32 is insufficient. Packed documents
+LSE; casting the BF16 or FP16 output back to FP32 is insufficient. Packed documents
 reach the backward through `cu_seqlens` (int32 `[B + 1]` prefix sums) and
 `max_seq_len` with `selection_mode="causal_topk"` (below). Without `cu_seqlens`
 the rows are one sequence, which stays exact for packed documents but serves
@@ -28,21 +29,35 @@ only the first document on the dense prefix path.
 
 | Tensor | Shape | Dtype |
 |---|---|---|
-| Q, output, grad_out, dQ | `[T, Hq, 256]` | BF16 |
-| K, V, dK, dV | `[T, 1, 256]` | BF16 |
+| Q, output, grad_out, dQ | `[T, Hq, 256]` | BF16 or FP16 |
+| K, V, dK, dV | `[Tk, Hkv, 256]` | Same as Q |
 | indices | `[T, W]` | int32 |
 | out_fp32 | `[T, Hq, 256]` | FP32 |
 | lse | `[Hq, T]` | FP32 |
 
-`Hq` is 12 or 6. All tensors are contiguous on one CUDA device. Data tensors
-require 16-byte alignment; indices and LSE require four-byte alignment. `T > 0`
-and `T * Hq * 256 <= INT32_MAX`. Scale is a finite host scalar.
+`Hq` / `Hkv` is 24 / 2, 12 / 1 or 6 / 1. All tensors are contiguous on one CUDA device. Data tensors
+require 16-byte alignment; indices and LSE require four-byte alignment. `T > 0`,
+`Tk >= T` and `Tk * Hq * 256 <= INT32_MAX`. `Tk` equals `T` unless the queries
+sit behind longer K/V (below). Scale is a finite host scalar.
+
+## Queries behind keys
+
+K/V may hold more rows than Q (`Tk > T`, SM100 and SM103). The queries are then
+the last `T` rows of the K/V: query `i` sits at key position `Q0 + i`, with
+`Q0 = Tk - T`. This is the attention of a contiguous context-parallel shard
+whose documents began on earlier ranks: its queries over the K/V gathered from
+those ranks. Indices, causal bounds, `cu_seqlens` and `max_seq_len` are key
+positions and describe the K/V rows. `dk` and `dv` cover all `Tk` rows; a key
+no query selects gets zero. The result equals the call that puts the queries
+behind `Q0` query rows without indices, with zero upstream gradient, and the
+backward does no work for those rows: the dense prefix, the sparse windows and
+the dQ accumulator are sized by the queries. SM107 rejects `Tk != T`.
 
 `W` is a positive multiple of four, at most 2052. Each four-slot group describes
 one distinct complete block: `[start, start+1, start+2, start+3]`, or four `-1`
 padding slots. A partial causal tail is a consecutive prefix followed by `-1`.
 Valid tokens are absolute packed token IDs, belong to the query's document,
-and never exceed the query's absolute token ID. A tail begins at the document's
+and never exceed the query's key position. A tail begins at the document's
 own block origin; packed document starts need not be divisible by four. Groups
 may appear in any order and padding groups may occur between selected groups.
 Groups must not overlap or repeat within a row. These device-value relationships
@@ -104,12 +119,12 @@ the following stricter input contract; it is never inferred from tensor shapes:
   are available, the tail occupies the last four slots. Invalid tail slots
   and all unused slots are `-1`.
 - Packed inputs require `cu_seqlens`: contiguous device int32 prefix sums
-  `[B + 1]`, starting at zero, ending at `T`, and nondecreasing. Empty documents
+  `[B + 1]`, starting at zero, ending at `Tk`, and nondecreasing. Empty documents
   and document starts not divisible by four are supported. Indices use
   absolute packed token IDs; block origins restart at each document boundary.
-  Without `cu_seqlens`, all `T` tokens are one document.
-- Optional `max_seq_len` is a host integer in `[1, T]` bounding every document
-  length. It defaults to `T`. A bound below the 22528-token dense crossover
+  Without `cu_seqlens`, all `Tk` tokens are one document.
+- Optional `max_seq_len` is a host integer in `[1, Tk]` bounding every document
+  length. It defaults to `Tk`. A bound below the 22528-token dense crossover
   plans no sparse path, so the workspace is smaller and no sparse launches run.
   Every document of every replay must respect this bound. The kernel
   rereads device `cu_seqlens` on replay; boundaries are not cached.
@@ -126,7 +141,7 @@ backward engine described in QSA ([docs](/operations/sparse_attention/qsa), [Git
 which also describes `deterministic` and gives the record
 and workspace sizing.
 
-The 12Q/1KV and 6Q/1KV backward requires the **CUDA 13 CuTeDSL compiler** in
+The backward (every head geometry) requires the **CUDA 13 CuTeDSL compiler** in
 addition to the CuTeDSL versions and architectures above. A CUDA 13 PyTorch
 build alone does not establish the DSL compiler version; unsupported compiler
 builds are rejected before kernel compilation.

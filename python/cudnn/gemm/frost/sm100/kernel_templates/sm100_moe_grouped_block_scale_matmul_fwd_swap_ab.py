@@ -41,6 +41,7 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor
 from cutlass.cute.runtime import make_fake_stream
 from cuda.bindings import driver as _cuda
+from cudnn.frost.pdl import graph_pdl_default
 
 # @@INJECT_TILE_CONSTANTS@@
 
@@ -73,7 +74,7 @@ SCHED_STAGES = 2
 SCHED_BCAST_STAGES = 2
 SCHED_SLOT_WORDS = 8
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 EPI_SMEM_STAGES = 2
 EPI_SYNC_BAR_ID = 1
 TMEM_ALLOC_BARRIER_ID = 2
@@ -453,6 +454,9 @@ def _kernel(
     first_token_arr = cutlass.make_array_view(first_token_offset)
 
     if warp_idx == scheduler_warp_id:
+        if cutlass.const_expr(USE_PDL):
+            # Before the ticket claim and the offset reads: the counter's zero and the offsets are earlier launches' writes.
+            nvvm.griddepcontrol("wait")
         if cutlass.const_expr(not moe_combine_swap_bulk_enabled):
             nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
         full_warp_mask = 0xFFFFFFFF
@@ -1924,6 +1928,12 @@ def _kernel(
             nvvm.tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)
             if elect_one:
                 nvvm.mbarrier_arrive(tmem_dealloc_mbar_ptr)
+        # @@TMA_STORE_ONLY:BEGIN@@
+        # Up to EPI_SMEM_STAGES - 1 store groups can still be reading smem_d here:
+        # wait for them before this warp returns and the CTA can exit.
+        if warp_idx == 0:
+            nvvm.cp_async_bulk_wait_group(0, read=True)
+        # @@TMA_STORE_ONLY:END@@
 
     if warp_idx == unused_warp_id:
         if cutlass.const_expr(not moe_combine_swap_bulk_enabled):

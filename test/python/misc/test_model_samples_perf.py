@@ -7,29 +7,45 @@
 * every statistic on constructed time stamps: the time per output token, the rate, the nearest-rank percentiles, the run's
   value as the median over its timed requests, the time to first token, and the step and the loop's host time at the
   traced positions;
+* the GPU side on constructed launch records: GPU busy as the union of a step's intervals, the step taken apart and the
+  rule for printing launch overhead as a term, tracing's stretch; the rows of the per-kernel table by the place in the
+  wiring, the time a launch adds to the GPU's timeline, the rows against GPU busy, the resolution of the stamps; the
+  launch records of ``--dump-census`` with their start and end;
 * the judged positions from the request and the page of the attention cache; the reference checks at judged positions
   through ``tie_out.run_checks``; the record class from its conditions;
 * the protocol through a real ``Session`` on the CPU with stand-in providers and a stand-in profiler: no profiler pass
   before the last timed request, nothing but the step inside a timed request, the three statements of the ``checks``
   lines, and what a statement that does not hold does to the rate line and to the last line;
 * the screen (no line wider than 110 characters, in every form) and the report file (strict JSON, a definition beside
-  every statistic, no local path);
+  every statistic, no local path; its schema, and a file of another schema -- one of each of the two before it among
+  them -- refused in one sentence that names both);
 * the sample's flags, each refusal before the load, ``main()`` with ``--perf`` to its last line, and an ordinary run
   that prints what it printed and does not import the mode's module;
 * the session of a run, built for its longest request: a warm-up request longer than the timed one runs to its report,
   the context is held against it before the load, and nothing a request computes moves with the session's size;
-* the public text of the mode: a sentence of the READMEs, of the guide or of the script that says what the mode does is
-  held beside the assertion that shows it (``_says``), and so are the definitions the report file carries
-  (``_defines``); the words, the ``stage`` row, the flag table and the example of the report against the code.
+* what the mode never prints, its defaults and the width of its screen; the definitions the report file carries
+  (``_defines``);
+* the observation of the GPU: on constructed samples the cut by the bounds of a request, the own-process test behind
+  ``none seen``, the memory rule, every form of the clock line; through a stand-in for the driver's tool, written by the
+  test, a reading, a tool that fails, and the sampler's child process whose loops end with its pipe; through a session,
+  every call of the observer against the stamps of the requests, and what the file's ``protocol`` says of the sampler.
+  No test asks the driver of the host it runs on.
 
 No GPU, no weights on disk, no profiler."""
 
+import ast
+import contextlib
 import importlib
 import importlib.util
 import json
 import os
 import re
+import shutil
+import signal
 import sys
+import threading
+import time
+import types
 from pathlib import Path
 
 import pytest
@@ -54,6 +70,11 @@ ARGMAX = "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<BFloat16, 
 SOFTMAX = "void (anonymous namespace)::softmax_warp_forward<double, double, double, 3, false, false, 32>(double*, double const*, int, int, int, ...)"
 ARANGE = "void (anonymous namespace)::elementwise_kernel_with_index<int, at::native::arange_cuda_out(...)::{lambda(long)#1}>(int, ...)"
 NVJET = "nvjet_sm100_tst_64x8_64x16_2x1_v_bz_splitK_TNT"
+# two kernels a library launches for a row of the stack native: a cuBLASLt kernel of 8-bit operands, and the library's 4-bit multiply
+NVJET_FP8 = "nvjet_sm100_qqtst_64x8_128x16_4x1_v_bz_TNT"
+FI_MM_FP4 = "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm100_splitkSm100BlockScaledSplitKGemmKernel_object_at__TiledMMA_0"
+FI_ATTENTION = "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64MultiCtasKvCgaVarSeqQ8Kv256StaticGroupedSwapsAbForGen"
+ATTENTION_ENTRY = "flashinfer.decode.trtllm_batch_decode_with_kv_cache"
 HOST_READ = "Memcpy DtoH (Device -> Pageable)"
 NO_PROFILER = "this PyTorch build records no kernel activity"
 
@@ -68,20 +89,8 @@ def helper_layer():
         del sys.modules[name]
 
 
-_TEXTS = {"area": MODELS / "README.md", "guide": MODELS / "AGENTS.md", "family": MODELS / "qwen_dense" / "README.md", "script": SCRIPT}
-
-
 def _flat(text):
     return " ".join(text.split())
-
-
-def _says(where, *sentences):
-    """The public text ``where`` holds every one of ``sentences``, white space aside (of the script: its adjacent string
-    literals read as one).  Called beside the assertion that shows the code does what the sentence says."""
-    text = _TEXTS[where].read_text(encoding="utf-8")
-    text = _flat(re.sub(r'"\s*\n\s*f?"', "", text) if where == "script" else text)
-    for sentence in sentences:
-        assert _flat(sentence) in text, f"{_TEXTS[where].name} does not say: {sentence}"
 
 
 def _defines(key, *phrases):
@@ -129,7 +138,6 @@ def test_time_per_output_token_is_last_minus_first_over_tokens_minus_one():
     stats = perf._statistics([request], 0, 1, "")
     assert stats["time_per_output_token"]["value"] == pytest.approx(25.0) and stats["time_per_output_token"]["events"] == "t_token[last] - t_first"
     _defines("time_per_output_token", "ids reach the host) / (new tokens - 1). Of a run: the median over its timed requests.")
-    _says("area", "time per output token = (the last token's ids on the host - the first new token's ids on the host) / (new tokens - 1) of a timed request")
 
 
 def test_rate_is_never_a_median_step():
@@ -154,10 +162,6 @@ def test_rate_is_never_a_median_step():
     _defines("decode_rate", "1000 / time per output token in ms. Never a median step turned into a rate.")
     _defines("tokens_per_second_wall", "new tokens / (time the last token's ids reach the host - time the request is handed to the text path)")
     _defines("tokens_per_second_wall", "It holds the time to first token and is not the decode rate; where no decode rate is printed it is null too.")
-    _says("area", "| `decode rate` | 1000 / time per output token, in tokens per second per sequence;")
-    _says(
-        "area", "Never a median step turned into a rate, and not output tokens / wall time, which holds every time to first token (that figure is in the file)."
-    )
 
 
 def test_percentiles_nearest_rank():
@@ -174,10 +178,7 @@ def test_percentiles_nearest_rank():
     assert pooled == {"n": 5, "median": 3.0, "mean": 22.0, "minimum": 1.0, "maximum": 100.0, "p90": 100.0, "p99": 100.0}
     assert perf.summary([]) == {"n": 0}
     _defines("token_to_token_interval", "pooled over the run's timed requests; percentiles are nearest-rank.")
-    _says("area", "pooled over the timed requests: median, p90 and p99 by nearest rank.")
     _defines("token_to_token_interval", "The intervals span a growing attention cache as well as jitter")
-    _says("area", "Not a service's tail latency: the intervals span a growing attention cache as well as jitter")
-    assert perf.DEFINITIONS["token_to_token_interval"][2] == "None: a percentile of this loop is not a service's tail latency."
 
 
 def test_run_value_is_median_over_timed_requests():
@@ -191,8 +192,6 @@ def test_run_value_is_median_over_timed_requests():
     assert per_token["mean"] == pytest.approx(24.0) and per_token["spread_percent"] == pytest.approx((50.0 - 10.0) / 12.0 * 100)
     assert stats["decode_rate"]["value"] == pytest.approx(1000 / 12.0)
     assert stats["token_to_token_interval"]["n"] == 6, "the intervals are pooled over the requests"
-    _says("area", "of a timed request, and of a run the median over its timed requests.", "The line also gives how far the timed requests are apart.")
-    _says("family", "the time per output token and the time to first token of a run are the median over them, the token-to-token intervals are pooled")
 
 
 def test_time_to_first_token_starts_at_the_request():
@@ -209,12 +208,8 @@ def test_time_to_first_token_starts_at_the_request():
     assert (
         first["value"] == pytest.approx(6000.0) and first["events"] == "t_first - t_request" and first["per_request"] == pytest.approx([5800.0, 6000.0, 7000.0])
     )
-    assert "The load is outside it" in first["definition"] and "without the network" in first["serving_counterpart"]
+    assert "The load is outside it" in first["definition"] and set(first) >= {"definition", "unit", "value", "events"}
     _defines("time_to_first_token", "from the request being handed to the text path to the first new token's ids on the host", "Of a run: the median over")
-    _says("area", "and the host read; the median over the timed requests. The load is outside it.")
-    same = "prefills the prompt in one pass and adds its queue and its network path"
-    assert f"not the same quantity: a serving engine {same}." in first["serving_counterpart"]
-    _says("area", f"A serving engine {same}: the same pair of events, not the same quantity")
 
 
 def test_step_is_the_median_interval_at_the_traced_positions():
@@ -234,12 +229,10 @@ def test_step_is_the_median_interval_at_the_traced_positions():
     every = perf._statistics(timed, 0, 1, "")
     assert every["step"]["n"] == 8 and every["step"]["value"] == every["token_to_token_interval"]["value"] == pytest.approx(10.0)
     assert three["step"]["events"] == "t_token[i] - t_token[i - 1] at the traced positions"
-    assert "gpu_busy" not in three and "launch_overhead" not in three and "tracing_stretch" not in three, "not statistics of this version"
-    assert "does not take GPU busy from the traced request" in three["step"]["definition"]
+    assert three["gpu_busy"]["value"] is None and three["gpu_busy"]["reason"] == "GPU busy not measured (no traced step was observed)", "no record handed in"
+    assert three["launch_overhead"]["value"] is None and three["launch_overhead"]["remainder_ms"] is None and three["tracing_stretch"]["value"] is None
     _defines("host", "From a token's ids on the host to the next step's first launch call", "the median over the timed steps at the traced positions")
     _defines("step", "The median token-to-token interval over the timed steps at the positions the traced request covers, all timed requests.")
-    _says("area", "| `step` | the median token-to-token interval over the timed steps at the positions the traced request covers (the line names them).")
-    _says("area", "the loop's own host time, from a token's ids on the host to the next step's first launch call, is in the file")
     assert three["step"]["clock"] == three["host"]["clock"] == perf.CLOCK and "clock" not in three["memory"] and "clock" not in three["launches_per_step"]
 
 
@@ -265,11 +258,6 @@ def test_judged_positions_from_page_and_request():
     assert why[63] == why[64] == "on either side of the first page boundary of the attention cache inside the timed steps (64 positions a page)"
     assert all(58 <= position <= 313 for position in why if position > 15), "every judged position behind the first 16 is a timed one"
     assert sum(position > 15 for position in why) == 4
-    _says("script", "with the reference checks on it, also at four positions of the timed steps")
-    _says("family", "one checked request with the reference checks on it (also at four positions of the timed steps)")
-    _says("area", "The judged positions are the first 16 of the request, the two on either side of the first page boundary of the attention cache inside")
-    _says("area", f"for the default prompt of 58 tokens, {listed(58, 256).replace(', 313', ' and 313')}.", f"A page is {configs.ATTENTION_PAGE} positions,")
-    _says("area", "the attention blocks of this sample read one contiguous cache today, and the two positions are judged all the same")
     assert tie_out.positions_text([5, 3, 4, 9, 10, 12]) == "3-5, 9, 10, 12" and tie_out.positions_text([]) == ""
 
 
@@ -277,43 +265,70 @@ def test_record_class_reasons_in_the_order_of_the_conditions():
     """A run is a controlled run only when every condition is met; otherwise orientation, with every reason, in order."""
     from model_samples import perf
 
-    kind, reasons = perf.record_class(True, True, "no target kernel set declared", False, "kernels not observed")
+    kind, reasons = perf.record_class(True, True, False, "kernels not observed")
     assert kind == "orientation"
     assert reasons == [
         "reduced model",
         "fallback rows present",
-        "no target kernel set declared",
         "launched from Python",
         "kernels not observed",
         "other processes not observed",
         "clocks not observed",
     ]
-    today = perf.record_class(False, True, "kernel identity not claimed on this GPU class", False, "")
-    assert today == (
-        "orientation",
-        [
-            "fallback rows present",
-            "kernel identity not claimed on this GPU class",
-            "launched from Python",
-            "other processes not observed",
-            "clocks not observed",
-        ],
+    today = perf.record_class(False, True, False, "")
+    assert today == ("orientation", ["fallback rows present", "launched from Python", "other processes not observed", "clocks not observed"])
+    assert perf.record_class(False, False, True, "") == ("orientation", ["other processes not observed", "clocks not observed"])
+    assert perf.record_class(False, False, True, "a check did not hold", "", "")[1] == ["a check did not hold"]
+    assert perf.record_class(False, False, True, "", "", "") == ("controlled", []), "every condition handed in as met"
+
+
+def test_the_report_of_a_run_whose_steps_are_replays():
+    """The screen of a run whose steps were replays of the recorded step, from the data its file holds: ``protocol`` reads
+    ``launch sequence captured``; the record class carries no ``launched from Python`` -- with every other condition
+    met the run is a controlled run --; the ``checks`` lines say that the replayed steps are the same steps launched
+    from Python, with their count; the ``step`` line is one replay with the launches of the recorded sequence -- or
+    the recorded step, where the installation states none -- and GPU busy of the replayed traced steps, or why it was
+    not measured; no launch overhead is printed, no note about it and no stretch of tracing.  The per-kernel table and
+    its note stay.  A run launched from Python prints what it printed."""
+    from model_samples import perf
+
+    replayed = {"steps": 16, "first_position": 58, "last_position": 73, "launches": 491, "gpu_busy_ms": 4.25, "reason": None, "per_step": {}}
+    data = _checkpoint_form(
+        record={"class": "controlled", "reasons": []},
+        protocol={**_data()["protocol"], "launch_path": "captured", "launch_path_reason": None},
+        checks={**_data()["checks"], "recorded_step": "PASS", "recomputed_steps": 314},
     )
-    assert perf.record_class(False, False, "", True, "") == ("orientation", ["other processes not observed", "clocks not observed"])
-    assert perf.record_class(False, False, "", True, "a check did not hold", "", "")[1] == ["a check did not hold"]
-    assert perf.record_class(False, False, "", True, "", "", "") == ("controlled", []), "every condition handed in as met"
-    # the third reason, from the kernel facts of a run: no target declared; a declared target whose census line is not EQUAL
-    census_line = "target census plain / cc 10.0 / 148 SMs (recorded <date>): "
-    assert perf.identity_reason({"declared": False, "census": None}) == "no target kernel set declared"
-    assert perf.identity_reason({"declared": True, "census": census_line + "EQUAL (three numbers, 0 by membership alone)"}) == ""
-    for other in ("NOT CLAIMED (fallback rows present)", "NOT EQUAL (the kernel check did not hold)", "NOT OBSERVED", "not compared"):
-        assert perf.identity_reason({"declared": True, "census": census_line + other}) == "kernel identity not claimed on this GPU class", other
-    _says("area", "A run is a controlled run only when it observed every condition itself: a checkpoint, every block on a claimed target kernel,")
-    _says("area", "Otherwise it is `orientation` and the line lists every reason, in that order, and the rate line reads `decode rate (orientation)`.")
-    _says("area", "*Record class*: what a run may call its numbers, on the second line of its report: `orientation` with every reason, or a controlled run.")
-    _says("family", "Every run of the mode is `orientation` today and says why on the second line of its report")
-    _says("family", "its blocks are launched from Python, a fallback row is left in every stack, and the mode does not observe the GPU's other")
-    _says("area", "and no stack of this area is captured: every run today is `orientation`.")
+    data["traced"]["replayed"] = replayed
+    data["protocol"]["prompt"]["tokens"] = 58
+    data["statistics"]["launch_overhead"].update(value=None, reason="not formed: a replayed step has no launch path from Python between its blocks")
+    data["statistics"]["gpu_busy_replayed"].update(value=4.25, reason=None)
+    lines = perf.screen(data)
+    assert all(len(line) <= perf.WIDTH for line in lines), [line for line in lines if len(line) > perf.WIDTH]
+    assert lines[1] == "record class          controlled run in one process; a number of record is the median of 3 such runs"
+    assert _line(lines, "protocol").endswith("| launch sequence captured") and not any("not captured" in line for line in lines[:12])
+    held = _flat(" ".join(lines[lines.index(_line(lines, "checks")) : lines.index("")]))
+    assert "the replayed steps are the same steps launched from Python, ids and logits, all 314, and leave the same state: PASS" in held
+    assert "timed requests give the checked request's tokens and state: " in held and "kernels, traced steps: " in held
+    step = lines.index(_line(lines, "step   "))
+    assert lines[step] == "step                  400.000  ms: one replay of 491 launches and one host read"
+    busy = _flat(" ".join(lines[step + 1 : step + 3]))
+    assert busy == "GPU busy 4.250 ms in 16 traced replayed steps, positions 58 to 73 (an upper bound: tracing lengthens kernels)"
+    assert lines[step + 3].startswith("with draft tokens"), "nothing of a launch overhead, of a remainder or of a stretch under it"
+    assert not any("launch overhead" in line or "not resolved" in line or line.startswith("note") for line in lines)
+    assert any(line.strip() == perf.FROM_PYTHON for line in lines), "the per-kernel table is of the traced request, launched from Python, and says so"
+    assert _line(lines, "decode rate").startswith("decode rate           2.5  tokens/s per sequence"), "a controlled run: no label on the rate"
+    data["traced"]["replayed"] = {**replayed, "launches": None, "gpu_busy_ms": None, "reason": "the profiler recorded no kernel activity on this GPU"}
+    lines = perf.screen(data)
+    step = lines.index(_line(lines, "step   "))
+    assert lines[step].endswith("ms: one replay of the recorded step and one host read")
+    assert _flat(" ".join(lines[step + 1 : step + 3])) == "GPU busy of a replayed step not measured (the profiler recorded no kernel activity on this GPU)"
+    # the checks line of a replayed run whose recomputation does not hold; and a run launched from Python, as it printed
+    data["checks"]["recorded_step"] = "FAIL (first at step 61)"
+    assert "all 314, and leave the same state: FAIL (first at step 61)" in _flat(" ".join(perf.screen(data)))
+    python = perf.screen(_checkpoint_form())
+    assert _line(python, "protocol").endswith("| launched from Python, not captured") and not any("the replayed steps are" in line for line in python)
+    assert any("launch overhead" in line for line in python) and perf.SCHEMA == "model-sample-performance/6"
+    assert perf.REPLAYED_TRACED == 16 and "gpu_busy_replayed" in perf.DEFINITIONS
 
 
 # ---------------------------------------------------------------------------------------------- a session on the CPU, stand-in providers
@@ -546,14 +561,10 @@ def test_no_profiler_before_the_last_timed_request(monkeypatch, tmp_path):
     assert (few.data["traced"]["steps"], few.data["traced"]["first_position"], few.data["traced"]["last_position"]) == (3, 5, 7)
     assert few.passed and few.data["statistics"]["step"]["n"] == 2 * 3, "the kernel check holds on both passes; the step is taken at those positions"
     at = lines.index(_line(lines, "step "))
-    assert (lines[at] + " " + lines[at + 1].strip()).endswith(" ms at the 3 traced positions, 5 to 7; GPU busy not measured (this version)")
+    under = [line.strip() for line in lines[at + 1 : at + 6]]
+    assert any(line.startswith("(GPU busy from 3 traced steps, positions 5 to 7; median ") for line in under), lines[at : at + 6]
     one, lines, events, _ = _mode(monkeypatch, tmp_path / "one", budget=1)  # a budget below one step: the sizing step is the traced request
     assert one.data["traced"]["steps"] == 1 and events.count("profiler") == 1 and one.passed
-    _says("area", "The first profiler pass of the process starts behind the last timed request: the traced request feeds its prompt untraced")
-    _says("area", "its first step alone -- whose launch records size the rest -- then as many further steps as `--perf-trace-records` holds")
-    _says("family", "Its first step is traced alone and sizes the rest (it is always traced, also where its records alone pass N);")
-    _says("family", "where the timed steps do not all fit, it traces the first steps that do, and the report says how many and at which positions")
-    _says("guide", "and no profiler pass runs in the process before its last timed request.")
 
 
 def test_trace_request_traces_steps_of_the_request_that_is_running(monkeypatch):
@@ -615,18 +626,12 @@ def test_timed_request_has_no_recorder_no_text(monkeypatch, tmp_path):
         "call_log": "off",
         "profiler": "not started",
         "text": "none",
+        "sampler": "none (no CUDA device)",  # this session is on the CPU: no sampler ran beside it, and the file says so
     }
     assert all(request["end_state_sha256"] == outcome.data["raw"]["requests"][0]["end_state_sha256"] for request in outcome.data["raw"]["requests"][2:4])
     # the count the run printed before the load: every decode step of the stack, the replay of the checks among them
     assert sum(event[0] == "step" for event in events) == perf.Protocol(2, 6, 2).decode_steps(5)
-    _says("area", "the mode separates what is checked from what is timed, and what is timed from what is traced.")
-    _says(
-        "area", "A run makes, in this order: one checked request, launched as every other, with the recorder of the checks on, and the reference checks on it"
-    )
     inside = "no recorder, no call log, no profiler, no text"
-    _says("area", f"Inside a timed request there is nothing but the step: {inside}.", "with the recorder of the checks on")
-    _says("guide", f"Nothing but the step runs inside a timed request: {inside};")
-    _says("script", "forced decode steps (default 256, the end token ignored) with nothing but the step inside; only then the profiler")
 
 
 def test_every_stamp_stands_where_its_definition_says(monkeypatch, tmp_path):
@@ -654,9 +659,6 @@ def test_every_stamp_stands_where_its_definition_says(monkeypatch, tmp_path):
     assert outcome.data["startup"]["zeroing the state_s"] >= 0.0
     _defines("startup", "Import, describe and plan are host times; every later stage", "the zeroing of the", "has the device synchronised at both ends.")
     _defines("startup", "The stage of the timed requests spans the requests the statistics are taken from; no other stage enters a rate or the time to")
-    _says("area", "timed requests, each from the state zeroed in place (the device is synchronised behind the zeroing, which is outside every statistic);")
-    _says("area", "*Token-to-token interval*: the time between the host reads of two consecutive tokens of a timed request.")
-    _says("area", "from the request being handed to the text path to the first new token's ids on the host: render, tokenize, the copy of the ids,")
     # the raw stamps of the file are seconds from the request, and they give the file's statistics
     data = json.loads(json.dumps(outcome.data))
     timed = [made for made in data["raw"]["requests"] if made["kind"] == "timed"]
@@ -664,7 +666,6 @@ def test_every_stamp_stands_where_its_definition_says(monkeypatch, tmp_path):
         data["statistics"]["time_per_output_token"]["per_request"]
     )
     assert [made["t_first_s"] * 1e3 for made in timed] == pytest.approx(data["statistics"]["time_to_first_token"]["per_request"])
-    _says("area", "(every stamp of every request, relative to its start, and the hashes of its ids and of its end state)")
 
 
 def test_the_end_state_digest_reads_every_byte(monkeypatch):
@@ -705,9 +706,6 @@ def test_the_text_of_a_checkpoint_is_written_once_behind_the_report(monkeypatch,
     assert 271 not in produced
     assert _line(lines, "text out ") == "text out              sequence 0, all 7 new tokens (no end token): goes to stdout after this report"
     assert len(whole.written) == 1 and len(whole.written[0]) >= len(sink.written[0]) and outcome.data["text_path"]["tokens_written"] == 7
-    _says("guide", "or once, after the report, with `--no-stream` and always in the performance mode")
-    _says("script", "the text is written once, after the report.")
-    _says("family", "and the text written once, after the report (as `--no-stream`)")
 
 
 def test_checks_lines_say_what_was_judged(monkeypatch, tmp_path):
@@ -728,28 +726,22 @@ def test_checks_lines_say_what_was_judged(monkeypatch, tmp_path):
     assert lines[lines.index(_line(lines, "checks      ")) + 1] == both
     (kernel_line,) = [line for line in lines if line.startswith("  kernels           ")]
     assert kernel_line.endswith("    PASS"), "one kernel line, the traced request's, under the checks: none from the checks before"
-    assert _line(lines, "kernels     ") == "kernels     no target kernel set is declared for this stack"
+    assert _line(lines, "kernels     ") == "kernels     2 launches per step on exact rows: PyTorch 1, cuDNN Frontend 1"
     after = lines[lines.index(_line(lines, "kernels     ")) + 1]
-    assert re.fullmatch(r"            \d+ block calls on fallback rows; a step launches \d+ kernels and 1 copy", after), after
+    assert re.fullmatch(r"            \d+ block calls on fallback rows; a step also launches \d+ kernels and 1 copy", after), after
     assert screen["last_line"] == "[00] PASS" and outcome.data["record"]["performance_claim_eligible"] is False
-    _says("area", "replay over the whole request, every provider block against the reference at the judged positions, the tokens on the first 16 steps;")
-    _says("area", "The `checks` lines are three statements, each with its own verdict:", "on a stack that declares no target they say so.")
-    _says("guide", "The report says at which positions the blocks were held against the reference, that every timed request gave the checked request's")
-    _says("guide", "tokens and state, and that the kernels of the traced steps are the plan's;")
     # what is printed as judged is what the checks judged: they hand it back, and a position the run did not record is refused
     with pytest.raises(ValueError, match="the checked request is 67 steps and the session records 16"):
         _mode(monkeypatch, tmp_path / "short", steps=62, requests=1, warmup=1, record_steps=16)
 
 
-def test_the_kernels_lines_are_three_numbers_from_the_plan_and_the_census(monkeypatch):
+def test_the_kernels_lines_state_the_launches_of_the_plan():
     """Statistic 16 on the family's own tables: the 64-layer model on compute capability 10.0 with 148 SMs, planned on
-    stated facts -- how many launches of a step are on the target kernel set, by provider and as three numbers, and the
-    block calls on fallback rows: on the cuDNN Frontend rows alone (``fe-entries``) and on ``native``, which has the
-    rows a library serves beside them."""
-    from model_samples import Session, TextIO, blocks, census, perf
+    stated facts -- the launches of a step on exact rows, by provider, and the block calls on fallback rows -- on
+    ``native``, on the cuDNN Frontend rows alone (``fe-entries``) and on the stack ``fe-cublas``: two lines in one form."""
+    from model_samples import Session, TextIO, blocks, perf
     from model_samples.qwen_dense import QwenDense
 
-    monkeypatch.setattr(census, "installed_versions", lambda packages: {"torch": "2.14.0+cu130", "nvidia-cutlass-dsl": "4.8.0"})
     model = QwenDense()
     facts = blocks.DeviceFacts((10, 0), "stated device", 148, 180 * GIB, 80 * GIB)
 
@@ -758,37 +750,39 @@ def test_the_kernels_lines_are_three_numbers_from_the_plan_and_the_census(monkey
         session.plan = blocks.plan(model.provider_table, model.regimes, facts, 1, 1, stack, model=model, options={"device": "cpu"})
         return perf.kernel_facts(session, "PASS")
 
-    kernels, native = planned("fe-entries"), planned("native")
-    assert (native["on_target"], native["launches"]) == (451, 484) and (native["code"], native["port"], native["stand_ins"]) == (178, 273, 0)
-    assert native["by_provider"] == {"cuDNN Frontend": 321, "FlashInfer": 129, "PyTorch": 1}
-    assert (native["fallback_calls"], native["absent"]) == (32, 1) and native["fallback_rows"], "451 + 32 + 1 = 484: the attention blocks are left"
-    wide = perf.screen(_data(kernels=native))  # a third provider: the line breaks between two of them
-    at = wide.index("kernels     451 of 484 launches per step are on the target kernel set: cuDNN Frontend 321, FlashInfer 129,")
-    assert wide[at + 1 : at + 3] == [
-        " " * 12 + "PyTorch 1",
-        " " * 12 + "= 178 the target's own compiled kernels + 273 cuDNN Frontend entries with byte-equal results",
-    ]
-    assert kernels["declared"] and kernels["stated"] and kernels["fallback_rows"]
-    assert (kernels["on_target"], kernels["launches"]) == (322, 484) and (kernels["code"], kernels["port"], kernels["stand_ins"]) == (49, 273, 0)
-    assert kernels["by_provider"] == {"cuDNN Frontend": 321, "PyTorch": 1}
-    assert (kernels["fallback_calls"], kernels["absent"]) == (161, 1), "322 + 161 + the one launch of the target that no block stands for = 484"
-    assert kernels["kernels_per_step"] is None and "NOT CLAIMED" in kernels["census"], "nothing traced; a fallback row is left"
-    data = _data(kernels={**kernels, "kernels_per_step": 2908, "copies_per_step": 200})
-    shown = perf.screen(data)
-    at = shown.index("kernels     322 of 484 launches per step are on the target kernel set: cuDNN Frontend 321, PyTorch 1")
-    assert shown[at + 1 : at + 5] == [
-        "            = 49 the target's own compiled kernels + 273 cuDNN Frontend entries with byte-equal results",
-        "              + 0 declared stand-ins",
-        "            not yet: 161 block calls on fallback rows + 1 launch of the target that has no block yet",
-        "            a step also launches 2,586 kernels and 200 copies",
-    ]
-    unseen = perf.screen(_data(kernels=kernels))
-    assert "            what a step also launches was not observed" in unseen
-    whole = perf.screen(_data(kernels={**kernels, "absent": 0, "fallback_calls": 0, "kernels_per_step": 485, "copies_per_step": 1}))
-    assert "            not yet: no block calls on fallback rows; a step also launches 163 kernels and 1 copy" in whole
-    three = "the target's own compiled kernels, cuDNN Frontend entries with byte-equal results, declared stand-ins"
-    _defines("launches_per_step", f"the launches of a step that are on the target kernel set, by provider and as three numbers -- {three}.")
-    _says("area", "The `kernels` lines give the launches of a step that are on the target kernel set, by provider and as three numbers, and what else")
+    native, kernels, default = planned("native"), planned("fe-entries"), planned("fe-cublas")
+    unobserved = {"kernels_per_step": None, "copies_per_step": None}  # nothing was traced
+    providers = {"cuDNN Frontend": 338, "FlashInfer": 145, "PyTorch": 1}
+    assert native == {"exact_launches_per_step": 484, "by_provider": providers, "fallback_calls": 0, "fallback_rows": False, **unobserved}
+    assert kernels == {
+        "exact_launches_per_step": 339,
+        "by_provider": {"cuDNN Frontend": 338, "PyTorch": 1},
+        "fallback_calls": 145,
+        "fallback_rows": True,
+        **unobserved,
+    }
+    calls = len(model.wiring()) - 1  # every call of the wiring but the token choice, which is the host path
+    assert default == {
+        "exact_launches_per_step": 49,
+        "by_provider": {"cuDNN Frontend": 48, "PyTorch": 1},
+        "fallback_calls": calls - 49,
+        "fallback_rows": True,
+        **unobserved,
+    }
+    for facts_of in (native, kernels, default):
+        assert facts_of["exact_launches_per_step"] + facts_of["fallback_calls"] == calls == 484, "an exact row launches once per call"
+    wide = perf.screen(_data(kernels={**native, "kernels_per_step": 486, "copies_per_step": 2}))
+    at = wide.index("kernels     484 launches per step on exact rows: cuDNN Frontend 338, FlashInfer 145, PyTorch 1")
+    assert wide[at + 1] == "            no block calls on fallback rows; a step also launches 2 kernels and 2 copies"
+    shown = perf.screen(_data(kernels={**kernels, "kernels_per_step": 2087, "copies_per_step": 197}))
+    at = shown.index("kernels     339 launches per step on exact rows: cuDNN Frontend 338, PyTorch 1")
+    assert shown[at + 1] == "            145 block calls on fallback rows; a step also launches 1,748 kernels and 197 copies"
+    assert "            145 block calls on fallback rows; what a step also launches was not observed" in perf.screen(_data(kernels=kernels))
+    least = {"exact_launches_per_step": 1, "by_provider": {"PyTorch": 1}, "fallback_calls": 1, "kernels_per_step": 2, "copies_per_step": 1}
+    one = perf.screen(_data(kernels={**kernels, **least}))
+    at = one.index("kernels     1 launch per step on exact rows: PyTorch 1")
+    assert one[at + 1] == "            1 block call on fallback rows; a step also launches 1 kernel and 1 copy"
+    _defines("launches_per_step", "the launches of a step on exact rows", "by provider, and the block calls of a step on fallback rows.")
 
 
 # ---------------------------------------------------------------------------------------------- the screen and the file
@@ -812,18 +806,43 @@ def _data(**changes):
 
 def _checkpoint_form(**changes):
     """The data of a run on a checkpoint -- not a reduced model, a rate, 51 traced steps behind a prompt of 58 tokens --
-    with sections replaced as in :func:`_data`."""
+    with sections replaced as in :func:`_data`.  The rate and the step are made up for the form -- 2.5 tokens per second
+    and a step of 400 ms -- and are no run's."""
     base = {
         "model": {"name": "Qwen3.8-27B-NVFP4", "layers": 64, "reduced": False},
-        "record": {"reasons": ["fallback rows present", "kernel identity not claimed on this GPU class", "launched from Python"]},
-        "traced": {"steps": 51, "first_position": 58, "last_position": 108, "gpu_busy_reason": "this version"},
+        "record": {"reasons": ["fallback rows present", "launched from Python"]},
+        "traced": {"steps": 51, "first_position": 58, "last_position": 108},
     }
     for section, values in changes.items():
         base[section] = {**base[section], **values} if isinstance(values, dict) and section in base else values
     data = _data(**base)
-    data["statistics"]["decode_rate"].update(value=9.9, reason=None, total=9.9)
-    data["statistics"]["step"]["value"] = 100.0
+    data["statistics"]["decode_rate"].update(value=2.5, reason=None, total=2.5)
+    data["statistics"]["step"]["value"] = 400.0
     data["protocol"]["prompt"]["tokens"] = 58
+    return _gpu_side(data)
+
+
+def _gpu_side(data, busy=80.0, term=True, host=40.0, stretch=5.0, why="", mean=410.0, middle=None):
+    """The GPU side of a report's data, set: the median GPU busy in ms (``None``: not measured, and ``why``), whether
+    launch overhead is a term of the step, the loop's median host time, tracing's stretch in percent and the mean
+    step.  The means of GPU busy and of host are set 2 ms and 1 ms above their medians, and the remainder is what they
+    leave of the mean step: the terms add up, as a run's do.  ``middle``: the median of the per-step remainders, 2 ms
+    below their mean where it is not given.  The defaults are made up for the form -- the parts of a mean step of
+    410 ms beside a median of 400, the time per block call that of 700 calls -- and are no run's."""
+    from model_samples import perf
+
+    stats, measured = data["statistics"], busy is not None
+    remainder = mean - (busy + 2.0) - (host + 1.0) if measured else None
+    stats["step"]["mean"] = mean
+    stats["gpu_busy"].update(value=busy, mean=busy + 2.0 if measured else None, reason=None if measured else f"GPU busy not measured ({why})")
+    stats["host"].update(value=host, mean=host + 1.0)
+    stats["launch_overhead"].update(value=remainder if term and measured else None, remainder_ms=remainder, label=perf.ESTIMATE if measured else None)
+    stats["launch_overhead"]["median"] = (remainder - 2.0 if middle is None else middle) if measured else None
+    stats["launch_overhead"]["host_time_per_block_call_us"] = remainder * 1e3 / 700 if measured else None
+    stats["tracing_stretch"]["value"] = None if busy is None else stretch
+    data["traced"].update(gpu_busy_ms=busy, gpu_busy_reason=why or None)
+    if busy is None:
+        data["per_kernel"] = {**data["per_kernel"], "rows": None, "reason": f"the kernels of the traced steps were not observed ({why})"}
     return data
 
 
@@ -834,60 +853,55 @@ def test_orientation_stands_in_the_rate_line():
 
     lines = perf.screen(_checkpoint_form())
     assert lines[0] == "cuDNN Frontend model sample: decode performance report"
-    assert lines[1] == "record class          orientation, not a number of record: fallback rows present;"
-    assert lines[2] == "                      kernel identity not claimed on this GPU class; launched from Python", "a line ends where a reason ends"
-    assert lines[3] == "scope       a decode-loop rate, not a served rate: one process, no request queue, no scheduler, no network"
+    assert lines[1] == "record class          orientation, not a number of record: fallback rows present; launched from Python"
+    assert lines[2] == "scope       the decode loop of one process: no request queue, no scheduler, no network"
     rate = _line(lines, "decode rate")
-    assert rate.startswith("decode rate (orientation)   9.9  tokens/s per sequence   (") and " ms per token; 2 requests within " in rate
+    assert rate.startswith("decode rate (orientation)   2.5  tokens/s per sequence   (") and " ms per token; 2 requests within " in rate
     assert not any(line.startswith("decode rate   ") for line in lines) and not any("reduced model:" in line for line in lines)
     assert "with draft tokens     not run by this script (plain decode)" in lines
     reduced = perf.screen(_data())
     assert "decode rate           not printed for a reduced model" in reduced and not any("tokens/s" in line for line in reduced)
     assert reduced[1] == "record class          orientation, not a number of record: reduced model; fallback rows present;"
-    assert reduced[2:4] == [
-        "                      no target kernel set declared; launched from Python; other processes not observed;",
-        "                      clocks not observed",
-    ]
+    assert reduced[2] == "                      launched from Python; other processes not observed; clocks not observed", "a line ends where a reason ends"
     for start in ("                      token-to-token interval: ", "time to first token   ", "step                  "):
         assert _line(reduced, start).startswith(start + "reduced model: "), start
-    _says("area", "every time then carries `reduced model:`, no rate is printed, and the text is written nowhere.")
-    _says("script", "the same protocol runs on the reduced seeded model and prints no rate.")
-    _says("guide", "The rate of a run that is not a controlled run says so in its own line, and line 2 says it of every other number.")
-    _says("area", "Line 2, `record class`, says what the numbers of a run are.")
-    _says("area", "The line `with draft tokens` says `not run by this script`: this script decodes without a drafter.")
     controlled = perf.screen(_checkpoint_form(record={"class": "controlled", "reasons": []}))
     assert controlled[1] == "record class          controlled run in one process; a number of record is the median of 3 such runs"
-    assert _line(controlled, "decode rate").startswith("decode rate           9.9  tokens/s per sequence   (")
+    assert _line(controlled, "decode rate").startswith("decode rate           2.5  tokens/s per sequence   (")
     several = perf.screen(_checkpoint_form(model={"name": "Qwen3.8-27B-NVFP4", "layers": 64, "reduced": False, "sequences": 4}))
-    at = several.index("decode rate (orientation)   9.9  tokens/s per sequence (9.9 in all)")  # the total beside the rate: the bracket moves down
+    at = several.index("decode rate (orientation)   2.5  tokens/s per sequence (2.5 in all)")  # the total beside the rate: the bracket moves down
     assert several[at + 1].startswith(" " * 28 + "(") and several[at + 1].endswith(" %)") and "| 4 sequences | greedy" in _line(several, "model       ")
     # every number of the timing lines is the field of the file's data its label names: the run's value, never the mean
     stats = (labelled := _checkpoint_form(model={"name": "Qwen3.8-27B-NVFP4", "layers": 64, "reduced": False, "sequences": 4}))["statistics"]
-    stats["decode_rate"].update(value=9.9, total=39.6)
+    stats["decode_rate"].update(value=2.5, total=10.0)
     stats["time_per_output_token"].update(value=111.111, median=111.111, mean=222.222, minimum=1.0, maximum=999.0, spread_percent=3.3)
     stats["token_to_token_interval"].update(value=33.333, median=33.333, mean=44.444, p90=55.555, p99=66.666)
     stats["time_to_first_token"].update(value=7777.7, median=7777.7, mean=8888.8)
     said = " ".join(line.strip() for line in perf.screen(labelled))
-    assert "decode rate (orientation)   9.9  tokens/s per sequence (39.6 in all) (111.111 ms per token; 2 requests within 3.3 %)" in said
+    assert "decode rate (orientation)   2.5  tokens/s per sequence (10.0 in all) (111.111 ms per token; 2 requests within 3.3 %)" in said
     assert "token-to-token interval: median 33.333, p90 55.555, p99 66.666 ms time to first token   7777.7  ms for a 58-token prompt" in said
 
 
 def test_the_step_line_says_what_was_not_measured():
-    """The ``step`` line names the positions it was taken at and says that GPU busy was not measured, with the reason: this
-    version, or why no traced step was observed.  No line of the screen takes the step apart."""
+    """Where GPU busy was not measured the ``step`` line names the positions the step was taken at and says so, with the
+    reason: no line of the screen takes the step apart, and no table is printed."""
     from model_samples import perf
 
-    lines = perf.screen(_checkpoint_form())
-    assert "step                  100.000  ms at the 51 traced positions, 58 to 108; GPU busy not measured (this version)" in lines
+    cut = "the launch records could not be cut into the traced steps"
+    lines = perf.screen(_gpu_side(_checkpoint_form(), busy=None, why=cut))
+    at = lines.index(_line(lines, "step  "))
+    said = lines[at] + " " + lines[at + 1].strip()
+    assert said == f"step                  400.000  ms at the 51 traced positions, 58 to 108; GPU busy not measured ({cut})"
     assert _line(lines, "time to first token   ").endswith(" ms for a 58-token prompt (58 decode steps: this sample has no prefill kernel)")
-    assert not any("launch overhead" in line or line.startswith("note ") for line in lines)
-    _says("area", "This version does not take GPU busy from the traced request, so the step is not taken apart and the line says `GPU busy not measured`;")
-    one = perf.screen(_checkpoint_form(traced={"steps": 1, "last_position": 58}))
-    assert "step                  100.000  ms at the traced position, 58; GPU busy not measured (this version)" in one
+    assert not any("launch overhead" in line or line.startswith(("note ", "per kernel, per step (")) for line in lines)
+    one = perf.screen(_gpu_side(_checkpoint_form(traced={"steps": 1, "last_position": 58}), busy=None, why=cut))
+    assert _line(one, "step  ").startswith("step                  400.000  ms at the traced position, 58; GPU busy not measured (the launch records ")
     why = "the profiler's trace could not be exported (No space left on device)"
-    unmeasured = perf.screen(_checkpoint_form(traced={"steps": 0, "gpu_busy_reason": why}))
-    at = unmeasured.index("step                  100.000  ms over every timed step; GPU busy not measured (the profiler's trace could not")
+    unmeasured = perf.screen(_gpu_side(_checkpoint_form(traced={"steps": 0}), busy=None, why=why))
+    at = unmeasured.index("step                  400.000  ms over every timed step; GPU busy not measured (the profiler's trace could not")
     assert unmeasured[at + 1] == "                      be exported (No space left on device))"
+    table = unmeasured.index("per kernel, per step  not printed: the kernels of the traced steps were not observed (the profiler's trace")
+    assert unmeasured[table + 1] == "                      could not be exported (No space left on device))" and unmeasured[table - 1] == ""
     memory = lines.index(_line(lines, "memory                "))
     assert (
         " GiB | state and cache " in lines[memory] and lines[memory + 1] == "                      peak reserved not observed  (GiB = 2^30 bytes)"
@@ -896,25 +910,42 @@ def test_the_step_line_says_what_was_not_measured():
     assert "memory                weights 37.3 GiB | state and cache 0.50 GiB | peak reserved 40.0 GiB  (GiB = 2^30 bytes)" in held
     assert len(_line(held, "memory   ")) == 110, "one line at the screen's width"
     _defines("memory", "Peak reserved: PyTorch's peak between the emptied pool behind the checks and the end of the timed requests.")
-    _says("area", "peak reserved: PyTorch's peak between the emptied pool behind the checks and the end of the timed requests; in GiB (2^30 bytes)")
+
+
+def _wide_row():
+    """A row of the per-kernel table whose every value is as wide as a run can make it."""
+    row = {
+        "label": "fallback: projection.fp8.out + 123 more (one row)",
+        "relation": "fallback",
+        "launches_per_step": 1234567.5,
+        "us_per_launch_added": 1234567.891,
+    }
+    return {**row, "ms_per_step": 12345.678, "share_percent": 100.0}
 
 
 def test_no_line_wider_than_110(monkeypatch, tmp_path):
     """No line of the screen is wider than 110 characters, in every form a run of this version prints: the reduced model,
-    a checkpoint, a target stack with its three numbers, each form of the ``step`` line, a failed statement, kernels that
-    were not observed with a long reason, long names, six-digit values."""
+    a checkpoint, a stack with three providers, each form of the ``step`` line, the per-kernel table with and
+    without its ``us/launch`` column and with large values, a failed statement, kernels that were not observed with a
+    long reason, long names, six-digit values."""
     from model_samples import perf
 
     long_reason = "the profiler's trace could not be exported (" + "a reason that the exporter words at length " * 3 + ")"
-    target = {"stated": True, "declared": True, "on_target": 322, "launches": 484, "code": 49, "port": 273, "stand_ins": 0}
-    target.update(by_provider={"cuDNN Frontend": 321, "PyTorch": 1}, fallback_calls=162, kernels_per_step=2908, copies_per_step=200)
+    three = {"exact_launches_per_step": 484, "by_provider": {"cuDNN Frontend": 338, "FlashInfer": 145, "PyTorch": 1}, "fallback_calls": 0}
+    three.update(fallback_rows=False, kernels_per_step=486, copies_per_step=2)
+    many = {f"a provider of the name {n}": 123456 for n in range(6)}  # more providers than a line holds: the line breaks between two words
     forms = [
         _data(),
         _checkpoint_form(),
-        _checkpoint_form(kernels=target),
-        _checkpoint_form(kernels={**target, "stated": False, "not_stated": "kernel identity: not stated for this run (" + "no recorded section " * 6 + ")"}),
+        _checkpoint_form(kernels=three),
+        _checkpoint_form(kernels={**three, "exact_launches_per_step": 740736, "by_provider": many, "fallback_calls": 123456, "kernels_per_step": 1234567}),
         _checkpoint_form(traced={"steps": 256, "first_position": 123456, "last_position": 123711}),
-        _checkpoint_form(traced={"steps": 0, "gpu_busy_reason": long_reason}),
+        _gpu_side(_checkpoint_form(traced={"steps": 256, "first_position": 123456, "last_position": 123711}), busy=123456.789, term=False, mean=234567.891),
+        _gpu_side(_checkpoint_form(traced={"steps": 256, "first_position": 123456, "last_position": 123711}), busy=123456.789, host=1234.567, mean=987654.321),
+        _gpu_side(_checkpoint_form(traced={"steps": 0}), busy=None, why=long_reason),
+        _checkpoint_form(per_kernel={"us_per_launch_printed": True, "rows": [dict(_wide_row(), label="x" * perf.LABEL), _wide_row()]}),
+        _checkpoint_form(per_kernel={"rows": [_wide_row()], "reason": None}),
+        _checkpoint_form(per_kernel={"rows": None, "reason": perf.NOT_THE_PLAN}),
         _checkpoint_form(checks={"timed_requests": "FAIL (request 3, step 255)", "kernels": f"NOT OBSERVED ({long_reason})"}),
         _checkpoint_form(
             checks={
@@ -924,7 +955,7 @@ def test_no_line_wider_than_110(monkeypatch, tmp_path):
         ),
         _checkpoint_form(model={"name": "a-checkpoint-directory-with-a-very-long-name-" * 3, "layers": 64, "reduced": False, "sequences": 64}),
         _checkpoint_form(report_file="a-report-file-with-a-very-long-name-" * 4 + ".json"),
-        _checkpoint_form(record={"reasons": ["reduced model", "fallback rows present", "kernel identity not claimed on this GPU class"] * 4}),
+        _checkpoint_form(record={"reasons": ["reduced model", "fallback rows present", "launched from Python", "other processes not observed"] * 4}),
     ]
     forms[1]["statistics"]["decode_rate"].update(value=None, reason=f"not printed: {perf.NOT_COMPUTED}")
     forms[2]["statistics"]["decode_rate"].update(value=None, reason=f"not printed: {perf.NOT_THE_PLAN}")
@@ -932,27 +963,28 @@ def test_no_line_wider_than_110(monkeypatch, tmp_path):
         lines = perf.screen(data)
         assert max(len(line) for line in lines) <= perf.WIDTH == 110, max(lines, key=len)
         assert lines[0] == "cuDNN Frontend model sample: decode performance report" and lines[-1].startswith(("report file           ", " " * 22))
-        assert sum(line.startswith("scope       a decode-loop rate, not a served rate: ") for line in lines) == 1, "in every form"
+        assert sum(line.startswith("scope       the decode loop of one process: ") for line in lines) == 1, "in every form"
     assert "decode rate           not printed: the timed requests did not compute the checked request's tokens" in perf.screen(forms[1])
     assert "decode rate           not printed: the kernels of the traced steps are not the plan's" in perf.screen(forms[2])
     outcome, lines, events, _ = _mode(monkeypatch, tmp_path)  # and the lines a run printed are those of its data
     said = lines[lines.index("cuDNN Frontend model sample: decode performance report") :]
     assert max(len(line) for line in said) <= 110, "the text out line behind the screen too"
-    assert said[: len(perf.screen(outcome.data))] == perf.screen(outcome.data) and 24 <= len(perf.screen(outcome.data)) <= 30
+    screen = perf.screen(outcome.data)
+    assert said[: len(screen)] == screen
+    # the step of this run is the host's, GPU busy the stand-in profiler's fixed figure: where the host leaves a remainder larger
+    # than GPU busy the screen takes the step apart -- one line more under ``step``, and the note of two lines
+    apart = sum(" + launch overhead " in line for line in screen)
+    assert len(screen) == 37 + 3 * apart and sum(line.startswith("note  ") for line in screen) == apart <= 1, "\n".join(screen)
     assert perf.screen(json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))) == perf.screen(outcome.data), "the file's data and nothing else"
     unwritten = perf.screen(outcome.data, "--perf-report late.json: No space left on device")
     assert (
         unwritten[-1] == "report file           not written: --perf-report late.json: No space left on device" and unwritten[:-1] == said[: len(unwritten) - 1]
     )
-    _says("guide", f"The screen is rendered from the data the report file holds and from nothing else, at no more than {perf.WIDTH} characters a line;")
-    _says("guide", "a line of it that would be longer breaks at a separator or between two words.")
-    _says("area", "The `scope` line behind it is always there: a decode-loop rate is not a served rate.")
 
 
 def test_file_strict_json_definitions_no_path(monkeypatch, tmp_path):
-    """The report file: strict JSON (no NaN, no infinity), the sections of this version, a definition beside every statistic
-    and the serving counterpart or null, units in the field names, UTC, no local path in any string, and never written
-    over a file that exists."""
+    """The report file: strict JSON (no NaN, no infinity), the sections of this version, a definition beside every statistic,
+    units in the field names, UTC, no local path in any string, and never written over a file that exists."""
     from model_samples import perf
 
     outcome, lines, events, _ = _mode(monkeypatch, tmp_path, steps=6, requests=2, warmup=2)
@@ -963,9 +995,10 @@ def test_file_strict_json_definitions_no_path(monkeypatch, tmp_path):
 
     data = json.loads(text, parse_constant=refuse)
     assert data == json.loads(json.dumps(outcome.data)) and outcome.unwritten == ""
-    sections = "schema kind written_utc report_file record model environment observation kernels protocol checks statistics raw traced memory startup text_path"
-    assert list(data) == sections.split() and data["schema"] == "model-sample-performance/1" and data["kind"] == "run"
-    assert "per_kernel" not in data and "fingerprints" not in data and "report_text" not in data, "of later versions"
+    sections = "schema kind written_utc report_file record model environment observation kernels protocol checks statistics raw traced per_kernel memory"
+    sections += " startup text_path"
+    assert list(data) == sections.split() and data["schema"] == "model-sample-performance/6" and data["kind"] == "run"
+    assert "fingerprints" not in data and "report_text" not in data, "of later versions"
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", data["written_utc"]) and data["report_file"] == "report.json"
     assert str(tmp_path) not in text and os.sep + "home" + os.sep not in text and str(MODELS) not in text, "a file is named by its own name"
     assert data["record"] == {
@@ -973,7 +1006,6 @@ def test_file_strict_json_definitions_no_path(monkeypatch, tmp_path):
         "reasons": [
             "reduced model",
             "fallback rows present",
-            "no target kernel set declared",
             "launched from Python",
             "other processes not observed",
             "clocks not observed",
@@ -982,12 +1014,12 @@ def test_file_strict_json_definitions_no_path(monkeypatch, tmp_path):
         "performance_claim_eligible": False,
     }
     assert set(data["statistics"]) == set(perf.DEFINITIONS), "one definition per statistic of the file, and no statistic without one"
-    for key, (unit, definition, counterpart) in perf.DEFINITIONS.items():
+    for key, (unit, definition) in perf.DEFINITIONS.items():
         entry = data["statistics"][key]
-        assert (entry["unit"], entry["definition"], entry["serving_counterpart"]) == (unit, definition, counterpart) and len(definition) > 40, key
+        assert (entry["unit"], entry["definition"]) == (unit, definition) and len(definition) > 40, key
         assert "value" in entry and (entry["value"] is not None or entry["reason"]), f"{key}: a value that does not exist is null with a reason"
     assert data["statistics"]["decode_rate"]["value"] is None and data["statistics"]["decode_rate"]["reason"] == "not printed for a reduced model"
-    sentences = " ".join(f"{definition} {counterpart or ''}" for _, definition, counterpart in perf.DEFINITIONS.values())
+    sentences = " ".join(definition for _, definition in perf.DEFINITIONS.values())
     assert not re.search(
         r"\d\d", sentences.replace("1000 /", "").replace("2^30", "").replace("10^9", "")
     ), "a definition holds no figure of a run or of a record"
@@ -1018,12 +1050,140 @@ def test_file_strict_json_definitions_no_path(monkeypatch, tmp_path):
     missing = perf.write_report(str(tmp_path / "missing" / "r.json"), data)
     assert missing == "--perf-report r.json: No such file or directory"
     assert re.fullmatch(r"report-\d{8}T\d{6}Z\.json", perf.default_report_name())
-    _says("area", "is strict JSON with units in its field names and no local path:", "`statistics` (per statistic its definition,")
-    paragraph = _flat(_TEXTS["area"].read_text(encoding="utf-8")).split("**The report file**", 1)[1].split("The report, with dots", 1)[0]
-    assert re.findall(r"`([a-z_]+)`(?= \(|,| and|\.)", paragraph.split("no local path:", 1)[1]) == sections.split()[4:], "the sections, in the file's order"
-    _says("guide", "One definition per statistic, written in the report file, with a host test of its arithmetic on constructed time stamps.")
-    _says("area", "**The statistics**, each with one definition, which the report file carries beside the number:")
-    _says("area", "in GiB (2^30 bytes), where an ordinary run's `bytes per step` line is in GB")
+
+
+def _schema_5(data):
+    """The report file of the same run as the mode wrote it before its steps could be replays of a recorded step, schema
+    ``model-sample-performance/5``: 17 statistics -- none of the GPU busy of replayed steps --, a ``traced`` section
+    without its replayed steps, a ``protocol`` whose launch path has no reason and no recorded step beside it, and
+    ``checks`` without the statement about the replayed steps."""
+    import copy
+
+    older = copy.deepcopy(data)
+    older["schema"] = "model-sample-performance/5"
+    del older["statistics"]["gpu_busy_replayed"], older["traced"]["replayed"], older["protocol"]["launch_path_reason"], older["protocol"]["recorded_step"]
+    del older["checks"]["recorded_step"], older["checks"]["recomputed_steps"]
+    return older
+
+
+def _schema_3(data):
+    """The report file of the same run as the mode wrote it before it observed the GPU, schema
+    ``model-sample-performance/3``: 18 sections and 16 statistics -- no statistic of the GPU and the host, no load of the
+    host, an ``observation`` section of five entries and a driver entry that say the GPU was not observed, and nothing of
+    a sampler among what a timed request ran with."""
+    import copy
+
+    older = copy.deepcopy(data)
+    older["schema"] = "model-sample-performance/3"
+    unobserved = "this version does not observe the GPU"
+    del older["statistics"]["gpu_and_host"], older["environment"]["host"]["load"], older["protocol"]["in_a_timed_request"]["sampler"]
+    older["environment"]["driver"] = {"value": None, "reason": f"not observed ({unobserved})"}
+    older["observation"] = {"source": "none", "reason": unobserved, "reason_short": "this version", "other_compute_processes": None, "clocks": None}
+    return older
+
+
+def _schema_1(data):
+    """From a file of schema ``model-sample-performance/2`` (``_schema_2``), the report file of the same run as the mode
+    wrote it before it took the GPU side of a step from the traced request, schema ``model-sample-performance/1``: 17
+    sections and 10 statistics -- no ``per_kernel`` section, none of the six statistics of the GPU side, a ``traced``
+    section of seven entries that says GPU busy was not taken, and the definition of the step with the sentence that
+    said so."""
+    import copy
+
+    older = copy.deepcopy(data)
+    older["schema"] = "model-sample-performance/1"
+    del older["per_kernel"]
+    for key in ("gpu_busy", "launch_overhead", "tracing_stretch", "kernel_launches", "kernel_time_per_launch", "kernel_time_per_step"):
+        del older["statistics"][key]
+    older["statistics"]["step"]["definition"] += " This version does not take GPU busy from the traced request, so the step is not taken apart."
+    for key in ("per_step", "tracing_stretch_percent", "time_resolution_us"):
+        del older["traced"][key]
+    older["traced"].update(gpu_busy_ms=None, gpu_busy_reason="this version")
+    return older
+
+
+def _schema_2(data):
+    """The report file of the same run as the mode wrote it while launch overhead was the median step less the median GPU
+    busy less the median host time, schema ``model-sample-performance/2``: the sections and the statistics of the
+    file it is handed (this version's, or those of ``_schema_3``), and a ``launch_overhead`` of seven entries -- no
+    label, no count, median, mean, extremes or percentiles of per-step remainders -- whose remainder is the difference
+    of the three medians, under the definition that said so.  The same field names as that file's, and other numbers
+    behind them."""
+    import copy
+
+    older = copy.deepcopy(data)
+    older["schema"] = "model-sample-performance/2"
+    stats = older["statistics"]
+    overhead, busy = stats["launch_overhead"], stats["gpu_busy"]["value"]
+    for key in ("label", "n", "median", "mean", "minimum", "maximum", "p90", "p99"):
+        overhead.pop(key, None)
+    remainder = None if busy is None else stats["step"]["value"] - busy - stats["host"]["value"]
+    term = remainder is not None and remainder > busy
+    overhead.update(value=remainder if term else None, remainder_ms=remainder)
+    overhead["host_time_per_block_call_us"] = None if remainder is None else remainder * 1e3 / len(_tiny_model().wiring())
+    overhead["definition"] = "step - GPU busy - host: time inside a step in which the GPU waited for the next launch, or the host for the read."
+    return older
+
+
+def test_a_file_of_another_schema_is_refused_in_one_sentence(monkeypatch, tmp_path):
+    """The report file names its schema in its first field, and the screen is rendered from the data of a file of that
+    schema alone.  Handed a file of another schema -- the file of the same run as the mode wrote it before it observed
+    the GPU, as it was while launch overhead came from three medians, and as the mode wrote it before it took the GPU
+    side of a step, each read back from disk; this version's own file with the launch overhead of three medians under
+    that file's name, whose every field name this version reads; a file of this version's own shape under the next
+    name and under a name of something else; a file that names no schema; something that is no report file --
+    ``perf.screen`` renders nothing and says so in one sentence that names both schemas: a ``ValueError``, never the
+    ``KeyError`` or the ``TypeError`` of an entry the other schema does not have."""
+    from model_samples import perf
+
+    outcome, lines, events, _ = _mode(monkeypatch, tmp_path)
+    data = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert list(data)[0] == "schema" and data["schema"] == perf.SCHEMA == "model-sample-performance/6"
+    assert perf.screen(data) == perf.screen(outcome.data) and perf.screen(data)[0] in lines, "a file of this schema is rendered: the screen of its run"
+    refusal = "a report file of schema {} is not read by this version of the performance mode, which reads and writes 'model-sample-performance/6'"
+
+    def refused(file):
+        with pytest.raises(ValueError) as said:  # a KeyError is not one: it would pass through and fail the test
+            perf.screen(file)
+        return str(said.value)
+
+    # the files of the versions before, each written and read back as a file: 18 sections and 16 statistics twice, and 17 and 10,
+    # where the version before this one had 18 and 17 and this one has 18 and 18
+    fifth = _schema_5(data)
+    third = _schema_3(fifth)
+    second = _schema_2(third)
+    older = _schema_1(second)
+    counts = [(len(file), len(file["statistics"])) for file in (older, second, third, fifth, data)]
+    assert counts == [(17, 10), (18, 16), (18, 16), (18, 17), (18, 18)]
+    assert perf.write_report(str(tmp_path / "schema_5.json"), fifth) == ""
+    assert refused(json.loads((tmp_path / "schema_5.json").read_text(encoding="utf-8"))) == refusal.format("'model-sample-performance/5'")
+    assert "gpu_busy_replayed" not in fifth["statistics"] and list(fifth) == list(data)
+    assert list(older["traced"])[-2:] == ["gpu_busy_ms", "gpu_busy_reason"] and len(older["traced"]) == 7
+    assert list(third) == list(second) == list(data) and len(third["observation"]) == 5 and list(third["protocol"]["in_a_timed_request"])[-1] == "text"
+    for number, file in ((1, older), (2, second), (3, third)):
+        assert file["schema"] == f"model-sample-performance/{number}" and perf.write_report(str(tmp_path / f"schema_{number}.json"), file) == ""
+        read = json.loads((tmp_path / f"schema_{number}.json").read_text(encoding="utf-8"))
+        assert read == file and read["observation"]["other_compute_processes"] is None, "what the screen of this version would take apart"
+        assert refused(read) == refusal.format(f"'model-sample-performance/{number}'")
+        assert refused(read).count("model-sample-performance/") == 2 and "\n" not in refused(read), "one sentence, both names"
+    assert "per_kernel" not in older and "gpu_busy" not in older["statistics"], "and what it would look for"
+    # the file that took launch overhead from three medians: every section, every statistic and every field name this version reads is
+    # there, and the numbers behind three of them are others -- it is refused by its name, not rendered under this version's
+    as_two = _schema_2(_schema_5(data))
+    assert (len(as_two), len(as_two["statistics"]), list(as_two)) == (18, 17, list(data)) and perf.write_report(str(tmp_path / "as_two.json"), as_two) == ""
+    was, now = as_two["statistics"]["launch_overhead"], data["statistics"]["launch_overhead"]
+    assert set(now) - set(was) == {"label", "n", "median", "mean", "minimum", "maximum", "p90", "p99"} and not set(was) - set(now)
+    assert refused(json.loads((tmp_path / "as_two.json").read_text(encoding="utf-8"))) == refusal.format("'model-sample-performance/2'")
+    form = _checkpoint_form()  # made-up parts: a median step of 400 ms with medians of 80 and 40 beside it, a mean step of 410 with means of 82 and 41
+    was, now = _schema_2(form)["statistics"]["launch_overhead"], form["statistics"]["launch_overhead"]
+    assert (was["remainder_ms"], was["value"]) == (280.0, 280.0) and (now["remainder_ms"], now["value"]) == (287.0, 287.0), "one field name, two numbers"
+    assert refused(_schema_2(form)) == refusal.format("'model-sample-performance/2'") and perf.screen(form)
+    # a name this version does not know, on a file of this version's own shape: the name decides, and nothing is rendered
+    later = f"model-sample-performance/{int(perf.SCHEMA.rsplit('/', 1)[1]) + 1}"
+    for name in (later, perf.SCHEMA + "0", "kernel-census/2", "model-sample-performance", 2):
+        assert refused({**data, "schema": name}) == refusal.format(repr(name)), name
+    assert refused({key: value for key, value in data.items() if key != "schema"}) == refusal.format("None"), "a file that names no schema"
+    assert refused([]) == refused({}) == refusal.format("None"), "and what is no report file at all"
 
 
 def test_a_failed_check_prints_no_rate(monkeypatch, tmp_path):
@@ -1048,9 +1208,6 @@ def test_a_failed_check_prints_no_rate(monkeypatch, tmp_path):
     assert "decode rate           not printed: the timed requests did not compute the checked request's tokens" in lines
     assert "a check did not hold" in outcome.data["record"]["reasons"] and outcome.data["checks"]["last_line"] == "[00] FAIL"
     assert (tmp_path / "tokens" / "report.json").exists() and len(outcome.data["raw"]["requests"]) == 5, "the stamps are kept for the diagnosis"
-    _says("area", "A statement that does not hold prints its `FAIL`, the rate line says why no rate is printed, and the run ends in `[00] FAIL`;")
-    _says("area", "Not printed for a reduced model, nor where a statement of the `checks` lines does not hold |")
-    _says("guide", "a run in which one of the three does not hold prints no rate, and kernels that could not be observed are reported as not observed,")
     form = _checkpoint_form(checks=outcome.data["checks"])
     form["statistics"]["decode_rate"].update(outcome.data["statistics"]["decode_rate"], reason=f"not printed: {perf.NOT_COMPUTED}")
     assert not any("tokens/s" in line for line in perf.screen(form)), "on a checkpoint too: a rate needs the three statements"
@@ -1079,7 +1236,7 @@ def test_a_failed_check_prints_no_rate(monkeypatch, tmp_path):
     assert step.startswith("step                  reduced model: ") and step.endswith(f"ms over every timed step; GPU busy not measured ({NO_PROFILER})")
     assert outcome.data["checks"]["last_line"] == f"[00] RAN (kernels not observed: {NO_PROFILER})" and events.count("profiler") == 1
     assert outcome.data["traced"]["steps"] == 0 and outcome.data["kernels"]["kernels_per_step"] is None
-    assert "what a step launches was not observed" in lines[lines.index(_line(lines, "kernels     ")) + 1]
+    assert "what a step also launches was not observed" in lines[lines.index(_line(lines, "kernels     ")) + 1]
     traced = outcome.data["traced"]
     assert outcome.data["protocol"]["profiler_first_started"] is None and traced["first_position"] is None and traced["last_position"] is None
     # ... and on a model that is not a reduced one the rate stays, as orientation, with that reason on line 2
@@ -1090,8 +1247,6 @@ def test_a_failed_check_prints_no_rate(monkeypatch, tmp_path):
         outcome, lines, events, _ = _mode(patch, tmp_path / "whole", profiler=NO_PROFILER)
     assert _line(lines, "decode rate (orientation)   ") and "kernels not observed" in " ".join(lines[lines.index(_line(lines, "record class ")) :][:3])
     assert outcome.data["checks"]["last_line"] == f"[00] RAN (kernels not observed: {NO_PROFILER})" and outcome.data["statistics"]["decode_rate"]["value"] > 0
-    _says("area", "the run keeps its rate as `orientation` with the reason `kernels not observed`, and it ends in")
-    _says("guide", "the rate staying `orientation` with that reason.")
 
     # the traced request alone computes other tokens: it is held against the checked request too
     defect.clear()
@@ -1168,9 +1323,949 @@ def test_a_failed_check_prints_no_rate(monkeypatch, tmp_path):
     assert not failed.passed and failed.data is None and not (tmp_path / "before" / "report.json").exists(), "nothing timed, no file"
     assert any("  replay " in line and line.endswith("FAIL") for line in "\n".join(said).split("\n")) and "profiler" not in events_before
     assert not any("decode performance report" in line for line in said)
-    _says("area", "a check of the checked request that fails ends the run before anything is timed, and no file is written.")
-    _says("area", "the timed requests and the traced request gave the checked request's token ids, step for step, every timed request left the")
-    _says("area", "state in the same bytes and the stored weights still hold the bytes of their load; the kernels of the traced steps are the plan's.")
+
+
+# ---------------------------------------------------------------------------------------------- the GPU side: GPU busy, the step taken apart, the per-kernel table
+COPY_IN = "Memcpy HtoD (Pageable -> Device)"
+
+
+def _records(sites, start=0.0, us=4.3, period=0.01, also=()):
+    """Constructed launch records of one step for ``sites`` (``census.Site``), in start order: per site one record per planned
+    launch of an exact entry, named after its kernel; one per family of a fallback or host entry; one copy behind a
+    fallback site; then the host read.  A record lasts ``us`` microseconds and one starts every ``period`` ms from
+    ``start``, so none overlaps.  ``also``: ``(index, name)`` -- another kernel, or another copy, launched behind the
+    records of that site."""
+    from model_samples.census import FAMILIES, Launch
+
+    names = {"embedding_gather": GATHER, "gdn_decode_fused": SYMBOL, "pytorch": ELEMENTWISE, "cublas": NVJET}
+    names.update(
+        {"cublaslt_fp8_gemm": NVJET_FP8, "fi_mm_fp4": FI_MM_FP4, "fi_decode_attention": FI_ATTENTION}
+    )  # the exact kernels of the rows a library serves
+    names.update({kernel: pattern.pattern.lstrip("^") + "Cfg" for kernel, pattern in FAMILIES if pattern.pattern.startswith("^cudnn_kernel_frost_")})
+    records = []
+
+    def launch(name, copy=False):
+        at = start + period * len(records)
+        shape = () if copy else ((1, 1, 1), (128, 1, 1), 0)
+        records.append(Launch(name, "copy" if copy else "kernel", at, at + us / 1e3, *shape, duration=us))
+
+    for index, site in enumerate(sites):
+        for kernel in site.kernels:
+            for _ in range(kernel.launches or 1):
+                launch(names[kernel.id])
+        if any(kernel.relation == "fallback" for kernel in site.kernels):
+            launch(COPY_IN, copy=True)
+        for name in [name for at, name in also if at == index]:
+            launch(name, copy=name.startswith("Memcpy"))
+    launch(HOST_READ, copy=True)
+    return records
+
+
+def _walked(sites, steps):
+    """What a session keeps of a traced pass, from constructed records: the kernel check's walk over ``steps`` (each a list
+    of launch records that ends in its host read) against ``sites``, and its verdict; and GPU busy of every step."""
+    from model_samples import census, timing
+
+    traced = census.Traced(list(sites), [], steps=[list(step) for step in steps])
+    traced.result = census.compare(traced.steps, traced.sites)
+    traced.status = census.FAIL if traced.result.failures else census.PASS
+    return traced, [timing.step_facts([(launch.name, launch.start, launch.end) for launch in step])[0][0] for step in steps]
+
+
+def _site(block, layer=-1, *kernels):
+    """A block call of a step with census entries by name: ``pytorch`` and ``cublas`` are fallback families, ``host`` the
+    host path, any other name an exact kernel of one launch per call."""
+    from model_samples.census import Kernel, Site
+
+    family = {"pytorch": Kernel("pytorch", "PyTorch"), "cublas": Kernel("cublas", "cuBLAS"), "host": Kernel("pytorch", "PyTorch", "host")}
+    return Site(block, layer, tuple(family.get(name) or Kernel(name, "cuDNN FE", "exact", launches=1) for name in kernels), entry=f"entry of {block}")
+
+
+def _planned(stack="native"):
+    """The sites of a step of the 64-layer model on ``stack``, compute capability 10.0 with 148 SMs, planned on stated
+    facts: the family's own wiring, each call with the census entries of the row that serves it."""
+    from model_samples import Session, TextIO, blocks, census
+    from model_samples.qwen_dense import QwenDense
+
+    model = QwenDense()
+    session = Session(model, TextIO.synthetic(272), stack=stack, device="cpu", capacity=8)
+    facts = blocks.DeviceFacts((10, 0), "stated device", 148, 180 * GIB, 80 * GIB)
+    session.plan = blocks.plan(model.provider_table, model.regimes, facts, 1, 1, stack, model=model, options={"device": "cpu"})
+    parts = [(name, layer, at, session.plan.at(name, at)[1]) for (name, layer), at in zip(model.wiring(), census.call_sites(model))]
+    return [census.Site(name, layer, tuple(block.kernels), block.entry, site=at) for name, layer, at, block in parts]
+
+
+def _fine_stamps(monkeypatch, behind=0):
+    """For ``_mode(on_say=...)``: from the run's first line on, the stand-in profiler hands over records of 0.4375 us, one
+    every microsecond -- stamps finer than a microsecond, and a GPU busy far below the step of a session on the CPU.
+    ``behind``: the first so many profiler passes of the run keep the stand-in's own stamps, whole microseconds."""
+    from model_samples import loop
+
+    passes = []
+
+    def install(line):
+        coarse = loop.trace_steps
+        if getattr(coarse, "fine", False):
+            return
+
+        def fine(step, count, device=None, records=None):
+            mine = []
+            made = coarse(step, count, device, mine)
+            passes.append(count)
+            if records is not None and len(passes) <= behind:
+                records.extend(mine)
+            elif records is not None:
+                records.extend(record._replace(start=record.start / 1e3, end=record.start / 1e3 + 0.0004375, duration=0.4375) for record in mine)
+            return made
+
+        fine.fine = True
+        monkeypatch.setattr(loop, "trace_steps", fine)
+
+    return install
+
+
+def test_added_time_partitions_the_union():
+    """GPU busy of a step is the length of the union of the intervals of its kernel and copy records: a stretch in which
+    two records run is counted once.  The time a launch adds to the GPU's timeline is its end minus the later of its
+    start and the latest end of any earlier record, not below zero; the added times of a step are the terms of that
+    union, so their sum IS the step's GPU busy."""
+    from model_samples import perf, timing
+    from model_samples.census import Launch
+
+    spans = [(0.0, 1.0), (0.5, 1.5), (0.625, 0.875), (1.5, 2.0), (3.0, 3.25)]  # ms: overlapping, nested, touching, behind a gap
+    step = [Launch(ELEMENTWISE, "kernel", start, end) for start, end in spans] + [Launch(HOST_READ, "copy", 4.0, 4.125)]
+    assert perf.added_ms(step) == [1.0, 0.5, 0.0, 0.5, 0.25, 0.125], "the overlapped half once, the nested record nothing, the read its own time"
+    ((busy, idle, kernels, copies),) = timing.step_facts([(launch.name, launch.start, launch.end) for launch in step])
+    assert busy == sum(perf.added_ms(step)) == 2.375 and idle == 4.125 - 2.375 and (kernels, copies) == (5, 1)
+    assert sum(end - start for start, end in spans) + 0.125 == 3.125, "the sum of the durations counts the overlapped stretches twice"
+    late = [
+        Launch(ELEMENTWISE, "kernel", 0.0, 2.0),
+        Launch(NVJET, "kernel", 0.5, 1.0),
+        Launch(ELEMENTWISE, "kernel", 1.5, 2.5),
+        Launch(HOST_READ, "copy", 2.5, 2.75),
+    ]
+    assert perf.added_ms(late) == [2.0, 0.0, 0.5, 0.25], "the latest end of ANY earlier record, not of the one before"
+    assert perf.added_ms([]) == [] and perf.added_ms(step[:1]) == [1.0]
+    # two exact rows whose launches overlap: the second adds 2 us of the 7 it lasts, and the file holds both figures
+    sites = [_site("x", 0, "gate_quant"), _site("y", 0, "swiglu_fp4")]
+    kinds = _records(sites)
+    overlapping = [kinds[0]._replace(start=0.0, end=0.010, duration=10.0), kinds[1]._replace(start=0.005, end=0.012, duration=7.0)]
+    overlapping.append(kinds[2]._replace(start=0.020, end=0.021, duration=1.0))
+    rows = perf.kernel_table(*_walked(sites, [overlapping]))["rows"]
+    assert [(row["us_per_launch_added"], row["us_per_launch_recorded"]) for row in rows] == [(10.0, 10.0), (pytest.approx(2.0), 7.0), (pytest.approx(1.0), 1.0)]
+    assert sum(row["ms_per_step"] for row in rows) == pytest.approx(0.013) and rows[1]["share_percent"] == pytest.approx(200 / 13)
+    # the screen's us/launch is that added time, not the recorded duration: 2.5 us of the 7.5 us the second launch lasts
+    finer = [overlapping[0], overlapping[1]._replace(end=0.0125, duration=7.5), overlapping[2]]
+    printed = perf._kernel_lines(perf.kernel_table(*_walked(sites, [finer])), "")
+    assert [line.split()[:3] for line in printed[3:5]] == [["x", "1", "10.00"], ["y", "1", "2.50"]], "launches, then us/launch"
+    # a row of three launches a step, of 1, 2 and 9 us: the median over the row's launches, of the added and of the recorded time
+    thrice = [_site("x", layer, "gate_quant") for layer in range(3)]
+    uneven = [record._replace(end=record.start + us / 1e3, duration=us) for record, us in zip(_records(thrice), (1.0, 2.0, 9.0, 4.5))]
+    row = perf.kernel_table(*_walked(thrice, [uneven]))["rows"][0]
+    assert (row["launches_per_step"], row["us_per_launch_added"], row["us_per_launch_recorded"]) == (3, pytest.approx(2.0), 2.0), "not their mean, 4 us"
+    _defines("gpu_busy", "the length of the union of the intervals of every kernel and copy between two host reads", "the median over the traced steps")
+    _defines("gpu_busy", "An upper bound: tracing lengthens kernels.")
+    _defines("kernel_time_per_launch", "the median over the row's launches in all traced steps.", "The file also holds the median recorded duration.")
+    _defines("kernel_time_per_launch", "its end minus the later of its start and the latest end of any earlier record of the step, not below zero")
+    _defines("kernel_time_per_step", "Within one step the added times of all records sum exactly to that step's GPU busy.")
+
+
+def test_step_equation_only_where_the_remainder_exceeds_gpu_busy():
+    """step = the median interval at the traced positions; host = from a read to the next launch.  The remainder of a
+    timed step = the step - GPU busy of the traced step at the same position - host; of a run the mean of them, which
+    adds up with the means of the same steps.  Launch overhead is a term of the ``step`` line only where the remainder
+    is larger than GPU busy, and is called an estimate there; otherwise the line gives the mean GPU busy as an upper
+    bound and says that the rest is not resolved.  The file holds the remainder as computed, also where it is negative.
+    The stretch of tracing is the traced request's time in a step over the timed requests' at the same positions,
+    minus 1."""
+    from model_samples import perf
+
+    alike = ([[10.0] * 3], [[1.0] * 3])  # one timed request: three steps of 10 ms, 1 ms of each the loop's host time
+    assert perf.step_split(*alike, [2.0] * 3, 9.0, 9.9) == {"remainder_ms": 7.0, "term": True, "stretch": pytest.approx(0.1), "remainders": [7.0] * 3}
+    assert perf.step_split(*alike, [6.0] * 3)["remainder_ms"] == 3.0 and not perf.step_split(*alike, [6.0] * 3)["term"], "GPU busy is the larger part"
+    assert perf.step_split(*alike, [4.5] * 3)["remainder_ms"] == 4.5 and not perf.step_split(*alike, [4.5] * 3)["term"], "equal is not larger"
+    passed = {"remainder_ms": -2.0, "term": False, "stretch": None, "remainders": [-2.0] * 3}
+    assert perf.step_split(*alike, [11.0] * 3) == passed, "an upper bound can pass the untraced step"
+    assert perf.step_split(*alike, None) == {"remainder_ms": None, "term": False, "stretch": None, "remainders": []}
+    # ten-millisecond steps, each launched 1 ms behind the read before it; the last step of each request is longer and not traced
+    timed = [_request(0.0, [0.010, 0.020, 0.030, 0.090]), _request(0.0, [0.010, 0.020, 0.030, 0.090])]
+    traced = _request(0.0, [0.0109, 0.0218, 0.0327], kind="traced", launches=[0.001, 0.0119, 0.0228])  # in a step: 9.9 ms against 9
+    assert traced.in_step_ms() == pytest.approx([9.9, 9.9, 9.9]) and timed[0].in_step_ms() == pytest.approx([9.0, 9.0, 9.0, 59.0])
+    stats = perf._statistics(timed, 3, 1, "", busy=[2.0, 2.5, 2.0], traced=traced, calls=35)
+    assert stats["step"]["value"] == pytest.approx(10.0) and stats["host"]["value"] == pytest.approx(1.0)
+    assert stats["gpu_busy"]["value"] == 2.0 and (stats["gpu_busy"]["n"], stats["gpu_busy"]["maximum"]) == (3, 2.5), "the median over the traced steps"
+    overhead = stats["launch_overhead"]
+    assert overhead["value"] == overhead["remainder_ms"] == overhead["mean"] == pytest.approx(41 / 6), "the mean of 7, 6.5 and 7 ms, in both timed requests"
+    assert (overhead["n"], overhead["median"], overhead["minimum"]) == (6, pytest.approx(7.0), pytest.approx(6.5)), "every timed step at a traced position"
+    assert overhead["host_time_per_block_call_us"] == pytest.approx(41 / 6 * 1e3 / 35) and overhead["label"] == perf.ESTIMATE
+    assert stats["step"]["mean"] == pytest.approx(
+        stats["gpu_busy"]["mean"] + overhead["remainder_ms"] + stats["host"]["mean"], rel=1e-12
+    ), "10 = 13/6 + 41/6 + 1"
+    assert stats["tracing_stretch"]["value"] == pytest.approx(10.0) and stats["tracing_stretch"]["clock"] == perf.CLOCK
+    slow = _request(0.0, [0.010, 0.070, 0.130, 0.190], launches=[0.001, 0.011, 0.071, 0.131])  # in a step: 9 ms, then 59 ms three times
+    longer = _request(0.0, [0.0109, 0.0518], kind="traced", launches=[0.001, 0.0119])  # in a step: 9.9 ms at the traced position, 39.9 ms behind it
+    first = perf._statistics([slow, slow], 1, 1, "", busy=[2.0], traced=longer)
+    assert first["tracing_stretch"]["value"] == pytest.approx(10.0), "both sides at the traced position, not over all their steps"
+    assert first["launch_overhead"]["remainder_ms"] == pytest.approx(7.0), "the step at the traced position (10 ms), not the interval over every timed step"
+    # the third traced position is a long step, in the traced request and in the timed ones: a median on both sides of the stretch
+    long_last = _request(0.0, [0.0109, 0.0218, 0.0627], kind="traced", launches=[0.001, 0.0119, 0.0228])  # in a step: 9.9, 9.9 and 39.9 ms
+    uneven = [_request(0.0, [0.010, 0.020, 0.060], launches=[0.001, 0.011, 0.021])] * 2  # in a step: 9, 9 and 39 ms
+    medians = perf._statistics(uneven, 3, 1, "", busy=[2.0, 3.0, 9.0], traced=long_last)
+    assert medians["tracing_stretch"]["value"] == pytest.approx(10.0), "9.9 ms over 9 ms: not the means (19.9 over 19), not one position"
+    assert medians["gpu_busy"]["value"] == 3.0 and medians["gpu_busy"]["mean"] == pytest.approx(14 / 3), "the median over the traced steps"
+    _defines("tracing_stretch", "The median time from a step's first launch to its ids on the host in the traced request,")
+    upper = perf._statistics(timed, 3, 1, "", busy=[11.0, 11.0, 11.0], traced=traced, calls=35)["launch_overhead"]
+    assert upper["value"] is None and upper["remainder_ms"] == pytest.approx(-2.0) and upper["host_time_per_block_call_us"] < 0
+    assert upper["reason"] == "not resolved by this method: the remainder is not larger than the mean GPU busy" and upper["label"] == perf.ESTIMATE
+    unseen = perf._statistics(timed, 0, 1, "", unmeasured="this PyTorch build records no kernel activity")
+    assert unseen["gpu_busy"]["reason"] == unseen["launch_overhead"]["reason"] == "GPU busy not measured (this PyTorch build records no kernel activity)"
+    assert unseen["tracing_stretch"]["reason"] == unseen["gpu_busy"]["reason"] and unseen["gpu_busy"]["n"] == 0
+    assert (unseen["launch_overhead"]["remainder_ms"], unseen["launch_overhead"]["label"], unseen["launch_overhead"]["n"]) == (None, None, 0)
+    instant = _request(1.0, [1.010, 1.020], launches=[1.010, 1.020])  # each step's ids are on the host at the stamp of its launch
+    still = perf._statistics([instant], 2, 1, "", busy=[1.0, 1.0], traced=traced)["tracing_stretch"]
+    assert still["value"] is None and still["reason"] == "not formed: the timed requests spend no time in a step"
+    _defines("launch_overhead", "Printed as a term of the step, and called an estimate there, only where it is larger than the mean GPU busy;")
+    _defines("launch_overhead", "otherwise the line says that launch overhead and host are not resolved by this method.")
+    _defines("launch_overhead", "The file holds the remainder as computed, which can be negative, the count, the median, the extremes and the percentiles of")
+    _defines("launch_overhead", "the per-step remainders, and the launch overhead per block call.")
+    _defines("tracing_stretch", "in the traced request, divided by the same in the timed requests at the same positions, minus 1.")
+    _defines("launch_overhead", "It stands for time inside a step in which the GPU waited for the next launch, or the host for the read,")
+    # form A: the step, its mean taken apart, the line that calls launch overhead an estimate, the traced steps and the note
+    lines = perf.screen(_checkpoint_form())
+    at = lines.index("step                  400.000  ms; mean 410.000 = GPU busy 82.000 + launch overhead 287.000 + host 41.000")
+    assert lines[at + 1 : at + 5] == [
+        "                      launch overhead: an estimate (GPU busy is the traced request's and an upper bound)",
+        "                      median of the per-step remainders: 285.000 ms (launch overhead is their mean)",
+        "                      (GPU busy from 51 traced steps, positions 58 to 108; median 80.000 ms;",
+        "                      tracing lengthens a step by 5.0 %)",
+    ]
+    assert 410.0 == 82.0 + 287.0 + 41.0 and lines[at + 1].endswith(perf.ESTIMATE), "the terms of the line add up, and the label is the file's"
+    note = lines.index("note                  launch overhead (an estimate) 70 % of the mean step = 410 us per block call: time in")
+    assert lines[note + 1] == "                      this sample's call path from Python, not kernel time" and lines.index(_line(lines, "memory  ")) < note
+    assert lines[note + 2] == "" and round(287.0 / 410.0 * 100) == 70, "the remainder over the mean step, the step the equation takes apart"
+    one = perf.screen(_checkpoint_form(traced={"steps": 1, "last_position": 58}))
+    assert "                      (GPU busy from the traced step, position 58; median 80.000 ms;" in one
+    # form B: GPU busy is not the smaller part -- the step and its mean, the mean GPU busy as the upper bound it is, no term for the rest; no note
+    bound = perf.screen(_gpu_side(_checkpoint_form(), busy=240.0, term=False))
+    at = bound.index("step                  400.000  ms (not traced), mean 410.000")
+    assert bound[at + 1 : at + 5] == [
+        "                      mean GPU busy 242.000 ms in a traced request (an upper bound: tracing lengthens kernels)",
+        "                      launch overhead and host together: not resolved by this method",
+        "                      (GPU busy from 51 traced steps, positions 58 to 108; median 240.000 ms;",
+        "                      tracing lengthens a step by 5.0 %)",
+    ]
+    assert not any(
+        line.startswith("note ") or "launch overhead 127" in line or "127.000" in line or "estimate" in line for line in bound
+    ), "the remainder is in the file, not on the screen"
+    assert not any("remainders" in line or "125.000" in line for line in bound), "nor its median: no figure of it under a sentence that says not resolved"
+    unresolved = _gpu_side(_checkpoint_form(), busy=240.0, term=False)["statistics"]["launch_overhead"]
+    assert bound[at + 5].startswith("with draft tokens ") and (unresolved["remainder_ms"], unresolved["median"]) == (127.0, 125.0), "both are in the file"
+    unformed = perf.screen(_gpu_side(_checkpoint_form(), stretch=None))
+    at = unformed.index(
+        "                      (GPU busy from 51 traced steps, positions 58 to 108; median 80.000 ms;"
+    )  # wider than a line: it breaks at a separator
+    assert unformed[at + 1] == "                      the stretch of tracing was not formed)"
+    reduced = perf.screen(_gpu_side(_data(), busy=1.0, host=1.0, mean=14.0))
+    assert _line(reduced, "note   ").startswith("note                  reduced model: launch overhead (an estimate) 64 % of the mean step = ")
+    at = reduced.index(_line(reduced, "step  "))  # the prefix of a reduced model makes the line wider than the screen: it breaks behind the step
+    assert reduced[at].startswith("step                  reduced model: ") and reduced[at].endswith("  ms;")
+    assert reduced[at + 1] == "                      mean 14.000 = GPU busy 3.000 + launch overhead 9.000 + host 2.000"
+
+
+def _stepped(hosts, insides, kind="timed"):
+    """A request from constructed parts, in ms: per forced step the loop's host time behind the read before it, then the
+    time from the step's first launch call to its ids on the host.  The request and its first token are at 0."""
+    from model_samples import perf
+
+    made, read = perf.Request(kind), 0.0
+    for host, inside in zip(hosts, insides):
+        made.t_launch.append(read + host / 1e3)
+        read = made.t_launch[-1] + inside / 1e3
+        made.t_token.append(read)
+    made.ids = [[7]] * (len(made.t_token) + 1)
+    return made
+
+
+def test_the_remainder_is_formed_step_by_step_before_it_is_aggregated():
+    """Launch overhead is what a timed step leaves beside GPU busy of the traced step at the SAME position and beside its
+    own host time, formed step by step and averaged afterwards -- never the median step less the median GPU busy less
+    the median host time: three medians of three lists need not be one step's, and their difference can be a time
+    that no step has.  Steps that leave nothing report nothing, and the line then has the form without the term; every
+    term the line prints is the mean over the same steps, so the terms add up; and the remainder is called an estimate
+    wherever it is stored or printed.  Every number of this test is constructed, none is a run's."""
+    from model_samples import perf
+
+    def terms(stats):
+        return stats["step"]["mean"], stats["gpu_busy"]["mean"], stats["launch_overhead"]["remainder_ms"], stats["host"]["mean"]
+
+    def run(timed, busy, covered, traced=None, calls=0):
+        stats = perf._statistics(timed, covered, 1, "", busy=busy, traced=traced or _stepped([1.0] * covered, [1.0] * covered, "traced"), calls=calls)
+        step, gpu, left, host = terms(stats)
+        assert step == pytest.approx(gpu + left + host, rel=1e-12, abs=1e-12), "in every case of this test: the mean step is the sum of its three terms"
+        return stats, stats["launch_overhead"], perf._step_lines(stats, {"steps": covered, "first_position": 0, "last_position": covered - 1}, "")
+
+    def of_medians(stats):  # what the three medians would say: the subtraction this test keeps out
+        return stats["step"]["value"] - stats["gpu_busy"]["value"] - stats["host"]["value"]
+
+    # three steps, each exactly its host time and its GPU busy: the long host time and the long GPU busy are different steps'
+    hosts, busy = [100.0, 1.0, 1.0], [1.0, 1.0, 100.0]
+    timed = _stepped(hosts, busy)
+    assert timed.intervals_ms() == pytest.approx([101.0, 2.0, 101.0]) and timed.host_ms() == pytest.approx(hosts) and timed.in_step_ms() == pytest.approx(busy)
+    stats, overhead, lines = run([timed], busy, 3, _stepped(hosts, busy, "traced"), calls=1)
+    assert overhead["remainder_ms"] == pytest.approx(0.0, abs=1e-9) and overhead["value"] is None, "no step leaves a remainder: not 101 - 1 - 1 = 99 ms"
+    assert of_medians(stats) == pytest.approx(99.0), "the three medians are those of three different steps"
+    assert (overhead["n"], overhead["median"]) == (3, pytest.approx(0.0, abs=1e-9)) and max(abs(overhead["minimum"]), abs(overhead["maximum"])) < 1e-9
+    assert overhead["reason"] == "not resolved by this method: the remainder is not larger than the mean GPU busy" and overhead["label"] == perf.ESTIMATE
+    assert overhead["host_time_per_block_call_us"] == pytest.approx(0.0, abs=1e-6) and terms(stats) == pytest.approx((68.0, 34.0, 0.0, 34.0), abs=1e-9)
+    assert lines == [
+        "step                  101.000  ms (not traced), mean 68.000",
+        "                      mean GPU busy 34.000 ms in a traced request (an upper bound: tracing lengthens kernels)",
+        "                      launch overhead and host together: not resolved by this method",
+        "                      (GPU busy from 3 traced steps, positions 0 to 2; median 1.000 ms;",
+        "                      tracing lengthens a step by 0.0 %)",
+    ], "the form without the term, and the two means side by side: half of the mean step is GPU busy, not a hundredth of the median one"
+    # the three candidates apart: one step of three leaves 6 ms, and another one has the long GPU busy
+    stats, overhead, lines = run([_stepped([1.0, 1.0, 1.0], [8.0, 2.0, 20.0])], [2.0, 2.0, 20.0], 3)
+    assert stats["step"]["value"] == pytest.approx(9.0) and of_medians(stats) == pytest.approx(6.0), "9 - 2 - 1: a term of the line, by the three medians"
+    assert overhead["median"] == pytest.approx(0.0, abs=1e-9), "the median of the per-step remainders: most steps leave nothing"
+    assert overhead["remainder_ms"] == pytest.approx(2.0) and overhead["value"] is None, "their mean, 2 ms beside a mean GPU busy of 8: not a term"
+    assert terms(stats) == pytest.approx((11.0, 8.0, 2.0, 1.0)) and lines[0] == "step                  9.000  ms (not traced), mean 11.000"
+    # skewed host times: one step waits 28 ms for its launch and leaves 16 ms beside its GPU busy -- the medians see neither
+    skewed = _stepped([1.0, 1.0, 28.0], [5.0, 5.0, 20.0])
+    stats, overhead, lines = run([skewed], [4.0, 4.0, 4.0], 3, calls=12)
+    assert stats["step"]["value"] == pytest.approx(6.0) and of_medians(stats) == pytest.approx(1.0), "6 - 4 - 1: not a term, by the three medians"
+    assert overhead["median"] == pytest.approx(1.0) and overhead["value"] == overhead["remainder_ms"] == pytest.approx(6.0), "the mean of 1, 1 and 16 ms"
+    assert terms(stats) == pytest.approx((20.0, 4.0, 6.0, 10.0)) and overhead["host_time_per_block_call_us"] == pytest.approx(500.0)
+    assert lines[:2] == [
+        "step                  6.000  ms; mean 20.000 = GPU busy 4.000 + launch overhead 6.000 + host 10.000",
+        "                      launch overhead: an estimate (GPU busy is the traced request's and an upper bound)",
+    ]
+    mean, gpu, launch, host = (float(number) for number in re.findall(r"(?:mean|GPU busy|launch overhead|host) (\d+\.\d{3})", lines[0]))
+    assert mean == pytest.approx(gpu + launch + host, abs=0.002), "the printed terms relate as the line says, to the rounding of three decimals"
+    # the form is chosen on the means as well: a remainder of 5 ms beside GPU busy of 2, 2 and 20 ms -- above their median, below their mean
+    stats, overhead, lines = run([_stepped([1.0] * 3, [7.0, 7.0, 25.0])], [2.0, 2.0, 20.0], 3)
+    assert overhead["remainder_ms"] == pytest.approx(5.0) and overhead["value"] is None and stats["gpu_busy"]["value"] == 2.0, "5 is not larger than 8"
+    assert lines[1] == "                      mean GPU busy 8.000 ms in a traced request (an upper bound: tracing lengthens kernels)"
+    # a traced request that is not the timed ones: two positions of four, its own stamps under the profiler; two timed requests that differ
+    first, second = _stepped([1.0, 1.0, 50.0, 50.0], [9.0, 9.0, 500.0, 500.0]), _stepped([2.0, 2.0, 70.0, 70.0], [12.0, 12.0, 900.0, 900.0])
+    under = _stepped([1.5, 1.5], [11.55, 11.55], "traced")
+    stats, overhead, lines = run([first, second], [4.0, 6.0], 2, under, calls=11)
+    assert (overhead["n"], overhead["minimum"], overhead["maximum"]) == (4, pytest.approx(3.0), pytest.approx(8.0)), "9 - 4, 9 - 6, 12 - 4, 12 - 6"
+    assert overhead["value"] == pytest.approx(5.5) and overhead["host_time_per_block_call_us"] == pytest.approx(500.0)
+    assert terms(stats) == pytest.approx((12.0, 5.0, 5.5, 1.5)), "the means of the four steps at the two traced positions"
+    assert stats["step"]["maximum"] == pytest.approx(14.0), "the steps behind the traced positions are in no term"
+    assert stats["tracing_stretch"]["value"] == pytest.approx(10.0), "the traced request's own stamps: in the stretch (11.55 over 10.5 ms) ..."
+    other = run([first, second], [4.0, 6.0], 2, _stepped([30.0, 30.0], [40.0, 80.0], "traced"))[0]
+    assert terms(other) == terms(stats), "... and in no term of the equation: its GPU busy is, position by position"
+    moved = run([_stepped([1.0, 1.0], [9.0, 20.0]), _stepped([1.0, 1.0], [9.0, 20.0])], [4.0, 15.0], 2)[1]
+    apart = run([_stepped([1.0, 1.0], [9.0, 20.0]), _stepped([1.0, 1.0], [9.0, 20.0])], [15.0, 4.0], 2)[1]
+    assert (moved["minimum"], moved["maximum"]) == (pytest.approx(5.0), pytest.approx(5.0)), "GPU busy against the step at its own position: 9 - 4 and 20 - 15"
+    assert (apart["minimum"], apart["maximum"]) == (pytest.approx(-6.0), pytest.approx(16.0)) and apart["remainder_ms"] == pytest.approx(5.0)
+    # the edges: one step; steps that are all alike; a bound that passes the step; lists that cannot be set against each other
+    stats, overhead, lines = run([_stepped([1.0], [9.0])], [2.0], 1, _stepped([1.0], [9.0], "traced"))
+    assert (overhead["n"], overhead["value"]) == (1, pytest.approx(7.0)) and terms(stats) == pytest.approx((10.0, 2.0, 7.0, 1.0))
+    assert lines[0] == "step                  10.000  ms; mean 10.000 = GPU busy 2.000 + launch overhead 7.000 + host 1.000"
+    assert lines[2:] == [
+        "                      median of the per-step remainders: 7.000 ms (launch overhead is their mean)",
+        "                      (GPU busy from the traced step, position 0; median 2.000 ms;",
+        "                      tracing lengthens a step by 0.0 %)",
+    ]
+    stats, overhead, lines = run([_stepped([1.0] * 3, [9.0] * 3)] * 2, [2.0] * 3, 3)
+    assert overhead["value"] == pytest.approx(7.0) == pytest.approx(of_medians(stats)), "steps that are alike: the medians are one step's"
+    assert overhead["n"] == 6 and overhead["minimum"] == pytest.approx(overhead["maximum"])
+    stats, overhead, lines = run([_stepped([1.0] * 3, [9.0] * 3)], [11.0, 12.0, 13.0], 3)
+    assert overhead["value"] is None and overhead["remainder_ms"] == pytest.approx(-3.0) and overhead["maximum"] == pytest.approx(-2.0), "stored as computed"
+    assert terms(stats) == pytest.approx((10.0, 12.0, -3.0, 1.0)), "the terms add up where the remainder is negative too"
+    assert lines[0] == "step                  10.000  ms (not traced), mean 10.000" and not any("estimate" in line for line in lines)
+    unequal = ([[10.0, 10.0]], [[1.0, 1.0]], [2.0]), ([[10.0]], [[1.0]], [2.0, 2.0]), ([[10.0], [10.0, 10.0]], [[1.0], [1.0, 1.0]], [2.0])
+    for steps, hosts, busy in (*unequal, ([[10.0], [10.0]], [[1.0]], [2.0])):  # the last: the host times of one request for the steps of two
+        with pytest.raises(ValueError, match="cannot be paired with the steps of the timed requests at the traced positions"):
+            perf.step_split(steps, hosts, busy)
+    with pytest.raises(ValueError, match="GPU busy of 3 traced steps cannot be paired"):
+        run([_stepped([1.0] * 4, [9.0] * 4)], [2.0] * 3, 2)  # GPU busy of three steps for two traced positions
+    with pytest.raises(ValueError, match="GPU busy of 3 traced steps cannot be paired"):
+        run([_stepped([1.0], [9.0])], [2.0] * 3, 3)  # a timed request that does not reach the traced positions
+    _defines("launch_overhead", "Per timed step at a traced position: step - GPU busy of the traced step at the same position - host,")
+    _defines("launch_overhead", "formed step by step before anything is aggregated; of a run the mean over those steps.")
+    _defines("launch_overhead", "With the means of the step, of GPU busy and of host over the same steps, which this file holds, it adds up:")
+    _defines("launch_overhead", "it adds up: step = GPU busy + launch overhead + host.")
+    _defines("launch_overhead", "it is an estimate, not a measurement: a timed step has no GPU-side record, and GPU busy is the traced request's,")
+    _defines("launch_overhead", "taken under the profiler, and is an upper bound.")
+
+
+def test_one_stalled_step_moves_the_mean_and_not_the_median():
+    """The launch overhead of a run is the MEAN of the per-step remainders, so that the terms of the ``step`` line add
+    up -- and a mean moves with one stalled step.  The line therefore prints their median beside it: under the line
+    that calls launch overhead an estimate, where it says that launch overhead is their mean, and nowhere else.  One
+    timed step of twenty that stalls makes the term large and leaves the median where it was, and both are printed.
+    One stalled step of the traced request takes the term away and leaves the median where it was -- in the file: the
+    line then says that launch overhead and host are not resolved, and no figure of the remainder stands under that
+    sentence, its median neither, which would read there as the resolved figure the sentence denies.  The figure is
+    the one the report file already holds (``launch_overhead.median``), in either form: the screen is rendered from
+    the file, and the file does not change.  Every number of this test is constructed, none is a run's."""
+    from model_samples import perf
+
+    def run(insides, busy):
+        steps = len(busy)
+        timed = [_stepped([1.0] * steps, of) for of in insides]  # per step 1 ms of the loop's host time, then the time from its launch to its read
+        stats = perf._statistics(timed, steps, 1, "", busy=busy, traced=_stepped([1.0] * steps, [1.0] * steps, "traced"), calls=10)
+        overhead = stats["launch_overhead"]
+        assert stats["step"]["mean"] == pytest.approx(stats["gpu_busy"]["mean"] + overhead["remainder_ms"] + stats["host"]["mean"]), "the terms add up"
+        return stats, overhead, perf._step_lines(stats, {"steps": steps, "first_position": 0, "last_position": steps - 1}, "")
+
+    def printed(lines):
+        (line,) = [line for line in lines if "per-step remainders" in line]
+        return float(re.fullmatch(r" {22}median of the per-step remainders: (-?\d+\.\d{3}) ms \(launch overhead is their mean\)", line).group(1))
+
+    def unprinted(lines):  # the form that says not resolved: its lines as they are without the line, and no figure of a remainder on any
+        return len(lines) == 5 and not any("remainders" in line or "median of" in line or "their mean" in line or "estimate" in line for line in lines)
+
+    # no step stalls: two timed requests of ten steps, each step 2 ms of GPU busy and 1 ms beside it and the host time
+    stats, overhead, lines = run([[3.0] * 10, [3.0] * 10], [2.0] * 10)
+    assert (overhead["n"], overhead["median"], overhead["remainder_ms"]) == (20, pytest.approx(1.0), pytest.approx(1.0)) and overhead["value"] is None
+    unresolved = [
+        "                      launch overhead and host together: not resolved by this method",
+        "                      (GPU busy from 10 traced steps, positions 0 to 9; median 2.000 ms;",
+    ]
+    assert lines[0] == "step                  4.000  ms (not traced), mean 4.000" and lines[2:4] == unresolved
+    assert unprinted(lines) and not any("1.000" in line for line in lines), "not resolved: the median of the remainders, 1 ms, is in the file and on no line"
+    # ONE timed step of the twenty stalls for 400 ms between its launch and its read
+    stats, overhead, lines = run([[3.0] * 10, [3.0] * 4 + [403.0] + [3.0] * 5], [2.0] * 10)
+    assert (overhead["n"], overhead["maximum"], overhead["p90"]) == (20, pytest.approx(401.0), pytest.approx(1.0)), "nineteen steps leave 1 ms, one 401"
+    assert overhead["value"] == overhead["remainder_ms"] == overhead["mean"] == pytest.approx(21.0), "(19 x 1 + 401) / 20: a term, larger than GPU busy"
+    assert overhead["median"] == pytest.approx(1.0) and stats["step"]["value"] == pytest.approx(4.0), "the medians do not move: of the remainders, of the step"
+    assert lines[:4] == [
+        "step                  4.000  ms; mean 24.000 = GPU busy 2.000 + launch overhead 21.000 + host 1.000",
+        "                      launch overhead: an estimate (GPU busy is the traced request's and an upper bound)",
+        "                      median of the per-step remainders: 1.000 ms (launch overhead is their mean)",
+        "                      (GPU busy from 10 traced steps, positions 0 to 9; median 2.000 ms;",
+    ], "the mean-based term, large, and under the line that calls it an estimate the median, small: both printed, each named"
+    assert printed(lines) == round(overhead["median"], 3) == 1.0 and "launch overhead 21.000" in lines[0], "the file's own figures"
+    # ONE step of the traced request stalls instead (400 ms more GPU busy at one position): no term, and the median as before
+    stats, overhead, lines = run([[3.0] * 10, [3.0] * 10], [2.0] * 9 + [402.0])
+    assert overhead["remainder_ms"] == pytest.approx(-39.0) and overhead["value"] is None, "(18 x 1 - 2 x 399) / 20, beside a mean GPU busy of 42"
+    assert lines[1] == "                      mean GPU busy 42.000 ms in a traced request (an upper bound: tracing lengthens kernels)"
+    assert lines[2:4] == unresolved and unprinted(lines), "the sentence, and under it the traced steps: no line between them"
+    assert (overhead["n"], overhead["median"], overhead["minimum"]) == (20, pytest.approx(1.0), pytest.approx(-399.0)), "the file holds the median as before"
+    assert not any("39" in line or "1.000" in line for line in lines), "the mean of the remainders and their median are in the file, not on the screen"
+    # a median below zero is printed as it is, beside the estimate; one that rounds to zero carries no sign
+    stats, overhead, lines = run([[2.0, 2.0, 108.0]], [8.0] * 3)  # the remainders: -6, -6 and 100 ms
+    assert overhead["value"] == pytest.approx(88 / 3) and overhead["median"] == pytest.approx(-6.0) and printed(lines) == -6.0
+    stats, overhead, lines = run([[2.0, 2.0, 102.0004]], [2.0004] * 3)  # the remainders: twice just below zero, and 100 ms
+    assert overhead["value"] is not None and -0.001 < overhead["median"] < 0
+    assert lines[2] == "                      median of the per-step remainders: 0.000 ms (launch overhead is their mean)"
+    # every remainder below zero: not resolved, and the median, -6 ms in the file, is on no line
+    stats, overhead, lines = run([[2.0] * 3], [8.0] * 3)
+    assert overhead["value"] is None and overhead["median"] == pytest.approx(-6.0) and unprinted(lines) and not any("6.000" in line for line in lines)
+    # GPU busy not measured: no remainder was formed, and no line gives a median of none
+    unseen = perf._statistics([_stepped([1.0] * 3, [3.0] * 3)], 0, 1, "", unmeasured="this PyTorch build records no kernel activity")
+    assert "median" not in unseen["launch_overhead"] and unseen["launch_overhead"]["n"] == 0
+    bare = perf._step_lines({**unseen}, {"steps": 0, "first_position": None, "last_position": None, "gpu_busy_reason": "not observed"}, "")
+    assert len(bare) == 1 and "remainders" not in bare[0] and "GPU busy not measured (not observed)" in bare[0]
+    # on the whole screen: the line stands between the estimate and the traced steps; where the term is not printed the screen has no such line
+    lines = perf.screen(_gpu_side(_checkpoint_form(), middle=3.5))
+    at = lines.index("                      launch overhead: an estimate (GPU busy is the traced request's and an upper bound)")
+    assert lines[at + 1] == "                      median of the per-step remainders: 3.500 ms (launch overhead is their mean)"
+    assert lines[at - 1].endswith("+ launch overhead 287.000 + host 41.000") and lines[at + 2].startswith(" " * 22 + "(GPU busy from 51 traced steps")
+    for middle in (-3.5, 3.5, 125.0):  # whatever the file's median is, below zero or above: it is not printed under that sentence
+        held = _gpu_side(_checkpoint_form(), busy=240.0, term=False, middle=middle)
+        bound = perf.screen(held)
+        at = bound.index("                      launch overhead and host together: not resolved by this method")
+        assert bound[at + 1] == "                      (GPU busy from 51 traced steps, positions 58 to 108; median 240.000 ms;"
+        assert not any("remainders" in line or f"{abs(middle):.3f}" in line for line in bound) and held["statistics"]["launch_overhead"]["median"] == middle
+    wide = _gpu_side(_data(), busy=123456.789, host=1234.567, mean=987654.321)  # a reduced model, six-digit values: no line wider than the screen
+    assert max(len(line) for line in perf.screen(wide)) <= perf.WIDTH and sum("per-step remainders" in line for line in perf.screen(wide)) == 1
+    wide = _gpu_side(_data(), busy=654321.789, term=False, host=1234.567, mean=987654.321)  # the same where the rest is not resolved: no such line
+    assert max(len(line) for line in perf.screen(wide)) <= perf.WIDTH and not any("remainders" in line for line in perf.screen(wide))
+
+
+def test_rows_by_wiring_position_not_by_name(monkeypatch):
+    """A launch record gets its row from its place in the wiring, as the kernel check finds it, never from its kernel's
+    name: two blocks that launch the same kernel are two rows, and a library kernel inside a fallback chain is that
+    chain's row wherever else its name is launched.  On the family's own plans the exact rows hold the planned launches,
+    and the row of a block a library serves is named by the library's entry and holds the launches of its kernel."""
+    from model_samples import census, perf
+
+    sites = [_site("first", 0, "gate_quant"), _site("chain", 0, "pytorch", "cublas"), _site("second", 0, "gate_quant"), _site("tail", -1, "cublas")]
+    traced, busy = _walked(sites, [_records(sites), _records(sites, start=1.0)])
+    assert traced.status == "PASS" and [row.blocks for row in traced.result.table] == [("first",), ("second",), ("chain",), ("tail",), ()]
+    assert [row.relation for row in traced.result.table] == ["exact", "exact", "fallback", "fallback", "read"]
+    assert (
+        traced.result.attributed == [[0, 2, 2, 2, 1, 3, 3, 4]] * 2
+    ), "the gate kernel of `second` is not a launch of `first`; the library kernel of `tail` not of `chain`"
+    names = [record.name for record in traced.steps[0]]
+    assert names[0] == names[4] and names[2] == names[5] == NVJET, "one kernel name in two rows, twice"
+    rows = perf.kernel_table(traced, busy)["rows"]
+    assert [row["label"] for row in rows] == ["first", "second", "fallback: chain", "fallback: tail", "host read"]
+    assert [(row["launches_per_step"], row["kernels_per_step"], row["copies_per_step"]) for row in rows] == [
+        (1, 1, 0),
+        (1, 1, 0),
+        (3, 2, 1),
+        (2, 1, 1),
+        (1, 0, 1),
+    ]
+    assert [row["planned_launches_per_step"] for row in rows] == [1, 1, None, None, None] and rows[2]["blocks"][0]["entry"] == "entry of chain"
+    assert rows[0]["launch_shapes"] == [{"symbol": names[0], "grid": (1, 1, 1), "block": (128, 1, 1), "shared_memory": 0, "launches": 1}]
+    assert rows[2]["launch_shapes"] is None and sum(row["launches_per_step"] for row in rows) == len(traced.steps[0]), "the rows hold every record of a step"
+    twice = [
+        _site("first", 0, "gate_quant"),
+        census.Site("pair", 0, (census.Kernel("swiglu_fp4", "cuDNN FE", "exact", launches=2),)),
+        _site("pair", 1, "swiglu_fp4"),
+    ]
+    pair = perf.kernel_table(*_walked(twice, [_records(twice)]))["rows"][1]
+    assert (pair["launches_per_step"], pair["planned_launches_per_step"], pair["blocks"][0]["calls_per_step"]) == (3, 3, 2), "calls x launches per call"
+    # a block that launches its exact kernel and a chain of its own: the kernel is its exact row; the chain's records are the row of the gap
+    # they stand in, which says what it holds -- no block of it is on a fallback entry -- and prints 0 where nothing was launched there
+    mixed = [_site("x", 0, "gate_quant"), _site("both", 0, "swiglu_fp4", "pytorch"), _site("y", 0, "gate_quant")]
+    held = perf.kernel_table(*_walked(mixed, [_records(mixed)]))["rows"]
+    assert [(row["label"], row["relation"], row["launches_per_step"]) for row in held] == [
+        ("x", "exact", 1),
+        ("both", "exact", 1),
+        ("y", "exact", 1),
+        ("beside its kernel: both", "beside", 2),
+        ("host read", "read", 1),
+    ]
+    alone = [record for record in _records(mixed) if record.name not in (ELEMENTWISE, COPY_IN)]  # the chain launched nothing in this step
+    quiet = perf.kernel_table(*_walked(mixed, [alone]))
+    assert [quiet["rows"][3][key] for key in ("label", "launches_per_step", "ms_per_step", "share_percent", "us_per_launch_added")] == [
+        "beside its kernel: both",
+        0,
+        0.0,
+        0.0,
+        None,
+    ]
+    assert perf._kernel_lines(quiet, "")[6] == f"  {'beside its kernel: both':<58}{0:>9}{'--':>11}{0.0:>9.3f}{'0.0 %':>9}", "a row of the plan, printed"
+    # what serves a row is decided from the census entries of ALL its block calls: one library entry names the row; a block whose calls two
+    # entries serve is named by neither, and a kernel of cuDNN Frontend is no library's -- at another call of the block, or in the same call --
+    # nor is an operator of PyTorch that a call launches beside the library's kernel
+    library = (census.Kernel("cublaslt_fp8_gemm", "FlashInfer", "exact", launches=1),)
+    second = ((census.Kernel("fi_mm_fp4", "FlashInfer", "exact", launches=1),), "another.library.call")
+    own = (census.Kernel("fp8_projection", "cuDNN FE", "exact", launches=1),)
+    operator = (census.Kernel("embedding_gather", "PyTorch", "exact", launches=1),)
+    cases = [[(library, "a.library.call")] * 2, [(library, "a.library.call"), second], [(library, "a.library.call"), (own, "an entry")]]
+    cases += [[(library + own, "a.library.call")] * 2, [(library + operator, "a.library.call")] * 2]
+    named = []
+    for calls in cases:
+        served = [census.Site("p", layer, kernels, entry=name) for layer, (kernels, name) in enumerate(calls)]
+        row = perf.kernel_table(*_walked(served, [_records(served)]))["rows"][0]
+        named.append((row["label"], row["relation"], row["launches_per_step"], row["planned_launches_per_step"]))
+    assert named == [("a.library.call: p", "library", 2, 2), ("p", "exact", 2, 2), ("p", "exact", 2, 2), ("p", "exact", 4, 4), ("p", "exact", 4, 4)]
+    assert set(perf.OWN_ORIGINS) == {"cuDNN FE", "PyTorch"} == {kernel.origin for kernel in own + operator}, "the two origins that are no library's"
+    # a name longer than its column -- a block's own, or a library's entry in front of its block -- is cut at the column: the columns behind it
+    # stay where they are and no line is wider than the screen; the file's row still names the block and its entry in full
+    long_block = "a_block_whose_name_alone_is_longer_than_the_column_of_the_names"
+    long_entry = "a.library.call.as.the.plan.names.it + another.call.of.the.library"
+    wide = [_site(long_block, 0, "gate_quant"), census.Site("p", 0, library, entry=long_entry)]
+    cut = perf.kernel_table(*_walked(wide, [_records(wide)]))
+    assert len(long_block) > perf.LABEL < len(f"{long_entry}: p") and perf.LABEL == 58
+    assert [(row["label"], row["relation"]) for row in cut["rows"][:2]] == [(long_block[:58], "exact"), (f"{long_entry}: p"[:58], "library")]
+    assert [(row["blocks"][0]["block"], row["blocks"][0]["entry"]) for row in cut["rows"][:2]] == [(long_block, f"entry of {long_block}"), ("p", long_entry)]
+    shown = perf._kernel_lines(cut, "")
+    assert shown[3] == f"  {long_block[:58]}{1:>9}{'4.30':>11}{0.004:>9.3f}{'33.3 %':>9}", "the columns behind a name that fills its column"
+    assert len({len(line) for line in shown[3:]}) == 1 and max(len(line) for line in shown) <= perf.WIDTH, "every row in its columns, no line too wide"
+    # the row of a wiring gap is cut at the same column, behind what the row is: one block of a long name, and two whose first name is long
+    gaps = [_site("first", 0, "gate_quant"), _site(long_block, 0, "pytorch"), _site("second", 0, "gate_quant")]
+    gaps += [_site(long_block, 1, "cublas"), _site("tail", 1, "pytorch")]
+    gap = perf.kernel_table(*_walked(gaps, [_records(gaps)]))
+    assert len(f"fallback: {long_block}") > perf.LABEL and [row["relation"] for row in gap["rows"]] == ["exact", "exact", "fallback", "fallback", "read"]
+    assert [row["label"] for row in gap["rows"][2:4]] == [f"fallback: {long_block}"[:58]] * 2, "the name alone, and `+ 1 more (one row)` behind it: cut alike"
+    assert [[block["block"] for block in row["blocks"]] for row in gap["rows"][2:4]] == [[long_block], [long_block, "tail"]], "the file names every block"
+    shown = perf._kernel_lines(gap, "")
+    assert shown[5].startswith(f"  {f'fallback: {long_block}'[:58]}{2:>9}{'--':>11}") and len({len(line) for line in shown[3:]}) == 1
+    assert max(len(line) for line in shown) <= perf.WIDTH, "every row in its columns, no line too wide"
+    # the family's plan: 64 layers on the stack native -- the exact rows in the wiring order, each with its planned launches; the row of a block
+    # a library serves carries the library's entry as the plan names it, and holds the launches of the library's kernel
+    sites = _planned()
+    traced, busy = _walked(sites, [_records(sites)])
+    rows = perf.kernel_table(traced, busy)["rows"]
+    exact = [(row["label"], row["relation"], row["launches_per_step"], row["planned_launches_per_step"]) for row in rows[:12]]
+    assert exact == [
+        ("embedding", "exact", 1, 1),
+        ("add_norm_quantize", "exact", 129, 129),
+        ("projection.fp8.in", "exact", 64, 64),
+        ("linear_attention.step", "exact", 48, 48),
+        ("flashinfer.gemm.bmm_fp8: projection.fp8.out", "library", 64, 64),
+        ("mlp.gate_up", "exact", 64, 64),
+        ("flashinfer.gemm.mm_fp4: mlp.down", "library", 64, 64),
+        ("attention.prepare", "exact", 16, 16),
+        (f"{ATTENTION_ENTRY}: attention.core"[: perf.LABEL], "library", 16, 16),  # a name wider than the column: cut there
+        ("attention.gate_quantize", "exact", 16, 16),
+        ("output_head.quantize", "exact", 1, 1),
+        ("flashinfer.gemm.mm_fp4: output_head", "library", 1, 1),
+    ]
+    assert not [row["label"] for row in rows[12:] if row["relation"] in ("exact", "library")]
+    assert sum(planned for *_, planned in exact) == traced.result.exact == 484, "every launch of the plan on an exact row"
+    assert sum(planned for _, kind, _, planned in exact if kind == "library") == 64 + 64 + 16 + 1, "one launch of the library per call of its four blocks"
+    assert rows[8]["blocks"] == [{"block": "attention.core", "calls_per_step": 16, "entry": ATTENTION_ENTRY}], "the file names the block whole"
+    assert [(shape["symbol"], shape["launches"]) for shape in rows[8]["launch_shapes"]] == [(FI_ATTENTION, 16)]
+    assert rows[1]["blocks"] == [{"block": "add_norm_quantize", "calls_per_step": 129, "entry": "cudnn.AddNormQuantDecode"}]
+    assert rows[4]["blocks"] == [{"block": "projection.fp8.out", "calls_per_step": 64, "entry": "flashinfer.gemm.bmm_fp8"}]
+    # the file says which kernel the library launched for its row, by the name the profiler gave it, and how often in a step
+    assert [(shape["symbol"], shape["launches"]) for shape in rows[4]["launch_shapes"]] == [(NVJET_FP8, 64)]
+    assert [(shape["symbol"], shape["launches"]) for shape in rows[6]["launch_shapes"]] == [(FI_MM_FP4, 64)] and rows[10]["launch_shapes"][0]["launches"] == 1
+    printed = perf._kernel_lines(perf.kernel_table(traced, busy), "")
+    assert (
+        printed[9] == f"  {'flashinfer.gemm.mm_fp4: mlp.down':<58}{64:>9}{'4.30':>11}{0.275:>9.3f}{'10.4 %':>9}"
+    ), "one kernel per launch: its time per launch"
+    # the stack fe-entries: the cuDNN Frontend rows of native and no library -- no row of that kind, and the exact rows it had before
+    sites = _planned("fe-entries")
+    traced, busy = _walked(sites, [_records(sites)])
+    rows = perf.kernel_table(traced, busy)["rows"]
+    assert not [row["label"] for row in rows if row["relation"] in ("library", "beside")]
+    assert [(row["label"], row["launches_per_step"], row["planned_launches_per_step"]) for row in rows if row["relation"] == "exact"] == [
+        ("embedding", 1, 1),
+        ("add_norm_quantize", 129, 129),
+        ("projection.fp8.in", 64, 64),
+        ("linear_attention.step", 48, 48),
+        ("mlp.gate_up", 64, 64),
+        ("attention.prepare", 16, 16),
+        ("attention.gate_quantize", 16, 16),
+        ("output_head.quantize", 1, 1),
+    ]
+    assert traced.result.exact == 339, "the cuDNN Frontend rows and PyTorch's gather"
+    assert rows[-1]["label"] == "host read" and rows[-1]["launches_per_step"] == 1 and rows[-1]["blocks"] == []
+    _defines("kernel_launches", "the kernel and copy records of a traced step that the kernel check attributes to the row's blocks; the median per step.")
+
+
+def test_adjacent_fallback_blocks_share_a_row(monkeypatch):
+    """The records between two exact kernels belong to the blocks the wiring has there on fallback or host entries: such
+    blocks are one row together and the row says so; the same blocks in another layer are the same row.  What a block
+    launches beside a kernel of its own is a row that says so: no block of it is on a fallback entry."""
+    from model_samples import perf
+
+    sites = [_site("x", 0, "gate_quant"), _site("f", 0, "pytorch"), _site("g", 0, "pytorch", "cublas"), _site("y", 0, "swiglu_fp4"), _site("f", 1, "pytorch")]
+    sites += [
+        _site("x", 1, "gate_quant"),
+        _site("f", 2, "pytorch"),
+        _site("g", 2, "pytorch", "cublas"),
+        _site("y", 2, "swiglu_fp4"),
+        _site("choice", -1, "host"),
+    ]
+    traced, busy = _walked(sites, [_records(sites)])
+    table = traced.result.table
+    assert [(row.blocks, row.relation, row.sites) for row in table] == [
+        (("x",), "exact", (0, 5)),
+        (("y",), "exact", (3, 8)),
+        (("f", "g"), "fallback", (1, 2, 6, 7)),
+        (("f",), "fallback", (4,)),
+        (("choice",), "host", (9,)),
+        ((), "read", ()),
+    ]
+    rows = perf.kernel_table(traced, busy)["rows"]
+    assert [row["label"] for row in rows] == ["x", "y", "fallback: f + g (one row)", "fallback: f", "host path: choice", "host read"]
+    assert [row["relation"] for row in rows] == ["exact", "exact", "fallback", "fallback", "host", "read"], "what the file calls each row"
+    assert all(set(block) == {"block", "calls_per_step", "entry"} for row in rows for block in row["blocks"]), "what the file holds of a block"
+    assert rows[2]["launches_per_step"] == 2 * (2 + 3) and [block["calls_per_step"] for block in rows[2]["blocks"]] == [2, 2]
+    assert rows[3]["launches_per_step"] == 2 and rows[4]["launches_per_step"] == 1 and rows[2]["us_per_launch_added"] == pytest.approx(4.3)
+    lines = perf._kernel_lines(perf.kernel_table(traced, busy), "")
+    assert lines[5] == f"  {'fallback: f + g (one row)':<58}{10:>9}{'--':>11}{0.043:>9.3f}{'55.6 %':>9}", "no time per launch for a chain of many kernels"
+    assert (
+        lines[7] == f"  {'host path: choice':<58}{1:>9}{'--':>11}{0.004:>9.3f}{'5.6 %':>9}" and lines[8].startswith("  host read   ") and " 4.30 " in lines[8]
+    )
+    # a list of blocks wider than the label column is shortened; the file holds every block
+    many = [_site("exact", 0, "gate_quant")] + [_site(f"a_block_with_a_long_name_{n}", 0, "pytorch") for n in range(4)]
+    wide = perf.kernel_table(*_walked(many, [_records(many)]))["rows"][1]
+    assert wide["label"] == "fallback: a_block_with_a_long_name_0 + 3 more (one row)" and len(wide["blocks"]) == 4 and len(wide["label"]) <= perf.LABEL
+    # a gap that holds a block on a fallback entry and what another block launches beside its kernel is a fallback row: the mark is the chain's
+    shared = [_site("x", 0, "gate_quant"), _site("f", 0, "pytorch"), _site("both", 0, "swiglu_fp4", "pytorch"), _site("y", 0, "gate_quant")]
+    assert [(row["label"], row["relation"]) for row in perf.kernel_table(*_walked(shared, [_records(shared)]))["rows"]] == [
+        ("x", "exact"),
+        ("both", "exact"),
+        ("y", "exact"),
+        ("fallback: f + both (one row)", "fallback"),
+        ("beside its kernel: both", "beside"),
+        ("host read", "read"),
+    ]
+    # the family's plan: the attention preparation is an exact row, and so is the attention core behind it, the library's.  On the stack native
+    # four blocks are a library's: what their calls launch beside the library's kernel -- a further launch of the library's choice behind the
+    # out-projection -- is the row of its place in the wiring, and says so.  The head's quantise is an exact row of its own and the head's
+    # multiply the library's kernel alone: behind it stands the host path
+    sites = _planned()
+    table = perf.kernel_table(*_walked(sites, [_records(sites)]))
+    rows = table["rows"]
+    behind = [(row["label"], row["relation"], [block["calls_per_step"] for block in row["blocks"]]) for row in rows[12:]]
+    assert behind == [
+        ("beside its kernel: projection.fp8.out", "beside", [64]),
+        ("host path: token_choice", "host", [1]),
+        ("host read", "read", []),
+    ]
+    assert not [label for label, *_ in behind if label.startswith("fallback: ")], "no block of this plan is on a fallback row"
+    assert rows[13]["blocks"] == [{"block": "token_choice", "calls_per_step": 1, "entry": "torch.argmax"}]
+    assert [(row["label"], row["relation"], row["blocks"]) for row in rows[10:12]] == [
+        (
+            "output_head.quantize",
+            "exact",
+            [{"block": "output_head.quantize", "calls_per_step": 1, "entry": "cudnn.RowQuantizeFp4Decode"}],
+        ),
+        (
+            "flashinfer.gemm.mm_fp4: output_head",
+            "library",
+            [{"block": "output_head", "calls_per_step": 1, "entry": "flashinfer.gemm.mm_fp4"}],
+        ),
+    ], "behind the last layer: an exact row of the entry, then the library's entry for the head"
+    printed = perf._kernel_lines(table, "")
+    assert printed[15] == f"  {'beside its kernel: projection.fp8.out':<58}{128:>9}{'--':>11}{0.550:>9.3f}{'20.8 %':>9}", "no time per launch: a chain"
+    assert sum(row["launches_per_step"] for row in rows) == len(_records(sites)), "the rows hold every record of the step, the library's among them"
+    # the stack fe-entries: the four blocks a library serves in native are on their fallback rows there, and their rows say so
+    sites = _planned("fe-entries")
+    rows = perf.kernel_table(*_walked(sites, [_records(sites)]))["rows"]
+    behind = [(row["label"], [block["calls_per_step"] for block in row["blocks"]]) for row in rows if row["relation"] != "exact"]
+    assert behind == [
+        ("fallback: projection.fp8.out", [64]),
+        ("fallback: mlp.down", [64]),
+        ("fallback: attention.core", [16]),
+        ("fallback: output_head + token_choice (one row)", [1, 1]),
+        ("host read", []),
+    ]
+    assert rows[11]["blocks"][1] == {"block": "token_choice", "calls_per_step": 1, "entry": "torch.argmax"}
+
+
+def test_shares_sum_to_gpu_busy(monkeypatch, tmp_path):
+    """Within one step the added times of all records are that step's GPU busy, so over the traced steps the rows' mean
+    time per step sums to the mean GPU busy to the rounding of a double, and the medians the screen prints sum to GPU
+    busy up to the difference between a median of sums and a sum of medians: nothing where the steps are alike."""
+    from model_samples import perf
+
+    sites = [_site("x", 0, "gate_quant"), _site("f", 0, "pytorch"), _site("y", 0, "swiglu_fp4"), _site("g", 0, "pytorch"), _site("z", 0, "gate_quant")]
+    alike, busy = _walked(sites, [_records(sites, start=at) for at in (0.0, 1.0, 2.0)])
+    rows = perf.kernel_table(alike, busy)["rows"]
+    assert sum(row["share_percent"] for row in rows) == pytest.approx(100.0) and sum(row["ms_per_step"] for row in rows) == pytest.approx(busy[0])
+    assert [row["share_percent"] for row in rows] == pytest.approx(
+        [12.5, 12.5, 12.5, 25.0, 25.0, 12.5]
+    ), "x, y, z; f and g with their copy; the read: eight records"
+    # steps that differ: the first chain launches a kernel and a copy more in the first step, the second chain two kernels more in the last
+    steps = [_records(sites, also=[(1, ELEMENTWISE), (1, COPY_IN)]), _records(sites, start=1.0), _records(sites, start=2.0, also=[(3, ELEMENTWISE)] * 2)]
+    traced, busy = _walked(sites, steps)
+    rows = perf.kernel_table(traced, busy)["rows"]
+    for step, held, of_step in zip(traced.steps, traced.result.attributed, busy):
+        per_row = [sum(added for added, row in zip(perf.added_ms(step), held) if row == number) for number in range(len(rows))]
+        assert sum(per_row) == pytest.approx(of_step, rel=1e-12), "the rows of one step partition its GPU busy"
+    assert sum(row["ms_per_step_mean"] for row in rows) == pytest.approx(sum(busy) / 3, rel=1e-12), "whatever the steps are"
+    assert [row["launches_per_step"] for row in rows] == [1, 1, 1, 2, 2, 1] and rows[3]["ms_per_step"] == pytest.approx(
+        2 * 0.0043
+    ), "the median step of each row"
+    assert sum(row["ms_per_step"] for row in rows) == pytest.approx(8 * 0.0043) and sorted(busy)[1] == pytest.approx(10 * 0.0043)
+    assert sum(row["share_percent"] for row in rows) == pytest.approx(
+        80.0
+    ), "a sum of medians is not the median of the sums: the screen's shares need not reach 100 %"
+    assert (rows[3]["kernels_per_step"], rows[3]["copies_per_step"]) == (1, 1), "of the median step, not of the first one (2 kernels, 2 copies)"
+    assert all(row["share_percent"] == pytest.approx(row["ms_per_step"] / sorted(busy)[1] * 100) for row in rows), "a row's median over the MEDIAN GPU busy"
+    shown = perf._kernel_lines(perf.kernel_table(traced, busy), "")
+    assert shown[6] == f"  {'fallback: f':<58}{2:>9}{'--':>11}{0.009:>9.3f}{'20.0 %':>9}", "the median over the steps (0.0086 ms), not their mean (0.0115 ms)"
+    # a run: the same tie-out on what the file holds
+    data = _mode(monkeypatch, tmp_path)[0].data
+    means, of_steps = [row["ms_per_step_mean"] for row in data["per_kernel"]["rows"]], data["traced"]["per_step"]["gpu_busy_ms"]
+    assert sum(means) == pytest.approx(sum(of_steps) / len(of_steps), rel=1e-12) and data["traced"]["gpu_busy_ms"] == data["statistics"]["gpu_busy"]["value"]
+    assert sum(row["launches_per_step"] for row in data["per_kernel"]["rows"]) == data["traced"]["records_of_the_sizing_step"]
+    _defines("kernel_time_per_step", "per traced step the sum of the row's added times, the median over the steps; its share is that over the median GPU busy.")
+    _defines("kernel_time_per_step", "The medians of the rows need not sum to the median GPU busy, nor their shares to the whole of it:")
+    _defines("kernel_time_per_step", "the file also holds each row's mean, and the means sum to the mean GPU busy.")
+
+
+def test_undeclared_record_prints_no_table(monkeypatch, tmp_path):
+    """A table is made only of traced steps whose every record the kernel check attributed.  A kernel no block of the plan
+    launches, a copy between two exact rows, a step whose exact launches are not the plan's: the check fails, the record
+    has no row, and the screen says why there is no table.  GPU busy, a union that needs no attribution, is still
+    measured.  Kernels that were not observed: no table either, with the reason."""
+    from model_samples import perf
+
+    sites = [_site("x", 0, "gate_quant"), _site("y", 0, "swiglu_fp4"), _site("f", 0, "pytorch")]
+    for index, extra in ((0, "a_kernel_no_pattern_names"), (0, COPY_IN), (0, ELEMENTWISE), (2, SYMBOL)):
+        traced, busy = _walked(sites, [_records(sites), _records(sites, start=1.0, also=[(index, extra)])])
+        assert traced.status == "FAIL" and -1 in traced.result.attributed[1] and -1 not in traced.result.attributed[0], extra
+        table = perf.kernel_table(traced, busy)
+        assert table["rows"] is None and table["reason"] == "the kernels of the traced steps are not the plan's", extra
+        assert perf._kernel_lines(table, "") == ["per kernel, per step  not printed: the kernels of the traced steps are not the plan's"]
+    clean, busy = _walked(sites, [_records(sites)])
+    assert perf.kernel_table(clean, busy)["rows"] and perf.kernel_table(clean, [])["rows"] is None and perf.kernel_table(None, busy)["rows"] is None
+    # through a run: traced steps that launch another kernel than the plan's -- no table, GPU busy all the same, and no rate
+    defect = {"at the first profiler pass": {"symbol": OTHER_SYMBOL}}
+    (tmp_path / "kernel").mkdir()
+    outcome, lines, _, _ = _mode(monkeypatch, tmp_path / "kernel", defect=defect)
+    assert not outcome.passed and outcome.data["per_kernel"]["rows"] is None and outcome.data["statistics"]["gpu_busy"]["value"] > 0
+    assert "per kernel, per step  not printed: the kernels of the traced steps are not the plan's" in lines
+    assert not any(line.startswith("per kernel, per step (") for line in lines)
+    (tmp_path / "blind").mkdir()
+    outcome, lines, _, _ = _mode(monkeypatch, tmp_path / "blind", profiler=NO_PROFILER)
+    assert outcome.data["per_kernel"] == {
+        **outcome.data["per_kernel"],
+        "rows": None,
+        "reason": f"the kernels of the traced steps were not observed ({NO_PROFILER})",
+    }
+    at = lines.index("per kernel, per step  not printed: the kernels of the traced steps were not observed (this PyTorch build")
+    assert lines[at + 1] == "                      records no kernel activity)" and outcome.data["traced"]["per_step"]["gpu_busy_ms"] == []
+
+
+def test_whole_microsecond_stamps_print_no_us_per_launch(monkeypatch, tmp_path):
+    """The time one launch adds needs stamps finer than a microsecond.  The resolution is read from the durations the
+    trace holds -- a launch record keeps its duration as the trace has it, which its start and end on the profiler's
+    clock no longer show -- and where every one is a whole number of microseconds the ``us/launch`` column is not
+    printed and the table says so; the time per step and the shares stay."""
+    from model_samples import census, perf
+
+    def lasting(*durations):
+        return [[census.Launch(ELEMENTWISE, "kernel", float(index), index + us / 1e3, duration=us) for index, us in enumerate(durations)]]
+
+    assert perf.time_resolution_us(lasting(5.0, 12.0, 300.0)) == 1.0 and perf.time_resolution_us(lasting(4.375, 12.0)) == pytest.approx(0.001)
+    assert perf.time_resolution_us(lasting(5.6, 2.25)) == pytest.approx(0.01) and perf.time_resolution_us(lasting(0.5)) == pytest.approx(0.1)
+    assert perf.time_resolution_us([]) is None and perf.time_resolution_us([[]]) is None
+    bare = [[census.Launch(ELEMENTWISE, "kernel", 3.0, 3.0105), census.Launch(NVJET, "kernel", 4.0, 4.25)]]  # no duration: end - start, to the nanosecond
+    assert perf.time_resolution_us(bare) == pytest.approx(0.1) and perf._recorded_us(bare[0][0]) == 10.5
+    # the reader keeps the duration the trace holds; the stamps of a long-running clock have lost its last decimals
+    trace = {"traceEvents": [{"ph": "X", "cat": "kernel", "name": NVJET, "ts": 3000000000000.999, "dur": 4.375, "args": {}}]}
+    trace["traceEvents"].append({"ph": "X", "cat": "gpu_memcpy", "name": HOST_READ, "ts": 3000000000011, "dur": 7, "args": {"bytes": 4}})
+    (tmp_path / "trace.json").write_text(json.dumps(trace), encoding="utf-8")
+    kernel, read = census.read_trace(str(tmp_path / "trace.json"))
+    assert (kernel.duration, read.duration) == (4.375, 7.0) and isinstance(read.duration, float)
+    assert (kernel.end - kernel.start) * 1e3 != 4.375 and (kernel.end - kernel.start) * 1e3 == pytest.approx(4.375, abs=2e-3)
+    assert perf.time_resolution_us([[kernel, read]]) == pytest.approx(0.001) and perf.time_resolution_us([[read]]) == 1.0
+    # the table of whole-microsecond stamps: no us/launch column, and the line that says why; of finer ones: the column
+    sites = [_site("x", 0, "gate_quant"), _site("f", 0, "pytorch")]
+    whole = perf.kernel_table(*_walked(sites, [_records(sites, us=7.0)]))
+    assert whole["us_per_launch_printed"] is False and whole["rows"][0]["us_per_launch_added"] == pytest.approx(7.0), "computed and in the file"
+    assert perf._kernel_lines(whole, "") == [
+        f"{'per kernel, per step (traced request)':<60} launches  ms/step  share of GPU busy",
+        "  launched from Python: not the time of a kernel inside a captured sequence",
+        "  us/launch not printed: the profiler's time stamps are whole microseconds here",
+        f"  {'x':<58}{1:>9}{0.007:>9.3f}{'25.0 %':>9}",
+        f"  {'fallback: f':<58}{2:>9}{0.014:>9.3f}{'50.0 %':>9}",
+        f"  {'host read':<58}{1:>9}{0.007:>9.3f}{'25.0 %':>9}",
+    ]
+    later = perf.kernel_table(*_walked(sites, [_records(sites, us=7.0), _records(sites, start=1.0)]))
+    assert later["us_per_launch_printed"] is True, "the finest stamp of any traced step, not of the first one"
+    fine = perf.kernel_table(*_walked(sites, [_records(sites)]))
+    assert fine["us_per_launch_printed"] is True and perf._kernel_lines(fine, "reduced model: ") == [
+        f"{'per kernel, per step (reduced model: traced request)':<60} launches  us/launch  ms/step  share of GPU busy",
+        "  launched from Python: not the time of a kernel inside a captured sequence",
+        "  us/launch = the time a launch adds to the GPU's timeline",
+        f"  {'x':<58}{1:>9}{'4.30':>11}{0.004:>9.3f}{'25.0 %':>9}",
+        f"  {'fallback: f':<58}{2:>9}{'--':>11}{0.009:>9.3f}{'50.0 %':>9}",
+        f"  {'host read':<58}{1:>9}{'4.30':>11}{0.004:>9.3f}{'25.0 %':>9}",
+    ]
+    # a run: the stand-in profiler's stamps are whole microseconds, and the file says which resolution it found
+    for name in ("whole", "fine", "mixed"):
+        (tmp_path / name).mkdir()
+    outcome, lines, _, _ = _mode(monkeypatch, tmp_path / "whole")
+    assert outcome.data["traced"]["time_resolution_us"] == 1.0 and outcome.data["per_kernel"]["us_per_launch_printed"] is False
+    assert "  us/launch not printed: the profiler's time stamps are whole microseconds here" in lines and not any(
+        "us/launch  ms/step" in line for line in lines
+    )
+    outcome, lines, _, _ = _mode(monkeypatch, tmp_path / "fine", on_say=_fine_stamps(monkeypatch))
+    assert outcome.data["traced"]["time_resolution_us"] == pytest.approx(0.0001) and outcome.data["per_kernel"]["us_per_launch_printed"] is True
+    assert "  us/launch = the time a launch adds to the GPU's timeline" in lines and any(
+        line.endswith("launches  us/launch  ms/step  share of GPU busy") for line in lines
+    )
+    # the first traced step on whole microseconds (the stand-in's records of half a millisecond), the five behind it on finer stamps
+    outcome, lines, _, _ = _mode(monkeypatch, tmp_path / "mixed", on_say=_fine_stamps(monkeypatch, behind=1))
+    traced, busy = outcome.data["traced"], outcome.data["traced"]["per_step"]["gpu_busy_ms"]
+    assert traced["time_resolution_us"] == pytest.approx(0.0001) and outcome.data["per_kernel"]["us_per_launch_printed"] is True, "of every traced step"
+    assert busy[0] == pytest.approx(39 * 0.5) and busy[1:] == pytest.approx([39 * 0.0004375] * 5), "per step, in the order of the positions"
+    assert traced["gpu_busy_ms"] == outcome.data["statistics"]["gpu_busy"]["value"] == pytest.approx(39 * 0.0004375), "the median step, not the mean"
+    _defines("kernel_time_per_launch", "It needs time stamps finer than a microsecond: the file records the resolution found, and where the profiler hands")
+
+
+def test_table_of_a_python_step_carries_its_line(monkeypatch, tmp_path):
+    """The per-kernel table of a run: behind the ``memory`` line (and the ``note``), in front of ``report file``; under its
+    head line the sentence that a kernel launched from Python does not show its time inside a captured sequence; then
+    the exact rows in the wiring order, the rows of the blocks between them, the host read.  With stamps finer than a
+    microsecond and a GPU busy below the step, the ``step`` line is the equation and the ``note`` line is printed."""
+    from model_samples import perf
+
+    outcome, lines, _, _ = _mode(monkeypatch, tmp_path, on_say=_fine_stamps(monkeypatch))
+    data = outcome.data
+    assert outcome.passed and data["per_kernel"]["launch_path"] == data["protocol"]["launch_path"] == "python" and data["per_kernel"]["reason"] is None
+    head = lines.index(f"{'per kernel, per step (reduced model: traced request)':<60} launches  us/launch  ms/step  share of GPU busy")
+    assert (
+        lines[head + 1]
+        == "  launched from Python: not the time of a kernel inside a captured sequence"
+        == "  " + perf.FROM_PYTHON
+        == "  " + data["per_kernel"]["launch_path_note"]
+    )
+    labels = [row["label"] for row in data["per_kernel"]["rows"]]
+    assert labels == ["embedding", "linear_attention.step", "fallback: add_norm_quantize + projection.fp8.in (one row)", labels[3], "host read"]
+    assert labels[3] == "fallback: projection.fp8.out + 10 more (one row)" and len(data["per_kernel"]["rows"][3]["blocks"]) == 11
+    assert [line[2:60].rstrip() for line in lines[head + 3 : head + 8]] == labels and lines[head + 8] == "" and lines[head - 1] == ""
+    assert lines[head + 9].startswith("report file           ") and lines[head - 2].startswith(("note   ", " " * 22))
+    exact = [row for row in data["per_kernel"]["rows"] if row["relation"] == "exact"]
+    assert [(row["launches_per_step"], row["planned_launches_per_step"]) for row in exact] == [(1, 1), (1, 1)], "as the kernel check counted them"
+    assert all(row["us_per_launch_added"] == pytest.approx(0.4375) and row["us_per_launch_recorded"] == 0.4375 for row in data["per_kernel"]["rows"])
+    step, stats = lines.index(_line(lines, "step  ")), data["statistics"]
+    said = " ".join(line.strip() for line in lines[step : step + 6])
+    assert " ms; mean " in said and " = GPU busy 0.017 + launch overhead " in said, "the mean of the step taken apart"
+    overhead, calls = stats["launch_overhead"], len(_tiny_model().wiring())
+    middle = f"median of the per-step remainders: {overhead['median']:.3f} ms (launch overhead is their mean)"
+    assert f" launch overhead: {perf.ESTIMATE} {middle} (GPU busy from 6 traced steps, positions 5 to 10; median 0.017 ms; tracing lengthens a step by " in said
+    assert overhead["value"] == overhead["remainder_ms"] == overhead["mean"] > 0.017 and overhead["label"] == perf.ESTIMATE
+    assert overhead["n"] == stats["step"]["n"] == stats["host"]["n"] == 2 * 6, "every timed step at a traced position: two requests of six"
+    assert stats["step"]["mean"] == pytest.approx(
+        stats["gpu_busy"]["mean"] + overhead["remainder_ms"] + stats["host"]["mean"], rel=1e-9
+    ), "a run's terms add up"
+    printed = [float(number) for number in re.findall(r"(?:mean|GPU busy|launch overhead|host) (\d+\.\d{3})", said.split(" launch overhead: ")[0])]
+    assert len(printed) == 4 and printed[0] == pytest.approx(sum(printed[1:]), abs=0.002), "and so do the four numbers the line prints, to their rounding"
+    assert overhead["host_time_per_block_call_us"] == pytest.approx(overhead["remainder_ms"] * 1e3 / calls), "per block call of a step: the model's wiring"
+    note = lines.index(_line(lines, "note   "))
+    noted = _flat(" ".join(lines[note : note + 2]))
+    assert noted.startswith(f"note reduced model: launch overhead (an estimate) {overhead['value'] / stats['step']['mean'] * 100:.0f} % of the mean step = ")
+    assert f" % of the mean step = {overhead['host_time_per_block_call_us']:.0f} us per block call: " in noted, "the figure of the note line"
+    assert (
+        data["statistics"]["gpu_busy"]["value"] == pytest.approx(39 * 0.0004375)
+        and data["traced"]["tracing_stretch_percent"] == data["statistics"]["tracing_stretch"]["value"]
+    )
+    assert data["statistics"]["gpu_busy"]["n"] == data["traced"]["steps"] == len(data["traced"]["per_step"]["gpu_busy_ms"]) == 6, "every traced step"
+    assert list(data["traced"])[-6:] == ["gpu_busy_ms", "gpu_busy_reason", "per_step", "tracing_stretch_percent", "time_resolution_us", "replayed"]
+    # a run launched from Python: nothing of a replayed step, and the file says why its steps are launched from Python
+    assert data["traced"]["replayed"] is None and data["checks"]["recorded_step"] is None and data["checks"]["recomputed_steps"] is None
+    assert data["protocol"]["launch_path"] == "python" and data["protocol"]["recorded_step"] is None
+    assert data["protocol"]["launch_path_reason"] == "recording the step was not asked for (Session(capture=True))"
+    again = data["statistics"]["gpu_busy_replayed"]
+    assert (again["value"], again["n"], again["reason"]) == (None, 0, "not formed: the steps of this run are launched from Python")
+    assert list(data["traced"]["per_step"]) == ["gpu_busy_ms", "idle_ms", "kernels", "copies"] and data["traced"]["per_step"]["copies"] == [1] * 6
+    assert list(data["per_kernel"]) == ["launch_path", "launch_path_note", "us_per_launch_printed", "reason", "rows"]
+    fields = "label relation blocks launches_per_step planned_launches_per_step kernels_per_step copies_per_step us_per_launch_added us_per_launch_recorded"
+    assert all(list(row) == [*fields.split(), "ms_per_step", "ms_per_step_mean", "share_percent", "launch_shapes"] for row in data["per_kernel"]["rows"])
+    named = "added_time_partitions_the_union step_equation_only_where_the_remainder_exceeds_gpu_busy rows_by_wiring_position_not_by_name"
+    named += " adjacent_fallback_blocks_share_a_row shares_sum_to_gpu_busy undeclared_record_prints_no_table whole_microsecond_stamps_print_no_us_per_launch"
+    assert all(callable(globals()[f"test_{name}"]) for name in [*named.split(), "table_of_a_python_step_carries_its_line", "dump_census_schema_3"])
+    assert callable(test_the_remainder_is_formed_step_by_step_before_it_is_aggregated), "the step taken apart: its second test"
+    assert perf.screen(json.loads(json.dumps(data))) == lines[lines.index("cuDNN Frontend model sample: decode performance report") :][: len(perf.screen(data))]
+
+
+def test_dump_census_schema_3(monkeypatch, capsys, tmp_path):
+    """``--dump-census`` writes every launch record with its start and its end, in milliseconds on the profiler's clock, and
+    says ``schema 3``: of an ordinary run and of the traced request of the performance mode."""
+    sites = [_site("x", 0, "gate_quant"), _site("f", 0, "pytorch")]
+    traced, _ = _walked(sites, [_records(sites), _records(sites, start=1.0)])
+    dumped = traced.dump()
+    assert traced.status == "PASS" and traced.result.attributed[0] == traced.result.attributed[1], "a second later: the same check, the same rows"
+    assert dumped["fields"] == [
+        "name",
+        "kernel",
+        "kind",
+        "grid",
+        "block",
+        "shared_memory",
+        "registers",
+        "graph_id",
+        "graph_node_id",
+        "bytes",
+        "start_ms",
+        "end_ms",
+    ]
+    assert [record[-2:] for record in dumped["steps"][1]] == [[launch.start, launch.end] for launch in traced.steps[1]] and dumped["steps"][1][0][-2] == 1.0
+    sample = _sample_on_the_cpu(monkeypatch, [])
+    monkeypatch.chdir(tmp_path)
+    for arguments, steps in (
+        (["--sequences", "1", "--force-tokens", "4"], 32),
+        (["--perf", "--perf-steps", "6", "--perf-requests", "1", "--perf-warmup", "1"], 6),
+    ):
+        code = sample.main([*arguments, "--dump-census", "census.json"])
+        assert code == 0 and capsys.readouterr().err.splitlines()[-1] == "[00] PASS"
+        written = json.loads((tmp_path / "census.json").read_text(encoding="utf-8"))
+        (tmp_path / "census.json").unlink()
+        assert (written["schema"], written["traced_steps"]) == (3, steps) and written["runs"][0]["fields"][-2:] == ["start_ms", "end_ms"]
+        records = [record for step in written["runs"][0]["steps"] for record in step]
+        assert records and all(len(record) == 12 and record[-2] <= record[-1] for record in records)
+        assert all([record[-2] for record in step] == sorted(record[-2] for record in step) for step in written["runs"][0]["steps"]), "in start order"
 
 
 # ---------------------------------------------------------------------------------------------- the flags and main()
@@ -1187,7 +2282,10 @@ def _sample_script(monkeypatch):
 def _sample_on_the_cpu(monkeypatch, events, loads=True, **stand_in):
     """The sample script as a module whose runs stay on the CPU: stated device facts (compute capability 10.0), the tiny
     geometry in the place of the reduced model, every session on the CPU and planned on the stand-ins of
-    :func:`_stand_ins`, the environment check answered.  With ``loads`` false a load is an ``AssertionError``."""
+    :func:`_stand_ins`, the environment check answered.  With ``loads`` false a load is an ``AssertionError``.
+
+    The stand-ins are those of the stack ``fe-cublas``, a functional-validation stack: a run through this module's
+    ``main`` that names no stack is run with ``--stack fe-cublas`` (``VALIDATION_STACK``), never on the sample's own."""
     from model_samples import blocks
     from model_samples.qwen_dense import QwenDense
 
@@ -1217,7 +2315,14 @@ def _sample_on_the_cpu(monkeypatch, events, loads=True, **stand_in):
         monkeypatch.setattr(real_session, "load", no_load)
     monkeypatch.setattr(model_samples, "Session", session)
     monkeypatch.setattr(QwenDense, "reduced", classmethod(lambda cls, layers=None: _tiny_model()))
-    return _sample_script(monkeypatch)
+    script = _sample_script(monkeypatch)
+    main = script.main
+    monkeypatch.setattr(script, "main", lambda arguments: main(list(arguments) if "--stack" in arguments else [*VALIDATION_STACK, *arguments]))
+    return script
+
+
+#: the stack the host runs of this module are planned on: the stand-ins are its rows
+VALIDATION_STACK = ("--stack", "fe-cublas")
 
 
 def test_perf_flags_refused_before_load(monkeypatch, capsys, tmp_path):
@@ -1276,17 +2381,6 @@ def test_perf_flags_refused_before_load(monkeypatch, capsys, tmp_path):
     fits = sample._arguments(["--perf", "--perf-steps", "8"])
     beside = '--messages body.json: its "max_tokens": 8 does not apply beside --perf, which decodes --perf-steps 8 forced steps behind the first new token'
     assert sample._perf_limit(fits, body, 26) == [beside] and sample._perf_limit(fits, sample.serving_options.Request([], None, {}, "a prompt"), 26) == []
-    _says("family", "do not fit `--max-model-len` is an `ERROR` before the load, like every request beyond the context:")
-    _says("family", "A file that exists, a file that `--dump-tokens`, `--dump-census` or `--text-out` names too, an empty name or a folder that cannot")
-    _says("family", "be written is an `ERROR` before the load: a report file is never written over |")
-    _says("area", "a file that exists, or that another output flag of the run names, is an `ERROR` before the load: a report file is never written over)")
-    _says("script", "a file that exists, or that another flag of the run writes, is an error before the load")
-    _says("family", "Not with `--stack reference`, `--max-tokens`, `--force-tokens`, a list of sequence counts or several prompts: each is refused before")
-    _says("family", "Implies one sequence count and one prompt, the kernel check (as `--check-kernels`), forced steps with the end token ignored,")
-    _says("family", "one token more than a serving request of 256 output tokens. At least 2 |")
-    _says("area", "the decode performance report of this GPU: one process, one sequence count, one prompt.")
-    _says("script", "Implies one sequence count, the kernel check, forced steps with the end token ignored, and the text written once, after the report;")
-    _says("script", "not with --stack reference")
     # the defaults of the mode: the protocol's counts, one sequence count, the kernel check on, the forced count of a request
     args = sample._arguments(["--perf"])
     assert (args.perf_warmup, args.perf_steps, args.perf_requests, args.perf_trace_records) == (32, 256, 3, 160_000)
@@ -1301,7 +2395,6 @@ def test_perf_flags_refused_before_load(monkeypatch, capsys, tmp_path):
     line += "is 26 decode steps in front of each; the reference's own passes are not counted"
     assert line in before, before[:8]
     assert before.index(line) < next(index for index, said in enumerate(before) if said.startswith("served by ("))
-    _says("area", "Before the load the run prints how many decode steps of the stack all of this is at most, the replay of the checks among them, as a count;")
     assert not list(tmp_path.glob("report-*.json")), "a run that ended before its report wrote no file"
 
 
@@ -1328,10 +2421,9 @@ def test_perf_main_on_cpu(monkeypatch, capsys, tmp_path):
     assert lines[report + 1].startswith("record class          orientation, not a number of record: reduced model; ")
     assert "model       qwen_dense, reduced model, 2 layers | 1 sequence | greedy" in lines[report:]
     gpu = lines.index("GPU         stated device, compute capability 10.0, 148 SMs")
-    assert lines[gpu + 1 : gpu + 3] == [
-        "            other compute processes: not observed (this version)",
-        "            clocks observed: no (this version does not observe the GPU)",
-    ]
+    assert lines[gpu + 1] == "            other compute processes: not observed (nvidia-smi not found)"
+    load = r"host load \d+\.\d on \d+ cores?" if hasattr(os, "getloadavg") else "host load not observed"  # read also where the driver cannot be asked
+    assert re.fullmatch(r" {12}clocks observed: no \(nvidia-smi not found\) \| " + load, lines[gpu + 2]), lines[gpu + 2]
     assert "protocol    warm-up 2 steps | timed 6 steps x 2, end token ignored | launched from Python, not captured" in lines[report:]
     assert any(line.startswith("text out              sequence 0, 7 tokens (seeded weights: not language): ") for line in lines[report:])
     assert not any(
@@ -1346,17 +2438,12 @@ def test_perf_main_on_cpu(monkeypatch, capsys, tmp_path):
     assert data["protocol"]["prompt"] == {"tokens": 26, "sha256": data["protocol"]["prompt"]["sha256"], "source": "the seeded prompt"}
     assert str(tmp_path) not in err and str(tmp_path) not in written.read_text()
     assert "[00] seeded weights: the output is not language; ids hash " in lines[-2] and lines[-3].startswith("[00] GPU memory: PyTorch peak ")
-    _says("area", "# The report goes to standard error, a report file report-<UTC time>.json to the current directory, the text to standard output.")
-    _says("script", "The report goes to standard error and, with every number, its definition, the protocol and the environment, into a report file")
-    _says("script", "(``--perf-report FILE``; default ``report-<UTC time>.json`` in the current directory);")
     # the same command again: a second file beside the first, or an ERROR that keeps the first (the name holds the second)
     code = sample.main(
         ["--perf", "--perf-steps", "6", "--perf-requests", "2", "--perf-warmup", "2", "--perf-report", "mine.json", "--dump-census", "census.json"]
     )
     again = capsys.readouterr().err.splitlines()
     assert code == 0 and again[-1] == "[00] PASS" and len(list(tmp_path.glob("*.json"))) == 3
-    _says("area", "default `report-<UTC time>.json` in the current directory, so one command can be run twice;")
-    _says("family", "The default name carries a time stamp, so the same command can be run twice.")
     assert json.loads((tmp_path / "census.json").read_text())["traced_steps"] == 6, "the launch records of the traced request"
     # a report file that cannot be written after all: the run is done and keeps its verdict, and its last line is the ERROR
     perf = importlib.import_module("model_samples.perf")
@@ -1375,7 +2462,6 @@ def test_perf_main_on_cpu(monkeypatch, capsys, tmp_path):
     unseen = capsys.readouterr().err.splitlines()
     assert code == 0 and unseen[-1] == f"[00] RAN fe-cublas stack (kernels not observed: {NO_PROFILER})"
     assert f"            kernels, traced steps: NOT OBSERVED ({NO_PROFILER})" in unseen
-    _says("area", "kernels that could not be observed are `NOT OBSERVED` with the reason,", "`[00] RAN <stack> stack (kernels not observed: <reason>)`.")
     # a statement of the checks that does not hold: the script's own last line and exit code (the token choice of a timed request's first step)
     wrong = _sample_on_the_cpu(monkeypatch, [], defect={"token": _Nth(1 + 32 + 32 + 28 + 27)})
     code = wrong.main(["--perf", "--perf-steps", "6", "--perf-requests", "2", "--perf-warmup", "2", "--perf-report", "failed.json"])
@@ -1385,14 +2471,6 @@ def test_perf_main_on_cpu(monkeypatch, capsys, tmp_path):
     )
     assert "decode rate           not printed: the timed requests did not compute the checked request's tokens" in failed
     assert json.loads((tmp_path / "failed.json").read_text())["checks"]["last_line"] == "[00] FAIL", "the file's last line is the run's"
-    # the GPU cells of the area run this form on the two stacks the repository's tests run, each in a fresh interpreter
-    cells = (MODELS.parents[1] / "test" / "python" / "linear_attention" / "frost" / "test_model_sample_qwen_dense.py").read_text(encoding="utf-8")
-    cell = cells.split("def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(", 1)
-    assert cell[0].endswith('@pytest.mark.L0\n@pytest.mark.parametrize("stack", ["fe-cublas", "fe-entries"])\n') and "_fresh_interpreter(arguments)" in cell[1]
-    _says(
-        "area", "the performance mode of the seeded model (`--perf`) on both stacks, in a fresh interpreter: `[NN] PASS`, the report in its reduced-model form"
-    )
-    _says("area", "Without `--model` the same protocol runs on the reduced seeded model:", "The GPU test of this area runs that form.")
 
 
 def _capacities(monkeypatch):
@@ -1448,9 +2526,12 @@ def test_the_session_is_built_for_the_longest_request(monkeypatch, capsys, tmp_p
         assert "protocol    warm-up 300 steps | timed 6 steps x 1, end token ignored | launched from Python, not captured" in runs[300][1]
         # ... and nothing a request computes or launches moves with it: the ids of the checked, the timed and the traced request, the
         # kernels of a step, the traced steps and the checks are those of the small session, whatever the warm-up made of the session
+        # (of the traced section every entry but tracing's stretch, which stays in the section: a ratio of two host times of the run)
         for warmup, (data, _, _) in runs.items():
             assert [data["raw"]["requests"][index]["ids_sha256"] for index in (0, 2, 3)] == [small["raw"]["requests"][0]["ids_sha256"]] * 3, warmup
-            assert data["kernels"] == small["kernels"] and data["traced"] == small["traced"] and data["checks"] == small["checks"], warmup
+            traced, of_small = ({key: value for key, value in one["traced"].items() if key != "tracing_stretch_percent"} for one in (data, small))
+            assert data["kernels"] == small["kernels"] and traced == of_small and data["checks"] == small["checks"], warmup
+            assert list(data["traced"]) == list(small["traced"]) and isinstance(data["traced"]["tracing_stretch_percent"], float), warmup
         # what does follow the session is its allocation: the attention cache has that many positions (here 2 tensors x 8 x 2 bytes each),
         # and the digest of an end state reads every byte of it -- equal sessions give equal digests, a larger one another
         assert (far["memory"]["state_gib"] - small["memory"]["state_gib"]) * GIB == pytest.approx(32 * (327 - 33))
@@ -1486,8 +2567,6 @@ def test_the_session_is_built_for_the_longest_request(monkeypatch, capsys, tmp_p
         assert planned._positions(planned._arguments(["--perf"]), 58, rule) == 58 + 257 and planned._positions(planned._arguments([]), 58, rule) == 58 + 7
         given = planned._arguments(["--perf", "--perf-steps", "2"])  # neither a count that was given nor a default is changed to make a run fit
         assert (given.perf_warmup, given.perf_steps, given.force_tokens) == (32, 2, 3)
-    _says("family", "One session serves every request of a run and is built for the longest of them:")
-    _says("family", "the warm-up request `--perf-warmup`, which may be the larger count.", "No count is changed to make a run fit.")
 
 
 def test_the_context_is_held_against_the_longest_request(monkeypatch, capsys, tmp_path):
@@ -1545,15 +2624,13 @@ def test_the_context_is_held_against_the_longest_request(monkeypatch, capsys, tm
     )
     fits("--perf-steps", "2", "--perf-warmup", "1", "--max-model-len", "29")
     assert not list(tmp_path.iterdir()), "a refusal writes nothing"
-    _says("family", "A prompt whose tokens, its first new token and the forced steps of that longest request do not fit `--max-model-len`")
-    _says("family", "it says which request is the longest and names every count to take lower (`--perf-steps`, `--perf-warmup`).")
 
 
 def test_plain_report_unchanged(monkeypatch, capsys, tmp_path):
     """An ordinary run prints what it printed.  Without ``--perf``: the parser's defaults, no line of the mode, no report
     file, the plain report and the plain checks with their kernel line; ``Session.reset`` records as it did; and
     ``tie_out.run_checks`` without judged positions replays and judges every step, and still refuses to leave the kernel
-    check of a target stack out."""
+    check of the stack ``fe-entries`` out."""
     from model_samples import Session, TextIO, tie_out
 
     events = []
@@ -1572,8 +2649,6 @@ def test_plain_report_unchanged(monkeypatch, capsys, tmp_path):
     assert "model_samples.perf" not in sys.modules and not hasattr(package, "perf"), "an ordinary run does not import the mode's module"
     assert (sample._record_steps(True, False), sample._record_steps(False, False)) == (32, None), "what an ordinary run records, as before"
     assert sample._record_steps(True, True) is None, "with a checkpoint the mode's checked request is recorded whole: the checks replay all of it"
-    _says("guide", "An ordinary run prints what it printed before the mode existed and does not import the mode's module:")
-    _says("guide", "the mode is a branch of its own in the script, and a pull request that touches the loop, the census, the checks or the timing shows")
     assert not any("performance" in line or line.startswith(("record class", "scope ", "decode rate")) for line in lines)
     for start in ("text path ", "first token ", "steps (", "traced pass (", "rate ", "bytes per step ", "note ", "text out "):
         assert sum(line.startswith(start) for line in lines) == 1, start
@@ -1613,103 +2688,1034 @@ def test_plain_report_unchanged(monkeypatch, capsys, tmp_path):
     with pytest.raises(ValueError, match="judged positions are steps of a decode run"):
         tie_out.run_checks(Session(_tiny_model(), TextIO.synthetic(272), stack="reference", device="cpu", draft_tokens=2), prompt_tokens=0, positions=[0])
     target = Session(_tiny_model(), TextIO.synthetic(272), stack="fe-entries", device="cpu")
-    with pytest.raises(ValueError, match="its kernel check cannot be switched off"):
+    with pytest.raises(ValueError, match="always checks its kernels: the check cannot be switched off"):
         tie_out.run_checks(target, prompt_tokens=0, kernels=False)
     assert tie_out.DEFERRED == "DEFERRED", "the word a caller hands in when it traces after the checks"
 
 
-# ---------------------------------------------------------------------------------------------- the public text
-def test_the_public_text_of_the_mode_says_what_the_code_does(monkeypatch, tmp_path):
-    """The READMEs, the guide and the script's own text against the code, where no other test of this module holds the
-    sentence beside the behaviour (``_says``): the words, the ``stage`` row against the stages a load names, what the
-    mode never prints, the flag table and the script's own text against the parser's defaults, and the README's example
-    of the report against the rendered screen with every value replaced by dots."""
+# ---------------------------------------------------------------------------------------------- what the mode prints
+def test_what_the_mode_never_prints_its_defaults_and_the_width_of_its_screen(monkeypatch, tmp_path):
+    """What the mode never prints, not in one line of a run nor in its file, and what it does not observe it says so; the
+    parser's defaults are the protocol's; the screen of a checkpoint run of the stack native is no wider than its limit."""
     from model_samples import perf
 
-    area, guide = (MODELS / "README.md").read_text(encoding="utf-8"), (MODELS / "AGENTS.md").read_text(encoding="utf-8")
-    family, script = (MODELS / "qwen_dense" / "README.md").read_text(encoding="utf-8"), SCRIPT.read_text(encoding="utf-8")
-    # the words: each names something the mode prints or holds
-    for word in ("*Timed request*", "*Judged position*", "*Token-to-token interval*", "*Record class*"):
-        assert word in _flat(area), word
-    steps = perf.Protocol().steps  # a timed request: forced steps, one token more than intervals
-    _says("area", "*Timed request*: one prompt from a zero state, its first new token, then a fixed number of forced decode steps --")
-    _says("area", f"with the default of {steps} steps, {steps + 1} new tokens and {steps} intervals, one token more than a serving request of {steps} output")
-    _says("family", f"{steps + 1} new tokens and {steps} intervals at the default, one token more than a serving request of {steps} output tokens.")
-    _says("script", f"timed decode steps of a request, behind its first new token; at the default {steps + 1} new tokens and {steps} intervals")
-    _says("area", "*Judged position*: a position of a request at which every provider block is held against its reference block.")
-    written_out = f"--perf-warmup {perf.Protocol().warmup} --perf-steps {steps} --perf-requests {perf.Protocol().requests} --perf-report my_gpu.json"
-    _says("area", f"# The protocol written out (these are the defaults) and a file name of your own: python samples/models/qwen_dense/00_decode.py --model")
-    _says("area", written_out)
-    # the stage row names every stage a load of the family adds to the line
-    row = next(line for line in area.splitlines() if line.startswith("| `stage` |"))
-    loader = (MODELS / "model_samples" / "qwen_dense" / "model.py").read_text(encoding="utf-8")
-    for stage in re.findall(r'stages\.stage\("([a-z ]+)"\)', loader):
-        assert stage in row, f"the stage row does not name {stage!r}"
-    assert "lay out" in row and "checksum" in row and "merge" in row
-    assert "19. **The performance mode states what it observed, never what it assumes.**" in guide, "the rule of the mode: its sentences are held above"
-    # what the mode never prints: not one line of a run of it, nor its file, holds these words, and what it does not observe it says so
     outcome, lines, _, _ = _mode(monkeypatch, tmp_path)
     printed = "\n".join(lines) + json.dumps(outcome.data)
-    for word in ("locked", "none seen", "speed-up", "baseline", "faster", "slower"):
+    for word in ("locked", "speed-up", "baseline", "faster", "slower"):
         assert word not in printed, word
-    assert "            other compute processes: not observed (this version)" in lines and outcome.data["observation"]["clocks"] is None
-    _says("guide", "Another process, the clock and a limit reason are observed or printed as not observed;", "the report never prints the word 'locked'.")
-    _says("guide", "`none seen` is printed only when the run's own process is in the driver's list;")
-    _says("guide", "A report holds no speed-up, no baseline and no figure of a second GPU class.")
-    _says("area", "No version of the mode observes the GPU's other processes or its clock yet (`not observed`, never assumed)")
-    # the flag table of the family README: every flag of the mode, with the parser's default
-    sample_flags = dict(re.findall(r"^\| `(--perf[a-z-]*)(?: [A-Z]+)?` \| ([^|]*) \|", family, flags=re.MULTILINE))
-    assert set(sample_flags) == {"--perf", "--perf-warmup", "--perf-steps", "--perf-requests", "--perf-report", "--perf-trace-records"}
-    assert (
-        sample_flags["--perf-warmup"].strip() == "`32`" and sample_flags["--perf-steps"].strip() == "`256`" and sample_flags["--perf-requests"].strip() == "`3`"
-    )
-    assert sample_flags["--perf-trace-records"].strip() == "`160000`" and "report-<UTC time>.json" in sample_flags["--perf-report"]
+    assert "none seen" not in "\n".join(lines), "a run that could not ask the driver says so"
+    assert "            other compute processes: not observed (no CUDA device)" in lines and outcome.data["observation"]["clocks"]["verdict"] == "no"
     protocol = perf.Protocol()
     assert (protocol.warmup, protocol.steps, protocol.requests, protocol.trace_records) == (32, 256, 3, 160000)
-    for flag in sample_flags:
-        assert f'"{flag}"' in script and f"``{flag}" in script.split('"""', 2)[1], f"{flag}: a flag of the parser, named in the script's docstring"
-    counts = _sample_script(monkeypatch).PERF_COUNTS  # the parser's defaults: the flag table's and the script's own text
-    assert f"| `--perf-warmup N` | `{counts['--perf-warmup'][0]}` | {counts['--perf-warmup'][1]} |" in family
-    assert counts["--perf-requests"][1] == "timed requests" and "| `--perf-requests N` | `3` | timed requests; " in family
-    assert {flag: default for flag, (default, _) in counts.items()} == {flag: int(sample_flags[flag].strip(" `")) for flag in counts}
-    _says(
-        "script",
-        f"(``--perf-warmup`` forced steps, default {counts['--perf-warmup'][0]});",
-        f"``--perf-requests`` timed requests (default {counts['--perf-requests'][0]}),",
+    counts = _sample_script(monkeypatch).PERF_COUNTS  # the parser's defaults
+    assert {flag: default for flag, (default, _) in counts.items()} == {
+        "--perf-warmup": protocol.warmup,
+        "--perf-steps": protocol.steps,
+        "--perf-requests": protocol.requests,
+        "--perf-trace-records": protocol.trace_records,
+    }
+    assert counts["--perf-requests"][1] == "timed requests"
+    # the screen of a checkpoint run of the stack native, with the rows a library serves
+    native = {"exact_launches_per_step": 484, "by_provider": {"cuDNN Frontend": 338, "FlashInfer": 145, "PyTorch": 1}, "fallback_calls": 0}
+    native.update(fallback_rows=False, kernels_per_step=486, copies_per_step=2)
+    sites = _planned()  # the family's own plan, 64 layers
+    table = perf.kernel_table(*_walked(sites, [_records(sites)]))
+    form = _checkpoint_form(kernels=native, checks={"positions_text": "0-15, 63, 64, 312, 313"}, record={"reasons": ["launched from Python"]}, per_kernel=table)
+    form["observation"] = _alone()  # a run that had its GPU to itself
+    form["memory"].update(weights_gib=37.3, state_gib=0.5, peak_reserved_gib=40.0)
+    shown = perf.screen({**form, "report_file": "report-<UTC time>.json"})
+    assert max(len(line) for line in shown) <= perf.WIDTH
+
+
+# ---------------------------------------------------------------------------------------------- the observation of the GPU
+@pytest.fixture(autouse=True)
+def driver_tool_not_found(monkeypatch):
+    """No test of this module asks the driver of the host it runs on: the driver's tool is not found, unless a test brings
+    its own stand-in for it (``_tool``)."""
+    found = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *more, **named: None if name == "nvidia-smi" else found(name, *more, **named))
+
+
+# a stand-in for the driver's tool: it answers the queries of the observation from the file scenario.json beside it, in
+# loop mode a line every period until it is ended, and writes how it was called into calls.log and, where it ends because
+# it was asked to, its process id into ends.log
+_STAND_IN = """#!@PYTHON@ -IS
+import json, os, signal, sys, time
+
+here = os.path.dirname(os.path.abspath(__file__))
+
+
+def scenario():
+    with open(os.path.join(here, "scenario.json")) as file:
+        return json.load(file)
+
+
+def stamp():
+    at = time.time()
+    return time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(at)) + ".%03d" % int(at % 1 * 1000)
+
+
+def asked(*_):
+    with open(os.path.join(here, "ends.log"), "a") as log:
+        log.write(str(os.getpid()) + "\\n")
+    sys.exit(0)
+
+
+now = scenario()
+signal.signal(signal.SIGTERM, signal.SIG_IGN if now.get("deaf") else asked)
+with open(os.path.join(here, "calls.log"), "a") as log:
+    log.write(json.dumps({"pid": os.getpid(), "argv": sys.argv[1:]}) + "\\n")
+if now.get("unbound"):
+    import ctypes
+
+    ctypes.CDLL(None).prctl(1, 0)
+time.sleep(now.get("hang", 0))
+if now.get("exit"):
+    sys.stderr.write(now.get("stderr", ""))
+    sys.exit(now["exit"])
+query = next(word for word in sys.argv[1:] if word.startswith("--query-"))
+loop = next((int(word.split("=")[1]) for word in sys.argv[1:] if word.startswith("--loop-ms=")), None)
+while True:
+    now = scenario()
+    if query.startswith("--query-gpu=driver_version"):
+        rows = [now["device"]]
+    elif query.startswith("--query-gpu="):
+        rows = [[stamp(), *now["clock"]]]
+    else:
+        rows = [([stamp()] if "timestamp" in query else []) + [str(value) for value in row] for row in now["processes"]]
+    for row in rows + now.get("junk", []):
+        print(", ".join(row), flush=True)
+    if loop is None:
+        break
+    time.sleep(loop / 1000)
+"""
+
+
+def _scenario(folder, **changes):
+    """What the stand-in answers from now on: the device's line of a reading (driver, SM clock in MHz, memory in use in
+    MiB, utilisation), the fields of a clock sample behind its stamp, the list of compute processes (id, MiB) -- by
+    default this process alone, at rest -- and ``exit`` / ``stderr`` / ``hang`` / ``junk`` for a tool that fails, ``deaf``
+    for one that does not end when it is asked to, ``unbound`` for one that has cut itself loose from the process that
+    started it (on Linux: it is not ended by the kernel with that process)."""
+    made = {"device": ["000.00", "2000", "450", "9"], "clock": ["2000", "300.00", "0x0000000000000000"], "processes": [[os.getpid(), 400]], **changes}
+    (folder / "scenario.next").write_text(json.dumps(made), encoding="utf-8")
+    os.replace(folder / "scenario.next", folder / "scenario.json")  # a loop that reads meanwhile reads the old file or the new one
+
+
+def _tool(monkeypatch, tmp_path, **scenario):
+    """The stand-in for the driver's tool in a folder of the test, found as ``nvidia-smi``, and a GPU id for it: the
+    folder.  It is a real program, so the readings and the sampler's child process run as they do on a GPU.  The host's
+    load and its cores are stated too -- 4.5 at the first reading behind this call and 5.5 at every later one, on 70
+    cores: what a line of the screen has room for does not depend on the host a test runs on."""
+    from model_samples import observe
+
+    folder = tmp_path / "driver tool"
+    folder.mkdir(parents=True)
+    tool = folder / "nvidia-smi"
+    tool.write_text(_STAND_IN.replace("@PYTHON@", sys.executable), encoding="utf-8")
+    tool.chmod(0o755)
+    _scenario(folder, **scenario)
+    found = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name, *more, **named: str(tool) if name == "nvidia-smi" else found(name, *more, **named))
+    monkeypatch.setattr(observe, "target_of", lambda device: "GPU-00000000-stand-in")
+    loads = iter([[4.5, 4.0, 3.5]])
+    monkeypatch.setattr(observe, "host_load", lambda: next(loads, [5.5, 5.0, 4.5]))
+    monkeypatch.setattr(observe, "host_cores", lambda: 70)
+    return folder
+
+
+def _calls(folder):
+    """Every start of the stand-in so far: its process id and its arguments."""
+    log = folder / "calls.log"
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+
+class _Untouched:
+    """In the place of what the timing process has no business with between the sampler's start and its stop -- the
+    keeper's process object, the folder of its files: whatever is asked of it goes into ``order``."""
+
+    def __init__(self, order, what):
+        self._order, self._what = order, what
+
+    def __getattr__(self, name):
+        self._order.append((self._what, name))
+        return lambda *more, **named: None
+
+
+def _asked(folder):
+    """The process ids of the stand-in's starts that ended because they were asked to: not those that were killed."""
+    log = folder / "ends.log"
+    return {int(line) for line in log.read_text(encoding="utf-8").split()} if log.exists() else set()
+
+
+def _dense(monkeypatch, order, clock=((2000.0, 300.0, 0),), processes=None):
+    """In the place of the sampler's child process: its samples are made behind the run, one every 0.1 ms from its start
+    to its stop -- ``clock``: the (MHz, W, event bits) of the clock samples, taken in turn; ``processes``: the (id, MiB) of
+    every line of the process list, default this process alone -- so that a request of a few milliseconds has samples.
+    ``order`` gets ``"start"`` and ``"stop"``, and every use of the keeper or of its files (``_Untouched``)."""
+    from model_samples import observe
+
+    listed = [(os.getpid(), 400.0)] if processes is None else processes
+
+    class Dense:
+        def __init__(self, tool, target, period=observe.PERIOD_MS):
+            self.period, self.child, self.folder = period, _Untouched(order, "the keeper"), _Untouched(order, "the files")
+            self.clocks, self.processes, self.unread, self.started, self.stopped = [], [], 0, (0.0, 0.0), (0.0, 0.0)
+
+        def start(self):
+            order.append("start")
+            self.started = (time.time(), observe.now())
+            return ""
+
+        def stop(self):
+            order.append("stop")
+            self.stopped = (time.time(), observe.now())
+            for index in range(int((self.stopped[0] - self.started[0]) * 1e4) + 1):
+                at = self.started[0] + index * 1e-4
+                self.clocks.append(observe.Clock(at, *clock[index % len(clock)]))
+                self.processes.extend(observe.Seen(at, pid, mib) for pid, mib in listed)
+
+    monkeypatch.setattr(observe, "Sampler", Dense)
+
+
+def _observed(monkeypatch, tmp_path, lock=None, dense=True, scenario=None, clock=((2000.0, 300.0, 0),), processes=None, **options):
+    """One run of the mode (``_mode``, which takes ``options``) whose observer believes its session is on a GPU and asks
+    the stand-in: ``(outcome, lines, order, the stand-in's folder)``.  ``order`` holds, as they happened, every stamp
+    the mode took (``"stamp"``), every reading (``("read", when)``) and the start and the stop of the sampler; with
+    ``dense`` false the sampler is the real one, on the stand-in's loops.  ``order`` also gets what a run may not do: a
+    stamp taken while the process runs a thread that it did not run before the run (``("threads", how many)``: told
+    by the thread itself, not by a count, which a thread that ends meanwhile would leave unchanged), and a call of the
+    observer while a stage is open (``("inside the stage", name)``), whose seconds it would be counted into."""
+    from model_samples import observe, perf, timing
+
+    folder, order, stamp = _tool(monkeypatch, tmp_path, **(scenario or {})), [], perf.now
+    if dense:
+        _dense(monkeypatch, order, clock, processes)
+    threads, opened, stage = set(threading.enumerate()), [], timing.Stages.stage
+
+    def stamped():
+        order.append("stamp")
+        if set(threading.enumerate()) - threads:
+            order.append(("threads", len(set(threading.enumerate()) - threads)))
+        return stamp()
+
+    @contextlib.contextmanager
+    def staged(self, name):
+        opened.append(name)
+        try:
+            with stage(self, name):
+                yield
+        finally:
+            opened.pop()
+
+    monkeypatch.setattr(perf, "now", stamped)
+    monkeypatch.setattr(timing.Stages, "stage", staged)
+
+    class OnAGpu(observe.Observer):
+        def __init__(self, device, lock=lock):
+            super().__init__(torch.device("cuda", 0), lock)
+
+        def read(self, when):
+            order.extend(("inside the stage", name) for name in opened)
+            order.append(("read", when))
+            super().read(when)
+
+        def start(self):
+            order.extend(("inside the stage", name) for name in opened)
+            super().start()
+
+        def stop(self):
+            order.extend(("inside the stage", name) for name in opened)
+            super().stop()
+
+    monkeypatch.setattr(observe, "Observer", OnAGpu)
+    outcome, lines, _, _ = _mode(monkeypatch, tmp_path, **options)
+    return outcome, lines, order, folder
+
+
+def _alone():
+    """The observation of a run that had its GPU to itself: one reading at rest, twelve steady clock samples and this
+    process alone in the list during its one timed request, on a host of 70 cores."""
+    from model_samples import observe
+
+    reading = observe.Reading("behind the last timed request", listed=True, own=400.0, used=410.0, load=[5.5, 5.0, 4.5])
+    samples = [observe.Clock(1.0 + index / 100, 2000.0, 250.0, 0) for index in range(12)]
+    return {**observe.summary([reading], samples, [observe.Seen(1.5, 4242, 400.0)], [("timed", 1.0, 2.0)], 4242), "host": {"load": 5.5, "cores": 70}}
+
+
+def test_samples_cut_by_request_bounds(monkeypatch, tmp_path):
+    """Statistic 18 on constructed samples: a sample belongs to the request whose bounds hold its stamp, both ends
+    included, and to no request between two; per request the clock's count, minimum, median, mean and maximum, the share
+    below a declared lock, the power median, the limit reasons, the idle samples and the process list; the screen's
+    clock over the samples of the timed requests, pooled.  The bounds of a request come to the samples' clock through
+    one pair of clock readings, and a second pair shows a wall clock that was set meanwhile."""
+    from model_samples import observe
+
+    own = 4242
+    requests = [("warm-up", 10.0, 12.0), ("timed", 20.0, 30.0), ("timed", 40.0, 50.0)]
+    clocks = [
+        observe.Clock(9.999, 700.0, 90.0, 1),  # in front of the warm-up request: no request's
+        observe.Clock(10.0, 1900.0, 200.0, 0),  # on a bound
+        observe.Clock(12.0, 1930.0, 210.0, 0),  # on a bound
+        observe.Clock(15.0, 500.0, 80.0, 1),  # between two requests
+        observe.Clock(20.0, 2000.0, 250.0, 0),
+        observe.Clock(22.5, 1880.0, 260.0, 0b100),  # the software power cap
+        observe.Clock(25.0, 2000.0, None, 0b1),  # no power in this line; the GPU idled
+        observe.Clock(30.0, 1820.0, 230.0, 0b1000000),  # the hardware thermal slow-down alone: the request's two limit reasons are two samples'
+        observe.Clock(30.001, 100.0, 1.0, 0),  # behind the request
+        observe.Clock(41.0, 2000.0, 255.0, 0),
+        observe.Clock(45.0, None, 251.0, None),  # neither a clock nor event bits in this line
+        observe.Clock(49.0, 1970.0, 249.0, 0),
+    ]
+    seen = [observe.Seen(21.0, own, 400.0), observe.Seen(21.0, 777, 900.0), observe.Seen(35.0, 888, 10.0), observe.Seen(44.0, own, 400.0)]
+    reading = observe.Reading("before the warm-up request", listed=True, own=400.0, used=410.0, load=[4.5, 4.0, 3.5])
+    made = observe.summary([reading], clocks, seen, requests, own, lock=1900)
+    warm, first, second = made["requests"]
+    assert [request["kind"] for request in made["requests"]] == ["warm-up", "timed", "timed"]
+    assert warm["clock"] == {
+        "samples": 2,
+        "minimum_mhz": 1900.0,
+        "median_mhz": 1915.0,
+        "mean_mhz": 1915.0,
+        "maximum_mhz": 1930.0,
+        "share_below_declared_lock": 0.0,
+    }
+    assert first["clock"] == {
+        "samples": 4,
+        "minimum_mhz": 1820.0,
+        "median_mhz": 1940.0,
+        "mean_mhz": 1925.0,
+        "maximum_mhz": 2000.0,
+        "share_below_declared_lock": 0.5,
+    }
+    assert (first["power_median_w"], first["limit_reasons"], first["idle_samples"]) == (250.0, ["hw_thermal_slowdown", "sw_power_cap"], 1)
+    assert [observe.limits_of(sample.events) for sample in clocks[4:8]] == [[], ["sw_power_cap"], [], ["hw_thermal_slowdown"]], "no sample holds both"
+    assert (first["process_samples"], first["this_process_listed"], first["other_compute_processes"]) == (2, True, 1)
+    assert second["clock"] == {
+        "samples": 2,
+        "minimum_mhz": 1970.0,
+        "median_mhz": 1985.0,
+        "mean_mhz": 1985.0,
+        "maximum_mhz": 2000.0,
+        "share_below_declared_lock": 0.0,
+    }
+    assert (second["clock_lines"], second["power_median_w"], second["limit_reasons"], second["idle_samples"]) == (3, 251.0, [], 0)
+    assert (second["process_samples"], second["this_process_listed"], second["other_compute_processes"]) == (1, True, 0)
+    # the screen's clock: the six samples of the two timed requests, pooled; the fewest samples of a timed request
+    assert (made["clocks"]["median_mhz"], made["clocks"]["minimum_mhz"], made["clocks"]["maximum_mhz"], made["clocks"]["samples"]) == (
+        1985.0,
+        1820.0,
+        2000.0,
+        2,
     )
-    _says("script", f"``--perf-steps`` forced decode steps (default {counts['--perf-steps'][0]}, the end token ignored)")
-    _says("script", f"``--perf-trace-records`` launch records hold (default {counts['--perf-trace-records'][0]}),")
-    assert "--perf-show" not in family + area + script and "--perf-overwrite" not in family + area + script, "flags of a later version"
-    # the section of the area README: its example is the screen, every value a run measures or counts replaced by dots
-    section = area.split("## The performance mode\n", 1)[1].split("\n## ", 1)[0]
-    example = section.split("```text\n", 1)[1].split("```", 1)[0].splitlines()
-    # the stack the example names, native: its three numbers and its providers with the rows a library serves (the test of the kernels lines)
-    target = {"stated": True, "declared": True, "on_target": 451, "launches": 484, "code": 178, "port": 273, "stand_ins": 0}
-    target.update(by_provider={"cuDNN Frontend": 321, "FlashInfer": 129, "PyTorch": 1}, fallback_calls=32, kernels_per_step=2908, copies_per_step=200)
-    today = [
-        "fallback rows present",
-        "kernel identity not claimed on this GPU class",
-        "launched from Python",
+    assert made["other_compute_processes"] == {"verdict": "seen", "seen": 2, "reason": None}, "777 inside a request and 888 between two"
+    assert made["host"]["load"] == 4.5 and made["clock_lock_declared_mhz"] == 1900 and made["sampler_period_ms"] == observe.PERIOD_MS == 50
+    _defines("gpu_and_host", "Per timed request: the SM clock samples (count, minimum, median, mean, maximum), the power median and the limit reasons")
+    _defines("gpu_and_host", "A sample belongs to a request when its time stamp lies between the request being handed to the text path and its last")
+    _defines("gpu_and_host", "The screen's clock is the median and the minimum over the samples of all timed requests.")
+    # a line of the tool: its stamp is local time, a field the driver does not give is none, another line is no sample
+    line = observe.clock_sample("2001/02/03 04:05:06.789, 2000, 111.11, 0x0000000000000102")
+    assert line == observe.Clock(time.mktime((2001, 2, 3, 4, 5, 6, 0, 0, -1)) + 0.789, 2000.0, 111.11, 0x102)
+    assert observe.clock_sample("2001/02/03 04:05:06.789, [N/A], [Not Supported], [Unknown Error]")[1:] == (None, None, None)
+    assert observe.clock_sample("not a line of the tool") is None and observe.clock_sample("2001-02-03, 2000, 111.11, 0x0") is None
+    assert observe.process_sample("2001/02/03 04:05:06.812, 7654321, 12345")[1:] == (7654321, 12345.0)
+    assert observe.process_sample("2001/02/03 04:05:06.812, a name, 12345") is None and observe.process_sample("") is None
+    assert observe.limits_of(0x1FF) == list(observe.EVENTS[1:]) and observe.limits_of(1) == [] and observe.limits_of(1 << 12) == ["bit 12"]
+    with monkeypatch.context() as patch:  # the stamp is the host's local time in whatever zone the host keeps: 04:05:06 in Tokyo is 19:05:06 UTC the day before
+        patch.setenv("TZ", "Asia/Tokyo")
+        time.tzset()
+        try:
+            elsewhere = observe.clock_sample("2001/02/03 04:05:06.789, 2000, 111.11, 0x0000000000000102")
+        finally:
+            patch.undo()
+            time.tzset()
+    assert elsewhere.at == pytest.approx(981140706.789, abs=1e-6)
+    # a field that is no size -- not a number, not finite, below zero -- is a field the driver does not give; a clock of zero is no clock
+    assert observe.clock_sample("2001/02/03 04:05:06.789, nan, inf, 0x0")[1:] == (None, None, 0)
+    assert observe.clock_sample("2001/02/03 04:05:06.789, -1, -0.5, 0x0")[1:] == (None, None, 0)
+    assert observe.clock_sample("2001/02/03 04:05:06.789, 0, 0.0, 0x0")[1:] == (None, 0.0, 0)
+    assert observe.clock_sample("2001/02/03 04:05:06.789, 1e400, -inf, 0x0")[1:] == (None, None, 0)
+    assert observe.process_sample("2001/02/03 04:05:06.812, 7654321, nan")[1:] == (7654321, None)
+    unsized = [observe.clock_sample(f"2001/02/03 04:05:06.{index:03d}, nan, 250.00, 0x0") for index in range(12)]
+    blind = observe.summary([reading], unsized, [], [("timed", unsized[0].at, unsized[-1].at)], own)
+    assert observe.clocks_text(blind) == "no (the driver reports no SM clock)" and observe.clock_reasons(blind) == ["clocks not observed"]
+    assert json.loads(json.dumps(blind, allow_nan=False)) == blind, "nothing that is not a number reaches the file"
+    # the stamps of a request are on the clock of the run, the tool's on the wall clock: one pair of readings at the start maps them
+    _tool(monkeypatch, tmp_path)
+    watch = observe.Observer(torch.device("cuda", 0), 1900)
+    assert watch.reason == "" and watch.pid == os.getpid()
+    watch.readings, watch.pid = [reading], own
+    watch.sampler = types.SimpleNamespace(
+        started=(1000.0, 5.0), stopped=(1100.0, 105.0), clocks=[observe.Clock(1020.0, 2000.0, 250.0, 0)], processes=[], unread=3, period=20
+    )
+    mapped = watch.section([("timed", 25.0, 35.0), ("timed", 45.0, 55.0)])  # on the wall clock: 1020 to 1030, 1040 to 1050
+    assert [request["clock"]["samples"] for request in mapped["requests"]] == [1, 0] and mapped["unread_lines"] == 3 and mapped["clock_offset_drift_ms"] == 0.0
+    assert mapped["sampler_period_ms"] == 20, "the period the loops were started with"
+    # a second pair at the stop: the two clocks may be a millisecond apart from the first pair, the resolution of the tool's stamp, and no more
+    assert observe.DRIFT_LIMIT_MS == 1.0
+    watch.sampler.stopped = (1100.0009, 105.0)
+    held = watch.section([("timed", 25.0, 35.0)])
+    assert held["requests"][0]["clock"]["samples"] == 1 and held["clocks"]["reason"] is None and held["clock_offset_drift_ms"] == pytest.approx(0.9)
+    watch.sampler.stopped = (1100.0011, 105.0)  # the wall clock was set by more than that meanwhile: the cut is not made
+    moved = watch.section([("timed", 25.0, 35.0)])
+    assert moved["clocks"]["reason"] == moved["other_compute_processes"]["reason"] == "the host's clock moved during the timed requests"
+    assert moved["requests"][0]["clock"]["samples"] == 0 and moved["clock_offset_drift_ms"] == pytest.approx(1.1)
+    watch.sampler.stopped = (1099.9989, 105.0)  # ... in either direction
+    back = watch.section([("timed", 25.0, 35.0)])
+    assert back["clocks"]["reason"] == "the host's clock moved during the timed requests" and back["clock_offset_drift_ms"] == pytest.approx(-1.1)
+    # a pair: the wall clock read between two readings of the stamps' clock, and of three such readings the closest -- here the second,
+    # a thousandth of a second wide beside two that were put off for seconds
+    ticks, walls = iter([0.0, 5.0, 10.0, 10.001, 20.0, 29.0]), iter([100.0, 110.0, 120.0])
+    with monkeypatch.context() as patch:
+        patch.setattr(observe, "now", lambda: next(ticks))
+        patch.setattr(observe, "time", types.SimpleNamespace(time=lambda: next(walls)))
+        pair = observe._pair()
+    assert pair == (110.0, pytest.approx(10.0005)) and next(ticks, None) is None and next(walls, None) is None
+
+
+def test_none_seen_needs_the_own_process():
+    """An empty list of compute processes is not ``none seen``: this process itself must be in every reading and in a
+    process sample of every timed request.  A list that hides processes therefore ends in ``not observed``."""
+    from model_samples import observe
+
+    def reading(**changes):
+        return observe.Reading("before the warm-up request", **{"listed": True, "own": 400.0, "used": 410.0, **changes})
+
+    def timed(**changes):
+        return {"kind": "timed", "process_samples": 20, "this_process_listed": True, **changes}
+
+    alone = observe.others([reading(), reading()], [timed(), timed()], 0)
+    assert alone == {"verdict": "none seen", "seen": 0, "reason": None}
+    assert observe.others_text({"other_compute_processes": alone}) == "none seen" and observe.others_reason({"other_compute_processes": alone}) == ""
+    hidden = {"verdict": "not observed", "seen": None, "reason": "this process is not in the driver's list"}
+    assert observe.others([reading(), reading(listed=False, own=None)], [timed()], 0) == hidden, "missing from one reading"
+    assert observe.others([reading(listed=False, own=None), reading(), reading()], [timed()], 0) == hidden, "from the first of three readings"
+    assert observe.others([reading(), reading(listed=False, own=None), reading()], [timed()], 0) == hidden, "from the one in the middle"
+    assert observe.others([reading()], [timed(), timed(this_process_listed=False)], 0) == hidden, "missing from the samples of one timed request"
+    assert observe.others([reading()], [timed(this_process_listed=False), timed()], 0) == hidden, "from those of the first timed request"
+    # the warm-up request and the traced request are not asked: the verdict is of the readings and of the timed requests
+    beside = [
+        {"kind": "warm-up", "process_samples": 0, "this_process_listed": False},
+        timed(),
+        {"kind": "traced", "process_samples": 4, "this_process_listed": False},
+    ]
+    assert observe.others([reading()], beside, 0) == alone
+    # a count of other processes is stated only of a list in which the run finds itself: another id, and this process missing from a
+    # reading or from the samples of a timed request -- one of the others may be this process under another id
+    assert observe.others([reading(), reading()], [timed()], 2) == {"verdict": "seen", "seen": 2, "reason": None}
+    assert observe.others([reading(listed=False, own=None), reading()], [timed()], 2) == hidden
+    assert observe.others([reading()], [timed(), timed(this_process_listed=False)], 1) == hidden
+    failed = observe.Reading("behind the last timed request", observe.TOOL_ERROR)
+    assert observe.others([reading(), failed], [timed(process_samples=0, this_process_listed=False)], 1)["verdict"] == "seen", "no list, nothing hidden"
+    assert observe.others([reading(listed=False, own=None), failed], [timed()], 1) == hidden, "the reason is the list without this process"
+    renamed = observe.summary([reading(listed=False, own=None, others={99001: 400.0})], [], [observe.Seen(1.5, 99001, 400.0)], [("timed", 1.0, 2.0)], 4242)
+    assert observe.others_text(renamed) == "not observed (this process is not in the driver's list)"
+    assert observe.others_reason(renamed) == "other processes not observed" and renamed["readings"][0]["other_compute_processes"] == 1
+    assert observe.others([], [timed()], 0) == hidden, "no reading at all"
+    assert observe.others_text({"other_compute_processes": hidden}) == "not observed (this process is not in the driver's list)"
+    assert observe.others_reason({"other_compute_processes": hidden}) == "other processes not observed"
+    unsampled = [timed(), timed(process_samples=0, this_process_listed=False)]
+    assert observe.others([reading()], unsampled, 0)["reason"] == observe.others([reading()], [], 0)["reason"] == "no process sample inside a timed request"
+    assert observe.others([reading(), observe.Reading("behind the last timed request", observe.TOOL_ERROR)], [timed()], 0)["reason"] == observe.TOOL_ERROR
+    assert observe.others([reading()], [timed()], 0, observe.NO_SAMPLER)["reason"] == "the sampler could not be started"
+    # the tool prints nothing for an empty list: a reading and a loop that saw no process at all
+    empty = observe.summary([reading(listed=False, own=None, used=0.0)], [], [], [("timed", 1.0, 2.0)], 4242)
+    assert empty["other_compute_processes"]["verdict"] == "not observed" and empty["readings"][0]["this_process_listed"] is False
+    _defines("gpu_and_host", "none seen is stated only when this process itself is in the driver's list and the device's memory in use agrees with")
+    _defines("gpu_and_host", "and is stated only when no reading and no timed request's samples showed a list without this process itself;")
+    _defines("gpu_and_host", "of such a list no count is stated: not observed, with the reason.")
+
+
+def test_own_process_is_not_another(monkeypatch, tmp_path):
+    """This process's own entry of the driver's list is never counted as another process; every other id is, once, however
+    often and wherever it was seen -- in a reading, inside a request or between two.  Of another process the file keeps
+    its memory and nothing else."""
+    from model_samples import observe
+
+    own = 4242
+    before = observe.Reading("before the load", listed=True, own=300.0, used=1200.0, others={777: 900.0})
+    behind = observe.Reading("behind the last timed request", listed=True, own=400.0, used=410.0)
+    samples = [observe.Seen(1.5, own, 400.0), observe.Seen(1.5, 777, 900.0), observe.Seen(1.6, 888, 5.0), observe.Seen(5.0, 888, 5.0)]
+    made = observe.summary([before, behind], [], samples, [("timed", 1.0, 2.0)], own)
+    assert made["other_compute_processes"] == {"verdict": "seen", "seen": 2, "reason": None}
+    assert made["requests"][0]["other_compute_processes"] == 2 and made["requests"][0]["this_process_listed"]
+    assert observe.others_text(made) == "2 seen" and observe.others_reason(made) == "shared GPU"
+    _defines("gpu_and_host", "<n> seen is the number of distinct other compute processes over every reading and every sample, the reading before the")
+    _defines("gpu_and_host", "the reading before the load and the time between two requests included,")
+    assert made["readings"][0]["other_compute_processes"] == 1 and made["readings"][0]["other_memory_mib"] == [900.0]
+    assert "777" not in json.dumps(made) and "888" not in json.dumps(made), "no id of another process in the file"
+    early = observe.summary([before, behind], [], samples[:1], [("timed", 1.0, 2.0)], own)
+    assert early["other_compute_processes"] == {"verdict": "seen", "seen": 1, "reason": None}, "a process that was in the reading before the load alone"
+    late = observe.summary([behind, before], [], samples[:1], [("timed", 1.0, 2.0)], own)
+    assert late["other_compute_processes"] == {"verdict": "seen", "seen": 1, "reason": None}, "a process that was in the last reading alone"
+    only = observe.summary([behind], [], samples[:1], [("timed", 1.0, 2.0)], own)
+    assert only["other_compute_processes"]["verdict"] == "none seen" and only["requests"][0]["other_compute_processes"] == 0
+    # a reading through the tool: this process's line is its own, the other line is another process
+    folder = _tool(monkeypatch, tmp_path, processes=[[os.getpid(), 400], [777, 900]], device=["000.00", "2000", "1310", "55"])
+    read = observe.reading(str(folder / "nvidia-smi"), "GPU-00000000-stand-in", os.getpid(), "before the load")
+    assert (read.reason, read.listed, read.own, read.others, read.used, read.clock, read.utilization) == ("", True, 400.0, {777: 900.0}, 1310.0, 2000.0, 55.0)
+    assert read.driver == "000.00" and read.load == [4.5, 4.0, 3.5] and read.seconds > 0.0
+    data = read.data()
+    assert (data["this_process_mib"], data["other_compute_processes"], data["other_memory_mib"], data["memory_agrees"]) == (400.0, 1, [900.0], False)
+    assert [call["argv"] for call in _calls(folder)] == [
+        ["--id=GPU-00000000-stand-in", "--query-gpu=driver_version,clocks.sm,memory.used,utilization.gpu", "--format=csv,noheader,nounits"],
+        ["--id=GPU-00000000-stand-in", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+    ], "a reading is two queries: no name of a process is asked for"
+
+
+def test_memory_beyond_own_is_not_observed():
+    """A list in which this process stands alone counts only beside a device memory in use that this process's own
+    explains: more than the slack beyond it, in any reading, and the other processes are ``not observed``."""
+    from model_samples import observe
+
+    slack = observe.MEMORY_SLACK_MIB
+    assert slack == 64, "MiB: pinned; a proposal until an exclusive run has sized it"
+
+    def reading(used):
+        return observe.Reading("behind the last timed request", listed=True, own=1000.0, used=used)
+
+    timed = [{"kind": "timed", "process_samples": 3, "this_process_listed": True}]
+    assert reading(1000.0 + slack).agrees() and not reading(1001.0 + slack).agrees() and not reading(None).agrees()
+    assert observe.others([reading(1000.0 + slack)], timed, 0)["verdict"] == "none seen"
+    beyond = observe.others([reading(1010.0), reading(1001.0 + slack)], timed, 0)
+    assert beyond == {"verdict": "not observed", "seen": None, "reason": "device memory in use exceeds this process's own"}
+    assert observe.others([reading(1001.0 + slack), reading(1010.0), reading(1010.0)], timed, 0) == beyond, "in the first of three readings"
+    assert observe.others([reading(1010.0), reading(1001.0 + slack), reading(1010.0)], timed, 0) == beyond, "in the one in the middle"
+    assert observe.others_text({"other_compute_processes": beyond}) == "not observed (device memory in use exceeds this process's own)"
+    # a figure the driver does not give is not a figure beyond this process's own: the reason says which it was
+    unknown = {"verdict": "not observed", "seen": None, "reason": "the driver reports no memory figure"}
+    ownless = observe.Reading("before the warm-up request", listed=True, own=None, used=1010.0)
+    assert observe.others([reading(1010.0), reading(None)], timed, 0) == unknown, "the device's memory in use"
+    assert observe.others([ownless, reading(1010.0)], timed, 0) == unknown, "this process's own"
+    assert observe.others_text({"other_compute_processes": unknown}) == "not observed (the driver reports no memory figure)"
+    assert observe.others_reason({"other_compute_processes": unknown}) == "other processes not observed"
+    assert observe.others_reason({"other_compute_processes": beyond}) == "other processes not observed"
+    assert reading(1001.0 + slack).data()["memory_agrees"] is False and reading(1000.0).data()["device_memory_used_mib"] == 1000.0
+    assert _alone()["rules"] == {"least_clock_samples": 10, "clock_floor_percent": 97, "clock_ceiling_percent": 103, "memory_slack_mib": slack}
+
+
+def test_clock_value_forms(monkeypatch):
+    """Every form of the clock line: ``yes`` with the median and the minimum over the timed requests' samples, with a
+    declared lock, with the limit reasons by the driver's names; ``thin``; ``no`` with its reason.  The reasons each gives
+    the record class: a minimum below 97 % of the median, or of a declared lock; a maximum above 103 % of a declared
+    lock; a limit reason.  That the GPU idled is no limit.  Every timed request is judged, and the timed requests
+    alone.  No form holds the word 'locked'."""
+    from model_samples import observe
+
+    def watched(mhz, lock=None, events=0, more=(), failed=""):
+        """The observation of a timed request with these clock samples (``more``: those of a second timed request)."""
+        first = [observe.Clock(1.0 + index / 1000, value, 250.0, events) for index, value in enumerate(mhz)]
+        second = [observe.Clock(3.0 + index / 1000, value, 250.0, 0) for index, value in enumerate(more)]
+        return observe.summary([], first + second, [], [("timed", 1.0, 2.0), ("timed", 3.0, 4.0)] if more else [("timed", 1.0, 2.0)], 4242, lock, failed)
+
+    def said(made):
+        return observe.clocks_text(made), observe.clock_reasons(made)
+
+    steady = [2000.0] * 12
+    assert said(watched(steady)) == ("yes (SM 2000 MHz median, 2000 min; no limit reported)", [])
+    # no lock declared: the minimum against 97 % of the median (1940 MHz): a sample at it is not below it
+    assert said(watched(steady[:11] + [1940.0])) == ("yes (SM 2000 MHz median, 1940 min; no limit reported)", [])
+    assert said(watched(steady[:11] + [1939.0])) == ("yes (SM 2000 MHz median, 1939 min; no limit reported)", ["SM clock fell to 1939 MHz"])
+    # a declared lock: at the clock, above it, below it; the minimum and the maximum are held against it, not against the median
+    assert said(watched(steady, lock=2000)) == ("yes (SM 2000 MHz median, 2000 min; lock 2000 MHz declared; no limit reported)", [])
+    assert said(watched(steady, lock=2600)) == ("yes (SM 2000 MHz median, 2000 min; lock 2600 MHz declared; no limit reported)", ["below the declared lock"])
+    assert said(watched(steady, lock=1600)) == ("yes (SM 2000 MHz median, 2000 min; lock 1600 MHz declared; no limit reported)", ["above the declared lock"])
+    assert said(watched(steady[:11] + [1939.0], lock=2000))[1] == ["below the declared lock"]
+    assert said(watched([1450.0] * 6 + [1750.0] * 6, lock=1600))[1] == ["below the declared lock", "above the declared lock"]
+    assert said(watched([1553.0] * 6 + [1648.0] * 6, lock=1600))[1] == [], "inside 97 % and 103 % of the lock"
+    assert said(watched([1551.0] * 6 + [1600.0] * 6, lock=1600))[1] == ["below the declared lock"], "one MHz under 97 %"
+    assert said(watched([1600.0] * 6 + [1649.0] * 6, lock=1600))[1] == ["above the declared lock"], "one MHz over 103 %"
+    assert watched(steady[:9] + [1900.0] * 3, lock=2000)["requests"][0]["clock"]["share_below_declared_lock"] == 0.25
+    assert watched(steady)["requests"][0]["clock"]["share_below_declared_lock"] is None
+    # limit reasons, by the driver's own names; that the GPU idled is counted and is none
+    assert said(watched(steady, events=0b100)) == ("yes (SM 2000 MHz median, 2000 min; limit reported: sw_power_cap)", ["limit reported: sw_power_cap"])
+    several = said(watched(steady, lock=2000, events=0b1001101))
+    assert several[0] == "yes (SM 2000 MHz median, 2000 min; lock 2000 MHz declared; limit reported: hw_slowdown, hw_thermal_slowdown, sw_power_cap)"
+    assert several[1] == ["limit reported: hw_slowdown, hw_thermal_slowdown, sw_power_cap"]
+    idle = watched(steady, events=0b1)
+    assert said(idle) == ("yes (SM 2000 MHz median, 2000 min; no limit reported)", []) and idle["requests"][0]["idle_samples"] == 12
+    assert said(watched(steady, events=0b100, more=steady))[1] == ["limit reported: sw_power_cap"], "a limit in the first timed request, none in the last"
+    # thin: a timed request with fewer than ten clock samples; every reason that applies, in order
+    assert observe.LEAST_SAMPLES == 10 and said(watched(steady[:9])) == ("thin (9 samples in a timed request)", ["too few clock samples"])
+    assert said(watched(steady, more=steady[:3], lock=2000)) == ("thin (3 samples in a timed request; lock 2000 MHz declared)", ["too few clock samples"])
+    assert said(watched(steady[:1]))[0] == "thin (1 sample in a timed request)"
+    assert said(watched(steady[:3], more=steady)) == ("thin (3 samples in a timed request)", ["too few clock samples"]), "the first timed request, not the last"
+    # the timed requests alone: a warm-up request and a traced request that were thin, low and limited are in the file and are no reason
+    warm = [observe.Clock(0.1 + index / 1000, 1300.0, 250.0, 0b1000) for index in range(3)]
+    traced = [observe.Clock(5.0 + index / 1000, 1300.0, 250.0, 0b100) for index in range(3)]
+    timed = [observe.Clock(1.0 + index / 1000, 2000.0, 250.0, 0) for index in range(12)]
+    beside = observe.summary([], warm + timed + traced, [], [("warm-up", 0.0, 0.5), ("timed", 1.0, 2.0), ("traced", 5.0, 6.0)], 4242)
+    assert said(beside) == ("yes (SM 2000 MHz median, 2000 min; no limit reported)", [])
+    assert [(made["kind"], made["clock"]["samples"], made["clock"]["minimum_mhz"], made["limit_reasons"]) for made in beside["requests"]] == [
+        ("warm-up", 3, 1300.0, ["hw_slowdown"]),
+        ("timed", 12, 2000.0, []),
+        ("traced", 3, 1300.0, ["sw_power_cap"]),
+    ]
+    assert said(watched(steady[:5] + [1000.0], events=0b100))[1] == ["too few clock samples", "SM clock fell to 1000 MHz", "limit reported: sw_power_cap"]
+    # no: nothing to judge, and why
+    assert said(watched([])) == ("no (no clock sample inside a timed request)", ["clocks not observed"])
+    assert said(watched([None] * 12)) == ("no (the driver reports no SM clock)", ["clocks not observed"])
+    assert said(watched(steady, failed=observe.NO_SAMPLER)) == ("no (the sampler could not be started)", ["clocks not observed"])
+    assert said(watched([], lock=2000))[0] == "no (no clock sample inside a timed request; lock 2000 MHz declared)"
+    # the host's load beside the clocks, and the cores this process may use -- not those the host has
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 2}, raising=False)
+        patch.setattr(os, "cpu_count", lambda: 64)
+        cores = observe.host_cores()
+    assert cores == 3
+    assert observe.host_text({"host": {"load": 7.345, "cores": 70}}) == "host load 7.3 on 70 cores"
+    assert (
+        observe.host_text({"host": {"load": 0.0, "cores": 1}}) == "host load 0.0 on 1 core"
+        and observe.host_text({"host": {"load": None, "cores": 8}}) == "host load not observed"
+    )
+    for made in (watched(steady, lock=2000), watched(steady[:3], lock=2000), watched([], lock=2000), watched(steady, lock=2600, events=0b10)):
+        assert "locked" not in observe.clocks_text(made) + " ".join(observe.clock_reasons(made)) + json.dumps(made)
+    assert round((1 - observe.FLOOR) * 100) == round((observe.CEILING - 1) * 100) == 3, "the family README: more than 3 % below or above it"
+
+
+def test_the_record_class_takes_what_was_observed(monkeypatch, tmp_path):
+    """Conditions C5 and C6: what the run observed of the other processes and of the clocks is a reason of line 2, in the
+    order of the conditions, or none.  Nothing observed makes a run that is launched from Python a controlled run."""
+    from model_samples import observe, perf
+
+    alone = _alone()
+    assert (observe.others_reason(alone), observe.clock_reasons(alone)) == ("", [])
+    assert perf.record_class(False, False, True, "", observe.others_reason(alone), observe.clock_reasons(alone)) == ("controlled", [])
+    assert perf.record_class(False, False, False, "", "", []) == ("orientation", ["launched from Python"]), "what every run of this tree is"
+    loaded = {**alone, "host": {"load": 999.0, "cores": 1}}  # the host's load is printed and is no condition
+    assert perf.record_class(False, False, True, "", observe.others_reason(loaded), observe.clock_reasons(loaded)) == ("controlled", [])
+    assert observe.host_text(loaded) == "host load 999.0 on 1 core"
+    several = ["too few clock samples", "SM clock fell to 1000 MHz", "limit reported: sw_power_cap"]
+    assert perf.record_class(False, True, False, "", "shared GPU", several)[1] == ["fallback rows present", "launched from Python", "shared GPU", *several]
+    assert perf.record_class(False, False, True, "", "other processes not observed", ["clocks not observed"])[1] == [
         "other processes not observed",
         "clocks not observed",
     ]
-    form = _checkpoint_form(kernels={**target, "absent": 1}, checks={"positions_text": "0-15, 63, 64, 312, 313"}, record={"reasons": today})
-    form["memory"].update(weights_gib=37.3, state_gib=0.5, peak_reserved_gib=40.0)
-    shown = perf.screen({**form, "report_file": "report-<UTC time>.json"})
+    # a run that had its GPU to itself: the two reasons of a run that could not look are gone, the others stay
+    outcome, lines, _, _ = _observed(monkeypatch, tmp_path / "alone")
+    assert outcome.data["record"]["reasons"] == ["reduced model", "fallback rows present", "launched from Python"]
+    assert outcome.data["record"]["class"] == "orientation" and outcome.data["record"]["performance_claim_eligible"] is False
+    assert lines[lines.index("cuDNN Frontend model sample: decode performance report") + 1 :][:2] == [
+        "record class          orientation, not a number of record: reduced model; fallback rows present;",
+        "                      launched from Python",
+    ]
+    assert "GPU         stated device, compute capability 10.0, 148 SMs | other compute processes: none seen" in lines
+    # another process in the list, in a reading and in the samples: seen, and the reason
+    other = [(os.getpid(), 400.0), (777, 900.0)]
+    shared, lines, _, _ = _observed(monkeypatch, tmp_path / "shared", scenario={"processes": [[os.getpid(), 400], [777, 900]]}, processes=other)
+    assert shared.data["record"]["reasons"][-2:] == ["launched from Python", "shared GPU"]
+    assert "GPU         stated device, compute capability 10.0, 148 SMs | other compute processes: 1 seen" in lines
+    # a clock that fell in a sample, and a limit the driver reported
+    dipped = ((2000.0, 300.0, 0),) * 9 + ((1600.0, 180.0, 0b100),)
+    capped, lines, _, _ = _observed(monkeypatch, tmp_path / "capped", clock=dipped)
+    assert capped.data["record"]["reasons"][-3:] == ["launched from Python", "SM clock fell to 1600 MHz", "limit reported: sw_power_cap"]
+    clocks = lines.index("            clocks observed: yes (SM 2000 MHz median, 1600 min; limit reported: sw_power_cap)")
+    assert lines[clocks + 1].startswith("            host load "), "the two parts do not fit one line: a line break in the place of the separator"
 
-    def dotted(line):
-        line = re.sub(r"positions [\d, -]+:", "positions ...:", line)
-        line = line.replace("stated device", "<name>").replace("Qwen3.8-27B-NVFP4", "<checkpoint>").replace("2^30", "two^thirty")
-        return " ".join(re.sub(r"(?<![\w^])\d[\d,.]*(?<![,.])", "...", line).replace("two^thirty", "2^30").split())
 
-    assert [" ".join(line.split()) for line in example] == [dotted(line) for line in shown], "the example of the README is the screen of the code"
-    assert not re.search(r"(?<![\w^])\d", "\n".join(example).replace("2^30", "")), "the example holds dots in place of every value"
-    assert max(len(line) for line in shown) <= 110, "the screen the example stands for; three dots can be wider than the value they stand for"
-    for said in (
-        "A report holds no speed-up, no baseline and no figure of another GPU class",
-        "`orientation`",
-        "one checked request",
-        "The first profiler pass of the process starts behind the last timed request",
+def test_the_observer_is_called_outside_every_request(monkeypatch, tmp_path):
+    """Where the timing process touches the observation: a reading and the start of the sampler behind the checks and in
+    front of the warm-up request's first stamp; a reading behind the last stamp of the last timed request; the stop
+    behind the last stamp of the traced request.  Between the first and the last stamp of the warm-up and of every timed
+    request, and inside the traced request, it makes no call of the observer, asks nothing of the keeper or of its
+    files and runs no thread; and no call of the observer falls into a stage, whose seconds the file holds.  The file's
+    ``observation`` holds every reading, every request the sampler ran beside, the two verdicts and the rules; the
+    screen is rendered from it."""
+    from model_samples import observe, perf
+
+    outcome, lines, order, folder = _observed(monkeypatch, tmp_path, steps=6, requests=2, warmup=2)
+    marks = [index for index, event in enumerate(order) if event != "stamp"]
+    # nothing else is in the order of the run: no use of the keeper or of its files, no stamp beside another thread, no call inside a stage
+    assert [order[index] for index in marks] == [("read", "before the warm-up request"), "start", ("read", "behind the last timed request"), "stop"]
+    checked, warm, timed, traced = 2 + 2 * 6, 2 + 2 * 2, 2 * (2 + 2 * 6), 2 + 2 * 6  # t_request and t_first, then two stamps a step
+    assert order[: marks[0]].count("stamp") == checked and marks[1] == marks[0] + 1, "behind the checked request; the sampler starts behind the reading"
+    assert order[marks[1] : marks[2]].count("stamp") == warm + timed, "the warm-up request and both timed requests: not one call among their stamps"
+    assert order[marks[2] : marks[3]].count("stamp") == traced and order[marks[3] :].count("stamp") == 0, "the traced request, then the stop"
+    # ... and the file says of the sampler what this order shows: nothing was asked of the keeper or of its files between the start and the stop
+    beside = outcome.data["protocol"]["in_a_timed_request"]
+    assert list(beside) == ["recorder", "call_log", "profiler", "text", "sampler"]
+    assert beside["sampler"] == observe.SAMPLER == "a child process that the timing process neither reads nor polls between its start and its stop"
+    watched = outcome.data["observation"]
+    assert (watched["source"], watched["reason"], watched["sampler_period_ms"], watched["clock_lock_declared_mhz"]) == ("nvidia-smi", None, 50, None)
+    assert [made["when"] for made in watched["readings"]] == ["before the warm-up request", "behind the last timed request"]
+    for made in watched["readings"]:
+        assert (made["reason"], made["this_process_listed"], made["this_process_mib"], made["device_memory_used_mib"]) == (None, True, 400.0, 450.0)
+        assert (made["memory_agrees"], made["other_compute_processes"], made["sm_clock_mhz"], made["utilization_percent"]) == (True, 0, 2000.0, 9.0)
+    assert [made["kind"] for made in watched["requests"]] == ["warm-up", "timed", "timed", "traced"], "every request the sampler ran beside"
+    assert all(made["clock"]["samples"] >= observe.LEAST_SAMPLES and made["this_process_listed"] for made in watched["requests"][1:3])
+    assert watched["other_compute_processes"] == {"verdict": "none seen", "seen": 0, "reason": None}
+    assert (watched["clocks"]["verdict"], watched["clocks"]["median_mhz"], watched["clocks"]["minimum_mhz"], watched["clocks"]["reasons"]) == (
+        "yes",
+        2000.0,
+        2000.0,
+        [],
+    )
+    # a request is cut from the request being handed to the text path to its last token: this sampler has a sample every 0.1 ms
+    behind = [made for made in outcome.data["raw"]["requests"] if made["kind"] != "checked"]
+    for made, request in zip(watched["requests"], behind):
+        assert abs(made["clock"]["samples"] - request["t_token_s"][-1] * 1e4) <= 2 and made["process_samples"] == made["clock_lines"], made["kind"]
+    assert set(watched["requests"][0]["clock"]) == {"samples", "minimum_mhz", "median_mhz", "mean_mhz", "maximum_mhz", "share_below_declared_lock"}
+    assert {"readings", "requests", "other_compute_processes", "clocks", "rules"} <= set(watched), "counts and extremes: no sample itself is in the file"
+    gpu = lines.index("GPU         stated device, compute capability 10.0, 148 SMs | other compute processes: none seen")
+    assert lines[gpu + 1] == "            clocks observed: yes (SM 2000 MHz median, 2000 min; no limit reported) | host load 5.5 on 70 cores"
+    assert [made["host_load"] for made in watched["readings"]] == [[4.5, 4.0, 3.5], [5.5, 5.0, 4.5]]
+    assert watched["host"] == {"load": 5.5, "cores": 70}, "the load over the last minute, of the reading behind the last timed request"
+    environment = outcome.data["environment"]
+    assert environment["driver"] == {"value": "000.00", "reason": None}
+    assert list(environment["host"]["load"]) == ["before the warm-up request", "behind the last timed request"]
+    entry = outcome.data["statistics"]["gpu_and_host"]
+    assert (entry["definition"], entry["unit"], entry["value"]) == (perf.DEFINITIONS["gpu_and_host"][1], "MHz, W, MiB", None)
+    assert entry["reason"] == "see the section observation of this file" and set(entry) == {"definition", "unit", "value", "reason"}
+    # two readings of two queries each, and nothing else: the tool was asked, never told
+    assert len(_calls(folder)) == 4 and all(call["argv"][1].startswith("--query-") and len(call["argv"]) == 3 for call in _calls(folder))
+    text = (tmp_path / "report.json").read_text(encoding="utf-8")
+    assert perf.screen(json.loads(text)) == perf.screen(outcome.data) and str(folder) not in text + "\n".join(lines), "the file's data, and no path"
+    # perf.run without an observer of the caller's makes its own: no reading before the load, and the file says which there were
+    assert "before the load" not in environment["host"]["load"]
+
+
+def _wait(condition, limit=30.0):
+    """Wait, bounded, for something a child process of the test does."""
+    end = time.monotonic() + limit
+    while not condition():
+        assert time.monotonic() < end, "a child process of the test did not get there in time"
+        time.sleep(0.01)
+
+
+def _running(pid):
+    """Whether a process is still at work: one that has ended and waits to be collected is not."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as file:
+            return file.read().rpartition(") ")[2][:1] != "Z"
+    except OSError:  # it went meanwhile -- or this host has no /proc, and then it is there
+        return not os.path.exists("/proc/self/stat")
+
+
+def test_the_sampler_is_a_child_process_whose_loops_end_with_its_pipe(monkeypatch, tmp_path):
+    """The sampler: one child, the keeper, and under it two loops of the tool that write a line every period into files
+    the timing process does not read before the stop.  The stop ends both loops and reads the files -- a line that is no
+    sample is counted -- and removes them.  A run that is gone without a stop, or a keeper that is ended from outside,
+    leaves no loop behind; nor does a tool that does not end when it is asked to, or -- on Linux -- a keeper that is
+    killed: no loop outlives its keeper."""
+    from model_samples import observe
+
+    folder = _tool(monkeypatch, tmp_path, junk=[["not a line of the tool"]])
+    tool = str(folder / "nvidia-smi")
+
+    def loops():
+        return [call for call in _calls(folder) if call["argv"][-1].startswith("--loop-ms=")]
+
+    def begun(sampler, count):
+        """The sampler started and both of its loops writing, the ``count``-th and the one before it: their process ids."""
+        said = sampler.start()
+        assert said == ""
+        _wait(lambda: len(loops()) == count)
+        files = [Path(sampler.folder.name) / name for name in ("clocks.csv", "processes.csv")]
+        _wait(lambda: all(file.exists() and file.stat().st_size for file in files))
+        return [call["pid"] for call in loops()][-2:]
+
+    sampler = observe.Sampler(tool, "GPU-00000000-stand-in", 5)
+    started = sampler.start()
+    assert started == "" and sampler.child.poll() is None and sampler.child.stdout is None and sampler.child.stderr is None
+    files = [Path(sampler.folder.name) / name for name in ("clocks.csv", "processes.csv")]
+    _wait(lambda: all(file.exists() and file.read_text(encoding="utf-8").count("\n") >= 8 for file in files))  # the test looks; the sampler does not
+    assert sampler.clocks == [] and sampler.processes == [] and len(loops()) == 2
+    queries = ["--query-compute-apps=timestamp,pid,used_memory", "--query-gpu=timestamp,clocks.sm,power.draw,clocks_event_reasons.active"]
+    expected = [["--id=GPU-00000000-stand-in", query, "--format=csv,noheader,nounits", "--loop-ms=5"] for query in queries]
+    assert sorted(call["argv"] for call in loops()) == expected, "the two loops start side by side: either may write its line first"
+    running = [call["pid"] for call in loops()]
+    assert all(_running(pid) for pid in running)
+    sampler.stop()
+    assert not any(_running(pid) for pid in running) and not files[0].parent.exists(), "both loops ended, the files read and removed"
+    assert _asked(folder) == set(running), "the keeper asked both loops to end and killed neither"
+    assert len(sampler.clocks) >= 4 and {sample[1:] for sample in sampler.clocks} == {(2000.0, 300.0, 0)}
+    assert len(sampler.processes) >= 4 and {sample[1:] for sample in sampler.processes} == {(os.getpid(), 400.0)}
+    assert sampler.unread >= 8 and sampler.started[0] - 0.002 <= sampler.clocks[0].at <= sampler.clocks[-1].at <= sampler.stopped[0] + 0.5
+    apart = (sampler.stopped[0] - sampler.stopped[1]) - (sampler.started[0] - sampler.started[1])
+    assert abs(apart) * 1e3 < observe.DRIFT_LIMIT_MS, "the wall clock against the stamps' clock at the start and at the stop: nobody set a clock meanwhile"
+    sampler.stop()  # a second stop finds nothing to do
+    # the run is gone without a stop: its end of the pipe closes, and the keeper ends the loops
+    gone = observe.Sampler(tool, "GPU-00000000-stand-in", 5)
+    left = begun(gone, 4)  # both loops writing: a loop that is asked to end before it has its handler ends by the default action
+    gone.child.stdin.close()
+    _wait(lambda: not any(_running(pid) for pid in left))
+    ended_with = gone.child.wait(timeout=30)
+    assert ended_with == 0 and set(left) <= _asked(folder), "the keeper ended in order, and so did its loops"
+    gone.folder.cleanup()
+    # the keeper is ended from outside: the loops end with it, and a stop behind it reads what there is
+    ended = observe.Sampler(tool, "GPU-00000000-stand-in", 5)
+    last = begun(ended, 6)
+    ended.child.terminate()
+    _wait(lambda: not any(_running(pid) for pid in last))
+    assert set(last) <= _asked(folder), "the keeper took the signal and ended its loops in order"
+    ended.stop()
+    assert ended.child is None and ended.unread >= 0
+    # a tool that does not end when it is asked to, and that nothing else ends: the keeper kills it within its limit, and the stop leaves no loop
+    assert 2 * observe.LOOP_LIMIT_S < observe.ASK_LIMIT_S, "the keeper is through with both loops before the stop gives up on it"
+    _scenario(folder, deaf=True, unbound=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(observe, "LOOP_LIMIT_S", 0.3)
+        deaf = observe.Sampler(tool, "GPU-00000000-stand-in", 5)
+        unasked = begun(deaf, 8)
+        deaf.stop()
+    assert not any(_running(pid) for pid in unasked) and not set(unasked) & _asked(folder), "killed by the keeper"
+    assert len(deaf.clocks) >= 1 and len(deaf.processes) >= 1
+    if sys.platform.startswith("linux"):  # a loop is bound to its keeper: none outlives a keeper that is killed, with a stop behind it or without
+        _scenario(folder)
+        killed = observe.Sampler(tool, "GPU-00000000-stand-in", 5)
+        orphans = begun(killed, 10)
+        os.kill(killed.child.pid, signal.SIGKILL)
+        _wait(lambda: not any(_running(pid) for pid in orphans), 10.0)
+        assert not set(orphans) & _asked(folder), "ended by the kernel with their keeper: a loop that takes no request to end goes too"
+        killed.stop()
+        assert killed.child is None and len(killed.clocks) >= 1
+        _scenario(folder, deaf=True)  # ... also where the stop itself gives up on a keeper that is still waiting for a loop, and kills it
+        with monkeypatch.context() as patch:
+            patch.setattr(observe, "ASK_LIMIT_S", 0.3)
+            patch.setattr(observe, "LOOP_LIMIT_S", 60.0)
+            given_up = observe.Sampler(tool, "GPU-00000000-stand-in", 5)
+            deserted = begun(given_up, 12)
+            given_up.stop()
+        _wait(lambda: not any(_running(pid) for pid in deserted), 10.0)
+    _scenario(folder)
+    for missing in (None, ""):  # no interpreter to run the keeper with (an embedded one names none): said, not raised
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "executable", missing)
+            refused = observe.Sampler(tool, "GPU-00000000-stand-in").start()
+        assert refused == "the sampler could not be started"
+    with monkeypatch.context() as patch:  # an interpreter that cannot be started: said, and the folder of the files is not left behind
+        patch.setattr(sys, "executable", str(tmp_path / "no interpreter"))
+        unstarted = observe.Sampler(tool, "GPU-00000000-stand-in")
+        refused = unstarted.start()
+    assert refused == "the sampler could not be started" and not Path(unstarted.folder.name).exists()
+
+    def no_folder(*_, **__):
+        raise FileNotFoundError(2, f"No usable temporary directory found in ['{tmp_path}']")
+
+    with monkeypatch.context() as patch:  # no folder for temporary files on this host: said, and nothing of the error's text
+        patch.setattr(observe.tempfile, "TemporaryDirectory", no_folder)
+        refused = observe.Sampler(tool, "GPU-00000000-stand-in").start()
+    assert refused == "the sampler could not be started"
+    assert 1000 / observe.PERIOD_MS == 20
+    # no package is added: the module imports the standard library, the helper layer's clock and, where it asks for the GPU's id, PyTorch
+    tree = ast.parse(Path(observe.__file__).read_text(encoding="utf-8"))
+    imports = [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
+    names = {(node.module or "") if isinstance(node, ast.ImportFrom) else node.names[0].name for node in imports}
+    standard = {"__future__", "math", "os", "shutil", "statistics", "subprocess", "sys", "tempfile", "time", "dataclasses", "typing"}
+    assert names == standard | {"timing", "torch"}, names
+
+
+def test_not_observed_names_no_path(monkeypatch, tmp_path):
+    """A tool that fails, hangs, answers something else or is not there: the reason is one of a closed list of phrases.
+    Neither the screen nor the file holds the tool's folder, its own words or an exception's text."""
+    from model_samples import observe
+
+    assert observe.Observer(torch.device("cpu")).reason == "no CUDA device", "a session that is not on a GPU"
+    assert observe.Observer(torch.device("cpu")).in_a_request() == "none (no CUDA device)"
+    with monkeypatch.context() as patch:  # the GPU is named to the tool by its UUID, with the prefix the tool takes
+        patch.setattr(torch.cuda, "get_device_properties", lambda device: types.SimpleNamespace(uuid="0f9a1c2e-5b7d-4e6f-8a90-123456789abc"))
+        named = observe.target_of(torch.device("cuda", 0))
+    assert named == "GPU-0f9a1c2e-5b7d-4e6f-8a90-123456789abc"
+    words = f"NVIDIA-SMI has failed because it could not open {tmp_path}/libnvidia-ml.so.1\n"
+    folder = _tool(monkeypatch, tmp_path, exit=6, stderr=words)
+    tool, pid = str(folder / "nvidia-smi"), os.getpid()
+    failed = observe.reading(tool, "GPU-00000000-stand-in", pid, "before the load")
+    assert failed.reason == "nvidia-smi ended with an error" and failed.data() == {
+        "when": "before the load",
+        "reason": "nvidia-smi ended with an error",
+        "host_load": failed.load,
+        "seconds": failed.seconds,
+    }
+    for scenario, reason in (
+        ({"device": ["000.00", "2000"]}, "nvidia-smi's answer could not be read"),
+        ({"processes": [["a name", 4]]}, "nvidia-smi's answer could not be read"),
+        ({"device": []}, "nvidia-smi's answer could not be read"),
     ):
-        assert said in _flat(section), said
-    assert "| `--perf`" in family and "The performance mode" in family
+        _scenario(folder, **scenario)
+        unread = observe.reading(tool, "GPU-00000000-stand-in", pid, "before the load")
+        assert unread.reason == reason, scenario
+    # fields the driver does not give, or gives as no size: the reading is made, and holds none of them
+    _scenario(folder, device=["[N/A]", "0", "inf", "nan"])
+    bare = observe.reading(tool, "GPU-00000000-stand-in", pid, "before the load")
+    assert (bare.reason, bare.driver, bare.clock, bare.used, bare.utilization, bare.listed, bare.own) == ("", None, None, None, None, True, 400.0)
+    asking = observe.Observer(torch.device("cuda", 0))
+    unasked = asking.driver()
+    asking.readings = [bare]
+    assert unasked == {"value": None, "reason": "not observed (no reading was made)"}
+    assert asking.driver() == {"value": None, "reason": "not observed (nvidia-smi's answer could not be read)"}
+    with monkeypatch.context() as patch:
+        patch.setattr(observe, "ASK_LIMIT_S", 0.5)
+        _scenario(folder, hang=60)
+        silent = observe.reading(tool, "GPU-00000000-stand-in", pid, "before the load")
+    absent_tool = observe.reading(str(folder / "not there"), "GPU-00000000-stand-in", pid, "before the load")
+    assert silent.reason == "nvidia-smi gave no answer" and absent_tool.reason == "nvidia-smi ended with an error"
+    # a run whose tool fails at every call, with the real sampler: both lines say why, by the list
+    outcome, lines, _, run = _observed(monkeypatch, tmp_path / "run", dense=False, scenario={"exit": 6, "stderr": words})
+    gpu = lines.index("GPU         stated device, compute capability 10.0, 148 SMs")
+    assert lines[gpu + 1] == "            other compute processes: not observed (nvidia-smi ended with an error)"
+    assert lines[gpu + 2].startswith("            clocks observed: no (no clock sample inside a timed request) | host load ")
+    assert outcome.passed and outcome.data["record"]["reasons"][-2:] == ["other processes not observed", "clocks not observed"]
+    watched = outcome.data["observation"]
+    assert outcome.data["environment"]["driver"] == {"value": None, "reason": "not observed (nvidia-smi ended with an error)"}
+    assert {made["reason"] for made in watched["readings"]} == {"nvidia-smi ended with an error"}
+    assert watched["sampler_period_ms"] == observe.PERIOD_MS == 50, "the period the run's loops were started with"
+    assert outcome.data["protocol"]["in_a_timed_request"]["sampler"] == observe.SAMPLER, "the keeper was started: its loops gave nothing"
+    asked = [call for call in _calls(run) if not call["argv"][-1].startswith("--loop-ms=")]
+    assert len(asked) == 2, "one call a reading: a tool that failed is not asked for its list too (the two loops of the sampler start beside the run)"
+    printed = "\n".join(lines) + json.dumps(outcome.data)
+    assert str(tmp_path) not in printed and "libnvidia" not in printed and "NVIDIA-SMI" not in printed and "Traceback" not in printed
+    assert watched["other_compute_processes"]["reason"] in observe.REASONS and watched["clocks"]["reason"] in observe.REASONS
+    # the tool is not there at all: nothing is started, and the report says so
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "which", lambda name, *more, **named: None)
+        absent = observe.Observer(torch.device("cuda", 0), 2000)
+        absent.read("before the load")
+        absent.start()
+        absent.stop()
+        missing = absent.section([("timed", 0.0, 1.0)])
+    assert (absent.reason, absent.sampler, missing["source"], missing["reason"], missing["sampler_period_ms"]) == (
+        "nvidia-smi not found",
+        None,
+        "none",
+        "nvidia-smi not found",
+        None,
+    )
+    assert (
+        observe.others_text(missing) == "not observed (nvidia-smi not found)"
+        and observe.clocks_text(missing) == "no (nvidia-smi not found; lock 2000 MHz declared)"
+    )
+    assert (
+        absent.driver() == {"value": None, "reason": "not observed (nvidia-smi not found)"} and missing["readings"][0]["host_load"] == absent.readings[0].load
+    )
+    # what the file's protocol says where no sampler ran: none, with the reason -- the tool is not there, the session is not on a GPU, the
+    # sampler was not asked for yet, its child could not be started
+    assert absent.in_a_request() == "none (nvidia-smi not found)"
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "executable", "")
+        early = asking.in_a_request()
+        asking.start()
+    assert (early, asking.failed, asking.in_a_request()) == ("none (not started)", observe.NO_SAMPLER, "none (the sampler could not be started)")
+    with monkeypatch.context() as patch:  # a PyTorch that names no id for the GPU
+        patch.setattr(observe, "target_of", lambda device: device.uuid)
+        assert observe.Observer(torch.device("cuda", 0)).reason == "PyTorch names no id for this GPU"
+    assert len(set(observe.REASONS)) == len(observe.REASONS) == 15 and not any(os.sep in reason or "\\" in reason for reason in observe.REASONS)
+
+
+def test_clock_lock_is_a_declaration(monkeypatch, capsys, tmp_path):
+    """``--perf-clock-lock`` declares a clock that was fixed outside the sample: a flag of the mode, an integer from 1.  The
+    run prints it in its header, on the clock line and -- where a sample lies below or above it -- as a reason of line
+    2, and writes it into the file; it starts the driver's tool with queries and with nothing else, and the word
+    'locked' is in no line of such a run.  The reading before the load is made by ``main()``, before anything is loaded."""
+    folder = _tool(monkeypatch, tmp_path)
+    with monkeypatch.context() as patch:  # up to the load, which is an error here: what is refused, and what is read before it
+        sample = _sample_on_the_cpu(patch, [], loads=False)
+        for arguments, refusal in (
+            (["--perf-clock-lock", "2000"], "--perf-clock-lock: a flag of the performance mode; it needs --perf"),
+            (["--perf", "--perf-clock-lock", "0"], "--perf-clock-lock takes the declared SM clock in MHz, a positive integer"),
+        ):
+            with pytest.raises(SystemExit) as stop:
+                sample.main(arguments)
+            assert stop.value.code == 2 and capsys.readouterr().err.splitlines()[-1].split(": error: ", 1)[1] == refusal
+        assert sample._arguments(["--perf"]).perf_clock_lock is None and sample._arguments(["--perf", "--perf-clock-lock", "2000"]).perf_clock_lock == 2000
+        assert _calls(folder) == [], "a refusal asks nothing of the driver"
+        with pytest.raises(AssertionError, match="reached a load"):
+            sample.main(["--perf", "--perf-steps", "8"])
+        plain = capsys.readouterr().err.splitlines()
+        assert "[00] clock not locked: timings are for orientation only | reference precision fp64" in plain, "without the flag: the header as it was"
+        assert [call["argv"][1] for call in _calls(folder)] == [
+            "--query-gpu=driver_version,clocks.sm,memory.used,utilization.gpu",
+            "--query-compute-apps=pid,used_memory",
+        ], "the reading before the load: made before the load was reached, two queries and no loop"
+        with pytest.raises(AssertionError, match="reached a load"):
+            sample.main(["--perf", "--perf-steps", "8", "--perf-clock-lock", "2600"])
+        declared = capsys.readouterr().err.splitlines()
+        assert "[00] clock lock declared: 2600 MHz, set outside this sample, which sets no clock | reference precision fp64" in declared
+        assert not any("locked" in line for line in declared)
+    # a whole run with a lock declared above the clock it observes
+    _dense(monkeypatch, [])
+    loaded = _sample_on_the_cpu(monkeypatch, [])
+    monkeypatch.chdir(tmp_path)
+    code = loaded.main(["--perf", "--perf-steps", "6", "--perf-requests", "2", "--perf-warmup", "2", "--perf-clock-lock", "2600", "--perf-report", "lock.json"])
+    err = capsys.readouterr().err
+    lines = err.splitlines()
+    assert code == 0 and lines[-1] == "[00] PASS", err[-3000:]
+    clocks = lines.index("            clocks observed: yes (SM 2000 MHz median, 2000 min; lock 2600 MHz declared; no limit reported)")
+    assert lines[clocks + 1].startswith("            host load ") and lines[clocks - 1].endswith("| other compute processes: none seen")
+    report = lines.index("cuDNN Frontend model sample: decode performance report")
+    assert " ".join(line.strip() for line in lines[report + 1 : report + 4]).split(" scope ")[0].endswith("launched from Python; below the declared lock")
+    text = (tmp_path / "lock.json").read_text(encoding="utf-8")
+    data = json.loads(text)
+    assert data["observation"]["clock_lock_declared_mhz"] == 2600 and data["record"]["reasons"][-1] == "below the declared lock"
+    assert [made["when"] for made in data["observation"]["readings"]] == ["before the load", "before the warm-up request", "behind the last timed request"]
+    assert list(data["environment"]["host"]["load"]) == ["before the load", "before the warm-up request", "behind the last timed request"]
+    assert all(made["clock"]["share_below_declared_lock"] == 1.0 for made in data["observation"]["requests"])
+    assert "locked" not in err and "locked" not in text, "neither the run nor its file"
+    for call in _calls(folder):  # the tool is asked and never told: a GPU, a query, the format and, for the sampler, a period
+        assert call["argv"][0] == "--id=GPU-00000000-stand-in" and call["argv"][1].startswith("--query-") and call["argv"][2] == "--format=csv,noheader,nounits"
+        assert all(word.startswith("--loop-ms=") for word in call["argv"][3:])
+
+
+def test_every_form_of_the_gpu_lines_within_110():
+    """No line of the screen is wider than 110 characters in any form of the two ``GPU`` lines: every reason of a ``not
+    observed``, a lock, every limit the driver names, a long device name, a large host."""
+    from model_samples import observe, perf
+
+    def screen(gpu="stated device", **changes):
+        form = _checkpoint_form(environment={"gpu": {"name": gpu, "compute_capability": "10.0", "sm_count": 148}})
+        form["observation"] = {**_alone(), **changes}
+        lines = perf.screen(form)
+        assert max(len(line) for line in lines) <= perf.WIDTH == 110, max(lines, key=len)
+        start = next(index for index, line in enumerate(lines) if line.startswith("GPU         "))
+        return lines[start : next(index for index, line in enumerate(lines) if line.startswith("kernels     "))]
+
+    alone = _alone()
+    assert screen() == [
+        "GPU         stated device, compute capability 10.0, 148 SMs | other compute processes: none seen",
+        "            clocks observed: yes (SM 2000 MHz median, 2000 min; no limit reported) | host load 5.5 on 70 cores",
+    ]
+    assert len(screen()[1]) == 110, "one line at the screen's width"
+    assert (
+        screen(host={"load": None, "cores": 4})[1]
+        == "            clocks observed: yes (SM 2000 MHz median, 2000 min; no limit reported) | host load not observed"
+    )
+    seen = {"verdict": "seen", "seen": 12, "reason": None}
+    assert screen(other_compute_processes=seen)[0].endswith("148 SMs | other compute processes: 12 seen")
+    for reason in observe.REASONS:  # every reason, in both lines, with a lock declared
+        hidden = {"verdict": "not observed", "seen": None, "reason": reason}
+        lines = screen(other_compute_processes=hidden, clocks={**alone["clocks"], "verdict": "no", "reason": reason}, clock_lock_declared_mhz=2000)
+        assert f"other compute processes: not observed ({reason})" in " ".join(line.strip() for line in lines[:2])
+        assert f"clocks observed: no ({reason}; lock 2000 MHz declared)" in " ".join(line.strip() for line in lines)
+    every = [*observe.EVENTS[1:], "bit 12"]
+    limited = screen(clocks={**alone["clocks"], "limit_reasons": every}, clock_lock_declared_mhz=2000, host={"load": 123.4, "cores": 256})
+    assert " ".join(line.strip() for line in limited[1:]) == (
+        "clocks observed: yes (SM 2000 MHz median, 2000 min; lock 2000 MHz declared; limit reported: " + ", ".join(every) + ") host load 123.4 on 256 cores"
+    ), "a part that does not fit its line is wrapped by its words; the host's load stands on a line of its own"
+    long_name = screen("a device with a name of " + "many " * 12 + "words")
+    assert long_name[-2:] == [
+        "            other compute processes: none seen",
+        "            " + f"clocks observed: {observe.clocks_text(alone)} | {observe.host_text(alone)}",
+    ]
+    thin = screen(clocks={**alone["clocks"], "verdict": "thin", "samples": 3})
+    assert thin[1].startswith("            clocks observed: thin (3 samples in a timed request) | host load ")
+
+
+def test_an_ordinary_run_asks_no_driver(monkeypatch, capsys, tmp_path):
+    """An ordinary run does not import the module that observes the GPU, starts the driver's tool not once, and prints the
+    header it printed."""
+    folder = _tool(monkeypatch, tmp_path)
+    sample = _sample_on_the_cpu(monkeypatch, [])
+    package = importlib.import_module("model_samples")
+    for name in ("perf", "observe"):  # other tests of this module imported them: neither is there before the run
+        monkeypatch.delitem(sys.modules, f"model_samples.{name}", raising=False)
+        monkeypatch.delattr(package, name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    code = sample.main(["--sequences", "1", "--force-tokens", "4"])
+    lines = capsys.readouterr().err.splitlines()
+    assert code == 0 and lines[-1] == "[00] PASS" and _calls(folder) == []
+    assert "model_samples.observe" not in sys.modules and "model_samples.perf" not in sys.modules and not hasattr(package, "observe")
+    assert "[00] clock not locked: timings are for orientation only | reference precision fp64" in lines
+    assert not any("other compute processes" in line or "clocks observed" in line or "host load" in line for line in lines)

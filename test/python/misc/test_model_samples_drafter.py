@@ -9,7 +9,7 @@
   the scale and the quotient as single fp32 operations.  Nothing compares the loader with a kernel that reads its codes,
   so this test is the pin.
 * The draft vocabulary: each id once, in ascending order, inside the model's vocabulary, with what was dropped counted;
-  every file the reader refuses, each with its own sentence; the README's recipe, run as it is written.
+  every file the reader refuses, each with its own sentence; a recipe that makes one from the dumped ids.
 * A checkpoint directory generated here, with a drafter: the manifest from the headers alone; the rows cut from the output
   head against the bytes of the shard file, read here by the header's offsets and not through the reader under test; the
   8-bit weights and the order of the parts of the merged ones; every drafter the loader declines, by name.
@@ -44,7 +44,6 @@ torch = pytest.importorskip("torch")
 pytestmark = [pytest.mark.L0]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
-README = MODELS / "qwen_dense" / "README.md"
 MODEL, DRAFTER = "model.language_model.", "mtp."  # the two prefixes of the generated checkpoint, as a published one has them
 #: this family's names of the drafter's own tensors, in the order of its manifest; a name on disk is the prefix + the name
 OWN = (
@@ -331,18 +330,81 @@ def test_a_draft_vocabulary_is_read_once_each_in_order_and_inside_the_vocabulary
             DraftVocab.seeded(272, rows=rows)
 
 
-def _readme_section() -> str:
-    """The family README's section on the drafter, as it is written there."""
-    return README.read_text().split("\n## The checkpoint's drafter\n", 1)[1].split("\n## ", 1)[0]
+#: a caller's lines that describe a checkpoint and its drafter and load the drafter
+_LOADER_CALL = """\
+import sys
+
+sys.path.insert(0, "samples/models")
+from model_samples import Checkpoint
+from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
+
+checkpoint = Checkpoint.describe("/data/Qwen3.8-27B-NVFP4")  # config.json and the shard headers: no tensor is read
+model = QwenDense.describe(checkpoint)
+drafter = QwenDenseDrafter.describe(checkpoint, model, draft_vocab="draft_vocab.json")
+print(drafter.manifest_text())  # which tensors, and what a load makes of each
+weights = drafter.load(checkpoint, "cpu")  # or a CUDA device
+"""
+
+#: a caller's recipe for a draft vocabulary from the files ``--dump-tokens`` writes
+_RECIPE = """\
+import collections
+import itertools
+import json
+
+dumps = ["ids_1.json", "ids_2.json"]  # the files --dump-tokens wrote, one or more
+rows = 65536  # how many ids to list
+
+seen = collections.Counter()
+for path in dumps:
+    with open(path) as f:
+        for run in json.load(f)["runs"]:
+            for sequence in run["prompt_ids"] + run["ids"]:
+                seen.update(sequence)
+listed = [token for token, _ in seen.most_common(rows)]  # what the model read and wrote, most frequent first
+unseen = (token for token in itertools.count() if token not in seen)
+listed += itertools.islice(unseen, rows - len(listed))  # then the lowest ids not among them
+with open("draft_vocab.json", "w") as f:
+    json.dump(sorted(listed), f)
+"""
+
+#: a caller's draft step behind ``_LOADER_CALL``, on what it loaded
+_DRAFT_STEP = """\
+import torch
+from model_samples.blocks import DeviceFacts, plan
+
+# the blocks of the drafter's table.  Stated facts of a GPU class serve on the CPU; on a GPU, hand over the device
+table, source = drafter.provider_table, drafter.table_source
+blocks = plan(table, drafter.regimes, DeviceFacts((10, 0)), 1, 1, "reference", model=drafter, source=source)
 
 
-def _readme_blocks() -> tuple:
-    """The three fenced ``python`` blocks of the README's section on the drafter, as they are written there: the call of
-    the loader, the recipe for a draft vocabulary, and a draft step behind the loader's call."""
-    blocks = re.findall(r"```python\n(.*?)```", _readme_section(), flags=re.S)
-    assert len(blocks) == 3 and "QwenDenseDrafter.describe(" in blocks[0] and "--dump-tokens" in blocks[1], "the call, then the recipe"
-    assert "drafter.draft(" in blocks[2] and "QwenDenseDrafter.describe(" not in blocks[2], "then a draft step, on what the call loaded"
-    return tuple(blocks)
+def call(block, index, *operands):  # one block of pass `index`
+    return blocks[block](*operands)
+
+
+cache = drafter.state(1, 64, "cpu")  # the drafter's own cache: one sequence, up to 64 positions
+hidden = torch.zeros((1, model.geometry.hidden), dtype=torch.bfloat16)  # [rows, hidden]: final-norm rows of the model
+ids = torch.tensor([198], dtype=torch.int32)  # [rows]: the token that follows each of those rows
+drafts = drafter.draft(call, weights, cache, hidden, ids, 0, 0, 5)  # position 0, row 0 kept, five passes
+print(drafts.tolist())  # [sequences, passes]: the proposed token ids
+"""
+
+#: a caller's speculative loop: one load for two sessions, the drafter loaded by its session, one host read a step
+_SPECULATIVE_LOOP = """\
+from model_samples import Session, sampling
+
+plain = Session(model, text, sequences=1, stack=stack, device=device, capacity=positions, checkpoint=checkpoint)
+session = Session(model, text, sequences=1, stack=stack, device=device, capacity=positions, share=plain, draft_tokens=5, drafter=drafter)
+print(plain.plan_table([session]), file=sys.stderr)  # every plan resolved; the plain table, one memory sentence for the run
+plain.load()  # the model's weights are read here, once
+session.load()  # the drafter is loaded here, with the model's embedding table
+new = session.read(session.prefill([prompt]))  # the prompt: decode steps, and the drafter's passes over it; the first new token
+while len(new) < limit:
+    step = session.speculate()  # five passes of the drafter and one verify step of six tokens; nothing is read
+    ((window, greedy),) = session.read(step)  # the ONE host read of the step
+    kept = sampling.accepted(window, greedy)  # 0 to 5: the drafted tokens the model would have chosen itself
+    session.accept(kept)  # the state stands at the last kept token; nothing is launched or copied
+    new += greedy[: kept + 1]  # the tokens of this step: text can go out here, before the next launch
+"""
 
 
 def _scripts(monkeypatch) -> tuple:
@@ -369,23 +431,20 @@ def _takes(script, flag: str) -> bool:
     return True
 
 
-def test_the_readmes_recipe_makes_a_draft_vocabulary_the_loader_reads(tmp_path, monkeypatch):
-    """The recipe is run as it is written in the family README, on files the sample's own ``--dump-tokens`` writer wrote:
+def test_the_recipe_makes_a_draft_vocabulary_the_loader_reads(tmp_path, monkeypatch):
+    """The recipe is run on files the sample's own ``--dump-tokens`` writer wrote:
     every id the model read or wrote is listed, the rest of the list is the lowest ids not among them, and the loader
     reads the list without dropping an entry.  The same lines with fewer rows than there are ids keep the most frequent."""
     from model_samples.qwen_dense.drafter import RECIPE, DraftVocab
 
-    assert RECIPE == 'samples/models/qwen_dense/README.md, "The checkpoint\'s drafter"' and "--dump-tokens FILE" in README.read_text()
+    assert "README.md" in RECIPE
     sample, speculative = _scripts(monkeypatch)
-    # a flag the section names is a flag a script of this folder TAKES.  A script that declares a flag to refuse it holds the flag's
-    # string as well: each script is asked, with the flag and a value, whether it ends in its usage error
-    flags = set(re.findall(r"(?<![\w-])--[a-z][a-z-]*[a-z]", _readme_section()))
-    assert {"--model", "--dump-tokens", "--draft-vocab", "--speculative-config"} <= flags
-    assert [flag for flag in sorted(flags) if not (_takes(sample, flag) or _takes(speculative, flag))] == []
+    # a script that declares a flag to refuse it holds the flag's string as well: each script is asked, with the flag and a
+    # value, whether it ends in its usage error
+    assert all(_takes(sample, flag) or _takes(speculative, flag) for flag in ("--model", "--dump-tokens", "--draft-vocab", "--speculative-config"))
     assert (_takes(sample, "--draft-vocab"), _takes(speculative, "--draft-vocab")) == (False, True), "declared by both, taken by one"
     assert (_takes(sample, "--speculative-config"), _takes(speculative, "--speculative-config")) == (False, True)
     assert (_takes(sample, "--dump-census"), _takes(speculative, "--dump-census")) == (True, False) and not _takes(sample, "--no-such-flag")
-    assert "`draft_vocab=`" in _readme_section() and "`02_speculative_decode.py` takes the list as `--draft-vocab FILE`" in _readme_section()
     monkeypatch.chdir(tmp_path)
     one = [{"sequences": 1, "prompt": 0, "prompt_ids": [[248045, 846, 198, 70000]], "ids": [[70000, 70000, 12, 90000, 248046]]}]
     two = [
@@ -396,9 +455,8 @@ def test_the_readmes_recipe_makes_a_draft_vocabulary_the_loader_reads(tmp_path, 
     assert refused == ("", ""), "the writer returns what went wrong: nothing, twice"
     seen = {248045, 846, 198, 70000, 12, 90000, 248046, 9, 3, 200000, 5}
 
-    recipe = _readme_blocks()[1]
-    assert 'dumps = ["ids_1.json", "ids_2.json"]' in recipe and recipe.count("rows = 65536") == 1, "the two lines a reader edits"
-    exec(compile(recipe, "the README's recipe", "exec"), {})
+    recipe = _RECIPE
+    exec(compile(recipe, "the recipe", "exec"), {})
     listed = json.loads((tmp_path / "draft_vocab.json").read_text())
     assert listed == sorted(listed) and len(listed) == len(set(listed)) == 65536 and seen <= set(listed)
     rest = sorted(set(listed) - seen)
@@ -408,12 +466,12 @@ def test_the_readmes_recipe_makes_a_draft_vocabulary_the_loader_reads(tmp_path, 
     small = DraftVocab.read("draft_vocab.json", 15520)  # the same list for a model with fewer ids: the ids it has
     assert small.ids == tuple(range(15520)) and small.outside == 65536 - 15520
 
-    exec(compile(recipe.replace("rows = 65536", "rows = 3"), "the README's recipe with 3 rows", "exec"), {})
+    exec(compile(recipe.replace("rows = 65536", "rows = 3"), "the recipe with 3 rows", "exec"), {})
     assert json.loads((tmp_path / "draft_vocab.json").read_text()) == [846, 70000, 248045], "the three ids the dumps hold most often: 3, 5 and 4 times"
 
 
-def test_the_readmes_recipe_reads_the_ids_of_both_scripts(tmp_path, monkeypatch):
-    """The recipe as it is written, on one file the plain script's ``--dump-tokens`` writer wrote and one the speculative
+def test_the_recipe_reads_the_ids_of_both_scripts(tmp_path, monkeypatch):
+    """The recipe, on one file the plain script's ``--dump-tokens`` writer wrote and one the speculative
     script's wrote: the second holds the kept count of every step beside the same ``prompt_ids`` and ``ids``, and the
     recipe lists what both runs read and wrote."""
     sample, speculative = _scripts(monkeypatch)
@@ -424,12 +482,10 @@ def test_the_readmes_recipe_reads_the_ids_of_both_scripts(tmp_path, monkeypatch)
     written = json.loads((tmp_path / "ids_2.json").read_text())
     assert (written["sample"], written["draft_tokens"], written["greedy"]) == ("qwen_dense/02_speculative_decode", 5, True)
     assert written["runs"] == drafted and json.loads((tmp_path / "ids_1.json").read_text())["sample"] == "qwen_dense/00_decode"
-    recipe = _readme_blocks()[1]
-    exec(compile(recipe.replace("rows = 65536", "rows = 12"), "the README's recipe on the files of both scripts", "exec"), {})
+    exec(compile(_RECIPE.replace("rows = 65536", "rows = 12"), "the recipe on the files of both scripts", "exec"), {})
     listed = json.loads((tmp_path / "draft_vocab.json").read_text())
     seen = {248045, 846, 198, 70000, 12, 248046, 9, 3, 90000, 5}
     assert set(listed) == seen | {0, 1} and listed == sorted(listed), "the ids both runs read and wrote, then the lowest ids not among them"
-    assert "The files of both scripts of this folder are read alike" in " ".join(_readme_section().split())
 
 
 # --------------------------------------------------------------------------- a checkpoint on local disk, with a drafter
@@ -717,24 +773,24 @@ def test_a_drafter_on_disk_its_manifest_its_head_rows_and_its_8_bit_weights(tmp_
     assert torch.equal(memory.head_ids, weights.head_ids) and torch.equal(memory.embedding, weights.embedding)
     disk.close()
 
-    # the lines of the family README that call the loader, as they are written there but for the two paths
-    call = _readme_blocks()[0]
+    # a caller's lines that call the loader, but for the two paths
+    call = _LOADER_CALL
     assert call.count('"/data/Qwen3.8-27B-NVFP4"') == 1 and call.count('"draft_vocab.json"') == 1
     call = call.replace('"/data/Qwen3.8-27B-NVFP4"', repr(str(directory))).replace('"draft_vocab.json"', repr(str(tmp_path / "ids.json")))
     monkeypatch.setattr(sys, "path", list(sys.path))  # the lines put samples/models on the path
     capsys.readouterr()
     read.clear()
     scope = {}
-    exec(compile(call, "the README's call of the loader", "exec"), scope)
+    exec(compile(call, "the call of the loader", "exec"), scope)
     assert capsys.readouterr().out == drafter.manifest_text() + "\n" and scope["drafter"] == drafter
     assert torch.equal(scope["weights"].gate_up.codes, weights.gate_up.codes) and torch.equal(scope["weights"].head.codes, weights.head.codes)
-    # called as it is written there, with no table handed over, the load reads the model's table too: the section says so
+    # with no table handed over, the load reads the model's table too
     its_key = MODEL + "embed_tokens.weight"
     assert its_key in read and sorted(set(read)) == sorted(wanted) and _bytes(scope["weights"].embedding) == _raw(directory, its_key)[2]
 
-    # ... and the lines of the README that run a draft step, as they are written there, on what its call of the loader loaded
+    # ... and a caller's lines that run a draft step, on what the call of the loader loaded
     read.clear()
-    exec(compile(_readme_blocks()[2], "the README's draft step", "exec"), scope)
+    exec(compile(_DRAFT_STEP, "the draft step", "exec"), scope)
     proposed, printed = scope["drafts"], capsys.readouterr().out
     assert printed == f"{proposed.tolist()}\n" and read == [], "the proposals are printed, and no tensor of the checkpoint is read"
     assert proposed.dtype == torch.int32 and tuple(proposed.shape) == (1, 5) and set(proposed.flatten().tolist()) <= set(ids)
@@ -849,11 +905,7 @@ def test_a_drafter_this_sample_does_not_read_is_declined_by_name(tmp_path):
     # no list: an error that says what the list is and where the recipe for one is
     with pytest.raises(ValueError) as refusal:
         described(vocabulary=None)
-    assert str(refusal.value) == (
-        "a checkpoint's drafter needs a draft vocabulary: a JSON list of the token ids its head is cut to. "
-        'A recipe that makes one from the files --dump-tokens writes: samples/models/qwen_dense/README.md, "The checkpoint\'s drafter"'
-    )
-    assert "\n## The checkpoint's drafter\n" in README.read_text(), "the section the sentence names is there"
+    assert str(refusal.value).startswith("a checkpoint's drafter needs a draft vocabulary") and "--dump-tokens" in str(refusal.value)
     # and a list the reader refuses is refused here in the reader's words
     with pytest.raises(ValueError, match=r"^draft vocabulary nowhere.json: cannot be read \(No such file or directory\)$"):
         described(vocabulary=str(tmp_path / "nowhere.json"))
@@ -899,7 +951,7 @@ def test_the_seeded_drafter_draws_its_tensors_and_its_list_from_a_seed():
     drawn here."""
     from model_samples import Checkpoint
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
-    from model_samples.qwen_dense.drafter import MULTIPLIES, NORMS, DraftVocab
+    from model_samples.qwen_dense.drafter import MULTIPLIES, NORMS
 
     tiny = _tiny_model()
     drafter = QwenDenseDrafter.seeded(tiny, seed=5)
@@ -952,26 +1004,10 @@ def test_the_seeded_drafter_draws_its_tensors_and_its_list_from_a_seed():
         "head": 2 * 3880 * 5120,
     }
     assert full.memory_bytes(1, 2051) == sum(full.load_bytes().values()) + sum(full.copy_bytes().values()) + 2 * 4 * 2051 * 256 * 2
-
-    # the manifest the family README prints for the published checkpoint is this rendering, for that checkpoint's names:
-    # a host test cannot read the checkpoint, so it holds the README's block to the tensor list at the published widths
-    of_model = {
-        "embed_tokens.weight": "model.language_model.embed_tokens.weight",
-        "lm_head.weight": "lm_head.weight",
-        "lm_head.input_scale": "lm_head.input_scale",
-    }
-    keys = {row.name: of_model.get(row.name, "mtp." + row.name[len("drafter.") :]) for row in full.manifest()}
-    listed = DraftVocab(tuple(range(65536)), 248320, "draft_vocab.json", 65536)
-    published = dataclasses.replace(full, label="checkpoint Qwen3.8-27B-NVFP4 (local)", prefix="mtp.", keys=keys, vocabulary=listed)
-    section = _readme_section()
-    printed = re.findall(r"```text\n(.*?)```", section, flags=re.S)
-    assert len(printed) == 1 and printed[0].rstrip("\n") == published.manifest_text()
-    # the last line of that manifest leaves the model's embedding table out, and the README's own call of the loader reads
-    # it: the section states the table's size at these widths, and the argument that hands the model's table over instead
+    # the model's embedding table at these widths, which a load reads unless the caller hands it over
     geometry = full.geometry
     table = f"{geometry.vocab:,} x {geometry.hidden:,} elements in bf16, {2 * geometry.vocab * geometry.hidden / 2.0**30:.2f} GiB"
-    assert table == "248,320 x 5,120 elements in bf16, 2.37 GiB" and table in " ".join(section.split())
-    assert "drafter.load(checkpoint, device, embedding=table)" in section
+    assert table == "248,320 x 5,120 elements in bf16, 2.37 GiB"
 
 
 # --------------------------------------------------------------------------- the draft pass: each function against its definition
@@ -1758,8 +1794,8 @@ def test_the_models_stored_forms_and_the_drafter_loaded_together(tmp_path):
     disk.close()
 
 
-def test_the_readmes_speculative_loop_runs_on_the_checkpoint_the_loaders_call_described(tmp_path):
-    """The speculative loop of the family README, as it is written, with the names of the loader's call above it --
+def test_the_speculative_loop_runs_on_the_checkpoint_the_loaders_call_described(tmp_path):
+    """A caller's speculative loop with the names of the loader's call --
     ``checkpoint``, ``model``, ``drafter`` -- for a checkpoint on disk that is generated here.  The session that loads
     is handed the checkpoint, so the table the loop runs on and the drafter's weights are the file's, and the loop's
     tokens are a plain session's on that checkpoint.  With ``checkpoint`` ``None`` a session draws seeded weights: handed
@@ -1772,17 +1808,17 @@ def test_the_readmes_speculative_loop_runs_on_the_checkpoint_the_loaders_call_de
     tiny = _tiny_model()
     directory = _write_checkpoint(tmp_path / "tiny-checkpoint", _disk_tensors(tiny, QwenDenseDrafter.seeded(tiny, seed=5), 5), _config(tiny.geometry))
     (tmp_path / "ids.json").write_text(json.dumps(list(range(0, 272, 3))))
-    checkpoint = Checkpoint.describe(str(directory))  # the call of the loader, as the README writes it
+    checkpoint = Checkpoint.describe(str(directory))  # the call of the loader
     model = QwenDense.describe(checkpoint)
     drafter = QwenDenseDrafter.describe(checkpoint, model, draft_vocab=str(tmp_path / "ids.json"))
-    part = README.read_text().split("**The speculative step.**", 1)[1].split("**Memory.** The memory sentence of a verify plan", 1)[0]
-    (code,) = re.findall(r"```python\n(.*?)```", part, flags=re.S)
     prompt = torch.randint(0, 272, (5,), generator=torch.Generator().manual_seed(1))
     names = dict(model=model, text=TextIO.synthetic(272), drafter=drafter, stack="reference", device="cpu", sys=sys, prompt=prompt)
 
     def run(handed):
         scope = dict(names, checkpoint=handed, positions=5 + 24 + 4, limit=24)
-        exec(compile(code, "the README's speculative loop", "exec"), scope)
+        exec(compile(_SPECULATIVE_LOOP, "the speculative loop", "exec"), scope)
+        clock = scope["session"].report().clock
+        assert len(clock.launch) == len(clock.ids) == scope["session"].record.count, "one host read per step, behind the read that ends the prompt"
         return scope["plain"], scope["session"], scope["new"]
 
     plain, session, new = run(checkpoint)
@@ -1848,184 +1884,33 @@ def test_a_session_loads_the_drafter_of_the_checkpoint_its_weights_were_read_fro
     checkpoint.close()
 
 
-def test_the_readme_says_what_the_drafters_pass_is_and_what_runs_it():
-    """The sentences of the family README's section on the drafter that state a count, a figure or a behaviour of the
-    draft pass, each against the code: the calls of a pass, its call sites, the rule of the row quantiser, what a load
-    and its cache hold at the published widths, what serves the blocks and what does not run them yet.  The section
-    states no count of the launches of a pass.  And the sentences of the area README and of the guide."""
+def test_the_drafters_pass_its_counts_its_rows_and_its_memory():
+    """The draft pass from the code: the calls of a pass and its call sites, every block a reference chain but the lookup,
+    the drafter knows no session, the constants of the row quantiser, and what a load and its cache hold at the published
+    widths."""
     from model_samples import providers, weights
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter, configs
     from model_samples.qwen_dense.drafter import BODY, HEAD
 
-    section = " ".join(_readme_section().split())
-    # what there is, and what does not run it
-    said = (
-        "**What is here today is its loader and its draft pass on reference blocks, both reached from the library**",
-        'A session that is handed the drafter runs its passes in front of every verify step (`Session.speculate`, in the section "The verify step"), '
-        'and `02_speculative_decode.py` is the script that drafts with it (the section "Speculative decoding").',
-        "`00_decode.py` neither reads the drafter nor drafts: it declares `--speculative-config` and `--draft-vocab` to refuse them with the name of "
-        "that script.",
-        "The drafter has a draft pass on reference blocks, reached from the library (`QwenDenseDrafter.body`, `propose`, `draft`): "
-        "every block of it is a reference chain in every stack, and its embedding lookup is PyTorch's gather.",
-        "A session that is handed the drafter runs its passes (`Session.speculate`, in the next section); `02_speculative_decode.py` takes the list "
-        "as `--draft-vocab FILE`, the loader as `draft_vocab=`.",
-        "The drafter's blocks are held to their definitions and to each other at one row and at several, and their proposals are reported against "
-        "the model's own tokens on a checkpoint; they are not compared with another implementation of the drafter in this repository "
-        "(one second evaluation of its network was made by hand, outside this repository: it is among the runs below).",
-        "*Against the model's tokens* (reported, no gate): the checkpoint run below, with the same pass run on wrong inputs beside it.",
-        "The blocks that call them are held one layer up: every block of the drafter's plan, as the plan builds it, against the function it stands for",
-        "and every block of a pass over two sequences gives, for each sequence, the bytes that sequence gives alone,",
-        "No kernel serves a block of the drafter and none has read these 8-bit weights: the kernel census holds the model's steps and no draft pass",
-        # how the pass is reached: the lines themselves are run where the README's call of the loader is run
-        "A draft step from Python, behind the call of the loader above (its `model`, `drafter` and `weights`):",
-        "they read nothing of the checkpoint.",
-        "every row of this table serves all of them, so one plan runs a pass over any number of rows.",
-        "Here the hidden rows are the caller's to supply; a session that is handed the drafter supplies its own -- the rows its model's last step "
-        'left -- and runs these passes in front of every verify step (`Session.speculate`, in the section "The verify step").',
-        # the cache: what a row reads of it, and what a step is refused for (held by the test of a pass over several rows)
-        "so a position in front that no pass wrote is read as those zeros and nothing refuses it: filling the cache over a prompt, "
-        "one body pass per position, is the caller's.",
-        "A step whose passes would write past the cache is refused before its first pass.",
-        # ... and who fills it over a prompt (held by the test of the speculative step: the cache behind the prompt of a session)
-        "A session with the drafter does it in `prefill`.",
-    )
-    assert [sentence for sentence in said if sentence not in section] == []
-    gone = (
-        "nothing runs the loaded drafter",
-        "its loader, and nothing else",
-        "there is no draft step, no block and no provider row",
-        "to the model's own tokens on a checkpoint;",  # the checkpoint run is reported: it holds nothing
-        "no session runs a draft pass",  # a session that is handed the drafter does
-        "hands them out yet",
-    )
-    assert [words for words in gone if words in section] == []
-    # ... and no sentence of another section says that nothing drafts: a session with a drafter does, and no SCRIPT does
-    whole = " ".join(README.read_text().split())
-    elsewhere = (
-        "the step a session makes of it and the drafter's passes (**The speculative step**, below). `02_speculative_decode.py` runs the second "
-        '(the section "Speculative decoding"); both are reached from the helper layer as well,',
-        "how many were kept; handed the drafter, the session drafts them itself (**The speculative step**, below).",
-        "**What is not here.** Kernels for the drafter: every block of its passes but the embedding lookup is a reference chain, so no rate is "
-        "printed for such a run "
-        "and the kernel census holds no draft pass.",
-        "Without a drafter nothing decides how many tokens to keep: the caller says it.",
-    )
-    assert [sentence for sentence in elsewhere if sentence not in whole] == []
-    assert [words for words in ("othing drafts yet", "runs nothing)", "No drafter runs", "o session drafts", "o session runs") if words in whole] == []
     assert all(callable(getattr(QwenDenseDrafter, name)) for name in ("body", "propose", "draft", "state", "memory_bytes", "sites"))
-    # ... from the table: every block a reference chain in every stack, but the lookup, which is the gather
+    # from the table: every block a reference chain in every stack, but the lookup, which is the gather
     rows = {block: rows[0] for block, rows in configs.DRAFTER_PROVIDERS.items()}
     assert all(row.fallback.startswith("reference chain") and row.stacks == configs.EVERY for block, row in rows.items() if block != "draft.embedding")
-    assert (rows["draft.embedding"].key, rows["draft.embedding"].fallback) == ("torch.index_select", "") and not hasattr(QwenDenseDrafter, "target_stacks")
+    assert (rows["draft.embedding"].key, rows["draft.embedding"].fallback) == ("torch.index_select", "") and not hasattr(QwenDenseDrafter, "checked_stacks")
     # a session takes the drafter and hands its passes the rows of its own state; the drafter knows no session
-    loop = (MODELS / "model_samples" / "loop.py").read_text()
-    assert not any("Session" in name for name in dir(QwenDenseDrafter)) and "drafter=None," in loop and "state.hidden, state.greedy" in loop
-
+    assert not any("Session" in name for name in dir(QwenDenseDrafter))
     # the counts of a pass
     drafter = QwenDenseDrafter.seeded(QwenDense(), rows=65536)
-    assert "One pass is 18 block calls. The body is 15 of them:" in section and "The head is 3 calls on one row per sequence:" in section
     assert (drafter.calls_per_pass(), len(BODY), len(HEAD)) == (18, 15, 3)
-    assert "The multiply is called at five sites and the norm + quantise at two" in section
     assert (
         (drafter.calls()["draft.projection"], drafter.calls()["draft.norm_quantize"])
         == (5, 2)
         == (len(configs.DRAFT_PROJECTION_SITES), len(configs.DRAFT_NORM_SITES))
     )
-    assert "Every row of this table serves every stack, every GPU class and any row count." in section, "held by the plan test, row by row"
-    assert "for every kept count 0 to 5" in section, "the stand-in test of the passes runs k = 5"
-    # the rule of the row quantiser, in the section's numbers
-    assert "divided by 448 and never below 1 / (448 x 512); a code is the element *multiplied by the reciprocal* of that scale" in section
-    assert (
-        "Where a quotient sits exactly between two codes the two rules can give two codes: the product then lands just above the midpoint and takes "
-        "the code above, where the division takes the even one. A host test holds a row with two such elements."
-    ) in section, "the stated row of the quantiser's test; at most midpoints the two rules give one code"
-    assert "where a quotient sits exactly between two codes the two can give different codes." in section, "the weights' rule, the same statement"
-    assert "the scale of the operand's row and the scale of the weight's row, the two multiplied in the accumulation type." in section
     assert (weights.E4M3_MAX, weights.PER_ROW_FLOOR) == (448.0, 512) and callable(weights.quantize_fp8_per_row) and providers.FP8_ROW == "fp8_row"
-    # what a load and its cache hold at the published widths with 65,536 ids (the manifest's last line is held with the manifest)
-    copies = sum(drafter.copy_bytes().values()) / 2.0**30
-    assert f"{copies:.2f} GiB with 65,536 ids, the last line of the manifest. `copies=False` leaves them out." == (
-        "1.42 GiB with 65,536 ids, the last line of the manifest. `copies=False` leaves them out."
-    )
-    assert (
-        "which the reference blocks of the draft pass multiply on: 1.42 GiB with 65,536 ids, the last line of the manifest. `copies=False` leaves them out."
-        in section
-    )
-    held = f"{drafter.memory_bytes(1, 2051) / 2.0**30:.2f} GiB at the published widths with 65,536 ids, one sequence and 2,051 positions"
-    assert held.startswith("2.00 GiB") and held in section and "A pass on a load without its copies is an error that names `copies=True`." in section
-    # the order of the section: the loader, the recipe, the pass, what holds it, the runs, what is not here
-    anchors = (
-        "**It finds the drafter's tensors",
-        "**A recipe for the list.**",
-        "**The draft pass.**",
-        "| block | calls per pass | provider key | entry [form] |",
-        "| block | call site | what differs there |",
-        "**What holds the pass.**",
-        "**The runs behind this section**",
-        "**What is not here.**",
-    )
-    assert [section.find(anchor) for anchor in anchors] == sorted(section.find(anchor) for anchor in anchors) and all(anchor in section for anchor in anchors)
-    # the runs of the pass, as they were printed (a GPU class, a date, a list and its protocol beside every figure)
-    runs = section.split("**The runs of the draft pass**", 1)[1].split("**What is not here.**", 1)[0]
-    assert runs.startswith(" (2026-11-18; PyTorch 2.13.0; a GPU of compute capability 10.0, a 148-SM part shared with other users: correctness only,")
-    printed = (
-        "A pass over six rows of a sequence gave the rows and the cache of six passes of one row, byte for byte, at one sequence and at two.",
-        "`draft` with every kept count 0 to 5 behind six rows, and behind one row, gave the five proposals and the cache",
-        "by name: the embedding lookup is PyTorch's gather, and the id of the chosen row and the concatenations launch other PyTorch kernels than the gather.",
-        "A second run printed the same bytes.",
-        "(reported; no line of it is a gate of this sample)",
-        # a dated run names the rows it ran on: the stack has had three library rows since, and its runs need the library's package
-        "The model decoded three prompts greedily on the cuDNN Frontend rows of the stack `native` (the rows `fe-entries` selects today), "
-        "70 new tokens each: the default prompt and two arithmetic word problems whose text is not part of this repository, 58, 117 and 78 prompt tokens.",
-        "the 342 ids of six dump files, then the lowest ids; the default prompt is one of the three prompts behind those dumps, the other two are not.",
-        "The first proposal equals the model's next token at 167 of 207 positions (46, 56 and 65 of 69 by prompt), "
-        "the second at 128 of 204, the third at 94 of 201, the fourth at 70 of 198, the fifth at 54 of 195.",
-        "At 4 of the 207 positions the model's token is not in the list.",
-        "kept 2.37 drafted tokens a step on average over 195 positions: none at 37 of them, all five at 42.",
-        "exchanged, 0 of 207; the hidden row replaced by zeros, 8 of 207; the hidden row of the position before, 108 of 207; "
-        "the hidden row of the position after, 150 of 207.",
-        "gave the five proposals of the pass behind one row at 36 of 36 positions.",
-        "gave the pass's first proposal at 200 of 207 positions and the model's token at 166. It is not part of this repository.",
-        "With a cache of 194 positions the loaded drafter held 2,135,219,200 bytes, which is `memory_bytes(1, 194)`.",
-    )
-    assert [sentence for sentence in printed if sentence not in runs] == []
-    # ... the figures that are arithmetic are held as arithmetic: the positions of three runs of 70 new tokens, the kept counts, the bytes
-    prompts, new_tokens, by_prompt, by_kept = (58, 117, 78), 70, (46, 56, 65), (37, 40, 32, 28, 16, 42)
-    counted = tuple(len(prompts) * (new_tokens - j) for j in range(1, 6))  # draft j of a position needs j tokens of the run behind it
-    assert counted == (207, 204, 201, 198, 195) and sum(by_prompt) == 167 and sum(by_kept) == counted[4]
-    assert f"{sum(kept * positions for kept, positions in enumerate(by_kept)) / sum(by_kept):.2f}" == "2.37", "drafted tokens kept, 0 to 5, by positions"
-    assert drafter.memory_bytes(1, max(prompts) + new_tokens + 5 + 2) == 2135219200 and max(prompts) + new_tokens + 5 + 2 == 194
-    # no count of the launches of a pass, of any kind of them: the kernel census holds none, and the section states none
-    counted = r"(?:[\d,]+|one|two|three|four|five|six|no|none) (?:kernel |gather |copy )?(?:launch(?:es)?|gathers?|kernels?|cop(?:y|ies))"
-    assert re.findall(rf"\b{counted} (?:per|a|of a|of one|in a) (?:draft )?(?:pass|step|call)\b", section) == []
-    assert re.findall(r"[\d,]+ (?:kernel )?launch(?:es)?\b|\blaunch(?:es)? (?:of|per) (?:a|one|the) (?:draft )?pass\b", section) == []
-
-    # the area README and the guide
-    area = " ".join((MODELS / "README.md").read_text().split())
-    assert (
-        "the drafter's draft pass on reference blocks, reached from the library (`QwenDenseDrafter.body`, `propose`, `draft`: every block of it a "
-        "reference chain in every stack, its embedding lookup PyTorch's gather)"
-    ) in area and "no session runs a pass" not in area
-    assert "(`DRAFTER_PROVIDERS`: 18 block calls a pass, every block a reference chain but the embedding lookup;" in area
-    guide = " ".join((MODELS / "AGENTS.md").read_text().split())
-    assert (
-        "The list of provider keys is closed; it changes only together with a kernel, with the reference chain of a block that a kernel is to serve, or "
-        "with a declared library entry." in guide
-    )
-    assert "changes only together with a kernel, with the reference chain of a block that a kernel is to serve, or with a declared library entry" in " ".join(
-        (providers.__doc__ or "").split()
-    )
-    assert "\n## What building the drafter's pass taught\n" in (MODELS / "AGENTS.md").read_text()
-    assert "- A count of a pass is a count of block calls, and it is the wiring's: 18, of which the body is 15 and the head 3." in guide
-    assert "that a comparison of tokens could hold" in guide and "with 2,048 rows the same quantiser failed on 954 scales" in guide
-    assert "Four things hold such a pass, and each sees what the others do not:" in guide and "(an error inside a function);" in guide
-    assert "(an error inside a block's class: operands exchanged, another function called, an epsilon of its own);" in guide
-    assert "eight made inside the classes of the new blocks passed every test." in guide, "the defects of the test above: what it is there for"
-    assert "multiplies by a reciprocal that is one number per operand, a constant of the checkpoint;" in guide
-    assert 'so "one in two thousand" was one in a hundred and sixty.' in guide, "the count is the gate / SiLU test's: 19 of 3,072"
-    assert (
-        "token at 167 of 207 positions. With the two halves in front of the first multiply exchanged it was 0, with the hidden row replaced by zeros 8" in guide
-    )
-    assert "and with the hidden row of the position before, 108:" in guide
+    # what a load and its cache hold at the published widths with 65,536 ids
+    assert f"{sum(drafter.copy_bytes().values()) / 2.0**30:.2f}" == "1.42"
+    assert f"{drafter.memory_bytes(1, 2051) / 2.0**30:.2f}" == "2.00"
+    assert drafter.memory_bytes(1, 194) == 2135219200
     for key in ("torch_ref.pre_fc_norm_quantize", "torch_ref.gate_row_quantize", "torch_ref.silu_mul", "torch_ref.quantize", "torch.argmax+lookup"):
-        assert f"`{key}`" in guide and key in providers.KEYS, key
+        assert key in providers.KEYS, key

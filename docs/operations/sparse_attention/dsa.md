@@ -110,10 +110,24 @@ are separate calls; the caller owns the VJP. Each has a PyTorch counterpart in
 | --- | --- | --- |
 | `indexer_forward_jax` | `indexer_forward` (`DSA.indexer_forward_wrapper`) | BF16 `q (B, S_q, 64, 128)`, `k (B, S_k, 1, 128)`, `weights (B, S_q, 64)`; `ratio=4`; `S_k` a multiple of 4. Packed THD: `q (T_q, 64, 128)`, `k (T_k, 1, 128)`, `weights (T_q, 64)` with int32 `cu_seqlens_q` / `cu_seqlens_k` and static `max_seqlen_q` / `max_seqlen_k`; scores are `(T_q, ceil4(max_seqlen_k))`, indexed by sequence-local key position. Returns FP32 ratio-causal scores, plus the row LSE with `return_lse=True` |
 | `top_k_forward_jax` | `top_k_forward` (`DSA.indexer_top_k_wrapper`) | `scores (n_rows, num_cols)` FP32/FP16/BF16, int32 `seq_lens (n_rows,)`; `top_k <= 2048`. Returns unsorted int32 column ids, `-1`-padded |
-| `indexer_backward_jax` | `indexer_backward` (`DSA.indexer_backward_wrapper`) | Top-k KL indexer loss backward; `topk=512` only. `d_k` is FP32 |
+| `indexer_backward_jax` | `indexer_backward` (`DSA.indexer_backward_wrapper`) | Top-k KL indexer loss backward; `topk=512` only. BSHD or packed THD with the same prefix/max-length kwargs as `indexer_forward_jax`; THD selected arrays are `(T_q, 512)` with segment-local IDs. Returns `(d_q, d_weights, d_k)` in BF16/BF16/FP32; THD `d_k` is `(T_k, 128)`. Raw averaging uses physical Q capacity (`B*S_q` or `T_q`). `clip_log=False` preserves stable KL gradients and caller teacher mass; default `True` retains clipped logs |
 | `dense_indexer_backward_jax` | `dense_indexer_backward` (`DSA.dense_indexer_backward_wrapper`) | Dense KL indexer loss backward from `indexer_forward_jax(..., return_lse=True)`. `d_k` is FP32 |
 | `sparse_attention_forward_jax` | `sparse_attention_forward` (`DSA.sparse_attention_forward_wrapper`) | BF16 `q (T_q, 64, 512)`, `kv (T_kv, 512)`; int32 global indices `(T_q, K)` with `K` a multiple of 64 |
 | `sparse_attention_backward_jax` | `sparse_attention_backward` (`DSA.sparse_attention_backward_wrapper`) | Gradients of `q`, `kv` and the FP32 attention sinks |
+
+For THD sparse indexer backward, prefixes must start at zero, be nondecreasing,
+end within physical token capacity, and have segment lengths covered by the
+positive static maxima. Empty segments and repeated terminal prefixes are
+supported. Invalid IDs (negative or outside their segment's K length) are
+ignored, with teacher/student slots zeroed before score-gradient reduction.
+Q/K/weight capacity beyond terminal prefixes and all-invalid rows receive zero
+gradients, including poisoned unused storage. Active operands must be finite;
+selected IDs must be unique per row. Causal selection remains caller-owned.
+The wrapper uses sparse device prefix lookup plus one packed native backward
+pipeline; it does not pad sequences to a dense batch. Multiply `grad_loss` by
+`T_q` to cancel raw averaging for a summed THD loss. FP32 dK atomics have no
+bitwise determinism guarantee in this JAX entry point.
+
 
 ### DSA Namespace
 
@@ -1219,8 +1233,15 @@ result = DSA.indexer_top_k_wrapper(
 indices, values = result["indices"], result["values"]
 ```
 
+The PyTorch wrapper accepts keyword-only `starts`, an optional INT32 vector of
+length `n_rows` on the scores device. Row `r` selects from
+`[starts[r], effective_end[r])` and returns column ids relative to the original
+score row. Bounds are in `[0, num_cols]`; an end at or below the start
+produces an empty row. The valid ids and matching values precede the
+`-1` / `-inf` padding. Omitting `starts` uses zero for every row.
+
 `IndexerTopK` owns no device memory. `execute(input_values, seq_lens,
-out_indices, out_values=None, current_stream=None, workspace=None)` writes into
+current_stream=None, *, out_indices, out_values=None, workspace=None, starts=None)` writes into
 caller-owned outputs: `out_indices` is `(n_rows, top_k)` INT32 and `out_values`
 is `(n_rows, top_k)` in the input dtype, both contiguous and on `input_values`'
 device. `out_values` is required when the object was built with
@@ -1228,6 +1249,8 @@ device. `out_values` is required when the object was built with
 `workspace`, a CUDA `uint8` tensor of at least `scratch_workspace_bytes()` bytes
 (`n_rows * (2 for FP32, else 1) * num_cols * 4`, rounded up to 128) that is
 32-byte aligned; an absent or undersized workspace raises before launch.
+Build the plan with `has_starts=True` to bind a contiguous `starts` tensor at
+execution. Its contents may change between CUDA Graph replays.
 The writable `out_indices`, optional `out_values`, and carved scratch byte
 ranges must not overlap one another or the read-only inputs. Disjoint views of
 the same backing allocation are valid. The class API also requires a 32-byte

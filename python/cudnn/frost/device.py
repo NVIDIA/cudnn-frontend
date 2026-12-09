@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import os
+import re
 
 from cudnn._device import _ck, _device_handle, _driver, device_info
 from cudnn._device import device_count, is_available  # noqa: F401 — re-exported for frost callers
@@ -35,6 +37,8 @@ PORTABLE_ELEMENTWISE_CCS = ((9, 0), (10, 0), (10, 3), (12, 0), (12, 1))
 #: Parts with the FP4 (e2m1x2) converts the fp4 RoPE QDQ emits, run on each: B200, B300, RTX PRO 6000 and
 #: GB10 (DGX Spark, SM121).
 FP4_CONVERT_CCS = ((10, 0), (10, 3), (12, 0), (12, 1))
+#: Default SM100-family CuTe target names keyed by compute capability.
+SM100_FAMILY_TARGETS = {(10, 0): "sm_100a", (10, 3): "sm_103a"}
 
 # The device a frost BUILD targets, scoped in by build_device() from the
 # cudnn.Handle the graph was built with. Every device-derived kernel constant
@@ -63,6 +67,32 @@ def build_scope_device() -> int | None:
     """The ordinal a surrounding ``build_device()`` pinned, or ``None`` when the
     build is unscoped (no handle asked for a specific GPU)."""
     return _build_device.get()
+
+
+# The green-context partition a frost plan will run in (cudnn._device.ExecutionPartition),
+# scoped in by build_partition() from the launch stream. multiprocessor_count and
+# occupancy.max_active_clusters answer for it, so heuristics, placement and
+# occupancy-sized grids size themselves to the partition, not the whole device.
+_build_partition: contextvars.ContextVar = contextvars.ContextVar("cudnn_frost_build_partition", default=None)
+
+
+@contextlib.contextmanager
+def build_partition(partition):
+    """Scope a frost build to ``partition``; ``None`` or a whole-device partition is no scope."""
+    if partition is None or partition.is_whole_device:
+        yield
+        return
+    token = _build_partition.set(partition)
+    try:
+        yield
+    finally:
+        _build_partition.reset(token)
+
+
+def build_scope_partition(device: int):
+    """The partition a surrounding ``build_partition()`` scoped for ``device``, else ``None``."""
+    partition = _build_partition.get()
+    return partition if partition is not None and partition.device == int(device) else None
 
 
 def ambient_device() -> int:
@@ -98,6 +128,61 @@ def current_device() -> int:
     return ambient_device()
 
 
+def build_target(targets: dict[tuple[int, int], str] = SM100_FAMILY_TARGETS, default: str = "sm_100a") -> tuple[int, str]:
+    """The device a FROST plan built now targets (the handle's, inside ``build_device``) and its CuTe target.
+
+    A compiled kernel belongs to that device: its arch-specific cubin, the max active clusters it bakes in and the
+    context it loads into. Both values therefore join every compile-cache key, and the compile runs under that device's
+    context with an explicit ``--gpu-arch``. A part outside ``targets`` (which the engine declines) reads as ``default``."""
+    device = current_device()
+    return device, targets.get(tuple(compute_capability(device)), default)
+
+
+_DSL_TARGET = re.compile(r"sm_(\d+)([af]?)")
+
+
+def _dsl_target_serves(target: str, cc: tuple[int, int]) -> bool:
+    """Whether the CuTe DSL target ``target`` builds a kernel for a device of compute capability ``cc``.
+
+    An ``a`` target is one part; an ``f`` target and a plain one serve their own part and the later parts of the same
+    major. A name this does not parse is left to the DSL."""
+    match = _DSL_TARGET.fullmatch(target.strip().lower())
+    if match is None:
+        return True
+    part, kind = int(match.group(1)), match.group(2)
+    device = cc[0] * 10 + cc[1]
+    if kind == "a":
+        return part == device
+    return part // 10 == device // 10 and part <= device
+
+
+def dsl_target_error() -> str | None:
+    """Why a kernel cannot be built for the current device, or None.
+
+    The DSL compiles for CUDA device 0 unless ``CUTE_DSL_ARCH`` names the target. On a host whose device 0 has another
+    compute capability, a kernel for the current device would be built for the wrong part; so would one under a named
+    target that does not serve the current device. Device 0 is not checked: a target named there is the caller's
+    cross-compilation."""
+    named = os.environ.get("CUTE_DSL_ARCH")
+    try:
+        device = current_device()
+        if device == 0:
+            return None
+        want = compute_capability(device)
+        if not named:
+            if want == compute_capability(0):
+                return None
+            return (
+                f"CuTe DSL compiles for CUDA device 0 ({compute_capability(0)}), not for the current device {device} ({want}); "
+                "set CUTE_DSL_ARCH to this device's target or expose it as device 0"
+            )
+    except Exception:  # noqa: BLE001 -- no device answers: nothing to compare
+        return None
+    if _dsl_target_serves(named, want):
+        return None
+    return f"CUTE_DSL_ARCH={named} does not target the current device {device} ({want}); name this device's target or expose it as device 0"
+
+
 def resolve_device(device=None) -> int:
     """Normalize ``None`` / int / ``"cuda:N"`` / ``torch.device`` to an index.
 
@@ -124,7 +209,9 @@ def compute_capability(device: int) -> tuple[int, int]:
 
 
 def multiprocessor_count(device: int) -> int:
-    return device_info(device).sm_count
+    """SMs a frost plan on ``device`` may use: the scoped green-context partition's, else the device's."""
+    partition = build_scope_partition(device)
+    return partition.sm_count if partition is not None else device_info(device).sm_count
 
 
 def shared_memory_per_block_optin(device: int) -> int:

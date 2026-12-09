@@ -371,6 +371,39 @@ SOFTWARE.
 12. FlashInfer (flashinfer-ai/flashinfer)
     https://github.com/flashinfer-ai/flashinfer
 
+The batch-invariant GEMMs in python/cudnn/gemm/batch_invariant/ adapt
+Apache-2.0 sources from FlashInfer at commit e2d163fb3d46dfe251feba5b6652a08871f4a0b8.
+The BF16, FP8, groupwise FP8, MXFP8, NVFP4, MXFP4 and mixed MXFP8 x MXFP4
+kernels, K-chunk selection, tile and cluster heuristics, persistent scheduling,
+block-scale layouts and ordered FP32 epilogues
+come from flashinfer/gemm/batch_invariant/. The CuteF32 arithmetic in
+_quantized/arithmetic.py also adapts flashinfer/batch_invariant/fp_interface/cute.py.
+The cuDNN Frontend port binds graph tensors and workspace through its own
+compiler and launch interface.
+
+The MXFP8, MXFP4 and NVFP4 quantizers in python/cudnn/quantize/batch_invariant/ adapt Apache-2.0
+sources from FlashInfer at commit 26075a1331ff91530706567b59389c23cc143648: the MX and NVFP4 quantization
+kernels, schedules, scale-factor layouts and element conversions from
+flashinfer/batch_invariant/quantization/, the canonical reduction engine from
+flashinfer/batch_invariant/canon.py, and the exact, symbolic and CuTe floating-point
+interfaces from flashinfer/batch_invariant/fp_interface/. The Lean model in
+test/python/quantize/batch_invariant/lean/ adapts the quantization modules of
+flashinfer/batch_invariant/lean/ and the modules they import, with the case generator
+quantization/lean_cases.py and its test tests/batch_invariant/test_quant_lean.py. Each adapted file keeps its
+upstream notice. The cuDNN Frontend port compiles and caches the kernels through its own
+compiler interface and replaces FlashInfer's launch and validation layer.
+
+The gather stage in python/cudnn/sdpa/fwd/kernels/_load_stage.py adapts the gather warps of
+flashinfer/attention/batch_invariant/swaps/gather.py at commit 25878c037bdd862e38df60c368873019fe55fd6a
+(flashinfer-ai/flashinfer#9796): K / V rows copied through the page table with 16-byte cp.async,
+cp.async.mbarrier.arrive.noinc arrivals on the staging slot's full barrier, and page ids loaded ahead of the
+copies. The file keeps the upstream notice. The port writes the swap-AB body's TMA-box layout, copies every K
+and V key of a tile (the TMA warp loads only Q) and walks the body's own ring order.
+
+The BF16 input generator in test/python/gemm/batch_invariant/test_flashinfer_integration.py
+adapts adv_bf16 from tests/gemm/test_batch_invariant_mm_bf16.py at the same
+revision. The fixture selects the device to which the generated inputs are copied.
+
 The FP8 split-K projection kernel for decode rows in
 python/cudnn/gemm/frost/projection_decode/kernel/fp8_projection_decode_e4m3.py
 is derived from FlashInfer's cluster split-K dense GEMM kernel
@@ -396,6 +429,15 @@ TensorRT-LLM; the derived file retains that notice. The port replaces the store 
 product by an epilogue that applies SiLU(gate) x up and writes packed FP4 codes with
 E4M3 block scales, stages the first weight tiles before the dependent-launch wait, and
 adds the host entry with its typed declines.
+
+The fused NVFP4 quantize-dequantize kernels in
+python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py adapt vectorized load, FP4
+conversion, and Four Over Six structure from FlashInfer's CuTe DSL NVFP4
+quantizer (https://github.com/flashinfer-ai/flashinfer/pull/3448), together
+with the register-resident QDQ implementation from radixark/miles
+(miles/kernels/quant/nvfp4_qdq.py, https://github.com/radixark/miles/pull/2864
+and https://github.com/radixark/miles/pull/5206, Apache-2.0). The file retains
+its upstream Apache-2.0 notice.
 
 FlashInfer's NOTICE:
 

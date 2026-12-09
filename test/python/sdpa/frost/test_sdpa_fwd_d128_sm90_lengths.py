@@ -1,0 +1,224 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Hopper multi-Q (D128, D192, D256) and D192/V128 device lengths, including changes after graph capture."""
+
+import pytest
+import torch
+
+from frost_test_utils import _SM, requires_dsl
+from test_sdpa_fwd_d128_sm90 import _plan as _plan_d128
+from test_sdpa_fwd_dsl_sm100 import _bhsd
+from test_utils import torch_fork_set_rng
+
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires Hopper")]
+
+# Each dedicated template's exact (D_QK, D_V); D192/V128 runs a 128 x 96 tile, so its key tails differ from D128's. The
+# multi-Q body serves D128 on its own and D192/D256 under a pinned 128-row tile (config_sm90.FLAVOR_PINNED_ONLY).
+_SHAPES = {"d128": (128, 128), "d192x128": (192, 128), "d192": (192, 192), "d256": (256, 256)}
+_MULTI_Q = ("d128", "d192", "d256")
+
+
+def _inputs(shape, b, h_q, h_kv, s_q, s_kv, dtype):
+    d_qk, d_v = _SHAPES[shape]
+    return _bhsd(b, h_q, s_q, d_qk, dtype), _bhsd(b, h_kv, s_kv, d_qk, dtype), _bhsd(b, h_kv, s_kv, d_v, dtype)
+
+
+def _plan(shape, q, k, v, *, stats=False, variant=None, **kw):
+    """One compiled plan of ``shape``'s template over NaN-filled O (and Stats), at scale 1/sqrt(D_QK) unless given."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    kw.setdefault("scale_softmax", q.shape[-1] ** -0.5)
+    if shape in _MULTI_Q:
+        if shape != "d128":
+            kw.setdefault("tile_m", 128)
+        return _plan_d128(q, k, v, stats=stats, variant=variant, **kw)
+    assert variant is None, "the D192/V128 template has one switch record"
+    b, h_q, s_q, _ = q.shape
+    o = torch.full((b, s_q, h_q, v.shape[-1]), float("nan"), dtype=q.dtype, device="cuda").transpose(1, 2)
+    lse = torch.full((b, h_q, s_q), float("nan"), dtype=torch.float32, device="cuda") if stats else None
+    api = SdpaFwdDslSm90(q, k, v, o, sample_lse=lse, **kw)
+    assert api.check_support() and api.flavor == _SHAPES[shape], api.flavor
+    api.compile()
+    return api, o, lse
+
+
+def _reference(q, k, v, q_lengths, kv_lengths, mask, scale=None):
+    """FP32 attention on each live request, with declared padding written explicitly."""
+    scale = q.shape[-1] ** -0.5 if scale is None else scale
+    out = torch.zeros(*q.shape[:3], v.shape[-1], dtype=q.dtype, device=q.device)
+    stats = torch.full(q.shape[:3], -float("inf"), dtype=torch.float32, device=q.device)
+    for batch, (qlen, klen) in enumerate(zip(q_lengths, kv_lengths)):
+        if not qlen or not klen:
+            continue
+        keys = k[batch, :, :klen].float().repeat_interleave(q.shape[1] // k.shape[1], dim=0)
+        values = v[batch, :, :klen].float().repeat_interleave(q.shape[1] // v.shape[1], dim=0)
+        scores = (q[batch, :, :qlen].float() @ keys.transpose(-1, -2)) * scale
+        if mask != "none":
+            rows = torch.arange(qlen, device=q.device).view(-1, 1)
+            cols = torch.arange(klen, device=q.device).view(1, -1)
+            scores.masked_fill_(cols > rows + (klen - qlen if mask == "br" else 0), -float("inf"))
+        stats[batch, :, :qlen] = torch.logsumexp(scores, dim=-1)
+        out[batch, :, :qlen] = (torch.softmax(scores, dim=-1).nan_to_num() @ values).to(out.dtype)
+    return out, stats
+
+
+@pytest.mark.parametrize("shape", list(_SHAPES))
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("mask", ["none", "tl", "br"])
+@pytest.mark.parametrize("lengths", ["kv", "both"])
+@torch_fork_set_rng(seed=1729)
+def test_d128_runtime_lengths_replay(shape, dtype, mask, lengths):
+    # A whole declared Q tile must still mask a partial *runtime* Q tile.
+    sq, skv = 256, 385
+    q, k, v = _inputs(shape, 4, 4, 2, sq, skv, dtype)
+    originals = tuple(t.clone() for t in (q, k, v))
+    q_lens = torch.full((4,), sq, dtype=torch.int32, device="cuda") if lengths in ("q", "both") else None
+    kv_lens = torch.full((4,), skv, dtype=torch.int32, device="cuda") if lengths in ("kv", "both") else None
+    api, o, stats = _plan(
+        shape,
+        q,
+        k,
+        v,
+        stats=True,
+        is_causal=mask != "none",
+        causal_bottom_right=mask == "br",
+        seq_q_lens_present=q_lens is not None,
+        seq_kv_lens_present=kv_lens is not None,
+    )
+    assert not api.params.persistent and not api.params.causal_walk and not api.params.causal_claim
+    assert api.scratch_workspace_bytes() == 0
+
+    def execute():
+        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, lse_tensor=stats, seq_q_lens=q_lens, seq_kv_lens=kv_lens)
+
+    previous_debug = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        execute()
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_debug)
+    captured = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(captured):
+        execute()
+    try:
+        for q_values, kv_values in (
+            ([sq] * 4, [skv] * 4),
+            ([0, 65, 127, sq], [skv, 0, 31, skv - 1]),
+            ([sq, 129, 0, 1], [0, 1, skv, 129]),
+            ([95, sq, 129, 97], [95, 96, 97, 193]),
+        ):
+            if q_lens is not None:
+                q_lens.copy_(torch.tensor(q_values, dtype=torch.int32, device="cuda"))
+            else:
+                q_values = [sq] * 4
+            if kv_lens is not None:
+                kv_lens.copy_(torch.tensor(kv_values, dtype=torch.int32, device="cuda"))
+            else:
+                kv_values = [skv] * 4
+            for tensor, original in zip((q, k, v), originals):
+                tensor.copy_(original)
+            v.add_(0.125)
+            # Padding is unread storage and may contain NaNs. Masking P alone
+            # does not prevent a zero probability times a padded NaN V value.
+            for batch, (qlen, klen) in enumerate(zip(q_values, kv_values)):
+                q[batch, :, qlen:] = float("nan")
+                k[batch, :, klen:] = float("nan")
+                v[batch, :, klen:] = float("nan")
+            o.fill_(float("nan"))
+            stats.fill_(float("nan"))
+            captured.replay()
+            torch.cuda.current_stream().synchronize()
+            expected_o, expected_stats = _reference(q, k, v, q_values, kv_values, mask)
+            torch.testing.assert_close(o, expected_o, atol=5e-2, rtol=3e-2)
+            torch.testing.assert_close(stats, expected_stats, atol=2e-2, rtol=2e-2)
+    finally:
+        captured.reset()
+
+
+@pytest.mark.parametrize("shape", list(_SHAPES))
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("scale", [None, 0.0, -0.125], ids=["rsqrt_d", "zero", "negative"])
+@torch_fork_set_rng(seed=1731)
+def test_d128_lengths_without_stats_on_partial_q_tail(shape, dtype, scale):
+    # Declared Q > KV is legal with lengths. Bottom-right causal has fully
+    # masked leading rows, a whole empty Q tile, and a partial declared tail.
+    sq, skv = 257, 129
+    q, k, v = _inputs(shape, 4, 4, 2, sq, skv, dtype)
+    scale = q.shape[-1] ** -0.5 if scale is None else scale
+    q_values, kv_values = [sq, 129, 0, 65], [skv, 0, skv, 31] if shape in _MULTI_Q else [97, 96, 95, 31]
+    q_lens = torch.tensor(q_values, dtype=torch.int32, device="cuda")
+    kv_lens = torch.tensor(kv_values, dtype=torch.int32, device="cuda")
+    for batch, (qlen, klen) in enumerate(zip(q_values, kv_values)):
+        q[batch, :, qlen:] = float("nan")
+        k[batch, :, klen:] = float("nan")
+        v[batch, :, klen:] = float("nan")
+    api, o, stats = _plan(
+        shape,
+        q,
+        k,
+        v,
+        variant="v1" if shape in _MULTI_Q else None,
+        is_causal=True,
+        causal_bottom_right=True,
+        scale_softmax=scale,
+        seq_q_lens_present=True,
+        seq_kv_lens_present=True,
+    )
+    assert stats is None and api.scratch_workspace_bytes() == 0
+    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, seq_q_lens=q_lens, seq_kv_lens=kv_lens)
+    expected, _ = _reference(q, k, v, q_values, kv_values, "br", scale)
+    torch.testing.assert_close(o, expected, atol=5e-2, rtol=3e-2)
+
+
+# Per-batch Q and KV lengths around each template's key tile (128 for D128, 64 for D192/D256, 96 for D192/V128) and its
+# 128-row Q tile; the D128 lengths also straddle every 64-key edge.
+_TAILS = {
+    "d128": (
+        [0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 512, 257, 129],
+        [0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 383, 384, 385, 65, 129],
+    ),
+    "d192x128": (
+        [0, 1, 95, 96, 97, 127, 128, 129, 191, 192, 193, 511, 512, 512, 257, 129],
+        [0, 1, 95, 96, 97, 127, 191, 192, 193, 287, 288, 289, 384, 385, 65, 97],
+    ),
+}
+_TAILS["d192"] = _TAILS["d256"] = _TAILS["d128"]
+
+
+@pytest.mark.parametrize("shape", list(_SHAPES))
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch_fork_set_rng(seed=1733)
+def test_d128_v_tail_rendezvous_repeated_replay(shape, dtype):
+    """Both Q warpgroups must see the cleared V tail before PV, through ring refills."""
+    q_values, kv_values = _TAILS[shape]
+    q, k, v = _inputs(shape, 16, 8, 2, 512, 385, dtype)
+    q_lens = torch.tensor(q_values, dtype=torch.int32, device="cuda")
+    kv_lens = torch.tensor(kv_values, dtype=torch.int32, device="cuda")
+    for batch, (qlen, klen) in enumerate(zip(q_values, kv_values)):
+        q[batch, :, qlen:] = float("nan")
+        k[batch, :, klen:] = float("nan")
+        v[batch, :, klen:] = float("nan")
+    api, o, stats = _plan(shape, q, k, v, stats=True, seq_q_lens_present=True, seq_kv_lens_present=True)
+
+    def execute():
+        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, lse_tensor=stats, seq_q_lens=q_lens, seq_kv_lens=kv_lens)
+
+    execute()
+    expected_o, expected_stats = _reference(q, k, v, q_values, kv_values, "none")
+    torch.testing.assert_close(o, expected_o, atol=5e-2, rtol=3e-2)
+    torch.testing.assert_close(stats, expected_stats, atol=2e-2, rtol=2e-2)
+    first_o, first_stats = o.clone(), stats.clone()
+    captured = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(captured):
+            execute()
+        for _ in range(8):
+            o.fill_(float("nan"))
+            stats.fill_(float("nan"))
+            for _ in range(16):
+                captured.replay()
+            torch.testing.assert_close(o, first_o, atol=0, rtol=0)
+            torch.testing.assert_close(stats, first_stats, atol=0, rtol=0)
+    finally:
+        captured.reset()

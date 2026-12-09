@@ -78,8 +78,9 @@ from cudnn.frost.tile_dsl.mma import desc_opaque, mma_ss
 from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fmul2, fp32_to_fp16, opaque_f32_zero, softplus
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_tensormap_acquire
 from .mamba2_bprop_summary_config import CFG
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 RCP_LN2 = 1.4426950408889634  # 1/ln(2): natural-log decays -> the kernel's log2 domain
 
 
@@ -288,7 +289,7 @@ def tcgen05_mma_warp(
     elect_one = nvvm.elect_sync()
 
     nvvm.tcgen05_alloc(tmem_base_slot, cutlass.Int32(cfg.tmem_columns), group=nvvm.CTAGroup.CTA_1)
-    nvvm.barrier_cta_sync_aligned(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
+    nvvm.barrier_cta_sync(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
 
     # ---- dS += Q^T @ dO' descriptor --------------------------------------------------------------
     bytes_per_element = cfg.io_dtype.width // 8
@@ -553,7 +554,7 @@ def compute2_warp_group(
     ldtm_width = 32
     num_dv_pieces = cutlass.const_expr(cfg.d_v // ldtm_width)
     zero = opaque_f32_zero()
-    nvvm.barrier_cta_sync_aligned(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
+    nvvm.barrier_cta_sync(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
     tmem_base = tmem_base_slot.load()
     tmem_col = tmem_base & 0xFFFF
     tmem_row = tmem_base >> 16

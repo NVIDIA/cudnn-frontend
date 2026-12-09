@@ -586,6 +586,101 @@ def vec_scale_pair(vec, scalar, N):
     return cutlass.Vector(vector.shape_cast(flat_ty, result), dtype=cutlass.Float32)
 
 
+def vec_fma_pair(vec, a, c, N):
+    """``fma.rn.f32x2(vec, a, c)`` per element pair: ``vec * a + c`` rounded once, with scalar ``a`` and ``c``.
+
+    An explicit FFMA2, never left to contraction, so every rendering of a kernel (masked or interior tile, paged or dense
+    loads) rounds the same way."""
+    assert N % 2 == 0, f"vec_fma_pair: N={N} must be even"
+    pair_ty = _ir.VectorType.get([2], T_.f32())
+    paired_ty = _ir.VectorType.get([N // 2, 2], T_.f32())
+    flat_ty = _ir.VectorType.get([N], T_.f32())
+    a_pair = vector.broadcast(pair_ty, a.ir_value())
+    c_pair = vector.broadcast(pair_ty, c.ir_value())
+    paired_in = vector.shape_cast(paired_ty, vec.ir_value())
+    result = paired_in
+    for i in range(N // 2):
+        pair = vector.extract(paired_in, dynamic_position=[], static_position=[i])
+        if _PACKED_RES_FIRST:
+            fused = nvvm_ops.fma_packed_f32x2(pair.type, pair, a_pair, c_pair, rnd=nvvm_ops.FPRoundingMode.RN)
+        else:
+            fused = nvvm_ops.fma_packed_f32x2(pair, a_pair, c_pair, rnd=nvvm_ops.FPRoundingMode.RN)
+        result = vector.insert(fused, result, dynamic_position=[], static_position=[i])
+    return cutlass.Vector(vector.shape_cast(flat_ty, result), dtype=cutlass.Float32)
+
+
+def vec_mul_vec_pair(a, b, N):
+    """``mul.rn.f32x2(a, b)`` per element pair of two ``N``-element fp32 Vectors: one rounding per element."""
+    assert N % 2 == 0, f"vec_mul_vec_pair: N={N} must be even"
+    paired_ty = _ir.VectorType.get([N // 2, 2], T_.f32())
+    flat_ty = _ir.VectorType.get([N], T_.f32())
+    pa = vector.shape_cast(paired_ty, a.ir_value())
+    pb = vector.shape_cast(paired_ty, b.ir_value())
+    result = pa
+    for i in range(N // 2):
+        x = vector.extract(pa, dynamic_position=[], static_position=[i])
+        y = vector.extract(pb, dynamic_position=[], static_position=[i])
+        result = vector.insert(_packed_f32x2(nvvm_ops.mul_packed_f32x2, x, y), result, dynamic_position=[], static_position=[i])
+    return cutlass.Vector(vector.shape_cast(flat_ty, result), dtype=cutlass.Float32)
+
+
+def vec_fma_vec_pair(a, b, c):
+    """``fma.rn.f32x2(a, b, c)`` on three 2-element fp32 Vectors: one explicit FFMA2, never left to contraction."""
+    if _PACKED_RES_FIRST:
+        fused = nvvm_ops.fma_packed_f32x2(a.ir_value().type, a.ir_value(), b.ir_value(), c.ir_value(), rnd=nvvm_ops.FPRoundingMode.RN)
+    else:
+        fused = nvvm_ops.fma_packed_f32x2(a.ir_value(), b.ir_value(), c.ir_value(), rnd=nvvm_ops.FPRoundingMode.RN)
+    return cutlass.Vector(fused, dtype=cutlass.Float32)
+
+
+def vec_scale_add_zero(vec, scalar, N):
+    """``add.rn(mul.rn(vec, scalar), +0)`` per element on packed pairs: a scaled output whose negative zeros become +0."""
+    scaled = vec_scale_pair(vec, scalar, N)
+    pair_ty = _ir.VectorType.get([2], T_.f32())
+    paired_ty = _ir.VectorType.get([N // 2, 2], T_.f32())
+    flat_ty = _ir.VectorType.get([N], T_.f32())
+    zero_pair = vector.broadcast(pair_ty, cutlass.Float32(0.0).ir_value())
+    paired_in = vector.shape_cast(paired_ty, scaled.ir_value())
+    result = paired_in
+    for i in range(N // 2):
+        pair = vector.extract(paired_in, dynamic_position=[], static_position=[i])
+        result = vector.insert(_packed_f32x2(nvvm_ops.add_packed_f32x2, pair, zero_pair), result, dynamic_position=[], static_position=[i])
+    return cutlass.Vector(vector.shape_cast(flat_ty, result), dtype=cutlass.Float32)
+
+
+def row_sum_sigma(vec):
+    """The batch-invariant row-sum tree over one row's ``N`` keys (``N`` a multiple of 32), in key order.
+
+    Per 32-key block: keys ``k`` and ``k + 16`` first, then ``+8``, ``+4``, ``+2``, ``+1`` (the order of a warp butterfly over
+    keys with xor masks 16, 8, 4, 2, 1); then the blocks as an adjacent-pairs tree. The first four levels run on (even, odd)
+    pairs as packed adds. Returns a Float32."""
+    n = int(vec.shape[0])
+    assert n % 32 == 0, f"row_sum_sigma: N={n} must be a multiple of 32"
+    paired = vector.shape_cast(_ir.VectorType.get([n // 2, 2], T_.f32()), vec.ir_value())
+    blocks = []
+    for b0 in range(0, n // 2, 16):
+        nodes = [vector.extract(paired, dynamic_position=[], static_position=[b0 + i]) for i in range(16)]
+        while len(nodes) > 1:
+            h = len(nodes) // 2
+            nodes = [arith.addf(nodes[i], nodes[i + h]) for i in range(h)]
+        lo = vector.extract(nodes[0], dynamic_position=[], static_position=[0])
+        hi = vector.extract(nodes[0], dynamic_position=[], static_position=[1])
+        blocks.append(arith.addf(lo, hi))
+    while len(blocks) > 1:
+        blocks = [arith.addf(blocks[i], blocks[i + 1]) for i in range(0, len(blocks), 2)]
+    return cutlass.Float32(blocks[0])
+
+
+def vec_zero_where_neg_inf(vec, arg, N):
+    """``select(arg == -inf, +0, vec)`` per element: the exact +0 of a masked key whose exp2 ran on the FMA pipe
+    (:func:`exp2_emul_pair` clamps -inf to 2^-127)."""
+    flat_ty = _ir.VectorType.get([N], T_.f32())
+    zeros = vector.broadcast(flat_ty, cutlass.Float32(0.0).ir_value())
+    neg_inf = vector.broadcast(flat_ty, cutlass.Float32(float("-inf")).ir_value())
+    is_neg_inf = arith.cmpf(arith.CmpFPredicate.OEQ, arg.ir_value(), neg_inf)
+    return cutlass.Vector(arith.select(is_neg_inf, zeros, vec.ir_value()), dtype=cutlass.Float32)
+
+
 def vec_select_zero(pred, vec, N):
     """``select(pred, 0, vec)`` on a ``vector<N x f32>``: EXACT +0.0 in every element where the thread's ``pred`` (one i1) holds,
     ``vec`` unchanged elsewhere -- one ``arith.select`` over the whole vector (a SEL per element in the SASS, no FMUL).
@@ -946,9 +1041,13 @@ def rope_rotate_half_io(
 
 
 @cute.jit
-def l2norm_inv(sum_sq: cutlass.Float32) -> cutlass.Float32:
-    """Inverse L2 norm, ``rsqrt(sum_sq + L2_NORM_EPS)``; a zero row normalizes to zero."""
-    return cute.math.rsqrt(sum_sq + cutlass.Float32(L2_NORM_EPS), fastmath=True)
+def l2norm_inv(sum_sq: cutlass.Float32, eps: cutlass.Float32 = None) -> cutlass.Float32:
+    """Inverse L2 norm, ``rsqrt(sum_sq + eps)``; a zero row normalizes to zero.  Without ``eps`` the constant
+    ``L2_NORM_EPS`` is traced in; a caller that hands its own passes a launch argument, as :func:`rmsnorm_rstd`'s is, so
+    one compiled kernel serves every value."""
+    if cutlass.const_expr(eps is None):
+        return cute.math.rsqrt(sum_sq + cutlass.Float32(L2_NORM_EPS), fastmath=True)
+    return cute.math.rsqrt(sum_sq + eps, fastmath=True)
 
 
 @cute.jit

@@ -8,10 +8,10 @@ from contextlib import nullcontext
 import cudnn
 import pytest
 
-from cudnn.conv.frost.engine import FrostConvEngine
-from utils import requires_block_scale_cutedsl, requires_dense_cutedsl, requires_sm100
+from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
+from utils import requires_block_scale_cutedsl, requires_dense_cutedsl, requires_frost_conv_sm
 
-pytestmark = [pytest.mark.L0, requires_sm100]
+pytestmark = [pytest.mark.L0, requires_frost_conv_sm]
 
 
 @pytest.mark.parametrize(
@@ -57,4 +57,4 @@ def test_frost_conv_convolution_mode(block_scaled, mode) -> None:
         else nullcontext()
     )
     with expectation:
-        FrostConvEngine().check_support(graph)
+        FrostConvFpropEngine().check_support(graph)

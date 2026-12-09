@@ -38,6 +38,7 @@ from typing import Optional
 
 import cuda.bindings.driver as cuda
 import cutlass
+from cudnn.frost.tile_dsl.mask import swa_first_page
 import cutlass.cute as cute
 from cutlass.base_dsl.typing import Pointer  # was the DSL's Pointer pre-DSL-bump
 from cutlass.experimental import primitives as nvvm
@@ -475,6 +476,8 @@ def _sdpa_kernel(
     elif cutlass.const_expr(has_seq_kv_lens):
         _seqk_ptr = cutlass.make_array_view(seq_kv_lens).data_ptr()
         eff_skv = Pointer(_seqk_ptr, dtype=cutlass.Int32)[batch_idx]
+        if cutlass.const_expr(PARAMS.cu_seq_kv_lens):
+            eff_skv = Pointer(_seqk_ptr, dtype=cutlass.Int32)[batch_idx + 1] - eff_skv
     else:
         eff_skv = cutlass.Int32(skv_runtime)
     if cutlass.const_expr(THD_VARLEN):
@@ -482,6 +485,8 @@ def _sdpa_kernel(
     elif cutlass.const_expr(has_seq_len_q):
         _seqq_ptr = cutlass.make_array_view(seq_len_q).data_ptr()
         eff_sq = Pointer(_seqq_ptr, dtype=cutlass.Int32)[batch_idx]
+        if cutlass.const_expr(PARAMS.cu_seq_q_lens):
+            eff_sq = Pointer(_seqq_ptr, dtype=cutlass.Int32)[batch_idx + 1] - eff_sq
     else:
         eff_sq = cutlass.Int32(sq_runtime)
     # Over-provisioned THD grid: a CTA whose q-tile starts past this sequence's
@@ -698,8 +703,12 @@ def _sdpa_kernel(
         kv_valid_rows = cutlass.Int32(arith.select((eff_skv < kv_capacity).ir_value(), eff_skv.ir_value(), kv_capacity.ir_value()))
     else:
         kv_valid_rows = None if cutlass.const_expr(is_even_mn) else skv_runtime
+    kv_first_row = None
     if cutlass.const_expr(PARAMS.paged_page_size):
         kv_valid_rows = eff_skv
+        kv_first_row = swa_first_page(eff_sq, eff_skv, swa_window, mask_flags, PARAMS.paged_page_size, causal_bottom_right) * cutlass.Int32(
+            PARAMS.paged_page_size
+        )
     valid_cols = None if cutlass.const_expr(is_even_k) else d_runtime
     q_row_base_i = cutlass.Int32(q_row_base)
     if cutlass.const_expr(PARAMS.pack_g > 1):
@@ -764,6 +773,7 @@ def _sdpa_kernel(
         valid_cols=valid_cols,
         row_base=kv_prologue_row_abs,
         page_table=paged_k_table,
+        first_row=kv_first_row,
         page_size=PARAMS.paged_page_size,
         pool_base=K_view.data_ptr() + K_HEAD_OFF,
         page_stride=K.stride[0],
@@ -918,6 +928,7 @@ def _sdpa_kernel(
             valid_cols=V.shape[3] if cutlass.const_expr(V.shape[3] != d_v) else None,
             row_base=kv_iter * cutlass.Int32(tile_n),
             page_table=paged_v_table,
+            first_row=kv_first_row,
             page_size=PARAMS.paged_page_size,
             pool_base=V_view.data_ptr() + V_HEAD_OFF,
             page_stride=V.stride[0],
@@ -1062,6 +1073,7 @@ def _sdpa_kernel(
             valid_cols=valid_cols,
             row_base=kv_row_base_prev,
             page_table=paged_k_table,
+            first_row=kv_first_row,
             page_size=PARAMS.paged_page_size,
             pool_base=K_view.data_ptr() + K_HEAD_OFF,
             page_stride=K.stride[0],

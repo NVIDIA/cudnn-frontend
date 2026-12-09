@@ -12,13 +12,28 @@ Three nested selections of the `L0` matrix for LOCAL runs of the FROST test suit
 
 SMOKE is a subset of FULL, FULL of CI's L0, CI's L0 of NIGHTLY.
 
+The paged THD split capture test runs 58 cases by default. To run all 408 cases on demand from `test/python`:
+
+```bash
+CUDNN_TEST_FULL_PAGED_THD=1 pytest sdpa/frost/test_sdpa_prepared_thd.py::test_paged_thd_split_capture_lengths_and_stats
+```
+
+On SM100, the FROST forward combination test and the dense, ragged, and MXFP8 graph backward sweeps split their original cases between L0 and L1.
+To run all four full sweeps from `test/python`:
+
+```bash
+pytest -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_dsl_sm100.py sdpa/graph/test_mhas_v2.py \
+  -k 'test_dsl_sm100_combo or test_sdpa_random_bwd_L0 or test_sdpa_random_bwd_ragged_L0 or test_sdpa_mxfp8_bwd_L0'
+```
+
 ## How the markers get on the cells
 
 `test/python/conftest.py` applies the two markers at collection from the lists here (`_apply_tier_markers`), so no test file
 carries a tier and moving a cell is a one-line edit of a list:
 
 - `smoke_<arch>.txt` -- one list per compute capability, `arch` = `cc<major><minor>` of the GPU the process runs on (`cc107`
-  on Rubin, `cc100` on B200 / GB200, `cc103` on B300 / GB300, `cc120` on the SM120 class -- RTX 5090 / RTX PRO 6000, cc 12.0;
+  on Rubin, `cc100` on B200 / GB200, `cc103` on B300 / GB300, `cc90` on H100 / H200 / GH200, `cc120` on the SM120 class --
+  RTX 5090 / RTX PRO 6000, cc 12.0;
   a cc 12.1 part reads `cc121`, which has no list yet). A capability without a list has an EMPTY SMOKE tier --
   `-m smoke` then selects nothing (exit 5) and `conftest.py` says so in one `[tiers] no SMOKE list for this GPU ...` line on
   stderr. `CUDNN_TEST_TIER_ARCH=cc107` applies another arch's list on any host (to inspect or collect it).
@@ -67,6 +82,7 @@ NIGHTLY-only -- a cell leaves FULL only with a named twin that keeps its arm (`n
 4. Never: `gpu_exclusive` cells, reject / decline / typed-error cells, or any cell whose demotion would change a tolerance.
 
 Counts at the time of writing: SMOKE cc 10.7 = 358 cells (266 hand-picked + 92 rule-added), cc 10.0 = 274 (142 + 132),
+cc 9.0 = 60 (49 FROST SDPA sm90 hand-picked + 11 rule-added; the routing / eligibility modules are host-only and stay out),
 cc 10.3 = 282 (the cc 10.0 cells that run on cc 10.3; the list's header names the 15 left out);
 NIGHTLY-only = 120 (96 codegen pins + 24 B / H / seed twins); SMOKE cc 12.0 = 12 cells (the fused GDN decode / verify steps only -- the
 FROST SDPA sm120 modules have no list yet). Lists for other capabilities are added as they are reviewed.
@@ -80,6 +96,10 @@ contiguous on the command line (`test/AGENTS.md`):
 pytest -m smoke -n 4 --dist loadgroup sdpa/frost gated_attention_block/cutedsl sdpa/graph/test_mhas_v2.py linear_attention/frost   # SMOKE, one GPU
 pytest -m "L0 and not nightly_only" sdpa/frost gated_attention_block/cutedsl sdpa/graph/test_mhas_v2.py linear_attention/frost      # FULL
 ```
+
+On a cc 9.0 part (`cc90`) the SMOKE list holds the FROST SDPA sm90 cells of `sdpa/frost` (one section per engine row of
+`python/cudnn/sdpa/frost/support/sm90.md`), so `pytest -m smoke sdpa/frost` is the whole tier there; the other paths collect and
+deselect.
 
 On a cc 12.0 part (`cc120`) the SMOKE list holds the fused GDN decode / verify cells of `linear_attention/frost` only (12 cells;
 the FROST SDPA sm120 modules have no list yet), so `pytest -m smoke linear_attention/frost` is the whole tier there; the other

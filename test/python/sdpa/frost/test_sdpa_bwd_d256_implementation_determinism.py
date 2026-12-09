@@ -1,30 +1,30 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bounded repeatability and batch isolation for the fixed D256 and D192 backward bodies."""
+"""Bounded repeatability and batch isolation for the fixed D256 and D192 backward bodies and the D64 / D128 deterministic pair.
+
+Engine 20607 is also covered on head pairs it serves through its 256/256 geometry and with a dense additive bias.
+Packed THD pairs of that envelope have no case here.
+"""
 
 import pytest
 
-from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell, requires_rubin
+from frost_test_utils import requires_bwd_engine_row, requires_dsl, requires_pre_rubin_blackwell, requires_rubin
 
 pytestmark = [pytest.mark.L0, requires_dsl]
+_PAIR = 20629  # sdpa_bwd_sm100_d128_pair: serves only a deterministic request on grouped heads
+_DETERMINISTIC_RECORDS = (_PAIR, 20632, 20633)  # run with use_deterministic_algorithm, the guarantee they claim
+requires_pair_row = requires_bwd_engine_row("sdpa_bwd_sm100_d128_pair")
 
 
-@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"], ids=["fp16", "bf16"])
-@pytest.mark.parametrize("hkv", [2, 4], ids=["gqa", "mha"])
-@pytest.mark.parametrize(
-    "record_id,d,dv",
-    [
-        pytest.param(20607, 256, 256, marks=requires_pre_rubin_blackwell, id="sm100-d256"),
-        pytest.param(20607, 192, 128, marks=requires_pre_rubin_blackwell, id="sm100-d192"),
-        pytest.param(20632, 256, 256, marks=requires_rubin, id="sm107-native"),
-        pytest.param(20633, 256, 256, marks=requires_rubin, id="sm107-two-by-two"),
-        pytest.param(20610, 192, 128, marks=requires_rubin, id="sm107-d192"),
-    ],
-)
-def test_fixed_record_replay_batch_and_golden(dtype_name, hkv, record_id, d, dv):
+def _check_fixed_record(dtype_name, hkv, record_id, d, dv, *, golden, bias=None):
+    """Replays, batch reordering and duplication, neighbor isolation and the golden of one fixed backward record.
+
+    ``bias`` is None, ``"cell"`` (one value per cell in the IO dtype) or ``"key-fp32"`` (one FP32 value per key row, the
+    query axis declared with stride 0). A third of its entries are ``-inf``; key 0 stays live in every row."""
     import torch
 
+    import cudnn
     import test_sdpa_bwd_dsl_sm107 as helper
     from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
 
@@ -34,8 +34,15 @@ def test_fixed_record_replay_batch_and_golden(dtype_name, hkv, record_id, d, dv)
     inputs = {}
     for name, length, heads, width in (("q", sq, h, d), ("k", skv, hkv, d), ("v", skv, hkv, dv), ("do", sq, h, dv)):
         inputs[name] = (torch.randn(3, length, heads, width, generator=generator) * 0.5).to(device="cuda", dtype=dtype).permute(0, 2, 1, 3)
+    bias_values = None
+    if bias is not None:
+        rows = sq if bias == "cell" else 1
+        values = torch.randn(3, 1, rows, skv, generator=generator) * 2
+        dead = torch.rand(3, 1, rows, skv, generator=generator) < 0.33
+        dead[..., 0] = False
+        bias_values = values.masked_fill(dead, float("-inf")).to(device="cuda", dtype=dtype if bias == "cell" else torch.float32)
     keep = helper._causal_keep(sq, skv)
-    o, stats, _, *expected = helper._reference64(*(inputs[name] for name in ("q", "k", "v", "do")), keep, h // hkv)
+    o, stats, _, *expected = helper._reference64(*(inputs[name] for name in ("q", "k", "v", "do")), keep, h // hkv, bias=bias_values)
     inputs["o"] = helper._bshd_empty(3, sq, h, dv, dt=dtype)
     inputs["o"].copy_(o)
     inputs["stats"] = stats.float().unsqueeze(-1).contiguous()
@@ -53,14 +60,33 @@ def test_fixed_record_replay_batch_and_golden(dtype_name, hkv, record_id, d, dv)
             )
             dest.copy_(value[list(indices)])
             selected[name] = dest
+        if bias_values is not None:
+            # Each sequence keeps its own bias rows; the per-key form broadcasts over the query axis.
+            selected["bias"] = bias_values[list(indices)].clone().expand(b, 1, sq, skv)
         if change_neighbors:
             # The target sequence is the first one; modify only its neighbor's upstream gradient.
             selected["do"][1:].mul_(1.5)
-        before = snapshot(selected)
+        before = snapshot(selected, allowed_inf={"bias": float("-inf")})
         for dst, src in (("dq", "q"), ("dk", "k"), ("dv", "v")):
             selected[dst] = torch.empty_like(selected[src]).fill_(float("nan"))
         if b not in compiled:
-            graph, refs, outputs = helper._half_bwd_graph(b=b, hq=h, hkv=hkv, sq=sq, skv=skv, d=d, d_v=dv, dt=dtype, use_causal_mask=True)
+            declared = {}
+            if bias_values is not None:
+                bias_dtype = cudnn.data_type.FLOAT if selected["bias"].dtype == torch.float32 else None
+                declared["bias"] = (tuple(selected["bias"].shape), tuple(selected["bias"].stride()), bias_dtype)
+            graph, refs, outputs = helper._half_bwd_graph(
+                b=b,
+                hq=h,
+                hkv=hkv,
+                sq=sq,
+                skv=skv,
+                d=d,
+                d_v=dv,
+                dt=dtype,
+                use_causal_mask=True,
+                use_deterministic_algorithm=record_id in _DETERMINISTIC_RECORDS,
+                **declared,
+            )
             graph.validate()
             graph.build_operation_graph()
             graph.create_execution_plan(record_id, {})
@@ -72,7 +98,7 @@ def test_fixed_record_replay_batch_and_golden(dtype_name, hkv, record_id, d, dv)
         graph, refs = compiled[b]
         workspace = torch.empty(graph.get_workspace_size(), device="cuda", dtype=torch.uint8).fill_(0xBD)
         graph.execute({refs[name]: value for name, value in selected.items()}, workspace)
-        assert_bitwise({name: selected[name] for name in inputs}, before, "input mutation")
+        assert_bitwise({name: selected[name] for name in before}, before, "input mutation")
         actual = snapshot({name: selected[name] for name in ("dq", "dk", "dv")})
         reference = tuple(value[list(indices)].clone() for value in expected)
         if change_neighbors:
@@ -90,4 +116,42 @@ def test_fixed_record_replay_batch_and_golden(dtype_name, hkv, record_id, d, dv)
                 assert_bitwise({name: value[position : position + 1] for name, value in actual.items()}, alone, f"batch {indices} position {position}")
     changed = run([0, 1, 2], change_neighbors=True)
     assert_bitwise({name: value[:1] for name, value in changed.items()}, alone, "neighbor isolation")
-    assert_golden(f"sdpa_bwd_fixed_{record_id}_d{d}v{dv}_{dtype_name}_hkv{hkv}", {name: value[:1] for name, value in inputs.items()}, alone)
+    golden_inputs = {name: value[:1] for name, value in inputs.items()}
+    if bias_values is not None:
+        golden_inputs["bias"] = bias_values[:1]
+    assert_golden(golden, golden_inputs, alone)
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("hkv", [2, 4], ids=["gqa", "mha"])
+@pytest.mark.parametrize(
+    "record_id,d,dv",
+    [
+        pytest.param(20607, 256, 256, marks=requires_pre_rubin_blackwell, id="sm100-d256"),
+        pytest.param(20607, 192, 128, marks=requires_pre_rubin_blackwell, id="sm100-d192"),
+        pytest.param(20632, 256, 256, marks=requires_rubin, id="sm107-native"),
+        pytest.param(20633, 256, 256, marks=requires_rubin, id="sm107-two-by-two"),
+        pytest.param(20610, 192, 128, marks=requires_rubin, id="sm107-d192"),
+        pytest.param(_PAIR, 128, 128, marks=requires_pair_row, id="pair-d128"),
+        pytest.param(_PAIR, 64, 64, marks=requires_pair_row, id="pair-d64"),
+    ],
+)
+def test_fixed_record_replay_batch_and_golden(dtype_name, hkv, record_id, d, dv):
+    _check_fixed_record(dtype_name, hkv, record_id, d, dv, golden=f"sdpa_bwd_fixed_{record_id}_d{d}v{dv}_{dtype_name}_hkv{hkv}")
+
+
+@requires_pre_rubin_blackwell
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"], ids=["fp16", "bf16"])
+@pytest.mark.parametrize(
+    "d,dv,hkv,bias",
+    [
+        pytest.param(96, 96, 2, None, id="d96-envelope-gqa"),
+        pytest.param(200, 192, 4, None, id="d200v192-envelope-mha"),
+        pytest.param(256, 256, 2, "cell", id="d256-cell-bias-gqa"),
+        pytest.param(160, 160, 4, "key-fp32", id="d160-envelope-key-bias-fp32-mha"),
+    ],
+)
+def test_sm100_d256_envelope_and_bias_replay_batch_and_golden(dtype_name, d, dv, hkv, bias):
+    """Engine 20607 below its native pairs (the 256/256 geometry serves them) and with a dense additive bias."""
+    form = "nobias" if bias is None else bias.replace("-", "_")
+    _check_fixed_record(dtype_name, hkv, 20607, d, dv, golden=f"sdpa_bwd_fixed_20607_d{d}v{dv}_{dtype_name}_hkv{hkv}_{form}", bias=bias)
