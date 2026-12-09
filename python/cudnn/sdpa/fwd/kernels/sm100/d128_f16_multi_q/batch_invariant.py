@@ -62,8 +62,9 @@ def mismatch(facts, knobs):
             return "the batch-invariant 2-Q placement runs one- or two-CTA clusters"
         if knobs.kv_chunk_split or (knobs.split_kv or 1) != 1:
             return "the batch-invariant 2-Q placement runs the fused fold (no KV split)"
-        if facts.thd and knobs.pack_gqa and knobs.cga == 1 and not facts.has_paged_kv:
-            return "packed THD queries over unpaged K/V run the 2-Q body's CTA pair"
+        # The single-CTA body addresses unpaged THD sequences at compact origins.
+        if facts.thd and knobs.cga == 1 and not facts.has_paged_kv:
+            return "THD queries over unpaged K/V run the 2-Q body's CTA pair"
     return None
 
 

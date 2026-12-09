@@ -995,15 +995,15 @@ def test_d64_quadrant_placement_stores_the_single_q_rows(page):
 
 
 def _check_multi_q_rows(runs):
-    """Each run leads with the 2-Q placement and offers it at both CTA pairings; every 2-Q plan stores the rows of the
-    single-Q plan of the same run."""
-    for label, run in runs.items():
+    """Each run leads with the 2-Q placement and offers it at both CTA pairings (THD queries over unpaged K/V: the pair
+    only); every 2-Q plan stores the rows of the single-Q plan of the same run. ``runs``: label -> (run, unpaged THD)."""
+    for label, (run, unpaged_thd) in runs.items():
         names = {plan: run.g.get_plan_name_at_index(plan) for plan in run.plans}
         assert names[run.plans[0]].startswith(MULTI_Q), (label, names)
         single = [plan for plan, name in names.items() if name.startswith(BI + "[")]
         multi = [plan for plan, name in names.items() if name.startswith(MULTI_Q)]
         cgas = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_CGA_M, 0) for plan in multi}
-        assert single and {1, 2} <= cgas, (label, names, cgas)
+        assert single and cgas == ({2} if unpaged_thd else {1, 2}), (label, names, cgas)
         reference = run.launch(single[0])
         for plan in multi:
             _assert_rows_equal(reference, run.launch(plan), f"{label}, {names[plan]}")
@@ -1019,8 +1019,8 @@ def test_d128_multi_q_placement_stores_the_single_q_rows(causal):
     reqs = _problem(dtype, d)
     _check_multi_q_rows(
         {
-            "dense Q over paged K/V": _dense(reqs, _full(reqs), d, dtype, page=16, causal=causal),
-            "THD Q over ragged K/V": _thd(reqs, _full(reqs), d, dtype, causal=causal),
+            "dense Q over paged K/V": (_dense(reqs, _full(reqs), d, dtype, page=16, causal=causal), False),
+            "THD Q over ragged K/V": (_thd(reqs, _full(reqs), d, dtype, causal=causal), True),
         }
     )
 
@@ -1038,10 +1038,11 @@ def test_d128_multi_q_placement_sweep(dtype, causal):
     sink = torch.linspace(-2.0, 2.0, H_Q, device="cuda")
     _check_multi_q_rows(
         {
-            "dense Q over dense K/V": _dense(reqs, _full(reqs), d, dtype, causal=causal),
-            "dense Q over 64-key pages, with a sink": _dense(reqs, _full(reqs), d, dtype, page=64, sink=sink, causal=causal),
-            "THD Q over 16-key pages": _thd(reqs, _full(reqs)[::-1], d, dtype, page=16, causal=causal),
-            "chunked THD Q, noncompact origins": _thd(reqs, chunked, d, dtype, gaps=(3, 5, 7, 2, 4), causal=causal),
+            "dense Q over dense K/V": (_dense(reqs, _full(reqs), d, dtype, causal=causal), False),
+            "dense Q over 64-key pages, with a sink": (_dense(reqs, _full(reqs), d, dtype, page=64, sink=sink, causal=causal), False),
+            "THD Q over 16-key pages": (_thd(reqs, _full(reqs)[::-1], d, dtype, page=16, causal=causal), False),
+            "chunked THD Q over 16-key pages, noncompact origins": (_thd(reqs, chunked[::-1], d, dtype, page=16, gaps=(3, 5, 7, 2, 4), causal=causal), False),
+            "chunked THD Q over ragged K/V, noncompact origins": (_thd(reqs, chunked, d, dtype, gaps=(3, 5, 7, 2, 4), causal=causal), True),
         }
     )
 
