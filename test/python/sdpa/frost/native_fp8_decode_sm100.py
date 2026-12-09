@@ -286,7 +286,7 @@ def test_d64_paged_decode_takes_swap_ab_with_sink_and_window(sq, group, split, m
     _assert_decode(loaded[-1])
 
 
-@pytest.mark.parametrize("sq,group,cga,d", [(1, 16, 1, 128), (9, 1, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64)])
+@pytest.mark.parametrize("sq,group,cga,d", [(1, 32, 1, 128), (17, 1, 1, 128), (3, 8, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64)])
 def test_native_fp8_decode_route_boundaries(sq, group, cga, d, monkeypatch):
     loaded = _observe_loader(monkeypatch)
     paged._run_graph_fp8(2, 2 * group, 2, d, 16, 9, [129, 77], True, s_q=sq, explicit_pack=True, explicit_split=1, explicit_cga=cga)

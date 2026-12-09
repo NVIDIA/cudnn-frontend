@@ -246,6 +246,8 @@ on KV units (b * h_kv): past it, more units over a short or intermediate cache l
 cc 10.3 one partly filled wave of CTAs (0.7-1.0 of the SMs) over a cache below 4k loses, and a half O also trails below 32 units
 over a cache below 16k. FP16 and BF16 O time the same (geomean 1.00), so FP16 takes the BF16 box. Fresh holdout (288 cells per part):
 led cells run at 0.76 / 0.67 (B200 E4M3 / half) and 0.81 / 0.81 (B300) of the backend's time, worst 1.01.
+A cc 10.0 half-O group of 16 leads past its unit cap: sixteen live swap-AB columns hold the whole group (fresh B200 holdout
+0.84 / 0.93 of 9.30 / 9.24 geomean, worst 1.10 at 160 units over 20k keys).
 cuDNN 9.24's ``eng3`` writes a wrong BF16 O on this graph (rel_rms 10-161 against an
 fp32 reference; FP16 / E4M3 O and 9.30's ``eng10`` agree with FROST within 3%).
 Half O (``_fp8_decode_dtypes``): the decode classes above take a BF16 or FP16 O (what serving callers bind over an E4M3 cache)
