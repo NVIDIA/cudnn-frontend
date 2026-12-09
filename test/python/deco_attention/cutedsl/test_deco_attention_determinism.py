@@ -46,21 +46,23 @@ def test_batch_invariance():
     assert_bitwise({"o": packed["o"][:1]}, alone[0], "changed neighbor")
 
 
-# Every switch set computes the same function. These sets drop the per-warp P commit (and on SM100 the short max chain),
-# which stretches the window between a softmax warp's S load and the next QK^T into the same TMEM columns: on a full-size
-# SM100 part, a hand-off that releases S before its load has drained shows up within a few hundred launches.
-STRETCHED_HANDOFF = {
-    (10, 0): "cga1,onessum,pv144,land100,ldtmspin,ldearly,landab,relearly,allarr,sw128,mc2,mcfwd,ones4k,pvtry,sstry,pftry,kvtry,voteu,sowait",
-    (10, 3): "cga1,onessum,k96,pv144,ldtmspin,ldearly,landab,ones4k,mc2,mcfwd,sowait,ptail,qkpre",
-}
+# Every switch set computes the same function. The production default minus these switches (the per-warp P commit and,
+# where set, the short max chain) keeps every other default path, the S hand-off included, and stretches the window
+# between a softmax warp's S load and the next QK^T into the same TMEM columns: on a full-size SM100 part, a hand-off
+# that releases S before its load has drained shows up within a few hundred launches.
+STRETCH_DROP = ("onearr", "fmx", "nclamp", "s1")
 
 
 @needs_gpu
 @pytest.mark.L1
 def test_replay_with_stretched_handoff(monkeypatch):
+    from cudnn.deco_attention import knobs
     from cudnn.ops import deco_attention_forward
 
-    monkeypatch.setenv("CUDNN_DECO_KNOBS", STRETCHED_HANDOFF[torch.cuda.get_device_capability()])
+    default = knobs.DEFAULTS[torch.cuda.get_device_capability()].split(",")
+    stretched = [k for k in default if k not in STRETCH_DROP]
+    assert len(stretched) < len(default)
+    monkeypatch.setenv("CUDNN_DECO_KNOBS", ",".join(stretched))
     p = prepared(1, 16384, 8, seed=5)
     out = torch.empty(1, 16384, 8, D, dtype=torch.bfloat16, device="cuda")
     deco_attention_forward(**{n: p[n] for n in NAMES}, out=out)
