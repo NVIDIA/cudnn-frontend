@@ -266,7 +266,12 @@ def test_d128_thd_per_sequence(dtype, bi, mask):
     causal = mask == "br"
     cu_q, cu_k = (torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device="cuda") for lens in (_THD_Q, _THD_KV))
     q = torch.randn(int(cu_q[-1]), h_q, d, dtype=dtype, device="cuda")
-    k, v = (torch.randn(int(cu_k[-1]), h_kv, d, dtype=dtype, device="cuda") for _ in range(2))
+    # A NaN capacity tail of one full tile past cu_k[-1]: the last sequence's final tile must not read it (under BI a
+    # masked p = 0 times NaN would poison O).
+    k, v = (
+        torch.cat([torch.randn(int(cu_k[-1]), h_kv, d, dtype=dtype, device="cuda"), torch.full((128, h_kv, d), float("nan"), dtype=dtype, device="cuda")])
+        for _ in range(2)
+    )
     bhsd = lambda t: t.permute(1, 0, 2).unsqueeze(0)  # noqa: E731
     o = torch.full_like(q, float("nan"))
     stats = torch.full((q.shape[0], h_q), float("nan"), dtype=torch.float32, device="cuda")  # token-major packed (T, H) Stats
