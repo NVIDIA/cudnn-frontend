@@ -3008,8 +3008,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 return "per-(token, KV head) descale_k / descale_v serve dense BSHD K / V with dense Q rows, or paged K / V"
             if facts.shape_overrides:
                 return "per-(token, KV head) descale_k / descale_v bind at the graph's declared geometry (no shape / stride overrides)"
-            if facts.device_cc not in ((10, 0), (10, 3)):
-                return "per-(token, KV head) descale_k / descale_v are served on SM100 / SM103"
+            if facts.device_cc not in ((9, 0), (10, 0), (10, 3)):
+                return "per-(token, KV head) descale_k / descale_v are served on SM90 / SM100 / SM103"
             if not getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_kv_scale_th", False):
                 return "per-(token, KV head) descale_k / descale_v require the matching native cuDNN Frontend extension"
             reason = _prepared_decline_reason(capabilities, facts, (knobs.split_kv or 1) if knobs is not None else 1)
@@ -6833,10 +6833,10 @@ def _sm90_specs():
         score_stats_thd=False,
         # Pages below the 8-row swizzle atom: a cp.async gather through D256 and at D512 page 1, one TMA box per page otherwise (slower as pages shrink).
         small_pages=frozenset({1, 2, 4}),
-        # FP8 K/V widened by the producer warpgroup at head tile 128, with optional per-tensor descales
-        # (_sm90_bi_owner.mismatch keeps it to the 64 x 64 placement and pages of at least 8 tokens).
+        # FP8 K/V widened by the producer warpgroup at head tile 128, with optional per-tensor or per-(token, KV head)
+        # descales (_sm90_bi_owner.mismatch keeps it to the 64 x 64 placement and pages of at least 8 tokens).
         mixed_fp8_kv_d_shapes=frozenset({(64, 64), (128, 128)}),
-        kv_descales=frozenset({"tensor"}),
+        kv_descales=frozenset({"tensor", "token_head"}),
     )
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))

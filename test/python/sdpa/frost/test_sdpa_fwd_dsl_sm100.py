@@ -3364,16 +3364,19 @@ _COMBO_MASKS = {
 }
 
 
+def _sm100_combo_l0(dtype, heads, sink, layout, mask):
+    # For each masked row, four triples cover every pair of dtype, head grouping and sink.
+    odd_parity = (dtype == torch.bfloat16) ^ (heads == "gqa") ^ sink
+    return mask == "none" or odd_parity == (layout == "dense")
+
+
 def _combo_cases():
     import itertools
 
     cases, ids = [], []
     for flavor, dtype, heads, sink, layout in itertools.product(_FLAVORS, _DTYPES, ["mha", "gqa"], [False, True], ["dense", "thd"]):
         for mask in _COMBO_MASKS[layout]:
-            # For each masked SM100 row, four triples cover every pair of
-            # dtype, head grouping and sink settings. Sweep all eight without a mask.
-            odd_parity = (dtype == torch.bfloat16) ^ (heads == "gqa") ^ sink
-            in_l0 = _SM != 100 or mask == "none" or odd_parity == (layout == "dense")
+            in_l0 = _SM != 100 or _sm100_combo_l0(dtype, heads, sink, layout, mask)
             level = pytest.mark.L0 if in_l0 else pytest.mark.L1
             cases.append(pytest.param(flavor, dtype, heads, sink, layout, mask, marks=level))
             ids.append(
