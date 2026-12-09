@@ -12,6 +12,7 @@ from looseversion import LooseVersion
 
 from .fp16_ref import compute_ref, compute_ref_backward
 from .random_config import mhas_random_fraction, packed_token_capacity
+from .mhas_fuzz import execute_forward, with_rebind
 from .softmax_knobs import LN2, prefold_factor
 from .helpers import (
     convert_to_cudnn_type,
@@ -455,7 +456,7 @@ def _apply_plan_pin(graph, cfg, fuzz=True):
     pin = getattr(cfg, "plan_pin", None)
     if not pin:
         if fuzz and getattr(cfg, "fuzz_plan_seed", None):
-            from .plan_fuzz import fuzz_plan
+            from .mhas_fuzz import fuzz_plan
 
             fuzz_plan(graph, cfg, lambda g, c: _apply_plan_pin(g, c, fuzz=False))
         return
@@ -950,7 +951,10 @@ def execute_graph(graph, variant_pack, allocs, tensors, cudnn_handle, request, l
         print(f"@@@@ {label} graph.execute median_time_ms={times_ms.median().item():.3f} ({timing_method})")
         profile_execution(graph.execute, variant_pack, workspace[0], cudnn_handle)
 
-    graph.execute(variant_pack, workspace[0], cudnn_handle)
+    if label == "Forward":
+        execute_forward(graph, variant_pack, workspace[0], cudnn_handle)
+    else:
+        graph.execute(variant_pack, workspace[0], cudnn_handle)
     torch.cuda.synchronize()
 
     if workspace[1] is not None and not torch.all(workspace[1]==-1).item():
@@ -1225,6 +1229,7 @@ def _page_descriptors(cfg):
     return pages
 
 
+@with_rebind
 def exec_sdpa(cfg, request, cudnn_handle, tensor_initializer=None, tensor_checker=None, plan_hook=None):
     if request.config.option.dryrun:
         pytest.skip("dry run mode")

@@ -35,7 +35,7 @@ from sdpa.random_config import (
 from sdpa.fp16 import exec_sdpa, exec_sdpa_every_plan
 from sdpa.fp8 import exec_sdpa_fp8
 from sdpa.mxfp8 import exec_sdpa_mxfp8
-from sdpa.plan_fuzz import draw_axes
+from sdpa.mhas_fuzz import draw_axes
 from sdpa.blocked import blocked_reason, fetch_blocked_tests
 from sdpa.helpers import print_section_begin, print_section_end
 from sdpa.softmax_knobs import served_softmax_knob_sets, knob_set_for_case, knob_set_label, is_default_knob_set

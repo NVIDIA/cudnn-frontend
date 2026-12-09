@@ -22,6 +22,7 @@ from .helpers import (
 )
 from .mxfp8_ref import compute_ref, compute_ref_backward
 from .random_config import mhas_random_fraction
+from .mhas_fuzz import execute_forward, with_rebind
 from .fp8 import BACKEND_AMAX_O_ISSUE, assert_amax_o, assert_close_fp8_grad, block_scaled_o_sf_dims, p_code_step
 from .fp16 import _apply_plan_pin, _first_visible_keys
 from .softmax_knobs import LN2, prefold_factor
@@ -842,7 +843,7 @@ def exec_sdpa_mxfp8_thd(cfg, request, cudnn_handle):
 
     workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
     torch.cuda.synchronize()
-    graph.execute(variant_pack, workspace, handle=cudnn_handle)
+    execute_forward(graph, variant_pack, workspace, cudnn_handle)
     torch.cuda.synchronize()
 
     # Per-sequence reference through the shared mxfp8 reference; compare the
@@ -973,6 +974,7 @@ def block_scaled_o_draw(o_block_scale, *, sm, is_infer, is_paged, with_unfuse_fm
     return o_block_scale
 
 
+@with_rebind
 def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
     """Execute MXFP8 SDPA test.
 
@@ -1322,7 +1324,7 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
         times_ms = time_execution(graph_fwd.execute, variant_pack, workspace, cudnn_handle)
         print(f"@@@@ MXFP8 Fwd graph_fwd.execute avg_time_ms={times_ms.mean().item():.3f}")
         profile_execution(graph_fwd.execute, variant_pack, workspace, cudnn_handle)
-    graph_fwd.execute(variant_pack, workspace, handle=cudnn_handle)
+    execute_forward(graph_fwd, variant_pack, workspace, cudnn_handle)
     torch.cuda.synchronize()
     # Amax_O on a backend-served graph: a known backend defect xfails that check only (see BACKEND_AMAX_O_ISSUE).
     amax_known_issue = BACKEND_AMAX_O_ISSUE if getattr(graph_fwd, "selected_engine", None) is None else None

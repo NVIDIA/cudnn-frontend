@@ -327,9 +327,11 @@ class ExecConfig:
     # set with "exact": True) through graph.create_execution_plan and selects it.  A pin is strict: a decline of the pinned plan
     # FAILS the case (it never degrades to another plan).  Plain dict, so --repro replays the pin.
     plan_pin: dict = None
-    # Random-plan axis of the MHAS sweeps (sdpa/plan_fuzz.py): the seed of this case's plan draw, from its own stream.
+    # Random-plan axis of the MHAS sweeps (sdpa/mhas_fuzz.py): the seed of this case's plan draw, from its own stream.
     # Resolved into plan_pin at plan time; a served draw prints a repro that pins the plan it served.
     fuzz_plan_seed: int = None
+    # Capture -> rebind -> replay axis (sdpa/mhas_fuzz.py): the seed of this case's rebind inputs.
+    fuzz_rebind_seed: int = None
     # Paged MXFP8 harness lever (sdpa/mxfp8.py, forward / inference; set AFTER the RandomizationContext so no seed
     # moves): V pages live at a different pool permutation than K's and bind their OWN block table (proves per-page
     # SF_V addressing rather than contiguous-pool luck).  The MXFP8 harness reads paged_pool_layout ("nhd") and
