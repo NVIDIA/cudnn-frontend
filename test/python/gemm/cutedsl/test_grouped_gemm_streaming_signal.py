@@ -268,7 +268,13 @@ _TOPOLOGY_CHILD_ENV = "CUDNN_STREAMING_PDL_TOPOLOGY_CHILD"
 # Setup (cold compiles included) and the chain have separate deadlines, so a slow compile is never read as a deadlock.
 SETUP_TIMEOUT_S = 600
 CHAIN_TIMEOUT_S = 60
+# Bounds on reaping a killed child and on the device probe: no wait in this module is unbounded.
+REAP_TIMEOUT_S = 120
+PROBE_TIMEOUT_S = 120
 CHAIN_ENQUEUED = "streaming-pdl-chain-enqueued"
+# The deliberate deadlock arm runs only when this is "1" (never in CI): it hangs a context until the child is killed.
+DEADLOCK_REPRO_ENV = "CUDNN_FE_RUN_PDL_DEADLOCK_REPRO"
+_DEVICE_PROBE = "import torch; x = torch.arange(4096, dtype=torch.float32, device='cuda'); assert float((2 * x).sum()) == 4095 * 4096"
 
 
 def _dependent_behind_streaming_gemm(producer_is_pdl_primary):
@@ -337,10 +343,9 @@ def _dependent_behind_streaming_gemm(producer_is_pdl_primary):
 def _topology_in_child(request):
     """Run this test in a child pytest in its own session; returns (killed, seconds after the chain was enqueued, output).
     The child gets SETUP_TIMEOUT_S to compile and enqueue the chain and CHAIN_TIMEOUT_S after that to finish; past either
-    it is SIGKILLed with its process group, and this process never touches the child's context.  Then a small op on this
-    process's device shows the device usable."""
+    it is SIGKILLed with its process group.  This process never touches CUDA here: reaping is bounded, and a second child
+    shows the device usable afterwards."""
     import importlib.util
-    import os
     import signal
     import subprocess
     import sys
@@ -373,13 +378,19 @@ def _topology_in_child(request):
             proc.wait(timeout=CHAIN_TIMEOUT_S if enqueued.is_set() else 0)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
             killed = True
-    reader.join()
+            try:
+                proc.wait(timeout=REAP_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                pytest.fail(f"the killed child {proc.pid} was not reaped within {REAP_TIMEOUT_S} s; the device may be wedged")
+    reader.join(timeout=REAP_TIMEOUT_S)
     seconds = time.monotonic() - start
     print(f"child {'killed' if killed else 'exited ' + str(proc.returncode)} {seconds:.1f} s after the chain was enqueued")
-    x = torch.arange(4096, dtype=torch.float32, device="cuda")
-    assert float((2 * x).sum()) == 4095 * 4096, "the device is not usable after the child"
+    try:
+        probe = subprocess.run([sys.executable, "-c", _DEVICE_PROBE], capture_output=True, text=True, timeout=PROBE_TIMEOUT_S, start_new_session=True)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"the device probe did not finish within {PROBE_TIMEOUT_S} s after the child")
+    assert probe.returncode == 0, f"the device is not usable after the child:\n{probe.stderr[-4000:]}"
     return killed, seconds, "".join(lines)
 
 
@@ -398,6 +409,7 @@ def test_dependent_launch_leaves_the_producer_its_sms(request):
 
 
 @pytest.mark.L1
+@pytest.mark.skipif(os.environ.get(DEADLOCK_REPRO_ENV) != "1", reason=f"deliberate deadlock: set {DEADLOCK_REPRO_ENV}=1 to run it")
 def test_entry_release_with_a_cross_stream_producer_deadlocks(request):
     """The misuse ``producer_is_pdl_primary`` guards against: the entry release with the producer on another stream.
     The dependent grid takes the producer's SMs and the chain never ends; the child is killed at the deadline, and the
