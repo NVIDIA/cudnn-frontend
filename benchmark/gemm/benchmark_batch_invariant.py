@@ -188,8 +188,12 @@ def benchmark(writer, fmt, n, k, args):
             lines = str(exc).splitlines()
             reason = next((line.split("Reason: ", 1)[1] for line in lines if "Reason: " in line), lines[0])
             missing = reason.split("the backend declined: ")[-1][:250]
+        legacy_missing = None
         if args.flashinfer_legacy:
-            runs["flashinfer_legacy"] = ("flashinfer", flashinfer_plan(fmt, inputs, out, case, k))
+            if fmt == "bf16" and out.dtype == torch.float32:
+                legacy_missing = "FlashInfer's BF16 kernel has no FP32 output"
+            else:
+                runs["flashinfer_legacy"] = ("flashinfer", flashinfer_plan(fmt, inputs, out, case, k))
 
         us = measure(runs, out, reference[..., :m, :], args)
         prefix = [fmt, str(out.dtype).removeprefix("torch."), m, n, k]
@@ -198,6 +202,8 @@ def benchmark(writer, fmt, n, k, args):
             writer.writerow([*prefix, name, runs[name][0], f"{elapsed:.3f}", f"{tflops:.3f}", f"{elapsed / us['batch_invariant']:.3f}", "OK"])
         if missing is not None:
             writer.writerow([*prefix, "native", "", "", "", "", "N/A: " + missing])
+        if legacy_missing is not None:
+            writer.writerow([*prefix, "flashinfer_legacy", "", "", "", "", "N/A: " + legacy_missing])
 
 
 def positive_int(text):

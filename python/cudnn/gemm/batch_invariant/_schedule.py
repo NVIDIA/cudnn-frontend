@@ -14,7 +14,7 @@ from cudnn._device import device_info, execution_context
 
 from ._formats import FP8_BLOCKSCALE_FMTS, MX_MIXED_FMTS, chunk_unit
 from ._heuristic import PART_TABLE, TOKEN_BOX_ROWS, decode_sane, estimate_cycles
-from ._knobs import CLUSTERS, Knobs, can_implement, knob_product
+from ._knobs import CLUSTER_K_DENSE, CLUSTERS, Knobs, can_implement, knob_product
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +97,7 @@ def _hardware(device):
         raise NotImplementedError(f"batch_invariant_gemm requires SM100, SM103 or SM107, got {info.compute_capability}")
     part = PART_TABLE[family]
     capacity = {}
-    for size in sorted({cm * cn for cm, cn in CLUSTERS}):
+    for size in sorted({cm * cn for cm, cn in CLUSTERS} | set(CLUSTER_K_DENSE)):
         try:
             capacity[size] = _active_clusters(device, size)
         except (RuntimeError, ValueError) as exc:
