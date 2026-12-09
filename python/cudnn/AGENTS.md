@@ -114,6 +114,7 @@ The kernel runs on `ExecutionContext.stream`; torch enqueues H2D uploads, `zero_
 - **Known floors** (extend when you depend on a newer API; say so in the PR if a user-facing op's floor rises):
   - `cutlass.experimental.*` (primitives, `cuda.tensor_map`; all of `cudnn/frost/tile_dsl`) → 4.7.0.
   - `cudnn._jax` → 4.7.1 (JAX dependency group and runtime guard enforce it).
+  - JAX calls to `@cute.experimental.jit` launchers → 4.9.0. Earlier JAX bridges wrap them in regular `@cute.jit`, mixing compiler contexts. Gate execution while keeping the public symbol importable on older versions.
   - `cutlass.experimental.cuda.create_tensor_map_im2col` (`conv/cutedsl/conv3d_postops`) → 4.9.
   - `cp.async.cg.shared.global.L2::cache_hint` with a `createpolicy` register (`gated_attention_block/kernels/qsa_score_paged.py`) → a DSL compiling with CUDA 13.4+ (cu13 flavor of 4.8.0 under a CUDA 13 driver). Older assemblers mis-encode it on sm_90/sm_100. The kernel reads `CUDA_VERSION` (`L2_HINT_MIN_COMPILER`), traces the plain copy below the floor, and declines a forced `l2_hint=True` by name, stating the observed defect and prescribing the cu13 flavor under a CUDA 13 driver (not a wheel number).
   - `cutlass.cute.experimental` layer (`@cute.experimental.kernel`/`.jit`/`.compile`, IR-level `allocate`/`tma_load`/`dot`/`partition_and_copy`; `gemm/frost/projection_decode`) → 4.8.0. The layer is deprecated, so the entry probes its names before importing the kernel and declines by name (`fp8_projection_decode.DSL_LAYER`, `dsl_layer_error`). No version ceiling.

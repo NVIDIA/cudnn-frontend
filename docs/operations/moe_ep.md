@@ -814,6 +814,17 @@ configured capacity.
 Private instance resources cannot grow during replay. Capacity changes require a
 new operator preparation; caller-address changes require recapture.
 
+## JAX API
+
+`cudnn.moe_ep.prepare_moe_ep_jax` is temporarily unavailable and raises
+`NotImplementedError` before importing a kernel backend or initializing GPU
+resources. Expert-parallel JAX inference and training will be enabled when
+its NVSHMEM launch path can use the standard CuTe DSL JAX bridge.
+
+The public function, prepared-plan interface and JAX weight/result types
+remain importable to preserve their names. The PyTorch `MoeEp` API remains
+available under the support conditions below.
+
 ## Execution support
 
 - NVIDIA Rubin SM107 GPUs (compute capability 10.7): inference and training,

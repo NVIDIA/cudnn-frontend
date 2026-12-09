@@ -15,6 +15,9 @@ from typing import Any
 _OPTIONAL_DEPENDENCY_INSTALL_HINT = "Install with 'pip install nvidia-cudnn-frontend[cutedsl]'"
 
 _LAZY_EXPORTS = {
+    "shared_expert_decode_forward_jax": ("cudnn.moe.frost.jax_api", "shared_expert_decode_forward_jax"),
+    "fp8_projection_decode_forward_jax": ("cudnn.gemm.frost.projection_decode.jax_api", "fp8_projection_decode_forward_jax"),
+    "prepare_moe_ep_jax": ("cudnn.moe_ep.jax_api", "prepare_moe_ep_jax"),
     "sdpa_forward_jax": ("cudnn.sdpa.jax_api", "sdpa_forward_jax"),
     "sdpa_backward_jax": ("cudnn.sdpa.jax_api", "sdpa_backward_jax"),
     "dense_indexer_kl_forward": ("cudnn.simplified_sparse_attention.api", "dense_indexer_kl_forward"),
