@@ -4712,9 +4712,9 @@ def _recommend_batch_invariant(kind, facts, offered):
                 splits = [True, False]
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
                 splits = [False, True]
-        # The SM100 single-Q body leads a query shorter than its tile unpacked when the unpacked grid (one unit per query
-        # head) still fits the SMs: packing then only removes CTAs.
-        if owner is _sm100_bi and packs == [True, False] and facts.s_q < tile_m:
+        # The SM100 D128 single-Q body leads a query shorter than its tile unpacked when the unpacked grid (one unit per
+        # query head) still fits the SMs: packing then only removes CTAs.
+        if owner is _sm100_bi and packs == [True, False] and facts.s_q < tile_m and facts.d_qk == facts.d_v == 128:
             launched = facts.b * facts.h_q * -(-facts.s_q // tile_m) * (chunks if splits[0] else 1)
             if launched <= (facts.device_sm_count or 132):
                 packs = [False, True]
