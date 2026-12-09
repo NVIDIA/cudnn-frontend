@@ -11,7 +11,7 @@ from enum import IntEnum
 from looseversion import LooseVersion
 
 from .fp16_ref import compute_ref, compute_ref_backward
-from .random_config import packed_token_capacity
+from .random_config import mhas_random_fraction, packed_token_capacity
 from .softmax_knobs import LN2, prefold_factor
 from .helpers import (
     convert_to_cudnn_type,
@@ -1197,13 +1197,7 @@ def cleanup_tensors(allocs):
     torch.cuda.empty_cache()
 
 
-def exec_sdpa(cfg, request, cudnn_handle, tensor_initializer=None, tensor_checker=None, plan_hook=None):
-    if request.config.option.dryrun:
-        pytest.skip("dry run mode")
-
-    validate_config(cfg)
-
-    perf = request.config.getoption("--perf")
+def _page_descriptors(cfg):
     # Page-pool strides depend on the physical layout, including singleton axes.
     # Run the same layout operations on metadata so planning needs no device input.
     pages = {}
@@ -1215,16 +1209,32 @@ def exec_sdpa(cfg, request, cudnn_handle, tensor_initializer=None, tensor_checke
         ):
             dense = torch.empty_strided(shape, strides, dtype=cfg.data_type, device="meta")
             pages[pool], pages[table] = create_container_and_page_table(dense, cfg.block_size, layout=layout)
-    fwd_graph = _plan_forward_graph(cfg, pages, cudnn_handle, plan_hook=plan_hook)
-    bwd_graph = _plan_backward_graph(cfg, cudnn_handle, *_packed_capacities(cfg)) if cfg.is_train else None
+    return pages
+
+
+def exec_sdpa(cfg, request, cudnn_handle, tensor_initializer=None, tensor_checker=None, plan_hook=None):
+    if request.config.option.dryrun:
+        pytest.skip("dry run mode")
+
+    validate_config(cfg)
+
+    perf = request.config.getoption("--perf")
+    early = mhas_random_fraction() < 1
+    if early:
+        fwd_graph = _plan_forward_graph(cfg, _page_descriptors(cfg), cudnn_handle, plan_hook=plan_hook)
+        bwd_graph = _plan_backward_graph(cfg, cudnn_handle, *_packed_capacities(cfg)) if cfg.is_train else None
 
     rng_data_gen = torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed)
-    allocs, tensors, _, _ = allocate_tensors(cfg, rng_data_gen, perf=perf)
+    allocs, tensors, max_t_q, max_t_kv = allocate_tensors(cfg, rng_data_gen, perf=perf)
     if tensor_initializer is not None:
         tensor_initializer(tensors, rng_data_gen)
 
-    fwd_pack = _forward_pack(cfg, tensors)
-    bwd_pack = _backward_pack(cfg, tensors) if cfg.is_train else None
+    if early:
+        fwd_pack = _forward_pack(cfg, tensors)
+        bwd_pack = _backward_pack(cfg, tensors) if cfg.is_train else None
+    else:
+        fwd_graph, fwd_pack = create_forward_graph(cfg, tensors, cudnn_handle, plan_hook=plan_hook)
+        bwd_graph, bwd_pack = create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv) if cfg.is_train else (None, None)
 
     execute_graph(fwd_graph, fwd_pack, allocs, tensors, cudnn_handle, request, label="Forward")
 

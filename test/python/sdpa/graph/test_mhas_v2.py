@@ -20,6 +20,7 @@ from datetime import datetime
 from sdpa.random_config import (
     ExecConfig,
     generate_test_seeds,
+    mhas_random_fraction,
     RandomizationContext,
     RandomBatchSize,
     RandomBlockSize,
@@ -53,9 +54,7 @@ class TestSM90ZeroKVCompatibility:
 def _random_cases(num_tests, rng_seed, *, extra_l0=None, witnesses=()):
     # The geometry hashes the whole tuple, including the original draw count.
     seeds = generate_test_seeds(num_tests=num_tests, rng_seed=rng_seed)
-    fraction = float(os.environ.get("MHAS_RANDOM_FRACTION", "1"))
-    if not 0 < fraction <= 1:
-        raise ValueError("MHAS_RANDOM_FRACTION must be in (0, 1]")
+    fraction = mhas_random_fraction()
     compact = (
         extra_l0 is not None
         and not int(os.environ.get("MHAS_NUM_TESTS", "0"))

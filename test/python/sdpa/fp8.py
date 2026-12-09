@@ -29,7 +29,7 @@ from .helpers import (
     profile_execution,
     note_frost_routing,
 )
-from .random_config import packed_token_capacity
+from .random_config import mhas_random_fraction, packed_token_capacity
 from .fp16 import _apply_plan_pin, _first_visible_keys, kv_packed
 
 # fmt: off
@@ -932,25 +932,26 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         max_t_q = getattr(cfg, "total_q", None) or packed_token_capacity(seq_len_q_list)
         max_t_kv = getattr(cfg, "total_kv", None) or packed_token_capacity(seq_len_kv_list)
 
-    # Build forward graph (always needed)
-    try:
-        graph_fwd = generate_graph_fwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, block_size, is_ragged=is_ragged, generate_stats=generate_stats, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, is_cu_seq_len=is_cu_seq_len, with_ragged_offset_multiplier=with_ragged_offset_multiplier, implementation=cfg.implementation,
-                                       max_total_seq_len_q=max_t_q if (is_ragged and getattr(cfg, "declare_total_seq_len", False)) else None,
-                                       max_total_seq_len_kv=max_t_kv if (is_kv_packed and getattr(cfg, "declare_total_seq_len", False)) else None,
-                                       o_block_scale=o_block_scale, softmax_precision=softmax_precision)
-        graph_fwd.validate()
-        graph_fwd.build_operation_graph()
-        graph_fwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        _apply_plan_pin(graph_fwd, cfg)  # ExecConfig.plan_pin (shared with the f16 harness): an explicit backend / FROST knob-set selection, strict
-        graph_fwd.check_support()
-        graph_fwd.build_plans()
-        note_frost_routing(graph_fwd, label="fp8-fwd")
-    except cudnn.cudnnGraphNotSupportedError as e:
-        pytest.skip(f"unsupported forward graph: {e}")
-    except Exception as e:
-        pytest.fail(f"Error building forward graph: {e}")
+    def plan_forward():
+        try:
+            graph_fwd = generate_graph_fwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, block_size, is_ragged=is_ragged, generate_stats=generate_stats, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, is_cu_seq_len=is_cu_seq_len, with_ragged_offset_multiplier=with_ragged_offset_multiplier, implementation=cfg.implementation,
+                                           max_total_seq_len_q=max_t_q if (is_ragged and getattr(cfg, "declare_total_seq_len", False)) else None,
+                                           max_total_seq_len_kv=max_t_kv if (is_kv_packed and getattr(cfg, "declare_total_seq_len", False)) else None,
+                                           o_block_scale=o_block_scale, softmax_precision=softmax_precision)
+            graph_fwd.validate()
+            graph_fwd.build_operation_graph()
+            graph_fwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            _apply_plan_pin(graph_fwd, cfg)  # ExecConfig.plan_pin (shared with the f16 harness): an explicit backend / FROST knob-set selection, strict
+            graph_fwd.check_support()
+            graph_fwd.build_plans()
+            note_frost_routing(graph_fwd, label="fp8-fwd")
+        except cudnn.cudnnGraphNotSupportedError as e:
+            pytest.skip(f"unsupported forward graph: {e}")
+        except Exception as e:
+            pytest.fail(f"Error building forward graph: {e}")
+        return graph_fwd
 
-    if not cfg.is_infer:
+    def plan_backward():
         try:
             graph_bwd = generate_graph_bwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, deterministic, is_ragged=is_ragged, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, with_ragged_offset_multiplier=with_ragged_offset_multiplier,
                                                  max_total_seq_len_q=max_t_q if (is_ragged and cfg.declare_total_seq_len) else None,
@@ -965,6 +966,13 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
             pytest.skip(f"unsupported backward graph: {e}")
         except Exception as e:
             pytest.fail(f"Error building backward graph: {e}")
+        return graph_bwd
+
+    # Full runs check the forward output even when backward will decline.
+    early = mhas_random_fraction() < 1
+    if early:
+        graph_fwd = plan_forward()
+    graph_bwd = plan_backward() if early and not cfg.is_infer else None
 
     if is_ragged:
         seq_len_q_gpu = torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda").view(-1)
@@ -985,6 +993,9 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         if is_cu_seq_len:
             cu_seq_len_q_gpu = prefix_sum(seq_len_q_gpu).to(torch.int32).view(-1)
             cu_seq_len_kv_gpu = prefix_sum(seq_len_kv_gpu).to(torch.int32).view(-1)
+
+    if not early:
+        graph_fwd = plan_forward()
 
     rng_data = torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed)
 
@@ -1301,6 +1312,9 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         dK_scale_gpu = torch.tensor([get_fp8_scale_factor(dK_amax, torch_otype)], dtype=torch.float, device="cuda")
         dV_scale_gpu = torch.tensor([get_fp8_scale_factor(dV_amax, torch_otype)], dtype=torch.float, device="cuda")
         dP_scale_gpu = torch.tensor([get_fp8_scale_factor(dP_amax, torch_otype)], dtype=torch.float, device="cuda")
+
+        if graph_bwd is None:
+            graph_bwd = plan_backward()
 
         if is_ragged:
             dO_gpu = convert_uniform_to_packed(torch.einsum("bshd->bhsd", dO_fp8), torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda"), max_t_q, origins=origins.get("o"))

@@ -21,6 +21,7 @@ from .helpers import (
     ragged_live_rows,
 )
 from .mxfp8_ref import compute_ref, compute_ref_backward
+from .random_config import mhas_random_fraction
 from .fp8 import BACKEND_AMAX_O_ISSUE, assert_amax_o, assert_close_fp8_grad, block_scaled_o_sf_dims, p_code_step
 from .fp16 import _apply_plan_pin, _first_visible_keys
 from .softmax_knobs import LN2, prefold_factor
@@ -1113,7 +1114,7 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
             pytest.skip(f"MXFP8 SDPA not supported (at finalize): {e}")
         pytest.fail(f"Error building MXFP8 SDPA graph: {e}")
 
-    if not cfg.is_infer:
+    def plan_backward():
         # Build backward graph
         try:
             graph_bwd = generate_graph_bwd(
@@ -1139,6 +1140,10 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
             if "CUDNN_STATUS_NOT_SUPPORTED" in str(e):
                 pytest.skip(f"MXFP8 SDPA not supported (at finalize): {e}")
             pytest.fail(f"Error building MXFP8 SDPA graph: {e}")
+        return graph_bwd
+
+    # Full runs check the forward output even when backward will decline.
+    graph_bwd = plan_backward() if not cfg.is_infer and mhas_random_fraction() < 1 else None
 
     rng_data = torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed)
     q_f32 = torch.empty(b, h_q, s_qo, d_qk, dtype=torch.float32, device="cuda")
@@ -1390,6 +1395,9 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
         dO_fp8_d, sf_dO_d_ref, sf_dO_d_swizzle, dO_fp8_s, sf_dO_s_ref, sf_dO_s_swizzle = quantize_to_mxfp8(dO_f32, b, h_q, s_qo, d_vo, block_size, torch_itype, with_ref=not perf)
 
         dO_f16 = dO_f32.to(torch.bfloat16)
+
+        if graph_bwd is None:
+            graph_bwd = plan_backward()
 
         # Allocate backward output tensors
         dQ_gpu = torch.empty(b, h_q, s_qo, d_qk, dtype=torch_otype, device="cuda")
