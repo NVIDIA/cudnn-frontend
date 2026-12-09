@@ -1424,8 +1424,8 @@ class SdpaFwdDsl(APIBase):
         if nvfp4_v_sf_swizzled and not isinstance(self, SdpaFwdDslSm100):
             raise NotImplementedError("NVFP4 K/V (nvfp4_v_sf_swizzled) is served by the SM100 single-Q body")
         self.nvfp4_v_sf_swizzled = bool(nvfp4_v_sf_swizzled)
-        if kv_scale_th and not isinstance(self, SdpaFwdDslSm100):
-            raise NotImplementedError("per-key K / V scales (kv_scale_th) are served by the SM100 single-Q body over FP8 K/V")
+        if kv_scale_th and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100)):
+            raise NotImplementedError("per-key K / V scales (kv_scale_th) are served by the SM100 single-Q and SM90 batch-invariant bodies over FP8 K/V")
         self.kv_scale_th = bool(kv_scale_th)
         self.split_kv_runtime = bool(split_kv_runtime)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
@@ -6363,6 +6363,10 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 "FP8 K/V outside the batch-invariant 64/64 placement at head dims up to 128 (paged: pages of at least 8)",
             ),
             (self.o_scale and not self._mixed_fp8_kv, "o_scale (descale_v) without FP8 K/V"),
+            (
+                self.kv_scale_th and (not self._mixed_fp8_kv or self.o_scale or (self.thd and not self.paged)),
+                "per-key K / V scales outside FP8 K/V over dense or paged K/V (no ragged K/V addressing, no per-tensor descale_v)",
+            ),
             (self.kv_mask_desc is not None, "a per-key kv_mask"),
             (
                 (self.score_max_desc is not None or self.score_sum_exp_desc is not None) and not self.thd,
@@ -6591,6 +6595,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             batch_invariant=self.batch_invariant,
             dtype_kv=_SM100_DTYPE_QKV_CODE[self.k_desc.dtype] if self._mixed_fp8_kv else -1,
             o_scale=self.o_scale,
+            kv_scale_th=self.kv_scale_th,
         )
         self._native_d64 = selected_kernel.native_d64 if selected_kernel is not None else False
         if selected_kernel is None and (d_qk, d_v) == (64, 64) and not self.paged:

@@ -704,6 +704,9 @@ class TemplateParams:
     # its one rounding.
     dtype_kv: int = -1
     o_scale: bool = False
+    # FP8 K/V with FP32 per-(token, KV head) scales (descale_k / descale_v shaped like K / V with D -> 1), appended:
+    # the softmax scales each key's score and PV operand. Not with o_scale; dense or paged K/V.
+    kv_scale_th: bool = False
 
 
 # The measured whole-group band: MTP graphs (declared S_q 2-16, a THD envelope included) with equal Q/K and V head dims,
@@ -873,6 +876,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         raise ValueError(f"{name} dtype_kv must be -1 (Q/K/V dtype), DTYPE_E4M3 or DTYPE_E5M2")
     if params.o_scale and params.dtype_kv == -1:
         raise ValueError(f"{name} o_scale is the V descale of FP8 K/V")
+    if params.kv_scale_th and (params.dtype_kv == -1 or params.o_scale or (params.thd_varlen and params.page_size == 0)):
+        raise ValueError(f"{name} kv_scale_th needs FP8 K/V without o_scale over dense or paged K/V")
     if params.dtype_kv != -1 and (flavor != D512_FLAVOR or not params.batch_invariant or params.head_tile != 128 or 0 < params.page_size < 8):
         raise ValueError(f"{name} FP8 K/V runs on the batch-invariant three-warpgroup body at head tile 128 (paged: pages of at least 8)")
     if params.qh_per_kh < 1 or (params.pack_gqa and pack_group(params.qh_per_kh, params.pack_whole, tile_m) in (0, 1) and params.qh_per_kh != 1):
