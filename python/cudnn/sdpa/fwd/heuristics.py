@@ -2658,6 +2658,7 @@ def _sm120_thd_packed(caps: Capabilities, facts) -> bool:
     return (
         (facts.d_qk, facts.d_v) in caps.thd_pack_gqa_d_shapes
         and group > 1
+        and pack_gqa_supported(facts.h_q, facts.h_kv, 128, requires_divisible=False)
         and facts.s_q <= _SM120_THD_PACK_MAX_SQ
         and facts.window_left is None
         and not facts.has_sink

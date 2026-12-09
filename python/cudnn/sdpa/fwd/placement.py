@@ -693,6 +693,7 @@ from typing import Optional
 
 import cudnn
 
+from .config_common import pack_gqa_supported
 from .engines import (
     Capabilities,
     _selected_d_shape,
@@ -829,7 +830,10 @@ SM120_PAGED_THD_PACK_WIDE_MIN_UNITS = 128  # ... and this many packed units
 
 def _sm120_paged_thd_packed_lead(facts) -> bool:
     """Whether a plain short GQA THD graph leads on the packed general tile (module docstring)."""
-    if facts.window_left is not None or facts.has_sink or not facts.h_kv or facts.h_q % facts.h_kv or facts.h_q == facts.h_kv:
+    if facts.window_left is not None or facts.has_sink or facts.h_q == facts.h_kv:
+        return False
+    # The lead is the packed plan's: a group the tile cannot hold has none.
+    if not pack_gqa_supported(facts.h_q, facts.h_kv, SM120_PAGED_THD_Q_TILE, requires_divisible=False):
         return False
     group = facts.h_q // facts.h_kv
     units = facts.b * facts.h_kv * -(-facts.s_q * group // SM120_PAGED_THD_Q_TILE)

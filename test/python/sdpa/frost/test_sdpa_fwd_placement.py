@@ -818,6 +818,8 @@ def test_sm120_paged_thd_packed_placement_properties():
                 assert not led or lead(sms=376, **cell), f"{where} b{b}: a bigger GPU trails"
                 if led and s_kv == 512:
                     assert lead(**{**cell, "s_kv": 65536}), f"{where} b{b}: a longer cache trails"
+    for (h_q, h_kv), q, b in itertools.product(((129, 1), (192, 1), (512, 2)), (2, 16, 32), batches):
+        assert not lead(s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=2048, d_qk=128, d_v=128), f"h{h_q}/{h_kv} q{q} b{b}: leads with no packed plan"
     big = dict(s_q=16, b=64, h_kv=8, s_kv=4096)
     assert not lead(h_q=8, d_qk=128, d_v=128, **big), "MHA leads a packed D128 cell"
     assert lead(h_q=32, d_qk=128, d_v=128, **big) and lead(h_q=64, d_qk=64, d_v=64, **big), "no packed lead at all"
