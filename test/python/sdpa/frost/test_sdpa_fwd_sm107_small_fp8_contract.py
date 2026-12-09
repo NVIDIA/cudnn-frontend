@@ -157,6 +157,16 @@ def test_paged_windowed_decode_takes_swap_unsplit(b, window):
     assert split == 1, split
 
 
+@pytest.mark.parametrize("b", [1, 4, 64])
+@pytest.mark.parametrize("s_kv", [8192, 131072])
+def test_paged_top_left_causal_decode_runs_unsplit(b, s_kv):
+    """Under top-left causal a single-token decode sees one key whatever the cache holds: nothing to split."""
+    f = replace(_paged_decode(b, s_kv), causal=True, bottom_right=False)
+    for replay in (False, True):
+        assert _lead(replace(f, cuda_graph_replay=replay))[1] == 1, replay
+    assert _lead(_paged_decode(b, s_kv))[1] > 1  # the same cache under bottom-right causal or no mask splits
+
+
 @pytest.mark.parametrize("s_kv", [8192, 32768, 131072])
 def test_paged_full_cache_split_does_not_grow_with_batch(s_kv):
     """On the full cache a smaller launch splits at least as deep as a larger one, and a long cache at batch 1 splits."""

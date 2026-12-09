@@ -3161,8 +3161,9 @@ def _sm100_fp8_paged_d64_swap_split(caps: Capabilities, facts, pack_g: int, cga:
 # each unit streams a quarter of the d256 tile's bytes per KV tile, and an SM keeps two of its CTAs resident.
 SM107_FP8_SWAP_AB_STREAM_BYTES = 0.25
 SM107_FP8_SWAP_AB_RESIDENT_CTAS = 2
-# A window walk of at most this many KV tiles (a 1024-key window) runs unsplit: the split's combine costs more than it saves.
-SM107_FP8_SWAP_AB_WINDOW_UNSPLIT_MAX_TILES = 9
+# A masked walk (window or top-left causal) of at most this many KV tiles (a 1024-key window) runs unsplit: the split's combine
+# costs more than it saves.
+SM107_FP8_SWAP_AB_SHORT_WALK_MAX_TILES = 9
 
 
 def _sm107_fp8_paged_swap_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
@@ -3474,8 +3475,13 @@ def _split_points(
         # machine. The shared wave model priced it as the multi-Q launch over the whole cache.
         units = facts.b * (facts.h_q // swap_pack_g)
         kv_tiles = _swa_kv_tiles(facts, token_span=facts.s_q, tile_n=128)
-        # A short window walk, or a launch that already has a unit on every SM, has nothing for a split to save.
-        if (facts.window_left is not None and kv_tiles <= SM107_FP8_SWAP_AB_WINDOW_UNSPLIT_MAX_TILES) or units >= sm_count:
+        top_left = facts.causal and not facts.bottom_right
+        if top_left:
+            # the last row sees keys 0..s_q-1 (and the widened band), whatever the cache holds
+            kv_tiles = min(kv_tiles, _ceil_div(facts.s_q + (facts.right_bound if facts.right_band_widening else 0), 128))
+        # A short masked walk, or a launch that already has a unit on every SM, has nothing for a split to save.
+        masked = facts.window_left is not None or top_left
+        if (masked and kv_tiles <= SM107_FP8_SWAP_AB_SHORT_WALK_MAX_TILES) or units >= sm_count:
             return [no_split]
         geometry = dict(
             units=units,
