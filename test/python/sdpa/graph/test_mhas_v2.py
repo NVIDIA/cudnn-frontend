@@ -6210,7 +6210,9 @@ def test_repro(env_info, request, cudnn_handle):
     # pin names a position in a list that depends on the opt-in, so it restores the recorded opt-in either way.
     pin = cfg.cfg.plan_pin if isinstance(cfg.cfg.plan_pin, dict) else {}
     lever_case = lever_case or pin.get("engine", "backend") != "backend"
-    frost_opt_in = bool(pin["frost"]) if "index" in pin else (True if lever_case else None)
+    frost_opt_in = pin.get("frost") if "index" in pin else None  # a hand index pin may omit it: keep the ambient
+    if frost_opt_in is None and lever_case:
+        frost_opt_in = True
     try:
         with pytest.MonkeyPatch.context() as mp:
             if frost_opt_in:

@@ -297,6 +297,16 @@ def execute_forward(graph, pack, workspace, handle):
             state.results.append("no output buffer identified in the variant pack")
             graph.execute(pack, workspace, handle=handle)
             return
+        graph.execute(pack, workspace, handle=handle)
+        torch.cuda.synchronize()
+        ref = _eager_reference(graph, pack, outs, workspace, handle)
+        if all(torch.equal(_bytes(ref[u]), _bytes(_poisoned_like(ref[u]))) for u in outs):
+            state.results.append("skipped: the eager execute wrote no output element")
+            return
+        if getattr(graph, "selected_engine", None) is None:
+            # Before the rebound inputs are copied in: the recorded buffers still hold the first run's inputs, so an
+            # update that leaves one input pointer stale reads different values.
+            state.results += _backend_update_cuda_graph(state.graph, state.pack, state.workspace, handle, pack, ref, outs)
         for u, t in mine.items():
             if u in outs:
                 _poison(theirs[u])
@@ -304,15 +314,7 @@ def execute_forward(graph, pack, workspace, handle):
                 theirs[u].copy_(t)
         state.captured.replay()
         torch.cuda.synchronize()
-        graph.execute(pack, workspace, handle=handle)
-        torch.cuda.synchronize()
-        ref = _eager_reference(graph, pack, outs, workspace, handle)
-        if all(torch.equal(_bytes(ref[u]), _bytes(_poisoned_like(ref[u]))) for u in outs):
-            state.results.append("skipped: the eager execute wrote no output element")
-            return
         state.results += _compare("replay", theirs, ref, outs)
-        if getattr(graph, "selected_engine", None) is None:
-            state.results += _backend_update_cuda_graph(state.graph, state.pack, state.workspace, handle, pack, ref, outs)
         state.results.append("compared")
         return
     graph.execute(pack, workspace, handle=handle)
