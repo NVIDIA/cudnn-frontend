@@ -65,6 +65,20 @@ On the [cuLA #140 packs](https://github.com/inclusionAI/cuLA/blob/8ceeabdedbac76
 
 The four-long-document pack moved 89,480 rows with this assignment. The same score and migration threshold that previously retained contiguous now admit the lower-traffic layout.
 
+## Paired timing of identical layouts
+
+Three B300 CP8 cases originally measured 3–6% slower under auto despite choosing the same layout as a fixed policy. The follow-up used the same merged Python source (PR head `4fee05191`, develop `d82323e64`), one fast domain, BF16 H64/D128, ratio 4 and Top-K 512. On every rank, the plans had identical routing, permutations, key rows, native windows and scratch requirements.
+
+| Scope | Document lengths (tokens) | Layout from both policies | Fixed P50 (ms) | Auto P50 (ms) | Auto latency change |
+| --- | --- | --- | ---: | ---: | ---: |
+| Selection forward | 24,576 | contiguous | 0.3811 | 0.3819 | +0.22% |
+| Selection forward | 524,288 | zigzag | 74.9950 | 74.9472 | -0.06% |
+| Four-layer forward/backward | 516, 512 | contiguous | 11.6775 | 11.6409 | -0.31% |
+
+Each case used the same activations and scratch for both plans. After warm-up, each of 20 rounds ran the fixed plan twice (F0, F1) and the auto plan twice (A0, A1). Each label occupied each execution position five times. The two labels for each plan also serve as a same-object timing control. Each timed call used synchronized wall time on the slowest rank. Each policy’s P50 is the median of its 40 calls, excluding preparation. The [per-round timings and execution order](results/selection_cp_b300_cp8_matched_layout.csv) give the inputs to these medians.
+
+With balanced order, the three auto medians were within 0.32% of their fixed equivalents. The original gaps did not repeat systematically, so these cases do not justify changing the migration thresholds.
+
 ## Reproduction
 
 Use `bench_selection_cp_layouts.py` with one `--lengths` list per pack. The benchmark uses shared activations and caller-owned output and scratch, warms each layout, rotates the order, synchronizes every forward, and reports the median of the per-iteration maximum over ranks. The selection measurements exclude preparation, pooling, key gather, attention and backward. If a fixed zigzag exceeds the production destination-row cap, the benchmark records the skipped mode and continues timing the feasible layouts. For example, eight four-token documents on CP8 send all 32 zigzag rows to one rank against a cap of eight. The benchmark prints preparation separately. The first preparation in a fresh process can include device initialization.
