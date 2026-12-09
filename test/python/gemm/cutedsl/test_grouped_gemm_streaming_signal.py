@@ -265,7 +265,10 @@ def test_signal_consumer_waits_for_producer(glu, routing, order):
 
 
 _TOPOLOGY_CHILD_ENV = "CUDNN_STREAMING_PDL_TOPOLOGY_CHILD"
-TOPOLOGY_TIMEOUT_S = 60
+# A healthy child ends on its own, so its deadline only has to clear cold compiles; the misuse arm is killed at the short one.
+HEALTHY_TIMEOUT_S = 600
+DEADLOCK_TIMEOUT_S = 60
+CHAIN_ENQUEUED = "streaming-pdl-chain-enqueued"
 
 
 def _dependent_behind_streaming_gemm(producer_is_pdl_primary):
@@ -324,15 +327,16 @@ def _dependent_behind_streaming_gemm(producer_is_pdl_primary):
     with torch.cuda.stream(gemm_stream):
         launch()
         dependent(dependent_src, dependent_dst)
+    print(CHAIN_ENQUEUED, flush=True)
     torch.cuda.synchronize()
     valid = valid_rows(problem)
     assert torch.equal(c[:valid], stock_c[:valid])
     assert torch.equal(d[:valid], stock_d[:valid])
 
 
-def _topology_in_child(request):
+def _topology_in_child(request, timeout):
     """Run this test in a child pytest in its own session; returns (killed, seconds, output).  A child alive after
-    TOPOLOGY_TIMEOUT_S is SIGKILLed with its process group; this process never touches the child's context.  Then a
+    ``timeout`` seconds is SIGKILLed with its process group; this process never touches the child's context.  Then a
     small op on this process's device shows the device usable."""
     import importlib.util
     import os
@@ -343,13 +347,13 @@ def _topology_in_child(request):
     from pathlib import Path
 
     cmd = [sys.executable, "-u", "-m", "pytest", f"{Path(__file__).resolve()}::{request.node.name}"]
-    cmd += [*(["-n0"] if importlib.util.find_spec("xdist") else []), "-o", "addopts=", "-p", "no:cacheprovider", "-q"]
+    cmd += [*(["-n0"] if importlib.util.find_spec("xdist") else []), "-o", "addopts=", "-p", "no:cacheprovider", "-q", "-s"]
     start = time.monotonic()
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, **{_TOPOLOGY_CHILD_ENV: "1"}), start_new_session=True
     )
     try:
-        out, _ = proc.communicate(timeout=TOPOLOGY_TIMEOUT_S)
+        out, _ = proc.communicate(timeout=timeout)
         killed = False
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -370,7 +374,7 @@ def test_dependent_launch_leaves_the_producer_its_sms(request):
     if os.environ.get(_TOPOLOGY_CHILD_ENV) == "1":
         _dependent_behind_streaming_gemm(producer_is_pdl_primary=False)
         return
-    killed, seconds, out = _topology_in_child(request)
+    killed, seconds, out = _topology_in_child(request, HEALTHY_TIMEOUT_S)
     assert not killed, f"deadlock: child killed after {seconds:.0f} s\n{out[-4000:]}"
     assert "1 passed" in out, out[-8000:]
 
@@ -383,7 +387,8 @@ def test_entry_release_with_a_cross_stream_producer_deadlocks(request):
     if os.environ.get(_TOPOLOGY_CHILD_ENV) == "1":
         _dependent_behind_streaming_gemm(producer_is_pdl_primary=True)
         return
-    killed, seconds, out = _topology_in_child(request)
+    killed, seconds, out = _topology_in_child(request, DEADLOCK_TIMEOUT_S)
+    assert CHAIN_ENQUEUED in out, f"the child was killed before it enqueued the chain (compile time?)\n{out[-4000:]}"
     assert killed, f"the deadlock did not reproduce: the child ended after {seconds:.0f} s\n{out[-4000:]}"
 
 
