@@ -4393,7 +4393,8 @@ def _sm100_fp8_live16_one_wave(facts, rows: int) -> bool:
 
 
 def _sm100_fp8_d128_swap_ab_route(facts, shape, cga: int, rows: int) -> bool:
-    """The automatic cc 10.0 paged D128 swap-AB decode route: the packed query rows fit the live columns on a CGA1 candidate."""
+    """The automatic cc 10.0 paged D128 swap-AB decode route: the packed query rows fit the live columns on a CGA1 candidate (eight, or
+    sixteen without a window outside the one-wave band)."""
     from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
 
     return (
@@ -4405,6 +4406,8 @@ def _sm100_fp8_d128_swap_ab_route(facts, shape, cga: int, rows: int) -> bool:
         and 0 < facts.s_q <= rows
         and rows % facts.s_q == 0
         and d128_live_columns(facts.s_q, rows // facts.s_q, facts.device_cc) > 0
+        # sixteen live columns were measured on full caches; a windowed graph past eight rows keeps its unpacked or dual-KV plan
+        and (rows <= 8 or facts.window_left is None)
         and not _sm100_fp8_live16_one_wave(facts, rows)
         and facts.b <= 65535
         and _sm100_fp8_swap_ab_semantics(facts)
