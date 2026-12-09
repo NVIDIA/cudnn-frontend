@@ -773,7 +773,8 @@ def test_sdpa_fwd_paged_thd_prefill_frost_sm120_L0(env_info, test_no, request, c
     with RandomizationContext(
         batches=RandomBatchSize(min=1, max=8, with_high_probability=[1, 4]),
         s_q_s_kv = RandomSequenceLength(s_q_min=2, s_q_max=1024, s_kv_min=16, s_kv_max=4096, s_q_distribution={"s_q=1":0, "s_q=s_kv":2, "s_q=random":3}),
-        d_qk_d_v=RandomHiddenDimSize(d_qk_min=64, d_qk_max=128, d_v_min=64, d_v_max=128, head_dim_distribution={"d_qk=d_v":3, "d_qk=random":1}, with_high_probability=[(64, 64), (128, 128)]),
+        # Through 240: (256, 256) tiles belong to the D256 engine, not the pinned general tile.
+        d_qk_d_v=RandomHiddenDimSize(d_qk_min=64, d_qk_max=240, d_v_min=64, d_v_max=240, head_dim_distribution={"d_qk=d_v":3, "d_qk=random":1}, with_high_probability=[(64, 64), (128, 128), (192, 128), (192, 192)]),
         head_count=RandomChoice({(64, 8, 8) : 2, (32, 8, 8) : 1, (8, 1, 1) : 1, (16, 16, 16) : 1}),
         data_type=RandomChoice({torch.float16 : 1, torch.bfloat16 : 2}),
         with_sliding_mask=SlidingWindowMaskGenerator(causal=3, left_window_only=1, no_mask=1),
