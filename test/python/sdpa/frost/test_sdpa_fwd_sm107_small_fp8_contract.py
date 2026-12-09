@@ -219,10 +219,11 @@ def test_top_left_decode_plan_order_offers_swap_ab_unsplit(monkeypatch, mask, re
     assert 1 < bottom_right[0] < bottom_right[1], bottom_right
 
 
-@pytest.mark.parametrize("b", [24, 48, 96, 160])
-def test_paged_short_cache_decode_runs_unsplit_under_replay(b):
+@pytest.mark.parametrize("b,h_kv,s_kv", [(24, 1, 1024), (48, 1, 1024), (96, 1, 1024), (160, 1, 1024), (64, 1, 2048), (16, 4, 2048)])
+def test_paged_short_cache_decode_runs_unsplit_under_replay(b, h_kv, s_kv):
     """A cache of a few KV tiles runs unsplit even in a captured graph: the combine's fixed cost outweighs the split."""
-    assert _lead(replace(_paged_decode(b, 1024), cuda_graph_replay=True)) == (swap.Geometry(d_flavor=128), 1)
+    f = replace(_paged_decode(b, s_kv), h_q=8 * h_kv, h_kv=h_kv, cuda_graph_replay=True)
+    assert _lead(f) == (swap.Geometry(d_flavor=128), 1)
 
 
 @pytest.mark.parametrize("s_kv", [8192, 32768, 131072])
