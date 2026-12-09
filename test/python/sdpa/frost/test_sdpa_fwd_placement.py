@@ -604,6 +604,9 @@ def test_sm107_fp8_paged_d128_q1_placement_structure():
     longest = tiers[-1][0]
     assert [place(u, longest + 1) for u in (1, sms - 1)] == [L, L]
     assert [place(u, tiers[0][0], window_left=511) for u in (1, sms - 1)] == [L, L]
+    for keys, few in tiers:
+        # a bottom-right window as wide as the cache, or wider, walks the full cache
+        assert [place(few, keys, window_left=w) for w in (keys - 1, 2 * keys, keys - 2)] == [T, T, L], (keys, few)
     assert [place(sms - 1, 4 * longest, group=g) for g in (1, lo - 1, lo, hi, hi * 2)] == [T, T, L, L, T]
     for units, s_kv in ((sms - 1, longest), (sms - 1, 4 * longest), (1, tiers[0][0])):
         assert place(units, s_kv, has_sink=True) == place(units, s_kv), (units, s_kv)
