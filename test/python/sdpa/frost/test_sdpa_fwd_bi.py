@@ -2316,7 +2316,7 @@ def _paged_thd_graph(fmt, monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the device-chosen THD split count is served on SM100 / SM103")
+@pytest.mark.skipif(_SM not in (100, 103), reason="the device-chosen THD split count is served on SM100 / SM103")
 @pytest.mark.parametrize("fmt", ["fp8", "fp8_per_key", "nvfp4"])
 def test_device_split_count_declined_for_kv_side_scales(fmt, monkeypatch):
     """SPLIT_KV_RUNTIME (the THD split count chosen on the device) serves paged D128 THD over FP8 K/V with per-tensor
@@ -2343,7 +2343,7 @@ def test_device_split_count_declined_for_kv_side_scales(fmt, monkeypatch):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the packed THD split over low-bit K/V is served on SM100 / SM103")
+@pytest.mark.skipif(_SM not in (100, 103), reason="the packed THD split over low-bit K/V is served on SM100 / SM103")
 @pytest.mark.parametrize("fmt", ["fp8_per_key", "nvfp4"])
 def test_kv_side_scales_packed_thd_split_numerics(fmt):
     """Without the note, long paged D128 THD prefixes over NVFP4 or per-key-scale K/V take the packed THD split with a
