@@ -5,7 +5,9 @@
 # Adapted for the cuDNN Frontend compiler and launcher from FlashInfer's
 # blocks/ and fixup.py in flashinfer/gemm/batch_invariant/ (e2d163fb3d46).
 
-"""BF16 forward GEMM with fixed K16 arithmetic and an optional column bias."""
+"""BF16 forward GEMM with fixed K16 arithmetic, an optional column bias and a BF16 or FP32 output.
+
+The FP32 output is the value the BF16 output rounds: the same schedule and fold, with the final conversion omitted."""
 
 from dataclasses import dataclass
 
@@ -19,17 +21,19 @@ from cudnn.frost.device import device_context
 
 from ._fixup import reduce_partials
 from ._quantized.kernel import BiasedBlockGemm, BlockGemm
+from ._quantized.operands import OUT_DT
 from ._schedule import select_schedule
 
 
 class _Gemm:
-    def __init__(self, b_major, chunks, biased, knobs):
+    def __init__(self, b_major, chunks, biased, knobs, out_fmt):
         self.b_major = b_major
         self.chunks = chunks
         self.biased = biased
+        self.out_dtype = OUT_DT[out_fmt]
         self.workspace_split = chunks > 1 and not knobs.cta_chunks
         body = BiasedBlockGemm if biased and not self.workspace_split else BlockGemm
-        self.body = body(knobs, "bf16", "f32" if self.workspace_split else "bf16", cta_chunks=knobs.cta_chunks)
+        self.body = body(knobs, "bf16", "f32" if self.workspace_split else out_fmt, cta_chunks=knobs.cta_chunks)
 
     @cute.jit
     def __call__(
@@ -64,7 +68,7 @@ class _Gemm:
             cute.make_layout((n, kc, chunks), stride=b_strides),
         )
         out = cute.make_tensor(
-            cute.make_ptr(BFloat16, out_addr, cute.AddressSpace.gmem, assumed_align=16),
+            cute.make_ptr(self.out_dtype, out_addr, cute.AddressSpace.gmem, assumed_align=16),
             cute.make_layout((m, n, 1), stride=(n_stride, 1, 0)),
         )
         bias = None
@@ -91,12 +95,12 @@ class _Compiled:
         self.launch(a, b, out, bias or 0, workspace or 0, *self.args, cuda.CUstream(stream))
 
 
-def build(m, n, k, lda, b_major, bias, device):
+def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16"):
     cfg = select_schedule(m, n, k, b_major, device)
     knobs, chunks = cfg.knobs, cfg.chunks
     with device_context(device):
         launch = compile_cached(
-            _Gemm(b_major, chunks, bias, knobs),
+            _Gemm(b_major, chunks, bias, knobs, out_fmt),
             *([Int64(0)] * 5),
             Int32(0),
             Int32(0),
@@ -104,7 +108,7 @@ def build(m, n, k, lda, b_major, bias, device):
             Int64(0),
             Int32(0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
-            cache_key=f"batch_invariant_persistent_bf16_v2_{b_major}_{chunks}_{int(bias)}_{knobs}",
+            cache_key=f"batch_invariant_persistent_bf16_v2_{b_major}_{chunks}_{int(bias)}_{knobs}" + ("" if out_fmt == "bf16" else f"_{out_fmt}"),
             symbol="batch_invariant_gemm_bf16",
             options="--enable-tvm-ffi",
         )
