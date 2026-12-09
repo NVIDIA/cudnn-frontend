@@ -13,7 +13,7 @@ import torch
 
 import cudnn
 from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell, select_engine
-from pdl_hazards import dump_ptx, s1_violations, s3_violations, wait_or_exit
+from pdl_hazards import dump_ptx, pdl_lint, wait_or_exit
 from test_sdpa_bwd_dsl_sm107 import _build_graph, _reference64
 
 pytestmark = [pytest.mark.L0, requires_dsl, requires_pre_rubin_blackwell]
@@ -133,8 +133,5 @@ torch.cuda.synchronize()
 
 def test_ptx_waits_before_global_access_and_never_spins_after_release(tmp_path):
     here = pathlib.Path(__file__).resolve().parent
-    ptx = dump_ptx(tmp_path, _PROBE, paths=[here, here.parent.parent])
-    pdl = {name: text for name, text in ptx.items() if "griddepcontrol.wait" in text}
-    assert pdl, f"no PDL kernel among the compiled PTX: {sorted(ptx)}"
-    found = {name: (s1_violations(text), s3_violations(text)) for name, text in pdl.items()}
-    assert not {name: v for name, v in found.items() if v != ([], [])}, "S1 (access before the wait) / S3 (spin after the release)"
+    findings = pdl_lint(dump_ptx(tmp_path, _PROBE, paths=[here, here.parent.parent]))
+    assert not findings, "\n".join(findings)

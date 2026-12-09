@@ -7,8 +7,10 @@ child process compiles.  Not a test module; imported by name (``test/python`` is
 The two lint rules, per ``.entry`` / ``.func`` body of a PTX text:
 
 * S1: no global access (``ld.global`` / ``st.global`` / ``atom.global`` / ``red.global`` / ``cp.async.bulk`` / ``cp.reduce.async.bulk``)
-  and no ``clusterlaunchcontrol`` in front of the body's first ``griddepcontrol.wait``.  Only a body that holds a wait is checked
-  (a kernel launched without PDL needs none).
+  and no ``clusterlaunchcontrol`` in front of the body's first ``griddepcontrol.wait``.
+* S2: every kernel LAUNCHED with PDL holds a ``griddepcontrol.wait``.  Which kernels are PDL launches is not in the PTX: the probe
+  child records it at the DSL's launch op (:func:`dump_ptx`), and :func:`pdl_lint` checks every recorded PDL launch, so a kernel
+  that never waits is a failure, not a body the lint skips.
 * S3: no spin behind a ``griddepcontrol.launch_dependents``: a backward branch whose loop (label to branch) holds an acquire, relaxed
   or volatile global load.  A grid that released its dependents and then waits on another grid's progress can lose the SMs that
   progress needs to the dependents.
@@ -17,11 +19,13 @@ Both read PROGRAM ORDER.  A warp-specialized kernel interleaves its roles in the
 "first" for a role placed after it; the lint catches a role that touches memory ahead of every wait, not every role that skips its
 own.  The device tests (early writer, big dependent) are the check per role."""
 
+import json
 import os
 import re
 import subprocess
 import sys
 import time
+from typing import Dict, List, NamedTuple
 
 _BODY = re.compile(r"^\s*(?:\.visible\s+|\.weak\s+)?\.(?:entry|func)\s+(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)", re.M)
 _GLOBAL = re.compile(r"^\s*(?:@!?%\w+\s+)?(?:ld|st|atom|red)(?:\.\w+)*\.global\b|^\s*(?:@!?%\w+\s+)?cp\.(?:reduce\.)?async\.bulk\b|clusterlaunchcontrol")
@@ -42,16 +46,17 @@ def _bodies(ptx):
 
 
 def s1_violations(ptx):
-    """``[(function, line)]``: the first global access or CLC query in front of the first wait, per function that waits."""
-    found = []
-    for name, lines in _bodies(ptx):
-        wait = next((i for i, ln in enumerate(lines) if "griddepcontrol.wait" in ln), None)
-        if wait is None:
-            continue
-        early = next((ln.strip() for ln in lines[:wait] if _GLOBAL.search(ln)), None)
-        if early is not None:
-            found.append((name, early))
-    return found
+    """``[(function, line)]``: the first global access or CLC query in front of the first wait, per function that waits (which
+    functions must wait is :func:`pdl_lint`'s job)."""
+    return [(name, early) for name, lines in _bodies(ptx) if (early := _early_access(lines)) is not None]
+
+
+def _early_access(lines):
+    """The first global access or CLC query in front of the first wait of one body; ``None`` without either."""
+    wait = next((i for i, ln in enumerate(lines) if "griddepcontrol.wait" in ln), None)
+    if wait is None:
+        return None
+    return next((ln.strip() for ln in lines[:wait] if _GLOBAL.search(ln)), None)
 
 
 def s3_violations(ptx):
@@ -85,22 +90,74 @@ def wait_or_exit(event, seconds, what):
         time.sleep(0.01)
 
 
-def dump_ptx(tmp_path, script, *argv, paths=()):
+# Prepended to every probe: records each kernel the DSL launches and whether the launch carries the PDL attribute (a launch whose
+# use_pdl is not the literal False counts as PDL).  A DSL that moved its launch op fails the import here, never a silent pass.
+_LAUNCH_HOOK = """
+import atexit as _atexit, json as _json, os as _os
+from cutlass.cutlass_dsl.cutlass import CutlassBaseDSL as _DSL
+
+_launch_op = _DSL.cuda_launch_func
+_launched = {}
+
+
+def _recording_launch_op(stream, kernel, *args, use_pdl=False, **kwargs):
+    name = str(kernel).rsplit("@", 1)[-1].strip('"')
+    _launched[name] = _launched.get(name, False) or use_pdl is not False
+    return _launch_op(stream, kernel, *args, use_pdl=use_pdl, **kwargs)
+
+
+_DSL.cuda_launch_func = staticmethod(_recording_launch_op)
+_atexit.register(lambda: open(_os.environ["PDL_LAUNCH_RECORD"], "w").write(_json.dumps(_launched)))
+"""
+
+
+class PtxDump(NamedTuple):
+    ptx: Dict[str, str]  # file name -> PTX text
+    launches: Dict[str, bool]  # kernel symbol -> launched with PDL
+
+
+def dump_ptx(tmp_path, script, *argv, paths=()) -> PtxDump:
     """Run ``script`` (Python source) in a fresh process that keeps the PTX of everything the DSL compiles (the DSL reads its
-    dump settings once, at the first import; the compiled cache is off so nothing is served from disk); returns
-    ``{file name: PTX text}``.  ``paths``: directories the child needs on ``sys.path``."""
+    dump settings once, at the first import; the compiled cache is off so every kernel is traced and launched through the hook)
+    and records which kernels it launches with PDL.  ``paths``: directories the child needs on ``sys.path``."""
     probe = tmp_path / "pdl_ptx_probe.py"  # a file: the DSL preprocessor re-reads kernel source through inspect
-    probe.write_text(script)
+    probe.write_text(_LAUNCH_HOOK + script)
     dump = tmp_path / "dump"
     dump.mkdir()
+    record = tmp_path / "launches.json"
     here = os.path.dirname(os.path.abspath(__file__))
     env = dict(
         os.environ,
         CUTE_DSL_DUMP_DIR=str(dump),
         CUTE_DSL_KEEP="ptx",
         CUDNN_FRONTEND_DISABLE_COMPILED_CACHE="1",
+        PDL_LAUNCH_RECORD=str(record),
         PYTHONPATH=os.pathsep.join([here, *map(str, paths), os.environ.get("PYTHONPATH", "")]),
     )
     proc = subprocess.run([sys.executable, str(probe), *map(str, argv)], capture_output=True, text=True, timeout=1200, env=env, cwd=str(tmp_path))
     assert proc.returncode == 0, f"PTX probe failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-4000:]}"
-    return {p.name: p.read_text() for p in sorted(dump.rglob("*.ptx"))}
+    return PtxDump({p.name: p.read_text() for p in sorted(dump.rglob("*.ptx"))}, json.loads(record.read_text()))
+
+
+def pdl_lint(dump: PtxDump) -> List[str]:
+    """Every rule over a probe's dump; ``[]`` when clean.  S2 and S1 cover every recorded PDL launch, S3 every compiled body.
+    A dump with no PDL launch, or a PDL launch whose body is not in the PTX, is a finding: the lint would otherwise check nothing."""
+    bodies = {}
+    for text in dump.ptx.values():
+        for name, lines in _bodies(text):
+            bodies.setdefault(name, lines)
+    pdl = sorted(name for name, flag in dump.launches.items() if flag)
+    if not pdl:
+        return [f"no PDL launch recorded (launches: {sorted(dump.launches)})"]
+    found = []
+    for name in pdl:
+        body = bodies.get(name)
+        if body is None:
+            found.append(f"{name}: launched with PDL, no PTX body of that name (bodies: {sorted(bodies)})")
+        elif not any("griddepcontrol.wait" in ln for ln in body):
+            found.append(f"{name}: launched with PDL, never executes griddepcontrol.wait (S2)")
+        elif (early := _early_access(body)) is not None:
+            found.append(f"{name}: {early} in front of the first wait (S1)")
+    for text in dump.ptx.values():
+        found += [f"{fn}: spins at {label} after launch_dependents (S3)" for fn, label in s3_violations(text)]
+    return found
