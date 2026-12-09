@@ -511,6 +511,66 @@ Measured on GB300 (SM103), CUDA 13.5, PyTorch 2.15.0a0, CuTe DSL 4.8.0, on `0e21
 rejected). On SM100 the 9 replay and int32 equality cases pass (independent review run, same kernels and tests). On
 Rubin (SM107) the file passes. SM100 dtype rejections are unverified.
 
+### Batch-invariant RMSNorm: PDL, the FP32 sum, a copy of Y, both scale layouts, NVFP4 over 32, 1x128 FP8 (2026-12-09)
+
+Under the `BATCH_INVARIANT` note: `pygraph.rmsnorm(..., enable_pdl=True)`; the residual add with its sum kept virtual
+in FP32 and stored by a `pygraph.identity` (the norm reads the FP32 sum); a `pygraph.identity` of the virtual Y beside
+its quantization (a stored copy of Y in FP32, FP16 or BF16); two `block_scale_quantize` nodes of Y differing only in
+the scale layout (F8_128x4 and linear, one writing the codes); NVFP4 over blocks of 32 (FP4_E2M1 codes, FP8_E4M3
+scales, optional `global_scale`); and `block_scale_quantize(Y, block_size=128)` to FP8_E4M3 codes with FLOAT scales,
+`a = max(amax, 1e-4)`, scale `div.rn(a, 448)`, codes `cvt.rn.satfinite.e4m3(mul.rn(y, div.rn(448, a)))`, by row or by
+column at the row count rounded up to 4 (padding zero). Of the 763 L0 cases of the
+[batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), 223 of them new, 759 passed on SM100 (148 SMs,
+driver 590.47) with goldens compared strictly; 4 skipped where the backend itself rejects the graph without the note
+(the FP32 sum, both layouts, a copy of Y, the 1x128 scales by column), which no frontend engine serves either. The 134
+L1 cases, 47 of them new, passed. The norm graph suites, the FROST GEMM validation, the import boundaries and the
+batch-invariant quantizers (`norm/graph/`, `gemm/frost/test_gemm_python_validate.py`, `core/test_import_boundaries.py`,
+`quantize/batch_invariant/`) passed: 1597 passed, 27 skipped (two GPUs, SM89, a `--repro` case, 16-bit-only
+FlashInfer quantizers, quantizer goldens of other runtimes). The run used cuDNN 9.28.1, CuTe DSL 4.8.1, PyTorch
+2.13.0+cu130 and TVM-FFI 0.1.13.post3. SM103 and SM107 were not run.
+
+Coverage:
+
+- Every determinism check of the RMSNorm and residual add graphs (replays, reordered, duplicated and truncated rows,
+  changed neighbours, training against inference, a row count per placement through overrides, known bytes at
+  H=4096) also ran over the FP32 sum (storing Y, FP8 `div`, NVFP4, MXFP4, MXFP8, both new recipes; BF16 4096 and BF16
+  131072, a cluster row), with NVFP4 over blocks of 32 writing both layouts and a BF16 copy of Y, and with the 1x128
+  recipe by column (BF16 4096, FP32 2048, BF16 128 with rows sharing warps, BF16 131072; with the add, BF16 4096):
+  outputs matched the exact model byte for byte and an FP64 reference within rounding.
+- PDL: the plain, cluster and FP32-sum NVFP4 graphs with the attribute against the exact model; six launches back to
+  back, each normalizing the rows the one before wrote in another row order, eagerly and from a CUDA graph, gave the
+  bytes of the chain without it (with the wait removed and the next launch released at kernel start, the eager chain
+  differed in 823991 of 16777216 bytes); the attribute without the note and a non-bool value are rejected.
+- The FP32 sum: in place (the stored sum over the residual and Y over X); staging (rows read back from shared memory re-add both staged rows),
+  cluster and head-stride placements; FP32 rows keep the rounded class; declines (a stored sum that is not a virtual
+  FP32 sum, stored in another dtype, or by an identity computing in FP16).
+- A copy of Y (an FP32 Y to BF16, FP16 and FP32, a BF16 Y to FP32) equal to the RMSNorm graph storing Y in that dtype,
+  beside block-scaled and FP8 codes; both layouts equal to each single-layout graph, whole buffers and padding
+  included, whichever quantize writes the codes; the residual add with the copy and both layouts over both sums, in
+  place; NVFP4 over blocks of 32 against its CPU model (which matches `ops.nvfp4_quantize_forward` over blocks of 16),
+  with and without the global scale and over global-scale values (L1).
+- The 1x128 recipe: codes and scales by row and by column against the exact model and an FP64 evaluation (each scale
+  within half an FP32 ulp, each code within half its spacing) for BF16 4096, FP32 2048, BF16 128, BF16 384 and BF16
+  65536; boundary blocks (zeros, below 1e-4, subnormals, near the maxima, on the 1e-4 floor, inf, NaN, both, NaNs
+  only, an inf among zeros: a NaN encodes as 0x7F and leaves the scale to the other elements, an infinity makes the
+  scale +inf and the finite codes zeros of their sign); the add + RMSNorm step with the FP32 sum written over the
+  residual and Y in BF16 also an output, equal to the unfused graphs; overrides whose column stride pads (1, 3, 129,
+  135 rows) and rejected column strides; every placement keeping a block's lanes in one warp (host only).
+- Staged, shared-memory and (L1) every placement of the new classes at grids of 1 and 7; the declined graphs, each by
+  its reason; and the FROST forward norm engines declining the new forms.
+- The 22 new [goldens](../norm/batch_invariant/goldens/) (H=4096, inference and training: 10 over the FP32 sum storing
+  Y or each earlier quantization, 6 of NVFP4 over blocks of 32 with both layouts and the copy, 6 of the 1x128 recipe;
+  each without the add, with it and over the FP32 sum where it applies) were recorded into a new directory, in which
+  every existing golden of this runtime came out with identical bytes. Their stored sums equal the rounded-sum
+  goldens'. All 50 goldens of this runtime passed strict comparison.
+
+The PTX of every existing kernel configuration (75 configurations: plain, residual, per-tensor FP8, NVFP4, MXFP4 and
+MXFP8, clusters, head views) is byte for byte that of the base, and the new configurations hold no `.ftz` or
+`.approx` instruction. Over the placements a plan compiles for the new classes, all but a few use no local memory:
+with a BF16 copy of Y and both layouts, 5 placements of the residual add at H=8192 to 65536 spill 4 to 8 bytes, and
+one 1x128 placement (BF16 32768, the add, Y in BF16, 512 threads per row) keeps a 64-bit row offset on the stack (8
+bytes).
+
 ### Batch-invariant RMSNorm + FP8 and block-scaled quantization forward (2026-12-04)
 
 The graphs are `rmsnorm` (optionally after the residual add) followed by a `mul` or `div` of Y by a one-element FP32

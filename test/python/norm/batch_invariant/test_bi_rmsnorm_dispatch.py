@@ -35,6 +35,23 @@ def _graph(x, w, *, bias=None, constant_eps=False, compute=cudnn.data_type.FLOAT
     return graph
 
 
+def test_pdl_requires_the_note(bi_device):
+    """``enable_pdl`` asks for the batch-invariant engine's launch; without the note no engine takes it."""
+    x = adversarial(8, 1024, torch.bfloat16, 5, bi_device)
+    w = weight(1024, torch.bfloat16, 6, bi_device)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="enable_pdl"):
+        build(x, w, note=False, pdl=True)
+
+
+def test_pdl_is_a_bool():
+    graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    x = graph.tensor(dim=[8, 64], stride=[64, 1], data_type=cudnn.data_type.BFLOAT16)
+    w = graph.tensor(dim=[1, 64], stride=[64, 1], data_type=cudnn.data_type.BFLOAT16)
+    eps = graph.tensor(dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+    with pytest.raises(TypeError, match="enable_pdl"):
+        graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=x, scale=w, bias=None, epsilon=eps, enable_pdl=1)
+
+
 @pytest.mark.parametrize("case", ["bias", "hidden-beyond-the-largest-class", "constant-epsilon", "fp64-compute"])
 def test_unsupported_graph_raises_instead_of_falling_back(bi_device, case):
     from cudnn.norm.batch_invariant._spec import MAX_ELEMENTS_PER_THREAD, MAX_LANES
@@ -46,6 +63,14 @@ def test_unsupported_graph_raises_instead_of_falling_back(bi_device, case):
     graph = _graph(x, w, bias=w.clone() if case == "bias" else None, constant_eps=case == "constant-epsilon", compute=compute)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         graph.build([cudnn.heur_mode.A])
+
+
+def test_an_fp32_sum_of_fp32_rows_is_the_rounded_class():
+    """Rounding an FP32 sum to FP32 changes nothing, so the FP32-sum form of FP32 rows is the rounded class itself."""
+    from cudnn.norm.batch_invariant._spec import class_for
+
+    assert class_for(2048, "fp32", residual=True, fp32_sum=True) == class_for(2048, "fp32", residual=True)
+    assert class_for(2048, "bf16", residual=True, fp32_sum=True).name.endswith(",residual-fp32]")
 
 
 def test_classes_of_one_cta_keep_their_lanes():
@@ -66,7 +91,7 @@ def test_classes_of_one_cta_keep_their_lanes():
 
 
 @pytest.mark.parametrize("residual", [False, True], ids=["rmsnorm", "add-rmsnorm"])
-@pytest.mark.parametrize("recipe", ["tensor", "nvfp4", "mx"])
+@pytest.mark.parametrize("recipe", ["tensor", "nvfp4", "nvfp4_b32", "mx", "fp8_1x128"])
 def test_quantized_classes_reach_every_scheduled_placement(residual, recipe):
     """A plan built for row-count overrides compiles the placements ``reachable`` lists, so the list holds every one
     ``choose`` returns for a quantized class: every row count up to 2048, then every 13th up to beyond the most waves a
@@ -78,7 +103,9 @@ def test_quantized_classes_reach_every_scheduled_placement(residual, recipe):
     quant = {
         "tensor": QuantEpilogue("tensor", "e4m3", "mul_rcp", "fp32"),
         "nvfp4": QuantEpilogue("nvfp4", "e2m1", "gs", "fp32"),
+        "nvfp4_b32": QuantEpilogue("nvfp4_b32", "e2m1", "gs", "fp32"),
         "mx": QuantEpilogue("mx", "e4m3", "", "fp32"),
+        "fp8_1x128": QuantEpilogue("fp8_1x128", "e4m3", "", "bf16"),
     }[recipe]
     part = PART_TABLE["sm_100"]
     for hidden in (1024, 2048, 4096, 7168, 8192, 32768):
@@ -86,6 +113,34 @@ def test_quantized_classes_reach_every_scheduled_placement(residual, recipe):
         placements = reachable(cls, part, part.sm_count)
         rows = [*range(1, 2048), *range(2048, 2**17, 13)]
         assert {choose(cls, r, part, part.sm_count) for r in rows} <= placements, cls.name
+
+
+def test_blocks_of_128_stay_in_one_warp():
+    """Every placement of the 1x128 FP8 classes holds each block's granules at one slot of consecutive lanes, aligned to
+    the block, of one warp of one CTA: the kernel takes a block's maximum as a butterfly over ``128 / V`` lanes, which
+    reads another block's lanes otherwise. Rows of fewer than 32 lanes share warps (host only)."""
+    import numpy as np
+
+    from cudnn.norm.batch_invariant import class_for
+    from cudnn.norm.batch_invariant._knobs import knob_space
+    from cudnn.norm.batch_invariant._spec import QuantEpilogue
+
+    quant = QuantEpilogue("fp8_1x128", "e4m3", "", "fp32")
+    for in_dtype in ("bf16", "fp32"):
+        for hidden in (128, 384, 1024, 4096, 7168, 65536, 131072):
+            cls = class_for(hidden, in_dtype, quant=quant)
+            per_block = 128 // cls.vector
+            g = np.arange(cls.granules)
+            lane, j = g % cls.lanes, g // cls.lanes
+            for knobs in knob_space(cls):
+                cta_lanes = cls.lanes // knobs.cluster
+                t, i = (lane % cta_lanes) % knobs.threads_per_row, (lane % cta_lanes) // knobs.threads_per_row
+                for row in range(min(2, knobs.rows_per_cta)):
+                    thread = row * knobs.threads_per_row + t
+                    where = np.stack([lane // cta_lanes, thread // 32, i, j], axis=1).reshape(-1, per_block, 4)
+                    warp_lane = (thread % 32).reshape(-1, per_block)
+                    assert (where == where[:, :1]).all(), f"{cls.name} {knobs}: a block spans CTAs, warps or slots"
+                    assert (warp_lane == warp_lane[:, :1] + np.arange(per_block)).all() and (warp_lane[:, 0] % per_block == 0).all(), f"{cls.name} {knobs}"
 
 
 def _driver_error(status: str) -> RuntimeError:
