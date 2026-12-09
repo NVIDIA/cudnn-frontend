@@ -14,9 +14,9 @@ import os
 import threading
 
 DEFAULTS = {
-    (10, 0): "cga1,onessum,pv144,land100,ldtmspin,ldearly,landab,relld,relearly,allarr,sw128,mc2,mcfwd,ones4k,onearr,"
+    (10, 0): "cga1,onessum,pv144,land100,ldtmspin,ldearly,landab,relearly,allarr,sw128,mc2,mcfwd,ones4k,onearr,"
     "pvtry,sstry,pftry,kvtry,fmx,nclamp,s1,voteu,sowait",
-    (10, 3): "cga1,onessum,k96,pv144,ldtmspin,ldearly,landab,relld,ones4k,mc2,mcfwd,onearr,sowait,ptail,qkpre",
+    (10, 3): "cga1,onessum,k96,pv144,ldtmspin,ldearly,landab,ones4k,mc2,mcfwd,onearr,sowait,ptail,qkpre",
 }
 
 _LOCK = threading.RLock()

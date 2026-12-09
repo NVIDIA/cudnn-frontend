@@ -15,15 +15,21 @@ Suite: [test_deco_attention_determinism.py](../deco_attention/cutedsl/test_deco_
 | Eight replays with fresh outputs under concurrent GPU work (`assert_replays`), 1 x 2048 x 2 | Matched bytewise |
 | Sequences of 1024 x 2 alone, packed as (0, 1, 2), (2, 0, 1) and duplicated (1, 1, 0), and beside a changed neighbor | Each row matched its alone bytes |
 | Warm K/V stage reuse (`assert_warm_stress`), 1 x 16384 x 8, 512 thread blocks, 128 refills per launch | 0 wrong of 3000 warm and 3000 poisoned launches; control failed 200 of 200 |
+| 400 replays of 1 x 16384 x 8 under a switch set that stretches the S load / next QK^T window (`test_replay_with_stretched_handoff`, L1) | Matched bytewise |
 | Independent reference (FP32 attention over the dequantized operands, [numerics suite](../deco_attention/cutedsl/test_deco_attention.py)) | Relative L2 below 0.05 |
 | Hardware golden JSONs | None committed |
 
+The first CI run (GB200, 152 SMs) caught two cold launches that differed in one warp's 32 rows. The softmax released
+S to the next QK^T before its TMEM load had drained (the `relld` switch, now removed). On B200 the old default set
+missed 1 in 3,000 to 30,000 launches, and the stretched set with that release missed every launch; without it, 0 of
+30,000 in both sets. B300 (SM103, fused load-and-max) showed 0 of 30,000 with or without it.
+
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
-| B200 (SM100, 148 SMs, driver 620.70.10) | cuDNN 9.29.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 / CUDA 13.4 | `pytest -m "L0 or L1" deco_attention/cutedsl` | 12 passed, 1 skipped (the other-architecture decline) |
-| B300 SXM6 AC (SM103, 148 SMs, driver 620.70.10) | same | same | 12 passed, 1 skipped |
-| DRIVE P2021 (cc 10.0, 68 SMs) | same | same | 12 passed, 1 skipped |
-| H100 NVL (SM90) | same | same | 1 passed (the decline), 12 skipped |
+| B200 (SM100, 148 SMs, driver 615.71.10) | cuDNN 9.29.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 / CUDA 13.4 | `pytest -m "L0 or L1" deco_attention/cutedsl` | 24 passed, 1 skipped (the other-architecture decline) |
+| B300 SXM6 AC (SM103, 148 SMs, driver 620.70.10) | same | same | 24 passed, 1 skipped |
+| DRIVE P2021 (cc 10.0, 68 SMs, driver 595.71.05) | same | same | 24 passed, 1 skipped |
+| H100 NVL (SM90) | same | same | 6 passed (the declines), 19 skipped |
 | SM107 | Unsupported (declines before compiling) | | |
 
 ### Fused NVFP4 QDQ forward (2026-12-08)

@@ -689,7 +689,7 @@ LD_EARLY = SHARED_S and "ldearly" in _KO
 REL_EARLY = SHARED_S and "relearly" in _KO
 # cc10.0 S load as 3 + 1 tcgen05.ld x32: the row max of the first 96 columns runs while the last load is in flight
 # (idea: TRT-LLM DeCo-Attention sm_100 softmax).
-LD4 = SHARED_S and "relld" in _KO and "ld4" in _KO.split(",")
+LD4 = SHARED_S and "ld4" in _KO.split(",")
 # Shared-S softmax tile start waits the correction's read of the previous O (stats_read), not its TMA store (o_empty):
 # only O's TMEM is reused by the next tile's first PV; the producer chain still runs through this warpgroup's P.
 SO_WAIT = SHARED_S and "sowait" in _KO.split(",")
@@ -743,8 +743,6 @@ def _sreg32(name):
 # Both P chunks landed before the P-free wait, so only the two stores separate PV(j-1) done from P(j) ready.
 LAND_AB = "landab" in _KO
 ST_AB = LAND_AB and "stab" in _KO  # both P stores, one wait::st, then both P-ready arrives
-# S-free arrive once both S loads are issued, ordered by the tcgen05 thread-sync fences (idea: TRT-LLM DeCo softmax)
-REL_LD = SHARED_S and "relld" in _KO
 # Pin the landed P words before the P-free wait: an empty volatile asm reading them keeps LLVM from sinking the landing
 # below the wait (idea: TRT-LLM DeCo softmax lands P before its P-free wait).
 PIN_P = LAND_AB and "pin" in _KO
@@ -3548,8 +3546,6 @@ def _mma_warp_shared_s(
                 if cutlass.const_expr(CLK):
                     _ck = cute.arch.clock64()
                 _wait_ldtm(mb_softmax_ldtm.subview(1), ldtm_phase1)
-                if cutlass.const_expr(REL_LD):
-                    nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
                 if cutlass.const_expr(CLK):
                     ck_l1 = ck_l1 + (cute.arch.clock64() - _ck)
                 _rq()
@@ -3627,8 +3623,6 @@ def _mma_warp_shared_s(
             if cutlass.const_expr(CLK):
                 _ck = cute.arch.clock64()
             _wait_ldtm(mb_softmax_ldtm.subview(0), ldtm_phase0)
-            if cutlass.const_expr(REL_LD):
-                nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
             if cutlass.const_expr(CLK):
                 ck_l0 = ck_l0 + (cute.arch.clock64() - _ck)
             _rq()
@@ -3959,11 +3953,9 @@ def _softmax_kv_body(
     # SM100 mxfp8: S_acc[sub] is fully LDTM'd into registers now.  Each softmax
     # warp elect-arrives on the leader (cross-CTA, P8) so the leader MMA may
     # reload SF_Q/K into this tile's S_acc scratch (steady-state ping-pong);
-    # tcgen05_wait(LOAD) proves the TMEM read drained before MMA overwrites it.
-    if cutlass.const_expr(REL_LD):
-        nvvm.tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)
-    else:
-        nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
+    # tcgen05_wait(LOAD) proves the TMEM read drained before MMA overwrites it, so it precedes the S-free arrive:
+    # thread-sync fences alone let the next QK^T overwrite a warp's S columns while its load is still in flight.
+    nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
     if cutlass.const_expr(ALL_ARR and not OR_S):
         arrive_on_leader(mb_softmax_ldtm.subview(sub_tile_id), leader_cta_id, CFG.CTA_MMA)
     if nvvm.elect_sync():
@@ -3971,8 +3963,6 @@ def _softmax_kv_body(
             arrive_on_leader(mb_softmax_ldtm.subview(sub_tile_id), leader_cta_id, CFG.CTA_MMA)
         if cutlass.const_expr(not SHARED_S):
             nvvm.mbarrier_arrive(mb_p_inplace.subview(sub_tile_id))
-    if cutlass.const_expr(REL_LD):
-        nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
     if cutlass.const_expr(CLK):
         ck_dr = ck_dr + (cute.arch.clock64() - _ck2)
     if cutlass.const_expr(LD4 and not apply_mask and FUSED_LDTM_STAT == 0):
