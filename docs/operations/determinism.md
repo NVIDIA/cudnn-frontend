@@ -73,6 +73,8 @@ are in `cudnn.ops`; their rows cover the blk64 kernels (`sparse_block_size=64`).
 `MoeEp` (expert-parallel MoE, `cudnn.MoeEp`) has an inference entry (`__call__`)
 and stateless training entries (`training_forward`, `training_backward`,
 `training_wgrad`).
+The [Rubin shared-expert forward ABI probe](../../test/python/determinism_goldens/README.md#rubin-shared-expert-forward-abi-probe)
+is private and its runtime coverage is unverified.
 The required settings below apply to this table. The `pygraph.custom_reduction`
 rows describe only the named reducer bodies and consumed graph outputs, not
 arbitrary user callbacks.

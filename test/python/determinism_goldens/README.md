@@ -13943,3 +13943,13 @@ SM100. NCHW inference no longer applies the training-only geometry bounds; wide
 inference tests passed. These results add no native SM107/SM103, mixed-device,
 NCHW TMEM-sharing or performance qualification. The existing determinism support
 rows remain unchanged.
+
+### Rubin shared-expert forward ABI probe
+
+The L0 single-node EP4 BF16-combine probe is
+`moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_product_abi`.
+It compares raw bytes across 20 CUDA Graph replays for the captured inputs and
+checks valid routed and shared output rows. The shared-forward entry is private
+while the product ABI is being qualified. Runtime results, batch invariance,
+and the public forward contract are pending. Shared backward is outside this
+entry's scope.
