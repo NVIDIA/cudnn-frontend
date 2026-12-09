@@ -372,6 +372,7 @@ def _imported_test_tree_files(rel):
     return found
 
 
+@pytest.mark.host_only(80)
 def test_the_reference_sources_are_closed_under_their_own_imports():
     """Every listed reference source exists, and whatever test-tree module a listed source imports -- a quantizer, a helper, a
     constant -- is listed too, else an edit there changes the reference while the sources digest stands still: a hashed set that
@@ -385,6 +386,7 @@ def test_the_reference_sources_are_closed_under_their_own_imports():
     assert _imported_test_tree_files("sdpa/fp8_ref.py") >= {"sdpa/helpers.py", "sdpa/fp16_ref.py"}, "the parser sees a relative import"
 
 
+@pytest.mark.host_only(80)
 def test_the_fp8_suites_recipe_imports_listed_reference_sources_only():
     """The one live caller: what the stack cannot see is a helper the recipe imports and has already returned from when the oracle is
     called (its ``quant`` scales through ``sdpa/helpers.py``), so every ``sdpa.`` module the suite imports must be a listed reference

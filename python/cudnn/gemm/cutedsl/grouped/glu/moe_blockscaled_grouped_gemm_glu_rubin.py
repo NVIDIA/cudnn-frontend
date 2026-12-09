@@ -24,6 +24,7 @@ import cutlass
 import cutlass.cute as cute
 from cudnn._cutlass_helpers.warp_reduce import warp_amax_with_nan
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes, OperandMajorMode
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import CollectorOp
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
@@ -2292,7 +2293,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
             #
             # Retrieving tensor memory ptr and make accumulator tensor
             #
@@ -2636,7 +2637,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor

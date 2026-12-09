@@ -15,7 +15,7 @@ features.** It means this new reference has not yet been checked for that scope.
 |---|---|---|
 | SM80 (cc 8.0; cc 8.6 within the shared-memory budget; cc 8.9 forward) | [SM80 support](sm80.md) | FP16/BF16 forward and backward implementation identities and the cc 8.6 / 8.9 shared-memory budget documented; full backward feature reference pending |
 | SM89 (cc 8.9) | [SM89 support](sm89.md) | FP16/BF16 backward fixed-body identities and inherited feature scope documented; forward served by the SM80 rows |
-| SM90 (cc 9.0) | [SM90 support](sm90.md) | Forward and the opt-in FP16/BF16 D64/D128 backward chain documented |
+| SM90 (cc 9.0) | [SM90 support](sm90.md) | Forward and the FP16/BF16 D64/D128/D192-V128/D256 backward chain documented |
 | SM100 / SM103 (cc 10.0 / 10.3) and Thor (SM110, cc 11.0) | [SM100 / SM103 support](sm100.md) | Thor admission, forward and FP16/BF16 D64/D128 recompute/pair/accumulation, D192/V128 accumulation, D192/V128–D256 two-by-two and D264–D512 half backward documented, plus D256 per-tensor FP8 backward on SM100/SM103; other backward paths pending migration |
 | SM107 (cc 10.7) | [SM107 support](sm107.md) | Forward, shared D64/D128 recompute and D128 accumulation, native D192/V128, D256 and D264–D512 half backward, plus native per-tensor FP8 and MXFP8 backward documented; shared quantized feature reference pending |
 | SM120 / SM121 (cc 12.0, 12.1) | [SM120 support](sm120.md) | Forward and backward implementation identities documented; full backward feature reference pending |
@@ -44,6 +44,13 @@ is runtime data, so plan time cannot tell the two apart. A backward row with `th
 addresses sequences at the length prefixes and therefore declines every THD graph; a row serves THD only if it reads
 the offsets. Every SM107 D256 backward row now reads them. Forward rows are
 audited per leg, see the architecture pages. Detector: `test_sdpa_bwd_thd_offset_contract.py`.
+
+On every backward row, `max_total_seq_len_q/kv` bounds the token count, not the allocation: a port addressed at bound
+ragged offsets may be bound to storage holding only the rows below `offsets[B]`, as TransformerEngine does when it
+declares a bucketed capacity. Head-major Stats keeps its capacity-sized head stride. The binder still checks such a
+port against the workspace, and a gradient against the other gradients, by the storage it was bound with; the
+launch-time checks cover its first element only. Detectors: `test_sdpa_bwd_thd_capacity.py` and
+`test_bucketed_gradients_are_checked_pairwise_on_every_row` in `test_sdpa_native_bwd_binding.py`.
 
 ## Compile target on a host with different GPUs
 

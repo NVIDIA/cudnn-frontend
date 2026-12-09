@@ -96,17 +96,22 @@ THD_SETUP_THREADS = 256
 
 
 @cute.jit
-def exit_if_dead_thd_cluster(meta_t, n_batch: cutlass.Int32, cga_m: int) -> None:
+def exit_if_dead_thd_cluster(meta_t, n_batch: cutlass.Int32, cga_m: int, n_splits=None) -> None:
     """All threads of a dead cluster exit before TMEM allocation or barriers.
 
     The setup launch publishes the live work count. Every CTA in a cluster
     has the same unit id, including role-split clusters, so this predicate is
     cluster-uniform. Call at kernel entry, before acquiring any shared resource.
     Empty initial units must not enter the producer/consumer barrier pipeline.
+    ``n_splits`` (a runtime KV split count) scales a total the setup published
+    with ``splits=1``.
     """
     meta = cutlass.make_array_view(meta_t)
     uid = cute.arch.block_idx()[0] // cutlass.Int32(cga_m)
-    if uid >= cutlass.Int32(meta[THD_LIVE_OFF(n_batch)]):
+    live = cutlass.Int32(meta[THD_LIVE_OFF(n_batch)])
+    if cutlass.const_expr(n_splits is not None):
+        live = live * n_splits
+    if uid >= live:
         nvvm.exit()
 
 

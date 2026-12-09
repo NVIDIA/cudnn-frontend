@@ -108,8 +108,9 @@ from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_tensormap_acquire
 from .gdn_summary_config import CFG
 from .gdn_tinv_f16 import tinv_rows
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 STATE_DIMS = (64, 128)
 
 

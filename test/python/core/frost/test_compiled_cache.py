@@ -39,10 +39,57 @@ def test_manifest_names_every_dependency_and_is_deterministic():
         "compute_capability",
         "sm_count",
         "l2_bytes",
+        "pdl",
     ):
         assert field in m and isinstance(m[field], str) and m[field], field
     assert m["schema"] == cc._SCHEMA and m["cudnn_frontend"] == cudnn.__version__
     assert cc.environment_manifest() == m  # same process, same answer
+
+
+def test_manifest_separates_the_pdl_opt_out(monkeypatch):
+    """Kernel modules read the PDL opt-out when they load, so a kernel compiled under it must not serve a process without it."""
+    from cudnn.frost.pdl import ENV_DISABLE
+
+    from cudnn.frost import pdl
+
+    monkeypatch.setattr(pdl, "_SEEN", set())
+    monkeypatch.delenv(ENV_DISABLE, raising=False)
+    on = cc.environment_manifest(portable=True)
+    monkeypatch.setenv(ENV_DISABLE, "1")
+    off = cc.environment_manifest(portable=True)
+    assert (on["pdl"], off["pdl"]) == ("on", "off")
+    assert {k: v for k, v in on.items() if k != "pdl"} == {k: v for k, v in off.items() if k != "pdl"}
+
+
+def test_manifest_refuses_a_process_whose_pdl_reads_disagree(monkeypatch):
+    """A kernel constant read the opt-out before it changed: this process holds objects of both policies, so its manifest is
+    unknown and the persistent cache neither serves nor stores them."""
+    from cudnn.frost import pdl
+
+    monkeypatch.setattr(pdl, "_SEEN", set())
+    monkeypatch.delenv(pdl.ENV_DISABLE, raising=False)
+    assert pdl.graph_pdl_default()  # an import-time read
+    monkeypatch.setenv(pdl.ENV_DISABLE, "1")
+    assert cc.environment_manifest(portable=True)["pdl"] == "unknown"
+
+
+def test_portable_manifest_keeps_only_what_every_object_depends_on(monkeypatch):
+    """A portable entry survives another driver, part name, SM count or L2 of the same compute capability."""
+    full, portable = cc.environment_manifest(), cc.environment_manifest(portable=True)
+    assert portable["tier"] == "portable" and portable["host_arch"] not in ("", "unknown")
+    for k in ("cuda_driver", "device_name", "sm_count", "l2_bytes"):
+        assert k not in portable
+    for k in ("schema", "cudnn_frontend", "cudnn_source", "cutlass_dsl", "tvm_ffi", "compute_capability"):
+        assert portable[k] == full[k]
+    from cudnn.frost import device as dev
+
+    monkeypatch.setattr(dev, "multiprocessor_count", lambda d: 68)
+    monkeypatch.setattr(dev, "device_name", lambda d: "another part")
+    assert cc.environment_manifest(portable=True) == portable
+    assert cc.environment_manifest() != full
+    other_cc = (10, 0) if full["compute_capability"] == "9.0" else (9, 0)
+    monkeypatch.setattr(dev, "compute_capability", lambda d: other_cc)
+    assert cc.environment_manifest(portable=True) != portable
 
 
 def test_entry_location_is_the_content_hash_of_manifest_and_key(tmp_path):
@@ -562,6 +609,36 @@ def _fake_entry(root, manifest, key="k|kernel|--enable-tvm-ffi"):
     (entry / cc._OBJECT).write_bytes(b"\x7fELF object")
     (entry / cc._ENTRY).write_text(json.dumps({"schema": cc._SCHEMA, "key": "k", "symbol": "kernel", "wrapper": {}}))
     return entry
+
+
+def test_a_key_requested_under_both_tiers_is_persisted_and_recorded_under_each(tmp_path, monkeypatch):
+    """The memo is per tier: a kernel first compiled environment-keyed and then requested portable reaches the portable
+    directory too, so a plan recorded under each tier carries an entry."""
+    manifests = {
+        False: {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "sm_count": "148"},
+        True: {"schema": cc._SCHEMA, "cudnn_frontend": "1.0", "tier": "portable"},
+    }
+    monkeypatch.setattr(cc, "environment_manifest", lambda device=None, portable=False: dict(manifests[portable]))
+    tiers = []
+
+    def persistent(fn, args, kwargs, *, cache_key, symbol, options, portable=False):
+        tiers.append(portable)
+        _fake_entry(tmp_path, manifests[portable])
+        return object()
+
+    monkeypatch.setattr(cc, "_compile_persistent", persistent)
+    monkeypatch.setattr(cc, "memo_enabled", lambda: True)
+    cc.set_cache_dir(tmp_path)
+    try:
+        with cc.record_entries() as environment_keyed:
+            first = cc.compile_cached(lambda: None, cache_key="k", symbol="kernel", options="--enable-tvm-ffi")
+        with cc.record_entries() as portable:
+            second = cc.compile_cached(lambda: None, cache_key="k", symbol="kernel", options="--enable-tvm-ffi", portable=True)
+        assert tiers == [False, True] and first is not second
+        assert len(environment_keyed) == 1 and len(portable) == 1 and environment_keyed != portable
+        assert cc.compile_cached(lambda: None, cache_key="k", symbol="kernel", options="--enable-tvm-ffi", portable=True) is second
+    finally:
+        cc.set_cache_dir(None)
 
 
 def test_seed_installs_an_entry_only_under_an_identical_environment(tmp_path, monkeypatch):

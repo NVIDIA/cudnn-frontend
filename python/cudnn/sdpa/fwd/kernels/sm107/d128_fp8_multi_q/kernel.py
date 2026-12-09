@@ -205,6 +205,7 @@ from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_load_paged_tile, tma_sto
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
 from cudnn.frost.tile_dsl.mask import (
+    swa_first_page,
     apply_mask_chunk,
     MASK_NONE,
     MASK_PADDED,
@@ -1083,8 +1084,10 @@ def _tmaldg_warp_group(
 
     # Paged KV implies a padding mask (config), so eff_seqlen_kv exists here.
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1149,6 +1152,7 @@ def _tmaldg_warp_group(
                     K_BOXES,
                     TMA_QK_GRANU_ELEMS,
                     CFG.CTA_MMA,
+                    first_page_b=first_page_b,
                 )
             else:
                 tma_load_tile(
@@ -1205,6 +1209,7 @@ def _tmaldg_warp_group(
                     V_BOXES,
                     TMA_VO_GRANU_ELEMS,
                     CFG.CTA_MMA,
+                    first_page_b=first_page_b,
                 )
             else:
                 tma_load_tile(
@@ -1244,6 +1249,7 @@ def _tmaldg_warp_group(
                         K_BOXES,
                         TMA_QK_GRANU_ELEMS,
                         CFG.CTA_MMA,
+                        first_page_b=first_page_b,
                     )
                 else:
                     tma_load_tile(
@@ -1279,6 +1285,7 @@ def _tmaldg_warp_group(
                         V_BOXES,
                         TMA_VO_GRANU_ELEMS,
                         CFG.CTA_MMA,
+                        first_page_b=first_page_b,
                     )
                 else:
                     tma_load_tile(
@@ -1363,6 +1370,7 @@ def _tmaldg_warp_group(
             kv_right = bounds_next.right
         if cutlass.const_expr(PAGED_KV):
             n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+            first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     # cga2: drain trailing empty mbar arrives before SMEM teardown.
     if cutlass.const_expr(CFG.CTA_MMA == 2):
@@ -2595,6 +2603,9 @@ def _correction_warp_group(
         qh_per_kh,
         seqlen_kv,
     )
+    # Carry the CTA's Q row base as a uniform value through the tile loop.
+    # Only the per-thread offset in the epilogue varies within the warp.
+    q_row_base = cute.arch.make_warp_uniform(q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE))
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
 
@@ -2756,9 +2767,7 @@ def _correction_warp_group(
             # 'not dead'; the branches below override it where it is meaningful.
             row_dead = cutlass.Float32(0.0) > cutlass.Float32(1.0)
             lse_val = cutlass.Float32(0.0)  # pre-declare; computed in both branches
-            q_row_global = (
-                q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE) + cutlass.Int32(qs * TOKENS_PER_TILE) + (tid_in_wg // cutlass.Int32(HEADS_PER_TILE))
-            )
+            q_row_global = q_row_base + cutlass.Int32(qs * TOKENS_PER_TILE) + (tid_in_wg // cutlass.Int32(HEADS_PER_TILE))
             row_head_idx = head_idx * cutlass.Int32(HEADS_PER_TILE) + (tid_in_wg % cutlass.Int32(HEADS_PER_TILE))
             LN2 = cutlass.Float32(0.6931471805599453)
             total_max_nat = total_max_scaled * LN2
@@ -3093,6 +3102,7 @@ def _correction_warp_group(
             qh_per_kh,
             seqlen_kv,
         )
+        q_row_base = cute.arch.make_warp_uniform(q_super_idx * cutlass.Int32(CFG.TILES_Q * TOKENS_PER_TILE))
         is_valid_tile = nxt_v & cutlass.Int32(1)
         sched_state = advance(sched_state, CFG.SCHEDULER_STAGES)
         eff_seqlen_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)

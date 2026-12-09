@@ -474,6 +474,8 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
         if self._compiled_kernel is not None:
             return
 
+        from cudnn.frost.pdl import graph_pdl_default
+
         params = Sm120TemplateParams(
             dtype_qkv=_SM120_DTYPE_QKV_CODE[self.dtype],
             is_causal=self.is_causal,
@@ -492,6 +494,7 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
             dbias_present=self.dbias_desc is not None,
             bias_is_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
             dbias_is_fp32=self.dbias_desc is not None and self.dbias_desc.dtype == torch.float32,
+            use_pdl=graph_pdl_default(),
         )
         self._k_mod = _load_sm120_kernel_module(params)
         self._compiled_kernel = self._k_mod.compile(

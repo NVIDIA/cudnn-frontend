@@ -1534,6 +1534,7 @@ def test_stage3_fp8_thd_records_are_admitted_and_spelled():
         assert dk.dtype_qkv == dq.dtype_qkv == DTYPE_BF16 and dk.thd_varlen and dq.thd_varlen and dk.epi_mode == dq.epi_mode == EPI_NONE
 
 
+@pytest.mark.host_only(80)
 def test_fp8_thd_stage3_host_threads_the_epilogue_operands():
     """Source pin on the fp8 THD host: its stage-3 call hands the epilogue operands (``dk_epi`` / ``dq_epi``: the descale and
     quantize scalars, the amax pointers) to the THD stage-3 helper -- the dense fp8 host does; a THD host that reused the bf16

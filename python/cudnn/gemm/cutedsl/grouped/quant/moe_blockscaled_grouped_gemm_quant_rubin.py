@@ -24,6 +24,7 @@ import cutlass
 import cutlass.cute as cute
 from cudnn._cutlass_helpers.warp_reduce import warp_amax_with_nan
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes, OperandMajorMode
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import CollectorOp
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
@@ -464,13 +465,14 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         )
         stage_kwargs = dict(bias_dtype=self.bias_dtype if self.enable_bias else None, enable_breuse=self.enable_breuse)
         stages = self._compute_stages(*stage_args, **stage_kwargs)
-        # Without a C store the C stages are unused.  Their shared memory goes to the A/B stages when that adds a whole
-        # stage and leaves at least 2 D stages (MXFP8 with E4M3 D + SFD at 256x256: A/B 8 -> 9, D 6 -> 2).  A single D
-        # stage exposes the epilogue and costs more than the A/B stage gains (NVFP4 with FP32 D at 256x256: A/B 7 -> 8,
-        # D 2 -> 1), so otherwise the layout stays as is, extra D stages included.
+        # Without a C store the C stages are unused; the layout without them keeps at least 2 D stages.  Their shared
+        # memory goes to the A/B stages when that adds a whole stage (MXFP8 with E4M3 D + SFD at 256x256: A/B 8 -> 9,
+        # D 6 -> 2), or else, where the layout with C has a single D stage, to D stages: one D stage exposes the
+        # epilogue (MXFP8 with BF16 D at 256x256: C 1 -> 0, D 1 -> 2).  Otherwise the layout stays as is, extra D stages
+        # included (NVFP4 with FP32 D at 256x256: A/B 7, C 1, D 2).
         if not self.generate_c:
             no_c_stages = self._compute_stages(*stage_args, num_c_stage=0, **stage_kwargs)
-            if no_c_stages[1] > stages[1] and no_c_stages[3] >= 2:
+            if no_c_stages[1] > stages[1] or (no_c_stages[1] == stages[1] and stages[3] == 1):
                 stages = no_c_stages
         (
             self.num_acc_stage,
@@ -582,7 +584,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         num_acc_stage = 1 if (mma_tiler_mnk[1] == 256 or (enable_breuse and mma_tiler_mnk[1] == 192)) else 2
         if num_c_stage is None:
             num_c_stage = 2 if generate_sfd else 1
-        num_d_stage = 2 if generate_sfd else 1
+        num_d_stage = 2 if (generate_sfd or num_c_stage == 0) else 1
         num_tile_stage = 2
 
         a_smem_layout_stage_one = sm100_utils.make_smem_layout_a(tiled_mma, mma_tiler_mnk, a_dtype, 1)
@@ -1907,7 +1909,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         # MMA warp
         # ==============================================================
         if warp_idx == self.mma_warp_id:
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
             acc_tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
 
@@ -2095,7 +2097,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
         # ==============================================================
         if warp_idx < self.mma_warp_id and total_token > 0:
             tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
 

@@ -708,6 +708,7 @@ def _sass(cubin):
 _RECORDED_CONTRACTED_ADDS = {12: 8, 13: 8}
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7))))
 def test_rendering_pins_the_convention(arch, cc, tmp_path):
     """Trace-compile the kernel for a claimed target on this box (fake tensors: no device needed; their slab extents are symbolic, the

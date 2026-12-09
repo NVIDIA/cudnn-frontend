@@ -89,6 +89,7 @@ from cudnn.sdpa.fwd.config_sm107 import (
     sm107_bias_preload_chunks,
 )
 from cudnn.sdpa.fwd.config_sm107 import BIAS_MAX_HW_UPPER_BOUND
+from cudnn.frost.pdl import graph_pdl_default
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
 # A plain import retains the default D128 geometry.
@@ -135,7 +136,7 @@ SPIN_RING_WAITS: bool = True
 # Overlap THD setup with the main kernel's independent barrier initialization.
 # This internal dependency changes neither admission nor the caller's PDL
 # contract. Dense and other head-size bodies stay unchanged.
-THD_SETUP_PDL: bool = bool(CFG.THD_VARLEN and CFG.TILE_K == 128 and CFG.TILE_O == 128)
+THD_SETUP_PDL: bool = bool(CFG.THD_VARLEN and CFG.TILE_K == 128 and CFG.TILE_O == 128) and graph_pdl_default()
 # exp2 MUFU / FMA split -- the Rubin small-D PROBE (an experiment, never a default on cc 10.7).  ``tile_dsl.pointwise.exp2_emul_pair``
 # evaluates a compile-time subset of every row's exp2 on the FMA pipe (6 packed FP32 / INT instructions per pair, no MUFU.EX2): the
 # sm100 d128 kernels' ``_E2E_*`` block (pattern (16, 4, TILE_N): the LAST 4 of every 16 columns; shipped there on cc 10.0 only), which
@@ -317,7 +318,7 @@ from cudnn.frost.tile_dsl.bias import (
     packed_row_max_words,
     packed_pair_max_f32,
 )
-from cudnn.frost.tile_dsl.mask import kv_mask_keep_words
+from cudnn.frost.tile_dsl.mask import kv_mask_keep_words, swa_first_page
 from cudnn.frost.tile_dsl.pointwise import fmax_f32 as _fmax_f32, tmem_load_max_reduction as _tmem_load_max_reduction
 
 # === Additive bias (resident row-block) + per-key boolean mask: CFG.BIAS_MODE / CFG.KV_MASK_FORM ===
@@ -1532,6 +1533,7 @@ def _mixed_fp8_load_tile(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     row_off,
     d_coord,
@@ -1572,6 +1574,7 @@ def _mixed_fp8_load_tile(
             n_boxes,
             granu_elems,
             1,
+            first_page_b=first_page_b,
         )
     else:
         # THD maps were acquired by this loader at their immutable lifetime
@@ -1715,8 +1718,11 @@ def _tmaldg_warp_group(
         kv_right = bounds_init.right
 
     n_pages_b = cutlass.Int32(0)
+
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     is_valid_tile = cutlass.Int32(1)
     sched_state = PipelineState.start()
@@ -1775,6 +1781,7 @@ def _tmaldg_warp_group(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_left,
                     K_ROW_OFFSET_PEER,
                     cutlass.Int32(0),
@@ -1809,6 +1816,7 @@ def _tmaldg_warp_group(
                         K_BOXES,
                         TMA_QK_GRANU_ELEMS,
                         CFG.CTA_MMA,
+                        first_page_b=first_page_b,
                     )
                 else:
                     tma_load_tile(
@@ -1868,6 +1876,7 @@ def _tmaldg_warp_group(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_left,
                     cutlass.Int32(0),
                     V_COL_OFFSET_PEER,
@@ -1902,6 +1911,7 @@ def _tmaldg_warp_group(
                         V_BOXES,
                         TMA_VO_GRANU_ELEMS,
                         CFG.CTA_MMA,
+                        first_page_b=first_page_b,
                     )
                 else:
                     tma_load_tile(
@@ -1943,6 +1953,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         K_ROW_OFFSET_PEER,
                         cutlass.Int32(0),
@@ -1977,6 +1988,7 @@ def _tmaldg_warp_group(
                             K_BOXES,
                             TMA_QK_GRANU_ELEMS,
                             CFG.CTA_MMA,
+                            first_page_b=first_page_b,
                         )
                     else:
                         tma_load_tile(
@@ -2014,6 +2026,7 @@ def _tmaldg_warp_group(
                         batch_idx,
                         kv_head_idx,
                         n_pages_b,
+                        first_page_b,
                         kv_loop,
                         cutlass.Int32(0),
                         V_COL_OFFSET_PEER,
@@ -2048,6 +2061,7 @@ def _tmaldg_warp_group(
                             V_BOXES,
                             TMA_VO_GRANU_ELEMS,
                             CFG.CTA_MMA,
+                            first_page_b=first_page_b,
                         )
                     else:
                         tma_load_tile(
@@ -2095,6 +2109,7 @@ def _tmaldg_warp_group(
             kv_right = bounds_next.right
         if cutlass.const_expr(PAGED_KV):
             n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+            first_page_b = swa_first_page(eff_seqlen_q, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     # cga2: drain trailing empty mbar arrives so SMEM isn't torn down while
     # leader's multicast commits are still in-flight.
