@@ -1401,11 +1401,13 @@ def _paged_window_nan(cfg, cc):
 KNOWN_ISSUES = [
     # Paged + left window: NaN in V pages wholly before the request's window leaks through P = 0 in P.V.
     KnownIssue("NVBug 7201599", r"^eng\d+_", r"mismatches", lambda cfg, cc: _paged_window_nan(cfg, cc) and not cfg.batch_invariant),
+    # The unwritten rows past seq_len_kv inside the last live page are promised by the batch-invariant class only;
+    # these SM100-line rows still read them into P.V.
     KnownIssue(
         "#3194",
-        r"^sdpa_fwd_sm(80|90|100|107|120)_",
+        r"^sdpa_fwd_sm10[07]_(d128_multi_q|d256_swap_ab)",
         r"mismatches",
-        lambda cfg, cc: _paged_window_nan(cfg, cc) and not (cc == (12, 0) and cfg.d_qk == 256),
+        lambda cfg, cc: (cc in _SM10X or cc == (10, 7)) and _paged_window_nan(cfg, cc) and cfg.paged_nan_tail_rows and not cfg.batch_invariant,
     ),
     # cuDNN backend: runtime-compiled engines return NaN for attn_scale <= 0 (eng8 is correct). No backend
     # engine serves the d512 backward these graphs use, so that cell never reaches it.
