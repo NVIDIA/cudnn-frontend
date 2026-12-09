@@ -157,14 +157,72 @@ def test_paged_windowed_decode_takes_swap_unsplit(b, window):
     assert split == 1, split
 
 
-@pytest.mark.parametrize("b", [1, 4, 64])
-@pytest.mark.parametrize("s_kv", [8192, 131072])
-def test_paged_top_left_causal_decode_runs_unsplit(b, s_kv):
-    """Under top-left causal a single-token decode sees one key whatever the cache holds: nothing to split."""
-    f = replace(_paged_decode(b, s_kv), causal=True, bottom_right=False)
-    for replay in (False, True):
-        assert _lead(replace(f, cuda_graph_replay=replay))[1] == 1, replay
-    assert _lead(_paged_decode(b, s_kv))[1] > 1  # the same cache under bottom-right causal or no mask splits
+def _paged_decode_graph(s_kv, mask, replay, b=1, h_q=8, h_kv=1, page=16, d=128):
+    fp8, f32, i32 = cudnn.data_type.FP8_E4M3, cudnn.data_type.FLOAT, cudnn.data_type.INT32
+    g = cudnn.pygraph(io_data_type=fp8, intermediate_data_type=f32, compute_data_type=f32, is_cuda_graph_replay_expected=replay)
+    q = g.tensor(dim=(b, h_q, 1, d), stride=(h_q * d, d, h_q * d, 1), data_type=fp8, name="q")
+    pages = s_kv // page
+    pool = dict(dim=(b * pages, h_kv, page, d), stride=(h_kv * page * d, page * d, d, 1), data_type=fp8)
+    table = dict(dim=(b, 1, pages, 1), stride=(pages, pages, 1, 1), data_type=i32)
+    lengths = dict(dim=(b, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i32)
+    scales = {n: g.tensor(dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=f32, name=n) for n in ("dq", "dk", "dv", "ds", "ss", "so")}
+    o, _, _, amax_o = g.sdpa_fp8(
+        name="s",
+        q=q,
+        k=g.tensor(name="k", **pool),
+        v=g.tensor(name="v", **pool),
+        descale_q=scales["dq"],
+        descale_k=scales["dk"],
+        descale_v=scales["dv"],
+        descale_s=scales["ds"],
+        scale_s=scales["ss"],
+        scale_o=scales["so"],
+        attn_scale=0.1,
+        generate_stats=False,
+        use_padding_mask=True,
+        seq_len_q=g.tensor(name="slq", **lengths),
+        seq_len_kv=g.tensor(name="slk", **lengths),
+        paged_attention_k_table=g.tensor(name="tk", **table),
+        paged_attention_v_table=g.tensor(name="tv", **table),
+        paged_attention_max_seq_len_kv=s_kv,
+        **mask,
+    )
+    o.set_output(True).set_dim((b, h_q, 1, d)).set_stride((h_q * d, d, h_q * d, 1)).set_data_type(cudnn.data_type.BFLOAT16)
+    amax_o.set_output(True).set_dim((1, 1, 1, 1)).set_stride((1, 1, 1, 1)).set_data_type(f32)
+    return g
+
+
+@pytest.mark.parametrize(
+    "mask",
+    [dict(use_causal_mask=True), dict(diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT, right_bound=300)],
+    ids=["top_left", "top_left_right_bound"],
+)
+@pytest.mark.parametrize("replay", [False, True])
+def test_top_left_decode_plan_order_offers_swap_ab_unsplit(monkeypatch, mask, replay):
+    """A single-token top-left walk reads its first keys whatever the cache holds: the public plan order offers swap-AB
+    unsplit at every cache length, while bottom-right causal over the same caches splits, deeper on the longer one."""
+    from cudnn.engines.heuristics import rank
+    from cudnn.sdpa import graph_analyzer
+
+    monkeypatch.setattr(graph_analyzer, "_device_cc", lambda: (10, 7))
+    monkeypatch.setattr(graph_analyzer, "_device_sm_count", lambda: 208)
+
+    def swap_splits(s_kv, mask):
+        g = _paged_decode_graph(s_kv, mask, replay)
+        splits = [p.knobs.split_kv or 1 for p in rank(g, g._candidate_engines(), []) if p.engine_id == OFFERED[swap.NAME]]
+        assert splits, s_kv
+        return splits
+
+    for s_kv in (8192, 131072):
+        assert set(swap_splits(s_kv, mask)) == {1}, s_kv
+    bottom_right = [swap_splits(s_kv, dict(use_causal_mask_bottom_right=True))[0] for s_kv in (8192, 131072)]
+    assert 1 < bottom_right[0] < bottom_right[1], bottom_right
+
+
+@pytest.mark.parametrize("b", [24, 48, 96, 160])
+def test_paged_short_cache_decode_runs_unsplit_under_replay(b):
+    """A cache of a few KV tiles runs unsplit even in a captured graph: the combine's fixed cost outweighs the split."""
+    assert _lead(replace(_paged_decode(b, 1024), cuda_graph_replay=True)) == (swap.Geometry(d_flavor=128), 1)
 
 
 @pytest.mark.parametrize("s_kv", [8192, 32768, 131072])

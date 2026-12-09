@@ -1226,8 +1226,8 @@ def choose_decode_tile_split_kv(
       the best power of two by more than _DECODE_TILE_ODD_SPLIT_MARGIN.
 
     ``stream_bytes`` is one unit's HBM bytes per KV tile against the d256 tile the fit measured: the D128
-    swap-AB tile (:func:`sm100_d128_paged_swap_ab`) streams half of them, and the per-tensor FP8 D128 one a
-    quarter, so that many more of their streams saturate HBM.  ``resident_ctas`` (cc 10.7 line) is how many
+    swap-AB tile (:func:`sm100_d128_paged_swap_ab`) streams half of them, so twice as many of its streams saturate
+    HBM; the cc 10.7 per-tensor FP8 D128 one is fit (SM107_FP8_SWAP_AB_STREAM_BYTES).  ``resident_ctas`` (cc 10.7 line) is how many
     CTAs of the route an SM keeps resident: its waves, candidates and measured regime count
     ``sm_count * resident_ctas`` CTA slots, while saturation stays a fraction of the SMs.
 
@@ -3158,9 +3158,11 @@ def _sm100_fp8_paged_d64_swap_split(caps: Capabilities, facts, pack_g: int, cga:
 
 
 # The cc 10.7 paged per-tensor FP8 D128 swap-AB decode body (_sm107_fp8_paged_swap_split) on the decode-tile model's cc 10.7 line:
-# each unit streams a quarter of the d256 tile's bytes per KV tile, and an SM keeps two of its CTAs resident.
-SM107_FP8_SWAP_AB_STREAM_BYTES = 0.25
+# each unit's KV tile streams at this fraction of the d256 tile's rate, an SM keeps two of its CTAs resident, and a split pays
+# this fixed cost for its combine even inside a captured graph.
+SM107_FP8_SWAP_AB_STREAM_BYTES = 0.375
 SM107_FP8_SWAP_AB_RESIDENT_CTAS = 2
+SM107_FP8_SWAP_AB_CAPTURED_SPLIT_COST = 10.0
 # A masked walk (window or top-left causal) of at most this many KV tiles (a 1024-key window) runs unsplit: the split's combine
 # costs more than it saves.
 SM107_FP8_SWAP_AB_SHORT_WALK_MAX_TILES = 9
@@ -3475,7 +3477,7 @@ def _split_points(
         # machine. The shared wave model priced it as the multi-Q launch over the whole cache.
         units = facts.b * (facts.h_q // swap_pack_g)
         kv_tiles = _swa_kv_tiles(facts, token_span=facts.s_q, tile_n=128)
-        top_left = facts.causal and not facts.bottom_right
+        top_left = (facts.causal or facts.right_band_widening) and not facts.bottom_right
         if top_left:
             # the last row sees keys 0..s_q-1 (and the widened band), whatever the cache holds
             kv_tiles = min(kv_tiles, _ceil_div(facts.s_q + (facts.right_bound if facts.right_band_widening else 0), 128))
@@ -3494,7 +3496,7 @@ def _split_points(
             resident_ctas=SM107_FP8_SWAP_AB_RESIDENT_CTAS,
         )
         eager = choose_decode_tile_split_kv(**geometry, launch_cost=decode_tile_split_launch_cost(caps))
-        captured = choose_decode_tile_split_kv(**geometry, launch_cost=0.0)
+        captured = choose_decode_tile_split_kv(**geometry, launch_cost=SM107_FP8_SWAP_AB_CAPTURED_SPLIT_COST)
         lead, runner = (captured, eager) if facts.cuda_graph_replay else (eager, captured)
         points = [lead]
         for split in (runner, no_split):
