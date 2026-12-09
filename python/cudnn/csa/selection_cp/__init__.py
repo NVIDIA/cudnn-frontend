@@ -141,6 +141,11 @@ def prepare_selection_cp(
     """
     if group is None or not dist.is_initialized() or dist.get_backend(group) != "nccl":
         raise ValueError("an explicit, initialized NCCL process group is required")
+    from cudnn.frost.buffers import cutedsl_requirement_error
+
+    reason = cutedsl_requirement_error("CSA selection", require_installed=True)
+    if reason:
+        raise RuntimeError(reason)
     rank, world = dist.get_rank(group), dist.get_world_size(group)
     if rank < 0:
         raise ValueError("caller must belong to the selection process group")

@@ -27,6 +27,17 @@ def test_auto_policy_arguments():
         CsaCPSelectionPlan.from_cu_seqlens((0, 16), rank=0, world_size=1, top_k=8, policy="zigzag", rank_domain_ids=[0])
 
 
+@pytest.mark.parametrize("version", [None, ("nvidia-cutlass-dsl", "4.7.0")])
+def test_prepare_checks_dsl_before_device_setup(monkeypatch, version):
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda group: "nccl")
+    monkeypatch.setattr(buffers, "cutedsl_state", lambda: (version is not None, version))
+    with pytest.raises(RuntimeError, match="4.7.0" if version else "not installed"):
+        dsa.prepare_selection_cp((0, 16), group=object())
+
+
 @pytest.mark.parametrize("world", [8, 32, 64])
 def test_profile_free_layout(world):
     # Interleaved logical domains also exercise group-relative rank numbering.
