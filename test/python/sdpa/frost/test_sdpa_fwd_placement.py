@@ -579,6 +579,34 @@ def test_sm107_fp8_paged_decode_placement_structure():
 
 
 @pytest.mark.L0
+def test_sm107_fp8_paged_d128_q1_placement_structure():
+    """cc 10.7 per-tensor FP8 paged d128 single-row decode: a packed group in the measured range leads, except a short full cache
+    inside the module's unit band (or below its top at the shortest caches); a window leads at any length, and a sink takes the
+    verdict of the same graph without it. This pins the gate's structure, not a measured boundary."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107_fp8")
+    base = dict(_FP8_PAGED_DECODE, d_qk=128, d_v=128, device_cc=(10, 7), device_sm_count=208, s_q=1, causal=False, bottom_right=False)
+    few, many = placement.SM107_FP8_PAGED_D128_Q1_TRAIL_UNITS
+    short, trail_kv = placement.SM107_FP8_PAGED_D128_Q1_SHORT_KV, placement.SM107_FP8_PAGED_D128_Q1_TRAIL_KV
+    lo, hi = placement.SM107_FP8_PAGED_D128_Q1_GROUPS
+
+    def place(units, s_kv, group=hi, **over):
+        h_kv = 8 if units % 8 == 0 else 1
+        graph = {**base, **_SM107_FP8_QUANT, "dtype_o": cudnn.data_type.BFLOAT16, "b": units // h_kv, "h_kv": h_kv, "h_q": group * h_kv, "s_kv": s_kv}
+        return placement.place(spec, _facts(**{**graph, **over}))
+
+    L, T = placement.LEAD, placement.TRAIL
+    assert [place(u, trail_kv) for u in (few - 1, few, many, many + 1)] == [L, T, T, L]
+    assert [place(u, short) for u in (1, few - 1, many, many + 1)] == [T, T, T, L]
+    assert [place(u, trail_kv + 1) for u in (1, few, many)] == [L, L, L]
+    assert [place(u, short, window_left=511) for u in (1, few, many)] == [L, L, L]
+    assert [place(few, 4 * trail_kv, group=g) for g in (1, lo - 1, lo, hi, hi * 2)] == [T, T, L, L, T]
+    for units, s_kv in ((few, trail_kv), (few, 4 * trail_kv), (1, short)):
+        assert place(units, s_kv, has_sink=True) == place(units, s_kv), (units, s_kv)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("name,cc", [("sdpa_fwd_prefill_sm100_fp8", (10, 0)), ("sdpa_fwd_prefill_sm100_fp8", (10, 3)), ("sdpa_fwd_prefill_sm107_fp8", (10, 7))])
 def test_fp8_decode_half_o_takes_the_e4m3_o_verdict(name, cc):
     """SM10x per-tensor FP8 decode / MTP: a BF16 or FP16 O (what FlashInfer and vLLM bind) takes the verdict of the same graph
