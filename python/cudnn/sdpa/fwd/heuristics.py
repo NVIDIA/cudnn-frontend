@@ -4610,6 +4610,12 @@ def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
 BI_SPLIT_ALTERNATIVE_BYTES = 1 << 30
 # The most live query rows of a short-unit grid per KV chunk for which the SM100 D64 / D128 split still leads.
 BI_SPLIT_ROWS_PER_CHUNK = 512
+# On a grid of more than 1 / BI_SPLIT_WAVE_UNITS_DIV of the SMs, the SM100 D64 / D128 split leads only while a unit holds
+# at most max(BI_SPLIT_WAVE_ROWS, chunks) live query rows.
+BI_SPLIT_WAVE_UNITS_DIV = 4
+BI_SPLIT_WAVE_ROWS = 32
+# A split swap-AB decode over a GQA group leads the single-Q body up to this many packed query rows.
+BI_SWAP_SPLIT_ROWS = 16
 # The longest cache over which an unsplit D128 swap-AB grid smaller than the SM count still leads the single-Q body.
 BI_SWAP_D128_PARTIAL_WAVE_MAX_KV = 4096
 # A swap-AB decode over gathered pages (config_swap_ab.BI_GATHER_PAGES) also leads split from this many absolute chunks,
@@ -4703,6 +4709,10 @@ def _recommend_batch_invariant(kind, facts, offered):
                 gathered_split = chunks >= BI_GATHER_SPLIT_MIN_CHUNKS and units <= BI_GATHER_SPLIT_MAX_UNITS
                 gathered_split = gathered and gathered_split and bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES
                 rows_fit = owner is not _sm100_bi or units * facts.s_q * pack_g <= BI_SPLIT_ROWS_PER_CHUNK * chunks
+                # A grid of more than a quarter of the SMs runs its split in several waves; there each split CTA's fixed cost
+                # outweighs the shorter walk once a unit holds more live rows than BI_SPLIT_WAVE_ROWS and the cache has chunks.
+                if owner is _sm100_bi and BI_SPLIT_WAVE_UNITS_DIV * units > sms:
+                    rows_fit = rows_fit and facts.s_q * pack_g <= max(BI_SPLIT_WAVE_ROWS, chunks)
                 split_leads = (2 * units <= sms and rows_fit) or gathered_split
             else:
                 split_leads = 3 * units <= sms and 4 * chunks >= units
@@ -4710,6 +4720,12 @@ def _recommend_batch_invariant(kind, facts, offered):
                 splits = [True, False]
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
                 splits = [False, True]
+        # The SM100 D128 single-Q body leads a query shorter than its tile unpacked when the unpacked grid (one unit per
+        # query head) still fits the SMs: packing then only removes CTAs.
+        if owner is _sm100_bi and packs == [True, False] and facts.s_q < tile_m and facts.d_qk == facts.d_v == 128:
+            launched = facts.b * facts.h_q * -(-facts.s_q // tile_m) * (chunks if splits[0] else 1)
+            if launched <= (facts.device_sm_count or 132):
+                packs = [False, True]
         # The SM90 D128 body's 128 x 128 placement leads a long D128 prefill: its tile is the faster prefill body.
         if owner is _sm90_bi and _sm90_bi.d128_domain(facts) and facts.s_q >= 128:
             knobs = SdpaFwdKnobs(sched_policy=scheds[0], tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1)
@@ -4761,7 +4777,11 @@ def _recommend_batch_invariant(kind, facts, offered):
     swap_leads = (
         not quad_leads
         and lead is not None
-        and facts.s_q * (facts.h_q // facts.h_kv) <= 8
+        # Split over a GQA group, it also leads with up to BI_SWAP_SPLIT_ROWS packed rows.
+        and (
+            facts.s_q * (facts.h_q // facts.h_kv) <= 8
+            or (bool(lead.knobs.kv_chunk_split) and facts.h_q > facts.h_kv and facts.s_q * (facts.h_q // facts.h_kv) <= BI_SWAP_SPLIT_ROWS)
+        )
         and (bool(lead.knobs.kv_chunk_split) or (facts.d_qk == 128 and not d128_long_partial_wave) or facts.d_qk == 256)
     )
 
