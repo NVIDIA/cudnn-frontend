@@ -408,20 +408,20 @@ def test_sparse_and_dense_ranks_share_collective(cp_group):
 
 
 @pytest.mark.parametrize(
-    "tiny,policy,weight_dtype,deterministic",
+    "tiny,policy,weight_dtype,deterministic,k",
     [
-        (True, "zigzag", torch.float32, False),
-        (False, "zigzag", torch.bfloat16, True),
-        (False, "contiguous", torch.float32, True),
-        (False, "auto", torch.bfloat16, False),
-        (False, "auto", torch.float32, False),
+        (True, "zigzag", torch.float32, False, 8),
+        (False, "zigzag", torch.bfloat16, True, 8),
+        (False, "contiguous", torch.float32, True, 8),
+        (False, "auto", torch.bfloat16, False, 8),
+        (False, "auto", torch.float32, False, 8),
+        (False, "contiguous", torch.float32, False, 1),
     ],
 )
-def test_selection_cp_reference(cp_group, tiny, policy, weight_dtype, deterministic):
+def test_selection_cp_reference(cp_group, tiny, policy, weight_dtype, deterministic, k):
     group, dev = cp_group
     rank, world = dist.get_rank(group), dist.get_world_size(group)
     cu = tuple(range(0, 4 * (world + 2), 4)) if tiny else (0, 12, 16, 4 * (world * 17 + 5))
-    k = 8
     plan = dsa.prepare_selection_cp(
         cu,
         group=group,
@@ -462,7 +462,11 @@ def test_selection_cp_reference(cp_group, tiny, policy, weight_dtype, determinis
     keys[:, 0, 0] = torch.arange(len(keys), device=dev) % 101 + 1
     saved = dsa.selection_cp_forward(q, keys, weights, plan=plan, workspace=ws, deterministic=deterministic)
     snapshot = tuple(x.clone() for x in saved)
-    outputs = [torch.empty_like(x) for x in saved]
+    if k == 1:
+        outputs = [x.new_empty((1, hi - lo)).T for x in saved]
+        assert all(x.is_contiguous() and x.stride(-1) != 1 for x in outputs)
+    else:
+        outputs = [torch.empty_like(x) for x in saved]
     consumer = torch.cuda.Stream(device=dev)
     producer = torch.cuda.current_stream(dev)
     consumer.wait_stream(producer)

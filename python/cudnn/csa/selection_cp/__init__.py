@@ -397,6 +397,11 @@ def selection_cp_forward(qi, global_kbar, weights, *, plan, workspace, out_block
             _exchange_pair((qi, weights), (scratch["q"], scratch["weights"]), plan, scratch)
             qi, weights = scratch["q"], scratch["weights"]
             ids, scores = scratch["ids"], scratch["scores"]
+        elif k == 1:
+            # A contiguous [n, 1] caller view can have a non-unit column
+            # stride. The native output contract requires a unit stride.
+            ids = ids[:, 0].unsqueeze(1)
+            scores = scores[:, 0].unsqueeze(1)
         for w, key_rows, cu_q, cu_k, offsets, cand_offsets in plan.windows:
             if isinstance(key_rows, slice):
                 keys = global_kbar[key_rows]
