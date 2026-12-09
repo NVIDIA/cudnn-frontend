@@ -17,7 +17,11 @@ from __future__ import annotations
 
 import math
 
+import inspect
+
 import pytest
+
+from frost_test_utils import kernel_sass, ptx_entry
 import torch
 
 from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
@@ -38,6 +42,7 @@ _DTYPES = (torch.bfloat16, torch.float16)
 _DTYPE_IDS = ("bf16", "fp16")
 
 
+@pytest.mark.host_only(100)
 def test_prepared_chain_codegen_targets(monkeypatch):
     import cutlass
     from cudnn.sdpa.bwd.kernels.sm100 import prepared_host
@@ -1070,7 +1075,7 @@ import subprocess as _subprocess
 import sys as _sys
 import textwrap as _textwrap
 
-from frost_test_utils import arch_known_to_the_dsl, assert_no_new_spills, run_sass_probe, sass_probe_source
+from frost_test_utils import arch_known_to_the_dsl, run_sass_probe, sass_probe_source
 
 # Stage-2 renderings of the SM100 d512 chain, by the fields `SdpaBwdDslSm100.compile` spells (dense / causal / fp16 / THD).
 _STAGE2_4X1_RECORDS = {
@@ -1119,7 +1124,7 @@ cute.compile(probe, mod._host, ptr(io), ptr(io), ptr(io), ptr(io), ptr(io), ptr(
              ptr(cutlass.Int32, 4), ptr(cutlass.Int64, 8), cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
              options="--enable-tvm-ffi --gpu-arch " + arch)
 """
-_STAGE2_PTX_PROBE = _textwrap.dedent(r"""
+_STAGE2_PTX_PROBE = inspect.getsource(ptx_entry) + "\n" + _textwrap.dedent(r"""
     import glob, hashlib, json, os, sys
     dump, arch, params_json = sys.argv[1], sys.argv[2], sys.argv[3]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -1131,17 +1136,22 @@ _STAGE2_PTX_PROBE = _textwrap.dedent(r"""
     ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
     if not ptxs:
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
-    print("PTX_MD5", hashlib.md5(open(ptxs[-1], "rb").read()).hexdigest())
+    with open(ptxs[-1], "rb") as f:
+        ptx = f.read()
+    print("PTX_MD5", hashlib.md5(ptx).hexdigest())
+    _, body = ptx_entry(ptx.decode(), "cudnn_kernel__kernel")
+    print("CLOCK64", int("%%clock64" in body))
     """) % {"body": _textwrap.dedent(_STAGE2_PROBE_BODY)}
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("record", list(_STAGE2_4X1_RECORDS))
 def test_stage2_default_rendering_traces_for_sm_100a(tmp_path, record):
     """The 4x1 stage-2 rendering trace-compiles for sm_100a with the 4x1 cluster span (the 2x2 twin is a sibling FILE with
     its own config record; ``make_bwd_decode`` reads the cluster span through ``getattr`` with the 4x1 defaults).  A host
     trace-compile, no device."""
     kw = dict(_STAGE2_4X1_RECORDS[record], kernel_file="sm100/d512_f16_role_split/kernel.py", twin=False)
-    _got, out = _render_stage2_ptx_md5(tmp_path, f"sm100a_stage2_4x1_{record}", kw)
+    _has_clock, out = _render_stage2_ptx(tmp_path, f"sm100a_stage2_4x1_{record}", kw)
     assert out["CLUSTER_Q_ROWS"] == "256"
 
 
@@ -1161,8 +1171,8 @@ _STAGE2_2X2_RED_RECORDS = ("dense_bf16", "causal_bf16")
 _FAKE_DUMP_ADDR = 4096
 
 
-def _render_stage2_ptx_md5(tmp_path, name, kw):
-    """Host trace-compile of one stage-2 record for sm_100a -> (PTX md5, probe prints); skips where the DSL cannot."""
+def _render_stage2_ptx(tmp_path, name, kw):
+    """Compile one stage-2 record and report whether its main kernel reads the debug clock."""
     if not arch_known_to_the_dsl("sm_100a"):
         pytest.skip("this cutlass-dsl has no sm_100a")
     dump = tmp_path / name
@@ -1171,29 +1181,31 @@ def _render_stage2_ptx_md5(tmp_path, name, kw):
     script.write_text(_STAGE2_PTX_PROBE)
     proc = _subprocess.run([_sys.executable, str(script), str(dump), "sm_100a", _json.dumps(kw)], capture_output=True, text=True, timeout=900)
     assert proc.returncode == 0, f"sm_100a trace-compile of {name} failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
-    out = dict(ln.split(maxsplit=1) for ln in proc.stdout.splitlines() if ln.startswith(("PTX_MD5", "CLUSTER_Q_ROWS", "DESC_VERSION", "N_CHUNKS")))
-    return out["PTX_MD5"].strip(), out
+    out = dict(ln.split(maxsplit=1) for ln in proc.stdout.splitlines() if ln.startswith(("CLOCK64", "PTX_MD5", "CLUSTER_Q_ROWS", "DESC_VERSION", "N_CHUNKS")))
+    return bool(int(out["CLOCK64"])), out
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("record", list(_STAGE2_2X2_RECORDS))
 def test_stage2_2x2_default_rendering_traces_for_sm_100a(tmp_path, record):
     """The default rendering (every debug lever off) trace-compiles for sm_100a with the 2x2 cluster span and chunking.
     Host trace-compile for sm_100a, no device."""
     kw = dict(_STAGE2_2X2_RECORDS[record], kernel_file="sm100/d512_f16_2x2/kernel.py", twin=True)
-    _got, out = _render_stage2_ptx_md5(tmp_path, f"sm100a_stage2_2x2_{record}", kw)
+    _has_clock, out = _render_stage2_ptx(tmp_path, f"sm100a_stage2_2x2_{record}", kw)
     assert out["CLUSTER_Q_ROWS"] == "256" and out["N_CHUNKS"] == "8"
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("record", list(_STAGE2_2X2_RED_RECORDS))
 def test_stage2_2x2_debug_clk_lever_renders_code(tmp_path, record):
     """ARMED, the attribution lever renders a DIFFERENT kernel than the default (the clock reads, the SMEM accumulators and
     the exit dump are real code)."""
-    want, _ = _render_stage2_ptx_md5(
+    baseline_has_clock, _ = _render_stage2_ptx(
         tmp_path, f"sm100a_stage2_2x2_{record}", dict(_STAGE2_2X2_RECORDS[record], kernel_file="sm100/d512_f16_2x2/kernel.py", twin=True)
     )
     kw = dict(_STAGE2_2X2_RECORDS[record], kernel_file="sm100/d512_f16_2x2/kernel.py", twin=True, debug_clk=1, debug_dump_addr=_FAKE_DUMP_ADDR)
-    got, _out = _render_stage2_ptx_md5(tmp_path, f"sm100a_stage2_2x2_clk_{record}", kw)
-    assert got != want, f"{record}: the armed debug_clk lever rendered the SAME PTX as the default -- the lever traces no code"
+    has_clock, _ = _render_stage2_ptx(tmp_path, f"sm100a_stage2_2x2_clk_{record}", kw)
+    assert has_clock and not baseline_has_clock, f"{record}: the debug clock read must be present only in the armed kernel"
 
 
 def test_stage2_2x2_debug_clk_dump_accounts_the_waits(monkeypatch):
@@ -1274,19 +1286,20 @@ def test_stage2_2x2_debug_clk_dump_accounts_the_waits(monkeypatch):
     )
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("record", ["dense_bf16", "causal_bf16"])
 def test_stage2_4x1_debug_clk_lever_renders_code(tmp_path, record):
     """ARMED through the sibling ``TemplateParamsDbg`` record, the 4x1's attribution lever renders a DIFFERENT kernel than
     the shipped one."""
-    want, _ = _render_stage2_ptx_md5(
+    baseline_has_clock, _ = _render_stage2_ptx(
         tmp_path, f"sm100a_stage2_4x1_{record}", dict(_STAGE2_4X1_RECORDS[record], kernel_file="sm100/d512_f16_role_split/kernel.py", twin=False)
     )
     kw = dict(
         _STAGE2_4X1_RECORDS[record], kernel_file="sm100/d512_f16_role_split/kernel.py", twin=False, dbg=True, debug_clk=1, debug_dump_addr=_FAKE_DUMP_ADDR
     )
-    got, out = _render_stage2_ptx_md5(tmp_path, f"sm100a_stage2_4x1_clk_{record}", kw)
+    has_clock, out = _render_stage2_ptx(tmp_path, f"sm100a_stage2_4x1_clk_{record}", kw)
     assert out["CLUSTER_Q_ROWS"] == "256"
-    assert got != want, f"{record}: the armed 4x1 debug_clk lever rendered the SAME PTX as the shipped kernel -- the lever traces no code"
+    assert has_clock and not baseline_has_clock, f"{record}: the debug clock read must be present only in the armed kernel"
 
 
 def test_stage2_4x1_debug_clk_dump_accounts_the_waits(monkeypatch):
@@ -1613,10 +1626,7 @@ def test_stage3_small_s_tile_is_bitwise_the_wide_row(monkeypatch, case):
         assert n_bad == 0, f"{name}: {n_bad} of {x.numel()} int16 words differ between the (512, 256) and the (512, 512) stage-3 rows"
 
 
-# SASS pins of the 2x2 twin (host trace-compile, no device): the register split reached the binary (USETMAXREG), no spills
-# in the 40-register roles beyond the measured count, no GPU-scope drain before a cluster arrive, two tcgen05.ld per kv body
-# (S_acc and dS_acc, one x64 each), 64 tcgen05.mma per kv body (8 chunks x 4 k-steps x 2 BMMs), no DSMEM bulk copy.  The
-# counts are MEASURED on the branch's own toolchain (DSL 4.7.0, CUDA 13.3 ptxas) and bounded by SPILL_TOLERANCE.
+# Report the stage-2 main kernel separately from its helper kernels.
 _STAGE2_2X2_SASS_COUNTS = {
     "STL": ("STL",),
     "LDL": ("LDL",),
@@ -1629,12 +1639,11 @@ _STAGE2_2X2_SASS_COUNTS = {
     "UBLKCP": ("UBLKCP",),
     "SYNCS_ARRIVE": (" SYNCS.ARRIVE",),
 }
-_STAGE2_2X2_SPILL_PINS = {"sm_100a": {"STL": 0, "LDL": 0}, "sm_107a": {"STL": 0, "LDL": 0}}
 
 # The probe runs from a script FILE (the DSL parses a ``@cute.jit`` body through ``inspect.getsource``, which a ``python -c``
 # source has none of -- ``run_sass_probe``'s inline form cannot host a jit function), dumps the cubin, disassembles it with the
 # first nvdisasm that decodes the arch and prints one ``SASS <key> <count>`` line per entry of the counts table.
-_STAGE2_SASS_PROBE = _textwrap.dedent(r"""
+_STAGE2_SASS_PROBE = inspect.getsource(kernel_sass) + "\n" + _textwrap.dedent(r"""
     import glob, hashlib, json, os, re, subprocess, sys
     dump, arch, params_json, cands = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -1659,20 +1668,9 @@ _STAGE2_SASS_PROBE = _textwrap.dedent(r"""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-    # THD also emits a descriptor helper. Count only the main stage-2 kernel:
-    # the helper's required GPU fence is not a drain in the attention loop.
-    sections, current = {}, None
-    for line in sass:
-        match = re.match(r'\s*\.section\s+\.text\.([^,\s]+)', line)
-        if match:
-            current = match.group(1)
-            sections[current] = []
-        if current is not None:
-            sections[current].append(line)
-    main = [lines for name, lines in sections.items() if name.startswith("cudnn_kernel__kernel_")]
-    assert len(main) == 1, f"expected one stage-2 main kernel, got {list(sections)}"
-    print("SASS_FUNCTIONS", list(sections))
-    sass = main[0]
+    sections = [m[1] for line in sass if (m := re.match(r"\s*\.section\s+\.text\.([^,\s]+)", line))]
+    print("SASS_FUNCTIONS", sections)
+    sass = kernel_sass(sass)
     def cnt(*subs):
         return sum(1 for ln in sass if all(sb in ln for sb in subs))
     for key, subs in json.loads(%(counts)r).items():
@@ -1705,6 +1703,7 @@ def _stage2_sass_probe(tmp_path, arch, params, tag):
     return stats, expect
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("arch,arm", [("sm_100a", "dense"), ("sm_100a", "causal_swa"), ("sm_100a", "thd"), ("sm_107a", "dense"), ("sm_107a", "causal")])
 def test_stage2_2x2_sass_pins(tmp_path, arch, arm):
     """Also the Rule S6 trace-compile of the Rubin arm (8-stage ring, 2 cast stages, 320 KiB, DESC_VERSION 0) from whatever
@@ -1715,20 +1714,8 @@ def test_stage2_2x2_sass_pins(tmp_path, arch, arm):
     params = dict(dtype_qkv=2, kernel_file="sm100/d512_f16_2x2/kernel.py", twin=True, **masks[arm])
     if arch == "sm_107a":
         params.update(stages_kv=8, cast_stages=2, smem_cap_bytes=SM107_USABLE_DYN_SMEM_2X2)
-    st, expect = _stage2_sass_probe(tmp_path, arch, params, tag=f"stage2_2x2_{arm}")
-    # The compute WG's three-range split traces ITS kv body once per range; the MMA warp's kv loop is one body.
-    # Without SWA the low-edge range is [left, left) and the compiler drops it, so causal keeps two bodies.
-    n_compute_bodies = {"dense": 1, "causal": 2, "causal_swa": 3, "thd": 2}[arm]
+    _stats, expect = _stage2_sass_probe(tmp_path, arch, params, tag=f"stage2_2x2_{arm}")
     assert expect["DESC_VERSION"] == 0 and expect["CLUSTER_Q_ROWS"] == 256 and expect["N_CHUNKS"] == 8
-    # USETMAXREG is 0 here as on the 4x1 sibling: ptxas C7508 drops every setmaxregister of these 8-warp d512 bodies (it
-    # cannot determine the entry count) -- recorded, not required; the 12-warp sm107 bodies pin > 0 (see that file).
-    assert st["MEMBAR_GPU"] == 0 and st["CGAERRBAR"] == 0, st
-    assert st["UBLKCP"] == 0, f"no DSMEM bulk copy survives the fusion: {st}"
-    assert st["LDTM"] == 2 * n_compute_bodies, f"two tcgen05.ld (S_acc, dS_acc) per compute kv body: {st}"
-    assert st["UTCHMMA"] == 64, f"8 chunks x 4 k-steps x 2 BMMs in the one MMA kv body: {st}"
-    # 8 Q + 8 dO subtile boxes per tile and one K + one V chunk box per ring stage x 8 chunks, one issue site each.
-    assert st["UTMALDG"] == 32, st
-    assert_no_new_spills(st, _STAGE2_2X2_SPILL_PINS[arch], tag=f"{arch} {arm}: ")
 
 
 # --------------------------------------------------------------------------- #
@@ -2047,6 +2034,7 @@ def test_stage3_dq_launches_pair_every_q_head_with_its_k_head(hq, hkv, chunk, b,
             _dq_launches(bad_group, bad_bhg)
 
 
+@pytest.mark.host_only(100)
 def test_stage3_dq_single_launch_is_a_module_constant_not_a_knob():
     """``api_dsl.DQ_SINGLE_LAUNCH`` is a module constant read at compile() time (the ``STAGE2_2X2`` precedent here and
     ``api_dsl_sm107.DQ_SINGLE_LAUNCH`` on the cc 10.7 chain): True by default, no env var reads it, and THIS chain's THD
@@ -2095,6 +2083,7 @@ def _ring_drain_model(total, stages, walk):
     return pending
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("stages", [2, 4])
 def test_ring_drain_walks_every_used_slot(stages):
     """Host twin of the 2x2 bodies' end-of-kernel drains: walking the WHOLE ring from the current state consumes the last

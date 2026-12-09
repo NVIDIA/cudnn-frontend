@@ -157,6 +157,7 @@ def test_backward_dot_physical_layout(dim, dtype, layout, origin):
     check(reference)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L1
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_103a", "sm_107a", "sm_110a", "sm_120a"])
 @pytest.mark.parametrize("alignment", [16, 2])
