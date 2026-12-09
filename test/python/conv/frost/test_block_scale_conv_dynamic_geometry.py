@@ -8,7 +8,7 @@ from dataclasses import replace
 
 import pytest
 
-from utils import requires_block_scale_cutedsl, requires_sm100, select_and_build_frost_plan
+from utils import requires_block_scale_cutedsl, requires_frost_conv_sm, select_and_build_frost_plan
 from test_block_scale_conv import _build_graph, _reorder_f8_128x4, _unpack_fp4
 
 pytestmark = [requires_block_scale_cutedsl]
@@ -143,7 +143,7 @@ def _check_output(operands, reference, fp4_output):
 
 
 @pytest.mark.L1
-@requires_sm100
+@requires_frost_conv_sm
 @pytest.mark.parametrize("cta_group", [1, 2])
 @pytest.mark.parametrize("cta_n", [64, 192, 256])
 @pytest.mark.parametrize("fp4_output", [False, True], ids=["bf16", "fp4"])
@@ -210,7 +210,7 @@ def test_separate_graphs_reuse_and_replay(monkeypatch, dynamic, cudnn_handle, ct
 
 
 @pytest.mark.L0
-@requires_sm100
+@requires_frost_conv_sm
 def test_warm_artifact_preserves_plan_validation(monkeypatch, dynamic):
     from copy import copy
     from math import prod
