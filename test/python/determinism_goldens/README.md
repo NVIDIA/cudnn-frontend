@@ -49,7 +49,11 @@ launches.
 | --- | --- | --- | --- |
 | H100 NVL (SM90, 132 SMs) | cuDNN 9.27.0.42, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 -rs -k fp8 sdpa/frost/test_sdpa_fwd_bi.py` | 24 passed, 18 skipped (per-(token, KV head) scales, per-key FP8 and NVFP4 K/V: SM100 / SM103 only) |
 
-Not covered: H100 SXM / H200, pages under 8 keys, the 128 x 128 placement and bias with FP8 K/V (declined).
+The D128 body's 128 x 128 placement takes the same FP8 K/V at exact (128, 128): `test_d128_placement_matches_the_class`
+compares its O and Stats bytes with the 64 x 64 placement's for every plan the note offers (E4M3 and E5M2, FP16 and BF16;
+`pytest -m L0 -rs -k "fp8 or d128_placement" sdpa/frost/test_sdpa_fwd_bi.py`: 31 passed, 18 skipped, same skips).
+
+Not covered: H100 SXM / H200, pages under 8 keys and bias with FP8 K/V (declined).
 
 ### SM100 packed THD FP8 pair backward (2026-12-02 PT)
 
