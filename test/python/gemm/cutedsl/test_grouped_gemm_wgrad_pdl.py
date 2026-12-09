@@ -956,14 +956,17 @@ def test_bf16_trigger_then_wait_at_exit_beside_a_writer(kernel, counter):
 
 
 @pytest.mark.L0
-def test_wide_bf16_pdl_placement_in_ptx(tmp_path):
-    """Where the wide BF16 kernel issues griddepcontrol in each pdl_mode, read from its PTX (compile only; use_pdl and
-    CLC, so no counter reset): wait_at_start only waits, wait_then_trigger triggers right after each wait, and
-    trigger_then_wait_at_exit triggers before the first TMA copy and waits after the last one. The outcome test above
-    cannot see a missing exit wait. The defaults given explicitly compile the same PTX as no options."""
+@pytest.mark.parametrize("kernel", ["stock", "wide"])
+def test_bf16_pdl_placement_in_ptx(tmp_path, kernel):
+    """Where the BF16 kernel (the stock 2-CTA 256x256 kernel and the wide one) issues griddepcontrol in each pdl_mode,
+    read from its PTX (compile only; use_pdl, CLC, Tensor2D input and dense output, so no helper kernel): wait_at_start
+    only waits, wait_then_trigger triggers right after each wait, and trigger_then_wait_at_exit triggers before the first
+    TMA copy and waits after the last one. The outcome tests above cannot see a missing trigger or a missing exit wait.
+    The defaults given explicitly compile the same PTX as no options."""
     _require_sm100()
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+    if kernel == "wide" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
         pytest.skip("The wide BF16 wgrad is SM100/SM103/SM107 only")
+    from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
     from cudnn.gemm.cutedsl.grouped.wgrad.moe_grouped_gemm_wgrad_wide import MoEGroupedGemmWgradWideBF16Kernel
     from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import make_grouped_gemm_wgrad_bf16_problem
     from gemm.cutedsl.test_grouped_gemm_wgrad_streaming_signal import _ptx
@@ -971,7 +974,13 @@ def test_wide_bf16_pdl_placement_in_ptx(tmp_path):
     problem = make_grouped_gemm_wgrad_bf16_problem(group_k_list=BF16_GROUPS, m=1024, n=1024)
 
     def compile_ptx(name, **options):
-        return _ptx(MoEGroupedGemmWgradWideBF16Kernel(expert_cnt=len(BF16_GROUPS), use_pdl=True, **options), problem, tmp_path / name)
+        options.update(expert_cnt=len(BF16_GROUPS), use_pdl=True)
+        if kernel == "wide":
+            wgrad = MoEGroupedGemmWgradWideBF16Kernel(**options)
+        else:
+            tile, cluster = CONFIGS[1]
+            wgrad = MoEGroupedGemmWgradBF16Kernel(use_2cta_instrs=True, mma_tiler_mn=tile, cluster_shape_mn=cluster, **options)
+        return _ptx(wgrad, problem, tmp_path / name)
 
     def placement(ptx):
         """[(line, griddepcontrol op)] in PTX order, and the lines of the TMA copies."""
