@@ -73,12 +73,13 @@ elementwise `|dq_j - x_j|` (`MAE`) or `(dq_j - x_j)^2` (`MSE`), either in exact 
 - `amax` / `amaxes`: optional 1-element FP32 CUDA tensor(s) on `input.device`. When
   omitted (and `ptr_table` is not provided), per-tensor FP32 amax is computed internally
   via a fast NaN-propagating, bitwise-deterministic CuTe DSL reduction kernel (zero H2D
-  copies; CUDA-graph capture safe once warmed up). **Exception for `ptr_table`:** when
-  `ptr_table` is passed to `nvfp4_qdq_grouped_forward` with `amaxes=None`, omitted amaxes
-  are **not** computed automatically — the kernel reads the pre-populated amax device
-  addresses already stored in `ptr_table[E:2E]`. Callers must update the referenced amax
-  buffers whenever inputs change (including during CUDA graph replay) and ensure those
-  referenced amax buffers remain live and disjoint from `out`.
+  copies; CUDA-graph capture safe once warmed up). **Precedence with `ptr_table`:**
+  whenever `ptr_table` is passed to `nvfp4_qdq_grouped_forward` (whether `amaxes` is
+  supplied or `None`), omitted amaxes are **not** computed automatically and the kernel
+  always reads amax device addresses from `ptr_table[E:2E]`. Passing `amaxes` alongside
+  `ptr_table` validates dtype/shape/device and `out` overlap and helps keep those buffers
+  alive, but does not override `ptr_table[E:2E]` — callers must keep `ptr_table[E:2E]`
+  synchronized with `amaxes` (or update the referenced amax buffers in place).
 - `out`: optional preallocated contiguous output buffer on `input.device` (exact in-place
   `out is input` / `out[i]` matching `inputs[i]` is supported when amax and pointer-table
   storage are disjoint; partial/cross-expert overlap and overlap with supplied `amax`,
@@ -95,6 +96,18 @@ elementwise `|dq_j - x_j|` (`MAE`) or `(dq_j - x_j)^2` (`MSE`), either in exact 
   launch with zero host-to-device copies. When omitted, `2 <= E <= 8` executes in a single
   inline-argument launch and `E > 8` executes in `ceil(E / 8)` inline-argument chunks (also
   zero H2D copies).
+  - **Matching precondition:** `ptr_table[0:E]` must hold the exact device addresses of
+    `inputs[0:E]`, and `ptr_table[E:2E]` must hold the exact device addresses of the
+    corresponding 1-element FP32 amax buffers (`amaxes[0:E]` when `amaxes` is supplied).
+    Because `ptr_table` is never read back to the host, `16`-byte vs `32`-byte alignment
+    specialization selection and `out`-overlap checks are derived from `inputs` (and
+    `amaxes` when provided).
+  - **Buffer lifetime through execution and CUDA graph replay:** callers must keep
+    `ptr_table`, every input buffer referenced by `ptr_table[0:E]`, every amax buffer
+    referenced by `ptr_table[E:2E]`, and the output buffer (`out` or returned `outputs`)
+    alive and disjoint (aside from exact in-place `out[i]` matching `inputs[i]`) through
+    kernel completion and every CUDA graph replay, and update the referenced amax buffers
+    in place whenever inputs change.
 - **CUDA graph capture warmup:** all paths are CUDA-graph capture safe once warmed up.
   Callers must warm up each required operation path (single, inline grouped, pointer-table
   grouped, and internal amax when `amax`/`amaxes` is omitted), dtype (`bfloat16`/`float16`),

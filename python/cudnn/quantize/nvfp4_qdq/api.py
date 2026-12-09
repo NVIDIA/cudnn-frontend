@@ -388,23 +388,48 @@ def nvfp4_qdq_grouped_forward(
 
     When ``ptr_table is None`` and ``amaxes is None``, per-tensor amaxes are
     computed internally via the batched CuTe DSL NaN-propagating amax kernel.
-    When ``ptr_table`` is provided and ``amaxes is None``, omitted amaxes are
-    **not** computed automatically — the kernel reads the pre-populated amax
-    addresses from ``ptr_table[E:2E]``. Callers using that form must update the
-    referenced amax buffers whenever inputs change (including during CUDA graph
-    replay) and ensure those buffers remain live and disjoint from ``out``.
+
+    When ``ptr_table`` is provided, the kernel reads input and amax device
+    addresses directly from ``ptr_table`` with zero host-to-device transfers or
+    host reads of table contents:
+
+    * **Matching contract:** callers must populate ``ptr_table[0:E]`` with the
+      exact device addresses of ``inputs[0:E]`` and ``ptr_table[E:2E]`` with the
+      device addresses of the corresponding 1-element FP32 amax buffers
+      (matching ``amaxes[0:E]`` when ``amaxes`` is provided). Because
+      ``ptr_table`` is never read back to the host, 16B/32B alignment selection
+      and ``out``-overlap validation are derived from ``inputs`` (and ``amaxes``
+      when provided).
+    * **``amaxes`` precedence:** whether ``amaxes`` is passed or ``None``, the
+      kernel always reads amax addresses from ``ptr_table[E:2E]`` and never
+      auto-computes amaxes. Passing ``amaxes`` alongside ``ptr_table`` validates
+      dtype/shape/device and ``out`` overlap and keeps those tensors referenced
+      during the call, but does not override stale entries in
+      ``ptr_table[E:2E]``.
+    * **Buffer lifetime through replay:** callers must keep ``ptr_table``, every
+      input buffer referenced by ``ptr_table[0:E]``, every amax buffer
+      referenced by ``ptr_table[E:2E]``, and the output buffer alive and
+      disjoint (aside from exact in-place ``out[i]`` matching ``inputs[i]``)
+      throughout kernel execution and all CUDA graph replays, updating the
+      referenced amax buffers in place whenever inputs change.
 
     Heterogeneous sequences (when ``ptr_table is None`` and ``out is None``)
     validate every tensor upfront and dispatch per-tensor QDQ launches.
 
     Args:
         inputs: Sequence of contiguous BF16/FP16 CUDA tensors of shape ``(..., K)``
-            with ``K % 16 == 0``.
+            with ``K % 16 == 0``. When ``ptr_table`` is provided, ``ptr_table[0:E]``
+            must hold the exact device addresses of ``inputs[0:E]``.
         amaxes: Optional sequence of 1-element FP32 CUDA tensors matching
-            ``inputs``.
+            ``inputs``. When ``ptr_table`` is also provided, ``amaxes`` is
+            validated for shape/dtype/device and ``out`` overlap, while the
+            kernel reads amax addresses from ``ptr_table[E:2E]``.
         ptr_table: Optional caller-owned 1-D contiguous ``int64`` CUDA tensor of
-            shape ``(2 * len(inputs),)`` holding input and amax device addresses;
-            must not overlap ``out``.
+            shape ``(2 * len(inputs),)`` laid out as
+            ``[in_0..in_{E-1}, amax_0..amax_{E-1}]`` matching ``inputs`` (and
+            ``amaxes`` when provided); must not overlap ``out`` and must stay
+            alive along with all referenced buffers through execution and any
+            CUDA graph replay.
         use_4over6: Enable Four Over Six adaptive scale selection.
         e4m3_max: E4M3 scale ceiling (``256`` or ``448``).
         error_mode: Four Over Six candidate error metric (``"MAE"`` or ``"MSE"``).
