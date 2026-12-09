@@ -4,6 +4,28 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### DeCo attention forward (2026-12-09 PT)
+
+`cudnn.ops.deco_attention_forward` (experimental; `python/cudnn/deco_attention/`), forward only. Operands come from
+`deco_attention_prepare_forward` once per sequence; batches are built from those bytes. The prepare step is not covered.
+Suite: [test_deco_attention_determinism.py](../deco_attention/cutedsl/test_deco_attention_determinism.py).
+
+| Check | Measured result |
+| --- | --- |
+| Eight replays with fresh outputs under concurrent GPU work (`assert_replays`), 1 x 2048 x 2 | Matched bytewise |
+| Sequences of 1024 x 2 alone, packed as (0, 1, 2), (2, 0, 1) and duplicated (1, 1, 0), and beside a changed neighbor | Each row matched its alone bytes |
+| Warm K/V stage reuse (`assert_warm_stress`), 1 x 16384 x 8, 512 thread blocks, 128 refills per launch | 0 wrong of 3000 warm and 3000 poisoned launches; control failed 200 of 200 |
+| Independent reference (FP32 attention over the dequantized operands, [numerics suite](../deco_attention/cutedsl/test_deco_attention.py)) | Relative L2 below 0.05 |
+| Hardware golden JSONs | None committed |
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs, driver 620.70.10) | cuDNN 9.29.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 / CUDA 13.4 | `pytest -m "L0 or L1" deco_attention/cutedsl` | 12 passed, 1 skipped (the other-architecture decline) |
+| B300 SXM6 AC (SM103, 148 SMs, driver 620.70.10) | same | same | 12 passed, 1 skipped |
+| DRIVE P2021 (cc 10.0, 68 SMs) | same | same | 12 passed, 1 skipped |
+| H100 NVL (SM90) | same | same | 1 passed (the decline), 12 skipped |
+| SM107 | Unsupported (declines before compiling) | | |
+
 ### Fused NVFP4 QDQ forward (2026-12-08)
 
 `cudnn.ops.nvfp4_qdq_forward` and `cudnn.ops.nvfp4_qdq_grouped_forward` (`python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py`, forward-only — no backward op). Every 1x16 block is owned independently by one thread, and the internal FP32 amax reduction (`amax=None` / `amaxes=None`) folds magnitudes with NaN-propagating unsigned integer max atomics and canonicalizes NaN payloads to `0x7FC00000`.

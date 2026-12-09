@@ -45,6 +45,9 @@ navigation:
           - page: Attention Preparation Decode Step (SM100-class)
             path: ../../operations/attention/attention_prepare_decode.md
             slug: attention_prepare_decode
+          - page: DeCo Attention (SM100 / SM103, experimental)
+            path: ../../operations/attention/deco_attention.md
+            slug: deco_attention
           - page: Compact GQA backward (SM107)
             path: ../../operations/attention/compact_gqa_backward.md
             slug: compact_gqa_backward

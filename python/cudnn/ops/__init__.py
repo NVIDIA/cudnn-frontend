@@ -27,6 +27,8 @@ _LAZY_EXPORTS = {
     "dense_gemm_forward": ("cudnn.gemm.cake.dense", "dense_gemm_forward"),
     "dense_gemm_backward": ("cudnn.gemm.cake.dense", "dense_gemm_backward"),
     "gemm_glu_forward": ("cudnn.gemm.cutedsl.dense.swiglu.api", "gemm_glu_forward"),
+    "deco_attention_prepare_forward": ("cudnn.deco_attention.api", "deco_attention_prepare_forward"),
+    "deco_attention_forward": ("cudnn.deco_attention.api", "deco_attention_forward"),
     "gemm_glu_forward_jax": ("cudnn.gemm.cutedsl.dense.swiglu.jax_api", "gemm_glu_forward_jax"),
     "grouped_gemm_dglu_backward": ("cudnn.gemm.cutedsl.grouped.dglu.api", "grouped_gemm_dglu_backward"),
     "grouped_gemm_wgrad_backward": ("cudnn.gemm.cutedsl.grouped.wgrad.api", "grouped_gemm_wgrad_backward"),

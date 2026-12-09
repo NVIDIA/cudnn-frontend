@@ -90,6 +90,7 @@ The experimental API catalog includes:
 - [Compact GQA Backward (SM107)](/operations/Attention/compact_gqa_backward)
 - [Packed GQA training (Cake)](/operations/gqa_training)
 - [NVFP4 Attention QAT Backward](/operations/Attention/nvfp4_attention_qat_backward)
+- [DeCo Attention, NVFP4 QK with compensation channels and FP8 PV (SM100 / SM103, experimental)](/operations/Attention/deco_attention) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/attention/deco_attention.md))
 - [RMSNorm + SiLU](/operations/Normalizations/rmsnorm_silu)
 - [Fused Conv3D + Bias + Residual + RMSNorm + SiLU](/operations/Convolutions/conv3d_postops)
 - [NVFP4 Block-Scale Conversion](/operations/BlockScaling/nvfp4_block_scale_conversion)
