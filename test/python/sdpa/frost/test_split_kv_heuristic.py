@@ -364,6 +364,22 @@ def test_bi_multi_wave_split_leads_only_while_unit_rows_fit(device_cc, s_kv):
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+def test_bi_split_swap_ab_leads_gqa_up_to_swap_split_rows(device_cc):
+    """A split SM100 / SM103 BI decode over a GQA group leads with the swap-AB placement while the group's packed query
+    rows stay within BI_SWAP_SPLIT_ROWS; one query more and the single-Q body leads the split."""
+    from cudnn.sdpa.fwd.heuristics import BI_SWAP_SPLIT_ROWS
+
+    g = 4
+    shape = dict(device_cc=device_cc, b=4, h_q=8 * g, h_kv=8, d_qk=128, d_v=128, page_size=64, s_kv=8192)
+    s_q = BI_SWAP_SPLIT_ROWS // g
+    assert s_q * g > 8
+    fits = _bi_plans(**shape, s_q=s_q)
+    over = _bi_plans(**shape, s_q=s_q + 1)
+    assert fits[0][0] == "sdpa_fwd_sm100_bi_swap" and fits[0][1].kv_chunk_split, fits[:2]
+    assert over[0][0] == "sdpa_fwd_sm100_bi" and over[0][1].kv_chunk_split, over[:2]
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 def test_bi_short_gqa_query_leads_unpacked_while_unpacked_grid_fits(device_cc):
     """An SM100 / SM103 BI GQA query shorter than the tile leads unpacked while the unpacked grid (query heads x chunks)
     fits the SMs; at twice the batch it no longer fits and the packed plan leads."""
