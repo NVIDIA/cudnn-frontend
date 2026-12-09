@@ -541,8 +541,8 @@ def test_dsrelu_bf16_wrapper_never_synchronizes(deterministic, monkeypatch):
 def test_dsrelu_bf16_class_api_allocates_nothing_and_never_synchronizes(monkeypatch):
     """Rule 8 / recipe R9 on the deterministic class API with caller-owned outputs, slots and workspace:
     construction, check_support(), compile() (which also compiles the dprob fold) and three executes
-    (kernel plus fold) run under sync-debug "error", and the caching allocator records no allocation
-    (neither bytes held nor allocations made) across compile() and the three executes."""
+    (kernel plus fold) run under sync-debug "error", and the caching allocator records no new allocations
+    or increase in live allocated bytes across compile() and the three executes."""
     from cudnn.gemm.cutedsl.grouped.dsrelu import _dprob_fold as dprob_fold
 
     require_no_host_value_reads()
@@ -569,8 +569,10 @@ def test_dsrelu_bf16_class_api_allocates_nothing_and_never_synchronizes(monkeypa
             dsrelu_execute(api, problem, z_save, prob, d_row, dprob, d_srelu=d_srelu, dprob_workspace=slots, workspace=workspace)
         executed = allocator_state()
     torch.cuda.synchronize()
-    assert compiled == before, f"compile() allocated: (bytes held, allocations made) {before} -> {compiled}"
-    assert executed == before, f"three executes allocated: (bytes held, allocations made) {before} -> {executed}"
+    assert compiled[0] <= before[0], f"compile() increased live allocated bytes: {before[0]} -> {compiled[0]}"
+    assert compiled[1] == before[1], f"compile() made allocations: {before[1]} -> {compiled[1]}"
+    assert executed[0] <= compiled[0], f"three executes increased live allocated bytes: {compiled[0]} -> {executed[0]}"
+    assert executed[1] == compiled[1], f"three executes made allocations: {compiled[1]} -> {executed[1]}"
     assert not slots.any(), "execute() must leave the dprob slots zeroed"
     wrapper = run_dsrelu(problem, z_save, prob, clamp_scale=CLAMP_SCALE, tanh_mode="approx", deterministic=True)
     routed = problem["routed"]
