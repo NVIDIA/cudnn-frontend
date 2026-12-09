@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 import math
 from typing import NamedTuple
@@ -32,7 +33,6 @@ class _Plan:
     send_inverse: torch.Tensor | None
     receive_order: torch.Tensor | None
     receive_inverse: torch.Tensor | None
-    key_rows: slice | torch.Tensor
     windows: tuple
     buffers: tuple
     workspace_bytes: int
@@ -59,14 +59,14 @@ class _Result(NamedTuple):
     scores: torch.Tensor
 
 
-def _workspace(layout, key_rows, heads, dim, weight_dtype, send_order, receive_order):
+def _workspace(layout, gathered_key_rows, heads, dim, weight_dtype, send_order, receive_order):
     exchange = layout.exchange
     rows, k = exchange.target_rows, layout.top_k
     specs = []
     if layout.selection:
         specs.append(("candidates", (layout.selection.candidate_workspace_floats,), torch.float32))
-    if isinstance(key_rows, torch.Tensor):
-        specs.append(("keys", (key_rows.numel(), 1, dim), torch.bfloat16))
+    if gathered_key_rows:
+        specs.append(("keys", (gathered_key_rows, 1, dim), torch.bfloat16))
     if not exchange.identity:
         specs.extend(
             [
@@ -168,29 +168,33 @@ def prepare_selection_cp(
     exchange = layout.exchange
     send, send_inv = _permutations(exchange.send_ranges, exchange.source_rows, device)
     recv, recv_inv = _permutations(exchange.receive_ranges, exchange.target_rows, device)
-    ranges = layout.key_ranges
-    key_rows = slice(0, 0)
-    if ranges:
-        if all(x[1] == y[0] for x, y in zip(ranges, ranges[1:])):
-            key_rows = slice(ranges[0][0], ranges[-1][1])
-        else:
-            key_rows = _range_indices(ranges, device)
-
-    def metadata(values, dtype=torch.int32):
-        return torch.tensor(values, device=device, dtype=dtype)
-
-    windows = tuple(
-        (
-            w,
-            metadata(w.cu_seqlens_q),
-            metadata(w.cu_seqlens_k),
-            metadata(w.q_causal_offsets) if any(w.q_causal_offsets) else None,
-            metadata(w.candidate_offsets, torch.int64),
-        )
-        for w in (layout.selection.windows if layout.selection else ())
-    )
-    buffers, size = _workspace(layout, key_rows, num_index_heads, index_head_dim, weight_dtype, send, recv)
-    return _Plan(layout, group, device, num_index_heads, index_head_dim, weight_dtype, send, send_inv, recv, recv_inv, key_rows, windows, buffers, size)
+    windows = []
+    gathered_key_rows = 0
+    if layout.selection:
+        prefix = layout.selection.cu_seqlens_k
+        for w in layout.selection.windows:
+            # Window bounds are whole-document block boundaries, even when Q is split.
+            first = bisect_left(prefix, w.key_start)
+            last = bisect_left(prefix, w.key_end)
+            ranges = layout.key_ranges[first:last]
+            if all(left[1] == right[0] for left, right in zip(ranges, ranges[1:])):
+                key_rows = slice(ranges[0][0], ranges[-1][1])
+            else:
+                # Preserve one batched launch for windows with disjoint or repeated ranges.
+                key_rows = _range_indices(ranges, device)
+                gathered_key_rows = max(gathered_key_rows, key_rows.numel())
+            windows.append(
+                (
+                    w,
+                    key_rows,
+                    torch.tensor(w.cu_seqlens_q, device=device, dtype=torch.int32),
+                    torch.tensor(w.cu_seqlens_k, device=device, dtype=torch.int32),
+                    torch.tensor(w.q_causal_offsets, device=device, dtype=torch.int32) if any(w.q_causal_offsets) else None,
+                    torch.tensor(w.candidate_offsets, device=device, dtype=torch.int64),
+                )
+            )
+    buffers, size = _workspace(layout, gathered_key_rows, num_index_heads, index_head_dim, weight_dtype, send, recv)
+    return _Plan(layout, group, device, num_index_heads, index_head_dim, weight_dtype, send, send_inv, recv, recv_inv, tuple(windows), buffers, size)
 
 
 def _staging(buffer, like):
@@ -295,12 +299,11 @@ def selection_cp_forward(qi, global_kbar, weights, *, plan, workspace, out_block
                 plan.send_inverse,
                 plan.receive_order,
                 plan.receive_inverse,
-                plan.key_rows if isinstance(plan.key_rows, torch.Tensor) else None,
             ),
             None,
             device,
         )
-        record_streams((tensor for _, *metadata in plan.windows for tensor in metadata), None, device)
+        record_streams((tensor for _, *metadata in plan.windows for tensor in metadata if not isinstance(tensor, slice)), None, device)
         if out_block_ids is None:
             out_block_ids = torch.empty(shape, dtype=torch.int32, device=device)
         if out_scores is None:
@@ -311,12 +314,15 @@ def selection_cp_forward(qi, global_kbar, weights, *, plan, workspace, out_block
             qi = _exchange(qi, scratch["q"], plan, scratch)
             weights = _exchange(weights, scratch["weights"], plan, scratch)
             ids, scores = scratch["ids"], scratch["scores"]
-        keys = global_kbar[plan.key_rows] if isinstance(plan.key_rows, slice) else torch.index_select(global_kbar, 0, plan.key_rows, out=scratch["keys"])
-        for w, cu_q, cu_k, offsets, cand_offsets in plan.windows:
+        for w, key_rows, cu_q, cu_k, offsets, cand_offsets in plan.windows:
+            if isinstance(key_rows, slice):
+                keys = global_kbar[key_rows]
+            else:
+                keys = torch.index_select(global_kbar, 0, key_rows, out=scratch["keys"][: key_rows.numel()])
             rows = slice(w.query_start, w.query_end)
             indexer_forward_top_k_wrapper(
                 qi[rows],
-                keys[w.key_start : w.key_end],
+                keys,
                 weights[rows],
                 top_k=k,
                 ratio=layout.block_size,

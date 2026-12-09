@@ -14,7 +14,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 from cudnn.ops import dsa
-from cudnn.deepseek_sparse_attention import sparse_attn_score_recompute_wrapper
+import cudnn.deepseek_sparse_attention as kernels
 
 
 class Layer(NamedTuple):
@@ -91,7 +91,7 @@ def forward(layer, geometry, plan, workspace, group):
     kv = gather_rows(layer.kv, counts, group)
     scale = 576**-0.5
     attn = dsa.sparse_attention_forward(layer.q, kv, tokens, attn_sink=layer.sink, topk_length=length, softmax_scale=scale)
-    teacher = sparse_attn_score_recompute_wrapper(
+    teacher = kernels.sparse_attn_score_recompute_wrapper(
         layer.q[None], kv[None], attn["lse"][None], members[None], softmax_scale=scale, qhead_per_kv_head=64, topk_indices_global=True
     )["target"][0]
     target = teacher.reshape(len(ids), ids.size(1), 4).amax(-1)
@@ -168,7 +168,6 @@ def iteration(layers, geometry, plan, workspace, group):
 def measure_stages(layer, geometry, plan, workspace, group):
     """Instrument a separate warm forward, keeping event recording out of end-to-end timing."""
     import cudnn.csa.selection_cp as cp
-    import cudnn.deepseek_sparse_attention as kernels
 
     events = {"route": [], "restore": [], "indexer": []}
 

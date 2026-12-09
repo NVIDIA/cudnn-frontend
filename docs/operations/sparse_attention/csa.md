@@ -608,6 +608,7 @@ tolerance, fp64-oracle parity, determinism — at L1; run
 ## Context-parallel selection for packed training
 
 `cudnn.ops.dsa.prepare_selection_cp` prepares routing and bounded selection windows for a packed microbatch.
+Each native window reads consecutive pooled-key rows directly from the caller's tensor. A window that batches disjoint or repeated key ranges gathers them into reusable scratch sized for the largest such window.
 `cudnn.ops.dsa.selection_cp_forward` accepts fresh index queries, pooled index keys, and weights at every layer.
 This eager PyTorch interface uses an explicit NCCL subgroup and the native BF16 compressed indexer (H64, D128, ratio 4).
 All ranks supply identical host document boundaries and options, set their CUDA device before preparation,

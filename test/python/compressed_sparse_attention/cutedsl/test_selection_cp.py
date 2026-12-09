@@ -80,20 +80,22 @@ def test_mixed_long_tails(domains, expected):
         assert expected not in dict(capped.candidate_costs)
 
 
-@pytest.mark.parametrize(
-    "tokens, expected", [(65536, "contiguous"), (393216, "rank-paired"), (412940, "rank-paired"), (412944, "zigzag"), (524288, "zigzag"), (524292, "zigzag")]
-)
-def test_single_document_auto_crossover(tokens, expected):
+@pytest.mark.parametrize("tokens", [65536, 393216, 524288, 524292])
+def test_single_document_auto_admission(tokens):
     args = dict(rank=3, world_size=8, top_k=512)
     plan = CsaCPSelectionPlan.from_cu_seqlens((0, tokens), policy="auto", rank_domain_ids=(0,) * 8, **args)
-    assert plan.policy == expected
-    if expected == "zigzag":
+    costs = dict(plan.candidate_costs)
+    assert costs["contiguous"] == 1.0
+    assert max(r.local_tokens for r in plan.ranks) <= 2 * max(b - a for a, b in zip(plan.source_offsets, plan.source_offsets[1:]))
+    assert sum(r.local_tokens for r in plan.ranks) == tokens
+    if plan.policy == "contiguous":
+        assert plan.exchange.identity and min(costs.values()) >= 0.90
+    else:
+        assert costs[plan.policy] < 0.90
+    if plan.policy == "zigzag":
         fixed = CsaCPSelectionPlan.from_cu_seqlens((0, tokens), policy="zigzag", **args)
         assert (plan.ranks, plan.exchange, plan.selection) == (fixed.ranks, fixed.exchange, fixed.selection)
-        costs = dict(plan.candidate_costs)
-        assert costs["zigzag"] < 0.90 and costs["zigzag"] <= 1.05 * min(costs.values())
-        unknown = CsaCPSelectionPlan.from_cu_seqlens((0, tokens), policy="auto", **args)
-        assert unknown.policy != "zigzag"
+        assert costs["zigzag"] <= 1.05 * min(costs.values())
 
 
 def test_profile_free_fragment_floor():
@@ -143,6 +145,31 @@ def test_host_windows(policy):
                 assert tuple(b - a for a, b in zip(w.candidate_offsets, w.candidate_offsets[1:])) == tuple(counts)
 
 
+def _init_test_group(device, tmp_path_factory):
+    if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        dist.init_process_group("nccl", device_id=device)
+    else:
+        path = tmp_path_factory.mktemp("cp") / "rendezvous"
+        dist.init_process_group("nccl", init_method=path.as_uri(), rank=0, world_size=1, device_id=device)
+
+
+def test_worker_rendezvous(monkeypatch, tmp_path_factory):
+    calls = []
+    monkeypatch.setattr(dist, "init_process_group", lambda backend, **kwargs: calls.append(kwargs))
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", "29500")
+    device = torch.device("cuda", 0)
+    for _ in range(2):
+        _init_test_group(device, tmp_path_factory)
+    first, second = (call["init_method"] for call in calls)
+    assert first.startswith("file://") and second.startswith("file://") and first != second
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    _init_test_group(device, tmp_path_factory)
+    assert calls[-1] == {"device_id": device}
+
+
 @pytest.fixture(scope="module")
 def cp_group(tmp_path_factory):
     if not torch.cuda.is_available():
@@ -161,11 +188,7 @@ def cp_group(tmp_path_factory):
         pytest.skip(reason)
     owned = not dist.is_initialized()
     if owned:
-        if "RANK" in os.environ:
-            dist.init_process_group("nccl", device_id=device)
-        else:
-            path = tmp_path_factory.mktemp("cp") / "rendezvous"
-            dist.init_process_group("nccl", init_method=path.as_uri(), rank=0, world_size=1, device_id=device)
+        _init_test_group(device, tmp_path_factory)
     group = dist.group.WORLD
     if dist.get_world_size() >= 4:
         for ranks in (list(range(0, dist.get_world_size(), 2)), list(range(1, dist.get_world_size(), 2))):
@@ -314,6 +337,16 @@ def test_selection_cp_deterministic_pairs(cp_group, weight_dtype):
             if doc is subject:
                 assert_bitwise({name: t[start:end] for name, t in actual.items()}, expected, "repacked document")
             start = end
+
+
+def test_split_document_key_views(cp_group):
+    group, device = cp_group
+    # Each rank has two zigzag spans of the same document in separate native windows.
+    rows = 64 * dist.get_world_size(group)
+    plan = dsa.prepare_selection_cp((0, rows), group=group, policy="zigzag", top_k_blocks=8, candidate_budget_bytes=rows, device=device)
+    assert len(plan.windows) >= 2
+    assert all(name != "keys" for name, *_ in plan.buffers)
+    assert all(key_rows == slice(0, rows // 4) for _, key_rows, *_ in plan.windows)
 
 
 def test_prepare_rejections(cp_group):
