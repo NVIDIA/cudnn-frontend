@@ -55,6 +55,7 @@ from dataclasses import replace
 from typing import Any, Dict, Optional, Tuple
 
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.pdl import cleared
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
 from .kernel.gdn_geometry import DEFAULT_GEOMETRY, Geometry
@@ -515,7 +516,7 @@ class GdnVerifyFused:
 
     def _on_this_part(self, cfg: Cfg) -> Cfg:
         """``cfg`` with this part's shared-memory readings, the entry's geometry, the debug flag and the launch knobs, validated."""
-        cfg = replace(cfg, DEBUG=self.debug_flag, GEOM=self.geometry, **self.part, **self.launch_fields(cfg))
+        cfg = cleared(replace(cfg, DEBUG=self.debug_flag, GEOM=self.geometry, **self.part, **self.launch_fields(cfg)))
         validate_cfg(cfg)
         return cfg
 
