@@ -288,9 +288,11 @@ def knob_product(
                 for cl in clusters:
                     if two and cl[0] % 2:
                         continue
+                    # well_formed takes the dense in-cluster split only for bf16 on a 1-CTA, 1x1 cluster
+                    cks = CLUSTER_K if bs else CLUSTER_K_DENSE if in_fmt == "bf16" and not two and cl == (1, 1) else (1,)
                     for raster in RASTERS:
                         for sw in swizzles:
-                            for ck in CLUSTER_K if bs else CLUSTER_K_DENSE:
+                            for ck in cks:
                                 for swap in (False, True) if bs else (False,):
                                     for cc in (False, True) if cta_chunks else (False,):
                                         k = Knobs(
