@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Optional, Tuple
 
@@ -71,6 +72,7 @@ class GroupedGemmGluBf16API(APIBase):
         b_major: str = "k",
         use_dynamic_sched: bool = False,
         glu_layout: str = "interleaved_32",
+        situ_beta1: float = 4.0,
     ) -> None:
         if acc_dtype is None:
             acc_dtype = cutlass.Float32
@@ -131,6 +133,10 @@ class GroupedGemmGluBf16API(APIBase):
         self.generate_c = generate_c
         self.glu_layout = validate_glu_layout(glu_layout)
         self.act_func = act_func
+        self.situ_beta1 = float(situ_beta1)
+        if self.act_func == "situglu":
+            if not math.isfinite(self.situ_beta1) or self.situ_beta1 <= 0.0:
+                raise ValueError(f"situ_beta1 must be finite and positive, got {self.situ_beta1}")
         self.b_major = b_major
         self.use_dynamic_sched = use_dynamic_sched
         self._has_bias = self.bias_desc is not None
@@ -264,8 +270,8 @@ class GroupedGemmGluBf16API(APIBase):
             raise ValueError(f"acc_dtype must be torch.float32, got {self.acc_dtype}")
         if self.m_aligned != MoEGroupedGemmGluBiasBf16Kernel.FIX_PAD_SIZE:
             raise ValueError(f"m_aligned must be 256, got {self.m_aligned}")
-        if self.act_func not in ("swiglu", "geglu"):
-            raise ValueError(f"act_func must be 'swiglu' or 'geglu', got {self.act_func}")
+        if self.act_func not in ("swiglu", "geglu", "situglu"):
+            raise ValueError(f"act_func must be 'swiglu', 'geglu', or 'situglu', got {self.act_func}")
         if self.b_major not in ("k", "n"):
             raise ValueError(f"b_major must be 'k' or 'n', got {self.b_major}")
         if self.expert_cnt <= 0 or self.expert_cnt > 1024:
@@ -299,6 +305,12 @@ class GroupedGemmGluBf16API(APIBase):
         if not has_tcgen05(major):
             raise RuntimeError(f"GroupedGemmGluSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{compute_capability}")
 
+        if self.act_func == "situglu":
+            self._not_implemented_error_if(
+                compute_capability not in (100, 103),
+                f"Grouped GEMM GLU does not support situglu on SM{compute_capability} (requires SM100/SM103)",
+            )
+
         if self.glu_layout == "gate_then_up":
             self._not_implemented_error_if(compute_capability not in (100, 103, 107), "gate_then_up GLU requires SM100/103/107")
             self._not_implemented_error_if(n % 256 != 0 or self.mma_tiler_mn[1] != 256, "gate_then_up GLU requires N divisible by 256 and tile_N=256")
@@ -328,6 +340,7 @@ class GroupedGemmGluBf16API(APIBase):
             enable_bias=self._has_bias,
             generate_c=self.generate_c,
             glu_layout=self.glu_layout,
+            situ_beta1=self.situ_beta1,
         )
 
         hardware_info = cutlass.utils.HardwareInfo()
@@ -409,6 +422,11 @@ class GroupedGemmGluBf16API(APIBase):
             max_active_clusters=max_active_clusters,
             stream=fake_stream,
             linear_offset=cutlass.Float32(0.0),
+            geglu_alpha=cutlass.Float32(1.702),
+            glu_clamp_max=cutlass.Float32(7.0),
+            glu_clamp_min=cutlass.Float32(-7.0),
+            situ_beta1=cutlass.Float32(self.situ_beta1),
+            situ_beta2=cutlass.Float32(25.0),
             options="--enable-tvm-ffi",
         )
 
@@ -428,6 +446,11 @@ class GroupedGemmGluBf16API(APIBase):
             prob_tensor: torch.Tensor,
             stream: cuda.CUstream,
             linear_offset: float,
+            geglu_alpha: float = 1.702,
+            glu_clamp_max: float = 7.0,
+            glu_clamp_min: float = -7.0,
+            situ_beta1: float = 4.0,
+            situ_beta2: float = 25.0,
             workspace=None,
         ) -> None:
             if workspace is None:
@@ -449,6 +472,11 @@ class GroupedGemmGluBf16API(APIBase):
                 bias_tensor,
                 kernel_stream(stream),
                 cutlass.Float32(linear_offset),
+                cutlass.Float32(geglu_alpha),
+                cutlass.Float32(glu_clamp_max),
+                cutlass.Float32(glu_clamp_min),
+                cutlass.Float32(situ_beta1),
+                cutlass.Float32(situ_beta2),
             )
 
         self._compiled_kernel = tensor_api
@@ -532,7 +560,12 @@ class GroupedGemmGluBf16API(APIBase):
         b_ptrs: Optional[torch.Tensor] = None,
         bias_tensor: Optional[torch.Tensor] = None,
         prob_tensor: Optional[torch.Tensor] = None,
-        linear_offset: float = 0.0,
+        linear_offset: Optional[float] = None,
+        geglu_alpha: float = 1.702,
+        glu_clamp_max: float = 7.0,
+        glu_clamp_min: float = -7.0,
+        situ_beta1: Optional[float] = None,
+        situ_beta2: float = 25.0,
         current_stream: Optional[cuda.CUstream] = None,
         _workspace=None,
     ) -> None:
@@ -544,6 +577,19 @@ class GroupedGemmGluBf16API(APIBase):
             raise RuntimeError("Kernel not compiled; call compile() first")
         if prob_tensor is None:
             raise ValueError("prob_tensor is required")
+
+        if linear_offset is None:
+            linear_offset = 1.0 if self.act_func == "geglu" else 0.0
+        situ_beta1_val = self.situ_beta1 if situ_beta1 is None else float(situ_beta1)
+        if self.act_func == "situglu":
+            if not math.isfinite(situ_beta1_val) or situ_beta1_val <= 0.0:
+                raise ValueError(f"situ_beta1 must be finite and positive, got {situ_beta1}")
+            if not math.isfinite(situ_beta2) or situ_beta2 <= 0.0:
+                raise ValueError(f"situ_beta2 must be finite and positive, got {situ_beta2}")
+            if situ_beta1_val != self.situ_beta1:
+                raise ValueError(
+                    "situ_beta1 is specialized at compile time; construct and compile " f"the API with situ_beta1={situ_beta1}"
+                )
 
         operands = (a_tensor, c_tensor, d_tensor, padded_offsets, alpha_tensor, b_tensor, b_ptrs, bias_tensor, prob_tensor)
         validate_once(self._validated_signatures, self.validate_live_operands, operands)
@@ -584,5 +630,10 @@ class GroupedGemmGluBf16API(APIBase):
             prob_tensor,
             current_stream,
             linear_offset,
+            geglu_alpha,
+            glu_clamp_max,
+            glu_clamp_min,
+            situ_beta1_val,
+            situ_beta2,
             workspace_ptr,
         )

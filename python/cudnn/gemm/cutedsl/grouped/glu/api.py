@@ -313,6 +313,7 @@ class GroupedGemmGluSm100(APIBase):
                     act_func=kwargs["act_func"],
                     b_major=kwargs["b_major"],
                     use_dynamic_sched=kwargs["use_dynamic_sched"],
+                    situ_beta1=kwargs["situ_beta1"],
                 )
             else:
                 if detect_framework(kwargs["sample_a"]) == "jax":
@@ -410,7 +411,7 @@ class GroupedGemmGluSm100(APIBase):
         geglu_alpha: float = 1.702,
         glu_clamp_max: float = 7.0,
         glu_clamp_min: float = -7.0,
-        situ_beta1: float = 4.0,
+        situ_beta1: Optional[float] = None,
         situ_beta2: float = 25.0,
         current_stream: Optional[cuda.CUstream] = None,
         *,
@@ -432,21 +433,10 @@ class GroupedGemmGluSm100(APIBase):
                 ("sfd_col_tensor", sfd_col_tensor),
                 ("amax_tensor", amax_tensor),
                 ("norm_const_tensor", norm_const_tensor),
-                ("geglu_alpha", geglu_alpha if geglu_alpha != 1.702 else None),
-                (
-                    "glu_clamp_max",
-                    glu_clamp_max if glu_clamp_max != 7.0 else None,
-                ),
-                (
-                    "glu_clamp_min",
-                    glu_clamp_min if glu_clamp_min != -7.0 else None,
-                ),
             )
             forbidden = [name for name, value in scale_controls if value is not None]
             if forbidden:
                 raise ValueError(f"grouped_gemm_glu_sm100: BF16 forbids scale control " f"{forbidden[0]}")
-            if linear_offset is None:
-                linear_offset = 1.0 if self._implementation.act_func == "geglu" else 0.0
             self._implementation.execute(
                 a_tensor=a_tensor,
                 c_tensor=c_tensor,
@@ -458,6 +448,11 @@ class GroupedGemmGluSm100(APIBase):
                 bias_tensor=bias_tensor,
                 prob_tensor=prob_tensor,
                 linear_offset=linear_offset,
+                geglu_alpha=geglu_alpha,
+                glu_clamp_max=glu_clamp_max,
+                glu_clamp_min=glu_clamp_min,
+                situ_beta1=situ_beta1,
+                situ_beta2=situ_beta2,
                 current_stream=current_stream,
                 _workspace=_workspace,
             )
@@ -548,7 +543,7 @@ def _grouped_gemm_glu_block_scaled_call(call: GluCall, memo_key: Optional[tuple]
             selects ``True`` on the block-scaled backend and ``False`` on BF16.
         m_aligned: M alignment (must be 256)
         discrete_col_sfd: Generate discrete col-major scale factor tensor
-        act_func: Activation function ("swiglu", "geglu", or block-scaled "situglu")
+        act_func: Activation function ("swiglu", "geglu", or "situglu")
         linear_offset: Linear offset applied to the up branch in the
             ``act_func == "geglu"`` activation, i.e.
             ``out = (up + linear_offset) * gate * sigmoid(geglu_alpha * gate)``
@@ -1081,18 +1076,6 @@ def _normalize_glu_call(call: GluCall) -> tuple[GluCall, GroupedGemmBackend]:
                 "discrete_col_sfd",
                 call.discrete_col_sfd if call.discrete_col_sfd else None,
             ),
-            (
-                "geglu_alpha",
-                call.geglu_alpha if call.geglu_alpha != 1.702 else None,
-            ),
-            (
-                "glu_clamp_max",
-                call.glu_clamp_max if call.glu_clamp_max != 7.0 else None,
-            ),
-            (
-                "glu_clamp_min",
-                call.glu_clamp_min if call.glu_clamp_min != -7.0 else None,
-            ),
         ),
         block_scaled_dtype_pairs=_block_scaled_dtype_pairs(),
     )
@@ -1122,8 +1105,6 @@ def _normalize_glu_call(call: GluCall) -> tuple[GluCall, GroupedGemmBackend]:
         raise ValueError("prob_tensor is required for BF16")
     if call.cd_major != "n":
         raise ValueError(f"cd_major must be 'n', got {call.cd_major}")
-    if call.act_func not in ("swiglu", "geglu"):
-        raise ValueError(f"BF16 act_func must be 'swiglu' or 'geglu'; situglu is block-scaled only, got {call.act_func}")
     if normalized.c_dtype not in (cutlass.BFloat16, cutlass.Float16, cutlass.Float32):
         raise ValueError(f"c_dtype must be BF16, FP16, or FP32, got {normalized.c_dtype}")
     if normalized.d_dtype not in (cutlass.BFloat16, cutlass.Float16, cutlass.Float32):
@@ -1153,6 +1134,8 @@ def _normalize_glu_call(call: GluCall) -> tuple[GluCall, GroupedGemmBackend]:
     compute_capability = major * 10 + minor
     if not has_tcgen05(major):
         raise RuntimeError(f"GroupedGemmGluSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{compute_capability}")
+    if call.act_func == "situglu" and compute_capability not in (100, 103):
+        raise NotImplementedError(f"Grouped GEMM GLU does not support situglu on SM{compute_capability} (requires SM100/SM103)")
     return normalized, backend
 
 
@@ -1218,11 +1201,13 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
 
     overlap_margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
     workspace_bytes = (128 * call.num_experts if call.weight_mode == MoEWeightMode.DISCRETE else 0) + (4 if call.use_dynamic_sched else 0)
+    situ_beta1_cache_signature = float(call.situ_beta1) if call.act_func == "situglu" else None
     cache_key = backend_cache_key(
         GroupedGemmBackend.BF16,
         call.glu_layout,
         call.weight_mode,
         call.act_func,
+        situ_beta1_cache_signature,
         _glu_tensor_signature(call.a_tensor, dynamic_m=True),
         _glu_tensor_signature(call.b_tensor),
         call.b_shape,
@@ -1280,6 +1265,7 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
             m_aligned=call.m_aligned,
             discrete_col_sfd=False,
             act_func=call.act_func,
+            situ_beta1=call.situ_beta1,
             b_major=call.b_major,
             use_dynamic_sched=call.use_dynamic_sched,
             generate_c=call.generate_c,
@@ -1316,6 +1302,8 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
         geglu_alpha=call.geglu_alpha,
         glu_clamp_max=call.glu_clamp_max,
         glu_clamp_min=call.glu_clamp_min,
+        situ_beta1=call.situ_beta1,
+        situ_beta2=call.situ_beta2,
         current_stream=call.current_stream,
     )
     return TupleDict(
@@ -1555,6 +1543,8 @@ def grouped_gemm_glu_wrapper_sm100(
             geglu_alpha=geglu_alpha,
             glu_clamp_max=glu_clamp_max,
             glu_clamp_min=glu_clamp_min,
+            situ_beta1=situ_beta1,
+            situ_beta2=situ_beta2,
             current_stream=current_stream,
         )
         return TupleDict(

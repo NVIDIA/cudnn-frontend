@@ -561,3 +561,152 @@ def test_memo_keys_on_offsets_dtype(monkeypatch, operation):
     int64_result = dict(pick(call(int64_inputs)).items())
     assert memo.stores == 2 and len(memo) == 2
     assert_same_results(int64_result, int32_result)
+
+
+@pytest.mark.L0
+def test_glu_bf16_wrapper_reuses_compile_for_runtime_geglu_scalars(monkeypatch):
+    """Varying runtime GeGLU scalars on BF16 reuses a single compiled kernel and hits memo on repeat/linear_offset."""
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+    from gemm.cutedsl.test_grouped_gemm_glu_bf16_utils import (
+        assert_grouped_gemm_glu_close,
+        grouped_gemm_glu_bf16_reference,
+        make_grouped_gemm_glu_bf16_problem,
+    )
+
+    memo = install_memo(monkeypatch, glu_api, "_glu_wrapper_memo")
+    monkeypatch.setattr(glu_api, "_cache_of_GroupedGemmGluSm100Objects", {})
+
+    compile_count = 0
+    original_compile = glu_api.GroupedGemmGluSm100.compile
+
+    def counted_compile(self, *args, **kwargs):
+        nonlocal compile_count
+        compile_count += 1
+        return original_compile(self, *args, **kwargs)
+
+    monkeypatch.setattr(glu_api.GroupedGemmGluSm100, "compile", counted_compile)
+
+    problem = make_grouped_gemm_glu_bf16_problem(enable_bias=True, scale=1.0)
+    common = dict(
+        a_tensor=problem["a"],
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        b_tensor=problem["b"],
+        sfb_tensor=None,
+        bias_tensor=problem["bias"],
+        prob_tensor=problem["prob"],
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        act_func="geglu",
+        generate_c=True,
+    )
+
+    import cudnn
+
+    scalar_sets = [
+        dict(geglu_alpha=1.702, glu_clamp_min=-7.0, glu_clamp_max=7.0, linear_offset=1.0),
+        dict(geglu_alpha=1.0, glu_clamp_min=-10.0, glu_clamp_max=10.0, linear_offset=0.0),
+        # Changing only linear_offset (not in memo_key) must hit the memo and update output.
+        dict(geglu_alpha=1.702, glu_clamp_min=-7.0, glu_clamp_max=7.0, linear_offset=2.0),
+        # Omitting all GeGLU scalars (linear_offset=None) on a warm memo hit must reset to GPT-OSS defaults.
+        dict(),
+    ]
+    outputs = []
+    observed_memo_stores = []
+    for scalars in scalar_sets:
+        out = cudnn.grouped_gemm_glu_wrapper_sm100(**common, **scalars)
+        torch.cuda.synchronize()
+        assert compile_count == 1
+        observed_memo_stores.append(memo.stores)
+        ref_kwargs = {"linear_offset": 1.0, **scalars}
+        expected_c, expected_d = grouped_gemm_glu_bf16_reference(problem, act_func="geglu", **ref_kwargs)
+        assert_grouped_gemm_glu_close(out["c_tensor"], expected_c)
+        assert_grouped_gemm_glu_close(out["d_tensor"], expected_d)
+        outputs.append(out["d_tensor"].clone())
+
+    assert observed_memo_stores == [1, 2, 2, 2]
+    assert len(glu_api._cache_of_GroupedGemmGluSm100Objects) == 1
+    assert not torch.equal(raw_bytes(outputs[0]), raw_bytes(outputs[1]))
+    assert not torch.equal(raw_bytes(outputs[0]), raw_bytes(outputs[2]))
+    assert torch.equal(raw_bytes(outputs[0]), raw_bytes(outputs[3]))
+
+
+@pytest.mark.L0
+def test_glu_bf16_wrapper_cache_specializes_situ_beta1_only(monkeypatch):
+    """BF16 SiTU-GLU compiles per situ_beta1, reuses across situ_beta2, and hits memo for both 4.0 and custom beta1."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("SiTU-GLU requires SM100/SM103")
+
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+    from gemm.cutedsl.test_grouped_gemm_glu_bf16_utils import (
+        assert_grouped_gemm_glu_close,
+        grouped_gemm_glu_bf16_reference,
+        make_grouped_gemm_glu_bf16_problem,
+    )
+
+    memo = install_memo(monkeypatch, glu_api, "_glu_wrapper_memo")
+    monkeypatch.setattr(glu_api, "_cache_of_GroupedGemmGluSm100Objects", {})
+
+    compile_count = 0
+    original_compile = glu_api.GroupedGemmGluSm100.compile
+
+    def counted_compile(self, *args, **kwargs):
+        nonlocal compile_count
+        compile_count += 1
+        return original_compile(self, *args, **kwargs)
+
+    monkeypatch.setattr(glu_api.GroupedGemmGluSm100, "compile", counted_compile)
+
+    problem = make_grouped_gemm_glu_bf16_problem(enable_bias=True, scale=1.0)
+    common = dict(
+        a_tensor=problem["a"],
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        b_tensor=problem["b"],
+        sfb_tensor=None,
+        bias_tensor=problem["bias"],
+        prob_tensor=problem["prob"],
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        act_func="situglu",
+        generate_c=True,
+    )
+
+    import cudnn
+
+    observed_counts = []
+    observed_memo_stores = []
+    outputs = []
+    # Starts with omitted defaults (), reuses compile for beta2=8.0, specializes beta1=2.0, then hits memo on both.
+    cases = [
+        dict(),
+        dict(situ_beta1=4.0, situ_beta2=8.0),
+        dict(situ_beta1=2.0, situ_beta2=8.0),
+        dict(situ_beta1=4.0, situ_beta2=25.0),
+        dict(situ_beta1=2.0, situ_beta2=8.0),
+    ]
+    for scalars in cases:
+        out = cudnn.grouped_gemm_glu_wrapper_sm100(**common, **scalars)
+        torch.cuda.synchronize()
+        observed_counts.append(compile_count)
+        observed_memo_stores.append(memo.stores)
+        expected_c, expected_d = grouped_gemm_glu_bf16_reference(
+            problem,
+            act_func="situglu",
+            linear_offset=0.0,
+            situ_beta1=scalars.get("situ_beta1", 4.0),
+            situ_beta2=scalars.get("situ_beta2", 25.0),
+        )
+        assert_grouped_gemm_glu_close(out["c_tensor"], expected_c)
+        assert_grouped_gemm_glu_close(out["d_tensor"], expected_d)
+        outputs.append(out["d_tensor"].clone())
+
+    assert observed_counts == [1, 1, 2, 2, 2]
+    assert observed_memo_stores == [1, 2, 3, 3, 3]
+    assert len(glu_api._cache_of_GroupedGemmGluSm100Objects) == 2
+    assert not torch.equal(raw_bytes(outputs[0]), raw_bytes(outputs[1]))
+    assert not torch.equal(raw_bytes(outputs[1]), raw_bytes(outputs[2]))
+    assert torch.equal(raw_bytes(outputs[0]), raw_bytes(outputs[3]))
+    assert torch.equal(raw_bytes(outputs[2]), raw_bytes(outputs[4]))

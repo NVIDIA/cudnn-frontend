@@ -211,3 +211,74 @@ def test_the_launcher_can_be_turned_off(monkeypatch):
     monkeypatch.setattr(cpp_launcher, "ENABLED", False)
     plain = launched_wrapper("glu_")[1]
     assert cpp_launcher.cpp_launched(plain) is plain
+
+
+@pytest.mark.parametrize(
+    ("act_func", "first_scalars", "second_scalars"),
+    [
+        pytest.param(
+            "geglu",
+            dict(geglu_alpha=1.0, glu_clamp_min=-10.0, glu_clamp_max=10.0, linear_offset=0.0),
+            dict(geglu_alpha=1.0, glu_clamp_min=-10.0, glu_clamp_max=10.0, linear_offset=1.0),
+            id="bf16-geglu-linear-offset-replay",
+        ),
+        pytest.param(
+            "situglu",
+            dict(situ_beta1=2.0, situ_beta2=8.0),
+            dict(situ_beta1=4.0, situ_beta2=8.0),
+            id="bf16-situglu-nondefault-beta1-replay",
+        ),
+    ],
+)
+def test_glu_bf16_runtime_scalars_replay(act_func, first_scalars, second_scalars, monkeypatch):
+    """BF16 GLU C++ launcher replays identical scalars and re-records when runtime scalars change."""
+    if act_func == "situglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("SiTU-GLU requires SM100/SM103")
+
+    from cudnn import cpp_launcher
+    from cudnn.gemm.cutedsl.grouped.glu import api as glu_api
+
+    # Require 2 per-signature calls (HOT_CALLS=3 -> 1 shape warmup + 2 per-signature calls) so a second
+    # compile-specializing signature on the same a_tensor.shape compiles on call 1 and records on call 2.
+    monkeypatch.setattr(cpp_launcher, "HOT_CALLS", 3)
+
+    p = make_grouped_gemm_glu_bf16_problem(scale=1.0)
+    base_kwargs = dict(
+        a_tensor=p["a"].squeeze(-1),
+        sfa_tensor=None,
+        padded_offsets=p["offsets"],
+        alpha_tensor=p["alpha"],
+        b_tensor=p["b_reference"],
+        prob_tensor=p["prob"].view(-1),
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        generate_c=True,
+        act_func=act_func,
+    )
+    run, plain = launched_wrapper("glu_")
+
+    first_kwargs = dict(base_kwargs, **first_scalars)
+    for _ in range(4):  # shape warmup, per-signature warmup, record, replay
+        first_replayed = call(run, first_kwargs, {})
+    assert len(run.recordings) == 1
+    assert all(type(rec).__name__ == "_Recording" for rec in run.recordings.values())
+    assert_same_outputs(first_replayed, call(plain, first_kwargs, {}))
+
+    second_kwargs = dict(base_kwargs, **second_scalars)
+    for _ in range(3):  # compile/warmup second scalar signature, record, replay
+        second_replayed = call(run, second_kwargs, {})
+    assert len(run.recordings) == 2
+    assert all(type(rec).__name__ == "_Recording" for rec in run.recordings.values())
+    assert_same_outputs(second_replayed, call(plain, second_kwargs, {}))
+    assert not torch.equal(raw_bytes(first_replayed["d_tensor"]), raw_bytes(second_replayed["d_tensor"]))
+
+    # Prove both signatures actually replay in C++ without falling back to Python execution.
+    def unexpected_python_exec(*args, **kwargs):
+        pytest.fail("Expected C++ launcher replay instead of Python wrapper execution")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(glu_api, "execute_with_wrapper_workspace", unexpected_python_exec)
+        first_again = call(run, first_kwargs, {})
+        second_again = call(run, second_kwargs, {})
+    assert_same_outputs(first_again, first_replayed)
+    assert_same_outputs(second_again, second_replayed)

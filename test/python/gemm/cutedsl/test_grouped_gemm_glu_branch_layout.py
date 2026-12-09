@@ -363,6 +363,22 @@ def test_gate_then_up_rejects_unsupported_contract(option):
         grouped_gemm_glu_wrapper_sm100(**kwargs)
 
 
+@pytest.mark.L0
+def test_gate_then_up_bf16_rejects_situglu():
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("BF16 SiTU-GLU requires SM100/SM103")
+    from cudnn import grouped_gemm_glu_wrapper_sm100
+
+    options, b, _, _, _ = make_problem(f=256, precision="bf16")
+    with pytest.raises(NotImplementedError, match="gate_then_up"):
+        grouped_gemm_glu_wrapper_sm100(
+            **options,
+            b_tensor=b,
+            glu_layout="gate_then_up",
+            act_func="situglu",
+        )
+
+
 def unpack_fp4(tensor):
     # Independent E2M1 decoder; quantized payload is never requantized.
     table = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], device=tensor.device)

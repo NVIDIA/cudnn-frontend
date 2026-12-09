@@ -1396,7 +1396,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         geglu_alpha: float = 1.702,
         glu_clamp_max: float = 7.0,
         glu_clamp_min: float = -7.0,
-        situ_beta1: float = 4.0,
+        situ_beta1: Optional[float] = None,
         situ_beta2: float = 25.0,
         current_stream: Optional[cuda.CUstream] = None,
         *,
@@ -1445,7 +1445,8 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         :param glu_clamp_min: Lower clamp limit applied only to ``up`` (the
             kernel never lower-clamps ``gate``). Default ``-7.0``. Ignored
             when ``act_func == "swiglu"``.
-        :param situ_beta1: Gate tanh scale for SiTU-GLU. Default ``4.0``.
+        :param situ_beta1: Gate tanh scale for SiTU-GLU. Defaults to the
+            compile-time ``self.situ_beta1`` when ``None``.
         :param situ_beta2: Up-branch tanh scale for SiTU-GLU. Default ``25.0``.
         :param current_stream: CUDA stream
         :param scheduler_counter_tensor: Caller-owned contiguous CUDA int32 counter,
@@ -1482,6 +1483,8 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         # that pre-date the explicit linear_offset kwarg.
         if linear_offset is None:
             linear_offset = 1.0 if self.act_func == "geglu" else 0.0
+        if situ_beta1 is None:
+            situ_beta1 = self.situ_beta1
         if self.act_func == "situglu":
             self._value_error_if(
                 not math.isfinite(situ_beta1) or situ_beta1 <= 0.0,
