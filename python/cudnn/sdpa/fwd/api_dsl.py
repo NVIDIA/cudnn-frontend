@@ -3281,13 +3281,17 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 "Rubin half PackGQA at D256 is wired on the decode tile (a decode-shaped dense graph: S_q x G packed rows within its routed envelope) and on the paged half THD prefill (CGA2, unsplit) only; the dense d256 prefill kernel runs unpacked",
             )
             _width = self._standalone_cga(int(s_qo))
+            from .kernels.sm100.d128_fp8_swap_ab.contract import PACK_GQA_REQUIRES_DIVISIBLE as _SWAP_AB_DIVISIBLE
+
+            # An explicit per-tensor FP8 swap-AB request packs by that body's rule; a request it cannot serve declines at SWAP_AB below.
+            _default_divisible = _SWAP_AB_DIVISIBLE if (self.swap_ab == 1 and self._fp8 and self._pertensor) else True
             self._value_error_if(
                 not pack_gqa_supported(
                     int(h_qo),
                     int(h_kv),
                     partial=_partial,
                     # The SM100 / SM103 half D128 decode tile (dense, cga1) packs the whole group whatever its divisibility.
-                    requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", True)
+                    requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", _default_divisible)
                     and not (self._device_cc != (10, 7) and not self._fp8 and not self.thd and self.flavor == _SM100_DECODE_FLAVOR and _width == 1)
                     or self._decode_tile_pack_g_divisor(_width),
                 )
@@ -4211,7 +4215,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         if self.swap_ab is not None:
             self._not_implemented_error_if(
                 not self._fp8_swap_ab_leg(),
-                "SWAP_AB requires per-tensor FP8 SM100 D64 paged or SM100/SM103/SM107 D128 dense decode, CGA1 and supported query geometry, without extra epilogues",
+                "SWAP_AB requires per-tensor FP8 SM100 D64 paged, SM107 D128 paged (group packed) or SM100/SM103/SM107 D128 dense decode, CGA1 and supported query geometry, without extra epilogues",
             )
         if self.cluster_reduce:
             reason = self._cluster_reduce_decline()
@@ -4803,7 +4807,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # prefill sub-tiles. D128 keeps its existing one-unit envelope.
         explicit_fp8_decode = self.swap_ab == 1 and self._fp8_swap_ab_leg()
         fp8_d64_decode = explicit_fp8_decode and self.flavor == (64, 64)
-        if explicit_fp8_decode and not self.paged:
+        if explicit_fp8_decode and (not self.paged or self._device_cc == (10, 7)):
             params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=8)
         elif (
             self._device_cc in ((10, 0), (10, 3))
