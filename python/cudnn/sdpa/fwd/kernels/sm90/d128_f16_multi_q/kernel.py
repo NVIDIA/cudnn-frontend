@@ -2483,6 +2483,7 @@ class SM90FusedMultiHeadAttentionForward:
         stream: cuda_driver.CUstream,
         block_table: Optional[cute.Tensor] = None,
         block_table_v: Optional[cute.Tensor] = None,
+        o_scale: Optional[cutlass.Float32] = None,
         bias: Optional[cute.Tensor] = None,
     ) -> None:
         """Build the port maps and launch the kernel.
@@ -2508,6 +2509,7 @@ class SM90FusedMultiHeadAttentionForward:
         :param scale: The host softmax scale in natural units; the kernel folds ``log2(e)``
             itself. Its sign must match ``scale_mode``.
         :param stream: CUDA stream of the launch.
+        :param o_scale: The D512 template's FP8 K/V slot; always ``None`` here.
         :param bias: ``has_bias`` only: the ``(B_b, H_b, S_q, S_kv)`` additive bias in the Q/K/V
             dtype, B_b and H_b each 1 or the full extent, its key dim contiguous, its base and
             live outer pitches 16-byte aligned (prepared_host.host_bias; the binder checks them).
