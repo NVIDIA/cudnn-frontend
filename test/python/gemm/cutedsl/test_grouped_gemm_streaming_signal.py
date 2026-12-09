@@ -426,6 +426,7 @@ def test_entry_release_with_a_cross_stream_producer_deadlocks(request):
     killed, seconds, out = _topology_in_child(request)
     assert CHAIN_ENQUEUED in out, f"the child never enqueued the chain (setup failed or timed out)\n{out[-4000:]}"
     if not killed:
+        assert "1 passed" in out, f"the child failed instead of deadlocking:\n{out[-8000:]}"
         pytest.skip(f"inconclusive: the chain completed {seconds:.0f} s after enqueue; the dependent did not take the producer's SMs")
 
 
