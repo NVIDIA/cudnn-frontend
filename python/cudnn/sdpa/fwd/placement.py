@@ -976,6 +976,10 @@ SM107_FP8_D192_GAP_MAX_GROUP = 16  # cc 10.7 FP8 dense d192 x 128 decode / verif
 SM107_FP8_D192_MIN_KV = 1024  # ... and caches from 1k (2k-128k grid, 1k-128k holdout)
 SM107_FP8_D192_SINK_MIN_TOKENS = 3208  # ... with a window and a sink: b * h_kv * keys per row; the b 1 rows (~11 us) lose
 SM107_FP8_PAGED_D128_MAX_UNITS = 362  # cc 10.7 FP8 paged d128 packed group-2 s_q > 1 leads up to this b * h_kv (2^8.5)
+SM107_FP8_PAGED_D128_Q1_GROUPS = (4, 8)  # cc 10.7 FP8 paged d128 s_q == 1 leads for these packed GQA groups, except a full cache ...
+SM107_FP8_PAGED_D128_Q1_TRAIL_UNITS = (64, 192)  # ... at these b * h_kv up to SM107_FP8_PAGED_D128_Q1_TRAIL_KV keys: eng18 1.02-1.29 faster
+SM107_FP8_PAGED_D128_Q1_TRAIL_KV = 3072
+SM107_FP8_PAGED_D128_Q1_SHORT_KV = 1024  # ... or up to this cache below the unit band's top: eng18 1.02-1.09 faster
 SM120_FP8_SHORT_KV = 512  # cc 12.x per-tensor FP8 d128 prefill at or below this cache: 0.81-1.19 on 13-60 us launches
 SM120_FP8_MASKFREE_SHORT_KV = 1024  # ... mask-free at or below this cache: 0.93-1.16
 SM120_FP8_SINK_SHORT_WINDOW = 383  # cc 12.x FP8 d64 with a sink: a left window of at most this many keys (cuDNN length) ...
@@ -1787,8 +1791,8 @@ def _fp8_paged_decode(facts, sink: bool = False, half_o: bool = False) -> bool:
 
 def _sm107_fp8_paged_decode_leads(caps: Capabilities, facts) -> bool:
     """cc 10.7 per-tensor FP8 paged decode / MTP (module docstring, "SM107 per-tensor FP8 row"): d256 leads; d64 / d128 lead
-    where the row packs a GQA group whole, d128 only for s_q > 1 (a group of 2 up to SM107_FP8_PAGED_D128_MAX_UNITS), with or without a
-    sink; d512 leads for GQA without a window."""
+    where the row packs a GQA group whole, d128 for s_q > 1 (a group of 2 up to SM107_FP8_PAGED_D128_MAX_UNITS) and for s_q == 1 outside
+    the short full caches of _sm107_fp8_paged_d128_q1_trails, with or without a sink; d512 leads for GQA without a window."""
     if facts.device_cc != (10, 7) or not _fp8_paged_decode(facts, sink=True, half_o=True):
         return False
     heads, group = (facts.d_qk, facts.d_v), facts.h_q // facts.h_kv
@@ -1800,11 +1804,25 @@ def _sm107_fp8_paged_decode_leads(caps: Capabilities, facts) -> bool:
         return True
     if heads not in ((64, 64), (128, 128)) or group == 1:
         return False
-    if heads == (128, 128) and (facts.s_q == 1 or (group == 2 and facts.b * facts.h_kv > SM107_FP8_PAGED_D128_MAX_UNITS)):
+    if heads == (128, 128) and facts.s_q == 1 and _sm107_fp8_paged_d128_q1_trails(facts, group):
+        return False
+    if heads == (128, 128) and facts.s_q > 1 and group == 2 and facts.b * facts.h_kv > SM107_FP8_PAGED_D128_MAX_UNITS:
         return False
     from .heuristics import _pack_gqa_eligible, _pack_gqa_group
 
     return _pack_gqa_group(caps, facts, 128, _pack_gqa_eligible(caps, facts, 128)) == group
+
+
+def _sm107_fp8_paged_d128_q1_trails(facts, group: int) -> bool:
+    """cc 10.7 per-tensor FP8 paged d128 single-row decode (module docstring, "SM107 per-tensor FP8 row") that keeps the backend:
+    a group outside the measured ones, or a short full cache where eng18 is faster than the swap-AB body."""
+    lo, hi = SM107_FP8_PAGED_D128_Q1_GROUPS
+    if not lo <= group <= hi:
+        return True
+    units, (few, many) = facts.b * facts.h_kv, SM107_FP8_PAGED_D128_Q1_TRAIL_UNITS
+    if facts.window_left is not None or units > many:
+        return False
+    return facts.s_kv <= SM107_FP8_PAGED_D128_Q1_SHORT_KV or (units >= few and facts.s_kv <= SM107_FP8_PAGED_D128_Q1_TRAIL_KV)
 
 
 def _sm107_fp8_d192_decode_gap(caps: Capabilities, facts) -> Optional[str]:
