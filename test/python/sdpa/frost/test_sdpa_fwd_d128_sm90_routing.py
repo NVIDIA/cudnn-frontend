@@ -642,6 +642,7 @@ def _sm90_host_sources():
     return [ast.parse((root / name).read_text(encoding="utf-8")) for name in ("d128_f16_multi_q/kernel.py", "f16_three_wg/kernel.py", "prepared_host.py")]
 
 
+@pytest.mark.host_only(80)
 def test_d128_template_fits_the_shared_sm90_prepared_host():
     """D128 launches through D512's prepared host, so that host's contract is D128's too: both templates import the same
     host entries and export the same PREPARED_* values, D128's ``__call__`` takes D512's parameters (the host passes
@@ -868,6 +869,7 @@ def test_d128_claim_hand_out_runs_every_item_once_and_leaves_the_item_count():
         assert sorted(ran) == list(range(items)) and ends == n and counter == items, (items, ctas)
 
 
+@pytest.mark.host_only(80)
 def test_d128_claim_counter_contract_is_one_in_python_and_the_binder():
     """The claim counter's workspace contract has one value on every side: config_sm90.D128_CLAIM_WORKSPACE_BYTES (the
     adapter's scratch_workspace_bytes), the native dense binder's kClaimWorkspaceBytes (its ordered path's check and
@@ -895,6 +897,7 @@ def test_d128_claim_counter_contract_is_one_in_python_and_the_binder():
     assert re.search(r"^D128_CAUSAL_CLAIM: int = [01]$", api_src, re.M) and re.search(r"^D128_CLAIM_MIN_ROUNDS: int = \d+$", api_src, re.M)
 
 
+@pytest.mark.host_only(80)
 def test_each_causal_claim_is_its_own_module_and_digest():
     """A persistent causal record's two claim values are two modules with two digests (two compile keys), each carrying
     its value as CAUSAL_CLAIM; the record's default (0) is its static stride module."""
@@ -909,6 +912,7 @@ def test_each_causal_claim_is_its_own_module_and_digest():
     assert _load_kernel_template("sm90/d128_f16_multi_q/kernel.py", _record(**_CAUSAL_PERSISTENT), tag="claim_probe_sm90_d128") is mods[0]
 
 
+@pytest.mark.host_only(80)
 def test_each_causal_walk_is_its_own_module_and_digest():
     """A persistent causal record's two walks are two modules with two digests (two compile keys) in one process, each
     carrying its value as CAUSAL_WALK; the stride is the module the persistent causal record loads by default."""
@@ -922,6 +926,7 @@ def test_each_causal_walk_is_its_own_module_and_digest():
     assert _load_kernel_template("sm90/d128_f16_multi_q/kernel.py", _record(**_CAUSAL_PERSISTENT), tag="walk_probe_sm90_d128") is mods[0]
 
 
+@pytest.mark.host_only(80)
 def test_each_switch_combination_is_its_own_module_and_digest():
     """The loader keys modules on (path, record) and folds repr(record) into the digest, so the three switch records
     validate_params admits (v1, ov and ov + persistent) are three modules with three digests (three compile keys) in one
@@ -1078,6 +1083,7 @@ def _function(tree, name):
     return next(f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name == name)
 
 
+@pytest.mark.host_only(80)
 def test_q_release_follows_the_one_release_rule():
     """Q EMPTY is arrived at exactly the sites the one-release rule names: the one-tile-per-CTA epilogue, and under
     release_q the first tile (one KV tile) and the steady step at its last kv_step, each right after the wait that retires
@@ -1097,6 +1103,7 @@ def test_q_release_follows_the_one_release_rule():
     assert sites == {"epilogue": 1, "overlap_first_tile": 1, "overlap_kv_step": 1}, sites
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     ("role", "barrier", "phase", "start"),
     [
@@ -1120,6 +1127,7 @@ def test_persistent_q_waits_read_the_carried_phase(role, barrier, phase, start):
     assert len(flips) == 1, [ast.unparse(n) for n in flips]
 
 
+@pytest.mark.host_only(80)
 def test_deferred_store_wait_sits_outside_the_row_guard():
     """The persistent epilogue's O store wait runs on every lane of warp 0, outside the row guard and outside elect_sync:
     stmatrix overwrites sO for every item, including one whose rows are all past q_output_limit, while the previous
@@ -1792,6 +1800,7 @@ def test_d128_route_decides_the_earlier_routes_plans_by_l_alone():
     assert [name for name in vars(api_dsl) if name.startswith("_D128_ROUTE_")] == ["_D128_ROUTE_MAX_L"]
 
 
+@pytest.mark.host_only(80)
 def test_d128_route_runs_only_under_its_switch():
     """check_support calls the route at one place, under ``if causal_walk and D128_CAUSAL_WALK_ROUTE:``, so with the
     switch False no plan is routed and every causal record of the walk's rule keeps its record; where the route returns
@@ -1910,6 +1919,7 @@ def test_paired_walk_record_launches_one_cta_per_unit():
     assert not plain.paired_walk and plain.n_ctas == 64
 
 
+@pytest.mark.host_only(80)
 def test_both_roles_walk_with_the_same_methods():
     """The producer (tmaldg_persistent) and the compute warpgroups (walk_items) start at first_item, loop while live,
     decode with work_of and step with next_item, so under either walk they visit the same items in the same order; each

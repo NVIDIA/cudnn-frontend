@@ -573,6 +573,7 @@ def check_architecture_route(monkeypatch):
     assert loaded[-1].__file__.endswith("sm100/" + expected)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("dtype_qkv,dtype_o,split", [(0, 0, 1), (1, 2, 4), (0, 3, 4), (1, 0, 1)])
 def test_native_fp8_decode_score_release(tmp_path, dtype_qkv, dtype_o, split):
     """The production score-credit address must depend on all eight TMEM words."""

@@ -9,6 +9,7 @@ The recommended way to run tests:
 
 import cudnn
 import pytest
+import math
 import contextlib
 import random
 import torch
@@ -19,6 +20,7 @@ from datetime import datetime
 from sdpa.random_config import (
     ExecConfig,
     generate_test_seeds,
+    mhas_random_fraction,
     RandomizationContext,
     RandomBatchSize,
     RandomBlockSize,
@@ -49,22 +51,33 @@ class TestSM90ZeroKVCompatibility:
     test_zero_kv_backend_fix_boundary_is_current = staticmethod(_sm90_zero_kv_compat.test_zero_kv_backend_fix_boundary_is_current)
 
 
-def _sm100_backward_seeds(num_tests, rng_seed, extra_l0):
+def _random_cases(num_tests, rng_seed, *, extra_l0=None, witnesses=()):
+    # The geometry hashes the whole tuple, including the original draw count.
     seeds = generate_test_seeds(num_tests=num_tests, rng_seed=rng_seed)
-    # The extra seed IDs were checked on SM100. Keep the full L0 sweep on other
-    # devices and when the caller changes the number or sequence of draws.
+    fraction = mhas_random_fraction()
     compact = (
-        not int(os.environ.get("MHAS_NUM_TESTS", "0"))
+        extra_l0 is not None
+        and not int(os.environ.get("MHAS_NUM_TESTS", "0"))
         and not int(os.environ.get("MHAS_SEED_OFFSET", "0"))
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability() == (10, 0)
     )
+    deeper = {idx for idx, _, _ in seeds if compact and idx % 2 == 0 and idx not in extra_l0}
+    if fraction < 1:
+        # Apply the floor independently to the existing L0 and L1 populations.
+        kept = set(witnesses)
+        for group in (False, True):
+            indices = [idx for idx, _, _ in seeds if (idx in deeper) == group]
+            kept.update(indices[: max(4, math.ceil(len(indices) * fraction))])
+        seeds = [seed for seed in seeds if seed[0] in kept]
+        deeper.difference_update(witnesses)
+
     cases = []
     for seed in seeds:
-        index = seed[0]
-        level = pytest.mark.L0 if not compact or index % 2 or index in extra_l0 else pytest.mark.L1
-        cases.append(pytest.param(seed, marks=level, id=f"test{index}"))
-    return cases
+        idx = seed[0]
+        marks = () if extra_l0 is None else (pytest.mark.L1 if idx in deeper else pytest.mark.L0,)
+        cases.append(pytest.param(seed, marks=marks, id=f"test{idx}"))
+    return pytest.mark.parametrize("test_no", cases)
 
 
 # fmt: off
@@ -172,7 +185,7 @@ def _sq1_sink_token():
 # # ==================================
 # # L0 fprop tests
 # # ==================================
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=512, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(512, 888, witnesses=(387,))
 @pytest.mark.L0
 def test_sdpa_random_fwd_L0(env_info, test_no, request, cudnn_handle):
 
@@ -202,7 +215,7 @@ def test_sdpa_random_fwd_L0(env_info, test_no, request, cudnn_handle):
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 888)
 @pytest.mark.L1
 def test_sdpa_random_fwd_unified_L1(env_info, test_no, request, cudnn_handle):
 
@@ -240,7 +253,7 @@ def test_sdpa_random_fwd_unified_L1(env_info, test_no, request, cudnn_handle):
 # # ==================================
 
 # Additional seeds cover passing head dimensions and feature pairs missing from the odd draws.
-@pytest.mark.parametrize("test_no", _sm100_backward_seeds(512, 844, {2, 12, 54, 296, 300, 324, 326, 366, 452}))
+@_random_cases(512, 844, extra_l0={2, 12, 54, 296, 300, 324, 326, 366, 452}, witnesses=(76, 130, 262, 319, 468))
 def test_sdpa_random_bwd_L0(env_info, test_no, request, cudnn_handle):
 
     test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
@@ -276,7 +289,7 @@ def test_sdpa_random_bwd_L0(env_info, test_no, request, cudnn_handle):
 # # L0 fprop tests with s_q=1
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=256, rng_seed=111), ids=lambda p: f"test{p[0]}")
+@_random_cases(256, 111)
 @pytest.mark.L0
 def test_sdpa_random_sq1_L0(env_info, test_no, request, cudnn_handle):
 
@@ -309,7 +322,7 @@ def test_sdpa_random_sq1_L0(env_info, test_no, request, cudnn_handle):
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=111), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 111)
 @pytest.mark.L1
 def test_sdpa_random_sq1_unified_L1(env_info, test_no, request, cudnn_handle):
 
@@ -476,7 +489,7 @@ def test_sdpa_ragged_decode_stats(cudnn_handle, request, dtype, offset_dtype, us
 # # L0 lean attention, s_kv=513..4096
 # # =====================================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=256, rng_seed=222), ids=lambda p: f"test{p[0]}")
+@_random_cases(256, 222)
 @pytest.mark.L0
 def test_sdpa_random_lean_attn_L0(env_info, test_no, request, cudnn_handle):
 
@@ -508,7 +521,7 @@ def test_sdpa_random_lean_attn_L0(env_info, test_no, request, cudnn_handle):
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=222), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 222)
 @pytest.mark.L1
 def test_sdpa_random_lean_attn_unified_L1(env_info, test_no, request, cudnn_handle):
 
@@ -667,7 +680,7 @@ def _exec_sdpa_on_frost(
             assert (bool(have) if isinstance(want, bool) else have) == want, f"expected {name}={want} on {engine!r}, got {got}"
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=64, rng_seed=2004), ids=lambda p: f"test{p[0]}")
+@_random_cases(64, 2004)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_gqa_partial_pack_frost_L0(env_info, test_no, request, cudnn_handle):
 
@@ -703,7 +716,7 @@ def test_sdpa_fwd_paged_gqa_partial_pack_frost_L0(env_info, test_no, request, cu
     _exec_sdpa_on_frost(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=48, rng_seed=6607857), ids=lambda p: f"test{p[0]}")
+@_random_cases(48, 6607857)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_thd_decode_frost_L0(env_info, test_no, request, cudnn_handle):
     """FlashInfer's prefill-style paged graph at one token per sequence (nvbug
@@ -755,7 +768,7 @@ def _require_frost_sm120(engine="sdpa_fwd_sm120_f16_general"):
         pytest.skip("needs the cutedsl extra (nvidia-cutlass-dsl) at the FROST floor")
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=48, rng_seed=120120), ids=lambda p: f"test{p[0]}")
+@_random_cases(48, 120120)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_thd_prefill_frost_sm120_L0(env_info, test_no, request, cudnn_handle):
     """The serving prefill graph on SM120: ragged Q/O/Stats over page pools and block tables
@@ -1075,7 +1088,7 @@ def test_sdpa_paged_decode_sink_d256_frost_L0(env_info, case_id, s_q, batches, h
 # # L0 ragged tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=256, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(256, 888, witnesses=(1,))
 @pytest.mark.L0
 def test_sdpa_random_fwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 
@@ -1510,7 +1523,7 @@ def test_sdpa_te_thd_offsets_x_capacity_L1(dtype, d, scale, padded, bucketed, tr
     _run_te_case(cfg, request, cudnn_handle, monkeypatch)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 888)
 @pytest.mark.L1
 def test_sdpa_random_fwd_ragged_unified_L1(env_info, test_no, request, cudnn_handle):
 
@@ -1548,7 +1561,7 @@ def test_sdpa_random_fwd_ragged_unified_L1(env_info, test_no, request, cudnn_han
     cudnn.backend_version() < 92400,
     reason="ragged offset multiplier requires cuDNN >= 9.24.0",
 )
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 888)
 @pytest.mark.L1
 def test_sdpa_random_fwd_ragged_offset_multiplier_unified_L1(env_info, test_no, request, cudnn_handle):
 
@@ -1581,7 +1594,7 @@ def test_sdpa_random_fwd_ragged_offset_multiplier_unified_L1(env_info, test_no, 
 
 
 # Additional seeds cover passing head dimensions and feature pairs missing from the odd draws.
-@pytest.mark.parametrize("test_no", _sm100_backward_seeds(384, 888, {32, 34, 78, 114, 186, 208}))
+@_random_cases(384, 888, extra_l0={32, 34, 78, 114, 186, 208}, witnesses=(38, 46, 130, 214, 370))
 def test_sdpa_random_bwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 
     test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
@@ -1620,7 +1633,7 @@ def test_sdpa_random_bwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 # # L0 paged tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=384, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(384, 888)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_L0(env_info, test_no, request, cudnn_handle):
 
@@ -1652,7 +1665,7 @@ def test_sdpa_fwd_paged_L0(env_info, test_no, request, cudnn_handle):
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 888)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_unified_L0(env_info, test_no, request, cudnn_handle):
 
@@ -1687,7 +1700,7 @@ def test_sdpa_fwd_paged_unified_L0(env_info, test_no, request, cudnn_handle):
 # # L0 paged decode on the FROST SM100 row (split-KV, ragged max)
 # # ==========================================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=2001), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 2001)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_decode_split_frost_L0(env_info, test_no, request, cudnn_handle):
     """Paged decode (s_q=1) with the declared KV maximum drawn freely -- almost
@@ -1786,7 +1799,7 @@ def test_sdpa_fwd_paged_decode_split_frost_pinned_L0(env_info, case_id, diag_ali
 # # L0 fprop block mask tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 888, witnesses=(4,))
 @pytest.mark.L0
 def test_sdpa_random_fwd_unified_block_mask_L0(env_info, test_no, request, cudnn_handle):
 
@@ -1842,7 +1855,7 @@ def _paged_mla_randomization(s_q_s_kv):
     )
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=64, rng_seed=2006), ids=lambda p: f"test{p[0]}")
+@_random_cases(64, 2006)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_mla_decode_L0(env_info, test_no, request, cudnn_handle):
     """Paged decode / MTP (s_q in [1, 8]) over MLA-shaped head dims: the native
@@ -1874,7 +1887,7 @@ def test_sdpa_fwd_paged_mla_decode_L0(env_info, test_no, request, cudnn_handle):
     _exec_sdpa_on_frost(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=64, rng_seed=2007), ids=lambda p: f"test{p[0]}")
+@_random_cases(64, 2007)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_mla_frost_L0(env_info, test_no, request, cudnn_handle):
     """Paged PREFILL-shaped queries (s_q in [64, 256]: chunked prefill over a paged
@@ -2082,7 +2095,7 @@ def _must_run(request):
         pytest.fail(f"this config must run, not skip: {e}", pytrace=False)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=64, rng_seed=2010), ids=lambda p: f"test{p[0]}")
+@_random_cases(64, 2010)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_d512_frost_L0(env_info, test_no, request, cudnn_handle):
     """Paged KV decode / speculative-decode (s_q in [1, 8]) on the d512 (DSv4-class)
@@ -2203,7 +2216,7 @@ def test_sdpa_fwd_paged_d512_prefill_frost_pinned_L0(env_info, request, cudnn_ha
 # # L0 fprop bias tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 888)
 @pytest.mark.L0
 def test_sdpa_random_fwd_bias_L0(env_info, test_no, request, cudnn_handle):
 
@@ -2236,7 +2249,7 @@ def test_sdpa_random_fwd_bias_L0(env_info, test_no, request, cudnn_handle):
 # # L0 bprop bias tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 888, witnesses=(9,))
 @pytest.mark.L0
 def test_sdpa_random_bwd_bias_L0(env_info, test_no, request, cudnn_handle):
 
@@ -2273,7 +2286,7 @@ def test_sdpa_random_bwd_bias_L0(env_info, test_no, request, cudnn_handle):
 # # L0 FP8 fprop tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=384, rng_seed=999), ids=lambda p: f"test{p[0]}")
+@_random_cases(384, 999, witnesses=(69, 136))
 @pytest.mark.L0
 def test_sdpa_fp8_fwd_L0(env_info, test_no, request, cudnn_handle):
 
@@ -2343,7 +2356,7 @@ def test_sdpa_fp8_fwd_L0(env_info, test_no, request, cudnn_handle):
 # # L0 FP8 bprop tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=384, rng_seed=998), ids=lambda p: f"test{p[0]}")
+@_random_cases(384, 998, witnesses=(33, 62, 212, 310, 332))
 @pytest.mark.L0
 def test_sdpa_fp8_bwd_L0(env_info, test_no, request, cudnn_handle):
 
@@ -2388,7 +2401,7 @@ def test_sdpa_fp8_bwd_L0(env_info, test_no, request, cudnn_handle):
 # # L0 FP8 paged attention tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=997), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 997)
 @pytest.mark.L0
 def test_sdpa_fp8_fwd_paged_L0(env_info, test_no, request, cudnn_handle):
 
@@ -2526,7 +2539,7 @@ def test_sdpa_fp8_paged_equal_head_and_query_axes(request, cudnn_handle, monkeyp
     _exec_sdpa_fp8_expect_frost(cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=64, rng_seed=2005), ids=lambda p: f"test{p[0]}")
+@_random_cases(64, 2005)
 @pytest.mark.L0
 def test_sdpa_fp8_fwd_paged_decode_frost_L0(env_info, test_no, request, cudnn_handle):
     """Decode / MTP-shaped (s_q <= 8) fp8 paged graphs over the DEFAULT plan walk, each
@@ -2693,7 +2706,7 @@ def test_sdpa_fp8_fwd_paged_prefill_pinned_frost_L0(env_info, request, cudnn_han
 # # L0 FP8 THD (ragged) fprop tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=996), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 996)
 @pytest.mark.L0
 def test_sdpa_fp8_fwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 
@@ -2743,7 +2756,7 @@ def test_sdpa_fp8_fwd_ragged_L0(env_info, test_no, request, cudnn_handle):
     cudnn.backend_version() <= 92100,
     reason="ragged FP8 backward requires cuDNN > 9.21.0",
 )
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=995), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 995, witnesses=(31,))
 @pytest.mark.L0
 def test_sdpa_fp8_bwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 
@@ -2788,7 +2801,7 @@ def test_sdpa_fp8_bwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 # # L0 MXFP8 fprop tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=384, rng_seed=1001), ids=lambda p: f"test{p[0]}")
+@_random_cases(384, 1001, witnesses=(34, 241))
 @pytest.mark.L0
 def test_sdpa_mxfp8_fwd_L0(env_info, test_no, request, cudnn_handle):
     if torch.cuda.get_device_capability() < (10, 0):
@@ -2910,7 +2923,7 @@ def _run_mxfp8_paged(test, test_no, request, cudnn_handle):
             del os.environ["CUDNN_RESCALE_THRESHOLD"]
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=64, rng_seed=2006), ids=lambda p: f"test{p[0]}")
+@_random_cases(64, 2006)
 @pytest.mark.L0
 def test_sdpa_mxfp8_fwd_paged_decode_frost_L0(env_info, test_no, request, cudnn_handle):
     """Decode / MTP-shaped (s_q <= 8) MXFP8 paged graphs at page sizes 128 / 256, d256, over the
@@ -3042,14 +3055,11 @@ def test_sdpa_mxfp8_fwd_narrow_band_phantom_frost_L0(env_info, request, cudnn_ha
 # # ==================================
 
 # Retain every passing MXFP8 seed in the GB200 baseline and representative declines.
-@pytest.mark.parametrize(
-    "test_no",
-    _sm100_backward_seeds(512, 1002, {
+@_random_cases(512, 1002, extra_l0={
         6, 10, 12, 16, 30, 46, 48, 54, 70, 74, 92, 98, 102, 114, 120, 122, 128, 130, 156, 164, 170, 174, 178, 184,
         204, 206, 224, 236, 238, 240, 244, 264, 268, 270, 282, 294, 304, 306, 316, 322, 332, 334, 340, 346, 348, 358,
         360, 362, 364, 388, 394, 398, 414, 426, 428, 440, 442, 444, 456, 464, 472, 476, 494, 496, 502, 504,
-    }),
-)
+    }, witnesses=(59, 450))
 @pytest.mark.skipif(cudnn.backend_version() < 92900, reason="Known MXFP8 backward amax issue in cuDNN < 9.29")
 def test_sdpa_mxfp8_bwd_L0(env_info, test_no, request, cudnn_handle):
     if torch.cuda.get_device_capability() < (10, 0):
@@ -3171,7 +3181,7 @@ def test_sdpa_mixed_seq_len_forms_L0(env_info, cu_sides, diag_align, right_bound
 # d128 DECODE tile behind sdpa_fwd_prefill_sm100's TILE_CGA_M knob.
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=2008), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 2008)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_decode_tile_frost_L0(env_info, test_no, request, cudnn_handle):
     """Paged decode / MTP shapes the FROST d128 decode tile serves: s_q in [1, 8]
@@ -3263,7 +3273,7 @@ def test_sdpa_fwd_paged_decode_tile_flashinfer_pinned_L0(env_info, request, cudn
     _exec_sdpa_on_frost(test.cfg, request, cudnn_handle, cga=1)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=2003), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 2003)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_decode_mtp_frost_L0(env_info, test_no, request, cudnn_handle):
     """Paged GQA decode (S_q=1) and MTP (S_q in [2, 8]) on the FROST SM100 d128
@@ -3495,7 +3505,7 @@ def _decode_d256_heads(rng):
     return group * h_k, h_k, h_k
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=2009), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 2009)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_decode_d256_frost_L0(env_info, test_no, request, cudnn_handle):
     """Decode-shaped paged d256 (Qwen3-Next / Qwen3.5 class): S_q in [1, 8] over 8:1
@@ -3789,7 +3799,7 @@ def _require_frost_sm107(engine):
         pytest.skip(f"{reason}: this test asserts FROST routing")
 
 
-def _cc107_sweep(base_count, rng_seed):
+def _cc107_sweep(base_count, rng_seed, *, witnesses=()):
     """Parametrize a cc 10.7-only sweep over ``base_count * _CC107_SWEEP_MULT`` seeded cases (a fresh
     seed: the geometry hash depends on the count, which is why these are new functions rather than a
     multiplier on the existing sweeps).  Off a cc 10.7 device the function is not collected at all
@@ -3799,7 +3809,7 @@ def _cc107_sweep(base_count, rng_seed):
         if not _CC107_DEVICE:
             fn.__test__ = False
             return fn
-        return pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=base_count * _CC107_SWEEP_MULT, rng_seed=rng_seed), ids=lambda p: f"test{p[0]}")(fn)
+        return _random_cases(base_count * _CC107_SWEEP_MULT, rng_seed, witnesses=witnesses)(fn)
     return decorate
 
 
@@ -4252,7 +4262,7 @@ def _p2_default(cfg, request, cudnn_handle):
         print(f"@@@@ P2 default walk served by {frost_routing.LAST_PLAN[0] or 'the cuDNN backend'}")
 
 
-@_cc107_sweep(192, 10720)
+@_cc107_sweep(192, 10720, witnesses=(340,))
 @pytest.mark.L0
 def test_sdpa_fwd_paged_thd_sink_cc107_half_L0(env_info, test_no, request, cudnn_handle):
     """Paged KV on the cc 10.7 half row with the attention sink DRAWN 1:1: ragged (THD) Q over d128 / d256 pools; a

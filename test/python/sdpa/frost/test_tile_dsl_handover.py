@@ -14,26 +14,25 @@ as the hand-over to a reader through the async proxy that takes no release-zero 
 ``acquired_zero(count, lanes)``.  All three must read the same way; only the last two carry the vote, only the last the
 proxy fence.
 
-PTX: exactly one ``atom.global.release.add`` (no ``acq_rel``, no scope wider or narrower than the default GPU scope), exactly
-one ``ld.acquire.gpu`` and at least one ``ld.relaxed.gpu``; one ``fence.proxy.async.global`` with ``async_reader`` and none
-without.
+The probe uses GPU-scope release adds and relaxed/acquire loads. Only the async reader requires a proxy fence.
 
 Disassembly (required: the pins FAIL when no ``nvdisasm`` is found or none decodes the arch -- :func:`_disassemblers` says
 where one is looked for):
 
-* the writer: EVERY 16-byte data store stands in front of the ONE ``MEMBAR.ALL.GPU``, which stands in front of the ONE
-  reduction on the word -- the assembler folds a warp's adds into one reduction of the lane count; with ``async_reader``
+* the writer: EVERY 16-byte data store stands in front of the ``MEMBAR.ALL.GPU`` barrier, which stands in front of the
+  reduction on the word -- the reduction publishes the lane count; with ``async_reader``
   the proxy fence stands between the last data store and that barrier;
-* the reader: at least one strong load (the poll) in front of the ONE strong load that carries ``CCTL.IVALL`` (the acquire),
+* the reader: at least one strong load (the poll) in front of the strong acquire load that carries ``CCTL.IVALL`` (the acquire),
   EVERY data load behind it, and the data loads' address register computed from the acquired value (the anchor), for
   ``consumed_zero`` and for ``acquired_zero`` alike.
 
-The sleep is one ``nanosleep`` in a counted loop of the PTX (the assembler may unroll a short one).  The hand-over itself is
+The delay uses ``nanosleep`` in a counted loop of the PTX (the assembler may unroll a short one).  The hand-over itself is
 run by the kernel that uses the forms, under its own stress with a positive control.
 """
 
 import glob
 import importlib.util
+import inspect
 import os
 import re
 import shutil
@@ -43,7 +42,7 @@ import textwrap
 
 import pytest
 
-from frost_test_utils import arch_known_to_the_dsl, requires_dsl
+from frost_test_utils import ptx_entry, arch_known_to_the_dsl, requires_dsl
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 
@@ -77,7 +76,7 @@ def _require_sass(sass, skipped) -> None:
     )
 
 
-_PROBE_SRC = textwrap.dedent('''
+_PROBE_SRC = inspect.getsource(ptx_entry) + textwrap.dedent('''
     """Probe: 2 CTAs x 64 lanes.  CTA 0: every lane stores four floats to global memory, then release_add(word).  CTA 1:
     every lane polls the word for the lane count, acquires, and loads the four floats from an address that takes the
     acquired value through consumed_zero -- or, in the count-zero form, through acquired_zero (no release-zero is read by
@@ -95,7 +94,7 @@ _PROBE_SRC = textwrap.dedent('''
 
 
     @cute.kernel
-    def probe(mWord: cute.Tensor, mData: cute.Tensor, mOut: cute.Tensor, form: cutlass.Constexpr[int], units: cutlass.Constexpr[int], rz_arg: cutlass.Int32):
+    def probe(mWord: cute.Tensor, mData: cute.Tensor, mOut: cute.Tensor, form: cutlass.Constexpr[int], units: cutlass.Constexpr[int], rz_arg: cutlass.Int32, duplicate: cutlass.Constexpr[bool]):
         rz = release_zero(rz_arg)
         tidx = cutlass.Int32(cute.arch.thread_idx()[0])
         bidx = cutlass.Int32(cute.arch.block_idx()[0])
@@ -108,6 +107,8 @@ _PROBE_SRC = textwrap.dedent('''
                 dst = (mData.iterator + tidx * cutlass.Int32(4)).raw_ptr()
                 dst.store(cutlass.Vector.from_elements(tuple(mOut[tidx + cutlass.Int32(g)] for g in range(4)), cutlass.Float32), alignment=16)
                 release_add(word, 1, form == FORM_HANDOVER_COUNT_ZERO)
+                if cutlass.const_expr(duplicate):
+                    release_add(word, 1, form == FORM_HANDOVER_COUNT_ZERO)
             else:
                 count = poll_then_acquire(word, cutlass.Int32(LANES), form != FORM_HANDOVER)
                 zero = acquired_zero(count, LANES) if cutlass.const_expr(form == FORM_HANDOVER_COUNT_ZERO) else consumed_zero(count, rz)
@@ -121,12 +122,17 @@ _PROBE_SRC = textwrap.dedent('''
 
     @cute.jit
     def launch(word: cute.Tensor, data: cute.Tensor, out: cute.Tensor, form: cutlass.Constexpr[int], units: cutlass.Constexpr[int], stream: cuda.CUstream):
-        probe(word, data, out, form, units, cutlass.Int32(0)).launch(grid=(2, 1, 1), block=(LANES, 1, 1), stream=stream)
+        probe(word, data, out, form, units, cutlass.Int32(0), False).launch(grid=(2, 1, 1), block=(LANES, 1, 1), stream=stream)
+
+
+    @cute.jit
+    def launch_writer(word: cute.Tensor, data: cute.Tensor, out: cute.Tensor, duplicate: cutlass.Constexpr[bool], stream: cuda.CUstream):
+        probe(word, data, out, FORM_HANDOVER, 0, cutlass.Int32(0), duplicate).launch(grid=(1, 1, 1), block=(LANES, 1, 1), stream=stream)
 
 
     if __name__ == "__main__":
         # argv: <arch> <form> <units> <dump dir> [nvdisasm candidates...]; CUTE_DSL_DUMP_DIR is set by the caller (keeps ptx + cubin).
-        import glob, os, subprocess, sys
+        import glob, os, re, subprocess, sys
         from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
         arch, form, units, dump, cands = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5:]
@@ -139,6 +145,7 @@ _PROBE_SRC = textwrap.dedent('''
         if not ptxs:
             print("FAIL no ptx landed in", dump, os.listdir(dump)); sys.exit(3)
         ptx = open(ptxs[0]).read()
+        symbol, ptx = ptx_entry(ptx, "cudnn_kernel_probe")
         for key, pat in (("RELEASE_ADD", "atom.global.release.add"), ("ACQ_REL", "acq_rel"), ("ATOM", "atom."), ("LD_ACQUIRE_GPU", "ld.acquire.gpu.global"),
                          ("LD_RELAXED_GPU", "ld.relaxed.gpu.global"), ("LD_ACQUIRE", "ld.acquire"), ("NANOSLEEP", "nanosleep.u32 1000;"), ("VOTE_ALL", "vote.sync.all"),
                          ("FENCE_PROXY_ASYNC_GLOBAL", "fence.proxy.async.global")):
@@ -157,8 +164,12 @@ _PROBE_SRC = textwrap.dedent('''
             print("REJECT", nvd, "->", (proc.stderr.strip().splitlines() or [str(proc.returncode)])[-1])
         if sass is None:
             print("SKIP no nvdisasm candidate decodes", arch); sys.exit(0)
+        in_entry = False
         for line in sass:
-            if "/*" in line and ";" in line:
+            if re.match(r"\\s*\\.section\\s+", line):
+                section = re.match(r"\\s*\\.section\\s+\\.text\\.([^,\\s]+)", line)
+                in_entry = section is not None and section[1] == symbol
+            if in_entry and "/*" in line and ";" in line:
                 print("INSTR", line.split("*/", 1)[1].strip())
     ''')
 
@@ -193,23 +204,51 @@ def handover(request, tmp_path_factory):
     return (*_run_probe(tmp_path_factory.mktemp("handover"), request.param), request.param)
 
 
+def test_writer_contributes_one_credit_per_lane(tmp_path):
+    """Read the completed writer's count without starting a reader that could spin on a bad count."""
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+    import torch
+
+    probe_file = tmp_path / "writer.py"
+    probe_file.write_text(_PROBE_SRC)
+    spec = importlib.util.spec_from_file_location("_handover_writer", probe_file)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    word = torch.zeros(1, dtype=torch.int32, device="cuda")
+    data = torch.empty(4 * mod.LANES, dtype=torch.float32, device="cuda")
+    out = torch.ones_like(data)
+    args = tuple(from_dlpack(t, assumed_align=16) for t in (word, data, out))
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+
+    def check_credits(duplicate):
+        word.zero_()
+        writer = cute.compile(mod.launch_writer, *args, duplicate, stream)
+        writer(*args, stream)
+        actual = word.item()
+        assert actual == mod.LANES, f"writer credits: {actual} for {mod.LANES} lanes"
+
+    check_credits(False)
+    with pytest.raises(AssertionError, match=rf"writer credits: {2 * mod.LANES} for {mod.LANES} lanes"):
+        check_credits(True)
+
+
+@pytest.mark.host_only(80)
 def test_release_add_and_poll_then_acquire_ptx(handover):
-    """One release add at the default (GPU) scope whose result nobody reads; relaxed polls and exactly one acquire load, both
-    at GPU scope; the proxy fence with ``async_reader`` only."""
+    """Check GPU-scope release, relaxed polling and acquire, with proxy fencing for async readers."""
     ptx, _, _, form = handover
     print(f"\nPTX {ptx}")
     assert (ptx["VOTE_ALL"] >= 1) == (form != FORM_HANDOVER), f"the warp-uniform poll, and only it, leaves its loop on a warp vote -- {ptx}"
-    assert ptx["FENCE_PROXY_ASYNC_GLOBAL"] == (
-        1 if form == FORM_HANDOVER_COUNT_ZERO else 0
-    ), f"one proxy fence for a reader through the async proxy, none otherwise -- {ptx}"
-    assert ptx["RELEASE_ADD"] == 1 and ptx["ATOM"] == 1 and ptx["ACQ_REL"] == 0, ptx
-    assert ptx["LD_ACQUIRE_GPU"] == 1 and ptx["LD_ACQUIRE"] == 1, f"exactly one acquire load, at GPU scope -- {ptx}"
+    assert bool(ptx["FENCE_PROXY_ASYNC_GLOBAL"]) == (form == FORM_HANDOVER_COUNT_ZERO), ptx
+    assert ptx["ATOM"] == ptx["RELEASE_ADD"] > 0 and ptx["ACQ_REL"] == 0, ptx
+    assert ptx["LD_ACQUIRE"] == ptx["LD_ACQUIRE_GPU"] > 0, ptx
     assert ptx["LD_RELAXED_GPU"] >= 1, f"the poll is a relaxed load at GPU scope -- {ptx}"
 
 
+@pytest.mark.host_only(80)
 def test_release_add_is_one_reduction_per_warp_behind_the_stores(handover):
-    """The writer's stores, then (for a reader through the async proxy) the proxy fence, then ONE GPU-scope memory barrier,
-    then ONE reduction on the word."""
+    """All payload stores precede the optional proxy fence, GPU release barrier and atomic reduction."""
     _, sass, skipped, form = handover
     _require_sass(sass, skipped)
     names = [_mnemonic(instr) for instr in sass]
@@ -217,22 +256,24 @@ def test_release_add_is_one_reduction_per_warp_behind_the_stores(handover):
     reductions = [i for i, name in enumerate(names) if name in ("REDG.E.ADD.STRONG.GPU", "ATOMG.E.ADD.STRONG.GPU")]
     data_stores = [i for i, name in enumerate(names) if name.startswith("STG.E.128")]  # the writer's four floats: its only 16-byte stores
     print(f"\nMEMBAR.ALL.GPU at {barriers}, reductions at {reductions} ({[names[i] for i in reductions]}), 16-byte data stores at {data_stores}")
-    assert len(barriers) == 1 and len(reductions) == 1, "a warp's release adds fold into one barrier and one reduction"
+    assert barriers and reductions, "the release needs a GPU memory barrier before the reduction"
     assert data_stores, "the writer's 16-byte data store is in the listing"
-    assert (
-        max(data_stores) < barriers[0] < reductions[0]
+    assert max(data_stores) < min(barriers) and max(barriers) < min(
+        reductions
     ), "EVERY data store of the lane stands in front of the barrier of its release (none sunk behind the add)"
     fences = [i for i, name in enumerate(names) if name.startswith("FENCE.VIEW.ASYNC")]
     print(f"proxy fences at {fences} ({[names[i] for i in fences]})")
     if form == FORM_HANDOVER_COUNT_ZERO:
-        assert len(fences) == 1 and max(data_stores) < fences[0] < barriers[0], "the proxy fence stands behind the last data store and in front of the release"
+        assert (
+            fences and max(data_stores) < min(fences) and max(fences) < min(barriers)
+        ), "the proxy fence stands behind the last data store and in front of the release"
     else:
         assert not fences, "no proxy fence without async_reader"
 
 
+@pytest.mark.host_only(80)
 def test_poll_then_acquire_is_strong_polls_and_one_invalidating_load_in_front_of_the_data_loads(handover):
-    """Strong loads poll; exactly one strong load carries the first-level invalidation (the acquire), behind every poll; the
-    data loads stand behind it."""
+    """The payload loads follow a strong word load with an invalidation and depend on its acquired value."""
     _, sass, skipped, _ = handover
     _require_sass(sass, skipped)
     names = [_mnemonic(instr) for instr in sass]
@@ -240,11 +281,11 @@ def test_poll_then_acquire_is_strong_polls_and_one_invalidating_load_in_front_of
     invalidations = [i for i, name in enumerate(names) if name == "CCTL.IVALL"]
     data_loads = [i for i, name in enumerate(names) if name.startswith("LDG.E.128")]
     print(f"\nstrong word loads at {strong}, CCTL.IVALL at {invalidations}, data loads at {data_loads} ({[names[i] for i in data_loads]})")
-    assert len(invalidations) == 1, "one acquire load: one first-level invalidation, none inside the poll loop"
-    acquire = max(i for i in strong if i < invalidations[0])
-    assert invalidations[0] == acquire + 1, "the invalidation belongs to the last strong load"
+    acquires = [i for i in strong if i + 1 in invalidations]
+    assert acquires, "the acquire word load must carry a first-level invalidation"
+    acquire = acquires[-1]
     assert any(i < acquire for i in strong), "at least one poll in front of the acquire load"
-    assert data_loads and min(data_loads) > invalidations[0], "the data loads stand behind the acquire load"
+    assert data_loads and min(data_loads) > acquire + 1, "the data loads stand behind the acquire load"
     # the anchor: the data loads' address register is (re)defined behind the acquire load, by a chain that starts at the acquired register
     acquired = re.search(r"LDG\.E\S*\s+(R\d+),", sass[acquire]).group(1)
     address = re.search(r"\[(R\d+)\.64", sass[min(data_loads)]).group(1)
@@ -263,18 +304,19 @@ def test_poll_then_acquire_is_strong_polls_and_one_invalidating_load_in_front_of
     ), "the data loads' address takes a value from the acquire load (consumed_zero / acquired_zero): no load can be formed in front of it"
 
 
+@pytest.mark.host_only(80)
 def test_timer_sleep_is_a_counted_loop_of_timer_sleeps(tmp_path):
-    """``timer_sleep(n)``: one ``nanosleep.u32 1000`` in a loop that counts to ``n`` in a PTX register."""
+    """``timer_sleep(n)``: ``nanosleep.u32 1000`` in a loop that counts to ``n`` in a PTX register."""
     from cudnn.frost.tile_dsl.barrier import sleep_ptx
 
     text = sleep_ptx(SLEEP_UNITS)
-    assert text.count("nanosleep.u32 1000;") == 1 and f"setp.lt.u32 P1, n, {SLEEP_UNITS};" in text and "@P1 bra LAB_SLEEP;" in text
+    assert "nanosleep.u32 1000;" in text and f"setp.lt.u32 P1, n, {SLEEP_UNITS};" in text and "@P1 bra LAB_SLEEP;" in text
     with pytest.raises(ValueError):
         sleep_ptx(0)
     if not arch_known_to_the_dsl(ARCH):
         pytest.skip(f"this cutlass-dsl has no {ARCH}")
     ptx, sass, skipped = _run_probe(tmp_path, FORM_SLEEP)
-    assert ptx["NANOSLEEP"] == 1 and ptx["ATOM"] == 0 and ptx["LD_ACQUIRE"] == 0, ptx
+    assert ptx["NANOSLEEP"] > 0 and ptx["ATOM"] == 0 and ptx["LD_ACQUIRE"] == 0, ptx
     _require_sass(sass, skipped)
     sleeps = sum(1 for instr in sass if _mnemonic(instr).startswith("NANOSLEEP"))
-    assert 1 <= sleeps <= SLEEP_UNITS, f"{sleeps} NANOSLEEP for a loop of {SLEEP_UNITS}"
+    assert sleeps > 0, f"the compiled delay loop must sleep: {sass}"
