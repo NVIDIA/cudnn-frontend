@@ -18,11 +18,19 @@ from cuda.bindings import driver as _cuda
 from cudnn import behavior_note
 from cudnn.engines.base import BaseEngine, CompiledPlan, ExecutionContext, PlanConfig, require_stream
 from cudnn.frost import buffers
-from cudnn.frost.workspace import Workspace
+from cudnn.frost.buffers import (
+    FP4_RUNTIME_DTYPES as _FP4_RUNTIME_DTYPES,
+    ceil_div as _ceil_div,
+    dense_span as _dense_span,
+    logical_storage_bytes as _logical_storage_bytes,
+    operand_storage_bytes as _operand_storage_bytes,
+    reordering_name as _reordering_name,
+    runtime_dtype_names as _runtime_dtype_names,
+)
 from cudnn.frost.device import current_device
-from cudnn.conv.frost.graph_analyzer import analyze_fprop, FpropGraph
+from cudnn.frost.workspace import Workspace
 
-from .checks import (
+from cudnn.conv.frost.checks import (
     BLOCK_SCALE_CUTEDSL_MIN_VERSION,
     DENSE_CUTEDSL_MIN_VERSION,
     _check_sm100,
@@ -36,16 +44,10 @@ from .checks import (
     _check_channels_last_3d_layout,
     _check_fp32_compute_type,
 )
-from cudnn.frost.buffers import (
-    FP4_RUNTIME_DTYPES as _FP4_RUNTIME_DTYPES,
-    ceil_div as _ceil_div,
-    dense_span as _dense_span,
-    logical_storage_bytes as _logical_storage_bytes,
-    operand_storage_bytes as _operand_storage_bytes,
-    reordering_name as _reordering_name,
-    runtime_dtype_names as _runtime_dtype_names,
-)
-from .utils import (
+from cudnn.conv.frost.graph_analyzer import analyze_fprop, FpropGraph
+from cudnn.conv.frost.knobs import ConvKnobs
+from cudnn.conv.frost.tile_config import DEFAULT_CONFIG
+from cudnn.conv.frost.utils import (
     _BLOCK_SCALE_OUTPUT_SPECS,
     _CUTLASS_STORAGE_DTYPES,
     _ONE,
@@ -485,6 +487,21 @@ class _Sm100FrostBlockScaleConvFpropPlan(CompiledPlan):
         cls._check_graph_support(analysis)
 
 
+def _fprop_knob_domains() -> dict:
+    kt = cudnn.knob_type
+    return {
+        kt.TILE_M: (64, 128),
+        kt.TILE_N: range(32, 257, 32),
+        kt.TILEK: (32, 64, 96, 128),
+        kt.CTA_GROUP: (1, 2),
+        kt.TILE_CGA_M: (1, 2),
+        kt.TILE_CGA_N: (1,),
+    }
+
+
+_FPROP_DEFAULT_KNOBS = ConvKnobs(DEFAULT_CONFIG)
+
+
 class FrostConvFpropEngine(BaseEngine):
     """Dispatch graph analysis to a plan-specific Frost convolution contract."""
 
@@ -496,6 +513,20 @@ class FrostConvFpropEngine(BaseEngine):
         plan_type = _Sm100FrostBlockScaleConvFpropPlan if analysis.block_scale_data is not None else _Sm100FrostConvFpropPlan
         plan_type.check_support(analysis)
 
+    def knobs_to_public(self, knobs) -> dict:
+        if knobs is None:
+            return {}
+        if isinstance(knobs, ConvKnobs):
+            return knobs.to_public_knobs()
+        if isinstance(knobs, dict):
+            return ConvKnobs.from_public_knobs(knobs, domains=_fprop_knob_domains(), defaults=_FPROP_DEFAULT_KNOBS).to_public_knobs() if knobs else {}
+        return super().knobs_to_public(knobs)
+
+    def knobs_from_public(self, public: dict):
+        if not public:
+            return None
+        return ConvKnobs.from_public_knobs(public, domains=_fprop_knob_domains(), defaults=_FPROP_DEFAULT_KNOBS)
+
     def build_plan(self, graph: "pygraph", plan: PlanConfig, ctx: ExecutionContext = None) -> CompiledPlan:
         analysis = analyze_fprop(graph)
         node = analysis.conv_node
@@ -506,22 +537,35 @@ class FrostConvFpropEngine(BaseEngine):
         post_padding = _tuple_param(node, "post_padding", _ZERO)
         stride = _tuple_param(node, "stride", _ONE)
         dilation = _tuple_param(node, "dilation", _ONE)
+        tile_config = None
+        if plan is not None and plan.knobs:
+            try:
+                conv_knobs = self.knobs_from_public(plan.knobs) if isinstance(plan.knobs, dict) else plan.knobs
+            except ValueError as exc:
+                raise NotImplementedError(f"frost_conv: {exc}") from exc
+            if not isinstance(conv_knobs, ConvKnobs):
+                raise NotImplementedError(f"frost_conv: unsupported knobs {type(conv_knobs).__name__}")
+            tile_config = conv_knobs.tile
         if analysis.block_scale_data is not None:
             _check_cutedsl("frost_conv block-scale convolution", BLOCK_SCALE_CUTEDSL_MIN_VERSION)
             # Keep compiler-template imports lazy so engine discovery does not load them.
             from .templates.sm100_block_scale_conv_fprop import compile
 
-            compiled = compile(
-                ncdhw=ncdhw,
-                ktrs=ktrs,
-                upper_padding_dhw=post_padding,
-                lower_padding_dhw=pre_padding,
-                stride_dhw=stride,
-                dilation_dhw=dilation,
-                epilogue=analysis.epilogue,
-                d_dtype=_cutlass_block_scale_output_dtype(output.data_type),
-                epilogue_attrs=analysis.epilogue_attrs,
-            )
+            try:
+                compiled = compile(
+                    ncdhw=ncdhw,
+                    ktrs=ktrs,
+                    upper_padding_dhw=post_padding,
+                    lower_padding_dhw=pre_padding,
+                    stride_dhw=stride,
+                    dilation_dhw=dilation,
+                    epilogue=analysis.epilogue,
+                    d_dtype=_cutlass_block_scale_output_dtype(output.data_type),
+                    epilogue_attrs=analysis.epilogue_attrs,
+                    tile_config=tile_config,
+                )
+            except ValueError as exc:
+                raise NotImplementedError(f"frost_conv: {exc}") from exc
             return _Sm100FrostBlockScaleConvFpropPlan(
                 compiled,
                 analysis,
@@ -535,18 +579,22 @@ class FrostConvFpropEngine(BaseEngine):
 
             ab_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(image.data_type)]
             c_dtype = _CUTLASS_STORAGE_DTYPES[_storage_dtype_name(output.data_type)]
-            compiled = compile(
-                ncdhw=ncdhw,
-                ktrs=ktrs,
-                upper_padding_dhw=post_padding,
-                lower_padding_dhw=pre_padding,
-                stride_dhw=stride,
-                dilation_dhw=dilation,
-                epilogue=analysis.epilogue,
-                epilogue_attrs=analysis.epilogue_attrs,
-                ab_dtype=ab_dtype,
-                c_dtype=c_dtype,
-            )
+            try:
+                compiled = compile(
+                    ncdhw=ncdhw,
+                    ktrs=ktrs,
+                    upper_padding_dhw=post_padding,
+                    lower_padding_dhw=pre_padding,
+                    stride_dhw=stride,
+                    dilation_dhw=dilation,
+                    epilogue=analysis.epilogue,
+                    epilogue_attrs=analysis.epilogue_attrs,
+                    ab_dtype=ab_dtype,
+                    c_dtype=c_dtype,
+                    tile_config=tile_config,
+                )
+            except ValueError as exc:
+                raise NotImplementedError(f"frost_conv: {exc}") from exc
             return _Sm100FrostConvFpropPlan(compiled, (image, weight, output), current_device(), (post_padding, pre_padding, stride, dilation))
 
 

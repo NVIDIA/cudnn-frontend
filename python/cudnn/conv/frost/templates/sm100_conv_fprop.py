@@ -40,7 +40,7 @@ from cudnn.frost.device import build_target, device_context
 
 from .epilogue import get_epilogue_op
 from .sm100_common import _select_epi_datapath, _c_smem_swizzle, _to_tensor_map_swizzle, _mma_kind_for_dtype
-from ..tile_config import ConvTileConfig, _get_config
+from ..tile_config import ConvTileConfig, _fprop_compute_stages, _get_config
 
 __all__ = ["compile"]
 
@@ -1039,32 +1039,14 @@ def _compute_stages(
     smem_capacity: int,
     occupancy: int,
 ) -> Tuple[int, int, int]:
-    """Compute the number of (ACC, A/B, C) stages from SMEM-capacity heuristics.
-
-    Byte sizes per stage are passed in (computed by the caller as
-    ``per_cta_M * k_tile * dtype.width // 8``); the remaining SMEM after the
-    mbarrier reserve and the initial C budget is split into A/B stages, then
-    leftover SMEM is folded back into extra C stages.
-    """
-    # Default ACC stages
-    num_acc_stage = 2
-
-    # Default C stages (conv always uses im2col TMA store)
-    num_c_stage = 2
-
-    ab_bytes_per_stage = a_bytes_per_stage + b_bytes_per_stage
-    mbar_helpers_bytes = 1024
-
-    c_bytes = c_bytes_per_stage * num_c_stage
-
-    # Calculate A/B stages from remaining smem after reserved + initial C bytes.
-    num_ab_stage = (smem_capacity // occupancy - (mbar_helpers_bytes + c_bytes)) // ab_bytes_per_stage
-
-    # Refine epilogue stages: add leftover smem to C.
-    num_c_stage += (smem_capacity - occupancy * ab_bytes_per_stage * num_ab_stage - occupancy * (mbar_helpers_bytes + c_bytes)) // (
-        occupancy * c_bytes_per_stage
+    """Compute the number of (ACC, A/B, C) stages from SMEM-capacity heuristics."""
+    return _fprop_compute_stages(
+        a_bytes_per_stage,
+        b_bytes_per_stage,
+        c_bytes_per_stage,
+        smem_capacity,
+        occupancy,
     )
-    return num_acc_stage, num_ab_stage, num_c_stage
 
 
 class _PersistentConvSetup:

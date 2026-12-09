@@ -25,16 +25,35 @@ from .checks import (
     _check_fp32_compute_type,
     _check_output_shapes,
 )
+from .knobs import ConvKnobs
 from .tile_config import ConvTileConfig
 from .templates.epilogue import get_epilogue_op
 from .graph_analyzer import analyze_wgrad
 from .utils import _tuple_param, _ZERO, _ONE, _channels_last_3d_stride, _storage_dtype_name, _CUTLASS_STORAGE_DTYPES
 from .wgrad_heuristics import _MAX_SPLIT_K, _max_reduction_length
 
+_WGRAD_DEFAULT_KNOBS = ConvKnobs(ConvTileConfig(128, 128, 128, 1), stages=6, split_k_slices=1)
+
+
+def _wgrad_knob_keys() -> tuple:
+    k = cudnn.knob_type
+    return (k.TILE_M, k.TILE_N, k.TILEK, k.CTA_GROUP, k.STAGES, k.SPLIT_K_SLC)
+
+
+def _wgrad_knob_domains() -> dict:
+    k = cudnn.knob_type
+    return {
+        k.TILE_M: (64, 128),
+        k.TILE_N: range(32, 257, 32),
+        k.TILEK: (64, 128, 256),
+        k.CTA_GROUP: (1, 2),
+        k.STAGES: range(2, 7),
+        k.SPLIT_K_SLC: range(1, _MAX_SPLIT_K + 1),
+    }
+
 
 def fixed_knobs():
-    k = cudnn.knob_type
-    return {k.TILE_M: 128, k.TILE_N: 128, k.TILEK: 128, k.CTA_GROUP: 1, k.STAGES: 6, k.SPLIT_K_SLC: 1}
+    return _WGRAD_DEFAULT_KNOBS.to_public_knobs(keys=_wgrad_knob_keys())
 
 
 class _WgradPlan(CompiledPlan):
@@ -166,21 +185,20 @@ class FrostConvWgradEngine(BaseEngine):
         return a, length
 
     def knobs_to_public(self, knobs):
+        if isinstance(knobs, ConvKnobs):
+            return knobs.to_public_knobs(keys=_wgrad_knob_keys())
         return self.knobs_from_public(knobs or {})
 
     def knobs_from_public(self, public):
-        k = cudnn.knob_type
-        domains = {
-            k.TILE_M: (64, 128),
-            k.TILE_N: range(32, 257, 32),
-            k.TILEK: (64, 128, 256),
-            k.CTA_GROUP: (1, 2),
-            k.STAGES: range(2, 7),
-            k.SPLIT_K_SLC: range(1, _MAX_SPLIT_K + 1),
-        }
-        if any(key not in domains or type(value) is not int or value not in domains[key] for key, value in public.items()):
-            raise ValueError("frost_conv_wgrad: unsupported configuration or knob")
-        return fixed_knobs() | public
+        try:
+            parsed = ConvKnobs.from_public_knobs(
+                public,
+                domains=_wgrad_knob_domains(),
+                defaults=_WGRAD_DEFAULT_KNOBS,
+            )
+        except ValueError as exc:
+            raise ValueError(f"frost_conv_wgrad: unsupported configuration or knob ({exc})") from exc
+        return parsed.to_public_knobs(keys=_wgrad_knob_keys())
 
     def build_plan(self, graph, plan, ctx=None):
         knobs = self.knobs_to_public(plan.knobs)

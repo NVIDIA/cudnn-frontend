@@ -12,6 +12,7 @@ from cudnn.engines.heuristics import BACKEND
 from cudnn.frost.buffers import DTYPE_ITEMSIZE, ceil_div as _ceil_div
 
 from .graph_analyzer import WgradGraph, analyze_wgrad
+from .knobs import ConvKnobs
 from .tile_config import CATALOG, ConvTileConfig, _sm_count, _tile_score
 
 # tcgen05.mma truncates the FP32 accumulator on each fold; cap per-slice
@@ -85,14 +86,9 @@ def _choose_split_k(facts: WgradGraph, config: ConvTileConfig, sm_count: int) ->
 
 def _plan_knobs(config: ConvTileConfig, split_k: int) -> dict:
     kt = cudnn.knob_type
-    return {
-        kt.TILE_M: config.cta_tile_m,
-        kt.TILE_N: config.cta_tile_n,
-        kt.TILEK: config.cta_tile_k_bytes,
-        kt.CTA_GROUP: config.cta_group,
-        kt.STAGES: _DEFAULT_STAGES,
-        kt.SPLIT_K_SLC: split_k,
-    }
+    return ConvKnobs(config, stages=_DEFAULT_STAGES, split_k_slices=split_k).to_public_knobs(
+        keys=(kt.TILE_M, kt.TILE_N, kt.TILEK, kt.CTA_GROUP, kt.STAGES, kt.SPLIT_K_SLC)
+    )
 
 
 def _candidate_knobs(facts: WgradGraph, sm_count: int | None = None) -> list[dict]:
