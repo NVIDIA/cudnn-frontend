@@ -494,6 +494,26 @@ def test_thd_independent_origins(d, sink_value, page):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(BI != "sdpa_fwd_sm100_bi", reason="the SM100 / SM103 class's THD PackGQA")
+def test_paged_thd_offers_packed_and_unpacked_plans():
+    """Paged D128 THD queries with more than one token per sequence get the class's PackGQA plan and its unpacked plan, on
+    SM100 and SM103 alike, and both store the same O and Stats bytes."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    mtp = [(r, max(0, q.shape[0] - 3), q.shape[0]) for r, (q, _, _) in enumerate(reqs)]
+    for phase, segments in (("prefill", _full(reqs)), ("multi-token decode", mtp)):
+        run = _thd(reqs, segments, d, dtype, page=16)
+        by_pack = {}
+        for plan in run.plans:
+            name = run.g.get_plan_name_at_index(plan)
+            if name.startswith(BI + "["):
+                by_pack.setdefault(run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.PACK_GQA, 0), plan)
+        assert set(by_pack) == {0, 1}, (phase, [run.g.get_plan_name_at_index(p) for p in run.plans])
+        reference = run.launch(by_pack[0])
+        _assert_rows_equal(reference, run.launch(by_pack[1]), f"{phase}, plan {run.g.get_plan_name_at_index(by_pack[1])}")
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("kv_dtype", [None, torch.float8_e4m3fn], ids=["half_kv", "e4m3_kv"])
 def test_batch_composition_plans_and_replay(kv_dtype):
     dtype, d = torch.bfloat16, 128
@@ -1603,7 +1623,7 @@ def test_key_mask_rows_keep_their_bits(d):
         for plan in run.plans:
             names.add(run.g.get_plan_name_at_index(plan).split("[")[0])
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
-    assert {BI, BI + "_swap"} <= names, names
+    assert {BI, BI + "_swap"} | ({QUAD} if d == 64 else set()) <= names, names
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         base.launch()
@@ -2168,3 +2188,96 @@ def test_fp8_kv_token_head_scales_contract_refused(case):
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("ascending", [True, False], ids=["sm100-ascending", "sm90-descending"])
+def test_fixup_pdl_waits_behind_an_early_releasing_split(ascending):
+    """The ordered fixup's programmatic-dependent-launch form reads no partial in front of its wait. The predecessor releases
+    its dependents first and only then writes the partial slabs (``pdl_dependent_copy.EarlyReleaseWriter``: one thread
+    block, many passes, only the last leaves the written bytes), so the fixup may start while the slabs hold other bytes.
+    The PDL fixup must store the plain fixup's O and Stats bytes, eager and under CUDA graph replay. A control without a
+    wait must see the early start first; where it does not reproduce, the cell skips (a coverage gap, not a pass)."""
+    from cudnn.frost.compiled_cache import positional_entry
+    from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    dev = torch.device("cuda")
+    B, H, SQ, D, n = 2, 4, 1, 128, 5
+    gen = torch.Generator(device="cpu").manual_seed(91)
+    o_part = torch.randn(B * n, SQ, H, D, generator=gen)
+    ms = torch.randn(B * n, H, SQ, generator=gen) * 4
+    ell = torch.rand(B * n, H, SQ, generator=gen) * 50 + 1
+    o_bytes = o_part.numel() * 4
+    new_bytes = torch.cat([o_part.reshape(-1), ms.reshape(-1), ell.reshape(-1)]).view(torch.uint8).to(dev)
+    stale = torch.full_like(new_bytes, 0x7F)  # FP32 0x7F7F7F7F: finite, far from every written value
+    buf = stale.clone()
+    o_partial, ml_partial = buf[:o_bytes].view(torch.float32), buf[o_bytes:].view(torch.float32)
+
+    def entry(pdl):
+        return positional_entry(bi_fixup.compile_ptr(dtype_o="bf16", d_v=D, has_lse=True, ascending=ascending, use_pdl=pdl))
+
+    plain, pdl = entry(False), entry(True)
+    o_out = torch.empty(B, SQ, H, D, dtype=torch.bfloat16, device=dev)
+    lse_out = torch.empty(B, H, SQ, dtype=torch.float32, device=dev)
+
+    def fixup(fn):
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        # The fixup frame ends with o_scale (None unless compiled in), as the native binder passes it.
+        fn(o_partial.data_ptr(), ml_partial.data_ptr(), o_out.data_ptr(), lse_out.data_ptr(), (B, H, SQ, D), n, o_out.stride(), lse_out.stride(), stream, None)
+
+    buf.copy_(new_bytes)
+    fixup(plain)
+    torch.cuda.synchronize()
+    want = (o_out.clone(), lse_out.clone())
+
+    writer, unwaited = EarlyReleaseWriter(dev), DependentCopy(dev, wait=False)
+    tail = 4096
+    seen = torch.zeros(tail, dtype=torch.uint8, device=dev)
+
+    def control():
+        writer(new_bytes, buf)
+        unwaited(buf[-tail:], seen)
+
+    def runs(run, check):
+        hits = 0
+        for _ in range(4):
+            buf.copy_(stale)
+            seen.zero_()
+            o_out.fill_(float("nan"))
+            lse_out.fill_(float("nan"))
+            torch.cuda.synchronize()
+            run()
+            torch.cuda.synchronize()
+            assert torch.equal(buf, new_bytes), "the writer leaves the written bytes"
+            hits += check()
+        return hits
+
+    def replayed(body):
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph):
+                body()
+            return graph.replay
+        except Exception:
+            graph.reset()
+            raise
+
+    control()
+    torch.cuda.synchronize()
+    early = runs(control, lambda: int(not torch.equal(seen, new_bytes[-tail:])))
+    early += runs(replayed(control), lambda: int(not torch.equal(seen, new_bytes[-tail:])))
+    if early == 0:
+        pytest.skip("a dependent without a wait never started early on this device (a coverage gap, not a pass)")
+
+    def chain():
+        writer(new_bytes, buf)
+        fixup(pdl)
+
+    def same():
+        assert torch.equal(o_out.view(torch.int16), want[0].view(torch.int16)), "O bytes differ from the plain fixup's"
+        assert torch.equal(lse_out.view(torch.int32), want[1].view(torch.int32)), "Stats bytes differ from the plain fixup's"
+        return 0
+
+    runs(chain, same)
+    runs(replayed(chain), same)

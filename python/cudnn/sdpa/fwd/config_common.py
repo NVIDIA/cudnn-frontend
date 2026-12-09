@@ -409,6 +409,9 @@ class TemplateParams:
     # warp stages each tile's scales, the score of key k is mul(s_k, ks_k) and its PV operand cvt(mul(p_k, vs_k)). SM100
     # half single-Q body only; 0 renders every record byte-identically.
     kv_scale_th: int = 0
+    # (APPENDED) The KV split count is a launch argument, not a template constant: split_kv then only says the split
+    # path is on (the record carries a canonical 2), so one compiled kernel serves every count. THD split only.
+    runtime_split: bool = False
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -461,6 +464,10 @@ def _validate_params(
     if k.pv_bf16 and (not fp8 or flavor not in ("d128", "d192")):
         raise ValueError(f"{flavor}: pv_bf16 is an experimental MXFP8 D128/D192 specialization")
     bi_body = (k.cta_mma == 1 and flavor in ("d64", "d128")) or (k.cta_mma == 2 and flavor == "d256")
+    if k.runtime_split and not (k.thd_varlen and k.split_kv > 1 and not k.batch_invariant):
+        raise ValueError(f"{flavor}: runtime_split requires the THD split path (thd_varlen, split_kv > 1, not batch-invariant)")
+    if k.runtime_split and (k.key_mask or k.kv_scale_th or k.dtype_kv == DTYPE_KV_NVFP4):
+        raise ValueError(f"{flavor}: runtime_split binds no key mask or K/V side-scale pointers (NVFP4, kv_scale_th)")
     # FP8 K/V is widened exactly into the single-Q body's half KV ring; the lookahead body takes uniform half K/V only.
     bi_kv = k.dtype_kv == -1 or (k.cta_mma == 1 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4))
     if k.batch_invariant and not (bi_body and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and bi_kv):

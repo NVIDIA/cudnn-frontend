@@ -1114,6 +1114,7 @@ def _arm_neutral(lines):
     return sorted(re.sub(r"%(r|rd|p|rs)\d+", r"%\1", re.sub(SYMBOL + r"\w+", "ENTRY", ln)) for ln in lines if "griddepcontrol" not in ln)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7))))
 def test_rendering_pins_the_convention(arch, cc, tmp_path):
     """Trace-compile the kernel for a claimed target on this box (no device needed: the kernel takes addresses) in every form of the

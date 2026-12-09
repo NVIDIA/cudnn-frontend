@@ -161,6 +161,7 @@ from cudnn.sdpa.bwd.config_sm100 import (
     stage3_thd_sfb_layout,
     validate_matmul_params,
 )
+from cudnn.frost.pdl import graph_pdl_default
 
 PARAMS = globals().get("FROST_TEMPLATE_PARAMS", MatmulTemplateParams())
 validate_matmul_params(PARAMS)
@@ -570,7 +571,7 @@ _cta_group_shift = cta_group.bit_length() - 1
 CLC_SCHED_STAGES = 1
 
 # Programmatic Dependent Launch (PDL, sm_90+).
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 # Double-buffer for the TMA-store epilogue path.
 EPI_SMEM_STAGES = 2

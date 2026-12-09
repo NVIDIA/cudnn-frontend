@@ -105,7 +105,18 @@ def problem(n=256, group_m=(256, 0, 512), b_major="k", precision="mxfp8"):
 
 
 def run(
-    cfg, inputs, *, canonical, discrete=False, discrete_col_sfd=False, dbias=False, dprob=None, deterministic=None, generate_d_col=True, use_dynamic_sched=True
+    cfg,
+    inputs,
+    *,
+    canonical,
+    discrete=False,
+    discrete_col_sfd=False,
+    dbias=False,
+    dprob=None,
+    deterministic=None,
+    generate_d_col=True,
+    use_dynamic_sched=True,
+    generate_h=False,
 ):
     from cudnn import grouped_gemm_dglu_wrapper_sm100
 
@@ -141,6 +152,7 @@ def run(
         discrete_col_sfd=discrete_col_sfd,
         generate_dbias=dbias,
         generate_d_col=generate_d_col,
+        generate_h=generate_h,
         deterministic=not dbias if deterministic is None else deterministic,
         use_dynamic_sched=use_dynamic_sched,
         glu_layout="gate_then_up" if canonical else "interleaved_32",
@@ -191,6 +203,26 @@ def test_gate_then_up_dglu_outputs(discrete, discrete_col_sfd, b_major):
         invalid = {**natural, "b_tensor": natural["b_tensor"][:192], "c_tensor": natural["c_tensor"][:, :384]}
         with pytest.raises(ValueError, match="divisible by 128"):
             run({**cfg, "n": 192}, invalid, canonical=True)
+
+
+@torch_fork_set_rng(seed=0)
+def test_gate_then_up_dglu_h():
+    """h and its column scales do not depend on the GLU layout, and the other outputs keep their canonical bytes."""
+    cfg, inputs = problem(n=384)
+    legacy = run(cfg, inputs, canonical=False, generate_h=True)
+    check_ref_grouped_gemm_dswiglu(inputs, legacy, {**cfg, "discrete_col_sfd": False})
+    natural = {**inputs, "c_tensor": unpair(inputs["c_tensor"]).squeeze(-1).contiguous()}
+    canonical = run(cfg, natural, canonical=True, generate_h=True)
+    for name in ("h_tensor", "sfh_col_tensor", "dprob_tensor"):
+        assert_bytes(canonical[name], legacy[name])
+    for name in ("d_row_tensor", "d_col_tensor"):
+        assert_bytes(canonical[name], unpair(legacy[name]))
+    m, n = inputs["tensor_m"], cfg["n"] * 2
+    assert_bytes(logical_scales(canonical["sfd_row_tensor"], m, n), unpair(logical_scales(legacy["sfd_row_tensor"], m, n), block=1))
+    assert_bytes(
+        column_scales(canonical["sfd_col_tensor"], n, cfg["group_m_list"], False),
+        unpair(column_scales(legacy["sfd_col_tensor"], n, cfg["group_m_list"], False), axis=0),
+    )
 
 
 @torch_fork_set_rng(seed=1)

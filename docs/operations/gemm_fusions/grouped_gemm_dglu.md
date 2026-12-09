@@ -461,9 +461,9 @@ h = prob * silu(beta * gate) * (beta * up)
   `c` is at byte
   `N*s/32 + (c//128)*4*n + (r//128)*512 + (c%32)*16 + ((c//32)%4)*4 + (r//32)%4`.
 
-Requires SM100/SM103 or SM107, `act_func="dswiglu"`, `glu_layout="interleaved_32"`,
-FP8 A/B with E8M0 scales and an FP8 D with E8M0 scales (MXFP8), and N
-divisible by 128; anything else raises `ValueError`. D_row,
+Requires SM100/SM103 or SM107, `act_func="dswiglu"`, FP8 A/B with E8M0
+scales and an FP8 D with E8M0 scales (MXFP8), and N divisible by 128;
+anything else raises `ValueError`. h does not depend on `glu_layout`. D_row,
 D_col and both SFD planes are byte-equal with and without h. With
 deterministic dprob, dprob agrees with the run without h to FP32 rounding.
 

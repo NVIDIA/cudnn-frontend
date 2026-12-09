@@ -101,13 +101,45 @@ def test_swap_record_reuses_f20_with_its_own_rubin_domain(pack, group, sq):
         {"device_cc": (10, 0)},
         {"s_q": 9},
         {"thd": True, "padded": True},
-        {"has_paged_kv": True, "page_size": 16},
+        {"has_paged_kv": True, "page_size": 16, "padded": True, "d_qk": 64, "d_v": 64},
         {"softmax_precision": cudnn.data_type.HALF},
         {"o_block_scale": 32},
     ],
 )
 def test_swap_rejects_non_decode_domains(changes):
     assert engines.mismatch(SPECS[swap.NAME].capabilities, facts(s_q=1, **changes) if "s_q" not in changes else facts(**changes)) is not None
+
+
+@pytest.mark.parametrize("pack", [True, False])
+def test_paged_d128_decode_takes_swap_with_its_group_packed(pack):
+    """Paged D128 decode runs swap-AB with the GQA group packed. Unpacked, each query head's unit would re-read its KV head's
+    pages, so the record declines and the selector keeps multi-Q; MHA has no group to pack."""
+    f = facts(h_q=16, h_kv=2, s_q=1, has_paged_kv=True, page_size=16, padded=True)
+    knobs = engines.SdpaFwdKnobs(pack_gqa=pack, split_kv=1)
+    reason = engines.mismatch(SPECS[swap.NAME].capabilities, f, knobs)
+    geometry = heuristics.select_sm107_small_fp8_geometry(f, knobs)
+    if pack:
+        assert reason is None and geometry == swap.Geometry(d_flavor=128)
+        # the policy's CGA 2 describes the multi-Q fallback on an auto pick
+        assert heuristics.select_sm107_small_fp8_geometry(f, replace(knobs, cga=2)) == swap.Geometry(d_flavor=128)
+    else:
+        assert "packed" in reason and isinstance(geometry, native.Geometry)
+    assert engines.mismatch(SPECS[swap.NAME].capabilities, replace(f, h_q=2), replace(knobs, pack_gqa=False)) is None
+
+
+def test_paged_windowed_decode_below_the_unit_floor_keeps_multi_q():
+    """A windowed paged decode over few KV units keeps multi-Q on an auto pick; from the floor on, or when swap-AB is
+    requested, it takes swap-AB. The full cache takes swap-AB at any batch."""
+    floor = heuristics.SM107_FP8_PAGED_SWAP_WINDOW_MIN_KV_UNITS
+    knobs = engines.SdpaFwdKnobs(pack_gqa=True, split_kv=1)
+    for b, window in ((1, 511), (floor - 1, 511), (floor, 511), (1, None)):
+        f = facts(b=b, h_q=8, h_kv=1, s_q=1, has_paged_kv=True, page_size=16, padded=True, window_left=window)
+        geometry = heuristics.select_sm107_small_fp8_geometry(f, knobs)
+        if window is not None and b < floor:
+            assert isinstance(geometry, native.Geometry), b
+            assert heuristics.select_sm107_small_fp8_geometry(f, replace(knobs, swap_ab=1)) == swap.Geometry(d_flavor=128)
+        else:
+            assert geometry == swap.Geometry(d_flavor=128), (b, window)
 
 
 @pytest.mark.parametrize("width", [64, 128])

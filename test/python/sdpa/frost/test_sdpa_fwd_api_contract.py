@@ -83,6 +83,7 @@ def test_pv_bf16_rejects_unsupported_architectures(monkeypatch, api_cls, device_
         api.check_support()
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_d192_hybrid_elides_pv_scale_factor_storage_and_transactions():
     """The hybrid D192 specialization must compile out unused P/V SF traffic."""

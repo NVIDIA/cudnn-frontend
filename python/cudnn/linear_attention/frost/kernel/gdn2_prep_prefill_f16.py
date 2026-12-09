@@ -93,8 +93,9 @@ from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_
 from cudnn.frost.tile_dsl.pointwise import opaque_i32, fmul2, opaque_f32_zero, fp32_to_fp16, fp32_to_fp8_pack, fp32_to_fp8x2
 
 from ..common.residual import residual_operand
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 DEFAULT_GATE_LOWER_BOUND: float = -5.0
 

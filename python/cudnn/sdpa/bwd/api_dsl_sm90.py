@@ -131,7 +131,7 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
         bk, hk, sk, dk = self.k_desc.shape
         dv = self.v_desc.shape[3]
         require(not self.causal_bottom_right or sq <= sk, "unpadded bottom-right causal requires S_q <= S_kv")
-        require(d == dk and (d, dv) in ((64, 64), (128, 128), (192, 128)), "(D_QK, D_V) must be (64, 64), (128, 128) or (192, 128)")
+        require(d == dk and (d, dv) in ((64, 64), (128, 128), (192, 128), (256, 256)), "(D_QK, D_V) must be (64, 64), (128, 128), (192, 128) or (256, 256)")
         require(b == bk and hk > 0 and h % hk == 0, "Q and KV require equal batch counts and an integral head ratio")
         try:
             validate_dense_bounds(b, h, sq, sk, None)
