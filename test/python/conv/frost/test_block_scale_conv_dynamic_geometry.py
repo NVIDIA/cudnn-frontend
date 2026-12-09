@@ -16,7 +16,7 @@ pytestmark = [requires_block_scale_cutedsl]
 
 @pytest.fixture
 def dynamic():
-    from cudnn.conv.frost.templates import sm100_block_scale_conv as module
+    from cudnn.conv.frost.templates import sm100_block_scale_conv_fprop as module
 
     module._compile_cached.cache_clear()
     yield module
@@ -176,7 +176,7 @@ def test_separate_graphs_reuse_and_replay(monkeypatch, dynamic, cudnn_handle, ct
                 image_bytes, operands, reference = _operands(ncdhw, ktrs, pre, post, stride, dilation, fp4_output, 2026 + index)
                 kctrs = (ktrs[0], ncdhw[1], *ktrs[1:])
                 graph, descs = _build_graph(reference.shape, dtype, "implicit_identity", ncdhw, kctrs, pre, post, stride, dilation)
-                select_and_build_frost_plan(graph, "frost_conv")
+                select_and_build_frost_plan(graph, "frost_conv_fprop")
                 if index == 0:
                     monkeypatch.setattr(dynamic.cute, "compile", lambda *a, **k: pytest.fail("geometry triggered recompilation"))
                 assert dynamic._compile_cached.cache_info().misses == 1
@@ -217,8 +217,8 @@ def test_warm_artifact_preserves_plan_validation(monkeypatch, dynamic):
     from types import SimpleNamespace
 
     import cudnn
-    from cudnn.conv.frost import engine
-    from cudnn.conv.frost.graph_analyzer import analyze
+    from cudnn.conv.frost import fprop_engine
+    from cudnn.conv.frost import graph_analyzer
     from cudnn.conv.frost.tile_config import ConvTileConfig
     from cudnn.engines.base import ExecutionContext
 
@@ -228,8 +228,8 @@ def test_warm_artifact_preserves_plan_validation(monkeypatch, dynamic):
     monkeypatch.setattr(dynamic.cute, "compile", lambda *a, **k: lambda *args: launches.append(args))
     graph, _ = _build_graph((1, 64, 2, 4, 6), cudnn.data_type.FP4_E2M1, "implicit_identity", (1, 256, 3, 5, 7), (64, 256, 2, 2, 2), (0, 0, 0), (0, 0, 0))
     graph.validate()
-    analysis = analyze(graph)
-    provider = engine.FrostConvEngine()
+    analysis = graph_analyzer.analyze_fprop(graph)
+    provider = fprop_engine.FrostConvFpropEngine()
     provider.check_support(graph)
     first = provider.build_plan(graph, None)
     plan = provider.build_plan(graph, None)
