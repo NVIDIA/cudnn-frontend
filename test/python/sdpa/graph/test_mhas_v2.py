@@ -35,6 +35,7 @@ from sdpa.random_config import (
 from sdpa.fp16 import exec_sdpa, exec_sdpa_every_plan
 from sdpa.fp8 import exec_sdpa_fp8
 from sdpa.mxfp8 import exec_sdpa_mxfp8
+from sdpa.plan_fuzz import draw_axes
 from sdpa.blocked import blocked_reason, fetch_blocked_tests
 from sdpa.helpers import print_section_begin, print_section_end
 from sdpa.softmax_knobs import served_softmax_knob_sets, knob_set_for_case, knob_set_label, is_default_knob_set
@@ -76,7 +77,7 @@ def _random_cases(num_tests, rng_seed, *, extra_l0=None, witnesses=()):
     for seed in seeds:
         idx = seed[0]
         marks = () if extra_l0 is None else (pytest.mark.L1 if idx in deeper else pytest.mark.L0,)
-        cases.append(pytest.param(seed, marks=marks, id=f"test{idx}"))
+        cases.append(pytest.param(seed, marks=(*marks, pytest.mark.mhas_random), id=f"test{idx}"))
     return pytest.mark.parametrize("test_no", cases)
 
 
@@ -108,6 +109,8 @@ class SDPATestConfig:
 
 
     def showConfig(self, test_no, request):
+        if request.node.get_closest_marker("mhas_random") is not None:
+            draw_axes(self.cfg, test_no)
         is_dryrun = request.config.option.dryrun
         print()
         print_section_begin("DRY-RUN" if is_dryrun else "")
@@ -663,6 +666,10 @@ def _exec_sdpa_on_frost(
     # The assertion is "FROST served it": opt FROST in for the call so the placement
     # tree (sdpa/fwd/placement.py) ranks ours first even on a shard measured behind
     # the backend -- the routing, not the default winner, is under test here.
+    # Random-plan axis: knobs only, on the asserted rows; off where the call asserts a template, a CGA or knobs.
+    if template or cga is not None or knobs is not None or plan_hook is not None:
+        cfg.fuzz_plan_seed = None
+    cfg.fuzz_plan_owners = engines
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
         exec_sdpa(cfg, request, cudnn_handle, tensor_initializer=tensor_initializer, plan_hook=plan_hook, tensor_checker=tensor_checker)
@@ -2462,6 +2469,7 @@ def _exec_sdpa_fp8_expect_frost(cfg, request, cudnn_handle, strict=True, engine=
         }.get(rubin_padded_shape(cfg), (engine,))
     keys = tuple(f"frost:{name}" for name in names)
     before = sum(frost_routing.snapshot().get(key, 0) for key in keys)
+    cfg.fuzz_plan_owners = names  # random-plan axis: knobs only, on the asserted rows
     try:
         exec_sdpa_fp8(cfg, request, cudnn_handle)
     except pytest.skip.Exception as e:
@@ -2854,6 +2862,7 @@ def _exec_sdpa_mxfp8_expect_frost(cfg, request, cudnn_handle, strict=True, engin
     names = owners.get((cfg.d_qk, cfg.d_v), (engine,)) if engine == FROST_MXFP8_ENGINE else (engine,)
     keys = tuple(f"frost:{name}" for name in names)
     before = sum(frost_routing.snapshot().get(key, 0) for key in keys)
+    cfg.fuzz_plan_owners = names  # random-plan axis: knobs only, on the asserted rows
     try:
         exec_sdpa_mxfp8(cfg, request, cudnn_handle)
     except pytest.skip.Exception as e:
@@ -6178,6 +6187,8 @@ def test_repro(env_info, request, cudnn_handle):
     repro_str = request.config.getoption("--repro")
     cfg = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
     cfg.cfg = ExecConfig.deserialize(ast.literal_eval(repro_str))
+    # A random-plan case is replayed by the pinned repro it printed once served; its draw alone does not replay.
+    cfg.cfg.fuzz_plan_seed = None
     cfg.showConfig((1,1), request)
 
     # Set environment variables from config
@@ -6195,6 +6206,9 @@ def test_repro(env_info, request, cudnn_handle):
     # only (the fp8 row opt-in), so a repro of a lever case opts FROST in for the call (as the sweeps that
     # produced it did); a lever-free repro keeps the ambient engine selection.
     lever_case = cfg.cfg.softmax_precision is not None or bool(cfg.cfg.attn_scale_prefolded)
+    # A pinned FROST engine (a served random-plan draw, or a hand pin) needs the opt-in rows offered.
+    pin = cfg.cfg.plan_pin or {}
+    lever_case = lever_case or bool(pin.get("frost")) or pin.get("engine", "backend") != "backend"
     try:
         with pytest.MonkeyPatch.context() as mp:
             if lever_case:

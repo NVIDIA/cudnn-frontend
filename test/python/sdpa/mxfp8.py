@@ -800,7 +800,8 @@ def exec_sdpa_mxfp8_thd(cfg, request, cudnn_handle):
         graph.validate()
         graph.build_operation_graph()
         graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        _apply_plan_pin(graph, cfg)
+        # The native backend check_support-accepts THD MXFP8 it cannot execute, so no random plan here.
+        _apply_plan_pin(graph, cfg, fuzz=False)
         graph.check_support()
         graph.build_plans()
         note_frost_routing(graph, label="mxfp8-fwd")
@@ -1096,7 +1097,7 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
         graph_fwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
         if plan_pin is not None:
             plan_pin(graph_fwd)
-        _apply_plan_pin(graph_fwd, cfg)  # ExecConfig.plan_pin (shared with the f16 harness): an explicit backend / FROST knob-set selection, strict
+        _apply_plan_pin(graph_fwd, cfg, fuzz=plan_pin is None)  # ExecConfig.plan_pin (shared with the f16 harness): an explicit backend / FROST knob-set selection, strict
         graph_fwd.check_support()
         graph_fwd.build_plans()
         note_frost_routing(graph_fwd, label="mxfp8-fwd")

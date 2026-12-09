@@ -447,12 +447,23 @@ def _sm107_half_plan_record(graph, overrides):
     return family.offered_ids()[geometry.implementation], geometry.canonical_knobs(requested).to_public()
 
 
-def _apply_plan_pin(graph, cfg):
-    """``cfg.plan_pin`` (ExecConfig): select the first backend plan, or append ONE explicit FROST knob set
-    through graph.create_execution_plan and select it.  select_plan is strict, so a decline of the pinned plan
-    raises at check_support / build_plans instead of walking on -- the harness turns that into a FAIL."""
+def _apply_plan_pin(graph, cfg, fuzz=True):
+    """``cfg.plan_pin`` (ExecConfig): select the first backend plan, entry ``index`` of the heuristic list, or append
+    ONE explicit FROST knob set through graph.create_execution_plan and select it.  select_plan is strict, so a decline
+    of the pinned plan raises at check_support / build_plans instead of walking on -- the harness turns that into a
+    FAIL.  Without a pin, a case that drew the random-plan axis (``cfg.fuzz_plan_seed``) selects and builds its draw."""
     pin = getattr(cfg, "plan_pin", None)
     if not pin:
+        if fuzz and getattr(cfg, "fuzz_plan_seed", None):
+            from .plan_fuzz import fuzz_plan
+
+            fuzz_plan(graph, cfg, lambda g, c: _apply_plan_pin(g, c, fuzz=False))
+        return
+    if "index" in pin:
+        name = graph.get_plan_name_at_index(pin["index"])
+        if name != pin["name"]:
+            pytest.fail(f"plan_pin index {pin['index']} is {name!r} here, the pin recorded {pin['name']!r}", pytrace=False)
+        graph.select_plan(pin["index"])
         return
     from cudnn.engines.engine_ids import is_backend_engine
 
@@ -476,7 +487,8 @@ def _apply_plan_pin(graph, cfg):
     engine_id = family.offered_ids().get(pin["engine"])
     if engine_id is None:
         raise ValueError(f"FROST engine {pin['engine']!r} is not offered here (an opt-in row needs CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1)")
-    base = next((knobs for _, eid, knobs in pairs if eid == engine_id), {})
+    # "exact": the pin is the whole knob set (a random-plan draw); otherwise it overrides the engine's heuristic knobs.
+    base = {} if pin.get("exact") else next((knobs for _, eid, knobs in pairs if eid == engine_id), {})
     knobs = {**base, **{getattr(cudnn.knob_type, name): int(value) for name, value in (pin.get("knobs") or {}).items()}}
     if pin["engine"] == "sdpa_fwd_prefill_sm107" and (cfg.d_qk, cfg.d_v) in ((32, 32), (64, 64), (128, 128), (192, 128), (256, 256), (512, 512), (576, 512)):
         engine_id, knobs = _sm107_half_plan_record(graph, knobs)
@@ -649,7 +661,7 @@ def _plan_forward_graph(cfg, tensors, cudnn_handle, plan=True, plan_hook=None):
             graph.validate()
             graph.build_operation_graph()
             graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-            _apply_plan_pin(graph, cfg)
+            _apply_plan_pin(graph, cfg, fuzz=plan_hook is None)
             pinned = bool(getattr(cfg, "plan_pin", None))
             if plan_hook is not None:
                 # Test-side plan pin: append / select an explicit plan (strict -- a declined pin raises in check_support / build_plans).
