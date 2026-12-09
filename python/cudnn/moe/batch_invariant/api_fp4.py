@@ -108,6 +108,7 @@ def _scale_vector(t, name: str, E: int, device: torch.device) -> torch.Tensor:
             raise unsupported(NV_CLASS, f"{name} of dtype {t.dtype}", limit)
         if t.device.type != "cpu" and t.device != torch.device(device):
             raise unsupported(NV_CLASS, f"{name} on {t.device} with weights on {device}", limit)
+        t = t.detach()
     v = torch.as_tensor(t, dtype=torch.float32)
     if tuple(v.shape) not in ((), (1,), (E,)):
         raise unsupported(NV_CLASS, f"{name} of shape {tuple(v.shape)}", limit)
@@ -235,6 +236,7 @@ class MoEWeightsFp4:
         I = N1 // 2 if gated else N1
         if tuple(fc2.shape) != (E, H, I) or (gated and N1 % 2):
             raise ValueError(f"fc2 {tuple(fc2.shape)} does not match fc1 {tuple(fc1.shape)} (gated={gated})")
+        fc1, fc2 = fc1.detach(), fc2.detach()
         dev = fc1.device if device is None else torch.device(device)
         in_fmt = None
         if pair.mixed and dev.type == "cuda":
@@ -255,7 +257,7 @@ class MoEWeightsFp4:
         def expert(w: torch.Tensor, e: int) -> torch.Tensor:
             """Expert ``e``'s slice on the pack's device as contiguous bf16, moved and cast right before its quantization
             (a contiguous bf16 slice already there is returned as it is)."""
-            return w[e].to(device=dev, dtype=torch.bfloat16).contiguous()
+            return w[e].detach().to(device=dev, dtype=torch.bfloat16).contiguous()
 
         def fc1_rows(e: int) -> torch.Tensor:
             """Expert ``e``'s GEMM1 rows, contiguous: the gate / up interleave applied to this expert alone."""
@@ -266,52 +268,53 @@ class MoEWeightsFp4:
         def fc2_rows(e: int) -> torch.Tensor:
             return expert(fc2, e)
 
-        if not pair.scaled:
+        with torch.no_grad():
+            if not pair.scaled:
+                _require_cuda_pack(pair, dev)
+                for e in range(E):
+                    quantize_rows_mx(fc1_rows(e), out=(w1[e], w1_sf[e]))
+                    quantize_rows_mx(fc2_rows(e), out=(w2[e], w2_sf[e]))
+                return MoEWeightsFp4(pair, w1, w1_sf, w2, w2_sf, H, I, gated, act, key)
+            # the per-expert global scales, the caller's or the computed ones, under one rule before any expert is quantized
+            if global_scales is not None:
+                gs1_all = _scale_vector(global_scales[0], "global_scales[0]", E, dev)
+                gs2_all = _scale_vector(global_scales[1], "global_scales[1]", E, dev)
+            else:
+                gs1_all = fp4_global_scales(fc1, "w1 / fc1", dev)
+                gs2_all = fp4_global_scales(fc2, "w2 / fc2", dev)
+            gs_inter = inv_inter = None
+            if intermediate == "static":
+                gs_inter = (
+                    torch.ones(E, dtype=torch.float32, device=dev)
+                    if intermediate_scales is None
+                    else _scale_vector(intermediate_scales, "intermediate_scales", E, dev)
+                )
+                inv_inter = torch.reciprocal(gs_inter).contiguous()  # div.rn: the quantizer's reciprocal
+            # div.rn: the alphas as mm_fp4 takes them
+            alpha1 = torch.reciprocal(gs1_all).contiguous()
+            alpha2 = torch.reciprocal(gs2_all).contiguous()
             _require_cuda_pack(pair, dev)
             for e in range(E):
-                quantize_rows_mx(fc1_rows(e), out=(w1[e], w1_sf[e]))
-                quantize_rows_mx(fc2_rows(e), out=(w2[e], w2_sf[e]))
-            return MoEWeightsFp4(pair, w1, w1_sf, w2, w2_sf, H, I, gated, act, key)
-        # the per-expert global scales, the caller's or the computed ones, under one rule before any expert is quantized
-        if global_scales is not None:
-            gs1_all = _scale_vector(global_scales[0], "global_scales[0]", E, dev)
-            gs2_all = _scale_vector(global_scales[1], "global_scales[1]", E, dev)
-        else:
-            gs1_all = fp4_global_scales(fc1, "w1 / fc1", dev)
-            gs2_all = fp4_global_scales(fc2, "w2 / fc2", dev)
-        gs_inter = inv_inter = None
-        if intermediate == "static":
-            gs_inter = (
-                torch.ones(E, dtype=torch.float32, device=dev)
-                if intermediate_scales is None
-                else _scale_vector(intermediate_scales, "intermediate_scales", E, dev)
+                # the expert's scale as its own 1-element tensor: the quantizer's scale operand is 16-byte aligned
+                nvfp4_quantize_rows(fc1_rows(e), gs1_all[e : e + 1].clone(), "128x4", out=(w1[e], w1_sf[e]))
+                nvfp4_quantize_rows(fc2_rows(e), gs2_all[e : e + 1].clone(), "128x4", out=(w2[e], w2_sf[e]))
+            return MoEWeightsFp4(
+                pair,
+                w1,
+                w1_sf,
+                w2,
+                w2_sf,
+                H,
+                I,
+                gated,
+                act,
+                key,
+                alpha1,
+                alpha2,
+                intermediate,
+                gs_inter,
+                inv_inter,
             )
-            inv_inter = torch.reciprocal(gs_inter).contiguous()  # div.rn: the quantizer's reciprocal
-        # div.rn: the alphas as mm_fp4 takes them
-        alpha1 = torch.reciprocal(gs1_all).contiguous()
-        alpha2 = torch.reciprocal(gs2_all).contiguous()
-        _require_cuda_pack(pair, dev)
-        for e in range(E):
-            # the expert's scale as its own 1-element tensor: the quantizer's scale operand is 16-byte aligned
-            nvfp4_quantize_rows(fc1_rows(e), gs1_all[e : e + 1].clone(), "128x4", out=(w1[e], w1_sf[e]))
-            nvfp4_quantize_rows(fc2_rows(e), gs2_all[e : e + 1].clone(), "128x4", out=(w2[e], w2_sf[e]))
-        return MoEWeightsFp4(
-            pair,
-            w1,
-            w1_sf,
-            w2,
-            w2_sf,
-            H,
-            I,
-            gated,
-            act,
-            key,
-            alpha1,
-            alpha2,
-            intermediate,
-            gs_inter,
-            inv_inter,
-        )
 
     @property
     def num_experts(self) -> int:

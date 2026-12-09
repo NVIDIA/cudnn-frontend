@@ -318,20 +318,25 @@ def test_fp8_weight_calibration_bounded_memory():
     fc1[0].zero_()
     fc1[1].fill_(torch.finfo(torch.bfloat16).tiny)
 
-    def peak_temp_bytes(n_experts: int):
-        w1_sub, w2_sub = fc1[:n_experts], fc2[:n_experts]
+    def pack_from_parameters(n_experts: int):
+        p1 = torch.nn.Parameter(fc1[:n_experts].clone())
+        p2 = torch.nn.Parameter(fc2[:n_experts].clone())
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         base = torch.cuda.memory_allocated()
-        packed = cudnn.ops.prepare_batch_invariant_moe_weights(
-            w1_sub, w2_sub, recipe="fp8_per_tensor", hidden_states_scale_global=2.0, intermediate_scale_global=1.5
-        )
+        with torch.enable_grad():
+            packed = cudnn.ops.prepare_batch_invariant_moe_weights(
+                p1, p2, recipe="fp8_per_tensor", hidden_states_scale_global=2.0, intermediate_scale_global=1.5
+            )
         retained = torch.cuda.memory_allocated() - base
         temp_overhead = torch.cuda.max_memory_allocated() - base - retained
+        expected_bank_bytes = packed.w1q.nbytes + packed.w2q.nbytes
+        # Retained bytes must match the packed E4M3 banks + small FP32 scale vectors (~6 MiB at E=32, never +24 MiB of autograd clamp state).
+        assert retained <= expected_bank_bytes + 64 * 1024, (retained, expected_bank_bytes)
         return packed, temp_overhead
 
-    _, temp_8 = peak_temp_bytes(8)
-    packed_32, temp_32 = peak_temp_bytes(32)
+    _, temp_8 = pack_from_parameters(8)
+    packed_32, temp_32 = pack_from_parameters(32)
     # Full-bank FP32 abs/interleave temporaries would grow by ~24 MiB from E=8 to E=32; bounded per-expert calibration stays flat.
     assert temp_32 < 4 * 1024 * 1024 and (temp_32 - temp_8) < 2 * 1024 * 1024, (temp_8, temp_32)
 
@@ -344,6 +349,16 @@ def test_fp8_weight_calibration_bounded_memory():
             {"w1q": single.w1q[0], "w2q": single.w2q[0], "s_w1": single.s_w1, "s_w2": single.s_w2},
             f"fp8 per-expert calibration expert {e}",
         )
+
+    # Every recipe detaches prepared inference weights from autograd when passed trainable nn.Parameters.
+    _, w1_small, w2_small, _, _ = make_inputs()
+    p1_small = torch.nn.Parameter(w1_small)
+    p2_small = torch.nn.Parameter(w2_small)
+    with torch.enable_grad():
+        for recipe in RECIPES:
+            prepared = prepare(recipe, p1_small, p2_small)
+            tensors = [v for v in vars(prepared).values() if isinstance(v, torch.Tensor)]
+            assert tensors and all(not t.requires_grad and t.grad_fn is None for t in tensors), recipe
 
 
 @pytest.mark.L0
@@ -416,6 +431,14 @@ def test_routing_and_input_validation(monkeypatch):
             routing_bias=torch.zeros(4, dtype=torch.float32, device=x.device),
             routing_scale=torch.ones(2, device=x.device),
         )
+
+    # NaN logits are skipped when enough finite experts remain, and yield NaN output when fewer than top_k finite experts exist.
+    nan_logits = torch.tensor([[float("nan"), 1.0, 2.0, -float("inf")], [float("nan"), float("nan"), 0.5, float("nan")]], device=x.device, dtype=torch.float32)
+    finite_twin = torch.tensor([[-float("inf"), 1.0, 2.0, -float("inf")]], device=x.device, dtype=torch.float32)
+    nan_out = fn(x[:2], w, routing_logits=nan_logits, top_k=2)["output"]
+    twin_out = fn(x[:1], w, routing_logits=finite_twin, top_k=2)["output"]
+    assert_bitwise({"row0": nan_out[:1]}, {"row0": twin_out}, "NaN logit skipped")
+    assert torch.isnan(nan_out[1]).all()
 
     # Cross-recipe option rejection in prepare_batch_invariant_moe_weights.
     with pytest.raises(ValueError, match="fp8_per_tensor"):

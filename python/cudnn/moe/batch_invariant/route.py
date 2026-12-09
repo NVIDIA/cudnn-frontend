@@ -50,6 +50,14 @@ def _select_f32(cond, a, b):
     return Float32(arith.select(cond.ir_value(), Float32(a).ir_value(), Float32(b).ir_value()))
 
 
+def _isnan_f32(x):
+    """True iff ``x`` is NaN (unordered float comparison ``arith.cmpf UNO``)."""
+    from cutlass._mlir.dialects import arith
+
+    val = Float32(x).ir_value()
+    return cutlass.Boolean(arith.cmpf(arith.CmpFPredicate.UNO, val, val))
+
+
 class _LanePeers(canon.Peers):
     def shuffle_xor(self, key, value, mask):
         if value is None:
@@ -164,7 +172,7 @@ def route_token(
         if e < E:
             v = mL[t, e].to(Float32)
         logits.append(v)
-    isnan = [l != l for l in logits]
+    isnan = [_isnan_f32(l) for l in logits]
     if cutlass.const_expr(meth.score == "sigmoid"):
         wgt = [S.sigmoid_term(CuteF32, l) for l in logits]
         q = []

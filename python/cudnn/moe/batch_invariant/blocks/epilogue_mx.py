@@ -289,6 +289,7 @@ def grouped_epilogue_quant_loop(
     assert sorted(out_col.values()) == list(range(V)), out_col
     tTR_rAcc = cute.make_rmem_tensor(frag.shape, ACC_DTYPE)
     ys_r = cute.make_rmem_tensor(cute.make_layout((V,)), Float32)  # the subtile's bf16-rounded chain values, widened
+    amax_r = cute.make_rmem_tensor(cute.make_layout((1,)), Float32)
     fy_words = cute.make_rmem_tensor(cute.make_layout((V // 4,)), Uint32)  # the subtile's code bytes as words
     fy = cute.make_tensor(cute.recast_ptr(fy_words.iterator, dtype=Uint8), cute.make_layout((V,)))
     atom16 = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), Uint8, num_bits_per_copy=8 * VEC_BYTES)
@@ -331,7 +332,6 @@ def grouped_epilogue_quant_loop(
             blk = n_tile * Int32(blocks_per_tile) + s // Int32(SB)
             crd0 = tTR_cF[(None, None, None, s)][0]  # register 0's (row, column) of the subtile
             row_rel = crd0[0] - Int32(offs[0][0])  # the thread's row inside the cluster tile
-            amax = Float32(0.0)
             live = row_rel < rows_left  # this lane's row is one of the group's
             if warp_active:
                 cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, s)], tTR_rAcc)
@@ -346,17 +346,17 @@ def grouped_epilogue_quant_loop(
                         g = tTR_rAcc[partner_reg[v]] if cutlass.const_expr(pair) else None
                         yb = twin.elem(MoeF32, tTR_rAcc[v], g)
                         ys_r[out_col[v]] = yb.to(Float32)
-                amax = block_amax(fp, [ys_r[j] for j in range(V)])
+                amax_r[0] = block_amax(fp, [ys_r[j] for j in range(V)])
                 if cutlass.const_expr(SB == 2):
-                    sX[(parity, wg, tidx)] = amax
+                    sX[(parity, wg, tidx)] = amax_r[0]
             if cutlass.const_expr(SB == 2):
                 barrier_cta_sync(Int32(BAR_EPI_XCH) + pair_id, thread_count=128 * SB)  # the pair's halves are in
                 if warp_active:
-                    amax = d.combine(fp, amax, sX[(parity, partner, tidx)])  # the block's tree: the combine of the two halves'
+                    amax_r[0] = d.combine(fp, amax_r[0], sX[(parity, partner, tidx)])  # the block's tree: the combine of the two halves'
                 parity = Int32(1) - parity
             if warp_active:
                 # the quantizer class's term on the block (the scale from the block amax, the codes of this subtile's outputs)
-                sf_byte, sf_d = cvt_f32_to_ue8m0(scale_norm(fp, amax, fmt, rule), rule.round)
+                sf_byte, sf_d = cvt_f32_to_ue8m0(scale_norm(fp, amax_r[0], fmt, rule), rule.round)
                 inv = inv_scale(fp, sf_d, rule)
                 yq = [saturate(fp, quant_pre(fp, ys_r[j], inv, rule), fmt, rule) for j in range(V)]
                 for w, word in enumerate(pack_block_codes(fp, yq, fmt.elem_fmt)):

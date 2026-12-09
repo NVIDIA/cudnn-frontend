@@ -73,6 +73,8 @@ def _scale_tensor(m, name: str, device: torch.device) -> torch.Tensor:
     """A per-tensor multiplier as a 1-element fp32 tensor on ``device``: one finite, positive, normal value (its reciprocal is a
     dequantization scale of the class, so a zero, subnormal, infinite or NaN multiplier is refused here instead of reaching the
     kernels as an infinite or NaN scale)."""
+    if isinstance(m, torch.Tensor):
+        m = m.detach()
     t = torch.as_tensor(m, dtype=torch.float32, device=device)
     if t.numel() != 1:
         raise ValueError(f"{CLASS}: {name} must be one fp32 value, got shape {tuple(t.shape)}")
@@ -131,33 +133,35 @@ class MoEWeightsE4M3:
         if tuple(fc2.shape) != (E, H, I):
             raise ValueError(f"fc2 {tuple(fc2.shape)} does not match fc1 {tuple(fc1.shape)} (gated={gated})")
         check_shape_e4m3(H, I, E)
-        dev = fc1.device
-        m_w1, m_w2 = weight_multipliers(fc1), weight_multipliers(fc2)
-        # Quantize one expert at a time into the preallocated E4M3 tensors so neither a full-bank interleaved BF16 copy nor a
-        # full-bank FP32 temporary is materialised during checkpoint preparation.
-        w1q = torch.empty((E, N1, H), dtype=torch.float8_e4m3fn, device=dev)
-        w2q = torch.empty((E, H, I), dtype=torch.float8_e4m3fn, device=dev)
-        for e in range(E):
-            fc1_e = fc1[e] if (interleaved or not gated) else interleave_fc1(fc1[e : e + 1])[0]
-            w1q[e].copy_(quantize_e4m3_static(fc1_e, m_w1[e]))
-            w2q[e].copy_(quantize_e4m3_static(fc2[e], m_w2[e]))
-        m_x = _scale_tensor(hidden_states_scale_global, "hidden_states_scale_global", dev)
-        m_inter = _scale_tensor(intermediate_scale_global, "intermediate_scale_global", dev)
-        return MoEWeightsE4M3(
-            w1q,
-            w2q,
-            dequant_scale(m_w1).contiguous(),
-            dequant_scale(m_w2).contiguous(),
-            dequant_scale(m_x).contiguous(),
-            dequant_scale(m_inter).contiguous(),
-            m_inter,
-            gated,
-            act,
-            key,
-            m_x,
-            m_w1.contiguous(),
-            m_w2.contiguous(),
-        )
+        with torch.no_grad():
+            fc1, fc2 = fc1.detach(), fc2.detach()
+            dev = fc1.device
+            m_w1, m_w2 = weight_multipliers(fc1), weight_multipliers(fc2)
+            # Quantize one expert at a time into the preallocated E4M3 tensors so neither a full-bank interleaved BF16 copy nor a
+            # full-bank FP32 temporary is materialised during checkpoint preparation.
+            w1q = torch.empty((E, N1, H), dtype=torch.float8_e4m3fn, device=dev)
+            w2q = torch.empty((E, H, I), dtype=torch.float8_e4m3fn, device=dev)
+            for e in range(E):
+                fc1_e = fc1[e] if (interleaved or not gated) else interleave_fc1(fc1[e : e + 1])[0]
+                w1q[e].copy_(quantize_e4m3_static(fc1_e, m_w1[e]))
+                w2q[e].copy_(quantize_e4m3_static(fc2[e], m_w2[e]))
+            m_x = _scale_tensor(hidden_states_scale_global, "hidden_states_scale_global", dev)
+            m_inter = _scale_tensor(intermediate_scale_global, "intermediate_scale_global", dev)
+            return MoEWeightsE4M3(
+                w1q,
+                w2q,
+                dequant_scale(m_w1).contiguous(),
+                dequant_scale(m_w2).contiguous(),
+                dequant_scale(m_x).contiguous(),
+                dequant_scale(m_inter).contiguous(),
+                m_inter,
+                gated,
+                act,
+                key,
+                m_x,
+                m_w1.contiguous(),
+                m_w2.contiguous(),
+            )
 
     @property
     def num_experts(self) -> int:

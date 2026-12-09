@@ -134,15 +134,17 @@ class MoEWeights:
             raise ValueError(f"fc2 {tuple(fc2.shape)} does not match fc1 {tuple(fc1.shape)} (gated={gated})")
         if H % 8 or I % 8:
             raise ValueError("H and I must be multiples of 8 (16-byte-aligned bf16 operands)")
-        if not gated:
-            return MoEWeights(fc1.contiguous(), fc2.contiguous(), False, act, key)
-        return MoEWeights(
-            fc1.contiguous() if interleaved else interleave_fc1(fc1),
-            fc2.contiguous(),
-            True,
-            act,
-            key,
-        )
+        with torch.no_grad():
+            fc1, fc2 = fc1.detach(), fc2.detach()
+            if not gated:
+                return MoEWeights(fc1.contiguous(), fc2.contiguous(), False, act, key)
+            return MoEWeights(
+                fc1.contiguous() if interleaved else interleave_fc1(fc1),
+                fc2.contiguous(),
+                True,
+                act,
+                key,
+            )
 
     @property
     def num_experts(self) -> int:

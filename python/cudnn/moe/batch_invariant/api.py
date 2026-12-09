@@ -64,7 +64,8 @@ def prepare_batch_invariant_moe_weights(
     if recipe == "fp8_per_tensor" and (hidden_states_scale_global is None or intermediate_scale_global is None):
         raise ValueError("fp8_per_tensor requires hidden_states_scale_global and intermediate_scale_global")
     pack_device = fc1.device if device is None else torch.device(device)
-    with _device(pack_device):
+    fc1, fc2 = fc1.detach(), fc2.detach()
+    with torch.no_grad(), _device(pack_device):
         common = dict(gated=gated, act=activation, params=activation_params)
         if recipe == "bf16":
             from ._bf16 import MoEWeights
