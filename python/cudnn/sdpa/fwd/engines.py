@@ -6348,7 +6348,9 @@ def lower_dsl_prefill(
         kv_descale = None
         if _has_kv_descale(facts) and not facts.kv_descale_token_head:
             spec_any = getattr(api, "_thd_spec", None) if facts.thd else getattr(api, "_dense_spec", None)
-            kv_descale = KvDescale(binding, spec_any.template[spec_any.index["scale_softmax_log2"]]) if spec_any is not None else None
+            # The scale slot: base 2 on most hosts, natural units on SM90's (descale_k multiplies either).
+            scale_slot = None if spec_any is None else spec_any.index.get("scale_softmax_log2", spec_any.index.get("scale_softmax"))
+            kv_descale = KvDescale(binding, spec_any.template[scale_slot]) if spec_any is not None else None
 
         kv_block_scales = (
             KvBlockScales(facts.kv_block_descale_k_t, facts.kv_block_descale_v_t)
@@ -6711,6 +6713,10 @@ def _sm90_specs():
         score_stats_thd=False,
         # Pages below the 8-row swizzle atom: a cp.async gather through D256 and at D512 page 1, one TMA box per page otherwise (slower as pages shrink).
         small_pages=frozenset({1, 2, 4}),
+        # FP8 K/V widened by the producer warpgroup at head tile 128, with optional per-tensor descales
+        # (_sm90_bi_owner.mismatch keeps it to the 64 x 64 placement and pages of at least 8 tokens).
+        mixed_fp8_kv_d_shapes=frozenset({(64, 64), (128, 128)}),
+        kv_descales=frozenset({"tensor"}),
     )
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))
