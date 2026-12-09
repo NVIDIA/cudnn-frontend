@@ -141,6 +141,14 @@ class StaticPlan:
         self.epi_tile = utils.sm100.compute_epilogue_tile_shape(self.cta_tile_shape_mnk, knobs.use_2cta_instrs, c_layout, c_dtype)
         c_one = utils.sm100.make_smem_layout_epi(c_dtype, c_layout, self.epi_tile, 1)
         self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes()
+        # the in-cluster split's mailbox: one fp32 slot per peer for the CTA tile, one mbarrier per epilogue subtile
+        self.cluster_k = knobs.cluster_k
+        cta_m, tn = self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[1]
+        self.subtile_elems = cute.size(self.epi_tile[0]) * cute.size(self.epi_tile[1])
+        self.num_subtiles = cta_m * tn // self.subtile_elems
+        self.mailbox_elems = (self.cluster_k - 1) * cta_m * tn if self.cluster_k > 1 else 0
+        if self.cluster_k > 1:
+            self.reserve_smem_bytes += self.mailbox_elems * 4 + self.num_subtiles * 8 + 16
         self.num_acc_stage, self.num_ab_stage, self.num_c_stage = self._stages(c_one)
         self.a_smem_layout_staged = utils.sm100.make_smem_layout_a(self.tiled_mma, self.mma_tiler, a_dtype, self.num_ab_stage)
         self.b_smem_layout_staged = utils.sm100.make_smem_layout_b(self.tiled_mma, self.mma_tiler, b_dtype, self.num_ab_stage)
