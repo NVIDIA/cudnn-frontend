@@ -35,8 +35,9 @@ from cudnn.tensor_adapter import (
     is_torch_tensor,
 )
 
-from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream
+from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream, reject_streaming_options, streaming_kernel_options
 from ..canonical import canonical_b_fake, canonical_mx_fake, canonical_prob_fake, live_kernel_view, normalize_b, normalize_mx, normalize_prob, validate_once
+from ..moe_kernel_helpers import check_streaming_signal_workspace, streaming_signal_workspace_offsets
 from ..moe_utils import MoEWeightMode
 from .moe_grouped_gemm import MoEGroupedGemmBf16Kernel
 from .moe_grouped_gemm_sm90 import MoEGroupedGemmBf16KernelSm90, check_pingpong_tile, default_mma_tiler, use_pingpong
@@ -103,12 +104,23 @@ class GroupedGemmBf16API(APIBase):
         b_major: str = "k",
         use_dynamic_sched: bool = False,
         arch: str = "sm100",
+        streaming_signal_capacity: Optional[int] = None,
+        device_layout: bool = False,
+        use_pdl: bool = False,
+        launch_pdl_dependents_at_entry: bool = False,
     ) -> None:
         if acc_dtype is None:
             acc_dtype = cutlass.Float32
         super().__init__()
         self._warn_experimental_api()
         self._framework = detect_framework(sample_a)
+        # Streaming input options of the SM90 kernel (docs/operations/moe/streaming_signal_contract.md, section 4d).
+        self.streaming_options = streaming_kernel_options(
+            streaming_signal_capacity=streaming_signal_capacity,
+            device_layout=device_layout,
+            use_pdl=use_pdl,
+            launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+        )
 
         if sample_b is not None and num_experts is None:
             self.weight_mode = MoEWeightMode.DENSE
@@ -155,7 +167,7 @@ class GroupedGemmBf16API(APIBase):
         self.b_shape = tuple(b_shape) if b_shape is not None else None
         self.b_dtype = _convert_to_cutlass_data_type(b_dtype) if b_dtype is not None else self.b_desc.dtype
         self.acc_dtype = _convert_to_cutlass_data_type(acc_dtype)
-        # arch="sm90" (GroupedGemmSm90) runs the Hopper kernel: tile M <= 128, a (2, 1) cluster by default and the dynamic
+        # arch="sm90" (_GroupedGemmSm90) runs the Hopper kernel: tile M <= 128, a (2, 1) cluster by default and the dynamic
         # scheduler always.
         self._is_sm90 = arch == "sm90"
         # The SM90 schedule comes from the GEMM's (N, K) and the tile; B is (N, K, experts) here.
@@ -172,6 +184,14 @@ class GroupedGemmBf16API(APIBase):
         self.use_dynamic_sched = True if self._is_sm90 else use_dynamic_sched
         self._has_bias = self.bias_desc is not None
         self._kernel = MoEGroupedGemmBf16KernelSm90 if self._is_sm90 else MoEGroupedGemmBf16Kernel
+        #: Bytes of the caller's streaming signal workspace with ``streaming_signal_capacity``; None without it.
+        self.streaming_workspace_bytes = (
+            None
+            if streaming_signal_capacity is None
+            else streaming_signal_workspace_offsets(streaming_signal_capacity=streaming_signal_capacity, num_experts=self.expert_cnt)["total_bytes"]
+        )
+        # device_layout: padded_offsets may be the view layout[1:] of the producer's layout buffer, 4-byte aligned.
+        self._offsets_align = 4 if device_layout else 16
         self._workspace: Optional[torch.Tensor] = None
         self._scratch_nbytes = 0
         self._live_b_ptrs = None
@@ -296,8 +316,11 @@ class GroupedGemmBf16API(APIBase):
             self._expect_device(self.bias_desc, device, "sample_bias")
 
         for name, data_ptr in self._sample_data_ptrs.items():
-            if data_ptr % 16 != 0:
-                raise ValueError(f"{name} data pointer must be 16-byte aligned")
+            align = self._offsets_align if name == "sample_padded_offsets" else 16
+            if data_ptr % align != 0:
+                raise ValueError(f"{name} data pointer must be {align}-byte aligned")
+        if not self._is_sm90:
+            reject_streaming_options(self.streaming_options, "by the SM100 BF16 grouped GEMM API")
 
         if self.acc_dtype is not cutlass.Float32:
             raise ValueError(f"acc_dtype must be torch.float32, got {self.acc_dtype}")
@@ -348,7 +371,7 @@ class GroupedGemmBf16API(APIBase):
         compute_capability = major * 10 + minor
         if self._is_sm90:
             if not has_wgmma(major):
-                raise RuntimeError(f"GroupedGemmSm90 requires SM90 (WGMMA), found SM{compute_capability}")
+                raise RuntimeError(f"The SM90 grouped GEMM requires SM90 (WGMMA), found SM{compute_capability}")
         elif not has_tcgen05(major):
             raise RuntimeError(f"GroupedGemmSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{compute_capability}")
 
@@ -372,6 +395,7 @@ class GroupedGemmBf16API(APIBase):
             weight_mode=self.weight_mode,
             use_dynamic_sched=self.use_dynamic_sched,
             **self._schedule_kwargs(),
+            **self.streaming_options,
         )
 
         hardware_info = cutlass.utils.HardwareInfo()
@@ -382,6 +406,10 @@ class GroupedGemmBf16API(APIBase):
         workspace_bytes = kernel.get_workspace_bytes()
         # Bytes the wrappers allocate per call on the launch stream: overlapping calls must not share the counter or descriptors.
         self._scratch_nbytes = workspace_bytes
+        if self.streaming_workspace_bytes is not None:
+            # The caller's signal workspace: the claim counter, signal[] and the scheduler state (dense weights).
+            assert workspace_bytes <= self.streaming_workspace_bytes, (workspace_bytes, self.streaming_workspace_bytes)
+            self._scratch_nbytes = self.streaming_workspace_bytes
         # Internal scratch in the caller's framework allocator; kernels write through its
         # raw pointer and it is never surfaced as a framework array.
         self._workspace = allocate_byte_workspace(self._framework, workspace_bytes, self.a_desc.device)
@@ -448,7 +476,7 @@ class GroupedGemmBf16API(APIBase):
             workspace_ptr=workspace_ptr,
             c=canonical_mx_fake(c_fake, self.canonical_c),
             d=canonical_mx_fake(d_fake, self.canonical_d),
-            padded_offsets=self._make_fake_cute_tensor_from_desc(self.padded_offsets_desc),
+            padded_offsets=self._make_fake_cute_tensor_from_desc(self.padded_offsets_desc, assumed_align=self._offsets_align),
             alpha=self._make_fake_cute_tensor_from_desc(self.alpha_desc),
             bias=self._make_fake_cute_tensor_from_desc(self.bias_desc),
             prob=canonical_prob_fake(prob_fake, self.canonical_prob),
@@ -594,7 +622,6 @@ class GroupedGemmBf16API(APIBase):
             (a_tensor, "a_tensor"),
             (c_tensor, "c_tensor"),
             (d_tensor, "d_tensor"),
-            (padded_offsets, "padded_offsets"),
             (alpha_tensor, "alpha_tensor"),
             (prob_tensor, "prob_tensor"),
             (bias_tensor, "bias_tensor"),
@@ -602,11 +629,17 @@ class GroupedGemmBf16API(APIBase):
         ):
             if tensor is not None:
                 self._validate_data_alignment(tensor, name)
-        debug_validate_offsets(padded_offsets, expert_cnt=self.expert_cnt, limit=get_shape(a_tensor)[0], mode="padded", stream=current_stream)
+        if get_data_ptr(padded_offsets) % self._offsets_align != 0:
+            raise ValueError(f"padded_offsets data pointer must be {self._offsets_align}-byte aligned")
+        if not self.streaming_options.get("device_layout"):
+            # With device_layout the producer writes the offsets while the GEMM runs.
+            debug_validate_offsets(padded_offsets, expert_cnt=self.expert_cnt, limit=get_shape(a_tensor)[0], mode="padded", stream=current_stream)
         if b_ptrs is not None:
             self._validate_pointer_array_alignment(b_ptrs)
             debug_validate_pointer_values(b_ptrs, "b_ptrs", stream=current_stream)
             self._record_pointer_stream(b_ptrs, current_stream)
+        if self.streaming_workspace_bytes is not None:
+            check_streaming_signal_workspace(_workspace, self.streaming_workspace_bytes, a_tensor, "streaming_signal_capacity")
         workspace_ptr = None
         if _workspace is not None and self._scratch_nbytes:
             nbytes = self._scratch_nbytes

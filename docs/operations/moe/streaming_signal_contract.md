@@ -22,6 +22,9 @@ Kernels:
   `BlockScaledMoEGroupedGemmDgluKernel` in the input direction (section 4a), and the quant twin
   `BlockScaledMoEGroupedGemmQuantKernel` (`quant/moe_blockscaled_grouped_gemm_quant_rubin.py`) in the output direction
   (section 4b).
+- BF16 on SM90 (Hopper), input direction (section 4d): `MoEGroupedGemmBf16KernelSm90` (`unfused/`),
+  `MoEGroupedGemmGluBf16KernelSm90` (`glu/`) and `MoEGroupedGemmDgluBf16KernelSm90` (`dglu/`), through
+  `cudnn.ops.grouped_gemm_forward`, `cudnn.ops.grouped_gemm_glu_forward` and `cudnn.ops.grouped_gemm_dglu_backward`.
 
 The GLU-forward, dGLU-backward and quant-forward wrappers (`grouped_gemm_glu_wrapper_sm100`,
 `grouped_gemm_dglu_wrapper_sm100`, `grouped_gemm_quant_wrapper_sm100`) take the options as keyword arguments
@@ -71,7 +74,7 @@ return the byte offsets `counter`, `signal` and `state`, the `streaming_signal_c
 | Quantity | Rule |
 |---|---|
 | M tile | The cluster tile M: 256 rows for the 2-CTA 256×256 tile with cluster (2, 1). It must equal the producer's row alignment: each expert's padded row count is a multiple of it, so no M tile spans two experts. |
-| `streaming_signal_capacity` | `>= ceil(allocated receive rows / M)`. Derive it from the receive buffer's **allocated** rows, not the routed rows. The allocated rows are A's M extent (`a_tensor.shape[0]`), not `padded_offsets[-1]`. The GLU and dGLU wrappers, and their API classes at construction (sample A) and at every `execute` (that call's A), raise `ValueError` before any launch when it is smaller than `ceil(a_tensor rows / 256)`. |
+| `streaming_signal_capacity` | `>= ceil(allocated receive rows / M)`. Derive it from the receive buffer's **allocated** rows, not the routed rows. The allocated rows are A's M extent (`a_tensor.shape[0]`), not `padded_offsets[-1]`. The wrappers, the `cudnn.ops` functions, and the block-scaled GLU and dGLU API classes at construction (sample A) and at every `execute` (that call's A) raise `ValueError` before any launch when it is smaller than `ceil(a_tensor rows / 256)`. |
 | `padded_offsets` | **Inclusive** cumulative sum of padded rows per local expert: `offs[e]` is expert e's one-past-last row and `offs[E-1]` is the total. An exclusive "start" array passed by mistake shifts every expert by one and looks plausible. |
 | A rows | `<= (2^31 - 1) * M`, since `t` is int32. |
 | linear tile indices | `capacity × ceil(N / cluster tile N) < 2^31`, checked at build time. N must be known at build time (dense B). |
@@ -336,6 +339,44 @@ out = grouped_gemm_glu_wrapper_sm100(
 )
 ```
 
+### 4d. SM90 (Hopper) BF16 kernels, input direction
+
+The SM90 plain, GLU and dGLU kernels take the input direction with sections 1 and 2 unchanged (the dGLU without
+`device_layout`, as on SM100). They are reached through the `cudnn.ops` functions that run them on SM90, which take the
+keywords, the caller-owned workspace and its checks of section 4c:
+
+| Function (SM90 kernel) | Keywords (defaults) |
+|---|---|
+| `cudnn.ops.grouped_gemm_forward` (`MoEGroupedGemmBf16KernelSm90`) | `streaming_signal_capacity=None`, `streaming_signal_workspace=None`, `device_layout=False`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False` |
+| `cudnn.ops.grouped_gemm_glu_forward` (`MoEGroupedGemmGluBf16KernelSm90`) | Those of `grouped_gemm_glu_wrapper_sm100`; `compact_sfa_sf_warp=True` raises `ValueError` |
+| `cudnn.ops.grouped_gemm_dglu_backward` (`MoEGroupedGemmDgluBf16KernelSm90`) | Those of `grouped_gemm_dglu_wrapper_sm100`; `compact_sfa_sf_warp=True` raises `ValueError` |
+
+| Item | Contract |
+|---|---|
+| options | `streaming_signal_capacity`, `use_pdl` and `launch_pdl_dependents_at_entry`; the plain and GLU kernels also `device_layout`. |
+| workspace | As in section 4c: caller-owned, `total_bytes` of the kernel-free `streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)` (the SM90 kernels have no descriptor bytes, so the claim counter is at byte 0), reset by the caller before every call; a missing, short or stray workspace raises `ValueError` before any launch. |
+| M tile t | A rows `[256 t, 256 (t + 1))`: the two CTA tiles (M 128) of a (2, 1) cluster, which multicasts B. CTA tile M 128 and cluster (2, 1) are required; other tiles and clusters raise `ValueError`. |
+| schedules | Cooperative (both MMA warp groups on one tile) and pingpong (128x192 tile, each warp group on alternate tiles of the scheduler's sequence) for the plain and GLU kernels; the dGLU is cooperative. |
+| GEMM | The scheduler warp's claim acquires `signal[t]`; the TMA warp issues `fence.proxy.async.global` before each tile's loads. Every CTA passes a cluster barrier before it exits. |
+| `use_pdl` | Only with `streaming_signal_capacity`: without it the claim counter reset is the launch right before the GEMM (`ValueError`, section 5). The dGLU then accumulates dprob with atomics (`deterministic=True` with a `dprob_tensor` is rejected), as in section 4c. |
+| SM100 | `grouped_gemm_forward` runs `grouped_gemm_wrapper_sm100`, which takes none of these keywords: on SM100-class GPUs each raises `ValueError`. The GLU and dGLU functions pass them to their SM100 wrappers unchanged. |
+| other | Dense weights, `padded_offsets` in global memory, `use_dynamic_sched=True` (the SM90 default). |
+
+```python
+import cudnn
+from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import reset_streaming_signal_workspace, streaming_signal_workspace_offsets
+
+capacity = a.shape[0] // 256
+offsets = streaming_signal_workspace_offsets(streaming_signal_capacity=capacity, num_experts=E)
+workspace = torch.empty(offsets["total_bytes"], dtype=torch.uint8, device=a.device)
+reset_streaming_signal_workspace(workspace, streaming_signal_capacity=capacity, num_experts=E)  # before every call
+# ... enqueue the producer (it writes A and signal[t] = t), then the GEMM:
+out = cudnn.ops.grouped_gemm_glu_forward(
+    a, None, padded_offsets, alpha, b_tensor=b, prob_tensor=prob, generate_c=True,
+    streaming_signal_capacity=capacity, streaming_signal_workspace=workspace,
+)
+```
+
 ## 5. Programmatic dependent launch (PDL) options
 
 | Option | Effect | Use |
@@ -377,8 +418,9 @@ __global__ void consume_chunks(const int* signal, const T* d, int chunk_count) {
 
 ### Single-GPU self-test
 
-Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py` (BF16 kernels) and
-`test_grouped_gemm_blockscaled_streaming_signal.py` (the block-scaled and dGLU GEMMs, through the wrappers of section 4c):
+Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py` (BF16 kernels),
+`test_grouped_gemm_blockscaled_streaming_signal.py` (the block-scaled and dGLU GEMMs, through the wrappers of section 4c)
+and `test_grouped_gemm_sm90_streaming_signal.py` (the SM90 kernels, through the `cudnn.ops` functions of section 4d):
 
 - **Same bits:** compare against the stock dynamic scheduler, bit for bit. Call `reset_streaming_signal_workspace(...,
   all_complete=True)` so every M tile is ready, and compare `C` and `D` with a launch built with `use_dynamic_sched=True`
@@ -396,8 +438,8 @@ Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py` (B
 
 ## 7. Constraints
 
-- Cluster shapes: the input direction (`streaming_signal_capacity`) supports only (2, 1) with the 2-CTA MMA; a (1, 1)
-  cluster is **not supported** (the scheduler broadcasts each claim into a peer CTA's shared memory and asserts at
+- Cluster shapes: the input direction (`streaming_signal_capacity`) supports only (2, 1) with the 2-CTA MMA (on SM90,
+  (2, 1) with CTA tile M 128); a (1, 1) cluster is **not supported** (the scheduler broadcasts each claim into a peer CTA's shared memory and asserts at
   least two CTAs). `N_CHUNK` supports (2, 1) with the 2-CTA MMA and (1, 1) with the 1-CTA MMA. Other shapes raise
   `ValueError`, because a CTA could exit while a peer still arrives on its shared memory.
 - `streaming_signal_capacity` and `N_CHUNK` cannot be combined in one kernel; both need `use_dynamic_sched=True`.
@@ -405,8 +447,9 @@ Pattern from `test/python/gemm/cutedsl/test_grouped_gemm_streaming_signal.py` (B
 - `device_layout` requires `streaming_signal_capacity`.
 - Covered today: the BF16 plain and GLU grouped GEMM forward kernels (sections 1-3); the input direction on the
   block-scaled GLU forward kernel and the BF16 and MXFP8 dGLU kernels, SM100 and the Rubin twins (section 4a);
-  `N_CHUNK` on the block-scaled quant forward kernel with BF16 D, SM100 and the Rubin twin (section 4b); and
-  all of them through the GLU, dGLU and quant wrappers (section 4c). Other recipes are not wired up yet.
+  `N_CHUNK` on the block-scaled quant forward kernel with BF16 D, SM100 and the Rubin twin (section 4b); all of them
+  through the GLU, dGLU and quant wrappers (section 4c); and on SM90 the input direction on the BF16 plain, GLU and dGLU
+  kernels, through the `cudnn.ops` grouped GEMM functions (section 4d). Other recipes are not wired up yet.
 
 ## 7. BF16 wgrad, input direction
 

@@ -7,7 +7,8 @@ The kernels narrow int64 ``padded_offsets`` / ``offsets_tensor`` to Int32 where 
 and the math are those of int32 offsets. Every output of an int64 call must replay bitwise on fresh outputs and equal
 the int32 call's raw bytes on the same operands.
 
-Directions: fprop (BF16 and MXFP8 unfused and GLU, MXFP8 quant) and bprop (BF16 and MXFP8 dGLU and wgrad). Outputs
+Directions: fprop (BF16 and MXFP8 unfused and GLU, MXFP8 quant, SM90 BF16 unfused) and bprop (BF16 and MXFP8 dGLU and
+wgrad, SM90 BF16 dgrad). Each case runs on its own architecture and skips elsewhere. Outputs
 accumulated with atomics (the BF16 dGLU dprob without ``deterministic``, the dGLU dbias) are compared numerically.
 Batch invariance is that of the int32 path: the offsets dtype does not change which tiles run or how they reduce.
 """
@@ -24,7 +25,6 @@ from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import make_grouped_gemm_wg
 from gemm.cutedsl.test_grouped_gemm_wrapper_memo import offsets_dtype_case
 
 
-@pytest.fixture(autouse=True)
 def require_sm100():
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
@@ -34,10 +34,30 @@ def require_sm100():
         pytest.skip("SM100 is required")
 
 
+def require_sm90():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    from cudnn.tensor_adapter import has_wgmma
+
+    if not has_wgmma(torch.cuda.get_device_capability()[0]):
+        pytest.skip("SM90 is required")
+
+
 def require_bf16_device():
     """The BF16 tests' device check (test_grouped_gemm_bf16_canonical)."""
+    require_sm100()
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("SM100 is required")
+
+
+def sm90_case(direction):
+    """An SM90 BF16 problem (test_grouped_gemm_sm90) whose wrapper call returns C and D."""
+    from gemm.cutedsl.test_grouped_gemm_sm90 import make_problem, run
+
+    def make():
+        return make_problem((256, 0, 768, 512), n=1024, k=512, direction=direction)
+
+    return make, lambda problem, layout: run(problem)
 
 
 #: BF16 wrappers: (problem, call(problem, "legacy")), outputs compared bitwise and numerically.
@@ -47,6 +67,11 @@ BF16 = {
     "bprop-bf16-dglu": (make_grouped_gemm_dglu_bf16_problem, dglu_call, ("d_row_tensor",), ("dprob_tensor",)),
     "bprop-bf16-wgrad": (make_grouped_gemm_wgrad_bf16_problem, wgrad_call, ("wgrad_tensor",), ()),
 }
+#: SM90 BF16 wrappers: (problem, call), C and D compared bitwise.
+SM90 = {
+    "fprop-bf16-sm90": (*sm90_case("fwd"), ("c_tensor", "d_tensor"), ()),
+    "bprop-bf16-sm90-dgrad": (*sm90_case("dgrad"), ("c_tensor", "d_tensor"), ()),
+}
 #: Block-scaled wrappers, by their case name in the wrapper memo tests.
 MXFP8 = {"fprop-mxfp8-unfused": "unfused", "fprop-mxfp8-glu": "glu", "fprop-mxfp8-quant": "quant", "bprop-mxfp8-dglu": "dglu", "bprop-mxfp8-wgrad": "wgrad"}
 ATOMIC = ("dbias_tensor",)
@@ -54,9 +79,12 @@ ATOMIC = ("dbias_tensor",)
 
 def case(name):
     """(inputs, offsets key, run(inputs) -> outputs compared bitwise, run(inputs) -> outputs compared numerically)."""
-    if name in BF16:
-        require_bf16_device()
-        make_problem, call, exact, close = BF16[name]
+    if name in BF16 or name in SM90:
+        if name in SM90:
+            require_sm90()
+        else:
+            require_bf16_device()
+        make_problem, call, exact, close = BF16[name] if name in BF16 else SM90[name]
         problem = make_problem()
         return (
             problem,
@@ -64,6 +92,7 @@ def case(name):
             lambda p: {k: v for k, v in call(p, "legacy").items() if k in exact},
             lambda p: {k: v for k, v in call(p, "legacy").items() if k in close},
         )
+    require_sm100()
     _, _, inputs, offsets_key, call, pick = offsets_dtype_case(MXFP8[name])
 
     def exact(p):
@@ -74,7 +103,7 @@ def case(name):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("name", [*BF16, *MXFP8])
+@pytest.mark.parametrize("name", [*BF16, *SM90, *MXFP8])
 def test_int64_offsets_replay_int32_bytes(name):
     inputs, offsets_key, exact, close = case(name)
     int32 = snapshot(exact(inputs))

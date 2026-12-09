@@ -1,9 +1,10 @@
 # Grouped GEMM (SM100 and SM90 BF16)
 
-**This is an experimental API and subject to change.** `GroupedGemmSm100` and
-`grouped_gemm_wrapper_sm100` require an NVIDIA SM100-or-newer GPU; their SM90
-(Hopper) counterparts `GroupedGemmSm90` and `grouped_gemm_wrapper_sm90` cover the subset
-in [SM90 (Hopper)](#sm90-hopper). The CuTe DSL dependencies ship with the package:
+**This is an experimental API and subject to change.** `cudnn.ops.grouped_gemm_forward`
+runs on SM90 (Hopper) and on SM100-class GPUs with tcgen05 (compute capability 10.0 and
+up, except 12.x); on SM90 it covers the subset in [SM90 (Hopper)](#sm90-hopper).
+`GroupedGemmSm100` and `grouped_gemm_wrapper_sm100` require an NVIDIA SM100-class GPU
+with tcgen05. The CuTe DSL dependencies ship with the package:
 
 ```bash
 pip install nvidia-cudnn-frontend
@@ -90,6 +91,33 @@ The tensor parameters are type-erased: torch tensors and JAX arrays are both acc
 
 Internal workspaces are allocated in the caller's framework allocator (torch caching allocator or XLA's pool) and written through raw pointers; they are never surfaced as arrays.
 
+## Function API
+
+`cudnn.ops.grouped_gemm_forward` takes the arguments of `grouped_gemm_wrapper_sm100`
+below, in the same order, and returns the same `TupleDict`. It runs on the GPU that
+holds `a_tensor` and accepts torch tensors only (other inputs raise `ValueError`):
+
+- On SM100-class GPUs (tcgen05) it calls `grouped_gemm_wrapper_sm100`, so the outputs are
+  the wrapper's bytes for the same call.
+- On SM90 GPUs it runs the Hopper kernel; see [SM90 (Hopper)](#sm90-hopper).
+- Any other GPU raises `RuntimeError`.
+
+`use_dynamic_sched` defaults to `None`, the architecture's default scheduler: static
+on SM100-class GPUs, dynamic on SM90.
+
+```python
+import cudnn
+
+d, c = cudnn.ops.grouped_gemm_forward(
+    a_tensor=a,
+    padded_offsets=padded_offsets,
+    alpha_tensor=alpha,
+    b_tensor=b,
+    prob_tensor=prob,
+    generate_c=True,
+)
+```
+
 ## Wrapper API
 
 Dense mode:
@@ -174,20 +202,20 @@ For a discrete class instance, replace `sample_b` with
 
 ## SM90 (Hopper)
 
-`GroupedGemmSm90` and `grouped_gemm_wrapper_sm90` take exactly the arguments of
-`GroupedGemmSm100` and `grouped_gemm_wrapper_sm100` and return the same outputs, so
-a caller switches by name only. They run a Hopper kernel (WGMMA and TMA,
-accumulator in registers) and require an SM90 GPU; the `_sm100` names require
-SM100+ and do not run on SM90. The SM90 names cover the forward GEMM
+On SM90 GPUs `cudnn.ops.grouped_gemm_forward` runs a Hopper kernel (WGMMA and TMA,
+accumulator in registers). `GroupedGemmSm100` and `grouped_gemm_wrapper_sm100`
+require an SM100-class GPU and do not run on SM90. On SM90 the function covers the forward GEMM
 (`b_major="k"`) and the input-gradient GEMM over the forward weights
-(`b_major="n"`), with these limits:
+(`b_major="n"`), with these limits; each unsupported argument raises `ValueError`
+naming the parameter:
 
-- Dense `B` only (`b_tensor`); discrete `b_ptrs` raise `NotImplementedError`.
-- No `bias`; it raises `NotImplementedError`.
-- `C` and `D` are BF16 or FP16; FP32 raises `NotImplementedError`.
-- Torch tensors only (no JAX entry).
-- SM90 uses the dynamic scheduler (atomic counter) by default; the static
-  scheduler is not available, so `use_dynamic_sched=False` is accepted and ignored.
+- Dense `B` only (`b_tensor`); discrete `b_ptrs` are not supported.
+- No `bias_tensor`.
+- `C` and `D` are BF16 or FP16; `c_dtype` / `d_dtype` FP32 is not supported.
+- `vector_f32=True` is not supported.
+- SM90 runs the dynamic scheduler (atomic counter) only: `use_dynamic_sched=None`
+  (the default) or `True` selects it, and `False` is not supported.
+- `padded_offsets` may be int32 or int64; int64 values must fit in int32.
 - The SM90 kernel picks its warp-group schedule from the problem shape, and
   `mma_tiler_mn=None` (the default) takes that schedule's tile: `(128, 256)`,
   or `(128, 192)` for short K (`K <= 3072`, `N >= 2048`). SM100 uses
@@ -198,12 +226,25 @@ SM100+ and do not run on SM90. The SM90 names cover the forward GEMM
   `cluster_shape_mn=None` selects `(2, 1)`; an
   explicit cluster has power-of-two sides, at most 8 CTAs, and a cluster M tile
   (`tile_m * cluster_m`) that divides 256.
-- `vector_f32` is accepted; Hopper has no packed FP32 arithmetic.
+
+### Streaming input on SM90
+
+`cudnn.ops.grouped_gemm_forward` also runs the SM90 kernel as the consumer of a concurrent producer
+that writes A one 256-row M tile at a time (for example an expert-parallel dispatch).
+On SM90 it takes `streaming_signal_capacity`, `device_layout`, `use_pdl` and
+`launch_pdl_dependents_at_entry`, appended to its signature; on SM100-class GPUs, where
+`grouped_gemm_wrapper_sm100` runs, each raises `ValueError`.
+It takes them with the caller-owned `streaming_signal_workspace`
+(`streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)["total_bytes"]`
+bytes, reset by the caller before every call), on a CTA tile with M 128 and a `(2, 1)`
+cluster; see [the streaming signal contract](../moe/streaming_signal_contract.md),
+section 4d. The defaults leave the call and its compiled kernel unchanged.
 
 ## Scheduling, caching, and errors
 
-- `use_dynamic_sched=False` uses the static scheduler. The SM90 names always use
-  the dynamic scheduler (atomic counter); the static scheduler is not available there.
+- `use_dynamic_sched=False` uses the static scheduler. On SM90,
+  `cudnn.ops.grouped_gemm_forward` always uses the dynamic scheduler (atomic
+  counter); the static scheduler is not available there.
 - `use_dynamic_sched=True` compiles a dynamic-M callable and reuses it for
   compatible M values; discrete mode also allocates the per-expert tensor-map
   workspace. Wrapper cache keys retain dtype, layout, expert count, optional
@@ -213,8 +254,8 @@ SM100+ and do not run on SM90. The SM90 names cover the forward GEMM
   same-signature wrapper calls may overlap on different streams.
 - Dense and discrete weight arguments are mutually exclusive. Invalid shapes,
   strides, dtypes, devices, alignment, offsets, pointer entries, output
-  descriptors, tiles/clusters, or a target other than SM100+ (SM90 for the
-  `_sm90` names) raise `ValueError` or
+  descriptors, tiles/clusters, or a target other than an SM100-class GPU (SM90 or
+  SM100-class for `cudnn.ops.grouped_gemm_forward`) raise `ValueError` or
   `RuntimeError` before launch.
 - Fused GLU, dGLU, and WGrad APIs select BF16 from BF16 operands while keeping
   their existing FP4/FP8 block-scaled backends. For BF16 on those fused APIs,

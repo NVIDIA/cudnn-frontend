@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Private BF16 API for the SM100 grouped GEMM GLU kernel."""
+"""Private BF16 API for the SM100 (and SM90) grouped GEMM GLU kernel."""
 
 from __future__ import annotations
 
@@ -28,17 +28,21 @@ from cudnn.tensor_adapter import (
     detect_framework,
     get_compute_capability,
     has_tcgen05,
+    has_wgmma,
     get_data_ptr,
     get_device,
     get_shape,
     is_torch_tensor,
 )
 
-from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream
+from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream, reject_streaming_options, streaming_kernel_options
 from ..canonical import canonical_b_fake, canonical_mx_fake, canonical_prob_fake, live_kernel_view, normalize_b, normalize_mx, normalize_prob, validate_once
+from ..moe_kernel_helpers import check_streaming_signal_workspace, streaming_signal_workspace_offsets
 from ..moe_utils import MoEWeightMode
 from ..glu_layout import validate_glu_layout
 from .moe_grouped_gemm_glu_bias import MoEGroupedGemmGluBiasBf16Kernel
+from .moe_grouped_gemm_glu_sm90 import MoEGroupedGemmGluBf16KernelSm90
+from ..unfused.moe_grouped_gemm_sm90 import check_pingpong_tile, default_mma_tiler, use_pingpong
 
 
 def _output_dtypes():
@@ -62,7 +66,7 @@ class GroupedGemmGluBf16API(APIBase):
         b_shape: Optional[Tuple[int, ...]] = None,
         b_dtype: Optional[torch.dtype] = None,
         acc_dtype: Optional[torch.dtype] = None,
-        mma_tiler_mn: Tuple[int, int] = (256, 256),
+        mma_tiler_mn: Optional[Tuple[int, int]] = None,
         cluster_shape_mn: Optional[Tuple[int, int]] = None,
         vector_f32: bool = False,
         m_aligned: int = 256,
@@ -71,12 +75,24 @@ class GroupedGemmGluBf16API(APIBase):
         b_major: str = "k",
         use_dynamic_sched: bool = False,
         glu_layout: str = "interleaved_32",
+        arch: str = "sm100",
+        streaming_signal_capacity: Optional[int] = None,
+        device_layout: bool = False,
+        use_pdl: bool = False,
+        launch_pdl_dependents_at_entry: bool = False,
     ) -> None:
         if acc_dtype is None:
             acc_dtype = cutlass.Float32
         super().__init__()
         self._warn_experimental_api()
         self._framework = detect_framework(sample_a)
+        # Streaming input options of the SM90 kernel (docs/operations/moe/streaming_signal_contract.md, section 4d).
+        self.streaming_options = streaming_kernel_options(
+            streaming_signal_capacity=streaming_signal_capacity,
+            device_layout=device_layout,
+            use_pdl=use_pdl,
+            launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+        )
 
         if sample_b is not None and num_experts is None:
             self.weight_mode = MoEWeightMode.DENSE
@@ -123,18 +139,33 @@ class GroupedGemmGluBf16API(APIBase):
         self.b_shape = tuple(b_shape) if b_shape is not None else None
         self.b_dtype = _convert_to_cutlass_data_type(b_dtype) if b_dtype is not None else self.b_desc.dtype
         self.acc_dtype = _convert_to_cutlass_data_type(acc_dtype)
-        self.mma_tiler_mn = tuple(mma_tiler_mn)
+        # arch="sm90" (_GroupedGemmGluSm90) runs the Hopper kernel: tile M <= 128, a (2, 1) cluster by default and the
+        # dynamic scheduler always.
+        self._is_sm90 = arch == "sm90"
+        # The SM90 schedule comes from the GEMM's (N, K) and the tile: N is the pre-activation 2I (B is (2I, K, experts)).
+        dense_b = self.b_desc is not None and self.b_desc.ndim == 3
+        self._pingpong = self._is_sm90 and dense_b and use_pingpong(*self.b_desc.shape[:2], mma_tiler_mn, cluster_shape_mn)
+        self.mma_tiler_mn = tuple(mma_tiler_mn or (default_mma_tiler(self._pingpong) if self._is_sm90 else (256, 256)))
         self.use_2cta_instrs = self.mma_tiler_mn[0] == 256
-        self.cluster_shape_mn = tuple(cluster_shape_mn or ((2, 1) if self.use_2cta_instrs else (1, 1)))
+        self.cluster_shape_mn = tuple(cluster_shape_mn or ((2, 1) if self.use_2cta_instrs or self._is_sm90 else (1, 1)))
         self.vector_f32 = vector_f32
         self.m_aligned = m_aligned
         self.generate_c = generate_c
         self.glu_layout = validate_glu_layout(glu_layout)
         self.act_func = act_func
         self.b_major = b_major
-        self.use_dynamic_sched = use_dynamic_sched
+        # SM90's only scheduler is the dynamic one (the gmem atomic-counter claim), so it is the default there.
+        self.use_dynamic_sched = True if self._is_sm90 else use_dynamic_sched
         self._has_bias = self.bias_desc is not None
-        self._kernel = MoEGroupedGemmGluBiasBf16Kernel
+        self._kernel = MoEGroupedGemmGluBf16KernelSm90 if self._is_sm90 else MoEGroupedGemmGluBiasBf16Kernel
+        #: Bytes of the caller's streaming signal workspace with ``streaming_signal_capacity``; None without it.
+        self.streaming_workspace_bytes = (
+            None
+            if streaming_signal_capacity is None
+            else streaming_signal_workspace_offsets(streaming_signal_capacity=streaming_signal_capacity, num_experts=self.expert_cnt)["total_bytes"]
+        )
+        # device_layout: padded_offsets may be the view layout[1:] of the producer's layout buffer, 4-byte aligned.
+        self._offsets_align = 4 if device_layout else 16
         self._workspace: Optional[torch.Tensor] = None
         self._scratch_nbytes = 0
         self._live_b_ptrs = None
@@ -184,6 +215,10 @@ class GroupedGemmGluBf16API(APIBase):
             launch_stream = as_torch_stream(int(current_stream), b_ptrs.device)
             self._launch_stream_cache[key] = launch_stream
         b_ptrs.record_stream(launch_stream)
+
+    def _schedule_kwargs(self) -> dict:
+        """The SM90 kernel's schedule flag; empty for the cooperative default and the SM100 kernels."""
+        return {"pingpong": True} if self._pingpong else {}
 
     def check_support(self) -> bool:
         if self.a_desc.ndim != 3:
@@ -257,12 +292,24 @@ class GroupedGemmGluBf16API(APIBase):
             self._expect_device(self.bias_desc, device, "sample_bias")
 
         for name, data_ptr in self._sample_data_ptrs.items():
-            if data_ptr % 16 != 0:
-                raise ValueError(f"{name} data pointer must be 16-byte aligned")
+            align = self._offsets_align if name == "sample_padded_offsets" else 16
+            if data_ptr % align != 0:
+                raise ValueError(f"{name} data pointer must be {align}-byte aligned")
+        if not self._is_sm90:
+            reject_streaming_options(self.streaming_options, "by the SM100 BF16 GLU backend")
 
         if self.acc_dtype is not cutlass.Float32:
             raise ValueError(f"acc_dtype must be torch.float32, got {self.acc_dtype}")
-        if self.m_aligned != MoEGroupedGemmGluBiasBf16Kernel.FIX_PAD_SIZE:
+        check_pingpong_tile(self._pingpong, self.mma_tiler_mn, self.cluster_shape_mn)
+        if self._is_sm90:
+            if self.weight_mode != MoEWeightMode.DENSE:
+                raise NotImplementedError("SM90 grouped GEMM GLU supports dense weights (sample_b) only, not discrete b_ptrs")
+            if self._has_bias:
+                raise NotImplementedError("SM90 grouped GEMM GLU does not support bias")
+            for desc, name in ((self.c_desc, "sample_c"), (self.d_desc, "sample_d")):
+                if _convert_to_cutlass_data_type(desc.dtype) not in (cutlass.BFloat16, cutlass.Float16):
+                    raise NotImplementedError(f"SM90 grouped GEMM GLU {name} must be BF16 or FP16, got {desc.dtype}")
+        if self.m_aligned != self._kernel.FIX_PAD_SIZE:
             raise ValueError(f"m_aligned must be 256, got {self.m_aligned}")
         if self.act_func not in ("swiglu", "geglu"):
             raise ValueError(f"act_func must be 'swiglu' or 'geglu', got {self.act_func}")
@@ -289,6 +336,7 @@ class GroupedGemmGluBf16API(APIBase):
             self.b_major,
             "n",
             self.m_aligned,
+            **self._schedule_kwargs(),
         ):
             raise ValueError("Unsupported BF16 grouped GEMM GLU tile, cluster, alignment, " "or layout configuration")
 
@@ -296,10 +344,16 @@ class GroupedGemmGluBf16API(APIBase):
             raise RuntimeError("CUDA is not available")
         major, minor = get_compute_capability()
         compute_capability = major * 10 + minor
-        if not has_tcgen05(major):
+        if self._is_sm90:
+            if not has_wgmma(major):
+                raise RuntimeError(f"The SM90 grouped GEMM GLU requires SM90 (WGMMA), found SM{compute_capability}")
+        elif not has_tcgen05(major):
             raise RuntimeError(f"GroupedGemmGluSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{compute_capability}")
 
-        if self.glu_layout == "gate_then_up":
+        if self.glu_layout == "gate_then_up" and self._is_sm90:
+            # SM90 loads each tile's gate and up weight rows as two TMA boxes: any SM90 tile and schedule, both activations.
+            self._not_implemented_error_if(n % 256 != 0, "gate_then_up GLU requires each gate/up branch N divisible by 128; padding is not implicit")
+        elif self.glu_layout == "gate_then_up":
             self._not_implemented_error_if(compute_capability not in (100, 103, 107), "gate_then_up GLU requires SM100/103/107")
             self._not_implemented_error_if(n % 256 != 0 or self.mma_tiler_mn[1] != 256, "gate_then_up GLU requires N divisible by 256 and tile_N=256")
             self._not_implemented_error_if(self.b_major != "k" or self.act_func != "swiglu", "gate_then_up GLU requires K-major weights and swiglu")
@@ -328,6 +382,8 @@ class GroupedGemmGluBf16API(APIBase):
             enable_bias=self._has_bias,
             generate_c=self.generate_c,
             glu_layout=self.glu_layout,
+            **self._schedule_kwargs(),
+            **self.streaming_options,
         )
 
         hardware_info = cutlass.utils.HardwareInfo()
@@ -338,6 +394,10 @@ class GroupedGemmGluBf16API(APIBase):
         workspace_bytes = kernel.get_workspace_bytes()
         # Bytes the wrappers allocate per call on the launch stream: overlapping calls must not share the counter or descriptors.
         self._scratch_nbytes = workspace_bytes
+        if self.streaming_workspace_bytes is not None:
+            # The caller's signal workspace: the claim counter, signal[] and the scheduler state (dense weights).
+            assert workspace_bytes <= self.streaming_workspace_bytes, (workspace_bytes, self.streaming_workspace_bytes)
+            self._scratch_nbytes = self.streaming_workspace_bytes
         # Internal scratch in the caller's framework allocator; kernels write through its
         # raw pointer and it is never surfaced as a framework array.
         self._workspace = allocate_byte_workspace(self._framework, workspace_bytes, self.a_desc.device)
@@ -402,7 +462,7 @@ class GroupedGemmGluBf16API(APIBase):
             workspace_ptr=workspace_ptr,
             c=canonical_mx_fake(c_fake, self.canonical_c),
             d=canonical_mx_fake(d_fake, self.canonical_d),
-            padded_offsets=self._make_fake_cute_tensor_from_desc(self.padded_offsets_desc),
+            padded_offsets=self._make_fake_cute_tensor_from_desc(self.padded_offsets_desc, assumed_align=self._offsets_align),
             alpha=self._make_fake_cute_tensor_from_desc(self.alpha_desc),
             prob=canonical_prob_fake(prob_fake, self.canonical_prob),
             bias=self._make_fake_cute_tensor_from_desc(self.bias_desc),
@@ -553,7 +613,6 @@ class GroupedGemmGluBf16API(APIBase):
             (a_tensor, "a_tensor"),
             (c_tensor, "c_tensor"),
             (d_tensor, "d_tensor"),
-            (padded_offsets, "padded_offsets"),
             (alpha_tensor, "alpha_tensor"),
             (prob_tensor, "prob_tensor"),
             (bias_tensor, "bias_tensor"),
@@ -561,12 +620,18 @@ class GroupedGemmGluBf16API(APIBase):
         ):
             if tensor is not None:
                 self._validate_data_alignment(tensor, name)
-        debug_validate_offsets(padded_offsets, expert_cnt=self.expert_cnt, limit=get_shape(a_tensor)[0], mode="padded", stream=current_stream)
+        if get_data_ptr(padded_offsets) % self._offsets_align != 0:
+            raise ValueError(f"padded_offsets data pointer must be {self._offsets_align}-byte aligned")
+        if not self.streaming_options.get("device_layout"):
+            # With device_layout the producer writes the offsets while the GEMM runs.
+            debug_validate_offsets(padded_offsets, expert_cnt=self.expert_cnt, limit=get_shape(a_tensor)[0], mode="padded", stream=current_stream)
         if b_ptrs is not None:
             if get_data_ptr(b_ptrs) % 8 != 0:
                 raise ValueError("b_ptrs data pointer must be 8-byte aligned")
             debug_validate_pointer_values(b_ptrs, "b_ptrs", stream=current_stream)
             self._record_pointer_stream(b_ptrs, current_stream)
+        if self.streaming_workspace_bytes is not None:
+            check_streaming_signal_workspace(_workspace, self.streaming_workspace_bytes, a_tensor, "streaming_signal_capacity")
         workspace_ptr = None
         if _workspace is not None and self._scratch_nbytes:
             nbytes = self._scratch_nbytes
