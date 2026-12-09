@@ -3598,6 +3598,7 @@ class TestUnifiedSplitSetup:
     test_batch_bytes = staticmethod(_checks.test_runtime_batch_bytes)
     test_device_split = staticmethod(_checks.test_runtime_batch_device_split)
     test_device_split_reservation = staticmethod(_checks.test_device_split_fits_padded_reservation)
+    test_device_split_empty_slots = staticmethod(_checks.test_device_split_empty_slots)
 
 
 @pytest.mark.L0

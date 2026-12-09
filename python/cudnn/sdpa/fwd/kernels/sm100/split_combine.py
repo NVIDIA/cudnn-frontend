@@ -1885,6 +1885,10 @@ def _combine_packed_kernel(
     if cutlass.const_expr(cu_q is not None):
         prefix = cutlass.make_array_view(cu_q)
         lo, hi = cutlass.Int32(0), cutlass.Int32(cu_q.shape[0] - 1)
+        if cutlass.const_expr(split_count is not None):
+            # A device-split class graph declares rows that stay empty; the first row's tokens skip the search.
+            if row < prefix[1]:
+                hi = cutlass.Int32(0)
         while lo < hi:
             mid = (lo + hi) // 2
             if prefix[mid + 1] <= row:
