@@ -193,7 +193,7 @@ def check_case(inputs):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)])
+@pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1), (8, 1), (16, 2)])
 @pytest.mark.parametrize("lengths", [(1,), (3, 5, 9), (61, 68)])
 def test_packed_forward_backward(supported_gpu, heads, lengths):
     check_case(make_inputs(lengths, *heads, empty=True))
@@ -218,13 +218,13 @@ def test_backward_bounds_reach_keys_after_the_query(supported_gpu, heads, length
 
 @pytest.mark.L0
 @pytest.mark.parametrize("lengths", [(513,), (2056,)], ids=["gated-dense", "gathered"])
-def test_six_query_heads_forward_routes(supported_gpu, lengths):
-    """6Q/1KV takes the dense-tile route and the gathered route like 12Q/1KV. Neither is specialised for 12 heads."""
-    check_case(make_inputs(lengths, 6, 1, empty=True))
+@pytest.mark.parametrize("heads", [(6, 1), (8, 1), (16, 2)])
+def test_padded_query_heads_forward_routes(supported_gpu, lengths, heads):
+    check_case(make_inputs(lengths, *heads, empty=True))
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)])
+@pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1), (8, 1), (16, 2)])
 @pytest.mark.parametrize("lengths", [(3, 5, 9), (513,), (2056,)], ids=["packed", "gated-dense", "gathered"])
 def test_fp16(supported_gpu, heads, lengths):
     """BF16 and FP16 calls of one shape alternate in one process, so each must compile its own kernels."""
@@ -490,7 +490,7 @@ def test_reject_before_launch(supported_gpu, monkeypatch):
     with pytest.raises(ValueError, match="deterministic"):
         qsa_backward(inputs["q"], **inputs, out_fp32=inputs["q"].float(), lse=torch.empty((12, 17), device="cuda"), deterministic=1)
     for heads in ((3, 1), (24, 1), (6, 2), (12, 2)):
-        with pytest.raises(NotImplementedError, match="6/1, 12/1 or 24/2"):
+        with pytest.raises(NotImplementedError, match="query/KV heads"):
             qsa_forward(**make_inputs((17,), *heads))
 
 

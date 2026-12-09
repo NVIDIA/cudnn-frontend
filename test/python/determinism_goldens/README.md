@@ -275,6 +275,13 @@ With the per-row `key_mask` input (engines 20572 and 20573, D64 / D128, dense or
 keyless row and the FP64 reference; THD declined) passed on a cc 10.0 part, and the BI suite with the D128 / D256 decode,
 live-columns and pointer-ABI suites passed on a B300 SXM6 AC (driver 615.71.10, cuDNN 9.24.0): **374 passed, 83 skipped**.
 
+The D64 quadrant placement (engine 20578) also serves `key_mask` and leads D64 decode under it. A probe on a cc 10.0 part
+(148 SMs, cuDNN 9.24.0) checked 32 quadrant launches: fused and split, packed and unpacked, paged (pages 64 and 16) and
+dense, decode and multi-token decode. Under hashed key-set masks every launch stored the single-Q fused dense prefill's raw
+bytes, a keyless row included; max |O - FP64| was 7.7e-3 and max |Stats - FP64| 8.1e-7. Under a causal-pattern mask every
+launch stored the unmasked causal graph's raw bytes. `test_key_mask_rows_keep_their_bits` now requires the quadrant plan
+at D64.
+
 With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K / V with `cp.async`),
 `test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
 4 and 16 stored the dense reference's bytes (64 of 64), and the BI L0 suite passed on a cc 10.0 part (PyTorch
@@ -3642,6 +3649,18 @@ python -m pytest -m L0 -q sdpa/frost/test_sdpa_fwd_decode_live_columns_determini
 python -m pytest -m L0 -q sdpa/frost/test_sdpa_fwd_decode_live_columns_sm100.py
 ```
 
+#### Sixteen live columns on cc 10.0 — replay and batch invariance, 2026-12-08 (UTC)
+
+On cc 10.0, nine to sixteen packed rows of a group dividing the 16-row tile run the swap-AB body with sixteen live
+columns on one softmax group (`d256_f16_swap_ab/contract.d128_live_columns`). `LIVE16_CASES` (BF16 Q2/G8 split1,
+FP16 Q4/G4 split4, BF16 Q8/G2 D80/V120 split1) run the same replay and batch-invariance byte checks as the eight-column
+cases and assert the compiled `COLS`.
+
+148-SM cc 10.0 part (functional), driver 595.71.05, Torch 2.14.1+cu130, CuTeDSL 4.8.0, cuDNN 9.24.0.43:
+`python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_fwd_decode_live_columns_determinism.py`: **14 passed, 4 skipped**.
+The skips are the four eight-column goldens, which have no record for this runtime. No golden records exist for the
+sixteen-column reduction order yet, and a native B200 run of this suite is pending (cc 10.3 keeps eight columns): an unverified gap, not a pass.
+
 ### SM90 dense D64 / D128 backward chain — validation, 2026-11-12 (UTC)
 
 `sdpa/frost/test_sdpa_bwd_sm90.py` covers the opt-in `sdpa_bwd_sm90` row
@@ -3706,6 +3725,17 @@ CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 pytest -q -m "L0 or L1" test_sdpa_bwd_sm90
 CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 compute-sanitizer --tool racecheck --kernel-name kns=bprop_sm90 \
   python -c "import torch; from test_sdpa_bwd_sm90 import _case; _case(torch.bfloat16, (192, 128), True, 1, 3, 1, 65, 257)"
 ```
+
+### SM90 backward request split and packed views — validation, 2026-12-08 (UTC)
+
+`sdpa/frost/test_sdpa_bwd_sm90.py` after the change that orders the dQ adds only under
+`use_deterministic_algorithm=True`. The deterministic request keeps every arm above: the FP64 gate, the
+poisoned-workspace and multi-wave byte comparisons, changed-gradient CUDA Graph replay
+(`test_deterministic_request_replays_bitwise`) and the batch-invariance cells. The default request is checked by
+`test_default_request_matches_fp64_with_repeatable_dk_dv`: dQ, dK and dV against FP64, and dK / dV bytes across two
+executions, at D64 causal GQA, D128 unmasked tail, D128 causal MQA and D192-V128 causal GQA. Its dQ bytes are not
+compared (the adds land in completion order). The runtime-scale test compares a pass-by-value scale against the
+static plan as bytes under the deterministic request. Results are recorded with the PR that lands the change.
 
 ### SM90 bottom-right causal backward — validation, 2026-11-18 (UTC)
 

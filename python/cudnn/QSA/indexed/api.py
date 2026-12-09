@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Packed 24:2, 12:1 and 6:1 QSA from four-token groups, without a quadratic bitmap."""
+"""Packed QSA from selected token IDs in four-token groups."""
 
 from functools import lru_cache
 import importlib
@@ -22,7 +22,7 @@ def _validate(q, k, v, indices, scale, grad=None, out32=None, lse=None, cu_seqle
         raise ValueError("q must be a CUDA tensor with shape [T, Hq, 256]")
     total, hq = q.shape[0], q.shape[1]
     if total < 1 or hq not in KV_HEADS or q.shape[2] != 256 or q.numel() > 2**31 - 1:
-        raise NotImplementedError("Indexed QSA requires T > 0, 24Q/2KV, 12Q/1KV or 6Q/1KV, D256 and T * Hq * 256 <= INT32_MAX")
+        raise NotImplementedError("Indexed QSA requires T > 0, 24Q/2KV, 16Q/2KV, 12Q/1KV, 8Q/1KV or 6Q/1KV, D256 and T * Hq * 256 <= INT32_MAX")
     if q.dtype not in DTYPES:
         raise NotImplementedError("Indexed QSA requires BF16 or FP16 q, k, v and grad_out")
     # the queries are the last T rows of the K/V: query i sits at key position keys - T + i
@@ -56,7 +56,7 @@ class _QsaIndexedPlan(APIBase):
     """Immutable geometry and compiled kernels. Execute uses caller storage only.
 
     The backward runs the dense-prefix and two-pass launch sequence of ``cudnn.QSA._backward`` behind the per-query
-    compaction, for 12 or 6 query heads per KV head and one or two KV heads, with the documents of a packed buffer described by ``cu_seqlens``
+    compaction, with packed sequence boundaries described by ``cu_seqlens``
     when the caller has them. ``keys`` K/V rows hold the ``total`` queries as their last rows.
     """
 

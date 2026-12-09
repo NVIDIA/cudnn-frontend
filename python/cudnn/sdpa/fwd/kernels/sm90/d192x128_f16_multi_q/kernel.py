@@ -807,9 +807,10 @@ class SM90FusedMultiHeadAttentionForward:
                 # Overlap: V trails K by one tile (PV(t-1) runs with QK(t)); v_state is tile 0's here.
                 v_state = kv_full_state
                 kv_full_state = self.overlap_first_tile(basic_params, mma_params, softmax_params, qk, p_words, kv_full_state)
-                # Reverse-step endpoints: boundary, fully valid interior, boundary. An
-                # interior tile needs every score in it valid for all 128 rows of the CTA, so
-                # an incomplete Q tile keeps every element predicate.
+                # Reverse-step endpoints: boundary, fully valid interior, boundary. Rows past a
+                # uniform Q length load as TMA zeros, stay row-local and are clipped at the
+                # store, so interior tiles skip predicates for them. Per-batch Q lengths own
+                # in-bounds rows past q_len, so there an incomplete Q tile keeps every predicate.
                 right = cute.math.max(cutlass.Int32(0), work.kv_right)
                 left = right - work.iterations
                 diagonal = work.kv_len - work.q_len if cutlass.const_expr(self.bottom_right) else cutlass.Int32(0)
@@ -820,7 +821,7 @@ class SM90FusedMultiHeadAttentionForward:
                     hi = cute.math.min(hi, full_columns // self.KV_TILE)
                 hi = cute.math.max(left, hi)
                 lo = cute.math.min(left, hi)
-                if cutlass.const_expr(not self.q_rows_full):
+                if cutlass.const_expr(self.dense_q_lengths):
                     if work.q_base + self.Q_TILE > work.q_len:
                         lo = hi
                 masked_end = cute.math.min(work.iterations, cute.math.max(cutlass.Int32(1), right - hi))

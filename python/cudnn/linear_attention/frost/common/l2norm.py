@@ -31,8 +31,9 @@ from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 from cudnn.frost.tile_dsl.tma import ld_global_v4, st_global, st_global_v4
 
 from .thd import expanded_view
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 THREADS_PER_CTA = 512
 FWD_LANES = 4

@@ -163,8 +163,9 @@ from cudnn.frost.tile_dsl.tma import (
     tma_tensormap_acquire,
 )
 from .gdp_bprop_v64_config import CFG
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 TINV_SOURCES = ("compute", "gmem")
 PLANE_DECAY, PLANE_DOCP, PLANE_ROWCS, PLANE_ROWLIM, PLANE_INVK = 1, 2, 3, 4, 5
 PLANE_DO2 = 2
