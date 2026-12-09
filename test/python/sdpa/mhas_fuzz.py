@@ -100,6 +100,16 @@ def _candidate(rng, graph, n_heur, offered, owners, base):
     return {"engine": engine, "knobs": {**base.get(offered[engine], {}), **_knob_overrides(rng)}, "exact": True}
 
 
+def _print_pinned_repro(cfg, label):
+    """test_repro replays the pin, not the draw (the draw depends on the calling sweep's owner restriction)."""
+    seed, cfg.fuzz_plan_seed = cfg.fuzz_plan_seed, None
+    try:
+        print(label)
+        print(cfg.to_repro_cmd(os.path.join(os.path.dirname(__file__), "graph", "test_mhas_v2.py")))
+    finally:
+        cfg.fuzz_plan_seed = seed
+
+
 def fuzz_plan(graph, cfg, apply_pin):
     """Select and build one random plan on a planned graph; ``apply_pin(graph, cfg)`` applies ``cfg.plan_pin``.
     Returns with the plan built, or raises the walk's own decline when no plan serves the graph."""
@@ -118,25 +128,26 @@ def fuzz_plan(graph, cfg, apply_pin):
             break
         cfg.plan_pin = pin
         try:
-            apply_pin(graph, cfg)
-        except ValueError as e:
-            # Appending the plan refused the knob set (or the harness could not resolve the row for this device).
-            print(f"@@@@ fuzz plan refused: {pin}: {str(e)[:160]}")
-            cfg.plan_pin = None
-            continue
-        try:
-            graph.check_support()
-            graph.build_plans()
-        except decline_types() as e:
-            print(f"@@@@ fuzz plan declined: {pin}: {str(e)[:160]}")
-            cfg.plan_pin = None
-            continue
+            try:
+                apply_pin(graph, cfg)
+            except ValueError as e:
+                # Appending the plan refused the knob set (or the harness could not resolve the row for this device).
+                print(f"@@@@ fuzz plan refused: {pin}: {str(e)[:160]}")
+                cfg.plan_pin = None
+                continue
+            try:
+                graph.check_support()
+                graph.build_plans()
+            except decline_types() as e:
+                print(f"@@@@ fuzz plan declined: {pin}: {str(e)[:160]}")
+                cfg.plan_pin = None
+                continue
+        except BaseException:
+            # Any other failure is a finding about this candidate: test_repro drops the draw, so print its pin now.
+            _print_pinned_repro(cfg, "@@@@ repro of the failing fuzz candidate:")
+            raise
         print(f"@@@@ fuzz plan: {graph.get_plan_name_at_index(graph._plan_index)} (plan_pin={pin})")
-        # test_repro replays the pin, not the draw (the draw depends on the calling sweep's owner restriction).
-        seed, cfg.fuzz_plan_seed = cfg.fuzz_plan_seed, None
-        print("@@@@ repro of the served plan:")
-        print(cfg.to_repro_cmd(os.path.join(os.path.dirname(__file__), "graph", "test_mhas_v2.py")))
-        cfg.fuzz_plan_seed = seed
+        _print_pinned_repro(cfg, "@@@@ repro of the served plan:")
         return
     # Nothing drawn served the graph: walk the heuristic list as an unfuzzed case would.
     print("@@@@ fuzz plan: fallback to the heuristic walk")
@@ -234,11 +245,45 @@ def _capture(graph, pack, workspace, handle):
     return captured
 
 
+def _output_uids(graph, pack):
+    return {int(t.uid) for t in graph.get_outputs() if t.uid is not None} & set(pack)
+
+
+def _poison(t):
+    """Fill with a value no kernel writes on every element (NaN / all-ones), so a launch that writes nothing shows."""
+    if t.dtype.is_floating_point:
+        t.fill_(float("nan"))
+    elif t.dtype == torch.bool:
+        t.fill_(True)
+    else:
+        t.fill_(-1 if t.dtype.is_signed else torch.iinfo(t.dtype).max)
+    return t
+
+
+def _poisoned_like(t):
+    return _poison(torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device))
+
+
+def _eager_reference(graph, pack, outs, workspace, handle):
+    """Eager execute over ``pack``'s inputs into fresh poisoned outputs: the bytes a replay into poisoned outputs must
+    reproduce, written regions and untouched (still poisoned) regions alike."""
+    ref = {u: (_poisoned_like(t) if u in outs else t) for u, t in pack.items()}
+    graph.execute(ref, workspace, handle=handle)
+    torch.cuda.synchronize()
+    return ref
+
+
+def _compare(label, got, ref, outs):
+    bad = [u for u in sorted(outs) if not torch.equal(_bytes(got[u]), _bytes(ref[u]))]
+    return [f"{label} vs eager: buffers {bad} differ"] if bad else []
+
+
 def execute_forward(graph, pack, workspace, handle):
     """The harnesses' forward execute. Outside a rebind it is ``graph.execute``. Recording, it executes and then captures
     the graph over the case's buffers. Replaying (the harness's second run, on the rebound inputs), it writes this run's
-    buffers into the captured ones, replays, executes eagerly over this run's own buffers, and compares every bound
-    buffer byte for byte; the harness then checks this run's outputs against its reference as usual."""
+    inputs into the captured buffers and poisons the captured outputs, replays, and byte-compares the outputs with an
+    eager execute into fresh poisoned outputs; this run's own buffers are executed eagerly as usual, so the harness's
+    reference check is unchanged."""
     state = _STATE
     if state.mode == "replay" and state.captured is not None:
         mine = _device_tensors(pack)
@@ -247,17 +292,27 @@ def execute_forward(graph, pack, workspace, handle):
             state.results.append("skipped: the rebound case binds different buffers or another plan")
             graph.execute(pack, workspace, handle=handle)
             return
+        outs = _output_uids(graph, mine)
+        if not outs:
+            state.results.append("no output buffer identified in the variant pack")
+            graph.execute(pack, workspace, handle=handle)
+            return
         for u, t in mine.items():
-            theirs[u].copy_(t)  # outputs too: both runs' outputs start from the same bytes
+            if u in outs:
+                _poison(theirs[u])
+            else:
+                theirs[u].copy_(t)
         state.captured.replay()
         torch.cuda.synchronize()
         graph.execute(pack, workspace, handle=handle)
         torch.cuda.synchronize()
-        bad = [int(u) for u in mine if not torch.equal(_bytes(theirs[u]), _bytes(mine[u]))]
-        if bad:
-            state.results.append(f"replay vs eager: buffers {bad} differ")
+        ref = _eager_reference(graph, pack, outs, workspace, handle)
+        if all(torch.equal(_bytes(ref[u]), _bytes(_poisoned_like(ref[u]))) for u in outs):
+            state.results.append("skipped: the eager execute wrote no output element")
+            return
+        state.results += _compare("replay", theirs, ref, outs)
         if getattr(graph, "selected_engine", None) is None:
-            state.results += _backend_update_cuda_graph(state.graph, state.pack, state.workspace, handle, pack)
+            state.results += _backend_update_cuda_graph(state.graph, state.pack, state.workspace, handle, pack, ref, outs)
         state.results.append("compared")
         return
     graph.execute(pack, workspace, handle=handle)
@@ -267,14 +322,17 @@ def execute_forward(graph, pack, workspace, handle):
         state.graph, state.pack, state.workspace, state.plan = graph, dict(pack), workspace, _plan_name(graph)
 
 
-def _backend_update_cuda_graph(graph, pack, workspace, handle, eager_pack):
-    """Backend plan: record over ``pack`` with populate_cuda_graph, re-point it with update_cuda_graph at fresh copies of
-    ``eager_pack``'s buffers, launch, and compare with ``eager_pack`` (the eager result on the same inputs)."""
+def _backend_update_cuda_graph(graph, pack, workspace, handle, new_pack, ref, outs):
+    """Backend plan: record over ``pack`` with populate_cuda_graph, re-point it with update_cuda_graph at fresh buffers
+    (copies of ``new_pack``'s inputs, poisoned outputs), launch, and compare the outputs with ``ref``. An update that
+    keeps the recorded pointers leaves the fresh outputs poisoned and fails."""
     from cuda.bindings import runtime as cudart
 
     print("@@@@ rebind: backend plan, also re-pointed with update_cuda_graph")
-    eager = _device_tensors(eager_pack)
-    fresh = {u: torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device).copy_(t) for u, t in eager.items()}
+    fresh = {
+        u: (_poisoned_like(t) if u in outs else torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device).copy_(t))
+        for u, t in _device_tensors(new_pack).items()
+    }
     ptrs = lambda p: {int(u): t.data_ptr() for u, t in _device_tensors(p).items()}
     ws = workspace.data_ptr() if isinstance(workspace, torch.Tensor) else int(workspace or 0)
     err, cuda_graph = cudart.cudaGraphCreate(0)
@@ -293,8 +351,7 @@ def _backend_update_cuda_graph(graph, pack, workspace, handle, eager_pack):
         if graph_exec is not None:
             cudart.cudaGraphExecDestroy(graph_exec)
         cudart.cudaGraphDestroy(cuda_graph)
-    bad = [int(u) for u in eager if not torch.equal(_bytes(fresh[u]), _bytes(eager[u]))]
-    return [f"update_cuda_graph vs eager: buffers {bad} differ"] if bad else []
+    return _compare("update_cuda_graph", fresh, ref, outs)
 
 
 def with_rebind(run):

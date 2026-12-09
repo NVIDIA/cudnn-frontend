@@ -6206,13 +6206,17 @@ def test_repro(env_info, request, cudnn_handle):
     # only (the fp8 row opt-in), so a repro of a lever case opts FROST in for the call (as the sweeps that
     # produced it did); a lever-free repro keeps the ambient engine selection.
     lever_case = cfg.cfg.softmax_precision is not None or bool(cfg.cfg.attn_scale_prefolded)
-    # A pinned FROST engine (a served random-plan draw, or a hand pin) needs the opt-in rows offered.
-    pin = cfg.cfg.plan_pin or {}
-    lever_case = lever_case or bool(pin.get("frost")) or pin.get("engine", "backend") != "backend"
+    # A pinned FROST engine (a served random-plan draw, or a hand pin) needs the opt-in rows offered. A heuristic-index
+    # pin names a position in a list that depends on the opt-in, so it restores the recorded opt-in either way.
+    pin = cfg.cfg.plan_pin if isinstance(cfg.cfg.plan_pin, dict) else {}
+    lever_case = lever_case or pin.get("engine", "backend") != "backend"
+    frost_opt_in = bool(pin["frost"]) if "index" in pin else (True if lever_case else None)
     try:
         with pytest.MonkeyPatch.context() as mp:
-            if lever_case:
+            if frost_opt_in:
                 mp.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+            elif frost_opt_in is False:
+                mp.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
             if cfg.cfg.is_mxfp8:
                 exec_sdpa_mxfp8(cfg.cfg, request, cudnn_handle)
             elif cfg.cfg.data_type in (torch.float8_e4m3fn, torch.float8_e5m2):
