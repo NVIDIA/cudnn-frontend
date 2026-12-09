@@ -80,6 +80,23 @@ def test_mixed_long_tails(domains, expected):
         assert expected not in dict(capped.candidate_costs)
 
 
+def test_mixed_zigzag_keeps_short_source_spans():
+    lengths = [1024] * 20 + [514048] * 2
+    cu = tuple(accumulate(lengths, initial=0))
+    opts = dict(rank=0, world_size=8, top_k=512, config=THDPlannerConfig(min_chunk_tokens=1024))
+    local = CsaCPSelectionPlan.from_cu_seqlens(cu, policy="contiguous", **opts)
+    fixed = CsaCPSelectionPlan.from_cu_seqlens(cu, policy="zigzag", **opts)
+    plan = CsaCPSelectionPlan.from_cu_seqlens(cu, rank_domain_ids=(0,) * 8, **opts)
+    assert plan.policy == "long-zigzag"
+    for owned, striped, selected in zip(local.ranks, fixed.ranks, plan.ranks):
+        assert selected.spans == tuple(s for s in owned.spans if s.sequence < 20) + tuple(s for s in striped.spans if s.sequence >= 20)
+    capped = CsaCPSelectionPlan.from_cu_seqlens(cu, rank_domain_ids=(0,) * 8, max_tokens_per_rank=cu[-1] // 8, **opts)
+    assert "long-zigzag" not in dict(capped.candidate_costs)
+    assert max(r.local_tokens for r in capped.ranks) <= cu[-1] // 8
+    unknown = CsaCPSelectionPlan.from_cu_seqlens(cu, **opts)
+    assert "long-zigzag" not in dict(unknown.candidate_costs)
+
+
 @pytest.mark.parametrize("tokens", [65536, 393216, 524288, 524292])
 def test_single_document_auto_admission(tokens):
     args = dict(rank=3, world_size=8, top_k=512)

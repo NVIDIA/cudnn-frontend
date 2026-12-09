@@ -9,6 +9,15 @@ The planner runs once per packed microbatch. It counts query/block pairs from th
 3. Score peak compute and the ordered routing/return phase separately. The implementation counts outgoing and incoming payload per endpoint, aggregate external payload per domain, the busiest peer count, and staging that includes retained rows. It weights bytes more heavily across domains. These weights express preferences in candidate-equivalent units and do not require machine-specific latency inputs.
 4. Normalize to contiguous. Migration requires a score below 0.90. A cross-domain layout must also beat the best admitted local alternative by more than 5%. Unknown domains price every off-rank transfer as cross-domain. These thresholds favor retaining ownership near the crossover.
 
+For a mixed pack in one declared fast domain, if suffix balancing would win, auto also considers pairing early and
+late pieces of the dominant documents. A document qualifies when its length is at least twice the long-document split
+threshold and all `2 × CP` pieces clear the minimum fragment size. Shorter spans retain their original owners. The
+planner considers this candidate if a single document qualifies or the retained rows together fit within one source
+shard, and caps candidate construction at the same order of work as the compact-pack zigzag search. It checks the row
+cap and the 0.90 migration limit. It admits the more evenly distributed early/late work when the cost premium over
+suffix balancing fits 10% of the mean source-rank work. The plan reports `long-zigzag` when it retains shorter
+documents and `zigzag` when it stripes the entire pack.
+
 In the routing term, each byte carries 0.25 units within a domain and 2 units across domains. A shared domain boundary also carries a penalty of 1 unit per external byte, taken as a lower bound on the collective's score. Add 0.125 units per staged payload byte, 2²³ units once per nonidentity exchange (round trip) and 2¹⁹ per peer on the busiest rank. These coarse ratios make the crossover depend on absolute message size and document length. The external-link penalty is a conservative design assumption pending multi-domain measurements.
 
 The two pairings are bounded searches. They can miss a better assignment requiring unequal cuts or migration of whole short documents. Within a fast domain the current search can still use the full CP communicator, with zero payload on unused edges. The heuristic has no measurements of contention, protocol changes, candidate-window launch times or independent external links within a domain.

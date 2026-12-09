@@ -91,11 +91,16 @@ def zigzag_thd_layout(boundaries: tuple[int, ...], *, world_size: int, block_siz
     """
     ranks = [[] for _ in range(world_size)]
     for sequence, (start, end) in enumerate(zip(boundaries, boundaries[1:])):
-        base, remainder = divmod((end - start) // block_size, 2 * world_size)
-        cuts = [start + (i * base + min(i, remainder)) * block_size for i in range(2 * world_size + 1)]
-        for rank in range(world_size):
-            for piece in (rank, 2 * world_size - 1 - rank):
-                a, z = cuts[piece : piece + 2]
-                if a < z:
-                    ranks[rank].append(THDSpan(sequence, a, z, start, end, rank))
+        _append_zigzag(ranks, sequence, start, end, block_size)
     return tuple(THDRankLayout(r, tuple(spans)) for r, spans in enumerate(ranks))
+
+
+def _append_zigzag(ranks, sequence, start, end, block_size):
+    pieces = 2 * len(ranks)
+    base, remainder = divmod((end - start) // block_size, pieces)
+    cuts = [start + (i * base + min(i, remainder)) * block_size for i in range(pieces + 1)]
+    for rank, spans in enumerate(ranks):
+        for piece in (rank, pieces - 1 - rank):
+            a, z = cuts[piece : piece + 2]
+            if a < z:
+                spans.append(THDSpan(sequence, a, z, start, end, rank))

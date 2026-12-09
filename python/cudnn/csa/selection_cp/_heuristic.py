@@ -6,7 +6,7 @@
 from collections import defaultdict
 from dataclasses import replace
 
-from ._planner import THDLayoutPlan, THDRankLayout, _candidate_work, _source_intersections, zigzag_thd_layout
+from ._planner import THDLayoutPlan, THDRankLayout, _append_zigzag, _candidate_work, _source_intersections, zigzag_thd_layout
 
 _LOCAL_BYTE_COST = 0.25
 _REMOTE_BYTE_COST = 2
@@ -102,6 +102,26 @@ def _balance_long_tails(source, work, groups, config, top_k, capacity):
                 if span is not None:
                     spans[rank].append(span)
     return tuple(THDRankLayout(r, tuple(sorted(parts, key=lambda s: s.token_start))) for r, parts in enumerate(spans))
+
+
+def _mixed_zigzag(source, cu, offsets, config):
+    """Stripe dominant documents evenly across ranks and retain shorter source spans."""
+    world = len(source)
+    floor = max(config.min_chunk_tokens, config.block_size)
+    threshold = max(2 * config.min_split_tokens, 2 * world * floor)
+    long_docs = {i for i, (start, end) in enumerate(zip(cu, cu[1:])) if end - start >= threshold}
+    if not long_docs or len(long_docs) * world > 4 * (world + len(cu) - 1):
+        return None
+    retained = cu[-1] - sum(cu[i + 1] - cu[i] for i in long_docs)
+    # When several long documents share the pack, a full source shard of
+    # retained rows can dominate a receiver. Let suffix balancing handle it.
+    if len(long_docs) > 1 and retained > max(b - a for a, b in zip(offsets, offsets[1:])):
+        return None
+    spans = [[s for s in rank.spans if s.sequence not in long_docs] for rank in source]
+    for i in sorted(long_docs):
+        _append_zigzag(spans, i, cu[i], cu[i + 1], config.block_size)
+    name = "long-zigzag" if retained else "zigzag"
+    return name, tuple(THDRankLayout(i, tuple(sorted(parts, key=lambda s: s.token_start))) for i, parts in enumerate(spans))
 
 
 def _routing_cost(ranks, offsets, domains, payload):
@@ -202,4 +222,20 @@ def choose_layout(source, cu, offsets, domains, payload, top_k, config, capacity
         domain_ok = not crosses_domains or cost < 0.95 * local_best[0]
         if domain_ok and cost <= 1.05 * chosen[0] and extra_route <= 0.05 * sum(work) / world:
             chosen = cost, name, ranks
+    # Moving only suffixes can equalize causal pair counts while leaving early
+    # and late rows on different ranks. For compute-heavy mixed packs, allow
+    # balanced early/late pieces the same margin reserved for migration jitter.
+    if len(groups) == 1 and chosen[1] == "long-tail":
+        candidate = _mixed_zigzag(source, cu, offsets, config)
+        if candidate is not None:
+            name, ranks = candidate
+            if all(r.local_tokens <= capacity for r in ranks):
+                cost = dict(scores).get(name)
+                if cost is None:
+                    route, _ = _routing_cost(ranks, offsets, domains, payload)
+                    cost = (max(_work(r, config.block_size, top_k) for r in ranks) + route) / baseline
+                    scores.append((name, cost))
+                premium = (1 - migration_limit) * sum(work) / (world * baseline)
+                if cost < migration_limit and cost <= chosen[0] + premium:
+                    chosen = cost, name, ranks
     return THDLayoutPlan(chosen[1], chosen[2], tuple(scores))

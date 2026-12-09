@@ -645,6 +645,11 @@ For mixed packs, it also considers moving just the suffixes of long documents fr
 workload to ranks below it. Short documents stay on their source ranks. Each transfer fits the receiver's
 row capacity and moves at most the work needed by both ranks to reach the mean. The plan reports
 `long-tail` for this group-wide assignment or `domain-long-tail` for balancing within each fast domain.
+On a single declared fast domain, `long-zigzag` can pair early and late pieces of each dominant
+long document across ranks while leaving shorter spans in source order. Each new piece must meet
+the fragment floor. Auto compares this alternative with suffix balancing when one document qualifies,
+or when all remaining rows together fit in one source shard. This spreads both early and late
+queries across ranks when the extra estimated cost is small.
 Optional `rank_domain_ids` is a host sequence of nonnegative integers in CP-group rank order. Give ranks on the
 same fast interconnect the same ID. Distinct IDs can be interleaved. Without a hint, every rank is treated
 as a separate domain. All ranks must supply the same map. The heuristic accounts for critical-rank compute,
