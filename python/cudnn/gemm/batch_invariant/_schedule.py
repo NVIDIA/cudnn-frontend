@@ -28,8 +28,8 @@ SPLIT_MIN_KC = 256  # elements of K per chunk at least
 MIXED_SPLIT_MAX_N = 512
 MIXED_SPLIT_MIN_K = 16384
 MIXED_SPLIT_MIN_CHUNKS = 8
-# bf16 weights of at most CHAIN_MAX_N columns (routers): split K until no chunk's fp32 chain exceeds CHAIN_MAX_K
-# elements. Decode on such a weight is bound by that chain; on wider weights the in-CTA fold's cost at large M outweighs it
+# bf16 weights of at most CHAIN_MAX_N columns (routers): split K, as far as the granules and SPLIT_MAX_CHUNKS allow, until no
+# chunk's fp32 chain exceeds CHAIN_MAX_K elements. Decode on such a weight is bound by that chain; on wider weights the in-CTA fold's cost at large M outweighs it
 CHAIN_MAX_K = 2048
 CHAIN_MAX_N = 256
 
