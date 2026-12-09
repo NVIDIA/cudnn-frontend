@@ -139,7 +139,7 @@ def test_central_selection_preserves_body_boundaries(overrides, knobs, expected,
 
 def test_sixteen_live_rows_keep_dual_kv_across_one_short_wave(monkeypatch):
     """Nine to sixteen packed rows ride swap-AB with sixteen live columns, except a launch of more than half and at most one wave
-    of KV units over a short cache, which keeps dual-KV. The band reads its bounds from the module."""
+    of KV units over a short cache, or a cache past the measured range, which keeps dual-KV. Bounds come from the module."""
     monkeypatch.setattr(legacy, "FP8_DUAL_KV_STREAM_ROUTED", True)
     sms, keys = 148, heuristics.SM100_FP8_SWAP_AB_LIVE16_ONE_WAVE_MAX_KV
     knobs = engines.SdpaFwdKnobs(cga=1, pack_gqa=True)
@@ -153,6 +153,8 @@ def test_sixteen_live_rows_keep_dual_kv_across_one_short_wave(monkeypatch):
     assert [body(u, keys) for u in (half, half + 1, sms, sms + 1)] == [("swap_ab", 16), ("dual_kv", None), ("dual_kv", None), ("swap_ab", 16)]
     assert body(sms, keys + 1) == ("swap_ab", 16)
     assert body(sms, keys, s_q=2) == ("swap_ab", 8)
+    longest = heuristics.SM100_FP8_SWAP_AB_LIVE16_MAX_KV
+    assert [body(sms, longest), body(sms, longest + 1), body(sms, longest + 1, s_q=2)] == [("swap_ab", 16), ("dual_kv", None), ("swap_ab", 8)]
 
 
 @pytest.mark.parametrize("variant", ["multi_q", "dual_kv", "swap_ab"])
