@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the dQ relay (ordered under
+"""Hopper dense d64 / d128 / d192x128 / d256 backward: the key-owner kernel with the dQ relay (ordered under
 use_deterministic_algorithm), its selection, workspace, numerics and replay."""
 
 from types import SimpleNamespace
@@ -24,13 +24,19 @@ def test_geometry():
     assert (kernel.DQK, kernel.DV, kernel.RATIO, kernel.STAGES, kernel.THREADS) == (128, 128, 1, 3, 384)
     wide = load_template(kernel.__file__, (*_WIDE, 1), tag="test_sm90_wide_geometry")
     assert (wide.DQK, wide.DV, wide.STAGES, wide.SPLIT, wide.DS_BUFS) == (192, 128, 2, 2, 1)
-    for k in (kernel, wide):
+    d256 = load_template(kernel.__file__, (256, 1), tag="test_sm90_d256_geometry")
+    assert (d256.HALVES, d256.OWN_QK, d256.OWN_V, d256.DS_BUFS) == (2, 128, 128, 1)
+    for k in (kernel, wide, d256):
         assert k.SMEM_BYTES <= 227 * 1024 and k.SMEM_BYTES % 1024 == 0
-        assert k.BARS == k.RESIDENT_K_BYTES + k.RESIDENT_V_BYTES + k.STAGES * k.STAGE_BYTES + k.DS_BUFS * k.DS_BYTES + k.DQS_BYTES + k.STAGES * k.STATS_BYTES
+        # D 256 stages the dQ partial's first slab over the dS^T tile, so the two regions overlap there by one tile
+        overlap = k.DS_BYTES if k.HALVES > 1 else 0
+        dq_staging = k.DS_BUFS * k.DS_BYTES + k.DQS_BYTES - overlap
+        assert k.BARS == k.RESIDENT_K_BYTES + k.RESIDENT_V_BYTES + k.STAGES * k.STAGE_BYTES + dq_staging + k.STAGES * k.STATS_BYTES
+        assert k.DQS_BYTES >= overlap
         assert k.PRODUCER_REGS * 128 + k.CONSUMER_REGS * 256 <= 65536
-        # the epilogue stages both warpgroups' dV and dK in the ring
-        assert 2 * k.STAGE_BYTES <= k.STAGES * k.STAGE_BYTES
-    for bad in ((96, 1), (192, 192, 1), (128, 64, 1)):
+        # the epilogue stages both warpgroups' dV and dK columns in the ring
+        assert 2 * k.STEP_ROWS * (k.OWN_QK + k.OWN_V) * k.BPE <= k.STAGES * k.STAGE_BYTES
+    for bad in ((96, 1), (192, 192, 1), (128, 64, 1), (256, 128, 1)):
         with pytest.raises(ValueError):
             load_template(kernel.__file__, bad, tag=f"test_sm90_bad_head_dim_{len(bad)}_{bad[0]}_{bad[1]}")
 
@@ -44,7 +50,7 @@ def test_engine_row_and_placement(monkeypatch):
     caps = spec.capabilities
     assert (
         (caps.sm_lo, caps.sm_hi) == (90, 90)
-        and caps.d == frozenset({64, 128, 192})
+        and caps.d == frozenset({64, 128, 192, 256})
         and caps.dqk_ge_dv
         and caps.deterministic
         and caps.gqa
@@ -191,6 +197,11 @@ def _check_case(case):
         (_WIDE, True, 2, 2, 1, 2),
         (_WIDE, False, 4, 2, 384, 256),
         (_WIDE, True, 8, 1, 333, 333),
+        (256, False, 3, 3, 512, 512),
+        (256, True, 3, 3, 257, 385),
+        (256, True, 2, 2, 1, 2),
+        (256, False, 4, 2, 384, 256),
+        (256, True, 8, 1, 333, 333),
     ],
     ids=[
         "d128-dense",
@@ -211,6 +222,11 @@ def _check_case(case):
         "d192x128-one-query",
         "d192x128-4of2",
         "d192x128-mqa8-causal",
+        "d256-dense",
+        "d256-causal-tail",
+        "d256-one-query",
+        "d256-4of2",
+        "d256-mqa8-causal",
     ],
 )
 def test_chain_matches_fp64(dt, d, causal, hq, hkv, sq, sk):
@@ -220,8 +236,8 @@ def test_chain_matches_fp64(dt, d, causal, hq, hkv, sq, sk):
 @requires_hopper
 @pytest.mark.parametrize(
     "d,causal,hq,hkv,sq,sk",
-    [(64, True, 4, 2, 1024, 1024), (128, False, 3, 3, 257, 385), (128, True, 8, 1, 640, 640), (_WIDE, True, 4, 2, 513, 513)],
-    ids=["d64-causal-gqa", "d128-dense-tail", "d128-mqa8-causal", "d192x128-causal-gqa"],
+    [(64, True, 4, 2, 1024, 1024), (128, False, 3, 3, 257, 385), (128, True, 8, 1, 640, 640), (_WIDE, True, 4, 2, 513, 513), (256, True, 4, 2, 513, 513)],
+    ids=["d64-causal-gqa", "d128-dense-tail", "d128-mqa8-causal", "d192x128-causal-gqa", "d256-causal-gqa"],
 )
 def test_default_request_matches_fp64_with_repeatable_dk_dv(d, causal, hq, hkv, sq, sk):
     """Without use_deterministic_algorithm the dQ adds land as staged, so only dQ's summation order varies: dK and dV are
@@ -265,9 +281,10 @@ def test_bottom_right_and_top_left_at_the_same_geometry():
 
 
 @requires_hopper
+@pytest.mark.parametrize("d", [128, 256], ids=["d128", "d256"])
 @pytest.mark.parametrize("bottom_right", [False, True], ids=["top-left", "bottom-right"])
-def test_deterministic_request_replays_bitwise(bottom_right):
-    case = _case(torch.bfloat16, 128, True, 2, 4, 2, 640, 833 if bottom_right else 640, deterministic=True, bottom_right=bottom_right)
+def test_deterministic_request_replays_bitwise(bottom_right, d):
+    case = _case(torch.bfloat16, d, True, 2, 4, 2, 640, 833 if bottom_right else 640, deterministic=True, bottom_right=bottom_right)
     expected_bits = {name: case.tensors[name].clone() for name in ("dq", "dk", "dv")}
     stream = torch.cuda.Stream()
     graph = torch.cuda.CUDAGraph()
@@ -304,8 +321,9 @@ def test_deterministic_request_replays_bitwise(bottom_right):
         (torch.float16, 64, True, 3, 8, 4, 1536, 1536, False),
         (torch.bfloat16, 64, True, 2, 8, 4, 129, 2177, True),
         (torch.bfloat16, _WIDE, True, 2, 8, 8, 1536, 1536, False),
+        (torch.float16, 256, True, 2, 8, 4, 1536, 2177, True),
     ],
-    ids=["d128-dense-256cta", "d64-causal-144cta", "d64-bottom-right-gqa-144cta", "d192x128-causal-192cta"],
+    ids=["d128-dense-256cta", "d64-causal-144cta", "d64-bottom-right-gqa-144cta", "d192x128-causal-192cta", "d256-bottom-right-gqa-288cta"],
 )
 def test_multiwave_grid_matches_fp64_and_repeats(dt, d, causal, b, hq, hkv, sq, sk, bottom_right):
     assert (sk + 127) // 128 * hkv * b > torch.cuda.get_device_properties(0).multi_processor_count
@@ -334,6 +352,8 @@ def test_multiwave_grid_matches_fp64_and_repeats(dt, d, causal, b, hq, hkv, sq, 
         (torch.bfloat16, 128, True, 4, 2, True),
         (torch.bfloat16, _WIDE, True, 4, 2, False),
         (torch.float16, _WIDE, False, 4, 4, False),
+        (torch.bfloat16, 256, True, 4, 2, False),
+        (torch.float16, 256, False, 4, 4, False),
     ],
     ids=[
         "bf16-d128-causal-gqa",
@@ -344,6 +364,8 @@ def test_multiwave_grid_matches_fp64_and_repeats(dt, d, causal, b, hq, hkv, sq, 
         "bf16-d128-bottom-right",
         "bf16-d192x128-causal-gqa",
         "fp16-d192x128-dense-mha",
+        "bf16-d256-causal-gqa",
+        "fp16-d256-dense-mha",
     ],
 )
 def test_batch_invariance(dt, d, causal, hq, hkv, bottom_right):
@@ -395,7 +417,7 @@ def test_batch_invariance(dt, d, causal, hq, hkv, bottom_right):
 
 @requires_hopper
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "unmasked"])
-@pytest.mark.parametrize("d", [128, _WIDE], ids=["d128", "d192x128"])
+@pytest.mark.parametrize("d", [128, _WIDE, 256], ids=["d128", "d192x128", "d256"])
 def test_runtime_scale_changes_between_executes(d, causal):
     """One plan of a graph whose attn_scale is a pass-by-value FP32 tensor (the form TransformerEngine binds) runs with scales
     that change between executes, negative and zero included. Each matches fp64; each nonzero one also matches the plan of a
@@ -439,7 +461,7 @@ def test_runtime_scale_changes_between_executes(d, causal):
 
 
 @requires_hopper
-@pytest.mark.parametrize("d", [64, 128, _WIDE], ids=["d64", "d128", "d192x128"])
+@pytest.mark.parametrize("d", [64, 128, _WIDE, 256], ids=["d64", "d128", "d192x128", "d256"])
 @pytest.mark.parametrize("layout", ["bs3hd", "sb3hd", "bshd_bs2hd"])
 def test_packed_views_bind_as_declared(layout, d):
     """TransformerEngine binds Q / K / V and dQ / dK / dV as strided slices of one interleaved buffer (``bs3hd`` / ``sb3hd``, or
@@ -537,7 +559,7 @@ def _adapter(b, hq, hkv, s, d, **kw):
         (dict(window_size_left=128), "sliding"),
         (dict(causal_bottom_right=True, is_causal=False), "bottom-right"),
         (dict(hkv=3), "integral head ratio"),
-        (dict(d=256), "D_QK, D_V"),
+        (dict(d=96), "D_QK, D_V"),
         (dict(scale_softmax=float("inf")), "finite"),
         (dict(b=65536, hq=1, hkv=1, s=2, d=64), "65535"),
         (dict(hq=65536, hkv=65536, s=2, d=64), "65535"),

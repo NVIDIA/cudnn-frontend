@@ -1080,7 +1080,7 @@ def compile(  # noqa: A001
         raise ValueError("the SM120 decode tile binds runtime strides through the prepared pointer entry only")
     if PARAMS.thd_varlen or lse_head_major or lse_padded_rows:
         raise ValueError("the SM120 decode tile is dense-only")
-    if PARAMS.page_size and not paged_head_dims_supported(d_qk, d_v, decode=True):
+    if PARAMS.page_size and not paged_head_dims_supported(d_qk, d_v):
         raise NotImplementedError("SM120 paged KV requires head dims divisible by 8 through 256")
     kernel = SM120DecodeForward(
         in_dtype=STORAGE_DTYPE,

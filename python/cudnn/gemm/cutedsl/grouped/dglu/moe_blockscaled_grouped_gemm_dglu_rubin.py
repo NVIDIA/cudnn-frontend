@@ -1403,7 +1403,7 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
             amax_smem[warp_idx] = cutlass.Float32(warp_amax)
 
         # Ensure all epilogue warps complete their writes before block reduction
-        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+        self.epilog_sync_barrier.arrive_and_wait()
 
         # Block-level reduction: only first epilogue warp's lane 0 handles this
         if warp_idx == self.epilog_warp_id[0] and lane_idx == 0:
@@ -1416,7 +1416,7 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
             _ = atomic_max_float32(ptr=amax_gmem, value=block_amax)
 
         # Ensure all epilogue warps complete their writes before global reduction
-        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+        self.epilog_sync_barrier.arrive_and_wait()
 
     @cute.jit
     def cvt_f32x4_to_f8x4_pack_i32(self, fp32x4, fp8_type, loc=None, ip=None):
@@ -1867,7 +1867,7 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
             sDbias[(n, lane_idx, warp_local)] = d1_vec[n]
             sDbias[(epi_n + n, lane_idx, warp_local)] = d2_vec[n]
 
-        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+        self.epilog_sync_barrier.arrive_and_wait()
 
         col_a = 2 * lane_idx if lane_idx < 16 else epi_n + 2 * (lane_idx - 16)
         col_b = col_a + 1
@@ -1903,13 +1903,13 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
             reduce_base = sDbias.iterator
             copy_64bit_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32, num_bits_per_copy=64)
 
-            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+            self.epilog_sync_barrier.arrive_and_wait()
             rSrc_partial = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
             rSrc_partial[0] = sum_a
             rSrc_partial[1] = sum_b
             sDst_partial = cute.make_tensor(reduce_base + warp_local * 64 + lane_idx * 2, cute.make_layout((2,)))
             cute.copy_atom_call(copy_64bit_atom, rSrc_partial, sDst_partial)
-            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+            self.epilog_sync_barrier.arrive_and_wait()
 
             if warp_idx == self.epilog_warp_id[0]:
                 cta_sum_a = cutlass.Float32(0.0)
@@ -2588,7 +2588,7 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
                     sInfo[(3, tile_info_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
 
-                named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
+                self.sched_sync_barrier.arrive_and_wait()
                 tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
 
@@ -2602,7 +2602,7 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
                 sInfo[(2, tile_info_producer_state.index)] = cutlass.Int32(0)
                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(0)
             cute.arch.fence_proxy("async.shared", space="cta")
-            named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
+            self.sched_sync_barrier.arrive_and_wait()
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -3657,7 +3657,7 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
                     # Store D
                     #
                     if cutlass.const_expr(self.store_d_directly):
-                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+                        self.epilog_sync_barrier.arrive_and_wait()
                         d_idx_mn = (mma_tile_coord_mnl[0], mma_tile_coord_mnl[1])
                         d_epilogue_subtile = (
                             cute.make_layout(128),
@@ -3689,7 +3689,7 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
                     else:
                         if warp_idx == self.epilog_warp_id[0]:
                             d_pipeline.producer_acquire()
-                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+                        self.epilog_sync_barrier.arrive_and_wait()
                         d1_buffer = num_prev_subtiles % self.num_d_stage
                         num_prev_subtiles = num_prev_subtiles + 1
                         cute.copy(
@@ -3718,7 +3718,7 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
                             )
                         # Fence and barrier to make sure shared memory store is visible to TMA store
                         cute.arch.fence_proxy("async.shared", space="cta")
-                        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+                        self.epilog_sync_barrier.arrive_and_wait()
                         #
                         # TMA store D to global memory
                         #
@@ -3746,7 +3746,7 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
                                 )
                             # Fence and barrier to make sure shared memory store is visible to TMA store
                             d_pipeline.producer_commit()
-                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+                    self.epilog_sync_barrier.arrive_and_wait()
 
                 #
                 # Async arrive accumulator buffer empty
@@ -3814,7 +3814,7 @@ class BlockScaledMoEGroupedGemmDgluKernel(StreamingInputSignalMixin, CompactSfaT
             # Dealloc the tensor memory buffer
             #
             tmem.relinquish_alloc_permit()
-            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+            self.epilog_sync_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
             #
             # Wait for D store complete

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("bounded", [False, True])
 @pytest.mark.parametrize("policy", [0, 1, 2])
 @pytest.mark.parametrize("lengths", [(1537,), (1537, 0, 513, 2049)])

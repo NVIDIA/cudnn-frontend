@@ -13,6 +13,48 @@ from cudnn.sdpa.fwd.kernels.sm100.split_combine import _host_ptr_packed
 
 
 @cute.jit
+def _combine(
+    o_partial_ptr,
+    lse_partial_ptr,
+    o_ptr,
+    lse_ptr,
+    shape,
+    n_splits,
+    o_strides,
+    stats_strides,
+    total_ptr,
+    stats_log2: cutlass.Constexpr,
+    stream,
+    sinks_ptr,
+    cu_q_ptr,
+    origin_ptrs,
+    origin_specs: cutlass.Constexpr,
+    n_batch,
+    prefetch_group: cutlass.Constexpr[int],
+):
+    """The final packed combine at one lean prefetch group."""
+    _host_ptr_packed(
+        o_partial_ptr,
+        lse_partial_ptr,
+        o_ptr,
+        lse_ptr,
+        shape,
+        n_splits,
+        o_strides,
+        stats_strides,
+        total_ptr,
+        stats_log2,
+        stream,
+        sinks_ptr=sinks_ptr,
+        prefetch_group=prefetch_group,
+        cu_q_ptr=cu_q_ptr,
+        origin_ptrs=origin_ptrs,
+        origin_specs=origin_specs,
+        n_batch=n_batch,
+    )
+
+
+@cute.jit
 def host_independent_kv(
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
@@ -51,6 +93,7 @@ def host_independent_kv(
     paged_v_hnd: cutlass.Constexpr = None,
     table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]] = None,
     o_scale: Optional[cutlass.Float32] = None,
+    n_splits: cutlass.Int32 = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """One prepared host owns setup, split attention and final packed combine.
@@ -61,6 +104,8 @@ def host_independent_kv(
     the combine. Partial Stats always use natural logs.
     """
     d_qk, d_v, splits, stats_log2, has_sink = config
+    # A config count of None: the kernel takes the split count at launch (n_splits).
+    runtime_splits = splits is None
     b, qh, _kh, tq, _tkv, _ = problem_size
     tokens, heads = cutlass.Int64(tq), cutlass.Int64(qh)
     args = (
@@ -107,32 +152,117 @@ def host_independent_kv(
     # ahead of it.
     # FP8 K/V's descale_v scales every split's partial O; the combine weighs the partials linearly.
     scale_kw = {"o_scale": o_scale} if cutlass.const_expr(o_scale is not None) else {}
+    count = {"n_splits": n_splits} if cutlass.const_expr(runtime_splits) else {}
     if cutlass.const_expr(thd_origin_ptrs is not None):
-        kernel_host(*args, thd_origin_ptrs=thd_origin_ptrs, thd_origin_specs=thd_origin_specs, **scale_kw, stream=stream)
+        kernel_host(*args, thd_origin_ptrs=thd_origin_ptrs, thd_origin_specs=thd_origin_specs, **scale_kw, **count, stream=stream)
     else:
-        kernel_host(*args, **scale_kw, stream=stream)
+        kernel_host(*args, **scale_kw, **count, stream=stream)
     final_stats_strides = (
         (cutlass.Int64(0), cutlass.Int64(lse_ext), cutlass.Int64(1)) if cutlass.const_expr(lse_kind == "head") else (cutlass.Int64(0), cutlass.Int64(1), heads)
     )
-    _host_ptr_packed(
-        o_partial_ptr,
-        lse_partial_ptr,
-        o_ptr,
-        lse_ptr,
-        (1, qh, tq, d_v),
-        cutlass.Int32(splits),
-        (cutlass.Int64(0), o_strides[1], o_strides[2], cutlass.Int64(1)),
-        final_stats_strides,
-        meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
-        stats_log2,
-        stream,
-        sinks_ptr=sinks_ptr if cutlass.const_expr(has_sink) else None,
-        prefetch_group=(2 if splits <= 2 else 4 if splits <= 4 else 8 if splits <= 8 else 16 if splits <= 16 else 0),
-        cu_q_ptr=meta_ptr + cutlass.Int64(b) if cutlass.const_expr(thd_origin_ptrs is not None) else None,
-        origin_ptrs=thd_origin_ptrs,
-        origin_specs=thd_origin_specs,
-        n_batch=cutlass.Int32(b),
-    )
+    if cutlass.const_expr(runtime_splits):
+        # The lean group a compile-time count would take, chosen at launch: any group covering the count
+        # reduces in the same order, and counts above 16 take the parallel route either way.
+        if n_splits <= cutlass.Int32(2):
+            _combine(
+                o_partial_ptr,
+                lse_partial_ptr,
+                o_ptr,
+                lse_ptr,
+                (1, qh, tq, d_v),
+                n_splits,
+                (cutlass.Int64(0), o_strides[1], o_strides[2], cutlass.Int64(1)),
+                final_stats_strides,
+                meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
+                stats_log2,
+                stream,
+                sinks_ptr if cutlass.const_expr(has_sink) else None,
+                meta_ptr + cutlass.Int64(b) if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+                thd_origin_ptrs,
+                thd_origin_specs,
+                cutlass.Int32(b),
+                2,
+            )
+        elif n_splits <= cutlass.Int32(4):
+            _combine(
+                o_partial_ptr,
+                lse_partial_ptr,
+                o_ptr,
+                lse_ptr,
+                (1, qh, tq, d_v),
+                n_splits,
+                (cutlass.Int64(0), o_strides[1], o_strides[2], cutlass.Int64(1)),
+                final_stats_strides,
+                meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
+                stats_log2,
+                stream,
+                sinks_ptr if cutlass.const_expr(has_sink) else None,
+                meta_ptr + cutlass.Int64(b) if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+                thd_origin_ptrs,
+                thd_origin_specs,
+                cutlass.Int32(b),
+                4,
+            )
+        elif n_splits <= cutlass.Int32(8):
+            _combine(
+                o_partial_ptr,
+                lse_partial_ptr,
+                o_ptr,
+                lse_ptr,
+                (1, qh, tq, d_v),
+                n_splits,
+                (cutlass.Int64(0), o_strides[1], o_strides[2], cutlass.Int64(1)),
+                final_stats_strides,
+                meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
+                stats_log2,
+                stream,
+                sinks_ptr if cutlass.const_expr(has_sink) else None,
+                meta_ptr + cutlass.Int64(b) if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+                thd_origin_ptrs,
+                thd_origin_specs,
+                cutlass.Int32(b),
+                8,
+            )
+        else:
+            _combine(
+                o_partial_ptr,
+                lse_partial_ptr,
+                o_ptr,
+                lse_ptr,
+                (1, qh, tq, d_v),
+                n_splits,
+                (cutlass.Int64(0), o_strides[1], o_strides[2], cutlass.Int64(1)),
+                final_stats_strides,
+                meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
+                stats_log2,
+                stream,
+                sinks_ptr if cutlass.const_expr(has_sink) else None,
+                meta_ptr + cutlass.Int64(b) if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+                thd_origin_ptrs,
+                thd_origin_specs,
+                cutlass.Int32(b),
+                16,
+            )
+    else:
+        _combine(
+            o_partial_ptr,
+            lse_partial_ptr,
+            o_ptr,
+            lse_ptr,
+            (1, qh, tq, d_v),
+            cutlass.Int32(splits),
+            (cutlass.Int64(0), o_strides[1], o_strides[2], cutlass.Int64(1)),
+            final_stats_strides,
+            meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
+            stats_log2,
+            stream,
+            sinks_ptr if cutlass.const_expr(has_sink) else None,
+            meta_ptr + cutlass.Int64(b) if cutlass.const_expr(thd_origin_ptrs is not None) else None,
+            thd_origin_ptrs,
+            thd_origin_specs,
+            cutlass.Int32(b),
+            2 if splits <= 2 else 4 if splits <= 4 else 8 if splits <= 8 else 16 if splits <= 16 else 0,
+        )
 
 
 @cute.jit
@@ -172,6 +302,7 @@ def host(
     thd_origin_ptrs=None,
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
+    n_splits: cutlass.Int32 = None,
     stream: _cuda_driver.CUstream = None,
 ) -> None:
     """Retain the existing packed-split host ABI for shared-table kernels."""
@@ -211,6 +342,7 @@ def host(
         thd_origin_ptrs,
         thd_origin_specs,
         o_scale=o_scale,
+        n_splits=n_splits,
         stream=stream,
     )
 
@@ -231,6 +363,7 @@ def compile_host(
     paged_v_hnd=None,
     kv_dtype=None,
     o_scale=False,
+    runtime_split=False,
 ):
     """Specialize one common pointer host; extents and strides stay dynamic. ``o_scale``: the kernel host takes FP8 K/V's
     descale_v, bound per call."""
@@ -272,7 +405,7 @@ def compile_host(
         i32,
         paged_hnd,
         kernel_host,
-        (cfg.TILE_K, cfg.TILE_O, cfg.SPLIT_KV, bool(cfg.STATS_LOG2), bool(has_sink)),
+        (cfg.TILE_K, cfg.TILE_O, None if runtime_split else cfg.SPLIT_KV, bool(cfg.STATS_LOG2), bool(has_sink)),
         ragged_q_slots,
         gate_slots,
         thd_origin_ptrs=(
@@ -283,6 +416,7 @@ def compile_host(
         thd_origin_specs=thd_origin_specs,
         **({"paged_v_hnd": paged_v_hnd, "table_v_strides": (cutlass.Int64(0), cutlass.Int64(0)) if cfg.PAGED_KV else None} if paged_v_hnd is not None else {}),
         o_scale=cutlass.Float32(1.0) if o_scale else None,
+        n_splits=cutlass.Int32(0),
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=cache_key,
