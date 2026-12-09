@@ -14,8 +14,9 @@ from cutlass.cute.runtime import from_dlpack
 from cudnn.frost.device import current_device
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 from cudnn.frost.tile_dsl.tma import ld_global_v4, st_global_v4
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 BLOCK = 256
 

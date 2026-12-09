@@ -246,7 +246,7 @@ def test_native_sdpa_fwd_lowers_to_backend():
     Q = g.tensor(dim=[B, Hh, S, D], stride=list(q.stride()), data_type=cudnn.data_type.HALF)
     K = g.tensor(dim=[B, Hh, S, D], stride=list(k.stride()), data_type=cudnn.data_type.HALF)
     V = g.tensor(dim=[B, Hh, S, D], stride=list(v.stride()), data_type=cudnn.data_type.HALF)
-    O, stats = g.sdpa(Q, K, V, is_inference=True, use_causal_mask=True, attn_scale=1.0 / (D**0.5))
+    O, stats = g.sdpa(Q, K, V, generate_stats=False, use_causal_mask=True, attn_scale=1.0 / (D**0.5))
     assert stats is None and O.dim == [B, Hh, S, D]
     O.set_output(True).set_data_type(cudnn.data_type.HALF)
 

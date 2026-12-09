@@ -1297,7 +1297,8 @@ class pygraph:
             why = []
             if self._backend_declined is not None:
                 why.append(f"the backend declined: {self._backend_declined}")
-            declined, accepted = decline_reasons(self._candidate_engines(), self)
+            with self._planning_scope():  # the device the ranking judged, not the ambient one
+                declined, accepted = decline_reasons(self._candidate_engines(), self)
             if declined:
                 why.append("python engines declined: " + "; ".join(msg if msg.startswith(name) else f"{name}: {msg}" for name, msg in declined.items()))
             if accepted:
@@ -2087,12 +2088,12 @@ class pygraph:
         what makes "backend first, python next" actually reachable; if nothing
         builds, the walk raises with every failure listed.
         """
-        from .engines.base import decline_types
+        from .engines.base import check_engine_support, decline_types
 
         eng = self.selected_engine
         if eng is not None:
             with self._planning_scope():
-                eng.check_support(self)
+                check_engine_support(eng, self)
             return
         if self._plans and self._plans[self._plan_index].cpp_index is None:
             self._materialize_backend_plan(self._plan_index)  # else C++ is asked about a plan it has never seen
@@ -2241,8 +2242,11 @@ class pygraph:
         ambient device."""
         from .frost import compiled_cache
 
+        from .engines.base import refuse_unhonored_carveout
+
         handle = ctx.handle if ctx is not None else self._handle
         with _device_scope(handle):
+            refuse_unhonored_carveout(eng, self)  # a pinned or deserialized entry skipped the ranking's check
             device = self._python_plan_device(handle)
             if ctx is None:
                 ctx = ExecutionContext(handle=handle, stream=self._resolve_stream(handle, device))
@@ -4915,7 +4919,7 @@ _CAPTURED_OPS = {
         # states that the caller pre-multiplied Q by attn_scale * log2(e): the
         # engine applies no softmax scale (attn_scale must stay unset); False
         # counts as unset.  Served by the cc 10.7 python engines only.
-        python_only_attrs=("softmax_precision", "attn_scale_prefolded"),
+        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "block_descale_v_layout"),
         # ``kv_mask``: a per-key mask ``(1|B, 1, 1, S_kv)`` (broadcast over the heads
         # and the query rows) the backend has no field for -- an INPUT python engines
         # fold in-kernel; a graph that binds it is python-engines-only (see
@@ -4928,7 +4932,13 @@ _CAPTURED_OPS = {
         # (pass-by-value FLOAT (1, 1, 1, 1) scalars): the scores use
         # attn_scale * descale_k and O is multiplied by descale_v before its one
         # rounding.  Unset keeps the pre-folded contract (scale folded by the caller).
-        python_only_in_kwargs=("kv_mask", "descale_k", "descale_v"),
+        # ``key_mask``: int32 keep words ``(B, 1, S_q, W)``, one row per query token, shared by the heads: row ``(b, s)`` sees
+        # key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
+        # walk in whole 128-key tiles.  Python engines only (the SM100 batch-invariant class).
+        # ``block_descale_k`` / ``block_descale_v``: FP4_E2M1 K / V's E4M3 block scales
+        # (one per 16 elements along D); ``block_descale_v_layout`` (attr) names the
+        # V scales' in-page layout.  Rules: graph_analyzer.validate_low_bit_kv.
+        python_only_in_kwargs=("kv_mask", "descale_k", "descale_v", "key_mask", "block_descale_k", "block_descale_v"),
     ),
     "sdpa_backward": dict(
         node_type=NodeType.SDPA_BWD,

@@ -30,6 +30,7 @@ from cudnn.frost.template_loader import load_template
 from cudnn.frost.tile_dsl.constants import (
     DTYPE_BF16,
     DTYPE_E4M3,
+    DTYPE_KV_NVFP4,
     DTYPE_E5M2,
     DTYPE_FP16,
     DTYPE_O_MXFP8,
@@ -41,6 +42,7 @@ from cudnn.frost.tile_dsl.constants import (
 from cudnn.sdpa.fwd.config_sm90 import (
     BAND_COORDINATE_LIMIT as _SM90_BAND_COORDINATE_LIMIT,
     D128_FLAVOR as _SM90_D128_FLAVOR,
+    D192_128_FLAVOR as _SM90_D192_128_FLAVOR,
     D128_CLAIM_NATURAL as _SM90_D128_CLAIM_NATURAL,
     D128_CLAIM_OFF as _SM90_D128_CLAIM_OFF,
     D128_CLAIM_WORKSPACE_BYTES as _SM90_D128_CLAIM_WORKSPACE_BYTES,
@@ -501,7 +503,11 @@ _SM120_MXFP8_KERNEL_FILES = {_SM120_D512_FLAVOR: "sm120/d512_mxfp8_paired/kernel
 # Keyed by kernel flavor (config_sm90.FLAVORS), as the SM120 maps above. A flavor is
 # selectable only once it has an entry here: SdpaFwdDslSm90.check_support builds the
 # config_sm90.pick_flavor pool from these keys.
-_SM90_KERNEL_FILES = {_SM90_D512_FLAVOR: "sm90/f16_three_wg/kernel.py", _SM90_D128_FLAVOR: "sm90/d128_f16_multi_q/kernel.py"}
+_SM90_KERNEL_FILES = {
+    _SM90_D512_FLAVOR: "sm90/f16_three_wg/kernel.py",
+    _SM90_D128_FLAVOR: "sm90/d128_f16_multi_q/kernel.py",
+    _SM90_D192_128_FLAVOR: "sm90/d192x128_f16_multi_q/kernel.py",
+}
 
 
 _SM120_DTYPE_QKV_CODE = {
@@ -567,9 +573,15 @@ def _device_sm_count(device) -> int:
     return n
 
 
-def _causal_sched_policy(s_kv: int, d_qk: int, d_v: int, elem_bytes: int) -> int:
-    """SCHED_LPT_L2 vs SCHED_LPT for a causal graph (see _SCHED_L2_BUDGET_BYTES)."""
+def _causal_sched_policy(s_kv: int, d_qk: int, d_v: int, elem_bytes: int, kv_heads: Optional[int] = None, l2_bytes: Optional[int] = None) -> int:
+    """SCHED_LPT_L2 vs SCHED_LPT for a causal graph (see _SCHED_L2_BUDGET_BYTES).
+
+    Given ``kv_heads`` (batch x KV heads) and the device's ``l2_bytes``, a graph whose whole K/V fits L2 takes plain LPT:
+    the L2-grouped walk only pays once K/V spills. Callers that pass neither keep the per-head rule alone.
+    """
     one_head_bytes = int(s_kv) * (int(d_qk) + int(d_v)) * int(elem_bytes)
+    if kv_heads and l2_bytes and int(kv_heads) * one_head_bytes <= int(l2_bytes):
+        return SCHED_LPT
     return SCHED_LPT_L2 if _SCHED_L2_BUDGET_BYTES >= one_head_bytes else SCHED_LPT
 
 
@@ -1159,6 +1171,16 @@ class SdpaFwdDsl(APIBase):
         # APPENDED: FP8 K/V's per-tensor V descale applied in-kernel (the graph's descale_v): O times the execute-time
         # o_scale before its one rounding. Served by the SM100 single-Q body over mixed FP8 K/V; every other adapter refuses it.
         o_scale: bool = False,
+        # APPENDED: the batch-invariant class's per-row key mask -- int32 keep words (B, 1, S_q, W), row (b, s) sees key k iff
+        # bit k % 32 of word k // 32 is set (ANDed with padding, window and causal). Served by the SM100 single-Q class over
+        # dense or padded queries; declined typed elsewhere.
+        sample_key_mask: Optional[torch.Tensor | TensorDesc] = None,
+        # APPENDED: NVFP4 K/V's V block scales in the 4-token in-page swizzle (the graph's block_descale_v_layout=
+        # "token_swizzle_4"). Paged NVFP4 K/V on the SM100 single-Q body only.
+        nvfp4_v_sf_swizzled: bool = False,
+        # APPENDED: FP32 per-(token, KV head) K / V scales over FP8 K / V (the graph's per-key descale_k / descale_v), bound
+        # per call. SM100 single-Q body, dense or paged K/V with dense Q, one-warpgroup softmax.
+        kv_scale_th: bool = False,
     ) -> None:
         """Capture the common SDPA operation and tuning contract.
 
@@ -1303,6 +1325,7 @@ class SdpaFwdDsl(APIBase):
         # Additive bias / per-key boolean mask (the resident-block arm); None = the arm is compiled out.
         self.bias_desc = self._make_tensor_desc(sample_bias, name="bias")
         self.kv_mask_desc = self._make_tensor_desc(sample_kv_mask, name="kv_mask")
+        self.key_mask_desc = self._make_tensor_desc(sample_key_mask, name="key_mask")
         self.n_chunk = None if n_chunk is None else int(n_chunk)
         # The bias FORM (APPENDED; the resident-bias arm): None = the pick (config_sm107.sm107_bias_mode_pick: the resident block
         # where it holds S_kv, else the streamed ring), 1 / 2 = a request honoured where that form fits and declined typed elsewhere;
@@ -1398,6 +1421,12 @@ class SdpaFwdDsl(APIBase):
         if o_scale and not isinstance(self, SdpaFwdDslSm100):
             raise NotImplementedError("the in-kernel V descale (o_scale) is served by the SM100 single-Q body over FP8 K/V")
         self.o_scale = bool(o_scale)
+        if nvfp4_v_sf_swizzled and not isinstance(self, SdpaFwdDslSm100):
+            raise NotImplementedError("NVFP4 K/V (nvfp4_v_sf_swizzled) is served by the SM100 single-Q body")
+        self.nvfp4_v_sf_swizzled = bool(nvfp4_v_sf_swizzled)
+        if kv_scale_th and not isinstance(self, SdpaFwdDslSm100):
+            raise NotImplementedError("per-key K / V scales (kv_scale_th) are served by the SM100 single-Q body over FP8 K/V")
+        self.kv_scale_th = bool(kv_scale_th)
         # THD Stats declared WITHOUT ragged offsets: per-batch padded (b, s_max, h)
         # rows (FlashInfer's form). The kernel stores per batch; the adapter fills
         # the rows past each sequence's length with -inf, as the backend does.
@@ -1776,7 +1805,7 @@ class SdpaFwdDsl(APIBase):
         from cudnn.sdpa.fwd.config_sm100 import dense_bind_strides
 
         shape, stride, width = tuple(desc.shape), tuple(desc.stride), desc.dtype.itemsize
-        if desc is self.o_desc and self.o_block_scale == 16:
+        if (desc is self.o_desc and self.o_block_scale == 16) or (getattr(self, "_nvfp4_kv", False) and (desc is self.k_desc or desc is self.v_desc)):
             import cudnn
             from cudnn.graph_types import storage_geometry
 
@@ -2713,6 +2742,21 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 chunk_keys = _sm100_bi.chunk_tiles(d_qk) * _sm100_bi.TILE_KEYS
                 chunks = -(-s_kv // chunk_keys)
                 self._value_error_if(self.split_kv != chunks, f"SM100 batch-invariant split_kv must be the chunk count ceil(S_kv / {chunk_keys}) = {chunks}")
+        if self.key_mask_desc is not None:
+            from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import batch_invariant as _sm100_bi
+
+            selected = getattr(self, "_selected_kernel", None)
+            self._not_implemented_error_if(
+                not self.batch_invariant or self.thd or selected is None or not (selected.implementation == _sm100_bi.NAME or getattr(selected, "bi", False)),
+                "key_mask is served by the SM100 batch-invariant single-Q and swap-AB bodies over dense or padded queries",
+            )
+            self._check_dtype(self.key_mask_desc, [torch.int32], name="key_mask")
+            _md, _ms = tuple(int(x) for x in self.key_mask_desc.shape), tuple(int(x) for x in self.key_mask_desc.stride)
+            _words = -(-int(s_kv) // 128) * 4
+            self._value_error_if(
+                len(_md) != 4 or _md[:3] != (int(b), 1, int(s_qo)) or _md[3] < _words or _ms[3] != 1,
+                f"key_mask must be (B, 1, S_q, W >= {_words}) = ({b}, 1, {s_qo}, >= {_words}) int32 words with a contiguous word dim; got {_md} / {_ms}",
+            )
 
         for label, val in (
             ("B", b),
@@ -2758,7 +2802,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         self.dtype = self._check_dtype(self.q_desc, [torch.float16, torch.bfloat16, *_SM100_FP8_DTYPES], name="Q")
         self._fp8 = self.dtype in _SM100_FP8_DTYPES
         self._mixed_fp8_kv = not self._fp8 and self.k_desc.dtype in _SM100_FP8_DTYPES
-        kv_dtype = self.k_desc.dtype if self._mixed_fp8_kv else self.dtype
+        # NVFP4 K/V: packed e2m1 (logical D, two values per byte) widened with E4M3 block scales bound at execute.
+        self._nvfp4_kv = not self._fp8 and _torch_fp4() is not None and self.k_desc.dtype == _torch_fp4()
+        self._low_bit_kv = self._mixed_fp8_kv or self._nvfp4_kv
+        kv_dtype = self.k_desc.dtype if self._low_bit_kv else self.dtype
         self._not_implemented_error_if(
             self.amax_o_desc is not None and (not self._fp8 or self._pertensor),
             "sample_amax_o is supported only by the block-scale MXFP8 path",
@@ -2770,7 +2817,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             "(see the PackGQA note in sm100/d128_mxfp8_multi_q/kernel.py)",
         )
         self._check_dtype(
-            self.k_desc, kv_dtype, name=self.k_desc.name, extra_error_msg=f"{self.k_desc.name} must match Q dtype or use supported FP8 KV storage"
+            self.k_desc, kv_dtype, name=self.k_desc.name, extra_error_msg=f"{self.k_desc.name} must match Q dtype or use supported FP8 / NVFP4 KV storage"
         )
         if self.pv_bf16:
             self._not_implemented_error_if(not self._fp8 or self._pertensor, "pv_bf16 requires block-scale MXFP8 Q/K")
@@ -2879,6 +2926,43 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             self._not_implemented_error_if(
                 not self._can_prepare_dense_layout(),
                 "mixed half-Q/FP8-KV requires native prepared layouts with each operand's own TMA byte alignment",
+            )
+        self._not_implemented_error_if(self.nvfp4_v_sf_swizzled and not (self._nvfp4_kv and self.paged), "nvfp4_v_sf_swizzled needs paged NVFP4 K/V")
+        if self.kv_scale_th:
+            from cudnn import _pybind_module
+
+            self._not_implemented_error_if(not self._mixed_fp8_kv or self.o_scale, "kv_scale_th needs FP8 K/V without a per-tensor descale_v")
+            self._not_implemented_error_if(
+                not getattr(_pybind_module._SdpaDenseBinder, "supports_kv_scale_th", False),
+                "per-key K / V scales require the matching native cuDNN Frontend extension",
+            )
+            self._not_implemented_error_if(
+                major != 10 or self._device_cc == (10, 7) or ((self.thd or self.cu_seq_kv_lens) and not self.paged),
+                "per-key K / V scales serve SM100/SM103 dense K/V with dense Q, or paged K/V (no ragged K/V addressing)",
+            )
+        if self._nvfp4_kv:
+            from cudnn import _pybind_module
+
+            self._not_implemented_error_if(
+                not getattr(_pybind_module._SdpaDenseBinder, "supports_nvfp4_kv", False),
+                "half-Q/NVFP4-KV requires the matching native cuDNN Frontend extension",
+            )
+            nvfp4_flavors = ((64, 64), (128, 128)) if self.batch_invariant else ((128, 128),)
+            self._not_implemented_error_if(
+                major != 10 or self._device_cc == (10, 7) or (int(d_qk), int(d_v)) not in nvfp4_flavors,
+                "half-Q/NVFP4-KV requires SM100/SM103 D128 (D64 too in the batch-invariant class)",
+            )
+            self._not_implemented_error_if(
+                (self.thd or self.cu_seq_kv_lens) and not self.paged,
+                "half-Q/NVFP4-KV serves dense K/V with dense Q, or paged K/V (no ragged K/V addressing for the block scales)",
+            )
+            self._not_implemented_error_if(
+                self.paged and self.nvfp4_v_sf_swizzled and self.paged_page_size % 4 != 0,
+                "nvfp4_v_sf_swizzled needs a page size that is a multiple of 4",
+            )
+            self._not_implemented_error_if(
+                not self._can_prepare_dense_layout(),
+                "half-Q/NVFP4-KV requires native prepared layouts with each operand's own TMA byte alignment",
             )
         # The Rubin route's width cap is validated ONCE, here, before the early returns of _decode_q_tile_for: a cap on another arch line
         # is a typed decline whatever the graph (the table it caps is the cc 10.7 lowering's), while on cc 10.7 a graph that never consults
@@ -4150,7 +4234,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from cudnn.frost import occupancy
         from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import cluster_reduce_decline
 
-        tile = 0 if (self._fp8 or self._mixed_fp8_kv or self._device_cc == (10, 7)) else self._decode_q_tile()
+        tile = 0 if (self._fp8 or self._low_bit_kv or self._device_cc == (10, 7)) else self._decode_q_tile()
         if tile == 0:
             return "CLUSTER_K_REDUCE=1 is a form of the SM100 D256 swap-AB split decode tile; this plan does not lower onto it"
         reason = cluster_reduce_decline(
@@ -4216,7 +4300,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         selected_kernel = getattr(self, "_selected_kernel", None)
         if selected_kernel is not None:
             return selected_kernel.decode_q_tile
-        if self._fp8 or self._mixed_fp8_kv or self.thd or self.flavor != (256, 256):
+        if self._fp8 or self._low_bit_kv or self.thd or self.flavor != (256, 256):
             return 0
         if self.softmax_scale_prefolded:
             # Not wired on the decode tile (the scale is applied in-kernel): the d256
@@ -4331,7 +4415,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         d128 keys the same
         tile off cga1; d64 cannot, because cga1 IS its prefill width.
         """
-        if self._fp8 or getattr(self, "_mixed_fp8_kv", False) or self.flavor != (64, 64):
+        if self._fp8 or getattr(self, "_low_bit_kv", False) or self.flavor != (64, 64):
             return False
         if self.thd and self.packed_thd_split:
             return True  # D64 split uses the same physical-width single-Q body for either KV layout.
@@ -4459,8 +4543,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
         params = Sm100TemplateParams(
             dtype_qkv=_SM100_DTYPE_QKV_CODE[self.dtype],
-            dtype_kv=_SM100_DTYPE_QKV_CODE[self.k_desc.dtype] if self._mixed_fp8_kv else -1,
+            dtype_kv=DTYPE_KV_NVFP4 if self._nvfp4_kv else _SM100_DTYPE_QKV_CODE[self.k_desc.dtype] if self._mixed_fp8_kv else -1,
             o_scale=int(self.o_scale),
+            v_sf_swizzle=int(self.nvfp4_v_sf_swizzled),
+            kv_scale_th=int(self.kv_scale_th),
             # A quantized-O split compiles the kernel to write HALF partials;
             # the combine performs the single cast to the real O dtype.
             dtype_o=(_SM100_DTYPE_QKV_CODE[torch.float16] if self._quantized_split() else self._dtype_o_code),
@@ -4671,13 +4757,14 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # A replayed engine record already names its pipeline. Keep the
             # shared parameter derivation above, but never apply the legacy
             # standalone body's dual-KV or late swap-AB selection below.
-            return selected.configure_params(params) if hasattr(selected, "configure_params") else params
+            params = selected.configure_params(params) if hasattr(selected, "configure_params") else params
+            return replace(params, key_mask=1) if self.key_mask_desc is not None else params
         if self._d64_decode_tile():
             params = replace(params, decode_tile=True)
         if self._decode_early_q(params):
             params = replace(params, early_q=True)
         if self._d64_decode_tile():
-            params = replace(params, decode_quad=self._d64_decode_quad())
+            params = replace(params, decode_quad=self._d64_decode_quad() and not self.kv_scale_th)
         if self._fp8_dual_kv_stream():
             params = replace(params, dual_kv_stream=True)
         if self.flavor == SM100_NATIVE_D576_SHAPE and not self._fp8:
@@ -4711,6 +4798,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # independently addressable KV head in that body.
         decode_pack = int(params.qh_per_kh) if self.pack_gqa else 1
         decode_rows = self.s_q_max * decode_pack
+        from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
+
         # D64 uses the same 128-element physical envelope: TMA zero-fills
         # the extra columns, with no staging copy. Up to four eight-column
         # token units cover short MTP queries without running both 128-row
@@ -4725,8 +4814,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and params.cta_mma == 1
             and self.paged
             and not self.thd
-            and not self._mixed_fp8_kv
-            and (0 < decode_rows <= 8 or fp8_d64_decode)
+            and not self._low_bit_kv
+            and (0 < decode_rows <= 8 or fp8_d64_decode or (not self._fp8 and d128_live_columns(self.s_q_max, decode_pack, self._device_cc)))
             and (
                 (not self._fp8 and params.dtype_o in (-1, params.dtype_qkv))
                 or (
@@ -4751,7 +4840,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.score_max_desc is None
             and self.score_sum_exp_desc is None
         ):
-            params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=8)
+            live = 8 if self._fp8 else d128_live_columns(self.s_q_max, decode_pack, self._device_cc)
+            params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live)
         return params
 
     def compile(self) -> None:
@@ -4928,6 +5018,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # The bias / kv_mask operand slots of the host entry (the arm itself is the TemplateParams').
             kw["has_bias"] = self.bias_desc is not None
             kw["has_kv_mask"] = self.kv_mask_desc is not None
+        if "has_key_mask" in accepted:
+            kw["has_key_mask"] = self.key_mask_desc is not None
+        elif self.key_mask_desc is not None:
+            raise NotImplementedError(f"{km.__name__}: this kernel carries no key_mask arm")
         if "static_lse_strides" in accepted and self.lse_desc is not None and not self.thd and self.split_kv == 1:
             # Plan metadata only. The compiled host retains a generic branch
             # for other legal runtime Stats strides. SM100 D512 half outputs
@@ -5022,6 +5116,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         score_sum_exp=None,
         bias=None,
         kv_mask=None,
+        key_mask=None,
     ) -> None:
         """Dense (padded) launch through the prepared native binder from this call's
         torch tensors. A split writes the
@@ -5056,6 +5151,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 score_sum_exp,
                 bias,
                 kv_mask,
+                key_mask,
             )
 
     def _execute_dense_prepared_on_stream(
@@ -5081,6 +5177,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         score_sum_exp=None,
         bias=None,
         kv_mask=None,
+        key_mask=None,
     ) -> None:
         from cudnn.sdpa.fwd.prepared import bind_dense, bind_dense_split, execute_native_dense_tensors, facts_of_tensor
 
@@ -5164,6 +5261,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             # The resident-block arms (bias / kv_mask) likewise bind through this python frame only.
             bias=facts_of_tensor(bias),
             kv_mask=facts_of_tensor(kv_mask),
+            key_mask=facts_of_tensor(key_mask),
         )
         if ragged is not None:
             facts.update(ragged_q=facts_of_tensor(ragged[0]), ragged_o=facts_of_tensor(ragged[1]), ragged_lse=facts_of_tensor(ragged[2]))
@@ -5281,8 +5379,12 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         ragged_v: Optional[torch.Tensor] = None,
         descale_s: Optional[torch.Tensor] = None,
         scale_s: Optional[torch.Tensor] = None,
+        key_mask_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         """Launch the compiled kernel.
+
+        ``key_mask_tensor`` (APPENDED): the int32 keep words of a specialization constructed with ``sample_key_mask``;
+        required iff the sample was given.
 
         ``descale_s`` / ``scale_s`` (APPENDED, per-tensor FP8): one-element fp32 device scalars; O is scaled by their
         product, as on the backend engines (1 when omitted). P keeps the kernel's own cast scale.
@@ -5459,7 +5561,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             score_max_tensor = self._checked_row_stat_view(score_max_tensor, "score_max_tensor", self._score_strides.get("score_max"))
         if score_sum_exp_tensor is not None:
             score_sum_exp_tensor = self._checked_row_stat_view(score_sum_exp_tensor, "score_sum_exp_tensor", self._score_strides.get("score_sum_exp"))
-        for _name, _desc, _t in (("bias", getattr(self, "bias_desc", None), bias_tensor), ("kv_mask", getattr(self, "kv_mask_desc", None), kv_mask_tensor)):
+        for _name, _desc, _t in (
+            ("bias", getattr(self, "bias_desc", None), bias_tensor),
+            ("kv_mask", getattr(self, "kv_mask_desc", None), kv_mask_tensor),
+            ("key_mask", getattr(self, "key_mask_desc", None), key_mask_tensor),
+        ):
             self._value_error_if(
                 _desc is not None and _t is None, f"{_name}_tensor is required by this compiled specialization (constructed with sample_{_name})"
             )
@@ -5575,6 +5681,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             score_sum_exp=score_sum_exp_tensor,
             bias=bias_tensor,
             kv_mask=kv_mask_tensor,
+            key_mask=key_mask_tensor,
         )
 
     def _kernel_compile_accepts(self) -> frozenset:
@@ -6092,7 +6199,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # Contradictory declarations first.
         descs = (self.q_desc, self.k_desc, self.v_desc, self.o_desc)
         device = buffers.current_device_id()
-        for desc in (*descs, self.lse_desc):
+        for desc in (*descs, self.lse_desc, self.score_max_desc, self.score_sum_exp_desc):
             if desc is not None:
                 self._value_error_if(
                     desc.device.type != "cuda" or desc.device.index not in (None, device),
@@ -6113,9 +6220,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 "SM90 paged KV requires a positive int32 paged_max_seq_len_kv",
             )
             p = self.paged_page_size
+            # The batch-invariant class also takes pages of 1, 2 or 4 keys (a cp.async gather through D256 and at D512 page 1, one TMA box per page otherwise).
+            small_page = self.batch_invariant and p in (1, 2, 4)
             self._not_implemented_error_if(
-                p % 8 != 0 or (p < 64 and 64 % p != 0) or (p >= 64 and p % 64 != 0),
-                "SM90 paged KV requires a page size divisible by 8 that divides 64 or is a multiple of 64",
+                not small_page and (p % 8 != 0 or (p < 64 and 64 % p != 0) or (p >= 64 and p % 64 != 0)),
+                "SM90 paged KV requires a page size divisible by 8 that divides 64 or is a multiple of 64 (batch-invariant: also 1, 2 or 4)",
             )
             self._check_tensor_shape(self.k_desc, (self.k_desc.shape[0], h_kv, p, d_qk), name="K")
             self._check_tensor_shape(self.v_desc, (self.k_desc.shape[0], h_kv, p, d_v), name="V")
@@ -6132,6 +6241,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._check_tensor_shape(self.v_desc, (b, h_kv, s_kv, d_v), name="V")
         self._check_tensor_shape(self.o_desc, (b, h_q, s_q, d_v), name="O")
         self._check_tensor_shape(self.lse_desc, (b, h_q, s_q), name="Stats")
+        self._check_tensor_shape(self.score_max_desc, (b, h_q, s_q), name="score_max")
+        self._check_tensor_shape(self.score_sum_exp_desc, (b, h_q, s_q), name="score_sum_exp")
         for desc in descs[1:]:
             self._check_dtype(desc, self.q_desc.dtype, name=desc.name, extra_error_msg=f"{desc.name} must match Q")
         self._value_error_if(self.thd_stats_padded and not self.thd, "SM90 SDPA: thd_stats_padded requires thd=True")
@@ -6165,6 +6276,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             paged=self.paged,
             split_kv=self.split_kv,
             bias_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
+            bias=self.bias_desc is not None,
         )
         pool = tuple(
             flavor
@@ -6196,7 +6308,15 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             (self.softmax_scale_prefolded, "pre-folded softmax scale (the cc10.7 kernels only)"),
             (self.thd and self.split_kv > 1 and not self.paged, "THD split-KV over nonpaged K/V"),
             (self.kv_mask_desc is not None, "a per-key kv_mask"),
-            (self.score_max_desc is not None or self.score_sum_exp_desc is not None, "score side outputs"),
+            (
+                (self.score_max_desc is not None or self.score_sum_exp_desc is not None) and not self.thd,
+                "score side outputs on dense graphs",
+            ),
+            (
+                (self.score_max_desc is not None or self.score_sum_exp_desc is not None)
+                and (self.paged or self.has_sink or self.bias_desc is not None or self.pack_gqa or self.split_kv > 1 or self.batch_invariant),
+                "score side outputs with paged KV, a sink, a bias, PackGQA, split-KV or batch invariance",
+            ),
             (
                 self.bias_desc is not None and (self.thd or self.paged or self.split_kv > 1 or self.pack_gqa),
                 "an additive bias with THD, paged KV, split-KV or PackGQA",
@@ -6270,22 +6390,32 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 strides.append((*pinned, 1))
             strides = tuple(strides)
         lse_stride = None
-        if self.lse_desc is not None:
-            hs, ss = self.lse_desc.stride[1:]
+        # The Stats-layout reference: Stats, else the first score output. The score outputs share Stats' declared layout, so
+        # the one packing classification below serves all of them.
+        stats_ref = next((d for d in (self.lse_desc, self.score_max_desc, self.score_sum_exp_desc) if d is not None), None)
+        for desc in (self.score_max_desc, self.score_sum_exp_desc):
+            if desc is not None:
+                self._check_dtype(desc, torch.float32, name=desc.name)
+                self._not_implemented_error_if(
+                    tuple(desc.shape) != tuple(stats_ref.shape) or tuple(desc.stride) != tuple(stats_ref.stride),
+                    f"{desc.name} must share the declared shape and strides of the Stats operand",
+                )
+        if stats_ref is not None:
+            hs, ss = stats_ref.stride[1:]
             if self.thd:
                 # Rule S1: the shared packing classifier; a head stride covering the packed total is caller contract.
                 self._not_implemented_error_if(
                     thd_stats_packing(hs, ss, h_q) is None,
-                    f"Stats: packed Stats must be token-major or head-major (SDPA Rule S1); got {self.lse_desc.stride}",
+                    f"Stats: packed Stats must be token-major or head-major (SDPA Rule S1); got {stats_ref.stride}",
                 )
                 self.thd_stats_head_major = thd_stats_packing(hs, ss, h_q) == "head_major"
                 self.thd_stats_head_stride = hs if self.thd_stats_head_major else 0
                 lse_stride = (0, hs, ss)
             else:
-                lse_stride = tuple(stride if size > 1 else 0 for stride, size in zip(self.lse_desc.stride, (b, h_q, s_q)))
+                lse_stride = tuple(stride if size > 1 else 0 for stride, size in zip(stats_ref.stride, (b, h_q, s_q)))
                 self._not_implemented_error_if(
                     not dense_layout_ok((b, h_q, s_q, 1), (*lse_stride, 1)),
-                    f"Stats: dense Stats strides {self.lse_desc.stride} are outside dense_flex (non-broadcast, non-overlapping, each covering the full pitch below it)",
+                    f"Stats: dense Stats strides {stats_ref.stride} are outside dense_flex (non-broadcast, non-overlapping, each covering the full pitch below it)",
                 )
 
         # The band, from the canonical bounds computed before the flavor choice.
@@ -6343,9 +6473,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self.thd and sched != SCHED_NATURAL,
             "SM90 SDPA: THD walks its live units with the natural single-tile work decoder; SCHED_LPT and SCHED_LPT_L2 are dense-only",
         )
-        windowed = band.get("window_left") is not None or band.get("window_right") is not None
+        right_widened = band.get("window_right") is not None
         pack_whole = (
-            self.pack_gqa and tile_m == _SM90_TILE_M and h_kv > 0 and h_q % h_kv == 0 and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, windowed)
+            self.pack_gqa and tile_m == _SM90_TILE_M and h_kv > 0 and h_q % h_kv == 0 and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened)
         )
         self._not_implemented_error_if(
             self.pack_gqa and not (pack_whole or pack_gqa_supported(h_q, h_kv, tile_m, partial=True)),
@@ -6380,6 +6510,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             **band,
             thd_varlen=self.thd,
             has_lse=self.lse_desc is not None or self.split_kv > 1,
+            has_score_max=self.score_max_desc is not None,
+            has_score_sum_exp=self.score_sum_exp_desc is not None,
             has_sink=self.has_sink,
             stats_log2=self.stats_log2,
             pack_gqa=self.pack_gqa,
@@ -6391,8 +6523,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             seq_q_lens_present=self.seq_q_lens_present,
             seq_kv_lens_present=self.seq_kv_lens_present,
             page_size=self.paged_page_size,
-            # D128 only: the overlap switch, read at call time (module constant above).
-            intra_wg_overlap=self.flavor == _SM90_D128_FLAVOR and D128_INTRA_WG_OVERLAP and not self.batch_invariant,
+            # D192/V128 has only the overlapped loop; D128's overlap switch is read at call time (module constant above).
+            intra_wg_overlap=self.flavor == _SM90_D192_128_FLAVOR or (self.flavor == _SM90_D128_FLAVOR and D128_INTRA_WG_OVERLAP and not self.batch_invariant),
             # D128 only: the persistent-loop switch and, on a causal plan, its walk. The class's D128 placement is the
             # one-tile v1 loop.
             persistent=persistent and not self.batch_invariant,
@@ -6557,11 +6689,14 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         block_table: Optional[torch.Tensor] = None,
         block_table_v: Optional[torch.Tensor] = None,
         bias_tensor: Optional[torch.Tensor] = None,
+        score_max_tensor: Optional[torch.Tensor] = None,
+        score_sum_exp_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         """Execute tensors matching the compiled specialization, on the plan's device: the launcher only checks that operands agree.
 
         ``bias_tensor`` (appended) is the ``sample_bias`` plan's additive bias; the prepared binder checks its
-        dtype, shape, strides, alignment and device against the declaration."""
+        dtype, shape, strides, alignment and device against the declaration. ``score_max_tensor`` / ``score_sum_exp_tensor``
+        (appended) are the THD plan's ``sample_score_max`` / ``sample_score_sum_exp`` outputs, laid out like Stats."""
         self._logger.debug("Entering execute")
         if self._compiled_kernel is None:
             raise RuntimeError("SM90 SDPA: execute requires a compiled plan; runtime JIT is forbidden")
@@ -6577,6 +6712,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         self._value_error_if(self.paged and (block_table is None or block_table_v is None), "SM90 paged KV requires both K and V page tables")
         self._value_error_if(not self.paged and (block_table is not None or block_table_v is not None), "SM90 page tables require a paged specialization")
         self._value_error_if(self.lse_desc is not None and lse_tensor is None, "lse_tensor is required by this compiled specialization")
+        for name, desc, tensor in (("score_max", self.score_max_desc, score_max_tensor), ("score_sum_exp", self.score_sum_exp_desc, score_sum_exp_tensor)):
+            self._value_error_if(desc is not None and tensor is None, f"{name}_tensor is required by this compiled specialization")
+            self._value_error_if(
+                desc is None and tensor is not None, f"this specialization was compiled without a {name} output; construct the API with sample_{name}"
+            )
         self._value_error_if(
             self.lse_desc is None and lse_tensor is not None, "this specialization was compiled without an LSE output; construct the API with sample_lse"
         )
@@ -6604,10 +6744,24 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             if workspace.device != q_tensor.device or not workspace.is_contiguous():
                 raise ValueError("cudnn.sdpa: THD workspace must be contiguous and on the Q tensor's CUDA device")
             ws_ptr = self._scratch_base(workspace, "SdpaFwdDslSm90", spec.scratch_bytes)
-            buffers = (q_tensor, k_tensor, v_tensor, o_tensor, seq_q_lens, seq_kv_lens, lse_tensor, sinks, block_table, block_table_v)
-            lse_geometry = None if self.lse_desc is None else (tuple(self.lse_desc.shape), tuple(self.lse_desc.stride))
+            # The binder's lse role is the Stats-layout reference: Stats, else the first score output.
+            reference = next((t for t in (lse_tensor, score_max_tensor, score_sum_exp_tensor) if t is not None), None)
+            buffers = (
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                seq_q_lens,
+                seq_kv_lens,
+                reference,
+                sinks,
+                block_table,
+                block_table_v,
+            )
+            stats_desc = next((d for d in (self.lse_desc, self.score_max_desc, self.score_sum_exp_desc) if d is not None), None)
+            lse_geometry = None if stats_desc is None else (tuple(stats_desc.shape), tuple(stats_desc.stride))
             # SM90's host consumes natural scale units, including literal zero.
-            execute_native_thd_tensors(spec, buffers, ws_ptr, stream, scale, lse_bhs_geometry=lse_geometry)
+            execute_native_thd_tensors(spec, buffers, ws_ptr, stream, scale, lse_bhs_geometry=lse_geometry, scores=(score_max_tensor, score_sum_exp_tensor))
         elif self.bias_desc is not None:
             # A bias plan binds through the python dense frame (the native binder has no bias slots); the bias leg is
             # unsplit and unpaged, so the frame carries no workspace.
@@ -6837,9 +6991,19 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             "causal_exclude_own_block is served by the SM100 (cc 10.0 / 10.3) MXFP8 D128 kernel only",
         )
         if self.paged:
-            self._not_implemented_error_if(self.thd, "SM120 paged KV requires dense Q")
             # Per-tensor FP8 pages on the general tiles through 256 (page-box TMA loads in sm120/fp8_general).
             fp8_paged = self._pertensor and self.q_desc.dtype in _SM100_FP8_DTYPES
+            self._not_implemented_error_if(
+                self.thd
+                and (
+                    fp8_paged
+                    or self.tile_m in _SM120_DECODE_Q_TILES
+                    or self.q_desc.ndim != 4
+                    or self.v_desc.ndim != 4
+                    or not _sm120_paged_head_dims_supported(self.q_desc.shape[3], self.v_desc.shape[3])
+                ),
+                "SM120 THD queries over paged KV are served by the FP16/BF16 general tile with head dims through 128, divisible by 8",
+            )
             self._not_implemented_error_if(
                 self.q_desc.ndim != 4
                 or self.v_desc.ndim != 4
@@ -6896,7 +7060,7 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                 desc.ndim != 4,
                 f"{desc.name} must be rank-4 (B, H, S, D); got {desc.ndim}",
             )
-            if self.thd:
+            if self.thd and any(desc is t for t in self._thd_descs()):
                 # Same rule as the sm100 adapter and the engine gate: the packed
                 # path reads token, head and element strides; the batch stride
                 # is never stepped under ragged offsets.
@@ -7597,6 +7761,8 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                 workspace=workspace,
                 current_stream=current_stream,
                 origins=origins,
+                block_table=block_table,
+                block_table_v=block_table_v,
             )
             return
         raise RuntimeError("SM120 forward has no compiled prepared launch")
@@ -7622,7 +7788,21 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         )
 
     def _execute_thd(
-        self, q_buf, k_buf, v_buf, o_buf, scale_softmax_log2, sinks, seq_kv_lens, seq_q_lens, lse_tensor=None, workspace=None, current_stream=None, origins=None
+        self,
+        q_buf,
+        k_buf,
+        v_buf,
+        o_buf,
+        scale_softmax_log2,
+        sinks,
+        seq_kv_lens,
+        seq_q_lens,
+        lse_tensor=None,
+        workspace=None,
+        current_stream=None,
+        origins=None,
+        block_table=None,
+        block_table_v=None,
     ):
         """Execute every half THD plan through its prepared pointer binding."""
         if self._thd_spec is None:
@@ -7638,9 +7818,9 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         if workspace.device != q_buf.device or not workspace.is_contiguous():
             raise ValueError("cudnn.sdpa: THD workspace must be contiguous and on the Q tensor's CUDA device")
         ws_ptr = self._scratch_base(workspace, "SdpaFwdDslSm120 (THD)", spec.scratch_bytes)
-        buffers = (q_buf, k_buf, v_buf, o_buf, seq_q_lens, seq_kv_lens, lse_tensor, sinks)
+        buffers = (q_buf, k_buf, v_buf, o_buf, seq_q_lens, seq_kv_lens, lse_tensor, sinks, block_table, block_table_v)
         if spec.origin_specs is not None:
-            buffers += (None, None) + (origins if origins is not None else (None,) * 5)
+            buffers += origins if origins is not None else (None,) * 5
         execute_native_thd_tensors(spec, buffers, ws_ptr, current_stream, scale_softmax_log2)
         self._logger.debug("execute completed (prepared THD)")
 

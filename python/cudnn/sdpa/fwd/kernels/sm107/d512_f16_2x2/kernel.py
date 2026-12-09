@@ -197,7 +197,7 @@ from cudnn.frost.tile_dsl.tma import (
 )
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma, tma_slice_runtime_desc
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
-from cudnn.frost.tile_dsl.mask import apply_mask_chunk, MASK_NONE
+from cudnn.frost.tile_dsl.mask import apply_mask_chunk, MASK_NONE, swa_first_page
 
 from cudnn.sdpa.fwd.kernels._common_blackwell import (
     runtime_scale_log2_magnitude,
@@ -794,6 +794,7 @@ def _paged_load_share(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     row_off,
     d_coord,
@@ -807,7 +808,8 @@ def _paged_load_share(
 ):
     """Page-sized row boxes for this twin's column share, with unchanged pair credits.
 
-    Invalid page slots use TMA OOB zero fill while completing the full byte count.
+    Page slots past the live pages or before ``first_page_b`` (wholly before the window) use TMA OOB zero fill while
+    completing the full byte count.
     The subtile SMEM stride remains a whole K/V chunk's row extent, not box_rows.
     """
     table = cutlass.make_array_view(table_tensor)
@@ -816,7 +818,7 @@ def _paged_load_share(
         row = kv_tile * cutlass.Int32(CFG.TILE_N) + row_off + cutlass.Int32(box * box_rows)
         slot = row // cutlass.Int32(PAGE_SIZE)
         page_live = cutlass.Int32(table[batch_idx, cute.math.min(slot, last_live)])
-        valid = slot < n_pages_b
+        valid = (slot >= first_page_b) & (slot < n_pages_b)
         page = cutlass.Int32(arith.select(valid.ir_value(), page_live.ir_value(), cutlass.Int32(-1).ir_value()))
         tma_load_subtiles(
             smem_tile.shifted(box * box_rows * granu_elems),
@@ -841,6 +843,7 @@ def _mixed_load_chunk(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     row_off,
     d_coord,
@@ -868,6 +871,7 @@ def _mixed_load_chunk(
             batch_idx,
             kv_head_idx,
             n_pages_b,
+            first_page_b,
             kv_tile,
             row_off,
             d_coord,
@@ -906,6 +910,7 @@ def _tma_issue_k(
     block_table_tensor,
     batch_idx,
     n_pages_b,
+    first_page_b,
     sKV_copy=None,
     mb_kv_copy=None,
     acquire: cutlass.Constexpr[bool] = True,
@@ -927,6 +932,7 @@ def _tma_issue_k(
                 batch_idx,
                 kv_head_idx,
                 n_pages_b,
+                first_page_b,
                 kv_loop,
                 row_off,
                 cutlass.Int32(dh * K_SUB_COLS),
@@ -948,6 +954,7 @@ def _tma_issue_k(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_loop,
                     row_off,
                     cutlass.Int32(dh * K_SUB_COLS) + k_share_col,
@@ -1000,6 +1007,7 @@ def _tma_issue_v(
     block_table_v_tensor,
     batch_idx,
     n_pages_b,
+    first_page_b,
     sKV_copy=None,
     mb_kv_copy=None,
     acquire: cutlass.Constexpr[bool] = True,
@@ -1020,6 +1028,7 @@ def _tma_issue_v(
                 batch_idx,
                 kv_head_idx,
                 n_pages_b,
+                first_page_b,
                 kv_loop,
                 cutlass.Int32(0),
                 v_col_off + cutlass.Int32(c * V_SUB_COLS),
@@ -1041,6 +1050,7 @@ def _tma_issue_v(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_loop,
                     cutlass.Int32(0),
                     v_col_off + cutlass.Int32(c * V_SUB_COLS) + v_share_col,
@@ -1183,9 +1193,12 @@ def _tmaldg_warp_group(
                 tma_tensormap_acquire(origin_map_ptr(o_desc_words, 3, n_batch, batch_idx))
             q_seq_off, kv_seq_off, tma_batch = cutlass.Int32(0), cutlass.Int32(0), batch_idx
         n_pages_b = cutlass.Int32(0)
+        first_page_b = cutlass.Int32(0)
         if cutlass.const_expr(PAGED_KV):
             live_kv = _resolve_seqlen_kv(seq_kv_lens_tensor, batch_idx, seqlen_kv)
             n_pages_b = (live_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+            live_q = _resolve_seqlen_q(seq_kv_lens_tensor, batch_idx, seqlen_q, n_batch, seq_q_lens_addr)
+            first_page_b = swa_first_page(live_q, live_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
         read_tile_id_arrive(sched.mb_read_tile_id.subview(sched_state.idx), CGA_SIZE)
 
         if cutlass.const_expr(MAY_BE_EMPTY) and (kv_right <= kv_left):
@@ -1227,6 +1240,7 @@ def _tmaldg_warp_group(
                 block_table_tensor,
                 batch_idx,
                 n_pages_b,
+                first_page_b,
                 sKV_copy=sKV_copy,
                 mb_kv_copy=mb_kv_copy,
                 acquire=thd_origins is None,
@@ -1253,6 +1267,7 @@ def _tmaldg_warp_group(
                     block_table_tensor,
                     batch_idx,
                     n_pages_b,
+                    first_page_b,
                     sKV_copy=sKV_copy,
                     mb_kv_copy=mb_kv_copy,
                     acquire=thd_origins is None,
@@ -1274,6 +1289,7 @@ def _tmaldg_warp_group(
                     block_table_v_tensor,
                     batch_idx,
                     n_pages_b,
+                    first_page_b,
                     sKV_copy=sKV_copy,
                     mb_kv_copy=mb_kv_copy,
                     acquire=thd_origins is None,
@@ -1295,6 +1311,7 @@ def _tmaldg_warp_group(
                 block_table_v_tensor,
                 batch_idx,
                 n_pages_b,
+                first_page_b,
                 sKV_copy=sKV_copy,
                 mb_kv_copy=mb_kv_copy,
                 acquire=thd_origins is None,

@@ -481,7 +481,7 @@ else:
 print(json.dumps(found))
 """
 
-# Named barriers each kernel reaches only from warp-role branches: {barrier id: participating threads}.
+# Named barriers each kernel reaches from warp-role branches in the unaligned form: {barrier id: participating threads}.
 ROLE_BARRIERS = {
     "glu": {2: 128, 3: 160, 4: 32},
     "dglu": {2: 128, 3: 160, 4: 32},
@@ -500,13 +500,24 @@ ROLE_BARRIERS = {
     "wgrad_wide_counter_pdl": {1: 256, 2: 288},
     # The readiness wait adds no named barrier.
     "wgrad_ready_signal": {1: 128, 2: 160},
-    # The block-scaled kernels, any precision: the same roles as the BF16 kernels.
-    "blockscaled_glu": {2: 128, 3: 160, 4: 32},
-    "blockscaled_dglu": {2: 128, 3: 160, 4: 32},
-    "blockscaled_quant": {2: 128, 3: 160, 4: 32},
-    "blockscaled_wgrad": {1: 128, 2: 160},
-    "blockscaled_wgrad_dense": {1: 128, 2: 160},
-    "blockscaled_wgrad_reuse": {1: 128, 2: 160},
+    # The block-scaled kernels, any precision: only the TMEM-allocation wait of the MMA and epilogue warps (two sites, one in
+    # wgrad_dense and wgrad_reuse). Their epilogue and scheduler barriers are aligned, see BLOCKSCALED_ALIGNED_BARRIERS.
+    "blockscaled_glu": {3: 160},
+    "blockscaled_dglu": {3: 160},
+    "blockscaled_quant": {3: 160},
+    "blockscaled_wgrad": {2: 160},
+    "blockscaled_wgrad_dense": {2: 160},
+    "blockscaled_wgrad_reuse": {2: 160},
+}
+
+# Role barriers of the block-scaled kernels that stay aligned: {barrier id: participating threads}.
+BLOCKSCALED_ALIGNED_BARRIERS = {
+    "blockscaled_glu": {2: 128, 4: 32},
+    "blockscaled_dglu": {2: 128, 4: 32},
+    "blockscaled_quant": {2: 128, 4: 32},
+    "blockscaled_wgrad": {1: 128},
+    "blockscaled_wgrad_dense": {1: 128},
+    "blockscaled_wgrad_reuse": {1: 128},
 }
 
 # The module of the kernel each block-scaled operation builds for (sm_100a, sm_107a).
@@ -585,7 +596,7 @@ def test_role_barrier_pairs_keep_every_count():
 )
 def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, arch, tmp_path):
     """A named barrier reached from a warp-role branch is the unaligned ``barrier.sync``; the aligned ``bar.sync``
-    appears only for the whole CTA.
+    appears only for the whole CTA and, in the block-scaled kernels, for the epilogue and scheduler barriers.
 
     Compiled in a fresh process, so no cache skips the compile. The SM90 cases compile for sm_90a; the block-scaled
     kernels are compiled for ``arch`` (sm_107a builds the SM107 kernels). None is launched."""
@@ -616,7 +627,9 @@ def test_warp_role_barriers_are_subset_barriers(operation, glu_layout, arch, tmp
     assert proc.returncode == 0, proc.stderr[-4000:]
     found = json.loads(proc.stdout.strip().splitlines()[-1])
     cta_threads = found["cta_threads"]
-    assert all(operands.split(",")[1:] in ([], [str(cta_threads)]) for operands in found["aligned"]), found
+    aligned_role = {f"{bar},{count}" for bar, count in BLOCKSCALED_ALIGNED_BARRIERS.get(kind, {}).items()}
+    assert all(operands.split(",")[1:] in ([], [str(cta_threads)]) or operands in aligned_role for operands in found["aligned"]), found
+    assert aligned_role <= set(found["aligned"]), found
     assert role_barrier_pairs(found["unaligned"]) == expected_role_barrier_pairs(kind), found
     if arch is not None:
         assert found["kernel"] == BLOCKSCALED_KERNELS[kind][arch == "sm_107a"], found
