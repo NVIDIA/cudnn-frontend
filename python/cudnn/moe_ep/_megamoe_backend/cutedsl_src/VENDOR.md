@@ -10,7 +10,7 @@ documented in the parent backend `README.md`.
 - **Source tree**: `sources` at the repository root (formerly
   `next/sources`).
 - **Current synchronized commit**:
-  `35d0d3011152752b4c66747e28897468e0c6b61d`, based on
+  `6bf2dabb55c7b5c4add1266212e5898e17701cfe`, based on
   `08f5a3f52d3b0ef4fc67ba769748e3869ba8a804` with the Rubin shared-forward
   dependencies selected from `7b22acc9e36060eb6bc25ad170fbaf8a5b577dda`.
 - **Discrete-weight implementation ancestor**:
@@ -26,7 +26,7 @@ documented in the parent backend `README.md`.
 - **Raw exported source files**: 78 (plus 22 generated package markers).
 - **Expected vendored Python files**: 100 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `a9f2981a8c39b812cf869d2718f5b2b4573baaf5c7a58c3504bdf0af826e48da`.
+  `ee0c970b29a0c292852aa81ded19e827882bac8252a108ebfec87e7fe05ecd70`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 

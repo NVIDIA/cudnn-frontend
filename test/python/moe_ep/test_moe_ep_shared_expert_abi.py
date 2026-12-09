@@ -45,7 +45,7 @@ def _pack_probe_weights(experts, hidden, intermediate, device, *, fc2_byte=0x38)
 def test_shared_expert_bf16_product_abi(torchrun_world):
     import cuda.bindings.driver as cuda
     import cutlass
-    from cutlass.cutlass_dsl import Int32
+    from cutlass.cutlass_dsl import Int32, Int64
 
     from cudnn.moe_ep._backend import training_preflight
     from cudnn.moe_ep._megamoe_backend._runtime import get_runtime_manager
@@ -172,7 +172,9 @@ def test_shared_expert_bf16_product_abi(torchrun_world):
                 return result
 
             saved = [saved_outputs(), saved_outputs()]
-            mapper = view.peer_mapping.to_sym_buffer_host()
+            mapping = view.peer_mapping
+            peer_offsets = mapping.offsets + (0,) * (kernel.mapper_offset_count - mapping.world_size)
+            peer_addresses = (mapping.base_address, *peer_offsets)
             shared_ptr = _to_cute_ptr(view.symmetric["kernel_shared_workspace"], assumed_align=symmetric[1])
             local_workspace = view.local["kernel_local_workspace"]
             local_ptr = _to_cute_ptr(local_workspace, assumed_align=local[1])
@@ -180,8 +182,13 @@ def test_shared_expert_bf16_product_abi(torchrun_world):
             count_region = kernel.routed.col_quant_sizes_region
             route_counts = local_workspace.narrow(0, workspace.offset(count_region), workspace.nbytes(count_region)).view(torch.int32)
 
-            def bind(tokens, bundle):
+            def bind(tokens, bundle, *, compile_signature=False):
                 weights = shared_weights[bundle]
+                scalar_args = (
+                    (Int32(tokens), *(Int64(address) for address in peer_addresses), Int32(mapping.rank))
+                    if compile_signature
+                    else (tokens, *peer_addresses, mapping.rank)
+                )
                 return (
                     _to_cute(activation),
                     _to_cute(activation_sf),
@@ -213,8 +220,7 @@ def test_shared_expert_bf16_product_abi(torchrun_world):
                     _to_cute(overflow, assumed_align=4, dynamic_layout=False),
                     local_ptr,
                     shared_ptr,
-                    mapper,
-                    Int32(tokens),
+                    *scalar_args,
                     cuda.CUstream(runtime.current_stream().cuda_stream),
                 )
 
@@ -227,7 +233,7 @@ def test_shared_expert_bf16_product_abi(torchrun_world):
             shared_sf.view(torch.uint8).flatten().copy_(_to_blocked_bytes(activation_sf))
 
         with preflight(stage="shared ABI compile before communication"):
-            compiled = kernel.aot_compile(*bind(capacity, 0))
+            compiled = kernel.aot_compile(*bind(capacity, 0, compile_signature=True))
 
         def eager(tokens, owner_rank, bundle=0):
             with preflight(stage="shared ABI stage bindings"):

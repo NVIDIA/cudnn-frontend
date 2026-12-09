@@ -5,9 +5,10 @@
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Int32
+from cutlass.cutlass_dsl import Int32, Int64
 
 from ......api import KernelClass
+from ......communication.nvlink_domain.symmetric_buffer import SymmetricBufferHost
 from ......helpers.utils import ceil_div, round_up
 from .glu_mxfp8_cta_sp_kernel import Sm107MegaSharedMoEMxfp8GluCtaSpKernel
 from .glu_mxfp8_three_stage_kernel import Sm107GluThreeStageKernel, ThreeStageRoles
@@ -21,6 +22,8 @@ class _FixedCapacityStage(Sm107GluThreeStageKernel):
 class RubinTrainingSharedExpertFwd(KernelClass):
     """Run three CTA-Sp roles over one workspace with runtime local token count."""
 
+    mapper_offset_count = 8
+
     @classmethod
     def problem_desc_require(cls):
         return {}
@@ -30,6 +33,9 @@ class RubinTrainingSharedExpertFwd(KernelClass):
         return {}
 
     def __init__(self, *, comm_clusters, comm_warps, data_token_capacity, **config):
+        self.world = config["world_size"]
+        if not 1 <= self.world <= self.mapper_offset_count:
+            raise ValueError("The shared-forward mapper ABI requires 1 to 8 EP ranks.")
         self.forward = Sm107MegaSharedMoEMxfp8GluCtaSpKernel(
             [
                 _FixedCapacityStage.from_kwargs(
@@ -114,9 +120,13 @@ class RubinTrainingSharedExpertFwd(KernelClass):
         col_quant_data: cute.Tensor, col_quant_sf: cute.Tensor,
         shared_col_quant_data: cute.Tensor, shared_col_quant_sf: cute.Tensor,
         overflow_flag: cute.Tensor, local_workspace: cute.Pointer,
-        shared_workspace: cute.Pointer, peer_rank_ptr_mapper_host,
-        tokens: Int32, stream: cuda.CUstream,
+        shared_workspace: cute.Pointer, tokens: Int32,
+        base: Int64, offset0: Int64, offset1: Int64, offset2: Int64, offset3: Int64,
+        offset4: Int64, offset5: Int64, offset6: Int64, offset7: Int64,
+        rank: Int32, stream: cuda.CUstream,
     ) -> None:
+        offsets = (offset0, offset1, offset2, offset3, offset4, offset5, offset6, offset7)
+        mapper = SymmetricBufferHost(base, offsets[:self.world], rank, self.world)
         # Launch before the router's peer exchange. All ranks clear their own
         # landing buffer before any rank can begin returning routed results.
         landing = cute.recast_ptr(shared_workspace + self._landing_offset, dtype=cutlass.Uint32)
@@ -130,7 +140,7 @@ class RubinTrainingSharedExpertFwd(KernelClass):
             shared_activation, shared_activation_sf, shared_fc1_weight, shared_fc1_weight_sf,
             shared_fc2_weight, shared_fc2_weight_sf, output_activation, shared_output, None,
             fc1_c, shared_fc1_c, col_quant_data, col_quant_sf, shared_col_quant_data, shared_col_quant_sf,
-            overflow_flag, local_workspace, shared_workspace, peer_rank_ptr_mapper_host, stream,
+            overflow_flag, local_workspace, shared_workspace, mapper, stream,
         )
 
     @cute.kernel
