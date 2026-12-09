@@ -6757,7 +6757,9 @@ def _sm90_specs():
                 tile_ns_by_d_shape=tiles_n,
                 pack_gqa_partial_d_shapes=None,
                 pack_gqas=frozenset({False}),
-                split_kv_supported=False,
+                # The D192/V128 body splits dense KV for the shared combine.
+                split_kv_supported=owner is _sm90_d192_128_owner,
+                split_d_shapes=shapes if owner is _sm90_d192_128_owner else capabilities.split_d_shapes,
                 thd=False,
                 cu_seq_len=False,
                 right_band_widening=False,

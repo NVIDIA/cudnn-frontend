@@ -72,6 +72,31 @@ def test_sm90_d128_set_leads_only_from_its_query_row_floor():
                 assert len(sets) == 1 and (sets[0].tile_m, sets[0].tile_n) == (128, 128), (h_q, h_kv, mask, s_q, sets)
 
 
+def test_sm90_d192x128_split_lead_fills_at_most_one_wave():
+    """The D192/V128 lead splits KV only on a launch of at most half a wave of CTAs: the split set leads, is a power of two
+    whose launch fits one wave, is admitted by the row, and is followed by the unsplit set. A launch past half a wave leads
+    unsplit alone, and the split does not grow with the head count."""
+    import cudnn
+    from cudnn.sdpa.fwd import engines, heuristics
+
+    spec = engines.sm100_legacy_policy_spec(_ROW)
+    bf16 = dict(dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, causal=True, bottom_right=True)
+    for s_kv in (2048, 8192, 32768):
+        last = None
+        for h_q in (8, 16, 32, 64, 66, 67, 96, 128):
+            facts = _facts((192, 128), b=1, h_q=h_q, h_kv=h_q // 2 if h_q % 2 == 0 else h_q, s_q=128, s_kv=s_kv, **bf16)
+            sets = heuristics._sm90_d128_knob_sets(spec, facts)
+            split = sets[0].split_kv
+            if 2 * h_q > facts.device_sm_count:
+                assert [s.split_kv for s in sets] == [1], (s_kv, h_q, sets)
+            elif split > 1:
+                assert split & (split - 1) == 0 and split * h_q <= facts.device_sm_count, (s_kv, h_q, split)
+                assert len(sets) == 2 and sets[1] == dataclasses.replace(sets[0], split_kv=1, sched_policy=sets[1].sched_policy), sets
+            assert heuristics.mismatch(spec.capabilities, facts, sets[0]) is None, (s_kv, h_q, sets[0])
+            assert last is None or split <= last, (s_kv, h_q, split, last)
+            last = split
+
+
 def test_sm90_d128_sched_proposals_stay_in_the_legal_domain():
     """The graph route's scheduler proposal on the SM90 row (heuristics._sched_points), with and without the D128
     template's ``d128`` flag, is a non-empty, duplicate-free subset of the row's legal scheduler domain
@@ -478,7 +503,7 @@ def test_pick_flavor_without_features_takes_d128_at_exactly_128():
     assert set(c.FLAVOR_TILES) == set(c.FLAVORS) and c.FLAVORS[-1] == c.D512_FLAVOR
 
 
-@pytest.mark.parametrize("feature", ["thd", "paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32", "bias"])
+@pytest.mark.parametrize("feature", ["thd", "paged", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32", "bias"])
 def test_pick_flavor_keeps_each_not_served_feature_on_d512_at_d192(feature):
     """The D192/V128 template's table: a (192, 128) declaration naming a feature it does not serve (any additive bias
     included) selects D512, and validate_params refuses the same declaration for flavor D192/V128."""
@@ -487,6 +512,15 @@ def test_pick_flavor_keeps_each_not_served_feature_on_d512_at_d192(feature):
     assert feature in c.D192_128_NOT_SERVED
     assert c.pick_flavor(192, 128, c.FLAVORS, frozenset({feature})) == c.D512_FLAVOR
     assert c.pick_flavor(192, 128, c.FLAVORS, frozenset({"lengths"})) == c.D192_128_FLAVOR
+
+
+def test_pick_flavor_keeps_dense_split_on_d192():
+    """The D192/V128 template serves a dense KV split; the wider multi-Q geometries still send it to D512."""
+    from cudnn.sdpa.fwd import config_sm90 as c
+
+    assert "split_kv" not in c.D192_128_NOT_SERVED
+    assert c.pick_flavor(192, 128, c.FLAVORS, frozenset({"split_kv", "lengths"})) == c.D192_128_FLAVOR
+    assert all("split_kv" in c.NOT_SERVED[flavor] for flavor in (c.D128_FLAVOR, c.D192_FLAVOR, c.D256_FLAVOR))
 
 
 @pytest.mark.parametrize("feature", ["thd", "paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32"])

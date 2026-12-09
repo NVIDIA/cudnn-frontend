@@ -4078,7 +4078,38 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
         return []
     scheds = _sched_points(caps, facts, d128=True)
     first, _ = _auto_sched_cga(spec, facts, split_kv=1, sched_policy=scheds[0], pack_gqa=False)
-    return [replace(lead, sched_policy=first)]
+    unsplit = replace(lead, sched_policy=first)
+    split = _sm90_d192_128_split(caps, facts, tile_m, tile_n) if (facts.d_qk, facts.d_v) == D192_128_FLAVOR else 1
+    if split == 1:
+        return [unsplit]
+    sched, _ = _auto_sched_cga(spec, facts, split_kv=split, sched_policy=scheds[0], pack_gqa=False)
+    return [replace(lead, sched_policy=sched, split_kv=split), unsplit]
+
+
+def _sm90_d192_128_split(caps: Capabilities, facts, tile_m: int, tile_n: int) -> int:
+    """The D192/V128 template's KV split: the shared wave model under the SM90 split constants. It splits a launch at or below
+    half a wave of CTAs; a full-wave launch measured slower at every split."""
+    sm_count = facts.device_sm_count or 0
+    walk = min(facts.s_kv, facts.s_q) if facts.causal and not facts.bottom_right else facts.s_kv
+    q_tiles = -(-facts.s_q // tile_m)
+    if sm_count <= 0 or 2 * q_tiles * facts.h_q * facts.b > sm_count:
+        return 1
+    kv_tiles = -(-walk // tile_n)
+    split = choose_split_kv(
+        q_tiles=q_tiles,
+        heads_q=facts.h_q,
+        batch=facts.b,
+        kv_tiles=kv_tiles,
+        sm_count=sm_count,
+        combine_rows=facts.s_q * facts.h_q * facts.b,
+        candidates=split_kv_candidates(sm_count=sm_count, kv_tiles=kv_tiles),
+        cta_cost=_SM90_SPLIT_KV_CTA_COST,
+        combine_cost=_SM90_SPLIT_KV_COMBINE_COST,
+        combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR,
+    )
+    while split > 1 and facts.b * facts.h_q * facts.s_q * split * facts.d_v >= _SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT:
+        split //= 2
+    return split
 
 
 def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> List[SdpaFwdKnobs]:

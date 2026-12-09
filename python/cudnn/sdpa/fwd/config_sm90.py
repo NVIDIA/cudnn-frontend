@@ -99,8 +99,10 @@ D128_NOT_SERVED = {
     "pack_gqa": "PackGQA",
     "bias_fp32": "an FP32 additive bias",
 }
-D192_128_NOT_SERVED = {**D128_NOT_SERVED, "bias": "an additive bias"}
-NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED, D192_128_FLAVOR: D192_128_NOT_SERVED, D192_FLAVOR: D192_128_NOT_SERVED, D256_FLAVOR: D192_128_NOT_SERVED}
+_WIDE_NOT_SERVED = {**D128_NOT_SERVED, "bias": "an additive bias"}
+# The D192/V128 template splits dense KV for the shared combine.
+D192_128_NOT_SERVED = {feature: label for feature, label in _WIDE_NOT_SERVED.items() if feature != "split_kv"}
+NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED, D192_128_FLAVOR: D192_128_NOT_SERVED, D192_FLAVOR: _WIDE_NOT_SERVED, D256_FLAVOR: _WIDE_NOT_SERVED}
 
 # The route's cutoff on L, a causal plan's mean KV tiles per Q tile: from L 48 every causal D128 plan of the walk's rule
 # goes one tile per CTA, whatever kind the rule picks (d128_causal_route). On H100 SXM GPUs (#1159's harness, bf16,
