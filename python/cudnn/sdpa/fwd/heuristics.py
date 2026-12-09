@@ -3161,6 +3161,8 @@ def _sm100_fp8_paged_d64_swap_split(caps: Capabilities, facts, pack_g: int, cga:
 # each unit streams a quarter of the d256 tile's bytes per KV tile, and an SM keeps two of its CTAs resident.
 SM107_FP8_SWAP_AB_STREAM_BYTES = 0.25
 SM107_FP8_SWAP_AB_RESIDENT_CTAS = 2
+# A window walk of at most this many KV tiles (a 1024-key window) runs unsplit: the split's combine costs more than it saves.
+SM107_FP8_SWAP_AB_WINDOW_UNSPLIT_MAX_TILES = 9
 
 
 def _sm107_fp8_paged_swap_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
@@ -3470,9 +3472,14 @@ def _split_points(
     if _sm107_fp8_paged_swap_split(caps, facts, swap_pack_g, cga):
         # One CTA per (KV-head group, batch, split) streaming the window-clipped range (_unit_bounds), HBM-bound: the decode tile's
         # machine. The shared wave model priced it as the multi-Q launch over the whole cache.
+        units = facts.b * (facts.h_q // swap_pack_g)
+        kv_tiles = _swa_kv_tiles(facts, token_span=facts.s_q, tile_n=128)
+        # A short window walk, or a launch that already fills every resident CTA slot, has nothing for a split to save.
+        if (facts.window_left is not None and kv_tiles <= SM107_FP8_SWAP_AB_WINDOW_UNSPLIT_MAX_TILES) or units >= sm_count * SM107_FP8_SWAP_AB_RESIDENT_CTAS:
+            return [no_split]
         geometry = dict(
-            units=facts.b * (facts.h_q // swap_pack_g),
-            kv_tiles=_swa_kv_tiles(facts, token_span=facts.s_q, tile_n=128),
+            units=units,
+            kv_tiles=kv_tiles,
             sm_count=sm_count,
             q_tile=16,
             device_cc=decode_tile_line_cc(caps),

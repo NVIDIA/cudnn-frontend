@@ -149,12 +149,12 @@ def _lead(f):
 
 
 @pytest.mark.parametrize("b", [1, 4, 64])
-def test_paged_windowed_decode_takes_swap_with_a_window_bounded_split(b):
-    """A windowed paged decode takes swap-AB at any batch, and its split cuts only the KV tiles the window reaches."""
-    window = 511
+@pytest.mark.parametrize("window", [511, 1023])
+def test_paged_windowed_decode_takes_swap_unsplit(b, window):
+    """A windowed paged decode takes swap-AB at any batch; a walk of a few KV tiles has nothing for a split to save."""
     geometry, split = _lead(_paged_decode(b, 131072, window))
     assert geometry == swap.Geometry(d_flavor=128)
-    assert split <= -(-(window + 1) // 128) + 1, split
+    assert split == 1, split
 
 
 def test_paged_full_cache_split_does_not_grow_with_batch():
@@ -165,6 +165,9 @@ def test_paged_full_cache_split_does_not_grow_with_batch():
         assert geometry == swap.Geometry(d_flavor=128), b
         splits.append(split)
     assert splits == sorted(splits, reverse=True) and splits[0] > 1, splits
+    # a launch with a unit for every resident CTA slot has no idle slot for a split to fill
+    full = heuristics.SM107_FP8_SWAP_AB_RESIDENT_CTAS * 208
+    assert _lead(_paged_decode(full, 32768)) == (swap.Geometry(d_flavor=128), 1)
 
 
 @pytest.mark.parametrize("width", [64, 128])
