@@ -31,7 +31,7 @@ class _Gemm:
         self.chunks = chunks
         self.biased = biased
         self.out_dtype = OUT_DT[out_fmt]
-        self.workspace_split = chunks > 1 and not knobs.cta_chunks
+        self.workspace_split = chunks > 1 and not knobs.cta_chunks and knobs.cluster_k == 1
         body = BiasedBlockGemm if biased and not self.workspace_split else BlockGemm
         self.body = body(knobs, "bf16", "f32" if self.workspace_split else out_fmt, cta_chunks=knobs.cta_chunks)
 
@@ -112,5 +112,5 @@ def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16"):
             symbol="batch_invariant_gemm_bf16",
             options="--enable-tvm-ffi",
         )
-    workspace_bytes = chunks * m * n * 4 if chunks > 1 and not knobs.cta_chunks else 0
+    workspace_bytes = chunks * m * n * 4 if chunks > 1 and not knobs.cta_chunks and knobs.cluster_k == 1 else 0
     return _Compiled(launch, (m, n, k, lda, cfg.resident_clusters), workspace_bytes)

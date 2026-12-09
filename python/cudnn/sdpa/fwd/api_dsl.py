@@ -1412,8 +1412,8 @@ class SdpaFwdDsl(APIBase):
         if cluster_reduce and not isinstance(self, SdpaFwdDslSm100):
             raise NotImplementedError("CLUSTER_K_REDUCE is a form of the SM100 D256 swap-AB split decode tile")
         self.cluster_reduce = bool(cluster_reduce)
-        if batch_invariant and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100)):
-            raise NotImplementedError("the batch-invariant SDPA forward class is served by the SM90 three-warpgroup and SM100 single-Q bodies")
+        if batch_invariant and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100, SdpaFwdDslSm120)):
+            raise NotImplementedError("the batch-invariant SDPA forward class is served by the SM90 three-warpgroup, SM100 single-Q and SM120 general bodies")
         self.batch_invariant = bool(batch_invariant)
         if o_scale and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100)):
             raise NotImplementedError("the in-kernel V descale (o_scale) is served by the SM100 single-Q and SM90 batch-invariant bodies over FP8 K/V")
@@ -7416,6 +7416,18 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         self._not_implemented_error_if(self.scale_softmax == 0, _ZERO_SCALE_UNSUPPORTED)
         # A negative scale is served by negating Q in the kernel and running at |scale| (#1435).
         self._score_negated = self.scale_softmax < 0
+        if self.batch_invariant:
+            from cudnn.sdpa.fwd.kernels.sm120.f16_general import batch_invariant as _sm120_bi
+
+            # The class is the general body's arithmetic at one KV tile, unsplit (sm120/f16_general/batch_invariant.py).
+            self._not_implemented_error_if(
+                self._fp8 or self._mixed_fp8_kv or self.flavor is not None or decode_tile, "SM120 batch-invariant SDPA runs the FP16/BF16 general body"
+            )
+            self._not_implemented_error_if(
+                self.kv_tile != _sm120_bi.TILE_KEYS or self.split_kv != 1, f"SM120 batch-invariant SDPA walks unsplit {_sm120_bi.TILE_KEYS}-key tiles"
+            )
+            self._not_implemented_error_if(self._score_negated, "SM120 batch-invariant SDPA requires a positive attn_scale")
+            self._not_implemented_error_if(self.bias_desc is not None, "SM120 batch-invariant SDPA does not support an additive bias")
 
         self._value_error_if(
             self.sched_policy is not None and self.sched_policy not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2),

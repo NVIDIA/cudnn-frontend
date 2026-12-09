@@ -139,6 +139,7 @@ from .kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_bi_q
 from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap_owner
 from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead_owner
 from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi_owner
+from .kernels.sm120.f16_general import batch_invariant as _sm120_bi_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
 from .kernels.sm100.d64_f16_quadrant import contract as _half_quadrant
 
@@ -2245,6 +2246,19 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if isinstance(knobs, SdpaFwdKnobs) and knobs.tile_m is None:
             # A partial record runs the owner's fixed Q tile, not the legacy row's default.
             knobs = replace(knobs, tile_m=_sm120_half_exact_explicit_geometry(capabilities.implementation, knobs).query_tile)
+    if capabilities.implementation == _sm120_bi_owner.NAME:
+        # Supplied knobs are judged before omitted ones are filled: a value the class does not run is declined, never
+        # rewritten. Then the general body's own admission.
+        reason = _sm120_bi_owner.knob_mismatch(facts, knobs) or _sm120_half_exact_mismatch(_SM120_F16_GENERAL, facts, knobs)
+        if reason is not None:
+            return reason
+        if isinstance(knobs, SdpaFwdKnobs):
+            knobs = replace(
+                knobs,
+                tile_m=knobs.tile_m or _sm120_bi_owner.QUERY_TILES[-1],
+                tile_n=knobs.tile_n or _sm120_bi_owner.TILE_KEYS,
+                split_kv=knobs.split_kv or 1,
+            )
     if capabilities.implementation in _SM120_QUANT_GENERAL_IMPLEMENTATIONS:
         reason = _sm120_quant_general_mismatch(capabilities.implementation, facts, knobs)
         if reason is not None:
@@ -2833,6 +2847,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         _sm100_bi_swap_owner,
         _sm100_bi_lookahead_owner,
         _sm107_bi_owner,
+        _sm120_bi_owner,
     ):
         if capabilities.implementation == owner.NAME:
             reason = owner.mismatch(facts, knobs)
@@ -5542,6 +5557,36 @@ def _sm120_f16_general_spec() -> EngineSpec:
     )
 
 
+def _sm120_bi_spec() -> EngineSpec:
+    """The SM120 / SM121 batch-invariant class: the general half body at a fixed KV tile, unsplit, over dense, padded, THD
+    and paged K/V; _sm120_bi_owner.mismatch holds the rest."""
+    general = _sm120_f16_general_spec()
+    shapes = _sm120_bi_owner.D_SHAPES
+    bi = replace(
+        general.capabilities,
+        implementation=_sm120_bi_owner.NAME,
+        d_shapes=shapes,
+        d_pad_multiple=0,  # exact D64 and D128, no envelope
+        d_envelope_floors=(),
+        mixed_fp8_kv_d_shapes=frozenset(),
+        paged_d_shapes=shapes,
+        tile_ms=frozenset(_sm120_bi_owner.QUERY_TILES),
+        tile_ns=frozenset({_sm120_bi_owner.TILE_KEYS}),
+        split_kv_supported=False,
+        bias=False,
+        score_max=False,
+        score_sum_exp=False,
+        zero_scale=False,  # the class needs a positive scale
+        batch_invariant=True,
+    )
+    return EngineSpec(
+        _sm120_bi_owner.NAME,
+        bi,
+        partial(_sm120_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM120), knob_type=SdpaFwdKnobs),
+        packed_hn_stats_override=general.packed_hn_stats_override,
+    )
+
+
 def _sm120_decode_key_group_spec() -> EngineSpec:
     from .kernels.sm120.decode_f16_key_group.contract import QUERY_TILES
     from .kernels.sm120.decode_f16_key_group.host import lower
@@ -6755,6 +6800,7 @@ ENGINE_SPECS = (
     _sm120_d256_all_compute_spec(),
     _sm120_decode_key_group_spec(),
     _sm120_f16_general_spec(),
+    _sm120_bi_spec(),
     _sm120_fp8_spec(),
     _sm120_d512_fp8_paired_spec(),
     _sm120_fp8_general_spec(),
