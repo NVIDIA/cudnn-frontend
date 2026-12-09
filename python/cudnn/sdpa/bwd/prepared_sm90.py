@@ -5,7 +5,7 @@
 from types import SimpleNamespace
 
 from cudnn.frost.compiled_cache import positional_entry
-from cudnn.sdpa.bwd.prepared import ATTRIBUTES, ROLES, BwdLaunchSpec, Operand
+from cudnn.sdpa.bwd.prepared import ATTRIBUTES, ROLES, BwdLaunchSpec, Operand, _gradients_overlap
 from .d128_contract import RELAY, relay_workspace_layout, validate_launch
 
 
@@ -14,11 +14,17 @@ class _GuardedEntry:
 
     def __init__(self, entry, operands, workspace_bytes):
         self.entry = entry
+        self.operands = tuple(operands)
         self.spans = tuple(op.span * op.itemsize for op in operands)
         self.workspace_bytes = workspace_bytes
 
     def __call__(self, q, k, v, o, do, lse, dq, dk, dv, workspace, scale, stream):
-        validate_launch((q, k, v, o, do, lse, dq, dk, dv), self.spans, workspace, self.workspace_bytes, scale)
+        pointers = (q, k, v, o, do, lse, dq, dk, dv)
+
+        def overlaps(i, j):
+            return _gradients_overlap((pointers[i], self.spans[i], self.operands[i]), (pointers[j], self.spans[j], self.operands[j]))
+
+        validate_launch(pointers, self.spans, workspace, self.workspace_bytes, scale, overlaps, signed_scale=True)
         self.entry(q, k, v, o, do, lse, dq, dk, dv, workspace, scale, stream)
 
 
@@ -56,7 +62,8 @@ def compile_plan(api):
     if api.is_causal:
         diagonal_offset = api.s_k_max - api.s_q_max if api.causal_bottom_right else 0
     with torch.cuda.device(device):
-        entry = compile_host(tuple(geometry), regions, dtype, diagonal_offset, api.h_q // api.h_kv)
+        # a deterministic request orders the dQ adds; otherwise they land as staged, as the backend's default does
+        entry = compile_host(tuple(geometry), regions, dtype, diagonal_offset, api.h_q // api.h_kv, ordered=bool(api.deterministic))
     fn = positional_entry(entry)
     if fn is None:
         raise NotImplementedError("sdpa_bwd_sm90 requires a positional tvm-ffi entry")

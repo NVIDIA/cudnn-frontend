@@ -327,6 +327,83 @@ TEST_CASE("SDPA block-mask backend support boundary", "[graph][sdpa][validate]")
     }
 }
 
+TEST_CASE("SDPA THD backward dSink with a padded Stats declines at validate on affected backends",
+          "[graph][sdpa][validate]") {
+    namespace fe         = cudnn_frontend;
+    auto const version   = fe::detail::get_backend_version();
+    int64_t const h      = 4;
+    int64_t const s      = 128;
+    int64_t const d      = 64;
+    auto const fp32      = fe::DataType_t::FLOAT;
+    auto const i32       = fe::DataType_t::INT32;
+    std::string const id = "padded Stats and a dSink_token";
+
+    for (int64_t const b : {int64_t{1}, int64_t{2}}) {
+        for (bool const ragged_stats : {false, true}) {
+            CAPTURE(version, b, ragged_stats);
+            auto graph = std::make_shared<fe::graph::Graph>();
+            graph->set_io_data_type(fe::DataType_t::BFLOAT16)
+                .set_intermediate_data_type(fe::DataType_t::FLOAT)
+                .set_compute_data_type(fe::DataType_t::FLOAT);
+            auto index = [&](std::string const& name, int64_t n) {
+                return graph->tensor(fe::graph::Tensor_attributes()
+                                         .set_name(name)
+                                         .set_dim({n, 1, 1, 1})
+                                         .set_stride({1, 1, 1, 1})
+                                         .set_data_type(i32));
+            };
+            auto const offset = index("offset", b + 1);
+            auto thd          = [&](std::string const& name) {
+                return graph->tensor(fe::graph::Tensor_attributes()
+                                         .set_name(name)
+                                         .set_dim({b, h, s, d})
+                                         .set_stride({s * h * d, d, h * d, 1})
+                                         .set_ragged_offset(offset));
+            };
+            auto stats_attrs =
+                fe::graph::Tensor_attributes().set_name("Stats").set_dim({b, h, s, 1}).set_data_type(fp32);
+            if (ragged_stats) {
+                stats_attrs.set_stride({s * h, 1, h, 1}).set_ragged_offset(index("stats_offset", b + 1));
+            } else {
+                stats_attrs.set_stride({h * s, s, 1, 1});
+            }
+            auto sink = [&](std::string const& name) {
+                return graph->tensor(fe::graph::Tensor_attributes()
+                                         .set_name(name)
+                                         .set_dim({1, h, 1, 1})
+                                         .set_stride({h, 1, 1, 1})
+                                         .set_data_type(fp32));
+            };
+            auto options = fe::graph::SDPA_backward_attributes()
+                               .set_attn_scale(0.125f)
+                               .set_padding_mask(true)
+                               .set_seq_len_q(index("seq_q", b))
+                               .set_seq_len_kv(index("seq_kv", b))
+                               .set_max_total_seq_len_q(b * s)
+                               .set_max_total_seq_len_kv(b * s)
+                               .set_sink_token(sink("sink"))
+                               .set_dsink_token(sink("dsink"));
+            auto grads = graph->sdpa_backward(
+                thd("Q"), thd("K"), thd("V"), thd("O"), thd("dO"), graph->tensor(stats_attrs), options);
+            for (auto const& grad : grads) {
+                grad->set_output(true)
+                    .set_dim({b, h, s, d})
+                    .set_stride({s * h * d, d, h * d, 1})
+                    .set_ragged_offset(offset);
+            }
+
+            auto status = graph->validate();
+            INFO(status.get_message());
+            if (!ragged_stats && version >= 92600 && version < 93000) {
+                REQUIRE(status.get_code() == fe::error_code_t::GRAPH_NOT_SUPPORTED);
+                REQUIRE(status.get_message().find(id) != std::string::npos);
+            } else {
+                REQUIRE(status.get_message().find(id) == std::string::npos);
+            }
+        }
+    }
+}
+
 TEST_CASE("Rmsnorm forward without scale", "[graph][rmsnorm][validate]") {
     namespace fe = cudnn_frontend;
 

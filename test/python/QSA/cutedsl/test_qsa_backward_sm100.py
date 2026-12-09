@@ -149,7 +149,7 @@ def test_bitmap_entry_packed_sequences(lengths, h_kv):
     _check(inputs, _bitmap_backward(inputs, _miles_metadata(inputs["topk_idxs"], lengths)))
 
 
-@pytest.mark.parametrize("h_kv, h_q", [(2, None), (1, None), (1, 6)])
+@pytest.mark.parametrize("h_kv, h_q", [(2, None), (1, None), (1, 6), (1, 8), (2, 16)])
 @pytest.mark.parametrize(
     "lengths",
     [
@@ -177,7 +177,7 @@ def test_indexed_entry_packed_sequences(lengths, described, h_kv):
     _check(inputs, _indexed_backward(inputs, inputs["cu_seqlens"] if described else None))
 
 
-SIX_HEADS = [
+PADDED_HEAD_LENGTHS = [
     pytest.param((24000,), marks=pytest.mark.L0),  # dense, query-major pairs and key-major kernels
     pytest.param((3, 2051, 22529), marks=pytest.mark.L1),  # packed, origins off the 4-token grid
     pytest.param((32769,), marks=pytest.mark.L1),  # two KV passes
@@ -185,10 +185,11 @@ SIX_HEADS = [
 
 
 @pytest.mark.parametrize("entry", ["bitmap", "indexed"])
-@pytest.mark.parametrize("lengths", SIX_HEADS)
-def test_six_query_heads_past_the_crossover(lengths, entry):
-    _skip_cu12(1)
-    inputs = _inputs(lengths, 1, seed=sum(lengths), h_q=6)
+@pytest.mark.parametrize("lengths", PADDED_HEAD_LENGTHS)
+@pytest.mark.parametrize("h_q,h_kv", [(6, 1), (8, 1), (16, 2)])
+def test_padded_query_heads_past_the_crossover(lengths, entry, h_q, h_kv):
+    _skip_cu12(h_kv)
+    inputs = _inputs(lengths, h_kv, seed=sum(lengths), h_q=h_q)
     _check(inputs, _entry_backward(entry, inputs, lengths))
 
 

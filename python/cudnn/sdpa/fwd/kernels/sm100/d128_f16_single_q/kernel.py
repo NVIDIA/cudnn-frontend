@@ -140,6 +140,7 @@ from cudnn.frost.tile_dsl.barrier import (
     Scope,
     advance,
     wait,
+    wait_on_dependent_grids,
 )
 from cudnn.frost.tile_dsl.scheduler import (
     Sched,
@@ -601,8 +602,14 @@ def _kernel(
     split_sm_count: cutlass.Int32 = 0,
     split_pitch: cutlass.Int32 = 0,
     split_count: Optional[cute.Tensor] = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     rt_splits = n_splits if RUNTIME_SPLIT else None
+    if cutlass.const_expr(use_pdl):
+        # Programmatic dependent launch: every global access of every role is below this wait (the THD dead-cluster exit
+        # reads lengths a setup launch writes). No explicit release: dependents start when this grid exits, since an
+        # early release in a long persistent primary parks the dependent's CTAs on SMs this grid still needs.
+        wait_on_dependent_grids()
     if cutlass.const_expr(PARAMS.thd_batch_one):
         # Fold the generic batch scan and split-index quotient/remainder.
         # Only the declared batch capacity is fixed; Q/KV lengths stay live.
@@ -3830,6 +3837,7 @@ def _launch(
     split_sm_count=None,
     split_pitch=None,
     split_count=None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """TMA construction and launch for the explicit pointer host entry."""
     B, QH, KH, SQ, SKV, _ = problem_size
@@ -3994,11 +4002,13 @@ def _launch(
         **({"key_mask": key_mask_tensor} if KEY_MASK else {}),
         k_pool=k_tensor if cutlass.const_expr(TMA_GATHER) else None,
         v_pool=v_tensor if cutlass.const_expr(TMA_GATHER) else None,
+        use_pdl=use_pdl,
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
         cluster=(1, 1, 1),
         stream=stream,
+        use_pdl=use_pdl,
     )
 
 
@@ -4052,6 +4062,7 @@ def _host_chain(
     split_sm_count=None,
     split_pitch=None,
     split_count_ptr=None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Bind the shared explicit SDPA ABI and launch the existing decode kernel.
 
@@ -4168,6 +4179,7 @@ def _host_chain(
         split_count=(
             cute.make_tensor(split_count_ptr, cute.make_layout((1,), stride=(1,))) if cutlass.const_expr(DEVICE_SPLIT and split_count_ptr is not None) else None
         ),
+        use_pdl=use_pdl,
     )
 
 
@@ -4214,6 +4226,7 @@ def _host(
     sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]] = None,
     stream: _cuda_driver.CUstream = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """The plain host entry: :func:`_host_chain` without a key mask."""
     _host_chain(
@@ -4258,6 +4271,7 @@ def _host(
         sf_k_strides=sf_k_strides,
         sf_v_strides=sf_v_strides,
         stream=stream,
+        use_pdl=use_pdl,
     )
 
 
@@ -4302,6 +4316,7 @@ def _host_key_mask(
     thd_origin_specs: cutlass.Constexpr = None,
     o_scale: Optional[cutlass.Float32] = None,
     stream: _cuda_driver.CUstream = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """The KEY_MASK host entry: the key_mask pointer (uint32 words) and its (batch, row) element strides follow the
     ragged-Q slots."""
@@ -4345,6 +4360,7 @@ def _host_key_mask(
         stream=stream,
         key_mask_ptr=key_mask_ptr,
         key_mask_strides=key_mask_strides,
+        use_pdl=use_pdl,
     )
 
 
@@ -4448,8 +4464,13 @@ LSE_KINDS = ("token", "head", "padded") if CFG.THD_VARLEN and SPLIT_KV == 1 else
 
 
 @lru_cache(maxsize=None)
-def compile_thd_split(*, has_lse: bool = True, lse_kind: str = "head", paged_hnd: bool = False, has_sink: bool = False, thd_origin_specs=None) -> Callable:
-    """Compile only from plan facts; every token capacity and stride is dynamic."""
+def compile_thd_split(
+    *, has_lse: bool = True, lse_kind: str = "head", paged_hnd: bool = False, has_sink: bool = False, thd_origin_specs=None, use_pdl: bool = False
+) -> Callable:
+    """Compile only from plan facts; every token capacity and stride is dynamic. ``use_pdl`` is declined: the shared
+    packed split host traces its combine without the programmatic-dependent-launch form."""
+    if use_pdl:
+        raise NotImplementedError("use_pdl=True: the packed THD split host carries no programmatic-dependent-launch form; declare use_pdl=False")
     supported_shape = (CFG.TILE_K == CFG.TILE_O == 64) or (
         CFG.TILE_O == 128 and (CFG.TILE_K == 128 or (CFG.TILE_K == 192 and not PAGED_KV and not CFG.PACK_GQA))
     )
@@ -4489,12 +4510,14 @@ def compile(  # noqa: A001
     ragged_i64: bool = False,
     thd_origin_specs=None,
     has_key_mask: bool = False,
+    use_pdl: bool = False,
 ) -> Callable:
     """Compile the shared pointer ABI for dense/paged decode. Shapes and strides
     are runtime arguments; head-dim envelopes, Stats presence, pool layout and the
     ragged-Q offset width (``ragged_i64``: int64 offsets; int32 otherwise -- CFG.RAGGED_Q
     only) are specializations. All stride fakes, including page tables, are Int64. ``has_key_mask`` (APPENDED) binds the
-    key_mask slots through :func:`_host_key_mask` and must agree with the module's KEY_MASK."""
+    key_mask slots through :func:`_host_key_mask` and must agree with the module's KEY_MASK. ``use_pdl`` (APPENDED) launches
+    the kernel as a programmatic dependent of the grid in front of it on the stream."""
     _cache_key = _template_key(globals(), locals(), "compile")
     if has_key_mask != KEY_MASK:
         raise ValueError(f"compile(has_key_mask={has_key_mask}) disagrees with the module's KEY_MASK={KEY_MASK}")
@@ -4582,6 +4605,7 @@ def compile(  # noqa: A001
         ),
         thd_origin_specs=thd_origin_specs,
         o_scale=cutlass.Float32(1.0) if O_SCALE else None,
+        use_pdl=bool(use_pdl),
         # The low-bit scale slots exist on the plain host only (key_mask serves half K/V).
         **(
             {}

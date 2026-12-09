@@ -83,7 +83,7 @@ def check_reference(inputs, actual, backward):
 @pytest.mark.usefixtures("supported_gpu")
 class TestQSA:
     @pytest.mark.L0
-    @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)], ids=["q12-kv1", "q24-kv2", "q6-kv1"])
+    @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1), (8, 1), (16, 2)], ids=["q12-kv1", "q24-kv2", "q6-kv1", "q8-kv1", "q16-kv2"])
     @pytest.mark.parametrize("backward", [False, True], ids=["fprop", "bprop"])
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
     def test_replay(self, heads, backward, dtype):
@@ -94,7 +94,7 @@ class TestQSA:
         assert_bitwise(tensors, before, "inputs changed")
 
     @pytest.mark.L0
-    @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)], ids=["q12-kv1", "q24-kv2", "q6-kv1"])
+    @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1), (8, 1), (16, 2)], ids=["q12-kv1", "q24-kv2", "q6-kv1", "q8-kv1", "q16-kv2"])
     @pytest.mark.parametrize("backward", [False, True], ids=["fprop", "bprop"])
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
     def test_batch_invariance(self, heads, backward, dtype):
@@ -215,6 +215,8 @@ ENGINE_REPLAYS = [
     # a sparse sequence packed between dense ones, origins off the 4-token grid
     pytest.param("indexed", (3, 26633, 2051), 12, 1, id="sparse-packed-indexed-q12-kv1"),
     pytest.param("indexed", (26632,), 24, 2, id="sparse-windows-indexed-q24-kv2"),
+    pytest.param("indexed", (4, 22529), 8, 1, id="sparse-packed-indexed-q8-kv1"),
+    pytest.param("indexed", (4, 22529), 16, 2, id="sparse-packed-indexed-q16-kv2"),
 ]
 
 

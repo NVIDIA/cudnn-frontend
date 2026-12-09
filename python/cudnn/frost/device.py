@@ -69,6 +69,32 @@ def build_scope_device() -> int | None:
     return _build_device.get()
 
 
+# The green-context partition a frost plan will run in (cudnn._device.ExecutionPartition),
+# scoped in by build_partition() from the launch stream. multiprocessor_count and
+# occupancy.max_active_clusters answer for it, so heuristics, placement and
+# occupancy-sized grids size themselves to the partition, not the whole device.
+_build_partition: contextvars.ContextVar = contextvars.ContextVar("cudnn_frost_build_partition", default=None)
+
+
+@contextlib.contextmanager
+def build_partition(partition):
+    """Scope a frost build to ``partition``; ``None`` or a whole-device partition is no scope."""
+    if partition is None or partition.is_whole_device:
+        yield
+        return
+    token = _build_partition.set(partition)
+    try:
+        yield
+    finally:
+        _build_partition.reset(token)
+
+
+def build_scope_partition(device: int):
+    """The partition a surrounding ``build_partition()`` scoped for ``device``, else ``None``."""
+    partition = _build_partition.get()
+    return partition if partition is not None and partition.device == int(device) else None
+
+
 def ambient_device() -> int:
     """The live CUDA device, IGNORING any ``build_device()`` scope — the device
     cuDNN's backend and cutedsl's compile-target auto-detect actually see.
@@ -183,7 +209,9 @@ def compute_capability(device: int) -> tuple[int, int]:
 
 
 def multiprocessor_count(device: int) -> int:
-    return device_info(device).sm_count
+    """SMs a frost plan on ``device`` may use: the scoped green-context partition's, else the device's."""
+    partition = build_scope_partition(device)
+    return partition.sm_count if partition is not None else device_info(device).sm_count
 
 
 def shared_memory_per_block_optin(device: int) -> int:

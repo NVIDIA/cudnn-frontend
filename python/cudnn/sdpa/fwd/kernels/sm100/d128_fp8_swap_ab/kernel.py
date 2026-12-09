@@ -962,6 +962,9 @@ def _kernel(
     rz = release_zero(rz_arg)
     # The following combine owns the reduction; one producer initializes it.
     if cutlass.const_expr(SPLIT_KV > 1 and amax_o_tensor is not None):
+        if cutlass.const_expr(use_pdl):
+            # The store would race a predecessor still reading Amax.
+            wait_on_dependent_grids()
         _initialize_split_amax(amax_o_tensor)
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     tidx, _, _ = cute.arch.thread_idx()

@@ -454,7 +454,7 @@ def create_container_and_page_table(tensor, block_size, seq_lens=None, layout="h
 
     padding_seq = (blocks_per_batch * block_size) - S
     if padding_seq > 0:
-        zeros = torch.zeros(B,H,padding_seq,D, device='cuda', dtype=tensor.dtype)
+        zeros = torch.zeros(B,H,padding_seq,D, device=tensor.device, dtype=tensor.dtype)
         cat_tensor = torch.cat((tensor, zeros), axis = 2)
     else:
         cat_tensor = tensor
@@ -487,7 +487,7 @@ def create_container_and_page_table(tensor, block_size, seq_lens=None, layout="h
     # which is what every framework hands cuDNN (FlashInfer, vLLM, SGLang,
     # Megatron/TE, PyTorch all keep [B, max_pages] int32 row-major).
     table_size = math.ceil(S/block_size)
-    page_table = torch.arange(B*table_size, device='cuda', dtype=torch.int32).reshape(table_size, B).t().contiguous().reshape(B, 1, table_size, 1)
+    page_table = torch.arange(B*table_size, device=tensor.device, dtype=torch.int32).reshape(table_size, B).t().contiguous().reshape(B, 1, table_size, 1)
 
     return(reshaped, page_table)
 
