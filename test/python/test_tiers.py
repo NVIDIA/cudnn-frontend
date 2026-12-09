@@ -31,6 +31,8 @@ def _ids(name):
 def _collect_run(args, env=None, ok=(0,)):
     """A child pytest collect-only run for ``args`` (from test/python, addopts cleared, no cache; a fresh test run of its own)."""
     child_env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_XDIST_") and k != "CUDNN_TEST_RUN_ID"}
+    # The tier tests enumerate every listed ID, including host checks owned by other CI lanes.
+    child_env.pop("EXPECTED_COMPUTE_CAP", None)
     child_env.update(env or {})
     cmd = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-o", "addopts=", "-p", "no:cacheprovider", *args]
     done = subprocess.run(cmd, cwd=_HERE, env=child_env, capture_output=True, text=True, timeout=1800)

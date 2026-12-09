@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 from contextlib import contextmanager
+from typing import NamedTuple
 
 from . import _pybind_module
 
@@ -263,6 +264,61 @@ class DeviceInfo:
 
     def __repr__(self) -> str:
         return f"DeviceInfo(cuda:{self.ordinal})"
+
+
+# Green contexts and cuCtxGetDevResource first ship in the CUDA 12.4 driver.
+_GREEN_CONTEXT_DRIVER_VERSION = 12040
+
+
+@functools.lru_cache(maxsize=None)
+def _has_green_contexts() -> bool:
+    """The bindings expose cuCtxGetDevResource and the loaded driver is new enough to serve it."""
+    drv = _driver()
+    if drv is None or not hasattr(drv, "cuCtxGetDevResource"):
+        return False
+    err, version = drv.cuDriverGetVersion()
+    return int(err) == 0 and int(version) >= _GREEN_CONTEXT_DRIVER_VERSION
+
+
+class ExecutionPartition(NamedTuple):
+    """The SMs work launched in ``context`` may use on ``device``: a green context's partition, or the
+    whole device. ``context`` is the ``CUcontext`` (None for the whole device)."""
+
+    device: int
+    context: object
+    sm_count: int
+
+    @property
+    def is_whole_device(self) -> bool:
+        return self.sm_count >= device_info(self.device).sm_count
+
+
+def execution_partition(stream, device: int) -> ExecutionPartition:
+    """The partition work launched on ``stream`` runs in: a real stream's own context, else the calling
+    thread's current context when it is on ``device``. Not cached: a destroyed green context's handle
+    can be reused by one with other SMs, and this is a plan-time query."""
+    device = int(device)
+    whole = ExecutionPartition(device, None, device_info(device).sm_count)
+    drv = _driver()
+    if drv is None or not _has_green_contexts():
+        return whole
+    stream = 0 if stream is None else int(stream)
+    if stream not in _default_streams():
+        err, ctx = drv.cuStreamGetCtx(stream)
+    else:
+        err, ctx = drv.cuCtxGetCurrent()
+        if int(err) == 0 and int(ctx) and int(_ck(*drv.cuCtxGetDevice())) != device:
+            return whole
+    if int(err) != 0 or not int(ctx):
+        return whole
+    try:
+        err, resource = drv.cuCtxGetDevResource(ctx, drv.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM)
+    except RuntimeError:  # the bindings know the entry point but the loaded driver lacks it
+        return whole
+    if int(err) != 0:
+        return whole
+    count = int(resource.sm.smCount)
+    return whole if count >= whole.sm_count else ExecutionPartition(device, ctx, count)
 
 
 @functools.lru_cache(maxsize=None)

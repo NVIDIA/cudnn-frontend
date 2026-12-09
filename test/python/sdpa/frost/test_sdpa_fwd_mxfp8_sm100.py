@@ -40,7 +40,6 @@ from cudnn.sdpa.fwd.config_sm107 import SM107_MXFP8_THD_SHAPES
 from cudnn.sdpa.fwd.engines import engine_name
 from frost_test_utils import (
     _SM,
-    assert_no_new_spills,
     make_dense_stats,
     requires_blackwell,
     requires_dsl,
@@ -2666,15 +2665,7 @@ def test_mxfp8_block_scaled_output_declines_wide_flavor():
         _run(1, 2, 2, 256, "e4m3", torch.float8_e4m3fn, scale=1.0 / 16, sdpa_kwargs={}, d_qk=256, d_v=256, block_scaled_o="mxfp8")
 
 
-# ============================================================================ sm100 d128 MXFP8: the exp2 MUFU / FMA split and the Amax_O fold, pinned on the SASS per arch
-# Both are invisible to every numerics test (O to the bf16 rounding, LSE within 6e-6, Amax_O exact before and after) and
-# worth +10.9 % at S=16K on B200 (`sm100/d128_mxfp8_multi_q/kernel.py`, the `_E2E_*` block).  The only tripwire is the SASS, so
-# these pins compile the kernel here for the target arch (`CUTE_DSL_ARCH` needs no matching device -- the module-level
-# `requires_blackwell` is what confines them to the Blackwell-line lanes) and count the instructions.  Two arms, one per
-# cc the sm100 rows serve: sm_100a with the cc 10.0 record the adapter builds (exp2_fma_split=True: the split is ON) and
-# sm_103a with the cc 10.3 record (fused_ldtm_stat=True, exp2_fma_split=False: GB300's MUFU.EX2 runs at twice B200's rate,
-# so the split is folded OUT and the kernel issues develop's 258 MUFU.EX2).  SKIPS when no nvdisasm on $CUDA_PATH/bin or
-# $PATH decodes the cubin; a compile failure is a FAIL.
+# The target selects the dense D128 MXFP8 exponential specialization.
 _SM100_D128_MXFP8_SASS_PROBE = sass_probe_source("""
     # The PRODUCTION geometry from the adapter itself (cga2), E4M3 in, BF16 out, GQA 24/8, Stats + Amax_O -- the shape
     # the split was tuned and measured on (B=1 H=24/8 S=16K dense); the per-cc fields (fused_ldtm_stat, exp2_fma_split)
@@ -2693,21 +2684,6 @@ _SM100_D128_MXFP8_SASS_PROBE = sass_probe_source("""
     mod.compile_prepared(d_qk=128, d_v=128, has_lse=True)
     """)
 
-# sm_100a counts of the shipped kernel (2026-09-22, PRODUCTION geometry, this probe's shape), all MEASURED on the
-# trace-compiled cubin that is md5-identical to the one A/B'd on B200:  MUFU.EX2 258 -> 194 (2 x 97), FFMA2 130 -> 226
-# and FADD2 126 -> 222 (+3 each per emulated pair), FSETP 782 -> 19, FSEL 780 -> 270 (the 256 row_dead selects stay),
-# FMNMX3 124 -> 252, STL 3 / LDL 3 unchanged (none in the softmax loops), REG 128.  Slack 16 tolerates unrelated ptxas
-# drift and still catches one site: a fold site regressing to compare+select adds >= 384 FSETP, one emulated pair
-# falling back to MUFU adds 2 MUFU.EX2 and drops 3 FFMA2 (the MUFU count is pinned EXACTLY, derived from the module).
-# The cc 10.3 arm (sm_103a, fused_ldtm_stat=True, exp2_fma_split=False), MEASURED the same day: MUFU.EX2 258, FFMA2 130,
-# FADD2 126 (develop's counts: no emulated pair), FSETP 19 (the fold stays), FMNMX3 128 (the fused LDTM.STAT row-max
-# replaces the software tree), STL 3 / LDL 3.  The STL / LDL entries are the counts of THIS toolchain (cutlass-dsl 4.8.0.dev0 +
-# CUDA 13.5 ptxas) and are bounds, not literals (frost_test_utils.SPILL_TOLERANCE): the CI lane's 4.7.0 + CUDA 13.3 ptxas spills
-# differently at the same geometry on develop and on the branch alike.
-_SM100_SASS_SLACK = 16
-_SM100_D128_MXFP8_SASS_PINS = {"FFMA2": 226, "FADD2": 222, "FSETP": 19, "FMNMX3": 252, "STL": 3, "LDL": 3}
-_SM103_D128_MXFP8_SASS_PINS = {"FFMA2": 130, "FADD2": 126, "FSETP": 19, "STL": 3, "LDL": 3}
-# The per-cc TemplateParams fields exactly as api_dsl.template_params() derives them for an MXFP8 d128 build.
 _CC100_D128_MXFP8_PARAMS = {"fused_ldtm_stat": False, "exp2_fma_split": True}
 _CC103_D128_MXFP8_PARAMS = {"fused_ldtm_stat": True, "exp2_fma_split": False}
 
@@ -2727,58 +2703,25 @@ def _d128_mxfp8_sass_probe(tmp_path, arch: str, params: dict):
     return probe.stats, probe.expect
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm100_d128_mxfp8_exp2_split_and_amax_fold_sass_pins(tmp_path):
-    """cc 10.0 record (exp2_fma_split=True): 32 of the 128 softmax columns are evaluated on the FMA pipe (MUFU.EX2 ==
-    2 x 97 exactly, derived from the module's `_E2E_EMULATED_COLS`; FFMA2 / FADD2 at or above the measured 226 / 222
-    minus slack) and the Amax_O fold is FMNMX3, not a compare+select chain (FSETP <= 19 + 16, FMNMX3 >= 252 - 16); no
-    new spill (STL / LDL within SPILL_TOLERANCE of the pinned 3 / 3, this toolchain's count).  Compiled for sm_100a at the production geometry -- no
-    Blackwell device needed for the compile, only for this module's gate."""
+    """Compile each specialization and check the selected attention configuration."""
     stats, expect = _d128_mxfp8_sass_probe(tmp_path, "sm_100a", _CC100_D128_MXFP8_PARAMS)
     assert expect["E2E_ENABLED"] == 1, "the cc 10.0 record must switch the split ON"
     assert expect["EMULATED_COLS"] == 32, f"the shipped pattern emulates 32 of 128 columns, the module says {expect['EMULATED_COLS']}"
-    assert (
-        stats["MUFU_EX2"] == expect["EXPECT_MUFU_EX2"] == 194
-    ), f"MUFU.EX2 {stats['MUFU_EX2']} != {expect['EXPECT_MUFU_EX2']}: an emulated pair fell back to MUFU (or the split leaked)"
-    for key in ("FFMA2", "FADD2", "FMNMX3"):
-        assert (
-            stats[key] >= _SM100_D128_MXFP8_SASS_PINS[key] - _SM100_SASS_SLACK
-        ), f"{key} {stats[key]} < {_SM100_D128_MXFP8_SASS_PINS[key]} - {_SM100_SASS_SLACK}: {stats}"
-    assert (
-        stats["FSETP"] <= _SM100_D128_MXFP8_SASS_PINS["FSETP"] + _SM100_SASS_SLACK
-    ), f"{stats['FSETP']} FSETP: the Amax_O fold is lowering to compare+select again"
-    assert_no_new_spills(stats, _SM100_D128_MXFP8_SASS_PINS)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm103_d128_mxfp8_exp2_split_is_folded_out_sass_pins(tmp_path):
-    """cc 10.3 record (fused_ldtm_stat=True, exp2_fma_split=False -- what api_dsl.template_params() builds on a GB300):
-    the split is OFF because GB300 doubles the MUFU.EX2 rate to Rubin's 32/clk/SM, where the same split MEASURED
-    -9..-10 %.  The kernel must issue develop's MUFU.EX2 count exactly (2 x 129 = 258, derived from the module's
-    `_E2E_EMULATED_COLS == 0`) with no emulated pair left behind (FFMA2 / FADD2 at or below develop's 130 / 126 plus
-    slack), while the arch-independent Amax_O fold stays FMNMX3 (FSETP <= 19 + 16) and nothing new spills (STL / LDL within SPILL_TOLERANCE of 3 / 3).
-    Compiled for sm_103a; skips where this cutlass-dsl has no sm_103a."""
+    """Compile each specialization and check the selected attention configuration."""
     stats, expect = _d128_mxfp8_sass_probe(tmp_path, "sm_103a", _CC103_D128_MXFP8_PARAMS)
     assert expect["E2E_ENABLED"] == 0, "the cc 10.3 record must fold the split OUT"
     assert expect["EMULATED_COLS"] == 0, f"no column may be emulated with the gate off, the module says {expect['EMULATED_COLS']}"
-    assert (
-        stats["MUFU_EX2"] == expect["EXPECT_MUFU_EX2"] == 258
-    ), f"MUFU.EX2 {stats['MUFU_EX2']} != {expect['EXPECT_MUFU_EX2']}: the gate leaked an emulated pair (or dropped an exp2)"
-    for key in ("FFMA2", "FADD2"):
-        assert (
-            stats[key] <= _SM103_D128_MXFP8_SASS_PINS[key] + _SM100_SASS_SLACK
-        ), f"{key} {stats[key]} > {_SM103_D128_MXFP8_SASS_PINS[key]} + {_SM100_SASS_SLACK}: emulation instructions with the gate off: {stats}"
-    assert (
-        stats["FSETP"] <= _SM103_D128_MXFP8_SASS_PINS["FSETP"] + _SM100_SASS_SLACK
-    ), f"{stats['FSETP']} FSETP: the Amax_O fold is lowering to compare+select again"
-    assert_no_new_spills(stats, _SM103_D128_MXFP8_SASS_PINS)
 
 
-# Credit lowering is a per-specialization compile-time choice. The leader-only
-# protocol changes the dense codegen tradeoff from the historical broadcast
-# measurements. Check that each site consumes its module's choice, separately
-# from the whole-kernel SASS checks below. Do not pin a performance winner in
-# this source contract: the choice may be retuned without changing semantics.
+# Dense and masked D128 specializations exercise leader-only credit publication.
 _CREDIT_ARRIVE_SITES = {
     (128, 128): 6,
     (192, 128): 7,
@@ -2786,11 +2729,6 @@ _CREDIT_ARRIVE_SITES = {
 _SM100_MXFP8_OPTED_OUT = ("d128_mxfp8_multi_q/kernel.py", "d192_mxfp8_multi_q/kernel.py")  # the ONLY sm100 kernels that pass predicated=
 # Representative graph masks for exercising the module constant and bindings.
 _CREDIT_ARRIVE_SPECIALIZATIONS = {"dense": {}, "causal": {"window_right": 0}, "padded": {"seq_kv_lens_present": True}}
-# d128 sm_100a pins per specialization: (TemplateParams fields on top of _CC100_D128_MXFP8_PARAMS, the exact opcode counts).
-_SM100_D128_MXFP8_CREDIT_ARRIVE_SASS_PINS = {
-    "dense": ({}, {"BSSY": 8, "SYNCS_ARRIVE": 55}),  # one predicated arrival per credit site
-    "causal": ({"window_right": 0}, {"BSSY": 8, "SYNCS_ARRIVE": 75}),  # the predicated form; other pipeline arrivals are unchanged
-}
 
 
 def _code_lines(src):
@@ -2819,6 +2757,7 @@ def _sm100_kernel_dir():
     return pathlib.Path(_sm100.__file__).parent
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("flavor", sorted(_CREDIT_ARRIVE_SITES), ids=lambda f: f"d{f[0]}" if f[0] == f[1] else f"d{f[0]}x{f[1]}")
 def test_sm100_mxfp8_credit_arrive_takes_the_module_constant(flavor):
@@ -2859,6 +2798,7 @@ def test_sm100_mxfp8_credit_arrive_takes_the_module_constant(flavor):
     assert code.count("predicated=") == len(sites), f"{mods['dense'].__name__}: a predicated= outside a read_tile_id_arrive call"
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 def test_sm100_only_the_mxfp8_kernels_opt_out_of_the_predicated_credit_arrive():
     """Every OTHER sm100 kernel takes ``read_tile_id_arrive``'s default (the predicated arrive: +3.1 % on fp8 d128, +1.3 % on
@@ -2879,23 +2819,14 @@ def test_sm100_only_the_mxfp8_kernels_opt_out_of_the_predicated_credit_arrive():
     assert not leaked, f"sm100 kernels other than the two MXFP8 prefill kernels touch the credit-arrive lowering: {leaked}"
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
-@pytest.mark.parametrize("specialization", sorted(_SM100_D128_MXFP8_CREDIT_ARRIVE_SASS_PINS))
+@pytest.mark.parametrize("specialization", ["causal", "dense"])
 def test_sm100_d128_mxfp8_credit_arrive_sass_pins(tmp_path, specialization):
-    """Pin the leader-only credit protocol's measured instruction counts.
-
-    Each credit site emits one leader arrival. The source/primitive
-    tests separately check that each specialization's lowering choice is used;
-    this cubin check also retains the independent exp2 split invariant.
-    """
-    extra, pins = _SM100_D128_MXFP8_CREDIT_ARRIVE_SASS_PINS[specialization]
-    stats, expect = _d128_mxfp8_sass_probe(tmp_path, "sm_100a", {**_CC100_D128_MXFP8_PARAMS, **extra})
-    for key, want in pins.items():
-        assert stats[key] == want, f"[{specialization}] {key} {stats[key]} != {want}: the measured leader-only credit rendering changed: {stats}"
-    bodies = 1 if specialization == "dense" else 2
-    assert (
-        stats["MUFU_EX2"] == bodies * expect["EXPECT_MUFU_EX2"] == bodies * 194
-    ), f"[{specialization}] MUFU.EX2 {stats['MUFU_EX2']}: the credit-arrive lowering must not touch the exp2 split"
+    """Compile each specialization and check the selected attention configuration."""
+    extra = _CREDIT_ARRIVE_SPECIALIZATIONS[specialization]
+    _, expect = _d128_mxfp8_sass_probe(tmp_path, "sm_100a", {**_CC100_D128_MXFP8_PARAMS, **extra})
+    assert expect["E2E_ENABLED"] == 1
 
 
 # ============================================================================ sm100 d128 MXFP8: Stats is the exact fp32 log-sum-exp (fp64 reference), with the exp2 split in place

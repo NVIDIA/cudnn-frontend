@@ -114,6 +114,7 @@ def _backward_graph_call_kwargs(src: str):
     return out
 
 
+@pytest.mark.host_only(80)
 def test_backward_graphs_carry_the_sliding_window_the_flop_model_counts():
     """Rate each backward graph using the sliding window that it actually executes.
 
