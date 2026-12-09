@@ -2008,7 +2008,7 @@ def compile(  # noqa: A001
     if not prepared or any(st is not None for st in (q_stride, k_stride, v_stride, o_stride)):
         raise ValueError("SM120 tensor compilation was retired; bind runtime strides through the prepared pointer entry")
     if PARAMS.page_size and not paged_head_dims_supported(d_qk, d_v):
-        raise NotImplementedError("SM120 paged KV requires head dims divisible by 8 through 128")
+        raise NotImplementedError("SM120 paged KV requires head dims divisible by 8 through 256")
     if bias_dtype is not None and (
         (d_qk, d_v) != (128, 128) or PARAMS.thd_varlen or PARAMS.page_size or PARAMS.pack_gqa or PARAMS.split_kv != 1 or thd_origin_specs is not None
     ):

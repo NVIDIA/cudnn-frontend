@@ -202,6 +202,7 @@ from cudnn.sdpa.fwd.config_sm107 import (
     supports_native_d128_single_q,
 )
 from cudnn.sdpa.fwd.config_sm120 import (
+    D256_FLAVOR as _SM120_D256_FLAVOR,
     D512_FLAVOR,
     WIDE_F16_FLAVORS,
     GENERAL_HEAD_TILE_MAX as _SM120_GENERAL_HEAD_TILE_MAX,
@@ -823,13 +824,25 @@ def _sm90_d128_tile_mismatch(facts: "ga.SdpaGraphFacts", knobs: "SdpaFwdKnobs") 
     refusal with the knobs' split and packing (config_sm90.d128_graph_decline: config_sm90.d128_decline's exact
     (128, 128) head dims and nothing in config_sm90.D128_NOT_SERVED, then the row's S_q == 1 and unpadded bottom-right
     S_q > S_kv declines)."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_FLAVOR, D192_128_FLAVOR, FLAVOR_TILES, d128_graph_decline, d192_128_graph_decline
+    from cudnn.sdpa.fwd.config_sm90 import (
+        D128_FLAVOR,
+        D192_128_FLAVOR,
+        FLAVOR_TILES,
+        MULTI_Q_GEOMETRY,
+        d128_graph_decline,
+        d192_128_graph_decline,
+        multi_q_graph_decline,
+    )
 
-    d192 = (facts.d_qk, facts.d_v) == D192_128_FLAVOR
-    tile_m, tile_n = FLAVOR_TILES[D192_128_FLAVOR if d192 else D128_FLAVOR]
+    shape = (facts.d_qk, facts.d_v)
+    d192 = shape == D192_128_FLAVOR
+    wide = shape in MULTI_Q_GEOMETRY and shape != D128_FLAVOR
+    tile_m, tile_n = FLAVOR_TILES[shape if d192 or wide else D128_FLAVOR]
     if knobs.tile_m not in (None, tile_m) or knobs.tile_n not in (None, tile_n):
-        return f"SM90's {'D192/V128' if d192 else 'D128'} template runs a {tile_m} x {tile_n} tile; requested tile_m={knobs.tile_m}/tile_n={knobs.tile_n}"
-    return (d192_128_graph_decline if d192 else d128_graph_decline)(facts, pack_gqa=knobs.pack_gqa is True, split_kv=knobs.split_kv or 1)
+        name = "D192/V128" if d192 else f"D{shape[0]} multi-Q" if wide else "D128"
+        return f"SM90's {name} template runs a {tile_m} x {tile_n} tile; requested tile_m={knobs.tile_m}/tile_n={knobs.tile_n}"
+    decline = d192_128_graph_decline if d192 else multi_q_graph_decline if wide else d128_graph_decline
+    return decline(facts, pack_gqa=knobs.pack_gqa is True, split_kv=knobs.split_kv or 1)
 
 
 def _has_kv_descale(facts: "ga.SdpaGraphFacts") -> bool:
@@ -862,7 +875,7 @@ def _mixed_fp8_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> boo
             or (
                 capabilities.sm_lo == 120
                 and _selected_d_shape(capabilities, facts) in capabilities.mixed_fp8_kv_d_shapes
-                and _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, decode=True, d512=True, d576=True)
+                and _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, d512=True, d576=True)
             )
         )
     )
@@ -1214,11 +1227,11 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
         return "prepared FP8 serves SM100, SM107 or SM120 scalar-scaled outputs"
     if capabilities.sm_lo == 120 and facts.has_paged_kv:
         if facts.thd and (facts.is_fp8 or facts.is_mxfp8 or capabilities.is_fp8 or not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v)):
-            return "SM120 THD queries over paged KV are served by the FP16/BF16 general tile with head dims through 128, divisible by 8"
+            return "SM120 THD queries over paged KV are served by the FP16/BF16 prefill tiles with head dims through 256, divisible by 8"
         if (
             facts.is_mxfp8
             or (facts.is_fp8 and not (capabilities.is_fp8 and capabilities.paged_kv))
-            or not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, decode=True, d512=True, d576=True)
+            or not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, d512=True, d576=True)
         ):
             return "SM120 paged KV requires FP16/BF16 or per-tensor FP8 dense Q with head dims through 256 or D512/D576-V512 wide envelopes, divisible by 8"
     if facts.has_bias and capabilities.sm_lo == 120 and facts.shape_overrides:
@@ -3203,13 +3216,14 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 and _selected_d_shape(capabilities, facts, knobs) not in WIDE_F16_FLAVORS
             ):
                 return "SM120 paged KV split requires a decode tile (tile_m=16 or 32) or a D512/D576 tile"
+            # The D256 template pages through TMA boxes, which cannot widen FP8 pages.
             if (
                 knobs is not None
-                and not capabilities.is_fp8
+                and _mixed_fp8_kv(capabilities, facts)
                 and knobs.tile_m not in (16, 32)
-                and not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, d512=True, d576=True)
+                and _selected_d_shape(capabilities, facts, knobs) == _SM120_D256_FLAVOR
             ):
-                return "SM120 paged KV head dims above 128 require a decode tile (tile_m=16 or 32) or a D512/D576 tile"
+                return "SM120 mixed FP8 paged KV on the D256 template requires a decode tile (tile_m=16 or 32)"
         if not capabilities.independent_paged_pool_counts and facts.paged_pool_counts[0] != facts.paged_pool_counts[1]:
             return "this engine requires equal K/V page-pool capacities"
         # The paged PREFILL pipeline on cc 10.7 is qualified for THD queries (with or without an
@@ -4255,7 +4269,10 @@ def _sm107_bi_spec():
         implementation=_sm107_bi_owner.NAME,
         d_shapes=bi_shapes,
         d_pad_multiple=0,  # exact D64 and D128, no envelope
-        mixed_fp8_kv_d_shapes=frozenset(),
+        # The SM100 body's FP8 K/V path, widened exactly into the half KV ring, with per-tensor descales. NVFP4 and
+        # per-(token, KV head) scales stay SM100 / SM103: their native binders and adapter checks are not open on SM107.
+        mixed_fp8_kv_d_shapes=bi_shapes,
+        kv_descales=frozenset({"tensor"}),
         # The shared body's bias / KV-mask arms are excluded by its own owner, keyed on its name; the class has neither.
         bias=False,
         kv_mask=False,
@@ -4952,8 +4969,8 @@ def _sm107_small_fp8_specs():
         base,
         implementation=_sm107_swap_fp8_owner.NAME,
         d_shapes=shapes,
-        paged_kv=False,
-        paged_d_shapes=frozenset(),
+        paged_kv=True,
+        paged_d_shapes=d128,
         thd=False,
         thd_padded_stats=False,
         thd_d_shapes=frozenset(),
@@ -6007,7 +6024,8 @@ def lower_dsl_prefill(
             cluster_m=getattr(cfg, "CGA_M", 1),
             scheduler=getattr(cfg, "SCHEDULER_POLICY", SCHED_NATURAL),
             pack_group=getattr(cfg, "PACK_G", cfg.QH_PER_KH if cfg.PACK_GQA else 1),
-            split_kv=cfg.SPLIT_KV,
+            # a runtime-split kernel carries a canonical count; the plan's count is the launch argument
+            split_kv=knobs.split_kv if getattr(params, "runtime_split", False) else cfg.SPLIT_KV,
             # whether the split's partials are reduced inside the launch (one launch) or by the separate pass
             cluster_reduce=bool(getattr(api, "_cluster_combine", False)),
         )
@@ -6020,7 +6038,8 @@ def lower_dsl_prefill(
             or (hasattr(selected_kernel, "cta_group") and implementation_config["cta_group"] != selected_kernel.cta_group)
             or (hasattr(selected_kernel, "cluster_m") and implementation_config["cluster_m"] != selected_kernel.cluster_m)
             or implementation_config["scheduler"] != knobs.sched_policy
-            or params.split_kv != knobs.split_kv
+            or (params.split_kv > 1) != ((knobs.split_kv or 1) > 1)
+            or (not getattr(params, "runtime_split", False) and params.split_kv != knobs.split_kv)
             or bool(params.pack_gqa) != bool(knobs.pack_gqa)
             or (reduce_by_knob and implementation_config["cluster_reduce"] != bool(knobs.cluster_reduce))
         ):
@@ -6608,7 +6627,7 @@ def _sm90_specs():
     from .kernels.sm90.f16_three_wg.host import lower as three_wg_lower
     from .kernels.sm90.d128_f16_multi_q.host import lower as d128_lower
     from .kernels.sm90.d192x128_f16_multi_q.host import lower as d192_128_lower
-    from cudnn.sdpa.fwd.config_sm90 import D192_128_FLAVOR
+    from cudnn.sdpa.fwd.config_sm90 import D192_128_FLAVOR, MULTI_Q_GEOMETRY
 
     legacy = _sm90_spec().capabilities
     specs = []
@@ -6640,13 +6659,19 @@ def _sm90_specs():
             dim = 64 if owner is _sm90_d64_owner else 128
             shape = (192, 128) if owner is _sm90_d192_128_owner else (dim, dim)
             tile_m, tile_n = (_sm90_d192_128_owner.QUERY_TILE, _sm90_d192_128_owner.KV_TILE) if owner is _sm90_d192_128_owner else (dim, dim)
+            shapes, tiles_n = frozenset({shape}), ()
+            if owner is _sm90_d128_owner:
+                # The multi-Q body's wide geometries, each on its own KV tile (config_sm90.MULTI_Q_GEOMETRY).
+                shapes = frozenset(MULTI_Q_GEOMETRY)
+                tiles_n = tuple((key, frozenset({geometry[0]})) for key, geometry in sorted(MULTI_Q_GEOMETRY.items()))
             capabilities = replace(
                 capabilities,
-                d_shapes=frozenset({shape}),
+                d_shapes=shapes,
                 d_pad_multiple=0,
                 d_envelope_floors=(),
                 tile_ms=frozenset({tile_m}),
-                tile_ns=frozenset({tile_n}),
+                tile_ns=frozenset({tile_n} | {geometry[0] for geometry in MULTI_Q_GEOMETRY.values()} if owner is _sm90_d128_owner else {tile_n}),
+                tile_ns_by_d_shape=tiles_n,
                 pack_gqa_partial_d_shapes=None,
                 pack_gqas=frozenset({False}),
                 split_kv_supported=False,

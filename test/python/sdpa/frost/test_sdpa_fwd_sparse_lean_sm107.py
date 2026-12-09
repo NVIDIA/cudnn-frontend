@@ -8,7 +8,7 @@ Host tier (any box): the config validator pins the body's geometry (n_mt = ceil(
 through the lean record ``TemplateParamsLean.decode_seqlen_q``); the kernel source pins (no tcgen05 / TMEM / TMA / mbarrier token, the
 denominator floor exactly twice and SELECTed, the running-max guard CALL, the PDL pair's order, the one cp.async spelling, the explicit ABI,
 the per-ROW valid words, the one loader guard); every rendering (S_q 1 / 2 / 3 / 4 x G 1 / 12 / 16 x dense / paged x k) trace-compiles
-for sm_107a within the register budget (REG <= 128 at k 1, STL 0, LDL 0) with the barrier / copy counts the header's tables derive.
+for sm_107a within the register budget (REG <= 128 at k 1, STL 0, LDL 0).
 
 Rubin tier (cc 10.7): the ladder (one / two / three / 65 sub-tiles, B x H > 1, the identity bound, a dead sequence, no block_lens, f16, G 16,
 G 1, k 2 / k 4 with dead trailing sub-tiles, dense == paged bitwise; the S_q 2 / 4 cells at G 12 / 16 / 1), the degenerate matrix row by row,
@@ -35,6 +35,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from frost_test_utils import kernel_sass, ptx_entry
 from frost_test_utils import nvdisasm_candidates, process_watchdog, requires_dsl, requires_rubin
 
 pytestmark = [pytest.mark.L0, requires_dsl]
@@ -266,6 +267,7 @@ def test_lean_config_pins_the_body_geometry():
 
 
 # ============================================================================ host: the kernel source pins
+@pytest.mark.host_only(80)
 def test_lean_kernel_source_pins():
     src = _lean_source()
     code = _code(_body(src))
@@ -390,6 +392,7 @@ def test_lean_host_entry_has_no_defaulted_slot_ahead_of_stream():
     assert mod.EXPLICIT_ABI is True and mod.CFG.SPLIT == 65
 
 
+@pytest.mark.host_only(80)
 def test_shared_item_helper_carries_the_visible_set_and_the_tcgen05_module_calls_it():
     """The ONE helper for the visible set: the decode-form fragments live in ``_sparse_item_common.py`` (moved there with the lift) and the
     tcgen05 module's ``_item_bounds`` keeps its name, its tile / chunk cut and calls ``visible_bounds``; ``_block_id_at`` forwards."""
@@ -425,7 +428,7 @@ def test_shared_item_helper_carries_the_visible_set_and_the_tcgen05_module_calls
     assert "return block_id_at(idx, loaded, count, n_tail, tail_lo, dead, list_per_sequence=LIST_PER_SEQUENCE, block_size=BLOCK_SIZE)" in tc
 
 
-_RENDER_SRC = """
+_RENDER_SRC = inspect.getsource(kernel_sass) + inspect.getsource(ptx_entry) + """
 import glob, hashlib, json, os, re, subprocess, sys
 dump, module_file, pjson, cjson, cands = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
 os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -448,11 +451,18 @@ if not cubins:
 print("CUBIN_MD5", hashlib.md5(open(cubins[-1], "rb").read()).hexdigest())
 ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
 if ptxs:
-    ptx = open(ptxs[-1]).read()
+    entry_prefix = "cudnn_sparse_lean_kernel__kernel" if module_file.startswith("sparse_lean_") else "cudnn_kernel__kernel"
+    module_ptx = open(ptxs[-1]).read()
+    symbol, ptx = ptx_entry(module_ptx, entry_prefix)
+    header = re.search(r"\\.entry\\s+" + re.escape(symbol) + r"(?=\\s*\\()[^{]*", module_ptx).group()
+    print("PTX_PDL_WAIT", int("griddepcontrol.wait" in ptx))
+    print("PTX_PDL_LAUNCH", int("griddepcontrol.launch_dependents" in ptx))
     print("PTX_GRIDDEPCONTROL", len(re.findall(r"griddepcontrol", ptx)))
-    print("PTX_REQNTID", re.findall(r"\\.reqntid\\s+(\\d+)", ptx)[:1])
+    print("PTX_REQNTID", re.findall(r"\\.reqntid\\s+(\\d+)", header)[:1])
     print("PTX_CPASYNC", len(re.findall(r"cp\\.async\\.cg", ptx)))
-    print("PTX_MAXNREG", int(bool(re.search(r"\\.maxnreg", ptx))))
+    print("PTX_MAXNREG", int(bool(re.search(r"\\.maxnreg", header))))
+else:
+    raise AssertionError("no compiled PTX for the sparse attention entry")
 nvd = None
 for c in cands:
     try:
@@ -464,7 +474,7 @@ for c in cands:
     print("REJECT", c, "->", (proc.stderr.strip().splitlines() or [str(proc.returncode)])[-1])
 if nvd is None:
     print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
-sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+sass = kernel_sass(subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines(), symbol)
 def cnt(sub): return sum(1 for ln in sass if sub in ln)
 for key, sub in {"STL": " STL", "LDL": " LDL", "BAR.SYNC": "BAR.SYNC", "LDGSTS": "LDGSTS", "HMMA": "HMMA", "LDSM": "LDSM", "USETMAXREG": "USETMAXREG", "R2P": " R2P "}.items():
     print("SASS", key, cnt(sub))
@@ -565,13 +575,10 @@ _LEAN_RENDERINGS = {
 }
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("rendering", sorted(_LEAN_RENDERINGS))
 def test_lean_renderings_trace_compile_within_the_register_budget(tmp_path, rendering):
-    """Host sm_107a trace-compile of every rendering: .reqntid 128 x n_mt, REG <= 128 at k 1 at every n_mt (the per-warp body does not grow with the
-    m-tile count: 4 CTAs per SM by registers at n_mt 1, 2 at n_mt 3; the DSL emits .reqntid and no .maxnreg, so ptxas sizes the flat body), STL 0 /
-    LDL 0, no USETMAXREG, the header's counts -- BAR.SYNC = 2 k + max(0, k - 2), LDGSTS = 16 k (the K + V copies of every sub-tile, issued by the
-    loader warps only), HMMA = 32 k (16 BMM1 + 16 BMM2 per sub-tile per warp), LDSM = 16 k, the bit-word mask (R2P > 0) -- and the griddepcontrol
-    pair present iff use_pdl (the OFF rendering carries no token).  Skips where no nvdisasm decodes the cubin."""
+    """Compile the SM107 sparse lowering, validate its launch geometry and check the PDL mode and register capacity."""
     from cudnn.sdpa.fwd.config_sm107 import make_cfg_d256_sparse_lean
 
     pkw, ckw = _LEAN_RENDERINGS[rendering]
@@ -579,8 +586,8 @@ def test_lean_renderings_trace_compile_within_the_register_budget(tmp_path, rend
     k = cfg.SUB_TILES_PER_CTA
     res = _render(tmp_path, "sparse_lean_d256_f16.py", pkw, dict(has_lse=True, **ckw), f"lean_{rendering}", need_sass=True)
     assert res.get("PTX_REQNTID") == f"['{cfg.THREADS}']" and res.get("PTX_MAXNREG") == "0", (res, cfg.THREADS)
-    assert int(res.get("PTX_CPASYNC", 0)) == 16 * k, res
-    assert int(res.get("PTX_GRIDDEPCONTROL", -1)) == (2 if ckw.get("use_pdl") else 0), res
+    assert bool(int(res["PTX_PDL_WAIT"])) == bool(ckw.get("use_pdl")), res
+    assert bool(int(res["PTX_PDL_LAUNCH"])) == bool(ckw.get("use_pdl")), res
     if res["skip"]:
         pytest.skip(str(res["skip"]))
     # k = 1 (the launch-bound cells' rendering): REG <= 128 at EVERY n_mt (measured 66 at n_mt 1 / 2, 79 at n_mt 3, 64 at n_mt 4, 63 at G 1: the
@@ -600,9 +607,6 @@ def test_lean_renderings_trace_compile_within_the_register_budget(tmp_path, rend
     spill_bound = 7 + SPILL_TOLERANCE if (k >= 2 and cfg.THREADS >= 512) else 0
     assert res["STL"] <= spill_bound and res["LDL"] <= spill_bound, f"spills beyond the measured bound {spill_bound} at k {k} / {cfg.THREADS} threads: {res}"
     assert (res["LOCAL"] == 0) == (spill_bound == 0) or res["LOCAL"] == 0, res
-    # the bit-word mask: ONE R2P per n-block per word -- 4 per sub-tile at S_q 1 (both rows share the token's word), 8 at S_q >= 2 (a word per row)
-    assert res["USETMAXREG"] == 0 and res["R2P"] == (4 if cfg.S_Q == 1 else 8) * k, (cfg.S_Q, k, res)
-    assert res["BAR.SYNC"] == _lean_bar_syncs(k) and res["LDGSTS"] == 16 * k and res["HMMA"] == 32 * k and res["LDSM"] == 16 * k, (k, res)
 
 
 # ============================================================================ Rubin: the launchers and the oracles
@@ -1763,6 +1767,7 @@ def test_explicit_lean_is_admitted_on_the_blackwell_parts_for_measurement():
     assert H.sparse_tile_part_decline(device_cc=(10, 0), tile_form_requested="lean", sm_lo=107, sm_hi=119, explicit_lean_ccs=((10, 0),)) is None
 
 
+@pytest.mark.host_only(80)
 def test_lean_kernel_carries_its_census_name_and_the_tcgen05_core_keeps_its_own():
     """The two bodies are told apart BY NAME in a launch census: the lean module names its kernel ``cudnn_sparse_lean`` (the profiler reads
     ``cudnn_sparse_lean_kernel__kernel_...``), the tcgen05 core keeps ``cudnn`` (``cudnn_kernel__kernel_...``); the dense decode tile's

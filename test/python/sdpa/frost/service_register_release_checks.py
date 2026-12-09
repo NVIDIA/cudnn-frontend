@@ -192,6 +192,7 @@ def check_service_release(tmp_path, filename, params, *, negative=""):
     print(proc.stdout)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("filename,params", release_cases("sm100"))
 def test_sm100_service_register_release(tmp_path, filename, params):
     check_service_release(tmp_path, filename, params)
@@ -203,6 +204,7 @@ def test_sm100_service_register_release(tmp_path, filename, params):
             check_service_release(tmp_path, filename, params, negative=f"missing_release_{half}")
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("filename,params", release_cases("sm107"))
 def test_sm107_service_register_release(tmp_path, filename, params):
     check_service_release(tmp_path, filename, params)

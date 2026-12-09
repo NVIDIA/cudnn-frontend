@@ -1695,6 +1695,7 @@ def test_mxfp8_thd_refuses_the_dense_length_flags():
     assert _thd_mx_adapter(**_TOTALS).check_support()
 
 
+@pytest.mark.host_only(80)
 def test_thd_host_helpers_keep_their_forms():
     """The THD columnwise dequant kernel (``_dequant_mxfp8_to_bf16_thd``, a ``@cute.kernel``) traces two helpers that must stay
     ``@cute.jit`` -- ``_thd_prefix_bases`` (the token / tile prefix bases of one side) and ``_thd_seq_of`` (the sequence lookup) --
@@ -1997,6 +1998,7 @@ def test_mxfp8_thd_stage3_records_are_the_thd_arm_of_each_policy(ds_policy):
     assert (dk.causal_mode, dq.causal_mode) == (CAUSAL_K_NONE, CAUSAL_K_NONE) and not dk.thd_causal_bottom_right and dk.thd_varlen and dq.thd_varlen
 
 
+@pytest.mark.host_only(80)
 def test_mxfp8_thd_host_is_a_sibling_artifact_with_the_packed_sf_pre_pass():
     """Source pins on the MXFP8 THD host: a SIBLING artifact (``host_mxfp8_thd`` / ``compile_host_mxfp8_thd``, like ``host_f16_thd``)
     that runs the chain's THD setup with the kv-blocked workspace, derives the per-sequence SF TILE prefixes (``sf_meta``), stages
