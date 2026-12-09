@@ -26,6 +26,8 @@ pytest -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_dsl_sm100.py sdpa/graph/test_mhas_
   -k 'test_dsl_sm100_combo or test_sdpa_random_bwd_L0 or test_sdpa_random_bwd_ragged_L0 or test_sdpa_mxfp8_bwd_L0'
 ```
 
+PR/MR CI sets `MHAS_RANDOM_FRACTION=0.2`. A value below one also selects a fixed witness per declared interaction in the repeated SDPA L0 grids, retains the public-plan witnesses, and runs the CPU mask word-edge grid on SM100. Leave the variable unset or set it to one to collect the full nightly grids and use their CPU references.
+
 ## How the markers get on the cells
 
 `test/python/conftest.py` applies the two markers at collection from the lists here (`_apply_tier_markers`), so no test file
