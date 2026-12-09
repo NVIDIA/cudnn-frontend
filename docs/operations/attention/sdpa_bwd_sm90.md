@@ -25,7 +25,7 @@ Three launches serve every graph:
 1. the row delta `sum_d O * dO`, which also zeroes the fp32 dQ accumulator, the turn counters and the
    key-tile tickets (shared with the SM100 chain);
 2. the **key-owner kernel**: a CTA claims a 128-row key tile from its head's ticket and streams 64-row
-   Q / dO tiles through a three-stage TMA ring (two stages at `D_QK = 192`) while the loader warp stages the tiles' `Stats` and delta
+   Q / dO tiles through a three-stage TMA ring (two stages at `D_QK = 192`, one at `D_QK = 256`) while the loader warp stages the tiles' `Stats` and delta
    rows. Its two consumer warpgroups recompute `S^T` and `dP^T`, keep `P^T` and `dS^T` in registers as the
    A operands of `dV += P^T dO` and `dK += dS^T Q`, and stage `dS^T` in shared memory. Once both halves are
    staged, each warpgroup contracts all 128 key rows into whole 64-column slabs of the step's fp32 `dQ`
@@ -37,7 +37,10 @@ Three launches serve every graph:
    inside the walk. Consecutive CTAs take consecutive key tiles of one head, so the CTAs resident together share
    that head's Q, dO and dQ lines in L2. dK and dV accumulate in registers and are stored once. At `(D_QK, D_V) = (192, 128)` each
    64-row query step is recomputed in two 32-column halves, which keeps the dK accumulator and the resident tiles inside the register and
-   shared-memory budget;
+   shared-memory budget. At `(D_QK, D_V) = (256, 256)` every key tile becomes two work items, one per 128-column
+   head-dim half: each recomputes `S^T` and `dP^T` over the whole head and owns its half's columns of dK, dV and dQ, so
+   its accumulators match D128's. The halves add into disjoint dQ columns and keep separate turn counters and tickets,
+   so the deterministic order holds per half;
 3. the **dQ cast** from the fp32 accumulator to the output type.
 
 With `use_deterministic_algorithm=True` every reduction has a fixed summation order, so repeated executions
@@ -45,7 +48,7 @@ return identical bits. The default request adds each step's dQ as soon as it is 
 backend's default does: dK and dV still repeat bitwise (each key tile owns its rows), dQ's last bits may vary between
 runs. The workspace holds the
 fp32 dQ accumulator and the fp32 delta rows over the 128-row-rounded `S_q`, then one int32 turn counter
-per (batch, query head, 64-row query tile) and one ticket per (batch, query head)
+per (batch, query head, 64-row query tile) and one ticket per (batch, query head), both doubled at D256 (one set per half)
 (`d128_contract.relay_workspace_layout`); always query the plan's size. Repeatability and batch
 invariance are recorded in `docs/operations/determinism.md`.
 
@@ -55,7 +58,7 @@ invariance are recorded in `docs/operations/determinism.md`.
 * dense `Q/K/V/O/dO/dQ/dK/dV` in any non-overlapping B/H/S stride order with the head dimension contiguous and
   16-byte outer pitches, so TransformerEngine's packed `bs3hd`, `sb3hd` and `bs2hd` views bind as they are (gradients
   may interleave in one buffer); contiguous FP32 `Stats` of shape `(B, H_q, S_q, 1)`;
-* `(D_QK, D_V)` in {(64, 64), (128, 128), (192, 128)}; BF16 or FP16 throughout;
+* `(D_QK, D_V)` in {(64, 64), (128, 128), (192, 128), (256, 256)}; BF16 or FP16 throughout;
 * MHA, or GQA / MQA with an integral head ratio (the kernel walks the group's query heads);
 * positive sequence lengths with unmasked or top-left causal attention, or bottom-right causal attention when `S_q <= S_kv`. For bottom-right alignment query `i` sees keys through `i + S_kv - S_q`, including partial tiles;
 * batch and query-head counts of at most 65535;

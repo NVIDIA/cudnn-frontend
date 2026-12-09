@@ -202,6 +202,7 @@ from cudnn.sdpa.fwd.config_sm107 import (
     supports_native_d128_single_q,
 )
 from cudnn.sdpa.fwd.config_sm120 import (
+    D256_FLAVOR as _SM120_D256_FLAVOR,
     D512_FLAVOR,
     WIDE_F16_FLAVORS,
     GENERAL_HEAD_TILE_MAX as _SM120_GENERAL_HEAD_TILE_MAX,
@@ -874,7 +875,7 @@ def _mixed_fp8_kv(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> boo
             or (
                 capabilities.sm_lo == 120
                 and _selected_d_shape(capabilities, facts) in capabilities.mixed_fp8_kv_d_shapes
-                and _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, decode=True, d512=True, d576=True)
+                and _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, d512=True, d576=True)
             )
         )
     )
@@ -1226,11 +1227,11 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
         return "prepared FP8 serves SM100, SM107 or SM120 scalar-scaled outputs"
     if capabilities.sm_lo == 120 and facts.has_paged_kv:
         if facts.thd and (facts.is_fp8 or facts.is_mxfp8 or capabilities.is_fp8 or not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v)):
-            return "SM120 THD queries over paged KV are served by the FP16/BF16 general tile with head dims through 128, divisible by 8"
+            return "SM120 THD queries over paged KV are served by the FP16/BF16 prefill tiles with head dims through 256, divisible by 8"
         if (
             facts.is_mxfp8
             or (facts.is_fp8 and not (capabilities.is_fp8 and capabilities.paged_kv))
-            or not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, decode=True, d512=True, d576=True)
+            or not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, d512=True, d576=True)
         ):
             return "SM120 paged KV requires FP16/BF16 or per-tensor FP8 dense Q with head dims through 256 or D512/D576-V512 wide envelopes, divisible by 8"
     if facts.has_bias and capabilities.sm_lo == 120 and facts.shape_overrides:
@@ -3215,13 +3216,14 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 and _selected_d_shape(capabilities, facts, knobs) not in WIDE_F16_FLAVORS
             ):
                 return "SM120 paged KV split requires a decode tile (tile_m=16 or 32) or a D512/D576 tile"
+            # The D256 template pages through TMA boxes, which cannot widen FP8 pages.
             if (
                 knobs is not None
-                and not capabilities.is_fp8
+                and _mixed_fp8_kv(capabilities, facts)
                 and knobs.tile_m not in (16, 32)
-                and not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v, d512=True, d576=True)
+                and _selected_d_shape(capabilities, facts, knobs) == _SM120_D256_FLAVOR
             ):
-                return "SM120 paged KV head dims above 128 require a decode tile (tile_m=16 or 32) or a D512/D576 tile"
+                return "SM120 mixed FP8 paged KV on the D256 template requires a decode tile (tile_m=16 or 32)"
         if not capabilities.independent_paged_pool_counts and facts.paged_pool_counts[0] != facts.paged_pool_counts[1]:
             return "this engine requires equal K/V page-pool capacities"
         # The paged PREFILL pipeline on cc 10.7 is qualified for THD queries (with or without an
@@ -4267,7 +4269,10 @@ def _sm107_bi_spec():
         implementation=_sm107_bi_owner.NAME,
         d_shapes=bi_shapes,
         d_pad_multiple=0,  # exact D64 and D128, no envelope
-        mixed_fp8_kv_d_shapes=frozenset(),
+        # The SM100 body's FP8 K/V path, widened exactly into the half KV ring, with per-tensor descales. NVFP4 and
+        # per-(token, KV head) scales stay SM100 / SM103: their native binders and adapter checks are not open on SM107.
+        mixed_fp8_kv_d_shapes=bi_shapes,
+        kv_descales=frozenset({"tensor"}),
         # The shared body's bias / KV-mask arms are excluded by its own owner, keyed on its name; the class has neither.
         bias=False,
         kv_mask=False,
@@ -4964,8 +4969,8 @@ def _sm107_small_fp8_specs():
         base,
         implementation=_sm107_swap_fp8_owner.NAME,
         d_shapes=shapes,
-        paged_kv=False,
-        paged_d_shapes=frozenset(),
+        paged_kv=True,
+        paged_d_shapes=d128,
         thd=False,
         thd_padded_stats=False,
         thd_d_shapes=frozenset(),
@@ -6019,7 +6024,8 @@ def lower_dsl_prefill(
             cluster_m=getattr(cfg, "CGA_M", 1),
             scheduler=getattr(cfg, "SCHEDULER_POLICY", SCHED_NATURAL),
             pack_group=getattr(cfg, "PACK_G", cfg.QH_PER_KH if cfg.PACK_GQA else 1),
-            split_kv=cfg.SPLIT_KV,
+            # a runtime-split kernel carries a canonical count; the plan's count is the launch argument
+            split_kv=knobs.split_kv if getattr(params, "runtime_split", False) else cfg.SPLIT_KV,
             # whether the split's partials are reduced inside the launch (one launch) or by the separate pass
             cluster_reduce=bool(getattr(api, "_cluster_combine", False)),
         )
@@ -6032,7 +6038,8 @@ def lower_dsl_prefill(
             or (hasattr(selected_kernel, "cta_group") and implementation_config["cta_group"] != selected_kernel.cta_group)
             or (hasattr(selected_kernel, "cluster_m") and implementation_config["cluster_m"] != selected_kernel.cluster_m)
             or implementation_config["scheduler"] != knobs.sched_policy
-            or params.split_kv != knobs.split_kv
+            or (params.split_kv > 1) != ((knobs.split_kv or 1) > 1)
+            or (not getattr(params, "runtime_split", False) and params.split_kv != knobs.split_kv)
             or bool(params.pack_gqa) != bool(knobs.pack_gqa)
             or (reduce_by_knob and implementation_config["cluster_reduce"] != bool(knobs.cluster_reduce))
         ):

@@ -3385,8 +3385,8 @@ def _split_points(
     if (
         _sm100_f16(caps, facts)
         and _selected_d_shape(caps, facts) == (128, 128)
-        and sm100_d128_paged_swap_ab(facts, facts.s_q * swap_pack_g, cga)
-        # the measured domain: single-token D128 / D128 decode over the whole cache (no top-left causal diagonal, which
+        and sm100_d128_paged_swap_ab(facts, facts.s_q, swap_pack_g, cga) == 8
+        # the measured domain: eight live columns, single-token D128 / D128 decode over the whole cache (no top-left causal diagonal, which
         # leaves only the first key visible), no window or sink, every unit owning its KV head's stream (packed, or MHA);
         # an unpacked GQA unit shares the stream with its group's other heads, and that sharing is not modeled
         and facts.s_q == 1
@@ -4364,6 +4364,13 @@ def select_sm100_small_fp8_geometry(facts, knobs):
     return MultiQ(d_flavor=shape[0], cga=cga)
 
 
+# Study deca_sm107_fp8_paged_swap_20261208 (Rubin, cuDNN 9.24.0.43 and 9.30.0.22, paged D128 S_q 1, GQA 5-8 packed, b 1-128, KV
+# 2k-131k, page 16): swap-AB ran 0.19-0.94 of multi-Q's time per class, except a 512-key window over 1-8 KV units (1.03-1.10,
+# worst 1.20), where both take the window-blind split; halfway (log2) to the first winning class, 16 units. Hold-out (page 64,
+# 1024-key windows, b 2-256, KV 4k-64k, 78 cells scored once): 0.54 of multi-Q geomean on both versions, worst 1.03.
+SM107_FP8_PAGED_SWAP_WINDOW_MIN_KV_UNITS = 12
+
+
 def select_sm107_small_fp8_geometry(facts, knobs):
     """Resolve the existing Rubin native/swap-AB choice before fixed lowering."""
     from .kernels.sm107.d128_fp8_multi_q.contract import Geometry as MultiQ
@@ -4374,6 +4381,8 @@ def select_sm107_small_fp8_geometry(facts, knobs):
     shape = padded_shape(facts)
     # The decode tile schedules only NATURAL, so a non-NATURAL scheduler keeps multi-Q.
     automatic = knobs.swap_ab is None and knobs.sched_policy in (None, SCHED_NATURAL) and swap_mismatch(facts, None) is None
+    if facts.has_paged_kv and facts.window_left is not None and facts.b * facts.h_kv < SM107_FP8_PAGED_SWAP_WINDOW_MIN_KV_UNITS:
+        automatic = False
     if (knobs.swap_ab == 1 or automatic) and supports_dense_fp8_swap_ab(
         shape,
         device_cc=facts.device_cc,
@@ -4384,7 +4393,8 @@ def select_sm107_small_fp8_geometry(facts, knobs):
         h_q=facts.h_q,
         h_kv=facts.h_kv,
         pack_gqa=knobs.pack_gqa,
-        cga=1 if knobs.cga is None else knobs.cga,
+        # swap-AB is one CTA; on a paged auto pick the policy's CGA (2 at D128) describes the multi-Q fallback
+        cga=1 if knobs.cga is None or (facts.has_paged_kv and knobs.swap_ab is None) else knobs.cga,
         tile_n=knobs.tile_n,
     ):
         return SwapAB(d_flavor=shape[0])
@@ -4422,19 +4432,21 @@ def resolve_sm100_half_multi_q_geometry(facts, knobs, *, d_flavor):
     return Geometry(d_flavor=d_flavor, cga=cga, tile_n=tile_n)
 
 
-def sm100_d128_paged_swap_ab(facts, rows: int, cga: Optional[int]) -> bool:
-    """Whether a D128 half set of ``rows`` packed Q rows (S_q x the packed group) at ``cga`` runs on the swap-AB decode
-    tile (sm100/d256_f16_swap_ab at head_dim 128): the body :func:`select_sm100_small_half_geometry` picks and the split
-    model prices (:func:`_split_points`)."""
-    return (
+def sm100_d128_paged_swap_ab(facts, s_q: int, group: int, cga: Optional[int]) -> int:
+    """The live Q columns of the swap-AB decode tile (sm100/d256_f16_swap_ab at head_dim 128) a D128 half set of ``s_q``
+    rows x the packed ``group`` at ``cga`` runs on, 0 when it does not: the body :func:`select_sm100_small_half_geometry`
+    picks and the split model prices (:func:`_split_points`)."""
+    from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
+
+    eligible = (
         cga == 1
         and facts.has_paged_kv
         and not facts.thd
         and facts.uniform_dtype
         and facts.dtype_o in (None, facts.dtype)
-        and 0 < rows <= 8
         and not (facts.has_epilogue_gate or facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp or facts.attn_scale_prefolded)
     )
+    return d128_live_columns(s_q, group, facts.device_cc) if eligible else 0
 
 
 def select_sm100_small_half_geometry(facts, knobs):
@@ -4476,8 +4488,9 @@ def select_sm100_small_half_geometry(facts, knobs):
                 decode_tile = facts.has_paged_kv and split == 1 and not knobs.pack_gqa and facts.s_q <= 128
             else:
                 decode_tile = rows <= 128
-    if flavor == (128, 128) and sm100_d128_paged_swap_ab(facts, rows, cga):
-        return D256Geometry(SWAP_AB, 16, head_dim=128, live_columns=8, early_q=True)
+    live = sm100_d128_paged_swap_ab(facts, facts.s_q, group, cga) if flavor == (128, 128) else 0
+    if live:
+        return D256Geometry(SWAP_AB, 16, head_dim=128, live_columns=live, early_q=True)
     if decode_tile and not facts.thd and rows <= 32:
         return Quadrant()
     if decode_tile or (flavor == (128, 128) and cga == 1 and (not facts.thd or split > 1)):

@@ -365,6 +365,7 @@ def test_d256_paged_host_rebinds_table_column_stride(batch, splits):
                     torch.testing.assert_close(lse[out_index, :, 0], scores.logsumexp(-1).float(), atol=2e-3, rtol=2e-3)
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("d", [256, 512])
 def test_mxfp8_v_scale_plane_stride_multiplies_in_int64(d, monkeypatch):
     """Trace the real descriptor expression; a late Int64 cast cannot repair overflow."""

@@ -21,6 +21,7 @@ def test_impossible_flat_work_declines_before_launch():
         _reduce_launch_grid(1, 65536, 65536)
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arch", ["sm_80", "sm_89", "sm_90a", "sm_100a", "sm_103a", "sm_107a", "sm_120a"])
 @pytest.mark.parametrize("dtype", ["fp16", "bf16"])
 def test_thd_fold_flat_grid_keeps_runtime_length_abi(arch, dtype):

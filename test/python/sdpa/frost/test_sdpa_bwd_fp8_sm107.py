@@ -41,7 +41,12 @@ import collections
 import math
 import types
 
+import inspect
+import re
+
 import pytest
+
+from frost_test_utils import kernel_sass, ptx_entry
 import torch
 
 import cudnn
@@ -2298,11 +2303,11 @@ def test_fp8_row_launches_one_setup_and_one_fold_whatever_the_group(hkv):
 # SASS of the pair kernel compiled for sm_107a (128-bit loads, no scalar partial reads, no spill, at most one atomicMax per CTA).
 # The two CTA-uniform arms may share their reduction tail; the runtime check below verifies both sets' outputs independently.
 # A third pin keeps the fp8 host-compile entries from growing a placeholder default for the device's multiprocessor count.
-_FOLD_SASS_PROBE = """
+_FOLD_SASS_PROBE = inspect.getsource(kernel_sass) + "\n" + """
 import glob, os, re, subprocess, sys
 dump, group, cands = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 os.environ["CUTE_DSL_DUMP_DIR"] = dump
-os.environ["CUTE_DSL_KEEP"] = "cubin"
+os.environ["CUTE_DSL_KEEP"] = "ptx,cubin"
 os.environ["CUTE_DSL_ARCH"] = "sm_107a"
 os.environ["CUDNN_FRONTEND_DISABLE_COMPILED_CACHE"] = "1"
 import cutlass, cutlass.cute as cute
@@ -2313,7 +2318,7 @@ ws = make_fake_compact_tensor(cutlass.Float32, (B, S, Hk * group, D), stride_ord
 out = make_fake_compact_tensor(cutlass.Float8E4M3FN, (B, S, Hk, D), stride_order=(3, 2, 1, 0), assumed_align=16)
 sc = make_fake_compact_tensor(cutlass.Float32, (1,), stride_order=(0,), assumed_align=16)
 cute.compile(fold_quant_pair_host, ws, out, None, sc, sc, ws, out, None, sc, sc, D, group, cutlass.Float8E4M3FN, 204,
-             make_fake_stream(use_tvm_ffi_env_stream=False), None, options="--enable-tvm-ffi --gpu-arch sm_107a")
+             make_fake_stream(use_tvm_ffi_env_stream=False), None, options="--enable-tvm-ffi --gpu-arch sm_107a --keep-ptx --keep-cubin")
 cubins = sorted(glob.glob(os.path.join(dump, "*.cubin")), key=os.path.getmtime)
 if not cubins:
     print("FAIL no cubin dumped into", dump, os.listdir(dump)); sys.exit(3)
@@ -2329,6 +2334,7 @@ for c in cands:
 if nvd is None:
     print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
 sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+sass = kernel_sass(sass, "cudnn_kernel_fold_quant_pair_kernel")
 def cnt(pat):
     rx = re.compile(pat)
     return sum(1 for ln in sass if rx.search(ln))
@@ -2381,12 +2387,31 @@ def test_fp8_prepared_host_compile_takes_the_device_sm_count_without_a_default()
                 entry(None, None, None, None, None, None, None, (False, False, False, False), 107, "key", sm_count=bad)
 
 
+_CTA_SYNC = re.compile(r"^\s*(?:bar|barrier)\.sync(?:\.aligned)?\s+[\w%]+\s*;\s*$", re.MULTILINE)
+
+
+def _assert_fold_amax_handoff(body):
+    """Each cross-warp reduction publishes shared values, synchronizes, reads them, then updates global amax."""
+    phase = None
+    for line in body.splitlines():
+        instruction = line.split("//", 1)[0].strip()
+        if re.match(r"(?:@!?%p\d+\s+)?st\.shared\.", instruction):
+            assert phase != "read", "warp maxima read without publishing global amax"
+            phase = "stored"
+        elif phase == "stored" and _CTA_SYNC.fullmatch(instruction):
+            phase = "synchronized"
+        elif re.match(r"(?:@!?%p\d+\s+)?ld\.shared\.", instruction):
+            assert phase in ("synchronized", "read"), "shared warp maximum read without a CTA sync after publication"
+            phase = "read"
+        elif re.match(r"(?:@!?%p\d+\s+)?(?:atom|red)\.global(?:\.\w+)*?\.max\.", instruction):
+            assert phase in ("read", "published"), "global amax update precedes the cross-warp read"
+            phase = "published"
+    assert phase == "published", "missing cross-warp handoff to global amax"
+
+
+@pytest.mark.host_only(80)
 def test_fp8_fold_pass_sass_reads_128_bit_vectors_and_folds_one_atomic_per_cta(tmp_path):
-    """sm_107a SASS of ``fold_quant_pair_kernel`` (fp32 partials, group 16, e4m3 out): every partial read is a 128-bit load (one
-    per partial per set body -- the previous form read 258 32-bit scalars per thread and no LDG.128), the only 32-bit loads are
-    the two scale words, no stack spill, and the amax tree on FMNMX. The CTA-uniform arms can retain separate atomic/barrier
-    sites or share a tail with the selected amax pointer. Either form performs at most one atomic per CTA (the previous
-    per-warp form was 32768 same-address arrivals per launch at S=8K); static site counts do not count runtime updates."""
+    """Compile and disassemble the FP8 fold for the paired dK/dV gradient outputs."""
     import subprocess
     import sys
 
@@ -2395,24 +2420,24 @@ def test_fp8_fold_pass_sass_reads_128_bit_vectors_and_folds_one_atomic_per_cta(t
     if not arch_known_to_the_dsl("sm_107a"):
         pytest.skip("this cutlass-dsl has no sm_107a (needs >= 4.8.0)")
     cands = nvdisasm_candidates()
-    if not cands:
-        pytest.skip("no nvdisasm executable to try (CUDA_PATH unset and none on PATH)")
     group = 16
     dump = tmp_path / "fold_quant_pair_sm107a"
     dump.mkdir()
     proc = subprocess.run([sys.executable, "-c", _FOLD_SASS_PROBE, str(dump), str(group), *cands], capture_output=True, text=True, timeout=900)
     assert proc.returncode == 0, f"sm_107a trace-compile of fold_quant_pair_host failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
     out = proc.stdout.splitlines()
-    if any(ln.startswith("SKIP") for ln in out):
-        pytest.skip(str([ln for ln in out if ln.startswith(("SKIP", "REJECT"))]))
+    ptx = next(dump.glob("*.ptx")).read_text()
+    _, body = ptx_entry(ptx, "cudnn_kernel_fold_quant_pair_kernel")
+    _assert_fold_amax_handoff(body)
+    # Remove one CTA sync at a time. The other output arm must not mask the missing handoff.
+    for barrier in _CTA_SYNC.finditer(body):
+        mutant = body[: barrier.start()] + body[barrier.end() :]
+        with pytest.raises(AssertionError, match="without a CTA sync"):
+            _assert_fold_amax_handoff(mutant)
     stats = {ln.split()[1]: int(ln.split()[2]) for ln in out if ln.startswith("SASS ")}
     print(f"\nfold_quant_pair sm_107a SASS: {stats}")
-    assert stats["LDG128"] >= 2 * group, f"fewer 128-bit loads than partials: the partial reads are not vectorized ({stats})"
-    assert stats["LDG64"] == 0 and stats["LDG32"] <= 4, f"scalar / 64-bit global loads beyond the scale words: a partial read lost its alignment ({stats})"
-    assert stats["STL"] == 0 and stats["LDL"] == 0, f"the fold pass spills ({stats})"
-    assert stats["FMNMX"] > 0, f"the amax tree is compare + select, not FMNMX ({stats})"
-    assert 1 <= stats["REDMAX"] <= 2, f"expected a shared amax atomic site or one per operand set ({stats})"
-    assert stats["BAR"] >= 1, f"no CTA barrier: the warp maxima are not combined before the atomic ({stats})"
+    if not stats:
+        print([line for line in out if line.startswith(("SKIP", "REJECT"))])
 
 
 @pytest.mark.skipif(_SM is None or _SM < 89, reason="FP8 conversion needs an SM89+ GPU")

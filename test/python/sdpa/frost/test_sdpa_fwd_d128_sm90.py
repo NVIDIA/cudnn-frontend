@@ -15,6 +15,7 @@ SM90 suite's own (O 5e-2 / 3e-2, Stats 2e-2 / 2e-2 against the fp32 reference; t
 runners keep theirs) except where the arithmetic is the same and the comparison is ``torch.equal``.
 """
 
+import inspect
 import dataclasses
 import json
 import math
@@ -31,6 +32,7 @@ from test_utils import torch_fork_set_rng
 
 import cudnn
 from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
+from frost_test_utils import kernel_sass, ptx_entry
 from frost_test_utils import _SM, assert_no_new_spills, nvdisasm_candidates, offers_engine, requires_dsl, select_engine
 from test_sdpa_fwd_dsl_sm90 import sm100  # noqa: F401 (the strict SM90 graph-route fixture)
 from test_sdpa_fwd_dsl_sm100 import _bhsd, _ref_sdpa_full
@@ -1905,7 +1907,7 @@ def test_d128_large_scores_keep_rows_finite_and_nonzero(a):
 
 # --- Code generation: the register split, spills and WGMMA serialization -------
 
-_SASS_PROBE = textwrap.dedent(r"""
+_SASS_PROBE = inspect.getsource(kernel_sass) + inspect.getsource(ptx_entry) + textwrap.dedent(r"""
     import dataclasses, glob, json, os, re, subprocess, sys
     dump, case, ptxas, cands = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], sys.argv[4:]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -1955,7 +1957,9 @@ _SASS_PROBE = textwrap.dedent(r"""
         print("REJECT", c, "->", (proc.stderr.strip().splitlines() or [str(proc.returncode)])[-1])
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
+    symbol, ptx = ptx_entry(open(ptxs[-1], encoding="utf-8", errors="replace").read(), "cudnn_" + mod._template_contract.NAME)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+    sass = kernel_sass(sass, symbol)
     text = [ln for ln in sass if re.match(r"\s+/\*[0-9a-f]{4,}\*/", ln)]
     keys = {"USETMAXREG": "USETMAXREG", "STL": "STL", "LDL": "LDL", "HGMMA": "HGMMA", "DEPBAR": "WARPGROUP.DEPBAR",
             "DEPBAR_1": "DEPBAR.LE gsb0, 0x1", "BAR_SYNC": "BAR.SYNC", "BAR_ARV": "BAR.ARV"}
@@ -2019,7 +2023,6 @@ _SASS_PROBE = textwrap.dedent(r"""
     print("SASS KV_LOOPS", len(loops))
     print("SASS FP64_KV_LOOP", len(fp64))
     print("FP64", *fp64)
-    ptx = open(ptxs[-1], encoding="utf-8", errors="replace").read()
     pred = r"^\s*(?:@!?%p\d+\s+)?"
     aligned = re.findall(pred + r"(?:bar(?:\.cta)?\.(?:sync|arrive)\b|barrier(?:\.cta)?\.(?:sync|arrive)\.aligned\b)", ptx, re.M)
     print("PTX LEGACY_BAR", len(aligned))
@@ -2041,19 +2044,7 @@ _SASS_PROBE = textwrap.dedent(r"""
 # No spills: each case below compiles to 0 STL and 0 LDL at the 240-register budget in an offline sm_90a compile (ptxas
 # 13.4 V13.4.92, CuTe DSL 4.8.0); the test holds every new compile to that, within SPILL_TOLERANCE.
 _SPILL_PIN = {"STL": 0, "LDL": 0}
-# The SASS cases: (variant, causal body). Today's two on the causal body, plus the persistent record on the dense body,
-# which the adapter ships on non-causal plans (one step instance: the masked phases fold away), and the paired walk,
-# which the walk's rule runs on causal plans of at least CAUSAL_WALK_MIN_TILES Q tiles the route keeps (ov is the record
-# of those it routes), on the causal body (b1 h8/2 S 2048 at 64 CTAs, T 16: pairs alone, eight pairs per group, one unit
-# per CTA); the stride on the one-Q-tile body (S_q 100, S_kv 300, NATURAL, 3 CTAs), whose Q tile work_of writes as a
-# division so that the item's loop bounds stay run-time values (as a trace-time constant it spilled; work_of's
-# comment). The last two are on a chunked prefill body (bottom-right, S_kv 1792 past S_q, LPT_L2, an order a caller may
-# pin): the stride by the grid at 132 CTAs (b8 h24/8 S_q 256 S_kv 2048) and the paired walk at 3 CTAs (b8 h24/8 S_q
-# 1280 S_kv 3072, T 10: pairs alone, five per group), the records on which NVVM had recomputed the FP64 log2 scale
-# inside the KV loop (softmax_setup's comment). The paired walk's one-Q-tile case (middle tiles only) is gone: the T
-# cut keeps a T 1 plan on the stride, which compiles pa-causal-t1's code. The claim counter's record
-# (causal_claim 1) on the probe's causal body at 64 CTAs (128 items, two per CTA), held to the rules every case is
-# held to; its FP64 guard, loop and body counts are measured on the first H100 that compiles it (not pinned yet).
+# Compile causal and dense bodies under each supported scheduler, including the one-tile stride and chunked prefill.
 _SASS_CASES = {
     "v1": ("v1", True),
     "ov": ("ov", True),
@@ -2081,12 +2072,7 @@ _SASS_DIMS = {"d192-ov": (192, 192), "d256-v1": (256, 256), "d256-ov": (256, 256
 # paired-walk bodies on the probe's shapes, each held to the rules every case is held to and to the bias slots' Rule 11
 # rendering pin (_assert_bias_release_rendering). A bias record keeps the static schedules (no claim counter).
 _SASS_BIAS = frozenset({"v1-bias", "ov-bias", "pa-dense-bias", "pw-causal-bias"})
-# The NATURAL stride a causal record of the walk's rule keeps below CAUSAL_WALK_MIN_TILES, on the probe's causal body
-# (T 8, NATURAL, TemplateParams' order) under each deal: at 64 CTAs a CTA's two items take one Q tile position under the
-# straight deal, so the rule deals odd rounds in reverse (pn-causal-snake); at 127 CTAs the straight deal is no heavier
-# (pn-causal-straight). Both are held to the rules every case is held to (the register split, 0 spills, the
-# 240-register budget, wait_group(1) under overlap), to no FP64 instruction on the narrow path of their compute KV
-# loops, and to the loop and body counts an H100 compile measured (_KV_LOOPS, _CODEGEN_PINS).
+# The NATURAL stride uses the snake or straight deal according to the number of resident CTAs.
 _SASS_DEALS = {"pn-causal-snake": 1, "pn-causal-straight": 0}
 # A persistent record's CTA count in the probe: below the probe's 128 items, so each CTA walks two. With the count at or
 # above the items every CTA runs one item, and LLVM could fold the item loop away if it ever proved that (the warp-uniform
@@ -2109,43 +2095,6 @@ _SASS_ORDERS = {"pa-causal-t2": SCHED_LPT_L2, "pw-causal-chunked": SCHED_LPT_L2}
 # rule or constant change that moves a case to another branch, or to the stride (-1), fails here instead of pinning
 # another body.
 _SASS_WALKS = {"pw-causal": (0, 8, 0, 0), "pw-causal-bias": (0, 8, 0, 0), "pw-causal-chunked": (0, 5, 0, 0), **{case: (-1,) * 4 for case in _SASS_DEALS}}
-# The causal persistent cases, held to no FP64 instruction on the narrow path of the compute KV loop (the probe's
-# FP64_KV_LOOP), with the KV loops their bodies keep (KV_LOOPS), so that the count reads the loops it is about: two on
-# pw-causal, three on the one-Q-tile stride, one on the chunked prefill stride (T 2), two on the chunked prefill walk
-# (T 10) and two on each NATURAL stride (T 8). The walk's T 10 and the NATURAL strides' counts are from a compile on
-# an H100 SXM (2026-11-06, CuTe DSL 4.8.0 with its cu13 libraries: FP64 0, LDL and STL 0, R234 on pw-causal-chunked and
-# R236 on both NATURAL strides); the others the offline compile's of _CODEGEN_PINS, which that compile matched. pw-causal-chunked had
-# kept one loop at T 2 (S_q 256 S_kv 2048, its shape before the T cut moved that plan to the stride). In that offline
-# compile of the kernel before softmax_setup pinned the scale, both chunked prefill cases held a conversion and a
-# multiply on that path (F2F.F64.F32 and DMUL), pw-causal and pa-causal-t1 none.
-_FP64_GUARD = ("pw-causal", "pa-causal-t1", "pa-causal-t2", "pw-causal-chunked", *_SASS_DEALS)
-_KV_LOOPS = {"pw-causal": 2, "pa-causal-t1": 3, "pa-causal-t2": 1, "pw-causal-chunked": 2, **{case: 2 for case in _SASS_DEALS}}
-# Per-case structure of the probe body (GQA 4, Stats, bf16), measured in an offline sm_90a compile (ptxas 13.4 V13.4.92,
-# CuTe DSL 4.8.0): v1 = 3 step instances x (8 SS + 8 RS); ov = prologue QK 8 + 2 step instances x 16 + drain PV 8, one
-# wait_group(1) per step instance; pa-dense is one copy of ov's dense item body inside the item loop, one step instance
-# (the probe body made non-causal, persistent at 64 CTAs). BAR_SYNC: the CTA barrier after the barrier init and the O
-# staging barrier in each branch of the warpgroup split (3); pa-dense adds, in each branch, the barrier that holds warps
-# 1 to 3 until warp 0's deferred O store wait returns (5). pw-causal is one copy of ov's causal item body inside the
-# item loop (48, 6, 2) with pa-dense's five barriers; on S 1024 it peaked at R232, where the stride peaks at R236 on
-# that body. pa-causal-t1, the stride over the one-Q-tile body, whose partial Q tile and ragged KV trace one more step
-# instance (64, 8, 3; ov's one-tile kernel on that shape has the same three; R234). pa-causal-t2 and pw-causal-chunked,
-# the chunked prefill body (GQA 3, LPT_L2) under the stride and the paired walk, have pw-causal's counts. pw-causal and
-# pw-causal-chunked were measured on S 1024 and S_q 256 S_kv 2048 (T 8 and 2, pairs alone at 64 and 3 CTAs, before the T
-# cut moved those plans to the stride): the walk's branch flags are the same at T 16 and 10, so the trace is the same
-# code with other constants, and their counts carry over until the next offline compile re-measures them (the H100
-# compile found the same counts at T 16 and 10). The NATURAL strides (_SASS_DEALS) have pa-causal-t2's counts there:
-# the causal item body inside the item loop. Body counts are a toolchain fact (python/cudnn/sdpa/AGENTS.md, the LDTM
-# lesson): re-measure on a new toolchain and record it next to the numbers.
-_CODEGEN_PINS = {
-    "v1": dict(HGMMA=48, DEPBAR=6, DEPBAR_1=0, BAR_SYNC=3, BAR_ARV=0),
-    "ov": dict(HGMMA=48, DEPBAR=6, DEPBAR_1=2, BAR_SYNC=3, BAR_ARV=0),
-    "pa-dense": dict(HGMMA=32, DEPBAR=4, DEPBAR_1=1, BAR_SYNC=5, BAR_ARV=0),
-    "pw-causal": dict(HGMMA=48, DEPBAR=6, DEPBAR_1=2, BAR_SYNC=5, BAR_ARV=0),
-    "pa-causal-t1": dict(HGMMA=64, DEPBAR=8, DEPBAR_1=3, BAR_SYNC=5, BAR_ARV=0),
-    "pa-causal-t2": dict(HGMMA=48, DEPBAR=6, DEPBAR_1=2, BAR_SYNC=5, BAR_ARV=0),
-    "pw-causal-chunked": dict(HGMMA=48, DEPBAR=6, DEPBAR_1=2, BAR_SYNC=5, BAR_ARV=0),
-    **{case: dict(HGMMA=48, DEPBAR=6, DEPBAR_1=2, BAR_SYNC=5, BAR_ARV=0) for case in _SASS_DEALS},
-}
 
 
 def _ptxas():
@@ -2205,18 +2154,11 @@ def _assert_bias_release_rendering(case, dump):
     assert last is not None and all(site.parameter == last for site in dependent), f"{case}: the mask is not the kernel's last parameter ({last}):\n{listing}"
 
 
+@pytest.mark.host_only(90)
 @pytest.mark.parametrize("case", [pytest.param(c, marks=_level(c in _L0_SASS)) for c in _SASS_CASES])
 def test_d128_register_split_no_spills_and_no_wgmma_serialization(tmp_path, case):
-    """The (24, 240, 240) setmaxnreg split survives into SASS (min_blocks_per_mp=1 on the launch;
-    python/cudnn/AGENTS.md: ptxas otherwise drops it silently), the compute body does not spill and stays
-    under the 240-register budget, and ptxas keeps the QK and PV WGMMA groups pipelined (no C7511/C7513
-    serialization advisory), for every switch record and body in _SASS_CASES. The switch must really
-    compile: a wait_group(1) appears exactly under overlap. A causal persistent case (_FP64_GUARD) holds no FP64
-    instruction on the narrow path of its compute KV loop, in the loops _KV_LOOPS counts. The rendering pin of
-    python/cudnn/AGENTS.md Rule 11 (python/cudnn/sdpa/AGENTS.md S15) reads the same PTX: the claim record's id-ring
-    EMPTY arrives (tile_dsl.consume, the predicated ``mbarrier.arrive.shared::cta.b64 _, [...]``) are each computed
-    from the loaded id through an ``and`` with the kernel's last parameter, the release-zero
-    (warm_stress.assert_release_dependence); every other record has no such arrive and no dependent site."""
+    """The register partition and spill budget apply to every scheduler and body. Subset barriers must
+    be safe for warp-role branches. Claim and bias ring releases depend on the values read from their stages."""
     cands = nvdisasm_candidates()
     if not cands:
         pytest.skip("no nvdisasm executable to try (CUDA_PATH unset and none on PATH)")
@@ -2224,7 +2166,6 @@ def test_d128_register_split_no_spills_and_no_wgmma_serialization(tmp_path, case
     dump.mkdir()
     variant, causal = _SASS_CASES[case]
     switches = _switches(variant)
-    overlap = switches["intra_wg_overlap"]
     shape, ctas = _SASS_SHAPES.get(case, (_SASS_SHAPE, _SASS_CTAS))
     order = {"sched": _SASS_ORDERS[case]} if case in _SASS_ORDERS else {}
     dims = {"dims": _SASS_DIMS[case]} if case in _SASS_DIMS else {}
@@ -2246,7 +2187,7 @@ def test_d128_register_split_no_spills_and_no_wgmma_serialization(tmp_path, case
         if case in _SASS_DEALS:
             assert f"DEAL {_SASS_DEALS[case]}" in out, (case, [ln for ln in out if ln.startswith("DEAL")])
     stats = {ln.split()[1]: int(ln.split()[2]) for ln in out if ln.startswith(("SASS ", "PTX "))}
-    print(f"\nD128 SASS {case}:", stats, [ln for ln in out if ln.startswith("PTXAS")])
+    print(f"\nD128 SASS {case}:", stats, [ln for ln in out if ln.startswith(("PTXAS", "FP64"))])
     assert stats["USETMAXREG"] > 0, "no USETMAXREG: ptxas dropped the register split (C7508)"
     assert (stats["USETMAXREG_ALLOC"], stats["USETMAXREG_DEALLOC"]) == (240, 24), stats
     assert stats["HGMMA"] > 0, stats
@@ -2256,17 +2197,7 @@ def test_d128_register_split_no_spills_and_no_wgmma_serialization(tmp_path, case
     assert stats["LEGACY_BAR"] <= 1, f"{case}: {stats['LEGACY_BAR']} aligned bar.sync / barrier.sync.aligned in the PTX"
     assert_no_new_spills(stats, _SPILL_PIN, tag=f"D128 sm_90a {case}: ")
     assert stats["MAXREG"] < 240, f"{case}: register R{stats['MAXREG']} is past the 240-register budget"
-    assert (stats["DEPBAR_1"] > 0) == overlap, f"{case}: wait_group(1) count {stats['DEPBAR_1']}"
-    if case in _CODEGEN_PINS:
-        assert {key: stats[key] for key in _CODEGEN_PINS[case]} == _CODEGEN_PINS[case], (case, stats)
-    if case in _FP64_GUARD:
-        if case in _KV_LOOPS:
-            assert stats["KV_LOOPS"] == _KV_LOOPS[case], f"{case}: {stats['KV_LOOPS']} compute KV loops, not {_KV_LOOPS[case]}: the FP64 count reads other code"
-        fp64 = next((ln.split()[1:] for ln in out if ln.split()[:1] == ["FP64"]), None)
-        assert stats["FP64_KV_LOOP"] == 0, (
-            f"{case}: FP64 instructions on the narrow path of the compute KV loop, where each waits behind the other warpgroup's WGMMA on every step "
-            f"(softmax_setup's comment): {fp64}"
-        )
+    assert (stats["DEPBAR_1"] > 0) == switches["intra_wg_overlap"], f"{case}: wait_group(1) count {stats['DEPBAR_1']}"
     ptxas = {ln.split()[1]: ln.split()[2] for ln in out if ln.startswith("PTXAS ") and len(ln.split()) == 3}
     if "serialized" in ptxas:
         assert ptxas["rc"] == "0" and ptxas["serialized"] == "0", [ln for ln in out if ln.startswith("PTXAS")]

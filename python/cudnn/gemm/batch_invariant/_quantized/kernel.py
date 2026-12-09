@@ -63,7 +63,6 @@ class BlockGemm:
         self.chain = EpilogueChain.for_class(out_fmt, self.scaled, self.biased)
         assert self.chain.scaled == self.scaled and self.chain.out_fmt == out_fmt
         assert self.chain.biased == self.biased
-        assert not self.biased or out_fmt != "f32", "the split's partials are bias-free: the fixup adds the bias"
 
     @cute.jit
     def __call__(
@@ -386,6 +385,6 @@ class ScaledBlockGemm(BlockGemm):
 
 
 class BiasedBlockGemm(BlockGemm):
-    """Add the column bias to the completed FP32 sum before converting to BF16."""
+    """Add the column bias to the completed FP32 sum before the output conversion."""
 
     biased = True

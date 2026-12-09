@@ -122,7 +122,7 @@ class LaunchPlan:
         assert TQ == T or (seq_mode != SEQ_ORIGIN and not rubin), "queries behind other K/V rows need the SM100 kernels and SEQ_SINGLE or SEQ_CU"
         Q0 = T - TQ
         assert hkv in (1, 2), f"{hkv} KV heads"
-        assert gq == GQ or (gq == 6 and hkv == 1), f"{gq} query heads per KV head with {hkv} KV heads"
+        assert gq in (8, GQ) or (gq == 6 and hkv == 1), f"{gq} query heads per KV head with {hkv} KV heads"
         assert 1 <= T <= max_packed_len(hkv, gq), f"sequence length {T} outside [1, {max_packed_len(hkv, gq)}]"
         assert not rubin or arch == 107, f"the SM107 kernels on SM{arch}"
         HKV = hkv

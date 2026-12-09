@@ -8,7 +8,7 @@ import cudnn
 from cudnn.engines import is_backend_engine
 
 
-def build_matmul(a, b, bias=None):
+def build_matmul(a, b, bias=None, out_dtype=torch.bfloat16):
     graph = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     x = graph.tensor_like(a)
     w = graph.tensor_like(b)
@@ -19,7 +19,7 @@ def build_matmul(a, b, bias=None):
         v = graph.tensor_like(bias)
         inputs[v] = bias
         y = graph.add(a=y, b=v)
-    y.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+    y.set_output(True).set_data_type(cudnn.data_type.FLOAT if out_dtype == torch.float32 else cudnn.data_type.BFLOAT16)
     graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     graph.build()
     assert graph.selected_engine.name == "batch_invariant_gemm"
@@ -27,7 +27,7 @@ def build_matmul(a, b, bias=None):
 
     def run(out=None):
         if out is None:
-            out = torch.empty((*a.shape[:-1], b.shape[-1]), dtype=a.dtype, device=a.device)
+            out = torch.empty((*a.shape[:-1], b.shape[-1]), dtype=out_dtype, device=a.device)
         graph.execute({**inputs, y: out}, work)
         return {"out": out}
 

@@ -247,3 +247,16 @@ def test_thd_body_boundaries_are_explicit(paged, cga):
     knobs = SdpaFwdKnobs(cga=cga, pack_gqa=False)
     assert (single.mismatch(facts, knobs) is None) == (not paged and cga == 1)
     assert (multi.mismatch(facts, knobs) is None) == (paged or cga == 2)
+
+
+@pytest.mark.parametrize("cc,d,one_record", [((10, 0), 128, True), ((10, 3), 128, True), ((10, 7), 128, False), ((10, 0), 64, False)])
+def test_d128_thd_split_count_is_a_launch_argument(cc, d, one_record):
+    """SM100/SM103 D128 THD split: every split count configures one template record (one compiled kernel)."""
+    f = facts(d_qk=d, d_v=d, h_kv=2, s_q=64, thd=True, has_paged_kv=True, device_cc=cc)
+    records = set()
+    for split in (2, 3, 8, 16):
+        knobs = engines.SdpaFwdKnobs(split_kv=split)
+        params = single.small_geometry(f, knobs).configure_params(legacy.TemplateParams(thd_varlen=True, paged_kv=True, split_kv=split))
+        assert params.runtime_split == one_record
+        records.add(params)
+    assert (len(records) == 1) == one_record

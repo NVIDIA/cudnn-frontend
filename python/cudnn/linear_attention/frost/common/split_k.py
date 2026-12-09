@@ -85,8 +85,9 @@ from cudnn.frost.tile_dsl.pointwise import opaque_f32_zero, softplus
 from .host import get_dtype
 from .tail import gate_body
 from cudnn.frost.device import current_device
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 WORK_ITEM_FIELDS = 10
 WORK_ITEM_FINAL_DST = 8

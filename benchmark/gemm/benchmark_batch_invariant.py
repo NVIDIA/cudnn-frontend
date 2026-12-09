@@ -5,6 +5,7 @@
 
     python benchmark/gemm/benchmark_batch_invariant.py --formats bf16 mxfp8 --m 1 64 256 1024 --nk 4096 4096
     python benchmark/gemm/benchmark_batch_invariant.py --nk 128 8192 --flashinfer-legacy --csv gemm.csv
+    python benchmark/gemm/benchmark_batch_invariant.py --formats bf16 --bf16-output fp32 --nk 256 7168
 
 For each (format, N, K), all M share the same weights, scales and activation rows.
 The native baseline uses the first buildable backend plan recommended for the
@@ -37,11 +38,11 @@ def bf16_graph(inputs, out):
     a, b = inputs
     graph = cudnn.pygraph(compute_data_type=cudnn.data_type.FLOAT)
     x, w = graph.tensor_like(a.unsqueeze(0)), graph.tensor_like(b.unsqueeze(0))
-    y = graph.matmul(A=x, B=w).set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+    y = graph.matmul(A=x, B=w).set_output(True).set_data_type(cudnn.data_type.FLOAT if out.dtype == torch.float32 else cudnn.data_type.BFLOAT16)
     return graph, {x: a.unsqueeze(0), w: b.unsqueeze(0), y: out.unsqueeze(0)}
 
 
-def problems(fmt, sizes, n, k, quant_dtype):
+def problems(fmt, sizes, n, k, out_dtype):
     sizes = sorted(set(sizes), reverse=True)
     if fmt == "bf16":
         rng = torch.Generator(device="cuda").manual_seed(913)
@@ -49,7 +50,7 @@ def problems(fmt, sizes, n, k, quant_dtype):
         weight = torch.randn((n, k), device="cuda", dtype=torch.bfloat16, generator=rng).T
         for m in sizes:
             inputs = (activations[:m], weight)
-            out = activations.new_empty((m, n))
+            out = activations.new_empty((m, n), dtype=out_dtype)
             yield inputs, out, partial(bf16_graph, inputs, out), None
         return
 
@@ -57,7 +58,7 @@ def problems(fmt, sizes, n, k, quant_dtype):
     for m in sizes:
         case = full if m == sizes[0] else full.select_rows(range(m))
         inputs = case.inputs()
-        out = torch.empty((*case.x.shape[:-1], n), device=case.x.device, dtype=quant_dtype)
+        out = torch.empty((*case.x.shape[:-1], n), device=case.x.device, dtype=out_dtype)
         yield inputs, out, partial(quantized_graph, case, inputs, out, rank_three=True), case
 
 
@@ -170,8 +171,8 @@ def measure(runs, out, expected, args):
 
 def benchmark(writer, fmt, n, k, args):
     reference = None
-    quant_dtype = torch.bfloat16 if args.quant_output == "bf16" else torch.float16
-    for inputs, out, make_graph, case in problems(fmt, args.m, n, k, quant_dtype):
+    out_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.bf16_output if fmt == "bf16" else args.quant_output]
+    for inputs, out, make_graph, case in problems(fmt, args.m, n, k, out_dtype):
         m = out.size(-2)
         runs = {"batch_invariant": cudnn_plan(make_graph, out, native=False)}
         out.fill_(float("nan"))
@@ -213,7 +214,8 @@ def main():
     p.add_argument(
         "--nk", action="append", nargs=2, type=positive_int, metavar=("N", "K"), help="Repeat for additional weight shapes. Defaults: 4096 4096 and 128 8192"
     )
-    p.add_argument("--quant-output", choices=("bf16", "fp16"), default="bf16", help="Output type for quantized inputs. The BF16 input path returns BF16.")
+    p.add_argument("--quant-output", choices=("bf16", "fp16"), default="bf16", help="Output type for quantized inputs")
+    p.add_argument("--bf16-output", choices=("bf16", "fp32"), default="bf16", help="Output type for BF16 inputs")
     p.add_argument("--flashinfer-legacy", action="store_true", help="Compare and bitwise-check the original FlashInfer implementations")
     p.add_argument("--warmup", type=positive_int, default=3)
     p.add_argument("--bundle", type=positive_int, default=8, help="Forward calls per CUDA graph replay")

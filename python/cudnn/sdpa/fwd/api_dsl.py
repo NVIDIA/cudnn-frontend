@@ -552,14 +552,6 @@ def _torch_stream_context(
 # reverse-row LPT.
 _SCHED_L2_BUDGET_BYTES = 50 * 1024 * 1024
 
-# SM count per device for the persistent THD grid. A device property cannot
-# change under a live process, and the query costs ~7 us on the execute hot
-# path, so resolve it once per device.
-_THD_CTAS_CACHE: dict = {}
-# Raw multi_processor_count, cached separately: _THD_CTAS_CACHE holds an
-# already-scaled CTA count, so the two cannot share a key.
-_THD_SMS_CACHE: dict = {}
-
 
 def _thd_cache_key(device):
     """Cache key for a device. ``torch.device("cuda")`` carries index None and
@@ -570,13 +562,10 @@ def _thd_cache_key(device):
 
 
 def _device_sm_count(device) -> int:
-    """``multi_processor_count``, resolved once per device (see above)."""
-    key = _thd_cache_key(device)
-    n = _THD_SMS_CACHE.get(key)
-    if n is None:
-        n = torch.cuda.get_device_properties(device).multi_processor_count
-        _THD_SMS_CACHE[key] = n
-    return n
+    """SMs a plan on ``device`` may use: the build's green-context partition, else the device's."""
+    from cudnn.frost.device import multiprocessor_count
+
+    return multiprocessor_count(_thd_cache_key(device))
 
 
 def _causal_sched_policy(s_kv: int, d_qk: int, d_v: int, elem_bytes: int, kv_heads: Optional[int] = None, l2_bytes: Optional[int] = None) -> int:
@@ -3292,13 +3281,17 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 "Rubin half PackGQA at D256 is wired on the decode tile (a decode-shaped dense graph: S_q x G packed rows within its routed envelope) and on the paged half THD prefill (CGA2, unsplit) only; the dense d256 prefill kernel runs unpacked",
             )
             _width = self._standalone_cga(int(s_qo))
+            from .kernels.sm100.d128_fp8_swap_ab.contract import PACK_GQA_REQUIRES_DIVISIBLE as _SWAP_AB_DIVISIBLE
+
+            # An explicit per-tensor FP8 swap-AB request packs by that body's rule; a request it cannot serve declines at SWAP_AB below.
+            _default_divisible = _SWAP_AB_DIVISIBLE if (self.swap_ab == 1 and self._fp8 and self._pertensor) else True
             self._value_error_if(
                 not pack_gqa_supported(
                     int(h_qo),
                     int(h_kv),
                     partial=_partial,
                     # The SM100 / SM103 half D128 decode tile (dense, cga1) packs the whole group whatever its divisibility.
-                    requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", True)
+                    requires_divisible=getattr(getattr(self, "_selected_kernel", None), "pack_gqa_requires_divisible", _default_divisible)
                     and not (self._device_cc != (10, 7) and not self._fp8 and not self.thd and self.flavor == _SM100_DECODE_FLAVOR and _width == 1)
                     or self._decode_tile_pack_g_divisor(_width),
                 )
@@ -4222,7 +4215,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         if self.swap_ab is not None:
             self._not_implemented_error_if(
                 not self._fp8_swap_ab_leg(),
-                "SWAP_AB requires per-tensor FP8 SM100 D64 paged or SM100/SM103/SM107 D128 dense decode, CGA1 and supported query geometry, without extra epilogues",
+                "SWAP_AB requires per-tensor FP8 SM100 D64 paged, SM107 D128 paged (group packed) or SM100/SM103/SM107 D128 dense decode, CGA1 and supported query geometry, without extra epilogues",
             )
         if self.cluster_reduce:
             reason = self._cluster_reduce_decline()
@@ -4806,13 +4799,15 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         # independently addressable KV head in that body.
         decode_pack = int(params.qh_per_kh) if self.pack_gqa else 1
         decode_rows = self.s_q_max * decode_pack
+        from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
+
         # D64 uses the same 128-element physical envelope: TMA zero-fills
         # the extra columns, with no staging copy. Up to four eight-column
         # token units cover short MTP queries without running both 128-row
         # prefill sub-tiles. D128 keeps its existing one-unit envelope.
         explicit_fp8_decode = self.swap_ab == 1 and self._fp8_swap_ab_leg()
         fp8_d64_decode = explicit_fp8_decode and self.flavor == (64, 64)
-        if explicit_fp8_decode and not self.paged:
+        if explicit_fp8_decode and (not self.paged or self._device_cc == (10, 7)):
             params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=8)
         elif (
             self._device_cc in ((10, 0), (10, 3))
@@ -4821,7 +4816,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.paged
             and not self.thd
             and not self._low_bit_kv
-            and (0 < decode_rows <= 8 or fp8_d64_decode)
+            and (0 < decode_rows <= 8 or fp8_d64_decode or (not self._fp8 and d128_live_columns(self.s_q_max, decode_pack, self._device_cc)))
             and (
                 (not self._fp8 and params.dtype_o in (-1, params.dtype_qkv))
                 or (
@@ -4846,7 +4841,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.score_max_desc is None
             and self.score_sum_exp_desc is None
         ):
-            params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=8)
+            live = 8 if self._fp8 else d128_live_columns(self.s_q_max, decode_pack, self._device_cc)
+            params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live)
         return params
 
     def compile(self) -> None:
@@ -4984,6 +4980,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         """The compile key of an explicit-ABI template: only what specializes the
         traced code (every extent and stride is a runtime argument)."""
         if self.packed_thd_split:
+            # The packed hosts trace their combine without the programmatic-dependent-launch form; a requested PDL plan is
+            # declined here rather than silently launched serially.
+            self._not_implemented_error_if(
+                self.use_pdl, "use_pdl=True: the packed THD split host carries no programmatic-dependent-launch form; declare use_pdl=False"
+            )
             ps = self._paged_pool_stride(self.k_desc) if self.paged else None
             return dict(
                 has_lse=self.lse_desc is not None,
@@ -6675,9 +6676,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         return thd_split_workspace(base, self.split_kv, capacity, self.h_q, self.head_dim_v, stats_slabs=2 if self.batch_invariant else 1)
 
     def _persistent_ctas(self, device) -> int:
-        """The persistent D128 grid cap: the device's SM count. One CTA per SM fits (min_blocks_per_mp=1, 196,704 B of
-        SMEM), and a CTA with no item left just retires, so more would only queue behind the first wave. A device
-        property, cached per device by _device_sm_count: plan-time (python/cudnn/AGENTS.md Rule 4). Deliberately not
+        """The persistent D128 grid cap: the SMs the plan may use (_device_sm_count: the build's green-context
+        partition, else the device). One CTA per SM fits (min_blocks_per_mp=1, 196,704 B of SMEM), and a CTA with no
+        item left just retires, so more would only queue behind the first wave. Read at plan time (python/cudnn/AGENTS.md Rule 4). Deliberately not
         SdpaFwdDslSm120._persistent_ctas: FROST_THD_CTAS and FROST_THD_CTAS_PER_SM tune THD grids and must not resize
         this one. Tests force a count by patching this method or by calling the template's compile() directly."""
         return _device_sm_count(device)
@@ -6935,10 +6936,10 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
     per-Q-head attention-sink logits; and THD (ragged / fully packed
     variable-length) batches, compiled at plan time with runtime token totals.
 
-    FP16/BF16 head dims divisible by 8 through D128 additionally accept dense queries over independent
+    FP16/BF16 head dims divisible by 8 through D256 additionally accept dense or THD queries over independent
     HND/NHD K/V page pools, with independent block tables and device KV lengths.
-    This native paged leg uses unsplit 64/128-row prefill tiles or 16/32-row
-    decode tiles with optional split-KV. Decode additionally serves independently sized head dims through256.
+    This native paged leg uses unsplit 64/128-row prefill tiles or 16/32-row decode tiles with
+    optional split-KV; FP8 pages under half queries widen on the general and decode tiles only.
     It retains equal K/V page capacities
     and the shared page-size domain.
 
@@ -7011,16 +7012,14 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
                     or self.v_desc.ndim != 4
                     or not _sm120_paged_head_dims_supported(self.q_desc.shape[3], self.v_desc.shape[3])
                 ),
-                "SM120 THD queries over paged KV are served by the FP16/BF16 general tile with head dims through 128, divisible by 8",
+                "SM120 THD queries over paged KV are served by the FP16/BF16 prefill tiles with head dims through 256, divisible by 8",
             )
             self._not_implemented_error_if(
                 self.q_desc.ndim != 4
                 or self.v_desc.ndim != 4
                 or (self.q_desc.dtype not in (torch.float16, torch.bfloat16) and not fp8_paged)
-                or not _sm120_paged_head_dims_supported(
-                    self.q_desc.shape[3], self.v_desc.shape[3], decode=fp8_paged or self.tile_m in _SM120_DECODE_Q_TILES, d512=not fp8_paged, d576=not fp8_paged
-                ),
-                "SM120 paged KV requires FP16/BF16 head dims divisible by 8 through 128 for prefill, 256 for decode, or D512/D576-V512 wide envelopes; per-tensor FP8 through 256",
+                or not _sm120_paged_head_dims_supported(self.q_desc.shape[3], self.v_desc.shape[3], d512=not fp8_paged, d576=not fp8_paged),
+                "SM120 paged KV requires FP16/BF16 head dims divisible by 8 through 256, or D512/D576-V512 wide envelopes; per-tensor FP8 through 256",
             )
             self._not_implemented_error_if(
                 self.split_kv > 1
@@ -7163,6 +7162,10 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             self._not_implemented_error_if(
                 not getattr(_pybind_module._SdpaDenseBinder, "supports_mixed_fp8_kv", False),
                 "mixed half-Q/FP8-KV requires the matching native cuDNN Frontend extension",
+            )
+            self._not_implemented_error_if(
+                self.tile_m not in _SM120_DECODE_Q_TILES and _sm120_pick_flavor(int(d_q), int(d_v), False) == _SM120_D256_FLAVOR,
+                "SM120 mixed FP8 paged KV on the D256 template requires a decode tile (tile_m=16 or 32)",
             )
         # Kernel flavor (config_sm120.F16_FLAVORS / FP8_FLAVORS); None = the general template.
         self.flavor = _sm120_pick_flavor(int(d_q), int(d_v), self._fp8)
@@ -7842,18 +7845,11 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         under-launching only costs parallelism. One CTA per SM matches the
         kernel's ``min_blocks_per_mp``.
         """
-        key = _thd_cache_key(device)
-        n = _THD_CTAS_CACHE.get(key)
-        if n is None:
-            forced = int(os.environ.get("FROST_THD_CTAS", "0"))
-            if forced > 0:
-                n = forced
-            else:
-                sms = torch.cuda.get_device_properties(device).multi_processor_count
-                per_sm = int(os.environ.get("FROST_THD_CTAS_PER_SM", "1"))
-                n = max(1, sms * max(1, per_sm))
-            _THD_CTAS_CACHE[key] = n
-        return n
+        forced = int(os.environ.get("FROST_THD_CTAS", "0"))
+        if forced > 0:
+            return forced
+        per_sm = int(os.environ.get("FROST_THD_CTAS_PER_SM", "1"))
+        return max(1, _device_sm_count(device) * max(1, per_sm))
 
     def _can_prepare_layout(self):
         operands = (self.q_desc,) + (() if self.paged else (self.k_desc, self.v_desc)) + (() if self.split_kv > 1 else (self.o_desc,))
