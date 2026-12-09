@@ -125,9 +125,9 @@ def test_shared_expert_bf16_product_abi(torchrun_world):
                 BufferRegion("input", capacity * hidden, 128),
                 BufferRegion("input_sf", 2 * padding * (hidden // 32), 128),
                 BufferRegion("output", capacity * hidden * 2, 128),
-                BufferRegion("workspace", symmetric[0], symmetric[1]),
+                BufferRegion("kernel_shared_workspace", symmetric[0], symmetric[1]),
             ),
-            local_regions=(BufferRegion("workspace", local[0], local[1]),),
+            local_regions=(BufferRegion("kernel_local_workspace", local[0], local[1]),),
         )
     runtime = get_runtime_manager().acquire(config, device)
     owner = WorkspaceOwner(requirements, runtime)
@@ -171,11 +171,12 @@ def test_shared_expert_bf16_product_abi(torchrun_world):
 
             saved = [saved_outputs(), saved_outputs()]
             mapper = view.peer_mapping.to_sym_buffer_host()
-            shared_ptr = _to_cute_ptr(view.symmetric["workspace"], assumed_align=symmetric[1])
-            local_ptr = _to_cute_ptr(view.local["workspace"], assumed_align=local[1])
+            shared_ptr = _to_cute_ptr(view.symmetric["kernel_shared_workspace"], assumed_align=symmetric[1])
+            local_workspace = view.local["kernel_local_workspace"]
+            local_ptr = _to_cute_ptr(local_workspace, assumed_align=local[1])
             workspace = kernel.routed._mega_device_workspace
             count_region = kernel.routed.col_quant_sizes_region
-            route_counts = view.local["workspace"].narrow(0, workspace.offset(count_region), workspace.nbytes(count_region)).view(torch.int32)
+            route_counts = local_workspace.narrow(0, workspace.offset(count_region), workspace.nbytes(count_region)).view(torch.int32)
 
             def bind(tokens, bundle):
                 weights = shared_weights[bundle]
