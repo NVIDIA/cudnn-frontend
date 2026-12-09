@@ -50,6 +50,7 @@ from typing import Any, Literal, Tuple, Optional, overload
 
 import cutlass
 
+from cudnn._torch_stream import device_context
 from cudnn.api_base import APIBase, TupleDict, ceil_div, get_device_type
 from cudnn.datatypes import _convert_to_cutlass_data_type
 from cudnn.cpp_launcher import cpp_launched
@@ -59,6 +60,7 @@ from cudnn.tensor_adapter import (
     framework_dtype,
     get_compute_capability,
     has_tcgen05,
+    has_wgmma,
     get_device,
     get_shape,
     get_strides,
@@ -94,6 +96,7 @@ def _block_scaled_dtype_pairs():
 
 
 from ._bf16_api import GroupedGemmGluBf16API
+from ..unfused.moe_grouped_gemm_sm90 import schedule_override
 
 _GLU_STREAMING_OPTION_NAMES = ("streaming_signal_capacity", "device_layout", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp")
 
@@ -105,6 +108,13 @@ def _glu_streaming_options(values) -> dict:
 
 
 from ._blockscaled_api import GroupedGemmGluBlockScaledAPI
+
+
+def _default_mma_tiler(mma_tiler_mn: Optional[Tuple[int, int]], arch: str) -> Optional[Tuple[int, int]]:
+    """The CTA tile when the caller gives none: (256, 256), or None for SM90, whose BF16 API picks it with the schedule."""
+    if mma_tiler_mn is not None:
+        return tuple(mma_tiler_mn)
+    return None if arch == "sm90" else (256, 256)
 
 
 @dataclass(frozen=True)
@@ -129,7 +139,7 @@ class GluCall:
     c_dtype: Optional[torch.dtype] = None
     d_dtype: Optional[torch.dtype] = None
     cd_major: str = "n"
-    mma_tiler_mn: Tuple[int, int] = (256, 256)
+    mma_tiler_mn: Optional[Tuple[int, int]] = (256, 256)
     cluster_shape_mn: Optional[Tuple[int, int]] = None
     sf_vec_size: int = 16
     sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None
@@ -152,6 +162,7 @@ class GluCall:
     num_experts: Optional[int] = None
     scheduler_counter_tensor: Optional[torch.Tensor] = None
     glu_layout: str = "interleaved_32"
+    arch: str = "sm100"
     streaming_signal_capacity: Optional[int] = None
     streaming_signal_workspace: Optional[torch.Tensor] = None
     device_layout: bool = False
@@ -162,6 +173,8 @@ class GluCall:
 
 class GroupedGemmGluSm100(APIBase):
     """Stable public facade that selects the GLU backend during support checking."""
+
+    _ARCH = "sm100"
 
     supports_glu_layouts = GLU_LAYOUTS
     supports_gate_then_up_precisions = ("bf16", "nvfp4", "mxfp8")
@@ -256,6 +269,7 @@ class GroupedGemmGluSm100(APIBase):
             reject_streaming_options(_glu_streaming_options(self._pending_init_kwargs), "with JAX arrays")
         if acc_dtype is None:
             self._pending_init_kwargs["acc_dtype"] = cutlass.Float32
+        self._pending_init_kwargs["mma_tiler_mn"] = _default_mma_tiler(mma_tiler_mn, self._ARCH)
         self._implementation = None
         self._device_index = operand_device_index(sample_a)
 
@@ -313,12 +327,16 @@ class GroupedGemmGluSm100(APIBase):
                     act_func=kwargs["act_func"],
                     b_major=kwargs["b_major"],
                     use_dynamic_sched=kwargs["use_dynamic_sched"],
+                    arch=self._ARCH,
                 )
+            elif self._ARCH == "sm90":
+                raise NotImplementedError("The SM90 grouped GEMM GLU supports BF16 operands only (no scale factors)")
             else:
                 if detect_framework(kwargs["sample_a"]) == "jax":
                     raise ValueError(_JAX_BLOCK_SCALED_ERROR)
                 block_kwargs = dict(kwargs)
                 block_kwargs.pop("generate_c", None)
+                block_kwargs["mma_tiler_mn"] = block_kwargs["mma_tiler_mn"] or (256, 256)
                 if block_kwargs["vector_f32"] is None:
                     block_kwargs["vector_f32"] = True
                 # The block-scaled implementation is torch-native: hand it torch dtypes.
@@ -610,7 +628,7 @@ def _grouped_gemm_glu_block_scaled_call(call: GluCall, memo_key: Optional[tuple]
     c_dtype = framework_dtype(call.c_dtype, "torch")
     d_dtype = framework_dtype(call.d_dtype, "torch")
     b_dtype = framework_dtype(call.b_dtype, "torch") if call.b_dtype is not None else None
-    mma_tiler_mn = call.mma_tiler_mn
+    mma_tiler_mn = call.mma_tiler_mn or (256, 256)
     cluster_shape_mn = call.cluster_shape_mn
     sf_vec_size = call.sf_vec_size
     sf_fp8_dtype_override = call.sf_fp8_dtype_override
@@ -1151,7 +1169,12 @@ def _normalize_glu_call(call: GluCall) -> tuple[GluCall, GroupedGemmBackend]:
         raise RuntimeError("CUDA is not available")
     major, minor = get_compute_capability()
     compute_capability = major * 10 + minor
-    if not has_tcgen05(major):
+    if call.arch == "sm90":
+        if backend is not GroupedGemmBackend.BF16:
+            raise NotImplementedError("The SM90 grouped GEMM GLU supports BF16 operands only (no scale factors)")
+        if not has_wgmma(major):
+            raise RuntimeError(f"The SM90 grouped GEMM GLU requires SM90 (WGMMA), found SM{compute_capability}")
+    elif not has_tcgen05(major):
         raise RuntimeError(f"GroupedGemmGluSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{compute_capability}")
     return normalized, backend
 
@@ -1220,6 +1243,7 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
     workspace_bytes = (128 * call.num_experts if call.weight_mode == MoEWeightMode.DISCRETE else 0) + (4 if call.use_dynamic_sched else 0)
     cache_key = backend_cache_key(
         GroupedGemmBackend.BF16,
+        call.arch,
         call.glu_layout,
         call.weight_mode,
         call.act_func,
@@ -1244,6 +1268,8 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
         call.generate_c,
         call.b_major,
         call.use_dynamic_sched,
+        # The SM90 schedule is a function of the shapes and tile in this key plus the forced one.
+        schedule_override(),
         workspace_bytes,
         ((get_device(call.a_tensor).type, get_device(call.a_tensor).index)),
         overlap_margin,
@@ -1252,7 +1278,7 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
     if cache_key in _cache_of_GroupedGemmGluSm100Objects:
         api = _cache_of_GroupedGemmGluSm100Objects[cache_key]
     else:
-        api = GroupedGemmGluSm100(
+        api = (_GroupedGemmGluSm90 if call.arch == "sm90" else GroupedGemmGluSm100)(
             sample_a=call.a_tensor,
             glu_layout=call.glu_layout,
             sample_c=c_tensor,
@@ -1328,9 +1354,8 @@ def _grouped_gemm_glu_bf16_call(call: GluCall, memo_key: Optional[tuple] = None)
     )
 
 
-@cpp_launched(env=LAUNCHER_ENV, stream="current_stream")
-@wrapper_on_operand_device
-def grouped_gemm_glu_wrapper_sm100(
+def _grouped_gemm_glu_wrapper(
+    op_class: type,
     a_tensor: torch.Tensor,
     sfa_tensor: Optional[torch.Tensor],
     padded_offsets: torch.Tensor,
@@ -1349,7 +1374,7 @@ def grouped_gemm_glu_wrapper_sm100(
     c_dtype: Optional[torch.dtype] = None,
     d_dtype: Optional[torch.dtype] = None,
     cd_major: str = "n",
-    mma_tiler_mn: Tuple[int, int] = (256, 256),
+    mma_tiler_mn: Optional[Tuple[int, int]] = None,
     cluster_shape_mn: Optional[Tuple[int, int]] = None,
     sf_vec_size: int = 16,
     vector_f32: Optional[bool] = None,
@@ -1377,40 +1402,10 @@ def grouped_gemm_glu_wrapper_sm100(
     launch_pdl_dependents_at_entry: bool = False,
     compact_sfa_sf_warp: bool = False,
 ) -> TupleDict:
-    """Dispatch grouped GEMM GLU with metadata caching.
-
-    Block-scaled inputs also accept row-major A (m, k), B (experts, n, k),
-    prob (m,), and contiguous SFA/SFB buffers containing already MMA-packed bytes.
-    A 2-D A selects 2-D C/D/D_col and physical contiguous 6-D SFD outputs.
-    BF16 torch inputs accept the same A, B, and prob layouts.
-    Canonical MXFP8 JAX arrays and tracers (dense b_tensor with sfa_tensor)
-    dispatch to grouped_gemm_glu_jax_sm100, including under jax.jit. Set
-    sf_vec_size=32 and an explicit FP8 d_dtype; unsupported options raise.
-    glu_layout selects persistent branch order for B, bias, SFB, and saved C.
-    The default interleaved_32 preserves the existing layout. gate_then_up accepts
-    contiguous gate and up halves and remaps them inside the SM100/103 kernel.
-    scheduler_counter_tensor optionally supplies a caller-owned CUDA int32 counter
-    for dense dynamic scheduling. Initialize it to zero on the execution stream
-    before each call; use distinct counters for overlapping invocations and GEMMs.
-
-    Streaming input (block-scaled on SM100 and SM107, dense weights, use_dynamic_sched=True; see
-    docs/operations/moe/streaming_signal_contract.md, section 4c):
-    streaming_signal_capacity lets a concurrent producer release A and SFA one 256-row
-    M tile at a time through signal[] in streaming_signal_workspace, a caller-owned
-    CUDA uint8 buffer of streaming_signal_workspace_offsets(streaming_signal_capacity=,
-    num_experts=)["total_bytes"] bytes that the caller resets before every call
-    (reset_streaming_signal_workspace); the wrapper never allocates or resets it.
-    device_layout lets the producer also write padded_offsets (the view layout[1:]).
-    use_pdl launches the GEMM as the programmatic dependent of the kernel before it
-    (no amax is allocated, so nothing is enqueued ahead of the GEMM);
-    launch_pdl_dependents_at_entry lets the GEMM's own dependent launch at entry.
-    compact_sfa_sf_warp takes sfa_tensor as compact E8M0 rows [M, K / 32] (MXFP8,
-    K % 512 == 0; on SM107 also NVFP4 E4M3 rows [M, K / 16]). The defaults leave the
-    call and its compiled kernel unchanged.
-    """
     check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor, "streaming_signal_capacity")
     check_streaming_signal_capacity(streaming_signal_capacity, a_tensor)
     validate_glu_layout(glu_layout)
+    mma_tiler_mn = _default_mma_tiler(mma_tiler_mn, op_class._ARCH)
     if glu_layout != "interleaved_32" and detect_framework(a_tensor) != "torch":
         raise NotImplementedError("gate_then_up GLU currently supports torch inputs only")
     if glu_layout == "gate_then_up":
@@ -1430,6 +1425,8 @@ def grouped_gemm_glu_wrapper_sm100(
         from ..canonical_jax import check_jax_wrapper_options
         from .jax_api import grouped_gemm_glu_jax_sm100
 
+        if op_class._ARCH == "sm90":
+            raise NotImplementedError("The SM90 grouped GEMM GLU supports torch tensors only")
         check_jax_wrapper_options(
             acc_dtype=acc_dtype,
             cd_major=cd_major,
@@ -1479,6 +1476,7 @@ def grouped_gemm_glu_wrapper_sm100(
     # operand, including the data pointers the key deliberately omits. linear_offset is
     # excluded on purpose (it is not part of the op cache key either) and passed through.
     memo_key = (
+        op_class,
         type(a_tensor),
         wrapper_operand_meta(a_tensor),
         wrapper_operand_meta(scheduler_counter_tensor),
@@ -1499,7 +1497,7 @@ def grouped_gemm_glu_wrapper_sm100(
         c_dtype,
         d_dtype,
         cd_major,
-        tuple(mma_tiler_mn),
+        None if mma_tiler_mn is None else tuple(mma_tiler_mn),
         None if cluster_shape_mn is None else tuple(cluster_shape_mn),
         sf_vec_size,
         sf_fp8_dtype_override,
@@ -1516,6 +1514,7 @@ def grouped_gemm_glu_wrapper_sm100(
         use_single_group_runtime_offsets,
         generate_c,
         glu_layout,
+        schedule_override(),
         streaming_signal_capacity,
         bool(device_layout),
         bool(use_pdl),
@@ -1630,6 +1629,7 @@ def grouped_gemm_glu_wrapper_sm100(
         use_single_group_runtime_offsets=use_single_group_runtime_offsets,
         current_stream=current_stream,
         generate_c=generate_c,
+        arch=op_class._ARCH,
         streaming_signal_capacity=streaming_signal_capacity,
         streaming_signal_workspace=streaming_signal_workspace,
         device_layout=device_layout,
@@ -1659,15 +1659,255 @@ def grouped_gemm_glu_wrapper_sm100(
     return _grouped_gemm_glu_block_scaled_call(call, memo_key)
 
 
+@cpp_launched(env=LAUNCHER_ENV, stream="current_stream")
+@wrapper_on_operand_device
+def grouped_gemm_glu_wrapper_sm100(
+    a_tensor: torch.Tensor,
+    sfa_tensor: Optional[torch.Tensor],
+    padded_offsets: torch.Tensor,
+    alpha_tensor: torch.Tensor,
+    b_tensor: Optional[torch.Tensor] = None,
+    sfb_tensor: Optional[torch.Tensor] = None,
+    bias_tensor: Optional[torch.Tensor] = None,
+    b_ptrs: Optional[torch.Tensor] = None,
+    sfb_ptrs: Optional[torch.Tensor] = None,
+    n: Optional[int] = None,
+    b_dtype: Optional[torch.dtype] = None,
+    b_major: str = "k",
+    norm_const_tensor: Optional[torch.Tensor] = None,
+    prob_tensor: Optional[torch.Tensor] = None,
+    acc_dtype: Optional[torch.dtype] = None,
+    c_dtype: Optional[torch.dtype] = None,
+    d_dtype: Optional[torch.dtype] = None,
+    cd_major: str = "n",
+    mma_tiler_mn: Tuple[int, int] = (256, 256),
+    cluster_shape_mn: Optional[Tuple[int, int]] = None,
+    sf_vec_size: int = 16,
+    vector_f32: Optional[bool] = None,
+    m_aligned: int = 256,
+    discrete_col_sfd: bool = False,
+    act_func: str = "swiglu",
+    linear_offset: Optional[float] = None,
+    geglu_alpha: float = 1.702,
+    glu_clamp_max: float = 7.0,
+    glu_clamp_min: float = -7.0,
+    situ_beta1: float = 4.0,
+    situ_beta2: float = 25.0,
+    use_dynamic_sched: bool = False,
+    use_single_group_runtime_offsets: bool = False,
+    current_stream: Optional[cuda.CUstream] = None,
+    generate_c: bool = False,
+    sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
+    *,
+    scheduler_counter_tensor: Optional[torch.Tensor] = None,
+    glu_layout: str = "interleaved_32",
+    streaming_signal_capacity: Optional[int] = None,
+    streaming_signal_workspace: Optional[torch.Tensor] = None,
+    device_layout: bool = False,
+    use_pdl: bool = False,
+    launch_pdl_dependents_at_entry: bool = False,
+    compact_sfa_sf_warp: bool = False,
+) -> TupleDict:
+    """Dispatch grouped GEMM GLU with metadata caching.
+
+    Block-scaled inputs also accept row-major A (m, k), B (experts, n, k),
+    prob (m,), and contiguous SFA/SFB buffers containing already MMA-packed bytes.
+    A 2-D A selects 2-D C/D/D_col and physical contiguous 6-D SFD outputs.
+    BF16 torch inputs accept the same A, B, and prob layouts.
+    Canonical MXFP8 JAX arrays and tracers (dense b_tensor with sfa_tensor)
+    dispatch to grouped_gemm_glu_jax_sm100, including under jax.jit. Set
+    sf_vec_size=32 and an explicit FP8 d_dtype; unsupported options raise.
+    glu_layout selects persistent branch order for B, bias, SFB, and saved C.
+    The default interleaved_32 preserves the existing layout. gate_then_up accepts
+    contiguous gate and up halves and remaps them inside the SM100/103 kernel.
+    scheduler_counter_tensor optionally supplies a caller-owned CUDA int32 counter
+    for dense dynamic scheduling. Initialize it to zero on the execution stream
+    before each call; use distinct counters for overlapping invocations and GEMMs.
+
+    Streaming input (block-scaled on SM100 and SM107, dense weights, use_dynamic_sched=True; see
+    docs/operations/moe/streaming_signal_contract.md, section 4c):
+    streaming_signal_capacity lets a concurrent producer release A and SFA one 256-row
+    M tile at a time through signal[] in streaming_signal_workspace, a caller-owned
+    CUDA uint8 buffer of streaming_signal_workspace_offsets(streaming_signal_capacity=,
+    num_experts=)["total_bytes"] bytes that the caller resets before every call
+    (reset_streaming_signal_workspace); the wrapper never allocates or resets it.
+    device_layout lets the producer also write padded_offsets (the view layout[1:]).
+    use_pdl launches the GEMM as the programmatic dependent of the kernel before it
+    (no amax is allocated, so nothing is enqueued ahead of the GEMM);
+    launch_pdl_dependents_at_entry lets the GEMM's own dependent launch at entry.
+    compact_sfa_sf_warp takes sfa_tensor as compact E8M0 rows [M, K / 32] (MXFP8,
+    K % 512 == 0; on SM107 also NVFP4 E4M3 rows [M, K / 16]). The defaults leave the
+    call and its compiled kernel unchanged.
+    """
+    return _grouped_gemm_glu_wrapper(GroupedGemmGluSm100, **locals())
+
+
+class _GroupedGemmGluSm90(GroupedGemmGluSm100):
+    """:class:`GroupedGemmGluSm100` on SM90 (Hopper): the same arguments and lifecycle, running the SM90 BF16 GLU kernel
+    (``glu_layout`` "interleaved_32" or "gate_then_up").
+
+    Private: ``cudnn.ops.grouped_gemm_glu_forward`` is the public entry point on SM90.
+    """
+
+    _ARCH = "sm90"
+    supports_glu_layouts = GLU_LAYOUTS
+    supports_gate_then_up_precisions = ("bf16",)
+    # gate_then_up runs every SM90 tile and schedule: no preferred tile (SM100's (256, 256) is not an SM90 tile).
+    preferred_gate_then_up_mma_tiler = None
+
+
+def grouped_gemm_glu_forward(
+    a_tensor: torch.Tensor,
+    sfa_tensor: Optional[torch.Tensor],
+    padded_offsets: torch.Tensor,
+    alpha_tensor: torch.Tensor,
+    b_tensor: Optional[torch.Tensor] = None,
+    sfb_tensor: Optional[torch.Tensor] = None,
+    bias_tensor: Optional[torch.Tensor] = None,
+    b_ptrs: Optional[torch.Tensor] = None,
+    sfb_ptrs: Optional[torch.Tensor] = None,
+    n: Optional[int] = None,
+    b_dtype: Optional[torch.dtype] = None,
+    b_major: str = "k",
+    norm_const_tensor: Optional[torch.Tensor] = None,
+    prob_tensor: Optional[torch.Tensor] = None,
+    acc_dtype: Optional[torch.dtype] = None,
+    c_dtype: Optional[torch.dtype] = None,
+    d_dtype: Optional[torch.dtype] = None,
+    cd_major: str = "n",
+    mma_tiler_mn: Optional[Tuple[int, int]] = None,
+    cluster_shape_mn: Optional[Tuple[int, int]] = None,
+    sf_vec_size: int = 16,
+    vector_f32: Optional[bool] = None,
+    m_aligned: int = 256,
+    discrete_col_sfd: bool = False,
+    act_func: str = "swiglu",
+    linear_offset: Optional[float] = None,
+    geglu_alpha: float = 1.702,
+    glu_clamp_max: float = 7.0,
+    glu_clamp_min: float = -7.0,
+    situ_beta1: float = 4.0,
+    situ_beta2: float = 25.0,
+    use_dynamic_sched: Optional[bool] = None,
+    use_single_group_runtime_offsets: bool = False,
+    current_stream: Optional[cuda.CUstream] = None,
+    generate_c: bool = False,
+    sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
+    *,
+    scheduler_counter_tensor: Optional[torch.Tensor] = None,
+    glu_layout: str = "interleaved_32",
+    streaming_signal_capacity: Optional[int] = None,
+    streaming_signal_workspace: Optional[torch.Tensor] = None,
+    device_layout: bool = False,
+    use_pdl: bool = False,
+    launch_pdl_dependents_at_entry: bool = False,
+    compact_sfa_sf_warp: bool = False,
+) -> TupleDict:
+    """MoE grouped GEMM fused with a GLU (SwiGLU / GeGLU) epilogue, on SM90 or SM100-class (tcgen05) GPUs.
+
+    The arguments and outputs are those of ``grouped_gemm_glu_wrapper_sm100`` (see
+    docs/operations/gemm_fusions/grouped_gemm_glu.md), and the call runs on the GPU that holds ``a_tensor``:
+
+    - SM100-class GPUs (tcgen05) run ``grouped_gemm_glu_wrapper_sm100``, BF16 or block-scaled; ``mma_tiler_mn=None``
+      selects (256, 256) and ``use_dynamic_sched=None`` the static scheduler.
+    - SM90 GPUs run the Hopper (WGMMA) BF16 kernel with the dynamic scheduler; ``mma_tiler_mn=None`` lets it pick the
+      tile with its warp-group schedule. Arguments it does not implement raise ``ValueError`` naming the parameter.
+
+    Args:
+        a_tensor: CUDA torch tensor, ``(M, K)`` activations with 256-row padded expert segments.
+        padded_offsets: int32 or int64 ``(experts,)`` cumulative padded row ends.
+        mma_tiler_mn: The CTA tile, or ``None`` for the architecture's default.
+        use_dynamic_sched: ``True`` for the dynamic (atomic-counter) scheduler, ``False`` for the static one, ``None``
+            for the architecture's default (static on SM100-class GPUs, dynamic on SM90).
+
+    Returns:
+        TupleDict with ``c_tensor`` (``None`` unless ``generate_c``), ``d_tensor``, ``d_col_tensor``, ``amax_tensor``,
+        ``sfd_row_tensor`` and ``sfd_col_tensor``.
+
+    Raises:
+        ValueError: ``a_tensor`` is not a CUDA torch tensor, or an argument the GPU's kernel does not support.
+        RuntimeError: the GPU is neither SM90 nor SM100-class.
+    """
+    args = dict(locals())
+    major, minor = _operand_capability(a_tensor, "grouped_gemm_glu_forward")
+    # Support checks, compile, the default stream and the launch follow the operand's GPU; the caller's device is restored.
+    with device_context(a_tensor.device.index):
+        if has_tcgen05(major):
+            args["mma_tiler_mn"] = (256, 256) if mma_tiler_mn is None else mma_tiler_mn
+            args["use_dynamic_sched"] = bool(use_dynamic_sched)
+            return grouped_gemm_glu_wrapper_sm100(**args)
+        if has_wgmma(major):
+            _check_sm90_glu_arguments(args)
+            args["use_dynamic_sched"] = True
+            return _grouped_gemm_glu_wrapper(_GroupedGemmGluSm90, **args)
+    raise RuntimeError(f"grouped_gemm_glu_forward requires an SM90 or SM100-class GPU; {a_tensor.device} is SM{major}{minor}")
+
+
+def _operand_capability(a_tensor, name: str) -> Tuple[int, int]:
+    """(major, minor) of the GPU holding ``a_tensor``; ValueError unless it is a CUDA torch tensor."""
+    if detect_framework(a_tensor) != "torch" or not a_tensor.is_cuda:
+        device = getattr(a_tensor, "device", None)
+        raise ValueError(f"{name} takes CUDA torch tensors; got a_tensor of type {type(a_tensor).__name__} on {device}")
+    if not cuda_is_available():
+        raise RuntimeError("CUDA is not available")
+    return get_compute_capability(a_tensor.device.index)
+
+
+def _check_sm90_glu_arguments(args: dict) -> None:
+    """Reject, by parameter name, what the SM90 BF16 GLU kernel does not implement."""
+    for name in ("sfa_tensor", "sfb_tensor", "sfb_ptrs", "norm_const_tensor", "sf_fp8_dtype_override"):
+        if args[name] is not None:
+            raise ValueError(f"{name} (block-scaled inputs) is not supported on SM90, which runs BF16 operands only")
+    for name in ("a_tensor", "b_tensor"):
+        if args[name] is not None and _convert_to_cutlass_data_type(args[name].dtype) is not cutlass.BFloat16:
+            raise ValueError(f"{name} dtype {args[name].dtype} is not supported on SM90, which runs BF16 operands only")
+    if args["sf_vec_size"] != 16 or args["discrete_col_sfd"]:
+        name = "sf_vec_size" if args["sf_vec_size"] != 16 else "discrete_col_sfd"
+        raise ValueError(f"{name} (block-scaled inputs) is not supported on SM90, which runs BF16 operands only")
+    if args["b_ptrs"] is not None:
+        raise ValueError("b_ptrs (discrete weights) is not supported on SM90; pass dense b_tensor")
+    if args["bias_tensor"] is not None:
+        raise ValueError("bias_tensor is not supported on SM90")
+    if args["b_major"] != "k":
+        raise ValueError(f"b_major={args['b_major']!r} is not supported on SM90, which takes K-major B (b_major='k')")
+    if args["act_func"] not in ("swiglu", "geglu"):
+        raise ValueError(f"act_func={args['act_func']!r} is not supported on SM90; use 'swiglu' or 'geglu'")
+    for name in ("c_dtype", "d_dtype"):
+        if args[name] is not None and _convert_to_cutlass_data_type(args[name]) is cutlass.Float32:
+            raise ValueError(f"{name}=float32 is not supported on SM90; use bfloat16 or float16")
+    if args["vector_f32"]:
+        raise ValueError("vector_f32=True is not supported on SM90")
+    if args["use_dynamic_sched"] is False:
+        raise ValueError("use_dynamic_sched=False is not supported on SM90, which runs the dynamic scheduler only")
+    if args["use_single_group_runtime_offsets"]:
+        raise ValueError("use_single_group_runtime_offsets=True is not supported on SM90")
+    if args["scheduler_counter_tensor"] is not None:
+        raise ValueError("scheduler_counter_tensor is not supported on SM90, whose kernel keeps its own tile counter")
+    for name in (
+        "streaming_signal_capacity",
+        "streaming_signal_workspace",
+        "device_layout",
+        "use_pdl",
+        "launch_pdl_dependents_at_entry",
+        "compact_sfa_sf_warp",
+    ):
+        if args[name] not in (None, False):
+            raise ValueError(f"{name} is not supported on SM90")
+
+
 grouped_gemm_glu_wrapper_sm100.supports_glu_layouts = GLU_LAYOUTS
 grouped_gemm_glu_wrapper_sm100.supports_gate_then_up_archs = GroupedGemmGluSm100.supports_gate_then_up_archs
 grouped_gemm_glu_wrapper_sm100.supports_gate_then_up_sf_fp8_dtype_overrides = GroupedGemmGluSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 grouped_gemm_glu_wrapper_sm100.supports_gate_then_up_precisions = GroupedGemmGluSm100.supports_gate_then_up_precisions
 grouped_gemm_glu_wrapper_sm100.supports_canonical_layouts = True
 grouped_gemm_glu_wrapper_sm100.supports_bf16_canonical_layouts = True
+grouped_gemm_glu_forward.supports_glu_layouts = GLU_LAYOUTS
+grouped_gemm_glu_forward.supports_gate_then_up_precisions = GroupedGemmGluSm100.supports_gate_then_up_precisions
+grouped_gemm_glu_forward.supports_canonical_layouts = True
+grouped_gemm_glu_forward.supports_bf16_canonical_layouts = True
 
 
-__all__ = ["GluCall", "GroupedGemmGluSm100", "grouped_gemm_glu_wrapper_sm100"]
+__all__ = ["GluCall", "GroupedGemmGluSm100", "grouped_gemm_glu_forward", "grouped_gemm_glu_wrapper_sm100"]
 
 grouped_gemm_glu_wrapper_sm100.supports_external_scheduler_counter = True
 

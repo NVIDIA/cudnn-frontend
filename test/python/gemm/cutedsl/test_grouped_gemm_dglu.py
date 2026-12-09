@@ -208,6 +208,73 @@ def test_grouped_gemm_dglu_wrapper_bf16(discrete, b_major, offsets_dtype):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize(
+    ("discrete", "b_major", "dynamic"),
+    [(False, "k", False), (True, "n", True)],
+    ids=["bf16-dense-static", "bf16-discrete-n-major-dynamic"],
+)
+def test_grouped_gemm_dglu_backward_matches_sm100_wrapper(discrete, b_major, dynamic, monkeypatch):
+    """On SM100, cudnn.ops.grouped_gemm_dglu_backward is grouped_gemm_dglu_wrapper_sm100: the same bytes for the same
+    call (deterministic dprob, so dprob compares bitwise too). The plan cache and memo are private to this test, so
+    the deterministic BF16 plans it builds are not seen by tests that inspect the shared cache."""
+    from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
+    from cudnn.tensor_adapter import has_tcgen05
+
+    monkeypatch.setattr(dglu_api, "_cache_of_GroupedGemmDgluSm100Objects", {})
+    monkeypatch.setattr(dglu_api, "_dglu_wrapper_memo", {})
+
+    if not has_tcgen05(torch.cuda.get_device_capability()[0]):
+        pytest.skip("Requires SM100+ for grouped GEMM dGLU BF16 kernel.")
+
+    problem = make_grouped_gemm_dglu_bf16_problem(discrete=discrete, b_major=b_major)
+    expected_d, expected_dprob, _ = grouped_gemm_dglu_bf16_reference(problem, act_func="dswiglu", linear_offset=0.0, generate_dbias=False)
+    kwargs = dict(
+        a_tensor=problem["a"],
+        c_tensor=problem["c"],
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        beta_tensor=problem["beta"],
+        prob_tensor=problem["prob"],
+        d_dtype=torch.bfloat16,
+        use_dynamic_sched=dynamic,
+        deterministic=True,
+    )
+    if discrete:
+        kwargs.update(b_ptrs=problem["b_ptrs"], n=problem["n"], b_dtype=torch.bfloat16, b_major=b_major)
+    else:
+        kwargs.update(b_tensor=problem["b"], sfb_tensor=None)
+    backward = cudnn.ops.grouped_gemm_dglu_backward(dprob_tensor=torch.zeros_like(problem["dprob"]), **kwargs)
+    wrapper = cudnn.grouped_gemm_dglu_wrapper_sm100(dprob_tensor=torch.zeros_like(problem["dprob"]), **kwargs)
+    torch.cuda.synchronize()
+    assert_grouped_gemm_dglu_bf16_close(backward["d_row_tensor"], expected_d)
+    assert_grouped_gemm_dglu_bf16_close(backward["dprob_tensor"], expected_dprob)
+    assert list(backward.keys()) == list(wrapper.keys())
+    for name, value in backward.items():
+        if value is None:
+            assert wrapper[name] is None, name
+        else:
+            assert torch.equal(bitwise_bits(value.flatten()), bitwise_bits(wrapper[name].flatten())), name
+
+
+@pytest.mark.L0
+def test_grouped_gemm_dglu_backward_rejects_cpu_inputs():
+    """cudnn.ops.grouped_gemm_dglu_backward takes CUDA tensors: a CPU torch tensor raises ValueError."""
+    a = torch.zeros((256, 128), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="CUDA tensors"):
+        cudnn.ops.grouped_gemm_dglu_backward(
+            a_tensor=a,
+            c_tensor=torch.zeros((256, 256), dtype=torch.bfloat16),
+            sfa_tensor=None,
+            padded_offsets=torch.tensor([256], dtype=torch.int32),
+            alpha_tensor=torch.ones(1),
+            beta_tensor=torch.ones(1),
+            prob_tensor=torch.ones(256),
+            dprob_tensor=torch.zeros(256),
+        )
+
+
+@pytest.mark.L0
 def test_grouped_gemm_dglu_class_bf16_rejects_single_group_runtime_offsets():
     from cudnn.tensor_adapter import has_tcgen05
 

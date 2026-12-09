@@ -1,6 +1,35 @@
-# Grouped GEMM + GLU (SM100)
+# Grouped GEMM + GLU (SM100 and SM90 BF16)
 
 **This is an experimental API and subject to change.**
+
+`cudnn.ops.grouped_gemm_glu_forward` is the public entry. It takes the
+arguments of `grouped_gemm_glu_wrapper_sm100` in the same order, returns the
+same `TupleDict`, and runs on the GPU that holds `a_tensor` (CUDA torch tensors
+only; other inputs raise `ValueError`):
+
+- On an SM100-family GPU (tcgen05) it calls `grouped_gemm_glu_wrapper_sm100`, so
+  the outputs are the wrapper's bytes for the same call.
+- On SM90 it runs the Hopper BF16 kernel; see [SM90 (Hopper)](#sm90-hopper).
+- Any other GPU raises `RuntimeError`.
+
+`mma_tiler_mn` and `use_dynamic_sched` default to `None`, the architecture's
+default: `(256, 256)` and the static scheduler on SM100, the schedule's tile and
+the dynamic scheduler on SM90.
+
+```python
+import cudnn
+
+out = cudnn.ops.grouped_gemm_glu_forward(
+    a_tensor=a,
+    sfa_tensor=None,
+    padded_offsets=padded_offsets,
+    alpha_tensor=alpha,
+    b_tensor=b,
+    prob_tensor=prob,
+    generate_c=True,
+)
+c, d = out["c_tensor"], out["d_tensor"]
+```
 
 ## JAX support
 
@@ -119,6 +148,57 @@ The wrapper return order is exactly `c_tensor`, `d_tensor`, `d_col_tensor`,
 `d_col_tensor`, `amax_tensor`, `sfd_row_tensor`, and `sfd_col_tensor` are
 always `None`; `c_tensor` is `None` unless `generate_c=True`.
 
+## SM90 (Hopper)
+
+On SM90 GPUs `cudnn.ops.grouped_gemm_glu_forward` runs a Hopper kernel for the
+BF16 contract (WGMMA and TMA, accumulator in registers). `GroupedGemmGluSm100`
+and `grouped_gemm_glu_wrapper_sm100` require an SM100-class GPU and do not run on SM90. Each
+argument the SM90 kernel does not implement raises `ValueError` naming the
+parameter:
+
+- `act_func` is `"swiglu"` or `"geglu"`, with `glu_layout="interleaved_32"` or
+  `glu_layout="gate_then_up"` (see [gate_then_up on SM90](#gate_then_up-on-sm90)).
+- BF16 A and B only: `sfa_tensor`, `sfb_tensor`, `sfb_ptrs`, `norm_const_tensor`,
+  `sf_vec_size`, `sf_fp8_dtype_override` and `discrete_col_sfd` (block-scaled
+  inputs) are not supported.
+- Dense K-major `B` only (`b_tensor`, `b_major="k"`); discrete `b_ptrs` and
+  `bias_tensor` are not supported.
+- `C` and `D` are BF16 or FP16; `c_dtype` / `d_dtype` FP32 is not supported.
+- `vector_f32=True`, `use_single_group_runtime_offsets=True` and
+  `scheduler_counter_tensor` are not supported.
+- SM90 runs the dynamic scheduler (atomic counter) only: `use_dynamic_sched=None`
+  (the default) or `True` selects it, and `False` is not supported.
+- `padded_offsets` may be int32 or int64; int64 values must fit in int32.
+- The SM90 kernel picks its warp-group schedule from the problem shape, and
+  `mma_tiler_mn=None` (the default) takes that schedule's tile: `(128, 256)`,
+  or `(128, 192)` for short K (`K <= 3072`, pre-activation `N >= 2048`), with
+  or without `generate_c`. The short-K schedule runs
+  only on a `(128, 192)` tile with a `(2, 1)` cluster (given or defaulted); any
+  other tile or cluster runs the default schedule.
+  An explicit SM90 tile has M in `{64, 128}` and N a multiple of 64 up to 256.
+  `cluster_shape_mn=None` selects `(2, 1)`; an
+  explicit cluster has power-of-two sides, at most 8 CTAs, and a cluster M tile
+  (`tile_m * cluster_m`) that divides 256.
+
+### gate_then_up on SM90
+
+With `glu_layout="gate_then_up"`, B holds the gate weights in rows `[0, N/2)` and
+the up weights in rows `[N/2, N)`, and the saved C holds the gate pre-activation
+in columns `[0, N/2)` and the up pre-activation in `[N/2, N)`; D is unchanged. Each
+branch's `N/2` must be divisible by 128 (`NotImplementedError` otherwise; padding
+is not implicit), as on SM100. Every SM90 tile, cluster and schedule supports it,
+both activations, BF16 or FP16 C/D, with or without `generate_c`.
+
+The kernel loads each tile's gate rows (`n0 + [0, tile_n/2)`) and up rows
+(`N/2 + n0 + [0, tile_n/2)`) as two TMA boxes into the two halves of the B stage,
+so the accumulator holds the tile's gate columns and then its up columns, and the
+epilogue pairs column `j` with `j + tile_n/2`. C stores go to the branch's columns.
+In a partial last N tile the gate columns past `N/2` are computed from up rows
+but never stored: D's bounds clip them, and their C stores are moved out of
+bounds. Each output element is the same products in the same K order as with
+`interleaved_32`, so D is bitwise equal, and C is bitwise equal after the column
+permutation, for weights permuted between the two layouts.
+
 ## Block-scaled contract
 
 ### Gate/up storage order (BF16 and block-scaled)
@@ -131,8 +211,9 @@ scale buffers keep the ordinary activated-channel order in either mode.
 `supports_canonical_layouts` only describes tensor ranks and strides.
 
 `gate_then_up` requires Torch tensors, SwiGLU, K-major FC1 weights, and
-`N/2` divisible by 128. Both packed expert weights and discrete expert
-pointers are supported. The supported precision contracts are:
+`N/2` divisible by 128 (SM90: see [gate_then_up on SM90](#gate_then_up-on-sm90)).
+Both packed expert weights and discrete expert pointers are supported. The
+supported precision contracts are:
 
 | A/B | Input scales | Saved C | D | GPUs |
 | --- | --- | --- | --- | --- |

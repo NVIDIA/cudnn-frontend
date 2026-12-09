@@ -112,6 +112,68 @@ def test_grouped_gemm_glu_wrapper_bf16(discrete, b_major, offsets_dtype):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize(
+    ("discrete", "dynamic", "glu_layout"),
+    [(False, None, "interleaved_32"), (True, True, "interleaved_32"), (False, None, "gate_then_up")],
+    ids=["bf16-dense-default", "bf16-discrete-dynamic", "bf16-dense-gate-then-up"],
+)
+def test_grouped_gemm_glu_forward_matches_sm100_wrapper(discrete, dynamic, glu_layout):
+    """On SM100, cudnn.ops.grouped_gemm_glu_forward is grouped_gemm_glu_wrapper_sm100: the same bytes for the same call.
+
+    Its defaults ``mma_tiler_mn=None`` and ``use_dynamic_sched=None`` select (256, 256) and the static scheduler there.
+    """
+    from cudnn.tensor_adapter import has_tcgen05
+
+    if not has_tcgen05(torch.cuda.get_device_capability()[0]):
+        pytest.skip("Requires SM100+ for grouped GEMM GLU BF16 kernel.")
+
+    problem = make_grouped_gemm_glu_bf16_problem(discrete=discrete, b_major="k", enable_bias=glu_layout == "interleaved_32")
+    kwargs = dict(
+        a_tensor=problem["a"],
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        bias_tensor=problem["bias"],
+        prob_tensor=problem["prob"],
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.bfloat16,
+        generate_c=True,
+        glu_layout=glu_layout,
+    )
+    if discrete:
+        kwargs.update(b_ptrs=problem["b_ptrs"], n=problem["n"], b_dtype=torch.bfloat16)
+    else:
+        kwargs.update(b_tensor=problem["b"])
+    forward = cudnn.ops.grouped_gemm_glu_forward(**kwargs, **({} if dynamic is None else {"use_dynamic_sched": dynamic}))
+    wrapper = cudnn.grouped_gemm_glu_wrapper_sm100(**kwargs, use_dynamic_sched=bool(dynamic))
+    torch.cuda.synchronize()
+    if glu_layout == "interleaved_32":
+        expected_c, expected_d = grouped_gemm_glu_bf16_reference(
+            problem, act_func="swiglu", linear_offset=0.0, geglu_alpha=1.702, glu_clamp_max=7.0, glu_clamp_min=-7.0
+        )
+        assert_grouped_gemm_glu_bf16_close(forward["d_tensor"], expected_d)
+        assert_grouped_gemm_glu_bf16_close(forward["c_tensor"], expected_c)
+    assert list(forward.keys()) == list(wrapper.keys())
+    for name in ("c_tensor", "d_tensor"):
+        assert torch.equal(bitwise_bits(forward[name].flatten()), bitwise_bits(wrapper[name].flatten())), name
+    for name in ("d_col_tensor", "amax_tensor", "sfd_row_tensor", "sfd_col_tensor"):
+        assert forward[name] is None and wrapper[name] is None, name
+
+
+@pytest.mark.L0
+def test_grouped_gemm_glu_forward_rejects_cpu_and_non_torch_inputs():
+    """cudnn.ops.grouped_gemm_glu_forward takes CUDA torch tensors: CPU tensors and other frameworks raise ValueError."""
+    numpy = pytest.importorskip("numpy")
+
+    a = torch.zeros((256, 128), dtype=torch.bfloat16)
+    common = dict(sfa_tensor=None, padded_offsets=torch.tensor([256], dtype=torch.int32), alpha_tensor=torch.ones(1))
+    with pytest.raises(ValueError, match="CUDA torch tensors"):
+        cudnn.ops.grouped_gemm_glu_forward(a_tensor=a, **common)
+    with pytest.raises(ValueError, match="CUDA torch tensors"):
+        cudnn.ops.grouped_gemm_glu_forward(a_tensor=numpy.zeros((256, 128), dtype=numpy.float32), **common)
+
+
+@pytest.mark.L0
 def test_grouped_gemm_glu_class_bf16_rejects_single_group_runtime_offsets():
     from cudnn.tensor_adapter import has_tcgen05
 
