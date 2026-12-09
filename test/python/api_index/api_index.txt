@@ -1128,6 +1128,7 @@ cudnn.knob_type.SPLIT_COLS
 cudnn.knob_type.SPLIT_H
 cudnn.knob_type.SPLIT_K
 cudnn.knob_type.SPLIT_KV
+cudnn.knob_type.SPLIT_KV_RUNTIME
 cudnn.knob_type.SPLIT_K_BUF
 cudnn.knob_type.SPLIT_K_SLC
 cudnn.knob_type.SPLIT_P_SLC

@@ -148,8 +148,10 @@ def estimate_cycles(
     sms: int,
     cap: dict[int, int],
     l2: int,
+    split_partials: bool = False,
 ) -> float:
-    """Estimate SM cycles for the mainloop, memory traffic and the output fold."""
+    """Estimate SM cycles for the mainloop, memory traffic and the output fold. ``split_partials`` charges the workspace
+    split for its fp32 partials instead of the output; the placements calibrated without it keep it off."""
     p = CONSTANTS
     out_bytes = 2  # Match the placement policy for both BF16 and FP16/FP32 outputs.
     tm, tn = k.mma_tiler_mn
@@ -239,6 +241,8 @@ def estimate_cycles(
         p["l2_resident"] * l2,
         ea,
     )
+    if ws and split_partials:
+        hbm_bytes += M * N * (chunks * 4.0 - out_bytes)
     unique = (pm * K * ea + K * pn * eb) + pm * pn * out_bytes
     bw = part.hbm_bytes_per_clk * sms
     # the operands' own bytes bound the launch from below (overlapped with the body). The bytes the tile order fetches

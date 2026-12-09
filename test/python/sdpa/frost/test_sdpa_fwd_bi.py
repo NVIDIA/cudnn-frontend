@@ -11,6 +11,7 @@ K/V under THD or dense Q), batch composition, plan and launch, and stay within t
 """
 
 import math
+import sys
 
 import pytest
 import torch
@@ -2148,11 +2149,11 @@ def test_nvfp4_kv_default_heuristics_numerics():
 _TH_MAX = 4 * 1.0123
 
 
-def _th_problem(d, kv_dtype=torch.float8_e4m3fn, unit=False, seed=2468):
+def _th_problem(d, kv_dtype=torch.float8_e4m3fn, unit=False, seed=2468, lengths=LENGTHS):
     """``_problem``'s requests plus per-key K and V scales ``[n, H_kv, 1]`` FP32 (spread over 2^-2 .. 2^2, not powers of two)."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
     out = []
-    for q, k, v in _problem(torch.bfloat16, d, kv_dtype=kv_dtype):
+    for q, k, v in _problem(torch.bfloat16, d, lengths=lengths, kv_dtype=kv_dtype):
         n = q.shape[0]
         scales = [
             torch.ones(n, H_KV, 1, device="cuda") if unit else torch.exp2(torch.rand(n, H_KV, 1, generator=gen, device="cuda") * 4 - 2) * 1.0123
@@ -2292,6 +2293,87 @@ def test_fp8_kv_token_head_scales_contract_refused(case):
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
+
+
+def _paged_thd_graph(fmt, monkeypatch):
+    """The paged D128 THD graph of one K/V format (fp8: per-tensor descales; fp8_per_key; nvfp4), long enough to split,
+    with no plan requested yet."""
+    graphs = []
+    monkeypatch.setattr(sys.modules[__name__], "_plans", lambda g, bi=True: graphs.append(g) or range(0))
+    monkeypatch.setattr(sys.modules[__name__], "_Run", lambda *args: None)
+    d, lengths = 128, (4096, 2050)
+    segments = [(0, 4096 - 17, 4096), (1, 2050 - 18, 2050)]
+    if fmt == "nvfp4":
+        _nvfp4_dense(_nvfp4_problem(d, lengths=lengths), segments, d, page=64, bi=False, thd=True)
+    else:
+        per_key = fmt == "fp8_per_key"
+        reqs = _th_problem(d, lengths=lengths) if per_key else _problem(torch.bfloat16, d, lengths=lengths, kv_dtype=torch.float8_e4m3fn)
+        _thd(reqs, segments, d, torch.bfloat16, page=64, descale=None if per_key else _DESCALE, bi=False)
+    (g,) = graphs
+    g.validate()
+    g.build_operation_graph()
+    return g
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the device-chosen THD split count is served on SM100 / SM103")
+@pytest.mark.parametrize("fmt", ["fp8", "fp8_per_key", "nvfp4"])
+def test_device_split_count_declined_for_kv_side_scales(fmt, monkeypatch):
+    """SPLIT_KV_RUNTIME (the THD split count chosen on the device) serves paged D128 THD over FP8 K/V with per-tensor
+    descales. NVFP4 and per-key-scale K/V keep a compile-time count: their default plans split with a compiled count, and
+    the pinned knob is declined before anything is compiled."""
+    from cudnn.engines.manifest import family_for
+
+    g = _paged_thd_graph(fmt, monkeypatch)
+    g.create_execution_plans([cudnn.heur_mode.A])
+    knobs = [g.get_engine_and_knobs_at_index(i)[1] for i in range(len(g.plans))]
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    runtime = [k.get(cudnn.knob_type.SPLIT_KV_RUNTIME, 0) for k in knobs]
+    if fmt == "fp8":
+        assert any(runtime), names
+        return
+    assert not any(runtime), names
+    assert any(k.get(cudnn.knob_type.SPLIT_KV, 1) > 1 for k in knobs), names
+    eid = family_for(g).offered_ids()["sdpa_fwd_sm100_d128_single_q"]
+    with pytest.raises(Exception, match="SPLIT_KV_RUNTIME"):
+        g.create_execution_plan(eid, {cudnn.knob_type.SPLIT_KV: 2, cudnn.knob_type.SPLIT_KV_RUNTIME: 1})
+        g.select_plan(g.get_execution_plan_count() - 1)
+        g.check_support()
+        g.build_plans()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in FP8_KV_DIMS, reason="the packed THD split over low-bit K/V is served on SM100 / SM103")
+@pytest.mark.parametrize("fmt", ["fp8_per_key", "nvfp4"])
+def test_kv_side_scales_packed_thd_split_numerics(fmt):
+    """Without the note, long paged D128 THD prefixes over NVFP4 or per-key-scale K/V take the packed THD split with a
+    compiled count; every offered plan builds, binds the side scales and agrees with FP64 over the scaled K / V."""
+    d, lengths = 128, (4096, 2050)
+    segments = [(0, 4096 - 17, 4096), (1, 2050 - 18, 2050)]
+    if fmt == "nvfp4":
+        reqs = _nvfp4_problem(d, lengths=lengths)
+        run = _nvfp4_dense(reqs, segments, d, page=64, bi=False, thd=True)
+        dk, dv = _DESCALE
+        kv = [(q, k[2].double() * dk, v[2].double() * dv) for q, k, v in reqs]
+        o_unit = dv
+    else:
+        reqs = _th_problem(d, lengths=lengths)
+        run = _thd(reqs, segments, d, torch.bfloat16, page=64, bi=False)
+        kv = [(q, k.double() * ks.double(), v.double() * vs.double()) for q, k, v, ks, vs in reqs]
+        o_unit = _TH_MAX
+    names = [run.g.get_plan_name_at_index(p) for p in run.plans]
+    assert any(run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.SPLIT_KV, 1) > 1 for p in run.plans), names
+    g = H_Q // H_KV
+    exact = {}
+    for r, lo, n in segments:
+        q, k, v = kv[r]
+        s = torch.einsum("qhd,khd->hqk", q[lo:n].double(), k[:n].repeat_interleave(g, 1)) / math.sqrt(d)
+        s = s.masked_fill(torch.arange(n, device="cuda")[None, :] > torch.arange(lo, n, device="cuda")[:, None], -torch.inf)
+        lse = s.logsumexp(-1)
+        o = torch.einsum("hqk,khd->qhd", torch.exp(s - lse[..., None]), v[:n].repeat_interleave(g, 1))
+        exact.update({(r, lo + j): (o[j], lse[:, j]) for j in range(n - lo)})
+    for plan, name in zip(run.plans, names):
+        _assert_close_to(exact, run.launch(plan), f"{fmt}, plan {name}", dv=o_unit)
 
 
 @pytest.mark.L0
