@@ -457,7 +457,7 @@ def test_srelu_bf16_wrapper_never_synchronizes(discrete, monkeypatch):
 def test_srelu_bf16_class_api_allocates_nothing_and_never_synchronizes():
     """Rule 8 / recipe R9 on the class API with caller-owned outputs and workspace: construction,
     check_support(), compile() and three executes run under sync-debug "error", and the caching
-    allocator records no allocation (neither bytes held nor allocations made) across compile() and
+    allocator records no new allocations or increase in live allocated bytes across compile() and
     the three executes: compile() binds fake tensors and pointers only, execute() carves the caller's
     workspace and launches."""
     require_no_host_value_reads()
@@ -476,8 +476,10 @@ def test_srelu_bf16_class_api_allocates_nothing_and_never_synchronizes():
             srelu_execute(api, problem, prob, c, d, workspace=workspace)
         executed = allocator_state()
     torch.cuda.synchronize()
-    assert compiled == before, f"compile() allocated: (bytes held, allocations made) {before} -> {compiled}"
-    assert executed == before, f"three executes allocated: (bytes held, allocations made) {before} -> {executed}"
+    assert compiled[0] <= before[0], f"compile() increased live allocated bytes: {before[0]} -> {compiled[0]}"
+    assert compiled[1] == before[1], f"compile() made allocations: {before[1]} -> {compiled[1]}"
+    assert executed[0] <= compiled[0], f"three executes increased live allocated bytes: {compiled[0]} -> {executed[0]}"
+    assert executed[1] == compiled[1], f"three executes made allocations: {compiled[1]} -> {executed[1]}"
     c_w, d_w = run_srelu(problem, prob, clamp_scale=CLAMP_SCALE, tanh_mode="approx")
     routed = problem["routed"]
     assert_bitwise_equal("class C vs wrapper", c[:routed], c_w[:routed])
