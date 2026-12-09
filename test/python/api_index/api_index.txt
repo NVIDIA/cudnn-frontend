@@ -1765,6 +1765,8 @@ cudnn.ops.nsa.top_k_reduction_forward
 cudnn.ops.nsa.top_k_reduction_forward_jax
 cudnn.ops.nvfp4_block_scale_dequantize_forward
 cudnn.ops.nvfp4_block_scale_quantize_forward
+cudnn.ops.nvfp4_qdq_forward
+cudnn.ops.nvfp4_qdq_grouped_forward
 cudnn.ops.nvfp4_quantize_forward
 cudnn.ops.prepare_mok_training
 cudnn.ops.qsa_backward
