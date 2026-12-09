@@ -10,6 +10,8 @@ L0 keeps one case per behaviour, chosen to reuse the kernels the determinism sui
 release orders and chunk shapes are L1.
 """
 
+import os
+
 import pytest
 import torch
 
@@ -262,15 +264,14 @@ def test_signal_consumer_waits_for_producer(glu, routing, order):
     assert torch.equal(d[:valid], stock_d[:valid])
 
 
-@pytest.mark.L0
-def test_dependent_launch_leaves_the_producer_its_sms():
-    """``launch_pdl_dependents_at_entry`` behind the signal scheduler, with the producer on another stream and a dependent
-    grid that fills every SM and waits: the GEMM must not let the dependent launch while it still waits on the producer,
-    or the producer finds no SM and the GEMM never ends.  A hang kills the worker."""
-    import os
-    import sys
-    import time
+_TOPOLOGY_CHILD_ENV = "CUDNN_STREAMING_PDL_TOPOLOGY_CHILD"
+TOPOLOGY_TIMEOUT_S = 60
 
+
+def _dependent_behind_streaming_gemm(producer_is_pdl_primary):
+    """The streaming GEMM releasing its dependents (at entry or after its last claim, by ``producer_is_pdl_primary``),
+    its producer on another stream, and a dependent grid behind it that fills every SM and waits.  Released at entry,
+    the dependent can take the SMs the producer needs while the GEMM waits on it: a deadlock.  Run in a child only."""
     from pdl_dependent_copy import DependentCopy
     from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import reset_streaming_signal_workspace, streaming_signal_workspace_offsets
 
@@ -280,7 +281,15 @@ def test_dependent_launch_leaves_the_producer_its_sms():
     final_a = problem["a"].clone()
     experts = len(tokens_per_expert)
     stock_c, stock_d, _, _ = run(make_kernel(False, experts=experts, use_dynamic_sched=True), problem, False)
-    kernel = make_kernel(False, experts=experts, use_dynamic_sched=True, streaming_signal_capacity=capacity, use_pdl=True, launch_pdl_dependents_at_entry=True)
+    kernel = make_kernel(
+        False,
+        experts=experts,
+        use_dynamic_sched=True,
+        streaming_signal_capacity=capacity,
+        use_pdl=True,
+        launch_pdl_dependents_at_entry=True,
+        producer_is_pdl_primary=producer_is_pdl_primary,
+    )
     gemm_stream, producer_stream = torch.cuda.Stream(), torch.cuda.Stream()
     c, d, workspace, launch = run(kernel, problem, False, max_active_clusters=4, stream=gemm_stream, defer_launch=True)
     signal_word = streaming_signal_workspace_offsets(kernel)["signal"] // 4
@@ -312,22 +321,70 @@ def test_dependent_launch_leaves_the_producer_its_sms():
             rows_of_tile = slice(tile * ROWS_ALIGNMENT, (tile + 1) * ROWS_ALIGNMENT)
             problem["a"][rows_of_tile].copy_(final_a[rows_of_tile])
             signal[tile].fill_(tile)
-    done = torch.cuda.Event()
     with torch.cuda.stream(gemm_stream):
         launch()
         dependent(dependent_src, dependent_dst)
-        done.record()
-    deadline = time.monotonic() + 60
-    while not done.query():
-        if time.monotonic() > deadline:
-            # A deadlocked context cannot be torn down; end the worker with the reason.
-            print("the GEMM, its producer and its dependent deadlocked", file=sys.stderr, flush=True)
-            os._exit(1)
-        time.sleep(0.01)
     torch.cuda.synchronize()
     valid = valid_rows(problem)
     assert torch.equal(c[:valid], stock_c[:valid])
     assert torch.equal(d[:valid], stock_d[:valid])
+
+
+def _topology_in_child(request):
+    """Run this test in a child pytest in its own session; returns (killed, seconds, output).  A child alive after
+    TOPOLOGY_TIMEOUT_S is SIGKILLed with its process group; this process never touches the child's context.  Then a
+    small op on this process's device shows the device usable."""
+    import importlib.util
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    cmd = [sys.executable, "-u", "-m", "pytest", f"{Path(__file__).resolve()}::{request.node.name}"]
+    cmd += [*(["-n0"] if importlib.util.find_spec("xdist") else []), "-o", "addopts=", "-p", "no:cacheprovider", "-q"]
+    start = time.monotonic()
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, **{_TOPOLOGY_CHILD_ENV: "1"}), start_new_session=True
+    )
+    try:
+        out, _ = proc.communicate(timeout=TOPOLOGY_TIMEOUT_S)
+        killed = False
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, _ = proc.communicate()
+        killed = True
+    seconds = time.monotonic() - start
+    print(f"child {'killed' if killed else 'exited ' + str(proc.returncode)} after {seconds:.1f} s")
+    x = torch.arange(4096, dtype=torch.float32, device="cuda")
+    assert float((2 * x).sum()) == 4095 * 4096, "the device is not usable after the child"
+    return killed, seconds, out
+
+
+@pytest.mark.L0
+def test_dependent_launch_leaves_the_producer_its_sms(request):
+    """``launch_pdl_dependents_at_entry`` behind the signal scheduler (``producer_is_pdl_primary`` False), with the
+    producer on another stream and a dependent grid that fills every SM and waits: the GEMM releases only after its last
+    claim, so the producer keeps its SMs and the chain ends, with the stock kernel's bytes."""
+    if os.environ.get(_TOPOLOGY_CHILD_ENV) == "1":
+        _dependent_behind_streaming_gemm(producer_is_pdl_primary=False)
+        return
+    killed, seconds, out = _topology_in_child(request)
+    assert not killed, f"deadlock: child killed after {seconds:.0f} s\n{out[-4000:]}"
+    assert "1 passed" in out, out[-8000:]
+
+
+@pytest.mark.L1
+def test_entry_release_with_a_cross_stream_producer_deadlocks(request):
+    """The misuse ``producer_is_pdl_primary`` guards against: the entry release with the producer on another stream.
+    The dependent grid takes the producer's SMs and the chain never ends; the child is killed at the deadline, and the
+    device stays usable for this process."""
+    if os.environ.get(_TOPOLOGY_CHILD_ENV) == "1":
+        _dependent_behind_streaming_gemm(producer_is_pdl_primary=True)
+        return
+    killed, seconds, out = _topology_in_child(request)
+    assert killed, f"the deadlock did not reproduce: the child ended after {seconds:.0f} s\n{out[-4000:]}"
 
 
 @pytest.mark.L0
