@@ -1071,8 +1071,8 @@ D64, D128, (192, 128), D256 and D512, with request lengths that cross the class'
 over pages of 1, 2 and 4 keys store the bytes page 16 stores, at D64, D128 and D256, under every plan and CUDA Graph
 replay. Unused paged-pool rows hold NaN in these checks. Outputs stay within the usual tolerance of an FP64 reference.
 E4M3 and E5M2 K/V under FP16 and BF16 Q/O at D64 and D128 (pages of at least 8 keys), with optional per-tensor
-`descale_k` / `descale_v`, keep the same invariances on the H100 NVL (cc 9.0); NVFP4 K/V and per-(token, KV head)
-scales are unsupported on SM90.
+`descale_k` / `descale_v`, keep the same invariances on the H100 NVL (cc 9.0), and the D128 placement stores the same
+bits for them; NVFP4 K/V and per-(token, KV head) scales are unsupported on SM90.
 
 The class is defined per GPU architecture and software stack: bytes are not promised across other architectures or
 across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the class. Additive bias is

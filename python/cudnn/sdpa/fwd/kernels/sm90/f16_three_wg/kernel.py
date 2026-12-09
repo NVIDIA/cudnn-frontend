@@ -355,9 +355,8 @@ class SM90FusedMultiHeadAttentionForward:
             # batch-invariant epilogue applies o_scale.
             if not batch_invariant or (self.QK_TILE, self.HEAD_TILE, self.KV_TILE) != (128, 128, 64) or has_bias or self.page_gather or 0 < page_size < 8:
                 raise ValueError("prefill_d512_f16_sm90: FP8 K/V runs the batch-invariant class at head tile 128 (paged: pages of at least 8)")
-            # The converter warps hold eight raw words and four widened ones per asm block: 128 * (32 + 240 + 240) is
-            # still the SM's 65,536.
-            self.reg_budgets = (32, 240, 240)
+            # The producer keeps REG_BUDGETS[0]: a 384-thread CTA launches with 168 registers a thread, so a larger producer
+            # budget would leave a compute warpgroup's setmaxnreg increase waiting forever once setmaxnreg is live.
         self.thd_origins = thd_origins if thd_varlen else None
         self.thd_split = thd_varlen and split_kv > 1
         # Dense graphs clamp per-sequence device lengths to the declared envelope; THD

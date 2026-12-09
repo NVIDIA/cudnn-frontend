@@ -74,8 +74,6 @@ def mismatch(facts, knobs):
         # The three-warpgroup producer widens raw FP8 tiles whole, one TMA box per page part.
         if facts.has_paged_kv and facts.page_size and facts.page_size < 8:
             return "FP8 K/V needs pages of at least 8 tokens"
-        if knobs is not None and knobs.tile_m == 128:
-            return "FP8 K/V runs the 64 x 64 three-WG placement of the class"
     if knobs is not None:
         if (knobs.tile_m, knobs.tile_n) not in ((None, None), (64, 64), (128, 128)):
             return "the batch-invariant class runs the 64 x 64 three-WG tile or the 128 x 128 D128 tile"
