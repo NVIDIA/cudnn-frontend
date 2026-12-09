@@ -65,6 +65,9 @@ from .kernels.bprop_sm100 import (
 
 FROST_SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
 SOURCE_DIGESTS = (bprop_sm100.FROST_SOURCE_DIGEST,)
+_SM90_SOURCE_DIGEST = hashlib.sha256(
+    b"".join(Path(__file__).with_name("kernels").joinpath(name).read_bytes() for name in ("bprop_sm90.py", "_sm90_ops.py"))
+).hexdigest()[:16]
 _SM107_SOURCE_DIGEST = hashlib.sha256(Path(__file__).with_name("kernels").joinpath("bprop_sm107.py").read_bytes()).hexdigest()[:16]
 
 KV_PASS = 32768  # KV pass of the query-major kernel (tokens), so one pass's K/V blocks stay L2 resident
@@ -317,11 +320,15 @@ def _fake(dtype, shape, sym, align=16):
 
 
 @lru_cache(maxsize=None)
-def _compile_args(dtype, hkv: int, gq: int, rubin: bool, det: int) -> dict:
+def _compile_args(dtype, hkv: int, gq: int, arch: int, rubin: bool, det: int) -> dict:
     """Storage-free kernel signatures, reused across plans. The shared cache owns the CUDA objects."""
     HQ = gq * hkv
-    key_host, dense_host = _sparse_key_host, _dpair_host
-    if rubin:
+    query_host, key_host, dense_host = _sparse_query_host, _sparse_key_host, _dpair_host
+    if arch == 90:
+        from .kernels import bprop_sm90
+
+        query_host, key_host, dense_host = bprop_sm90._sparse_query_host, bprop_sm90._sparse_key_host, bprop_sm90._dpair_host
+    elif rubin:
         from .kernels import bprop_sm107
 
         key_host, dense_host = bprop_sm107._sparse_key_host, bprop_sm107._dpair_host
@@ -425,7 +432,7 @@ def _compile_args(dtype, hkv: int, gq: int, rubin: bool, det: int) -> dict:
         "scan": lambda: (_scan_host, f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
         "fill": lambda: (_fill_host, f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), f_i(), I32(1), I32(1), I32(1), stream),
         "query": lambda: (
-            _sparse_query_host,
+            query_host,
             f_q,
             f_kv,
             f_kv,
@@ -492,12 +499,13 @@ def compile_kernels(plan: LaunchPlan, dtype) -> dict:
         "gq": plan.gq,
         "arch": plan.arch,
         "sources": SOURCE_DIGESTS,
+        "sm90": _SM90_SOURCE_DIGEST if plan.arch == 90 else None,
         "sm107": _SM107_SOURCE_DIGEST if plan.rubin else None,
     }
     key = template_key(globals(), config, "compile_kernels")
     # only the dense pair kernel has an ordered form
     dense_key = template_key(globals(), {**config, "deterministic": True}, "compile_kernels") if plan.deterministic else key
-    args = _compile_args(dtype, plan.hkv, plan.gq, plan.rubin, int(plan.deterministic))
+    args = _compile_args(dtype, plan.hkv, plan.gq, plan.arch, plan.rubin, int(plan.deterministic))
     options = f"--enable-tvm-ffi --gpu-arch=sm_{plan.arch}a"
     return {
         name: compile_cached(*args[name], cache_key=dense_key if name.startswith("dense") else key, symbol=f"qsa_backward_{name}", options=options)
@@ -721,7 +729,7 @@ def backward(grad_out, q, k, v, out_fp32, lse, sel_blocks, lo, hi, tok_base, blo
     from . import _metadata
 
     total, hkv = q.shape[0], k.shape[1]
-    if hkv == 1 and dsl_cuda_major() < 13:
+    if arch != 90 and hkv == 1 and dsl_cuda_major() < 13:
         # the one-KV-head key-major kernel crashes the CUDA 12 DSL compiler
         raise NotImplementedError(
             "QSA backward with one KV head requires the CUDA 13 build of CuTe DSL: install 'nvidia-cutlass-dsl[cu13]>=4.8.0' with a CUDA 13 compatible driver"

@@ -22,8 +22,8 @@ def supported_device():
     from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state, cutedsl_too_old
 
     cc = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
-    if cc not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("the QSA backward engine requires SM100, SM103 or SM107")
+    if cc not in ((9, 0), (10, 0), (10, 3), (10, 7)):
+        pytest.skip("the QSA backward engine requires SM90, SM100, SM103 or SM107")
     installed, version = cutedsl_state()
     if not installed or cutedsl_too_old(version):
         pytest.skip(cutedsl_requirement_error("QSA") or "QSA backward requires nvidia-cutlass-dsl")
@@ -33,10 +33,10 @@ def supported_device():
 
 
 def _skip_cu12(h_kv):
-    # the 12Q/1KV key-major kernel crashes the CUDA 12 build of the DSL compiler, so that flavor is declined there
+    # the 12Q/1KV key-major kernel crashes the CUDA 12 build of the DSL compiler on SM100+, so that flavor is declined there
     from cudnn.QSA import _backward as engine
 
-    if h_kv == 1 and engine.dsl_cuda_major() < 13:
+    if torch.cuda.get_device_capability() != (9, 0) and h_kv == 1 and engine.dsl_cuda_major() < 13:
         pytest.skip("the 12Q/1KV sparse path requires the CUDA 13 build of CuTe DSL")
 
 
@@ -479,8 +479,10 @@ def test_indexed_entry_on_a_side_stream():
 
 @pytest.mark.L0
 def test_cuda12_compiler_declines_12q1kv(monkeypatch):
-    # The 12Q/1KV key-major kernel crashes the CUDA 12 DSL compiler: both entries decline every one-KV-head flavor
-    # before compiling, the 24Q/2KV flavor runs.
+    # The SM100+ 12Q/1KV key-major kernel crashes the CUDA 12 DSL compiler: both entries decline every one-KV-head flavor
+    # before compiling on SM100+, while the 24Q/2KV flavor runs. SM90 uses its own WGMMA kernels.
+    if torch.cuda.get_device_capability() == (9, 0):
+        pytest.skip("SM90 backward does not use the SM100 key-major kernel")
     from cudnn.QSA import _backward as engine
 
     monkeypatch.setattr(engine, "dsl_cuda_major", lambda: 12)

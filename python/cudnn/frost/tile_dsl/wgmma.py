@@ -56,7 +56,7 @@ def wgmma_m64nNk16_f32(c, a, b_desc, ab_dtype, *, transpose_a=False, transpose_b
     """Dispatch one ``m64nNk16`` WGMMA and return its FP32 C vector.
 
     SS A is a SMEM descriptor/value; RS A is a four-word ``Vector``.
-    Both forms accept 32, 64, 96 or 128 C slots (n64, n128, n192 or n256); the SS form also 16 and 48 (n32, n96).
+    Both forms accept 32, 64, 96 or 128 C slots (n64, n128, n192 or n256); the SS form also 4, 8, 12, 16, 24 and 48 (n8, n16, n24, n32, n48, n96).
     B is always a SMEM descriptor/value; ``transpose_b`` selects its major
     layout, ``transpose_a`` that of a SMEM A operand. The caller owns the surrounding fence/commit/wait and operand
     lifetime.
@@ -64,8 +64,8 @@ def wgmma_m64nNk16_f32(c, a, b_desc, ab_dtype, *, transpose_a=False, transpose_b
     if cutlass.const_expr(ab_dtype != cutlass.Float16 and ab_dtype != cutlass.BFloat16):
         raise TypeError(f"A/B dtype must be Float16 or BFloat16, got {ab_dtype}")
     register_a = isinstance(a, cutlass.Vector)
-    if cutlass.const_expr(c.shape[0] not in (16, 32, 48, 64, 96, 128) or (c.shape[0] in (16, 48) and register_a)):
-        raise ValueError(f"wgmma_m64nNk16_f32: C must hold 32, 64, 96 or 128 slots (16 and 48 for SS only), got {c.shape[0]}")
+    if cutlass.const_expr(c.shape[0] not in (4, 8, 12, 16, 24, 32, 48, 64, 96, 128) or (c.shape[0] in (4, 8, 12, 16, 24, 48) and register_a)):
+        raise ValueError(f"wgmma_m64nNk16_f32: C must hold 32, 64, 96 or 128 slots (4, 8, 12, 16, 24 and 48 for SS only), got {c.shape[0]}")
     if cutlass.const_expr(register_a):
         if cutlass.const_expr(a.shape != (4,)):
             raise ValueError(f"wgmma_m64nNk16_f32: RS A must be four packed words, got shape {a.shape}")

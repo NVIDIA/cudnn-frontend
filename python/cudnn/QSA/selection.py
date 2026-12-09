@@ -375,8 +375,30 @@ def qsa_select_forward(
     arch_problem = cutedsl_arch_requirement_error(device_cc)
     if arch_problem is not None:
         raise NotImplementedError(arch_problem)
+    if device_cc == (9, 0):
+        from ._selection_sm90 import select
+
+        return select(
+            qi,
+            kbar,
+            cu_seqlens_q,
+            topk=top_k,
+            ratio=block_size,
+            pos=q_pos0,
+            max_q=max_seqlen_q,
+            scale=head_dim**-0.5 if scale is None else scale,
+            weights=w,
+            deterministic=deterministic,
+            ids=block_ids_out,
+            scores=scores_out,
+            cand=cand_buffer,
+            offsets=cand_batch_offsets,
+            stream=stream,
+        )
     if device_cc[0] != 10:
-        raise NotImplementedError(f"qsa_select_forward runs the SM100-family indexer scorer (cc 10.x); found cc {device_cc[0]}.{device_cc[1]}")
+        raise NotImplementedError(f"qsa_select_forward requires SM90 or SM100-family (cc 10.x); found cc {device_cc[0]}.{device_cc[1]}")
+    if qi.dtype == torch.float16:
+        raise NotImplementedError("qsa_select_forward FP16 inputs are currently supported on SM90; SM100-family supports bfloat16 and float8_e4m3fn")
 
     from cudnn.deepseek_sparse_attention.indexer_forward import indexer_forward_top_k_wrapper
 
@@ -434,12 +456,60 @@ def qsa_select_forward(
 
 
 def _fp8_cache_arm(qi: torch.Tensor, kbar: torch.Tensor) -> bool:
-    """True for the e4m3 pair (the fp8 indexer cache), False for the bf16 pair; anything else is refused."""
-    if qi.dtype == torch.bfloat16 and kbar.dtype == torch.bfloat16:
+    """True for the e4m3 pair (the fp8 indexer cache), False for the bf16 or fp16 pair; anything else is refused."""
+    if qi.dtype == kbar.dtype and qi.dtype in (torch.bfloat16, torch.float16):
         return False
     if qi.dtype == _E4M3 and kbar.dtype == _E4M3:
         return True
-    raise ValueError(f"qi and kbar must both be bfloat16, or both float8_e4m3fn for the fp8 indexer cache; got {qi.dtype} and {kbar.dtype}")
+    raise ValueError(f"qi and kbar must both be bfloat16, both float16, or both float8_e4m3fn for the fp8 indexer cache; got {qi.dtype} and {kbar.dtype}")
+
+
+def _decode_sm90(qi, kbar, kv_lens, top_k, block_size, list_per_sequence, scale, tie_break, stream):
+    from ._selection_sm90 import select
+
+    batch, rows_per_seq, n_heads, head_dim = (int(x) for x in qi.shape)
+    n_blocks_max = int(kbar.shape[1])
+    rows = 1 if list_per_sequence else rows_per_seq
+    with torch.cuda.device(qi.device), stream_context(stream, qi.device):
+        positions, n_vis = decode_row_positions_and_counts(kv_lens, rows_per_seq, block_size, n_blocks_max, list_per_sequence=list_per_sequence)
+        positions = positions.view(batch, rows).t().clone(memory_format=torch.contiguous_format)
+        counts = n_vis.view(batch, rows).t().clone(memory_format=torch.contiguous_format)
+        cu = torch.arange(batch + 1, dtype=torch.int32, device=qi.device)
+        offsets = _padded_cu_seqlens_k(batch, n_blocks_max, qi.device).long()
+        cand = torch.empty(batch * n_blocks_max, dtype=torch.float32, device=qi.device)
+        ids = torch.empty((batch, rows, top_k), dtype=torch.int32, device=qi.device)
+        values = torch.empty((batch, rows, top_k), dtype=torch.float32, device=qi.device)
+        columns = torch.arange(n_blocks_max, device=qi.device)
+        for row in range(rows):
+            select(
+                qi[:, row],
+                kbar,
+                cu,
+                topk=top_k,
+                ratio=block_size,
+                pos=positions[row],
+                max_q=1,
+                scale=head_dim**-0.5 if scale is None else scale,
+                weights=None,
+                deterministic=tie_break == 1,
+                ids=ids[:, row],
+                scores=values[:, row],
+                cand=cand,
+                offsets=offsets,
+                stream=stream,
+                scores_only=tie_break == 2,
+            )
+            if tie_break == 2:
+                from cudnn.deepseek_sparse_attention.indexer_top_k import indexer_top_k_wrapper
+
+                live = columns[None, :] < counts[row][:, None]
+                dense = torch.where(live, cand.view(batch, n_blocks_max), float("-inf"))
+                selected = indexer_top_k_wrapper(dense, counts[row], top_k, next_n=1, return_val=True, stream=stream, tie_break=2)
+                ids[:, row].copy_(selected["indices"])
+                values[:, row].copy_(selected["values"])
+        block_lens = torch.minimum(n_vis, torch.full_like(n_vis, int(top_k)))
+    out_shape = (batch, top_k) if list_per_sequence else (batch, rows_per_seq, top_k)
+    return TupleDict(block_ids=ids.view(out_shape), block_lens=block_lens, scores=values.view(out_shape))
 
 
 # --------------------------------------------------------------------------------------------- the decode form
@@ -599,13 +669,18 @@ def qsa_select_decode_forward(
     arch_problem = cutedsl_arch_requirement_error(device_cc)
     if arch_problem is not None:
         raise NotImplementedError(arch_problem)
-    if device_cc[0] != 10:
-        raise NotImplementedError(f"qsa_select_decode_forward runs the SM100-family indexer scorer (cc 10.x); found cc {device_cc[0]}.{device_cc[1]}")
-
     from cudnn.deepseek_sparse_attention.indexer_forward._support import SUPPORTED_QHEAD_PER_KV_HEAD_BF16
 
     if n_heads not in SUPPORTED_QHEAD_PER_KV_HEAD_BF16:
         raise NotImplementedError(f"qsa_select_decode_forward packs n_heads in {SUPPORTED_QHEAD_PER_KV_HEAD_BF16} indexer heads per token, got {n_heads}")
+    if device_cc == (9, 0):
+        # The batched BSHD scorer supports SM90 BF16 with >= 16 heads; FP16, 4/8 heads, and plain e4m3 use _decode_sm90.
+        if qi.dtype != torch.bfloat16 or n_heads < 16:
+            return _decode_sm90(qi, kbar, kv_lens, top_k, block_size, list_per_sequence, scale, tie_break, stream)
+    elif device_cc[0] != 10:
+        raise NotImplementedError(f"qsa_select_decode_forward requires SM90 or SM100-family (cc 10.x); found cc {device_cc[0]}.{device_cc[1]}")
+    elif qi.dtype == torch.float16:
+        raise NotImplementedError("qsa_select_decode_forward FP16 inputs are currently supported on SM90; SM100-family supports bfloat16 and float8_e4m3fn")
 
     from cudnn.deepseek_sparse_attention.indexer_forward import indexer_forward_wrapper
     from cudnn.deepseek_sparse_attention.indexer_top_k import indexer_top_k_wrapper

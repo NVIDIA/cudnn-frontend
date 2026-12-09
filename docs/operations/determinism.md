@@ -900,8 +900,9 @@ for replay, batch-invariance, and stress-test results.
   document must use one four-token block grid, and a row must not repeat a
   block. With K/V longer than Q the bytes also follow the first query's key
   position. Qwen4's 8Q/1KV and 16Q/2KV geometries have fixed-layout replay
-  coverage on SM100, including packed sparse backward. Replay on SM103 and
-  SM107 is unverified for these geometries.
+  coverage on SM90 and SM100, including packed sparse backward and queries
+  behind longer K/V. Replay on SM103 and SM107 is unverified for these
+  geometries.
 - Dense indexer backward exposes no determinism switch.
 - CSA compressor forward and dKV/dScore use fixed orders. Complete backward
   determinism requires `deterministic=True`, caller-owned workspace on the class API,
