@@ -390,6 +390,17 @@ def _layout():
     return _thd if THD_Q else _dense
 
 
+def _worst(per_row):
+    """Largest of the per-row 0-d error tensors. A NaN in any row propagates; Python's max() would drop one after a finite row."""
+    return torch.stack(list(per_row)).max().item()
+
+
+@pytest.mark.L0
+def test_worst_error_keeps_a_later_row_nan():
+    rows = [torch.zeros((), dtype=torch.float64), torch.tensor(float("nan"), dtype=torch.float64)]
+    assert math.isnan(_worst(iter(rows)))
+
+
 def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
     reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
@@ -397,8 +408,8 @@ def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
     reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
     # Accuracy, against FP64.
     exact = _reference(reqs, d, sink, window)
-    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
-    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    worst_o = _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in reference.items())
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in reference.items())
     assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) and worst_lse < 1e-4, (worst_o, worst_lse)
     long_r = 0
     n = reqs[long_r][0].shape[0]
@@ -557,8 +568,8 @@ def test_decode_head_dims_every_plan(d):
     base = _dense(reqs, decode, d, dtype, page=64)
     reference = base.launch()
     exact = _reference(reqs, d)
-    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
-    assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    assert _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in reference.items()) < 2e-2
+    assert _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in reference.items()) < 1e-4
     split_seen = False
     for plan in base.plans:
         split_seen |= base.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) == 1
@@ -1105,8 +1116,8 @@ def test_whole_group_pack_matches_the_fused_rows(h_q, monkeypatch):
     sink = torch.linspace(-2.0, 2.0, h_q, device="cuda")
     reference = _thd(reqs, _full(reqs), d, dtype, sink=sink).launch()
     exact = _reference(reqs, d, sink)
-    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
-    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    worst_o = _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in reference.items())
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in reference.items())
     assert worst_o < 2e-2 and worst_lse < 1e-4, (worst_o, worst_lse)
     # 5, 10, 16 and 4 tokens: one tile, and sequences that cross a tile edge (G5 holds 12 tokens per tile, G6 10).
     mtp = [(0, 1020, 1025), (0, 1090, 1100), (1, 501, 517), (2, 60, 64)]
@@ -1447,8 +1458,8 @@ def test_fp8_kv_descales_phases_plans_and_rebind(kv_dtype):
     reqs = _problem(dtype, d, kv_dtype=kv_dtype)
     reference = _thd(reqs, _full(reqs), d, dtype, descale=_DESCALE).launch()
     exact = _reference(_scaled(reqs, dk, dv), d)
-    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) / dv
-    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+    worst_o = _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in reference.items()) / dv
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in reference.items())
     assert worst_o < 2e-2 and worst_lse < 1e-4, (worst_o, worst_lse)
     split = 0
     for label, run in (
@@ -1481,8 +1492,8 @@ def test_fp8_kv_descales_default_heuristics_numerics():
     run = _dense(reqs, _paged_decode(reqs), d, dtype, page=64, descale=_DESCALE, bi=False)
     for plan in run.plans:
         rows = run.launch(plan)
-        worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) / dv
-        worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
+        worst_o = _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in rows.items()) / dv
+        worst_lse = _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in rows.items())
         assert worst_o < 2e-2 and worst_lse < 1e-4, (run.g.get_plan_name_at_index(plan), worst_o, worst_lse)
 
 
@@ -1511,8 +1522,8 @@ def test_fp8_kv_descales_packed_thd_split_numerics():
         _descale_bufs(run)[1].fill_(value)
         for plan in split:
             rows = run.launch(plan)
-            worst_o = max((o.double() - exact[key][0] * (value / dv)).abs().max().item() for key, (o, _) in rows.items()) / value
-            worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
+            worst_o = _worst((o.double() - exact[key][0] * (value / dv)).abs().max() for key, (o, _) in rows.items()) / value
+            worst_lse = _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in rows.items())
             assert worst_o < 2e-2 and worst_lse < 1e-4, (run.g.get_plan_name_at_index(plan), value, worst_o, worst_lse)
 
 
@@ -1602,8 +1613,8 @@ def test_key_mask_rows_keep_their_bits(d):
     assert torch.equal(_bits(keyless[0]), _bits(torch.zeros_like(keyless[0]))), "a keyless row's O is +0"
     assert bool((keyless[1] == float("-inf")).all()), "a keyless row's Stats is -inf"
     exact = _reference(reqs, d, key_mask=_tree_key_mask)
-    assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
-    assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    assert _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in reference.items()) < 2e-2
+    assert _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in reference.items()) < 1e-4
     reference[(2, 37)] = keyless
     n = reqs[0][0].shape[0]
     decode = [(0, p, p + 1) for p in (0, 63, 510, 511, 512, 1023, n - 1)] + [(1, 516, 517), (2, 37, 38), (3, 0, 1)]
@@ -1666,8 +1677,8 @@ def test_key_mask_with_a_sink_over_padded_queries(d):
         o, st = rows[(2, 37)]
         assert torch.equal(_bits(o), _bits(torch.zeros_like(o))), f"{name}: a keyless row's O is +0"
         assert torch.equal(st, sink), f"{name}: a keyless row's Stats is its sink logit"
-        assert max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) < 2e-2, name
-        assert max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items()) < 1e-4, name
+        assert _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in rows.items()) < 2e-2, name
+        assert _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in rows.items()) < 1e-4, name
 
 
 @pytest.mark.L0
@@ -1942,8 +1953,8 @@ def _nvfp4_exact(reqs, d, descale=_DESCALE):
 
 
 def _assert_close_to(exact, rows, label, dv=_DESCALE[1]):
-    worst_o = max((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in rows.items()) / dv
-    worst_lse = max((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items())
+    worst_o = _worst((o.double() - exact[key][0]).abs().max() for key, (o, _) in rows.items()) / dv
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max() for key, (_, st) in rows.items())
     assert worst_o < 2e-2 and worst_lse < 1e-4, (label, worst_o, worst_lse)
 
 
