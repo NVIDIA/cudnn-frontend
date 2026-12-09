@@ -1185,3 +1185,30 @@ def test_sm90_paged_thd_decode_splits_and_places():
     ):
         assert first(x).pack_gqa is not True and first(x).split_kv in (None, 1)
         assert placement.place(row, x) == placement.TRAIL
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
+@pytest.mark.parametrize("heads", [(32, 8), (64, 8)], ids=["gqa4", "gqa8"])
+def test_sm100_paged_d128_prefill_lead_holds_over_batch_and_prefix(device_cc, heads):
+    """Packed paged D128 bottom-right prefill: within the measured envelope (B <= 32, S_kv <= 8 S_q, S_kv <= 16k) a graph
+    that leads keeps leading at a larger batch or a longer prefix (chunked prefill), and nothing past it leads."""
+    spec = placement.sm100_legacy_policy_spec()
+    h_q, h_kv = heads
+
+    def verdict(b, s_q, s_kv):
+        f = _facts(b=b, h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=s_kv, thd=True, padded=True, has_paged_kv=True, page_size=64, device_cc=device_cc)
+        return placement.place(spec, f)
+
+    batches, ratios = (1, 2, 4, 8, 16, 32), (1, 2, 4, 8)
+    for s_q in (256, 512, 1024, 2048):
+        grid = {(b, r): verdict(b, s_q, s_q * r) for b in batches for r in ratios if s_q * r <= 16384}
+        for (b, r), v in grid.items():
+            if v != placement.LEAD:
+                continue
+            for b2 in batches[batches.index(b) :]:
+                for r2 in ratios[ratios.index(r) :]:
+                    if (b2, r2) in grid:
+                        assert grid[(b2, r2)] == placement.LEAD, f"S_q {s_q}: B{b} x{r} leads but B{b2} x{r2} trails"
+        assert verdict(32, s_q, min(16384, 8 * s_q)) == placement.LEAD, f"S_q {s_q}: the envelope's far corner trails"
+    assert verdict(64, 1024, 1024) == placement.TRAIL  # past the measured batch

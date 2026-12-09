@@ -67,7 +67,9 @@ SM100 f16/bf16 row (B200; SM103 runs the same thresholds, not re-measured there)
   FA4/TRTLLM. Keep unmeasured graph features and larger declarations backend-first.
 - paged THD, exact d128 BF16, full or near-full prefill (512 <= Q <= 8192, Q <= KV <= 2Q), B1..4, 16..64 query
   heads at GQA4/8, bottom-right causal without window or sink, page 16 or 64, cc 10.0 or 10.3: packed FROST
-  leads (#1809). Longer prefixes stay on the split-selection path.
+  leads (#1809). Study sm100_paged_thd_d128_20261209 widens the same gates to B1..32, 256 <= Q <= 2048,
+  Q <= KV <= 8Q, KV <= 16k (fit 384 cases on B200 / B300 against cuDNN 9.24 and 9.30: geomean 0.81-0.84, worst 1.04;
+  frozen holdout below). Longer prefixes stay on the split-selection path.
 - paged THD, exact d128 BF16, B1..4 with 4..64 query heads and integral GQA1/2/4/8/16:
   prepared single-CTA split plans cover Q64..1024 and KV2K..32K, with or without
   packed Stats. The shared split rule below owns the measured shape/layout
@@ -745,6 +747,8 @@ THD_PACKED_MIN_KV_TOKENS = 512  # exclusive: unsplit packed THD at KV 512 measur
 NONPAGED_D256_THD_MIN_Q = 256  # nonpaged d256 THD lead: query tokens per request
 PAGED_D128_FULL_PREFILL_CCS = ((10, 0), (10, 3))  # packed paged D128 full-prefill lead (#1809)
 PAGED_D128_FULL_PREFILL_PAGE_SIZES = (16, 64)
+# (max batch, Q range, max S_kv / S_q, max S_kv) of each measured packed paged D128 prefill domain (module docstring)
+PAGED_D128_PREFILL_DOMAINS = ((4, (512, 8192), 2, None), (32, (256, 2048), 8, 16384))
 THD_PACKED_GQA2_MIN_KV_TOKENS = 4096  # GQA2 packs two heads a tile: large batches on a 1-2k cache lost up to 1.26x
 # Small unsplit packed launches lose to the backend (KV 576-1024 below ~110 query rows per SM: up to
 # 1.43x on B200 and a 68-SM SM100); 8192 rows lost on B200 (148 SMs) and won 0.71-0.89 on 68 SMs.
@@ -2151,6 +2155,13 @@ def _in_paged_d256_prefill_domain(facts) -> bool:
     )
 
 
+def _paged_d128_prefill_shape(facts) -> bool:
+    return any(
+        1 <= facts.b <= max_b and lo <= facts.s_q <= hi and facts.s_q <= facts.s_kv <= ratio * facts.s_q and (kv_cap is None or facts.s_kv <= kv_cap)
+        for max_b, (lo, hi), ratio, kv_cap in PAGED_D128_PREFILL_DOMAINS
+    )
+
+
 def _sm100_paged_full_square(facts) -> bool:
     """cc 10.0 / 10.3 paged bf16 full prefill (Q = KV), head-major in-page K (module docstring): d128 GQA16 (b <= 4, S 1024-8192,
     page 16), d128 GQA 4 / 8 and d256 MHA (``SM100_PAGED_FULL_SQUARE_*``)."""
@@ -2298,17 +2309,15 @@ def _place_sm100_f16(caps: Capabilities, facts) -> str:
     # Full/near-full paged prefill benefits from the existing packed unsplit
     # recommendation too; keep longer prefixes on the split-selection path.
     if (
-        512 <= facts.s_q <= 8192
+        _paged_d128_prefill_shape(facts)
         and facts.device_cc in PAGED_D128_FULL_PREFILL_CCS
         and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
         and (facts.d_qk, facts.d_v) == (128, 128)
         and facts.thd
         and facts.has_paged_kv
         and facts.page_size in PAGED_D128_FULL_PREFILL_PAGE_SIZES
-        and 1 <= facts.b <= 4
         and 16 <= facts.h_q <= 64
         and facts.h_q in (4 * facts.h_kv, 8 * facts.h_kv)
-        and facts.s_q <= facts.s_kv <= 2 * facts.s_q
         and facts.bottom_right
         and facts.window_left is None
         and not (facts.has_sink or facts.right_band_widening)
