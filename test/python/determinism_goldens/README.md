@@ -764,12 +764,15 @@ remains unverified.
 ### BF16 batch-invariant matmul, chain-length chunk rule (2026-12-08 PT)
 
 BF16 weights of at most 256 columns now split K until no chunk is longer than
-2048 elements. The class changes once for those weights where the old rule left
-longer chunks: N = 128 with K = 7168 goes from two to four chunks, N = 256 with
-K = 4096 from one to two, and N = 256 with K = 7168 from one to four. Their output
-bits change from the previous release; the rule still depends only on (N, K), so
-every batch size of one release agrees. Wider weights keep their chunk counts and
-bits. The committed goldens (K <= 1024, exact dyadic inputs) are unaffected.
+2048 elements. Let C0 be the chunk count of the previous rule. The class, and so
+the output bits, change exactly for BF16 weights with N <= 256, K / C0 > 2048 and
+K divisible by 32 * C0. That covers 66 <= N <= 256 and K >= 2080 only. Examples:
+N = 81 to 256 with K = 2560 go from one chunk to two; N = 113 to 224 with
+K = 7168 from two to four and N = 225 to 256 from one to four; N = 129 to 256
+with K = 16384 from four to eight. The rule still depends only on (N, K), so
+every batch size of one release agrees. Other formats, wider weights and N <= 65
+keep their chunk counts, placements and bits. The committed goldens (K <= 1024,
+exact dyadic inputs) are unaffected.
 
 On a B200 (SM100, 1000 W) and a B300 (SM103) with cuDNN 9.29.0, CuTe DSL 4.8.0 and
 PyTorch 2.14.1+cu130, the router sweep (N = 64/128/256, K = 2048/4096/7168,

@@ -136,7 +136,8 @@ def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity):
         guarded = wide or guarded
 
     # min preserves enumeration order for ties, including the order of raster and swizzle choices.
-    return min(guarded or candidates, key=lambda knobs: estimate_cycles(knobs, m, n, k, chunks, fmt, part, sm_count, capacity, l2))
+    partials = fmt == "bf16" and n <= CHAIN_MAX_N
+    return min(guarded or candidates, key=lambda knobs: estimate_cycles(knobs, m, n, k, chunks, fmt, part, sm_count, capacity, l2, partials))
 
 
 def select_schedule(m, n, k, b_major, device, *, in_fmt="bf16", batch=1):
