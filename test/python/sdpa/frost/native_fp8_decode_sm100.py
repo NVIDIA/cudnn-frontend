@@ -34,11 +34,17 @@ def _observe_loader(monkeypatch):
     return loaded
 
 
-def _assert_decode(mod, *, envelope=False):
+def _assert_decode(mod, *, envelope=False, cols=8):
     expected = "sm100/d128_fp8_swap_ab/kernel.py" if envelope else "sm100/d128_fp8_swap_ab/kernel.py"
     assert mod.__file__.endswith(expected)
     assert mod.FROST_SOURCE_DIGEST
-    assert (mod.TILE_K, mod.TILE_O, mod.N_Q, mod.COLS, mod.STAGES) == (128, 128, 16, 8, 5)
+    assert (mod.TILE_K, mod.TILE_O, mod.N_Q, mod.COLS, mod.STAGES) == (128, 128, 16, cols, 5)
+
+
+def _live_columns(sq, group, d):
+    """Sixteen live columns for nine to sixteen packed D128 rows on cc 10.0 (a group dividing sixteen), eight otherwise."""
+    sixteen = d == 128 and 8 < sq * group <= 16 and 16 % group == 0 and torch.cuda.get_device_capability() == (10, 0)
+    return 16 if sixteen else 8
 
 
 @pytest.mark.parametrize(
@@ -59,6 +65,11 @@ def _assert_decode(mod, *, envelope=False):
         ("e4m3", torch.float8_e4m3fn, 3, 8, 1, True, True, 64),
         ("e5m2", torch.bfloat16, 4, 8, 4, True, False, 64),
         ("e4m3", torch.float16, 9, 2, 1, False, True, 64),
+        ("e4m3", torch.float8_e4m3fn, 2, 8, 1, True, True, 128),
+        ("e5m2", torch.bfloat16, 2, 8, 4, True, False, 128),
+        ("e4m3", torch.bfloat16, 4, 4, 4, True, True, 128),
+        ("e4m3", torch.float16, 3, 4, 1, False, False, 128),
+        ("e5m2", torch.float8_e5m2, 1, 16, 4, True, True, 128),
     ],
 )
 def test_native_fp8_decode_graph(in_key, out_dtype, sq, group, split, stats, hnd, d, monkeypatch):
@@ -92,7 +103,7 @@ def test_native_fp8_decode_graph(in_key, out_dtype, sq, group, split, stats, hnd
     prepared = graph._compiled_plans[graph._plan_index]._prepared
     assert prepared is not None
     mod = loaded[-1]
-    _assert_decode(mod)
+    _assert_decode(mod, cols=_live_columns(sq, group, d))
     row["geometry"] = dict(m=mod.TILE_N, n=mod.N_Q, threads=mod.CFG.THREADS_PER_CTA, tmem_cols=mod.TMEM_COLS)
     row["workspace_bytes"] = ws.numel()
     row["engine"], knobs = graph.get_engine_and_knobs_at_index(graph._plan_index)
