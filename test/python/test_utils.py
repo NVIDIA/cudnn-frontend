@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import pytest
 import torch
 import functools
 
@@ -125,3 +126,32 @@ class OperandGpuNotCurrent:
     def expected_events(self):
         """One compile and one launch, both with the operands' GPU current, the launch on its current stream."""
         return [("compile", self.operand), ("launch", self.operand, [torch.cuda.current_stream(self.operand).cuda_stream])]
+
+
+def operand_and_current_gpus(supports, label):
+    """Ordinals ``(operand, current)`` of two different GPUs, for a test that holds its operands on ``operand`` while
+    ``current`` is torch's current device. ``operand`` is the first GPU whose ``(major, minor)`` compute capability
+    passes ``supports``; ``current`` is another GPU of any architecture. ``label`` names the architecture in skip messages.
+
+    Skips unless both GPUs exist and CuTe DSL compiles for ``operand``: its default compile target is GPU 0's
+    architecture, not the operands' GPU, so ``operand`` must have GPU 0's compute capability unless CUTE_DSL_ARCH names
+    ``operand``'s architecture. The check reads every GPU, not the current one, so a test calling this overrides its
+    module's autouse check of the current GPU.
+    """
+    count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    capabilities = [tuple(torch.cuda.get_device_capability(ordinal)) for ordinal in range(count)]
+    candidates = [ordinal for ordinal, capability in enumerate(capabilities) if supports(capability)]
+    if not candidates:
+        pytest.skip(f"needs an {label} GPU")
+    if count < 2:
+        pytest.skip(f"needs a second GPU besides the {label} GPU")
+    operand = candidates[0]
+    current = next(ordinal for ordinal in range(count) if ordinal != operand)
+    major, minor = capabilities[operand]
+    target = f"sm_{major}{minor}a"
+    arch = os.environ.get("CUTE_DSL_ARCH")
+    if arch is None and capabilities[0] != capabilities[operand]:
+        pytest.skip(f"GPU 0 and GPU {operand} have different architectures: set CUTE_DSL_ARCH={target} to run")
+    if arch is not None and arch != target:
+        pytest.skip(f"CUTE_DSL_ARCH={arch} is not GPU {operand}'s architecture: set CUTE_DSL_ARCH={target} to run")
+    return operand, current

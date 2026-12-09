@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Private descriptor-first BF16 API for SM100 grouped GEMM wgrad."""
+"""Private descriptor-first BF16 API for SM90 and SM100 grouped GEMM wgrad."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from cudnn.tensor_adapter import (
     framework_dtype,
     get_compute_capability,
     has_tcgen05,
+    has_wgmma,
     get_data_ptr,
     get_device,
     get_shape,
@@ -39,6 +40,8 @@ from ..backend_utils import _torch_stream_context, debug_validate_offsets, debug
 from ..canonical import validate_once
 from ..moe_utils import MoEWeightMode, WGradInputOrder
 from .moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+from ..unfused.moe_grouped_gemm_sm90 import pingpong_config_error
+from .moe_grouped_gemm_wgrad_sm90 import MoEGroupedGemmWgradBF16KernelSm90, use_pingpong
 from .moe_grouped_gemm_wgrad_wide import MoEGroupedGemmWgradWideBF16Kernel
 
 
@@ -64,7 +67,7 @@ class GroupedGemmWgradBf16API(APIBase):
         sample_global_scale_a: Optional[torch.Tensor] = None,
         sample_global_scale_b: Optional[torch.Tensor] = None,
         acc_dtype: Optional[torch.dtype] = None,
-        mma_tiler_mn: Tuple[int, int] = (256, 256),
+        mma_tiler_mn: Optional[Tuple[int, int]] = None,
         cluster_shape_mn: Optional[Tuple[int, int]] = None,
         sf_vec_size: int = 16,
         sf_fp8_dtype_override: Optional[Literal["e5m3"]] = None,
@@ -74,6 +77,7 @@ class GroupedGemmWgradBf16API(APIBase):
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         streaming_signal_rows: int = 0,
+        arch: str = "sm100",
     ) -> None:
         if acc_dtype is None:
             acc_dtype = cutlass.Float32
@@ -109,9 +113,14 @@ class GroupedGemmWgradBf16API(APIBase):
             )
 
         self.acc_dtype = _convert_to_cutlass_data_type(acc_dtype)
-        self.mma_tiler_mn = tuple(mma_tiler_mn)
+        # arch="sm90" (_GroupedGemmWgradSm90) runs the Hopper kernel: tile M <= 128 and a (2, 1) cluster by default.
+        self._is_sm90 = arch == "sm90"
+        # The SM90 schedule comes from the output N (wgrad_shape is (M, N)) and the tile.
+        self.pingpong = self._is_sm90 and len(self.wgrad_shape) == 2 and use_pingpong(self.wgrad_shape[1], mma_tiler_mn, cluster_shape_mn)
+        default_tile = ((128, 192) if self.pingpong else (128, 256)) if self._is_sm90 else (256, 256)
+        self.mma_tiler_mn = tuple(mma_tiler_mn or default_tile)
         self.use_2cta_instrs = self.mma_tiler_mn[0] == 256
-        self.cluster_shape_mn = tuple(cluster_shape_mn or ((2, 1) if self.use_2cta_instrs else (1, 1)))
+        self.cluster_shape_mn = tuple(cluster_shape_mn or ((2, 1) if self.use_2cta_instrs or self._is_sm90 else (1, 1)))
         self.accumulate_on_output = accumulate_on_output
         if not isinstance(atomic_counter_claim, bool):
             raise ValueError(f"atomic_counter_claim must be a bool, got {atomic_counter_claim!r}")
@@ -129,7 +138,7 @@ class GroupedGemmWgradBf16API(APIBase):
             sample_global_scale_a,
             sample_global_scale_b,
         )
-        self._kernel = MoEGroupedGemmWgradBF16Kernel
+        self._kernel = MoEGroupedGemmWgradBF16KernelSm90 if self._is_sm90 else MoEGroupedGemmWgradBF16Kernel
         self._workspace: Optional[torch.Tensor] = None
         self._scratch_nbytes = 0
         self._compile_wgrad_ptrs: Optional[torch.Tensor] = None
@@ -257,9 +266,23 @@ class GroupedGemmWgradBf16API(APIBase):
             if pointer % alignment:
                 raise ValueError(f"{name} data pointer must be {alignment}-byte aligned")
 
+        if self._is_sm90 and self.accumulate_on_output:
+            raise NotImplementedError("accumulate_on_output is not supported on SM90")
+        if self._is_sm90 and (self.weight_mode != MoEWeightMode.DENSE or self.input_order != WGradInputOrder.Tensor2D):
+            raise NotImplementedError("SM90 wgrad supports dense output and the Tensor2D input order only")
+        if self._is_sm90:
+            # The SM90 kernel has no PDL and no readiness wait. It always claims tiles from its own per-call atomic counter, so
+            # atomic_counter_claim is accepted either way.
+            for name in ("use_pdl", "launch_pdl_dependents_at_entry", "streaming_signal_rows"):
+                if getattr(self, name):
+                    raise ValueError(f"{name} is not supported by the SM90 wgrad kernel")
+
         # Per-expert token counts are device data (Rule 3); can_implement gets a split with the right total.
         groups = [tokens_sum] + [0] * (self.expert_cnt - 1)
 
+        pingpong_error = pingpong_config_error(self.mma_tiler_mn, self.cluster_shape_mn) if self.pingpong else None
+        if pingpong_error is not None:
+            raise ValueError(f"SM90 wgrad: {pingpong_error}")
         if not self._kernel.can_implement(
             cutlass.BFloat16,
             _convert_to_cutlass_data_type(self.wgrad_dtype),
@@ -275,13 +298,17 @@ class GroupedGemmWgradBf16API(APIBase):
             self.b_major,
             self.weight_mode,
             self.input_order,
+            **(dict(pingpong=self.pingpong) if self._is_sm90 else {}),
         ):
-            raise ValueError("Unsupported BF16 grouped GEMM wgrad configuration: check mma_tiler, cluster, and alignment")
+            raise ValueError("Unsupported BF16 grouped GEMM wgrad configuration: check mma_tiler, cluster, the SM90 schedule, and alignment")
         if not cuda_is_available():
             raise RuntimeError("CUDA is not available")
         major, minor = get_compute_capability()
         capability = major * 10 + minor
-        if not has_tcgen05(major):
+        if self._is_sm90:
+            if not has_wgmma(major):
+                raise RuntimeError(f"The SM90 grouped GEMM wgrad requires SM90 (WGMMA), found SM{capability}")
+        elif not has_tcgen05(major):
             raise RuntimeError(f"GroupedGemmWgradSm100 requires SM100+ with tcgen05 (not cc 12.x), found SM{capability}")
         self._is_supported = True
         return True
@@ -336,6 +363,7 @@ class GroupedGemmWgradBf16API(APIBase):
         m, n = self.wgrad_shape
         return (
             self._use_wide_tiles
+            and not self._is_sm90
             and not self.streaming_signal_rows
             and self.weight_mode == MoEWeightMode.DENSE
             and self.input_order == WGradInputOrder.Tensor2D
@@ -360,6 +388,19 @@ class GroupedGemmWgradBf16API(APIBase):
                 use_pdl=self.use_pdl,
                 launch_pdl_dependents_at_entry=self.launch_pdl_dependents_at_entry,
             )
+        elif self._is_sm90:
+            # The SM90 kernel always claims tiles from its per-call atomic counter and has no PDL (check_support).
+            kernel = self._kernel(
+                acc_dtype=_convert_to_cutlass_data_type(self.acc_dtype),
+                use_2cta_instrs=self.use_2cta_instrs,
+                mma_tiler_mn=self.mma_tiler_mn,
+                cluster_shape_mn=self.cluster_shape_mn,
+                accumulate_on_output=self.accumulate_on_output,
+                expert_cnt=self.expert_cnt,
+                weight_mode=self.weight_mode,
+                input_order=self.input_order,
+                pingpong=self.pingpong,
+            )
         else:
             kernel = self._kernel(
                 acc_dtype=_convert_to_cutlass_data_type(self.acc_dtype),
@@ -381,8 +422,8 @@ class GroupedGemmWgradBf16API(APIBase):
         # Internal scratch in the caller's framework allocator; kernels write through its
         # raw pointer and it is never surfaced as a framework array.
         self._workspace = allocate_byte_workspace(self._framework, kernel.get_workspace_bytes(), self.a_desc.device)
-        # Bytes the wrapper allocates per call on the launch stream: overlapping calls must not share the TMA descriptors
-        # or the atomic_counter_claim tile counter.
+        # Bytes the wrapper allocates per call on the launch stream: overlapping calls must not share the TMA descriptors,
+        # the atomic_counter_claim tile counter or the SM90 tile counter.
         self._scratch_nbytes = kernel.get_workspace_bytes()
         self._validate_data_alignment(self._workspace, "workspace", 128)
         workspace_fake = from_dlpack(self._workspace, assumed_align=128, enable_tvm_ffi=True)

@@ -11,12 +11,15 @@ python benchmark/gemm/benchmark_grouped_gemm_sm90.py --direction all
 Both schedules share identical BF16 operands. The schedule is forced through
 the test hook moe_grouped_gemm_sm90._SCHEDULE_OVERRIDE; pingpong runs its only
 configuration, a 128x192 tile on a (2, 1) cluster, and cooperative a 128x256
-tile on the same cluster. Input generation and JIT are outside timing. Class
-execution uses fixed output buffers and a preallocated workspace; graph timing
+tile on the same cluster. Input generation and JIT are outside timing. The
+wgrad outputs come from cudnn.ops.grouped_gemm_wgrad_backward; class execution
+(for wgrad the private SM90 class behind it) uses fixed output buffers and a preallocated workspace; graph timing
 is device time for an actual captured bundle, while eager timing includes host
 dispatch and synchronization. Routing and FC2 forward are excluded.
 Forward measures the FC1 GEMM without GLU (N=2F, K=H).
 Dgrad measures the FC2 dgrad (N=F, K=H), reading the forward weights N-major.
+Wgrad measures the FC2 dW2 = dY^T h, the (K, N) = (H, F) weight gradient
+reducing over each expert's M rows.
 Schedule checks are exact.
 """
 
@@ -33,12 +36,14 @@ from pathlib import Path
 import torch
 import cudnn
 from cudnn.gemm.cutedsl.grouped.unfused import moe_grouped_gemm_sm90
+from cudnn.gemm.cutedsl.grouped.wgrad.api import _GroupedGemmWgradSm90
 
 SCHEDULES = ("cooperative", "pingpong")
-#: direction -> its public wrapper, its class API and the schedules its kernel runs.
+#: direction -> its public function, the class it runs (timed with fixed buffers) and the schedules its kernel runs.
 DIRECTIONS = dict(
-    forward=("grouped_gemm_wrapper_sm90", "GroupedGemmSm90", SCHEDULES),
-    dgrad=("grouped_gemm_wrapper_sm90", "GroupedGemmSm90", SCHEDULES),
+    forward=(cudnn.grouped_gemm_wrapper_sm90, cudnn.GroupedGemmSm90, SCHEDULES),
+    dgrad=(cudnn.grouped_gemm_wrapper_sm90, cudnn.GroupedGemmSm90, SCHEDULES),
+    wgrad=(cudnn.ops.grouped_gemm_wgrad_backward, _GroupedGemmWgradSm90, SCHEDULES),
 )
 
 
@@ -80,12 +85,26 @@ def problem(args, direction, schedule):
             b_major="n",
             c_tensor=torch.empty(rows, n, device="cuda", dtype=torch.bfloat16),
         )
+    if direction == "wgrad":
+        # A = dY^T (K, rows) M-major and B = h (rows, N), both zero on the padding rows.
+        b = torch.randn(rows, n, device="cuda", dtype=torch.bfloat16) * 0.125
+        for expert in range(groups):
+            b[expert * m + valid_m : (expert + 1) * m].zero_()
+        kwargs = dict(
+            a_tensor=a.t(),
+            b_tensor=b,
+            sfa_tensor=None,
+            sfb_tensor=None,
+            offsets_tensor=kwargs["padded_offsets"],
+            mma_tiler_mn=kwargs["mma_tiler_mn"],
+            cluster_shape_mn=kwargs["cluster_shape_mn"],
+        )
     metadata = dict(groups=groups, M=m, valid_M=valid_m, N=n, K=k, total_rows=rows, mma_tiler_mn=(128, tile_n), cluster_shape_mn=kwargs["cluster_shape_mn"])
     return kwargs, metadata
 
 
 def prepare(kwargs, direction, schedule):
-    wrapper, cls = (getattr(cudnn, name) for name in DIRECTIONS[direction][:2])
+    wrapper, cls = DIRECTIONS[direction][:2]
     # Test hook: every SM90 plan built while it is set runs this schedule; restored once the plans are built.
     saved, moe_grouped_gemm_sm90._SCHEDULE_OVERRIDE = moe_grouped_gemm_sm90._SCHEDULE_OVERRIDE, schedule
     try:
