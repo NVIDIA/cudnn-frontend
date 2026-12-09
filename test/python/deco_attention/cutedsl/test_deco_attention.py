@@ -4,6 +4,8 @@
 """DeCo attention (experimental): numerics against a model of its own operands, and input validation."""
 
 import math
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -137,6 +139,69 @@ def test_rejects_bad_operands():
         deco_attention_forward(**{**p, "sf_k": p["sf_k"][:, :, :256]})
     with pytest.raises(ValueError, match="out"):
         deco_attention_forward(**p, out=torch.empty(1, 1, 512, D, dtype=torch.bfloat16, device="cuda"))
+
+
+def unaligned_copy(t):
+    """A contiguous copy of ``t`` whose base address is one element past a 16-byte boundary."""
+    buf = torch.empty(t.numel() + 1, dtype=t.dtype, device=t.device)
+    u = buf[1:].view(t.shape)
+    u.copy_(t)
+    assert u.is_contiguous() and u.data_ptr() % 16
+    return u
+
+
+@needs_gpu
+@pytest.mark.L0
+@pytest.mark.parametrize("name", ["q_packed", "k_packed", "sf_q", "sf_k", "v_fp8", "out"])
+def test_rejects_unaligned_operands(name):
+    from cudnn.ops import deco_attention_forward
+
+    p = prepared(1, 512, 1)
+    want = deco_attention_forward(**p)["o"]
+    args = dict(p, out=torch.empty_like(want))
+    args[name] = unaligned_copy(args[name])
+    with pytest.raises(ValueError, match=f"{name} must start on a 16-byte boundary"):
+        deco_attention_forward(**args)
+    # An aligned call with the same bytes still runs.
+    torch.cuda.synchronize()
+    assert torch.equal(deco_attention_forward(**p)["o"].view(torch.int16), want.view(torch.int16))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("chunk", [0, -1, 2.0, True])
+def test_rejects_heads_per_chunk(chunk):
+    from cudnn.ops import deco_attention_prepare_forward
+
+    q = torch.zeros(1, 512, 1, D, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="heads_per_chunk"):
+        deco_attention_prepare_forward(q, q, q, heads_per_chunk=chunk)
+
+
+@pytest.mark.L0
+def test_old_dsl_declines_before_cute_import():
+    script = """
+import sys
+import torch
+from cudnn.frost import buffers
+buffers.cutedsl_state = lambda: (True, ("nvidia-cutlass-dsl", "4.7.0"))
+from cudnn.ops import deco_attention_forward, deco_attention_prepare_forward
+q = torch.zeros(1, 512, 1, 128, dtype=torch.bfloat16)
+u8 = lambda c: torch.zeros(1, 1, 512, c, dtype=torch.uint8)
+calls = (
+    lambda: deco_attention_prepare_forward(q, q, q),
+    lambda: deco_attention_forward(u8(128), u8(128), u8(12), u8(12), torch.zeros(1, 1, 512, 128, dtype=torch.float8_e4m3fn)),
+)
+for call in calls:
+    try:
+        call()
+    except ImportError as error:
+        assert "found 4.7.0" in str(error), str(error)
+    else:
+        raise AssertionError("an unsupported DSL reached execution")
+assert not any(m == "cutlass" or m.startswith("cutlass.") for m in sys.modules), "CuTe imported before the gate"
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.L0

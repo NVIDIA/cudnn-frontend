@@ -12,7 +12,7 @@ import math
 
 import torch
 
-from cudnn.api_base import TupleDict
+from cudnn._tupledict import TupleDict
 from cudnn.frost.buffers import cutedsl_requirement_error
 
 from . import knobs, reference
@@ -22,6 +22,7 @@ QK_CHANNELS = 192  # 128 + 2 x rank 32 compensation channels
 QK_ROW_BYTES = 128  # 96 bytes of E2M1 pairs, 128-byte pitch
 SF_COLS = QK_CHANNELS // reference.FP4_BLOCK
 Q_UNIT_ROWS = 256  # one CTA's Q rows; a (2, 1) cluster pairs two units of one head
+ALIGN_BYTES = 16  # every operand and O base address: TMA descriptors and vector accesses
 
 
 def _swizzle_128x4(sf):
@@ -33,14 +34,15 @@ def _swizzle_128x4(sf):
 
 
 def _check_device(t):
+    # The DSL gate runs before anything imports CuTe (AGENTS.md Rule 7).
+    err = cutedsl_requirement_error("deco_attention")
+    if err:
+        raise ImportError(err)
     if not t.is_cuda:
         raise ValueError("deco_attention: tensors must be on a CUDA device")
     cc = torch.cuda.get_device_capability(t.device)
     if cc not in knobs.DEFAULTS:
         raise NotImplementedError(f"deco_attention supports SM100 and SM103 (compute capability 10.0 / 10.3); got {cc[0]}.{cc[1]}")
-    err = cutedsl_requirement_error("deco_attention")
-    if err:
-        raise RuntimeError(err)
     return cc
 
 
@@ -65,11 +67,15 @@ def deco_attention_prepare_forward(q, k, v, *, rank: int = 32, heads_per_chunk: 
     """
     if rank != 32:
         raise ValueError("deco_attention_prepare_forward: rank must be 32")
+    if isinstance(heads_per_chunk, bool) or not isinstance(heads_per_chunk, int) or heads_per_chunk < 1:
+        raise ValueError(f"deco_attention_prepare_forward: heads_per_chunk must be a positive int; got {heads_per_chunk!r}")
     for name, t in (("q", q), ("k", k), ("v", v)):
         if t.dtype != torch.bfloat16 or t.dim() != 4 or t.shape[-1] != HEAD_DIM:
             raise ValueError(f"deco_attention_prepare_forward: {name} must be BF16 [B, S, H, 128]; got {t.dtype} {tuple(t.shape)}")
     if not (q.shape == k.shape == v.shape):
         raise ValueError(f"deco_attention_prepare_forward: q, k, v shapes differ: {tuple(q.shape)} {tuple(k.shape)} {tuple(v.shape)}")
+    if not (q.device == k.device == v.device):
+        raise ValueError(f"deco_attention_prepare_forward: q, k, v are on different devices: {q.device} {k.device} {v.device}")
     _check_device(q)
     b, s, h, _ = q.shape
     _check_seq(s)
@@ -97,10 +103,6 @@ def deco_attention_forward(q_packed, k_packed, sf_q, sf_k, v_fp8, *, out=None, s
     ``out`` (optional) is BF16 [B, S, H, 128], contiguous; otherwise it is allocated. ``stream`` defaults to the
     current torch stream of the operands' device. Returns ``o``.
     """
-    from cudnn._torch_stream import device_context, launch_stream
-
-    from . import launch as _launch
-
     if q_packed.dim() != 4:
         raise ValueError(f"deco_attention_forward: q_packed must be [B, H, S, 128]; got {tuple(q_packed.shape)}")
     b, h, s, _ = q_packed.shape
@@ -122,6 +124,13 @@ def deco_attention_forward(q_packed, k_packed, sf_q, sf_k, v_fp8, *, out=None, s
         out = torch.empty(b, s, h, HEAD_DIM, dtype=torch.bfloat16, device=q_packed.device)
     elif out.dtype != torch.bfloat16 or tuple(out.shape) != (b, s, h, HEAD_DIM) or not out.is_contiguous() or out.device != q_packed.device:
         raise ValueError(f"deco_attention_forward: out must be contiguous BF16 {(b, s, h, HEAD_DIM)} on {q_packed.device}")
+    for name, t in (*((n, e[0]) for n, e in expect.items()), ("out", out)):
+        if t.data_ptr() % ALIGN_BYTES:
+            raise ValueError(f"deco_attention_forward: {name} must start on a {ALIGN_BYTES}-byte boundary; got address {t.data_ptr():#x}")
+    from cudnn._torch_stream import device_context, launch_stream
+
+    from . import launch as _launch  # imports CuTe: only after the gate in _check_device
+
     scratch = torch.zeros(16, dtype=torch.float32, device=q_packed.device)
     with device_context(q_packed.device):
         fn = _launch.compiled(cc)

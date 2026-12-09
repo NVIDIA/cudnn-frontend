@@ -59,6 +59,7 @@ the current PyTorch stream of the operands' device when `stream` is None. It ret
 - Head dimension 128, equal Q and K/V head counts, no mask (non-causal), no LSE output.
 - S must be a multiple of 128, and ceil(S / 256) must be even: a cluster pairs two 256-row query units of a head.
 - Q and K sequence lengths are equal.
+- Every operand and `out` is contiguous and starts on a 16-byte boundary; other inputs raise `ValueError`.
 
 ## Numerics
 
