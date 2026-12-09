@@ -4597,7 +4597,7 @@ BI_SPLIT_ROWS_PER_CHUNK = 512
 # On a grid of more than 1 / BI_SPLIT_WAVE_UNITS_DIV of the SMs, the SM100 D64 / D128 split leads only while a unit holds
 # at most max(BI_SPLIT_WAVE_ROWS, chunks) live query rows.
 BI_SPLIT_WAVE_UNITS_DIV = 4
-BI_SPLIT_WAVE_ROWS = 16
+BI_SPLIT_WAVE_ROWS = 32
 # A split swap-AB decode over a GQA group leads the single-Q body up to this many packed query rows.
 BI_SWAP_SPLIT_ROWS = 16
 # The longest cache over which an unsplit D128 swap-AB grid smaller than the SM count still leads the single-Q body.
