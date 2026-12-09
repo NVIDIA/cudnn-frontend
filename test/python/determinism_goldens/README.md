@@ -782,6 +782,26 @@ reproduced on both devices. Fourteen small quantized forward cases per GPU
 also passed strict [golden comparison](../gemm/batch_invariant/goldens/). SM103 hardware execution
 remains unverified.
 
+### BF16 batch-invariant matmul, in-cluster chunk fold (2026-12-08 PT)
+
+The dense BF16 kernel can fold its K chunks across the CTAs of a cluster of two,
+four or eight. Each CTA streams one chunk and the first adds the FP32 partials in
+chunk order from +0. On the 148-SM SM100 part with cuDNN 9.29.0, CuTe DSL 4.8.0
+and PyTorch 2.14.1+cu130, `test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold`
+matched the workspace fold and the in-CTA fold byte for byte for two, four and eight
+chunks, with BF16 and FP32 output, with and without bias, on partial tiles; a single
+row matched the same row of the full batch. The whole suite reported
+**63 passed, 31 skipped** (goldens absent for this runtime, FlashInfer not installed).
+
+On a B200 (SM100, 1000 W) and a B300 (SM103), every plan of the router sweep
+(M = 1 to 16384, N = 64/128/256, K = 2048/4096/7168, 108 points per GPU) equalled
+the plan without the in-cluster fold byte for byte, and each row equalled the same
+row at the largest M. No goldens changed. SM107 remains unverified for this path.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 -q -rs gemm/batch_invariant/
+```
+
 ### BF16 batch-invariant matmul, FP32 output (2026-12-08 PT)
 
 The FP32 output of `batch_invariant_gemm` stores the FP32 sum that the BF16 output

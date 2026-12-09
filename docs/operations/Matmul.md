@@ -61,7 +61,9 @@ On the same architecture and software stack, a row with identical inputs, weight
 and bias follows the same K16 FP32 accumulation order at any batch size or row
 position. The weight shape fixes the number and order of K chunks. The engine
 can change the tile shape, cluster layout and number of resident clusters to
-suit the GPU and the number of rows. To include
+suit the GPU and the number of rows. It adds the K chunks in the same order
+whether it folds them through scratch, within a CTA or across the CTAs of a
+cluster. To include
 a BF16 column bias, keep the matmul intermediate in FP32 and use `g.add` with
 FP32 compute before the output conversion.
 
