@@ -172,7 +172,8 @@ def rebind_config(cfg):
 
 
 def _bytes(t):
-    return t.detach().contiguous().view(torch.uint8)
+    # A size-1 trailing dim keeps its stride through contiguous(); flatten first.
+    return t.detach().contiguous().reshape(-1).view(torch.uint8)
 
 
 def _same_layout(a, b):
