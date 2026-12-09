@@ -976,10 +976,9 @@ SM107_FP8_D192_GAP_MAX_GROUP = 16  # cc 10.7 FP8 dense d192 x 128 decode / verif
 SM107_FP8_D192_MIN_KV = 1024  # ... and caches from 1k (2k-128k grid, 1k-128k holdout)
 SM107_FP8_D192_SINK_MIN_TOKENS = 3208  # ... with a window and a sink: b * h_kv * keys per row; the b 1 rows (~11 us) lose
 SM107_FP8_PAGED_D128_MAX_UNITS = 362  # cc 10.7 FP8 paged d128 packed group-2 s_q > 1 leads up to this b * h_kv (2^8.5)
-SM107_FP8_PAGED_D128_Q1_GROUPS = (4, 8)  # cc 10.7 FP8 paged d128 s_q == 1 leads for these packed GQA groups, except a full cache ...
-SM107_FP8_PAGED_D128_Q1_TRAIL_UNITS = (64, 192)  # ... at these b * h_kv up to SM107_FP8_PAGED_D128_Q1_TRAIL_KV keys: eng18 1.02-1.29 faster
-SM107_FP8_PAGED_D128_Q1_TRAIL_KV = 3072
-SM107_FP8_PAGED_D128_Q1_SHORT_KV = 1024  # ... or up to this cache below the unit band's top: eng18 1.02-1.09 faster
+SM107_FP8_PAGED_D128_Q1_GROUPS = (4, 8)  # cc 10.7 FP8 paged d128 s_q == 1 leads for these packed GQA groups, except a full cache
+# below one b * h_kv unit per SM of at most this many keys from this many units (eng18 1.02-1.29 faster there)
+SM107_FP8_PAGED_D128_Q1_TRAIL_KV_FROM_UNITS = ((1024, 1), (3072, 56), (4608, 128))
 SM120_FP8_SHORT_KV = 512  # cc 12.x per-tensor FP8 d128 prefill at or below this cache: 0.81-1.19 on 13-60 us launches
 SM120_FP8_MASKFREE_SHORT_KV = 1024  # ... mask-free at or below this cache: 0.93-1.16
 SM120_FP8_SINK_SHORT_WINDOW = 383  # cc 12.x FP8 d64 with a sink: a left window of at most this many keys (cuDNN length) ...
@@ -1819,10 +1818,10 @@ def _sm107_fp8_paged_d128_q1_trails(facts, group: int) -> bool:
     lo, hi = SM107_FP8_PAGED_D128_Q1_GROUPS
     if not lo <= group <= hi:
         return True
-    units, (few, many) = facts.b * facts.h_kv, SM107_FP8_PAGED_D128_Q1_TRAIL_UNITS
-    if facts.window_left is not None or units > many:
+    units = facts.b * facts.h_kv
+    if facts.window_left is not None or (facts.device_sm_count and units >= facts.device_sm_count):
         return False
-    return facts.s_kv <= SM107_FP8_PAGED_D128_Q1_SHORT_KV or (units >= few and facts.s_kv <= SM107_FP8_PAGED_D128_Q1_TRAIL_KV)
+    return any(facts.s_kv <= keys and units >= few for keys, few in SM107_FP8_PAGED_D128_Q1_TRAIL_KV_FROM_UNITS)
 
 
 def _sm107_fp8_d192_decode_gap(caps: Capabilities, facts) -> Optional[str]:

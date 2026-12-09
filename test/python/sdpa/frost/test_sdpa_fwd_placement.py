@@ -581,28 +581,31 @@ def test_sm107_fp8_paged_decode_placement_structure():
 @pytest.mark.L0
 def test_sm107_fp8_paged_d128_q1_placement_structure():
     """cc 10.7 per-tensor FP8 paged d128 single-row decode: a packed group in the measured range leads, except a short full cache
-    inside the module's unit band (or below its top at the shortest caches); a window leads at any length, and a sink takes the
-    verdict of the same graph without it. This pins the gate's structure, not a measured boundary."""
+    below one unit per SM, where each tier of the module's staircase trails from its unit count; a window leads at any length, and a
+    sink takes the verdict of the same graph without it. This pins the gate's structure, not a measured boundary."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107_fp8")
-    base = dict(_FP8_PAGED_DECODE, d_qk=128, d_v=128, device_cc=(10, 7), device_sm_count=208, s_q=1, causal=False, bottom_right=False)
-    few, many = placement.SM107_FP8_PAGED_D128_Q1_TRAIL_UNITS
-    short, trail_kv = placement.SM107_FP8_PAGED_D128_Q1_SHORT_KV, placement.SM107_FP8_PAGED_D128_Q1_TRAIL_KV
+    sms = 208
+    base = dict(_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, d_qk=128, d_v=128, device_cc=(10, 7), s_q=1, causal=False, bottom_right=False)
     lo, hi = placement.SM107_FP8_PAGED_D128_Q1_GROUPS
+    tiers = placement.SM107_FP8_PAGED_D128_Q1_TRAIL_KV_FROM_UNITS
 
     def place(units, s_kv, group=hi, **over):
-        h_kv = 8 if units % 8 == 0 else 1
-        graph = {**base, **_SM107_FP8_QUANT, "dtype_o": cudnn.data_type.BFLOAT16, "b": units // h_kv, "h_kv": h_kv, "h_q": group * h_kv, "s_kv": s_kv}
+        graph = {**base, "device_sm_count": sms, "b": units, "h_kv": 1, "h_q": group, "s_kv": s_kv}
         return placement.place(spec, _facts(**{**graph, **over}))
 
     L, T = placement.LEAD, placement.TRAIL
-    assert [place(u, trail_kv) for u in (few - 1, few, many, many + 1)] == [L, T, T, L]
-    assert [place(u, short) for u in (1, few - 1, many, many + 1)] == [T, T, T, L]
-    assert [place(u, trail_kv + 1) for u in (1, few, many)] == [L, L, L]
-    assert [place(u, short, window_left=511) for u in (1, few, many)] == [L, L, L]
-    assert [place(few, 4 * trail_kv, group=g) for g in (1, lo - 1, lo, hi, hi * 2)] == [T, T, L, L, T]
-    for units, s_kv in ((few, trail_kv), (few, 4 * trail_kv), (1, short)):
+    assert [keys for keys, _ in tiers] == sorted(keys for keys, _ in tiers) and [u for _, u in tiers] == sorted(u for _, u in tiers)
+    for keys, few in tiers:
+        assert [place(u, keys) for u in (few, sms - 1, sms)] == [T, T, L], (keys, few)
+        if few > 1:
+            assert place(few - 1, keys) == L, (keys, few)
+    longest = tiers[-1][0]
+    assert [place(u, longest + 1) for u in (1, sms - 1)] == [L, L]
+    assert [place(u, tiers[0][0], window_left=511) for u in (1, sms - 1)] == [L, L]
+    assert [place(sms - 1, 4 * longest, group=g) for g in (1, lo - 1, lo, hi, hi * 2)] == [T, T, L, L, T]
+    for units, s_kv in ((sms - 1, longest), (sms - 1, 4 * longest), (1, tiers[0][0])):
         assert place(units, s_kv, has_sink=True) == place(units, s_kv), (units, s_kv)
 
 
