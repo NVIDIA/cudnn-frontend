@@ -1333,11 +1333,11 @@ def test_graph_thd_queries_never_get_the_decode_tile():
     g = _build()
     g.create_execution_plans([cudnn.heur_mode.A])
     assert offers_engine(g, ENGINE)
-    # SM100 admits the two-slab single-CTA prefill body; SM103 keeps its existing domain.
+    # SM100 and SM103 admit the two-slab single-CTA prefill body.
     g2 = _build()
     g2.create_execution_plan(20535, SdpaFwdKnobs(sched_policy=0, tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1))
     g2.select_plan(0)
-    if torch.cuda.get_device_capability() == (10, 0):
+    if torch.cuda.get_device_capability() in ((10, 0), (10, 3)):
         g2.check_support()
         g2.build_plans()
         assert g2._compiled_plans[0]._compiled.kernel_template == "prefill_d128_f16"
@@ -1418,7 +1418,7 @@ def test_ragged_q_leg_predicate_and_heuristics():
     """engines._thd_decode_leg admits exactly FlashInfer's shape (ragged Q/O/Stats,
     paged, S_q(max) == 1, d128 half, one offset width whose multiplier divides the
     row) and the heuristics then propose the decode tile with PackGQA and a split
-    of at least 2. Multi-token THD also admits the unsplit SM100 prefill tile."""
+    of at least 2. Multi-token THD also admits the unsplit SM100 / SM103 prefill tile."""
     import cudnn
     from cudnn.sdpa.fwd import engines
     from cudnn.sdpa.fwd.engines import _thd_decode_leg, _thd_decode_leg_divisors, _thd_decode_leg_int64
@@ -1465,7 +1465,7 @@ def test_ragged_q_leg_predicate_and_heuristics():
     mtp_plans = _plans(mtp)
     assert mtp_plans and all(engines.mismatch(caps, mtp, p.knobs) is None for p in mtp_plans)
     # Q=1 at cga=1 still needs the decode split; cga=2 serves unsplit THD.
-    # Multi-token SM100 can also use the cga=1 prefill tile without a split.
+    # Multi-token SM100 / SM103 can also use the cga=1 prefill tile without a split.
     K = engines.SdpaFwdKnobs
     assert "split_kv >= 2" in (engines.mismatch(caps, leg, K(cga=1, split_kv=1)) or "")
     assert engines.mismatch(caps, leg, K(cga=1, split_kv=4, pack_gqa=True)) is None
@@ -1473,7 +1473,7 @@ def test_ragged_q_leg_predicate_and_heuristics():
     assert engines.mismatch(caps, leg, K(cga=2, split_kv=2)) is not None, "the prefill THD leg cannot split"
     assert engines.mismatch(caps, mtp, K(cga=1, split_kv=2)) is None
     assert engines.mismatch(caps, mtp, K(cga=1, split_kv=1)) is None
-    assert engines.mismatch(caps, _ragged_paged_facts(s_q=2, device_cc=(10, 3)), K(cga=1, split_kv=1)) is not None
+    assert engines.mismatch(caps, _ragged_paged_facts(s_q=2, device_cc=(10, 3)), K(cga=1, split_kv=1)) is None
     assert engines.mismatch(caps, mtp, K(cga=2, split_kv=1)) is None
 
 

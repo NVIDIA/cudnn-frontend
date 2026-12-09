@@ -362,7 +362,7 @@ class Gemm:
             named = {"d": result["d_tensor"]}
         elif kind == "glu":
             named = {"c": result["c_tensor"], "d": result["d_tensor"]}
-            if glu_d_dtype(problem) != torch.bfloat16:
+            if result["d_tensor"].dtype != torch.bfloat16:
                 m, n_out = result["d_tensor"].shape[:2]
                 named["sfd_row"] = unswizzle_sf(result["sfd_row_tensor"], m, n_out // SF_VEC_SIZE)
         else:

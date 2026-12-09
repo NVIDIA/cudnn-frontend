@@ -402,7 +402,7 @@ def build_chain_forward(
     io_dtype = get_dtype(q.dtype)
     has_seed = seed is not None
     seed_name = dtype_name(seed.dtype) if has_seed else "float32"
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(a.dtype),
@@ -414,7 +414,6 @@ def build_chain_forward(
         str(cu_seqlens.dtype),
         str(final_state.dtype) if final_state is not None else "none",
         seed_name,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -435,6 +434,7 @@ def build_chain_forward(
         tail_enable is not None,
         tuple(str(buffer.dtype) if buffer is not None else None for buffer in fold_buffers),
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_forward_cache:
         summary_cfg, prefill_cfg = build_configs(
             io_dtype,
@@ -528,7 +528,7 @@ def build_chain_forward(
             from_dlpack(tail_enable, assumed_align=16).mark_layout_dynamic() if tail_enable is not None else None,
             fold_rows,
             *fold_placeholders,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_mamba2_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -828,7 +828,7 @@ def build_chain_summary(
     DV = v.shape[2]
     io_dtype = get_dtype(k.dtype)
     has_seed = seed is not None
-    key = (
+    disk_key = (
         str(k.dtype),
         str(gate.dtype),
         str(a.dtype),
@@ -837,7 +837,6 @@ def build_chain_summary(
         str(final_state.dtype),
         str(seed.dtype) if has_seed else "none",
         str(transition.dtype) if transition is not None else "none",
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -849,6 +848,7 @@ def build_chain_summary(
         bool(tail),
         tail_enable is not None,
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in chain_summary_cache:
         summary_cfg = mamba2_recompute_f16.build_cfg(
             io_dtype,
@@ -905,7 +905,7 @@ def build_chain_summary(
             from_dlpack(transition, assumed_align=4).mark_layout_dynamic(leading_dim=1) if transition is not None else None,
             cuda.CUstream(int(stream)),
             from_dlpack(tail_enable, assumed_align=16).mark_layout_dynamic() if tail_enable is not None else None,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_mamba2_chain_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )

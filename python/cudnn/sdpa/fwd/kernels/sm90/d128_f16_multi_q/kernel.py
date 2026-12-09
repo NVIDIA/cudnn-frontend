@@ -269,9 +269,9 @@ def walk_item(pos, unit, walk: CausalWalk):
 
 @dsl_user_op
 def warpgroup_barrier_sync(barrier_id: int, thread_count: int, *, loc=None, ip=None):
-    """A named barrier among the warps of one warp-role branch (a compute warpgroup's O staging): a subset barrier, so it
-    lowers without the aligned-CTA promise (barrier.sync, not bar.sync / barrier.sync.aligned), as python/cudnn/AGENTS.md
-    asks of a named barrier reached from a warp-role branch. ``barrier_id`` and ``thread_count`` are compile-time."""
+    """A named barrier among the warps of one warp-role branch (a compute warpgroup's O staging), lowered without the
+    aligned-CTA promise (barrier.sync, not bar.sync / barrier.sync.aligned). ``barrier_id`` and ``thread_count`` are
+    compile-time."""
     nvvm.barrier_cta_sync(
         cutlass.Int32(barrier_id).ir_value(loc=loc, ip=ip),
         thread_count=cutlass.Int32(thread_count).ir_value(loc=loc, ip=ip),
