@@ -67,7 +67,7 @@ def _route_cases():
                 yield feature, dtype
 
 
-@pytest.mark.parametrize("feature,dtype", _route_cases())
+@pytest.mark.parametrize("feature,dtype", tuple(_route_cases()))
 def test_routes(monkeypatch, dtype, feature):
     import cudnn.ops
 

@@ -1,8 +1,9 @@
 # Test tiers: SMOKE, FULL, NIGHTLY
 
-Three nested selections of the `L0` matrix for LOCAL runs of the FROST test suites (`sdpa/frost`,
-`gated_attention_block/cutedsl`, `sdpa/graph/test_mhas_v2.py`, `linear_attention/frost`, ...). CI keeps `-m L0`
-(`pytest.ini` `addopts`) and is not changed by anything in this directory.
+The table describes local selections of the `L0` matrix for the FROST test suites (`sdpa/frost`,
+`gated_attention_block/cutedsl`, `sdpa/graph/test_mhas_v2.py`, `linear_attention/frost`, ...) with
+`MHAS_RANDOM_FRACTION` unset. Scheduled CI runs the full L0 selection for each lane. PR/MR CI uses the same
+`-m L0` marker and applies the reduced SDPA selection described below.
 
 | tier | selection | definition | target |
 |---|---|---|---|
@@ -10,7 +11,7 @@ Three nested selections of the `L0` matrix for LOCAL runs of the FROST test suit
 | FULL | `-m "L0 and not nightly_only"` | the functional matrix: every L0 cell minus `nightly_only.txt` | the gate for a kernel change; under an hour on 4 GPUs with 4 processes each (the `sdpa/frost` + gated-block + `test_mhas_v2` matrix measured 26.5 min with a cold and 12.5 min with a warm compiled-plan cache on Rubin, cc 10.7, 204 SMs) |
 | NIGHTLY | `-m L0`, or `-m "L0 or L1 or L2 or L3 or L4"` | everything, the `nightly_only` cells included | overnight |
 
-SMOKE is a subset of FULL, FULL of CI's L0, CI's L0 of NIGHTLY.
+For local runs, SMOKE is a subset of FULL, and FULL is a subset of NIGHTLY.
 
 The paged THD split capture test runs 58 cases by default. To run all 408 cases on demand from `test/python`:
 
