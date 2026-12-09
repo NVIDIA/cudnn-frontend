@@ -250,7 +250,7 @@ sixteen columns.
 
 | GPU | Runtime | Result |
 |---|---|---|
-| DRIVE P2021 (cc 10.0, 68 SMs) | cuDNN 9.30.0.22, Torch 2.14.1+cu130, CuTeDSL 4.8.0 | 3 passed; both classes 28 passed, 6 skipped (six skips, the number of golden cases; `-rs` was not captured) |
+| DRIVE P2021 (cc 10.0, 68 SMs) | cuDNN 9.30.0.22, Torch 2.14.1+cu130, CuTeDSL 4.8.0 | 3 passed; both classes 28 passed, 6 skipped (every golden check: no golden for this runtime) |
 
 - **Checked:** fixed-input replay (4 repeats); batch insertion, reordering, duplication and a 513-row batch with the target
   row in the middle; ragged and empty query/KV lengths; retained CUDA Graph capture with poisoned V, O and workspace, then
