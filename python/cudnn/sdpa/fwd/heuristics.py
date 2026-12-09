@@ -4806,6 +4806,7 @@ def _recommend_batch_invariant(kind, facts, offered):
     from .kernels.sm100.d128_f16_single_q import batch_invariant_quad as _sm100_bi_quad
     from .kernels.sm100.d256_f16_swap_ab import batch_invariant as _sm100_bi_swap
     from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_lookahead
+    from .kernels.sm100.d128_f16_multi_q import batch_invariant as _sm100_bi_multi_q
     from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi
     from .kernels.sm120.f16_general import batch_invariant as _sm120_bi
 
@@ -4816,6 +4817,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         _sm100_bi_quad.NAME: (_sm100_bi_quad, 128, 128, _sm100_bi_quad.split_domain),
         _sm100_bi_swap.NAME: (_sm100_bi_swap, _sm100_bi_swap.QUERY_TILE, 128, _sm100_bi_swap.split_domain),
         _sm100_bi_lookahead.NAME: (_sm100_bi_lookahead, _sm100_bi_lookahead.QUERY_TILE, 128, _sm100_bi_lookahead.split_domain),
+        _sm100_bi_multi_q.NAME: (_sm100_bi_multi_q, _sm100_bi_multi_q.QUERY_TILE, 128, _sm100_bi_multi_q.split_domain),
         _sm107_bi.NAME: (_sm107_bi, 128, 128, _sm107_bi.split_domain),
         _sm120_bi.NAME: (_sm120_bi, 128, _sm120_bi.TILE_KEYS, _sm120_bi.split_domain),
     }
@@ -4896,21 +4898,24 @@ def _recommend_batch_invariant(kind, facts, offered):
         if owner is _sm120_bi:
             # The query tile does not reach the SM120 class's bits; it leads with the general prefill row's choice.
             tile_ms = [64, 128] if _sm120_prefers_tile_m_64(facts) else [128, 64]
+        # The 2-Q placement leads with the CTA pair, as its non-BI body does at D128.
+        cgas = [2, 1] if spec.name == _sm100_bi_multi_q.NAME else [2] if spec.name == _sm100_bi_lookahead.NAME else [1]
         for split in splits:
             for pack in packs:
                 for sched in scheds:
                     for tm in tile_ms:
-                        knobs = SdpaFwdKnobs(
-                            sched_policy=sched,
-                            tile_m=tm,
-                            tile_n=tile_n,
-                            cga=2 if spec.name == _sm100_bi_lookahead.NAME else 1,
-                            pack_gqa=pack,
-                            split_kv=chunks if split else 1,
-                            kv_chunk_split=split or None,
-                        )
-                        if mismatch(spec.capabilities, facts, knobs) is None:
-                            out.append(PlanConfig(engine_id, knobs))
+                        for cga in cgas:
+                            knobs = SdpaFwdKnobs(
+                                sched_policy=sched,
+                                tile_m=tm,
+                                tile_n=tile_n,
+                                cga=cga,
+                                pack_gqa=pack,
+                                split_kv=chunks if split else 1,
+                                kv_chunk_split=split or None,
+                            )
+                            if mismatch(spec.capabilities, facts, knobs) is None:
+                                out.append(PlanConfig(engine_id, knobs))
     # A D64 decode-shaped unit leads with the quadrant placement: the single-Q body has one warp exponentiate every live
     # row, and the quadrant placement spreads those exponentials over the four softmax warps. Elsewhere the swap-AB
     # placement, which exponentiates and merges only the live rows, leads when a KV head's packed rows fit one unit and
@@ -4946,11 +4951,16 @@ def _recommend_batch_invariant(kind, facts, offered):
         and (bool(lead.knobs.kv_chunk_split) or (facts.d_qk == 128 and not d128_long_partial_wave) or facts.d_qk == 256)
     )
 
+    # The 2-Q placement, offered only for a D128 prefill (more than one 128-row tile of packed rows), leads it.
+    multi_q_id = offered.get(_sm100_bi_multi_q.NAME)
+
     def rank(plan):
         if plan.engine_id == quad_id:
             return 0 if quad_grouped(plan) else 3
         if plan.engine_id == swap_id:
             return 1 if swap_leads else 3
+        if plan.engine_id == multi_q_id:
+            return 1.5
         return 2
 
     out.sort(key=rank)

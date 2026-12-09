@@ -1244,6 +1244,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     sm100_bi = "sdpa_fwd_sm100_bi"
     assert by_name[sm100_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_single_q"].pack_gqa_partial_d_shapes
     assert by_name["sdpa_fwd_sm100_bi_lookahead"].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d256_lookahead"].pack_gqa_partial_d_shapes
+    assert by_name["sdpa_fwd_sm100_bi_multi_q"].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_multi_q"].pack_gqa_partial_d_shapes
     # The Rubin class runs the shared single-Q body, so it packs as that row does.
     sm107_bi = "sdpa_fwd_sm107_bi"
     assert by_name[sm107_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm107_shared_single_q"].pack_gqa_partial_d_shapes
@@ -1278,6 +1279,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             engines.engine_name(),
             "sdpa_fwd_sm100_d256_lookahead",
             "sdpa_fwd_sm100_bi_lookahead",
+            "sdpa_fwd_sm100_bi_multi_q",
             "sdpa_fwd_sm100_d512_2x2",
             native_sm107,
             "sdpa_fwd_sm107_d512_2x2",

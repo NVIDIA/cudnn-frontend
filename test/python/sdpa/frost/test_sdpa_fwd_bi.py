@@ -41,6 +41,8 @@ HAS_SPLIT = _SM in (90, 100, 103, 107)
 DECODE_PLAN_DIMS = {100: (64, 256), 103: (64, 256)}.get(_SM, ())
 # The SM100 / SM103 class's quadrant placement (D64 decode-shaped units of at most 32 live rows).
 QUAD = "sdpa_fwd_sm100_bi_quad"
+# Its D128 prefill placement on the 2-Q body.
+MULTI_Q = "sdpa_fwd_sm100_bi_multi_q"
 # Head dims whose class takes FP8 K/V (widened exactly into the half KV ring; the caller folds the scales).
 FP8_KV_DIMS = {90: (64, 128), 100: (64, 128), 103: (64, 128), 107: (64, 128)}.get(_SM, ())
 # NVFP4 K/V and per-(token, KV head) FP8 scales: the SM100 / SM103 class only (the Rubin row takes per-tensor FP8).
@@ -990,6 +992,58 @@ def test_d64_quadrant_placement_stores_the_single_q_rows(page):
         assert not (name.startswith(QUAD) and "PACK_GQA=1" in name), name
     lead = wide.g.get_plan_name_at_index(wide.plans[0])
     assert not lead.startswith(QUAD) and "PACK_GQA=1" in lead, lead
+
+
+def _check_multi_q_rows(runs):
+    """Each run leads with the 2-Q placement and offers it at both CTA pairings; every 2-Q plan stores the rows of the
+    single-Q plan of the same run."""
+    for label, run in runs.items():
+        names = {plan: run.g.get_plan_name_at_index(plan) for plan in run.plans}
+        assert names[run.plans[0]].startswith(MULTI_Q), (label, names)
+        single = [plan for plan, name in names.items() if name.startswith(BI + "[")]
+        multi = [plan for plan, name in names.items() if name.startswith(MULTI_Q)]
+        cgas = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_CGA_M, 0) for plan in multi}
+        assert single and {1, 2} <= cgas, (label, names, cgas)
+        reference = run.launch(single[0])
+        for plan in multi:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, {names[plan]}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 / SM103 2-Q placement")
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidir"])
+def test_d128_multi_q_placement_stores_the_single_q_rows(causal):
+    """The 2-Q placement leads D128 prefill and stores the single-Q placement's rows bit for bit, at either CTA pairing:
+    dense Q over 16-key pages and THD Q over ragged K/V."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    _check_multi_q_rows(
+        {
+            "dense Q over paged K/V": _dense(reqs, _full(reqs), d, dtype, page=16, causal=causal),
+            "THD Q over ragged K/V": _thd(reqs, _full(reqs), d, dtype, causal=causal),
+        }
+    )
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 / SM103 2-Q placement")
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidir"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_d128_multi_q_placement_sweep(dtype, causal):
+    """The 2-Q placement over the remaining layouts, a sink and chunked prefill."""
+    d = 128
+    reqs = _problem(dtype, d)
+    n = reqs[0][0].shape[0]
+    chunked = [(0, 0, 300), (0, 300, 700), (0, 700, n), (1, 0, 517)]
+    sink = torch.linspace(-2.0, 2.0, H_Q, device="cuda")
+    _check_multi_q_rows(
+        {
+            "dense Q over dense K/V": _dense(reqs, _full(reqs), d, dtype, causal=causal),
+            "dense Q over 64-key pages, with a sink": _dense(reqs, _full(reqs), d, dtype, page=64, sink=sink, causal=causal),
+            "THD Q over 16-key pages": _thd(reqs, _full(reqs)[::-1], d, dtype, page=16, causal=causal),
+            "chunked THD Q, noncompact origins": _thd(reqs, chunked, d, dtype, gaps=(3, 5, 7, 2, 4), causal=causal),
+        }
+    )
 
 
 @pytest.mark.L0

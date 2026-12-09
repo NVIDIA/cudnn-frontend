@@ -141,6 +141,7 @@ from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_looka
 from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi_owner
 from .kernels.sm120.f16_general import batch_invariant as _sm120_bi_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
+from .kernels.sm100.d128_f16_multi_q import batch_invariant as _sm100_bi_multi_q_owner
 from .kernels.sm100.d64_f16_quadrant import contract as _half_quadrant
 
 _SMALL_FP8_CONTRACTS = {module.NAME: module for module in (_small_fp8_multi_q, _small_fp8_dual_kv, _small_fp8_swap_ab)}
@@ -2856,6 +2857,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         _sm100_bi_quad_owner,
         _sm100_bi_swap_owner,
         _sm100_bi_lookahead_owner,
+        _sm100_bi_multi_q_owner,
         _sm107_bi_owner,
         _sm120_bi_owner,
     ):
@@ -3804,6 +3806,31 @@ def _sm100_small_half_specs():
         cgas_by_d_shape=(),
         tile_ns_by_d_shape=(),
     )
+    # The batch-invariant class's D128 prefill placement on this body: dense, padded, THD or paged queries over half K/V,
+    # fused only; _sm100_bi_multi_q_owner.mismatch holds the rest.
+    d128 = frozenset({(128, 128)})
+    bi_multi_q = replace(
+        multi_q,
+        implementation=_sm100_bi_multi_q_owner.NAME,
+        d_shapes=d128,
+        d_pad_multiple=0,
+        dynamic_scale=frozenset(),  # the class needs a positive scale, known at build
+        zero_scale=False,
+        split_kv_supported=False,
+        split_d_shapes=frozenset(),
+        dense_only_d_shapes=frozenset(),
+        mixed_fp8_kv_d_shapes=frozenset(),
+        nvfp4_kv_d_shapes=frozenset(),
+        kv_descales=frozenset(),
+        bias=False,
+        kv_mask=False,
+        score_max=False,
+        score_sum_exp=False,
+        cgas=frozenset({1, 2}),
+        cgas_by_d_shape=(),
+        tile_ns_by_d_shape=(),
+        batch_invariant=True,
+    )
     return (
         EngineSpec(
             multi_q.implementation,
@@ -3818,6 +3845,12 @@ def _sm100_small_half_specs():
             packed_hn_stats_override=multi_q_host.PACKED_HN_STATS_OVERRIDE,
         ),
         EngineSpec(quadrant.implementation, quadrant, partial(lower_quadrant, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs)),
+        EngineSpec(
+            _sm100_bi_multi_q_owner.NAME,
+            bi_multi_q,
+            partial(_sm100_bi_multi_q_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
+            packed_hn_stats_override=multi_q_host.PACKED_HN_STATS_OVERRIDE,
+        ),
     )
 
 

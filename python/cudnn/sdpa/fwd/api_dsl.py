@@ -5794,10 +5794,11 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         return bi_lock_words(slots) if slots else 0
 
     def _bi_om_bytes(self) -> int:
-        """The batch-invariant D256 prefill's merged-O scratch: the slot locks, then one TILE_M x D fp32 slot per slot a
-        CTA can claim (one per SM: one CTA per SM is resident); 0 elsewhere."""
+        """The batch-invariant slotted placements' merged-O scratch: the slot locks, then one fp32 slot of the CTA's rows
+        (``om_rows``) x D per slot a CTA can claim (one per SM: one CTA per SM is resident); 0 elsewhere."""
         slots = self._bi_om_slots()
-        return ws_align(4 * self._bi_om_lock_words() + slots * 128 * self.head_dim_v * 4)
+        rows = int(getattr(getattr(self, "_selected_kernel", None), "om_rows", 128))
+        return ws_align(4 * self._bi_om_lock_words() + slots * rows * self.head_dim_v * 4)
 
     def _thd_plan(self):
         """The THD launch's per-plan constants — the operands' declared strides
