@@ -334,9 +334,11 @@ def test_dependent_launch_leaves_the_producer_its_sms():
 @pytest.mark.parametrize("producer_is_pdl_primary", [True, False], ids=["entry_release", "release_after_last_claim"])
 def test_tail_gemm_on_the_base_counter(producer_is_pdl_primary):
     """A base GEMM behind its producer as that producer's PDL dependent (one stream), and a tail GEMM on the base's claim
-    counter launched as the base's PDL dependent, each into its own C and D.  ``producer_is_pdl_primary`` keeps the
-    base's release at entry, so the tail starts while the base still claims and takes tiles; without it the base releases
-    after its last claim and the tail finds none.  Either way every tile lands once, bytes equal to the stock kernel's."""
+    counter launched as the base's PDL dependent, each into its own NaN-poisoned C and D.  ``producer_is_pdl_primary``
+    places the base's release at entry, so the tail may claim while the base still does (whether it gets a tile is up to
+    the launch overlap, so only logged); without it the base releases after its last claim and the tail gets none.
+    Either way every output element is written by exactly one of the two, each tile index is claimed once, and the
+    merged bytes equal the stock kernel's."""
     import cuda.bindings.driver as cuda
     from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import reset_streaming_signal_workspace, streaming_signal_workspace_offsets
 
@@ -347,12 +349,14 @@ def test_tail_gemm_on_the_base_counter(producer_is_pdl_primary):
     stock_c, stock_d, _, _ = run(make_kernel(False, experts=experts, use_dynamic_sched=True), problem, False)
     signal_options = dict(experts=experts, use_dynamic_sched=True, streaming_signal_capacity=capacity, use_pdl=True)
     base = make_kernel(False, launch_pdl_dependents_at_entry=True, producer_is_pdl_primary=producer_is_pdl_primary, **signal_options)
+    assert (base.pdl_release_at_entry, base.pdl_release_after_last_claim) == (producer_is_pdl_primary, not producer_is_pdl_primary)
     tail = make_kernel(False, **signal_options)
     base_c, base_d, workspace = new_buffers(base, problem, False)
     tail_c, tail_d, _ = new_buffers(tail, problem, False)
-    # One cluster for the base, several for the tail: with the entry release the tail outpaces the base.
-    base_launch = compile_once(base, problem, False, (base_c, base_d, workspace), max_active_clusters=1)
-    tail_launch = compile_once(tail, problem, False, (tail_c, tail_d, workspace), max_active_clusters=4)
+    # One cluster for the base, several for the tail: with the entry release the tail can outpace the base.
+    base_clusters, tail_clusters = 1, 4
+    base_launch = compile_once(base, problem, False, (base_c, base_d, workspace), max_active_clusters=base_clusters)
+    tail_launch = compile_once(tail, problem, False, (tail_c, tail_d, workspace), max_active_clusters=tail_clusters)
     base_args = launch_args(kernel_args(problem, False, base_c, base_d, workspace))
     tail_args = launch_args(kernel_args(problem, False, tail_c, tail_d, workspace))
     signal_word = streaming_signal_workspace_offsets(base)["signal"] // 4
@@ -370,11 +374,18 @@ def test_tail_gemm_on_the_base_counter(producer_is_pdl_primary):
         tail_launch(*tail_args, cu_stream)
         torch.cuda.synchronize()
     valid = valid_rows(problem)
-    tail_rows = (~torch.isnan(tail_d[:valid].float())).any(dim=1)
-    if producer_is_pdl_primary:
-        assert tail_rows.any(), "the tail took no tile"
-    else:
-        assert not tail_rows.any(), "the tail took tiles the base released only after its last claim"
+    for base_out, tail_out, name in ((base_c, tail_c, "C"), (base_d, tail_d, "D")):
+        written_twice_or_never = torch.isnan(base_out[:valid]) == torch.isnan(tail_out[:valid])
+        assert not written_twice_or_never.any(), f"{name}: {int(written_twice_or_never.sum())} elements written by both or by neither"
+    tail_rows = int((~torch.isnan(tail_d[:valid])).any(dim=1).sum())
+    print(f"tail rows: {tail_rows} of {valid}")
+    if not producer_is_pdl_primary:
+        # Every base CTA releases only on END, so the counter is past the last tile before the tail can start.
+        assert tail_rows == 0, "the tail took tiles the base released only after its last claim"
+    # Each cluster claims until its first index past the last tile: the counter ends at the tiles plus one per cluster.
+    claims = (valid // ROWS_ALIGNMENT) * -(-FFN // 256)
+    counter = int(workspace.view(torch.int32)[streaming_signal_workspace_offsets(base)["counter"] // 4])
+    assert claims + 2 <= counter <= claims + base_clusters + tail_clusters, (counter, claims)
     c = torch.where(torch.isnan(base_c), tail_c, base_c)
     d = torch.where(torch.isnan(base_d), tail_d, base_d)
     assert torch.equal(c[:valid], stock_c[:valid])
