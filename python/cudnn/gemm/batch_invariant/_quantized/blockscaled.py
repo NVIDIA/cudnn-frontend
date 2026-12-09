@@ -18,24 +18,17 @@ import cutlass.utils as utils
 import cutlass.utils.blockscaled_layout as bs_layout
 import cutlass.utils.rubin_helpers as rubin
 from cutlass import Float32, Int32
-from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
-from cutlass.cutlass_dsl import T, dsl_user_op
-from cutlass.experimental import primitives as nvvm
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.tensor_utils import LayoutEnum
-from cutlass.utils.blackwell_helpers import get_smem_store_op, get_tmem_load_op
-from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
-from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 from .._formats import SF_ATOM_KBLOCKS, SF_ATOM_ROWS, SF_VEC
 from .._knobs import BREUSE_FMTS, Knobs
-from .arithmetic import CuteF32, EpilogueChain, MainloopBlock
-from .epilogue import apply_chain_pre_cvt, epilogue_loop
+from .arithmetic import EpilogueChain, MainloopBlock
+from .epilogue import cluster_epilogue_loop, epilogue_loop
 from .operands import (
     ACC_DTYPE,
-    BAR_EPILOGUE,
     BAR_TMEM_ALLOC,
     EPILOGUE_WARPS,
     MBAR_RESERVE_BYTES,
@@ -550,51 +543,6 @@ def s2t_copy_and_partition(
     return tiled_copy, tCsSF_s2t, tCtSF_s2t
 
 
-@dsl_user_op
-def _map_shared_rank(smem_ptr: cute.Pointer, peer_rank: Int32, *, loc=None, ip=None) -> Int32:
-    """``mapa.shared::cluster``: the address of ``smem_ptr`` in the peer CTA's shared memory."""
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [smem_ptr.toint(loc=loc, ip=ip).ir_value(), peer_rank.ir_value()],
-            "mapa.shared::cluster.u32 $0, $1, $2;",
-            "=r,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
-
-
-@dsl_user_op
-def _store_remote_v4(
-    v0: Float32,
-    v1: Float32,
-    v2: Float32,
-    v3: Float32,
-    smem_ptr: cute.Pointer,
-    mbar_ptr: cute.Pointer,
-    peer_rank: Int32,
-    *,
-    loc=None,
-    ip=None,
-) -> None:
-    """Four fp32 bit patterns into a peer CTA's shared memory, completing 16 transaction bytes on the peer's mbarrier
-    (``st.async.shared::cluster.mbarrier::complete_tx``): a move of bits, no arithmetic."""
-    remote_smem = _map_shared_rank(smem_ptr, peer_rank, loc=loc, ip=ip).ir_value()
-    remote_mbar = _map_shared_rank(mbar_ptr, peer_rank, loc=loc, ip=ip).ir_value()
-    vals = [v.bitcast(Int32).ir_value(loc=loc, ip=ip) for v in (v0, v1, v2, v3)]
-    llvm.inline_asm(
-        None,
-        [remote_smem, *vals, remote_mbar],
-        "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [$0], {$1, $2, $3, $4}, [$5];",
-        "r,r,r,r,r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-    )
-
-
 @cute.jit
 def blockscaled_produce_ktiles(
     k_tile_cnt: Int32,
@@ -933,146 +881,6 @@ def blockscaled_mma_loop(
         tile_sched.advance_to_next_work()
         work_tile = tile_sched.get_current_work()
     acc_pipeline.producer_tail(acc_state)
-
-
-@cute.jit
-def blockscaled_cluster_epilogue_loop(
-    st,
-    chain,
-    tidx: Int32,
-    warp_idx: Int32,
-    tile_sched,
-    tma_atom_c: cute.CopyAtom,
-    tCtAcc_base: cute.Tensor,
-    sC: cute.Tensor,
-    tCgC_base: cute.Tensor,
-    epi_tile: cute.Tile,
-    acc_pipeline,
-    alpha,
-    rank: Int32,
-    mailbox: cute.Tensor,
-    reduce_mbar: cute.Pointer,
-):
-    """The epilogue of the in-cluster split (``cluster_k = C``): the dense epilogue with the ``chunk`` fold of the class
-    ``kchunk[C]`` in front of the chain. Per epilogue subtile ``s`` the owner CTA is rank ``s % C``; every other CTA sends
-    its fp32 fragment of the subtile into the owner's mailbox slot (``st.async`` + the owner's mbarrier); the owner waits
-    for the ``C - 1`` fragments and folds ``acc = +0; for c in 0 .. C-1: acc = add.rn(acc, P_c)`` with ``P_c`` its own
-    registers for ``c = rank`` and the mailbox slot of rank ``c`` otherwise -- chunk order from +0, bit for bit the
-    workspace fixup (``fixup.SplitKFixup``) -- then the chain and the store. The subtile loop is static so the owner is a
-    compile-time rank per subtile; one tile per cluster, so every barrier is used once (phase 0)."""
-    C = st.cluster_k
-    tCgC = transform_partitioned_tensor_layout(tCgC_base)
-    tCtAcc = transform_partitioned_tensor_layout(tCtAcc_base)
-    copy_atom_t2r = get_tmem_load_op(
-        st.cta_tile_shape_mnk,
-        st.c_layout,
-        st.c_dtype,
-        ACC_DTYPE,
-        epi_tile,
-        st.use_2cta_instrs,
-    )
-    tAcc_epi = cute.flat_divide(tCtAcc, epi_tile)
-    tiled_copy_t2r = tcgen05.make_tmem_copy(copy_atom_t2r, tAcc_epi[(None, None, 0, 0, 0)])
-    thr_t2r = tiled_copy_t2r.get_slice(tidx)
-    tTR_tAcc_base = thr_t2r.partition_S(tAcc_epi)
-    tCgC_epi = cute.flat_divide(tCgC, epi_tile)
-    tTR_gC = thr_t2r.partition_D(tCgC_epi)
-    tTR_rAcc = cute.make_rmem_tensor(tTR_gC[(None, None, None, 0, 0, 0, 0, 0)].shape, ACC_DTYPE)
-    tTR_rC = cute.make_rmem_tensor(tTR_rAcc.shape, st.c_dtype)
-    copy_atom_r2s = get_smem_store_op(st.c_layout, st.c_dtype, ACC_DTYPE, tiled_copy_t2r)
-    tiled_copy_r2s = cute.make_tiled_copy_D(copy_atom_r2s, tiled_copy_t2r)
-    thr_r2s = tiled_copy_r2s.get_slice(tidx)
-    tRS_sC = thr_r2s.partition_D(sC)
-    tRS_rC = tiled_copy_r2s.retile(tTR_rC)
-    bSG_sC, bSG_gC_all = cpasync.tma_partition(
-        tma_atom_c,
-        0,
-        cute.make_layout(1),
-        cute.group_modes(sC, 0, 2),
-        cute.group_modes(tCgC_epi, 0, 2),
-    )
-    acc_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, st.num_acc_stage)
-    c_pipeline = pipeline.PipelineTmaStore.create(
-        num_stages=st.num_c_stage,
-        producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(EPILOGUE_WARPS)),
-    )
-    vpt = cute.size(tTR_rAcc)  # fp32 values of the subtile held by this thread
-    assert vpt % 4 == 0 and vpt * 32 * len(EPILOGUE_WARPS) == st.subtile_elems, (
-        vpt,
-        st.subtile_elems,
-    )
-    slot_elems = st.subtile_elems  # one peer's fragment of one subtile
-    work_tile = tile_sched.initial_work_tile_info()
-    while work_tile.is_valid_tile:
-        coord = work_tile.tile_idx
-        mnl = (coord[0], coord[1], coord[2])
-        tile_sched.advance_to_next_work()
-        work_tile = tile_sched.get_current_work()
-        bSG_gC = bSG_gC_all[(None, None, None, *mnl)]
-        tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_state.index)]
-        acc_pipeline.consumer_wait(acc_state)  # this CTA's chunk partial is complete in TMEM
-        tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
-        bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
-        for s in cutlass.range_constexpr(st.num_subtiles):
-            owner = s % C
-            cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, s)], tTR_rAcc)
-            mbar = reduce_mbar + s
-            if rank != owner:
-                # send this chunk's fragment to the owner: slot = rank, or rank - 1 past the owner (C - 1 slots);
-                # (rank + C - 1 - owner) // C is 1 exactly when rank > owner (rank < C)
-                slot = rank - (rank + (C - 1 - owner)) // C
-                base = (s * (C - 1) + slot) * slot_elems + tidx * vpt
-                for v in cutlass.range_constexpr(0, vpt, 4):
-                    _store_remote_v4(
-                        tTR_rAcc[v],
-                        tTR_rAcc[v + 1],
-                        tTR_rAcc[v + 2],
-                        tTR_rAcc[v + 3],
-                        mailbox.iterator + base + v,
-                        mbar,
-                        Int32(owner),
-                    )
-            else:
-                if warp_idx == EPILOGUE_WARPS[0]:
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive_and_expect_tx(mbar, (C - 1) * slot_elems * 4)
-                # Acquire the peer CTAs' st.async writes before reading their mailbox slots.
-                while not nvvm.mbarrier_try_wait_parity(mbar, Int32(0), scope=nvvm.MBarrierScope.CLUSTER, order=nvvm.MemOrder.RELAXED):
-                    pass
-                nvvm.fence_sync_restrict(nvvm.MemOrder.ACQUIRE)
-                # the chunk fold, in chunk order from +0 (the fixup's fold): P_c from the mailbox slot of rank c, own
-                # registers at c = rank
-                for i in cutlass.range_constexpr(vpt):
-                    acc = CuteF32.const(0.0)
-                    for c in cutlass.range_constexpr(C):
-                        if cutlass.const_expr(c == owner):
-                            acc = CuteF32.add(acc, tTR_rAcc[i])
-                        else:
-                            acc = CuteF32.add(
-                                acc,
-                                mailbox[(s * (C - 1) + (c - (1 if c > owner else 0))) * slot_elems + tidx * vpt + i],
-                            )
-                    tTR_rAcc[i] = acc
-                apply_chain_pre_cvt(chain, tTR_rAcc, alpha)
-                acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
-                tRS_rC.store(acc_vec.to(st.c_dtype))
-                # the owner stores every C-th subtile (s = rank, rank + C, ...): the staging buffer follows its own store
-                # count, as the pipeline's stage does, not the global subtile index (which would map every store of this
-                # CTA to one buffer whenever C and the stage count share a factor, under a store still in flight)
-                c_buffer = (s // C) % st.num_c_stage
-                cute.copy(tiled_copy_r2s, tRS_rC, tRS_sC[(None, None, None, c_buffer)])
-                cute.arch.fence_proxy("async.shared", space="cta")
-                named_barrier_sync_unaligned(BAR_EPILOGUE, 32 * len(EPILOGUE_WARPS))
-                if warp_idx == EPILOGUE_WARPS[0]:
-                    cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, s)])
-                    c_pipeline.producer_commit()
-                    c_pipeline.producer_acquire()
-                named_barrier_sync_unaligned(BAR_EPILOGUE, 32 * len(EPILOGUE_WARPS))
-        named_barrier_sync_unaligned(BAR_EPILOGUE, 32 * len(EPILOGUE_WARPS))
-        with cute.arch.elect_one():
-            acc_pipeline.consumer_release(acc_state)
-        acc_state.advance()
-    c_pipeline.producer_tail()
 
 
 class BlockScaledGemm:
@@ -1500,7 +1308,7 @@ class BlockScaledGemm:
         if warp_idx < MMA_WARP:
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
             if cutlass.const_expr(C > 1):
-                blockscaled_cluster_epilogue_loop(
+                cluster_epilogue_loop(
                     st,
                     self.chain,
                     tidx,
