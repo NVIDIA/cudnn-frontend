@@ -51,6 +51,63 @@ Two eight-rank domains used the same BF16 H64/D128 queries, weights and keys, ra
 
 At 1,048,576 tokens the canonical zigzag assignment took 233.03 ms even with batched P2P in a separate transport control in the same run. The assignment of early and late pieces to physical owners matters independently of the choice of communication primitive.
 
+## B200 CP16 packed selection forward
+
+Two eight-GPU nodes ran 31 packs of 1,048,576 tokens each. The contiguous, zigzag and new auto columns use commit `79b119e3a`. The previous auto uses `269d4ea07`. All four modes share the native indexer at `d82323e64`, the same inputs, caller-provided outputs and compact candidate budget. The parameters were BF16 H64/D128, BF16 weights, ratio 4, Top-K 512, a 1,024-token minimum new fragment and 512 MiB of candidate scratch. Each node was declared as one fast domain.
+
+Each mode ran three warmups. Eight measured rounds rotated the four modes in a balanced order. For each observation the driver synchronized the device and took the maximum wall time across the 16 ranks before computing P50. Times cover Q/weight routing, native selection and returning IDs/scores to the query owners. Pooling, gathering keys, main attention and backward run outside this measurement. Every rank checked sampled rows against the contiguous native indexer for each pack.
+
+| Pack family | Contiguous | Fixed zigzag | Previous auto | New auto | Best static per pack | Latency reduction vs. best static |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All 31 | 1,760.49 ms | 2,059.00 ms | 1,943.38 ms | 1,021.34 ms | 1,550.60 ms | 34.13% |
+| 6 fixed-count mixed | 484.42 ms | 458.22 ms | 633.95 ms | 275.28 ms | 432.04 ms | 36.28% |
+| 15 held-out | 641.50 ms | 850.48 ms | 659.28 ms | 353.67 ms | 575.28 ms | 38.52% |
+
+The table sums one P50 per pack. Picking the faster static method separately for each pack gives a stronger reference than fixing one layout for the full suite. Auto retained contiguous ownership for 16 packs and used bounded batched P2P for the other 15. Its largest slowdown against the faster static method was 0.61% (0.13 ms) on the 512-document, four-long pack. Cases where auto and fixed contiguous select the same layout exercise the same forward path.
+
+On that four-long pack, the previous and new auto both moved 110,328 rows between ranks, all within nodes. Selection fell from 68.42 ms to 21.72 ms with the new transport. A separate Nsight Systems control held the global suffix layout fixed instead: on rank 14 the NCCL kernel durations fell from 43.58 ms with split-size all-to-all to 17.81 ms with batched P2P. Scoring plus Top-K stayed near 7.7 ms on that rank. NCCL durations include peer waits.
+
+Across the 31 new auto plans, one preparation per pack summed to 180.56 ms, including 132.96 ms in the host layout/window builder (maximum rank for each metric). Maximum reported workspace was 2.40 GiB. Reusing each plan across 32 sequential layers gives an estimated preparation share of 0.55%, calculated as `sum(prepare) / (sum(prepare) + 32 * sum(forward P50))`. Preparation was sampled once in fixed order; the throughput comparison uses the interleaved forward observations above.
+
+<details>
+<summary>All 31 packs, critical-rank P50 in milliseconds</summary>
+
+| THD pack | Contiguous | Fixed zigzag | Previous auto | New auto | Auto layout |
+| --- | ---: | ---: | ---: | ---: | --- |
+| single | 339.641 | 276.041 | 340.799 | 210.761 | rank-paired |
+| uniform | 3.335 | 32.041 | 3.279 | 3.277 | contiguous |
+| near-uniform | 3.488 | 30.049 | 3.381 | 3.358 | contiguous |
+| 20s2l | 141.527 | 143.275 | 141.372 | 89.015 | domain-long-tail |
+| power-law | 131.782 | 104.092 | 146.681 | 71.382 | long-tail |
+| count-uniform-256 | 1.550 | 30.060 | 1.519 | 1.508 | contiguous |
+| count-uniform-1024 | 0.984 | 33.613 | 0.919 | 0.922 | contiguous |
+| count-near-uniform-512 | 1.175 | 30.771 | 1.132 | 1.124 | contiguous |
+| count-tiny-mix-512 | 3.455 | 34.511 | 3.472 | 3.402 | contiguous |
+| count-tiny-mix-1000 | 7.636 | 35.842 | 7.588 | 7.643 | contiguous |
+| count-mixed-256-1long | 169.903 | 135.713 | 153.830 | 78.049 | long-tail |
+| count-mixed-512-2long | 53.802 | 59.146 | 84.580 | 37.333 | long-tail |
+| count-mixed-1000-1long | 124.311 | 115.570 | 115.687 | 60.697 | long-tail |
+| count-mixed-512-4long | 21.591 | 42.437 | 68.419 | 21.724 | domain-long-tail |
+| count-mixed-512-2long-ascending | 55.302 | 54.395 | 100.711 | 38.200 | long-tail |
+| count-mixed-512-2long-descending | 59.508 | 50.964 | 110.725 | 39.276 | long-tail |
+| heldout-lognormal-257-seed20261114 | 3.040 | 32.814 | 2.984 | 2.916 | contiguous |
+| heldout-lognormal-1000-seed20261114 | 4.875 | 35.638 | 4.875 | 4.872 | contiguous |
+| heldout-jittered-768-seed20261114 | 1.052 | 31.907 | 1.008 | 1.005 | contiguous |
+| heldout-tiny-tail-768-seed20261114 | 47.530 | 56.846 | 66.386 | 30.286 | domain-long-tail |
+| heldout-trimodal-513-seed20261114 | 105.089 | 101.939 | 108.315 | 64.033 | long-tail |
+| heldout-lognormal-257-seed20261115 | 8.082 | 32.025 | 7.973 | 7.978 | contiguous |
+| heldout-lognormal-1000-seed20261115 | 7.293 | 33.738 | 7.243 | 7.221 | contiguous |
+| heldout-jittered-768-seed20261115 | 1.066 | 32.857 | 1.023 | 1.043 | contiguous |
+| heldout-tiny-tail-768-seed20261115 | 77.536 | 67.086 | 86.560 | 36.490 | long-tail |
+| heldout-trimodal-513-seed20261115 | 97.609 | 103.804 | 103.522 | 59.790 | long-tail |
+| heldout-lognormal-257-seed20261116 | 7.008 | 34.011 | 6.963 | 7.032 | contiguous |
+| heldout-lognormal-1000-seed20261116 | 7.433 | 35.736 | 7.349 | 7.382 | contiguous |
+| heldout-jittered-768-seed20261116 | 1.035 | 31.845 | 0.998 | 0.994 | contiguous |
+| heldout-tiny-tail-768-seed20261116 | 114.421 | 83.780 | 111.044 | 48.428 | long-tail |
+| heldout-trimodal-513-seed20261116 | 158.431 | 136.452 | 143.037 | 74.201 | long-tail |
+
+</details>
+
 ## Independent B300 CP8 comparison
 
 The eight packed shapes below were timed without Nsight on the original profile-free heuristic (commit `b623cddc1`, before the single-document crossover preference). Each value is milliseconds per warm selection forward, with nine repetitions per mode on identical activations. The baseline uses the native fused indexer from develop through contiguous CP ownership. The best measured value per row uses the three modes shown.
