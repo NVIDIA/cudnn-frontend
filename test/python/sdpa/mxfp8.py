@@ -1113,6 +1113,33 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
             pytest.skip(f"MXFP8 SDPA not supported (at finalize): {e}")
         pytest.fail(f"Error building MXFP8 SDPA graph: {e}")
 
+    if not cfg.is_infer:
+        # Build backward graph
+        try:
+            graph_bwd = generate_graph_bwd(
+                b, h_q, h_k, h_v,
+                s_qo, s_kv, d_qk, d_vo, attn_scale_ref,
+                deterministic, block_size,
+                cudnn_itype, cudnn_otype,
+                left_bound=left_bound, right_bound=right_bound, diag_align=diag_align,
+                with_sink_token=with_sink_token,
+            )
+            graph_bwd.validate()
+            graph_bwd.build_operation_graph()
+            graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            graph_bwd.check_support()
+            graph_bwd.build_plans()
+            note_frost_routing(graph_bwd, label="mxfp8-bwd")
+        except cudnn.cudnnGraphNotSupportedError as e:
+            pytest.skip(f"MXFP8 SDPA not supported: {e}")
+        except Exception as e:
+            # NOT_SUPPORTED can also surface at build_plans/finalize AFTER
+            # check_support accepted the graph (backend support-check gap);
+            # that is a waive, not a harness error.
+            if "CUDNN_STATUS_NOT_SUPPORTED" in str(e):
+                pytest.skip(f"MXFP8 SDPA not supported (at finalize): {e}")
+            pytest.fail(f"Error building MXFP8 SDPA graph: {e}")
+
     rng_data = torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed)
     q_f32 = torch.empty(b, h_q, s_qo, d_qk, dtype=torch.float32, device="cuda")
     fill_sparse_small_int(q_f32, rng_data, sparsity=0.8, abs_max=2)
@@ -1363,32 +1390,6 @@ def exec_sdpa_mxfp8(cfg, request, cudnn_handle, *, plan_pin=None):
         dO_fp8_d, sf_dO_d_ref, sf_dO_d_swizzle, dO_fp8_s, sf_dO_s_ref, sf_dO_s_swizzle = quantize_to_mxfp8(dO_f32, b, h_q, s_qo, d_vo, block_size, torch_itype, with_ref=not perf)
 
         dO_f16 = dO_f32.to(torch.bfloat16)
-
-        # Build backward graph
-        try:
-            graph_bwd = generate_graph_bwd(
-                b, h_q, h_k, h_v,
-                s_qo, s_kv, d_qk, d_vo, attn_scale_ref,
-                deterministic, block_size,
-                cudnn_itype, cudnn_otype,
-                left_bound=left_bound, right_bound=right_bound, diag_align=diag_align,
-                with_sink_token=with_sink_token,
-            )
-            graph_bwd.validate()
-            graph_bwd.build_operation_graph()
-            graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-            graph_bwd.check_support()
-            graph_bwd.build_plans()
-            note_frost_routing(graph_bwd, label="mxfp8-bwd")
-        except cudnn.cudnnGraphNotSupportedError as e:
-            pytest.skip(f"MXFP8 SDPA not supported: {e}")
-        except Exception as e:
-            # NOT_SUPPORTED can also surface at build_plans/finalize AFTER
-            # check_support accepted the graph (backend support-check gap);
-            # that is a waive, not a harness error.
-            if "CUDNN_STATUS_NOT_SUPPORTED" in str(e):
-                pytest.skip(f"MXFP8 SDPA not supported (at finalize): {e}")
-            pytest.fail(f"Error building MXFP8 SDPA graph: {e}")
 
         # Allocate backward output tensors
         dQ_gpu = torch.empty(b, h_q, s_qo, d_qk, dtype=torch_otype, device="cuda")

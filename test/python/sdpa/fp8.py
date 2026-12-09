@@ -925,31 +925,12 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
     v_ragged_offset_gpu = None
 
     if is_ragged:
-        seq_len_q_gpu = torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda").view(-1)
-        seq_len_kv_gpu = torch.tensor(seq_len_kv_list, dtype=torch.int32, device="cuda").view(-1)
         # Guaranteed capacity tail (> total tokens); convert_uniform_to_packed
         # NaN-fills it, so engines that read past the last ragged offset fail
         # deterministically (GitHub #624). First-class total_q/total_kv widen
         # the capacity further when set.
         max_t_q = getattr(cfg, "total_q", None) or packed_token_capacity(seq_len_q_list)
         max_t_kv = getattr(cfg, "total_kv", None) or packed_token_capacity(seq_len_kv_list)
-
-        # With the ragged offset multiplier, offsets are stored in coarser units
-        # (divided by the per-tensor multiplier; always divides evenly) and the
-        # engine scales them back to element offsets.
-        q_off_mult = d_qk if with_ragged_offset_multiplier else 1
-        k_off_mult = d_qk if with_ragged_offset_multiplier else 1
-        v_off_mult = d_vo if with_ragged_offset_multiplier else 1
-        o_off_mult = d_vo if with_ragged_offset_multiplier else 1
-        q_ragged_offset_gpu = ((torch.tensor(origins["q"], device="cuda", dtype=torch.int64) if "q" in origins else prefix_sum(seq_len_q_gpu)) * h_q * d_qk // q_off_mult).to(torch.int64)
-        if is_kv_packed:
-            k_ragged_offset_gpu = ((torch.tensor(origins["k"], device="cuda", dtype=torch.int64) if "k" in origins else prefix_sum(seq_len_kv_gpu)) * h_k * d_qk // k_off_mult).to(torch.int64)
-            v_ragged_offset_gpu = ((torch.tensor(origins["v"], device="cuda", dtype=torch.int64) if "v" in origins else prefix_sum(seq_len_kv_gpu)) * h_v * d_vo // v_off_mult).to(torch.int64)
-        o_ragged_offset_gpu = ((torch.tensor(origins["o"], device="cuda", dtype=torch.int64) if "o" in origins else prefix_sum(seq_len_q_gpu)) * h_q * d_vo // o_off_mult).to(torch.int64)
-        stats_ragged_offset_gpu = ((torch.tensor(origins["stats"], device="cuda", dtype=torch.int64) if "stats" in origins else prefix_sum(seq_len_q_gpu)) * h_q * 1).to(torch.int64)
-        if is_cu_seq_len:
-            cu_seq_len_q_gpu = prefix_sum(seq_len_q_gpu).to(torch.int32).view(-1)
-            cu_seq_len_kv_gpu = prefix_sum(seq_len_kv_gpu).to(torch.int32).view(-1)
 
     # Build forward graph (always needed)
     try:
@@ -968,6 +949,42 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         pytest.skip(f"unsupported forward graph: {e}")
     except Exception as e:
         pytest.fail(f"Error building forward graph: {e}")
+
+    if not cfg.is_infer:
+        try:
+            graph_bwd = generate_graph_bwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, deterministic, is_ragged=is_ragged, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, with_ragged_offset_multiplier=with_ragged_offset_multiplier,
+                                                 max_total_seq_len_q=max_t_q if (is_ragged and cfg.declare_total_seq_len) else None,
+                                                 max_total_seq_len_kv=max_t_kv if (is_ragged and cfg.declare_total_seq_len) else None)
+            graph_bwd.validate()
+            graph_bwd.build_operation_graph()
+            graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            graph_bwd.check_support()
+            graph_bwd.build_plans()
+            note_frost_routing(graph_bwd, label="fp8-bwd")
+        except cudnn.cudnnGraphNotSupportedError as e:
+            pytest.skip(f"unsupported backward graph: {e}")
+        except Exception as e:
+            pytest.fail(f"Error building backward graph: {e}")
+
+    if is_ragged:
+        seq_len_q_gpu = torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda").view(-1)
+        seq_len_kv_gpu = torch.tensor(seq_len_kv_list, dtype=torch.int32, device="cuda").view(-1)
+        # With the ragged offset multiplier, offsets are stored in coarser units
+        # (divided by the per-tensor multiplier; always divides evenly) and the
+        # engine scales them back to element offsets.
+        q_off_mult = d_qk if with_ragged_offset_multiplier else 1
+        k_off_mult = d_qk if with_ragged_offset_multiplier else 1
+        v_off_mult = d_vo if with_ragged_offset_multiplier else 1
+        o_off_mult = d_vo if with_ragged_offset_multiplier else 1
+        q_ragged_offset_gpu = ((torch.tensor(origins["q"], device="cuda", dtype=torch.int64) if "q" in origins else prefix_sum(seq_len_q_gpu)) * h_q * d_qk // q_off_mult).to(torch.int64)
+        if is_kv_packed:
+            k_ragged_offset_gpu = ((torch.tensor(origins["k"], device="cuda", dtype=torch.int64) if "k" in origins else prefix_sum(seq_len_kv_gpu)) * h_k * d_qk // k_off_mult).to(torch.int64)
+            v_ragged_offset_gpu = ((torch.tensor(origins["v"], device="cuda", dtype=torch.int64) if "v" in origins else prefix_sum(seq_len_kv_gpu)) * h_v * d_vo // v_off_mult).to(torch.int64)
+        o_ragged_offset_gpu = ((torch.tensor(origins["o"], device="cuda", dtype=torch.int64) if "o" in origins else prefix_sum(seq_len_q_gpu)) * h_q * d_vo // o_off_mult).to(torch.int64)
+        stats_ragged_offset_gpu = ((torch.tensor(origins["stats"], device="cuda", dtype=torch.int64) if "stats" in origins else prefix_sum(seq_len_q_gpu)) * h_q * 1).to(torch.int64)
+        if is_cu_seq_len:
+            cu_seq_len_q_gpu = prefix_sum(seq_len_q_gpu).to(torch.int32).view(-1)
+            cu_seq_len_kv_gpu = prefix_sum(seq_len_kv_gpu).to(torch.int32).view(-1)
 
     rng_data = torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed)
 
@@ -1284,21 +1301,6 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         dK_scale_gpu = torch.tensor([get_fp8_scale_factor(dK_amax, torch_otype)], dtype=torch.float, device="cuda")
         dV_scale_gpu = torch.tensor([get_fp8_scale_factor(dV_amax, torch_otype)], dtype=torch.float, device="cuda")
         dP_scale_gpu = torch.tensor([get_fp8_scale_factor(dP_amax, torch_otype)], dtype=torch.float, device="cuda")
-
-        try:
-            graph_bwd = generate_graph_bwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, deterministic, is_ragged=is_ragged, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, with_ragged_offset_multiplier=with_ragged_offset_multiplier,
-                                                 max_total_seq_len_q=max_t_q if (is_ragged and cfg.declare_total_seq_len) else None,
-                                                 max_total_seq_len_kv=max_t_kv if (is_ragged and cfg.declare_total_seq_len) else None)
-            graph_bwd.validate()
-            graph_bwd.build_operation_graph()
-            graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-            graph_bwd.check_support()
-            graph_bwd.build_plans()
-            note_frost_routing(graph_bwd, label="fp8-bwd")
-        except cudnn.cudnnGraphNotSupportedError as e:
-            pytest.skip(f"unsupported backward graph: {e}")
-        except Exception as e:
-            pytest.fail(f"Error building backward graph: {e}")
 
         if is_ragged:
             dO_gpu = convert_uniform_to_packed(torch.einsum("bshd->bhsd", dO_fp8), torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda"), max_t_q, origins=origins.get("o"))
