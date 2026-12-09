@@ -10,11 +10,11 @@ import torch
 import torch.distributed as dist
 
 from cudnn.ops import dsa
-from cudnn.csa.selection_cp import _exchange
+from cudnn.csa.selection_cp import _exchange, _exchange_pair
 from cudnn.csa.selection_cp._heuristic import _routing_cost
 from cudnn.csa.selection_cp._layout import CsaCPSelectionPlan
 from cudnn.csa.selection_cp._planner import THDPlannerConfig, THDRankLayout, THDSpan
-from cudnn.csa.selection_cp._routing import THDRedistributionPlan, _permutations, _sparse_route
+from cudnn.csa.selection_cp._routing import THDRedistributionPlan, _peer_route, _permutations, _sparse_route
 from cudnn.csa.selection_cp._windows import DsaSelectionPlan
 
 pytestmark = pytest.mark.L0
@@ -128,6 +128,26 @@ def test_sparse_route_coalesces_only_adjacent_self_views():
     for r, route in enumerate(routes):
         assert route.send_counts[r] == route.receive_counts[r] == 0
         assert route.send_counts[1 - r] == routes[1 - r].receive_counts[r]
+
+
+@pytest.mark.parametrize("idle, expected", [(False, True), (True, False)])
+def test_peer_route_requires_group_wide_participation(idle, expected):
+    offsets = (0, 16, 32, 48, 64)
+    partners = (1, 0, 2, 3) if idle else (1, 0, 3, 2)
+    ranks = []
+    for rank, partner in enumerate(partners):
+        start, end = offsets[rank : rank + 2]
+        remote = offsets[partner] + 8
+        parts = ((start, start + 4), (start + 4, start + 8), (remote, remote + 8))
+        ranks.append(THDRankLayout(rank, tuple(THDSpan(0, a, b, 0, offsets[-1], rank) for a, b in parts)))
+    for rank, partner in enumerate(partners):
+        exchange = THDRedistributionPlan.build(ranks, offsets, rank)
+        layout = SimpleNamespace(exchange=exchange, source_offsets=offsets, ranks=ranks)
+        route = _peer_route(layout, lambda peer: 2 * peer + 1)
+        assert (route is not None) == expected
+        if expected:
+            assert route.kept == ((0, 0, 8),)
+            assert route.sends == route.receives == ((2 * partner + 1, 8, 8),)
 
 
 def test_mixed_zigzag_keeps_short_source_spans():
@@ -267,6 +287,32 @@ def cp_group(tmp_path_factory):
         dist.destroy_process_group()
 
 
+def test_peer_exchange_round_trip(cp_group):
+    group, device = cp_group
+    rank, world = dist.get_rank(group), dist.get_world_size(group)
+    if world < 2 or world % 2:
+        pytest.skip("requires paired ranks")
+    offsets = tuple(range(0, 16 * (world + 1), 16))
+    ranks = tuple(
+        THDRankLayout(r, (THDSpan(0, 16 * r, 16 * r + 8, 0, offsets[-1], r), THDSpan(0, 16 * (r ^ 1) + 8, 16 * (r ^ 1) + 16, 0, offsets[-1], r)))
+        for r in range(world)
+    )
+    exchange = THDRedistributionPlan.build(ranks, offsets, rank)
+    layout = SimpleNamespace(exchange=exchange, source_offsets=offsets, ranks=ranks)
+    route = _peer_route(layout, lambda peer: dist.get_global_rank(group, peer))
+    plan = SimpleNamespace(peer_route=route, group=group)
+    source = torch.arange(offsets[rank], offsets[rank + 1], dtype=torch.int32, device=device)
+    inputs = (source, (source.float() + 0.5).view(-1, 1))
+    routed = tuple(torch.empty_like(x) for x in inputs)
+    _exchange_pair(inputs, routed, plan, {})
+    expected = [i for s in ranks[rank].spans for i in range(s.token_start, s.token_end)]
+    assert routed[0].tolist() == expected
+    assert routed[1].flatten().tolist() == [i + 0.5 for i in expected]
+    restored = tuple(torch.empty_like(x) for x in inputs)
+    _exchange_pair(routed, restored, plan, {}, reverse=True)
+    assert all(torch.equal(actual, ref) for actual, ref in zip(restored, inputs))
+
+
 def test_sparse_and_dense_ranks_share_collective(cp_group):
     group, device = cp_group
     rank, world = dist.get_rank(group), dist.get_world_size(group)
@@ -339,11 +385,13 @@ def test_selection_cp_reference(cp_group, tiny, policy, weight_dtype, determinis
     if not plan.layout.exchange.identity:
         scratch = {name: ws[off : off + size].view(dtype).view(shape) for name, off, size, dtype, shape in plan.buffers}
         routed = rows.new_empty(plan.layout.exchange.target_rows)
-        _exchange(rows, routed, plan, scratch)
+        _exchange_pair((rows,), (routed,), plan, scratch)
         spans = plan.layout.ranks[rank].spans
         expected = [r for s in spans for r in range(s.token_start, s.token_end)]
         assert routed.tolist() == expected
-        assert torch.equal(_exchange(routed, torch.empty_like(rows), plan, scratch, reverse=True), rows)
+        restored = torch.empty_like(rows)
+        _exchange_pair((routed,), (restored,), plan, scratch, reverse=True)
+        assert torch.equal(restored, rows)
     # Exactly representable dot products test both routing directions and raw logits.
     q = torch.zeros((hi - lo, 64, 128), device=dev, dtype=torch.bfloat16)
     q[:, 0, 0] = 1 + rows % 3

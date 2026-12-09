@@ -183,7 +183,7 @@ def measure_stages(layer, geometry, plan, workspace, group):
         return run
 
     with (
-        patch.object(cp, "_exchange", timed(cp._exchange, "route")),
+        patch.object(cp, "_exchange_pair", timed(cp._exchange_pair, "route")),
         patch.object(kernels, "indexer_forward_top_k_wrapper", timed(kernels.indexer_forward_top_k_wrapper, "indexer")),
     ):
         forward(layer, geometry, plan, workspace, group)

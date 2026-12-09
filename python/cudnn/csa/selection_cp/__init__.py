@@ -18,7 +18,7 @@ from cudnn._torch_stream import record_streams
 from ._layout import CsaCPSelectionPlan
 from ._metadata import _range_indices, as_boundaries
 from ._planner import THDPlannerConfig
-from ._routing import _SparseRoute, _permutations, _sparse_route
+from ._routing import _PeerRoute, _SparseRoute, _peer_route, _permutations, _sparse_route
 
 
 @dataclass(frozen=True)
@@ -29,6 +29,7 @@ class _Plan:
     heads: int
     dim: int
     weight_dtype: torch.dtype
+    peer_route: _PeerRoute | None
     sparse_route: _SparseRoute | None
     send_order: torch.Tensor | None
     send_inverse: torch.Tensor | None
@@ -174,9 +175,10 @@ def prepare_selection_cp(
     if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
     exchange = layout.exchange
-    sparse_route = _sparse_route(exchange)
+    peer_route = _peer_route(layout, lambda peer: dist.get_global_rank(group, peer))
+    sparse_route = _sparse_route(exchange) if peer_route is None else None
     send = send_inv = recv = recv_inv = None
-    if sparse_route is None:
+    if peer_route is None and sparse_route is None:
         send, send_inv = _permutations(exchange.send_ranges, exchange.source_rows, device)
         recv, recv_inv = _permutations(exchange.receive_ranges, exchange.target_rows, device)
     windows = []
@@ -206,7 +208,21 @@ def prepare_selection_cp(
             )
     buffers, size = _workspace(layout, gathered_key_rows, num_index_heads, index_head_dim, weight_dtype, send, recv, sparse_route)
     return _Plan(
-        layout, group, device, num_index_heads, index_head_dim, weight_dtype, sparse_route, send, send_inv, recv, recv_inv, tuple(windows), buffers, size
+        layout,
+        group,
+        device,
+        num_index_heads,
+        index_head_dim,
+        weight_dtype,
+        peer_route,
+        sparse_route,
+        send,
+        send_inv,
+        recv,
+        recv_inv,
+        tuple(windows),
+        buffers,
+        size,
     )
 
 
@@ -267,6 +283,24 @@ def _exchange(x, out, plan, scratch, reverse=False):
     if inverse is not None:
         torch.index_select(received, 0, inverse, out=out)
     return out
+
+
+def _exchange_pair(inputs, outputs, plan, scratch, reverse=False):
+    route = plan.peer_route
+    if route is None:
+        for src, dst in zip(inputs, outputs):
+            _exchange(src, dst, plan, scratch, reverse)
+        return
+    sends, receives = (route.receives, route.sends) if reverse else (route.sends, route.receives)
+    for a, b, n in route.kept:
+        if reverse:
+            a, b = b, a
+        for src, dst in zip(inputs, outputs):
+            dst[b : b + n].copy_(src[a : a + n])
+    ops = [dist.P2POp(dist.irecv, dst[b : b + n], peer, plan.group) for peer, b, n in receives for dst in outputs]
+    ops.extend(dist.P2POp(dist.isend, src[a : a + n], peer, plan.group) for peer, a, n in sends for src in inputs)
+    for work in dist.batch_isend_irecv(ops):
+        work.wait()
 
 
 def _validate(tensor, name, shape, dtype, device, alignment=16):
@@ -360,8 +394,8 @@ def selection_cp_forward(qi, global_kbar, weights, *, plan, workspace, out_block
         scratch = {name: workspace[offset : offset + length].view(dtype).view(dims) for name, offset, length, dtype, dims in plan.buffers}
         ids, scores = out_block_ids, out_scores
         if not e.identity:
-            qi = _exchange(qi, scratch["q"], plan, scratch)
-            weights = _exchange(weights, scratch["weights"], plan, scratch)
+            _exchange_pair((qi, weights), (scratch["q"], scratch["weights"]), plan, scratch)
+            qi, weights = scratch["q"], scratch["weights"]
             ids, scores = scratch["ids"], scratch["scores"]
         for w, key_rows, cu_q, cu_k, offsets, cand_offsets in plan.windows:
             if isinstance(key_rows, slice):
@@ -391,6 +425,5 @@ def selection_cp_forward(qi, global_kbar, weights, *, plan, workspace, out_block
                 deterministic=deterministic,
             )
         if not e.identity:
-            _exchange(ids, out_block_ids, plan, scratch, reverse=True)
-            _exchange(scores, out_scores, plan, scratch, reverse=True)
+            _exchange_pair((ids, scores), (out_block_ids, out_scores), plan, scratch, reverse=True)
     return _Result(out_block_ids, out_scores)

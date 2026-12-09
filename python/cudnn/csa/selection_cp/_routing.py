@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import torch
 
 from ._metadata import _range_indices
-from ._planner import THDRankLayout
+from ._planner import THDRankLayout, _source_intersections
 
 
 @dataclass(frozen=True)
@@ -173,3 +173,60 @@ def _sparse_route(exchange):
     sc, rc = list(exchange.send_counts), list(exchange.receive_counts)
     sc[rank] = rc[rank] = 0
     return _SparseRoute(tuple(copies), sends, receives, tuple(sc), tuple(rc))
+
+
+@dataclass(frozen=True)
+class _PeerRoute:
+    """Bounded contiguous copies and peer slices, in matching wire order on both endpoints."""
+
+    kept: tuple[tuple[int, int, int], ...]
+    sends: tuple[tuple[int, int, int], ...]
+    receives: tuple[tuple[int, int, int], ...]
+
+
+def _peer_route(layout, global_peer):
+    """Choose point-to-point for the whole group or leave every rank on all-to-all."""
+    offsets, rank = layout.source_offsets, layout.exchange.rank
+    if layout.exchange.identity:
+        return None
+    # Bound the number of launches for the two tensors sent on each leg.
+    limit = 8
+    degree = [0] * len(layout.ranks)
+    paths = {}
+    kept_rows = 0
+    for target in layout.ranks:
+        dst = target.rank
+        cursor = 0
+        for span in target.spans:
+            for src, count in _source_intersections(span, offsets):
+                start = max(span.token_start, offsets[src])
+                a, b = start - offsets[src], cursor + start - span.token_start
+                edges = paths.setdefault((src, dst), [])
+                if edges and edges[-1][0] + edges[-1][2] == a and edges[-1][1] + edges[-1][2] == b:
+                    left, right, length = edges[-1]
+                    edges[-1] = (left, right, length + count)
+                else:
+                    edges.append((a, b, count))
+                    if src != dst:
+                        degree[src] += 1
+                        degree[dst] += 1
+                        if max(degree[src], degree[dst]) > limit:
+                            return None
+                    elif len(edges) > limit:
+                        return None
+                if src == dst:
+                    kept_rows += count
+            cursor += span.tokens
+    # For the first batch_isend_irecv on a process group NCCL requires every
+    # rank to participate. Never make this decision from rank-local edges.
+    if not all(degree) or 2 * kept_rows < offsets[-1]:
+        return None
+    sends, receives = [], []
+    for (src, dst), edges in sorted(paths.items()):
+        if src == rank and dst != rank:
+            peer = global_peer(dst)
+            sends.extend((peer, a, n) for a, _, n in edges)
+        if dst == rank and src != rank:
+            peer = global_peer(src)
+            receives.extend((peer, b, n) for _, b, n in edges)
+    return _PeerRoute(tuple(paths.get((rank, rank), ())), tuple(sends), tuple(receives))

@@ -661,10 +661,11 @@ local layout. The extra margin increases with the fraction of rows that cross do
 its full value when half the pack moves externally. The maximum margin is 5% for skewed domain
 loads and 10% when domain-average work is already balanced.
 
-For a rank retaining at least half of both its source and destination rows in a small number of
-contiguous ranges, selection copies retained rows locally. The collective exchanges only off-rank
-rows at that endpoint. Single contiguous peer buffers are passed as views. Forward and return
-use the same range mapping in opposite directions; every rank still joins each collective.
+Selection can exchange Q and weights in one batch of peer operations, followed by a batch that
+returns IDs and scores. It uses contiguous tensor slices when every rank has a peer, at least half
+the rows stay on their source rank across the group, and each rank has a bounded number of ranges.
+Other layouts use split-size all-to-all. Ranks with a few contiguous ranges can omit their local
+split and copy retained rows directly. Both routes restore results to the original query order.
 
 For a single document, auto can settle on the fixed zigzag assignment as length grows.
 It compares the extra half-shard of traffic and peer startup with the mean causal work per rank.
