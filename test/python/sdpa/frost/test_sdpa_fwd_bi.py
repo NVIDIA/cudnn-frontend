@@ -1962,11 +1962,11 @@ def _poisoned(shape, gen, scales):
     return torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8).cuda()
 
 
-def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, thd=False, window=None, nan_before_window=False):
+def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, thd=False, window=None, nan_before_window=False, dtype=torch.bfloat16):
     """Dense padded Q over dense padded or paged NVFP4 K / V (``swizzle``: V scales in the 4-token in-page layout);
     ``thd``: ragged Q, O and Stats instead (paged K / V only). ``nan_before_window``: the pages wholly before the first
     key a segment's first query row sees under ``window`` keep their poison (NaN scales), as recycled pages would."""
-    dtype, fp4, e4m3 = torch.bfloat16, cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3
+    fp4, e4m3 = cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3
     g, vp = _graph(dtype), {}
     gen = torch.Generator().manual_seed(99)
     b = len(segments)
@@ -2087,6 +2087,34 @@ def test_nvfp4_kv_phases_agree(d):
         assert not any(run.g.get_plan_name_at_index(p).startswith(QUAD) for p in run.plans), label
         for plan in run.plans:
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in NVFP4_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103")
+@pytest.mark.parametrize("d, dtype", [(64, torch.float16), (128, torch.bfloat16)])
+def test_nvfp4_kv_decodes_every_code_and_scale(d, dtype):
+    """One visible key under zero Q and K and unit descales: O is the decoded V exactly and Stats is 0. The V blocks hold
+    all 16 E2M1 codes under every positive finite E4M3 scale, from the smallest subnormal to 448."""
+    lut = torch.tensor(_E2M1, device="cuda")
+    codes = torch.arange(16, device="cuda")
+    block = (codes[0::2] | (codes[1::2] << 4)).to(torch.uint8)
+    blocks_per_key = H_KV * d // 16
+    n_req = -(-126 // blocks_per_key)
+    scales = (torch.arange(n_req * blocks_per_key, device="cuda") % 126 + 1).to(torch.uint8).view(n_req, 1, H_KV, d // 16)
+    value = lut[codes & 7] * torch.where(codes >= 8, -1.0, 1.0)
+    reqs = []
+    for r in range(n_req):
+        sf = scales[r]
+        deq = value.repeat(H_KV, d // 16).view(1, H_KV, d) * sf.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=-1)
+        k = (torch.zeros(1, H_KV, d // 2, dtype=torch.uint8, device="cuda"), torch.full_like(sf, 0x38), torch.zeros(1, H_KV, d, device="cuda"))
+        v = (block.repeat(H_KV, d // 16).view(1, H_KV, d // 2), sf, deq)
+        reqs.append((torch.zeros(1, H_Q, d, dtype=dtype, device="cuda"), k, v))
+    run = _nvfp4_dense(reqs, _full(reqs), d, descale=(1.0, 1.0), dtype=dtype)
+    for plan in run.plans:
+        for (r, _), (o, st) in run.launch(plan).items():
+            expected = reqs[r][2][2][0].repeat_interleave(H_Q // H_KV, 0).to(dtype)
+            assert torch.equal(o, expected), (plan, r, (o.float() - expected.float()).abs().max().item())
+            assert torch.equal(st, torch.zeros_like(st)), (plan, r)
 
 
 def _low_bit_window_runs(fmt, d, page):
