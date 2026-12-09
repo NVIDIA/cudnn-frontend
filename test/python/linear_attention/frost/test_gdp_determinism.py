@@ -3,7 +3,9 @@
 
 import pytest
 
-from linear_attention.determinism import LinearAttentionDeterminism, check_partitions, check_reference, pack, run, sequences
+from determinism_utils import assert_bitwise
+from linear_attention.test_la import EXPANDED_LEAVES
+from linear_attention.determinism import LinearAttentionDeterminism, check_partitions, check_reference, pack, run, sequences, split
 
 
 class TestGDP(LinearAttentionDeterminism):
@@ -35,3 +37,38 @@ class TestGDP(LinearAttentionDeterminism):
         inputs = pack(samples)
         check_reference(self.variant, inputs, run(self.variant, inputs, backward, **options), backward, l2norm_eps=1e-6 if eps is None else eps)
         check_partitions(self.variant, samples, backward, **options)
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize("prompt_length", [None, 187, 192], ids=["packed-vs-solo", "prefill187-decode6", "prefill192-decode6"])
+    def test_nt4_forward_invariance(self, prompt_length):
+        """Changing peers or resuming from a saved state must preserve every output and state bit."""
+        target, peer = sequences("gdp", (198, 17), heads=12, key_dim=128, value_dim=64, num_householder=3)
+        for sample in (target, peer):
+            sample["g"] = sample["g"].exp()
+
+        def forward(samples):
+            return run("gdp", pack(samples), False, gate_domain="linear", use_qk_l2norm_in_kernel=True)
+
+        whole = forward([target])
+        if prompt_length is None:
+            packed = [peer, target]
+            assert_bitwise(split("gdp", forward(packed), packed)[1], whole, "target packed after peer")
+            return
+
+        def segment(start, stop, state):
+            part = {"initial_state": state}
+            for name in ("q", "k", "v", "g", "beta"):
+                stride = 3 if name in EXPANDED_LEAVES else 1
+                part[name] = target[name][start * stride : stop * stride]
+            return forward([part])
+
+        initial = target["initial_state"]
+        prompt = segment(0, prompt_length, initial)
+        assert_bitwise({"out": prompt["out"]}, {"out": whole["out"][:prompt_length]}, "prefill")
+        state = prompt["final_state"]
+        for token in range(prompt_length, prompt_length + 6):
+            resumed = segment(token, token + 1, state)
+            prefix = segment(0, token + 1, initial)
+            expected = {"out": whole["out"][token : token + 1], "final_state": prefix["final_state"]}
+            assert_bitwise(resumed, expected, f"prompt {prompt_length}, token {token + 1}")
+            state = resumed["final_state"]
