@@ -157,16 +157,19 @@ def test_paged_windowed_decode_takes_swap_unsplit(b, window):
     assert split == 1, split
 
 
-def test_paged_full_cache_split_does_not_grow_with_batch():
+@pytest.mark.parametrize("s_kv", [8192, 32768, 131072])
+def test_paged_full_cache_split_does_not_grow_with_batch(s_kv):
     """On the full cache a smaller launch splits at least as deep as a larger one, and a long cache at batch 1 splits."""
     splits = []
-    for b in (1, 4, 16, 64, 128):
-        geometry, split = _lead(_paged_decode(b, 32768))
+    for b in (1, 2, 4, 8, 16, 32, 64, 128, 256):
+        f = _paged_decode(b, s_kv)
+        geometry, split = _lead(f)
         assert geometry == swap.Geometry(d_flavor=128), b
+        # a launch with a unit on every SM has no idle SM for a split to fill
+        if b * f.h_kv >= f.device_sm_count:
+            assert split == 1, (b, split)
         splits.append(split)
     assert splits == sorted(splits, reverse=True) and splits[0] > 1, splits
-    # a launch with a unit on every SM has no idle SM for a split to fill
-    assert _lead(_paged_decode(208, 32768)) == (swap.Geometry(d_flavor=128), 1)
 
 
 @pytest.mark.parametrize("width", [64, 128])
