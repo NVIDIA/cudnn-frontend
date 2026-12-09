@@ -141,9 +141,9 @@ same GPU, eng8 on every cell on both backends). Over 89 GQA cells (s_q 16-256, D
 packing ran 0.17-1.06 of the unpacked tile's time up to 64 query rows and 0.99-1.06 from 128. Plain D64 up to 64 query rows
 with at least 64 packed units (b * h_kv * ceil(s_q * G / 128)) ran 0.19-0.89 of the backend's time (unpacked 1.03-1.20);
 plain D128 up to 32 rows from group 4 with at least 128 packed units ran 0.37-1.02. Group 2, D128 at 33-64 rows and smaller
-launches trail (D128 near 1.75x of the backend's time packed or not: these await a KV split). A 60-cell seeded holdout (s_q 2-96,
-groups 2-16, bf16 and fp16) placed 0.691 of the backend's time, 41 led at 0.58 geomean; it also found the unpacked narrow
-rule leading 256-key caches at 1.04-1.13, so that rule now needs 512 keys. THD decode-shaped graphs key as unpacked in the
+launches trail (D128 near 1.75x of the backend's time packed or not: these await a KV split). A seeded holdout found the
+unpacked narrow rule leading 256-key caches at 1.04-1.13, so that rule now needs 512 keys. A 72-cell ABBA ledger (D64 / D128,
+s_q 2-256, MHA and GQA) placed 0.812 / 0.828 of the backend's time on 9.24 / 9.30, 27 led at 0.569 / 0.605 (worst 0.921 / 1.004). THD decode-shaped graphs key as unpacked in the
 placement table: the decode tile is dense-only.
 Heads past D128 (D192, D192xV128, D256xV128 on the general tile, D256 on the D256 tile) follow ``_sm120_paged_thd_wide_lead``
 (study sm120_paged_thd_wide_20261208, same GPU and backends, 409 / 369 cells: s_q 16-32768, b 1-16, KV 512-131k, windows 128 /
