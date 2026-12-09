@@ -1670,7 +1670,10 @@ def _sm100_fp8_paged_d128_decode_leads(caps: Capabilities, facts, knobs=None) ->
     o = "FP8_E4M3" if facts.dtype_o == cudnn.data_type.FP8_E4M3 else "BFLOAT16"
     max_units, floor, wave = SM100_FP8_PAGED_D128_Q1[(facts.device_cc, o)]
     units = facts.b * facts.h_kv
-    if units > max_units or (floor is not None and units < floor[0] and facts.s_kv < floor[1]):
+    # a cc 10.0 half-O group of 16 rides the sixteen-live-column swap-AB body (or the one-wave dual-KV one) at any unit count
+    if units > max_units and not (facts.device_cc == (10, 0) and o == "BFLOAT16" and group == 16):
+        return False
+    if floor is not None and units < floor[0] and facts.s_kv < floor[1]:
         return False
     if wave is not None and facts.s_kv < wave[1]:
         # one partly filled wave of CTAs over a short cache loses to the backend
