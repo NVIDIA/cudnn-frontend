@@ -28,6 +28,7 @@ from cutlass._mlir.dialects.nvvm import MMATypes as _MMATypes
 from cutlass._mlir.dialects.nvvm import ScaleVecSize as _ScaleVecSize
 from cuda.bindings import driver as _cuda
 from cutlass.cute.arch import clc as cute_clc
+from cudnn.frost.pdl import graph_pdl_default
 
 # @@INJECT_TILE_CONSTANTS@@
 
@@ -35,7 +36,7 @@ from cutlass.cute.arch import clc as cute_clc
 CLC_SCHED_STAGES = 1
 
 # Programmatic Dependent Launch (PDL, sm_90+; supported on sm_120).
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 # Double-buffer for the TMA-store epilogue path.
 EPI_SMEM_STAGES = 2

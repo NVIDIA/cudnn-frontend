@@ -86,8 +86,9 @@ from ..common.steep_decay import (
     store_steep_beta,
 )
 from .gdn2_prep_config import CFG
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 LOG2_E: float = 1.4426950408889634
 DEFAULT_GATE_LOWER_BOUND: float = -5.0
 

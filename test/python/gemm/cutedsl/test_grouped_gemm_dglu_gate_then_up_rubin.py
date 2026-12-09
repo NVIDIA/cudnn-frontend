@@ -134,6 +134,10 @@ def test_rubin_dbias(n):
     shared.test_gate_then_up_dglu_dbias(n)
 
 
+def test_rubin_h():
+    shared.test_gate_then_up_dglu_h()
+
+
 @pytest.mark.parametrize("discrete", [False, True])
 @pytest.mark.parametrize("b_major", ["k", "n"])
 @pytest.mark.parametrize("dbias", [False, True])

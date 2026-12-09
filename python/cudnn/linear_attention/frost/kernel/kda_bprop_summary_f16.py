@@ -127,8 +127,9 @@ from cudnn.frost.tile_dsl.pointwise import (
     fp32_to_fp16,
     opaque_f32_zero,
 )
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 LOG2_E: float = 1.4426950408889634
 DEFAULT_GATE_LOWER_BOUND: float = -5.0

@@ -136,6 +136,7 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import Int32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
+from cutlass.cute.experimental import utils as cute_ext_utils
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.runtime import from_dlpack, make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -312,7 +313,7 @@ class Fp8ProjectionDecodeKernel:
             alignment=OPERAND_RING_ALIGN_BYTES,
         )
 
-        acc_layout = cute_ext.make_tmem_layout_acc(tiled_mma, self.mma_tiler_mn, acc_stage=1)
+        acc_layout = cute_ext_utils.make_tmem_layout_acc(tiled_mma, self.mma_tiler_mn, acc_stage=1)
         c_tiler_mn = (self.cta_m, self.cta_n)
 
         bar_full = cute_ext.allocate(cutlass.Int64, AddressSpace.smem, cute.make_layout(stages), alignment=MBARRIER_BYTES).iterator
@@ -362,7 +363,7 @@ class Fp8ProjectionDecodeKernel:
                 bar_empty,
                 cute.local_tile(mA, (self.cta_m, self.cta_k), (bidx, None, l_idx)),
                 sA,
-                cute_ext.get_cta_v_map_ab(mA, mnk_tiler, tiled_mma, "A"),
+                cute_ext_utils.get_cta_v_map_ab(mA, mnk_tiler, tiled_mma, "A"),
                 k_tile_start,
                 k_tile_count,
                 True,
@@ -373,7 +374,7 @@ class Fp8ProjectionDecodeKernel:
                 bar_empty,
                 cute.local_tile(mB, (self.cta_n, self.cta_k), (n_idx, None, l_idx)),
                 sB,
-                cute_ext.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B"),
+                cute_ext_utils.get_cta_v_map_ab(mB, mnk_tiler, tiled_mma, "B"),
                 k_tile_start,
                 k_tile_count,
                 False,
@@ -550,7 +551,7 @@ class Fp8ProjectionDecodeKernel:
         gD_epi = cute.flat_divide(gD_tile, epi_tile)
 
         # Each epilogue thread's registers mirror its partition of the accumulator tile.
-        rmem_layout = cute_ext.make_t2r_rmem_layout(tiled_copy_t2r, gD_epi, epi_tid)
+        rmem_layout = cute_ext_utils.make_t2r_rmem_layout(tiled_copy_t2r, gD_epi, epi_tid)
         rAcc = cute_ext.allocate(self.acc_dtype, AddressSpace.rmem, rmem_layout, alignment=32)
         rD = cute_ext.allocate(c_dtype, AddressSpace.rmem, rmem_layout, alignment=32)
         thr_t2r = tiled_copy_t2r.get_slice(epi_tid)

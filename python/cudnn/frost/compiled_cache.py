@@ -289,6 +289,10 @@ def environment_manifest(device: Optional[int] = None, portable: bool = False) -
     except Exception:  # noqa: BLE001
         manifest["cutlass_dsl"] = "unknown"
     manifest["tvm_ffi"] = _dist_version("apache-tvm-ffi")
+    from cudnn.frost.pdl import cache_tag
+
+    # Kernel constants read the PDL opt-out at import, so it changes the compiled object.
+    manifest["pdl"] = cache_tag()
     try:
         from cuda.bindings import driver as _cu
 

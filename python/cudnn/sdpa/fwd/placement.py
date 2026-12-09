@@ -187,8 +187,10 @@ engine. Decode-shaped GQA (``s_q <= 16``, dense or paged, measured 2026-10-26 ag
 cases: d64 sink +/- SWA128, d128, d256; q 1-16; kv 4k/64k; b 1/32/128; plus the 120 paged d64 sink cases
 FROST serves since #1874): ``2 <= s_q <= 16`` FROST wins every d128 (0.03-0.37) and d256 (0.01-0.25) cell ->
 LEAD. d64 with a sink wins from 32 KV units (0.06-0.98) and a single SWA query row wins at any batch
-(0.06-0.90) -> LEAD; below 32 units the full-cache single row loses 1.20-1.23 unsplit and paged SWA ``s_q >= 2``
-1.09-1.49 (dense ``s_q >= 2`` is 0.88-1.06 parity) -> TRAIL. Over the whole cache the per-tensor FP8 sink graph splits
+(0.06-0.90) -> LEAD; below 32 units the full-cache single row loses 1.20-1.23 unsplit -> TRAIL. Windowed ``s_q >= 2`` below
+32 units lost 1.09-1.49 then; study deca_fp8_d64_sink_swa_20261207 (B200, B300, cuDNN 9.24.0.43 and 9.30.0.22, paged, half O,
+2-24 KV units, S_q 2-16, a 128-key window: 320 train cells, 0.32-0.76; windows of 256 / 1024 keys, pages of 16: a 160-cell
+hold-out scored once, 0.51-0.62 geomean, worst 0.78) -> LEAD on cc 10.0 / 10.3. Over the whole cache the per-tensor FP8 sink graph splits
 (``heuristics._split_points``; the combine folds the sink once), and where the proposed plan splits it leads at any batch
 (studies sm100_fp8_sink_split_20261126 and sm100_fp8_sink_place_v2_20261126, B200 and B300, S_q 1-16, b 1-128, dense and
 paged, cuDNN 9.24.0.43 and a newer build: 0.03-0.36 of the backend). An unsplit plan keeps the bound: a dense KV tail the
@@ -873,7 +875,7 @@ SM100_FP8_DECODE_MIN_KV = 1024  # the measured decode caches: 4k / 64k grid, 1k-
 # 64 heads or 8 requests (0.12-0.69) and a 2k cache (0.43-0.89) win. Each floor sits halfway (log2) to the first win.
 SM100_FP8_D512_MTP_FLOOR_HEADS = 45  # b * h_q
 SM100_FP8_D512_MTP_FLOOR_KV = 1448
-SM100_FP8_SINK_DECODE_MIN_KV_UNITS = 32  # d64 sink below 32 KV units, unsplit: full-cache s_q == 1 loses 1.20-1.23, paged SWA s_q >= 2 1.09-1.49
+SM100_FP8_SINK_DECODE_MIN_KV_UNITS = 32  # d64 sink below 32 KV units, unsplit, full cache: s_q == 1 loses 1.20-1.23
 # _sm100_fp8_decode_gap (study sm100_fp8_decode_gaps_20261118): each bound sits halfway between measured train values
 SM100_FP8_GAP_MAX_GROUP = 16  # measured GQA groups 2-16
 SM100_FP8_GAP_PAGE = 16  # measured page size
@@ -1541,8 +1543,10 @@ def _sm100_fp8_decode_leads(facts, knobs=None) -> bool:
     if sink_d64:
         if facts.window_left is None and _planned_split("sdpa_fwd_prefill_sm100_fp8", facts, knobs) >= 2:
             return True  # the whole cache splits (heuristics._split_points), at any batch (sm100_fp8_sink_place_v2_20261126)
-        # a single SWA query row wins at any batch; otherwise a few KV units lose (paged SWA b=1 to 1.49x)
-        return facts.b * facts.h_kv >= SM100_FP8_SINK_DECODE_MIN_KV_UNITS or (facts.s_q == 1 and facts.window_left is not None)
+        # windowed: one query row at any batch; any S_q on cc 10.0 / 10.3 (study deca_fp8_d64_sink_swa_20261207). Full cache: a
+        # few KV units lose unsplit
+        windowed = facts.window_left is not None and (facts.s_q == 1 or facts.device_cc in ((10, 0), (10, 3)))
+        return facts.b * facts.h_kv >= SM100_FP8_SINK_DECODE_MIN_KV_UNITS or windowed
     return facts.s_q >= 2 and shape in ((128, 128), (256, 256))
 
 
