@@ -181,6 +181,7 @@ from cudnn.sdpa.fwd.config_sm120 import (
     D512_FLAVOR as _SM120_D512_FLAVOR,
     D576_FLAVOR as _SM120_D576_FLAVOR,
     WIDE_F16_FLAVORS as _SM120_WIDE_F16_FLAVORS,
+    THD_PACK_GQA_SHAPES as _SM120_THD_PACK_GQA_SHAPES,
     DECODE_Q_TILES as _SM120_DECODE_Q_TILES,
     decode_kv_stage as _sm120_decode_kv_stage,
     head_tiles as _sm120_head_tiles,
@@ -7263,8 +7264,8 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             )
         if self.pack_gqa:
             self._not_implemented_error_if(
-                self.thd,
-                "PackGQA is dense-only (THD/ragged runs unpacked)",
+                self.thd and (self._fp8 or (int(d_q), int(d_v)) not in _SM120_THD_PACK_GQA_SHAPES),
+                f"SM120 THD PackGQA serves FP16/BF16 head dims {sorted(_SM120_THD_PACK_GQA_SHAPES)} (other THD graphs run unpacked)",
             )
             # Every SM120 template packs any GQA ratio up to the tile, tile_q % G != 0 included.
             # Wide half templates also split a larger group into tile-sized subgroups.

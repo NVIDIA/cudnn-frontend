@@ -232,7 +232,7 @@ class SM120FusedMultiHeadAttentionForward:
         :param thd_varlen: THD (ragged) mode — Q/K/V/O and LSE are fully
             packed batch-1 views, ``seq_kv_lens`` is the
             ``[seq_kv(B) | cu_q(B+1) | cu_k(B+1)]`` metadata tensor, and the
-            grid covers ``ceil(thd_max_sq / q_tile)`` tiles per sequence.
+            grid covers ``ceil(thd_max_sq / tile_tokens)`` tiles per sequence.
         :param thd_batch: THD only: the real sequence count B.
         :param thd_lse_head_major: THD only: the packed LSE is head-major
             ``(H, head_stride)`` (FlashAttention's ``softmax_lse`` layout; tokens
@@ -262,8 +262,6 @@ class SM120FusedMultiHeadAttentionForward:
             raise ValueError(f"qh_per_kh ({qh_per_kh}) must be >= 1")
         if pack_gqa and qh_per_kh > q_tile:
             raise ValueError(f"qh_per_kh ({qh_per_kh}) must not exceed q_tile ({q_tile}) when pack_gqa is enabled")
-        if pack_gqa and thd_varlen:
-            raise ValueError("PackGQA is dense-only (THD keeps the unpacked path)")
         if thd_varlen and thd_batch < 1:
             raise ValueError("thd_varlen requires thd_batch >= 1")
         self.in_dtype = in_dtype
@@ -1037,7 +1035,7 @@ class SM120FusedMultiHeadAttentionForward:
 
         num_kv_tiles = ceil_div(seqlen_k, self.kv_tile)
         if cutlass.const_expr(self.thd_varlen):
-            # The grid covers ceil(max_seq_q / q_tile) tiles per sequence; a
+            # The grid covers ceil(max_seq_q / tile_tokens) tiles per sequence; a
             # tile past this sequence's Q length has no rows to produce.
             # Zeroing its KV work makes the whole CTA drain through the
             # barriers without loads, compute, or stores.
@@ -1411,7 +1409,10 @@ class SM120FusedMultiHeadAttentionForward:
                             # Rows past this sequence's Q length belong to the
                             # NEXT sequence — never written, and there is no
                             # padded region to trim.
-                            if lse_q_idx < seqlen_q:
+                            lse_row_live = lse_q_idx < seqlen_q
+                            if cutlass.const_expr(self.dead_rows):
+                                lse_row_live = lse_row_live and _lse_row_in_cta < self.live_rows
+                            if lse_row_live:
                                 if cutlass.const_expr(self.thd_lse_padded):
                                     # per-batch padded Stats (B, H, s_max), no ragged offsets
                                     lse_arr[batch_idx, _lse_head, lse_q_idx] = lse_out
@@ -1471,7 +1472,10 @@ class SM120FusedMultiHeadAttentionForward:
                     # Packed storage: rows past this sequence's Q length are
                     # the NEXT sequence's tokens — no store, and never the
                     # dense path's zero-fill.
-                    if store_q_seq_idx < seqlen_q and store_col_in_cta < head_dim_v:
+                    store_row_live = store_q_seq_idx < seqlen_q
+                    if cutlass.const_expr(self.dead_rows):
+                        store_row_live = store_row_live and _store_row_in_cta < self.live_rows
+                    if store_row_live and store_col_in_cta < head_dim_v:
                         gO_ptr = o_ptr + store_head_off + store_q_seq_idx * o_seq_stride + store_col_in_cta
                         sO_ptr = sO.data_ptr() + (compute_warp_idx * (self.pv_d_frags // 2) + d_frag_pair) * (16 * 16) + lane * 8
                         gO_ptr.store(sO_ptr.load(count=8, alignment=16), alignment=16)
@@ -1614,8 +1618,8 @@ class SM120FusedMultiHeadAttentionForward:
                     _meta,
                     cutlass.Int32(_nb),
                     _uid,
-                    cutlass.Int32(q.shape[2]),
-                    cutlass.Int32(self.q_tile),
+                    cutlass.Int32(q.shape[2] // self.qh_per_kh if self.pack_gqa else q.shape[2]),
+                    cutlass.Int32(self.tile_tokens),
                     self.is_causal,
                 )
                 _phase = _phase + self._run_unit(
@@ -1919,18 +1923,18 @@ class SM120FusedMultiHeadAttentionForward:
                 thd_kv_lens,
                 thd_lens_form,
                 cutlass.Int32(thd_batch),
-                cutlass.Int32(q.shape[2]),
-                cutlass.Int32(self.q_tile),
+                cutlass.Int32(q.shape[2] // self.qh_per_kh if self.pack_gqa else q.shape[2]),
+                cutlass.Int32(self.tile_tokens),
                 thd_n_ctas,
                 True,  # work_prefix: the unit decode binary-searches the prefix (THD_WORK_META_WORDS(B) metadata)
             ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
-        # Grid geometry. THD: ceil(max_seq_q / q_tile) tiles per sequence over the
+        # Grid geometry. THD: ceil(max_seq_q / tile_tokens) tiles per sequence over the
         # REAL batch count (the packed view's batch mode is 1); tiles past a shorter
         # sequence's length drain without work. NOTE thd_max_sq is a __call__
         # argument in this base, not a member.
         # Dense: ceil(S_q / tile_tokens) Q tiles per head; PackGQA puts H_q/G packed
-        # heads on the head axis (THD is always unpacked).
-        n_q_tiles = ceil_div(thd_max_sq, self.q_tile) if cutlass.const_expr(self.thd_varlen) else ceil_div(q.shape[1], self.tile_tokens)
+        # heads on the head axis.
+        n_q_tiles = ceil_div(thd_max_sq if cutlass.const_expr(self.thd_varlen) else q.shape[1], self.tile_tokens)
         n_batch = thd_batch if cutlass.const_expr(self.thd_varlen) else q.shape[0]
         n_head = q.shape[2] // self.qh_per_kh if self.pack_gqa else q.shape[2]
         # LPT / LPT_L2 flatten the 3-D grid so the decode can order the whole tile
