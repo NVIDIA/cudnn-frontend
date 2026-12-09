@@ -15,6 +15,7 @@ _PROBES = {
     "run_sass_probe",
     "nvdisasm_candidates",
     "_nvdisasm_candidates",
+    "_nvdisasm_for_sm107",
     "_disassemblers",
     "kernel_sass",
     "ptx_entry",
