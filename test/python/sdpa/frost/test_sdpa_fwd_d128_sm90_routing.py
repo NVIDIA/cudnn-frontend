@@ -195,7 +195,6 @@ class _Fp32Bias:
 
 
 _NOT_SERVED_GRAPHS = {
-    "thd": (dict(thd=True, padded=True), {}),
     "paged": (dict(has_paged_kv=True, page_size=64, padded=True), {}),
     "split_kv": ({}, dict(split_kv=2)),
     "sink": (dict(has_sink=True), {}),
@@ -223,6 +222,10 @@ def test_the_row_mirrors_config_sm90_feature_by_feature():
         reason = engines.mismatch(row, facts, engines.SdpaFwdKnobs(tile_m=128, tile_n=128, **asked))
         assert reason == f"SM90's 128 x 128 tile (the D128 template) does not serve {c.D128_NOT_SERVED[key]}", (key, reason)
     assert "decode" not in c.D128_NOT_SERVED
+    # Dense-K/V THD is served on the pinned 128 x 128 tile (D128_PINNED_ONLY).
+    thd = _facts(128, thd=True, padded=True)
+    for tile in (64, 128):
+        assert engines.mismatch(row, thd, engines.SdpaFwdKnobs(tile_m=tile, tile_n=tile)) is None, tile
     decode = _facts(128, s_q=1)
     assert engines.mismatch(row, decode, engines.SdpaFwdKnobs(tile_m=64, tile_n=64)) is None
     assert (engines.mismatch(row, decode, engines.SdpaFwdKnobs(tile_m=128, tile_n=128)) or "").startswith("s_q == 1 (decode) is outside")
@@ -489,7 +492,7 @@ def test_pick_flavor_keeps_each_not_served_feature_on_d512_at_d192(feature):
     assert c.pick_flavor(192, 128, c.FLAVORS, frozenset({"lengths"})) == c.D192_128_FLAVOR
 
 
-@pytest.mark.parametrize("feature", ["thd", "paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32"])
+@pytest.mark.parametrize("feature", ["paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32"])
 def test_pick_flavor_keeps_each_not_served_feature_on_d512(feature):
     """Decided once, up front: a (128, 128) declaration naming a feature D128 does not serve selects
     D512 directly, with or without other features; one D128 serves selects D128."""
@@ -501,6 +504,17 @@ def test_pick_flavor_keeps_each_not_served_feature_on_d512(feature):
     assert c.pick_flavor(128, 128, c.FLAVORS, frozenset({"a_feature_d128_serves"})) == c.D128_FLAVOR
 
 
+def test_pick_flavor_takes_pinned_only_features_on_a_pinned_pool():
+    """THD selects D128 only from a pool without the D512 body (a pinned 128 tile); otherwise the D512 body keeps it."""
+    from cudnn.sdpa.fwd import config_sm90 as c
+
+    for feature in c.D128_PINNED_ONLY:
+        assert feature not in c.D128_NOT_SERVED
+        assert c.pick_flavor(128, 128, c.FLAVORS, frozenset({feature, "lengths"})) == c.D512_FLAVOR
+        assert c.pick_flavor(128, 128, (c.D128_FLAVOR,), frozenset({feature, "lengths"})) == c.D128_FLAVOR
+        assert c.pick_flavor(128, 128, (c.D128_FLAVOR,), frozenset({feature, "paged"})) == c.D512_FLAVOR
+
+
 def test_declared_features_spells_each_flag_once():
     """Absent bounds and plain causal (a right bound of 0) name nothing; each other flag names itself."""
     from cudnn.sdpa.fwd import config_sm90 as c
@@ -509,7 +523,7 @@ def test_declared_features_spells_each_flag_once():
     assert c.declared_features(window_left=0) == {"window_left"}
     assert c.declared_features(window_right=1) == {"window_right"}
     named = c.declared_features(thd=True, sink=True, window_left=4, window_right=2, lengths=True, pack_gqa=True, paged=True, split_kv=2, bias_fp32=True)
-    assert named == set(c.D128_NOT_SERVED) | {"lengths"}
+    assert named == set(c.D128_NOT_SERVED) | c.D128_PINNED_ONLY | {"lengths"}
 
 
 def test_d128_refusal_and_the_picker_read_one_table():
@@ -550,7 +564,8 @@ def test_d128_refusal_and_the_picker_read_one_table():
             refused = False
         except ValueError as exc:
             refused = str(exc).startswith("SM90 D128 does not serve ")
-        assert refused == (c.pick_flavor(128, 128, c.FLAVORS, declared) == c.D512_FLAVOR), (values, declared)
+        # Against the pinned 128 tile's pool, which also takes the D128_PINNED_ONLY features.
+        assert refused == (c.pick_flavor(128, 128, (c.D128_FLAVOR,), declared) == c.D512_FLAVOR), (values, declared)
 
 
 def test_d128_template_refuses_at_load_what_the_picker_keeps_away():
@@ -586,7 +601,6 @@ def test_d512_template_params_messages_are_unchanged():
 @pytest.mark.parametrize(
     ("over", "feature"),
     [
-        (dict(thd_varlen=True, seq_kv_lens_present=True), "THD"),
         (dict(has_sink=True), "attention sinks"),
         (dict(window_left=16), "a sliding window"),
         (dict(window_right=4), "a widened right band"),
@@ -595,7 +609,7 @@ def test_d512_template_params_messages_are_unchanged():
         (dict(split_kv=2), "split-KV"),
         (dict(has_bias=True, bias_fp32=True, head_tile=128), "an FP32 additive bias"),
     ],
-    ids=["thd", "sink", "swa", "right-band", "pack-gqa", "paged", "split", "fp32-bias"],
+    ids=["sink", "swa", "right-band", "pack-gqa", "paged", "split", "fp32-bias"],
 )
 def test_d128_template_params_refuse_what_d512_keeps(over, feature):
     """validate_params(flavor=D128), one case per refusal; each is a specialization D512 accepts."""
@@ -619,6 +633,8 @@ def test_d128_template_params_accept_the_dense_subset_under_their_own_name():
         dict(scale_mode=c.SCALE_NEGATIVE),
         dict(has_bias=True),
         dict(has_bias=True, causal=True, intra_wg_overlap=True, persistent=True, causal_walk=1),
+        dict(thd_varlen=True, seq_kv_lens_present=True, causal=True, intra_wg_overlap=True),
+        dict(thd_varlen=True, seq_kv_lens_present=True, head_tile=128, batch_invariant=True),
     ):
         c.validate_params(dataclasses.replace(c.TemplateParams(), **over), flavor=c.D128_FLAVOR)
     c.validate_params(dataclasses.replace(c.TemplateParams(), qh_per_kh=8, sched_policy=SCHED_LPT_L2), flavor=c.D128_FLAVOR)

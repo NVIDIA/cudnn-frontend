@@ -1304,10 +1304,16 @@ def _unpadded(reqs, r, d, dtype):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_d128_placement_matches_the_class(dtype):
     """The dedicated D128 body's 128 x 128 placement (each 128-key load as two class tile steps) stores the three-WG
-    body's bits for every row of a dense training-forward prefill, whichever plan the note offers."""
+    body's bits for every row of a dense training-forward prefill, whichever plan the note offers; the THD prefill
+    (at its bound ragged offsets) offers the placement too and stores the same bits on every plan."""
     d = 128
     reqs = _problem(dtype, d)
-    reference = _thd(reqs, _full(reqs), d, dtype).launch()
+    thd = _thd(reqs, _full(reqs), d, dtype)
+    reference = thd.launch()
+    tiles = [thd.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_M) for plan in thd.plans]
+    assert 128 in tiles, tiles
+    for plan in thd.plans:
+        _assert_rows_equal(reference, thd.launch(plan), f"THD plan {thd.g.get_plan_name_at_index(plan)}")
     for r in (0, 1):
         run = _unpadded(reqs, r, d, dtype)
         tiles = [run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_M) for plan in run.plans]
