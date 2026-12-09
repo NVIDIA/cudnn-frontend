@@ -80,7 +80,7 @@ torch.cuda.synchronize()
 """
 
 
-@pytest.mark.skipif(torch.cuda.get_device_capability()[0] < 9, reason="PDL needs SM90 or newer")
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9, reason="PDL needs an SM90 or newer GPU")
 @pytest.mark.parametrize("wait", [False, True], ids=["unwaited-red", "waited"])
 def test_the_lint_sees_a_real_pdl_launch(tmp_path, wait):
     here = pathlib.Path(__file__).resolve().parents[2]
