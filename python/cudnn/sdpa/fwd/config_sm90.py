@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import NamedTuple, Optional
 
-from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
+from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
 from cudnn.sdpa.fwd.config_common import pack_gqa_group_size
 
 SCALE_POSITIVE = 1
@@ -698,6 +698,12 @@ class TemplateParams:
     # relative to it. Appended so every earlier specialization keeps its defaults.
     has_score_max: bool = False
     has_score_sum_exp: bool = False
+    # Low-bit K/V of the batch-invariant three-warpgroup body, appended so every earlier specialization keeps its
+    # defaults: -1 keeps K/V in dtype_qkv; DTYPE_E4M3 / DTYPE_E5M2 load FP8 K/V into raw slots that the producer
+    # warpgroup widens exactly into the half ring. ``o_scale`` binds the per-tensor V descale, multiplied into O before
+    # its one rounding.
+    dtype_kv: int = -1
+    o_scale: bool = False
 
 
 # The measured whole-group band: MTP graphs (declared S_q 2-16, a THD envelope included) with equal Q/K and V head dims,
@@ -863,6 +869,12 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError(f"{name} score outputs are served on unsplit, unpaged, unpacked plans without bias, sink or the batch-invariant class")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         raise ValueError(f"{name} requires uniform FP16 or BF16 Q/K/V/O")
+    if params.dtype_kv not in (-1, DTYPE_E4M3, DTYPE_E5M2):
+        raise ValueError(f"{name} dtype_kv must be -1 (Q/K/V dtype), DTYPE_E4M3 or DTYPE_E5M2")
+    if params.o_scale and params.dtype_kv == -1:
+        raise ValueError(f"{name} o_scale is the V descale of FP8 K/V")
+    if params.dtype_kv != -1 and (flavor != D512_FLAVOR or not params.batch_invariant or params.head_tile != 128 or 0 < params.page_size < 8):
+        raise ValueError(f"{name} FP8 K/V runs on the batch-invariant three-warpgroup body at head tile 128 (paged: pages of at least 8)")
     if params.qh_per_kh < 1 or (params.pack_gqa and pack_group(params.qh_per_kh, params.pack_whole, tile_m) in (0, 1) and params.qh_per_kh != 1):
         raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}")
     if params.pack_whole and not (params.pack_gqa and tile_m == TILE_M):

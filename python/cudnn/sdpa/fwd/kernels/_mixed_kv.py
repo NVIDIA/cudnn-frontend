@@ -39,27 +39,43 @@ def _packed_asm(src_dtype, out_dtype, *, global_src=False):
     )
 
 
-def _strided_asm(src_dtype, out_dtype, chunks: int, src_step: int, dst_step: int):
+def _strided_asm(src_dtype, out_dtype, chunks: int, src_step: int, dst_step: int, via_f16: bool = False):
     """``chunks`` groups of eight elements at fixed byte steps from two base addresses ($0 source, $1 destination): every
     load first, then each group's widening and store. One asm block, because the compiler cannot hoist a shared load
     above an earlier shared store to a dynamic address, so group by group the loop would run at shared-memory latency.
-    The steps are whole swizzle periods: each group's swizzled column is its lane's and the offsets are immediates."""
+    The steps are whole swizzle periods: each group's swizzled column is its lane's and the offsets are immediates.
+    ``via_f16`` widens BF16 through FP16 (exact for every FP8 value): SM90 has no direct FP8 -> BF16 conversion."""
     src = "e4m3x2" if src_dtype == cutlass.Float8E4M3FN else "e5m2x2"
-    dst = "bf16x2" if out_dtype == cutlass.BFloat16 else "f16x2"
-    if out_dtype == cutlass.BFloat16 and (CUDA_VERSION.major, CUDA_VERSION.minor) < (13, 2):
+    bf16 = out_dtype == cutlass.BFloat16
+    dst = "bf16x2" if bf16 else "f16x2"
+    via_f16 = via_f16 and bf16
+    if bf16 and not via_f16 and (CUDA_VERSION.major, CUDA_VERSION.minor) < (13, 2):
         raise ValueError("strided FP8 widening needs the direct FP8 -> BF16 conversion (PTX 9.2, CUDA 13.2)")
     regs = ", ".join(f"x{i}" for i in range(2 * chunks))
     body = " ".join(f"ld.shared.v2.b32 {{x{2 * i}, x{2 * i + 1}}}, [$0+{i * src_step}];" for i in range(chunks))
     for i in range(chunks):
         body += f" mov.b32 {{p0, p1}}, x{2 * i}; mov.b32 {{p2, p3}}, x{2 * i + 1};"
-        body += " " + " ".join(f"cvt.rn.{dst}.{src} y{j}, p{j};" for j in range(4))
+        if via_f16:
+            body += " " + " ".join(
+                f"cvt.rn.f16x2.{src} y{j}, p{j}; mov.b32 {{lo, hi}}, y{j}; cvt.rn.bf16.f16 lo, lo; cvt.rn.bf16.f16 hi, hi; mov.b32 y{j}, {{lo, hi}};"
+                for j in range(4)
+            )
+        else:
+            body += " " + " ".join(f"cvt.rn.{dst}.{src} y{j}, p{j};" for j in range(4))
         body += f" st.shared.v4.b32 [$1+{i * dst_step}], {{y0, y1, y2, y3}};"
-    return "{ .reg .b32 " + regs + ", y0, y1, y2, y3; .reg .b16 p0, p1, p2, p3; " + body + " }"
+    return "{ .reg .b32 " + regs + ", y0, y1, y2, y3; .reg .b16 p0, p1, p2, p3" + (", lo, hi" if via_f16 else "") + "; " + body + " }"
 
 
 @cute.jit
 def convert_fp8_smem_tile(
-    src, dst, dst_swizzle: cutlass.Constexpr[int], out_dtype: cutlass.Constexpr, chunks: cutlass.Constexpr[int] = 0, part=0, parts: cutlass.Constexpr[int] = 1
+    src,
+    dst,
+    dst_swizzle: cutlass.Constexpr[int],
+    out_dtype: cutlass.Constexpr,
+    chunks: cutlass.Constexpr[int] = 0,
+    part=0,
+    parts: cutlass.Constexpr[int] = 1,
+    via_f16: cutlass.Constexpr[bool] = False,
 ):
     """Convert one byte-TMA tile to its corresponding half MMA SMEM layout.
 
@@ -73,6 +89,7 @@ def convert_fp8_smem_tile(
     ``chunks > 0`` selects the strided form: each lane widens ``chunks`` groups
     spaced ``elems_per_stage / chunks`` apart in one asm block, and ``parts`` warps
     split the slab (warp ``part`` takes every ``parts``-th 256-element row of groups).
+    ``via_f16`` (strided form) widens BF16 through FP16, for targets without the direct conversion (SM90).
     Called by all 32 lanes of each converting warp after TMA completion.
     The caller owns publication to the async consumer and the raw-slab reuse barrier.
     """
@@ -96,7 +113,7 @@ def convert_fp8_smem_tile(
             outer = (logical // cutlass.Int32(width * rows)) * cutlass.Int32(width * rows)
             s_ptr = src.base.subview(outer + row * cutlass.Int32(width) + swizzle_xor(row, col, width, 1)).data_ptr()
             d_ptr = dst.base.subview(outer + row * cutlass.Int32(width) + swizzle_xor(row, col, width, 2)).data_ptr()
-            inline_ptx(_strided_asm(src.base.dtype, out_dtype, chunks, step, 2 * step), read_only_args=[s_ptr, d_ptr])
+            inline_ptx(_strided_asm(src.base.dtype, out_dtype, chunks, step, 2 * step, via_f16), read_only_args=[s_ptr, d_ptr])
         return
     if cutlass.const_expr(parts != 1):
         raise ValueError("mixed FP8 KV: only the strided conversion splits over warps")

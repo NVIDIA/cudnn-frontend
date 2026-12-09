@@ -1415,8 +1415,8 @@ class SdpaFwdDsl(APIBase):
         if batch_invariant and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100, SdpaFwdDslSm120)):
             raise NotImplementedError("the batch-invariant SDPA forward class is served by the SM90 three-warpgroup, SM100 single-Q and SM120 general bodies")
         self.batch_invariant = bool(batch_invariant)
-        if o_scale and not isinstance(self, SdpaFwdDslSm100):
-            raise NotImplementedError("the in-kernel V descale (o_scale) is served by the SM100 single-Q body over FP8 K/V")
+        if o_scale and not isinstance(self, (SdpaFwdDslSm90, SdpaFwdDslSm100)):
+            raise NotImplementedError("the in-kernel V descale (o_scale) is served by the SM100 single-Q and SM90 batch-invariant bodies over FP8 K/V")
         self.o_scale = bool(o_scale)
         if nvfp4_v_sf_swizzled and not isinstance(self, SdpaFwdDslSm100):
             raise NotImplementedError("NVFP4 K/V (nvfp4_v_sf_swizzled) is served by the SM100 single-Q body")
@@ -6249,8 +6249,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         self._check_tensor_shape(self.lse_desc, (b, h_q, s_q), name="Stats")
         self._check_tensor_shape(self.score_max_desc, (b, h_q, s_q), name="score_max")
         self._check_tensor_shape(self.score_sum_exp_desc, (b, h_q, s_q), name="score_sum_exp")
+        # FP8 K/V (E4M3 / E5M2, one dtype for both) under FP16 / BF16 Q and O: the batch-invariant three-warpgroup body
+        # widens them exactly in its producer warpgroup (refused below outside that placement).
+        self._mixed_fp8_kv = self.k_desc.dtype in _SM100_FP8_DTYPES and self.q_desc.dtype in (torch.float16, torch.bfloat16)
         for desc in descs[1:]:
-            self._check_dtype(desc, self.q_desc.dtype, name=desc.name, extra_error_msg=f"{desc.name} must match Q")
+            want = self.k_desc.dtype if self._mixed_fp8_kv and desc in (self.k_desc, self.v_desc) else self.q_desc.dtype
+            self._check_dtype(desc, want, name=desc.name, extra_error_msg=f"{desc.name} must match {'K' if want is not self.q_desc.dtype else 'Q'}")
         self._value_error_if(self.thd_stats_padded and not self.thd, "SM90 SDPA: thd_stats_padded requires thd=True")
         self._value_error_if(self.thd and self.seq_q_lens_present, "SM90 SDPA: seq_q_lens_present is dense-only; THD always requires Q lengths")
         if self.thd:
@@ -6316,6 +6320,18 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             ),
             (self.softmax_scale_prefolded, "pre-folded softmax scale (the cc10.7 kernels only)"),
             (self.thd and self.split_kv > 1 and not self.paged, "THD split-KV over nonpaged K/V"),
+            (
+                self._mixed_fp8_kv
+                and (
+                    not self.batch_invariant
+                    or self.flavor != _SM90_D512_FLAVOR
+                    or max(d_qk, d_v) > 128
+                    or (self.paged and self.paged_page_size < 8)
+                    or self.bias_desc is not None
+                ),
+                "FP8 K/V outside the batch-invariant 64/64 placement at head dims up to 128 (paged: pages of at least 8)",
+            ),
+            (self.o_scale and not self._mixed_fp8_kv, "o_scale (descale_v) without FP8 K/V"),
             (self.kv_mask_desc is not None, "a per-key kv_mask"),
             (
                 (self.score_max_desc is not None or self.score_sum_exp_desc is not None) and not self.thd,
@@ -6381,9 +6397,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             strides = tuple((0, *desc.stride[1:]) for desc in descs)
         else:
             # Dense ports, and the page pools of a paged plan (THD or dense Q).
-            quantum = 16 // self.q_desc.dtype.itemsize
             strides = []
             for desc in descs:
+                quantum = 16 // desc.dtype.itemsize
                 if self.thd and desc not in (self.k_desc, self.v_desc):
                     strides.append((0, *desc.stride[1:]))
                     continue
@@ -6542,6 +6558,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             has_bias=self.bias_desc is not None,
             bias_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
             batch_invariant=self.batch_invariant,
+            dtype_kv=_SM100_DTYPE_QKV_CODE[self.k_desc.dtype] if self._mixed_fp8_kv else -1,
+            o_scale=self.o_scale,
         )
         self._native_d64 = selected_kernel.native_d64 if selected_kernel is not None else False
         if selected_kernel is None and (d_qk, d_v) == (64, 64) and not self.paged:
