@@ -49,7 +49,9 @@ _L0_CROSS = frozenset({"ring-wrap", "causal-br", "gqa-causal"})
 _L0_WALK = frozenset({"pairs-t10", "middle-light-lone"})
 _L0_STRIDE = frozenset({("t1-tl-mha", 2), ("t1-tl-mha", 3), ("t8-br-gqa", 2), ("t8-br-gqa", 5)})
 _L0_CLAIM = frozenset({"t8-br-gqa", "t32-tl-gqa"})
-_L0_SASS = frozenset({"pc1-causal", "pw-causal-bias"})  # carry the claim ring's and the bias slots' release-dependence pins
+# pc1-causal and pw-causal-bias carry the claim ring's and the bias slots' release-dependence pins; the wide-head cases are
+# the only register and spill gate of their geometries.
+_L0_SASS = frozenset({"pc1-causal", "pw-causal-bias", "d192-ov", "d256-v1"})
 _L0_WATCHDOG = frozenset({"pa"})
 
 
@@ -104,7 +106,8 @@ def _counts(variant):
 
 
 def _plan(q, k, v, *, stats=False, variant=None, grid=None, **kw):
-    """One compiled D128 plan over NaN-filled O (and Stats); asserts the adapter chose D128.
+    """One compiled multi-Q plan over NaN-filled O (and Stats); asserts the adapter chose the operands' flavor (D128, or a
+    wide geometry under a pinned ``tile_m=128``).
 
     ``variant`` names a switch record (``_VARIANTS``), set on the plan's record between
     ``check_support`` and ``compile``; the compiled module must carry every switch of it, so a cache-key
@@ -115,10 +118,10 @@ def _plan(q, k, v, *, stats=False, variant=None, grid=None, **kw):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
 
     b, h_q, s_q, d = q.shape
-    o = torch.full((b, s_q, h_q, d), float("nan"), dtype=q.dtype, device="cuda").transpose(1, 2)
+    o = torch.full((b, s_q, h_q, v.shape[-1]), float("nan"), dtype=q.dtype, device="cuda").transpose(1, 2)
     lse = torch.full((b, h_q, s_q), float("nan"), dtype=torch.float32, device="cuda") if stats else None
     api = SdpaFwdDslSm90(q, k, v, o, sample_lse=lse, **kw)
-    assert api.check_support() and api.flavor == (128, 128), api.flavor
+    assert api.check_support() and api.flavor == (d, v.shape[-1]), api.flavor
     if variant is not None:
         api.params = dataclasses.replace(api.params, **_switches(variant))
     if grid is not None:
@@ -166,6 +169,196 @@ def test_d128_compiles_its_own_template(monkeypatch):
     o, lse = _run(q, k, v)
     assert loaded == [(_D128_FILE, "sdpa_fwd_sm90_d128")], loaded
     _check(o, lse, q, k, v)
+
+
+# --- Wide geometries: exact D192 and D256 on the multi-Q body (config_sm90.MULTI_Q_GEOMETRY) -------
+#
+# Reached by pinning the 128-row tile (config_sm90.FLAVOR_PINNED_ONLY); unpinned, the declaration keeps the
+# three-warpgroup body. Each geometry runs its own KV tile, so the shapes straddle 64-key and 128-row tile edges.
+
+_WIDE_DIMS = (192, 256)
+_WIDE_SHAPES = [(2, 4, 4, 300, 517), (1, 8, 2, 129, 65), (3, 6, 1, 64, 1000)]
+
+
+def _wide_inputs(d, b, h_q, h_kv, s_q, s_kv, dtype):
+    return _bhsd(b, h_q, s_q, d, dtype), _bhsd(b, h_kv, s_kv, d, dtype), _bhsd(b, h_kv, s_kv, d, dtype)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", _WIDE_DIMS, ids=[f"d{d}" for d in _WIDE_DIMS])
+@pytest.mark.parametrize("dtype", _DTYPES, ids=["fp16", "bf16"])
+@pytest.mark.parametrize("mask", ["none", "top_left", "bottom_right"])
+@torch_fork_set_rng(seed=0)
+def test_multi_q_wide_matches_the_reference(d, dtype, mask):
+    """MHA, GQA and MQA with Stats over partial Q and KV tiles, unmasked and causal under both diagonal anchors."""
+    for i, (b, h_q, h_kv, s_q, s_kv) in enumerate(_WIDE_SHAPES):
+        q, k, v = _wide_inputs(d, b, h_q, h_kv, s_q, s_kv, dtype)
+        causal = dict(is_causal=True, causal_bottom_right=mask == "bottom_right") if mask != "none" else {}
+        if mask == "bottom_right" and s_q > s_kv:
+            continue  # the adapter refuses unpadded bottom-right S_q > S_kv on SM90
+        o, lse = _run(q, k, v, stats=True, tile_m=128, scale_softmax=d**-0.5, **causal)
+        bottom_right = mask == "bottom_right" or (mask == "top_left" and s_q == s_kv)
+        _check(o, lse, q, k, v, scale=d**-0.5, is_causal=mask != "none", bottom_right=bottom_right)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", _WIDE_DIMS, ids=[f"d{d}" for d in _WIDE_DIMS])
+@pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
+@torch_fork_set_rng(seed=0)
+def test_multi_q_wide_switch_records_are_bitwise_v1(d, causal):
+    """Each wide geometry's overlap record computes its v1 loop's O and Stats bit for bit, and a dense persistent record
+    at two and three CTAs (items crossing every CTA's ring and Q phase) computes the overlap record's."""
+    q, k, v = _wide_inputs(d, 2, 8, 2, 700, 900, torch.bfloat16)
+    kw = dict(stats=True, tile_m=128, scale_softmax=d**-0.5, **(dict(is_causal=True) if causal else {}))
+    base = _run(q, k, v, variant="v1", **kw)
+    _check(*base, q, k, v, scale=d**-0.5, is_causal=causal)
+    overlap = _run(q, k, v, variant="ov", **kw)
+    assert torch.equal(overlap[0], base[0]) and torch.equal(overlap[1], base[1])
+    if not causal:
+        for grid in (2, 3):
+            persistent = _run(q, k, v, variant="pa", grid=grid, **kw)
+            assert torch.equal(persistent[0], overlap[0]) and torch.equal(persistent[1], overlap[1]), grid
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", _WIDE_DIMS, ids=[f"d{d}" for d in _WIDE_DIMS])
+def test_multi_q_wide_runs_only_where_its_tile_is_pinned(d):
+    """Unpinned, an exact wide declaration keeps the three-warpgroup body; a pinned 128-row tile names the multi-Q body,
+    which declines a bias and a pinned 128-key tile."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    q, k, v = _wide_inputs(d, 1, 2, 2, 256, 256, torch.float16)
+    o = torch.empty_like(q)
+    api = SdpaFwdDslSm90(q, k, v, o)
+    assert api.check_support() and api.flavor == (512, 512), api.flavor
+    api = SdpaFwdDslSm90(q, k, v, o, tile_m=128)
+    assert api.check_support() and api.flavor == (d, d), api.flavor
+    with pytest.raises(NotImplementedError, match="tile"):
+        SdpaFwdDslSm90(q, k, v, o, tile_m=128, tile_n=128).check_support()
+    bias = torch.zeros(1, 1, 256, 256, dtype=q.dtype, device="cuda")
+    with pytest.raises(NotImplementedError, match="tile"):
+        SdpaFwdDslSm90(q, k, v, o, tile_m=128, sample_bias=bias).check_support()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "extra",
+    [
+        dict(thd=True),
+        dict(has_paged_kv=True, page_size=64),
+        dict(window_left=64),
+        dict(has_sink=True),
+        dict(right_band_widening=True),
+        dict(has_dropout=True),
+        dict(s_q=1),
+        dict(d_qk=200, d_v=200),
+    ],
+    ids=["thd", "paged", "window", "sink", "band", "dropout", "decode", "d200"],
+)
+@pytest.mark.parametrize("d", _WIDE_DIMS, ids=[f"d{d}" for d in _WIDE_DIMS])
+def test_multi_q_wide_engine_declines_what_it_does_not_serve(d, extra):
+    """The multi-Q engine admits a dense wide graph on its own tile and declines every feature the body does not
+    implement, so those graphs keep their previous plan; PackGQA, split-KV and a 128-key tile decline too."""
+    import cudnn
+    from cudnn.sdpa.fwd import engines
+    from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
+
+    def facts(**over):
+        values = dict(b=2, h_q=8, h_kv=2, s_q=512, s_kv=512, d_qk=d, d_v=d, dtype=cudnn.data_type.BFLOAT16, device_cc=(9, 0))
+        return SdpaGraphFacts(**{**values, **over})
+
+    caps = next(spec.capabilities for spec in engines.ENGINE_SPECS if spec.name == _D128_OWNER)
+    assert engines.mismatch(caps, facts()) is None
+    assert engines.mismatch(caps, facts(), engines.SdpaFwdKnobs(tile_m=128, tile_n=64)) is None
+    assert engines.mismatch(caps, facts(**extra)) is not None
+    for knobs in (engines.SdpaFwdKnobs(pack_gqa=True), engines.SdpaFwdKnobs(split_kv=2), engines.SdpaFwdKnobs(tile_m=128, tile_n=128)):
+        assert engines.mismatch(caps, facts(), knobs) is not None
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", _WIDE_DIMS, ids=[f"d{d}" for d in _WIDE_DIMS])
+@pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
+@torch_fork_set_rng(seed=0)
+def test_multi_q_wide_graph_runs_only_an_explicit_record(d, causal):
+    """Through the public graph API: the ranked plans of an exact wide graph do not include the multi-Q engine (placement
+    does not offer it yet), and an explicit TILE_M=128 / TILE_N=64 record selects it and matches the reference."""
+    from cudnn.engines import manifest
+
+    engine_id = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_D128_OWNER]
+    b, h_q, h_kv, s = 2, 8, 2, 640
+    q, k, v = _wide_inputs(d, b, h_q, h_kv, s, s, torch.bfloat16)
+    o = torch.full((b, s, h_q, d), float("nan"), dtype=q.dtype, device="cuda").transpose(1, 2)
+
+    def graph():
+        g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+        tensors = [g.tensor_like(t) for t in (q, k, v)]
+        to, _ = g.sdpa(name="sdpa", q=tensors[0], k=tensors[1], v=tensors[2], attn_scale=d**-0.5, use_causal_mask=causal, generate_stats=False)
+        to.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride()))
+        g.validate()
+        g.build_operation_graph()
+        return g, tensors + [to]
+
+    ranked, _ = graph()
+    ranked.create_execution_plans([cudnn.heur_mode.A])
+    assert all(p.engine_id != engine_id for p in ranked.plans), [ranked.get_plan_name_at_index(i) for i in range(len(ranked.plans))]
+    g, (tq, tk, tv, to) = graph()
+    g.create_execution_plan(engine_id, {cudnn.knob_type.TILE_M: 128, cudnn.knob_type.TILE_N: 64})
+    assert g.get_plan_name_at_index(0).startswith(_D128_OWNER), g.get_plan_name_at_index(0)
+    g.check_support()
+    g.build_plans()
+    workspace = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    g.execute({tq: q, tk: k, tv: v, to: o}, workspace)
+    torch.cuda.synchronize()
+    _check(o, None, q, k, v, scale=d**-0.5, is_causal=causal, bottom_right=causal)
+
+
+# The wide geometries' K/V ring under warm stress (Rule 11's run-time detector): 128 Q tiles over 2048 keys, so each
+# tile walks 32 key tiles through a ring of one (D256) or two (D192) stages and refills it about 30 times per launch.
+_WIDE_STRESS = (2, 16, 4, 512, 2048)
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("d", _WIDE_DIMS, ids=[f"d{d}" for d in _WIDE_DIMS])
+@torch_fork_set_rng(seed=0)
+def test_multi_q_wide_kv_ring_warm_stress(d):
+    """python/cudnn/AGENTS.md Rule 11 at run time for each wide geometry's shipped record: launched back to back and
+    behind a shared-memory poison launch (warm_stress.assert_warm_stress), every O and Stats byte compared with the other
+    loop's record (v1 against overlap), which computes the same bytes."""
+    from cudnn.sdpa.fwd.api_dsl import _device_sm_count
+    from cudnn.sdpa.fwd.config_sm90 import MULTI_Q_GEOMETRY
+    from warm_stress import StressCase, assert_warm_stress
+
+    b, h_q, h_kv, s_q, s_kv = _WIDE_STRESS
+    q, k, v = _wide_inputs(d, b, h_q, h_kv, s_q, s_kv, torch.bfloat16)
+    kw = dict(stats=True, tile_m=128, scale_softmax=d**-0.5)
+    api, o, lse = _plan(q, k, v, **kw)
+    shipped = "ov" if api.params.intra_wg_overlap else "v1"
+    base = _run(q, k, v, variant="v1" if shipped == "ov" else "ov", **kw)
+    kv_tile, kv_stages, _ = MULTI_Q_GEOMETRY[(d, d)]
+    items = b * h_q * math.ceil(s_q / 128)
+    refills = items * (s_kv // kv_tile - kv_stages)
+    assert refills > 0, (items, kv_tile, kv_stages)
+
+    def launch():
+        api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, lse_tensor=lse)
+
+    launch()
+    torch.cuda.synchronize()
+    assert torch.equal(o, base[0]) and torch.equal(lse, base[1]), shipped
+    assert_warm_stress(
+        StressCase(
+            f"SM90 multi-Q D{d} K/V ring ({shipped}, {items} Q tiles)",
+            launch,
+            {"o_storage": o.transpose(1, 2), "stats": lse},
+            thread_blocks=_device_sm_count(q.device) if api.params.persistent else items,
+            refills_per_launch=refills,
+            reference={"o_storage": base[0].transpose(1, 2).contiguous(), "stats": base[1].contiguous()},
+        ),
+        warm=256,
+        poisoned=256,
+    )
 
 
 # --- The graph route: the engine row offers exact (128, 128) graphs -------
@@ -1700,8 +1893,10 @@ _SASS_PROBE = textwrap.dedent(r"""
             # The stride's deal the record takes (causal_stride_snake): 1 deals odd rounds in reverse.
             deal = mod.causal_stride_snake((b, h_q, h_kv, s_q, s_kv), bottom_right, params.sched_policy, params.qh_per_kh, case["ctas"], 2)
             print("DEAL", int(deal))
-    q, kv = (s_q * h_q * 128, 128, h_q * 128, 1), (s_kv * h_kv * 128, 128, h_kv * 128, 1)
-    mod.compile(b, h_q, h_kv, s_q, s_kv, q, kv, kv, q, (h_q * s_q, s_q, 1), **({"persistent_ctas": case["ctas"]} if fields["persistent"] else {}))
+    d = case.get("dims", [128, 128])[0]
+    q, kv = (s_q * h_q * d, d, h_q * d, 1), (s_kv * h_kv * d, d, h_kv * d, 1)
+    persistent = {"persistent_ctas": case["ctas"]} if fields["persistent"] else {}
+    mod.compile(b, h_q, h_kv, s_q, s_kv, q, kv, kv, q, (h_q * s_q, s_q, 1), d_qk=d, d_v=d, **persistent)
     cubins = sorted(glob.glob(os.path.join(dump, "**", "*.cubin"), recursive=True), key=os.path.getmtime)
     ptxs = sorted(glob.glob(os.path.join(dump, "**", "*.ptx"), recursive=True), key=os.path.getmtime)
     if not cubins or not ptxs:
@@ -1831,7 +2026,13 @@ _SASS_CASES = {
     "ov-bias": ("ov", True),
     "pa-dense-bias": ("pa", False),
     "pw-causal-bias": ("pw", True),
+    "d192-ov": ("ov", True),
+    "d256-v1": ("v1", True),
+    "d256-ov": ("ov", True),
 }
+# The wide-head geometries (config_sm90.MULTI_Q_GEOMETRY) on the probe's causal body: each shipped record (D192 overlapped,
+# D256 v1) at L0, and D256's overlapped loop. Held to the rules every case is held to; no body counts are pinned.
+_SASS_DIMS = {"d192-ov": (192, 192), "d256-v1": (256, 256), "d256-ov": (256, 256)}
 # The bias records (has_bias, the bias in the probe's bf16): the one-tile kernels and the persistent loop's dense and
 # paired-walk bodies on the probe's shapes, each held to the rules every case is held to and to the bias slots' Rule 11
 # rendering pin (_assert_bias_release_rendering). A bias record keeps the static schedules (no claim counter).
@@ -1982,7 +2183,8 @@ def test_d128_register_split_no_spills_and_no_wgmma_serialization(tmp_path, case
     overlap = switches["intra_wg_overlap"]
     shape, ctas = _SASS_SHAPES.get(case, (_SASS_SHAPE, _SASS_CTAS))
     order = {"sched": _SASS_ORDERS[case]} if case in _SASS_ORDERS else {}
-    arg = json.dumps({"switches": switches, "causal": causal, "ctas": ctas, "shape": shape, **order, "bias": case in _SASS_BIAS})
+    dims = {"dims": _SASS_DIMS[case]} if case in _SASS_DIMS else {}
+    arg = json.dumps({"switches": switches, "causal": causal, "ctas": ctas, "shape": shape, **order, "bias": case in _SASS_BIAS, **dims})
     proc = subprocess.run([sys.executable, "-c", _SASS_PROBE, str(dump), arg, _ptxas() or "-", *cands], capture_output=True, text=True, timeout=1800)
     assert proc.returncode == 0, f"sm_90a trace-compile of the D128 template ({case}) failed:\n{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}"
     if case in _SASS_BIAS:

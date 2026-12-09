@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Dedicated Hopper D128 and D192/V128 device lengths, including changes after graph capture."""
+"""Hopper multi-Q (D128, D192, D256) and D192/V128 device lengths, including changes after graph capture."""
 
 import pytest
 import torch
@@ -13,8 +13,10 @@ from test_utils import torch_fork_set_rng
 
 pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires Hopper")]
 
-# Each dedicated template's exact (D_QK, D_V); D192/V128 runs a 128 x 96 tile, so its key tails differ from D128's.
-_SHAPES = {"d128": (128, 128), "d192x128": (192, 128)}
+# Each dedicated template's exact (D_QK, D_V); D192/V128 runs a 128 x 96 tile, so its key tails differ from D128's. The
+# multi-Q body serves D128 on its own and D192/D256 under a pinned 128-row tile (config_sm90.FLAVOR_PINNED_ONLY).
+_SHAPES = {"d128": (128, 128), "d192x128": (192, 128), "d192": (192, 192), "d256": (256, 256)}
+_MULTI_Q = ("d128", "d192", "d256")
 
 
 def _inputs(shape, b, h_q, h_kv, s_q, s_kv, dtype):
@@ -27,7 +29,9 @@ def _plan(shape, q, k, v, *, stats=False, variant=None, **kw):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
 
     kw.setdefault("scale_softmax", q.shape[-1] ** -0.5)
-    if shape == "d128":
+    if shape in _MULTI_Q:
+        if shape != "d128":
+            kw.setdefault("tile_m", 128)
         return _plan_d128(q, k, v, stats=stats, variant=variant, **kw)
     assert variant is None, "the D192/V128 template has one switch record"
     b, h_q, s_q, _ = q.shape
@@ -142,7 +146,7 @@ def test_d128_lengths_without_stats_on_partial_q_tail(shape, dtype, scale):
     sq, skv = 257, 129
     q, k, v = _inputs(shape, 4, 4, 2, sq, skv, dtype)
     scale = q.shape[-1] ** -0.5 if scale is None else scale
-    q_values, kv_values = [sq, 129, 0, 65], [skv, 0, skv, 31] if shape == "d128" else [97, 96, 95, 31]
+    q_values, kv_values = [sq, 129, 0, 65], [skv, 0, skv, 31] if shape in _MULTI_Q else [97, 96, 95, 31]
     q_lens = torch.tensor(q_values, dtype=torch.int32, device="cuda")
     kv_lens = torch.tensor(kv_values, dtype=torch.int32, device="cuda")
     for batch, (qlen, klen) in enumerate(zip(q_values, kv_values)):
@@ -154,7 +158,7 @@ def test_d128_lengths_without_stats_on_partial_q_tail(shape, dtype, scale):
         q,
         k,
         v,
-        variant="v1" if shape == "d128" else None,
+        variant="v1" if shape in _MULTI_Q else None,
         is_causal=True,
         causal_bottom_right=True,
         scale_softmax=scale,
@@ -167,7 +171,8 @@ def test_d128_lengths_without_stats_on_partial_q_tail(shape, dtype, scale):
     torch.testing.assert_close(o, expected, atol=5e-2, rtol=3e-2)
 
 
-# Per-batch Q and KV lengths around each template's key tile (128 for D128, 96 for D192/V128) and its 128-row Q tile.
+# Per-batch Q and KV lengths around each template's key tile (128 for D128, 64 for D192/D256, 96 for D192/V128) and its
+# 128-row Q tile; the D128 lengths also straddle every 64-key edge.
 _TAILS = {
     "d128": (
         [0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 512, 257, 129],
@@ -178,6 +183,7 @@ _TAILS = {
         [0, 1, 95, 96, 97, 127, 191, 192, 193, 287, 288, 289, 384, 385, 65, 97],
     ),
 }
+_TAILS["d192"] = _TAILS["d256"] = _TAILS["d128"]
 
 
 @pytest.mark.parametrize("shape", list(_SHAPES))
