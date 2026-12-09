@@ -766,6 +766,29 @@ def test_paged_split_empty_declared_capacity_has_no_division():
 
 
 @requires_dsl
+@pytest.mark.L0
+def test_sm120_thd_packs_short_plain_gqa_first():
+    """SM120 THD queries rank the packed set first only on a short, plain GQA graph at D64 / D128 whose packed launch fills
+    _SM120_THD_PACK_MIN_UNITS; a longer query, a window, a sink, MHA, a small packed launch or a wider head keep unpacked first."""
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    base = dict(thd=True, has_paged_kv=True, page_size=16, causal=True, bottom_right=True, device_cc=(12, 0), device_sm_count=188)
+    base.update(s_kv=4096, b=16, h_q=64, h_kv=8, s_q=16)
+
+    def first_packed(**over):
+        sets = heur._knob_sets(spec, _facts(**{**base, **over}))
+        return bool(sets) and bool(sets[0].pack_gqa)
+
+    max_sq = heur._SM120_THD_PACK_MAX_SQ
+    for d in (64, 128):
+        assert first_packed(d_qk=d, d_v=d)
+        assert first_packed(d_qk=d, d_v=d, s_q=max_sq)
+        assert not first_packed(d_qk=d, d_v=d, s_q=max_sq + 1)
+        for over in (dict(window_left=127), dict(has_sink=True), dict(h_kv=64), dict(b=1, h_q=16, h_kv=2, s_q=2)):
+            assert not first_packed(d_qk=d, d_v=d, **over), over
+    assert not first_packed(d_qk=192, d_v=128)
+
+
+@requires_dsl
 @pytest.mark.parametrize(
     "row,device_cc,sm_count,dtype",
     [

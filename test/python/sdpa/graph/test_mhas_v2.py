@@ -791,6 +791,53 @@ def test_sdpa_fwd_paged_thd_prefill_frost_sm120_L0(env_info, test_no, request, c
     _exec_sdpa_on_frost(test.cfg, request, cudnn_handle, engine="sdpa_fwd_sm120_f16_general")
 
 
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.L0
+def test_sdpa_fwd_paged_thd_short_gqa_packed_frost_sm120_L0(env_info, d, request, cudnn_handle):
+    """A short THD prefill over a 16-token page pool on SM120: 64 query heads over 8 KV heads, 16 sequences of 1-64 ragged query
+    tokens (partial packed tiles, a one-token sequence) over 64-4096 keys, bottom-right causal. The general tile must serve it
+    with the GQA group packed into each Q tile."""
+    _require_frost_sm120()
+
+    seq_len_q = [64, 63, 1, 2, 17, 32, 33, 48, 64, 5, 16, 15, 40, 64, 9, 31]
+    seq_len_kv = [4096, 4095, 64, 4000, 1025, 1024, 777, 512, 513, 300, 2047, 129, 256, 2048, 100, 3072]
+    test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
+    test.cfg = ExecConfig(
+        data_type=torch.bfloat16,
+        rng_data_seed=3120 + d,
+        rng_geom_seed=3120 + d,
+        is_alibi=False,
+        is_infer=True,
+        is_paged=True,
+        is_bias=False,
+        is_block_mask=False,
+        is_padding=True,
+        is_cu_seq_len=False,
+        is_ragged=True,
+        is_dropout=False,
+        is_determin=False,
+        batches=len(seq_len_q),
+        d_qk=d,
+        d_v=d,
+        s_q=max(seq_len_q),
+        s_kv=max(seq_len_kv),
+        h_q=64,
+        h_k=8,
+        h_v=8,
+        block_size=16,
+        diag_align=cudnn.diagonal_alignment.BOTTOM_RIGHT,
+        left_bound=None,
+        right_bound=0,
+        seq_len_q=seq_len_q,
+        seq_len_kv=seq_len_kv,
+        implementation=cudnn.attention_implementation.AUTO,
+    )
+    test.cfg.fill_derived_fields()
+    test.showConfig((request.node.name, 2), request)
+
+    _exec_sdpa_on_frost(test.cfg, request, cudnn_handle, engine="sdpa_fwd_sm120_f16_general", knobs={"pack_gqa": True})
+
+
 PARTIAL_PACK_PINNED_S_Q = [1, 2]
 
 

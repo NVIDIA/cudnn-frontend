@@ -136,6 +136,15 @@ more than one wave (0.97-1.15), sink plus window (0.85-1.7), D128 (1.5-2.2x belo
 windowed included); one sequence behind eng11 runs 0.91-1.16 and trails, as does D128 (0.98-1.02). A seeded 64-cell holdout
 (s_q 3-224, b 2-16, groups 1-8) led 10 cells, all faster (worst 0.89 / 0.97), and trailed none faster on both. The placed default
 measured 0.898 / 0.919 of the backend's time on the 150 cells (worst 1.007 / 1.000).
+Short GQA queries pack the group into each 128-row tile (``_sm120_paged_thd_packed_lead``; study sm120_paged_thd_pack_20261208,
+same GPU, eng8 on every cell on both backends). Over 89 GQA cells (s_q 16-256, D64 / D128, groups 4 / 8 / 16, pages 16 / 64)
+packing ran 0.17-1.06 of the unpacked tile's time up to 64 query rows and 0.99-1.06 from 128. Plain D64 up to 64 query rows
+with at least 64 packed units (b * h_kv * ceil(s_q * G / 128)) ran 0.19-0.89 of the backend's time (unpacked 1.03-1.20);
+plain D128 up to 32 rows from group 4 with at least 128 packed units ran 0.37-1.02. Group 2, D128 at 33-64 rows and smaller
+launches trail (D128 near 1.75x of the backend's time packed or not: these await a KV split). A 60-cell seeded holdout (s_q 2-96,
+groups 2-16, bf16 and fp16) placed 0.691 of the backend's time, 41 led at 0.58 geomean; it also found the unpacked narrow
+rule leading 256-key caches at 1.04-1.13, so that rule now needs 512 keys. THD decode-shaped graphs key as unpacked in the
+placement table: the decode tile is dense-only.
 Heads past D128 (D192, D192xV128, D256xV128 on the general tile, D256 on the D256 tile) follow ``_sm120_paged_thd_wide_lead``
 (study sm120_paged_thd_wide_20261208, same GPU and backends, 409 / 369 cells: s_q 16-32768, b 1-16, KV 512-131k, windows 128 /
 512 / 1024, sinks). They lead from 64 query rows once the units fill half the SMs; 246 / 214 cells led at 0.30-1.05 of the
@@ -810,6 +819,25 @@ SM120_PAGED_THD_WIDE_SHORT_MIN_KV = 512  # wide heads, s_q <= SM120_PAGED_THD_SH
 SM120_PAGED_THD_WIDE_V_MIN_SQ = 2048  # D_v > D_qk > SM120_PAGED_THD_NARROW_HEAD: shorter queries trail ...
 SM120_PAGED_THD_WIDE_V_MIN_WAVES = 2  # ... as do fewer than this many waves of units
 SM120_PAGED_THD_WIDE_PARTIAL_MAX_TILES = 8  # D_v < D_qk: up to this many query tiles with the last at most half full trail
+SM120_PAGED_THD_SHORT_MIN_KV = 512  # narrow unpacked short queries: shorter caches trail (1.04-1.13 at 256 keys)
+SM120_PAGED_THD_PACK_MAX_SQ = 64  # GQA D64: up to this many query tokens lead packed (heuristics._SM120_THD_PACK_MAX_SQ) ...
+SM120_PAGED_THD_PACK_MIN_UNITS = 64  # ... once b * h_kv * ceil(s_q * G / 128) packed units fill this many (heuristics._SM120_THD_PACK_MIN_UNITS)
+SM120_PAGED_THD_PACK_WIDE_MAX_SQ = 32  # GQA D128 leads packed only up to this many query tokens ...
+SM120_PAGED_THD_PACK_WIDE_MIN_GROUP = 4  # ... with at least this many query heads sharing each KV head ...
+SM120_PAGED_THD_PACK_WIDE_MIN_UNITS = 128  # ... and this many packed units
+
+
+def _sm120_paged_thd_packed_lead(facts) -> bool:
+    """Whether a plain short GQA THD graph leads on the packed general tile (module docstring)."""
+    if facts.window_left is not None or facts.has_sink or not facts.h_kv or facts.h_q % facts.h_kv or facts.h_q == facts.h_kv:
+        return False
+    group = facts.h_q // facts.h_kv
+    units = facts.b * facts.h_kv * -(-facts.s_q * group // SM120_PAGED_THD_Q_TILE)
+    if (facts.d_qk, facts.d_v) == (SM120_PAGED_THD_NARROW_HEAD, SM120_PAGED_THD_NARROW_HEAD):
+        return facts.s_q <= SM120_PAGED_THD_PACK_MAX_SQ and units >= SM120_PAGED_THD_PACK_MIN_UNITS
+    if (facts.d_qk, facts.d_v) == (SM120_PAGED_THD_WIDE_HEAD, SM120_PAGED_THD_WIDE_HEAD):
+        return facts.s_q <= SM120_PAGED_THD_PACK_WIDE_MAX_SQ and group >= SM120_PAGED_THD_PACK_WIDE_MIN_GROUP and units >= SM120_PAGED_THD_PACK_WIDE_MIN_UNITS
+    return False
 
 
 def _sm120_paged_thd_wide_lead(facts) -> bool:
@@ -841,7 +869,7 @@ def _sm120_paged_thd_lead(facts) -> bool:
     units = facts.b * facts.h_q * -(-facts.s_q // SM120_PAGED_THD_Q_TILE)
     sms = facts.device_sm_count or 0
     if facts.s_q <= SM120_PAGED_THD_SHORT_Q:
-        return narrow and not masked and units <= sms
+        return _sm120_paged_thd_packed_lead(facts) or (narrow and not masked and units <= sms and facts.s_kv >= SM120_PAGED_THD_SHORT_MIN_KV)
     behind_fast = facts.backend_lead_engine in SM120_PAGED_THD_FAST_BACKEND_ENGINES
     if masked:
         return narrow and facts.b == 1 and not behind_fast  # windowed batches were not measured
@@ -2094,7 +2122,7 @@ def _place_sm120_f16(caps: Capabilities, facts) -> str:
     from .heuristics import _SM120_GENERAL_HEAD_TILE_MAX, _sm120_decode_tile_m
 
     key = placement_table.class_key("sdpa_fwd_prefill_sm120", facts)
-    if key is not None and key[:-1] == _SM120_PAGED_MTP_D128_CLASS:
+    if key is not None and key[:-1] == _SM120_PAGED_MTP_D128_CLASS and not facts.thd:
         # The group decides (the class key cannot carry it). Decode-tile graphs only: past 32 packed rows the prefill body runs and
         # the `gqa_body` entries answer (sm120_paged_d128_body_20261117). Holdouts: groups 5-16, 49 changed at 0.42-0.44, worst 1.06;
         # groups 4-5, 32 at 0.78-0.82, worst 1.03.

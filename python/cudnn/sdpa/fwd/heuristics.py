@@ -284,6 +284,10 @@ _SPLIT_KV_COMBINE_FLOOR = 0.35
 # regret 5.3% -> 0.5%, worst 43% -> 21%; any floor in [0.02, 0.1] makes the same choices.
 _SM120_SPLIT_KV_MIN_TILES = 1
 _SM120_SPLIT_KV_COMBINE_FLOOR = 0.1
+# SM120 THD prefill packs GQA by default up to this many query tokens (packing shares each K/V tile across the group) ...
+_SM120_THD_PACK_MAX_SQ = 64
+# ... once the packed launch has this many 128-row units; fewer leave the machine idle either way and await a KV split.
+_SM120_THD_PACK_MIN_UNITS = 64
 # SM80 (A100, 108 SMs), half d128 dense causal graphs on the adapter's 128-row query tile: the model sees that
 # tile and the 64-key KV tile (_sm80_chunk_split), with these two constants. Fitted on a forced split ladder
 # (study sm80_d128_gqa_split_cal_20261117): regret 1.050 -> 1.005 on 99 train cells, 1.025 -> 1.002 on 37
@@ -2647,10 +2651,26 @@ def _sm90_paged_thd_packed(caps: Capabilities, facts) -> bool:
     return _sm90_paged_thd_split(caps, facts) and group > 1 and (64 % group == 0 or sm90_packs_whole_group(facts))
 
 
+def _sm120_thd_packed(caps: Capabilities, facts) -> bool:
+    """SM120 THD queries pack a short, plain (unwindowed, sink-free) GQA graph whose packed launch fills the machine."""
+    group = facts.h_q // facts.h_kv if facts.h_kv > 0 else 1
+    units = facts.b * facts.h_kv * _ceil_div(facts.s_q * group, 128)
+    return (
+        (facts.d_qk, facts.d_v) in caps.thd_pack_gqa_d_shapes
+        and group > 1
+        and facts.s_q <= _SM120_THD_PACK_MAX_SQ
+        and facts.window_left is None
+        and not facts.has_sink
+        and units >= _SM120_THD_PACK_MIN_UNITS
+    )
+
+
 def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     """The measured native-half THD causal family, separate from decode."""
     if caps.sm_lo == 90:
         return _sm90_paged_thd_packed(caps, facts)
+    if caps.sm_lo == 120:
+        return _sm120_thd_packed(caps, facts)
     native_half = _sm100_f16(caps, facts) or _sm107_paged_half(caps, facts)
     return (
         native_half
