@@ -10,21 +10,23 @@ documented in the parent backend `README.md`.
 - **Source tree**: `sources` at the repository root (formerly
   `next/sources`).
 - **Current synchronized commit**:
-  `08f5a3f52d3b0ef4fc67ba769748e3869ba8a804`.
+  `35d0d3011152752b4c66747e28897468e0c6b61d`, based on
+  `08f5a3f52d3b0ef4fc67ba769748e3869ba8a804` with the Rubin shared-forward
+  dependencies selected from `7b22acc9e36060eb6bc25ad170fbaf8a5b577dda`.
 - **Discrete-weight implementation ancestor**:
   `7cc8d2eb2fb2fc9643ccd6244d6c810ed9f4341b`.
-- **Last synced**: 2026-12-08.
+- **Last synced**: 2026-12-09. Runtime qualification is pending.
 - **Vendored subset**: the exact export closure produced for
   `RubinTrainingFwdGluMegaMoE`, `RubinTrainingBwdDgluMegaMoE`,
   `RubinTrainingWgrad`, `RubinTrainingCombineWgrad`, `BlackwellTrainingFwdGluMegaMoE`, and
-  `BlackwellTrainingBwdDgluMegaMoE`, including the materialized source copy
+  `BlackwellTrainingBwdDgluMegaMoE`, and `RubinTrainingSharedExpertFwd`,
+  including the materialized source copy
   `kernel_src/rubin/custom_mix_cga_helpers.py` (from
-  `kernel_src/blackwell/custom_mix_cga_helpers.py`). Adding the Blackwell
-  kernels to the export leaves the Rubin and shared source bodies unchanged.
-- **Raw exported source files**: 71 (plus 22 generated package markers).
-- **Expected vendored Python files**: 93 after the local overlay.
+  `kernel_src/blackwell/custom_mix_cga_helpers.py`).
+- **Raw exported source files**: 78 (plus 22 generated package markers).
+- **Expected vendored Python files**: 100 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `b20973bb47cfcfccf302f6cd61edf862e628f69a5764641ba4201e4389f07f27`.
+  `a9f2981a8c39b812cf869d2718f5b2b4573baaf5c7a58c3504bdf0af826e48da`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -34,7 +36,7 @@ The export command, run from the upstream repository root, is:
 python export_src.py \
   --kernels RubinTrainingFwdGluMegaMoE RubinTrainingBwdDgluMegaMoE \
     RubinTrainingWgrad RubinTrainingCombineWgrad \
-    BlackwellTrainingFwdGluMegaMoE BlackwellTrainingBwdDgluMegaMoE \
+    BlackwellTrainingFwdGluMegaMoE BlackwellTrainingBwdDgluMegaMoE RubinTrainingSharedExpertFwd \
   --dst_dir <empty-directory>
 ```
 
@@ -44,9 +46,10 @@ The WGrad closure adds `helpers/cute_py_helpers.py`,
 `kernel_src/rubin/training/traditional/wgrad/block_scaled_moe_wgrad_*.py`
 modules.
 
-The Combine–WGrad export adds the six Python files under
-`kernel_src/rubin/training/mega/combine_wgrad/`. The existing source bodies
-and local capacity and row-major overlays were carried over byte for byte.
+The six Combine–WGrad modules remain byte-identical to the parent snapshot.
+The shared-forward entry and its CTA-Sp dependencies are exported for the BF16
+product ABI probe. Ordinary Rubin forward continues to select the baseline
+deterministic communication implementation.
 
 The forward closure also includes `helpers/training_fwd_batch_invariant.py`.
 Upstream's `batch_invariant` and `is_inference` constructor options retain
@@ -122,18 +125,12 @@ The synchronized Python sources use BSD-3-Clause SPDX identifiers.
   unspecified. The previous-size snapshot region is still allocated and
   maintained. Remove this overlay when upstream supports row-major clearing
   or MoeEP adopts the upstream K-major layout.
-- MoeEP supplies an optional `data_token_capacity` physical-row count
-  independently from the upstream `max_recv_size_per_rank` logical route
-  limit. Both architectures pass it to the deterministic communication
-  component. The component defaults the new field to
-  upstream's padded logical capacity for non-MoeEP consumers, while MoeEP
-  always supplies its exact caller-prescribed pool rows. Upstream topology
-  clamps remain intact, and the component rejects physical capacity below the
-  padded requirement for the clamped logical limit. This kernel workspace
-  extent cannot be supplied through the existing upstream descriptor without
-  changing the logical route limit. Removal: the upstream
-  physical-capacity mode, once it is synchronized and MoeEP passes only the
-  physical row count.
+- MoeEP supplies a `data_token_capacity` physical-row count independently from
+  the logical `max_recv_size_per_rank` route limit. The deterministic router
+  and Rubin forward take it from the integration snapshot. The older Rubin
+  backward and Blackwell forward/backward classes retain their local descriptor
+  and forwarding changes. The router defaults the physical extent to the
+  padded logical capacity and rejects smaller physical extents.
 - `communication/nvlink_domain/combine_push/` and
   `kernel_src/rubin/training/mega/combine_wgrad/kernel.py` validate the shared
   packed `src_pool` contract before either launch. The byte copies require
@@ -153,8 +150,9 @@ The synchronized Python sources use BSD-3-Clause SPDX identifiers.
   sizing covers repeated IDs or its callers enforce unique IDs per token.
   [PR #3277 review](https://github.com/NVIDIA/cudnn-frontend/pull/3277#discussion_r4833905081)
 - Repository-required copyright and BSD-3-Clause SPDX headers are added to
-  generated empty package markers, `communication/nvlink_domain/cta_split.py`
-  and the Blackwell `kernel_src/blackwell/training/mega/bwd_dglu/dgrad_config.py`.
+  generated empty package markers, `communication/nvlink_domain/cta_split.py`,
+  `communication/nvlink_domain/token_comm_cta_mainloop.py`, and the Blackwell
+  `kernel_src/blackwell/training/mega/bwd_dglu/dgrad_config.py`.
 
 No other vendored Python code differences are expected.
 
@@ -168,7 +166,7 @@ Blackwell training MegaMoE closure.
 
 ## Synchronization procedure
 
-1. Export the six kernels listed above at the target upstream commit into an
+1. Export the seven kernels listed above at the target upstream commit into an
    empty directory.
 2. Reapply the local differences that still meet the criteria above to the
    affected files, and carry over the wording-only changes to comments,

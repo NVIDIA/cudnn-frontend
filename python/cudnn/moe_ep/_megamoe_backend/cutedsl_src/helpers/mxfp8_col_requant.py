@@ -388,6 +388,17 @@ class Mxfp8ColRequant:
             )
         return int(block)
 
+    # Launch as a programmatic dependent (PDL) of the previous kernel on the stream. With pdl:
+    #   pdl_wait_start  griddepcontrol.wait at entry (the previous kernel completed + flushed);
+    #   pdl_trigger     griddepcontrol.launch_dependents right after entry (lets the next kernel
+    #                   co-run; it must not read this kernel's output);
+    #   pdl_wait_end    griddepcontrol.wait before exit, so this kernel completing still implies the
+    #                   previous one completed (keeps stream completion order across a PDL chain).
+    pdl: bool = False
+    pdl_wait_start: bool = True
+    pdl_trigger: bool = False
+    pdl_wait_end: bool = False
+
     def __init__(
         self,
         hidden: int,
@@ -733,6 +744,7 @@ class Mxfp8ColRequant:
             block=[self.ThreadsPerCta, 1, 1],
             max_number_threads=[_ntid, 1, 1],
             stream=cuda_stream,
+            use_pdl=cutlass.const_expr(self.pdl),
         )
 
     # ------------------------------------------------------- prefix tables
@@ -915,6 +927,10 @@ class Mxfp8ColRequant:
         NCONS = cutlass.const_expr(self.ConsumerWarps)
         table_len = cutlass.const_expr(self.num_experts + 1)
 
+        if cutlass.const_expr(self.pdl and self.pdl_wait_start):
+            cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.pdl and self.pdl_trigger):
+            cute.arch.griddepcontrol_launch_dependents()
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         grid_dim_x, _, _ = cute.arch.grid_dim()
@@ -1003,6 +1019,8 @@ class Mxfp8ColRequant:
                 warp_idx - Int32(self.ProducerWarps), lane_idx,
                 tma_atom_st, tma_tensor_st, TOKPAD,
             )
+        if cutlass.const_expr(self.pdl and self.pdl_wait_end):
+            cute.arch.griddepcontrol_wait()
 
     @cute.jit
     def run_device(
@@ -1296,12 +1314,26 @@ class Mxfp8ColRequant:
             )
             cpasync.prefetch_descriptor(tma_atom_st)
 
+        # Loop shape note: this consumer is also compiled into the CTA-Sp megakernel (in-kernel
+        # shared col-quant), which is one large function. Its exact control flow (the `running`
+        # flag, the never-taken `work_idx < 0` exit, `gw`, `ob`) steers ptxas' register allocation
+        # and scheduling of the WHOLE megakernel: the equivalent straight `while work_idx <
+        # total_work` loop re-schedules ~2100 SASS lines kernel-wide and costs ~8 us end to end
+        # (DS3 split_ctasp_mcga, c07). Keep the shape unless the megakernel SASS is re-checked.
         t = Int32(0)
         work_idx = Int32(bidx)
-        total_work = total_tiles * Int32(self.hidden_groups)
-        while work_idx < total_work:
-            stage = t % Int32(S)
-            token_tile = work_idx // Int32(self.hidden_groups)
+        tile_lo = Int32(0)
+        tile_hi = total_tiles
+        work_base = tile_lo * Int32(self.hidden_groups)
+        total_work = (tile_hi - tile_lo) * Int32(self.hidden_groups)
+        running = work_idx < total_work
+        while running:
+          stage = t % Int32(S)
+          if work_idx < Int32(0):
+            running = cutlass.Boolean(False)
+          else:
+            gw = work_idx + work_base
+            token_tile = gw // Int32(self.hidden_groups)
             hid_begin = (work_idx % Int32(self.hidden_groups)) * Int32(W)
 
             data_row0 = token_tile * Int32(TOK)
@@ -1330,13 +1362,17 @@ class Mxfp8ColRequant:
             stage_sf = (
                 smem_sf_in_base + stage * Int32(SFB) + sf_lane_off
             )
-            sfout = smem_sf_out_base
+            ob = Int32(0)
+            sfout = smem_sf_out_base + ob * Int32(((self.smem_sf_out_bytes + 127) // 128) * 128)
+            data_out_cur = None
+            if cutlass.const_expr(self.dst_k_major):
+                data_out_cur = smem_data_out_base + ob * Int32(TOK * W)
 
             self._sp_tile_body(
                 stage_data,
                 stage_sf,
                 sfout,
-                smem_data_out_base,
+                data_out_cur,
                 ldsw,
                 hb0,
                 seg,
@@ -1361,13 +1397,7 @@ class Mxfp8ColRequant:
                     cute.copy(
                         tma_atom_st,
                         tDsDo,
-                        tDgDo[
-                            (
-                                None,
-                                hid_begin // Int32(W),
-                                token_tile,
-                            )
-                        ],
+                        tDgDo[(None, hid_begin // Int32(W), token_tile)],
                     )
             else:
                 if cw == Int32(0):
@@ -1428,6 +1458,7 @@ class Mxfp8ColRequant:
 
             t = t + Int32(1)
             work_idx = work_idx + grid_dim_x
+            running = work_idx < total_work
 
     @cute.jit
     def _sp_tile_body(

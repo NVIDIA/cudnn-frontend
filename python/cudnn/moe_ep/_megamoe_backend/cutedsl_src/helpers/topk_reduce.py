@@ -296,6 +296,16 @@ class TopkReduce:
     # topk count at/below which the scale + score loads are hoisted ahead of the
     # topk loop (small enough to not bloat registers; a CTA-broadcast read).
     _prefetch_limit: ClassVar[int] = 16
+    # Launch as a programmatic dependent (PDL) of the previous kernel on the stream. With pdl:
+    #   pdl_wait_start  griddepcontrol.wait at entry (the previous kernel completed + flushed);
+    #   pdl_trigger     griddepcontrol.launch_dependents right after entry (lets the next kernel
+    #                   co-run; it must not read this kernel's output);
+    #   pdl_wait_end    griddepcontrol.wait before exit, so this kernel completing still implies the
+    #                   previous one completed (keeps stream completion order across a PDL chain).
+    pdl: bool = False
+    pdl_wait_start: bool = True
+    pdl_trigger: bool = False
+    pdl_wait_end: bool = False
 
     def __init__(
         self,
@@ -501,8 +511,14 @@ class TopkReduce:
         topk_indices: Optional[cute.Tensor] = None,  # (token, topk) global expert ids
         local_rank: Optional[Int32] = None,
         shared_term: Optional[cute.Tensor] = None,  # (token, hidden) BF16, added after the top-k terms
+        ready_flags: Optional[cute.Tensor] = None,  # (world,) int32: steps each rank has finished
+        ready_target: Optional[cute.Tensor] = None,  # (1,) int32: steps this rank has finished
     ):
         """Launch the reduce.
+
+        ``ready_flags`` / ``ready_target`` (static path only): every CTA first waits until
+        ``ready_flags[r] >= ready_target[0]`` for every rank r, i.e. every rank has finished the
+        step whose combine plane this reduce reads (an asynchronous TokenComm tail).
 
         Persistent path only: the token count comes from device memory and
         nowhere else. Kernel parameters are frozen into a CUDA graph at
@@ -514,6 +530,10 @@ class TopkReduce:
         if cutlass.const_expr(self.internode is None and topk_indices is not None):
             if cutlass.const_expr(self.num_experts is None):
                 raise ValueError("Masked combine requires a static expert count.")
+        if cutlass.const_expr(ready_flags is not None and (
+            self.persistent or self.ll_encoded or self.internode is not None or ready_target is None
+        )):
+            raise ValueError("ready_flags / ready_target are supported on the static reduce only, together.")
         threads = self._threads
         if cutlass.const_expr(self.persistent):
             if cutlass.const_expr(counters is None or num_tokens_dev is None):
@@ -597,14 +617,16 @@ class TopkReduce:
             # an AOT compile worker without a CUDA context cannot do. The reduce
             # uses no shared memory, so state the carveout: 0 = prefer L1.
             launch_kwargs["preferred_smem_carveout"] = 0
+        if cutlass.const_expr(self.pdl):
+            launch_kwargs["use_pdl"] = True
         if cutlass.const_expr(self.persistent):
             self._reduce_persistent(
                 combine_quant, sf, topk_score, reduced_output, counters, num_tokens_dev, topk_indices, shared_term
             ).launch(**launch_kwargs)
         else:
-            self._reduce_static(combine_quant, sf, topk_score, reduced_output, topk_indices, shared_term).launch(
-                **launch_kwargs
-            )
+            self._reduce_static(
+                combine_quant, sf, topk_score, reduced_output, topk_indices, shared_term, ready_flags, ready_target
+            ).launch(**launch_kwargs)
 
     # -- kernels --------------------------------------------------------------
 
@@ -617,9 +639,14 @@ class TopkReduce:
         reduced_output: cute.Tensor,         # (token, hidden)
         topk_indices: Optional[cute.Tensor] = None,  # (token, topk)
         shared_term: Optional[cute.Tensor] = None,  # (token, hidden) BF16, or None
+        ready_flags: Optional[cute.Tensor] = None,  # (world,) int32: steps each rank has finished
+        ready_target: Optional[cute.Tensor] = None,  # (1,) int32: steps this rank has finished
     ):
         """One thread per (token, hidden_tile) worker; the grid carries the
         token count. This is the default path."""
+        self._pdl_entry()
+        if cutlass.const_expr(ready_flags is not None):
+            self._wait_ready(ready_flags, ready_target)
         worker_idx = cute.arch.block_idx()[0] * Int32(self._threads) + cute.arch.thread_idx()[0]
         self._reduce_cell(
             worker_idx,
@@ -632,6 +659,29 @@ class TopkReduce:
             topk_indices,
             shared_term,
         )
+        self._pdl_exit()
+
+    @cute.jit
+    def _pdl_entry(self) -> None:
+        if cutlass.const_expr(self.pdl and self.pdl_wait_start):
+            cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.pdl and self.pdl_trigger):
+            cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _wait_ready(self, ready_flags: cute.Tensor, ready_target: cute.Tensor) -> None:
+        """Thread 0 waits until every rank's step counter reached ours; the CTA follows."""
+        if cute.arch.thread_idx()[0] == Int32(0):
+            target = cute.arch.load(ready_target.iterator, Int32, sem="relaxed", scope="gpu")
+            for rank in cutlass.range_constexpr(cute.size(ready_flags.shape)):
+                while cute.arch.load(ready_flags.iterator + rank, Int32, sem="acquire", scope="sys") < target:
+                    nanosleep(64)
+        cute.arch.sync_threads()
+
+    @cute.jit
+    def _pdl_exit(self) -> None:
+        if cutlass.const_expr(self.pdl and self.pdl_wait_end):
+            cute.arch.griddepcontrol_wait()
 
 
     # -- persistent scheduler (opt in) ----------------------------------------
@@ -882,6 +932,7 @@ class TopkReduce:
     ):
         """Fixed-grid form of the three ``_reduce_*`` kernels above.
         """
+        self._pdl_entry()
         lanes = self._Lanes
         hidden_tiles = self.hidden_tiles
 
@@ -942,6 +993,7 @@ class TopkReduce:
                 res_lo = res_lo + Int32(1)
             else:
                 unit = num_units  # seed unit was this warp's only unit
+        self._pdl_exit()
 
 
     @cute.jit
