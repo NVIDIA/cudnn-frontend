@@ -292,6 +292,20 @@ def _time_pair(reference: Callable, custom: Callable, repeats: int) -> tuple[flo
     return tuple(statistics.median(values) for values in samples)
 
 
+def _assert_activation_nrmse(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Bound aggregate BF16 drift with chunked FP32 conversion and FP64 sums."""
+    actual, expected = actual.view(-1), expected.view(-1)
+    error_sq = torch.zeros((), device=actual.device, dtype=torch.float64)
+    reference_sq = torch.zeros_like(error_sq)
+    for start in range(0, actual.numel(), 1 << 20):
+        a = actual[start : start + (1 << 20)].float()
+        e = expected[start : start + (1 << 20)].float()
+        error_sq += (a - e).square().sum(dtype=torch.float64)
+        reference_sq += e.square().sum(dtype=torch.float64)
+    nrmse = (error_sq / reference_sq.clamp_min(1e-24 * expected.numel())).sqrt()
+    assert nrmse <= 1e-3, f"BF16 activation NRMSE={nrmse.item():.6g} > 1e-3"
+
+
 def _assert_outputs_close(actual, expected, *, variant: str) -> None:
     """Compare corresponding output tensors and optional-output presence."""
     assert len(actual) == len(expected)
@@ -309,6 +323,8 @@ def _assert_outputs_close(actual, expected, *, variant: str) -> None:
             # difference. Raw convolutions and saved residuals use the tighter bound.
             rtol = 0.03 if index < activation_outputs else 0.02
             torch.testing.assert_close(actual_tensor, expected_tensor, atol=0.02, rtol=rtol)
+            if index < activation_outputs:
+                _assert_activation_nrmse(actual_tensor, expected_tensor)
 
 
 @torch.inference_mode()
