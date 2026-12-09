@@ -437,8 +437,10 @@ and the backend has no plan for one row -> LEAD; the hold-out never fell behind 
 
 Paged d64 / d128 / d256 decode / MTP (``_fp8_paged_decode``, studies f5h_paged_fp8kv_place_20261130 and
 f5h2_rubin_fp8_mtp_units_20261201, numbers in the PRs): d256 LEADs; d64 LEADs where the row packs a GQA group whole; d128 LEADs
-packed at s_q > 1, a group of 2 only up to ``SM107_FP8_PAGED_D128_MAX_UNITS``.
-MHA, unpacked d64 / d128 groups and d128 S_q 1 keep the backend. A sink takes the same d64 / d128 verdicts (study
+packed at s_q > 1, a group of 2 only up to ``SM107_FP8_PAGED_D128_MAX_UNITS``. d128 S_q 1 (study sm107_fp8_paged_d128_q1_20261209,
+the swap-AB body against eng18 on cuDNN 9.30) LEADs for packed groups of 4-8, except a full cache below one b * h_kv unit per SM within
+``SM107_FP8_PAGED_D128_Q1_TRAIL_KV_FROM_UNITS``; the 9.24 backend builds no plan for these graphs, so FROST runs them either way.
+MHA and unpacked d64 / d128 groups keep the backend. A sink takes the same d64 / d128 verdicts (study
 f5h3_rubin_fp8_sink_decode_20261201); d256 / d512 sinks keep the backend. A BF16 or FP16 O takes the E4M3-O verdict (SM100
 per-tensor FP8 row, "Half O").
 
