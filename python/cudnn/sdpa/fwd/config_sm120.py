@@ -30,19 +30,15 @@ SUPPORTED_HEAD_TILE_MIN = 16
 GENERAL_HEAD_TILE_MAX = 256
 SUPPORTED_HEAD_TILE_MAX = 576
 GENERAL_HEAD_TILES = tuple(range(SUPPORTED_HEAD_TILE_MIN, GENERAL_HEAD_TILE_MAX + 1, HEAD_TILE_GRANULE))
-# The general half prefill loader addresses independent QK/V widths through
-# D128 directly. Decode serves the full general head-dim envelope through D256.
-PAGED_HEAD_TILE_MAX = 128
 PAGED_D_SHAPES = frozenset((q, v) for q in GENERAL_HEAD_TILES for v in GENERAL_HEAD_TILES) | {(512, 512), (576, 512)}
 
 
-def paged_head_dims_supported(d_qk: int, d_v: int, *, decode: bool = False, d512: bool = False, d576: bool = False) -> bool:
+def paged_head_dims_supported(d_qk: int, d_v: int, *, d512: bool = False, d576: bool = False) -> bool:
     if d512 and all(GENERAL_HEAD_TILE_MAX < d <= D512_FLAVOR[0] and d % 8 == 0 for d in (d_qk, d_v)):
         return True
     if d576 and D512_FLAVOR[0] < d_qk <= D576_FLAVOR[0] and GENERAL_HEAD_TILE_MAX < d_v <= D576_FLAVOR[1] and d_qk % 8 == d_v % 8 == 0:
         return True
-    maximum = GENERAL_HEAD_TILE_MAX if decode else PAGED_HEAD_TILE_MAX
-    return all(0 < d <= maximum and d % 8 == 0 for d in (d_qk, d_v))
+    return all(0 < d <= GENERAL_HEAD_TILE_MAX and d % 8 == 0 for d in (d_qk, d_v))
 
 
 FP8_HEAD_TILE_GRANULE = 32
@@ -353,6 +349,7 @@ def validate_params(
     decode_tile: bool = False,
     allow_paged: bool = False,
     allow_paged_split: bool = False,
+    allow_paged_thd: bool = False,
 ) -> None:
     """Validate the SM120 template specialization.
 
@@ -379,8 +376,10 @@ def validate_params(
             raise NotImplementedError("SM120 paged KV requires a page-capable half template")
         if params.page_size % 8 or params.page_size < 8:
             raise ValueError("SM120 paged KV requires a positive page size divisible by 8")
-        if params.thd_varlen or (params.split_kv != 1 and not (decode_tile or allow_paged_split)):
-            raise NotImplementedError("SM120 paged KV serves dense queries; split KV requires a decode, D512/D576 or FP8 general tile")
+        if params.thd_varlen and not allow_paged_thd:
+            raise NotImplementedError("SM120 THD queries over paged KV require the half general tile")
+        if params.split_kv != 1 and not (decode_tile or allow_paged_split):
+            raise NotImplementedError("SM120 paged KV split requires a decode, D512/D576 or FP8 general tile")
 
     if params.dtype_qkv not in allowed_dtypes:
         raise ValueError(f"SM120 SDPA: dtype_qkv must be one of {allowed_dtypes}; got {params.dtype_qkv}")

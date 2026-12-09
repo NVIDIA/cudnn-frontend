@@ -43,8 +43,9 @@ from ..common.piece_chain import CHAIN_THREADS, dtype_name, launch_scalar_state_
 from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, gen_interval_items, order_body
 from ..common.tail import gate_body
 from . import mamba2_bprop_f16, mamba2_bprop_summary_f16, mamba2_chain_backward_f16, mamba2_recompute_f16
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 TAIL_BUFFERS = (
     "cu_pieces",
@@ -647,7 +648,7 @@ def build_warmup_backward(
     io_dtype = get_dtype(q.dtype)
     state_source = dstate_in if dstate_in is not None else dstate0
     state_dtype = get_dtype(state_source.dtype) if state_source is not None else cutlass.Float32
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(a.dtype),
@@ -657,7 +658,6 @@ def build_warmup_backward(
         str(cu_seqlens.dtype),
         str(state_source.dtype) if state_source is not None else "none",
         str(checkpoints.dtype),
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -688,6 +688,7 @@ def build_warmup_backward(
             else None
         ),
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in warmup_backward_cache:
         bprop_cfg = mamba2_bprop_f16.build_cfg(
             io_dtype,
@@ -929,7 +930,7 @@ def build_warmup_backward(
             *tail_placeholders,
             *ragged_constexprs,
             *ragged_placeholders,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_mamba2_warmup_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -1798,7 +1799,7 @@ def build_regenerate_backward(
     coarse = seed_checkpoints is not None
     state_source = seed_checkpoints if coarse else state_in
     state_dtype = get_dtype(state_source.dtype) if state_source is not None else cutlass.Float32
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(a.dtype),
@@ -1811,7 +1812,6 @@ def build_regenerate_backward(
         composed is not None,
         str(dstate_source.dtype) if dstate_source is not None else "none",
         str(series.dtype),
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1842,6 +1842,7 @@ def build_regenerate_backward(
             else None
         ),
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in regenerate_backward_cache:
         recompute_cfg = mamba2_recompute_f16.build_cfg(
             io_dtype,
@@ -2119,7 +2120,7 @@ def build_regenerate_backward(
             *tail_placeholders,
             *ragged_constexprs,
             *ragged_placeholders,
-            cache_key=repr((__name__, "regenerate", key)),
+            cache_key=repr((__name__, "regenerate", disk_key)),
             symbol="frost_la_mamba2_regenerate_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -2412,14 +2413,13 @@ def build_summary_backward(
     io_dtype = get_dtype(q.dtype)
     state_source = dstate_in if dstate_in is not None else dstate0
     state_dtype = get_dtype(state_source.dtype)
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(a.dtype),
         str(dt_bias.dtype) if dt_bias is not None else "none",
         str(cu_seqlens.dtype),
         str(state_source.dtype),
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -2435,6 +2435,7 @@ def build_summary_backward(
             else None
         ),
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in summary_backward_cache:
         summary_cfg = mamba2_bprop_summary_f16.build_cfg(
             io_dtype,
@@ -2508,7 +2509,7 @@ def build_summary_backward(
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
             *tail_constexprs,
             *tail_placeholders,
-            cache_key=repr((__name__, "summary", key)),
+            cache_key=repr((__name__, "summary", disk_key)),
             symbol="frost_la_mamba2_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )

@@ -722,6 +722,7 @@ def test_every_dense_config_declines_an_index_list_record(name, factory, kw):
 # ---------------------------------------------------------------------------- the kernel file: prologue pins and the one-helper invariant
 
 
+@pytest.mark.host_only(80)
 def test_sparse_kernel_prologue_takes_its_geometry_from_the_config():
     """The module's CFG comes from make_cfg_d256_sparse, DESC_VERSION is the config's derived value (never a literal) and the ring
     spin constant is a module literal -- the conventions every Rubin kernel's source pins rely on."""
@@ -762,6 +763,7 @@ def _n_tiles_bindings(tree: ast.AST):
     return out
 
 
+@pytest.mark.host_only(80)
 def test_item_bounds_is_the_only_n_tiles_source_in_the_kernel():
     """``n_tiles`` (with ``count`` / ``has_open`` / ``dead``) comes from ONE pure helper called by every role over the same inputs; a
     second source (a count word staged through SMEM, a role-local recomputation) is a disagreement between roles = an unreachable or

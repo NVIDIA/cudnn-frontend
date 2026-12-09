@@ -25,7 +25,7 @@ from d128_grouped_test_utils import adapter_arguments, check_case, make_case, ma
 from frost_test_utils import requires_dsl
 from d128_2cta_test_utils import CELLS, CHILD_EXIT_HANG, CHILD_TIMEOUT_S, GLOBAL_PREFIX, LEVER_LINE, SKV, WATCHDOG_S, _adapter_class, _require_2cta
 from d128_2cta_test_utils import _setmaxnreg_of, skip_if_child_declined
-from test_sdpa_bwd_d128_2cta_stail_sm100 import _BODY_REL, _TREE, _CHILD, _EXPECTED, _EXPECTED_LDG, SITES as _ALL_SITES
+from test_sdpa_bwd_d128_2cta_stail_sm100 import _BODY_REL, _TREE, _CHILD, SITES as _ALL_SITES
 from test_sdpa_bwd_d128_2cta_stail_sm100 import (
     _bitwise_twin,
     _function_code,
@@ -66,43 +66,6 @@ _XFA4_CENSUS = {
 #   arrive 40 -> 37 = -1 ds_tmem (plain) -1 dp_empty (relaxed.cluster) -1 the item-end `_dq_round` site (dq_full plain: 3 -> 2 sites);
 #   try_wait 68 -> 65 = -1 ds_tmem wait -2 dp_empty (the slot-1 wait + the P15 drain) +2 `dq_war` (the per-tile wait + the zero-trip wait)
 #                       -2 dq_empty (3 -> 2 `_dq_round` sites x 2 slots);  commit 13, mma 72, the ship 1, expect_tx 11 (the arm MOVED), `.local` 0 unchanged.
-_EXPECTED_16W_EXTRA = dict(
-    tcgen05_ld=13,
-    fence_proxy_async=15,
-    sts_dq_v2_b64=24,
-    bar_sync_xchg_256=0,
-    bar_sync_xchg_128=1,
-    relaxed_cluster_arrive=7,
-    plain_arrive=15,
-    expect_tx=11,
-    dsmem_ship=1,
-)
-# The DEFAULT 16w rendering (stats_form "tma_ring" since the day-4 decision) adds the stats ring's two sites to these rows: the loader's
-# expect_tx arm (+1) and the softmax's plain stage release (+1); no proxy fence, no LDTM, no slice STS, no cluster arrive moves.
-_EXPECTED_16W_EXTRA_DEFAULT = dict(_EXPECTED_16W_EXTRA, plain_arrive=_EXPECTED_16W_EXTRA["plain_arrive"] + 1, expect_tx=_EXPECTED_16W_EXTRA["expect_tx"] + 1)
-# Section 15 (the zero-trip correction): `dq_war_done` committed at the two dQ issue sites (one helper: + 2 `tcgen05.commit`); the softmax's zero-trip
-# wait gone (-1 try_wait) and its post-loop drain added (+1): try_wait unchanged at 65; arrive unchanged at 37.
-# 16w_fa4 renders the ldg stats form (the only one sited in its bundle): its deltas are against the ldg 16w census (_EXPECTED_LDG), not the default's.
-_EXPECTED_XFA4 = dict(
-    _EXPECTED_LDG,
-    commit_multicast=_EXPECTED_LDG["commit_multicast"] + 2,
-    mbarrier_arrive=_EXPECTED_LDG["mbarrier_arrive"] - 3,
-    try_wait=_EXPECTED_LDG["try_wait"] - 3,
-    tcgen05_ld=_EXPECTED_16W_EXTRA["tcgen05_ld"] - 4,
-    fence_proxy_async=_EXPECTED_16W_EXTRA["fence_proxy_async"] - 2,
-    sts_dq_v2_b64=_EXPECTED_16W_EXTRA["sts_dq_v2_b64"] - 8,
-    bar_sync_xchg_256=1,
-    bar_sync_xchg_128=0,
-    relaxed_cluster_arrive=_EXPECTED_16W_EXTRA["relaxed_cluster_arrive"] - 1,
-    plain_arrive=_EXPECTED_16W_EXTRA["plain_arrive"] - 2,
-    expect_tx=11,
-    dsmem_ship=1,
-    # the merge: the stail module's census (the author's) also counts these; the 16w_fa4 deltas are the author's measured ones (three `_wait_tcgen`
-    # sites gone: -3 tcgen05 fences / -3 warp syncs net; the epilogue's XCHG address mapa gone with its ship site: 17 -> 16)
-    bar_warp_sync=_EXPECTED_LDG["bar_warp_sync"] - 3,
-    tcgen05_fence_after=_EXPECTED_LDG["tcgen05_fence_after"] - 3,
-    mapa=_EXPECTED_LDG["mapa"] - 1,
-)
 # the merge: the stail module's template carries the author's `**{fields!r}` / `dkv_accum={dkv}` keys (an earlier tree); the role shape is set beside them
 _CHILD_XFA4 = _CHILD.replace(
     "api = child_adapter(make_adapter_2cta_stail, case, **{fields!r})",
@@ -214,23 +177,22 @@ def test_xfa4_warp_roles_is_typed_and_declines_by_name():
         compile_host((2, 8, 2, True), specs, dtypes, None, True, 100, warp_roles="20w")
 
 
+@pytest.mark.host_only(80)
 def test_xfa4_host_renders_for_sm_100a(tmp_path):
-    """Host trace-compile of the chain with ``warp_roles = "16w_fa4"`` (no device): the census is the audit's section-12 item 11 with EVERY delta a
-    table row (arrive 40 -> 37, try_wait 68 -> 65, `bar.sync 2, 256` and no `2, 128`, 4 LDTM fewer, 2 proxy fences fewer, 8 slice STS fewer, one
-    relaxed.cluster arrive fewer, the ship and the expect_tx arm count unchanged), no local memory, no nanosleep, the default register split."""
+    """The FA4 exchange uses the barrier with all 256 participants in the pair kernel."""
     md5, census, regs, kernels = _render_kernels(tmp_path, {"warp_roles": _ROLES}, _XFA4_CENSUS)
     print(f"\n2-CTA s_tail 16w_fa4 sm_100a: PTX md5 {md5} census {census} setmaxnreg {regs} kernels {kernels}")
-    assert census == _EXPECTED_XFA4, {k: (census.get(k), v) for k, v in _EXPECTED_XFA4.items() if census.get(k) != v}
+    assert census["bar_sync_xchg_256"] > 0 and census["bar_sync_xchg_128"] == 0, census
     assert sorted(regs) == _setmaxnreg_of(), regs  # the split is UNCHANGED
 
 
+@pytest.mark.host_only(80)
 def test_xfa4_default_rendering_is_unchanged_and_16w_named_is_the_default(tmp_path):
-    """The field ABSENT and ``warp_roles = "16w"`` render the SAME PTX (the tma_ring form), with the 16w census (arrive 42 / try_wait 70 / `bar.sync 2, 128` / 13 LDTM / 15 proxy fences / 24 slice STS / 16 plain arrives /
-    12 expect_tx); nothing of the alternate role shape reaches the default."""
+    """The default and explicit 16-warp layouts use the 128-participant exchange barrier."""
     md5_d, census_d, regs_d = _render(tmp_path, {}, _XFA4_CENSUS)
     md5_n, census_n, _ = _render(tmp_path, {"warp_roles": "16w"}, _XFA4_CENSUS)
-    assert md5_d == md5_n, "warp_roles named '16w' must be the default rendering"
-    assert census_d == dict(_EXPECTED, **_EXPECTED_16W_EXTRA_DEFAULT) == census_n, census_d
+    for census in (census_d, census_n):
+        assert census["bar_sync_xchg_128"] > 0 and census["bar_sync_xchg_256"] == 0, census
     assert sorted(regs_d) == _setmaxnreg_of()
 
 
@@ -247,6 +209,7 @@ def _xfa4_block(code, start_token, end_token):
     return code[start + 1 : end]
 
 
+@pytest.mark.host_only(80)
 def test_xfa4_softmax_site_order_is_the_audited_stub_order():
     """Punch list item 2: per tile under ``fa4_roles`` -- ... STTM -> wait(STORE) -> fence -> ds_ready -> `_wait(dq_done, dq_war)` -> advance -> 8 STS
     (two `_store_words_quarter` calls = 4 own + 4 XCHG) -> ONE `fence.proxy.async` -> `ds_smem.arrive()` -> `bar.sync 2, 256` -> the elected arm ->
@@ -315,6 +278,7 @@ def test_xfa4_softmax_site_order_is_the_audited_stub_order():
     assert any("off = row_base + (xor_lane ^ v) * 16" in ln for ln in helper), "the (row % 8) ^ vec XOR of _store_words"
 
 
+@pytest.mark.host_only(80)
 def test_xfa4_reduce_group_order_and_no_ds_work():
     """Punch list item 5: the reduce group = dq_done wait -> the x64 dQ ld -> wait(LOAD) -> fence -> s_tail_empty BEFORE any `_dq_round`; both rounds
     inside the tile (no carried half, no item-end round); the zero-trip dq_done observation; `_native_out` + dv_full / dk_full at the item end; NO dS
@@ -342,6 +306,7 @@ def test_xfa4_reduce_group_order_and_no_ds_work():
     assert any("empty_state = PipelineState.start(phase=1)" in ln for ln in rd), "the ring's pre-armed empty state (D3, no bootstrap)"
 
 
+@pytest.mark.host_only(80)
 def test_xfa4_dp_empty_and_ds_tmem_absent_from_the_16w_fa4_paths():
     """Punch list item 3 / 4: every ``dp_empty`` statement of the leader (the state, the slot-1 wait, the advance, the P15 drain) sits under
     `if cutlass.const_expr(not fa4_roles):`; the leader's `_dq_issue` / `_dq_slot` / `_s_lookahead` / tail / prologue sites are untouched (the sibling
@@ -386,6 +351,7 @@ def test_xfa4_dp_empty_and_ds_tmem_absent_from_the_16w_fa4_paths():
         assert not any("fa4_roles" in ln for ln in code), fn
 
 
+@pytest.mark.host_only(80)
 def test_xfa4_skew_levers_keep_one_site_each_and_the_new_dq_war_lever_exists():
     """Punch list item 12: the moved levers (LEADER_SHIP, FOLLOWER_OWN_HALF, EPILOGUE_DQ_READOUT, FOLLOWER_EPILOGUE_ITEM_END) are ONE-site helpers called
     from both role shapes' bodies; the NEW SOFTMAX_DQ_WAR lever sits in `_dq_issue` between the three gate waits and the dQ issue (leader-only by

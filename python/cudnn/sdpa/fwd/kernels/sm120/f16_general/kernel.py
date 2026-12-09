@@ -118,7 +118,7 @@ _compile_prepared_host = _prepared_host.compile_host
 PREPARED_KV_TAIL_NATIVE = True
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
-validate_params(PARAMS, allow_paged=True)
+validate_params(PARAMS, allow_paged=True, allow_paged_thd=True)
 _host = _paged_host if PARAMS.page_size else _dense_host
 
 STORAGE_DTYPE = {DTYPE_FP16: cutlass.Float16, DTYPE_BF16: cutlass.BFloat16}[PARAMS.dtype_qkv]
@@ -997,11 +997,16 @@ class SM120FusedMultiHeadAttentionForward:
         o_row_base = q_row_base
         stats_row_base = q_row_base
         v_row_base = kv_row_base
+        if cutlass.const_expr(self.page_size > 0):
+            # Paged K/V rows are sequence-local: the block table addresses them.
+            kv_row_base = cutlass.Int32(0)
+            v_row_base = cutlass.Int32(0)
         if cutlass.const_expr(thd_origin_specs is not None):
             # Prefixes above own lengths/work scheduling; offsets own addresses.
             q_row_base = thd_row_origin(thd_origins, thd_origin_specs, 0, batch_idx, q.stride[1], q_row_base)
-            kv_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 1, batch_idx, k.stride[1], kv_row_base))
-            v_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 2, batch_idx, v.stride[1], v_row_base))
+            if cutlass.const_expr(self.page_size == 0):
+                kv_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 1, batch_idx, k.stride[1], kv_row_base))
+                v_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 2, batch_idx, v.stride[1], v_row_base))
             o_row_base = thd_row_origin(thd_origins, thd_origin_specs, 3, batch_idx, o.stride[1], o_row_base)
             if cutlass.const_expr(lse is not None and not self.thd_lse_padded):
                 stats_stride = lse.stride[1] if cutlass.const_expr(self.thd_lse_head_major) else lse.stride[0]
@@ -1085,7 +1090,7 @@ class SM120FusedMultiHeadAttentionForward:
             # K/V load (including the first) must apply both, or batch >= 1
             # reads the wrong packed rows.
             tma_batch_idx = batch_idx
-            if cutlass.const_expr(self.thd_varlen):
+            if cutlass.const_expr(self.thd_varlen and self.page_size == 0):
                 tma_batch_idx = cutlass.Int32(0)
 
             # The attention loop walks K/V tiles right-to-left so causal and
@@ -2003,7 +2008,7 @@ def compile(  # noqa: A001
     if not prepared or any(st is not None for st in (q_stride, k_stride, v_stride, o_stride)):
         raise ValueError("SM120 tensor compilation was retired; bind runtime strides through the prepared pointer entry")
     if PARAMS.page_size and not paged_head_dims_supported(d_qk, d_v):
-        raise NotImplementedError("SM120 paged KV requires head dims divisible by 8 through 128")
+        raise NotImplementedError("SM120 paged KV requires head dims divisible by 8 through 256")
     if bias_dtype is not None and (
         (d_qk, d_v) != (128, 128) or PARAMS.thd_varlen or PARAMS.page_size or PARAMS.pack_gqa or PARAMS.split_kv != 1 or thd_origin_specs is not None
     ):

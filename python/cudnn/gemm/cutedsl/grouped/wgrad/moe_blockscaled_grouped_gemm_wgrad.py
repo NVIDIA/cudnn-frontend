@@ -1711,7 +1711,7 @@ class BlockScaledMoEGroupedGemmWgradKernel:
                     c_buffer = (num_prev_subtiles + subtile_idx) % self.num_c_stage
                     cute.copy(tiled_copy_r2s, tRS_rC, tRS_sC[(None, None, None, c_buffer)])
                     cute.arch.fence_proxy("async.shared", space="cta")
-                    named_barrier_sync_unaligned(epilog_sync_barrier.barrier_id, epilog_sync_barrier.num_threads)
+                    epilog_sync_barrier.arrive_and_wait()
 
                     if warp_idx == self.epilogue_warp_id[0]:
                         # An empty expert overwrites with zero, but accumulation
@@ -1725,7 +1725,7 @@ class BlockScaledMoEGroupedGemmWgradKernel:
                             )
                         c_pipeline.producer_commit()
                         c_pipeline.producer_acquire()
-                    named_barrier_sync_unaligned(epilog_sync_barrier.barrier_id, epilog_sync_barrier.num_threads)
+                    epilog_sync_barrier.arrive_and_wait()
 
                 if cutlass.const_expr(not self.overlapping_accum):
                     if k_tile_cnt > 0:
@@ -1748,7 +1748,7 @@ class BlockScaledMoEGroupedGemmWgradKernel:
             c_pipeline.producer_tail()
 
             tmem.relinquish_alloc_permit()
-            named_barrier_sync_unaligned(epilog_sync_barrier.barrier_id, epilog_sync_barrier.num_threads)
+            epilog_sync_barrier.arrive_and_wait()
             tmem.free(acc_tmem_ptr)
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)

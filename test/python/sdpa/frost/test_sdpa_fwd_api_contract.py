@@ -83,6 +83,7 @@ def test_pv_bf16_rejects_unsupported_architectures(monkeypatch, api_cls, device_
         api.check_support()
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_d192_hybrid_elides_pv_scale_factor_storage_and_transactions():
     """The hybrid D192 specialization must compile out unused P/V SF traffic."""
@@ -139,6 +140,9 @@ def test_mxfp8_omitted_scale_o_is_compiled_out_not_a_cached_dummy(monkeypatch):
         "cluster_reduce",
         "batch_invariant",
         "o_scale",
+        "sample_key_mask",
+        "nvfp4_v_sf_swizzled",
+        "kv_scale_th",
     ], params[j + 2 :]
     assert inspect.signature(SdpaFwdDsl.__init__).parameters["o_scale"].default is False
 

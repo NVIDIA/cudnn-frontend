@@ -77,6 +77,34 @@ def _stride_order(dim: tuple, stride: tuple) -> tuple:
 
 
 @dataclass(frozen=True)
+class NormEpilogue:
+    """The nodes a forward LayerNorm/RMSNorm graph applies to Y: a pointwise ``mul`` or ``div`` of Y by a second tensor,
+    then a ``block_scale_quantize`` of the result, either one alone, or both in that order.
+
+    ``factor_op`` (``"mul"``, ``"div"`` or None) is the pointwise node's mode and ``factor_t`` its other operand (the
+    divisor of a ``div``, whose numerator is Y), or with ``factor_reciprocal`` the input of the pointwise
+    ``reciprocal`` node whose output ``reciprocal_t`` that operand is; ``scaled_t`` is the mul's or div's output. ``block_size`` is set when a
+    ``block_scale_quantize`` ends the chain, with its ``axis`` and ``transpose`` attributes as declared (None and False
+    when unset), its ``group_offset_t`` and ``global_scale_t`` inputs and its ``sf_t`` scale output. ``q_t`` is the
+    chain's last data output: the quantize's Y, else the pointwise output. Y itself may be virtual or also a graph
+    output (``NormGraphFacts.y_t``).
+    """
+
+    factor_op: Optional[str] = None
+    factor_t: Any = None
+    factor_reciprocal: bool = False
+    reciprocal_t: Any = None
+    scaled_t: Any = None
+    block_size: Optional[int] = None
+    axis: Optional[int] = None
+    transpose: bool = False
+    group_offset_t: Any = None
+    global_scale_t: Any = None
+    sf_t: Any = None
+    q_t: Any = None
+
+
+@dataclass(frozen=True)
 class NormGraphFacts:
     """What a single-norm graph asks for. Pure description — no support judgment.
 
@@ -115,6 +143,8 @@ class NormGraphFacts:
     # A pointwise add whose output is X (a residual add): its two operands, in node order. X is then the add's output
     # and the norm normalizes it as stored, in X's dtype.
     x_addends: tuple = ()
+    # Nodes after Y in a forward LayerNorm/RMSNorm graph (a scale and a quantization of Y), or None.
+    y_epilogue: Optional[NormEpilogue] = None
 
     @property
     def extended_affine(self):
@@ -164,6 +194,11 @@ def rowwise_axes_mismatch(facts: NormGraphFacts) -> Optional[str]:
     return None
 
 
+#: Nodes of a norm graph at most: the norm, a pointwise add before it, and an epilogue after Y of a scale (with the
+#: reciprocal it may take) and a quantize.
+_MAX_NODES = 5
+
+
 def _norm_node(graph: "cudnn.pygraph") -> Optional[Any]:
     """The graph's sole norm node, or None if the graph is anything else."""
     try:
@@ -171,7 +206,7 @@ def _norm_node(graph: "cudnn.pygraph") -> Optional[Any]:
     except Exception:  # noqa: BLE001 — non-IR graph objects
         return None
     norms = [node for node in nodes if _node_variant(node) is not None]
-    if len(norms) != 1 or len(nodes) > 2:
+    if len(norms) != 1 or len(nodes) > _MAX_NODES:
         return None
     return norms[0]
 
@@ -370,9 +405,97 @@ def _extract_facts(node: Any) -> NormGraphFacts:
     )
 
 
+def _consumers(nodes: list, tensor: Any) -> list:
+    """The nodes of ``nodes`` that read ``tensor`` (none for a missing tensor)."""
+    if tensor is None:
+        return []
+    return [n for n in nodes if any(t is tensor for t in (getattr(n, "inputs", {}) or {}).values())]
+
+
+def _producers(nodes: list, tensor: Any) -> list:
+    """The nodes of ``nodes`` that write ``tensor``."""
+    return [n for n in nodes if any(t is tensor for t in (getattr(n, "outputs", {}) or {}).values())]
+
+
+def _pointwise_mode(node: Any) -> Optional[str]:
+    """The lower-cased mode of a pointwise node, or None for any other node."""
+    if _node_type_name(node) != "POINTWISE":
+        return None
+    mode = getattr(node, "params", {}).get("mode")
+    return str(getattr(mode, "name", mode)).lower()
+
+
+def _epilogue(facts: NormGraphFacts, nodes: list, norm: Any) -> tuple:
+    """``(epilogue, rest)``: the :class:`NormEpilogue` that the nodes reading Y form and the nodes left over, ``(None,
+    nodes)`` when no node reads Y, or ``(None, None)`` when nodes read Y without forming an epilogue. ``nodes`` are the
+    graph's nodes but the ``norm`` node; the scale the epilogue applies (or the tensor its reciprocal is taken of) and
+    the quantize's global scale are tensors no node produces, the norm's own outputs included."""
+    after = _consumers(nodes, facts.y_t)
+    if not after:
+        return None, nodes
+    if facts.phase != "fprop" or facts.variant not in (NormVariant.LAYER_NORM, NormVariant.RMS_NORM) or len(after) != 1:
+        return None, None
+    first = node = after[0]
+    reciprocal = None
+    fields: dict = {}
+    mode = _pointwise_mode(first)
+    if mode in ("mul", "div"):
+        operands = list(first.inputs.values())
+        outputs = list(first.outputs.values())
+        if len(operands) != 2 or len(outputs) != 1 or getattr(first, "compute_data_type", None) not in (None, cudnn.data_type.FLOAT):
+            return None, None
+        if (mode == "div" and operands[0] is not facts.y_t) or all(t is facts.y_t for t in operands):
+            return None, None
+        factor = operands[1] if operands[0] is facts.y_t else operands[0]
+        fields.update(factor_op=mode, factor_t=factor, scaled_t=outputs[0], q_t=outputs[0])
+        # The factor may be computed in the graph as the reciprocal of a tensor, which then joins the epilogue.
+        producers = _producers([norm, *nodes], factor)
+        if producers:
+            source = producers[0]
+            inputs = list(source.inputs.values())
+            if len(producers) != 1 or _pointwise_mode(source) != "reciprocal" or len(inputs) != 1 or len(_consumers(nodes, factor)) != 1:
+                return None, None
+            if _producers([norm, *nodes], inputs[0]):
+                return None, None
+            if getattr(source, "compute_data_type", None) not in (None, cudnn.data_type.FLOAT):
+                return None, None
+            fields.update(factor_t=inputs[0], factor_reciprocal=True, reciprocal_t=factor)
+            reciprocal = source
+        rest = _consumers(nodes, outputs[0])
+        if len(rest) > 1:
+            return None, None
+        node = rest[0] if rest else None
+    if node is not None:
+        if _node_type_name(node) != "BLOCK_SCALE_QUANTIZE" or getattr(node, "compute_data_type", None) not in (None, cudnn.data_type.FLOAT):
+            return None, None
+        params = dict(getattr(node, "params", {}) or {})
+        outputs = dict(getattr(node, "outputs", {}) or {})
+        q, sf = _port(outputs, "Y"), _port(outputs, "scale")
+        if q is None or sf is None or _consumers(nodes, q) or _consumers(nodes, sf):
+            return None, None
+        global_scale = _port(dict(node.inputs), "global_scale")
+        if global_scale is not None and _producers([norm, *nodes], global_scale):
+            return None, None
+        axis = params.get("axis")
+        fields.update(
+            block_size=int(params.get("block_size") or 0),
+            axis=None if axis is None else int(axis),
+            transpose=bool(params.get("transpose", False)),
+            group_offset_t=_port(dict(node.inputs), "group_offset"),
+            global_scale_t=global_scale,
+            sf_t=sf,
+            q_t=q,
+        )
+    chain = (first, node, reciprocal)
+    return NormEpilogue(**fields), [n for n in nodes if not any(n is c for c in chain)]
+
+
 def _analyze(graph: "cudnn.pygraph") -> Optional[NormGraphFacts]:
-    """Describe a norm and its optional add prologue: a scalar add into the scale (a scale of ``1 + gamma``), or, in
-    a forward graph, an add of two tensors into X (a residual add, see ``NormGraphFacts.x_addends``).
+    """Describe a norm, its optional add prologue and its optional epilogue.
+
+    The prologue is a scalar add into the scale (a scale of ``1 + gamma``), or, in a forward graph, an add of two
+    tensors into X (a residual add, see ``NormGraphFacts.x_addends``). The epilogue, in a forward LayerNorm/RMSNorm
+    graph, scales or quantizes Y (see :class:`NormEpilogue`).
 
     Mutable graphs are analyzed afresh. The graph lifecycle caches facts after
     freezing the declaration, alongside the other engine families.
@@ -383,9 +506,17 @@ def _analyze(graph: "cudnn.pygraph") -> Optional[NormGraphFacts]:
     facts = _extract_facts(node)
     if facts.invalid or len(graph.nodes) == 1:
         return facts
-    add = next(n for n in graph.nodes if n is not node)
-    mode = getattr(add, "params", {}).get("mode")
-    if _node_type_name(add) != "POINTWISE" or str(getattr(mode, "name", mode)).lower() != "add":
+    epilogue, others = _epilogue(facts, [n for n in graph.nodes if n is not node], node)
+    if others is None or len(others) > 1:
+        return None
+    if epilogue is not None:
+        facts = replace(facts, y_epilogue=epilogue)
+    return _prologue(facts, others[0]) if others else facts
+
+
+def _prologue(facts: NormGraphFacts, add: Any) -> Optional[NormGraphFacts]:
+    """``facts`` with the add before the norm described, or None if ``add`` is no add the facts describe."""
+    if _pointwise_mode(add) != "add":
         return None
     if facts.variant not in (NormVariant.LAYER_NORM, NormVariant.RMS_NORM) and not (facts.variant == NormVariant.INSTANCE_NORM and facts.adaptive):
         return None

@@ -111,6 +111,8 @@ def dot_do_o_kernel(
 ):
     if cutlass.const_expr(use_pdl):
         cute.arch.griddepcontrol_launch_dependents()
+        # Before any global access: O / dO are the predecessor's output and delta may still be read by it.
+        cute.arch.griddepcontrol_wait()
     # Per-tensor FP8 O / dO: the row sum is of the RAW fp8 codes, so delta's true
     # value is the product with the two descales -- read once per thread from the
     # device scalars (never folded on the host).  None (the half chains) traces no
@@ -252,9 +254,6 @@ def dot_do_o_kernel(
                     (delta_ptr + delta_base + row).store(acc)
             else:
                 (delta_ptr + delta_base + row).store(acc)
-
-    if cutlass.const_expr(use_pdl):
-        cute.arch.griddepcontrol_wait()
 
     if cutlass.const_expr(dq_accum is not None):
         zero_rows_per_pass = 32 if cutlass.const_expr(D_QK == 32) else 16

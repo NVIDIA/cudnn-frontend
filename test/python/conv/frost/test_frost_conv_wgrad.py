@@ -454,6 +454,7 @@ def test_frost_wgrad_binding_rejection(monkeypatch, role, field):
 
 @requires_dense_cutedsl
 @requires_wgrad_gpu
+@pytest.mark.host_only(100)
 def test_frost_wgrad_release_rendering(tmp_path):
     # Compile in a fresh process so the dump options precede the DSL import.
     source = "import cudnn\n" f"assert cudnn.__file__ == {cudnn.__file__!r}\n" "from cudnn.conv.frost.templates.sm100_conv_wgrad import compile\n" "compile()\n"

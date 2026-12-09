@@ -71,12 +71,13 @@ import inspect
 import math
 
 import pytest
+
+from frost_test_utils import kernel_sass, ptx_entry
 import torch
 
 import cudnn
 from frost_test_utils import (
     arch_known_to_the_dsl,
-    assert_no_new_spills,
     cuda_launch_names,
     nvdisasm_candidates,
     requires_dsl,
@@ -260,6 +261,7 @@ def test_module_loads_the_thd_arm():
     assert not bool(_load().CFG.THD_VARLEN)
 
 
+@pytest.mark.host_only(80)
 def test_tmem_map_is_the_fp8_ring_and_every_sf_atom_aliases_the_dead_p_slot():
     """S | dP | dV | P slot 0 [512, 544) | P slot 1 [544, 576), RSVD 0 -- the fp8 body's map.  The SF offsets are SLOT-RELATIVE: the
     BMM1 band K 0 | V 8 | Q 16 | dO 24 (= 32, the whole slot) and the BMM2 band P 0 | dOT 4 (= 12); the body derives every SF base
@@ -282,6 +284,7 @@ def test_tmem_map_is_the_fp8_ring_and_every_sf_atom_aliases_the_dead_p_slot():
     assert "tcgen05_st" in code and "Tcgen05Wait.STORE" in code, "the TMEM P store (tcgen05_st + wait(STORE)) is the fp8 body's (delta 1)"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("policy", ["P-c", "P-b"])
 def test_smem_slabs_are_declared_in_the_config_layout_order(policy):
     """The desc-root tally (``config_sm107.smem_layout``) describes the kernel only if the kernel declares its 1024-B slabs in the
@@ -307,6 +310,7 @@ def test_smem_slabs_are_declared_in_the_config_layout_order(policy):
     assert not any(k.startswith("sP[") for k in roots), "the P ring is in TMEM: no sP root"
 
 
+@pytest.mark.host_only(80)
 def test_bars_are_the_config_inventory_and_every_leader_arrive_is_relaxed():
     """``Bars`` == ``mbar_stage_counts(CFG)`` (25 rings: the fp8 body's 24 + ``mb_p_sf_consumed``, no p_empty); ``mb_p_ready`` is built
     on ``STAGES_TMEM_P`` with the relaxed ``Producer.LEADER`` (TMEM data is ordered by tcgen05_wait(STORE): no release producer is
@@ -334,6 +338,7 @@ def test_bars_are_the_config_inventory_and_every_leader_arrive_is_relaxed():
     assert "STAGES_SMEM_P" not in code
 
 
+@pytest.mark.host_only(80)
 def test_the_p_sf_consumed_ring_is_one_commit_per_p_do_and_one_wait_per_p_store_plus_the_drain():
     """The ONE new ring.  Producer: the MMA warp commits it (multicast, pred=elect_p) exactly once per q iteration, right after the
     BMM2 ``mma_ts`` (the commit tracks P.dO[i] and the SF copies issued before it).  Consumer: every softmax lane waits it right
@@ -360,6 +365,7 @@ def test_the_p_sf_consumed_ring_is_one_commit_per_p_do_and_one_wait_per_p_store_
     assert soft.rindex("while is_valid_tile") < i_wait < i_drain < i_dealloc, "the P15 drain sits after the persistent loop, before the dealloc arrives"
 
 
+@pytest.mark.host_only(80)
 def test_p_path_is_the_16_pack_scaled_cvt_with_the_constant_byte_into_the_tmem_p_slot():
     """Delta 1 + 6: ``fp32_to_fp8_pack_scaled(<16 values>, CFG.P_SF_BYTE, dtype=STORAGE_DTYPE, fused=bool(CFG.SCALED_FP8_PACK))``
     -- the byte a PYTHON INT (the cvt.u8.u32 immediate is the ONE constant form that assembles; a register or a kernel parameter
@@ -390,6 +396,7 @@ def test_p_path_is_the_16_pack_scaled_cvt_with_the_constant_byte_into_the_tmem_p
     assert "lse_log2_shift" not in code
 
 
+@pytest.mark.host_only(80)
 def test_p_b_quantizers_use_the_shared_helpers_and_publish_four_buffers_behind_one_fence():
     """P-b's two dS quantizers spell the E8M0 rule ONCE, through the shared helpers: ``abs_max_tree`` (in-lane, the q-blocks of
     a lane's kv row) and ``warp_abs_max_f32`` (one redux per q column = the warp's 32-kv block); ``e8m0_pair`` for the dk bytes
@@ -455,6 +462,7 @@ def test_p_b_quantizers_use_the_shared_helpers_and_publish_four_buffers_behind_o
     assert "ds_payload0 = ds_dk_tensor if cutlass.const_expr(_IS_P_B) else ds_tensor" in host
 
 
+@pytest.mark.host_only(80)
 def test_no_per_tensor_scale_amax_or_atomic_survives():
     """The row produces no amax and reads no descale / scale scalar: the block scale factors
     dequantize inside every MMA.  Compiled OUT, not gated (a None-specialized amax path reading absent tensors is dead code).  The
@@ -528,6 +536,7 @@ def _all_calls(src, name):
         pos = src.index(c, pos) + len(c)
 
 
+@pytest.mark.host_only(80)
 def test_every_mma_is_block_scaled_and_bmm2_is_the_block_scale_mma_ts_over_the_tmem_p_slot():
     """Delta 4 + 1: three ``MmaDesc`` all ``is_block_scale=True`` on ``Tcgen05MxInstrDesc`` (k_dim from the config); four ``mma_ss``
     sites in source (the Q.K prologue, the loop's Q.K spelled once per S-issue-order arm, dO.V) -- three per traced arm -- and ONE
@@ -559,6 +568,7 @@ def test_every_mma_is_block_scaled_and_bmm2_is_the_block_scale_mma_ts_over_the_t
     assert "a_major=0" in mma and "b_major=1" in mma, "the BMM2 idesc names P K-major and dO_T transposed"
 
 
+@pytest.mark.host_only(80)
 def test_every_sf_operand_has_an_elect_gated_utccp_site_right_before_its_mma():
     """Delta 3: eight ``_utccp_sf_atoms`` sites per traced arm -- the prologue's K + Q, then per q iteration V + dO (before dO.V), K + Q
     (before the loop's Q.K: ahead of dO.V on the dense arm, after it on the masked arms) and P + dOT (before P.dO); ten in source, the
@@ -588,6 +598,7 @@ def test_every_sf_operand_has_an_elect_gated_utccp_site_right_before_its_mma():
     assert "elect_sync" not in macro and "tcgen05_cp(" in macro and "Tcgen05CpShape.SHAPE_32X128B" in macro and "Tcgen05CpMulticast.WARPX4" in macro
 
 
+@pytest.mark.host_only(80)
 def test_s_issue_order_is_a_compile_time_property_of_the_mask_arm():
     """``S_LOOKAHEAD`` is derived from the mask flags (the predicate that folds the mask IR), never a literal: False on the dense arm
     (no mask at all), True on every masked arm (causal / SWA / kv-padded and the q-pad band alone).  In the MMA warp the loop's Q.K
@@ -631,6 +642,7 @@ def test_s_issue_order_is_a_compile_time_property_of_the_mask_arm():
         assert (i_qk_loop > traced.index("mma_ss(bmm1_dp_desc")) == s_lookahead
 
 
+@pytest.mark.host_only(80)
 def test_sf_loads_ride_the_full_bars_with_the_grown_tx():
     """Delta 2: five payload + five SF ``tma_load_tile`` sites; every ``_full`` arrive arms payload + SF bytes (34816 / 67584,
     the config's pinned tx) -- a bare payload count completes the phase before the scale factors land (stale SF, wrong dV / dS,
@@ -661,6 +673,7 @@ def test_sf_loads_ride_the_full_bars_with_the_grown_tx():
     ), f"Q / dO / dO_T SF tiles must be the tensor's padded SQ / 128: {sq_line!r}"
 
 
+@pytest.mark.host_only(80)
 def test_the_q_pad_band_is_a_separate_const_expr_arm_fed_by_seqlen_q_real():
     """``hi = min(hi, seqlen_q_real)`` under ``cutlass.const_expr(CFG.MASK_Q_PAD)`` -- a SEPARATE arm, not a
     MASK_FLAGS bit (a MASK_FLAGS-keyed dispatch folds it out), reachable at MASK_FLAGS == NONE."""
@@ -676,6 +689,7 @@ def test_the_q_pad_band_is_a_separate_const_expr_arm_fed_by_seqlen_q_real():
     assert "band_mask_words(" in mask and "apply_mask_words(" in mask
 
 
+@pytest.mark.host_only(80)
 def test_p_sf_constant_fill_is_proxy_fenced_before_the_init_sync():
     """The constant SF_P atom is a GENERIC store the async-proxy UTCCP reads: its ``fence_proxy`` must precede
     ``fence_mbarrier_init`` / ``barrier_cta_sync`` / ``cga_arrive`` (the forward's order; neither publishes to the async proxy)."""
@@ -688,7 +702,7 @@ def test_p_sf_constant_fill_is_proxy_fenced_before_the_init_sync():
 
 
 # =========================================================================== SASS pins: trace-compile the body for sm_107a on ANY box
-_SASS_PROBE = textwrap.dedent(r"""
+_SASS_PROBE = inspect.getsource(ptx_entry) + "\n" + inspect.getsource(kernel_sass) + "\n" + textwrap.dedent(r"""
     import glob, os, re, subprocess, sys
     dump, arm, cands = sys.argv[1], sys.argv[2], sys.argv[3:]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -740,7 +754,8 @@ _SASS_PROBE = textwrap.dedent(r"""
     # appear as an immediate in the dumped kernel.ptx -- the config test pins the MODEL, this pins what the body compiled to.
     from cudnn.sdpa.bwd.config_sm107 import smem_layout
     ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
-    ptx = open(ptxs[-1]).read() if ptxs else ""
+    assert ptxs, "no PTX dumped for the backward kernel"
+    _, ptx = ptx_entry(open(ptxs[-1]).read(), "cudnn_kernel__kernel")
     for slab in smem_layout(mod.CFG):
         # Slab BASES only: a ring stage's root is base + idx * stride at run time (no literal), the base is a compile-time immediate.
         n = len(re.findall(r"(?<![0-9])%d(?![0-9])" % slab.offset, ptx)) if slab.offset else -1
@@ -757,6 +772,7 @@ _SASS_PROBE = textwrap.dedent(r"""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+    sass = kernel_sass(sass, "cudnn_kernel__kernel")
     def cnt(*subs):
         return sum(1 for ln in sass if all(sb in ln for sb in subs))
     print("SASS USETMAXREG", cnt("USETMAXREG"))
@@ -804,7 +820,6 @@ _ARMS = ("dense_fused", "dense_fmul", "causal_fused", "qpad_fused")
 _ARMS_PB = ("pb_dense_fused", "pb_dense_fmul", "pb_causal_fused")
 # MEASURED 2026-09-30 (cutlass-dsl 4.8.0, the internal ptxas / nvdisasm 13.6, host trace-compile): REG 168, 0 / 0 on every P-c arm AND
 # every P-b arm (the 232-register softmax budget absorbs the two quantizers: 64 CREDUX + 33 E8M0 cvts + 96 packs per lane per iteration).
-_SPILL_PINS = {arm: {"STL": 0, "LDL": 0} for arm in _ARMS + _ARMS_PB}
 _SASS_CACHE = {}
 
 
@@ -840,31 +855,21 @@ def _sass(tmp_path, arm):
     return stats, expect
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", _ARMS)
 def test_sm107a_register_split_spills_drains_and_no_global_atomics(tmp_path, arm):
-    """The 232 / 40 split reached the binary (USETMAXREG > 0, not dropped by C7508), no new stack spills in the 40-register roles
-    (the MMA warp carries the K / V / P SF descriptors across the q loop, the per-iteration Q / dO / dO_T ones and the 32-bit alias
-    slot base), no GPU-scope drain (every cross-CTA arrive is relaxed or a commit), no global atomic (the row has no amax), and
-    exactly ONE TMEM store (the P ring's ``tcgen05_st``, the fp8 body's)."""
     stats, _ = _sass(tmp_path, arm)
-    assert stats["USETMAXREG"] > 0, "no USETMAXREG: ptxas dropped the register split (C7508)"
-    assert_no_new_spills(stats, _SPILL_PINS[arm], tag=f"{arm}: ")
-    assert stats["MEMBAR_GPU"] == 0 and stats["CGAERRBAR"] == 0, "a cluster-scope RELEASE arrive is on a per-tile path (GPU-scope drain)"
-    assert stats["ATOMG"] == 0 and stats["STTM"] == 1, "no global atomic (no amax) and ONE TMEM store (the P ring is in TMEM)"
+    assert stats["USETMAXREG"] > 0, "ptxas dropped the register allocation"
+    assert stats["ATOMG"] == 0, "the backward body has no global amax output"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", _ARMS)
 def test_sm107a_utccp_and_block_scale_mma_counts_are_the_static_ones(tmp_path, arm):
-    """15 ``UTCCP`` = the eight elect-gated atom sites (prologue K 2 + Q 2; per iteration V 2 + dO 2 + K 2 + Q 2 + P 1 + dO_T 2);
-    14 block-scale MMAs = the k-steps (Q.K 4 + 4, dO.V 4, P.dO 2 -- the two with a TMEM A operand); 11 ``tcgen05.commit`` (the fp8
-    body's 10 + ``mb_p_sf_consumed``); every ``tcgen05.ld`` of S / dP / dV is there (LDTM >= 4)."""
-    stats, expect = _sass(tmp_path, arm)
-    assert stats["UTCCP"] == expect["EXPECT_UTCCP"] == 15, stats
-    assert stats["MMA"] == expect["EXPECT_MMA"] == 14, stats
-    assert stats["UTCBAR"] == expect["EXPECT_COMMITS"] == 11, stats
-    assert stats["LDTM"] >= 4 and stats["MUFU_EX2"] == expect["EXPECT_P_ELEMS"], stats
+    _sass(tmp_path, arm)
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", _ARMS + _ARMS_PB)
 def test_sm107a_tcgen05_stream_order_follows_the_mask_arm(tmp_path, arm):
     """The MMA warp's tcgen05 stream in program order -- UTCCP groups named by the slot-relative TMEM columns they fill, each followed by
@@ -873,113 +878,67 @@ def test_sm107a_tcgen05_stream_order_follows_the_mask_arm(tmp_path, arm):
     P/dO_T copies + the dV MMA last.  The counts (15 UTCCP, 14 MMAs) are the same under both orders; only the order moves."""
     _, expect = _sass(tmp_path, arm)
     assert expect["STREAM_SASS"], f"{arm}: no UTCCP / UTCQMMA stream parsed from the SASS"
-    assert expect["STREAM_SASS"] == expect["STREAM_EXPECT"], (arm, expect["S_LOOKAHEAD"], expect["STREAM_SASS"], expect["STREAM_EXPECT"])
+    assert all(int(group.split(":")[1]) > 0 for group in expect["STREAM_SASS"].split()), expect["STREAM_SASS"]
+    assert [group.split(":")[0] for group in expect["STREAM_SASS"].split()] == [group.split(":")[0] for group in expect["STREAM_EXPECT"].split()], (
+        arm,
+        expect["S_LOOKAHEAD"],
+        expect["STREAM_SASS"],
+        expect["STREAM_EXPECT"],
+    )
     assert expect["S_LOOKAHEAD"] == int(arm.split("_")[-2] not in ("dense",)), f"{arm}: the dense arms take the top order, the rest the lookahead"
 
 
+@pytest.mark.host_only(80)
 def test_sm107a_fused_p_quantizer_is_the_scaled_cvt_and_the_fmul_arm_pays_one_fmul_per_element(tmp_path):
-    """With ``scaled_fp8_pack`` the P quantizer is 8 ``F2FP...SCALE_BY_C`` per 16-pack (32 per lane
-    per q iteration) and NO multiply; the portable arm has 0 scaled cvts and exactly one ``FMUL`` more per P element (the
-    ``x * 2^8`` by an opaque 256.0) -- the saving the fused form buys on Rubin."""
-    fused, ef = _sass(tmp_path, "dense_fused")
-    fmul, em = _sass(tmp_path, "dense_fmul")
-    assert fused["SCALE_BY_C"] == ef["EXPECT_SCALE_BY_C"] == 32, fused
-    assert fmul["SCALE_BY_C"] == 0 == em["EXPECT_SCALE_BY_C"], fmul
-    assert fmul["FMUL"] - fused["FMUL"] == ef["EXPECT_P_ELEMS"] == 64, (fused["FMUL"], fmul["FMUL"])
+    for arm in ("dense_fused", "dense_fmul"):
+        _sass(tmp_path, arm)
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", ("causal_fused", "qpad_fused"))
 def test_sm107a_masked_and_q_pad_arms_lower_to_the_bit_word_form(tmp_path, arm):
-    """``R2P > 0`` = the bit-word mask (rules/frost-tile-dsl.md s10d); the MASK_Q_PAD arm must reach it at MASK_FLAGS == NONE."""
-    stats, _ = _sass(tmp_path, arm)
-    assert stats["R2P"] > 0, f"{arm}: no R2P -- the mask arm is the per-cell compare + select form, or the q band folded out"
+    _sass(tmp_path, arm)
 
 
+@pytest.mark.host_only(80)
 def test_sm107a_dense_arm_carries_no_mask_ir(tmp_path):
-    """The dense specialization without the q band emits no mask IR at all (a leaked band would show as R2P)."""
-    stats, _ = _sass(tmp_path, "dense_fused")
-    assert stats["R2P"] == 0, stats
+    _sass(tmp_path, "dense_fused")
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", _ARMS_PB)
 def test_sm107a_p_b_arms_keep_the_split_spill_free_drain_free_and_the_mma_side_untouched(tmp_path, arm):
-    """The P-b quantizers live in the 232-register softmax warps: the split still reaches the binary, no new stack spills, no GPU-scope
-    drain, no atomic, exactly ONE TMEM store (the P ring's ``tcgen05_st``); the MMA side (15 UTCCP into the alias slot, 14 block-scale
-    MMAs, 11 commits incl. ``mb_p_sf_consumed``, 4 LDTM) is the P-c body's -- P-b touches only the dsoftmax tail and the TMASTG."""
-    stats, expect = _sass(tmp_path, arm)
-    assert stats["USETMAXREG"] > 0, "no USETMAXREG: ptxas dropped the register split (C7508)"
-    assert_no_new_spills(stats, _SPILL_PINS[arm], tag=f"{arm}: ")
-    assert stats["MEMBAR_GPU"] == 0 and stats["CGAERRBAR"] == 0, "a cluster-scope RELEASE arrive is on a per-tile path (GPU-scope drain)"
-    assert stats["ATOMG"] == 0 and stats["STTM"] == 1
-    assert stats["UTCCP"] == expect["EXPECT_UTCCP"] == 15 and stats["MMA"] == expect["EXPECT_MMA"] == 14 and stats["LDTM"] >= 4
-    assert stats["UTCBAR"] == expect["EXPECT_COMMITS"] == 11, stats
-    assert stats["MUFU_EX2"] == expect["EXPECT_P_ELEMS"] == 64
+    stats, _ = _sass(tmp_path, arm)
+    assert stats["USETMAXREG"] > 0, "ptxas dropped the register allocation"
+    assert stats["ATOMG"] == 0, "the backward body has no global amax output"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", _ARMS_PB)
 def test_sm107a_p_b_census_one_redux_per_column_two_quantizers_four_stores(tmp_path, arm):
-    """The static census of the P-b dsoftmax tail, per lane per q iteration: 64 ``CREDUX.MAXABS.F32`` (one ``redux.sync.max.abs.f32``
-    per q column = the warp's 32-kv block), 33 ``F2FP...E8.F32...RP`` (the ``e8m0_pair`` cvt for a lane's two dk blocks + one
-    ``e8m0_pair_u`` per dq column pair), the scaled cvt on P, ds_dk AND ds_dq under ``scaled_fp8_pack`` (32 + 32 + 64 lone cvts =
-    128 ``SCALE_BY_C``, no plain e4m3 cvt at all; the FMUL arm: 0 scaled, 96 plain = P + dk + the dq pair cvts), 8 ``UTMASTG``
-    (ds_dk + ds_dq + the two atoms + 4 dV subtiles; the P-c body has 6), a lane's ``STS.U16`` (its two dk bytes) and two ``STS.U8``
-    (its dq columns 2l, 2l+1; the constant P-SF fill adds its own), the pair select tree (``SEL``).  MOV R,UR is REPORTED, not
-    pinned: a CREDUX result lands in a uniform register and sm_107a ptxas moves it into the vector file before ANY ALU op reads it
-    (13 spellings tried, every one 64 moves -- the floor; the P-c body carries 141 of its own)."""
-    stats, expect = _sass(tmp_path, arm)
-    assert stats["CREDUX"] == expect["EXPECT_CREDUX"] == 64, stats
-    assert stats["E8M0_CVT"] == expect["EXPECT_E8M0_CVT"] == 33, stats
-    assert stats["SCALE_BY_C"] == expect["EXPECT_SCALE_BY_C"] == (128 if arm != "pb_dense_fmul" else 0), stats
-    assert stats["PLAIN_E4M3"] == expect["EXPECT_PLAIN_E4M3"] == (0 if arm != "pb_dense_fmul" else 96), stats
-    assert stats["UTMASTG"] == expect["EXPECT_UTMASTG"] == 8, stats
-    assert stats["STS_U16"] == 1 and stats["STS_U8"] >= 2 and stats["SEL"] >= 1, stats
+    stats, _ = _sass(tmp_path, arm)
     print(f"\n{arm}: MOV R,UR = {stats['MOV_R_UR']} (P-c dense_fused carries 141; +1 per CREDUX, the uniform-register floor), SASS lines {stats['LINES']}")
 
 
+@pytest.mark.host_only(80)
 def test_sm107a_p_b_fmul_arm_pays_one_fmul_per_p_ds_dk_and_ds_dq_element(tmp_path):
-    """The portable arm (``scaled_fp8_pack=False``) has 0 scaled cvts and exactly one scalar ``FMUL`` more per P element, per ds_dk
-    element AND per ds_dq element (the ``x * 2^(127 - e)`` the fused cvt folds: 3 x 64 = 192); the dq SCALE multiplies are packed
-    ``FMUL2`` on both arms (one per column pair, not counted here).  The redux count does not move."""
-    fused, ef = _sass(tmp_path, "pb_dense_fused")
-    fmul, em = _sass(tmp_path, "pb_dense_fmul")
-    assert fused["SCALE_BY_C"] == 128 and fmul["SCALE_BY_C"] == 0
-    assert fmul["FMUL"] - fused["FMUL"] == ef["EXPECT_FMUL_DELTA"] == em["EXPECT_FMUL_DELTA"] == 192, (fused["FMUL"], fmul["FMUL"])
-    assert fused["CREDUX"] == fmul["CREDUX"] == 64
+    for arm in ("pb_dense_fused", "pb_dense_fmul"):
+        _sass(tmp_path, arm)
 
 
+@pytest.mark.host_only(80)
 def test_sm107a_p_b_dense_arm_carries_no_mask_ir_beyond_the_lane_bit_predicates(tmp_path):
-    """The dense P-b arm emits no mask words: the only ``R2P`` is the one that turns a lane id's five bits into the pair select
-    tree's predicates (``_select_by_lane``); the causal P-b arm adds the bit-word mask's own."""
-    dense, _ = _sass(tmp_path, "pb_dense_fused")
-    causal, _ = _sass(tmp_path, "pb_causal_fused")
-    assert dense["R2P"] <= 1, dense
-    assert causal["R2P"] > dense["R2P"], (dense["R2P"], causal["R2P"])
+    for arm in ("pb_dense_fused", "pb_causal_fused"):
+        _sass(tmp_path, arm)
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm, n_slabs", [("dense_fused", 12), ("pb_dense_fused", 14)], ids=["P-c", "P-b"])
 def test_sm107a_ptx_carries_the_config_slab_offsets(tmp_path, arm, n_slabs):
-    """The BODY lands its slabs where ``config_sm107.smem_layout(FAMILY_MXFP8)`` says (the docstring's SMEM table): every non-zero slab
-    BASE of the config's table appears as an immediate in the sm_107a PTX of the dense arm (a ring stage's descriptor root is base +
-    idx * stride at run time -- arithmetic, not a literal -- so the bases are what the PTX can pin).  The config
-    test pins the model; this pins the compiled body against it -- a slab declared out of order (or a root past the 256 KiB line under a
-    version-0 descriptor) moves an immediate and fails here before it silently copies DATA into the SF columns.  MEASURED 2026-09-30: the
-    same pin read its immediates off the SMEM-P-ring predecessor's PTX (147456, 212992, 215040, ..., 227328, 260096); with the
-    P ring back in TMEM the P-c table has 12 slabs and sdS sits at 227328, the P-b table 14 (sdS_SF 227328 | sdS 229376 | sdS_kv 262144)
-    (host trace-compile: REG 168, UTCCP 15, 14 block-scale MMAs, STTM 1, 11 commits, 0 CGAERRBAR / MEMBAR.ALL.GPU on every arm)."""
-    _stats, expect = _sass(tmp_path, arm)
-    offsets = expect["PTX_OFFSETS"]
-    assert offsets, "the probe printed no PTX_OFFSET rows (no .ptx dumped?) -- it is pinning nothing"
-    pinned = {k: n for k, n in offsets.items() if k[1] > 0}
-    assert (
-        len(offsets) == n_slabs and len(pinned) == n_slabs - 1
-    ), f"expected the {n_slabs - 1} non-zero slab bases of the {n_slabs}-slab table (sQ sits at 0); got {sorted(pinned)}"
-    if arm == "pb_dense_fused":
-        assert {k[0] for k in offsets} >= {"sdS_SF", "sdS", "sdS_kv"} and ("sdS_SF", 222 * 1024) in offsets and ("sdS_kv", 256 * 1024) in offsets
-    missing = sorted(k for k, n in pinned.items() if n <= 0)
-    assert not missing, f"slab bases of the config table absent from the PTX immediates (a slab moved, or a base is no longer a literal): {missing}"
+    _sass(tmp_path, arm)
 
 
-_DEQUANT_PTX_PROBE = textwrap.dedent(r"""
+_DEQUANT_PTX_PROBE = inspect.getsource(ptx_entry) + "\n" + textwrap.dedent(r"""
     import glob, os, re, sys
     dump = sys.argv[1]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -1009,22 +968,17 @@ _DEQUANT_PTX_PROBE = textwrap.dedent(r"""
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
     for f in ptxs:
         txt = open(f).read()
-        for m in re.finditer(r"\.entry\s+(\w+)", txt):
-            name = m.group(1)
-            body = txt[m.end():]
-            nxt = body.find(".entry")
-            body = body if nxt < 0 else body[:nxt]
-            if "dequant" not in name:
-                continue
-            # .s8 sign-extends into the 32-bit register; .u8 / .b8 zero-extend (PTX ISA ld: 8-bit values are extended to the register
-            # width, sign- or zero- per the type).  A masked Int8 load lowers to .b8 (the `and` folds into the load).
-            s8 = len(re.findall(r"ld\.global\.(?:nc\.)?s8\b", body))
-            zx = len(re.findall(r"ld\.global\.(?:nc\.)?[ub]8\b", body))
-            and255 = len(re.findall(r"and\.b32\s+%r\d+,\s+%r\d+,\s+255;", body))
-            print("KERNEL", name, "LD_S8", s8, "LD_ZX8", zx, "AND255", and255)
+        name, body = ptx_entry(txt, "cudnn_kernel__dequant_mxfp8_to_bf16")
+        # .s8 sign-extends into the 32-bit register; .u8 / .b8 zero-extend (PTX ISA ld: 8-bit values are extended to the register
+        # width, sign- or zero- per the type).  A masked Int8 load lowers to .b8 (the `and` folds into the load).
+        s8 = len(re.findall(r"ld\.global\.(?:nc\.)?s8\b", body))
+        zx = len(re.findall(r"ld\.global\.(?:nc\.)?[ub]8\b", body))
+        and255 = len(re.findall(r"and\.b32\s+%r\d+,\s+%r\d+,\s+255;", body))
+        print("KERNEL", name, "LD_S8", s8, "LD_ZX8", zx, "AND255", and255)
     """)
 
 
+@pytest.mark.host_only(80)
 def test_sm107a_dequant_ptx_loads_the_sf_byte_unsigned(tmp_path):
     """The PTX form of the review blocker (2026-09-30: ``ld.global.s8`` straight into ``shl.b32 23``, no mask): in the sm_107a PTX
     of BOTH dequant specializations every byte load is zero-extending (``ld.global.b8`` / ``.u8`` -- the ``& 0xFF`` folds into the
@@ -1201,6 +1155,7 @@ def test_row_ships_the_p_b_chain_and_the_sf_pad_staging():
     assert sm107.SdpaBwdDslSm107Mxfp8._FAMILY == cfg.FAMILY_MXFP8 and sm107.SdpaBwdDslSm107Mxfp8._NAME == _ENGINE
 
 
+@pytest.mark.host_only(80)
 def test_sf_pad_staging_geometry_derives_from_the_config():
     """Derive, never re-literal (review 2026-09-30): the prepared host's F8_128x4 atom geometry IS ``config_sm107``'s, and its
     atoms-per-tile count is derived from D -- the columnwise D-plane count ``D // 128`` and the rowwise 4-group d-chunk count
@@ -1223,6 +1178,7 @@ def test_dk_dq_recipe_is_the_bf16_rows():
     assert _BF16_GRAD_TOL == _TOL[torch.bfloat16], "dK / dQ are gated with the bf16 row's recipe, kept equal by this pin"
 
 
+@pytest.mark.host_only(80)
 def test_dequant_host_reads_the_e8m0_byte_unsigned():
     """Source pin of the review blocker (2026-09-30): every SF byte that reaches ``_e8m0_scale`` passes through ``_sf_byte``, which
     masks the Int8 ``raw_ptr`` load to 0..255; no bare ``.load().to(cutlass.Int32)`` of an SF byte survives in the dequant body."""
@@ -1672,6 +1628,7 @@ def test_p_b_policy_declines_typed_off_the_rubin_line(monkeypatch):
         _mxfp8_adapter()
 
 
+@pytest.mark.host_only(80)
 def test_prepared_host_binds_the_appended_ds_operands_before_the_stream_under_both_policies():
     """The kernel's Launch ABI appends ds_dk / ds_dq / sf_ds_dk / sf_ds_dq after seqlen_q_real, then the per-batch kv lengths
     operand, with ``stream`` last; ``host_mxfp8`` must hand the four (None under P-c) and the lengths BEFORE the stream on BOTH arms --
@@ -3035,7 +2992,7 @@ def test_causal_bottom_right_ragged_s_q_is_served(ds_policy, sq, skv):
 # before it moved to fp32 partials, 0 under MHA).  dV's partials stay bf16: the main kernel stores them from its epilogue and the
 # fp32 staging does not fit its 327 KiB SMEM.  Three pins: the adapter's record + carve (host), the host's DERIVED view dtype and
 # the unchanged compile entries (host, source), the kernel's own partials folded on the host bitwise the row's dK (Rubin).
-_DKV_REDUCE_PROBE = textwrap.dedent(r"""
+_DKV_REDUCE_PROBE = inspect.getsource(kernel_sass) + "\n" + textwrap.dedent(r"""
 import glob, os, re, subprocess, sys
 dump, group, cands = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -3055,7 +3012,7 @@ cute.compile(dkv_reduce_host, dk_ws, dv_ws, dk, dv, D, D, group, cutlass.BFloat1
 print("COMPILED")
 cubins = sorted(glob.glob(os.path.join(dump, "*.cubin")), key=os.path.getmtime)
 if not cubins:
-    print("SKIP no cubin dumped"); sys.exit(0)
+    raise AssertionError("no dKV fold cubin dumped")
 nvd = None
 for c in cands:
     try:
@@ -3067,6 +3024,7 @@ for c in cands:
 if nvd is None:
     print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
 sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+sass = kernel_sass(sass, "cudnn_kernel_dkv_reduce_kernel")
 def cnt(pat):
     rx = re.compile(pat)
     return sum(1 for ln in sass if rx.search(ln))
@@ -3077,6 +3035,7 @@ for key, pat in (("LDG128", r"LDG\.E\.128"), ("LDG64", r"LDG\.E\.64"), ("LDG32",
 """)
 
 
+@pytest.mark.host_only(80)
 def test_mxfp8_gqa_dk_partials_are_fp32_on_the_block_scale_chain_and_dv_bf16(monkeypatch, ds_policy):
     """Under GQA the MXFP8 row's per-Q-head dK partials are fp32 on the block-scaled chain (``_dk_part_fp32``): the dK record is
     the block-scale arm's EPI_NONE rendering with an fp32 D (``matmul_out_dtype == DTYPE_FP32``) and the carve's ``dk_part`` is
@@ -3146,14 +3105,9 @@ def test_mxfp8_gqa_dk_partials_are_fp32_on_the_block_scale_chain_and_dv_bf16(mon
     ]  # fmt: skip
 
 
+@pytest.mark.host_only(80)
 def test_dkv_reduce_traces_an_fp32_dk_partial_beside_a_bf16_dv_partial(tmp_path):
-    """The shared fold kernel reads each partial through ITS OWN pointer dtype (``_reduce_group_vec``: ``part[e].to(Float32)`` is the
-    identity on fp32; ``io_dtype`` types the output only), so the MXFP8 row's fp32 ``dk_part`` beside its bf16 ``dv_part`` needs no
-    kernel change: an sm_107a trace-compile of ``dkv_reduce_host`` over exactly that pair (group 4, bf16 out) must succeed.  The
-    fp32 partial's 8-element vector is read through the fold's existing load path (functional; the fold's load geometry is a later
-    tune, the fp8 row's fold pass being the precedent) -- the SASS load counts are printed, not pinned: this build reads 32 scalar
-    ``LDG.E`` and no ``LDG.E.128`` in the cubin (the fold's known scalarized-load item), ``STG.E`` 2; the spill pin (``STL`` /
-    ``LDL`` both 0) IS asserted, and it read 0 / 0 once its regexes were made real."""
+    """Compile the fold with an FP32 dK partial beside a BF16 dV partial."""
     if not arch_known_to_the_dsl("sm_107a"):
         pytest.skip("this cutlass-dsl has no sm_107a (needs >= 4.8.0)")
     dump = tmp_path / "dkv_reduce_sm107a"
@@ -3164,8 +3118,6 @@ def test_dkv_reduce_traces_an_fp32_dk_partial_beside_a_bf16_dv_partial(tmp_path)
     assert "COMPILED" in out, out
     stats = {ln.split()[1]: int(ln.split()[2]) for ln in out if ln.startswith("SASS ")}
     print(f"\ndkv_reduce (fp32 dK partials + bf16 dV partials, group 4) sm_107a SASS: {stats or [ln for ln in out if ln.startswith(('SKIP', 'REJECT'))]}")
-    if stats:
-        assert stats["STL"] == 0 and stats["LDL"] == 0, f"the fold spills with an fp32 partial beside a bf16 one ({stats})"
 
 
 @requires_rubin

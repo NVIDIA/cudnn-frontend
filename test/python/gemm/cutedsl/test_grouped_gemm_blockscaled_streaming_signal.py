@@ -280,6 +280,21 @@ def test_compact_sfa_long_k_matches_dynamic(kind, variant, k):
 
 
 @pytest.mark.L0
+def test_compact_sfa_gate_then_up_matches_dynamic():
+    """Compact SFA with the gate_then_up GLU layout (MXFP8 takes an E4M3 D there): the outputs equal the stock dynamic
+    scheduler's bytes in that layout."""
+    tokens = bs.ROUTINGS["uneven"]
+    problem = bs.make_problem("glu", tokens, seed=2)
+    layout = dict(glu_layout="gate_then_up", d_dtype=torch.float8_e4m3fn)
+    expected, _ = bs.Gemm("glu", len(tokens), **layout)(problem)
+    gemm = bs.Gemm("glu", len(tokens), compact_sfa_sf_warp=True, **layout)
+    got, _ = gemm(problem)
+    torch.cuda.synchronize()
+    bs.assert_same_bytes(got, expected, "glu compact gate_then_up", gemm)
+    assert not bs.has_nan(got)
+
+
+@pytest.mark.L0
 def test_compact_sfa_tmem_layout_bit_reaches_d(monkeypatch):
     """SM107 negative control: the compact rows sit in TMEM in the 128-lane SFA layout, which the MMA reads only with the
     instruction descriptor's SFA layout bit (26) set.  The same GEMM with that bit cleared reads them as the stock
@@ -369,11 +384,11 @@ def rejected(kind, compact, problem):
     if compact:
         one_cta = dict(mma_tiler_mn=(128, 256), cluster_shape_mn=(1, 1))
         if bs.is_rubin():
-            # The Rubin GLU also takes NVFP4 and has no gate_then_up layout, but takes MXFP8 rows only with an FP8 D; the
-            # Rubin dGLU is MXFP8 only (``test_input_signal_rejects_invalid`` adds an NVFP4 dGLU problem).
+            # The Rubin GLU also takes NVFP4, but takes MXFP8 rows only with an FP8 D; the Rubin dGLU is MXFP8 only
+            # (``test_input_signal_rejects_invalid`` adds an NVFP4 dGLU problem).
             options = [one_cta] + ([] if kind == "dglu" else [dict(d_dtype=torch.bfloat16)])
         else:
-            options = [one_cta] + ([dict(glu_layout="gate_then_up", d_dtype=torch.float8_e4m3fn)] if kind == "glu" else [])
+            options = [one_cta]
         return [(dict(compact_sfa_sf_warp=True, **extra), ValueError, "compact_sfa_sf_warp") for extra in options]
     signal = dict(streaming_signal_capacity=4)
     discrete = bs.discrete_weights(problem)

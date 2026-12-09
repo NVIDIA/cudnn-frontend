@@ -241,6 +241,36 @@ def _mixed_ragged_decode_engine_guard(graph, facts) -> Dict[int, str]:
     }
 
 
+# On cc 10.0 / 10.3 the backend's per-tensor FP8 paged decode plan writes a wrong O, without raising, when O is BF16
+# (NVIDIA/cudnn-frontend#3303): E4M3 Q / K / V, d128, one query row per sequence, dense padded Q over a paged cache. Engine 3 on
+# 9.24.0.43 and engine 10 on 9.25.0.15 return byte-identical errors (rel_rms 10-161 against an fp32 reference; GQA 8/1 to 32/8,
+# KV 2k-128k, pages 16 / 64); FP16 and E4M3 O are right on both. Bisected over the pinned 9.24.0.43-9.30 builds on a B300: right
+# from the 9.25.0.23 development build and on every release from 9.25.1.1. The 148-SM cc 10.0 board agrees on 9.24.0.43.
+# THD queries, s_q > 1 and other head dims were not measured.
+FP8_PAGED_SQ1_BF16_O_WRONG_ENGINES = (3, 10)
+FP8_PAGED_SQ1_BF16_O_FIXED_IN = 92501
+FP8_PAGED_SQ1_BF16_O_DEVICES = frozenset({(10, 0), (10, 3)})
+
+
+def _fp8_paged_sq1_bf16_o_engine_guard(graph, facts) -> Dict[int, str]:
+    import cudnn
+
+    if facts is None or facts.invalid is not None or facts.is_backward:
+        return {}
+    if facts.device_cc not in FP8_PAGED_SQ1_BF16_O_DEVICES or not facts.has_paged_kv or facts.s_q != 1 or facts.thd:
+        return {}
+    if not facts.is_fp8 or facts.is_mxfp8 or facts.dtype_o != cudnn.data_type.BFLOAT16 or (facts.d_qk, facts.d_v) != (128, 128):
+        return {}
+    if cudnn.backend_version() >= FP8_PAGED_SQ1_BF16_O_FIXED_IN:
+        return {}
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns a wrong O for per-tensor FP8 paged SDPA forward decode "
+        f"(d128, one query per sequence) with a BF16 O on cc 10.0 / 10.3 (9.24.0.43 engine 3, 9.25.0.15 engine 10; fixed in 9.25.1.1); "
+        f"FROST serves this graph"
+        for engine in FP8_PAGED_SQ1_BF16_O_WRONG_ENGINES
+    }
+
+
 def backend_engine_guard(graph, facts) -> Dict[int, str]:
     """Backend engines (global ids) that must not run ``graph`` (its SDPA facts), each with the reason."""
     excluded = _wide_v_engine_guard(graph, facts)
@@ -253,6 +283,8 @@ def backend_engine_guard(graph, facts) -> Dict[int, str]:
     for engine, reason in _sm120_empty_q_engine_guard(graph, facts).items():
         excluded.setdefault(engine, reason)
     for engine, reason in _sm90_ragged_score_engine_guard(graph, facts).items():
+        excluded.setdefault(engine, reason)
+    for engine, reason in _fp8_paged_sq1_bf16_o_engine_guard(graph, facts).items():
         excluded.setdefault(engine, reason)
     return excluded
 
@@ -311,6 +343,11 @@ def _sm90_ragged_score_engine_guard(graph, facts) -> Dict[int, str]:
         engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} cannot compile ragged SDPA forward with "
         f"score_max / score_sum_exp outputs on cc 9.0 (NVIDIA/cudnn-frontend#3085); the backend's other engines serve this graph"
     }
+
+
+def sm90_ragged_score_guarded(facts) -> bool:
+    """True while the guard above drops the backend's SM90 plans for ``facts``; placement keys FROST's lead on it."""
+    return bool(_sm90_ragged_score_engine_guard(None, facts))
 
 
 def _zero_kv_engine_guard(graph, facts) -> Dict[int, str]:

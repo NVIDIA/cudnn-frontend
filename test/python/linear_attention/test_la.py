@@ -3414,7 +3414,11 @@ class Picking:
             cfg = configs[i]
             try:
                 hints = hints_fn(cfg)  # empty for the BV sweep, whose candidates differ in grid and args only
-                common.ct.launch(stream, grid_fn(cfg), kernel.replace_hints(**hints) if hints else kernel, args_fn(cfg))
+                candidate = kernel.replace_hints(**hints) if hints else kernel
+                common.ct.launch(stream, grid_fn(cfg), candidate, args_fn(cfg))
+                # The real tuner holds every candidate until its launch has finished. A kernel object dropped with its
+                # launch still queued faults on SM100 when another process on the GPU delays the launch.
+                torch.cuda.synchronize()
             except Exception as error:
                 assert i > 0, f"{name}: the default candidate {vars(cfg)} does not run: {error!r}"
                 self.excluded.add((name, tuple(sorted(vars(cfg).items()))))

@@ -267,7 +267,7 @@ def test_paged_thd_origins_rebind_and_capture(
         q=nodes["q"],
         k=nodes["k"],
         v=nodes["v"],
-        is_inference=False,
+        generate_stats=True,
         attn_scale=scale,
         **mask_options,
         diagonal_band_left_bound=window_left,

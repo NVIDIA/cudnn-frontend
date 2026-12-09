@@ -49,7 +49,7 @@ g = cudnn.pygraph(
 q = g.tensor(dim=dims, stride=strides, name="q")
 k = g.tensor(dim=dims, stride=strides, name="k")
 v = g.tensor(dim=dims, stride=strides, name="v")
-o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=d**-0.5, is_inference=True, use_causal_mask=True)
+o, _ = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=d**-0.5, generate_stats=False, use_causal_mask=True)
 o.set_output(True).set_dim(dims).set_stride(strides)
 
 g.validate()
