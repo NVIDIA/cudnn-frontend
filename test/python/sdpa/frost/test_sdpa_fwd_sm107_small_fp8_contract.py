@@ -165,9 +165,8 @@ def test_paged_full_cache_split_does_not_grow_with_batch():
         assert geometry == swap.Geometry(d_flavor=128), b
         splits.append(split)
     assert splits == sorted(splits, reverse=True) and splits[0] > 1, splits
-    # a launch with a unit for every resident CTA slot has no idle slot for a split to fill
-    full = heuristics.SM107_FP8_SWAP_AB_RESIDENT_CTAS * 208
-    assert _lead(_paged_decode(full, 32768)) == (swap.Geometry(d_flavor=128), 1)
+    # a launch with a unit on every SM has no idle SM for a split to fill
+    assert _lead(_paged_decode(208, 32768)) == (swap.Geometry(d_flavor=128), 1)
 
 
 @pytest.mark.parametrize("width", [64, 128])

@@ -3474,8 +3474,8 @@ def _split_points(
         # machine. The shared wave model priced it as the multi-Q launch over the whole cache.
         units = facts.b * (facts.h_q // swap_pack_g)
         kv_tiles = _swa_kv_tiles(facts, token_span=facts.s_q, tile_n=128)
-        # A short window walk, or a launch that already fills every resident CTA slot, has nothing for a split to save.
-        if (facts.window_left is not None and kv_tiles <= SM107_FP8_SWAP_AB_WINDOW_UNSPLIT_MAX_TILES) or units >= sm_count * SM107_FP8_SWAP_AB_RESIDENT_CTAS:
+        # A short window walk, or a launch that already has a unit on every SM, has nothing for a split to save.
+        if (facts.window_left is not None and kv_tiles <= SM107_FP8_SWAP_AB_WINDOW_UNSPLIT_MAX_TILES) or units >= sm_count:
             return [no_split]
         geometry = dict(
             units=units,
