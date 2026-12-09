@@ -2305,7 +2305,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `sdpa/frost/test_sdpa_fwd_sm90_owned_determinism.py` | fixed SM90 dedicated D128 and three-WG D512 bodies, FP16/BF16 | O, Stats; claim counter in stress | none (forward-only qualification) |
 | `sdpa/frost/test_sdpa_mxfp8_own_block_determinism.py` | `pygraph.sdpa_mxfp8(causal_exclude_own_block=32)` (SM100/SM103 MXFP8 D128 FROST kernel) | BF16 O, FP32 Stats | — (the option is forward-only) |
 | `sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py` | `sdpa_mxfp8_backward` on the `sdpa_bwd_sm100_d128_mxfp8` row (SM100 / SM103, D128) | — (backward only) | BF16 dQ, dK, dV; FP32 amax_dQ / dK / dV when requested |
-| `sdpa/frost/test_sdpa_bwd_sm90.py` | `pygraph.sdpa_backward` through the opt-in `sdpa_bwd_sm90` row (the Hopper dense D64 / D128 / D192-V128 key-owner chain with the ordered dQ relay) | — (backward-only engine row) | dQ, dK, dV |
+| `sdpa/frost/test_sdpa_bwd_sm90.py` | `pygraph.sdpa_backward` through the opt-in `sdpa_bwd_sm90` row (the Hopper dense D64 / D128 / D192-V128 / D256 key-owner chain with the ordered dQ relay) | — (backward-only engine row) | dQ, dK, dV |
 
 ### SM90 D128 template forward (issue #378): validation, 2026-11-13 (UTC)
 
@@ -3736,6 +3736,33 @@ poisoned-workspace and multi-wave byte comparisons, changed-gradient CUDA Graph 
 executions, at D64 causal GQA, D128 unmasked tail, D128 causal MQA and D192-V128 causal GQA. Its dQ bytes are not
 compared (the adds land in completion order). The runtime-scale test compares a pass-by-value scale against the
 static plan as bytes under the deterministic request. Results are recorded with the PR that lands the change.
+
+### SM90 backward D256 head-dim halves — validation, 2026-12-08 (UTC)
+
+`sdpa/frost/test_sdpa_bwd_sm90.py` adds `(D_QK, D_V) = (256, 256)`. Each key tile runs as two work items, one per
+128-column head-dim half, with separate turn counters and tickets. On H100 NVL (cc 9.0, 132 SMs), with cuDNN 9.30.0,
+PyTorch 2.14.1+cu130 and CuTe DSL 4.8.0, kernel source blob `1ff821e94069`, all 21 D256 cases passed:
+`-m "L0 or L1 or L2" -k d256`. They cover:
+
+* the FP64 gate at FP16 and BF16: dense, causal tail, one query, GQA 4:2 and causal MQA 8:1;
+* the default request against FP64, with dK and dV bytes repeated;
+* poisoned-workspace and changed-gradient CUDA Graph replay under the deterministic request, top-left and bottom-right;
+* a 288-CTA bottom-right GQA multi-wave grid, bytes repeated;
+* batch invariance at BF16 causal GQA and FP16 unmasked MHA;
+* runtime scale, causal and unmasked;
+* the TransformerEngine packed `bs3hd`, `sb3hd` and `bs2hd` views.
+
+The full file passed 116 cases at L0 and L1 on the same GPU. `compute-sanitizer --tool racecheck` and
+`--tool synccheck` with `--kernel-name kns=bprop_sm90` reported 0 hazards and 0 errors on
+`_case(torch.bfloat16, 256, True, 1, 3, 1, 65, 257)`, the default request
+`_case(torch.float16, 256, False, 1, 4, 2, 200, 300, deterministic=False)` and bottom-right
+`_case(torch.bfloat16, 256, True, 1, 4, 2, 200, 300, bottom_right=True)`. That is where warpgroup 0 stages its dQ slab over
+the dS^T tile.
+
+D256 then moved to the 24 / 240 producer / consumer register split, which removes a 24 to 48 byte stack frame from the
+consumer loop. With kernel source blob `404e88d95656`, the full file passed 116 cases at L0 and L1 on H100 SXM 80GB
+(cc 9.0, 132 SMs) with the same cuDNN, PyTorch and DSL versions. The three sanitizer cases above again reported 0 hazards
+and 0 errors on that GPU.
 
 ### SM90 bottom-right causal backward — validation, 2026-11-18 (UTC)
 
