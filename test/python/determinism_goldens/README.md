@@ -63,6 +63,18 @@ change no byte. Outputs stay within the usual tolerance of an FP64 reference ove
 
 Not covered: H100 SXM / H200, packed (non-paged) THD K/V and per-tensor `descale_v` together with per-key scales (declined).
 
+FP4_E2M1 K/V with E4M3 block scales and per-tensor `descale_k` / `descale_v` on the same placement (2026-12-09 PT): the
+NVFP4 cells at D64 and D128 store the dense prefill's O and Stats bytes across a reversed batch, paged K/V (pages 8, 16,
+64; plain and 4-token-swizzled V scales), chunked prefill, decode and multi-token decode, THD prefill and decode over
+paged K/V, and fused and split plans; keys outside a request and pages wholly before a left window (NaN codes and
+scales) change no byte. Outputs stay within the usual tolerance of an FP64 reference over the dequantized, descaled K/V.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| H100 NVL (SM90, 132 SMs) | cuDNN 9.27.0.42, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 -rs -k nvfp4 sdpa/frost/test_sdpa_fwd_bi.py` | 19 passed, 3 skipped (SM100 / SM103-only cells) |
+
+Not covered: H100 SXM / H200, pages under 8 keys and the 128 x 128 placement with NVFP4 K/V (declined).
+
 ### SM100 packed THD FP8 pair backward (2026-12-02 PT)
 
 Packed (THD) `sdpa_fp8_backward` on `sdpa_bwd_sm100_d128_fp8_pair`. Outputs: dQ, dK and dV over the live packed rows and

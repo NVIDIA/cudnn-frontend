@@ -3016,8 +3016,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             if reason is not None:
                 return f"per-(token, KV head) descale_k / descale_v require native prepared bindings: {reason}"
     if _nvfp4_kv(capabilities, facts):
-        if facts.device_cc not in ((10, 0), (10, 3)):
-            return "half-Q/NVFP4-KV is served on SM100 / SM103"
+        if facts.device_cc not in ((9, 0), (10, 0), (10, 3)):
+            return "half-Q/NVFP4-KV is served on SM90 / SM100 / SM103"
         if not getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_nvfp4_kv", False):
             return "half-Q/NVFP4-KV requires the matching native cuDNN Frontend extension"
         reason = _prepared_decline_reason(capabilities, facts, (knobs.split_kv or 1) if knobs is not None else 1)
@@ -6795,8 +6795,10 @@ def _sm90_specs():
         # Pages below the 8-row swizzle atom: a cp.async gather through D256 and at D512 page 1, one TMA box per page otherwise (slower as pages shrink).
         small_pages=frozenset({1, 2, 4}),
         # FP8 K/V widened by the producer warpgroup at head tile 128, with optional per-tensor or per-(token, KV head)
-        # descales (_sm90_bi_owner.mismatch keeps it to the 64 x 64 placement and pages of at least 8 tokens).
+        # descales, and NVFP4 K/V widened with their E4M3 block scales (_sm90_bi_owner.mismatch keeps both to the
+        # 64 x 64 placement and pages of at least 8 tokens).
         mixed_fp8_kv_d_shapes=frozenset({(64, 64), (128, 128)}),
+        nvfp4_kv_d_shapes=frozenset({(64, 64), (128, 128)}),
         kv_descales=frozenset({"tensor", "token_head"}),
     )
     specs.append(
