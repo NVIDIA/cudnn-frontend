@@ -693,6 +693,23 @@ reproduced on both devices. Fourteen small quantized forward cases per GPU
 also passed strict [golden comparison](../gemm/batch_invariant/goldens/). SM103 hardware execution
 remains unverified.
 
+### BF16 batch-invariant matmul, chain-length chunk rule (2026-12-08 PT)
+
+BF16 weights of at most 256 columns now split K until no chunk is longer than
+2048 elements. The class changes once for those weights where the old rule left
+longer chunks: N = 128 with K = 7168 goes from two to four chunks, N = 256 with
+K = 4096 from one to two, and N = 256 with K = 7168 from one to four. Their output
+bits change from the previous release; the rule still depends only on (N, K), so
+every batch size of one release agrees. Wider weights keep their chunk counts and
+bits. The committed goldens (K <= 1024, exact dyadic inputs) are unaffected.
+
+On a B200 (SM100, 1000 W) and a B300 (SM103) with cuDNN 9.29.0, CuTe DSL 4.8.0 and
+PyTorch 2.14.1+cu130, the router sweep (N = 64/128/256, K = 2048/4096/7168,
+M = 1 to 16384) matched the previous plans byte for byte wherever the chunk count
+did not change, and each row equalled the same row at the largest M everywhere.
+`test_batch_invariant_bf16_chunk_rule_bounds_the_chain` checks the rule's
+properties. SM107 remains unverified for this rule.
+
 ### BF16 batch-invariant matmul, in-cluster chunk fold (2026-12-08 PT)
 
 The dense BF16 kernel can fold its K chunks across the CTAs of a cluster of two,

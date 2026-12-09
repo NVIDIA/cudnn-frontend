@@ -28,6 +28,10 @@ SPLIT_MIN_KC = 256  # elements of K per chunk at least
 MIXED_SPLIT_MAX_N = 512
 MIXED_SPLIT_MIN_K = 16384
 MIXED_SPLIT_MIN_CHUNKS = 8
+# bf16 weights of at most CHAIN_MAX_N columns (routers): split K until no chunk's fp32 chain exceeds CHAIN_MAX_K
+# elements. Decode on such a weight is bound by that chain; on wider weights the in-CTA fold's cost at large M outweighs it
+CHAIN_MAX_K = 2048
+CHAIN_MAX_N = 256
 
 
 def chunks_for(N: int, K: int, in_fmt: str = "bf16") -> int:
@@ -41,6 +45,9 @@ def chunks_for(N: int, K: int, in_fmt: str = "bf16") -> int:
     C = 1
     while min(budget, SPLIT_MAX_CHUNKS) >= C * 2 and K % (step * C * 2) == 0 and K // (C * 2) >= SPLIT_MIN_KC:
         C *= 2
+    if in_fmt == "bf16" and N <= CHAIN_MAX_N:
+        while K // C > CHAIN_MAX_K and C * 2 <= SPLIT_MAX_CHUNKS and K % (step * C * 2) == 0 and K // (C * 2) >= SPLIT_MIN_KC:
+            C *= 2
     if in_fmt in MX_MIXED_FMTS and N <= MIXED_SPLIT_MAX_N and K >= MIXED_SPLIT_MIN_K and K % (MIXED_SPLIT_MIN_CHUNKS * step) == 0:
         C = max(C, MIXED_SPLIT_MIN_CHUNKS)
     return C

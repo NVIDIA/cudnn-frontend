@@ -239,6 +239,8 @@ def estimate_cycles(
         p["l2_resident"] * l2,
         ea,
     )
+    if ws:
+        hbm_bytes += M * N * (chunks * 4.0 - out_bytes)  # the split stores fp32 partials, not the output
     unique = (pm * K * ea + K * pn * eb) + pm * pn * out_bytes
     bw = part.hbm_bytes_per_clk * sms
     # the operands' own bytes bound the launch from below (overlapped with the body). The bytes the tile order fetches

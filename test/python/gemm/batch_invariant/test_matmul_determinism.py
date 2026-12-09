@@ -44,8 +44,7 @@ def test_batch_invariant_rows_and_replays(gemm_device, n, k, biased, out_dtype):
 def test_batch_invariant_fp32_router_logits(gemm_device, n, k):
     """Router GEMM: tokens x hidden against an (experts, hidden) weight, FP32 logits.
 
-    The three weights take two and four K chunks, folded in the cluster at these token
-    counts, and the unsplit kernel."""
+    The three weights take two, two and four K chunks."""
     rng = torch.Generator(device=gemm_device).manual_seed(4242)
     x = torch.randn((1000, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
     w = torch.randn((n, k), device=gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5
