@@ -214,7 +214,7 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
             vp[node] = store
             kv[name] = node
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, finite_tail=not bi)
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -235,9 +235,10 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     return _Run(g, vp, out, segments, _plans(g, bi))
 
 
-def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before_window=None, capacity=1):
+def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before_window=None, capacity=1, finite_tail=False):
     """A shared K/V pool: each segment's pages in a random order, every unreferenced page and every row past a
-    segment's length NaN. ``page_pitch`` (elements) pads the pages apart; the live pages then follow one NaN page 0.
+    segment's length NaN; ``finite_tail`` zeroes the rows past the length in the last live page instead, as the paged
+    contract requires of callers outside the batch-invariant class. ``page_pitch`` (elements) pads the pages apart; the live pages then follow one NaN page 0.
     ``nan_before_window``: a left band bound; the pages wholly before the first key a segment's first query row sees
     under it stay NaN too (the pages serving engines recycle behind a sliding window). ``capacity`` widens the table and
     paged_attention_max_seq_len_kv past the longest segment, as a CUDA-graph caller sizes them by its pool."""
@@ -268,6 +269,8 @@ def _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch=None, nan_before
                 continue
             for pool, (_, idx) in zip(pools, cols):
                 pool[phys, :, : hi - lo] = reqs[r][idx][lo:hi].transpose(0, 1)
+                if finite_tail:
+                    pool[phys, :, hi - lo :] = 0
     table = table.cuda()
     nodes = {}
     for name, pool in zip(("k", "v", "ks", "vs"), pools):
@@ -328,13 +331,13 @@ def _dense(
     if page is None:
         kv = {}
         for idx, name, w in ((1, "k", dq), (2, "v", dv)) + (((3, "ks", 1), (4, "vs", 1)) if len(reqs[0]) == 5 else ()):
-            store = torch.full((b, H_KV, s_kv, w), float("nan"), dtype=reqs[0][idx].dtype, device="cuda")
+            store = torch.full((b, H_KV, s_kv, w), float("nan") if bi else 0.0, dtype=reqs[0][idx].dtype, device="cuda")
             for i, (r, _, n) in enumerate(segments):
                 store[i, :, :n] = reqs[r][idx][:n].transpose(0, 1)
             kv[name] = g.tensor_like(store)
             vp[kv[name]] = store
     else:
-        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch, window if nan_before_window else None, capacity)
+        kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, page_pitch, window if nan_before_window else None, capacity, not bi)
     if key_mask is not None:
         walk = max(-(-n // page) for n in kv_lens) * page if page else s_kv
         words = _key_mask_words(reqs, segments, key_mask, walk)
@@ -1978,6 +1981,8 @@ def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, 
         for i, r, span in sources:
             fill(packed, i, span, reqs[r][idx][0])
             fill(sf, i, span, reqs[r][idx][1])
+            if not bi:
+                sf[i, :, (span if page is None else span[1] - span[0]) :] = 0
         if swizzle and name == "v":
             sf = _swizzle_sf(sf)
         nodes[name] = g.tensor(dim=[rows[0], H_KV, rows[1], d], stride=[H_KV * rows[1] * d, rows[1] * d, d, 1], data_type=fp4)
