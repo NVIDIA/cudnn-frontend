@@ -5638,7 +5638,8 @@ def _thd_offsets_unread(engine_name, facts, api):
     if facts.has_paged_kv:
         return (engine_name, dims) in (("sdpa_fwd_sm100_d192_multi_q", (192, 128)), ("sdpa_fwd_sm100_d512_role_split", (512, 512)))
     if engine_name == "sdpa_fwd_sm100_d128_multi_q":
-        return dims == (64, 64)
+        # The PACK_GQA and packed-split D64 bodies read the per-port origins the lowering bound.
+        return dims == (64, 64) and getattr(api, "_thd_origin_specs", None) is None
     return engine_name == "sdpa_fwd_sm100_d256_lookahead" and dims == (192, 192)
 
 

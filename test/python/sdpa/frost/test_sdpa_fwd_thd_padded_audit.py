@@ -167,7 +167,9 @@ def test_heuristic_plans_serve_padded_thd_or_decline(monkeypatch, d, h, hkv, sta
 @pytest.mark.L0
 @pytest.mark.parametrize("pack", [0, 1])
 def test_cu_seq_len_offsets_keep_the_prefix_legs(monkeypatch, pack):
-    """Offsets bound to the cu_seq_len tensors themselves are the packed prefixes, so the D64 multi-Q leg still serves."""
+    """Offsets bound to the cu_seq_len tensors themselves are the packed prefixes, so the D64 multi-Q leg still serves.
+    With separate offset tensors, the PACK_GQA body reads every port's origins and serves a padded layout; the unpacked
+    body addresses the length prefixes and declines."""
     from frost_test_utils import _SM
 
     if _SM not in (100, 103):
@@ -189,6 +191,10 @@ def test_cu_seq_len_offsets_keep_the_prefix_legs(monkeypatch, pack):
         lens_q, lens_kv, zero, h_q=4, h_kv=2, dtype=torch.bfloat16, mask="causal", stats="token_major", cu_offsets=True
     )
     padded._check(lens_q, lens_kv, packed, stor, geom, "causal", stats="token_major")
-    # The same packed values in separate offset tensors could change on replay: declined.
-    with pytest.raises(_DECLINES, match="ragged offsets"):
-        padded._run_padded_full(lens_q, lens_kv, zero, h_q=4, h_kv=2, dtype=torch.bfloat16, mask="causal", stats="token_major", units="tokens")
+    pads = {p: [3, 5] for p in _PADS}
+    if pack:
+        packed, stor, geom, _ = padded._run_padded_full(lens_q, lens_kv, pads, h_q=4, h_kv=2, dtype=torch.bfloat16, mask="causal", stats="token_major")
+        padded._check(lens_q, lens_kv, packed, stor, geom, "causal", stats="token_major")
+    else:
+        with pytest.raises(_DECLINES, match="ragged offsets"):
+            padded._run_padded_full(lens_q, lens_kv, pads, h_q=4, h_kv=2, dtype=torch.bfloat16, mask="causal", stats="token_major")

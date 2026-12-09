@@ -3676,7 +3676,6 @@ class TestDecodeLiveColumns:
 @pytest.mark.L0
 @requires_dsl
 @pytest.mark.skipif(_SM not in (100, 103), reason="SM100/SM103 native D64 packed THD prefill")
-@pytest.mark.usefixtures("packed_offsets_fwd_legs")
 class TestD64ThdPackedUnsplit:
     """Direct final stores, independent origins and retained batch/replay bytes."""
 
