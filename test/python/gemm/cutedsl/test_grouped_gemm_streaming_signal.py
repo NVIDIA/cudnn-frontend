@@ -330,6 +330,57 @@ def test_dependent_launch_leaves_the_producer_its_sms():
     assert torch.equal(d[:valid], stock_d[:valid])
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("producer_is_pdl_primary", [True, False], ids=["entry_release", "release_after_last_claim"])
+def test_tail_gemm_on_the_base_counter(producer_is_pdl_primary):
+    """A base GEMM behind its producer as that producer's PDL dependent (one stream), and a tail GEMM on the base's claim
+    counter launched as the base's PDL dependent, each into its own C and D.  ``producer_is_pdl_primary`` keeps the
+    base's release at entry, so the tail starts while the base still claims and takes tiles; without it the base releases
+    after its last claim and the tail finds none.  Either way every tile lands once, bytes equal to the stock kernel's."""
+    import cuda.bindings.driver as cuda
+    from cudnn.gemm.cutedsl.grouped.moe_kernel_helpers import reset_streaming_signal_workspace, streaming_signal_workspace_offsets
+
+    tokens_per_expert = MANY_EXPERTS_64
+    experts = len(tokens_per_expert)
+    problem = make_problem(tokens_per_expert, FFN, HIDDEN, seed=5)
+    capacity = problem["rows"] // ROWS_ALIGNMENT
+    stock_c, stock_d, _, _ = run(make_kernel(False, experts=experts, use_dynamic_sched=True), problem, False)
+    signal_options = dict(experts=experts, use_dynamic_sched=True, streaming_signal_capacity=capacity, use_pdl=True)
+    base = make_kernel(False, launch_pdl_dependents_at_entry=True, producer_is_pdl_primary=producer_is_pdl_primary, **signal_options)
+    tail = make_kernel(False, **signal_options)
+    base_c, base_d, workspace = new_buffers(base, problem, False)
+    tail_c, tail_d, _ = new_buffers(tail, problem, False)
+    # One cluster for the base, several for the tail: with the entry release the tail outpaces the base.
+    base_launch = compile_once(base, problem, False, (base_c, base_d, workspace), max_active_clusters=1)
+    tail_launch = compile_once(tail, problem, False, (tail_c, tail_d, workspace), max_active_clusters=4)
+    base_args = launch_args(kernel_args(problem, False, base_c, base_d, workspace))
+    tail_args = launch_args(kernel_args(problem, False, tail_c, tail_d, workspace))
+    signal_word = streaming_signal_workspace_offsets(base)["signal"] // 4
+    signal = workspace.view(torch.int32)[signal_word : signal_word + capacity]
+    ready = torch.arange(capacity, dtype=torch.int32, device="cuda")
+    stream = torch.cuda.current_stream()
+    cu_stream = cuda.CUstream(stream.cuda_stream)
+    for _ in range(2):  # the first pass loads every module (lazy loading makes a first launch wait for running work)
+        for x in (base_c, base_d, tail_c, tail_d):
+            x.fill_(float("nan"))
+        reset_streaming_signal_workspace(workspace, base)
+        # The producer: one kernel (not a copy, which would be no programmatic primary) that marks every M tile ready.
+        torch.add(ready, 0, out=signal)
+        base_launch(*base_args, cu_stream)
+        tail_launch(*tail_args, cu_stream)
+        torch.cuda.synchronize()
+    valid = valid_rows(problem)
+    tail_rows = (~torch.isnan(tail_d[:valid].float())).any(dim=1)
+    if producer_is_pdl_primary:
+        assert tail_rows.any(), "the tail took no tile"
+    else:
+        assert not tail_rows.any(), "the tail took tiles the base released only after its last claim"
+    c = torch.where(torch.isnan(base_c), tail_c, base_c)
+    d = torch.where(torch.isnan(base_d), tail_d, base_d)
+    assert torch.equal(c[:valid], stock_c[:valid])
+    assert torch.equal(d[:valid], stock_d[:valid])
+
+
 @pytest.mark.parametrize("glu", levels([(False,), (True,)], {(True,)}, lambda glu: "glu" if glu else "plain"))
 def test_device_layout_waits_for_producer(glu):
     """The GEMM starts while the layout reads -1, every signal[] entry reads not-ready and A holds NaN; a later kernel on
@@ -496,6 +547,19 @@ def test_streaming_options_reject_invalid():
         make_kernel(False, use_dynamic_sched=True, device_layout=True)
     # The GLU's entry trigger needs neither a producer nor use_pdl (rejected here, behind the helper kernel).
     make_kernel(True, use_dynamic_sched=True, launch_pdl_dependents_at_entry=True)
+    for glu in (False, True):
+        with pytest.raises(ValueError, match="producer_is_pdl_primary"):
+            make_kernel(glu, use_dynamic_sched=True, launch_pdl_dependents_at_entry=True, producer_is_pdl_primary=True)
+        with pytest.raises(ValueError, match="producer_is_pdl_primary"):
+            make_kernel(glu, use_dynamic_sched=True, streaming_signal_capacity=4, producer_is_pdl_primary=True)
+    from cudnn.gemm.cutedsl.grouped.moe_streaming_input_block_tile_scheduler import pdl_release_placement
+
+    # (signal scheduler, launch at entry, producer is the PDL primary) -> (release at entry, release after the last claim)
+    assert pdl_release_placement(False, False, False) == (False, False)
+    assert pdl_release_placement(False, True, False) == (True, False)
+    assert pdl_release_placement(True, False, False) == (False, False)
+    assert pdl_release_placement(True, True, False) == (False, True)
+    assert pdl_release_placement(True, True, True) == (True, False)
     notify = StreamingOutputNotifyConfig(StreamingOutputNotifyMode.N_CHUNK, 256, 4, clusters_beside_consumer=1)
     with pytest.raises(ValueError, match="use_dynamic_sched"):
         make_kernel(False, streaming_output_notify=notify)

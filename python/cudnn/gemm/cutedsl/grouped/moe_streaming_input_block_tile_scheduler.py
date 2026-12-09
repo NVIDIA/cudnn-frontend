@@ -683,6 +683,21 @@ class MoEStreamingInputBlockSignalTileScheduler:
         return Int32(ceil_div(self.params.hidden, const_expr(self.params.cta_tile_shape_mnk[2])))
 
 
+def pdl_release_placement(use_streaming_signal_sched: bool, launch_pdl_dependents_at_entry: bool, producer_is_pdl_primary: bool) -> Tuple[bool, bool]:
+    """Where ``launch_pdl_dependents_at_entry`` lets the kernel's dependent launch: ``(at entry, after the CTA's last claim)``.
+
+    A kernel that lets its dependents launch must not then wait on a grid that may still need SMs: the dependent grid can
+    take every free SM.  The signal scheduler waits on its producer until its last claim, so it releases there.  With
+    ``producer_is_pdl_primary`` the producer is this GEMM's programmatic primary on the same stream, so every producer CTA
+    is resident or done before the GEMM launches, and the release stays at entry (a dependent GEMM on the same claim
+    counter then shares the tiles).  ``producer_is_pdl_primary`` needs ``streaming_signal_capacity`` and
+    ``launch_pdl_dependents_at_entry``."""
+    if producer_is_pdl_primary and not (use_streaming_signal_sched and launch_pdl_dependents_at_entry):
+        raise ValueError("producer_is_pdl_primary requires streaming_signal_capacity and launch_pdl_dependents_at_entry")
+    after_last_claim = use_streaming_signal_sched and launch_pdl_dependents_at_entry and not producer_is_pdl_primary
+    return launch_pdl_dependents_at_entry and not after_last_claim, after_last_claim
+
+
 class StreamingInputSignalMixin:
     """The streaming input signal wiring of a MoE grouped GEMM kernel whose A (and SFA) a producer fills while it runs: the
     options, the workspace, the scheduler, entry and exit.  Contract and options:
@@ -703,10 +718,11 @@ class StreamingInputSignalMixin:
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         launches_helper: bool = False,
+        producer_is_pdl_primary: bool = False,
     ) -> None:
         """Check and keep the options.  ``unmet_requirement``: what this kernel configuration lacks for a producer (for
         example "dense weights"), or None.  ``launches_helper``: the host launch puts the kernel's helper_kernel right
-        before it (``reject_pdl_behind_helper``)."""
+        before it (``reject_pdl_behind_helper``).  ``producer_is_pdl_primary``: see ``pdl_release_placement``."""
         self.streaming_signal_capacity = streaming_signal_capacity
         self.use_streaming_signal_sched = streaming_signal_capacity is not None
         if self.use_streaming_signal_sched and not use_dynamic_sched:
@@ -721,6 +737,10 @@ class StreamingInputSignalMixin:
         self.device_layout = device_layout
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
+        self.producer_is_pdl_primary = producer_is_pdl_primary
+        self.pdl_release_at_entry, self.pdl_release_after_last_claim = pdl_release_placement(
+            self.use_streaming_signal_sched, launch_pdl_dependents_at_entry, producer_is_pdl_primary
+        )
 
     def streaming_input_workspace_bytes(self) -> int:
         """Workspace bytes after the claim counter: ``signal[]`` and the scheduler state (0 without a producer)."""
@@ -759,7 +779,7 @@ class StreamingInputSignalMixin:
                 rows_alignment=self.FIX_PAD_SIZE,
                 release_zero=zero,
                 device_layout=self.device_layout,
-                release_after_last_claim=self.launch_pdl_dependents_at_entry,
+                release_after_last_claim=self.pdl_release_after_last_claim,
             )
         return MoEPersistentTileScheduler.create(
             sched_params,
@@ -773,8 +793,8 @@ class StreamingInputSignalMixin:
     @cute.jit
     def streaming_input_entry(self) -> None:
         """At kernel entry: ``launch_pdl_dependents_at_entry`` lets this kernel's own dependent launch (with the signal
-        scheduler, after the last claim instead)."""
-        if const_expr(self.launch_pdl_dependents_at_entry and not self.use_streaming_signal_sched):
+        scheduler, after the last claim instead, unless ``producer_is_pdl_primary``)."""
+        if const_expr(self.pdl_release_at_entry):
             cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
