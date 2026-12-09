@@ -143,7 +143,9 @@ def test_shared_expert_bf16_product_abi(torchrun_world):
             overflow = torch.zeros((1,), dtype=torch.int32, device=device)
             routing = torch.empty((capacity, 2), dtype=torch.int32, device=device)
             scores = torch.empty((capacity, 2), dtype=torch.float32, device=device)
-            shared_sf = torch.empty((activation_sf.numel(),), dtype=torch.float8_e8m0fnu, device=device)
+            # The GEMM reads the extents from a rank-2 view and builds its own
+            # atom layout over the blocked bytes.
+            shared_sf = torch.empty_like(activation_sf)
             shared_output = torch.empty_like(output)
             source = torch.zeros((capacity, hidden), dtype=torch.bfloat16, device=device)
             source[:, 0].fill_(1)
@@ -222,7 +224,7 @@ def test_shared_expert_bf16_product_abi(torchrun_world):
             # Poison unused rows with a finite neutral scale before packing.
             activation_sf.view(torch.uint8).fill_(127)
             stager.stage(source[:tokens], source_routes[:tokens], source_scores[:tokens], activation, activation_sf, routing, scores)
-            shared_sf.view(torch.uint8).copy_(_to_blocked_bytes(activation_sf))
+            shared_sf.view(torch.uint8).flatten().copy_(_to_blocked_bytes(activation_sf))
 
         with preflight(stage="shared ABI compile before communication"):
             compiled = kernel.aot_compile(*bind(capacity, 0))
