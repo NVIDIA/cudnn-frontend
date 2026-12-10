@@ -35,8 +35,8 @@ def _workspace_alignment(deterministic: bool) -> int:
 
 
 def _direct_dkv(sq, skv, num_heads, max_topk, deterministic, dkv_dtype):
-    """Sparse H128/K128 queries save a full KV pass by depositing in output order."""
-    return not deterministic and dkv_dtype == torch.float32 and num_heads == 128 and max_topk == 128 and sq > 1 and skv >= 64 * sq
+    """Sparse H128 queries save a full KV pass by depositing in output order."""
+    return not deterministic and dkv_dtype == torch.float32 and num_heads == 128 and max_topk in (128, 512) and sq > 1 and skv >= 64 * sq
 
 
 def _workspace_sizes(

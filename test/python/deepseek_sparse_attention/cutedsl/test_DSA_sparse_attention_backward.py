@@ -3667,8 +3667,9 @@ def test_DSA_sparse_attention_backward_sm100_d576_compile_cache_separates_output
             for dtype in (torch.bfloat16, torch.float32):
                 artifact = compile_artifact(*args, wide, dkv_dtype=dtype)
                 assert compile_artifact(*args, wide, dkv_dtype=dtype) is artifact
-        assert not interface._direct_dkv(128, 8191, 128, 128, False, torch.float32)
-        assert interface._direct_dkv(128, 8192, 128, 128, False, torch.float32)
+        for topk in (128, 512):
+            assert not interface._direct_dkv(128, 8191, 128, topk, False, torch.float32)
+            assert interface._direct_dkv(128, 8192, 128, topk, False, torch.float32)
         ordinary = ((10, 0), 128, True, False, False, False, 128, 74)
         for direct in (False, True):
             artifact = compile_artifact(*ordinary, dkv_dtype=torch.float32, direct_dkv=direct)
@@ -4741,12 +4742,13 @@ def test_DSA_sparse_attention_backward_d576_fp32_dkv_writeback(heads, topk, poli
 
 @pytest.mark.L0
 @pytest.mark.parametrize("sq", [3, 129], ids=["split", "unsplit"])
-def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv(sq):
+@pytest.mark.parametrize("topk", [128, 512])
+def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv(sq, topk):
     """Check every permuted column, colliding queries and cold graph replay with stats-only scratch."""
     _require_h128_two_cta()
     from cudnn import DSA
 
-    skv = 64 * sq + 1
+    skv = max(topk, 64 * sq) + 1
     dtype = torch.bfloat16
     q = torch.zeros((sq, 128, 576), device="cuda", dtype=dtype)
     q[:, :, -1] = 1
@@ -4760,9 +4762,14 @@ def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv(sq):
     pattern = (torch.arange(512, device="cuda") % 127 + 1).float()
     dout[:3, 0] = pattern
     dout[:3, -1] = 1 / 256
-    indices = torch.zeros((sq, 128), device="cuda", dtype=torch.int32)
-    indices[1:3, 0] = skv - 1
+    # Put each collision in a different tile, including the final Top-K slot.
+    indices = torch.full((sq, topk), -1, device="cuda", dtype=torch.int32)
+    indices[:, 0] = 0
+    indices[1:3, 0] = -1
+    indices[1, topk // 2 - 1] = indices[2, -1] = skv - 1
     lengths = torch.ones(sq, device="cuda", dtype=torch.int32)
+    lengths[1] = topk // 2
+    lengths[2] = topk
     sink = torch.zeros(128, device="cuda")
     lse = torch.zeros((sq, 128), device="cuda")
     inputs = (q, kv, out, dout, lse, sink, indices)
@@ -4791,6 +4798,34 @@ def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv(sq):
         expected_sink[0] = -sign * 0.75
         expected_sink[-1] = -sign * 0.75 / 256
         torch.testing.assert_close(dsink, expected_sink, rtol=0, atol=0)
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=512)
+def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv_full_tiles():
+    """Use row-dependent dK and column-dependent dV to check the warp transpose with every slot active."""
+    _require_h128_two_cta()
+    from cudnn import DSA
+
+    sq, skv, topk = 3, 1024, 512
+    q = torch.zeros((sq, 128, 576), dtype=torch.bfloat16, device="cuda")
+    q[:, 0, 1:] = torch.arange(575, device="cuda") % 13
+    kv = torch.zeros((skv, 576), dtype=q.dtype, device="cuda")
+    selected = torch.randperm(skv, device="cuda")[:topk]
+    # All logits are zero. The values sum to zero and the KV softmax is uniform.
+    kv[selected, 0] = ((torch.arange(topk, device="cuda") % 2) * 2 - 1).to(kv.dtype)
+    indices = torch.stack([selected[torch.randperm(topk, device="cuda")] for _ in range(sq)]).int()
+    out = torch.zeros((sq, 128, 512), dtype=q.dtype, device="cuda")
+    dout = torch.zeros_like(out)
+    dout[:, 0] = torch.arange(512, device="cuda") % 31 + 1
+    lse = torch.full((sq, 128), math.log(topk), device="cuda")
+    sink = torch.full((128,), -math.inf, device="cuda")
+    dkv = torch.empty_like(kv, dtype=torch.float32)
+    DSA.sparse_attention_backward_wrapper(q, kv, out, dout, lse, sink, indices, dkv=dkv, softmax_scale=1.0)
+    expected = torch.zeros_like(dkv)
+    expected[selected] = (sq / topk) * kv[selected, :1].float() * q[0, 0].float()
+    expected[selected, :512] += (sq / topk) * dout[0, 0].float()
+    torch.testing.assert_close(dkv, expected, rtol=0, atol=0)
 
 
 @pytest.mark.L0

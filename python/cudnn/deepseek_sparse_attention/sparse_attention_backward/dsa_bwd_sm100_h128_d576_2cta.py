@@ -2046,10 +2046,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                 rdkv_frg_0[1] = thread_values_0[coord_base + 2]
                 rdkv_frg_0[2] = thread_values_0[coord_base + 16]
                 rdkv_frg_0[3] = thread_values_0[coord_base + 18]
-                kv_index = r_topk[i]
-                if kv_index >= Int32(0) and kv_index < seqlen_kv:
-                    dkv_row = mdKV_acc[None, kv_index, (0, batch_idx)]
-                    self._atomic_add_dkv_quad(dkv_row, sub_tile_idx_0, dp_idx, rdkv_frg_0)
+                self._atomic_add_dkv_quad(mdKV_acc, r_topk[i], seqlen_kv, batch_idx, sub_tile_idx_0, dp_idx, rdkv_frg_0)
         done_pipeline.consumer_wait(wait_state)
         wait_state.advance()
         cute.copy(tiled_t2r_1, thread_source_1, thread_values_1)
@@ -2074,24 +2071,39 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                 rdkv_frg_1[1] = thread_values_1[coord_base + 2]
                 rdkv_frg_1[2] = thread_values_1[coord_base + 16]
                 rdkv_frg_1[3] = thread_values_1[coord_base + 18]
-                kv_index = r_topk[i]
-                if kv_index >= Int32(0) and kv_index < seqlen_kv:
-                    dkv_row = mdKV_acc[None, kv_index, (0, batch_idx)]
-                    self._atomic_add_dkv_quad(dkv_row, sub_tile_idx_1, dp_idx, rdkv_frg_1)
+                self._atomic_add_dkv_quad(mdKV_acc, r_topk[i], seqlen_kv, batch_idx, sub_tile_idx_1, dp_idx, rdkv_frg_1)
         return (wait_state, release_state)
 
     @cute.jit
-    def _atomic_add_dkv_quad(self, row, panel, dp_idx, values):
+    def _atomic_add_dkv_quad(self, dkv, kv_index, seqlen_kv, batch, panel, dp_idx, values):
         vector = dp_idx // Int32(4)
-        if cutlass.const_expr(self.direct_dkv):
-            # The TMEM quad holds columns eight apart. Undo the same 32-column
-            # permutation as convert_dkv, directly at the global atomic address.
-            column = panel * Int32(128) + (vector // 8) * 32 + ((vector % 8) // 4) * 4 + vector % 4
-            for j in cutlass.range_constexpr(4):
-                cute.arch.atomic_add((row.iterator + column + Int32(8 * j)).llvm_ptr, values[j])
-        else:
-            target = row.iterator + panel * Int32(128) + vector * Int32(4)
-            cute.arch.atomic_add(target.llvm_ptr, values.load())
+        if cutlass.const_expr(self.direct_dkv and self.max_topk == 512):
+            # Lanes differing in bits 2 and 3 hold the same KV row. Transpose
+            # their 4x4 register tile so each lane can add four adjacent columns.
+            # Every reducer lane participates, including lanes with a masked key.
+            for stage in cutlass.range_constexpr(2):
+                bit = 1 << stage
+                high = (dp_idx & Int32(4 * bit)) != 0
+                for pair in cutlass.range_constexpr(2):
+                    lo = (pair // bit) * (2 * bit) + pair % bit
+                    hi = lo + bit
+                    a, b = values[lo], values[hi]
+                    exchanged = cute.arch.shuffle_sync_bfly(a if high else b, offset=4 * bit)
+                    values[lo] = exchanged if high else a
+                    values[hi] = b if high else exchanged
+        if kv_index >= Int32(0) and kv_index < seqlen_kv:
+            row = dkv[None, kv_index, (0, batch)]
+            base = row.iterator + panel * Int32(128)
+            if cutlass.const_expr(self.direct_dkv):
+                # Undo the same 32-column permutation as convert_dkv.
+                group = base + (vector // 8) * 32 + ((vector % 8) // 4) * 4
+                if cutlass.const_expr(self.max_topk == 512):
+                    cute.arch.atomic_add((group + (vector % 4) * 8).llvm_ptr, values.load())
+                else:
+                    for j in cutlass.range_constexpr(4):
+                        cute.arch.atomic_add((group + vector % 4 + Int32(8 * j)).llvm_ptr, values[j])
+            else:
+                cute.arch.atomic_add((base + vector * Int32(4)).llvm_ptr, values.load())
 
     @cute.jit
     def _deposit_rank_panel(self, values: cute.Tensor, r_dest: cute.Tensor, r_dense: cute.Tensor, mRows: cute.Tensor, dimension_panel: Int32, dp_idx: Int32):
