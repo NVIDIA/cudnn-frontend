@@ -84,16 +84,18 @@ class Geometry(D256Geometry):
     bi: bool = True
     # The plan's programmatic-dependent-launch form (the attention and its ordered fixup), read by the lowering.
     use_pdl: bool = False
+    # Release the fixup after the prologue (the grid fits one wave) instead of at grid exit.
+    pdl_early_release: bool = False
 
     def configure_params(self, params):
         params = replace(params, batch_invariant=1)
         if self.head_dim != 256:
-            return super().configure_params(params)
+            return replace(super().configure_params(params), decode_pdl_early_release=int(self.pdl_early_release))
         from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
 
         # The native D256 width keeps the body's own Q and K/V streams; only the live-column softmax is the class's.
         values = vars(replace(params, decode_q_tile=self.query_tile)).copy()
-        values.update(decode_head_dim=256, decode_live_columns=self.live_columns)
+        values.update(decode_head_dim=256, decode_live_columns=self.live_columns, decode_pdl_early_release=int(self.pdl_early_release))
         return TemplateParamsDecode(**values)
 
 
@@ -108,5 +110,8 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     # PDL on both launches lets a decode step start under the previous call's fixup. A split sink folds in the combine
     # entries that carry no PDL form (api_dsl declines that pair), so a sink plan launches plain.
     use_pdl = graph_pdl_default() and not facts.has_sink
-    geometry = Geometry(SWAP_AB, QUERY_TILE, head_dim=head_dim, live_columns=live_columns, early_q=True, use_pdl=use_pdl)
+    # One CTA per (batch, head unit, chunk): a unit is a KV head's packed group or one Q head (<= 16 live rows either way).
+    ctas = facts.b * (facts.h_kv if knobs.pack_gqa else facts.h_q) * knobs.split_kv
+    early = use_pdl and ctas <= (facts.device_sm_count or 0)
+    geometry = Geometry(SWAP_AB, QUERY_TILE, head_dim=head_dim, live_columns=live_columns, early_q=True, use_pdl=use_pdl, pdl_early_release=early)
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

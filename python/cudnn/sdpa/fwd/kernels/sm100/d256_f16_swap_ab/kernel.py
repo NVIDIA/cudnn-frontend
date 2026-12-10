@@ -472,8 +472,9 @@ def _tmaldg_warp_group(
         wait_on_dependent_grids()
         # The prologue is behind this CTA: release the dependent grid so it stages its own while the mainloop runs (its wait
         # still blocks on this grid's completion and memory flush, wherever this trigger sits). The batch-invariant class
-        # releases at grid exit instead: its ordered fixup's CTAs, released early, park on SMs this grid still needs at long KV.
-        if cutlass.const_expr(not BI):
+        # releases here only when its grid fits one wave; otherwise its fixup's CTAs would park on SMs later waves need, and
+        # the release happens at grid exit.
+        if cutlass.const_expr(not BI or bool(getattr(CFG, "PDL_EARLY_RELEASE", 0))):
             launch_dependent_grids()
 
     lo, hi, eff_seqlen_kv, _eq, _ql = _unit_bounds(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, split_idx, seqlen_q, seqlen_kv, tok0)

@@ -14,3 +14,5 @@ class TemplateParamsDecode(TemplateParams):
 
     decode_head_dim: int = 128
     decode_live_columns: int = 0
+    # The batch-invariant tile's PDL release: 1 = after the prologue, 0 = at grid exit (batch_invariant.lower decides).
+    decode_pdl_early_release: int = 0
