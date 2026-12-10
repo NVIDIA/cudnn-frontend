@@ -4,6 +4,34 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### DeCo attention forward (2026-12-09 PT)
+
+`cudnn.ops.deco_attention_forward` (experimental; `python/cudnn/deco_attention/`), forward only. Operands come from
+`deco_attention_prepare_forward` once per sequence; batches are built from those bytes. The prepare step is not covered.
+Suite: [test_deco_attention_determinism.py](../deco_attention/cutedsl/test_deco_attention_determinism.py).
+
+| Check | Measured result |
+| --- | --- |
+| Eight replays with fresh outputs under concurrent GPU work (`assert_replays`), 1 x 2048 x 2 | Matched bytewise |
+| Sequences of 1024 x 2 alone, packed as (0, 1, 2), (2, 0, 1) and duplicated (1, 1, 0), and beside a changed neighbor | Each row matched its alone bytes |
+| Warm K/V stage reuse (`assert_warm_stress`), 1 x 16384 x 8, 512 thread blocks, 128 refills per launch | 0 wrong of 3000 warm and 3000 poisoned launches; control failed 200 of 200 |
+| 400 replays of 1 x 16384 x 8 under the production default minus the switches that shorten the S load / next QK^T window (`test_replay_with_stretched_handoff`, L1) | Matched bytewise. At the pre-fix revision on B200: 400 of 400 launches differed |
+| Independent reference (FP32 attention over the dequantized operands, [numerics suite](../deco_attention/cutedsl/test_deco_attention.py)) | Relative L2 below 0.05 |
+| Hardware golden JSONs | None committed |
+
+The first CI run (GB200, 152 SMs) caught two cold launches that differed in one warp's 32 rows. The softmax released
+S to the next QK^T before its TMEM load had drained (the `relld` switch, now removed). On B200 the old default set
+missed 1 in 3,000 to 30,000 launches, and the stretched set with that release missed every launch; without it, 0 of
+30,000 in both sets. B300 (SM103, fused load-and-max) showed 0 of 30,000 with or without it.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs, driver 615.71.10) | cuDNN 9.29.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 / CUDA 13.4 | `pytest -m "L0 or L1" deco_attention/cutedsl` | 24 passed, 1 skipped (the other-architecture decline) |
+| B300 SXM6 AC (SM103, 148 SMs, driver 620.70.10) | same | same | 24 passed, 1 skipped |
+| DRIVE P2021 (cc 10.0, 68 SMs, driver 595.71.05) | same | same | 24 passed, 1 skipped |
+| H100 NVL (SM90) | same | same | 6 passed (the declines), 19 skipped |
+| SM107 | Unsupported (declines before compiling) | | |
+
 ### Fused NVFP4 QDQ forward (2026-12-08)
 
 `cudnn.ops.nvfp4_qdq_forward` and `cudnn.ops.nvfp4_qdq_grouped_forward` (`python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py`, forward-only — no backward op). Every 1x16 block is owned independently by one thread, and the internal FP32 amax reduction (`amax=None` / `amaxes=None`) folds magnitudes with NaN-propagating unsigned integer max atomics and canonicalizes NaN payloads to `0x7FC00000`.

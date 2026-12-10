@@ -1665,6 +1665,8 @@ cudnn.ops.cutemok_backward
 cudnn.ops.cutemok_forward
 cudnn.ops.cutemok_prepare
 cudnn.ops.cutemok_quantize_weights
+cudnn.ops.deco_attention_forward
+cudnn.ops.deco_attention_prepare_forward
 cudnn.ops.dense_gemm_backward
 cudnn.ops.dense_gemm_forward
 cudnn.ops.dense_indexer_kl_forward
