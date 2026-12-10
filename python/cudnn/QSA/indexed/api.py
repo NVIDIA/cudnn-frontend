@@ -94,7 +94,7 @@ class _QsaIndexedPlan(APIBase):
         if reason:
             raise NotImplementedError(reason)
         if self.keys != self.total and cc == (10, 7):
-            raise NotImplementedError("Indexed QSA with more K/V rows than queries requires SM100 or SM103")
+            raise NotImplementedError("Indexed QSA with more K/V rows than queries requires SM90, SM100 or SM103")
         self.arch = cc[0] * 10 + cc[1]
         self.sms = torch.cuda.get_device_properties(self.device).multi_processor_count
         if self.direction == "bprop":

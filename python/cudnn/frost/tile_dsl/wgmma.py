@@ -3,7 +3,7 @@
 
 """SM90 WGMMA helpers for SW128 shared memory and FP32 accumulators.
 
-The supported forms are SS and RS ``m64n{64,128,256}k16`` with F16 or BF16 inputs. For warpgroup-local thread ``t``, C
+The supported forms are SS ``m64n{8,16,24,48,64,128,256}k16`` and RS ``m64n{64,128,256}k16`` with F16 or BF16 inputs. For warpgroup-local thread ``t``, C
 slot ``i`` maps to row ``16*(t//32) + (t%32)//4 + 8*((i//2)%2)`` and column
 ``2*(t%4) + i%2 + 8*(i//4)``; RS A words use the same rows. Callers frame the
 instructions with the WGMMA fence, commit, and wait primitives and keep every

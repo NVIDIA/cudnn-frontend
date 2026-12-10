@@ -122,7 +122,7 @@ class LaunchPlan:
         T = int(seq_len)
         TQ = T if query_len is None else int(query_len)
         assert 1 <= TQ <= T, f"{TQ} queries for {T} K/V rows"
-        assert TQ == T or (seq_mode != SEQ_ORIGIN and not rubin), "queries behind other K/V rows need the SM100 kernels and SEQ_SINGLE or SEQ_CU"
+        assert TQ == T or (seq_mode != SEQ_ORIGIN and not rubin), "queries behind other K/V rows need the SM90/SM100 kernels and SEQ_SINGLE or SEQ_CU"
         Q0 = T - TQ
         assert hkv in (1, 2), f"{hkv} KV heads"
         assert gq in (8, GQ) or (gq == 6 and hkv == 1), f"{gq} query heads per KV head with {hkv} KV heads"
@@ -181,8 +181,8 @@ class LaunchPlan:
         nsq = 0 if not self.has_sparse else T - max(dense_cap if seq_mode == SEQ_SINGLE else DENSE_QUERIES_MAX, Q0)
         self.window_capacity = min(nsq, SPARSE_WINDOW_QUERIES)
         self.query_windows = tuple((lo, min(lo + SPARSE_WINDOW_QUERIES, nsq)) for lo in range(0, nsq, SPARSE_WINDOW_QUERIES))
-        # the query-major kernel's item is a query, or a pair of queries with one KV head
-        self.sparse_ctas = min(num_sms, (self.window_capacity + 1) // 2 if hkv == 1 else self.window_capacity)
+        # the query-major kernel's item is a query, or a pair of queries with one KV head on SM100+
+        self.sparse_ctas = min(num_sms, (self.window_capacity + 1) // 2 if (hkv == 1 and self.arch != 90) else self.window_capacity)
         # inverted index of the sparse queries: ranges of QR queries, one key per (range, block), one slot per pair
         self.num_ranges = (self.window_capacity + QR - 1) // QR
         assert self.num_ranges <= 2, "the key-major kernel walks the active keys of at most two ranges"
@@ -191,7 +191,7 @@ class LaunchPlan:
         self.keys_per_range = (T + 8) // 8 * 8
         self.num_keys = self.num_ranges * self.keys_per_range
         self.num_pairs = self.num_ranges * RANGE_PAIRS
-        self.key_name = f"key_skip{1 if T >= KEY_SKIP_MIN_T else 0}"
+        self.key_name = "key_skip0" if self.arch == 90 else f"key_skip{1 if T >= KEY_SKIP_MIN_T else 0}"
         self.key_ctas = num_sms
         # the sparse accumulators also take the lowest of a key tile's ordered dense bands
         self.sum_sparse = self.has_sparse or self.deterministic
@@ -489,10 +489,11 @@ def compile_kernels(plan: LaunchPlan, dtype) -> dict:
     Every extent is symbolic, so one set of artifacts serves all sequence lengths of a path on one architecture.
     """
     names = ["seq_scan", "seq_fill", "prep", "bitmap"]
+    dense_name = "dense" if (not plan.has_sparse or plan.arch == 90) else "dense_pdl"
     if plan.has_sparse:
-        names += ["window", "part", "scan", "fill", "query", plan.key_name, "dense_pdl", "fin_sparse"]
+        names += ["window", "part", "scan", "fill", "query", plan.key_name, dense_name, "fin_sparse"]
     else:
-        names += ["dense", "fin_sparse" if plan.sum_sparse else "fin"]
+        names += [dense_name, "fin_sparse" if plan.sum_sparse else "fin"]
     config = {
         "dtype": dtype,
         "hkv": plan.hkv,
@@ -710,7 +711,7 @@ def launch(plan, fns, q, k, v, out, dout, lse, ids, counts, first, lo, hi, dq, d
                 stream,
             )
         # The dense grid backfills only the final key-major grid, so it launches once, after the windows.
-        fns["dense_pdl"](*dense_args, stream)
+        fns["dense" if plan.arch == 90 else "dense_pdl"](*dense_args, stream)
     else:
         fns["dense"](*dense_args, stream)
     fns["fin_sparse" if plan.sum_sparse else "fin"](*fin_args)
@@ -724,7 +725,7 @@ def dsl_cuda_major():
 
 
 def backward(grad_out, q, k, v, out_fp32, lse, sel_blocks, lo, hi, tok_base, block_first, block_last, scale, arch, deterministic=False):
-    """``cudnn.ops.qsa_backward`` on SM100 / SM103 / SM107: the compacted selection through the launch sequence above."""
+    """``cudnn.ops.qsa_backward`` on SM90 / SM100 / SM103 / SM107: the compacted selection through the launch sequence above."""
     from cudnn.api_base import TupleDict, WorkspaceCarver
     from . import _metadata
 

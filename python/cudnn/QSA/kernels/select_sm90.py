@@ -51,8 +51,10 @@ def frost_qsa_select_score_sm90(
 ):
     lane = Int32(cute.arch.thread_idx()[0] % 32)
     warp = Int32(cute.arch.thread_idx()[0] // 32)
-    tile, key_tile, batch_z = cute.arch.block_idx()
+    tile, key_tile_y, batch_z = cute.arch.block_idx()
+    grid_y = cute.arch.grid_dim()[1]
     grid_z = cute.arch.grid_dim()[2]
+    n_key_tiles = (Int32(k.shape[1]) + Int32(127)) // Int32(128)
     group, col = lane // 4, lane % 4
     per_tile = cutlass.const_expr(max(1, 16 // HEADS))
     m_tiles = cutlass.const_expr(max(1, HEADS // 16))
@@ -65,12 +67,11 @@ def frost_qsa_select_score_sm90(
         origin = Int32(0)
         if cutlass.const_expr(pos is not None):
             origin = pos[batch]
-        key0 = Int32(key_tile) * 128 + warp * 32
         max_visible = cute.math.min(
             (origin + cute.math.min(start + per_tile, end - first)) // ratio,
             Int32(k.shape[1]),
         )
-        if first + start < end and key0 < max_visible:
+        if first + start < end and Int32(key_tile_y) * 128 + warp * 32 < max_visible:
             q_ptr, k_ptr = q.iterator.raw_ptr(), k.iterator.raw_ptr()
             a_words, weights = [], []
             for m in cutlass.range_constexpr(m_tiles):
@@ -97,58 +98,61 @@ def frost_qsa_select_score_sm90(
                     wh.append(weight)
                 a_words.append(halves)
                 weights.append(wh)
-            for n in cutlass.range_constexpr(4):
-                key = key0 + n * 8 + group
-                accum = [[opaque_f32_zero() for _ in range(4)] for _ in range(m_tiles)]
-                for step in cutlass.range_constexpr(steps):
-                    kw = []
-                    for part in cutlass.range_constexpr(2):
-                        d = step * (elements * 8) + col * elements + part * (elements * 4)
-                        word = Int32(0)
-                        if key < max_visible:
-                            word = _word(k_ptr, (Int64(batch) * k.shape[1] + key) * 128 + d, elements)
-                        kw.append(word)
-                    for m in cutlass.range_constexpr(m_tiles):
-                        lo, hi = a_words[m][0], a_words[m][1]
-                        if cutlass.const_expr(fp8):
-                            c0, c1, c2, c3 = mma_m16n8k32_f32(
-                                lo[2 * step],
-                                hi[2 * step],
-                                lo[2 * step + 1],
-                                hi[2 * step + 1],
-                                *kw,
-                                *accum[m],
-                                ab_dtype=q.element_type,
-                            )
-                        else:
-                            c0, c1, c2, c3 = mma_m16n8k16_f32(
-                                lo[2 * step],
-                                hi[2 * step],
-                                lo[2 * step + 1],
-                                hi[2 * step + 1],
-                                *kw,
-                                *accum[m],
-                                ab_dtype=q.element_type,
-                            )
-                        accum[m] = [c0, c1, c2, c3]
-                for half in cutlass.range_constexpr(2 if HEADS < 16 else 1):
-                    mr = group + half * 8
-                    row = start + mr // HEADS
-                    visible = cute.math.min((origin + row + 1) // ratio, Int32(k.shape[1]))
-                    base = offsets[batch] + _prefix(Int64(origin) + row, ratio) - _prefix(Int64(origin), ratio)
-                    for side in cutlass.range_constexpr(2):
-                        value = Float32(0)
-                        for m in cutlass.range_constexpr(m_tiles):
-                            if cutlass.const_expr(HEADS < 16):
-                                value += cute.math.max(accum[m][half * 2 + side], 0.0) * weights[m][half]
-                            else:
-                                value += cute.math.max(accum[m][side], 0.0) * weights[m][0]
-                                value += cute.math.max(accum[m][2 + side], 0.0) * weights[m][1]
-                        for shift in cutlass.range_constexpr((min(HEADS, 8)).bit_length() - 1):
-                            value += cute.arch.shuffle_sync_bfly(value, 4 << shift)
-                        output_key = key0 + n * 8 + col * 2 + side
-                        if group % min(HEADS, 8) == 0 and first + row < end and output_key < visible:
-                            cand[base + output_key] = value * scale
+            for key_tile in cutlass.range(key_tile_y, n_key_tiles, grid_y, unroll=1):
+                key0 = Int32(key_tile) * 128 + warp * 32
+                if key0 < max_visible:
+                    for n in cutlass.range_constexpr(4):
+                        key = key0 + n * 8 + group
+                        accum = [[opaque_f32_zero() for _ in range(4)] for _ in range(m_tiles)]
+                        for step in cutlass.range_constexpr(steps):
+                            kw = []
+                            for part in cutlass.range_constexpr(2):
+                                d = step * (elements * 8) + col * elements + part * (elements * 4)
+                                word = Int32(0)
+                                if key < max_visible:
+                                    word = _word(k_ptr, (Int64(batch) * k.shape[1] + key) * 128 + d, elements)
+                                kw.append(word)
+                            for m in cutlass.range_constexpr(m_tiles):
+                                lo, hi = a_words[m][0], a_words[m][1]
+                                if cutlass.const_expr(fp8):
+                                    c0, c1, c2, c3 = mma_m16n8k32_f32(
+                                        lo[2 * step],
+                                        hi[2 * step],
+                                        lo[2 * step + 1],
+                                        hi[2 * step + 1],
+                                        *kw,
+                                        *accum[m],
+                                        ab_dtype=q.element_type,
+                                    )
+                                else:
+                                    c0, c1, c2, c3 = mma_m16n8k16_f32(
+                                        lo[2 * step],
+                                        hi[2 * step],
+                                        lo[2 * step + 1],
+                                        hi[2 * step + 1],
+                                        *kw,
+                                        *accum[m],
+                                        ab_dtype=q.element_type,
+                                    )
+                                accum[m] = [c0, c1, c2, c3]
+                        for half in cutlass.range_constexpr(2 if HEADS < 16 else 1):
+                            mr = group + half * 8
+                            row = start + mr // HEADS
+                            visible = cute.math.min((origin + row + 1) // ratio, Int32(k.shape[1]))
+                            base = offsets[batch] + _prefix(Int64(origin) + row, ratio) - _prefix(Int64(origin), ratio)
+                            for side in cutlass.range_constexpr(2):
+                                value = Float32(0)
+                                for m in cutlass.range_constexpr(m_tiles):
+                                    if cutlass.const_expr(HEADS < 16):
+                                        value += cute.math.max(accum[m][half * 2 + side], 0.0) * weights[m][half]
+                                    else:
+                                        value += cute.math.max(accum[m][side], 0.0) * weights[m][0]
+                                        value += cute.math.max(accum[m][2 + side], 0.0) * weights[m][1]
+                                for shift in cutlass.range_constexpr((min(HEADS, 8)).bit_length() - 1):
+                                    value += cute.arch.shuffle_sync_bfly(value, 4 << shift)
+                                output_key = key0 + n * 8 + col * 2 + side
+                                if group % min(HEADS, 8) == 0 and first + row < end and output_key < visible:
+                                    cand[base + output_key] = value * scale
 
 
 frost_qsa_select_score_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -172,7 +176,7 @@ def _host(
     frost_qsa_select_score_sm90(q, k, w, cu, pos, offsets, cand, scale, ratio, HEADS).launch(
         grid=(
             cute.ceil_div(max_q, max(1, 16 // HEADS)),
-            cute.ceil_div(k.shape[1], 128),
+            cute.math.min((Int32(k.shape[1]) + Int32(127)) // Int32(128), Int32(65535)),
             cute.math.min(Int32(k.shape[0]), Int32(65535)),
         ),
         block=(128, 1, 1),

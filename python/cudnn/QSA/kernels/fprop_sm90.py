@@ -20,6 +20,7 @@ from cuda.bindings import driver as cuda
 
 from cudnn.frost.compiled_cache import compile_cached, template_key
 from cudnn.frost.tile_dsl.barrier import MBarrier, PipelineState, Producer, advance
+from cudnn.frost.tile_dsl.consume import consume_then_arrive, release_zero
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b
 from cudnn.frost.tile_dsl.wgmma import wgmma_m64nNk16_f32, wgmma_smem_desc
 
@@ -105,7 +106,9 @@ def _fprop_body(
     last: cute.Tensor,
     scale: F32,
     group_size: cutlass.Constexpr[int],
+    rz_arg: I32,
 ):
+    rz = release_zero(rz_arg)
     query, head, _ = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
     wg = cute.arch.make_warp_uniform(tid // WG_THREADS)
@@ -124,7 +127,6 @@ def _fprop_body(
     pf_smem = cutlass.Array(F32, TILE_N * NQ, alignment=16, space=cutlass.AddressSpace.smem)
     keys_smem = cutlass.Array(I32, KV_STAGES * TILE_N, alignment=16, space=cutlass.AddressSpace.smem)
     red_smem = cutlass.Array(F32, 4 * NQ, alignment=16, space=cutlass.AddressSpace.smem)
-    sink_smem = cutlass.Array(F32, WG_THREADS, alignment=16, space=cutlass.AddressSpace.smem)
     large_smem = cutlass.Array(I32, 1, alignment=4, space=cutlass.AddressSpace.smem)
     bars = _bars()
 
@@ -359,6 +361,7 @@ def _fprop_body(
                 o1.store(v1)
                 o2.store(v2)
                 o3.store(v3)
+                bars.kv_empty[state.idx].arrive()
             else:
                 for h_slot in cutlass.range_constexpr(4):
                     head_col = c_quad + (h_slot % 2) + 8 * (h_slot // 2)
@@ -393,14 +396,9 @@ def _fprop_body(
                         o2.store(new_v)
                     else:
                         o3.store(new_v)
-                # The producer may overwrite this stage as soon as kv_empty is signaled, so all V reads must finish first.
-                sink_sum = F32(0.0)
-                v0s, v1s, v2s, v3s = o0.load(0, 8), o1.load(0, 8), o2.load(0, 8), o3.load(0, 8)
-                for j in cutlass.range_constexpr(8):
-                    sink_sum = sink_sum + v0s[j] + v1s[j] + v2s[j] + v3s[j]
-                sink_smem[ltid] = sink_sum
+                # The producer may overwrite this stage as soon as kv_empty is signaled, so tie the arrive to the scalar V accumulations.
+                consume_then_arrive(bars.kv_empty[state.idx], (o0.load(0, 8), o1.load(0, 8), o2.load(0, 8), o3.load(0, 8)), rz)
 
-            bars.kv_empty[state.idx].arrive()
             state = advance(state, KV_STAGES)
 
         m_fin = m_reg.load(0, 4)
@@ -455,12 +453,13 @@ def frost_qsa_fprop_sm90(
     mode,
     scale: F32,
     group_size: cutlass.Constexpr[int],
+    rz_arg: I32,
 ):
     active = True
     if cutlass.const_expr(mode is not None):
         active = mode[I64(cute.arch.block_idx()[0] // 128)] != 0
     if active:
-        _fprop_body(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, group_size)
+        _fprop_body(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, group_size, rz_arg)
 
 
 frost_qsa_fprop_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -469,7 +468,7 @@ frost_qsa_fprop_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 @cute.jit
 def _fprop_host(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale: F32, stream: cuda.CUstream):
     group_size = q.shape[1] // k.shape[1]
-    frost_qsa_fprop_sm90(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale, group_size).launch(
+    frost_qsa_fprop_sm90(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale, group_size, I32(0)).launch(
         grid=(q.shape[0], k.shape[1], 1),
         block=(THREADS, 1, 1),
         stream=stream,

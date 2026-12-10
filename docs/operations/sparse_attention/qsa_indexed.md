@@ -141,8 +141,8 @@ backward engine described in QSA ([docs](/operations/sparse_attention/qsa), [Git
 which also describes `deterministic` and gives the record
 and workspace sizing.
 
-The backward (every head geometry) requires the **CUDA 13 CuTeDSL compiler** in
-addition to the CuTeDSL versions and architectures above. A CUDA 13 PyTorch
+On SM100-family GPUs, the backward (every head geometry) requires the **CUDA 13 CuTeDSL compiler** in
+addition to the CuTeDSL versions and architectures above (SM90 supports both CUDA 12 and CUDA 13 builds). A CUDA 13 PyTorch
 build alone does not establish the DSL compiler version; unsupported compiler
 builds are rejected before kernel compilation.
 

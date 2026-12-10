@@ -103,8 +103,8 @@ selected key within `lo <= j <= hi`, keys after itself included. A query inside
 the dense prefix of a long sequence that selects a key past that prefix leaves
 its dQ NaN and contributes nothing to those keys' dK / dV. A query past the
 dense prefix holds at most 513 selected blocks (top-512 and the causal tail);
-a longer list contributes nothing and leaves that query's dQ NaN. The one-KV-head
-flavors (12Q/1KV and 6Q/1KV) need the CUDA 13 build of CuTe DSL; 6Q/1KV runs the
+a longer list contributes nothing and leaves that query's dQ NaN. On SM100-family GPUs, the one-KV-head
+flavors (12Q/1KV, 8Q/1KV and 6Q/1KV) need the CUDA 13 build of CuTe DSL (SM90 supports both CUDA 12 and CUDA 13 builds); 6Q/1KV runs the
 same kernels with six real head rows in the 12-row query tiles, so it costs as much as 12Q/1KV.
 The bitmap entry reads the sequences from `tok_base`;
 `qsa_indexed_backward` describes packed documents through

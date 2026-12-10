@@ -50,11 +50,19 @@ from .bprop_sm100 import (
     _rot,
     _tile_groups,
     _unit_ticket,
-    _wait_above,
 )
 
 I64 = cutlass.Int64
 FROST_SOURCE_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
+
+
+@cute.jit
+def _wait_above_gpu(ptr, value):
+    # Spin with relaxed loads, then emit a side-effecting GPU acquire-release fence so LLVM cannot DCE the ordering.
+    x = prims.load_ext(ptr, order=prims.MemOrder.RELAXED, scope=prims.MemScope.GPU)
+    while x <= value:
+        x = prims.load_ext(ptr, order=prims.MemOrder.RELAXED, scope=prims.MemScope.GPU)
+    prims.fence_acq_rel(prims.MemScope.GPU)
 
 
 @cute.jit
@@ -1331,7 +1339,7 @@ def qsa_bwd_dense_sm90(
                     if cutlass.const_expr(DET):
                         if tid == DP_WG:
                             if half == 1:
-                                _wait_above(dense_sync_ptr + (DP_SYNC + unit_idx * DP_SYNC), k_step)
+                                _wait_above_gpu(dense_sync_ptr + (DP_SYNC + unit_idx * DP_SYNC), k_step)
                             elif (tile > 0) & (g >= n_lo) & (g < n_top):
                                 dist = n_top - 1 - g
                                 nb = dist // Ut
@@ -1340,7 +1348,8 @@ def qsa_bwd_dense_sm90(
                                 n_hi = n_top - nb * Ut
                                 nk_prev = n_hi - 1 - g
                                 prev_unit = _unit_ticket(nb, tile - 1, hk, ntiles, HKV)
-                                _wait_above(dense_sync_ptr + (DP_SYNC + prev_unit * DP_SYNC + 1), nk_prev)
+                                if prev_unit < unit_idx:
+                                    _wait_above_gpu(dense_sync_ptr + (DP_SYNC + prev_unit * DP_SYNC + 1), nk_prev)
                         prims.barrier_cta_sync(3, thread_count=2 * DP_WG)
 
                     dq_row0 = _dq_reduce_row(g, Q0)
@@ -1391,7 +1400,7 @@ def qsa_bwd_dense_sm90(
                     # Even when this sub_tile skips group g (adds 0), publish step k_step so sub_tile + 1 never stalls.
                     if tid == DP_WG:
                         if half == 1:
-                            _wait_above(dense_sync_ptr + (DP_SYNC + unit_idx * DP_SYNC), k_step)
+                            _wait_above_gpu(dense_sync_ptr + (DP_SYNC + unit_idx * DP_SYNC), k_step)
                         elif (tile > 0) & (g >= n_lo) & (g < n_top):
                             dist = n_top - 1 - g
                             nb = dist // Ut
@@ -1400,7 +1409,8 @@ def qsa_bwd_dense_sm90(
                             n_hi = n_top - nb * Ut
                             nk_prev = n_hi - 1 - g
                             prev_unit = _unit_ticket(nb, tile - 1, hk, ntiles, HKV)
-                            _wait_above(dense_sync_ptr + (DP_SYNC + prev_unit * DP_SYNC + 1), nk_prev)
+                            if prev_unit < unit_idx:
+                                _wait_above_gpu(dense_sync_ptr + (DP_SYNC + prev_unit * DP_SYNC + 1), nk_prev)
                         _publish(dense_sync_ptr + (DP_SYNC + unit_idx * DP_SYNC + half), k_step + 1)
 
             dv_dst_ptr = dense_dv_acc_ptr
@@ -1413,9 +1423,9 @@ def qsa_bwd_dense_sm90(
                     # Bands shrink monotonically from t_top, so any active band's predecessor band - 1 is non-empty and publishes KV done.
                     if tid == DP_WG:
                         if kv_after >= 0:
-                            _wait_above(dense_sync_ptr + (DP_SYNC + kv_after), I32(0))
+                            _wait_above_gpu(dense_sync_ptr + (DP_SYNC + kv_after), I32(0))
                         if kv_first >= 0:
-                            _wait_above(dense_sync_ptr + (DP_SYNC + kv_first), I32(0))
+                            _wait_above_gpu(dense_sync_ptr + (DP_SYNC + kv_first), I32(0))
                     prims.barrier_cta_sync(3, thread_count=2 * DP_WG)
 
             dv_f = dv_acc.load(0, 64)
