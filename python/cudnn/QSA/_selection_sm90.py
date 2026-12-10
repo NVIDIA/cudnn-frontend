@@ -28,6 +28,7 @@ def select(
     cand,
     offsets,
     stream,
+    cand_size=None,
     scores_only=False,
 ):
     import cutlass
@@ -62,8 +63,13 @@ def select(
         else:
             if offsets.shape != (batch + 1,) or offsets.dtype != torch.int64 or offsets.device != q.device or not offsets.is_contiguous():
                 raise ValueError("cand_batch_offsets must be contiguous int64 [B + 1] on qi's device")
-            # Under CUDA-graph capture avoid D2H readback (caller guarantees buffer sizing); outside capture verify capacity.
-            size = cand.numel() if (capturing and cand is not None) else int(offsets[-1].item())
+            if cand_size is not None:
+                size = int(cand_size)
+            elif capturing and cand is not None:
+                # Under CUDA-graph capture avoid D2H readback (caller guarantees buffer sizing).
+                size = cand.numel()
+            else:
+                size = int(offsets[-1].item())
         if cand is None:
             cand = torch.empty(size, dtype=torch.float32, device=q.device)
         if cand.dtype != torch.float32 or cand.device != q.device or not cand.is_contiguous() or cand.data_ptr() % 16:

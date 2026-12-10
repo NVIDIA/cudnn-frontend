@@ -497,6 +497,7 @@ def _decode_sm90(qi, kbar, kv_lens, top_k, block_size, list_per_sequence, scale,
                 cand=cand,
                 offsets=offsets,
                 stream=stream,
+                cand_size=batch * n_blocks_max,
                 scores_only=tie_break == 2,
             )
             if tie_break == 2:
