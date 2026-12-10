@@ -154,21 +154,21 @@ def test_rejected_overlaps(bi_device, case):
 
 
 @pytest.mark.parametrize(
-    "hidden, dtype, residual",
+    "hidden, dtype",
     [
-        pytest.param(4096, torch.bfloat16, True, id="bf16-h4096"),
-        pytest.param(128, torch.bfloat16, True, id="bf16-h128-subwarp"),
-        pytest.param(100, torch.bfloat16, True, id="bf16-h100-8byte-granules"),
-        pytest.param(1002, torch.bfloat16, True, id="bf16-h1002-4byte-granules"),
-        pytest.param(4097, torch.bfloat16, True, id="bf16-h4097-2byte-granules"),
-        pytest.param(2049, torch.float32, True, id="fp32-h2049"),
-        pytest.param(1002, torch.float16, True, id="fp16-h1002-4byte-granules"),
+        pytest.param(4096, torch.bfloat16, id="bf16-h4096"),
+        pytest.param(128, torch.bfloat16, id="bf16-h128-subwarp"),
+        pytest.param(100, torch.bfloat16, id="bf16-h100-8byte-granules"),
+        pytest.param(1002, torch.bfloat16, id="bf16-h1002-4byte-granules"),
+        pytest.param(4097, torch.bfloat16, id="bf16-h4097-2byte-granules"),
+        pytest.param(2049, torch.float32, id="fp32-h2049"),
+        pytest.param(1002, torch.float16, id="fp16-h1002-4byte-granules"),
     ],
 )
-def test_staging_placements_compute_the_class(bi_device, hidden, dtype, residual):
+def test_staging_placements_compute_the_class(bi_device, hidden, dtype):
     """Direct and staged loads of both rows, rows held in registers or read back from shared memory (the FP32 sum added
     again from both staged rows), and CTAs of several rows."""
-    assert_placements(bi_device, ROWS, hidden, dtype, staging_placements, residual=residual)
+    assert_placements(bi_device, ROWS, hidden, dtype, staging_placements, residual=True)
 
 
 @pytest.mark.parametrize("hidden, dtype", [p for p in CLUSTER_CLASSES if p.id in ("bf16-h65536", "bf16-h131072-two-blocks")])

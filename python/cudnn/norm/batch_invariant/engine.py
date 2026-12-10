@@ -111,8 +111,8 @@ class _RmsNorm:
     and ``sf`` the tensor of the scale bytes of a block-scaled Q, laid out as ``sf_layout``. ``pdl`` launches the kernel
     with programmatic dependent launch. With a residual add the kernel normalizes the FP32 sum, which
     ``operands["sum"]`` stores rounded. ``sf_linear`` is the tensor of the scale bytes in the linear layout when the
-    graph writes both layouts. The row operand Y of a quantized graph is Y itself or, with ``y_copy``, the output of an
-    identity of the virtual Y, in its own dtype (``y_dtype``).
+    graph writes both layouts. The row operand Y of a quantized graph is Y itself or, with ``copy_dtype``, the output of
+    an identity of the virtual Y in that dtype.
     """
 
     operands: Dict[str, object]
@@ -132,7 +132,7 @@ class _RmsNorm:
     sf_layout: str = ""
     pdl: bool = False
     sf_linear: Optional[object] = None
-    y_copy: bool = False
+    copy_dtype: str = ""
 
     @property
     def residual(self) -> bool:
@@ -145,7 +145,7 @@ class _RmsNorm:
     @property
     def y_dtype(self) -> str:
         """The dtype the kernel stores Y in: ``out_dtype``, or that of the identity that copies a quantized Y."""
-        return _DTYPES[self.operands["Y"].get_data_type()] if self.store_y else self.out_dtype
+        return self.copy_dtype or self.out_dtype
 
     @property
     def rows(self) -> int:
@@ -277,7 +277,8 @@ def _match(graph) -> _RmsNorm:
         if quantized.sf_linear is not None:
             _check_scale_bytes(quantized.sf_linear, x, hidden, quant, "linear")
         extra = dict(quant=quant, factor=quantized.factor, sf=quantized.sf, sf_layout=sf_layout, sf_linear=quantized.sf_linear)
-        extra.update(y_copy=facts.y_epilogue is not None and facts.y_epilogue.copy_t is not None)
+        copy = facts.y_epilogue.copy_t if facts.y_epilogue is not None else None
+        extra.update(copy_dtype=_DTYPES[copy.get_data_type()] if copy is not None else "")
     return _RmsNorm(operands, layouts, scale, eps, rstd, hidden, stat_ld, in_dtype, w_dtype, out_dtype, vector, **extra, pdl=facts.enable_pdl)
 
 
@@ -882,11 +883,20 @@ class BatchInvariantRmsNormEngine(BaseEngine):
         schedule = schedule_for(cls, op.rows, part, sm_count)
         overrides = bool(graph._cpp_graph_kwargs.get("is_override_shape_enabled"))
         placements = reachable(cls, part, sm_count) if overrides else {schedule.knobs}
-        copy_dtype = op.y_dtype if op.y_copy else ""
         kernels = {
             k: compile_config(
                 make_config(
-                    cls, k, op.w_dtype, op.out_dtype, op.rstd is not None, op.heads, op.store_y, op.sf_layout, op.pdl, copy_dtype, op.sf_linear is not None
+                    cls,
+                    k,
+                    op.w_dtype,
+                    op.out_dtype,
+                    op.rstd is not None,
+                    op.heads,
+                    op.store_y,
+                    op.sf_layout,
+                    pdl=op.pdl,
+                    copy_dtype=op.copy_dtype,
+                    sf_linear=op.sf_linear is not None,
                 ),
                 device,
             )

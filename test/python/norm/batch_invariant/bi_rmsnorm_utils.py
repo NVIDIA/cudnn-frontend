@@ -240,11 +240,6 @@ def _packed(shape):
     return strides
 
 
-def _pdl(pdl: bool) -> dict:
-    """The rmsnorm keyword that requests programmatic dependent launch, or none (the graph without the attribute)."""
-    return {"enable_pdl": True} if pdl else {}
-
-
 def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=False, y_strides=None, pdl=False):
     """A built graph and ``run(rows=None) -> {"y", ["rstd"]}`` over freshly allocated outputs: Y packed, or at
     ``y_strides`` (any rank) when given, and a packed inverse RMS.
@@ -264,7 +259,7 @@ def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=
     eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
     et = graph.tensor_like(eps_cpu, name="epsilon")
     phase = cudnn.norm_forward_phase.TRAINING if training else cudnn.norm_forward_phase.INFERENCE
-    y, inv = graph.rmsnorm(name="rmsnorm", norm_forward_phase=phase, input=xt, scale=wt, bias=None, epsilon=et, **_pdl(pdl))
+    y, inv = graph.rmsnorm(name="rmsnorm", norm_forward_phase=phase, input=xt, scale=wt, bias=None, epsilon=et, enable_pdl=pdl)
     out_dtype = out_dtype or x.dtype
     y_strides = list(y_strides) if y_strides is not None else None
     y.set_output(True).set_data_type(out_dtype).set_dim(list(x.shape)).set_stride(y_strides or _packed(x.shape))
@@ -345,7 +340,7 @@ def build_add(x, residual, w, *, training=False, out_dtype=None, note=True, eps=
     eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
     et = graph.tensor_like(eps_cpu, name="epsilon")
     phase = cudnn.norm_forward_phase.TRAINING if training else cudnn.norm_forward_phase.INFERENCE
-    y, inv = graph.rmsnorm(name="rmsnorm", norm_forward_phase=phase, input=ht, scale=wt, bias=None, epsilon=et, **_pdl(pdl))
+    y, inv = graph.rmsnorm(name="rmsnorm", norm_forward_phase=phase, input=ht, scale=wt, bias=None, epsilon=et, enable_pdl=pdl)
     out_dtype = out_dtype or x.dtype
     y.set_output(True).set_data_type(out_dtype)
     if y_strides is not None:
@@ -439,7 +434,7 @@ def build_quant(
     eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
     et = graph.tensor_like(eps_cpu, name="epsilon")
     phase = cudnn.norm_forward_phase.TRAINING if training else cudnn.norm_forward_phase.INFERENCE
-    y, inv = graph.rmsnorm(name="rmsnorm", norm_forward_phase=phase, input=norm_in, scale=wt, bias=None, epsilon=et, **_pdl(pdl))
+    y, inv = graph.rmsnorm(name="rmsnorm", norm_forward_phase=phase, input=norm_in, scale=wt, bias=None, epsilon=et, enable_pdl=pdl)
     st = stored = None
     if op is None:
         q = y
@@ -544,12 +539,16 @@ SCALE_LAYOUTS = {recipe: ("column", "linear") if sf == cudnn.data_type.FLOAT els
 
 def column_pitch(rows):
     """Elements between the columns of FP32 scales laid out by column."""
-    return -(-rows // 4) * 4
+    from cudnn.norm.batch_invariant._spec import SCALE_COLUMN_ALIGN
+
+    return -(-rows // SCALE_COLUMN_ALIGN) * SCALE_COLUMN_ALIGN
 
 
 def nvfp4_chain(recipe):
     """Whether ``recipe`` (a key of ``BLOCK_RECIPES``) takes the NVFP4 chain: E4M3 scales under a global scale."""
-    return BLOCK_RECIPES[recipe][2] == cudnn.data_type.FP8_E4M3
+    from cudnn.norm.batch_invariant._spec import NVFP4_RECIPES
+
+    return recipe in NVFP4_RECIPES
 
 
 def block_epilogue(recipe):
@@ -639,7 +638,7 @@ def build_block_quant(
     eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
     et = graph.tensor_like(eps_cpu, name="epsilon")
     phase = cudnn.norm_forward_phase.TRAINING if training else cudnn.norm_forward_phase.INFERENCE
-    y, inv = graph.rmsnorm(name="rmsnorm", norm_forward_phase=phase, input=norm_in, scale=wt, bias=None, epsilon=et, **_pdl(pdl))
+    y, inv = graph.rmsnorm(name="rmsnorm", norm_forward_phase=phase, input=norm_in, scale=wt, bias=None, epsilon=et, enable_pdl=pdl)
     y.set_data_type(leaf)
     if y_output:
         y.set_output(True).set_dim(list(x.shape)).set_stride(_packed(x.shape))

@@ -154,9 +154,7 @@ def _build(x, r, w, quant=None, **kwargs):
             return _block_rows(run(rows), quant, x.shape[0] if rows is None else rows, x.shape[-1])
 
         return graph, rows_of
-    if r is None:
-        return build(x, w, **kwargs)
-    return build_add(x, r, w, **kwargs)
+    return build(x, w, **kwargs) if r is None else build_add(x, r, w, **kwargs)
 
 
 def _expected(x, r, w, training, quant=None):
@@ -289,9 +287,7 @@ def test_pdl_launches_read_the_preceding_rows(bi_device, capture):
         xt = graph.tensor(name="X", dim=[heads, tokens, hidden], stride=[hidden, heads * hidden, 1], data_type=torch.bfloat16)
         wt = graph.tensor(name="scale", dim=[1, 1, hidden], stride=[hidden, hidden, 1], data_type=torch.bfloat16)
         et = graph.tensor_like(eps_cpu, name="epsilon")
-        y, _ = graph.rmsnorm(
-            norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=xt, scale=wt, bias=None, epsilon=et, **({"enable_pdl": True} if pdl else {})
-        )
+        y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=xt, scale=wt, bias=None, epsilon=et, enable_pdl=pdl)
         y.set_output(True).set_data_type(torch.bfloat16).set_dim([heads, tokens, hidden]).set_stride([tokens * hidden, hidden, 1])
         graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
         graph.build([cudnn.heur_mode.A])
@@ -574,6 +570,6 @@ def test_known_bytes(bi_device, hidden, training, residual, quant):
         run, expected = _build(x, r, w, quant, training=training)[1], _expected(x, r, w, training, quant)
     out = assert_replays(run)
     assert_bitwise(out, expected, "exact model")
-    op = _kind_id(residual, None).replace("-", "_") + (f"_{quant}" if quant else "")
+    op = ("add_rmsnorm" if residual else "rmsnorm") + (f"_{quant}" if quant else "")
     inputs = {"x": x, "w": w} if r is None else {"x": x, "residual": r, "w": w}
     assert_golden(f"batch_invariant_{op}_bf16_h{hidden}_{'training' if training else 'inference'}", inputs, out, baseline_dir=GOLDENS)
