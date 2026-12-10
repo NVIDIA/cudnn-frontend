@@ -192,31 +192,46 @@ def _paged_decode_graph(s_kv, mask, replay, b=1, h_q=8, h_kv=1, page=16, d=128):
     return g
 
 
+def _ranked(monkeypatch, s_kv, mask, replay):
+    from cudnn.engines.heuristics import rank
+    from cudnn.sdpa import graph_analyzer
+
+    monkeypatch.setattr(graph_analyzer, "_device_cc", lambda: (10, 7))
+    monkeypatch.setattr(graph_analyzer, "_device_sm_count", lambda: 208)
+    g = _paged_decode_graph(s_kv, mask, replay)
+    return [(p.engine_id, p.knobs.split_kv or 1) for p in rank(g, g._candidate_engines(), [])]
+
+
+def _swap_splits(plans):
+    splits = [split for engine_id, split in plans if engine_id == OFFERED[swap.NAME]]
+    assert splits, plans
+    return splits
+
+
 @pytest.mark.parametrize(
     "mask",
     [dict(use_causal_mask=True), dict(diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT, right_bound=300)],
     ids=["top_left", "top_left_right_bound"],
 )
 @pytest.mark.parametrize("replay", [False, True])
-def test_top_left_decode_plan_order_offers_swap_ab_unsplit(monkeypatch, mask, replay):
-    """A single-token top-left walk reads its first keys whatever the cache holds: the public plan order offers swap-AB
+def test_top_left_decode_leads_with_swap_ab_unsplit(monkeypatch, mask, replay):
+    """A single-token top-left walk reads its first keys whatever the cache holds: the public plan order leads with swap-AB
     unsplit at every cache length, while bottom-right causal over the same caches splits, deeper on the longer one."""
-    from cudnn.engines.heuristics import rank
-    from cudnn.sdpa import graph_analyzer
-
-    monkeypatch.setattr(graph_analyzer, "_device_cc", lambda: (10, 7))
-    monkeypatch.setattr(graph_analyzer, "_device_sm_count", lambda: 208)
-
-    def swap_splits(s_kv, mask):
-        g = _paged_decode_graph(s_kv, mask, replay)
-        splits = [p.knobs.split_kv or 1 for p in rank(g, g._candidate_engines(), []) if p.engine_id == OFFERED[swap.NAME]]
-        assert splits, s_kv
-        return splits
-
     for s_kv in (8192, 131072):
-        assert set(swap_splits(s_kv, mask)) == {1}, s_kv
-    bottom_right = [swap_splits(s_kv, dict(use_causal_mask_bottom_right=True))[0] for s_kv in (8192, 131072)]
+        plans = _ranked(monkeypatch, s_kv, mask, replay)
+        assert plans[0] == (OFFERED[swap.NAME], 1), (s_kv, plans[:3])
+        assert set(_swap_splits(plans)) == {1}, s_kv
+    bottom_right = [_swap_splits(_ranked(monkeypatch, s_kv, dict(use_causal_mask_bottom_right=True), replay))[0] for s_kv in (8192, 131072)]
     assert 1 < bottom_right[0] < bottom_right[1], bottom_right
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_top_left_wide_band_splits_on_its_band(monkeypatch, replay):
+    """A top-left band as wide as a short cache walks the same keys over any longer cache: swap-AB leads split, at the same
+    depth whatever the cache holds."""
+    mask = dict(diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT, right_bound=8191)
+    leads = [_ranked(monkeypatch, s_kv, mask, replay)[0] for s_kv in (8192, 131072)]
+    assert leads[0][0] == OFFERED[swap.NAME] and leads[0][1] > 1 and leads[0] == leads[1], leads
 
 
 @pytest.mark.parametrize("b,h_kv,s_kv", [(24, 1, 1024), (48, 1, 1024), (96, 1, 1024), (160, 1, 1024), (64, 1, 2048), (16, 4, 2048)])

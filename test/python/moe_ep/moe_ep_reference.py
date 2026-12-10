@@ -926,6 +926,7 @@ class MoeEpReference:
         route_metadata: torch.Tensor,
         *,
         wgrad_forward_stash: Optional[WgradForwardStashReference] = None,
+        quantized_router_grad: bool = False,
     ) -> Union[
         Tuple[torch.Tensor, torch.Tensor],
         Tuple[
@@ -945,6 +946,8 @@ class MoeEpReference:
         Quantization round-trips (input decode, ``combine_format``,
         ``output_format``) are treated as straight-through identities;
         ``grad_output`` is the ``(T, H)`` gradient of the dequantized output.
+        ``quantized_router_grad`` models the staged grad-output and transposed
+        FC2 operands used by the dGLU kernel for the router-weight gradient.
 
         Returns ``(grad_activation, grad_topk_weights)`` in float32. In wgrad
         operand mode, a third :class:`WgradOperandsReference` item models the
@@ -986,7 +989,7 @@ class MoeEpReference:
             expected_shape=(self.experts_per_rank, self.intermediate_size, self.hidden_size),
             quantized_axis=1,
         )
-        semantic_fc2_float = fc2_float
+        router_fc2_float = fc2_float
         effective_backward_format = self.backward_operand_format
         if effective_backward_format is None and self.backward_wgrad_mode == "operands":
             effective_backward_format = MoeFormat.MXFP8
@@ -1003,6 +1006,8 @@ class MoeEpReference:
                 effective_backward_format,
                 axis=1,
             ).transpose(1, 2)
+        if quantized_router_grad:
+            router_fc2_float = fc2_float
         if fc1_c.shape != (int(route_metadata.shape[0]), two_i):
             raise ValueError(f"fc1_c shape must be {(int(route_metadata.shape[0]), two_i)}, got {tuple(fc1_c.shape)}")
 
@@ -1010,8 +1015,8 @@ class MoeEpReference:
         # forward routes.
         plan = self._dispatch_plan(topk_idx, topk_weights)
         send_counts, recv_counts = plan.send_counts, plan.recv_counts
-        semantic_grad_output = grad_output.float()
-        grad_output_float = semantic_grad_output
+        grad_output_float = grad_output.float()
+        router_grad_output = grad_output_float
         if effective_backward_format is not None:
             grad_output_float = _format_round_trip(
                 grad_output_float,
@@ -1019,10 +1024,8 @@ class MoeEpReference:
             )
         recv_weight = self._all_to_all(plan.send_weight, send_counts, recv_counts)
         recv_grad = self._all_to_all(grad_output_float.index_select(0, plan.send_token_idx), send_counts, recv_counts)
-        recv_semantic_grad = self._all_to_all(
-            semantic_grad_output.index_select(0, plan.send_token_idx),
-            send_counts,
-            recv_counts,
+        recv_router_grad = (
+            recv_grad if quantized_router_grad else self._all_to_all(router_grad_output.index_select(0, plan.send_token_idx), send_counts, recv_counts)
         )
 
         # route_metadata rows are in fc1_c order; sorting them by
@@ -1040,8 +1043,8 @@ class MoeEpReference:
         w_rows.index_copy_(0, perm, recv_weight)
         dy_rows = torch.empty_like(recv_grad)
         dy_rows.index_copy_(0, perm, recv_grad)
-        semantic_dy_rows = torch.empty_like(recv_semantic_grad)
-        semantic_dy_rows.index_copy_(0, perm, recv_semantic_grad)
+        router_dy_rows = torch.empty_like(recv_router_grad)
+        router_dy_rows.index_copy_(0, perm, recv_router_grad)
 
         c_rows = fc1_c.float()
         expert_rows = metadata[:, 0]
@@ -1069,7 +1072,7 @@ class MoeEpReference:
             c = c_rows.index_select(0, positions)
             w = w_rows.index_select(0, positions).unsqueeze(-1)
             d_y = dy_rows.index_select(0, positions)
-            semantic_d_y = semantic_dy_rows.index_select(0, positions)
+            router_d_y = router_dy_rows.index_select(0, positions)
 
             if self.weight_interleave_size is not None:
                 c = _deinterleave_glu(c, self.weight_interleave_size)
@@ -1092,11 +1095,11 @@ class MoeEpReference:
             d_h_fc2 = d_y_pre @ fc2_float[expert].transpose(0, 1)
             if self.apply_topk_in_fc1:
                 d_h = d_h_fc2 * w
-                semantic_d_h = semantic_d_y @ semantic_fc2_float[expert].transpose(0, 1)
-                d_w_rows[positions] = (semantic_d_h * h).sum(dim=-1)
+                router_d_h = d_h_fc2 if quantized_router_grad else router_d_y @ router_fc2_float[expert].transpose(0, 1)
+                d_w_rows[positions] = (router_d_h * h).sum(dim=-1)
             else:
                 d_h = d_h_fc2
-                d_w_rows[positions] = (semantic_d_y * (h @ semantic_fc2_float[expert])).sum(dim=-1)
+                d_w_rows[positions] = (router_d_y * (h @ router_fc2_float[expert])).sum(dim=-1)
 
             d_g = d_h * u * (sig * (1 + g * (1 - sig)))
             d_u = d_h * s

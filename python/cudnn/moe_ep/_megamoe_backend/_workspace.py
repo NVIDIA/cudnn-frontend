@@ -405,6 +405,25 @@ class WorkspaceOwner:
                 peer_mapping=self._symmetric.mapping,
             )
 
+    def allocate_collectively(self, preflight) -> None:
+        """Coordinate local failures around a collective root allocation."""
+
+        with self._lock:
+            if self.allocated:
+                return
+            with preflight("local workspace allocation"):
+                if self._closed or self._cleanup_required:
+                    raise RuntimeError("workspace is closed or requires cleanup")
+                self._local = _LocalSlab(self.local_layout.total_bytes, self.runtime.device, self._local_provider)
+                self._symmetric = SymmetricSlab(
+                    self.runtime,
+                    self.symmetric_layout.total_bytes,
+                    provider=self._symmetric_provider,
+                )
+            self._symmetric.allocate_root()
+            with preflight("symmetric workspace initialization and peer mapping"):
+                self._symmetric.initialize_mapping()
+
     def close(self) -> None:
         with self._lock:
             if self._closed:
