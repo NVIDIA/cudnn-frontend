@@ -13956,5 +13956,11 @@ The L0 public-entry case
 `moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_public_forward`
 checks an independent forward reference, single-destination overflow,
 saved-state lifetime, and 20 fixed-input raw-byte CUDA Graph replays.
-Public execution results and batch invariance are pending. Shared backward
-is unsupported.
+The public case passed on each of the four SM107 ranks in Slurm job
+`3574020` at revision `4998c8e09`. It used one Rubin node, public
+`nvidia-cutlass-dsl[cu13]==4.8.1`, driver `620.70.10`, and
+PyTorch `2.12.0a0+5aff3928d8.nv26.05` built with CUDA 13.2.
+The tested geometry had hidden size 1024, intermediate size 512,
+`T_max=129`, and 640 physical routed rows. Each rank passed one case
+with zero failures, errors, or skips. Batch invariance is unverified.
+Shared backward is unsupported.
