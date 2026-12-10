@@ -393,6 +393,13 @@ quantization/lean_cases.py and its test tests/batch_invariant/test_quant_lean.py
 upstream notice. The cuDNN Frontend port compiles and caches the kernels through its own
 compiler interface and replaces FlashInfer's launch and validation layer.
 
+The gather stage in python/cudnn/sdpa/fwd/kernels/_load_stage.py adapts the gather warps of
+flashinfer/attention/batch_invariant/swaps/gather.py at commit 25878c037bdd862e38df60c368873019fe55fd6a
+(flashinfer-ai/flashinfer#9796): K / V rows copied through the page table with 16-byte cp.async,
+cp.async.mbarrier.arrive.noinc arrivals on the staging slot's full barrier, and page ids loaded ahead of the
+copies. The file keeps the upstream notice. The port writes the swap-AB body's TMA-box layout, copies every K
+and V key of a tile (the TMA warp loads only Q) and walks the body's own ring order.
+
 The BF16 input generator in test/python/gemm/batch_invariant/test_flashinfer_integration.py
 adapts adv_bf16 from tests/gemm/test_batch_invariant_mm_bf16.py at the same
 revision. The fixture selects the device to which the generated inputs are copied.
@@ -422,6 +429,15 @@ TensorRT-LLM; the derived file retains that notice. The port replaces the store 
 product by an epilogue that applies SiLU(gate) x up and writes packed FP4 codes with
 E4M3 block scales, stages the first weight tiles before the dependent-launch wait, and
 adds the host entry with its typed declines.
+
+The fused NVFP4 quantize-dequantize kernels in
+python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py adapt vectorized load, FP4
+conversion, and Four Over Six structure from FlashInfer's CuTe DSL NVFP4
+quantizer (https://github.com/flashinfer-ai/flashinfer/pull/3448), together
+with the register-resident QDQ implementation from radixark/miles
+(miles/kernels/quant/nvfp4_qdq.py, https://github.com/radixark/miles/pull/2864
+and https://github.com/radixark/miles/pull/5206, Apache-2.0). The file retains
+its upstream Apache-2.0 notice.
 
 FlashInfer's NOTICE:
 

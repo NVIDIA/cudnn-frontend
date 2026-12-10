@@ -158,7 +158,7 @@ def compile_kernel(dtype, hq, hkv, arch, gated, n64=False):
 
 def launch(impl, arch, q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, out, out_fp32, lse, scale, stream):
     total, hq, _ = q.shape
-    # The 64-key Rubin forward is specialised for 12 heads per KV head; 6:1 stays on the shared gathered body.
+    # The 64-key Rubin forward is specialised for 12 heads per KV head.
     n64 = arch == 107 and hq == 12 * k.shape[1] and total >= 32768
     # Each query tile takes the dense or the gathered kernel on the device. The 64-key forward reads no tile modes.
     gated = total > 512 and not n64

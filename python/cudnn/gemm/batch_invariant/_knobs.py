@@ -70,6 +70,10 @@ MAX_CLUSTER_DIM_BLOCKSCALED = 4
 #: ``kchunk[cluster_k]`` exactly as the workspace split does. 1-CTA MMA, no M / N cluster, tile N bounded by the mailbox.
 CLUSTER_K = (1, 2, 4)
 MAX_TILE_N_CLUSTER_K = {2: 128, 4: 64}
+#: The dense body's in-cluster split (bf16): up to the portable cluster size, 1-CTA MMA, no M / N cluster;
+#: the (cluster_k - 1) fp32 mailbox tiles of the owner CTA fit DENSE_MAILBOX_BYTES of shared memory next to the A/B ring.
+CLUSTER_K_DENSE = (1, 2, 4, 8)
+DENSE_MAILBOX_BYTES = 64 * 1024
 #: The decode specialisation (block-scaled body): operands swapped (the kernel computes C^T with the weights as the MMA's
 #: A operand on the 128-row axis and the tokens as B) with one token tile holding every token: the narrow tiles 8 / 16 / 32
 #: on the 1-CTA instruction, or the 64-wide tile on either CTA group. The block-scaled step is symmetric in its operands
@@ -187,9 +191,19 @@ class Knobs:
         tn_ok = (32 <= self.tile_n <= 256 and self.tile_n % 32 == 0) or (
             self.tile_n in TILES_N_DENSE_NARROW and (self.tile_n >= 16 or (not two and in_fmt == "bf16"))
         )
-        ok = ok and tm_ok and tn_ok and self.cluster_k == 1 and not self.swap_ab
+        ok = ok and tm_ok and tn_ok and self.cluster_k in CLUSTER_K_DENSE and not self.swap_ab
         if self.cta_chunks:
             ok = ok and self.tile_n <= CTA_CHUNKS_MAX_TN[in_fmt]  # the running sum fits next to the accumulator stages
+        if self.cluster_k > 1:
+            ok = (
+                ok
+                and in_fmt == "bf16"
+                and cm == 1
+                and cn == 1
+                and not two
+                and not self.cta_chunks
+                and (self.cluster_k - 1) * self.tile_m * self.tile_n * 4 <= DENSE_MAILBOX_BYTES
+            )
         return ok
 
 
@@ -215,8 +229,8 @@ def can_implement(
     if in_fmt != "bf16" and knobs.tile_n < 32 and knobs.use_2cta_instrs and b_major == "n":
         return False
     Kc, al_in = K // chunks, 128 // B_ELEM_BITS_OF[in_fmt]
-    # the output is stored directly (no fp32 workspace) by the unsplit class and by the in-CTA chunk fold
-    al_out = 8 if (chunks == 1 or knobs.cta_chunks) else 4
+    # the output is stored directly (no fp32 workspace) by the unsplit class and by the in-CTA and in-cluster chunk folds
+    al_out = 8 if (chunks == 1 or knobs.cta_chunks or knobs.cluster_k > 1) else 4
     if in_fmt in BLOCK_SCALED:
         # the block-scaled instruction takes K-major A and B only; K is a whole number of scale blocks (whole 128-element
         # runs for the sm_100 mixed class: `k_granule`); a chunk is a whole number of steps AND of scale-factor atom
@@ -244,6 +258,12 @@ def can_implement(
         # the block-scale class: a K-major weight (the NT operator), K a whole number of scale blocks (= k-tiles), no split
         # variant, no in-CTA fold; the output is stored directly
         return b_major == "k" and chunks == 1 and not knobs.cta_chunks and K % BLOCK_K == 0 and K % al_in == 0 and N % al_out == 0
+    if knobs.cluster_k > 1:
+        # the in-cluster split computes the class kchunk[cluster_k]: CTA r of the cluster streams chunk r of the split views;
+        # one cluster per output tile on the grid's z axis (MAX_GRID_Z)
+        tiles = -(-M // knobs.tile_m) * -(-N // knobs.tile_n)
+        if chunks != knobs.cluster_k or tiles > 65535:
+            return False
     return Kc % al_in == 0 and (N if b_major == "n" else Kc) % al_in == 0 and N % al_out == 0
 
 
@@ -254,8 +274,8 @@ def knob_product(
     cta_chunks: bool = False,
     in_fmt: str = "bf16",
 ) -> tuple[Knobs, ...]:
-    """Every well-formed knob combination, before the kernel's shape-dependent acceptance: 888 records for bf16 (720 at the
-    tiles N 32..256 plus 168 decode-tile records), 840 for the fp8 formats (no 8-wide tile on ``kind::f8f6f4``).
+    """Every well-formed knob combination, before the kernel's shape-dependent acceptance: 1056 records for bf16 (720 at the
+    tiles N 32..256, 168 decode-tile records and 168 in-cluster split records), 840 for the fp8 formats (no 8-wide tile on ``kind::f8f6f4``).
     ``cta_chunks=True`` adds the in-CTA chunk-fold twin of every record under the TMEM budget, which only the split
     classes accept."""
     out = []
@@ -268,9 +288,11 @@ def knob_product(
                 for cl in clusters:
                     if two and cl[0] % 2:
                         continue
+                    # well_formed takes the dense in-cluster split only for bf16 on a 1-CTA, 1x1 cluster
+                    cks = CLUSTER_K if bs else CLUSTER_K_DENSE if in_fmt == "bf16" and not two and cl == (1, 1) else (1,)
                     for raster in RASTERS:
                         for sw in swizzles:
-                            for ck in CLUSTER_K if bs else (1,):
+                            for ck in cks:
                                 for swap in (False, True) if bs else (False,):
                                     for cc in (False, True) if cta_chunks else (False,):
                                         k = Knobs(

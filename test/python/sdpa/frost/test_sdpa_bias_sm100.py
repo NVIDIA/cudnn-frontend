@@ -19,7 +19,7 @@ import pytest
 import torch
 
 import test_sdpa_bias_sm107 as _t7
-from frost_test_utils import _SM, requires_dsl
+from frost_test_utils import _SM, make_dense_stats, requires_dsl
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 
@@ -37,15 +37,19 @@ def _caps():
 
 
 def test_row_claims_the_resident_bias_on_the_derived_shapes_and_budgets():
-    """The SM100 row claims the bias on the shapes the SM100 budget derives (``SM100_BIAS_D_SHAPES`` = the 32- and the 64-wide tile), the
-    io-dtype bias only, the kv_mask in its four dtypes; the resident S_kv budgets are the shared arithmetic at 227 KiB: 256 at the
-    32-wide tile's cga1, none at the 64-wide tile's cga1, 128 at its cga2."""
+    """The SM100 row claims the bias on the shapes the SM100 budget derives (``SM100_BIAS_D_SHAPES`` = the 32- and the 64-wide tile: the
+    staged forms) and on the shapes that read it from global memory, the io-dtype bias only, the kv_mask in its four dtypes; the
+    resident S_kv budgets are the shared arithmetic at 227 KiB: 256 at the 32-wide tile's cga1, none at the 64-wide tile's cga1, 128
+    at its cga2."""
     import cudnn
     from cudnn.sdpa.fwd import config_sm100 as c0
 
     caps = _caps()
     assert caps.bias is True and caps.kv_mask is True and caps.bias_io_dtype_only is True
-    assert caps.bias_d_shapes == c0.SM100_BIAS_D_SHAPES == frozenset({(32, 32), (64, 64)})
+    assert c0.SM100_BIAS_D_SHAPES == frozenset({(32, 32), (64, 64)})
+    # the 128-wide tile, the D192 / V128 multi-Q body and the D256 lookahead body stage nothing: the bias is read per lane from global memory
+    assert c0.SM100_GMEM_BIAS_D_SHAPES == frozenset({(128, 128), (192, 128), (256, 256)})
+    assert caps.bias_d_shapes == c0.SM100_MASKED_D_SHAPES == c0.SM100_BIAS_D_SHAPES | c0.SM100_GMEM_BIAS_D_SHAPES
     assert caps.kv_mask_dtypes == frozenset({cudnn.data_type.BOOLEAN, cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT})
     assert c0.sm100_bias_resident_s_kv_max(32, 1) == 256
     assert c0.sm100_bias_resident_s_kv_max(64, 1) == 0
@@ -181,6 +185,50 @@ _ADAPTER_CELLS = [
     ),
     ("bias d64 S128 at a requested cga1 (holds no block)", dict(d=64, s_q=128, s_kv=128, bias=(1, 4, 128, 128), cga=1), False, None, None, None, None),
     ("kv_mask alone d32 S1024 (no budget)", dict(s_q=1024, s_kv=1024, kv_mask=(2, 1, 1, 1024)), True, (32, 32), 0, 1, 1),
+    ("kv_mask alone d128 S1024 (the 128-wide tile, two CTAs)", dict(d=128, s_q=1024, s_kv=1024, kv_mask=(2, 1, 1, 1024)), True, (128, 128), 0, 1, 2),
+    ("kv_mask alone d96 S512 (the 128-wide tile's envelope)", dict(d=96, s_q=512, s_kv=512, kv_mask=(2, 1, 1, 512)), True, (128, 128), 0, 1, 2),
+    (
+        "bf16 additive kv_mask alone d128 S256",
+        dict(d=128, kv_mask=(2, 1, 1, 256), kv_mask_dtype=torch.bfloat16),
+        True,
+        (128, 128),
+        0,
+        2,
+        2,
+    ),
+    ("bias d128 S256 (read from global memory, two CTAs)", dict(d=128, bias=(1, 4, 256, 256)), True, (128, 128), 4, 0, 2),
+    ("bias d96 S512 per batch (the 128-wide tile's envelope)", dict(d=96, s_q=512, s_kv=512, bias=(2, 1, 512, 512)), True, (128, 128), 4, 0, 2),
+    ("bias + bool kv_mask d128 S256", dict(d=128, bias=(1, 4, 256, 256), kv_mask=(2, 1, 1, 256)), True, (128, 128), 4, 1, 2),
+    ("bias d256 S256", dict(d=256, bias=(1, 4, 256, 256)), True, (256, 256), 4, 0, 2),
+    ("bias_mode=4 request at d128 (honoured)", dict(d=128, bias=(1, 4, 256, 256), bias_mode=4), True, (128, 128), 4, 0, 2),
+    (
+        "bias_mode=1 request at d128 (no staged block beside the 128-wide operands)",
+        dict(d=128, bias=(1, 4, 256, 256), bias_mode=1),
+        False,
+        None,
+        None,
+        None,
+        None,
+    ),
+    ("bias_mode=4 request at d32 (the small tiles stage the bias)", dict(bias=(1, 4, 256, 256), bias_mode=4), False, None, None, None, None),
+    (
+        "bias d128 with a padded row stride at S_kv 260 (off the 16-byte granule)",
+        dict(d=128, s_q=256, s_kv=260, bias=(1, 4, 256, 260)),
+        False,
+        None,
+        None,
+        None,
+        None,
+    ),
+    (
+        "bias + fp32 additive kv_mask d128 (no 64-wide tile there)",
+        dict(d=128, bias=(1, 4, 256, 256), kv_mask=(2, 1, 1, 256), kv_mask_dtype=torch.float32),
+        False,
+        None,
+        None,
+        None,
+        None,
+    ),
     ("bias + bool kv_mask d32 S256", dict(bias=(1, 4, 256, 256), kv_mask=(2, 1, 1, 256)), True, (32, 32), 1, 1, 1),
     ("bias + bf16 additive kv_mask d32 S256", dict(bias=(1, 4, 256, 256), kv_mask=(2, 1, 1, 256), kv_mask_dtype=torch.bfloat16), True, (32, 32), 1, 2, 1),
     ("fp32 additive kv_mask alone d32 S256", dict(kv_mask=(2, 1, 1, 256), kv_mask_dtype=torch.float32), True, (32, 32), 0, 3, 1),
@@ -238,7 +286,8 @@ def test_adapter_check_support_is_the_rows_twin(_sm100_device_for_the_adapter, n
     _fp32_bias = kw.get("kv_mask_dtype") == torch.float32 and kw.get("bias") is not None
     _budget_64 = kw.get("d", 32) == 64 and kw.get("bias") is not None and kw.get("s_kv", 256) > 128
     _want_tile_n = kw.get("tile_n", 64 if (_fp32_bias or _budget_64) else 128)
-    assert params.d_flavor == flavor[0] and params.cta_mma == cta_mma and params.n_chunk == 0 and params.tile_n == _want_tile_n, (name, params)
+    _want_d_flavor = flavor[0] if flavor[0] <= 64 else 128  # the head-dim tiles above 64 share the record's 128 flavor
+    assert params.d_flavor == _want_d_flavor and params.cta_mma == cta_mma and params.n_chunk == 0 and params.tile_n == _want_tile_n, (name, params)
     _want_stages = 0 if bias_mode != 2 else (3 if _want_tile_n == 64 else 2)  # the derived deepest ring: 3 stages at the 64-wide KV tile, 2 at the 128-wide
     assert params.bias_stages == _want_stages and params.s_slots == 1 and params.q_in_tmem == 0 and params.softmax_wgs == 2, (name, params)
 
@@ -462,8 +511,9 @@ def _run(
     cga=None,
     tile_n=None,
     two_launch_assert=True,
+    row=_ROW,
 ):
-    """The Rubin module's ``_run`` against the SM100 row: build the graph, pin the row's unsplit plan (the heuristics' pick; a cga / tile_n
+    """The Rubin module's ``_run`` against the SM100 row (``row``: the implementation's plan name): build the graph, pin the row's unsplit plan (the heuristics' pick; a cga / tile_n
     request through the public autotune record), launch TWICE on sentinel-filled outputs (the two-launch delta) and return O, Stats and
     the plan's knobs.  ``two_launch_assert=False`` leaves the two-launch identity to the caller (the first launch rides along as
     ``o_first`` / ``stats_first``), so a cell can report a NaN residue as what it is before the identity check."""
@@ -475,9 +525,9 @@ def _run(
     )
     g.create_execution_plans([cudnn.heur_mode.A])
     names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
-    ours = [i for i, n in enumerate(names) if n == _ROW or n.startswith(_ROW + "[")]
+    ours = [i for i, n in enumerate(names) if n == row or n.startswith(row + "[")]
     idx = next((i for i in ours if g.plans[i].knobs.split_kv in (None, 1)), None)
-    assert idx is not None, f"no unsplit {_ROW} plan in {names}"
+    assert idx is not None, f"no unsplit {row} plan in {names}"
     picked = g.plans[idx].knobs
     picked_cga, picked_tile_n = picked.cga, picked.tile_n
     want_cga = picked_cga if cga is None else cga
@@ -623,6 +673,212 @@ def test_kv_mask_composes_with_bottom_right_causal_keyless_rows_and_the_sink_on_
     _t7._check(out, _t7._ref_of(_t7._MASK_ONLY_CASES[case], q, k, v, kw))
 
 
+# The kv_mask ALONE on the 128-wide tile (D 128, and D 96 through its envelope): the two-CTA multi-Q pipeline at any Q row count --
+# the ring wrap, the causal band with GQA, a padded tail, one Q row over a long KV, a Q shorter than one tile, the bottom-right band
+# with keyless rows and the sink.
+_D128_MASK_CASES = {
+    "d128_dense_nkv2_256": dict(b=2, h=2, h_kv=2, s_q=256, s_kv=256, d=128),
+    "d128_causal_gqa_nkv5_640": dict(b=2, h=4, h_kv=2, s_q=640, s_kv=640, d=128, causal=True),
+    "d128_padded_nkv8_tail_900": dict(b=2, h=2, h_kv=2, s_q=900, s_kv=900, d=128, kv_lens=[900, 500]),
+    "d128_one_q_row_nkv8_1024": dict(b=2, h=2, h_kv=2, s_q=1, s_kv=1024, d=128),
+    "d128_short_q_100": dict(b=2, h=2, h_kv=2, s_q=100, s_kv=100, d=128),
+    "d128_bottom_right_keyless_sink": dict(
+        b=3, h=8, h_kv=4, s_q=256, s_kv=256, d=128, bottom_right=True, q_lens=[256, 129, 0], kv_lens=[200, 256, 128], sink=True
+    ),
+    "d96_dense_nkv3_384": dict(b=2, h=2, h_kv=2, s_q=384, s_kv=384, d=96),
+}
+
+
+@requires_sm100_line
+@pytest.mark.parametrize("case", list(_D128_MASK_CASES))
+def test_kv_mask_on_the_128_wide_tile_matches_the_fp64_oracle_on_sm100(case):
+    q, k, v, kw, _ = _t7._case_inputs(case, torch.bfloat16, kv_mask_p=0.3, table=_D128_MASK_CASES)
+    kw.pop("cga", None)
+    kw["bias"] = None
+    out = _run(q, k, v, **kw)
+    assert out["knobs"].cga == 2, (case, out["knobs"])
+    _t7._check(out, _t7._ref_of(_D128_MASK_CASES[case], q, k, v, kw))
+
+
+@requires_sm100_line
+@pytest.mark.parametrize("vec_dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bf16", "fp16", "fp32"])
+def test_additive_kv_mask_vector_on_the_128_wide_tile_matches_the_fp64_oracle_on_sm100(vec_dtype):
+    dtype = torch.float16 if vec_dtype == torch.float16 else torch.bfloat16
+    case = "d128_causal_gqa_nkv5_640"
+    q, k, v, kw, _ = _t7._case_inputs(case, dtype, kv_mask_p=0.3, table=_D128_MASK_CASES)
+    kw.pop("cga", None)
+    kw["bias"] = None
+    keep = kw["kv_mask"]
+    fold = -1e9 if vec_dtype != torch.float16 else -6.0e4  # the models' finite fold; fp16 holds no -1e9
+    kw["kv_mask"] = torch.where(keep, torch.zeros((), device="cuda", dtype=vec_dtype), torch.full((), fold, device="cuda", dtype=vec_dtype)).to(vec_dtype)
+    out = _run(q, k, v, **kw)
+    _t7._check(out, _t7._ref_of(_D128_MASK_CASES[case], q, k, v, dict(kw, kv_mask=keep)))
+
+
+# The kv_mask on the D192 / V128 multi-Q body: every kv tile through its masked softmax body, at either cluster width.
+_D192_ROW = "sdpa_fwd_sm100_d192_multi_q"
+_D192_MASK_CASES = {
+    "d192_dense_nkv2_256": dict(b=2, h=2, h_kv=2, s_q=256, s_kv=256, d=192),
+    "d192_causal_gqa_nkv5_640": dict(b=2, h=4, h_kv=2, s_q=640, s_kv=640, d=192, causal=True),
+    "d192_window_causal_nkv5_640": dict(b=2, h=2, h_kv=2, s_q=640, s_kv=640, d=192, causal=True, window_left=100),
+    "d192_padded_nkv8_tail_900": dict(b=2, h=2, h_kv=2, s_q=900, s_kv=900, d=192, kv_lens=[900, 500]),
+    "d192_padded_zero_batch_384": dict(b=3, h=2, h_kv=2, s_q=384, s_kv=384, d=192, kv_lens=[384, 0, 200]),
+    "d192_one_q_row_nkv8_1024": dict(b=2, h=2, h_kv=2, s_q=1, s_kv=1024, d=192),
+    "d192_short_q_100": dict(b=2, h=2, h_kv=2, s_q=100, s_kv=100, d=192),
+    "d192_bottom_right_keyless_sink": dict(
+        b=3, h=8, h_kv=4, s_q=256, s_kv=256, d=192, bottom_right=True, q_lens=[256, 129, 0], kv_lens=[200, 256, 128], sink=True
+    ),
+}
+
+
+def _d192_inputs(case, dtype):
+    """The case's inputs with the value head at 128 (the table's ``d`` is the query / key head) and its oracle."""
+    c = _D192_MASK_CASES[case]
+    q, k, _, kw, _ = _t7._case_inputs(case, dtype, kv_mask_p=0.3, table=_D192_MASK_CASES)
+    v = _t7._bhsd(c["b"], c["h_kv"], c["s_kv"], 128, dtype)
+    kw.pop("cga", None)
+    kw["bias"] = None
+    return c, q, k, v, kw
+
+
+@requires_sm100_line
+@pytest.mark.parametrize("cga", [2, 1])
+@pytest.mark.parametrize("case", list(_D192_MASK_CASES))
+def test_kv_mask_on_the_d192_body_matches_the_fp64_oracle_on_sm100(case, cga):
+    c, q, k, v, kw = _d192_inputs(case, torch.bfloat16)
+    out = _run(q, k, v, cga=cga, row=_D192_ROW, **kw)
+    assert out["knobs"].cga == cga, (case, out["knobs"])
+    _t7._check(out, _t7._ref_of(c, q, k, v, kw))
+
+
+@requires_sm100_line
+@pytest.mark.parametrize("vec_dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bf16", "fp16", "fp32"])
+def test_additive_kv_mask_vector_on_the_d192_body_matches_the_fp64_oracle_on_sm100(vec_dtype):
+    dtype = torch.float16 if vec_dtype == torch.float16 else torch.bfloat16
+    c, q, k, v, kw = _d192_inputs("d192_causal_gqa_nkv5_640", dtype)
+    keep = kw["kv_mask"]
+    fold = -1e9 if vec_dtype != torch.float16 else -6.0e4  # the models' finite fold; fp16 holds no -1e9
+    kw["kv_mask"] = torch.where(keep, torch.zeros((), device="cuda", dtype=vec_dtype), torch.full((), fold, device="cuda", dtype=vec_dtype)).to(vec_dtype)
+    out = _run(q, k, v, row=_D192_ROW, **kw)
+    _t7._check(out, _t7._ref_of(c, q, k, v, dict(kw, kv_mask=keep)))
+
+
+# The kv_mask on the D256 lookahead body (and the head dims of its envelope): every kv tile through its masked softmax path.
+_D256_ROW = "sdpa_fwd_sm100_d256_lookahead"
+_D256_MASK_CASES = {
+    "d256_dense_nkv2_256": dict(b=2, h=2, h_kv=2, s_q=256, s_kv=256, d=256),
+    "d256_causal_gqa_nkv5_640": dict(b=2, h=4, h_kv=2, s_q=640, s_kv=640, d=256, causal=True),
+    "d256_window_causal_nkv5_640": dict(b=2, h=2, h_kv=2, s_q=640, s_kv=640, d=256, causal=True, window_left=100),
+    "d256_padded_nkv8_tail_900": dict(b=2, h=2, h_kv=2, s_q=900, s_kv=900, d=256, kv_lens=[900, 500]),
+    "d256_padded_zero_batch_384": dict(b=3, h=2, h_kv=2, s_q=384, s_kv=384, d=256, kv_lens=[384, 0, 200]),
+    "d256_one_q_row_nkv8_1024": dict(b=2, h=2, h_kv=2, s_q=1, s_kv=1024, d=256),
+    "d256_short_q_100": dict(b=2, h=2, h_kv=2, s_q=100, s_kv=100, d=256),
+    "d256_bottom_right_keyless_sink": dict(
+        b=3, h=8, h_kv=4, s_q=256, s_kv=256, d=256, bottom_right=True, q_lens=[256, 129, 0], kv_lens=[200, 256, 128], sink=True
+    ),
+    "d224_dense_nkv3_384": dict(b=2, h=2, h_kv=2, s_q=384, s_kv=384, d=224),
+}
+
+
+@requires_sm100_line
+@pytest.mark.parametrize("case", list(_D256_MASK_CASES))
+def test_kv_mask_on_the_d256_lookahead_body_matches_the_fp64_oracle_on_sm100(case):
+    q, k, v, kw, _ = _t7._case_inputs(case, torch.bfloat16, kv_mask_p=0.3, table=_D256_MASK_CASES)
+    kw.pop("cga", None)
+    kw["bias"] = None
+    out = _run(q, k, v, row=_D256_ROW, **kw)
+    assert out["knobs"].cga == 2, (case, out["knobs"])
+    _t7._check(out, _t7._ref_of(_D256_MASK_CASES[case], q, k, v, kw))
+
+
+@requires_sm100_line
+@pytest.mark.parametrize("vec_dtype", [torch.bfloat16, torch.float16, torch.float32], ids=["bf16", "fp16", "fp32"])
+def test_additive_kv_mask_vector_on_the_d256_lookahead_body_matches_the_fp64_oracle_on_sm100(vec_dtype):
+    dtype = torch.float16 if vec_dtype == torch.float16 else torch.bfloat16
+    case = "d256_causal_gqa_nkv5_640"
+    q, k, v, kw, _ = _t7._case_inputs(case, dtype, kv_mask_p=0.3, table=_D256_MASK_CASES)
+    kw.pop("cga", None)
+    kw["bias"] = None
+    keep = kw["kv_mask"]
+    fold = -1e9 if vec_dtype != torch.float16 else -6.0e4  # the models' finite fold; fp16 holds no -1e9
+    kw["kv_mask"] = torch.where(keep, torch.zeros((), device="cuda", dtype=vec_dtype), torch.full((), fold, device="cuda", dtype=vec_dtype)).to(vec_dtype)
+    out = _run(q, k, v, row=_D256_ROW, **kw)
+    _t7._check(out, _t7._ref_of(_D256_MASK_CASES[case], q, k, v, dict(kw, kv_mask=keep)))
+
+
+# The additive bias on the 128-wide tile, the D192 / V128 multi-Q body and the D256 lookahead body (and the head dims of their
+# envelopes): each softmax lane reads its own bias row from global memory -- the four broadcast forms, the bands, the padding with a
+# zero-length batch, the models' finite key fold, one Q row, a Q shorter than one tile and the padded-Q trim with the sink.
+_GMEM_BIAS_SHAPES = {
+    "dense_nkv2_256": dict(b=2, h=2, h_kv=2, s_q=256, s_kv=256),
+    "causal_gqa_per_batch_640": dict(b=2, h=4, h_kv=2, s_q=640, s_kv=640, causal=True, bias="b"),
+    "window_causal_one_bias_640": dict(b=2, h=2, h_kv=2, s_q=640, s_kv=640, causal=True, window_left=100, bias="1"),
+    "padded_zero_batch_fold_904": dict(b=3, h=2, h_kv=2, s_q=904, s_kv=904, kv_lens=[904, 0, 500], bias="b1", neg_fold=True),
+    "one_q_row_nkv8_1024": dict(b=2, h=2, h_kv=2, s_q=1, s_kv=1024),
+    "short_q_x10_104": dict(b=2, h=2, h_kv=2, s_q=104, s_kv=104, bias_scale=10.0),
+    "causal_sink_padded_q_trim": dict(b=3, h=8, h_kv=4, s_q=256, s_kv=256, causal=True, q_lens=[256, 129, 200], kv_lens=[200, 256, 0], sink=True),
+}
+_GMEM_BIAS_CASES = {f"d{d}_{name}": dict(shape, d=d) for d in (128, 192, 256) for name, shape in _GMEM_BIAS_SHAPES.items()}
+_GMEM_BIAS_CASES["d96_dense_nkv3_384"] = dict(b=2, h=2, h_kv=2, s_q=384, s_kv=384, d=96)
+_GMEM_BIAS_CASES["d224_dense_nkv3_384"] = dict(b=2, h=2, h_kv=2, s_q=384, s_kv=384, d=224)
+
+
+def _gmem_bias_inputs(case, dtype, *, kv_mask_p=None):
+    """The case's inputs (the value head at 128 under a 192-wide query / key head) and the row that serves its head dim."""
+    c = _GMEM_BIAS_CASES[case]
+    q, k, v, kw, _ = _t7._case_inputs(case, dtype, kv_mask_p=kv_mask_p, table=_GMEM_BIAS_CASES)
+    if c["d"] == 192:
+        v = _t7._bhsd(c["b"], c["h_kv"], c["s_kv"], 128, dtype)
+    kw.pop("cga", None)
+    return c, q, k, v, kw, _ROW if c["d"] <= 128 else (_D192_ROW if c["d"] == 192 else _D256_ROW)
+
+
+@requires_sm100_line
+@pytest.mark.parametrize("case", list(_GMEM_BIAS_CASES))
+def test_bias_read_from_global_memory_matches_the_fp64_oracle_on_sm100(case):
+    c, q, k, v, kw, row = _gmem_bias_inputs(case, torch.bfloat16)
+    out = _run(q, k, v, row=row, **kw)
+    assert out["knobs"].cga == 2 or c["d"] == 192, (case, out["knobs"])  # the D192 body runs at either width
+    _t7._check(out, _t7._ref_of(c, q, k, v, kw))
+
+
+@requires_sm100_line
+@pytest.mark.parametrize("case", ["d192_dense_nkv2_256", "d192_causal_gqa_per_batch_640"])
+def test_bias_read_from_global_memory_on_the_one_cta_d192_body_matches_the_fp64_oracle_on_sm100(case):
+    c, q, k, v, kw, row = _gmem_bias_inputs(case, torch.bfloat16)
+    out = _run(q, k, v, cga=1, row=row, **kw)
+    assert out["knobs"].cga == 1, (case, out["knobs"])
+    _t7._check(out, _t7._ref_of(c, q, k, v, kw))
+
+
+@requires_sm100_line
+@pytest.mark.parametrize("d", [128, 192, 256])
+@pytest.mark.parametrize("vector", [None, torch.bfloat16], ids=["bit_word", "bf16_vector"])
+def test_bias_read_from_global_memory_composes_with_the_kv_mask_on_sm100(d, vector):
+    c, q, k, v, kw, row = _gmem_bias_inputs(f"d{d}_causal_gqa_per_batch_640", torch.bfloat16, kv_mask_p=0.3)
+    keep = kw["kv_mask"]
+    if vector is not None:
+        kw["kv_mask"] = torch.where(keep, torch.zeros((), device="cuda", dtype=vector), torch.full((), -1e9, device="cuda", dtype=vector)).to(vector)
+    out = _run(q, k, v, row=row, **kw)
+    _t7._check(out, _t7._ref_of(c, q, k, v, dict(kw, kv_mask=keep)))
+
+
+@requires_sm100_line
+@pytest.mark.parametrize("d", [128, 192, 256])
+def test_fp16_bias_read_from_global_memory_with_masked_cells_and_keyless_rows_on_sm100(d):
+    """-inf cells in the bias mask single keys; a row whose every cell is -inf is keyless: O = 0, Stats = -inf."""
+    c, q, k, v, kw, row = _gmem_bias_inputs(f"d{d}_dense_nkv2_256", torch.float16)
+    bias = kw["bias"]
+    bias = bias.masked_fill(torch.rand(bias.shape, device="cuda") < 0.3, float("-inf"))
+    bias[:, :, 5] = float("-inf")
+    bias[:, 0, 200] = float("-inf")
+    kw["bias"] = bias
+    out = _run(q, k, v, row=row, **kw)
+    ref = _t7._ref_of(c, q, k, v, kw)
+    assert ref["empty"][:, :, 5].all() and ref["empty"][:, 0, 200].all() and not ref["empty"][:, :, 6].any()
+    _t7._check(out, ref)
+
+
 @requires_sm100_line
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_additive_kv_mask_vector_matches_the_fp64_oracle_on_sm100(dtype):
@@ -651,6 +907,83 @@ def test_signed_attn_scale_keeps_the_additive_arms_sign_on_sm100(sign, form):
     control.  The Rubin twin runs the same cells on its row, and the host pin of the template itself lives in the Rubin module."""
     q, k, v, kw, ref = _t7._signed_scale_inputs(sign, form, torch.bfloat16)
     _t7._check_signed_scale(_run(q, k, v, **kw), ref)
+
+
+# A runtime attn_scale (a pass-by-value FP32 scalar, read at every execute) on the rows that serve it with an additive arm: the
+# resident bias block (D32), the bias row read from global memory (D128, D256) and the additive kv_mask vector.
+_RUNTIME_SCALE_ARM_ROWS = {32: _ROW, 128: _ROW, 256: _D256_ROW}
+
+
+@requires_sm100_line
+@pytest.mark.parametrize("form", _t7._SIGNED_SCALE_FORMS)
+@pytest.mark.parametrize("d", list(_RUNTIME_SCALE_ARM_ROWS))
+def test_runtime_attn_scale_keeps_the_additive_arms_sign_on_sm100(d, form):
+    """The signed-scale cell (zero Q / K, the additive +2 / -2 by key half, V +1 / -1) on ONE plan of a graph that declares attn_scale
+    as a pass-by-value scalar, executed at +0.125, -0.125 and 0: O = tanh(2) on every lane at each value, and each nonzero value
+    matches the plan of the graph that declares it statically byte for byte."""
+    import cudnn
+    from cudnn.sdpa.fwd import engines
+
+    row = _RUNTIME_SCALE_ARM_ROWS[d]
+    caps = {s.name: s.capabilities for s in engines.ENGINE_SPECS}[row]
+    if torch.cuda.get_device_capability() not in caps.dynamic_scale:
+        pytest.skip(f"{row} serves the runtime attn_scale on cc {sorted(caps.dynamic_scale)} only")
+    b, h, s, dtype = 1, 2, 256, torch.bfloat16
+    q = torch.zeros(b, s, h, d, device="cuda", dtype=dtype).transpose(1, 2)
+    k = torch.zeros(b, s, h, d, device="cuda", dtype=dtype).transpose(1, 2)
+    v = torch.empty(b, s, h, d, device="cuda", dtype=dtype).transpose(1, 2)
+    v[:, :, : s // 2] = 1.0
+    v[:, :, s // 2 :] = -1.0
+    additive = torch.full((1, h, s, s) if form == "bias" else (b, 1, 1, s), -2.0, device="cuda", dtype=dtype)
+    additive[..., : s // 2] = 2.0
+    arm = dict(bias=additive if form == "bias" else None, kv_mask=None if form == "bias" else additive)
+
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    tq, tk, tv, ta = g.tensor_like(q), g.tensor_like(k), g.tensor_like(v), g.tensor_like(additive)
+    scale_t = g.tensor(name="attn_scale", dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+    o, stats_t = g.sdpa(name="sdpa", q=tq, k=tk, v=tv, generate_stats=True, attn_scale=scale_t, **{"bias" if form == "bias" else "kv_mask": ta})
+    o_gpu = torch.empty(b, s, h, d, device="cuda", dtype=dtype).transpose(1, 2)
+    stats_gpu = make_dense_stats(b, h, s, "contiguous")
+    o.set_output(True).set_dim(o_gpu.shape).set_stride(o_gpu.stride())
+    stats_t.set_output(True).set_dim(stats_gpu.shape).set_stride(stats_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
+    vp = {tq: q, tk: k, tv: v, ta: additive, o: o_gpu, stats_t: stats_gpu}
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    idx = next((i for i, n in enumerate(names) if (n == row or n.startswith(row + "[")) and g.plans[i].knobs.split_kv in (None, 1)), None)
+    assert idx is not None, f"no unsplit {row} plan in {names}"
+    g.select_plan(idx)
+    g.check_support()
+    g.build_plans()
+    ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+    for scale in (_t7._SIGNED_SCALE_MAG, -_t7._SIGNED_SCALE_MAG, 0.0):
+        vp[scale_t] = torch.tensor([scale], dtype=torch.float32)
+        o_gpu.fill_(float("nan"))
+        stats_gpu.fill_(float("nan"))
+        g.execute(vp, ws)
+        torch.cuda.synchronize()
+        _t7._check_signed_scale(dict(o=o_gpu, stats=stats_gpu), _t7._ref(q, k, v, scale=scale, bias=additive))
+        if scale != 0.0:
+            static = _run(q, k, v, row=row, scale=scale, sdpa_kwargs={}, seq_len_kv=None, seq_len_q=None, sink=None, **arm)
+            assert torch.equal(o_gpu, static["o"]) and torch.equal(stats_gpu, static["stats"]), f"{row} scale {scale}: differs from the static plan"
+
+
+@requires_sm100_line
+@pytest.mark.parametrize("form", ["bias", "kv_mask"])
+def test_batch_invariant_note_gets_no_plan_for_a_d256_graph_with_an_additive_arm_on_sm100(form):
+    """The D256 lookahead body carries the bias and the per-key kv_mask outside the batch-invariant class only: under the
+    BATCH_INVARIANT note a D256 graph with either gets no plan."""
+    import cudnn
+
+    q, k, v, kw, _ = _t7._case_inputs("d256_dense_nkv2_256", torch.bfloat16, kv_mask_p=0.3, table=_D256_MASK_CASES)
+    kw.pop("cga", None)
+    kw["kv_mask" if form == "bias" else "bias"] = None
+    g, *_ = _t7._build(q, k, v, **kw)
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        g.create_execution_plans([cudnn.heur_mode.A])
+        g.check_support()
 
 
 _RING_CELLS = [

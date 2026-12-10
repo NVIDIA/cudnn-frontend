@@ -460,6 +460,11 @@ cuda_graph_get_root_nodes(cudaGraph_t hGraph, cudaGraphNode_t *phNodes, size_t *
 }
 
 inline cudaError_t
+cuda_graph_node_get_type(cudaGraphNode_t hNode, cudaGraphNodeType *pType) {
+    NV_FE_CALL_TO_CUDA(cuda_graph_node_get_type, cudaGraphNodeGetType, hNode, pType);
+}
+
+inline cudaError_t
 cuda_graph_child_graph_node_get_graph(cudaGraphNode_t hNode, cudaGraph_t *phGraph) {
     NV_FE_CALL_TO_CUDA(cuda_graph_child_graph_node_get_graph, cudaGraphChildGraphNodeGetGraph, hNode, phGraph);
 }

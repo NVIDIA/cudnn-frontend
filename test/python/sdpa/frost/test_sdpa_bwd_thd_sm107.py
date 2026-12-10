@@ -29,11 +29,12 @@ import pytest
 import torch
 
 from frost_test_utils import cuda_launch_counts, requires_dsl, requires_rubin, requires_sm80
+from frost_test_utils import packed_offsets_rows  # noqa: F401
 from test_sdpa_bwd_dsl_sm107 import _TOL, _TOL_COS, _adapter
 
 import cudnn
 
-pytestmark = [pytest.mark.L0, requires_dsl]
+pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.usefixtures("packed_offsets_rows")]
 
 _ENGINE = "sdpa_bwd_sm107_d256_f16_4x1"
 _D = 256
@@ -1410,6 +1411,7 @@ def test_stage3_thd_band_arithmetic(tk):
         assert _stage3_thd_needs_zero_fill(causal, window, gran, trim=True, cgrp_tile_m=512) == bool(causal or window is not None)
 
 
+@pytest.mark.host_only(80)
 def test_stage3_thd_arm_is_gated_and_the_records_carry_no_constant_shift():
     """Source + rendering pins for the THD trim: the template keys every line of it on ``_THD_TRIM`` (THD with a trimmed mode), the
     dense and the untrimmed-THD renderings keep their statements, the epilogue's store select follows the per-tile K range, and

@@ -25,6 +25,14 @@ Layout, and the rules that keep a stale artifact from ever being reused:
   compute capability, SM count and L2 size (FROST bakes the last two into
   kernels). Any change lands in a different directory; nothing is ever
   "matched approximately".
+- A **portable** entry (``compile_cached(..., portable=True)``) keys its
+  directory on the same fields minus the driver, device name, SM count and L2
+  size, plus the host architecture: an object built on one part loads on every
+  part of that compute capability (an ahead-of-time bundle). A compile site opts
+  in only when its own ``cache_key`` carries every device fact its kernel bakes.
+  An object that the running driver cannot load, or whose function cannot be
+  resolved, is a miss; an incompatibility that surfaces only when the kernel is
+  first launched is not detected here.
 - ``entry_hash`` is the content hash of the caller's key -- for the FROST GEMM
   engine the digest of the generated source, which already carries the tile
   config, dtypes, fusion chain and ``--gpu-arch`` -- plus the exported symbol
@@ -261,13 +269,15 @@ def _cudnn_source_digest() -> str:
     return _SOURCE_DIGEST
 
 
-def environment_manifest(device: Optional[int] = None) -> Dict[str, str]:
+def environment_manifest(device: Optional[int] = None, portable: bool = False) -> Dict[str, str]:
     """Everything a compiled object depends on, as deterministic strings.
 
     A field that cannot be read becomes ``"unknown"``, and :func:`compile_cached`
     then persists nothing: an environment that cannot identify itself must not
     share an entry with one that happens to carry the same unknowns. Never
-    loosen a field to widen hits: a wrong hit is a wrong kernel.
+    loosen a field to widen hits: a wrong hit is a wrong kernel. ``portable``
+    keeps only what every object depends on (module docstring); its callers
+    carry their baked device facts in their own keys.
     """
     import cudnn
 
@@ -279,6 +289,10 @@ def environment_manifest(device: Optional[int] = None) -> Dict[str, str]:
     except Exception:  # noqa: BLE001
         manifest["cutlass_dsl"] = "unknown"
     manifest["tvm_ffi"] = _dist_version("apache-tvm-ffi")
+    from cudnn.frost.pdl import cache_tag
+
+    # Kernel constants read the PDL opt-out at import, so it changes the compiled object.
+    manifest["pdl"] = cache_tag()
     try:
         from cuda.bindings import driver as _cu
 
@@ -298,6 +312,13 @@ def environment_manifest(device: Optional[int] = None) -> Dict[str, str]:
     except Exception:  # noqa: BLE001 -- no device: the manifest still names that fact
         for k in ("device_name", "compute_capability", "sm_count", "l2_bytes"):
             manifest[k] = "unknown"
+    if portable:
+        import platform
+
+        for k in ("cuda_driver", "device_name", "sm_count", "l2_bytes"):
+            manifest.pop(k)
+        manifest["tier"] = "portable"
+        manifest["host_arch"] = platform.machine() or "unknown"
     return manifest
 
 
@@ -655,7 +676,7 @@ def _locked_compile(cute, fn, args, kwargs):
         return cute.compile(fn, *args, **kwargs)
 
 
-def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: str = "kernel", **kwargs: Any) -> Any:
+def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: str = "kernel", portable: bool = False, **kwargs: Any) -> Any:
     """``cute.compile(fn, *args, **kwargs)`` with a persistent object behind it.
 
     ``cache_key`` names the kernel exactly (for a generated kernel: the digest
@@ -670,6 +691,10 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
     whatever that was (the reloaded artifact or the in-process object) and
     whatever the on-disk cache's state -- without re-tracing and without
     touching the files (``memo_enabled()``); a key of ``None`` is never memoised.
+
+    ``portable=True`` stores the entry under the portable environment (module
+    docstring): only for a ``cache_key`` that already names every device fact
+    the kernel bakes.
     """
     import cutlass.cute as cute
 
@@ -678,25 +703,26 @@ def compile_cached(fn: Callable, *args: Any, cache_key: Optional[str], symbol: s
         _refuse_compile(symbol)
         _count("bypassed")
         return _locked_compile(cute, fn, args, kwargs)
-    memo_key = (*_memo_device(), cache_key, symbol, options) if memo_enabled() else None
+    # The tier is part of the key: a kernel memoised under one tier has no entry in the other tier's directory to record.
+    memo_key = (*_memo_device(), cache_key, symbol, options, portable) if memo_enabled() else None
     if memo_key is not None:
         with _LOCK:
             memo = _MEMO.get(memo_key)
         if memo is not None:
             _count("memo_hits")
-            _record(cache_key, symbol, options)
+            _record(cache_key, symbol, options, portable)
             return memo
-    compiled = _compile_persistent(fn, args, kwargs, cache_key=cache_key, symbol=symbol, options=options)
+    compiled = _compile_persistent(fn, args, kwargs, cache_key=cache_key, symbol=symbol, options=options, portable=portable)
     if memo_key is not None:
         with _LOCK:
             # Threads that raced on an empty slot each compiled once (one after another); every one of them leaves with the
             # FIRST object stored, so one key means one object for the rest of the process.
             compiled = _MEMO.setdefault(memo_key, compiled)
-    _record(cache_key, symbol, options)
+    _record(cache_key, symbol, options, portable)
     return compiled
 
 
-def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, cache_key: str, symbol: str, options: str) -> Any:
+def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, cache_key: str, symbol: str, options: str, portable: bool = False) -> Any:
     """The files behind :func:`compile_cached`: reload the entry for the key, or compile, export and reload it."""
     import cutlass.cute as cute
 
@@ -704,7 +730,7 @@ def _compile_persistent(fn: Callable, args: tuple, kwargs: Dict[str, Any], *, ca
         _refuse_compile(symbol)
         _count("bypassed")
         return _locked_compile(cute, fn, args, kwargs)
-    manifest = environment_manifest()
+    manifest = environment_manifest(portable=True) if portable else environment_manifest()
     if any(v == "unknown" for v in manifest.values()):
         # An environment that cannot identify itself shares nothing: two
         # incompatible stacks with the same unknowns would otherwise hash alike.
@@ -831,11 +857,11 @@ def record_entries():
         stack.pop()
 
 
-def _record(cache_key: str, symbol: str, options: str) -> None:
+def _record(cache_key: str, symbol: str, options: str, portable: bool = False) -> None:
     stack = getattr(_RECORDING, "stack", None)
     if not stack or not enabled() or "--enable-tvm-ffi" not in options:
         return
-    manifest = environment_manifest()
+    manifest = environment_manifest(portable=True) if portable else environment_manifest()
     if any(v == "unknown" for v in manifest.values()):
         return
     entry = _entry_dir(get_cache_dir(), manifest, f"{cache_key}|{symbol}|{options}")
@@ -870,7 +896,9 @@ def seed_entry(description: Dict[str, Any], data: bytes, device: Optional[int] =
     """
     if not enabled():
         return False
-    manifest = environment_manifest(device)
+    environment = description.get("environment")
+    portable = isinstance(environment, dict) and environment.get("tier") == "portable"
+    manifest = environment_manifest(device, portable=True) if portable else environment_manifest(device)
     record = description.get("record")
     name = str(description.get("entry", ""))
     if (

@@ -182,7 +182,6 @@ def test_fp8_training_declared_totals(monkeypatch, dtype, declare, request, cudn
 @pytest.mark.L0
 @requires_dsl
 @requires_bwd_engine_row("sdpa_bwd_sm107_fp8")
-@pytest.mark.xfail(strict=True, reason="sdpa_bwd_sm107_fp8 declines padded THD graphs until it reads the bound ragged offsets")
 @pytest.mark.parametrize("widths", [(256, 256), (192, 128)], ids=["d256-v256", "d192-v128"])
 @pytest.mark.parametrize("multiplier", [False, True], ids=["element-offsets", "scaled-offsets"])
 def test_fp8_ragged_sm107_existing_route(monkeypatch, request, cudnn_handle, widths, multiplier):

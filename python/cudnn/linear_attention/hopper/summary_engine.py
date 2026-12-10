@@ -108,7 +108,12 @@ class KdaSummaryHopperPlan(CompiledPlan):
         self.ports = None
         if compile_direct:
             self.library = _library(self.device)
-            self.function = self.library.function("cudnn_kda_summary_bwd" if self.is_bwd else "cudnn_kda_summary_fwd")
+            name = "cudnn_kda_summary_bwd" if self.is_bwd else "cudnn_kda_summary_fwd"
+            self.function = self.library.function(name)
+            seed = "d_final_state" if self.is_bwd else "initial_state"
+            self.packed_function = self.library.function(name + "_packed") if seed not in node.inputs and "transition" in self.outputs else None
+            token_inputs = ("q", "k", "dO", "g", "beta") if self.is_bwd else ("k", "v", "g", "beta")
+            self.token_shapes = {port: self.geometry[port][0] for port in token_inputs}
 
     def get_workspace_size(self):
         return 0
@@ -119,8 +124,11 @@ class KdaSummaryHopperPlan(CompiledPlan):
 
         groups = 16 if "transition" in x else 8
         if self.seqs:
+            function = self.function
+            if self.packed_function is not None and all(marshal.packed(shape, x[port][1][-len(shape) :]) for port, shape in self.token_shapes.items()):
+                function = self.packed_function
             with device_context(self.device):
-                compiler.launch(self.function, (self.seqs * self.heads * groups, 1, 1), (512, 1, 1), 0, int(ctx.stream or 0), params, self.plan_name)
+                compiler.launch(function, (self.seqs * self.heads * groups, 1, 1), (512, 1, 1), 0, int(ctx.stream or 0), params, self.plan_name)
 
     def execute(self, graph, variant_pack, ctx):
         from ..cake import compiler

@@ -192,12 +192,12 @@ def supports_d64_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h
 
 
 def supports_dense_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h_q, h_kv, pack_gqa, cga, tile_n):
-    """Dense D64/D128 decode with all live query rows in one eight-column unit."""
+    """D64/D128 decode with all live query rows in one eight-column unit; paged KV on cc 10.7 D128 with the GQA group packed."""
     group = h_q // h_kv if pack_gqa and h_kv else 1
     return (
         device_cc in ((10, 0), (10, 3), (10, 7))
         and shape in ((64, 64), (128, 128))
-        and not paged
+        and (not paged or (device_cc == (10, 7) and shape == (128, 128) and (pack_gqa or h_q == h_kv)))
         and not thd
         and 0 < batch_size <= 65535
         and cga == 1
@@ -286,8 +286,8 @@ def supports_thd_split_sink(d_shape, *, device_cc, fp8, thd, paged, max_q):
 
 def supports_paged_prefill_cga1(d_shape, *, device_cc, fp8, thd, paged, split_kv, max_q):
     """The two-slab D128 prefill body, distinct from its split/decode tile."""
-    # SM100 Q=1 keeps the existing ragged-Q decode/combine contract.
-    return (device_cc == (10, 7) or (device_cc == (10, 0) and max_q > 1)) and d_shape == (128, 128) and not fp8 and thd and paged and split_kv == 1
+    # SM100 / SM103 Q=1 keeps the existing ragged-Q decode/combine contract.
+    return (device_cc == (10, 7) or (device_cc in ((10, 0), (10, 3)) and max_q > 1)) and d_shape == (128, 128) and not fp8 and thd and paged and split_kv == 1
 
 
 def supports_paged_d256_pack_gqa(d_shape, *, device_cc, fp8, thd, paged, cga, split_kv):
@@ -2136,6 +2136,12 @@ def sm100_bias_auto_cga(
 SM100_BIAS_D_SHAPES = frozenset(
     shape for shape in SM100_F16_SMALL_D_SHAPES if any(sm100_bias_resident_tiles(shape[0], cga) > 0 for cga in SM100_SMALL_D_CGAS[shape])
 )
+
+# The shapes whose operands leave a staged block no SMEM -- the 128-wide tile, the D192/V128 multi-Q body and the D256 lookahead
+# body: the bias is read per lane from GMEM (``BIAS_MODE_GMEM``) and the per-key kv_mask stages nothing.
+SM100_GMEM_BIAS_D_SHAPES = frozenset({(128, 128), (192, 128), (256, 256)})
+# Every shape that serves a bias or a kv_mask on this line.
+SM100_MASKED_D_SHAPES = SM100_BIAS_D_SHAPES | SM100_GMEM_BIAS_D_SHAPES
 
 
 @dataclass(frozen=True)

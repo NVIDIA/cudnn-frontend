@@ -4,6 +4,8 @@
 
 import pytest
 
+from sdpa.ci_mode import use_cpu_reference
+
 
 @pytest.mark.parametrize(
     "dtype_name,pool_layout,stats_layout,page_size,policy,window_left,sink",
@@ -60,7 +62,7 @@ def test_paged_one_q_origins(dtype_name, pool_layout, stats_layout, page_size, p
         sink=sink,
         tile_n=128,
         sched_policy=policy,
-        cpu_reference=True,
+        cpu_reference=use_cpu_reference(),
         independent_table_strides=True,
         single_q=True,
     )

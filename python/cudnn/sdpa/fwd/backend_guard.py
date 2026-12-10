@@ -161,12 +161,19 @@ SM90_ZERO_KV_WRONG_O_FIXED_IN = 92500
 # so it is never offered there). Engine 10 on cc 10.0 / 10.3; engines 18 and 10 on cc 10.7. The same engines are right once
 # any sequence has two queries, at d64, and when every KV length fits one page. A wrong engine is the first plan the
 # heuristics offer for this graph on each device; engine 8 and FROST serve it.
+# The same defect (a page-id ring one slot short for the K / V producer, which has three tiles in flight) is in the dense-Q
+# decode graph, S_q = 1, once the kernel gets fewer than three KV smem stages: a GQA ratio of 17 or more (query tile 32 / 64)
+# at d 65..128 and more than two KV tiles (s_kv > 256).  Measured on cc 10.0 with 32 / 1 heads, d128, page 64, KV 300 and 700,
+# max |O - ref| 0.45 and 0.27 on 9.28.1.4 and 9.29.0.35 development (dead KV slots set to 100.0 move O by 35 and 13); ratio 16,
+# d64 and KV 130 are right.  Engines 10 (cc 10.0 / 10.3) and 18 (cc 10.7) share the code; cc 10.3 / 10.7 were not run.
 PAGED_THD_SQ1_WRONG_O_ENGINES = {(10, 0): (10,), (10, 3): (10,), (10, 7): (18, 10)}
 # First backend version shown to return the right O, or None while every measured build is wrong. A measurement, re-taken
 # by test_sdpa_backend_guard.py::test_paged_thd_decode_engine_guard_is_current on a cc 10.x device.
 PAGED_THD_SQ1_WRONG_O_FIXED_IN: Optional[int] = None
 PAGED_THD_SQ1_WRONG_O_DEVICES = frozenset(PAGED_THD_SQ1_WRONG_O_ENGINES)
 PAGED_THD_SQ1_WRONG_O_HEAD_DIMS = (128,)
+PAGED_DENSE_DECODE_WRONG_O_MIN_GQA = 17
+PAGED_DENSE_DECODE_WRONG_O_MIN_KV = 256  # more than two 128-row KV tiles
 
 
 def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
@@ -174,16 +181,27 @@ def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
 
     if facts is None or facts.invalid is not None or facts.is_backward:
         return {}
-    if facts.device_cc not in PAGED_THD_SQ1_WRONG_O_DEVICES or not facts.thd or not facts.has_paged_kv or facts.s_q != 1:
+    if facts.device_cc not in PAGED_THD_SQ1_WRONG_O_DEVICES or not facts.has_paged_kv or facts.s_q != 1:
         return {}
-    if facts.d_qk not in PAGED_THD_SQ1_WRONG_O_HEAD_DIMS or facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
+    if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
+        return {}
+    if facts.thd:
+        if facts.d_qk not in PAGED_THD_SQ1_WRONG_O_HEAD_DIMS:
+            return {}
+    elif not (
+        facts.h_kv > 0
+        and facts.h_q // facts.h_kv >= PAGED_DENSE_DECODE_WRONG_O_MIN_GQA
+        and 64 < facts.d_qk <= 128
+        and facts.s_kv > PAGED_DENSE_DECODE_WRONG_O_MIN_KV
+    ):
         return {}
     if PAGED_THD_SQ1_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= PAGED_THD_SQ1_WRONG_O_FIXED_IN:
         return {}
     cc = "{}.{}".format(*facts.device_cc)
     return {
-        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns a wrong O for paged d128 SDPA forward with THD "
-        f"queries of one token per sequence on cc {cc} (observed from 9.28.1); the backend's other engines serve this graph"
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns a wrong O for paged SDPA forward decode with one "
+        f"token per sequence (THD d128, or dense GQA ratio >= {PAGED_DENSE_DECODE_WRONG_O_MIN_GQA} at d 65..128 over more than "
+        f"{PAGED_DENSE_DECODE_WRONG_O_MIN_KV} KV) on cc {cc} (observed from 9.28.1); the backend's other engines serve this graph"
         for engine in PAGED_THD_SQ1_WRONG_O_ENGINES[facts.device_cc]
     }
 
@@ -223,6 +241,36 @@ def _mixed_ragged_decode_engine_guard(graph, facts) -> Dict[int, str]:
     }
 
 
+# On cc 10.0 / 10.3 the backend's per-tensor FP8 paged decode plan writes a wrong O, without raising, when O is BF16
+# (NVIDIA/cudnn-frontend#3303): E4M3 Q / K / V, d128, one query row per sequence, dense padded Q over a paged cache. Engine 3 on
+# 9.24.0.43 and engine 10 on 9.25.0.15 return byte-identical errors (rel_rms 10-161 against an fp32 reference; GQA 8/1 to 32/8,
+# KV 2k-128k, pages 16 / 64); FP16 and E4M3 O are right on both. Bisected over the pinned 9.24.0.43-9.30 builds on a B300: right
+# from the 9.25.0.23 development build and on every release from 9.25.1.1. The 148-SM cc 10.0 board agrees on 9.24.0.43.
+# THD queries, s_q > 1 and other head dims were not measured.
+FP8_PAGED_SQ1_BF16_O_WRONG_ENGINES = (3, 10)
+FP8_PAGED_SQ1_BF16_O_FIXED_IN = 92501
+FP8_PAGED_SQ1_BF16_O_DEVICES = frozenset({(10, 0), (10, 3)})
+
+
+def _fp8_paged_sq1_bf16_o_engine_guard(graph, facts) -> Dict[int, str]:
+    import cudnn
+
+    if facts is None or facts.invalid is not None or facts.is_backward:
+        return {}
+    if facts.device_cc not in FP8_PAGED_SQ1_BF16_O_DEVICES or not facts.has_paged_kv or facts.s_q != 1 or facts.thd:
+        return {}
+    if not facts.is_fp8 or facts.is_mxfp8 or facts.dtype_o != cudnn.data_type.BFLOAT16 or (facts.d_qk, facts.d_v) != (128, 128):
+        return {}
+    if cudnn.backend_version() >= FP8_PAGED_SQ1_BF16_O_FIXED_IN:
+        return {}
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns a wrong O for per-tensor FP8 paged SDPA forward decode "
+        f"(d128, one query per sequence) with a BF16 O on cc 10.0 / 10.3 (9.24.0.43 engine 3, 9.25.0.15 engine 10; fixed in 9.25.1.1); "
+        f"FROST serves this graph"
+        for engine in FP8_PAGED_SQ1_BF16_O_WRONG_ENGINES
+    }
+
+
 def backend_engine_guard(graph, facts) -> Dict[int, str]:
     """Backend engines (global ids) that must not run ``graph`` (its SDPA facts), each with the reason."""
     excluded = _wide_v_engine_guard(graph, facts)
@@ -234,7 +282,72 @@ def backend_engine_guard(graph, facts) -> Dict[int, str]:
         excluded.setdefault(engine, reason)
     for engine, reason in _sm120_empty_q_engine_guard(graph, facts).items():
         excluded.setdefault(engine, reason)
+    for engine, reason in _sm90_ragged_score_engine_guard(graph, facts).items():
+        excluded.setdefault(engine, reason)
+    for engine, reason in _fp8_paged_sq1_bf16_o_engine_guard(graph, facts).items():
+        excluded.setdefault(engine, reason)
     return excluded
+
+
+# The native SM90 forward engine (global id 9, the backend's engine 2) generates a kernel that fails NVRTC at plan finalize for f16 / bf16 SDPA with ragged (THD)
+# Q/K/V/O and a score_max and / or score_sum_exp output (undefined registers at the output stores), so auto-build falls
+# back to the SM80 engine (global 8, backend 1); every plan of that engine is affected (NVIDIA/cudnn-frontend#3085). Dense graphs and ragged
+# graphs without those outputs build. Measured on an H100: 9.19.0.56 builds and runs it, 9.20.0.48, 9.21.1.3, 9.28.1.4 and the
+# current development build fail at d64, d128 and d192 x 128.
+SM90_RAGGED_SCORE_NVRTC_ENGINE = 9
+# A graph lowered as COMPOSITE lists the backend's own engine ids, where the same engine is 2.
+SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE = 2
+SM90_RAGGED_SCORE_NVRTC_SINCE = 92000
+# First backend version whose engine-9 plans build this graph, or None while every build since 9.20.0 fails. Re-taken by
+# test_sdpa_backend_guard.py::test_sm90_ragged_score_engine_guard_is_current on a cc 9.0 device.
+SM90_RAGGED_SCORE_NVRTC_FIXED_IN: Optional[int] = None
+
+
+# The unified SDPA node takes score_max / score_sum_exp outputs only from this effective version (the lower of the
+# backend and the version the extension was built against; ``sdpa_support_surface.h``). Below it AUTO lowers as COMPOSITE.
+UNIFIED_SCORE_OUTPUTS_SINCE = 92100
+
+
+def _composite_implementation(graph) -> bool:
+    """Whether the graph lowers as COMPOSITE: requested, or AUTO on a backend / build whose unified node refuses the score
+    outputs. AUTO graphs that the unified node refuses for another reason are not detected; for those the failing engine
+    stays listed and auto-build falls through it as before."""
+    import cudnn
+    from cudnn import _pybind_module
+    from ..graph_analyzer import _single_sdpa_node
+
+    node = None if graph is None else _single_sdpa_node(graph)
+    impl = None if node is None else node.params.get("implementation")
+    if impl == cudnn.attention_implementation.COMPOSITE:
+        return True
+    if impl not in (None, cudnn.attention_implementation.AUTO):
+        return False
+    compiled = getattr(_pybind_module, "_compiled_cudnn_version", cudnn.backend_version())
+    return min(cudnn.backend_version(), compiled) < UNIFIED_SCORE_OUTPUTS_SINCE
+
+
+def _sm90_ragged_score_engine_guard(graph, facts) -> Dict[int, str]:
+    import cudnn
+
+    if facts is None or facts.invalid is not None or facts.is_backward:
+        return {}
+    if facts.device_cc != (9, 0) or not facts.thd or not (facts.has_score_max or facts.has_score_sum_exp):
+        return {}
+    if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
+        return {}
+    version = cudnn.backend_version()
+    if version < SM90_RAGGED_SCORE_NVRTC_SINCE or (SM90_RAGGED_SCORE_NVRTC_FIXED_IN is not None and version >= SM90_RAGGED_SCORE_NVRTC_FIXED_IN):
+        return {}
+    engine = SM90_RAGGED_SCORE_NVRTC_COMPOSITE_ENGINE if _composite_implementation(graph) else SM90_RAGGED_SCORE_NVRTC_ENGINE
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} cannot compile ragged SDPA forward with "
+        f"score_max / score_sum_exp outputs on cc 9.0 (NVIDIA/cudnn-frontend#3085); the backend's other engines serve this graph"
+    }
+
+
+def sm90_ragged_score_guarded(facts) -> bool:
+    """True while the guard above drops the backend's SM90 plans for ``facts``; placement keys FROST's lead on it."""
+    return bool(_sm90_ragged_score_engine_guard(None, facts))
 
 
 def _zero_kv_engine_guard(graph, facts) -> Dict[int, str]:
@@ -307,13 +420,55 @@ def _wide_v_engine_guard(graph, facts) -> Dict[int, str]:
 FP8_PREFILL_SPLIT_WRONG_O_FIXED_IN = 92600
 
 
-def backend_plan_guard(graph, facts, engine_id, knobs) -> Optional[str]:
-    """Reject an affected native FP8 split configuration while retaining its unsplit sibling."""
+# The native SM100 and SM107 forward engines (global ids 10 and 18) at their 64-wide KV tile (TILE_N code 1) fault with
+# a misaligned address when Q/K/V are FP16 / BF16 and the bias is FP32. Plan-granular: the same engines at TILE_N
+# code 2, the other engines and a bias in the Q/K/V dtype stay available.
+HALF_FP32_BIAS_TILE_N64_FAULT_SINCE = 92800
+# First backend version that runs the configuration, or None. Recorded from
+# test_sdpa_fp32_bias_backend_guard.py::test_fp32_bias_plan_guard_is_current, which runs only with
+# CUDNN_TEST_BACKEND_FAULT_DETECTOR=1 (its probe ends in a device fault on an affected backend).
+HALF_FP32_BIAS_TILE_N64_FAULT_FIXED_IN: Optional[int] = None
+HALF_FP32_BIAS_TILE_N64_FAULT_DEVICES = frozenset({(10, 0), (10, 3), (10, 7)})
+HALF_FP32_BIAS_TILE_N64_FAULT_ENGINES = (10, 18)
+HALF_FP32_BIAS_TILE_N64_FAULT_TILE_N = 1
+
+
+def _half_fp32_bias_plan_guard(facts, engine_id, knobs) -> Optional[str]:
+    """Reject engines 10 and 18 at the 64-wide KV tile for a half graph with an FP32 bias; their 128-wide siblings stay."""
     import cudnn
     from cudnn.engines.engine_ids import BACKEND_HEURISTIC_ENGINE_ID
 
-    if facts is None or facts.invalid is not None or facts.is_backward or not facts.is_fp8:
+    if facts.is_fp8 or facts.is_mxfp8 or not facts.has_bias or facts.device_cc not in HALF_FP32_BIAS_TILE_N64_FAULT_DEVICES:
         return None
+    if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16) or facts.bias_dtype != cudnn.data_type.FLOAT:
+        return None
+    version = cudnn.backend_version()
+    fixed_in = HALF_FP32_BIAS_TILE_N64_FAULT_FIXED_IN
+    if version < HALF_FP32_BIAS_TILE_N64_FAULT_SINCE or (fixed_in is not None and version >= fixed_in):
+        return None
+    opaque = engine_id == BACKEND_HEURISTIC_ENGINE_ID
+    if not opaque:
+        if engine_id not in HALF_FP32_BIAS_TILE_N64_FAULT_ENGINES or not knobs:
+            return None
+        if knobs.get(cudnn.knob_type.TILE_N) != HALF_FP32_BIAS_TILE_N64_FAULT_TILE_N:
+            return None
+    return (
+        f"cuDNN {cudnn.backend_version_string()} engines 10 and 18 at TILE_N=1 (the 64-wide KV tile) fault with a misaligned address for "
+        f"FP16 / BF16 SDPA forward with an FP32 bias on cc 10.0 / 10.3 / 10.7; "
+        + ("an opaque backend fallback cannot exclude that configuration" if opaque else "TILE_N=2 and other engines remain available")
+    )
+
+
+def backend_plan_guard(graph, facts, engine_id, knobs) -> Optional[str]:
+    """Reject an affected backend configuration while retaining its siblings: the native FP8 split (STREAM_K=1) and
+    the native engines' 64-wide KV tile under an FP32 bias."""
+    import cudnn
+    from cudnn.engines.engine_ids import BACKEND_HEURISTIC_ENGINE_ID
+
+    if facts is None or facts.invalid is not None or facts.is_backward:
+        return None
+    if not facts.is_fp8:
+        return _half_fp32_bias_plan_guard(facts, engine_id, knobs)
     if facts.device_cc not in ((10, 0), (10, 3)) or facts.s_q <= 1:
         return None
     if facts.dtype_o not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2):

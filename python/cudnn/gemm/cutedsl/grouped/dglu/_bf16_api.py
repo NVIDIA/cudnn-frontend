@@ -41,7 +41,8 @@ from cudnn.tensor_adapter import (
     is_torch_tensor,
 )
 
-from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream
+from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream, streaming_kernel_options
+from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace, streaming_signal_workspace_offsets
 from ..canonical import canonical_b_fake, canonical_mx_fake, canonical_prob_fake, live_kernel_view, normalize_b, normalize_mx, normalize_prob, validate_once
 from ..moe_utils import MoEWeightMode
 from .moe_grouped_gemm_dglu_dbias import MoEGroupedGemmDgluDbiasBf16Kernel
@@ -54,6 +55,12 @@ def _output_dtypes():
 
 class GroupedGemmDgluBf16API(APIBase):
     """Descriptor-first lifecycle API for the source BF16 dGLU kernel."""
+
+    #: Bytes of the caller's streaming signal workspace with ``streaming_signal_capacity``; None without it (also for
+    #: instances that skip ``__init__``).
+    streaming_workspace_bytes: Optional[int] = None
+    #: The declared ``streaming_signal_capacity`` (None without it, also for instances that skip ``__init__``).
+    streaming_signal_capacity: Optional[int] = None
 
     supports_glu_layouts = GLU_LAYOUTS
 
@@ -87,6 +94,9 @@ class GroupedGemmDgluBf16API(APIBase):
         sample_activation: Optional[torch.Tensor] = None,
         glu_layout: str = "interleaved_32",
         _deterministic: bool = False,
+        streaming_signal_capacity: Optional[int] = None,
+        use_pdl: bool = False,
+        launch_pdl_dependents_at_entry: bool = False,
     ) -> None:
         if acc_dtype is None:
             acc_dtype = cutlass.Float32
@@ -183,6 +193,18 @@ class GroupedGemmDgluBf16API(APIBase):
         self._dprob_slots = 1
         self._kernel = MoEGroupedGemmDgluDbiasBf16Kernel
         self._kernel_obj = None
+        self.streaming_options = streaming_kernel_options(
+            streaming_signal_capacity=streaming_signal_capacity,
+            use_pdl=use_pdl,
+            launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+        )
+        self.streaming_workspace_bytes = (
+            None
+            if streaming_signal_capacity is None
+            else streaming_signal_workspace_offsets(streaming_signal_capacity=streaming_signal_capacity, num_experts=self.expert_cnt)["total_bytes"]
+        )
+        check_streaming_signal_capacity(streaming_signal_capacity, sample_a)
+        self.streaming_signal_capacity = streaming_signal_capacity
         self._live_b_ptrs = None
         self.num_cluster_overlap_margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
 
@@ -428,6 +450,7 @@ class GroupedGemmDgluBf16API(APIBase):
                 round_dgrad_to_input_dtype=self.round_dgrad_to_input_dtype,
                 glu_layout=self.glu_layout,
                 **({"deterministic": True} if self._deterministic else {}),
+                **self.streaming_options,
             )
         return self._kernel_obj
 
@@ -436,7 +459,12 @@ class GroupedGemmDgluBf16API(APIBase):
         TMA-descriptor slots and the dynamic-scheduler counter, 128-byte aligned, never 0."""
         self._ensure_support_checked()
         if not hasattr(self, "_scratch_nbytes"):
-            self._scratch_nbytes = max(align_up(self._kernel_instance().get_workspace_bytes(), 128), 128)
+            # With streaming_signal_capacity the workspace is the caller's signal workspace, exactly the kernel's bytes.
+            self._scratch_nbytes = (
+                self.streaming_workspace_bytes
+                if self.streaming_workspace_bytes is not None
+                else max(align_up(self._kernel_instance().get_workspace_bytes(), 128), 128)
+            )
         return self._scratch_nbytes
 
     def compile(self) -> None:
@@ -682,6 +710,8 @@ class GroupedGemmDgluBf16API(APIBase):
     ) -> None:
         """``workspace``: caller-owned, 128-byte-aligned, contiguous device buffer of at least
         ``scratch_workspace_bytes()`` bytes (torch tensor or any DLPack buffer); never allocated here."""
+        # A cached plan may be executed with a larger A than its sample: check the capacity against this call's rows.
+        check_streaming_signal_capacity(self.streaming_signal_capacity, a_tensor)
         if current_stream is None:
             # torch inputs stay ordered with the caller's current torch stream;
             # other frameworks (e.g. JAX) default to the CUDA legacy default stream.
@@ -744,6 +774,8 @@ class GroupedGemmDgluBf16API(APIBase):
             debug_validate_pointer_values(b_ptrs, "b_ptrs", stream=current_stream)
             self._record_pointer_stream(b_ptrs, current_stream)
 
+        if self.streaming_workspace_bytes is not None:
+            check_streaming_signal_workspace(workspace, self.streaming_workspace_bytes, a_tensor, "streaming_signal_capacity")
         nbytes = self.scratch_workspace_bytes()
         ws_view = Workspace(workspace, nbytes, type(self).__name__, device=self.a_desc.device.index).take(nbytes, "uint8")
         validate_workspace_aliases(

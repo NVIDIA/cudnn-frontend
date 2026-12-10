@@ -46,6 +46,7 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor
 from cutlass.cute.runtime import make_fake_stream
 from cuda.bindings import driver as _cuda
+from cudnn.frost.pdl import graph_pdl_default
 
 
 # A TMA tensormap is 128 bytes = 16 int64 qwords.
@@ -92,7 +93,7 @@ SCHED_BCAST_STAGES = 2
 SCHED_SLOT_WORDS = 8
 
 # Programmatic Dependent Launch (PDL, sm_90+).
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 # Double-buffer for the TMA-store epilogue path.
 EPI_SMEM_STAGES = 2
@@ -416,6 +417,9 @@ def _kernel(
     first_token_arr = cutlass.make_array_view(first_token_offset)
 
     if warp_idx == scheduler_warp_id:
+        if cutlass.const_expr(USE_PDL):
+            # Before the ticket claim and the offset reads: the counter's zero and the offsets are earlier launches' writes.
+            nvvm.griddepcontrol("wait")
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
         full_warp_mask = 0xFFFFFFFF
         shfl_idx_clamp = 0x1F
@@ -1247,6 +1251,12 @@ def _kernel(
             if sched_stage == SCHED_STAGES:
                 sched_stage = cutlass.Int32(0)
                 sched_full_phase = sched_full_phase ^ 1
+        # @@TMA_STORE_ONLY:BEGIN@@
+        # Up to EPI_SMEM_STAGES - 1 store groups can still be reading smem_d here:
+        # wait for them before this warp returns and the CTA can exit.
+        if warp_idx == 0:
+            nvvm.cp_async_bulk_wait_group(0, read=True)
+        # @@TMA_STORE_ONLY:END@@
 
     if warp_idx == unused_warp_id:
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)

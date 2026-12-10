@@ -20,7 +20,8 @@ Example (pass torch tensors directly):
 """
 
 import atexit
-from contextlib import nullcontext
+import contextvars
+from contextlib import ExitStack, nullcontext
 import ctypes
 from dataclasses import dataclass
 import logging
@@ -42,6 +43,8 @@ from .graph_types import NodeType, Tensor, byte_size as _byte_size, describing_t
 from .nodes import Node, _row_major_stride
 
 _LOG = logging.getLogger("cudnn.pygraph")
+# Share of a GPU's memory above which a built plan's workspace makes an SDPA graph's default walk try the later entries first.
+_WORKSPACE_SOFT_SHARE = 0.5
 
 # A handle-less graph used to let the C++ PyGraph cudnnCreate a handle of its own
 # at lowering and cudnnDestroy it from the destructor: a GC-timed backend release
@@ -68,14 +71,36 @@ def _default_backend_handle() -> int:
     return to_backend_handle(_default_handle(ambient_device()))
 
 
-def _device_scope(handle: Any):
-    """Scope device facts and JIT builds to ``handle``'s GPU; no scope without a handle."""
-    device = getattr(handle, "device", None)
-    if device is None:
-        return nullcontext()
-    from .frost.device import build_device
+# Set inside _device_scope, so a nested planning step (each facts lookup) reuses the scope instead of re-querying the driver.
+_IN_DEVICE_SCOPE: contextvars.ContextVar = contextvars.ContextVar("cudnn_pygraph_in_device_scope", default=False)
 
-    return build_device(device.ordinal)
+
+def _device_scope(handle: Any, stream: Any = None):
+    """Scope device facts and JIT builds to ``handle``'s GPU (no device scope without a handle) and
+    to the green-context partition of ``stream`` (default: the handle's, else the caller's)."""
+    from ._device import execution_partition
+    from .frost.device import build_device, build_partition, current_device
+
+    device = getattr(handle, "device", None)
+    scope = ExitStack()
+    try:  # a failed setup must not leave its half-entered scope (or the flag) behind for the next graph
+        if device is not None:
+            scope.enter_context(build_device(device.ordinal))
+        try:
+            ordinal = device.ordinal if device is not None else current_device()
+        except (NotImplementedError, RuntimeError):  # no visible device: nothing to partition
+            ordinal = None
+        if ordinal is not None:
+            if stream is None:
+                stream = getattr(handle, "stream", None)
+            if stream is None:
+                stream = _current_stream(ordinal)
+            scope.enter_context(build_partition(execution_partition(stream, ordinal)))
+        scope.callback(_IN_DEVICE_SCOPE.reset, _IN_DEVICE_SCOPE.set(True))
+    except BaseException:
+        scope.close()
+        raise
+    return scope
 
 
 def _destroy_default_handles() -> None:
@@ -373,7 +398,7 @@ class pygraph:
         self._reserved_uids: set = set()  # user-specified uids _alloc_uid must skip
         self._ambiguous_names: set = set()  # duplicate labels: excluded from the name index
         self._candidates: Optional[List["BaseEngine"]] = None  # manifest matches + registered
-        self._facts: Dict[Any, Any] = {}  # analyzer callable -> its record; see _facts_for()
+        self._facts: Dict[Any, Any] = {}  # analyzer (and SM partition) -> its record; see _facts_for()
         self._backend_declined: Optional[Exception] = None  # why the backend has no entries
         self._backend_entries: Optional[List[Any]] = None  # backend_plan_entries(), once
         self._backend_mode_spans: List[Any] = []  # (mode, lo, hi) over the C++ plan list
@@ -1295,7 +1320,8 @@ class pygraph:
             why = []
             if self._backend_declined is not None:
                 why.append(f"the backend declined: {self._backend_declined}")
-            declined, accepted = decline_reasons(self._candidate_engines(), self)
+            with self._planning_scope():  # the device the ranking judged, not the ambient one
+                declined, accepted = decline_reasons(self._candidate_engines(), self)
             if declined:
                 why.append("python engines declined: " + "; ".join(msg if msg.startswith(name) else f"{name}: {msg}" for name, msg in declined.items()))
             if accepted:
@@ -1310,7 +1336,7 @@ class pygraph:
         (an execute-supplied handle)."""
         from .frost.device import build_scope_device
 
-        if self._handle is None or build_scope_device() is not None:
+        if build_scope_device() is not None or _IN_DEVICE_SCOPE.get():
             return nullcontext()
         return _device_scope(self._handle)
 
@@ -1375,20 +1401,31 @@ class pygraph:
                 self._facts_for(analyzer)
 
     def _facts_for(self, analyzer):
-        """The record ``analyzer`` produced for this graph, computing it once.
+        """The record ``analyzer`` produced for this graph, computing it once per SM partition.
 
         Keyed by the analyzer itself so the ranking and the engine reach ONE
         record with no name to keep in sync -- two extractions of a graph is
-        how a feature vector drifts from what the kernel does.
+        how a feature vector drifts from what the kernel does. Always computed
+        in the planning scope, and keyed by its green-context partition: a
+        caller that reaches the facts first (``key()`` lowering runs the backend
+        guards) must not fix the SM count the ranking sees.
         """
-        if not self._frozen:
-            # Still mutable (a direct engine probe before planning): answer, but
-            # do not remember. Memoizing a graph that can still change is what
-            # made facts go stale across two validate() calls.
-            return analyzer(self)
-        if analyzer not in self._facts:
-            self._facts[analyzer] = analyzer(self)
-        return self._facts[analyzer]
+        from .frost.device import build_scope_partition, current_device
+
+        with self._planning_scope():
+            if not self._frozen:
+                # Still mutable (a direct engine probe before planning): answer, but
+                # do not remember. Memoizing a graph that can still change is what
+                # made facts go stale across two validate() calls.
+                return analyzer(self)
+            try:
+                partition = build_scope_partition(current_device())
+            except (NotImplementedError, RuntimeError):  # no visible device
+                partition = None
+            key = analyzer if partition is None else (analyzer, int(partition.context), partition.sm_count)
+            if key not in self._facts:
+                self._facts[key] = analyzer(self)
+            return self._facts[key]
 
     def _unlowerable_node(self) -> Optional[Node]:
         """The first node with no C++ lowering, or None when the whole graph has one.
@@ -1675,6 +1712,25 @@ class pygraph:
         if device is None:
             device = self._python_plan_device(handle)
         return None if device is None else device_info(device).total_memory
+
+    def _workspace_soft_cap_applies(self) -> bool:
+        """The soft cap is SDPA placement: an SDPA graph's ranked list holds a FROST plan with a small workspace behind a backend
+        plan whose deterministic workspace grows with S^2. Other graphs keep the first plan that builds."""
+        from .sdpa.graph_analyzer import _sdpa_node_and_tail
+
+        return _sdpa_node_and_tail(self)[0] is not None
+
+    def _defers_for_workspace(self, index: int, ctx: Any = None) -> bool:
+        """Whether the default walk of an SDPA graph passes over built plan ``index`` for now: with no
+        deselect_workspace_greater_than() limit, a plan whose workspace exceeds _WORKSPACE_SOFT_SHARE of its GPU's memory leaves
+        too little for the operands and the rest of the model, so a later entry that fits is preferred; the walk returns to the
+        first such plan when none builds. A select_plan() pin (strict) never reaches here."""
+        if self._workspace_limit is not None or not self._workspace_soft_cap_applies():
+            return False
+        handle = ctx.handle if ctx is not None else self._handle
+        device = self._plan_devices.get(index) if self._engine_for(self._plans[index]) is not None else None
+        cap = self._workspace_cap(handle, device)
+        return cap is not None and self.get_workspace_size_plan_at_index(index, handle) > cap * _WORKSPACE_SOFT_SHARE
 
     def _check_python_plan_workspace(self, index: int, ctx: Any = None) -> None:
         # A compiled plan is checked against the GPU it was built for: a rebuild reuses it there, whatever device is current.
@@ -2066,12 +2122,12 @@ class pygraph:
         what makes "backend first, python next" actually reachable; if nothing
         builds, the walk raises with every failure listed.
         """
-        from .engines.base import decline_types
+        from .engines.base import check_engine_support, decline_types
 
         eng = self.selected_engine
         if eng is not None:
             with self._planning_scope():
-                eng.check_support(self)
+                check_engine_support(eng, self)
             return
         if self._plans and self._plans[self._plan_index].cpp_index is None:
             self._materialize_backend_plan(self._plan_index)  # else C++ is asked about a plan it has never seen
@@ -2116,6 +2172,7 @@ class pygraph:
         failures = []
         previous_index = self._plan_index
         selected_index = None
+        deferred = None  # the first built plan over the workspace soft cap, kept as the fallback
         self._is_built = False  # requalify the selection against the current filters
         for index in range(0 if build_all else previous_index, len(self._plans)):
             if index in barred:
@@ -2136,11 +2193,21 @@ class pygraph:
                 _LOG.info("plan %d declined at build time (%s); trying the next entry", index, exc)
                 continue
             if not build_all:
+                # the last entry needs no size check unless an earlier one is already waiting as the fallback
+                if not strict and (deferred is not None or index < len(self._plans) - 1) and self._defers_for_workspace(index, ctx):
+                    _LOG.info("plan %d needs over %.0f%% of the GPU's memory as workspace; trying the next entry first", index, 100 * _WORKSPACE_SOFT_SHARE)
+                    deferred = index if deferred is None else deferred
+                    continue
                 self._plan_index = index
                 self._is_built = True
                 return
             if selected_index is None or index == previous_index:
                 selected_index = index
+        if deferred is not None:
+            # Nothing within the soft cap built: rebuild the deferred plan, as later native builds changed C++'s candidate.
+            self._build_plan_at(deferred, *args, ctx=ctx, **kwargs)
+            self._plan_index, self._is_built = deferred, True
+            return
         if selected_index is not None:
             if self._engine_for(self._plans[selected_index]) is None:
                 # Each native build changes C++'s candidate. Re-select the
@@ -2209,11 +2276,14 @@ class pygraph:
         ambient device."""
         from .frost import compiled_cache
 
+        from .engines.base import refuse_unhonored_carveout
+
         handle = ctx.handle if ctx is not None else self._handle
-        with _device_scope(handle):
-            device = self._python_plan_device(handle)
-            if ctx is None:
-                ctx = ExecutionContext(handle=handle, stream=self._resolve_stream(handle, device))
+        device = self._python_plan_device(handle)
+        if ctx is None:
+            ctx = ExecutionContext(handle=handle, stream=self._resolve_stream(handle, device))
+        with _device_scope(handle, ctx.stream):
+            refuse_unhonored_carveout(eng, self)  # a pinned or deserialized entry skipped the ranking's check
             with compiled_cache.record_entries() as entries:
                 plan = eng.build_plan(self, self._plans[index], ctx)
         self._compiled_plans[index] = plan
@@ -3109,7 +3179,7 @@ class pygraph:
 
     def deserialize(self, *args, **kwargs) -> None:
         """Deserialize a graph. This is the one genuinely ambiguous classic
-        overload -- ``(data)`` or ``(handle, data, enforce_precompiled=...)`` --
+        overload -- ``(data)`` or ``(handle, data, enforce_precompiled=..., run_warmup=...)`` --
         so it stays a passthrough. The handle can arrive as the first positional
         or as the ``handle_`` keyword (the pybind overload's name); unwrap a
         Handle to its backend int and leave the ``data`` blob (the other overload)
@@ -3903,6 +3973,8 @@ _STRUCTURED_OPS = {
     "block_scale_quantize": dict(
         node_type=NodeType.BLOCK_SCALE_QUANTIZE,
         inputs=("input", "group_offset"),
+        keyword_inputs=("global_scale",),
+        python_only_in_kwargs=("global_scale",),
         attrs=("block_size", "axis", "transpose"),
         outputs=("Y", "scale"),
         infer={"Y": _like("input"), "scale": _block_quant_scale_dims},
@@ -4883,7 +4955,7 @@ _CAPTURED_OPS = {
         # states that the caller pre-multiplied Q by attn_scale * log2(e): the
         # engine applies no softmax scale (attn_scale must stay unset); False
         # counts as unset.  Served by the cc 10.7 python engines only.
-        python_only_attrs=("softmax_precision", "attn_scale_prefolded"),
+        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "block_descale_v_layout"),
         # ``kv_mask``: a per-key mask ``(1|B, 1, 1, S_kv)`` (broadcast over the heads
         # and the query rows) the backend has no field for -- an INPUT python engines
         # fold in-kernel; a graph that binds it is python-engines-only (see
@@ -4892,7 +4964,17 @@ _CAPTURED_OPS = {
         # O = 0 and Stats = -inf, the FROST empty-row contract).  The Q/K/V dtype or
         # FLOAT: an ADDITIVE per-key vector added to the scaled scores (the models'
         # finite -1e9 fold as a value; S_kv % 8 == 0, 16-byte strides).
-        python_only_in_kwargs=("kv_mask",),
+        # ``descale_k`` / ``descale_v``: per-tensor dequantization factors of FP8 K / V
+        # (pass-by-value FLOAT (1, 1, 1, 1) scalars): the scores use
+        # attn_scale * descale_k and O is multiplied by descale_v before its one
+        # rounding.  Unset keeps the pre-folded contract (scale folded by the caller).
+        # ``key_mask``: int32 keep words ``(B, 1, S_q, W)``, one row per query token, shared by the heads: row ``(b, s)`` sees
+        # key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
+        # walk in whole 128-key tiles.  Python engines only (the SM100 batch-invariant class).
+        # ``block_descale_k`` / ``block_descale_v``: FP4_E2M1 K / V's E4M3 block scales
+        # (one per 16 elements along D); ``block_descale_v_layout`` (attr) names the
+        # V scales' in-page layout.  Rules: graph_analyzer.validate_low_bit_kv.
+        python_only_in_kwargs=("kv_mask", "descale_k", "descale_v", "key_mask", "block_descale_k", "block_descale_v"),
     ),
     "sdpa_backward": dict(
         node_type=NodeType.SDPA_BWD,

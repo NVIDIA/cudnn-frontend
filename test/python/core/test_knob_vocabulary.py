@@ -98,6 +98,7 @@ def test_frontend_only_band():
         "WARPS_N": 1009,
         "CLUSTER_K_REDUCE": 1010,
         "KV_CHUNK_SPLIT": 1011,
+        "SPLIT_KV_RUNTIME": 1012,
     }
     # The frontend band is persisted too: append-only, frozen here like the backend band.
     assert {name: int(member) for name, member in kt.__members__.items() if cudnn.is_frontend_knob_type(member)} == fe_only
