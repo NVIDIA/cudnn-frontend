@@ -177,12 +177,25 @@ class _Run:
         return self.rows()
 
     def rows(self):
-        """A snapshot: the rows are copies, so a later launch into the same buffers cannot change a saved reference."""
-        result = {}
+        """A snapshot: the rows are copies, so a later launch into the same buffers cannot change a saved reference. A
+        (request, token) a duplicated segment repeats maps to its first copy; the later copies are in ``.repeats``."""
+        result = _Rows()
         for i, (r, q_lo, kv_len) in enumerate(self.segments):
             for j in range(kv_len - q_lo):
-                result[(r, q_lo + j)] = tuple(t.clone() for t in self.out["row"](i, j))
+                row = tuple(t.clone() for t in self.out["row"](i, j))
+                if (r, q_lo + j) in result:
+                    result.repeats.append(((r, q_lo + j), row))
+                else:
+                    result[(r, q_lo + j)] = row
         return result
+
+
+class _Rows(dict):
+    """(request, token) -> (O, Stats), plus ``repeats``: the (key, row) pairs of every later copy of a duplicated row."""
+
+    def __init__(self):
+        super().__init__()
+        self.repeats = []
 
 
 def _starts(lens, gap):
@@ -376,7 +389,7 @@ def _bits(t):
 
 def _assert_rows_equal(reference, rows, label):
     assert rows, label
-    for key, (o, st) in rows.items():
+    for key, (o, st) in [*rows.items(), *getattr(rows, "repeats", [])]:
         ref_o, ref_st = reference[key]
         assert torch.equal(_bits(o), _bits(ref_o)), f"{label}: O bits differ at (request, token) {key}"
         assert torch.equal(_bits(st), _bits(ref_st)), f"{label}: Stats bits differ at (request, token) {key}"
@@ -901,22 +914,18 @@ def test_decode_pack_form_follows_sm_count_not_bits(monkeypatch):
     dtype, d, window = torch.bfloat16, 128, 93
     reqs = _problem(dtype, d)
     reference = _thd(reqs, _full(reqs), d, dtype, window=window).launch()
-    forms = set()
-    original = api_dsl.SdpaFwdDslSm100._decode_tile_pack_g_divisor
-
-    def spy(self, *args, **kwargs):
-        divisor = original(self, *args, **kwargs)
-        forms.add(divisor)
-        return divisor
-
-    monkeypatch.setattr(api_dsl.SdpaFwdDslSm100, "_decode_tile_pack_g_divisor", spy)
+    original = api_dsl.decode_tile_packs_whole
+    whole = {}
     for sm_count in (1, 1000):
         for module in (graph_analyzer, api_dsl):
             monkeypatch.setattr(module, "_device_sm_count", lambda *_, n=sm_count: n)
+        seen = whole.setdefault(sm_count, set())
+        monkeypatch.setattr(api_dsl, "decode_tile_packs_whole", lambda *a, seen=seen: seen.add(original(*a)) or original(*a))
         run = _dense(reqs, _paged_decode(reqs), d, dtype, window=window, page=64)
         for plan in run.plans:
             _assert_rows_equal(reference, run.launch(plan), f"SM count {sm_count}, plan {run.g.get_plan_name_at_index(plan)}")
-    assert forms == {True, False}, forms
+    # Six decode rows over two KV heads: one wave of 12 CTAs or more packs whole, a wider part the divisor form.
+    assert whole == {1: {True}, 1000: {False}}, whole
 
 
 @pytest.mark.L0
