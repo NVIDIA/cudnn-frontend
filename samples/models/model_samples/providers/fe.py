@@ -172,6 +172,7 @@ SOURCE_FILES = (
     "frost/init_order.py",  # what a call of the gate, the preparation and the norm entry runs in front of its launch
     "frost/capture.py",  # what that module asks in front of a launch: whether the stream is being captured into a CUDA graph
     "_torch_stream.py",  # ... and the stream and the device context it puts the launch behind
+    "frost/pdl.py",  # the process-wide PDL opt-out every entry clears its launch knobs through
     "attention_gate/frost/gate_quant_decode.py",
     "attention_gate/frost/kernel/gate_quant_decode_config.py",
     "attention_gate/frost/kernel/gate_quant_decode_f16.py",

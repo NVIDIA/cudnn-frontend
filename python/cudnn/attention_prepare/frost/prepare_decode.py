@@ -92,6 +92,7 @@ from typing import Any, Dict, Optional, Tuple
 from cudnn._torch_stream import device_context  # imports no framework at module level
 from cudnn.frost import init_order  # imports no framework at module level
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.pdl import cleared
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
 from .kernel.prepare_decode_config import (
@@ -223,17 +224,19 @@ def make_cfg(geometry, eps, *, positions, page_size, position_dtype, slot_dtype,
     slot_dtype = validate_int_dtype("slot_dtype", slot_dtype)
     pdl, pdl_release = _knob("pdl", pdl), _knob("pdl_release", pdl_release)
     wait = bool(pdl)
-    return validate_cfg(
-        Cfg(
-            GEOMETRY=geometry,
-            EPS=eps,
-            POSITIONS=positions,
-            SECTION=section,
-            PAGE_SIZE=page_size,
-            POSITION_DTYPE=position_dtype,
-            SLOT_DTYPE=slot_dtype,
-            PDL=wait,
-            PDL_RELEASE=wait if pdl_release is None else pdl_release,
+    return cleared(
+        validate_cfg(
+            Cfg(
+                GEOMETRY=geometry,
+                EPS=eps,
+                POSITIONS=positions,
+                SECTION=section,
+                PAGE_SIZE=page_size,
+                POSITION_DTYPE=position_dtype,
+                SLOT_DTYPE=slot_dtype,
+                PDL=wait,
+                PDL_RELEASE=wait if pdl_release is None else pdl_release,
+            )
         )
     )
 

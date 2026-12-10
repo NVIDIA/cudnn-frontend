@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from cudnn import data_type as dt, tensor_reordering
 from cudnn.datatypes import _library_type
+from cudnn.frost.pdl import graph_pdl_default
 from cudnn.graph_types import NodeType, Tensor, storage_geometry
 
 _FP8 = (dt.FP8_E4M3, dt.FP8_E5M2)
@@ -209,7 +210,7 @@ def match_scaled(nodes):
         a_batch % 16 == 0 and b_batch % 16 == 0 and out_batch % 8 == 0 and (batch == 1 or out_batch >= m * n),
         "aligned batch strides and disjoint output matrices",
     )
-    pdl = mm.params.get("enable_pdl", False)
+    pdl = bool(mm.params.get("enable_pdl", False)) and graph_pdl_default()
     _require(not pdl or kind == "mxfp8_mxfp4", "PDL on the mixed MXFP8/MXFP4 kernel")
     return ScaledMatmul(
         a=a,
