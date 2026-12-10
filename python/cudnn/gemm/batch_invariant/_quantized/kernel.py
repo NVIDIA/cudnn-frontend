@@ -52,8 +52,16 @@ class BlockGemm:
     scaled = False
     biased = False
 
-    def __init__(self, knobs: Knobs, in_fmt: str, out_fmt: str, cta_chunks: bool = False):
+    def __init__(self, knobs: Knobs, in_fmt: str, out_fmt: str, cta_chunks: bool = False, enable_pdl: bool = False, a_box_rows: int = 0):
+        """``a_box_rows``: load only the first ``a_box_rows`` rows of each A tile (a multiple of 8 below ``tile_m``; 1-CTA, no
+        M cluster, one M tile). The unloaded smem rows feed only output rows past M, which the store clips, so the kept rows'
+        bits are those of the full box."""
         self.knobs = knobs
+        self.enable_pdl = enable_pdl
+        self.a_box_rows = a_box_rows
+        if a_box_rows:
+            assert a_box_rows % 8 == 0 and a_box_rows < knobs.tile_m, (a_box_rows, knobs)
+            assert not knobs.use_2cta_instrs and knobs.cluster_shape_mn[0] == 1 and knobs.cluster_k == 1, knobs
         self.in_fmt = in_fmt
         assert not cta_chunks or knobs.cta_chunks, knobs
         self.cta_chunks = cta_chunks
@@ -108,7 +116,7 @@ class BlockGemm:
         self.block = MainloopBlock(self.in_fmt)
         self.lowering = self.block.lowering()
         assert st.mma_tiler[2] == self.block.k_block, (st.mma_tiler, self.block.k_block)
-        tma = TmaSetup(st, a, b, c)
+        tma = TmaSetup(st, a, b, c, a_rows=self.a_box_rows)
         self.num_tma_load_bytes = tma.tx_bytes
         params, grid = build_grid(st, c, max_active_clusters)
         cluster = (*self.cluster_shape_mn, 1)
@@ -141,6 +149,7 @@ class BlockGemm:
             block=[THREADS, 1, 1],
             cluster=cluster,
             stream=stream,
+            use_pdl=self.enable_pdl,
         )
 
     # device side
@@ -169,9 +178,6 @@ class BlockGemm:
         cc = st.cta_chunks  # the in-CTA chunk fold (static); its count is the operands' batch extent
         chunk_count = n_chunks if cc else 1
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        alpha = None
-        if cutlass.const_expr(self.scaled):
-            alpha = CuteF32.mul(a_scale[0], b_scale[0])  # the chain's alpha: one .rn multiply per CTA on the device
         if warp_idx == TMA_WARP:
             cpasync.prefetch_descriptor(tma_atom_a)
             cpasync.prefetch_descriptor(tma_atom_b)
@@ -252,6 +258,12 @@ class BlockGemm:
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
         )
         pipeline_init_arrive(cluster_shape_mn=sync_shape, is_relaxed=True)
+        if cutlass.const_expr(self.enable_pdl):
+            # the preceding grid's writes (the operands, the scales, the output's last readers) are complete and visible
+            cute.arch.griddepcontrol_wait()
+        alpha = None
+        if cutlass.const_expr(self.scaled):
+            alpha = CuteF32.mul(a_scale[0], b_scale[0])  # the chain's alpha: one .rn multiply per CTA on the device
 
         # --- operand staging: smem rings, multicast masks, global tiles and partitions
         sA = smem.allocate_tensor(
@@ -298,6 +310,17 @@ class BlockGemm:
             cute.group_modes(sA, 0, 3),
             cute.group_modes(tCgA, 0, 3),
         )
+        if cutlass.const_expr(self.a_box_rows > 0):
+            # the first a_box_rows rows of each stage: whole 8-row swizzle atoms, so the stage's own swizzle applies unchanged;
+            # each CTA loads its own (a few KiB), so A is not multicast
+            r, bk = self.a_box_rows, st.mma_tiler[2]
+            sA_box = cute.make_tensor(
+                sA.iterator,
+                cute.make_layout(((8, r // 8), bk, cute.size(sA, mode=[cute.rank(sA) - 1])), stride=((bk, 8 * bk), 1, st.mma_tiler[0] * bk)),
+            )
+            gA_box = cute.local_tile(mA_mkl, (r, bk), (None, None, None))
+            tAsA, tAgA = cpasync.tma_partition(tma_atom_a, 0, cute.make_layout(1), cute.group_modes(sA_box, 0, 2), cute.group_modes(gA_box, 0, 2))
+            a_full_mcast_mask = None
         b_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape)
         tBsB, tBgB = cpasync.tma_partition(
             tma_atom_b,
@@ -414,6 +437,8 @@ class BlockGemm:
                 )
 
         cute.arch.sync_threads()
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
         tmem.relinquish_alloc_permit()
         tmem.free(tmem.retrieve_ptr(ACC_DTYPE))
         if cutlass.const_expr(C > 1):
