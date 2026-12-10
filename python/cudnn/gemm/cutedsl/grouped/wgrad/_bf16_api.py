@@ -40,7 +40,7 @@ from ..canonical import validate_once
 from ..moe_utils import MoEWeightMode, WGradInputOrder
 from ..scheduler_counter import validate_scheduler_counter
 from .moe_blockscaled_grouped_gemm_wgrad import check_pdl_mode
-from .moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel
+from .moe_grouped_gemm_wgrad import MoEGroupedGemmWgradBF16Kernel, wgrad_pdl_release_placement
 from .moe_grouped_gemm_wgrad_wide import MoEGroupedGemmWgradWideBF16Kernel
 
 
@@ -56,6 +56,8 @@ class GroupedGemmWgradBf16API(APIBase):
         without ``sample_scheduler_counter``. As for MXFP8, it is also rejected with ``accumulate_on_output``.
     :param sample_scheduler_counter: As for ``GroupedGemmWgradBlockScaledAPI`` (torch only), but with exactly one
         element; ``execute`` then takes ``scheduler_counter_tensor``.
+    :param producer_is_pdl_primary: As for ``MoEGroupedGemmWgradBF16Kernel``: with ``streaming_signal_rows``,
+        ``launch_pdl_dependents_at_entry`` releases after each CTA's last signal wait unless this is set.
     """
 
     #: Set by ``__init__`` from ``sample_scheduler_counter``; None: the clusters claim from the workspace counter.
@@ -88,6 +90,7 @@ class GroupedGemmWgradBf16API(APIBase):
         streaming_signal_rows: int = 0,
         pdl_mode: str = "wait_at_start",
         sample_scheduler_counter: Optional[torch.Tensor] = None,
+        producer_is_pdl_primary: bool = False,
     ) -> None:
         if acc_dtype is None:
             acc_dtype = cutlass.Float32
@@ -156,6 +159,8 @@ class GroupedGemmWgradBf16API(APIBase):
         if not isinstance(streaming_signal_rows, int) or isinstance(streaming_signal_rows, bool) or streaming_signal_rows < 0:
             raise ValueError(f"streaming_signal_rows must be a non-negative int, got {streaming_signal_rows!r}")
         self.streaming_signal_rows = streaming_signal_rows
+        wgrad_pdl_release_placement(streaming_signal_rows, launch_pdl_dependents_at_entry, producer_is_pdl_primary)
+        self.producer_is_pdl_primary = producer_is_pdl_primary
         self.sf_vec_size = sf_vec_size
         self.sf_fp8_dtype_override = sf_fp8_dtype_override
         self._scale_controls = (
@@ -411,6 +416,7 @@ class GroupedGemmWgradBf16API(APIBase):
                 launch_pdl_dependents_at_entry=self.launch_pdl_dependents_at_entry,
                 pdl_mode=self.pdl_mode,
                 streaming_signal_rows=self.streaming_signal_rows,
+                producer_is_pdl_primary=self.producer_is_pdl_primary,
             )
         max_active_clusters = self._max_active_clusters()
         if max_active_clusters <= 0:
