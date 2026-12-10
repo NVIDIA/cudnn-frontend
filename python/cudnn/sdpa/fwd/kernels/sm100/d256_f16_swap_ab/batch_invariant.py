@@ -82,6 +82,8 @@ def mismatch(facts, knobs):
 class Geometry(D256Geometry):
     # The template routing reads the swap-AB implementation; ``bi`` marks the class's placement.
     bi: bool = True
+    # The plan's programmatic-dependent-launch form (the attention and its ordered fixup), read by the lowering.
+    use_pdl: bool = False
 
     def configure_params(self, params):
         params = replace(params, batch_invariant=1)
@@ -101,5 +103,10 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     head_dim = 256 if facts.d_qk == 256 else 128
     # Eight live columns whenever the rows fit them, so those plans keep the eight-column cubin.
     live_columns = 8 if _live_rows(facts, knobs) <= 8 else LIVE_COLUMNS
-    geometry = Geometry(SWAP_AB, QUERY_TILE, head_dim=head_dim, live_columns=live_columns, early_q=True)
+    from cudnn.frost.pdl import graph_pdl_default
+
+    # PDL on both launches lets a decode step start under the previous call's fixup. A split sink folds in the combine
+    # entries that carry no PDL form (api_dsl declines that pair), so a sink plan launches plain.
+    use_pdl = graph_pdl_default() and not facts.has_sink
+    geometry = Geometry(SWAP_AB, QUERY_TILE, head_dim=head_dim, live_columns=live_columns, early_q=True, use_pdl=use_pdl)
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)
