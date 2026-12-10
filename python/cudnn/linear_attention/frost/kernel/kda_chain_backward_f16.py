@@ -35,13 +35,11 @@ from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView
 from cudnn.frost.compiled_cache import compile_cached
 
-from cudnn.linear_attention.frost.common import gate_bwd, head_reduce
-from ..common import fused_gate_bwd
+from ..common import gate_bwd, head_reduce
 from ..common.host import get_dtype
 from ..common.head_wave import head_wave_items, state_wave_items
 from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain
-from . import kda_bprop_f16, kda_bprop_summary_f16, kda_chain_prologue_f16
-from cudnn.linear_attention.frost.kernel import kda_recompute_f16, kda_summary_f16
+from . import kda_bprop_f16, kda_bprop_summary_f16, kda_chain_prologue_f16, kda_recompute_f16, kda_summary_f16
 
 chain_backward_cache = {}
 
@@ -158,7 +156,6 @@ def chain_backward_host(
     checkpoint_head_divisor: cutlass.Constexpr[int] = 1,
     state_head_divisor: cutlass.Constexpr[int] = 1,
     state_wave_counts: Optional[cute.Tensor] = None,
-    part_slot_offset: cutlass.Int32 = 0,
 ) -> None:
     if cutlass.const_expr(fold_update is not None):
         if cutlass.const_expr(fold_seed is not None):
@@ -462,49 +459,25 @@ def chain_backward_host(
                 dstate_scratch,
                 scale,
                 stream,
-                gate_part_a,
-                gate_part_dt,
-                part_slot_offset,
             )
     if cutlass.const_expr(gate_bwd_dgate is not None):
-        if cutlass.const_expr(bprop_cfg.fused_safe_gate):
-            fused_gate_bwd.fused_channel_gate_bwd_sum_launch(
-                bprop_cfg.d_k,
-                fused_gate_bwd.MODE_CHAIN,
-                gate_part_a,
-                gate_part_dt,
-                d_a_log,
-                d_dt_bias,
-                heads_out,
-                cutlass.Int32(0),
-                main_rows,
-                num_seqs,
-                None,
-                cutlass.Int32(0),
-                cutlass.Int32(0),
-                None,
-                None,
-                cutlass.Int32(0),
-                stream,
-            )
-        else:
-            gate_tokens = cutlass.Int32(gate_bwd_dgate.shape[0])
-            gate_bwd.channel_gate_bwd_launch(
-                bprop_cfg.d_k,
-                gate_bwd_dgate,
-                gate_bwd_gate,
-                gate_bwd_a_log,
-                gate_bwd_dt_bias,
-                gate_part_a,
-                gate_part_dt,
-                d_a_log,
-                d_dt_bias,
-                gate_tokens,
-                cutlass.Int32(gate_bwd_dgate.shape[1]),
-                (gate_tokens + cutlass.Int32(gate_bwd.GATE_BWD_BLOCKS - 1)) // cutlass.Int32(gate_bwd.GATE_BWD_BLOCKS),
-                cutlass.Float32(gate_lower_bound),
-                stream,
-            )
+        gate_tokens = cutlass.Int32(gate_bwd_dgate.shape[0])
+        gate_bwd.channel_gate_bwd_launch(
+            bprop_cfg.d_k,
+            gate_bwd_dgate,
+            gate_bwd_gate,
+            gate_bwd_a_log,
+            gate_bwd_dt_bias,
+            gate_part_a,
+            gate_part_dt,
+            d_a_log,
+            d_dt_bias,
+            gate_tokens,
+            cutlass.Int32(gate_bwd_dgate.shape[1]),
+            (gate_tokens + cutlass.Int32(gate_bwd.GATE_BWD_BLOCKS - 1)) // cutlass.Int32(gate_bwd.GATE_BWD_BLOCKS),
+            cutlass.Float32(gate_lower_bound),
+            stream,
+        )
     if cutlass.const_expr(reduce_dq is not None):
         dq_words = cutlass.Int64(reduce_dq.shape[0]) * cutlass.Int64(reduce_dq.shape[1]) * cutlass.Int64(bprop_cfg.d_k // 2)
         head_reduce.launch(
@@ -1523,7 +1496,8 @@ def run_chain_summary_backward(
 ) -> None:
     """Replay the backward summary chain: one crossing into the DSL for the four launches."""
     buffers = locals()
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         int(pieces),
         int(heads_out),
         int(num_seqs),

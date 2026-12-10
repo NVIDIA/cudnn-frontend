@@ -1185,13 +1185,6 @@ class CompiledKdaBwd:
             regions.append(("dk_ho", layout.add(total * HO * K * 2), self.io_name, (total, HO, K)))
         if self.fold_dv:
             regions.append(("dv_ho", layout.add(total * HO * V * 2), self.io_name, (total, HO, V)))
-        if self.safe_gate and K == 128:
-            if self.chain:
-                self.gate_bwd_blocks = max(self.num_pieces, 1)
-            else:
-                tail_slots = (self.tail.num_seqs * self.tail.pieces) if self.tail is not None else 0
-                ragged_slots = piece_capacity(num_seqs=B, pieces=self.ragged_pieces, total_tokens=total, batch_invariant=True) if self.ragged_pieces else 0
-                self.gate_bwd_blocks = max(B + tail_slots, ragged_slots, 1)
         if self.safe_gate and self.has_a_log:
             regions.append(("gate_part_a", layout.add(self.gate_bwd_blocks * HO * K * 4), "float32", (self.gate_bwd_blocks * HO * K,)))
         if self.safe_gate and self.has_dt_bias:
