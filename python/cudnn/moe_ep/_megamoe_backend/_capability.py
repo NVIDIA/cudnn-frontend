@@ -23,8 +23,8 @@ from .mxfp8._arch import inference_architecture_for
 # per-rank token capacities when the kernel is constructed.
 _MAX_TOKENS_PER_RANK = 1 << 16
 # The same record packs the source rank into 8 bits without masking, so a
-# larger expert-parallel group would silently misroute; nothing in the vendored
-# training path checks this bound.
+# larger expert-parallel group would silently misroute. Repeat the vendored
+# router's bound here before workspace allocation and runtime collectives.
 _MAX_EP_SIZE = 1 << 8
 # The vendored FC2 bulk-store epilogue checks these only when the kernel is
 # compiled (after workspace allocation): bulk stores need whole FC2 CTA tiles
@@ -118,6 +118,13 @@ def validate_config(config: ResolvedMoeEpConfig) -> None:
                 f"{name}.fc2_bulk_store={tuning.fc2_bulk_store} exceeds the {max_stages}-stage limit for "
                 f"token_back_mode={tuning.token_back_mode!r} with combine_format={data_path.combine_format.value!r}"
             )
+
+
+def validate_training_config(config: ResolvedMoeEpConfig) -> None:
+    """Reject rank-deduplication capacities outside the packed route format."""
+    padded_rows = config.receive_capacity.training_required_padded_rows
+    if config.public_config.training_backward_tuning._effective_input_dedup_mode == "rank" and padded_rows >= 1 << 22:
+        raise NotImplementedError(f"MoeEp training backward rank input deduplication requires padded receive capacity < 2**22 rows, got {padded_rows}")
 
 
 def validate_request(

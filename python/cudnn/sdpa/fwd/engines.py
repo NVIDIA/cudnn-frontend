@@ -3016,8 +3016,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             if reason is not None:
                 return f"per-(token, KV head) descale_k / descale_v require native prepared bindings: {reason}"
     if _nvfp4_kv(capabilities, facts):
-        if facts.device_cc not in ((10, 0), (10, 3)):
-            return "half-Q/NVFP4-KV is served on SM100 / SM103"
+        if facts.device_cc not in ((9, 0), (10, 0), (10, 3)):
+            return "half-Q/NVFP4-KV is served on SM90 / SM100 / SM103"
         if not getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_nvfp4_kv", False):
             return "half-Q/NVFP4-KV requires the matching native cuDNN Frontend extension"
         reason = _prepared_decline_reason(capabilities, facts, (knobs.split_kv or 1) if knobs is not None else 1)
@@ -5677,6 +5677,43 @@ def _epilogue_gate_ctor_kwargs(facts: "ga.SdpaGraphFacts", ctor_params: frozense
     return out
 
 
+def _thd_offsets_are_cu_seq_lens(facts):
+    """Every bound offset is its side's cu_seq_len tensor in whole tokens (multiplier == token stride), so the origins are
+    the length prefixes on every execute and replay."""
+
+    def same(a, b):
+        return a is b or (getattr(a, "uid_assigned", False) and getattr(b, "uid_assigned", False) and a.get_uid() == b.get_uid())
+
+    for name in ("q", "k", "v", "o", "stats"):
+        tensor = getattr(facts, name + "_t")
+        offset = getattr(tensor, "ragged_offset", None) if tensor is not None else None
+        if offset is None:
+            continue
+        cu = facts.cu_seq_kv_t if name in ("k", "v") else facts.cu_seq_q_t
+        if cu is None or not same(offset, cu) or int(tensor.get_ragged_offset_multiplier() or 1) != int(tensor.get_stride()[2]):
+            return False
+    return True
+
+
+def _thd_offsets_unread(engine_name, facts, api):
+    """Legs measured to mis-address a padded THD layout: they address sequences at the length prefixes and never read the
+    offsets the graph binds. Offsets that are the cu_seq_len tensors themselves cannot be padded and stay served. Other
+    legs outside the origin-aware set are not audited yet (support/sm100.md)."""
+    if not facts.thd or getattr(api, "thd_decode_leg", False):
+        return False
+    from .thd_origins import graph_origin_specs
+
+    if all(origin is None for origin in graph_origin_specs(facts)) or _thd_offsets_are_cu_seq_lens(facts):
+        return False
+    dims = (facts.d_qk, facts.d_v)
+    if facts.has_paged_kv:
+        return (engine_name, dims) in (("sdpa_fwd_sm100_d192_multi_q", (192, 128)), ("sdpa_fwd_sm100_d512_role_split", (512, 512)))
+    if engine_name == "sdpa_fwd_sm100_d128_multi_q":
+        # The PACK_GQA and packed-split D64 bodies read the per-port origins the lowering bound.
+        return dims == (64, 64) and getattr(api, "_thd_origin_specs", None) is None
+    return engine_name == "sdpa_fwd_sm100_d256_lookahead" and dims == (192, 192)
+
+
 def device_split_domain(capabilities, facts) -> bool:
     """SPLIT_KV_RUNTIME's graphs (SM100 / SM103 paged D128 THD, not batch-invariant, no K/V side scales): the kernel picks the
     split count per launch. NVFP4 and per-key-scale K/V keep a compile-time count (the runtime-count host binds no scale pointers)."""
@@ -6075,6 +6112,8 @@ def lower_dsl_prefill(
     ):
         # Packing over page pools addresses Q/O/Stats only through the physical origins; never fall back to prefix(lengths).
         raise NotImplementedError("packed THD over page pools on SM107 lowers only with physical Q/O/Stats origins")
+    elif _thd_offsets_unread(spec.name, facts, api):
+        raise NotImplementedError(f"{spec.name}: this leg does not read the THD ragged offsets bound by the graph (padded layouts would be mis-addressed)")
     if facts.shape_overrides:
         reason = _prepared_decline_reason(spec.capabilities, facts, getattr(api, "split_kv", 1))
         if reason is not None:
@@ -6757,7 +6796,9 @@ def _sm90_specs():
                 tile_ns_by_d_shape=tiles_n,
                 pack_gqa_partial_d_shapes=None,
                 pack_gqas=frozenset({False}),
-                split_kv_supported=False,
+                # The D192/V128 body splits dense KV for the shared combine.
+                split_kv_supported=owner is _sm90_d192_128_owner,
+                split_d_shapes=shapes if owner is _sm90_d192_128_owner else capabilities.split_d_shapes,
                 thd=False,
                 cu_seq_len=False,
                 right_band_widening=False,
@@ -6795,8 +6836,10 @@ def _sm90_specs():
         # Pages below the 8-row swizzle atom: a cp.async gather through D256 and at D512 page 1, one TMA box per page otherwise (slower as pages shrink).
         small_pages=frozenset({1, 2, 4}),
         # FP8 K/V widened by the producer warpgroup at head tile 128, with optional per-tensor or per-(token, KV head)
-        # descales (_sm90_bi_owner.mismatch keeps it to the 64 x 64 placement and pages of at least 8 tokens).
+        # descales, and NVFP4 K/V widened with their E4M3 block scales (_sm90_bi_owner.mismatch keeps both to the
+        # 64 x 64 placement and pages of at least 8 tokens).
         mixed_fp8_kv_d_shapes=frozenset({(64, 64), (128, 128)}),
+        nvfp4_kv_d_shapes=frozenset({(64, 64), (128, 128)}),
         kv_descales=frozenset({"tensor", "token_head"}),
     )
     specs.append(
