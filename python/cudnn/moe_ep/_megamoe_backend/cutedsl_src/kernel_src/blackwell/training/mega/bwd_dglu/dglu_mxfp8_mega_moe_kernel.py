@@ -118,6 +118,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             "enable_dgrad_optimizations": OptionalRequirement(bool),
             "input_dedup_mode": OptionalRequirement(str),
             "dfc1_m_group": OptionalRequirement(int),
+            "gate_up_interleaved": OptionalRequirement(bool),
         }
 
     def name(self) -> str:
@@ -145,6 +146,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             f"scaledcvt{int(self.use_scaled_cvt)}_"
             f"redtopk{int(self.reduce_topk_in_kernel)}_preactarg1_"
             f"weight{self.weight_storage_mode}"
+            + ("" if self.gate_up_interleaved else "_gusplit")
             + ("_cleary2tail1" if self.clear_grad_y2_stale_tail else "")
             + (f"_y2ctas{self.num_ctas_grad_y2_col_quant}" if self.num_ctas_grad_y2_col_quant != 2368 else "")
             + (f"_dfc1mg{self.dfc1_m_group}" if self.dfc1_m_group != 1 else "")
@@ -327,6 +329,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
         dfc1_m_group: int = DGRAD_UNSPECIFIED,
         dgrad_schedule: Optional[str] = None,
         token_in_async_flags: bool = DGRAD_UNSPECIFIED,
+        gate_up_interleaved: bool = True,
     ) -> "Sm100MegaMoEMxfp8DgluKernel":
         """Build the ``(ProblemDesc, ImplDesc)`` pair from the legacy flat signature."""
         if static_expert_shape is None:
@@ -404,6 +407,8 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
                 "input_dedup_mode": input_dedup_mode,
                 "dfc1_m_group": dfc1_m_group,
                 "dgrad_schedule": dgrad_schedule,
+                # Present only for the non-interleaved gate/up layout (absent == interleaved).
+                **({"gate_up_interleaved": False} if not gate_up_interleaved else {}),
             }
         )
         return cls(problem_desc, impl_desc)
@@ -544,6 +549,7 @@ class Sm100MegaMoEMxfp8DgluKernel(Sm100Mxfp8DgluDfc21Kernel, KernelClass):
             act_func=act_func,
             gate_up_clamp=gate_up_clamp,
             weight_storage_mode=weight_storage_mode,
+            gate_up_interleaved=impl_desc.get("gate_up_interleaved") is not False,
         )
 
         # --- Warp topology for the supported four-transfer-warp configuration. ---

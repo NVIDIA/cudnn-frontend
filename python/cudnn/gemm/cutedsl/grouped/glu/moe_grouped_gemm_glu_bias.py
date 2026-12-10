@@ -52,6 +52,7 @@ from ..moe_kernel_helpers import (
     epilog_gmem_copy_and_partition,
 )
 from ..moe_streaming_input_block_tile_scheduler import (
+    pdl_release_placement,
     MoEInputBlockSignalSchedulerParams,
     MoEStreamingInputBlockSignalTileScheduler,
     streaming_signal_workspace_bytes_after_counter,
@@ -84,7 +85,10 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         buffer that the caller sets to -1 before the producer starts (``layout[0]`` is read too).
     :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream; every thread waits
         for that grid before it exits.
-    :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry.
+    :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry; with
+        ``streaming_signal_capacity``, after each CTA's last claim instead (``pdl_release_placement``).
+    :param producer_is_pdl_primary: With ``streaming_signal_capacity`` and ``launch_pdl_dependents_at_entry``: the producer
+        is this GEMM's programmatic primary on the same stream, so the release stays at entry (``pdl_release_placement``).
     """
 
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
@@ -145,6 +149,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         device_layout: bool = False,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        producer_is_pdl_primary: bool = False,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -237,6 +242,10 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             )
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
+        self.producer_is_pdl_primary = producer_is_pdl_primary
+        self.pdl_release_at_entry, self.pdl_release_after_last_claim = pdl_release_placement(
+            self.use_streaming_signal_sched, launch_pdl_dependents_at_entry, producer_is_pdl_primary
+        )
 
     def _setup_attributes(self):
         """Set up configurations that are dependent on GEMM inputs
@@ -1019,7 +1028,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         """
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
-        if cutlass.const_expr(self.launch_pdl_dependents_at_entry):
+        if cutlass.const_expr(self.pdl_release_at_entry):
             cute.arch.griddepcontrol_launch_dependents()
 
         #
@@ -1107,6 +1116,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 rows_alignment=self.FIX_PAD_SIZE,
                 release_zero=release_zero(release_zero_arg),
                 device_layout=self.device_layout,
+                release_after_last_claim=self.pdl_release_after_last_claim,
             )
         else:
             scheduler = MoEPersistentTileScheduler.create(
