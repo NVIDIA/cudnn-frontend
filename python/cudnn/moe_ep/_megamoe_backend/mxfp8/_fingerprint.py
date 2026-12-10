@@ -114,7 +114,7 @@ def build_kernel_fingerprint(
     layout = _json_layout_signature(layout_signature)
     fingerprint = {
         "schema_version": FINGERPRINT_SCHEMA_VERSION,
-        "kernel_name": str(kernel.name()),
+        "kernel_name": str((getattr(prepared, "shared_expert", None) or kernel).name()),
         "kernel_source": "vendored-training-mega",
         "effective_config": effective_config,
         "cutlass_version": _cutlass_version(),

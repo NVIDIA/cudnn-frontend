@@ -1452,6 +1452,9 @@ cudnn.moe_ep.MoeEpTrainingForwardOutputs.expert_offsets
 cudnn.moe_ep.MoeEpTrainingForwardOutputs.fc1_a
 cudnn.moe_ep.MoeEpTrainingForwardOutputs.fc1_sfa
 cudnn.moe_ep.MoeEpTrainingForwardOutputs.output
+cudnn.moe_ep.MoeEpTrainingForwardOutputs.shared_fc1_a
+cudnn.moe_ep.MoeEpTrainingForwardOutputs.shared_fc1_preact
+cudnn.moe_ep.MoeEpTrainingForwardOutputs.shared_fc1_sfa
 cudnn.moe_ep.MoeEpTrainingForwardOutputs.valid_route_counts
 cudnn.moe_ep.MoeEpTrainingWgradOperands
 cudnn.moe_ep.MoeEpTrainingWgradOutputs

@@ -62,6 +62,13 @@ It does not own or retain caller weights, output bundles, saved forward state,
 WGrad operands, weight gradients, or weight-staging bundles. No slot is
 exposed by the public API.
 
+Opt-in shared forward prepares the Rubin CTA-Sp entry with forward resources
+only. The shared GEMM reuses the staged local payload and reads a blocked copy
+of its scales from private scratch. The entry completes the routed communication
+protocol even on overflow. The frontend adds the private shared FC2 result to
+the symmetric BF16 output on the launch stream. The shared saved tensors are
+caller-owned.
+
 ## Native weights
 
 Training has explicit contiguous and discrete native-weight specializations.

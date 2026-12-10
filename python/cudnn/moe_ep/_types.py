@@ -352,6 +352,9 @@ class MoeEpTrainingForwardOutputs:
     fc1_sfa: torch.Tensor | None = None
     valid_route_counts: torch.Tensor | None = None
     expert_offsets: torch.Tensor | None = None
+    shared_fc1_preact: torch.Tensor | None = None
+    shared_fc1_a: torch.Tensor | None = None
+    shared_fc1_sfa: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)

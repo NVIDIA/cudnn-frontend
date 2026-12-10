@@ -11,6 +11,7 @@ module.
 from __future__ import annotations
 
 import contextlib
+import socket
 import threading
 import warnings
 import weakref
@@ -1183,6 +1184,7 @@ class MoeEp:
         *,
         device: torch.device | str | int | None = None,
         enable_combine_wgrad: bool = False,
+        enable_shared_expert: bool = False,
     ) -> Mapping[
         str,
         tuple[tuple[int, ...], tuple[int, ...], torch.dtype, int],
@@ -1196,6 +1198,10 @@ class MoeEp:
         Set ``enable_combine_wgrad=True`` on every EP rank to prepare the
         fused backward entry on Rubin. The prepared mode is fixed for the
         lifetime of the training instance.
+
+        Set ``enable_shared_expert=True`` on every EP rank for the shared
+        forward mode. It returns forward-only requirements, including three
+        caller-owned shared saved tensors.
 
         All training work for this instance must execute sequentially on one
         CUDA stream. This contract is documented but not checked at runtime.
@@ -1217,18 +1223,27 @@ class MoeEp:
                     raise RuntimeError("MoeEp training is already prepared")
                 if not isinstance(enable_combine_wgrad, bool):
                     raise TypeError("enable_combine_wgrad must be a bool")
+                if not isinstance(enable_shared_expert, bool):
+                    raise TypeError("enable_shared_expert must be a bool")
+                if enable_shared_expert and enable_combine_wgrad:
+                    raise ValueError("enable_shared_expert and enable_combine_wgrad are mutually exclusive")
                 if self.fc1_weight_layout is not MoeEpFc1WeightLayout.GATE_UP_INTERLEAVED_32:
                     raise ValueError("prepare_training requires fc1_weight_layout=GATE_UP_INTERLEAVED_32")
                 resolved_device = _resolve_training_device(device)
                 _backend.validate_training_device(resolved, resolved_device)
             except BaseException as exc:
                 entry_error = exc
-            mode = (weight_storage_mode, enable_combine_wgrad)
+            shared_host = socket.gethostname() if enable_shared_expert else None
+            mode = (weight_storage_mode, enable_combine_wgrad, shared_host)
             modes = _backend.gather_training_preflight(resolved, mode, device=resolved_device, stage="prepare_training entry", error=entry_error)
             if any(value[0] != weight_storage_mode for value in modes):
                 raise RuntimeError("MoeEpConfig.training_weight_storage_mode must match " "on every expert-parallel rank; modes by rank: " f"{modes}")
-            if any(value != mode for value in modes):
+            if any(value[1] != enable_combine_wgrad for value in modes):
                 raise RuntimeError("enable_combine_wgrad must match on every expert-parallel rank")
+            if any((value[2] is not None) != enable_shared_expert for value in modes):
+                raise RuntimeError("enable_shared_expert must match on every expert-parallel rank")
+            if enable_shared_expert and any(value[2] != shared_host for value in modes):
+                raise NotImplementedError("enable_shared_expert requires all EP ranks on one host")
             assert resolved_device is not None
             signature = _training_prepare_signature(resolved)
             if any(
@@ -1250,7 +1265,12 @@ class MoeEp:
                         raise ValueError(f"MoeEp backend is bound to {backend.device}; got {resolved_device}")
                 assert backend is not None
                 with torch.cuda.device(resolved_device):
-                    training_state = backend.prepare_training(enable_combine_wgrad=True) if enable_combine_wgrad else backend.prepare_training()
+                    if enable_shared_expert:
+                        training_state = backend.prepare_training(enable_shared_expert=True)
+                    elif enable_combine_wgrad:
+                        training_state = backend.prepare_training(enable_combine_wgrad=True)
+                    else:
+                        training_state = backend.prepare_training()
                 requirements = training_state.public_requirements()
             except BaseException:
                 if backend is not None and backend is not execution_state.backend:
@@ -1321,8 +1341,14 @@ class MoeEp:
         *,
         weights: MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights,
         out: MoeEpTrainingForwardOutputs,
+        shared_weights: MoeEpNativeForwardWeights | None = None,
     ) -> torch.Tensor:
-        """Run forward sequentially on this instance's training CUDA stream."""
+        """Run forward sequentially on this instance's training CUDA stream.
+
+        Shared forward requires one expert in ``shared_weights`` and the
+        shared destinations from ``prepare_training``. The returned BF16
+        view contains the sum of the routed and rank-local shared branches.
+        """
 
         with self._lifecycle_lock:
             self._require_training_prepared()
@@ -1352,20 +1378,20 @@ class MoeEp:
                     weights,
                     device=device,
                 )
+            shared_enabled = getattr(self._training_state, "shared_enabled", False)
+            shared_names = ("shared_fc1_preact", "shared_fc1_a", "shared_fc1_sfa")
+            forward_names = ("output", "fc1_preact", "fc1_a", "fc1_sfa", "valid_route_counts", "expert_offsets")
             validate_training_forward_outputs(
                 out,
-                self._training_requirement_subset(
-                    (
-                        "output",
-                        "fc1_preact",
-                        "fc1_a",
-                        "fc1_sfa",
-                        "valid_route_counts",
-                        "expert_offsets",
-                    )
-                ),
+                self._training_requirement_subset(forward_names + shared_names if shared_enabled else forward_names),
                 device=device,
             )
+            shared_tensors = {f"out.{name}": getattr(out, name) for name in shared_names}
+            if shared_enabled:
+                validate_native_forward_weights(execution_state.resolved_config, shared_weights, device=device, shared=True)
+                shared_tensors.update({f"shared_{name}": tensor for name, tensor in self._native_weight_tensors(shared_weights).items()})
+            elif shared_weights is not None or any(tensor is not None for tensor in shared_tensors.values()):
+                raise ValueError("shared weights and destinations require prepare_training(enable_shared_expert=True)")
             validate_training_non_aliasing(
                 {
                     **_named_moe_tensors("activation", activation),
@@ -1378,6 +1404,7 @@ class MoeEp:
                     "out.fc1_sfa": out.fc1_sfa,
                     "out.valid_route_counts": out.valid_route_counts,
                     "out.expert_offsets": out.expert_offsets,
+                    **shared_tensors,
                 }
             )
             from ._megamoe_backend.mxfp8._training_execute import (
@@ -1396,6 +1423,7 @@ class MoeEp:
                     topk_weights,
                     weights=weights,
                     out=out,
+                    shared_weights=shared_weights,
                 )
 
     def training_backward(
@@ -1487,6 +1515,8 @@ class MoeEp:
         with self._lifecycle_lock:
             self._require_training_prepared()
             assert self._training_state is not None
+            if getattr(self._training_state, "shared_enabled", False):
+                raise NotImplementedError("training backward is unavailable with enable_shared_expert=True")
             prepared_for_combine = getattr(self._training_state, "combine_prepared", None) is not None
             if combined and not prepared_for_combine:
                 raise RuntimeError("training_backward_with_wgrad requires prepare_training(enable_combine_wgrad=True)")
@@ -1625,6 +1655,8 @@ class MoeEp:
         with self._lifecycle_lock:
             self._require_training_prepared()
             assert self._training_state is not None
+            if getattr(self._training_state, "shared_enabled", False):
+                raise NotImplementedError("training WGrad is unavailable with enable_shared_expert=True")
             if getattr(self._training_state, "combine_prepared", None) is not None:
                 raise RuntimeError("a fused training instance requires training_backward_with_wgrad")
             execution_state = self._execution_state

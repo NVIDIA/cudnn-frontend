@@ -280,7 +280,7 @@ class Mxfp8Backend:
                 self._warmed_up = True
                 return output
 
-    def prepare_training(self, *, enable_combine_wgrad: bool = False):
+    def prepare_training(self, *, enable_combine_wgrad: bool = False, enable_shared_expert: bool = False):
         """Allocate private instance state for stateless training calls."""
 
         with self._lock:
@@ -297,76 +297,85 @@ class Mxfp8Backend:
                         from ._combine_wgrad_compile import validate_combine_wgrad
 
                         validate_combine_wgrad(self.resolved_config, torch.cuda.get_device_capability(self.device))
-                    architecture, launch_cluster_count = self._ensure_prepare_context()
-                    forward_tuning = self.resolved_config.public_config.training_forward_tuning
-                    # Before the mixed-CGA occupancy query and any allocation, so every rank declines alike.
-                    kernel_architecture = architecture_for(architecture)
-                    kernel_architecture.validate_forward_tuning(
-                        "training_forward_tuning",
-                        forward_tuning,
-                        self.resolved_config.public_config.data_path.combine_format,
-                    )
-                    kernel_architecture.validate_backward_tuning(self.resolved_config.public_config.training_backward_tuning)
-                    forward_kernel_config = Mxfp8KernelConfig.for_training_forward(
-                        self.resolved_config,
-                        launch_cluster_count=launch_cluster_count,
-                        mixed_cga_launch=self._mixed_cga_launch_for(forward_tuning),
-                    )
-                    backward_kernel_config = Mxfp8KernelConfig.for_training_backward(
-                        self.resolved_config,
-                        launch_cluster_count=launch_cluster_count,
-                    )
-                    if enable_combine_wgrad:
-                        backward_kernel_config = replace(backward_kernel_config, token_back_mode=None)
-                    forward = prepare_kernel(
-                        self.resolved_config,
-                        forward_kernel_config,
-                        self.device,
-                        architecture=architecture,
-                    )
-                    backward = prepare_backward_kernel(
-                        self.resolved_config,
-                        backward_kernel_config,
-                        self.device,
-                        architecture=architecture,
-                    )
-                    from ._training_resources import _Mxfp8TrainingState
-                    from ._wgrad_compile import prepare_wgrad, wgrad_unavailable_reason
+                    if enable_shared_expert:
+                        from ._shared_forward import prepare_shared_forward
 
-                    # WGrad is optional: on an architecture without a WGrad kernel or
-                    # without a DSL that has Rubin TMA overrides, forward/backward still
-                    # prepare and training_wgrad reports why.
-                    wgrad = None
-                    combine = combine_callable = None
-                    if enable_combine_wgrad:
-                        from ._combine_wgrad_compile import compile_combine_wgrad_or_get, prepare_combine_wgrad
+                        forward = prepare_shared_forward(self.resolved_config, self.device)
+                        from ._training_resources import _Mxfp8TrainingState
 
-                        combine = prepare_combine_wgrad(backward)
-                        combine_callable = compile_combine_wgrad_or_get(combine)
-                        wgrad_reason = "standalone training_wgrad is unavailable for a fused training instance"
+                        state = _Mxfp8TrainingState(self.resolved_config, self.device, forward, None)
+                        state.public_requirements()
                     else:
-                        wgrad_reason = wgrad_unavailable_reason(architecture)
-                    if wgrad_reason is None:
-                        wgrad = prepare_wgrad(
+                        architecture, launch_cluster_count = self._ensure_prepare_context()
+                        forward_tuning = self.resolved_config.public_config.training_forward_tuning
+                        # Before the mixed-CGA occupancy query and any allocation, so every rank declines alike.
+                        kernel_architecture = architecture_for(architecture)
+                        kernel_architecture.validate_forward_tuning(
+                            "training_forward_tuning",
+                            forward_tuning,
+                            self.resolved_config.public_config.data_path.combine_format,
+                        )
+                        kernel_architecture.validate_backward_tuning(self.resolved_config.public_config.training_backward_tuning)
+                        forward_kernel_config = Mxfp8KernelConfig.for_training_forward(
                             self.resolved_config,
-                            pool_rows=backward.pool_token_capacity,
-                            token_padding=backward_kernel_config.token_padding_block,
-                            sf_padding=backward_kernel_config.sf_padding_block,
-                            device=self.device,
+                            launch_cluster_count=launch_cluster_count,
+                            mixed_cga_launch=self._mixed_cga_launch_for(forward_tuning),
+                        )
+                        backward_kernel_config = Mxfp8KernelConfig.for_training_backward(
+                            self.resolved_config,
+                            launch_cluster_count=launch_cluster_count,
+                        )
+                        if enable_combine_wgrad:
+                            backward_kernel_config = replace(backward_kernel_config, token_back_mode=None)
+                        forward = prepare_kernel(
+                            self.resolved_config,
+                            forward_kernel_config,
+                            self.device,
                             architecture=architecture,
                         )
-                    state = _Mxfp8TrainingState(
-                        self.resolved_config,
-                        self.device,
-                        forward,
-                        backward,
-                        wgrad=wgrad,
-                        wgrad_unavailable_reason=wgrad_reason,
-                        combine=combine,
-                        combine_callable=combine_callable,
-                    )
-                    if combine is not None:
-                        state.public_requirements()
+                        backward = prepare_backward_kernel(
+                            self.resolved_config,
+                            backward_kernel_config,
+                            self.device,
+                            architecture=architecture,
+                        )
+                        from ._training_resources import _Mxfp8TrainingState
+                        from ._wgrad_compile import prepare_wgrad, wgrad_unavailable_reason
+
+                        # WGrad is optional: on an architecture without a WGrad kernel or
+                        # without a DSL that has Rubin TMA overrides, forward/backward still
+                        # prepare and training_wgrad reports why.
+                        wgrad = None
+                        combine = combine_callable = None
+                        if enable_combine_wgrad:
+                            from ._combine_wgrad_compile import compile_combine_wgrad_or_get, prepare_combine_wgrad
+
+                            combine = prepare_combine_wgrad(backward)
+                            combine_callable = compile_combine_wgrad_or_get(combine)
+                            wgrad_reason = "standalone training_wgrad is unavailable for a fused training instance"
+                        else:
+                            wgrad_reason = wgrad_unavailable_reason(architecture)
+                        if wgrad_reason is None:
+                            wgrad = prepare_wgrad(
+                                self.resolved_config,
+                                pool_rows=backward.pool_token_capacity,
+                                token_padding=backward_kernel_config.token_padding_block,
+                                sf_padding=backward_kernel_config.sf_padding_block,
+                                device=self.device,
+                                architecture=architecture,
+                            )
+                        state = _Mxfp8TrainingState(
+                            self.resolved_config,
+                            self.device,
+                            forward,
+                            backward,
+                            wgrad=wgrad,
+                            wgrad_unavailable_reason=wgrad_reason,
+                            combine=combine,
+                            combine_callable=combine_callable,
+                        )
+                        if combine is not None:
+                            state.public_requirements()
                 assert state is not None
                 state.prepare()
             except BaseException:

@@ -838,6 +838,46 @@ not cleared. Under dense, non-overflow routing every active
 `[T, max_tokens_per_rank)` stay unspecified and must not be returned or
 consumed.
 
+### Shared-expert forward
+
+On a single-node Rubin SM107 EP4 group, all ranks can request
+`prepare_training(enable_shared_expert=True)` with public CuTe DSL 4.8.1
+for CUDA 13. This mode uses BF16 combine, contiguous native weights, and the
+default forward tuning. The hidden size must be divisible by 256. Each rank
+provides one shared expert with the same hidden and intermediate dimensions as
+its routed experts. Shared forward can be prepared independently of training
+backward. Backward and WGrad are unavailable on a shared-forward instance.
+
+Pack the shared expert with the module-level `cudnn.moe_ep.pack_forward_weights`
+using single-expert source weights and staging. Use the regular per-instance
+packer for routed weights. Allocate the saved tensors from the specifications
+returned by `prepare_training`:
+
+```python
+requirements = op.prepare_training(enable_shared_expert=True)
+buffers = op.training_symmetric_buffers()
+saved = {
+    name: torch.empty_strided(shape, stride, dtype=dtype, device=activation.device)
+    for name, (shape, stride, dtype, _) in requirements.items()
+    if name != "output"
+}
+out = MoeEpTrainingForwardOutputs(output=buffers["output"], **saved)
+y = op.training_forward(
+    activation, topk_idx, topk_weights, weights=routed_weights,
+    shared_weights=shared_weights, out=out,
+)
+```
+
+The BF16 result is the sum of the routed result and the unweighted shared
+result on the active local rows. The next call can overwrite this view.
+`shared_fc1_preact` stores BF16 preactivation.
+`shared_fc1_a` stores the E4M3 column-requantized input with unit token stride,
+and `shared_fc1_sfa` stores the associated E8M0 scales in blocked order.
+The caller owns these destinations and can use a separate bundle per
+microbatch. If routes are dropped on overflow, they contribute zero and the
+shared expert still processes each active local token. Warm each input shape
+before Graph capture and keep the capture's shapes and buffer addresses stable.
+
 ### CUDA Graph capture
 
 1. Collectively call `prepare_training`.

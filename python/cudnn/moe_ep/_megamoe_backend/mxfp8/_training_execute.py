@@ -141,6 +141,7 @@ def launch_training_forward(
     *,
     weights: MoeEpNativeForwardWeights | MoeEpNativeDiscreteForwardWeights,
     out: MoeEpTrainingForwardOutputs,
+    shared_weights: MoeEpNativeForwardWeights | None = None,
 ) -> torch.Tensor:
     """Launch one stateless forward over caller-owned outputs."""
 
@@ -213,20 +214,19 @@ def launch_training_forward(
         token_count=token_count,
     )
     _runtime_debug("training-forward.compile.begin")
-    compiled = compile_or_get(
-        prepared,
-        inputs,
-        execution.forward,
-    )
-    _runtime_debug("training-forward.compile.end")
-    _runtime_debug("training-forward.launch.begin")
-    compiled.callable(
-        **build_runtime_kwargs(
+    if shared_weights is not None:
+        from ._shared_forward import launch_shared_forward
+
+        launch_shared_forward(state, execution, inputs, shared_weights, out)
+    else:
+        compiled = compile_or_get(
+            prepared,
             inputs,
             execution.forward,
-            weight_storage_mode=state.weight_storage_mode,
         )
-    )
+        _runtime_debug("training-forward.compile.end")
+        _runtime_debug("training-forward.launch.begin")
+        compiled.callable(**build_runtime_kwargs(inputs, execution.forward, weight_storage_mode=state.weight_storage_mode))
     _runtime_debug("training-forward.launch.end")
     _runtime_debug("training-forward.offsets.begin")
     _write_expert_offsets(
@@ -239,6 +239,9 @@ def launch_training_forward(
     state.apply_overflow(phase="forward")
 
     output = out.output[:token_count]
+    if execution.shared_output is not None:
+        # CUDA BF16 add uses FP32 arithmetic and rounds once to the output dtype.
+        torch.add(output, execution.shared_output[:token_count], out=output)
     _runtime_debug("training-forward.end")
     return output
 

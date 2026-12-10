@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 
 from determinism_utils import assert_bitwise, snapshot
-from moe_ep.moe_ep_test_support import _training_config
+from moe_ep.moe_ep_test_support import _training_config, quantize_mxfp8
 from moe_ep.test_moe_ep_multinode import torchrun_world  # noqa: F401
 
 
@@ -311,3 +311,152 @@ def test_shared_expert_bf16_product_abi(torchrun_world):
             owner.close()
         finally:
             runtime.close()
+
+
+@pytest.mark.L0
+@pytest.mark.gpu_exclusive
+@pytest.mark.moe_ep_multinode
+def test_shared_expert_bf16_public_forward(torchrun_world):
+    from cudnn import MoeEp, MoeEpTrainingForwardOutputs
+    from cudnn.moe_ep._backend import training_preflight
+
+    world = torchrun_world
+    if world.world_size != 4 or world.local_world_size != 4 or torch.cuda.get_device_capability(world.device) != (10, 7):
+        pytest.skip("shared expert forward requires single-node Rubin EP4")
+    device, rank = world.device, world.rank
+    hidden, intermediate, capacity, physical_rows = 1024, 512, 129, 640
+    config = _training_config(
+        ep_size=4,
+        ep_rank=rank,
+        ep_global_ranks=(0, 1, 2, 3),
+        ep_group=dist.group.WORLD,
+        num_experts=8,
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        max_tokens_per_rank=capacity,
+        physical_recv_pool_rows=physical_rows,
+        combine_format="bf16",
+    )
+    preflight = functools.partial(training_preflight, config, device=device)
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream), MoeEp(config.public_config) as op:
+        with pytest.raises(RuntimeError, match="enable_shared_expert must match"):
+            op.prepare_training(device=device, enable_shared_expert=rank != 0)
+        requirements = op.prepare_training(device=device, enable_shared_expert=True)
+        buffers = op.training_symmetric_buffers()
+        with preflight(stage="public shared destinations"):
+            assert set(buffers) == {"forward_input", "forward_input_scale", "output"}
+            assert set(requirements) == {
+                "output",
+                "fc1_preact",
+                "fc1_a",
+                "fc1_sfa",
+                "valid_route_counts",
+                "expert_offsets",
+                "shared_fc1_preact",
+                "shared_fc1_a",
+                "shared_fc1_sfa",
+            }
+
+            def make_out():
+                tensors = {}
+                for name, (shape, stride, dtype, _) in requirements.items():
+                    if name == "output":
+                        continue
+                    tensor = torch.empty_strided(shape, stride, dtype=dtype, device=device)
+                    (tensor.view(torch.uint8) if tensor.element_size() == 1 else tensor).zero_()
+                    tensors[name] = tensor
+                return MoeEpTrainingForwardOutputs(output=buffers["output"], **tensors)
+
+            out = make_out()
+            other = make_out()
+            routed = _pack_probe_weights(2, hidden, intermediate, device)
+            shared = _pack_probe_weights(1, hidden, intermediate, device, fc2_byte=0x40)
+            source = torch.zeros((capacity, hidden), dtype=torch.bfloat16, device=device)
+            source[:, 0] = 1
+            source[::2, 0] = 0.5
+            owner = (rank + 1) % 4
+            routes = torch.tensor([2 * owner, 2 * owner + 1], dtype=torch.int32, device=device).expand(capacity, -1).contiguous()
+            overflow_routes = torch.tensor([0, 1], dtype=torch.int32, device=device).expand(capacity, -1).contiguous()
+            scores = torch.tensor([1.0, 0.5], device=device).expand(capacity, -1).contiguous()
+            prequantized = quantize_mxfp8(source)
+            # The sparse weights select one SwiGLU channel and produce only hidden column 0.
+            gate = source[:, 0].float()
+            post = torch.nn.functional.silu(gate) * gate
+            post_blocks = torch.zeros((capacity, 32), device=device)
+
+            def reference(weight):
+                post_blocks[:, 0] = post * weight
+                return quantize_mxfp8(post_blocks).dequantize()[:, 0].to(torch.bfloat16).float()
+
+            first, second = reference(1.0), reference(0.5)
+            shared_reference = (2 * first).to(torch.bfloat16).float()
+            routed_reference = (first + second).to(torch.bfloat16).float()
+            expected = torch.zeros_like(source)
+            expected[:, 0] = (routed_reference + shared_reference).to(torch.bfloat16)
+
+        def forward(activation, indices, weights, destinations):
+            return op.training_forward(activation, indices, weights, weights=routed, out=destinations, shared_weights=shared)
+
+        result = forward(source, routes, scores, out)
+        with preflight(stage="public shared numerical reference"):
+            assert result.data_ptr() == buffers["output"].data_ptr()
+            torch.testing.assert_close(result, expected, atol=0.0625, rtol=0.05)
+            assert out.valid_route_counts.tolist() == [capacity, capacity]
+            assert out.expert_offsets.tolist() == [256, 512]
+            assert torch.equal(out.shared_fc1_preact[:capacity, 0], source[:, 0])
+            assert torch.equal(out.shared_fc1_preact[:capacity, 32], source[:, 0])
+            saved = snapshot({"preact": out.shared_fc1_preact[:capacity], "a": out.shared_fc1_a[:capacity], "sfa": out.shared_fc1_sfa})
+
+        empty = forward(source[:0], routes[:0], scores[:0], other)
+        short = forward(source[:1], routes[:1], scores[:1], other)
+        with preflight(stage="public shared dynamic tokens"):
+            assert empty.shape == (0, hidden)
+            torch.testing.assert_close(short, expected[:1], atol=0.0625, rtol=0.05)
+        result = forward(prequantized, routes, scores, other)
+        with preflight(stage="public shared prequantized input and saved-state lifetime"):
+            torch.testing.assert_close(result, expected, atol=0.0625, rtol=0.05)
+            assert_bitwise(snapshot({"preact": out.shared_fc1_preact[:capacity], "a": out.shared_fc1_a[:capacity], "sfa": out.shared_fc1_sfa}), saved)
+
+        overflowed = forward(source, overflow_routes, scores, other)
+        with preflight(stage="public shared single-destination overflow"):
+            # With two experts and P=640, the maximum logical capacity is 513.
+            # Expert-major truncation admits 513 rows of the first expert.
+            keep = max(0, min(capacity, 513 - rank * capacity))
+            overflow_reference = torch.zeros_like(source)
+            overflow_reference[:, 0] = shared_reference.to(torch.bfloat16)
+            overflow_reference[:keep, 0] = (first[:keep] + shared_reference[:keep]).to(torch.bfloat16)
+            torch.testing.assert_close(overflowed, overflow_reference, atol=0.0625, rtol=0.05)
+            assert other.valid_route_counts.tolist() == ([513, 0] if rank == 0 else [0, 0])
+
+        result = forward(source, routes, scores, out)
+
+        def replay_snapshot():
+            return snapshot(
+                {
+                    "y": result,
+                    "fc1_preact": torch.cat((out.fc1_preact[:capacity], out.fc1_preact[256 : 256 + capacity])),
+                    "fc1_a": torch.cat((out.fc1_a[:capacity].view(torch.uint8), out.fc1_a[256 : 256 + capacity].view(torch.uint8))),
+                    "fc1_sfa": out.fc1_sfa,
+                    "counts": out.valid_route_counts,
+                    "offsets": out.expert_offsets,
+                    "shared_preact": out.shared_fc1_preact[:capacity],
+                    "shared_a": out.shared_fc1_a[:capacity],
+                    "shared_sfa": out.shared_fc1_sfa,
+                }
+            )
+
+        with preflight(stage="public shared overflow recovery"):
+            torch.testing.assert_close(result, expected, atol=0.0625, rtol=0.05)
+            eager = replay_snapshot()
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph, stream=stream):
+                result = forward(source, routes, scores, out)
+            for _ in range(20):
+                graph.replay()
+                with preflight(stage="public shared L0 byte replay"):
+                    assert_bitwise(replay_snapshot(), eager)
+        finally:
+            stream.synchronize()
+            graph.reset()

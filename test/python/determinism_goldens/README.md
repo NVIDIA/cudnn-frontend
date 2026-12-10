@@ -13949,7 +13949,12 @@ rows remain unchanged.
 The L0 single-node EP4 BF16-combine probe is
 `moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_product_abi`.
 It compares raw bytes across 20 CUDA Graph replays for the captured inputs and
-checks valid routed and shared output rows. The shared-forward entry is private
-while the product ABI is being qualified. Runtime results, batch invariance,
-and the public forward contract are pending. Shared backward is outside this
-entry's scope.
+checks valid routed and shared output rows. The private ABI probe passed on
+Rubin EP4 with public CuTe DSL 4.8.1 in Slurm job `3570685`.
+
+The L0 public-entry case
+`moe_ep/test_moe_ep_shared_expert_abi.py::test_shared_expert_bf16_public_forward`
+checks an independent forward reference, single-destination overflow,
+saved-state lifetime, and 20 fixed-input raw-byte CUDA Graph replays.
+Public execution results and batch invariance are pending. Shared backward
+is unsupported.
