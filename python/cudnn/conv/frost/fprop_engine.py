@@ -5,9 +5,9 @@
 
 This first version intentionally serves one small envelope: a conv_fprop,
 optionally followed by one unary epilogue, with FP32 accumulation and
-channels-last 3D layouts. Dense convolution uses runtime geometry and shares
-compiled artifacts across shape-specific graph plans. NVFP4 convolution retains
-its graph-specialized block-scale template.
+channels-last 3D layouts. Dense and NVFP4 convolution use runtime geometry and
+share compiled artifacts across graph plans with compatible tile configurations.
+Each plan retains its own buffer declarations and validation.
 """
 
 from math import prod
