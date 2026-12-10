@@ -118,6 +118,12 @@ torch.cuda.synchronize()
 
 
 def test_ptx_waits_before_global_access_and_never_spins_after_release(gemm_device, tmp_path):
+    from cudnn.frost.pdl import graph_pdl_default
+
     here = pathlib.Path(__file__).resolve().parent
-    findings = pdl_lint(dump_ptx(tmp_path, _PROBE, paths=[here, here.parent.parent]))
+    dump = dump_ptx(tmp_path, _PROBE, paths=[here, here.parent.parent])
+    if not graph_pdl_default():  # CUDNN_FRONTEND_DISABLE_PDL=1: the GEMM launches, plainly
+        assert dump.launches and not any(dump.launches.values()), dump.launches
+        return
+    findings = pdl_lint(dump)
     assert not findings, "\n".join(findings)
