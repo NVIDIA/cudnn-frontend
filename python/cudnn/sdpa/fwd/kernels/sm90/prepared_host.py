@@ -44,6 +44,10 @@ def host(
     table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]],
     n_pages: cutlass.Int32,
     o_scale: Optional[cutlass.Float32],
+    sf_k_ptr: Optional[cute.Pointer],
+    sf_v_ptr: Optional[cute.Pointer],
+    sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]],
+    sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]],
     kernel: cutlass.Constexpr,
     d_qk: cutlass.Constexpr[int],
     d_v: cutlass.Constexpr[int],
@@ -54,7 +58,8 @@ def host(
     """Construct DSL views from validated pointer facts and launch the fixed SM90 tile.
 
     ``o_scale`` is the V descale of a three-warpgroup FP8 K/V plan compiled with it (the binders find it by name), None
-    in every other plan.
+    in every other plan. ``sf_k_ptr`` .. ``sf_v_strides`` are a ``kv_scale_th`` plan's FP32 per-key K / V scales (K / V's
+    dims with D -> 1, strides in (batch-or-page, row, head) order), None in every other plan.
 
     ``split_partials`` (THD split only): O/Stats are the compact partial slabs, Stats at the
     given ``lse_strides``, both ``problem_size``'s packed capacity long.
@@ -103,6 +108,7 @@ def host(
         None,
         split_partials,
         o_scale=o_scale,
+        sf=(sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides),
     )
 
 
@@ -317,6 +323,7 @@ def _launch(
     split_partials: cutlass.Constexpr[bool] = False,
     scores=None,
     o_scale=None,
+    sf=None,
 ):
     """Build the kernel's views and launch it; traced inside :func:`host`, :func:`host_bias` or :func:`host_scores`."""
     # Dense extents and the THD batch are fixed by this tile's scheduler. Packed
@@ -337,9 +344,26 @@ def _launch(
     q = bhsd(q_ptr, kernel.h_q, caps[0], d_qk, q_strides, batch)
     kv_rows = kernel.page_size if kernel.page_size else caps[1]
     kv_batch = n_pages if kernel.page_size else batch
-    k = bhsd(k_ptr, kernel.h_kv, kv_rows, d_qk, k_strides, kv_batch)
-    v = bhsd(v_ptr, kernel.h_kv, kernel.page_size if kernel.page_size else caps[2], d_v, v_strides, kv_batch)
+    # NVFP4 K/V: packed bytes, two values each.
+    pack = 2 if cutlass.const_expr(getattr(kernel, "nvfp4_kv", False)) else 1
+    k = bhsd(k_ptr, kernel.h_kv, kv_rows, d_qk // pack, k_strides, kv_batch)
+    v = bhsd(v_ptr, kernel.h_kv, kernel.page_size if kernel.page_size else caps[2], d_v // pack, v_strides, kv_batch)
     o = bhsd(o_ptr, kernel.h_q, caps[3], d_v, o_strides, batch * kernel.split_kv)
+    # kv_scale_th: the per-key scales as (batch-or-page, row, head) views over K's row extents. NVFP4: the E4M3 block
+    # scales as (batch-or-page, row, head, D / 16) byte views.
+    th = {}
+    if cutlass.const_expr(getattr(kernel, "kv_scale_th", False)):
+        sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides = sf
+        th = {
+            "sf_k": cute.make_tensor(sf_k_ptr, cute.make_layout((kv_batch, kv_rows, kernel.h_kv), stride=sf_k_strides)),
+            "sf_v": cute.make_tensor(sf_v_ptr, cute.make_layout((kv_batch, kv_rows, kernel.h_kv), stride=sf_v_strides)),
+        }
+    if cutlass.const_expr(getattr(kernel, "nvfp4_kv", False)):
+        sf_k_ptr, sf_v_ptr, sf_k_strides, sf_v_strides = sf
+        th = {
+            "sf_k": cute.make_tensor(sf_k_ptr, cute.make_layout((kv_batch, kv_rows, kernel.h_kv, d_qk // 16), stride=(*sf_k_strides, 1))),
+            "sf_v": cute.make_tensor(sf_v_ptr, cute.make_layout((kv_batch, kv_rows, kernel.h_kv, d_v // 16), stride=(*sf_v_strides, 1))),
+        }
 
     def stats_view(stats_ptr):
         strides = lse_strides
@@ -399,11 +423,10 @@ def _launch(
             table,
             table_v,
             *((o_scale,) if cutlass.const_expr(o_scale is not None) else ()),
+            **th,
         )
     elif cutlass.const_expr(bias is not None):
-        kernel(
-            q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream, None, None, None, bias
-        )
+        kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream, bias=bias)
     else:
         if cutlass.const_expr(scores is not None):
             kernel(
@@ -422,12 +445,8 @@ def _launch(
                 thd_lens_form,
                 *offsets,
                 stream,
-                None,
-                None,
-                None,
-                None,
-                score_max,
-                score_sum_exp,
+                score_max=score_max,
+                score_sum_exp=score_sum_exp,
             )
         else:
             kernel(
@@ -447,6 +466,7 @@ def _launch(
                 *offsets,
                 stream,
                 *((None, None, o_scale) if cutlass.const_expr(o_scale is not None) else ()),
+                **th,
             )
 
 
@@ -520,8 +540,17 @@ def compile_host(kernel, dtype, d_qk, d_v, has_lse, lse_head_major, cache_key, t
         *bias_slots,
         *split_slots,
         *score_slots,
-        # The o_scale slot of host and the THD split host (the bias and score hosts have none).
+        # The o_scale and per-key scale slots of host and the THD split host (the bias and score hosts have none).
         *((cutlass.Float32(1.0) if getattr(kernel, "o_scale", False) else None,) if bias_dtype is None and scores is None else ()),
+        *(
+            (
+                (ptr(cutlass.Float32, 4),) * 2 + (strides,) * 2
+                if getattr(kernel, "kv_scale_th", False)
+                else (ptr(cutlass.Uint8, 1),) * 2 + (strides,) * 2 if getattr(kernel, "nvfp4_kv", False) else (None,) * 4
+            )
+            if bias_dtype is None and scores is None
+            else ()
+        ),
         kernel,
         d_qk,
         d_v,

@@ -48,7 +48,10 @@ def _cc():
 
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="a CUDA device is needed for the input tensors")
-needs_sm100_family = pytest.mark.skipif(_cc() is None or _cc()[0] != 10, reason=f"the scorer is a tcgen05 kernel (cc 10.x); found {_cc()}")
+needs_sm100_family = pytest.mark.skipif(
+    _cc() is None or (_cc() != (9, 0) and _cc()[0] != 10),
+    reason=f"qsa_select_decode_forward requires SM90 or SM100-family (cc 10.x); found {_cc()}",
+)
 # Below FROST's CuTe DSL floor the decode selector declines by VERSION ahead of its later gates (the target, the device family, the head
 # groups) and ahead of any scorer launch (Rule 7): the cells that expect one of those later answers, and every accept cell, skip there
 # instead of failing; the form checks and the count rule ahead of the gate, and the version-decline cell itself, run on any DSL.
@@ -56,10 +59,10 @@ _CUTEDSL_REQUIREMENT = cutedsl_requirement_error("qsa_select_decode_forward")  #
 needs_dsl_floor = pytest.mark.skipif(_CUTEDSL_REQUIREMENT is not None, reason=str(_CUTEDSL_REQUIREMENT))
 
 
-def _inputs(batch, rows_per_seq, n_blocks_max, device, *, seed=0, n_heads=_H):
+def _inputs(batch, rows_per_seq, n_blocks_max, device, *, seed=0, n_heads=_H, dtype=torch.bfloat16):
     g = torch.Generator(device=device).manual_seed(seed)
-    qi = torch.randn(batch, rows_per_seq, n_heads, _D, dtype=torch.bfloat16, device=device, generator=g)
-    kbar = torch.randn(batch, n_blocks_max, _D, dtype=torch.bfloat16, device=device, generator=g)
+    qi = torch.randn(batch, rows_per_seq, n_heads, _D, dtype=dtype, device=device, generator=g)
+    kbar = torch.randn(batch, n_blocks_max, _D, dtype=dtype, device=device, generator=g)
     return qi, kbar
 
 
@@ -245,8 +248,8 @@ def test_decode_declines_a_dsl_without_the_target(monkeypatch):
 def test_decode_declines_devices_below_the_sm100_family(monkeypatch):
     device = torch.device("cuda")
     qi, kbar = _inputs(1, 1, 8, device)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
-    with pytest.raises(NotImplementedError, match=r"cc 10\.x.*found cc 9\.0"):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
+    with pytest.raises(NotImplementedError, match=r"SM90 or SM100-family.*found cc 8\.0"):
         qsa_select_decode_forward(qi, kbar, _kv_lens([5], 1, device))
 
 
@@ -269,17 +272,55 @@ def test_decode_declines_unsupported_head_counts(n_heads, monkeypatch):
 
 @needs_dsl_floor
 @needs_sm100_family
-@pytest.mark.parametrize("n_blocks_max", [8, 520, 4096])
-@pytest.mark.parametrize("rows_per_seq", [1, 2, 3, 4])
-def test_decode_per_row_lists_match_the_fp64_reference_and_the_oracle_counts(rows_per_seq, n_blocks_max):
+@pytest.mark.parametrize(
+    "dtype,n_heads,rows_per_seq,n_blocks_max",
+    [
+        *(
+            pytest.param(torch.bfloat16, _H, rows_per_seq, n_blocks_max, id=f"bf16-h4-r{rows_per_seq}-b{n_blocks_max}")
+            for n_blocks_max in (8, 520, 4096)
+            for rows_per_seq in (1, 2, 3, 4)
+        ),
+        *(
+            pytest.param(
+                torch.float16,
+                n_heads,
+                2,
+                32,
+                marks=pytest.mark.skipif(_cc() != (9, 0), reason="FP16 decode selector is currently supported on SM90"),
+                id=f"fp16-h{n_heads}-r2-b32",
+            )
+            for n_heads in (4, 8, 16, 32, 64)
+        ),
+    ],
+)
+def test_decode_per_row_lists_match_the_fp64_reference_and_the_oracle_counts(dtype, n_heads, rows_per_seq, n_blocks_max):
     """Four sequences whose step-0 positions cover every residue modulo the block size; the per-row form: every row's
     SET equals torch.topk of the fp64 reference up to ties, and its count equals the oracle's count rule exactly
     (block-granular: rows across a block boundary gain exactly one block)."""
     device = torch.device("cuda")
+    if dtype == torch.float16:
+        batch, top_k = 2, 8
+        qi, kbar = _inputs(batch, rows_per_seq, n_blocks_max, device, seed=n_heads, n_heads=n_heads, dtype=dtype)
+        kv = torch.tensor([40, 100], dtype=torch.int32, device=device)
+        result = qsa_select_decode_forward(qi, kbar, kv, top_k=top_k, list_per_sequence=False)
+        torch.cuda.synchronize()
+        positions, _ = decode_row_positions_and_counts(kv, rows_per_seq, QSA_BLOCK_SIZE, n_blocks_max, list_per_sequence=False)
+        assert result["block_ids"].shape == (batch, rows_per_seq, top_k) and result["block_lens"].shape == (batch, rows_per_seq)
+        assert torch.equal(result["block_lens"], _oracle_counts(positions, top_k, QSA_BLOCK_SIZE).to(torch.int32))
+        ref = _decode_reference(qi, kbar, positions, QSA_BLOCK_SIZE, _D**-0.5)
+        _assert_rows(
+            result["block_ids"].view(-1, top_k),
+            result["scores"].view(-1, top_k),
+            result["block_lens"].view(-1),
+            ref.view(batch * rows_per_seq, n_blocks_max),
+            top_k,
+            tie_tol=1e-3,
+        )
+        return
     batch = 4
     base = QSA_BLOCK_SIZE * n_blocks_max - rows_per_seq - 3  # the last row of the batch sees every block
     pos0 = [max(0, base + r) for r in range(batch)]
-    qi, kbar = _inputs(batch, rows_per_seq, n_blocks_max, device, seed=n_blocks_max + rows_per_seq)
+    qi, kbar = _inputs(batch, rows_per_seq, n_blocks_max, device, seed=n_blocks_max + rows_per_seq, n_heads=n_heads, dtype=dtype)
     kv = _kv_lens(pos0, rows_per_seq, device)
 
     result = qsa_select_decode_forward(qi, kbar, kv, list_per_sequence=False, n_blocks_per_seq=[n_blocks_max] * batch)
@@ -443,9 +484,9 @@ def test_decode_rejects_a_mixed_cache_dtype_and_the_tile_knob_with_e4m3():
     device = torch.device("cuda")
     qi, kbar = _inputs(2, 1, 16, device)
     kv = _kv_lens([40, 41], 1, device)
-    with pytest.raises(ValueError, match="both be bfloat16, or both float8_e4m3fn"):
+    with pytest.raises(ValueError, match="both be bfloat16, both float16, or both float8_e4m3fn"):
         qsa_select_decode_forward(qi.to(_E4M3), kbar, kv)
-    with pytest.raises(ValueError, match="both be bfloat16, or both float8_e4m3fn"):
+    with pytest.raises(ValueError, match="both be bfloat16, both float16, or both float8_e4m3fn"):
         qsa_select_decode_forward(qi, kbar.to(_E4M3), kv)
     with pytest.raises(ValueError, match="fixed 128-row tile"):
         qsa_select_decode_forward(qi.to(_E4M3), kbar.to(_E4M3), kv, m_block_size=16)
