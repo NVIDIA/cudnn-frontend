@@ -979,6 +979,18 @@ def test_DSA_sparse_attention_backward_relay_acquire_load_controls_exit(helper_n
 
 
 @pytest.mark.L0
+def test_DSA_sparse_attention_backward_sm100_empty_dkv_workspace():
+    """Only the direct-deposit plan omits the dKV tensor from the compiled ABI."""
+    from cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm100 import _carve_workspace_sm100
+
+    buf = torch.empty(256, dtype=torch.uint8)
+    _, empty = _carve_workspace_sm100(buf, buf.device, (1, 1, 1, 8), (1, 1, 0, 2048))
+    assert empty.shape == (1, 1, 0, 2048)
+    _, direct = _carve_workspace_sm100(buf, buf.device, (1, 1, 1, 8), (0,))
+    assert direct is None
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("num_heads", [16, 32, 64, 96, 128])
 def test_DSA_sparse_attention_backward_sm100_d576_workspace_uses_compact_rows(num_heads):
     """All head counts retain compact dKV rows, including deterministic shards."""

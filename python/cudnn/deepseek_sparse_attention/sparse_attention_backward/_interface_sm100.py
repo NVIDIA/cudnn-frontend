@@ -94,7 +94,8 @@ def _carve_workspace_sm100(
     lse_odo_end = lse_odo_bytes
     dkv_begin = _align_workspace_bytes(lse_odo_bytes)
     dkv_end = dkv_begin + math.prod(workspace_dkv_shape)
-    return flat[:lse_odo_end].view(workspace_lse_odo_shape), flat[dkv_begin:dkv_end].view(workspace_dkv_shape) if dkv_end > dkv_begin else None
+    dkv_workspace = None if workspace_dkv_shape == (0,) else flat[dkv_begin:dkv_end].view(workspace_dkv_shape)
+    return flat[:lse_odo_end].view(workspace_lse_odo_shape), dkv_workspace
 
 
 def _select_sm100_backend(
