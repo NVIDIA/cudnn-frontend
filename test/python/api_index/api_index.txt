@@ -465,6 +465,7 @@ cudnn.engines.BaseEngine.engine_id
 cudnn.engines.BaseEngine.execute
 cudnn.engines.BaseEngine.get_behavior_notes
 cudnn.engines.BaseEngine.get_workspace_size
+cudnn.engines.BaseEngine.honors_sm_count
 cudnn.engines.BaseEngine.knobs_from_public
 cudnn.engines.BaseEngine.knobs_to_public
 cudnn.engines.BaseEngine.name
@@ -484,6 +485,7 @@ cudnn.engines.EngineFamily.heuristics
 cudnn.engines.EngineFamily.id_end
 cudnn.engines.EngineFamily.offered_ids
 cudnn.engines.EngineFamily.owns
+cudnn.engines.EngineFamily.skip_hooks_when_disabled
 cudnn.engines.EngineFamily.validator
 cudnn.engines.ExecutionContext
 cudnn.engines.ExecutionContext.context
@@ -1127,6 +1129,7 @@ cudnn.knob_type.SPLIT_COLS
 cudnn.knob_type.SPLIT_H
 cudnn.knob_type.SPLIT_K
 cudnn.knob_type.SPLIT_KV
+cudnn.knob_type.SPLIT_KV_RUNTIME
 cudnn.knob_type.SPLIT_K_BUF
 cudnn.knob_type.SPLIT_K_SLC
 cudnn.knob_type.SPLIT_P_SLC
@@ -1766,6 +1769,8 @@ cudnn.ops.nsa.top_k_reduction_forward
 cudnn.ops.nsa.top_k_reduction_forward_jax
 cudnn.ops.nvfp4_block_scale_dequantize_forward
 cudnn.ops.nvfp4_block_scale_quantize_forward
+cudnn.ops.nvfp4_qdq_forward
+cudnn.ops.nvfp4_qdq_grouped_forward
 cudnn.ops.nvfp4_quantize_forward
 cudnn.ops.prepare_batch_invariant_moe_weights
 cudnn.ops.prepare_mok_training

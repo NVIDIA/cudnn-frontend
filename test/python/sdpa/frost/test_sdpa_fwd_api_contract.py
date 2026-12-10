@@ -83,6 +83,7 @@ def test_pv_bf16_rejects_unsupported_architectures(monkeypatch, api_cls, device_
         api.check_support()
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 def test_d192_hybrid_elides_pv_scale_factor_storage_and_transactions():
     """The hybrid D192 specialization must compile out unused P/V SF traffic."""
@@ -118,7 +119,7 @@ def test_mxfp8_omitted_scale_o_is_compiled_out_not_a_cached_dummy(monkeypatch):
     # route's width cap and the programmatic-dependent-launch switch (the public tree's
     # tail), then the score side outputs (sample_score_max / sample_score_sum_exp), then
     # the Rubin small tiles' resident-block operands and their knobs in landing order, then
-    # the in-launch reduction of a split (cluster_reduce), then the batch-invariant classes' switch, then the FP8 K/V output rescale (o_scale) -- the newest tail.
+    # the in-launch reduction of a split (cluster_reduce), then the batch-invariant classes' switch, then the FP8 K/V output rescale (o_scale), then the key mask and the NVFP4 / per-key K/V scale switches, then the device-chosen THD split count (split_kv_runtime) -- the newest tail.
     params = list(inspect.signature(SdpaFwdDsl.__init__).parameters)
     i = params.index("sample_scale_o")
     assert params[i : i + 5] == ["sample_scale_o", "ragged_divisors", "ragged_offsets_int64", "decode_q_tile_max", "use_pdl"], params[i : i + 6]
@@ -139,6 +140,10 @@ def test_mxfp8_omitted_scale_o_is_compiled_out_not_a_cached_dummy(monkeypatch):
         "cluster_reduce",
         "batch_invariant",
         "o_scale",
+        "sample_key_mask",
+        "nvfp4_v_sf_swizzled",
+        "kv_scale_th",
+        "split_kv_runtime",
     ], params[j + 2 :]
     assert inspect.signature(SdpaFwdDsl.__init__).parameters["o_scale"].default is False
 

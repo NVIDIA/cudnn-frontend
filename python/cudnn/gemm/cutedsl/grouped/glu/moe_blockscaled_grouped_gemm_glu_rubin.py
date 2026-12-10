@@ -24,6 +24,7 @@ import cutlass
 import cutlass.cute as cute
 from cudnn._cutlass_helpers.warp_reduce import warp_amax_with_nan
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes, OperandMajorMode
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05 import CollectorOp
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
@@ -129,7 +130,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
           of expert[i] in the padded A tensor.
         - Expert i processes A[padded_offsets[i-1]:padded_offsets[i], :] (with padded_offsets[-1]=0)
 
-    :param streaming_signal_capacity, device_layout, use_pdl, launch_pdl_dependents_at_entry:
+    :param streaming_signal_capacity, device_layout, use_pdl, launch_pdl_dependents_at_entry, producer_is_pdl_primary:
         a streaming input producer of A and SFA; see docs/operations/moe/streaming_signal_contract.md (section 4a).
     :param compact_sfa_sf_warp: ``sfa`` is compact rows ``[M, K / sf_vec_size]`` (MXFP8 E8M0 or NVFP4 scales, as an EP
         dispatch delivers them), not SF atoms; the same option as the SM100 kernels'.  On SM107 there is no SF warp: the
@@ -247,6 +248,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
         glu_layout: str = "interleaved_32",
+        producer_is_pdl_primary: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled grouped GEMM GLU kernel.
 
@@ -324,6 +326,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             device_layout=device_layout,
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+            producer_is_pdl_primary=producer_is_pdl_primary,
             # Discrete weights always launch the helper; the dynamic counter reset also needs no scheduler_counter (__call__).
             launches_helper=weight_mode == MoEWeightMode.DISCRETE,
         )
@@ -2292,7 +2295,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
             #
             # Retrieving tensor memory ptr and make accumulator tensor
             #
@@ -2636,7 +2639,7 @@ class BlockScaledMoEGroupedGemmGluKernel(StreamingInputSignalMixin, CompactSfaTm
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor

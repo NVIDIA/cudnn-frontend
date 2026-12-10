@@ -425,3 +425,16 @@ def test_f16_borrows_the_transferred_studies(row):
         assert (pt._class_entry(twin) is entry) == lends, key
         borrowed |= {entry.study} if lends else set()
     assert borrowed == set(studies)  # every transferred study lends at least one class
+
+
+@pytest.mark.L0
+def test_sm90_d192x128_prefill_is_keyed_only_where_its_template_leads():
+    """SM90 dense (192, 128) prefill gets a class key only from D128_LEAD_MIN_SQ query rows, where the D192/V128 template
+    serves it; shorter graphs keep the hand-written rules."""
+    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, d192_128_graph_decline
+
+    row = "sdpa_fwd_prefill_sm90"
+    dense = dict(h_q=16, h_kv=16, s_kv=4096, d_qk=192, d_v=128, causal=True, bottom_right=True, has_paged_kv=False, device_cc=(9, 0))
+    served = _facts(**dense, s_q=D128_LEAD_MIN_SQ)
+    assert d192_128_graph_decline(served) is None and pt.class_key(row, served) is not None
+    assert pt.class_key(row, _facts(**dense, s_q=D128_LEAD_MIN_SQ - 1)) is None

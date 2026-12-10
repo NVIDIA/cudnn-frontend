@@ -62,8 +62,8 @@ Choose an entry by its input and saved-state contract:
 
 | Need | Entry point | Contract |
 |---|---|---|
-| Packed training with a block-selection bitmap | `cudnn.ops.qsa_forward`, `qsa_backward` | The bitmap API documented on this page; 24Q/2KV, 12Q/1KV or 6Q/1KV |
-| Packed training with selected token IDs | `cudnn.ops.qsa_indexed_forward`, `qsa_indexed_backward` ([docs](/operations/sparse_attention/qsa/qsa_indexed), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/sparse_attention/qsa_indexed.md)) | 24Q/2KV, 12Q/1KV or 6Q/1KV on SM100/SM103/SM107; shares the QSA attention kernels |
+| Packed training with a block-selection bitmap | `cudnn.ops.qsa_forward`, `qsa_backward` | See [training support](#support-and-execution) |
+| Packed training with selected token IDs | `cudnn.ops.qsa_indexed_forward`, `qsa_indexed_backward` ([docs](/operations/sparse_attention/qsa/qsa_indexed), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/sparse_attention/qsa_indexed.md)) | Shares the bitmap API’s [training support](#support-and-execution) |
 | Generate selected blocks from indexer Q and compressed K | `cudnn.ops.qsa_select_forward`, `qsa_select_decode_forward` | QSA selector over the shared DSA scorer and top-k; returns local block IDs, not token IDs |
 | Decode selection over a paged compressed-key cache | `cudnn.ops.qsa_select_decode_paged_forward` | BF16 indexer cache; see the paged selector's architecture and layout requirements in its docstring |
 | Integrated projection, compression, selection and attention | `GatedAttentionBlockFwd` with `QsaSpec(index_source="indexer")` ([docs](/operations/Attention/gated_attention_block), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/attention/gated_attention_block.md)) | Use the integrated block's own architecture, layout and inference support matrix |
@@ -226,10 +226,19 @@ and a plan without a sparse path carries two more FP32 dK / dV accumulators.
 
 ## Support and execution
 
-Supported geometry is BF16 or FP16, head dimension 256, head counts 24Q/2KV, 12Q/1KV or
-6Q/1KV (the full model and its two- and four-way tensor-parallel shards, the KV
-head replicated at four-way), and `block_size=4`. `T > 0`, `NB > 0`, and `T * Hq * 256 <= INT32_MAX` are required.
-`scale` is a finite host scalar, normally `1 / sqrt(256)`.
+Both training APIs support BF16 and FP16 with head dimension 256 and four-token blocks.
+
+| Model | Q/KV heads |
+| --- | --- |
+| Qwen3.8-Flash-Next | 24Q/2KV, 12Q/1KV, 6Q/1KV |
+| Qwen4-35B-A3B | 16Q/2KV, 8Q/1KV |
+
+The training kernels run on Blackwell SM100/SM103 and Rubin SM107. Hopper
+SM90 and Blackwell SM120 are outside this support matrix. Indexed backward
+and bitmap backward with one KV head require the CUDA 13 build of CuTe DSL.
+
+For bitmap training, `T > 0`, `NB > 0`, and `T * Hq * 256 <= INT32_MAX`
+are required. `scale` is a finite host scalar, normally `1 / sqrt(256)`.
 
 The public functions select one of two architecture families internally:
 

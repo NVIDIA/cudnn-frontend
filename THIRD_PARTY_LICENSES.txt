@@ -437,6 +437,15 @@ product by an epilogue that applies SiLU(gate) x up and writes packed FP4 codes 
 E4M3 block scales, stages the first weight tiles before the dependent-launch wait, and
 adds the host entry with its typed declines.
 
+The fused NVFP4 quantize-dequantize kernels in
+python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py adapt vectorized load, FP4
+conversion, and Four Over Six structure from FlashInfer's CuTe DSL NVFP4
+quantizer (https://github.com/flashinfer-ai/flashinfer/pull/3448), together
+with the register-resident QDQ implementation from radixark/miles
+(miles/kernels/quant/nvfp4_qdq.py, https://github.com/radixark/miles/pull/2864
+and https://github.com/radixark/miles/pull/5206, Apache-2.0). The file retains
+its upstream Apache-2.0 notice.
+
 FlashInfer's NOTICE:
 
     FlashInfer

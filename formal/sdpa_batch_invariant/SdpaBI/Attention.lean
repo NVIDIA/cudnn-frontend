@@ -14,6 +14,8 @@ differs in the walk order, the lazy max in scaled units and the exp2 columns, se
 (`online_softmax_bi`, `bi_merge_state`, `bi_normalize`). The model is per logical row: the row's identity (its query token
 and head, hence its own K and V) is the leaf index of every score and value term, so the theorems quantify over every row.
 A causal row at position `p` sees the keys `[lo, p + 1)` (`lo` from the optional window); a non-causal row sees `[0, kvLen)`.
+Under the SM100 class's per-row `key_mask` a key of that range is visible only if the row's keep bit is set; the tiles and
+chunks the row walks stay those of the range, so they never depend on the mask's bits.
 
 Per row and output column `d`, with `c = scale * log2(e)` and `nc = -c`:
 
@@ -45,6 +47,8 @@ inductive ATerm where
   | const (c : String)
   | sym (s : String)
   | score (row k : Nat)
+  | kscale (row k : Nat)
+  | vscale (row k : Nat)
   | add (a b : ATerm)
   | mul (a b : ATerm)
   | fma (a b c : ATerm)
@@ -96,12 +100,14 @@ structure Params where
   asc : Bool
   lazy : Bool
   e2e : Bool
+  th : Bool
+  keep : Option Nat
 
 def loOf (p : Nat) (win : Int) : Nat := if win < 0 then 0 else ((p : Int) - win).toNat
 def loMode (causal : Bool) (p : Nat) (win : Int) : Nat := if causal then loOf p win else 0
 def LMode (causal : Bool) (p kvLen : Nat) : Nat := if causal then p + 1 else kvLen
 
-/-- What the dataflow reads of a row: the class data, its visible range `[lo, L)` and its identity. -/
+/-- What the dataflow reads of a row: the class data, its range `[lo, L)`, its keep bits and its identity. -/
 structure Core where
   tbits : Nat
   cpt : Nat
@@ -113,16 +119,23 @@ structure Core where
   asc : Bool
   lazy : Bool
   e2e : Bool
+  th : Bool
+  keep : Option Nat
 
 def Params.lo (P : Params) : Nat := loMode P.causal P.p P.win
 def Params.L (P : Params) : Nat := LMode P.causal P.p P.kvLen
-def Params.core (P : Params) : Core := ⟨P.tbits, P.cpt, P.sumOrder, P.lo, P.L, P.row, P.d, P.asc, P.lazy, P.e2e⟩
+def Params.core (P : Params) : Core := ⟨P.tbits, P.cpt, P.sumOrder, P.lo, P.L, P.row, P.d, P.asc, P.lazy, P.e2e, P.th, P.keep⟩
 
 def Core.T (G : Core) : Nat := 2 ^ G.tbits
 
 /-! The geometry over the raw fields it reads, so the row id and the output column visibly do not enter. -/
 
 def visibleR (lo L k : Nat) : Bool := decide (lo ≤ k ∧ k < L)
+
+/-- The row's `key_mask` keep bit of key `k` (bit `k` of the row's words); `none`: no `key_mask`, every key kept. -/
+def keepR : Option Nat → Nat → Bool
+  | none, _ => true
+  | some w, k => w.testBit k
 
 def tilePresentR (tbits lo L t : Nat) : Bool := (List.range (2 ^ tbits)).any (fun i => visibleR lo L (t * 2 ^ tbits + i))
 
@@ -134,7 +147,8 @@ def tilesOfChunkR (tbits cpt lo L j : Nat) : List Nat :=
 def presentChunksR (tbits cpt lo L : Nat) : List Nat :=
   (List.range (if cpt = 0 then 1 else (nTilesR tbits L + cpt - 1) / cpt)).filter (fun j => !(tilesOfChunkR tbits cpt lo L j).isEmpty)
 
-def Core.visible (G : Core) (k : Nat) : Bool := visibleR G.lo G.L k
+/-- A key is visible if it is in the row's range and kept; the walk (`tilesOfChunk`, `presentChunks`) reads the range only. -/
+def Core.visible (G : Core) (k : Nat) : Bool := visibleR G.lo G.L k && keepR G.keep k
 def Core.tilesOfChunk (G : Core) (j : Nat) : List Nat := tilesOfChunkR G.tbits G.cpt G.lo G.L j
 def Core.presentChunks (G : Core) : List Nat := presentChunksR G.tbits G.cpt G.lo G.L
 
@@ -165,12 +179,23 @@ def neg (a : ATerm) : ATerm := .mul a (.const "-1.0")
 /-- The exp2 of tile column `i`: under `e2e`, the last 4 of every 16 columns run the FMA-pipe polynomial (`ex2e`). -/
 def ex2Col (e2e : Bool) (i : Nat) (a : ATerm) : ATerm := if e2e = true ∧ i % 16 ≥ 12 then .ex2e a else .ex2 a
 
+/-- The score of visible key `k`: the opaque fold, times the key's own K scale under `th` (the per-(token, KV head)
+classes: one `mul` per key, before the maximum). -/
+def Core.scoreOf (G : Core) (k : Nat) : ATerm := if G.th then .mul (.score G.row k) (.kscale G.row k) else .score G.row k
+
+/-- The PV operands of tile `t`: each column's probability cast once, under `th` first times the key's own V scale, with
+`+0` for an invisible key whatever its scale. The row sum reads the probabilities, not these. -/
+def Core.operands (G : Core) (t : Nat) (probs : List ATerm) : List ATerm :=
+  (List.range probs.length).map (fun i =>
+    let k := t * G.T + i
+    .cvt (if G.th && G.visible k then .mul (probs.getD i zero) (.vscale G.row k) else probs.getD i zero))
+
 /-- The tile step on a present tile `t`. SM90 (`online_softmax_bi`): the exact max in raw score units. SM100 (`lazy`,
 `kernels/sm100/d128_f16_single_q/kernel.py` under `BI`): the max in scaled units, updated only past the rescale
 threshold (`lazyMax`), with its 0-substituted form (`safe`) in the exponents. -/
 def tileStep (G : Core) (st : State) (t : Nat) : State :=
   let keys := (List.range G.T).map (fun i => t * G.T + i)
-  let scores : List (Option ATerm) := keys.map (fun k => if G.visible k then some (.score G.row k) else none)
+  let scores : List (Option ATerm) := keys.map (fun k => if G.visible k then some (G.scoreOf k) else none)
   let mT := (ptree ATerm.fmax G.tbits scores).getD (.const "-inf")
   if G.lazy then
     let mNew := ATerm.lazyMax st.m (.mul mT c)
@@ -178,14 +203,14 @@ def tileStep (G : Core) (st : State) (t : Nat) : State :=
     let probs : List ATerm :=
       (List.range G.T).map (fun i => match scores.getD i none with | some s => ex2Col G.e2e i (.fma s c (neg (.safe mNew))) | none => zero)
     let rT := (ptree ATerm.add G.tbits (G.sumOrder.map (fun i => some (probs.getD i zero)))).getD zero
-    ⟨mNew, .fma st.l alpha rT, pvFold (.mul st.o alpha) (probs.map ATerm.cvt) (t * G.T) G.d⟩
+    ⟨mNew, .fma st.l alpha rT, pvFold (.mul st.o alpha) (G.operands t probs) (t * G.T) G.d⟩
   else
     let mNew := ATerm.fmax st.m mT
     let alpha := ATerm.ex2 (.add (.mul st.m c) (.mul mNew nc))
     let nms := ATerm.mul mNew nc
     let probs : List ATerm := scores.map (fun s => match s with | some s => .ex2 (.fma s c nms) | none => zero)
     let rT := (ptree ATerm.add G.tbits (G.sumOrder.map (fun i => some (probs.getD i zero)))).getD zero
-    ⟨mNew, .fma st.l alpha rT, pvFold (.mul st.o alpha) (probs.map ATerm.cvt) (t * G.T) G.d⟩
+    ⟨mNew, .fma st.l alpha rT, pvFold (.mul st.o alpha) (G.operands t probs) (t * G.T) G.d⟩
 
 /-- `bi_merge_state` / `bi_merge_output`: the running state `a` with the finished chunk `b`. -/
 def merge (a b : State) : State :=
@@ -275,6 +300,43 @@ theorem tiles_absolute (P Q : Params) (j : Nat) (hp : P.p = Q.p) (hw : P.win = Q
     P.tilesOfChunk j = Q.tilesOfChunk j := by
   simp only [Params.tilesOfChunk, Params.core, Params.lo, Params.L, Core.tilesOfChunk, hp, hw, hT, hC, hm, hk]
 
+/-- **The walk ignores `key_mask`**: a row's present chunks and the tiles of each are those of its range, whatever its keep
+bits; the bits reach only the visibility of each key inside the walked tiles. -/
+theorem walk_ignores_keep (P : Params) (keep : Option Nat) :
+    { P with keep := keep }.presentChunks = P.presentChunks ∧
+      ∀ j, { P with keep := keep }.tilesOfChunk j = P.tilesOfChunk j :=
+  ⟨rfl, fun _ => rfl⟩
+
+/-- Without `key_mask` the visible keys are the range. -/
+theorem visible_no_keep (G : Core) (h : G.keep = none) (k : Nat) : G.visible k = visibleR G.lo G.L k := by
+  simp [Core.visible, h, keepR]
+
+/-- **A `key_mask` that keeps the row's whole range is no mask**: the fused state, and so output, Stats and the sink
+terms, equal the unmasked row's. -/
+theorem fused_keep_all (G : Core) (w : Nat) (h : ∀ k, visibleR G.lo G.L k = true → w.testBit k = true) :
+    fused { G with keep := some w } = fused { G with keep := none } := by
+  have hv : Core.visible { G with keep := some w } = Core.visible { G with keep := none } := by
+    funext k
+    cases hr : visibleR G.lo G.L k
+    · simp [Core.visible, hr]
+    · simp [Core.visible, keepR, hr, h k hr]
+  have hs : tileStep { G with keep := some w } = tileStep { G with keep := none } := by
+    funext st t
+    unfold tileStep Core.scoreOf Core.operands
+    rw [hv]
+    rfl
+  unfold fused chunkState
+  rw [hs]
+  rfl
+
+theorem keep_all_terms (P : Params) (w : Nat) (h : ∀ k, visibleR P.lo P.L k = true → w.testBit k = true) :
+    output { P with keep := some w } = output { P with keep := none } ∧
+      lse2 { P with keep := some w } = lse2 { P with keep := none } ∧
+      outputSink { P with keep := some w } = outputSink { P with keep := none } ∧
+      lse2Sink { P with keep := some w } = lse2Sink { P with keep := none } := by
+  have hf : fused { P with keep := some w }.core = fused { P with keep := none }.core := fused_keep_all P.core w h
+  simp only [output, lse2, outputSink, lse2Sink, hf, and_self]
+
 /-! ## The split placement: one chunk per CTA, an index-addressed workspace, the ordered fixup -/
 
 /-- Slot `j` of the workspace holds chunk `j`'s state, whatever CTA `σ` computed it on. -/
@@ -304,12 +366,14 @@ theorem mergeScaled_not_assoc :
 
 /-! ## The launch model -/
 
-/-- A row of a launch: the token's absolute position, its request's key count, its head and its row id. -/
+/-- A row of a launch: the token's absolute position, its request's key count, its head, its row id and its `key_mask`
+keep bits (`none` without `key_mask`). -/
 structure Row where
   p : Nat
   kvLen : Nat
   h : Nat
   row : Nat
+  keep : Option Nat := none
   deriving DecidableEq, Repr
 
 /-- The class data of a launch: tile bits, tiles per chunk, the row-sum order, the window, the mask mode, the walk
@@ -323,9 +387,10 @@ structure Class where
   asc : Bool
   lazy : Bool
   e2e : Bool
+  th : Bool
 
 def Class.params (K : Class) (d : Nat) (r : Row) : Params :=
-  ⟨K.tbits, K.cpt, K.sumOrder, r.p, K.win, r.row, d, K.causal, r.kvLen, K.asc, K.lazy, K.e2e⟩
+  ⟨K.tbits, K.cpt, K.sumOrder, r.p, K.win, r.row, d, K.causal, r.kvLen, K.asc, K.lazy, K.e2e, K.th, r.keep⟩
 
 def rowOutput (K : Class) (d : Nat) (r : Row) : ATerm := output (K.params d r)
 def rowLse (K : Class) (r : Row) : ATerm := lse2 (K.params 0 r)
@@ -334,33 +399,33 @@ def rowLseSink (K : Class) (r : Row) : ATerm := lse2Sink (K.params 0 r)
 
 /-- Row `i` of a segment whose query tokens end at key `kv_len` (bottom-right causal): position `kv_len - q_len + i`.
 A full prefill, a chunked prefill and a multi-token decode step are all segments. -/
-def segmentRow (kv_len q_len i h row : Nat) : Row := ⟨kv_len - q_len + i, kv_len, h, row⟩
+def segmentRow (kv_len q_len i h row : Nat) (keep : Option Nat := none) : Row := ⟨kv_len - q_len + i, kv_len, h, row, keep⟩
 
 /-- A decode step for a request with `kv_len` keys: the token at position `kv_len - 1`. -/
-def decodeRow (kv_len h row : Nat) : Row := ⟨kv_len - 1, kv_len, h, row⟩
+def decodeRow (kv_len h row : Nat) (keep : Option Nat := none) : Row := ⟨kv_len - 1, kv_len, h, row, keep⟩
 
 /-- **Prefill == decode, causal class.** Row `i` of any segment and the decode step at the same position have the same
 term, so a full prefill, a chunked prefill, a multi-token decode and a decode step agree; dense, ragged and paged K/V hand
 the kernel the same keys at the same positions, so they are the same rows of this model. -/
-theorem prefill_decode_agree (K : Class) (hc : K.causal = true) (d kv_len q_len i h row : Nat) :
-    rowOutput K d (segmentRow kv_len q_len i h row) = rowOutput K d (decodeRow (kv_len - q_len + i + 1) h row) := by
+theorem prefill_decode_agree (K : Class) (hc : K.causal = true) (d kv_len q_len i h row : Nat) (keep : Option Nat) :
+    rowOutput K d (segmentRow kv_len q_len i h row keep) = rowOutput K d (decodeRow (kv_len - q_len + i + 1) h row keep) := by
   simp [rowOutput, Class.params, segmentRow, decodeRow, output, Params.core, Params.L, Params.lo, LMode, loMode, hc]
 
-theorem lse_prefill_decode_agree (K : Class) (hc : K.causal = true) (kv_len q_len i h row : Nat) :
-    rowLse K (segmentRow kv_len q_len i h row) = rowLse K (decodeRow (kv_len - q_len + i + 1) h row) := by
+theorem lse_prefill_decode_agree (K : Class) (hc : K.causal = true) (kv_len q_len i h row : Nat) (keep : Option Nat) :
+    rowLse K (segmentRow kv_len q_len i h row keep) = rowLse K (decodeRow (kv_len - q_len + i + 1) h row keep) := by
   simp [rowLse, Class.params, segmentRow, decodeRow, lse2, Params.core, Params.L, Params.lo, LMode, loMode, hc]
 
-theorem sink_prefill_decode_agree (K : Class) (hc : K.causal = true) (d kv_len q_len i h row : Nat) :
-    rowOutputSink K d (segmentRow kv_len q_len i h row) = rowOutputSink K d (decodeRow (kv_len - q_len + i + 1) h row) ∧
-    rowLseSink K (segmentRow kv_len q_len i h row) = rowLseSink K (decodeRow (kv_len - q_len + i + 1) h row) := by
+theorem sink_prefill_decode_agree (K : Class) (hc : K.causal = true) (d kv_len q_len i h row : Nat) (keep : Option Nat) :
+    rowOutputSink K d (segmentRow kv_len q_len i h row keep) = rowOutputSink K d (decodeRow (kv_len - q_len + i + 1) h row keep) ∧
+    rowLseSink K (segmentRow kv_len q_len i h row keep) = rowLseSink K (decodeRow (kv_len - q_len + i + 1) h row keep) := by
   constructor <;>
     simp [rowOutputSink, rowLseSink, Class.params, segmentRow, decodeRow, outputSink, lse2Sink, Params.core, Params.L,
       Params.lo, LMode, loMode, hc]
 
 /-- **Prefill == multi-token decode, non-causal class**: every token of a request has its request's term, whichever
 segment it sits in. -/
-theorem prefill_decode_agree_noncausal (K : Class) (hc : K.causal = false) (d kv_len q_len q_len' i j h row : Nat) :
-    rowOutput K d (segmentRow kv_len q_len i h row) = rowOutput K d (segmentRow kv_len q_len' j h row) := by
+theorem prefill_decode_agree_noncausal (K : Class) (hc : K.causal = false) (d kv_len q_len q_len' i j h row : Nat)
+    (keep : Option Nat) : rowOutput K d (segmentRow kv_len q_len i h row keep) = rowOutput K d (segmentRow kv_len q_len' j h row keep) := by
   simp [rowOutput, Class.params, segmentRow, output, Params.core, Params.L, Params.lo, LMode, loMode, hc]
 
 /-- The launch applies the per-row term to every row; there is no batch parameter inside. -/
@@ -417,7 +482,7 @@ def sm90SumOrder : List Nat :=
 /-- The classes `three_wg` computes: 64-key tiles, 8 tiles per 512-key chunk up to a 256-column head tile, and one chunk
 per row for the D512/D576 storage. -/
 def sm90Class (headTile : Nat) (win : Int) (causal : Bool) : Class :=
-  ⟨6, if headTile ≤ 256 then 8 else 0, sm90SumOrder, win, causal, false, false, false⟩
+  ⟨6, if headTile ≤ 256 then 8 else 0, sm90SumOrder, win, causal, false, false, false, false⟩
 
 theorem sm90SumOrder_perm : sm90SumOrder.length = 64 ∧ sm90SumOrder.Nodup ∧ ∀ k ∈ sm90SumOrder, k < 64 := by
   native_decide
@@ -435,7 +500,11 @@ def sm100SumOrder : List Nat :=
 /-- The classes the single-Q body computes under `BI`: 128-key tiles, 4 tiles per 512-key chunk, ascending, the lazy
 max, `ex2` on every column (the FMA-pipe columns, `e2e`, are off on SM100 / SM103). -/
 def sm100Class (win : Int) (causal : Bool) : Class :=
-  ⟨7, 4, sm100SumOrder, win, causal, true, true, false⟩
+  ⟨7, 4, sm100SumOrder, win, causal, true, true, false, false⟩
+
+/-- The per-(token, KV head) scale classes on the same body (FP8 K / V with FP32 `descale_k` / `descale_v` per key). -/
+def sm100ThClass (win : Int) (causal : Bool) : Class :=
+  ⟨7, 4, sm100SumOrder, win, causal, true, true, false, true⟩
 
 /-- The SM100 class at D256: the D64 / D128 class, 4-tile (512-key) chunks included. -/
 def sm100D256Class (win : Int) (causal : Bool) : Class :=

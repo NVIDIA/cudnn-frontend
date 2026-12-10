@@ -174,6 +174,7 @@ def test_packed_combine_live_total_and_runtime_split_boundary(dtype, stats):
                 None,  # Compact prefixes: no physical-origin operands.
                 None,
                 0,
+                None,  # The launch count: no device-chosen split count.
             )
 
         def check(live):

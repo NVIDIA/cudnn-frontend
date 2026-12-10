@@ -11,7 +11,7 @@ from enum import IntEnum
 from looseversion import LooseVersion
 
 from .fp16_ref import compute_ref, compute_ref_backward
-from .random_config import packed_token_capacity
+from .random_config import mhas_random_fraction, packed_token_capacity
 from .softmax_knobs import LN2, prefold_factor
 from .helpers import (
     convert_to_cudnn_type,
@@ -225,13 +225,18 @@ def _first_visible_keys(cfg):
     return [max(0, ((n_kv - n_q) if bottom_right else 0) - cfg.left_bound + 1) if n_q else 0 for n_q, n_kv in zip(lens_q, lens_kv)]
 
 
-def allocate_tensors(cfg, rng_data_gen, perf=False):
-    allocs = {}
-    origins = cfg.ragged_origin_rows or {}
+def _packed_capacities(cfg):
     # total_q/total_kv are first-class capacities: honor explicit (possibly
     # slack-fuzzed) totals, falling back to the minimal packed capacity.
     max_t_q = (cfg.total_q or packed_token_capacity(cfg.seq_len_q)) if cfg.is_ragged else None
     max_t_kv = (cfg.total_kv or packed_token_capacity(cfg.seq_len_kv)) if cfg.is_ragged else None
+    return max_t_q, max_t_kv
+
+
+def allocate_tensors(cfg, rng_data_gen, perf=False):
+    allocs = {}
+    origins = cfg.ragged_origin_rows or {}
+    max_t_q, max_t_kv = _packed_capacities(cfg)
 
     # When perf mode is enabled, use normal distribution instead of sparse small integers
     # to avoid artificially fast timings from GPU memory compression of sparse data.
@@ -488,6 +493,11 @@ def create_forward_graph(cfg, tensors, cudnn_handle, plan=True, plan_hook=None):
     ``cfg.plan_pin`` and before check_support: a test-side plan pin (graph.create_execution_plan +
     select_plan, strict) or a recorder of the offered plan list (``hook.pins = False`` keeps the
     default walk's WAIVED skip for it; a pin's decline FAILS the case)."""
+    graph = _plan_forward_graph(cfg, tensors, cudnn_handle, plan, plan_hook)
+    return graph, _forward_pack(cfg, tensors)
+
+
+def _plan_forward_graph(cfg, tensors, cudnn_handle, plan=True, plan_hook=None):
     cudnn_dtype = convert_to_cudnn_type(cfg.data_type)
     stream = torch.cuda.current_stream().cuda_stream
     cudnn.set_stream(handle=cudnn_handle, stream=stream)
@@ -660,6 +670,11 @@ def create_forward_graph(cfg, tensors, cudnn_handle, plan=True, plan_hook=None):
             print(f"@@@@ Overall result: FAILED, unexpected '{e.__class__.__name__}' exception during forward graph build. {e}")
             pytest.fail("unexpected exception during forward graph build", pytrace=False)
 
+    return graph
+
+
+def _forward_pack(cfg, tensors):
+    attn_scale_value, _ = softmax_scales(cfg)
     variant_pack = {
         int(TensorUid.q): tensors.get(TensorUid.q),
         int(TensorUid.container_k) if cfg.is_paged else int(TensorUid.k): tensors.get(TensorUid.container_k) if cfg.is_paged else tensors.get(TensorUid.k),
@@ -693,11 +708,16 @@ def create_forward_graph(cfg, tensors, cudnn_handle, plan=True, plan_hook=None):
     variant_pack = {k: v for k, v in variant_pack.items() if v is not None}
     _bind_attn_scale(cfg, variant_pack, attn_scale_value)
 
-    return graph, variant_pack
+    return variant_pack
 
 
 def create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv, plan=True):
     """Declare the backward graph and its variant pack; ``plan=False`` returns it un-planned (see create_forward_graph)."""
+    graph = _plan_backward_graph(cfg, cudnn_handle, max_t_q, max_t_kv, plan)
+    return graph, _backward_pack(cfg, tensors)
+
+
+def _plan_backward_graph(cfg, cudnn_handle, max_t_q, max_t_kv, plan=True):
     cudnn_dtype = convert_to_cudnn_type(cfg.data_type)
     stream = torch.cuda.current_stream().cuda_stream
     cudnn.set_stream(handle=cudnn_handle, stream=stream)
@@ -822,6 +842,11 @@ def create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv, plan=Tr
             print(f"@@@@ Overall result: FAILED, unexpected '{e.__class__.__name__}' exception during backward graph build. {e}")
             pytest.fail("unexpected exception during backward graph build", pytrace=False)
 
+    return graph
+
+
+def _backward_pack(cfg, tensors):
+    _, attn_scale_value = softmax_scales(cfg)
     variant_pack = {
         int(TensorUid.q): tensors.get(TensorUid.q),
         int(TensorUid.k): tensors.get(TensorUid.k),
@@ -855,7 +880,7 @@ def create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv, plan=Tr
     variant_pack = {k: v for k, v in variant_pack.items() if v is not None}
     _bind_attn_scale(cfg, variant_pack, attn_scale_value)
 
-    return graph, variant_pack
+    return variant_pack
 
 
 def check_deterministic(cfg, tensors, allocs, bwd_graph, bwd_pack, cudnn_handle, request):
@@ -1172,6 +1197,21 @@ def cleanup_tensors(allocs):
     torch.cuda.empty_cache()
 
 
+def _page_descriptors(cfg):
+    # Page-pool strides depend on the physical layout, including singleton axes.
+    # Run the same layout operations on metadata so planning needs no device input.
+    pages = {}
+    if cfg.is_paged:
+        layout = getattr(cfg, "paged_pool_layout", None) or "hnd"
+        for shape, strides, pool, table in (
+            (cfg.shape_k, cfg.stride_k, TensorUid.container_k, TensorUid.page_table_k),
+            (cfg.shape_v, cfg.stride_v, TensorUid.container_v, TensorUid.page_table_v),
+        ):
+            dense = torch.empty_strided(shape, strides, dtype=cfg.data_type, device="meta")
+            pages[pool], pages[table] = create_container_and_page_table(dense, cfg.block_size, layout=layout)
+    return pages
+
+
 def exec_sdpa(cfg, request, cudnn_handle, tensor_initializer=None, tensor_checker=None, plan_hook=None):
     if request.config.option.dryrun:
         pytest.skip("dry run mode")
@@ -1179,13 +1219,22 @@ def exec_sdpa(cfg, request, cudnn_handle, tensor_initializer=None, tensor_checke
     validate_config(cfg)
 
     perf = request.config.getoption("--perf")
+    early = mhas_random_fraction() < 1
+    if early:
+        fwd_graph = _plan_forward_graph(cfg, _page_descriptors(cfg), cudnn_handle, plan_hook=plan_hook)
+        bwd_graph = _plan_backward_graph(cfg, cudnn_handle, *_packed_capacities(cfg)) if cfg.is_train else None
+
     rng_data_gen = torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed)
     allocs, tensors, max_t_q, max_t_kv = allocate_tensors(cfg, rng_data_gen, perf=perf)
     if tensor_initializer is not None:
         tensor_initializer(tensors, rng_data_gen)
 
-    fwd_graph, fwd_pack = create_forward_graph(cfg, tensors, cudnn_handle, plan_hook=plan_hook)
-    bwd_graph, bwd_pack = create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv) if cfg.is_train else (None, None)
+    if early:
+        fwd_pack = _forward_pack(cfg, tensors)
+        bwd_pack = _backward_pack(cfg, tensors) if cfg.is_train else None
+    else:
+        fwd_graph, fwd_pack = create_forward_graph(cfg, tensors, cudnn_handle, plan_hook=plan_hook)
+        bwd_graph, bwd_pack = create_backward_graph(cfg, tensors, cudnn_handle, max_t_q, max_t_kv) if cfg.is_train else (None, None)
 
     execute_graph(fwd_graph, fwd_pack, allocs, tensors, cudnn_handle, request, label="Forward")
 
@@ -1405,7 +1454,7 @@ KNOWN_ISSUES = [
     # these SM100-line rows still read them into P.V.
     KnownIssue(
         "#3194",
-        r"^sdpa_fwd_sm10[07]_(d128_multi_q|d128_single_q|d256_swap_ab|shared_single_q)",
+        r"^sdpa_fwd_sm10[07]_(d128_multi_q|d256_swap_ab)",
         r"mismatches",
         lambda cfg, cc: (cc in _SM10X or cc == (10, 7)) and _paged_window_nan(cfg, cc) and cfg.paged_nan_tail_rows and not cfg.batch_invariant,
     ),

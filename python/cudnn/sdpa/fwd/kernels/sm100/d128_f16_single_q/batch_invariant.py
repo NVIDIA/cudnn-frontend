@@ -86,10 +86,28 @@ def mismatch(facts, knobs):
     return class_mismatch(facts, knobs)
 
 
+# Pages of fewer keys than this are gathered by the warps one page at a time instead of by TMA.
+TMA_MIN_PAGE = 8
+
+
+def warp_gathered(facts) -> bool:
+    """Whether this graph's K / V pages are gathered by the warps (pages below TMA_MIN_PAGE keys) rather than by TMA."""
+    return bool(facts.has_paged_kv) and facts.page_size < TMA_MIN_PAGE
+
+
 def class_mismatch(facts, knobs):
     """The class's rules on a graph its architecture serves; shared with the Rubin row, which runs this body too."""
     if max(facts.d_qk, facts.d_v) > 128:
         return "the SM100 batch-invariant class serves head dims up to 128"
+    if facts.has_key_mask and facts.thd:
+        return "key_mask on the batch-invariant class serves dense or padded queries"
+    if facts.has_key_mask and facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
+        return "key_mask on the batch-invariant class serves FP16 / BF16 K/V"
+    if warp_gathered(facts):
+        if (facts.d_qk, facts.d_v) != (128, 128):
+            return "pages below 8 keys are gathered on the D128 tile only"
+        if facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
+            return "pages below 8 keys are gathered for FP16 / BF16 K/V only"
     if facts.softmax_precision is not None and facts.softmax_precision != data_type.FLOAT:
         return "the batch-invariant class computes the softmax in FP32"
     # An omitted scale is 1/sqrt(d_qk).
@@ -101,7 +119,7 @@ def class_mismatch(facts, knobs):
         if knobs.cga not in (None, 1):
             return "the batch-invariant class runs one-CTA clusters"
         if knobs.pack_gqa and facts.thd and not _thd_pack_builds(facts):
-            return "THD PackGQA on the fused single-Q body needs paged D128 with S_q > 1 on SM100"
+            return "THD PackGQA on the fused single-Q body needs paged D128 with S_q > 1"
         if knobs.kv_chunk_split:
             if facts.thd:
                 return "KV_CHUNK_SPLIT serves dense or padded queries"

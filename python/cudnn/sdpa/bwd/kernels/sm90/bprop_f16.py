@@ -1,23 +1,30 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Hopper dense d64 / d128 / d192x128 backward: one key-owner kernel with an ordered dQ relay.
+"""Hopper dense d64 / d128 / d192x128 / d256 backward: one key-owner kernel with an ordered dQ relay.
 
 Each CTA keeps one 128-row key tile resident and streams 64-row Q / dO tiles with their Stats through a
 three-stage TMA ring (two stages at D_QK 192, D_V 128). Two WGMMA consumer warpgroups own 64 key rows each: they recompute S^T and dP^T, keep
-P^T and dS^T in registers as the A operands of dV += P^T dO and dK += dS^T Q, stage dS^T in shared memory
-and contract it against the resident key tile into the step's fp32 dQ partial. A relay warp adds every
+P^T and dS^T in registers as the A operands of dV += P^T dO and dK += dS^T Q, and stage dS^T in shared memory.
+The step's fp32 dQ partial contracts both warpgroups' dS^T against the whole resident key tile; each warpgroup
+owns whole 64-column slabs of it, so nothing is folded. A relay warp adds every
 partial into the fp32 dQ accumulator with a TMA reduction once the query tile's turn counter reaches the
 key tile index, so every query tile accumulates its key tiles in index order. A CTA claims its key tile
 from a per-head ticket when it starts, so the tiles it waits for always belong to CTAs that are already
 running; causal CTAs walk the query tiles from the sequence end down to their diagonal, unmasked CTAs walk
-them upward.
+them upward. Consecutive CTAs take consecutive key tiles of one head, so co-resident CTAs stream the same Q / dO rows
+and add into the same dQ rows while those lines are still in L2.
 
 Sequence lengths need not be tile multiples: tail loads zero-fill, tail stores clip, tail query columns
 and key rows are masked before the exponent. Grouped heads walk the group's query heads inside every query step.
 
 D_QK 192 with D_V 128 keeps the same chain inside the register and shared-memory budget: each 64-row query step
-is recomputed in two 32-column halves (S^T / dP^T are m64n32), the dQ partial is contracted and staged in
-64-column chunks, and one dS^T buffer suffices because each warpgroup reads back only its own rows.
+is recomputed in two 32-column halves (S^T / dP^T are m64n32), and one dS^T buffer is reused once both warpgroups
+have contracted it.
+
+D 256 splits every key tile into two work items, one per 128-column head-dim half: each recomputes S^T / dP^T over the
+whole head and owns its half's columns of dK, dV and dQ, so the accumulators match D 128. The halves add into disjoint dQ
+columns and keep separate turn counters and tickets. One ring stage fits; warpgroup 0 stages its dQ slab over the dS^T
+tile, so a step writes dS^T only after the relay has read the previous step's partial.
 """
 
 from typing import NamedTuple
@@ -45,23 +52,27 @@ if len(_PARAMS) == 3:
 else:
     DQK = DV = _PARAMS[0]
     RATIO = _PARAMS[1] if len(_PARAMS) > 1 else 1
-if (DQK, DV) not in ((64, 64), (128, 128), (192, 128)):
-    raise ValueError("the Hopper backward kernel serves head dimensions 64, 128 and 192 x 128")
+if (DQK, DV) not in ((64, 64), (128, 128), (192, 128), (256, 256)):
+    raise ValueError("the Hopper backward kernel serves head dimensions 64, 128, 192 x 128 and 256")
 if RATIO < 1:
     raise ValueError("the query head ratio must be positive")
 
 WIDE = DQK != DV  # the 192 x 128 pair: split query steps, chunked dQ, one dS^T buffer, two ring stages
+# D 256: a CTA owns one 128-column half of dK / dV / dQ and recomputes S^T / dP^T over the whole head
+HALVES = 2 if DQK == 256 else 1
+OWN_QK = DQK // HALVES
+OWN_V = DV // HALVES
 BPE = 2
 OWNED_ROWS = 128  # rows of the CTA's resident tile (two warpgroups x 64)
 STEP_ROWS = 64  # rows of one streamed tile
 SPLIT = 2 if WIDE else 1  # S^T / dP^T column halves per query step
 HALF_ROWS = STEP_ROWS // SPLIT
-DQ_WIDTH = 64 if WIDE else DQK  # columns of one dQ partial contraction
-STAGES = 2 if WIDE else 3
-DS_BUFS = 1 if WIDE else 2
+STAGES = 1 if HALVES > 1 else 2 if WIDE else 3
+DS_BUFS = 1 if WIDE or HALVES > 1 else 2
 THREADS = 384
-PRODUCER_REGS = 24 if WIDE else 32
-CONSUMER_REGS = 240 if WIDE else 232
+# at 232 consumer registers ptxas spills the D 192 x 128 and D 256 step loops to the stack
+PRODUCER_REGS = 24 if WIDE or HALVES > 1 else 32
+CONSUMER_REGS = 240 if WIDE or HALVES > 1 else 232
 LOG2E = 1.4426950408889634
 RESIDENT_K_BYTES = OWNED_ROWS * DQK * BPE
 RESIDENT_V_BYTES = OWNED_ROWS * DV * BPE
@@ -70,12 +81,15 @@ STEP_DO_BYTES = STEP_ROWS * DV * BPE
 STAGE_BYTES = STEP_Q_BYTES + STEP_DO_BYTES
 HALF_DS_BYTES = 64 * STEP_ROWS * BPE  # one warpgroup's 64 key rows of the dS^T tile
 DS_BYTES = 2 * HALF_DS_BYTES  # the dS^T tile: 128 key rows x 64 query columns
-DQ_SLICES = DQK // 32  # 32-column fp32 SW128 slices of the dQ partial
+DQ_SLICES = OWN_QK // 32  # 32-column fp32 SW128 slices of the dQ partial
 SLICE_BYTES = STEP_ROWS * 128
 DQS_BYTES = DQ_SLICES * SLICE_BYTES
+SLAB_UNITS = OWNED_ROWS * 128 // 16  # descriptor distance between 64-column slabs of a resident MN-major tile
+STEP_SLAB_UNITS = STEP_ROWS * 128 // 16  # the same for a streamed tile
 RING = RESIDENT_K_BYTES + RESIDENT_V_BYTES  # the streamed ring follows the two resident tiles
 DS = RING + STAGES * STAGE_BYTES  # the dS^T buffers follow the ring
-DQS = DS + DS_BUFS * DS_BYTES  # the fp32 dQ partial follows them
+# the fp32 dQ partial follows them; at D 256 its first slab is staged over the dS^T tile once both warpgroups contracted it
+DQS = DS if HALVES > 1 else DS + DS_BUFS * DS_BYTES
 STATS = DQS + DQS_BYTES  # per stage: the step's 64 LSE values (log2 units), then its 64 delta values
 STATS_BYTES = 2 * STEP_ROWS * 4
 BARS = STATS + STAGES * STATS_BYTES
@@ -90,9 +104,8 @@ _BAR_SLOTS = (
     ("s_full", STAGES, 32, "thread"),  # every lane of the stats loader warp
     ("x_empty", STAGES, 2 * cute.arch.THREADS_PER_WARPGROUP, "thread"),  # every consumer thread, once per step
     ("y_empty", STAGES, 2 * cute.arch.THREADS_PER_WARPGROUP, "thread"),
-    ("dq_full", 1, 128, "thread"),  # every thread of the folding warpgroup, once per step
+    ("dq_full", 1, 2 * 128, "thread"),  # every consumer thread once its dQ slabs are staged, once per step
     ("dq_empty", 1, 32, "thread"),  # every lane of the relay warp, once per step
-    ("fold_full", 1, 128, "thread"),  # every thread of warpgroup 0 once its partial is staged
 )
 BAR_BYTES = 8 * sum(slots for _, slots, _, _ in _BAR_SLOTS)
 TICKET = BARS + BAR_BYTES  # the claimed key tile index
@@ -111,7 +124,6 @@ class Bars(NamedTuple):
     y_empty: MBarrier
     dq_full: MBarrier
     dq_empty: MBarrier
-    fold_full: MBarrier
 
 
 def _view(slab, offset, dtype, count, alignment=16):
@@ -143,8 +155,8 @@ def _tile(slab, offset, dtype, rows, width):
 
 def _dq_tile(slab):
     return SmemTile(
-        base=_view(slab, DQS, cutlass.Float32, STEP_ROWS * DQK, alignment=1024),
-        elems_per_stage=STEP_ROWS * DQK,
+        base=_view(slab, DQS, cutlass.Float32, STEP_ROWS * OWN_QK, alignment=1024),
+        elems_per_stage=STEP_ROWS * OWN_QK,
         leading_byte_offset=16,
         stride_byte_offset=1024,
         layout=2,
@@ -246,11 +258,11 @@ def _mma_rs(acc, words, b_desc_mn, k0: cutlass.Constexpr[int], dtype: cutlass.Co
 
 @cute.jit
 def _mma_dq(ds_desc_mn, k_desc_mn, dtype: cutlass.Constexpr):
-    """One DQ_WIDTH-column chunk of the warpgroup's fp32 dQ partial: dS against its own 64 key rows of the resident key
-    tile, both MN-major."""
-    acc = _zeros(DQ_WIDTH // 2)
+    """One 64-column slab of the step's fp32 dQ: dS of both warpgroups' key rows against the whole resident key tile,
+    both MN-major."""
+    acc = _zeros(32)
     prims.wgmma_fence_aligned()
-    for k in cutlass.range_constexpr(64 // 16):
+    for k in cutlass.range_constexpr(OWNED_ROWS // 16):
         acc = wgmma_m64nNk16_f32(
             acc, ds_desc_mn + K16_ROW_UNITS * k, k_desc_mn + K16_ROW_UNITS * k, dtype, transpose_a=True, transpose_b=True, accumulate=k != 0
         )
@@ -276,26 +288,9 @@ def _stage_dq(acc, slab, tid, col0: cutlass.Constexpr[int]):
 
 
 @cute.jit
-def _fold_dq(acc, slab, tid, col0: cutlass.Constexpr[int]):
-    """Add a warpgroup's 64-row fp32 fragment onto the staged dQ partial from column ``col0`` (the store's lane pairing)."""
-    row_base = 16 * (tid // cute.arch.WARP_SIZE) + (tid % cute.arch.WARP_SIZE) // 4
-    upper = (tid % 4) >= 2
-    for i in cutlass.range_constexpr(acc.shape[0] // 2):
-        j = i ^ 4
-        row = row_base + 8 * (i % 2)
-        col = col0 + 2 * (tid % 4) + _select_i32(upper, cutlass.Int32(8 * (j // 2)), cutlass.Int32(8 * (i // 2)))
-        c = col % 32
-        offset = DQS + (col // 32) * SLICE_BYTES + row * 128 + (((c // 4) ^ (row % 8)) * 16) + (c % 4) * 4
-        lo = cutlass.Float32(arith.select(upper.ir_value(), acc[2 * j].ir_value(), acc[2 * i].ir_value()))
-        hi = cutlass.Float32(arith.select(upper.ir_value(), acc[2 * j + 1].ir_value(), acc[2 * i + 1].ir_value()))
-        ptr = Pointer(slab.data_ptr() + offset, dtype=cutlass.Float32)
-        old = ptr.load(count=2, alignment=8)
-        ptr.store(cutlass.Vector.from_elements((old[0] + lo, old[1] + hi), cutlass.Float32), alignment=8)
-
-
-@cute.jit
-def _epilogue(acc, slab, region_offset, tid, bar_id: cutlass.Constexpr[int], dtype: cutlass.Constexpr, desc, row0, head, batch):
-    """Stage the warpgroup's 64-row accumulator through SW128 shared memory and TMA-store it (rows past the sequence clip)."""
+def _epilogue(acc, slab, region_offset, tid, bar_id: cutlass.Constexpr[int], dtype: cutlass.Constexpr, desc, col0, row0, head, batch):
+    """Stage the warpgroup's 64-row accumulator through SW128 shared memory and TMA-store it from column ``col0`` (rows past
+    the sequence clip)."""
     width = acc.shape[0] * 2
     region = _view(slab, region_offset, dtype, STEP_ROWS * width, alignment=1024)
     words = acc.to(dtype).bitcast(cutlass.Uint32)
@@ -304,7 +299,7 @@ def _epilogue(acc, slab, region_offset, tid, bar_id: cutlass.Constexpr[int], dty
     prims.barrier_cta_sync(bar_id, thread_count=cute.arch.THREADS_PER_WARPGROUP)
     if tid < cute.arch.WARP_SIZE:
         if prims.elect_sync():
-            tma_store_tile(_tile(slab, region_offset, dtype, STEP_ROWS, width), GmemTileTma(desc)(0, row0, head, batch))
+            tma_store_tile(_tile(slab, region_offset, dtype, STEP_ROWS, width), GmemTileTma(desc)(col0, row0, head, batch))
             tma_store_commit()
             tma_store_wait(0)
 
@@ -381,12 +376,15 @@ def _spin(slot, target):
 
 
 @cute.jit
-def _relay(slab, bars, dq_desc, turns, kv_tile, kv_head, batch, sq, lane, diagonal_offset: cutlass.Constexpr):
-    """Add every step's dQ partial into the accumulator once the query tile's turn counter reaches the key tile index."""
+def _relay(slab, bars, dq_desc, turns, kv_tile, kv_head, half, batch, sq, lane, diagonal_offset: cutlass.Constexpr, ordered: cutlass.Constexpr):
+    """Add every step's dQ partial into the accumulator; ``ordered``, once the query tile's turn counter reaches the key tile
+    index (a fixed summation order), otherwise as soon as it is staged."""
     start, count, tiles = _walk(kv_tile, sq, diagonal_offset)
     phase = cutlass.Int32(0)
     tile = _dq_tile(slab)
     counters = turns.iterator.raw_ptr()
+    # each head-dim half keeps its own turn counters: the halves add into disjoint dQ columns
+    first_slot = half * (turns.shape[2] // HALVES)
     for outer in cutlass.range(0, count * RATIO, 1, unroll=1):
         i = outer // RATIO
         g = outer % RATIO
@@ -395,21 +393,24 @@ def _relay(slab, bars, dq_desc, turns, kv_tile, kv_head, batch, sq, lane, diagon
         slot = counters + (
             cutlass.Int64(batch) * cutlass.Int64(turns.stride[0])
             + cutlass.Int64(head) * cutlass.Int64(turns.stride[1])
-            + cutlass.Int64(q_tile) * cutlass.Int64(turns.stride[2])
+            + cutlass.Int64(first_slot + q_tile) * cutlass.Int64(turns.stride[2])
         )
         _wait(bars.dq_full, phase)
-        if lane == 0:
-            _spin(slot, kv_tile)
-        prims.bar_warp_sync(cute.arch.FULL_MASK)
+        if cutlass.const_expr(ordered):
+            if lane == 0:
+                _spin(slot, kv_tile)
+            prims.bar_warp_sync(cute.arch.FULL_MASK)
         for s in cutlass.range_constexpr(DQ_SLICES):
-            tma_reduce_add_subtile(tile, GmemTileTma(dq_desc)(0, q_tile * STEP_ROWS, head, batch), s)
+            tma_reduce_add_subtile(tile, GmemTileTma(dq_desc)(half * OWN_QK, q_tile * STEP_ROWS, head, batch), s)
         tma_store_commit()
         prims.cp_async_bulk_wait_group(0, read=True)
         bars.dq_empty.arrive()
-        prims.cp_async_bulk_wait_group(0)
-        prims.bar_warp_sync(cute.arch.FULL_MASK)
-        if lane == 0:
-            prims.store_ext((kv_tile + cutlass.Int32(1)).ir_value(), slot, order=prims.MemOrder.RELEASE, scope=prims.MemScope.GPU)
+        if cutlass.const_expr(ordered):
+            # the release follows the global add itself, not only the read of the staging tile
+            prims.cp_async_bulk_wait_group(0)
+            prims.bar_warp_sync(cute.arch.FULL_MASK)
+            if lane == 0:
+                prims.store_ext((kv_tile + cutlass.Int32(1)).ir_value(), slot, order=prims.MemOrder.RELEASE, scope=prims.MemScope.GPU)
         phase = phase ^ 1
 
 
@@ -427,6 +428,7 @@ def _step(
     dq_phase,
     tid,
     w,
+    half,
     kd,
     vd,
     kdq,
@@ -451,8 +453,9 @@ def _step(
     do_region = _view(slab, RING + state.idx * STAGE_BYTES + STEP_Q_BYTES, dtype, STEP_ROWS * DV, alignment=1024)
     qd = _desc(q_region, STEP_ROWS)
     dod = _desc(do_region, STEP_ROWS)
-    qdt = _desc(q_region, STEP_ROWS, mn_major=True)
-    dodt = _desc(do_region, STEP_ROWS, mn_major=True)
+    # dK / dV take only the CTA's own head-dim columns of Q / dO
+    qdt = _desc(q_region, STEP_ROWS, mn_major=True) + half * (OWN_QK // 64) * STEP_SLAB_UNITS
+    dodt = _desc(do_region, STEP_ROWS, mn_major=True) + half * (OWN_V // 64) * STEP_SLAB_UNITS
     scale_log2 = scale * cutlass.Float32(LOG2E)
     row_base = kv_row0 + 16 * (tid // cute.arch.WARP_SIZE) + (tid % cute.arch.WARP_SIZE) // 4
     lse_slot = _view(slab, STATS + state.idx * STATS_BYTES, cutlass.Float32, STEP_ROWS)
@@ -487,54 +490,77 @@ def _step(
         p_words = cutlass.Vector.from_elements(tuple(p), cutlass.Float32).to(dtype).bitcast(cutlass.Uint32)
         ds_words = cutlass.Vector.from_elements(tuple(ds), cutlass.Float32).to(dtype).bitcast(cutlass.Uint32)
         dv = _mma_rs(dv, p_words, dodt, h * HALF_ROWS // 16, dtype)
+        if cutlass.const_expr(HALVES > 1):
+            # the previous step's first dQ slab sits over the dS^T tile until the relay has read it
+            _wait(bars.dq_empty, dq_phase)
         store_fragment(ds_words, ds_region, tid, column0=h * HALF_ROWS)
         prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
         dk = _mma_rs(dk, ds_words, qdt, h * HALF_ROWS // 16, dtype)
         prims.wgmma_wait_group_sync_aligned(0)
     bars.x_empty[state.idx].arrive()
     bars.y_empty[state.idx].arrive()
-    prims.barrier_cta_sync(4 + w, thread_count=cute.arch.THREADS_PER_WARPGROUP)
-    # warpgroup 0 stages its partial; warpgroup 1 folds its own onto it and publishes the sum, one DQ_WIDTH chunk at a time
-    for chunk in cutlass.range_constexpr(DQK // DQ_WIDTH):
-        # chunk ``chunk`` of the resident key tile's head columns is the next 64-column slab group, OWNED_ROWS rows apart
-        dq = _mma_dq(_desc(ds_region, 64, mn_major=True), kdq + chunk * (DQ_WIDTH // 64) * (OWNED_ROWS * 128 // 16), dtype)
+    # both warpgroups' dS rows are in shared memory before either contracts them
+    prims.barrier_cta_sync(4, thread_count=2 * cute.arch.THREADS_PER_WARPGROUP)
+    # each warpgroup owns whole 64-column slabs of the step's dQ (slab s goes to warpgroup s % 2): no partial to fold
+    ds_all = _desc(_view(slab, DS + buf * DS_BYTES, dtype, OWNED_ROWS * STEP_ROWS, alignment=1024), 64, mn_major=True)
+    if cutlass.const_expr(HALVES > 1):
+        # the half's two slabs, one per warpgroup; warpgroup 0 stages its slab over the dS^T tile
+        dq = _mma_dq(ds_all, kdq + (half * (OWN_QK // 64) + w) * SLAB_UNITS, dtype)
         prims.wgmma_wait_group_sync_aligned(0)
-        if w == 0:
-            if cutlass.const_expr(chunk == 0):
-                _wait(bars.dq_empty, dq_phase)
-            _stage_dq(dq, slab, tid, chunk * DQ_WIDTH)
-        else:
-            if cutlass.const_expr(chunk == 0):
-                _wait(bars.fold_full, dq_phase ^ 1)
-            _fold_dq(dq, slab, tid, chunk * DQ_WIDTH)
-    if w == 0:
-        bars.fold_full.arrive()
+        prims.barrier_cta_sync(5, thread_count=2 * cute.arch.THREADS_PER_WARPGROUP)
+        _stage_dq(dq, slab, tid, w * 64)
     else:
-        prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
-        bars.dq_full.arrive()
+        for chunk in cutlass.range_constexpr(DQK // 64):
+            if w == chunk % 2:
+                dq = _mma_dq(ds_all, kdq + chunk * SLAB_UNITS, dtype)
+                prims.wgmma_wait_group_sync_aligned(0)
+                if cutlass.const_expr(chunk < 2):  # the warpgroup's first slab: the relay has read the previous step's
+                    _wait(bars.dq_empty, dq_phase)
+                _stage_dq(dq, slab, tid, chunk * 64)
+    if cutlass.const_expr(DS_BUFS == 1 and HALVES == 1):
+        # the single dS buffer is overwritten by the next step: both warpgroups finished reading it
+        prims.barrier_cta_sync(5, thread_count=2 * cute.arch.THREADS_PER_WARPGROUP)
+    prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
+    bars.dq_full.arrive()
     return dv, dk
 
 
 @cute.jit
 def _consumer(
-    slab, bars, w, tid, lse, delta, dk_desc, dv_desc, kv_tile, kv_head, batch, sq, skv, scale, dtype: cutlass.Constexpr, diagonal_offset: cutlass.Constexpr
+    slab,
+    bars,
+    w,
+    tid,
+    lse,
+    delta,
+    dk_desc,
+    dv_desc,
+    kv_tile,
+    kv_head,
+    half,
+    batch,
+    sq,
+    skv,
+    scale,
+    dtype: cutlass.Constexpr,
+    diagonal_offset: cutlass.Constexpr,
 ):
     start, count, tiles = _walk(kv_tile, sq, diagonal_offset)
-    dv_acc = cutlass.Array(cutlass.Float32, DV // 2, alignment=16)
-    dk_acc = cutlass.Array(cutlass.Float32, DQK // 2, alignment=16)
+    dv_acc = cutlass.Array(cutlass.Float32, OWN_V // 2, alignment=16)
+    dk_acc = cutlass.Array(cutlass.Float32, OWN_QK // 2, alignment=16)
     # With a literal 0.0, cutlass-dsl 4.9 materializes these zeros in the kernel prologue, ahead of the warp-role branch and
     # setmaxnreg; ptxas then spills them and the accumulators live on the stack for the whole loop.
     zero = opaque_f32_zero()
-    dv_acc.store(cutlass.Vector.from_elements(tuple(zero for _ in range(DV // 2)), cutlass.Float32))
-    dk_acc.store(cutlass.Vector.from_elements(tuple(zero for _ in range(DQK // 2)), cutlass.Float32))
+    dv_acc.store(cutlass.Vector.from_elements(tuple(zero for _ in range(OWN_V // 2)), cutlass.Float32))
+    dk_acc.store(cutlass.Vector.from_elements(tuple(zero for _ in range(OWN_QK // 2)), cutlass.Float32))
     kv_row0 = kv_tile * OWNED_ROWS + w * 64
     if count > 0:
         _wait(bars.a_full, cutlass.Int32(0))
         _wait(bars.b_full, cutlass.Int32(0))
         kd = _desc(_view(slab, w * ROWS64_BYTES, dtype, OWNED_ROWS * DQK, alignment=1024), OWNED_ROWS)
         vd = _desc(_view(slab, RESIDENT_K_BYTES + w * ROWS64_BYTES, dtype, OWNED_ROWS * DV, alignment=1024), OWNED_ROWS)
-        # the warpgroup's own 64 key rows of the resident key tile, all head columns (a slab is OWNED_ROWS rows away)
-        kdq = _desc(_view(slab, w * ROWS64_BYTES, dtype, OWNED_ROWS * DQK, alignment=1024), OWNED_ROWS, mn_major=True)
+        # the whole resident key tile as the dQ contraction's MN-major B operand (a 64-column slab is OWNED_ROWS rows away)
+        kdq = _desc(_view(slab, 0, dtype, OWNED_ROWS * DQK, alignment=1024), OWNED_ROWS, mn_major=True)
         state = PipelineState.start()
         dq_phase = cutlass.Int32(1)
         step = cutlass.Int32(0)
@@ -552,6 +578,7 @@ def _consumer(
                 dq_phase,
                 tid,
                 w,
+                half,
                 kd,
                 vd,
                 kdq,
@@ -564,8 +591,8 @@ def _consumer(
                 sq,
                 skv,
                 scale,
-                dv_acc.load(0, DV // 2),
-                dk_acc.load(0, DQK // 2),
+                dv_acc.load(0, OWN_V // 2),
+                dk_acc.load(0, OWN_QK // 2),
                 dtype,
                 diagonal_offset,
             )
@@ -576,13 +603,15 @@ def _consumer(
             state = advance(state, STAGES)
     # both consumer warpgroups have finished reading the ring before it is reused as the output staging
     prims.barrier_cta_sync(1, thread_count=2 * cute.arch.THREADS_PER_WARPGROUP)
-    # each warpgroup stages dV then dK in its own STAGE_BYTES of the ring
+    # each warpgroup stages its dV then dK columns in its own part of the ring
+    dv_bytes = STEP_ROWS * OWN_V * BPE
+    own_bytes = dv_bytes + STEP_ROWS * OWN_QK * BPE
     if w == 0:
-        _epilogue(dv_acc.load(0, DV // 2), slab, RING, tid, 2, dtype, dv_desc, kv_row0, kv_head, batch)
-        _epilogue(dk_acc.load(0, DQK // 2), slab, RING + STEP_DO_BYTES, tid, 2, dtype, dk_desc, kv_row0, kv_head, batch)
+        _epilogue(dv_acc.load(0, OWN_V // 2), slab, RING, tid, 2, dtype, dv_desc, half * OWN_V, kv_row0, kv_head, batch)
+        _epilogue(dk_acc.load(0, OWN_QK // 2), slab, RING + dv_bytes, tid, 2, dtype, dk_desc, half * OWN_QK, kv_row0, kv_head, batch)
     else:
-        _epilogue(dv_acc.load(0, DV // 2), slab, RING + STAGE_BYTES, tid, 3, dtype, dv_desc, kv_row0, kv_head, batch)
-        _epilogue(dk_acc.load(0, DQK // 2), slab, RING + STAGE_BYTES + STEP_DO_BYTES, tid, 3, dtype, dk_desc, kv_row0, kv_head, batch)
+        _epilogue(dv_acc.load(0, OWN_V // 2), slab, RING + own_bytes, tid, 3, dtype, dv_desc, half * OWN_V, kv_row0, kv_head, batch)
+        _epilogue(dk_acc.load(0, OWN_QK // 2), slab, RING + own_bytes + dv_bytes, tid, 3, dtype, dk_desc, half * OWN_QK, kv_row0, kv_head, batch)
 
 
 @cute.kernel
@@ -599,13 +628,16 @@ def bprop_sm90_kernel(
     turns: cute.Tensor,
     sq: cutlass.Int32,
     skv: cutlass.Int32,
-    heads_kv: cutlass.Int32,
     scale: cutlass.Float32,
     dtype: cutlass.Constexpr,
     diagonal_offset: cutlass.Constexpr,
+    ordered: cutlass.Constexpr,
 ):
     block, _, batch = cute.arch.block_idx()
-    kv_head = block % heads_kv
+    # consecutive CTAs take consecutive key tiles (and both head-dim halves of each) of one head, so co-resident CTAs share
+    # its K / V / Q / dO / dQ lines in L2
+    kv_head = block // (((skv + OWNED_ROWS - 1) // OWNED_ROWS) * HALVES)
+    half = block % HALVES
     slab = cutlass.Array(cutlass.Uint8, SMEM_BYTES, alignment=1024, space=cutlass.AddressSpace.smem)
     bars = _bars(slab)
     ticket = _view(slab, TICKET, cutlass.Int32, 4)
@@ -615,11 +647,13 @@ def bprop_sm90_kernel(
             for i in cutlass.range_constexpr(len(bars)):
                 for stage in cutlass.range_constexpr(bars[i].stages):
                     bars[i][stage].init()
-            # the head's ticket hands out key tiles in start order: a CTA only waits for tiles of CTAs already running
+            # the head's ticket (one per half) hands out key tiles in start order: a CTA only waits for tiles of CTAs already
+            # running
+            per_half = turns.shape[2] // HALVES
             counter = turns.iterator.raw_ptr() + (
                 cutlass.Int64(batch) * cutlass.Int64(turns.stride[0])
                 + cutlass.Int64(kv_head) * cutlass.Int64(RATIO) * cutlass.Int64(turns.stride[1])
-                + cutlass.Int64(turns.shape[2] - 1) * cutlass.Int64(turns.stride[2])
+                + cutlass.Int64(half * per_half + per_half - 1) * cutlass.Int64(turns.stride[2])
             )
             claimed = prims.atomicrmw(prims.AtomicOp.ADD, counter, cutlass.Int32(1))
             ticket[0] = cutlass.Int32(claimed)
@@ -633,12 +667,12 @@ def bprop_sm90_kernel(
         if warp == 0:
             _producer(slab, bars, k_desc, v_desc, q_desc, do_desc, kv_tile, kv_head, batch, sq, dtype, diagonal_offset)
         if warp == 1:
-            _relay(slab, bars, dq_desc, turns, kv_tile, kv_head, batch, sq, tid % cute.arch.WARP_SIZE, diagonal_offset)
+            _relay(slab, bars, dq_desc, turns, kv_tile, kv_head, half, batch, sq, tid % cute.arch.WARP_SIZE, diagonal_offset, ordered)
         if warp == 2:
             _stats_loader(slab, bars, lse, delta, kv_tile, kv_head, batch, sq, tid % cute.arch.WARP_SIZE, diagonal_offset)
     else:
         prims.setmaxregister(CONSUMER_REGS, prims.SetMaxRegisterAction.INCREASE)
-        _consumer(slab, bars, wg - 1, tid, lse, delta, dk_desc, dv_desc, kv_tile, kv_head, batch, sq, skv, scale, dtype, diagonal_offset)
+        _consumer(slab, bars, wg - 1, tid, lse, delta, dk_desc, dv_desc, kv_tile, kv_head, half, batch, sq, skv, scale, dtype, diagonal_offset)
 
 
 bprop_sm90_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -658,6 +692,7 @@ def bprop_host(
     dv: cute.Tensor,
     scale: cutlass.Float32,
     diagonal_offset: cutlass.Constexpr,
+    ordered: cutlass.Constexpr,
     stream: cuda.CUstream,
 ):
     if cutlass.const_expr(q.element_type not in (cutlass.BFloat16, cutlass.Float16)):
@@ -678,8 +713,8 @@ def bprop_host(
         turns,
         q.shape[1],
         k.shape[1],
-        k.shape[2],
         scale,
         q.element_type,
         diagonal_offset,
-    ).launch(grid=(nk * k.shape[2], 1, q.shape[0]), block=(THREADS, 1, 1), stream=stream, min_blocks_per_mp=1)
+        ordered,
+    ).launch(grid=(nk * HALVES * k.shape[2], 1, q.shape[0]), block=(THREADS, 1, 1), stream=stream, min_blocks_per_mp=1)

@@ -156,9 +156,10 @@ class DgluCall:
     use_pdl: bool = False
     launch_pdl_dependents_at_entry: bool = False
     compact_sfa_sf_warp: bool = False
+    producer_is_pdl_primary: bool = False
 
 
-_DGLU_STREAMING_OPTION_NAMES = ("streaming_signal_capacity", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp")
+_DGLU_STREAMING_OPTION_NAMES = ("streaming_signal_capacity", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp", "producer_is_pdl_primary")
 
 
 def _dglu_streaming_options(values) -> dict:
@@ -262,6 +263,7 @@ class GroupedGemmDgluSm100(APIBase):
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
+        producer_is_pdl_primary: bool = False,
     ) -> None:
         super().__init__()
         validate_glu_layout(glu_layout)
@@ -347,6 +349,7 @@ class GroupedGemmDgluSm100(APIBase):
                     streaming_signal_capacity=kwargs["streaming_signal_capacity"],
                     use_pdl=kwargs["use_pdl"],
                     launch_pdl_dependents_at_entry=kwargs["launch_pdl_dependents_at_entry"],
+                    producer_is_pdl_primary=kwargs["producer_is_pdl_primary"],
                 )
             else:
                 if detect_framework(kwargs["sample_a"]) == "jax":
@@ -1521,6 +1524,7 @@ def grouped_gemm_dglu_wrapper_sm100(
     use_pdl: bool = False,
     launch_pdl_dependents_at_entry: bool = False,
     compact_sfa_sf_warp: bool = False,
+    producer_is_pdl_primary: bool = False,
 ) -> TupleDict:
     """Dispatch grouped GEMM dGLU once from an immutable normalized call.
 
@@ -1545,7 +1549,10 @@ def grouped_gemm_dglu_wrapper_sm100(
     wrapper then enqueues nothing ahead of it (no amax), so it rejects ``generate_dbias`` and
     ``deterministic=True`` with a ``dprob_tensor`` (dprob is accumulated atomically into the
     caller's zeroed buffer). ``launch_pdl_dependents_at_entry`` lets the GEMM's own dependent
-    launch at entry. ``compact_sfa_sf_warp`` (MXFP8) takes ``sfa_tensor`` as compact E8M0
+    launch at entry; ``producer_is_pdl_primary`` (with ``streaming_signal_capacity`` and ``launch_pdl_dependents_at_entry``) keeps that release at
+    entry. Without it the signal GEMM releases after each CTA's last claim: a kernel that lets its dependents launch must
+    not then wait on a grid that may still need SMs. Set it only when the producer is this GEMM's programmatic primary
+    on the same stream (every producer CTA is resident or done before the GEMM launches). ``compact_sfa_sf_warp`` (MXFP8) takes ``sfa_tensor`` as compact E8M0
     rows [M, K / 32]. The defaults leave the call and its compiled kernel unchanged.
     """
     check_streaming_signal_workspace(streaming_signal_workspace, None if streaming_signal_capacity is None else 0, a_tensor, "streaming_signal_capacity")
@@ -1555,6 +1562,7 @@ def grouped_gemm_dglu_wrapper_sm100(
         use_pdl=use_pdl,
         launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
         compact_sfa_sf_warp=compact_sfa_sf_warp,
+        producer_is_pdl_primary=producer_is_pdl_primary,
     )
     if detect_framework(a_tensor) == "jax":
         reject_streaming_options(streaming_options, "with JAX arrays")
@@ -1680,6 +1688,7 @@ def grouped_gemm_dglu_wrapper_sm100(
         bool(launch_pdl_dependents_at_entry),
         bool(compact_sfa_sf_warp),
         streaming_signal_workspace is not None,
+        bool(producer_is_pdl_primary),
         os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"),
         os.getenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0",
         deterministic,
@@ -1775,6 +1784,7 @@ def grouped_gemm_dglu_wrapper_sm100(
         use_pdl=use_pdl,
         launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
         compact_sfa_sf_warp=compact_sfa_sf_warp,
+        producer_is_pdl_primary=producer_is_pdl_primary,
     )
     if memo is not None:
         return dglu_block_scaled_run(*memo, call)
@@ -1863,6 +1873,7 @@ def grouped_gemm_dglu_backward(
     use_pdl: bool = False,
     launch_pdl_dependents_at_entry: bool = False,
     compact_sfa_sf_warp: bool = False,
+    producer_is_pdl_primary: bool = False,
 ) -> TupleDict:
     """Grouped GEMM dGLU backward: the public entry, selected by the operands' GPU.
 

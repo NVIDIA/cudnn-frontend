@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 import random
 import math
 import torch
@@ -9,13 +10,14 @@ import cudnn
 
 from dataclasses import dataclass, field, asdict
 
+from sdpa.ci_mode import mhas_random_fraction
+
 # fmt: off
 
 def generate_test_seeds(*, num_tests, rng_seed):
     # Env overrides for focused/expanded sweeps without editing each suite:
     #   MHAS_NUM_TESTS   - cap (or expand) the number of configs (e.g. small subset for sanitizer runs)
     #   MHAS_SEED_OFFSET - shift the geometry RNG seed to explore a fresh set of configs
-    import os
     rng_seed = rng_seed + int(os.environ.get("MHAS_SEED_OFFSET", "0"))
     n = int(os.environ.get("MHAS_NUM_TESTS", "0")) or num_tests
     rng = random.Random(rng_seed)

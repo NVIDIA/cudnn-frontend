@@ -24,6 +24,8 @@ DTYPE_FP16 = 3
 # Output-only block-scaled codes (per-tensor FP8 fprop epilogue): the data
 # dtype plus a scale-factor tensor written alongside O.
 DTYPE_O_NVFP4 = 4  # E2M1 data (2 per byte) + E4M3 scale per 16 d-elements
+# K/V storage code (TemplateParams.dtype_kv): NVFP4 K/V, the same E2M1 + per-16 E4M3 pairing as DTYPE_O_NVFP4.
+DTYPE_KV_NVFP4 = DTYPE_O_NVFP4
 DTYPE_O_MXFP8 = 5  # E4M3 data + UE8M0 scale per 32 d-elements
 # Output-only fp32 code (4 B/element): a backward kernel's per-Q-head PARTIAL that a
 # later fold sums in fp32 and rounds once (never an io / payload dtype).
