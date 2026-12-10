@@ -40,6 +40,17 @@ def test_batch_invariant_rows_and_replays(gemm_device, n, k, biased, out_dtype):
     assert_bitwise(build_matmul(x[129:130], b, bias, out_dtype)(), {"out": out[129:130]}, "rollout row")
 
 
+def test_batch_invariant_decode_rows_match_the_batch(gemm_device):
+    """Decode token counts load a short A box (8, 16, 32 rows); their rows equal the full batch's."""
+    rng = torch.Generator(device=gemm_device).manual_seed(77)
+    x = torch.randn((80, 2048), device=gemm_device, dtype=torch.bfloat16, generator=rng)
+    w = torch.randn((8192, 2048), device=gemm_device, dtype=torch.bfloat16, generator=rng) * 2048**-0.5
+    out = build_matmul(x, w.T)()["out"]
+    torch.testing.assert_close(out.double(), x.double() @ w.double().T, atol=0.01, rtol=0.01)
+    for m in (1, 9, 17, 33):
+        assert_bitwise(build_matmul(x[80 - m :], w.T)(), {"out": out[80 - m :]}, f"tokens {m}")
+
+
 @pytest.mark.parametrize("n,k", [(64, 2048), (128, 4096), (256, 7168)], ids=["experts64", "experts128", "experts256"])
 def test_batch_invariant_fp32_router_logits(gemm_device, n, k):
     """Router GEMM: tokens x hidden against an (experts, hidden) weight, FP32 logits.
