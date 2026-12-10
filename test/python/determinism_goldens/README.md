@@ -7057,6 +7057,24 @@ to the target alone. Replay/reference cases also cover nonzero dO for every
 sequence. Empty-row sentinels retain their actual float dtype and raw bits;
 NaNs and non-finite outputs/gradients still fail.
 
+### SM100 D512 and D576 FP32 dKV writeback
+
+On SM100 (CC 10.0, PyTorch 2.11.0+cu130, CUDA 13.0, CuTe DSL 4.8.1),
+the following L0 cases exercise caller-selected FP32 output with BF16 and
+FP16 inputs. From `test/python`, run:
+
+```bash
+pytest -m L0 deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py -k fp32_dkv
+```
+
+The writeback cases sum two exact head contributions at a midpoint of the
+input dtype and check the value and key coordinates against independent FP32
+values. The deterministic cases compare all three outputs byte for byte
+across eight executions with concurrent side-stream work. The prepared plans
+capture the first FP32 execute and replay after changing dO. The accumulation
+order and batch-invariance limits of each layout still apply. SM103 and SM107
+have not been measured for this output dtype.
+
 ### DSA deterministic dKV layouts: 45 cases
 
 `TestDSADeterministicDKV` runs on SM100/SM103, where deterministic backward
