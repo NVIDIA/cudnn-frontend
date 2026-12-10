@@ -421,7 +421,7 @@ vector, not from its own workspace: `streaming_signal_rows=R` at construction an
 | wait | Per tile, the TMA warp acquires every entry covering the tile's expert rows, then issues `fence.proxy.async.global` before its loads. |
 | reset | The caller, before the producer starts. The GEMM never writes `signal[]`. |
 | options | `pdl_mode="trigger_then_wait_at_exit"` with `use_pdl` and, with `atomic_counter_claim`, a caller's `scheduler_counter`: the GEMM runs as the producer's programmatic dependent and waits for it at exit. |
-| release | `launch_pdl_dependents_at_entry=True` releases the GEMM's dependent once each CTA's TMA warp has passed its last signal wait, as in §5; `producer_is_pdl_primary=True` keeps it at entry. `pdl_mode="trigger_then_wait_at_exit"` keeps its entry trigger: the GEMM runs beside its primary, the producer. |
+| release | `launch_pdl_dependents_at_entry=True` releases the GEMM's dependent once each CTA's TMA warp has passed its last signal wait, as in §5; `producer_is_pdl_primary=True` keeps it at entry. `pdl_mode="wait_then_trigger"` releases at that point too, not right after its wait: the predecessor's end does not make the signal ready. `pdl_mode="trigger_then_wait_at_exit"` keeps its entry trigger: the GEMM runs beside its primary, the producer. |
 
 ## Acknowledgements
 

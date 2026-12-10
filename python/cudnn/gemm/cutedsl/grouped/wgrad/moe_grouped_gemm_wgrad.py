@@ -115,8 +115,9 @@ class MoEGroupedGemmWgradBF16Kernel:
         launch. ``"wait_at_start"`` (default) is the ``use_pdl`` wait above. The other two need ``use_pdl`` and place the
         trigger themselves (no ``launch_pdl_dependents_at_entry``). ``"wait_then_trigger"``: the same wait, then every
         thread lets the dependent launch, so the dependent starts only once that grid (and everything it waited for)
-        has ended. ``"trigger_then_wait_at_exit"`` lets the kernel's own dependent launch at entry and waits at exit, so
-        the GEMM runs beside that grid: the caller guarantees that grid writes no input of this GEMM, other than the
+        has ended; with ``streaming_signal_rows``, once each CTA's TMA warp has also passed its last signal wait.
+        ``"trigger_then_wait_at_exit"`` lets the kernel's own dependent launch at entry and waits at exit, so the GEMM
+        runs beside that grid: the caller guarantees that grid writes no input of this GEMM, other than the
         token rows ``streaming_signal`` covers. The call must launch no helper kernel.
     :param streaming_signal_rows: Token rows each entry of ``streaming_signal`` covers, a multiple of the K tile (64 for
         16-bit inputs); 0 (default) for no signal.
@@ -251,14 +252,16 @@ class MoEGroupedGemmWgradBF16Kernel:
         self.pdl_mode = pdl_mode
         self.streaming_signal_rows = streaming_signal_rows
         self.producer_is_pdl_primary = producer_is_pdl_primary
-        release_at_entry, self._trigger_after_signal = wgrad_pdl_release_placement(
-            streaming_signal_rows, launch_pdl_dependents_at_entry, producer_is_pdl_primary
-        )
+        release_at_entry, release_after_signal = wgrad_pdl_release_placement(streaming_signal_rows, launch_pdl_dependents_at_entry, producer_is_pdl_primary)
         # trigger_then_wait_at_exit runs beside its primary, which is the signal's producer: its entry trigger stays.
         self._trigger_at_entry = release_at_entry or wait_at_exit
         self._wait_at_start = use_pdl and not wait_at_exit
         self._wait_at_exit = wait_at_exit
-        self._trigger_after_wait = pdl_mode == "wait_then_trigger"
+        # wait_then_trigger: the predecessor's end does not make the signal ready, so with it the release also moves past
+        # the last signal wait.
+        wait_then_trigger = pdl_mode == "wait_then_trigger"
+        self._trigger_after_wait = wait_then_trigger and not streaming_signal_rows
+        self._trigger_after_signal = release_after_signal or (wait_then_trigger and bool(streaming_signal_rows))
         # Set per trace by __call__: the helper resets the workspace counter only without a caller's scheduler_counter.
         self._caller_counter = False
 

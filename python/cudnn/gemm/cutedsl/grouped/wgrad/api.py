@@ -198,10 +198,11 @@ class GroupedGemmWgradSm100(APIBase):
             else:
                 if detect_framework(kwargs["sample_a"]) == "jax":
                     raise ValueError(_BLOCK_SCALED_JAX_ERROR)
-                for name in ("streaming_signal_rows", "producer_is_pdl_primary"):
-                    if kwargs.pop(name):
+                bf16_only = ("streaming_signal_rows", "producer_is_pdl_primary")
+                for name in bf16_only:
+                    if kwargs[name]:
                         raise ValueError(f"{name} requires the BF16 WGrad backend")
-                self._implementation = GroupedGemmWgradBlockScaledAPI(**kwargs)
+                self._implementation = GroupedGemmWgradBlockScaledAPI(**{k: v for k, v in kwargs.items() if k not in bf16_only})
             self._kernel = self._implementation._kernel
             self.weight_mode = self._implementation.weight_mode
         supported = self._implementation.check_support()

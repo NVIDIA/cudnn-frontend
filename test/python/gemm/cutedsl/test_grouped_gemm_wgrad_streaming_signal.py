@@ -303,20 +303,29 @@ def test_signal_off_compiles_the_plain_kernel(tmp_path):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("producer_is_pdl_primary", [False, True], ids=["after_last_wait", "entry"])
-def test_signal_pdl_release_placement_in_ptx(tmp_path, producer_is_pdl_primary):
-    """With the signal and ``launch_pdl_dependents_at_entry``, the kernel lets its dependent launch only after the signal's
-    acquire loads, unless ``producer_is_pdl_primary`` keeps the release in front of them (compile only)."""
+@pytest.mark.parametrize(
+    "options, at_entry",
+    [
+        (dict(launch_pdl_dependents_at_entry=True), False),
+        (dict(launch_pdl_dependents_at_entry=True, producer_is_pdl_primary=True), True),
+        (dict(pdl_mode="wait_then_trigger"), False),
+    ],
+    ids=["after_last_wait", "entry", "wait_then_trigger"],
+)
+def test_signal_pdl_release_placement_in_ptx(tmp_path, options, at_entry):
+    """With the signal, the kernel lets its dependent launch only after the signal's acquire loads, both for
+    ``launch_pdl_dependents_at_entry`` and for ``pdl_mode='wait_then_trigger'`` (the predecessor's end does not make the
+    signal ready); ``producer_is_pdl_primary`` keeps the entry release in front of them (compile only)."""
     config = L0_CONFIGS[1]
     problem = _problem("mn")
-    kernel = _kernel(config, 256, "clc", use_pdl=True, launch_pdl_dependents_at_entry=True, producer_is_pdl_primary=producer_is_pdl_primary)
+    kernel = _kernel(config, 256, "clc", use_pdl=True, **options)
     signal = torch.full((_entries(256),), -1, dtype=torch.int32, device="cuda")
     ptx = _ptx(kernel, problem, tmp_path / "ptx", None, None, signal)
     releases = [i for i, line in enumerate(ptx) if "griddepcontrol.launch_dependents" in line]
     acquires = [i for i, line in enumerate(ptx) if line.startswith("ld.") and ".acquire." in line]
     where = f"launch_dependents on lines {releases}, signal acquires on lines {acquires[:1]}..{acquires[-1:]}"
     assert releases and acquires, where
-    if producer_is_pdl_primary:
+    if at_entry:
         assert min(releases) < min(acquires), f"entry release: {where}"
     else:
         assert min(releases) > max(acquires), f"release after the last signal wait: {where}"
@@ -528,8 +537,9 @@ def test_api_rejects_bad_signal():
         sf_vec_size=32,
         streaming_signal_rows=256,
     )
-    with pytest.raises(ValueError, match="streaming_signal_rows requires the BF16"):
-        op.check_support()
+    for _ in range(2):
+        with pytest.raises(ValueError, match="streaming_signal_rows requires the BF16"):
+            op.check_support()
     op = cudnn.GroupedGemmWgradSm100(
         sample_a=fp8,
         sample_b=fp8.t(),
@@ -540,8 +550,9 @@ def test_api_rejects_bad_signal():
         sf_vec_size=32,
         producer_is_pdl_primary=True,
     )
-    with pytest.raises(ValueError, match="producer_is_pdl_primary requires the BF16"):
-        op.check_support()
+    for _ in range(2):  # a repeated check keeps the ValueError (the pending options are not consumed)
+        with pytest.raises(ValueError, match="producer_is_pdl_primary requires the BF16"):
+            op.check_support()
 
 
 @pytest.mark.L0
