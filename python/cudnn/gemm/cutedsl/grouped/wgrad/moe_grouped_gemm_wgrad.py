@@ -56,10 +56,18 @@ from ..moe_sched_extension import (
 from ..moe_kernel_helpers import (
     compute_stages_wgrad_bf16,
 )
+from ..moe_streaming_input_block_tile_scheduler import pdl_release_placement
 from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 #: ``pdl_mode`` values; the first is the default.
 PDL_MODES = ("wait_at_start", "wait_then_trigger", "trigger_then_wait_at_exit")
+
+
+def wgrad_pdl_release_placement(streaming_signal_rows: int, launch_pdl_dependents_at_entry: bool, producer_is_pdl_primary: bool) -> Tuple[bool, bool]:
+    """``pdl_release_placement`` for the wgrad readiness wait: ``(at entry, after the TMA warp's last signal wait)``."""
+    if producer_is_pdl_primary and not (streaming_signal_rows and launch_pdl_dependents_at_entry):
+        raise ValueError("producer_is_pdl_primary requires streaming_signal_rows and launch_pdl_dependents_at_entry")
+    return pdl_release_placement(bool(streaming_signal_rows), launch_pdl_dependents_at_entry, producer_is_pdl_primary)
 
 
 @cute.jit
@@ -100,7 +108,9 @@ class MoEGroupedGemmWgradBF16Kernel:
         its first global memory access. When the call launches the helper kernel (TensorRagged inputs, discrete output,
         ``atomic_counter_claim`` without a caller's ``scheduler_counter``), the helper is launched the same way and waits
         at its start, so the chain is previous kernel -> helper -> this kernel.
-    :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry.
+    :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry. With
+        ``streaming_signal_rows``, each CTA lets it launch once its TMA warp has passed its last ``streaming_signal``
+        wait instead (``pdl_release_placement``).
     :param pdl_mode: Where the kernel waits for the grid before it on the stream and where it lets its own dependent
         launch. ``"wait_at_start"`` (default) is the ``use_pdl`` wait above. The other two need ``use_pdl`` and place the
         trigger themselves (no ``launch_pdl_dependents_at_entry``). ``"wait_then_trigger"``: the same wait, then every
@@ -115,6 +125,9 @@ class MoEGroupedGemmWgradBF16Kernel:
         to a value ``>= 0`` (with a gpu-scope release) once token rows ``[i * streaming_signal_rows, (i + 1) *
         streaming_signal_rows)`` of ``mat_a`` and ``mat_b`` are in memory; the caller resets them to -1. Before its
         first load of a tile, the TMA warp waits until every entry covering the tile's expert rows is set.
+    :param producer_is_pdl_primary: The ``streaming_signal`` producer is this kernel's programmatic primary on the same
+        stream, so ``launch_pdl_dependents_at_entry`` keeps the release at entry. Requires ``streaming_signal_rows`` and
+        ``launch_pdl_dependents_at_entry``.
     """
 
     FIX_PAD_SIZE = 256
@@ -213,6 +226,7 @@ class MoEGroupedGemmWgradBF16Kernel:
         launch_pdl_dependents_at_entry: bool = False,
         pdl_mode: str = "wait_at_start",
         streaming_signal_rows: int = 0,
+        producer_is_pdl_primary: bool = False,
     ):
         if pdl_mode not in PDL_MODES:
             raise ValueError(f"pdl_mode must be one of {PDL_MODES}, got {pdl_mode!r}")
@@ -236,7 +250,12 @@ class MoEGroupedGemmWgradBF16Kernel:
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
         self.pdl_mode = pdl_mode
         self.streaming_signal_rows = streaming_signal_rows
-        self._trigger_at_entry = launch_pdl_dependents_at_entry or wait_at_exit
+        self.producer_is_pdl_primary = producer_is_pdl_primary
+        release_at_entry, self._trigger_after_signal = wgrad_pdl_release_placement(
+            streaming_signal_rows, launch_pdl_dependents_at_entry, producer_is_pdl_primary
+        )
+        # trigger_then_wait_at_exit runs beside its primary, which is the signal's producer: its entry trigger stays.
+        self._trigger_at_entry = release_at_entry or wait_at_exit
         self._wait_at_start = use_pdl and not wait_at_exit
         self._wait_at_exit = wait_at_exit
         self._trigger_after_wait = pdl_mode == "wait_then_trigger"
@@ -1093,6 +1112,9 @@ class MoEGroupedGemmWgradBF16Kernel:
                 cute.arch.fence_acq_rel_cta()
                 sched_pipeline.consumer_release(sched_consumer_state)
                 sched_consumer_state.advance()
+            # Past its last signal wait: the producer may still need SMs until then, which a dependent grid could take.
+            if cutlass.const_expr(self._trigger_after_signal):
+                cute.arch.griddepcontrol_launch_dependents()
             ab_producer.tail()
 
         # =================================================================
