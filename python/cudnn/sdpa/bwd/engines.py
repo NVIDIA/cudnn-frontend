@@ -1650,6 +1650,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
         sf_dO=facts.sf_dO_t,
         sf_dO_T=facts.sf_dO_T_t,
         **amaxes,
+        attn_scale=facts.scale_t,
         **{"ragged_" + port: ro for port, (ro, _, _) in ragged.items()},
     )
 
@@ -1659,7 +1660,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 
@@ -1806,7 +1807,14 @@ def _sm100_d256_mxfp8_spec() -> EngineSpec:
     from .kernels.sm100.d256_mxfp8.host import lower
 
     lower_impl = partial(lower_dsl_bwd_mxfp8, api_type=_SM100_MXFP8)
-    return explicit_engine(_sm100_mxfp8_spec(), _sm100_q.D256_MXFP8, partial(lower, lower_impl=lower_impl), d=frozenset({256}))
+    # The runtime attn_scale (a pass-by-value FP32 scalar read at every execute): the backend has no D256 MXFP8 backward.
+    return explicit_engine(
+        _sm100_mxfp8_spec(),
+        _sm100_q.D256_MXFP8,
+        partial(lower, lower_impl=lower_impl),
+        d=frozenset({256}),
+        dynamic_scale=frozenset({(10, 0), (10, 3)}),
+    )
 
 
 def _sm107_spec() -> EngineSpec:
@@ -2184,6 +2192,7 @@ def _sm107_mxfp8_spec() -> EngineSpec:
             implementation="sdpa_bwd_sm107_mxfp8",
             declaration_check=_sm107_chunk_launch_mismatch,
             zero_scale=True,
+            dynamic_scale=frozenset({(10, 7)}),  # the runtime attn_scale: the backend has no D256 MXFP8 backward on cc 10.7
             sm_lo=_RUBIN[0],
             sm_hi=_RUBIN[1],
             d=frozenset({256}),
