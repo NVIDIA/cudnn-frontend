@@ -18,10 +18,11 @@ class ReaderTickets:
         cache = self.eager
         stream = None
         if device.type == "cuda":
+            from cudnn._torch_stream import DEFAULT_STREAM_HANDLES
             from cudnn.frost.capture import capture_state
 
             stream = torch.cuda.current_stream(device).cuda_stream
-            capturing, capture_id = capture_state(stream)
+            capturing, capture_id = (False, None) if stream in DEFAULT_STREAM_HANDLES else capture_state(stream)
             if capturing:
                 previous_id, cache = self.last_capture
                 if previous_id != capture_id:
