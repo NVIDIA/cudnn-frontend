@@ -643,6 +643,45 @@ def test_batch_composition_plans_and_replay(kv_dtype):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("h_q, h_kv", [(8, 8), (8, 1)], ids=["mha", "mqa"])
+def test_group_size_keeps_the_bits(h_q, h_kv, monkeypatch):
+    """Packing and split-unit counts follow the GQA group; at G = 1 (MHA) and G = H_Q (MQA) every plan, batch order,
+    sub-batch and the paged decode steps store the reference layout's rows."""
+    monkeypatch.setitem(globals(), "H_Q", h_q)
+    monkeypatch.setitem(globals(), "H_KV", h_kv)
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    base = _layout()(reqs, _full(reqs), d, dtype)
+    reference = base.launch()
+    for plan in base.plans:
+        _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
+    for order in ([3, 0, 2, 1], [1], [0, 0, 2]):
+        segments = [(r, 0, reqs[r][0].shape[0]) for r in order]
+        _assert_rows_equal(reference, _layout()(reqs, segments, d, dtype).launch(), f"batch order {order}")
+    decode = _dense(reqs, _paged_decode(reqs), d, dtype, page=64)
+    for plan in decode.plans:
+        _assert_rows_equal(reference, decode.launch(plan), f"paged decode, plan {decode.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+def test_empty_sequences_leave_the_other_rows():
+    """A request with no query rows (its K/V present, or none at all) contributes no rows and leaves every other row's
+    bytes, in the reference layout and in paged decode, under every plan."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    reference = _layout()(reqs, _full(reqs), d, dtype).launch()
+    n0 = reqs[0][0].shape[0]
+    batches = {
+        "layout": (_layout(), [(2, 64, 64), (0, 0, n0), (3, 0, 0), (1, 0, 517)], {}),
+        "paged decode": (_dense, [(0, n0 - 1, n0), (2, 64, 64), (1, 516, 517), (3, 0, 0)], dict(page=64)),
+    }
+    for name, (layout, segments, kw) in batches.items():
+        run = layout(reqs, segments, d, dtype, **kw)
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{name}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("d", [64, 256])
 def test_decode_head_dims_every_plan(d):
     """Paged decode keeps each row's bits across every offered plan (fused and split), batch order, sub-batches and
@@ -1377,6 +1416,44 @@ def test_d128_placement_keeps_uniform_lengths():
         run.launch(plan)
         assert not out["o"][0].isnan().any() and not out["stats"][0].isnan().any()
         assert not out["o"][1, :, :130].isnan().any() and not out["stats"][1, :, :130].isnan().any()
+
+
+def _uniform(reqs, segments, d, dtype, causal=True):
+    """Equal-length segments as one dense, unpadded graph (no sequence lengths): the form the D128 placement serves."""
+    g, vp = _graph(dtype), {}
+    q = torch.stack([reqs[r][0][lo:kv] for r, lo, kv in segments]).transpose(1, 2).contiguous()
+    k, v = (torch.stack([reqs[r][i][:kv] for r, _, kv in segments]).transpose(1, 2).contiguous() for i in (1, 2))
+    qi, ki, vi = (g.tensor_like(x) for x in (q, k, v))
+    vp.update({qi: q, ki: k, vi: v})
+    o, st = g.sdpa(q=qi, k=ki, v=vi, generate_stats=True, attn_scale=1.0 / math.sqrt(d), use_causal_mask_bottom_right=causal)
+    b, n = q.shape[0], q.shape[2]
+    out = {"o": torch.empty_like(q), "stats": torch.empty(b, H_Q, n, 1, dtype=torch.float32, device="cuda")}
+    o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
+    st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
+    vp[o], vp[st] = out["o"], out["stats"]
+    out["row"] = lambda i, j: (out["o"][i, :, j], out["stats"][i, :, j, 0])
+    return _Run(g, vp, out, segments, _plans(g))
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM != 90, reason="the D128 body placement belongs to the SM90 class")
+@pytest.mark.parametrize("case", ["non_causal", "chunk", "batch_of_two"])
+def test_d128_placement_shapes(case):
+    """The D128 placement off the B = 1 causal full prefill: non-causal, a chunk of queries over a longer K/V, and two
+    equal-length requests in one graph each get a 128 x 128 plan, and every plan stores the THD rows' bytes."""
+    dtype, d = torch.bfloat16, 128
+    lengths, segments, causal = {
+        "non_causal": ((1100,), [(0, 0, 1100)], False),
+        "chunk": ((1100,), [(0, 700, 1100)], True),
+        "batch_of_two": ((640, 640), [(1, 0, 640), (0, 0, 640)], True),
+    }[case]
+    reqs = _problem(dtype, d, lengths=lengths)
+    reference = _thd(reqs, _full(reqs), d, dtype, causal=causal).launch()
+    run = _uniform(reqs, segments, d, dtype, causal=causal)
+    tiles = [run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_M) for plan in run.plans]
+    assert 128 in tiles, tiles
+    for plan in run.plans:
+        _assert_rows_equal(reference, run.launch(plan), f"{case}, plan {run.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L0
