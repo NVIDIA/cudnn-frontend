@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -21,6 +22,33 @@
 #include <algorithm>
 
 namespace cudnn_frontend::graph::plan_serialization_detail {
+
+// The backend writes the local CUDA ordinal into GPUProfile.cudaDeviceId. Loading ignores it and binds to the handle's
+// device, so it is zeroed to keep the blob identical across processes and GPU ordinals. Input without that field is
+// returned unchanged.
+inline std::string
+normalize_backend_plan_json(std::string json) {
+    constexpr char profile_key[] = "\"GPUProfile\"";
+    constexpr char device_key[]  = "\"cudaDeviceId\":";
+    auto const profile           = json.find(profile_key);
+    if (profile == std::string::npos) {
+        return json;
+    }
+    auto const key = json.find(device_key, profile);
+    if (key == std::string::npos) {
+        return json;
+    }
+    auto const first = key + sizeof(device_key) - 1;
+    auto last        = first;
+    while (last < json.size() && json[last] >= '0' && json[last] <= '9') {
+        ++last;
+    }
+    if (last == first) {
+        return json;
+    }
+    json.replace(first, last - first, "0");
+    return json;
+}
 
 using uid_t        = Tensor_attributes::uid_t;
 using Workspace    = std::unordered_map<uid_t, std::tuple<int64_t, int64_t, std::vector<float>>>;
