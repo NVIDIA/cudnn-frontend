@@ -45,6 +45,26 @@ This feature is currently supported by normal convolutions (`Fprop`, `Dgrad`, an
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 |  | 6 | 58 | 61 | 62 | 64 | 65 | 66 | 67 | 68 | 69 |  | 7 | 63 | 66 | 67 | 68 | 69 | 70 | 71 | 72 | 73 | 75 | 76 |  | 17 | 62 | 64 | 65 | 66 | 68 |  | 14 | 39 | 40 | 41 | 42 | 43 |
 
+## Running Next to Kernels That Hold SMs
+
+Some execution plans need all of their CTAs resident on the GPU at the same time: a cooperative launch, or CTAs that wait on each other through global memory outside a thread block cluster. Examples are the persistent normalization engines when they split one row across more CTAs than a cluster holds, and split-K or stream-K matmul and convolution configurations that reduce inside the kernel. If another kernel occupies SMs until this plan's kernel finishes, as communication kernels that wait on a peer GPU do, such a plan cannot start and the two kernels deadlock. A target SM count alone does not prevent this when the other kernel holds more SMs than the carveout leaves.
+
+`Graph::set_disable_cooperative(true)` (cuDNN 9.31.0 or later) keeps those configurations out of the graph's plans. The backend honors it in the normalization engines and in most runtime fusion convolution, matmul and attention engines; other engines ignore it. With the flag set:
+
+- The heuristics query returns only configurations whose CTAs can start as SMs become free. The layer and RMS normalization engines keep their thread block cluster configurations, which need free SMs for one cluster at a time; the convolution, matmul and attention engines drop cluster configurations as well.
+- `create_execution_plan(engine_id, knobs)` returns an error for a configuration the flag refuses.
+- Deserializing a plan that was saved without the flag returns `GRAPH_NOT_SUPPORTED`.
+- The open-source RmsNorm+SiLU engine (`HeurMode_t::OPENSOURCE`) is skipped for every shape. When it is the only mode requested, `create_execution_plans()` returns `GRAPH_NOT_SUPPORTED`.
+- Plans created before the flag was set are not built: `check_support()`, `build_plans()` and `build_plan_at_index()` return `GRAPH_NOT_SUPPORTED`. Set the flag before `create_execution_plans()`.
+- With older cuDNN headers or an older backend, `create_execution_plans()` and `create_execution_plan()` return `GRAPH_NOT_SUPPORTED` instead of ignoring the setting.
+
+The plans these configurations leave are slower when the GPU is otherwise idle, so set the flag only for graphs that run next to such kernels.
+
+```cpp
+graph.set_sm_count(112).set_disable_cooperative(true);
+graph.create_execution_plans({fe::HeurMode_t::A, fe::HeurMode_t::FALLBACK});
+```
+
 ## Native CUDA Graph API
 
 For select engines, cuDNN now provides a way to directly build a CUDA graph (not to be confused with a cuDNN graph) from an execution plan and a set of variant pointers. This is a more flexible alternative to using CUDA graph capture, as it allows the updating of an existing CUDA graph with new variant pack pointers. Like other CUDA graphs, the generated graph can be executed arbitrarily many times from different streams, and can be embedded as a child node of a larger CUDA graph.
