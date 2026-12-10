@@ -48,14 +48,22 @@ sys.stdout.buffer.write(bytes(graph.serialize()))
 _RAW_DATA = re.compile(rb'"rawData":"[^"]*"')
 
 
+def _visible_devices():
+    """Device tokens the parent may use, in its own ordinal order (honors CUDA_VISIBLE_DEVICES)."""
+    configured = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if configured is not None:
+        return [token for token in configured.split(",") if token]
+    return [str(i) for i in range(torch.cuda.device_count())]
+
+
 def _serialize(visible, ordinal, graph):
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=visible)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(visible))
     out = subprocess.run([sys.executable, "-c", _CHILD, str(ordinal), graph], env=env, capture_output=True, check=True)
     return out.stdout
 
 
 def _without_kernel_params(blob):
-    # The backend leaves uninitialized host memory in kernelParams.rawData (NVBug 7189000).
+    # The backend leaves uninitialized host memory in kernelParams.rawData.
     return _RAW_DATA.sub(b'"rawData":""', blob)
 
 
@@ -67,40 +75,39 @@ def _same_model_devices():
 
 
 @pytest.fixture(scope="module")
-def device():
+def tokens():
     if not torch.cuda.is_available():
         pytest.skip("requires a GPU")
-    return 0
+    return _visible_devices()
 
 
 @pytest.mark.parametrize("graph", ["conv", "sdpa"])
-def test_serialize_is_process_independent(device, graph):
-    first = _serialize(str(device), 0, graph)
-    second = _serialize(str(device), 0, graph)
+def test_serialize_is_process_independent(tokens, graph):
+    first = _serialize(tokens[:1], 0, graph)
+    second = _serialize(tokens[:1], 0, graph)
     assert _without_kernel_params(first) == _without_kernel_params(second)
 
 
 @pytest.mark.parametrize("graph", ["conv", "sdpa"])
-def test_serialize_is_ordinal_independent(device, graph):
-    if torch.cuda.device_count() < 2:
+def test_serialize_is_ordinal_independent(tokens, graph):
+    if len(tokens) < 2:
         pytest.skip("requires two visible GPUs")
-    other = 1 if device == 0 else 0
-    low = _serialize(str(device), 0, graph)
-    high = _serialize(f"{other},{device}", 1, graph)
+    low = _serialize(tokens[:1], 0, graph)
+    high = _serialize([tokens[1], tokens[0]], 1, graph)
     assert b'"cudaDeviceId":0,' in high
     assert _without_kernel_params(low) == _without_kernel_params(high)
 
 
 @pytest.mark.parametrize("graph", ["conv", "sdpa"])
-def test_serialize_is_gpu_independent_within_a_model(graph):
+def test_serialize_is_gpu_independent_within_a_model(tokens, graph):
     ids = _same_model_devices()
     if ids is None:
         pytest.skip("requires two GPUs of the same model")
-    first = _serialize(str(ids[0]), 0, graph)
-    second = _serialize(str(ids[1]), 0, graph)
+    first = _serialize([tokens[ids[0]]], 0, graph)
+    second = _serialize([tokens[ids[1]]], 0, graph)
     assert _without_kernel_params(first) == _without_kernel_params(second)
 
 
-@pytest.mark.xfail(strict=True, reason="NVBug 7189000: backend kernelParams.rawData holds uninitialized host memory")
-def test_serialize_sdpa_is_byte_identical_across_processes(device):
-    assert _serialize(str(device), 0, "sdpa") == _serialize(str(device), 0, "sdpa")
+@pytest.mark.xfail(strict=True, reason="backend kernelParams.rawData holds uninitialized host memory")
+def test_serialize_sdpa_is_byte_identical_across_processes(tokens):
+    assert _serialize(tokens[:1], 0, "sdpa") == _serialize(tokens[:1], 0, "sdpa")
