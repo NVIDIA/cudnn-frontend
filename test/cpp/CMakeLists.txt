@@ -43,6 +43,7 @@ add_executable(
     legacy_slice.cpp
     cuda_graph_lifetime.cpp
     shared_memory_limit.cpp
+    disable_cooperative.cpp
 )
 
 if (MSVC)

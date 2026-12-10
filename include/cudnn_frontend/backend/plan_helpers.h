@@ -69,7 +69,8 @@ create_engine(backend_descriptor& engine,
               int64_t const engine_id,
               cudnnBackendDescriptor_t op_graph,
               std::shared_ptr<const DeviceProperties> device_properties = nullptr,
-              int64_t shared_memory_limit                               = -1) {
+              int64_t shared_memory_limit                               = -1,
+              bool disable_cooperative                                  = false) {
     _CUDNN_CHECK_CUDNN_ERROR(detail::set_attribute(
         engine.get_ptr(), CUDNN_ATTR_ENGINE_OPERATION_GRAPH, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &op_graph));
 
@@ -99,6 +100,20 @@ create_engine(backend_descriptor& engine,
 #else
     (void)shared_memory_limit;
 #endif
+
+    if (disable_cooperative) {
+#if (CUDNN_VERSION >= 93100)
+        RETURN_CUDNN_FRONTEND_ERROR_IF(detail::get_backend_version() < 93100,
+                                       error_code_t::GRAPH_NOT_SUPPORTED,
+                                       "CUDNN_ATTR_ENGINE_DISABLE_COOPERATIVE requires cuDNN 9.31.0 or later.");
+        bool const disable = true;
+        _CUDNN_CHECK_CUDNN_ERROR(detail::set_attribute(
+            engine.get_ptr(), CUDNN_ATTR_ENGINE_DISABLE_COOPERATIVE, CUDNN_TYPE_BOOLEAN, 1, &disable));
+#else
+        return {error_code_t::GRAPH_NOT_SUPPORTED,
+                "CUDNN_ATTR_ENGINE_DISABLE_COOPERATIVE requires cuDNN 9.31.0 or later headers."};
+#endif
+    }
 
     _CUDNN_CHECK_CUDNN_ERROR(detail::finalize(engine.get_ptr()));
 
