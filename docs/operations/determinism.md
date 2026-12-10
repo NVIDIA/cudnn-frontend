@@ -1121,8 +1121,8 @@ tolerance of an FP64 reference.
 
 The class differs from the SM90 one and from FlashInfer's batch-invariant attention: bytes are not promised across
 architecture families or across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the
-class. Additive bias, per-key KV masks, score side outputs, FP8 and D above 256 are unsupported; THD queries run the fused
-fold. Backward graphs do not take the note.
+class. Additive bias, score side outputs, FP8 Q/O and D above 256 are unsupported; the per-row `key_mask` needs dense or
+padded Q, and FP8 or FP4_E2M1 K/V runs at D64 and D128 only; THD queries run the fused fold. Backward graphs do not take the note.
 
 The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, D64 on 20578, dense or padded queries) keeps the same promise: a
 row walks the tiles its causal and padding bounds give it whatever its bits, so a row's bytes depend only on its own key
