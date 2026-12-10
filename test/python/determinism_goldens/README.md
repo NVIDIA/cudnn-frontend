@@ -13964,3 +13964,7 @@ The tested geometry had hidden size 1024, intermediate size 512,
 `T_max=129`, and 640 physical routed rows. Each rank passed one case
 with zero failures, errors, or skips. Batch invariance is unverified.
 Shared backward is unsupported.
+
+The S4 case also reuses that capture while updating activation values, native
+FC2 payloads, and route indices at their existing addresses. Each update has
+its own tolerance check against the independent reference.

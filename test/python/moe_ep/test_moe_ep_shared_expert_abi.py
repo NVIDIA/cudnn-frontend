@@ -316,7 +316,7 @@ def test_shared_expert_bf16_product_abi(torchrun_world):
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.moe_ep_multinode
-def test_shared_expert_bf16_public_forward(torchrun_world):
+def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch):
     from cudnn import MoeEp, MoeEpTrainingForwardOutputs
     from cudnn.moe_ep._backend import training_preflight
 
@@ -380,26 +380,36 @@ def test_shared_expert_bf16_public_forward(torchrun_world):
             overflow_routes = torch.tensor([0, 1], dtype=torch.int32, device=device).expand(capacity, -1).contiguous()
             scores = torch.tensor([1.0, 0.5], device=device).expand(capacity, -1).contiguous()
             prequantized = quantize_mxfp8(source)
+
+        def reference(activation, routed_fc2=(1.0, 1.0), shared_fc2=2.0):
             # The sparse weights select one SwiGLU channel and produce only hidden column 0.
-            gate = source[:, 0].float()
+            gate = activation[:, 0].float()
             post = torch.nn.functional.silu(gate) * gate
             post_blocks = torch.zeros((capacity, 32), device=device)
 
-            def reference(weight):
-                post_blocks[:, 0] = post * weight
-                return quantize_mxfp8(post_blocks).dequantize()[:, 0].to(torch.bfloat16).float()
+            def quantized_post(score):
+                post_blocks[:, 0] = post * score
+                return quantize_mxfp8(post_blocks).dequantize()[:, 0]
 
-            first, second = reference(1.0), reference(0.5)
-            shared_reference = (2 * first).to(torch.bfloat16).float()
-            routed_reference = (first + second).to(torch.bfloat16).float()
-            expected = torch.zeros_like(source)
-            expected[:, 0] = (routed_reference + shared_reference).to(torch.bfloat16)
+            first = (quantized_post(1.0) * routed_fc2[0]).to(torch.bfloat16).float()
+            second = (quantized_post(0.5) * routed_fc2[1]).to(torch.bfloat16).float()
+            shared_result = (quantized_post(1.0) * shared_fc2).to(torch.bfloat16).float()
+            routed_result = (first + second).to(torch.bfloat16).float()
+            expected = torch.zeros_like(activation)
+            expected[:, 0] = (routed_result + shared_result).to(torch.bfloat16)
+            return expected, first, shared_result
+
+        with preflight(stage="public shared build numerical reference"):
+            expected, first, shared_reference = reference(source)
 
         def forward(activation, indices, weights, destinations):
             return op.training_forward(activation, indices, weights, weights=routed, out=destinations, shared_weights=shared)
 
-        result = forward(source, routes, scores, out)
+        with monkeypatch.context() as diagnostics:
+            diagnostics.setenv("MOE_EP_DEBUG_RUNTIME", "1")
+            result = forward(source, routes, scores, out)
         with preflight(stage="public shared numerical reference"):
+            assert op._training_state.forward_prepared.shared_expert.name().startswith("cta_sp_")
             assert result.data_ptr() == buffers["output"].data_ptr()
             torch.testing.assert_close(result, expected, atol=0.0625, rtol=0.05)
             assert out.valid_route_counts.tolist() == [capacity, capacity]
@@ -463,6 +473,34 @@ def test_shared_expert_bf16_public_forward(torchrun_world):
                 graph.replay()
                 with preflight(stage="public shared L0 byte replay"):
                     assert_bitwise(replay_snapshot(), eager)
+
+            def check_updated_replay(stage, routed_fc2=(1.0, 1.0), shared_fc2=2.0):
+                graph.replay()
+                with preflight(stage=stage):
+                    updated, _, _ = reference(source, routed_fc2, shared_fc2)
+                    torch.testing.assert_close(result, updated, atol=0.0625, rtol=0.05)
+                    assert torch.equal(out.shared_fc1_preact[:capacity, 0], source[:, 0])
+                    assert out.valid_route_counts.tolist() == [capacity, capacity]
+                    assert out.expert_offsets.tolist() == [256, 512]
+
+            # Reuse every address from the capture while changing one operand group at a time.
+            source[:, 0] = 0.5 + rank / 4
+            source[::2, 0] = 1.5 - rank / 4
+            check_updated_replay("public shared graph updated activation")
+
+            routed_fc2_bytes = routed.fc2.payload.view(torch.uint8)
+            shared_fc2_bytes = shared.fc2.payload.view(torch.uint8)
+            first_expert_weights = (2.0, 3.0, 4.0, 6.0)
+            first_expert_bytes = (0x40, 0x44, 0x48, 0x4C)
+            routed_fc2_bytes[0, 0, 0].fill_(first_expert_bytes[rank])
+            routed_fc2_bytes[1, 0, 0].fill_(0x30)  # 0.5
+            shared_fc2_bytes[0, 0, 0].fill_(0x48)  # 4.0
+            check_updated_replay("public shared graph updated weights", (first_expert_weights[owner], 0.5), 4.0)
+
+            owner = (rank + 2) % 4
+            routes[:, 0].fill_(2 * owner + 1)
+            routes[:, 1].fill_(2 * owner)
+            check_updated_replay("public shared graph updated routes", (0.5, first_expert_weights[owner]), 4.0)
         finally:
             stream.synchronize()
             graph.reset()
