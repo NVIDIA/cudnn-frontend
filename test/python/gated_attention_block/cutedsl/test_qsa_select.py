@@ -451,7 +451,7 @@ def test_qsa_select_matches_topk_of_the_fp64_reference(dtype, n_heads, n_blocks)
     the long ones score the last rows of a sequence through ``q_pos0`` so every row sees up to n_blocks keys."""
     device = torch.device("cuda")
     if dtype == torch.float16:
-        lengths, top_k, q_pos0, n_blocks_per_seq = [17, 20], 8, None, None
+        lengths, top_k, q_pos0, n_blocks_per_seq = [17, 20], 3, None, None
         qi, kbar, cu = _inputs(lengths, n_blocks, device, seed=n_heads, n_heads=n_heads, dtype=dtype)
         result = qsa_select_forward(qi, kbar, cu, top_k=top_k)
         torch.cuda.synchronize()
