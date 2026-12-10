@@ -10,13 +10,7 @@ import cudnn
 
 from dataclasses import dataclass, field, asdict
 
-
-def mhas_random_fraction():
-    fraction = float(os.environ.get("MHAS_RANDOM_FRACTION", "1"))
-    if not 0 < fraction <= 1:
-        raise ValueError("MHAS_RANDOM_FRACTION must be in (0, 1]")
-    return fraction
-
+from sdpa.ci_mode import mhas_random_fraction
 
 # fmt: off
 

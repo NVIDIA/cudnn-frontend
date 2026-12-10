@@ -62,6 +62,11 @@ def fp8_kv(facts) -> bool:
     return getattr(facts, "kv_dtype", None) in (data_type.FP8_E4M3, data_type.FP8_E5M2)
 
 
+def nvfp4_kv(facts) -> bool:
+    """NVFP4 (FP4_E2M1) K/V under FP16 / BF16 Q and O (the row's nvfp4_kv_d_shapes admit the head dims)."""
+    return getattr(facts, "kv_dtype", None) == data_type.FP4_E2M1
+
+
 def mismatch(facts, knobs):
     if not facts.batch_invariant:
         return "serves only graphs that request the BATCH_INVARIANT numerical note"
@@ -74,6 +79,14 @@ def mismatch(facts, knobs):
         # The three-warpgroup producer widens raw FP8 tiles whole, one TMA box per page part.
         if facts.has_paged_kv and facts.page_size and facts.page_size < 8:
             return "FP8 K/V needs pages of at least 8 tokens"
+        if facts.kv_descale_token_head and knobs is not None and knobs.tile_m == 128:
+            return "per-(token, KV head) FP8 descales run the 64 x 64 three-WG placement of the class"
+    if nvfp4_kv(facts):
+        # The same producer widens raw NVFP4 tiles with their block scales; only the 64 x 64 placement takes them.
+        if facts.has_paged_kv and facts.page_size and facts.page_size < 8:
+            return "NVFP4 K/V needs pages of at least 8 tokens"
+        if knobs is not None and knobs.tile_m == 128:
+            return "NVFP4 K/V runs the 64 x 64 three-WG placement of the class"
     if knobs is not None:
         if (knobs.tile_m, knobs.tile_n) not in ((None, None), (64, 64), (128, 128)):
             return "the batch-invariant class runs the 64 x 64 three-WG tile or the 128 x 128 D128 tile"

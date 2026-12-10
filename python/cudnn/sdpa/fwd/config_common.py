@@ -412,6 +412,9 @@ class TemplateParams:
     # (APPENDED) The KV split count is a launch argument, not a template constant: split_kv then only says the split
     # path is on (the record carries a canonical 2), so one compiled kernel serves every count. THD split only.
     runtime_split: bool = False
+    # (APPENDED) The runtime count is chosen on the device from the live lengths (launch count 0 means "choose"). A pinned
+    # count compiles without that code, so pinned plans keep the runtime_split kernel unchanged.
+    device_split: bool = False
 
 
 _PAGED_KV_FLAVORS = frozenset({"d64", "d128", "d192", "d256", "d512", "d576"})
@@ -468,6 +471,8 @@ def _validate_params(
         raise ValueError(f"{flavor}: runtime_split requires the THD split path (thd_varlen, split_kv > 1, not batch-invariant)")
     if k.runtime_split and (k.key_mask or k.kv_scale_th or k.dtype_kv == DTYPE_KV_NVFP4):
         raise ValueError(f"{flavor}: runtime_split binds no key mask or K/V side-scale pointers (NVFP4, kv_scale_th)")
+    if k.device_split and not k.runtime_split:
+        raise ValueError(f"{flavor}: device_split requires runtime_split")
     # FP8 K/V is widened exactly into the single-Q body's half KV ring; the lookahead body takes uniform half K/V only.
     bi_kv = k.dtype_kv == -1 or (k.cta_mma == 1 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4))
     if k.batch_invariant and not (bi_body and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and bi_kv):

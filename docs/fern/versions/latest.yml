@@ -113,6 +113,9 @@ navigation:
           - page: NVFP4 block-scale conversion
             path: ../../operations/block_scaling/nvfp4_block_scale_conversion.md
             slug: nvfp4_block_scale_conversion
+          - page: Fused NVFP4 Quantize-Dequantize (QDQ)
+            path: ../../operations/block_scaling/nvfp4_qdq.md
+            slug: nvfp4_qdq
           - page: Batch-invariant MXFP8, MXFP4 and NVFP4 quantization
             path: ../../operations/block_scaling/batch_invariant_mx_quantize.md
             slug: batch_invariant_mx_quantize

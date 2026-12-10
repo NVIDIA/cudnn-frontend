@@ -1967,6 +1967,7 @@ def test_native_paged_thd_capture_and_rebind(hnd, dtype, d, cga, causal, window,
 @requires_dsl
 @pytest.mark.parametrize("d,b", [(64, 3), (96, 3), (128, 3), (200, 3), (256, 3), (96, 1), (128, 1)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.usefixtures("packed_offsets_fwd_legs")
 def test_thd_scheduler_policies_replay_changed_ragged_metadata(d, b, dtype):
     """Every public policy covers the same live rows, including empty sequences/KV."""
     rubin = torch.cuda.get_device_capability() == (10, 7)

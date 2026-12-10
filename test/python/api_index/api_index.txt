@@ -485,6 +485,7 @@ cudnn.engines.EngineFamily.heuristics
 cudnn.engines.EngineFamily.id_end
 cudnn.engines.EngineFamily.offered_ids
 cudnn.engines.EngineFamily.owns
+cudnn.engines.EngineFamily.skip_hooks_when_disabled
 cudnn.engines.EngineFamily.validator
 cudnn.engines.ExecutionContext
 cudnn.engines.ExecutionContext.context
@@ -1128,6 +1129,7 @@ cudnn.knob_type.SPLIT_COLS
 cudnn.knob_type.SPLIT_H
 cudnn.knob_type.SPLIT_K
 cudnn.knob_type.SPLIT_KV
+cudnn.knob_type.SPLIT_KV_RUNTIME
 cudnn.knob_type.SPLIT_K_BUF
 cudnn.knob_type.SPLIT_K_SLC
 cudnn.knob_type.SPLIT_P_SLC
@@ -1228,6 +1230,7 @@ cudnn.moe_ep.MoeEp.token_padding_size
 cudnn.moe_ep.MoeEp.top_k
 cudnn.moe_ep.MoeEp.training_backward
 cudnn.moe_ep.MoeEp.training_backward_tuning
+cudnn.moe_ep.MoeEp.training_backward_with_wgrad
 cudnn.moe_ep.MoeEp.training_forward
 cudnn.moe_ep.MoeEp.training_forward_tuning
 cudnn.moe_ep.MoeEp.training_symmetric_buffers
@@ -1451,6 +1454,7 @@ cudnn.moe_ep.MoeEpTuningConfig.dgrad_optimization
 cudnn.moe_ep.MoeEpTuningConfig.epi_flag_batch
 cudnn.moe_ep.MoeEpTuningConfig.fc2_bulk_store
 cudnn.moe_ep.MoeEpTuningConfig.group_hint
+cudnn.moe_ep.MoeEpTuningConfig.input_dedup_mode
 cudnn.moe_ep.MoeEpTuningConfig.mixed_cga
 cudnn.moe_ep.MoeEpTuningConfig.scheduling
 cudnn.moe_ep.MoeEpTuningConfig.token_back_mode
@@ -1764,6 +1768,8 @@ cudnn.ops.nsa.top_k_reduction_forward
 cudnn.ops.nsa.top_k_reduction_forward_jax
 cudnn.ops.nvfp4_block_scale_dequantize_forward
 cudnn.ops.nvfp4_block_scale_quantize_forward
+cudnn.ops.nvfp4_qdq_forward
+cudnn.ops.nvfp4_qdq_grouped_forward
 cudnn.ops.nvfp4_quantize_forward
 cudnn.ops.prepare_mok_training
 cudnn.ops.qsa_backward

@@ -113,6 +113,7 @@ from cudnn.sdpa.fwd.config_sm120 import (
     tile_domain,
 )
 from cudnn.sdpa.fwd.engines import (
+    device_split_domain,
     select_sm107_half_geometry,
     sm100_legacy_policy_spec,
     ENGINE_SPECS,
@@ -1508,7 +1509,7 @@ def _sm90_d128_causal_walks(facts) -> bool:
     return not (route and _sm90_d128_causal_route(shape, bool(facts.bottom_right), int(facts.device_sm_count or _SM90_MEASURED_SMS)))
 
 
-def _sm107_fp8_window_swap_decode(caps: Capabilities, facts) -> bool:
+def _sm107_fp8_swap_decode(caps: Capabilities, facts) -> bool:
     """A cc 10.7 per-tensor FP8 graph whose packed NATURAL candidate select_sm107_small_fp8_geometry resolves to swap-AB."""
     if not (caps.sm_lo == 107 and facts.is_fp8 and not facts.is_mxfp8 and facts.h_kv and facts.s_q * (facts.h_q // facts.h_kv) <= 8):
         return False
@@ -1689,9 +1690,9 @@ def _sched_points(caps: Capabilities, facts, *, d128: bool = False) -> List[Opti
         # Windowed per-tensor FP8 decode on the SM100 / SM103 D64 / D128 bodies, one Q tile per (KV head, batch) unit: every
         # unit walks the same window, so neither LPT variant has load to balance or a head's K / V to keep in L2.
         primary = SCHED_NATURAL
-    elif causal_ish and facts.window_left is not None and _sm107_fp8_window_swap_decode(caps, facts):
-        # The cc 10.7 windowed per-tensor FP8 decode the swap-AB body serves: it schedules only NATURAL, so an LPT set
-        # would fall back to multi-Q for a walk with nothing to balance.
+    elif causal_ish and (facts.window_left is not None or not facts.bottom_right) and _sm107_fp8_swap_decode(caps, facts):
+        # The cc 10.7 windowed or top-left per-tensor FP8 decode the swap-AB body serves: it schedules only NATURAL, so an LPT
+        # set would fall back to multi-Q for a walk with nothing to balance.
         primary = SCHED_NATURAL
     elif _sm100_mxfp8_d128_unpacked_causal_cga1(caps, facts):
         # Its cga1 leg runs LPT_L2 first (measured with the width, see the predicate); LPT stays the runner.
@@ -3721,15 +3722,15 @@ def _sm100_paged_packed_wave_split(caps: Capabilities, facts) -> int:
 
 # Past the choosers above (study sm100_paged_split_v2_20261112; B200 train / holdout, B300 transfer): an SM100/103 paged bf16
 # prefix they leave unsplit still splits when its KV loop is long next to the wave load. The equal-length check
-# (sm100_paged_tail_split_equal_check_20261112, B200 and B300) kept one Q tile per unit at D64 / D128 (always split) and more Q tiles
+# (sm100_paged_tail_split_equal_check_20261112, B200 and B300) kept one Q tile per unit at D64 (always split; D128: its split class) and more Q tiles
 # at D256 (KV tiles past 2 x BREAK_EVEN x waves); the other branches lost up to 1.33x on equal-length batches and revert.
 # Count = argmin PARTIAL_COST x waves x s + KV tiles / s (a partial's setup and combine vs the loop's tail).
-SM100_PAGED_TAIL_SPLIT_CGA = {(64, 64): 1, (128, 128): 1, (256, 256): 2}
+SM100_PAGED_TAIL_SPLIT_CGA = {(64, 64): 1, (256, 256): 2}
 SM100_PAGED_TAIL_SPLIT_CCS = frozenset({(10, 0), (10, 3)})
 SM100_PAGED_TAIL_SPLIT_MAX_B = 16
 SM100_PAGED_TAIL_SPLIT_Q = (16, 1024)  # declared S_q range measured
 SM100_PAGED_TAIL_SPLIT_KV = (2048, 131072)  # declared S_kv range measured (to 131072: study paged_thd_long_kv_split_20261127)
-SM100_PAGED_TAIL_SPLIT_ONE_TILE_DIMS = frozenset({64, 128})
+SM100_PAGED_TAIL_SPLIT_ONE_TILE_DIMS = frozenset({64})
 SM100_PAGED_TAIL_SPLIT_MULTI_TILE_BREAK_EVEN = {256: 74}
 SM100_PAGED_TAIL_SPLIT_PARTIAL_COST = 16
 SM100_PAGED_TAIL_SPLIT_COUNTS = (2, 3, 4, 6, 8, 12, 16)
@@ -3818,12 +3819,11 @@ def _d128_thd_split_units(facts, pack_g: int) -> int:
     return tiles * (facts.h_q // pack_g)
 
 
-def _d128_thd_split_wave_choice(facts, *, extra_waves: int = 1, prefer_pack: bool = False) -> Tuple[int, bool]:
-    """Score the physical packed/unpacked grids, preserving first-wave wins. ``prefer_pack`` breaks equal-work ties toward the
-    packed grid (Rubin: see :func:`paged_thd_split_choice`)."""
+def _d128_thd_split_wave_choice(facts) -> Tuple[int, bool]:
+    """Rubin one-tile prefixes: score the physical packed/unpacked grids over one wave, else three; equal work prefers packing."""
     kv_tiles = _ceil_div(facts.s_kv, 128)
     sm_count = facts.device_sm_count or 128
-    for waves in ((1, extra_waves) if extra_waves > 1 else (1,)):
+    for waves in (1, 3):
         choices = []
         for pack in ((False, True) if facts.h_q != facts.h_kv else (False,)):
             group = facts.h_q // facts.h_kv if pack else 1
@@ -3833,11 +3833,22 @@ def _d128_thd_split_wave_choice(facts, *, extra_waves: int = 1, prefer_pack: boo
             budget = min(16, waves * sm_count // units, kv_tiles // 4)
             for splits in range(2, budget + 1):
                 work = _ceil_div(units * splits, sm_count) * _ceil_div(kv_tiles, splits)
-                choices.append((work, splits, pack != prefer_pack, pack))
+                choices.append((work, splits, not pack, pack))
         if choices:
             _, splits, _, pack = min(choices)
             return splits, pack
     return 1, False
+
+
+def sm100_paged_d128_split_class(facts) -> Tuple[int, bool]:
+    """(2, packing) when the declared class splits (the kernel picks the count), else (1, False); packing: strictly fewer Q tiles. One-tile
+    chunks split packed, or unpacked within one wave of units (the multi-Q tile wins past it); longer ones need two partitions per unit."""
+    group, one_tile = facts.h_q // facts.h_kv, facts.s_q <= 128
+    pack = group > 1 and _ceil_div(facts.s_q * group, 128) * facts.h_kv < _ceil_div(facts.s_q, 128) * facts.h_q
+    units, sm_count = _d128_thd_split_units(facts, group if pack else 1), facts.device_sm_count or 128
+    fits = (pack or units <= sm_count) if one_tile else 2 * units <= (3 if facts.s_kv >= 4096 else 1) * sm_count
+    capped = not one_tile and (facts.s_kv > 16384 or group == 16) and _ceil_div(2 * units, sm_count) > 2
+    return (2, pack) if units and fits and not capped else (1, False)
 
 
 # Paged D128 GQA prefix envelope on the parts its study timed, sm103_paged_d128_envelope_20261112: pages 32 / 64, b <= 16, s_q 16-63
@@ -3899,12 +3910,10 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     prefill chunks past one Q tile get a two-wave budget; MHA, group 2 and one-tile
     queries keep the first-wave budget. Small-batch one-tile prefixes can use up to
     three waves when no first-wave split fits. ``first_wave`` scores Rubin with the first-wave budget only (the runner
-    listed after the default; a mixed-length KV batch can lose with fewer partials). Blackwell also admits
-    GQA16 and KV lengths through 32K with the same physical-grid score and
-    bounded partial workspace, excluding splits with more waves than partitions.
-    SM100/103 D64 / D256 GQA prefixes take :func:`sm100_paged_packed_split_choice` (packed); Rubin D64 GQA prefixes take the Rubin
-    budget below inside ``SM107_PAGED_D64_SPLIT_*``. On cc 10.3 and cc 10.7 the D128 envelope also
-    admits pages 32 / 64 / 128 and s_q from 16 (``SM100_PAGED_D128_WIDE_*``); cc 10.3 also S_kv to 131072 and b to 16.
+    listed after the default; a mixed-length KV batch can lose with fewer partials). SM100/103 D128 takes :func:`sm100_paged_d128_split_class`,
+    D64 / D256 GQA prefixes :func:`sm100_paged_packed_split_choice` (packed); Rubin D64 GQA prefixes take the Rubin budget below inside
+    ``SM107_PAGED_D64_SPLIT_*``. On cc 10.3 and cc 10.7 the D128 envelope also admits pages 32 / 64 / 128 and s_q from 16
+    (``SM100_PAGED_D128_WIDE_*``); cc 10.3 also S_kv to 131072 and b to 16.
     """
     sm100_splits = sm100_paged_packed_split_choice(caps, facts)
     if sm100_splits > 1:
@@ -3934,19 +3943,7 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     if not (d128 or _sm107_paged_d64_split_domain(caps, facts)):
         return 1, False
     if caps.sm_lo == 100:
-        # Packed tiles can remove a partial-wave tail. Preserve first-wave
-        # wins; otherwise compare up to three waves. Short loops stay on
-        # their first-wave policy to amortize setup and combine.
-        splits, pack = _d128_thd_split_wave_choice(facts, extra_waves=3 if facts.s_kv >= 4096 else 1)
-        if splits > 1 and (facts.s_kv > 16384 or facts.h_q // facts.h_kv == 16):
-            group = facts.h_q // facts.h_kv if pack else 1
-            waves = _ceil_div(_d128_thd_split_units(facts, group) * splits, facts.device_sm_count or 128)
-            # The newly admitted family must not stretch a split over more
-            # waves than partitions. Keep useful three-wave/four-way splits,
-            # but avoid three-wave/two-way tails on smaller GPUs.
-            if waves > splits:
-                return 1, False
-        return splits, pack
+        return sm100_paged_d128_split_class(facts)
     # Rubin budget from the same declared packed-token capacity bound as Blackwell.
     # Never read runtime sequence lengths here.
     kv_tiles = _ceil_div(facts.s_kv, 128)
@@ -3980,7 +3977,7 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
     if caps.sm_lo == 107 and facts.b <= 4 and facts.s_q <= 128 and 8192 <= facts.s_kv <= SM107_PAGED_ONE_TILE_EXTRA_WAVE_MAX_KV:
         # Preserve first-wave choices. One-tile queries can use more waves;
         # longer queries can already use an efficient backend prefill tile.
-        return _d128_thd_split_wave_choice(facts, extra_waves=3, prefer_pack=True)
+        return _d128_thd_split_wave_choice(facts)
     return 1, False
 
 
@@ -4089,7 +4086,7 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     return [replace(lead, sched_policy=first)]
 
 
-def _knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
+def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> List[SdpaFwdKnobs]:
     """The cell's ordered COMPLETE knob assignments.
 
     The baseline takes the best value on every axis; runners-up deviate on ONE
@@ -4100,6 +4097,9 @@ def _knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     and a split set rides the plain scheduler. Axis
     interactions the kernels cannot serve are the generators'/mismatch's job
     — nothing here multiplies domains together.
+
+    ``device_split`` overrides :func:`device_split_domain` on ``facts``: a policy row's facts drop the K/V side scales, so
+    the caller decides on the real graph's facts.
     """
     caps = spec.capabilities
     tiles = _tile_points(spec, facts)
@@ -4271,6 +4271,9 @@ def _knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
         unique.insert(
             0, replace(base, cga=1, pack_gqa=nonpaged_packed, split_kv=nonpaged_splits, sched_policy=SCHED_NATURAL if caps.sm_lo == 107 else SCHED_LPT)
         )
+    if device_split_domain(caps, facts) if device_split is None else device_split:
+        # The split count is not a placement axis here: the kernel picks it per launch from the live lengths.
+        unique = list(dict.fromkeys(replace(knobs, split_kv=2, split_kv_runtime=True) if (knobs.split_kv or 1) > 1 else knobs for knobs in unique))
     if caps.sm_lo == 90 and facts.has_bias:
         # The SM90 bias leg is unsplit and unpacked (mismatch's SM90 bias block): drop the split and packed sets it would
         # refuse and keep one unsplit, unpacked set, or a graph whose every set splits or packs (short-Q GQA over a long
@@ -4903,7 +4906,11 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         )
     if mismatch(policy.capabilities, policy_facts) is not None:
         return []
-    sets = _knob_sets(policy, policy_facts) if kind == "A" else [_fallback_knobs(policy, policy_facts)]
+    sets = (
+        _knob_sets(policy, policy_facts, device_split=device_split_domain(policy.capabilities, facts))
+        if kind == "A"
+        else [_fallback_knobs(policy, policy_facts)]
+    )
     by_name = {s.name: s for s in ENGINE_SPECS}
     out = []
     for knobs in sets:

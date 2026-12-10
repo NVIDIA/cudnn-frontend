@@ -11,6 +11,7 @@ K/V under THD or dense Q), batch composition, plan and launch, and stay within t
 """
 
 import math
+import sys
 
 import pytest
 import torch
@@ -44,6 +45,10 @@ QUAD = "sdpa_fwd_sm100_bi_quad"
 FP8_KV_DIMS = {90: (64, 128), 100: (64, 128), 103: (64, 128), 107: (64, 128)}.get(_SM, ())
 # NVFP4 K/V and per-(token, KV head) FP8 scales: the SM100 / SM103 class only (the Rubin row takes per-tensor FP8).
 LOW_BIT_EXT_DIMS = FP8_KV_DIMS if _SM in (100, 103) else ()
+# Per-(token, KV head) FP8 scales in the class: SM90 / SM100 / SM103.
+TH_KV_DIMS = FP8_KV_DIMS if _SM in (90, 100, 103) else ()
+# NVFP4 K/V in the class: SM90 / SM100 / SM103.
+NVFP4_KV_DIMS = FP8_KV_DIMS if _SM in (90, 100, 103) else ()
 # Low-bit K/V without the note runs on the SM100 / SM103 single-Q row; SM107 has no non-invariant low-bit provider here.
 NON_BI_LOW_BIT = _SM in (100, 103)
 H_Q, H_KV = 8, 2
@@ -1869,7 +1874,7 @@ _NVFP4_REFUSALS = {
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in NVFP4_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("case", sorted(_NVFP4_REFUSALS))
 def test_nvfp4_kv_contract_refused(case):
     """FP4_E2M1 K / V need both per-tensor descales and E4M3 block scales shaped like K / V with D -> D / 16 and a
@@ -1883,7 +1888,7 @@ def test_nvfp4_kv_contract_refused(case):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in NVFP4_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103")
 def test_nvfp4_kv_with_key_mask_gets_no_plan():
     """key_mask serves half K/V only: an FP4_E2M1 K / V graph that binds one is declined while plans are ranked."""
     g = _nvfp4_graph("key_mask")
@@ -1895,7 +1900,7 @@ def test_nvfp4_kv_with_key_mask_gets_no_plan():
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in NVFP4_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("page", [1, 2, 4])
 def test_nvfp4_kv_over_small_pages_gets_no_plan(page):
     """Pages below 8 keys are gathered for FP16 / BF16 K/V only: an FP4_E2M1 K / V decode over them is declined while
@@ -1959,11 +1964,11 @@ def _poisoned(shape, gen, scales):
     return torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8).cuda()
 
 
-def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, thd=False, window=None, nan_before_window=False):
+def _nvfp4_dense(reqs, segments, d, page=None, swizzle=False, descale=_DESCALE, bi=True, thd=False, window=None, nan_before_window=False, dtype=torch.bfloat16):
     """Dense padded Q over dense padded or paged NVFP4 K / V (``swizzle``: V scales in the 4-token in-page layout);
     ``thd``: ragged Q, O and Stats instead (paged K / V only). ``nan_before_window``: the pages wholly before the first
     key a segment's first query row sees under ``window`` keep their poison (NaN scales), as recycled pages would."""
-    dtype, fp4, e4m3 = torch.bfloat16, cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3
+    fp4, e4m3 = cudnn.data_type.FP4_E2M1, cudnn.data_type.FP8_E4M3
     g, vp = _graph(dtype), {}
     gen = torch.Generator().manual_seed(99)
     b = len(segments)
@@ -2052,7 +2057,7 @@ def _assert_close_to(exact, rows, label, dv=_DESCALE[1]):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes low-bit K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in NVFP4_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("d", [128, 64])
 def test_nvfp4_kv_phases_agree(d):
     """NVFP4 K / V in the class: every phase, storage form and V-scale layout stores the dense prefill's rows bit for
@@ -2086,6 +2091,34 @@ def test_nvfp4_kv_phases_agree(d):
             _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
 
 
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in NVFP4_KV_DIMS, reason="the class takes low-bit K/V on SM90 / SM100 / SM103")
+@pytest.mark.parametrize("d, dtype", [(64, torch.float16), (128, torch.bfloat16)])
+def test_nvfp4_kv_decodes_every_code_and_scale(d, dtype):
+    """One visible key under zero Q and K and unit descales: O is the decoded V exactly and Stats is 0. The V blocks hold
+    all 16 E2M1 codes under every positive finite E4M3 scale, from the smallest subnormal to 448."""
+    lut = torch.tensor(_E2M1, device="cuda")
+    codes = torch.arange(16, device="cuda")
+    block = (codes[0::2] | (codes[1::2] << 4)).to(torch.uint8)
+    blocks_per_key = H_KV * d // 16
+    n_req = -(-126 // blocks_per_key)
+    scales = (torch.arange(n_req * blocks_per_key, device="cuda") % 126 + 1).to(torch.uint8).view(n_req, 1, H_KV, d // 16)
+    value = lut[codes & 7] * torch.where(codes >= 8, -1.0, 1.0)
+    reqs = []
+    for r in range(n_req):
+        sf = scales[r]
+        deq = value.repeat(H_KV, d // 16).view(1, H_KV, d) * sf.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=-1)
+        k = (torch.zeros(1, H_KV, d // 2, dtype=torch.uint8, device="cuda"), torch.full_like(sf, 0x38), torch.zeros(1, H_KV, d, device="cuda"))
+        v = (block.repeat(H_KV, d // 16).view(1, H_KV, d // 2), sf, deq)
+        reqs.append((torch.zeros(1, H_Q, d, dtype=dtype, device="cuda"), k, v))
+    run = _nvfp4_dense(reqs, _full(reqs), d, descale=(1.0, 1.0), dtype=dtype)
+    for plan in run.plans:
+        for (r, _), (o, st) in run.launch(plan).items():
+            expected = reqs[r][2][2][0].repeat_interleave(H_Q // H_KV, 0).to(dtype)
+            assert torch.equal(o, expected), (plan, r, (o.float() - expected.float()).abs().max().item())
+            assert torch.equal(st, torch.zeros_like(st)), (plan, r)
+
+
 def _low_bit_window_runs(fmt, d, page):
     """{phase: (run over dense K / V, run over paged K / V whose pages wholly before each window hold NaN)} for one
     low-bit format under a left window."""
@@ -2110,8 +2143,8 @@ def test_low_bit_kv_skips_pages_before_the_window(fmt, page):
     """Low-bit K / V under a left window: the pages wholly before each segment's window hold NaN (codes and scales),
     and every offered plan stores the bytes the dense K / V rows store. A masked key gets P = +0, but 0 * a NaN read
     from such a page (a raw value or its scale) would still reach O."""
-    if fmt != "fp8" and 128 not in LOW_BIT_EXT_DIMS:
-        pytest.skip(f"the class takes {fmt} K/V on SM100 / SM103")
+    if fmt == "nvfp4" and 128 not in NVFP4_KV_DIMS or fmt == "fp8_per_key" and 128 not in TH_KV_DIMS:
+        pytest.skip(f"the class takes {fmt} K/V on SM90 / SM100 / SM103")
     for phase, (dense, paged) in _low_bit_window_runs(fmt, 128, page).items():
         reference = dense.launch()
         assert paged.plans, f"{phase}: no plan at page {page}"
@@ -2148,11 +2181,11 @@ def test_nvfp4_kv_default_heuristics_numerics():
 _TH_MAX = 4 * 1.0123
 
 
-def _th_problem(d, kv_dtype=torch.float8_e4m3fn, unit=False, seed=2468):
+def _th_problem(d, kv_dtype=torch.float8_e4m3fn, unit=False, seed=2468, lengths=LENGTHS):
     """``_problem``'s requests plus per-key K and V scales ``[n, H_kv, 1]`` FP32 (spread over 2^-2 .. 2^2, not powers of two)."""
     gen = torch.Generator(device="cuda").manual_seed(seed)
     out = []
-    for q, k, v in _problem(torch.bfloat16, d, kv_dtype=kv_dtype):
+    for q, k, v in _problem(torch.bfloat16, d, lengths=lengths, kv_dtype=kv_dtype):
         n = q.shape[0]
         scales = [
             torch.ones(n, H_KV, 1, device="cuda") if unit else torch.exp2(torch.rand(n, H_KV, 1, generator=gen, device="cuda") * 4 - 2) * 1.0123
@@ -2167,7 +2200,7 @@ def _th_exact(reqs, d):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("d,kv_dtype", [(128, torch.float8_e4m3fn), (64, torch.float8_e5m2)], ids=["d128-e4m3", "d64-e5m2"])
 def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
     """Per-key K / V scales in the class: every phase, storage form and plan stores the dense prefill's rows bit for bit,
@@ -2200,7 +2233,7 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="the class takes FP8 K/V and THD queries on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="the class takes FP8 K/V and THD queries on SM90 / SM100 / SM103")
 def test_fp8_kv_token_head_scales_ragged_kv_refused():
     """Per-key scales address keys through the page table or the dense (batch, row) view: ragged K / V are refused."""
     reqs = _th_problem(128)
@@ -2209,7 +2242,7 @@ def test_fp8_kv_token_head_scales_ragged_kv_refused():
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103")
 def test_fp8_kv_unit_token_head_scales_keep_the_bits():
     """Per-key scales of 1 store, plan for plan, the bits of the same FP8 graph without scales (both multiplies are
     identities and the chain is otherwise the FP8 class's)."""
@@ -2282,7 +2315,7 @@ _TH_REFUSALS = {
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS, reason="the class takes FP8 K/V on SM100 / SM103")
+@pytest.mark.skipif(128 not in TH_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103")
 @pytest.mark.parametrize("case", sorted(_TH_REFUSALS))
 def test_fp8_kv_token_head_scales_contract_refused(case):
     """Per-key scales come in pairs over FP8 K / V, FLOAT, each with its K / V dims and D -> 1."""
@@ -2292,6 +2325,87 @@ def test_fp8_kv_token_head_scales_contract_refused(case):
         g.build_operation_graph()
         g.create_execution_plans([cudnn.heur_mode.A])
         g.check_support()
+
+
+def _paged_thd_graph(fmt, monkeypatch):
+    """The paged D128 THD graph of one K/V format (fp8: per-tensor descales; fp8_per_key; nvfp4), long enough to split,
+    with no plan requested yet."""
+    graphs = []
+    monkeypatch.setattr(sys.modules[__name__], "_plans", lambda g, bi=True: graphs.append(g) or range(0))
+    monkeypatch.setattr(sys.modules[__name__], "_Run", lambda *args: None)
+    d, lengths = 128, (4096, 2050)
+    segments = [(0, 4096 - 17, 4096), (1, 2050 - 18, 2050)]
+    if fmt == "nvfp4":
+        _nvfp4_dense(_nvfp4_problem(d, lengths=lengths), segments, d, page=64, bi=False, thd=True)
+    else:
+        per_key = fmt == "fp8_per_key"
+        reqs = _th_problem(d, lengths=lengths) if per_key else _problem(torch.bfloat16, d, lengths=lengths, kv_dtype=torch.float8_e4m3fn)
+        _thd(reqs, segments, d, torch.bfloat16, page=64, descale=None if per_key else _DESCALE, bi=False)
+    (g,) = graphs
+    g.validate()
+    g.build_operation_graph()
+    return g
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the device-chosen THD split count is served on SM100 / SM103")
+@pytest.mark.parametrize("fmt", ["fp8", "fp8_per_key", "nvfp4"])
+def test_device_split_count_declined_for_kv_side_scales(fmt, monkeypatch):
+    """SPLIT_KV_RUNTIME (the THD split count chosen on the device) serves paged D128 THD over FP8 K/V with per-tensor
+    descales. NVFP4 and per-key-scale K/V keep a compile-time count: their default plans split with a compiled count, and
+    the pinned knob is declined before anything is compiled."""
+    from cudnn.engines.manifest import family_for
+
+    g = _paged_thd_graph(fmt, monkeypatch)
+    g.create_execution_plans([cudnn.heur_mode.A])
+    knobs = [g.get_engine_and_knobs_at_index(i)[1] for i in range(len(g.plans))]
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    runtime = [k.get(cudnn.knob_type.SPLIT_KV_RUNTIME, 0) for k in knobs]
+    if fmt == "fp8":
+        assert any(runtime), names
+        return
+    assert not any(runtime), names
+    assert any(k.get(cudnn.knob_type.SPLIT_KV, 1) > 1 for k in knobs), names
+    eid = family_for(g).offered_ids()["sdpa_fwd_sm100_d128_single_q"]
+    with pytest.raises(Exception, match="SPLIT_KV_RUNTIME"):
+        g.create_execution_plan(eid, {cudnn.knob_type.SPLIT_KV: 2, cudnn.knob_type.SPLIT_KV_RUNTIME: 1})
+        g.select_plan(g.get_execution_plan_count() - 1)
+        g.check_support()
+        g.build_plans()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the packed THD split over low-bit K/V is served on SM100 / SM103")
+@pytest.mark.parametrize("fmt", ["fp8_per_key", "nvfp4"])
+def test_kv_side_scales_packed_thd_split_numerics(fmt):
+    """Without the note, long paged D128 THD prefixes over NVFP4 or per-key-scale K/V take the packed THD split with a
+    compiled count; every offered plan builds, binds the side scales and agrees with FP64 over the scaled K / V."""
+    d, lengths = 128, (4096, 2050)
+    segments = [(0, 4096 - 17, 4096), (1, 2050 - 18, 2050)]
+    if fmt == "nvfp4":
+        reqs = _nvfp4_problem(d, lengths=lengths)
+        run = _nvfp4_dense(reqs, segments, d, page=64, bi=False, thd=True)
+        dk, dv = _DESCALE
+        kv = [(q, k[2].double() * dk, v[2].double() * dv) for q, k, v in reqs]
+        o_unit = dv
+    else:
+        reqs = _th_problem(d, lengths=lengths)
+        run = _thd(reqs, segments, d, torch.bfloat16, page=64, bi=False)
+        kv = [(q, k.double() * ks.double(), v.double() * vs.double()) for q, k, v, ks, vs in reqs]
+        o_unit = _TH_MAX
+    names = [run.g.get_plan_name_at_index(p) for p in run.plans]
+    assert any(run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.SPLIT_KV, 1) > 1 for p in run.plans), names
+    g = H_Q // H_KV
+    exact = {}
+    for r, lo, n in segments:
+        q, k, v = kv[r]
+        s = torch.einsum("qhd,khd->hqk", q[lo:n].double(), k[:n].repeat_interleave(g, 1)) / math.sqrt(d)
+        s = s.masked_fill(torch.arange(n, device="cuda")[None, :] > torch.arange(lo, n, device="cuda")[:, None], -torch.inf)
+        lse = s.logsumexp(-1)
+        o = torch.einsum("hqk,khd->qhd", torch.exp(s - lse[..., None]), v[:n].repeat_interleave(g, 1))
+        exact.update({(r, lo + j): (o[j], lse[:, j]) for j in range(n - lo)})
+    for plan, name in zip(run.plans, names):
+        _assert_close_to(exact, run.launch(plan), f"{fmt}, plan {name}", dv=o_unit)
 
 
 @pytest.mark.L0
