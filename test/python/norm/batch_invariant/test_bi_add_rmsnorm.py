@@ -261,6 +261,24 @@ def test_unsupported_residual_add_raises(bi_device, case):
         graph.build([cudnn.heur_mode.A])
 
 
+def test_the_stored_sum_as_the_scale_raises(bi_device):
+    """The stored sum is an output; bound as the norm's scale too (a one-row sum has the scale's shape) it overlaps the
+    scale at every execute, so the graph is declined when it is built."""
+    hidden = 1024
+    graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    x = graph.tensor(dim=[1, hidden], stride=[hidden, 1], data_type=torch.bfloat16)
+    r = graph.tensor(dim=[1, hidden], stride=[hidden, 1], data_type=torch.bfloat16)
+    total = graph.add(a=x, b=r)
+    stored = graph.identity(input=total)
+    stored.set_output(True).set_data_type(torch.bfloat16)
+    eps = graph.tensor_like(torch.full((1, 1), EPS), name="epsilon")
+    y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=total, scale=stored, bias=None, epsilon=eps)
+    y.set_output(True).set_data_type(torch.bfloat16)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="scale"):
+        graph.build([cudnn.heur_mode.A])
+
+
 def test_without_the_note_no_frontend_engine_serves_the_add(bi_device):
     """Without the note, no frontend norm engine takes the add + RMSNorm graph as a plain RMSNorm: the backend runs it."""
     x, r, w = _inputs(8, 1024, torch.bfloat16, torch.bfloat16, 111, bi_device)

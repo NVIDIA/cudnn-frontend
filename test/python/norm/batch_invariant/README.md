@@ -19,7 +19,8 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
   - a plan launches every row count with the limit it was built with, even if the device's answer changes later;
   - rows of one CTA never query the device.
 
-  It also checks that `enable_pdl` requires the note and is a bool.
+  It also checks that `enable_pdl` requires the note and is a bool, and that `CUDNN_FRONTEND_DISABLE_PDL=1` launches
+  its plan without PDL.
 - [Determinism](test_bi_rmsnorm_determinism.py) covers:
   - Byte comparisons against the exact CPU model of the class, for FP32, FP16 and BF16 inputs, mixed-dtype weights, uneven lane loads, sub-warp rows, hidden sizes whose granules are 8, 4 and 2 bytes, and a row of 131072 elements held by a cluster. The model is `reference` in [bi_rmsnorm_utils.py](bi_rmsnorm_utils.py).
   - Replays, batch invariance under reordering, duplication, truncation and changed neighbours, and training-versus-inference equality,
@@ -67,7 +68,7 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
   at their scheduled grids and at grids of 1 and 7, the store pass adding the two staged rows again; and the add graphs
   the engine declines (a sum declared an output, which the norm would read rounded, a virtual sum nothing stores, a
   broadcast residual, addends of different dtypes, a stored sum that is not a virtual FP32 sum, that the identity
-  stores in another dtype or computes in FP16).
+  stores in another dtype or computes in FP16, and the stored sum also bound as the scale, declined when built).
 - [FP8 quantization](test_bi_rmsnorm_quant.py) covers RMSNorm with Y quantized per tensor to FP8 (`mul` or `div` of Y
   by a one-element FP32 scale, `mul` by its `reciprocal`, or a Y declared FP8); the determinism tests above that take
   the graph also run `div(Y, scale)` to E4M3 from a virtual FP32 Y, with and without the residual add, against the
@@ -107,7 +108,8 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDNN_DETERMINISM_GOLDENS="$PWD/norm/batch_invar
   through an override, and linear bytes ordered by head); that the norm analyzer describes a copy of Y and a pair of
   quantizes and every FROST forward norm engine declines them (host only); that without the note no frontend norm
   engine takes the graph (also with both layouts, a copy of Y or blocks of 32; the backend rejects the first two
-  itself), and nothing serves one with a global scale. Replays,
+  itself), that blocks of 32 with E4M3 scales and FLOAT scales by row are declined instead of planned by the backend,
+  which computes them wrong (`cudnn.norm.backend_guard`), and nothing serves one with a global scale. Replays,
   batch invariance, training against inference, row-count overrides and known bytes of these graphs run in the
   determinism tests above.
   The 1x128 FP8 recipe (`block_size=128`, E4M3 codes, FP32 scales) has no standalone quantizer: its codes and scales,

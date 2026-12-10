@@ -24,7 +24,8 @@ under the rules of Y.
 
 With the rmsnorm node's ``enable_pdl`` the kernel launches with programmatic dependent launch: it may start while
 the preceding kernel on the stream finishes, waits for that kernel's writes before it reads an operand, and lets the
-next kernel start once its rows are written. The bits are those of the same graph without it.
+next kernel start once its rows are written. The bits are those of the same graph without it. Under
+``CUDNN_FRONTEND_DISABLE_PDL=1`` (``cudnn.frost.pdl``), read when the plan is built, it launches plainly.
 
 An output may overwrite an input in place: Y or the sum may be bound to the buffer of X or of the residual when it
 covers the same rows at the same strides with elements of the same size, such as the sum over the residual and Y over
@@ -206,6 +207,9 @@ def _match(graph) -> _RmsNorm:
         raise NotImplementedError(f"{NAME} does not support a bias")
     if facts.scale_t is None:
         raise NotImplementedError(f"{NAME} requires a scale")
+    if any(facts.scale_t is t for node in graph.nodes for t in node.outputs.values()):
+        # An output of the graph bound as the scale overlaps it at every execute, which rejects the binding.
+        raise NotImplementedError(f"{NAME} requires the scale to be an input of the graph, not a tensor one of its nodes writes")
     eps = facts.eps_t
     # A graph constant (``tensor_scalar``) has no buffer in the variant pack to read the value from.
     if eps is None or not eps.is_pass_by_value or eps.pass_by_value is not None or _DTYPES.get(eps.get_data_type()) != "fp32":
@@ -275,7 +279,11 @@ def _match(graph) -> _RmsNorm:
             _check_scale_bytes(quantized.sf_linear, x, hidden, quant, "linear")
         extra = dict(quant=quant, factor=quantized.factor, sf=quantized.sf, sf_layout=sf_layout, sf_linear=quantized.sf_linear)
         extra.update(y_copy=facts.y_epilogue is not None and facts.y_epilogue.copy_t is not None)
-    return _RmsNorm(operands, layouts, scale, eps, rstd, hidden, stat_ld, in_dtype, w_dtype, out_dtype, vector, **extra, pdl=facts.enable_pdl)
+    from cudnn.frost.pdl import graph_pdl_default
+
+    # ``CUDNN_FRONTEND_DISABLE_PDL=1`` launches every graph-API plan plainly, this one included.
+    pdl = facts.enable_pdl and graph_pdl_default()
+    return _RmsNorm(operands, layouts, scale, eps, rstd, hidden, stat_ld, in_dtype, w_dtype, out_dtype, vector, **extra, pdl=pdl)
 
 
 @dataclass(frozen=True)

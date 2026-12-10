@@ -291,7 +291,7 @@ set_compute_data_type(DataType_t value)
 
 ## RMSNorm Graph API
 
-`Graph::rmsnorm(x, scale, attributes)` (Python: `graph.rmsnorm(norm_forward_phase, input, scale=None, bias=None, epsilon, adaptive=False, enable_pdl=False)`)
+`Graph::rmsnorm(x, scale, attributes)` (Python: `graph.rmsnorm(input, scale, bias, epsilon, norm_forward_phase, adaptive=False, enable_pdl=False)`)
 normalizes `x` by its root mean square and multiplies by `scale`. Training also returns `INV_VARIANCE`. Its dims are `x`'s
 dims, with 1 on every axis where `scale` is not 1. Those are the normalization axes.
 
@@ -357,7 +357,8 @@ view at the token and head strides its overrides use.
 and the following ones describe: the kernel may start while the preceding kernel on the stream finishes, waits for that
 kernel's writes before it reads any operand, and lets the next kernel start once its rows are written, which hides
 launch latency between back-to-back kernels. The bits are those of the same graph without it. The attribute requires
-the `BATCH_INVARIANT` note; other engines do not take it, so a graph that sets it never reaches the backend.
+the `BATCH_INVARIANT` note; other engines do not take it, so a graph that sets it never reaches the backend. As every
+graph-API plan, it launches plainly under `CUDNN_FRONTEND_DISABLE_PDL=1`, read when the plan is built.
 
 ```python
 # QK-norm on the query heads of a fused projection qkv[tokens, (hq + 2 * hk) * d], into a packed output
@@ -448,6 +449,9 @@ or without the residual add:
 | NVFP4 over blocks of 32 | 32 | FP4_E2M1 | FP8_E4M3 | as for NVFP4 |
 | MXFP4 | 32 | FP4_E2M1 | FP8_E8M0 | none |
 | MXFP8 | 32 | FP8_E4M3 | FP8_E8M0 | none |
+
+Without the note, an RMSNorm graph quantized over blocks of 32 with FP8_E4M3 scales, or with the FLOAT scales of the
+1x128 FP8 recipe below, is declined rather than planned by the backend, which computes these pairs wrong.
 
 The codes and scale bytes are bit for bit those of the batch-invariant quantizers `cudnn.ops.nvfp4_quantize_forward(Y,
 gs)`, `mxfp4_quantize_forward(Y)` and `mxfp8_quantize_forward(Y)` applied to the batch-invariant RMSNorm graph's Y, in
