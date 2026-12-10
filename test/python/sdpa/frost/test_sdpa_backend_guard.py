@@ -1328,3 +1328,133 @@ def test_fp8_paged_bf16_o_offers_no_wrong_backend_plan(monkeypatch, b, hq, hkv, 
         errors[g.get_plan_name_at_index(index)] = _rel_rms(o, ref)
     assert errors, "no plan built"
     assert all(err < 0.05 for err in errors.values()), f"cuDNN {cudnn.backend_version()}: rel_rms per plan {errors}"
+
+
+# ------------------------------------------------------------------------------- non-positive attn_scale engine guard
+# The native forward engines of cc 9.0 and cc 10.x return a non-finite O for a half graph with attn_scale <= 0 wherever a
+# score is masked. sdpa/fwd/backend_guard.py keeps them off such graphs; the backend's engine 8 and FROST serve them.
+
+_NONPOSITIVE_SCALE = dict(
+    dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=False, s_q=512, s_kv=512, causal=True, right_bound=0, scale=0.0
+)
+
+
+@pytest.mark.parametrize("cc, engines", [((9, 0), {9}), ((10, 0), {10}), ((10, 3), {10}), ((10, 7), {18, 10})])
+@pytest.mark.parametrize("scale", [0.0, -0.1])
+@pytest.mark.parametrize("dtype", [cudnn.data_type.BFLOAT16, cudnn.data_type.HALF])
+def test_nonpositive_scale_engine_guard_arms(monkeypatch, cc, engines, scale, dtype):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
+    monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.29.0")
+    facts = _facts(**{**_NONPOSITIVE_SCALE, "device_cc": cc, "scale": scale, "dtype": dtype, "dtype_o": dtype})
+    excluded = _bg.backend_engine_guard(None, facts)
+    assert set(excluded) == engines and all("attn_scale <= 0" in excluded[e] for e in engines)
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        dict(scale=0.1),
+        dict(scale=None),  # a tensor attn_scale: its value is unknown while planning
+        dict(device_cc=(8, 0)),
+        dict(device_cc=(12, 0)),
+        dict(is_backward=True),
+        dict(is_mxfp8=True, dtype=cudnn.data_type.FP8_E4M3),
+        dict(is_fp8=True, dtype=cudnn.data_type.FP8_E4M3),
+    ],
+)
+def test_nonpositive_scale_engine_guard_leaves_other_graphs_alone(monkeypatch, over):
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
+    assert _bg._nonpositive_scale_engine_guard(None, _facts(**{**_NONPOSITIVE_SCALE, "device_cc": (10, 0), **over})) == {}
+
+
+def test_nonpositive_scale_engine_guard_version_bound(monkeypatch):
+    facts = _facts(**{**_NONPOSITIVE_SCALE, "device_cc": (10, 0)})
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    monkeypatch.setattr(_bg, "NONPOSITIVE_SCALE_NAN_FIXED_IN", 93100)
+    assert _bg._nonpositive_scale_engine_guard(None, facts) == {}
+    monkeypatch.setattr(_bg, "NONPOSITIVE_SCALE_NAN_FIXED_IN", 93101)
+    assert set(_bg._nonpositive_scale_engine_guard(None, facts)) == {10}
+
+
+def _requires_nonpositive_scale_device():
+    import torch
+
+    if not torch.cuda.is_available() or tuple(torch.cuda.get_device_capability()) not in _bg.NONPOSITIVE_SCALE_NAN_ENGINES:
+        pytest.skip("the non-positive attn_scale engine guard covers cc 9.0 and cc 10.x devices")
+
+
+def _nonpositive_scale_graph(scale):
+    """Dense causal bf16 forward whose last key tile is partial, at ``scale``; the reference is torch's fp32 SDPA."""
+    import torch
+
+    b, h, s, d = 2, 4, 777, 128
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    q, k, v = (torch.randn(b, h, s, d, device="cuda", generator=gen).to(torch.bfloat16) for _ in range(3))
+    o = torch.full((b, h, s, d), float("nan"), device="cuda", dtype=torch.bfloat16)
+    g = pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    Q, K, V = g.tensor_like(q), g.tensor_like(k), g.tensor_like(v)
+    O, _ = g.sdpa(q=Q, k=K, v=V, attn_scale=scale, use_causal_mask=True, generate_stats=False)
+    O.set_output(True).set_dim(o.size()).set_stride(o.stride())
+    g.validate()
+    g.build_operation_graph()
+    ref = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), is_causal=True, scale=scale)
+    return g, {Q: q, K: k, V: v, O: o}, o, ref
+
+
+def _nonpositive_scale_wrong(o, ref):
+    import torch
+
+    return (not bool(torch.isfinite(o).all())) or (o.float() - ref).abs().max().item() > 0.05
+
+
+@pytest.mark.parametrize("scale", [0.0, -0.1], ids=["zero", "negative"])
+def test_nonpositive_scale_graph_never_offers_the_native_engines_and_every_backend_plan_is_right(monkeypatch, scale):
+    _requires_nonpositive_scale_device()
+    import torch
+
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    g, pack, o, ref = _nonpositive_scale_graph(scale)
+    g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    excluded = _bg._nonpositive_scale_engine_guard(g, g._facts_for(graph_analyzer.analyze))
+    backend = [i for i, p in enumerate(g.plans) if not is_python_engine(p.engine_id)]
+    if excluded:
+        assert not {int(g.plans[i].engine_id) for i in backend} & set(excluded)
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="attn_scale <= 0"):
+            g.create_execution_plan(next(iter(excluded)), {})
+    assert backend, "the backend's other engines serve this graph"
+    for index in backend:
+        o.fill_(float("nan"))
+        _run_plan(g, pack, index)
+        assert not _nonpositive_scale_wrong(o, ref), g.get_plan_name_at_index(index)
+    del torch
+
+
+def test_nonpositive_scale_engine_guard_is_current(monkeypatch):
+    """Detector for NONPOSITIVE_SCALE_NAN_FIXED_IN: with the guard lifted, the installed backend's native engine plans run
+    the masked graph at attn_scale 0 and -0.1. While no fix version is recorded they must still be wrong (a right O
+    fails with the version to record); at or above a recorded version they must be right."""
+    _requires_nonpositive_scale_device()
+    import torch
+
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    recorded = _bg.NONPOSITIVE_SCALE_NAN_FIXED_IN
+    monkeypatch.setattr(_bg, "NONPOSITIVE_SCALE_NAN_FIXED_IN", 0)  # lift the guard
+    engines = _bg.NONPOSITIVE_SCALE_NAN_ENGINES[tuple(torch.cuda.get_device_capability())]
+    outcomes = []
+    for scale in (0.0, -0.1):
+        g, pack, o, ref = _nonpositive_scale_graph(scale)
+        g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+        for index in [i for i, p in enumerate(g.plans) if int(p.engine_id) in engines]:
+            o.fill_(float("nan"))
+            _run_plan(g, pack, index)
+            outcomes.append((scale, int(g.plans[index].engine_id), _nonpositive_scale_wrong(o, ref)))
+    if not outcomes:
+        pytest.skip(f"cuDNN {cudnn.backend_version()} offers none of engines {engines} for this graph")
+    wrong = [outcome for outcome in outcomes if outcome[2]]
+    if recorded is None:
+        assert len(wrong) == len(outcomes), (
+            f"cuDNN {cudnn.backend_version()} (scale, engine, wrong) {outcomes}: some native plans return the right O; narrow the "
+            f"guard to the wrong ones or record NONPOSITIVE_SCALE_NAN_FIXED_IN = {cudnn.backend_version()} in sdpa/fwd/backend_guard.py"
+        )
+    elif cudnn.backend_version() >= recorded:
+        assert not wrong, f"cuDNN {cudnn.backend_version()} (scale, engine, wrong) {outcomes} at or above the recorded fix {recorded}"

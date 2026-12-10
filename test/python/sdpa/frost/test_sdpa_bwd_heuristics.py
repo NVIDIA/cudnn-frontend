@@ -35,6 +35,8 @@ _OFFERED = {
     "sdpa_bwd_sm120": 20600,
     "sdpa_bwd_sm80": 20601,
     "sdpa_bwd_sm90": 20634,
+    "sdpa_bwd_sm90_f16_two_subgroup": 20639,
+    "sdpa_bwd_sm100_f16_two_subgroup": 20640,
     "sdpa_bwd_sm100": 20602,
     "sdpa_bwd_sm100_d512_role_split": 20626,
     "sdpa_bwd_sm100_d512_2x2": 20627,
@@ -45,6 +47,7 @@ _OFFERED = {
     "sdpa_bwd_sm107_fp8": 20605,
     "sdpa_bwd_sm107_mxfp8": 20606,
     "sdpa_bwd_sm107_d192": 20610,
+    "sdpa_bwd_sm107_d256_envelope": 20638,
     "sdpa_bwd_sm100_d256": 20607,
     "sdpa_bwd_sm107_d512": 20608,
     "sdpa_bwd_sm100_d128": 20609,
@@ -69,6 +72,19 @@ _OFFERED = {
 }
 
 
+# The SM80 two-subgroup body compiled for a later part: it lists after every row written for that part.
+_SM80_BODY_ROW = {(9, 0): 20639, (10, 0): 20640, (10, 3): 20640, (10, 7): 20640}
+
+
+def _own(plans, cc):
+    """``plans`` without the SM80 body's row of ``cc``, which may only be the last entry."""
+    row = _SM80_BODY_ROW.get(tuple(cc))
+    if plans and plans[-1].engine_id == row:
+        plans = plans[:-1]
+    assert row not in [p.engine_id for p in plans]
+    return plans
+
+
 def _facts(**over):
     base = dict(is_backward=True, b=2, h_q=8, h_kv=8, s_q=256, s_kv=256, d_qk=128, d_v=128, dtype=cudnn.data_type.HALF, causal=True, device_cc=(12, 0))
     base.update(over)
@@ -88,7 +104,7 @@ def test_sm120_row_lists_the_kernels_per_head_dim_default(d):
 
 def test_fixed_geometry_row_lists_no_knobs():
     # sm100 f16: the kernel takes no tile choice, so {} is the complete record.
-    plans = recommend("A", _facts(d_qk=512, d_v=512, device_cc=(10, 0)), _OFFERED)
+    plans = _own(recommend("A", _facts(d_qk=512, d_v=512, device_cc=(10, 0)), _OFFERED), (10, 0))
     assert [(p.engine_id, p.knobs) for p in plans] == [(20626, None), (20627, None)]
 
 
@@ -103,7 +119,7 @@ def test_listed_knobs_are_admissible_and_kind_does_not_matter():
         a = recommend("A", facts, _OFFERED)
         assert a and a == recommend("FALLBACK", facts, _OFFERED)
         for p in a:
-            spec = next(s for s in bwd_engines.ENGINE_SPECS if _OFFERED[s.name] == p.engine_id)
+            spec = next(s for s in bwd_engines.ENGINE_SPECS if _OFFERED.get(s.name) == p.engine_id)
             assert mismatch(spec.capabilities, facts, p.knobs) is None
 
 
@@ -135,7 +151,7 @@ def test_sm107_half_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
     d256 half graph lists exactly the 2x2-datapath row (slot 7 -> 20607, knobless too; the sm100 d512 row's envelope floor
     is exclusive at 256), on SM120 only that line's own fused continuum body (20618, with its tiles) lists."""
     assert any(s.name == "sdpa_bwd_sm107" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm107 is not registered (plan s7)"
-    plans = recommend("A", _facts(d_qk=256, d_v=256, dtype=cudnn.data_type.BFLOAT16, causal=False, device_cc=cc), _OFFERED)
+    plans = _own(recommend("A", _facts(d_qk=256, d_v=256, dtype=cudnn.data_type.BFLOAT16, causal=False, device_cc=cc), _OFFERED), cc)
     assert [p.engine_id for p in plans] == want
     assert all(p.knobs is None for p in plans if p.engine_id in (20632, 20607)), "the d256 half rows have no tile axis: {} is the complete record"
     assert all(p.mode is None and p.cpp_index is None for p in plans)
@@ -154,15 +170,15 @@ def test_sm100_d256_row_lists_one_knobless_entry_on_the_sm100_line(monkeypatch, 
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
     assert any(s.name == "sdpa_bwd_sm100_d256" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm100_d256 is not registered"
     facts = _facts(d_qk=256, d_v=256, h_kv=2, dtype=cudnn.data_type.BFLOAT16, causal=True, device_cc=cc)
-    plans = recommend("A", facts, _OFFERED)
+    plans = _own(recommend("A", facts, _OFFERED), cc)
     assert (20607 in [p.engine_id for p in plans]) == listed, plans
     assert all(p.knobs is None for p in plans if p.engine_id == 20607), "fixed geometry: {} is the complete record"
     if listed:
         assert [p.engine_id for p in plans] == [20607]
         assert 20607 not in [p.engine_id for p in recommend("A", _facts(d_qk=512, d_v=512, device_cc=cc), _OFFERED)]
         expected = [20630, 20628, 20629] if cc in ((10, 0), (10, 3)) else [20628]
-        assert [p.engine_id for p in recommend("A", _facts(d_qk=128, d_v=128, device_cc=cc), _OFFERED)] == expected + [20607]
-        assert recommend("A", _facts(d_qk=256, d_v=256, s_q=1, device_cc=cc), _OFFERED) == []
+        assert [p.engine_id for p in _own(recommend("A", _facts(d_qk=128, d_v=128, device_cc=cc), _OFFERED), cc)] == expected + [20607]
+        assert _own(recommend("A", _facts(d_qk=256, d_v=256, s_q=1, device_cc=cc), _OFFERED), cc) == []
 
 
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)], ids=["cc10.0", "cc10.3"])
@@ -174,14 +190,15 @@ def test_sm100_d256_row_lists_ahead_of_the_d192_half_row_on_dense_graphs(monkeyp
     base = dict(d_qk=192, d_v=128, h_q=16, h_kv=16, dtype=cudnn.data_type.BFLOAT16, device_cc=cc)
     thd = dict(thd=True, max_total_seq_len_q=2 * 256, max_total_seq_len_kv=2 * 256)
     for causal in (False, True):
-        assert [p.engine_id for p in recommend("A", _facts(**base, causal=causal), offered)] == [20607, 20612], causal
-        assert [p.engine_id for p in recommend("A", _facts(**base, causal=causal, **thd), offered)] == [20612, 20607], causal
+        assert [p.engine_id for p in _own(recommend("A", _facts(**base, causal=causal), offered), cc)] == [20607, 20612], causal
+        assert [p.engine_id for p in _own(recommend("A", _facts(**base, causal=causal, **thd), offered), cc)] == [20612, 20607], causal
 
 
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 6), (10, 7), (11, 0)], ids=["cc10.0", "cc10.3", "cc10.6", "cc10.7", "cc11.0"])
 def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
-    """Dense MHA offers recompute explicitly; grouped and THD retain the accumulation row. The D256 row's head-pair
-    envelope lists after them on its own line (cc 10.0-10.6 and Thor), and alone for a grouped FP16 graph."""
+    """Dense MHA offers recompute explicitly; grouped and THD retain the accumulation row. The D256 geometry's head-pair
+    envelope lists after them (the SM100 row on cc 10.0-10.6 and Thor, the cc 10.7 row on its own part), and alone for a
+    grouped FP16 graph."""
     from cudnn.sdpa.bwd.d128_contract import ACCUMULATION_CCS, PAIR_CCS
 
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
@@ -189,13 +206,13 @@ def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
     expected = [(20630, None), (20628, None)] if cc in ACCUMULATION_CCS else [(20628, None)]
     if cc in PAIR_CCS:
         expected.append((20629, None))
-    envelope = [(20607, None)] if cc != (10, 7) else []
-    assert [(p.engine_id, p.knobs) for p in recommend("A", facts, _OFFERED)] == expected + envelope
-    grouped = recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.BFLOAT16), _OFFERED)
+    envelope = [(20607, None)] if cc != (10, 7) else [(20638, None)]
+    assert [(p.engine_id, p.knobs) for p in _own(recommend("A", facts, _OFFERED), cc)] == expected + envelope
+    grouped = _own(recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.BFLOAT16), _OFFERED), cc)
     two_cta = [(20631, None)] if cc != (11, 0) else []  # the two-CTA accumulation row keeps its named parts (no Thor)
     assert [(p.engine_id, p.knobs) for p in grouped] == ([(20630, None)] + two_cta if cc in ACCUMULATION_CCS else []) + envelope
     assert ((10, 7) in ACCUMULATION_CCS) and ((10, 6) not in ACCUMULATION_CCS)  # the admitted parts are named, the envelope's hypothetical ccs are not
-    half_grouped = recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.HALF), _OFFERED)
+    half_grouped = _own(recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.HALF), _OFFERED), cc)
     assert [(p.engine_id, p.knobs) for p in half_grouped] == envelope
 
 
@@ -209,26 +226,57 @@ def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
         ((10, 0), 512, [20626, 20627]),
         ((10, 3), 512, [20626, 20627]),
         ((10, 7), 256, [20632]),
-        ((10, 7), 128, [20630, 20628, 20629]),  # accumulation default, explicit recompute, then the pair; never the d512 row
+        ((10, 7), 128, [20630, 20628, 20629, 20638]),  # accumulation default, explicit recompute, the pair, then the D256-geometry envelope; never the d512 row
         ((11, 0), 128, [20630, 20628, 20607]),  # Thor: the SM100 d128 rows (sm_extra), the cc 10.7 order, then the D256 row's envelope
         ((12, 0), 512, [20621]),  # SM120's two-subgroup body
+        ((9, 0), 512, []),  # no row written for cc 9.0 above D256
+        ((9, 0), 128, [20634]),  # the key-owner chain
     ],
-    ids=["sm107-d512", "sm110-d512", "sm107-d264", "sm107-d504", "sm100-d512", "sm103-d512", "sm107-d256", "sm107-d128", "sm110-d128", "sm120-d512"],
+    ids=[
+        "sm107-d512",
+        "sm110-d512",
+        "sm107-d264",
+        "sm107-d504",
+        "sm100-d512",
+        "sm103-d512",
+        "sm107-d256",
+        "sm107-d128",
+        "sm110-d128",
+        "sm120-d512",
+        "sm90-d512",
+        "sm90-d128",
+    ],
 )
 def test_sm107_d512_row_lists_one_knobless_entry_on_the_rubin_line(monkeypatch, cc, d, want):
     """The cc 10.7 d512 bf16 / fp16 backward row (slot 8 -> 20608) is fixed-geometry: on the Rubin line (cc 10.7-11.x) a
     d in (256, 512] graph lists exactly one entry with NO knobs (``{}`` is the complete record); the SM100 line keeps its
     explicit d512 owners (20626 then 20627); d = 256 on the Rubin line stays the d256 row's (20632: the envelope floor is exclusive at 256);
-    d = 128 on cc 10.7 lists accumulation, explicit recompute and the pair; past that range (cc 11.0) neither is listed,
-    on SM120 the native wide row lists its 16x16 tile pair."""
+    d = 128 on cc 10.7 lists accumulation, explicit recompute, the pair and last the D256-geometry envelope; past that range (cc 11.0) neither is listed,
+    on SM120 the native wide row lists its 16x16 tile pair. The SM80 body's trailing row of a part is set aside (``_own``)."""
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
     assert any(s.name == "sdpa_bwd_sm107_d512" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm107_d512 is not registered"
-    plans = recommend("A", _facts(d_qk=d, d_v=d, dtype=cudnn.data_type.BFLOAT16, causal=False, device_cc=cc), _OFFERED)
+    plans = _own(recommend("A", _facts(d_qk=d, d_v=d, dtype=cudnn.data_type.BFLOAT16, causal=False, device_cc=cc), _OFFERED), cc)
     assert [p.engine_id for p in plans] == want
     assert all(
         p.knobs is None for p in plans if p.engine_id in (20626, 20627, 20632, 20608)
     ), "the fixed-geometry rows have no tile axis: {} is the complete record"
     assert all(p.mode is None and p.cpp_index is None for p in plans)
+
+
+@pytest.mark.parametrize("cc", sorted(_SM80_BODY_ROW), ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
+def test_sm80_body_row_lists_last_on_later_parts(monkeypatch, cc):
+    """The SM80 two-subgroup body compiled for a later part lists once, after every row written for that part, with no
+    knobs, and alone where no such row serves the graph."""
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    row = _SM80_BODY_ROW[cc]
+    dense = dict(device_cc=cc, dtype=cudnn.data_type.BFLOAT16)
+    for over in (dict(), dict(d_qk=64, d_v=64), dict(d_qk=256, d_v=256), dict(d_qk=512, d_v=512), dict(d_qk=64, d_v=128), dict(d_qk=256, d_v=256, s_q=1)):
+        plans = recommend("A", _facts(**dense, **over), _OFFERED)
+        assert plans and (plans[-1].engine_id, plans[-1].knobs) == (row, None) and [p.engine_id for p in plans].count(row) == 1, (over, plans)
+    assert [p.engine_id for p in recommend("A", _facts(**dense, d_qk=576, d_v=512), _OFFERED)] == [row]
 
 
 @pytest.mark.parametrize("cc, want", [((10, 7), [20605]), ((10, 0), [20614]), ((10, 3), [20614]), ((12, 0), [20616])], ids=["sm107", "sm100", "sm103", "sm120"])

@@ -5,9 +5,13 @@
 # The parts the SM80 rows serve: the A100 the kernels were written for, and the GA10x / AD10x parts that run the same
 # sm_80 binaries under a smaller per-CTA shared-memory budget (the opt-in limits, bytes).
 SM80_ROW_PARTS = ((8, 0), (8, 6), (8, 9))
-# The parts the SM80 backward row serves itself; cc 8.9 backward has its own rows (``sdpa_bwd_sm89``).
-SM80_BACKWARD_PARTS = ((8, 0), (8, 6))
-SMEM_OPTIN_BYTES = {(8, 0): 166912, (8, 6): 101376, (8, 9): 101376}
+# The part the SM80 backward row serves itself, and the parts of the ``sdpa_bwd_sm89`` rows, which run the same body on
+# the tiles that fit the smaller budget.
+SM80_BACKWARD_PARTS = ((8, 0),)
+SM89_BACKWARD_PARTS = ((8, 6), (8, 9))
+SMEM_OPTIN_BYTES = {(8, 0): 166912, (8, 6): 101376, (8, 9): 101376, (12, 0): 101376, (12, 1): 101376}
+# Later parts whose own rows are followed by the SM80 forward bodies compiled for the part.
+SM80_FORWARD_LATER_PARTS = ((9, 0), (10, 0), (10, 3), (10, 7), (12, 0), (12, 1))
 
 
 def smem_budget_bytes(device_cc):
@@ -20,7 +24,8 @@ def part_mismatch(device_cc, what, parts=SM80_ROW_PARTS):
         return None
     major, minor = device_cc
     names = [f"SM{a}{b}" for a, b in parts]
-    return f"{what} requires {', '.join(names[:-1])} or {names[-1]}; found SM{major}{minor}"
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
+    return f"{what} requires {listed}; found SM{major}{minor}"
 
 
 def data_layout_mismatch(name, shape, stride, *, thd=False):
@@ -98,11 +103,12 @@ def graph_mismatch(facts, _version=None):
         )
         if reason is not None:
             return reason
-        budget = smem_budget_bytes(facts.device_cc) if facts.device_cc is not None and tuple(facts.device_cc) in SM80_BACKWARD_PARTS else None
-        if budget is not None:
-            from cudnn.sdpa.bwd.config_sm80 import backward_smem_mismatch
+        if facts.d_qk > 256 or facts.d_v > 256:
+            from cudnn.sdpa.bwd.sm120_wide_contract import WIDE_PARTS, declaration_mismatch
 
-            reason = backward_smem_mismatch(facts.d_qk, facts.d_v, budget)
+            if facts.device_cc is None or tuple(facts.device_cc) not in WIDE_PARTS:
+                return "SM80 wide backward requires cc 8.0, 8.6, 8.9, 9.0, 10.0, 10.3 or 10.7"
+            reason = declaration_mismatch(facts)
             if reason is not None:
                 return reason
         if facts.has_bias != facts.has_dbias:

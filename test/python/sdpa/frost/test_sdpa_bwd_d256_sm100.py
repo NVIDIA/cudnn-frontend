@@ -124,8 +124,8 @@ def test_capabilities_match_what_is_implemented():
     """The row claims exactly what the accept tests run; every deferral is pinned False with its reject test."""
     c = _spec().capabilities
     assert (c.sm_lo, c.sm_hi) == _SM_RANGE and c.sm_extra == frozenset({110}), "SM100 / SM103 (cc 10.0-10.6) plus Thor; the native Rubin row owns 107-109"
-    assert c.d == frozenset(range(8, 257, 8)) and not c.d_envelope and c.dqk_ge_dv
-    assert c.declaration_check is not None, "D256 and D192x128 natively, every other dense D_V <= D_QK <= 256 pair on the D256 geometry"
+    assert c.d == frozenset(range(8, 257, 8)) and not c.d_envelope and c.independent_head_dims
+    assert c.declaration_check is not None, "D256 and D192x128 natively, every other pair up to 256 on the D256 geometry"
     assert c.dtypes == frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16})
     assert not c.is_fp8 and not c.is_mxfp8 and c.out_dtypes == frozenset()
     assert c.causal and c.bottom_right and c.swa and c.gqa
@@ -228,10 +228,12 @@ def test_served_graph_passes_the_row_probe(monkeypatch, kw):
 
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
 def test_d256_half_graph_is_served_by_exactly_this_row_on_the_sm100_line(monkeypatch, cc):
-    """No other python row serves the bf16 d256 backward on cc 10.0 / 10.3 (the d512 row's envelope floor is exclusive at
-    256, the MXFP8 row is E4M3-only, the Rubin rows start at 107): the plan list offers this row and the backend's."""
-    assert _eligible(monkeypatch, cc=cc) == {_ENGINE}
-    assert _eligible(monkeypatch, cc=cc, use_causal_mask=True, hq=8, hkv=2) == {_ENGINE}
+    """No other row written for the part serves the bf16 d256 backward on cc 10.0 / 10.3 (the d512 row's envelope floor
+    is exclusive at 256, the MXFP8 row is E4M3-only, the SM107 rows start at cc 10.7): the plan list offers this row, the
+    SM80 body's trailing row and the backend's."""
+    ported = "sdpa_bwd_sm100_f16_two_subgroup"
+    assert _eligible(monkeypatch, cc=cc) == {_ENGINE, ported}
+    assert _eligible(monkeypatch, cc=cc, use_causal_mask=True, hq=8, hkv=2) == {_ENGINE, ported}
 
 
 @pytest.mark.parametrize("d", [60, 264, 512])
@@ -239,8 +241,9 @@ def test_reject_other_head_dims(monkeypatch, d):
     assert _decline_reason(monkeypatch, d=d) is not None
 
 
-def test_reject_a_value_head_wider_than_the_query_head(monkeypatch):
-    assert _decline_reason(monkeypatch, d=128, d_v=256) is not None
+def test_accept_a_value_head_wider_than_the_query_head(monkeypatch):
+    assert _decline_reason(monkeypatch, d=128, d_v=256) is None
+    assert _decline_reason(monkeypatch, d=8, d_v=64) is None
 
 
 def test_reject_gqa_ratio_not_integer(monkeypatch):
@@ -516,6 +519,16 @@ def test_head_major_ports(dt, d, d_v, hkv, ports):
     torch.cuda.synchronize()
     for name, got, ref in (("dQ", dq, dq_r), ("dK", dk, dk_r), ("dV", dv, dv_r)):
         _check(name, got, ref, dt)
+
+
+@requires_pre_rubin_blackwell
+@pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
+@pytest.mark.parametrize("d,d_v", [(64, 128), (8, 256), (72, 200)], ids=["d64x128", "d8x256", "d72x200"])
+def test_value_head_wider_than_the_query_head(monkeypatch, dt, d, d_v):
+    """The envelope computes on the (256, 256) geometry with the tensor maps at their real widths, in either order."""
+    from test_sdpa_bwd_d192_sm100 import check_backward_replay_and_rebind
+
+    check_backward_replay_and_rebind(monkeypatch, dt, 257, 385, 2, True, True, None, None, d=d, dv=d_v, deterministic=True, engine=_ENGINE)
 
 
 @requires_pre_rubin_blackwell

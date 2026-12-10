@@ -956,6 +956,44 @@ def test_sdpa_bwd_dsl_sm120_large_d_wrapper(mask: str, head_dim: int):
     torch.testing.assert_close(out["dv_tensor"].float(), dv_ref.float(), **tol)
 
 
+_MASKED_SCORE_CASES = [("causal_tl", 512, 512), ("causal_br", 192, 320), ("tail", 320, 320), ("swa", 512, 512), ("padded", 512, 512)]
+_MASKED_SCORE_IDS = ["causal", "causal-bottom-right", "partial-tail-tile", "left-window", "key-padding"]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "scale,head_dim,mask,s_q,s_kv",
+    [(-0.1, d, *case) for d in (64, 256) for case in _MASKED_SCORE_CASES] + [(0.0, d, *_MASKED_SCORE_CASES[i]) for d, i in ((64, 2), (256, 0), (256, 4))],
+    ids=[f"negative-d{d}-{name}" for d in (64, 256) for name in _MASKED_SCORE_IDS]
+    + [f"zero-d{d}-{_MASKED_SCORE_IDS[i]}" for d, i in ((64, 2), (256, 0), (256, 4))],
+)
+@torch_fork_set_rng(seed=13)
+def test_sdpa_bwd_dsl_sm120_nonpositive_scale(scale: float, head_dim: int, mask: str, s_q: int, s_kv: int):
+    """attn_scale <= 0 wherever a score is masked: the diagonal, a partial last key tile, a left window, key padding."""
+
+    _require_dsl()
+    from cudnn.sdpa.bwd.api_dsl import sdpa_bwd_wrapper_dsl_sm120
+
+    batch, heads, dtype = 2, 4, torch.float16
+    q = _bhsd(batch, heads, s_q, head_dim, dtype)
+    k = _bhsd(batch, heads, s_kv, head_dim, dtype)
+    v = _bhsd(batch, heads, s_kv, head_dim, dtype)
+    do = _bhsd(batch, heads, s_q, head_dim, dtype)
+    masks = dict(is_causal=mask in ("causal_tl", "causal_br", "swa"), causal_bottom_right=mask == "causal_br")
+    if mask == "swa":
+        masks["window_size_left"] = 64
+    kv_lens = [s_kv, s_kv - 193] if mask == "padded" else None
+    padding = ([s_q] * batch, kv_lens) if kv_lens is not None else None
+    o, stats, dq_ref, dk_ref, dv_ref, _ = _ref_bwd(q, k, v, do, scale=scale, padding=padding, **masks)
+    o = _bhsd(batch, heads, s_q, head_dim, dtype, empty=True).copy_(o)
+    seq_kv_lens = torch.tensor(kv_lens, dtype=torch.int32, device="cuda") if kv_lens is not None else None
+    out = sdpa_bwd_wrapper_dsl_sm120(q, k, v, o, do, stats, scale_softmax=scale, seq_kv_lens=seq_kv_lens, **masks)
+    tol = _tolerances(dtype)
+    for name, ref in (("dq_tensor", dq_ref), ("dk_tensor", dk_ref), ("dv_tensor", dv_ref)):
+        assert torch.isfinite(out[name]).all(), f"{name} has non-finite values"
+        torch.testing.assert_close(out[name].float(), ref.float(), **tol)
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("head_dim", [8, 40, 120])
 @pytest.mark.parametrize("is_causal", [False, True], ids=["dense", "causal"])
@@ -1512,22 +1550,14 @@ def test_sdpa_bwd_dsl_sm120_mla_deterministic_bitwise():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("head_dim,head_dim_v", [(64, 128), (8, 256), (40, 96), (128, 192)])
+@pytest.mark.parametrize("is_causal", [False, True], ids=["dense", "causal"])
 @torch_fork_set_rng(seed=57)
-def test_sdpa_bwd_dsl_sm120_rect_rejects_dv_gt_dqk():
-    """D_V > D_QK is out of the dqk_ge_dv envelope: the adapter rejects it."""
+def test_sdpa_bwd_dsl_sm120_value_head_wider_than_query_head(head_dim: int, head_dim_v: int, is_causal: bool):
+    """D_V > D_QK computes on the equal geometry of the value width, Q / K zero-filled up to it."""
 
-    _require_dsl()
-    from cudnn.sdpa.bwd.api_dsl import sdpa_bwd_wrapper_dsl_sm120
-
-    batch, heads, s, dtype = 2, 4, 256, torch.float16
-    q = _bhsd(batch, heads, s, 64, dtype)
-    k = _bhsd(batch, heads, s, 64, dtype)
-    v = _bhsd(batch, heads, s, 128, dtype)
-    do = _bhsd(batch, heads, s, 128, dtype)
-    o = torch.zeros_like(do)  # never consumed: check_support rejects first
-    stats = torch.zeros(batch, heads, s, 1, dtype=torch.float32, device="cuda")
-    with pytest.raises(ValueError, match="D_QK >= D_V"):
-        sdpa_bwd_wrapper_dsl_sm120(q, k, v, o, do, stats)
+    _run_case(head_dim=head_dim, head_dim_v=head_dim_v, is_causal=is_causal)
+    _run_case(head_dim=head_dim, head_dim_v=head_dim_v, is_causal=is_causal, h_q=4, h_kv=2, s_q=129, s_kv=513)
 
 
 @pytest.mark.L0

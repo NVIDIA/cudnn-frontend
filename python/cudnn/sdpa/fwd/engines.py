@@ -228,6 +228,9 @@ from cudnn.sdpa.fwd.config_sm120 import (
 _SM100 = "SdpaFwdDslSm100"
 _SM120 = "SdpaFwdDslSm120"
 _SM80 = "SdpaFwdDslSm80"
+_SM80_LATER_PARTS = "SdpaFwdDslSm80LaterParts"
+# The rows that lower straight onto the SM80 adapter: the SM80 row and the rows of the later parts that run its bodies.
+SM80_KERNEL_ROWS = frozenset({"sdpa_fwd_prefill_sm80", "sdpa_fwd_prefill_sm80_later_parts"})
 _SM90 = "SdpaFwdDslSm90"
 
 
@@ -5378,6 +5381,25 @@ def _sm80_spec() -> EngineSpec:
     )
 
 
+def _sm80_later_parts_spec() -> EngineSpec:
+    """The SM80 half bodies compiled for a later part: the SM80 row's contract and kernel rules (``sm_lo`` stays 80) on
+    cc 9.0, 10.0, 10.3, 10.7, 12.0 and 12.1, one row for the three bodies. It lists after every row written for the part."""
+    from cudnn.sdpa.native_sm80 import SM80_FORWARD_LATER_PARTS, graph_mismatch
+
+    def part_and_graph_mismatch(facts, version=None):
+        if facts.device_cc is None or tuple(facts.device_cc) not in SM80_FORWARD_LATER_PARTS:
+            return "sdpa_fwd_prefill_sm80_later_parts requires cc 9.0, 10.0, 10.3, 10.7, 12.0 or 12.1"
+        return graph_mismatch(facts, version)
+
+    capabilities = replace(
+        _sm80_spec().capabilities,
+        sm_extra=frozenset(major * 10 + minor for major, minor in SM80_FORWARD_LATER_PARTS),
+        delegated_exact=frozenset(),
+        declaration_check=part_and_graph_mismatch,
+    )
+    return EngineSpec(name="sdpa_fwd_prefill_sm80_later_parts", capabilities=capabilities, lower=partial(lower_dsl_prefill, api_type=_SM80_LATER_PARTS))
+
+
 def _sm80_explicit_spec(implementation: str, host_lower) -> EngineSpec:
     """An SM80 half body on the eight-aligned head dims its flavor envelopes cover; shared graph binding and launch."""
     legacy = _sm80_spec()
@@ -5914,7 +5936,7 @@ def lower_dsl_prefill(
     # The immutable implementation selection is attached before support or
     # compilation; the shared host code consumes it without choosing again.
     api._selected_kernel = selected_kernel
-    if facts.thd and lowering_row_name == "sdpa_fwd_prefill_sm80":
+    if facts.thd and lowering_row_name in SM80_KERNEL_ROWS:
         # Graph carriers expose raw storage; the declaration owns the sink's
         # head pitch, independently of the carrier's observed dimensions.
         api._thd_sink_stride = int(facts.sink_t.get_stride()[1]) if facts.has_sink else None
@@ -5924,7 +5946,7 @@ def lower_dsl_prefill(
             for i, t in enumerate((facts.q_t, facts.k_t, facts.v_t, facts.o_t, facts.stats_t))
         )
     api.check_support()  # raises ValueError / NotImplementedError if unsupported
-    if facts.thd and lowering_row_name == "sdpa_fwd_prefill_sm80":
+    if facts.thd and lowering_row_name in SM80_KERNEL_ROWS:
         # Variant-pack buffers may be flat or capacity-shaped; the graph's
         # Stats descriptor, rather than the carrier's shape, owns the packing.
         api._thd_lse_raw_storage = True
@@ -6926,6 +6948,7 @@ ENGINE_SPECS = (
     _sm80_d256_kv_prefetch_spec(),
     _sm80_wide_cooperative_spec(),
     *_sm90_specs(),
+    _sm80_later_parts_spec(),
 )
 
 __all__ = ["Capabilities", "EngineSpec", "ENGINE_SPECS", "SdpaFwdKnobs", "analyze_for", "build", "engine_name", "mismatch"]

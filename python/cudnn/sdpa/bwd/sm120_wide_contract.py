@@ -4,10 +4,16 @@
 
 from .d128_contract import validate_accumulation_scale
 
+SM80_WIDE_PARTS = ((8, 0), (8, 6), (8, 9))  # the SM80-family parts the wide body has run on
+SM90_WIDE_PARTS = ((9, 0),)
+SM100_WIDE_PARTS = ((10, 0), (10, 3), (10, 7))
+WIDE_PARTS = SM80_WIDE_PARTS + SM90_WIDE_PARTS + SM100_WIDE_PARTS
+WIDE576_DQK_MAX = 576  # the (576, 512) geometry serves 512 < D_QK <= 576
+
 
 def validate_bounds(batch, heads, kv_heads, sq, skv, dq, dv, cap_q, cap_kv, scale, thd, deterministic=False):
-    if not (256 < dq <= 512 and 0 < dv <= dq and dq % 8 == dv % 8 == 0):
-        raise ValueError("SM120 wide backward requires eight-aligned 256 < D_QK <= 512 and 0 < D_V <= D_QK")
+    if not (256 < dq <= WIDE576_DQK_MAX and 0 < dv <= min(dq, 512) and dq % 8 == dv % 8 == 0):
+        raise ValueError(f"SM120 wide backward requires eight-aligned 256 < D_QK <= {WIDE576_DQK_MAX} and 0 < D_V <= min(D_QK, 512)")
     if not (0 < batch <= 65535 and 0 < heads <= 65535 and kv_heads > 0 and heads % kv_heads == 0):
         raise ValueError("SM120 wide backward batch/head counts exceed grid limits or H_Q is not divisible by H_KV")
     if not (0 < sq <= 2**31 - 64 and 0 < skv <= 2**31 - 64 and batch * sq < 2**31 and batch * skv < 2**31):
@@ -15,7 +21,7 @@ def validate_bounds(batch, heads, kv_heads, sq, skv, dq, dv, cap_q, cap_kv, scal
     q_extent, kv_extent = (cap_q, cap_kv) if thd else (batch * sq, batch * skv)
     if q_extent is None or kv_extent is None or min(q_extent, kv_extent) <= 0:
         raise ValueError("SM120 wide backward requires positive token capacities")
-    if max(q_extent, kv_extent) * heads * 512 >= 2**31:
+    if max(q_extent, kv_extent) * heads * (512 if dq <= 512 else WIDE576_DQK_MAX) >= 2**31:
         raise ValueError("SM120 wide backward scratch exceeds the Int32 element launch range")
     if deterministic and batch * heads * 2 * ((sq + 15) // 16) >= 2**31:
         raise ValueError("SM120 wide backward deterministic relay exceeds the Int32 index range")
@@ -25,6 +31,11 @@ def validate_bounds(batch, heads, kv_heads, sq, skv, dq, dv, cap_q, cap_kv, scal
 def graph_mismatch(facts, version):
     if facts.device_cc not in ((12, 0), (12, 1)):
         return "SM120 wide backward requires cc 12.0 or 12.1"
+    return declaration_mismatch(facts)
+
+
+def declaration_mismatch(facts):
+    """The wide body's declaration bounds on any part that runs it."""
     if facts.has_bias or facts.has_dbias or facts.has_sink or facts.has_dsink:
         return "SM120 wide backward bias and sink operands are not yet qualified"
     try:

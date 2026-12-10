@@ -299,7 +299,12 @@ only the unused relay operand remains in the kernel ABI.
 - Dtypes: FP16 / BF16 (LSE fp32)
 - Head dims: 32/64/128/192/256 natively; any other multiple of 8 up to 256
   computes on the next supported size, in place through the TMA zero-fill
-  envelope. Rectangular `d_qk >= d_v` (MLA, e.g. 192/128) is supported.
+  envelope. Rectangular pairs are supported: `d_qk >= d_v` (MLA, e.g. 192/128) on its own geometry, and `d_v > d_qk`
+  on the equal geometry of the value width.
+  Graphs with `256 < d_qk <= 576` and `d_v <= min(d_qk, 512)`, dense or THD,
+  run the two-subgroup kernel on 16 x 16 tiles.
+- `attn_scale`: any finite value for `d_qk <= 256`, zero and negative
+  included; above 256 the scale must be positive.
 - Masks: none, causal (top-left or bottom-right), right-band-widened causal
   (`diagonal_band_right_bound` > 0, the causal diagonal shifted right by a
   compile-time R), sliding window (left-window offset, with or without
@@ -322,7 +327,10 @@ only the unused relay operand remains in the kernel ABI.
   requested. An fp32 `dBias` output is
   that accumulator itself (no extra workspace, no convert kernel); an
   io-dtype output adds the `dbias_cvt` cast.
-- THD (packed / ragged): exact D128 MHA only, on SM120 and SM121; not with deterministic mode, bottom-right causal, a sliding window, or an attention sink / dSink
+- THD (packed / ragged), on SM120 and SM121: eight-aligned `d_qk` and `d_v`
+  up to 256 in either order, GQA/MQA, causal in either alignment, and sliding
+  windows; not with deterministic mode, an attention sink / dSink, or a bias.
+  Above `d_qk` 256 a THD graph runs with or without deterministic mode.
 - No dropout / ALiBi / softcap
 - Workspace (carved from the caller's buffer): fp32 `delta` scratch, plus
   fp32 `dq_accum` and int32 relay-counter storage (non-deterministic and

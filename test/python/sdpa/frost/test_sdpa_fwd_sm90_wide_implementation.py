@@ -11,13 +11,13 @@ from cudnn.sdpa.fwd import engines, heuristics, placement
 from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract as d128
 from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import contract as wide
 from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
-from frost_test_utils import _SM, requires_dsl
+from frost_test_utils import _SM, SM80_BODY_TRAIL_ROWS, requires_dsl
 from determinism_utils import assert_bitwise, snapshot
 
 pytestmark = [pytest.mark.L0, requires_dsl]
 SPECS = {s.name: s for s in engines.ENGINE_SPECS}
 FAMILY = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd")
-OFFERED = FAMILY.offered_ids()
+OFFERED = {name: engine_id for name, engine_id in FAMILY.offered_ids().items() if name not in SM80_BODY_TRAIL_ROWS}
 
 
 def _facts(**over):

@@ -65,7 +65,9 @@ def test_dense_length_forms_keep_existing_owners(architecture, dtype, forms):
     if architecture in SM80_ROW_PARTS or not any(forms):
         assert ordinary <= candidate, f"cumulative lengths lost existing dense owners: {sorted(ordinary - candidate)}"
     else:
-        assert not candidate, "unimplemented dense CU readers must still decline"
+        from frost_test_utils import SM80_BODY_TRAIL_ROWS
+
+        assert not candidate - SM80_BODY_TRAIL_ROWS, "unimplemented dense CU readers must still decline"
 
 
 @pytest.mark.parametrize("forms", [(True, False), (False, True), (True, True)], ids=["cu-q", "cu-kv", "cu-both"])

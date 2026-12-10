@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM89 (Ada) native half backward: ``sdpa_bwd_sm89``, the SM80 mma.sync chain under the 99 KiB tile rule.
+"""Native half backward on cc 8.6 and cc 8.9: ``sdpa_bwd_sm89``, the SM80 mma.sync chain under the 99 KiB tile rule.
 
-The cuDNN backend serves Ada backward only up to D128, so above it this row is the only provider. The GPU cases
+The cuDNN backend serves backward on these parts only up to D128, so above it this row is the only provider. The GPU cases
 check every gradient against an FP64 reference; the declaration cases need no GPU.
 """
 
@@ -13,7 +13,7 @@ from frost_test_utils import _SM, requires_dsl
 
 ENGINE, ENGINE_ID = "sdpa_bwd_sm89", 20635
 D64_ENGINE, D64_ENGINE_ID = "sdpa_bwd_sm89_f16_d64", 20636
-_ON_SM89 = pytest.mark.skipif(_SM != 89, reason="requires SM89")
+_ON_SM89 = pytest.mark.skipif(_SM not in (86, 89), reason="requires cc 8.6 or cc 8.9")
 
 
 def _spec(name):
@@ -31,7 +31,7 @@ def test_rows_preserve_the_sm80_domain_with_fixed_ada_owners(name, engine_id):
     sm80, sm89 = _spec("sdpa_bwd_sm80").capabilities, _spec(name).capabilities
     assert (sm89.sm_lo, sm89.sm_hi) == (89, 89)
     ownership = {"sm_lo", "sm_hi", "sm_extra", "implementation", "select_implementation", "delegated"}
-    assert sm89.sm_extra == frozenset()
+    assert sm89.sm_extra == frozenset({86})
     assert {f: getattr(sm89, f) for f in sm89.__dataclass_fields__ if f not in ownership} == {
         f: getattr(sm80, f) for f in sm80.__dataclass_fields__ if f not in ownership
     }
@@ -276,8 +276,11 @@ def test_deterministic_replay_and_capture(dtype):
 @_ON_SM89
 @requires_dsl
 def test_default_plan_order(d, sq, skv, expected_first, monkeypatch):
-    """The backend declines D256; the fixed D64 owner leads only for qualifying squares."""
+    """The backend declines D256; on cc 8.9 the fixed D64 owner leads for qualifying squares."""
     import cudnn
+
+    if _SM == 86 and expected_first == D64_ENGINE:
+        expected_first = None  # the D64 owner's placement entries are cc 8.9 measurements
 
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
 

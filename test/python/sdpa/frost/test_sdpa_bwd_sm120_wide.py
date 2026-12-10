@@ -34,6 +34,11 @@ def test_native_wide_thd(dtype, dims, deterministic):
 def test_graph_wide_thd(dtype, deterministic, mask):
     from test_sdpa_bwd_thd_sm120 import _graph_case
 
+    check_graph_wide_thd(dtype, deterministic, mask, _graph_case)
+
+
+def check_graph_wide_thd(dtype, deterministic, mask, _graph_case):
+    """A packed D512 graph with head-major Stats on the caller's engine: FP64 gradients over two executions."""
     case = make_case(
         (33, 0, 17),
         (19, 49, 0),
@@ -60,6 +65,11 @@ def test_graph_wide_thd(dtype, deterministic, mask):
 @pytest.mark.parametrize("mask", ["full", "causal", "swa", "br_swa"])
 @pytest.mark.parametrize("padded", [False, True])
 def test_graph_wide_dense(dtype, deterministic, mask, padded):
+    check_graph_wide_dense(dtype, deterministic, mask, padded, "sdpa_bwd_sm120_f16_two_subgroup")
+
+
+def check_graph_wide_dense(dtype, deterministic, mask, padded, engine):
+    """A dense D512 graph on the caller's engine: strided storage, FP64 gradients and, under a deterministic request, replay bytes."""
     import cudnn
     from d128_thd_test_utils import reference_sequences, GRADS
     from frost_test_utils import select_engine
@@ -112,7 +122,7 @@ def test_graph_wide_dense(dtype, deterministic, mask, padded):
     graph.validate()
     graph.build_operation_graph()
     graph.create_execution_plans([cudnn.heur_mode.A])
-    select_engine(graph, "sdpa_bwd_sm120_f16_two_subgroup")
+    select_engine(graph, engine)
     graph.check_support()
     graph.build_plans()
     workspace = make_workspace(graph.get_workspace_size())
@@ -140,11 +150,17 @@ def test_graph_wide_dense(dtype, deterministic, mask, padded):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_deterministic_replay_batch_and_capture(dtype):
-    from d128_thd_test_utils import GRADS, copy_case_storage
-    from determinism_utils import assert_bitwise, assert_golden, assert_replays
     from test_sdpa_bwd_thd_sm120 import _graph_case
 
-    options = dict(heads=6, kv_heads=2, d_qk=512, d_v=512, dtype=dtype, causal=True, bottom_right=True, window_left=7, deterministic=True)
+    check_deterministic_replay_batch_and_capture(dtype, _graph_case, f"sdpa-sm120-wide-bwd-d512-gqa-swa-{dtype}")
+
+
+def check_deterministic_replay_batch_and_capture(dtype, _graph_case, golden, dims=(512, 512)):
+    """Replay, batch reordering and duplication, and changed-neighbor capture replay of the wide body on the caller's engine."""
+    from d128_thd_test_utils import GRADS, copy_case_storage
+    from determinism_utils import assert_bitwise, assert_golden, assert_replays
+
+    options = dict(heads=6, kv_heads=2, d_qk=dims[0], d_v=dims[1], dtype=dtype, causal=True, bottom_right=True, window_left=7, deterministic=True)
     target = make_case((17,), (19,), **options).sequences[0]
     neighbor = make_case((17,), (19,), seed=151, **options).sequences[0]
     changed_neighbor = make_case((17,), (19,), seed=153, **options).sequences[0]
@@ -182,7 +198,8 @@ def test_deterministic_replay_batch_and_capture(dtype):
             assert_bitwise(outputs(0), expected, "wide changed-neighbor replay")
             assert_bitwise(outputs(2), expected, "wide duplicate replay")
             capture.reset()
-    assert_golden(f"sdpa-sm120-wide-bwd-d512-gqa-swa-{dtype}", {r: target[r] for r in ("q", "k", "v", "o", "do", "stats")}, expected)
+    if golden is not None:
+        assert_golden(golden, {r: target[r] for r in ("q", "k", "v", "o", "do", "stats")}, expected)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

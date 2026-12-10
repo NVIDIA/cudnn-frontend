@@ -574,6 +574,13 @@ Backward (d512 stage 2):
 - SM80 THD compiles explicitly for `sm_80` (`test_graph_thd_targets_nonzero_ordinal_a100`). After compiling
   `score_sign`, launch with `config_sm80.kernel_scale`; zero is a logical zero scale
   (`test_graph_thd_nonpositive_scale_and_replay`).
+- A kernel that multiplies a masked score by a runtime scale fills the mask with the infinity that scale turns into
+  `-inf`, or masks after scaling: `-inf * negative` is `+inf` and `-inf * 0` is NaN. A zero scale needs a multiplier
+  that keeps the fill at `-inf` (the smallest positive normal) or a probability zeroed after the exponential. Run a
+  negative and a zero scale over every mask path (diagonal, window, padding, partial last key tile). Detector:
+  `test_sdpa_bwd_dsl_sm120_nonpositive_scale`. A
+  backend engine with this defect gets an engine guard and its re-measuring detector
+  (`NONPOSITIVE_SCALE_NAN_FIXED_IN` in `fwd/backend_guard.py` and `bwd/backend_guard.py`).
 - **SM120 shared-memory ownership.** A paged producer that zero-fills invalid rows does not also run compute-warp tail
   sanitation; one warp owns zero fill, then sync before PV. Per-thread `cp.async` publishes with
   `cp_async_mbarrier_arrive(noinc=True)`. Prefill keeps producer commit/wait-group completion (the K-only exception in

@@ -86,6 +86,8 @@ from cudnn.sdpa.bwd.kernels.sm120._common import (
 )
 from cudnn.sdpa.bwd.kernels.sm120.bprop_chain_f16 import SM120DetDqGemmKernel
 
+_MIN_NORMAL_F32 = 1.1754943508222875e-38
+
 # The FROST loader injects one immutable specialization before executing this
 # module. A direct import uses the dense FP16 defaults.
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
@@ -910,7 +912,14 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                     do_mask_window = kv_base < (q_block * Q_TILE + Q_TILE - 1 + diag_off - self.window_size_left)
                 if cutlass.const_expr(self.seq_kv_lens_present):
                     do_mask_pad = (kv_base + KV_TILE) > seqlen_kv
-                neg_inf = cutlass.Float32(float("-inf"))
+                # A masked score reaches exp2 as -inf: its fill is the infinity the scale multiplies into -inf. A zero
+                # scale multiplies by the smallest positive normal instead, which is absorbed by every live exponent.
+                masked = cutlass.Float32(float("-inf"))
+                score_scale = softmax_scale_log2
+                if softmax_scale_log2 < cutlass.Float32(0.0):
+                    masked = cutlass.Float32(float("inf"))
+                if softmax_scale_log2 == cutlass.Float32(0.0):
+                    score_scale = cutlass.Float32(_MIN_NORMAL_F32)
                 for row_blk in cutlass.range_constexpr(SDP_ROW_BLOCKS):
                     for col_frag in cutlass.range_constexpr(SDP_COL_FRAGS):
                         off = (row_blk * SDP_COL_FRAGS + col_frag) * 4
@@ -928,40 +937,40 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                                 hi0 = r0 + diag_off + self.right_slack
                                 hi8 = r8 + diag_off + self.right_slack
                                 if kv_a0 > hi0:
-                                    s0 = neg_inf
+                                    s0 = masked
                                 if kv_a1 > hi0:
-                                    s1 = neg_inf
+                                    s1 = masked
                                 if kv_a0 > hi8:
-                                    s2 = neg_inf
+                                    s2 = masked
                                 if kv_a1 > hi8:
-                                    s3 = neg_inf
+                                    s3 = masked
                         if cutlass.const_expr(self.window_size_left is not None):
                             if do_mask_window:
                                 lo0 = r0 + diag_off - self.window_size_left
                                 lo8 = r8 + diag_off - self.window_size_left
                                 if kv_a0 < lo0:
-                                    s0 = neg_inf
+                                    s0 = masked
                                 if kv_a1 < lo0:
-                                    s1 = neg_inf
+                                    s1 = masked
                                 if kv_a0 < lo8:
-                                    s2 = neg_inf
+                                    s2 = masked
                                 if kv_a1 < lo8:
-                                    s3 = neg_inf
+                                    s3 = masked
                         if cutlass.const_expr(self.seq_kv_lens_present):
                             if do_mask_pad:
                                 if kv_a0 >= seqlen_kv:
-                                    s0 = neg_inf
-                                    s2 = neg_inf
+                                    s0 = masked
+                                    s2 = masked
                                 if kv_a1 >= seqlen_kv:
-                                    s1 = neg_inf
-                                    s3 = neg_inf
+                                    s1 = masked
+                                    s3 = masked
                         if cutlass.const_expr(MASK_KV_GLOBAL):
                             if kv_a0 >= S_KV:
-                                s0 = neg_inf
-                                s2 = neg_inf
+                                s0 = masked
+                                s2 = masked
                             if kv_a1 >= S_KV:
-                                s1 = neg_inf
-                                s3 = neg_inf
+                                s1 = masked
+                                s3 = masked
                         lse0 = lse_r[row_blk * 2 + 0]
                         lse8 = lse_r[row_blk * 2 + 1]
                         if cutlass.const_expr(self.bias_present):
@@ -983,15 +992,15 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                             b01 = (bias_ptr + bias_row0 + bias_k1).load().to(cutlass.Float32) * cutlass.Float32(_LOG2E)
                             b80 = (bias_ptr + bias_row8 + bias_k0).load().to(cutlass.Float32) * cutlass.Float32(_LOG2E)
                             b81 = (bias_ptr + bias_row8 + bias_k1).load().to(cutlass.Float32) * cutlass.Float32(_LOG2E)
-                            p0 = cute.math.exp2(s0 * softmax_scale_log2 + b00 - lse0, fastmath=True)
-                            p1 = cute.math.exp2(s1 * softmax_scale_log2 + b01 - lse0, fastmath=True)
-                            p2 = cute.math.exp2(s2 * softmax_scale_log2 + b80 - lse8, fastmath=True)
-                            p3 = cute.math.exp2(s3 * softmax_scale_log2 + b81 - lse8, fastmath=True)
+                            p0 = cute.math.exp2(s0 * score_scale + b00 - lse0, fastmath=True)
+                            p1 = cute.math.exp2(s1 * score_scale + b01 - lse0, fastmath=True)
+                            p2 = cute.math.exp2(s2 * score_scale + b80 - lse8, fastmath=True)
+                            p3 = cute.math.exp2(s3 * score_scale + b81 - lse8, fastmath=True)
                         else:
-                            p0 = cute.math.exp2(s0 * softmax_scale_log2 - lse0, fastmath=True)
-                            p1 = cute.math.exp2(s1 * softmax_scale_log2 - lse0, fastmath=True)
-                            p2 = cute.math.exp2(s2 * softmax_scale_log2 - lse8, fastmath=True)
-                            p3 = cute.math.exp2(s3 * softmax_scale_log2 - lse8, fastmath=True)
+                            p0 = cute.math.exp2(s0 * score_scale - lse0, fastmath=True)
+                            p1 = cute.math.exp2(s1 * score_scale - lse0, fastmath=True)
+                            p2 = cute.math.exp2(s2 * score_scale - lse8, fastmath=True)
+                            p3 = cute.math.exp2(s3 * score_scale - lse8, fastmath=True)
                         acc_s[off + 0] = p0
                         acc_s[off + 1] = p1
                         acc_s[off + 2] = p2

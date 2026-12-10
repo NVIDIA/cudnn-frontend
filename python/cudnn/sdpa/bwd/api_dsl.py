@@ -266,10 +266,6 @@ class SdpaBwdDslSm120(SdpaBwdDsl):
             f"SM120 DSL SDPA backward requires H_q to be a multiple of H_kv (GQA / MQA); got H_q={h_q}, H_kv={h_kv}",
         )
         self._value_error_if(
-            d_v > d_qk,
-            f"SM120 DSL SDPA backward requires D_QK >= D_V (MLA-style rectangular head dims); got D_QK={d_qk}, D_V={d_v}",
-        )
-        self._value_error_if(
             d_qk % 8 != 0 or _sm120_padded_head_dim(int(d_qk)) is None,
             f"D_QK ({d_qk}) must be a multiple of 8 and <= {max(_SM120_SUPPORTED_HEAD_DIMS)}",
         )
@@ -1455,24 +1451,8 @@ class SdpaBwdDslSm80(SdpaBwdDsl):
                 deterministic=self.deterministic,
             ),
         )
-        if self._lse_stride is not None or self.thd:
+        if self._lse_stride is not None or self.thd or not self._d64_body:
             self._use_d64 = False  # preserve the dense, packed-Stats selection boundary
-        self._smem_levers = None
-        from cudnn.sdpa.native_sm80 import smem_budget_bytes
-
-        budget = smem_budget_bytes(self._device_cc)
-        if budget is not None and not self._use_d64 and "qo_stages" not in dict(getattr(self, "_native_template_overrides", ())):
-            from cudnn.sdpa.bwd.config_sm80 import default_levers, levers_within_budget, pipeline_smem_bytes
-
-            levers = levers_within_budget(self.flavor_d_qk, self.flavor_d_v, budget, has_rope=self._has_rope)
-            self._not_implemented_error_if(
-                levers is None,
-                f"SM80 backward at D_QK={self.flavor_d_qk}/D_V={self.flavor_d_v} needs "
-                f"{pipeline_smem_bytes(self.flavor_d_qk, self.flavor_d_v, 1, False, has_rope=self._has_rope)} bytes of shared memory per CTA; "
-                f"cc {self._device_cc[0]}.{self._device_cc[1]} provides {budget}",
-            )
-            if levers != default_levers(self.flavor_d_qk):
-                self._smem_levers = levers
         from .prepared_sm80 import native_decline_reason
 
         reason = native_decline_reason(self)
@@ -1490,6 +1470,7 @@ class SdpaBwdDslSm80(SdpaBwdDsl):
         self._value_error_if(reason is not None, f"{reason} on {device}")
 
     _native_flavor_dims = _SM80_BWD_FLAVOR_DIMS
+    _d64_body = True  # False on a row that owns the two-subgroup body alone
 
     def _check_native_tiles(self):
         self._value_error_if(self.tile_m is not None or self.tile_n is not None, "SM80 BPROP wires no tile knobs; tile_m/tile_n must be unset")
@@ -1531,7 +1512,6 @@ class SdpaBwdDslSm80(SdpaBwdDsl):
             deterministic=self.deterministic,
             thd_varlen=self.thd,
             sched_policy=sched,
-            **({"qo_stages": self._smem_levers[0], "dq_smem_coalesce": self._smem_levers[1]} if self._smem_levers else {}),
             **dict(getattr(self, "_native_template_overrides", ())),
         )
         # RoPE preconditions the old backward() asserted (the params validator

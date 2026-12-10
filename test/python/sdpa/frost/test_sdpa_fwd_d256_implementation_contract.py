@@ -123,7 +123,9 @@ def test_explicit_implementation_study_precedes_legacy_mapping(monkeypatch, name
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("sq", [1, 16, 128, 129, 512])
 def test_pilot_shortcut_covers_every_eligible_row(cc, sq):
-    offered = {s.name: i for i, s in enumerate(engines.ENGINE_SPECS)}
+    from frost_test_utils import SM80_BODY_TRAIL_ROWS
+
+    offered = {s.name: i for i, s in enumerate(engines.ENGINE_SPECS) if s.name not in SM80_BODY_TRAIL_ROWS}
     eligible = {s.name for _, s in heuristics._eligible(facts(device_cc=cc, s_q=sq), offered)}
     assert eligible and eligible <= {LOOKAHEAD, SWAP_AB}
 

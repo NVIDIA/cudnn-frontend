@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Native half backward for SM89 (Ada) on the SM80 mma.sync body.
+"""Native half backward for cc 8.6 and cc 8.9 on the SM80 mma.sync body.
 
-The SM80 kernels assume the A100's 164 KiB opt-in shared memory; an SM89 part
-offers 99 KiB per block. The body already carries the smaller-budget knobs the
+The SM80 kernels assume the A100's 164 KiB opt-in shared memory; a cc 8.6 or
+cc 8.9 part offers 99 KiB per block. The body already carries the smaller-budget knobs the
 SM120 packed adapter uses (one Q/dO stage, direct FP32 dQ atomics instead of the
 staged coalesced store), so this adapter only resolves the tile from the padded
 head dims through the same 99 KiB rule (``sm120_thd_contract.native_tiles``):
@@ -12,13 +12,16 @@ GQA, deterministic dQ, bias and sinks take the SM80 adapter's paths unchanged;
 every compile is native to the device the plan is built on.
 """
 
+from cudnn.sdpa.native_sm80 import SM89_BACKWARD_PARTS, part_mismatch
+
 from .api_dsl import SdpaBwdDslSm80, _sm80_bwd_pick_flavor
 from .sm120_thd_contract import native_tiles
 
 
 class SdpaBwdDslSm89(SdpaBwdDslSm80):
     def _check_native_device(self, capability, device):
-        self._not_implemented_error_if(capability != (8, 9), f"SdpaBwdDslSm89 requires SM89 (Ada); found SM{capability[0]}{capability[1]} on {device}")
+        reason = part_mismatch(capability, "SdpaBwdDslSm89", SM89_BACKWARD_PARTS)
+        self._not_implemented_error_if(reason is not None, f"{reason} on {device}")
 
     def _check_native_tiles(self):
         super()._check_native_tiles()  # the row exposes no tile knobs

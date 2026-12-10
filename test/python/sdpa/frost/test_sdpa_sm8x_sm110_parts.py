@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The SM80 rows on cc 8.6 / 8.9 (the shared-memory budget picks the tiles and levers) and Thor (cc 11.0) on the SM100-line rows."""
+"""The SM80 forward rows on cc 8.6 / 8.9 (the shared-memory budget picks the tiles), the SM89 backward rows on the same two
+parts, and Thor (cc 11.0) on the SM100-line rows."""
 
 import pytest
 
@@ -34,7 +35,11 @@ def _row(specs, name):
 
 def _family(specs, lo):
     """The half-precision rows of one arch line: the policy row and the explicit implementations it delegates to."""
-    return [s.capabilities for s in specs if s.capabilities.sm_lo == lo and not (s.capabilities.is_fp8 or s.capabilities.is_mxfp8)]
+    return [
+        s.capabilities
+        for s in specs
+        if s.capabilities.sm_lo == lo and not (s.capabilities.is_fp8 or s.capabilities.is_mxfp8) and s.name != "sdpa_fwd_prefill_sm80_later_parts"
+    ]
 
 
 def _served(rows, mismatch, facts):
@@ -45,8 +50,10 @@ def _served(rows, mismatch, facts):
 def test_part_table():
     assert native_sm80.part_mismatch((8, 0), "x") is None and native_sm80.part_mismatch((8, 6), "x") is None and native_sm80.part_mismatch((8, 9), "x") is None
     assert "found SM87" in native_sm80.part_mismatch((8, 7), "x") and "found SM90" in native_sm80.part_mismatch((9, 0), "x")
-    assert native_sm80.part_mismatch((8, 6), "x", native_sm80.SM80_BACKWARD_PARTS) is None
-    assert "requires SM80 or SM86; found SM89" in native_sm80.part_mismatch((8, 9), "x", native_sm80.SM80_BACKWARD_PARTS)
+    assert native_sm80.part_mismatch((8, 0), "x", native_sm80.SM80_BACKWARD_PARTS) is None
+    assert "requires SM80; found SM86" in native_sm80.part_mismatch((8, 6), "x", native_sm80.SM80_BACKWARD_PARTS)
+    assert all(native_sm80.part_mismatch(cc, "x", native_sm80.SM89_BACKWARD_PARTS) is None for cc in ((8, 6), (8, 9)))
+    assert "requires SM86 or SM89; found SM80" in native_sm80.part_mismatch((8, 0), "x", native_sm80.SM89_BACKWARD_PARTS)
     assert native_sm80.smem_budget_bytes((8, 0)) == A100 and native_sm80.smem_budget_bytes((8, 6)) == GA10X and native_sm80.smem_budget_bytes((9, 0)) is None
 
 
@@ -69,18 +76,8 @@ def test_prefill_smem_model(dims, tile, fits_ga10x):
     assert used <= A100 and (used <= GA10X) == fits_ga10x, used
 
 
-def test_backward_smem_model_and_levers():
+def test_backward_levers():
     assert bwd_config.d64_smem_bytes() <= GA10X
-    assert bwd_config.envelope_dims(100, 100) == (128, 128) and bwd_config.envelope_dims(160, 128) == (192, 128) and bwd_config.envelope_dims(600, 600) is None
-    for dims in ((64, 64), (128, 128), (192, 128), (256, 256)):
-        assert bwd_config.levers_within_budget(*dims, A100) == bwd_config.default_levers(dims[0]), dims
-    assert bwd_config.levers_within_budget(64, 64, GA10X) == bwd_config.default_levers(64)
-    assert bwd_config.levers_within_budget(128, 128, GA10X) == (1, False)
-    assert bwd_config.levers_within_budget(128, 128, GA10X, has_rope=True) is None
-    assert bwd_config.levers_within_budget(192, 128, GA10X) is None and bwd_config.levers_within_budget(256, 256, GA10X) is None
-    assert bwd_config.backward_smem_mismatch(128, 128, GA10X) is None
-    assert "D_QK=192/D_V=128" in bwd_config.backward_smem_mismatch(160, 128, GA10X)
-    assert bwd_config.backward_smem_mismatch(256, 256, A100) is None
     params = bwd_config.bwd_params_for_flavor("llama", d_qk=128, d_v=128)
     assert bwd_config.resolved_levers(params) == (2, True)
     assert bwd_config.resolved_levers(bwd_config.bwd_params_for_flavor("llama", d_qk=128, d_v=128, qo_stages=1, dq_smem_coalesce=False)) == (1, False)
@@ -88,34 +85,41 @@ def test_backward_smem_model_and_levers():
 
 def test_sm80_rows_admit_the_named_parts_only():
     fwd, bwd = _family(fwd_engines.ENGINE_SPECS, 80), _family(bwd_engines.ENGINE_SPECS, 80)
-    assert fwd and bwd and all(c.sm_extra == frozenset({86, 89}) for c in fwd) and all(c.sm_extra == frozenset({86}) for c in bwd)
+    assert fwd and bwd and all(c.sm_extra == frozenset({86, 89}) for c in fwd) and all(c.sm_extra == frozenset() for c in bwd)
     for cc in ((8, 0), (8, 6), (8, 9)):
         assert _served(fwd, fwd_engines.mismatch, _fwd_facts(device_cc=cc)), cc
-    for cc in ((8, 0), (8, 6)):
-        assert _served(bwd, bwd_engines.mismatch, _bwd_facts(device_cc=cc)), cc
+    assert _served(bwd, bwd_engines.mismatch, _bwd_facts(device_cc=(8, 0)))
     assert "SM80-80 or SM86 or SM89" in fwd_engines.mismatch(_row(fwd_engines.ENGINE_SPECS, "sdpa_fwd_prefill_sm80"), _fwd_facts(device_cc=(8, 7)))
-    assert "SM80-80 or SM86" in bwd_engines.mismatch(_row(bwd_engines.ENGINE_SPECS, "sdpa_bwd_sm80"), _bwd_facts(device_cc=(9, 0)))
     assert all("SM8" in fwd_engines.mismatch(c, _fwd_facts(device_cc=(8, 7))) for c in fwd)
-    assert all("SM8" in bwd_engines.mismatch(c, _bwd_facts(device_cc=(9, 0))) for c in bwd)
-    assert all("SM8" in bwd_engines.mismatch(c, _bwd_facts(device_cc=(8, 9))) for c in bwd)
+    for cc in ((8, 6), (8, 9), (9, 0)):
+        assert all(bwd_engines.mismatch(c, _bwd_facts(device_cc=cc)).startswith("requires SM80-80;") for c in bwd), cc
     ada = [_row(bwd_engines.ENGINE_SPECS, n) for n in ("sdpa_bwd_sm89", "sdpa_bwd_sm89_f16_d64")]
-    assert all(c.sm_extra == frozenset() for c in ada)
-    assert _served(ada, bwd_engines.mismatch, _bwd_facts(device_cc=(8, 9)))
-    assert all("SM89" in bwd_engines.mismatch(c, _bwd_facts(device_cc=(8, 6))) for c in ada)
+    assert all(c.sm_extra == frozenset({86}) for c in ada)
+    for cc in ((8, 6), (8, 9)):
+        assert _served(ada, bwd_engines.mismatch, _bwd_facts(device_cc=cc)), cc
+    for cc in ((8, 0), (8, 7), (9, 0)):
+        assert all(bwd_engines.mismatch(c, _bwd_facts(device_cc=cc)).startswith("requires SM89-89 or SM86;") for c in ada), cc
 
 
-def test_sm80_backward_rows_decline_the_envelopes_that_cannot_fit():
+def test_sm80_forward_bodies_admit_the_named_later_parts_only():
+    """The later-parts row runs the SM80 forward bodies on cc 9.0, 10.0, 10.3, 10.7, 12.0 and 12.1, and nowhere else."""
+    row = _row(fwd_engines.ENGINE_SPECS, "sdpa_fwd_prefill_sm80_later_parts")
+    assert row.sm_lo == 80 and row.sm_extra == frozenset({90, 100, 103, 107, 120, 121})
+    for cc in native_sm80.SM80_FORWARD_LATER_PARTS:
+        assert fwd_engines.mismatch(row, _fwd_facts(device_cc=cc)) is None, cc
+    assert "requires cc 9.0" in fwd_engines.mismatch(row, _fwd_facts(device_cc=(8, 0)))
+    for cc in ((8, 6), (8, 9), (10, 6), (11, 0), (12, 2)):
+        assert fwd_engines.mismatch(row, _fwd_facts(device_cc=cc)) is not None, cc
+
+
+def test_backward_rows_serve_every_envelope_on_their_parts():
+    """cc 8.0 on the SM80 rows; cc 8.6 and cc 8.9 on the SM89 rows, the wide pairs included."""
     bwd = _family(bwd_engines.ENGINE_SPECS, 80)
-    cc = (8, 6)
-    assert _served(bwd, bwd_engines.mismatch, _bwd_facts(device_cc=cc, d_qk=64, d_v=64))
-    assert _served(bwd, bwd_engines.mismatch, _bwd_facts(device_cc=cc))
-    for d_qk, d_v in ((192, 128), (256, 256)):
-        reasons = [bwd_engines.mismatch(c, _bwd_facts(device_cc=cc, d_qk=d_qk, d_v=d_v)) for c in bwd]
-        assert all(reasons) and any("shared memory" in r for r in reasons), reasons
-    assert _served(bwd, bwd_engines.mismatch, _bwd_facts(device_cc=(8, 0), d_qk=256, d_v=256))
-    ada = _row(bwd_engines.ENGINE_SPECS, "sdpa_bwd_sm89")
-    for d_qk, d_v in ((128, 128), (192, 128), (256, 256)):
-        assert bwd_engines.mismatch(ada, _bwd_facts(device_cc=(8, 9), d_qk=d_qk, d_v=d_v)) is None, (d_qk, d_v)
+    ada = [_row(bwd_engines.ENGINE_SPECS, n) for n in ("sdpa_bwd_sm89", "sdpa_bwd_sm89_f16_d64")]
+    for rows, parts in ((bwd, ((8, 0),)), (ada, ((8, 6), (8, 9)))):
+        for cc in parts:
+            for d_qk, d_v in ((64, 64), (128, 128), (192, 128), (256, 256), (512, 512), (576, 512)):
+                assert _served(rows, bwd_engines.mismatch, _bwd_facts(device_cc=cc, d_qk=d_qk, d_v=d_v)), (cc, d_qk, d_v)
 
 
 def test_thor_rides_the_sm100_rows():
@@ -188,7 +192,7 @@ def test_sm120_backward_check_support_records_the_part(monkeypatch, module, name
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (12, 0))
     api = _thd_api(case_kwargs, getattr(importlib.import_module(module), name))
     assert api.check_support() is True
-    assert api._device_cc == (12, 0) and api._smem_levers is None
+    assert api._device_cc == (12, 0)
 
 
 def test_d192_thd_backward_requires_the_dsl_target(monkeypatch):
@@ -220,6 +224,23 @@ def _dense_bwd_api(api_type, *, d_qk, d_v, b=2, h=4, s=512):
         dtype=torch.float32, shape=(b, h, s, 1), stride=(h * s, s, 1, 1), stride_order=(3, 2, 1, 0), device=torch.device("cuda"), name="stats"
     )
     return api_type(**samples, is_causal=True, scale_softmax=d_qk**-0.5)
+
+
+@pytest.mark.parametrize("cc", [(8, 6), (8, 9)])
+def test_sm89_backward_adapter_checks_the_part_and_the_budget(monkeypatch, cc):
+    """cc 8.6 and cc 8.9 take the tile rule's tiles with one Q / dO stage and no dQ staging; other parts are declined by name."""
+    from cudnn.sdpa.bwd.api_dsl_sm89 import SdpaBwdDslSm89
+
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: cc)
+    for d, tile in ((128, 64), (256, 32)):
+        api = _dense_bwd_api(SdpaBwdDslSm89, d_qk=d, d_v=d)
+        assert api.check_support() is True
+        fixed = dict(api._native_template_overrides)
+        assert (fixed["tile_q"], fixed["tile_kv"], fixed["qo_stages"], fixed["dq_smem_coalesce"]) == (tile, tile, 1, False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (8, 0))
+    with pytest.raises(NotImplementedError, match="SM86 or SM89"):
+        _dense_bwd_api(SdpaBwdDslSm89, d_qk=128, d_v=128).check_support()
 
 
 def test_dense_d192_backward_admits_thor(monkeypatch):

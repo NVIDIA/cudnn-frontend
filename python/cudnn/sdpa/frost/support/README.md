@@ -13,11 +13,11 @@ features.** It means this new reference has not yet been checked for that scope.
 
 | Architecture | Current reference | Documentation coverage |
 |---|---|---|
-| SM80 (cc 8.0; cc 8.6 within the shared-memory budget; cc 8.9 forward) | [SM80 support](sm80.md) | FP16/BF16 forward and backward implementation identities and the cc 8.6 / 8.9 shared-memory budget documented; full backward feature reference pending |
-| SM89 (cc 8.9) | [SM89 support](sm89.md) | FP16/BF16 backward fixed-body identities and inherited feature scope documented; forward served by the SM80 rows |
-| SM90 (cc 9.0) | [SM90 support](sm90.md) | Forward and the FP16/BF16 D64/D128/D192-V128/D256 backward chain documented |
-| SM100 / SM103 (cc 10.0 / 10.3) and Thor (SM110, cc 11.0) | [SM100 / SM103 support](sm100.md) | Thor admission, forward and FP16/BF16 D64/D128 recompute/pair/accumulation, D192/V128 accumulation, D192/V128–D256 two-by-two and D264–D512 half backward documented, plus D256 per-tensor FP8 backward on SM100/SM103; other backward paths pending migration |
-| SM107 (cc 10.7) | [SM107 support](sm107.md) | Forward, shared D64/D128 recompute and D128 accumulation, native D192/V128, D256 and D264–D512 half backward, plus native per-tensor FP8 and MXFP8 backward documented; shared quantized feature reference pending |
+| SM80 (cc 8.0; cc 8.6 and cc 8.9 forward) | [SM80 support](sm80.md) | FP16/BF16 forward and backward implementation identities, the cc 8.6 / 8.9 shared-memory budget and the D264–D576 wide backward on cc 8.0 documented; full backward feature reference pending |
+| SM89 (cc 8.9; cc 8.6 backward) | [SM89 support](sm89.md) | FP16/BF16 backward fixed-body identities, inherited feature scope and the D264–D576 wide backward documented; forward served by the SM80 rows |
+| SM90 (cc 9.0) | [SM90 support](sm90.md) | Forward, the FP16/BF16 D64/D128/D192-V128/D256 backward chain and the two-subgroup backward through D576 documented |
+| SM100 / SM103 (cc 10.0 / 10.3) and Thor (SM110, cc 11.0) | [SM100 / SM103 support](sm100.md) | Thor admission, forward and FP16/BF16 D64/D128 recompute/pair/accumulation, D192/V128 accumulation, D192/V128–D256 two-by-two, D264–D512 and D520–D576 half backward documented, plus D256 per-tensor FP8 backward on SM100/SM103; other backward paths pending migration |
+| SM107 (cc 10.7) | [SM107 support](sm107.md) | Forward, shared D64/D128 recompute and D128 accumulation, native D192/V128, D256 and D264–D512 half backward, the shared D520–D576 row, the D256-geometry head-pair envelope, plus native per-tensor FP8 and MXFP8 backward documented; shared quantized feature reference pending |
 | SM120 / SM121 (cc 12.0, 12.1) | [SM120 support](sm120.md) | Forward and backward implementation identities documented; full backward feature reference pending |
 
 For a pending section, consult the registered [forward](../../fwd/engines.py) and

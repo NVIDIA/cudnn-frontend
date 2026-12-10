@@ -42,7 +42,7 @@ import torch.nn.functional as F  # noqa: E402
 
 import cudnn.torch as provider  # noqa: E402
 from cudnn.torch import sdpa_provider  # noqa: E402
-from sdpa.torch._provider_test_utils import assert_public_rejection, cudnn_rejection_reasons, provider_varlen  # noqa: E402
+from sdpa.torch._provider_test_utils import assert_public_rejection, cudnn_rejection_reasons, error_beyond_tolerance, provider_varlen  # noqa: E402
 
 # Public calls follow the installed Torch selector. The separate operator
 # parameter keeps FE numerical coverage on architectures/GQA/windows that
@@ -176,6 +176,78 @@ def test_attn_mask_without_a_python_plan_runs_the_cpp_worker(monkeypatch):
 
 
 @pytest.mark.L0
+def test_worker_failure_is_recorded_per_configuration(monkeypatch):
+    """A configuration the C++ worker raised on is not sent again; another configuration and an out-of-memory error are."""
+    monkeypatch.setattr(sdpa_provider, "_worker_failures", {})
+    entered = []
+
+    def failing(kind):
+        def call():
+            entered.append(kind)
+            raise kind("worker says no")
+
+        return call
+
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="worker says no"):
+            sdpa_provider._worker("bwd", ("a",), failing(RuntimeError))
+    assert entered == [RuntimeError]
+    with pytest.raises(RuntimeError, match="worker says no"):
+        sdpa_provider._worker("bwd", ("b",), failing(RuntimeError))
+    with pytest.raises(RuntimeError, match="worker says no"):
+        sdpa_provider._worker("fwd", ("a",), failing(RuntimeError))
+    assert len(entered) == 3
+    for _ in range(2):
+        with pytest.raises(torch.OutOfMemoryError):
+            sdpa_provider._worker("fwd", ("c",), failing(torch.OutOfMemoryError))
+    assert entered[3:] == [torch.OutOfMemoryError] * 2
+    assert sdpa_provider._worker("fwd", ("d",), lambda: 7) == 7
+
+
+_UNBUILDABLE_BIAS_CHILD = """
+import faulthandler, sys
+faulthandler.enable()
+import torch
+import cudnn
+import cudnn.torch as provider
+from cudnn.torch import sdpa_provider
+
+assert cudnn.__file__ == sys.argv[1], cudnn.__file__
+overrides = provider.install_sdpa_overrides()  # kept: the registrations live as long as the handle
+B, H, S, D = 2, 4, 64, 100  # a head dim no cuDNN plan serves, with an attention bias
+gen = torch.Generator().manual_seed(0)
+q, k, v, o = (torch.randn(B, H, S, D, generator=gen).to("cuda", torch.bfloat16) for _ in range(4))
+bias = torch.randn(B, 1, S, S, generator=gen).to("cuda", torch.bfloat16)
+lse = torch.randn(B, H, S, 1, generator=gen).to("cuda")
+zero = torch.zeros((), dtype=torch.long, device="cuda")
+calls = {
+    "fwd": lambda: torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, bias, True, 0.0, False, False),
+    "bwd": lambda: torch.ops.aten._scaled_dot_product_cudnn_attention_backward(o, q, k, v, o, lse, zero, zero, bias, None, None, S, S, 0.0, False),
+}
+for name, call in calls.items():
+    messages = []
+    for _ in range(3):
+        try:
+            call()
+        except RuntimeError as error:
+            messages.append(str(error))
+    assert len(messages) == 3 and len(set(messages)) == 1, (name, messages)
+assert sdpa_provider.calls["fwd_cpp"] == 3 and sdpa_provider.calls["bwd_cpp"] == 3, sdpa_provider.calls
+print("EVERY_CALL_RAISED")
+"""
+
+
+@pytest.mark.L0
+def test_unbuildable_bias_configuration_raises_on_every_call():
+    """An attention bias no plan serves: the second and third identical calls raise as the first did, forward and backward."""
+    import subprocess
+    import sys
+
+    result = subprocess.run([sys.executable, "-c", _UNBUILDABLE_BIAS_CHILD, cudnn.__file__], capture_output=True, text=True, timeout=600)
+    assert result.returncode == 0 and "EVERY_CALL_RAISED" in result.stdout, f"rc={result.returncode}\n{result.stdout[-1500:]}\n{result.stderr[-3000:]}"
+
+
+@pytest.mark.L0
 def test_per_key_mask_detection():
     keep = torch.ones(2, 1, 1, 64, dtype=torch.bool, device="cuda")
     for mask, batches in ((keep.expand(2, 4, 32, 64), 2), (keep[:1].expand(2, 1, 32, 64), 1), (keep.expand(2, 1, 1, 64), 2)):
@@ -186,7 +258,8 @@ def test_per_key_mask_detection():
 
 
 def ref_varlen(q, k, v, cu_q, cu_kv, is_causal, window_left=-1, window_right=-1):
-    """Per-sequence fp32 dense reference; returns (out, q_ref, k_ref, v_ref)."""
+    """Per-sequence fp32 dense reference; returns (out, q_ref, k_ref, v_ref). The diagonal of a causal or windowed
+    mask ends at the last query and the last key of each sequence, where Flash anchors it."""
     qr, kr, vr = (t.detach().float().requires_grad_(True) for t in (q, k, v))
     Hq, Hkv = q.shape[1], k.shape[1]
     outs = []
@@ -201,7 +274,7 @@ def ref_varlen(q, k, v, cu_q, cu_kv, is_causal, window_left=-1, window_right=-1)
             vi = vi.repeat_interleave(Hq // Hkv, dim=1)
         s = torch.einsum("bhqd,bhkd->bhqk", qi, ki) * q.shape[-1] ** -0.5
         Sq, Skv = qi.shape[2], ki.shape[2]
-        ii = torch.arange(Sq, device=q.device).view(-1, 1)
+        ii = torch.arange(Sq, device=q.device).view(-1, 1) + (Skv - Sq)
         jj = torch.arange(Skv, device=q.device).view(1, -1)
         mask = torch.zeros(Sq, Skv, dtype=torch.bool, device=q.device)
         if is_causal:
@@ -281,23 +354,41 @@ def test_varlen_attn(Hq, Hkv, D, lens, window, enable_gqa, kv_packed, entrypoint
     ref.backward(grad.float())
     if kv_packed:
         kv_grad = torch.stack([kr.grad, vr.grad], dim=1)
-        dk_err = dv_err = (kv.grad.float() - kv_grad).abs().max().item()
+        pairs = {"dk": (kv.grad, kv_grad), "dv": (kv.grad, kv_grad)}
     else:
-        dk_err = (k.grad.float() - kr.grad).abs().max().item()
-        dv_err = (v.grad.float() - vr.grad).abs().max().item()
+        pairs = {"dk": (k.grad, kr.grad), "dv": (v.grad, vr.grad)}
+    pairs.update(o=(out, ref), dq=(q.grad, qr.grad))
 
     # dk/dv accumulate Hq/Hkv gradient groups in bf16 — error grows ~sqrt(group)
     # (stock flash shows the same inflation on GQA).
     group = Hq // Hkv
     tol = {"o": 2.5e-2, "dq": 2.5e-2, "dk": 2.5e-2 * group**0.5, "dv": 2.5e-2 * group**0.5}
-    errs = {
-        "o": (out.float() - ref).abs().max().item(),
-        "dq": (q.grad.float() - qr.grad).abs().max().item(),
-        "dk": dk_err,
-        "dv": dv_err,
-    }
-    for name, e in errs.items():
-        assert e < tol[name], f"{name}: err {e:.4f} tol {tol[name]:.4f}"
+    for name, (got, want) in pairs.items():
+        excess, worst = error_beyond_tolerance(got, want, tol[name])
+        assert excess < 0, f"{name}: err {worst:.4f} tol {tol[name]:.4f}"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("window", [(-1, 0), (64, 0), (32, 16)], ids=["causal", "window-64", "window-asymmetric"])
+def test_varlen_diagonal_ends_at_the_last_query_and_key(window):
+    """Sequences with fewer queries than keys: forward and gradients follow the mask anchored at each sequence's end."""
+    torch.manual_seed(0)
+    lens_q, lens_k = [200, 77, 129], [333, 300, 129]
+    cu_q, cu_k = (torch.nn.functional.pad(torch.tensor(n, device="cuda").cumsum(0), (1, 0)).to(torch.int32) for n in (lens_q, lens_k))
+    q = torch.randn(sum(lens_q), 8, 128, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    k = torch.randn(sum(lens_k), 8, 128, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    v = torch.randn(sum(lens_k), 8, 128, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    fwd0, bwd0 = provider.calls["fwd"], provider.calls["bwd"]
+    with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+        out, _ = provider_varlen(q, k, v, cu_q, cu_k, max(lens_q), max(lens_k), window)
+    grad = torch.randn_like(out)
+    out.backward(grad)
+    assert provider.calls["fwd"] == fwd0 + 1 and provider.calls["bwd"] == bwd0 + 1, "provider did not intercept"
+    ref, qr, kr, vr = ref_varlen(q, k, v, cu_q, cu_k, window[1] == 0, window[0], window[1])
+    ref.backward(grad.float())
+    for name, got, want in (("o", out, ref), ("dq", q.grad, qr.grad), ("dk", k.grad, kr.grad), ("dv", v.grad, vr.grad)):
+        error = (got.float() - want).abs().max().item()
+        assert error < 2.5e-2, f"{name}: err {error:.4f}"
 
 
 @pytest.mark.L0

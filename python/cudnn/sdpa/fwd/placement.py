@@ -1088,6 +1088,7 @@ TRAIL_ONLY_ROWS = frozenset(
         "sdpa_fwd_sm80_f16_k_prefetch",
         "sdpa_fwd_sm80_d256_kv_prefetch",
         "sdpa_fwd_sm80_wide_cooperative",
+        "sdpa_fwd_prefill_sm80_later_parts",
         "sdpa_fwd_sm100_d256_mxfp8_single_q",
         "sdpa_fwd_sm100_d128_mxfp8_multi_q",
         "sdpa_fwd_sm100_d192_mxfp8_multi_q",

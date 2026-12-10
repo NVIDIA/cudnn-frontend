@@ -14,7 +14,7 @@ D = 128
 SCALE = D**-0.5
 
 
-def reference_sequences(lens_q, lens_kv, heads, dtype, causal, seed, d_qk=D, d_v=D, kv_heads=None, bottom_right=False, window_left=None):
+def reference_sequences(lens_q, lens_kv, heads, dtype, causal, seed, d_qk=D, d_v=D, kv_heads=None, bottom_right=False, window_left=None, scale=None):
     """FP64 autograd on CPU, independently for each sequence.
 
     Inputs are rounded to the caller's storage dtype before the oracle sees
@@ -35,7 +35,7 @@ def reference_sequences(lens_q, lens_kv, heads, dtype, causal, seed, d_qk=D, d_v
             q64, k64, v64 = (x.transpose(0, 1).double().requires_grad_() for x in (q, k, v))
             k_grouped = k64.repeat_interleave(heads // kv_heads, dim=0) if kv_heads != heads else k64
             v_grouped = v64.repeat_interleave(heads // kv_heads, dim=0) if kv_heads != heads else v64
-            scores = (q64 @ k_grouped.transpose(-1, -2)) * d_qk**-0.5
+            scores = (q64 @ k_grouped.transpose(-1, -2)) * (d_qk**-0.5 if scale is None else scale)
             if causal:
                 keep = torch.arange(nk)[None, :] <= torch.arange(nq)[:, None] + (nk - nq if bottom_right else 0)
                 scores = scores.masked_fill(~keep, float("-inf"))
@@ -80,6 +80,7 @@ def make_case(
     sequences=None,
     window_left=None,
     deterministic=False,
+    scale=None,
 ):
     """Each port has independent origins, including a nonzero first origin.
 
@@ -95,7 +96,9 @@ def make_case(
     envelope = envelope or (max(max(lens_q), 1), max(max(lens_kv), 1))
     assert max(lens_q) <= envelope[0] and max(lens_kv) <= envelope[1]
     kv_heads = heads if kv_heads is None else kv_heads
-    seqs = reference_sequences(lens_q, lens_kv, heads, dtype, causal, seed, d_qk, d_v, kv_heads, bottom_right, window_left) if sequences is None else sequences
+    if sequences is None:
+        sequences = reference_sequences(lens_q, lens_kv, heads, dtype, causal, seed, d_qk, d_v, kv_heads, bottom_right, window_left, scale)
+    seqs = sequences
     assert len(seqs) == len(lens_q)
     origins, ends = {}, {}
     for index, role in enumerate(ROLES):
@@ -162,7 +165,7 @@ def make_case(
     return SimpleNamespace(
         d_qk=d_qk,
         d_v=d_v,
-        scale=d_qk**-0.5,
+        scale=d_qk**-0.5 if scale is None else scale,
         lens_q=lens_q,
         lens_kv=lens_kv,
         batch=len(lens_q),

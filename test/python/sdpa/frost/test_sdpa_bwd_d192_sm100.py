@@ -300,7 +300,8 @@ def check_backward_replay_and_rebind(
         (64, 64, True, True),
         (8, 8, False, True),
         (64, 32, False, True),
-        (64, 128, False, False),
+        (64, 128, False, True),
+        (8, 256, True, True),
         (60, 60, False, False),
         (264, 264, False, False),
         (256, 256, False, True),
@@ -326,8 +327,8 @@ def test_exact_head_pair_admission(monkeypatch, d, dv, thd, served):
     ids=["d64-mha", "d128-mha-fp16", "d128-mqa-bf16", "d128-mqa-fp16", "d64-mqa", "d96-mha"],
 )
 def test_envelope_pair_lists_after_the_rows_native_to_it(monkeypatch, d, h_kv, dtype, native_first):
-    """The (256, 256) body serves a smaller dense pair last: the rows native to that pair, when one accepts the graph,
-    stay ahead of it."""
+    """The (256, 256) body serves a smaller dense pair last among the rows written for the part: the rows native to
+    that pair, when one accepts the graph, stay ahead of it. Only the SM80 body's row trails it."""
     import cudnn
     from cudnn.sdpa.bwd import engines, heuristics
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
@@ -337,6 +338,7 @@ def test_envelope_pair_lists_after_the_rows_native_to_it(monkeypatch, d, h_kv, d
     offered = {spec.name: 20_000 + i for i, spec in enumerate(engines.ENGINE_SPECS)}
     name_of = {engine_id: name for name, engine_id in offered.items()}
     plans = [name_of[plan.engine_id] for plan in heuristics.recommend("A", facts, offered)]
+    assert plans.pop() == "sdpa_bwd_sm100_f16_two_subgroup"
     assert plans[-1] == _ENGINE and plans.count(_ENGINE) == 1
     assert (len(plans) > 1) == native_first, plans
 
