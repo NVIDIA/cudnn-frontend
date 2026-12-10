@@ -954,7 +954,71 @@ shared-memory-poisoned launches matched the independent reference bitwise.
 The unsafe control produced a mismatch in all 200 launches. SM103 and SM107
 remain unverified.
 
-### MoeEp.training_wgrad: replay, expert invariance and warm stress (2026-11-23)
+### MoeEp vendored snapshot revalidation (2026-12-03)
+
+The vendored Rubin training closure now tracks upstream
+`4aea3df282e2e29ba546fd8b0004a0197d7296f6`. The public MoeEP calls keep the
+upstream `batch_invariant` option disabled. The WGrad source bodies are
+unchanged, but the shared API and communication dependencies have changed;
+the measurements below belong to the previous snapshot and have not been
+repeated for this update.
+
+`moe_ep/test_moe_ep_determinism.py` adds two L0 inference replay cells:
+top-k 3 with one token and int64 indices, and with three tokens and int32
+indices. Each uses fixed MXFP8 payloads and scales, compares eight calls with
+fresh outputs under concurrent GPU work on raw bytes, checks input
+preservation, and separately checks the independent forward reference. These
+cells cover the router's partial-vector path. Batch invariance, CUDA Graph
+replay and backward determinism are outside these cells. Existing WGrad
+replay, expert-invariance and warm-stress cells remain in
+`moe_ep/test_moe_ep_wgrad.py`.
+
+GPU execution for this snapshot is deferred at the user's request. No GPU
+tests have executed. The local host also has no usable
+CUDA driver or Slurm client, and its installed cuDNN extension fails to import
+against this checkout (`cuda_graph_retention` is missing). Therefore there
+are no new GPU pass, fail or skip counts. SM107 results, including the
+single-node and multi-node functionality suites, remain unverified. No
+goldens were recorded or changed.
+
+Commands to run from `test/python` on Rubin with an extension built from this
+checkout:
+
+```bash
+python -c 'import cudnn; print(cudnn.__file__)'
+python -m pytest moe_ep/test_moe_ep_determinism.py moe_ep/test_moe_ep_wgrad.py -m L0 -q -rs
+python -m pytest moe_ep -m "(L0 or L1) and not moe_ep_multinode" -q -rs
+```
+
+Run the multi-node suite with `torchrun`, one process per GPU, and
+`CUDNN_TEST_NO_ISOLATION=1`.
+
+### MoeEp backward transport on snapshot `141e289d`
+
+The Rubin L1 backward transport tests compare the public training step,
+including WGrad, against the independent reference for BF16 and MXFP8 combine.
+The Graph test captures each of 0, 1 and 33 tokens separately, then alternates
+replays on the same instance. EP2, EP4 and EP8 cover traffic to two experts on
+one peer. Replay compares the output, activation gradient, route counts,
+offsets, valid WGrad payloads and scales, and dense weight gradients as bytes.
+The FP32 `dprob` comparison uses a numerical tolerance for reduction-order
+variation. GPU results and goldens for these configurations are unverified.
+
+### MoeEp fused backward and WGrad
+
+On Rubin with CuTe DSL 4.8.0 and 4.8.1, the EP1, EP2 and EP4 full-step Graph
+replay cases passed for BF16 and MXFP8 combine at hidden size 1024 and
+intermediate size 512. EP1 covered `baseline + off` and `rolling + rank` with
+0, 1 and 129 active tokens. The distributed cases used `rolling + rank`.
+Two-node EP8 also passed on both DSL versions with 20 alternating full-step
+replays per format. The EP8 test fixes the shapes and storage addresses
+while changing cross-node routes and expert boundaries.
+The checks compare output, activation gradient and both dense weight
+gradients by raw bytes, and FP32 dprob by numerical tolerance. Independent
+reference checks run separately. Batch invariance and golden recording are
+unverified.
+
+### MoeEp.training_wgrad: replay, expert invariance and warm stress (2026-11-30)
 
 `MoeEp.training_wgrad` runs the vendored Rubin WGrad kernel. Each output tile is reduced by one CTA over its expert's
 whole padded segment, with no split-K and no atomics. Its L0 determinism cells are in
@@ -978,18 +1042,19 @@ The cells:
 | `test_training_wgrad_expert_results_do_not_depend_on_neighbors_across_waves` (BF16) | multi-wave | The same: new neighbors that move the expert's segment, reversed order, and duplication into every slot |
 | `test_training_wgrad_discrete_and_accumulate_replay_bitwise` | small | Replay for discrete destinations (BF16, overwrite), dense FP32 with `accumulate=True`, and discrete FP32 with `accumulate=True`. Every replay starts from the same destination value |
 | `test_training_wgrad_layouts_store_the_same_accumulator` | small | Every FP32 layout and storage form stores identical bytes |
-| `test_training_wgrad_warm_stress` | multi-wave, dense BF16 | `warm_stress.assert_warm_stress` against FE grouped WGrad (`cudnn.grouped_gemm_wgrad_wrapper_sm100`, 128 × 128 tiles), an independent kernel with byte-identical results. The A/B pipeline stages refill at least 1296 times per launch, with 2.56 thread blocks per SM |
+| `test_training_wgrad_warm_stress` | multi-wave, dense BF16 | `warm_stress.assert_warm_stress` against FE grouped WGrad (`cudnn.grouped_gemm_wgrad_wrapper_sm100`, 128 × 128 tiles), an independent kernel with byte-identical results. The A/B pipeline stages refill at least 1296 times per launch, with 2.42 thread blocks per SM on a 212-SM GPU |
 
-Results:
+Results, on the vendored kernels synchronized to upstream `b3417a8e`:
 
 | Item | Result |
 |---|---|
-| GPU | NVIDIA VR NVL72, cc 10.7, 200 SMs, driver 610.47.04 |
+| GPU | NVIDIA VR NVL72, cc 10.7, 212 SMs, driver 620.70.10 |
 | Container | `nvcr.io/nvidia/pytorch:26.05-py3`: PyTorch 2.12.0a0 (nv26.05), CUDA 13.2 |
 | CuTe DSL | public `nvidia-cutlass-dsl` 4.8.0 and 4.8.1 |
 | pytest | **44 passed**, 0 skipped, on each DSL. This is all of `test_moe_ep_wgrad.py` at L0 and L1 |
 | warm stress | On each DSL: the cold launches agree and equal the independent reference; warm 0 of 16384 launches wrong, poisoned 0 of 16384; per-launch rate below 0.0183 % (95 %) |
-| Positive control | The unsafe ring twin failed 200 of 200 launches (600 thread blocks, cluster 2), so the stress is validated on this GPU |
+| Positive control | The unsafe ring twin failed 200 of 200 launches (636 thread blocks, cluster 2), so the stress is validated on this GPU |
+| Cross-version | The dW1 and dW2 bytes (BF16 and FP32 outputs) equal those of the previously synchronized kernels on the same EP4 inputs |
 
 No golden files are recorded. On SM90, SM100/103 and SM120 the WGrad path is declined by the capability check.
 

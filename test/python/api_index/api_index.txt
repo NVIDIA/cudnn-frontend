@@ -1230,6 +1230,7 @@ cudnn.moe_ep.MoeEp.token_padding_size
 cudnn.moe_ep.MoeEp.top_k
 cudnn.moe_ep.MoeEp.training_backward
 cudnn.moe_ep.MoeEp.training_backward_tuning
+cudnn.moe_ep.MoeEp.training_backward_with_wgrad
 cudnn.moe_ep.MoeEp.training_forward
 cudnn.moe_ep.MoeEp.training_forward_tuning
 cudnn.moe_ep.MoeEp.training_symmetric_buffers
@@ -1453,6 +1454,7 @@ cudnn.moe_ep.MoeEpTuningConfig.dgrad_optimization
 cudnn.moe_ep.MoeEpTuningConfig.epi_flag_batch
 cudnn.moe_ep.MoeEpTuningConfig.fc2_bulk_store
 cudnn.moe_ep.MoeEpTuningConfig.group_hint
+cudnn.moe_ep.MoeEpTuningConfig.input_dedup_mode
 cudnn.moe_ep.MoeEpTuningConfig.mixed_cga
 cudnn.moe_ep.MoeEpTuningConfig.scheduling
 cudnn.moe_ep.MoeEpTuningConfig.token_back_mode

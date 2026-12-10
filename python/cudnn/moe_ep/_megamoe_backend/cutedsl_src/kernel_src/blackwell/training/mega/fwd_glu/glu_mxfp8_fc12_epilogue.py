@@ -137,7 +137,10 @@ class GluMxfp8Epilogue:
         fc2_use_bulk: bool = False,
         fc2_tma_stages: Optional[int] = None,
         use_stg_fc1_c: bool = False,
+        gate_up_interleaved: bool = True,
     ) -> None:
+        # False: the fc1 tile holds gate in its first N/2 columns and up in its last N/2.
+        self._gate_up_interleaved = gate_up_interleaved
         self._act_func = act_func
         self.fc1_output_dtype = fc1_output_dtype
         self.fc1_output_layout = fc1_output_layout
@@ -211,7 +214,17 @@ class GluMxfp8Epilogue:
             and (self._hidden_fc2 % self._cta_tile_n == 0)
             and (self._cta_tile_n // EpilogueTileN == 8)
         )
-        self._epi_tile_c = (self._cta_tile_m, 2 * Fc1GateUpInterleave)
+        if not gate_up_interleaved and static_expert_shape is None:
+            raise ValueError("gate_up_interleaved=False requires static_expert_shape.")
+        # Column of the first up element in the raw-C tensor (non-interleaved layout only).
+        self._c_up_col_base = (
+            static_expert_shape[1] // 2 if not gate_up_interleaved else 0
+        )
+        # Raw-C TMA tile: one gate+up block when interleaved, one gate or up block otherwise.
+        self._epi_tile_c = (
+            self._cta_tile_m,
+            (2 if gate_up_interleaved else 1) * Fc1GateUpInterleave,
+        )
         self._epi_fc1_batch = max(1, epi_flag_batch[0])
         self._epi_fc2_batch = max(1, epi_flag_batch[1])
 
@@ -327,11 +340,12 @@ class GluMxfp8Epilogue:
 
     def staged_c_smem_layout(self, n_stages: int):
         """SMEM layout for n_stages of raw gate+up (Float32, row-major, epi_tile_c)."""
+        # Non-interleaved: each stage is a gate tile followed by an up tile.
         return sm100_utils.make_smem_layout_epi(
             self._c_dtype,
             self.fc1_output_layout,  # same N-major direction as fc1 output
             self._epi_tile_c,
-            n_stages,
+            n_stages * (1 if self._gate_up_interleaved else 2),
         )
 
     @property
@@ -340,7 +354,9 @@ class GluMxfp8Epilogue:
 
     @property
     def c_bytes_per_stage(self) -> int:
-        return cute.size_in_bytes(self._c_dtype, self.c_smem_layout_one_stage)
+        return cute.size_in_bytes(self._c_dtype, self.c_smem_layout_one_stage) * (
+            1 if self._gate_up_interleaved else 2
+        )
 
     # ── FC2 TMASTG staging ───────────────────────────────────────────────
     @property
@@ -461,7 +477,11 @@ class GluMxfp8Epilogue:
             gate.store(cute.coalesce(r_gate).load().to(self._c_dtype))
             up.store(cute.coalesce(r_up).load().to(self._c_dtype))
             row_view = cute.local_tile(
-                gmem_c_subtile_view, (1, 2 * Fc1GateUpInterleave, 1), (row, 0, 0),
+                gmem_c_subtile_view, (1, self._epi_tile_c[1], 1), (row, 0, 0),
+            )
+            # Interleaved: up follows its gate block; otherwise it sits half the gate+up width later.
+            up_elem_offset = (
+                Fc1GateUpInterleave if self._gate_up_interleaved else self._c_up_col_base
             )
             ptr = cute.make_ptr(
                 self._c_dtype, row_view.iterator.toint(),
@@ -472,7 +492,7 @@ class GluMxfp8Epilogue:
             )
             cute.copy(atom, gate, cute.make_tensor(ptr, cute.make_layout(Fc1GateUpInterleave)))
             cute.copy(atom, up, cute.make_tensor(
-                ptr + Fc1GateUpInterleave, cute.make_layout(Fc1GateUpInterleave),
+                ptr + up_elem_offset, cute.make_layout(Fc1GateUpInterleave),
             ))
 
     @cute.jit
@@ -503,13 +523,20 @@ class GluMxfp8Epilogue:
         )
         thread_in_warp_c = tidx % cutlass.Int32(WarpThreadCount)
         c_row = cutlass.Int32(warp_idx * EpilogueTileN) + thread_in_warp_c
-        sC_raw_stage = cute.slice_(smem_c_buffer, (None, None, c_buffer_idx))
+        if cutlass.const_expr(self._gate_up_interleaved):
+            sC_raw_stage = cute.slice_(smem_c_buffer, (None, None, c_buffer_idx))
+            sC_up_stage = sC_raw_stage
+            c_up_block = 1
+        else:
+            sC_raw_stage = cute.slice_(smem_c_buffer, (None, None, c_buffer_idx * 2))
+            sC_up_stage = cute.slice_(smem_c_buffer, (None, None, c_buffer_idx * 2 + 1))
+            c_up_block = 0
         c_gate_smem = cute.local_tile(
             sC_raw_stage, (1, Fc1GateUpInterleave), (c_row, cutlass.Int32(0)),
         )
         cute.copy(r2s_c_atom, cute.coalesce(r_gate_c), cute.coalesce(c_gate_smem))
         c_up_smem = cute.local_tile(
-            sC_raw_stage, (1, Fc1GateUpInterleave), (c_row, cutlass.Int32(1)),
+            sC_up_stage, (1, Fc1GateUpInterleave), (c_row, cutlass.Int32(c_up_block)),
         )
         cute.copy(r2s_c_atom, cute.coalesce(r_up_c), cute.coalesce(c_up_smem))
 
@@ -532,6 +559,16 @@ class GluMxfp8Epilogue:
                     cute.group_modes(g_c_2d, 0, 2),
                 )
                 cute.copy(tma_atom_c, bSG_sC, bSG_gC)
+                if cutlass.const_expr(not self._gate_up_interleaved):
+                    g_c_up_2d = cute.domain_offset(
+                        (0, self._c_up_col_base), g_c_2d
+                    )
+                    bSG_sC_up, bSG_gC_up = cpasync.tma_partition(
+                        tma_atom_c, 0, cute.make_layout(1),
+                        cute.group_modes(sC_up_stage, 0, 2),
+                        cute.group_modes(g_c_up_2d, 0, 2),
+                    )
+                    cute.copy(tma_atom_c, bSG_sC_up, bSG_gC_up)
             c_pipeline.producer_commit()
 
     def _subtile_local_tmem_tensor_pair(
@@ -545,10 +582,15 @@ class GluMxfp8Epilogue:
         """
         base = tmem_acc_tensor.iterator
         warp_lane_off = warp_idx * WarpThreadCount
-        subtile_col_off = subtile_idx * EpilogueTileN * 2
+        if self._gate_up_interleaved:
+            subtile_col_off = subtile_idx * EpilogueTileN * 2
+            up_col_off = Fc1GateUpInterleave
+        else:
+            subtile_col_off = subtile_idx * EpilogueTileN
+            up_col_off = self._cta_tile_n // 2
         total = (warp_lane_off << 16) + subtile_col_off
         subtile_gate_ptr = base + cute.assume(total, divby=16)
-        subtile_up_ptr = base + cute.assume(total + Fc1GateUpInterleave, divby=16)
+        subtile_up_ptr = base + cute.assume(total + up_col_off, divby=16)
         return (
             cute.make_tensor(
                 subtile_gate_ptr,
@@ -630,9 +672,10 @@ class GluMxfp8Epilogue:
         tmem_gate, tmem_up = self._subtile_local_tmem_tensor_pair(
             tmem_acc_tensor, start_subtile, warp_idx,
         )
-        tmem_forward_cols = Fc1GateUpInterleave * 2
+        tmem_subtile_cols = Fc1GateUpInterleave * (2 if self._gate_up_interleaved else 1)
+        tmem_forward_cols = tmem_subtile_cols
         if is_odd_turn:
-            tmem_forward_cols = -Fc1GateUpInterleave * 2
+            tmem_forward_cols = -tmem_subtile_cols
 
         if cutlass.const_expr(self.fc1_output_dtype.width == 8):
             layout_sf = cute.make_layout(4)
@@ -657,7 +700,7 @@ class GluMxfp8Epilogue:
                 c_buffer_idx = cutlass.Int32(i % Fc1CTMAStages)
                 g_c_subtile = cute.local_tile(
                     real_c,
-                    (self._cta_tile_m, 2 * Fc1GateUpInterleave, 1),
+                    (self._cta_tile_m, self._epi_tile_c[1], 1),
                     (work_tile_info.tile_m_idx, c_n_base + subtile_idx, cutlass.Int32(0)),
                 )
                 smem_c_buf_arg = smem_c_buffer

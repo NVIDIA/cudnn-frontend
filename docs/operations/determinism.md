@@ -121,8 +121,9 @@ arbitrary user callbacks.
 | `SharedExpertDecode` (shared-expert decode pair) | fprop (inference step) | BF16 in / out; FP32 accumulate | Unsupported | Supported | Supported |
 | `MoeEp.__call__` (expert-parallel MoE inference) | fprop | MXFP8 activation and weights; BF16 or MXFP8 combine; BF16 out | Unsupported | Unsupported | Unverified |
 | `MoeEp.training_forward` | fprop | MXFP8 compute; BF16 or MXFP8 combine; BF16 out | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified |
-| `MoeEp.training_backward` | bprop | MXFP8 compute; FP32 dprob | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified |
-| `MoeEp.training_wgrad` | wgrad | MXFP8 operands; BF16 or FP32 dW | Unsupported | Unsupported | Supported (replay, expert invariance and warm stress; no golden) |
+| `MoeEp.training_backward` | bprop | MXFP8 compute; FP32 dprob | Unsupported | SM100: Unverified; SM103: Unsupported | Unverified, including standalone combine with rank input deduplication |
+| `MoeEp.training_wgrad` | wgrad | MXFP8 operands; BF16 or FP32 dW | Unsupported | Unsupported | Unverified for the current vendored snapshot. Snapshot `b3417a8e` passed replay, expert invariance and warm stress. |
+| `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
 | `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -668,15 +669,17 @@ for replay, batch-invariance, and stress-test results.
   belong to one cc 10.3 runtime and one cc 10.7 runtime: on cc 10.0 the
   status rests on the replay and batch-invariance cells, and the golden
   comparison is not covered there. SM90 and SM120 are declined by type.
-- Expert-parallel MoE (`MoeEp`): no deterministic mode and no determinism
-  suite yet, so SM107, and SM100 for training forward and backward, are
-  unverified. SM90, SM103 and SM120, and SM100 inference and `training_wgrad`,
-  are declined by the capability check. Known order-dependent reduction:
-  training backward adds per-tile dprob partials with FP32 atomics. Training
-  forward and backward route tokens in a fixed sequence; inference token communication
-  does not. The functionality tests check that the forward tuning fields write
-  the default tuning's output bytes, and that repeated calls do not
-  accumulate. Neither check qualifies replay or batch invariance.
+- Expert-parallel MoE (`MoeEp`): no public deterministic mode. Determinism on
+  snapshot `141e289d` is unverified on SM107 and for training forward and
+  backward on SM100. The capability check declines SM90, SM103 and SM120,
+  along with inference and `training_wgrad` on SM100. In training backward,
+  FP32 atomics make the reduction of per-tile dprob partials order-dependent.
+  Inference, training forward, and training backward route tokens in a fixed
+  sequence through the deterministic token communication component. The
+  functionality tests check
+  that the forward tuning fields write the default tuning's output bytes and
+  that repeated calls do not accumulate. Neither check qualifies replay or
+  batch invariance.
   `training_wgrad` is the exception: each output tile is reduced by one CTA
   over its expert's whole padded segment, with no split-K and no atomics.
   `test_moe_ep_wgrad.py` checks the following on raw bytes, also on a shape
@@ -689,8 +692,13 @@ for replay, batch-invariance, and stress-test results.
   - a warm and poisoned stress against the grouped WGrad API's bytes.
 
   `accumulate=True` adds to the destination once per element, so its bytes
-  also depend on the destination's prior contents. The bytes equal the
-  grouped WGrad API's on the same operands. No golden is recorded.
+  also depend on the destination's prior contents. On the `b3417a8e`
+  snapshot, the bytes match the grouped WGrad API's on the same operands.
+  The forward routing-tail replay cells in `test_moe_ep_determinism.py` cover
+  fresh outputs under concurrent work and preservation of the quantized
+  inputs. They do not establish batch invariance or backward determinism.
+  These cells and the WGrad suite are unverified on the current snapshot.
+  No golden is recorded.
 - Attention gate + quantize decode step (`AttentionGateQuantDecode`): no
   determinism switch and no numerics knob. The kernel has no reduction, so a
   row's bytes are a function of its own operand values and of the scale: a
