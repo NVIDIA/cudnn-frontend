@@ -325,7 +325,20 @@ def test_d64_swap_ab_public_choice(swap_ab, monkeypatch):
     assert SdpaFwdKnobs.from_public(public).to_public() == public
 
 
-@pytest.mark.parametrize("sq,group,d", [(5, 8, 64), (33, 1, 64), (1, 16, 64), (2, 8, 128)])
+def test_d128_sixteen_live_swap_ab_choice(monkeypatch):
+    import cudnn
+
+    loaded = _observe_loader(monkeypatch)
+    graph, _, _, _, _ = paged._run_graph_fp8(
+        2, 16, 2, 128, 16, 9, [129, 77], True, s_q=2, explicit_pack=True, explicit_split=1, explicit_cga=1, explicit_swap_ab=1, return_case=True, override=True
+    )
+    assert loaded[-1].__file__.endswith("sm100/d128_fp8_swap_ab/kernel.py")
+    assert loaded[-1].COLS == _live_columns(2, 8, 128) == 16
+    engine_id, public = graph.get_engine_and_knobs_at_index(graph._plan_index)
+    assert (engine_id, public[cudnn.knob_type.TILE_M]) == (20529, 16)
+
+
+@pytest.mark.parametrize("sq,group,d", [(5, 8, 64), (33, 1, 64), (1, 16, 64), (3, 8, 128)])
 def test_d64_swap_ab_declines_unsupported(sq, group, d):
     with pytest.raises(NotImplementedError, match="swap-AB"):
         paged._run_graph_fp8(
