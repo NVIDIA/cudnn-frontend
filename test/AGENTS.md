@@ -198,6 +198,7 @@ A two-launch equality check is not a race test. For a kernel that hands a shared
 
 ### Poisoning, numerics and quantization
 
+- For seeded KDA projection cancellation, exercise the direct summary kernel and verify that an early BF16 cast loses the analytic correction. A piece chain can preserve the correction when it applies the seed after computing the local H/M summary (see `test_kda_frost_fp32_residual.py`).
 - **Poison caller workspace, including physical padding**: fill with both zero and `0xff`, poison outputs, compare eager and captured results (`test_delta_workspace_padding_does_not_feed_dkdv`). Keep the original cold initialization when adding warm/replay controls (`TestSM120EmptyQueryCompatibility`).
 - **Poison unused attention storage** with NaN, infinities and large finite values; require unchanged valid gradients and zero unused gradients in eager and replay. Check `+inf` sinks against a finite dominant-sink control.
 - Sink logits at both infinities with live Q and zero KV iterations: disabled sink gives O=0/LSE=-inf, dominating +inf sink gives O=0/LSE=+inf (`test_native_thd_paged_sink_endpoints`). A strided graph sink descriptor with a flat carrier passes the declared head pitch to the native THD host; validate sink presence/dtype/device/span before length writes (`test_native_thd_paged_sink_rebind_replay`).

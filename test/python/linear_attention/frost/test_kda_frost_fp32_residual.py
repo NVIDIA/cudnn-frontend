@@ -32,17 +32,18 @@ def cancellation_inputs(dim_k, dim_v, active, lead_seqs=0):
     q = torch.zeros(tokens, 1, dim_k, dtype=torch.bfloat16, device="cuda")
     q[..., 0] = 1
     k = torch.zeros_like(q)
-    k[lead + active, :, 0], k[lead + active, :, 1] = 1, 1 / 256
+    # The midpoint depends on the last column of the separately published right key half.
+    k[lead + active, :, 0], k[lead + active, :, -1] = 1, 1 / 256
     v = torch.zeros(tokens, 1, dim_v, dtype=torch.bfloat16, device="cuda")
     v[lead + active] = 1
     gate = torch.zeros(tokens, 1, dim_k, dtype=torch.float32, device="cuda")
     beta = torch.full((tokens, 1), 0.5, dtype=torch.bfloat16, device="cuda")
     cu = torch.tensor([*range(0, lead + 1, 128), tokens], dtype=torch.int32, device="cuda")
     seed = torch.zeros(lead_seqs + 1, 1, dim_v, dim_k, device="cuda")
-    seed[..., :2] = 1
+    seed[..., 0], seed[..., -1] = 1, 1
     expected = seed.double().clone()
     expected[-1, ..., 0] -= 1 / 512
-    expected[-1, ..., 1] -= 1 / 131072
+    expected[-1, ..., -1] -= 1 / 131072
     return (q, k, v, gate, beta, cu), seed, expected
 
 
@@ -53,11 +54,15 @@ def assert_projection_residual(dims, active, path, beta_dtype):
     if path == "forward":
         _, actual = kimi_delta_attention(*args, initial_state=seed, output_final_state=True, batch_invariant=True, plan_name="kda_frost")
     else:
-        actual, _ = kimi_delta_attention_summary(*args[1:], initial_state=seed, batch_invariant=True, plan_name="kda_summary_frost")
+        # The short direct summary seeds H before the projection. A piece chain applies its seed after the local H/M pass.
+        actual, transition = kimi_delta_attention_summary(*args[1:], initial_state=seed, plan_name="kda_summary_frost")
+        # Only the active token changes M, by -beta * k k^T from the identity.
+        key = args[1][active, 0].double()
+        expected_transition = torch.eye(dims[0], dtype=torch.float64, device=key.device) - 0.5 * torch.outer(key, key)
+        torch.testing.assert_close(transition[0, 0].double(), expected_transition, rtol=0, atol=0)
     # Assert the correction itself, not a global relative error diluted by the
     # unchanged state rows. This must fail on the old early-cast implementation.
-    torch.testing.assert_close(actual.double()[..., :2], expected[..., :2], rtol=0, atol=1e-7)
-    assert torch.count_nonzero(actual[..., 2:]) == 0
+    torch.testing.assert_close(actual.double(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.L0
@@ -84,8 +89,7 @@ def test_three_sequence_projection_residual_retains_cancellation(dim_k, active):
     """Three one-head sequences of 385 tokens at V = 128."""
     args, seed, expected = cancellation_inputs(dim_k, 128, active, lead_seqs=2)
     _, actual = kimi_delta_attention(*args, initial_state=seed, output_final_state=True, plan_name="kda_frost")
-    torch.testing.assert_close(actual.double()[..., :2], expected[..., :2], rtol=0, atol=1e-7)
-    assert torch.count_nonzero(actual[..., 2:]) == 0
+    torch.testing.assert_close(actual.double(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.L1

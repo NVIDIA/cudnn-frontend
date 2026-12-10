@@ -4,6 +4,20 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### FROST KDA forward summary on GB200
+
+On GB200 (SM100), CUDA 13.0, cuDNN 9.19.0, PyTorch 2.8.0a0 and CuTe DSL 4.9.0,
+both FP32 outputs (H and M) matched bytewise across eight BF16 summary calls with
+`batch_invariant=True` and when sequences ran alone, reordered or duplicated.
+The seeded batch had lengths 265, 0, 129 and 17, two heads, K=128 and V=64.
+
+From `test/python`, the focused run reported `1 passed`:
+
+```bash
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -c /dev/null --confcutdir=linear_attention/frost --disable-warnings -rs -x \
+    linear_attention/frost/test_kda_determinism.py::TestKDA::test_summary_replay_and_batch_invariance
+```
+
 ### Fused NVFP4 QDQ forward (2026-12-08)
 
 `cudnn.ops.nvfp4_qdq_forward` and `cudnn.ops.nvfp4_qdq_grouped_forward` (`python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py`, forward-only — no backward op). Every 1x16 block is owned independently by one thread, and the internal FP32 amax reduction (`amax=None` / `amaxes=None`) folds magnitudes with NaN-propagating unsigned integer max atomics and canonicalizes NaN payloads to `0x7FC00000`.

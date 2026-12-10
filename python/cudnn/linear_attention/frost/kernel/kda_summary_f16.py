@@ -1714,9 +1714,11 @@ def compute1_warp_group(
                     packed_state[0:8],
                 )
 
+            nvvm.tcgen05_wait("store")
+            bars.mb_state_input_h_cg1_ready.arrive()
+
             # ---- fp32 decay of the right key half: state *= exp2(g last) -------------
             bars.mb_gate_exchange_ready[raw_stage].wait(raw_phase)
-            scaled_blocks = []
             for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
                 scaled = []
                 for scale_group in cutlass.range_constexpr(4):
@@ -1736,14 +1738,10 @@ def compute1_warp_group(
                             scale_frag[2 * t + 1],
                         )
                         scaled += [s0, s1]
-                scaled_blocks.append(scaled)
-            nvvm.tcgen05_wait("store")
-            bars.mb_state_input_h_cg1_ready.arrive()
-            for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
                 nvvm.tcgen05_st(
                     "32x32b",
                     nvvm.make_tmem_ptr(row_lo_addr + state_col_id_h + i * 16, cutlass.Float32),
-                    cutlass.Vector.from_elements(tuple(scaled_blocks[i - state_blocks_per_half]), cutlass.Float32),
+                    cutlass.Vector.from_elements(tuple(scaled), cutlass.Float32),
                 )
 
             # ---- state stage, right key half: pack, publish, fp32 decay --------------
@@ -1764,8 +1762,10 @@ def compute1_warp_group(
                     packed_state[0:8],
                 )
 
+            nvvm.tcgen05_wait("store")
+            bars.mb_state_input_m_cg1_ready.arrive()
+
             # ---- fp32 decay of the right key half: state *= exp2(g last) -------------
-            scaled_blocks = []
             for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
                 scaled = []
                 for scale_group in cutlass.range_constexpr(4):
@@ -1785,14 +1785,10 @@ def compute1_warp_group(
                             scale_frag[2 * t + 1],
                         )
                         scaled += [s0, s1]
-                scaled_blocks.append(scaled)
-            nvvm.tcgen05_wait("store")
-            bars.mb_state_input_m_cg1_ready.arrive()
-            for i in cutlass.range_constexpr(state_blocks_per_half, cfg.d_k // 16):
                 nvvm.tcgen05_st(
                     "32x32b",
                     nvvm.make_tmem_ptr(row_lo_addr + state_col_id_m + i * 16, cutlass.Float32),
-                    cutlass.Vector.from_elements(tuple(scaled_blocks[i - state_blocks_per_half]), cutlass.Float32),
+                    cutlass.Vector.from_elements(tuple(scaled), cutlass.Float32),
                 )
             state_update_index = advance(state_update_index, cfg.smem_decay_stages)
 
