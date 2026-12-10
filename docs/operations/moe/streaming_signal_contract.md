@@ -104,7 +104,7 @@ producer does not need a proxy fence of its own.
   its claim index passes the last tile (every M tile times `ceil(N / cluster tile N)`), before it waits on anything.
 - **Two GEMM launches on one counter:** a base kernel and a second kernel launched as its PDL dependent can share one
   workspace and claim from the same counter, and each tile is still computed once. Reset that workspace **once**,
-  before the base.
+  before the base. The second kernel takes tiles only if the base releases it at entry (`producer_is_pdl_primary`, §5).
 
 ### Liveness
 
@@ -303,8 +303,8 @@ call, its compiled kernel and its generated code unchanged.
 
 | Wrapper | Keywords (defaults) |
 |---|---|
-| `grouped_gemm_glu_wrapper_sm100` | `streaming_signal_capacity=None`, `streaming_signal_workspace=None`, `device_layout=False`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False`, `compact_sfa_sf_warp=False` |
-| `grouped_gemm_dglu_wrapper_sm100` | `streaming_signal_capacity=None`, `streaming_signal_workspace=None`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False`, `compact_sfa_sf_warp=False` (MXFP8 only) |
+| `grouped_gemm_glu_wrapper_sm100` | `streaming_signal_capacity=None`, `streaming_signal_workspace=None`, `device_layout=False`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False`, `compact_sfa_sf_warp=False`, `producer_is_pdl_primary=False` |
+| `grouped_gemm_dglu_wrapper_sm100` | `streaming_signal_capacity=None`, `streaming_signal_workspace=None`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False`, `compact_sfa_sf_warp=False` (MXFP8 only), `producer_is_pdl_primary=False` |
 | `grouped_gemm_quant_wrapper_sm100` | `streaming_output_notify=None`, `streaming_signal_workspace=None`, `use_pdl=False`, `launch_pdl_dependents_at_entry=False` |
 
 | Item | Contract |
@@ -341,7 +341,7 @@ out = grouped_gemm_glu_wrapper_sm100(
 | Option | Effect | Use |
 |---|---|---|
 | `use_pdl=True` | The GEMM launches as the programmatic dependent of the kernel before it on the stream, so it can start before that kernel ends; at exit every thread waits for that grid (`griddepcontrol.wait`). With `N_CHUNK` and its own reset, that kernel is the reset, and the wait moves to entry (see §3, Reset). It is rejected whenever the GEMM call enqueues its helper kernel right before the GEMM (discrete weights, or the dynamic scheduler with neither `streaming_signal_capacity` nor a caller's `scheduler_counter`), other than that own reset: the GEMM reads what the helper writes (B descriptors, the claim counter) before its exit wait. The constructor rejects what it can tell; the dependence on `scheduler_counter` is rejected at trace time. | The GEMM runs beside its producer on one stream (`streaming_signal_capacity`), or `N_CHUNK` with its own reset. |
-| `launch_pdl_dependents_at_entry=True` (plain, GLU, block-scaled quant and dGLU kernels) | The GEMM lets its own dependent launch at entry. | A second GEMM on the same counter, an `N_CHUNK` consumer, or the next GEMM of a chain takes the SMs this grid leaves. |
+| `launch_pdl_dependents_at_entry=True` (plain, GLU, block-scaled quant and dGLU kernels) | The GEMM lets its own dependent launch at entry. With `streaming_signal_capacity` it does so once each CTA's claims have ended instead: a kernel that lets its dependents launch must not then wait on a grid that may still need SMs, and before its last claim the GEMM waits on the producer. `producer_is_pdl_primary=True` keeps the release at entry; set it only when the producer is the GEMM's PDL primary on the same stream, so every producer CTA is resident or done before the GEMM launches. | A second GEMM on the same counter, an `N_CHUNK` consumer, or the next GEMM of a chain takes the SMs this grid leaves. |
 
 ## 6. Sketches
 

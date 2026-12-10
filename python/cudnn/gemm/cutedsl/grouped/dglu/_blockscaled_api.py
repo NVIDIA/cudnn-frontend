@@ -176,10 +176,11 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
+        producer_is_pdl_primary: bool = False,
     ):
         """Initialize the GroupedGemmDgluSm100 API.
 
-        ``streaming_signal_capacity``, ``use_pdl``, ``launch_pdl_dependents_at_entry`` and ``compact_sfa_sf_warp`` are the
+        ``streaming_signal_capacity``, ``use_pdl``, ``launch_pdl_dependents_at_entry``, ``compact_sfa_sf_warp`` and ``producer_is_pdl_primary`` are the
         streaming input options of the SM100 kernel and its SM107 (Rubin) twin (dense weights, ``use_dynamic_sched``;
         compact SFA rows: MXFP8); see docs/operations/moe/streaming_signal_contract.md (sections 4a and 4c). With
         ``streaming_signal_capacity`` the ``execute`` workspace is the caller's signal workspace, which the caller resets
@@ -395,6 +396,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
             compact_sfa_sf_warp=compact_sfa_sf_warp,
+            producer_is_pdl_primary=producer_is_pdl_primary,
         )
         if self._is_rubin_kernel:
             reject_rubin_streaming_options(self.streaming_options, "dglu")

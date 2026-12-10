@@ -97,6 +97,7 @@ class GroupedGemmDgluBf16API(APIBase):
         streaming_signal_capacity: Optional[int] = None,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        producer_is_pdl_primary: bool = False,
     ) -> None:
         if acc_dtype is None:
             acc_dtype = cutlass.Float32
@@ -197,6 +198,7 @@ class GroupedGemmDgluBf16API(APIBase):
             streaming_signal_capacity=streaming_signal_capacity,
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+            producer_is_pdl_primary=producer_is_pdl_primary,
         )
         self.streaming_workspace_bytes = (
             None
