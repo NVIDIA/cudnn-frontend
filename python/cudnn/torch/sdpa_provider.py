@@ -39,9 +39,15 @@ Hybrid fallback to the C++ worker ops (bit-exact with the shadowed native
 kernel): dropout_p > 0, the padded dense backward (per-batch lengths), and an
 attn_bias no Python-API plan serves. Dense and varlen backward both run on the
 python API.
+
+Calls whose handling torch's C++ path changes inside the op, rather than at
+backend selection, also stay on that path, so the switch never drops one of its
+modes or workarounds: every dense call while TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1,
+and the masked backward that torch corrects for older cuDNN (_cpp_corrects_bwd).
 """
 
 import math
+import os
 from typing import Optional
 
 import torch
@@ -58,6 +64,24 @@ _lib: Optional[torch.library.Library] = None
 # torch = varlen calls passed to torch's own op body, see _honoring_backend).
 calls = {"fwd": 0, "bwd": 0, "fwd_cpp": 0, "bwd_cpp": 0, "fwd_fa2": 0, "bwd_fa2": 0, "fwd_torch": 0, "bwd_torch": 0}
 
+# torch's C++ path reads this once per process. With it set, that path rounds
+# dense sequence lengths up so one cuDNN graph serves many of them.
+_CPP_AVOID_RECOMPILE = os.environ.get("TORCH_CUDNN_SDPA_AVOID_RECOMPILE") == "1"
+
+
+def _cpp_corrects_bwd(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, attn_bias: Optional[torch.Tensor]) -> bool:
+    """Whether torch's C++ backward corrects this call's dQ after cuDNN runs.
+
+    cuDNN before 9.29.0 can return NaN dQ for fully masked query rows on
+    SM100/103 with head dimensions of 256; torch zeroes those rows when the
+    mask has at least 128 keys (pytorch/pytorch#209068).
+    """
+    if attn_bias is None or query.size(-1) != 256 or value.size(-1) != 256 or key.size(-2) < 128:
+        return False
+    if (torch.backends.cudnn.version() or 0) >= 92900:
+        return False
+    return torch.cuda.get_device_capability(query.device) in ((10, 0), (10, 3))
+
 
 def _fwd(
     query: torch.Tensor,
@@ -73,7 +97,7 @@ def _fwd(
 ):
     attn_scale = scale if scale is not None else 1.0 / math.sqrt(query.size(-1))
     served = None
-    if dropout_p == 0.0 and not return_debug_mask:
+    if dropout_p == 0.0 and not return_debug_mask and not _CPP_AVOID_RECOMPILE:
         # Below-autograd call: runs the raw CUDA impl (graph-cached cuDNN execute).
         if attn_bias is None:
             served = torch.ops.cudnn.sdpa_fwd(query, key, value, attn_scale, is_causal=is_causal, return_lse=compute_log_sumexp)
@@ -155,11 +179,13 @@ def _bwd(
 ):
     # Anything cudnn::sdpa_bwd does not serve goes to the C++ worker op
     # (bit-exact with the shadowed native kernel): dropout, the padded dense
-    # path (per-batch lengths) and an attention bias no plan serves. Everything
-    # else runs on the python API, closing the last C++ hop in a dense
-    # training step.
+    # path (per-batch lengths), an attention bias no plan serves, and the calls
+    # torch's C++ path handles its own way (see the module docstring).
+    # Everything else runs on the python API, closing the last C++ hop in a
+    # dense training step.
     served = None
-    if dropout_p == 0.0 and cum_seq_q is None:
+    stays_on_cpp = _CPP_AVOID_RECOMPILE or _cpp_corrects_bwd(query, key, value, attn_bias)
+    if dropout_p == 0.0 and cum_seq_q is None and not stays_on_cpp:
         attn_scale = scale if scale is not None else query.shape[-1] ** -0.5
         # aten hands us logsumexp as (B, H, S) fp32 — exactly the layout the dense
         # backward wants, modulo the trailing 1 the descriptor declares.
