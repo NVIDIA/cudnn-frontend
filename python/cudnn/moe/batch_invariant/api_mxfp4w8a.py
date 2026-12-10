@@ -6,8 +6,8 @@
 ``mxfp4.quant`` class (e2m1 values, two per byte, one UE8M0 scale per 32 elements; :class:`.api_fp4.MoEWeightsFp4` of the
 pair :data:`.api_fp4.MXFP4W8A`), the activations by the ``mxfp8.quant`` class (the canonical MXFP8 pack of :mod:`.api_mxfp8`),
 the two GEMMs as grouped placements of the dense mixed class of the part (both operands' block scales inside the mixed-format
-block-scaled step), the bf16 classes' chains, routing, deterministic permutation and slot-order combine. The quant pair
-TRTLLM-Gen serves as ``TrtllmFp4Config`` with ``QuantConfig(weight=MXFP4, activation=MXFP8)``.
+block-scaled step), the bf16 classes' chains, routing, deterministic permutation and slot-order combine. FlashInfer serves
+this quantization pair with ``QuantConfig(weight=MXFP4, activation=MXFP8)``.
 
 The op is the MX op (:mod:`.api_mxfp8`: the padded and the dense packings, the fused requantization of the intermediate, the
 unified grouped and swapped bodies on the block-scaled operand block) at a mixed instruction class: what the pair adds is the
