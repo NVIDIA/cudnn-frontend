@@ -59,7 +59,7 @@ from ..moe_kernel_helpers import (
 from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 #: ``pdl_mode`` values; the first is the default.
-PDL_MODES = ("wait_at_start", "trigger_then_wait_at_exit")
+PDL_MODES = ("wait_at_start", "wait_then_trigger", "trigger_then_wait_at_exit")
 
 
 @cute.jit
@@ -101,11 +101,13 @@ class MoEGroupedGemmWgradBF16Kernel:
         ``atomic_counter_claim`` without a caller's ``scheduler_counter``), the helper is launched the same way and waits
         at its start, so the chain is previous kernel -> helper -> this kernel.
     :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry.
-    :param pdl_mode: Where the kernel waits for the grid before it on the stream. ``"wait_at_start"`` (default) is the
-        ``use_pdl`` wait above. ``"trigger_then_wait_at_exit"`` (needs ``use_pdl``, no
-        ``launch_pdl_dependents_at_entry``) lets the kernel's own dependent launch at entry and waits at exit, so the
-        GEMM runs beside that grid: the caller guarantees that grid writes no input of this GEMM, other than the token
-        rows ``streaming_signal`` covers. The call must launch no helper kernel.
+    :param pdl_mode: Where the kernel waits for the grid before it on the stream and where it lets its own dependent
+        launch. ``"wait_at_start"`` (default) is the ``use_pdl`` wait above. The other two need ``use_pdl`` and place the
+        trigger themselves (no ``launch_pdl_dependents_at_entry``). ``"wait_then_trigger"``: the same wait, then every
+        thread lets the dependent launch, so the dependent starts only once that grid (and everything it waited for)
+        has ended. ``"trigger_then_wait_at_exit"`` lets the kernel's own dependent launch at entry and waits at exit, so
+        the GEMM runs beside that grid: the caller guarantees that grid writes no input of this GEMM, other than the
+        token rows ``streaming_signal`` covers. The call must launch no helper kernel.
     :param streaming_signal_rows: Token rows each entry of ``streaming_signal`` covers, a multiple of the K tile (64 for
         16-bit inputs); 0 (default) for no signal.
         With it, ``__call__`` takes ``streaming_signal``, a unit-stride rank-1 tensor of at least
@@ -215,7 +217,7 @@ class MoEGroupedGemmWgradBF16Kernel:
         if pdl_mode not in PDL_MODES:
             raise ValueError(f"pdl_mode must be one of {PDL_MODES}, got {pdl_mode!r}")
         wait_at_exit = pdl_mode == "trigger_then_wait_at_exit"
-        if wait_at_exit and (not use_pdl or launch_pdl_dependents_at_entry):
+        if pdl_mode != "wait_at_start" and (not use_pdl or launch_pdl_dependents_at_entry):
             raise ValueError(f"pdl_mode={pdl_mode!r} requires use_pdl and sets the trigger itself (no launch_pdl_dependents_at_entry)")
         if wait_at_exit and (input_order != WGradInputOrder.Tensor2D or weight_mode != MoEWeightMode.DENSE):
             raise ValueError(f"pdl_mode={pdl_mode!r}: the kernel reads the descriptors its helper kernel writes; use Tensor2D input and dense output")
@@ -237,6 +239,7 @@ class MoEGroupedGemmWgradBF16Kernel:
         self._trigger_at_entry = launch_pdl_dependents_at_entry or wait_at_exit
         self._wait_at_start = use_pdl and not wait_at_exit
         self._wait_at_exit = wait_at_exit
+        self._trigger_after_wait = pdl_mode == "wait_then_trigger"
         # Set per trace by __call__: the helper resets the workspace counter only without a caller's scheduler_counter.
         self._caller_counter = False
 
@@ -912,6 +915,8 @@ class MoEGroupedGemmWgradBF16Kernel:
         # pdl_mode='trigger_then_wait_at_exit' moves this wait to the kernel's end.
         if cutlass.const_expr(self._wait_at_start):
             cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self._trigger_after_wait):
+            cute.arch.griddepcontrol_launch_dependents()
 
         # =================================================================
         # Scheduler warp (warp 6)
