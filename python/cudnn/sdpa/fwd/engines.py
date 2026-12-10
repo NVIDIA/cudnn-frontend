@@ -5990,6 +5990,7 @@ def lower_dsl_prefill(
             and facts.device_cc in (*_THD_ORIGIN_CCS, (10, 7))
             and (
                 (facts.d_qk, facts.d_v) == (192, 128)
+                or (lowering_row_name == "sdpa_fwd_prefill_sm100" and facts.device_cc in _THD_ORIGIN_CCS and api.flavor == (192, 128))
                 or ((facts.d_qk, facts.d_v) == (64, 64) and api.packed_thd_split)
                 or ((facts.d_qk, facts.d_v) == (256, 256) and api.packed_thd_split and api.cga in (None, 2))
             )
