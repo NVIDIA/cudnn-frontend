@@ -373,46 +373,31 @@ g.build()
 
 #### Residual add + RMSNorm
 
-The engine also serves a graph whose RMSNorm input is the output of `graph.add` of two tensors, the residual add of a
-transformer block: `h = x + residual`, then `rmsnorm(h)`. The sum is a graph output, the updated residual. Both operands
-and the sum must have the same shape and dtype, and the add computes in FP32. The engine writes the sum rounded to that
-dtype (round-to-nearest-even, as `torch.add` computes it) and normalizes the sum as stored: Y and `INV_VARIANCE` are
-bit for bit those of the RMSNorm graph above over the written sum, so a fused and an unfused step give the same bits,
-in training as in rollout. The batch-invariance guarantee and the layout rules above apply to every row operand: X,
-the residual, the sum and Y.
+The engine also serves the residual add of a transformer block: `h = x + residual`, then `rmsnorm(h)`. The sum `h`, the
+output of `graph.add`, stays virtual, so it takes the intermediate dtype, FP32, and a pointwise `graph.identity` of it
+writes the updated residual, a graph output of the operands' dtype. Both operands and the stored sum must have the same
+shape and dtype, and the add and the identity compute in FP32. The engine normalizes the FP32 sum: Y and
+`INV_VARIANCE` are those of the class of the input dtype (its granules and summation order) over the FP32 values of the
+sum, and the stored sum is that sum rounded to its dtype (round-to-nearest-even, the bytes of `torch.add`). For FP32
+operands these are the bits of `torch.add` followed by the RMSNorm graph above. A graph that declares the sum itself an
+output is declined: a tensor of the operands' dtype, the norm would read it rounded. The batch-invariance guarantee and
+the layout rules above apply to every row operand: X, the residual, the stored sum and Y.
 
 An output may overwrite an input in place when it is bound to the same buffer with the same rows, strides and element
-size. Binding the sum to the residual and Y to X updates both in place; declare Y at the strides of X when X is
+size. Binding the stored sum to the residual and Y to X updates both in place; declare Y at the strides of X when X is
 strided. Any other overlap of an output with an input or another output is rejected at execute. This applies
 without the add too: Y may overwrite X in place.
 
 ```python
-# h = x + residual (written over the residual), y = rmsnorm(h) * w (written over x)
+# h = x + residual in FP32 (stored rounded over the residual), y = rmsnorm(h) * w (written over x)
 g = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
 x = g.tensor(dim=[rows, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
 residual = g.tensor(dim=[rows, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
-h = g.add(a=x, b=residual)
-h.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
-w = g.tensor(dim=[1, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
-eps = g.tensor(dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
-y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=h, scale=w, bias=None, epsilon=eps)
-y.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
-g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
-g.build()
-g.execute({x: x_buf, residual: r_buf, h: r_buf, w: w_buf, eps: eps_cpu, y: x_buf}, workspace)
-```
-
-To normalize the unrounded sum instead, keep the sum virtual (FP32, the intermediate dtype) and store it through a
-`graph.identity` of it, an output of the operands' dtype. The engine then writes the sum rounded to that dtype, as above,
-and normalizes the FP32 sum: Y and `INV_VARIANCE` are those of the class of the input dtype (its granules and summation
-order) over the FP32 values of the sum. For FP32 operands the two forms compute the same bits. The quantizing graphs
-below take either form.
-
-```python
-# h = x + residual in FP32 (stored rounded over the residual), y = rmsnorm(h) * w (written over x)
 h = g.add(a=x, b=residual)  # virtual: the intermediate dtype, FP32
 stored = g.identity(input=h)
 stored.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+w = g.tensor(dim=[1, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
+eps = g.tensor(dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
 y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=h, scale=w, bias=None, epsilon=eps)
 y.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
 g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
@@ -523,7 +508,7 @@ sf_linear.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3)
 #### RMSNorm + 1x128 FP8 quantization
 
 A `block_scale_quantize` of Y with `block_size=128`, FP8_E4M3 codes and FLOAT scales is the 1x128 FP8 recipe, with or
-without the residual add (over the rounded or the FP32 sum), with or without `enable_pdl`, and with Y also an output or
+without the residual add, with or without `enable_pdl`, and with Y also an output or
 stored by an `identity` of the virtual Y as above. For each block of 128 consecutive elements of a row of Y, in its
 declared dtype as above:
 

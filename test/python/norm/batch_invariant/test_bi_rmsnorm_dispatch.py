@@ -65,14 +65,6 @@ def test_unsupported_graph_raises_instead_of_falling_back(bi_device, case):
         graph.build([cudnn.heur_mode.A])
 
 
-def test_an_fp32_sum_of_fp32_rows_is_the_rounded_class():
-    """Rounding an FP32 sum to FP32 changes nothing, so the FP32-sum form of FP32 rows is the rounded class itself."""
-    from cudnn.norm.batch_invariant._spec import class_for
-
-    assert class_for(2048, "fp32", residual=True, fp32_sum=True) == class_for(2048, "fp32", residual=True)
-    assert class_for(2048, "bf16", residual=True, fp32_sum=True).name.endswith(",residual-fp32]")
-
-
 def test_classes_of_one_cta_keep_their_lanes():
     """Every class of at most 65536 elements keeps the granule and lane count it had before rows could span a cluster,
     so its bits are unchanged."""

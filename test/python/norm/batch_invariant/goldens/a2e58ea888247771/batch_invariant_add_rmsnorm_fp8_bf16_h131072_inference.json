@@ -27,7 +27,7 @@
   "outputs": {
     "q": {
       "dtype": "torch.float8_e4m3fn",
-      "sha256": "e91aff4793842ef6ee28e50bdfa37232a7e5e2f57ef9ec8010a9fe4ecd0c56ce",
+      "sha256": "61989624ef841592f29f6645031c0eacfb70699460e325b8be1b31130b2544e8",
       "shape": [
         37,
         131072

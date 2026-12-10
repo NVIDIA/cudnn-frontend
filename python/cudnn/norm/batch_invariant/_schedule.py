@@ -107,16 +107,15 @@ def select_schedule(
     knobs: Optional[Knobs] = None,
     residual: bool = False,
     quant: Optional[QuantEpilogue] = None,
-    fp32_sum: bool = False,
 ) -> Schedule:
-    """The schedule of one launch shape on ``device``; ``residual`` normalizes the sum of two rows (unrounded with
-    ``fp32_sum``), and ``quant`` encodes Y.
+    """The schedule of one launch shape on ``device``; ``residual`` normalizes the FP32 sum of two rows, and ``quant``
+    encodes Y.
 
     ``knobs`` pins a placement; any well-formed one gives the same bits.
     """
     if rows <= 0 or rows >= 2**31:
         raise NotImplementedError("batch_invariant_rmsnorm requires a positive int32 row count")
-    cls = class_for(hidden, in_dtype, residual, quant, fp32_sum)
+    cls = class_for(hidden, in_dtype, residual, quant)
     return schedule_for(cls, rows, *part_for(device, cls, knobs), knobs)
 
 

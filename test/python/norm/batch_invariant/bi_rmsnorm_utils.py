@@ -56,8 +56,8 @@ def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, r
 
     With ``heads`` above 1 the rows are ``heads`` per token of a fused projection, read and written through a token
     stride and a head stride; the rest of the output projection must stay untouched. With ``residual`` each row is the
-    sum of a row of X and a row of a residual, which the kernel writes out too; with heads, the residual and the sum
-    are heads of projections of their own; ``residual="fp32"`` normalizes their FP32 sum. With ``quant``, a key of
+    FP32 sum of a row of X and a row of a residual, which the kernel writes out rounded too; with heads, the residual
+    and the sum are heads of projections of their own. With ``quant``, a key of
     ``BLOCK_RECIPES``, the kernel writes the FP32 Y block-scale quantized (with the NVFP4 global scale 0.75) instead of
     Y, its scales in the recipe's first layout of ``SCALE_LAYOUTS`` (the 128x4 layout of scale bytes, the column layout
     of FP32 scales), and with ``both_layouts`` the scale bytes also linear; with ``copy`` (a dtype) it also stores Y
@@ -86,13 +86,12 @@ def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, r
     def strides_of(t):
         return (t.stride(0), t.stride(1)) if heads > 1 else (hidden, 0)
 
-    fp32_sum = residual == "fp32"
     x = rows_of(41)
     w = weight(hidden, dtype, 42, device)
     r = rows_of(43) if residual else None
     h_ref = add_rounded(x, r).reshape(rows, hidden) if residual else None
-    y_ref, rstd_ref = exact(norm_input(x, r, fp32_sum).reshape(rows, hidden), w, in_dtype=dtype)
-    kw = dict(residual=bool(residual), fp32_sum=fp32_sum)
+    y_ref, rstd_ref = exact(norm_input(x, r).reshape(rows, hidden), w, in_dtype=dtype)
+    kw = dict(residual=bool(residual))
     schedule, _ = build_kernel(rows, hidden, tag, tag, tag, True, device.index, **kw)
     part, _ = part_for(device.index, schedule.cls)
     placements = [k for k in choose_placements(schedule.cls) if k.cluster <= part.max_cluster]
@@ -140,8 +139,8 @@ def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, r
 
 def _assert_block_placements(device, rows, hidden, dtype, choose_placements, recipe, residual=False, copy=None, both_layouts=False):
     """:func:`assert_placements` of a block-scaled Q, against the quantizer model of the exact FP32 Y (``quantize_blocks``);
-    with ``residual`` of the sum of X and a residual, which the kernel also writes out (``"fp32"`` normalizes the FP32
-    sum); with ``copy`` the exact Y in that dtype, which the kernel also stores, and with ``both_layouts`` the linear
+    with ``residual`` of the FP32 sum of X and a residual, which the kernel also writes out rounded; with ``copy`` the
+    exact Y in that dtype, which the kernel also stores, and with ``both_layouts`` the linear
     scale bytes as well."""
     from determinism_utils import assert_bitwise
 
@@ -157,17 +156,17 @@ def _assert_block_placements(device, rows, hidden, dtype, choose_placements, rec
     w = weight(hidden, dtype, 42, device)
     r = adversarial(rows, hidden, dtype, 43, device) if residual else None
     h_ref = add_rounded(x, r) if residual else None
-    y32, rstd_ref = exact(norm_input(x, r, residual == "fp32"), w, out_dtype=torch.float32, in_dtype=dtype)
+    y32, rstd_ref = exact(norm_input(x, r), w, out_dtype=torch.float32, in_dtype=dtype)
     expected = {**quantize_blocks(y32, recipe, layout), "rstd": rstd_ref}
     if residual:
         expected["sum"] = h_ref
     if copy is not None:
-        expected["y"] = exact(norm_input(x, r, residual == "fp32"), w, out_dtype=copy, in_dtype=dtype)[0]
+        expected["y"] = exact(norm_input(x, r), w, out_dtype=copy, in_dtype=dtype)[0]
     if both_layouts:
         expected["sf_linear"] = quantize_blocks(y32, recipe, "linear")["sf"]
     gs = torch.full((1,), 0.75, dtype=torch.float32, device=device)
     copy_dtype = TAGS[copy] if copy is not None else ""
-    kw = dict(residual=bool(residual), quant=quant, store_y=copy is not None, sf_layout=layout, fp32_sum=residual == "fp32")
+    kw = dict(residual=bool(residual), quant=quant, store_y=copy is not None, sf_layout=layout)
     kw.update(copy_dtype=copy_dtype, sf_linear=both_layouts)
     schedule, _ = build_kernel(rows, hidden, tag, tag, "fp32", True, device.index, **kw)
     part, _ = part_for(device.index, schedule.cls)
@@ -299,44 +298,40 @@ def build(x, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=
 
 
 def add_rounded(x, residual):
-    """The class's sum of two rows: ``add.rn`` in FP32, rounded to the input dtype."""
+    """The sum a residual class writes out: the FP32 sum of two rows (:func:`add_fp32`), rounded to the input dtype."""
     return add_fp32(x, residual).to(x.dtype)
 
 
 def add_fp32(x, residual):
-    """The FP32 sum of two rows, ``add.rn``: what a class with an FP32 sum normalizes."""
+    """The FP32 sum of two rows, ``add.rn``: what a residual class normalizes."""
     total = add_rn(x.float().cpu().numpy(), residual.float().cpu().numpy())
     return torch.from_numpy(total).reshape(x.shape).to(x.device)
 
 
-def norm_input(x, residual, fp32_sum=False):
-    """The rows a class normalizes: ``x``, the sum with ``residual`` rounded to its dtype, or with ``fp32_sum`` the FP32
-    sum."""
+def norm_input(x, residual):
+    """The rows a class normalizes: ``x``, or its FP32 sum with ``residual``."""
     if residual is None:
         return x
-    return add_fp32(x, residual) if fp32_sum else add_rounded(x, residual)
+    return add_fp32(x, residual)
 
 
-def residual_sum(graph, xt, x, residual, fp32_sum=False):
+def residual_sum(graph, xt, x, residual):
     """The residual add of a test graph over X ``xt``: ``(residual tensor, the norm's input, the stored sum)``. The sum
-    is a graph output of X's dtype, or with ``fp32_sum`` virtual (FP32) and stored by an identity of it."""
+    is virtual (FP32) and stored by an identity of it, a graph output of X's dtype."""
     rt = graph.tensor(name="residual", dim=residual.size(), stride=residual.stride(), data_type=residual.dtype)
     ht = graph.add(a=xt, b=rt, name="residual_add")
-    if not fp32_sum:
-        ht.set_output(True).set_data_type(x.dtype)
-        return rt, ht, ht
     st = graph.identity(input=ht, name="residual_store")
     st.set_output(True).set_data_type(x.dtype)
     return rt, ht, st
 
 
-def build_add(x, residual, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=False, y_strides=None, pdl=False, fp32_sum=False):
+def build_add(x, residual, w, *, training=False, out_dtype=None, note=True, eps=EPS, override=False, y_strides=None, pdl=False):
     """A built residual-add graph, ``h = x + residual`` then ``rmsnorm(h)``, and ``run(rows=None, in_place=False) ->
     {"sum", "y", ["rstd"]}`` over freshly allocated outputs: the sum packed, Y packed or at ``y_strides``.
 
     ``in_place`` binds the sum to a copy of the residual and Y to a copy of X, so that each overwrites an input. With ``override`` the graph is built for ``x`` and ``run(rows)`` takes the leading ``rows`` rows through
-    execute-time shape overrides of every row operand and the inverse RMS. ``pdl`` as in :func:`build`. With ``fp32_sum``
-    the norm reads the FP32 sum, which an identity stores (see :func:`residual_sum`).
+    execute-time shape overrides of every row operand and the inverse RMS. ``pdl`` as in :func:`build`. The norm reads
+    the FP32 sum, which an identity stores (see :func:`residual_sum`).
     """
     graph = cudnn.pygraph(
         intermediate_data_type=cudnn.data_type.FLOAT,
@@ -344,7 +339,7 @@ def build_add(x, residual, w, *, training=False, out_dtype=None, note=True, eps=
         is_override_shape_enabled=override,
     )
     xt = graph.tensor(name="X", dim=x.size(), stride=x.stride(), data_type=x.dtype)
-    rt, ht, st = residual_sum(graph, xt, x, residual, fp32_sum)
+    rt, ht, st = residual_sum(graph, xt, x, residual)
     scale = w.view(*([1] * (x.dim() - 1)), -1)
     wt = graph.tensor(name="scale", dim=scale.size(), stride=scale.stride(), data_type=w.dtype)
     eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
@@ -416,7 +411,6 @@ def build_quant(
     override=False,
     q_strides=None,
     pdl=False,
-    fp32_sum=False,
     y_copy=None,
 ):
     """A built graph that quantizes Y per tensor to FP8, and ``run(rows=None, scale_value=0.37) -> {"q", ["y"], ["sum"],
@@ -425,8 +419,8 @@ def build_quant(
     ``op`` (``"mul"``, ``"div"``, or ``"mul_rcp"``: a mul by the ``reciprocal`` of the scale) applies a one-element FP32
     scale to Y, declared in ``leaf`` (virtual, or also an output with ``y_output``; with ``y_copy``, a dtype, stored as
     the output ``"y"`` of a pointwise identity of the virtual Y), and the op's output Q is FP8 ``fmt``; with ``op=None``
-    Y itself is declared FP8. With ``residual`` the norm reads ``x + residual``, written out as the sum (``fp32_sum`` as
-    in :func:`build_add`). Q is packed or at ``q_strides``. With ``override`` the graph is built for ``x`` and
+    Y itself is declared FP8. With ``residual`` the norm reads the FP32 ``x + residual``, written out rounded as the sum
+    (see :func:`residual_sum`). Q is packed or at ``q_strides``. With ``override`` the graph is built for ``x`` and
     ``run(rows)`` takes the leading ``rows`` entries of its first axis through execute-time shape overrides of every row
     operand and the inverse RMS. ``pdl`` as in :func:`build`.
     """
@@ -439,7 +433,7 @@ def build_quant(
     rt = st_sum = None
     norm_in = xt
     if residual is not None:
-        rt, norm_in, st_sum = residual_sum(graph, xt, x, residual, fp32_sum)
+        rt, norm_in, st_sum = residual_sum(graph, xt, x, residual)
     scale = w.view(*([1] * (x.dim() - 1)), -1)
     wt = graph.tensor(name="scale", dim=scale.size(), stride=scale.stride(), data_type=w.dtype)
     eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
@@ -518,11 +512,11 @@ def quantize_tensor(leaves, fmt, op, scale_value):
     return torch.from_numpy(np.asarray(v, np.float32)).clamp(-top, top).to(FP8[fmt]).to(leaves.device)
 
 
-def exact_quant(x, w, *, fmt="e4m3", op="mul", leaf=torch.float32, y_output=False, residual=None, scale_value=0.37, training=True, fp32_sum=False, y_copy=None):
+def exact_quant(x, w, *, fmt="e4m3", op="mul", leaf=torch.float32, y_output=False, residual=None, scale_value=0.37, training=True, y_copy=None):
     """What :func:`build_quant`'s ``run(scale_value=...)`` returns, from the exact model; the inverse RMS with ``training``;
     a copy of Y converted from ``leaf`` to ``y_copy``."""
     total = add_rounded(x, residual) if residual is not None else x
-    y, rstd = exact(norm_input(x, residual, fp32_sum), w, out_dtype=torch.float32 if op is None else leaf, in_dtype=x.dtype)
+    y, rstd = exact(norm_input(x, residual), w, out_dtype=torch.float32 if op is None else leaf, in_dtype=x.dtype)
     out = {"q": quantize_tensor(y, fmt, op, scale_value)}
     if training:
         out["rstd"] = rstd
@@ -609,7 +603,6 @@ def build_block_quant(
     eps=EPS,
     override=False,
     pdl=False,
-    fp32_sum=False,
     y_copy=None,
 ):
     """A built graph that quantizes Y by ``block_scale_quantize`` along its last axis, and ``run(rows=None, gs=0.75) ->
@@ -623,7 +616,7 @@ def build_block_quant(
     ``recipe`` is a key of ``BLOCK_RECIPES``; with ``global_scale`` (by default, for the NVFP4 chain alone) every quantize
     takes one one-element FP32 ``global_scale`` bound to ``run``'s value. Y is declared ``leaf`` (virtual, or also an
     output with ``y_output``); with ``y_copy`` (a dtype) the virtual Y is also stored, as the output ``"y"`` of a
-    pointwise identity in that dtype. ``residual``, ``training``, ``override``, ``pdl`` and ``fp32_sum`` are as in
+    pointwise identity in that dtype. ``residual``, ``training``, ``override`` and ``pdl`` are as in
     :func:`build_quant`. ``run(rows, keep_sf=True)`` overrides every row operand but the scale bytes
     (``keep_sf="linear"``: but the linear ones); ``run(in_place=True)`` binds the sum over a copy of the residual and a
     stored Y of X's dtype over a copy of X, ``run(in_place="sum")`` the sum alone.
@@ -640,7 +633,7 @@ def build_block_quant(
     rt = st_sum = None
     norm_in = xt
     if residual is not None:
-        rt, norm_in, st_sum = residual_sum(graph, xt, x, residual, fp32_sum)
+        rt, norm_in, st_sum = residual_sum(graph, xt, x, residual)
     scale = w.view(*([1] * (x.dim() - 1)), -1)
     wt = graph.tensor(name="scale", dim=scale.size(), stride=scale.stride(), data_type=w.dtype)
     eps_cpu = torch.full((1,) * x.dim(), eps, dtype=torch.float32)
@@ -804,7 +797,6 @@ def exact_block_quant(
     residual=None,
     gs=0.75,
     training=True,
-    fp32_sum=False,
     y_copy=None,
 ):
     """What :func:`build_block_quant`'s ``run(gs=...)`` returns: the exact model of the norm, quantized by
@@ -812,7 +804,7 @@ def exact_block_quant(
     ``leaf`` to ``y_copy``."""
     global_scale = nvfp4_chain(recipe) if global_scale is None else global_scale
     total = add_rounded(x, residual) if residual is not None else x
-    y, rstd = exact(norm_input(x, residual, fp32_sum), w, out_dtype=leaf, in_dtype=x.dtype)
+    y, rstd = exact(norm_input(x, residual), w, out_dtype=leaf, in_dtype=x.dtype)
     layouts = _layouts(layout or SCALE_LAYOUTS[recipe][0])
     out = quantize_blocks(y, recipe, layouts[0], gs, global_scale)
     if len(layouts) == 2:
