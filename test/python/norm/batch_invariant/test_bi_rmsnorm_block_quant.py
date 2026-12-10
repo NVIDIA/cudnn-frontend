@@ -239,13 +239,14 @@ def test_both_scale_layouts(bi_device, hidden, dtype, recipe, layouts):
     assert_bitwise(fused, exact_block_quant(x, w, recipe=recipe, layout=layouts), "exact model")
 
 
-def test_residual_add_copy_and_both_layouts_in_place(bi_device):
+@pytest.mark.parametrize("fp32_sum", [False, True], ids=["rounded-sum", "fp32-sum"])
+def test_residual_add_copy_and_both_layouts_in_place(bi_device, fp32_sum):
     """The residual add with every output of the fused graph: the sum written over the residual and a BF16 copy of Y
-    over X in place, the codes and the scale bytes in both layouts; the identity that stores the sum is a node apart
-    from the identity of Y."""
+    over X in place, the codes and the scale bytes in both layouts; over the FP32 sum too, whose identity is a node
+    apart from the identity of Y."""
     x, w = _inputs(ROWS, 4096, torch.bfloat16, 45, bi_device)
     r = adversarial(ROWS, 4096, torch.bfloat16, 47, bi_device)
-    kw = dict(recipe="nvfp4", layout=("128x4", "linear"), y_copy=torch.bfloat16, residual=r)
+    kw = dict(recipe="nvfp4", layout=("128x4", "linear"), y_copy=torch.bfloat16, residual=r, fp32_sum=fp32_sum)
     run = build_block_quant(x, w, training=True, **kw)[1]
     expected = exact_block_quant(x, w, **kw)
     assert_bitwise(run(), expected, "separate outputs")
@@ -417,14 +418,14 @@ def test_head_views(bi_device, recipe):
         ("mxfp4", False, None),
         ("nvfp4", True, None),
         ("nvfp4_b32", True, torch.bfloat16),
-        ("nvfp4", True, torch.bfloat16),
-        ("fp8_1x128", True, None),
+        ("nvfp4", "fp32", torch.bfloat16),
+        ("fp8_1x128", "fp32", None),
     ],
-    ids=["nvfp4", "mxfp4", "nvfp4-add", "nvfp4_b32-add-copy-both-layouts", "nvfp4-add-copy-both-layouts", "fp8-1x128-add"],
+    ids=["nvfp4", "mxfp4", "nvfp4-add", "nvfp4_b32-add-copy-both-layouts", "nvfp4-add-fp32-sum-copy-both-layouts", "fp8-1x128-add-fp32-sum"],
 )
 def test_placements_compute_the_class(bi_device, recipe, residual, copy):
-    """Placements that stage rows, read them back from shared memory (with the residual add, the two staged rows added
-    again into the FP32 sum), and hold several rows per warp or per CTA
+    """Placements that stage rows, read them back from shared memory (with the residual add, the sum the fold wrote
+    over the staged X, or for the FP32 sum the two staged rows added again), and hold several rows per warp or per CTA
     give the bytes of the standalone quantizer (or the model of the NVFP4 chain, or of the 1x128 FP8 recipe), with a copy
     of Y and both scale layouts too."""
     assert_placements(bi_device, ROWS, 4096, torch.bfloat16, staging_placements, residual=residual, quant=recipe, copy=copy, both_layouts=copy is not None)
@@ -671,16 +672,17 @@ def test_fp8_1x128_boundary_blocks(bi_device, leaf):
     assert (scale[:, b] == floor).all() and (q[:, b] == 0x7F).all(), "all-nan: the scale of 1e-4, NaN codes"
 
 
-def test_fp8_1x128_add_with_y_and_sum_in_place(bi_device):
+@pytest.mark.parametrize("fp32_sum", [True, False], ids=["fp32-sum", "rounded-sum"])
+def test_fp8_1x128_add_with_y_and_sum_in_place(bi_device, fp32_sum):
     """The add + RMSNorm step with the 1x128 FP8 quantization: the sum written over the residual in place (the FP32 sum,
-    stored rounded through its identity), Y in BF16 a graph output beside the E4M3 codes, and the
+    stored rounded through its identity, or the rounded sum), Y in BF16 a graph output beside the E4M3 codes, and the
     FP32 scales by column. The sum and Y are those of the add + RMSNorm graph that stores Y, Q and its scales quantize
     that Y, and every output is the exact model's."""
     x, w = _inputs(ROWS, 4096, torch.bfloat16, 45, bi_device)
     r = adversarial(ROWS, 4096, torch.bfloat16, 47, bi_device)
-    kw = dict(recipe="fp8_1x128", layout="column", residual=r, leaf=torch.bfloat16, y_output=True)
+    kw = dict(recipe="fp8_1x128", layout="column", residual=r, leaf=torch.bfloat16, y_output=True, fp32_sum=fp32_sum)
     fused = build_block_quant(x, w, training=True, **kw)[1](in_place="sum")
-    unfused = build_add(x, r, w, training=True)[1]()
+    unfused = build_add(x, r, w, training=True, fp32_sum=fp32_sum)[1]()
     assert_bitwise({k: fused[k] for k in ("sum", "y", "rstd")}, unfused, "fused sum and Y vs add + RMSNorm")
     assert_bitwise({k: fused[k] for k in ("q", "sf")}, quantize_blocks(unfused["y"], "fp8_1x128", "column"), "fused vs quantized Y")
     assert_bitwise(fused, exact_block_quant(x, w, **kw), "exact model")

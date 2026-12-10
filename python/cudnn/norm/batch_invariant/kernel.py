@@ -23,14 +23,15 @@ copies each thread's granules of the current and the next ``stages - 1`` row
 groups into shared memory with ``cp.async`` and reads back only what it copied
 itself, so the copies need no barrier.
 
-With a residual add the row is the FP32 sum of two input rows: each granule of
-both is loaded (or staged, into twin buffers) and summed, and the sum is written
-out rounded to the input dtype while the reduction folds it, so that the store
-of the sum overlaps the reduction; the store pass writes Y. A staged row the
-store pass reads back is summed again from both staged granules, as the fold
-pass summed it; a row read straight from global memory is loaded whole before
-the first granule of the sum is stored, since a load after a store that may
-alias it waits for it. Every
+With a residual add the row is the sum of two input rows: each granule of both
+is loaded (or staged, into twin buffers), summed and rounded to the input dtype
+as the class defines, and written out as the sum while the reduction folds it,
+so that the store of the sum overlaps the reduction; the store pass writes Y. A
+staged row the store pass reads back gets the sum written over its staged X
+granule, so the store pass reads one buffer and does not add again (a class
+that keeps the FP32 sum adds the two staged granules again instead); a row read
+straight from global memory is loaded whole before the first granule of the
+sum is stored, since a load after a store that may alias it waits for it. Every
 thread reads a granule of an input row before it writes the same granule of an
 output row, a store pass that reads the row back reads the staged copy, and
 only the thread that owns a granule touches it, so an output may overwrite an
@@ -128,8 +129,7 @@ class KernelConfig:
     cluster: int
     #: Rows per token: row ``r`` lies at ``(r // heads) * token stride + (r % heads) * head stride``.
     heads: int = 1
-    #: Each row is the FP32 sum of a row of X and a row of the residual, written out rounded to the input dtype next
-    #: to Y (``_spec``).
+    #: Each row is the rounded sum of a row of X and a row of the residual, written out next to Y.
     residual: bool = False
     #: The encoding of the quantized output Q, if the kernel writes one; ``out_dtype`` is then the dtype Y is rounded to
     #: before it is encoded.
@@ -142,6 +142,8 @@ class KernelConfig:
     #: Programmatic dependent launch: the kernel waits for the preceding grid before its first global access and
     #: releases the next grid once its row groups are written.
     pdl: bool = False
+    #: The residual add's row is the FP32 sum, written out rounded to the input dtype (``_spec``).
+    fp32_sum: bool = False
     #: The dtype of the identity copy of a quantized Y the kernel stores in place of Y (``store_y``): Y converted from
     #: ``out_dtype`` with ``cvt.rn``. A block-scaled kernel stores a copy as it encodes each granule, Y itself after.
     copy_dtype: str = ""
@@ -280,6 +282,7 @@ def make_config(
         store_y=store_y,
         sf_layout=sf_layout,
         pdl=pdl,
+        fp32_sum=cls.fp32_sum,
         copy_dtype=copy_dtype,
         sf_linear=sf_linear,
     )
@@ -379,8 +382,8 @@ def _stage_rows(cfg: cutlass.Constexpr, xbuf, resbuf, buf, x_ptr, x_stride, x_he
 
 @cute.jit
 def _load_granule(cfg: cutlass.Constexpr, x_src, x_base, r_src, r_base, g, xs, slot: cutlass.Constexpr):
-    """Widen granule ``g`` of the row at ``x_src + x_base`` into ``xs[slot:]``; with a residual add, the FP32 sum of it
-    and granule ``g`` of the residual row at ``r_src + r_base``."""
+    """Widen granule ``g`` of the row at ``x_src + x_base`` into ``xs[slot:]``; with a residual add, the sum of it and
+    granule ``g`` of the residual row at ``r_src + r_base``, rounded to the input dtype."""
     V: cutlass.Constexpr = cfg.vector
     _load_floats(x_src, x_base + g * V, V, cfg.in_dtype, xs, slot)
     if cutlass.const_expr(cfg.residual):
@@ -391,14 +394,19 @@ def _load_granule(cfg: cutlass.Constexpr, x_src, x_base, r_src, r_base, g, xs, s
 
 @cute.jit
 def _add_granule(cfg: cutlass.Constexpr, xs, slot: cutlass.Constexpr, rs, rslot: cutlass.Constexpr):
-    """Replace ``xs[slot:]`` by its FP32 sum with ``rs[rslot:]``."""
+    """Replace ``xs[slot:]`` by its sum with ``rs[rslot:]``, rounded to the input dtype unless the class keeps the FP32
+    sum."""
     for e in cutlass.range_constexpr(cfg.vector):
-        xs[slot + e] = cute.math.add(xs[slot + e], rs[rslot + e], rounding=RN)
+        total = cute.math.add(xs[slot + e], rs[rslot + e], rounding=RN)
+        if cutlass.const_expr(cfg.in_dtype != "fp32" and not cfg.fp32_sum):
+            total = total.to(_ELEMENT[cfg.in_dtype]).to(Float32)
+        xs[slot + e] = total
 
 
 @cute.jit
 def _store_granule(cfg: cutlass.Constexpr, xs, slot: cutlass.Constexpr, ptr, base, g):
-    """Store ``xs[slot:]``, rounded to the input dtype, as granule ``g`` of the row at ``ptr + base``."""
+    """Store ``xs[slot:]``, rounded to the input dtype (values of it, or an FP32 sum), as granule ``g`` of the row at
+    ``ptr + base``."""
     V: cutlass.Constexpr = cfg.vector
     et: cutlass.Constexpr = _ELEMENT[cfg.in_dtype]
     if cutlass.const_expr(V == 1):
@@ -427,6 +435,10 @@ def _fold_granule(
     if cutlass.const_expr(cfg.residual):
         if store:
             _store_granule(cfg, xs, slot, h_out[0], h_base, g)
+        if cutlass.const_expr(not cfg.x_regs and not cfg.fp32_sum):
+            # The store pass reads the sum back from X's staged granule, which only this thread reads and refills. An
+            # FP32 sum does not fit the staged granule; the store pass adds the two staged granules again instead.
+            _store_granule(cfg, xs, slot, x_src, x_base, gx)
     for e in cutlass.range_constexpr(cfg.vector):
         acc[i] = cute.math.fma(xs[slot + e], xs[slot + e], acc[i], rounding=RN)
 
@@ -724,12 +736,12 @@ def _store_rstd(cfg: cutlass.Constexpr, rstd_out, row, t, lo, rstd):
 @cute.jit
 def _read_back(cfg: cutlass.Constexpr, staged, gx, xs):
     """Read granule ``gx`` of a staged row into ``xs[0:]`` for the store pass: ``staged`` holds the staged X and
-    residual and the row's offset in both. With a residual add the FP32 sum does not fit the staged granule, so it is
-    added again from both staged granules, as the fold pass added it."""
+    residual and the row's offset in both. With a residual add it is the sum the fold pass wrote over X's granule; an
+    FP32 sum is added again from both staged granules, as the fold pass added it."""
     x_src, r_src, base = staged
     V: cutlass.Constexpr = cfg.vector
     _load_floats(x_src, base + gx * V, V, cfg.in_dtype, xs, 0)
-    if cutlass.const_expr(cfg.residual):
+    if cutlass.const_expr(cfg.fp32_sum):
         rs = cute.make_rmem_tensor((V,), Float32)
         _load_floats(r_src, base + gx * V, V, cfg.in_dtype, rs, 0)
         _add_granule(cfg, xs, 0, rs, 0)
@@ -1651,7 +1663,7 @@ def compile_config(cfg: KernelConfig, device: int) -> Compiled:
             *([Int64(0)] * 2),
             Int64(0) if cfg.sf_linear else None,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
-            cache_key=f"batch_invariant_rmsnorm_v4_{cfg}",
+            cache_key=f"batch_invariant_rmsnorm_v3_{cfg}",
             symbol="batch_invariant_rmsnorm",
             options="--enable-tvm-ffi",
         )
@@ -1672,13 +1684,14 @@ def build(
     quant: Optional[QuantEpilogue] = None,
     store_y: bool = True,
     sf_layout: str = "",
+    fp32_sum: bool = False,
     copy_dtype: str = "",
     sf_linear: bool = False,
 ):
-    """The schedule and compiled launch for ``rows`` rows of ``hidden`` elements, ``heads`` rows per token, each the FP32
-    sum of a row of X and a row of the residual with ``residual``, and with ``quant`` a quantized
+    """The schedule and compiled launch for ``rows`` rows of ``hidden`` elements, ``heads`` rows per token, each the sum of
+    a row of X and a row of the residual with ``residual`` (kept in FP32 with ``fp32_sum``), and with ``quant`` a quantized
     output (Y too with ``store_y``, in ``copy_dtype`` when set; the scale bytes of a block-scaled one in ``sf_layout``,
     and with ``sf_linear`` also linear)."""
-    schedule = select_schedule(rows, hidden, in_dtype, device, knobs, residual, quant)
+    schedule = select_schedule(rows, hidden, in_dtype, device, knobs, residual, quant, fp32_sum)
     cfg = make_config(schedule.cls, schedule.knobs, w_dtype, out_dtype, with_rstd, heads, store_y, sf_layout, copy_dtype=copy_dtype, sf_linear=sf_linear)
     return schedule, compile_config(cfg, device)

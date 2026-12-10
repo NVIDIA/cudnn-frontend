@@ -4,10 +4,10 @@
 """Graph engine for RMSNorm forward graphs that request the ``BATCH_INVARIANT`` numerical note.
 
 The graph's X may be the output of a pointwise add of two tensors of its shape and dtype (a residual add,
-``h = x + residual`` followed by ``rmsnorm(h)``), virtual in FP32, with a pointwise ``identity`` of it a graph output
-of the addends' dtype. The engine then reads both addends, normalizes their FP32 sum and writes it, rounded, through
-the identity's output. A sum that is itself a graph output is a tensor of that dtype, which the norm would read
-rounded; the engine declines it.
+``h = x + residual`` followed by ``rmsnorm(h)``). The engine then reads both addends, writes their sum, rounded to the
+dtype of X, and normalizes the sum as stored: Y and the inverse RMS are those of the same graph without the add over
+the written sum. When the sum is virtual, in FP32, and a pointwise ``identity`` of it is a graph output of X's dtype,
+the engine normalizes the FP32 sum and writes it rounded through the identity's output instead.
 
 Y may be quantized (``_spec`` states the arithmetic): a pointwise ``mul`` or ``div`` of Y by a one-element FP32 device
 tensor (or a ``mul`` by the pointwise ``reciprocal`` of one) whose output Q is FP8_E4M3 or FP8_E5M2, a Y declared FP8
@@ -24,7 +24,8 @@ under the rules of Y.
 
 With the rmsnorm node's ``enable_pdl`` the kernel launches with programmatic dependent launch: it may start while
 the preceding kernel on the stream finishes, waits for that kernel's writes before it reads an operand, and lets the
-next kernel start once its rows are written. The bits are those of the same graph without it.
+next kernel start once its rows are written. The bits are those of the same graph without it. Under
+``CUDNN_FRONTEND_DISABLE_PDL=1`` (``cudnn.frost.pdl``), read when the plan is built, it launches plainly.
 
 An output may overwrite an input in place: Y or the sum may be bound to the buffer of X or of the residual when it
 covers the same rows at the same strides with elements of the same size, such as the sum over the residual and Y over
@@ -109,7 +110,7 @@ class _RmsNorm:
     only with a quantized Y, and Y unless it is virtual) to its tensor, and ``layouts`` to its rows, all cut into the
     same heads. ``out_dtype`` is the dtype of Y; ``quant`` the encoding of Q, whose FP32 scale tensor is ``factor``,
     and ``sf`` the tensor of the scale bytes of a block-scaled Q, laid out as ``sf_layout``. ``pdl`` launches the kernel
-    with programmatic dependent launch. With a residual add the kernel normalizes the FP32 sum, which
+    with programmatic dependent launch. ``fp32_sum`` normalizes the FP32 sum of the residual add, which
     ``operands["sum"]`` stores rounded. ``sf_linear`` is the tensor of the scale bytes in the linear layout when the
     graph writes both layouts. The row operand Y of a quantized graph is Y itself or, with ``copy_dtype``, the output of
     an identity of the virtual Y in that dtype.
@@ -131,6 +132,7 @@ class _RmsNorm:
     sf: Optional[object] = None
     sf_layout: str = ""
     pdl: bool = False
+    fp32_sum: bool = False
     sf_linear: Optional[object] = None
     copy_dtype: str = ""
 
@@ -217,8 +219,7 @@ def _match(graph) -> _RmsNorm:
     if reason:
         raise NotImplementedError(f"{NAME}: {reason}")
     operands = {"X": facts.x_t, "Y": facts.y_t}
-    if facts.x_addends:
-        _match_residual_add(facts, operands)
+    fp32_sum = facts.x_addends != () and _match_residual_add(facts, operands)
     quantized = _match_quantization(facts, operands)
     scale = facts.scale_t
     for what, tensor in (*operands.items(), ("scale", scale)):
@@ -262,7 +263,7 @@ def _match(graph) -> _RmsNorm:
     in_dtype = _DTYPES[x.get_data_type()]
     quant = quantized.quant if quantized is not None else None
     out_dtype = quant.leaf_dtype if quant is not None else _DTYPES[operands["Y"].get_data_type()]
-    vector = class_for(hidden, in_dtype, facts.x_addends != ()).vector
+    vector = class_for(hidden, in_dtype, facts.x_addends != (), fp32_sum=fp32_sum).vector
     reason = _geometry_error(layouts, hidden, vector)
     if reason:
         raise NotImplementedError(reason)
@@ -279,7 +280,11 @@ def _match(graph) -> _RmsNorm:
         extra = dict(quant=quant, factor=quantized.factor, sf=quantized.sf, sf_layout=sf_layout, sf_linear=quantized.sf_linear)
         copy = facts.y_epilogue.copy_t if facts.y_epilogue is not None else None
         extra.update(copy_dtype=_DTYPES[copy.get_data_type()] if copy is not None else "")
-    return _RmsNorm(operands, layouts, scale, eps, rstd, hidden, stat_ld, in_dtype, w_dtype, out_dtype, vector, **extra, pdl=facts.enable_pdl)
+    from cudnn.frost.pdl import graph_pdl_default
+
+    # ``CUDNN_FRONTEND_DISABLE_PDL=1`` launches every graph-API plan plainly, this one included.
+    pdl = facts.enable_pdl and graph_pdl_default()
+    return _RmsNorm(operands, layouts, scale, eps, rstd, hidden, stat_ld, in_dtype, w_dtype, out_dtype, vector, **extra, pdl=pdl, fp32_sum=fp32_sum)
 
 
 @dataclass(frozen=True)
@@ -509,20 +514,20 @@ def _packed_rows(layout: RowLayout, width: int) -> bool:
     return (layout.heads == 1 or layout.head_stride == width) and (layout.tokens == 1 or layout.token_stride == layout.heads * width)
 
 
-def _match_residual_add(facts, operands: dict) -> None:
-    """Add the operands of the graph's residual add: X becomes its first operand, and the sum the output of the
-    identity that stores the virtual FP32 sum the norm reads."""
-    if facts.x_sum_t is None:
-        raise NotImplementedError(
-            f"{NAME} normalizes the FP32 sum of a residual add: keep the sum virtual in FP32 and store it through a pointwise identity whose output "
-            "has the addends' dtype, rather than declaring the sum itself an output"
-        )
-    if not facts.x_t.is_virtual or _DTYPES.get(facts.x_t.get_data_type()) != "fp32":
-        raise NotImplementedError(f"{NAME} requires a residual add whose sum an identity stores to have a virtual FP32 sum")
-    if facts.x_sum_compute not in (None, data_type.FLOAT):
-        # The kernel rounds the FP32 sum once, to the stored dtype; an identity computed in another dtype rounds twice.
-        raise NotImplementedError(f"{NAME} requires the identity that stores the FP32 sum to compute in FP32")
-    total = facts.x_sum_t
+def _match_residual_add(facts, operands: dict) -> bool:
+    """Add the operands of the graph's residual add: X becomes its first operand, and the norm's input its sum, or the
+    identity that stores the sum when the norm reads it virtual. Returns whether the norm reads the FP32 sum."""
+    total = facts.x_t
+    fp32_sum = facts.x_sum_t is not None
+    if fp32_sum:
+        if not total.is_virtual or _DTYPES.get(total.get_data_type()) != "fp32":
+            raise NotImplementedError(f"{NAME} requires a residual add whose sum an identity stores to have a virtual FP32 sum")
+        if facts.x_sum_compute not in (None, data_type.FLOAT):
+            # The kernel rounds the FP32 sum once, to the stored dtype; an identity computed in another dtype rounds twice.
+            raise NotImplementedError(f"{NAME} requires the identity that stores the FP32 sum to compute in FP32")
+        total = facts.x_sum_t
+    elif total.is_virtual:
+        raise NotImplementedError(f"{NAME} requires the sum of the residual add to be a graph output, or an identity of it")
     x, residual = facts.x_addends
     for tensor in (x, residual):
         if tuple(tensor.get_dim()) != tuple(total.get_dim()):
@@ -532,6 +537,7 @@ def _match_residual_add(facts, operands: dict) -> None:
     if len({x.get_data_type(), residual.get_data_type(), total.get_data_type()}) != 1:
         raise NotImplementedError(f"{NAME} requires both operands of the residual add and its sum to share one dtype")
     operands.update(X=x, residual=residual, sum=total)
+    return fp32_sum
 
 
 def _require_dense(tensor, what: str) -> None:
@@ -602,7 +608,7 @@ class _BatchInvariantRmsNormPlan(CompiledPlan):
         self.kernels = kernels
         self.overrides = overrides
         self.device = device
-        self.cls = class_for(op.hidden, op.in_dtype, op.residual, op.quant)
+        self.cls = class_for(op.hidden, op.in_dtype, op.residual, op.quant, op.fp32_sum)
         self.part = part
         self.sm_count = sm_count
         self.w_bytes = ELEMENT_BYTES[op.w_dtype] * op.hidden
@@ -866,7 +872,7 @@ class BatchInvariantRmsNormEngine(BaseEngine):
             raise NotImplementedError(reason)
         from ._schedule import select_schedule
 
-        select_schedule(op.rows, op.hidden, op.in_dtype, device, residual=op.residual, quant=op.quant)
+        select_schedule(op.rows, op.hidden, op.in_dtype, device, residual=op.residual, quant=op.quant, fp32_sum=op.fp32_sum)
         return op
 
     def build_plan(self, graph, plan, ctx=None):
@@ -878,7 +884,7 @@ class BatchInvariantRmsNormEngine(BaseEngine):
         from ._schedule import part_for, schedule_for
         from .kernel import compile_config, make_config
 
-        cls = class_for(op.hidden, op.in_dtype, op.residual, op.quant)
+        cls = class_for(op.hidden, op.in_dtype, op.residual, op.quant, op.fp32_sum)
         part, sm_count = part_for(device, cls)
         schedule = schedule_for(cls, op.rows, part, sm_count)
         overrides = bool(graph._cpp_graph_kwargs.get("is_override_shape_enabled"))

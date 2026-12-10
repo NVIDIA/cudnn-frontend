@@ -11,7 +11,7 @@
     python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --quant nvfp4 --residual --y-out --both-sf-layouts
     python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --quant nvfp4_b32 [--residual] --hidden 4096
     python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --pdl --impls cudnn_bi flashinfer --rows 1 64
-    python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --quant fp8_1x128 --residual --hidden 4096
+    python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --quant fp8_1x128 --residual --fp32-sum --hidden 4096
 
 Implementations:
 
@@ -22,8 +22,8 @@ Implementations:
 With ``--residual`` every implementation computes ``residual = x + residual; x = rmsnorm(residual)``
 in place, as ``flashinfer.norm.fused_add_rmsnorm`` does: the cuDNN graphs add ``x`` and ``residual``
 and bind the sum to the residual's buffer and Y to ``x``'s, and ``flashinfer`` is ``fused_add_rmsnorm``
-with ``enable_pdl=False``. The cuDNN graphs normalize the FP32 sum, as ``fused_add_rmsnorm`` does, and store it
-rounded through a pointwise identity.
+with ``enable_pdl=False``. The cuDNN graphs normalize the sum rounded to the input dtype; with ``--fp32-sum`` they
+normalize the FP32 sum, as ``fused_add_rmsnorm`` does, and store it through a pointwise identity.
 
 With ``--quant fp8`` every implementation writes ``fp8_e4m3(rmsnorm(x) / scale)`` (after the residual add
 with ``--residual``), as ``flashinfer.norm.rmsnorm_quant`` and ``fused_add_rmsnorm_quant`` do: the
@@ -42,7 +42,7 @@ quantize of Y whose codes are virtual (FlashInfer's ``output_both_sf_layouts``);
 residual add only. With ``--quant fp8_1x128`` the graphs end in ``block_scale_quantize(Y, block_size=128)`` to E4M3
 codes with FP32 scales laid out by column at a column stride of the row count rounded up to 4, and Y in the input dtype
 is also an output; with ``--residual`` the sum is written over the residual, and ``flashinfer`` is
-``fused_add_rmsnorm_fp8_block_quant``.
+``fused_add_rmsnorm_fp8_block_quant``, which normalizes the FP32 sum as the cuDNN graphs do with ``--fp32-sum``.
 
 All implementations of one hidden size share the weight and the rows; each row count takes the
 leading rows. Every call is captured ``--calls`` times into one CUDA graph, which is replayed
@@ -71,10 +71,16 @@ _TORCH = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 _PDL = False
 
 
+#: ``--fp32-sum``: the residual graphs normalize the FP32 sum, which a pointwise identity stores rounded.
+_FP32_SUM = False
+
+
 def _residual_sum(graph, xt, rt, x):
-    """``(the norm's input, the stored sum)`` of the residual add of ``xt`` and ``rt``: the FP32 sum, virtual, and the
-    pointwise identity that stores it rounded to the dtype of ``x``."""
+    """``(the norm's input, the stored sum)`` of the residual add of ``xt`` and ``rt``."""
     total = graph.add(xt, rt)
+    if not _FP32_SUM:
+        total.set_output(True).set_data_type(x.dtype)
+        return total, total
     stored = graph.identity(total)
     stored.set_output(True).set_data_type(x.dtype)
     return total, stored
@@ -433,10 +439,11 @@ def main():
     parser.add_argument("--replays", type=int, default=20, help="graph replays per round")
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--pdl", action="store_true", help="launch with programmatic dependent launch")
+    parser.add_argument("--fp32-sum", action="store_true", help="with --residual, the cuDNN graphs normalize the FP32 sum")
     parser.add_argument("--csv")
     args = parser.parse_args()
-    global _PDL
-    _PDL = args.pdl
+    global _PDL, _FP32_SUM
+    _PDL, _FP32_SUM = args.pdl, args.fp32_sum
     if (args.y_out or args.both_sf_layouts) and args.quant not in _BLOCK or args.quant == "fp8_1x128" and args.both_sf_layouts:
         parser.error("--y-out and --both-sf-layouts take a block-scaled --quant with scale bytes (fp8_1x128 always stores Y)")
 

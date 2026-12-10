@@ -3,6 +3,11 @@
 
 """Engine selection under the BATCH_INVARIANT numerical note."""
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -43,6 +48,37 @@ def test_pdl_requires_the_note(bi_device):
         build(x, w, note=False, pdl=True)
 
 
+#: The probe of :func:`test_pdl_follows_the_process_opt_out`: the PDL launch of every kernel of a built plan whose
+#: rmsnorm sets ``enable_pdl``.
+_PDL_PROBE = """
+import sys
+
+import torch
+
+sys.path.insert(0, sys.argv[2])
+from bi_rmsnorm_utils import adversarial, build, weight
+
+device = torch.device("cuda", int(sys.argv[1]))
+torch.cuda.set_device(device)
+graph, run = build(adversarial(8, 1024, torch.bfloat16, 5, device), weight(1024, torch.bfloat16, 6, device), pdl=True)
+run()
+torch.cuda.synchronize()
+print(sorted({kernel.config.pdl for kernel in graph._compiled_plans[0].kernels.values()}))
+"""
+
+
+@pytest.mark.parametrize("disabled", [False, True], ids=["default", "disabled"])
+def test_pdl_follows_the_process_opt_out(bi_device, tmp_path, disabled):
+    """``enable_pdl`` launches with PDL unless ``CUDNN_FRONTEND_DISABLE_PDL=1``, which every graph-API plan honours. The
+    probe runs in a fresh process: the variable is read when the plan is built, and the compiled cache keys on it."""
+    probe = tmp_path / "pdl_probe.py"
+    probe.write_text(_PDL_PROBE)
+    env = {**os.environ, "CUDNN_FRONTEND_DISABLE_PDL": "1" if disabled else "0"}
+    run = subprocess.run([sys.executable, str(probe), str(bi_device.index), str(Path(__file__).parent)], capture_output=True, text=True, env=env)
+    assert run.returncode == 0, run.stderr[-2000:]
+    assert run.stdout.strip().splitlines()[-1] == str([not disabled])
+
+
 def test_pdl_is_a_bool():
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     x = graph.tensor(dim=[8, 64], stride=[64, 1], data_type=cudnn.data_type.BFLOAT16)
@@ -63,6 +99,14 @@ def test_unsupported_graph_raises_instead_of_falling_back(bi_device, case):
     graph = _graph(x, w, bias=w.clone() if case == "bias" else None, constant_eps=case == "constant-epsilon", compute=compute)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         graph.build([cudnn.heur_mode.A])
+
+
+def test_an_fp32_sum_of_fp32_rows_is_the_rounded_class():
+    """Rounding an FP32 sum to FP32 changes nothing, so the FP32-sum form of FP32 rows is the rounded class itself."""
+    from cudnn.norm.batch_invariant._spec import class_for
+
+    assert class_for(2048, "fp32", residual=True, fp32_sum=True) == class_for(2048, "fp32", residual=True)
+    assert class_for(2048, "bf16", residual=True, fp32_sum=True).name.endswith(",residual-fp32]")
 
 
 def test_classes_of_one_cta_keep_their_lanes():

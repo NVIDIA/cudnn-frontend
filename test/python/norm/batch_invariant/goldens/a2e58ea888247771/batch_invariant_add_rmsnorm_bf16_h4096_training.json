@@ -27,7 +27,7 @@
   "outputs": {
     "rstd": {
       "dtype": "torch.float32",
-      "sha256": "07867a4ca59f6e9b8ea80172e27f00f249267ed78240dc9dec59550790001b40",
+      "sha256": "8c27c137f1b908daa8415c378f109d7caee173b48ed7fc331e2b9331be674f0a",
       "shape": [
         37,
         1
@@ -43,7 +43,7 @@
     },
     "y": {
       "dtype": "torch.bfloat16",
-      "sha256": "fc89498c324d123682c58644d24866f99f4a03bc2b9062697ba295f04e6fa682",
+      "sha256": "6c647af14eb5f9691bf043f044ef40789b975dbd6e49ae802dd0ff55737caff1",
       "shape": [
         37,
         4096

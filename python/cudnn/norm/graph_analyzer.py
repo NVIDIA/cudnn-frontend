@@ -150,8 +150,8 @@ class NormGraphFacts:
     zero_centered_gamma: bool = False
     scale_add_dtype: Any = None
     scale_one_t: Any = None
-    # A pointwise add whose output is X (a residual add): its two operands, in node order. X is then the add's output,
-    # in X's declared dtype.
+    # A pointwise add whose output is X (a residual add): its two operands, in node order. X is then the add's output
+    # and the norm normalizes it as stored, in X's dtype.
     x_addends: tuple = ()
     # With a residual add whose sum X is virtual: the output of the pointwise identity of X that stores the sum, or None,
     # and that identity's compute dtype.

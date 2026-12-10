@@ -4,9 +4,8 @@
 """Bitwise determinism and batch invariance of the RMSNorm forward under the BATCH_INVARIANT note.
 
 Forward only: the note selects a forward engine, and the backward graph does not take it. Tests parametrized by the
-graph also run the residual add + RMSNorm graph, ``h = x + residual`` (virtual in FP32, written out by a pointwise
-identity) then ``rmsnorm(h)``, whose Y and inverse RMS are those of the class over the FP32 sum ``add.rn`` and whose
-written sum is it rounded to the input dtype, and both
+graph also run the residual add + RMSNorm graph, ``h = x + residual`` (an output) then ``rmsnorm(h)``, whose sum is
+``add.rn`` rounded to the input dtype and whose Y and inverse RMS are those of the class over the written sum, and both
 graphs with a virtual FP32 Y quantized: to FP8 E4M3 as ``div(Y, scale)``, whose codes are
 ``cvt.rn.satfinite.e4m3(div.rn(y, scale))``, and by ``block_scale_quantize`` to NVFP4 (with its ``global_scale``
 input), MXFP4 and MXFP8, whose codes and scale bytes are those of the batch-invariant quantizers applied to Y, and to
@@ -14,7 +13,8 @@ NVFP4 over blocks of 32 (with its ``global_scale`` input), whose codes and scale
 model (``bi_rmsnorm_utils.nvfp4_blocks``), written with both scale layouts and a BF16 copy of Y, and 1x128 FP8, whose
 codes and FP32 scales (by column) are those of its exact model (``bi_rmsnorm_utils.quantize_fp8_1x128``). The block-scaled
 graphs run over ``BLOCK_CASES``, one input per code path of the encode, and are compared as rows: the codes and the
-scales of each row (the padding of the 128x4 and column layouts is checked in ``test_bi_rmsnorm_block_quant.py``).
+scales of each row (the padding of the 128x4 and column layouts is checked in ``test_bi_rmsnorm_block_quant.py``). Every residual
+graph also runs over the FP32 sum of the add, which an identity stores (``"fp32"`` in ``KINDS``), on ``FP32_SUM_CASES``.
 """
 
 from pathlib import Path
@@ -80,21 +80,25 @@ BLOCK_GRAPHS = {
     "nvfp4_b32": ("nvfp4_b32", ("128x4", "linear"), torch.bfloat16),
     "fp8_1x128": ("fp8_1x128", "column", None),
 }
-#: The graphs: RMSNorm without and with the residual add, storing Y (``quant`` None) or quantizing it.
-KINDS = [(residual, quant) for quant in (None, "fp8", *BLOCK_GRAPHS) for residual in (False, True)]
+#: The graphs: RMSNorm without and with the residual add (``"fp32"``: normalizing the FP32 sum, which an identity
+#: stores), storing Y (``quant`` None) or quantizing it.
+KINDS = [(residual, quant) for quant in (None, "fp8", *BLOCK_GRAPHS) for residual in (False, True, "fp32")]
+#: The input cases a graph normalizing the FP32 sum runs, of those a graph runs: granules of 8 elements and a cluster
+#: row. The staging, cluster and head-stride placements of ``test_bi_add_rmsnorm.py`` cover its other code paths.
+FP32_SUM_CASES = ("bf16-h4096", "bf16-h131072-cluster", "h4096")
 #: Block-scaled graphs that run their first block case alone with the residual add: the add is the same code path
 #: under every recipe, which their graphs without it run over every block case.
 ONE_CASE_WITH_ADD = ("nvfp4_b32", "fp8_1x128")
 
 
 def _kind_id(residual, quant):
-    return ("add-rmsnorm" if residual else "rmsnorm") + (f"-{quant}" if quant else "")
+    return {False: "rmsnorm", True: "add-rmsnorm", "fp32": "add-fp32-rmsnorm"}[residual] + (f"-{quant}" if quant else "")
 
 
 def graphs(names, cases, block_cases):
     """Parametrize ``residual, quant`` over ``KINDS`` and the ``names`` over ``cases`` (``pytest.param`` values): every
     case for a graph storing Y or quantizing it to FP8, ``block_cases`` for a block-scaled graph (the first alone for
-    ``ONE_CASE_WITH_ADD`` with the add)."""
+    ``ONE_CASE_WITH_ADD`` with the add); a graph normalizing the FP32 sum takes the ``FP32_SUM_CASES`` among them."""
 
     def cases_of(residual, quant):
         if quant not in BLOCK_GRAPHS:
@@ -105,6 +109,7 @@ def graphs(names, cases, block_cases):
         pytest.param(residual, quant, *case.values, id=f"{_kind_id(residual, quant)}-{case.id}")
         for residual, quant in KINDS
         for case in cases_of(residual, quant)
+        if residual != "fp32" or case.id in FP32_SUM_CASES
     ]
     return pytest.mark.parametrize(f"residual,quant,{names}", params)
 
@@ -141,8 +146,8 @@ def _block_rows(out, quant, rows, hidden):
 
 
 def _build(x, r, w, quant=None, **kwargs):
-    """The RMSNorm graph of ``x``, or with a residual ``r`` the graph of ``x + r`` then RMSNorm, which normalizes the FP32
-    sum and outputs it rounded; with ``quant`` the graph quantizes Y instead of storing it (block-scaled
+    """The RMSNorm graph of ``x``, or with a residual ``r`` the graph of ``x + r`` then RMSNorm, which outputs the sum
+    (``fp32_sum`` normalizes the FP32 sum); with ``quant`` the graph quantizes Y instead of storing it (block-scaled
     outputs as rows, see :func:`_block_rows`)."""
     if quant == "fp8":
         return build_quant(x, w, residual=r, **QUANT, **kwargs)
@@ -154,20 +159,23 @@ def _build(x, r, w, quant=None, **kwargs):
             return _block_rows(run(rows), quant, x.shape[0] if rows is None else rows, x.shape[-1])
 
         return graph, rows_of
-    return build(x, w, **kwargs) if r is None else build_add(x, r, w, **kwargs)
+    if r is None:
+        kwargs.pop("fp32_sum", None)
+        return build(x, w, **kwargs)
+    return build_add(x, r, w, **kwargs)
 
 
-def _expected(x, r, w, training, quant=None):
-    """The class's exact outputs; with a residual, those over the FP32 sum, and the sum rounded to the input dtype; with
-    ``quant`` the codes of Y (and its scale bytes) in place of Y."""
+def _expected(x, r, w, training, quant=None, fp32_sum=False):
+    """The class's exact outputs; with a residual, those over the sum rounded to the input dtype (the FP32 sum with
+    ``fp32_sum``), and the rounded sum; with ``quant`` the codes of Y (and its scale bytes) in place of Y."""
     if quant == "fp8":
-        return exact_quant(x, w, residual=r, training=training, **QUANT)
+        return exact_quant(x, w, residual=r, training=training, fp32_sum=fp32_sum, **QUANT)
     if quant is not None:
         recipe, layout, copy = BLOCK_GRAPHS[quant]
-        out = exact_block_quant(x, w, recipe=recipe, layout=layout, y_copy=copy, residual=r, training=training)
+        out = exact_block_quant(x, w, recipe=recipe, layout=layout, y_copy=copy, residual=r, training=training, fp32_sum=fp32_sum)
         return _block_rows(out, quant, x.shape[0], x.shape[-1])
     total = x if r is None else add_rounded(x, r)
-    y, rstd = exact(norm_input(x, r), w, in_dtype=x.dtype)
+    y, rstd = exact(norm_input(x, r, fp32_sum), w, in_dtype=x.dtype)
     out = {"y": y, "rstd": rstd} if training else {"y": y}
     if r is not None:
         out["sum"] = total
@@ -238,13 +246,13 @@ def test_replays_and_exact_model(bi_device, in_dtype, w_dtype, hidden, training,
     x = adversarial(ROWS, hidden, in_dtype, 11, bi_device)
     w = weight(hidden, w_dtype, 12, bi_device)
     r = _residual(x, 13, residual)
-    graph, run = _build(x, r, w, quant, training=training)
+    graph, run = _build(x, r, w, quant, training=training, fp32_sum=residual == "fp32")
     assert graph.selected_engine.name == "batch_invariant_rmsnorm"
     got = assert_replays(run)
-    assert_bitwise(got, _expected(x, r, w, training, quant), "exact model")
+    assert_bitwise(got, _expected(x, r, w, training, quant, fp32_sum=residual == "fp32"), "exact model")
     if r is not None:
         assert torch.equal(got["sum"], x + r), "the sum differs from torch.add"
-    _reference_close(x if r is None else add_fp32(x, r), w, got, quant)
+    _reference_close(x if r is None else (add_fp32(x, r) if residual == "fp32" else got["sum"]), w, got, quant)
 
 
 @pytest.mark.parametrize(
@@ -252,7 +260,7 @@ def test_replays_and_exact_model(bi_device, in_dtype, w_dtype, hidden, training,
     [
         pytest.param(False, None, *CASES[0].values, id="rmsnorm-bf16-h4096"),
         pytest.param(False, None, *CASES[-1].values, id="rmsnorm-bf16-h131072-cluster"),
-        pytest.param(True, "nvfp4", *CASES[0].values, id="add-rmsnorm-nvfp4-bf16-h4096"),
+        pytest.param("fp32", "nvfp4", *CASES[0].values, id="add-fp32-rmsnorm-nvfp4-bf16-h4096"),
     ],
 )
 def test_pdl_launch_computes_the_class(bi_device, in_dtype, w_dtype, hidden, residual, quant):
@@ -262,9 +270,10 @@ def test_pdl_launch_computes_the_class(bi_device, in_dtype, w_dtype, hidden, res
     x = adversarial(ROWS, hidden, in_dtype, 14, bi_device)
     w = weight(hidden, w_dtype, 15, bi_device)
     r = _residual(x, 16, residual)
-    graph, run = _build(x, r, w, quant, training=True, pdl=True)
+    fp32_sum = residual == "fp32"
+    graph, run = _build(x, r, w, quant, training=True, pdl=True, fp32_sum=fp32_sum)
     assert graph.selected_engine.name == "batch_invariant_rmsnorm"
-    assert_bitwise(assert_replays(run), _expected(x, r, w, True, quant), "exact model")
+    assert_bitwise(assert_replays(run), _expected(x, r, w, True, quant, fp32_sum=fp32_sum), "exact model")
 
 
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "cuda-graph"])
@@ -321,13 +330,13 @@ def test_rows_are_batch_invariant(bi_device, in_dtype, w_dtype, hidden, residual
     x = adversarial(ROWS, hidden, in_dtype, 21, bi_device)
     w = weight(hidden, w_dtype, 22, bi_device)
     r = _residual(x, 24, residual)
-    full = _build(x, r, w, quant, training=True)[1]()
+    full = _build(x, r, w, quant, training=True, fp32_sum=residual == "fp32")[1]()
 
     def rows_of(index):
         return {name: value[index] for name, value in full.items()}
 
     def run(index):
-        return _build(x[index], _rows(r, index), w, quant, training=True)[1]()
+        return _build(x[index], _rows(r, index), w, quant, training=True, fp32_sum=residual == "fp32")[1]()
 
     rows = [129, 0, 129, 134, 17]
     assert_bitwise(run(rows), rows_of(rows), "reordered and duplicated rows")
@@ -338,7 +347,7 @@ def test_rows_are_batch_invariant(bi_device, in_dtype, w_dtype, hidden, residual
     r_neighbours = _residual(x, 25, residual)
     if r is not None:
         r_neighbours[129] = r[129]
-    changed = _build(neighbours, r_neighbours, w, quant, training=True)[1]()
+    changed = _build(neighbours, r_neighbours, w, quant, training=True, fp32_sum=residual == "fp32")[1]()
     assert_bitwise({name: value[129] for name, value in changed.items()}, rows_of(129), "changed neighbours")
 
 
@@ -347,8 +356,8 @@ def test_training_matches_inference(bi_device, in_dtype, w_dtype, hidden, residu
     x = adversarial(ROWS, hidden, in_dtype, 31, bi_device)
     w = weight(hidden, w_dtype, 32, bi_device)
     r = _residual(x, 33, residual)
-    inference = _build(x, r, w, quant)[1]()
-    training = _build(x, r, w, quant, training=True)[1]()
+    inference = _build(x, r, w, quant, fp32_sum=residual == "fp32")[1]()
+    training = _build(x, r, w, quant, training=True, fp32_sum=residual == "fp32")[1]()
     assert_bitwise({name: training[name] for name in inference}, inference, "training vs inference")
 
 
@@ -443,7 +452,7 @@ def test_row_count_overrides(bi_device, hidden, most, training, residual, quant)
     x = adversarial(most, hidden, torch.bfloat16, 71, bi_device)
     w = weight(hidden, torch.bfloat16, 72, bi_device)
     r = _residual(x, 73, residual)
-    graph, run = _build(x, r, w, quant, training=training, override=True)
+    graph, run = _build(x, r, w, quant, training=training, override=True, fp32_sum=residual == "fp32")
     # One row count per placement the plan may pick, the smallest that picks it, and the declared count.
     epilogue = None
     if quant == "fp8":
@@ -456,9 +465,9 @@ def test_row_count_overrides(bi_device, hidden, most, training, residual, quant)
     cls = select_schedule(most, hidden, "bf16", bi_device.index, residual=residual, quant=epilogue).cls
     assert set(first) == reachable(cls, *part_for(bi_device.index, cls))
     for rows in sorted({*first.values(), most}):
-        expected = _expected(x[:rows], _rows(r, slice(rows)), w, training, quant)
+        expected = _expected(x[:rows], _rows(r, slice(rows)), w, training, quant, fp32_sum=residual == "fp32")
         assert_bitwise(run(rows), expected, f"{rows} rows through overrides")
-        built = _build(x[:rows], _rows(r, slice(rows)), w, quant, training=training)[1]()
+        built = _build(x[:rows], _rows(r, slice(rows)), w, quant, training=training, fp32_sum=residual == "fp32")[1]()
         assert_bitwise(run(rows), built, f"{rows} rows against a graph built for them")
 
 
@@ -560,16 +569,17 @@ def test_known_bytes(bi_device, hidden, training, residual, quant):
     x = adversarial(37, hidden, torch.bfloat16, 71, bi_device)
     w = weight(hidden, torch.bfloat16, 72, bi_device)
     r = _residual(x, 73, residual)
+    fp32_sum = residual == "fp32"
     if quant in BLOCK_GRAPHS:
         # The raw buffers, the padding of the 128x4 (or the column) layout included.
         recipe, layout, copy = BLOCK_GRAPHS[quant]
         layout = layout if isinstance(layout, tuple) or layout == "column" else "128x4"
-        run = build_block_quant(x, w, recipe=recipe, layout=layout, y_copy=copy, residual=r, training=training)[1]
-        expected = exact_block_quant(x, w, recipe=recipe, layout=layout, y_copy=copy, residual=r, training=training)
+        run = build_block_quant(x, w, recipe=recipe, layout=layout, y_copy=copy, residual=r, training=training, fp32_sum=fp32_sum)[1]
+        expected = exact_block_quant(x, w, recipe=recipe, layout=layout, y_copy=copy, residual=r, training=training, fp32_sum=fp32_sum)
     else:
-        run, expected = _build(x, r, w, quant, training=training)[1], _expected(x, r, w, training, quant)
+        run, expected = _build(x, r, w, quant, training=training, fp32_sum=fp32_sum)[1], _expected(x, r, w, training, quant, fp32_sum=fp32_sum)
     out = assert_replays(run)
     assert_bitwise(out, expected, "exact model")
-    op = ("add_rmsnorm" if residual else "rmsnorm") + (f"_{quant}" if quant else "")
+    op = _kind_id(residual, None).replace("-", "_") + (f"_{quant}" if quant else "")
     inputs = {"x": x, "w": w} if r is None else {"x": x, "residual": r, "w": w}
     assert_golden(f"batch_invariant_{op}_bf16_h{hidden}_{'training' if training else 'inference'}", inputs, out, baseline_dir=GOLDENS)

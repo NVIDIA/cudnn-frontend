@@ -37,14 +37,22 @@ that width takes the fewest lanes that fold at most that many,
 ``pow2_ceil(ceil(H / 64))``, up to ``MAX_LANES``. Such a class has several
 blocks in step 4, and only a cluster of CTAs holds it.
 
-A class with a residual add normalizes the FP32 sum of two rows ``a`` and ``b``
-of the input dtype,
+A class with a residual add normalizes the sum of two rows ``a`` and ``b`` of the
+input dtype, rounded to that dtype and written out as the new residual:
+
+    x[i]   = in(add.rn(a[i], b[i]))
+
+where ``in`` is the round-to-nearest-even conversion to the input dtype (exact
+for FP32). The norm then reads ``x`` as above, so a row's ``y`` and ``rstd`` are
+those of the class without the add over the written sum.
+
+A class with an FP32 sum (``fp32_sum``) normalizes the sum unrounded,
 
     x[i]   = add.rn(a[i], b[i])
 
-and writes ``in(x[i])`` as the new residual, where ``in`` is the
-round-to-nearest-even conversion to the input dtype (exact for FP32): the sum
-of squares, ``rstd`` and ``y`` follow the steps above over the FP32 ``x``.
+and writes ``in(x[i])`` as the new residual: the sum of squares, ``rstd`` and
+``y`` follow the steps above over the FP32 ``x``. For FP32 inputs the two
+classes are one (``class_for`` returns the rounded one).
 
 ``V`` and ``L`` depend on the hidden size and the input dtype only, so the bits
 of a row never depend on the batch size, the row's position, the SM count or
@@ -267,9 +275,9 @@ class RmsNormClass:
 
     ``hidden`` is the row length H, ``in_dtype`` the input dtype tag, ``vector``
     the granule size V and ``lanes`` the lane count L. With ``residual`` the row
-    is the FP32 sum of two rows of ``in_dtype``, which is also written out
-    rounded to ``in_dtype``. With ``quant`` the row's Y is encoded as that
-    quantization states.
+    is the rounded sum of two rows of ``in_dtype``, which is also written out;
+    with ``fp32_sum`` too, the row is their FP32 sum, written out rounded.
+    With ``quant`` the row's Y is encoded as that quantization states.
     """
 
     hidden: int
@@ -278,6 +286,7 @@ class RmsNormClass:
     lanes: int
     residual: bool = False
     quant: Optional[QuantEpilogue] = None
+    fp32_sum: bool = False
 
     @property
     def input_rows(self) -> int:
@@ -309,14 +318,14 @@ class RmsNormClass:
 
     @property
     def name(self) -> str:
-        add = ",residual" if self.residual else ""
+        add = (",residual-fp32" if self.fp32_sum else ",residual") if self.residual else ""
         quant = f",{self.quant.name}" if self.quant is not None else ""
         return f"rmsnorm.bi.v1[{self.in_dtype},H={self.hidden},V={self.vector},L={self.lanes}{add}{quant}]"
 
 
-def class_for(hidden: int, in_dtype: str, residual: bool = False, quant: Optional[QuantEpilogue] = None) -> RmsNormClass:
-    """The class of a row of ``hidden`` elements of ``in_dtype``, the FP32 sum of two such rows with ``residual``, its
-    Y encoded by ``quant``.
+def class_for(hidden: int, in_dtype: str, residual: bool = False, quant: Optional[QuantEpilogue] = None, fp32_sum: bool = False) -> RmsNormClass:
+    """The class of a row of ``hidden`` elements of ``in_dtype``, the sum of two such rows with ``residual`` (their
+    FP32 sum with ``fp32_sum`` too), its Y encoded by ``quant``.
 
     Raises ``NotImplementedError`` for shapes the class does not define.
     """
@@ -331,4 +340,6 @@ def class_for(hidden: int, in_dtype: str, residual: bool = False, quant: Optiona
     lanes = max(lanes, _pow2_ceil(-(-granules // (MAX_ELEMENTS_PER_THREAD // vector))))
     if lanes > MAX_LANES:
         raise NotImplementedError(f"batch_invariant_rmsnorm supports at most {MAX_LANES * MAX_ELEMENTS_PER_THREAD} elements per row, got {hidden}")
-    return RmsNormClass(hidden, in_dtype, vector, lanes, residual, quant)
+    if fp32_sum and not residual:
+        raise NotImplementedError("batch_invariant_rmsnorm: an FP32 sum is the sum of a residual add")
+    return RmsNormClass(hidden, in_dtype, vector, lanes, residual, quant, fp32_sum and in_dtype != "fp32")
