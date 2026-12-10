@@ -423,9 +423,15 @@ def test_shared_expert_bf16_public_forward(torchrun_world):
             # With two experts and P=640, the maximum logical capacity is 513.
             # Expert-major truncation admits 513 rows of the first expert.
             keep = max(0, min(capacity, 513 - rank * capacity))
+            # Each router lane reads a 128-bit vector of Int32 indices
+            # (two tokens at K=2). The warp scatters its even-token entries
+            # first, then the odd-token entries for the same expert.
+            token_indices = torch.arange(capacity, device=device)
+            routed_order = torch.cat([torch.cat((warp[::2], warp[1::2])) for warp in token_indices.split(64)])
+            retained = routed_order[:keep]
             overflow_reference = torch.zeros_like(source)
             overflow_reference[:, 0] = shared_reference.to(torch.bfloat16)
-            overflow_reference[:keep, 0] = (first[:keep] + shared_reference[:keep]).to(torch.bfloat16)
+            overflow_reference[retained, 0] = (first[retained] + shared_reference[retained]).to(torch.bfloat16)
             torch.testing.assert_close(overflowed, overflow_reference, atol=0.0625, rtol=0.05)
             assert other.valid_route_counts.tolist() == ([513, 0] if rank == 0 else [0, 0])
 
