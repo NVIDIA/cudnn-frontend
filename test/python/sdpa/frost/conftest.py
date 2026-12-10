@@ -15,6 +15,17 @@ def _frost_opt_in(monkeypatch):
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
 
 
+@pytest.fixture
+def packed_offsets_fwd_legs(monkeypatch):
+    """Lift the decline of the forward legs that never read the bound THD offsets (``fwd.engines._thd_offsets_unread``).
+
+    Production declines them on any THD graph whose offsets are separate tensors, since a padded layout would be
+    mis-addressed. A test that drives their kernel path with packed offsets (offsets == prefix(lengths)) opts in here."""
+    from cudnn.sdpa.fwd import engines
+
+    monkeypatch.setattr(engines, "_thd_offsets_unread", lambda *args, **kwargs: False)
+
+
 def pytest_collection_modifyitems(config, items):
     """The d512 2x2 twin arm (``d512_arm`` in test_sdpa_fwd_dsl_sm100.py) changes only what a d512 plan lowers to:
     drop the ``two_by_two`` cell of every callspec whose id names another flavor, so `-k "d512 or dsv4"` lists each

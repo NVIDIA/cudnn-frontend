@@ -1260,6 +1260,7 @@ def _run_thd_graph(dims, hnd, *, q_lens, kv_lens, H=8, KH=2, P=16, max_pages=20,
 @pytest.mark.L0
 @pytest.mark.parametrize("hnd", [False, True], ids=["NHD", "HND"])
 @pytest.mark.parametrize("dims", [(128, 128), (192, 128), (512, 512)], ids=["d128", "d192x128", "d512"])
+@pytest.mark.usefixtures("packed_offsets_fwd_legs")
 def test_paged_graph_thd_queries(dims, hnd):
     """Ragged Q/O (packed [T, H, D] storage + ragged offsets, per-sequence
     ``seq_len_q``) attending K/V page pools through block tables: each sequence's
@@ -1290,6 +1291,7 @@ _THD_SWA_W = 640
 
 @pytest.mark.L0
 @pytest.mark.parametrize("heads", [(8, 2), (8, 8)], ids=["gqa", "mha"])
+@pytest.mark.usefixtures("packed_offsets_fwd_legs")
 def test_paged_graph_thd_queries_causal_left_window(heads):
     """THD queries over d192x128 pools under top-left causal + a wide left window.
     Dense THD with this band takes the d192 kernel's predecoded scheduler
@@ -3053,6 +3055,7 @@ def test_paged_independent_pool_layouts(k_hnd, v_hnd, kh, dtype, d, d_v, cga, s_
 @pytest.mark.L0
 @pytest.mark.parametrize("hnd", [False, True])
 @pytest.mark.parametrize("dims", [(128, 128), (192, 128), (256, 256), (512, 512)])
+@pytest.mark.usefixtures("packed_offsets_fwd_legs")
 def test_paged_thd_independent_pool_layouts(hnd, dims):
     _run_thd_graph(dims, hnd, v_hnd=not hnd, q_lens=[37, 130, 5], kv_lens=[300, 77, 129], pack_gqa=False)
 
