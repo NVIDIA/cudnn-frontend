@@ -343,7 +343,7 @@ def frost_qsa_fprop_dense_sm90(
                 kv_state = PipelineState.start(phase=0)
                 p_state = PipelineState.start(phase=0)
 
-                for step in cutlass.range(n_tiles, unroll=1):
+                for _ in cutlass.range(n_tiles, unroll=1):
                     bars.p_full[p_state.idx].wait(p_state.phase)
                     alpha_smem = _view(cta_smem, OFF_ALPHA + p_state.idx * TILE_M * 4, F32, TILE_M, alignment=16)
                     corr0 = alpha_smem[r0]

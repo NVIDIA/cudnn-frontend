@@ -202,7 +202,7 @@ def _fprop_body(
         scale_log2 = scale * F32(LOG2E)
         is_norm = I32(0)
 
-        for tile in cutlass.range(tiles, unroll=1):
+        for _ in cutlass.range(tiles, unroll=1):
             bars.kv_full[state.idx].wait(state.phase)
             k_stage_smem = k_smem.subview(state.idx * TILE_N * D)
             v_stage_smem = v_smem.subview(state.idx * TILE_N * D)

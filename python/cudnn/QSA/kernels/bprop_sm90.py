@@ -267,7 +267,7 @@ def qsa_bwd_sparse_query_sm90(
                             dq2.store(zeros8)
                             dq3.store(zeros8)
 
-                            for c in cutlass.range(nchunks, unroll=1):
+                            for _ in cutlass.range(nchunks, unroll=1):
                                 bars.kv_full[state.idx].wait(state.phase)
                                 k_stage_smem = k_smem.subview(state.idx * SQ_KEYS_PER_CHUNK * D)
                                 v_stage_smem = v_smem.subview(state.idx * SQ_KEYS_PER_CHUNK * D)
@@ -624,7 +624,7 @@ def qsa_bwd_sparse_key_sm90(
                         dk2.store(zeros4)
                         dk3.store(zeros4)
 
-                        for si in cutlass.range(nst, unroll=1):
+                        for _ in cutlass.range(nst, unroll=1):
                             bars.full[state.idx].wait(state.phase)
                             q_stage_smem = q_smem.subview(state.idx * SK_KROWS * D)
                             do_stage_smem = do_smem.subview(state.idx * SK_KROWS * D)
@@ -1511,4 +1511,4 @@ def _dpair_host(
         HKV,
         GH,
         DET,
-    ).launch(grid=(nparts * ntiles * 2 * HKV, 1, 1), block=(DP_THREADS, 1, 1), stream=stream)
+    ).launch(grid=(nparts * ntiles * 2 * HKV, 1, 1), block=(DP_THREADS, 1, 1), min_blocks_per_mp=1, stream=stream)
