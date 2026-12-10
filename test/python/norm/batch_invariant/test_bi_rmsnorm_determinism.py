@@ -3,7 +3,14 @@
 
 """Bitwise determinism and batch invariance of the RMSNorm forward under the BATCH_INVARIANT note.
 
-Forward only: the note selects a forward engine, and the backward graph does not take it.
+Forward only: the note selects a forward engine, and the backward graph does not take it. Tests parametrized by the
+graph also run the residual add + RMSNorm graph, ``h = x + residual`` (an output) then ``rmsnorm(h)``, whose sum is
+``add.rn`` rounded to the input dtype and whose Y and inverse RMS are those of the class over the written sum, and both
+graphs with a virtual FP32 Y quantized: to FP8 E4M3 as ``div(Y, scale)``, whose codes are
+``cvt.rn.satfinite.e4m3(div.rn(y, scale))``, and by ``block_scale_quantize`` to NVFP4 (with its ``global_scale``
+input), MXFP4 and MXFP8, whose codes and scale bytes are those of the batch-invariant quantizers applied to Y. The
+block-scaled graphs run over ``BLOCK_CASES``, one input per code path of the encode, and are compared as rows: the codes
+and the scale bytes of each row (the 128x4 layout's padding is checked in ``test_bi_rmsnorm_block_quant.py``).
 """
 
 from pathlib import Path
@@ -11,7 +18,26 @@ from pathlib import Path
 import pytest
 import torch
 
-from bi_rmsnorm_utils import CLUSTER_CLASSES, EPS, adversarial, assert_placements, build, cluster_placements, exact, weight
+import cudnn
+from bi_rmsnorm_utils import (
+    BLOCK_RECIPES,
+    CLUSTER_CLASSES,
+    EPS,
+    add_rounded,
+    adversarial,
+    assert_placements,
+    block_epilogue,
+    build,
+    build_add,
+    build_block_quant,
+    build_quant,
+    cluster_placements,
+    exact,
+    exact_block_quant,
+    exact_quant,
+    row_group_placements,
+    weight,
+)
 from determinism_utils import assert_bitwise, assert_golden, assert_replays
 
 pytestmark = pytest.mark.L0
@@ -30,56 +56,189 @@ CASES = [
     pytest.param(torch.float32, torch.float32, 2049, id="fp32-h2049-4byte-granules"),
     pytest.param(torch.bfloat16, torch.bfloat16, 131072, id="bf16-h131072-cluster"),
 ]
+#: Inputs of the block-scaled graphs: 8-element granules, 4-element granules, rows sharing warps, and a cluster row.
+BLOCK_CASES = [CASES[0], CASES[4], CASES[5], CASES[-1]]
 ROWS = 135
 GOLDENS = Path(__file__).with_name("goldens")
+#: The quantization the ``"fp8"`` graphs apply: the correctly rounded quotient, whose kernel path also checks each
+#: code against its rounding boundaries.
+QUANT = dict(fmt="e4m3", op="div", leaf=torch.float32)
+#: The scale layout of each block-scaled graph: both layouts are run, each by some recipe.
+BLOCK_LAYOUTS = {"nvfp4": "128x4", "mxfp4": "128x4", "mxfp8": "linear"}
+#: The graphs: RMSNorm without and with the residual add, storing Y (``quant`` None) or quantizing it.
+KINDS = [(residual, quant) for quant in (None, "fp8", *BLOCK_LAYOUTS) for residual in (False, True)]
 
 
-def _reference_close(x, w, out):
-    """An independent FP64 reference, separate from the byte comparisons."""
+def _kind_id(residual, quant):
+    return ("add-rmsnorm" if residual else "rmsnorm") + (f"-{quant}" if quant else "")
+
+
+def graphs(names, cases, block_cases):
+    """Parametrize ``residual, quant`` over ``KINDS`` and the ``names`` over ``cases`` (``pytest.param`` values): every
+    case for a graph storing Y or quantizing it to FP8, ``block_cases`` for a block-scaled graph."""
+    params = [
+        pytest.param(residual, quant, *case.values, id=f"{_kind_id(residual, quant)}-{case.id}")
+        for residual, quant in KINDS
+        for case in (block_cases if quant in BLOCK_LAYOUTS else cases)
+    ]
+    return pytest.mark.parametrize(f"residual,quant,{names}", params)
+
+
+INPUTS = graphs("in_dtype,w_dtype,hidden", CASES, BLOCK_CASES)
+#: Row counts through overrides; a block-scaled graph takes the first, its cluster rows are covered by
+#: ``test_bi_rmsnorm_cluster_placements.py``.
+OVERRIDE_SHAPES = [pytest.param(4096, 24576, id="h4096"), pytest.param(65536, 2048, id="h65536-clusters")]
+KNOWN_HIDDEN = [pytest.param(4096, id="h4096"), pytest.param(131072, id="h131072")]
+
+
+def _residual(x, seed, residual):
+    """With ``residual``, rows of the shape and dtype of ``x`` to add into it; otherwise None."""
+    return adversarial(x.shape[0], x.shape[-1], x.dtype, seed, x.device) if residual else None
+
+
+def _block_rows(out, quant, rows, hidden):
+    """A block-scaled graph's outputs with the codes and the scale bytes as rows (unswizzled from the 128x4 layout)."""
+    from cudnn.quantize.batch_invariant.layout import unswizzle_sf
+
+    block = BLOCK_RECIPES[quant][0]
+    sf = out["sf"]
+    sf = unswizzle_sf(sf, rows, hidden, block) if BLOCK_LAYOUTS[quant] == "128x4" else sf.view(rows, hidden // block)
+    return {**out, "q": out["q"].reshape(rows, -1), "sf": sf}
+
+
+def _build(x, r, w, quant=None, **kwargs):
+    """The RMSNorm graph of ``x``, or with a residual ``r`` the graph of ``x + r`` then RMSNorm, which outputs the sum;
+    with ``quant`` the graph quantizes Y instead of storing it (block-scaled outputs as rows, see :func:`_block_rows`)."""
+    if quant == "fp8":
+        return build_quant(x, w, residual=r, **QUANT, **kwargs)
+    if quant is not None:
+        graph, run = build_block_quant(x, w, recipe=quant, layout=BLOCK_LAYOUTS[quant], residual=r, **kwargs)
+
+        def rows_of(rows=None):
+            return _block_rows(run(rows), quant, x.shape[0] if rows is None else rows, x.shape[-1])
+
+        return graph, rows_of
+    return build(x, w, **kwargs) if r is None else build_add(x, r, w, **kwargs)
+
+
+def _expected(x, r, w, training, quant=None):
+    """The class's exact outputs; with a residual, those over the sum rounded to the input dtype, and the sum; with
+    ``quant`` the codes of Y (and its scale bytes) in place of Y."""
+    if quant == "fp8":
+        return exact_quant(x, w, residual=r, training=training, **QUANT)
+    if quant is not None:
+        out = exact_block_quant(x, w, recipe=quant, layout=BLOCK_LAYOUTS[quant], residual=r, training=training)
+        return _block_rows(out, quant, x.shape[0], x.shape[-1])
+    total = x if r is None else add_rounded(x, r)
+    y, rstd = exact(total, w)
+    out = {"y": y, "rstd": rstd} if training else {"y": y}
+    if r is not None:
+        out["sum"] = total
+    return out
+
+
+def _rows(t, index):
+    return None if t is None else t[index]
+
+
+def _decoded(out, quant):
+    """``(value, scale)`` per element of a block-scaled output in rows: the code's value times its block's scale (for
+    NVFP4 divided by the global scale ``run`` binds, 0.75: the codes decode as ``q * sf / gs``), and that scale."""
+    block, code_dtype, sf_dtype = BLOCK_RECIPES[quant]
+    q, sf = out["q"], out["sf"]
+    if code_dtype == cudnn.data_type.FP4_E2M1:
+        # Element 2k is the low nibble of byte k; bit 3 of a nibble is the sign.
+        nibbles = torch.stack((q & 0xF, q >> 4), dim=-1).reshape(q.shape[0], -1).long()
+        magnitude = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float64, device=q.device)[nibbles & 7]
+        codes = torch.where(nibbles >= 8, -magnitude, magnitude)
+    else:
+        codes = q.view(torch.float8_e4m3fn).double()
+    if sf_dtype == cudnn.data_type.FP8_E4M3:
+        scale = sf.view(torch.float8_e4m3fn).double() / 0.75
+    else:
+        scale = torch.exp2(sf.double() - 127)
+    scale = scale.repeat_interleave(block, dim=1)
+    return codes * scale, scale
+
+
+def _reference_close(x, w, out, quant=None):
+    """An independent FP64 reference, separate from the byte comparisons; FP8 codes are compared with the reference
+    divided by the scale and saturated, within the code spacing of E4M3 (3 significand bits, subnormal step 2^-9), and
+    block-scaled outputs decoded (:func:`_decoded`) within the spacing of their codes."""
     xd = x.double()
     ref = xd * torch.rsqrt(xd.pow(2).mean(-1, keepdim=True) + EPS) * w.double()
+    if quant in BLOCK_LAYOUTS:
+        value, scale = _decoded(out, quant)
+        block = BLOCK_RECIPES[quant][0]
+        # Half the widest code spacing of the block's scale: 2 for E2M1, 1/8 relative for E4M3 (half the subnormal step
+        # 2^-9 at the bottom).
+        step = scale if BLOCK_RECIPES[quant][1] == cudnn.data_type.FP4_E2M1 else ref.abs() / 16 + scale * 2**-10
+        short = 0.0
+        if quant == "nvfp4":
+            # The E4M3 scale is within 1/16 of amax * gs / 6, or of 2^-10 in its subnormal range, so the largest code
+            # may fall short of the amax by that much; a UE8M0 scale rounds up and leaves no gap.
+            amax = ref.abs().reshape(ref.shape[0], -1, block).amax(-1, keepdim=True).expand(-1, -1, block).reshape(ref.shape)
+            short = torch.clamp(amax / 16, min=6 * 2**-10 / 0.75)
+        assert ((value - ref).abs() <= step + short + 1e-30).all(), f"{quant} codes are far from the FP64 reference"
+        return
+    out = out["q" if quant else "y"]
+    if out.dtype == torch.float8_e4m3fn:
+        top = torch.finfo(out.dtype).max
+        torch.testing.assert_close(out.double(), (ref / 0.37).clamp(-top, top), atol=2**-9, rtol=2**-4)
+        return
     tol = {torch.float32: 2e-6, torch.float16: 2e-3, torch.bfloat16: 1.6e-2}[out.dtype]
     torch.testing.assert_close(out.double(), ref, atol=tol, rtol=tol)
 
 
+@INPUTS
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-@pytest.mark.parametrize("in_dtype,w_dtype,hidden", CASES)
-def test_replays_and_exact_model(bi_device, in_dtype, w_dtype, hidden, training):
+def test_replays_and_exact_model(bi_device, in_dtype, w_dtype, hidden, training, residual, quant):
     x = adversarial(ROWS, hidden, in_dtype, 11, bi_device)
     w = weight(hidden, w_dtype, 12, bi_device)
-    graph, run = build(x, w, training=training)
+    r = _residual(x, 13, residual)
+    graph, run = _build(x, r, w, quant, training=training)
     assert graph.selected_engine.name == "batch_invariant_rmsnorm"
     got = assert_replays(run)
-    y, rstd = exact(x, w)
-    expected = {"y": y, "rstd": rstd} if training else {"y": y}
-    assert_bitwise(got, expected, "exact model")
-    _reference_close(x, w, got["y"])
+    assert_bitwise(got, _expected(x, r, w, training, quant), "exact model")
+    if r is not None:
+        assert torch.equal(got["sum"], x + r), "the sum differs from torch.add"
+    _reference_close(x if r is None else got["sum"], w, got, quant)
 
 
-@pytest.mark.parametrize("in_dtype,w_dtype,hidden", CASES)
-def test_rows_are_batch_invariant(bi_device, in_dtype, w_dtype, hidden):
+@INPUTS
+def test_rows_are_batch_invariant(bi_device, in_dtype, w_dtype, hidden, residual, quant):
     x = adversarial(ROWS, hidden, in_dtype, 21, bi_device)
     w = weight(hidden, w_dtype, 22, bi_device)
-    full = build(x, w, training=True)[1]()
+    r = _residual(x, 24, residual)
+    full = _build(x, r, w, quant, training=True)[1]()
 
     def rows_of(index):
         return {name: value[index] for name, value in full.items()}
 
+    def run(index):
+        return _build(x[index], _rows(r, index), w, quant, training=True)[1]()
+
     rows = [129, 0, 129, 134, 17]
-    assert_bitwise(build(x[rows], w, training=True)[1](), rows_of(rows), "reordered and duplicated rows")
-    assert_bitwise(build(x[129:130], w, training=True)[1](), rows_of(slice(129, 130)), "one row")
-    assert_bitwise(build(x[:64], w, training=True)[1](), rows_of(slice(0, 64)), "leading rows")
+    assert_bitwise(run(rows), rows_of(rows), "reordered and duplicated rows")
+    assert_bitwise(run(slice(129, 130)), rows_of(slice(129, 130)), "one row")
+    assert_bitwise(run(slice(0, 64)), rows_of(slice(0, 64)), "leading rows")
     neighbours = adversarial(ROWS, hidden, in_dtype, 23, bi_device)
     neighbours[129] = x[129]
-    changed = build(neighbours, w, training=True)[1]()
+    r_neighbours = _residual(x, 25, residual)
+    if r is not None:
+        r_neighbours[129] = r[129]
+    changed = _build(neighbours, r_neighbours, w, quant, training=True)[1]()
     assert_bitwise({name: value[129] for name, value in changed.items()}, rows_of(129), "changed neighbours")
 
 
-@pytest.mark.parametrize("in_dtype,w_dtype,hidden", CASES)
-def test_training_matches_inference(bi_device, in_dtype, w_dtype, hidden):
+@INPUTS
+def test_training_matches_inference(bi_device, in_dtype, w_dtype, hidden, residual, quant):
     x = adversarial(ROWS, hidden, in_dtype, 31, bi_device)
     w = weight(hidden, w_dtype, 32, bi_device)
-    assert_bitwise({"y": build(x, w, training=True)[1]()["y"]}, build(x, w)[1](), "training y vs inference y")
+    r = _residual(x, 33, residual)
+    inference = _build(x, r, w, quant)[1]()
+    training = _build(x, r, w, quant, training=True)[1]()
+    assert_bitwise({name: training[name] for name in inference}, inference, "training vs inference")
 
 
 @pytest.mark.parametrize("hidden", [128, 4096, 4800, 7168, 100, 1002, 4100, 4097])
@@ -94,6 +253,16 @@ def test_every_placement_computes_the_class(bi_device, hidden):
 def test_cluster_placements_compute_the_class(bi_device, hidden, dtype):
     """Placements of every cluster size the device launches, for classes beyond one CTA and the widest one-CTA class."""
     assert_placements(bi_device, ROWS, hidden, dtype, cluster_placements)
+
+
+@pytest.mark.parametrize(
+    "hidden, heads, choose_placements",
+    [pytest.param(128, 8, row_group_placements, id="bf16-8x128-row-groups"), pytest.param(65536, 2, cluster_placements, id="bf16-2x65536-clusters")],
+)
+def test_placements_with_token_and_head_strides(bi_device, hidden, heads, choose_placements):
+    """Rows ``heads`` per token of a fused projection, addressed through a token stride and a head stride, under CTAs
+    that hold rows of several tokens and heads, staged and direct loads, and every cluster size."""
+    assert_placements(bi_device, 17 * heads, hidden, torch.bfloat16, choose_placements, heads=heads)
 
 
 @pytest.mark.gpu_exclusive
@@ -151,27 +320,35 @@ def test_rows_across_waves(bi_device):
     assert_bitwise(build(x[picks], w)[1](), {"y": full["y"][picks]}, "rows of later waves")
 
 
+@graphs("hidden,most", OVERRIDE_SHAPES, OVERRIDE_SHAPES[:1])
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-@pytest.mark.parametrize("hidden, most", [(4096, 24576), (65536, 2048)], ids=["h4096", "h65536-clusters"])
-def test_row_count_overrides(bi_device, hidden, most, training):
-    """One graph runs every row count through shape overrides, with the bytes of a graph built for that count."""
+def test_row_count_overrides(bi_device, hidden, most, training, residual, quant):
+    """One graph runs every row count through shape overrides (of every row operand and the inverse RMS), with the bytes
+    of a graph built for that count."""
     from cudnn.norm.batch_invariant._heuristic import reachable
     from cudnn.norm.batch_invariant._schedule import part_for, select_schedule
+    from cudnn.norm.batch_invariant._spec import QuantEpilogue
 
     x = adversarial(most, hidden, torch.bfloat16, 71, bi_device)
     w = weight(hidden, torch.bfloat16, 72, bi_device)
-    graph, run = build(x, w, training=training, override=True)
+    r = _residual(x, 73, residual)
+    graph, run = _build(x, r, w, quant, training=training, override=True)
     # One row count per placement the plan may pick, the smallest that picks it, and the declared count.
+    epilogue = None
+    if quant == "fp8":
+        epilogue = QuantEpilogue("tensor", QUANT["fmt"], QUANT["op"], "fp32")
+    elif quant is not None:
+        epilogue = block_epilogue(quant)
     first = {}
     for rows in range(1, most + 1):
-        first.setdefault(select_schedule(rows, hidden, "bf16", bi_device.index).knobs, rows)
-    cls = select_schedule(most, hidden, "bf16", bi_device.index).cls
+        first.setdefault(select_schedule(rows, hidden, "bf16", bi_device.index, residual=residual, quant=epilogue).knobs, rows)
+    cls = select_schedule(most, hidden, "bf16", bi_device.index, residual=residual, quant=epilogue).cls
     assert set(first) == reachable(cls, *part_for(bi_device.index, cls))
     for rows in sorted({*first.values(), most}):
-        y_ref, rstd_ref = exact(x[:rows], w)
-        expected = {"y": y_ref, "rstd": rstd_ref} if training else {"y": y_ref}
+        expected = _expected(x[:rows], _rows(r, slice(rows)), w, training, quant)
         assert_bitwise(run(rows), expected, f"{rows} rows through overrides")
-        assert_bitwise(run(rows), build(x[:rows], w, training=training)[1](), f"{rows} rows against a graph built for them")
+        built = _build(x[:rows], _rows(r, slice(rows)), w, quant, training=training)[1]()
+        assert_bitwise(run(rows), built, f"{rows} rows against a graph built for them")
 
 
 @pytest.mark.parametrize(
@@ -266,13 +443,20 @@ def test_kernel_row_strides(bi_device):
     assert torch.isnan(y_store[:, hidden:].float()).all(), "the kernel wrote outside its rows"
 
 
+@graphs("hidden", KNOWN_HIDDEN, KNOWN_HIDDEN[:1])
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
-@pytest.mark.parametrize("hidden", [4096, 131072])
-def test_known_bytes(bi_device, hidden, training):
+def test_known_bytes(bi_device, hidden, training, residual, quant):
     x = adversarial(37, hidden, torch.bfloat16, 71, bi_device)
     w = weight(hidden, torch.bfloat16, 72, bi_device)
-    out = assert_replays(build(x, w, training=training)[1])
-    y, rstd = exact(x, w)
-    assert_bitwise(out, {"y": y, "rstd": rstd} if training else {"y": y}, "exact model")
-    name = f"batch_invariant_rmsnorm_bf16_h{hidden}_{'training' if training else 'inference'}"
-    assert_golden(name, {"x": x, "w": w}, out, baseline_dir=GOLDENS)
+    r = _residual(x, 73, residual)
+    if quant in BLOCK_LAYOUTS:
+        # The raw buffers, the 128x4 layout's padding included.
+        run = build_block_quant(x, w, recipe=quant, residual=r, training=training)[1]
+        expected = exact_block_quant(x, w, recipe=quant, residual=r, training=training)
+    else:
+        run, expected = _build(x, r, w, quant, training=training)[1], _expected(x, r, w, training, quant)
+    out = assert_replays(run)
+    assert_bitwise(out, expected, "exact model")
+    op = ("add_rmsnorm" if residual else "rmsnorm") + (f"_{quant}" if quant else "")
+    inputs = {"x": x, "w": w} if r is None else {"x": x, "residual": r, "w": w}
+    assert_golden(f"batch_invariant_{op}_bf16_h{hidden}_{'training' if training else 'inference'}", inputs, out, baseline_dir=GOLDENS)

@@ -120,18 +120,15 @@ def test_recommend_primary_reproduces_the_derived_scheduler():
 
 
 @pytest.mark.L0
-def test_split_model_sees_the_partial_pack_group_not_the_gqa_ratio(monkeypatch):
-    """The split-KV wave-cost model is fed the PACKED launch.  Under partial
-    PackGQA the kernel launches ``h_q // p`` packed heads (96/8, p=4: 24 packed
-    heads of s_q*4 rows), not ``h_q // G`` (8): fed G, the model saw a 3x
-    smaller grid and over-proposed the split on the GLM decode shape (b=1:
-    split 8 instead of 2; b=2..4: a split where the packed grid already fills
-    the machine).  Both launches the model compares -- the split leg and the
-    unsplit runner-up -- must carry p.  The packed leg rides the d128 DECODE
-    tile (S_q * p = 4 <= 128 rows: TILE_CGA_M=1, one CTA per tile), so the
-    model is fed ctas_per_tile=1 and levels the 24 x b grid over 148 SMs with
-    split 4 / 2 / 1 at b = 1 / 2 / 4 (2 / 1 / 1 while the leg rode the cga2
-    prefill tile)."""
+def test_split_model_sees_the_launched_pack_group(monkeypatch):
+    """The split-KV wave-cost model is fed the PACKED launch. The GLM decode shape
+    (96/8, G = 12, S_q 1) rides the d128 DECODE tile (TILE_CGA_M=1, one CTA per
+    tile), which packs the whole group: ``h_q // G`` = 8 packed heads of S_q x 12
+    rows, the last 128 % 12 rows of a tile dead. Fed the divisor the prefill tile
+    packs (4: 24 packed heads), the model would see a 3x larger grid and
+    under-split the launch. Both launches the model compares -- the split leg and
+    the unsplit runner-up -- carry the packed group; unpacked candidates carry all
+    96 heads."""
     import cudnn.sdpa.fwd.heuristics as heur
 
     seen = []
@@ -142,23 +139,24 @@ def test_split_model_sees_the_partial_pack_group_not_the_gqa_ratio(monkeypatch):
         return real(**kw)
 
     monkeypatch.setattr(heur, "choose_split_kv", recording)
-    for b, want in ((1, 4), (2, 2), (4, 1)):
+    for b in (1, 2, 4):
         seen.clear()
         facts = _facts(b=b, h_q=96, h_kv=8, s_q=1, s_kv=4096, causal=False, dtype=cudnn.data_type.BFLOAT16)
         f16 = [p for p in recommend("A", facts, _OFFERED) if p.engine_id in _HALF_IDS]
         assert seen, "the split leg never consulted the wave-cost model"
-        # Geometry runners now consult the model too. Packed candidates carry
-        # p=4 (24 head groups), unpacked ones carry all 96 heads; no candidate
-        # may mistake the GQA ratio G=12 for p and model only eight heads.
-        assert {kw["heads_q"] for kw in seen} == {24, 96}
+        assert {kw["heads_q"] for kw in seen} == {8, 96}
         for kw in seen:
             assert kw["q_tiles"] == 1
             assert kw["unsplit_launch"] is not None and kw["unsplit_launch"].heads_q == kw["heads_q"], kw["unsplit_launch"]
             # The combine still reduces the graph's own (S_q, H, B) rows.
             assert kw["combine_rows"] == 1 * 96 * b
-        assert f16[0].knobs.pack_gqa is True and f16[0].knobs.cga == 1 and f16[0].knobs.split_kv == want, (b, f16[0].knobs)
-        # Exactly the split the model gives the 24-packed-head geometry on the decode tile.
-        assert f16[0].knobs.split_kv == real(q_tiles=1, heads_q=24, batch=b, kv_tiles=32, sm_count=148, combine_rows=96 * b, ctas_per_tile=1)
+        assert f16[0].knobs.pack_gqa is True and f16[0].knobs.cga == 1, (b, f16[0].knobs)
+        # Exactly the split the model gives the 8-packed-head geometry on the decode tile, under whatever per-domain
+        # constants the planner hands it.
+        packed = [kw for kw in seen if kw["heads_q"] == 8]
+        for kw in packed:
+            assert (kw["batch"], kw["kv_tiles"], kw["sm_count"], kw["ctas_per_tile"]) == (b, 32, 148, 1), kw
+        assert {real(**kw) for kw in packed} == {f16[0].knobs.split_kv}
 
 
 @pytest.mark.L0
@@ -656,10 +654,9 @@ def test_sm120_fp8_dense_layouts_and_split_output(dim):
     ("mxfp8", "d_qk", "d_v", "expected_cga"),
     # Per-tensor FP8 d128 runs its unsplit leg at cga1 (one 256-row CTA, the
     # geometry cuDNN's fp8 kernel uses; B200: llama causal S=2K 1.18x -> 1.14x,
-    # AR-DiT no-split 1.07x -> 1.05x); MXFP8 d128 keeps the cga2 pair on a dense
-    # unsplit graph -- its cga1 serves only the packed-GQA banded leg while the
-    # per-tile K/V walk is at most _SM100_MXFP8_D128_CGA1_MAX_WALK keys; the split
-    # leg and the unpacked legs keep the pair (heuristics._auto_sched_cga).
+    # AR-DiT no-split 1.07x -> 1.05x); MXFP8 d128 keeps the cga2 pair on this
+    # sub-wave unsplit graph (the cga1 legs are covered by
+    # test_sm100_mxfp8_d128_causal_cga_and_scheduler_per_class).
     [(False, 128, 128, 1), (True, 128, 128, 2), (False, 256, 256, 1), (True, 256, 256, 1)],
     ids=["per_tensor-d128", "block_scale-d128", "per_tensor-d256", "block_scale-d256"],
 )
@@ -689,7 +686,7 @@ def test_quantized_cga_follows_selected_native_flavor(mxfp8, d_qk, d_v, expected
     if (d_qk, d_v) == (128, 128):
         # Both d128 quantized rows offer both widths (per-tensor: a dense graph runs
         # cga1 split or unsplit, the paged / THD legs keep the row's cga2; MXFP8: cga1
-        # only for the short-walk packed banded leg, the split leg keeps the pair), so
+        # on some unsplit legs, the split leg keeps the pair), so
         # the plan list may carry both.
         assert {plan.knobs.cga for plan in plans} <= {1, 2}
         if not mxfp8:
@@ -707,6 +704,38 @@ def test_quantized_cga_follows_selected_native_flavor(mxfp8, d_qk, d_v, expected
     else:
         reason = "requires TILE_CGA_M=1"
         assert reason in engines.mismatch(spec.capabilities, facts, engines.SdpaFwdKnobs(cga=wrong_cga))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)], ids=["cc100", "cc103"])
+@pytest.mark.parametrize(
+    ("b", "h_q", "h_kv", "s", "expected"),
+    [
+        (4, 32, 32, 4096, (1, SCHED_LPT_L2)),  # MHA whose cga1 grid fills a wave
+        (1, 48, 8, 8192, (1, SCHED_LPT_L2)),  # a GQA ratio that does not divide the tile, full wave
+        (1, 8, 8, 2048, (2, SCHED_LPT)),  # sub-wave MHA keeps the pair
+        (2, 64, 8, 2048, (2, SCHED_LPT)),  # packed GQA, short walk: dense causal keeps the pair
+    ],
+    ids=["mha-wave", "gqa6-wave", "mha-subwave", "packed"],
+)
+def test_sm100_mxfp8_d128_causal_cga_and_scheduler_per_class(cc, b, h_q, h_kv, s, expected):
+    """One cell per class of the SM100 MXFP8 d128 dense causal forward: the primary set's (cga, scheduler)."""
+    from frost_test_utils import mxfp8_engine_name
+
+    facts = _facts(
+        b=b,
+        h_q=h_q,
+        h_kv=h_kv,
+        s_q=s,
+        s_kv=s,
+        dtype=cudnn.data_type.FP8_E4M3,
+        dtype_o=cudnn.data_type.BFLOAT16,
+        is_mxfp8=True,
+        device_cc=cc,
+    )
+    plans = recommend("A", facts, {mxfp8_engine_name("sm100", 128, 128): 20510})
+    assert plans and (plans[0].knobs.split_kv or 1) == 1
+    assert (plans[0].knobs.cga, plans[0].knobs.sched_policy) == expected, plans[0].knobs
 
 
 @pytest.mark.L0
@@ -1075,7 +1104,7 @@ def _build_decodeish_graph(*, causal=True):
     q = g.tensor(dim=(B, H, SQ, D), stride=(SQ * H * D, D, H * D, 1), data_type=cudnn.data_type.HALF, name="q")
     k = g.tensor(dim=(B, H, SKV, D), stride=(SKV * H * D, D, H * D, 1), data_type=cudnn.data_type.HALF, name="k")
     v = g.tensor(dim=(B, H, SKV, D), stride=(SKV * H * D, D, H * D, 1), data_type=cudnn.data_type.HALF, name="v")
-    o, st = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / math.sqrt(D), is_inference=False, use_causal_mask=causal)
+    o, st = g.sdpa(name="sdpa", q=q, k=k, v=v, attn_scale=1.0 / math.sqrt(D), generate_stats=True, use_causal_mask=causal)
     o.set_output(True).set_dim((B, H, SQ, D)).set_stride((SQ * H * D, D, H * D, 1))
     st.set_output(True).set_data_type(cudnn.data_type.FLOAT)
     g.validate()
@@ -1684,11 +1713,8 @@ def test_explicit_paged_prefill_cga1_domain_and_tile_geometry(dtype, s_q, cc):
     caps = next(s for s in engines.ENGINE_SPECS if s.name == _F16).capabilities
     facts = _facts(dtype=dtype, device_cc=cc, s_q=s_q, h_q=16, h_kv=4, thd=True, padded=True, has_paged_kv=True, page_size=16)
     reason = engines.mismatch(caps, facts, engines.SdpaFwdKnobs(cga=1, split_kv=1, pack_gqa=True))
-    if cc == (10, 0):
-        assert reason is None, reason
-        assert _pack_gqa_tile_q(caps, facts, 128, cga=1, split_kv=1) == 2 * 128
-    else:
-        assert reason is not None
+    assert reason is None, reason
+    assert _pack_gqa_tile_q(caps, facts, 128, cga=1, split_kv=1) == 2 * 128
     assert _pack_gqa_tile_q(caps, facts, 128, cga=1, split_kv=2) == 128
 
 

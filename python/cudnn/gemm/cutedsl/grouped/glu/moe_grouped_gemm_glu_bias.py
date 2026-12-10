@@ -52,11 +52,13 @@ from ..moe_kernel_helpers import (
     epilog_gmem_copy_and_partition,
 )
 from ..moe_streaming_input_block_tile_scheduler import (
+    pdl_release_placement,
     MoEInputBlockSignalSchedulerParams,
     MoEStreamingInputBlockSignalTileScheduler,
     streaming_signal_workspace_bytes_after_counter,
 )
 from cudnn.frost.tile_dsl.consume import release_zero
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 
 class MoEGroupedGemmGluBiasBf16Kernel:
@@ -83,7 +85,10 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         buffer that the caller sets to -1 before the producer starts (``layout[0]`` is read too).
     :param use_pdl: Launch as the programmatic dependent of the kernel before it on the stream; every thread waits
         for that grid before it exits.
-    :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry.
+    :param launch_pdl_dependents_at_entry: Let this kernel's own programmatic dependent launch at its entry; with
+        ``streaming_signal_capacity``, after each CTA's last claim instead (``pdl_release_placement``).
+    :param producer_is_pdl_primary: With ``streaming_signal_capacity`` and ``launch_pdl_dependents_at_entry``: the producer
+        is this GEMM's programmatic primary on the same stream, so the release stays at entry (``pdl_release_placement``).
     """
 
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
@@ -144,6 +149,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         device_layout: bool = False,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        producer_is_pdl_primary: bool = False,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -208,7 +214,8 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             barrier_id=4,
             num_threads=self.threads_per_warp,
         )
-        self.num_smem_capacity = get_smem_capacity_in_bytes("sm_100")
+        # The compile target's capacity: SM107 fits more A/B stages than SM100/SM103.
+        self.num_smem_capacity = get_smem_capacity_in_bytes()
 
         self.vectorized_f32 = vectorized_f32
         self.generate_c = generate_c
@@ -235,6 +242,10 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             )
         self.use_pdl = use_pdl
         self.launch_pdl_dependents_at_entry = launch_pdl_dependents_at_entry
+        self.producer_is_pdl_primary = producer_is_pdl_primary
+        self.pdl_release_at_entry, self.pdl_release_after_last_claim = pdl_release_placement(
+            self.use_streaming_signal_sched, launch_pdl_dependents_at_entry, producer_is_pdl_primary
+        )
 
     def _setup_attributes(self):
         """Set up configurations that are dependent on GEMM inputs
@@ -832,7 +843,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         )
         # Fence and barrier to make sure shared memory store is visible to TMA store
         cute.arch.fence_proxy("async.shared", space="cta")
-        self.epilog_sync_barrier.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
         #
         # TMA store smem to global memory
         #
@@ -845,7 +856,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             # Fence and barrier to make sure shared memory store is visible to TMA store
             c_pipeline.producer_commit()
             c_pipeline.producer_acquire()
-        self.epilog_sync_barrier.arrive_and_wait()
+        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
     @cute.jit
     def geglu_act(self, tCompute: cute.Tensor, acc_vec_up: cute.Tensor, acc_vec_gate: cute.Tensor, mProb: cute.Tensor, linear_offset: cutlass.Float32 = 1.0):
@@ -1017,7 +1028,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         """
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
-        if cutlass.const_expr(self.launch_pdl_dependents_at_entry):
+        if cutlass.const_expr(self.pdl_release_at_entry):
             cute.arch.griddepcontrol_launch_dependents()
 
         #
@@ -1032,7 +1043,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             cpasync.prefetch_descriptor(tma_atom_d)
 
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
-        total_token = padded_offsets[self.expert_cnt - 1]
+        total_token = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         #
         # Setup cta/thread coordinates
@@ -1105,6 +1116,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 rows_alignment=self.FIX_PAD_SIZE,
                 release_zero=release_zero(release_zero_arg),
                 device_layout=self.device_layout,
+                release_after_last_claim=self.pdl_release_after_last_claim,
             )
         else:
             scheduler = MoEPersistentTileScheduler.create(
@@ -1219,7 +1231,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                     sInfo[(3, tile_info_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
 
-                self.sched_sync_barrier.arrive_and_wait()
+                named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
                 tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
 
@@ -1233,7 +1245,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 sInfo[(2, tile_info_producer_state.index)] = cutlass.Int32(0)
                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(0)
             cute.arch.fence_proxy("async.shared", space="cta")
-            self.sched_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -1386,7 +1398,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1589,7 +1601,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -1865,7 +1877,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                     )
                     # Fence and barrier to make sure shared memory store is visible to TMA store
                     cute.arch.fence_proxy("async.shared", space="cta")
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
                     #
                     # TMA store D to global memory
                     #
@@ -1878,7 +1890,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                         # Fence and barrier to make sure shared memory store is visible to TMA store
                         d_pipeline.producer_commit()
                         d_pipeline.producer_acquire()
-                    self.epilog_sync_barrier.arrive_and_wait()
+                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
 
                 #
                 # Async arrive accumulator buffer empty
@@ -1902,7 +1914,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             # Dealloc the tensor memory buffer
             #
             tmem.relinquish_alloc_permit()
-            self.epilog_sync_barrier.arrive_and_wait()
+            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
             tmem.free(tmem_ptr)
             #
             # Wait for C/D store complete

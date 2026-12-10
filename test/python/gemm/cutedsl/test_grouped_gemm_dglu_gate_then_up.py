@@ -12,6 +12,8 @@ import torch
 
 from test_utils import torch_fork_set_rng
 from determinism_utils import assert_bitwise, assert_replays
+from core.cutedsl.test_fe_api_utils import reencode_sf_tensor_as_ue5m3
+from gemm.cutedsl.test_grouped_gemm_wgrad_utils import _skip_unless_e5m3_supported
 from gemm.cutedsl.test_grouped_gemm_canonical_layouts import SF_PHYSICAL_PERMUTE
 from gemm.cutedsl.test_grouped_gemm_swiglu_utils import allocate_grouped_gemm_input_tensors
 from gemm.cutedsl.test_grouped_gemm_dswiglu_utils import allocate_grouped_gemm_dswiglu_tensors, check_ref_grouped_gemm_dswiglu, run_grouped_gemm_dswiglu_ref
@@ -22,7 +24,7 @@ pytestmark = pytest.mark.L0
 @pytest.fixture(autouse=True)
 def require_blackwell():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("canonical GLU branches require SM100/103")
+        pytest.skip("SM100/103 qualification; see the dedicated Rubin suite for SM107")
 
 
 def unpair(tensor, axis=1, block=32):
@@ -80,11 +82,17 @@ def problem(n=256, group_m=(256, 0, 512), b_major="k", precision="mxfp8"):
         mma_tiler_mn=(256, 256),
         cluster_shape_mn=(2, 1),
     )
-    if precision == "nvfp4":
+    if precision.startswith("nvfp4"):
         cfg.update(ab_dtype=torch.float4_e2m1fn_x2, sf_dtype=torch.float8_e4m3fn, sf_vec_size=16, d_dtype=torch.bfloat16)
     inputs = allocate_grouped_gemm_input_tensors(
         **{key: cfg[key] for key in ("n", "k", "l", "group_m_list", "ab_dtype", "sf_dtype", "sf_vec_size", "m_aligned", "b_major")}
     )
+    if precision == "nvfp4_ue5m3":
+        _skip_unless_e5m3_supported()
+        cfg["sf_fp8_dtype_override"] = "e5m3"
+        # Preserve the independent FP32 scale references; only recode storage.
+        reencode_sf_tensor_as_ue5m3(inputs["sfa_tensor"])
+        reencode_sf_tensor_as_ue5m3(inputs["sfb_tensor"])
     inputs["alpha_tensor"].fill_(1)
     inputs["beta_tensor"].fill_(1)
     inputs["prob_tensor"].fill_(1)
@@ -96,7 +104,20 @@ def problem(n=256, group_m=(256, 0, 512), b_major="k", precision="mxfp8"):
     return cfg, inputs
 
 
-def run(cfg, inputs, *, canonical, discrete=False, discrete_col_sfd=False, dbias=False, dprob=None):
+def run(
+    cfg,
+    inputs,
+    *,
+    canonical,
+    discrete=False,
+    discrete_col_sfd=False,
+    dbias=False,
+    dprob=None,
+    deterministic=None,
+    generate_d_col=True,
+    use_dynamic_sched=True,
+    generate_h=False,
+):
     from cudnn import grouped_gemm_dglu_wrapper_sm100
 
     b, sfb = inputs["b_tensor"], inputs["sfb_tensor"]
@@ -130,9 +151,12 @@ def run(cfg, inputs, *, canonical, discrete=False, discrete_col_sfd=False, dbias
         b_major=cfg["b_major"],
         discrete_col_sfd=discrete_col_sfd,
         generate_dbias=dbias,
-        deterministic=not dbias,
-        use_dynamic_sched=True,
+        generate_d_col=generate_d_col,
+        generate_h=generate_h,
+        deterministic=not dbias if deterministic is None else deterministic,
+        use_dynamic_sched=use_dynamic_sched,
         glu_layout="gate_then_up" if canonical else "interleaved_32",
+        sf_fp8_dtype_override=cfg.get("sf_fp8_dtype_override"),
         **weight_args,
     )
     if discrete:
@@ -179,6 +203,26 @@ def test_gate_then_up_dglu_outputs(discrete, discrete_col_sfd, b_major):
         invalid = {**natural, "b_tensor": natural["b_tensor"][:192], "c_tensor": natural["c_tensor"][:, :384]}
         with pytest.raises(ValueError, match="divisible by 128"):
             run({**cfg, "n": 192}, invalid, canonical=True)
+
+
+@torch_fork_set_rng(seed=0)
+def test_gate_then_up_dglu_h():
+    """h and its column scales do not depend on the GLU layout, and the other outputs keep their canonical bytes."""
+    cfg, inputs = problem(n=384)
+    legacy = run(cfg, inputs, canonical=False, generate_h=True)
+    check_ref_grouped_gemm_dswiglu(inputs, legacy, {**cfg, "discrete_col_sfd": False})
+    natural = {**inputs, "c_tensor": unpair(inputs["c_tensor"]).squeeze(-1).contiguous()}
+    canonical = run(cfg, natural, canonical=True, generate_h=True)
+    for name in ("h_tensor", "sfh_col_tensor", "dprob_tensor"):
+        assert_bytes(canonical[name], legacy[name])
+    for name in ("d_row_tensor", "d_col_tensor"):
+        assert_bytes(canonical[name], unpair(legacy[name]))
+    m, n = inputs["tensor_m"], cfg["n"] * 2
+    assert_bytes(logical_scales(canonical["sfd_row_tensor"], m, n), unpair(logical_scales(legacy["sfd_row_tensor"], m, n), block=1))
+    assert_bytes(
+        column_scales(canonical["sfd_col_tensor"], n, cfg["group_m_list"], False),
+        unpair(column_scales(legacy["sfd_col_tensor"], n, cfg["group_m_list"], False), axis=0),
+    )
 
 
 @torch_fork_set_rng(seed=1)

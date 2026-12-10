@@ -240,6 +240,24 @@ def _sm107_verify_partial_pack(row: str, facts) -> bool:
     return pack is not None and pack < facts.h_q // facts.h_kv
 
 
+def _sm107_paged_thd_wide(row: str, facts) -> bool:
+    """Rubin THD-Q prefill over page pools at D512 / D192x192 (the packing D512 2x2 and shared-lookahead classes): its own phase,
+    apart from dense-Q paged prefill and the verify graphs that fall back to it (rubin_paged_thd_pack_v4_20261202)."""
+    return row == "sdpa_fwd_prefill_sm107" and facts.thd and facts.has_paged_kv and (facts.d_qk, facts.d_v) in ((512, 512), (192, 192))
+
+
+def _sm107_paged_thd_pack_regime(row: str, facts) -> Optional[str]:
+    """Within :func:`_sm107_paged_thd_wide`: groups the row packs only in part (D512 2x2: 8 of 24 heads per tile) or not at all
+    (D192 groups not dividing the tile, e.g. 10 / 12) run a different regime from whole packs, so they key apart. None for a whole
+    pack."""
+    if not _sm107_paged_thd_wide(row, facts):
+        return None
+    pack = _row_pack_group(row, facts)
+    if pack is None or pack >= facts.h_q // facts.h_kv:
+        return None
+    return "gqa_unpacked" if pack <= 1 else "gqa_partial"
+
+
 def _sm120_paged_body(row: str, facts) -> bool:
     """SM120 paged d128 MTP / short prefill that the decode tile declines (packed rows past 32) runs the prefill body, which leads
     only once enough query rows are in flight; the decode tile's group rule does not transfer (sm120_paged_d128_body_20261117).
@@ -429,6 +447,8 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         phase = _paged_unpacked_band(row, facts) or phase
     if phase == "prefill" and _sm107_thd_split(row, facts):
         phase = "prefill_split"
+    if phase == "prefill" and _sm107_paged_thd_wide(row, facts):
+        phase = "prefill_thd"
     if getattr(facts, "deterministic", False):
         phase += "_det"  # only DETERMINISTIC_KEYED_ROWS get here
     if facts.has_paged_kv:
@@ -467,6 +487,8 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_long_cache"
     if group == "gqa" and phase == "verify" and _sm107_verify_partial_pack(row, facts):
         group = "gqa_partial"
+    if group == "gqa" and phase == "prefill_thd":
+        group = _sm107_paged_thd_pack_regime(row, facts) or group
     # Off the 128-key tile dense KV cannot split and paged KV measures differently near the boundary: its own class, which
     # an on-tile study never answers.
     kv_off_tile = facts.s_kv % 128 != 0
@@ -477,6 +499,13 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         from cudnn.sdpa.fwd.config_sm90 import d128_graph_decline
 
         if d128_graph_decline(facts) is not None:
+            return None
+    if row == "sdpa_fwd_prefill_sm90" and (facts.d_qk, facts.d_v) == (192, 128) and layout == "dense" and phase == "prefill":
+        # Likewise for the D192/V128 template: its entries answer the graphs it leads with (S_q from D128_LEAD_MIN_SQ, the
+        # features it serves); every other dense (192, 128) prefill runs the 64 x 64 tile and keeps the hand-written rules.
+        from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, d192_128_graph_decline
+
+        if facts.s_q < D128_LEAD_MIN_SQ or d192_128_graph_decline(facts) is not None:
             return None
     return (row, tuple(facts.device_cc or ()), dtype, (facts.d_qk, facts.d_v), phase, layout, mask, bool(facts.has_sink), group, kv_off_tile)
 
@@ -1248,6 +1277,55 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
         "ge", 5.292, "sm107_d128_window_mtp_verify_20261118", "tiles"
     ),
+    # study rubin_paged_thd_pack_v4_20261202 (208-SM Rubin, cuDNN 9.30.0.17; the inference benchmark's paged context graph (THD Q, keyed
+    # `prefill_thd`; dense-Q prefill and verify keep the `prefill` entries),
+    # bottom-right causal or windowed, at the packing head; mean of 100 cold launches; train = v3's 284 cells pooled (D512 / D192x192,
+    # KV 16-16384 on and off the tile, whole / partial / unpacked GQA groups keyed apart), fresh 90-cell holdout at new head pairs and
+    # windows, scored once: changed 0.60-0.88 of the default, worst 1.060, and no holdout cell of these classes leads slower than the
+    # backend. Windowed D192 failed the holdout both ways (no feature separates it): whole packs keep the v3 rules (v4 refit the same
+    # thresholds), unpacked groups keep the earlier `always`. Classes whose holdout changed no cell keep their earlier entries)
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "causal_br", False, "gqa", False): Entry(
+        "ge", 22.585, "rubin_paged_thd_pack_v4_20261202"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "causal_br", False, "gqa", True): Entry(
+        "ge", 21.199, "rubin_paged_thd_pack_v4_20261202"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
+        "ge", 8.0, "rubin_paged_thd_pack_v4_20261202", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "causal_br", False, "gqa_unpacked", True): Entry(
+        "ge", 7.355, "rubin_paged_thd_pack_v4_20261202", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "window", False, "gqa", False): Entry(
+        "ge", 7.5, "rubin_paged_thd_pack_v3_20261202", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "window", False, "gqa", True): Entry(
+        "ge", 22.492, "rubin_paged_thd_pack_v3_20261202"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "window", False, "gqa_unpacked", False): Entry(
+        "always", None, "sm107_window_gaps_20261118"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill_thd", "paged", "window", False, "gqa_unpacked", True): Entry(
+        "always", None, "sm107_window_gaps_20261118"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill_thd", "paged", "causal_br", False, "gqa", False): Entry(
+        "always", None, "rubin_paged_thd_pack_v4_20261202"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill_thd", "paged", "causal_br", False, "gqa", True): Entry(
+        "ge", 21.983, "rubin_paged_thd_pack_v4_20261202"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill_thd", "paged", "causal_br", False, "gqa_partial", False): Entry(
+        "always", None, "rubin_paged_thd_pack_v4_20261202"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill_thd", "paged", "causal_br", False, "gqa_partial", True): Entry(
+        "ge", 24.594, "rubin_paged_thd_pack_v4_20261202"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill_thd", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
+        "always", None, "sm107_paged_wide_gaps_20261118"
+    ),
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (512, 512), "prefill_thd", "paged", "causal_br", False, "gqa_unpacked", True): Entry(
+        "always", None, "sm107_paged_wide_gaps_20261118"
+    ),
     # study sm107_window_gaps_20261118 (208-SM Rubin, cuDNN 9.30.0.8; the inference benchmark's windowed paged generation graph, page 16,
     # bottom-right causal; mean of 100 cold launches under 1 ms; 2914 train cells at GQA 2-16, S_q 1-1024, windows 512-4096 + a 288-cell
     # holdout at fresh head pairs and windows, scored once (changed 0.12-0.89 of the default); vr200 run-561 gate: 44 rows at 0.266,
@@ -1261,7 +1339,12 @@ TABLE: Dict[Tuple, Entry] = {
         "le", 5.5, "sm107_window_gaps_20261118", "q"
     ),
     # (128, 128) mtp paged window gqa on the tile: retired; the SM107 hand rule decides it (sm107_d128_window_mtp_v4_20261118).
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry("ge", 33.293, "sm107_window_gaps_20261118"),
+    # (128, 128) mtp paged window gqa off the tile: study sm107_d128_window_whole_pack_20261205 (Rubin 204 SMs, cuDNN 9.30.0.21; every
+    # GQA group packed whole; 960 train cells at groups 2-16, windows 128-2048; 100 holdout cells at fresh head pairs and windows 256 /
+    # 768 / 1536, scored once): 8 changed holdout cells at 0.397 of the default, worst 0.801. The on-tile twin had no feasible rule.
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry(
+        "ge", 9.696, "sm107_d128_window_whole_pack_20261205", "rows"
+    ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", False): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", True): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "window", False, "gqa", False): Entry(
@@ -1306,18 +1389,6 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile", "paged", "causal_br", False, "mha", True): Entry(
         "always", None, "rubin_paged_unpacked_waves_20261128"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile_waves", "paged", "causal_br", False, "gqa", False): Entry(
-        "never", None, "rubin_paged_unpacked_waves_20261128"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile_waves", "paged", "causal_br", False, "gqa", True): Entry(
-        "never", None, "rubin_paged_unpacked_waves_20261128"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile_waves", "paged", "causal_br", False, "mha", False): Entry(
-        "never", None, "rubin_paged_unpacked_waves_20261128"
-    ),
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_cga_tile_waves", "paged", "causal_br", False, "mha", True): Entry(
-        "never", None, "rubin_paged_unpacked_waves_20261128"
     ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "prefill_one_q_tile", "paged", "causal_br", False, "gqa", False): Entry(
         "always", None, "rubin_paged_unpacked_waves_20261128"
@@ -2536,6 +2607,22 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "verify", "dense", "window", True, "gqa", True): Entry(
         "ge", 4.404, "sm90_d192x128_dense_sink_verify_v2_20261118", "tiles"
+    ),
+    # study sm90_d192x128_prefill_20261205_930 (H200 700 W, cuDNN 9.30.0.22 and 9.28.1.4; 426 train cells, 80 holdout cells at fresh head
+    # pairs scored once per build): dense d192 x 128 causal prefill on the dedicated D192/V128 body leads from 2^11.5 / 2^11.0 KV tokens
+    # (MHA, on / off the tile) and 2^10.5 / 2^10.0 (GQA); holdout 0.93-0.97, worst 1.067. Unmasked prefill keeps the backend: its fit
+    # leads every on-tile MHA graph, and the training graph B1 H128 S2048 (Stats on, which these classes do not separate) is slower.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
+        "ge", 10.5, "sm90_d192x128_prefill_20261205_930", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
+        "ge", 10.008, "sm90_d192x128_prefill_20261205_930", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "mha", False): Entry(
+        "ge", 11.5, "sm90_d192x128_prefill_20261205_930", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "mha", True): Entry(
+        "ge", 11.002, "sm90_d192x128_prefill_20261205_930", "kv"
     ),
     # study sm90_paged_decode_gaps_20261118 (H100 NVL 400 W, cuDNN 9.30.0.8; 1380 train cells, 100 holdout cells at fresh head pairs
     # and windows scored once): the h200 nightly's new paged generation models. Windowed d128 MTP leads always and verify from 2^9.2

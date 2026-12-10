@@ -246,6 +246,14 @@ def test_importing_norm_op_packages_pulls_no_framework(module):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("module", ["cudnn.quantize.batch_invariant", "cudnn.norm.batch_invariant.engine"])
+def test_importing_batch_invariant_quantization_pulls_no_framework(module):
+    """The batch-invariant quantizers export their torch functions lazily, so the batch-invariant RMSNorm engine, which
+    reads the quantizers' layout module, imports without a tensor framework or the DSL."""
+    _assert_absent(_imported_by(f"import {module}"), f"import {module}")
+
+
+@pytest.mark.L0
 def test_importing_nvfp4_qat_package_pulls_no_framework():
     """Import the QAT namespace without materializing torch or Triton."""
     stage = "import cudnn.sdpa.bwd.qat"
@@ -393,7 +401,7 @@ g = cudnn.pygraph(
 )
 dim, stride = (2, 8, 256, 128), (256 * 8 * 128, 128, 8 * 128, 1)
 q, k, v = [g.tensor(dim=dim, stride=stride, data_type=cudnn.data_type.HALF, name=n) for n in "qkv"]
-o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, is_inference=True)
+o, _ = g.sdpa(name="s", q=q, k=k, v=v, attn_scale=0.1, generate_stats=False)
 o.set_output(True).set_dim(dim).set_stride(stride).set_data_type(cudnn.data_type.HALF)
 g.validate()
 """),

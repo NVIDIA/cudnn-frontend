@@ -49,6 +49,18 @@ class MoEWeightMode(Enum):
     DISCRETE = "discrete"
 
 
+def reject_pdl_behind_helper(use_pdl: bool, launches_helper: bool, use_instead: str) -> None:
+    """``use_pdl`` makes a grouped GEMM the programmatic dependent of the launch right before it, which the GEMM waits
+    for only at exit.  ``launches_helper``: that launch is the GEMM's own helper_kernel (discrete B descriptors, dynamic
+    claim counter reset), whose stores the GEMM reads first, so the combination is rejected."""
+    if use_pdl and launches_helper:
+        raise ValueError(
+            "use_pdl=True: the host launch puts helper_kernel (discrete B descriptors, dynamic claim counter reset) "
+            "right before this kernel, so the helper would be its programmatic primary, which it waits for only at exit. "
+            f"Use use_pdl with {use_instead}."
+        )
+
+
 class WGradInputOrder(Enum):
     """Physical layout of the grouped wgrad activation inputs A/B."""
 
@@ -189,7 +201,7 @@ def ptr_offset_bytes(ptr: Pointer, byte_offset: int) -> Pointer:
 
 
 @dsl_user_op
-def tensormap_ptr_for_copy(raw_ptr: Pointer, *, loc=None, ip=None) -> Pointer:
+def tensormap_ptr_for_copy(raw_ptr: Pointer, *, acquire: bool = True, loc=None, ip=None) -> Pointer:
     """
     Convert a raw TMA descriptor gmem pointer to the type expected by cute.copy.
 
@@ -198,6 +210,7 @@ def tensormap_ptr_for_copy(raw_ptr: Pointer, *, loc=None, ip=None) -> Pointer:
 
     :param raw_ptr: Raw pointer to TMA descriptor in gmem
     :type raw_ptr: Pointer
+    :param acquire: False when the caller acquires the descriptor itself (``acquire_tma_desc``) before its TMA use
     :return: Pointer compatible with cute.copy's tma_desc_ptr parameter
     :rtype: Pointer
     """
@@ -205,7 +218,8 @@ def tensormap_ptr_for_copy(raw_ptr: Pointer, *, loc=None, ip=None) -> Pointer:
     # Kernel launch ordering does not invalidate the tensormap proxy cache.
     # A graph replay may rebuild this descriptor with a different allocation
     # address, so acquire the current descriptor before each expert's TMA use.
-    cpasync.fence_tma_desc_acquire(generic_ptr, loc=loc, ip=ip)
+    if acquire:
+        cpasync.fence_tma_desc_acquire(generic_ptr, loc=loc, ip=ip)
     tma_desc_ptr_ty = _cute_ir.PtrType.get(
         _cute_nvgpu_ir.TmaDescriptorTiledType.get(),
         generic_ptr.memspace,
@@ -238,15 +252,16 @@ def compute_expert_token_range(
     """
     Compute token offset and count for a given expert from the cumsum offs tensor.
 
-    :param offs: Cumulative sum tensor of token counts per expert, shape (experts,)
+    :param offs: Cumulative sum tensor of token counts per expert, shape (experts,), int32 or int64.
+        Values must fit in int32; int64 values are narrowed to Int32.
     :param expert_idx: Index of the expert
     :return: (token_offset, tokens_i) where token_offset is the start position
              and tokens_i is the number of tokens for this expert
     """
     token_offset = Int32(0)
     if expert_idx > Int32(0):
-        token_offset = offs[expert_idx - 1]
-    tokens_i = offs[expert_idx] - token_offset
+        token_offset = Int32(offs[expert_idx - 1])
+    tokens_i = Int32(offs[expert_idx]) - token_offset
     return token_offset, tokens_i
 
 

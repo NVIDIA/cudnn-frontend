@@ -9,6 +9,7 @@ import cutlass.cute as cute
 from cuda.bindings import driver as cuda_driver
 
 from cudnn.sdpa.fwd.kernels.sm100.split_combine import _launch_packed
+from cudnn.sdpa.fwd.kernels.sm90.f16_three_wg import bi_fixup
 from cudnn.sdpa.fwd.kernels.sm90.prepared_host import host
 
 
@@ -46,6 +47,11 @@ def host_thd_split(
     o_partial_ptr: cute.Pointer,
     lse_partial_ptr: cute.Pointer,
     partial_o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    o_scale: Optional[cutlass.Float32],
+    sf_k_ptr: Optional[cute.Pointer],
+    sf_v_ptr: Optional[cute.Pointer],
+    sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]],
+    sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]],
     kernel: cutlass.Constexpr,
     d_qk: cutlass.Constexpr[int],
     d_v: cutlass.Constexpr[int],
@@ -54,7 +60,8 @@ def host_thd_split(
 ):
     """THD split: the SM90 tile writes compact ``[split, token, head, D]`` partials (storage
     dtype O, natural-log FP32 Stats) in the binder's partial regions, then the shared packed
-    combine folds sinks and the Stats base and writes the final rows at their origins."""
+    combine folds sinks and the Stats base and writes the final rows at their origins. ``o_scale`` (FP8 K/V's V
+    descale, None unless compiled in) reaches the batch-invariant fixup, which applies it before the one rounding."""
     b, qh, _, tq, _, _ = problem_size
     tokens, heads = cutlass.Int64(tq), cutlass.Int64(qh)
     host(
@@ -87,6 +94,11 @@ def host_thd_split(
         table_strides,
         table_v_strides,
         n_pages,
+        o_scale,
+        sf_k_ptr,
+        sf_v_ptr,
+        sf_k_strides,
+        sf_v_strides,
         kernel,
         d_qk,
         d_v,
@@ -105,23 +117,49 @@ def host_thd_split(
         # The combine's (row, multiplier, token stride, bits) form; it reads the O and Stats rows.
         stats_stride = 1 if lse_head_major else kernel.h_q
         origin_specs = tuple(None if spec is None else (row, spec[1], stats_stride if row == 4 else 0, spec[0]) for row, spec in enumerate(kernel.thd_origins))
-    _launch_packed(
-        o_partial_ptr,
-        lse_partial_ptr,
-        o_ptr,
-        lse_ptr,
-        (1, qh, tq, d_v),
-        cutlass.Int32(splits),
-        (cutlass.Int64(0), o_strides[1], o_strides[2], cutlass.Int64(1)),
-        final_stats_strides,
-        meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
-        kernel.final_stats_log2,
-        stream,
-        sinks_ptr=sinks_ptr if cutlass.const_expr(kernel.has_sink) else None,
-        prefetch_group=(2 if splits <= 2 else 4 if splits <= 4 else 8 if splits <= 8 else 16 if splits <= 16 else 0),
-        cu_q_ptr=meta_ptr + cutlass.Int64(b) if cutlass.const_expr(kernel.thd_origins is not None) else None,
-        origin_ptrs=thd_origin_ptrs,
-        origin_specs=origin_specs,
-        n_batch=cutlass.Int32(b),
-        origin_caps=origin_caps,
-    )
+    final_o_strides = (cutlass.Int64(0), o_strides[1], o_strides[2], cutlass.Int64(1))
+    cu_q_ptr = meta_ptr + cutlass.Int64(b) if cutlass.const_expr(kernel.thd_origins is not None) else None
+    if cutlass.const_expr(kernel.bi_split):
+        # The batch-invariant class: raw FP32 chunk states, folded in descending chunk order.
+        bi_fixup.launch_thd(
+            o_partial_ptr,
+            lse_partial_ptr,
+            o_ptr,
+            lse_ptr,
+            (1, qh, tq, d_v),
+            splits,
+            partial_o_strides,
+            final_o_strides,
+            final_stats_strides,
+            meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
+            kernel.final_stats_log2,
+            stream,
+            sinks_ptr=sinks_ptr if cutlass.const_expr(kernel.has_sink) else None,
+            cu_q_ptr=cu_q_ptr,
+            origin_ptrs=thd_origin_ptrs,
+            origin_specs=origin_specs,
+            n_batch=cutlass.Int32(b),
+            origin_caps=origin_caps,
+            o_scale=o_scale,
+        )
+    else:
+        _launch_packed(
+            o_partial_ptr,
+            lse_partial_ptr,
+            o_ptr,
+            lse_ptr,
+            (1, qh, tq, d_v),
+            cutlass.Int32(splits),
+            final_o_strides,
+            final_stats_strides,
+            meta_ptr + cutlass.Int64(2) * cutlass.Int64(b),
+            kernel.final_stats_log2,
+            stream,
+            sinks_ptr=sinks_ptr if cutlass.const_expr(kernel.has_sink) else None,
+            prefetch_group=(2 if splits <= 2 else 4 if splits <= 4 else 8 if splits <= 8 else 16 if splits <= 16 else 0),
+            cu_q_ptr=cu_q_ptr,
+            origin_ptrs=thd_origin_ptrs,
+            origin_specs=origin_specs,
+            n_batch=cutlass.Int32(b),
+            origin_caps=origin_caps,
+        )

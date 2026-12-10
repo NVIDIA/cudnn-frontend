@@ -21,9 +21,8 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
-from cutlass._mlir.dialects import nvvm, llvm
-from cutlass.cutlass_dsl import dsl_user_op
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator, get_smem_capacity_in_bytes
+from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu import OperandMajorMode
 import cutlass.utils as utils
@@ -42,6 +41,7 @@ from ..moe_utils import (
     compute_expert_token_range,
     MoEWeightMode,
     TensormapWorkspace,
+    reject_pdl_behind_helper,
     store_tma_desc,
     tensormap_ptr_for_copy,
 )
@@ -64,6 +64,9 @@ from ..moe_kernel_helpers import (
     warp_amax_with_nan,
     epilog_gmem_copy_and_partition,
 )
+from ..moe_streaming_input_block_tile_scheduler import MoEInputBlockSignalSchedulerParams, StreamingInputSignalMixin
+from ..compact_sfa_sf_warp import CompactSfaSfWarpMixin, check_compact_sfa_options
+from cudnn.frost.tile_dsl.consume import release_zero
 
 """
 High-performance persistent blockscaled contiguous grouped dense GEMM (D = alpha * (SFA * A) * (SFB * B)) example for the NVIDIA Blackwell architecture
@@ -163,45 +166,7 @@ CUDA Graph Support:
 """
 
 
-@dsl_user_op
-def _release_sfb_shared(*, loc=None, ip=None):
-    """Publish local SFB stores before a relaxed remote barrier arrival.
-
-    The handoff contains shared-memory scale data only. PTX permits a
-    shared-restricted release fence followed by a relaxed cluster arrival;
-    the consumer pairs this with an acquire at cluster scope. Restricting the
-    fence avoids ordering unrelated global-memory work from the GEMM pipeline.
-    """
-    llvm.inline_asm(
-        None,
-        [],
-        "fence.release.sync_restrict::shared::cta.cluster;",
-        "~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _wait_sfb_cluster(ptr, phase, *, loc=None, ip=None):
-    """Acquire the peer CTA's shared-only release, including across stage wraps."""
-    llvm.inline_asm(
-        None,
-        [cutlass.Int32(ptr.toint()).ir_value(loc=loc, ip=ip), cutlass.Int32(phase).ir_value(loc=loc, ip=ip)],
-        "{ .reg .pred done; WAIT: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 done, [$0], $1, 10000000; @!done bra WAIT; }",
-        "r,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-class BlockScaledMoEGroupedGemmGluBiasKernel:
+class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactSfaSfWarpMixin):
     """Block-scaled grouped GEMM kernel with MoE tile scheduling and GLU fusion.
 
     Supports both dense and discrete weight layouts, static and dynamic
@@ -250,6 +215,10 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
           of expert[i] in the padded A tensor.
         - Expert i processes A[padded_offsets[i-1]:padded_offsets[i], :] (with padded_offsets[-1]=0)
 
+    :param streaming_signal_capacity, device_layout, use_pdl, launch_pdl_dependents_at_entry, producer_is_pdl_primary:
+        a streaming input producer of A and SFA; see docs/operations/moe/streaming_signal_contract.md (section 4a).
+    :param compact_sfa_sf_warp: ``sfa`` is compact E8M0 rows ``[M, K / 32]`` (as an EP dispatch delivers them), not SF
+        atoms; a dedicated SF warp builds the atoms (MXFP8, ``K % 512 == 0``, cluster (2, 1); contract section 4a).
     """
 
     # Fixed pad size for user-side padding (decoupled from kernel tile size)
@@ -312,6 +281,12 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         enable_bias: bool = False,
         use_single_group_runtime_offsets: bool = False,
         glu_layout: str = "interleaved_32",
+        streaming_signal_capacity: Optional[int] = None,
+        device_layout: bool = False,
+        use_pdl: bool = False,
+        launch_pdl_dependents_at_entry: bool = False,
+        compact_sfa_sf_warp: bool = False,
+        producer_is_pdl_primary: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled grouped GEMM GLU kernel.
 
@@ -358,6 +333,23 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             raise ValueError("use_single_group_runtime_offsets requires exactly one expert")
         if not isinstance(weight_mode, MoEWeightMode):
             raise TypeError(f"weight_mode must be a MoEWeightMode, got {type(weight_mode)}")
+        self.init_streaming_input_signal(
+            streaming_signal_capacity,
+            use_dynamic_sched=use_dynamic_sched,
+            use_2cta_instrs=use_2cta_instrs,
+            cluster_shape_mn=cluster_shape_mn,
+            unmet_requirement=(
+                None if weight_mode == MoEWeightMode.DENSE and not use_single_group_runtime_offsets else "dense weights and padded_offsets in global memory"
+            ),
+            device_layout=device_layout,
+            use_pdl=use_pdl,
+            launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+            producer_is_pdl_primary=producer_is_pdl_primary,
+            # Discrete weights always launch the helper; the dynamic counter reset also needs no scheduler_counter (__call__).
+            launches_helper=weight_mode == MoEWeightMode.DISCRETE,
+        )
+        check_compact_sfa_options(compact_sfa_sf_warp, sf_vec_size, use_2cta_instrs, cluster_shape_mn)
+        self.compact_sfa_sf_warp = compact_sfa_sf_warp
 
         self.glu_layout = validate_glu_layout(glu_layout)
         self.sf_vec_size = sf_vec_size
@@ -378,9 +370,6 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         self.tma_warp_id = 5
         self.sched_warp_id = 6
         self.bias_load_warp_id = 7 if enable_bias else None
-        # A separate warp pipelines both CTAs' scale permutations ahead of MMA.
-        self.use_sfb_reorder_warp = self.glu_layout == "gate_then_up" and use_2cta_instrs
-        self.sfb_reorder_warp_id = (8 if enable_bias else 7) if self.use_sfb_reorder_warp else None
         self.threads_per_warp = 32
 
         all_warps = [
@@ -397,9 +386,11 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         if enable_bias:
             all_warps.append(self.bias_load_warp_id)
             warps_wo_sched.append(self.bias_load_warp_id)
-        if self.use_sfb_reorder_warp:
-            all_warps.append(self.sfb_reorder_warp_id)
-            warps_wo_sched.append(self.sfb_reorder_warp_id)
+        # compact_sfa_sf_warp: the SF warp goes last; it consumes tile_info like the TMA warp.
+        self.sf_warp_id = len(all_warps) if compact_sfa_sf_warp else None
+        if compact_sfa_sf_warp:
+            all_warps.append(self.sf_warp_id)
+            warps_wo_sched.append(self.sf_warp_id)
         self.threads_per_cta = self.threads_per_warp * len(all_warps)
         self.threads_wo_sched = self.threads_per_warp * len(warps_wo_sched)
 
@@ -549,14 +540,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         self.epi_tile_c = (128, 64)
 
         # Setup A/B/D/Scale stage count in shared memory and ACC stage count in tensor memory
-        (
-            self.num_acc_stage,
-            self.num_ab_stage,
-            self.num_c_stage,
-            self.num_d_stage,
-            self.num_tile_stage,
-            self.num_bias_stage,
-        ) = compute_stages(
+        stage_args = (
             tiled_mma,
             self.mma_tiler,
             self.a_dtype,
@@ -569,17 +553,27 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             self.d_layout,
             self.sf_dtype,
             self.sf_vec_size,
-            self.num_smem_capacity - (256 if self.use_sfb_reorder_warp else 0),
+            self.num_smem_capacity,
             self.occupancy,
             self.generate_sfd,
-            bias_dtype=self.bias_dtype if self.enable_bias else None,
-            # Without C: no C stages; the smem goes to A/B stages.
-            num_c_stage=None if self.generate_c else 0,
         )
-
-        # Reserve local SFB-completion and paired-ready barriers for at most 16 stages.
-        if self.use_sfb_reorder_warp:
-            assert self.num_ab_stage <= 16
+        stage_kwargs = dict(bias_dtype=self.bias_dtype if self.enable_bias else None, generate_sfd_col=self.generate_sfd_col)
+        # Without C: no C stages; the smem goes to A/B stages.
+        stages = compute_stages(*stage_args, **stage_kwargs, num_c_stage=None if self.generate_c else 0)
+        if self.generate_c and self.generate_sfd and not self.generate_sfd_col:
+            # Without the column D, one C stage instead of two when the smem it frees buys another A/B stage (six
+            # instead of five at 256x256 MXFP8); otherwise keep two, so C's TMA store overlaps the next subtile.
+            single_c_stages = compute_stages(*stage_args, **stage_kwargs, num_c_stage=1)
+            if single_c_stages[1] > stages[1]:
+                stages = single_c_stages
+        (
+            self.num_acc_stage,
+            self.num_ab_stage,
+            self.num_c_stage,
+            self.num_d_stage,
+            self.num_tile_stage,
+            self.num_bias_stage,
+        ) = stages
 
         # Compute A/B/D/Scale shared memory layout
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
@@ -643,8 +637,11 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         )
 
         self.epi_tile_n_required = 2 * cute.size(self.epi_tile[1])
-        # Only when overlapping_accum is enabled, we need to release accumulator buffer early in epilogue
-        self.iter_acc_early_release_in_epilogue = ((self.num_sf_tmem_cols + self.epi_tile_n_required - 1) // self.epi_tile_n_required - 1) * 2
+        # Drain the shared columns of the alternating accumulator stages before
+        # releasing the current stage. Interleave128 consumes one 32-column
+        # slice at either overlap edge per gate/up pair; interleave32 consumes 64.
+        acc_release_cols_per_pair = cute.size(self.epi_tile[1]) if self.glu_layout == "gate_then_up" else self.epi_tile_n_required
+        self.iter_acc_early_release_in_epilogue = ((self.num_sf_tmem_cols + acc_release_cols_per_pair - 1) // acc_release_cols_per_pair - 1) * 2
 
         # Bias SMEM layout: (tile_N, num_stages) double-buffered
         if self.enable_bias:
@@ -667,7 +664,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         """Return descriptor workspace plus optional dynamic scheduler state."""
         desc_workspace_bytes = self.get_desc_workspace_bytes()
         dynamic_sched_bytes = 4 if self.use_dynamic_sched else 0
-        return desc_workspace_bytes + dynamic_sched_bytes
+        return desc_workspace_bytes + dynamic_sched_bytes + self.streaming_input_workspace_bytes()
 
     @cute.jit
     def _get_sched_counter_ptr(self, workspace_ptr):
@@ -709,8 +706,6 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
             b_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_B(self.cluster_shape_mn, tiled_mma_arg.thr_id)
             sfb_tma_op_arg = sm100_utils.cluster_shape_to_tma_atom_SFB(self.cluster_shape_mn, tiled_mma_arg.thr_id)
-            if cutlass.const_expr(self.use_sfb_reorder_warp):
-                sfb_tma_op_arg = cpasync.CopyBulkTensorTileG2SMulticastOp(tcgen05.CtaGroup.ONE)
 
             b_ptr_tensor = cute.make_tensor(
                 cute.make_ptr(cutlass.Int64, ptrs_b.toint(), AddressSpace.gmem, assumed_align=8), cute.make_layout((self.expert_cnt,))
@@ -736,7 +731,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                 cute.make_layout((n, k, c1), stride=(stride_n, stride_k, c0)),
             )
             if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-                b_tensor_i = interleaved_glu_view(b_tensor_i, 0)
+                b_tensor_i = interleaved_glu_view(b_tensor_i, 0, block_size=128)
             tma_atom_b, _ = cute.nvgpu.make_tiled_tma_atom_B(
                 b_tma_op_arg,
                 b_tensor_i,
@@ -766,7 +761,8 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             )
             store_tma_desc(tma_atom_sfb, workspace.get_ptr("sfb", expert_idx))
 
-        if cutlass.const_expr(self.use_dynamic_sched):
+        # The signal scheduler's counter is reset by the caller together with signal[].
+        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched):
             if expert_idx == cutlass.Int32(0):
                 sched_counter = cute.make_tensor(
                     self._get_sched_counter_ptr(workspace_ptr),
@@ -789,7 +785,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         workspace_ptr,
         c: cute.Tensor,
         d: cute.Tensor,
-        d_col: cute.Tensor,
+        d_col: Optional[cute.Tensor],
         sfa: cute.Tensor,
         sfd_row_tensor: Optional[cute.Tensor],
         sfd_col_tensor: Optional[cute.Tensor],
@@ -832,9 +828,15 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         GeGLU parameters are ignored unless ``act_func == "geglu"`` and SiTU
         parameters are ignored unless ``act_func == "situglu"``.
 
+        With ``sfd_row_tensor`` and ``norm_const_tensor`` the row-quantized D and its SFD are written, and the
+        column-quantized ``d_col`` and its ``sfd_col_tensor`` too; pass None for ``d_col`` / ``sfd_col_tensor`` to skip
+        the column-quantized outputs.  That frees the column D's smem, and C is then staged once instead of twice when
+        that buys another A/B stage (six instead of five at 256x256 MXFP8).
+
         Pass None for ``c`` to skip the pre-activation output: no C store and no C smem stages (the smem goes to A/B
         stages).  D and its SFD are unchanged.
         """
+        self.check_streaming_input_scheduler_counter(scheduler_counter)
         if cutlass.const_expr(scheduler_counter is not None):
             workspace_ptr = scheduler_counter.iterator
         a = kernel_facing_mx(a)
@@ -864,7 +866,11 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         if cutlass.const_expr(self.a_dtype != self.b_dtype):
             raise TypeError(f"Type must match: {self.a_dtype} != {self.b_dtype}")
 
+        # The column-quantized D and its SFD are written when sfd_col_tensor is given (narrowed below to an SFD being
+        # written at all).  Before _setup_attributes: the stage count depends on it.
+        self.generate_sfd_col = sfd_col_tensor is not None
         self._setup_attributes()
+        self.check_compact_sfa_attributes(a)
 
         # ---- B / SFB setup (mode-dependent) ----
         b_from_call_arg = b
@@ -889,7 +895,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             sfb = cute.make_tensor(sfb_ptr_typed, sfb_layout)
 
         if cutlass.const_expr(self.glu_layout == "gate_then_up"):
-            b = interleaved_glu_view(b, 0)
+            b = interleaved_glu_view(b, 0, block_size=128)
             sfb = paired_glu_sfb_view(sfb)
             if cutlass.const_expr(self.generate_c):
                 c = interleaved_glu_view(c, 1)
@@ -903,18 +909,22 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
 
         # Setup sfd tensor by filling D tensor to scale factor atom layout
         self.generate_sfd = sfd_row_tensor is not None and norm_const_tensor is not None
+        self.generate_sfd_col = self.generate_sfd and self.generate_sfd_col
+        if cutlass.const_expr(self.generate_sfd_col and d_col is None):
+            raise ValueError("sfd_col_tensor needs d_col, the column-quantized D")
         # discrete_col_sfd is enabled via __init__, padded_offsets contains the same info as m_split_cumsum
-        if cutlass.const_expr(self.generate_sfd == False):
-            self.discrete_col_sfd = False
+        # Set per trace, so discrete_col_sfd keeps its constructor value across compiles.
+        self.use_discrete_col_sfd = self.generate_sfd_col and self.discrete_col_sfd
         if cutlass.const_expr(self.generate_sfd):
             sfd_row_layout = blockscaled_utils.tile_atom_to_shape_SF(d.shape, self.sf_vec_size)
             sfd_row_tensor = cute.make_tensor(sfd_row_tensor.iterator, sfd_row_layout)
+        if cutlass.const_expr(self.generate_sfd_col):
             sfd_col_layout = cute.tile_to_shape(
                 blockscaled_utils.BlockScaledBasicChunk(self.sf_vec_size, OperandMajorMode.MN).layout,
                 d.shape,
                 (1, 2, 3),
             )
-            if cutlass.const_expr(self.discrete_col_sfd):
+            if cutlass.const_expr(self.use_discrete_col_sfd):
                 sfd_col_layout = sfd_row_layout
             sfd_col_tensor = cute.make_tensor(sfd_col_tensor.iterator, sfd_col_layout)
 
@@ -983,8 +993,6 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
 
         # Setup TMA load for SFB
         sfb_op = sm100_utils.cluster_shape_to_tma_atom_SFB(self.cluster_shape_mn, tiled_mma.thr_id)
-        if cutlass.const_expr(self.use_sfb_reorder_warp):
-            sfb_op = cpasync.CopyBulkTensorTileG2SMulticastOp(tcgen05.CtaGroup.ONE)
         sfb_smem_layout = cute.slice_(self.sfb_smem_layout_staged, (None, None, None, 0))
         tma_atom_sfb, tma_tensor_sfb = cute.nvgpu.make_tiled_tma_atom_B(
             sfb_op,
@@ -1017,12 +1025,10 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
 
         a_copy_size = cute.size_in_bytes(self.a_dtype, a_smem_layout)
         b_copy_size = cute.size_in_bytes(self.b_dtype, b_smem_layout)
-        sfa_copy_size = cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
+        # compact_sfa_sf_warp: the SF warp, not the TMA, fills sSFA (it arrives on the full barrier itself).
+        sfa_copy_size = 0 if cutlass.const_expr(self.compact_sfa_sf_warp) else cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
         sfb_copy_size = cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
         self.num_tma_load_bytes = (a_copy_size + b_copy_size + sfa_copy_size + sfb_copy_size) * atom_thr_size
-        self.num_sfb_load_bytes = sfb_copy_size
-        if cutlass.const_expr(self.use_sfb_reorder_warp):
-            self.num_tma_load_bytes -= sfb_copy_size * atom_thr_size
 
         # Setup TMA store for C
         tma_atom_c, tma_tensor_c = None, None
@@ -1043,15 +1049,19 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             d_smem_layout,
             self.epi_tile,
         )
+        # Without the column outputs the d_col atom is an unused placeholder over d.
         tma_atom_d_col, tma_tensor_d_col = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileS2GOp(),
-            d_col,
+            d if cutlass.const_expr(d_col is None or (self.generate_sfd and not self.generate_sfd_col)) else d_col,
             d_smem_layout,
             self.epi_tile,
         )
 
         # ---- Helper kernel: TMA desc init (discrete) + sched counter reset (dynamic) ----
-        _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and scheduler_counter is None))
+        _need_helper = cutlass.const_expr(
+            self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and not self.use_streaming_signal_sched and scheduler_counter is None)
+        )
+        reject_pdl_behind_helper(self.use_pdl, _need_helper, "streaming_signal_capacity, or a scheduler_counter that the caller resets")
         if cutlass.const_expr(_need_helper):
             _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
             _helper_args = (
@@ -1083,13 +1093,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         else:
             sched_expert_shape = (self.expert_cnt, n, k)
 
-        sched_params = MoESchedulerParams(
-            scenario="2Dx3D",
-            expert_shape=sched_expert_shape,
-            cta_tile_shape_mnk=self.cta_tile_shape_mnk,
-            cluster_shape_mn=self.cluster_shape_mn,
-            use_dynamic_sched=self.use_dynamic_sched,
-        )
+        sched_params = self.make_streaming_input_sched_params(sched_expert_shape, self.cta_tile_shape_mnk, self.cluster_shape_mn, self.use_dynamic_sched)
         self.sched_params, grid = compute_grid(
             sched_params,
             max_active_clusters,
@@ -1100,15 +1104,13 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
 
         # Define shared storage for kernel
         # sD_col is only needed when generating SFD; use size 0 to avoid wasting smem
-        sD_col_size = cute.cosize(self.d_smem_layout_staged.outer) if self.generate_sfd else 0
+        sD_col_size = cute.cosize(self.d_smem_layout_staged.outer) if self.generate_sfd_col else 0
         sC_size = cute.cosize(self.c_smem_layout_staged.outer) if self.generate_c else 0
         SchedulerStorage = MoEPersistentTileScheduler.make_storage_struct(self.num_tile_stage, self.use_dynamic_sched)
 
         @cute.struct
         class SharedStorage:
             ab_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage * 2]
-            sfb_pair_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage if self.use_sfb_reorder_warp else 0]
-            sfb_load_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_ab_stage if self.use_sfb_reorder_warp else 0]
             acc_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_acc_stage * 2]
             bias_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_bias_stage * 2 if self.enable_bias else 1]
             scheduler: SchedulerStorage
@@ -1211,6 +1213,8 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             glu_clamp_min,
             situ_beta1,
             situ_beta2,
+            Int32(0) if self.use_streaming_signal_sched or self.compact_sfa_sf_warp else None,
+            cute.recast_ptr(sfa.iterator, dtype=cutlass.Int32) if cutlass.const_expr(self.compact_sfa_sf_warp) else None,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1219,6 +1223,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             smem=self.shared_storage.size_in_bytes(),
             stream=stream,
             min_blocks_per_mp=1,
+            use_pdl=self.use_pdl,
         )
         return
 
@@ -1281,50 +1286,6 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         return tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t
 
     @cute.jit
-    def interleave_sfb_in_place(self, sSFB: cute.Tensor, stage: cutlass.Int32, lane: cutlass.Int32):
-        """Pair scale quarters after TMA, before the existing SMEM->TMEM copy.
-
-        Each lane owns one of the 32 rows in both 128-row atoms and loads all
-        eight 4-byte quarters before overwriting any. The transform is entirely
-        within a lane. ``tile_atom_to_shape_SF`` orders K atoms before N atoms.
-        """
-        k_atoms = self.mma_tiler[2] // (4 * self.sf_vec_size)
-        words = cute.make_tensor(
-            cute.recast_ptr(sSFB.iterator, dtype=cutlass.Uint32),
-            cute.make_layout(
-                (32, 4, 2, k_atoms, self.num_ab_stage),
-                stride=(4, 1, 128 * k_atoms, 128, 256 * k_atoms),
-            ),
-        )
-        if cutlass.const_expr(self.use_sfb_reorder_warp):
-            copy_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Uint32, num_bits_per_copy=128)
-            values = cute.make_rmem_tensor((4, 2), cutlass.Uint32)
-            paired_values = cute.make_rmem_tensor((4, 2), cutlass.Uint32)
-            for k_atom in cutlass.range_constexpr(k_atoms):
-                for branch in cutlass.range_constexpr(2):
-                    cute.copy_atom_call(copy_atom, words[(lane, None, branch, k_atom, stage)], values[(None, branch)])
-                for quarter in cutlass.range_constexpr(4):
-                    for branch in cutlass.range_constexpr(2):
-                        paired = 2 * quarter + branch
-                        paired_values[(paired % 4, paired // 4)] = values[(quarter, branch)]
-                for branch in cutlass.range_constexpr(2):
-                    cute.copy_atom_call(copy_atom, paired_values[(None, branch)], words[(lane, None, branch, k_atom, stage)])
-            cute.arch.fence_proxy("async.shared", space="cta")
-            cute.arch.sync_warp()
-        else:
-            values = cute.make_rmem_tensor((8,), cutlass.Uint32)
-            for k_atom in cutlass.range_constexpr(k_atoms):
-                for branch in cutlass.range_constexpr(2):
-                    for quarter in cutlass.range_constexpr(4):
-                        values[branch * 4 + quarter] = words[(lane, quarter, branch, k_atom, stage)]
-                for quarter in cutlass.range_constexpr(4):
-                    for branch in cutlass.range_constexpr(2):
-                        paired = 2 * quarter + branch
-                        words[(lane, paired % 4, paired // 4, k_atom, stage)] = values[branch * 4 + quarter]
-            cute.arch.sync_warp()
-            cute.arch.fence_proxy("async.shared", space="cta")
-
-    @cute.jit
     def amax_reduction_per_warp_and_cta(self, amax_fp32, warp_idx, amax_smem, amax_gmem) -> None:
         # Warp-level reduction using wrapper function
         warp_amax = warp_amax_with_nan(amax_fp32)
@@ -1360,6 +1321,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         c_pipeline,
         prev_subtile_idx,
         real_subtile_idx,
+        is_valid_output_tile,
     ) -> None:
         c_buffer = prev_subtile_idx % self.num_c_stage
         tRS_rC.store(tiled_copy_r2s.retile(tTR_rAcc).load().to(self.c_dtype))
@@ -1381,11 +1343,12 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         # TMA store smem to global memory
         #
         if warp_idx == self.epilog_warp_id[0]:
-            cute.copy(
-                tma_atom_c,
-                bSG_sC[(None, c_buffer)],
-                bSG_gC[(None, real_subtile_idx)],
-            )
+            if is_valid_output_tile:
+                cute.copy(
+                    tma_atom_c,
+                    bSG_sC[(None, c_buffer)],
+                    bSG_gC[(None, real_subtile_idx)],
+                )
             # Fence and barrier to make sure shared memory store is visible to TMA store
             c_pipeline.producer_commit()
             c_pipeline.producer_acquire()
@@ -1763,7 +1726,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         d_smem_layout_staged: Union[cute.Layout, cute.ComposedLayout, None],
         bias_smem_layout_staged: cute.Layout,
         epi_tile: cute.Tile,
-        sched_params: MoESchedulerParams,
+        sched_params: Union[MoESchedulerParams, MoEInputBlockSignalSchedulerParams],
         epilogue_op: cutlass.Constexpr,
         linear_offset: cutlass.Float32 = 0.0,
         geglu_alpha: cutlass.Float32 = 1.702,
@@ -1771,12 +1734,19 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         glu_clamp_min: cutlass.Float32 = -7.0,
         situ_beta1: cutlass.Float32 = 4.0,
         situ_beta2: cutlass.Float32 = 25.0,
+        release_zero_arg: Optional[Int32] = None,
+        compact_sfa_words: Optional[cute.Pointer] = None,
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation.
+
+        ``release_zero_arg``: with the signal scheduler or the SF warp, the release-zero (consume-then-arrive slot release): the
+        host passes the literal 0 and its only use is ``release_zero()``; None otherwise.
+        ``compact_sfa_words``: with ``compact_sfa_sf_warp``, the compact SFA rows as int32 words (4 scales each).
         """
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
+        self.streaming_input_entry()
         lane_idx = cute.arch.lane_idx()
 
         #
@@ -1791,7 +1761,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             if cutlass.const_expr(self.generate_c):
                 cpasync.prefetch_descriptor(tma_atom_c)
             cpasync.prefetch_descriptor(tma_atom_d)
-            if cutlass.const_expr(self.generate_sfd):
+            if cutlass.const_expr(self.generate_sfd_col):
                 cpasync.prefetch_descriptor(tma_atom_d_col)
 
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
@@ -1799,7 +1769,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             runtime_padded_offsets = cute.make_rmem_tensor((1,), cutlass.Int32)
             runtime_padded_offsets[0] = cutlass.Int32(cute.size(mA_mkl.shape[0]))
             padded_offsets = runtime_padded_offsets
-        total_token = padded_offsets[self.expert_cnt - 1]
+        total_token = cutlass.Int32(padded_offsets[self.expert_cnt - 1])
 
         #
         # Setup cta/thread coordinates
@@ -1822,20 +1792,10 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
         sched_storage = storage.scheduler
-        sfb_pair_barrier_base = storage.sfb_pair_mbar_ptr.data_ptr()
-        sfb_load_barrier_base = storage.sfb_load_mbar_ptr.data_ptr()
-        if cutlass.const_expr(self.use_sfb_reorder_warp):
-            if warp_idx == self.sfb_reorder_warp_id:
-                with cute.arch.elect_one():
-                    for stage in cutlass.range(self.num_ab_stage, unroll_full=True):
-                        # SFB multicast completion is local to each CTA. The
-                        # leader separately waits for both local permutations.
-                        cute.arch.mbarrier_init(sfb_load_barrier_base + stage, 1)
-                        cute.arch.mbarrier_init(sfb_pair_barrier_base + stage, 2)
-            cute.arch.mbarrier_init_fence()
 
         # Initialize mainloop ab_pipeline (barrier) and states
-        ab_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
+        # compact_sfa_sf_warp: each CTA's SF warp also arrives once per stage on the leader's full barrier.
+        ab_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1 + (2 if self.compact_sfa_sf_warp else 0))
         num_tma_producer = self.num_mcast_ctas_a + self.num_mcast_ctas_b - 1
         ab_pipeline_consumer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, num_tma_producer)
         ab_pipeline = pipeline.PipelineTmaUmma.create(
@@ -1875,14 +1835,8 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             consumer_group=tile_info_pipeline_consumer_group,
         )
 
-        scheduler = MoEPersistentTileScheduler.create(
-            sched_params,
-            padded_offsets,
-            cute.arch.block_idx(),
-            cute.arch.grid_dim(),
-            counter_ptr=self._get_sched_counter_ptr(workspace_ptr),
-            sched_storage=sched_storage,
-        )
+        zero = release_zero(release_zero_arg) if cutlass.const_expr(release_zero_arg is not None) else None
+        scheduler = self.create_streaming_input_scheduler(sched_params, padded_offsets, self._get_sched_counter_ptr(workspace_ptr), sched_storage, zero)
         scheduler.internal_init()
 
         # Bias pipeline + SMEM
@@ -1929,7 +1883,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         # (EPI_TILE_M, EPI_TILE_N, STAGE)
         # placeholder again
         sD_col = sD
-        if cutlass.const_expr(self.generate_sfd):
+        if cutlass.const_expr(self.generate_sfd_col):
             sD_col = storage.sD_col.get_tensor(d_smem_layout_staged.outer, swizzle=d_smem_layout_staged.inner)
         # (MMA, MMA_M, MMA_K, STAGE)
         sA = storage.sA.get_tensor(a_smem_layout_staged.outer, swizzle=a_smem_layout_staged.inner)
@@ -1999,7 +1953,8 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         else:
             self.cta_sync_barrier.arrive_and_wait()
 
-        if total_token <= 0:
+        # device_layout: total_token may predate the producer's layout write, so no CTA exits early here.
+        if not self.device_layout and total_token <= 0:
             cute.arch.nvvm.exit()
 
         #
@@ -2173,6 +2128,9 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                     slice_n = mma_tile_coord_n // 2
                 tBgSFB_slice = tBgSFB[(None, slice_n, None, 0)]
 
+                # The producer wrote A and SFA through the generic proxy: order both before this tile's TMA loads.
+                self.streaming_input_tile_fence()
+
                 # Peek (try_wait) AB buffer empty
                 ab_producer_state.reset_count()
                 peek_ab_empty_status = cutlass.Boolean(1)
@@ -2219,28 +2177,21 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                         mcast_mask=b_full_mcast_mask,
                         tma_desc_ptr=desc_ptr_b,
                     )
-                    # TMA load SFA (contiguous, global desc via domain_offset)
-                    cute.copy(
-                        tma_atom_sfa,
-                        tAgSFA_k,
-                        tAsSFA_pipe,
-                        tma_bar_ptr=tma_bar,
-                        mcast_mask=sfa_full_mcast_mask,
-                    )
-                    # Each CTA receives two distinct half-tile multicasts. Their
-                    # combined bytes fill one local SFB stage; cta_group::1 gives
-                    # each CTA a local completion signal without a peer notify.
-                    sfb_bar = tma_bar
-                    if cutlass.const_expr(self.use_sfb_reorder_warp):
-                        sfb_bar = sfb_load_barrier_base + ab_producer_state.index
-                        with cute.arch.elect_one():
-                            cute.arch.mbarrier_arrive_and_expect_tx(sfb_bar, self.num_sfb_load_bytes)
+                    # TMA load SFA (contiguous, global desc via domain_offset); the SF warp's when compact
+                    if cutlass.const_expr(not self.compact_sfa_sf_warp):
+                        cute.copy(
+                            tma_atom_sfa,
+                            tAgSFA_k,
+                            tAsSFA_pipe,
+                            tma_bar_ptr=tma_bar,
+                            mcast_mask=sfa_full_mcast_mask,
+                        )
                     # TMA load SFB (discrete, per-expert desc from workspace)
                     cute.copy(
                         tma_atom_sfb,
                         tBgSFB_k,
                         tBsSFB_pipe,
-                        tma_bar_ptr=sfb_bar,
+                        tma_bar_ptr=tma_bar,
                         mcast_mask=sfb_full_mcast_mask,
                         tma_desc_ptr=desc_ptr_sfb,
                     )
@@ -2264,45 +2215,22 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             ab_pipeline.producer_tail(ab_producer_state)
 
         #
-        # Scale reorder warp: observe each CTA's local SFB multicast completion.
-        # Both CTAs reorder independently, then signal the leader's ready barrier.
-        # The MMA warp waits for both AB and reordered SFB, and remains the only
-        # owner that releases the original AB stage, protecting all scale storage.
+        # SF warp (compact_sfa_sf_warp): this CTA's 128 compact SFA rows into the stage's SF atom, per K tile
         #
-        if cutlass.const_expr(self.use_sfb_reorder_warp):
-            if warp_idx == self.sfb_reorder_warp_id:
-                sf_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_ab_stage)
-                tile_info_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_tile_stage)
-                tile_info = cute.make_rmem_tensor((4,), cutlass.Int32)
-                tile_info_pipeline.consumer_wait(tile_info_consumer_state)
-                for idx in cutlass.range(4, unroll_full=True):
-                    tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
-                is_valid_tile = tile_info[0] >= cutlass.Int32(0)
-                cute.arch.fence_proxy("async.shared", space="cta")
-                tile_info_pipeline.consumer_release(tile_info_consumer_state)
-                tile_info_consumer_state.advance()
-
-                while is_valid_tile:
-                    k_tile_cnt = tile_info[3]
-                    for _ in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                        pair_barrier = sfb_pair_barrier_base + sf_consumer_state.index
-                        cute.arch.mbarrier_wait(sfb_load_barrier_base + sf_consumer_state.index, sf_consumer_state.phase)
-                        self.interleave_sfb_in_place(sSFB, sf_consumer_state.index, lane_idx)
-                        with cute.arch.elect_one():
-                            if is_leader_cta:
-                                cute.arch.mbarrier_arrive(pair_barrier)
-                            else:
-                                _release_sfb_shared()
-                                cute.arch.mbarrier_arrive(pair_barrier, cta_rank_in_cluster ^ 1, relaxed=True, scope=nvvm.MemScopeKind.CLUSTER)
-                        sf_consumer_state.advance()
-
-                    tile_info_pipeline.consumer_wait(tile_info_consumer_state)
-                    for idx in cutlass.range(4, unroll_full=True):
-                        tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
-                    is_valid_tile = tile_info[0] >= cutlass.Int32(0)
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    tile_info_pipeline.consumer_release(tile_info_consumer_state)
-                    tile_info_consumer_state.advance()
+        if cutlass.const_expr(self.compact_sfa_sf_warp):
+            if warp_idx == self.sf_warp_id:
+                self.compact_sfa_sf_warp_loop(
+                    compact_sfa_words,
+                    sSFA,
+                    mA_mkl,
+                    padded_offsets,
+                    sInfo,
+                    tile_info_pipeline,
+                    ab_pipeline,
+                    cta_rank_in_cluster - mma_tile_coord_v,
+                    lane_idx,
+                    zero,
+                )
 
         #
         # Specialized MMA warp
@@ -2311,7 +2239,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -2441,13 +2369,8 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                     # (MMA, MMA_M, MMA_N)
 
                     if is_leader_cta:
-                        if cutlass.const_expr(self.use_sfb_reorder_warp):
-                            ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
-                            _wait_sfb_cluster(sfb_pair_barrier_base + ab_consumer_state.index, ab_consumer_state.phase)
-                        else:
-                            ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
-                        if cutlass.const_expr(self.glu_layout == "gate_then_up" and not self.use_2cta_instrs):
-                            self.interleave_sfb_in_place(sSFB, ab_consumer_state.index, lane_idx)
+                        ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
+                        self.compact_sfa_acquire(ab_pipeline, ab_consumer_state)
 
                         #  Copy SFA/SFB from smem to tmem
                         s2t_stage_coord = (
@@ -2541,7 +2464,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
         # Specialized bias load warp — cp.async 32-bit GMEM→SMEM
         #
         if cutlass.const_expr(self.enable_bias):
-            if warp_idx == self.bias_load_warp_id and total_token > 0:
+            if warp_idx == self.bias_load_warp_id and (self.device_layout or total_token > 0):
                 bias_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_bias_stage)
                 tile_info_consumer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.num_tile_stage)
 
@@ -2628,7 +2551,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             #
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
-            tmem.wait_for_alloc()
+            named_barrier_sync_unaligned(self.tmem_alloc_barrier.barrier_id, self.tmem_alloc_barrier.num_threads)
 
             #
             # Retrieving tensor memory ptr and make accumulator tensor
@@ -2683,6 +2606,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                 tCrSFDRow_pvscale = cute.make_rmem_tensor_like(tCrSFDRow, cutlass.Float32)
                 d_rcp_limits = get_dtype_rcp_limits(self.d_dtype)
 
+            if cutlass.const_expr(self.generate_sfd_col):
                 # both SFDs are stored in row major mode.
                 sfd_col_tile = sfd_row_tile
                 gSFDCol_mnl = cute.local_tile(mSFDCol_mnl, sfd_col_tile, (None, None, None))
@@ -2763,6 +2687,12 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                     epi_work_tile_info.tile_n_idx,
                     cutlass.Int32(0),
                 )
+                # Cluster tails still participate in every pipeline. A static
+                # singleton output-tile axis can discard its N coordinate, so
+                # explicitly suppress writes from CTAs beyond the logical N.
+                is_valid_output_tile = cutlass.Boolean(True)
+                if cutlass.const_expr(self.cluster_shape_mn[1] > 1):
+                    is_valid_output_tile = epi_work_tile_info.tile_n_idx * self.cta_tile_shape_mnk_d[1] < cute.size(mD_mnl.shape[1])
 
                 expert_idx = epi_work_tile_info.expert_idx
                 alpha_val = alpha[expert_idx]
@@ -2779,7 +2709,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                     real_c, _ = epi_ext.get_gmem_tensor("c", mC_mnl, padded_offsets, epi_work_tile_info)
                 real_d, _ = epi_ext.get_gmem_tensor("d", mD_mnl, padded_offsets, epi_work_tile_info)
                 real_d_col = real_d
-                if cutlass.const_expr(self.generate_sfd):
+                if cutlass.const_expr(self.generate_sfd_col):
                     real_d_col, _ = epi_ext.get_gmem_tensor("d_col", mD_col_mnl, padded_offsets, epi_work_tile_info)
 
                 # local_tile + partition on per-expert tensors
@@ -2796,7 +2726,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
 
                 gD_col_mnl_loop = gD_mnl_loop
                 tCgD_col_loop = tCgD_loop
-                if cutlass.const_expr(self.generate_sfd):
+                if cutlass.const_expr(self.generate_sfd_col):
                     gD_col_mnl_loop = cute.local_tile(real_d_col, cute.slice_(self.mma_tiler_d, (None, None, 0)), (None, None, None))
                     tCgD_col_loop = thr_mma_epi_loop.partition_C(gD_col_mnl_loop)
                 _, bSG_sD_col, bSG_gD_col_partitioned = epilog_gmem_copy_and_partition(epi_tidx, tma_atom_d_col, tCgD_col_loop, epi_tile, sD_col)
@@ -2834,8 +2764,9 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                             0,
                         )
                     ]
+                if cutlass.const_expr(self.generate_sfd_col):
                     tCgSFDCol_mnl_new = tCgSFDCol_mnl
-                    if cutlass.const_expr(self.discrete_col_sfd):
+                    if cutlass.const_expr(self.use_discrete_col_sfd):
                         tCgSFDCol_mnl_new = self.create_and_partition_new_SFDCol(tile_info, mSFDCol_mnl, padded_offsets)
                     tCgSFDCol_mn = tCgSFDCol_mnl_new[
                         (
@@ -2884,16 +2815,23 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                     #
                     # Load accumulator from tensor memory buffer to register
                     #
-                    tTR_tAcc_mn_gate = tTR_tAcc[(None, None, None, real_subtile_idx * 2)]
-                    tTR_tAcc_mn_up = tTR_tAcc[(None, None, None, real_subtile_idx * 2 + 1)]
+                    if cutlass.const_expr(self.glu_layout == "gate_then_up"):
+                        # B and SFB retain whole gate128/up128 atoms. C and bias
+                        # still stage adjacent gate32/up32 pairs for this output.
+                        tTR_tAcc_mn_gate = tTR_tAcc[(None, None, None, real_subtile_idx)]
+                        tTR_tAcc_mn_up = tTR_tAcc[(None, None, None, real_subtile_idx + subtile_cnt // 2)]
+                    else:
+                        tTR_tAcc_mn_gate = tTR_tAcc[(None, None, None, real_subtile_idx * 2)]
+                        tTR_tAcc_mn_up = tTR_tAcc[(None, None, None, real_subtile_idx * 2 + 1)]
 
                     cute.copy(tiled_copy_t2r, tTR_tAcc_mn_gate, tTR_rAcc_gate)
                     cute.copy(tiled_copy_t2r, tTR_tAcc_mn_up, tTR_rAcc_up)
 
                     #
-                    # Async arrive accumulator buffer empty ealier when overlapping_accum is enabled
+                    # Async arrive accumulator buffer empty earlier for the
+                    # legacy adjacent gate/up accumulator order.
                     #
-                    if cutlass.const_expr(self.overlapping_accum):
+                    if cutlass.const_expr(self.overlapping_accum and self.glu_layout == "interleaved_32"):
                         if subtile_idx == self.iter_acc_early_release_in_epilogue:
                             # Fence for TMEM load
                             cute.arch.fence_view_async_tmem_load()
@@ -2977,7 +2915,16 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                             c_pipeline,
                             num_prev_subtiles,
                             real_subtile_idx,
+                            is_valid_output_tile,
                         )
+                        if cutlass.const_expr(self.overlapping_accum and self.glu_layout == "gate_then_up"):
+                            if subtile_idx == self.iter_acc_early_release_in_epilogue:
+                                # C stores have consumed both accumulator slices;
+                                # activation and D quantization can overlap MMA.
+                                cute.arch.fence_view_async_tmem_load()
+                                with cute.arch.elect_one():
+                                    acc_pipeline.consumer_release(acc_consumer_state)
+                                acc_consumer_state.advance()
 
                     if cutlass.const_expr(self.act_func == "geglu"):
                         for i in cutlass.range_constexpr(cute.size(tTR_rAcc_up)):
@@ -3001,11 +2948,13 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                     # Generate amax
                     #
                     if cutlass.const_expr(self.generate_amax):
-                        thread_tile_amax = amax_reduction_per_thread(tCompute, thread_tile_amax)
+                        if is_valid_output_tile:
+                            thread_tile_amax = amax_reduction_per_thread(tCompute, thread_tile_amax)
 
                     if cutlass.const_expr(self.generate_sfd):
-                        tCompute_col = cute.make_rmem_tensor(tCompute.layout, tCompute.element_type)
-                        tCompute_col.store(tCompute.load())
+                        if cutlass.const_expr(self.generate_sfd_col):
+                            tCompute_col = cute.make_rmem_tensor(tCompute.layout, tCompute.element_type)
+                            tCompute_col.store(tCompute.load())
                         #
                         # Generate row major SFD
                         #
@@ -3022,16 +2971,17 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                         #
                         # Generate col major SFD
                         #
-                        self.quant_sfd_col(
-                            real_subtile_idx,
-                            tiled_copy_r2s,
-                            tCompute_col,
-                            tCrSFDCol_pvscale,
-                            norm_const,
-                            d_rcp_limits,
-                            tRS_rD_col,
-                            tile_info,
-                        )
+                        if cutlass.const_expr(self.generate_sfd_col):
+                            self.quant_sfd_col(
+                                real_subtile_idx,
+                                tiled_copy_r2s,
+                                tCompute_col,
+                                tCrSFDCol_pvscale,
+                                norm_const,
+                                d_rcp_limits,
+                                tRS_rD_col,
+                                tile_info,
+                            )
 
                         # Assume subtile partitioned always happens on n dimension
                         # tile_m_idx is CTA-level (like bidx), use directly as raw_tile_m
@@ -3046,7 +2996,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                         )
                         # SFDCol: per-expert (create_and_partition_new_SFDCol already offsets)
                         sfd_col_idx_mn = sfd_row_idx_mn
-                        if cutlass.const_expr(self.discrete_col_sfd):
+                        if cutlass.const_expr(self.use_discrete_col_sfd):
                             sfd_col_idx_mn = (
                                 raw_tile_m,
                                 epi_work_tile_info.tile_n_idx,
@@ -3059,22 +3009,24 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                                 *sfd_row_idx_mn,
                             )
                         ]
-                        tCgSFDCol = tCgSFDCol_mn[
-                            (
-                                None,
-                                None,
-                                None,
-                                *sfd_col_idx_mn,
-                            )
-                        ]
+                        if cutlass.const_expr(self.generate_sfd_col):
+                            tCgSFDCol = tCgSFDCol_mn[
+                                (
+                                    None,
+                                    None,
+                                    None,
+                                    *sfd_col_idx_mn,
+                                )
+                            ]
 
                         if subtile_idx == subtile_cnt - 2:
                             if sfd_row_idx_mn[1] * 32 * regPerSubtile < cute.size(cute.shape(mSFDRow_mnl.layout, mode=[1])):
                                 tCrSFDRow.store(tCrSFDRow_pvscale.load().to(self.sf_dtype))
                                 cute.autovec_copy(tCrSFDRow, tCgSFDRow)
-                            if sfd_col_idx_mn[1] * 32 * regPerSubtile < cute.size(cute.shape(mSFDCol_mnl.layout, mode=[1])):
-                                tCrSFDCol.store(tCrSFDCol_pvscale.load().to(self.sf_dtype))
-                                cute.autovec_copy(tCrSFDCol, tCgSFDCol)
+                            if cutlass.const_expr(self.generate_sfd_col):
+                                if sfd_col_idx_mn[1] * 32 * regPerSubtile < cute.size(cute.shape(mSFDCol_mnl.layout, mode=[1])):
+                                    tCrSFDCol.store(tCrSFDCol_pvscale.load().to(self.sf_dtype))
+                                    cute.autovec_copy(tCrSFDCol, tCgSFDCol)
                     else:
                         #
                         # Convert to D type
@@ -3092,7 +3044,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                         tRS_rD,
                         tRS_sD[(None, None, None, d_buffer)],
                     )
-                    if cutlass.const_expr(self.generate_sfd):
+                    if cutlass.const_expr(self.generate_sfd_col):
                         cute.copy(
                             tiled_copy_r2s,
                             tRS_rD_col,
@@ -3101,21 +3053,30 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
                     # Fence and barrier to make sure shared memory store is visible to TMA store
                     cute.arch.fence_proxy("async.shared", space="cta")
                     self.epilog_sync_barrier.arrive_and_wait()
+                    if cutlass.const_expr(self.overlapping_accum and self.glu_layout == "gate_then_up" and not self.generate_c):
+                        if subtile_idx == self.iter_acc_early_release_in_epilogue:
+                            # The D stores consume both loaded accumulator slices
+                            # before either overlapping TMEM stage can be reused.
+                            cute.arch.fence_view_async_tmem_load()
+                            with cute.arch.elect_one():
+                                acc_pipeline.consumer_release(acc_consumer_state)
+                            acc_consumer_state.advance()
                     #
                     # TMA store D to global memory
                     #
                     if warp_idx == self.epilog_warp_id[0]:
-                        cute.copy(
-                            tma_atom_d,
-                            bSG_sD[(None, d_buffer)],
-                            bSG_gD[(None, real_subtile_idx)],
-                        )
-                        if cutlass.const_expr(self.generate_sfd):
+                        if is_valid_output_tile:
                             cute.copy(
-                                tma_atom_d_col,
-                                bSG_sD_col[(None, d_buffer)],
-                                bSG_gD_col[(None, real_subtile_idx)],
+                                tma_atom_d,
+                                bSG_sD[(None, d_buffer)],
+                                bSG_gD[(None, real_subtile_idx)],
                             )
+                            if cutlass.const_expr(self.generate_sfd_col):
+                                cute.copy(
+                                    tma_atom_d_col,
+                                    bSG_sD_col[(None, d_buffer)],
+                                    bSG_gD_col[(None, real_subtile_idx)],
+                                )
                         # Fence and barrier to make sure shared memory store is visible to TMA store
                         d_pipeline.producer_commit()
                         # The next subtile overwrites sD/sD_col[(n + 1) % num_d_stage]: wait until the TMA store that
@@ -3159,6 +3120,8 @@ class BlockScaledMoEGroupedGemmGluBiasKernel:
             if cutlass.const_expr(self.generate_c):
                 c_pipeline.producer_tail()
             d_pipeline.producer_tail()
+
+        self.streaming_input_exit(scheduler)
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 

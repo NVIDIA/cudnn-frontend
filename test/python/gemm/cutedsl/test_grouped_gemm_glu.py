@@ -76,7 +76,8 @@ def _apply_grouped_gemm_cfg_overrides(cfg, cfg_overrides=None):
     [(False, "k"), (True, "k"), (True, "n")],
     ids=["bf16-dense", "bf16-discrete-k-major", "bf16-discrete-n-major"],
 )
-def test_grouped_gemm_glu_wrapper_bf16(discrete, b_major):
+@pytest.mark.parametrize("offsets_dtype", [torch.int32, torch.int64], ids=["offsets-int32", "offsets-int64"])
+def test_grouped_gemm_glu_wrapper_bf16(discrete, b_major, offsets_dtype):
     from cudnn.tensor_adapter import has_tcgen05
 
     if not has_tcgen05(torch.cuda.get_device_capability()[0]):
@@ -94,7 +95,7 @@ def test_grouped_gemm_glu_wrapper_bf16(discrete, b_major):
     kwargs = dict(
         a_tensor=problem["a"],
         sfa_tensor=None,
-        padded_offsets=problem["offsets"],
+        padded_offsets=problem["offsets"].to(offsets_dtype),
         alpha_tensor=problem["alpha"],
         bias_tensor=problem["bias"],
         prob_tensor=problem["prob"],
@@ -2582,3 +2583,238 @@ def _check_mxfp8_glu_without_c_matches_with_c(rubin):
             for name in checked:
                 differing = (outputs[name].view(torch.uint8) != golden[name]).sum().item()
                 assert differing == 0, f"generate_c=False launch {launch}: {differing} bytes of {name} differ from generate_c=True"
+
+
+# =============================================================================
+# Rubin MXFP8 GLU without the column outputs: d_col and sfd_col_tensor None
+# =============================================================================
+
+
+def _compile_without(api, drop, monkeypatch):
+    """Compile ``api`` with the ``drop`` kernel arguments set to None; the block-scaled API always passes d_col and
+    sfd_col."""
+    import inspect
+    import cutlass.cute as cute
+
+    compile_ = cute.compile
+
+    def compile_without(kernel, *args, **kwargs):
+        try:
+            signature = inspect.signature(type(kernel).__call__)
+        except (TypeError, ValueError):
+            signature = None
+        if signature is None or not drop or not all(name in signature.parameters for name in drop):
+            return compile_(kernel, *args, **kwargs)
+        # The dense path passes the kernel arguments by name, the discrete path by position.
+        options = {name: value for name, value in kwargs.items() if name not in signature.parameters}
+        bound = signature.bind_partial(kernel, *args, **{name: value for name, value in kwargs.items() if name in signature.parameters})
+        bound.arguments.update({name: None for name in drop})
+        return compile_(*bound.args, **bound.kwargs, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cute, "compile", compile_without)
+        api.compile()
+
+
+def _rubin_mxfp8_glu_api_without_col(inputs, outputs, discrete_col_sfd):
+    from cudnn import GroupedGemmGluSm100
+
+    api = GroupedGemmGluSm100(
+        sample_a=inputs["a_tensor"],
+        sample_c=outputs["c_tensor"],
+        sample_d=outputs["d_tensor"],
+        sample_sfa=inputs["sfa_tensor"],
+        sample_padded_offsets=inputs["padded_offsets_tensor"],
+        sample_alpha=inputs["alpha_tensor"],
+        sample_d_col=outputs["d_col_tensor"],
+        sample_b=inputs["b_tensor"],
+        sample_sfb=inputs["sfb_tensor"],
+        sample_sfd_row=outputs["sfd_row_tensor"],
+        sample_sfd_col=outputs["sfd_col_tensor"],
+        sample_norm_const=inputs["norm_const_tensor"],
+        sample_prob=inputs["prob_tensor"],
+        acc_dtype=torch.float32,
+        mma_tiler_mn=(256, 256),
+        cluster_shape_mn=(2, 1),
+        sf_vec_size=32,
+        vector_f32=True,
+        m_aligned=256,
+        discrete_col_sfd=discrete_col_sfd,
+        act_func="swiglu",
+        use_dynamic_sched=True,
+    )
+    assert api.check_support()
+    assert api._implementation._is_rubin_kernel
+    return api
+
+
+@pytest.mark.usefixtures("require_rubin_mxfp8")
+@pytest.mark.L0
+@pytest.mark.parametrize("discrete_col_sfd", [False, True], ids=["col_sfd", "discrete_col_sfd"])
+@torch_fork_set_rng(seed=0)
+def test_rubin_mxfp8_glu_without_column_outputs(discrete_col_sfd, monkeypatch):
+    """d_col and sfd_col_tensor None: C, D and the row SFD are byte-equal to the launch with the column outputs, and the
+    column D is not written. Giving only one of them raises."""
+    from cuda.bindings import driver as cuda
+
+    n, k, experts = 512, 256, 4
+    ab_dtype, sf_dtype, sf_vec_size = torch.float8_e4m3fn, torch.float8_e8m0fnu, 32
+    inputs = allocate_grouped_gemm_input_tensors(
+        n=n,
+        k=k,
+        l=experts,
+        group_m_list=[256, 100, 512, 300],
+        ab_dtype=ab_dtype,
+        sf_dtype=sf_dtype,
+        sf_vec_size=sf_vec_size,
+        m_aligned=256,
+    )
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    runs = {}
+    for with_col in (True, False):
+        outputs = allocate_grouped_gemm_output_tensors(
+            tensor_m=inputs["tensor_m"],
+            n=n,
+            l=experts,
+            ab_dtype=ab_dtype,
+            c_dtype=torch.bfloat16,
+            d_dtype=torch.float8_e4m3fn,
+            cd_major="n",
+            sf_dtype=sf_dtype,
+            sf_vec_size=sf_vec_size,
+        )
+        for name in ("d_tensor", "d_col_tensor", "sfd_row_tensor", "sfd_col_tensor"):
+            outputs[name].view(torch.uint8).fill_(0xFF)
+        if not with_col:
+            for one_sided_drop in (("d_col",), ("sfd_col_tensor",)):
+                with pytest.raises(ValueError, match="sfd_col_tensor"):
+                    _compile_without(_rubin_mxfp8_glu_api_without_col(inputs, outputs, discrete_col_sfd), one_sided_drop, monkeypatch)
+        api = _rubin_mxfp8_glu_api_without_col(inputs, outputs, discrete_col_sfd)
+        _compile_without(api, () if with_col else ("d_col", "sfd_col_tensor"), monkeypatch)
+        api.execute(
+            a_tensor=inputs["a_tensor"],
+            c_tensor=outputs["c_tensor"],
+            d_tensor=outputs["d_tensor"],
+            sfa_tensor=inputs["sfa_tensor"],
+            padded_offsets=inputs["padded_offsets_tensor"],
+            alpha_tensor=inputs["alpha_tensor"],
+            b_tensor=inputs["b_tensor"],
+            sfb_tensor=inputs["sfb_tensor"],
+            d_col_tensor=outputs["d_col_tensor"] if with_col else None,
+            sfd_row_tensor=outputs["sfd_row_tensor"],
+            sfd_col_tensor=outputs["sfd_col_tensor"] if with_col else None,
+            norm_const_tensor=inputs["norm_const_tensor"],
+            prob_tensor=inputs["prob_tensor"],
+            current_stream=stream,
+        )
+        torch.cuda.synchronize()
+        runs[with_col] = outputs
+    for name in ("c_tensor", "d_tensor", "sfd_row_tensor"):
+        assert torch.equal(bitwise_bits(runs[False][name].flatten()), bitwise_bits(runs[True][name].flatten())), f"{name} differs"
+    assert (runs[True]["d_col_tensor"].view(torch.uint8) != 0xFF).any(), "the full launch wrote no d_col"
+    assert (runs[False]["d_col_tensor"].view(torch.uint8) == 0xFF).all(), "d_col written without the column outputs"
+
+
+def _rubin_mxfp8_glu_discrete_row_only(inputs, n, k, cluster_n, dynamic, monkeypatch, launches):
+    """Outputs of ``launches`` row-only launches (d_col and sfd_col_tensor None) of the discrete-weight Rubin kernel
+    with 128x256 tiles and an N cluster of ``cluster_n``, each on freshly poisoned buffers."""
+    from cuda.bindings import driver as cuda
+    from cudnn import GroupedGemmGluSm100
+
+    experts = len(inputs["b_list"])
+    outputs = allocate_discrete_output_tensors(
+        tensor_m=inputs["tensor_m"],
+        n=n,
+        num_experts=experts,
+        ab_dtype=torch.float8_e4m3fn,
+        c_dtype=torch.bfloat16,
+        d_dtype=torch.float8_e4m3fn,
+        cd_major="n",
+        sf_dtype=torch.float8_e8m0fnu,
+        sf_vec_size=32,
+    )
+    outputs["amax_tensor"] = torch.empty((experts, 1), dtype=torch.float32, device="cuda")
+    api = GroupedGemmGluSm100(
+        sample_a=inputs["a_tensor"],
+        sample_c=outputs["c_tensor"],
+        sample_d=outputs["d_tensor"],
+        sample_sfa=inputs["sfa_tensor"],
+        sample_padded_offsets=inputs["padded_offsets_tensor"],
+        sample_alpha=inputs["alpha_tensor"],
+        sample_d_col=outputs["d_col_tensor"],
+        num_experts=experts,
+        b_shape=(n, k),
+        b_dtype=inputs["b_list"][0].dtype,
+        sample_sfd_row=outputs["sfd_row_tensor"],
+        sample_sfd_col=outputs["sfd_col_tensor"],
+        sample_amax=outputs["amax_tensor"],
+        sample_norm_const=inputs["norm_const_tensor"],
+        sample_prob=inputs["prob_tensor"],
+        acc_dtype=torch.float32,
+        mma_tiler_mn=(128, 256),
+        cluster_shape_mn=(1, cluster_n),
+        sf_vec_size=32,
+        vector_f32=True,
+        m_aligned=256,
+        act_func="swiglu",
+        use_dynamic_sched=dynamic,
+    )
+    assert api.check_support()
+    assert api._implementation._is_rubin_kernel
+    _compile_without(api, ("d_col", "sfd_col_tensor"), monkeypatch)
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    runs = []
+    for _ in range(launches):
+        for name in ("d_tensor", "d_col_tensor", "sfd_row_tensor", "sfd_col_tensor"):
+            outputs[name].view(torch.uint8).fill_(0xFF)
+        outputs["c_tensor"].fill_(float("nan"))
+        outputs["amax_tensor"].fill_(float("-inf"))
+        api.execute(
+            a_tensor=inputs["a_tensor"],
+            c_tensor=outputs["c_tensor"],
+            d_tensor=outputs["d_tensor"],
+            sfa_tensor=inputs["sfa_tensor"],
+            padded_offsets=inputs["padded_offsets_tensor"],
+            alpha_tensor=inputs["alpha_tensor"],
+            b_ptrs=inputs["b_ptrs_tensor"],
+            sfb_ptrs=inputs["sfb_ptrs_tensor"],
+            d_col_tensor=None,
+            sfd_row_tensor=outputs["sfd_row_tensor"],
+            sfd_col_tensor=None,
+            amax_tensor=outputs["amax_tensor"],
+            norm_const_tensor=inputs["norm_const_tensor"],
+            prob_tensor=inputs["prob_tensor"],
+            current_stream=stream,
+        )
+        torch.cuda.synchronize()
+        runs.append({name: tensor.clone() for name, tensor in outputs.items() if tensor is not None})
+    return runs
+
+
+@pytest.mark.usefixtures("require_rubin_mxfp8")
+@pytest.mark.L0
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+@torch_fork_set_rng(seed=0)
+def test_rubin_mxfp8_glu_without_column_outputs_partial_n_cluster(dynamic, monkeypatch):
+    """Row-only launch with discrete weights and one N tile under an N cluster of 2: C, D, the row SFD and amax are
+    byte-equal to the N cluster of 1 on every replay, and the column D and SFD are not written."""
+    n, k = 256, 256
+    inputs = allocate_discrete_input_tensors(
+        n=n,
+        k=k,
+        num_experts=3,
+        group_m_list=[256, 0, 700],
+        ab_dtype=torch.float8_e4m3fn,
+        sf_dtype=torch.float8_e8m0fnu,
+        sf_vec_size=32,
+        m_aligned=256,
+    )
+    inputs["alpha_tensor"].copy_(torch.tensor([1.0, 0.5, 0.75]))
+    inputs["prob_tensor"].uniform_(0.5, 1.0)
+    (reference,) = _rubin_mxfp8_glu_discrete_row_only(inputs, n, k, 1, dynamic, monkeypatch, launches=1)
+    assert torch.isfinite(reference["amax_tensor"][[0, 2]]).all(), "amax not written"
+    for launch, run in enumerate(_rubin_mxfp8_glu_discrete_row_only(inputs, n, k, 2, dynamic, monkeypatch, launches=3)):
+        for name in ("c_tensor", "d_tensor", "sfd_row_tensor", "amax_tensor"):
+            assert torch.equal(bitwise_bits(run[name].flatten()), bitwise_bits(reference[name].flatten())), f"launch {launch}: {name} differs"
+        for name in ("d_col_tensor", "sfd_col_tensor"):
+            assert (run[name].view(torch.uint8) == 0xFF).all(), f"launch {launch}: {name} written"

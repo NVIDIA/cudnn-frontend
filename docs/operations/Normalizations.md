@@ -333,16 +333,130 @@ use the usual `rmsnorm_backward` graph with the saved `INV_VARIANCE` and does no
 spread over a thread-block cluster of up to 16 CTAs, and a wide row of a short launch may be too; the cluster size is
 chosen like the rest of the placement and does not change the bits.
 
-The engine accepts FP32, FP16 or BF16 input, scale and output. A row of more than 65536 elements takes at least one
-CTA per 65536 elements, rounded up to a power of two, and a cluster has at most 16 CTAs, or as many as the device
-co-schedules if fewer; a row that needs a larger cluster than the device runs is not supported. The normalized axes
-must be packed and trailing, and the row axes must collapse to one row stride. Rows are accessed in granules of the
-largest power-of-two number of elements that divides the hidden size, up to 16 bytes of the input; the row strides
-must be multiples of the granule, rows of Y must not overlap, and X, Y and the scale must be aligned to their
-granule accesses. `INV_VARIANCE` must be a packed FP32 tensor and epsilon a pass-by-value FP32 scalar bound at execute.
-Bias and adaptive scales are not supported. Requesting the note on an unsupported graph raises
-`cudnnGraphNotSupportedError`. To run varying row counts through one graph, build it with
-`is_override_shape_enabled=True` and override the row axes of X, Y and `INV_VARIANCE` at execute.
+The engine accepts FP32, FP16 or BF16 input, scale and Y; the quantizing graphs below also write FP8 and FP4 outputs.
+A row of more than 65536 elements takes at least one CTA per 65536 elements, rounded up to a power of two, and a
+cluster has at most 16 CTAs, or as many as the device co-schedules if fewer; a row that needs a larger cluster than
+the device runs is not supported. The normalized axes
+must be packed and trailing. The row axes must collapse to one row stride, so rows may be slices of wider rows, such
+as the first 512 elements of rows of 576 (`stride=[576, 1]`), or to a token stride and a head stride, as in a
+`[tokens, heads, head_dim]` view of the query or key heads of a fused QKV projection (QK-norm). Y may have other row
+strides than X, but X and Y must split their rows into tokens and heads at the same axis. As in the C++ node, an unset
+Y stride takes the strides of X, and an unset `INV_VARIANCE` stride keeps their order; `INV_VARIANCE` must be packed
+in token-major row order, so a training graph whose X steps over heads more widely than over tokens sets that stride.
+Rows are accessed in granules of the largest power-of-two number of elements that divides the hidden size, up to 16
+bytes of the input; the row strides must be non-negative multiples of the granule, rows of Y must not overlap, the
+address ranges of the outputs must not overlap those of the inputs except [in place](#residual-add--rmsnorm), and X, Y
+and the scale must be aligned to their granule accesses. `INV_VARIANCE` must be a packed FP32 tensor and epsilon a
+pass-by-value FP32 scalar bound at execute. Bias and adaptive scales are not supported. Requesting the note on an
+unsupported graph raises `cudnnGraphNotSupportedError` with the engine's reason. To run varying row counts through one
+graph, build it with `is_override_shape_enabled=True` and override the row axes of X, Y and `INV_VARIANCE` at execute. A
+graph whose rows split into heads keeps the head count its declared strides give and varies the tokens, so declare a QK
+view at the token and head strides its overrides use.
+
+```python
+# QK-norm on the query heads of a fused projection qkv[tokens, (hq + 2 * hk) * d], into a packed output
+g = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+q = g.tensor(dim=[tokens, hq, d], stride=[(hq + 2 * hk) * d, d, 1], data_type=cudnn.data_type.BFLOAT16)
+wq = g.tensor(dim=[1, 1, d], stride=[d, d, 1], data_type=cudnn.data_type.BFLOAT16)
+eps = g.tensor(dim=[1, 1, 1], stride=[1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+yq, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=q, scale=wq, bias=None, epsilon=eps)
+yq.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_stride([hq * d, d, 1])
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+g.build()
+```
+
+#### Residual add + RMSNorm
+
+The engine also serves a graph whose RMSNorm input is the output of `graph.add` of two tensors, the residual add of a
+transformer block: `h = x + residual`, then `rmsnorm(h)`. The sum is a graph output, the updated residual. Both operands
+and the sum must have the same shape and dtype, and the add computes in FP32. The engine writes the sum rounded to that
+dtype (round-to-nearest-even, as `torch.add` computes it) and normalizes the sum as stored: Y and `INV_VARIANCE` are
+bit for bit those of the RMSNorm graph above over the written sum, so a fused and an unfused step give the same bits,
+in training as in rollout. The batch-invariance guarantee and the layout rules above apply to every row operand: X,
+the residual, the sum and Y.
+
+An output may overwrite an input in place when it is bound to the same buffer with the same rows, strides and element
+size. Binding the sum to the residual and Y to X updates both in place; declare Y at the strides of X when X is
+strided. Any other overlap of an output with an input or another output is rejected at execute. This applies
+without the add too: Y may overwrite X in place.
+
+```python
+# h = x + residual (written over the residual), y = rmsnorm(h) * w (written over x)
+g = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+x = g.tensor(dim=[rows, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
+residual = g.tensor(dim=[rows, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
+h = g.add(a=x, b=residual)
+h.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+w = g.tensor(dim=[1, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
+eps = g.tensor(dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=h, scale=w, bias=None, epsilon=eps)
+y.set_output(True).set_data_type(cudnn.data_type.BFLOAT16)
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+g.build()
+g.execute({x: x_buf, residual: r_buf, h: r_buf, w: w_buf, eps: eps_cpu, y: x_buf}, workspace)
+```
+
+#### RMSNorm + FP8 quantization
+
+The engine also quantizes Y to FP8 in the same kernel, with or without the residual add. The graph applies a pointwise
+`mul` or `div` of Y by a one-element FP32 device tensor `s`, or a `mul` of Y by `reciprocal(s)`, and declares that
+output FP8_E4M3 or FP8_E5M2; a Y declared FP8 itself is quantized without a scale. `s` is an input of the graph, not a
+tensor a node computes (such as the inverse RMS), and the reciprocal is virtual: the kernel forms it and writes no
+output for it. Each code is `cvt.rn.satfinite(op(y, s))`, where `op` is the correctly rounded `mul` or `div`, or for
+the reciprocal `mul.rn(y, div.rn(1, s))`, and the conversion rounds to nearest even and saturates to the largest finite
+value. The correctly rounded `div` is slower than the other forms, because the kernel checks every quotient against
+the rounding boundaries of its code. The value
+quantized is Y rounded to the dtype the graph declares for it: a virtual Y takes the graph's intermediate dtype, so with
+`intermediate_data_type=FLOAT` the unrounded FP32 Y is quantized. Y may also be a graph output; Q then quantizes the Y
+written. Either way the codes are those of the same quantization applied to the batch-invariant RMSNorm graph's Y, and
+the guarantee and layout rules above apply to Q as to Y. The scale is read on the device at execute, so one plan serves
+every scale value; Q must not overlap it.
+
+```python
+# q = fp8(rmsnorm(x) * w * (1 / s))
+g = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+x = g.tensor(dim=[rows, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
+w = g.tensor(dim=[1, hidden], stride=[hidden, 1], data_type=cudnn.data_type.BFLOAT16)
+eps = g.tensor(dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+s = g.tensor(dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT)
+y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=x, scale=w, bias=None, epsilon=eps)
+q = g.mul(a=y, b=g.reciprocal(input=s))  # or g.div(a=y, b=s), the correctly rounded quotient
+q.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3)
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+g.build()
+g.execute({x: x_buf, w: w_buf, eps: eps_cpu, s: s_buf, q: q_buf}, workspace)
+```
+
+#### RMSNorm + block-scaled quantization (NVFP4, MXFP4, MXFP8)
+
+The engine also serves `block_scale_quantize` of Y along its last axis, which must be the whole normalized axis, with
+or without the residual add:
+
+| Recipe | `block_size` | Codes | Scales | Global scale |
+| --- | --- | --- | --- | --- |
+| NVFP4 | 16 | FP4_E2M1 | FP8_E4M3 | the quantize's optional `global_scale` input, a one-element FP32 device tensor |
+| MXFP4 | 32 | FP4_E2M1 | FP8_E8M0 | none |
+| MXFP8 | 32 | FP8_E4M3 | FP8_E8M0 | none |
+
+The codes and scale bytes are bit for bit those of the batch-invariant quantizers `cudnn.ops.nvfp4_quantize_forward(Y,
+gs)`, `mxfp4_quantize_forward(Y)` and `mxfp8_quantize_forward(Y)` applied to the batch-invariant RMSNorm graph's Y, in
+its declared dtype as above. The NVFP4 recipe applies the global scale `gs` once, inside the block scale chain, and
+the codes decode as `q * sf / gs`; `gs` is a positive, finite input of the graph, and 1 without the input. A pointwise
+op between Y and the quantize is not fused: the graph rounds its product before the quantize, which the recipe does
+not form, so such a graph is declined. The scale bytes are declared with the dims `block_scale_quantize` infers, `[..., hidden / block_size]`, packed by row, and laid out
+over the flattened rows: linear, or, with the F8_128x4 reordering type, in the 128x4 layout with rows padded to 128 and
+columns to 4, every padding byte written as zero; the buffer bound to them must hold the padded size. Each row of X
+(each head, for QK-norm head views) is a row of the scale layout.
+
+```python
+# q, sf = nvfp4(rmsnorm(x) * w, global scale gs)
+y, _ = g.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=x, scale=w, bias=None, epsilon=eps)
+gs = g.tensor(dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT)
+q, sf = g.block_scale_quantize(y, block_size=16, global_scale=gs)
+q.set_output(True).set_data_type(cudnn.data_type.FP4_E2M1)
+sf.set_output(True).set_data_type(cudnn.data_type.FP8_E4M3).set_reordering_type(cudnn.tensor_reordering.F8_128x4)
+```
+
 See the [determinism support matrix](https://docs.nvidia.com/cudnn/operations/determinism) and the
 [batch-invariant tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/norm/batch_invariant/README.md) for executable graphs.
 

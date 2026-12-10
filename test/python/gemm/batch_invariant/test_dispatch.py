@@ -20,11 +20,24 @@ def test_batch_invariant_gemm_manifest_slot():
     assert family.slots["batch_invariant_gemm"].slot == 1
 
 
-@pytest.mark.parametrize("late", [False, True])
-def test_batch_invariant_note_unlocks_gemm_and_preserves_the_contract_on_replay(monkeypatch, late):
-    """Exercise discovery and serialization on a CPU host. Only the device probe
-    and kernel compilation are substituted; selection uses the shipped manifest."""
-    from cudnn.engines.base import CompiledPlan, PlanConfig
+def test_batch_invariant_bf16_chunk_rule_bounds_the_chain():
+    """The bf16 chunk count is a power of two of whole MMA steps, grows with K, and keeps every chunk's chain within
+    CHAIN_MAX_K on weights of at most CHAIN_MAX_N columns."""
+    from cudnn.gemm.batch_invariant import _schedule as S
+
+    for n in (16, 64, 120, 256, 1024, 2048, 4096, 8192):
+        previous = 1
+        for k in (256, 1024, 2048, 4096, 7168, 8192, 16384, 32768):
+            c = S.chunks_for(n, k)
+            assert c & (c - 1) == 0 and k % (16 * c) == 0 and c >= previous, (n, k, c)
+            capped = n > S.CHAIN_MAX_N or c == S.SPLIT_MAX_CHUNKS or k // (2 * c) < S.SPLIT_MIN_KC or k % (32 * c)
+            assert k // c <= S.CHAIN_MAX_K or capped, (n, k, c)
+            previous = c
+
+
+def _sm100_host(monkeypatch):
+    """Substitute only the device probe and kernel compilation; selection uses the shipped manifest."""
+    from cudnn.engines.base import CompiledPlan
     from cudnn.gemm.batch_invariant import _schedule, engine
 
     monkeypatch.delenv(manifest._ENABLE_ENV, raising=False)
@@ -37,6 +50,13 @@ def test_batch_invariant_note_unlocks_gemm_and_preserves_the_contract_on_replay(
     monkeypatch.setattr(engine.BatchInvariantGemmEngine, "build_plan", lambda self, graph, plan, ctx: CompiledPlan())
     monkeypatch.setattr(pygraph, "_resolve_stream", lambda self, handle, device=None: 0)
 
+
+@pytest.mark.parametrize("late", [False, True])
+def test_batch_invariant_note_unlocks_gemm_and_preserves_the_contract_on_replay(monkeypatch, late):
+    """Exercise discovery and serialization on a CPU host."""
+    from cudnn.engines.base import PlanConfig
+
+    _sm100_host(monkeypatch)
     graph = pygraph(io_data_type=cudnn.data_type.BFLOAT16, compute_data_type=cudnn.data_type.FLOAT)
     graph.matmul(graph.tensor([3, 32]), graph.tensor([32, 8])).set_output(True)
     if late:
@@ -64,6 +84,28 @@ def test_batch_invariant_note_unlocks_gemm_and_preserves_the_contract_on_replay(
     assert restored.selected_engine.name == "batch_invariant_gemm"
     with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="BATCH_INVARIANT"):
         restored.create_execution_plan(0)
+
+
+def test_batch_invariant_note_offers_only_the_engine_for_fp32_output(monkeypatch):
+    _sm100_host(monkeypatch)
+    graph = pygraph(io_data_type=cudnn.data_type.BFLOAT16, compute_data_type=cudnn.data_type.FLOAT)
+    graph.matmul(graph.tensor([5, 2048]), graph.tensor([2048, 128])).set_output(True).set_data_type(cudnn.data_type.FLOAT)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    graph.create_execution_plans()
+    family = next(row for row in manifest.MANIFEST if row.name == "frost_gemm")
+    assert [plan.engine_id for plan in graph.plans] == [family.engine_id + family.slots["batch_invariant_gemm"].slot]
+    graph.check_support()
+    graph.build_plans()
+    assert graph.selected_engine.name == "batch_invariant_gemm"
+
+
+def test_batch_invariant_note_declines_fp32_output_from_fp16_inputs(monkeypatch):
+    _sm100_host(monkeypatch)
+    graph = pygraph(io_data_type=cudnn.data_type.HALF, compute_data_type=cudnn.data_type.FLOAT)
+    graph.matmul(graph.tensor([5, 2048]), graph.tensor([2048, 128])).set_output(True).set_data_type(cudnn.data_type.FLOAT)
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="batch_invariant_gemm.*BF16"):
+        graph.create_execution_plans()
 
 
 def test_batch_invariant_note_declines_an_unsupported_matmul(monkeypatch):

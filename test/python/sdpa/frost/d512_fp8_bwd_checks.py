@@ -43,7 +43,8 @@ def _check_replay_batch_and_golden(d512, dtype):
     from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
     from frost_test_utils import select_engine
 
-    run = d512._run_fp8(b=3, hq=2, hkv=1, sq=17, skv=33, causal=True, left=9, grad_dtype=dtype, seed=91457).check()
+    left = getattr(d512, "_REPLAY_LEFT", 9)  # the D128 pair serves no window; D64 runs it with this one
+    run = d512._run_fp8(b=3, hq=2, hkv=1, sq=17, skv=33, causal=True, left=left, grad_dtype=dtype, seed=91457).check()
     payload = run.inputs["q"].dtype
     sources = {name: value.clone() for name, value in run.inputs.items()}
     scalars = {name: run.pack[run.ts[name]].clone() for name in d512._SCALARS}
@@ -63,7 +64,7 @@ def _check_replay_batch_and_golden(d512, dtype):
                 hkv=1,
                 skv=33,
                 causal=True,
-                left_bound=9,
+                left_bound=left,
                 deterministic=True,
                 grad_dtypes=(dt,) * 3,
                 scale=run.scale,
@@ -71,7 +72,7 @@ def _check_replay_batch_and_golden(d512, dtype):
             graph.validate()
             graph.build_operation_graph()
             graph.create_execution_plans([cudnn.heur_mode.A])
-            select_engine(graph, "sdpa_bwd_d512_fp8")
+            select_engine(graph, d512._ENGINE)
             graph.check_support()
             graph.build_plans()
             assert graph.get_workspace_size() < 4 * batch * 2 * 128 + 256
@@ -107,27 +108,29 @@ def _check_replay_batch_and_golden(d512, dtype):
         if len(order) == 3 and order[0] == 0:
             baseline = result
         captured = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(captured):
-            graph.execute(pack, workspace)
-        inputs["dO"][1:].view(torch.uint8).bitwise_xor_(128)
-        eager_changed = snapshot(execute())
-        for name in out:
-            assert_bitwise({name: eager_changed[name][:1]}, {name: result[name][:1]}, "changed neighbor")
-            torch.testing.assert_close(eager_changed[name][1:].float(), -result[name][1:].float(), atol=0, rtol=0)
-        for value in (*out.values(), *am.values()):
-            value.fill_(float("nan"))
-        workspace.fill_(255)
-        captured.replay()
-        assert_bitwise(snapshot({**out, **{"amax_" + name: value for name, value in am.items()}}), eager_changed, "changed-input CUDA Graph")
+        try:
+            with torch.cuda.graph(captured):
+                graph.execute(pack, workspace)
+            inputs["dO"][1:].view(torch.uint8).bitwise_xor_(128)
+            eager_changed = snapshot(execute())
+            for name in out:
+                assert_bitwise({name: eager_changed[name][:1]}, {name: result[name][:1]}, "changed neighbor")
+                torch.testing.assert_close(eager_changed[name][1:].float(), -result[name][1:].float(), atol=0, rtol=0)
+            for value in (*out.values(), *am.values()):
+                value.fill_(float("nan"))
+            workspace.fill_(255)
+            captured.replay()
+            assert_bitwise(snapshot({**out, **{"amax_" + name: value for name, value in am.items()}}), eager_changed, "changed-input CUDA Graph")
+        finally:
+            captured.reset()
         torch.cuda.set_sync_debug_mode("error")
         try:
             graph.execute(pack, workspace)
         finally:
             torch.cuda.set_sync_debug_mode("default")
-            captured.reset()
     assert_bitwise(snapshot({**sources, **scalars}), before, "inputs preserved")
-    if d512._D == 512:
-        assert_golden("sdpa_d512_fp8_bwd_" + str(dtype).split(".")[-1], before, baseline)
+    if d512._D in (512, 128, 64):
+        assert_golden(f"sdpa_d{d512._D}_fp8_bwd_" + str(dtype).split(".")[-1], before, baseline)
     elif dtype == torch.bfloat16:
         assert_golden(f"sdpa_d256_fp8_bwd_{payload}_bf16", before, baseline)
 

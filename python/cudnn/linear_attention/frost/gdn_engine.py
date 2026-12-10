@@ -23,6 +23,8 @@ from ..graph_analyzer import analyze, qk_l2norm_eps
 from .common.context import backward_context, forward_apply_context, forward_context
 from .engine import FrostLaPlan, context_gate, frost_la_gate, summary_support_gates
 
+TMA_PORTS = frozenset({"q", "k", "v", "O", "dO", "dQ", "dK", "dV", "state_checkpoints", "initial_state", "final_state"})
+
 
 def build_gdn(graph):
     """Import the kernel module (pulls in the Cutlass primitives) and wrap the
@@ -204,6 +206,8 @@ class CompiledGdn:
     plans.  A GDN plan that overwrites its initial state, without a context port and without ``batch_invariant``, carries the
     length-rule chain group only where ``chain_group_pays``, and keeps a chain, whole-batch or tail, only where ``chain_pays``
     against the scheme it would run instead; a whole-batch chain whose scheme below would carry the chain group stays."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, kernel_module):
         from .common.piece_chain import (
@@ -566,6 +570,7 @@ class CompiledGdn:
             if not self.has_k_normalized:
                 regions.append(("k_n", layout.add(total * HK * K * 2), self.io_name, (total, HK, K)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -907,6 +912,8 @@ class CompiledGdnBwd:
     bprop summary, a reverse fp32 chain seeding every piece's outgoing gradient, the gather returning piece 0's
     d_initial_state.  The GDP bprop summary reads compact q / dO at every d_v; only the d_v = 128 main bprop reads the
     expanded pack."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, bwd_module, recompute_module):
         from .common.piece_chain import chain_rows_per_cta, choose_pieces, piece_capacity, piece_table_layout, ragged_pieces
@@ -1315,6 +1322,7 @@ class CompiledGdnBwd:
         self.recompute_orders = self.needs_recompute and not self.coarse_checkpoints
         self.bwd_orders = not self.recompute_orders
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1833,6 +1841,8 @@ class CompiledGdnSummary:
     ``transition``.  Without ``transition`` the state-only recompute kernel writes ``final_state`` alone.  The chunk factor T
     comes from the T pass."""
 
+    tma_ports = TMA_PORTS
+
     def __init__(self, node, recompute_module):
         from .common.host import tensormap_workspace_bytes
         from .common.piece_chain import DV_SPLIT_TILES, chain_rows_per_cta, choose_pieces, is_dv_split, piece_capacity, piece_table_layout
@@ -2024,6 +2034,7 @@ class CompiledGdnSummary:
         if self.use_qk_l2norm and not self.has_k_normalized:
             regions.append(("k_n", layout.add(total * HK * K * 2), self.io_name, (total, HK, K)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -2200,6 +2211,8 @@ class CompiledGdnSummaryBwd:
     ``d_final_state`` (zero when unbound) writes ``d_initial_state``; a bound ``transition`` receives ``M^T`` from the
     recompute's transition arm.  ``chain`` summarizes every filled piece (G, M) and composes them with one reverse fp32
     state chain whose tail is ``d_initial_state`` and whose running product is ``transition``."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, summary_module):
         from .common.host import tensormap_workspace_bytes
@@ -2419,6 +2432,7 @@ class CompiledGdnSummaryBwd:
             words = tensormap_workspace_bytes(tail_recompute_module, self.tail_pieces_total, self.num_householder) // 8
             regions.append(("tail_recompute_tensormaps_m", layout.add(words * 8, align=128), "int64", (words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 

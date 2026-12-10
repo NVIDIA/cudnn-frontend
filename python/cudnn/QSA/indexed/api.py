@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Packed 24:2, 12:1 and 6:1 QSA from four-token groups, without a quadratic bitmap."""
+"""Packed QSA from selected token IDs in four-token groups."""
 
 from functools import lru_cache
 import importlib
@@ -22,11 +22,17 @@ def _validate(q, k, v, indices, scale, grad=None, out32=None, lse=None, cu_seqle
         raise ValueError("q must be a CUDA tensor with shape [T, Hq, 256]")
     total, hq = q.shape[0], q.shape[1]
     if total < 1 or hq not in KV_HEADS or q.shape[2] != 256 or q.numel() > 2**31 - 1:
-        raise NotImplementedError("Indexed QSA requires T > 0, 24Q/2KV, 12Q/1KV or 6Q/1KV, D256 and T * Hq * 256 <= INT32_MAX")
+        raise NotImplementedError("Indexed QSA requires T > 0, 24Q/2KV, 16Q/2KV, 12Q/1KV, 8Q/1KV or 6Q/1KV, D256 and T * Hq * 256 <= INT32_MAX")
     if q.dtype not in DTYPES:
         raise NotImplementedError("Indexed QSA requires BF16 or FP16 q, k, v and grad_out")
-    for name, tensor, heads in (("q", q, hq), ("k", k, KV_HEADS[hq]), ("v", v, KV_HEADS[hq])):
-        check_tensor(name, tensor, (total, heads, 256), q.dtype, q.device, 16)
+    # the queries are the last T rows of the K/V: query i sits at key position keys - T + i
+    keys = k.shape[0] if isinstance(k, torch.Tensor) and k.ndim == 3 else total
+    if keys < total:
+        raise ValueError(f"k and v must have at least as many rows as q ({total}), got {keys}")
+    if keys * hq * 256 > 2**31 - 1:
+        raise NotImplementedError("Indexed QSA requires K/V rows * Hq * 256 <= INT32_MAX")
+    for name, tensor, rows, heads in (("q", q, total, hq), ("k", k, keys, KV_HEADS[hq]), ("v", v, keys, KV_HEADS[hq])):
+        check_tensor(name, tensor, (rows, heads, 256), q.dtype, q.device, 16)
     if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale):
         raise ValueError("scale must be a finite host scalar")
     if not isinstance(indices, torch.Tensor) or indices.ndim != 2:
@@ -43,22 +49,23 @@ def _validate(q, k, v, indices, scale, grad=None, out32=None, lse=None, cu_seqle
         if not isinstance(cu_seqlens, torch.Tensor) or cu_seqlens.ndim != 1 or cu_seqlens.shape[0] < 2:
             raise ValueError("cu_seqlens must be a 1-D int32 tensor of at least 2 sequence bounds")
         check_tensor("cu_seqlens", cu_seqlens, (cu_seqlens.shape[0],), torch.int32, q.device)
-    return total, width
+    return total, keys, width
 
 
 class _QsaIndexedPlan(APIBase):
     """Immutable geometry and compiled kernels. Execute uses caller storage only.
 
     The backward runs the dense-prefix and two-pass launch sequence of ``cudnn.QSA._backward`` behind the per-query
-    compaction, for 12 or 6 query heads per KV head and one or two KV heads, with the documents of a packed buffer described by ``cu_seqlens``
-    when the caller has them.
+    compaction, with packed sequence boundaries described by ``cu_seqlens``
+    when the caller has them. ``keys`` K/V rows hold the ``total`` queries as their last rows.
     """
 
-    def __init__(self, total, width, device, direction, num_seqs=0, hq=12, max_seq_len=None, deterministic=False, dtype=torch.bfloat16):
+    def __init__(self, total, width, device, direction, num_seqs=0, hq=12, max_seq_len=None, deterministic=False, dtype=torch.bfloat16, keys=None):
         with torch.cuda.device(device):
             super().__init__()
         self.total, self.width, self.device, self.direction, self.hq = total, width, device, direction, hq
         self.hkv = KV_HEADS[hq]
+        self.keys = total if keys is None else keys
         self.num_seqs = num_seqs
         self.max_seq_len = max_seq_len
         self.deterministic = deterministic
@@ -66,7 +73,8 @@ class _QsaIndexedPlan(APIBase):
         self.layouts = [
             ("ids", (total, width // 4), torch.int32),
             ("counts", (total,), torch.int32),
-            *((name, (total,), torch.int32) for name in ("lo", "hi", "first", "last")),
+            *((name, (total,), torch.int32) for name in ("lo", "hi")),
+            *((name, (self.keys,), torch.int32) for name in ("first", "last")),
         ]
         self.engine_plan = None
         self.workspace_bytes = sum(ws_align(math.prod(shape) * dtype.itemsize) for _, shape, dtype in self.layouts)
@@ -85,6 +93,8 @@ class _QsaIndexedPlan(APIBase):
         reason = cutedsl_arch_requirement_error(cc)
         if reason:
             raise NotImplementedError(reason)
+        if self.keys != self.total and cc == (10, 7):
+            raise NotImplementedError("Indexed QSA with more K/V rows than queries requires SM100 or SM103")
         self.arch = cc[0] * 10 + cc[1]
         self.sms = torch.cuda.get_device_properties(self.device).multi_processor_count
         if self.direction == "bprop":
@@ -97,7 +107,15 @@ class _QsaIndexedPlan(APIBase):
                 )
             mode = engine.SEQ_CU if self.num_seqs else engine.SEQ_SINGLE
             self.engine_plan = engine.plan_for(
-                self.total, self.device, self.hkv, mode, max(self.num_seqs, 1), self.hq // self.hkv, self.max_seq_len, self.deterministic
+                self.keys,
+                self.device,
+                self.hkv,
+                mode,
+                max(self.num_seqs, 1),
+                self.hq // self.hkv,
+                self.max_seq_len,
+                self.deterministic,
+                query_len=self.total,
             )
             self.workspace_bytes += self.engine_plan.workspace_bytes()
         self._is_supported = True
@@ -135,9 +153,9 @@ class _QsaIndexedPlan(APIBase):
             raise ValueError("grad_out, out_fp32 and lse are required for backward")
         if self.direction == "fprop" and any(value is not None for value in (grad, out32, lse, cu_seqlens)):
             raise ValueError("forward does not accept backward saved state")
-        total, width = _validate(q, k, v, indices, scale, grad, out32, lse, cu_seqlens)
-        if (total, width, q.shape[1], q.device, q.dtype) != (self.total, self.width, self.hq, self.device, self.dtype):
-            raise ValueError("Inputs must match the compiled token count, index width, query heads, device and dtype")
+        total, keys, width = _validate(q, k, v, indices, scale, grad, out32, lse, cu_seqlens)
+        if (total, keys, width, q.shape[1], q.device, q.dtype) != (self.total, self.keys, self.width, self.hq, self.device, self.dtype):
+            raise ValueError("Inputs must match the compiled token count, K/V rows, index width, query heads, device and dtype")
         if (0 if cu_seqlens is None else cu_seqlens.shape[0] - 1) != self.num_seqs:
             raise ValueError("cu_seqlens must match the compiled sequence count")
         if len(outputs) != 3:
@@ -196,17 +214,21 @@ class _QsaIndexedPlan(APIBase):
 
 
 @lru_cache(maxsize=32)
-def _plan(total, width, device, direction, num_seqs=0, hq=12, max_seq_len=None, deterministic=False, dtype=torch.bfloat16):
-    plan = _QsaIndexedPlan(total, width, device, direction, num_seqs, hq, max_seq_len, deterministic, dtype)
+def _plan(total, width, device, direction, num_seqs=0, hq=12, max_seq_len=None, deterministic=False, dtype=torch.bfloat16, keys=None):
+    plan = _QsaIndexedPlan(total, width, device, direction, num_seqs, hq, max_seq_len, deterministic, dtype, keys)
     plan.check_support()
     plan.compile()
     return plan
 
 
 def qsa_indexed_forward(q, k, v, indices, scale=1 / 16):
-    """Return ``(out, out_fp32, lse)`` from complete four-token groups and a tail."""
-    total, width = _validate(q, k, v, indices, scale)
-    plan = _plan(total, width, q.device, "fprop", 0, q.shape[1], dtype=q.dtype)
+    """Return ``(out, out_fp32, lse)`` from complete four-token groups and a tail.
+
+    ``k`` and ``v`` may hold more rows than ``q``: the queries are then the last rows of the K/V, query ``i`` at key
+    position ``k.shape[0] - q.shape[0] + i``, the position its causal bound and indices refer to.
+    """
+    total, keys, width = _validate(q, k, v, indices, scale)
+    plan = _plan(total, width, q.device, "fprop", 0, q.shape[1], dtype=q.dtype, keys=keys)
     with torch.cuda.device(q.device):
         outputs = (torch.empty_like(q), torch.empty_like(q, dtype=torch.float32), torch.empty((q.shape[1], total), dtype=torch.float32, device=q.device))
         workspace = torch.empty(plan.scratch_workspace_bytes(), dtype=torch.uint8, device=q.device)
@@ -238,6 +260,8 @@ def qsa_indexed_backward(
     ``cu_seqlens`` (``[B + 1]`` prefix sums) and an optional host ``max_seq_len`` bound. Both modes run the same engine.
     ``deterministic=True`` adds the gradients of the dense prefix in a fixed order, at a lower speed, so the same inputs
     and packed layout return the same bytes on every run when every document's groups lie on one four-token grid.
+    ``k`` and ``v`` may hold more rows than ``q``, as in ``qsa_indexed_forward``; ``cu_seqlens`` and ``max_seq_len`` then
+    describe the K/V rows, and ``dk`` / ``dv`` cover all of them.
     """
     if not isinstance(deterministic, bool):
         raise ValueError("deterministic must be a bool")
@@ -247,20 +271,20 @@ def qsa_indexed_backward(
         raise ValueError("cu_seqlens and max_seq_len require selection_mode='causal_topk'; general selection encodes its bounds in indices")
     if grad_out is None:
         raise ValueError("grad_out is required")
-    total, width = _validate(q, k, v, indices, scale, grad_out, out_fp32, lse, cu_seqlens)
+    total, keys, width = _validate(q, k, v, indices, scale, grad_out, out_fp32, lse, cu_seqlens)
     if selection_mode == "causal_topk":
         if width != 2052 or scale != 1 / 16:
             raise NotImplementedError("causal_topk requires index width 2052 and scale=1/16")
-        if max_seq_len is not None and (type(max_seq_len) is not int or not 1 <= max_seq_len <= total):
-            raise ValueError(f"max_seq_len must be a host integer in [1, {total}]")
-        if cu_seqlens is None and max_seq_len is not None and max_seq_len != total:
+        if max_seq_len is not None and (type(max_seq_len) is not int or not 1 <= max_seq_len <= keys):
+            raise ValueError(f"max_seq_len must be a host integer in [1, {keys}]")
+        if cu_seqlens is None and max_seq_len is not None and max_seq_len != keys:
             raise ValueError("Without cu_seqlens, max_seq_len must equal the single sequence's token count")
         # the bound sizes the plan, so one the documents cannot fit under would overrun its buffers
-        if cu_seqlens is not None and max_seq_len is not None and max_seq_len * (cu_seqlens.shape[0] - 1) < total:
+        if cu_seqlens is not None and max_seq_len is not None and max_seq_len * (cu_seqlens.shape[0] - 1) < keys:
             raise ValueError("max_seq_len times the number of documents in cu_seqlens must be at least the token count")
     num_seqs = 0 if cu_seqlens is None else cu_seqlens.shape[0] - 1
     # a bound below the crossover on every document plans no sparse path
-    plan = _plan(total, width, q.device, "bprop", num_seqs, q.shape[1], max_seq_len if num_seqs else None, deterministic, q.dtype)
+    plan = _plan(total, width, q.device, "bprop", num_seqs, q.shape[1], max_seq_len if num_seqs else None, deterministic, q.dtype, keys)
     with torch.cuda.device(q.device):
         outputs = (torch.empty_like(q), torch.empty_like(k), torch.empty_like(v))
         workspace = torch.empty(plan.scratch_workspace_bytes(), dtype=torch.uint8, device=q.device)

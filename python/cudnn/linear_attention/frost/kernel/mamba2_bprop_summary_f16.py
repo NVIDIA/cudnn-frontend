@@ -78,8 +78,9 @@ from cudnn.frost.tile_dsl.mma import desc_opaque, mma_ss
 from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fmul2, fp32_to_fp16, opaque_f32_zero, softplus
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_tensormap_acquire
 from .mamba2_bprop_summary_config import CFG
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 RCP_LN2 = 1.4426950408889634  # 1/ln(2): natural-log decays -> the kernel's log2 domain
 
 

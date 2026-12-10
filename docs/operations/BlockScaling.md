@@ -41,6 +41,19 @@ Block_scale_quantize_attributes&
 set_transpose(bool const value)
 ```
 
+### Python API
+
+```python
+y, scale = graph.block_scale_quantize(x, block_size=16, axis=-1, transpose=False, global_scale=None)
+```
+
+`global_scale`, in the Python graph API only, is the NVFP4 global scale: a one-element FP32 device tensor that the
+NVFP4 recipe takes into the block scale, `scale = quantize(amax(vals) * global_scale / vmax_otype)` and
+`output = quantize(vals * global_scale / scale)`, so the output decodes as `y * scale / global_scale`. The cuDNN
+backend has no global scale: a graph that binds one runs on the frontend's engines only, today the batch-invariant
+RMSNorm fusion ([usage](/operations/Normalizations#rmsnorm--block-scaled-quantization-nvfp4-mxfp4-mxfp8),
+[GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/Normalizations.md#rmsnorm--block-scaled-quantization-nvfp4-mxfp4-mxfp8)).
+
 ## Block Scale Dequantize
 
 The block scale dequantize operation computes the dequantized output

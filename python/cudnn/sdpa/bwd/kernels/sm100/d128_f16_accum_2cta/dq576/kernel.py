@@ -14,7 +14,7 @@ from cudnn.frost.tile_dsl.mask import MASK_WORD_COLS, apply_mask_words, band_mas
 from cudnn.frost.tile_dsl.mma import desc_opaque, mma_ss, mma_ts_step
 from cudnn.frost.tile_dsl.pointwise import ffma2, fmul2, fp32_to_fp16, opaque_i32
 from cudnn.frost.tile_dsl.scheduler import Sched, read_clc_payload, read_tile_id_arrive_on_leader, scheduler_warp_loop
-from cudnn.frost.tile_dsl.thd import thd_port_origin
+from cudnn.frost.tile_dsl.thd import THD_WORK_PREFIX_OFF, thd_decode_unit_prefix, thd_port_origin
 from cudnn.frost.tile_dsl.tma import (
     bulk_copy,
     cp_async_bulk_shared_cluster_shared_cta,
@@ -1747,11 +1747,34 @@ def _concat32(a, b):
 
 
 @cute.jit
-def _next_tile(sched, bars, state, dbg, word: cutlass.Constexpr[int]):
-    """The pair's next CLC payload: x = the first ctaid.x of the cancelled cluster (a multiple of CGA_M) -> pair = x // CGA_M."""
+def _unit(x, meta, n_batch, n_heads: cutlass.Constexpr[int]):
+    """(pair, head, batch) of the cluster whose first ctaid.x is ``x``: unit x // CGA_M over the setup launch's 256-row KV-block x head work
+    prefix (sequences in order, heads, then the sequence's pairs: the CLC order of a (pair, head, batch) grid). A unit past the live total is a
+    dead pair of sequence 0 (pair * PAIR_KV_ROWS = 2**31 - 256 >= every admitted S_kv: lo = hi = 0 on both CTAs)."""
+    tile, batch, head = thd_decode_unit_prefix(
+        cutlass.make_array_view(meta),
+        n_batch,
+        cutlass.Int32(x) // CFG.CGA_M,
+        cutlass.Int32(n_heads),
+        cutlass.Int32(CFG.PAIR_KV_ROWS),
+        False,
+        cu0=2 * n_batch + 1,
+        prefix0=THD_WORK_PREFIX_OFF(n_batch),
+    )
+    pair = tile
+    if batch == n_batch:
+        pair = cutlass.Int32((2**31 - 1) // CFG.PAIR_KV_ROWS)
+        batch = cutlass.Int32(0)
+    return pair, head, batch
+
+
+@cute.jit
+def _next_tile(sched, bars, state, dbg, word: cutlass.Constexpr[int], meta, n_batch, n_heads: cutlass.Constexpr[int]):
+    """The pair's next CLC payload: x = the first ctaid.x of the cancelled cluster (a multiple of CGA_M), decoded by :func:`_unit`."""
     _wait(bars.sched_full[state.idx], state.phase, dbg, word)
-    x, yz, valid = read_clc_payload(sched, state.idx * 8, warp_broadcast=True)
-    return x // CFG.CGA_M, yz & 0xFFFF, (yz >> 16) & 0xFFFF, valid, advance(state, CFG.SCHED_STAGES)
+    x, _, valid = read_clc_payload(sched, state.idx * 8, warp_broadcast=True)
+    pair, head, batch = _unit(x, meta, n_batch, n_heads)
+    return pair, head, batch, valid, advance(state, CFG.SCHED_STAGES)
 
 
 @cute.jit
@@ -2194,6 +2217,7 @@ def _softmax_loop(
     tmem_map_code: cutlass.Constexpr[int],
     geo: cutlass.Constexpr,
     dbg,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     """Warps 0-7, BOTH CTAs (lane = own kv row; group g owns q quarters {g, g+2}): S^T / dP^T -> P^T / dS^T packed in place; under
     ``fa4_roles`` (warp_roles 16w_fa4, the alternate role shape) ALSO the dS exchange: sDS own half + XCHG from the same registers, the ship, the sDS WAR wait.
@@ -2312,7 +2336,7 @@ def _softmax_loop(
                 stats_state = advance(stats_state, geo.STATS_STAGES)  # +1 per tile, the same count on both sides of the ring (P14)
             tile_state = advance(tile_state, 1)
         # section 15: NO zero-trip wait and NO zero-trip advance on dq_war -- dq_war_done flips at dQ issues only (0 / 0 on every zero-trip path)
-        pair, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, dbg, _W["wait:softmax:sched_full"])
+        pair, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, dbg, _W["wait:softmax:sched_full"], meta, n_batch, n_heads)
 
 
 @cute.jit
@@ -2337,6 +2361,7 @@ def _epilogue_loop(
     regs: cutlass.Constexpr[int],
     dkv_fp32: cutlass.Constexpr[bool],
     dbg,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     """Warps 8-11, BOTH CTAs (lane = own kv row for dS; lane = q row of d half (warp // 2) % 2 for dQ): dS^T -> sDS own half + XCHG
     (the 16-B STS form), the DSMEM ship, the dQ fp32 rounds into the DEDICATED sDQ ring, the native dV / dK stores.
@@ -2498,7 +2523,7 @@ def _epilogue_loop(
             bars.dv_full.arrive()
             _native_out(slab, tmem_base, lane, live, CFG.DK_COL, (own_base, geo.XCHG), dtype)  # geo.dk_store(rank, half): the STAGE-0 own half + XCHG stage 0
             bars.dk_full.arrive()
-        pair, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, dbg, _W["wait:epilogue:sched_full"])
+        pair, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, dbg, _W["wait:epilogue:sched_full"], meta, n_batch, n_heads)
 
 
 @cute.jit
@@ -2521,6 +2546,7 @@ def _mma_loop_leader(
     geo: cutlass.Constexpr,
     regs: cutlass.Constexpr[int],
     dbg,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     """Warp 12 on the pair LEADER: the five cta_group::2 GEMMs in FAv4's rotated order (header section 5 MMA ISSUE ORDER
     False = fa4, the default: dP^T(t), dQ(t-1), dV(t), S^T(t+1), dK(t); True = fa4b: dP^T(t), dV(t), dQ(t-1), S^T(t+1), dK(t) -- the in-tile
@@ -2678,7 +2704,7 @@ def _mma_loop_leader(
             kv_state = advance(kv_state, 1)
         else:
             _commit_pair(bars.dq_done, elect_p)
-        pair, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, dbg, _W["wait:leader:sched_full"])
+        pair, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, dbg, _W["wait:leader:sched_full"], meta, n_batch, n_heads)
     # P15: the follower's last relaxed arrives (dp_empty of the last dS^T readout, dvk_empty of the last item, s_tail_empty of the last tail
     # readout) land on a resident leader.
     _wait_tcgen(bars.dp_empty, dp_empty_state.phase, dbg, _W["wait:leader:dp_empty"])
@@ -2688,7 +2714,18 @@ def _mma_loop_leader(
 
 @cute.jit
 def _mma_loop_follower(
-    bars, sched, pair, head, batch, meta, n_batch, causal: cutlass.Constexpr[bool], geo: cutlass.Constexpr, regs: cutlass.Constexpr[int], dbg
+    bars,
+    sched,
+    pair,
+    head,
+    batch,
+    meta,
+    n_batch,
+    causal: cutlass.Constexpr[bool],
+    geo: cutlass.Constexpr,
+    regs: cutlass.Constexpr[int],
+    dbg,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     """Warp 12 on the FOLLOWER: the quiet body + the dS relay.  Never issues an MMA, never arms expect_tx, never waits a leader copy
     (q*_full / do*_full / k*_full / v_full / p_ready / ds_ready / s_read / dp_empty / s_tail_empty / dvk_empty / ds_pair_ready are
@@ -2723,7 +2760,7 @@ def _mma_loop_follower(
                 _clk_recv(dbg, _W["tiles_follower"], _W["recv_follower_sum"], _W["recv_follower_matched"], _W["recv_follower_missed"], DBG_CLK.TAG_BACK_RELAY)
             _slot(bars.ds_pair_ready, relay_state, geo.DS_STAGES).arrive_on_peer(cutlass.Int32(LEADER_RANK), pred=elect_p, release_cta=True)
             relay_state = advance(relay_state, geo.DS_STAGES)
-        pair, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, dbg, _W["wait:follower:sched_full"])
+        pair, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, dbg, _W["wait:follower:sched_full"], meta, n_batch, n_heads)
 
 
 @cute.jit
@@ -2748,6 +2785,7 @@ def _load_loop(
     stats2,
     rowoff,
     dbg,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     """Warp 13, BOTH CTAs: Q1 / Q2 / dO1 / dO2 per q tile, K1 / K2 / V per kv block (grouped head // ratio), each CTA its own boxes.
     Unchanged from the first body except the Q1 ring depth (Q1_STAGES = 1: one slot, st(1) adv 1, drain x 1).  ``dbg`` (STAMPS): the
@@ -2955,7 +2993,7 @@ def _load_loop(
             q2_state = advance(q2_state, 1)
             if cutlass.const_expr(tma_ring):
                 stats_ld = advance(stats_ld, geo.STATS_STAGES)  # +1 per tile = the softmax's count (P14); nothing on a zero-trip item
-        pair, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, dbg, _W["wait:loader:sched_full"])
+        pair, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, dbg, _W["wait:loader:sched_full"], meta, n_batch, n_heads)
     if cutlass.const_expr(CFG.CTA_MMA == 2):
         # P15: whole-ring drains from the CARRIED states (the leader's last multicast commits must land on a resident follower).
         _drain(bars.q1_empty, q1_state, geo.Q1_STAGES, dbg, _W["wait:loader:q1_empty"])
@@ -2986,6 +3024,7 @@ def _store_loop(
     dkv_fp32: cutlass.Constexpr[bool],
     geo: cutlass.Constexpr,
     dbg,
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     """Warp 14, BOTH CTAs: dQ reduce-add out of the DEDICATED sDQ ring (4 fp32 slices [64 q x 32 d] per tile in TWO rounds of two slots; one
     reduce per PAIR tile), dV / dK native stores.
@@ -3073,7 +3112,7 @@ def _store_loop(
             _clk_add(dbg, _W["store_wait_group_item"], cutlass.Int32(cute.arch.clock64() - t_wg))  # STAMPS: the dV / dK store drain
         _arrive_leader(bars.dvk_empty)
         bars.k2_empty.arrive()
-        pair, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, dbg, _W["wait:store:sched_full"])
+        pair, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, dbg, _W["wait:store:sched_full"], meta, n_batch, n_heads)
 
 
 @cute.jit
@@ -3115,6 +3154,7 @@ def bprop_d128_accum_grouped_2cta_stail_kernel(
     dkv_fp32: cutlass.Constexpr[bool],
     debug_clk: cutlass.Constexpr[bool],
     dbg_clk: Optional[cute.Tensor],
+    n_heads: cutlass.Constexpr[int] = 0,
 ):
     """Slab, scaffold views, the barrier init block (P4), the pair TMEM allocation, the role dispatch, the pair-symmetric teardown.
     ``smem_map_code`` = the SMEM MAP (header sections 5 / 8 / 11; PART-KEYED by the prepared module: SMEM_MAP_SM100 = the opt-in slab chain of every part,
@@ -3207,7 +3247,7 @@ def bprop_d128_accum_grouped_2cta_stail_kernel(
     x, y, z = cute.arch.block_idx()
     rank = cute.arch.block_idx_in_cluster() & cutlass.Int32(1)  # pair rank under cluster (2,1,1): 0 = LEADER, 1 = FOLLOWER
     is_leader = rank == cutlass.Int32(LEADER_RANK)  # the loader's arm predicate and the scheduler / MMA role select
-    pair, head, batch = x // CFG.CGA_M, y, z  # grid x = pairs x CGA_M: both CTAs of a cluster decode the same pair
+    pair, head, batch = _unit(x, meta, n_batch, n_heads)  # grid x = units x CGA_M: both CTAs of a cluster decode the same pair
     # 231424 (ldg) / 232448 == the opt-in cap (tma_ring) / 314368 (rubin_b2: the DSL launcher sizes the CTA's SMEM from this declaration and sets the
     # oversized mode above the opt-in cap; header section 14)
     slab = cutlass.Array(cutlass.Uint8, geo.SMEM_BYTES, alignment=1024, space=cutlass.AddressSpace.smem)
@@ -3281,6 +3321,7 @@ def bprop_d128_accum_grouped_2cta_stail_kernel(
             tmem_map_code,
             geo,
             dbg_softmax,
+            n_heads=n_heads,
         )
     elif warp < EPILOGUE_WARP_END:
         _epilogue_loop(
@@ -3304,6 +3345,7 @@ def bprop_d128_accum_grouped_2cta_stail_kernel(
             epilogue_regs,
             dkv_fp32,
             dbg_epilogue,
+            n_heads=n_heads,
         )
     elif warp == MMA_WARP:
         if is_leader:
@@ -3326,9 +3368,10 @@ def bprop_d128_accum_grouped_2cta_stail_kernel(
                 geo,
                 service_regs,
                 dbg_leader,
+                n_heads=n_heads,
             )
         else:
-            _mma_loop_follower(bars, sched, pair, head, batch, meta, n_batch, causal, geo, service_regs, dbg_single)
+            _mma_loop_follower(bars, sched, pair, head, batch, meta, n_batch, causal, geo, service_regs, dbg_single, n_heads=n_heads)
     elif warp == TMA_LOAD_WARP:
         _load_loop(
             slab,
@@ -3351,6 +3394,7 @@ def bprop_d128_accum_grouped_2cta_stail_kernel(
             stats2,
             rowoff,
             dbg_single,
+            n_heads=n_heads,
         )
     elif warp == TMA_STORE_WARP:
         _store_loop(
@@ -3372,6 +3416,7 @@ def bprop_d128_accum_grouped_2cta_stail_kernel(
             dkv_fp32,
             geo,
             dbg_single,
+            n_heads=n_heads,
         )
     else:
         _scheduler_loop(sched, is_leader, service_regs)
@@ -3398,7 +3443,7 @@ def main_thd_2cta_stail_host(
     origins,
     n_batch,
     nheads,
-    max_skv,
+    t_kv,
     stats_origin: cutlass.Constexpr[int],
     scale,
     causal: cutlass.Constexpr[bool],
@@ -3423,7 +3468,8 @@ def main_thd_2cta_stail_host(
     section 11; 0 = 16w, the default).  ``tmem_map_code`` = the TMEM map (header sections 9 / 11; PART-KEYED: 0 = s_tail, every part's default;
     1 = dq_576, selectable by name on cc 10.7).  ``smem_map_code`` = the SMEM map (header sections 8 / 11; PART-KEYED: 0 = sm100, every part's
     default; 1 = rubin_b2, selectable by name on cc 10.7 ON dq_576: the 314368-B slab the launcher declares)."""
-    n_pairs = cute.math.max((max_skv + CFG.THD_UNIT_ROWS - 1) // CFG.THD_UNIT_ROWS, cutlass.Int32(1))
+    # Units bounded by the declared packed KV total: sum_b ceil(S_b / 256) <= ceil(T_kv / 256) + B - 1 pairs, per head.
+    n_units = ((t_kv + CFG.THD_UNIT_ROWS - 1) // CFG.THD_UNIT_ROWS + n_batch - 1) * nheads
     dbg_clk_on = dbg_clk if cutlass.const_expr(debug_clk) else None
     bprop_d128_accum_grouped_2cta_stail_kernel(
         maps,
@@ -3446,8 +3492,9 @@ def main_thd_2cta_stail_host(
         dkv_fp32,
         debug_clk,
         dbg_clk_on,
+        n_heads=nheads,
     ).launch(
-        grid=(n_pairs * CFG.CGA_M, nheads, n_batch),
+        grid=(n_units * CFG.CGA_M, 1, 1),
         block=(CFG.THREADS, 1, 1),
         cluster=(CFG.CGA_M, CFG.CGA_N, 1),
         stream=stream,

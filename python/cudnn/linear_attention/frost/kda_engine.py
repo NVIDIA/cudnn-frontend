@@ -21,6 +21,8 @@ from ..graph_analyzer import analyze
 from .common.context import backward_context, forward_apply_context
 from .engine import FrostLaPlan, context_gate, frost_la_gate, summary_support_gates
 
+TMA_PORTS = frozenset({"q", "k", "v", "O", "dO", "dQ", "dK", "dV", "g", "dG", "state_checkpoints"})
+
 # the d_v split takes the prep path up to this fraction of the SM count in (sequence, head) tiles
 PREP_TILE_FRACTION = 0.475
 _KDA_STATE_WAVE_BYTES = 1024**3
@@ -174,6 +176,8 @@ class CompiledKda:
     summary, an fp32 state chain seeding every piece, the prefill over the pieces storing every piece's final state, the
     last filled piece gathered into ``final_state``).  A rectangular state chains like a square one: the transition
     summary runs k in place of v, so M is (DK, DK) while H and X are (DV, DK)."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, kernel_module):
         """Resolve graph attributes and select the forward scheduling family."""
@@ -625,71 +629,6 @@ class CompiledKda:
             indices = [positions.get(aliases.get(name, "ragged_" + name), absent) for name in self.ragged_buffer_names]
             self.ragged_buffers = itemgetter(*indices)
 
-    def host_config(self):
-        """The jit host of the plan's scheme and its constexpr arguments by parameter name, built from the node's tensors for a
-        caller that traces the host itself (every data type set); the compiled launch derives them from its buffers."""
-        from .common.host import get_dtype
-        from .kernel import kda_chain_forward_f16, kda_prefill_f16, kda_uncut_forward_f16
-
-        node = self.node
-        dtype_names = {"BFLOAT16": "bfloat16", "HALF": "float16"}
-        io_dtype = get_dtype(self.io_name)
-        gate_dtype = get_dtype(dtype_names.get(node.inputs["g"].get_data_type().name, "float32"))
-        dim_k, dim_v = node.inputs["q"].dim[2], node.inputs["v"].dim[2]
-        checkpoint = self.checkpoint if self.has_state_checkpoints else 0
-        flags = dict(
-            store_final_state=self.index_final_state is not None,
-            enable_checkpoints=checkpoint > 0,
-            checkpoint_dtype=get_dtype(dtype_names.get(node.outputs["state_checkpoints"].get_data_type().name, "float32")) if checkpoint > 0 else None,
-            checkpoint_after_block=self.checkpoint_after_block,
-            l2norm=self.use_qk_l2norm,
-            safe_gate=self.safe_gate,
-            gate_scale_log2=self.gate_lower_bound * kda_prefill_f16.LOG2_E,
-            log_gate=self.log_gate,
-            beta_sigmoid=self.use_beta_sigmoid,
-            allow_neg_eigval=self.allow_neg_eigval,
-            max_active_clusters=self.num_sm,
-            d_k=dim_k,
-            d_v=dim_v,
-        )
-        if self.chain:
-            summary_cfg, prefill_cfg = kda_chain_forward_f16.build_configs(io_dtype, get_dtype("float32"), gate_dtype, **flags)
-            summary_cfg.state_head_divisor = prefill_cfg.state_head_divisor = self.state_head_divisor
-            return kda_chain_forward_f16.chain_forward_host, dict(
-                unit_chunks=self.unit_chunks,
-                b_t=self.b_t,
-                length_rule=self.length_rule,
-                summary_cfg=summary_cfg,
-                prefill_cfg=prefill_cfg,
-                dim_v=dim_v,
-                dim_k=dim_k,
-                chain_rows=self.chain_rows_per_cta(dim_v, dim_k, self.num_seqs, self.n_heads_out, self.num_sm),
-                has_seed=self.index_initial_state is not None,
-                tail=False,
-                state_head_divisor=self.state_head_divisor,
-            )
-        state = node.inputs.get("initial_state", node.outputs.get("final_state"))
-        prefill_cfg, prep_cfg = kda_uncut_forward_f16.build_configs(
-            io_dtype,
-            get_dtype(dtype_names.get(state.get_data_type().name, "float32") if state is not None else "float32"),
-            gate_dtype,
-            use_initial_state=self.index_initial_state is not None or self.index_composed is not None,
-            state_table=self.index_initial_state is not None,
-            has_composed=self.index_composed is not None,
-            tiles_per_head=self.tiles_per_head,
-            prep=self.prep,
-            **flags,
-        )
-        return kda_uncut_forward_f16.uncut_forward_host, dict(
-            b_t=self.b_t,
-            num_sms=self.num_sm,
-            io_dtype=io_dtype,
-            prefill_cfg=prefill_cfg,
-            tiles_per_head=self.tiles_per_head,
-            prep=self.prep,
-            prep_cfg=prep_cfg,
-        )
-
     def run(self, views, workspace, stream, context=None) -> None:
         composed = views[self.index_composed] if self.index_composed is not None else None
         fold_buffers = (None,) * 4
@@ -900,6 +839,8 @@ class CompiledKdaBwd:
     the pieces as independent sequences: H, M, X from the fused summary and the forward chain (M alone when the series
     is passed back), G from the bprop summary, a reverse fp32 chain seeding every piece's outgoing gradient, piece 0 of
     every sequence gathered into ``d_initial_state``."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, bwd_module, recompute_module):
         """Resolve graph attributes and select the backward scheduling family."""
@@ -1459,87 +1400,6 @@ class CompiledKdaBwd:
                 0,
             )
 
-    def host_config(self):
-        """The jit host of the plan's scheme and its constexpr arguments by parameter name, built from the node's tensors for a
-        caller that traces the host itself (every data type set); the compiled launch derives them from its buffers."""
-        from .common.host import get_dtype
-        from .kernel import kda_bprop_f16, kda_chain_backward_f16, kda_uncut_backward_f16
-
-        node = self.node
-        dtype_names = {"BFLOAT16": "bfloat16", "HALF": "float16"}
-        io_dtype = get_dtype(self.io_name)
-        gate_dtype = get_dtype(dtype_names.get(node.inputs["g"].get_data_type().name, "float32"))
-        coarse = self.coarse_checkpoints
-        flags = dict(
-            coarse=coarse,
-            use_dstate0=self.index_d_initial_state is not None,
-            l2norm=self.use_qk_l2norm,
-            safe_gate=self.safe_gate,
-            gate_scale_log2=self.gate_lower_bound * kda_bprop_f16.LOG2_E,
-            log_gate=self.log_gate,
-            beta_sigmoid=self.use_beta_sigmoid,
-            allow_neg_eigval=self.allow_neg_eigval,
-            max_active_clusters=self.num_sm,
-            d_k=self.dim_k,
-            d_v=self.dim_v,
-        )
-        if self.chain:
-            summary_cfg, transition_cfg, series_cfg, bwd_summary_cfg, bprop_cfg = kda_chain_backward_f16.build_configs(
-                io_dtype, get_dtype("float32"), get_dtype("float32"), gate_dtype, fused_h_m=self.fused_h_m, series=self.needs_recompute, **flags
-            )
-            series_cfg.checkpoint_head_divisor = bprop_cfg.checkpoint_head_divisor = self.checkpoint_head_divisor
-            for cfg in (summary_cfg, bwd_summary_cfg, series_cfg, bprop_cfg):
-                cfg.state_head_divisor = self.state_head_divisor
-            return kda_chain_backward_f16.chain_backward_host, dict(
-                unit_chunks=self.unit_chunks,
-                b_t=self.b_t,
-                length_rule=self.length_rule,
-                fused_h_m=self.fused_h_m,
-                series=self.needs_recompute,
-                has_piece_transitions=self.has_piece_transitions,
-                has_piece_state_grads=self.has_piece_tables,
-                summary_cfg=summary_cfg,
-                transition_cfg=transition_cfg,
-                bwd_summary_cfg=bwd_summary_cfg,
-                series_cfg=series_cfg,
-                bprop_cfg=bprop_cfg,
-                dim_v=self.dim_v,
-                dim_k=self.dim_k,
-                chain_rows=self.chain_rows_per_cta(self.dim_v, self.dim_k, self.num_seqs, self.n_heads_out, self.num_sm),
-                has_seed=self.index_initial_state is not None,
-                has_dseed=self.index_d_final_state is not None,
-                tail=False,
-                gate_lower_bound=self.gate_lower_bound,
-                checkpoint_head_divisor=self.checkpoint_head_divisor,
-                state_head_divisor=self.state_head_divisor,
-            )
-        seeded = self.needs_recompute and not coarse
-        state = node.inputs["initial_state"] if seeded and self.index_initial_state is not None else None
-        recompute_cfg, bprop_cfg = kda_uncut_backward_f16.build_configs(
-            io_dtype,
-            get_dtype(dtype_names.get(state.get_data_type().name, "float32") if state is not None else "float32"),
-            gate_dtype,
-            recompute=self.needs_recompute,
-            has_state_in=state is not None,
-            has_composed=seeded and self.index_composed is not None,
-            use_dstate_in=self.index_d_final_state is not None or self.index_following_state_grad is not None,
-            dstate_table=self.index_d_final_state is not None,
-            has_composed_dstate=self.index_following_state_grad is not None,
-            use_initial_state=self.index_initial_state is not None or self.index_composed is not None,
-            **flags,
-        )
-        return kda_uncut_backward_f16.uncut_backward_host, dict(
-            b_t=self.b_t,
-            io_dtype=io_dtype,
-            recompute=self.needs_recompute,
-            recompute_orders=not coarse,
-            coarse=coarse,
-            bwd_orders=self.has_state_checkpoints,
-            recompute_cfg=recompute_cfg,
-            bprop_cfg=bprop_cfg,
-            gate_lower_bound=self.gate_lower_bound,
-        )
-
     def run(self, views, workspace, stream, context=None) -> None:
         q = views[self.index_q]
         k = views[self.index_k]
@@ -1882,6 +1742,8 @@ class CompiledKdaSummary:
     ``final_state`` and whose running product is ``transition``.  Without ``transition`` the state-only recompute kernel
     writes ``final_state`` alone."""
 
+    tma_ports = TMA_PORTS
+
     def __init__(self, node, recompute_module):
         """Resolve graph attributes and select the forward-summary schedule."""
         from .common.host import tensormap_workspace_bytes
@@ -2056,6 +1918,7 @@ class CompiledKdaSummary:
             tail_fused_bytes = tensormap_workspace_bytes(summary_module, self.tail_pieces_total)
             regions.append(("tail_fused_tensormaps", layout.add(tail_fused_bytes, align=128), "int64", (tail_fused_bytes // 8,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -2218,6 +2081,8 @@ class CompiledKdaSummaryBwd:
     ``d_final_state`` (zero when unbound) writes ``d_initial_state``; a bound ``transition`` receives ``M^T`` from the
     recompute's transition arm.  ``chain`` summarizes every filled piece (G, M) and composes them with one reverse fp32
     state chain whose tail is ``d_initial_state`` and whose running product is ``transition``."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, summary_module):
         """Resolve graph attributes and select the backward-summary schedule."""
@@ -2405,6 +2270,7 @@ class CompiledKdaSummaryBwd:
             tail_recompute_bytes = tensormap_workspace_bytes(tail_recompute_module, self.tail_pieces_total)
             regions.append(("tail_recompute_tensormaps_m", layout.add(tail_recompute_bytes, align=128), "int64", (tail_recompute_bytes // 8,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 

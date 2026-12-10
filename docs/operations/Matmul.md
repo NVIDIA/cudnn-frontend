@@ -61,9 +61,16 @@ On the same architecture and software stack, a row with identical inputs, weight
 and bias follows the same K16 FP32 accumulation order at any batch size or row
 position. The weight shape fixes the number and order of K chunks. The engine
 can change the tile shape, cluster layout and number of resident clusters to
-suit the GPU and the number of rows. To include
+suit the GPU and the number of rows. It adds the K chunks in the same order
+whether it folds them through scratch, within a CTA or across the CTAs of a
+cluster. To include
 a BF16 column bias, keep the matmul intermediate in FP32 and use `g.add` with
-FP32 compute before the BF16 output conversion.
+FP32 compute before the output conversion.
+
+The output can be `BFLOAT16` or `FLOAT`. An FP32 output, for example router
+logits, stores the FP32 sum without rounding to BF16. It uses the same
+accumulation order as the BF16 output, so the BF16 output equals the FP32
+output rounded to nearest even.
 
 The engine accepts rank-2 matrices or rank-3 matrices with a singleton batch
 dimension, positive M, and positive K and N divisible by eight. A has row-major
@@ -99,7 +106,10 @@ All these paths require N divisible by 8. Per-tensor FP8 requires K divisible
 by 16 (and N divisible by 16 for row-major B). Groupwise FP8 requires a whole
 number of 128-element K blocks. MX/NV paths take K-contiguous operands and K
 divisible by 32. Mixed MXFP8 × MXFP4 additionally requires K divisible by
-128 on SM100/103. To request programmatic dependent launch for that mixed
+128 on SM100/103 and a 32-byte-aligned weight pointer because TMA unpacks
+the FP4 weights. On SM107 the packed weight pointer needs 16-byte alignment.
+Weight views must retain this alignment; execution rejects misaligned pointers
+before launching a kernel. To request programmatic dependent launch for that mixed
 projection, pass `enable_pdl=True` to `g.matmul`.
 
 For example, given descriptors for MXFP4 A, B and their two scale buffers,

@@ -13,7 +13,8 @@ from __future__ import annotations
 import sdpa_binding_reference as binding_reference
 
 import math
-from itertools import accumulate
+import os
+from itertools import accumulate, product
 
 from frost_test_utils import half_engine_names, _is_plan_for
 
@@ -84,6 +85,20 @@ def test_thd_split_workspace_query_before_compile(b, paged, pack_gqa):
     torch.testing.assert_close(o, torch.zeros_like(o), atol=0, rtol=0)
     expected = torch.arange(kl - ql + 1, kl + 1, device=DEV).float().log().view(1, ql, 1, 1).expand_as(lse)
     torch.testing.assert_close(lse, expected, atol=1e-5, rtol=1e-5)
+
+
+def _small_head_paged_owner(g, arch, splits, ranked):
+    """The engine that owns an explicit D64/D128 paged THD record. The ranked candidate is chosen for the default knobs,
+    so it can name a body that declines the requested split: single-Q serves a split, and on SM107 shared single-Q
+    serves only a split, leaving the unsplit record to the native multi-Q body."""
+    from cudnn.engines.manifest import family_for
+
+    ids = family_for(g).offered_ids(g)
+    if splits > 1:
+        return ids["sdpa_fwd_sm107_shared_single_q" if arch == "sm107" else "sdpa_fwd_sm100_d128_single_q"]
+    if arch == "sm107" and ranked == ids["sdpa_fwd_sm107_shared_single_q"]:
+        return ids["sdpa_fwd_sm107_d128_multi_q"]
+    return ranked
 
 
 def _thd_graph(
@@ -1168,6 +1183,58 @@ def test_dense_prepared_runs_a_smaller_batch_and_rejects_out_of_envelope():
 
 @requires_pre_rubin_blackwell
 @requires_dsl
+@pytest.mark.parametrize("native", [True, False], ids=["native", "python"])
+@pytest.mark.parametrize("s_q", [1, 4])
+def test_dense_split_runs_a_smaller_batch_bit_identically(s_q, native, monkeypatch):
+    """A split-KV plan runs any batch up to the declared one on the same artifact and workspace: each sequence's O and Stats are
+    the same bytes as in the declared-batch launch, a larger batch is rejected before launch."""
+    b, h, hk, s_kv, d = 8, 8, 2, 1024, 128
+    g, t = _dense_graph(b, h, hk, s_q, s_kv, d, causal=False, split_kv=4, override_enabled=True)
+    spec = _plan(g)._prepared.spec
+    assert spec.split == 4 and spec.combine is not None
+    if not native:
+        monkeypatch.setattr(spec, "native", None)
+    ws = torch.empty(g.get_workspace_size(), dtype=torch.uint8, device=DEV)
+    full = _dense_buffers(b, h, hk, s_q, s_kv, d, seed=23)
+    g.execute(_dense_pack(t, full), ws)
+    torch.cuda.synchronize()
+    o_ref, _ = _dense_reference(full, causal=False)
+    torch.testing.assert_close(full["o"].float(), o_ref, atol=5e-2, rtol=3e-2)
+    uids = [t[n].get_uid() for n in ("q", "k", "v", "o", "stats")]
+
+    def run(bb):
+        small = {n: full[n][:bb] for n in ("q", "k", "v")}
+        small["o"] = torch.full((bb, s_q, h, d), float("nan"), device=DEV, dtype=torch.bfloat16).transpose(1, 2)
+        small["lse"] = torch.full((bb, h, s_q, 1), float("nan"), device=DEV, dtype=torch.float32)
+        ws.fill_(0xA5)
+        roles = ("q", "k", "v", "o", "lse")
+        g.execute(
+            _dense_pack(t, small),
+            ws,
+            override_uids=uids,
+            override_shapes=[list(small[n].shape) for n in roles],
+            override_strides=[list(small[n].stride()) for n in roles],
+        )
+        torch.cuda.synchronize()
+        return small
+
+    for bb in (1, 3, 7):
+        small = run(bb)
+        assert torch.equal(small["o"].view(torch.int16), full["o"][:bb].view(torch.int16)), bb
+        assert torch.equal(small["lse"].view(torch.int32), full["lse"][:bb].view(torch.int32)), bb
+    with pytest.raises(ValueError, match="batch"):
+        big = _dense_buffers(b + 1, h, hk, s_q, s_kv, d, seed=24)
+        g.execute(
+            _dense_pack(t, big),
+            ws,
+            override_uids=uids,
+            override_shapes=[list(big[n].shape) for n in ("q", "k", "v", "o", "lse")],
+            override_strides=[list(big[n].stride()) for n in ("q", "k", "v", "o", "lse")],
+        )
+
+
+@requires_pre_rubin_blackwell
+@requires_dsl
 def test_dense_prepared_keeps_the_compiled_kv_tail_contract():
     """A smaller geometry must still be in the artifact's supported domain, not just inside the
     allocation envelope: an unmasked, unpadded d128 plan (TILE_N 128) visits whole KV tiles only, so
@@ -1752,9 +1819,9 @@ def test_native_paged_thd_capture_and_rebind(hnd, dtype, d, cga, causal, window,
     g.select_plan(index)
     if cga is not None:
         engine, knobs = g.get_engine_and_knobs_at_index(index)
-        if arch == "sm100" and d in (64, 128) and splits > 1:
-            # Choose the body for the final split record, not the unsplit candidate.
-            engine = 20532
+        if d in (64, 128):
+            # Choose the body for the final record, not the candidate ranked for the default knobs.
+            engine = _small_head_paged_owner(g, arch, splits, engine)
         g.create_execution_plan(engine, {**knobs, cudnn.knob_type.TILE_CGA_M: cga, cudnn.knob_type.SPLIT_KV: splits, cudnn.knob_type.PACK_GQA: packed})
         g.select_plan(g.get_execution_plan_count() - 1)
         _, selected = g.get_engine_and_knobs_at_index(g._plan_index)
@@ -1900,6 +1967,7 @@ def test_native_paged_thd_capture_and_rebind(hnd, dtype, d, cga, causal, window,
 @requires_dsl
 @pytest.mark.parametrize("d,b", [(64, 3), (96, 3), (128, 3), (200, 3), (256, 3), (96, 1), (128, 1)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.usefixtures("packed_offsets_fwd_legs")
 def test_thd_scheduler_policies_replay_changed_ragged_metadata(d, b, dtype):
     """Every public policy covers the same live rows, including empty sequences/KV."""
     rubin = torch.cuda.get_device_capability() == (10, 7)
@@ -2598,67 +2666,75 @@ def test_thd_lpt_paged_capture_changes_full_and_prefix_lengths(hnd, dtype, page,
             graph.reset()
 
 
+def _paged_thd_capture_cases():
+    # Pin one PR case per row so edits to the table do not rotate existing coverage.
+    rows = [
+        ("d128_split_mixed", "HN", True, 3, 16, torch.float16, False),
+        ("d128_split_boundary33", "HN", True, 3, 128, torch.float16, True),
+        ("d128_mha_split_boundary65", "NH", False, 4, 128, torch.float16, False),
+        ("d128_split_mixed_gqa", "NH", False, 2, 16, torch.float16, True),
+        ("d256_split_mixed", "HN", True, 3, 128, torch.float16, False),
+        ("sink_d128_split", "NH", False, 4, 16, torch.float16, True),
+        ("sink_d128_split_b1_gqa", "HN", True, 8, 16, torch.bfloat16, False),
+        ("sink_d128_gqa16_split_gqa", "NH", False, 3, 128, torch.bfloat16, True),
+        ("sink_d128_mha_split", "NH", True, 3, 16, torch.float16, False),
+        ("d128_split", "NH", False, 4, 16, torch.float16, False),
+        ("d128_split", "HN", False, 4, 128, torch.float16, False),
+        ("d128_split", "NH", True, 4, 16, torch.bfloat16, False),
+        ("d128_split", "HN", True, 4, 128, torch.bfloat16, False),
+        ("d128_split", "NH", False, 3, 128, torch.bfloat16, True),
+        ("d128_split", "HN", False, 3, 16, torch.bfloat16, True),
+        ("d128_split", "NH", True, 3, 16, torch.float16, True),
+        ("d128_split", "HN", True, 3, 128, torch.float16, True),
+        ("d128_split_gqa", "NH", False, 2, 128, torch.bfloat16, True),
+        ("d128_split_gqa", "HN", True, 3, 128, torch.bfloat16, False),
+        ("d128_prefill_b1_default_cga_gqa", "HN", True, 1, 128, torch.float16, True),
+        ("d128_prefill_default_cga_mixed_gqa", "HN", True, 1, 16, torch.float16, False),
+        ("d128_prefill_default_cga_mixed_gqa8_gqa", "NH", False, 1, 16, torch.float16, True),
+        ("d128_prefill_default_cga_mha", "HN", False, 1, 128, torch.bfloat16, True),
+        ("d128_prefill_b1_gqa16_gqa", "HN", True, 1, 128, torch.bfloat16, False),
+        ("d128_prefill_gqa", "padded", False, 1, 16, torch.bfloat16, False),
+        ("d128_split_b1", "HN", False, 4, 16, torch.bfloat16, True),
+        ("d128_split_b1_gqa", "NH", True, 3, 128, torch.float16, False),
+        ("d128_gqa8_split_gqa", "HN", True, 3, 16, torch.bfloat16, False),
+        ("d128_gqa16_split_gqa", "NH", False, 3, 16, torch.float16, True),
+        ("d128_gqa16_split_gqa", "HN", True, 4, 16, torch.float16, False),
+        ("d128_mha_split", "NH", False, 3, 16, torch.bfloat16, True),
+        ("d64_split", "NH", False, 4, 128, torch.bfloat16, False),
+        ("d64_split", "HN", True, 3, 128, torch.float16, True),
+        ("d64_split_default_cga", "HN", True, 3, 16, torch.bfloat16, True),
+        ("d64_split_default_cga_gqa", "NH", False, 3, 128, torch.float16, False),
+        ("d64_split_b1", "NH", True, 3, 16, torch.float16, False),
+        ("d64_split_b1", "HN", False, 4, 128, torch.bfloat16, True),
+        ("d64_split_gqa", "NH", False, 4, 128, torch.bfloat16, False),
+        ("d64_split_gqa", "HN", True, 3, 128, torch.float16, True),
+        ("d64_split_b1_gqa", "NH", True, 3, 16, torch.bfloat16, False),
+        ("d64_split_b1_gqa", "HN", False, 8, 16, torch.float16, True),
+        ("d256_split", "NH", False, 4, 16, torch.float16, False),
+        ("d256_split", "HN", True, 3, 128, torch.bfloat16, True),
+        ("d256_split_default_cga", "HN", True, 3, 16, torch.bfloat16, True),
+        ("d256_split_b1", "HN", False, 4, 16, torch.float16, True),
+        ("d256_split_b1", "NH", True, 3, 16, torch.bfloat16, False),
+        ("d256_packed_gqa", "NH", False, 1, 128, torch.float16, True),
+        ("d256_gqa8_packed_gqa", "HN", True, 1, 16, torch.bfloat16, True),
+        ("d256_gqa8_packed_b1_gqa", "NH", True, 1, 16, torch.bfloat16, False),
+        ("d256_packed_b1_gqa", "HN", False, 1, 128, torch.float16, False),
+        ("d256_packed_gqa", "padded", False, 1, 128, torch.bfloat16, False),
+    ]
+    full_matrix = os.environ.get("CUDNN_TEST_FULL_PAGED_THD") == "1"
+    for geometry, stats_layout, stats_log2, splits, page, dtype, hnd in rows:
+        variants = [(page, dtype, hnd)]
+        if full_matrix or geometry == "d128_split_mixed":
+            variants = product((16, 128), (torch.float16, torch.bfloat16), (False, True))
+        for page, dtype, hnd in variants:
+            dtype_id = 0 if dtype == torch.float16 else 1
+            case_id = f"{geometry}-{stats_layout}-{stats_log2}-{splits}-{page}-dtype{dtype_id}-{hnd}"
+            yield pytest.param(geometry, stats_layout, stats_log2, splits, page, dtype, hnd, id=case_id)
+
+
 @requires_blackwell
 @requires_dsl
-@pytest.mark.parametrize("hnd", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("page", [16, 128])
-@pytest.mark.parametrize(
-    "geometry,stats_layout,stats_log2,splits",
-    [
-        ("d128_split_mixed", "HN", True, 3),
-        ("d128_split_boundary33", "HN", True, 3),
-        ("d128_mha_split_boundary65", "NH", False, 4),
-        ("d128_split_mixed_gqa", "NH", False, 2),
-        ("d256_split_mixed", "HN", True, 3),
-        ("sink_d128_split", "NH", False, 4),
-        ("sink_d128_split_b1_gqa", "HN", True, 8),
-        ("sink_d128_gqa16_split_gqa", "NH", False, 3),
-        ("sink_d128_mha_split", "NH", True, 3),
-        ("d128_split", "NH", False, 4),
-        ("d128_split", "HN", False, 4),
-        ("d128_split", "NH", True, 4),
-        ("d128_split", "HN", True, 4),
-        ("d128_split", "NH", False, 3),
-        ("d128_split", "HN", False, 3),
-        ("d128_split", "NH", True, 3),
-        ("d128_split", "HN", True, 3),
-        ("d128_split_gqa", "NH", False, 2),
-        ("d128_split_gqa", "HN", True, 3),
-        ("d128_prefill_b1_default_cga_gqa", "HN", True, 1),
-        ("d128_prefill_default_cga_mixed_gqa", "HN", True, 1),
-        ("d128_prefill_default_cga_mixed_gqa8_gqa", "NH", False, 1),
-        ("d128_prefill_default_cga_mha", "HN", False, 1),
-        ("d128_prefill_b1_gqa16_gqa", "HN", True, 1),
-        ("d128_prefill_gqa", "padded", False, 1),
-        ("d128_split_b1", "HN", False, 4),
-        ("d128_split_b1_gqa", "NH", True, 3),
-        ("d128_gqa8_split_gqa", "HN", True, 3),
-        ("d128_gqa16_split_gqa", "NH", False, 3),
-        ("d128_gqa16_split_gqa", "HN", True, 4),
-        ("d128_mha_split", "NH", False, 3),
-        ("d64_split", "NH", False, 4),
-        ("d64_split", "HN", True, 3),
-        ("d64_split_default_cga", "HN", True, 3),
-        ("d64_split_default_cga_gqa", "NH", False, 3),
-        ("d64_split_b1", "NH", True, 3),
-        ("d64_split_b1", "HN", False, 4),
-        ("d64_split_gqa", "NH", False, 4),
-        ("d64_split_gqa", "HN", True, 3),
-        ("d64_split_b1_gqa", "NH", True, 3),
-        ("d64_split_b1_gqa", "HN", False, 8),
-        ("d256_split", "NH", False, 4),
-        ("d256_split", "HN", True, 3),
-        ("d256_split_default_cga", "HN", True, 3),
-        ("d256_split_b1", "HN", False, 4),
-        ("d256_split_b1", "NH", True, 3),
-        ("d256_packed_gqa", "NH", False, 1),
-        ("d256_gqa8_packed_gqa", "HN", True, 1),
-        ("d256_gqa8_packed_b1_gqa", "NH", True, 1),
-        ("d256_packed_b1_gqa", "HN", False, 1),
-        ("d256_packed_gqa", "padded", False, 1),
-    ],
-)
+@pytest.mark.parametrize("geometry,stats_layout,stats_log2,splits,page,dtype,hnd", list(_paged_thd_capture_cases()))
 def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, stats_layout, stats_log2, splits):
     """Explicit paged split/packing preserves O/Stats under changed lengths and retained captures."""
     import inspect
@@ -2784,7 +2860,7 @@ def test_paged_thd_split_capture_lengths_and_stats(hnd, dtype, page, geometry, s
             chosen.pop(cudnn.knob_type.TILE_CGA_M)
         # Final split geometry owns the implementation; the unsplit ranked
         # record can name multi-Q, which does not serve small-head THD split.
-        chosen_engine = 20532 if arch == "sm100" and d in (64, 128) and splits > 1 else engine
+        chosen_engine = _small_head_paged_owner(g, arch, splits, engine) if d in (64, 128) else engine
         g.create_execution_plan(chosen_engine, chosen)
         g.build_plan_at_index(g.get_execution_plan_count() - 1)
         api = inspect.getclosurevars(_plan(g)._compiled.default_stream).nonlocals["api"]

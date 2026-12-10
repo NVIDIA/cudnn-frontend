@@ -23,7 +23,7 @@ from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
 from .._knobs import Knobs
 from .arithmetic import CuteF32, EpilogueChain, MainloopBlock
-from .epilogue import epilogue_loop
+from .epilogue import cluster_epilogue_loop, epilogue_loop
 from .mainloop import mma_loop
 from .operands import (
     ACC_DTYPE,
@@ -63,7 +63,6 @@ class BlockGemm:
         self.chain = EpilogueChain.for_class(out_fmt, self.scaled, self.biased)
         assert self.chain.scaled == self.scaled and self.chain.out_fmt == out_fmt
         assert self.chain.biased == self.biased
-        assert not self.biased or out_fmt != "f32", "the split's partials are bias-free: the fixup adds the bias"
 
     @cute.jit
     def __call__(
@@ -112,6 +111,11 @@ class BlockGemm:
         tma = TmaSetup(st, a, b, c)
         self.num_tma_load_bytes = tma.tx_bytes
         params, grid = build_grid(st, c, max_active_clusters)
+        cluster = (*self.cluster_shape_mn, 1)
+        if cutlass.const_expr(st.cluster_k > 1):
+            # one tile per cluster: the physical cluster is the K group, CTA r folding chunk r of the split views
+            params, grid1 = build_grid(st, c, 1 << 24)
+            grid, cluster = (st.cluster_k, 1, grid1[2]), (st.cluster_k, 1, 1)
         # the in-CTA chunk fold's count: the operands' batch extent (dynamic)
         n_chunks = a.shape[2] if self.cta_chunks else None
         self.kernel(
@@ -135,7 +139,7 @@ class BlockGemm:
         ).launch(
             grid=grid,
             block=[THREADS, 1, 1],
-            cluster=(*self.cluster_shape_mn, 1),
+            cluster=cluster,
             stream=stream,
         )
 
@@ -181,16 +185,43 @@ class BlockGemm:
         block_in_cluster_coord_vmnk = cluster_layout_vmnk.get_flat_coord(cta_rank_in_cluster)
         tidx, _, _ = cute.arch.thread_idx()
 
-        # --- scaffolding: barriers, pipelines, TMEM allocator
-        @cute.struct
-        class SharedStorage:
-            ab_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
-            acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_acc_stage * 2]
-            tmem_dealloc_mbar: cutlass.Int64
-            tmem_holding_buf: cutlass.Int32
-
+        # --- scaffolding: barriers, pipelines, TMEM allocator; the in-cluster split adds its mailbox
+        C = st.cluster_k
         smem = cutlass.memory.SmemAllocator()
-        storage = smem.allocate(SharedStorage)
+        if cutlass.const_expr(C > 1):
+
+            @cute.struct
+            class SharedStorageCluster:
+                ab_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
+                acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_acc_stage * 2]
+                tmem_dealloc_mbar: cutlass.Int64
+                tmem_holding_buf: cutlass.Int32
+                reduce_mbar: cute.struct.MemRange[cutlass.Int64, st.num_subtiles]
+                reduce_mailbox: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, st.mailbox_elems], 16]
+
+            storage = smem.allocate(SharedStorageCluster)
+        else:
+
+            @cute.struct
+            class SharedStorage:
+                ab_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
+                acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_acc_stage * 2]
+                tmem_dealloc_mbar: cutlass.Int64
+                tmem_holding_buf: cutlass.Int32
+
+            storage = smem.allocate(SharedStorage)
+        rank = cta_rank_in_cluster  # the K chunk of this CTA when C > 1
+        mailbox = None
+        reduce_mbar = None
+        sync_shape = self.cluster_shape_mn  # the physical cluster: barrier inits must be visible cluster-wide
+        if cutlass.const_expr(C > 1):
+            reduce_mbar = storage.reduce_mbar.data_ptr()
+            mailbox = storage.reduce_mailbox.get_tensor(cute.make_layout((st.mailbox_elems,)))
+            if warp_idx == TMA_WARP:
+                with cute.arch.elect_one():
+                    for s in cutlass.range_constexpr(st.num_subtiles):
+                        cute.arch.mbarrier_init(reduce_mbar + s, 1)
+            sync_shape = (C, 1)
         ab_producer, ab_consumer = pipeline.PipelineTmaUmma.create(
             barrier_storage=storage.ab_full_mbar_ptr.data_ptr(),
             num_stages=st.num_ab_stage,
@@ -220,7 +251,7 @@ class BlockGemm:
             is_two_cta=use_2cta_instrs,
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
         )
-        pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
+        pipeline_init_arrive(cluster_shape_mn=sync_shape, is_relaxed=True)
 
         # --- operand staging: smem rings, multicast masks, global tiles and partitions
         sA = smem.allocate_tensor(
@@ -249,9 +280,10 @@ class BlockGemm:
         tCgB = thr_mma.partition_B(gB_nkl)
         tCgC = thr_mma.partition_C(gC_mnl)
         tCcC = None
-        if cutlass.const_expr(self.biased):
+        if cutlass.const_expr(self.biased or C > 1):
             # the output coordinates, tiled and partitioned exactly like C: the epilogue reads the bias of each
-            # element's column through them (and skips the columns of a partial tile that the store clips)
+            # element's column through them (and skips the columns of a partial tile that the store clips); the
+            # in-cluster split sends only the rows the store keeps
             cC_mnl = cute.local_tile(
                 cute.make_identity_tensor(mC_mnl.shape),
                 cute.slice_(st.mma_tiler, (None, None, 0)),
@@ -279,14 +311,22 @@ class BlockGemm:
         acc_shape = tiled_mma.partition_shape_C(st.mma_tiler[:2])
         tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, st.num_tmem_stages))  # + the running sum of the in-CTA chunk fold
         # the scheduler (its first tile decoded here) before the barrier init completes: the decode overlaps the wait
-        tile_sched = TileScheduler.create(tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim())
-        pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
+        sched_bidx, sched_grid = cute.arch.block_idx(), cute.arch.grid_dim()
+        if cutlass.const_expr(C > 1):
+            # the K group folded out of the block index: the C ranks share the tile sequence, one tile per cluster
+            sched_bidx = (cutlass.Int32(0), cutlass.Int32(0), sched_bidx[2])
+            sched_grid = (cutlass.Int32(1), cutlass.Int32(1), sched_grid[2])
+        tile_sched = TileScheduler.create(tile_sched_params, sched_bidx, sched_grid)
+        pipeline_init_wait(cluster_shape_mn=sync_shape)
         tmem.allocate(st.num_tmem_alloc_cols)
         # Only MMA and epilogue warps consume TMEM. The TMA warp can start its first transfer during allocation.
         if warp_idx < TMA_WARP:
             named_barrier_sync_unaligned(BAR_TMEM_ALLOC, tmem_alloc_barrier.num_threads)
 
         # --- roles
+        producer_chunk = None
+        if cutlass.const_expr(C > 1):
+            producer_chunk = rank
         if warp_idx == TMA_WARP:
             tma_producer_loop(
                 atom_thr_size,
@@ -303,6 +343,7 @@ class BlockGemm:
                 b_full_mcast_mask,
                 chunks=chunk_count,
                 cc=cc,
+                chunk=producer_chunk,
             )
         if warp_idx == MMA_WARP:
             tCtAcc_base = cute.make_tensor(tmem.retrieve_ptr(ACC_DTYPE), tCtAcc_fake.layout)
@@ -327,31 +368,57 @@ class BlockGemm:
             byte_alignment=128,
             swizzle=c_smem_layout_staged.inner,
         )
-        if warp_idx < MMA_WARP:
-            tCtAcc_base = cute.make_tensor(tmem.retrieve_ptr(ACC_DTYPE), tCtAcc_fake.layout)
-            epilogue_loop(
-                st,
-                self.chain,
-                atom_thr_size,
-                tidx,
-                warp_idx,
-                tile_sched,
-                tma_atom_c,
-                tCtAcc_base,
-                sC,
-                tCgC,
-                epi_tile,
-                acc_pipeline,
-                alpha,
-                chunks=chunk_count,
-                mBias=mBias,
-                tCcC_base=tCcC,
-                cc=cc,
-            )
+        if cutlass.const_expr(C > 1):
+            if warp_idx < MMA_WARP:
+                cluster_epilogue_loop(
+                    st,
+                    self.chain,
+                    tidx,
+                    warp_idx,
+                    tile_sched,
+                    tma_atom_c,
+                    cute.make_tensor(tmem.retrieve_ptr(ACC_DTYPE), tCtAcc_fake.layout),
+                    sC,
+                    tCgC,
+                    epi_tile,
+                    acc_pipeline,
+                    alpha,
+                    rank,
+                    mailbox,
+                    reduce_mbar,
+                    mBias,
+                    tCcC,
+                    mC_mnl.shape[0],
+                )
+        else:
+            if warp_idx < MMA_WARP:
+                tCtAcc_base = cute.make_tensor(tmem.retrieve_ptr(ACC_DTYPE), tCtAcc_fake.layout)
+                epilogue_loop(
+                    st,
+                    self.chain,
+                    atom_thr_size,
+                    tidx,
+                    warp_idx,
+                    tile_sched,
+                    tma_atom_c,
+                    tCtAcc_base,
+                    sC,
+                    tCgC,
+                    epi_tile,
+                    acc_pipeline,
+                    alpha,
+                    chunks=chunk_count,
+                    mBias=mBias,
+                    tCcC_base=tCcC,
+                    cc=cc,
+                )
 
         cute.arch.sync_threads()
         tmem.relinquish_alloc_permit()
         tmem.free(tmem.retrieve_ptr(ACC_DTYPE))
+        if cutlass.const_expr(C > 1):
+            cute.arch.cluster_arrive()  # no CTA leaves while a peer may still address its smem
+            cute.arch.cluster_wait()
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
@@ -386,6 +453,6 @@ class ScaledBlockGemm(BlockGemm):
 
 
 class BiasedBlockGemm(BlockGemm):
-    """Add the column bias to the completed FP32 sum before converting to BF16."""
+    """Add the column bias to the completed FP32 sum before the output conversion."""
 
     biased = True

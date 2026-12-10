@@ -37,16 +37,73 @@ that width takes the fewest lanes that fold at most that many,
 ``pow2_ceil(ceil(H / 64))``, up to ``MAX_LANES``. Such a class has several
 blocks in step 4, and only a cluster of CTAs holds it.
 
+A class with a residual add normalizes the sum of two rows ``a`` and ``b`` of the
+input dtype, rounded to that dtype and written out as the new residual:
+
+    x[i]   = in(add.rn(a[i], b[i]))
+
+where ``in`` is the round-to-nearest-even conversion to the input dtype (exact
+for FP32). The norm then reads ``x`` as above, so a row's ``y`` and ``rstd`` are
+those of the class without the add over the written sum.
+
 ``V`` and ``L`` depend on the hidden size and the input dtype only, so the bits
 of a row never depend on the batch size, the row's position, the SM count or
 the placement that computed it. The kernel's placements (``_knobs``) map
 several lanes to one thread, several rows to one CTA or one row to a cluster of
 CTAs without changing the order above.
+
+A quantized output (:class:`QuantEpilogue`) encodes the *leaf* of each element,
+``y`` rounded to the dtype the graph declares for Y and widened back:
+
+    leaf[i] = widen(out(mul.rn(mul.rn(x[i], rstd), w[i])))
+
+which is the fp32 ``y`` itself when Y is declared FP32 (a virtual Y takes the
+graph's intermediate dtype). The quantized bits of a row are therefore those of
+the same quantization applied to the row's Y as the class without it stores Y.
+With the per-tensor FP8 recipe
+
+    q[i] = cvt.rn.satfinite.<fmt>(op(leaf[i], s))
+
+where ``fmt`` is e4m3 or e5m2, ``s`` the single FP32 element of the graph's scale
+tensor, and ``op`` is ``mul.rn`` for ``mul(Y, s)``, ``div.rn`` for ``div(Y, s)``,
+``mul.rn(leaf, div.rn(1, s))`` for ``mul(Y, reciprocal(s))``, or the identity for a
+Y declared FP8. ``satfinite`` rounds to nearest even and
+saturates a value beyond the largest finite one (an infinity included) to it; a
+NaN stays NaN.
+
+The block-scaled recipes cut a row into blocks of ``B`` consecutive elements,
+each encoded with one scale byte from the block's ``amax``, the largest
+``fabs(leaf)`` of the block (exact, so any order of the maxima gives it), by the
+classes of ``cudnn.quantize.batch_invariant``:
+
+- NVFP4 (``B = 16``, e2m1 codes, e4m3 scales), class ``nvfp4.quant`` of
+  ``nvfp4_spec``, with the global scale ``gs`` the quantize's ``global_scale``
+  input (1 without it)::
+
+      sf  = cvt.rn.satfinite.e4m3(mul.rn(amax, mul.rn(gs, rn(1/6))))
+      inv = fmin(div.rn(1, mul.rn(sf, div.rn(1, gs))), FLT_MAX)
+      q   = cvt.rn.satfinite.e2m1(mul.rn(leaf, inv))
+
+  The chain applies ``gs`` once, to the scale, rather than rounding
+  ``y * gs``, so the codes and scales are those
+  ``nvfp4_quantize_forward(Y, gs)`` writes for the RMSNorm's Y, and they
+  decode as ``q * sf / gs``.
+- MXFP8 (e4m3 codes) and MXFP4 (e2m1 codes), ``B = 32`` with UE8M0 scales,
+  classes ``mxfp8.quant`` and ``mxfp4.quant`` of ``mx_spec`` under its default
+  rule::
+
+      sf  = cvt.rp.satfinite.ue8m0(mul.rn(amax, rn(1/max)))
+      inv = div.rn(1, sf)
+      q   = cvt.rn.satfinite.<fmt>(mul.rn(leaf, inv))
+
+  with ``max`` the largest finite code (448 for e4m3, 6 for e2m1): the bytes
+  ``mxfp8_quantize_forward`` / ``mxfp4_quantize_forward`` write for Y.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 #: Bytes of the widest granule: one 16-byte vector of the input.
 VECTOR_BYTES = 16
@@ -65,6 +122,54 @@ MAX_ELEMENTS_PER_THREAD = 64
 GROUPS_PER_BLOCK = 32
 
 ELEMENT_BYTES = {"bf16": 2, "fp16": 2, "fp32": 4}
+#: Bits of one element of each quantized format.
+QUANT_ELEMENT_BITS = {"e4m3": 8, "e5m2": 8, "e2m1": 4}
+#: Ops that apply a per-tensor scale: the graph's pointwise mode, ``"mul_rcp"`` for a mul by the scale's reciprocal,
+#: or ``""`` for none.
+FACTOR_OPS = ("mul", "div", "mul_rcp", "")
+#: Per recipe: elements per scale byte (0 for one scale per tensor), the code formats and the scale ops it defines.
+RECIPES = {
+    "tensor": (0, ("e4m3", "e5m2"), FACTOR_OPS),
+    "nvfp4": (16, ("e2m1",), ("gs", "")),
+    "mx": (32, ("e4m3", "e2m1"), ("",)),
+}
+#: Entries of the table of encode scales a block-scaled kernel keeps per CTA: one per scale byte.
+SCALE_TABLE_ENTRIES = 256
+
+
+@dataclass(frozen=True)
+class QuantEpilogue:
+    """How a quantized output encodes the leaf of each element (the module docstring states the arithmetic).
+
+    ``recipe`` is a key of ``RECIPES``: ``"tensor"``, one FP32 scale for the whole tensor, or the block-scaled
+    ``"nvfp4"`` and ``"mx"``; ``fmt`` the code format (a key of ``QUANT_ELEMENT_BITS``); ``factor_op`` the op applying
+    the tensor's FP32 scale (one of ``FACTOR_OPS``; ``"gs"`` for the NVFP4 global scale); ``leaf_dtype`` the dtype Y
+    is declared in, to which ``y`` is rounded before it is quantized.
+    """
+
+    recipe: str
+    fmt: str
+    factor_op: str
+    leaf_dtype: str
+
+    def __post_init__(self):
+        _, fmts, ops = RECIPES.get(self.recipe, (0, (), ()))
+        if self.fmt not in fmts or self.factor_op not in ops or self.leaf_dtype not in ELEMENT_BYTES:
+            raise ValueError(f"batch_invariant_rmsnorm does not define the quantization {self}")
+
+    @property
+    def block(self) -> int:
+        """Elements per scale byte; 0 for the per-tensor recipe."""
+        return RECIPES[self.recipe][0]
+
+    @property
+    def element_bits(self) -> int:
+        return QUANT_ELEMENT_BITS[self.fmt]
+
+    @property
+    def name(self) -> str:
+        op = f",{self.factor_op}" if self.factor_op else ""
+        return f"quant.{self.recipe}.{self.fmt}[leaf={self.leaf_dtype}{op}]"
 
 
 def _pow2_floor(n: int) -> int:
@@ -80,13 +185,22 @@ class RmsNormClass:
     """The arithmetic of one batch-invariant RMSNorm class.
 
     ``hidden`` is the row length H, ``in_dtype`` the input dtype tag, ``vector``
-    the granule size V and ``lanes`` the lane count L.
+    the granule size V and ``lanes`` the lane count L. With ``residual`` the row
+    is the rounded sum of two rows of ``in_dtype``, which is also written out.
+    With ``quant`` the row's Y is encoded as that quantization states.
     """
 
     hidden: int
     in_dtype: str
     vector: int
     lanes: int
+    residual: bool = False
+    quant: Optional[QuantEpilogue] = None
+
+    @property
+    def input_rows(self) -> int:
+        """Rows read per normalized row: the row, or the two addends of its sum."""
+        return 2 if self.residual else 1
 
     @property
     def granules(self) -> int:
@@ -113,11 +227,14 @@ class RmsNormClass:
 
     @property
     def name(self) -> str:
-        return f"rmsnorm.bi.v1[{self.in_dtype},H={self.hidden},V={self.vector},L={self.lanes}]"
+        add = ",residual" if self.residual else ""
+        quant = f",{self.quant.name}" if self.quant is not None else ""
+        return f"rmsnorm.bi.v1[{self.in_dtype},H={self.hidden},V={self.vector},L={self.lanes}{add}{quant}]"
 
 
-def class_for(hidden: int, in_dtype: str) -> RmsNormClass:
-    """The class of a row of ``hidden`` elements of ``in_dtype``.
+def class_for(hidden: int, in_dtype: str, residual: bool = False, quant: Optional[QuantEpilogue] = None) -> RmsNormClass:
+    """The class of a row of ``hidden`` elements of ``in_dtype``, the sum of two such rows with ``residual``, its Y
+    encoded by ``quant``.
 
     Raises ``NotImplementedError`` for shapes the class does not define.
     """
@@ -132,4 +249,4 @@ def class_for(hidden: int, in_dtype: str) -> RmsNormClass:
     lanes = max(lanes, _pow2_ceil(-(-granules // (MAX_ELEMENTS_PER_THREAD // vector))))
     if lanes > MAX_LANES:
         raise NotImplementedError(f"batch_invariant_rmsnorm supports at most {MAX_LANES * MAX_ELEMENTS_PER_THREAD} elements per row, got {hidden}")
-    return RmsNormClass(hidden, in_dtype, vector, lanes)
+    return RmsNormClass(hidden, in_dtype, vector, lanes, residual, quant)
