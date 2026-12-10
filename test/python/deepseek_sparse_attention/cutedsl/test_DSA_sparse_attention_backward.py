@@ -3667,10 +3667,16 @@ def test_DSA_sparse_attention_backward_sm100_d576_compile_cache_separates_output
             for dtype in (torch.bfloat16, torch.float32):
                 artifact = compile_artifact(*args, wide, dkv_dtype=dtype)
                 assert compile_artifact(*args, wide, dkv_dtype=dtype) is artifact
+        assert not interface._direct_dkv(128, 8191, 128, 128, False, torch.float32)
+        assert interface._direct_dkv(128, 8192, 128, 128, False, torch.float32)
+        ordinary = ((10, 0), 128, True, False, False, False, 128, 74)
+        for direct in (False, True):
+            artifact = compile_artifact(*ordinary, dkv_dtype=torch.float32, direct_dkv=direct)
+            assert compile_artifact(*ordinary, dkv_dtype=torch.float32, direct_dkv=direct) is artifact
     finally:
         compile_artifact.cache_clear()
 
-    assert len(compiled) == 4
+    assert len(compiled) == 6
 
 
 @pytest.mark.L0
@@ -4731,6 +4737,60 @@ def test_DSA_sparse_attention_backward_d576_fp32_dkv_writeback(heads, topk, poli
         assert_replays(run)
     else:
         run()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("sq", [3, 129], ids=["split", "unsplit"])
+def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv(sq):
+    """Check every permuted column, colliding queries and cold graph replay with stats-only scratch."""
+    _require_h128_two_cta()
+    from cudnn import DSA
+
+    skv = 64 * sq + 1
+    dtype = torch.bfloat16
+    q = torch.zeros((sq, 128, 576), device="cuda", dtype=dtype)
+    q[:, :, -1] = 1
+    kv = torch.zeros((skv, 576), device="cuda", dtype=dtype)
+    kv[:, 0] = 1
+    out = torch.zeros((sq, 128, 512), device="cuda", dtype=dtype)
+    out[:, :, 0] = 0.5
+    dout = torch.zeros_like(out)
+    # With one KV token and one sink at equal logits, dV = dO/2 and the
+    # last key coordinate receives dO[0]/4. Two queries update the last row.
+    pattern = (torch.arange(512, device="cuda") % 127 + 1).float()
+    dout[:3, 0] = pattern
+    dout[:3, -1] = 1 / 256
+    indices = torch.zeros((sq, 128), device="cuda", dtype=torch.int32)
+    indices[1:3, 0] = skv - 1
+    lengths = torch.ones(sq, device="cuda", dtype=torch.int32)
+    sink = torch.zeros(128, device="cuda")
+    lse = torch.zeros((sq, 128), device="cuda")
+    inputs = (q, kv, out, dout, lse, sink, indices)
+    dkv = torch.empty_like(kv, dtype=torch.float32)
+    plan = DSA.SparseAttentionBackward(*inputs, sample_dkv=dkv, sample_topk_length=lengths, softmax_scale=1.0)
+    assert plan.check_support()
+    plan.compile()
+    size = plan.scratch_workspace_bytes()
+    assert 0 < size < dkv.numel() * dkv.element_size()
+    scratch = torch.empty(size, dtype=torch.uint8, device="cuda")
+    dq, dsink = torch.empty_like(q), torch.empty_like(sink)
+    expected = torch.zeros_like(dkv)
+    expected[0, :512] = (pattern + 1 / 256) / 2
+    expected[0, -1] = (1 + 1 / 256) / 4
+    expected[-1] = 2 * expected[0]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        plan.execute(*inputs, dq, dkv, d_sink=dsink, workspace=scratch, topk_length=lengths, softmax_scale=1.0)
+    for sign in (1, -1):
+        if sign == -1:
+            dout.neg_()
+        dkv.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(dkv, sign * expected, rtol=0, atol=0)
+        expected_sink = torch.zeros_like(sink)
+        expected_sink[0] = -sign * 0.75
+        expected_sink[-1] = -sign * 0.75 / 256
+        torch.testing.assert_close(dsink, expected_sink, rtol=0, atol=0)
 
 
 @pytest.mark.L0

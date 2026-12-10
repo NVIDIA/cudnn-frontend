@@ -1429,7 +1429,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
         mdKV: cute.Tensor,
         mdSink: cute.Tensor,
         workspace_LSE_OdO: cute.Tensor,
-        workspace_dKV: cute.Tensor,
+        workspace_dKV: Optional[cute.Tensor],
         softmax_scale: Float32 | float,
         split_count: Int32,
         stream: cuda.CUstream,
@@ -1439,6 +1439,9 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
         # Deterministic plans never split a query across clusters (the interface compiles them with
         # ``split_regime and not deterministic``); their kernel paths rely on it.
         assert not (self.deterministic and split_regime)
+        self.direct_dkv = workspace_dKV is None
+        if cutlass.const_expr(self.direct_dkv):
+            assert mdKV.element_type == Float32 and not self.deterministic and not self.SINGLE_QUERY
         mQ = cute.make_tensor(
             mQ.iterator, cute.make_layout((mQ.shape[1], mQ.shape[2], (mQ.shape[0], 1)), stride=(mQ.stride[1], mQ.stride[2], (mQ.stride[0], 0)))
         )
@@ -1796,7 +1799,10 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                     mdKV_acc, mdKV, sum_odo, scaled_lse, mAttnSink, mdSink, mKV.shape[0], problem_shape[0], stream, active_dkv_shards
                 )
         else:
-            mdKV_acc = cute.make_tensor(cute.recast_ptr(workspace_dKV.iterator, dtype=self.acc_dtype), mdKV.layout)
+            if cutlass.const_expr(self.direct_dkv):
+                mdKV_acc = mdKV
+            else:
+                mdKV_acc = cute.make_tensor(cute.recast_ptr(workspace_dKV.iterator, dtype=self.acc_dtype), mdKV.layout)
             zero_grid_x = (mKV.shape[0] + self.ZERO_ROWS_PER_BLOCK - 1) // self.ZERO_ROWS_PER_BLOCK
             self.zero_init(mdKV_acc, mdSink, mKV.shape[0], cute.size(problem_shape[3][0])).launch(
                 grid=[zero_grid_x, 1, problem_shape[3][1]], block=[self.ZERO_THREADS, 1, 1], stream=stream
@@ -1871,14 +1877,16 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
         self.block_seq = 4 if self.max_topk >= 2048 else 32
         self.num_threads_D_convert = 32
         self.num_threads_seq = 4 if self.max_topk >= 2048 else self.block_seq
-        convert_grid_x = (mKV.shape[0] + self.block_seq - 1) // self.block_seq
+        # Direct FP32 deposits leave only the dSink blocks in the final launch.
+        convert_rows = Int32(0) if cutlass.const_expr(self.direct_dkv) else mKV.shape[0]
+        convert_grid_x = (convert_rows + self.block_seq - 1) // self.block_seq
         if cutlass.const_expr(not self.SINGLE_QUERY and (not self.deterministic)):
             dsink_chunks_per_block = self.num_threads_D_convert * self.num_threads_seq // self.DSINK_THREADS
             fused_grid_x = convert_grid_x + cute.ceil_div(problem_shape[0], self.DSINK_BLOCK_Q * dsink_chunks_per_block)
         else:
             fused_grid_x = convert_grid_x
         if cutlass.const_expr(not self.deterministic):
-            self.convert_dkv(mdKV_acc, mdKV, mKV.shape[0], convert_grid_x, sum_odo, scaled_lse, mAttnSink, mdSink, problem_shape[0]).launch(
+            self.convert_dkv(mdKV_acc, mdKV, convert_rows, convert_grid_x, sum_odo, scaled_lse, mAttnSink, mdSink, problem_shape[0]).launch(
                 grid=[fused_grid_x, 1, problem_shape[3][1]], block=[self.num_threads_D_convert, self.num_threads_seq, 1], stream=stream
             )
 
@@ -1984,7 +1992,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
         wait_state: pipeline.PipelineState,
         release_state: pipeline.PipelineState,
     ):
-        """Drain FP32 TMEM accumulators through paced FP32x4 atomics."""
+        """Drain FP32 TMEM quads into the workspace or directly into output columns."""
         seqlen_kv = cute.size(mdKV_acc, mode=[1])
         dp_idx = rtx % Int32(self.MATH_THREADS_PER_CTA)
         wg_idx = rtx // Int32(self.MATH_THREADS_PER_CTA)
@@ -2041,11 +2049,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                 kv_index = r_topk[i]
                 if kv_index >= Int32(0) and kv_index < seqlen_kv:
                     dkv_row = mdKV_acc[None, kv_index, (0, batch_idx)]
-                    tile_row = cute.flat_divide(dkv_row, (128,))
-                    tile_row_0 = tile_row[None, sub_tile_idx_0]
-                    tile_row_0 = cute.flat_divide(tile_row_0, (4,))
-                    target_frg_0 = tile_row_0[None, dp_idx // 4]
-                    cute.arch.atomic_add(target_frg_0.iterator.llvm_ptr, rdkv_frg_0.load())
+                    self._atomic_add_dkv_quad(dkv_row, sub_tile_idx_0, dp_idx, rdkv_frg_0)
         done_pipeline.consumer_wait(wait_state)
         wait_state.advance()
         cute.copy(tiled_t2r_1, thread_source_1, thread_values_1)
@@ -2073,12 +2077,21 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                 kv_index = r_topk[i]
                 if kv_index >= Int32(0) and kv_index < seqlen_kv:
                     dkv_row = mdKV_acc[None, kv_index, (0, batch_idx)]
-                    tile_row = cute.flat_divide(dkv_row, (128,))
-                    tile_row_1 = tile_row[None, sub_tile_idx_1]
-                    tile_row_1 = cute.flat_divide(tile_row_1, (4,))
-                    target_frg_1 = tile_row_1[None, dp_idx // 4]
-                    cute.arch.atomic_add(target_frg_1.iterator.llvm_ptr, rdkv_frg_1.load())
+                    self._atomic_add_dkv_quad(dkv_row, sub_tile_idx_1, dp_idx, rdkv_frg_1)
         return (wait_state, release_state)
+
+    @cute.jit
+    def _atomic_add_dkv_quad(self, row, panel, dp_idx, values):
+        vector = dp_idx // Int32(4)
+        if cutlass.const_expr(self.direct_dkv):
+            # The TMEM quad holds columns eight apart. Undo the same 32-column
+            # permutation as convert_dkv, directly at the global atomic address.
+            column = panel * Int32(128) + (vector // 8) * 32 + ((vector % 8) // 4) * 4 + vector % 4
+            for j in cutlass.range_constexpr(4):
+                cute.arch.atomic_add((row.iterator + column + Int32(8 * j)).llvm_ptr, values[j])
+        else:
+            target = row.iterator + panel * Int32(128) + vector * Int32(4)
+            cute.arch.atomic_add(target.llvm_ptr, values.load())
 
     @cute.jit
     def _deposit_rank_panel(self, values: cute.Tensor, r_dest: cute.Tensor, r_dense: cute.Tensor, mRows: cute.Tensor, dimension_panel: Int32, dp_idx: Int32):
@@ -2720,7 +2733,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
 
     @cute.kernel
     def zero_init(self, mdKV_acc: cute.Tensor, mdSink: cute.Tensor, seqlen_kv: Int32, num_heads: Int32):
-        """Clear the call-local FP32 dKV workspace and dSink accumulator.
+        """Clear the selected FP32 dKV accumulator and dSink.
 
         Each block clears ``ZERO_ROWS_PER_BLOCK`` KV rows with coalesced
         four-byte stores. Block 0 also clears dSink before its atomic reduction.

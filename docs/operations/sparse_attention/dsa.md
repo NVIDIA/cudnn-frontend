@@ -386,9 +386,12 @@ launches do not change the two-CTA topology of the core computation.
 
 The H128/D576 specialization applies the same two-CTA topology to the MLA
 layout (`head_dim = 576`, `head_dim_v = 512`). Its compiled sequence
-with `deterministic=False` initializes the FP32 dKV workspace and the dSink output
-on the launch stream, then accumulates dKV in the workspace. A helper kernel
-writes BF16 by default or writes FP32 directly into a caller-supplied FP32 `dkv`.
+with `deterministic=False` normally accumulates into an FP32 workspace. A
+helper writes BF16 by default or FP32 into a caller-supplied FP32 `dkv`.
+For FP32 output with Top-K 128, multiple queries, and at least 64 KV rows per
+query, the main kernel accumulates directly into the caller’s output. Only
+the LSE/OdO statistics need scratch space. Both paths clear the accumulator
+and dSink on the launch stream before use.
 Short query batches split each query's top-k range across otherwise idle
 two-SM clusters. The plan fixes the split count at compile time.
 

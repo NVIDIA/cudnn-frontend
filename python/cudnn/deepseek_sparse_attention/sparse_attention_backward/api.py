@@ -493,6 +493,9 @@ class SparseAttentionBackward(APIBase):
                     rank_rounds,
                     _iface_d576._odo_precompute(*rank_args),
                     self._dkv_dtype,
+                    _iface_d576._direct_dkv(
+                        self.q_desc.shape[0], self.kv_desc.shape[0], self.q_desc.shape[1], self.topk_idxs_desc.shape[1], self.deterministic, self._dkv_dtype
+                    ),
                 )
             return
         if self.deterministic and self._device_major == 10:
@@ -581,9 +584,10 @@ class SparseAttentionBackward(APIBase):
         128-bit selection bitmaps per KV row and query wave. An explicit
         logical cluster size 4, 8, 16, 32, or 64 instead uses 32, 16, 8, 4, or
         2 FP32 planes respectively, followed by packed relay-mask rows. The
-        returned size is authoritative for this plan; ``execute()`` accepts a
-        larger contiguous uint8 buffer on the plan device but never allocates
-        one.
+        ordinary H128/D576 two-CTA plan with direct FP32 deposits needs only
+        the LSE/OdO statistics workspace. The returned size is authoritative
+        for this plan. ``execute()`` accepts a larger contiguous uint8 buffer on
+        the plan device but never allocates one.
         """
         self._ensure_support_checked()
         major, _ = device_capability(self.q_desc.device)
@@ -612,6 +616,10 @@ class SparseAttentionBackward(APIBase):
             launch_pairs = _iface_d576._deterministic_compact_slots(
                 torch.cuda.get_device_properties(self.q_desc.device).multi_processor_count,
                 _iface_d576._rank_shard_rounds(total_s_kv, self.topk_idxs_desc.shape[1], self.deterministic, self.q_desc.shape[1], self._dkv_mode),
+            )
+        if self._backend in _iface_d576.BACKENDS:
+            return _iface_d576._workspace_bytes(
+                total_s_q, total_s_kv, self.deterministic, num_heads, self.topk_idxs_desc.shape[1], launch_pairs, self._dkv_mode, self._dkv_dtype
             )
         return _iface_sm100.flash_attn_bwd_sm100_workspace_size(
             total_s_q,
