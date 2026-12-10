@@ -849,6 +849,38 @@ def test_swap_ab_odd_group_offers_only_buildable_plans(window, monkeypatch):
 
 
 @pytest.mark.L0
+def test_decode_pack_form_follows_sm_count_not_bits(monkeypatch):
+    """GQA 12/2: a group of 6 does not divide the 128-row tile. A windowed D128 decode below one wave (B x H_KV < SM
+    count) compiles its divisor PackGQA form, at or above one wave the whole-group form. Which form runs follows the SM
+    count the adapter reads; both store the THD rows' bytes under every plan."""
+    if _SM not in (100, 103):
+        pytest.skip("the divisor PackGQA decode form is SM100 / SM103")
+    from cudnn.sdpa import graph_analyzer
+    from cudnn.sdpa.fwd import api_dsl
+
+    monkeypatch.setitem(globals(), "H_Q", 12)
+    dtype, d, window = torch.bfloat16, 128, 93
+    reqs = _problem(dtype, d)
+    reference = _thd(reqs, _full(reqs), d, dtype, window=window).launch()
+    forms = set()
+    original = api_dsl.SdpaFwdDslSm100._decode_tile_pack_g_divisor
+
+    def spy(self, *args, **kwargs):
+        divisor = original(self, *args, **kwargs)
+        forms.add(divisor)
+        return divisor
+
+    monkeypatch.setattr(api_dsl.SdpaFwdDslSm100, "_decode_tile_pack_g_divisor", spy)
+    for sm_count in (1, 1000):
+        for module in (graph_analyzer, api_dsl):
+            monkeypatch.setattr(module, "_device_sm_count", lambda *_, n=sm_count: n)
+        run = _dense(reqs, _paged_decode(reqs), d, dtype, window=window, page=64)
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"SM count {sm_count}, plan {run.g.get_plan_name_at_index(plan)}")
+    assert forms == {True, False}, forms
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(_SM != 90, reason="the SM90 three-WG producer's cp.async page gather")
 @pytest.mark.parametrize("d", [128, 256])
 def test_sm90_page_gather_under_warm_stress(d):
