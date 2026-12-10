@@ -19,11 +19,11 @@ pytestmark = pytest.mark.L0
     [(72, 264, False, torch.bfloat16), (128, 8192, True, torch.bfloat16), (72, 264, True, torch.float32), (128, 8192, True, torch.float32)],
     ids=["kfold-tail", "four-chunks-bias", "kfold-tail-bias-fp32", "four-chunks-bias-fp32"],
 )
-def test_batch_invariant_rows_and_replays(gemm_device, n, k, biased, out_dtype):
-    rng = torch.Generator(device=gemm_device).manual_seed(981)
-    x = torch.randn((135, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
-    b = (torch.randn((n, k), device=gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5).T
-    bias = torch.randn((1, n), device=gemm_device, dtype=torch.bfloat16, generator=rng) if biased else None
+def test_batch_invariant_rows_and_replays(bf16_gemm_device, n, k, biased, out_dtype):
+    rng = torch.Generator(device=bf16_gemm_device).manual_seed(981)
+    x = torch.randn((135, k), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng)
+    b = (torch.randn((n, k), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5).T
+    bias = torch.randn((1, n), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng) if biased else None
     out = assert_replays(build_matmul(x, b, bias, out_dtype))["out"]
     assert out.dtype == out_dtype
     ref = x.double() @ b.double()
@@ -41,13 +41,13 @@ def test_batch_invariant_rows_and_replays(gemm_device, n, k, biased, out_dtype):
 
 
 @pytest.mark.parametrize("n,k", [(64, 2048), (128, 4096), (256, 7168)], ids=["experts64", "experts128", "experts256"])
-def test_batch_invariant_fp32_router_logits(gemm_device, n, k):
+def test_batch_invariant_fp32_router_logits(bf16_gemm_device, n, k):
     """Router GEMM: tokens x hidden against an (experts, hidden) weight, FP32 logits.
 
     The three weights take two, two and four K chunks."""
-    rng = torch.Generator(device=gemm_device).manual_seed(4242)
-    x = torch.randn((1000, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
-    w = torch.randn((n, k), device=gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5
+    rng = torch.Generator(device=bf16_gemm_device).manual_seed(4242)
+    x = torch.randn((1000, k), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng)
+    w = torch.randn((n, k), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5
     logits = assert_replays(build_matmul(x, w.T, out_dtype=torch.float32))["out"]
     ref = x.double() @ w.double().T
     torch.testing.assert_close(logits.double(), ref, atol=1e-4, rtol=1e-4)
@@ -146,10 +146,10 @@ def test_batch_invariant_forward_with_native_cudnn_linear_backward(gemm_device):
 
 
 @pytest.mark.parametrize("n,k", [(64, 120), (16, 1024)], ids=["kfold", "kchunk"])
-def test_batch_invariant_forward_golden(gemm_device, n, k):
+def test_batch_invariant_forward_golden(bf16_gemm_device, n, k):
     # Exact dyadic values make the reference independent of the reference GEMM's reduction order.
     rng = torch.Generator().manual_seed(43)
-    a, b, bias = [(torch.randint(-8, 9, shape, generator=rng).to(device=gemm_device, dtype=torch.bfloat16) / 8) for shape in ((5, k), (k, n), (1, n))]
+    a, b, bias = [(torch.randint(-8, 9, shape, generator=rng).to(device=bf16_gemm_device, dtype=torch.bfloat16) / 8) for shape in ((5, k), (k, n), (1, n))]
     output = assert_replays(build_matmul(a, b, bias), repeats=2)
     expected = (a.double() @ b.double() + bias.double()).bfloat16()
     assert_bitwise(output, {"out": expected})
@@ -159,8 +159,8 @@ def test_batch_invariant_forward_golden(gemm_device, n, k):
 
 
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
-def test_batch_invariant_note_rejects_fp16_matmul(gemm_device, out_dtype):
-    a = torch.ones((1, 32, 128), device=gemm_device, dtype=torch.float16)
-    b = torch.ones((1, 128, 64), device=gemm_device, dtype=torch.float16)
+def test_batch_invariant_note_rejects_fp16_matmul(bf16_gemm_device, out_dtype):
+    a = torch.ones((1, 32, 128), device=bf16_gemm_device, dtype=torch.float16)
+    b = torch.ones((1, 128, 64), device=bf16_gemm_device, dtype=torch.float16)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         build_matmul(a, b, out_dtype=out_dtype)

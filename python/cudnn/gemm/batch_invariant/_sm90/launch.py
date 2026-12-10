@@ -14,6 +14,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64
 
+OUT_DTYPES = {"bf16": BFloat16, "f32": Float32}
+
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.device import device_context
 
@@ -29,8 +31,8 @@ class Tile:
 
 
 class _Gemm90:
-    def __init__(self, b_major, chunks, biased, out_fp32, tile, max_active_clusters):
-        self.b_major, self.chunks, self.biased, self.out_fp32 = b_major, chunks, biased, out_fp32
+    def __init__(self, b_major, chunks, biased, out_fmt, tile, max_active_clusters):
+        self.b_major, self.chunks, self.biased, self.out_dtype = b_major, chunks, biased, OUT_DTYPES[out_fmt]
         # the partial-sum workspace carries a split class, and also a biased unsplit one (the fold adds the bias and converts)
         self.via_workspace = chunks > 1 or biased
         self.max_active_clusters = max_active_clusters
@@ -79,7 +81,7 @@ class _Gemm90:
             )
             self.body(w, x, partials_t, self.max_active_clusters, stream)
             out = cute.make_tensor(
-                cute.make_ptr(BFloat16, out_addr, cute.AddressSpace.gmem, assumed_align=16),
+                cute.make_ptr(self.out_dtype, out_addr, cute.AddressSpace.gmem, assumed_align=16),
                 cute.make_layout((m, n, 1), stride=(n_stride, 1, 0)),
             )
             bias = None
@@ -88,7 +90,7 @@ class _Gemm90:
             reduce_partials(chunks, partials, out, None, None, bias, stream)
         else:
             out = cute.make_tensor(
-                cute.make_ptr(BFloat16, out_addr, cute.AddressSpace.gmem, assumed_align=16),
+                cute.make_ptr(self.out_dtype, out_addr, cute.AddressSpace.gmem, assumed_align=16),
                 cute.make_layout((n, m, 1), stride=(1, n_stride, 0)),
             )
             self.body(w, x, out, self.max_active_clusters, stream)
@@ -100,12 +102,13 @@ class Compiled:
     args: tuple
     workspace_bytes: int
 
-    def execute(self, w, x, out, bias, workspace, stream):
+    def execute(self, x, w, out, bias, workspace, stream):
+        # the engine's order: tokens (graph A) then the weight (graph B); the kernel takes the weight first
         self.launch(w, x, out, bias or 0, workspace or 0, *self.args, cuda.CUstream(stream))
 
 
-def build(m, n, k, lda, b_major, bias, chunks, tile, max_active_clusters, device):
-    gemm = _Gemm90(b_major, chunks, bias, False, tile, max_active_clusters)
+def build(m, n, k, lda, b_major, bias, chunks, tile, max_active_clusters, device, out_fmt="bf16"):
+    gemm = _Gemm90(b_major, chunks, bias, out_fmt, tile, max_active_clusters)
     with device_context(device):
         launch = compile_cached(
             gemm,
@@ -115,7 +118,7 @@ def build(m, n, k, lda, b_major, bias, chunks, tile, max_active_clusters, device
             Int32(0),
             Int64(0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
-            cache_key=f"batch_invariant_sm90_bf16_v1_{b_major}_{chunks}_{int(bias)}_{tile}_{max_active_clusters}",
+            cache_key=f"batch_invariant_sm90_bf16_v1_{b_major}_{chunks}_{int(bias)}_{tile}_{max_active_clusters}_{out_fmt}",
             symbol="batch_invariant_gemm_sm90_bf16",
             options="--enable-tvm-ffi",
         )
