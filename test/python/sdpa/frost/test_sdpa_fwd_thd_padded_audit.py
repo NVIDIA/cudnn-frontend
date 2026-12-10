@@ -164,17 +164,13 @@ def test_heuristic_plans_serve_padded_thd_or_decline(monkeypatch, d, h, hkv, sta
     assert served, f"no plan served the padded layout; declines: {declined}"
 
 
-@pytest.mark.L0
-@pytest.mark.parametrize("pack", [0, 1])
-def test_d64_multi_q_serves_prefix_and_padded_offsets(monkeypatch, pack):
-    """The D64 multi-Q leg, packed or not, serves offsets bound to the cu_seq_len tensors themselves (the packed
-    prefixes) and separate offset tensors that pad the layout."""
+def _pin_d64_multi_q(monkeypatch, knobs):
+    """Serve the D=64 graph from ``sdpa_fwd_sm100_d128_multi_q`` under ``knobs`` (SM100 / SM103 only)."""
     from frost_test_utils import _SM
 
     if _SM not in (100, 103):
         pytest.skip("the D64 multi-Q leg is SM100 / SM103")
     monkeypatch.setattr(padded, "_D", 64)
-    knobs = {cudnn.knob_type.TILE_CGA_M: 2, cudnn.knob_type.SPLIT_KV: 1, cudnn.knob_type.PACK_GQA: pack}
 
     def pin(graph, _name):
         from cudnn.engines.manifest import family_for
@@ -184,6 +180,14 @@ def test_d64_multi_q_serves_prefix_and_padded_offsets(monkeypatch, pack):
 
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     monkeypatch.setattr(padded, "_select_engine", pin)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("pack", [0, 1])
+def test_d64_multi_q_serves_prefix_and_padded_offsets(monkeypatch, pack):
+    """The D64 multi-Q leg, packed or not, serves offsets bound to the cu_seq_len tensors themselves (the packed
+    prefixes) and separate offset tensors that pad the layout."""
+    _pin_d64_multi_q(monkeypatch, {cudnn.knob_type.TILE_CGA_M: 2, cudnn.knob_type.SPLIT_KV: 1, cudnn.knob_type.PACK_GQA: pack})
     lens_q, lens_kv = [130, 67], [130, 67]
     zero = {p: [0, 0] for p in _PADS}
     packed, stor, geom, _ = padded._run_padded_full(
@@ -193,3 +197,23 @@ def test_d64_multi_q_serves_prefix_and_padded_offsets(monkeypatch, pack):
     pads = {p: [3, 5] for p in _PADS}
     packed, stor, geom, _ = padded._run_padded_full(lens_q, lens_kv, pads, h_q=4, h_kv=2, dtype=torch.bfloat16, mask="causal", stats="token_major")
     padded._check(lens_q, lens_kv, packed, stor, geom, "causal", stats="token_major")
+
+
+@pytest.mark.L0
+def test_prefix_only_leg_declines_separate_offsets(monkeypatch):
+    """A leg lowered without per-port origins serves offsets bound to the cu_seq_len tensors themselves, and declines at
+    plan build when the graph binds separate offset tensors. No served SM100 leg lacks origins, so the D64 multi-Q leg
+    stands in with its device left out of the origin-lowering set."""
+    from cudnn.sdpa.fwd import engines as fwd_engines
+
+    _pin_d64_multi_q(monkeypatch, {cudnn.knob_type.TILE_CGA_M: 2, cudnn.knob_type.SPLIT_KV: 1, cudnn.knob_type.PACK_GQA: 0})
+    monkeypatch.setattr(fwd_engines, "_THD_ORIGIN_CCS", ())
+    lens_q, lens_kv = [130, 67], [130, 67]
+    zero = {p: [0, 0] for p in _PADS}
+    packed, stor, geom, _ = padded._run_padded_full(
+        lens_q, lens_kv, zero, h_q=4, h_kv=2, dtype=torch.bfloat16, mask="causal", stats="token_major", cu_offsets=True
+    )
+    padded._check(lens_q, lens_kv, packed, stor, geom, "causal", stats="token_major")
+    pads = {p: [3, 5] for p in _PADS}
+    with pytest.raises(_DECLINES, match="ragged offsets"):
+        padded._run_padded_full(lens_q, lens_kv, pads, h_q=4, h_kv=2, dtype=torch.bfloat16, mask="causal", stats="token_major")
