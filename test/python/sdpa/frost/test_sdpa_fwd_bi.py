@@ -177,12 +177,25 @@ class _Run:
         return self.rows()
 
     def rows(self):
-        """A snapshot: the rows are copies, so a later launch into the same buffers cannot change a saved reference."""
-        result = {}
+        """A snapshot: the rows are copies, so a later launch into the same buffers cannot change a saved reference. A
+        (request, token) a duplicated segment repeats maps to its first copy; the later copies are in ``.repeats``."""
+        result = _Rows()
         for i, (r, q_lo, kv_len) in enumerate(self.segments):
             for j in range(kv_len - q_lo):
-                result[(r, q_lo + j)] = tuple(t.clone() for t in self.out["row"](i, j))
+                row = tuple(t.clone() for t in self.out["row"](i, j))
+                if (r, q_lo + j) in result:
+                    result.repeats.append(((r, q_lo + j), row))
+                else:
+                    result[(r, q_lo + j)] = row
         return result
+
+
+class _Rows(dict):
+    """(request, token) -> (O, Stats), plus ``repeats``: the (key, row) pairs of every later copy of a duplicated row."""
+
+    def __init__(self):
+        super().__init__()
+        self.repeats = []
 
 
 def _starts(lens, gap):
@@ -376,7 +389,7 @@ def _bits(t):
 
 def _assert_rows_equal(reference, rows, label):
     assert rows, label
-    for key, (o, st) in rows.items():
+    for key, (o, st) in [*rows.items(), *getattr(rows, "repeats", [])]:
         ref_o, ref_st = reference[key]
         assert torch.equal(_bits(o), _bits(ref_o)), f"{label}: O bits differ at (request, token) {key}"
         assert torch.equal(_bits(st), _bits(ref_st)), f"{label}: Stats bits differ at (request, token) {key}"
@@ -643,6 +656,45 @@ def test_batch_composition_plans_and_replay(kv_dtype):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("h_q, h_kv", [(8, 8), (8, 1)], ids=["mha", "mqa"])
+def test_group_size_keeps_the_bits(h_q, h_kv, monkeypatch):
+    """Packing and split-unit counts follow the GQA group; at G = 1 (MHA) and G = H_Q (MQA) every plan, batch order,
+    sub-batch and the paged decode steps store the reference layout's rows."""
+    monkeypatch.setitem(globals(), "H_Q", h_q)
+    monkeypatch.setitem(globals(), "H_KV", h_kv)
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    base = _layout()(reqs, _full(reqs), d, dtype)
+    reference = base.launch()
+    for plan in base.plans:
+        _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
+    for order in ([3, 0, 2, 1], [1], [0, 0, 2]):
+        segments = [(r, 0, reqs[r][0].shape[0]) for r in order]
+        _assert_rows_equal(reference, _layout()(reqs, segments, d, dtype).launch(), f"batch order {order}")
+    decode = _dense(reqs, _paged_decode(reqs), d, dtype, page=64)
+    for plan in decode.plans:
+        _assert_rows_equal(reference, decode.launch(plan), f"paged decode, plan {decode.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+def test_empty_sequences_leave_the_other_rows():
+    """A request with no query rows (its K/V present, or none at all) contributes no rows and leaves every other row's
+    bytes, in the reference layout and in paged decode, under every plan."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    reference = _layout()(reqs, _full(reqs), d, dtype).launch()
+    n0 = reqs[0][0].shape[0]
+    batches = {
+        "layout": (_layout(), [(2, 64, 64), (0, 0, n0), (3, 0, 0), (1, 0, 517)], {}),
+        "paged decode": (_dense, [(0, n0 - 1, n0), (2, 64, 64), (1, 516, 517), (3, 0, 0)], dict(page=64)),
+    }
+    for name, (layout, segments, kw) in batches.items():
+        run = layout(reqs, segments, d, dtype, **kw)
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{name}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("d", [64, 256])
 def test_decode_head_dims_every_plan(d):
     """Paged decode keeps each row's bits across every offered plan (fused and split), batch order, sub-batches and
@@ -846,6 +898,34 @@ def test_swap_ab_odd_group_offers_only_buildable_plans(window, monkeypatch):
     assert any(run.g.get_plan_name_at_index(plan).startswith("sdpa_fwd_sm100_bi_swap") for plan in run.plans)
     for plan in run.plans:
         _assert_rows_equal(reference, run.launch(plan), f"plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+def test_decode_pack_form_follows_sm_count_not_bits(monkeypatch):
+    """GQA 12/2: a group of 6 does not divide the 128-row tile. A windowed D128 decode below one wave (B x H_KV < SM
+    count) compiles its divisor PackGQA form, at or above one wave the whole-group form. Which form runs follows the SM
+    count the adapter reads; both store the THD rows' bytes under every plan."""
+    if _SM not in (100, 103):
+        pytest.skip("the divisor PackGQA decode form is SM100 / SM103")
+    from cudnn.sdpa import graph_analyzer
+    from cudnn.sdpa.fwd import api_dsl
+
+    monkeypatch.setitem(globals(), "H_Q", 12)
+    dtype, d, window = torch.bfloat16, 128, 93
+    reqs = _problem(dtype, d)
+    reference = _thd(reqs, _full(reqs), d, dtype, window=window).launch()
+    original = api_dsl.decode_tile_packs_whole
+    whole = {}
+    for sm_count in (1, 1000):
+        for module in (graph_analyzer, api_dsl):
+            monkeypatch.setattr(module, "_device_sm_count", lambda *_, n=sm_count: n)
+        seen = whole.setdefault(sm_count, set())
+        monkeypatch.setattr(api_dsl, "decode_tile_packs_whole", lambda *a, seen=seen: seen.add(original(*a)) or original(*a))
+        run = _dense(reqs, _paged_decode(reqs), d, dtype, window=window, page=64)
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"SM count {sm_count}, plan {run.g.get_plan_name_at_index(plan)}")
+    # Six decode rows over two KV heads: one wave of 12 CTAs or more packs whole, a wider part the divisor form.
+    assert whole == {1: {True}, 1000: {False}}, whole
 
 
 @pytest.mark.L0
@@ -1345,6 +1425,44 @@ def test_d128_placement_keeps_uniform_lengths():
         run.launch(plan)
         assert not out["o"][0].isnan().any() and not out["stats"][0].isnan().any()
         assert not out["o"][1, :, :130].isnan().any() and not out["stats"][1, :, :130].isnan().any()
+
+
+def _uniform(reqs, segments, d, dtype, causal=True):
+    """Equal-length segments as one dense, unpadded graph (no sequence lengths): the form the D128 placement serves."""
+    g, vp = _graph(dtype), {}
+    q = torch.stack([reqs[r][0][lo:kv] for r, lo, kv in segments]).transpose(1, 2).contiguous()
+    k, v = (torch.stack([reqs[r][i][:kv] for r, _, kv in segments]).transpose(1, 2).contiguous() for i in (1, 2))
+    qi, ki, vi = (g.tensor_like(x) for x in (q, k, v))
+    vp.update({qi: q, ki: k, vi: v})
+    o, st = g.sdpa(q=qi, k=ki, v=vi, generate_stats=True, attn_scale=1.0 / math.sqrt(d), use_causal_mask_bottom_right=causal)
+    b, n = q.shape[0], q.shape[2]
+    out = {"o": torch.empty_like(q), "stats": torch.empty(b, H_Q, n, 1, dtype=torch.float32, device="cuda")}
+    o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
+    st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
+    vp[o], vp[st] = out["o"], out["stats"]
+    out["row"] = lambda i, j: (out["o"][i, :, j], out["stats"][i, :, j, 0])
+    return _Run(g, vp, out, segments, _plans(g))
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM != 90, reason="the D128 body placement belongs to the SM90 class")
+@pytest.mark.parametrize("case", ["non_causal", "chunk", "batch_of_two"])
+def test_d128_placement_shapes(case):
+    """The D128 placement off the B = 1 causal full prefill: non-causal, a chunk of queries over a longer K/V, and two
+    equal-length requests in one graph each get a 128 x 128 plan, and every plan stores the THD rows' bytes."""
+    dtype, d = torch.bfloat16, 128
+    lengths, segments, causal = {
+        "non_causal": ((1100,), [(0, 0, 1100)], False),
+        "chunk": ((1100,), [(0, 700, 1100)], True),
+        "batch_of_two": ((640, 640), [(1, 0, 640), (0, 0, 640)], True),
+    }[case]
+    reqs = _problem(dtype, d, lengths=lengths)
+    reference = _thd(reqs, _full(reqs), d, dtype, causal=causal).launch()
+    run = _uniform(reqs, segments, d, dtype, causal=causal)
+    tiles = [run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_M) for plan in run.plans]
+    assert 128 in tiles, tiles
+    for plan in run.plans:
+        _assert_rows_equal(reference, run.launch(plan), f"{case}, plan {run.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L0
