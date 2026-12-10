@@ -4732,6 +4732,15 @@ def test_DSA_sparse_attention_backward_fp32_dkv_writeback(dim, heads, topk, poli
     default = DSA.sparse_attention_backward_wrapper(*args, **kwargs)["dkv"]
     torch.testing.assert_close(default, expected.to(dtype), rtol=0, atol=0)
 
+    if policy == "adaptive_pair":
+        # Rebind each dtype to a contiguous view at a one-element offset.
+        for output_dtype in (dtype, torch.float32):
+            storage = torch.full((expected.numel() + 2,), -99, dtype=output_dtype, device="cuda")
+            dst = storage[1:-1].view_as(kv)
+            DSA.sparse_attention_backward_wrapper(*args, dkv=dst, **kwargs)
+            torch.testing.assert_close(dst, expected.to(output_dtype), rtol=0, atol=0)
+            assert storage[0].item() == storage[-1].item() == -99
+
     def run():
         dst = torch.full_like(expected, float("nan"))
         if deterministic:

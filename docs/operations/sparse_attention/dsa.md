@@ -877,7 +877,8 @@ For D512 and D576 inputs on SM100-family GPUs, pass
 gradient directly in FP32 across the supported head counts and Top-K widths.
 Omitting `dkv` returns the KV dtype (BF16 for BF16 inputs). For prepared execution,
 pass the FP32 buffer as `sample_dkv` at construction and bind an FP32 output
-with the same shape as KV on each execution.
+with the same shape as KV on each execution. The dedicated H96/H128 D576
+two-CTA plans require 16-byte-aligned dKV buffers for both output dtypes.
 
 ### 3. Indexer Forward (score-only)
 

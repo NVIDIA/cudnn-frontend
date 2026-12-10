@@ -203,7 +203,7 @@ def _validate_execute(plan, q, kv, out, dout, lse, sink, indices, lengths, dq, d
         ("attn_sink", sink, (plan.heads,), torch.float32, 16),
         ("topk_idxs", indices, (plan.total_q, plan.max_topk), torch.int32, 16),
         ("dq", dq, (plan.total_q, plan.heads, plan.dim), torch.bfloat16, 16),
-        ("dkv", dkv, (plan.total_kv, plan.dim), plan.dkv_dtype, 16),
+        ("dkv", dkv, (plan.total_kv, plan.dim), plan.dkv_dtype, plan.dkv_dtype.itemsize),
         ("d_sink", d_sink, (plan.heads,), torch.float32, 16),
     )
     if plan.has_topk_length:
@@ -250,7 +250,7 @@ def _compile_artifacts(device_capability, heads: int, dim: int, max_topk: int, h
     sq, skv, pair_count = cute.sym_int(), cute.sym_int(), cute.sym_int()
     q = _fake(dtype, (sq, heads, dim))
     kv = _fake(dtype, (skv, dim))
-    dkv = _fake(cutlass.Float32 if dkv_dtype == torch.float32 else dtype, (skv, dim))
+    dkv = _fake(cutlass.Float32 if dkv_dtype == torch.float32 else dtype, (skv, dim), alignment=dkv_dtype.itemsize)
     out = _fake(dtype, (sq, heads, 512))
     lse = _fake(cutlass.Float32, (sq, heads), alignment=8)
     sink = _fake(cutlass.Float32, (heads,))
