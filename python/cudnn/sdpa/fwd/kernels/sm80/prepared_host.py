@@ -528,8 +528,9 @@ def compile_thd_host(
     max_skv=0,
     ragged_geometry=None,
     origin_batch_strides=(None, None, None, None, None),
+    gpu_arch="sm_80",
 ):
-    """One pointer artifact per immutable flavor/head/mask contract."""
+    """One pointer artifact per immutable flavor/head/mask contract; ``gpu_arch`` None compiles for the device's own target."""
     p = module.PARAMS
     dimensions = (p.d_qk, p.d_v) if dimensions is None else tuple(dimensions)
     dtype = cutlass.BFloat16 if p.io_bf16 else cutlass.Float16
@@ -600,7 +601,7 @@ def compile_thd_host(
         dimensions,
         driver.CUstream(0),
         *extra,
-        options="--enable-tvm-ffi --gpu-arch=sm_80",
+        options="--enable-tvm-ffi" + (f" --gpu-arch={gpu_arch}" if gpu_arch else ""),
         cache_key=key,
         symbol="frost_sdpa_fwd_thd",
     )

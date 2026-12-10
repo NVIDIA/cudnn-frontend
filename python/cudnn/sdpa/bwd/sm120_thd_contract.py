@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Declaration bounds shared by graph and standalone SM120 packed backward."""
 
-from .d128_contract import validate_accumulation_scale
+from .d128_contract import validate_signed_scale
 
 
 def native_head_dims(d_qk, d_v):
@@ -47,8 +47,8 @@ def knob_mismatch(facts, requested):
 
 
 def validate_bounds(batch, heads, kv_heads, sq, skv, d_qk, d_v, cap_q, cap_kv, scale):
-    if not (0 < d_v <= d_qk <= 256) or d_qk % 8 or d_v % 8:
-        raise ValueError("SM120 THD backward requires eight-aligned 0 < D_V <= D_QK <= 256")
+    if not (0 < d_qk <= 256 and 0 < d_v <= 256) or d_qk % 8 or d_v % 8:
+        raise ValueError("SM120 THD backward requires eight-aligned D_QK and D_V in (0, 256]")
     if kv_heads <= 0 or heads % kv_heads:
         raise ValueError("SM120 THD backward requires H_Q divisible by positive H_KV")
     if not (0 < batch <= 65535 and 0 < heads <= 65535):
@@ -69,7 +69,7 @@ def validate_bounds(batch, heads, kv_heads, sq, skv, d_qk, d_v, cap_q, cap_kv, s
     # physical addressing itself retains each port's Int64 strides/origins.
     if max(cap_q, cap_kv) * heads * max(native_head_dims(d_qk, d_v)) >= 2**31:
         raise ValueError("SM120 THD backward packed capacity exceeds the Int32 element launch range")
-    validate_accumulation_scale(d_qk**-0.5 if scale is None else scale)
+    validate_signed_scale(d_qk**-0.5 if scale is None else scale)
 
 
 def graph_mismatch(facts, version):
@@ -85,7 +85,6 @@ def graph_mismatch(facts, version):
         return "SM120 THD backward requires cc 12.0 or 12.1"
     for enabled, label in (
         (facts.deterministic, "deterministic"),
-        (facts.window_left is not None or facts.right_band_widening, "window"),
         (facts.has_sink or facts.has_dsink, "sink / dSink"),
     ):
         if enabled:

@@ -42,11 +42,11 @@ def test_frost_thd_sm120_admission(packing, dtype):
     [
         ({"d_qk": 257, "d_v": 128}, "8"),
         ({"d_qk": 127, "d_v": 120}, "8"),
+        ({"d_qk": 64, "d_v": 264}, "256"),
         ({"deterministic": True}, "deterministic"),
-        ({"window_left": 64}, "window"),
         ({"has_sink": True}, "sink"),
-        ({"scale": -0.1}, "positive"),
-        ({"scale": float("inf")}, "positive"),
+        ({"scale": float("inf")}, "finite"),
+        ({"scale": float("nan")}, "finite"),
         ({"max_total_seq_len_q": None}, "positive"),
         ({"b": 65536}, "grid"),
         ({"s_kv": 2**31 - 63}, "rounding"),
@@ -54,6 +54,15 @@ def test_frost_thd_sm120_admission(packing, dtype):
 )
 def test_frost_thd_sm120_declines_outside_scope(overrides, token):
     assert token.lower() in reason(**overrides).lower()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"d_qk": 64, "d_v": 128}, {"d_qk": 8, "d_v": 256}, {"window_left": 64}, {"window_left": 64, "right_band_widening": True}, {"scale": -0.1}, {"scale": 0.0}],
+    ids=["d64x128", "d8x256", "left-window", "widened-right-band", "negative-scale", "zero-scale"],
+)
+def test_frost_thd_sm120_serves_head_pairs_windows_and_scale_signs(overrides):
+    assert reason(**overrides) is None
 
 
 @pytest.mark.parametrize("device_cc", [(12, 0), (12, 1)])
@@ -68,6 +77,19 @@ def test_frost_dense_sm120_eligibility_unchanged():
     assert engines.mismatch(next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_bwd_sm120_f16_fused").capabilities, dense) is None
     row = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_bwd_sm120")
     assert engines.mismatch(row.capabilities, dense) == "this graph is owned by the explicit implementation engine sdpa_bwd_sm120_f16_fused"
+
+
+@pytest.mark.parametrize("dims,served", [((64, 128), True), ((8, 256), True), ((128, 192), True), ((64, 264), False), ((320, 384), False)])
+def test_frost_dense_sm120_value_head_wider_than_query_head(dims, served):
+    dense = facts(device_cc=(12, 0), thd=False, padded=False, d_qk=dims[0], d_v=dims[1], h_kv=1)
+    owner = "sdpa_bwd_sm120_f16_fused" if dims[0] <= 256 else "sdpa_bwd_sm120_f16_two_subgroup"
+    assert (engines.mismatch(next(s for s in engines.ENGINE_SPECS if s.name == owner).capabilities, dense) is None) == served
+
+
+@pytest.mark.parametrize("d", [64, 256])
+def test_frost_dense_sm120_serves_zero_scale(d):
+    dense = facts(device_cc=(12, 0), thd=False, padded=False, d_qk=d, d_v=d, h_kv=1, scale=0.0)
+    assert engines.mismatch(next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_bwd_sm120_f16_fused").capabilities, dense) is None
 
 
 @pytest.mark.parametrize("tile_m,tile_n,accepted", [(64, 64, True), (32, 32, True), (64, 32, True), (None, None, True), (32, 64, False), (64, 128, False)])
@@ -118,7 +140,7 @@ def test_frost_thd_sm120_q_envelope_launch_boundary(batch):
 
 
 @pytest.mark.parametrize("thd", [False, True])
-@pytest.mark.parametrize("dims", [(264, 8), (504, 248), (512, 512)])
+@pytest.mark.parametrize("dims", [(264, 8), (504, 248), (512, 512), (576, 512)])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_wide_native_row_and_knobs(thd, dims, deterministic):
     from cudnn.sdpa.bwd.heuristics import default_knobs
@@ -134,7 +156,16 @@ def test_wide_native_row_and_knobs(thd, dims, deterministic):
 
 
 @pytest.mark.parametrize(
-    "overrides,token", [({"d_qk": 520}, "envelope"), ({"has_bias": True}, "bias"), ({"has_sink": True}, "sink"), ({"max_total_seq_len_q": 2**21}, "Int32")]
+    "overrides,token",
+    [
+        ({"d_qk": 584}, "envelope"),
+        ({"d_qk": 576, "d_v": 576}, "D_V"),
+        ({"scale": -0.1}, "positive"),
+        ({"scale": 0.0}, "positive"),
+        ({"has_bias": True}, "bias"),
+        ({"has_sink": True}, "sink"),
+        ({"max_total_seq_len_q": 2**21}, "Int32"),
+    ],
 )
 def test_wide_bounds_decline(overrides, token):
     args = dict(d_qk=512, d_v=512)

@@ -12,7 +12,7 @@ the graph's public engine identity remains sdpa_bwd_sm120 (20600).
 
 from .api_dsl import SdpaBwdDslSm80
 from .sm120_thd_contract import native_tiles, validate_bounds
-from .d128_contract import validate_accumulation_scale
+from .d128_contract import validate_signed_scale
 
 
 class SdpaBwdDslSm120Thd(SdpaBwdDslSm80):
@@ -32,13 +32,12 @@ class SdpaBwdDslSm120Thd(SdpaBwdDslSm80):
         )
 
     def _check_native_scale(self, scale):
-        validate_accumulation_scale(self.scale_softmax if scale is None else scale)
+        validate_signed_scale(self.scale_softmax if scale is None else scale)
 
     def check_support(self):
         self._not_implemented_error_if(not self.thd, "SM120 packed backward requires thd=True; dense graphs use the dense adapter")
         for enabled, label in (
             (self.deterministic, "deterministic"),
-            (self.window_size_left is not None or self.window_size_right is not None, "window"),
             (self.sink_desc is not None or self.dsink_desc is not None, "sink / dSink"),
             (self.bias_desc is not None or self.dbias_desc is not None or self._has_bias, "bias / dBias"),
             (self._has_rope, "RoPE"),
