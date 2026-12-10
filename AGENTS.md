@@ -103,7 +103,7 @@ The internal pipeline's `analysis:guardwords_scan` scans the whole tree, docs in
 
 ## Agent skills
 
-Reusable task recipes live in `skills/` (auto-discovered by Claude Code via `.claude/skills` and by Codex via `.agents/skills`; other agents: read the relevant `skills/<name>/SKILL.md` before starting a matching task):
+Reusable task recipes live in `skills/`. Read the relevant `skills/<name>/SKILL.md` before starting a matching task:
 
 - `skills/cutedsl-kernel-integration/` — integrating a CuTeDSL kernel as a frontend-only Python API end to end (API class, wrapper, exports, docs, tests).
 - [skills/determinism_tests/](skills/determinism_tests/SKILL.md) — required for new numerical APIs and changes to kernels, datatypes, or GPU targets: add and run L0 determinism tests, then update the API support page.
@@ -122,6 +122,8 @@ When opening a pull request, apply **at minimum one label from each group**: one
 Leave `closed-*` and `open-*` labels for maintainers; Milestone/Projects sidebar fields are set by reviewers/maintainers, not authors.
 
 ## Reviewing a PR (human or agent)
+
+- Do not commit symlinks, including agent skill discovery links. Check the full proposed tree with `git ls-tree -r HEAD`; no entry may have mode `120000`.
 
 ### Kernel determinism and batch invariance
 
