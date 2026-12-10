@@ -485,6 +485,7 @@ cudnn.engines.EngineFamily.heuristics
 cudnn.engines.EngineFamily.id_end
 cudnn.engines.EngineFamily.offered_ids
 cudnn.engines.EngineFamily.owns
+cudnn.engines.EngineFamily.skip_hooks_when_disabled
 cudnn.engines.EngineFamily.validator
 cudnn.engines.ExecutionContext
 cudnn.engines.ExecutionContext.context
