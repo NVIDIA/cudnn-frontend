@@ -141,9 +141,11 @@ def _compile_d576_2cta(
     wide_addressing: bool = False,
     rank_rounds: int = 0,
     odo_precompute: bool = False,
+    dkv_dtype: torch.dtype = torch.bfloat16,
 ):
     """Compile from metadata; sequence extents and scale remain runtime inputs.
 
+    ``dkv_dtype`` selects the final store type independently of BF16 inputs.
     ``rank_rounds`` is the conflict-rank plan's wave round count (zero: private-plane
     or nondeterministic plan, see ``_rank_shard_rounds``);
     ``odo_precompute`` selects the O*dO precompute launch (``_odo_precompute``)
@@ -162,6 +164,9 @@ def _compile_d576_2cta(
         FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard,
     )
 
+    if dkv_dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("D576 two-CTA dkv must be BF16 or FP32")
+    output_type = cutlass.Float32 if dkv_dtype == torch.float32 else cutlass.BFloat16
     sq, skv = cute.sym_int(), cute.sym_int()
 
     def tensor(dtype, shape, alignment=16):
@@ -185,7 +190,7 @@ def _compile_d576_2cta(
         sink = runtime_tensor(cutlass.Float32, 1)
         lengths = runtime_tensor(cutlass.Int32, 1, 4) if has_topk_length else None
         dq = runtime_tensor(cutlass.BFloat16, 3, divisibility=576)
-        dkv = runtime_tensor(cutlass.BFloat16, 2, divisibility=576)
+        dkv = runtime_tensor(output_type, 2, divisibility=576)
         d_sink = runtime_tensor(cutlass.Float32, 1)
         indices = cute.runtime.make_fake_tensor(
             cutlass.Int32,
@@ -201,7 +206,8 @@ def _compile_d576_2cta(
         lse = tensor(cutlass.Float32, (sq, num_heads), 8)
         sink = tensor(cutlass.Float32, (num_heads,))
         lengths = tensor(cutlass.Int32, (sq,), 4) if has_topk_length else None
-        dq, dkv, d_sink = q, kv, sink
+        dq, d_sink = q, sink
+        dkv = tensor(output_type, (skv, 576))
         indices = tensor(cutlass.Int32, (sq, max_topk))
     # Deterministic dKV scratch exceeds 2 GiB for long sequences. Its byte
     # extent must remain wide when TVM-FFI binds the caller-owned workspace.
@@ -271,6 +277,7 @@ def _execute_d576_2cta(
     current_stream,
     deterministic=False,
     dkv_mode="records",
+    dkv_dtype=torch.bfloat16,
 ):
     """Validate preallocated arguments and launch without allocation or copies.
 
@@ -289,7 +296,7 @@ def _execute_d576_2cta(
         ("attn_sink", attn_sink, (num_heads,), torch.float32, 16),
         ("topk_idxs", topk_idxs, (sq, topk_idxs.shape[1]), torch.int32, 16),
         ("dq", dq, (sq, num_heads, 576), torch.bfloat16, 16),
-        ("dkv", dkv, (skv, 576), torch.bfloat16, 16),
+        ("dkv", dkv, (skv, 576), dkv_dtype, 16),
         ("d_sink", d_sink, (num_heads,), torch.float32, 16),
     )
     if topk_length is not None:
@@ -370,6 +377,9 @@ def flash_attn_bwd_sm100_d576_2cta(
 ):
     """Direct entry point: allocate omitted outputs and scratch, then launch.
 
+    Supply an FP32 ``dkv`` to preserve the FP32 fold at writeback. An omitted
+    buffer has the BF16 KV dtype.
+
     ``SparseAttentionBackward`` keeps compilation at plan time and forbids
     allocation in ``execute()``. This direct entry point can allocate omitted
     outputs and scratch and is also used by ``flash_attn_bwd_sm100``.
@@ -378,6 +388,7 @@ def flash_attn_bwd_sm100_d576_2cta(
     """
     sq, skv = q.shape[0], kv.shape[0]
     num_heads = q.shape[1]
+    dkv_dtype = kv.dtype if dkv is None else dkv.dtype
     max_topk = topk_idxs.shape[1]
     mode_error = deterministic_dkv_mode_error(dkv_mode, deterministic, H96_BACKEND if num_heads == 96 else BACKEND)
     if mode_error is not None:
@@ -409,6 +420,7 @@ def flash_attn_bwd_sm100_d576_2cta(
             ),
             rank_rounds,
             _odo_precompute(skv, max_topk, deterministic, num_heads, dkv_mode),
+            dkv_dtype,
         )
         current_stream = resolve_stream(current_stream)
         with torch_stream_context(current_stream):
@@ -443,6 +455,7 @@ def flash_attn_bwd_sm100_d576_2cta(
         current_stream,
         deterministic,
         dkv_mode,
+        dkv_dtype,
     )
 
 

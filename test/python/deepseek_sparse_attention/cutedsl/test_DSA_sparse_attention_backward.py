@@ -168,6 +168,7 @@ def _plan_case(
     deterministic_relay_cluster_size=None,
     compile_plan=True,
     deterministic_dkv_mode="records",
+    dkv_dtype=None,
 ):
     """Inputs, a checked plan, caller-owned outputs, and scratch for one route."""
     from cudnn import DSA
@@ -181,6 +182,7 @@ def _plan_case(
     topk_length = torch.randint(1, topk + 1, (s_q,), dtype=torch.int32, device=device) if has_topk_length else None
     out, lse = ref_sparse_attention_forward_chunked(q, kv, attn_sink, topk_idxs, topk_length=topk_length, softmax_scale=softmax_scale)
     dout = torch.randn_like(out)
+    dkv = torch.empty_like(kv, dtype=dkv_dtype)
     plan = DSA.SparseAttentionBackward(
         q,
         kv,
@@ -189,6 +191,7 @@ def _plan_case(
         lse,
         attn_sink,
         topk_idxs,
+        sample_dkv=dkv,
         sample_topk_length=topk_length,
         softmax_scale=softmax_scale,
         deterministic=deterministic,
@@ -203,7 +206,7 @@ def _plan_case(
     assert workspace_bytes > 0
     workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
     inputs = (q, kv, out, dout, lse, attn_sink, topk_idxs)
-    outputs = (torch.empty_like(q), torch.empty_like(kv), torch.empty_like(attn_sink))
+    outputs = (torch.empty_like(q), dkv, torch.empty_like(attn_sink))
     return plan, inputs, outputs, topk_length, softmax_scale, workspace
 
 
@@ -3644,8 +3647,8 @@ def test_DSA_sparse_attention_backward_sm100_compile_cache_is_device_and_address
 
 
 @pytest.mark.L0
-def test_DSA_sparse_attention_backward_sm100_d576_compile_cache_separates_address_width(monkeypatch):
-    """The shared H96/H128 D576 compiler never reuses compact code for a wide plan."""
+def test_DSA_sparse_attention_backward_sm100_d576_compile_cache_separates_output_types_and_address_width(monkeypatch):
+    """D576 artifacts distinguish both address width and the dKV output ABI."""
     from cudnn.deepseek_sparse_attention.sparse_attention_backward import _interface_sm100_d576 as interface
 
     compile_artifact = interface._compile_d576_2cta
@@ -3660,14 +3663,14 @@ def test_DSA_sparse_attention_backward_sm100_d576_compile_cache_separates_addres
     monkeypatch.setattr(interface, "compile_options", lambda: "")
     args = ((10, 3), 2048, True, False, False, True, 96, 76)
     try:
-        narrow = compile_artifact(*args)
-        assert compile_artifact(*args) is narrow
-        wide = compile_artifact(*args, True)
+        for wide in (False, True):
+            for dtype in (torch.bfloat16, torch.float32):
+                artifact = compile_artifact(*args, wide, dkv_dtype=dtype)
+                assert compile_artifact(*args, wide, dkv_dtype=dtype) is artifact
     finally:
         compile_artifact.cache_clear()
 
-    assert wide is not narrow
-    assert len(compiled) == 2
+    assert len(compiled) == 4
 
 
 @pytest.mark.L0
@@ -4636,6 +4639,119 @@ def test_DSA_sparse_attention_backward_d576_2cta_numerics(s_q, topk, has_topk_le
         atol=5e-2,
         rtol=5e-2,
     )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "heads,topk,policy,dtype",
+    [
+        (16, 128, "ordinary", torch.bfloat16),
+        (32, 64, "ordinary", torch.bfloat16),
+        (64, 64, "ordinary", torch.float16),
+        (96, 64, "ordinary", torch.bfloat16),
+        (128, 64, "ordinary", torch.bfloat16),
+        (16, 512, "adaptive_pair", torch.bfloat16),
+        (32, 256, "adaptive_pair", torch.bfloat16),
+        (64, 64, "records", torch.bfloat16),
+        (64, 64, "chain", torch.bfloat16),
+        (32, 64, "shards", torch.bfloat16),
+        (96, 64, "shards", torch.float16),
+        (96, 128, "ordinary", torch.bfloat16),
+        (96, 128, "shards", torch.bfloat16),
+        (128, 128, "ordinary", torch.bfloat16),
+        (128, 128, "records", torch.bfloat16),
+        (128, 128, "shards", torch.bfloat16),
+    ],
+)
+def test_DSA_sparse_attention_backward_d576_fp32_dkv_writeback(heads, topk, policy, dtype):
+    """Two exact head contributions sum to a narrow-output midpoint in both dV and dK."""
+    _require_sm100()
+    if policy in ("adaptive_pair", "chain") and torch.cuda.get_device_capability() not in _TWO_CTA_CAPABILITIES:
+        pytest.skip("adaptive pairing and the chain relay require SM100 or SM103")
+    from cudnn import DSA
+
+    # One key and one sink have equal logits. V[0] = 1, so O[0] = 1/2.
+    # Each head contributes dO/2 to dV[0] and dO/4 to the last key coordinate.
+    queries = 2 if policy == "adaptive_pair" else 1
+    kv_rows = 4096 if policy in ("records", "chain") else topk
+    q = torch.zeros((queries, heads, 576), device="cuda", dtype=dtype)
+    q[:, :, -1] = 1
+    kv = torch.zeros((kv_rows, 576), device="cuda", dtype=q.dtype)
+    kv[0, 0] = 1
+    indices = torch.arange(topk, device="cuda", dtype=torch.int32).repeat(queries, 1)
+    lengths = torch.ones(queries, device="cuda", dtype=torch.int32)
+    sink = torch.zeros(heads, device="cuda")
+    lse = torch.zeros((queries, heads), device="cuda", dtype=torch.float32)  # KV-only logsumexp
+    out = torch.zeros((queries, heads, 512), device="cuda", dtype=q.dtype)
+    out[:, :, 0] = 0.5
+    dout = torch.zeros_like(out)
+    dout[0, 0, 0] = 1
+    half_ulp = torch.finfo(dtype).eps / 2
+    dout[0, -1, 0] = half_ulp
+    args = (q, kv, out, dout, lse, sink, indices)
+    deterministic = policy in ("records", "shards", "chain")
+    kwargs = dict(
+        topk_length=lengths,
+        softmax_scale=1.0,
+        deterministic=deterministic,
+        deterministic_dkv_mode=policy if deterministic else "records",
+        q_cluster_mode="adaptive_pair" if policy == "adaptive_pair" else "off",
+    )
+    expected = torch.zeros_like(kv, dtype=torch.float32)
+    expected[0, 0] = (1 + half_ulp) / 2
+    expected[0, -1] = (1 + half_ulp) / 4
+
+    if policy == "adaptive_pair":
+        # Identical full Top-K rows take the shared-key branch. V is +1/-1
+        # in equal halves, giving O = 0 and p = 1/topk for every key.
+        lengths.fill_(topk)
+        sink.fill_(-math.inf)
+        lse.fill_(math.log(topk))
+        kv[: topk // 2, 0] = 1
+        kv[topk // 2 :, 0] = -1
+        out.zero_()
+        expected[:, 0] = (1 + half_ulp) / topk
+        expected[:, -1] = kv[:, 0].float() * ((1 + half_ulp) / topk)
+
+    default = DSA.sparse_attention_backward_wrapper(*args, **kwargs)["dkv"]
+    torch.testing.assert_close(default, expected.to(dtype), rtol=0, atol=0)
+
+    def run():
+        dst = torch.full_like(expected, float("nan"))
+        if deterministic:
+            dst = dst.T.contiguous().T  # wrapper stages and copies back a strided output
+        result = DSA.sparse_attention_backward_wrapper(*args, dkv=dst, **kwargs)
+        assert result["dkv"] is dst
+        torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+        return result
+
+    if deterministic:
+        from determinism_utils import assert_replays
+
+        assert_replays(run)
+    else:
+        run()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("heads,topk", [(64, 64), (128, 128)])
+@torch_fork_set_rng(seed=576)
+def test_DSA_sparse_attention_backward_d576_fp32_dkv_captured_plan(heads, topk):
+    """Reject a narrow output before launch, then capture and replay the FP32 plan with new dO."""
+    _require_sm100()
+    plan, inputs, (dq, dkv, ds), lengths, scale, workspace = _plan_case(heads, 576, topk, deterministic=True, has_topk_length=True, dkv_dtype=torch.float32)
+    kwargs = dict(topk_length=lengths, softmax_scale=scale, workspace=workspace, d_sink=ds)
+    with pytest.raises(ValueError, match="dkv dtype must match the compiled plan"):
+        plan.execute(*inputs, dq, torch.empty_like(inputs[1]), **kwargs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        plan.execute(*inputs, dq, dkv, **kwargs)
+    graph.replay()
+    before = dkv.clone()
+    inputs[3].neg_()
+    graph.replay()
+    assert torch.count_nonzero(before)
+    torch.testing.assert_close(dkv, -before, rtol=0, atol=0)
 
 
 @pytest.mark.L0

@@ -332,10 +332,12 @@ def _compile_sm100_artifact(
     block_tile: int,
     dkv_planes: int,
     wide_addressing: bool,
+    fp32_dkv: bool = False,
     rank_wave: int = 0,
     rank_mode: int = 0,
 ):
     """Build an SM100 launchable from tensor metadata without allocating storage."""
+    output_type = cutlass.Float32 if fp32_dkv else element_dtype
     total_s_q, total_s_kv = cute.sym_int(), cute.sym_int()
     if wide_addressing:
         q = _fake_runtime_tensor(element_dtype, 3, divisibility=head_dim)
@@ -346,7 +348,7 @@ def _compile_sm100_artifact(
         sink = _fake_runtime_tensor(cutlass.Float32, 1)
         lengths = _fake_runtime_tensor(cutlass.Int32, 1, alignment=4) if has_topk_length else None
         dq = _fake_runtime_tensor(element_dtype, 3, divisibility=head_dim)
-        dkv = _fake_runtime_tensor(element_dtype, 2, divisibility=head_dim)
+        dkv = _fake_runtime_tensor(output_type, 2, divisibility=head_dim)
         d_sink = _fake_runtime_tensor(cutlass.Float32, 1)
         workspace_lse = _fake_runtime_tensor(cutlass.Uint8, 4)
         workspace_dkv = _fake_runtime_tensor(cutlass.Uint8, 4)
@@ -364,7 +366,8 @@ def _compile_sm100_artifact(
         lse = _fake_compact_tensor(cutlass.Float32, (total_s_q, num_heads), alignment=8)
         sink = _fake_compact_tensor(cutlass.Float32, (num_heads,))
         lengths = _fake_compact_tensor(cutlass.Int32, (total_s_q,), alignment=4) if has_topk_length else None
-        dq, dkv, d_sink = q, kv, sink
+        dq, d_sink = q, sink
+        dkv = _fake_compact_tensor(output_type, (total_s_kv, head_dim))
         workspace_lse = _fake_compact_tensor(cutlass.Uint8, (1, num_heads, cute.sym_int(), 8))
         workspace_dkv = _fake_compact_tensor(cutlass.Uint8, (1, dkv_planes, cute.sym_int(), head_dim * 4))
         indices = _fake_compact_tensor(cutlass.Int32, (total_s_q, max_topk))
@@ -424,6 +427,7 @@ def _compile_deterministic_sm100(
     rank_wave: int = 0,
     rank_mode: int = 0,
     dkv_layout: Optional[str] = None,
+    fp32_dkv: bool = False,
 ):
     """Compile one device-owned, shape-dynamic artifact from plan metadata.
 
@@ -484,6 +488,7 @@ def _compile_deterministic_sm100(
         block_tile=64,
         dkv_planes=deterministic_shards,
         wide_addressing=wide_addressing,
+        fp32_dkv=fp32_dkv,
         rank_wave=rank_wave,
         rank_mode=rank_mode,
     )
@@ -502,6 +507,7 @@ def _compile_nondeterministic_sm100(
     has_topk_length: bool,
     block_tile: int,
     wide_addressing: bool = False,
+    fp32_dkv: bool = False,
 ):
     """Compile one ordinary, device-owned, shape-dynamic plan artifact."""
     if backend in ("h96_d576_2cta_m64", "h128_d576_2cta_m64"):
@@ -521,6 +527,7 @@ def _compile_nondeterministic_sm100(
         block_tile=block_tile,
         dkv_planes=1,
         wide_addressing=wide_addressing,
+        fp32_dkv=fp32_dkv,
     )
 
 
@@ -573,7 +580,7 @@ def flash_attn_bwd_sm100(
         softmax_scale: float (default: 1/sqrt(headdim))
         topk_length: (total_S_q,) int32, per-query valid count, optional
         dq: preallocated (total_S_q, nheads, headdim), same dtype as q
-        dkv: preallocated (total_S_kv, headdim), same dtype as kv
+        dkv: preallocated (total_S_kv, headdim), same dtype as kv or FP32 for D576
         d_sink: preallocated (nheads,) float32
         deterministic: use ordered bounded-wave scratch accumulation; large
             generic-M64 plans automatically use row-aware four-, eight-, or
@@ -664,7 +671,7 @@ def flash_attn_bwd_sm100(
     assert dq.is_contiguous(), "dq must be contiguous"
     expected_dkv_shape = (total_S_kv, head_dim)
     assert dkv.shape == expected_dkv_shape, f"dkv shape mismatch: expected {expected_dkv_shape}, got {dkv.shape}"
-    assert dkv.dtype == kv.dtype, f"dkv dtype mismatch: expected {kv.dtype}, got {dkv.dtype}"
+    assert dkv.dtype == kv.dtype or (head_dim == 576 and dkv.dtype == torch.float32), f"unsupported dkv dtype {dkv.dtype} for KV {kv.dtype}, D{head_dim}"
     assert dkv.device == device, f"dkv device mismatch: expected {device}, got {dkv.device}"
     assert dkv.is_contiguous(), "dkv must be contiguous"
     assert d_sink.shape == (num_head,), f"d_sink shape mismatch: expected {(num_head,)}, got {d_sink.shape}"
@@ -795,6 +802,7 @@ def flash_attn_bwd_sm100(
         pool_size,
         rank_wave,
         rank_mode,
+        dkv.dtype,
         max_topk,
         has_topk_length,
     )

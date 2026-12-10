@@ -706,7 +706,7 @@ class FlashAttentionDSABackwardSm100H16:
                 for j in cutlass.range(2, unroll_full=True):
                     cur_tile_mdKV_acc = tile_mdKV_acc_row[tidx, j, i]
                     dim_idx = tidx // 4 + tidx % 4 * 8 + j * 32 + i * 64
-                    cur_mdKV_row[dim_idx] = self.element_dtype(cur_tile_mdKV_acc)
+                    cur_mdKV_row[dim_idx] = mdKV.element_type(cur_tile_mdKV_acc)
             # Last tile from 64-wide store_dKV_64: layout = groups of 2 per lane
             # Layout F (M=64, 16dp): dp_idx//4=k → warp=k//8, lane=k%8
             # pos 2k holds M=warp*16+lane, pos 2k+1 holds M=warp*16+lane+8
@@ -715,7 +715,7 @@ class FlashAttentionDSABackwardSm100H16:
                 cur_tile_mdKV_acc = tile_mdKV_acc_row[tidx, j, num_128_tiles]
                 k = tidx // 2 + j * 16
                 dim_idx = self.head_dim_main + (k // 8) * 16 + k % 8 + (tidx % 2) * 8
-                cur_mdKV_row[dim_idx] = self.element_dtype(cur_tile_mdKV_acc)
+                cur_mdKV_row[dim_idx] = mdKV.element_type(cur_tile_mdKV_acc)
 
     @cute.kernel
     def sum_OdO(

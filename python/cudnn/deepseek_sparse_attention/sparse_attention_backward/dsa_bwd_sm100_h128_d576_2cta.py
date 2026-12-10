@@ -2259,7 +2259,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
         assert not self.same_hdim_kv
         assert self.head_dim_main == 512
         assert mdKV_acc.element_type == cutlass.Float32
-        assert mdKV.element_type == cutlass.BFloat16
+        assert mdKV.element_type in (cutlass.BFloat16, Float32)
         tidx, tidy, _ = cute.arch.thread_idx()
         seq_block_idx, _, batch_idx = cute.arch.block_idx()
         if cutlass.const_expr(not self.SINGLE_QUERY and (not self.deterministic)):
@@ -2315,12 +2315,15 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
             a0 = source_base % Int32(32) // Int32(4)
             for b in cutlass.range_constexpr(4):
                 output_base = chunk + a0 + b * Int32(8)
-                packed01 = _dq_pack_bf16x2(values[b], values[b + 4])
-                packed23 = _dq_pack_bf16x2(values[b + 8], values[b + 12])
-                _store_bf16x4_ordinary(out_row.iterator + output_base, packed01, packed23)
+                if cutlass.const_expr(mdKV.element_type == Float32):
+                    _store_f32x4(out_row.iterator + output_base, values[b], values[b + 4], values[b + 8], values[b + 12])
+                else:
+                    packed01 = _dq_pack_bf16x2(values[b], values[b + 4])
+                    packed23 = _dq_pack_bf16x2(values[b + 8], values[b + 12])
+                    _store_bf16x4_ordinary(out_row.iterator + output_base, packed01, packed23)
             for tail_half in cutlass.range_constexpr(2):
                 d = Int32(self.D_HEAD) + tidx + Int32(32 * tail_half)
-                out_row[d] = self.element_dtype(acc_row[d])
+                out_row[d] = mdKV.element_type(acc_row[d])
 
     @cute.jit
     def _gather_score_kv_tma_upper(
@@ -5708,11 +5711,15 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministic(TwoCTADeterminis
                 )
                 acc0 += group_tensor[source_d0, row]
                 acc1 += group_tensor[source_d1, row]
-            packed = _dq_pack_bf16x2(acc0, acc1)
-            destination = cute.make_tensor(
-                cute.recast_ptr(mdKV.iterator + cute.crd2idx((logical_d0, row, (0, 0)), mdKV.layout), dtype=cutlass.Uint32), cute.make_layout((1,))
-            )
-            destination[0] = packed
+            if cutlass.const_expr(mdKV.element_type == Float32):
+                mdKV[logical_d0, row, (0, 0)] = acc0
+                mdKV[logical_d0 + Int32(1), row, (0, 0)] = acc1
+            else:
+                packed = _dq_pack_bf16x2(acc0, acc1)
+                destination = cute.make_tensor(
+                    cute.recast_ptr(mdKV.iterator + cute.crd2idx((logical_d0, row, (0, 0)), mdKV.layout), dtype=cutlass.Uint32), cute.make_layout((1,))
+                )
+                destination[0] = packed
         elif cutlass.const_expr(not self.SINGLE_QUERY):
             if tidx < Int32(256):
                 head = physical_block * Int32(8) + tidx // Int32(32)
@@ -5735,7 +5742,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministic(TwoCTADeterminis
 
     @cute.kernel
     def fold_dKV_groups_to_output_vectorized(self, mdKV_acc: cute.Tensor, mdKV: cute.Tensor, seqlen: Int32, active_groups: Int32):
-        """Fold group planes four physical FP32 values at a time and write logical BF16 dKV."""
+        """Fold group planes four physical FP32 values at a time and write logical dKV."""
         row, _, _ = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
         pitch = cute.round_up(seqlen, 8)
@@ -5768,10 +5775,10 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministic(TwoCTADeterminis
                 logical_1 = core_base + physical_1 % Int32(4) * Int32(8) + physical_1 % Int32(32) // Int32(16) * Int32(4) + physical_1 % Int32(16) // Int32(4)
                 logical_2 = core_base + physical_2 % Int32(4) * Int32(8) + physical_2 % Int32(32) // Int32(16) * Int32(4) + physical_2 % Int32(16) // Int32(4)
                 logical_3 = core_base + physical_3 % Int32(4) * Int32(8) + physical_3 % Int32(32) // Int32(16) * Int32(4) + physical_3 % Int32(16) // Int32(4)
-                mdKV[logical_0, row, (0, 0)] = self.element_dtype(acc_0)
-                mdKV[logical_1, row, (0, 0)] = self.element_dtype(acc_1)
-                mdKV[logical_2, row, (0, 0)] = self.element_dtype(acc_2)
-                mdKV[logical_3, row, (0, 0)] = self.element_dtype(acc_3)
+                mdKV[logical_0, row, (0, 0)] = mdKV.element_type(acc_0)
+                mdKV[logical_1, row, (0, 0)] = mdKV.element_type(acc_1)
+                mdKV[logical_2, row, (0, 0)] = mdKV.element_type(acc_2)
+                mdKV[logical_3, row, (0, 0)] = mdKV.element_type(acc_3)
             if tidx >= Int32(128) and tidx < Int32(144):
                 logical_0 = Int32(self.D_HEAD) + (tidx - Int32(128)) * Int32(4)
                 acc_0 = Float32(0.0)
@@ -5789,10 +5796,10 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministic(TwoCTADeterminis
                     acc_1 += values[1]
                     acc_2 += values[2]
                     acc_3 += values[3]
-                mdKV[logical_0, row, (0, 0)] = self.element_dtype(acc_0)
-                mdKV[logical_0 + Int32(1), row, (0, 0)] = self.element_dtype(acc_1)
-                mdKV[logical_0 + Int32(2), row, (0, 0)] = self.element_dtype(acc_2)
-                mdKV[logical_0 + Int32(3), row, (0, 0)] = self.element_dtype(acc_3)
+                mdKV[logical_0, row, (0, 0)] = mdKV.element_type(acc_0)
+                mdKV[logical_0 + Int32(1), row, (0, 0)] = mdKV.element_type(acc_1)
+                mdKV[logical_0 + Int32(2), row, (0, 0)] = mdKV.element_type(acc_2)
+                mdKV[logical_0 + Int32(3), row, (0, 0)] = mdKV.element_type(acc_3)
 
     @cute.jit
     def fold_dKV_accumulator_to_output(
@@ -6363,9 +6370,9 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
                 # Physical column 128 c + 4 l + v holds logical column
                 # 128 c + 32 (l / 8) + 8 v + 4 ((l % 8) / 4) + l % 4.
                 logical = Int32(128 * chunk + 8 * value) + lane // Int32(8) * Int32(32) + lane % Int32(8) // Int32(4) * Int32(4) + lane % Int32(4)
-                mdKV[logical, row, (0, 0)] = self.element_dtype(acc_core[4 * chunk + value])
+                mdKV[logical, row, (0, 0)] = mdKV.element_type(acc_core[4 * chunk + value])
         for value in cutlass.range_constexpr(2):
-            mdKV[Int32(self.D_HEAD) + lane * Int32(2) + Int32(value), row, (0, 0)] = self.element_dtype(acc_tail[value])
+            mdKV[Int32(self.D_HEAD) + lane * Int32(2) + Int32(value), row, (0, 0)] = mdKV.element_type(acc_tail[value])
 
     @cute.jit
     def _fold_load_plane(self, plane_base: cute.Pointer, unit: Int32, is_core: cutlass.Boolean, values: cute.Tensor, item: cutlass.Constexpr[int]):
@@ -6409,7 +6416,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
         planes: Int32,
         total_q: Int32,
     ):
-        """Fold dense record planes in plane order to BF16 dKV; leading blocks reduce dSink in fixed chains.
+        """Fold dense record planes in plane order to dKV; leading blocks reduce dSink in fixed chains.
 
         Thread ``u < 128`` of a row owns core columns ``4 u + v``; thread
         ``128 + l`` owns tail columns ``2 l + v`` of both CTA-rank tails.
@@ -6472,11 +6479,11 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard(RankSha
                             logical = (
                                 chunk * Int32(128) + Int32(8 * value) + lane // Int32(8) * Int32(32) + lane % Int32(8) // Int32(4) * Int32(4) + lane % Int32(4)
                             )
-                            mdKV[logical, row, (0, 0)] = self.element_dtype(acc[value])
+                            mdKV[logical, row, (0, 0)] = mdKV.element_type(acc[value])
                     else:
                         pair = unit - Int32(self.FOLD_CORE_THREADS)
                         for value in cutlass.range_constexpr(2):
-                            mdKV[Int32(self.D_HEAD) + pair * Int32(2) + Int32(value), row, (0, 0)] = self.element_dtype(acc[value])
+                            mdKV[Int32(self.D_HEAD) + pair * Int32(2) + Int32(value), row, (0, 0)] = mdKV.element_type(acc[value])
         elif cutlass.const_expr(not self.SINGLE_QUERY):
             # One CTA per head: DSINK_FOLD_CHAINS chains in ascending query
             # order, butterfly sums within each warp, then the warp sums in

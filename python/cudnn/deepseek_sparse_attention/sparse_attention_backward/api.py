@@ -70,6 +70,9 @@ class SparseAttentionBackward(APIBase):
     ):
         """Capture the sample tensor contract and execution policy.
 
+        On SM100-family D576 plans, ``sample_dkv`` may select
+        an FP32 output. Omitting it selects the KV dtype.
+
         ``q_cluster_mode='adaptive_pair'`` opts H16/H32 Dqk576 into the
         graph-safe adjacent-query sharing plan; the default keeps the existing
         backend unchanged. H16 ``topk_max <= 256`` and H32 ``topk_max <= 128``
@@ -124,6 +127,7 @@ class SparseAttentionBackward(APIBase):
         self.cli_target_head_count = cli_target_head_count
         self.q_desc = self._make_tensor_desc(sample_q, name="sample_q")
         self.kv_desc = self._make_tensor_desc(sample_kv, name="sample_kv")
+        self._dkv_dtype = self.kv_desc.dtype if sample_dkv is None else sample_dkv.dtype
         self.out_desc = self._make_tensor_desc(sample_out, name="sample_out")
         self.dout_desc = self._make_tensor_desc(sample_dout, name="sample_dout")
         self.lse_desc = self._make_tensor_desc(sample_lse, name="sample_lse")
@@ -372,6 +376,11 @@ class SparseAttentionBackward(APIBase):
         if major == 10:
             mode_error = _iface_sm100.deterministic_dkv_mode_error(self._dkv_mode, self.deterministic, self._backend)
             self._value_error_if(mode_error is not None, mode_error)
+        if self._dkv_dtype != self.kv_desc.dtype:
+            self._value_error_if(
+                major != 10 or head_dim != 576 or self._dkv_dtype != torch.float32,
+                "FP32 dkv output requires SM100-family D576; otherwise dkv must match the KV dtype",
+            )
         if self.deterministic and self._backend == "generic_m64":
             # Resolve the shape-dependent policy during support checking so a
             # relay-only DSL requirement fails before compilation. Ordinary
@@ -459,6 +468,7 @@ class SparseAttentionBackward(APIBase):
                         dim,
                         self.topk_idxs_desc.shape[1],
                         self.topk_length_desc is not None,
+                        self._dkv_dtype,
                     )
                 self._compiled_kernel = self._qcluster_plan
                 return
@@ -482,6 +492,7 @@ class SparseAttentionBackward(APIBase):
                     self._wide_addressing,
                     rank_rounds,
                     _iface_d576._odo_precompute(*rank_args),
+                    self._dkv_dtype,
                 )
             return
         if self.deterministic and self._device_major == 10:
@@ -523,6 +534,7 @@ class SparseAttentionBackward(APIBase):
                     rank_wave=rank_wave,
                     rank_mode=rank_mode,
                     dkv_layout=dkv_layout,
+                    fp32_dkv=self._dkv_dtype == torch.float32,
                 )
             return
         if self._device_major == 10:
@@ -540,6 +552,7 @@ class SparseAttentionBackward(APIBase):
                     self.topk_length_desc is not None,
                     self._backend_block_tile,
                     self._wide_addressing,
+                    fp32_dkv=self._dkv_dtype == torch.float32,
                 )
             return
         # SM90 owns concrete-tensor caches and retains first-execute JIT.
@@ -665,6 +678,9 @@ class SparseAttentionBackward(APIBase):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Dispatch one validated execution to the active GPU architecture.
 
+        On SM100-family D576 plans, ``dkv`` must match the dtype selected by
+        ``sample_dkv`` (the KV dtype by default).
+
         Every backend requires ``dq``, ``dkv``, ``d_sink`` and (when
         ``scratch_workspace_bytes()`` is non-zero) ``workspace`` to be
         caller-provided; execute never allocates. ``d_sink`` is keyword-only so
@@ -693,6 +709,8 @@ class SparseAttentionBackward(APIBase):
             if self._compiled_kernel is None:
                 raise RuntimeError("call compile() before execute()")
             self._validate_compiled_inputs(q, kv, out, dout, lse, attn_sink, topk_idxs, topk_length)
+            if dkv.dtype != self._dkv_dtype:
+                raise ValueError(f"dkv dtype must match the compiled plan: expected {self._dkv_dtype}, got {dkv.dtype}")
         if self._backend in _iface_d576.BACKENDS:
             return _iface_d576._execute_d576_2cta(
                 self._compiled_kernel,
@@ -713,6 +731,7 @@ class SparseAttentionBackward(APIBase):
                 current_stream,
                 deterministic=self.deterministic,
                 dkv_mode=self._dkv_mode,
+                dkv_dtype=self._dkv_dtype,
             )
         if self._qcluster_plan is not None:
             scale = 1.0 / math.sqrt(self.q_desc.shape[2]) if scale is None else scale
@@ -813,6 +832,10 @@ def sparse_attention_backward_wrapper(
 ) -> TupleDict:
     """High-level wrapper. Returns ``{'dq', 'dkv', 'd_sink'}``.
 
+    On SM100-family D576 plans, pass an FP32 ``dkv`` buffer
+    shaped like KV to retain the FP32 accumulator at writeback. With no buffer
+    the result has the KV dtype.
+
     Dispatches to SM90 or SM100 from the input device and tensor metadata. The
     returned ``d_sink`` is computed from ``attn_sink`` and ``dout``. Set
     ``deterministic=True`` for bitwise-reproducible
@@ -888,6 +911,8 @@ def sparse_attention_backward_wrapper(
         q_cluster_mode,
         deterministic_relay_cluster_size,
     )
+    if dkv is not None and dkv.dtype != kv.dtype:
+        key += (dkv.dtype,)
     if deterministic_dkv_mode != "records":
         key += (deterministic_dkv_mode,)
     if return_cli_target:
@@ -902,6 +927,7 @@ def sparse_attention_backward_wrapper(
             sample_lse=lse,
             sample_attn_sink=attn_sink,
             sample_topk_idxs=topk_idxs,
+            sample_dkv=dkv,
             sample_topk_length=topk_length,
             softmax_scale=softmax_scale,
             block_tile=block_tile,
