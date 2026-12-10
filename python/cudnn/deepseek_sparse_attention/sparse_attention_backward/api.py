@@ -584,7 +584,7 @@ class SparseAttentionBackward(APIBase):
         128-bit selection bitmaps per KV row and query wave. An explicit
         logical cluster size 4, 8, 16, 32, or 64 instead uses 32, 16, 8, 4, or
         2 FP32 planes respectively, followed by packed relay-mask rows. The
-        ordinary H128/D576 two-CTA plan with direct FP32 deposits needs only
+        ordinary H96/H128 D576 two-CTA plan with direct FP32 deposits needs only
         the LSE/OdO statistics workspace. The returned size is authoritative
         for this plan. ``execute()`` accepts a larger contiguous uint8 buffer on
         the plan device but never allocates one.

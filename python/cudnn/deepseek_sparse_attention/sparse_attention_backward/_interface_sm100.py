@@ -338,6 +338,7 @@ def _compile_sm100_artifact(
 ):
     """Build an SM100 launchable from tensor metadata without allocating storage."""
     output_type = cutlass.Float32 if fp32_dkv else element_dtype
+    dkv_alignment = output_type.width // 8 if head_dim == 576 else 16
     total_s_q, total_s_kv = cute.sym_int(), cute.sym_int()
     if wide_addressing:
         q = _fake_runtime_tensor(element_dtype, 3, divisibility=head_dim)
@@ -348,7 +349,7 @@ def _compile_sm100_artifact(
         sink = _fake_runtime_tensor(cutlass.Float32, 1)
         lengths = _fake_runtime_tensor(cutlass.Int32, 1, alignment=4) if has_topk_length else None
         dq = _fake_runtime_tensor(element_dtype, 3, divisibility=head_dim)
-        dkv = _fake_runtime_tensor(output_type, 2, divisibility=head_dim)
+        dkv = _fake_runtime_tensor(output_type, 2, divisibility=head_dim, alignment=dkv_alignment)
         d_sink = _fake_runtime_tensor(cutlass.Float32, 1)
         workspace_lse = _fake_runtime_tensor(cutlass.Uint8, 4)
         workspace_dkv = _fake_runtime_tensor(cutlass.Uint8, 4)
@@ -367,7 +368,7 @@ def _compile_sm100_artifact(
         sink = _fake_compact_tensor(cutlass.Float32, (num_heads,))
         lengths = _fake_compact_tensor(cutlass.Int32, (total_s_q,), alignment=4) if has_topk_length else None
         dq, d_sink = q, sink
-        dkv = _fake_compact_tensor(output_type, (total_s_kv, head_dim))
+        dkv = _fake_compact_tensor(output_type, (total_s_kv, head_dim), alignment=dkv_alignment)
         workspace_lse = _fake_compact_tensor(cutlass.Uint8, (1, num_heads, cute.sym_int(), 8))
         workspace_dkv = _fake_compact_tensor(cutlass.Uint8, (1, dkv_planes, cute.sym_int(), head_dim * 4))
         indices = _fake_compact_tensor(cutlass.Int32, (total_s_q, max_topk))
@@ -825,7 +826,7 @@ def flash_attn_bwd_sm100(
         topk_idxs_tensor = _topk_indices_compile_tensor(topk_idxs, max_topk, backend)
         topk_length_tensor = to_cute_tensor(topk_length) if has_topk_length else None
         dq_tensor = to_cute_tensor(dq, divisibility=head_dim)
-        dkv_tensor = to_cute_tensor(dkv, divisibility=head_dim)
+        dkv_tensor = to_cute_tensor(dkv, divisibility=head_dim, assumed_align=dkv.element_size() if head_dim == 576 else 16)
         d_sink_tensor = to_cute_tensor(d_sink)
         # Workspace extents vary with Q/KV length but are not part of the
         # plan-time compile key. Keep all modes dynamic; the kernel consumes

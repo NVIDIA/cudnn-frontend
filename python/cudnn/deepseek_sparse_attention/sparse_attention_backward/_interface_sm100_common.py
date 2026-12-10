@@ -288,7 +288,7 @@ def flash_attn_bwd_sm100_workspace_size(
     layout; unspecified backends use the conservative fixed 128-plane layout.
     The result includes alignment padding and is the minimum byte count for a
     contiguous ``torch.uint8`` workspace with the default output dtype.
-    For H128/D576 plans that deposit directly into FP32 dKV this query is
+    For H96/H128 D576 plans that deposit directly into FP32 dKV this query is
     an upper bound. The prepared plan reports its exact scratch size.
 
     Deterministic generic M64 plans store dKV in conflict-rank storage where

@@ -18,6 +18,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import dsl_user_op
 
+from ._convert_d576 import launch_convert_d576
 from ._rank_common_sm100 import (
     RANK_M64_FRESH_FLAG,
     _rank_flag_acquire,
@@ -437,12 +438,14 @@ class FlashAttentionDSABackwardSm100:
         stream: cuda.CUstream,
     ):
         """Convert the ordinary FP32 accumulator to the output dtype."""
-        convert_grid_x = (seqlen + self.block_seq - 1) // self.block_seq
-        self.convert(mdKV_acc, mdKV, seqlen).launch(
-            grid=[convert_grid_x, 1, 1],
-            block=[self.num_threads_D_convert, self.num_threads_seq, 1],
-            stream=stream,
-        )
+        if cutlass.const_expr(self.head_dim == 576):
+            launch_convert_d576(mdKV_acc, mdKV, seqlen, stream)
+        else:
+            self.convert(mdKV_acc, mdKV, seqlen).launch(
+                grid=[cute.ceil_div(seqlen, self.block_seq), 1, 1],
+                block=[self.num_threads_D_convert, self.num_threads_seq, 1],
+                stream=stream,
+            )
 
     @cute.jit
     def finalize_dSink(self, sum_OdO, scaled_LSE, mAttnSink, mdSink, problem_shape, stream):

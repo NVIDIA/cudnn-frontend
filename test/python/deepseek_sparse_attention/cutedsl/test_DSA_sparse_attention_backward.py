@@ -4742,19 +4742,19 @@ def test_DSA_sparse_attention_backward_d576_fp32_dkv_writeback(heads, topk, poli
 
 @pytest.mark.L0
 @pytest.mark.parametrize("sq", [3, 129], ids=["split", "unsplit"])
-@pytest.mark.parametrize("topk", [128, 512])
-def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv(sq, topk):
+@pytest.mark.parametrize("heads,topk", [(96, 128), (96, 512), (96, 2048), (128, 128), (128, 512)])
+def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv(sq, heads, topk):
     """Check every permuted column, colliding queries and cold graph replay with stats-only scratch."""
     _require_h128_two_cta()
     from cudnn import DSA
 
     skv = max(topk, 64 * sq) + 1
     dtype = torch.bfloat16
-    q = torch.zeros((sq, 128, 576), device="cuda", dtype=dtype)
+    q = torch.zeros((sq, heads, 576), device="cuda", dtype=dtype)
     q[:, :, -1] = 1
     kv = torch.zeros((skv, 576), device="cuda", dtype=dtype)
     kv[:, 0] = 1
-    out = torch.zeros((sq, 128, 512), device="cuda", dtype=dtype)
+    out = torch.zeros((sq, heads, 512), device="cuda", dtype=dtype)
     out[:, :, 0] = 0.5
     dout = torch.zeros_like(out)
     # With one KV token and one sink at equal logits, dV = dO/2 and the
@@ -4770,8 +4770,8 @@ def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv(sq, topk):
     lengths = torch.ones(sq, device="cuda", dtype=torch.int32)
     lengths[1] = topk // 2
     lengths[2] = topk
-    sink = torch.zeros(128, device="cuda")
-    lse = torch.zeros((sq, 128), device="cuda")
+    sink = torch.zeros(heads, device="cuda")
+    lse = torch.zeros((sq, heads), device="cuda")
     inputs = (q, kv, out, dout, lse, sink, indices)
     dkv = torch.empty_like(kv, dtype=torch.float32)
     plan = DSA.SparseAttentionBackward(*inputs, sample_dkv=dkv, sample_topk_length=lengths, softmax_scale=1.0)
@@ -4801,31 +4801,44 @@ def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv(sq, topk):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("heads,topk", [(16, 512), (32, 512), (64, 512), (96, 512), (96, 2048), (128, 512)])
 @torch_fork_set_rng(seed=512)
-def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv_full_tiles():
+def test_DSA_sparse_attention_backward_d576_fp32_dkv_full_tiles(heads, topk):
     """Use row-dependent dK and column-dependent dV to check the warp transpose with every slot active."""
-    _require_h128_two_cta()
+    if heads in (96, 128):
+        _require_h128_two_cta()
+    else:
+        _require_sm100()
     from cudnn import DSA
 
-    sq, skv, topk = 3, 1024, 512
-    q = torch.zeros((sq, 128, 576), dtype=torch.bfloat16, device="cuda")
+    sq, skv = 3, 2 * topk + 1
+    q = torch.zeros((sq, heads, 576), dtype=torch.bfloat16, device="cuda")
     q[:, 0, 1:] = torch.arange(575, device="cuda") % 13
     kv = torch.zeros((skv, 576), dtype=q.dtype, device="cuda")
     selected = torch.randperm(skv, device="cuda")[:topk]
     # All logits are zero. The values sum to zero and the KV softmax is uniform.
     kv[selected, 0] = ((torch.arange(topk, device="cuda") % 2) * 2 - 1).to(kv.dtype)
     indices = torch.stack([selected[torch.randperm(topk, device="cuda")] for _ in range(sq)]).int()
-    out = torch.zeros((sq, 128, 512), dtype=q.dtype, device="cuda")
+    out = torch.zeros((sq, heads, 512), dtype=q.dtype, device="cuda")
     dout = torch.zeros_like(out)
     dout[:, 0] = torch.arange(512, device="cuda") % 31 + 1
-    lse = torch.full((sq, 128), math.log(topk), device="cuda")
-    sink = torch.full((128,), -math.inf, device="cuda")
+    lse = torch.full((sq, heads), math.log(topk), device="cuda")
+    sink = torch.full((heads,), -math.inf, device="cuda")
     dkv = torch.empty_like(kv, dtype=torch.float32)
     DSA.sparse_attention_backward_wrapper(q, kv, out, dout, lse, sink, indices, dkv=dkv, softmax_scale=1.0)
     expected = torch.zeros_like(dkv)
     expected[selected] = (sq / topk) * kv[selected, :1].float() * q[0, 0].float()
     expected[selected, :512] += (sq / topk) * dout[0, 0].float()
     torch.testing.assert_close(dkv, expected, rtol=0, atol=0)
+
+    if heads in (16, 32, 64):
+        # Contiguous slices may start one element past an aligned allocation.
+        for dtype in (torch.bfloat16, torch.float32):
+            storage = torch.full((dkv.numel() + 2,), -99, dtype=dtype, device="cuda")
+            sliced = storage[1:-1].view_as(dkv)
+            DSA.sparse_attention_backward_wrapper(q, kv, out, dout, lse, sink, indices, dkv=sliced, softmax_scale=1.0)
+            torch.testing.assert_close(sliced, expected.to(dtype), rtol=0, atol=0)
+            assert storage[0].item() == storage[-1].item() == -99
 
 
 @pytest.mark.L0

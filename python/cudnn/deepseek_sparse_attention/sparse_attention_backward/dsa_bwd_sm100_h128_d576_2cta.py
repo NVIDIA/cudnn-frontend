@@ -35,6 +35,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05, warp
 from cutlass.cute.typing import BFloat16, Float32, Int32, Uint32
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator
+from ._convert_d576 import transpose_dkv_quad
 from ..sparse_attention_forward._tma_gather4 import TMA_GATHER4_AVAILABLE, tma_gather4_cta1
 from ._rank_common_sm100 import _partial_cta_sync
 from .dsa_bwd_sm100_h128_d576_2cta_deterministic import TwoCTADeterministicReduction, ordered_dkv_quad
@@ -2077,27 +2078,18 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
     @cute.jit
     def _atomic_add_dkv_quad(self, dkv, kv_index, seqlen_kv, batch, panel, dp_idx, values):
         vector = dp_idx // Int32(4)
-        if cutlass.const_expr(self.direct_dkv and self.max_topk == 512):
+        if cutlass.const_expr(self.direct_dkv and self.max_topk >= 512):
             # Lanes differing in bits 2 and 3 hold the same KV row. Transpose
             # their 4x4 register tile so each lane can add four adjacent columns.
             # Every reducer lane participates, including lanes with a masked key.
-            for stage in cutlass.range_constexpr(2):
-                bit = 1 << stage
-                high = (dp_idx & Int32(4 * bit)) != 0
-                for pair in cutlass.range_constexpr(2):
-                    lo = (pair // bit) * (2 * bit) + pair % bit
-                    hi = lo + bit
-                    a, b = values[lo], values[hi]
-                    exchanged = cute.arch.shuffle_sync_bfly(a if high else b, offset=4 * bit)
-                    values[lo] = exchanged if high else a
-                    values[hi] = b if high else exchanged
+            transpose_dkv_quad(values, dp_idx, 4)
         if kv_index >= Int32(0) and kv_index < seqlen_kv:
             row = dkv[None, kv_index, (0, batch)]
             base = row.iterator + panel * Int32(128)
             if cutlass.const_expr(self.direct_dkv):
                 # Undo the same 32-column permutation as convert_dkv.
                 group = base + (vector // 8) * 32 + ((vector % 8) // 4) * 4
-                if cutlass.const_expr(self.max_topk == 512):
+                if cutlass.const_expr(self.max_topk >= 512):
                     cute.arch.atomic_add((group + (vector % 4) * 8).llvm_ptr, values.load())
                 else:
                     for j in cutlass.range_constexpr(4):

@@ -384,12 +384,13 @@ caller-provided scratch workspace, converts the FP32 dKV workspace to the public
 output, and completes dSink with a separate FP32 reduction kernel. The helper
 launches do not change the two-CTA topology of the core computation.
 
-The H128/D576 specialization applies the same two-CTA topology to the MLA
-layout (`head_dim = 576`, `head_dim_v = 512`). Its compiled sequence
+The H96/H128 D576 specializations apply the same two-CTA topology to the MLA
+layout (`head_dim = 576`, `head_dim_v = 512`). The compiled sequence
 with `deterministic=False` normally accumulates into an FP32 workspace. A
 helper writes BF16 by default or FP32 into a caller-supplied FP32 `dkv`.
-For FP32 output with Top-K 128 or 512, multiple queries, and at least 64 KV rows per
-query, the main kernel accumulates directly into the caller’s output. Only
+For FP32 output with multiple queries and at least 64 KV rows per query,
+the main kernel accumulates directly into the caller’s output at Top-K 128
+and 512 for both head counts, and at Top-K 2048 for H96. Only
 the LSE/OdO statistics need scratch space. Both paths clear the accumulator
 and dSink on the launch stream before use.
 Short query batches split each query's top-k range across otherwise idle
