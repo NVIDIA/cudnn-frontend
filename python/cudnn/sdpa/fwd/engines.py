@@ -6799,8 +6799,9 @@ def _sm90_specs():
                 # The D192/V128 body splits dense KV for the shared combine.
                 split_kv_supported=owner is _sm90_d192_128_owner,
                 split_d_shapes=shapes if owner is _sm90_d192_128_owner else capabilities.split_d_shapes,
-                thd=False,
-                cu_seq_len=False,
+                # The exact D128 owner serves nonpaged THD (config_sm90.D128_PINNED_ONLY keeps it pin-only); its wide geometries decline it.
+                thd=owner is _sm90_d128_owner,
+                cu_seq_len=owner is _sm90_d128_owner,
                 right_band_widening=False,
                 swa=False,
                 padded=owner in (_sm90_d128_owner, _sm90_d192_128_owner),
