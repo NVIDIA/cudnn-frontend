@@ -260,9 +260,21 @@ def _output_uids(graph, pack):
     return {int(t.uid) for t in graph.get_outputs() if t.uid is not None} & set(pack)
 
 
+def _raw(t):
+    """One-byte dtypes as uint8: torch has no CUDA fill / copy kernels for some of them (packed FP4)."""
+    return t.view(torch.uint8) if t.element_size() == 1 and t.dtype not in (torch.uint8, torch.int8, torch.bool) else t
+
+
+def _copy(dst, src):
+    _raw(dst).copy_(_raw(src))
+    return dst
+
+
 def _poison(t):
     """Fill with a value no kernel writes on every element (NaN / all-ones), so a launch that writes nothing shows."""
-    if t.dtype.is_floating_point:
+    if t.element_size() == 1 and t.dtype not in (torch.uint8, torch.int8, torch.bool):
+        _raw(t).fill_(0xFF)  # NaN in E4M3 / E5M2, -6 in each packed E2M1 nibble
+    elif t.dtype.is_floating_point:
         t.fill_(float("nan"))
     elif t.dtype == torch.bool:
         t.fill_(True)
@@ -322,7 +334,7 @@ def execute_forward(graph, pack, workspace, handle):
             if u in outs:
                 _poison(theirs[u])
             else:
-                theirs[u].copy_(t)
+                _copy(theirs[u], t)
         state.captured.replay()
         torch.cuda.synchronize()
         state.results += _compare("replay", theirs, ref, outs)
@@ -343,7 +355,7 @@ def _backend_update_cuda_graph(graph, pack, workspace, handle, new_pack, ref, ou
 
     print("@@@@ rebind: backend plan, also re-pointed with update_cuda_graph")
     fresh = {
-        u: (_poisoned_like(t) if u in outs else torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device).copy_(t))
+        u: (_poisoned_like(t) if u in outs else _copy(torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=t.device), t))
         for u, t in _device_tensors(new_pack).items()
     }
     ptrs = lambda p: {int(u): t.data_ptr() for u, t in _device_tensors(p).items()}
