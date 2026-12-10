@@ -281,6 +281,29 @@ stride orders other than BSHD-physical storage; an additive (non-boolean)
 KV-mask vector; the one-CTA D192/V128 plan with a bias; cross-runtime byte
 identity. There is no dBias.
 
+### SM100 paged D128 FP8 swap-AB with sixteen live columns (2026-12-09 PT)
+
+On cc 10.0 the paged D128 per-tensor FP8 swap-AB body now fills all sixteen MMA columns when a unit packs 9 to 16 query
+rows and G divides 16. `test_sixteen_live_swap_ab_replay_batch` (in `TestNativeFp8DecodeDeterminism`) runs three such
+units against the FP64 reference: E4M3 to E4M3 at S_Q 2 x G 8 (split 1), E5M2 to BF16 at S_Q 4 x G 4 (split 4) and E4M3 to
+FP16 at S_Q 1 x G 16 (split 4). Each case runs with a 393-key window, AMAX and Stats, and checks the kernel compiled
+sixteen columns.
+
+| GPU | Runtime | Result |
+|---|---|---|
+| DRIVE P2021 (cc 10.0, 68 SMs) | cuDNN 9.30.0.22, Torch 2.14.1+cu130, CuTeDSL 4.8.0 | 3 passed; both classes 28 passed, 6 skipped (every golden check: no golden for this runtime) |
+
+- **Checked:** fixed-input replay (4 repeats); batch insertion, reordering, duplication and a 513-row batch with the target
+  row in the middle; ragged and empty query/KV lengths; retained CUDA Graph capture with poisoned V, O and workspace, then
+  restore.
+- **Not run:** no golden is recorded for this runtime; no B200 or GB200 run (148/152 SMs); no sanitizer run. cc 10.3 keeps
+  eight columns, so its cases skip.
+
+```bash
+cd test/python
+pytest -m "L0 or L1" -n 0 -rs sdpa/frost/test_sdpa_fwd_fp8_sm100.py -k "TestNativeFp8DecodeDeterminism or TestNativeFp8WholeGroupPack"
+```
+
 ### SM100 / SM103 paged D64 FP8 swap-AB decode route (2026-12-01)
 
 Paged per-tensor FP8 D64 decode with S_Q * G <= 8 now defaults to the swap-AB tile on cc 10.0 and cc 10.3. Paged D64 swap-AB

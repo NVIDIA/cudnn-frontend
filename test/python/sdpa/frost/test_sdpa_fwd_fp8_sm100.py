@@ -2531,6 +2531,7 @@ class TestNativeFp8Decode:
     test_config = staticmethod(_decode.test_native_fp8_decode_config)
     test_d64_public_choice = staticmethod(_decode.test_d64_swap_ab_public_choice)
     test_d64_knob_declines = staticmethod(_decode.test_d64_swap_ab_declines_unsupported)
+    test_d128_sixteen_live_choice = staticmethod(_decode.test_d128_sixteen_live_swap_ab_choice)
 
     test_optional_outputs = staticmethod(_decode.test_native_fp8_decode_optional_outputs)
     test_direct_partial_log_base = staticmethod(_decode.test_native_fp8_decode_direct_partial_log_base)
@@ -2553,6 +2554,7 @@ class TestNativeFp8DecodeDeterminism:
     test_replay_batch = staticmethod(_decode.test_replay_batch)
     test_golden = staticmethod(_decode.test_golden)
     test_warm_refill = staticmethod(_decode.test_warm_refill)
+    test_sixteen_live_swap_ab_replay_batch = staticmethod(_decode.test_sixteen_live_swap_ab_replay_batch)
 
 
 @pytest.mark.L0
