@@ -131,24 +131,38 @@ def convert_fp8_smem_tile(
         )
 
 
-def _nvfp4_strided_asm(out_dtype, chunks: int, src_step: int, dst_step: int, sf_steps):
+def _nvfp4_strided_asm(out_dtype, chunks: int, src_step: int, dst_step: int, sf_steps, via_f16: bool = False):
     """``chunks`` groups of eight e2m1 values (four bytes at ``$0 + u * src_step``, element 2i in the low nibble of byte
     i) times their block's e4m3 scale (the byte at ``$2 + sf_steps[u]``) -> eight half values at ``$1 + u * dst_step``.
     Every load first, then each group's widening and store (:func:`_strided_asm`). Each step is exact: e2m1 and e4m3
     values are half and bf16 values, and their product has at most six significant bits and lies in both ranges, so the
     packed ``mul.rn`` never rounds (FlashInfer #9290's f32 chain computes the same bits). bf16 needs the direct
-    e2m1 / e4m3 -> bf16x2 conversions of PTX 9.2 (CUDA 13.2); older toolkits widen through f32."""
+    e2m1 / e4m3 -> bf16x2 conversions of PTX 9.2 (CUDA 13.2); older toolkits widen through f32. ``via_f16`` (SM90, no e2m1
+    conversion): each nibble's sign and exponent-mantissa bits placed at f16 bits 15 and 9 are its value times 2^-14, so one
+    exact ``mul.f16x2`` by 2^14 decodes it; the scaled f16 product then rounds exactly to bf16."""
     bf16 = out_dtype == cutlass.BFloat16
     direct = not bf16 or (CUDA_VERSION.major, CUDA_VERSION.minor) >= (13, 2)
     dst = "bf16x2" if bf16 else "f16x2"
     body = "{ .reg .b32 " + ", ".join(f"x{u}" for u in range(chunks)) + ", h0, h1, h2, h3, sp, y0, y1, y2, y3; "
     body += ".reg .b16 " + ", ".join(f"s{u}" for u in range(chunks)) + ", sd, sc, sx; .reg .b8 b0, b1, b2, b3; "
-    body += ".reg .f32 fs, f0, f1; .reg .b16 a0, a1; "
+    body += ".reg .f32 fs, f0, f1; .reg .b16 a0, a1; .reg .b32 t, w, lo, k; "
+    if via_f16:
+        body += "mov.b32 k, 0x74007400; "
     for u in range(chunks):
         body += f"ld.shared.b32 x{u}, [$0+{u * src_step}]; ld.shared.u8 s{u}, [$2+{sf_steps[u]}]; "
     for u in range(chunks):
         body += f"mov.b32 {{b0, b1, b2, b3}}, x{u}; mul.lo.u16 sd, s{u}, 257; "
-        if direct:
+        if via_f16:
+            body += "cvt.rn.f16x2.e4m3x2 sp, sd; "
+            for i in range(4):
+                body += (
+                    f"shr.b32 t, x{u}, {8 * i}; and.b32 lo, t, 15; shr.b32 t, t, 4; and.b32 t, t, 15; shl.b32 t, t, 16; "
+                    "or.b32 w, lo, t; and.b32 t, w, 0x00080008; shl.b32 t, t, 12; and.b32 w, w, 0x00070007; shl.b32 w, w, 9; "
+                    f"or.b32 h{i}, t, w; mul.rn.f16x2 h{i}, h{i}, k; mul.rn.f16x2 y{i}, h{i}, sp; "
+                )
+                if bf16:
+                    body += f"mov.b32 {{a0, a1}}, y{i}; cvt.rn.bf16.f16 a0, a0; cvt.rn.bf16.f16 a1, a1; mov.b32 y{i}, {{a0, a1}}; "
+        elif direct:
             body += f"cvt.rn.{dst}.e4m3x2 sp, sd; "
             for i in range(4):
                 body += f"cvt.rn.{dst}.e2m1x2 h{i}, b{i}; mul.rn.{dst} y{i}, h{i}, sp; "
@@ -191,6 +205,7 @@ def convert_nvfp4_smem_tile(
     part=0,
     parts: cutlass.Constexpr[int] = 1,
     sf_swizzled: cutlass.Constexpr[bool] = False,
+    via_f16: cutlass.Constexpr[bool] = False,
 ):
     """Widen one packed-FP4 byte-TMA tile into its half MMA SMEM layout, applying the E4M3 block scales.
 
@@ -200,7 +215,8 @@ def convert_nvfp4_smem_tile(
     (key, block) at key ``(key // 4) * 4 + block // per`` and byte ``(block % per) * 4 + key % 4``, ``per`` = D / 64). Each lane widens ``chunks`` groups of eight contiguous values (one 32-bit load and one
     128-bit store each, all eight in one 16-element block) spaced ``elems_per_stage / chunks`` apart, in one asm block
     (see :func:`_strided_asm`); ``parts`` warps split the slab (warp ``part`` takes every ``parts``-th 256-element row of
-    groups). Called by all 32 lanes of each converting warp after the raw tile and its scales are complete."""
+    groups). ``via_f16`` decodes without the e2m1 / e4m3 -> bf16 conversions, which SM90 lacks. Called by all 32 lanes of
+    each converting warp after the raw tile and its scales are complete."""
     width = cutlass.const_expr(dst.tma_granu_elems)
     if cutlass.const_expr(width * 2 != dst_swizzle):
         raise ValueError("NVFP4 KV: destination swizzle must match the half-width TMA subtile")
@@ -215,7 +231,7 @@ def convert_nvfp4_smem_tile(
     per = cutlass.const_expr(sf_row_elems // 4)
     sf_steps = cutlass.const_expr(_nvfp4_sf_steps(chunks, step, width, rows, sf_row_elems, sf_swizzled))
     lane = cute.arch.thread_idx()[0] % cutlass.Int32(32)
-    asm = cutlass.const_expr(_nvfp4_strided_asm(out_dtype, chunks, step // 2, 2 * step, sf_steps))
+    asm = cutlass.const_expr(_nvfp4_strided_asm(out_dtype, chunks, step // 2, 2 * step, sf_steps, via_f16))
     for base in cutlass.range(part * 256, step, 256 * parts, unroll=1):
         logical = base + lane * cutlass.Int32(8)
         col = logical % cutlass.Int32(width)
