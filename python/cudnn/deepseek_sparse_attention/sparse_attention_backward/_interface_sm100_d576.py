@@ -34,10 +34,10 @@ def _workspace_alignment(deterministic: bool) -> int:
     return 32 if deterministic else 16
 
 
-def _direct_dkv(sq, skv, num_heads, max_topk, deterministic, dkv_dtype):
-    """Sparse two-CTA queries save a full KV pass by depositing in output order."""
-    supported_shape = (num_heads in (96, 128) and max_topk in (128, 512)) or (num_heads == 96 and max_topk == 2048)
-    return not deterministic and dkv_dtype == torch.float32 and supported_shape and sq > 1 and skv >= 64 * sq
+def _logical_dkv(sq, skv, num_heads, max_topk, deterministic, dkv_dtype):
+    """Use public-order deposits for sparse multi-query plans at the measured widths."""
+    supported_shape = num_heads in (96, 128) and (max_topk in (128, 512) or (max_topk == 2048 and (num_heads == 96 or dkv_dtype == torch.bfloat16)))
+    return not deterministic and supported_shape and sq > 1 and skv >= 64 * sq
 
 
 def _workspace_sizes(
@@ -55,7 +55,7 @@ def _workspace_sizes(
     stats, dkv = _workspace_shapes_sm100(
         total_s_q, total_s_kv, 576, num_heads, deterministic, backend, max_topk=max_topk, launch_pairs=launch_pairs, dkv_mode=dkv_mode
     )
-    direct = _direct_dkv(total_s_q, total_s_kv, num_heads, max_topk, deterministic, dkv_dtype)
+    direct = dkv_dtype == torch.float32 and _logical_dkv(total_s_q, total_s_kv, num_heads, max_topk, deterministic, dkv_dtype)
     return math.prod(stats), 0 if direct else math.prod(dkv)
 
 
@@ -159,12 +159,13 @@ def _compile_d576_2cta(
     rank_rounds: int = 0,
     odo_precompute: bool = False,
     dkv_dtype: torch.dtype = torch.bfloat16,
-    direct_dkv: bool = False,
+    logical_dkv: bool = False,
 ):
     """Compile from metadata; sequence extents and scale remain runtime inputs.
 
     ``dkv_dtype`` selects the output type independently of BF16 inputs.
-    ``direct_dkv`` binds the output as the atomic accumulator and omits dKV scratch.
+    ``logical_dkv`` selects public-order deposits. FP32 output then doubles as
+    the accumulator, while BF16 output is rounded from an FP32 workspace.
     ``rank_rounds`` is the conflict-rank plan's wave round count (zero: private-plane
     or nondeterministic plan, see ``_rank_shard_rounds``);
     ``odo_precompute`` selects the O*dO precompute launch (``_odo_precompute``)
@@ -231,7 +232,7 @@ def _compile_d576_2cta(
     # Deterministic dKV scratch exceeds 2 GiB for long sequences. Its byte
     # extent must remain wide when TVM-FFI binds the caller-owned workspace.
     stats_workspace = tensor(cutlass.Uint8, (cute.sym_int64(),))
-    dkv_workspace = None if direct_dkv else tensor(cutlass.Uint8, (cute.sym_int64(),), _workspace_alignment(deterministic))
+    dkv_workspace = None if logical_dkv and dkv_dtype == torch.float32 else tensor(cutlass.Uint8, (cute.sym_int64(),), _workspace_alignment(deterministic))
     if not deterministic:
         kernel_cls = FlashAttentionDSABackwardSm100H128D576TwoCTA
     elif rank_rounds:
@@ -253,6 +254,7 @@ def _compile_d576_2cta(
             kernel_kwargs["rank_rounds"] = int(rank_rounds)
             kernel_kwargs["odo_precompute"] = bool(odo_precompute)
     kernel = kernel_cls(**kernel_kwargs)
+    kernel.logical_bf16_scratch = logical_dkv and dkv_dtype == torch.bfloat16
     return cute.compile(
         kernel,
         (cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(576), (cutlass.Int32(num_heads), cutlass.Int32(1))),
@@ -440,7 +442,7 @@ def flash_attn_bwd_sm100_d576_2cta(
             rank_rounds,
             _odo_precompute(skv, max_topk, deterministic, num_heads, dkv_mode),
             dkv_dtype,
-            _direct_dkv(sq, skv, num_heads, max_topk, deterministic, dkv_dtype),
+            _logical_dkv(sq, skv, num_heads, max_topk, deterministic, dkv_dtype),
         )
         current_stream = resolve_stream(current_stream)
         with torch_stream_context(current_stream):

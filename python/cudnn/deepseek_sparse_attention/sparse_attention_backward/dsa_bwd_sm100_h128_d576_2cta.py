@@ -35,7 +35,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05, warp
 from cutlass.cute.typing import BFloat16, Float32, Int32, Uint32
 from cudnn._cutlass_compat import LayoutEnum, SmemAllocator, TmemAllocator
-from ._convert_d576 import transpose_dkv_quad
+from ._dkv_writeback_sm100 import transpose_dkv_quad
 from ..sparse_attention_forward._tma_gather4 import TMA_GATHER4_AVAILABLE, tma_gather4_cta1
 from ._rank_common_sm100 import _partial_cta_sync
 from .dsa_bwd_sm100_h128_d576_2cta_deterministic import TwoCTADeterministicReduction, ordered_dkv_quad
@@ -815,6 +815,8 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
     REDUCER_SETMAXREG = 96
     MATH_EPI_SETMAXREG = 200
     REDUCER_EPI_SETMAXREG = 24
+
+    logical_bf16_scratch = False
 
     def __init__(
         self,
@@ -1875,12 +1877,14 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                 stream=stream,
                 min_blocks_per_mp=1,
             )
-        self.block_seq = 4 if self.max_topk >= 2048 else 32
+        self.block_seq = 8 if self.logical_bf16_scratch else (4 if self.max_topk >= 2048 else 32)
         self.num_threads_D_convert = 32
-        self.num_threads_seq = 4 if self.max_topk >= 2048 else self.block_seq
+        self.num_threads_seq = self.block_seq
         # Direct FP32 deposits leave only the dSink blocks in the final launch.
         convert_rows = Int32(0) if cutlass.const_expr(self.direct_dkv) else mKV.shape[0]
         convert_grid_x = (convert_rows + self.block_seq - 1) // self.block_seq
+        if cutlass.const_expr(self.logical_bf16_scratch):
+            convert_grid_x = Int32(cute.ceil_div(cutlass.Int64(convert_rows) * self.head_dim, self.num_threads_seq * 32 * 8))
         if cutlass.const_expr(not self.SINGLE_QUERY and (not self.deterministic)):
             dsink_chunks_per_block = self.num_threads_D_convert * self.num_threads_seq // self.DSINK_THREADS
             fused_grid_x = convert_grid_x + cute.ceil_div(problem_shape[0], self.DSINK_BLOCK_Q * dsink_chunks_per_block)
@@ -2078,7 +2082,7 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
     @cute.jit
     def _atomic_add_dkv_quad(self, dkv, kv_index, seqlen_kv, batch, panel, dp_idx, values):
         vector = dp_idx // Int32(4)
-        if cutlass.const_expr(self.direct_dkv and self.max_topk >= 512):
+        if cutlass.const_expr(self.logical_bf16_scratch or (self.direct_dkv and self.max_topk >= 512)):
             # Lanes differing in bits 2 and 3 hold the same KV row. Transpose
             # their 4x4 register tile so each lane can add four adjacent columns.
             # Every reducer lane participates, including lanes with a masked key.
@@ -2086,10 +2090,10 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
         if kv_index >= Int32(0) and kv_index < seqlen_kv:
             row = dkv[None, kv_index, (0, batch)]
             base = row.iterator + panel * Int32(128)
-            if cutlass.const_expr(self.direct_dkv):
+            if cutlass.const_expr(self.direct_dkv or self.logical_bf16_scratch):
                 # Undo the same 32-column permutation as convert_dkv.
                 group = base + (vector // 8) * 32 + ((vector % 8) // 4) * 4
-                if cutlass.const_expr(self.max_topk >= 512):
+                if cutlass.const_expr(self.logical_bf16_scratch or self.max_topk >= 512):
                     cute.arch.atomic_add((group + (vector % 4) * 8).llvm_ptr, values.load())
                 else:
                     for j in cutlass.range_constexpr(4):
@@ -2321,26 +2325,42 @@ class FlashAttentionDSABackwardSm100H128D576TwoCTA:
                         q_idx += 1
                     ptr = d_sink.iterator + cute.crd2idx((head_idx, (0, batch_idx)), d_sink.layout)
                     cute.arch.atomic_add(ptr.llvm_ptr, acc_0 + acc_1 + (acc_2 + acc_3))
-        seq_id = self.block_seq * seq_block_idx + tidy
-        if seq_id < seqlen:
-            acc_row = mdKV_acc[None, seq_id, (0, batch_idx)]
-            out_row = mdKV[None, seq_id, (0, batch_idx)]
-            source_base = tidx * Int32(16)
-            source = acc_row.iterator + source_base
-            values = (*_load_f32x4(source), *_load_f32x4(source + Int32(4)), *_load_f32x4(source + Int32(8)), *_load_f32x4(source + Int32(12)))
-            chunk = source_base // Int32(32) * Int32(32)
-            a0 = source_base % Int32(32) // Int32(4)
-            for b in cutlass.range_constexpr(4):
-                output_base = chunk + a0 + b * Int32(8)
-                if cutlass.const_expr(mdKV.element_type == Float32):
-                    _store_f32x4(out_row.iterator + output_base, values[b], values[b + 4], values[b + 8], values[b + 12])
-                else:
-                    packed01 = _dq_pack_bf16x2(values[b], values[b + 4])
-                    packed23 = _dq_pack_bf16x2(values[b + 8], values[b + 12])
-                    _store_bf16x4_ordinary(out_row.iterator + output_base, packed01, packed23)
-            for tail_half in cutlass.range_constexpr(2):
-                d = Int32(self.D_HEAD) + tidx + Int32(32 * tail_half)
-                out_row[d] = mdKV.element_type(acc_row[d])
+        if cutlass.const_expr(self.logical_bf16_scratch):
+            # The producer deposited in output order. Each thread rounds eight
+            # contiguous values, including the D64 tail, with one 16-byte store.
+            offset = (cutlass.Int64(seq_block_idx) * self.num_threads_seq * 32 + tidy * 32 + tidx) * 8
+            if offset < cutlass.Int64(seqlen) * self.head_dim:
+                source = mdKV_acc.iterator + offset
+                lo = _load_f32x4(source)
+                hi = _load_f32x4(source + 4)
+                _dq_store_bf16x8_streaming(
+                    mdKV.iterator + offset,
+                    _dq_pack_bf16x2(lo[0], lo[1]),
+                    _dq_pack_bf16x2(lo[2], lo[3]),
+                    _dq_pack_bf16x2(hi[0], hi[1]),
+                    _dq_pack_bf16x2(hi[2], hi[3]),
+                )
+        else:
+            seq_id = self.block_seq * seq_block_idx + tidy
+            if seq_id < seqlen:
+                acc_row = mdKV_acc[None, seq_id, (0, batch_idx)]
+                out_row = mdKV[None, seq_id, (0, batch_idx)]
+                source_base = tidx * Int32(16)
+                source = acc_row.iterator + source_base
+                values = (*_load_f32x4(source), *_load_f32x4(source + Int32(4)), *_load_f32x4(source + Int32(8)), *_load_f32x4(source + Int32(12)))
+                chunk = source_base // Int32(32) * Int32(32)
+                a0 = source_base % Int32(32) // Int32(4)
+                for b in cutlass.range_constexpr(4):
+                    output_base = chunk + a0 + b * Int32(8)
+                    if cutlass.const_expr(mdKV.element_type == Float32):
+                        _store_f32x4(out_row.iterator + output_base, values[b], values[b + 4], values[b + 8], values[b + 12])
+                    else:
+                        packed01 = _dq_pack_bf16x2(values[b], values[b + 4])
+                        packed23 = _dq_pack_bf16x2(values[b + 8], values[b + 12])
+                        _store_bf16x4_ordinary(out_row.iterator + output_base, packed01, packed23)
+                for tail_half in cutlass.range_constexpr(2):
+                    d = Int32(self.D_HEAD) + tidx + Int32(32 * tail_half)
+                    out_row[d] = mdKV.element_type(acc_row[d])
 
     @cute.jit
     def _gather_score_kv_tma_upper(

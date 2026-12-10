@@ -70,7 +70,7 @@ class SparseAttentionBackward(APIBase):
     ):
         """Capture the sample tensor contract and execution policy.
 
-        On SM100-family D576 plans, ``sample_dkv`` may select
+        On SM100-family D512 and D576 plans, ``sample_dkv`` may select
         an FP32 output. Omitting it selects the KV dtype.
 
         ``q_cluster_mode='adaptive_pair'`` opts H16/H32 Dqk576 into the
@@ -378,8 +378,8 @@ class SparseAttentionBackward(APIBase):
             self._value_error_if(mode_error is not None, mode_error)
         if self._dkv_dtype != self.kv_desc.dtype:
             self._value_error_if(
-                major != 10 or head_dim != 576 or self._dkv_dtype != torch.float32,
-                "FP32 dkv output requires SM100-family D576; otherwise dkv must match the KV dtype",
+                major != 10 or self._dkv_dtype != torch.float32,
+                "FP32 dkv output requires SM100-family D512 or D576; otherwise dkv must match the KV dtype",
             )
         if self.deterministic and self._backend == "generic_m64":
             # Resolve the shape-dependent policy during support checking so a
@@ -493,7 +493,7 @@ class SparseAttentionBackward(APIBase):
                     rank_rounds,
                     _iface_d576._odo_precompute(*rank_args),
                     self._dkv_dtype,
-                    _iface_d576._direct_dkv(
+                    _iface_d576._logical_dkv(
                         self.q_desc.shape[0], self.kv_desc.shape[0], self.q_desc.shape[1], self.topk_idxs_desc.shape[1], self.deterministic, self._dkv_dtype
                     ),
                 )
@@ -556,6 +556,9 @@ class SparseAttentionBackward(APIBase):
                     self._backend_block_tile,
                     self._wide_addressing,
                     fp32_dkv=self._dkv_dtype == torch.float32,
+                    direct_dkv=_iface_sm100._direct_d512_dkv(
+                        self.q_desc.shape[0], self.kv_desc.shape[0], self._backend, self.topk_idxs_desc.shape[1], False, self._dkv_dtype == torch.float32
+                    ),
                 )
             return
         # SM90 owns concrete-tensor caches and retains first-execute JIT.
@@ -584,7 +587,7 @@ class SparseAttentionBackward(APIBase):
         128-bit selection bitmaps per KV row and query wave. An explicit
         logical cluster size 4, 8, 16, 32, or 64 instead uses 32, 16, 8, 4, or
         2 FP32 planes respectively, followed by packed relay-mask rows. The
-        ordinary H96/H128 D576 two-CTA plan with direct FP32 deposits needs only
+        ordinary two-CTA plan with direct FP32 deposits needs only
         the LSE/OdO statistics workspace. The returned size is authoritative
         for this plan. ``execute()`` accepts a larger contiguous uint8 buffer on
         the plan device but never allocates one.
@@ -632,6 +635,7 @@ class SparseAttentionBackward(APIBase):
             max_topk=self.topk_idxs_desc.shape[1],
             launch_pairs=launch_pairs,
             dkv_mode=self._dkv_mode,
+            fp32_dkv=self._dkv_dtype == torch.float32,
         )
 
     def _deterministic_dkv_route(self) -> Optional[str]:
@@ -686,7 +690,7 @@ class SparseAttentionBackward(APIBase):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Dispatch one validated execution to the active GPU architecture.
 
-        On SM100-family D576 plans, ``dkv`` must match the dtype selected by
+        On SM100-family D512 and D576 plans, ``dkv`` must match the dtype selected by
         ``sample_dkv`` (the KV dtype by default).
 
         Every backend requires ``dq``, ``dkv``, ``d_sink`` and (when
@@ -840,7 +844,7 @@ def sparse_attention_backward_wrapper(
 ) -> TupleDict:
     """High-level wrapper. Returns ``{'dq', 'dkv', 'd_sink'}``.
 
-    On SM100-family D576 plans, pass an FP32 ``dkv`` buffer
+    On SM100-family D512 and D576 plans, pass an FP32 ``dkv`` buffer
     shaped like KV to retain the FP32 accumulator at writeback. With no buffer
     the result has the KV dtype.
 

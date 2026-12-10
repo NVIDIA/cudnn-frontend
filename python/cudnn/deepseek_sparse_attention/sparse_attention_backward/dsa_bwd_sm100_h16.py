@@ -7,7 +7,7 @@ import math
 from typing import Tuple, Type, Optional
 
 from cudnn.frost.tile_dsl._release_zero import release_zero
-from ._convert_d576 import launch_convert_d576
+from ._dkv_writeback_sm100 import launch_convert_dkv
 from ._rank_common_sm100 import _partial_cta_sync
 
 import cutlass
@@ -284,7 +284,7 @@ class FlashAttentionDSABackwardSm100H16:
     @cute.jit
     def finalize_dKV(self, mdKV_acc, mdKV, seqlen, stream):
         """Convert the FP32 dKV accumulator to the public output."""
-        launch_convert_d576(mdKV_acc, mdKV, seqlen, stream)
+        launch_convert_dkv(mdKV_acc, mdKV, seqlen, True, stream)
 
     @cute.jit
     def finalize_dSink(self, sum_OdO, scaled_LSE, mAttnSink, mdSink, problem_shape, stream):

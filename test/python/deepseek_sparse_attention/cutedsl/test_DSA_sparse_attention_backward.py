@@ -3668,16 +3668,17 @@ def test_DSA_sparse_attention_backward_sm100_d576_compile_cache_separates_output
                 artifact = compile_artifact(*args, wide, dkv_dtype=dtype)
                 assert compile_artifact(*args, wide, dkv_dtype=dtype) is artifact
         for topk in (128, 512):
-            assert not interface._direct_dkv(128, 8191, 128, topk, False, torch.float32)
-            assert interface._direct_dkv(128, 8192, 128, topk, False, torch.float32)
+            assert not interface._logical_dkv(128, 8191, 128, topk, False, torch.float32)
+            assert interface._logical_dkv(128, 8192, 128, topk, False, torch.float32)
         ordinary = ((10, 0), 128, True, False, False, False, 128, 74)
-        for direct in (False, True):
-            artifact = compile_artifact(*ordinary, dkv_dtype=torch.float32, direct_dkv=direct)
-            assert compile_artifact(*ordinary, dkv_dtype=torch.float32, direct_dkv=direct) is artifact
+        for dtype in (torch.bfloat16, torch.float32):
+            for logical in (False, True):
+                artifact = compile_artifact(*ordinary, dkv_dtype=dtype, logical_dkv=logical)
+                assert compile_artifact(*ordinary, dkv_dtype=dtype, logical_dkv=logical) is artifact
     finally:
         compile_artifact.cache_clear()
 
-    assert len(compiled) == 6
+    assert len(compiled) == 8
 
 
 @pytest.mark.L0
@@ -4650,27 +4651,35 @@ def test_DSA_sparse_attention_backward_d576_2cta_numerics(s_q, topk, has_topk_le
 
 @pytest.mark.L0
 @pytest.mark.parametrize(
-    "heads,topk,policy,dtype",
+    "dim,heads,topk,policy,dtype",
     [
-        (16, 128, "ordinary", torch.bfloat16),
-        (32, 64, "ordinary", torch.bfloat16),
-        (64, 64, "ordinary", torch.float16),
-        (96, 64, "ordinary", torch.bfloat16),
-        (128, 64, "ordinary", torch.bfloat16),
-        (16, 512, "adaptive_pair", torch.bfloat16),
-        (32, 256, "adaptive_pair", torch.bfloat16),
-        (64, 64, "records", torch.bfloat16),
-        (64, 64, "chain", torch.bfloat16),
-        (32, 64, "shards", torch.bfloat16),
-        (96, 64, "shards", torch.float16),
-        (96, 128, "ordinary", torch.bfloat16),
-        (96, 128, "shards", torch.bfloat16),
-        (128, 128, "ordinary", torch.bfloat16),
-        (128, 128, "records", torch.bfloat16),
-        (128, 128, "shards", torch.bfloat16),
+        (512, 16, 128, "ordinary", torch.bfloat16),
+        (512, 32, 64, "ordinary", torch.float16),
+        (512, 64, 64, "records", torch.bfloat16),
+        (512, 64, 64, "chain", torch.bfloat16),
+        (512, 96, 128, "ordinary", torch.bfloat16),
+        (512, 128, 128, "ordinary", torch.bfloat16),
+        (512, 128, 128, "records", torch.bfloat16),
+        (512, 128, 128, "shards", torch.bfloat16),
+        (576, 16, 128, "ordinary", torch.bfloat16),
+        (576, 32, 64, "ordinary", torch.bfloat16),
+        (576, 64, 64, "ordinary", torch.float16),
+        (576, 96, 64, "ordinary", torch.bfloat16),
+        (576, 128, 64, "ordinary", torch.bfloat16),
+        (576, 16, 512, "adaptive_pair", torch.bfloat16),
+        (576, 32, 256, "adaptive_pair", torch.bfloat16),
+        (576, 64, 64, "records", torch.bfloat16),
+        (576, 64, 64, "chain", torch.bfloat16),
+        (576, 32, 64, "shards", torch.bfloat16),
+        (576, 96, 64, "shards", torch.float16),
+        (576, 96, 128, "ordinary", torch.bfloat16),
+        (576, 96, 128, "shards", torch.bfloat16),
+        (576, 128, 128, "ordinary", torch.bfloat16),
+        (576, 128, 128, "records", torch.bfloat16),
+        (576, 128, 128, "shards", torch.bfloat16),
     ],
 )
-def test_DSA_sparse_attention_backward_d576_fp32_dkv_writeback(heads, topk, policy, dtype):
+def test_DSA_sparse_attention_backward_fp32_dkv_writeback(dim, heads, topk, policy, dtype):
     """Two exact head contributions sum to a narrow-output midpoint in both dV and dK."""
     _require_sm100()
     if policy in ("adaptive_pair", "chain") and torch.cuda.get_device_capability() not in _TWO_CTA_CAPABILITIES:
@@ -4681,9 +4690,9 @@ def test_DSA_sparse_attention_backward_d576_fp32_dkv_writeback(heads, topk, poli
     # Each head contributes dO/2 to dV[0] and dO/4 to the last key coordinate.
     queries = 2 if policy == "adaptive_pair" else 1
     kv_rows = 4096 if policy in ("records", "chain") else topk
-    q = torch.zeros((queries, heads, 576), device="cuda", dtype=dtype)
+    q = torch.zeros((queries, heads, dim), device="cuda", dtype=dtype)
     q[:, :, -1] = 1
-    kv = torch.zeros((kv_rows, 576), device="cuda", dtype=q.dtype)
+    kv = torch.zeros((kv_rows, dim), device="cuda", dtype=q.dtype)
     kv[0, 0] = 1
     indices = torch.arange(topk, device="cuda", dtype=torch.int32).repeat(queries, 1)
     lengths = torch.ones(queries, device="cuda", dtype=torch.int32)
@@ -4742,17 +4751,19 @@ def test_DSA_sparse_attention_backward_d576_fp32_dkv_writeback(heads, topk, poli
 
 @pytest.mark.L0
 @pytest.mark.parametrize("sq", [3, 129], ids=["split", "unsplit"])
-@pytest.mark.parametrize("heads,topk", [(96, 128), (96, 512), (96, 2048), (128, 128), (128, 512)])
-def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv(sq, heads, topk):
+@pytest.mark.parametrize(
+    "dim,heads,topk", [(576, 96, 128), (576, 96, 512), (576, 96, 2048), (576, 128, 128), (576, 128, 512), (512, 128, 128), (512, 128, 512), (512, 128, 2048)]
+)
+def test_DSA_sparse_attention_backward_direct_fp32_dkv(sq, dim, heads, topk):
     """Check every permuted column, colliding queries and cold graph replay with stats-only scratch."""
     _require_h128_two_cta()
     from cudnn import DSA
 
     skv = max(topk, 64 * sq) + 1
     dtype = torch.bfloat16
-    q = torch.zeros((sq, heads, 576), device="cuda", dtype=dtype)
+    q = torch.zeros((sq, heads, dim), device="cuda", dtype=dtype)
     q[:, :, -1] = 1
-    kv = torch.zeros((skv, 576), device="cuda", dtype=dtype)
+    kv = torch.zeros((skv, dim), device="cuda", dtype=dtype)
     kv[:, 0] = 1
     out = torch.zeros((sq, heads, 512), device="cuda", dtype=dtype)
     out[:, :, 0] = 0.5
@@ -4783,7 +4794,7 @@ def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv(sq, heads, topk):
     dq, dsink = torch.empty_like(q), torch.empty_like(sink)
     expected = torch.zeros_like(dkv)
     expected[0, :512] = (pattern + 1 / 256) / 2
-    expected[0, -1] = (1 + 1 / 256) / 4
+    expected[0, -1] += (1 + 1 / 256) / 4
     expected[-1] = 2 * expected[0]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -4802,19 +4813,20 @@ def test_DSA_sparse_attention_backward_d576_direct_fp32_dkv(sq, heads, topk):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("heads,topk", [(16, 512), (32, 512), (64, 512), (96, 512), (96, 2048), (128, 512)])
+@pytest.mark.parametrize("dim", [512, 576])
 @torch_fork_set_rng(seed=512)
-def test_DSA_sparse_attention_backward_d576_fp32_dkv_full_tiles(heads, topk):
+def test_DSA_sparse_attention_backward_fp32_dkv_full_tiles(heads, topk, dim):
     """Use row-dependent dK and column-dependent dV to check the warp transpose with every slot active."""
-    if heads in (96, 128):
+    if heads == 128 or (heads == 96 and dim == 576):
         _require_h128_two_cta()
     else:
         _require_sm100()
     from cudnn import DSA
 
     sq, skv = 3, 2 * topk + 1
-    q = torch.zeros((sq, heads, 576), dtype=torch.bfloat16, device="cuda")
-    q[:, 0, 1:] = torch.arange(575, device="cuda") % 13
-    kv = torch.zeros((skv, 576), dtype=q.dtype, device="cuda")
+    q = torch.zeros((sq, heads, dim), dtype=torch.bfloat16, device="cuda")
+    q[:, 0, 1:] = torch.arange(dim - 1, device="cuda") % 13
+    kv = torch.zeros((skv, dim), dtype=q.dtype, device="cuda")
     selected = torch.randperm(skv, device="cuda")[:topk]
     # All logits are zero. The values sum to zero and the KV softmax is uniform.
     kv[selected, 0] = ((torch.arange(topk, device="cuda") % 2) * 2 - 1).to(kv.dtype)
@@ -4831,7 +4843,10 @@ def test_DSA_sparse_attention_backward_d576_fp32_dkv_full_tiles(heads, topk):
     expected[selected, :512] += (sq / topk) * dout[0, 0].float()
     torch.testing.assert_close(dkv, expected, rtol=0, atol=0)
 
-    if heads in (16, 32, 64):
+    default = DSA.sparse_attention_backward_wrapper(q, kv, out, dout, lse, sink, indices, softmax_scale=1.0)["dkv"]
+    torch.testing.assert_close(default, expected.to(kv.dtype), rtol=0, atol=0)
+
+    if dim == 512 or heads in (16, 32, 64):
         # Contiguous slices may start one element past an aligned allocation.
         for dtype in (torch.bfloat16, torch.float32):
             storage = torch.full((dkv.numel() + 2,), -99, dtype=dtype, device="cuda")
@@ -4843,11 +4858,12 @@ def test_DSA_sparse_attention_backward_d576_fp32_dkv_full_tiles(heads, topk):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("heads,topk", [(64, 64), (128, 128)])
+@pytest.mark.parametrize("dim", [512, 576])
 @torch_fork_set_rng(seed=576)
-def test_DSA_sparse_attention_backward_d576_fp32_dkv_captured_plan(heads, topk):
+def test_DSA_sparse_attention_backward_fp32_dkv_captured_plan(heads, topk, dim):
     """Reject a narrow output before launch, then capture and replay the FP32 plan with new dO."""
     _require_sm100()
-    plan, inputs, (dq, dkv, ds), lengths, scale, workspace = _plan_case(heads, 576, topk, deterministic=True, has_topk_length=True, dkv_dtype=torch.float32)
+    plan, inputs, (dq, dkv, ds), lengths, scale, workspace = _plan_case(heads, dim, topk, deterministic=True, has_topk_length=True, dkv_dtype=torch.float32)
     kwargs = dict(topk_length=lengths, softmax_scale=scale, workspace=workspace, d_sink=ds)
     with pytest.raises(ValueError, match="dkv dtype must match the compiled plan"):
         plan.execute(*inputs, dq, torch.empty_like(inputs[1]), **kwargs)
