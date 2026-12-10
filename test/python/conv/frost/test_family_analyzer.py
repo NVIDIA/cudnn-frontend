@@ -243,10 +243,14 @@ def test_dense_analysis_is_independent_of_the_family_cache():
 
 
 def test_family_facts_resolve_target_without_a_graph_handle(monkeypatch):
+    from cudnn import _device, _pygraph
     from cudnn.frost import device
 
     monkeypatch.setattr(device, "current_device", lambda: 7)
     monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 7) if ordinal == 7 else pytest.fail("wrong target device"))
+    # ordinal 7 need not exist: keep the planning scope's stream and green-context queries off it
+    monkeypatch.setattr(_pygraph, "_current_stream", lambda ordinal: None)
+    monkeypatch.setattr(_device, "execution_partition", lambda stream, ordinal: None)
     assert facts(make_graph()).require_2d().device_cc == (10, 7)
 
 
