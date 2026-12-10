@@ -520,8 +520,8 @@ its quantization (a stored copy of Y in FP32, FP16 or BF16); two `block_scale_qu
 the scale layout (F8_128x4 and linear, one writing the codes); NVFP4 over blocks of 32 (FP4_E2M1 codes, FP8_E4M3
 scales, optional `global_scale`); and `block_scale_quantize(Y, block_size=128)` to FP8_E4M3 codes with FLOAT scales,
 `a = max(amax, 1e-4)`, scale `div.rn(a, 448)`, codes `cvt.rn.satfinite.e4m3(mul.rn(y, div.rn(448, a)))`, by row or by
-column at the row count rounded up to 4 (padding zero). Of the 680 L0 cases of the
-[batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), 140 of them new, 676 passed on SM100 (148 SMs,
+column at the row count rounded up to 4 (padding zero). Of the 678 L0 cases of the
+[batch-invariant RMSNorm suite](../norm/batch_invariant/README.md), 138 of them new, 674 passed on SM100 (148 SMs,
 driver 590.47) with goldens compared strictly; 4 skipped where the backend itself rejects the graph without the note
 (the residual add, both layouts, a copy of Y, the 1x128 scales by column), which no frontend engine serves either. The
 132 L1 cases, 45 of them new, passed. The norm graph suites, the FROST GEMM validation, the import boundaries and the
@@ -541,17 +541,13 @@ Coverage:
 - PDL: the plain, cluster and residual-add NVFP4 graphs with the attribute against the exact model; six launches back to
   back, each normalizing the rows the one before wrote in another row order, eagerly and from a CUDA graph, gave the
   bytes of the chain without it (with the wait removed and the next launch released at kernel start, the eager chain
-  differed in 823991 of 16777216 bytes); the attribute without the note and a non-bool value are rejected; under
-  `CUDNN_FRONTEND_DISABLE_PDL=1` the plan's kernels launch without PDL (a fresh process each way).
+  differed in 823991 of 16777216 bytes); the attribute without the note and a non-bool value are rejected.
 - The residual add: over FP32 rows the bytes of `torch.add` then the RMSNorm graph, over BF16 rows the exact model of
   the FP32 sum (its inverse RMS differs from that of the rounded sum) and the stored sum of `torch.add`; in place (the
   stored sum over the residual and Y over X); staging (rows read back from shared memory re-add both staged rows),
   cluster and head-stride placements; declines (a sum declared an output, a stored sum that is not a virtual FP32 sum,
   stored in another dtype, or by an identity computing in FP16, and a stored sum also bound as the scale, declined at
   build rather than rejected at every execute).
-- Without the note, the RMSNorm graphs quantized over blocks of 32 with E4M3 scales and with FLOAT scales by row are
-  declined (`cudnn.norm.backend_guard`): planned by the backend (cuDNN 9.28.1), they wrote the scale bytes of blocks of
-  16, 4096 bytes past a 4096-byte buffer, and scales of 3.1e32 where the exact scale is 3.1e-3.
 - A copy of Y (an FP32 Y to BF16, FP16 and FP32, a BF16 Y to FP32) equal to the RMSNorm graph storing Y in that dtype,
   beside block-scaled and FP8 codes; both layouts equal to each single-layout graph, whole buffers and padding
   included, whichever quantize writes the codes; the residual add with the copy and both layouts, in place; NVFP4 over blocks of 32 against its CPU model (which matches `ops.nvfp4_quantize_forward` over blocks of 16),

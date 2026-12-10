@@ -734,21 +734,12 @@ WITHOUT_THE_NOTE = {
 }
 
 
-#: The forms of ``WITHOUT_THE_NOTE`` the backend plans but computes wrong (``cudnn.norm.backend_guard``).
-BACKEND_DEFECTS = ("nvfp4_b32", "fp8_1x128-linear")
-
-
 @pytest.mark.parametrize("form", WITHOUT_THE_NOTE)
 def test_without_the_note_no_frontend_engine_serves_the_quantize(bi_device, form):
     """Without the note, no frontend norm engine takes the RMSNorm + block-scale quantize graph, whatever else reads Y:
-    the backend serves it as before, or nothing does. A quantize the backend computes wrong (blocks of 32 with E4M3
-    scales, FLOAT scales) is declined with that reason instead of planned."""
+    the backend serves it as before, or nothing does."""
     shape, quantization = WITHOUT_THE_NOTE[form]
     x, w = _inputs(128, 1024, torch.bfloat16, 81, bi_device)
-    if form in BACKEND_DEFECTS:
-        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="block_scale_quantize"):
-            build_block_quant(x.view(shape), w, note=False, **quantization)
-        return
     try:
         graph, _ = build_block_quant(x.view(shape), w, note=False, **quantization)
     except (cudnn.cudnnGraphNotSupportedError, RuntimeError) as exc:

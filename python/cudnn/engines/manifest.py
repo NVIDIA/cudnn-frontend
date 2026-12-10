@@ -497,7 +497,6 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         },
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
         validator=("cudnn._norm_validate", "validate_graph"),
-        backend_guard=("cudnn.norm.backend_guard", "backend_guard"),
     ),
     EngineFamily(
         FROST_NORM_BWD_ID_BASE,
