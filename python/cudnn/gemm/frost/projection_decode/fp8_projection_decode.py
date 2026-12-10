@@ -61,6 +61,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from cudnn.frost import init_order  # imports no framework at module level
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.pdl import cleared
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
 from .kernel.fp8_projection_decode_config import (
@@ -339,7 +340,7 @@ class Fp8ProjectionDecode:
             form = pick(self.numerics, rows, r["SM_COUNT"], r["SMEM_PER_SM_BYTES"], r["SMEM_OPTIN_BYTES"])
         else:
             form = self.form
-        cfg = resolve_form(self.numerics, rows, form, r, pdl=self.pdl, pdl_release=self.pdl_release)
+        cfg = cleared(resolve_form(self.numerics, rows, form, r, pdl=self.pdl, pdl_release=self.pdl_release))
         try:
             validate_cfg(cfg)
         except ValueError as e:

@@ -60,6 +60,7 @@ from typing import Any, Dict, Optional, Tuple
 from cudnn._torch_stream import device_context  # imports no framework at module level
 from cudnn.frost import init_order  # imports no framework at module level
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.pdl import cleared
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
 from .kernel.gate_quant_decode_config import MAX_ROWS, Cfg, blocks_for, default_cfg, validate_cfg, validate_rows, validate_width
@@ -279,7 +280,7 @@ class AttentionGateQuantDecode:
     def _with_launch_fields(self, cfg: Cfg) -> Cfg:
         """``cfg`` with the entry's launch knob (a knob left None keeps the config's own field), validated.  The field is part of the
         config, so of the compile key: the released and the plain form are two compiled entries."""
-        return validate_cfg(cfg if self.pdl_release is None else replace(cfg, PDL_RELEASE=self.pdl_release))
+        return cleared(validate_cfg(cfg if self.pdl_release is None else replace(cfg, PDL_RELEASE=self.pdl_release)))
 
     def cfg_for(self, rows: int) -> Cfg:
         """The config a call of ``rows`` rows runs: the caller's, else the pick for ``(rows, width)`` on this part (resolved at
