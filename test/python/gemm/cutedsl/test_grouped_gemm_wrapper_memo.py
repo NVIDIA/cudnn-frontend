@@ -602,7 +602,7 @@ def test_glu_bf16_wrapper_reuses_compile_for_runtime_geglu_scalars(monkeypatch):
         generate_c=True,
     )
 
-    import cudnn
+    from cudnn import grouped_gemm_glu_wrapper_sm100
 
     scalar_sets = [
         dict(geglu_alpha=1.702, glu_clamp_min=-7.0, glu_clamp_max=7.0, linear_offset=1.0),
@@ -615,7 +615,7 @@ def test_glu_bf16_wrapper_reuses_compile_for_runtime_geglu_scalars(monkeypatch):
     outputs = []
     observed_memo_stores = []
     for scalars in scalar_sets:
-        out = cudnn.grouped_gemm_glu_wrapper_sm100(**common, **scalars)
+        out = grouped_gemm_glu_wrapper_sm100(**common, **scalars)
         torch.cuda.synchronize()
         assert compile_count == 1
         observed_memo_stores.append(memo.stores)
@@ -674,7 +674,7 @@ def test_glu_bf16_wrapper_cache_specializes_situ_beta1_only(monkeypatch):
         generate_c=True,
     )
 
-    import cudnn
+    from cudnn import grouped_gemm_glu_wrapper_sm100
 
     observed_counts = []
     observed_memo_stores = []
@@ -688,7 +688,7 @@ def test_glu_bf16_wrapper_cache_specializes_situ_beta1_only(monkeypatch):
         dict(situ_beta1=2.0, situ_beta2=8.0),
     ]
     for scalars in cases:
-        out = cudnn.grouped_gemm_glu_wrapper_sm100(**common, **scalars)
+        out = grouped_gemm_glu_wrapper_sm100(**common, **scalars)
         torch.cuda.synchronize()
         observed_counts.append(compile_count)
         observed_memo_stores.append(memo.stores)
@@ -710,3 +710,35 @@ def test_glu_bf16_wrapper_cache_specializes_situ_beta1_only(monkeypatch):
     assert not torch.equal(raw_bytes(outputs[1]), raw_bytes(outputs[2]))
     assert torch.equal(raw_bytes(outputs[0]), raw_bytes(outputs[3]))
     assert torch.equal(raw_bytes(outputs[2]), raw_bytes(outputs[4]))
+
+
+@pytest.mark.L0
+def test_dglu_bf16_wrapper_specializes_both_situ_betas(monkeypatch):
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("BF16 dsituglu requires SM100/SM103")
+
+    from cudnn.gemm.cutedsl.grouped.dglu import api as dglu_api
+    from gemm.cutedsl.test_grouped_gemm_dglu_gate_then_up import bf16_activation_inputs
+
+    memo = install_memo(monkeypatch, dglu_api, "_dglu_wrapper_memo")
+    monkeypatch.setattr(dglu_api, "_cache_of_GroupedGemmDgluSm100Objects", {})
+    p, common = bf16_activation_inputs(n=128)
+    # Bypass the independent C++ replay cache so this test observes the wrapper
+    # memo and compiled plan selection for every invocation.
+    import inspect
+
+    call = inspect.unwrap(dglu_api.grouped_gemm_dglu_wrapper_sm100)
+
+    def invoke(**betas):
+        result = call(**common, c_tensor=p["c"], dprob_tensor=torch.zeros_like(p["dprob"]), act_func="dsituglu", d_dtype=torch.float32, **betas)
+        return result["d_row_tensor"]
+
+    first = invoke()
+    second = invoke(situ_beta2=8.0)
+    third = invoke(situ_beta1=2.0, situ_beta2=8.0)
+    assert memo.stores == len(dglu_api._cache_of_GroupedGemmDgluSm100Objects) == 3
+    assert not torch.equal(first, second)
+    assert not torch.equal(second, third)
+    for expected, betas in ((first, {}), (second, {"situ_beta2": 8.0}), (third, {"situ_beta1": 2.0, "situ_beta2": 8.0})):
+        assert torch.equal(raw_bytes(invoke(**betas)), raw_bytes(expected))
+    assert memo.stores == 3

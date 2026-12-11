@@ -18,9 +18,8 @@ For jitted BF16 JAX programs use the same entry point `grouped_gemm_glu_jax_sm10
 
 **Unified Grouped GEMM + GLU fusion**: one public class and wrapper select a
 plain BF16 or legacy block-scaled grouped GEMM fused with a GLU epilogue
-(SwiGLU, GeGLU, or SM100/SM103 SiTU-GLU) on NVIDIA Blackwell GPUs (SM100/SM103),
-with a block-scaled forward path on Rubin (SM107). The operation is
-implemented with CUTLASS/CuTe DSL.
+(SwiGLU, GeGLU, or SM100/SM103 SiTU-GLU) on NVIDIA Blackwell GPUs (SM100/SM103)
+and Rubin (SM107). The operation is implemented with CUTLASS/CuTe DSL.
 
 This is a **unified API** that supports both weight layout modes:
 - **Dense mode**: All expert weights packed into a single contiguous `(N, K, L)` tensor
@@ -138,9 +137,13 @@ scale buffers keep the ordinary activated-channel order in either mode.
 `supports_glu_layouts` on the public wrapper/class advertises this option;
 `supports_canonical_layouts` only describes tensor ranks and strides.
 
-`gate_then_up` requires Torch tensors, SwiGLU, K-major FC1 weights, and
-`N/2` divisible by 128. Both packed expert weights and discrete expert
-pointers are supported. The supported precision contracts are:
+`gate_then_up` requires Torch tensors, K-major FC1 weights, and `N/2` divisible
+by 128. Both packed expert weights and discrete expert pointers are supported.
+On SM100 and SM103, it supports SwiGLU (`swiglu`), GeGLU (`geglu`, including
+parameterized clamped SwiGLU), and SiTU-GLU (`situglu`) with BF16, NVFP4, or
+MXFP8. On SM107, `gate_then_up` currently supports `swiglu` only. Saved C
+contains the unclamped preactivation in either layout. The supported precision
+contracts are:
 
 | A/B | Input scales | Saved C | D | GPUs |
 | --- | --- | --- | --- | --- |
@@ -150,8 +153,7 @@ pointers are supported. The supported precision contracts are:
 | MXFP8 E4M3 | E8M0, `sf_vec_size=32` | BF16 | E4M3 with row/column scales | SM100, SM103, SM107 |
 
 `supports_gate_then_up_precisions` advertises these precision names
-(`"bf16"`, `"nvfp4"`, `"mxfp8"`). JAX and other precision/activation
-combinations do not acquire canonical branch support from this option.
+(`"bf16"`, `"nvfp4"`, `"mxfp8"`). This layout is not supported with JAX.
 On SM107, block-scaled canonical GLU requires tile N=256 and does not support
 M512/B-reuse. UE5M3 is advertised separately by
 `supports_gate_then_up_sf_fp8_dtype_overrides=("e5m3",)`. Its SFA/SFB tensors
@@ -190,9 +192,11 @@ qualified by the default `(256,256)/(2,1)` validation.
 
 BF16 keeps its existing operand/output views. Bias loads and saved-C stores
 retain their canonical address mapping; no persistent weight permutation or
-additional global repacking kernel is required. Pair this forward option with
-`glu_layout="gate_then_up"` in [dGLU](grouped_gemm_dglu.md), which consumes C
-and writes FC1 gradients in the same canonical order.
+additional global repacking kernel is required. Canonical
+[dGLU (`grouped_gemm_dglu`)](grouped_gemm_dglu.md) consumes C and writes FC1
+gradients in the same canonical order for `dswiglu`, `dgeglu` (including
+clamped SwiGLU), and `dsituglu` across Torch BF16, MXFP8, and NVFP4 on
+SM100/SM103. On SM107, `gate_then_up` currently supports `dswiglu` only.
 
 The remaining block-scaled examples use the default interleaved layout unless
 they explicitly select `gate_then_up`.

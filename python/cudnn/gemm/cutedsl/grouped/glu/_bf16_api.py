@@ -313,8 +313,12 @@ class GroupedGemmGluBf16API(APIBase):
 
         if self.glu_layout == "gate_then_up":
             self._not_implemented_error_if(compute_capability not in (100, 103, 107), "gate_then_up GLU requires SM100/103/107")
+            self._not_implemented_error_if(
+                compute_capability == 107 and self.act_func != "swiglu",
+                "gate_then_up BF16 GLU on SM107 currently supports swiglu only",
+            )
             self._not_implemented_error_if(n % 256 != 0 or self.mma_tiler_mn[1] != 256, "gate_then_up GLU requires N divisible by 256 and tile_N=256")
-            self._not_implemented_error_if(self.b_major != "k" or self.act_func != "swiglu", "gate_then_up GLU requires K-major weights and swiglu")
+            self._not_implemented_error_if(self.b_major != "k", "gate_then_up GLU requires K-major weights")
             self._not_implemented_error_if(
                 self.c_desc.dtype != cutlass.BFloat16 or self.d_desc.dtype != cutlass.BFloat16,
                 "gate_then_up BF16 GLU requires BF16 C/D",

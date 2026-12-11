@@ -1385,8 +1385,9 @@ def grouped_gemm_glu_wrapper_sm100(
     dispatch to grouped_gemm_glu_jax_sm100, including under jax.jit. Set
     sf_vec_size=32 and an explicit FP8 d_dtype; unsupported options raise.
     glu_layout selects persistent branch order for B, bias, SFB, and saved C.
-    The default interleaved_32 preserves the existing layout. gate_then_up accepts
-    contiguous gate and up halves and remaps them inside the SM100/103 kernel.
+    The default interleaved_32 preserves the existing layout. With Torch tensors,
+    gate_then_up accepts contiguous gate and up halves on SM100/103 for swiglu,
+    geglu, and situglu, and on SM107 for swiglu.
     scheduler_counter_tensor optionally supplies a caller-owned CUDA int32 counter
     for dense dynamic scheduling. Initialize it to zero on the execution stream
     before each call; use distinct counters for overlapping invocations and GEMMs.
