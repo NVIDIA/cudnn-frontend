@@ -1252,8 +1252,8 @@ def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
 
 @pytest.mark.L0
 def test_sm120_paged_thd_split_proposed_and_admitted():
-    """SM120 THD queries over paged K/V: an underfilled short-Q launch on the general tile leads with an admitted split; a launch
-    already several waves deep, windows and sinks stay unsplit."""
+    """SM120 THD queries over paged K/V: an underfilled short-Q launch on the general tile leads with an admitted split that fills
+    one wave without spilling a tail; a launch already several waves deep, windows and sinks stay unsplit."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch
     from cudnn.sdpa.fwd.kernels.sm120.half_exact_contract import GENERAL
 
@@ -1265,8 +1265,18 @@ def test_sm120_paged_thd_split_proposed_and_admitted():
     def first(row, x):
         return next(k for k in heuristics._knob_sets(row, x) if mismatch(row.capabilities, x, k) is None)
 
-    for x in (f(), f(d_qk=64, d_v=64), f(causal=False, bottom_right=False), f(h_q=64, h_kv=8, s_q=2, max_total_seq_len_q=2)):
-        assert first(row, x).split_kv > 1, x
+    under = (
+        f(),
+        f(d_qk=64, d_v=64),
+        f(causal=False, bottom_right=False),
+        f(h_q=64, h_kv=8, s_q=2, max_total_seq_len_q=2),
+        f(b=3, h_q=24, h_kv=8, s_q=48, max_total_seq_len_q=48, s_kv=3000),  # no power of two fills the wave
+    )
+    for x in under:
+        k = first(row, x)
+        g = x.h_q // x.h_kv if k.pack_gqa else 1
+        ctas = x.b * (x.h_q // g) * -(-x.s_q * g // 128) * (k.split_kv or 1)
+        assert k.split_kv > 1 and ctas <= 188 < 2 * ctas, (x, k)
     assert (first(row, f(b=64, max_total_seq_len_q=512)).split_kv or 1) == 1  # 1024 unsplit units: past five waves
     for x in (f(window_left=1024), f(has_sink=True)):
         assert first(row, x).split_kv in (None, 1), x
