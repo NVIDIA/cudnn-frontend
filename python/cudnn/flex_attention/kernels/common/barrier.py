@@ -99,10 +99,12 @@ def arrive_cluster_relay(mbar_ptr: cute.Pointer, *, loc=None, ip=None) -> None:
 
 @dsl_user_op
 def wait_cluster_relay(mbar_ptr: cute.Pointer, phase: int | Int32, *, loc=None, ip=None) -> None:
-    """Wait on a local mbarrier with cluster-scoped acquire semantics.
+    """Wait on a local mbarrier with shared-memory-restricted cluster acquire semantics.
 
-    Pairs with :func:`arrive_cluster_relay` so the leader CTA acquires the
-    shared-memory state published by both CTAs in the cluster.
+    Uses a relaxed cluster wait with a suspend tick hint followed by a
+    shared-memory-restricted cluster acquire fence, pairing symmetrically with
+    :func:`arrive_cluster_relay` while avoiding L1 cache invalidations
+    (``CCTL.IVALL``) and unthrottled spin loops on SM100.
     """
     llvm.inline_asm(
         None,
@@ -113,8 +115,9 @@ def wait_cluster_relay(mbar_ptr: cute.Pointer, phase: int | Int32, *, loc=None, 
         """{
             .reg .pred done;
         wait_relay:
-            mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 done, [$0], $1;
+            mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 done, [$0], $1, 10000000;
             @!done bra wait_relay;
+            fence.acquire.sync_restrict::shared::cluster.cluster;
         }""",
         "r,r,~{memory}",
         has_side_effects=True,
