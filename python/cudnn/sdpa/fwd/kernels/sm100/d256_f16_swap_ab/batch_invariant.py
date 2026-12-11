@@ -29,6 +29,16 @@ def chunk_count(facts) -> int:
     return _class.chunk_count(facts)
 
 
+# The persistent walk's CTAs per SM: enough resident CTAs to hide a chunk's load latency (measured best on B200).
+PERSIST_CTAS_PER_SM = 4
+
+
+def persistent_domain(facts) -> bool:
+    """Whether the persistent live-chunk walk (KV_CHUNK_SPLIT=2) serves the graph: its fixed grid comes from the SM
+    count, and its in-kernel walk has no window, key-mask or warp-gathered page form."""
+    return bool(facts.device_sm_count) and facts.window_left is None and not facts.has_key_mask and not _class.warp_gathered(facts)
+
+
 def _live_rows(facts, knobs) -> int:
     group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa else 1
     return facts.s_q * group
@@ -71,6 +81,8 @@ def mismatch(facts, knobs):
         if knobs.cga not in (None, 1) or knobs.sched_policy not in (None, 0) or knobs.cluster_reduce:
             return "the batch-invariant swap-AB placement runs one-CTA units on the direct grid"
         if knobs.kv_chunk_split:
+            if knobs.kv_chunk_split == 2 and not persistent_domain(facts):
+                return "KV_CHUNK_SPLIT=2 (the persistent walk) serves an unwindowed, unmasked graph over TMA-loaded pages on a known SM count"
             if knobs.split_kv not in (None, chunk_count(facts)):
                 return "KV_CHUNK_SPLIT runs one CTA per absolute 512-key chunk; SPLIT_KV is that count, never tuned"
         elif (knobs.split_kv or 1) != 1:
@@ -86,16 +98,23 @@ class Geometry(D256Geometry):
     use_pdl: bool = False
     # Release the fixup after the prologue (the grid fits one wave) instead of at grid exit.
     pdl_early_release: bool = False
+    # The persistent walk's fixed CTA count (KV_CHUNK_SPLIT=2); 0 = one CTA per absolute chunk.
+    persist_ctas: int = 0
 
     def configure_params(self, params):
         params = replace(params, batch_invariant=1)
         if self.head_dim != 256:
-            return replace(super().configure_params(params), decode_pdl_early_release=int(self.pdl_early_release))
+            return replace(super().configure_params(params), decode_pdl_early_release=int(self.pdl_early_release), decode_bi_persist_ctas=self.persist_ctas)
         from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
 
         # The native D256 width keeps the body's own Q and K/V streams; only the live-column softmax is the class's.
         values = vars(replace(params, decode_q_tile=self.query_tile)).copy()
-        values.update(decode_head_dim=256, decode_live_columns=self.live_columns, decode_pdl_early_release=int(self.pdl_early_release))
+        values.update(
+            decode_head_dim=256,
+            decode_live_columns=self.live_columns,
+            decode_pdl_early_release=int(self.pdl_early_release),
+            decode_bi_persist_ctas=self.persist_ctas,
+        )
         return TemplateParamsDecode(**values)
 
 
@@ -113,6 +132,17 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     # One CTA per (batch, head unit, chunk): a unit is a KV head's packed group or one Q head (<= 16 live rows either way).
     # An execute-time shape override can rebind B past the build-time grid, so such a plan keeps the grid-exit release.
     ctas = facts.b * (facts.h_kv if knobs.pack_gqa else facts.h_q) * knobs.split_kv
-    early = use_pdl and not facts.shape_overrides and ctas <= (facts.device_sm_count or 0)
-    geometry = Geometry(SWAP_AB, QUERY_TILE, head_dim=head_dim, live_columns=live_columns, early_q=True, use_pdl=use_pdl, pdl_early_release=early)
+    # The persistent walk keeps the grid-exit release: an early fixup parks its CTAs on the walk's resident slots.
+    persist_ctas = PERSIST_CTAS_PER_SM * facts.device_sm_count if knobs.kv_chunk_split == 2 else 0
+    early = use_pdl and not persist_ctas and not facts.shape_overrides and ctas <= (facts.device_sm_count or 0)
+    geometry = Geometry(
+        SWAP_AB,
+        QUERY_TILE,
+        head_dim=head_dim,
+        live_columns=live_columns,
+        early_q=True,
+        use_pdl=use_pdl,
+        pdl_early_release=early,
+        persist_ctas=persist_ctas,
+    )
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

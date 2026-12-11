@@ -1544,7 +1544,7 @@ def test_keyless_paged_decode_row_stores_the_sink(d):
     vp[o], vp[st] = out["o"], out["stats"]
     run = _Run(g, vp, out, [], _plans(g))
     splits = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.KV_CHUNK_SPLIT, 0) for plan in run.plans}
-    assert splits == ({0, 1} if HAS_SPLIT else {0}), splits
+    assert {0, 1} <= splits if HAS_SPLIT else splits == {0}, splits
     first = None
     for plan in run.plans:
         run.launch(plan)

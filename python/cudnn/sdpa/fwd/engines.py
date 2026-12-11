@@ -305,15 +305,18 @@ class SdpaFwdKnobs:
     # partials there, in the separate reduction pass's own order, instead of a second launch. None and False are the
     # two-launch form. Meaningful with split_kv > 1 only; a row that cannot run it for the plan declines the request.
     cluster_reduce: Optional[bool] = None
-    # Batch-invariant rows only: run each absolute KV chunk in its own CTA and fold them with the ordered fixup (True), or
-    # fold every chunk in the row's CTA (None / False). The same bits either way; split_kv then is the chunk count.
-    kv_chunk_split: Optional[bool] = None
+    # Batch-invariant rows only: fold every chunk in the row's CTA (None / 0), run each absolute KV chunk in its own CTA
+    # (1), or walk the live chunks on a fixed SM-sized grid (2); the ordered fixup folds the split forms. The same bits
+    # every way; split_kv then is the chunk count.
+    kv_chunk_split: Optional[int] = None
     # The engine chooses the split count at execute from the live sizes (True); split_kv then only marks the split path.
     # None / False: split_kv is the count, as recorded.
     split_kv_runtime: Optional[bool] = None
 
     # The 0/1 knobs: a public record carries them as ints, the native field is a bool.
-    _BOOL_KNOBS = ("pack_gqa", "cluster_reduce", "kv_chunk_split", "split_kv_runtime")
+    _BOOL_KNOBS = ("pack_gqa", "cluster_reduce", "split_kv_runtime")
+    # Enumerated int knobs: field -> admitted values.
+    _ENUM_KNOBS = {"kv_chunk_split": (0, 1, 2)}
 
     # field name -> cudnn.knob_type member name (resolved lazily: the compiled
     # module is not importable at class-definition time in every build).
@@ -353,7 +356,7 @@ class SdpaFwdKnobs:
             if field is None:
                 raise ValueError(f"knob {knob.name} is not a tuning axis of the SDPA-forward engines")
             if isinstance(value, bool):
-                if field not in cls._BOOL_KNOBS:
+                if field not in cls._BOOL_KNOBS and field not in cls._ENUM_KNOBS:
                     raise ValueError(f"knob {knob.name} value must be an int, got {value!r}")
                 value = int(value)
             if not isinstance(value, int):
@@ -362,6 +365,8 @@ class SdpaFwdKnobs:
                 raise ValueError(f"knob {knob.name} value must be an int, got {value!r}")
             if field in cls._BOOL_KNOBS and value not in (0, 1):
                 raise ValueError(f"knob {knob.name} must be 0 or 1, got {value}")
+            if field in cls._ENUM_KNOBS and value not in cls._ENUM_KNOBS[field]:
+                raise ValueError(f"knob {knob.name} must be one of {cls._ENUM_KNOBS[field]}, got {value}")
             kwargs[field] = bool(value) if field in cls._BOOL_KNOBS else value
         return cls(**kwargs)
 
@@ -2136,7 +2141,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             "with SPLIT_KV > 1 marking the split path"
         )
     if knobs is not None and knobs.kv_chunk_split and not capabilities.batch_invariant:
-        return "KV_CHUNK_SPLIT=1 (one absolute KV chunk per CTA) is a placement of the batch-invariant rows; this engine has no such form"
+        return "KV_CHUNK_SPLIT (an absolute KV chunk split) is a placement of the batch-invariant rows; this engine has no such form"
     if knobs is not None and knobs.kv_chunk_split and knobs.split_kv is None:
         # The launch checks below must see the split count lower() launches: the graph's absolute chunk count.
         for owner in (_sm90_bi_owner, _sm100_bi_owner, _sm100_bi_swap_owner):

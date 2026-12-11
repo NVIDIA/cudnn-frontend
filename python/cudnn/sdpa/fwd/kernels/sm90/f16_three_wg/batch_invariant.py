@@ -99,6 +99,8 @@ def mismatch(facts, knobs):
         if knobs.cga not in (None, 1):
             return "the batch-invariant class runs one-CTA clusters"
         if knobs.kv_chunk_split:
+            if knobs.kv_chunk_split == 2:
+                return "KV_CHUNK_SPLIT=2 (the persistent live-chunk walk) is the swap-AB placement's form"
             if not split_domain(facts):
                 return "KV_CHUNK_SPLIT serves dense queries, or THD queries over paged K/V, at head dims up to 256"
             if knobs.split_kv not in (None, chunk_count(facts)):

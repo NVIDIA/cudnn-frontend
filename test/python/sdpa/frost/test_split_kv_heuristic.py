@@ -495,6 +495,22 @@ def test_bi_swap_split_leads_by_its_own_unit_count(group, batch):
     assert bool(plans[0][1].kv_chunk_split) == (2 * batch * 4 <= B200_SMS), plans[:2]
 
 
+@pytest.mark.parametrize("batch", [8, 32, 100])
+def test_bi_swap_persistent_walk_placement(batch):
+    """KV_CHUNK_SPLIT=2 (the persistent walk) is offered beside every swap-AB split plan and leads a grid of at most two
+    units per SM over a long cache; it never reaches a gathered page, a window or another engine."""
+    from cudnn.sdpa.fwd.heuristics import BI_PERSIST_LEAD_MIN_CHUNKS, BI_PERSIST_LEAD_UNITS_PER_SM
+
+    hk = 8
+    plans = _bi_plans(b=batch, h_q=4 * hk, h_kv=hk, d_qk=128, d_v=128, s_kv=32768, device_cc=(10, 0))
+    assert all(name == "sdpa_fwd_sm100_bi_swap" for name, k in plans if k.kv_chunk_split == 2), plans
+    assert any(k.kv_chunk_split == 2 for _, k in plans), plans
+    assert 32768 // 512 >= BI_PERSIST_LEAD_MIN_CHUNKS
+    assert (plans[0][1].kv_chunk_split == 2) == (batch * hk <= BI_PERSIST_LEAD_UNITS_PER_SM * B200_SMS), plans[:2]
+    for kw in (dict(page_size=1), dict(window_left=1024)):
+        assert not any(k.kv_chunk_split == 2 for _, k in _bi_plans(b=batch, h_q=4 * hk, h_kv=hk, d_qk=128, d_v=128, s_kv=32768, device_cc=(10, 0), **kw)), kw
+
+
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("d", [64, 128, 256])
 def test_bi_swap_split_leads_a_gathered_decode_past_half_the_sms(device_cc, d):
