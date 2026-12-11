@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Recognize the small graph envelope served by the Frost convolution engine.
+"""Recognize the small graph envelope served by the Frost convolution engines.
 
 The analyzer deliberately separates graph matching from kernel compilation so
 new fusion patterns can be added without growing conditionals in the engine.
 Forward convolutions support the fusion patterns described by ``analyze_fprop``;
-weight gradients accept a convolution with an optional unary epilogue.
+weight gradients accept a convolution with an optional unary epilogue; data
+gradients accept a convolution with an optional unary or binary
+activation-backward epilogue.
 """
 
 from __future__ import annotations
@@ -126,66 +128,61 @@ class DgradGraph:
     aux: Optional[Tensor] = None
 
 
+def _match_grad_conv(
+    graph: pygraph,
+    node_type: NodeType,
+    input_ports: tuple[str, str],
+    output_port: str,
+    owner: str,
+    *,
+    allow_backward_epilogue: bool = False,
+):
+    """Match one gradient conv node and its optional unary/backward epilogue."""
+    convs = [n for n in graph.nodes if n.node_type == node_type]
+    if len(convs) != 1:
+        raise NotImplementedError(f"{owner} requires one {node_type.name} node")
+    node = convs[0]
+    if set(node.inputs) != set(input_ports) or set(node.outputs) != {output_port}:
+        raise NotImplementedError(f"{owner} requires {input_ports[0]}, {input_ports[1]}, and {output_port} ports")
+    in0, in1, conv_out = node.inputs[input_ports[0]], node.inputs[input_ports[1]], node.outputs[output_port]
+    mode, attrs, epi, aux = "identity", (), None, None
+    output = conv_out
+    supported = SUPPORTED_UNARY_EPILOGUES | SUPPORTED_BACKWARD_EPILOGUES if allow_backward_epilogue else SUPPORTED_UNARY_EPILOGUES
+    if match := _match_pointwise_epilogue_node(graph, conv_out, supported):
+        mode, attrs, epi, output = match
+        if mode in SUPPORTED_UNARY_EPILOGUES:
+            if len(epi.inputs) != 1 or epi.inputs.get("IN_0") is not conv_out:
+                raise NotImplementedError(f"{owner} requires a unary epilogue with one input and one output")
+        else:
+            if set(epi.inputs) != {"IN_0", "IN_1"}:
+                raise NotImplementedError(f"{owner} backward epilogue requires two inputs (loss on IN_0 and input on IN_1)")
+            if epi.inputs["IN_0"] is not conv_out:
+                raise NotImplementedError(f"{owner} backward epilogue requires conv_dgrad output on IN_0 (loss)")
+            aux = epi.inputs["IN_1"]
+            if aux.is_virtual:
+                raise NotImplementedError(f"{owner} backward epilogue requires a materialized pre-activation input tensor")
+        if not conv_out.is_virtual:
+            raise NotImplementedError(f"{owner} requires a virtual intermediate before its epilogue")
+        if tuple(conv_out.dim) != tuple(output.dim) or tuple(conv_out.stride) != tuple(output.stride):
+            raise NotImplementedError(f"{owner} epilogue must preserve {output_port} shape and layout")
+    if any(n not in (node, epi) for n in graph.nodes):
+        raise NotImplementedError(f"{owner} supports only a single epilogue node")
+    if any(t.is_virtual for t in (in0, in1, output)):
+        raise NotImplementedError(f"{owner} requires materialized inputs and output")
+    return node, in0, in1, output, mode, attrs, epi, aux
+
+
 def analyze_wgrad(graph: pygraph) -> WgradGraph:
     """Match wgrad and an optional unary suffix without importing the kernel."""
-    convs = [n for n in graph.nodes if n.node_type == NodeType.CONV_WGRAD]
-    if len(convs) != 1:
-        raise NotImplementedError("frost_conv_wgrad requires one CONV_WGRAD node")
-    node = convs[0]
-    if set(node.inputs) != {"image", "loss"} or set(node.outputs) != {"DW"}:
-        raise NotImplementedError("frost_conv_wgrad requires image, loss, and DW ports")
-    x, dy, dw = node.inputs["image"], node.inputs["loss"], node.outputs["DW"]
-    mode, attrs, epi = "identity", (), None
-    output = dw
-    if match := _match_pointwise_epilogue_node(graph, dw):
-        mode, attrs, epi, output = match
-        if len(epi.inputs) != 1 or len(epi.outputs) != 1:
-            raise NotImplementedError("frost_conv_wgrad requires a unary epilogue with one input and one output")
-        if not dw.is_virtual:
-            raise NotImplementedError("frost_conv_wgrad requires a virtual intermediate before its unary epilogue")
-        if tuple(dw.dim) != tuple(output.dim) or tuple(dw.stride) != tuple(output.stride):
-            raise NotImplementedError("frost_conv_wgrad epilogue must preserve dW shape and layout")
-    if any(n not in (node, epi) for n in graph.nodes):
-        raise NotImplementedError("frost_conv_wgrad supports only a unary epilogue")
-    if any(t.is_virtual for t in (x, dy, output)):
-        raise NotImplementedError("frost_conv_wgrad requires materialized X, dY and dW")
+    node, x, dy, output, mode, attrs, epi, _ = _match_grad_conv(graph, NodeType.CONV_WGRAD, ("image", "loss"), "DW", "frost_conv_wgrad")
     return WgradGraph(graph.context, node, x, dy, output, mode, attrs, epi)
 
 
 def analyze_dgrad(graph: pygraph) -> DgradGraph:
     """Match dgrad and an optional unary or activation-backward suffix without importing the kernel."""
-    convs = [n for n in graph.nodes if n.node_type == NodeType.CONV_DGRAD]
-    if len(convs) != 1:
-        raise NotImplementedError("frost_conv_dgrad requires one CONV_DGRAD node")
-    node = convs[0]
-    if set(node.inputs) != {"loss", "filter"} or set(node.outputs) != {"DX"}:
-        raise NotImplementedError("frost_conv_dgrad requires loss, filter, and DX ports")
-    dy, w, dx = node.inputs["loss"], node.inputs["filter"], node.outputs["DX"]
-    mode, attrs, epi, aux = "identity", (), None, None
-    output = dx
-    if match := _match_pointwise_epilogue_node(graph, dx, SUPPORTED_UNARY_EPILOGUES | SUPPORTED_BACKWARD_EPILOGUES):
-        mode, attrs, epi, output = match
-        if len(epi.outputs) != 1:
-            raise NotImplementedError("frost_conv_dgrad requires an epilogue with one output")
-        if mode in SUPPORTED_UNARY_EPILOGUES:
-            if set(epi.inputs) != {"IN_0"} or epi.inputs["IN_0"] is not dx:
-                raise NotImplementedError("frost_conv_dgrad requires a unary epilogue with one input and one output")
-        else:
-            if set(epi.inputs) != {"IN_0", "IN_1"}:
-                raise NotImplementedError("frost_conv_dgrad backward epilogue requires two inputs (loss on IN_0 and input on IN_1)")
-            if epi.inputs["IN_0"] is not dx:
-                raise NotImplementedError("frost_conv_dgrad backward epilogue requires conv_dgrad output on IN_0 (loss)")
-            aux = epi.inputs["IN_1"]
-            if aux.is_virtual:
-                raise NotImplementedError("frost_conv_dgrad backward epilogue requires a materialized pre-activation input tensor")
-        if not dx.is_virtual:
-            raise NotImplementedError("frost_conv_dgrad requires a virtual intermediate before its epilogue")
-        if tuple(dx.dim) != tuple(output.dim) or tuple(dx.stride) != tuple(output.stride):
-            raise NotImplementedError("frost_conv_dgrad epilogue must preserve dX shape and layout")
-    if any(n not in (node, epi) for n in graph.nodes):
-        raise NotImplementedError("frost_conv_dgrad supports only a single epilogue node")
-    if any(t.is_virtual for t in (dy, w, output)):
-        raise NotImplementedError("frost_conv_dgrad requires materialized dY, W and dX")
+    node, dy, w, output, mode, attrs, epi, aux = _match_grad_conv(
+        graph, NodeType.CONV_DGRAD, ("loss", "filter"), "DX", "frost_conv_dgrad", allow_backward_epilogue=True
+    )
     return DgradGraph(graph.context, node, dy, w, output, mode, attrs, epi, aux)
 
 
@@ -243,16 +240,18 @@ def _match_pointwise_epilogue_node(graph: pygraph, tensor: Tensor, supported_epi
         raise NotImplementedError(f"frost_conv: expects exactly one epilogue node for tensor {tensor.name}, but got {len(epilogue_nodes)}")
 
     epilogue_node = epilogue_nodes[0]
+    if len(epilogue_node.outputs) != 1:
+        raise NotImplementedError("frost_conv: epilogue node must have exactly one output")
     epilogue = epilogue_node.params.get("mode")
     if epilogue not in supported_epilogues:
         supported = ", ".join(sorted(supported_epilogues))
-        raise NotImplementedError(f"frost_conv: unsupported unary epilogue {epilogue!r}; supported modes: {supported}")
+        raise NotImplementedError(f"frost_conv: unsupported epilogue {epilogue!r}; supported modes: {supported}")
 
     scalar_attrs = {name: value for name, value in epilogue_node.params.items() if name != "mode" and value is not None}
     try:
         epilogue_attrs = tuple(sorted((name, float(value)) for name, value in scalar_attrs.items()))
     except (TypeError, ValueError) as exc:
-        raise NotImplementedError(f"frost_conv: unary epilogue {epilogue!r} attributes must be numeric") from exc
+        raise NotImplementedError(f"frost_conv: epilogue {epilogue!r} attributes must be numeric") from exc
 
     epilogue_output = next(iter(epilogue_node.outputs.values()))
     return epilogue, epilogue_attrs, epilogue_node, epilogue_output

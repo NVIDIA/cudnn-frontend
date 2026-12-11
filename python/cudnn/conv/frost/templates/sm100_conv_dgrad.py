@@ -19,7 +19,6 @@ Warp roles (block = 6 warps, 192 threads):
     warp 5      producer: TMA loads of the dY (im2col) and W (tiled) TMA boxes
 """
 
-from dataclasses import replace
 from functools import lru_cache
 from typing import Any, Callable, Type
 
@@ -39,71 +38,51 @@ from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arriv
 from ..tile_config import ConvTileConfig
 from .epilogue import get_backward_epilogue_op, get_epilogue_op
 from .sm100_common import (
+    DEFAULT_CONFIG,
     OperandLayout,
-    _BITS_PER_BYTE,
+    _ALLOCATOR_WARP_ID,
+    _EPI_REG_COUNT,
+    _EPI_SYNC_BAR_ID,
+    _EPI_THREADS,
     _EpiDatapath,
+    _LDTM_CONTIGUOUS_CHANNELS,
     _MAX_AB_STAGES,
+    _MBAR_WAIT_TIMEOUT,
     _MMA_INST_K_BYTES,
+    _MMA_WARP_ID,
+    _NON_EPI_REG_COUNT,
+    _NUM_ACC_STAGES,
     _NUM_C_STAGES,
+    _NUM_EPI_WARPS,
+    _NUM_WARPS,
     _SMEM_ALIGNMENT,
+    _SMEM_DESC_UNIT_BYTES,
+    _STMATRIX_ALIGN_BYTES,
+    _STMATRIX_CHANNEL_HALVES,
+    _STMATRIX_ROW_LANES,
+    _STMATRIX_WORDS,
+    _STORE_SWIZZLED_ALIGN_BYTES,
+    _SWIZZLE_32B_MASK,
+    _SWIZZLE_32B_SHIFT,
+    _TENSOR_ALIGN_BITS,
+    _TENSOR_ALIGN_BYTES,
+    _TMEM_ALLOC_BAR_ID,
+    _TMEM_ALLOC_SYNC_THREADS,
+    _TMEM_COLS,
+    _TMA_WARP_ID,
+    _WARP_SIZE,
     _c_smem_swizzle,
+    _check_tile_config,
     _mma_kind_for_dtype,
     _select_ab_stages,
-    _select_epi_datapath,
+    _select_wide_epi_datapath,
     _to_tensor_map_swizzle,
 )
-
-DEFAULT_CONFIG = ConvTileConfig(128, 128, 128, 1)
-
-# Hardware, layout, and swizzle constants
-_SMEM_DESC_UNIT_BYTES = 16
-_TENSOR_ALIGN_BYTES = 16
-_TENSOR_ALIGN_BITS = _TENSOR_ALIGN_BYTES * _BITS_PER_BYTE
-_TMEM_COLS = 512
-
-# Pipeline stage counts, warp roles, and synchronization constants
-_NUM_ACC_STAGES = 2
-_WARP_SIZE = 32
-_ALLOCATOR_WARP_ID = 0
-_NUM_EPI_WARPS = 4
-_MMA_WARP_ID = 4
-_TMA_WARP_ID = 5
-_NUM_WARPS = 6
-_EPI_THREADS = _NUM_EPI_WARPS * _WARP_SIZE
-_TMEM_ALLOC_SYNC_THREADS = (_NUM_EPI_WARPS + 1) * _WARP_SIZE
-_TMEM_ALLOC_BAR_ID = 1
-_EPI_SYNC_BAR_ID = 2
-_MBAR_WAIT_TIMEOUT = 10_000_000
-_NON_EPI_REG_COUNT = 64
-_EPI_REG_COUNT = 232
-
-# Epilogue staging constants
-_STMATRIX_ROW_LANES = 16
-_STMATRIX_CHANNEL_HALVES = 2
-_STMATRIX_WORDS = 4
-_STMATRIX_ALIGN_BYTES = 32
-_SWIZZLE_32B_MASK = 128
-_SWIZZLE_32B_SHIFT = 3
-_LDTM_CONTIGUOUS_CHANNELS = 32
-_STORE_SWIZZLED_ALIGN_BYTES = 64
-_WIDE_SUBTILE_N = 64
-
-
-def _select_dgrad_epi_datapath(config: ConvTileConfig, output_dtype: Type[Numeric]) -> _EpiDatapath:
-    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs, output_dtype)
-    if epi_datapath.store_kind == "swizzled" and output_dtype.width <= 16 and config.cta_tile_n % (epi_datapath.warp_n_count * _WIDE_SUBTILE_N) == 0:
-        return replace(epi_datapath, subtile_n=_WIDE_SUBTILE_N, ldtm_repx=_WIDE_SUBTILE_N)
-    return epi_datapath
 
 
 def check_config(config: ConvTileConfig, output_dtype: Type[Numeric]) -> None:
     """The K-major A swizzle is 64B or 128B, and TMEM bands must hold full output subtiles."""
-    if config.cta_tile_k_bytes not in (64, 128):
-        raise ValueError("frost_conv_dgrad requires 64- or 128-byte reduction stages")
-    epi_datapath = _select_dgrad_epi_datapath(config, output_dtype)
-    n_band_width = epi_datapath.warp_n_count * epi_datapath.subtile_n
-    if config.cta_tile_n % n_band_width:
-        raise ValueError(f"frost_conv_dgrad: TILE_N must be divisible by {n_band_width} for this epilogue datapath")
+    _check_tile_config(config, output_dtype, valid_k_bytes=(64, 128), op_name="frost_conv_dgrad")
 
 
 @cute.kernel
@@ -511,7 +490,7 @@ class _DgradKernel:
             k_tile,
             ab_dtype.width,
         )
-        self.epi_datapath = _select_dgrad_epi_datapath(config, c_dtype)
+        self.epi_datapath = _select_wide_epi_datapath(config, c_dtype)
         self.ab_stages = _select_ab_stages(
             self.a_stage_bytes,
             self.b_layout,
@@ -645,7 +624,7 @@ def compile(
         k_tile,
         ab_dtype.width,
     )
-    epi_datapath = _select_dgrad_epi_datapath(config, c_dtype)
+    epi_datapath = _select_wide_epi_datapath(config, c_dtype)
     ab_stages = _select_ab_stages(a_stage_bytes, b_layout, epi_datapath, c_dtype, smem_capacity_bytes, stages, op_name="frost_conv_dgrad")
     return _compile_cached(device, target, ab_dtype, c_dtype, config, epilogue, epilogue_attrs, smem_capacity_bytes, ab_stages, aux_dtype)
 

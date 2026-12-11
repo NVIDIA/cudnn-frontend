@@ -8,7 +8,13 @@ import cutlass.cute as cute
 from cutlass import testing
 
 _LOG2E = 1.4426950408889634
+_HALF_LOG2E = 0.7213475204444817
 _TWO_LOG2E = 2.8853900817779268
+_INV_SQRT2 = 0.7071067811865476
+_INV_SQRT_2PI = 0.3989422804014327
+_SQRT_2_OVER_PI = 0.7978845608028654
+_GELU_TANH_COEFF = 0.044715
+_GELU_TANH_DERIV_COEFF = 3.0 * _GELU_TANH_COEFF
 # Largest finite FP32: the default RELU upper clip lowered by the frontend when none is set.
 _FLT_MAX = 3.4028234663852886e38
 
@@ -45,11 +51,11 @@ def _elu(x):
 
 
 def _gelu(x):
-    return _full_like(x, 0.5) * x * (_full_like(x, 1.0) + cute.math.erf(x * _full_like(x, 0.7071067811865475)))
+    return _full_like(x, 0.5) * x * (_full_like(x, 1.0) + cute.math.erf(x * _full_like(x, _INV_SQRT2)))
 
 
 def _gelu_approx_tanh(x):
-    inner = _full_like(x, 0.7978845608028654) * (x + _full_like(x, 0.044715) * x * x * x)
+    inner = _full_like(x, _SQRT_2_OVER_PI) * (x + _full_like(x, _GELU_TANH_COEFF) * x * x * x)
     return _full_like(x, 0.5) * x * (_full_like(x, 1.0) + _tanh(inner))
 
 
@@ -158,23 +164,41 @@ _EPILOGUE_OP_WITH_ATTRS_GETTERS = {
 SUPPORTED_EPILOGUES = frozenset(_EPILOGUE_OPS_WITHOUT_ATTRS) | frozenset(_EPILOGUE_OP_WITH_ATTRS_GETTERS)
 
 
-def get_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, float], ...]):
-    """Return the CuTe elementwise callable for a graph epilogue."""
+def _resolve_epilogue_op(
+    epilogue: str,
+    epilogue_attrs: tuple[tuple[str, float], ...],
+    ops_without_attrs: dict,
+    attrs_map: dict,
+    getters: dict,
+    kind: str,
+):
     attrs = dict(epilogue_attrs)
-    supported_attrs = _EPILOGUE_ATTRS.get(epilogue, frozenset())
+    supported_attrs = attrs_map.get(epilogue, frozenset())
     unsupported_attrs = set(attrs) - supported_attrs
     if unsupported_attrs:
-        raise testing.CantImplementError(f"Unsupported attributes for convolution epilogue {epilogue!r}: {tuple(sorted(unsupported_attrs))}")
+        raise testing.CantImplementError(f"Unsupported attributes for {kind} {epilogue!r}: {tuple(sorted(unsupported_attrs))}")
     if not supported_attrs:
         try:
-            return _EPILOGUE_OPS_WITHOUT_ATTRS[epilogue]
+            return ops_without_attrs[epilogue]
         except KeyError as exc:
-            raise testing.CantImplementError(f"Unsupported convolution epilogue: {epilogue!r}") from exc
+            raise testing.CantImplementError(f"Unsupported {kind}: {epilogue!r}") from exc
     try:
-        getter = _EPILOGUE_OP_WITH_ATTRS_GETTERS[epilogue]
+        getter = getters[epilogue]
     except KeyError as exc:
-        raise testing.CantImplementError(f"Convolution epilogue {epilogue!r} does not accept attributes") from exc
+        raise testing.CantImplementError(f"{kind.capitalize()} {epilogue!r} does not accept attributes") from exc
     return getter(**attrs)
+
+
+def get_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, float], ...]):
+    """Return the CuTe elementwise callable for a graph epilogue."""
+    return _resolve_epilogue_op(
+        epilogue,
+        epilogue_attrs,
+        _EPILOGUE_OPS_WITHOUT_ATTRS,
+        _EPILOGUE_ATTRS,
+        _EPILOGUE_OP_WITH_ATTRS_GETTERS,
+        "convolution epilogue",
+    )
 
 
 def _elu_backward(dy, x):
@@ -185,15 +209,15 @@ def _elu_backward(dy, x):
 
 
 def _gelu_backward(dy, x):
-    cdf = _full_like(x, 0.5) * (_full_like(x, 1.0) + cute.math.erf(x * _full_like(x, 0.7071067811865476)))
-    pdf = x * cute.math.exp2(-x * x * _full_like(x, 0.7213475204444817), fastmath=True) * _full_like(x, 0.3989422804014327)
+    cdf = _full_like(x, 0.5) * (_full_like(x, 1.0) + cute.math.erf(x * _full_like(x, _INV_SQRT2)))
+    pdf = x * cute.math.exp2(-x * x * _full_like(x, _HALF_LOG2E), fastmath=True) * _full_like(x, _INV_SQRT_2PI)
     return dy * (cdf + pdf)
 
 
 def _gelu_approx_tanh_backward(dy, x):
-    u = _full_like(x, 0.7978845608028654) * (x + _full_like(x, 0.044715) * x * x * x)
+    u = _full_like(x, _SQRT_2_OVER_PI) * (x + _full_like(x, _GELU_TANH_COEFF) * x * x * x)
     t = _tanh(u)
-    du = _full_like(x, 0.7978845608028654) * (_full_like(x, 1.0) + _full_like(x, 0.134145) * x * x)
+    du = _full_like(x, _SQRT_2_OVER_PI) * (_full_like(x, 1.0) + _full_like(x, _GELU_TANH_DERIV_COEFF) * x * x)
     half = _full_like(x, 0.5)
     one = _full_like(x, 1.0)
     return dy * (half * (one + t) + half * x * (one - t * t) * du)
@@ -278,21 +302,14 @@ SUPPORTED_BACKWARD_EPILOGUES = frozenset(_BACKWARD_EPILOGUE_OPS_WITHOUT_ATTRS) |
 
 def get_backward_epilogue_op(epilogue: str, epilogue_attrs: tuple[tuple[str, float], ...]):
     """Return the CuTe binary elementwise callable for a backward activation epilogue."""
-    attrs = dict(epilogue_attrs)
-    supported_attrs = _BACKWARD_EPILOGUE_ATTRS.get(epilogue, frozenset())
-    unsupported_attrs = set(attrs) - supported_attrs
-    if unsupported_attrs:
-        raise testing.CantImplementError(f"Unsupported attributes for backward convolution epilogue {epilogue!r}: {tuple(sorted(unsupported_attrs))}")
-    if not supported_attrs:
-        try:
-            return _BACKWARD_EPILOGUE_OPS_WITHOUT_ATTRS[epilogue]
-        except KeyError as exc:
-            raise testing.CantImplementError(f"Unsupported backward convolution epilogue: {epilogue!r}") from exc
-    try:
-        getter = _BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS[epilogue]
-    except KeyError as exc:
-        raise testing.CantImplementError(f"Backward convolution epilogue {epilogue!r} does not accept attributes") from exc
-    return getter(**attrs)
+    return _resolve_epilogue_op(
+        epilogue,
+        epilogue_attrs,
+        _BACKWARD_EPILOGUE_OPS_WITHOUT_ATTRS,
+        _BACKWARD_EPILOGUE_ATTRS,
+        _BACKWARD_EPILOGUE_OP_WITH_ATTRS_GETTERS,
+        "backward convolution epilogue",
+    )
 
 
 __all__ = ["SUPPORTED_BACKWARD_EPILOGUES", "SUPPORTED_EPILOGUES", "get_backward_epilogue_op", "get_epilogue_op"]

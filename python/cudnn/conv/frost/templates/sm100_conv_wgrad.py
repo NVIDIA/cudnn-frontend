@@ -58,7 +58,6 @@ epilogues, release rendering) and test_frost_conv_wgrad_determinism.py (replay,
 CUDA-graph capture, no allocation and no host sync on the execute path).
 """
 
-from dataclasses import replace
 from functools import lru_cache
 from typing import Any, Callable, Type
 
@@ -78,81 +77,52 @@ from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arriv
 from ..tile_config import ConvTileConfig
 from .epilogue import get_epilogue_op
 from .sm100_common import (
+    DEFAULT_CONFIG,
     OperandLayout,
-    _BITS_PER_BYTE,
+    _ALLOCATOR_WARP_ID,
+    _EPI_REG_COUNT,
+    _EPI_SYNC_BAR_ID,
+    _EPI_THREADS,
     _EpiDatapath,
+    _LDTM_CONTIGUOUS_CHANNELS,
     _MAX_AB_STAGES,
     _MAX_SWIZZLE_BYTES,
-    _MIN_AB_STAGES,
-    _MIN_SWIZZLE_BYTES,
+    _MBAR_WAIT_TIMEOUT,
     _MMA_INST_K_BYTES,
+    _MMA_WARP_ID,
+    _NON_EPI_REG_COUNT,
+    _NUM_ACC_STAGES,
     _NUM_C_STAGES,
+    _NUM_EPI_WARPS,
+    _NUM_WARPS,
     _SMEM_ALIGNMENT,
-    _TF32_BITS,
-    _align_up,
+    _SMEM_DESC_UNIT_BYTES,
+    _STMATRIX_ALIGN_BYTES,
+    _STMATRIX_CHANNEL_HALVES,
+    _STMATRIX_ROW_LANES,
+    _STMATRIX_WORDS,
+    _STORE_SWIZZLED_ALIGN_BYTES,
+    _SWIZZLE_32B_MASK,
+    _SWIZZLE_32B_SHIFT,
+    _TENSOR_ALIGN_BITS,
+    _TENSOR_ALIGN_BYTES,
+    _TMEM_ALLOC_BAR_ID,
+    _TMEM_ALLOC_SYNC_THREADS,
+    _TMEM_COLS,
+    _TMA_WARP_ID,
+    _WARP_SIZE,
     _c_smem_swizzle,
+    _check_tile_config,
     _mma_kind_for_dtype,
     _select_ab_stages,
-    _select_epi_datapath,
-    _smem_bytes,
+    _select_wide_epi_datapath as _select_wgrad_epi_datapath,
     _to_tensor_map_swizzle,
 )
-
-DEFAULT_CONFIG = ConvTileConfig(128, 128, 128, 1)
-
-# Hardware, layout, and swizzle constants
-_SMEM_DESC_UNIT_BYTES = 16
-_TENSOR_ALIGN_BYTES = 16
-_TENSOR_ALIGN_BITS = _TENSOR_ALIGN_BYTES * _BITS_PER_BYTE
-_TMEM_COLS = 512
-
-# Pipeline stage counts, warp roles, and synchronization constants
-_NUM_ACC_STAGES = 2
-_WARP_SIZE = 32
-_ALLOCATOR_WARP_ID = 0
-_NUM_EPI_WARPS = 4
-_MMA_WARP_ID = 4
-_TMA_WARP_ID = 5
-_NUM_WARPS = 6
-_EPI_THREADS = _NUM_EPI_WARPS * _WARP_SIZE
-_TMEM_ALLOC_SYNC_THREADS = (_NUM_EPI_WARPS + 1) * _WARP_SIZE
-_TMEM_ALLOC_BAR_ID = 1
-_EPI_SYNC_BAR_ID = 2
-_MBAR_WAIT_TIMEOUT = 10_000_000
-_NON_EPI_REG_COUNT = 64
-_EPI_REG_COUNT = 232
-
-# Epilogue staging constants
-_STMATRIX_ROW_LANES = 16
-_STMATRIX_CHANNEL_HALVES = 2
-_STMATRIX_WORDS = 4
-_STMATRIX_ALIGN_BYTES = 32
-_SWIZZLE_32B_MASK = 128
-_SWIZZLE_32B_SHIFT = 3
-_LDTM_CONTIGUOUS_CHANNELS = 32
-_STORE_SWIZZLED_ALIGN_BYTES = 64
-_WIDE_SUBTILE_N = 64
-
-
-def _select_wgrad_epi_datapath(config: ConvTileConfig, output_dtype: Type[Numeric]) -> _EpiDatapath:
-    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs, output_dtype)
-    if epi_datapath.store_kind == "swizzled" and output_dtype.width <= 16 and config.cta_tile_n % (epi_datapath.warp_n_count * _WIDE_SUBTILE_N) == 0:
-        return replace(epi_datapath, subtile_n=_WIDE_SUBTILE_N, ldtm_repx=_WIDE_SUBTILE_N)
-    return epi_datapath
 
 
 def check_config(config: ConvTileConfig, output_dtype: Type[Numeric]) -> None:
     """The TMEM bands must contain complete output-store subtiles."""
-    # The reducer loop issues cta_tile_k_bytes // 32 MMAs per stage, so only the
-    # 64-, 128-, and 256-byte stages are implemented (the catalog also lists 32/96).
-    if config.cta_tile_k_bytes not in (64, 128, 256):
-        raise ValueError("frost_conv_wgrad requires 64-, 128-, or 256-byte reduction stages")
-    # The epilogue walks the accumulator in (warp_n_count x subtile_n) N bands;
-    # a partial band would need a masked TMEM read and a masked store.
-    epi_datapath = _select_wgrad_epi_datapath(config, output_dtype)
-    n_band_width = epi_datapath.warp_n_count * epi_datapath.subtile_n
-    if config.cta_tile_n % n_band_width:
-        raise ValueError(f"frost_conv_wgrad: TILE_N must be divisible by {n_band_width} for this epilogue datapath")
+    _check_tile_config(config, output_dtype, valid_k_bytes=(64, 128, 256), op_name="frost_conv_wgrad")
 
 
 @cute.kernel

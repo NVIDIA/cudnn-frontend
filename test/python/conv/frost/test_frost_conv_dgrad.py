@@ -4,10 +4,6 @@
 """Public graph and kernel coverage for FROST unit-stride 3D convolution dgrad."""
 
 import builtins
-import os
-from pathlib import Path
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -15,148 +11,30 @@ import torch
 import cudnn
 from cutlass import utils as cutlass_utils
 
+from cudnn._torch_stream import stream_context
 from cudnn.conv.frost import dgrad_engine as engine
-from cudnn.conv.frost.utils import _channels_last_3d_stride
 from cudnn.conv.frost.dgrad_engine import FrostConvDgradEngine, fixed_knobs
+from cudnn.conv.frost.graph_analyzer import SUPPORTED_BACKWARD_EPILOGUES
+from cudnn.conv.frost.utils import _channels_last_3d_stride
 from cudnn.engines.base import ExecutionContext
 from cudnn.engines.engine_ids import FROST_CONV_DGRAD_ID_BASE
 from cudnn.engines.heuristics import BACKEND, rank
 from cudnn.engines.manifest import engine_for_id, engines_for, family_for, resolve_analyzer, resolve_heuristics
 from cudnn.frost import buffers
 
-from dataclasses import dataclass
-from collections.abc import Callable
-from epilogue_cases import EPILOGUE_CASES
-from utils import make_input, requires_dense_cutedsl
+from epilogue_cases import BACKWARD_EPILOGUE_CASES, BackwardEpilogueCase, EPILOGUE_CASES
+from utils import (
+    DTYPES,
+    FE_DTYPES,
+    dump_compiled_ptx,
+    make_fake_variant_pack,
+    make_input,
+    requires_dense_cutedsl,
+    requires_frost_conv_sm as requires_dgrad_gpu,
+)
 from warm_stress import StressCase, assert_release_dependence, assert_warm_stress, stress_validation
 
 pytestmark = pytest.mark.L0
-requires_dgrad_gpu = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)), reason="requires SM100 or SM103"
-)
-
-
-DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float8_e4m3fn, torch.float8_e5m2)
-FE_DTYPES = dict(zip(DTYPES, (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)))
-
-
-@dataclass(frozen=True)
-class BackwardEpilogueCase:
-    """A binary activation-backward graph builder and its FP32 PyTorch reference."""
-
-    name: str
-    mode: str
-    graph_fn: Callable
-    reference_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
-
-
-def _graph_binary_bwd(mode: str, **kwargs) -> Callable:
-    def apply(graph, loss, aux):
-        return getattr(graph, mode)(loss=loss, input=aux, name=mode, **kwargs)
-
-    return apply
-
-
-def _relu_bwd_reference(
-    dy: torch.Tensor,
-    x: torch.Tensor,
-    *,
-    negative_slope: float | None = None,
-    lower_clip: float | None = None,
-    upper_clip: float | None = None,
-) -> torch.Tensor:
-    if not negative_slope and (lower_clip is None or lower_clip == 0.0) and upper_clip is None:
-        return torch.where(x <= 0.0, torch.zeros_like(dy), dy)
-    lower = 0.0 if lower_clip is None else lower_clip
-    below = x <= lower
-    mask = torch.where(below, torch.zeros_like(x), torch.ones_like(x))
-    if upper_clip is not None:
-        mask = torch.where(x >= upper_clip, torch.zeros_like(x), mask)
-    if negative_slope is not None:
-        mask = torch.where(below, torch.full_like(x, negative_slope), mask)
-    return dy * mask
-
-
-BACKWARD_EPILOGUE_CASES = (
-    BackwardEpilogueCase(
-        "elu_backward",
-        "elu_backward",
-        _graph_binary_bwd("elu_backward"),
-        lambda dy, x: dy * torch.where(x > 0.0, torch.ones_like(x), torch.exp(torch.clamp_max(x, 0.0))),
-    ),
-    BackwardEpilogueCase(
-        "gelu_backward",
-        "gelu_backward",
-        _graph_binary_bwd("gelu_backward"),
-        lambda dy, x: dy * (0.5 * (1.0 + torch.erf(x * 0.7071067811865476)) + x * 0.3989422804014327 * torch.exp(-0.5 * x * x)),
-    ),
-    BackwardEpilogueCase(
-        "gelu_approx_tanh_backward",
-        "gelu_approx_tanh_backward",
-        _graph_binary_bwd("gelu_approx_tanh_backward"),
-        lambda dy, x: (
-            dy
-            * (
-                0.5 * (1.0 + torch.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
-                + 0.5 * x * (1.0 - torch.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)) ** 2) * 0.7978845608028654 * (1.0 + 0.134145 * x * x)
-            )
-        ),
-    ),
-    BackwardEpilogueCase(
-        "sigmoid_backward",
-        "sigmoid_backward",
-        _graph_binary_bwd("sigmoid_backward"),
-        lambda dy, x: dy * torch.sigmoid(x) * (1.0 - torch.sigmoid(x)),
-    ),
-    BackwardEpilogueCase(
-        "softplus_backward",
-        "softplus_backward",
-        _graph_binary_bwd("softplus_backward"),
-        lambda dy, x: dy * torch.sigmoid(x),
-    ),
-    BackwardEpilogueCase(
-        "tanh_backward",
-        "tanh_backward",
-        _graph_binary_bwd("tanh_backward"),
-        lambda dy, x: dy * (1.0 - torch.tanh(x) ** 2),
-    ),
-    BackwardEpilogueCase(
-        "relu_backward",
-        "relu_backward",
-        _graph_binary_bwd("relu_backward"),
-        _relu_bwd_reference,
-    ),
-    BackwardEpilogueCase(
-        "relu_backward-clipped",
-        "relu_backward",
-        _graph_binary_bwd("relu_backward", lower_clip=-0.05, upper_clip=0.10),
-        lambda dy, x: _relu_bwd_reference(dy, x, lower_clip=-0.05, upper_clip=0.10),
-    ),
-    BackwardEpilogueCase(
-        "relu_backward-leaky-clipped",
-        "relu_backward",
-        _graph_binary_bwd("relu_backward", negative_slope=0.2, lower_clip=-0.05, upper_clip=0.10),
-        lambda dy, x: _relu_bwd_reference(dy, x, negative_slope=0.2, lower_clip=-0.05, upper_clip=0.10),
-    ),
-    BackwardEpilogueCase(
-        "leaky_relu_backward",
-        "leaky_relu_backward",
-        _graph_binary_bwd("leaky_relu_backward", negative_slope=0.2),
-        lambda dy, x: _relu_bwd_reference(dy, x, negative_slope=0.2),
-    ),
-    BackwardEpilogueCase(
-        "swish_backward",
-        "swish_backward",
-        _graph_binary_bwd("swish_backward"),
-        lambda dy, x: dy * (torch.sigmoid(x) + x * torch.sigmoid(x) * (1.0 - torch.sigmoid(x))),
-    ),
-    BackwardEpilogueCase(
-        "swish_backward-beta",
-        "swish_backward",
-        _graph_binary_bwd("swish_backward", swish_beta=2.0),
-        lambda dy, x: dy * (torch.sigmoid(2.0 * x) + 2.0 * x * torch.sigmoid(2.0 * x) * (1.0 - torch.sigmoid(2.0 * x))),
-    ),
-)
 
 
 def declaration(
@@ -516,22 +394,7 @@ def test_frost_dgrad_binding_rejection(monkeypatch, role, field):
     calls = []
     monkeypatch.setattr(engine, "current_device", lambda: 1 if field == "device" else 0)
     plan = engine._DgradPlan(lambda *a: calls.append(a), analysis, 0)
-    operands = []
-    for i, tensor in enumerate(tensors):
-        stride = tuple(tensor.stride)
-        v = SimpleNamespace(shape=tuple(tensor.dim), stride=lambda stride=stride: stride, dtype="bfloat16", data_ptr=lambda: 16, permute=lambda *a: None)
-        if i == role:
-            if field == "shape":
-                v.shape = (1,)
-            elif field == "stride":
-                v.stride = lambda: (1,) * 5
-            elif field == "dtype":
-                v.dtype = "float16"
-            elif field == "alignment":
-                v.data_ptr = lambda: 17
-        operands.append(v)
-    indices = {t.uid: i for i, t in enumerate(tensors)}
-    pack = SimpleNamespace(index_of=lambda uid: indices[uid], operands=lambda i: operands)
+    pack, _, _ = make_fake_variant_pack(tensors, bad_role=role, bad_field=field)
     with pytest.raises(ValueError):
         plan.execute(graph, pack, ExecutionContext(stream=None if field == "stream" else 0))
     assert not calls
@@ -539,15 +402,9 @@ def test_frost_dgrad_binding_rejection(monkeypatch, role, field):
 
 @requires_dense_cutedsl
 @requires_dgrad_gpu
+@pytest.mark.host_only(100)
 def test_frost_dgrad_release_rendering(tmp_path):
-    # Compile in a fresh process so the dump options precede the DSL import.
-    source = "import cudnn\n" f"assert cudnn.__file__ == {cudnn.__file__!r}\n" "from cudnn.conv.frost.templates.sm100_conv_dgrad import compile\n" "compile()\n"
-    env = dict(os.environ, CUTE_DSL_KEEP="ptx,cubin", CUTE_DSL_DUMP_DIR=str(tmp_path), CUTE_DSL_CACHE_DIR=str(tmp_path / "cache"))
-    result = subprocess.run([sys.executable, "-c", source], env=env, capture_output=True, text=True, timeout=120)
-    assert result.returncode == 0, result.stdout + result.stderr
-    renders = list(Path(tmp_path).glob("*.ptx"))
-    assert len(renders) == 1
-    ptx = renders[0].read_text()
+    ptx = dump_compiled_ptx(tmp_path, "cudnn.conv.frost.templates.sm100_conv_dgrad")
     assert_release_dependence(ptx, sites=1, words=64)
     assert "setmaxnreg.dec.sync.aligned.u32" in ptx
     assert "setmaxnreg.inc.sync.aligned.u32" in ptx
@@ -771,42 +628,51 @@ def test_frost_dgrad_filter_offset_boundary(monkeypatch, cudnn_handle, dtype, gr
     # and offsets near the limit with wider filters.
     padding = tuple((extent - 1) * dil for extent, dil in zip(filter_shape, dilation))
     geometry = dict(padding=padding, post_padding=(1, 0, 2), dilation=dilation)
-    g, pack, ws, (dy, w, dx) = prepare(
-        monkeypatch,
-        (2, 80, 35, 3, 37),
-        (144, 80, *filter_shape),
-        dtype=dtype,
-        output_dtype=torch.float32,
-        knobs={cudnn.knob_type.CTA_GROUP: group},
-        handle=cudnn_handle,
-        **geometry,
-    )
-    g.execute(pack, ws)
-    torch.testing.assert_close(dx, reference(dy, w, dx.shape, output_dtype=torch.float32, padding=padding, dilation=dilation), atol=0, rtol=0)
-
-    from determinism_utils import assert_replays
-
-    def run():
-        g.execute(pack, ws)
-        return {"dx": dx}
-
-    assert_replays(run)
     saved_stream = cudnn.get_stream(cudnn_handle)
     stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    cudnn.set_stream(cudnn_handle, stream.cuda_stream)
     capture = torch.cuda.CUDAGraph()
     try:
-        with torch.cuda.graph(capture, stream=stream):
+        with stream_context(saved_stream, torch.cuda.current_device()):
+            g, pack, ws, (dy, w, dx) = prepare(
+                monkeypatch,
+                (2, 80, 35, 3, 37),
+                (144, 80, *filter_shape),
+                dtype=dtype,
+                output_dtype=torch.float32,
+                knobs={cudnn.knob_type.CTA_GROUP: group},
+                handle=cudnn_handle,
+                **geometry,
+            )
             g.execute(pack, ws)
-        dy.copy_(-dy.float())
-        capture.replay()
+            torch.testing.assert_close(dx, reference(dy, w, dx.shape, output_dtype=torch.float32, padding=padding, dilation=dilation), atol=0, rtol=0)
+
+            from determinism_utils import assert_replays
+
+            def run():
+                g.execute(pack, ws)
+                return {"dx": dx}
+
+            assert_replays(run)
+            stream.wait_stream(torch.cuda.current_stream())
+        cudnn.set_stream(cudnn_handle, stream.cuda_stream)
+        with torch.cuda.stream(stream):
+            with torch.cuda.graph(capture, stream=stream):
+                g.execute(pack, ws)
+            dy.copy_(-dy.float())
+            capture.replay()
+            torch.testing.assert_close(dx, reference(dy, w, dx.shape, output_dtype=torch.float32, padding=padding, dilation=dilation), atol=0, rtol=0)
         stream.synchronize()
-        torch.testing.assert_close(dx, reference(dy, w, dx.shape, output_dtype=torch.float32, padding=padding, dilation=dilation), atol=0, rtol=0)
     finally:
         capture.reset()
         torch.cuda.current_stream().wait_stream(stream)
         cudnn.set_stream(cudnn_handle, saved_stream)
+
+
+@requires_dense_cutedsl
+def test_frost_dgrad_backward_epilogue_cases_match_contract():
+    from cudnn.conv.frost.templates.epilogue import SUPPORTED_BACKWARD_EPILOGUES as TEMPLATE_BACKWARD_EPILOGUES
+
+    assert {case.mode for case in BACKWARD_EPILOGUE_CASES} == set(SUPPORTED_BACKWARD_EPILOGUES) == set(TEMPLATE_BACKWARD_EPILOGUES)
 
 
 @requires_dense_cutedsl
@@ -927,22 +793,7 @@ def test_frost_dgrad_aux_binding_rejection(monkeypatch, field):
     calls = []
     monkeypatch.setattr(engine, "current_device", lambda: 0)
     plan = engine._DgradPlan(lambda *a: calls.append(a), analysis, 0)
-    operands = []
-    for i, tensor in enumerate(tensors):
-        stride = tuple(tensor.stride)
-        v = SimpleNamespace(shape=tuple(tensor.dim), stride=lambda stride=stride: stride, dtype="bfloat16", data_ptr=lambda: 16, permute=lambda *a: None)
-        if i == 3:
-            if field == "shape":
-                v.shape = (1,)
-            elif field == "stride":
-                v.stride = lambda: (1,) * 5
-            elif field == "dtype":
-                v.dtype = "float16"
-            elif field == "alignment":
-                v.data_ptr = lambda: 17
-        operands.append(v)
-    indices = {t.uid: i for i, t in enumerate(tensors)}
-    pack = SimpleNamespace(index_of=lambda uid: indices[uid], operands=lambda i: operands)
+    pack, _, _ = make_fake_variant_pack(tensors, bad_role=3, bad_field=field)
     with pytest.raises(ValueError, match="aux"):
         plan.execute(graph, pack, ExecutionContext(stream=0))
     assert not calls

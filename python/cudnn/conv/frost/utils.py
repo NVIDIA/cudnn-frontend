@@ -5,14 +5,17 @@
 
 from typing import Optional, Sequence
 
+from cuda.bindings import driver as cuda
 import cudnn
 import cutlass
 from cudnn.datatypes import _cudnn_to_frost_dtype_name
+from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 from cudnn.frost import buffers
 
 __all__ = [
     "_BLOCK_SCALE_OUTPUT_SPECS",
     "_CUTLASS_STORAGE_DTYPES",
+    "_DenseConvPlan",
     "_ONE",
     "_ZERO",
     "_channels_last_3d_stride",
@@ -20,8 +23,10 @@ __all__ = [
     "_expected_output_shape",
     "_input_channel_tile",
     "_physical_channel_shape",
+    "_register_engines",
     "_storage_dtype_name",
     "_tuple_param",
+    "_validate_knobs",
 ]
 
 _ZERO = (0, 0, 0)
@@ -89,3 +94,57 @@ def _cutlass_block_scale_output_dtype(data_type):
     if dtype_name is None:
         raise NotImplementedError(f"frost_conv: unsupported block-scaled convolution output dtype {data_type}")
     return _CUTLASS_STORAGE_DTYPES[dtype_name]
+
+
+class _DenseConvPlan(CompiledPlan):
+    """Shared compiled plan for dense 5D channels-last FROST convolution engines."""
+
+    takes_variant_pack = True
+
+    def __init__(self, owner: str, artifact, conv_node, roles: tuple[str, ...], tensors: tuple, device: int):
+        self._owner = owner
+        self._compiled = artifact
+        self._roles = roles
+        self._tensors = tensors
+        self._shapes = tuple(tuple(t.dim) for t in tensors)
+        self._device = device
+        self._indices = None
+        self._dtypes = tuple(_storage_dtype_name(t.data_type) for t in tensors)
+        self._geometry = tuple(
+            tuple(cutlass.Int32(v) for v in _tuple_param(conv_node, name, default))
+            for name, default in (("pre_padding", _ZERO), ("post_padding", _ZERO), ("stride", _ONE), ("dilation", _ONE))
+        )
+
+    def _validate_operands(self, pack, *, launch_device: int):
+        if launch_device != self._device:
+            raise ValueError(f"{self._owner}: execution device differs from plan device")
+        if self._indices is None:
+            self._indices = [pack.index_of(t.uid) for t in self._tensors]
+        operands = pack.operands(self._indices)
+        for role, operand, shape, dtype in zip(self._roles, operands, self._shapes, self._dtypes):
+            if tuple(operand.shape) != shape or tuple(operand.stride()) != _channels_last_3d_stride(shape):
+                raise ValueError(f"{self._owner}: {role} must match the declared compact channels-last shape and stride")
+            if operand.dtype != dtype or operand.data_ptr() % 16:
+                raise ValueError(f"{self._owner}: {role} requires {dtype} storage and 16-byte alignment")
+        return operands
+
+    def _launch_stream(self, ctx) -> cuda.CUstream:
+        return cuda.CUstream(require_stream(ctx.stream, self._owner))
+
+
+def _validate_knobs(owner: str, public: dict, defaults: dict, domains: dict) -> dict:
+    """Validate public knob assignments against integer domain bounds and merge with defaults."""
+    if any(key not in domains or type(value) is not int or value not in domains[key] for key, value in public.items()):
+        raise ValueError(f"{owner}: unsupported configuration or knob")
+    return defaults | public
+
+
+def _register_engines(engine_classes: Sequence[type[BaseEngine]], ids: dict[str, int]) -> list[BaseEngine]:
+    """Instantiate the requested engine classes with their manifest-assigned ids."""
+    out = []
+    for cls in engine_classes:
+        if cls.name in ids:
+            engine = cls()
+            engine.engine_id = ids[cls.name]
+            out.append(engine)
+    return out

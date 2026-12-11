@@ -3,7 +3,7 @@
 
 """Shared SM100 convolution MMA, swizzle, operand layout, and epilogue datapath helpers."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Type
 
 import cutlass
@@ -13,6 +13,8 @@ from cutlass.experimental import primitives as prims
 
 from ..tile_config import ConvTileConfig
 
+DEFAULT_CONFIG = ConvTileConfig(128, 128, 128, 1)
+
 # Hardware, layout, and swizzle constants
 _BITS_PER_BYTE = 8
 _TF32_BITS = 32
@@ -20,9 +22,40 @@ _MIN_SWIZZLE_BYTES = 32
 _MAX_SWIZZLE_BYTES = 128
 _MMA_INST_K_BYTES = 32
 _SMEM_ALIGNMENT = 1024
+_SMEM_DESC_UNIT_BYTES = 16
+_TENSOR_ALIGN_BYTES = 16
+_TENSOR_ALIGN_BITS = _TENSOR_ALIGN_BYTES * _BITS_PER_BYTE
+_TMEM_COLS = 512
 _MIN_AB_STAGES = 2
 _MAX_AB_STAGES = 6
 _NUM_C_STAGES = 2
+
+# Pipeline stage counts, warp roles, and synchronization constants
+_NUM_ACC_STAGES = 2
+_WARP_SIZE = 32
+_ALLOCATOR_WARP_ID = 0
+_NUM_EPI_WARPS = 4
+_MMA_WARP_ID = 4
+_TMA_WARP_ID = 5
+_NUM_WARPS = 6
+_EPI_THREADS = _NUM_EPI_WARPS * _WARP_SIZE
+_TMEM_ALLOC_SYNC_THREADS = (_NUM_EPI_WARPS + 1) * _WARP_SIZE
+_TMEM_ALLOC_BAR_ID = 1
+_EPI_SYNC_BAR_ID = 2
+_MBAR_WAIT_TIMEOUT = 10_000_000
+_NON_EPI_REG_COUNT = 64
+_EPI_REG_COUNT = 232
+
+# Epilogue staging constants
+_STMATRIX_ROW_LANES = 16
+_STMATRIX_CHANNEL_HALVES = 2
+_STMATRIX_WORDS = 4
+_STMATRIX_ALIGN_BYTES = 32
+_SWIZZLE_32B_MASK = 128
+_SWIZZLE_32B_SHIFT = 3
+_LDTM_CONTIGUOUS_CHANNELS = 32
+_STORE_SWIZZLED_ALIGN_BYTES = 64
+_WIDE_SUBTILE_N = 64
 
 
 def _mma_kind_for_dtype(ab_dtype: Type[Numeric]) -> "prims.Tcgen05MMAKind":
@@ -250,6 +283,34 @@ class OperandLayout:
     def instruction_bytes(self) -> int:
         """Bytes one tcgen05 MMA issue consumes: a 32-byte K step over all TMA-box channels."""
         return (_MMA_INST_K_BYTES * _BITS_PER_BYTE // self.bits) * self.tma_box_bytes
+
+
+def _select_wide_epi_datapath(config: ConvTileConfig, output_dtype: Type[Numeric]) -> _EpiDatapath:
+    """Upgrade the swizzled epilogue to 64-column subtiles when dtype and TILE_N allow."""
+    epi_datapath = _select_epi_datapath(config.cta_tile_m, config.use_2cta_instrs, output_dtype)
+    if epi_datapath.store_kind == "swizzled" and output_dtype.width <= 16 and config.cta_tile_n % (epi_datapath.warp_n_count * _WIDE_SUBTILE_N) == 0:
+        return replace(epi_datapath, subtile_n=_WIDE_SUBTILE_N, ldtm_repx=_WIDE_SUBTILE_N)
+    return epi_datapath
+
+
+def _check_tile_config(
+    config: ConvTileConfig,
+    output_dtype: Type[Numeric],
+    *,
+    valid_k_bytes: tuple[int, ...],
+    op_name: str,
+) -> None:
+    """Validate stage byte width and epilogue N-band divisibility."""
+    if config.cta_tile_k_bytes not in valid_k_bytes:
+        if len(valid_k_bytes) == 2:
+            allowed = f"{valid_k_bytes[0]}- or {valid_k_bytes[1]}-byte"
+        else:
+            allowed = ", ".join(f"{v}-" for v in valid_k_bytes[:-1]) + f", or {valid_k_bytes[-1]}-byte"
+        raise ValueError(f"{op_name} requires {allowed} reduction stages")
+    epi_datapath = _select_wide_epi_datapath(config, output_dtype)
+    n_band_width = epi_datapath.warp_n_count * epi_datapath.subtile_n
+    if config.cta_tile_n % n_band_width:
+        raise ValueError(f"{op_name}: TILE_N must be divisible by {n_band_width} for this epilogue datapath")
 
 
 def _align_up(value: int, alignment: int = _SMEM_ALIGNMENT) -> int:
