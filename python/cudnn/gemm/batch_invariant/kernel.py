@@ -10,7 +10,7 @@
 The FP32 output is the value the BF16 output rounds: the same schedule and fold, with the final conversion omitted.
 
 The ``tf32`` class takes an FP32 weight that the MMA reads as TF32 (``kind::tf32``, K8 steps, the low 13 mantissa bits ignored)
-against an FP32 activation, or a BF16 one that a cast kernel widens exactly into the workspace first. FP32 accumulate, the
+against an FP32 activation, or a BF16 one that converter warps widen exactly in shared memory. FP32 accumulate, the
 same fixed K chunking and fold order as the other classes, FP32 or BF16 output."""
 
 from dataclasses import dataclass
@@ -30,63 +30,30 @@ from ._quantized.operands import OUT_DT
 from ._schedule import select_schedule
 
 
-def _a_box_rows(m, knobs):
+def _a_box_rows(m, knobs, widen_a=False):
     """Rows of the A load box for an M-row operand: the smallest power of two >= M (at least 8) when it is below the tile,
     else 0 (the full tile). A full box on a few-row operand is mostly out of bounds, and its load then paces the mainloop
-    instead of the weight stream. Only what is loaded changes, so the bits are those of the full box."""
+    instead of the weight stream. Only what is loaded changes, so the bits are those of the full box. The widened A path
+    lands and widens only those rows, in the in-cluster fold too (each CTA loads its own chunk's rows)."""
     rows = max(8, 1 << (m - 1).bit_length())
-    single = not knobs.use_2cta_instrs and knobs.cluster_shape_mn[0] == 1 and knobs.cluster_k == 1
+    single = not knobs.use_2cta_instrs and knobs.cluster_shape_mn[0] == 1 and (knobs.cluster_k == 1 or widen_a)
     return rows if single and rows < knobs.tile_m else 0
-
-
-_CAST_THREADS = 128
-_CAST_VEC = 8  # one 16-byte BF16 load, two 16-byte FP32 stores per thread
-
-
-@cute.kernel
-def _widen_kernel(a: cute.Tensor, out: cute.Tensor, rows: Int32, pdl: cutlass.Constexpr):
-    """``out[r, c] = f32(a[r, c])``, exact (BF16 is a prefix of binary32). K is a multiple of 8."""
-    bx, by, _ = cute.arch.block_idx()
-    if cutlass.const_expr(pdl):
-        cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()  # the GEMM's own wait still covers this grid's stores
-    vec = bx * _CAST_THREADS + cute.arch.thread_idx()[0]
-    m, k = a.shape
-    if vec * _CAST_VEC < k:
-        for i in cutlass.range((m - 1 - by) // rows + 1, unroll=1):
-            row = by + i * rows
-            src = cute.local_tile(a, (1, _CAST_VEC), (row, vec))
-            dst = cute.local_tile(out, (1, _CAST_VEC), (row, vec))
-            frag = cute.make_rmem_tensor(src.layout, BFloat16)
-            cute.autovec_copy(src, frag)
-            wide = cute.make_rmem_tensor(dst.layout, Float32)
-            wide.store(frag.load().to(Float32))
-            cute.autovec_copy(wide, dst)
-
-
-_widen_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
-
-
-@cute.jit
-def _widen(a, out, stream, pdl: cutlass.Constexpr):
-    m, k = a.shape
-    rows = cutlass.min(m, Int32(65535))
-    _widen_kernel(a, out, rows, pdl).launch(grid=((k - 1) // (_CAST_THREADS * _CAST_VEC) + 1, rows, 1), block=(_CAST_THREADS, 1, 1), stream=stream, use_pdl=pdl)
 
 
 class _Gemm:
     def __init__(self, b_major, chunks, biased, knobs, out_fmt, pdl, a_box_rows=0, in_fmt="bf16", a_widen=False):
         self.in_fmt = in_fmt
         self.in_dt = TFloat32 if in_fmt == "tf32" else BFloat16
-        self.a_widen = a_widen  # tf32 with a BF16 activation: widen it into the workspace first
-        self.pdl = pdl
+        self.a_dt = BFloat16 if a_widen else self.in_dt
         self.b_major = b_major
         self.chunks = chunks
         self.biased = biased
         self.out_dtype = OUT_DT[out_fmt]
         self.workspace_split = chunks > 1 and not knobs.cta_chunks and knobs.cluster_k == 1
         body = BiasedBlockGemm if biased and not self.workspace_split else BlockGemm
-        self.body = body(knobs, in_fmt, "f32" if self.workspace_split else out_fmt, cta_chunks=knobs.cta_chunks, enable_pdl=pdl, a_box_rows=a_box_rows)
+        self.body = body(
+            knobs, in_fmt, "f32" if self.workspace_split else out_fmt, cta_chunks=knobs.cta_chunks, enable_pdl=pdl, a_box_rows=a_box_rows, widen_a=a_widen
+        )
 
     @cute.jit
     def __call__(
@@ -111,24 +78,8 @@ class _Gemm:
         k_stride = cute.assume(Int64(k), divby=8)
         n_stride = cute.assume(Int64(n), divby=8)
         kc_stride = cute.assume(Int64(kc), divby=8)
-        partial_addr = workspace_addr
-        if cutlass.const_expr(self.a_widen):
-            wide_addr = workspace_addr
-            partial_addr = workspace_addr + Int64(m) * k_stride * 4
-            k8 = cute.assume(k, divby=8)
-            src = cute.make_tensor(
-                cute.make_ptr(BFloat16, a_addr, cute.AddressSpace.gmem, assumed_align=16),
-                cute.make_layout((m, k8), stride=(row_pitch, 1)),
-            )
-            wide = cute.make_tensor(
-                cute.make_ptr(Float32, wide_addr, cute.AddressSpace.gmem, assumed_align=16),
-                cute.make_layout((m, k8), stride=(k_stride, 1)),
-            )
-            _widen(src, wide, stream, self.pdl)
-            a_addr = wide_addr
-            row_pitch = cute.assume(Int64(k), divby=8)
         a = cute.make_tensor(
-            cute.make_ptr(in_dt, a_addr, cute.AddressSpace.gmem, assumed_align=16),
+            cute.make_ptr(self.a_dt, a_addr, cute.AddressSpace.gmem, assumed_align=16),
             cute.make_layout((m, kc, chunks), stride=(row_pitch, 1, kc_stride)),
         )
         # Graph B has shape (K,N); the MMA instruction consumes the transposed (N,K) view.
@@ -146,7 +97,7 @@ class _Gemm:
             bias = cute.make_tensor(cute.make_ptr(BFloat16, bias_addr, cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((n,)))
         if cutlass.const_expr(self.workspace_split):
             partials = cute.make_tensor(
-                cute.make_ptr(Float32, partial_addr, cute.AddressSpace.gmem, assumed_align=16),
+                cute.make_ptr(Float32, workspace_addr, cute.AddressSpace.gmem, assumed_align=16),
                 cute.make_layout((m, n, chunks), stride=(n_stride, 1, Int64(m) * n_stride)),
             )
             self.body(a, b, partials, resident, stream)
@@ -166,10 +117,10 @@ class _Compiled:
 
 
 def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16", in_fmt="bf16", a_widen=False):
-    cfg = select_schedule(m, n, k, b_major, device, in_fmt=in_fmt)
+    cfg = select_schedule(m, n, k, b_major, device, in_fmt=in_fmt, widen_a=a_widen)
     knobs, chunks = cfg.knobs, cfg.chunks
     pdl = graph_pdl_default()
-    a_rows = _a_box_rows(m, knobs)
+    a_rows = _a_box_rows(m, knobs, a_widen)
     with device_context(device):
         launch = compile_cached(
             _Gemm(b_major, chunks, bias, knobs, out_fmt, pdl, a_rows, in_fmt, a_widen),
@@ -189,6 +140,4 @@ def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16", in_fmt="bf16", a_
             options="--enable-tvm-ffi",
         )
     workspace_bytes = chunks * m * n * 4 if chunks > 1 and not knobs.cta_chunks and knobs.cluster_k == 1 else 0
-    if a_widen:
-        workspace_bytes += m * k * 4
     return _Compiled(launch, (m, n, k, lda, cfg.resident_clusters), workspace_bytes)

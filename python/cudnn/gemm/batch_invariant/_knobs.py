@@ -14,7 +14,7 @@ from typing import Tuple
 
 from ._formats import BLOCK_K, BLOCK_SCALED, B_ELEM_BITS_OF, ELEM_BITS_OF, FP8_BLOCKSCALE_FMTS, MMA_K_OF, MX_MIXED_FMTS, chunk_unit, k_granule
 
-K_BLOCK_VALUES = {"mxfp4w8a": (128, 256), "mxfp4w8a_k64": (128, 256)}
+K_BLOCK_VALUES = {"mxfp4w8a": (128, 256), "mxfp4w8a_k64": (128, 256), "tf32": (64, 128)}
 SWAP_K_BLOCK = {"mxfp4w8a_k64": 256}
 
 #: The dense formats on the ``kind::f16`` / ``kind::tf32`` instructions: N 8 on the 1-CTA instruction, the in-cluster split.
@@ -210,6 +210,15 @@ class Knobs:
         return ok
 
 
+def widen_ok(knobs: Knobs, K: int, b_major: str, chunks: int) -> bool:
+    """The tf32 class's widened BF16-A path: each CTA widens its own activation tile (the 1-CTA instruction, no multicast
+    cluster); a K-major weight; the chunk's BF16 rows are whole 16-byte TMA rows; a wider k-tile divides the chunk, so no
+    k-tile is zero-padded past what the 32-wide one pads (a padded +0 product can turn a -0 sum into +0). The FP32-A path
+    takes only the default k-tile."""
+    Kc = K // chunks
+    return not knobs.use_2cta_instrs and knobs.cluster_shape_mn == (1, 1) and b_major == "k" and Kc % 8 == 0 and (not knobs.k_block or Kc % knobs.k_block == 0)
+
+
 def can_implement(
     knobs: Knobs,
     M: int,
@@ -296,7 +305,11 @@ def knob_product(
                     for raster in RASTERS:
                         for sw in swizzles:
                             for ck in cks:
-                                for swap in (False, True) if bs else (False,):
+                                for swap, kb in (
+                                    ((False, 0), (True, SWAP_K_BLOCK.get(in_fmt, 0)))
+                                    if bs
+                                    else tuple((False, kb) for kb in (0,) + K_BLOCK_VALUES.get(in_fmt, ())) if in_fmt == "tf32" else ((False, 0),)
+                                ):
                                     for cc in (False, True) if cta_chunks else (False,):
                                         k = Knobs(
                                             (tm, tn),
@@ -309,7 +322,7 @@ def knob_product(
                                             cc,
                                             ck,
                                             swap,
-                                            SWAP_K_BLOCK.get(in_fmt, 0) if swap else 0,
+                                            kb,
                                         )
                                         if k.well_formed(in_fmt) and (bs or (k.mma_tiler_mn, two) not in PRUNED_DENSE):
                                             out.append(k)

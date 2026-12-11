@@ -243,7 +243,8 @@ class BatchInvariantGemmEngine(BaseEngine):
         else:
             from ._schedule import select_schedule
 
-            select_schedule(op.m, op.n, op.k, op.b_major, device, in_fmt=op.in_fmt)
+            widen_a = op.in_fmt == "tf32" and op.a.get_data_type() == data_type.BFLOAT16
+            select_schedule(op.m, op.n, op.k, op.b_major, device, in_fmt=op.in_fmt, widen_a=widen_a)
         return op
 
     def build_plan(self, graph, plan, ctx=None):

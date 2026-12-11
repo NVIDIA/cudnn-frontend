@@ -14,7 +14,7 @@ from cudnn._device import device_info, execution_context
 
 from ._formats import FP8_BLOCKSCALE_FMTS, MX_MIXED_FMTS, chunk_unit
 from ._heuristic import PART_TABLE, TOKEN_BOX_ROWS, decode_sane, estimate_cycles
-from ._knobs import CLUSTER_K_DENSE, CLUSTERS, Knobs, can_implement, knob_product
+from ._knobs import CLUSTER_K_DENSE, CLUSTERS, Knobs, can_implement, knob_product, widen_ok
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,12 @@ CHAIN_MAX_N = 256
 # tf32 weights (routers): the same rule at half the chain (twice the bytes per element) and up to TF32_CHAIN_MAX_N columns
 TF32_CHAIN_MAX_K = 1024
 TF32_CHAIN_MAX_N = 2048
+# the widened tf32 placement up to this many rows: `_widened_decode`
+TF32_DECODE_M = 256
+# bytes of weight per smem stage the widened decode placement aims at: below it the per-stage hand-off, not the stream, paces a CTA
+TF32_STAGE_B_BYTES = 16384
+# ... and the most bytes one stage (FP32 A rows, BF16 landing, weight) may take, so the ring keeps several stages in flight
+TF32_STAGE_MAX_BYTES = 49152
 
 
 def chunks_for(N: int, K: int, in_fmt: str = "bf16") -> int:
@@ -128,10 +134,33 @@ def _instruction_format(in_fmt, n, k, family):
     return mx_class_for(in_fmt, family)
 
 
-def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity):
+def _widened_decode(candidates, m, n, chunks, sm_count):
+    """The widened tf32 decode placement: the 64-row 1-CTA instruction with the in-cluster fold of every chunk, the narrowest
+    tile N of at least 32 whose tiles fit one wave, and the k-tile that gives one smem stage TF32_STAGE_B_BYTES of weight
+    within TF32_STAGE_MAX_BYTES in all (the widest below that). None when no such record is a candidate."""
+    tm = 64
+    tns = [tn for tn in (32, 64, 128, 256) if -(-m // tm) * -(-n // tn) * chunks <= sm_count] or [256]
+    rows = min(tm, max(8, 1 << (m - 1).bit_length()))  # the A box rows (`kernel._a_box_rows`): FP32 ring + BF16 landing per K
+    want = min(128, max(32, TF32_STAGE_B_BYTES // (4 * tns[0])), TF32_STAGE_MAX_BYTES // (6 * rows + 4 * tns[0]))
+    pool = [
+        c for c in candidates if c.mma_tiler_mn == (tm, tns[0]) and c.cluster_k == chunks and not c.cta_chunks and c.raster_along == "m" and c.swizzle_size == 1
+    ]
+    if not pool:
+        return None
+    kb = min({c.k_block or 32 for c in pool}, key=lambda kb: (kb > want, -kb))
+    return next(c for c in pool if (c.k_block or 32) == kb)
+
+
+def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a=False):
     candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt=fmt) if can_implement(knobs, m, n, k, b_major, chunks, fmt)]
+    if fmt == "tf32":
+        candidates = [c for c in candidates if widen_ok(c, k, b_major, chunks)] if widen_a else [c for c in candidates if not c.k_block]
     if not candidates:
         raise NotImplementedError(f"no batch_invariant_gemm placement for {(m, n, k)} in {fmt}, layout {b_major}, chunks {chunks}")
+    if widen_a and m <= TF32_DECODE_M:
+        knobs = _widened_decode(candidates, m, n, chunks, sm_count)
+        if knobs is not None:
+            return knobs
     swapped = any(knobs.swap_ab for knobs in candidates)
     blockscale = fmt in FP8_BLOCKSCALE_FMTS
     guarded = [knobs for knobs in candidates if decode_sane(knobs, m, swapped, blockscale)]
@@ -144,22 +173,23 @@ def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity):
     return min(guarded or candidates, key=lambda knobs: estimate_cycles(knobs, m, n, k, chunks, fmt, part, sm_count, capacity, l2, partials))
 
 
-def select_schedule(m, n, k, b_major, device, *, in_fmt="bf16", batch=1):
-    """Select the instruction, chunk fold, persistent tile order and grid for a graph plan."""
+def select_schedule(m, n, k, b_major, device, *, in_fmt="bf16", batch=1, widen_a=False):
+    """Select the instruction, chunk fold, persistent tile order and grid for a graph plan. ``widen_a``: the tf32 class with
+    a BF16 activation (the chunk count is the FP32 activation's, so both give the same bits)."""
     if min(m, n, k, batch) <= 0 or max(m, n, k, batch) >= 2**31:
         raise NotImplementedError("batch_invariant_gemm requires positive int32 dimensions")
     part, sm_count, l2, capacity = _hardware(device)
-    return _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, tuple(sorted(capacity.items())))
+    return _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, tuple(sorted(capacity.items())), widen_a)
 
 
 @lru_cache(maxsize=4096)
-def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, capacities):
+def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, capacities, widen_a=False):
     # Key the placement by queried hardware facts so a plan built with nominal occupancy
     # does not mask a subsequent successful occupancy query.
     capacity = dict(capacities)
     fmt = _instruction_format(in_fmt, n, k, part.family)
     chunks = chunks_for(n, k, fmt)
-    knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity)
+    knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a)
     pm, pn = (n, m) if knobs.swap_ab else (m, n)
     cm, cn = knobs.cluster_shape_mn
     rows, cols = knobs.cta_tile_mn

@@ -73,12 +73,18 @@ def test_batch_invariant_fp32_router_logits(gemm_device, n, k):
 
 
 @pytest.mark.parametrize(
-    "chunks,biased,out_dtype",
-    [(2, True, torch.bfloat16), (4, False, torch.float32), (8, True, torch.float32)],
-    ids=["two-bias-bf16", "four-fp32", "eight-bias-fp32"],
+    "chunks,biased,out_dtype,weight_dtype",
+    [
+        (2, True, torch.bfloat16, torch.bfloat16),
+        (4, False, torch.float32, torch.bfloat16),
+        (8, True, torch.float32, torch.bfloat16),
+        (4, False, torch.float32, torch.float32),
+    ],
+    ids=["two-bias-bf16", "four-fp32", "eight-bias-fp32", "four-tf32"],
 )
-def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device, monkeypatch, chunks, biased, out_dtype):
-    """The three folds of one chunk count produce the same bytes; partial M and N tiles, a single row."""
+def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device, monkeypatch, chunks, biased, out_dtype, weight_dtype):
+    """The three folds of one chunk count produce the same bytes; partial M and N tiles, a single row; for tf32 (BF16
+    activation widened in the kernel) also every k-tile width."""
     from cudnn.gemm.batch_invariant import _schedule
     from cudnn.gemm.batch_invariant._knobs import Knobs
 
@@ -90,6 +96,7 @@ def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device
     # Pin the chunk count and the placement; the schedule cache would otherwise key both placements alike.
     monkeypatch.setattr(_schedule, "_schedule_for_profile", _schedule._schedule_for_profile.__wrapped__)
     monkeypatch.setattr(_schedule, "chunks_for", lambda N, K, fmt="bf16": chunks)
+    w = w.to(weight_dtype)
 
     def build(rows, **fold):
         knobs = Knobs(mma_tiler_mn=(64, 32), cluster_shape_mn=(1, 1), use_2cta_instrs=False, **fold)
@@ -97,33 +104,46 @@ def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device
         return build_matmul(x[rows], w, bias, out_dtype)
 
     expected = assert_replays(build(slice(None)))
-    ref = x.double() @ w.double() + (bias.double() if biased else 0)
+    ref = x.double() @ _tf32(w).double() + (bias.double() if biased else 0)
     tol = 1e-4 if out_dtype == torch.float32 else 0.01
     torch.testing.assert_close(expected["out"].double(), ref, atol=tol, rtol=tol)
     assert_bitwise(assert_replays(build(slice(None), cta_chunks=True)), expected, "in-CTA fold vs workspace split")
     assert_bitwise(assert_replays(build(slice(None), cluster_k=chunks)), expected, "in-cluster fold vs workspace split")
     assert_bitwise(build(slice(29, 30), cluster_k=chunks)(), {"out": expected["out"][29:30]}, "in-cluster fold, one row")
+    if weight_dtype == torch.float32:
+        # the wider k-tiles: the same fold, and the one-row operand on the box-row A ring
+        for k_block in (64, 128):
+            assert_bitwise(assert_replays(build(slice(None), k_block=k_block)), expected, f"k-tile {k_block} vs 32")
+            assert_bitwise(build(slice(29, 30), cluster_k=chunks, k_block=k_block)(), {"out": expected["out"][29:30]}, f"k-tile {k_block}, one row")
 
 
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-def test_batch_invariant_matmul_pipeline_refill(gemm_device):
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "tf32"])
+def test_batch_invariant_matmul_pipeline_refill(gemm_device, weight_dtype):
+    """tf32: the converter warps read each landed BF16 stage before the TMA refills it."""
     from cudnn.gemm.batch_invariant._schedule import select_schedule
     from warm_stress import StressCase, assert_warm_stress, stress_validation
 
     m, n, k = 2048, 2048, 2048
-    schedule = select_schedule(m, n, k, "n", gemm_device.index)
+    widened = weight_dtype == torch.float32
+    schedule = select_schedule(m, n, k, "k" if widened else "n", gemm_device.index, in_fmt="tf32" if widened else "bf16", widen_a=widened)
     rng = torch.Generator().manual_seed(83)
-    a, b = [torch.randint(-4, 5, shape, generator=rng).to(device=gemm_device, dtype=torch.bfloat16) for shape in ((m, k), (k, n))]
-    run = build_matmul(a, b)
-    out = torch.empty((m, n), dtype=torch.bfloat16, device=gemm_device)
-    expected = (a.double() @ b.double()).bfloat16()
+    a = torch.randint(-4, 5, (m, k), generator=rng).to(device=gemm_device, dtype=torch.bfloat16)
+    # tf32 takes a K-major (N, K) weight
+    b = torch.randint(-4, 5, (n, k), generator=rng).to(device=gemm_device, dtype=weight_dtype).T if widened else None
+    if not widened:
+        b = torch.randint(-4, 5, (k, n), generator=rng).to(device=gemm_device, dtype=torch.bfloat16)
+    out_dtype = torch.float32 if widened else torch.bfloat16
+    run = build_matmul(a, b, out_dtype=out_dtype)
+    out = torch.empty((m, n), dtype=out_dtype, device=gemm_device)
+    expected = (a.double() @ b.double()).to(out_dtype)
     cluster_size = schedule.knobs.cluster_m * schedule.knobs.cluster_n
-    # Even if A alone occupied all opt-in shared memory, the pipeline would wrap.
-    resident_k = torch.cuda.get_device_properties(gemm_device).shared_memory_per_block_optin // (a.element_size() * schedule.knobs.cta_tile_mn[0])
+    # Even if A alone occupied all opt-in shared memory, the pipeline would wrap (the widened A stage holds 4-byte elements).
+    resident_k = torch.cuda.get_device_properties(gemm_device).shared_memory_per_block_optin // ((4 if widened else 2) * schedule.knobs.cta_tile_mn[0])
     assert_warm_stress(
         StressCase(
-            "batch_invariant_bf16_pipeline",
+            f"batch_invariant_{'tf32' if widened else 'bf16'}_pipeline",
             lambda: run(out),
             {"out": out},
             thread_blocks=schedule.resident_clusters * cluster_size,
