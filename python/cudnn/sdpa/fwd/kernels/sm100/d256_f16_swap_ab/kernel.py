@@ -594,8 +594,11 @@ def _tmaldg_warp_group(
         # write-through filled them) -- sits BELOW this wait; the descriptor prefetches above it are the prologue it overlaps.
         wait_on_dependent_grids()
         # The prologue is behind this CTA: release the dependent grid so it stages its own while the mainloop runs (its wait
-        # still blocks on this grid's completion and memory flush, wherever this trigger sits).
-        launch_dependent_grids()
+        # still blocks on this grid's completion and memory flush, wherever this trigger sits). The batch-invariant class
+        # releases here only when its grid fits one wave; otherwise its fixup's CTAs would park on SMs later waves need, and
+        # the release happens at grid exit.
+        if cutlass.const_expr(not BI or bool(getattr(CFG, "PDL_EARLY_RELEASE", 0))):
+            launch_dependent_grids()
 
     if cutlass.const_expr(BI_PERSIST):
         item, end, s_b, s_cum, s_nb = _seg_begin(seq_kv_lens_tensor, seq_q_lens_addr, seqlen_q, seqlen_kv, n_batch, n_head_groups)

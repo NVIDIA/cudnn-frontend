@@ -83,6 +83,8 @@ class CfgD256DecodeBI(CfgD256Decode):
     # Persistent split (prototype: CUDNN_FE_BI_PERSIST_PROTO = the CTA count; 0 = the direct grid).
     BI_PERSIST: int = 0
     BI_PERSIST_CTAS: int = 0
+    # Under PDL, release the dependent fixup after the prologue (1) or at grid exit (0).
+    PDL_EARLY_RELEASE: int = 0
 
 
 # Gather warps for the batch-invariant decode over pages smaller than one 8-row TMA box.
@@ -160,6 +162,7 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
         BI_CPC=1 if persist else cpc,
         BI_PERSIST=int(persist),
         BI_PERSIST_CTAS=ctas if persist else 0,
+        PDL_EARLY_RELEASE=int(bool(getattr(params, "decode_pdl_early_release", 0)) or persist),
     )
 
 
