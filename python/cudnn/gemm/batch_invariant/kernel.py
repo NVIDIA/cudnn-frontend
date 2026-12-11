@@ -39,31 +39,39 @@ def _a_box_rows(m, knobs):
     return rows if single and rows < knobs.tile_m else 0
 
 
-_CAST_THREADS = 256
-_CAST_VEC = 8
+_CAST_THREADS = 128
+_CAST_VEC = 8  # one 16-byte BF16 load, two 16-byte FP32 stores per thread
 
 
 @cute.kernel
-def _widen_kernel(a: cute.Tensor, out: cute.Tensor, rows: Int32):
-    """``out[r, c] = f32(a[r, c])`` (exact: BF16 is a prefix of binary32). Row pitch of ``out`` is K."""
+def _widen_kernel(a: cute.Tensor, out: cute.Tensor, rows: Int32, pdl: cutlass.Constexpr):
+    """``out[r, c] = f32(a[r, c])``, exact (BF16 is a prefix of binary32). K is a multiple of 8."""
     bx, by, _ = cute.arch.block_idx()
-    col0 = (bx * _CAST_THREADS + cute.arch.thread_idx()[0]) * _CAST_VEC
+    if cutlass.const_expr(pdl):
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()  # the GEMM's own wait still covers this grid's stores
+    vec = bx * _CAST_THREADS + cute.arch.thread_idx()[0]
     m, k = a.shape
-    if col0 < k:
+    if vec * _CAST_VEC < k:
         for i in cutlass.range((m - 1 - by) // rows + 1, unroll=1):
             row = by + i * rows
-            for j in cutlass.range_constexpr(_CAST_VEC):
-                out[row, col0 + j] = a[row, col0 + j].to(Float32)
+            src = cute.local_tile(a, (1, _CAST_VEC), (row, vec))
+            dst = cute.local_tile(out, (1, _CAST_VEC), (row, vec))
+            frag = cute.make_rmem_tensor(src.layout, BFloat16)
+            cute.autovec_copy(src, frag)
+            wide = cute.make_rmem_tensor(dst.layout, Float32)
+            wide.store(frag.load().to(Float32))
+            cute.autovec_copy(wide, dst)
 
 
 _widen_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit
-def _widen(a, out, stream):
+def _widen(a, out, stream, pdl: cutlass.Constexpr):
     m, k = a.shape
     rows = cutlass.min(m, Int32(65535))
-    _widen_kernel(a, out, rows).launch(grid=((k - 1) // (_CAST_THREADS * _CAST_VEC) + 1, rows, 1), block=(_CAST_THREADS, 1, 1), stream=stream)
+    _widen_kernel(a, out, rows, pdl).launch(grid=((k - 1) // (_CAST_THREADS * _CAST_VEC) + 1, rows, 1), block=(_CAST_THREADS, 1, 1), stream=stream, use_pdl=pdl)
 
 
 class _Gemm:
@@ -71,6 +79,7 @@ class _Gemm:
         self.in_fmt = in_fmt
         self.in_dt = TFloat32 if in_fmt == "tf32" else BFloat16
         self.a_widen = a_widen  # tf32 with a BF16 activation: widen it into the workspace first
+        self.pdl = pdl
         self.b_major = b_major
         self.chunks = chunks
         self.biased = biased
@@ -106,15 +115,16 @@ class _Gemm:
         if cutlass.const_expr(self.a_widen):
             wide_addr = workspace_addr
             partial_addr = workspace_addr + Int64(m) * k_stride * 4
+            k8 = cute.assume(k, divby=8)
             src = cute.make_tensor(
                 cute.make_ptr(BFloat16, a_addr, cute.AddressSpace.gmem, assumed_align=16),
-                cute.make_layout((m, k), stride=(row_pitch, 1)),
+                cute.make_layout((m, k8), stride=(row_pitch, 1)),
             )
             wide = cute.make_tensor(
                 cute.make_ptr(Float32, wide_addr, cute.AddressSpace.gmem, assumed_align=16),
-                cute.make_layout((m, k), stride=(k_stride, 1)),
+                cute.make_layout((m, k8), stride=(k_stride, 1)),
             )
-            _widen(src, wide, stream)
+            _widen(src, wide, stream, self.pdl)
             a_addr = wide_addr
             row_pitch = cute.assume(Int64(k), divby=8)
         a = cute.make_tensor(

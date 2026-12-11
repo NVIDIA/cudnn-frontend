@@ -32,6 +32,9 @@ MIXED_SPLIT_MIN_CHUNKS = 8
 # chunk's fp32 chain exceeds CHAIN_MAX_K elements. Decode on such a weight is bound by that chain; on wider weights the in-CTA fold's cost at large M outweighs it
 CHAIN_MAX_K = 2048
 CHAIN_MAX_N = 256
+# tf32 weights (routers): the same rule at half the chain (twice the bytes per element) and up to TF32_CHAIN_MAX_N columns
+TF32_CHAIN_MAX_K = 1024
+TF32_CHAIN_MAX_N = 2048
 
 
 def chunks_for(N: int, K: int, in_fmt: str = "bf16") -> int:
@@ -45,8 +48,9 @@ def chunks_for(N: int, K: int, in_fmt: str = "bf16") -> int:
     C = 1
     while min(budget, SPLIT_MAX_CHUNKS) >= C * 2 and K % (step * C * 2) == 0 and K // (C * 2) >= SPLIT_MIN_KC:
         C *= 2
-    if in_fmt == "bf16" and N <= CHAIN_MAX_N:
-        while K // C > CHAIN_MAX_K and C * 2 <= SPLIT_MAX_CHUNKS and K % (step * C * 2) == 0 and K // (C * 2) >= SPLIT_MIN_KC:
+    chain = {"bf16": (CHAIN_MAX_N, CHAIN_MAX_K), "tf32": (TF32_CHAIN_MAX_N, TF32_CHAIN_MAX_K)}.get(in_fmt)
+    if chain and N <= chain[0]:
+        while K // C > chain[1] and C * 2 <= SPLIT_MAX_CHUNKS and K % (step * C * 2) == 0 and K // (C * 2) >= SPLIT_MIN_KC:
             C *= 2
     if in_fmt in MX_MIXED_FMTS and N <= MIXED_SPLIT_MAX_N and K >= MIXED_SPLIT_MIN_K and K % (MIXED_SPLIT_MIN_CHUNKS * step) == 0:
         C = max(C, MIXED_SPLIT_MIN_CHUNKS)
@@ -136,7 +140,7 @@ def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity):
         guarded = wide or guarded
 
     # min preserves enumeration order for ties, including the order of raster and swizzle choices.
-    partials = fmt == "bf16" and n <= CHAIN_MAX_N
+    partials = (fmt == "bf16" and n <= CHAIN_MAX_N) or (fmt == "tf32" and n <= TF32_CHAIN_MAX_N)
     return min(guarded or candidates, key=lambda knobs: estimate_cycles(knobs, m, n, k, chunks, fmt, part, sm_count, capacity, l2, partials))
 
 
