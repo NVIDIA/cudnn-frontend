@@ -567,7 +567,7 @@ since been measured to lead (2026-11-17, below). FlashInfer's exact declarations
 transferred to cc 10.3 with the full squares below.
 
 SM100 paged bf16 d128 GQA prefixes (2026-11-12, ``_sm100_paged_d128_prefix``): on cc 10.0 / 10.3, FlashInfer's exact paged declaration
-(no total-Q capacity) with S_q < S_kv LEADs at b 1-64, 16 <= S_q <= 2048, S_kv to 131072, page 16 / 64, GQA 4 / 8 / 16, causal
+(no total-Q capacity) with S_q < S_kv LEADs at b 1-64, 1 <= S_q <= 2048 (1-15 below), S_kv to 131072, page 16 / 64, GQA 4 / 8 / 16, causal
 bottom-right, head-major in-page K. Study sm100_paged_d128_prefill_20261112 (B200 1000 W, FlashInfer's paged wrapper, recorded
 facts) timed 250 frozen cells at cuDNN 9.30.0.4 and 9.24.0.43: FROST's first plan (packed, unsplit cga2) ran 0.04-1.08 of the
 backend's first plan on prefixes, while tiny squares (Q = KV = 16-128) trail 1.3-2.0x and keep their rules. The 150 prefix
@@ -582,6 +582,15 @@ cuDNN legs at cuDNN 9.24.0.43, where the backend's engine 8 ran 3.6-5.1x FROST's
 "lead when S_q <= T" on 200 frozen B200 cells chose the whole range (121 changed cells at 0.616 of the measured default, worst
 1.009). A 64-cell holdout at fresh heads, scored once, came to 0.619 over its 36 changed cells (worst 1.017; each group 4 /
 8 / 16 exercised), and a B300 transfer over all 264 cells to 0.580 over 157 (worst 1.057).
+Declared S_q 1-15 (study sm100_paged_short_declared_q_20261211): an exact paged THD declaration below 16 matched no lead
+(this prefix rule and the paged split choosers started at 8 / 16), so it fell to TRAIL and the backend's engine 8 / 10 ran
+it (e.g. B200 32/8 d128 b4 KV 64K S_q 8: 1354 us vs 176 us for FROST at a declared 16). The four floors now start at 1 on
+cc 10.0 / 10.3 (Rubin keeps 16). FlashInfer's paged wrapper, recorded facts, bf16 causal HND page 16, cuDNN 9.30 nightly,
+B200 / B300 1000 W / 1100 W: 288 lattice cells (d64 / d128 / d256, groups 1 / 3 / 4 / 5 / 8 / 16, S_q 1 / 3 / 8 / 15,
+b 1-16, S_kv 4096-65552) and a 72-cell seeded holdout off the lattice (groups 2 / 6 / 8 / 16 at fresh head counts, S_q 2-14, b 2-12,
+S_kv 3000-100000). The 208 train cells whose default changed (backend -> FROST) came to 0.102 / 0.098 of the backend
+(geomean B200 / B300, worst 0.762 / 0.786); the holdout's 59 changed cells, scored once, to 0.127 / 0.122 (worst 0.678 /
+0.586). Graphs no prefix or split lead covers keep the backend: groups 3 / 5 / 6, d128 group 16, d128 MHA at S_q 1.
 
 SM100 paged bf16 d128 full squares (2026-10-25, ``_sm100_paged_full_square``): Q = KV per graph (full paged prefill),
 b 1-4, page 16, head-major in-page K, causal, no window / sink: GQA 4 / 8 / 16 lead for 1024 <= S <= 8192. A
@@ -989,7 +998,7 @@ SM100_FP8_PAGED_D128_PAGES = (16, 32, 64)  # measured page sizes
 FP8_SYNTH_KV_MIN_TILE_KV = 2**21  # S_kv off the KV tile, mask-free: Q tiles * s_kv from which FROST wins (0.41-0.89)
 SM100_PAGED_GQA16_MAX_B = 4  # SM100 paged bf16 GQA prefill: measured batch range (module docstring)
 SM100_PAGED_D128_PREFIX_MAX_B = 64  # SM100 paged bf16 d128 GQA prefix lead: measured bounds (module docstring)
-SM100_PAGED_D128_PREFIX_Q = (16, 2048)
+SM100_PAGED_D128_PREFIX_Q = (1, 2048)  # declared S_q 1-15: study sm100_paged_short_declared_q_20261211
 SM100_PAGED_D128_PREFIX_MAX_KV = 131072
 SM100_PAGED_D128_PREFIX_PAGES = (16, 64)
 SM100_PAGED_D128_PREFILL_CCS = ((10, 0), (10, 3))  # the paged bf16 d128 GQA prefill / full-square leads: measured on both parts
