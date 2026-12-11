@@ -4239,24 +4239,41 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from cudnn import _pybind_module
         from cudnn.frost import occupancy
         from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import cluster_reduce_decline
+        from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import contract as single_q
 
+        selected = getattr(self, "_selected_kernel", None)
         tile = 0 if (self._fp8 or self._low_bit_kv or self._device_cc == (10, 7)) else self._decode_q_tile()
-        if tile == 0:
-            return "CLUSTER_K_REDUCE=1 is a form of the SM100 D256 swap-AB split decode tile; this plan does not lower onto it"
-        reason = cluster_reduce_decline(
-            device_cc=self._device_cc,
-            d_shape=self.flavor,
-            tile=tile,
-            split_kv=self.split_kv,
-            q_rows=int(self.s_q_max) * ((int(self.h_q) // int(self.h_kv)) if self.pack_gqa else 1),
-            d_v=int(self.head_dim_v),
-            thd=self.thd,
-            has_sink=self.has_sink,
-            stats_log2=self.stats_log2,
-            gated=self.gate_desc is not None,
-            o_matches_qkv=self.o_desc.dtype == self.q_desc.dtype,
-            use_pdl=self.use_pdl,
-        )
+        if selected is not None and getattr(selected, "implementation", None) == single_q.NAME:
+            reason = single_q.cluster_reduce_decline(
+                device_cc=self._device_cc,
+                d_flavor=selected.d_flavor,
+                split_kv=self.split_kv,
+                sched_policy=getattr(self, "sched_policy", None),
+                thd=self.thd,
+                has_sink=self.has_sink,
+                stats_log2=self.stats_log2,
+                gated=self.gate_desc is not None,
+                o_matches_qkv=self.o_desc.dtype == self.q_desc.dtype,
+                uniform_kv=not (self._fp8 or self._low_bit_kv),
+                use_pdl=self.use_pdl,
+            )
+        elif tile == 0:
+            return "CLUSTER_K_REDUCE=1 is a form of the SM100 split decode tiles (D256 swap-AB, D128 single-Q); this plan does not lower onto either"
+        else:
+            reason = cluster_reduce_decline(
+                device_cc=self._device_cc,
+                d_shape=self.flavor,
+                tile=tile,
+                split_kv=self.split_kv,
+                q_rows=int(self.s_q_max) * ((int(self.h_q) // int(self.h_kv)) if self.pack_gqa else 1),
+                d_v=int(self.head_dim_v),
+                thd=self.thd,
+                has_sink=self.has_sink,
+                stats_log2=self.stats_log2,
+                gated=self.gate_desc is not None,
+                o_matches_qkv=self.o_desc.dtype == self.q_desc.dtype,
+                use_pdl=self.use_pdl,
+            )
         if reason is not None:
             return reason
         if not getattr(_pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False):
