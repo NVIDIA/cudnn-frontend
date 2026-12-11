@@ -1551,6 +1551,23 @@ def test_sm100_fp8_paged_swap_split_prices_only_swap_ab_plans(device_cc, monkeyp
     assert [k for e, k in before[-1] if e == swap] != [k for e, k in after[-1] if e == swap]
 
 
+def test_sm100_fp8_d128_swap_small_launch_split_only_raises(monkeypatch):
+    """On cc 10.0 a packed single-token D128 FP8 swap-AB decode of few (group, batch) units may take a higher split than the
+    shared model's, never a lower one; a launch above the unit bound, or a cache above the key bound, keeps the shared split."""
+    from cudnn.sdpa.fwd import heuristics as H
+
+    d128 = dict(d_qk=128, d_v=128, h_q=8, h_kv=1, page=64)
+    cells = [_fp8_paged_d64_decode((10, 0), b=b, s_kv=kv, **d128) for b in (1, 2, 4, 8) for kv in (1024, 4096, 16384)]
+    big = [_fp8_paged_d64_decode((10, 0), b=19, s_kv=6464, **dict(d128, h_q=20, h_kv=4)), _fp8_paged_d64_decode((10, 0), b=1, s_kv=65536, **d128)]
+    with_rule = [_swap_ab_split(f) for f in cells + big]
+    monkeypatch.setattr(H, "SM100_FP8_SWAP_AB_SMALL_LAUNCH_UNITS", 0)
+    shared = [_swap_ab_split(f) for f in cells + big]
+    assert None not in with_rule and None not in shared
+    assert all(a >= b for a, b in zip(with_rule, shared)), list(zip(with_rule, shared))
+    assert any(a > b for a, b in zip(with_rule, shared)), list(zip(with_rule, shared))
+    assert with_rule[len(cells) :] == shared[len(cells) :]
+
+
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 def test_sm100_fp8_paged_d64_swap_split_counts_the_window(device_cc):
     """The swap-AB tile splits the window-clipped KV range of its S_q live tokens, so a windowed graph's split is bounded by
