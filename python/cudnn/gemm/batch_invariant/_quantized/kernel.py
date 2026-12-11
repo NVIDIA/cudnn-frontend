@@ -445,7 +445,7 @@ class BlockGemm:
             cute.arch.cluster_arrive()  # no CTA leaves while a peer may still address its smem
             cute.arch.cluster_wait()
 
-    kernel.set_name_prefix("cudnn")  # keeps "cutlass": see blockscale_fp8.py
+    kernel.set_name_prefix("cudnn")
 
 
 class ScaledBlockGemm(BlockGemm):

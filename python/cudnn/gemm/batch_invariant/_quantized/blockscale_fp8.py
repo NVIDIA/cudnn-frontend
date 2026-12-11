@@ -939,5 +939,4 @@ class BlockScaleFp8Gemm:
         tmem.relinquish_alloc_permit()
         tmem.free(tmem_ptr)
 
-    # Keep "cutlass" in the symbol: ptxas schedules this body differently without it (same PTX, slower SASS).
     kernel.set_name_prefix("cudnn")
