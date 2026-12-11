@@ -31,6 +31,7 @@ from cutlass.experimental import primitives as nvvm
 
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
 from cudnn.frost.tile_dsl import fp_rn
+from cudnn.frost.tile_dsl.barrier import launch_dependent_grids, wait_on_dependent_grids
 from cudnn.sdpa.fwd.kernels.sm90 import bi_class
 
 # Imported directly, not through the template loader: without this digest template_key() is None and the compiled
@@ -191,7 +192,12 @@ def _fixup_kernel(
     stats_log2: cutlass.Constexpr[bool],
     ascending: cutlass.Constexpr[bool] = False,
     o_scale: Optional[cutlass.Float32] = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ):
+    if cutlass.const_expr(use_pdl):
+        # Every read of the split's partials is below this wait; the release lets the next grid on the stream start early.
+        wait_on_dependent_grids()
+        launch_dependent_grids()
     token, head, batch = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
     b_count, d_v = o_out.shape[0], o_out.shape[3]
@@ -280,11 +286,12 @@ def _host_ptr(
     ascending: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
     o_scale: Optional[cutlass.Float32] = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, None, None, n_splits, cols, stats_log2, ascending, o_scale).launch(
-        grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, None, None, n_splits, cols, stats_log2, ascending, o_scale, use_pdl).launch(
+        grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream, use_pdl=use_pdl
     )
 
 
@@ -304,12 +311,13 @@ def _host_ptr_sink(
     ascending: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
     o_scale: Optional[cutlass.Float32] = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((H,), stride=(1,)))
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, None, n_splits, cols, stats_log2, ascending, o_scale).launch(
-        grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, None, n_splits, cols, stats_log2, ascending, o_scale, use_pdl).launch(
+        grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream, use_pdl=use_pdl
     )
 
 
@@ -330,13 +338,14 @@ def _host_ptr_sink_q_lens(
     ascending: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
     o_scale: Optional[cutlass.Float32] = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     o_partial, ml_partial, o_out, lse_out = _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides)
     B, H, SQ, _ = problem_size
     sinks = cute.make_tensor(sinks_ptr, cute.make_layout((H,), stride=(1,)))
     q_lens = cute.make_tensor(q_lens_ptr, cute.make_layout((B,), stride=(1,)))
-    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, q_lens, n_splits, cols, stats_log2, ascending, o_scale).launch(
-        grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream
+    _fixup_kernel(o_partial, ml_partial, o_out, lse_out, sinks, q_lens, n_splits, cols, stats_log2, ascending, o_scale, use_pdl).launch(
+        grid=(SQ, H, B), block=(THREADS, 1, 1), stream=stream, use_pdl=use_pdl
     )
 
 
@@ -355,6 +364,7 @@ def _fixup_thd_kernel(
     origin_offsets=None,
     origin_specs: cutlass.Constexpr = None,
     origin_caps=None,
+    o_scale: Optional[cutlass.Float32] = None,
 ):
     """THD-Q split: compact partials ``[split, token, head, D]`` and ``(ms, L)`` slabs ``[2 * split, head, token]``; one
     warp folds one packed row (four rows per CTA), lane ``l`` owning columns ``l + 32 i``."""
@@ -421,7 +431,10 @@ def _fixup_thd_kernel(
             for i in cutlass.range_constexpr(cols):
                 d = lane + 32 * i
                 if d < d_v:
-                    o_out[0, o_row, head, d] = o_out.element_type(fp_rn.add(fp_rn.mul(acc[i], inv), zero))
+                    o_val = fp_rn.mul(acc[i], inv)
+                    if cutlass.const_expr(o_scale is not None):
+                        o_val = fp_rn.mul(o_val, o_scale)  # FP8 K/V's V descale, before the one rounding
+                    o_out[0, o_row, head, d] = o_out.element_type(fp_rn.add(o_val, zero))
         if cutlass.const_expr(lse_out is not None):
             if (lane == 0) & stats_live:
                 lse_out[0, head, stats_row] = lse
@@ -449,9 +462,10 @@ def launch_thd(
     origin_specs=None,
     n_batch=0,
     origin_caps=None,
+    o_scale=None,
 ):
     """Trace the THD fixup inside a THD split host entry; the packed combine's arguments (``split_combine._launch_packed``)
-    plus the partial O strides ``(split, token, head)``. ``problem_size`` is ``(1, H, T, D_v)`` with ``T`` the partial
+    plus the partial O strides ``(split, token, head)`` and FP8 K/V's ``o_scale`` (None when compiled out). ``problem_size`` is ``(1, H, T, D_v)`` with ``T`` the partial
     token capacity."""
     _, H, T, D = problem_size
     h64, t64 = cutlass.Int64(H), cutlass.Int64(T)
@@ -482,6 +496,7 @@ def launch_thd(
         origin_offsets=offsets,
         origin_specs=origin_specs,
         origin_caps=origin_caps,
+        o_scale=o_scale,
     ).launch(grid=((T + 3) // 4, H, 1), block=[128, 1, 1], stream=stream)
 
 
@@ -495,13 +510,15 @@ def compile_ptr(
     has_q_lens: bool = False,
     ascending: bool = False,
     has_o_scale: bool = False,
+    use_pdl: bool = False,
 ):
     """Compile the fixup's pointer entry for O dtype ``dtype_o`` ("f16" / "bf16") and V width ``d_v``.
 
     The positional frame is the dense split combine's: partial O (FP32), the ``(ms, L)`` slabs, O, optional Stats,
     ``(B, H, S_q, D_v)``, the split count, O strides (BSHD) and Stats strides (BHS); the sink entries append the FP32
     ``[H]`` sink logits and, with ``has_q_lens``, the int32 ``(B,)`` padded-Q lengths; then the stream; with ``has_o_scale``,
-    the FP32 V descale O is multiplied by before its rounding.
+    the FP32 V descale O is multiplied by before its rounding. ``use_pdl`` launches the pass as a programmatic dependent of
+    the split kernel in front of it: it waits before its first read and releases the next grid at once.
     """
     if dtype_o not in _ELEM:
         raise ValueError(f"the batch-invariant fixup stores f16 or bf16 O; got {dtype_o!r}")
@@ -538,6 +555,7 @@ def compile_ptr(
         bool(ascending),
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         o_scale=cutlass.Float32(1.0) if has_o_scale else None,
+        use_pdl=bool(use_pdl),
         options="--enable-tvm-ffi",
         cache_key=_cache_key,
         symbol="frost_sdpa_fwd_bi_fixup_ptr",

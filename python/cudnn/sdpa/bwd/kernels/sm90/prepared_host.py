@@ -12,7 +12,7 @@ from cuda.bindings import driver
 
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.template_loader import load_template
-from cudnn.sdpa.bwd.d128_contract import ABI_VERSION
+from cudnn.sdpa.bwd.d128_contract import ABI_VERSION, relay_halves
 from cudnn.sdpa.bwd.kernels.sm100._d128_chain import cast_dq_host, delta_zero_turns_host
 
 # (D, ratio) for a square head, (D_QK, D_V, ratio) for the 192 x 128 pair, as the kernel template takes them.
@@ -74,7 +74,7 @@ def host(
     dq_accum = _scratch(payload, regions[0], cutlass.Float32)
     delta = _scratch(payload, regions[1], cutlass.Float32)
     turns = _scratch(payload, regions[2], cutlass.Int32)
-    delta_zero_turns_host(o, do, delta, dq_accum, turns, stream)
+    delta_zero_turns_host(o, do, delta, dq_accum, turns, stream, relay_halves(_TEMPLATE[0]))
     bprop_host(q, k, v, do, lse, delta, dq_accum, turns, dk, dv, scale, diagonal_offset, ordered, stream)
     cast_dq_host(dq_accum, dq, q.element_type, stream)
 

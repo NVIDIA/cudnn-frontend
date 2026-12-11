@@ -77,6 +77,44 @@ def _stride_order(dim: tuple, stride: tuple) -> tuple:
 
 
 @dataclass(frozen=True)
+class BlockQuantize:
+    """A ``block_scale_quantize`` node of a :class:`NormEpilogue`: its ``block_size``, ``axis`` and ``transpose``
+    attributes as declared (None and False when unset), its ``group_offset_t`` and ``global_scale_t`` inputs, and its
+    data output ``q_t`` and scale output ``sf_t``."""
+
+    block_size: int
+    axis: Optional[int] = None
+    transpose: bool = False
+    group_offset_t: Any = None
+    global_scale_t: Any = None
+    sf_t: Any = None
+    q_t: Any = None
+
+
+@dataclass(frozen=True)
+class NormEpilogue:
+    """The nodes a forward LayerNorm/RMSNorm graph applies to Y: a pointwise ``mul`` or ``div`` of Y by a second tensor,
+    then ``block_scale_quantize`` nodes of the result, either part alone, or both in that order; and beside them (or
+    alone) a pointwise ``identity`` of Y.
+
+    ``factor_op`` (``"mul"``, ``"div"`` or None) is the pointwise node's mode and ``factor_t`` its other operand (the
+    divisor of a ``div``, whose numerator is Y), or with ``factor_reciprocal`` the input of the pointwise
+    ``reciprocal`` node whose output ``reciprocal_t`` that operand is; ``scaled_t`` is the mul's or div's output.
+    ``quantizes`` holds every ``block_scale_quantize`` that reads the chain's data tensor (the pointwise output, else
+    Y), in node order. ``copy_t`` is the output of the identity of Y, a stored copy of Y in that output's dtype. Y
+    itself may be virtual or also a graph output (``NormGraphFacts.y_t``).
+    """
+
+    factor_op: Optional[str] = None
+    factor_t: Any = None
+    factor_reciprocal: bool = False
+    reciprocal_t: Any = None
+    scaled_t: Any = None
+    quantizes: tuple = ()
+    copy_t: Any = None
+
+
+@dataclass(frozen=True)
 class NormGraphFacts:
     """What a single-norm graph asks for. Pure description — no support judgment.
 
@@ -115,6 +153,14 @@ class NormGraphFacts:
     # A pointwise add whose output is X (a residual add): its two operands, in node order. X is then the add's output
     # and the norm normalizes it as stored, in X's dtype.
     x_addends: tuple = ()
+    # With a residual add whose sum X is virtual: the output of the pointwise identity of X that stores the sum, or None,
+    # and that identity's compute dtype.
+    x_sum_t: Any = None
+    x_sum_compute: Any = None
+    # Nodes after Y in a forward LayerNorm/RMSNorm graph (a scale, quantizations and a copy of Y), or None.
+    y_epilogue: Optional[NormEpilogue] = None
+    # The node requests programmatic dependent launch (the rmsnorm ``enable_pdl`` attribute).
+    enable_pdl: bool = False
 
     @property
     def extended_affine(self):
@@ -164,6 +210,11 @@ def rowwise_axes_mismatch(facts: NormGraphFacts) -> Optional[str]:
     return None
 
 
+#: Nodes of a norm graph at most: the norm, a pointwise add before it with the identity that may store its sum, and an
+#: epilogue after Y of a scale (with the reciprocal it may take), two quantizes and an identity of Y.
+_MAX_NODES = 8
+
+
 def _norm_node(graph: "cudnn.pygraph") -> Optional[Any]:
     """The graph's sole norm node, or None if the graph is anything else."""
     try:
@@ -171,7 +222,7 @@ def _norm_node(graph: "cudnn.pygraph") -> Optional[Any]:
     except Exception:  # noqa: BLE001 — non-IR graph objects
         return None
     norms = [node for node in nodes if _node_variant(node) is not None]
-    if len(norms) != 1 or len(nodes) > 2:
+    if len(norms) != 1 or len(nodes) > _MAX_NODES:
         return None
     return norms[0]
 
@@ -336,6 +387,7 @@ def _extract_facts(node: Any) -> NormGraphFacts:
         variant=variant,
         phase=phase,
         adaptive=adaptive,
+        enable_pdl=bool(params.get("enable_pdl", False)),
         affine_batches=affine_batches,
         affine_row_divisor=affine_row_divisor,
         x_shape=x_shape,
@@ -370,9 +422,112 @@ def _extract_facts(node: Any) -> NormGraphFacts:
     )
 
 
+def _consumers(nodes: list, tensor: Any) -> list:
+    """The nodes of ``nodes`` that read ``tensor`` (none for a missing tensor)."""
+    if tensor is None:
+        return []
+    return [n for n in nodes if any(t is tensor for t in (getattr(n, "inputs", {}) or {}).values())]
+
+
+def _producers(nodes: list, tensor: Any) -> list:
+    """The nodes of ``nodes`` that write ``tensor``."""
+    return [n for n in nodes if any(t is tensor for t in (getattr(n, "outputs", {}) or {}).values())]
+
+
+def _pointwise_mode(node: Any) -> Optional[str]:
+    """The lower-cased mode of a pointwise node, or None for any other node."""
+    if _node_type_name(node) != "POINTWISE":
+        return None
+    mode = getattr(node, "params", {}).get("mode")
+    return str(getattr(mode, "name", mode)).lower()
+
+
+def _fp32_compute(node: Any) -> bool:
+    return getattr(node, "compute_data_type", None) in (None, cudnn.data_type.FLOAT)
+
+
+def _epilogue(facts: NormGraphFacts, nodes: list, norm: Any) -> tuple:
+    """``(epilogue, rest)``: the :class:`NormEpilogue` that the nodes reading Y form and the nodes left over, ``(None,
+    nodes)`` when no node reads Y, or ``(None, None)`` when nodes read Y without forming an epilogue. ``nodes`` are the
+    graph's nodes but the ``norm`` node; the scale the epilogue applies (or the tensor its reciprocal is taken of) and
+    the quantizes' global scales are tensors no node produces, the norm's own outputs included. Every output of the
+    epilogue but the pointwise output its quantizes read is read by no node."""
+    after = _consumers(nodes, facts.y_t)
+    if not after:
+        return None, nodes
+    if facts.phase != "fprop" or facts.variant not in (NormVariant.LAYER_NORM, NormVariant.RMS_NORM):
+        return None, None
+    fields: dict = {}
+    chain: list = []
+    copies = [n for n in after if _pointwise_mode(n) == "identity"]
+    if copies:
+        copy = copies[0]
+        outputs = list(copy.outputs.values())
+        if len(copies) != 1 or len(copy.inputs) != 1 or len(outputs) != 1 or not _fp32_compute(copy) or _consumers(nodes, outputs[0]):
+            return None, None
+        fields.update(copy_t=outputs[0])
+        chain.append(copy)
+    rest = [n for n in after if not any(n is c for c in copies)]
+    if len(rest) == 1 and _pointwise_mode(rest[0]) in ("mul", "div"):
+        first = rest[0]
+        mode = _pointwise_mode(first)
+        operands = list(first.inputs.values())
+        outputs = list(first.outputs.values())
+        if len(operands) != 2 or len(outputs) != 1 or not _fp32_compute(first):
+            return None, None
+        if (mode == "div" and operands[0] is not facts.y_t) or all(t is facts.y_t for t in operands):
+            return None, None
+        factor = operands[1] if operands[0] is facts.y_t else operands[0]
+        fields.update(factor_op=mode, factor_t=factor, scaled_t=outputs[0])
+        chain.append(first)
+        # The factor may be computed in the graph as the reciprocal of a tensor, which then joins the epilogue.
+        producers = _producers([norm, *nodes], factor)
+        if producers:
+            source = producers[0]
+            inputs = list(source.inputs.values())
+            if len(producers) != 1 or _pointwise_mode(source) != "reciprocal" or len(inputs) != 1 or len(_consumers(nodes, factor)) != 1:
+                return None, None
+            if _producers([norm, *nodes], inputs[0]):
+                return None, None
+            if not _fp32_compute(source):
+                return None, None
+            fields.update(factor_t=inputs[0], factor_reciprocal=True, reciprocal_t=factor)
+            chain.append(source)
+        rest = _consumers(nodes, outputs[0])
+    quantizes = []
+    for node in rest:
+        if _node_type_name(node) != "BLOCK_SCALE_QUANTIZE" or not _fp32_compute(node):
+            return None, None
+        params = dict(getattr(node, "params", {}) or {})
+        outputs = dict(getattr(node, "outputs", {}) or {})
+        q, sf = _port(outputs, "Y"), _port(outputs, "scale")
+        if q is None or sf is None or _consumers(nodes, q) or _consumers(nodes, sf):
+            return None, None
+        global_scale = _port(dict(node.inputs), "global_scale")
+        if global_scale is not None and _producers([norm, *nodes], global_scale):
+            return None, None
+        axis = params.get("axis")
+        quantizes.append(
+            BlockQuantize(
+                block_size=int(params.get("block_size") or 0),
+                axis=None if axis is None else int(axis),
+                transpose=bool(params.get("transpose", False)),
+                group_offset_t=_port(dict(node.inputs), "group_offset"),
+                global_scale_t=global_scale,
+                sf_t=sf,
+                q_t=q,
+            )
+        )
+        chain.append(node)
+    return NormEpilogue(**fields, quantizes=tuple(quantizes)), [n for n in nodes if not any(n is c for c in chain)]
+
+
 def _analyze(graph: "cudnn.pygraph") -> Optional[NormGraphFacts]:
-    """Describe a norm and its optional add prologue: a scalar add into the scale (a scale of ``1 + gamma``), or, in
-    a forward graph, an add of two tensors into X (a residual add, see ``NormGraphFacts.x_addends``).
+    """Describe a norm, its optional add prologue and its optional epilogue.
+
+    The prologue is a scalar add into the scale (a scale of ``1 + gamma``), or, in a forward graph, an add of two
+    tensors into X (a residual add, see ``NormGraphFacts.x_addends``). The epilogue, in a forward LayerNorm/RMSNorm
+    graph, scales, quantizes or copies Y (see :class:`NormEpilogue`).
 
     Mutable graphs are analyzed afresh. The graph lifecycle caches facts after
     freezing the declaration, alongside the other engine families.
@@ -383,13 +538,46 @@ def _analyze(graph: "cudnn.pygraph") -> Optional[NormGraphFacts]:
     facts = _extract_facts(node)
     if facts.invalid or len(graph.nodes) == 1:
         return facts
-    add = next(n for n in graph.nodes if n is not node)
-    mode = getattr(add, "params", {}).get("mode")
-    if _node_type_name(add) != "POINTWISE" or str(getattr(mode, "name", mode)).lower() != "add":
+    epilogue, others = _epilogue(facts, [n for n in graph.nodes if n is not node], node)
+    if others is None:
+        return None
+    if epilogue is not None:
+        facts = replace(facts, y_epilogue=epilogue)
+    stored = None
+    if len(others) == 2:
+        stored = _stored_sum(others, facts.x_t)
+        if stored is None:
+            return None
+        others = [n for n in others if n is not stored[0]]
+    if len(others) > 1:
+        return None
+    facts = _prologue(facts, others[0]) if others else facts
+    if stored is not None and (facts is None or not facts.x_addends):
+        return None
+    if stored is None:
+        return facts
+    return replace(facts, x_sum_t=stored[1], x_sum_compute=getattr(stored[0], "compute_data_type", None))
+
+
+def _stored_sum(nodes: list, x: Any) -> Optional[tuple]:
+    """``(identity, its output)`` for the one node of ``nodes`` that is a pointwise identity of ``x`` into a graph
+    output, or None."""
+    casts = [n for n in nodes if _pointwise_mode(n) == "identity" and [t for t in n.inputs.values() if t is not None] == [x]]
+    if len(casts) != 1:
+        return None
+    outputs = [t for t in casts[0].outputs.values() if t is not None]
+    if len(outputs) != 1 or outputs[0].get_is_virtual():
+        return None
+    return casts[0], outputs[0]
+
+
+def _prologue(facts: NormGraphFacts, add: Any) -> Optional[NormGraphFacts]:
+    """``facts`` with the add before the norm described, or None if ``add`` is no add the facts describe."""
+    if _pointwise_mode(add) != "add":
         return None
     if facts.variant not in (NormVariant.LAYER_NORM, NormVariant.RMS_NORM) and not (facts.variant == NormVariant.INSTANCE_NORM and facts.adaptive):
         return None
-    if getattr(add, "compute_data_type", None) not in (None, cudnn.data_type.FLOAT):
+    if not _fp32_compute(add):
         return None
     outputs = list(add.outputs.values())
     operands = list(add.inputs.values())

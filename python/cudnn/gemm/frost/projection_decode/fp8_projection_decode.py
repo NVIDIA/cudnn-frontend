@@ -61,6 +61,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from cudnn.frost import init_order  # imports no framework at module level
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.pdl import cleared
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
 from .kernel.fp8_projection_decode_config import (
@@ -94,15 +95,10 @@ DSL_FLOOR_TEXT = ".".join(str(x) for x in DSL_FLOOR)
 #: refuses a Rubin target on a compiler up to CUDA 13.3 -- from inside the trace, as an internal error.  A default install binds the
 #: CUDA 12 flavor even under a CUDA 13 driver, so the combination is reachable on a real cc 10.7 part.
 DSL_COMPILER_FLOORS = {(10, 7): (13, 4)}
-#: the DSL names the kernel module binds at import or trace time, per module: probed before the kernel module is imported, so a DSL
-#: that clears the version floor but lacks the layer (a later release that folded it away, a differently numbered build) declines by
-#: name instead of raising from inside the DSL
+#: Probe these DSL exports before importing the kernel so a missing symbol gives a named decline.
 DSL_LAYER = (
-    (
-        "cutlass.cute.experimental",
-        ("jit", "kernel", "compile", "allocate", "tma_load", "dot", "partition_and_copy", "make_tmem_layout_acc", "make_t2r_rmem_layout", "get_cta_v_map_ab")
-        + ("OperationTypeEnum",),
-    ),
+    ("cutlass.cute.experimental", ("jit", "kernel", "compile", "allocate", "tma_load", "dot", "partition_and_copy", "OperationTypeEnum")),
+    ("cutlass.cute.experimental.utils", ("make_tmem_layout_acc", "make_t2r_rmem_layout", "get_cta_v_map_ab")),
     ("cutlass.utils.blackwell_helpers", ("make_trivial_tiled_mma", "make_smem_layout_a", "make_smem_layout_b", "get_tmem_load_op")),
     (
         "cutlass.cute.arch",
@@ -344,7 +340,7 @@ class Fp8ProjectionDecode:
             form = pick(self.numerics, rows, r["SM_COUNT"], r["SMEM_PER_SM_BYTES"], r["SMEM_OPTIN_BYTES"])
         else:
             form = self.form
-        cfg = resolve_form(self.numerics, rows, form, r, pdl=self.pdl, pdl_release=self.pdl_release)
+        cfg = cleared(resolve_form(self.numerics, rows, form, r, pdl=self.pdl, pdl_release=self.pdl_release))
         try:
             validate_cfg(cfg)
         except ValueError as e:

@@ -154,6 +154,7 @@ print("COMPILED")
 """
 
 
+@pytest.mark.host_only(107)
 def test_sass_pins_128_bit_row_traffic_and_no_spills():
     """The row-49 detector as a pin: every pool-row load of the hot path is ``LDG.E.128`` (the only bare ``LDG.E`` are the
     32-bit index loads: ids, table entries, lengths, scales), every slab store ``STG.E.128`` (plus the one ``kv_len_t`` word),

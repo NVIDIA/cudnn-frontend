@@ -105,8 +105,14 @@ def _device_cc() -> Optional[tuple]:
 
 
 def _device_sm_count() -> Optional[int]:
-    """SM count of the device the facts describe, or None without CUDA."""
-    return _device_fact("sm_count")
+    """SMs the plan may use on the device the facts describe (a green-context partition's, else the
+    device's), or None without CUDA."""
+    from cudnn.frost.device import current_device, multiprocessor_count
+
+    try:
+        return multiprocessor_count(current_device())
+    except (NotImplementedError, RuntimeError, ValueError):
+        return None
 
 
 def _device_l2_bytes() -> Optional[int]:

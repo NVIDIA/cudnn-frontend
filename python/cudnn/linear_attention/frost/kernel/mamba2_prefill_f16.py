@@ -117,8 +117,9 @@ from cudnn.frost.tile_dsl.tma import (
     tma_tensormap_acquire,
 )
 from .mamba2_prefill_config import CFG
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 
 class Mamba2PrefillBars(NamedTuple):

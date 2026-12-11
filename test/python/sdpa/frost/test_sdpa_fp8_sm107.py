@@ -90,7 +90,6 @@ class TestHalfForwardOwnerRegressions:
     test_wide_thd_batch_and_golden = staticmethod(_paged_thd.test_wide_thd_batch_and_golden)
 
 
-@requires_rubin
 @pytest.mark.L0
 class TestSparseDecodeForwardRegressions:
     """Exercise the reference ABI and explicit decode body through the CI entry."""
@@ -158,6 +157,18 @@ class TestNativeFp8WholeGroupPack:
 
     test_whole_group_pack = staticmethod(_decode.test_native_fp8_whole_group_pack)
     test_whole_group_replay_batch = staticmethod(_determinism.test_whole_group_replay_batch)
+
+
+@requires_rubin
+class TestNativeFp8PagedSwapAB:
+    """Paged D128 per-tensor FP8 decode on the swap-AB body: replay, batch-order and warm-refill bytes."""
+
+    from sdpa.frost import native_fp8_decode_determinism as _determinism
+
+    test_replay_batch = staticmethod(_determinism.test_replay_batch)
+    test_golden = staticmethod(_determinism.test_golden)
+    test_warm_refill = staticmethod(_determinism.test_warm_refill)
+    test_whole_group_swap_ab_replay_batch = staticmethod(_determinism.test_whole_group_swap_ab_replay_batch)
 
 
 @requires_rubin

@@ -5,7 +5,9 @@
 # Adapted for the cuDNN Frontend compiler and launcher from FlashInfer's
 # blocks/ and fixup.py in flashinfer/gemm/batch_invariant/ (e2d163fb3d46).
 
-"""BF16 forward GEMM with fixed K16 arithmetic and an optional column bias."""
+"""BF16 forward GEMM with fixed K16 arithmetic, an optional column bias and a BF16 or FP32 output.
+
+The FP32 output is the value the BF16 output rounds: the same schedule and fold, with the final conversion omitted."""
 
 from dataclasses import dataclass
 
@@ -16,20 +18,32 @@ from cutlass import BFloat16, Float32, Int32, Int64
 
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.device import device_context
+from cudnn.frost.pdl import graph_pdl_default
 
 from ._fixup import reduce_partials
 from ._quantized.kernel import BiasedBlockGemm, BlockGemm
+from ._quantized.operands import OUT_DT
 from ._schedule import select_schedule
 
 
+def _a_box_rows(m, knobs):
+    """Rows of the A load box for an M-row operand: the smallest power of two >= M (at least 8) when it is below the tile,
+    else 0 (the full tile). A full box on a few-row operand is mostly out of bounds, and its load then paces the mainloop
+    instead of the weight stream. Only what is loaded changes, so the bits are those of the full box."""
+    rows = max(8, 1 << (m - 1).bit_length())
+    single = not knobs.use_2cta_instrs and knobs.cluster_shape_mn[0] == 1 and knobs.cluster_k == 1
+    return rows if single and rows < knobs.tile_m else 0
+
+
 class _Gemm:
-    def __init__(self, b_major, chunks, biased, knobs):
+    def __init__(self, b_major, chunks, biased, knobs, out_fmt, pdl, a_box_rows=0):
         self.b_major = b_major
         self.chunks = chunks
         self.biased = biased
-        self.workspace_split = chunks > 1 and not knobs.cta_chunks
+        self.out_dtype = OUT_DT[out_fmt]
+        self.workspace_split = chunks > 1 and not knobs.cta_chunks and knobs.cluster_k == 1
         body = BiasedBlockGemm if biased and not self.workspace_split else BlockGemm
-        self.body = body(knobs, "bf16", "f32" if self.workspace_split else "bf16", cta_chunks=knobs.cta_chunks)
+        self.body = body(knobs, "bf16", "f32" if self.workspace_split else out_fmt, cta_chunks=knobs.cta_chunks, enable_pdl=pdl, a_box_rows=a_box_rows)
 
     @cute.jit
     def __call__(
@@ -64,7 +78,7 @@ class _Gemm:
             cute.make_layout((n, kc, chunks), stride=b_strides),
         )
         out = cute.make_tensor(
-            cute.make_ptr(BFloat16, out_addr, cute.AddressSpace.gmem, assumed_align=16),
+            cute.make_ptr(self.out_dtype, out_addr, cute.AddressSpace.gmem, assumed_align=16),
             cute.make_layout((m, n, 1), stride=(n_stride, 1, 0)),
         )
         bias = None
@@ -91,12 +105,14 @@ class _Compiled:
         self.launch(a, b, out, bias or 0, workspace or 0, *self.args, cuda.CUstream(stream))
 
 
-def build(m, n, k, lda, b_major, bias, device):
+def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16"):
     cfg = select_schedule(m, n, k, b_major, device)
     knobs, chunks = cfg.knobs, cfg.chunks
+    pdl = graph_pdl_default()
+    a_rows = _a_box_rows(m, knobs)
     with device_context(device):
         launch = compile_cached(
-            _Gemm(b_major, chunks, bias, knobs),
+            _Gemm(b_major, chunks, bias, knobs, out_fmt, pdl, a_rows),
             *([Int64(0)] * 5),
             Int32(0),
             Int32(0),
@@ -104,9 +120,12 @@ def build(m, n, k, lda, b_major, bias, device):
             Int64(0),
             Int32(0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
-            cache_key=f"batch_invariant_persistent_bf16_v2_{b_major}_{chunks}_{int(bias)}_{knobs}",
+            cache_key=f"batch_invariant_persistent_bf16_v2_{b_major}_{chunks}_{int(bias)}_{knobs}"
+            + ("" if out_fmt == "bf16" else f"_{out_fmt}")
+            + ("_pdl" if pdl else "")
+            + (f"_a{a_rows}" if a_rows else ""),
             symbol="batch_invariant_gemm_bf16",
             options="--enable-tvm-ffi",
         )
-    workspace_bytes = chunks * m * n * 4 if chunks > 1 and not knobs.cta_chunks else 0
+    workspace_bytes = chunks * m * n * 4 if chunks > 1 and not knobs.cta_chunks and knobs.cluster_k == 1 else 0
     return _Compiled(launch, (m, n, k, lda, cfg.resident_clusters), workspace_bytes)

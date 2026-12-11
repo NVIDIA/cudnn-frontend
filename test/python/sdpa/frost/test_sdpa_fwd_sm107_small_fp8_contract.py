@@ -101,13 +101,159 @@ def test_swap_record_reuses_f20_with_its_own_rubin_domain(pack, group, sq):
         {"device_cc": (10, 0)},
         {"s_q": 9},
         {"thd": True, "padded": True},
-        {"has_paged_kv": True, "page_size": 16},
+        {"has_paged_kv": True, "page_size": 16, "padded": True, "d_qk": 64, "d_v": 64},
         {"softmax_precision": cudnn.data_type.HALF},
         {"o_block_scale": 32},
     ],
 )
 def test_swap_rejects_non_decode_domains(changes):
     assert engines.mismatch(SPECS[swap.NAME].capabilities, facts(s_q=1, **changes) if "s_q" not in changes else facts(**changes)) is not None
+
+
+@pytest.mark.parametrize("pack", [True, False])
+def test_paged_d128_decode_takes_swap_with_its_group_packed(pack):
+    """Paged D128 decode runs swap-AB with the GQA group packed. Unpacked, each query head's unit would re-read its KV head's
+    pages, so the record declines and the selector keeps multi-Q; MHA has no group to pack."""
+    f = facts(h_q=16, h_kv=2, s_q=1, has_paged_kv=True, page_size=16, padded=True)
+    knobs = engines.SdpaFwdKnobs(pack_gqa=pack, split_kv=1)
+    reason = engines.mismatch(SPECS[swap.NAME].capabilities, f, knobs)
+    geometry = heuristics.select_sm107_small_fp8_geometry(f, knobs)
+    if pack:
+        assert reason is None and geometry == swap.Geometry(d_flavor=128)
+        # the policy's CGA 2 describes the multi-Q fallback on an auto pick
+        assert heuristics.select_sm107_small_fp8_geometry(f, replace(knobs, cga=2)) == swap.Geometry(d_flavor=128)
+    else:
+        assert "packed" in reason and isinstance(geometry, native.Geometry)
+    assert engines.mismatch(SPECS[swap.NAME].capabilities, replace(f, h_q=2), replace(knobs, pack_gqa=False)) is None
+
+
+def _paged_decode(b, s_kv, window=None):
+    return facts(
+        b=b,
+        h_q=8,
+        h_kv=1,
+        s_q=1,
+        s_kv=s_kv,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        window_left=window,
+        causal=window is not None,
+        bottom_right=window is not None,
+    )
+
+
+def _lead(f):
+    knobs = heuristics._knob_sets(engines.sm100_legacy_policy_spec(native.LEGACY_ROW), f)[0]
+    return heuristics.select_sm107_small_fp8_geometry(f, knobs), knobs.split_kv or 1
+
+
+@pytest.mark.parametrize("b", [1, 4, 64])
+@pytest.mark.parametrize("window", [511, 1023])
+def test_paged_windowed_decode_takes_swap_unsplit(b, window):
+    """A windowed paged decode takes swap-AB at any batch; a walk of a few KV tiles has nothing for a split to save."""
+    geometry, split = _lead(_paged_decode(b, 131072, window))
+    assert geometry == swap.Geometry(d_flavor=128)
+    assert split == 1, split
+
+
+def _paged_decode_graph(s_kv, mask, replay, b=1, h_q=8, h_kv=1, page=16, d=128):
+    fp8, f32, i32 = cudnn.data_type.FP8_E4M3, cudnn.data_type.FLOAT, cudnn.data_type.INT32
+    g = cudnn.pygraph(io_data_type=fp8, intermediate_data_type=f32, compute_data_type=f32, is_cuda_graph_replay_expected=replay)
+    q = g.tensor(dim=(b, h_q, 1, d), stride=(h_q * d, d, h_q * d, 1), data_type=fp8, name="q")
+    pages = s_kv // page
+    pool = dict(dim=(b * pages, h_kv, page, d), stride=(h_kv * page * d, page * d, d, 1), data_type=fp8)
+    table = dict(dim=(b, 1, pages, 1), stride=(pages, pages, 1, 1), data_type=i32)
+    lengths = dict(dim=(b, 1, 1, 1), stride=(1, 1, 1, 1), data_type=i32)
+    scales = {n: g.tensor(dim=(1, 1, 1, 1), stride=(1, 1, 1, 1), data_type=f32, name=n) for n in ("dq", "dk", "dv", "ds", "ss", "so")}
+    o, _, _, amax_o = g.sdpa_fp8(
+        name="s",
+        q=q,
+        k=g.tensor(name="k", **pool),
+        v=g.tensor(name="v", **pool),
+        descale_q=scales["dq"],
+        descale_k=scales["dk"],
+        descale_v=scales["dv"],
+        descale_s=scales["ds"],
+        scale_s=scales["ss"],
+        scale_o=scales["so"],
+        attn_scale=0.1,
+        generate_stats=False,
+        use_padding_mask=True,
+        seq_len_q=g.tensor(name="slq", **lengths),
+        seq_len_kv=g.tensor(name="slk", **lengths),
+        paged_attention_k_table=g.tensor(name="tk", **table),
+        paged_attention_v_table=g.tensor(name="tv", **table),
+        paged_attention_max_seq_len_kv=s_kv,
+        **mask,
+    )
+    o.set_output(True).set_dim((b, h_q, 1, d)).set_stride((h_q * d, d, h_q * d, 1)).set_data_type(cudnn.data_type.BFLOAT16)
+    amax_o.set_output(True).set_dim((1, 1, 1, 1)).set_stride((1, 1, 1, 1)).set_data_type(f32)
+    return g
+
+
+def _ranked(monkeypatch, s_kv, mask, replay):
+    from cudnn.engines.heuristics import rank
+    from cudnn.sdpa import graph_analyzer
+
+    monkeypatch.setattr(graph_analyzer, "_device_cc", lambda: (10, 7))
+    monkeypatch.setattr(graph_analyzer, "_device_sm_count", lambda: 208)
+    g = _paged_decode_graph(s_kv, mask, replay)
+    return [(p.engine_id, p.knobs.split_kv or 1) for p in rank(g, g._candidate_engines(), [])]
+
+
+def _swap_splits(plans):
+    splits = [split for engine_id, split in plans if engine_id == OFFERED[swap.NAME]]
+    assert splits, plans
+    return splits
+
+
+@pytest.mark.parametrize(
+    "mask",
+    [dict(use_causal_mask=True), dict(diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT, right_bound=300)],
+    ids=["top_left", "top_left_right_bound"],
+)
+@pytest.mark.parametrize("replay", [False, True])
+def test_top_left_decode_leads_with_swap_ab_unsplit(monkeypatch, mask, replay):
+    """A single-token top-left walk reads its first keys whatever the cache holds: the public plan order leads with swap-AB
+    unsplit at every cache length, while bottom-right causal over the same caches splits, deeper on the longer one."""
+    for s_kv in (8192, 131072):
+        plans = _ranked(monkeypatch, s_kv, mask, replay)
+        assert plans[0] == (OFFERED[swap.NAME], 1), (s_kv, plans[:3])
+        assert set(_swap_splits(plans)) == {1}, s_kv
+    bottom_right = [_swap_splits(_ranked(monkeypatch, s_kv, dict(use_causal_mask_bottom_right=True), replay))[0] for s_kv in (8192, 131072)]
+    assert 1 < bottom_right[0] < bottom_right[1], bottom_right
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_top_left_wide_band_splits_on_its_band(monkeypatch, replay):
+    """A top-left band as wide as a short cache walks the same keys over any longer cache: swap-AB leads split, at the same
+    depth whatever the cache holds."""
+    mask = dict(diagonal_alignment=cudnn.diagonal_alignment.TOP_LEFT, right_bound=8191)
+    leads = [_ranked(monkeypatch, s_kv, mask, replay)[0] for s_kv in (8192, 131072)]
+    assert leads[0][0] == OFFERED[swap.NAME] and leads[0][1] > 1 and leads[0] == leads[1], leads
+
+
+@pytest.mark.parametrize("b,h_kv,s_kv", [(24, 1, 1024), (48, 1, 1024), (96, 1, 1024), (160, 1, 1024), (64, 1, 2048), (16, 4, 2048)])
+def test_paged_short_cache_decode_runs_unsplit_under_replay(b, h_kv, s_kv):
+    """A cache of a few KV tiles runs unsplit even in a captured graph: the combine's fixed cost outweighs the split."""
+    f = replace(_paged_decode(b, s_kv), h_q=8 * h_kv, h_kv=h_kv, cuda_graph_replay=True)
+    assert _lead(f) == (swap.Geometry(d_flavor=128), 1)
+
+
+@pytest.mark.parametrize("s_kv", [8192, 32768, 131072])
+def test_paged_full_cache_split_does_not_grow_with_batch(s_kv):
+    """On the full cache a smaller launch splits at least as deep as a larger one, and a long cache at batch 1 splits."""
+    splits = []
+    for b in (1, 2, 4, 8, 16, 32, 64, 128, 256):
+        f = _paged_decode(b, s_kv)
+        geometry, split = _lead(f)
+        assert geometry == swap.Geometry(d_flavor=128), b
+        # a launch with a unit on every SM has no idle SM for a split to fill
+        if b * f.h_kv >= f.device_sm_count:
+            assert split == 1, (b, split)
+        splits.append(split)
+    assert splits == sorted(splits, reverse=True) and splits[0] > 1, splits
 
 
 @pytest.mark.parametrize("width", [64, 128])

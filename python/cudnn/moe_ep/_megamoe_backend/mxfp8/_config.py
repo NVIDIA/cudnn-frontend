@@ -108,7 +108,7 @@ class Mxfp8KernelConfig:
     combine_format: str
     weight_storage_mode: str
     group_hint: int
-    token_back_mode: str
+    token_back_mode: str | None
     epi_flag_batch: tuple[int, int]
     flag_batch: int
     mma_tiler_mnk: tuple[int, int, int] = (256, 256, 128)
@@ -132,6 +132,7 @@ class Mxfp8KernelConfig:
     fallback_cluster_shape_mn: tuple[int, int] | None = None
     preferred_cluster_count: int | None = None
     fallback_cluster_count: int | None = None
+    input_dedup_mode: Literal["off", "rank"] = "off"
 
     def __post_init__(self) -> None:
         if self.physical_recv_pool_size <= 0:
@@ -152,6 +153,12 @@ class Mxfp8KernelConfig:
             raise ValueError("dgrad_optimization must be 'baseline', 'rolling', or " f"'ds3_ep4_pattern', got {self.dgrad_optimization!r}")
         if self.weight_storage_mode not in ("contiguous", "discrete"):
             raise ValueError("weight_storage_mode must be 'contiguous' or 'discrete', " f"got {self.weight_storage_mode!r}")
+        if self.input_dedup_mode not in ("off", "rank"):
+            raise ValueError(f"invalid input_dedup_mode {self.input_dedup_mode!r}")
+        if self.input_dedup_mode == "rank" and not self.dfc2_recompute:
+            raise ValueError("rank input deduplication requires training backward")
+        if self.dgrad_optimization == "ds3_ep4_pattern" and self.input_dedup_mode != "rank":
+            raise ValueError("ds3_ep4_pattern requires rank input deduplication")
 
     @classmethod
     def _for_phase(
@@ -241,6 +248,7 @@ class Mxfp8KernelConfig:
             sf_vec_size=32,
             group_hint=(launch_cluster_count if tuning.group_hint is None else tuning.group_hint),
             token_back_mode=tuning.token_back_mode,
+            input_dedup_mode=tuning._effective_input_dedup_mode if backward else "off",
             epi_flag_batch=((4, 2) if ds3 else tuning.epi_flag_batch),
             flag_batch=tuning.token_in_flag_batch,
             weight_storage_mode=weight_storage_mode,

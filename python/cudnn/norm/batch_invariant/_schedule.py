@@ -14,7 +14,7 @@ from cudnn._device import device_info, execution_context
 
 from ._heuristic import PART_TABLE, Part, choose, may_cluster, resident_ctas
 from ._knobs import CLUSTERS, Knobs, well_formed
-from ._spec import RmsNormClass, class_for
+from ._spec import QuantEpilogue, RmsNormClass, class_for
 
 logger = logging.getLogger(__name__)
 
@@ -106,14 +106,17 @@ def select_schedule(
     device: int,
     knobs: Optional[Knobs] = None,
     residual: bool = False,
+    quant: Optional[QuantEpilogue] = None,
+    fp32_sum: bool = False,
 ) -> Schedule:
-    """The schedule of one launch shape on ``device``; ``residual`` normalizes the sum of two rows.
+    """The schedule of one launch shape on ``device``; ``residual`` normalizes the sum of two rows (unrounded with
+    ``fp32_sum``), and ``quant`` encodes Y.
 
     ``knobs`` pins a placement; any well-formed one gives the same bits.
     """
     if rows <= 0 or rows >= 2**31:
         raise NotImplementedError("batch_invariant_rmsnorm requires a positive int32 row count")
-    cls = class_for(hidden, in_dtype, residual)
+    cls = class_for(hidden, in_dtype, residual, quant, fp32_sum)
     return schedule_for(cls, rows, *part_for(device, cls, knobs), knobs)
 
 

@@ -161,6 +161,7 @@ from cudnn.sdpa.bwd.config_sm100 import (
     stage3_thd_sfb_layout,
     validate_matmul_params,
 )
+from cudnn.frost.pdl import graph_pdl_default
 
 PARAMS = globals().get("FROST_TEMPLATE_PARAMS", MatmulTemplateParams())
 validate_matmul_params(PARAMS)
@@ -570,7 +571,7 @@ _cta_group_shift = cta_group.bit_length() - 1
 CLC_SCHED_STAGES = 1
 
 # Programmatic Dependent Launch (PDL, sm_90+).
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 # Double-buffer for the TMA-store epilogue path.
 EPI_SMEM_STAGES = 2
@@ -1305,6 +1306,8 @@ def _bprop_matmul_bh_sm100_kernel(
 
     if warp_idx == scheduler_warp_id:
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
+        if cutlass.const_expr(USE_PDL):
+            nvvm.griddepcontrol("wait")
         sched_iter = cutlass.Int32(0)
         clc_empty_phase = cutlass.Int32(1)
         clc_full_phase = cutlass.Int32(0)
@@ -1746,6 +1749,8 @@ def _bprop_matmul_bh_sm100_kernel(
         )
         nvvm.bar_warp_sync(0xFFFFFFFF)
         nvvm.barrier_cta_arrive(barrier_id=TMEM_ALLOC_BARRIER_ID, thread_count=tmem_alloc_bar_count)
+        if cutlass.const_expr(USE_PDL):
+            nvvm.griddepcontrol("wait")  # the THD tile walk below reads meta_t
         tmem_raw_addr = tmem_ptr_i32.load()
         base_col_id_root = tmem_raw_addr & 0xFFFF
         base_row_id = tmem_raw_addr >> 16
