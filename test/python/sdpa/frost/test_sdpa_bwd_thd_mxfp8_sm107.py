@@ -264,6 +264,7 @@ def _thd_mx_case(
     quantize_ds=True,
     device="cuda",
     oracle=True,
+    scale=None,
 ):
     """Packed MXFP8 Q / Q_T / K / K_T / V / dO / dO_T (one ``_SeqQuant`` per sequence, concatenated in cu_seqlens order), the seven
     PACKED per-sequence-tile-padded scale-factor tensors, the bf16 ``o_f16`` / ``dO_f16`` ports and the packed natural-log Stats from
@@ -279,7 +280,7 @@ def _thd_mx_case(
     sequence when None).  ``window_left`` is the graph's band bound = the number of keys a row keeps (the adapter takes
     ``window_size_left = window_left - 1``).  Unit-normal bf16-rounded inputs on a CPU generator (the dataset does not depend on the
     GPU's SM count).  ``oracle=False`` builds the GEOMETRY only (no forward, no reference) -- for a host probe that lowers the ragged
-    graph and never runs it."""
+    graph and never runs it.  ``scale`` replaces 1/sqrt(D) as the attn_scale of the forward, the reference and the graph."""
     from sdpa.mxfp8_ref import compute_ref_backward
 
     dev, b = device, len(lens_q)
@@ -295,7 +296,7 @@ def _thd_mx_case(
     assert all(name in _SF_ALL for name in poison_sf_pads), poison_sf_pads
     pad_seqs = set(range(b)) if poison_sf_seqs is None else set(int(i) for i in poison_sf_seqs)
     gen = torch.Generator(device="cpu").manual_seed(seed)
-    scale = 1.0 / math.sqrt(_D)
+    scale = 1.0 / math.sqrt(_D) if scale is None else float(scale)
 
     def draw(n, nh):  # bf16-rounded fp32 [1, nh, n, D] (the dense MXFP8 suite's dataset)
         return torch.randn(1, nh, max(n, 1), _D, generator=gen)[:, :, :n].to(_BF16).float().to(dev)
@@ -1500,6 +1501,7 @@ def _run_mx_graph(
     runs=1,
     check=None,
     sf_dense_capacity=False,
+    scale=None,
     **kw,
 ):
     """Build the ragged MXFP8 graph, PIN the engine, execute, compare per sequence.  ``sf_dense_capacity`` sizes the scale-factor buffers
@@ -1516,7 +1518,7 @@ def _run_mx_graph(
     case = _thd_mx_case(
         lens_q, lens_kv, h, hkv, cap_q=sum(lens_q) + pad_cap, cap_kv=sum(lens_kv) + pad_cap, poison=poison, sf_tail_tiles=sf_tail_tiles,
         causal=bool(kw.get("use_causal_mask") or kw.get("use_causal_mask_bottom_right")), bottom_right=bool(kw.get("use_causal_mask_bottom_right")),
-        window_left=kw.get("left_bound"), quantize_ds=_block_scaled(),
+        window_left=kw.get("left_bound"), quantize_ds=_block_scaled(), scale=scale,
     )  # fmt: skip
     g, vp, t = _build_thd_mx_graph(case, stats_layout=stats_layout, **kw)
     g.validate()

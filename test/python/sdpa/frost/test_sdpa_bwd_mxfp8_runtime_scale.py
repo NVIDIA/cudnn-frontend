@@ -150,15 +150,17 @@ def test_runtime_attn_scale_matrix(scale, hkv, causal):
 
 
 @pytest.mark.L0
-def test_runtime_attn_scale_thd_matches_static_on_rubin():
-    """The packed (THD) graph on cc 10.7 reads the runtime scale too, bit-identical to the static graph."""
+@pytest.mark.parametrize("scale", _SCALES, ids=lambda x: f"{x:+.4f}")
+def test_runtime_attn_scale_thd_matches_static_on_rubin(scale):
+    """The packed (THD) graph on cc 10.7 reads the runtime scale too, at any sign: it matches the reference and is bit-identical
+    to the static graph of the same value."""
     if torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("THD MXFP8 backward is served on cc 10.7 only")
     import test_sdpa_bwd_thd_mxfp8_sm107 as thd
 
     lens = ((300, 128, 200), (300, 128, 200))
-    static = thd._run_mx_graph(*lens, h=4, hkv=2, use_causal_mask=True)
-    runtime = thd._run_mx_graph(*lens, h=4, hkv=2, use_causal_mask=True, runtime_scale=True)
+    static = thd._run_mx_graph(*lens, h=4, hkv=2, use_causal_mask=True, scale=scale)
+    runtime = thd._run_mx_graph(*lens, h=4, hkv=2, use_causal_mask=True, scale=scale, runtime_scale=True)
     for name, a, b in zip(("dQ", "dK", "dV"), runtime.outs[0], static.outs[0]):
         torch.testing.assert_close(a.view(torch.int16), b.view(torch.int16), rtol=0, atol=0, msg=name)
 
