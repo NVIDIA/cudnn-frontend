@@ -114,6 +114,9 @@ def test_rectangular_backward_replay_and_rebind(monkeypatch, dt, sq, sk, hk, cau
         (160, 160, 257, 385, 2, True, False, None, True),
         (128, 96, 256, 512, 4, False, False, None, False),
         (64, 32, 257, 385, 1, True, False, None, False),
+        (64, 128, 257, 385, 2, True, True, None, True),
+        (8, 256, 257, 385, 2, True, True, None, True),
+        (72, 200, 257, 385, 2, True, True, None, True),
     ],
     ids=[
         "d192-dense",
@@ -132,10 +135,13 @@ def test_rectangular_backward_replay_and_rebind(monkeypatch, dt, sq, sk, hk, cau
         "d160-gqa-det",
         "d128x96-dense",
         "d64x32-mqa",
+        "d64x128-gqa-br-det",
+        "d8x256-gqa-br-det",
+        "d72x200-gqa-br-det",
     ],
 )
 def test_head_pair_envelope_replay_and_rebind(monkeypatch, dt, d, dv, sq, sk, hk, causal, br, left, deterministic):
-    """Dense head pairs under (256, 256) run the (256, 256) body over real-width tensor maps."""
+    """Dense head pairs under (256, 256), with either head the wider one, run the (256, 256) body over real-width tensor maps."""
     check_backward_replay_and_rebind(monkeypatch, dt, sq, sk, hk, causal, br, left, None, d=d, dv=dv, deterministic=deterministic)
 
 
@@ -300,7 +306,8 @@ def check_backward_replay_and_rebind(
         (64, 64, True, True),
         (8, 8, False, True),
         (64, 32, False, True),
-        (64, 128, False, False),
+        (64, 128, False, True),
+        (8, 256, True, True),
         (60, 60, False, False),
         (264, 264, False, False),
         (256, 256, False, True),
@@ -326,8 +333,8 @@ def test_exact_head_pair_admission(monkeypatch, d, dv, thd, served):
     ids=["d64-mha", "d128-mha-fp16", "d128-mqa-bf16", "d128-mqa-fp16", "d64-mqa", "d96-mha"],
 )
 def test_envelope_pair_lists_after_the_rows_native_to_it(monkeypatch, d, h_kv, dtype, native_first):
-    """The (256, 256) body serves a smaller dense pair last: the rows native to that pair, when one accepts the graph,
-    stay ahead of it."""
+    """The (256, 256) body serves a smaller dense pair last among the rows written for the part: the rows native to
+    that pair, when one accepts the graph, stay ahead of it. Only the SM80 body's row trails it."""
     import cudnn
     from cudnn.sdpa.bwd import engines, heuristics
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
@@ -337,6 +344,8 @@ def test_envelope_pair_lists_after_the_rows_native_to_it(monkeypatch, d, h_kv, d
     offered = {spec.name: 20_000 + i for i, spec in enumerate(engines.ENGINE_SPECS)}
     name_of = {engine_id: name for name, engine_id in offered.items()}
     plans = [name_of[plan.engine_id] for plan in heuristics.recommend("A", facts, offered)]
+    trailing = plans.pop()
+    assert trailing == "sdpa_bwd_sm100_f16_two_subgroup"
     assert plans[-1] == _ENGINE and plans.count(_ENGINE) == 1
     assert (len(plans) > 1) == native_first, plans
 

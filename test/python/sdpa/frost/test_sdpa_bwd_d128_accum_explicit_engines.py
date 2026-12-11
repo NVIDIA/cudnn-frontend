@@ -138,11 +138,14 @@ def test_public_grouped_record_rebuild_and_capture(monkeypatch, owner, thd, pack
     graph2.execute(fresh_pack, workspace.tensor)
     helper.check_case(fresh, workspace)
     capture = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(capture):
-        graph2.execute(fresh_pack, workspace.tensor)
-    helper.poison(fresh, workspace)
-    capture.replay()
-    helper.check_case(fresh, workspace)
+    try:
+        with torch.cuda.graph(capture):
+            graph2.execute(fresh_pack, workspace.tensor)
+        helper.poison(fresh, workspace)
+        capture.replay()
+        helper.check_case(fresh, workspace)
+    finally:
+        capture.reset()
     with pytest.raises((ValueError, RuntimeError), match="20609|owned by|not supported|No execution plans"):
         helper.make_graph(case, LEGACY_ROW, 20609, record=(20609, {}))
 

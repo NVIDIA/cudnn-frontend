@@ -21,7 +21,7 @@ pytestmark = [pytest.mark.L0, requires_dsl]
 
 _D = 512
 # Head widths with a FROST THD backward row, per compute capability.
-_SERVED = {(8, 0): (128, 256), (8, 9): (128, 256), (10, 0): (128, 256, 512), (12, 0): (128, 256, 512)}
+_SERVED = {(8, 0): (128, 256), (8, 6): (128, 256), (8, 9): (128, 256), (10, 0): (128, 256, 512), (12, 0): (128, 256, 512)}
 
 
 def _graph(case, hkv, declared):

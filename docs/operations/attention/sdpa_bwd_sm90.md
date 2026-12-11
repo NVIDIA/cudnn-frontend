@@ -68,6 +68,11 @@ invariance are recorded in `docs/operations/determinism.md`.
 Declined by name: packed THD / ragged offsets, padding masks, sliding windows,
 bias / dBias, sinks / dSink, dropout, larger batch or query-head counts, other head dimensions and dtypes.
 
+A second engine on this part, `sdpa_bwd_sm90_f16_two_subgroup`, lists after this one and serves eight-aligned head
+pairs (any pair up to `(256, 256)`; `256 < D_QK <= 576` with `D_V <= min(D_QK, 512)`), packed THD graphs, padding
+masks and windows. Up to `(256, 256)` it also serves sinks / dSink, and bias / dBias on dense graphs; see the
+[SM90 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm90.md).
+
 ## Execution contract
 
 Inputs, outputs and workspace must stay on the declared CUDA device; gradient outputs must not share an

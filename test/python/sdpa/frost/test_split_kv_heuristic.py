@@ -672,6 +672,7 @@ def test_split_domains_match_the_wired_lowerings():
     advertising = {sp.name for sp in ENGINE_SPECS if sp.capabilities.split_kv_supported}
     assert advertising == {
         "sdpa_fwd_prefill_sm80",
+        "sdpa_fwd_prefill_sm80_later_parts",
         "sdpa_fwd_sm90_f16_three_wg",
         "sdpa_fwd_sm90_d192x128_multi_q",
         # The batch-invariant classes: KV_CHUNK_SPLIT forwards the absolute-chunk count and launches bi_fixup.

@@ -5048,8 +5048,27 @@ def recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:
     """
     plans = _recommend(kind, facts, offered)
     if kind == "A" and not plans and facts.has_bias:
-        return _recommend("FALLBACK", facts, offered)
-    return plans
+        plans = _recommend("FALLBACK", facts, offered)
+    later = _sm80_later_part_plan(facts, offered)
+    return [p for p in plans if p.engine_id not in {q.engine_id for q in later}] + later
+
+
+def _sm80_later_part_plan(facts, offered: Dict[str, int]) -> List[PlanConfig]:
+    """The SM80 bodies compiled for a later part: one fallback entry, after every row written for the part."""
+    for spec in ENGINE_SPECS:
+        engine_id = offered.get(spec.name)
+        if engine_id is None or spec.name != "sdpa_fwd_prefill_sm80_later_parts":
+            continue
+        if mismatch(spec.capabilities, facts, None) is not None:
+            continue
+        knobs = _fallback_knobs(spec, facts)
+        if mismatch(spec.capabilities, facts, knobs) is not None:
+            knobs = next(
+                (lpt for lpt in (replace(knobs, sched_policy=p) for p in (SCHED_LPT, SCHED_LPT_L2)) if mismatch(spec.capabilities, facts, lpt) is None), None
+            )
+        if knobs is not None:
+            return [PlanConfig(engine_id, knobs)]
+    return []
 
 
 def _recommend(kind: str, facts, offered: Dict[str, int]) -> List[PlanConfig]:

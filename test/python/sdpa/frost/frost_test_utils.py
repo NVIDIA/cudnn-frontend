@@ -373,6 +373,9 @@ def fp8_engine_names(arch="sm100") -> tuple[str, ...]:
 
 # The SM80 backward row's bodies; a pin to the pair takes whichever the graph selects.
 SM80_BWD_OWNERS = ("sdpa_bwd_sm80_f16_d64", "sdpa_bwd_sm80_f16_two_subgroup")
+# The SM80 bodies compiled for a later part: each lists after every row written for that part. The contract tests of
+# those rows set these aside; test_sdpa_fwd_thd_sm80.py and test_sdpa_bwd_wide_sm80.py pin them.
+SM80_BODY_TRAIL_ROWS = frozenset({"sdpa_fwd_prefill_sm80_later_parts", "sdpa_bwd_sm90_f16_two_subgroup", "sdpa_bwd_sm100_f16_two_subgroup"})
 
 
 def select_engine(graph, name, tiles=None, pack_gqa=None, split_kv=None, sched_policy=None):

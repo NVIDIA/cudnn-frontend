@@ -38,10 +38,12 @@ goes in as the per-key ``kv_mask``, any other as the additive bias, in the
 Hybrid fallback to the C++ worker ops (bit-exact with the shadowed native
 kernel): dropout_p > 0, the padded dense backward (per-batch lengths), and an
 attn_bias no Python-API plan serves. Dense and varlen backward both run on the
-python API.
+python API. A configuration the worker fails to build is sent to it once: a
+later call with that configuration raises the recorded error (``_worker``).
 """
 
 import math
+import threading
 from typing import Optional
 
 import torch
@@ -57,6 +59,37 @@ _lib: Optional[torch.library.Library] = None
 # python API vs fell back (cpp = C++ worker ops; fa2 = flash varlen kernels;
 # torch = varlen calls passed to torch's own op body, see _honoring_backend).
 calls = {"fwd": 0, "bwd": 0, "fwd_cpp": 0, "bwd_cpp": 0, "fwd_fa2": 0, "bwd_fa2": 0, "fwd_torch": 0, "bwd_torch": 0}
+
+# The C++ worker keeps its graph caches per thread. It inserts a null entry before it builds the graph and keeps that
+# entry when the build raises; the next call with the same cache key in that thread dereferences it. A build failure
+# is recorded per thread, under a key that holds what the worker's key holds (never more), so that configuration
+# does not reach the worker again from that thread. Any other error leaves the worker's cache as it was.
+_worker_failures = threading.local()
+_GRAPH_BUILD_FAILURES = ("cuDNN Frontend error", "cuDNN SDPA got attn_bias of unsupported dtype")
+
+
+def _layout(t: Optional[torch.Tensor]):
+    return None if t is None else (tuple(t.shape), tuple(t.stride()), t.dtype)
+
+
+def _worker(name: str, config: tuple, call):
+    """Run a C++ worker op; a configuration whose graph build raised in this thread raises the same message without
+    entering the worker again.
+
+    Only a graph-build error is recorded. An out-of-memory or execution error is raised as it is, and the next call
+    with that configuration reaches the worker; so does a call from another thread.
+    """
+    failures = _worker_failures.__dict__
+    key = (name, *config)
+    message = failures.get(key)
+    if message is not None:
+        raise RuntimeError(message)
+    try:
+        return call()
+    except RuntimeError as error:
+        if str(error).startswith(_GRAPH_BUILD_FAILURES):
+            failures[key] = str(error)
+        raise
 
 
 def _fwd(
@@ -83,10 +116,24 @@ def _fwd(
         # Not served on the python path — fall back to the C++ implementation
         # through the (un-shadowed) worker op. Bit-exact with the native kernel.
         calls["fwd_cpp"] += 1
-        return torch.ops.aten._cudnn_attention_forward(
-            query, key, value, attn_bias, None, None,
-            query.size(-2), key.size(-2), compute_log_sumexp,
-            dropout_p, is_causal, return_debug_mask, scale=scale,
+        config = (
+            query.device.index,
+            _layout(query),
+            _layout(key),
+            _layout(value),
+            _layout(attn_bias),
+            compute_log_sumexp,
+            dropout_p,
+            is_causal,
+        )
+        return _worker(
+            "fwd",
+            config,
+            lambda: torch.ops.aten._cudnn_attention_forward(
+                query, key, value, attn_bias, None, None,
+                query.size(-2), key.size(-2), compute_log_sumexp,
+                dropout_p, is_causal, return_debug_mask, scale=scale,
+            ),
         )  # fmt: skip
 
     calls["fwd"] += 1
@@ -179,10 +226,21 @@ def _bwd(
                 pass  # no Python-API plan serves this bias: the C++ worker below runs it
     if served is None:
         calls["bwd_cpp"] += 1
-        return torch.ops.aten._cudnn_attention_backward(
-            grad_out, query, key, value, out, logsumexp,
-            philox_seed, philox_offset, attn_bias, cum_seq_q, cum_seq_k,
-            max_q, max_k, dropout_p, is_causal, scale=scale,
+        # Shapes only for O, dO and the lse: the worker may re-lay dO out to match O before it forms its key.
+        config = (
+            query.device.index, _layout(query), _layout(key), _layout(value), _layout(attn_bias),
+            tuple(out.shape), tuple(grad_out.shape), tuple(logsumexp.shape),
+            None if cum_seq_q is None else tuple(cum_seq_q.shape), None if cum_seq_k is None else tuple(cum_seq_k.shape),
+            dropout_p, is_causal,
+        )  # fmt: skip
+        return _worker(
+            "bwd",
+            config,
+            lambda: torch.ops.aten._cudnn_attention_backward(
+                grad_out, query, key, value, out, logsumexp,
+                philox_seed, philox_offset, attn_bias, cum_seq_q, cum_seq_k,
+                max_q, max_k, dropout_p, is_causal, scale=scale,
+            ),
         )  # fmt: skip
 
     calls["bwd"] += 1
@@ -247,6 +305,11 @@ def _fa_window_right_to_cudnn(is_causal: bool, w: int) -> tuple[bool, int]:
     return is_causal, -1
 
 
+def _anchored_at_the_end(causal: bool, window_left: int, window_right: int) -> bool:
+    """Whether a varlen mask has a diagonal: Flash anchors it at the last query and the last key of each sequence."""
+    return causal or window_right >= 0 or window_left >= 0
+
+
 def _next_pow2(n: int) -> int:
     return 1 << max(n - 1, 0).bit_length()
 
@@ -263,7 +326,8 @@ def _varlen_fwd_call(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_cau
 
     ``num_splits=1`` requests batch invariance: the BATCH_INVARIANT note, whose plans may still split the KV range
     along absolute, batch-independent chunks. Other split counts are a kernel-specific instruction and are declined.
-    Paged calls (``block_table`` + ``seqused_k``) anchor the causal diagonal at each sequence's end, as Flash does.
+    A causal or windowed call anchors the diagonal at each sequence's end, as Flash does: the masks coincide with the
+    top-left ones where a sequence has as many queries as keys and differ where it does not.
     A paged step with one query token per sequence runs as dense ``(B, H, 1, D)`` queries, the decode graph form.
     ``_materialize=False`` answers the serving question only: no device tensor is made (``seq_len_q`` is None).
     """
@@ -278,6 +342,7 @@ def _varlen_fwd_call(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_cau
         is_causal=causal, window_left=_fa_window_left_to_cudnn(ws[0]), window_right=window_right,
         return_lse=True, batch_invariant=num_splits == 1,
     )  # fmt: skip
+    kwargs.update(causal_bottom_right=_anchored_at_the_end(causal, kwargs["window_left"], window_right))
     if block_table is None:
         kwargs.update(cu_seqlens_q=cu_seq_q, cu_seqlens_kv=cu_seq_k, max_seqlen_q=max_q, max_seqlen_kv=max_k)
         return query, key, value, kwargs, False
@@ -285,10 +350,7 @@ def _varlen_fwd_call(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, is_cau
         return "paged K/V must be (num_pages, page_size, H_kv, D) pools"
     batch = cu_seq_q.numel() - 1
     # The KV extent declared is the table's capacity, so a decode loop with growing lengths reuses one graph.
-    kwargs.update(
-        causal_bottom_right=causal or window_right >= 0 or kwargs["window_left"] >= 0,
-        seq_len_kv=seqused_k, block_table=block_table,
-    )  # fmt: skip
+    kwargs.update(seq_len_kv=seqused_k, block_table=block_table)
     if max_q == 1 and query.shape[0] == batch:
         heads, dim = query.shape[1], query.shape[2]
         q = query.view(batch, 1, heads, dim).transpose(1, 2)
@@ -373,9 +435,11 @@ def _varlen_bwd(grad_out, query, key, value, out, lse, cu_seq_q, cu_seq_k, max_q
     attn_scale = scale if scale is not None else query.shape[-1] ** -0.5
     # (H, T) flash convention -> (T, H) packed; the bwd op declares it ragged
     # or repads it on device, whichever the backend reads on this GPU.
+    window_left = _fa_window_left_to_cudnn(ws[0])
     dq, dk, dv = torch.ops.cudnn.sdpa_bwd(
         grad_out, query, key, value, out, lse.transpose(0, 1), attn_scale,
-        is_causal=is_causal, window_left=_fa_window_left_to_cudnn(ws[0]), window_right=window_right,
+        is_causal=is_causal, window_left=window_left, window_right=window_right,
+        causal_bottom_right=_anchored_at_the_end(is_causal, window_left, window_right),
         cu_seqlens_q=cu_seq_q, cu_seqlens_kv=cu_seq_k,
         max_seqlen_q=max_q, max_seqlen_kv=max_k,
         is_deterministic=torch.are_deterministic_algorithms_enabled(),

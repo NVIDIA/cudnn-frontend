@@ -271,9 +271,40 @@ def _fp8_paged_sq1_bf16_o_engine_guard(graph, facts) -> Dict[int, str]:
     }
 
 
+# The native forward engines of cc 9.0 (global id 9) and cc 10.x (10, and 18 on cc 10.7) return a non-finite O and Stats
+# for f16 / bf16 SDPA forward with attn_scale <= 0 wherever a score is masked: a causal band, or a sequence that ends
+# inside a key tile. Engine 8 serves those graphs. The scale of a tensor attn_scale is unknown while planning and is not
+# guarded.
+NONPOSITIVE_SCALE_NAN_ENGINES = {(9, 0): (9,), (10, 0): (10,), (10, 3): (10,), (10, 7): (18, 10)}
+# First backend version that returns a finite O on these engines; None while no such version is known. The detector is
+# test_sdpa_backend_guard.py::test_nonpositive_scale_engine_guard_is_current.
+NONPOSITIVE_SCALE_NAN_FIXED_IN: Optional[int] = None
+
+
+def _nonpositive_scale_engine_guard(graph, facts) -> Dict[int, str]:
+    import cudnn
+
+    if facts is None or facts.invalid is not None or facts.is_backward or facts.is_fp8 or facts.is_mxfp8:
+        return {}
+    if facts.device_cc not in NONPOSITIVE_SCALE_NAN_ENGINES or facts.scale is None or facts.scale > 0:
+        return {}
+    if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
+        return {}
+    if NONPOSITIVE_SCALE_NAN_FIXED_IN is not None and cudnn.backend_version() >= NONPOSITIVE_SCALE_NAN_FIXED_IN:
+        return {}
+    cc = "{}.{}".format(*facts.device_cc)
+    return {
+        engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns a non-finite O for SDPA forward with attn_scale <= 0 "
+        f"where a score is masked on cc {cc}; the backend's other engines serve this graph"
+        for engine in NONPOSITIVE_SCALE_NAN_ENGINES[facts.device_cc]
+    }
+
+
 def backend_engine_guard(graph, facts) -> Dict[int, str]:
     """Backend engines (global ids) that must not run ``graph`` (its SDPA facts), each with the reason."""
     excluded = _wide_v_engine_guard(graph, facts)
+    for engine, reason in _nonpositive_scale_engine_guard(graph, facts).items():
+        excluded.setdefault(engine, reason)
     for engine, reason in _paged_thd_sq1_engine_guard(graph, facts).items():
         excluded.setdefault(engine, reason)
     for engine, reason in _mixed_ragged_decode_engine_guard(graph, facts).items():

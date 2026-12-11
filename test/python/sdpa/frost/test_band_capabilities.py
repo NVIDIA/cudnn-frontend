@@ -273,7 +273,8 @@ def _values(kind: str, caps, d_qk: int, d_v: int) -> dict:
         thd=False,
         wants_stats=False,
         seq_q_trim=False,
-        device_cc=(int(caps.sm_lo) // 10, int(caps.sm_lo) % 10),
+        # A row runs at the floor of its range; the SM80 bodies' later-parts row, whose range floor it declines, on cc 9.0.
+        device_cc=(9, 0) if caps.sm_lo == 80 and 90 in caps.sm_extra else (int(caps.sm_lo) // 10, int(caps.sm_lo) % 10),
         device_sm_count=1024,
         scale=0.1,
     )

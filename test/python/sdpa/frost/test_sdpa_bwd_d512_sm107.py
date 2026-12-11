@@ -213,8 +213,10 @@ def _eligible(monkeypatch, cc=_RUBIN_CC, **kw):
     monkeypatch.setattr(ga, "_device_cc", lambda: cc)
     _without_the_dsl_arch_gate(monkeypatch)
     kw.setdefault("d", _D)
+    from frost_test_utils import SM80_BODY_TRAIL_ROWS
+
     g, _t, _outs = _half_bwd_graph(**kw)
-    return {s.name for s in bwd_engines.ENGINE_SPECS if bwd_engines.analyze_for(s, g, None)[1] is None}
+    return {s.name for s in bwd_engines.ENGINE_SPECS if bwd_engines.analyze_for(s, g, None)[1] is None} - SM80_BODY_TRAIL_ROWS
 
 
 @pytest.mark.parametrize(

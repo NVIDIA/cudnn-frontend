@@ -86,6 +86,28 @@ def _facts(**over):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("cc", [(9, 0), (10, 0), (10, 3), (10, 7), (12, 0), (12, 1)], ids=lambda cc: f"cc{cc[0]}.{cc[1]}")
+def test_sm80_bodies_row_lists_last_on_later_parts(monkeypatch, cc):
+    """The SM80 forward bodies compiled for a later part list once, after every row written for that part, and alone
+    where no such row serves the graph; the SM80 parts and Thor never list the row."""
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    offered = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    row = offered["sdpa_fwd_prefill_sm80_later_parts"]
+    for over in (dict(), dict(d_qk=64, d_v=64, s_kv=512), dict(d_qk=256, d_v=256), dict(causal=False, s_q=512, s_kv=512)):
+        for kind in ("A", "FALLBACK"):
+            ids = [p.engine_id for p in recommend(kind, _facts(device_cc=cc, **over), offered)]
+            assert len(ids) > 1 and ids[-1] == row and ids.count(row) == 1, (over, kind, ids)
+    if cc[0] != 9:  # the rows written for cc 10.x and 12.x decline a zero attn_scale
+        assert [p.engine_id for p in recommend("A", _facts(device_cc=cc, scale=0.0), offered)] == [row]
+    for other in ((8, 0), (8, 9), (11, 0)):
+        assert row not in [p.engine_id for p in recommend("A", _facts(device_cc=other), offered)]
+
+
+@pytest.mark.L0
 def test_recommend_emits_multiple_complete_sets_per_engine():
     plans = recommend("A", _facts(), _OFFERED)
     f16 = [p for p in plans if p.engine_id in _HALF_IDS]

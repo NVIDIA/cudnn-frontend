@@ -72,7 +72,9 @@ def test_d512_discovery_keeps_additional_body_opt_in(monkeypatch, enabled):
     assert contract.ROLE_SPLIT in offered
     assert (contract.TWO_BY_TWO in offered) == enabled
     facts = SdpaGraphFacts(is_backward=True, b=2, h_q=4, h_kv=4, s_q=256, s_kv=256, d_qk=512, d_v=512, dtype=cudnn.data_type.BFLOAT16, device_cc=(10, 0))
-    assert [p.engine_id for p in heuristics.recommend("A", facts, offered)] == ([20626, 20627] if enabled else [20626])
+    from test_sdpa_bwd_heuristics import _own
+
+    assert [p.engine_id for p in _own(heuristics.recommend("A", facts, offered), (10, 0))] == ([20626, 20627] if enabled else [20626])
 
 
 @requires_dsl

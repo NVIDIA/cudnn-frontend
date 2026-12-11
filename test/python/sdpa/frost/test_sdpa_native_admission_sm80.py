@@ -102,7 +102,8 @@ def test_wide_forward_admission_keeps_backward_boundary(d, dv, thd):
     assert api.check_support()
     assert (api.kernel_tile_m, api.kernel_tile_n, api.kernel_num_warps) == (32, 16, 4)
     assert _mismatch("fwd", facts) is None
-    assert _mismatch("bwd", _facts("bwd", descs, thd=thd)) is not None
+    # The backward's wide body stops at D_QK 576 and keeps D_V <= min(D_QK, 512).
+    assert (_mismatch("bwd", _facts("bwd", descs, thd=thd)) is None) == (dv <= min(d, 512) and d <= 576)
 
 
 @pytest.mark.parametrize("tile_m,tile_n", [(64, None), (128, None), (None, 32), (None, 64)])

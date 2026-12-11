@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM80 packed-THD forward through the graph API (issue #377)."""
+"""SM80 packed-THD forward through the graph API (issue #377). The same suite runs the SM80 bodies compiled for a
+later part (cc 9.0, 10.0, 10.3, 10.7, 12.0, 12.1) through that part's ``sdpa_fwd_prefill_sm80_later_parts`` row."""
 
 from __future__ import annotations
 
@@ -15,12 +16,26 @@ from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.fwd import engines as fwd_engines
 from frost_test_utils import half_engine_names, requires_dsl, select_engine, sm80_owner
 
+from cudnn.sdpa.native_sm80 import SM80_FORWARD_LATER_PARTS
+
+_CC = tuple(torch.cuda.get_device_capability()) if torch.cuda.is_available() else None
+_LATER_PART = _CC in SM80_FORWARD_LATER_PARTS
 _SM80 = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 0),
-    reason="needs an SM80 (A100) GPU",
+    (_CC != (8, 0) and not _LATER_PART) or not cudnn.frost.cutedsl_runtime_available(_CC),
+    reason="needs an SM80 (A100) GPU or a later part that runs the SM80 bodies, and a CuTe DSL that builds for it",
 )
 pytestmark = [pytest.mark.L0, _SM80, requires_dsl]
 _ENGINE = "sdpa_fwd_prefill_sm80"
+_LATER_PARTS_ROW = "sdpa_fwd_prefill_sm80_later_parts"
+
+
+def _engines():
+    """The engines a graph of this suite is pinned to on this device."""
+    return (_LATER_PARTS_ROW,) if _LATER_PART else half_engine_names("sm80")
+
+
+def _owner(d_qk, d_v):
+    return _LATER_PARTS_ROW if _LATER_PART else sm80_owner(d_qk, d_v)
 
 
 def _make_graph(
@@ -129,7 +144,7 @@ def _build_plan(graph):
     graph.validate()
     graph.build_operation_graph()
     graph.create_execution_plans([cudnn.heur_mode.A])
-    select_engine(graph, half_engine_names("sm80"))
+    select_engine(graph, _engines())
     graph.check_support()
     graph.build_plans()
 
@@ -194,7 +209,7 @@ def test_graph_thd_forward_unequal_lengths(dtype, hkv, d, dv, causal, bottom_rig
         torch.testing.assert_close(offset_buffers[f"{name}_ro"], expected)
     facts = ga.analyze(graph)
     assert facts is not None and facts.thd and facts.packed_layout
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == sm80_owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
     assert fwd_engines.mismatch(caps, facts) is None
 
     workspace = _plan(graph)
@@ -294,7 +309,7 @@ def test_graph_thd_zero_kv_and_poisoned_tail():
 def test_graph_thd_all_kv_empty():
     graph, vp, nodes, _ = _make_graph((96, 144), (0, 0), skv_max=128)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == sm80_owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
     assert fwd_engines.mismatch(caps, facts) is None
     graph.execute(vp, _plan(graph))
     torch.cuda.synchronize()
@@ -305,7 +320,7 @@ def test_graph_thd_all_kv_empty():
 def test_graph_thd_all_q_empty():
     graph, vp, nodes, _ = _make_graph((0, 0), (96, 144), sq_max=128)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == sm80_owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
     assert fwd_engines.mismatch(caps, facts) is None
     graph.execute(vp, _plan(graph))
     torch.cuda.synchronize()
@@ -635,7 +650,7 @@ def test_graph_thd_respects_handle_stream_and_captures():
 def test_graph_thd_head_dim_envelope(d, accepted):
     graph, _, _, _ = _make_graph((144, 96), (160, 128), d=d)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == sm80_owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
     reason = fwd_engines.mismatch(caps, facts)
     if accepted:
         assert reason is None
@@ -647,16 +662,32 @@ def test_graph_thd_head_dim_envelope(d, accepted):
 def test_graph_thd_declines_linear_grid_schedulers(sched_policy):
     graph, _, _, _ = _make_graph((144, 96), (160, 128), causal=True)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == sm80_owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
     reason = fwd_engines.mismatch(caps, facts, fwd_engines.SdpaFwdKnobs(sched_policy=sched_policy))
     assert reason is not None and "natural scheduler" in reason
+
+
+def test_graph_thd_builds_a_record_that_names_one_cta():
+    """A record with TILE_CGA_M = 1, the only clustering of these bodies, builds on every part that runs them."""
+    from cudnn.engines.manifest import MANIFEST
+
+    graph, _, _, _ = _make_graph((144, 96), (160, 128), causal=True)
+    graph.validate()
+    graph.build_operation_graph()
+    graph.create_execution_plans([cudnn.heur_mode.A])
+    engine_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_owner(128, 128)]
+    graph.create_execution_plan(engine_id, {cudnn.knob_type.TILE_CGA_M: 1})
+    graph.select_plan(graph.get_execution_plan_count() - 1)
+    graph.check_support()
+    graph.build_plans()
+    assert graph.get_workspace_size() >= 0
 
 
 def test_graph_thd_declines_dense_padded_stats():
     graph, _, nodes, _ = _make_graph((144, 96), (160, 128))
     nodes[4].set_ragged_offset(None)
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == sm80_owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
     reason = fwd_engines.mismatch(caps, facts)
     assert reason is not None and "ragged stats offsets" in reason
 
@@ -666,7 +697,7 @@ def test_graph_thd_declines_overlapping_token_stride():
     q = nodes[0]
     q.set_stride((7, 128, 248, 1))
     facts = ga.analyze(graph)
-    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == sm80_owner(facts.d_qk, facts.d_v))
+    caps = next(spec.capabilities for spec in fwd_engines.ENGINE_SPECS if spec.name == _owner(facts.d_qk, facts.d_v))
     reason = fwd_engines.mismatch(caps, facts)
     assert reason is not None and "Q" in reason and "non-overlapping" in reason
 
