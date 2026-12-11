@@ -121,6 +121,8 @@ arbitrary user callbacks.
 | KDA reverse summary, G-only request on SM90 | reverse state G only | BF16 ordinary-backward scan, FP32 output | Supported | Unsupported | Unsupported |
 | `conv_depthwise` graph engine | fprop | FP16, BF16 | Unsupported | SM100: Supported; SM103: qualified on an earlier backend only, current-backend requalification pending | Supported |
 | `conv_depthwise` graph engine | dgrad, wgrad | FP16, BF16 | Unsupported | Unsupported | Unsupported |
+| `conv_small_dense` graph engine | fprop | FP16, BF16 | Supported (tested MMA configurations) | SM100: Supported (tested configurations); SM103: Unverified | Supported (tested configurations) |
+| `conv_small_dense` graph engine | dgrad, wgrad | FP16, BF16 | Unsupported | Unsupported | Unsupported |
 | `gated_delta_product` (GDP) | fprop, bprop | FP16, BF16 | Unverified | Supported | Supported |
 | `gated_delta_product` (GDP) with `use_qk_l2norm_in_kernel`, at the default `qk_l2norm_eps` and at a custom one | fprop, bprop | BF16 | Unverified | Supported | Supported |
 | `gated_delta_product` (GDP) with `call_invariant=True` (`gdp_step_frost`: `batch_invariant=True`, three Householder steps, K=128, V=64) | fprop; bprop is declined | BF16 | Unsupported | Supported; a prefix of a sequence also returns the whole sequence's bytes for its tokens | Unverified |
@@ -640,6 +642,16 @@ for replay, batch-invariance, and stress-test results.
   L0 checks compare all four variants on identical input bytes; L1 replays
   every legal configuration. Golden and batch-invariance checks remain L0.
   These statuses concern the selected depthwise engine, not fallback plans.
+- Small-spatial dense convolution: select `conv_small_dense` (FROST convolution
+  slot 2) with complete kernel and tuning-knob records and opt-in enabled. There is no separate
+  determinism switch. FP16/BF16 forward supports the ordered optional bias,
+  residual and ReLU suffix with FP32 intermediates. Replay and batch comparisons
+  pin the same configuration; different reduction configurations need not return
+  identical bytes. Automatic selection may change configuration with batch size.
+  On SM90, default placement leaves cuDNN first; select this engine explicitly
+  or through autotune to use its tested MMA configurations.
+  The engine's geometry, compiler, alignment and workspace requirements apply.
+  Backward/dgrad/wgrad are unsupported; fallback plans are outside this contract.
 - Linear attention: select the FROST plan with `batch_invariant=True`.
   Initial/final state and state gradients use FP32.
   KDA's packed workspace uses a shape-only bound on the number of piece slots;
