@@ -40,11 +40,14 @@ TF32_CHAIN_MAX_N = 2048
 TF32_WIDEN_KERNEL_MAX_N = 2048
 TF32_WIDEN_KERNEL_DECODE_M = 32
 TF32_WIDEN_KERNEL_NARROW_N = 256
-TF32_WIDEN_KERNEL_NARROW_M = 512
+TF32_WIDEN_KERNEL_NARROW_M = 1024
 # bytes of weight per smem stage the widened decode placement aims at: below it the per-stage hand-off, not the stream, paces a CTA
 TF32_STAGE_B_BYTES = 16384
 # ... and the most bytes one stage (FP32 A rows, BF16 landing, weight) may take, so the ring keeps several stages in flight
 TF32_STAGE_MAX_BYTES = 49152
+# the widened path folds more chunks than this in a cluster only while its clusters fill at most half the SMs (measured: 8-CTA
+# clusters on every SM run slower than the workspace split)
+TF32_DECODE_MAX_CLUSTER_K = 4
 
 
 def chunks_for(N: int, K: int, in_fmt: str = "bf16") -> int:
@@ -148,16 +151,25 @@ def widen_in_kernel(m: int, n: int) -> bool:
     return n <= TF32_WIDEN_KERNEL_MAX_N and (m <= TF32_WIDEN_KERNEL_DECODE_M or (n <= TF32_WIDEN_KERNEL_NARROW_N and m >= TF32_WIDEN_KERNEL_NARROW_M))
 
 
+def _ctas(m, n, knobs):
+    return -(-m // knobs.cta_tile_mn[0]) * -(-n // knobs.cta_tile_mn[1]) * knobs.cluster_k
+
+
 def _widened_decode(candidates, m, n, chunks, sm_count):
-    """The widened tf32 decode placement: the 64-row 1-CTA instruction with the in-cluster fold of every chunk, the narrowest
+    """The widened tf32 decode placement: the 64-row 1-CTA instruction with the in-cluster fold of every chunk (the workspace
+    split past TF32_DECODE_MAX_CLUSTER_K chunks on a grid filling more than half the SMs), the narrowest
     tile N of at least 32 whose tiles fit one wave, and the k-tile that gives one smem stage TF32_STAGE_B_BYTES of weight
-    within TF32_STAGE_MAX_BYTES in all (the widest below that). None when no such record is a candidate."""
+    within TF32_STAGE_MAX_BYTES in all (the widest below that). None when no such record is a candidate (the cost model places
+    those)."""
     tm = 64
     tns = [tn for tn in (32, 64, 128, 256) if -(-m // tm) * -(-n // tn) * chunks <= sm_count] or [256]
     rows = min(tm, max(8, 1 << (m - 1).bit_length()))  # the A box rows (`kernel._a_box_rows`): FP32 ring + BF16 landing per K
     want = min(128, max(32, TF32_STAGE_B_BYTES // (4 * tns[0])), TF32_STAGE_MAX_BYTES // (6 * rows + 4 * tns[0]))
+    # the in-cluster fold of every chunk, or the workspace split where that cluster would be too wide for the grid
+    wide = chunks > TF32_DECODE_MAX_CLUSTER_K and -(-m // tm) * -(-n // tns[0]) * chunks > sm_count // 2
+    ck = 1 if wide else chunks
     pool = [
-        c for c in candidates if c.mma_tiler_mn == (tm, tns[0]) and c.cluster_k == chunks and not c.cta_chunks and c.raster_along == "m" and c.swizzle_size == 1
+        c for c in candidates if c.mma_tiler_mn == (tm, tns[0]) and c.cluster_k == ck and not c.cta_chunks and c.raster_along == "m" and c.swizzle_size == 1
     ]
     if not pool:
         return None
@@ -169,6 +181,8 @@ def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a=F
     candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt=fmt) if can_implement(knobs, m, n, k, b_major, chunks, fmt)]
     if fmt == "tf32":
         candidates = [c for c in candidates if widen_ok(c, k, b_major, chunks)] if widen_a else [c for c in candidates if not c.k_block]
+        if widen_a:
+            candidates = [c for c in candidates if c.cluster_k <= TF32_DECODE_MAX_CLUSTER_K or _ctas(m, n, c) <= sm_count // 2] or candidates
     if not candidates:
         raise NotImplementedError(f"no batch_invariant_gemm placement for {(m, n, k)} in {fmt}, layout {b_major}, chunks {chunks}")
     if widen_a and m <= TF32_WIDEN_KERNEL_DECODE_M:

@@ -222,18 +222,22 @@ def test_batch_invariant_tf32_rows_and_replays(gemm_device, n, k, a_dtype):
     assert_bitwise(build_matmul(x[rows], b, out_dtype=torch.float32)(), {"out": out[rows]}, "reorder and duplicate")
 
 
-@pytest.mark.parametrize("n,k,ms", [(2048, 1024, (32, 33)), (256, 2048, (511, 512))], ids=["decode-edge", "prefill-edge"])
+@pytest.mark.parametrize("n,k,ms", [(2048, 1024, (32, 33)), (256, 2048, (1023, 1024))], ids=["decode-edge", "prefill-edge"])
 def test_batch_invariant_tf32_rows_across_the_widen_choice(gemm_device, n, k, ms):
     """The BF16 activation is widened either in the GEMM or by a separate pass, chosen by M; the token counts on each side
     of that choice give the same row bytes as the full batch."""
+    from cudnn.gemm.batch_invariant._schedule import select_schedule
+
+    placed = {select_schedule(m, n, k, "k", gemm_device.index, in_fmt="tf32", widen_a=True).widen for m in ms}
+    assert placed == {"kernel", "prepass"}, f"token counts {ms} must straddle the widen choice, got {placed}"
     rng = torch.Generator(device=gemm_device).manual_seed(5150)
-    x = torch.randn((600, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
+    x = torch.randn((1100, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
     b = (torch.randn((n, k), device=gemm_device, dtype=torch.float32, generator=rng) * k**-0.5).T
     out = assert_replays(build_matmul(x, b, out_dtype=torch.float32))["out"]
     torch.testing.assert_close(out.double(), x.double() @ _tf32(b).double(), atol=1e-4, rtol=1e-4)
     for m in ms:
         assert_bitwise(build_matmul(x[:m], b, out_dtype=torch.float32)(), {"out": out[:m]}, f"first {m} tokens")
-        assert_bitwise(build_matmul(x[600 - m :], b, out_dtype=torch.float32)(), {"out": out[600 - m :]}, f"last {m} tokens")
+        assert_bitwise(build_matmul(x[1100 - m :], b, out_dtype=torch.float32)(), {"out": out[1100 - m :]}, f"last {m} tokens")
 
 
 def test_batch_invariant_tf32_rounds_weight_to_nearest(gemm_device):
