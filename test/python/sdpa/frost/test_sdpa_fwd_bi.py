@@ -2749,3 +2749,28 @@ def test_swap_ab_decode_launches_with_pdl(tmp_path, monkeypatch, opt_out):
         findings = [f"{fn}: {line}" for text in dump.ptx.values() for fn, line in s1_violations(text)]
         findings += [f"{fn}: spins at {label}" for text in dump.ptx.values() for fn, label in s3_violations(text)]
         assert not findings, f"page {page}:\n" + "\n".join(findings)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "case, split, early",
+    [
+        ({}, 4, True),
+        ({"shape_overrides": True}, 4, True),  # the binder caps a split launch at the declared B and S_q
+        ({"shape_overrides": True}, 1, False),  # an unsplit plan may rebind B past the build-time grid
+        ({"b": 64}, 4, False),  # 128 x 4 CTAs: more than one wave
+        ({"has_sink": True}, 4, False),  # a split sink launches plain
+    ],
+    ids=["one-wave", "override-split", "override-unsplit", "two-waves", "sink"],
+)
+def test_swap_ab_pdl_release_point(case, split, early, monkeypatch):
+    """The swap-AB placement releases its fixup after the prologue only when every launch the plan admits fits one wave."""
+    from types import SimpleNamespace
+
+    from cudnn.frost import pdl
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import batch_invariant as swap
+
+    monkeypatch.setattr(pdl, "_SEEN", set())
+    monkeypatch.delenv(pdl.ENV_DISABLE, raising=False)
+    facts = SimpleNamespace(**{**dict(b=4, h_q=8, h_kv=2, has_sink=False, shape_overrides=False, device_sm_count=148), **case})
+    assert swap.pdl_early_release(facts, SimpleNamespace(split_kv=split, pack_gqa=True)) is early
