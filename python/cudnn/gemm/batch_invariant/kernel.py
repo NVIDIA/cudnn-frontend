@@ -17,6 +17,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64
 
+from cudnn._device import device_info
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.device import device_context
 from cudnn.frost.pdl import graph_pdl_default
@@ -109,6 +110,14 @@ class _Compiled:
 
 
 def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16", in_fmt="bf16"):
+    if device_info(device).compute_capability == (9, 0):
+        if in_fmt != "bf16":
+            raise NotImplementedError(f"batch_invariant_gemm on SM90 serves bf16 inputs only, not {in_fmt}")
+        from ._sm90.launch import build as build_sm90
+        from ._sm90.schedule import sm90_schedule
+
+        cfg = sm90_schedule(m, n, k, device)
+        return build_sm90(m, n, k, lda, b_major, bias, cfg.chunks, cfg.tile, cfg.max_active_clusters, device, out_fmt)
     cfg = select_schedule(m, n, k, b_major, device, in_fmt=in_fmt)
     knobs, chunks = cfg.knobs, cfg.chunks
     pdl = graph_pdl_default()

@@ -31,12 +31,13 @@ def split_domain(facts) -> bool:
 
 
 def d128_domain(facts) -> bool:
-    """Whether the dedicated D128 body serves the graph as a placement of the class: exact (128, 128), dense, uniform
-    lengths, no window or sink (its own declines), S_q > 1, unsplit and unpacked."""
+    """Whether the dedicated D128 body serves the graph as a placement of the class: exact (128, 128), dense uniform
+    lengths or dense-K/V THD, no window or sink (its own declines), S_q > 1, unsplit and unpacked."""
     from cudnn.sdpa.fwd.config_sm90 import d128_graph_decline, declares_lengths
 
-    # The D128 body serves per-batch lengths, but its batch-invariant step does not clear the V tail past kv_len.
-    return _d128.in_domain(facts) and not declares_lengths(facts) and d128_graph_decline(facts) is None
+    # The D128 body serves dense per-batch lengths, but its batch-invariant step does not clear the V tail past kv_len.
+    # THD reads only finite neighbour tokens or TMA-OOB zeros there (config_sm90.validate_params).
+    return _d128.in_domain(facts) and (facts.thd or not declares_lengths(facts)) and d128_graph_decline(facts) is None
 
 
 def chunk_count(facts) -> int:
@@ -79,8 +80,8 @@ def mismatch(facts, knobs):
         # The three-warpgroup producer widens raw FP8 tiles whole, one TMA box per page part.
         if facts.has_paged_kv and facts.page_size and facts.page_size < 8:
             return "FP8 K/V needs pages of at least 8 tokens"
-        if knobs is not None and knobs.tile_m == 128:
-            return "FP8 K/V runs the 64 x 64 three-WG placement of the class"
+        if facts.kv_descale_token_head and knobs is not None and knobs.tile_m == 128:
+            return "per-(token, KV head) FP8 descales run the 64 x 64 three-WG placement of the class"
     if nvfp4_kv(facts):
         # The same producer widens raw NVFP4 tiles with their block scales; only the 64 x 64 placement takes them.
         if facts.has_paged_kv and facts.page_size and facts.page_size < 8:

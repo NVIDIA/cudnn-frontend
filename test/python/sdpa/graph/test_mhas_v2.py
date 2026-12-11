@@ -35,6 +35,7 @@ from sdpa.random_config import (
 from sdpa.fp16 import exec_sdpa, exec_sdpa_every_plan
 from sdpa.fp8 import exec_sdpa_fp8
 from sdpa.mxfp8 import exec_sdpa_mxfp8
+from sdpa.mhas_fuzz import draw_axes
 from sdpa.blocked import blocked_reason, fetch_blocked_tests
 from sdpa.helpers import print_section_begin, print_section_end
 from sdpa.softmax_knobs import served_softmax_knob_sets, knob_set_for_case, knob_set_label, is_default_knob_set
@@ -76,7 +77,7 @@ def _random_cases(num_tests, rng_seed, *, extra_l0=None, witnesses=()):
     for seed in seeds:
         idx = seed[0]
         marks = () if extra_l0 is None else (pytest.mark.L1 if idx in deeper else pytest.mark.L0,)
-        cases.append(pytest.param(seed, marks=marks, id=f"test{idx}"))
+        cases.append(pytest.param(seed, marks=(*marks, pytest.mark.mhas_random), id=f"test{idx}"))
     return pytest.mark.parametrize("test_no", cases)
 
 
@@ -108,6 +109,8 @@ class SDPATestConfig:
 
 
     def showConfig(self, test_no, request):
+        if request.node.get_closest_marker("mhas_random") is not None:
+            draw_axes(self.cfg, test_no)
         is_dryrun = request.config.option.dryrun
         print()
         print_section_begin("DRY-RUN" if is_dryrun else "")
@@ -663,6 +666,10 @@ def _exec_sdpa_on_frost(
     # The assertion is "FROST served it": opt FROST in for the call so the placement
     # tree (sdpa/fwd/placement.py) ranks ours first even on a shard measured behind
     # the backend -- the routing, not the default winner, is under test here.
+    # Random-plan axis: knobs only, on the asserted rows; off where the call asserts a template, a CGA or knobs.
+    if template or cga is not None or knobs is not None or plan_hook is not None:
+        cfg.fuzz_plan_seed = None
+    cfg.fuzz_plan_owners = engines
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
         exec_sdpa(cfg, request, cudnn_handle, tensor_initializer=tensor_initializer, plan_hook=plan_hook, tensor_checker=tensor_checker)
@@ -802,6 +809,53 @@ def test_sdpa_fwd_paged_thd_prefill_frost_sm120_L0(env_info, test_no, request, c
     test.showConfig(test_no, request)
 
     _exec_sdpa_on_frost(test.cfg, request, cudnn_handle, engine="sdpa_fwd_sm120_f16_general")
+
+
+@pytest.mark.parametrize("d", [64, 128])
+@pytest.mark.L0
+def test_sdpa_fwd_paged_thd_short_gqa_packed_frost_sm120_L0(env_info, d, request, cudnn_handle):
+    """A short THD prefill over a 16-token page pool on SM120: 64 query heads over 8 KV heads, 16 sequences of 1-64 ragged query
+    tokens (partial packed tiles, a one-token sequence) over 64-4096 keys, bottom-right causal. The general tile must serve it
+    with the GQA group packed into each Q tile."""
+    _require_frost_sm120()
+
+    seq_len_q = [64, 63, 1, 2, 17, 32, 33, 48, 64, 5, 16, 15, 40, 64, 9, 31]
+    seq_len_kv = [4096, 4095, 64, 4000, 1025, 1024, 777, 512, 513, 300, 2047, 129, 256, 2048, 100, 3072]
+    test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
+    test.cfg = ExecConfig(
+        data_type=torch.bfloat16,
+        rng_data_seed=3120 + d,
+        rng_geom_seed=3120 + d,
+        is_alibi=False,
+        is_infer=True,
+        is_paged=True,
+        is_bias=False,
+        is_block_mask=False,
+        is_padding=True,
+        is_cu_seq_len=False,
+        is_ragged=True,
+        is_dropout=False,
+        is_determin=False,
+        batches=len(seq_len_q),
+        d_qk=d,
+        d_v=d,
+        s_q=max(seq_len_q),
+        s_kv=max(seq_len_kv),
+        h_q=64,
+        h_k=8,
+        h_v=8,
+        block_size=16,
+        diag_align=cudnn.diagonal_alignment.BOTTOM_RIGHT,
+        left_bound=None,
+        right_bound=0,
+        seq_len_q=seq_len_q,
+        seq_len_kv=seq_len_kv,
+        implementation=cudnn.attention_implementation.AUTO,
+    )
+    test.cfg.fill_derived_fields()
+    test.showConfig((request.node.name, 2), request)
+
+    _exec_sdpa_on_frost(test.cfg, request, cudnn_handle, engine="sdpa_fwd_sm120_f16_general", knobs={"pack_gqa": True})
 
 
 PARTIAL_PACK_PINNED_S_Q = [1, 2]
@@ -2462,6 +2516,7 @@ def _exec_sdpa_fp8_expect_frost(cfg, request, cudnn_handle, strict=True, engine=
         }.get(rubin_padded_shape(cfg), (engine,))
     keys = tuple(f"frost:{name}" for name in names)
     before = sum(frost_routing.snapshot().get(key, 0) for key in keys)
+    cfg.fuzz_plan_owners = names  # random-plan axis: knobs only, on the asserted rows
     try:
         exec_sdpa_fp8(cfg, request, cudnn_handle)
     except pytest.skip.Exception as e:
@@ -2854,6 +2909,7 @@ def _exec_sdpa_mxfp8_expect_frost(cfg, request, cudnn_handle, strict=True, engin
     names = owners.get((cfg.d_qk, cfg.d_v), (engine,)) if engine == FROST_MXFP8_ENGINE else (engine,)
     keys = tuple(f"frost:{name}" for name in names)
     before = sum(frost_routing.snapshot().get(key, 0) for key in keys)
+    cfg.fuzz_plan_owners = names  # random-plan axis: knobs only, on the asserted rows
     try:
         exec_sdpa_mxfp8(cfg, request, cudnn_handle)
     except pytest.skip.Exception as e:
@@ -6178,6 +6234,8 @@ def test_repro(env_info, request, cudnn_handle):
     repro_str = request.config.getoption("--repro")
     cfg = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
     cfg.cfg = ExecConfig.deserialize(ast.literal_eval(repro_str))
+    # A random-plan case is replayed by the pinned repro it printed once served; its draw alone does not replay.
+    cfg.cfg.fuzz_plan_seed = None
     cfg.showConfig((1,1), request)
 
     # Set environment variables from config
@@ -6195,10 +6253,19 @@ def test_repro(env_info, request, cudnn_handle):
     # only (the fp8 row opt-in), so a repro of a lever case opts FROST in for the call (as the sweeps that
     # produced it did); a lever-free repro keeps the ambient engine selection.
     lever_case = cfg.cfg.softmax_precision is not None or bool(cfg.cfg.attn_scale_prefolded)
+    # A pinned FROST engine (a served random-plan draw, or a hand pin) needs the opt-in rows offered. A heuristic-index
+    # pin names a position in a list that depends on the opt-in, so it restores the recorded opt-in either way.
+    pin = cfg.cfg.plan_pin if isinstance(cfg.cfg.plan_pin, dict) else {}
+    lever_case = lever_case or pin.get("engine", "backend") != "backend"
+    frost_opt_in = pin.get("frost") if "index" in pin else None  # a hand index pin may omit it: keep the ambient
+    if frost_opt_in is None and lever_case:
+        frost_opt_in = True
     try:
         with pytest.MonkeyPatch.context() as mp:
-            if lever_case:
+            if frost_opt_in:
                 mp.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+            elif frost_opt_in is False:
+                mp.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
             if cfg.cfg.is_mxfp8:
                 exec_sdpa_mxfp8(cfg.cfg, request, cudnn_handle)
             elif cfg.cfg.data_type in (torch.float8_e4m3fn, torch.float8_e5m2):

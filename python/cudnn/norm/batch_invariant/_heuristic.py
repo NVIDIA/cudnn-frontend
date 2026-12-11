@@ -37,7 +37,9 @@ summed row in registers, in one buffer from ``RESIDUAL_HELD_WAVES``. Beyond abou
 one wave, a per-tensor quantization takes one row group per CTA in one buffer and
 reads the row back. A block-scaled one (block maxima and scales) keeps the row in
 registers in persistent CTAs up to ``RESIDUAL_DIRECT_WAVES``, and takes one row
-group per CTA from there (see :func:`_quantized`).
+group per CTA from there (see :func:`_quantized`). A block-scaled quantization
+with FP32 scales halves a CTA of ``MAX_CTA_THREADS`` threads where the halved
+placement is well formed (see :func:`_float_scaled`).
 
 The rules in :func:`choose` rank placements only; every placement computes the
 same bits.
@@ -48,7 +50,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Dict, Optional
 
-from ._knobs import CLUSTERS, ROWS_PER_CTA, Knobs, stageable, staged_bytes, well_formed
+from ._knobs import CLUSTERS, MAX_CTA_THREADS, ROWS_PER_CTA, Knobs, stageable, staged_bytes, well_formed
 from ._spec import CTA_LANES, ELEMENT_BYTES, SCALE_TABLE_ENTRIES, RmsNormClass
 
 
@@ -129,9 +131,9 @@ RESIDUAL_DIRECT_WAVES = 16
 
 def shared_bytes(knobs: Knobs, cls: RmsNormClass) -> int:
     """Shared memory of one CTA: the staged row-group buffers, the double-buffered group sums and, under a block-scaled
-    quantization, the table of encode scales."""
+    quantization with scale bytes, the table of encode scales."""
     groups = 2 * knobs.rows_per_cta * cls.groups * 4 if cls.groups > 1 else 0
-    table = SCALE_TABLE_ENTRIES * 4 if cls.quant is not None and cls.quant.block else 0
+    table = SCALE_TABLE_ENTRIES * 4 if cls.quant is not None and cls.quant.byte_scales else 0
     return staged_bytes(knobs, cls) + groups + table
 
 
@@ -316,9 +318,21 @@ def _quantized(cls: RmsNormClass, rows: int, part: Part, sm_count: int, knobs: O
     return placed if placed is not None and well_formed(placed, cls) else knobs
 
 
+def _float_scaled(cls: RmsNormClass, knobs: Optional[Knobs]) -> Optional[Knobs]:
+    """The placement of a class with FP32 block scales where it differs from ``knobs``, the one the rules for its
+    quantized class pick: a CTA of ``MAX_CTA_THREADS`` threads leaves each thread 64 registers, too few for the row's
+    weights, a granule's encoding and the divisions of its scales, so it takes half the threads per row (two lanes per
+    thread), the row read back from shared memory where it is staged."""
+    if knobs is None or knobs.cta_threads < MAX_CTA_THREADS:
+        return knobs
+    halved = replace(knobs, threads_per_row=knobs.threads_per_row // 2, x_regs=knobs.x_regs and not knobs.stages)
+    return halved if well_formed(halved, cls) else knobs
+
+
 def choose(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> Knobs:
     """The placement for ``rows`` rows of ``cls``: rows per CTA, staging depth and grid by the class width and by
-    waves; a residual class then adjusts it (:func:`_residual`), and a quantized class after that (:func:`_quantized`)."""
+    waves; a residual class then adjusts it (:func:`_residual`), a quantized class after that (:func:`_quantized`), and
+    one with FP32 block scales last (:func:`_float_scaled`)."""
     w = waves(cls, rows, part, sm_count)
     row_bytes = cls.hidden * ELEMENT_BYTES[cls.in_dtype]
     least = max(1, 32 // cls.lanes)  # rows that fill a warp
@@ -378,6 +392,8 @@ def choose(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> Knobs:
         knobs = _residual(cls, rows, part, sm_count, knobs)
     if cls.quant is not None:
         knobs = _quantized(cls, rows, part, sm_count, knobs)
+        if cls.quant.float_scales:
+            knobs = _float_scaled(cls, knobs)
     # A rule may not fit a class it was not measured on (shared memory of a long row); fall back to direct loads.
     return knobs if knobs is not None else direct
 
