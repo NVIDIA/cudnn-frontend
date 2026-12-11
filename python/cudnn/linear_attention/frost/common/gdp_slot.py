@@ -26,8 +26,8 @@ Token ``t`` of the open block is row ``t`` of each table.  A head's step region:
     int64 reserved
     log   [64]       fp32 log2 gate of each open token
     beta  [192]      fp32 beta of each open row
-    state_bf [64, 128]  io dtype, the state at the start of the open chunk, rounded
-    state    [64, 128]  fp32, the state at the start of the open chunk when that is not the block's (the pool row holds it)
+    state_bf [16, 64, 8]  io dtype, the state at the start of the open chunk, rounded, by blocks of 8 columns
+    state    [16, 64, 8]  fp32, the state at the start of the open chunk when that is not the block's (the pool row holds it)
     factor   [64, 64]   io dtype, the chunk factor's rows
     y        [64, 64]   io dtype
     u_bf     [64, 64]   io dtype

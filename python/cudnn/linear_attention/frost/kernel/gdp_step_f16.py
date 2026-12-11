@@ -60,6 +60,7 @@ from .gdp_open_chunk_f16 import token_major
 USE_PDL = graph_pdl_default()
 
 THREADS = 128
+BLOCK_BYTES = 64 * 8 * 2  # the rounded state is kept by blocks of 8 columns: [16, 64, 8]
 CTAS_PER_SM = 4  # the register budget ptxas gets: 128 per thread
 I32, I64, F32, BF16 = cutlass.Int32, cutlass.Int64, cutlass.Float32, cutlass.BFloat16
 FULL = 0xFFFFFFFF
@@ -214,12 +215,13 @@ def token_rows(lq, lr, a_k, a_q):
 def restart(tidx, a_pool, pool_row_bytes, a_step):
     """The head's rounded state from the pool row."""
     src = a_pool + I64(tidx >> 1) * pool_row_bytes + I64((tidx & 1) * 256)
-    dst = a_step + I64(tidx * 128)
+    dst = a_step + I64((tidx >> 1) * 16 + (tidx & 1) * (8 * BLOCK_BYTES))
     for batch in cutlass.range_constexpr(4):
         pieces = [ldg_v(4, src, (4 * batch + u) * 16, F32) for u in range(4)]
         for u in cutlass.range_constexpr(4):
             w = pieces[u]
-            stg_v(dst, (fp32_to_fp16(w[0], w[1], dtype=BF16), fp32_to_fp16(w[2], w[3], dtype=BF16)), STEP_STATE_BF + (4 * batch + u) * 8)
+            at = STEP_STATE_BF + (2 * batch + u // 2) * BLOCK_BYTES + (u % 2) * 8
+            stg_v(dst, (fp32_to_fp16(w[0], w[1], dtype=BF16), fp32_to_fp16(w[2], w[3], dtype=BF16)), at)
 
 
 @cute.jit
@@ -275,24 +277,25 @@ def close_chunk(carry: cutlass.Constexpr[bool], tidx, a_step, a_pool, pool_row_b
     rows = sK.data_ptr()
     first = c0 == 0
     last = c0 == 2
-    in_bytes = pool_row_bytes if first else I64(KEY_DIM * 4)
-    out_bytes = pool_row_bytes if last else I64(KEY_DIM * 4)
-    a_in = (a_pool if first else a_step + I64(STEP_STATE)) + I64(mA) * in_bytes + I64(lr * 8)
-    a_out = (a_pool if last else a_step + I64(STEP_STATE)) + I64(mA) * out_bytes + I64(lr * 8)
-    a_in_b = a_in + I64(8) * in_bytes
-    a_out_b = a_out + I64(8) * out_bytes
-    a_sb = a_step + I64(STEP_STATE_BF + (mA * KEY_DIM + 2 * lr) * 2)
+    # the pool row is [64, 128]; the slot keeps its fp32 state by blocks of 8 columns, [16, 64, 8]
+    in_block = I64(32) if first else I64(64 * 32)
+    out_block = I64(32) if last else I64(64 * 32)
+    a_in = (a_pool + I64(mA) * pool_row_bytes if first else a_step + I64(STEP_STATE + mA * 32)) + I64(lr * 8)
+    a_out = (a_pool + I64(mA) * pool_row_bytes if last else a_step + I64(STEP_STATE + mA * 32)) + I64(lr * 8)
+    a_in_b = a_in + (I64(8) * pool_row_bytes if first else I64(256))
+    a_out_b = a_out + (I64(8) * pool_row_bytes if last else I64(256))
+    a_sb = a_step + I64(STEP_STATE_BF + mA * 16 + lr * 4)
     k1 = [zero, zero, zero, zero]
     if cutlass.const_expr(carry):
         b = token_rows(lq, lr, a_k, a_q)
-    ahead = [[ldg_v(2, base, 8 * side * 4, F32) for base in (a_in, a_in_b)] for side in range(2)]
+    ahead = [[ldg_v(2, base + I64(side) * in_block, 0, F32) for base in (a_in, a_in_b)] for side in range(2)]
     for pair in cutlass.range_constexpr(8):
         acc = []
         for side in cutlass.range_constexpr(2):
             lo, hi = ahead[side]
             acc.append([mul_rn(lo[0], cp63), mul_rn(lo[1], cp63), mul_rn(hi[0], cp63), mul_rn(hi[1], cp63)])
         if cutlass.const_expr(pair < 7):
-            ahead = [[ldg_v(2, base, (16 * (pair + 1) + 8 * side) * 4, F32) for base in (a_in, a_in_b)] for side in range(2)]
+            ahead = [[ldg_v(2, base + I64(2 * pair + 2 + side) * in_block, 0, F32) for base in (a_in, a_in_b)] for side in range(2)]
         for g in cutlass.range_constexpr(4):
             krow = 16 * g + lane % 16
             bw = nvvm.ldmatrix(rows + krow * KEY_DIM + swz(krow, 16 * pair + (lane // 16) * 8), 4, nvvm.MMALayout.COL)
@@ -300,14 +303,14 @@ def close_chunk(carry: cutlass.Constexpr[bool], tidx, a_step, a_pool, pool_row_b
             acc[1] = mma(da[g], bw[2], bw[3], acc[1])
         words = []
         for side in cutlass.range_constexpr(2):
-            col = 16 * pair + 8 * side
+            block = 2 * pair + side
             c = acc[side]
-            stg_v(a_out, (c[0], c[1]), col * 4, F32)
-            stg_v(a_out_b, (c[2], c[3]), col * 4, F32)
+            stg_v(a_out + I64(block) * out_block, (c[0], c[1]), 0, F32)
+            stg_v(a_out_b + I64(block) * out_block, (c[2], c[3]), 0, F32)
             wa_s = fp32_to_fp16(c[0], c[1], dtype=BF16)
             wb_s = fp32_to_fp16(c[2], c[3], dtype=BF16)
-            stg("b32", a_sb, wa_s, col * 2)
-            stg("b32", a_sb, wb_s, (8 * KEY_DIM + col) * 2)
+            stg("b32", a_sb, wa_s, block * BLOCK_BYTES)
+            stg("b32", a_sb, wb_s, block * BLOCK_BYTES + 128)
             words += [wa_s, wb_s]
         if cutlass.const_expr(carry):
             k1 = mma(words, b[2 * pair], b[2 * pair + 1], k1)
@@ -385,33 +388,35 @@ def token_step(
 
     # ---- the chunk's tiles into shared memory: the rows the products read, +0 behind the chunk's rows ----
     chunk_row = c0 * 64
-    row = tidx >> 1
-    half = tidx & 1
     s_k, s_t, s_y, s_u = smem32(sK), smem32(sT), smem32(sY), smem32(sU)
     blanks = (blank, blank, blank, blank)
     if tidx < 64:
         for table in (sM, sTb, sBo):
             st_shared_v4(smem32(table) + tidx * 16, blanks, I32)
     whole = blank + I32(16)
-    held_bytes = whole if row < i0 else blank
-    if row < groups_held * 16:
-        a_tiles = a_step + I64((row * 8 + half * 4) * 16)
-        for p in cutlass.range_constexpr(4):
-            at = (row * 8 + ((half * 4 + p) ^ (row & 7))) * 16
-            stage16(s_y + at, a_tiles, STEP_Y + p * 16, held_bytes)
-            stage16(s_u + at, a_tiles, STEP_U_BF + p * 16, held_bytes)
-            if row < groups_front * 16:
-                stage16(s_t + at, a_tiles, STEP_FACTOR + p * 16, held_bytes)
-    if row <= ihi:
-        new = cutlass.max(row - i0, I32(0))
-        a_new = a_k[0] if new == 0 else (a_k[1] if new == 1 else a_k[2])
-        a_row = (a_new if row >= i0 else a_slot_k + I64(((chunk_row + row) * heads + head) * (KEY_DIM * 2))) + I64(half * 128)
-        for p in cutlass.range_constexpr(8):
-            stage16(s_k + (row * 16 + ((half * 8 + p) ^ (row & 7))) * 16, a_row, p * 16, whole)
+    # a thread's u-th piece lies in the u-th k16 group of rows: a warp's copy instruction takes 512 contiguous bytes
+    row = tidx >> 3
+    a_tiles = a_step + I64(tidx * 16)
+    at = (row * 8 + ((tidx & 7) ^ (row & 7))) * 16
+    for u in cutlass.range_constexpr(4):
+        held_bytes = whole if row + 16 * u < i0 else blank
+        if u < groups_held:
+            stage16(s_y + at + u * 2048, a_tiles, STEP_Y + u * 2048, held_bytes)
+            stage16(s_u + at + u * 2048, a_tiles, STEP_U_BF + u * 2048, held_bytes)
+        if u < groups_front:
+            stage16(s_t + at + u * 2048, a_tiles, STEP_FACTOR + u * 2048, held_bytes)
+    k_row = tidx >> 4
+    k_at = (k_row * 16 + ((tidx & 15) ^ (k_row & 7))) * 16
+    a_held = a_slot_k + I64(((chunk_row + k_row) * heads + head) * (KEY_DIM * 2) + (tidx & 15) * 16)
+    for u in cutlass.range_constexpr(8):
+        if u * 8 <= ihi:
+            new = cutlass.min(cutlass.max(k_row + 8 * u - i0, I32(0)), I32(2))
+            a_new = (a_k[0] if new == 0 else (a_k[1] if new == 1 else a_k[2])) + I64((tidx & 15) * 16)
+            stage16(s_k + k_at + u * 2048, a_new if k_row + 8 * u >= i0 else a_held + I64(u * 8 * heads * KEY_DIM * 2), 0, whole)
 
     # ---- loads: the rounded state and the token's rows as fragments, the token's v ----
-    a_sb = a_step + I64(STEP_STATE_BF + (mA * KEY_DIM + 2 * lr) * 2)
-    sb = [ldg("b32", a_sb, (m * KEY_DIM + 16 * g + d) * 2) for g in range(8) for d in (0, 8) for m in (0, 8)]
+    a_sb = a_step + I64(STEP_STATE_BF + mA * 16 + lr * 4)
+    sb = [ldg("b32", a_sb, (2 * g + d) * BLOCK_BYTES + m * 16) for g in range(8) for d in (0, 1) for m in (0, 8)]
     b = token_rows(lq, lr, a_k, a_q)
     a_vlo = a_v[2] if lr == 1 else a_v[0]
     v_a = ldg_u16(a_vlo + I64(mA * 2)) | (ldg_u16(a_v[1] + I64(mA * 2)) << 16)

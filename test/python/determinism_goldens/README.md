@@ -9,26 +9,34 @@ This report holds test coverage, measured results, and failure diagnostics.
 `linear_attention/frost/test_gdp_determinism.py` has `test_call_invariant_open_chunk` (fprop, BF16, two heads, K=128,
 V=64, three Householder steps, nonzero FP32 state pool rows): lengths 65, 17, 3, 192 and 22 fed through `open_chunk`
 slots in three packed calls that leave the sequences inside chunks and blocks, four executions from fresh slots (outputs,
-pool and buffer), against the one `call_invariant` call over the batch. `linear_attention/test_la.py` has fifteen slot
+pool and buffer), against the one `call_invariant` call over the batch. `linear_attention/test_la.py` has 29 slot
 cases: a sequence of 1, 63, 64, 65, 187 and 400 tokens cut in two calls at 21, 22, 63, 64, 65 and 128, in up to 14 calls
-and one token per call, against its one call (outputs, pool row, buffer row); the control (a resume from the state alone
-equals the one call at tokens 64 and 128 and differs at 21 and 100); a packed batch at different positions against each
-sequence's own call; slot reuse; the position guard; positions on the device, with a position past the limit and a pool
-row outside the pool; one-token calls at every position of a block on what the first of them compiled; a CUDA-graph
-capture of a one-token call replayed over 137 positions with synchronization made an error; the declines.
-`linear_attention/frost/test_la_cpp_launcher.py` has the one-token call recorded and replayed from C++ at later
-positions. No golden is recorded for this form.
+and one token per call, against its one call (outputs, pool row, the buffer row's live bytes); the control (a resume from
+the state alone equals the one call at tokens 64 and 128 and differs at 21 and 100); a packed batch at different positions
+against each sequence's own call; slot reuse; the position guard; positions on the device, with a position past the
+limit and a pool row outside the pool; one-token calls at every position of a block on what the first of them compiled;
+a CUDA-graph capture of a one-token call replayed over 137 positions with synchronization made an error; the declines.
+For the one-token step (a call of N tokens over N sequences): 200 tokens one per call from token 0 and behind calls of
+1 to 187 tokens (2 and 6 heads); every split point of a block's 192 rows (a call up to the split, three one-token
+calls, the rest); ten sequences at mixed positions (in front of a chunk's last row, on the tokens that straddle two
+chunks, on a block's last token, at position 0) against each sequence's own run and against a batch of three of them; a
+call whose `cu_seqlens` gives one sequence two tokens and the other none; 6, 10, 12, 20, 24, 40 and 80 heads; a wrong
+position and a buffer of another layout version (NaN rows for that sequence alone, the slot invalid until position 0);
+4096 sequences. `linear_attention/frost/test_la_cpp_launcher.py` has the one-token call recorded and replayed from C++
+at later positions. No golden is recorded for this form.
 
-The slots are read and written by the engine's kernels (`gdp_open_chunk_f16.py`).
+The slots are read and written by the engine's kernels (`gdp_open_chunk_f16.py`, `gdp_step_f16.py`). The slot
+comparisons read the live bytes of a buffer row (`frost/common/gdp_slot.py`, `live_bytes`): what lies behind the open
+tokens is not specified.
 
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
 | B300 (SM103) | cuDNN 9.26.0.51, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 46 passed, 2 skipped |
-| B300 (SM103) | same | `pytest -m L0 linear_attention/test_la.py -k "gdp_open_chunk or gdp_state_only"` | 15 passed |
-| B300 (SM103) | same | `pytest -m L0 linear_attention/frost/test_la_cpp_launcher.py -k gdp` | 7 passed |
+| B300 (SM103) | same | `pytest -m L0 linear_attention/test_la.py -k "call_invariant or open_chunk"` | 41 passed |
+| B300 (SM103) | same | `pytest -m L0 linear_attention/frost/test_la_cpp_launcher.py` | 35 passed |
 | B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 46 passed, 2 skipped |
-| B200 (SM100) | same | `pytest -m L0 linear_attention/test_la.py -k "gdp_open_chunk or gdp_state_only"` | 15 passed |
-| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_la_cpp_launcher.py -k gdp` | 7 passed |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/test_la.py -k "call_invariant or open_chunk"` | 41 passed |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_la_cpp_launcher.py` | 35 passed |
 
 The runs loaded this change's Python sources over the compiled package of the image, with `CUDNN_DETERMINISM_GOLDENS`
 unset. Not covered: the backward (unsupported, as for `call_invariant`), FP16, SM107 and concurrent streams on one slot
