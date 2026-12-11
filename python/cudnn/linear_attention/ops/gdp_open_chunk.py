@@ -9,6 +9,7 @@ from typing import Optional
 
 import torch
 
+from cudnn._buffer_utils import check_buffers_disjoint, tensor_byte_span
 from ..frost.common.gdp_slot import DTYPE_CODES, KEY_DIM, MAX_SEQUENCES, STEPS, VALUE_DIM, slot_tables
 
 
@@ -24,13 +25,19 @@ def open_chunk_size(num_heads: int, num_v_heads: Optional[int] = None, num_k_hea
     return slot_tables(HK, HV, max(H, HV)).size
 
 
+def byte_span(t):
+    """The ``[lo, hi)`` byte range a tensor addresses."""
+    lo = t.data_ptr()
+    return (lo, lo + t.numel() * t.element_size()) if t.is_contiguous() else tensor_byte_span(t)
+
+
 def dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).split(".")[-1]
 
 
-def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, num_householder, use_qk_l2norm_in_kernel=False) -> None:
-    """Validate the slot operands of a call from their shapes, dtypes and strides; ``positions`` is the device tensor of
-    :func:`device_positions`."""
+def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, num_householder, use_qk_l2norm_in_kernel=False, others=()) -> None:
+    """Validate the slot operands of a call from their shapes, dtypes, strides and addresses; ``positions`` is the device
+    tensor of :func:`device_positions` and ``others`` the call's further ``(name, tensor)`` operands that the kernels read."""
     name = "gated_delta_product"
     if positions is None:
         raise ValueError(f"{name}: open_chunk requires positions (the tokens each sequence has consumed)")
@@ -60,6 +67,13 @@ def check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, sta
         raise ValueError(f"{name}: positions must be [N] = [{N}] non-negative int32 or int64 token counts, got {positions.dtype} {tuple(positions.shape)}")
     if not 1 <= N <= MAX_SEQUENCES:
         raise ValueError(f"{name}: open_chunk serves calls of 1 to {MAX_SEQUENCES} sequences, got {N}")
+    written = [("open_chunk", open_chunk), ("initial_state", initial_state)]
+    read = [("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta), ("state_indices", state_indices), ("positions", positions), *others]
+    spans = [byte_span(t) for _, t in written + read if t is not None]
+    for i in (0, 1):
+        lo, hi = spans[i]
+        if any(lo < other_hi and other_lo < hi for other_lo, other_hi in spans[i + 1 :]):
+            check_buffers_disjoint(written, read, what=f"the slot kernels of {name}")
 
 
 def device_positions(positions, state_indices, cu_seqlens, total, device) -> torch.Tensor:
@@ -75,7 +89,10 @@ def device_positions(positions, state_indices, cu_seqlens, total, device) -> tor
         raise TypeError(f"{name}: positions must be integers, got {positions.dtype}")
     if isinstance(positions, torch.Tensor) and positions.is_cuda:
         return positions
-    host = torch.as_tensor(positions).to(torch.int64)
+    host = torch.as_tensor(positions)
+    if host.is_floating_point() or host.dtype == torch.bool:
+        raise TypeError(f"{name}: positions must be integers, got {host.dtype}")
+    host = host.to(torch.int64)
     N = state_indices.shape[0] if state_indices is not None else -1
     if host.dim() != 1 or host.shape[0] != N or (N and int(host.min()) < 0):
         raise ValueError(f"{name}: positions must be [N] = [{N}] non-negative token counts, got shape {tuple(host.shape)}")

@@ -5119,6 +5119,49 @@ def test_gdp_open_chunk_replay_beside_a_busy_stream(backend):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_buffers_apart_from_the_operands(backend):
+    """The kernels write the slot buffer and the pool while they read the call's operands, so an operand that lies in
+    either buffer, wholly or in part, is refused before anything is written; so are positions that are not integers."""
+    case = step_case(seq_lens=[4, 4], H=2)
+    q, k, v, g, beta, cu, n = op_args(case)
+    rows, size = 3, la_ops.gated_delta_product_open_chunk_size(case.H)
+    store = torch.zeros(rows * size + 64, dtype=torch.uint8, device="cuda")
+    chunk = store[: rows * size].view(rows, size)
+    pool = torch.randn(rows, case.HO, case.V, case.K, device="cuda")
+    held = pool.clone(), store.clone()
+    indices = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    positions = torch.zeros(2, dtype=torch.int64, device="cuda")
+    kw = dict(initial_state=pool, state_indices=indices, open_chunk=chunk, positions=positions, batch_invariant=True, call_invariant=True)
+
+    def inside(t, row=2, at=4096):
+        return chunk[row, at : at + t.numel() * t.element_size()].view(t.dtype).view(t.shape)
+
+    operands = dict(q=q, k=k, v=v, g=g, beta=beta, cu_seqlens=cu)
+    for name, t in operands.items():
+        args = {**operands, name: inside(t)}
+        with pytest.raises(ValueError, match=f"open_chunk must not alias {name}"):
+            op("gdp")(*args.values(), n, **kw)
+    for name, t in (("state_indices", indices), ("positions", positions)):
+        with pytest.raises(ValueError, match=f"open_chunk must not alias {name}"):
+            op("gdp")(q, k, v, g, beta, cu, n, **{**kw, name: inside(t)})
+    across = store[rows * size - 4 : rows * size + 4].view(torch.int32)
+    with pytest.raises(ValueError, match="open_chunk must not alias positions"):
+        op("gdp")(q, k, v, g, beta, cu, n, **{**kw, "positions": across})
+    in_pool = pool[2, 0, 0, : g.numel()].view(g.shape)
+    with pytest.raises(ValueError, match="initial_state must not alias g"):
+        op("gdp")(q, k, v, in_pool, beta, cu, n, **kw)
+    with pytest.raises(ValueError, match="open_chunk must not alias initial_state"):
+        op("gdp")(q, k, v, g, beta, cu, n, **{**kw, "initial_state": inside(pool)})
+    with pytest.raises(TypeError, match="positions must be integers"):
+        op("gdp")(q, k, v, g, beta, cu, n, **{**kw, "positions": [0.5, 0.0]})
+    assert_bitwise("pool after the refusals", pool, held[0])
+    assert_bitwise("open_chunk after the refusals", store, held[1])
+    behind = store[rows * size : rows * size + 16].view(torch.int64)
+    o = op("gdp")(q, k, v, g, beta, cu, n, **{**kw, "positions": behind})[0]
+    assert torch.isfinite(o.float()).all(), "positions that end where the buffer starts are accepted"
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_open_chunk_declines_by_name(backend):
     """``open_chunk`` outside what ``gdp_step_frost`` serves is declined by name and the slot is not written: without
     ``call_invariant`` (both engines), over a state pool that is not fp32, with operands that are not a slot's, and for

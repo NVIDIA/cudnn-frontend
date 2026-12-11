@@ -535,7 +535,8 @@ def run_gdp_fwd(
         if tensor is not None and tensor.device != device:
             raise ValueError(f"gated_delta_product: {tensor_name} must be on q's device ({device}); got {tensor.device}")
     if open_chunk is not None:
-        check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, n, use_qk_l2norm_in_kernel)
+        others = (("cu_seqlens", cu_seqlens), ("a_log", a_log), ("dt_bias", dt_bias))
+        check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, n, use_qk_l2norm_in_kernel, others)
     state0 = initial_state if initial_state is not None else None
     state_out_dtype = state0.dtype if state0 is not None else torch.float32
     composed_rows = check_composed_summaries(
@@ -1804,7 +1805,8 @@ def gated_delta_product(
             the new position.  The outputs, the pool row and the slot's live bytes are those one call over the whole
             sequence gives, however the sequence is cut into calls.  The kernels read and write the slots on the device: the call's
             launches follow from its shapes alone, so it can be captured in a CUDA graph and replayed at other
-            positions.  Requires ``state_indices`` and ``positions``; the pool is always written.  A call holds 1 to
+            positions.  Requires ``state_indices`` and ``positions``; the pool is always written, and neither it nor
+            the buffer may share bytes with another operand of the call (``ValueError``).  A call holds 1 to
             4096 sequences and a sequence over a slot at most 8192 tokens; q and k are normalized by the caller
             (``use_qk_l2norm_in_kernel=False``).
         positions: with ``open_chunk``, the tokens each sequence has consumed before this call: ``[N]`` integers.  A
