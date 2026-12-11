@@ -33,7 +33,7 @@ def _two_flavor_row(**over):
     shipped row (test_two_flavor_policy_retains_the_historical_geometry); ``over`` varies one field."""
     row = dataclasses.replace(
         _caps(),
-        tile_ms_by_d_shape=((_D128, frozenset({64, 128})), ((192, 128), frozenset({64, 128}))),
+        tile_ms_by_d_shape=((_D128, frozenset({64, 128})), ((192, 128), frozenset({64, 128})), ((256, 256), frozenset({64, 128}))),
         tile_ns_by_d_shape=((_D128, frozenset({64, 128})), ((192, 128), frozenset({64, 96}))),
     )
     return dataclasses.replace(row, **over)
@@ -344,9 +344,12 @@ def test_effective_tiles_read_the_selected_flavor():
     bare = dataclasses.replace(shipped, tile_ms_by_d_shape=(), tile_ns_by_d_shape=())
     for read in (engines.effective_tile_ms, engines.effective_tile_ns):
         assert read(row, _facts(128)) == read(row, _facts((120, 72))) == frozenset({64, 128})
-        assert read(row, _facts(512)) == read(row, _facts((264, 504))) == read(row, _facts(256)) == read(row, _facts(64)) == frozenset({64})
+        assert read(row, _facts(512)) == read(row, _facts((264, 504))) == read(row, _facts(64)) == frozenset({64})
         assert read(shipped, _facts(128)) == frozenset({64, 128}), "the shipped row offers 128 at (128, 128)"
         assert read(bare, _facts(512)) == read(bare, _facts(128)) == frozenset({64}), "() reads the row-wide domain"
+    # (256, 256): the multi-Q geometry's 128-row tile beside the D512 body's 64, both at 64 keys.
+    assert engines.effective_tile_ms(row, _facts(256)) == frozenset({64, 128})
+    assert engines.effective_tile_ns(row, _facts(256)) == frozenset({64})
 
 
 @pytest.mark.parametrize(
@@ -358,10 +361,11 @@ def test_effective_tiles_read_the_selected_flavor():
         ((120, 72), (128, 128), "SM90's 128 x 128 tile (the D128 template) serves exact (128, 128) head dims; graph has D_QK=120/D_V=72"),
         (512, (64, 64), None),
         (512, (128, 128), "requested tile_m=128 is outside this engine's domain [64]"),
-        (256, (128, 128), "requested tile_m=128 is outside this engine's domain [64]"),
+        (256, (128, 64), None),
+        (256, (128, 128), "SM90's D256 multi-Q template runs a 128 x 64 tile; requested tile_m=128/tile_n=128"),
         ((264, 504), (128, 128), "requested tile_m=128 is outside this engine's domain [64]"),
     ],
-    ids=["d128-128", "d128-64", "d128-mixed", "d120x72-128", "d512-own", "d512-pins-128", "d256-pins-128", "envelope-pins-128"],
+    ids=["d128-128", "d128-64", "d128-mixed", "d120x72-128", "d512-own", "d512-pins-128", "d256-multi-q", "d256-pins-128", "envelope-pins-128"],
 )
 def test_tile_knobs_are_judged_per_flavor(d, tile, why):
     """mismatch() judges a pinned tile against the SELECTED d-shape's domain: (128, 128) admits both
@@ -501,8 +505,8 @@ def test_pick_flavor_without_features_takes_d128_at_exactly_128():
     assert {c.pick_flavor(*pair) for pair in pairs} == {c.D512_FLAVOR}
     assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == c.D128_FLAVOR} == {(128, 128)}
     assert c.pick_flavor(520, 512, c.FLAVORS) == c.D512_FLAVOR, "total: head_dims_mismatch, not the picker, declines it"
-    for flavor in c.FLAVOR_EXACT:
-        assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == flavor} == {flavor}
+    for flavor in (c.D192_128_FLAVOR, c.D192_FLAVOR, c.D256_FLAVOR):
+        assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == flavor} == {flavor}, flavor
     assert set(c.FLAVOR_TILES) == set(c.FLAVORS) and c.FLAVORS[-1] == c.D512_FLAVOR
 
 
@@ -1137,7 +1141,8 @@ def _function(tree, name):
 def test_q_release_follows_the_one_release_rule():
     """Q EMPTY is arrived at exactly the sites the one-release rule names: the one-tile-per-CTA epilogue, and under
     release_q the first tile (one KV tile) and the steady step at its last kv_step, each right after the wait that retires
-    the item's last QK. A missing site hangs the producer, an extra one releases Q twice."""
+    the item's last QK; with O staged in Q (``o_in_q``) the persistent epilogue instead, once its O store has read Q. A
+    missing site hangs the producer, an extra one releases Q twice."""
     import ast
 
     sites = {}
@@ -1150,7 +1155,7 @@ def test_q_release_follows_the_one_release_rule():
             )
             if n:
                 sites[fn.name] = n
-    assert sites == {"epilogue": 1, "overlap_first_tile": 1, "overlap_kv_step": 1}, sites
+    assert sites == {"epilogue": 2, "overlap_first_tile": 1, "overlap_kv_step": 1}, sites
 
 
 @pytest.mark.host_only(80)
@@ -1184,7 +1189,8 @@ def test_deferred_store_wait_sits_outside_the_row_guard():
     item's store may still read it. compute_persistent repeats the wait before the CTA exits. The epilogue's order is
     pinned too: the wait, then the persistent-only named barrier that holds warps 1 to 3 until it returns, then
     stmatrix; without that barrier, or with the wait below stmatrix, warps overwrite the half the previous store still
-    reads."""
+    reads. With O staged in Q the persistent epilogue waits once more, after its store and before it releases Q.
+    """
     import ast
 
     tree = _kernel_ast()
@@ -1198,7 +1204,7 @@ def test_deferred_store_wait_sits_outside_the_row_guard():
                 out.append(ast.unparse(node.test))
         return out
 
-    for name, deferred_count in (("epilogue", 1), ("compute_persistent", 1)):
+    for name, deferred_count in (("epilogue", 2), ("compute_persistent", 1)):
         fn = _function(tree, name)
         waits = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and ast.unparse(n.func) == "tma_store_wait"]
         deferred = [w for w in waits if not any("elect_sync" in g for g in guards(w))]
@@ -1207,11 +1213,16 @@ def test_deferred_store_wait_sits_outside_the_row_guard():
             assert not any("row_base" in g or "q_output_limit" in g for g in guards(w)), (name, guards(w))
             assert any("local_tid < cute.arch.WARP_SIZE" in g for g in guards(w)), (name, guards(w))
     calls = [n for n in ast.walk(_function(tree, "epilogue")) if isinstance(n, ast.Call)]
-    waits = [c for c in calls if ast.unparse(c.func) == "tma_store_wait" and not any("elect_sync" in g for g in guards(c))]
+    waits = [c for c in calls if ast.unparse(c.func) == "tma_store_wait" and "cutlass.const_expr(persistent)" in guards(c)]
     held = [c for c in calls if ast.unparse(c.func) == "warpgroup_barrier_sync" and "cutlass.const_expr(persistent)" in guards(c)]
     stmatrix = [c for c in calls if ast.unparse(c.func) == "store_fragment"]
     assert len(waits) == 1 and len(held) == 2 and len(stmatrix) == 1, ([w.lineno for w in waits], [b.lineno for b in held], [s.lineno for s in stmatrix])
     assert all(waits[0].lineno < b.lineno < stmatrix[0].lineno for b in held), "the deferred wait, then the barrier that holds warps 1 to 3, then stmatrix"
+    in_q = [c for c in calls if any("o_in_q" in g for g in guards(c))]
+    in_q_wait = [c for c in in_q if ast.unparse(c.func) == "tma_store_wait"]
+    in_q_release = [c for c in in_q if ast.unparse(c.func).startswith("bars.mb_tma_q_empty")]
+    assert len(in_q_wait) == 1 and len(in_q_release) == 1, [c.lineno for c in in_q]
+    assert stmatrix[0].lineno < in_q_wait[0].lineno < in_q_release[0].lineno, "with O in Q: stmatrix, the store's wait, then Q's release"
 
 
 def test_persistent_record_requires_every_item_to_have_kv_work():

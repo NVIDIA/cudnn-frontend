@@ -181,6 +181,7 @@ from cudnn.sdpa.fwd.config_sm120 import (
     D512_FLAVOR as _SM120_D512_FLAVOR,
     D576_FLAVOR as _SM120_D576_FLAVOR,
     WIDE_F16_FLAVORS as _SM120_WIDE_F16_FLAVORS,
+    THD_PACK_GQA_SHAPES as _SM120_THD_PACK_GQA_SHAPES,
     DECODE_Q_TILES as _SM120_DECODE_Q_TILES,
     decode_kv_stage as _sm120_decode_kv_stage,
     head_tiles as _sm120_head_tiles,
@@ -4820,7 +4821,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.paged
             and not self.thd
             and not self._low_bit_kv
-            and (0 < decode_rows <= 8 or fp8_d64_decode or (not self._fp8 and d128_live_columns(self.s_q_max, decode_pack, self._device_cc)))
+            and (0 < decode_rows <= 8 or fp8_d64_decode or d128_live_columns(self.s_q_max, decode_pack, self._device_cc))
             and (
                 (not self._fp8 and params.dtype_o in (-1, params.dtype_qkv))
                 or (
@@ -4845,7 +4846,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.score_max_desc is None
             and self.score_sum_exp_desc is None
         ):
-            live = 8 if self._fp8 else d128_live_columns(self.s_q_max, decode_pack, self._device_cc)
+            live = 8 if fp8_d64_decode else d128_live_columns(self.s_q_max, decode_pack, self._device_cc) or 8
             params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live)
         return params
 
@@ -6363,12 +6364,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 self._mixed_fp8_kv
                 and (
                     not self.batch_invariant
-                    or self.flavor != _SM90_D512_FLAVOR
+                    or self.flavor not in (_SM90_D512_FLAVOR, _SM90_D128_FLAVOR)
                     or max(d_qk, d_v) > 128
                     or (self.paged and self.paged_page_size < 8)
                     or self.bias_desc is not None
                 ),
-                "FP8 K/V outside the batch-invariant 64/64 placement at head dims up to 128 (paged: pages of at least 8)",
+                "FP8 K/V outside the batch-invariant class at head dims up to 128 (paged: pages of at least 8)",
             ),
             (
                 self._nvfp4_kv
@@ -7360,8 +7361,8 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             )
         if self.pack_gqa:
             self._not_implemented_error_if(
-                self.thd,
-                "PackGQA is dense-only (THD/ragged runs unpacked)",
+                self.thd and (self._fp8 or (int(d_q), int(d_v)) not in _SM120_THD_PACK_GQA_SHAPES),
+                f"SM120 THD PackGQA serves FP16/BF16 head dims {sorted(_SM120_THD_PACK_GQA_SHAPES)} (other THD graphs run unpacked)",
             )
             # Every SM120 template packs any GQA ratio up to the tile, tile_q % G != 0 included.
             # Wide half templates also split a larger group into tile-sized subgroups.

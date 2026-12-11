@@ -31,6 +31,8 @@ GENERAL_HEAD_TILE_MAX = 256
 SUPPORTED_HEAD_TILE_MAX = 576
 GENERAL_HEAD_TILES = tuple(range(SUPPORTED_HEAD_TILE_MIN, GENERAL_HEAD_TILE_MAX + 1, HEAD_TILE_GRANULE))
 PAGED_D_SHAPES = frozenset((q, v) for q in GENERAL_HEAD_TILES for v in GENERAL_HEAD_TILES) | {(512, 512), (576, 512)}
+# THD queries pack GQA on the general half tile at these widths.
+THD_PACK_GQA_SHAPES = frozenset({(64, 64), (128, 128)})
 
 
 def paged_head_dims_supported(d_qk: int, d_v: int, *, d512: bool = False, d576: bool = False) -> bool:
@@ -428,5 +430,3 @@ def validate_params(
             raise ValueError("SM120 SDPA: thd_varlen requires seq_kv_lens_present (the THD metadata tensor)")
         if params.seq_q_lens_present:
             raise ValueError("SM120 SDPA: seq_q_lens_present is dense-only (THD carries per-sequence Q lengths via cu_seqlens)")
-    if params.pack_gqa and params.thd_varlen:
-        raise ValueError("SM120 SDPA: pack_gqa is not supported with thd_varlen")
