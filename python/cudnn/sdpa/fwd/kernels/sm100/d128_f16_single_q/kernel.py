@@ -383,7 +383,8 @@ _E2E_ENABLED = (
 # correction warps merge finished chunks into a register accumulator (_bi_merge). The exp2 form is the class's, the same in
 # every rendering (masked or interior tile, window or not, cc 10.0 or 10.3).
 BI = bool(getattr(CFG, "BI", 0))
-BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))
+# 0 is the prefill-optimized class: one chunk over every key tile, so no tile index ever starts another.
+BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0)) or (1 << 30)
 if BI:
     _E2E_ENABLED = bool(CFG.BI_E2E)
 # The class's quadrant placement (BI and QUAD, batch_invariant_quad.py): the live rows sit in all four lane quadrants as

@@ -745,6 +745,21 @@ instead of running a non-invariant plan. The class and its proofs are described 
 [the SM90 support page](../../python/cudnn/sdpa/frost/support/sm90.md#batch-invariant-class) and
 [determinism](determinism.md#sm90-batch-invariant-sdpa-forward).
 
+#### Batch-invariant classes (SM100 / SM103)
+
+The `batch_invariant` attribute of `sdpa` picks the class and also requests the note:
+
+```python
+o, stats = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask_bottom_right=True,
+                  batch_invariant="prefill_optimized")  # or "decode_optimized" (the default, same as True or the note alone)
+```
+
+`decode_optimized` folds each row in absolute 512-key chunks, so a decode step can split a long cache across CTAs.
+`prefill_optimized` folds every key tile of a row in one pass with no KV split, which lets the prefill bodies keep O on
+chip; it suits prefill-only workloads (diffusion LMs, scoring). Rows of at most 512 keys store the same bits in both
+classes, longer rows do not. The classes, their engines and limits are in
+[the SM100 support page](../../python/cudnn/sdpa/frost/support/sm100.md#batch-invariant-class).
+
 ### SDPA FP16/BF16 Backward
 
 This operation computes gradient tensors for scaled dot product attention (SDPA) using the FlashAttention-2 algorithm as described in the paper [FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning](https://arxiv.org/abs/2307.08691). You are required to pass the stats tensor from the forward operation to the backward operation as input.
@@ -1007,7 +1022,11 @@ aten contract cannot express:
   (`max_pages * page_size`). Forward only.
 - **batch invariance** — `batch_invariant=True` selects plans with the
   `BATCH_INVARIANT` numerical note (a sequence's bytes do not depend on the
-  rest of the batch); the call raises when no plan has it.
+  rest of the batch); the call raises when no plan has it. On SM100 / SM103,
+  `batch_invariant="prefill_optimized"` selects the prefill-optimized class
+  (no KV split; faster prefill, slower long-cache decode) and
+  `"decode_optimized"` the default class. The two classes store different bits
+  for rows past 512 keys, so a deployment uses one of them.
 
 The ops build cuDNN pygraph `sdpa` / `sdpa_backward` nodes; the engine Router
 picks the best serving plan (FROST OSS kernels or cuDNN-backend engines) per
