@@ -23,7 +23,7 @@ One row, for ``HK`` key heads, ``HV`` value heads and ``HO = max(H, HV)`` output
 Token ``t`` of the open block is row ``t`` of each table.  A head's step region::
 
     int64 position   tokens this head's region holds (the header's count once a call is done)
-    int64 reserved
+    int64 claim      the sequence of the last one-token call that took the head (shows a second sequence on the slot)
     log   [64]       fp32 log2 gate of each open token
     beta  [192]      fp32 beta of each open row
     state_bf [16, 64, 8]  io dtype, the state at the start of the open chunk, rounded, by blocks of 8 columns
@@ -51,6 +51,7 @@ FORMAT_VERSION = 2
 FORMAT_STEP = 1 << 52  # set by a plan that keeps the step regions
 CHUNK_ROWS = 64
 STEP_POSITION = 0
+STEP_CLAIM = 8
 STEP_LOG = 16
 STEP_BETA = STEP_LOG + BLOCK_TOKENS * 4
 STEP_STATE_BF = STEP_BETA + BLOCK_TOKENS * STEPS * 4

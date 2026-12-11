@@ -601,6 +601,7 @@ class CompiledGdn:
                 ("oc_cu", off_cu, "int32", (PHASES, B + 1)),
                 ("oc_plan", off_plan, "int64", (PHASES, B, SEQ_PLAN_FIELDS)),
                 ("oc_rows", layout.add(B * 4), "int32", (B,)),
+                ("oc_good", layout.add(B * 4), "int32", (B,)),
                 ("oc_enable", off_enable, "int32", (PHASES, 4)),
             ]
             for phase, (name, held) in enumerate(zip(("slot", "whole", "tail"), self.phase_tokens)):
@@ -968,6 +969,7 @@ class CompiledGdn:
             cu_out=region["oc_cu"],
             plan=region["oc_plan"],
             rows=region["oc_rows"],
+            good=region["oc_good"],
             enable=region["oc_enable"],
             gate_slot=region["oc_gate_slot"],
             beta_slot=region["oc_beta_slot"],

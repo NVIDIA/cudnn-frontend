@@ -16,9 +16,11 @@ to three sequences of the ``call_invariant`` forward, each from the state pool r
 ``enter`` runs in front of the forwards: it checks each position against the slot's header, appends the call's rows
 that the open block takes to the slot, writes the three phases' token counts (``cu``), sequence plans and pool rows,
 packs the gates and betas each phase reads and leaves each phase's token count as the word that enables its forward.
-A sequence whose position, slot or token range is refused gets no tokens in any phase.  ``leave`` runs behind them: it
-stores the tokens behind the new last boundary in the slot, writes the header and fills the O rows of a refused sequence
-with NaN.  The fill kernel of ``gdp_step_f16.py`` then brings the heads' step regions to the header's position.
+A sequence whose position, slot or token range is refused, or whose slot another sequence of the call names too, gets
+no tokens in any phase; ``enter`` leaves each sequence's verdict in the workspace.  ``leave`` runs behind them and goes
+by that verdict (its thread blocks rewrite the headers, so it cannot check them again): it stores the tokens behind the
+new last boundary in the slot, writes the header and fills the O rows of a refused sequence with NaN.  The fill kernel
+of ``gdp_step_f16.py`` then brings the heads' step regions to the header's position.
 
 A call with at most half as many sequences as the device has multiprocessors launches several thread blocks per
 sequence, which share its rows in stripes (``shares``).
@@ -48,18 +50,49 @@ USE_PDL = graph_pdl_default()
 BLOCK = 1024
 WARPS = BLOCK // 32
 MAX_SEQS = MAX_SEQUENCES  # the packed starts of the three phases are kept in shared memory
+TABLE = 2 * MAX_SEQS  # buckets of the table that finds a slot two sequences name
 PHASES = 3
 PHASE_SLOT, PHASE_WHOLE, PHASE_TAIL = 0, 1, 2
 
 open_chunk_cache = {}
 
 
+def claim_bucket(address, sequence):
+    """The table word at the shared-memory ``address``, which becomes ``sequence`` when it held 0: what it held."""
+    return nvvm.inline_ptx("atom.shared.cas.b32 $0, [$1], $2, $3;", write_only_types=[cutlass.Int32], read_only_args=[address, cutlass.Int32(0), sequence])
+
+
 @cute.jit
-def sequence_facts(b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total):
+def find_twice(lane, lo, hi, sKey, sTable, sTwice):
+    """``sTwice[seq]`` = 1 for every sequence of this warp's share whose slot another sequence of the call names too (the
+    other one's as well), by one bucket of ``sTable`` per slot; every warp of the thread block calls it, between two
+    of the block's barriers."""
+    table = cutlass.Int32(sTable.data_ptr().toint())
+    for seq in cutlass.range(lo + lane, hi, 32, unroll=1):
+        key = sKey[seq]
+        bucket = (key ^ (key >> cutlass.Int32(13)) ^ (key >> cutlass.Int32(26))) & cutlass.Int32(TABLE - 1)
+        # a sequence outside the pool is refused for that and claims nothing
+        pending = cutlass.Int32(1) if key >= cutlass.Int32(0) else cutlass.Int32(0)
+        while pending != cutlass.Int32(0):
+            held = claim_bucket(table + bucket * cutlass.Int32(4), seq + cutlass.Int32(1))
+            if held == cutlass.Int32(0):
+                pending = cutlass.Int32(0)
+            else:
+                if sKey[held - cutlass.Int32(1)] == key:
+                    sTwice[seq] = cutlass.Int32(1)
+                    sTwice[held - cutlass.Int32(1)] = cutlass.Int32(1)
+                    pending = cutlass.Int32(0)
+                else:
+                    bucket = (bucket + cutlass.Int32(1)) & cutlass.Int32(TABLE - 1)
+
+
+@cute.jit
+def sequence_facts(b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total, twice):
     """Sequence ``b`` of the call: ``(good, slot_ok, row, position, first, length, opened, n_slot, appended, n_whole,
     n_tail)``.  ``row`` is the pool row (0 when ``state_indices[b]`` is outside the pool), ``first`` the sequence's first
     token in the call, ``n_slot`` / ``n_whole`` / ``n_tail`` the tokens of its three phases and ``appended`` the tokens
-    of the call that the open block takes.  ``total`` is the call's token count: a sequence outside it is refused."""
+    of the call that the open block takes.  ``total`` is the call's token count: a sequence outside it is refused, and
+    so is one whose slot is named twice (``twice`` nonzero, :func:`find_twice`)."""
     position = cutlass.Int64(mPos[b])
     first = cutlass.Int32(mCu[b])
     length = cutlass.Int32(mCu[b + cutlass.Int32(1)]) - first
@@ -72,7 +105,7 @@ def sequence_facts(b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tok
     in_call = (first >= cutlass.Int32(0)) and (length >= cutlass.Int32(0)) and (first + length <= total)
     in_range = in_call and (position >= cutlass.Int64(0)) and (position + cutlass.Int64(length) <= cutlass.Int64(max_tokens))
     matches = (position == cutlass.Int64(0)) or ((held == position) and (held_format == word))
-    good = slot_ok and in_range and matches
+    good = slot_ok and in_range and matches and (twice == cutlass.Int32(0))
     opened = cutlass.Int32(position & cutlass.Int64(BLOCK_TOKENS - 1))
     tokens = opened + length
     use_slot = good and (length > cutlass.Int32(0)) and ((opened > cutlass.Int32(0)) or (tokens < cutlass.Int32(BLOCK_TOKENS)))
@@ -213,6 +246,7 @@ def frost_gdp_open_chunk_enter(
     mCuOut: cute.Tensor,
     mPlan: cute.Tensor,
     mRows: cute.Tensor,
+    mGood: cute.Tensor,
     mEnable: cute.Tensor,
     mGateSlot: cute.Tensor,
     mBetaSlot: cute.Tensor,
@@ -237,6 +271,7 @@ def frost_gdp_open_chunk_enter(
     total = cutlass.Int32(mG.shape[0])
     io_bytes = cutlass.const_expr(mK.element_type.width // 8)
     sStart = cutlass.Array(cutlass.Int32, PHASES * MAX_SEQS, space=cutlass.AddressSpace.smem, alignment=16)
+    sTwice = cutlass.Array(cutlass.Int32, MAX_SEQS, space=cutlass.AddressSpace.smem, alignment=16)
 
     # ---- every warp scans its share of the sequences; CTA 0 also writes the tables the forwards read ----
     sTotal = cutlass.Array(cutlass.Int32, PHASES * WARPS, space=cutlass.AddressSpace.smem, alignment=16)
@@ -246,6 +281,18 @@ def frost_gdp_open_chunk_enter(
     hi = lo + share
     hi = hi if hi < n_seqs else n_seqs
     writes = bidx == cutlass.Int32(0)
+    sKey = cutlass.Array(cutlass.Int32, MAX_SEQS, space=cutlass.AddressSpace.smem, alignment=16)
+    sTable = cutlass.Array(cutlass.Int32, TABLE, space=cutlass.AddressSpace.smem, alignment=16)
+    for bucket in cutlass.range(tidx, TABLE, BLOCK, unroll=1):
+        sTable[bucket] = cutlass.Int32(0)
+    for seq in cutlass.range(lo + lane, hi, 32, unroll=1):
+        named = cutlass.Int64(mIdx[seq])
+        inside = (named >= cutlass.Int64(0)) and (named < cutlass.Int64(n_pool))
+        sKey[seq] = named.to(cutlass.Int32) if inside else cutlass.Int32(-1)
+        sTwice[seq] = cutlass.Int32(0)
+    nvvm.barrier_cta_sync()
+    find_twice(lane, lo, hi, sKey, sTable, sTwice)
+    nvvm.barrier_cta_sync()
     carry_slot = cutlass.Int32(0)
     carry_whole = cutlass.Int32(0)
     carry_tail = cutlass.Int32(0)
@@ -253,8 +300,9 @@ def frost_gdp_open_chunk_enter(
         b = b0 + lane
         live = b < hi
         at = b if live else cutlass.Int32(0)
+        twice = sTwice[at]
         good, slot_ok, row, position, first, length, opened, n_slot, appended, n_whole, n_tail = sequence_facts(
-            at, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total
+            at, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total, twice
         )
         count_slot = n_slot if live else cutlass.Int32(0)
         count_whole = n_whole if live else cutlass.Int32(0)
@@ -268,6 +316,7 @@ def frost_gdp_open_chunk_enter(
             sStart[PHASE_TAIL * MAX_SEQS + b] = carry_tail + incl_tail - count_tail
             if writes:
                 mRows[b] = row.to(cutlass.Int32)
+                mGood[b] = cutlass.Int32(1) if good else cutlass.Int32(0)
                 slot_elems = row * (row_bytes // cutlass.Int64(io_bytes))
                 one, none = cutlass.Int64(1), cutlass.Int64(0)
                 mPlan[PHASE_SLOT, b, SEQ_PLAN_K] = slot_elems
@@ -332,7 +381,7 @@ def frost_gdp_open_chunk_enter(
     b, at, step_items = shares(tidx, bidx, num_ctas, n_seqs)
     while b < n_seqs:
         good, slot_ok, row, position, first, length, opened, n_slot, appended, n_whole, n_tail = sequence_facts(
-            b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total
+            b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total, sTwice[b]
         )
         copy_tokens(at, step_items, geometry, mK, mV, mG, mBeta, mSlotK, mSlotV, mSlotBeta, mSlotG, row, row_bytes, appended, first, opened)
         start = sStart[PHASE_SLOT * MAX_SEQS + b]
@@ -377,6 +426,7 @@ def frost_gdp_open_chunk_leave(
     mSlotV: cute.Tensor,
     mSlotBeta: cute.Tensor,
     mSlotG: cute.Tensor,
+    mGood: cute.Tensor,
     mO: cute.Tensor,
     row_bytes: cutlass.Int64,
     n_pool: cutlass.Int32,
@@ -396,9 +446,11 @@ def frost_gdp_open_chunk_leave(
     row_elems = cutlass.const_expr(heads_o * d_v)
     b, at, step_items = shares(tidx, bidx, num_ctas, n_seqs)
     while b < n_seqs:
-        good, slot_ok, row, position, first, length, opened, n_slot, appended, n_whole, n_tail = sequence_facts(
-            b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total
+        seen, slot_ok, row, position, first, length, opened, n_slot, appended, n_whole, n_tail = sequence_facts(
+            b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total, cutlass.Int32(0)
         )
+        # enter's verdict: another thread block of this launch may have rewritten the header by now
+        good = cutlass.Int32(mGood[b]) != cutlass.Int32(0)
         nvvm.barrier_cta_sync()
         tokens = opened + length
         left = tokens & cutlass.Int32(BLOCK_TOKENS - 1)
@@ -472,6 +524,7 @@ def enter_host(
     mCuOut: cute.Tensor,
     mPlan: cute.Tensor,
     mRows: cute.Tensor,
+    mGood: cute.Tensor,
     mEnable: cute.Tensor,
     mGateSlot: cute.Tensor,
     mBetaSlot: cute.Tensor,
@@ -505,6 +558,7 @@ def enter_host(
         mCuOut,
         mPlan,
         mRows,
+        mGood,
         mEnable,
         mGateSlot,
         mBetaSlot,
@@ -534,6 +588,7 @@ def leave_host(
     mSlotV: cute.Tensor,
     mSlotBeta: cute.Tensor,
     mSlotG: cute.Tensor,
+    mGood: cute.Tensor,
     mO: cute.Tensor,
     row_units: cutlass.Int32,
     n_pool: cutlass.Int32,
@@ -559,6 +614,7 @@ def leave_host(
         mSlotV,
         mSlotBeta,
         mSlotG,
+        mGood,
         mO,
         cutlass.Int64(row_units) * cutlass.Int64(16),
         n_pool,
@@ -599,6 +655,7 @@ ENTER_BUFFERS = (
     "cu_out",
     "plan",
     "rows",
+    "good",
     "enable",
     "gate_slot",
     "beta_slot",
@@ -607,7 +664,7 @@ ENTER_BUFFERS = (
     "gate_tail",
     "beta_tail",
 )
-LEAVE_BUFFERS = ENTER_BUFFERS[:12] + ("o",)
+LEAVE_BUFFERS = ENTER_BUFFERS[:12] + ("good", "o")
 
 
 def build_open_chunk(buffers, *, device, stream):

@@ -17,6 +17,10 @@ region holds, with every product an ``mma.sync`` m16n8k16 chain with fp32 accumu
 
 The step kernel guards the position, records the token's rows in the slot, writes ``O`` and the header; it runs a
 sequence's tokens in order, so a call of ``N`` tokens over ``N`` sequences is served whatever its ``cu_seqlens`` holds.
+A slot that two sequences of the call name is refused in both, like a wrong position.  In a call of up to ``SCAN_SEQS``
+sequences every warp compares the call's slots with its own in front of the guard.  In a larger call thread 0 of every
+thread block, behind the block's stores, exchanges its sequence's number into the head's region; the later of two
+finds the other's number there, writes NaN over both sequences' rows of the head and marks the slot invalid.
 
 The fill kernel brings a head's region to the header's position from the rows a call of several tokens left in the slot,
 one 64-row chunk of the open block per pass and with the step's bytes: two warps form ``-M`` of the chunk's rows and
@@ -48,6 +52,7 @@ from ..common.gdp_slot import (
     KEY_DIM,
     STEP_BETA,
     STEP_BYTES,
+    STEP_CLAIM,
     STEP_FACTOR,
     STEP_LOG,
     STEP_POSITION,
@@ -71,6 +76,8 @@ I32, I64, F32, BF16 = cutlass.Int32, cutlass.Int64, cutlass.Float32, cutlass.BFl
 FULL = 0xFFFFFFFF
 M10, M20, M21 = 0, 1, 2
 SOLVE_BARRIER = 1  # the two warps that form -M and solve the factor
+SCAN_LOADS = 8  # slots of the call that a thread compares with its own
+SCAN_SEQS = 32 * SCAN_LOADS  # sequences of a call whose slots every warp compares with its own
 
 
 @dataclass(frozen=True)
@@ -121,6 +128,11 @@ def stg_u16(addr, word):
 
 def stg_b64(addr, value):
     stg("b64", addr, value)
+
+
+def exchange(addr, value):
+    """The 64-bit word at ``addr`` exchanged for ``value``: what it held."""
+    return nvvm.inline_ptx("atom.global.exch.b64 $0, [$1], $2;", write_only_types=[I64], read_only_args=[addr, value])
 
 
 def stage16(dst, base, offset, size):
@@ -1009,6 +1021,21 @@ def frost_gdp_fill(
 frost_gdp_fill.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 
 
+@cute.jit
+def refuse_rows(mO, mCu, b, head, nan):
+    """NaN in ``head``'s rows of ``O`` for sequence ``b``, written by the calling thread; nothing where the sequence lies
+    outside the call."""
+    first = I32(mCu[b])
+    length = I32(mCu[b + I32(1)]) - first
+    if (first >= I32(0)) and (length > I32(0)) and (first + length <= I32(mO.shape[0])):
+        a_rows = mO.iterator.toint() + (I64(first) * I64(mO.stride[0]) + I64(head) * I64(mO.stride[1])) * I64(2)
+        bits = fp32_to_fp16(nan, nan, dtype=BF16)
+        for refused in cutlass.range(length, unroll=1):
+            a_row = a_rows + I64(refused) * I64(mO.stride[0]) * I64(2)
+            for pair in cutlass.range_constexpr(VALUE_DIM // 2):
+                stg("b32", a_row, bits, pair * 4)
+
+
 @cute.kernel
 def frost_gdp_step(
     log_gate: cutlass.Constexpr[bool],
@@ -1051,7 +1078,21 @@ def frost_gdp_step(
     zero = opaque_f32_zero()
 
     slot = I64(mIdx[b])
+    # a call of up to SCAN_SEQS sequences: the call's slots are read here, in front of the first use of this one
+    n_seqs = I32(mIdx.shape[0])
+    lane = tidx % 32
+    few = n_seqs <= SCAN_LOADS
+    others, named = [], []
+    for u in cutlass.range_constexpr(SCAN_LOADS):
+        others.append(I32(u) if few else lane + I32(32 * u))
+        named.append(I64(mIdx[cutlass.min(others[u], n_seqs - I32(1))]))
     slot_ok = (slot >= I64(0)) and (slot < I64(n_pool))
+    twice = I32(0)
+    for u in cutlass.range_constexpr(SCAN_LOADS):
+        twice = I32(1) if (named[u] == slot) and (others[u] != b) and (others[u] < n_seqs) else twice
+    # a thread reads every slot of up to SCAN_LOADS sequences itself; above that a warp shares them out and votes
+    if n_seqs > SCAN_LOADS:
+        twice = pick(scan32(twice, lane), 31) if n_seqs <= SCAN_SEQS else I32(0)
     row = slot if slot_ok else I64(0)
     a_row = mHeader.iterator.toint() + row * row_bytes
     a_step = a_row + I64(tables.step) + I64(head) * I64(STEP_BYTES)
@@ -1073,7 +1114,7 @@ def frost_gdp_step(
     in_call = (first >= I32(0)) and (length >= I32(0)) and (first + length <= total)
     in_range = in_call and (position >= I64(0)) and (position + I64(length) <= I64(max_tokens))
     matches = (position == I64(0)) or ((held == position) and (held_format == word))
-    good = slot_ok and in_range and matches
+    good = slot_ok and in_range and matches and (twice == I32(0))
     count = length if good else I32(0)
     start = I32(position & I64(BLOCK_TOKENS - 1))
     if good:
@@ -1139,7 +1180,20 @@ def frost_gdp_step(
         stg_b64(a_step + I64(STEP_POSITION), after)
         if head == 0:
             stg_b64(a_row, after)
-            stg_b64(a_row + I64(8), word)
+            # the other heads' thread blocks read the format word: it changes only with an accepted call
+            if good:
+                stg_b64(a_row + I64(8), word)
+        # a larger call: behind its stores the block leaves its sequence's number, and the later of two on one slot finds the other's
+        if n_seqs > SCAN_SEQS:
+            claimed = exchange(a_step + I64(STEP_CLAIM), I64(b))
+            seen = (claimed >= I64(0)) and (claimed < I64(mIdx.shape[0]))
+            other = I32(claimed) if seen else b
+            if (other != b) and (I64(mIdx[other]) == slot):
+                refuse_rows(mO, mCu, b, head, nan)
+                refuse_rows(mO, mCu, other, head, nan)
+                stg_b64(a_step + I64(STEP_POSITION), I64(INVALID_POSITION))
+                if head == 0:
+                    stg_b64(a_row, I64(INVALID_POSITION))
 
 
 frost_gdp_step.set_name_prefix("cudnn", remove_cutlass_symbol=False)

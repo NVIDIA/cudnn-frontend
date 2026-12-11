@@ -5067,6 +5067,58 @@ def test_gdp_open_chunk_step_largest_call(backend):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("tokens, count", [(1, 3), (1, 12), (1, 300), (5, 3), (5, 300)], ids=["step-3", "step-12", "step-300", "replay-3", "replay-300"])
+def test_gdp_open_chunk_slot_named_twice_is_refused(backend, tokens, count):
+    """Two sequences of one call that name one slot are both refused, in the one-token step (which finds them in three
+    ways, by the call's size) and in a call of several tokens: their rows are NaN and the slot stays invalid until a
+    call at position 0.  The sequences beside them and the slot the call did not name are untouched."""
+    from cudnn.linear_attention.frost.common import gdp_slot
+
+    length, start = 34, 30
+    case = step_case(seq_lens=[length] * count, H=2)
+    state = random_state(case)
+    whole = slot_run(case, state, [[length] * count])
+    want = whole[0].view(count, length, -1)[:, start : start + tokens]
+    slots = new_slots(case, count)
+    slot_run(case, state, [[start] * count], slots=slots)
+    upto = [start + tokens] * count
+    twice = torch.arange(count, dtype=torch.int32, device="cuda")
+    twice[2] = 1
+    o = slot_run(case, None, [upto], slots=slots, start=[start] * count, indices=twice, on_device=True)[0].view(count, tokens, -1)
+    beside = [0, *range(3, count)]
+    assert_bitwise("the sequences beside them", o[beside], want[beside])
+    assert torch.isnan(o[1:3].float()).all(), "two sequences on one slot"
+    assert int(slots[1][1, :8].view(torch.int64)[0]) == gdp_slot.INVALID_POSITION
+    again = slot_run(case, None, [upto], slots=slots, start=[start] * count, on_device=True)[0].view(count, tokens, -1)
+    assert torch.isnan(again[1].float()).all(), "the slot named twice stays invalid"
+    assert_bitwise("the slot the call did not name", again[2], want[2])
+    assert_slot_bitwise("restarted slots", slot_run(case, state, [[length] * count], slots=slots), whole)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_replay_beside_a_busy_stream(backend):
+    """Calls of several tokens at positions inside a block return the one call's bytes while another stream keeps the
+    device busy.  The thread blocks that share a sequence's rows then start far apart, and the last kernel must go by
+    the verdict of the first one, not by a header that one of its own thread blocks has already rewritten."""
+    lengths = [45, 45, 45]
+    case = step_case(seq_lens=lengths, H=2)
+    state = random_state(case)
+    schedule = [[upto] * 3 for upto in range(5, 46, 4)]
+    whole = slot_run(case, state, [lengths])
+    assert_slot_bitwise("an idle device", slot_run(case, state, schedule, on_device=True), whole)
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):
+        a = torch.randn(6000, 6000, device="cuda")
+        product = torch.empty_like(a)
+    for round_ in range(6):
+        with torch.cuda.stream(side):
+            for _ in range(48):
+                torch.mm(a, a, out=product)
+        assert_slot_bitwise(f"busy device, round {round_}", slot_run(case, state, schedule, on_device=True), whole)
+        side.synchronize()
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_open_chunk_declines_by_name(backend):
     """``open_chunk`` outside what ``gdp_step_frost`` serves is declined by name and the slot is not written: without
     ``call_invariant`` (both engines), over a state pool that is not fp32, with operands that are not a slot's, and for

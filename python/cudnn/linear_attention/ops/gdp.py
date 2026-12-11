@@ -1815,8 +1815,9 @@ def gated_delta_product(
             against the count the slot holds; on a mismatch (another sequence's slot, a skipped or repeated call,
             other head counts or dtypes) the sequence's rows of ``O`` are NaN and the slot stays invalid, every later
             call on it returning NaN, until a call at position ``0`` restarts it.  A position on the device that is
-            negative or would take the sequence past 8192 tokens, and a ``state_indices`` entry outside the pool, are
-            refused the same way.  The state row of an invalid slot is unspecified.
+            negative or would take the sequence past 8192 tokens, a ``state_indices`` entry outside the pool, and two
+            sequences of one call that name one slot (both of them) are refused the same way.  The state row of an
+            invalid slot is unspecified.
 
     ``preceding_state_update`` / ``preceding_transition`` (context parallelism) and the fourth output
     ``composed_initial_state`` they add follow :func:`gated_delta_net` as well, and so do ``context`` (the forward
