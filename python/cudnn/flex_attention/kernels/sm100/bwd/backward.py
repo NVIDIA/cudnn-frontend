@@ -1503,7 +1503,7 @@ class FlexAttentionBackwardSm100:
 
                     # Arrive on MMA leader warp
                     with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(dS_cluster_leader_mbar_ptr, Int32(0))
+                        barrier.arrive_cluster_relay(dS_cluster_leader_mbar_ptr)
 
                     dS_cluster_phase ^= 1
 
@@ -2236,7 +2236,7 @@ class FlexAttentionBackwardSm100:
 
                         # 5) dQ = dS @ K
                         pipeline_dS.consumer_wait(consumer_state_dS)
-                        cute.arch.mbarrier_wait(dS_cluster_leader_mbar_ptr, phase=dS_cluster_phase)
+                        barrier.wait_cluster_relay(dS_cluster_leader_mbar_ptr, dS_cluster_phase)
                         mma_dsk_fn()
                         pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)
                         pipeline_dS.consumer_release(consumer_state_dS)
@@ -2317,7 +2317,7 @@ class FlexAttentionBackwardSm100:
 
                         # (5) dQ = dS @ K (cur)
                         pipeline_dS.consumer_wait(consumer_state_dS)
-                        cute.arch.mbarrier_wait(dS_cluster_leader_mbar_ptr, phase=dS_cluster_phase)
+                        barrier.wait_cluster_relay(dS_cluster_leader_mbar_ptr, dS_cluster_phase)
                         mma_dsk_fn()
                         pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)
                         pipeline_dS.consumer_release(consumer_state_dS)
@@ -2354,7 +2354,7 @@ class FlexAttentionBackwardSm100:
 
                     # dQ = dS @ K
                     pipeline_dS.consumer_wait(consumer_state_dS)
-                    cute.arch.mbarrier_wait(dS_cluster_leader_mbar_ptr, phase=dS_cluster_phase)
+                    barrier.wait_cluster_relay(dS_cluster_leader_mbar_ptr, dS_cluster_phase)
                     pipeline_dQ.sync_object_empty.wait(0, producer_phase_dQ)
                     mma_dsk_fn()
                     pipeline_dQ.sync_object_full.arrive(0, pipeline_dQ.producer_mask, cta_group)

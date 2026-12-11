@@ -68,3 +68,58 @@ def arrive_inc(lock_ptr: cute.Pointer, thread_idx: int | Int32, flag_offset: int
     flag_ptr = lock_ptr + flag_offset
     if thread_idx == 0:
         red_release(flag_ptr)
+
+
+@dsl_user_op
+def arrive_cluster_relay(mbar_ptr: cute.Pointer, *, loc=None, ip=None) -> None:
+    """Publish completed local shared memory to the cluster leader CTA's mbarrier.
+
+    Uses a shared-memory-restricted cluster release fence paired with a relaxed
+    cluster-scoped arrival instead of a general release arrival, which PTXAS
+    lowers to a GPU-scoped memory drain on SM100. Do not use this helper for a
+    relay that publishes global-memory writes.
+    """
+    llvm.inline_asm(
+        None,
+        [Int32(mbar_ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip)],
+        """{
+            .reg .b32 leader;
+            mapa.shared::cluster.u32 leader, $0, 0;
+            fence.release.sync_restrict::shared::cta.cluster;
+            mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [leader];
+        }""",
+        "r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def wait_cluster_relay(mbar_ptr: cute.Pointer, phase: int | Int32, *, loc=None, ip=None) -> None:
+    """Wait on a local mbarrier with cluster-scoped acquire semantics.
+
+    Pairs with :func:`arrive_cluster_relay` so the leader CTA acquires the
+    shared-memory state published by both CTAs in the cluster.
+    """
+    llvm.inline_asm(
+        None,
+        [
+            Int32(mbar_ptr.toint(loc=loc, ip=ip)).ir_value(loc=loc, ip=ip),
+            Int32(phase).ir_value(loc=loc, ip=ip),
+        ],
+        """{
+            .reg .pred done;
+        wait_relay:
+            mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 done, [$0], $1;
+            @!done bra wait_relay;
+        }""",
+        "r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
