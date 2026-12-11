@@ -2680,16 +2680,32 @@ def test_fixup_pdl_waits_behind_an_early_releasing_split(ascending):
 _SWAP_PDL_PROBE = """
 import os
 os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "1"
-import torch
 import sys
+import torch
+import cudnn
 import test_sdpa_fwd_bi as t
 
+
+def one_split_swap_plan(g, bi=True):
+    # Build one split swap-AB plan (attention + ordered fixup), so the child compiles and dumps only that plan's kernels.
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    g.check_support()
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    plan = next(i for i, name in enumerate(names) if name.startswith("sdpa_fwd_sm100_bi_swap") and "KV_CHUNK_SPLIT=1" in name)
+    g.select_plan(plan)
+    g.build_plans()
+    return [plan]
+
+
+t._plans = one_split_swap_plan
 dtype, d = torch.bfloat16, 128
 segments = [(r, n - 1, n) for r, n in enumerate(t.LENGTHS)]
 run = t._dense(t._problem(dtype, d), segments, d, dtype, page=int(sys.argv[1]))
 for plan in run.plans:
-    if run.g.get_plan_name_at_index(plan).startswith("sdpa_fwd_sm100_bi_swap"):
-        run.launch(plan)
+    run.launch(plan)
 torch.cuda.synchronize()
 """
 
@@ -2702,30 +2718,34 @@ def test_swap_ab_decode_launches_with_pdl(tmp_path, monkeypatch, opt_out):
     if _SM not in (100, 103):
         pytest.skip("the swap-AB decode placement is SM100 / SM103")
     import pathlib
+    import re
 
     from pdl_hazards import _bodies, dump_ptx, s1_violations, s3_violations
+
+    entry = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
 
     if opt_out:
         monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
     else:
         monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_PDL", raising=False)
     here = pathlib.Path(__file__).resolve().parent
-    # One probe per page size: the two compiles' PTX dumps share file names.
+    # One probe per page size, each building one split swap-AB plan: the dump holds exactly that plan's kernels.
     for page in (16, 1):
         work = tmp_path / f"page{page}"
         work.mkdir()
         dump = dump_ptx(work, _SWAP_PDL_PROBE, page, paths=[here, here.parent.parent])
-        pdl = sorted(name for name, flag in dump.launches.items() if flag)
         if opt_out:
-            assert not pdl, (page, pdl)
+            assert not any(dump.launches.values()), (page, dump.launches)
             continue
-        # The split plans add the fixup to the attention kernel.
-        assert len(pdl) >= 2, (page, dump.launches)
-        # The launch hook names the swap-AB attention by its TMA arguments, not by its PTX symbol, so the waits are checked over
-        # every compiled body: as many bodies wait as kernels launch with PDL, none reads global memory in front of its first
-        # wait (S1) or spins after releasing its dependents (S3).
-        waiting = [name for text in dump.ptx.values() for name, lines in _bodies(text) if any("griddepcontrol.wait" in ln for ln in lines)]
-        assert len(waiting) >= len(pdl), (page, pdl, waiting)
+        # The attention kernel and its ordered fixup, every launch with PDL.
+        assert len(dump.launches) >= 2 and all(dump.launches.values()), (page, dump.launches)
+        # The launch hook names the swap-AB attention by its TMA arguments, not by its PTX symbol, so the waits are checked
+        # over the plan's compiled kernels: each waits, none reads global memory in front of its first wait (S1) or spins
+        # after releasing its dependents (S3).
+        kernels = {name: lines for text in dump.ptx.values() for name, lines in _bodies(text) if name in set(entry.findall(text))}
+        assert len(kernels) >= 2, (page, sorted(kernels))
+        unwaited = sorted(name for name, lines in kernels.items() if not any("griddepcontrol.wait" in ln for ln in lines))
+        assert not unwaited, (page, unwaited)
         findings = [f"{fn}: {line}" for text in dump.ptx.values() for fn, line in s1_violations(text)]
         findings += [f"{fn}: spins at {label}" for text in dump.ptx.values() for fn, label in s3_violations(text)]
         assert not findings, f"page {page}:\n" + "\n".join(findings)
