@@ -170,8 +170,7 @@ PAGED_THD_SQ1_WRONG_O_ENGINES = {(10, 0): (10,), (10, 3): (10,), (10, 7): (18, 1
 # First backend version shown to return the right O, or None while every measured build is wrong. A measurement, re-taken
 # by test_sdpa_backend_guard.py::test_paged_thd_decode_engine_guard_is_current on a cc 10.x device.
 PAGED_THD_SQ1_WRONG_O_FIXED_IN: Optional[int] = None
-# Per-device cutoffs override the shared cutoff so recovered architectures do not lift guards on unverified devices.
-# cuDNN 9.30 returns the right O on cc 10.0 and 10.3 for both detector graphs; cc 10.7 still needs measurements.
+# Device-specific cutoffs let verified architectures lift the guard independently; unlisted devices use the shared cutoff.
 PAGED_THD_SQ1_WRONG_O_FIXED_IN_BY_DEVICE: Dict[Tuple[int, int], int] = {(10, 0): 93000, (10, 3): 93000}
 PAGED_THD_SQ1_WRONG_O_DEVICES = frozenset(PAGED_THD_SQ1_WRONG_O_ENGINES)
 PAGED_THD_SQ1_WRONG_O_HEAD_DIMS = (128,)
