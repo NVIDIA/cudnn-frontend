@@ -32,7 +32,7 @@ from cutlass.experimental import primitives as nvvm
 
 from cudnn._device import device_info
 from cudnn.frost.compiled_cache import compile_cached as _compile_cached, template_key as _template_key
-from cudnn.frost.device import current_device
+from cudnn.frost.device import current_device, multiprocessor_count
 from cudnn.frost.tile_dsl import fp_rn
 from cudnn.frost.tile_dsl.barrier import launch_dependent_grids, wait_on_dependent_grids
 from cudnn.sdpa.fwd.kernels.sm90 import bi_class
@@ -662,11 +662,13 @@ def compile_ptr(
         raise ValueError("has_q_lens is a sink specialization")
     # A stage holds the SM (and keeps a programmatic dependent from starting beside the split kernel), so only a one-wave grid
     # that can reach the segmented fold takes it; two when the per-block opt-in holds them.
-    info = device_info(current_device())
+    device = current_device()
+    info = device_info(device)
     staged_buffers = 0
-    if ascending and max_splits > 32 and 0 < fixup_ctas <= info.sm_count:
+    # The SMs the plan may use (a green-context partition's), not the physical count.
+    if ascending and max_splits > 32 and 0 < fixup_ctas <= multiprocessor_count(device):
         staged_buffers = 2 if info.shared_memory_per_block_optin >= 2 * STAGE_ELEMS * 4 + 4096 else 1
-    key_args = {k: v for k, v in locals().items() if k not in ("fixup_ctas", "max_splits", "info")}
+    key_args = {k: v for k, v in locals().items() if k not in ("fixup_ctas", "max_splits", "info", "device")}
     _cache_key = _template_key(globals(), key_args, "compile_ptr")
     gmem = cute.AddressSpace.gmem
 
