@@ -1294,10 +1294,16 @@ def _raw_bytes(t):
 
 
 def _run_bitwise_case(
-    n_runs: int = 3, padding: tuple[list[int], list[int]] | None = None, scale_mult: float = 1.0, isolation: bool = False, **case_kwargs
+    n_runs: int = 3,
+    padding: tuple[list[int], list[int]] | None = None,
+    scale_mult: float = 1.0,
+    isolation: bool = False,
+    check_reference: bool = False,
+    **case_kwargs,
 ) -> None:
     """Same inputs, ``n_runs`` independent graph runs: outputs must be bitwise equal. ``isolation`` also reruns with
-    batch 1's dO changed: batch 0's gradients must keep their bytes."""
+    batch 1's dO changed: batch 0's gradients must keep their bytes. ``check_reference`` also compares the first
+    run with the reference gradients."""
 
     batch, heads, dtype = 2, 4, torch.float16
     s_q = case_kwargs.pop("s_q", 1024)
@@ -1310,7 +1316,7 @@ def _run_bitwise_case(
     k = _bhsd(batch, h_kv, s_kv, head_dim, dtype)
     v = _bhsd(batch, h_kv, s_kv, head_dim_v, dtype)
     do = _bhsd(batch, heads, s_q, head_dim_v, dtype)
-    o, stats, _, _, _, _ = _ref_bwd(
+    o, stats, dq_ref, dk_ref, dv_ref, _ = _ref_bwd(
         q,
         k,
         v,
@@ -1336,6 +1342,9 @@ def _run_bitwise_case(
         dq, dk, dv, _, _ = _run_bwd_graph(q, k, v, o, do_other, stats, scale=scale, deterministic=True, **case_kwargs)
         for name, got, ref in (("dQ", dq, dq0), ("dK", dk, dk0), ("dV", dv, dv0)):
             assert torch.equal(_raw_bytes(got[:1]), _raw_bytes(ref[:1])), f"batch 0 {name} changed with batch 1's dO"
+    if check_reference:
+        for got, ref in ((dq0, dq_ref), (dk0, dk_ref), (dv0, dv_ref)):
+            torch.testing.assert_close(got.float(), ref.float(), **_tolerances(dtype))
 
 
 @pytest.mark.L0
@@ -1388,9 +1397,9 @@ def test_sdpa_bwd_dsl_sm120_deterministic_bitwise(head_dim: int, mask: str):
 @pytest.mark.parametrize("scale", [-0.1, 0.0], ids=["negative", "zero"])
 @torch_fork_set_rng(seed=13)
 def test_sdpa_bwd_dsl_sm120_deterministic_bitwise_nonpositive_scale(scale: float):
-    """Repeated deterministic runs at attn_scale <= 0, with masked scores, are bitwise identical."""
+    """Repeated deterministic runs at attn_scale <= 0, with masked scores, return identical bytes and the reference gradients."""
 
-    _run_bitwise_case(head_dim=64, is_causal=True, scale=scale)
+    _run_bitwise_case(head_dim=64, is_causal=True, scale=scale, check_reference=True)
 
 
 @pytest.mark.L0
