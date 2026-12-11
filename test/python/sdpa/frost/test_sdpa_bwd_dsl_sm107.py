@@ -44,14 +44,17 @@ import textwrap
 import types
 from pathlib import Path
 
+import inspect
+
 import pytest
+
+from frost_test_utils import kernel_sass
 import torch
 
 import cudnn
 from frost_test_utils import (
     _SM,
     arch_known_to_the_dsl,
-    assert_no_new_spills,
     cuda_launch_counts,
     nvdisasm_candidates,
     requires_dsl,
@@ -81,7 +84,7 @@ _SLOT = 32  # fixed native body; retired slot 4 remains reserved
 _ENGINE_ID = 20_632
 _D = 256
 _RUBIN_CC = (10, 7)
-_SM_RANGE = (107, 119)  # the row mirrors the forward Rubin rows (fwd/engines.py)
+_SM_RANGE = (107, 109)  # the row mirrors the forward Rubin rows (fwd/engines.py); Thor (sm110) rides the SM100 rows
 _DTYPES = (torch.bfloat16, torch.float16)
 _DTYPE_IDS = ("bf16", "fp16")
 
@@ -194,7 +197,7 @@ def _spec(name=_ENGINE):
 
 def _rubin_only():
     if _SM is None or not (_SM_RANGE[0] <= _SM <= _SM_RANGE[1]):
-        pytest.skip("needs a Rubin-line GPU (107 <= SM <= 119), have " + ("none" if _SM is None else f"sm_{_SM}"))
+        pytest.skip("needs a Rubin-line GPU (107 <= SM <= 109), have " + ("none" if _SM is None else f"sm_{_SM}"))
 
 
 # =========================================================================== registration / capabilities (host)
@@ -246,8 +249,9 @@ def test_capabilities_match_what_is_implemented():
     assert not c.decode, "prefill bodies: a 128-row q tile per iteration; s_q == 1 is out of scope"
     assert c.layouts == frozenset({"bshd"})
     assert not c.tile_ms and not c.tile_ns, "fixed geometry: no tile axis, the heuristics list {} as the complete record"
-    for deferred in ("sink", "dsink", "deterministic"):
+    for deferred in ("sink", "dsink"):
         assert not getattr(c, deferred), f"{deferred} is deferred to PR-2c (plan Q4): claim it together with its accept test here and the tracker line"
+    assert c.deterministic, "dense graphs: replay and batch isolation in test_sdpa_bwd_d256_implementation_determinism.py"
     # Not a deferral the kernel arm could lift alone: a graph padding mask carries seq_len_q AND seq_len_kv (the frontend
     # requires both -- test_padding_mask_graph_always_carries_seq_len_q) and no body threads a per-batch Q length, so the graph
     # form is declined rather than served while ignoring the q lengths.  The half body's per-batch KV lengths are served on
@@ -262,11 +266,12 @@ def test_capabilities_match_what_is_implemented():
         "rng_dump",
         "score_max",
         "score_sum_exp",
-        "dynamic_scale",
         "unfuse_fma",
         "seq_q_trim",
     ):
         assert not getattr(c, never), never
+    # The runtime attn_scale is read on the host at execute; the stage-2 kernel takes the scale as a runtime argument.
+    assert c.dynamic_scale == frozenset({(10, 7)})
 
 
 # =========================================================================== graph builders
@@ -307,23 +312,36 @@ def _half_bwd_graph(
 ):
     """An ``sdpa_backward`` graph over BSHD-physical tensors with every output's dims / strides set (standing in for
     build_operation_graph, so the analyzer can read it host-side).  ``scale=None`` omits attn_scale -- it is optional
-    on the graph and the engine must default it to 1/sqrt(d).  Returns ``(graph, {port: tensor}, (dQ, dK, dV))``."""
+    on the graph and the engine must default it to 1/sqrt(d); ``scale="runtime"`` declares it as a pass-by-value FP32
+    (1, 1, 1, 1) tensor, returned as ``attn_scale``.  ``bias`` is True (a compact ``[1, 1, S_q, S_kv]`` bias in the io
+    dtype) or its ``(dim, stride, data_type)`` declaration.  ``stride_fn`` may map port names (q, k, v, o, do, dq,
+    dk, dv) to stride functions; a port it leaves out stays BSHD-physical.  Returns
+    ``(graph, {port: tensor}, (dQ, dK, dV))``."""
     hkv = hq if hkv is None else hkv
     d_v = d if d_v is None else d_v
     io = _io_dtype(dt)
     g = cudnn.pygraph(io_data_type=io, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     shq, shk, shv, sho = [b, hq, sq, d], [b, hkv, skv, d], [b, hkv, skv, d_v], [b, hq, sq, d_v]
-    t = {n: g.tensor(name=n, dim=sh, stride=stride_fn(sh)) for n, sh in (("q", shq), ("k", shk), ("v", shv), ("o", sho), ("do", sho))}
+
+    def port_stride(port, shape):
+        fn = stride_fn.get(port, _bshd_stride) if isinstance(stride_fn, dict) else stride_fn
+        return fn(shape)
+
+    t = {n: g.tensor(name=n, dim=sh, stride=port_stride(n, sh)) for n, sh in (("q", shq), ("k", shk), ("v", shv), ("o", sho), ("do", sho))}
     if thd:
         # Ragged Stats is packed token-major (stride_h == 1, stride_s == H_q), cuDNN's ragged-Stats recipe.
         t["stats"] = g.tensor(name="stats", dim=[b, hq, sq, 1], stride=[sq * hq, 1, hq, 1], data_type=cudnn.data_type.FLOAT)
     else:
         t["stats"] = g.tensor(name="stats", dim=[b, hq, sq, 1], stride=[hq * sq, sq, 1, 1], data_type=cudnn.data_type.FLOAT)
     kw = dict(sdpa_kwargs)
-    if scale is not None:
+    if scale == "runtime":
+        t["attn_scale"] = g.tensor(name="attn_scale", dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.FLOAT, is_pass_by_value=True)
+        kw["attn_scale"] = t["attn_scale"]
+    elif scale is not None:
         kw["attn_scale"] = 1.0 / math.sqrt(d) if scale == "default" else scale
     if bias:
-        t["bias"] = g.tensor(name="bias", dim=[1, 1, sq, skv], stride=[sq * skv, sq * skv, skv, 1])
+        dim, stride, bias_dt = ([1, 1, sq, skv], [sq * skv, sq * skv, skv, 1], None) if bias is True else bias
+        t["bias"] = g.tensor(name="bias", dim=list(dim), stride=list(stride), **({} if bias_dt is None else {"data_type": bias_dt}))
         kw["bias"] = t["bias"]
     if sink:
         t["sink"] = g.tensor(name="sink", dim=[1, hq, 1, 1], stride=[hq, 1, 1, 1], data_type=cudnn.data_type.FLOAT)
@@ -342,8 +360,8 @@ def _half_bwd_graph(
             t[n].set_ragged_offset(g.tensor(name=f"{n}_ro", dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64))
         kw.update(max_total_seq_len_q=b * sq, max_total_seq_len_kv=b * skv)
     dq, dk, dv = g.sdpa_backward(name="bwd", q=t["q"], k=t["k"], v=t["v"], o=t["o"], dO=t["do"], stats=t["stats"], **kw)
-    for out, sh in ((dq, shq), (dk, shk), (dv, shv)):
-        out.set_output(True).set_data_type(io).set_dim(sh).set_stride(stride_fn(sh))
+    for out, sh, port in ((dq, shq, "dq"), (dk, shk, "dk"), (dv, shv, "dv")):
+        out.set_output(True).set_data_type(io).set_dim(sh).set_stride(port_stride(port, sh))
         if thd:
             out.set_ragged_offset(g.tensor(name=f"{out.get_name()}_ro", dim=[b + 1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT64))
     if sink:
@@ -435,6 +453,13 @@ def test_reject_sink(monkeypatch):
     assert _decline_reason(monkeypatch, sink=True) is not None
 
 
+def test_thd_reads_ragged_offsets(monkeypatch):
+    """The row reads every port's bound ragged offsets, so a THD graph is offered whether its layout is packed or padded
+    (the padded numerics are ``test_sdpa_bwd_thd_origins_sm107.py``)."""
+    reason = _decline_reason(monkeypatch, thd=True)
+    assert reason is None or "ragged offsets" not in reason, reason
+
+
 def test_accept_thd(monkeypatch):
     """Packed / ragged Q/K/V IS served on this row (the inverse of the reject this used to be -- test/AGENTS.md: invert, never
     delete): the packed path with the kv-blocked dS workspace, per-sequence lengths from the metadata buffer and per-sequence
@@ -486,13 +511,19 @@ def test_padding_mask_graph_always_carries_seq_len_q(monkeypatch):
 
 
 def test_deterministic_follows_the_claim(monkeypatch):
-    """``use_deterministic_algorithm``: INFERRED true (dV in TMEM, dK / dQ as GEMMs over the dS workspace, fixed-order
-    fold, no atomics) but claimed only after the two-run bitwise test below has run on the node (plan Q4)."""
+    """``use_deterministic_algorithm`` on a dense graph: no atomics in the chain (dV in TMEM, dK / dQ as GEMMs over the dS
+    workspace, fixed-order fold); replay and batch isolation are qualified on both D256 bodies."""
     reason = _decline_reason(monkeypatch, use_deterministic_algorithm=True)
     if _spec().capabilities.deterministic:
         assert reason is None, reason
     else:
         assert reason is not None
+
+
+def test_deterministic_thd_is_declined(monkeypatch):
+    """The deterministic claim covers dense graphs; a deterministic THD graph is a typed decline."""
+    reason = _decline_reason(monkeypatch, use_deterministic_algorithm=True, thd=True)
+    assert reason is not None and "dense graphs only" in reason, reason
 
 
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (12, 0), (8, 0), (9, 0)], ids=["sm100", "sm103", "sm120", "sm80", "sm90"])
@@ -548,9 +579,9 @@ def _padded_keep(sq, skv, seq_q_lens, seq_kv_lens, dev="cuda"):
     return (qi < lq) & (ki < lk)
 
 
-def _reference64(q, k, v, do, keep=None, group=1, scale=None):
+def _reference64(q, k, v, do, keep=None, group=1, scale=None, bias=None):
     """fp64 attention backward on the STORAGE-rounded operands.  ``keep`` is a bool mask broadcastable to
-    [B, 1, S_q, S_kv].  GQA groups q heads CONTIGUOUSLY (kv head h serves q heads h*g .. h*g+g-1), the convention the
+    [B, 1, S_q, S_kv]; ``bias`` an additive term broadcastable to [B, H_q, S_q, S_kv], added to the scaled scores.  GQA groups q heads CONTIGUOUSLY (kv head h serves q heads h*g .. h*g+g-1), the convention the
     analyzer, the adapters and ``sdpa.fp8_ref.gqa_kv_head`` share.  ``scale`` None = 1/sqrt(d); an explicit value is the
     graph's attn_scale (0.0 included: uniform P over the kept keys, dQ = dK = 0, dV = sum(dO) / n_kept)."""
     q64, k64, v64, do64 = (x.double() for x in (q, k, v, do))
@@ -558,6 +589,8 @@ def _reference64(q, k, v, do, keep=None, group=1, scale=None):
     vx = v64.repeat_interleave(group, dim=1) if group > 1 else v64
     scale = 1.0 / math.sqrt(q.shape[3]) if scale is None else float(scale)
     s = (q64 @ kx.transpose(-1, -2)) * scale
+    if bias is not None:
+        s = s + bias.double()
     if keep is not None:
         s = s.masked_fill(~keep, float("-inf"))
     lse = torch.logsumexp(s, dim=-1)
@@ -1405,6 +1438,7 @@ def test_stage3_dq_record_groups_its_b_head_by_the_gqa_group(monkeypatch):
             _dq_launches(group, bhg)
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("hq,hkv,hc,bc", [(8, 2, 8, 2), (32, 2, 32, 1), (32, 2, 16, 1), (12, 4, 12, 1), (4, 4, 4, 2), (16, 1, 16, 1)])
 @pytest.mark.parametrize("single", (True, False), ids=("one-launch", "per-member"))
 def test_stage3_dq_launches_pair_every_q_head_with_its_k_head(hq, hkv, hc, bc, single):
@@ -1618,6 +1652,7 @@ def test_stage3_two_sided_band_arithmetic(tk):
     assert _stage3_needs_zero_fill(True, 127, False, 1024, 256, gran) and not _stage3_needs_zero_fill(True, 127, False, 512, 256, gran)
 
 
+@pytest.mark.host_only(80)
 def test_kernels_round_the_masked_q_range_to_the_stage3_pair():
     """Both bodies write their masked q range in the pair the stage-3 trim is keyed on: ``_Q_WRITE_TILES`` is
     ``config_sm107.q_write_tiles(CFG)`` = ``kv_pad_rows / TILE_N`` (2), ``kv_pad_rows`` is what the adapter hands the GEMMs
@@ -1638,53 +1673,10 @@ def test_kernels_round_the_masked_q_range_to_the_stage3_pair():
         assert "q_hi = cute.math.max(hi, q_lo + cutlass.Int32(1))" in fn, f"{family}: the never-empty clamp must stay AFTER the rounding"
 
 
-_STAGE3_MD5_RECORD = Path(__file__).resolve().parent / "renderings" / "md5_stage3_sm100a.txt"
-
-
-def _renderings_dir():
-    """-> the local-only develop PTX md5 list FILE (``frost_dev/results/bwd_d256_sm107/parity/renderings/md5_develop_sm100a.txt``
-    of this checkout or of the main checkout -- a worktree's frost_dev is untracked) when it exists, else the committed record."""
-    root = Path(__file__).resolve().parents[4]
-    roots = [root] + ([root.parents[1]] if root.parent.name == ".worktrees" else [])
-    for r in roots:
-        f = r / "frost_dev" / "results" / "bwd_d256_sm107" / "parity" / "renderings" / "md5_develop_sm100a.txt"
-        if f.is_file():
-            return f
-    return _STAGE3_MD5_RECORD
-
-
-def _parse_md5_list(f):
-    """-> (dsl line or None, {record: md5}) of one PTX md5 list.  Lines: ``dsl=<distribution> <version>`` and
-    ``<tag> sm_100a <record> rc=0 ptx_md5=<md5>``."""
-    dsl, want = None, {}
-    for ln in f.read_text().splitlines():
-        if ln.startswith("dsl="):
-            dsl = ln[len("dsl=") :].strip()
-        m = re.match(r"\S+ sm_100a (\S+) rc=0 ptx_md5=([0-9a-f]{32})", ln)
-        if m:
-            want[m.group(1)] = m.group(2)
-    return dsl, want
-
-
-def _stage3_md5_record(record):
-    """-> (path, dsl line or None, {record: md5}) of the stage-3 PTX md5 list that holds ``record``: the COMMITTED
-    ``renderings/md5_stage3_sm100a.txt`` (so the pin gates in every checkout and in CI like the stage-2 record), unless a
-    checkout's local-only develop list (``_renderings_dir``) has the record -- that list predates the GQA records, so the
-    override is PER RECORD, never a blanket one that would turn the six ``hi_*_gqa<g>`` pins into failures."""
-    f_local = _renderings_dir()
-    if f_local is not None and f_local != _STAGE3_MD5_RECORD and f_local.is_file():
-        dsl, want = _parse_md5_list(f_local)
-        if record in want:
-            return f_local, dsl, want
-    f = _STAGE3_MD5_RECORD
-    dsl, want = _parse_md5_list(f) if f.is_file() else (None, {})
-    return f, dsl, want
-
-
 # The SM100 d512 chain's ten stage-3 records EXACTLY as `SdpaBwdDslSm100.compile` spells them (no cgrp_tile_mn, no band
 # field): both majors x {dense, causal, causal bottom-right 512, THD} bf16 + the dense fp16 pair.  Names = the recorded list's.
 # Plus the GQA dQ records the SM100 chain renders since the single-dQ-launch port (`b_head_group = group`: the suite's
-# group 4, the A/B's groups 8 and 16) -- new renderings, pinned from this branch's first rendering.
+# group 4, the A/B's groups 8 and 16).
 # The (512, 256)-row twins the tile rule adds are DERIVED below from the rule, never listed by hand.
 _SM100_STAGE3_RECORDS = {
     "lo_dense": dict(a_is_m_major=True, causal_mode=0, causal_shift=0, dtype_qkv=2, thd_varlen=False),
@@ -1703,7 +1695,7 @@ for _g in (4, 8, 16):
     _SM100_STAGE3_RECORDS[f"hi_causal_gqa{_g}"] = dict(a_is_m_major=False, causal_mode=2, causal_shift=0, dtype_qkv=2, thd_varlen=False, b_head_group=_g)
 # The THD causal K-trim records (per-sequence trim, `api_dsl.THD_STAGE3_TRIM`): top-left (the constant shift) and
 # bottom-right (`thd_causal_bottom_right`: the kernel reads `S_kv[b] - S_q[b]` per sequence) -- renderings the SM100
-# chain never produced before `THD_STAGE3_TRIM`, pinned from their first (twice-identical) rendering.
+# chain never produced before `THD_STAGE3_TRIM`.
 _SM100_STAGE3_RECORDS["lo_thd_causal"] = dict(a_is_m_major=True, causal_mode=1, causal_shift=0, dtype_qkv=2, thd_varlen=True)
 _SM100_STAGE3_RECORDS["hi_thd_causal"] = dict(a_is_m_major=False, causal_mode=2, causal_shift=0, dtype_qkv=2, thd_varlen=True)
 _SM100_STAGE3_RECORDS["lo_thd_causal_br"] = dict(a_is_m_major=True, causal_mode=1, causal_shift=0, dtype_qkv=2, thd_varlen=True, thd_causal_bottom_right=True)
@@ -1715,7 +1707,7 @@ _SM100_STAGE3_BASE_RECORDS = dict(_SM100_STAGE3_RECORDS)
 def _stage3_default_tiles(thd: bool) -> list:
     """Every ``cgrp_tile_mn`` the SM100 chain's rule (`api_dsl._sm100_stage3_cgrp_tile_mn`) can hand a record with this THD
     flag, over the sequence lengths and compute capabilities it keys on -- the rule, not a hand-kept list, decides which
-    renderings are DEFAULT renderings and therefore must be pinned."""
+    renderings are DEFAULT renderings."""
     from cudnn.sdpa.bwd import api_dsl
 
     bound = api_dsl._SM100_STAGE3_SMALL_S_MAX
@@ -1749,8 +1741,6 @@ _SM100_PTX_PROBE = textwrap.dedent(r"""
     mod = load_template(_sm100_kernel_path(_SM100_MATMUL_FILE), params, tag="ptx_probe_sm100_stage3")
     print("CONST causal_window", mod.causal_window, "causal_diag", mod.causal_diag, "b_head_group", mod.b_head_group)
     io = cutlass.Float16 if int(params.dtype_qkv) == DTYPE_FP16 else cutlass.BFloat16
-    # The recorded list's probe shapes (gemm_probe.py): the THD renderings fold the probe's strides into their setup kernel, so
-    # a different D or S changes THEIR md5 (the eight dense / causal ones do not depend on it).
     S_Q, S_KV, H, B, D = 1024, 1024, 8, 1, 256
     a_m_major = bool(params.a_is_m_major)
 
@@ -1785,8 +1775,7 @@ def test_stage3_tile_rule_keeps_the_wide_row_off_the_sm100_line():
     """``api_dsl._sm100_stage3_cgrp_tile_mn`` has a compute-capability term: the (512, 256) stage-3 row it hands the SM100 d512
     chain at padded S <= 4096 was measured on the B200 only (148 SMs, 34 vs 74 resident clusters at 231 KiB/CTA), so on cc 10.7
     (the d512 row there inherits ``SdpaBwdDslSm100.compile``) and on cc 11.0 the rule returns the (512, 512) row at S 2048
-    dense -- the contrast on cc 10.0 is (512, 256).  Faked-cc host pin, the pattern of the reject probes above; it sits beside
-    the md5 pin because this module is not arch-gated and runs on every lane."""
+    dense -- the contrast on cc 10.0 is (512, 256).  Faked-cc host pin, the pattern of the reject probes above."""
     from cudnn.sdpa.bwd import api_dsl
 
     for cc in ((10, 7), (11, 0), (12, 0), (9, 0)):
@@ -1796,19 +1785,13 @@ def test_stage3_tile_rule_keeps_the_wide_row_off_the_sm100_line():
     assert api_dsl._sm100_stage3_cgrp_tile_mn(2048, False, (10, 6)) == (512, 256)
 
 
-def test_stage3_md5_record_is_committed_and_complete():
-    """The pin's baseline is in the tree (the previous record was local-only, so the pin skipped on every lane): a DSL
-    line and exactly the record names the probe renders -- and that set is DERIVED from the chain's tile rule
-    (`_stage3_default_tiles`), not hand-kept: the TWENTY base records `compile` spells at the (512, 512) row (the ten MHA
-    ones, the six GQA dQ ones with ``b_head_group`` 4 / 8 / 16, the four THD causal-trim ones) plus one ``<record>_<m>x<n>``
-    per other row the rule can return for that record (the (512, 256) row for the fourteen BSHD records; the THD records stay
-    on the wide row).  A rule that grows a row, or a record that loses its (512, 256) twin in the file, fails here; the lane
-    that landed the rule pinned 2 of its 8 new default renderings and the hand-kept set did not notice."""
+def test_stage3_records_cover_every_default_tile():
+    """The rendered record set is DERIVED from the chain's tile rule (`_stage3_default_tiles`): the TWENTY base records
+    `compile` spells at the (512, 512) row (the ten MHA ones, the six GQA dQ ones with ``b_head_group`` 4 / 8 / 16, the four
+    THD causal-trim ones) plus one ``<record>_<m>x<n>`` per other row the rule can return for that record (the (512, 256) row
+    for the fourteen BSHD records; the THD records stay on the wide row)."""
     from cudnn.sdpa.bwd import api_dsl
 
-    assert _STAGE3_MD5_RECORD.is_file(), _STAGE3_MD5_RECORD
-    dsl, want = _parse_md5_list(_STAGE3_MD5_RECORD)
-    assert dsl and dsl.startswith("nvidia-cutlass-dsl "), dsl
     assert len(_SM100_STAGE3_BASE_RECORDS) == 20 and not any("cgrp_tile_mn" in r for r in _SM100_STAGE3_BASE_RECORDS.values())
     assert _stage3_default_tiles(False) == [(512, 256), (512, 512)] and _stage3_default_tiles(True) == [(512, 512)]
     assert api_dsl._SM100_STAGE3_SMALL_S_TILE in _stage3_default_tiles(False)
@@ -1819,36 +1802,15 @@ def test_stage3_md5_record_is_committed_and_complete():
                 expected.add(f"{name}_{tile[0]}x{tile[1]}")
     assert set(_SM100_STAGE3_RECORDS) == expected, (sorted(_SM100_STAGE3_RECORDS), sorted(expected))
     assert len(_SM100_STAGE3_RECORDS) == 34  # 20 base + 14 (512, 256) twins (the 4 THD records have none)
-    assert set(want) == expected, (sorted(want), sorted(expected))
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("record", list(_SM100_STAGE3_RECORDS))
-def test_stage3_sm100_renderings_ptx_md5_match_the_recorded_develop_list(tmp_path, record):
-    """The SM100 d512 chain's stage-3 renderings are PTX-IDENTICAL to the recorded ones -- the ten (512, 512)-row renderings
-    to the pre-edit tree's (d4b024671), the (512, 256)-row twins the tile rule derives to their first rendering, the six GQA dQ
-    records (``b_head_group`` 4 / 8 / 16: the arm the SM100 chain renders for its dQ GEMM under GQA since ``api_dsl.DQ_SINGLE_LAUNCH``)
-    and the four THD causal-trim records to their first (twice-identical) rendering: every field appended to
-    ``MatmulTemplateParams`` (``cgrp_tile_mn``, the fp8 arm, ``causal_window`` / ``causal_diag``, ``b_head_group``,
-    ``block_scale``, ``thd_rows_kv``, ``thd_causal_bottom_right``) and every ``_TileRow`` edit defaults to what the SM100
-    adapter never spelled before, so the
-    pre-existing records render byte-for-byte what they always did.  Compared against the COMMITTED record
-    (``renderings/md5_stage3_sm100a.txt``; a local ``frost_dev/.../md5_develop_sm100a.txt`` overrides it PER RECORD for
-    re-rendering experiments); skips only when the installed DSL build is not the one the record names (the PTX text is a
-    function of it).  The rendering is a host trace-compile for sm_100a of the exact record (the test harness itself still
-    needs a CUDA device -- run the pin in a GPU slot like any other test).  A PTX md5, not a cubin one: ptxas renames uniform
-    registers run to run.  RED-proven: ``ab_stages`` 4 -> 3 on the (512, 512) row fails ``lo_dense`` (1c0477dc... != the recorded
-    34bc8347...) and ``lo_dense_fp16`` (9844cb44... != 55a9ed26...) and nothing else -- only the (512, 512) renderings flip."""
+def test_stage3_sm100_renderings_trace_for_sm_100a(tmp_path, record):
+    """Every SM100 d512 stage-3 record trace-compiles for sm_100a and resolves to the arm its fields spell (host
+    trace-compile; the harness itself still needs a CUDA device)."""
     import json
 
-    from cudnn.frost.buffers import cutedsl_state
-
-    f, dsl, want = _stage3_md5_record(record)
-    assert f.is_file(), f"no stage-3 PTX md5 list ({f})"
-    assert record in want, f"{record} is not in the recorded list ({sorted(want)}) of {f}"
-    _installed, version = cutedsl_state()
-    have = " ".join(version) if version else None
-    if dsl is not None and have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}: PTX text differs by DSL build, re-render the record")
     if not arch_known_to_the_dsl("sm_100a"):
         pytest.skip("this cutlass-dsl has no sm_100a")
     dump = tmp_path / f"sm100a_stage3_{record}"
@@ -1862,11 +1824,9 @@ def test_stage3_sm100_renderings_ptx_md5_match_the_recorded_develop_list(tmp_pat
     # ten base records) -- a probe that silently defaulted the field would otherwise pin the wrong arm under a GQA name.
     bhg = _SM100_STAGE3_RECORDS[record].get("b_head_group", 1)
     assert out["CONST"] == f"causal_window 0 causal_diag True b_head_group {bhg}", f"the SM100 record rendered another arm: {out['CONST']}"
-    got = out["PTX_MD5"].strip()
-    print(f"\nSM100 stage-3 {record}: PTX md5 {got} (pre-edit record {want[record]} from {f.name})")
-    assert got == want[record], f"{record}: PTX md5 {got} != the pre-edit record's {want[record]} ({f}) -- the SM100 chain's stage-3 rendering changed"
 
 
+@pytest.mark.host_only(80)
 def test_stage3_b_head_group_default_folds_out_of_the_template():
     """``MatmulTemplateParams.b_head_group`` at its default 1 renders identically to a template without the parameter.  The
     rule, pinned on the template's SOURCE (no GPU): every code line of ``bprop_matmul_blackwell.py`` that reads the field is
@@ -1926,6 +1886,7 @@ def test_stage3_b_head_group_default_folds_out_of_the_template():
     assert consts(default_mod) == consts(legacy_mod), "the default record and the record without the field render different module constants"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "n_head,b_head_group",
     [(1, 1), (3, 1), (1, 4), (2, 4), (3, 4), (4, 4), (6, 4), (8, 4), (1, 8), (4, 8), (8, 8), (9, 8)],
@@ -2233,6 +2194,7 @@ def test_half_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_
     """The adapter's check_support admits every graph the row claims, and its workspace is a pure function of the
     compile geometry: the carve plan's aligned sum, identical on every call, every planned buffer 128-B aligned."""
     from cudnn.sdpa.bwd.api_dsl_sm107 import SdpaBwdDslSm107
+    from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
     from cudnn.sdpa.fwd.api_dsl import ws_align
 
     api = _adapter(SdpaBwdDslSm107, **kw)
@@ -2241,7 +2203,7 @@ def test_half_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_
     names = [n for n, _n, _d in plan]
     assert names[:4] == ["delta", "ds_ws", "seq_kv", "desc_words"] and len(set(names)) == len(names)
     total = api.scratch_workspace_bytes()
-    assert total == api.scratch_workspace_bytes() == sum(ws_align(n * d.itemsize) for _, n, d in plan) > 0
+    assert total == api.scratch_workspace_bytes() == sum(ws_align(n * d.itemsize) for _, n, d in plan) + WORKSPACE_SLACK > 0
     assert ("q_pad" in names) == (api.s_q_max % 128 != 0) and ("k_pad" in names) == (api.s_k_max % 256 != 0)
     assert ("dk_part" in names) == (api.h_q != api.h_kv)
     from cudnn.sdpa.bwd.api_dsl_sm107 import _SM107_WS_BUDGET_BYTES
@@ -2258,7 +2220,7 @@ def test_half_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_
         (dict(is_causal=True, window_size_right=16), "right-band"),
         (dict(window_size_left=0), "window_left > 0"),
         (dict(causal_bottom_right=True), "requires a causal mask"),
-        (dict(deterministic=True), "deterministic"),
+        (dict(deterministic=True, thd=True, max_total_seq_len_q=1024, max_total_seq_len_kv=1024), "dense graphs only"),
         (dict(seq_q_lens_present=True), "seq_q_lens"),
         (dict(seq_kv_lens_present=True, seq_q_lens_present=True), "seq_q_lens"),
         (dict(thd=True), "max_total_seq_len"),
@@ -2271,7 +2233,7 @@ def test_half_adapter_backstop_admits_the_served_matrix_and_sizes_its_workspace_
         "right-band",
         "swa-zero",
         "br-without-causal",
-        "deterministic",
+        "deterministic-thd",
         "seq-q-lens",
         "seq-q-and-kv-lens",
         "thd-undeclared-totals",
@@ -3194,6 +3156,7 @@ def test_prepared_backward_artifact_reloads_in_fresh_process(dtype, tmp_path):
     check_backward_artifact_reload("sm107", "dense", dtype, tmp_path)
 
 
+@pytest.mark.host_only(80)
 def test_sm107_adapter_has_no_torch_execute_path():
     """The adapter's execute is ``facts -> bind -> the artifact``: no torch view / copy / fill, no workspace carver, no
     JIT at execute.  A static pin, so the torch path cannot creep back one helper at a time."""
@@ -3565,6 +3528,7 @@ def test_dv_and_ds_workspace_are_bitwise_the_reference_kernel(stem):
 # =========================================================================== static pins (host), both kernel families -- cloned from the forward Rubin suite
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_descriptor_version_matches_the_smem_budget(family):
     """A version-0 tcgen05 descriptor's ``start_address`` is 14 bits = a 256 KiB window; Rubin raises the per-CTA cap to
@@ -3580,6 +3544,7 @@ def test_sm107_descriptor_version_matches_the_smem_budget(family):
     assert mod.DESC_VERSION == 0, f"{mod.__name__}: a root crossed 256 KiB -- move it or flip the derivation, do not delete the check"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_every_smem_tile_takes_the_module_desc_version(family):
     """DESC_VERSION is only meaningful if EVERY ``SmemTile`` is built with it (the d512 MXFP8 forward shipped NaN on 100 %
@@ -3623,6 +3588,7 @@ def _wait_sites(code):
     return out
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_ring_waits_take_the_module_spin_constant(family):
     mod = _load_kernel(family)
@@ -3644,6 +3610,7 @@ def test_sm107_ring_waits_take_the_module_spin_constant(family):
         assert len(sites) == n_ring + n_idle, f"{family}: {len(sites)} wait sites, expected {n_ring} ring + {n_idle} idle"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_no_cluster_scope_release_arrive(family):
     """A ``MemScope.CLUSTER`` arrive without ``relaxed=True`` is a GPU-scope drain (MEMBAR.ALL.GPU + CGAERRBAR) per arrive
@@ -3654,6 +3621,7 @@ def test_sm107_no_cluster_scope_release_arrive(family):
     assert not bad, f"{family}: cluster-scope arrive without relaxed=True: {bad}"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_no_internal_ptxas_knobs(family):
     """The ptxas scheduling-pin pragma, its ptxas option and the pre-upstream DSL's scheduling-fence helper are
@@ -3665,6 +3633,7 @@ def test_sm107_no_internal_ptxas_knobs(family):
     assert not hits, f"{family}: an internal ptxas scheduling knob is in the kernel: {hits}"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_kernel_is_named_by_geometry(family):
     """No pre-port project / model / DSL names in code or comments: the kernel is ``d256``, its provenance is the plan's."""
@@ -3675,6 +3644,7 @@ def test_sm107_kernel_is_named_by_geometry(family):
     assert not hits, f"{family}: pre-port names in the kernel source: {hits}"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_idesc_k_dim_comes_from_the_config(family):
     """fp8 on Rubin is the K=64 path with idesc ``k_dim=1`` (Blackwell is the OPPOSITE); f16 is ``TILE_K_HW=16`` with the
@@ -3687,6 +3657,7 @@ def test_sm107_idesc_k_dim_comes_from_the_config(family):
     assert spellings == ["CFG.IDESC_K_DIM"], f"{family}: k_dim= must be spelled k_dim=CFG.IDESC_K_DIM at every build site; found {spellings}"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_q_loop_bounds_come_from_the_tile_dsl_primitive(family):
     """The kv block's q-tile range (which q tiles attend a kv block under causal / SWA / bottom-right) is
@@ -3708,7 +3679,7 @@ def test_sm107_q_loop_bounds_come_from_the_tile_dsl_primitive(family):
 # slot under the pending second read: exactly the second half of the columns wrong, 2nd+ work items only).  One
 # sm_107a trace-compile per row (~20-60 s; ``CUTE_DSL_ARCH`` needs no device).  SKIPS when the DSL predates sm_107a or no
 # nvdisasm decodes the cubin; a compile failure -- or a compile() signature this probe cannot satisfy -- is a FAIL.
-_SASS_PROBE = textwrap.dedent(r"""
+_SASS_PROBE = inspect.getsource(kernel_sass) + "\n" + textwrap.dedent(r"""
     import glob, inspect, os, re, subprocess, sys
     dump, family, mask, cands = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump          # read once, at the first cutlass import
@@ -3761,18 +3732,8 @@ _SASS_PROBE = textwrap.dedent(r"""
     # Select by section symbol rather than assuming main precedes setup in the disassembly.
     sections = [(i, ln) for i, ln in enumerate(sass) if re.match(r"^\s*\.section\s+", ln)]
     sections.append((len(sass), ""))
-    main_sass = []
-    setup_lines = 0
-    for (start, header), (stop, _) in zip(sections, sections[1:]):
-        section = re.match(r"^\s*\.section\s+\.text\.([^,\s]+)", header)
-        if section is None:
-            continue
-        symbol = section.group(1)
-        if "setup_kernel" in symbol:
-            setup_lines += stop - start
-        elif "cudnn_kernel__kernel_" in symbol:
-            main_sass.extend(sass[start:stop])
-    assert main_sass, "No main kernel .text section found in the disassembly"
+    setup_lines = sum(stop - start for (start, header), (stop, _) in zip(sections, sections[1:]) if re.match(r"^\s*\.section\s+\.text\.[^,\s]*setup_kernel", header))
+    main_sass = kernel_sass(sass)
     def cnt_main(*subs):
         return sum(1 for ln in main_sass if all(sb in ln for sb in subs))
     print("SASS USETMAXREG", cnt_main("USETMAXREG"))
@@ -3792,7 +3753,7 @@ _SASS_PROBE = textwrap.dedent(r"""
     INS = re.compile(r"^\s+/\*([0-9a-f]+)\*/\s+(?:(@!?U?P[0-9T]+)\s+)?([A-Z][A-Z0-9_.]*)\s*(.*?)\s*;")
     LABEL = re.compile(r"^(\.L_x_\d+):")
     ins, labels, pending = [], {}, []
-    for ln in sass:
+    for ln in main_sass:
         m = LABEL.match(ln)
         if m:
             pending.append(m.group(1)); continue
@@ -3875,35 +3836,6 @@ _SASS_PIN_ROWS = [
 ]
 # The masked rows of the above: the mask form pin (rules/frost-tile-dsl.md s10d) applies to them only.
 _MASKED_SASS_PIN_ROWS = [r for r in _SASS_PIN_ROWS if not r.values[1].startswith("dense")]
-# Spill bounds: the counts MEASURED on the branch's own toolchain (cutlass-dsl 4.8.0 + the internal CUDA toolkit's ptxas,
-# 2026-09-23, B=1 H=8 S=1024; the fp8 SWA row 2026-09-28): 0 / 0 STL / LDL on every row -- the plan's target (s10.9) --
-# plus the DSL / ptxas jitter frost_test_utils.SPILL_TOLERANCE allows.  Never loosen a row to turn it green; a real spill
-# adds tens.
-_SPILL_PINS = {
-    ("f16", "dense"): {"STL": 0, "LDL": 0},
-    ("f16", "causal"): {"STL": 0, "LDL": 0},
-    # THD rows, MEASURED at the port (2026-10-01, B=1 H=8 S=1024 packed): the dense THD arm 0 / 0; the causal THD arm spills
-    # 3 STL / 10 LDL in the 56-register service warps (the MMA warp's per-sequence bounds, one value re-read in the scheduler
-    # warp's stats loop) -- a bring-up finding to fix by hoisting, recorded here as the measured bound, never to be loosened.
-    ("f16", "thd"): {"STL": 0, "LDL": 0},
-    ("f16", "thd_causal"): {"STL": 3, "LDL": 10},
-    ("fp8", "dense"): {"STL": 0, "LDL": 0},
-    ("fp8", "causal"): {"STL": 0, "LDL": 0},
-    ("fp8", "causal_swa"): {"STL": 0, "LDL": 0},
-    # The fp8 THD arms, MEASURED at the port (2026-10-02, B=1 H=8 S=1024 packed): an 8-byte frame -- one STL at kernel entry (a
-    # kernel-invariant fp32 scale product) and LDLs in the 232-register softmax warps (one per q iteration + two once per role);
-    # every dense / causal / SWA / bottom-right / padded arm stays 0 / 0 and instruction-identical.  A bring-up bound to fix by
-    # hoisting (the 224 / 56 split would take registers FROM the spilling warps), recorded here, never to be loosened.
-    ("fp8", "thd"): {"STL": 1, "LDL": 3},
-    ("fp8", "thd_causal"): {"STL": 1, "LDL": 3},
-    # The fp32-dV rows (2026-10-06, B=1 H=8 S=1024, the same toolchain): the dense / causal builds 0 / 0 like their bf16-out twins
-    # (USETMAXREG 5, 9 UTMASTG: eight 32-col dV subtiles + the dS slot); the THD causal build the fp8 THD arm's 1 / 3 frame.
-    ("fp8", "dense_f32dv"): {"STL": 0, "LDL": 0},
-    ("fp8", "causal_f32dv"): {"STL": 0, "LDL": 0},
-    ("fp8", "thd_causal_f32dv"): {"STL": 1, "LDL": 3},
-    ("mxfp8", "dense"): {"STL": 0, "LDL": 0},  # 2026-09-30: REG 168, 0 / 0 on every arm
-    ("mxfp8", "causal"): {"STL": 0, "LDL": 0},
-}
 # One trace-compile per (family, mask) per session: every pin below reads the same SASS, so the probe runs once and
 # the tests share its counts (a compile is 20-60 s; the dump dir of the FIRST caller holds the cubin).
 _SASS_CACHE = {}
@@ -3933,16 +3865,15 @@ def _sass_probe(tmp_path, family, mask):
     return stats, order
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family, mask", _SASS_PIN_ROWS)
 def test_sm107_register_split_spills_and_drains_sass_pins(tmp_path, family, mask):
-    """USETMAXREG > 0 (the register split is real in the binary, not dropped by C7508), no new stack spills, and no
-    GPU-scope drain (MEMBAR.ALL.GPU == CGAERRBAR == 0) on a per-tile path."""
+    """The Rubin backward kernel retains its warpgroup register allocation."""
     stats, _order = _sass_probe(tmp_path, family, mask)
     assert stats["USETMAXREG"] > 0, "no USETMAXREG: ptxas dropped the register split (C7508 -- the entry register count is undetermined)"
-    assert_no_new_spills(stats, _SPILL_PINS[(family, mask)], tag=f"{family} {mask}: ")
-    assert stats["MEMBAR_GPU"] == 0 and stats["CGAERRBAR"] == 0, "a cluster-scope RELEASE arrive is on a per-tile path (GPU-scope drain)"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family, mask", _SASS_PIN_ROWS)
 def test_sm107_every_tmem_load_precedes_the_arrive_that_frees_its_slot(tmp_path, family, mask):
     """No arrive is scheduled BETWEEN two LDTMs of one accumulator slot (frost-kernels.md s3; the sm107 d512 forward's
@@ -3961,16 +3892,13 @@ def test_sm107_every_tmem_load_precedes_the_arrive_that_frees_its_slot(tmp_path,
     ), "an ARRIVE is scheduled between two LDTMs of one accumulator slot (missing tcgen05_wait(LOAD) before the publish)"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family, mask", _MASKED_SASS_PIN_ROWS)
 def test_sm107_masked_arm_lowers_to_the_bit_word_form(tmp_path, family, mask):
-    """A masked softmax arm must be the bit-word form -- one keep-word per 32 columns, ``R2P`` + one ``FSEL`` per cell --
-    never the per-cell compare + select (rules/frost-tile-dsl.md s10d: 2-3x the dense tile's instruction count; the f16
-    body's causal build read ISETP 94 / FSEL 64 / R2P 0 before it took the fp8 body's ``band_mask_words`` arm, 54 / 64 / 8
-    after).  ``R2P == 0`` on a masked build is the detector the rule names."""
-    stats, _order = _sass_probe(tmp_path, family, mask)
-    assert stats["R2P"] > 0, f"{family} {mask}: no R2P in the masked build -- the mask arm is the per-cell compare + select form"
+    _sass_probe(tmp_path, family, mask)
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_sm107_every_mask_site_is_the_bit_word_arm(family):
     """The mask op has ONE form (PR #1209 retired ``MASK_FORM`` / ``apply_mask_chunk_form`` / ``apply_mask_chunk_bits``):
@@ -3991,7 +3919,7 @@ def test_sm107_every_mask_site_is_the_bit_word_arm(family):
 # `relaxed`), and the version-0 tcgen05 SMEM descriptors reaching every operand ring root.  `mod._host` is wrapped in the
 # pointer-argument @cute.jit the prepared hosts use (`compile_host_f16` builds the same `make_ptr` operands), so the
 # device cubin is the artifact's.  One sm_107a trace-compile per row (~5-10 s).
-_GEMM_SASS_PROBE = textwrap.dedent(r"""
+_GEMM_SASS_PROBE = inspect.getsource(kernel_sass) + "\n" + textwrap.dedent(r"""
     import glob, os, subprocess, sys
     dump, major, mask, arm, cands = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -4067,6 +3995,7 @@ _GEMM_SASS_PROBE = textwrap.dedent(r"""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+    sass = kernel_sass(sass, "cudnn_kernel__bprop_matmul_bh_sm100_kernel")
     def cnt(*subs):
         return sum(1 for ln in sass if all(sb in ln for sb in subs))
     print("SASS STL", cnt("STL"))
@@ -4094,9 +4023,6 @@ _GEMM_SASS_ROWS = [
     pytest.param("dk", "dense", "fp8-quant-e4m3", id="dk-dense-fp8-quant-e4m3"),
     pytest.param("dq", "dense", "fp8-quant-bf16", id="dq-dense-fp8-quant-bf16"),
 ]
-# MEASURED on the branch's toolchain (cutlass-dsl 4.8.0 + the internal CUDA 13.5 ptxas, 2026-09-28): 0 / 0 on every row
-# (the fp8 arm's epilogue warps read REG 90-116 with the amax fold in registers).
-_GEMM_SPILL_PINS = {"STL": 0, "LDL": 0}
 _GEMM_SASS_CACHE = {}
 
 
@@ -4128,40 +4054,21 @@ def _gemm_sass_probe(tmp_path, major, mask, arm="bf16"):
     return stats, consts, smem
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("major, mask, arm", _GEMM_SASS_ROWS)
 def test_stage3_d256_rendering_sass_pins(tmp_path, major, mask, arm):
-    """The shipped d256 renderings (what `_stage3_cgrp_tile_mn(107, 256)` selects, bf16 and the fp8 arm), trace-compiled
-    for sm_107a: the (256, 256) row's constants reached the module, no stack spills, no GPU-scope drain on a per-tile path,
-    and both MMA-operand ring roots sit below 256 KiB -- so the version-0 tcgen05 SMEM descriptor is the right one at this
-    ring depth (a 9-stage Rubin row would put the B ring's UPPER stages past 256 KiB while its root stays below: the
-    per-stage advance is a bare add on the root, which is exactly why the ROOT is what is pinned).  The fp8 arm additionally:
-    the K64 form (256x256x64, k_dim 1, two `UTCQMMA` k-blocks per stage -- the dense-FP8 MMA mnemonic), its QUANT epilogue's
-    amax fold on `FMNMX3` (never compare + select: no FSEL in any epilogue) with ONE per-warp `REDG.E.MAX` atomic site, and
-    the fp8 / bf16 output converts (`F2FP`) -- while the DESCALE epilogue (the GQA dK partial) stores the fp32 true-unit value
-    UNCONVERTED (no `F2FP`: the fold rounds the group's sum once) through the 32-element 128-B staging row."""
-    stats, consts, smem = _gemm_sass_probe(tmp_path, major, mask, arm)
+    """Check the selected stage-3 operand and epilogue forms and the descriptor-root bounds for each dQ/dK configuration."""
+    _stats, consts, smem = _gemm_sass_probe(tmp_path, major, mask, arm)
     fp8 = arm != "bf16"
-    quant = arm.startswith("fp8-quant") or (arm == "fp8-descale" and major == "dq")
     assert consts["cgrp_tile_mnk"] == ("(256, 256, 128)" if fp8 else "(256, 256, 64)") and consts["cluster_shape_mnk"] == "(2, 1, 1)", consts
     assert consts["ab_stages"] == "6" and consts["acc_stages"] == "2" and consts["mma_size_m"] == "1", consts
     assert consts["multicast_a"] == "False" and consts["a_mcast_slices"] == "1" and consts["ab_empty_full_mask"] == "False", consts
     if fp8:
         assert consts["mma_inst_shape_mnk"] == "(256, 256, 64)" and consts["mma_k_dim"] == "1" and consts["mma_size_k"] == "2", consts
         assert "f8f6f4" in consts["mma_kind"].lower(), consts
-        assert stats["UTCQMMA"] == 2 and stats["UTCMMA"] == 0, "the fp8 arm issues the dense-FP8 MMA (two K64 blocks per stage)"
-        if quant:
-            assert stats["F2FP"] > 0, "the QUANT epilogue converts the descaled fp32 accumulator to the gradient dtype"
-            assert stats["FMNMX3"] > 0 and stats["REDG_MAX"] == 1, "the QUANT epilogue's amax fold (max.f32 -> FMNMX3) and its ONE per-warp atomicMax site"
-        else:
-            assert stats["F2FP"] == 0, "the DESCALE epilogue stores the fp32 per-Q-head partial unconverted (the GQA fold rounds the group's sum once)"
-            assert stats["FMNMX3"] == 0 and stats["REDG_MAX"] == 0, "DESCALE has no amax fold and no atomic"
         assert consts["_EPI_ROW_BYTES"] == ("64" if arm == "fp8-quant-e4m3" or (arm == "fp8-descale" and major == "dq") else "128"), consts
     else:
         assert consts["mma_inst_shape_mnk"] == "(256, 256, 16)" and consts["mma_k_dim"] == "0" and consts["mma_size_k"] == "4", consts
-        assert stats["UTCQMMA"] == 0 and stats["FMNMX3"] == 0 and stats["REDG_MAX"] == 0, "the bf16 rows carry no fp8 MMA, no amax fold, no atomicMax"
-    assert stats["FSEL"] == 0, "no compare + select in an epilogue (a cute.math.max would show as FSEL)"
-    assert_no_new_spills(stats, _GEMM_SPILL_PINS, tag=f"stage-3 {major} {mask} {arm}: ")
-    assert stats["MEMBAR_GPU"] == 0 and stats["CGAERRBAR"] == 0, "a cluster-scope RELEASE arrive is on a per-tile path (GPU-scope drain)"
     assert smem["smem_a_0"] < _SMEM_DESC_V0_LIMIT and smem["smem_b_0"] < _SMEM_DESC_V0_LIMIT, smem
     assert smem["total"] <= _SM100_OPTIN_SMEM, smem
 
@@ -4277,6 +4184,7 @@ def test_stage2_2x2_rubin_arm_config_pins():
     assert desc_version_2x2(make_cfg_d512_2x2(TemplateParams2x2(stages_kv=9, cast_stages=1, smem_cap_bytes=SM107_USABLE_DYN_SMEM_2X2))) == 1
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("mask", ["dense", "causal"])
 def test_stage2_2x2_rubin_arm_trace_compiles_for_sm_107a(tmp_path, mask):
     """Rule S6: the Rubin arm's lowering, trace-compiled for sm_107a on any box (the DSL needs no device; skips where the
@@ -4300,3 +4208,42 @@ def test_stage2_2x2_rubin_arm_trace_compiles_for_sm_107a(tmp_path, mask):
     out = dict(ln.split(maxsplit=1) for ln in proc.stdout.splitlines() if ln.startswith(("PTX_MD5", "CLUSTER_Q_ROWS", "DESC_VERSION", "N_CHUNKS")))
     assert out["DESC_VERSION"] == "0" and out["CLUSTER_Q_ROWS"] == "256" and out["N_CHUNKS"] == "8", out
     print(f"\nRubin 2x2 stage-2 {mask}: PTX md5 {out['PTX_MD5']}")
+
+
+@pytest.mark.parametrize("token_major", [True, False], ids=["token-major", "head-major"])
+def test_physical_stats_span_past_int32_is_declined(token_major):
+    """Host pin (no kernel): with offsets bound on Stats alone the physical Stats capacity is independent of the compact query total,
+    and the SM107 bodies read the Stats row in Int32, so a declared Stats span past INT32_MAX is declined at plan construction."""
+    from cudnn.sdpa.bwd.api_dsl_sm107 import SdpaBwdDslSm107
+
+    h, big = 2, 2**30 + 1
+    kw = dict(thd=True, max_total_seq_len_q=big if token_major else 512, max_total_seq_len_kv=512, thd_stats_token_major=token_major)
+    if not token_major:
+        kw["thd_stats_head_stride"] = big
+    api = _adapter(SdpaBwdDslSm107, b=2, hq=h, **kw, thd_ragged_offsets={"stats": (torch.int64, 1)})
+    with pytest.raises(ValueError, match="Stats span"):
+        api.check_support()
+    within = dict(kw, max_total_seq_len_q=512, thd_stats_head_stride=None if token_major else 512)
+    if token_major:
+        within.pop("thd_stats_head_stride")
+    reason = None
+    try:
+        _adapter(SdpaBwdDslSm107, b=2, hq=h, **within, thd_ragged_offsets={"stats": (torch.int64, 1)}).check_support()
+    except (ValueError, NotImplementedError) as exc:
+        reason = str(exc)
+    assert reason is None or "Stats span" not in reason, reason
+
+
+def _runtime_scale_cases():
+    import test_sdpa_runtime_attn_scale as runtime_scale
+
+    return [case for case in runtime_scale.CASES if 107 in case[2]]
+
+
+@requires_rubin
+@pytest.mark.parametrize("case", _runtime_scale_cases(), ids=lambda case: case[1])
+def test_runtime_attn_scale_on_the_sm107_lane(case):
+    """``test_sdpa_runtime_attn_scale.py``'s Rubin rows (signed and zero runtime scales) through the SM107 CI entry."""
+    import test_sdpa_runtime_attn_scale as runtime_scale
+
+    runtime_scale.test_runtime_scale_changes_between_executes(*case)

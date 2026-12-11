@@ -12,12 +12,15 @@ import math
 from operator import itemgetter
 
 import cudnn
-from cudnn.engines.base import BaseEngine, CompiledPlan
+from cudnn import cpp_launcher
+from cudnn.engines.base import BaseEngine, CompiledPlan, require_stream
 
-from cudnn.frost.device import build_device, current_device, multiprocessor_count
+from cudnn.frost.device import current_device, multiprocessor_count
 from cudnn.frost.workspace import WorkspaceLayout, carve_plan
 from ..graph_analyzer import analyze
 from .engine import FrostLaPlan, frost_la_gate, summary_support_gates
+
+TMA_PORTS = frozenset({"q", "k", "v", "O", "O_pre", "z", "dO", "dQ", "dK", "dV", "state_checkpoints"})
 
 
 def build_mamba2(graph):
@@ -54,7 +57,6 @@ def mamba2_support_gates(engine: str, facts) -> None:
             raise NotImplementedError(f"{engine}: 'state_indices' must be int32 or int64, got {facts.state_indices_dtype}")
         if facts.is_bwd:
             raise NotImplementedError(f"{engine}: 'state_indices' is a forward-only pool addressing mode")
-    io = (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
     state_dtypes = (cudnn.data_type.FLOAT, cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
     param_dtypes = (cudnn.data_type.FLOAT, cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
     for port, got in (("a", facts.a_dtype), ("dt_bias", facts.dt_bias_dtype), ("d", facts.d_dtype)):
@@ -87,8 +89,8 @@ def mamba2_support_gates(engine: str, facts) -> None:
             raise NotImplementedError(f"{engine}: 'd_initial_state' must mirror initial_state ({state_grad_want}), got an unset dtype")
         if facts.dg_dtype not in (facts.g_dtype, None):
             raise NotImplementedError(f"{engine}: 'dG' must match 'g' ({facts.g_dtype}), got {facts.dg_dtype}")
-        if facts.do_dtype not in io + (None,):
-            raise NotImplementedError(f"{engine}: 'dO' must be fp16/bf16, got {facts.do_dtype}")
+        if facts.do_dtype not in (facts.io_dtype, None):
+            raise NotImplementedError(f"{engine}: 'dO' must match the io dtype ({facts.io_dtype}), got {facts.do_dtype}")
         if facts.io_dtype is not None and facts.state_checkpoints_dtype not in checkpoint_dtypes + (None,):
             raise NotImplementedError(
                 f"{engine}: 'state_checkpoints' must be {' or '.join(str(w) for w in checkpoint_dtypes)}, got {facts.state_checkpoints_dtype}"
@@ -115,10 +117,7 @@ class Mamba2FrostEngine(BaseEngine):
         mamba2_support_gates("Mamba2FrostEngine", facts)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
-        handle = ctx.handle if ctx is not None else None
-        device = handle.device.ordinal if hasattr(handle, "device") else None
-        with build_device(device):
-            return FrostLaPlan(build_mamba2(graph))
+        return FrostLaPlan(build_mamba2(graph))
 
 
 def warmup_split_applies(dt_softplus: bool, dt_min: float, dt_max: float) -> bool:
@@ -130,6 +129,8 @@ class CompiledMamba2:
     """Compiled FROST Mamba-2 forward plan over the resolved node buffers.  ``choose_pieces`` fixes the scheme at
     build: ``uncut`` (one item per sequence and head), ``warmup`` (decay-warmup split-K) or ``chain`` (per-piece
     summaries and an fp32 state chain seeding every piece)."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, kernel_module):
         from .common.piece_chain import CHAIN_THREADS, LENGTH_RULE_PIECE_TOKENS, choose_pieces, piece_capacity, piece_table_layout, ragged_pieces
@@ -317,6 +318,7 @@ class CompiledMamba2:
         self.tensormap_words = tensormap_workspace_bytes(kernel_module, self.num_pieces) // 8
         regions.append(("tensormaps", layout.add(self.tensormap_words * 8, align=128), "int64", (self.tensormap_words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -398,7 +400,14 @@ class CompiledMamba2:
         q = views[self.index_q]
         if self.chain and self.chain_launch is not None:
             carved = workspace.carve(self.carve)
-            self.chain_launch(*self.chain_scalars, *self.chain_buffers((*views, *carved, None)), self.stream_type(int(stream or 0)), None, *fold_buffers)
+            cpp_launcher.launch(
+                self.chain_launch,
+                *self.chain_scalars,
+                *self.chain_buffers((*views, *carved, None)),
+                self.stream_type(require_stream(stream, type(self).__name__)),
+                None,
+                *fold_buffers,
+            )
             return
         k = views[self.index_k]
         v = views[self.index_v]
@@ -414,7 +423,7 @@ class CompiledMamba2:
         final_state = views[self.index_final_state] if self.index_final_state is not None else None
         state_checkpoints = views[self.index_state_checkpoints] if self.index_state_checkpoints is not None else None
         o_pre = views[self.index_o_pre] if self.index_o_pre is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
         if self.chain:
             self.run_chain(
@@ -564,6 +573,8 @@ class CompiledMamba2Bwd:
     """Compiled FROST Mamba-2 backward plan over the resolved node buffers: the nine gradients from the forward's
     checkpoint series (regenerated by the recompute kernel when absent, coarser than a chunk or fp32), the z gate ahead of
     the bprop, the dt-gate and parameter sums behind it, the per-head dQ / dK folded to the groups."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, bwd_module, prefill_module, recompute_module):
         from .common.host import tensormap_workspace_bytes
@@ -736,8 +747,10 @@ class CompiledMamba2Bwd:
         regions.append(("gate_slots", layout.add(self.n_slots * 8), "int32", (self.n_slots, 2)))
         if self.skip_bwd_in_kernel and self.d_per_channel:
             regions.append(("skip_bwd_part", layout.add(4 * self.n_slots * HO * V * 4), "float32", (4 * self.n_slots, HO, V)))
+            regions.append(("skip_bwd_part_flat", regions[-1][1], "float32", (4 * self.n_slots * HO * V,)))
         elif self.skip_bwd_in_kernel:
             regions.append(("skip_bwd_part", layout.add(4 * self.n_slots * HO * 4), "float32", (4 * self.n_slots, HO)))
+            regions.append(("skip_bwd_part_flat", regions[-1][1], "float32", (4 * self.n_slots * HO,)))
         regions.append(("dot_q", layout.add(total * HO * 4), "float32", (total, HO)))
         regions.append(("dot_k", layout.add(total * HO * 4), "float32", (total, HO)))
         regions.append(("gate_part_a", layout.add(self.n_slots * HO * 4), "float32", (self.n_slots * HO,)))
@@ -840,6 +853,7 @@ class CompiledMamba2Bwd:
                 ragged_recompute_words = tensormap_workspace_bytes(prefill_module, slots) // 8
                 regions.append(("ragged_recompute_tensormaps", layout.add(ragged_recompute_words * 8, align=128), "int64", (ragged_recompute_words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -919,9 +933,6 @@ class CompiledMamba2Bwd:
         o_pre = views[self.index_o_pre] if self.index_o_pre is not None else None
         dq = views[self.index_dq]
         dk = views[self.index_dk]
-        for port, grad, fold in (("dQ", dq, self.fold_dq), ("dK", dk, self.fold_dk)):
-            if fold and any(s % 2 for s in tuple(grad.stride())[:-1]):
-                raise ValueError(f"{self.plan_name}: buffer for {port!r} must have even outer strides (grouped B / C fold), got {tuple(grad.stride())}")
         dv = views[self.index_dv]
         dg = views[self.index_dg]
         da = views[self.index_da]
@@ -929,7 +940,7 @@ class CompiledMamba2Bwd:
         d_dt_bias = views[self.index_d_dt_bias] if self.index_d_dt_bias is not None else None
         dd = views[self.index_dd] if self.index_dd is not None else None
         dz = views[self.index_dz] if self.index_dz is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
         fold = self.index_following_state_grad is not None
         dcomposed = region["composed_dstate"] if fold else None
@@ -957,7 +968,7 @@ class CompiledMamba2Bwd:
             dg,
             region["gate_part_a"],
             region.get("gate_part_dt"),
-            skip_bwd_part.view(-1) if self.skip_bwd_in_kernel else None,
+            region.get("skip_bwd_part_flat"),
             da,
             d_dt_bias,
             dd if self.skip_bwd_in_kernel else None,
@@ -1312,6 +1323,8 @@ class CompiledMamba2Summary:
     ``final_state`` (``initial_state`` honored) and, when bound, ``transition``, the log2 of every sequence's decay
     product."""
 
+    tma_ports = TMA_PORTS
+
     def __init__(self, node, kernel_module):
         from .common.host import tensormap_workspace_bytes
         from .common.piece_chain import CHAIN_THREADS, choose_pieces, piece_capacity, piece_table_layout
@@ -1419,6 +1432,7 @@ class CompiledMamba2Summary:
             tail_words = tensormap_workspace_bytes(mamba2_prefill_f16, self.tail_pieces_total) // 8
             regions.append(("tail_tensormaps", layout.add(tail_words * 8, align=128), "int64", (tail_words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1454,7 +1468,7 @@ class CompiledMamba2Summary:
         dt_bias = views[self.index_dt_bias] if self.index_dt_bias is not None else None
         final_state = views[self.index_final_state]
         transition = views[self.index_transition] if self.index_transition is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
 
         if self.chain:
@@ -1565,6 +1579,8 @@ class CompiledMamba2SummaryBwd:
     head), the reverse state-gradient recurrence seeded by ``d_final_state`` (zero when unbound) writing
     ``d_initial_state`` and, when bound, ``transition``, the log2 of every sequence's decay product."""
 
+    tma_ports = TMA_PORTS
+
     def __init__(self, node, kernel_module):
         from .common.host import tensormap_workspace_bytes
         from .common.piece_chain import CHAIN_THREADS, choose_pieces, piece_capacity, piece_table_layout
@@ -1673,6 +1689,7 @@ class CompiledMamba2SummaryBwd:
             tail_words = tensormap_workspace_bytes(mamba2_prefill_f16, self.tail_pieces_total) // 8
             regions.append(("tail_tensormaps", layout.add(tail_words * 8, align=128), "int64", (tail_words,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1708,7 +1725,7 @@ class CompiledMamba2SummaryBwd:
         dt_bias = views[self.index_dt_bias] if self.index_dt_bias is not None else None
         dstate0 = views[self.index_d_initial_state]
         transition = views[self.index_transition] if self.index_transition is not None else None
-        stream = stream if stream is not None else 0
+        stream = require_stream(stream, type(self).__name__)
         region = dict(zip(self.carve_names, workspace.carve(self.carve)))
 
         if self.chain:
@@ -1810,10 +1827,11 @@ class Mamba2SummaryFrostEngine(BaseEngine):
             raise NotImplementedError(f"Mamba2SummaryFrostEngine: the state dimension must be 128, got {facts.d_qk}")
         if facts.d_v != 64:
             raise NotImplementedError(f"Mamba2SummaryFrostEngine: the head dim must be 64, got {facts.d_v}")
+        if facts.h_v != facts.h_o:
+            raise NotImplementedError(f"Mamba2SummaryFrostEngine: x (v) must carry every head ({facts.h_o}); B / C (k / q) may be grouped")
+        if facts.a_dtype not in (cudnn.data_type.FLOAT, cudnn.data_type.BFLOAT16, cudnn.data_type.HALF, None):
+            raise NotImplementedError(f"Mamba2SummaryFrostEngine: 'a' must be fp32/bf16/fp16, got {facts.a_dtype}")
         summary_support_gates("Mamba2SummaryFrostEngine", facts, graph)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
-        handle = ctx.handle if ctx is not None else None
-        device = handle.device.ordinal if hasattr(handle, "device") else None
-        with build_device(device):
-            return FrostLaPlan(build_mamba2_summary(graph))
+        return FrostLaPlan(build_mamba2_summary(graph))

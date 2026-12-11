@@ -5,7 +5,7 @@
 
 import pytest
 
-from frost_test_utils import run_sass_probe, sass_probe_source
+from frost_test_utils import run_sass_probe, forward_sass_probe_source
 
 _BODY = """
 d = params_kw.pop("__d")
@@ -37,6 +37,7 @@ _PAGED = dict(
 )
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     "params",
     [
@@ -55,6 +56,6 @@ def test_service_warpgroup_has_one_register_release(tmp_path, params):
     The old four role-local service sites made five releases in the cubin.
     Equal register counts do not make distinct instruction sites collective.
     """
-    probe = run_sass_probe(tmp_path, probe_src=sass_probe_source(_BODY, _COUNTS), arch="sm_107a", params=params, tag="register_release")
+    probe = run_sass_probe(tmp_path, probe_src=forward_sass_probe_source(_BODY, _COUNTS), arch="sm_107a", params=params, tag="register_release")
     assert probe.stats["RELEASE"] == 2, probe.stats
     assert probe.stats["ACQUIRE"] == 2, probe.stats

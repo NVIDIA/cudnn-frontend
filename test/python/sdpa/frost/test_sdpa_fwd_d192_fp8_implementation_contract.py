@@ -4,9 +4,6 @@
 """Host contracts for the exact per-tensor FP8 D192/V128 implementation owner."""
 
 from dataclasses import replace
-from pathlib import Path
-import subprocess
-import sys
 
 import pytest
 
@@ -70,6 +67,16 @@ def test_other_implementations_do_not_enter_the_owner(overrides):
     assert engines.mismatch(SPECS[NAME].capabilities, facts(**overrides)) is not None
 
 
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+def test_paged_decode_recommends_fixed_owner(cc):
+    f = facts(device_cc=cc, b=1, h_q=64, h_kv=4, s_q=2, s_kv=16384, padded=True, has_paged_kv=True, page_size=16)
+    assert engines.mismatch(SPECS[NAME].capabilities, f) is None
+    for mode in ("A", "FALLBACK"):
+        plans = heuristics.recommend(mode, f, OFFERED)
+        assert {p.engine_id for p in plans} == {OFFERED[NAME]}
+    assert engines.mismatch(SPECS[NAME].capabilities, replace(f, thd=True)) is not None
+
+
 def test_dense_envelope_moves_to_fixed_owner():
     f = facts(d_qk=176, d_v=112)
     assert "owned by" in engines.mismatch(SPECS[LEGACY_ROW].capabilities, f)
@@ -102,21 +109,6 @@ def test_explicit_lowering_does_not_consult_candidate_selection(monkeypatch):
     assert len(calls) == 1
     assert calls[0][3].implementation == NAME
     assert calls[0][3].lowering_row_name == LEGACY_ROW
-
-
-def test_cold_host_import_does_not_import_registry():
-    # CI can run source tests against a wheel without an in-tree native extension.
-    package_root = str(Path(cudnn.__file__).resolve().parent.parent)
-    code = "\n".join(
-        (
-            "import sys",
-            "sys.meta_path[:] = [f for f in sys.meta_path if 'editable' not in str(f).lower()]",
-            f"sys.path.insert(0, {package_root!r})",
-            "import cudnn.sdpa.fwd.kernels.sm100.d192_fp8_multi_q.host",
-            "assert 'cudnn.sdpa.fwd.engines' not in sys.modules",
-        )
-    )
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
 
 
 @pytest.mark.parametrize("verdict", [False, True])

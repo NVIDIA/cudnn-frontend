@@ -200,7 +200,8 @@ _PROBE_SRC = textwrap.dedent('''
             scalar = words.subview(tid).load()
             consume_then_arrive(mb, (w64, [tile, half], (byte, scalar)), release_zero(rz_arg))
             acc = acc + cutlass.Int32(scalar)
-        mOut[tid] = acc
+        # Keep steps live in every form so pruning cannot renumber rz_arg.
+        mOut[tid] = acc + steps
 
 
     consume_site_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -300,6 +301,7 @@ def _unread_loaded_registers(sass):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("form", HELPER_FORMS)
 @pytest.mark.parametrize("arch", ARCHS)
 def test_the_arrive_of_every_form_is_computed_from_every_loaded_register(renders, arch, form):
@@ -312,6 +314,12 @@ def test_the_arrive_of_every_form_is_computed_from_every_loaded_register(renders
     assert site.parameter.endswith("_param_3"), f"the mask is not the release-zero (the kernel's fourth parameter): {site.parameter}"
     assert site.loads == 5 and site.loaded_registers == WORDS_PER_RELEASE, (site.loads, site.loaded_registers)
     spelling, predicated, counted = ARRIVE_SPELLING[form]
+    if form == "peer_all":
+        # PTX defaults to .release.cta when both qualifiers are omitted.
+        # The compiler can also materialize the default count of one.
+        assert site.text.split()[0] in (spelling, "mbarrier.arrive.shared::cluster.b64"), site.text
+        assert site.count == 1, f"{form}: expected one arrival per lane, got {site.count} -- {site.text}"
+        return
     assert spelling in site.text, site.text
     assert site.text.startswith("@%p") == predicated, f"{form}: predicate -- {site.text}"
     count_operand = site.text.split("]", 1)[1].strip(" ;,")
@@ -320,6 +328,7 @@ def test_the_arrive_of_every_form_is_computed_from_every_loaded_register(renders
         assert count_operand.startswith("%r"), f"{form}: the count of a predicated arrive must be a register, never an immediate -- {site.text}"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("form", CONTROL_FORMS)
 @pytest.mark.parametrize("arch", ARCHS)
 def test_the_controls_have_no_dependent_arrive(renders, arch, form):
@@ -334,6 +343,7 @@ def test_the_controls_have_no_dependent_arrive(renders, arch, form):
     assert not sites[0].dependent, f"{form}: {sites[0]}"
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("form", HELPER_FORMS + CONTROL_FORMS)
 @pytest.mark.parametrize("arch", ARCHS)
 def test_disassembly_reads_the_loaded_registers_in_front_of_the_release(renders, arch, form):
@@ -353,6 +363,7 @@ def test_disassembly_reads_the_loaded_registers_in_front_of_the_release(renders,
         pytest.skip(f"{arch} {form}: this toolchain keeps the dependence of the forbidden spelling: revisit the sentence in Rule 11")
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("case", list(REFUSALS))
 def test_misuse_is_refused_at_trace_time(renders, case):
     """Each way to pass nothing, a constant, a derived duplicate or a visible zero raises with a message that names it."""
@@ -362,6 +373,7 @@ def test_misuse_is_refused_at_trace_time(renders, case):
     assert REFUSALS[case] in line, line
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("case", list(ACCEPTED))
 def test_accepted_call_shapes_keep_the_dependence(renders, case):
     """Inside a dynamic loop and branch, through a ``@cute.jit`` function, and with 64-bit, float, half and byte values: every

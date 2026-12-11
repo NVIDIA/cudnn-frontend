@@ -95,6 +95,7 @@ def test_prepared_plan_device_matches_its_compile_target(explicit, owner, monkey
     import torch
     from cudnn.frost import device
     from cudnn.sdpa.bwd import prepared_sm100
+    from cudnn.sdpa.bwd.d128_contract import WORKSPACE_SLACK
     from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm100
     from cudnn.sdpa.bwd.api_dsl_sm107_d512 import SdpaBwdDslSm107D512
     from cudnn.sdpa.bwd.kernels.sm100.d512_f16_2x2.host import SdpaBwdDslSm100D512TwoByTwo
@@ -129,7 +130,7 @@ def test_prepared_plan_device_matches_its_compile_target(explicit, owner, monkey
         _dq_b_head_group=1,
         dtype=torch.bfloat16,
         scale_softmax=512**-0.5,
-        scratch_workspace_bytes=lambda: 132352,
+        scratch_workspace_bytes=lambda: 132352 + WORKSPACE_SLACK,
     )
     api = object.__new__(Adapter)
     api.__dict__.update(attrs)
@@ -294,6 +295,7 @@ def test_base_record_and_4x1_config_are_unchanged():
     assert cfg.TILE_M * cfg.CTA_MMA == 256 == CfgBwdD512x2().CLUSTER_Q_ROWS
 
 
+@pytest.mark.host_only(80)
 def test_make_bwd_decode_reads_the_span_through_getattr_defaults():
     """``_common.make_bwd_decode`` serves both geometries: the span and the block count are ``getattr`` reads whose
     defaults are the 4x1 arithmetic (``TILE_M * CTA_MMA``, ``CTA_MMA``) -- pinned on the SOURCE, since the decode
@@ -334,6 +336,7 @@ def test_validator_rejects(params, match):
         make_cfg_d512_2x2(params)
 
 
+@pytest.mark.host_only(80)
 def test_debug_clk_lever_is_append_only_default_off_and_declared_after_the_slabs():
     """The stage-2 attribution lever (``TemplateParams2x2.debug_clk``): the LAST field of the record (append-only, so every
     positional caller and every recorded ``repr`` of a default record is unchanged), default 0 -> ``CFG.DEBUG_CLK == 0`` and
@@ -360,6 +363,7 @@ def test_debug_clk_lever_is_append_only_default_off_and_declared_after_the_slabs
     assert "_wait_plain(mb, phase, poll)" in clk_branch and "clock64()" in clk_branch
 
 
+@pytest.mark.host_only(80)
 def test_4x1_debug_clk_lever_is_a_sibling_record_default_off_and_wraps_every_wait():
     """The 4x1 role split's attribution lever (``TemplateParamsDbg``): a base ``TemplateParams`` renders ``DEBUG_CLK 0``
     (the shipped kernel, PTX md5 pinned in test_sdpa_bwd_dsl_sm100.py), the lever reaches the config only from the
@@ -430,6 +434,7 @@ def test_stages_acc_4_fills_tmem():
 # --------------------------------------------------------------------------- the kernel source's pins
 
 
+@pytest.mark.host_only(80)
 def test_kernel_source_pins():
     """Source-level rules of the sibling kernel: every SmemTile takes ``desc_version=DESC_VERSION`` (bound once from the
     config), every ``@cute.kernel`` is followed by the cuDNN symbol prefix (Rule 6), the four THD descriptor slots keep
@@ -499,3 +504,20 @@ def test_fixed_stage2_identity_ignores_legacy_switch(twin, cc, dtype, profile, m
         assert fixed._stage2_file() == expected_file
         assert fixed._stage2_record(fields) == expected_record
         assert Path(api_dsl._sm100_kernel_path(fixed._stage2_file())).is_file()
+
+
+@pytest.mark.parametrize("cc,rubin_arm", [((10, 0), False), ((10, 3), False), ((10, 7), True), ((11, 0), False)])
+def test_stage2_record_levers_follow_the_part(cc, rubin_arm, monkeypatch):
+    """The 2x2 ring levers follow the device's shared memory: the Rubin arm on cc 10.7 only, the SM100 arm elsewhere."""
+    from cudnn.sdpa.bwd import api_dsl
+    from cudnn.sdpa.bwd.kernels.sm100.d512_f16_2x2.host import SdpaBwdDslSm100D512TwoByTwo
+
+    fields = dict(dtype_qkv=DTYPE_BF16, window_right=None, window_left=None, bottom_right=False, thd_varlen=False)
+    expected = TemplateParams2x2(**fields, **(_SM107 if rubin_arm else {}))
+    monkeypatch.setattr(api_dsl, "STAGE2_2X2", True)
+    for host_type in (SdpaBwdDslSm100D512TwoByTwo, api_dsl.SdpaBwdDslSm100):
+        host = object.__new__(host_type)
+        host._device_cc = lambda: cc
+        record = host._stage2_record(fields)
+        assert record == expected, (host_type.__name__, cc, record)
+        assert smem_bytes_2x2(make_cfg_d512_2x2(record)) <= record.smem_cap_bytes

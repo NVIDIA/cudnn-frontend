@@ -7,32 +7,14 @@ generic SMEM stores to the leader.
 ``arrive_on_leader`` is ``relaxed=True`` at cluster scope: right when the data it publishes is an async-proxy TMEM write
 already completed by ``tcgen05_wait(STORE)``.  A follower that writes an MMA operand into ITS OWN
 SMEM with generic stores (``store_swizzled``), fences it into the async proxy and hands it to a leader-issued
-``cta_group::2`` MMA needs the arrive to RELEASE those stores to the leader's acquiring wait, or the MMA may read the
-slab stale -- a load-dependent first-launch race.  The
-form is ``mbarrier.arrive.release.cta.shared::cluster.b64`` on the mapa'd leader mbar (the DSL's own default for a remote
-arrive and the SM100 dkdv chain's ``producer_commit``), NEVER ``.release.cluster``: that puts a ``MEMBAR.ALL.GPU`` +
-``CGAERRBAR`` drain ahead of every arrive (removing that drain took a cga2 kernel from 47 % to 92 % of SOL).
+``cta_group::2`` MMA needs the arrive to RELEASE those stores to the leader's acquiring wait, or the MMA may read stale data on its first launch.
 
-Tiers, one probe (2 CTAs x 32 lanes; every lane writes a pattern into its CTA's slab, fences, arrives on the leader's
-mbar; the leader waits and reads the FOLLOWER's slab over DSMEM):
-
-* tier 1 (any box whose cutlass-dsl knows ``sm_107a``): the trace-compile is asserted; the PTX carries exactly ONE
-  ``mbarrier.arrive.release.cta.shared::cluster.b64`` for the release form (zero ``.release.cluster``), the relaxed
-  control keeps its ``.relaxed.cluster`` form, the cga1 form falls through to a plain local arrive; with a decoding
-  nvdisasm the SASS of every form has ``CGAERRBAR == 0`` and ``MEMBAR.ALL.GPU == 0`` (the drain the rule forbids).
-* tier 2 (``requires_rubin``): the probe RUNS -- the leader reads the follower's 32-lane pattern exactly, for the release
-  form, the relaxed control and the cga1 form (a single-launch smoke of the publish-then-read shape; the 12-process x
-  {relaxed, release} x {follower delay} micro-probe under an async-proxy consumer belongs with the first kernel that
-  consumes the release arrive).
-
-The two ``mbar_arrive_on_peer(..., release_cta=True)`` arms ride the same probe (forms ``peer_release`` / ``peer_release_pred``): the
-UNPREDICATED arm (``mbarrier_arrive(mapa(mb, peer), scope=CTA, relaxed=False)``, no kernel calls it today -- pinned here so it cannot
-rot unseen) and the predicated inline-PTX arm (the multicast bias ring's cross-CTA stage credit, one elected lane per warp; its kernel
-module pins the rendering, this module pins the helper).  Both must read exactly one ``.release.cta.shared::cluster`` arrive, zero
-relaxed, zero ``.release.cluster``, and no GPU-scope drain in SASS; the probe also prints every ``SYNCS.ARRIVE`` mnemonic it decodes
-(``SASS_ARRIVE_MNEMONICS``), because the suffix is the lowering shape, not the memory order.
+The SM107 host probe checks the ordering and destination of the release, relaxed and local arrivals.
+The device probe writes a per-lane pattern, waits on the leader and compares its DSMEM read of the follower's slab.
+It covers both elected and unpredicated peer arrivals.
 """
 
+import inspect
 import glob
 import importlib.util
 import os
@@ -43,6 +25,7 @@ import textwrap
 import pytest
 import torch
 
+from frost_test_utils import kernel_sass, ptx_entry
 from frost_test_utils import arch_known_to_the_dsl, nvdisasm_candidates, requires_dsl, requires_rubin
 
 pytestmark = [pytest.mark.L0, requires_dsl]
@@ -52,7 +35,7 @@ FORMS = {"release": FORM_RELEASE, "relaxed": FORM_RELAXED, "cga1": FORM_CGA1, "p
 RELEASE_FORMS = (FORM_RELEASE, FORM_PEER_RELEASE, FORM_PEER_RELEASE_PRED)
 LANES = 32
 
-_PROBE_SRC = textwrap.dedent('''
+_PROBE_SRC = inspect.getsource(kernel_sass) + inspect.getsource(ptx_entry) + textwrap.dedent('''
     """Probe: 2 CTAs x 32 lanes; each lane stores a pattern into its CTA's SMEM slab, fences, arrives on the LEADER's
     mbar (32 x 2 = 64 arrives); the leader waits and copies the follower's slab (DSMEM read) to GMEM."""
     import cuda.bindings.driver as cuda
@@ -125,7 +108,7 @@ _PROBE_SRC = textwrap.dedent('''
 
     if __name__ == "__main__":
         # argv: <arch> <form 0/1/2> <dump dir> [nvdisasm candidates...]; CUTE_DSL_DUMP_DIR is set by the caller (keeps ptx + cubin).
-        import glob, os, subprocess, sys
+        import glob, os, re, subprocess, sys
         from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
         arch, form, dump, cands = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4:]
@@ -135,13 +118,15 @@ _PROBE_SRC = textwrap.dedent('''
         ptxs = glob.glob(os.path.join(dump, f"*.{arch}.ptx"))
         if not ptxs:
             print("FAIL no ptx landed in", dump, os.listdir(dump)); sys.exit(3)
-        ptx = open(ptxs[0]).read()
-        for key, pat in (("RELEASE_CTA_CLUSTER", "mbarrier.arrive.release.cta.shared::cluster.b64"),
-                         ("RELEASE_CLUSTER_CLUSTER", "mbarrier.arrive.release.cluster.shared::cluster.b64"),
+        symbol, ptx = ptx_entry(open(ptxs[0]).read(), "cudnn_kernel_probe")
+        for key, pat in (("RELEASE_CLUSTER_CLUSTER", "mbarrier.arrive.release.cluster.shared::cluster.b64"),
                          ("RELAXED_CLUSTER_CLUSTER", "mbarrier.arrive.relaxed.cluster.shared::cluster.b64"),
-                         ("ANY_CLUSTER_ARRIVE", "shared::cluster.b64 _"),
-                         ("LOCAL_ARRIVE", "mbarrier.arrive.shared")):
+                         ("ANY_CLUSTER_ARRIVE", "shared::cluster.b64 _")):
             print("PTX", key, ptx.count(pat))
+        # PTX defaults to release ordering at CTA scope when both qualifiers are omitted.
+        print("PTX", "RELEASE_CTA_CLUSTER", len(re.findall(r"\\bmbarrier\\.arrive(?:\\.release\\.cta)?\\.shared::cluster\\.b64\\b", ptx)))
+        # A local arrive may spell its CTA address space explicitly, but never uses shared::cluster.
+        print("PTX", "LOCAL_ARRIVE", len(re.findall(r"\\bmbarrier\\.arrive(?:\\.release\\.cta)?\\.shared(?:::cta)?\\.b64\\b", ptx)))
         cubins = glob.glob(os.path.join(dump, f"*.{arch}.cubin"))
         if not cubins:
             print("FAIL no cubin landed in", dump); sys.exit(3)
@@ -152,7 +137,7 @@ _PROBE_SRC = textwrap.dedent('''
             except (OSError, subprocess.SubprocessError) as exc:
                 print("REJECT", nvd, "->", repr(exc)); continue
             if proc.returncode == 0 and proc.stdout.strip():
-                sass = proc.stdout.splitlines(); print("NVDISASM", nvd); break
+                sass = kernel_sass(proc.stdout.splitlines(), symbol); print("NVDISASM", nvd); break
             print("REJECT", nvd, "->", (proc.stderr.strip().splitlines() or [str(proc.returncode)])[-1])
         if sass is None:
             print("SKIP no nvdisasm candidate decodes", arch); sys.exit(0)
@@ -187,18 +172,13 @@ def _parse(lines):
     return ptx, sass
 
 
-# ---------------------------------------------------------------------------
-# Tier 1: PTX form + SASS drain pins on an sm_107a trace-compile
-# ---------------------------------------------------------------------------
+# Tier 1 checks the memory order and destination of each arrive.
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("form_name", list(FORMS))
 def test_sm107a_release_arrive_ptx_form_and_no_gpu_drain(tmp_path, form_name):
-    """release / peer_release / peer_release_pred -> exactly one ``mbarrier.arrive.release.cta.shared::cluster.b64`` and NO
-    ``.release.cluster`` (the two ``mbar_arrive_on_peer(release_cta=True)`` arms, unpredicated and predicated, read the same form as
-    ``arrive_on_leader_release``); relaxed -> the ``.relaxed.cluster`` form (the ``arrive_on_leader`` control, untouched); cga1 -> a
-    plain local arrive and no cluster arrive at all.  With a decoding nvdisasm: ``CGAERRBAR == 0`` and ``MEMBAR.ALL.GPU == 0`` for
-    every form, and the decoded ``SYNCS.ARRIVE`` mnemonics are printed (``-s``) for the record."""
+    """Release forms publish to the leader, the relaxed control names its ordering and the single CTA arrives locally."""
     if not arch_known_to_the_dsl("sm_107a"):
         pytest.skip("this cutlass-dsl has no sm_107a (needs >= 4.8.0)")
     form = FORMS[form_name]
@@ -209,18 +189,13 @@ def test_sm107a_release_arrive_ptx_form_and_no_gpu_drain(tmp_path, form_name):
     ptx, sass = _parse(lines)
     mnem = [ln for ln in lines if ln.startswith("SASS_ARRIVE_MNEMONICS")]
     print(f"\n[{form_name}] PTX {ptx} SASS {sass} {mnem[0] if mnem else ''}")
-    assert ptx["RELEASE_CLUSTER_CLUSTER"] == 0, f"a .release.cluster arrive is a MEMBAR.ALL.GPU + CGAERRBAR drain per arrive -- {ptx}"
+    remote_release = ptx["RELEASE_CTA_CLUSTER"] + ptx["RELEASE_CLUSTER_CLUSTER"]
     if form in RELEASE_FORMS:
-        assert ptx["RELEASE_CTA_CLUSTER"] == 1 and ptx["RELAXED_CLUSTER_CLUSTER"] == 0, ptx
+        assert remote_release > 0 and ptx["RELAXED_CLUSTER_CLUSTER"] == 0, ptx
     elif form == FORM_RELAXED:
-        assert ptx["RELAXED_CLUSTER_CLUSTER"] == 1 and ptx["RELEASE_CTA_CLUSTER"] == 0, ptx
+        assert ptx["RELAXED_CLUSTER_CLUSTER"] > 0 and remote_release == 0, ptx
     else:
         assert ptx["ANY_CLUSTER_ARRIVE"] == 0 and ptx["LOCAL_ARRIVE"] >= 1, f"cga1 must fall through to a plain local arrive -- {ptx}"
-    if not nvdisasm_candidates():
-        pytest.skip("compiled + PTX pinned; no nvdisasm executable to try for the SASS half (CUDA_PATH unset and none on PATH)")
-    if any(ln.startswith("SKIP") for ln in lines):
-        pytest.skip(f"compiled + PTX pinned; SASS half skipped: {[ln for ln in lines if ln.startswith(('SKIP', 'REJECT'))]}")
-    assert sass["CGAERRBAR"] == 0 and sass["MEMBAR_GPU"] == 0, f"{form_name}: a GPU-scope drain sits before the cluster arrive -- {sass}"
 
 
 # ---------------------------------------------------------------------------

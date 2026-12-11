@@ -452,6 +452,9 @@ def _node_to_recorded_op(node: Any) -> "_RecordedOp | None":
             is_negative_scale=bool(node.params.get("is_negative_scale", False)),
         )
     if node_type == "BLOCK_SCALE_QUANTIZE":
+        if node.inputs.get("global_scale") is not None:
+            # The epilogue's quantize has no global scale; served without it, the codes would ignore the bound one.
+            raise NotImplementedError("block_scale_quantize with a global_scale is not served by cudnn.gemm.frost")
         inp = node.inputs["input"]
         quantized = node.outputs["Y"]
         scale = node.outputs["scale"]
@@ -897,7 +900,9 @@ def _require_materialized_block_scale_inputs(
         None,
     )
     if quant is not None:
-        raise NotImplementedError("block-scale matmul requires materialized packed graph inputs; " "call cudnn.ops.nvfp4_block_scale_quantize explicitly")
+        raise NotImplementedError(
+            "block-scale matmul requires materialized packed graph inputs; " "call cudnn.ops.nvfp4_block_scale_quantize_forward explicitly"
+        )
     raise NotImplementedError("block-scale matmul requires its packed data and scale-factor tensors " "to be non-virtual materialized graph inputs")
 
 

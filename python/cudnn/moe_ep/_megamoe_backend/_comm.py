@@ -193,6 +193,12 @@ class SymmetricSlab:
             raise RuntimeError("symmetric slab requires cleanup before allocation")
         if self._root is not None and self._mapping is not None:
             return
+        self.allocate_root()
+        self.initialize_mapping()
+
+    def allocate_root(self) -> None:
+        """Allocate collectively before any rank-local initialization."""
+
         if self._root is not None:
             raise RuntimeError("symmetric slab has an allocation pending cleanup")
 
@@ -206,6 +212,13 @@ class SymmetricSlab:
         if not isinstance(root, torch.Tensor):
             raise TypeError("symmetric memory provider must return a torch.Tensor")
         self._root = root
+
+    def initialize_mapping(self) -> None:
+        """Initialize the root and discover peer addresses without freeing it."""
+
+        root = self._root
+        if root is None or self._mapping is not None:
+            raise RuntimeError("symmetric root must be newly allocated before mapping")
         try:
             if root.dtype is not torch.uint8 or root.numel() < self._nbytes:
                 raise ValueError("symmetric root must be a uint8 tensor with at least " f"{self._nbytes} elements")

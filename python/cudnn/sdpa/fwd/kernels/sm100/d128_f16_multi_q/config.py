@@ -42,6 +42,7 @@ from cudnn.sdpa.fwd.config_d128_family import (
     BIAS_MAX_FORMS,
     BIAS_MAX_HW_UPPER_BOUND,
     BIAS_MCAST_CTAS,
+    BIAS_MODE_GMEM,
     BIAS_MODES,
     BIAS_MODE_NONE,
     BIAS_MODE_RESIDENT,
@@ -281,6 +282,18 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
     if params.thd_varlen and params.split_kv > 1:
         raise ValueError("THD split-KV requires the single-Q implementation")
     _validate_params("d128", params)
+    # The per-key kv_mask and the bias read from GMEM (the -inf softmax body) on the 128-wide tile: no SMEM block, so the geometry is
+    # the plain record's.
+    kv_mask_form = int(getattr(params, "kv_mask_form", 0))
+    if kv_mask_form not in KV_MASK_FORMS:
+        raise ValueError(f"d128: kv_mask_form must be 0 / 1 (bit word) / 2 / 3 (additive io-dtype / fp32 vector); got {kv_mask_form}")
+    bias_mode = int(getattr(params, "bias_mode", 0))
+    if bias_mode not in (BIAS_MODE_NONE, BIAS_MODE_GMEM):
+        raise ValueError("d128: the staged additive bias is served on the 32- / 64-wide tiles; the 128-wide operands leave its block no room")
+    if (kv_mask_form or bias_mode) and (
+        params.thd_varlen or params.split_kv != 1 or params.pack_gqa or params.paged_kv or params.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2)
+    ):
+        raise ValueError("d128: the bias / per-key kv_mask serve dense, unsplit, unpaged, non-PackGQA graphs with half K/V storage")
     b = bpe(params.dtype_qkv)
     fp8 = params.dtype_qkv <= 1  # E4M3/E5M2 inputs → MXFP8 kernel
     dtype_o = params.dtype_qkv if params.dtype_o < 0 else params.dtype_o
@@ -312,7 +325,7 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         K_SWZ_BYTES=q_swz_bytes(128, b),
         V_SWZ_BYTES=v_swz_bytes(128, params.cta_mma, b_v),
         O_SWZ_BYTES=o_swz_bytes(128, b_o, o_div),
-        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv),
+        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv, fp8_p=not params.pv_bf16),
         TILE_K_HW_BMM1=tile_k_hw_fp8,
         TILE_K_HW_BMM2=16 if params.pv_bf16 else tile_k_hw_fp8,
         # KV stage depth scales with the cluster width, as in cuDNN's own
@@ -328,6 +341,8 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         # tile boundary of the short packed GQA legs that run cga1.  The two-stream per-tensor fp8 decode holds a
         # K/V pair per step and runs 4 at cga1.
         STAGES_KV=(4 if (params.cta_mma == 2 or params.dual_kv_stream) else cga1_kv_stages) if fp8 else 2,
+        BIAS_MODE=bias_mode,
+        KV_MASK_FORM=kv_mask_form,
         MASK_FLAGS=_mask_flags_from(params),
         WINDOW_LEFT=params.window_left or 0,
         WINDOW_RIGHT=params.window_right or 0,
@@ -535,7 +550,7 @@ def make_cfg_d64(params: TemplateParams) -> Tuple[CfgD64, TmaIters]:
         K_SWZ_BYTES=q_swz_bytes(64, b),
         V_SWZ_BYTES=v_swz_bytes(64, params.cta_mma, b_v),
         O_SWZ_BYTES=o_swz_bytes(64, b_o, o_pack_div(dtype_o)),
-        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv),
+        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv, fp8_p=not params.pv_bf16),
         TILE_K_HW_BMM1=tile_k_hw_fp8,
         TILE_K_HW_BMM2=16 if params.pv_bf16 else tile_k_hw_fp8,
         # Deeper KV pipeline than d128's 2. The halved d64 slabs pay for it

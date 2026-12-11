@@ -15,12 +15,11 @@ from dataclasses import dataclass, field
 from typing import Any, List, Tuple, Optional
 import logging
 import sys
-import threading
 import cuda.bindings.driver as cuda
 import cutlass
 
 import cutlass.cute as cute
-from cudnn._experimental_warnings import warn_experimental_api_once
+from cudnn._experimental_warnings import is_lowering_graph_plan, warn_experimental_api_once
 from cudnn._buffer_utils import check_buffers_disjoint, tensor_byte_span
 
 # ``TupleDict`` lives in the DSL-free ``cudnn._tupledict`` (the QSA front doors return it without importing this module, whose import
@@ -85,26 +84,6 @@ def is_sm107_device() -> bool:
 def get_device_type() -> str:
     """Return the architecture family used by SM100 grouped GEMM wrappers."""
     return "rubin" if is_sm107_device() else "blackwell"
-
-
-_experimental_api_warnings_emitted = set()
-_experimental_api_warnings_lock = threading.Lock()
-
-
-def warn_experimental_api_once(logger: logging.Logger, api_name: str) -> None:
-    """Emit the experimental API warning once per API class per process."""
-    with _experimental_api_warnings_lock:
-        if api_name in _experimental_api_warnings_emitted:
-            return
-        _experimental_api_warnings_emitted.add(api_name)
-
-    logger.warning("%s is an experimental API", api_name)
-
-
-def _reset_experimental_api_warning_registry() -> None:
-    """Reset experimental API warning state for tests."""
-    with _experimental_api_warnings_lock:
-        _experimental_api_warnings_emitted.clear()
 
 
 @dataclass(frozen=True)
@@ -450,6 +429,8 @@ class APIBase(ABC):
         self._logger = logging.getLogger(self.__class__.__name__)
 
     def _warn_experimental_api(self) -> None:
+        if is_lowering_graph_plan():
+            return
         warn_experimental_api_once(self._logger, self.__class__.__name__)
 
     @abstractmethod

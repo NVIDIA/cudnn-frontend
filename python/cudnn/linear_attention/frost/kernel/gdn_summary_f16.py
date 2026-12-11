@@ -109,8 +109,9 @@ from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b
 from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_tensormap_acquire
 from .gdn_summary_config import CFG
 from .gdn_tinv_f16 import tinv_rows
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 STATE_DIMS = (64, 128)
 
 
@@ -368,7 +369,7 @@ def tcgen05_mma_warp(
     elect_one = nvvm.elect_sync()
 
     nvvm.tcgen05_alloc(tmem_base_slot, cutlass.Int32(512), group=nvvm.CTAGroup.CTA_1)
-    nvvm.barrier_cta_sync_aligned(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
+    nvvm.barrier_cta_sync(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
 
     # ---- chunk-invariant GEMM descriptors (rows = DV for chain H, d_m for chain M) ----
     bytes_per_element = cfg.io_dtype.width // 8
@@ -755,7 +756,7 @@ def chain_warp_group(
     sV_base = sV_raw.data_ptr()
     num_vals = 32
 
-    nvvm.barrier_cta_sync_aligned(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
+    nvvm.barrier_cta_sync(cfg.tmem_lifecycle_barrier_id, thread_count=cfg.tmem_user_threads)
     tmem_base = tmem_base_slot.load()
     tmem_col = tmem_base & 0xFFFF
     tmem_row = tmem_base >> 16
@@ -904,17 +905,8 @@ def chain_warp_group(
                 # ---- per-row Gate register builds ------------------------------------
                 cumprod_vals = []
                 for k in cutlass.range_constexpr(num_vals):
-                    cumprod_vals.append(sCumprod[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), 0, gate_idx])
-                last_cumsumlog = sCumsumlog[cfg.b_t - 1, 0, gate_idx]
-                cumsumlog_vals = []
-                for k in cutlass.range_constexpr(num_vals):
-                    cumsumlog_vals.append(sCumsumlog[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), 0, gate_idx])
-                decay_scale_vals = []
-                for k in cutlass.range_constexpr(0, num_vals, 2):
-                    d0, d1 = fadd2(last_cumsumlog, last_cumsumlog, -cumsumlog_vals[k], -cumsumlog_vals[k + 1])
-                    decay_scale_vals.append(cute.math.exp2(d0, fastmath=True))
-                    decay_scale_vals.append(cute.math.exp2(d1, fastmath=True))
-                bars.mb_gate_done[gate_idx].arrive()
+                    cp = sCumprod[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), 0, gate_idx]
+                    cumprod_vals.append(cp if cutlass.const_expr(is_h) else -cp)
 
                 # ---- Y = V - k state (packed 16-bit) ---------------------------------
                 if cutlass.const_expr(is_h):
@@ -949,15 +941,23 @@ def chain_warp_group(
                     mb_k_state_acc_ready[0].wait(k_state_ready_index.phase)
                     k_state_ready_index = advance(k_state_ready_index, 1)
 
+                    k_state_vecs = []
                     for half in cutlass.range_constexpr(row_halves):
                         k_state_vec = nvvm.tcgen05_ld(
                             "16x256b",
                             nvvm.make_tmem_ptr(((tmem_row + half * 16) << 16) + tmem_acc_col, cutlass.Float32),
                             num=8,
                         )
+                        k_state_vecs.append(k_state_vec)
+                    for half in cutlass.range_constexpr(row_halves):
+                        k_state_vec = k_state_vecs[half]
                         for j in cutlass.range_constexpr(16):
                             s0, s1 = fmul2(k_state_vec[2 * j], k_state_vec[2 * j + 1], cumprod_vals[2 * j], cumprod_vals[2 * j + 1])
-                            v_frag[half][j] = residual_operand(v_frag[half][j], s0, s1, dtype=cfg.io_dtype)
+                            if cutlass.const_expr(is_h):
+                                v_frag[half][j] = residual_operand(v_frag[half][j], s0, s1, dtype=cfg.io_dtype)
+                            else:
+                                # chain M: V = 0, cumprod_vals hold -cumprod
+                                v_frag[half][j] = fp32_to_fp16(s0, s1, dtype=cfg.io_dtype)
                 for half in cutlass.range_constexpr(row_halves):
                     nvvm.tcgen05_st(
                         "16x128b",
@@ -968,6 +968,18 @@ def chain_warp_group(
                 mb_y_input_ready[0].arrive()
                 if cutlass.const_expr(is_h):
                     bars.mb_v_done[v_idx].arrive()
+
+                # ---- gate decay build, hidden under the U MMA ------------------------
+                last_cumsumlog = sCumsumlog[cfg.b_t - 1, 0, gate_idx]
+                cumsumlog_vals = []
+                for k in cutlass.range_constexpr(num_vals):
+                    cumsumlog_vals.append(sCumsumlog[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), 0, gate_idx])
+                decay_scale_vals = []
+                for k in cutlass.range_constexpr(0, num_vals, 2):
+                    d0, d1 = fadd2(last_cumsumlog, last_cumsumlog, -cumsumlog_vals[k], -cumsumlog_vals[k + 1])
+                    decay_scale_vals.append(cute.math.exp2(d0, fastmath=True))
+                    decay_scale_vals.append(cute.math.exp2(d1, fastmath=True))
+                bars.mb_gate_done[gate_idx].arrive()
 
                 # ---- U epilogue + decayed-U publish ----------------------------------
                 mb_u_acc_ready[0].wait(u_acc_ready_index.phase)

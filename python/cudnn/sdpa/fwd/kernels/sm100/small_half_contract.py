@@ -8,7 +8,11 @@ from .half_flavor_contract import padded_shape
 
 
 def in_domain(facts):
-    mixed_kv = (facts.d_qk, facts.d_v) == (128, 128) and facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2) and facts.dtype_o == facts.dtype
+    mixed_kv = (
+        (facts.d_qk, facts.d_v) == (128, 128)
+        and facts.kv_dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2, data_type.FP4_E2M1)
+        and facts.dtype_o == facts.dtype
+    )
     return (
         facts.device_cc in ((10, 0), (10, 3))
         and padded_shape(facts) in ((32, 32), (64, 64), (128, 128))

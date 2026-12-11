@@ -30,7 +30,9 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 
 import cutlass.experimental.cuda.tensor_map as tma
+from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView
+from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 
 from ..common import gate_bwd, head_reduce
@@ -40,8 +42,9 @@ from ..common.split_k import ORDER_CAPACITY, ORDER_ELEMENTS, ORDER_THREADS, gen_
 from ..common.tail import gate_body
 from ..common.state_snapshot import snapshot_states
 from . import gdn2_bprop_f16, gdn2_bprop_summary_f16, gdn2_chain_backward_f16, gdn2_recompute_f16, gdn2_summary_f16
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 TAIL_BUFFERS = (
     "beta_recompute",
@@ -944,6 +947,7 @@ def build_uncut_backward(
     ragged_enable=None,
     ragged_scalars=(),
     ragged_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the uncut backward launch over the buffers of one plan.  The placeholders
     repeat the marks of the standalone builds so every kernel compiles as it does there; the recompute or the bprop
@@ -962,7 +966,7 @@ def build_uncut_backward(
     beta_main = beta_guard and use_beta_sigmoid
     fold_update, fold_transition, fold_seed, fold_composed = lead_buffers
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_update is not None else 0
-    key = (
+    disk_key = (
         str(q.dtype),
         str(seed_checkpoints.dtype) if coarse else "none",
         str(cu_seqlens.dtype),
@@ -976,7 +980,6 @@ def build_uncut_backward(
         str(dstate_in.dtype) if dstate_in is not None else "none",
         composed is not None,
         dcomposed is not None,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1013,7 +1016,8 @@ def build_uncut_backward(
             else None
         ),
     )
-    if key not in uncut_backward_cache:
+    key = (*disk_key, int(device))
+    if compile_host is not None or key not in uncut_backward_cache:
         flags = dict(
             l2norm=use_qk_l2norm,
             safe_gate=safe_gate,
@@ -1306,7 +1310,7 @@ def build_uncut_backward(
             from_dlpack(buffer, assumed_align=4).mark_layout_dynamic(leading_dim=len(buffer.shape) - 1) if buffer is not None else None
             for buffer in post_buffers[2:]
         ]
-        uncut_backward_cache[key] = cute.compile(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             uncut_backward_host,
             int(b_t),
             io_dtype,
@@ -1369,8 +1373,13 @@ def build_uncut_backward(
             *tail_placeholders,
             *ragged_constexprs,
             *ragged_placeholders,
+            cache_key=repr((__name__, disk_key)),
+            symbol="frost_la_gdn2_uncut_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            uncut_backward_cache[key] = compiled
+        return compiled
     return uncut_backward_cache[key]
 
 
@@ -1435,7 +1444,8 @@ def run_uncut_backward(
 ) -> None:
     """Replay the uncut backward: one crossing into the DSL.  The plan validated the contract at build, so nothing here
     raises."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         int(b_t),
         int(seed_span_tokens or seed_every_n_tokens) // int(b_t),
         int(seed_every_n_tokens),
@@ -1775,6 +1785,7 @@ def build_uncut_summary_backward(
     tail_chain_rows=0,
     tail_scalars=(),
     tail_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the uncut backward summary launch over the buffers of one plan."""
     DK, DV = q.shape[2], do.shape[2]
@@ -1784,7 +1795,7 @@ def build_uncut_summary_backward(
         dt_bias = None
     io_dtype = get_dtype(q.dtype)
     gate_dtype = get_dtype(gate.dtype)
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(beta.dtype),
@@ -1796,7 +1807,6 @@ def build_uncut_summary_backward(
         str(transition.dtype) if transition is not None else "none",
         transition_m is not None,
         int(transition_rows),
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1811,7 +1821,8 @@ def build_uncut_summary_backward(
         item_limit_word is not None,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
     )
-    if key not in uncut_summary_backward_cache:
+    key = (*disk_key, int(device))
+    if compile_host is not None or key not in uncut_summary_backward_cache:
         flags = dict(
             l2norm=use_qk_l2norm,
             safe_gate=safe_gate,
@@ -1887,7 +1898,7 @@ def build_uncut_summary_backward(
             ]
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        uncut_summary_backward_cache[key] = cute.compile(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             uncut_summary_backward_host,
             io_dtype,
             int(b_t),
@@ -1918,8 +1929,13 @@ def build_uncut_summary_backward(
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
             *tail_constexprs,
             *tail_placeholders,
+            cache_key=repr((__name__, "summary", disk_key)),
+            symbol="frost_la_gdn2_uncut_summary_backward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            uncut_summary_backward_cache[key] = compiled
+        return compiled
     return uncut_summary_backward_cache[key]
 
 
@@ -1953,7 +1969,8 @@ def run_uncut_summary_backward(
     tail_buffers=(),
 ) -> None:
     """Replay the uncut backward summary: one crossing into the DSL."""
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         float(scale),
         q,
         k,
@@ -1982,3 +1999,6 @@ def run_uncut_summary_backward(
         *tail_scalars,
         *tail_buffers,
     )
+
+
+frost_gdn2_regenerate_prologue.set_name_prefix("cudnn", remove_cutlass_symbol=False)

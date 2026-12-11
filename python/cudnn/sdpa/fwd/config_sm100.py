@@ -178,7 +178,7 @@ def supports_d64_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h
     """Legal eight-live-column D64 decode geometry, independent of ranking."""
     group = h_q // h_kv if pack_gqa and h_kv else 1
     return (
-        device_cc == (10, 0)
+        device_cc in ((10, 0), (10, 3))
         and shape == (64, 64)
         and paged
         and not thd
@@ -192,12 +192,12 @@ def supports_d64_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h
 
 
 def supports_dense_fp8_swap_ab(shape, *, device_cc, paged, thd, batch_size, s_q, h_q, h_kv, pack_gqa, cga, tile_n):
-    """Dense D128 decode with all live query rows in one eight-column unit."""
+    """D64/D128 decode with all live query rows in one eight-column unit; paged KV on cc 10.7 D128 with the GQA group packed."""
     group = h_q // h_kv if pack_gqa and h_kv else 1
     return (
         device_cc in ((10, 0), (10, 3), (10, 7))
-        and shape == (128, 128)
-        and not paged
+        and shape in ((64, 64), (128, 128))
+        and (not paged or (device_cc == (10, 7) and shape == (128, 128) and (pack_gqa or h_q == h_kv)))
         and not thd
         and 0 < batch_size <= 65535
         and cga == 1
@@ -255,11 +255,11 @@ def supports_thd_split(d_shape, *, device_cc, fp8, thd, paged, max_q, padded_sta
 
 def supports_scalar_kv_tail_split(d_shape, *, device_cc, fp8, pertensor):
     """Scalar-tail masking composes with the native half split flavors."""
-    if device_cc not in ((10, 0), (10, 3), (10, 7)):
+    if device_cc not in ((10, 0), (10, 3), (10, 7), (11, 0)):
         return False
     if fp8:
         return d_shape == (128, 128) and pertensor
-    return d_shape in ((64, 64), (128, 128), (192, 128), (256, 256), (512, 512))
+    return d_shape in ((64, 64), (128, 128), (192, 128), (256, 256), (512, 512)) or (device_cc == (10, 7) and d_shape == SM100_NATIVE_D576_SHAPE)
 
 
 def supports_quantized_split_sink(*, device_cc, pertensor, thd, d_shape=None, paged=False):
@@ -286,8 +286,8 @@ def supports_thd_split_sink(d_shape, *, device_cc, fp8, thd, paged, max_q):
 
 def supports_paged_prefill_cga1(d_shape, *, device_cc, fp8, thd, paged, split_kv, max_q):
     """The two-slab D128 prefill body, distinct from its split/decode tile."""
-    # SM100 Q=1 keeps the existing ragged-Q decode/combine contract.
-    return (device_cc == (10, 7) or (device_cc == (10, 0) and max_q > 1)) and d_shape == (128, 128) and not fp8 and thd and paged and split_kv == 1
+    # SM100 / SM103 Q=1 keeps the existing ragged-Q decode/combine contract.
+    return (device_cc == (10, 7) or (device_cc in ((10, 0), (10, 3)) and max_q > 1)) and d_shape == (128, 128) and not fp8 and thd and paged and split_kv == 1
 
 
 def supports_paged_d256_pack_gqa(d_shape, *, device_cc, fp8, thd, paged, cga, split_kv):
@@ -339,7 +339,8 @@ def d256_mxfp8_pair_leg(*, device_cc, pertensor, thd, paged, split_kv) -> bool:
     unsplit, not THD, not paged.  Measured 2026-10-12 on cc 10.7 (B1 H32/8 GQA, CUDA-graph replay interleaved with the
     one-CTA build, O bitwise identical between the widths): dense S=8k / 16k / 32k -8.5 / -10.1 / -13.3 %, causal (LPT)
     -5.9 / -6.6 / -7.4 %.  The kernel's THD arm at the pair is untested, the split leg keeps one-CTA partials and the
-    paged loader was not measured at the pair, so those legs stay at cga1; per-tensor FP8 d256 keeps cga1 as well."""
+    paged loader was not measured at the pair, so those legs stay at cga1.  Per-tensor FP8 d256 keeps cga1 by default; its
+    two-warpgroup pair body is served on an explicit cga=2 (api_dsl check_support, `_d256_fp8_pair_leg`)."""
     return tuple(device_cc or ()) == (10, 7) and not pertensor and not thd and not paged and (split_kv or 1) == 1
 
 
@@ -1393,7 +1394,7 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
         K_SWZ_BYTES=q_swz_bytes(128, b),
         V_SWZ_BYTES=v_swz_bytes(128, params.cta_mma, b_v),
         O_SWZ_BYTES=o_swz_bytes(128, b_o, o_div),
-        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv),
+        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv, fp8_p=not params.pv_bf16),
         TILE_K_HW_BMM1=tile_k_hw_fp8,
         TILE_K_HW_BMM2=16 if params.pv_bf16 else tile_k_hw_fp8,
         # KV stage depth scales with the cluster width, as in cuDNN's own
@@ -1629,10 +1630,10 @@ def make_cfg_d128_decode(params: TemplateParams) -> Tuple[CfgD128Decode, TmaIter
         SPLIT_KV=int(params.split_kv),
         PACK_GQA=int(params.pack_gqa),
         QH_PER_KH=int(params.qh_per_kh),
-        # Partial PackGQA, as on the d128 prefill tile: the kernel packs the
-        # largest divisor of the group that divides the 128-row tile
-        # (HEADS_PER_TILE = PACK_G; a group sharing no factor with it raises here).
-        PACK_G=_pack_g(params, CfgD128Decode.TILE_M, partial=True),
+        # The whole group up to the 128-row tile: TILE_M // G tokens per tile, the
+        # last TILE_M % G rows dead (HEADS_PER_TILE = PACK_G = G); pack_g_divisor
+        # selects the largest divisor of G that divides the tile instead.
+        PACK_G=_pack_g(params, CfgD128Decode.TILE_M, partial=True, requires_divisible=params.pack_g_divisor),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
         RAGGED_Q=int(params.ragged_q),
@@ -1752,7 +1753,7 @@ def make_cfg_d64(params: TemplateParams) -> Tuple[CfgD64, TmaIters]:
         K_SWZ_BYTES=q_swz_bytes(64, b),
         V_SWZ_BYTES=v_swz_bytes(64, params.cta_mma, b_v),
         O_SWZ_BYTES=o_swz_bytes(64, b_o, o_pack_div(dtype_o)),
-        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv),
+        RESCALE_THRESHOLD=rescale_threshold(params.dtype_qkv, fp8_p=not params.pv_bf16),
         TILE_K_HW_BMM1=tile_k_hw_fp8,
         TILE_K_HW_BMM2=16 if params.pv_bf16 else tile_k_hw_fp8,
         # Deeper KV pipeline than d128's 2. The halved d64 slabs pay for it
@@ -2135,6 +2136,12 @@ def sm100_bias_auto_cga(
 SM100_BIAS_D_SHAPES = frozenset(
     shape for shape in SM100_F16_SMALL_D_SHAPES if any(sm100_bias_resident_tiles(shape[0], cga) > 0 for cga in SM100_SMALL_D_CGAS[shape])
 )
+
+# The shapes whose operands leave a staged block no SMEM -- the 128-wide tile, the D192/V128 multi-Q body and the D256 lookahead
+# body: the bias is read per lane from GMEM (``BIAS_MODE_GMEM``) and the per-key kv_mask stages nothing.
+SM100_GMEM_BIAS_D_SHAPES = frozenset({(128, 128), (192, 128), (256, 256)})
+# Every shape that serves a bias or a kv_mask on this line.
+SM100_MASKED_D_SHAPES = SM100_BIAS_D_SHAPES | SM100_GMEM_BIAS_D_SHAPES
 
 
 @dataclass(frozen=True)

@@ -398,6 +398,17 @@ _ARCH_DELTA_CONSTANTS = (
     "BODY_ARCH",
 )
 
+# The sm100 body's only code beyond the arch constants: ptxas -O2 for the output-stage c 128 register-form rendering on the CUDA 12
+# compiler (the sm107 body never compiles with CUDA 12).
+_SM100_ONLY_CODE = (
+    "def _cuda12_compiler() -> bool:",
+    '    """Whether the DSL compiles with its CUDA 12 toolkit flavour (the cu12 wheel\'s embedded CUDA 12.9 ptxas)."""',
+    "    from cutlass.base_dsl.version_info import CUDA_VERSION",
+    "    return int(CUDA_VERSION.major) < 13",
+    "if _DUAL and _K == 128 and not _LN_SMEM and _cuda12_compiler():",
+    '    frost_compile_options += " --ptxas-options=-O2"',
+)
+
 
 def test_the_two_bodies_differ_only_in_the_arch_delta():
     """The sm100 body is the sm107 body with the arch constants the renderer moves (and the docstring / comment lines that state them): every
@@ -423,9 +434,11 @@ def test_the_two_bodies_differ_only_in_the_arch_delta():
         in_docstring = idx < spans[side]
         is_comment = ln.lstrip().startswith("#")
         is_constant = any(ln.startswith(f"{name} = ") or ln.startswith(f"{name}: ") for name in _ARCH_DELTA_CONSTANTS)
-        if not (in_docstring or is_comment or is_constant):
+        is_sm100_only = side == 1 and (not ln.strip() or ln in _SM100_ONLY_CODE)
+        if not (in_docstring or is_comment or is_constant or is_sm100_only):
             offenders.append((side, idx + 1, ln))
     assert not offenders, f"code lines outside the arch delta differ between the two bodies: {offenders[:10]}"
+    assert set(_SM100_ONLY_CODE) <= set(b), "the sm100 body lost its CUDA 12 ptxas -O2 block: update _SM100_ONLY_CODE"
     moved = {ln.split(" = ")[0].split(":")[0] for side, idx, ln in changed if any(ln.startswith(n) for n in _ARCH_DELTA_CONSTANTS)}
     assert moved == set(_ARCH_DELTA_CONSTANTS), moved
 
@@ -689,6 +702,7 @@ _SASS_LN_ONCE_PINS = {
 }
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("arm,k,ln_pass_form,has_bias,ln_once", sorted(_SASS_LN_ONCE_PINS))
 def test_sm107_ln_once_renderings_spill_pins(tmp_path, arm, k, ln_pass_form, has_bias, ln_once):
     """Trace-compile the LayerNorm-once renderings for sm_107a (no GPU): STL / LDL within the measured bounds, USETMAXREG 0 (the dropped split, as the
@@ -724,6 +738,7 @@ _SASS_LN_ONCE_FOLD_PINS = {
 }
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math,has_bias,hint,order,ln_once", sorted(_SASS_LN_ONCE_FOLD_PINS))
 def test_sm107_ln_once_block_item_fold_rendering_spill_pin(tmp_path, arm, k, ln_pass_form, epi_math, has_bias, hint, order, ln_once):
     """Trace-compile the production bias-on fold rendering of the LayerNorm-once block item for sm_107a (no GPU): the spills within the measured
@@ -773,6 +788,7 @@ _SASS_SPLIT_HINT_PINS = {
 }
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math,has_bias,hint,order", sorted(_SASS_SPLIT_HINT_PINS))
 def test_sm107_register_split_hint_renderings_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math, has_bias, hint, order):
     """Trace-compile the rule's hinted renderings and the c 128 floor rendering for sm_107a (no GPU): the spill counts are bounds like the table
@@ -796,6 +812,7 @@ def test_sm107_register_split_hint_renderings_spill_pins(tmp_path, arm, k, ln_pa
     )
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize(
     "arm,k,ln_pass_form,order",
     [
@@ -823,6 +840,7 @@ def test_sm107_packed_bias_forms_render_one_cubin_without_biases(tmp_path, arm, 
     assert len(set(md5.values())) == 1 and all(md5.values()), f"{arm} K={k} {ln_pass_form}: the packed forms differ WITHOUT biases: {md5}"
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math", sorted(_SASS_SPILL_PINS))
 def test_sm107_rendering_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math):
     """Trace-compile the rendering for sm_107a (no GPU needed), read STL / LDL / USETMAXREG off the SASS: the served widths' spill counts are
@@ -879,6 +897,7 @@ _SASS_SM100_HINT_PINS = {
 }
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math,has_bias,hint,order,ln_once", sorted(_SASS_SM100_HINT_PINS))
 def test_sm100_renderings_under_the_hint_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math, has_bias, hint, order, ln_once):
     """Trace-compile the SM100 column's hinted production rendering (and the output stage's twins) for sm_100a (no GPU): STL / LDL within the pins,
@@ -914,6 +933,7 @@ def test_sm100_renderings_under_the_hint_spill_pins(tmp_path, arm, k, ln_pass_fo
     assert st["CGAERRBAR"] == 0
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math,has_bias,order,ln_once", sorted(_SASS_SM100_PINS))
 def test_sm100_rendering_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math, has_bias, order, ln_once):
     """Trace-compile the sm100 body's production renderings for sm_100a (no GPU): the ring depth and TMEM columns the body resolved (6 / 4

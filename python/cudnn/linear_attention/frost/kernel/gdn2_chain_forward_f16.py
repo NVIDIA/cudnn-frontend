@@ -32,6 +32,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.runtime import from_dlpack
 
+from cudnn import cpp_launcher
 from cudnn.frost.buffers import DeviceView
 
 from cudnn.frost.compiled_cache import compile_cached
@@ -40,6 +41,7 @@ from ..common.host import get_dtype
 from ..common.head_wave import state_wave_items
 from ..common.piece_chain import chain_rows_per_cta, dtype_name, launch_state_chain
 from . import gdn2_chain_prologue_f16, gdn2_prefill_f16, gdn2_summary_f16
+from cudnn.frost.pdl import graph_pdl_default
 
 CHAIN_FORWARD_BUFFERS = (
     "q",
@@ -261,7 +263,7 @@ def chain_forward_host(
                 active_main_count,
                 active_summary_count,
                 scheduler_all,
-            ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=True)
+            ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=graph_pdl_default())
         gdn2_summary_f16.host(
             summary_cfg,
             k,
@@ -395,6 +397,7 @@ def build_chain_forward(
     lead_buffers=(None,) * 4,
     state_head_divisor=1,
     state_wave_counts=None,
+    compile_host=None,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags and bound, beta guard, checkpoint and final-state
     presence, seed dtype, chain rows, device) the chain forward launch over the buffers of one plan; ``pieces``,
@@ -415,7 +418,7 @@ def build_chain_forward(
     gate_scale_log2 = float(gate_lower_bound) * gdn2_summary_f16.LOG2_E
     fold_update, fold_transition, fold_seed, fold_composed = lead_buffers
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_update is not None else 0
-    key = (
+    disk_key = (
         str(q.dtype),
         str(state_x.dtype),
         str(final_state.dtype) if final_state is not None else "none",
@@ -426,7 +429,6 @@ def build_chain_forward(
         str(beta.dtype),
         str(w.dtype),
         seed_name,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -455,7 +457,8 @@ def build_chain_forward(
         fold_rows,
         int(state_head_divisor),
     )
-    if key not in chain_forward_cache:
+    key = (*disk_key, int(device))
+    if compile_host is not None or key not in chain_forward_cache:
         summary_cfg = gdn2_summary_f16.build_cfg(
             io_dtype,
             gate_dtype,
@@ -509,7 +512,7 @@ def build_chain_forward(
                 ),
                 from_dlpack(DeviceView(256, (1, HO, DV, DK), dtype_name(fold_composed.dtype), int(device)), assumed_align=4).mark_layout_dynamic(leading_dim=3),
             ]
-        chain_forward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_forward_host,
             int(unit_chunks),
             int(b_t),
@@ -574,10 +577,13 @@ def build_chain_forward(
             *fold_placeholders,
             int(state_head_divisor),
             from_dlpack(state_wave_counts, assumed_align=4).mark_layout_dynamic() if state_wave_counts is not None else None,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn2_chain_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_forward_cache[key] = compiled
+        return compiled
     return chain_forward_cache[key]
 
 
@@ -630,7 +636,8 @@ def run_chain_forward(
     """Replay the chain forward: one crossing into the DSL for the four launches.  The plan validated the contract at build,
     so nothing here raises."""
     buffers = locals()
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         int(pieces),
         int(heads_out),
         int(num_seqs),
@@ -884,6 +891,7 @@ def build_chain_summary(
     stream,
     tail=False,
     tail_enable=None,
+    compile_host=None,
 ):
     """Compile (cached per static config) the summary chain launch over the buffers of one plan; ``pieces``, ``heads_out``
     and ``num_seqs`` are launch arguments."""
@@ -901,7 +909,7 @@ def build_chain_summary(
     tail_name = dtype_name(final_state.dtype)
     summary_name = dtype_name(transition.dtype) if emit_summary else "float32"
     gate_scale_log2 = float(gate_lower_bound) * gdn2_summary_f16.LOG2_E
-    key = (
+    disk_key = (
         str(k.dtype),
         str(cu_seqlens.dtype),
         str(gate.dtype),
@@ -912,7 +920,6 @@ def build_chain_summary(
         seed_name,
         tail_name,
         summary_name,
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -932,7 +939,8 @@ def build_chain_summary(
         bool(tail),
         tail_enable is not None,
     )
-    if key not in chain_summary_cache:
+    key = (*disk_key, int(device))
+    if compile_host is not None or key not in chain_summary_cache:
         summary_cfg = gdn2_summary_f16.build_cfg(
             io_dtype,
             gate_dtype,
@@ -950,7 +958,7 @@ def build_chain_summary(
         )
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        chain_summary_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             chain_summary_host,
             int(unit_chunks),
             int(b_t),
@@ -998,10 +1006,13 @@ def build_chain_summary(
             ),
             cuda.CUstream(int(stream)),
             from_dlpack(tail_enable, assumed_align=16).mark_layout_dynamic() if tail_enable is not None else None,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn2_chain_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            chain_summary_cache[key] = compiled
+        return compiled
     return chain_summary_cache[key]
 
 
@@ -1041,7 +1052,8 @@ def run_chain_summary(
 ) -> None:
     """Replay the summary chain: one crossing into the DSL for the three launches."""
     buffers = locals()
-    compiled(
+    cpp_launcher.launch(
+        compiled,
         int(pieces),
         int(heads_out),
         int(num_seqs),

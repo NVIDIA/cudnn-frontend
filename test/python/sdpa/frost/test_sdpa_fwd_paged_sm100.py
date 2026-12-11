@@ -805,19 +805,15 @@ def _sm_count():
     return device_info(torch.cuda.current_device()).sm_count
 
 
-_B200_SMS = 148  # the part the split choices below were measured on
+# The cc 10.0 SM counts the split tests plan for whatever GPU runs them: a 68-SM part, B200 (148; the split model has its own
+# decode constants there) and GB200 (152). Planning is host-only, so every lane covers each part's model.
+_SM100_SPLIT_PARTS = (68, 148, 152)
 
 
-def _device_lead_split(B, H, KH, s_kv, *, s_q=1, causal_br=False, dtype=torch.float16, page_size=16):
-    """The KV split the heuristics lead with for this paged graph ON THIS DEVICE:
-    ``recommend`` fed the graph's facts and the device's SM count. A split is a
-    wave-count decision -- the 64-CTA launch that idles half of a 148-SM part
-    and splits in two fills a 68-SM part and stays unsplit -- so the graph
-    tests below assert the lead against the model rather than against one
-    part's number (the fixed 148-SM choices stay pinned in
-    test_sdpa_fwd_heuristics) and run whatever the device leads with."""
+def _lead_knobs(B, H, KH, s_kv, *, s_q=1, causal_br=False, dtype=torch.float16, page_size=16, device_cc=None, sm_count=None):
+    """The knobs the heuristics lead with for this paged graph: ``recommend`` fed the graph's facts, on the
+    given part (default: the device running the test)."""
     import cudnn
-    from cudnn.sdpa.fwd.engines import engine_name
     from cudnn.sdpa.fwd.heuristics import recommend
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
@@ -836,31 +832,33 @@ def _device_lead_split(B, H, KH, s_kv, *, s_q=1, causal_br=False, dtype=torch.fl
         has_paged_kv=True,
         page_size=page_size,
         wants_stats=True,
-        device_cc=torch.cuda.get_device_capability(),
-        device_sm_count=_sm_count(),
+        device_cc=device_cc or torch.cuda.get_device_capability(),
+        device_sm_count=sm_count or _sm_count(),
     )
     plans = recommend("A", facts, {name: i for i, name in enumerate(half_engine_names())})
     assert plans, "the f16 row must serve this graph"
-    return plans[0].knobs.split_kv
+    return plans[0].knobs
+
+
+def _device_lead_split(B, H, KH, s_kv, **kw):
+    """The KV split the heuristics lead with for this paged graph ON THIS DEVICE. A split is a wave-count decision, so the
+    graph tests below run whatever the device leads with and check properties of the lead on each part, not one part's
+    number."""
+    return _lead_knobs(B, H, KH, s_kv, **kw).split_kv
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("s_q,b200_split,cga", [(64, 1, 2), (16, 2, 1)], ids=["chunk64_unsplit_prefill_tile", "chunk16_split2_decode_tile"])
-def test_paged_graph_small_batch_chunk_splits_only_where_the_combine_is_cheap(s_q, b200_split, cga):
-    """b=8, GQA 32:8 (PACK_G=4), bottom-right causal over a 4k paged cache: a
-    launch that leaves half of a B200 idle. The S_q=16 chunk (64 rows per
-    unit) rides the decode tile and the wave model splits it in two (4096
-    combine rows); the S_q=64 chunk (256 rows, one cga2 cluster) rides the
-    prefill tile on the plain scheduler -- the one-cluster rule -- and stays
-    unsplit: the unsplit leg pays no combine (16384 combine rows; see
-    heuristics.choose_split_kv for the B200 measurements). The ids name those
-    148-SM choices, pinned when the device is that part; on any other part
-    the lead is the model's own for its SM count (a 68-SM part fills with the
-    64 CTAs and leaves both chunks unsplit). Both run under the sync-debug
-    guard and check every row, keyless ones included."""
+@pytest.mark.parametrize("s_q,cga", [(64, 2), (16, 1)], ids=["chunk64_prefill_tile", "chunk16_decode_tile"])
+def test_paged_graph_small_batch_chunk_splits_only_where_the_combine_is_cheap(s_q, cga):
+    """b=8, GQA 32:8 (PACK_G=4), bottom-right causal over a 4k paged cache. The S_q=16 chunk (64 rows per unit) rides the
+    decode tile; the S_q=64 chunk (256 rows, one cga2 cluster) rides the prefill tile on the plain scheduler -- the
+    one-cluster rule -- and its split pays four times the combine rows. On every SM100 part the S_q=64 chunk therefore
+    never splits more than the S_q=16 one. Both run the device's lead under the sync-debug guard and check every row,
+    keyless ones included."""
+    for sms in _SM100_SPLIT_PARTS:
+        chunk = {q: _device_lead_split(8, 32, 8, 4096, s_q=q, causal_br=True, device_cc=(10, 0), sm_count=sms) for q in (16, 64)}
+        assert chunk[64] <= chunk[16], f"{sms} SMs: the cluster chunk splits more than the decode chunk: {chunk}"
     lead_split = _device_lead_split(8, 32, 8, 4096, s_q=s_q, causal_br=True)
-    if _sm_count() == _B200_SMS:
-        assert lead_split == b200_split, f"the measured 148-SM choice moved: split_kv={lead_split}"
     plan = _run_graph(
         8, 32, 8, D, 16, 256, [4096, 3000, 77, 0, 1, 4095, 129, 2048], hnd=False, stats=True, s_q=s_q, causal_br=True, want_cga=cga, lead_split=lead_split
     )
@@ -868,20 +866,21 @@ def test_paged_graph_small_batch_chunk_splits_only_where_the_combine_is_cheap(s_
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("H,KH,s_kv,b200_split", [(16, 2, 32768, 32), (64, 4, 4096, 8)], ids=["b1_16_2_32k_split32", "b1_64_4_4k_split8"])
-def test_paged_graph_few_unit_long_kv_splits_to_the_latency_floor(H, KH, s_kv, b200_split):
-    """b=1 decode with two or four KV heads: the whole launch is a handful of
-    decode-tile CTAs (cga1), so the wave model splits the KV loop across the idle SMs -- and
-    stops where a finer split's partials cost the lone combine block more than
-    the loop saves (choose_split_kv's COMBINE_FLOOR): on a B200, 32 splits over
-    the 32k cache (39.7 us; 64 measured 50.8) and 8 over the 4k one (20.3 us;
-    16 measured 22.3) -- the ids name those 148-SM choices, pinned when the
-    device is that part; on any other part the lead is the model's own for its
-    SM count. Runs the lead under the sync-debug guard and checks O and Stats
-    against the fp32 gather reference."""
+@pytest.mark.parametrize("H,KH,s_kv", [(16, 2, 32768), (64, 4, 4096)], ids=["b1_16_2_32k", "b1_64_4_4k"])
+def test_paged_graph_few_unit_long_kv_splits_to_the_latency_floor(H, KH, s_kv):
+    """b=1 decode with two or four KV heads: the whole launch is a handful of decode-tile CTAs (cga1), so the wave model
+    splits the KV loop across the idle SMs and stops where a finer split's partials cost the lone combine block more than
+    the loop saves (choose_split_kv's COMBINE_FLOOR). On every SM100 part the lead splits, keeps the split grid within one
+    wave, and never splits a twice-longer cache less. Runs the device's lead under the sync-debug guard and checks O and
+    Stats against the fp32 gather reference."""
+    for sms in _SM100_SPLIT_PARTS:
+        knobs = _lead_knobs(1, H, KH, s_kv, dtype=torch.bfloat16, device_cc=(10, 0), sm_count=sms)
+        longer = _device_lead_split(1, H, KH, 2 * s_kv, dtype=torch.bfloat16, device_cc=(10, 0), sm_count=sms)
+        units = KH * -(-(H // KH) // knobs.tile_m)
+        assert knobs.split_kv > 1, f"{sms} SMs: {units} units over {s_kv} keys left unsplit"
+        assert units * knobs.split_kv <= sms, f"{sms} SMs: split {knobs.split_kv} of {units} units spills past one wave"
+        assert longer >= knobs.split_kv, f"{sms} SMs: {2 * s_kv} keys split {longer}, fewer than {s_kv} keys' {knobs.split_kv}"
     lead_split = _device_lead_split(1, H, KH, s_kv, dtype=torch.bfloat16)
-    if _sm_count() == _B200_SMS:
-        assert lead_split == b200_split, f"the measured 148-SM choice moved: split_kv={lead_split}"
     plan = _run_graph(1, H, KH, D, 16, s_kv // 16, [s_kv], hnd=False, dtype=torch.bfloat16, stats=True, want_cga=1, lead_split=lead_split)
     assert plan.knobs.pack_gqa is True and plan.knobs.sched_policy == 0, plan.knobs
 
@@ -1595,7 +1594,8 @@ def _run_graph_fp8(
     import cudnn.sdpa  # noqa: F401 — registers the FROST engines
     from cudnn.sdpa.fwd.engines import engine_name
 
-    target_engine = fp8_engine_names(arch="sm107" if torch.cuda.get_device_capability() == (10, 7) else "sm100")
+    cc = torch.cuda.get_device_capability()
+    target_engine = fp8_engine_names(arch="sm107" if cc == (10, 7) else "sm120" if cc[0] == 12 else "sm100")
     dev = "cuda"
     scale = 1.0 / math.sqrt(d)
     d_v = d if d_v is None else d_v
@@ -1628,14 +1628,19 @@ def _run_graph_fp8(
         compute_data_type=cudnn.data_type.FLOAT,
         is_override_shape_enabled=override,
     )
-    q, k, v = g.tensor_like(q_gpu), g.tensor_like(k_c), g.tensor_like(v_c)
     bt_v = bt
-    if v_table_layout == "strided":
+    if v_table_layout == "reverse_pool":
+        # Reverse the physical V page IDs while preserving each logical token.
+        # The FP64 reference still gathers the original unreversed pool.
+        v_c = v_c.view(torch.uint8).flip((0,)).view(v_c.dtype)
+        bt_v = v_c.shape[0] - 1 - bt
+    elif v_table_layout == "strided":
         raw = torch.full((B, 1, max_pages * 2 + 1, 1), -1, device=dev, dtype=torch.int32)
         bt_v = raw[:, :, 1::2, :]
         bt_v.copy_(bt)
     elif v_table_layout == "batch_inner":
         bt_v = bt.transpose(0, 2).contiguous().transpose(0, 2)
+    q, k, v = g.tensor_like(q_gpu), g.tensor_like(k_c), g.tensor_like(v_c)
     tk, tv = g.tensor_like(bt), g.tensor_like(bt_v)
     sq_t, sk_t = g.tensor_like(slq), g.tensor_like(slk)
 
@@ -2060,15 +2065,10 @@ def test_paged_graph_fp8_declines_off_contract():
 # dtype code its family takes (0 = E4M3 for the quantized files, 2 = BF16 for f16/bf16)
 # and the CTA-MMA topology its config accepts before the module body runs (the quantized
 # d192x128 / d256 kernels are probed at cga1); the guard under test is the module's own.
-# The SM100 d192x128 quantized files are listed because config_sm100._PAGED_KV_FLAVORS
-# names "d192" for the f16/bf16 kernel, so their config no longer refuses paged_kv.
 _PAGED_UNWIRED_KERNELS = [
-    ("sm100/d192_fp8_multi_q/kernel.py", 0, 1),
     ("sm100/d512_f16_2x2/kernel.py", 2, 2),
-    ("sm107/d128_fp8_multi_q/kernel.py", 0, 2),
     ("sm107/d192_mxfp8_multi_q/kernel.py", 0, 2),
     ("sm107/d256_f16_lookahead/kernel.py", 2, 2),
-    ("sm107/d256_fp8_single_q/kernel.py", 0, 1),
     ("sm107/d512_mxfp8_role_split/kernel.py", 0, 2),
 ]
 
@@ -2080,9 +2080,9 @@ def test_paged_unwired_kernels_refuse_paged_params(rel, dtype_qkv, cta_mma):
     family (per-tensor FP8 d128 is wired now, MXFP8 shares its dtype codes) and names
     the d192 flavor for the f16/bf16 kernel, so each d128 / d192x128 / d256 / d512 kernel
     file WITHOUT the PAGED_KV specialization -- the d192x128 / d512 FP8 flavors, the
-    d512 2x2-datapath twin, the SM107 d256 half and d128 / d256 per-tensor FP8 siblings and
-    the SM107 d192x128 / d512 MXFP8 siblings (the SM107 d128 / d256 MXFP8 siblings carry
-    their own PAGED_KV loader) -- must refuse a paged TemplateParams itself, at module scope
+    d512 2x2-datapath twin, the SM107 d256 half sibling and the SM107 d192x128 / d512 MXFP8
+    siblings (the SM107 d128 / d256 MXFP8 and per-tensor FP8 siblings carry their own
+    PAGED_KV loader) -- must refuse a paged TemplateParams itself, at module scope
     (or in its config backstop) -- never load its dense K/V descriptors over a page pool."""
     from cudnn.frost.template_loader import load_template
     from cudnn.sdpa.fwd import api_dsl
@@ -2090,15 +2090,14 @@ def test_paged_unwired_kernels_refuse_paged_params(rel, dtype_qkv, cta_mma):
 
     path = os.path.join(os.path.dirname(os.path.abspath(api_dsl.__file__)), "kernels", *rel.split("/"))
     params = TemplateParams(dtype_qkv=dtype_qkv, dtype_o=2, seq_kv_lens_present=True, paged_kv=True, page_size=16, cta_mma=cta_mma)
-    expected_error = "native paged half prefill requires half inputs and d_flavor=128" if rel == "sm107/d128_fp8_multi_q/kernel.py" else "paged_kv is not wired"
-    with pytest.raises(ValueError, match=expected_error):
+    with pytest.raises(ValueError, match="paged_kv is not wired"):
         load_template(path, params, tag=f"paged_unwired_probe_{rel.replace('/', '_')}")
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("fp8", [False, True], ids=["f16", "fp8"])
 def test_paged_adapter_sm107_device_contract(monkeypatch, fp8):
-    """Native half D128 accepts dense Q; per-tensor FP8 D128 retains its decline."""
+    """Native half D128 and per-tensor FP8 D128 accept dense-Q page pools on cc 10.7."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
     B, H, KH, P, max_pages = 2, 8, 2, 16, 8
@@ -2136,11 +2135,7 @@ def test_paged_adapter_sm107_device_contract(monkeypatch, fp8):
 
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: (10, 7))
-    if fp8:
-        with pytest.raises(NotImplementedError, match="Rubin paged KV"):
-            _api().check_support()
-    else:
-        assert _api().check_support()
+    assert _api().check_support()
 
 
 @pytest.mark.L0
@@ -3203,6 +3198,38 @@ def test_paged_graph_fp8_sink_rebind_replay(d, cga, split=1):
     finally:
         captured.reset()
         cudnn.destroy_handle(handle)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "page_size,hnd,q_tokens,pack,split,cga",
+    [(16, False, 1, True, 1, 1), (8, True, 2, False, 1, 2), (128, False, 8, True, 2, 2)],
+)
+def test_paged_graph_fp8_d192_mimo(page_size, hnd, q_tokens, pack, split, cga):
+    """Exercise both unequal-width pools with scattered pages, dead slots and a partial final page."""
+    sink = torch.linspace(-3, 3, 64, device="cuda").view(1, 64, 1, 1) if q_tokens == 8 else None
+    plan = _run_graph_fp8(
+        3,
+        64,
+        4,
+        192,
+        page_size,
+        -(-273 // page_size),
+        [273, 129, 0],
+        hnd,
+        v_table_layout="reverse_pool",
+        sinks=sink,
+        window_left=129 if sink is not None else None,
+        d_v=128,
+        v_hnd=not hnd,
+        s_q=q_tokens,
+        out_dt=torch.float8_e4m3fn,
+        causal="bottom_right",
+        explicit_pack=pack,
+        explicit_split=split,
+        explicit_cga=cga,
+    )
+    assert plan.engine_id == 20525
 
 
 @pytest.mark.L0

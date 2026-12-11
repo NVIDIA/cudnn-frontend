@@ -41,7 +41,8 @@ sdpa/frost/test_sdpa_fwd_d512_2x2_sm100.py::test_two_by_two_mask_family[swa]
 sdpa/frost/test_sdpa_fwd_d512_2x2_sm100.py::test_two_by_two_pack_gqa[g128_role_split]
 sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py::test_decode_kernel_paged_mixed_lengths[16-NHD]
 sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py::test_decode_kernel_pack_gqa_groups[G128]
-sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py::test_graph_decode_selects_the_decode_tile[HND]
+sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py::test_graph_decode_selects_the_decode_tile[HND-eager]
+sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py::test_graph_decode_selects_the_decode_tile[HND-replay]
 sdpa/frost/test_sdpa_fwd_decode_d128_sm100.py::test_decode_kernel_sliding_window[200]
 sdpa/frost/test_sdpa_fwd_paged_sm100.py::test_paged_graph_matches_reference[d128-16-NHD]
 sdpa/frost/test_sdpa_fwd_paged_sm100.py::test_paged_graph_matches_reference[d192x128-16-HND]
@@ -143,6 +144,15 @@ sdpa/frost/test_sdpa_bwd_mxfp8_sm100.py::test_dense[bf16]
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100.py::test_causal
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100.py::test_gqa
 sdpa/frost/test_sdpa_bwd_mxfp8_sm100.py::test_ragged_tails
+# --- MXFP8 backward D128, BHSD (sdpa_bwd_sm100_d128_mxfp8): dense, sequence tail, causal, causal + tail, causal MHA
+# with an odd block count (no walk split), amax, and B = 8 (the unsplit and the split dK/dV plan) (2026-11-13) ---
+sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_dense[gqa]
+sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_sequence_tails[s100]
+sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_causal[gqa-512]
+sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_causal[gqa-1000]
+sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_causal[mha-384]
+sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_amax
+sdpa/frost/test_sdpa_bwd_mxfp8_sm100_d128.py::test_large_batch_plans
 sdpa/graph/test_mhas_v2.py::test_sdpa_random_fwd_L0[test1]
 sdpa/graph/test_mhas_v2.py::test_sdpa_random_bwd_L0[test1]
 sdpa/graph/test_mhas_v2.py::test_sdpa_random_sq1_L0[test1]
@@ -199,9 +209,9 @@ sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::test_decode_adapter_cuda_graph_re
 sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::test_decode_graph_deep_split_empty_ranges
 sdpa/frost/test_sdpa_fwd_dsl_sm107.py::test_mxfp8_half_softmax_and_prefolded_scale_match_the_oracle[float-True-False-1-8-2-1024-False]
 sdpa/frost/test_sdpa_fwd_dsl_sm107.py::test_rubin_mxfp8_forward_row_exists
-sdpa/frost/test_sdpa_fwd_heuristics.py::test_d128_mxfp8_causal_primary_uses_measured_scheduler
+sdpa/frost/test_sdpa_fwd_heuristics.py::test_recommend_every_set_is_admissible
 sdpa/frost/test_sdpa_fwd_heuristics.py::test_decode_tile_model_counts_the_whole_packed_group
-sdpa/frost/test_sdpa_fwd_placement.py::test_decode_shaped_rows_lead_at_every_kv_length[1000-16-128]
+sdpa/frost/test_placement_near_best.py::test_default_dispatch_is_near_best_on_a_sample_of_recorded_cells
 sdpa/frost/test_sdpa_fwd_placement.py::test_paged_prefill_placement_stays_inside_configured_domain[None]
 sdpa/frost/test_sdpa_fwd_pointer_abi.py::test_d256_paged_host_rebinds_table_column_stride[1-1]
 sdpa/frost/test_sdpa_fwd_pointer_abi.py::test_direct_d256_decode_launch_follows_the_token_unit_contract

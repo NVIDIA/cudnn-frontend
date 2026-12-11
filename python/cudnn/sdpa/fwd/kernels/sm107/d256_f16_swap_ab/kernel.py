@@ -91,8 +91,8 @@ KV range once where the 32-column tile cuts it into two token units.  Its regist
 budget is what shapes this body: ptxas caps an 18-warp CTA at 96 registers per
 thread (16,384 per SM sub-partition over 5 warps x 32 lanes, 8-granular -- the
 `.reqntid` the DSL emits, no `.maxnreg`), and the per-thread work is the same 16
-columns at every width, so the keyed max exchange, the ftz max intrinsics, the x8
-O^T readbacks and the two-half epilogue below exist to keep the sm_107a rendering
+columns at every width, so the keyed max exchange, the ftz max intrinsics, the chunked
+O^T readbacks and epilogue below exist to keep the sm_107a rendering
 spill-free at that cap (MEASURED: REG 93-96, STACK 0, STL + LDL 0 on the admitted
 forms; the SM100 twin runs the same source at its roomier caps).  The admitted
 forms are a config fact (config_sm107._validate_cfg_d256_decode_sm107: a packed
@@ -163,7 +163,7 @@ from cudnn.frost.tile_dsl.mma import mma_ss
 from cudnn.frost.tile_dsl.tma import tma_load_tile
 from cudnn.frost.tile_dsl.handles import MmaDesc, SmemTile, GmemTileTma
 from cudnn.frost.tile_dsl.tmem import tmem_alloc, tmem_dealloc
-from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_PADDED, MASK_SWA, compute_kv_loop_bounds
+from cudnn.frost.tile_dsl.mask import MASK_CAUSAL, MASK_PADDED, MASK_SWA, compute_kv_loop_bounds, swa_first_page
 from cudnn.frost.tile_dsl.pointwise import fp32_to_fp16
 from cudnn.sdpa.fwd.kernels._common_blackwell import row_max_for_exp2, sdpa_operand_tensors
 
@@ -388,6 +388,7 @@ def _paged_load_tile(
     batch_idx,
     kv_head_idx,
     n_pages_b,
+    first_page_b,
     kv_tile,
     mbar,
     box_rows: cutlass.Constexpr[int],
@@ -404,7 +405,7 @@ def _paged_load_tile(
         slot = g // cutlass.Int32(PAGE_SIZE)
         row_in_page = g % cutlass.Int32(PAGE_SIZE)
         page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
-        in_range = slot < n_pages_b
+        in_range = (slot >= first_page_b) & (slot < n_pages_b)
         page = _select_i32(in_range, page_live, cutlass.Int32(-1))
         tma_load_tile(
             smem_tile.shifted(j * box_rows * granu_elems),
@@ -415,11 +416,11 @@ def _paged_load_tile(
 
 
 @cute.jit
-def _load_kv(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, kv_tile, mbar):
+def _load_kv(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar):
     """One K or V tile (TILE_N keys x TILE_K) into ``smem_tile``: dense TMA box or
     the paged block-table walk."""
     if cutlass.const_expr(PAGED_KV):
-        _paged_load_tile(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, kv_tile, mbar, KV_BOX_ROWS, KV_BOXES, GRANU_ELEMS)
+        _paged_load_tile(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar, KV_BOX_ROWS, KV_BOXES, GRANU_ELEMS)
     else:
         tma_load_tile(smem_tile, tma(cutlass.Int32(0), kv_head_idx, kv_tile * cutlass.Int32(TILE_N), batch_idx), mbar, cta_group=1)
 
@@ -480,8 +481,10 @@ def _tmaldg_warp_group(
     q_head_base = head_idx * cutlass.Int32(HEADS_PER_TILE)
     kv_head_idx = head_idx if cutlass.const_expr(CFG.PACK_GQA) else head_idx // cutlass.Int32(CFG.QH_PER_KH)
     n_pages_b = cutlass.Int32(0)
+    first_page_b = cutlass.Int32(0)
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+        first_page_b = swa_first_page(_eq, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
 
     if n_tiles > cutlass.Int32(0):
         bars.mb_q_full.arrive(n_bytes=Q_TX_BYTES, pred=nvvm.elect_sync())
@@ -495,7 +498,7 @@ def _tmaldg_warp_group(
         kv_state = PipelineState.start(phase=1)
         bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
         bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
-        _load_kv(sKV[kv_state.idx], tma_k, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, lo, bars.mb_kv_full[kv_state.idx].smem_ptr)
+        _load_kv(sKV[kv_state.idx], tma_k, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, lo, bars.mb_kv_full[kv_state.idx].smem_ptr)
         kv_state = advance(kv_state, STAGES)
         for i in cutlass.range(0, n_tiles, 1, unroll=1):
             kv_tile = lo + i
@@ -509,13 +512,24 @@ def _tmaldg_warp_group(
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
+                    first_page_b,
                     kv_tile + cutlass.Int32(1),
                     bars.mb_kv_full[kv_state.idx].smem_ptr,
                 )
                 kv_state = advance(kv_state, STAGES)
             bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
             bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
-            _load_kv(sKV[kv_state.idx], tma_v, block_table_v_tensor, batch_idx, kv_head_idx, n_pages_b, kv_tile, bars.mb_kv_full[kv_state.idx].smem_ptr)
+            _load_kv(
+                sKV[kv_state.idx],
+                tma_v,
+                block_table_v_tensor,
+                batch_idx,
+                kv_head_idx,
+                n_pages_b,
+                first_page_b,
+                kv_tile,
+                bars.mb_kv_full[kv_state.idx].smem_ptr,
+            )
             kv_state = advance(kv_state, STAGES)
 
 
@@ -874,21 +888,18 @@ def _softmax_warp_group(
     # writes the graph's actual d_v columns only (the tile is an envelope).
     oo = cutlass.make_array_view(o_tensor)
     D_V = cutlass.const_expr(o_tensor.shape[3])
-    # The epilogue runs in two 8-column halves: each half derives its columns' inverse sum / dead / live facts, then
-    # reads that half of O^T back (the x8 tcgen05.ld shape) and stores it.  The 16-wide per-column lists and the x16
-    # O^T readback together were what the 18-warp N_Q = 64 tile spilled at ptxas's 96-register cap; the halves keep
-    # the same arithmetic and the same stores (bitwise).  Each thread stores ONE LSE (the column its key lane names, lane == j), kept
-    # as a per-lane scalar with a liveness bit; the column's token / head are two integer ops on a warp-uniform row
-    # index, recomputed at each store site rather than carried in lists.
-    O_HALF = COLS // 2
+    # Four-column groups keep the 64-column tile within its 96-register cap
+    # with Int64 output indexing. Other tiles retain their existing group size.
+    # Each lane retains one LSE value; output arithmetic is unchanged.
+    O_CHUNK = 4 if N_Q == 64 else COLS // 2
     my_lse = ZERO
     my_lse_live = lane < cutlass.Int32(0)  # False
-    for h in cutlass.range_constexpr(2):
+    for h in cutlass.range_constexpr(COLS // O_CHUNK):
         inv_cols = []
         dead_cols = []
         live_cols = []
-        for jj in cutlass.range_constexpr(O_HALF):
-            j = h * O_HALF + jj
+        for jj in cutlass.range_constexpr(O_CHUNK):
+            j = h * O_CHUNK + jj
             jg = col0 + cutlass.Int32(j)  # the packed Q row this column is
             tok_j = tok0 + jg // G
             head_j = head_idx * G + (jg % G)
@@ -946,17 +957,17 @@ def _softmax_warp_group(
         for blk in cutlass.range_constexpr(O_BLOCKS):
             if cutlass.const_expr(blk * 128 < D_V):
                 d_idx = lane + cutlass.Int32(blk * 128)
-                o_vals = cutlass.Vector.from_elements(tuple(ZERO for _ in range(O_HALF)), cutlass.Float32)
+                o_vals = cutlass.Vector.from_elements(tuple(ZERO for _ in range(O_CHUNK)), cutlass.Float32)
                 if n_tiles > cutlass.Int32(0):
                     # Empty range: O^T TMEM was never written, so the load is skipped
                     # rather than multiplied by 0 (NaN * 0 is NaN).
                     o_vals = nvvm.tcgen05_ld(
-                        "32x32b", nvvm.make_tmem_ptr(tmem_base + cutlass.Int32(O_OFF[blk] + h * O_HALF) + col0, cutlass.Float32), num=O_HALF
+                        "32x32b", nvvm.make_tmem_ptr(tmem_base + cutlass.Int32(O_OFF[blk] + h * O_CHUNK) + col0, cutlass.Float32), num=O_CHUNK
                     )
                     nvvm.tcgen05_wait(kind=nvvm.Tcgen05Wait.LOAD)
                 if d_idx < cutlass.Int32(D_V):
-                    for jj in cutlass.range_constexpr(O_HALF):
-                        jg = col0 + cutlass.Int32(h * O_HALF + jj)
+                    for jj in cutlass.range_constexpr(O_CHUNK):
+                        jg = col0 + cutlass.Int32(h * O_CHUNK + jj)
                         val = _select_f32(dead_cols[jj], ZERO, cutlass.Float32(o_vals[jj]) * inv_cols[jj])
                         if live_cols[jj]:
                             # Array slicing uses each coordinate's width for its

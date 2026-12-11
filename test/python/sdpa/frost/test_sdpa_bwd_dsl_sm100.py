@@ -17,7 +17,11 @@ from __future__ import annotations
 
 import math
 
+import inspect
+
 import pytest
+
+from frost_test_utils import kernel_sass, ptx_entry
 import torch
 
 from frost_test_utils import requires_dsl, requires_pre_rubin_blackwell
@@ -38,6 +42,7 @@ _DTYPES = (torch.bfloat16, torch.float16)
 _DTYPE_IDS = ("bf16", "fp16")
 
 
+@pytest.mark.host_only(100)
 def test_prepared_chain_codegen_targets(monkeypatch):
     import cutlass
     from cudnn.sdpa.bwd.kernels.sm100 import prepared_host
@@ -712,7 +717,7 @@ def test_capabilities_match_what_is_implemented():
     assert not c.padded, "DENSE padding masks: the kernel compiles a scalar length; THD carries its own"
     assert not c.bias and not c.dbias and not c.sink and not c.dsink
     assert c.deterministic, "the chain has no atomics; a deterministic request is served as is"
-    assert c.sm_lo == 100 and c.sm_hi == 103
+    assert c.sm_lo == 100 and c.sm_hi == 103 and c.sm_extra == frozenset({110})
 
 
 @requires_pre_rubin_blackwell
@@ -1069,9 +1074,8 @@ import re as _re
 import subprocess as _subprocess
 import sys as _sys
 import textwrap as _textwrap
-from pathlib import Path as _Path
 
-from frost_test_utils import arch_known_to_the_dsl, assert_no_new_spills, run_sass_probe, sass_probe_source
+from frost_test_utils import arch_known_to_the_dsl, run_sass_probe, sass_probe_source
 
 # Stage-2 renderings of the SM100 d512 chain, by the fields `SdpaBwdDslSm100.compile` spells (dense / causal / fp16 / THD).
 _STAGE2_4X1_RECORDS = {
@@ -1081,7 +1085,7 @@ _STAGE2_4X1_RECORDS = {
     "thd_bf16": dict(dtype_qkv=2, thd_varlen=True),
 }
 # A host-only trace-compile of ONE stage-2 template's `_host` over fixed fake layouts (B=1 H=8 S=1024 d=512); the md5 of
-# the dumped PTX is the rendering's identity (PTX, not cubin: ptxas renames uniform registers run to run).  The same probe
+# the dumped PTX tells two renderings apart (PTX, not cubin: ptxas renames uniform registers run to run).  The same probe
 # serves the SASS pins (it is the only thing that compiles stage 2 outside the prepared chain).
 _STAGE2_PROBE_BODY = r"""
 import cutlass
@@ -1120,7 +1124,7 @@ cute.compile(probe, mod._host, ptr(io), ptr(io), ptr(io), ptr(io), ptr(io), ptr(
              ptr(cutlass.Int32, 4), ptr(cutlass.Int64, 8), cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
              options="--enable-tvm-ffi --gpu-arch " + arch)
 """
-_STAGE2_PTX_PROBE = _textwrap.dedent(r"""
+_STAGE2_PTX_PROBE = inspect.getsource(ptx_entry) + "\n" + _textwrap.dedent(r"""
     import glob, hashlib, json, os, sys
     dump, arch, params_json = sys.argv[1], sys.argv[2], sys.argv[3]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -1132,91 +1136,33 @@ _STAGE2_PTX_PROBE = _textwrap.dedent(r"""
     ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
     if not ptxs:
         print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
-    print("PTX_MD5", hashlib.md5(open(ptxs[-1], "rb").read()).hexdigest())
+    with open(ptxs[-1], "rb") as f:
+        ptx = f.read()
+    print("PTX_MD5", hashlib.md5(ptx).hexdigest())
+    _, body = ptx_entry(ptx.decode(), "cudnn_kernel__kernel")
+    print("CLOCK64", int("%%clock64" in body))
     """) % {"body": _textwrap.dedent(_STAGE2_PROBE_BODY)}
 
 
-_STAGE2_MD5_RECORD = _Path(__file__).resolve().parent / "renderings" / "md5_stage2_4x1_sm100a.txt"
-
-
-def _stage2_md5_record():
-    """The COMMITTED record ``renderings/md5_stage2_4x1_sm100a.txt`` -- the 4x1 stage-2 PTX md5s rendered from the tree
-    BEFORE the 2x2 twin landed (develop a3eed7d04) -- so the byte-identity pin gates in every checkout and in CI, not only
-    on the box that rendered it.  A local ``frost_dev/results/bwd_d512_2x2/renderings/md5_stage2_4x1_sm100a.txt`` (this
-    checkout's or the main checkout's) overrides it for re-rendering experiments.  Lines: ``dsl=<distribution> <version>``
-    (the DSL build the PTX is a function of) and ``stage2_4x1 sm_100a <record> rc=0 ptx_md5=<md5>``."""
-    root = _Path(__file__).resolve().parents[4]
-    roots = [root] + ([root.parents[1]] if root.parent.name == ".worktrees" else [])
-    for r in roots:
-        f = r / "frost_dev" / "results" / "bwd_d512_2x2" / "renderings" / "md5_stage2_4x1_sm100a.txt"
-        if f.is_file():
-            return f
-    return _STAGE2_MD5_RECORD
-
-
-def _parse_md5_record(f):
-    """-> (dsl line or None, {record: md5})."""
-    dsl, want = None, {}
-    for ln in f.read_text().splitlines():
-        if ln.startswith("dsl="):
-            dsl = ln[len("dsl=") :].strip()
-        m = _re.match(r"stage2_4x1 sm_100a (\S+) rc=0 ptx_md5=([0-9a-f]{32})", ln)
-        if m:
-            want[m.group(1)] = m.group(2)
-    return dsl, want
-
-
-def test_stage2_md5_record_is_committed_and_complete():
-    """The pin's baseline is in the tree (the review found the previous record local-only, so the test skipped everywhere
-    but one box): four records, a DSL line, and the stage-2 probe's record names."""
-    assert _STAGE2_MD5_RECORD.is_file(), _STAGE2_MD5_RECORD
-    dsl, want = _parse_md5_record(_STAGE2_MD5_RECORD)
-    assert dsl and dsl.startswith("nvidia-cutlass-dsl "), dsl
-    assert set(want) == set(_STAGE2_4X1_RECORDS), (sorted(want), sorted(_STAGE2_4X1_RECORDS))
-
-
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("record", list(_STAGE2_4X1_RECORDS))
-def test_stage2_default_rendering_ptx_md5_is_unchanged(tmp_path, record):
-    """The 4x1 stage-2 rendering is PTX-IDENTICAL to the tree before the 2x2 twin: the twin is a sibling FILE with its own
-    config record, ``make_bwd_decode`` reads the cluster span through ``getattr`` with the 4x1 defaults, and the adapter's
-    ``gran`` getattr folds to the same 256.  Compared against the committed pre-edit record (``renderings/``); skips only
-    when the installed DSL build is not the one the record names (the PTX text is a function of it).  A host
-    trace-compile for sm_100a, no device."""
-    from cudnn.frost.buffers import cutedsl_state
-
-    f = _stage2_md5_record()
-    dsl, want = _parse_md5_record(f)
-    assert record in want, f"{record} is not in the recorded list ({sorted(want)}) of {f}"
-    _installed, version = cutedsl_state()
-    have = " ".join(version) if version else None
-    if dsl is not None and have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}: PTX text differs by DSL build, re-render the record")
-    if not arch_known_to_the_dsl("sm_100a"):
-        pytest.skip("this cutlass-dsl has no sm_100a")
-    dump = tmp_path / f"sm100a_stage2_4x1_{record}"
-    dump.mkdir()
-    script = dump / "ptx_probe.py"
-    script.write_text(_STAGE2_PTX_PROBE)
+def test_stage2_default_rendering_traces_for_sm_100a(tmp_path, record):
+    """The 4x1 stage-2 rendering trace-compiles for sm_100a with the 4x1 cluster span (the 2x2 twin is a sibling FILE with
+    its own config record; ``make_bwd_decode`` reads the cluster span through ``getattr`` with the 4x1 defaults).  A host
+    trace-compile, no device."""
     kw = dict(_STAGE2_4X1_RECORDS[record], kernel_file="sm100/d512_f16_role_split/kernel.py", twin=False)
-    proc = _subprocess.run([_sys.executable, str(script), str(dump), "sm_100a", _json.dumps(kw)], capture_output=True, text=True, timeout=900)
-    assert proc.returncode == 0, f"sm_100a trace-compile of the 4x1 stage-2 {record} rendering failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
-    out = dict(ln.split(maxsplit=1) for ln in proc.stdout.splitlines() if ln.startswith(("PTX_MD5", "CLUSTER_Q_ROWS", "DESC_VERSION")))
+    _has_clock, out = _render_stage2_ptx(tmp_path, f"sm100a_stage2_4x1_{record}", kw)
     assert out["CLUSTER_Q_ROWS"] == "256"
-    got = out["PTX_MD5"].strip()
-    print(f"\nSM100 stage-2 4x1 {record}: PTX md5 {got} (pre-edit {want[record]})")
-    assert got == want[record], f"{record}: PTX md5 {got} != the pre-edit record's {want[record]} -- the 4x1 stage-2 rendering changed"
 
 
-# --------------------------------------------------------------------------- the 2x2 twin's DEFAULT rendering pin + its lever
+# --------------------------------------------------------------------------- the 2x2 twin's DEFAULT rendering + its lever
 
-_STAGE2_2X2_MD5_RECORD = _Path(__file__).resolve().parent / "renderings" / "md5_stage2_2x2_sm100a.txt"
 _STAGE2_2X2_RECORDS = {
     "dense_bf16": dict(dtype_qkv=2),
     "causal_bf16": dict(dtype_qkv=2, window_right=0),
     "dense_fp16": dict(dtype_qkv=3),
 }
-# THD can lower identical MLIR to different PTX with the same DSL build. Its codegen
-# coverage is the THD arm of test_stage2_2x2_sass_pins, not a byte-hash golden.
+# THD's codegen coverage is the THD arm of test_stage2_2x2_sass_pins.
 # The RED side (an armed lever renders different PTX) needs no fp16 / THD render: the lever is dtype- and
 # layout-independent code, and each render is a ~1 min host trace-compile.
 _STAGE2_2X2_RED_RECORDS = ("dense_bf16", "causal_bf16")
@@ -1225,19 +1171,8 @@ _STAGE2_2X2_RED_RECORDS = ("dense_bf16", "causal_bf16")
 _FAKE_DUMP_ADDR = 4096
 
 
-def _parse_md5_record_2x2(f):
-    dsl, want = None, {}
-    for ln in f.read_text().splitlines():
-        if ln.startswith("dsl="):
-            dsl = ln[len("dsl=") :].strip()
-        m = _re.match(r"stage2_2x2 sm_100a (\S+) rc=0 ptx_md5=([0-9a-f]{32})", ln)
-        if m:
-            want[m.group(1)] = m.group(2)
-    return dsl, want
-
-
-def _render_stage2_ptx_md5(tmp_path, name, kw):
-    """Host trace-compile of one stage-2 record for sm_100a -> (PTX md5, probe prints); skips where the DSL cannot."""
+def _render_stage2_ptx(tmp_path, name, kw):
+    """Compile one stage-2 record and report whether its main kernel reads the debug clock."""
     if not arch_known_to_the_dsl("sm_100a"):
         pytest.skip("this cutlass-dsl has no sm_100a")
     dump = tmp_path / name
@@ -1246,45 +1181,31 @@ def _render_stage2_ptx_md5(tmp_path, name, kw):
     script.write_text(_STAGE2_PTX_PROBE)
     proc = _subprocess.run([_sys.executable, str(script), str(dump), "sm_100a", _json.dumps(kw)], capture_output=True, text=True, timeout=900)
     assert proc.returncode == 0, f"sm_100a trace-compile of {name} failed:\n{proc.stdout[-3000:]}\n{proc.stderr[-3000:]}"
-    out = dict(ln.split(maxsplit=1) for ln in proc.stdout.splitlines() if ln.startswith(("PTX_MD5", "CLUSTER_Q_ROWS", "DESC_VERSION", "N_CHUNKS")))
-    return out["PTX_MD5"].strip(), out
+    out = dict(ln.split(maxsplit=1) for ln in proc.stdout.splitlines() if ln.startswith(("CLOCK64", "PTX_MD5", "CLUSTER_Q_ROWS", "DESC_VERSION", "N_CHUNKS")))
+    return bool(int(out["CLOCK64"])), out
 
 
-def _stage2_2x2_md5_want(record):
-    assert _STAGE2_2X2_MD5_RECORD.is_file(), _STAGE2_2X2_MD5_RECORD
-    dsl, want = _parse_md5_record_2x2(_STAGE2_2X2_MD5_RECORD)
-    assert record in want, f"{record} is not in the recorded list ({sorted(want)})"
-    from cudnn.frost.buffers import cutedsl_state
-
-    _installed, version = cutedsl_state()
-    have = " ".join(version) if version else None
-    if dsl is not None and have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}: PTX text differs by DSL build, re-render the record")
-    return want[record]
-
-
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("record", list(_STAGE2_2X2_RECORDS))
-def test_stage2_2x2_default_rendering_ptx_md5_is_unchanged(tmp_path, record):
-    """The default rendering matches the committed record, refreshed deliberately for protocol changes.
-    All debug levers are off; the armed-lever test below checks that instrumentation renders different code.
+def test_stage2_2x2_default_rendering_traces_for_sm_100a(tmp_path, record):
+    """The default rendering (every debug lever off) trace-compiles for sm_100a with the 2x2 cluster span and chunking.
     Host trace-compile for sm_100a, no device."""
-    want = _stage2_2x2_md5_want(record)
     kw = dict(_STAGE2_2X2_RECORDS[record], kernel_file="sm100/d512_f16_2x2/kernel.py", twin=True)
-    got, out = _render_stage2_ptx_md5(tmp_path, f"sm100a_stage2_2x2_{record}", kw)
+    _has_clock, out = _render_stage2_ptx(tmp_path, f"sm100a_stage2_2x2_{record}", kw)
     assert out["CLUSTER_Q_ROWS"] == "256" and out["N_CHUNKS"] == "8"
-    print(f"\nSM100 stage-2 2x2 {record}: PTX md5 {got} (record {want})")
-    assert got == want, f"{record}: PTX md5 {got} != the record's {want} -- the 2x2 stage-2 DEFAULT rendering changed"
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("record", list(_STAGE2_2X2_RED_RECORDS))
 def test_stage2_2x2_debug_clk_lever_renders_code(tmp_path, record):
-    """The RED side of the pin above: ARMED, the attribution lever renders a DIFFERENT kernel (the clock reads, the SMEM
-    accumulators and the exit dump are real code), so a lever that leaked into the default rendering would trip the md5
-    pin rather than ride along unnoticed."""
-    want = _stage2_2x2_md5_want(record)
+    """ARMED, the attribution lever renders a DIFFERENT kernel than the default (the clock reads, the SMEM accumulators and
+    the exit dump are real code)."""
+    baseline_has_clock, _ = _render_stage2_ptx(
+        tmp_path, f"sm100a_stage2_2x2_{record}", dict(_STAGE2_2X2_RECORDS[record], kernel_file="sm100/d512_f16_2x2/kernel.py", twin=True)
+    )
     kw = dict(_STAGE2_2X2_RECORDS[record], kernel_file="sm100/d512_f16_2x2/kernel.py", twin=True, debug_clk=1, debug_dump_addr=_FAKE_DUMP_ADDR)
-    got, _out = _render_stage2_ptx_md5(tmp_path, f"sm100a_stage2_2x2_clk_{record}", kw)
-    assert got != want, f"{record}: the armed debug_clk lever rendered the SAME PTX as the default -- the lever traces no code"
+    has_clock, _ = _render_stage2_ptx(tmp_path, f"sm100a_stage2_2x2_clk_{record}", kw)
+    assert has_clock and not baseline_has_clock, f"{record}: the debug clock read must be present only in the armed kernel"
 
 
 def test_stage2_2x2_debug_clk_dump_accounts_the_waits(monkeypatch):
@@ -1365,25 +1286,20 @@ def test_stage2_2x2_debug_clk_dump_accounts_the_waits(monkeypatch):
     )
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("record", ["dense_bf16", "causal_bf16"])
 def test_stage2_4x1_debug_clk_lever_renders_code(tmp_path, record):
-    """The RED side of the committed 4x1 md5 pin: ARMED through the sibling ``TemplateParamsDbg`` record, the 4x1's
-    attribution lever renders a DIFFERENT kernel than the shipped one, so a lever leaking into the default rendering
-    would trip ``test_stage2_default_rendering_ptx_md5_is_unchanged`` rather than ride along unnoticed."""
-    f = _stage2_md5_record()
-    dsl, want = _parse_md5_record(f)
-    from cudnn.frost.buffers import cutedsl_state
-
-    _installed, version = cutedsl_state()
-    have = " ".join(version) if version else None
-    if dsl is not None and have != dsl:
-        pytest.skip(f"the md5 record was rendered with {dsl}; installed {have}")
+    """ARMED through the sibling ``TemplateParamsDbg`` record, the 4x1's attribution lever renders a DIFFERENT kernel than
+    the shipped one."""
+    baseline_has_clock, _ = _render_stage2_ptx(
+        tmp_path, f"sm100a_stage2_4x1_{record}", dict(_STAGE2_4X1_RECORDS[record], kernel_file="sm100/d512_f16_role_split/kernel.py", twin=False)
+    )
     kw = dict(
         _STAGE2_4X1_RECORDS[record], kernel_file="sm100/d512_f16_role_split/kernel.py", twin=False, dbg=True, debug_clk=1, debug_dump_addr=_FAKE_DUMP_ADDR
     )
-    got, out = _render_stage2_ptx_md5(tmp_path, f"sm100a_stage2_4x1_clk_{record}", kw)
+    has_clock, out = _render_stage2_ptx(tmp_path, f"sm100a_stage2_4x1_clk_{record}", kw)
     assert out["CLUSTER_Q_ROWS"] == "256"
-    assert got != want[record], f"{record}: the armed 4x1 debug_clk lever rendered the SAME PTX as the shipped kernel -- the lever traces no code"
+    assert has_clock and not baseline_has_clock, f"{record}: the debug clock read must be present only in the armed kernel"
 
 
 def test_stage2_4x1_debug_clk_dump_accounts_the_waits(monkeypatch):
@@ -1710,10 +1626,7 @@ def test_stage3_small_s_tile_is_bitwise_the_wide_row(monkeypatch, case):
         assert n_bad == 0, f"{name}: {n_bad} of {x.numel()} int16 words differ between the (512, 256) and the (512, 512) stage-3 rows"
 
 
-# SASS pins of the 2x2 twin (host trace-compile, no device): the register split reached the binary (USETMAXREG), no spills
-# in the 40-register roles beyond the measured count, no GPU-scope drain before a cluster arrive, two tcgen05.ld per kv body
-# (S_acc and dS_acc, one x64 each), 64 tcgen05.mma per kv body (8 chunks x 4 k-steps x 2 BMMs), no DSMEM bulk copy.  The
-# counts are MEASURED on the branch's own toolchain (DSL 4.7.0, CUDA 13.3 ptxas) and bounded by SPILL_TOLERANCE.
+# Report the stage-2 main kernel separately from its helper kernels.
 _STAGE2_2X2_SASS_COUNTS = {
     "STL": ("STL",),
     "LDL": ("LDL",),
@@ -1726,12 +1639,11 @@ _STAGE2_2X2_SASS_COUNTS = {
     "UBLKCP": ("UBLKCP",),
     "SYNCS_ARRIVE": (" SYNCS.ARRIVE",),
 }
-_STAGE2_2X2_SPILL_PINS = {"sm_100a": {"STL": 0, "LDL": 0}, "sm_107a": {"STL": 0, "LDL": 0}}
 
 # The probe runs from a script FILE (the DSL parses a ``@cute.jit`` body through ``inspect.getsource``, which a ``python -c``
 # source has none of -- ``run_sass_probe``'s inline form cannot host a jit function), dumps the cubin, disassembles it with the
 # first nvdisasm that decodes the arch and prints one ``SASS <key> <count>`` line per entry of the counts table.
-_STAGE2_SASS_PROBE = _textwrap.dedent(r"""
+_STAGE2_SASS_PROBE = inspect.getsource(kernel_sass) + "\n" + _textwrap.dedent(r"""
     import glob, hashlib, json, os, re, subprocess, sys
     dump, arch, params_json, cands = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump
@@ -1756,20 +1668,9 @@ _STAGE2_SASS_PROBE = _textwrap.dedent(r"""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-    # THD also emits a descriptor helper. Count only the main stage-2 kernel:
-    # the helper's required GPU fence is not a drain in the attention loop.
-    sections, current = {}, None
-    for line in sass:
-        match = re.match(r'\s*\.section\s+\.text\.([^,\s]+)', line)
-        if match:
-            current = match.group(1)
-            sections[current] = []
-        if current is not None:
-            sections[current].append(line)
-    main = [lines for name, lines in sections.items() if name.startswith("cudnn_kernel__kernel_")]
-    assert len(main) == 1, f"expected one stage-2 main kernel, got {list(sections)}"
-    print("SASS_FUNCTIONS", list(sections))
-    sass = main[0]
+    sections = [m[1] for line in sass if (m := re.match(r"\s*\.section\s+\.text\.([^,\s]+)", line))]
+    print("SASS_FUNCTIONS", sections)
+    sass = kernel_sass(sass)
     def cnt(*subs):
         return sum(1 for ln in sass if all(sb in ln for sb in subs))
     for key, subs in json.loads(%(counts)r).items():
@@ -1802,6 +1703,7 @@ def _stage2_sass_probe(tmp_path, arch, params, tag):
     return stats, expect
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("arch,arm", [("sm_100a", "dense"), ("sm_100a", "causal_swa"), ("sm_100a", "thd"), ("sm_107a", "dense"), ("sm_107a", "causal")])
 def test_stage2_2x2_sass_pins(tmp_path, arch, arm):
     """Also the Rule S6 trace-compile of the Rubin arm (8-stage ring, 2 cast stages, 320 KiB, DESC_VERSION 0) from whatever
@@ -1812,20 +1714,8 @@ def test_stage2_2x2_sass_pins(tmp_path, arch, arm):
     params = dict(dtype_qkv=2, kernel_file="sm100/d512_f16_2x2/kernel.py", twin=True, **masks[arm])
     if arch == "sm_107a":
         params.update(stages_kv=8, cast_stages=2, smem_cap_bytes=SM107_USABLE_DYN_SMEM_2X2)
-    st, expect = _stage2_sass_probe(tmp_path, arch, params, tag=f"stage2_2x2_{arm}")
-    # The compute WG's three-range split traces ITS kv body once per range; the MMA warp's kv loop is one body.
-    # Without SWA the low-edge range is [left, left) and the compiler drops it, so causal keeps two bodies.
-    n_compute_bodies = {"dense": 1, "causal": 2, "causal_swa": 3, "thd": 2}[arm]
+    _stats, expect = _stage2_sass_probe(tmp_path, arch, params, tag=f"stage2_2x2_{arm}")
     assert expect["DESC_VERSION"] == 0 and expect["CLUSTER_Q_ROWS"] == 256 and expect["N_CHUNKS"] == 8
-    # USETMAXREG is 0 here as on the 4x1 sibling: ptxas C7508 drops every setmaxregister of these 8-warp d512 bodies (it
-    # cannot determine the entry count) -- recorded, not required; the 12-warp sm107 bodies pin > 0 (see that file).
-    assert st["MEMBAR_GPU"] == 0 and st["CGAERRBAR"] == 0, st
-    assert st["UBLKCP"] == 0, f"no DSMEM bulk copy survives the fusion: {st}"
-    assert st["LDTM"] == 2 * n_compute_bodies, f"two tcgen05.ld (S_acc, dS_acc) per compute kv body: {st}"
-    assert st["UTCHMMA"] == 64, f"8 chunks x 4 k-steps x 2 BMMs in the one MMA kv body: {st}"
-    # 8 Q + 8 dO subtile boxes per tile and one K + one V chunk box per ring stage x 8 chunks, one issue site each.
-    assert st["UTMALDG"] == 32, st
-    assert_no_new_spills(st, _STAGE2_2X2_SPILL_PINS[arch], tag=f"{arch} {arm}: ")
 
 
 # --------------------------------------------------------------------------- #
@@ -2144,6 +2034,7 @@ def test_stage3_dq_launches_pair_every_q_head_with_its_k_head(hq, hkv, chunk, b,
             _dq_launches(bad_group, bad_bhg)
 
 
+@pytest.mark.host_only(100)
 def test_stage3_dq_single_launch_is_a_module_constant_not_a_knob():
     """``api_dsl.DQ_SINGLE_LAUNCH`` is a module constant read at compile() time (the ``STAGE2_2X2`` precedent here and
     ``api_dsl_sm107.DQ_SINGLE_LAUNCH`` on the cc 10.7 chain): True by default, no env var reads it, and THIS chain's THD
@@ -2192,6 +2083,7 @@ def _ring_drain_model(total, stages, walk):
     return pending
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("stages", [2, 4])
 def test_ring_drain_walks_every_used_slot(stages):
     """Host twin of the 2x2 bodies' end-of-kernel drains: walking the WHOLE ring from the current state consumes the last

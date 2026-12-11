@@ -15,8 +15,11 @@ from ..._types import (
     MoeEpNativeDiscreteForwardWeights,
     MoeEpNativeForwardWeights,
     MoeEpTrainingBackwardOutputs,
+    MoeEpTrainingDiscreteWgradOutputs,
     MoeEpTrainingForwardOutputs,
     MoeEpTrainingWgradOperands,
+    MoeEpTrainingWgradOutputs,
+    MoeEpWgradLayout,
     MoeTensor,
 )
 from .._runtime import _runtime_debug
@@ -31,6 +34,7 @@ from ._backward_compile import (
     compile_backward_or_get,
 )
 from ._compile import compile_or_get
+from ._combine_wgrad_compile import build_combine_wgrad_args, launch_combine_wgrad
 from ._launch import build_runtime_kwargs
 from ._training_resources import (
     Mxfp8TrainingExecutionViews,
@@ -43,6 +47,13 @@ from ._training_weights import (
     forward_native_to_kernel,
 )
 from ._training_wgrad import assemble_training_wgrad_operands
+from ._wgrad_compile import (
+    Mxfp8WgradVariant,
+    compile_wgrad_or_get,
+    discrete_output_view,
+    launch_wgrad,
+    scale_view,
+)
 
 
 def _activation_views(
@@ -186,9 +197,6 @@ def launch_training_forward(
         if not isinstance(weights, MoeEpNativeForwardWeights):
             raise TypeError("contiguous training requires MoeEpNativeForwardWeights")
         kernel_weights = forward_native_to_kernel(weights)
-    if config.fc2_in_kernel_topk_reduce:
-        # The kernel accumulates every peer's routes straight into out.output, so each call starts from zero.
-        out.output[:token_count].zero_()
     inputs = Mxfp8LaunchInputs(
         activation=activation_data,
         activation_sf=activation_sf,
@@ -249,11 +257,15 @@ def launch_training_backward(
     valid_route_counts: torch.Tensor | None,
     expert_offsets: torch.Tensor | None,
     out: MoeEpTrainingBackwardOutputs,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    MoeEpTrainingWgradOperands,
-]:
+    wgrad_out: MoeEpTrainingWgradOutputs | None = None,
+) -> (
+    tuple[
+        torch.Tensor,
+        torch.Tensor,
+        MoeEpTrainingWgradOperands,
+    ]
+    | tuple[torch.Tensor, torch.Tensor]
+):
     """Launch one stateless backward using explicit caller-owned saved state."""
 
     prepared = state.backward_prepared
@@ -261,6 +273,10 @@ def launch_training_backward(
     capacity = config.max_tokens_per_rank
     scratch = execution.scratch
     token_count = int(grad_output.logical_shape[0] if isinstance(grad_output, BlockScaledTensor) else grad_output.shape[0])
+    if out.grad_activation.data_ptr() != scratch.backward_output.data_ptr():
+        raise ValueError("out.grad_activation must be the instance's symmetric grad_activation buffer from training_symmetric_buffers()")
+    if out.dprob.data_ptr() != scratch.dprob.data_ptr():
+        raise ValueError("out.dprob must be the instance's symmetric dprob buffer from training_symmetric_buffers()")
     _runtime_debug("training-backward.begin", token_count=token_count)
     activation_data, activation_sf = _activation_views(
         execution,
@@ -299,11 +315,6 @@ def launch_training_backward(
     fc1_col_output_sf = out.fc1_sfb
     grad_y2 = out.fc2_b
     grad_y2_sf = out.fc2_sfb.view(torch.uint8).reshape(-1)
-    if out.grad_activation.data_ptr() != scratch.backward_output.data_ptr():
-        raise ValueError("out.grad_activation must be the instance's symmetric grad_activation " "buffer from training_symmetric_buffers()")
-    if out.dprob.data_ptr() != scratch.dprob.data_ptr():
-        raise ValueError("out.dprob must be the instance's symmetric dprob buffer from " "training_symmetric_buffers()")
-
     scratch.backward_overflow.zero_()
     scratch.dprob.zero_()
     _runtime_debug("training-backward.reset.end")
@@ -348,6 +359,19 @@ def launch_training_backward(
         execution.backward,
     )
     _runtime_debug("training-backward.compile.end")
+    if wgrad_out is not None:
+        assert state.combine_prepared is not None and state.combine_buffers is not None
+        combine_args = build_combine_wgrad_args(
+            state.combine_prepared,
+            state.combine_buffers,
+            fc1_a,
+            fc1_sfa,
+            expert_offsets,
+            out,
+            wgrad_out,
+            token_count,
+            execution.backward.runtime.current_stream(),
+        )
     _runtime_debug("training-backward.launch.begin")
     compiled.callable(
         **build_backward_runtime_kwargs(
@@ -357,11 +381,16 @@ def launch_training_backward(
         )
     )
     _runtime_debug("training-backward.launch.end")
+    if wgrad_out is not None:
+        launch_combine_wgrad(state.combine_prepared, state.combine_callable, state.combine_buffers, combine_args)
     state.apply_overflow(phase="backward")
 
     grad_activation = out.grad_activation[:token_count]
 
     dprob = out.dprob[:token_count]
+    if wgrad_out is not None:
+        _runtime_debug("training-backward.end")
+        return grad_activation, dprob
 
     operands = assemble_training_wgrad_operands(
         fc1_a=fc1_a,
@@ -374,7 +403,65 @@ def launch_training_backward(
     return grad_activation, dprob, operands
 
 
+def launch_training_wgrad(
+    state: _Mxfp8TrainingState,
+    execution: Mxfp8TrainingExecutionViews,
+    operands: MoeEpTrainingWgradOperands,
+    *,
+    out: MoeEpTrainingWgradOutputs | MoeEpTrainingDiscreteWgradOutputs,
+    dense_layouts: dict[str, tuple[torch.dtype, MoeEpWgradLayout]] | None,
+    accumulate: bool,
+) -> MoeEpTrainingWgradOutputs | MoeEpTrainingDiscreteWgradOutputs:
+    """Launch dW1 then dW2 on the current stream, reading every operand in place."""
+
+    prepared = state.wgrad_prepared
+    if prepared is None:
+        raise RuntimeError(state.wgrad_unavailable_reason)
+    workspace = execution.wgrad_workspace
+    assert workspace is not None
+    discrete = isinstance(out, MoeEpTrainingDiscreteWgradOutputs)
+    stream = torch.cuda.current_stream(state.device)
+    _runtime_debug("training-wgrad.begin", discrete=discrete, accumulate=accumulate)
+    gemms = (
+        ("fc1", operands.fc1_a, operands.fc1_sfa, operands.fc1_b, operands.fc1_sfb),
+        ("fc2", operands.fc2_a, operands.fc2_sfa, operands.fc2_b, operands.fc2_sfb),
+    )
+    for name, a, sfa, b, sfb in gemms:
+        gemm = prepared.gemm(name)
+        if discrete:
+            dtype, layout = out.dtype, out.layout
+            pointers = out.fc1_ptrs if name == "fc1" else out.fc2_ptrs
+            output = discrete_output_view(pointers, dtype, (prepared.experts, gemm.m, gemm.n))
+        else:
+            assert dense_layouts is not None
+            dtype, layout = dense_layouts[name]
+            output = out.fc1 if name == "fc1" else out.fc2
+        variant = Mxfp8WgradVariant(
+            output_dtype=dtype,
+            n_major=layout is MoeEpWgradLayout.GEMM_ROW_MAJOR,
+            storage="discrete" if discrete else "dense",
+            accumulate=accumulate,
+        )
+        _runtime_debug(f"training-wgrad.{name}.compile.begin")
+        compiled = compile_wgrad_or_get(prepared, gemm, variant)
+        _runtime_debug(f"training-wgrad.{name}.launch.begin")
+        launch_wgrad(
+            compiled,
+            mat_a=a.transpose(0, 1),
+            mat_b=b,
+            scale_a=scale_view(sfa, gemm.m, prepared.pool_rows),
+            scale_b=scale_view(sfb, gemm.n, prepared.pool_rows),
+            output=output,
+            expert_offsets=operands.expert_offsets,
+            workspace=workspace,
+            stream=stream,
+        )
+    _runtime_debug("training-wgrad.end")
+    return out
+
+
 __all__ = [
     "launch_training_backward",
     "launch_training_forward",
+    "launch_training_wgrad",
 ]

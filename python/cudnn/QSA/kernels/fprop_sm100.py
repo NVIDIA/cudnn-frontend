@@ -386,6 +386,7 @@ def _fprop_body(
     scale,
     group_size: cutlass.Constexpr,
     query_override=None,
+    keys=None,
 ):
     query, head, _ = cute.arch.block_idx()
     if cutlass.const_expr(query_override is not None):
@@ -394,6 +395,10 @@ def _fprop_body(
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     dtype = out.element_type
     count, low, high = I32(counts[query]), I32(lo[query]), I32(hi[query])
+    # the K/V rows; the queries may be the last rows of a longer K/V
+    key_rows = out.shape[0]
+    if cutlass.const_expr(keys is not None):
+        key_rows = keys
     tiles = cute.math.max((count + 31) // 32, 1)
     sq_raw = cutlass.Array(dtype, NQ * D, alignment=1024, space=cutlass.AddressSpace.smem)
     sp_raw = cutlass.Array(I32, S_STAGES * TILE_N * NQ // 2, alignment=1024, space=cutlass.AddressSpace.smem)
@@ -437,20 +442,18 @@ def _fprop_body(
         if cutlass.const_expr(group_size <= 12):
             if warp < 4:
                 _fprop_softmax(
-                    tmem, bars, scratch, sp_raw, out, out_fp32, lse, ids, first, last, query, head, count, low, high, out.shape[0], tiles, scale, group_size, 8
+                    tmem, bars, scratch, sp_raw, out, out_fp32, lse, ids, first, last, query, head, count, low, high, key_rows, tiles, scale, group_size, 8
                 )
             else:
                 _fprop_softmax(
-                    tmem, bars, scratch, sp_raw, out, out_fp32, lse, ids, first, last, query, head, count, low, high, out.shape[0], tiles, scale, group_size, 4
+                    tmem, bars, scratch, sp_raw, out, out_fp32, lse, ids, first, last, query, head, count, low, high, key_rows, tiles, scale, group_size, 4
                 )
         else:
             _fprop_softmax(
-                tmem, bars, scratch, sp_raw, out, out_fp32, lse, ids, first, last, query, head, count, low, high, out.shape[0], tiles, scale, group_size, 8
+                tmem, bars, scratch, sp_raw, out, out_fp32, lse, ids, first, last, query, head, count, low, high, key_rows, tiles, scale, group_size, 8
             )
     elif warp < SOFTMAX_WARPS + GATHER_WARPS:
-        _fprop_gather_loop(
-            k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, kv_raw, bars, ids, first, last, query, head, count, low, high, out.shape[0], tiles
-        )
+        _fprop_gather_loop(k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, kv_raw, bars, ids, first, last, query, head, count, low, high, key_rows, tiles)
     elif warp == SOFTMAX_WARPS + GATHER_WARPS:
         _fprop_mma(sq, sk, sv, sp, tmem, bars, tiles, dtype, cutlass.const_expr(query_override is not None))
     elif warp == SOFTMAX_WARPS + GATHER_WARPS + 1:
@@ -475,12 +478,21 @@ def frost_qsa_fprop_sm100(
     hi: cute.Tensor,
     first: cute.Tensor,
     last: cute.Tensor,
+    keys: I32,
     mode,
     scale: F32,
     group_size: cutlass.Constexpr[int],
+    serial: cutlass.Constexpr[bool],
 ):
     if cutlass.const_expr(mode is None):
-        _fprop_body(q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, group_size)
+        _fprop_body(
+            q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, group_size, keys=keys
+        )
+    elif cutlass.const_expr(not serial):
+        if mode[I64(cute.arch.block_idx()[0] // 128)] != 0:
+            _fprop_body(
+                q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, scale, group_size, keys=keys
+            )
     else:
         first_query = cute.arch.block_idx()[0] * 32
         if first_query < out.shape[0]:
@@ -506,6 +518,7 @@ def frost_qsa_fprop_sm100(
                             scale,
                             group_size,
                             query,
+                            keys,
                         )
                         nvvm.barrier_cta_sync()
                 if cute.arch.warp_idx() == SOFTMAX_WARPS + GATHER_WARPS:
@@ -516,7 +529,9 @@ frost_qsa_fprop_sm100.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.jit
-def _fprop_host(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale: F32, stream: cuda.CUstream, arch: cutlass.Constexpr[int]):
+def _fprop_host(
+    q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale: F32, stream: cuda.CUstream, arch: cutlass.Constexpr[int], serial=True
+):
     group_size = cutlass.const_expr(q.shape[1] // k.shape[1])
     q_desc = tmap.create_tensor_map_tiled(
         global_address=q.iterator.toint(),
@@ -567,18 +582,36 @@ def _fprop_host(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, m
         from .fprop_sm107 import frost_qsa_fprop_sm107
 
         frost_qsa_fprop_sm107(
-            q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale, group_size
+            q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale, group_size, serial
         ).launch(
-            grid=(cute.ceil_div(q.shape[0], 8) if cutlass.const_expr(mode is not None) else q.shape[0], k.shape[1], 1),
+            grid=(cute.ceil_div(q.shape[0], 8) if cutlass.const_expr(mode is not None and serial) else q.shape[0], k.shape[1], 1),
             block=(THREADS, 1, 1),
             min_blocks_per_mp=1,
             stream=stream,
         )
     else:
         frost_qsa_fprop_sm100(
-            q_desc, k_desc, v_desc, k_contiguous_desc, v_contiguous_desc, out, out_fp32, lse, ids, counts, lo, hi, first, last, mode, scale, group_size
+            q_desc,
+            k_desc,
+            v_desc,
+            k_contiguous_desc,
+            v_contiguous_desc,
+            out,
+            out_fp32,
+            lse,
+            ids,
+            counts,
+            lo,
+            hi,
+            first,
+            last,
+            I32(k.shape[0]),
+            mode,
+            scale,
+            group_size,
+            serial,
         ).launch(
-            grid=(cute.ceil_div(q.shape[0], 32) if cutlass.const_expr(mode is not None) else q.shape[0], k.shape[1], 1),
+            grid=(cute.ceil_div(q.shape[0], 32) if cutlass.const_expr(mode is not None and serial) else q.shape[0], k.shape[1], 1),
             block=(THREADS, 1, 1),
             min_blocks_per_mp=1,
             stream=stream,
@@ -588,13 +621,13 @@ def _fprop_host(q, k, v, out, out_fp32, lse, ids, counts, lo, hi, first, last, m
 @lru_cache(maxsize=None)
 def _compile_args(dtype, query_heads, kv_heads, gated):
     """Reuse storage-free signatures; the shared cache owns CUDA objects."""
-    total, capacity, blocks = cute.sym_int64(), cute.sym_int64(), cute.sym_int64()
+    total, keys, capacity, blocks = cute.sym_int64(), cute.sym_int64(), cute.sym_int64(), cute.sym_int64()
 
     def tensor(dt, shape, alignment=16):
         return make_fake_compact_tensor(dt, shape, stride_order=tuple(range(len(shape) - 1, -1, -1)), assumed_align=alignment)
 
     q = tensor(dtype, (total, query_heads, D))
-    kv = tensor(dtype, (total, kv_heads, D))
+    kv = tensor(dtype, (keys, kv_heads, D))
     out_fp32 = tensor(F32, (total, query_heads, D))
     lse = tensor(F32, (query_heads, total), 4)
     ids = tensor(I32, (total, capacity), 4)

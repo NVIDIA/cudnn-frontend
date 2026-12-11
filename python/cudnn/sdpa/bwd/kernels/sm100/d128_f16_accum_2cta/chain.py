@@ -8,13 +8,17 @@ import cutlass.cute as cute
 from cutlass.experimental import primitives as nvvm
 from cutlass.experimental.cuda import tensor_map as tmap
 from cudnn.frost.tile_dsl.thd import (
+    THD_REMAP_OFF,
     THD_SETUP_THREADS,
+    THD_WORK_PREFIX_OFF,
     emit_seq_descs,
+    thd_token_batch,
     thd_port_origin,
     write_thd_meta,
     write_thd_port_origins,
     write_thd_prefix_warp,
     write_thd_row_offsets,
+    write_thd_work_prefix,
 )
 from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.geometry import CFG as CFG_PAIR_BASE
 from cudnn.sdpa.bwd.kernels.sm100.d128_f16_accum_2cta.config import CFG, stats_form_code, warp_roles_code
@@ -117,6 +121,7 @@ def setup_thd_d128_2cta_kernel(
     layout_code: cutlass.Constexpr[int] = 0,
     dense_sq: Optional[cutlass.Int32] = None,
     dense_skv: Optional[cutlass.Int32] = None,
+    work_heads: cutlass.Constexpr[int] = 0,
 ):
     """Publish prefixes / origins, then the NINE sequence-local map arrays of the 2-CTA body (header section 10 of the kernel); under
     ``stats_form = "tma_ring"`` ALSO the padded row offsets ``rowoff[b] = sum_{i<b} ceil(S_i / N) * N`` (+ the total at [B]) of the chain's padded
@@ -171,7 +176,23 @@ def setup_thd_d128_2cta_kernel(
             if cutlass.const_expr(origin_specs[port] is not None):
                 spec = origin_specs[port]
                 write_thd_port_origins(origins, offsets[port], spec[0], spec[1], spec[2], n_batch, tid, cutlass.Int32(THD_SETUP_THREADS))
+    if cutlass.const_expr(work_heads > 0):
+        for b in cutlass.range(tid, n_batch, THD_SETUP_THREADS, unroll=1):
+            data[THD_REMAP_OFF(n_batch) + b] = b
     cute.arch.barrier()
+    if cutlass.const_expr(work_heads > 0):
+        # the MAIN kernel's unit prefix: 256-row KV pairs x work_heads per sequence, identity order (metadata of THD_WORK_META_WORDS words)
+        write_thd_work_prefix(
+            data,
+            n_batch,
+            cutlass.Int32(work_heads),
+            cutlass.Int32(CFG_PAIR_BASE.PAIR_KV_ROWS),
+            cutlass.Int32(0),
+            tid,
+            1,
+            cu0=2 * n_batch + 1,
+            prefix0=THD_WORK_PREFIX_OFF(n_batch),
+        )
     if cutlass.const_expr(rowoff is not None):
         # stats_form tma_ring: the padded row offsets over the cu_q prefix (written above), ONE thread (a serial prefix over the batches; the main
         # kernel's loader reads rowoff[batch] once per item); gran = the q tile: a sequence's last tile stays inside its own padded block
@@ -343,19 +364,23 @@ def delta_zero_stats_thd_d128_2cta_kernel(
     with no keys; the Stats port's own token origin, either Stats layout), kind 1 = ``-scale * rowsum(dO * O)``.  The SAME fp32 operands and the SAME
     operations as `_stats` (the ldg form stores the rowsum raw and reads it back losslessly; `-x * y` lowers to the same negate + mul.rn.f32), so
     every stat word is BITWISE the ldg form's.  Every PAD row [S_b, ceil(S_b / N) * N) of the sequence is written 0.0 (= `_stats`' `stat = 0` for a
-    row past the sequence); rows past the padded block are never written.  The grid covers ceil(max_sq / N) * N rows per (batch, head) so the
-    longest sequence's pad rows are written too (``host_thd_2cta``: x = ceil(max_sq / N) * (N / ROWS_PER_CTA))."""
-    block, batch, head = cute.arch.block_idx()
+    row past the sequence); rows past the padded block are never written.  Grid (x, 1, Hq): x covers the padded rows' host bound
+    ceil(T_q / N) + B tiles of N (``host_thd_2cta``), each row decoded to its sequence through ``rowoff``; under dkv_accum fp32_reduce x also
+    covers the packed kv total."""
+    block, _, head = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
-    row = cutlass.Int32(block) * ROWS_PER_CTA + cutlass.Int32(tid // LANES_PER_ROW)
+    padded = cutlass.Int32(block) * ROWS_PER_CTA + cutlass.Int32(tid // LANES_PER_ROW)
     column = cutlass.Int64(tid % LANES_PER_ROW) * ELEMENTS_PER_LANE
     data = cutlass.make_array_view(meta)
+    offsets = cutlass.make_array_view(rowoff)
+    batch = thd_token_batch(offsets, 0, n_batch, padded)
+    in_pad = batch < n_batch  # the row lies in its sequence's padded block
+    if batch >= n_batch:
+        batch = cutlass.Int32(0)
+    row = padded - cutlass.Int32(offsets[batch])
     start = cutlass.Int32(data[n_batch + batch])
     length = cutlass.Int32(data[n_batch + batch + 1]) - start
-    live = row < length
-    in_pad = row < ((length + cutlass.Int32(STATS_PAD_GRAN - 1)) // cutlass.Int32(STATS_PAD_GRAN)) * cutlass.Int32(
-        STATS_PAD_GRAN
-    )  # the sequence's padded block
+    live = in_pad & (row < length)
     do_values = cutlass.Vector.from_elements(tuple(do.element_type(0.0) for _ in range(ELEMENTS_PER_LANE)), do.element_type)
     o_values = cutlass.Vector.from_elements(tuple(o.element_type(0.0) for _ in range(ELEMENTS_PER_LANE)), o.element_type)
     if live:
@@ -396,7 +421,6 @@ def delta_zero_stats_thd_d128_2cta_kernel(
             stat_lse = -cutlass.Float32(LOG2E) * val  # `_stats` group 0: -log2(e) * LSE, 0 for an LSE of -inf
             if val == cutlass.Float32(float("-inf")):
                 stat_lse = cutlass.Float32(0.0)
-        padded = cutlass.Int32(cutlass.make_array_view(rowoff)[batch]) + row  # the row's padded token (the sequence's block is N-aligned)
         record = cutlass.Int64(head) * cutlass.Int64(stats2.stride[0]) + cutlass.Int64(padded // cutlass.Int32(STATS_PAD_GRAN)) * cutlass.Int64(
             stats2.stride[1]
         )
@@ -404,13 +428,10 @@ def delta_zero_stats_thd_d128_2cta_kernel(
         (stats2.iterator.raw_ptr() + word).store(stat_lse)
         (stats2.iterator.raw_ptr() + word + cutlass.Int64(stats2.stride[2])).store(stat_delta)
     if cutlass.const_expr(dk_acc is not None):
-        # dkv_accum = fp32_reduce: an exact-zero fp32 image for the main kernel's reduce-adds; kv rows past the sequence are never written.
-        kv_length = cutlass.Int32(data[batch])
-        kv_start = cutlass.Int32(data[2 * n_batch + 1 + batch])
-        if head < dk_acc.shape[2] and row < kv_length:
-            kv_token = cutlass.Int64(kv_start) + cutlass.Int64(row)
-            _zero_group_vector(dk_acc, kv_token, head, column)
-            _zero_group_vector(dv_acc, kv_token, head, column)
+        # dkv_accum = fp32_reduce: an exact-zero fp32 image for the main kernel's reduce-adds over the packed kv rows (x indexes them directly).
+        if head < dk_acc.shape[2] and thd_token_batch(data, 2 * n_batch + 1, n_batch, padded) < n_batch:
+            _zero_group_vector(dk_acc, cutlass.Int64(padded), head, column)
+            _zero_group_vector(dv_acc, cutlass.Int64(padded), head, column)
 
 
 delta_zero_stats_thd_d128_2cta_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -442,6 +463,8 @@ def host_thd_2cta(
     batch: cutlass.Constexpr[int],
     max_sq,
     max_skv,
+    t_q,
+    t_kv,
     scale,
     causal: cutlass.Constexpr[bool],
     diag_2cta_code: cutlass.Constexpr[int],
@@ -521,30 +544,32 @@ def host_thd_2cta(
         layout_code,
         dense_sq,
         dense_skv,
+        work_heads=q.shape[2],
     ).launch(grid=(1, 1, 1), block=(THD_SETUP_THREADS, 1, 1), stream=stream)
-    q_grid = cute.math.max((max_sq + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
+    # Grids follow the declared packed totals t_q / t_kv, not batch x the per-sequence envelope.
+    q_grid = cute.math.max((t_q + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
     if cutlass.const_expr(tma_ring):
-        # RESOURCE-NOTE: grid x = ceil(max_sq/128)*16 under tma_ring: pad rows [S_b, ceil128) written as 0.0
-        q_grid = cute.math.max((max_sq + STATS_PAD_GRAN - 1) // STATS_PAD_GRAN, cutlass.Int32(1)) * (STATS_PAD_GRAN // ROWS_PER_CTA)
+        # RESOURCE-NOTE: the padded rows (pad rows [S_b, ceil128) written as 0.0) are bounded by ceil(T_q / 128) + B tiles
+        q_grid = ((t_q + STATS_PAD_GRAN - 1) // STATS_PAD_GRAN + cutlass.Int32(batch)) * (STATS_PAD_GRAN // ROWS_PER_CTA)
     if cutlass.const_expr(dkv_fp32):
-        kv_grid = cute.math.max((max_skv + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
+        kv_grid = cute.math.max((t_kv + ROWS_PER_CTA - 1) // ROWS_PER_CTA, cutlass.Int32(1))
         rows_grid = cute.math.max(q_grid, kv_grid)
         if cutlass.const_expr(tma_ring):
             delta_zero_stats_thd_d128_2cta_kernel(
                 o, do, stats2, rowoff, dq_accum, meta, origins, lse, scale, cutlass.Int32(batch), origin_specs, dk_acc, dv_acc
-            ).launch(grid=(rows_grid, batch, q.shape[2]), block=(THREADS, 1, 1), stream=stream)
+            ).launch(grid=(rows_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream)
         else:
             delta_zero_thd_d128_kernel(o, do, delta, dq_accum, meta, origins, cutlass.Int32(batch), origin_specs, dk_acc, dv_acc).launch(
-                grid=(rows_grid, batch, q.shape[2]), block=(THREADS, 1, 1), stream=stream
+                grid=(rows_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream
             )
     else:
         if cutlass.const_expr(tma_ring):
             delta_zero_stats_thd_d128_2cta_kernel(o, do, stats2, rowoff, dq_accum, meta, origins, lse, scale, cutlass.Int32(batch), origin_specs).launch(
-                grid=(q_grid, batch, q.shape[2]), block=(THREADS, 1, 1), stream=stream
+                grid=(q_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream
             )
         else:
             delta_zero_thd_d128_kernel(o, do, delta, dq_accum, meta, origins, cutlass.Int32(batch), origin_specs).launch(
-                grid=(q_grid, batch, q.shape[2]), block=(THREADS, 1, 1), stream=stream
+                grid=(q_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream
             )
     if cutlass.const_expr(warp_roles_code == _FA4_ROLE):
         fa4_main_host(
@@ -555,7 +580,7 @@ def host_thd_2cta(
             origins,
             cutlass.Int32(batch),
             q.shape[2],
-            max_skv,
+            t_kv,
             _origin_row(origin_specs, 8),
             scale,
             causal,
@@ -581,7 +606,7 @@ def host_thd_2cta(
             origins,
             cutlass.Int32(batch),
             q.shape[2],
-            max_skv,
+            t_kv,
             _origin_row(origin_specs, 8),
             scale,
             causal,
@@ -607,7 +632,7 @@ def host_thd_2cta(
             origins,
             cutlass.Int32(batch),
             q.shape[2],
-            max_skv,
+            t_kv,
             _origin_row(origin_specs, 8),
             scale,
             causal,
@@ -633,7 +658,7 @@ def host_thd_2cta(
             origins,
             cutlass.Int32(batch),
             q.shape[2],
-            max_skv,
+            t_kv,
             _origin_row(origin_specs, 8),
             scale,
             causal,
@@ -665,10 +690,10 @@ def host_thd_2cta(
             dv,
             _origin_row(origin_specs, 6),
             _origin_row(origin_specs, 7),
-        ).launch(grid=(rows_grid, batch, q.shape[2]), block=(THREADS, 1, 1), stream=stream)
+        ).launch(grid=(rows_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream)
     else:
         cast_dq_thd_d128_kernel(dq_accum, dq, meta, origins, cutlass.Int32(batch), _origin_row(origin_specs, 5), q.element_type).launch(
-            grid=(q_grid, batch, q.shape[2]), block=(THREADS, 1, 1), stream=stream
+            grid=(q_grid, 1, q.shape[2]), block=(THREADS, 1, 1), stream=stream
         )
         dkv_reduce_thd_origins_host(
             dk_part,
@@ -677,7 +702,7 @@ def host_thd_2cta(
             dv,
             meta,
             origins,
-            cutlass.Int32(batch),
+            batch,
             max_skv,
             _origin_row(origin_specs, 6),
             _origin_row(origin_specs, 7),
@@ -685,4 +710,5 @@ def host_thd_2cta(
             q.shape[2] // k.shape[2],
             q.element_type,
             stream,
+            t_kv=t_kv,
         )

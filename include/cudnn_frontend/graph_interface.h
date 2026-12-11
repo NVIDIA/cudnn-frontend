@@ -73,6 +73,8 @@ class Graph : public ICudnn, public INode {
 
     std::unordered_set<std::shared_ptr<Tensor_attributes>> deserialized_tensor_properties;
     std::unordered_map<uid_t, pass_by_values_t> deserialized_pass_by_value;
+    std::unordered_set<uid_t> deserialized_runtime_scalar_uids;
+    bool runtime_scalar_ownership_recorded = true;  // false: loaded from a payload without runtime_scalar_uids
     std::unordered_map<uid_t, std::tuple<int64_t, int64_t, std::vector<float>>> deserialized_workspace_modifications;
     AlignedOperands deserialized_aligned_operands;
 
@@ -86,6 +88,36 @@ class Graph : public ICudnn, public INode {
     int64_t cached_node_producing_workspace_modifications = 0;
     // uid -> byte alignment execute() enforces on the caller's pointer (SDPA operands, #1571).
     mutable AlignedOperands cached_aligned_operands;
+
+    // Override checks need each operand's addressing mode as well as its alignment.
+    // Cache it with the existing values so execute still needs only one UID lookup.
+    std::unordered_map<uid_t, std::tuple<int64_t, int64_t, bool>> cached_aligned_stride_operands;
+
+    error_t
+    refresh_aligned_stride_operands_(std::unordered_set<uid_t> const &ragged_uids = {}) {
+        cached_aligned_stride_operands.clear();
+        for (auto const &[uid, value] : cached_aligned_operands) {
+            cached_aligned_stride_operands.emplace(
+                uid, std::make_tuple(value.first, value.second, ragged_uids.count(uid) != 0));
+        }
+        if (cached_aligned_stride_operands.empty()) {
+            return {error_code_t::OK, ""};
+        }
+        std::vector<std::shared_ptr<Tensor_attributes>> tensors;
+        CHECK_CUDNN_FRONTEND_ERROR(collect_tensor_attributes_subtree(tensors));
+        tensors.insert(tensors.end(), full_graph_inputs.begin(), full_graph_inputs.end());
+        tensors.insert(tensors.end(), full_graph_outputs.begin(), full_graph_outputs.end());
+        tensors.insert(tensors.end(), deserialized_tensor_properties.begin(), deserialized_tensor_properties.end());
+        for (auto const &tensor : tensors) {
+            if (tensor && tensor->get_ragged_offset()) {
+                auto it = cached_aligned_stride_operands.find(tensor->get_uid());
+                if (it != cached_aligned_stride_operands.end()) {
+                    std::get<2>(it->second) = true;
+                }
+            }
+        }
+        return {error_code_t::OK, ""};
+    }
 
     // Host sources of the host-to-device copies among cached_workspace_modifications (operation 0, e.g.
     // ALiBi slopes), keyed by uid, in immutable shared storage. A CUDA graph that copies from them, whether
@@ -712,6 +744,17 @@ class Graph : public ICudnn, public INode {
         return derived;
     }
 
+    // Recording adds scalar defaults and workspace addresses only to call-local storage.
+    // Dense graphs with neither retain the allocation-free caller-map path.
+    UidBindings &
+    cuda_graph_bindings_(UidBindings &caller, UidBindings &local) const {
+        if (cached_pass_by_value.empty() && cached_workspace_modifications.empty()) {
+            return caller;
+        }
+        local = caller;
+        return local;
+    }
+
     static void *const *
     find_binding_(Tensor_attributes::uid_t uid, UidBindings const &uid_to_device_ptrs, UidBindings const &derived) {
         auto search = uid_to_device_ptrs.find(uid);
@@ -756,11 +799,26 @@ class Graph : public ICudnn, public INode {
         return update_cuda_graph(handle, tensor_uid_to_pointer_map, workspace, cudnn_cuda_graph);
     }
 
+    // Rejects a node of the wrong type before a type-specific CUDA call on it. A graph that populate_cuda_graph() did
+    // not record is then refused without leaving a CUDA runtime error pending on the calling thread.
+    error_t
+    expect_cuda_graph_node_type_(cudaGraphNode_t node, cudaGraphNodeType expected) const {
+        cudaGraphNodeType type;
+        _CUDNN_CHECK_CUDA_ERROR(detail::cuda_graph_node_get_type(node, &type));
+        RETURN_CUDNN_FRONTEND_ERROR_IF(type != expected,
+                                       error_code_t::INVALID_VALUE,
+                                       "cudnn_cuda_graph does not have the node layout that populate_cuda_graph() "
+                                       "records.");
+        return {error_code_t::OK, ""};
+    }
+
     error_t
     update_cuda_graph(cudnnHandle_t handle,
-                      std::unordered_map<Tensor_attributes::uid_t, void *> &uid_to_device_ptrs,
+                      std::unordered_map<Tensor_attributes::uid_t, void *> &caller_uid_to_device_ptrs,
                       void *workspace,
                       cudaGraph_t cudnn_cuda_graph) {
+        UidBindings local_bindings;
+        auto &uid_to_device_ptrs = cuda_graph_bindings_(caller_uid_to_device_ptrs, local_bindings);
         // Initializes this cudnn graph
         RETURN_CUDNN_FRONTEND_ERROR_IF(
             cudnn_cuda_graph == nullptr, error_code_t::INVALID_VALUE, "cudnn_cuda_graph should not be a nullptr");
@@ -791,8 +849,7 @@ class Graph : public ICudnn, public INode {
         // time of launching the cuda_graph executable, cached values being
         // deallocated does not affect these cpu values. No cuda graph nodes are
         // required for handling fe owned pass by value tensors.
-        CHECK_CUDNN_FRONTEND_ERROR(
-            extend_tensor_map_with_pass_by_value_tensors_(uid_to_device_ptrs, cached_pass_by_value));
+        CHECK_CUDNN_FRONTEND_ERROR(bind_scalar_defaults_(uid_to_device_ptrs));
 
         ////////////////////////////
         //// WORKSPACE HANDLING ////
@@ -809,6 +866,7 @@ class Graph : public ICudnn, public INode {
 
             // 0 means memcpy
             if (operation_type == 0) {
+                CHECK_CUDNN_FRONTEND_ERROR(expect_cuda_graph_node_type_(current_node, cudaGraphNodeTypeMemcpy));
                 float const *source = host_copy_source_(uid);
                 RETURN_CUDNN_FRONTEND_ERROR_IF(source == nullptr,
                                                error_code_t::INVALID_VALUE,
@@ -822,6 +880,7 @@ class Graph : public ICudnn, public INode {
             }
             // 1 means memset
             else if (operation_type == 1) {
+                CHECK_CUDNN_FRONTEND_ERROR(expect_cuda_graph_node_type_(current_node, cudaGraphNodeTypeMemset));
                 // offset from workspace
                 void *device_ptr    = static_cast<char *>(workspace) + offset;
                 int64_t memset_size = static_cast<int64_t>(vec_data[0]);
@@ -870,6 +929,7 @@ class Graph : public ICudnn, public INode {
         ///////////////////
         //// BE GRAPH ////
         ///////////////////
+        CHECK_CUDNN_FRONTEND_ERROR(expect_cuda_graph_node_type_(current_node, cudaGraphNodeTypeGraph));
         cudaGraph_t backend_cuda_graph;
         _CUDNN_CHECK_CUDA_ERROR(detail::cuda_graph_child_graph_node_get_graph(current_node, &backend_cuda_graph));
 
@@ -922,9 +982,11 @@ class Graph : public ICudnn, public INode {
 
     error_t
     populate_cuda_graph(cudnnHandle_t handle,
-                        std::unordered_map<Tensor_attributes::uid_t, void *> &uid_to_device_ptrs,
+                        std::unordered_map<Tensor_attributes::uid_t, void *> &caller_uid_to_device_ptrs,
                         void *workspace,
                         cudaGraph_t cudnn_cuda_graph) {
+        UidBindings local_bindings;
+        auto &uid_to_device_ptrs = cuda_graph_bindings_(caller_uid_to_device_ptrs, local_bindings);
         // Only a cuDNN execution plan can be recorded into a CUDA graph by this
         // API.
         RETURN_CUDNN_FRONTEND_ERROR_IF(plans.is_frontend_engine_candidate(),
@@ -958,8 +1020,7 @@ class Graph : public ICudnn, public INode {
         // time of launching the cuda_graph executable, cached values being
         // deallocated does not affect these cpu values. No cuda graph nodes are
         // required for handling fe owned pass by value tensors.
-        CHECK_CUDNN_FRONTEND_ERROR(
-            extend_tensor_map_with_pass_by_value_tensors_(uid_to_device_ptrs, cached_pass_by_value));
+        CHECK_CUDNN_FRONTEND_ERROR(bind_scalar_defaults_(uid_to_device_ptrs));
 
         /////////////////////////////////
         //// WORKSPACE HANDLING ////
@@ -1152,9 +1213,11 @@ class Graph : public ICudnn, public INode {
 
     error_t
     populate_cuda_graph_direct(cudnnHandle_t handle,
-                               std::unordered_map<Tensor_attributes::uid_t, void *> &uid_to_device_ptrs,
+                               std::unordered_map<Tensor_attributes::uid_t, void *> &caller_uid_to_device_ptrs,
                                void *workspace,
                                cudaGraph_t cudnn_cuda_graph) {
+        UidBindings local_bindings;
+        auto &uid_to_device_ptrs = cuda_graph_bindings_(caller_uid_to_device_ptrs, local_bindings);
         // Only a cuDNN execution plan can be recorded into a CUDA graph by this
         // API.
         RETURN_CUDNN_FRONTEND_ERROR_IF(plans.is_frontend_engine_candidate(),
@@ -1178,8 +1241,7 @@ class Graph : public ICudnn, public INode {
         ///////////////////////////////////////
         //// PASS BY VALUE TENSOR HANDLING ////
         ///////////////////////////////////////
-        CHECK_CUDNN_FRONTEND_ERROR(
-            extend_tensor_map_with_pass_by_value_tensors_(uid_to_device_ptrs, cached_pass_by_value));
+        CHECK_CUDNN_FRONTEND_ERROR(bind_scalar_defaults_(uid_to_device_ptrs));
 
         ////////////////////////////
         //// WORKSPACE HANDLING ////
@@ -1249,9 +1311,11 @@ class Graph : public ICudnn, public INode {
 
     error_t
     update_cuda_graph_direct(cudnnHandle_t handle,
-                             std::unordered_map<Tensor_attributes::uid_t, void *> &uid_to_device_ptrs,
+                             std::unordered_map<Tensor_attributes::uid_t, void *> &caller_uid_to_device_ptrs,
                              void *workspace,
                              cudaGraph_t cudnn_cuda_graph) {
+        UidBindings local_bindings;
+        auto &uid_to_device_ptrs = cuda_graph_bindings_(caller_uid_to_device_ptrs, local_bindings);
         // Only a cuDNN execution plan can be updated in place by this API.
         RETURN_CUDNN_FRONTEND_ERROR_IF(plans.is_frontend_engine_candidate(),
                                        error_code_t::GRAPH_NOT_SUPPORTED,
@@ -1266,8 +1330,7 @@ class Graph : public ICudnn, public INode {
                                        "cannot be updated directly. Use "
                                        "update_cuda_graph() instead.");
 
-        CHECK_CUDNN_FRONTEND_ERROR(
-            extend_tensor_map_with_pass_by_value_tensors_(uid_to_device_ptrs, cached_pass_by_value));
+        CHECK_CUDNN_FRONTEND_ERROR(bind_scalar_defaults_(uid_to_device_ptrs));
         for (auto const &entry : cached_workspace_modifications) {
             uid_to_device_ptrs[entry.first] = static_cast<char *>(workspace) + std::get<1>(entry.second);
         }
@@ -1395,6 +1458,7 @@ class Graph : public ICudnn, public INode {
         }
         count_node_producing_workspace_modifications_();
         CHECK_CUDNN_FRONTEND_ERROR(collect_aligned_operands_subtree(cached_aligned_operands));
+        CHECK_CUDNN_FRONTEND_ERROR(refresh_aligned_stride_operands_());
         refresh_host_copy_sources_();
 
         CUDNN_FE_LOG_BANNER("  4/4 LOWERING TO BACKEND OPERATION GRAPH  ");
@@ -1783,6 +1847,7 @@ class Graph : public ICudnn, public INode {
                           std::vector<int64_t> const &override_uids                 = {},
                           std::vector<std::vector<int64_t>> const &override_shapes  = {},
                           std::vector<std::vector<int64_t>> const &override_strides = {}) const {
+        CHECK_CUDNN_FRONTEND_ERROR(check_unrecorded_scalar_bindings_(tensor_uid_to_pointer_map));
         return execute_uid_map_impl(handle,
                                     tensor_uid_to_pointer_map,
                                     workspace,
@@ -1812,12 +1877,13 @@ class Graph : public ICudnn, public INode {
         std::vector<void *> heap_ptrs;
         void **user_ptrs = (n_user <= STACK_MAX) ? stack_ptrs : (heap_ptrs.resize(n_user), heap_ptrs.data());
         for (int i = 0; i < n_user; i++) {
-            int64_t uid = varpack_template.all_uids[varpack_template.user_slots[i]];
-            auto it     = tensor_uid_to_pointer_map.find(uid);
-            RETURN_CUDNN_FRONTEND_ERROR_IF(it == tensor_uid_to_pointer_map.end(),
+            int64_t uid       = varpack_template.all_uids[varpack_template.user_slots[i]];
+            auto it           = tensor_uid_to_pointer_map.find(uid);
+            void *default_ptr = varpack_template.template_ptrs[varpack_template.user_slots[i]];
+            RETURN_CUDNN_FRONTEND_ERROR_IF(it == tensor_uid_to_pointer_map.end() && default_ptr == nullptr,
                                            error_code_t::INVALID_VARIANT_PACK,
                                            "Uid " + std::to_string(uid) + " not found in variant pack.");
-            user_ptrs[i] = it->second;
+            user_ptrs[i] = it == tensor_uid_to_pointer_map.end() ? default_ptr : it->second;
         }
         return execute_ordered_impl(handle,
                                     user_ptrs,
@@ -1881,6 +1947,10 @@ class Graph : public ICudnn, public INode {
         }
 
         CHECK_CUDNN_FRONTEND_ERROR(plans.is_plan_index_executable(plan_index));
+        RETURN_CUDNN_FRONTEND_ERROR_IF(!override_uids.empty() && plans.refuses_shape_overrides(plan_index),
+                                       error_code_t::GRAPH_EXECUTION_FAILED,
+                                       "The streamK decode config of engine 8 ignores execute-time shape overrides "
+                                       "(#3224); rebuild the plan with is_override_shape_enabled.");
 
         // Every mapping/ordered/raw-pointer entry reaches here. Reject a missing
         // required workspace before patching workspace-relative addresses or
@@ -1905,8 +1975,9 @@ class Graph : public ICudnn, public INode {
                 "Plan requires a " + std::to_string(required_workspace) + "-byte workspace but received null.");
         }
 
-        // Validate n_user matches expected user slot count
-        RETURN_CUDNN_FRONTEND_ERROR_IF(n_user != static_cast<int>(varpack_template.user_slots.size()),
+        // Older ordered callers pass only required UIDs, leaving graph-owned scalar defaults in the template.
+        bool const use_defaults = n_user != static_cast<int>(varpack_template.user_slots.size());
+        RETURN_CUDNN_FRONTEND_ERROR_IF(use_defaults && n_user != varpack_template.required_user_count,
                                        error_code_t::INVALID_VARIANT_PACK,
                                        "n_user (" + std::to_string(n_user) +
                                            ") does not match expected user slot count (" +
@@ -1914,13 +1985,13 @@ class Graph : public ICudnn, public INode {
         RETURN_CUDNN_FRONTEND_ERROR_IF(
             n_user > 0 && sorted_user_ptrs == nullptr, error_code_t::INVALID_VARIANT_PACK, "sorted_user_ptrs is null.");
         for (size_t k = 0; k < override_uids.size() && k < override_shapes.size() && k < override_strides.size(); k++) {
-            auto it = cached_aligned_operands.find(override_uids[k]);
-            if (it == cached_aligned_operands.end()) {
+            auto it = cached_aligned_stride_operands.find(override_uids[k]);
+            if (it == cached_aligned_stride_operands.end()) {
                 continue;
             }
-            auto const &[alignment, element_bytes] = it->second;
-            auto const &stride                     = override_strides[k];
-            auto const i = misaligned_stride_dimension(override_shapes[k], stride, element_bytes, alignment);
+            auto const &[alignment, element_bytes, is_ragged] = it->second;
+            auto const &stride                                = override_strides[k];
+            auto const i = misaligned_stride_dimension(override_shapes[k], stride, element_bytes, alignment, is_ragged);
             RETURN_CUDNN_FRONTEND_ERROR_IF(
                 i >= 0,
                 error_code_t::INVALID_VARIANT_PACK,
@@ -1944,8 +2015,15 @@ class Graph : public ICudnn, public INode {
         }
 
         // 1. Patch user pointers
-        for (int i = 0; i < n_user; i++) {
-            ptrs[varpack_template.user_slots[i]] = sorted_user_ptrs[i];
+        if (use_defaults) {
+            int i = 0;
+            for (auto slot : varpack_template.user_slots) {
+                if (varpack_template.template_ptrs[slot] == nullptr) ptrs[slot] = sorted_user_ptrs[i++];
+            }
+        } else {
+            for (int i = 0; i < n_user; i++) {
+                ptrs[varpack_template.user_slots[i]] = sorted_user_ptrs[i];
+            }
         }
 
         // 2. Update workspace-relative pointers (pre-computed slot indices)
@@ -2182,6 +2260,16 @@ class Graph : public ICudnn, public INode {
         }
         j["pass_by_values"] = pass_by_values_json;
 
+        // Re-serializing a plan whose ownership was never recorded keeps it unrecorded.
+        if (runtime_scalar_ownership_recorded) {
+            std::vector<uid_t> runtime_scalar_uids;
+            for (auto uid : runtime_scalar_uids_()) {
+                if (tensor_to_pass_by_value.count(uid) != 0) runtime_scalar_uids.push_back(uid);
+            }
+            std::sort(runtime_scalar_uids.begin(), runtime_scalar_uids.end());
+            j["runtime_scalar_uids"] = runtime_scalar_uids;
+        }
+
         std::unordered_map<uid_t, std::tuple<int64_t, int64_t, std::vector<float>>> workspace_modifications;
 
         // Workspace modifications are cached when the graph is deserialized, walked otherwise.
@@ -2214,6 +2302,15 @@ class Graph : public ICudnn, public INode {
             aligned_operands_json[std::to_string(uid)] = json::array({value.first, value.second});
         }
         j["aligned_operands"] = aligned_operands_json;
+
+        // Plan-only blobs omit tensors, so retain addressing mode separately from
+        // the legacy two-integer alignment entries. Old readers may ignore this field.
+        std::vector<uid_t> ragged_aligned_uids;
+        for (auto const &[uid, value] : cached_aligned_stride_operands) {
+            if (std::get<2>(value)) ragged_aligned_uids.push_back(uid);
+        }
+        std::sort(ragged_aligned_uids.begin(), ragged_aligned_uids.end());
+        j["ragged_aligned_operands"] = ragged_aligned_uids;
 
         j["variant_pack_replacements"] = variant_pack_replacements;
 
@@ -2408,6 +2505,17 @@ class Graph : public ICudnn, public INode {
         } else {
             CHECK_CUDNN_FRONTEND_ERROR(plans.build_plans(handle, serialized_plan));
         }
+        // A plan saved before #3224, or by a graph without override shapes, still holds the streamK decode config.
+        // The backend op graph is the only record of its kind; any SDPA forward mode counts, as Q is not identified.
+        auto const backend_graph = json::parse(serialized_plan, nullptr, false);
+        auto const is_sdpa_fwd   = [&backend_graph] {
+            if (!backend_graph.is_object() || !backend_graph.contains("operationGraph")) return false;
+            auto const &op_graph = backend_graph.at("operationGraph");
+            if (!op_graph.is_object() || !op_graph.contains("finalizeMode")) return false;
+            auto const &mode = op_graph.at("finalizeMode");
+            return mode.is_string() && (mode == "SDPA_FWD" || mode == "UNIFIED_SDPA_FWD");
+        }();
+        CHECK_CUDNN_FRONTEND_ERROR(plans.mark_restored_streamk_decode(is_sdpa_fwd));
 
         auto const backend_workspace = plans.execution_plans.at(0)->getWorkspaceSize();
         RETURN_CUDNN_FRONTEND_ERROR_IF(
@@ -2426,6 +2534,8 @@ class Graph : public ICudnn, public INode {
         plans.numeric_notes                  = {std::move(numerics)};
         variant_pack_uids                    = std::move(metadata.uids);
         deserialized_pass_by_value           = std::move(metadata.scalars);
+        deserialized_runtime_scalar_uids     = std::move(metadata.runtime_scalars);
+        runtime_scalar_ownership_recorded    = metadata.runtime_scalars_recorded;
         deserialized_workspace_modifications = std::move(metadata.workspace);
         deserialized_aligned_operands        = std::move(metadata.aligned);
         variant_pack_replacements            = std::move(metadata.replacements);
@@ -2444,6 +2554,7 @@ class Graph : public ICudnn, public INode {
         cached_workspace_modifications = deserialized_workspace_modifications;
         count_node_producing_workspace_modifications_();
         cached_aligned_operands = deserialized_aligned_operands;
+        CHECK_CUDNN_FRONTEND_ERROR(refresh_aligned_stride_operands_(metadata.ragged_aligned));
         refresh_host_copy_sources_();
 
         // Reset prep state in case this Graph is being re-deserialized; otherwise the
@@ -2781,6 +2892,21 @@ class Graph : public ICudnn, public INode {
         return check_support();
     }
 
+    bool
+    has_single_row_sdpa_forward_() const {
+        return std::any_of(
+            sub_nodes.begin(), sub_nodes.end(), [](auto const &node) { return node->is_single_row_sdpa_forward(); });
+    }
+
+    // An SDPA decode graph marks the streamK decode config to refuse execute-time overrides, and declines it up
+    // front when overrides are enabled (#3224).
+    void
+    flag_streamk_decode_() {
+        auto const decode = has_single_row_sdpa_forward_();
+        plans.set_single_row_sdpa_forward(decode);
+        plans.set_decline_streamk_decode(decode && context.get_override_shape_enabled());
+    }
+
     // cuDNN 9.11 removed Maxwell, Pascal and Volta (compute capability below 7.5), but its heuristics still return
     // plans for them that build and only fail at execute (CUDNN_STATUS_EXECUTION_FAILED); decline them up front.
     error_t
@@ -2840,6 +2966,8 @@ class Graph : public ICudnn, public INode {
                                             // nullptr for user/workspace slots
         std::vector<int> user_slots;        // indices into template_ptrs that the user
                                             // fills (sorted UID order)
+
+        int required_user_count = 0;  // ordered bindings with every runtime scalar default omitted
 
         // Pre-computed slot indices for per-call updates (avoid linear scans at execute time)
         std::vector<std::pair<int, int64_t>> workspace_slots;                    // (slot, byte_offset)
@@ -2941,7 +3069,10 @@ class Graph : public ICudnn, public INode {
             }
         }
 
-        // 5. Identify user-fillable slots: nullptr entries that are NOT workspace/replacement targets
+        // 5. Caller-declared runtime PBV defaults remain user-fillable: an explicit binding takes
+        // precedence over the graph's value. Node-internal scalars, workspace and replacement
+        // targets are graph-owned.
+        auto const runtime_scalars = runtime_scalar_uids_();
         std::unordered_set<int64_t> workspace_uids;
         for (auto const &[uid, data] : cached_workspace_modifications) {
             workspace_uids.insert(uid);
@@ -2953,11 +3084,22 @@ class Graph : public ICudnn, public INode {
         }
         for (int i = 0; i < (int)t.template_ptrs.size(); i++) {
             int64_t uid = t.all_uids[i];
-            if (t.template_ptrs[i] == nullptr && workspace_uids.find(uid) == workspace_uids.end() &&
-                replacement_dst_uids.find(uid) == replacement_dst_uids.end()) {
+            if (workspace_uids.find(uid) != workspace_uids.end() ||
+                replacement_dst_uids.find(uid) != replacement_dst_uids.end()) {
+                continue;
+            }
+            if (t.template_ptrs[i] == nullptr) {
+                t.user_slots.push_back(i);
+                ++t.required_user_count;
+            } else if (runtime_scalars.count(uid) != 0) {
                 t.user_slots.push_back(i);
             }
         }
+
+        // Known PBV values may have appended slots outside the original sorted
+        // variant-pack UIDs. Every caller-facing binding order must stay sorted.
+        std::sort(
+            t.user_slots.begin(), t.user_slots.end(), [&](int a, int b) { return t.all_uids[a] < t.all_uids[b]; });
 
         // A legacy Slice destination is checked too: its pointer is the source pointer plus the slice offset.
         for (int slot = 0; slot < (int)t.all_uids.size(); slot++) {
@@ -3022,6 +3164,76 @@ class Graph : public ICudnn, public INode {
             }
             return -1;
         });
+    }
+
+    std::unordered_map<uid_t, pass_by_values_t> const &
+    get_variant_pack_scalar_defaults() const {
+        return cached_pass_by_value;
+    }
+
+    // Scalar uids of a plan loaded from a payload without runtime_scalar_uids. Such a plan cannot
+    // tell a caller-declared runtime scalar from a node-internal one, so a binding under any of
+    // these uids is rejected; rebuilding and re-serializing the graph records the ownership.
+    std::vector<int64_t>
+    get_unrecorded_scalar_uids() const {
+        std::vector<int64_t> uids;
+        if (!runtime_scalar_ownership_recorded) {
+            for (auto const &[uid, value] : deserialized_pass_by_value) {
+                (void)value;
+                uids.push_back(uid);
+            }
+            std::sort(uids.begin(), uids.end());
+        }
+        return uids;
+    }
+
+    error_t
+    check_unrecorded_scalar_bindings_(std::unordered_map<int64_t, void *> const &bindings) const {
+        if (runtime_scalar_ownership_recorded) {
+            return {error_code_t::OK, ""};
+        }
+        for (auto const &[uid, value] : deserialized_pass_by_value) {
+            (void)value;
+            RETURN_CUDNN_FRONTEND_ERROR_IF(bindings.count(uid) != 0,
+                                           error_code_t::INVALID_VARIANT_PACK,
+                                           "Scalar uid " + std::to_string(uid) +
+                                               " is bound, but this plan was serialized without runtime_scalar_uids "
+                                               "and cannot tell a runtime scalar from a graph-owned one. Rebuild and "
+                                               "re-serialize the graph to override it.");
+        }
+        return {error_code_t::OK, ""};
+    }
+
+    // Runtime scalars the caller declared as graph inputs; only these may be rebound at execute.
+    // A node-internal scalar's uid is auto-assigned and can equal an unrelated caller key, so it
+    // stays graph-owned. A deserialized plan knows only what it recorded (none if the field is absent).
+    std::unordered_set<uid_t>
+    runtime_scalar_uids_() const {
+        std::unordered_set<uid_t> uids = deserialized_runtime_scalar_uids;
+        for (auto const &input : full_graph_inputs) {
+            if (input != nullptr && input->has_uid() && input->get_pass_by_value().has_value()) {
+                uids.insert(input->get_uid());
+            }
+        }
+        return uids;
+    }
+
+    // CUDA graph recording: a caller entry wins only for a caller-declared runtime scalar;
+    // every other scalar default replaces whatever the (call-local) map holds under its uid.
+    error_t
+    bind_scalar_defaults_(std::unordered_map<int64_t, void *> &uid_to_device_ptrs) const {
+        CHECK_CUDNN_FRONTEND_ERROR(check_unrecorded_scalar_bindings_(uid_to_device_ptrs));
+        std::unordered_map<int64_t, void *> defaults;
+        CHECK_CUDNN_FRONTEND_ERROR(extend_tensor_map_with_pass_by_value_tensors_(defaults, cached_pass_by_value));
+        auto const rebindable = runtime_scalar_uids_();
+        for (auto const &[uid, ptr] : defaults) {
+            if (rebindable.count(uid) != 0) {
+                uid_to_device_ptrs.emplace(uid, ptr);
+            } else {
+                uid_to_device_ptrs[uid] = ptr;
+            }
+        }
+        return {error_code_t::OK, ""};
     }
 
     std::vector<int64_t>
@@ -3098,6 +3310,9 @@ class Graph : public ICudnn, public INode {
 
     Graph &
     select_numeric_notes(std::vector<NumericalNote_t> const &notes) {
+        if (std::find(notes.begin(), notes.end(), NumericalNote_t::BATCH_INVARIANT) != notes.end()) {
+            throw std::invalid_argument("The BATCH_INVARIANT numerical note requires a frontend Python graph engine.");
+        }
         auto status = plans.filter_numeric_notes(notes, true);
         if (status.is_bad()) {
             CUDNN_FE_LOG(status.get_message() << std::endl);
@@ -4111,6 +4326,7 @@ Graph::create_execution_plans(std::vector<HeurMode_t> const &mode) {
         CUDNN_FE_LOG_LABEL_ENDL("INFO: Extracting engine configs.");
 
         plans.set_tag(operation_graph->getTag());
+        flag_streamk_decode_();
         plans.enqueue_engine_configs(op_graph_to_configs);
         if (kernel_cache) {
             plans.set_kernel_cache(kernel_cache);
@@ -4142,6 +4358,7 @@ Graph::create_execution_plan(int64_t const engine_id, std::unordered_map<KnobTyp
 
     auto engine_config = make_shared_backend_pointer((cudnnBackendDescriptorType_t)CUDNN_BACKEND_ENGINECFG_DESCRIPTOR);
     CHECK_CUDNN_FRONTEND_ERROR(detail::create_engine_config(engine_config, engine, knob_choices));
+    flag_streamk_decode_();
     plans.enqueue_engine_configs({engine_config});
     CHECK_CUDNN_FRONTEND_ERROR(plans.query_properties());
 

@@ -631,6 +631,20 @@ def test_fp8_sm120_peaked_row_keeps_its_tail(D):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("D", [128, 512], ids=["d128", "d512"])
+@pytest.mark.parametrize("gain", [2.0, 0.5])
+def test_fp8_sm120_s_scales_scale_o(D, gain):
+    """O and Amax_O scale by scale_s * descale_s, as on the backend engines; a power-of-two product scales O exactly."""
+    kw = dict(scale=1.0 / math.sqrt(D), sdpa_kwargs=dict(use_causal_mask=True), D=D)
+    torch.manual_seed(2024)
+    unit = _run(2, 8, 8, 256, 256, **kw)
+    torch.manual_seed(2024)
+    wild = _run(2, 8, 8, 256, 256, s_descale_gain=gain, **kw)
+    torch.testing.assert_close(wild.output, unit.output * gain, rtol=0, atol=2**-22)
+    assert wild.amax == pytest.approx(unit.amax * gain, rel=1e-6)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("causal", [False, True])
 @torch_fork_set_rng(seed=0)
 def test_fp8_sm120_padding(causal):
@@ -1283,6 +1297,7 @@ def _run_thd_fp8(
     attn_scale=None,
     interleaved=False,
     o_token_pad=0,
+    virtual_stats=False,
 ):
     """Run a ragged FP8 graph on the SM120 engine vs per-sequence references.
 
@@ -1375,7 +1390,7 @@ def _run_thd_fp8(
         scale_s=ssn,
         scale_o=son,
         attn_scale=scale,
-        generate_stats=check_stats,
+        generate_stats=check_stats or virtual_stats,
         use_padding_mask=True,
         seq_len_q=sq_h,
         seq_len_kv=skv_h,
@@ -1527,6 +1542,14 @@ def test_fp8_sm120_thd():
 
 
 @pytest.mark.L0
+@torch_fork_set_rng(seed=42)
+def test_fp8_sm120_thd_virtual_stats():
+    """FlashInfer requests Stats on FP8 ViT prefill but exposes only O when return_lse=False."""
+    lens = [256] + [0] * 7
+    _run_thd_fp8(seq_q_lens=lens, seq_kv_lens=lens, h_q=16, h_kv=16, D=80, is_causal=False, o_dtype=torch.bfloat16, attn_scale=72**-0.5, virtual_stats=True)
+
+
+@pytest.mark.L0
 @torch_fork_set_rng(seed=61)
 def test_fp8_sm120_thd_multi_unit_per_cta(monkeypatch):
     """THD with more live units than the machine has CTAs (issue #618).
@@ -1543,14 +1566,8 @@ def test_fp8_sm120_thd_multi_unit_per_cta(monkeypatch):
     would hand every CTA exactly one unit on a big enough part and quietly stop
     covering the reuse path. The SM100 sibling pins its cluster count for the
     same reason."""
-    from cudnn.sdpa.fwd import api_dsl
 
     monkeypatch.setenv("FROST_THD_CTAS", "4")
-    # The resolved count is memoised per device, and the env var is only read
-    # on a miss -- so a THD test that ran earlier in this session would leave
-    # the pin above with no effect. Swap in a fresh dict (restored on teardown,
-    # which also keeps the pinned 4 from leaking into later tests).
-    monkeypatch.setattr(api_dsl, "_THD_CTAS_CACHE", {})
     _run_thd_fp8(
         seq_q_lens=[1024, 768, 512, 256],
         seq_kv_lens=[1024, 768, 512, 256],
@@ -2049,3 +2066,37 @@ def test_fp8_sm120_negative_descale_product(scale_sign, D, mask):
     sdpa_kwargs = dict(use_causal_mask=True) if mask == "causal" else {}
     res = _run(1, 2, 1, 17, 65, scale=scale_sign * 0.7 / math.sqrt(D), sdpa_kwargs=sdpa_kwargs, D=D, o_dtype=torch.bfloat16, negative_descale_q=True)
     _check(*res)
+
+
+class TestFp8GeneralPaged:
+    """The FP8 general body over page pools, through the shared paged FP8 harness."""
+
+    from test_sdpa_fwd_paged_sm100 import (
+        test_paged_graph_fp8_matches_reference as _reference,
+        test_paged_graph_fp8_output_dtypes as _outputs,
+        test_paged_graph_fp8_long_kv_heuristic_splits as _long_kv,
+        test_paged_graph_fp8_d64_envelope as _d64,
+        test_paged_graph_fp8_causal_s_q as _causal,
+        test_paged_graph_fp8_sliding_window as _window,
+        test_paged_graph_fp8_sink as _sink,
+        test_paged_graph_fp8_d256_page_boundaries as _d256_pages,
+        test_paged_graph_fp8_d256_persistent_batch_lengths as _d256_persistent,
+    )
+
+    test_reference = staticmethod(_reference)
+    test_output_dtypes = staticmethod(_outputs)
+    test_long_kv_splits = staticmethod(_long_kv)
+    test_d64 = staticmethod(_d64)
+    test_causal = staticmethod(_causal)
+    test_sliding_window = staticmethod(_window)
+    test_sink = staticmethod(_sink)
+    test_d256_page_boundaries = staticmethod(_d256_pages)
+    test_d256_persistent_batch_lengths = staticmethod(_d256_persistent)
+
+    from test_sdpa_fp8_d512_paged_determinism import _PORTABLE_CASES, test_fp8_paged_replay_and_batch_invariance as _determinism
+
+    # The suite's L0 comes from its module mark, which does not travel with the function.
+    @pytest.mark.L0
+    @pytest.mark.parametrize("d,page,split,hnd,in_key,dtype", _PORTABLE_CASES)
+    def test_replay_and_batch_invariance(self, d, page, split, hnd, in_key, dtype):
+        type(self)._determinism(d, page, split, hnd, in_key, dtype)
