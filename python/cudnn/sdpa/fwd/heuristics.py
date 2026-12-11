@@ -4813,7 +4813,7 @@ BI_SWAP_SPLIT_ROWS = 16
 # Past the grid where the one-chunk-per-CTA split leads, the swap-AB persistent walk (KV_CHUNK_SPLIT=2) leads over at most
 # this many units per SM and a cache of at least this many chunks: its fixed grid follows the live chunks, so a skewed
 # batch no longer pays its longest request's envelope on every unit, at a few percent on a uniform one.
-BI_PERSIST_LEAD_UNITS_PER_SM = 2
+BI_PERSIST_LEAD_UNITS_PER_SM = 4
 BI_PERSIST_LEAD_MIN_CHUNKS = 16
 # The longest cache over which an unsplit D128 swap-AB grid smaller than the SM count still leads the single-Q body.
 BI_SWAP_D128_PARTIAL_WAVE_MAX_KV = 4096

@@ -496,14 +496,19 @@ def test_bi_d128_unsplit_partial_wave_leads_by_cache_length(device_cc, s_kv):
 def test_bi_swap_split_leads_by_its_own_unit_count(group, batch):
     """The swap-AB placement packs a KV head's whole group into one unit, so its split leads exactly when those units
     fill at most half the SMs."""
-    plans = [(name, k) for name, k in _bi_plans(b=batch, h_q=4 * group, d_qk=256, d_v=256, device_cc=(10, 0)) if name == "sdpa_fwd_sm100_bi_swap"]
+    # The persistent walk's lead is test_bi_swap_persistent_walk_placement's.
+    plans = [
+        (name, k)
+        for name, k in _bi_plans(b=batch, h_q=4 * group, d_qk=256, d_v=256, device_cc=(10, 0))
+        if name == "sdpa_fwd_sm100_bi_swap" and k.kv_chunk_split != 2
+    ]
     assert bool(plans[0][1].kv_chunk_split) == (2 * batch * 4 <= B200_SMS), plans[:2]
 
 
-@pytest.mark.parametrize("batch", [8, 32, 100])
+@pytest.mark.parametrize("batch", [8, 32, 64, 100])
 def test_bi_swap_persistent_walk_placement(batch):
     """KV_CHUNK_SPLIT=2 (the persistent walk) is offered beside every swap-AB split plan and leads, past the grid where the
-    one-chunk-per-CTA split leads, a grid of at most two units per SM over a long cache; it never reaches a gathered page,
+    one-chunk-per-CTA split leads, a grid of at most BI_PERSIST_LEAD_UNITS_PER_SM units per SM over a long cache; it never reaches a gathered page,
     a window or another engine."""
     from cudnn.sdpa.fwd.heuristics import BI_PERSIST_LEAD_MIN_CHUNKS, BI_PERSIST_LEAD_UNITS_PER_SM
 
