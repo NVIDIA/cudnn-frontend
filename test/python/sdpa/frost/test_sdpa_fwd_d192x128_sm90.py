@@ -49,7 +49,8 @@ def _run(q, k, v, *, stats=False, **kw):
     assert api.check_support() and api.flavor == (_DQK, _DV), api.flavor
     api.compile()
     assert api.kernel_template == "prefill_d192x128_f16", api.kernel_template
-    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, lse_tensor=lse)
+    ws = torch.empty(api.scratch_workspace_bytes(), dtype=torch.uint8, device="cuda") if kw.get("split_kv", 1) > 1 else None
+    api.execute(q_tensor=q, k_tensor=k, v_tensor=v, o_tensor=o, lse_tensor=lse, workspace=ws)
     torch.cuda.synchronize()
     return o, lse
 
@@ -119,6 +120,53 @@ def test_d192x128_incomplete_q_tile_stays_inside_its_rows(s_q):
     torch.cuda.synchronize()
     _check(o, lse, q, k, v, is_causal=True, bottom_right=True)
     assert torch.isnan(o_buf[:, s_q:]).all() and torch.isnan(lse_buf[:, :, s_q:]).all(), "a row past S_q was stored"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "split, s_q, s_kv, causal",
+    [(2, 200, 1000, True), (3, 1000, 1111, False), (4, 130, 200, True)],
+    ids=["causal_br_split2", "dense_split3", "empty_split4"],
+)
+@pytest.mark.parametrize("stats_log2", [False, True], ids=["ln", "log2"])
+@torch_fork_set_rng(seed=4)
+def test_d192x128_split_kv_matches_the_reference(split, s_q, s_kv, causal, stats_log2):
+    """A KV split stores per-split partials that the shared combine merges: partial Q and KV tiles, a bottom-right
+    diagonal crossing the chunks, and a split past the KV-tile count (200 keys are three 96-key tiles, so one of four
+    chunks is empty)."""
+    q, k, v = _inputs(2, 8, 2, s_q, s_kv, torch.bfloat16)
+    o, lse = _run(q, k, v, stats=True, is_causal=causal, causal_bottom_right=causal, scale_softmax=_SCALE, split_kv=split, stats_log2=stats_log2)
+    if stats_log2:
+        lse = lse / math.log2(math.e)
+    _check(o, lse, q, k, v, is_causal=causal, bottom_right=causal)
+
+
+@pytest.mark.L0
+@torch_fork_set_rng(seed=5)
+def test_d192x128_split_kv_graph_api_pins_the_split():
+    """A SPLIT_KV knob on this engine's graph plan builds and runs the split."""
+    import cudnn
+    from cudnn.engines import manifest
+
+    engine_id = next(f for f in manifest.MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_OWNER]
+    b, h_q, h_kv, s_q, s_kv = 1, 16, 2, 128, 2048
+    q, k, v = _inputs(b, h_q, h_kv, s_q, s_kv, torch.bfloat16)
+    o = torch.full((b, s_q, h_q, _DV), float("nan"), dtype=q.dtype, device="cuda").transpose(1, 2)
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    tq, tk, tv = (g.tensor_like(t) for t in (q, k, v))
+    to, _ = g.sdpa(name="sdpa", q=tq, k=tk, v=tv, attn_scale=_SCALE, use_causal_mask_bottom_right=True, generate_stats=False)
+    to.set_output(True).set_dim(list(o.shape)).set_stride(list(o.stride()))
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    index = next(i for i, p in enumerate(g.plans) if p.engine_id == engine_id)
+    engine, knobs = g.get_engine_and_knobs_at_index(index)
+    g.create_execution_plan(engine, {**knobs, cudnn.knob_type.SPLIT_KV: 2})
+    g.build_plan_at_index(g.get_execution_plan_count() - 1)
+    workspace = torch.empty(max(g.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    g.execute({tq: q, tk: k, tv: v, to: o}, workspace)
+    torch.cuda.synchronize()
+    _check(o, None, q, k, v, is_causal=True, bottom_right=True)
 
 
 @pytest.fixture
@@ -235,14 +283,14 @@ def _d192_facts(**over):
 )
 def test_d192x128_engine_declines_what_it_does_not_serve(extra):
     """The dedicated engine admits the dense (192, 128) graph and declines every feature its body does not implement, so those
-    graphs keep their previous plan; PackGQA and split-KV knobs decline too."""
+    graphs keep their previous plan; a PackGQA knob declines too, and a dense KV split is admitted."""
     from cudnn.sdpa.fwd import engines
 
     caps = next(spec.capabilities for spec in engines.ENGINE_SPECS if spec.name == _OWNER)
     assert engines.mismatch(caps, _d192_facts()) is None
     assert engines.mismatch(caps, _d192_facts(**extra)) is not None
-    for knobs in (engines.SdpaFwdKnobs(pack_gqa=True), engines.SdpaFwdKnobs(split_kv=2)):
-        assert engines.mismatch(caps, _d192_facts(), knobs) is not None
+    assert engines.mismatch(caps, _d192_facts(), engines.SdpaFwdKnobs(pack_gqa=True)) is not None
+    assert engines.mismatch(caps, _d192_facts(), engines.SdpaFwdKnobs(split_kv=2)) is None
 
 
 @pytest.mark.L0

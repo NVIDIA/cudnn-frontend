@@ -84,6 +84,7 @@ def test_packed_prefetch_excludes_zero_weight_partials(monkeypatch, group, split
                 None,
                 None,
                 0,
+                None,  # The launch count: no device-chosen split count.
             )
 
         run()

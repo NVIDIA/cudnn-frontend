@@ -364,6 +364,7 @@ def _fixup_thd_kernel(
     origin_offsets=None,
     origin_specs: cutlass.Constexpr = None,
     origin_caps=None,
+    o_scale: Optional[cutlass.Float32] = None,
 ):
     """THD-Q split: compact partials ``[split, token, head, D]`` and ``(ms, L)`` slabs ``[2 * split, head, token]``; one
     warp folds one packed row (four rows per CTA), lane ``l`` owning columns ``l + 32 i``."""
@@ -430,7 +431,10 @@ def _fixup_thd_kernel(
             for i in cutlass.range_constexpr(cols):
                 d = lane + 32 * i
                 if d < d_v:
-                    o_out[0, o_row, head, d] = o_out.element_type(fp_rn.add(fp_rn.mul(acc[i], inv), zero))
+                    o_val = fp_rn.mul(acc[i], inv)
+                    if cutlass.const_expr(o_scale is not None):
+                        o_val = fp_rn.mul(o_val, o_scale)  # FP8 K/V's V descale, before the one rounding
+                    o_out[0, o_row, head, d] = o_out.element_type(fp_rn.add(o_val, zero))
         if cutlass.const_expr(lse_out is not None):
             if (lane == 0) & stats_live:
                 lse_out[0, head, stats_row] = lse
@@ -458,9 +462,10 @@ def launch_thd(
     origin_specs=None,
     n_batch=0,
     origin_caps=None,
+    o_scale=None,
 ):
     """Trace the THD fixup inside a THD split host entry; the packed combine's arguments (``split_combine._launch_packed``)
-    plus the partial O strides ``(split, token, head)``. ``problem_size`` is ``(1, H, T, D_v)`` with ``T`` the partial
+    plus the partial O strides ``(split, token, head)`` and FP8 K/V's ``o_scale`` (None when compiled out). ``problem_size`` is ``(1, H, T, D_v)`` with ``T`` the partial
     token capacity."""
     _, H, T, D = problem_size
     h64, t64 = cutlass.Int64(H), cutlass.Int64(T)
@@ -491,6 +496,7 @@ def launch_thd(
         origin_offsets=offsets,
         origin_specs=origin_specs,
         origin_caps=origin_caps,
+        o_scale=o_scale,
     ).launch(grid=((T + 3) // 4, H, 1), block=[128, 1, 1], stream=stream)
 
 

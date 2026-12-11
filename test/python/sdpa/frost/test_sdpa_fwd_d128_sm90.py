@@ -584,7 +584,6 @@ _DECLINED_AT_D128 = [
     pytest.param(lambda m, d: m._combo_dense(d, torch.float16, 8, 8, d**-0.5, _sink(8), "causal"), _d128_declines("attention sinks"), id="sink"),
     pytest.param(lambda m, d: m._combo_dense(d, torch.float16, 8, 8, d**-0.5, None, "swa"), _d128_declines("a sliding window"), id="sliding-window"),
     pytest.param(lambda m, d: m._combo_dense(d, torch.float16, 8, 8, d**-0.5, None, "band"), _d128_declines("a widened right band"), id="right-band"),
-    pytest.param(lambda m, d: m._combo_thd(d, torch.float16, 8, 8, d**-0.5, None, "none"), _d128_declines("THD (ragged) layouts"), id="thd"),
     # A scope decline, not a kernel limit: D128 runs S_q == 1 on the direct route (the b1h2-sq1-skv1 tile case and
     # bottom_right-one_row below); the row keeps the 128 x 128 tile off it because decode is outside the slice #378
     # accepted.

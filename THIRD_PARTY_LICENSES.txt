@@ -404,6 +404,13 @@ The BF16 input generator in test/python/gemm/batch_invariant/test_flashinfer_int
 adapts adv_bf16 from tests/gemm/test_batch_invariant_mm_bf16.py at the same
 revision. The fixture selects the device to which the generated inputs are copied.
 
+The BF16, per-tensor FP8 and FP4 routed expert FFNs in python/cudnn/moe/batch_invariant/
+adapt Apache-2.0 sources from FlashInfer at commit b3ebfaa02b87d09064aadbd7327ad9ce665dcf94.
+The routing, permutation, grouped GEMMs, schedules, quantized epilogues and numerical
+specifications come from flashinfer/fused_moe/batch_invariant/ and flashinfer/gemm/batch_invariant/.
+The cuDNN Frontend port uses its own kernel compilation and quantization APIs. The
+models and cases in test/python/moe/cutedsl/lean/ come from flashinfer/batch_invariant/lean/.
+
 The FP8 split-K projection kernel for decode rows in
 python/cudnn/gemm/frost/projection_decode/kernel/fp8_projection_decode_e4m3.py
 is derived from FlashInfer's cluster split-K dense GEMM kernel
@@ -429,6 +436,15 @@ TensorRT-LLM; the derived file retains that notice. The port replaces the store 
 product by an epilogue that applies SiLU(gate) x up and writes packed FP4 codes with
 E4M3 block scales, stages the first weight tiles before the dependent-launch wait, and
 adds the host entry with its typed declines.
+
+The fused NVFP4 quantize-dequantize kernels in
+python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py adapt vectorized load, FP4
+conversion, and Four Over Six structure from FlashInfer's CuTe DSL NVFP4
+quantizer (https://github.com/flashinfer-ai/flashinfer/pull/3448), together
+with the register-resident QDQ implementation from radixark/miles
+(miles/kernels/quant/nvfp4_qdq.py, https://github.com/radixark/miles/pull/2864
+and https://github.com/radixark/miles/pull/5206, Apache-2.0). The file retains
+its upstream Apache-2.0 notice.
 
 FlashInfer's NOTICE:
 

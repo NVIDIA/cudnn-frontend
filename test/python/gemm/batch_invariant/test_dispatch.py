@@ -20,6 +20,21 @@ def test_batch_invariant_gemm_manifest_slot():
     assert family.slots["batch_invariant_gemm"].slot == 1
 
 
+def test_batch_invariant_bf16_chunk_rule_bounds_the_chain():
+    """The bf16 chunk count is a power of two of whole MMA steps, grows with K, and keeps every chunk's chain within
+    CHAIN_MAX_K on weights of at most CHAIN_MAX_N columns."""
+    from cudnn.gemm.batch_invariant import _schedule as S
+
+    for n in (16, 64, 120, 256, 1024, 2048, 4096, 8192):
+        previous = 1
+        for k in (256, 1024, 2048, 4096, 7168, 8192, 16384, 32768):
+            c = S.chunks_for(n, k)
+            assert c & (c - 1) == 0 and k % (16 * c) == 0 and c >= previous, (n, k, c)
+            capped = n > S.CHAIN_MAX_N or c == S.SPLIT_MAX_CHUNKS or k // (2 * c) < S.SPLIT_MIN_KC or k % (32 * c)
+            assert k // c <= S.CHAIN_MAX_K or capped, (n, k, c)
+            previous = c
+
+
 def _sm100_host(monkeypatch):
     """Substitute only the device probe and kernel compilation; selection uses the shipped manifest."""
     from cudnn.engines.base import CompiledPlan

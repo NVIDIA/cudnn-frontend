@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import NamedTuple, Optional
 
-from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
+from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16, DTYPE_KV_NVFP4, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
 from cudnn.sdpa.fwd.config_common import pack_gqa_group_size
 
 SCALE_POSITIVE = 1
@@ -91,7 +91,6 @@ FLAVOR_FLOORS = {D128_FLAVOR: 127}
 # names one of its features, so such a declaration runs on the D512 body, which serves them
 # all; validate_params(flavor=...) refuses them with these labels, in this order.
 D128_NOT_SERVED = {
-    "thd": "THD (ragged) layouts",
     "paged": "paged KV",
     "split_kv": "split-KV",
     "sink": "attention sinks",
@@ -100,8 +99,13 @@ D128_NOT_SERVED = {
     "pack_gqa": "PackGQA",
     "bias_fp32": "an FP32 additive bias",
 }
-D192_128_NOT_SERVED = {**D128_NOT_SERVED, "bias": "an additive bias"}
-NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED, D192_128_FLAVOR: D192_128_NOT_SERVED, D192_FLAVOR: D192_128_NOT_SERVED, D256_FLAVOR: D192_128_NOT_SERVED}
+# What the D128 template serves only on its pinned 128 tile: pick_flavor keeps such a declaration on the D512 body
+# unless the caller pins 128 (the batch-invariant class's D128 placement does). Dense-K/V THD, packed or at caller origins.
+D128_PINNED_ONLY = frozenset({"thd"})
+_WIDE_NOT_SERVED = {"thd": "THD (ragged) layouts", **D128_NOT_SERVED, "bias": "an additive bias"}
+# The D192/V128 template splits dense KV for the shared combine.
+D192_128_NOT_SERVED = {feature: label for feature, label in _WIDE_NOT_SERVED.items() if feature != "split_kv"}
+NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED, D192_128_FLAVOR: D192_128_NOT_SERVED, D192_FLAVOR: _WIDE_NOT_SERVED, D256_FLAVOR: _WIDE_NOT_SERVED}
 
 # The route's cutoff on L, a causal plan's mean KV tiles per Q tile: from L 48 every causal D128 plan of the walk's rule
 # goes one tile per CTA, whatever kind the rule picks (d128_causal_route). On H100 SXM GPUs (#1159's harness, bf16,
@@ -480,10 +484,13 @@ def pick_flavor(d_qk: int, d_v: int, flavors: tuple[tuple[int, int], ...] = (D51
     unchanged. ``flavors`` is the caller's pool (the flavors with a template,
     ``api_dsl._SM90_KERNEL_FILES``, as ``api_dsl._pick_flavor``'s ``candidates`` on the
     SM100 line); the default pool is D512 alone, so every declaration selects D512.
-    ``declared`` is ``declared_features`` of the declaration.
+    ``declared`` is ``declared_features`` of the declaration. A ``D128_PINNED_ONLY`` feature
+    selects D128 only from a pool without D512 (a pinned 128 tile).
     """
     for flavor in FLAVORS:
         if flavor == D512_FLAVOR or flavor not in flavors or declared & NOT_SERVED.get(flavor, {}).keys():
+            continue
+        if flavor == D128_FLAVOR and D512_FLAVOR in flavors and declared & D128_PINNED_ONLY:
             continue
         if flavor in FLAVOR_EXACT:
             if (d_qk, d_v) == flavor:
@@ -719,6 +726,17 @@ class TemplateParams:
     # relative to it. Appended so every earlier specialization keeps its defaults.
     has_score_max: bool = False
     has_score_sum_exp: bool = False
+    # Low-bit K/V of the batch-invariant three-warpgroup body, appended so every earlier specialization keeps its
+    # defaults: -1 keeps K/V in dtype_qkv; DTYPE_E4M3 / DTYPE_E5M2 load FP8 K/V into raw slots that the producer
+    # warpgroup widens exactly into the half ring. ``o_scale`` binds the per-tensor V descale, multiplied into O before
+    # its one rounding.
+    dtype_kv: int = -1
+    o_scale: bool = False
+    # FP8 K/V with FP32 per-(token, KV head) scales (descale_k / descale_v shaped like K / V with D -> 1), appended:
+    # the softmax scales each key's score and PV operand. Not with o_scale; dense or paged K/V.
+    kv_scale_th: bool = False
+    # NVFP4 K/V (dtype_kv DTYPE_KV_NVFP4) over paged K/V at D128: V's block scales in the 4-token swizzle. Appended.
+    v_sf_swizzled: bool = False
 
 
 # The measured whole-group band: MTP graphs (declared S_q 2-16, a THD envelope included) with equal Q/K and V head dims,
@@ -868,8 +886,9 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if params.batch_invariant:
         if flavor == D128_FLAVOR and (params.intra_wg_overlap or params.persistent or params.split_kv != 1):
             raise ValueError(f"{name} batch-invariant placement runs the one-tile v1 loop, unsplit")
-        if flavor == D128_FLAVOR and (params.seq_q_lens_present or params.seq_kv_lens_present):
-            # Its step masks scores past kv_len but does not clear the V tail, so a NaN there would reach O.
+        if flavor == D128_FLAVOR and (params.seq_q_lens_present or (params.seq_kv_lens_present and not params.thd_varlen)):
+            # Its step masks scores past kv_len but does not clear the V tail, so a NaN there would reach O. THD reads
+            # only the next sequence's finite tokens or TMA-OOB zeros past kv_len, which a masked p of +0 discards.
             raise ValueError(f"{name} batch-invariant placement serves uniform lengths only")
         if params.scale_mode != SCALE_POSITIVE or params.has_bias:
             raise ValueError(f"{name} batch-invariant class requires a positive scale and no bias")
@@ -884,6 +903,16 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError(f"{name} score outputs are served on unsplit, unpaged, unpacked plans without bias, sink or the batch-invariant class")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         raise ValueError(f"{name} requires uniform FP16 or BF16 Q/K/V/O")
+    if params.dtype_kv not in (-1, DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4):
+        raise ValueError(f"{name} dtype_kv must be -1 (Q/K/V dtype), DTYPE_E4M3, DTYPE_E5M2 or DTYPE_KV_NVFP4")
+    if params.v_sf_swizzled and not (params.dtype_kv == DTYPE_KV_NVFP4 and params.page_size > 0):
+        raise ValueError(f"{name} v_sf_swizzled lays out paged NVFP4 V block scales")
+    if params.o_scale and params.dtype_kv == -1:
+        raise ValueError(f"{name} o_scale is the V descale of FP8 K/V")
+    if params.kv_scale_th and (params.dtype_kv in (-1, DTYPE_KV_NVFP4) or params.o_scale or (params.thd_varlen and params.page_size == 0)):
+        raise ValueError(f"{name} kv_scale_th needs FP8 K/V without o_scale over dense or paged K/V")
+    if params.dtype_kv != -1 and (flavor != D512_FLAVOR or not params.batch_invariant or params.head_tile != 128 or 0 < params.page_size < 8):
+        raise ValueError(f"{name} FP8 K/V runs on the batch-invariant three-warpgroup body at head tile 128 (paged: pages of at least 8)")
     if params.qh_per_kh < 1 or (params.pack_gqa and pack_group(params.qh_per_kh, params.pack_whole, tile_m) in (0, 1) and params.qh_per_kh != 1):
         raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}")
     if params.pack_whole and not (params.pack_gqa and tile_m == TILE_M):
