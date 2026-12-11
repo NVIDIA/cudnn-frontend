@@ -41,6 +41,8 @@ HAS_SPLIT = _SM in (90, 100, 103, 107)
 DECODE_PLAN_DIMS = {100: (64, 256), 103: (64, 256)}.get(_SM, ())
 # The SM100 / SM103 class's quadrant placement (D64 decode-shaped units of at most 32 live rows).
 QUAD = "sdpa_fwd_sm100_bi_quad"
+# Its D128 prefill placement on the 2-Q body.
+MULTI_Q = "sdpa_fwd_sm100_bi_multi_q"
 # Head dims whose class takes FP8 K/V (widened exactly into the half KV ring; the caller folds the scales).
 FP8_KV_DIMS = {90: (64, 128), 100: (64, 128), 103: (64, 128), 107: (64, 128)}.get(_SM, ())
 # NVFP4 K/V and per-(token, KV head) FP8 scales: the SM100 / SM103 class only (the Rubin row takes per-tensor FP8).
@@ -106,7 +108,10 @@ def _descales(g, vp, descale):
     return kw
 
 
-def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, causal=True, **paging):
+def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, causal=True, bi_class=None, **paging):
+    """``bi_class``: the op's batch-invariant class (sdpa's ``batch_invariant``); None leaves it to the note."""
+    if bi_class is not None:
+        paging["batch_invariant"] = bi_class
     return g.sdpa(
         q=q,
         k=k,
@@ -211,9 +216,10 @@ def _store(parts, starts, gap):
     return out
 
 
-def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0), descale=None, bi=True, causal=True):
+def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0), descale=None, bi=True, causal=True, key_mask=None, bi_class=None):
     """THD (ragged) queries; K/V ragged too, or paged with permuted tables and NaN-filled spare pages. ``gaps`` puts the
-    Q, K, V, O and Stats sequences at independent, noncompact origins: that many spare tokens before each sequence."""
+    Q, K, V, O and Stats sequences at independent, noncompact origins: that many spare tokens before each sequence.
+    ``key_mask(n, r)``: the request's [n, n] visibility matrix, bound as the graph's key_mask in its padded per-request form."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
     b = len(segments)
@@ -237,6 +243,11 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
             kv[name] = node
     else:
         kv, paging = _paged_kv(g, reqs, segments, d, dtype, page, vp, finite_tail=not bi)
+    if key_mask is not None:
+        walk = max(-(-n // page) for n in kv_lens) * page if page else s_kv
+        words = _key_mask_words(reqs, segments, key_mask, walk)
+        paging["key_mask"] = g.tensor_like(words)
+        vp[paging["key_mask"]] = words
     ql, kl = _lengths(g, q_lens, vp), _lengths(g, kv_lens, vp)
     sink_node = None
     if sink is not None:
@@ -244,7 +255,7 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     descales = dict(descale_k=kv["ks"], descale_v=kv["vs"]) if "ks" in kv else _descales(g, vp, descale)
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, **paging)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, bi_class=bi_class, **paging)
     starts_o, starts_st = _starts(q_lens, gaps[3]), _starts(q_lens, gaps[4])
     out = {"o": torch.empty(starts_o[-1], H_Q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(starts_st[-1], H_Q, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim([b, H_Q, s_q, dv]).set_stride([s_q * H_Q * dv, dv, H_Q * dv, 1])
@@ -254,6 +265,9 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     vp[o], vp[st] = out["o"], out["stats"]
     out["row"] = lambda i, j: (out["o"][starts_o[i] + j], out["stats"][starts_st[i] + j])
     out["gaps"] = {k: [i for lo in starts[:-1] for i in range(lo - gap, lo)] for k, starts, gap in (("o", starts_o, gaps[3]), ("stats", starts_st, gaps[4]))}
+    out["lens"] = (vp[ql], vp[kl])
+    if key_mask is not None:
+        out["key_mask"] = words
     return _Run(g, vp, out, segments, _plans(g, bi))
 
 
@@ -335,6 +349,7 @@ def _dense(
     key_mask=None,
     capacity=1,
     causal=True,
+    bi_class=None,
 ):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V. ``key_mask(n, r)``: the request's [n, n]
     visibility matrix, bound as the graph's key_mask."""
@@ -372,7 +387,7 @@ def _dense(
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     descales = dict(descale_k=kv["ks"], descale_v=kv["vs"]) if "ks" in kv else _descales(g, vp, descale)
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, **paging)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, bi_class=bi_class, **paging)
     out = {"o": torch.empty(b, H_Q, s_q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
@@ -439,10 +454,10 @@ def _layout():
     return _thd if THD_Q else _dense
 
 
-def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
+def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None, bi_class=None):
     reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
-    kw = dict(sink=sink, window=window)
+    kw = dict(sink=sink, window=window, bi_class=bi_class)
     reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
     # Accuracy, against FP64.
     exact = _reference(reqs, d, sink, window)
@@ -990,6 +1005,157 @@ def test_d64_quadrant_placement_stores_the_single_q_rows(page):
         assert not (name.startswith(QUAD) and "PACK_GQA=1" in name), name
     lead = wide.g.get_plan_name_at_index(wide.plans[0])
     assert not lead.startswith(QUAD) and "PACK_GQA=1" in lead, lead
+
+
+def _check_multi_q_rows(runs):
+    """Each run leads with the 2-Q placement and offers it at both CTA pairings (THD queries over unpaged K/V: the pair
+    only); every 2-Q plan stores the rows of the single-Q plan of the same run. ``runs``: label -> (run, unpaged THD)."""
+    for label, (run, unpaged_thd) in runs.items():
+        names = {plan: run.g.get_plan_name_at_index(plan) for plan in run.plans}
+        assert names[run.plans[0]].startswith(MULTI_Q), (label, names)
+        single = [plan for plan, name in names.items() if name.startswith(BI + "[")]
+        multi = [plan for plan, name in names.items() if name.startswith(MULTI_Q)]
+        cgas = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_CGA_M, 0) for plan in multi}
+        assert single and cgas == ({2} if unpaged_thd else {1, 2}), (label, names, cgas)
+        reference = run.launch(single[0])
+        for plan in multi:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, {names[plan]}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 / SM103 2-Q placement")
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidir"])
+def test_d128_multi_q_placement_stores_the_single_q_rows(causal):
+    """The 2-Q placement leads D128 prefill and stores the single-Q placement's rows bit for bit, at either CTA pairing:
+    dense Q over 16-key pages and THD Q over ragged K/V."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    _check_multi_q_rows(
+        {
+            "dense Q over paged K/V": (_dense(reqs, _full(reqs), d, dtype, page=16, causal=causal), False),
+            "THD Q over ragged K/V": (_thd(reqs, _full(reqs), d, dtype, causal=causal), True),
+        }
+    )
+
+
+# The prefill-optimized class (sdpa(batch_invariant="prefill_optimized")): one fold over every key tile of a row, served
+# by the SM100 / SM103 2-Q (D128 prefill) and single-Q placements.
+PREFILL = "prefill_optimized"
+PREFILL_SM = (100, 103)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in PREFILL_SM, reason="the prefill-optimized class runs on SM100 / SM103")
+@pytest.mark.parametrize("dtype,d", [(torch.bfloat16, 128), (torch.float16, 128), (torch.bfloat16, 64)], ids=["bf16-d128", "fp16-d128", "bf16-d64"])
+def test_prefill_class_phases_agree(dtype, d):
+    """Every layout and phase (prefill, chunked prefill, decode, multi-token decode; dense, THD, paged) stores the same rows
+    in the prefill-optimized class, within tolerance of FP64."""
+    _check_phases(dtype, d, bi_class=PREFILL)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in PREFILL_SM, reason="the prefill-optimized class runs on SM100 / SM103")
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidir"])
+def test_prefill_class_plans_batches_and_replay(causal):
+    """The 2-Q placement leads; every plan (2-Q at either CTA pairing, single-Q) stores the same bits; permuted, sub-batched
+    and duplicated batches, a CUDA graph replay and concurrent work keep them; FP64 agrees; no plan splits the KV."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    kw = dict(causal=causal, bi_class=PREFILL)
+    for label, run in {
+        "THD over ragged K/V": _thd(reqs, _full(reqs), d, dtype, **kw),
+        "dense over 16-key pages": _dense(reqs, _full(reqs), d, dtype, page=16, **kw),
+    }.items():
+        names = [run.g.get_plan_name_at_index(p) for p in run.plans]
+        assert names[0].startswith(MULTI_Q) and any(n.startswith(BI + "[") for n in names), (label, names)
+        assert all(run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.SPLIT_KV, 1) == 1 for p in run.plans), (label, names)
+        reference = run.launch()
+        exact = _reference(reqs, d, causal=causal)
+        worst_o = _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
+        worst_lse = _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+        assert worst_o < 2e-2 and worst_lse < 1e-4, (label, worst_o, worst_lse)
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {names[plan]}")
+    run.g.select_plan(0)
+    run.g.build_plans()
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        run.launch()
+        cuda_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cuda_graph, stream=stream):
+            run.g.execute(run.vp, run.ws)
+    run.out["o"].fill_(float("nan"))
+    busy = torch.randn(4096, 4096, device="cuda")
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):
+        for _ in range(4):
+            busy = busy @ busy.T / 64
+    cuda_graph.replay()
+    torch.cuda.synchronize()
+    _assert_rows_equal(reference, run.rows(), "CUDA graph replay beside concurrent work")
+    for order in ([3, 0, 2, 1], [1], [0, 0, 2], [2, 1, 1, 3, 0]):
+        segments = [(r, 0, reqs[r][0].shape[0]) for r in order]
+        _assert_rows_equal(reference, _thd(reqs, segments, d, dtype, **kw).launch(), f"batch order {order}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in PREFILL_SM, reason="the prefill-optimized class runs on SM100 / SM103")
+def test_prefill_class_differs_from_decode_class_past_one_chunk():
+    """The two classes fold a row of at most 512 keys the same way, so those rows agree; a longer row folds its chunks
+    separately in the decode-optimized class, and some such row's bits differ."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    prefill = _thd(reqs, _full(reqs), d, dtype, bi_class=PREFILL).launch()
+    decode = _thd(reqs, _full(reqs), d, dtype, bi_class="decode_optimized").launch()
+    note_only = _thd(reqs, _full(reqs), d, dtype).launch()
+    _assert_rows_equal(decode, note_only, "the note alone selects the decode-optimized class")
+    short = _Rows()
+    short.update({key: row for key, row in prefill.items() if key[1] < 512})
+    _assert_rows_equal(decode, short, "rows within one 512-key chunk")
+    assert any(not torch.equal(_bits(prefill[key][0]), _bits(decode[key][0])) for key in prefill if key[1] >= 512)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in PREFILL_SM, reason="the prefill-optimized class runs on SM100 / SM103")
+def test_prefill_class_declines_what_it_does_not_serve():
+    """A KV split, a head dim outside the class's bodies, a key_mask and an unknown class are refused, never served by another class."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, 128)
+    run = _dense(reqs, _full(reqs), 128, dtype, bi_class=PREFILL)
+    engine, knobs = run.g.get_engine_and_knobs_at_index(run.plans[-1])
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, ValueError, NotImplementedError, RuntimeError), match="(?i)split"):
+        run.g.create_execution_plan(engine, {**knobs, cudnn.knob_type.SPLIT_KV: 3})
+        run.g.select_plan(run.g.get_execution_plan_count() - 1)
+        run.g.check_support()
+        run.g.build_plans()
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        _dense(_problem(dtype, 256, lengths=(600, 3)), [(0, 0, 600), (1, 0, 3)], 256, dtype, bi_class=PREFILL)
+    with pytest.raises(Exception, match="batch_invariant"):
+        _dense(reqs, _full(reqs), 128, dtype, bi_class="training_optimized")
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        _dense(reqs, _full(reqs), 128, dtype, key_mask=_causal_key_mask, bi_class=PREFILL)
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 / SM103 2-Q placement")
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidir"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_d128_multi_q_placement_sweep(dtype, causal):
+    """The 2-Q placement over the remaining layouts, a sink and chunked prefill."""
+    d = 128
+    reqs = _problem(dtype, d)
+    n = reqs[0][0].shape[0]
+    chunked = [(0, 0, 300), (0, 300, 700), (0, 700, n), (1, 0, 517)]
+    sink = torch.linspace(-2.0, 2.0, H_Q, device="cuda")
+    _check_multi_q_rows(
+        {
+            "dense Q over dense K/V": (_dense(reqs, _full(reqs), d, dtype, causal=causal), False),
+            "dense Q over 64-key pages, with a sink": (_dense(reqs, _full(reqs), d, dtype, page=64, sink=sink, causal=causal), False),
+            "THD Q over 16-key pages": (_thd(reqs, _full(reqs)[::-1], d, dtype, page=16, causal=causal), False),
+            "chunked THD Q over 16-key pages, noncompact origins": (_thd(reqs, chunked[::-1], d, dtype, page=16, gaps=(3, 5, 7, 2, 4), causal=causal), False),
+            "chunked THD Q over ragged K/V, noncompact origins": (_thd(reqs, chunked, d, dtype, gaps=(3, 5, 7, 2, 4), causal=causal), True),
+        }
+    )
 
 
 @pytest.mark.L0
@@ -1955,28 +2121,98 @@ def test_key_mask_with_a_sliding_window(d):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
-def test_key_mask_declines_thd_queries():
-    """key_mask serves dense or padded queries: a THD graph that binds one gets no plan from the note."""
+@pytest.mark.parametrize("d", [128, 64])
+def test_key_mask_thd_rows_keep_the_dense_rows(d):
+    """Tree-shaped key masks over THD (ragged) queries, the mask in its padded (B, 1, S_q, W) form: each row stores the
+    dense padded rows' bytes across mixed query lengths (tree verify), prefill, chunked prefill, multi-token decode and
+    decode with an empty request, paged and ragged K/V, independent noncompact origins, batch order, every plan, CUDA
+    graph replay and a mask rewritten in place; only the single-Q placement serves it."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, d)
+    kw = dict(key_mask=_tree_key_mask)
+    reference = _dense(reqs, _full(reqs), d, dtype, **kw).launch()
+    n = reqs[0][0].shape[0]
+    verify = [(0, n - 5, n), (1, 515, 517), (2, 34, 40), (3, 0, 1)]  # 5, 2, 6 and 1 rows, row (2, 37) keyless
+    mtp = [(0, 1020, 1025), (0, 509, 513), (1, 513, 517), (2, 34, 40)]
+    phases = {
+        "tree verify, mixed query lengths, paged K/V": (verify, dict(page=16)),
+        "tree verify, reversed, ragged K/V": (verify[::-1], {}),
+        "prefill over paged K/V": (_full(reqs), dict(page=16)),
+        "chunked prefill": ([(0, 0, 300), (0, 300, 512), (0, 512, 700), (0, 700, n)], {}),
+        "multi-token decode, independent origins": (mtp, dict(page=8, gaps=(2, 9, 5, 12, 7))),
+        "decode, empty final request": ([(0, n - 1, n), (2, 37, 38), (1, 516, 517), (2, 64, 64)], dict(page=64)),
+    }
+    names = set()
+    for label, (segments, layout) in phases.items():
+        run = _thd(reqs, segments, d, dtype, **layout, **kw)
+        for plan in run.plans:
+            names.add(run.g.get_plan_name_at_index(plan).split("[")[0])
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+    assert names == {BI}, names
+    base = _thd(reqs, verify, d, dtype, page=16, **kw)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        base.launch()
+        cuda_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cuda_graph, stream=stream):
+            base.g.execute(base.vp, base.ws)
+    base.out["o"].fill_(float("nan"))
+    cuda_graph.replay()
+    torch.cuda.synchronize()
+    _assert_rows_equal(reference, base.rows(), "CUDA graph replay")
+    walk = base.out["key_mask"].shape[-1] * 32
+    base.out["key_mask"].copy_(_key_mask_words(reqs, verify, _causal_key_mask, walk))
+    base.out["o"].fill_(float("nan"))
+    cuda_graph.replay()
+    torch.cuda.synchronize()
+    _assert_rows_equal(_dense(reqs, _full(reqs), d, dtype).launch(), base.rows(), "CUDA graph replay, mask rewritten in place")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+def test_key_mask_thd_dead_units_store_nothing(monkeypatch):
+    """Rule S11 over the THD key mask (also run under compute-sanitizer memcheck / initcheck): an over-launched grid and an
+    empty final request keep the live rows' bytes and write no gap row, and a CUDA graph replay with every length zero
+    stores nothing."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    envelope = SdpaFwdDslSm100._thd_unit_envelope
+    monkeypatch.setattr(SdpaFwdDslSm100, "_thd_unit_envelope", lambda self: envelope(self) + 7)
     dtype, d = torch.bfloat16, 128
-    g, vp = _graph(dtype), {}
-    q = g.tensor(dim=[2, H_Q, 300, d], stride=[300 * H_Q * d, d, H_Q * d, 1], data_type=_io(dtype))
-    _ragged(g, q, H_Q * d, [0, 300, 364], vp)
-    k, v = (g.tensor(dim=[2, H_KV, 300, d], stride=[300 * H_KV * d, d, H_KV * d, 1], data_type=_io(dtype)) for _ in range(2))
-    _ragged(g, k, H_KV * d, [0, 300, 364], vp)
-    _ragged(g, v, H_KV * d, [0, 300, 364], vp)
-    ql, kl = _lengths(g, [300, 64], vp), _lengths(g, [300, 64], vp)
-    words = torch.zeros(2, 1, 300, 12, dtype=torch.int32, device="cuda")
-    o, st = _sdpa(g, q, k, v, ql, kl, d, key_mask=g.tensor_like(words))
-    o.set_output(True).set_dim([2, H_Q, 300, d]).set_stride([300 * H_Q * d, d, H_Q * d, 1])
-    _ragged(g, o, H_Q * d, [0, 300, 364], vp)
-    st.set_output(True).set_dim([2, H_Q, 300, 1]).set_stride([300 * H_Q, 1, H_Q, 1]).set_data_type(cudnn.data_type.FLOAT)
-    _ragged(g, st, H_Q, [0, 300, 364], vp)
-    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
-    g.validate()
-    g.build_operation_graph()
+    reqs = _problem(dtype, d)
+    reference = _dense(reqs, _full(reqs), d, dtype, key_mask=_tree_key_mask).launch()
+    n = reqs[0][0].shape[0]
+    segments = [(0, n - 3, n), (2, 34, 40), (1, 516, 517), (3, 1, 1)]
+    for page in (None, 16):
+        run = _thd(reqs, segments, d, dtype, page=page, gaps=(0, 0, 0, 3, 2), key_mask=_tree_key_mask)
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"page {page}, plan {run.g.get_plan_name_at_index(plan)}")
+            gaps = run.out["gaps"]
+            assert run.out["o"][gaps["o"]].isnan().all() and run.out["stats"][gaps["stats"]].isnan().all(), "a gap row was written"
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        run.launch()
+        cuda_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cuda_graph, stream=stream):
+            run.g.execute(run.vp, run.ws)
+    for lens in run.out["lens"]:
+        lens.zero_()
+    run.out["o"].fill_(float("nan"))
+    run.out["stats"].fill_(float("nan"))
+    cuda_graph.replay()
+    torch.cuda.synchronize()
+    assert run.out["o"].isnan().all() and run.out["stats"].isnan().all(), "a replay with every length zero stored a row"
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+def test_key_mask_declines_d256_thd_queries():
+    """key_mask over THD queries is served at D64 / D128 (the single-Q placement): a D256 THD graph that binds one gets
+    no plan from the note."""
+    dtype, d = torch.bfloat16, 256
+    reqs = _problem(dtype, d, (300, 64))
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
-        g.create_execution_plans([cudnn.heur_mode.A])
-        g.check_support()
+        _thd(reqs, _full(reqs), d, dtype, page=16, key_mask=_tree_key_mask)
 
 
 @pytest.mark.L0
