@@ -3543,7 +3543,12 @@ class FlexAttentionBackwardSm100:
                             gdKV_epi[None, epi_stage].iterator,
                             reduce_copy_bytes,
                         )
-                if const_expr(epi_stage < num_epi_stages - 1):
+                # Drain the final SMEM read as well: sdK/sdV alias sK/sV (2-CTA)
+                # or sQ/sdO (1-CTA), so shared storage must remain valid until
+                # TMA reads complete before CTA exit or reuse by a subsequent
+                # work tile. Deterministic KV instead defers the final
+                # full-completion wait to the drain before semaphore release.
+                if const_expr(epi_stage < num_epi_stages - 1 or not deterministic_KV):
                     cute.arch.cp_async_bulk_commit_group()
                     cute.arch.cp_async_bulk_wait_group(0, read=read_flag)
                 cute.arch.barrier_arrive(barrier_id=barrier_id + wg_idx, number_of_threads=128 + cute.arch.WARP_SIZE)
