@@ -397,19 +397,22 @@ class QwenDenseDrafter:
         """The ``passes`` passes of one step of speculative decoding -> the proposed tokens ``[sequences, passes]`` int32, on
         the device.
 
-        Pass 0 is ``body`` on what it is handed: per sequence the final-norm rows of the model's last step and, for each
-        of them, the token that follows it; ``position`` is where the first row of a sequence stands.  Of its output the
-        row ``kept`` of every sequence is taken -- the row of the last token the run kept; a view by a host integer,
-        nothing is launched for it -- and ``propose`` gives the first proposal.  Pass ``j`` = 1, 2, .. is ``body`` on
-        the output row of pass ``j - 1`` and the proposal of pass ``j - 1``, one row per sequence at position ``position
-        + kept + j``, then ``propose``.  The rows of pass 0 behind ``kept`` write cache positions that the later passes
-        and the first pass of the next step write again before a row reads them.
+        Pass 0 is the calls of ``body`` on what the step is handed: per sequence the final-norm rows of the model's last
+        step and, for each of them, the token that follows it; ``position`` is where the first row of a sequence stands.
+        Of its output the row ``kept`` of every sequence is taken -- the row of the last token the run kept; a view by a
+        host integer, nothing is launched for it -- and the calls of ``propose`` give the first proposal.  Pass ``j`` =
+        1, 2, .. is the calls of ``body`` on the output row of pass ``j - 1`` and the proposal of pass ``j - 1``, one row
+        per sequence at position ``position + kept + j``, then those of ``propose``.  The rows of pass 0 behind ``kept``
+        write cache positions that the later passes and the first pass of the next step write again before a row reads
+        them.
 
         ``ValueError`` for a ``kept`` that is not a row of a sequence, for no pass, and for a step whose later passes
         would write past the cache: that one before the first pass runs, so a refused step wrote nothing.  What
         ``body`` refuses of the first pass is refused here as it is there.  Everything is refused in front of the first
         call: the later passes are handed the pass before them and are checked with the step, not again one by one.
-        The block calls themselves are ``wiring.draft``, with one set of attention operands for the passes of the step."""
+        The block calls themselves are ``wiring.draft`` -- ``wiring.draft_pass`` and ``wiring.draft_head`` once per pass,
+        with one set of attention operands for the passes of the step.  The methods ``body`` and ``propose`` are not
+        called, so a subclass that overrides one of them does not change the passes of ``draft``."""
         self._check_step(cache, hidden, position, kept, passes)
         self._check_pass(cache, hidden, ids, position)
         self._copies(weights)

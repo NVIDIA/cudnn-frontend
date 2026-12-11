@@ -15,7 +15,9 @@ fresh tensors, as many as the block has results, and keeps the call with its ope
 * What a function of the file does with a tensor.  Every tensor of a run is of a class that notes each torch function
   applied to it inside the function under test and raises for anything but a row count, a view and the one ``stack`` of
   a step's proposals: a value read back to the host and a branch on one (``item``, ``tolist``, ``cpu``, a truth value, a
-  comparison) raise.  A layer's state is an object whose every attribute raises: it is handed on, not looked into.
+  comparison) raise.  A view is held to stand in the memory of the tensor it is taken from: an index that is a list of
+  host integers gathers a copy, and raises.  A layer's state is an object whose every attribute raises: it is handed on,
+  not looked into.
 * What stays in the classes: ``QwenDense.step`` and the drafter's ``body``, ``propose`` and ``draft`` make the calls of
   the wiring functions on the views of the state they name, refuse in front of the first call, and keep the state's
   books behind the last one.
@@ -38,9 +40,10 @@ MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
 LA, FA = "linear_attention", "full_attention"
 #: the layer orders a step is run over; ``"published"`` stands for the published model's own
 ORDERS = ((LA,), (FA,), (LA, FA), (FA, LA), (LA, LA, LA, FA), (FA, LA, LA, LA, FA), "published")
-#: what a function of the wiring file applies to a tensor: its row count, a view of it, and the proposals of a step's
-#: passes side by side
-ALLOWED = ("shape.__get__", "__getitem__", "unflatten", "stack")
+#: what a function of the wiring file applies to a tensor: its row count and a view of it; and, in ``draft`` alone, the
+#: one ``stack`` that puts the proposals of a step's passes side by side
+VIEWS = ("shape.__get__", "__getitem__", "unflatten")
+ALLOWED = (*VIEWS, "stack")
 #: the blocks that hand back several results, and how many
 RESULTS = {"add_norm_quantize": 3, "attention.prepare": 2, "draft.norm_quantize": 3, "draft.attention.prepare": 2, "draft.final_norm": 3}
 #: the blocks whose last operand is their call site
@@ -64,20 +67,27 @@ def helper_layer():
 class Rows(torch.Tensor):
     """A tensor of a run on stand-in blocks.  While the watch is on -- inside the function under test, outside the stand-in
     blocks -- every torch function applied to one is noted, and one outside ``ALLOWED`` raises; so does an index that is
-    itself a tensor, which is a copy chosen by values and no view."""
+    itself a tensor, which is a copy chosen by values, and an index or an ``unflatten`` whose result does not stand in
+    the memory of the tensor it is taken from: an index that is a list of host integers or of booleans gathers a copy."""
 
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):
-        if _WATCH["on"]:
-            owner = getattr(func, "__self__", None)  # of a property's getter, the property: ``Tensor.shape.__get__``
-            name = getattr(func, "__name__", repr(func))
-            name = f"{owner.__name__}.__get__" if name == "__get__" and owner is not None else name
-            _WATCH["applied"].append(name)
-            if name not in ALLOWED:
-                raise AssertionError(f"the wiring applied {name} to a tensor: it reads a row count, takes a view and stacks the proposals of a step")
-            if name == "__getitem__" and any(isinstance(part, torch.Tensor) for part in (args[1] if isinstance(args[1], tuple) else (args[1],))):
-                raise AssertionError("the wiring applied __getitem__ with a tensor as the index: a copy chosen by values, not a view")
-        return super().__torch_function__(func, types, args, kwargs or {})
+        if not _WATCH["on"]:
+            return super().__torch_function__(func, types, args, kwargs or {})
+        owner = getattr(func, "__self__", None)  # of a property's getter, the property: ``Tensor.shape.__get__``
+        name = getattr(func, "__name__", repr(func))
+        name = f"{owner.__name__}.__get__" if name == "__get__" and owner is not None else name
+        _WATCH["applied"].append(name)
+        if name not in ALLOWED:
+            raise AssertionError(f"the wiring applied {name} to a tensor: it reads a row count, takes a view and stacks the proposals of a step")
+        if name == "__getitem__" and any(isinstance(part, torch.Tensor) for part in (args[1] if isinstance(args[1], tuple) else (args[1],))):
+            raise AssertionError("the wiring applied __getitem__ with a tensor as the index: a copy chosen by values, not a view")
+        result = super().__torch_function__(func, types, args, kwargs or {})
+        if name in ("__getitem__", "unflatten"):
+            with _watch(False):
+                if not _is_view(result, args[0]):
+                    raise AssertionError(f"the wiring applied {name} and was handed a copy: an index that is a list gathers, it takes no view")
+        return result
 
 
 @contextlib.contextmanager
@@ -428,6 +438,8 @@ def test_the_calls_of_a_step_are_the_lists_of_the_file(order):
     outside = [("embedding", -1), ("add_norm_quantize", len(kinds)), ("output_head.quantize", -1), ("output_head", -1), ("token_choice", -1)]
     assert [(block, layer) for block, layer in made if not 0 <= layer < len(kinds)] == outside
     assert tuple(call.operands[-1] if call.block in SITED else "" for call in run.blocks.calls) == model.sites()
+    norm_sites = {call.operands[-1].removesuffix(wiring.FIRST) for call in run.blocks.calls if call.block == "add_norm_quantize"}
+    assert norm_sites == set(wiring.NORM_SITES) - ({LA, FA} - set(kinds)), "the norm's sites: the kinds of the order, the MLP, the output head"
     counted = collections.Counter(block for block, _ in made)
     assert counted == {block: sum(counts) for block, counts in model.calls().items() if sum(counts)} and len(made) == model.calls_per_step()
     if order == "published":  # three linear-attention layers and one attention layer, sixteen times: 7 and 9 calls a layer
@@ -446,9 +458,20 @@ def test_every_call_of_a_step_is_handed_what_the_calls_before_it_made(order):
     run = _step(kinds)
     made = _hold_step(run.blocks.calls, run.weights, run.states, run.slots, run.position, run.ids)
     assert len(run.returned) == 3 and all(got is want for got, want in zip(run.returned, made)), "the ids, the logits, the final-norm rows"
-    assert set(run.applied) <= set(ALLOWED)
+    assert set(run.applied) <= set(VIEWS), "a step reads row counts and takes views: it stacks nothing"
     if LA in kinds:  # the watch was on while the wiring took the two views of a row
         assert {"__getitem__", "unflatten"} <= set(run.applied)
+
+
+def test_a_layer_kind_outside_the_two_is_listed_as_an_attention_layer():
+    """A layer kind that is neither of the two: ``step_calls`` and the model's ``wiring()`` list its layer with the calls of
+    an attention layer, the branch ``layer`` takes for a layer that is not a linear-attention layer."""
+    from model_samples.qwen_dense import Geometry, QwenDense, wiring
+
+    kinds = (LA, "another kind", FA)
+    listed = wiring.step_calls(kinds)
+    assert listed == wiring.step_calls((LA, FA, FA)) == QwenDense(Geometry(layer_kinds=kinds)).wiring()
+    assert tuple(block for block, layer in listed if layer == 1) == wiring.STEP_LAYER[FA]
 
 
 # ---------------------------------------------------------------------- the drafter
@@ -496,16 +519,17 @@ def test_every_pass_of_a_draft_step_is_handed_the_pass_before_it():
             drafts, applied = _run(wiring.draft, blocks, weights, cache, params, hidden, ids, position, kept, passes)
             assert [(call.block, call.layer) for call in blocks.calls] == [(block, j) for j in range(passes) for block, _ in one_pass]
             _hold_draft(blocks.calls, weights, cache, params, hidden, ids, position, kept, passes, drafts)
-            assert set(applied) == set(ALLOWED), "row counts, the row select of pass 0 and the one stack of the proposals"
+            assert set(applied) == set(ALLOWED) and applied.count("stack") == 1, "row counts, the row select of pass 0 and the one stack of the proposals"
             assert not cache.k.any() and cache.tokens == 1, "the cache handed in keeps its own count"
 
 
 # ---------------------------------------------------------------------- what the stand-ins catch
 def test_the_tensors_of_a_run_raise_for_a_read_back_and_a_branch():
     """The class the tensors of these runs are of.  Under the watch a row count, a view and a ``stack`` go through and are
-    noted; a value read back to the host, a branch on one, a comparison, an index that is a tensor, an operator and a
-    copy raise.  Off the watch -- in a stand-in block, in the test -- the same functions run.  And an operand that is
-    handed on raises when it is looked into."""
+    noted; a value read back to the host, a branch on one, a comparison, an index that is a tensor, an index that is a
+    list of host integers or of booleans (a gather: a copy, no view), an operator and a copy raise.  Off the watch -- in
+    a stand-in block, in the test -- the same functions run.  And an operand that is handed on raises when it is looked
+    into."""
     tensor = torch.arange(6, dtype=torch.float32).reshape(2, 3).as_subclass(Rows)
     goes = {
         "a row count": lambda t: t.shape[0],
@@ -528,6 +552,9 @@ def test_the_tensors_of_a_run_raise_for_a_read_back_and_a_branch():
         "the largest": lambda t: t.argmax(),
         "iteration": lambda t: list(t),
         "an index that is a tensor": lambda t: t[torch.tensor([0])],
+        "an index that is a list of rows": lambda t: t[[0, 1]],
+        "an index that is a list of columns": lambda t: t[:, [0, 2]],
+        "an index that is a list of booleans": lambda t: t[[True, False]],
         "an operator": lambda t: t + 1,
         "a copy": lambda t: t.clone(),
         "another dtype": lambda t: t.to(torch.float64),
@@ -562,7 +589,8 @@ def test_the_models_step_hands_the_wiring_the_views_of_its_state():
 
     def step(state, rows, *tokens):
         blocks, ids = Blocks(columns), _ids(rows)
-        (next_ids, logits), _ = _run(model.step, blocks, weights, state, ids, *tokens)
+        (next_ids, logits), applied = _run(model.step, blocks, weights, state, ids, *tokens)
+        assert set(applied) <= set(VIEWS)
         return blocks.calls, ids, next_ids, logits
 
     def hold(run, state, layers, slots, position):
@@ -579,8 +607,9 @@ def test_the_models_step_hands_the_wiring_the_views_of_its_state():
     assert (state.position, state.verify_steps) == (1, 1), "the kept count moves the position, not the step"
 
     refused = Blocks(columns)
-    for tokens in (1, 2):  # a decode step behind a verify step; a count that is neither the state's nor one
-        with pytest.raises(ValueError):
+    # a decode step behind a verify step; a count that is neither the state's nor one
+    for tokens, sentence in ((1, "in front of its first verify step"), (2, "tokens=2")):
+        with pytest.raises(ValueError, match=sentence):
             model.step(refused, weights, state, _ids(2 * tokens), tokens)
     assert refused.calls == [] and (state.position, state.verify_steps) == (1, 1)
 
@@ -629,22 +658,27 @@ def test_the_drafters_passes_refuse_in_front_of_the_first_call_and_call_the_wiri
 
     # what is refused, each in front of the first call
     refused = Blocks()
-    steps = {
-        "a kept row behind the last": (hidden, ids, 4, 3, 4),
-        "a kept row in front of the first": (hidden, ids, 4, -1, 4),
-        "a kept count that is no whole number": (hidden, ids, 4, True, 4),
-        "no pass": (hidden, ids, 4, 1, 0),
-        "later passes behind the cache": (hidden, ids, 12, 1, 4),
-        "rows that are not a whole number per sequence": (hidden[:5], ids[:5], 4, 1, 4),
-        "ids that are not one per row": (hidden, ids[:5], 4, 1, 4),
-        "a first pass behind the cache": (hidden, ids, 14, 1, 1),
+    steps = {  # the step's arguments and a token of the sentence
+        "a kept row behind the last": ((hidden, ids, 4, 3, 4), "kept=3"),
+        "a kept row in front of the first": ((hidden, ids, 4, -1, 4), "kept=-1"),
+        "a kept count that is no whole number": ((hidden, ids, 4, True, 4), "kept=True"),
+        "no pass": ((hidden, ids, 4, 1, 0), "passes=0"),
+        "later passes behind the cache": ((hidden, ids, 12, 1, 4), "the passes of this step write"),
+        "rows that are not a whole number per sequence": ((hidden[:5], ids[:5], 4, 1, 4), "rows per sequence"),
+        "ids that are not one per row": ((hidden, ids[:5], 4, 1, 4), "one id per row"),
+        "a first pass behind the cache": ((hidden, ids, 14, 1, 1), "this pass writes"),
     }
-    for what, arguments in steps.items():
-        with pytest.raises(ValueError):
+    for what, (arguments, sentence) in steps.items():
+        with pytest.raises(ValueError, match=sentence):
             drafter.draft(refused, weights, cache, *arguments)
         assert refused.calls == [], what
-    for what, arguments in {"rows": (hidden[:5], ids[:5], 4), "ids": (hidden, ids[:5], 4), "a position behind the cache": (hidden, ids, 14)}.items():
-        with pytest.raises(ValueError):
+    bodies = {
+        "rows": ((hidden[:5], ids[:5], 4), "rows per sequence"),
+        "ids": ((hidden, ids[:5], 4), "one id per row"),
+        "a position behind the cache": ((hidden, ids, 14), "this pass writes"),
+    }
+    for what, (arguments, sentence) in bodies.items():
+        with pytest.raises(ValueError, match=sentence):
             drafter.body(refused, weights, cache, *arguments)
         assert refused.calls == [], what
     without = SimpleNamespace(**{**vars(weights), "copies": None})
@@ -669,9 +703,8 @@ def test_the_drafters_passes_refuse_in_front_of_the_first_call_and_call_the_wiri
 
 
 def test_the_call_sites_and_the_pass_lists_have_one_definition():
-    """The names other modules read stay where they were: the four call-site constants of ``model`` and the two pass lists
-    of ``drafter`` are the wiring file's own objects, and the sites of the two projections are the ones a stored weight
-    is looked up by."""
+    """One definition: the four call-site constants ``model`` holds and the two pass lists ``drafter`` holds are the wiring
+    file's own objects, and the sites of the two projections are the ones a stored weight is looked up by."""
     from model_samples.qwen_dense import drafter, model, wiring
 
     assert model.NORM_SITES is wiring.NORM_SITES and model.FIRST is wiring.FIRST

@@ -67,7 +67,7 @@ from ..blocks import GIB, scoped
 from ..providers import AttentionParams, GdnParams, Quant
 from ..weights import BLOCK, E2M1_MAX, E4M3_MAX, TensorSpec
 from . import configs, wiring  # the module of the block calls; the method ``QwenDense.wiring()`` is its order as data
-from .wiring import FIRST, IN_PROJECTION_SITES, NORM_SITES, OUT_PROJECTION_SITES  # the call sites, under the names they have here
+from .wiring import FIRST, IN_PROJECTION_SITES, OUT_PROJECTION_SITES  # the call sites, under the names they have here
 
 PATTERN = ("linear_attention", "linear_attention", "linear_attention", "full_attention")
 #: seeded weights only.  The projections that write a branch back into the residual stream are drawn at a quarter of the unit
@@ -76,6 +76,8 @@ PATTERN = ("linear_attention", "linear_attention", "linear_attention", "full_att
 #: step.  The output head is a seeded permutation of the embedding table, so the greedy token is decided by a wide margin and
 #: the produced ids are a walk through that permutation: the layers move the logits, not the choice.
 BRANCH_GAIN = 0.25
+#: the call sites of the norm block, by what the normed rows feed: the wiring file's tuple, under the name it has here
+NORM_SITES = wiring.NORM_SITES
 #: the blocks that multiply a weight.  For each the loader keeps what the plans of a run read (``QwenDense.load``): the
 #: bf16 copy, and -- for a provider that multiplies on the stored format (``Block.stored_weights``) -- the merged stored
 #: tensor: 8-bit codes with one scale for the two projections, packed 4-bit codes with block scales and a global scale
