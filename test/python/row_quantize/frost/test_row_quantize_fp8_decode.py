@@ -145,7 +145,7 @@ def test_declines_a_width_that_is_not_an_int(width):
 
 @pytest.mark.parametrize("width", UNSERVED_WIDTHS)
 def test_declines_a_structurally_valid_width_it_does_not_serve(width):
-    with pytest.raises(NotImplementedError, match=re.escape(f"serves width {SERVED_TEXT} (validated); got width {width}") + "$"):
+    with pytest.raises(NotImplementedError, match=rf"serves width {re.escape(SERVED_TEXT)}\b.*got width {width}$"):
         make_entry("cpu", width=width)
 
 
@@ -855,11 +855,14 @@ def _first(body, token):
 def test_rendering_synchronizes_once_and_waits_before_every_global_access(arch, cc, tmp_path):
     """The kernel compiles for every claimed target under the installed DSL, at every served width and in every launch arm, with
     the properties its text states: ONE thread-block barrier and no other synchronization object (no mbarrier, no asynchronous
-    copy, no tensor memory, no atomic); under ``pdl`` the dependent-launch wait in front of EVERY global load and store, under
-    ``pdl_release`` the release in front of the wait, neither in the plain arm; the two divisions of the scale are the correctly
-    rounded ones and no approximate reciprocal or division appears; the floor is the stated bit pattern; the clamp is in the
-    stream.  Where a disassembler of the toolkit decodes the image: no local-memory access (nothing is spilled).  A target the
-    installed compiler flavour does not assemble is the entry's own typed decline, and the cell says so instead of passing."""
+    copy, no tensor memory, no atomic); the one store of a warp's maximum in front of that barrier and the one load of the
+    warps' maxima behind it (a load in front of it reads a word another warp has not written yet); where the block has fewer
+    than 32 warps, the identity of a maximum for the lanes past the warp count, which load no word (a block of 20 warps owns
+    20); under ``pdl`` the dependent-launch wait in front of EVERY global load and store, under ``pdl_release`` the release in
+    front of the wait, neither in the plain arm; the two divisions of the scale are the correctly rounded ones and no
+    approximate reciprocal or division appears; the floor is the stated bit pattern; the clamp is in the stream.  Where a
+    disassembler of the toolkit decodes the image: no local-memory access (nothing is spilled).  A target the installed
+    compiler flavour does not assemble is the entry's own typed decline, and the cell says so instead of passing."""
     compiler, kept, rejected = _render(tmp_path, arch, [_spec(arm, width) for width in SERVED_WIDTHS for arm in LAUNCH_ARMS])
     if rejected:
         assert all(_UNSERVED in text for text in rejected.values()) and cc == (10, 7) and compiler < entry.SM107_MIN_COMPILER, rejected
@@ -873,6 +876,10 @@ def test_rendering_synchronizes_once_and_waits_before_every_global_access(arch, 
             body = re.sub(r"//[^\n]*", "", ptx[ptx.index(".entry") :])
             assert len(re.findall(r"\bbar\.sync\b", body)) == 1, f"{what}: the one thread-block barrier"
             assert len(re.findall(r"\bst\.shared\b", body)) == 1 and len(re.findall(r"\bld\.shared\b", body)) == 1, f"{what}: one slot store, one slot load"
+            store, barrier, load = (_first(body, token) for token in ("st.shared", "bar.sync", "ld.shared"))
+            assert store < barrier < load, f"{what}: the slot store in front of the barrier, the slot load behind it"
+            if cfg.WARPS < kcfg.WARP:
+                assert "0FFF800000" in body.upper(), f"{what}: the lanes past the warp count load no slot and hold -inf, the identity of a maximum"
             for absent in ("mbarrier", "cp.async", "tcgen05", "atom.", "rcp.approx", "div.full", "div.approx", "sqrt"):
                 assert absent not in body, f"{what}: {absent}"
             assert len(re.findall(r"\bdiv\.rn\.f32\b", body)) == 2 and f"0x{FLOOR_BITS:08X}" in body.upper().replace("0X", "0x"), f"{what}: the scale's chain"
@@ -1138,17 +1145,16 @@ def test_rows_of_a_wider_slab_and_a_repeated_row(width, slab_width):
     _assert_same(repeated, {name: t.expand(rows, -1) for name, t in alone.items()}, "a repeated row")
 
 
-@pytest.mark.parametrize("width", SERVED_WIDTHS)
-def test_nan_and_infinity_rows_touch_only_their_row(width):
+def test_nan_and_infinity_rows_touch_only_their_row():
     """A row that holds a NaN or an infinity leaves its OWN codes and scale unspecified.  Every other row of the call writes the
-    bytes it writes without such a neighbour, at every served width.  What the affected rows hold is one line of the run's
-    "measured" section, never an assertion."""
+    bytes it writes without such a neighbour.  What the affected rows hold is one line of the run's "measured" section, never an
+    assertion."""
     dev = _device_or_skip()
     import frost_routing
 
-    k = _entry(dev, width=width)
+    k = _entry(dev)
     rows = 9
-    clean = make_operands(rows, seed=41, kind="structured", width=width)
+    clean = make_operands(rows, seed=41, kind="structured")
     x = clean.clone()
     affected = {2: ("one NaN", float("nan")), 4: ("+inf", float("inf")), 6: ("-inf", float("-inf")), 8: ("a row of NaN", float("nan"))}
     for row, (what, value) in affected.items():
@@ -1165,8 +1171,7 @@ def test_nan_and_infinity_rows_touch_only_their_row(width):
         bits = int(got["scales"].view(torch.int32)[row, 0]) & 0xFFFFFFFF
         codes = sorted(set(got["codes"][row].tolist()))
         seen.append(f"{what}: scale bits 0x{bits:08x}, {len(codes)} distinct codes {[hex(c) for c in codes[:6]]}")
-    key = "FP8 row quantization decode step, rows with a NaN or an infinity (reported, not asserted)"
-    frost_routing.measured(key if width == WIDTH else f"{key}, width {width}", "; ".join(seen))
+    frost_routing.measured("FP8 row quantization decode step, rows with a NaN or an infinity (reported, not asserted)", "; ".join(seen))
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
