@@ -1417,14 +1417,19 @@ def read_runtime_scale(pack, index: int, name: str = "attn_scale") -> float:
     return _checked_runtime_scalar(ctypes.c_float.from_address(ptr).value, name)
 
 
-# The largest |attn_scale| a runtime scale may carry: kernels fold attn_scale * log2(e) into an FP32 exponent multiplier.
-ATTN_SCALE_MAX = 2.0**127
+_LOG2E_F32 = ctypes.c_float(math.log2(math.e)).value
+
+
+def attn_scale_in_range(value: float) -> bool:
+    """Whether ``attn_scale`` and the FP32 exponent multiplier ``attn_scale * log2(e)`` the kernels fold are both finite."""
+    scale = ctypes.c_float(value).value
+    return math.isfinite(scale) and math.isfinite(ctypes.c_float(scale * _LOG2E_F32).value)
 
 
 def _checked_runtime_scalar(value: float, name: str) -> float:
     if name == "attn_scale":
-        if not (math.isfinite(value) and abs(value) <= ATTN_SCALE_MAX):
-            raise ValueError(f"cudnn.sdpa: attn_scale must be finite with |attn_scale| <= 2^127; got {value}")
+        if not attn_scale_in_range(value):
+            raise ValueError(f"cudnn.sdpa: attn_scale must keep attn_scale * log2(e) finite in FP32; got {value}")
     elif not (math.isfinite(value) and value > 0):
         raise ValueError(f"cudnn.sdpa: {name} must be positive and finite; got {value}")
     return value

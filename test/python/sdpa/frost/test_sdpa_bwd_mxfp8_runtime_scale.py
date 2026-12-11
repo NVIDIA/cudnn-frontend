@@ -120,7 +120,7 @@ def test_attn_scale_beyond_the_exponent_range_is_refused(scale):
     _require_d256_row()
     g, pack, ws, _, scale_t = _uniform_case(1.0, sf_qk=127)
     pack[scale_t] = torch.tensor([scale], dtype=torch.float32)
-    with pytest.raises(Exception, match=r"2\^127"):
+    with pytest.raises(Exception, match=r"log2\(e\)"):
         g.execute(pack, ws)
     try:
         static, *_ = mx100._build_graph(1, 1, 1, 128, 128, _D, scale=scale)
