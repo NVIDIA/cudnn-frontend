@@ -2987,6 +2987,78 @@ def test_swap_ab_decode_launches_with_pdl(tmp_path, monkeypatch, opt_out):
         assert not findings, f"page {page}:\n" + "\n".join(findings)
 
 
+_ONE_PLAN_PDL_PROBE = """
+import os
+os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "1"
+import re
+import sys
+import torch
+import cudnn
+import test_sdpa_fwd_bi as t
+
+engine, d, page = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+own = re.compile(re.escape(engine) + "(?![A-Za-z0-9_])")
+
+
+def one_plan(g, bi=True):
+    # Build one plan of the engine, split when one is offered (attention + ordered fixup), so the dump holds only its kernels.
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    g.check_support()
+    names = [(i, g.get_plan_name_at_index(i)) for i in range(len(g.plans))]
+    mine = [(i, name) for i, name in names if own.match(name)]
+    assert mine, [name for _, name in names]
+    plan = next((i for i, name in mine if "KV_CHUNK_SPLIT=1" in name), mine[0][0])
+    g.select_plan(plan)
+    g.build_plans()
+    return [plan]
+
+
+t._plans = one_plan
+dtype = torch.bfloat16
+segments = [(r, n - 1, n) for r, n in enumerate(t.LENGTHS)]
+run = t._dense(t._problem(dtype, d), segments, d, dtype, page=page)
+for plan in run.plans:
+    run.launch(plan)
+torch.cuda.synchronize()
+"""
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("opt_out", [False, True], ids=["pdl", "opt-out"])
+@pytest.mark.parametrize("engine, d", [("sdpa_fwd_sm100_bi", 128), ("sdpa_fwd_sm100_bi_quad", 64)], ids=["single-q", "quad"])
+def test_single_q_decode_launches_with_pdl(tmp_path, monkeypatch, engine, d, opt_out):
+    """The single-Q and quad BI decode placements launch every kernel with PDL, each waiting before its global reads;
+    ``CUDNN_FRONTEND_DISABLE_PDL`` launches them plain."""
+    if _SM not in (100, 103):
+        pytest.skip("the single-Q / quad BI placements are SM100 / SM103")
+    import pathlib
+    import re
+
+    from pdl_hazards import _bodies, dump_ptx, s1_violations, s3_violations
+
+    entry = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
+    if opt_out:
+        monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
+    else:
+        monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_PDL", raising=False)
+    here = pathlib.Path(__file__).resolve().parent
+    dump = dump_ptx(tmp_path, _ONE_PLAN_PDL_PROBE, engine, d, 16, paths=[here, here.parent.parent])
+    if opt_out:
+        assert not any(dump.launches.values()), dump.launches
+        return
+    assert dump.launches and all(dump.launches.values()), dump.launches
+    kernels = {name: lines for text in dump.ptx.values() for name, lines in _bodies(text) if name in set(entry.findall(text))}
+    assert kernels, sorted(dump.ptx)
+    unwaited = sorted(name for name, lines in kernels.items() if not any("griddepcontrol.wait" in ln for ln in lines))
+    assert not unwaited, unwaited
+    findings = [f"{fn}: {line}" for text in dump.ptx.values() for fn, line in s1_violations(text)]
+    findings += [f"{fn}: spins at {label}" for text in dump.ptx.values() for fn, label in s3_violations(text)]
+    assert not findings, "\n".join(findings)
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "case, split, early",
