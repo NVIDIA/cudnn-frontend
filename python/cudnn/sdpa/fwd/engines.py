@@ -855,6 +855,22 @@ def _sm90_d128_tile_mismatch(facts: "ga.SdpaGraphFacts", knobs: "SdpaFwdKnobs") 
     return decline(facts, pack_gqa=knobs.pack_gqa is True, split_kv=knobs.split_kv or 1)
 
 
+def _th_scales_follow_ragged_kv(facts):
+    """Ragged K / V with per-(token, KV head) scales: the kernel finds each sequence's scale rows at K's and V's token
+    origins, so each scale tensor must carry its port's ragged offset tensor in the same token units. Returns the decline
+    reason, or None."""
+    for port, scale in (("k", facts.kv_descale_k_t), ("v", facts.kv_descale_v_t)):
+        kv = getattr(facts, port + "_t")
+        kv_off, sf_off = getattr(kv, "ragged_offset", None), getattr(scale, "ragged_offset", None)
+        if (kv_off is None) != (sf_off is None) or (kv_off is not None and kv_off.get_uid() != sf_off.get_uid()):
+            return f"per-(token, KV head) descale_{port} over ragged K / V must carry {port.upper()}'s ragged offset tensor"
+        if kv_off is not None:
+            units = [int(t.get_ragged_offset_multiplier() or 1) / int(t.get_stride()[2]) for t in (kv, scale)]
+            if units[0] != units[1]:
+                return f"per-(token, KV head) descale_{port}'s ragged offset multiplier must address the same token rows as {port.upper()}'s"
+    return None
+
+
 def _has_kv_descale(facts: "ga.SdpaGraphFacts") -> bool:
     return facts.kv_descale_k_t is not None or facts.kv_descale_v_t is not None
 
@@ -3009,8 +3025,15 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if facts.has_epilogue_gate:
             return "descale_k / descale_v cannot be combined with the fused epilogue gate"
         if facts.kv_descale_token_head:
-            if (facts.thd and not facts.has_paged_kv) or facts.mixed_qkv_ragged or facts.seq_q_trim:
-                return "per-(token, KV head) descale_k / descale_v serve dense BSHD K / V with dense Q rows, or paged K / V"
+            ragged_kv = facts.thd and not facts.has_paged_kv
+            if facts.mixed_qkv_ragged or facts.seq_q_trim or (ragged_kv and facts.device_cc == (9, 0)):
+                return "per-(token, KV head) descale_k / descale_v serve dense BSHD K / V with dense Q rows, paged K / V, or (SM100 / SM103) ragged K / V"
+            if ragged_kv:
+                reason = _th_scales_follow_ragged_kv(facts)
+                if reason is not None:
+                    return reason
+                if not getattr(cudnn._pybind_module._SdpaThdBinder, "supports_ragged_kv_scale_th", False):
+                    return "per-(token, KV head) descale_k / descale_v over ragged K / V require the matching native cuDNN Frontend extension"
             if facts.shape_overrides:
                 return "per-(token, KV head) descale_k / descale_v bind at the graph's declared geometry (no shape / stride overrides)"
             if facts.device_cc not in ((9, 0), (10, 0), (10, 3)):

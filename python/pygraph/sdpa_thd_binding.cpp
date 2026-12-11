@@ -261,10 +261,13 @@ class SdpaThdBinder {
         page_size_ = paged_ ? integer(spec, "page_size") : 0;
         if (paged_ && page_size_ <= 0) invalid("page_size must be positive for a paged plan");
         // K / V side scales, bound per call: NVFP4 (K / V bind as packed bytes, two values each, plus E4M3 block
-        // scales) or per-(token, KV head) FP32 scales over FP8 K / V. The kernel addresses them through the page table.
+        // scales) or per-(token, KV head) FP32 scales over FP8 K / V. Paged: the kernel addresses them through the page
+        // table; ragged (per-key scales only): through K's and V's token origins.
         kv_pack_     = py::hasattr(spec, "nvfp4_kv") && py::cast<bool>(spec.attr("nvfp4_kv")) ? 2 : 1;
         side_scales_ = kv_pack_ == 2 || (py::hasattr(spec, "kv_scale_th") && py::cast<bool>(spec.attr("kv_scale_th")));
-        if (side_scales_ && (quantized_ || !paged_)) invalid("THD K/V side scales bind a half plan over paged K/V");
+        if (side_scales_ && (quantized_ || (!paged_ && kv_pack_ == 2)))
+            invalid(
+                "THD K/V side scales bind a half plan: NVFP4 over paged K/V, per-key scales over paged or ragged K/V");
         // The per-row key mask (padded (B, 1, S_q_max, W) int32 words), bound per call like the side scales.
         key_mask_ = py::hasattr(spec, "has_key_mask") && py::cast<bool>(spec.attr("has_key_mask"));
         if (key_mask_ && quantized_) invalid("a THD key mask binds a half plan");
@@ -1282,6 +1285,8 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_mixed_fp8_kv", [](py::object) { return true; })
         .def_prop_ro_static("supports_o_scale", [](py::object) { return true; })
         .def_prop_ro_static("supports_kv_side_scales", [](py::object) { return true; })
+        // Per-(token, KV head) scales over ragged (nonpaged THD) FP8 K / V.
+        .def_prop_ro_static("supports_ragged_kv_scale_th", [](py::object) { return true; })
         // The batch-invariant class's per-row key mask over THD queries, bound per call (``key_mask`` of execute).
         .def_prop_ro_static("supports_key_mask_thd", [](py::object) { return true; })
         .def_prop_ro_static("supports_native_d576_packed_split", [](py::object) { return true; })

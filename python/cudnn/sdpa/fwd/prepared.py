@@ -714,7 +714,9 @@ class KvBlockScales:
         for t in (sf_k, sf_v):
             dims, st = [int(d) for d in t.get_dim()], [int(x) for x in t.get_stride()]
             self._strides.append((st[0], st[2], st[1]))
-            self._spans.append(itemsize * (1 + sum((d - 1) * x for d, x in zip(dims, st))))
+            # Ragged per-key scales sit at K's / V's token origins (device data, like K / V themselves): no declared span.
+            ragged = getattr(t, "ragged_offset", None) is not None
+            self._spans.append(0 if ragged else itemsize * (1 + sum((d - 1) * x for d, x in zip(dims, st))))
         self._index = None
 
     def prepare(self, index_of) -> None:
