@@ -78,6 +78,11 @@ class CfgD256DecodeBI(CfgD256Decode):
     KEY_MASK: int = 0
     # Pages of 1 / 2 / 4 keys: warps behind the TMA warp that gather K / V rows through the page table (gather.py). 0 = none.
     GATHER_WARPS: int = 0
+    # Absolute chunks per split CTA (prototype: CUDNN_FE_BI_CPC_PROTO).
+    BI_CPC: int = 1
+    # Persistent split (prototype: CUDNN_FE_BI_PERSIST_PROTO = the CTA count; 0 = the direct grid).
+    BI_PERSIST: int = 0
+    BI_PERSIST_CTAS: int = 0
 
 
 # Gather warps for the batch-invariant decode over pages smaller than one 8-row TMA box.
@@ -140,7 +145,22 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
     if head_dim not in (128, 256) or params.decode_q_tile != 16 or not params.paged_kv or getattr(params, "decode_live_columns", 0) not in (8, 16):
         raise ValueError("swap-AB batch-invariant: the D128 envelope or D256, 16-row tile, 8 or 16 live columns over paged K/V")
     gather = _BI_GATHER_WARPS if int(params.page_size) in BI_GATHER_PAGES else 0
-    return dict(BI_CHUNK_TILES=chunk_tiles(head_dim), BI_THRESHOLD=rescale_threshold(params.dtype_qkv), KEY_MASK=int(params.key_mask), GATHER_WARPS=gather)
+    import os
+
+    # A sliding window empties a unit's leading chunks, which a multi-chunk CTA would not store: one chunk per CTA there.
+    cpc = int(os.environ.get("CUDNN_FE_BI_CPC_PROTO", "1")) if params.window_left is None else 1
+    # The persistent walk: a split launch, one token unit (decode / MTP), no window, no gather body, no key mask.
+    ctas = int(os.environ.get("CUDNN_FE_BI_PERSIST_PROTO", "0"))
+    persist = ctas > 0 and params.split_kv > 1 and params.window_left is None and not gather and not params.key_mask
+    return dict(
+        BI_CHUNK_TILES=chunk_tiles(head_dim),
+        BI_THRESHOLD=rescale_threshold(params.dtype_qkv),
+        KEY_MASK=int(params.key_mask),
+        GATHER_WARPS=gather,
+        BI_CPC=1 if persist else cpc,
+        BI_PERSIST=int(persist),
+        BI_PERSIST_CTAS=ctas if persist else 0,
+    )
 
 
 def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D256_DECODE_Q_TILES) -> Tuple[CfgD256Decode, TmaIters]:
