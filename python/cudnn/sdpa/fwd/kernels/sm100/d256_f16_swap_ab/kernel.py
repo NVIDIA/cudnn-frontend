@@ -1838,8 +1838,8 @@ def _kernel(
                     bars.mb_p_full[p].init()
                     bars.mb_bmm2_done[p].init()
                 bars.mb_tmem_dealloc.init()
-            if cutlass.const_expr(BI_PERSIST):
-                bars.mb_q_empty.init()
+                if cutlass.const_expr(BI_PERSIST):
+                    bars.mb_q_empty.init()
 
         if cutlass.const_expr(Q_BOX_ROWS < N_Q):
             # Zero the Q^T tail rows the TMA box does not cover (a head group that

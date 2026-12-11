@@ -524,6 +524,41 @@ def test_bi_swap_persistent_walk_placement(batch):
         assert plans[0][1].kv_chunk_split == 2, plans[:2]
     for kw in (dict(page_size=1), dict(window_left=1024)):
         assert not any(k.kv_chunk_split == 2 for _, k in _bi_plans(b=batch, h_q=4 * hk, h_kv=hk, d_qk=128, d_v=128, s_kv=32768, device_cc=(10, 0), **kw)), kw
+    # A top-left causal Q1 row reaches only key 0: one chunk, so the walk keeps its place behind the fused plan.
+    top_left = [
+        k
+        for name, k in _bi_plans(b=batch, h_q=4 * hk, h_kv=hk, d_qk=128, d_v=128, s_kv=32768, device_cc=(10, 0), bottom_right=False)
+        if name == "sdpa_fwd_sm100_bi_swap"
+    ]
+    assert top_left[0].kv_chunk_split != 2, top_left[:2]
+
+
+@pytest.mark.parametrize("s_kv, admitted", [(128, False), (512, False), (513, True), (1024, True)])
+def test_bi_swap_persistent_walk_pin_needs_a_split_launch(s_kv, admitted):
+    """A pinned KV_CHUNK_SPLIT=2 is admitted exactly where the swap-AB configuration builds it: two chunks or more."""
+    from cudnn import data_type
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import batch_invariant as swap
+
+    facts = ga.SdpaGraphFacts(
+        b=1,
+        h_q=32,
+        h_kv=8,
+        s_q=1,
+        s_kv=s_kv,
+        d_qk=128,
+        d_v=128,
+        dtype=data_type.BFLOAT16,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        batch_invariant=True,
+        device_sm_count=B200_SMS,
+        device_cc=(10, 0),
+    )
+    knobs = SdpaFwdKnobs(kv_chunk_split=2, pack_gqa=True)
+    assert (swap.mismatch(facts, knobs) is None) == admitted, swap.mismatch(facts, knobs)
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])

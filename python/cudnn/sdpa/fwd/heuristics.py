@@ -4931,7 +4931,9 @@ def _recommend_batch_invariant(kind, facts, offered):
         modes = [1 if split else 0 for split in splits]
         if 1 in modes and spec.name == _sm100_bi_swap.NAME and _sm100_bi_swap.persistent_domain(facts):
             # Where the one-chunk-per-CTA split already leads, its envelope grid fits the SMs and the walk follows it.
-            persist_leads = not splits[0] and units <= BI_PERSIST_LEAD_UNITS_PER_SM * sms and chunks >= BI_PERSIST_LEAD_MIN_CHUNKS
+            # A top-left causal row reaches only its first chunks, so the walk would add partials without shortening it.
+            reachable = _sm100_bi_swap.reachable_chunks(facts)
+            persist_leads = not splits[0] and units <= BI_PERSIST_LEAD_UNITS_PER_SM * sms and reachable >= BI_PERSIST_LEAD_MIN_CHUNKS
             modes = [2] + modes if persist_leads else [m for mode in modes for m in ((1, 2) if mode == 1 else (mode,))]
         # The SM100 D128 single-Q body leads a query shorter than its tile unpacked when the unpacked grid (one unit per
         # query head) still fits the SMs: packing then only removes CTAs.

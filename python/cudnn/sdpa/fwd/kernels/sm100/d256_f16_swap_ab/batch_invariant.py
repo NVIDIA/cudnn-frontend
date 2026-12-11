@@ -34,9 +34,18 @@ PERSIST_CTAS_PER_SM = 4
 
 
 def persistent_domain(facts) -> bool:
-    """Whether the persistent live-chunk walk (KV_CHUNK_SPLIT=2) serves the graph: its fixed grid comes from the SM
-    count, and its in-kernel walk has no window, key-mask or warp-gathered page form."""
-    return bool(facts.device_sm_count) and facts.window_left is None and not facts.has_key_mask and not _class.warp_gathered(facts)
+    """Whether the persistent live-chunk walk (KV_CHUNK_SPLIT=2) serves the graph: a split launch (at least two chunks),
+    a fixed grid from the SM count, and an in-kernel walk with no window, key-mask or warp-gathered page form."""
+    return bool(facts.device_sm_count) and chunk_count(facts) > 1 and facts.window_left is None and not facts.has_key_mask and not _class.warp_gathered(facts)
+
+
+def reachable_chunks(facts) -> int:
+    """The chunks a row can reach: a top-left causal band bounds every row's keys by S_q plus its right bound."""
+    chunks = chunk_count(facts)
+    if (facts.causal or facts.right_band_widening) and not facts.bottom_right:
+        keys = facts.s_q + (facts.right_bound if facts.right_band_widening else 0)
+        chunks = min(chunks, max(1, -(-keys // (_class.chunk_tiles(facts.d_qk) * _class.TILE_KEYS))))
+    return chunks
 
 
 def _live_rows(facts, knobs) -> int:
@@ -82,7 +91,7 @@ def mismatch(facts, knobs):
             return "the batch-invariant swap-AB placement runs one-CTA units on the direct grid"
         if knobs.kv_chunk_split:
             if knobs.kv_chunk_split == 2 and not persistent_domain(facts):
-                return "KV_CHUNK_SPLIT=2 (the persistent walk) serves an unwindowed, unmasked graph over TMA-loaded pages on a known SM count"
+                return "KV_CHUNK_SPLIT=2 (the persistent walk) serves a split, unwindowed, unmasked graph over TMA-loaded pages on a known SM count"
             if knobs.split_kv not in (None, chunk_count(facts)):
                 return "KV_CHUNK_SPLIT runs one CTA per absolute 512-key chunk; SPLIT_KV is that count, never tuned"
         elif (knobs.split_kv or 1) != 1:
