@@ -43,7 +43,7 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cudnn.frost.device import build_target, device_context
 from cudnn.frost.tile_dsl.consume import consume_then_arrive, consume_then_arrive_on_peer, release_zero
 
-from .epilogue import get_unary_epilogue_op
+from .epilogue import _full_like, get_unary_epilogue_op
 from .sm100_common import _select_epi_datapath, _c_smem_swizzle, _to_tensor_map_swizzle, _mma_kind_for_dtype
 from ..tile_config import ConvTileConfig, _get_config
 
@@ -104,6 +104,8 @@ def _kernel(
     epilogue_op: cutlass.Constexpr,
     padded_plane_flags,
     release_arg: cutlass.Int32,
+    # Optional FP32 scale on the accumulator (cuDNN's alpha); None compiles no scaling.
+    alpha,
 ) -> None:
     """Implicit-GEMM fprop kernel: TMA load + tcgen05 MMA + TMA store."""
 
@@ -793,6 +795,9 @@ def _kernel(
                             if (flag_word & cutlass.Uint32(1 << element)) != 0:
                                 corrected[element] = cutlass.Float32(float("nan"))
                         t2r_rmem = corrected[0:32]
+                    if cutlass.const_expr(alpha is not None):
+                        # epilogue_op(alpha * acc): the scale comes before the activation.
+                        t2r_rmem = t2r_rmem * _full_like(t2r_rmem, alpha)
                     t2r_rmem = epilogue_op(t2r_rmem)
 
                     # RMEM -> SMEM. Every datapath writes its contiguous per-lane
@@ -1351,8 +1356,13 @@ class _FpropKernel:
         dilation_dhw: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
         epilogue_op: cutlass.Constexpr = lambda x: x,
         padded_plane_flags=None,
+        alpha=None,
     ):
-        """Materialise kernel arguments from setup attrs and launch the device kernel."""
+        """Materialise kernel arguments from setup attrs and launch the device kernel.
+
+        ``alpha`` is an optional runtime FP32 scale on the accumulator, applied
+        before ``epilogue_op``. Leaving it ``None`` compiles the unscaled kernel.
+        """
         p = self._setup
         # Derive the integer mma/stage/byte config.
         p._setup_conv_input_attrs(a, b, c)
@@ -1520,6 +1530,7 @@ class _FpropKernel:
             epilogue_op,
             padded_plane_flags,
             cutlass.Int32(0),
+            alpha,
         ).launch(
             grid=grid,
             block=[p.threads_per_cta, 1, 1],
