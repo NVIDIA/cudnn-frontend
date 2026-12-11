@@ -11,9 +11,14 @@ pick (``be``) and the FROST plan ``plan`` that the default dispatch runs (``fr``
 - cells of the studies behind ``placement_table`` entries the nightly does not reach, up to eight per entry around its
   threshold, kept only where the fixture's head still runs the FROST plan the study timed.
 
+Every cell records its provenance: ``backend``, the cuDNN version the backend leg ``be`` was timed on, and ``fe``, the
+frontend commit whose default FROST plan ``fr`` prices. A cell without them is refused: a timing is only evidence for the
+backend it was taken on (a newer backend can make a FROST lead stale).
+
 For each cell the test asks the family's ``propose`` which leg runs first and prices it: regret = t(leg) / min(be, fr).
 
-Bounds, per class (board, or study and compute capability, x direction x phase x KV layout): geomean regret <=
+Bounds, per class (board, or study and compute capability, x direction x phase x KV layout x backend tier, where the tier
+is the oldest supported backend ``OLDEST_BACKEND`` or a newer one, so a rule must hold on each): geomean regret <=
 ``CLASS_GEOMEAN_BOUND`` (``STUDY_CLASS_GEOMEAN_BOUND`` for study classes), and every cell <= max(``CELL_BOUND``, the regret of the recorded default ``dflt``: the nightly's
 measured leg, or for a study cell the fixture head's verdict). The second term admits open gaps without naming a plan for
 them; any choice at least that good passes, including fixing the gap.
@@ -30,6 +35,7 @@ import gzip
 import json
 import math
 import os
+import re
 from collections import defaultdict
 from types import SimpleNamespace
 
@@ -47,6 +53,9 @@ STUDY_CLASS_GEOMEAN_BOUND = 1.10  # study cells cluster at their entry's thresho
 CELL_BOUND = 1.25
 STALE_BOUND = 0.02  # fraction of cells whose FROST plan may have moved before the fixture must be regenerated
 L0_STRIDE = 20  # L0 runs every 20th cell of each class (at least one per class); L1 runs them all
+OLDEST_BACKEND = (9, 24)  # the oldest cuDNN placement serves (the vLLM / SGLang default); its cells form their own tier
+_BACKEND_RE = re.compile(r"^9\.\d+(\.\d+){0,2}(\.dev\d+)?$")
+_FE_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _SIG = (
     ("SPLIT_KV", "split_kv"),
     ("TILE_M", "tile_m"),
@@ -122,7 +131,13 @@ def cell_class(cell):
         phase += "_mxfp8" if f.get("is_mxfp8") else "_fp8"
     layout = "paged" if f.get("has_paged_kv") else "thd" if f.get("thd") else "dense"
     board = cell["board"] if cell["board"] != "study" else "study_cc{}{}".format(*f["device_cc"])
-    return (board, cell["dir"], phase, layout)
+    return (board, cell["dir"], phase, layout, backend_tier(cell))
+
+
+def backend_tier(cell):
+    """``be<=9.24`` for a cell timed on the oldest supported backend, ``be>9.24`` for a newer one."""
+    oldest = "{}.{}".format(*OLDEST_BACKEND)
+    return f"be<={oldest}" if tuple(int(x) for x in cell["backend"].split(".")[:2]) <= OLDEST_BACKEND else f"be>{oldest}"
 
 
 def _geomean(xs):
@@ -181,8 +196,12 @@ def _pooled(selected, report):
 def _check(level):
     selected = _selected(level)
     report = score(selected)
-    rows = [f"{str(k):<38} {g:8.4f} {w:7.3f} {len(s):6d}" for k, (g, w, _, s) in report.items()]
-    print("\n".join([f"{'class':<38} {'geomean':>8} {'worst':>7} {'stale':>6}"] + rows))
+    rows = [f"{str(k):<52} {g:8.4f} {w:7.3f} {len(s):6d}" for k, (g, w, _, s) in report.items()]
+    print("\n".join([f"{'class':<52} {'geomean':>8} {'worst':>7} {'stale':>6}"] + rows))
+    tiers = defaultdict(set)
+    for k in report:
+        tiers[k[:-1]].add(k[-1])
+    print(f"classes timed on one backend tier only: {sum(len(t) == 1 for t in tiers.values())} of {len(tiers)}")
     stale = [s for (_, _, _, ss) in report.values() for s in ss]
     n_cells = sum(map(len, selected.values()))
     assert len(stale) <= STALE_BOUND * n_cells, (
@@ -217,6 +236,9 @@ def test_fixture_is_well_formed():
     for cell in data["cells"]:
         assert cell["dir"] in ("fwd", "bwd") and cell["dflt"] in ("frost", "backend")
         assert min(cell["be"], cell["fr"]) == 1 and cell["plan"]
+        assert _BACKEND_RE.match(cell.get("backend") or "") and _FE_RE.match(
+            cell.get("fe") or ""
+        ), f"cell without its provenance (backend version, frontend commit): {_shape(cell)}"
         if cell["board"] == "study":
             assert cell["study"] in data["meta"]["studies"]
         else:
@@ -224,6 +246,14 @@ def test_fixture_is_well_formed():
         pools = cell["facts"].get("paged_pool_counts")
         if pools:
             assert [cell["facts"]["k_t"][0][0], cell["facts"]["v_t"][0][0]] == pools
+
+
+@pytest.mark.L0
+def test_backend_tier_splits_at_the_oldest_supported_backend():
+    tier = lambda v: backend_tier({"backend": v})
+    assert tier("9.24.0.43") == tier("9.24") == tier("9.23.1") != tier("9.25.1.1") == tier("9.30.0.21")
+    assert tier("9.9.0") == tier("9.24.1.1")  # numeric, not lexical
+    assert cell_class(dict(_fixture()["cells"][0], backend="9.24.0.43")) != cell_class(dict(_fixture()["cells"][0], backend="9.29.0.40"))
 
 
 @pytest.mark.L0

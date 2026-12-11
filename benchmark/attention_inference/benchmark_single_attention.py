@@ -35,12 +35,18 @@ here comparable to a training row.
 
 All setup (plans, page tables, workspace) happens outside the timed region —
 this measures per-step kernel cost, not host planning or launch overhead.
+The cuDNN legs report those host costs on a separate ``META,{json}`` line:
+``host_build_ms`` (build the same graph again in the warm process, through
+``build_plans``) and ``host_exec_us`` (median wall time of one ``execute``
+call issued on an idle GPU), plus the backend and CuTe DSL versions.
 """
 
 import argparse
+import json
 import math
 import os
 import sys
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from statistics import median
@@ -169,6 +175,45 @@ def time_fn(fn, num_warmup, num_iters) -> float:
         times.append(sum(it.device_time_total for it in matched) / 1000.0)
     times.sort()
     return times[len(times) // 2]
+
+
+HOST = {}  # host-side costs of the cuDNN legs, printed on the META line
+
+
+def timed_build(build):
+    """Run ``build()`` (graph construction through ``build_plans``) twice and keep the first result: the second, warm
+    build is what a process pays for a new graph once its engines are compiled and cached."""
+    built = build()
+    t0 = time.perf_counter()
+    build()
+    HOST["host_build_ms"] = round((time.perf_counter() - t0) * 1e3, 4)
+    return built
+
+
+def time_host_execute(fn, num_calls=50) -> float:
+    """Median wall microseconds of one ``fn()`` call issued on an idle GPU: the host cost of an execute, plus any wait
+    the call itself makes on the device."""
+    samples = []
+    for _ in range(num_calls):
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        fn()
+        samples.append(time.perf_counter() - t0)
+    torch.cuda.synchronize()
+    return median(samples) * 1e6
+
+
+def _versions():
+    import importlib.metadata
+
+    import cudnn
+
+    out = {"cudnn_backend_version": cudnn.backend_version_string()}
+    try:
+        out["dsl_version"] = importlib.metadata.version("nvidia-cutlass-dsl")
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    return out
 
 
 def time_graph_replay(fn, num_warmup, num_iters, calls_per_replay) -> float:
@@ -304,77 +349,81 @@ def setup_cudnn(args, dtype, oss=False, auto=False):
     # layout from the backends it is compared against.
     q_gpu = (torch.randn(b, sq, hq, dqk, device="cuda", dtype=dtype) * 0.1).transpose(1, 2)
     o_gpu = torch.empty(b, sq, hq, dvo, device="cuda", dtype=dtype).transpose(1, 2)
-    graph = cudnn.pygraph(
-        io_data_type=cudnn.data_type.BFLOAT16 if dtype == torch.bfloat16 else cudnn.data_type.HALF,
-        intermediate_data_type=cudnn.data_type.FLOAT,
-        compute_data_type=cudnn.data_type.FLOAT,
-    )
-    q = graph.tensor_like(q_gpu)
-    paged_pack, bind_o = {}, None
-    if args.kv_layout == "paged":
+    paged = args.kv_layout == "paged"
+    if paged:
         q_lens, kv_lens = request_lens(args)
-        k_pool, v_pool, table = _paged_pool(args, kv_lens, lambda shape: torch.randn(*shape, device="cuda", dtype=dtype) * 0.1)
-        k, v, paged_kwargs, paged_pack, bind_o, q_off = _cudnn_paged_inputs(graph, args, q_lens, kv_lens, k_pool, v_pool, table)
-        if q_off is not None:
-            q.set_ragged_offset(q_off)
-        k_gpu, v_gpu = k_pool, v_pool
+        k_gpu, v_gpu, table = _paged_pool(args, kv_lens, lambda shape: torch.randn(*shape, device="cuda", dtype=dtype) * 0.1)
+    elif args.kind == "mla_absorbed":
+        # Single shared record: K = full record, V = leading d_vo of the same
+        # storage. hkv is expected to be 1 here.
+        rec = (torch.randn(b, skv, hkv, dqk, device="cuda", dtype=dtype) * 0.1).transpose(1, 2)
+        k_gpu = rec
+        v_gpu = rec[..., :dvo]
     else:
-        if args.kind == "mla_absorbed":
-            # Single shared record: K = full record, V = leading d_vo of the same
-            # storage. hkv is expected to be 1 here.
-            rec = (torch.randn(b, skv, hkv, dqk, device="cuda", dtype=dtype) * 0.1).transpose(1, 2)
-            k_gpu = rec
-            v_gpu = rec[..., :dvo]
-        else:
-            k_gpu = (torch.randn(b, skv, hkv, dqk, device="cuda", dtype=dtype) * 0.1).transpose(1, 2)
-            v_gpu = (torch.randn(b, skv, hkv, dvo, device="cuda", dtype=dtype) * 0.1).transpose(1, 2)
-        k = graph.tensor_like(k_gpu)
-        v = graph.tensor_like(v_gpu)
-        paged_kwargs = {}
+        k_gpu = (torch.randn(b, skv, hkv, dqk, device="cuda", dtype=dtype) * 0.1).transpose(1, 2)
+        v_gpu = (torch.randn(b, skv, hkv, dvo, device="cuda", dtype=dtype) * 0.1).transpose(1, 2)
+    sink_gpu = torch.randn(1, hq, 1, 1, device="cuda", dtype=torch.float32) if args.has_sink else None
 
-    sdpa_kwargs = dict(name="sdpa", q=q, k=k, v=v, generate_stats=False, attn_scale=args.sm_scale, **paged_kwargs)
-    sink_gpu = None
-    if args.has_sink:
-        sink_gpu = torch.randn(1, hq, 1, 1, device="cuda", dtype=torch.float32)
-        sdpa_kwargs["sink_token"] = graph.tensor_like(sink_gpu)
-    if args.phase == "context":
-        if args.causal:
-            sdpa_kwargs["diagonal_band_right_bound"] = 0
-            # Chunked prefill (s_q < s_kv): the new chunk sits at the end of
-            # the sequence, so the causal diagonal anchors bottom-right.
-            top_left = attn_mask(args.phase, True, sq, skv, args.sliding_window_size) == "top_left"
-            sdpa_kwargs["diagonal_alignment"] = cudnn.diagonal_alignment.TOP_LEFT if top_left else cudnn.diagonal_alignment.BOTTOM_RIGHT
-        if args.sliding_window_size:
-            sdpa_kwargs["diagonal_band_left_bound"] = args.sliding_window_size
-    else:
-        # generation: q rows sit at the end of the kv sequence
-        if sq > 1:
-            sdpa_kwargs["diagonal_band_right_bound"] = 0
-            sdpa_kwargs["diagonal_alignment"] = cudnn.diagonal_alignment.BOTTOM_RIGHT
-        if args.sliding_window_size:
-            sdpa_kwargs["diagonal_band_left_bound"] = args.sliding_window_size
-            if sq == 1:
+    def build():
+        graph = cudnn.pygraph(
+            io_data_type=cudnn.data_type.BFLOAT16 if dtype == torch.bfloat16 else cudnn.data_type.HALF,
+            intermediate_data_type=cudnn.data_type.FLOAT,
+            compute_data_type=cudnn.data_type.FLOAT,
+        )
+        q = graph.tensor_like(q_gpu)
+        paged_pack, bind_o = {}, None
+        if paged:
+            k, v, paged_kwargs, paged_pack, bind_o, q_off = _cudnn_paged_inputs(graph, args, q_lens, kv_lens, k_gpu, v_gpu, table)
+            if q_off is not None:
+                q.set_ragged_offset(q_off)
+        else:
+            k = graph.tensor_like(k_gpu)
+            v = graph.tensor_like(v_gpu)
+            paged_kwargs = {}
+
+        sdpa_kwargs = dict(name="sdpa", q=q, k=k, v=v, generate_stats=False, attn_scale=args.sm_scale, **paged_kwargs)
+        if sink_gpu is not None:
+            sdpa_kwargs["sink_token"] = graph.tensor_like(sink_gpu)
+        if args.phase == "context":
+            if args.causal:
+                sdpa_kwargs["diagonal_band_right_bound"] = 0
+                # Chunked prefill (s_q < s_kv): the new chunk sits at the end of
+                # the sequence, so the causal diagonal anchors bottom-right.
+                top_left = attn_mask(args.phase, True, sq, skv, args.sliding_window_size) == "top_left"
+                sdpa_kwargs["diagonal_alignment"] = cudnn.diagonal_alignment.TOP_LEFT if top_left else cudnn.diagonal_alignment.BOTTOM_RIGHT
+            if args.sliding_window_size:
+                sdpa_kwargs["diagonal_band_left_bound"] = args.sliding_window_size
+        else:
+            # generation: q rows sit at the end of the kv sequence
+            if sq > 1:
                 sdpa_kwargs["diagonal_band_right_bound"] = 0
                 sdpa_kwargs["diagonal_alignment"] = cudnn.diagonal_alignment.BOTTOM_RIGHT
+            if args.sliding_window_size:
+                sdpa_kwargs["diagonal_band_left_bound"] = args.sliding_window_size
+                if sq == 1:
+                    sdpa_kwargs["diagonal_band_right_bound"] = 0
+                    sdpa_kwargs["diagonal_alignment"] = cudnn.diagonal_alignment.BOTTOM_RIGHT
 
-    o, _ = graph.sdpa(**sdpa_kwargs)
-    o.set_output(True).set_dim(o_gpu.size()).set_stride(o_gpu.stride())
-    if bind_o is not None:
-        bind_o(o)
+        o, _ = graph.sdpa(**sdpa_kwargs)
+        o.set_output(True).set_dim(o_gpu.size()).set_stride(o_gpu.stride())
+        if bind_o is not None:
+            bind_o(o)
 
-    graph.validate()
-    graph.build_operation_graph()
-    modes = [cudnn.heur_mode.OPENSOURCE] if oss else [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
-    if not (oss or auto):
-        _deselect_frost_sdpa(graph)
-    graph.create_execution_plans(modes)
-    graph.check_support()
-    graph.build_plans()
+        graph.validate()
+        graph.build_operation_graph()
+        modes = [cudnn.heur_mode.OPENSOURCE] if oss else [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
+        if not (oss or auto):
+            _deselect_frost_sdpa(graph)
+        graph.create_execution_plans(modes)
+        graph.check_support()
+        graph.build_plans()
+        variant_pack = {q: q_gpu, k: k_gpu, v: v_gpu, o: o_gpu, **paged_pack}
+        if sink_gpu is not None:
+            variant_pack[sdpa_kwargs["sink_token"]] = sink_gpu
+        return graph, variant_pack
 
+    graph, variant_pack = timed_build(build)
     workspace = torch.empty(graph.get_workspace_size(), device="cuda", dtype=torch.uint8)
-    variant_pack = {q: q_gpu, k: k_gpu, v: v_gpu, o: o_gpu, **paged_pack}
-    if sink_gpu is not None:
-        variant_pack[sdpa_kwargs["sink_token"]] = sink_gpu
     handle = cudnn.create_handle()
     cudnn.set_stream(handle, torch.cuda.current_stream().cuda_stream)
 
@@ -471,70 +520,74 @@ def setup_cudnn_fp8(args, cudnn, oss=False, auto=False):
     amax_o_gpu = torch.empty(1, 1, 1, 1, device="cuda", dtype=torch.float32)
     ones = {n: torch.ones(1, 1, 1, 1, device="cuda", dtype=torch.float32) for n in ("dq", "dk", "dv", "ds", "ss", "so")}
 
-    graph = cudnn.pygraph(io_data_type=cudnn.data_type.FP8_E4M3, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
-    q = graph.tensor_like(q_gpu)
-    paged_kwargs, paged_pack, bind_o = {}, {}, None
-    if paged:
-        k, v, paged_kwargs, paged_pack, bind_o, q_off = _cudnn_paged_inputs(graph, args, q_lens, kv_lens, k_gpu, v_gpu, table)
-        if q_off is not None:
-            q.set_ragged_offset(q_off)
-    else:
-        k, v = graph.tensor_like(k_gpu), graph.tensor_like(v_gpu)
-    scalars = {n: graph.tensor_like(t) for n, t in ones.items()}
-    kwargs = dict(
-        q=q,
-        k=k,
-        v=v,
-        descale_q=scalars["dq"],
-        descale_k=scalars["dk"],
-        descale_v=scalars["dv"],
-        descale_s=scalars["ds"],
-        scale_s=scalars["ss"],
-        scale_o=scalars["so"],
-        generate_stats=False,
-        attn_scale=args.sm_scale,
-        name="sdpa_fp8",
-        **paged_kwargs,
-    )
-    sink_gpu = None
-    if args.has_sink:
-        sink_gpu = torch.randn(1, hq, 1, 1, device="cuda", dtype=torch.float32)
-        kwargs["sink_token"] = graph.tensor_like(sink_gpu)
-    if args.phase == "generation" and sq > 1:
-        kwargs["use_causal_mask_bottom_right"] = True
-    elif args.phase == "context" and args.causal:
-        if sq == skv:
-            kwargs["use_causal_mask"] = True
-        else:
-            kwargs["use_causal_mask_bottom_right"] = True
-    if args.sliding_window_size:
-        kwargs["sliding_window"] = args.sliding_window_size
-        if args.phase == "generation" and sq == 1:
-            # anchor the window to the END of the cache, mirroring the bf16
-            # path — top-left anchoring would window the wrong tokens
-            kwargs["use_causal_mask_bottom_right"] = True
-    ret = graph.sdpa_fp8(**kwargs)
-    # Amax_S stays virtual: nothing consumes it, and the FROST fp8 engines decline a graph that requests it (#1684).
-    o, amax_o = ret[0], ret[3]
-    o.set_output(True).set_dim(o_gpu.size()).set_stride(o_gpu.stride())
-    if bind_o is not None:
-        bind_o(o)
-    amax_o.set_output(True).set_dim([1, 1, 1, 1]).set_stride([1, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+    sink_gpu = torch.randn(1, hq, 1, 1, device="cuda", dtype=torch.float32) if args.has_sink else None
 
-    graph.validate()
-    graph.build_operation_graph()
-    modes = [cudnn.heur_mode.OPENSOURCE] if oss else [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
-    if not (oss or auto):
-        _deselect_frost_sdpa(graph)
-    graph.create_execution_plans(modes)
-    graph.check_support()
-    graph.build_plans()
+    def build():
+        graph = cudnn.pygraph(io_data_type=cudnn.data_type.FP8_E4M3, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+        q = graph.tensor_like(q_gpu)
+        paged_kwargs, paged_pack, bind_o = {}, {}, None
+        if paged:
+            k, v, paged_kwargs, paged_pack, bind_o, q_off = _cudnn_paged_inputs(graph, args, q_lens, kv_lens, k_gpu, v_gpu, table)
+            if q_off is not None:
+                q.set_ragged_offset(q_off)
+        else:
+            k, v = graph.tensor_like(k_gpu), graph.tensor_like(v_gpu)
+        scalars = {n: graph.tensor_like(t) for n, t in ones.items()}
+        kwargs = dict(
+            q=q,
+            k=k,
+            v=v,
+            descale_q=scalars["dq"],
+            descale_k=scalars["dk"],
+            descale_v=scalars["dv"],
+            descale_s=scalars["ds"],
+            scale_s=scalars["ss"],
+            scale_o=scalars["so"],
+            generate_stats=False,
+            attn_scale=args.sm_scale,
+            name="sdpa_fp8",
+            **paged_kwargs,
+        )
+        if sink_gpu is not None:
+            kwargs["sink_token"] = graph.tensor_like(sink_gpu)
+        if args.phase == "generation" and sq > 1:
+            kwargs["use_causal_mask_bottom_right"] = True
+        elif args.phase == "context" and args.causal:
+            if sq == skv:
+                kwargs["use_causal_mask"] = True
+            else:
+                kwargs["use_causal_mask_bottom_right"] = True
+        if args.sliding_window_size:
+            kwargs["sliding_window"] = args.sliding_window_size
+            if args.phase == "generation" and sq == 1:
+                # anchor the window to the END of the cache, mirroring the bf16
+                # path — top-left anchoring would window the wrong tokens
+                kwargs["use_causal_mask_bottom_right"] = True
+        ret = graph.sdpa_fp8(**kwargs)
+        # Amax_S stays virtual: nothing consumes it, and the FROST fp8 engines decline a graph that requests it (#1684).
+        o, amax_o = ret[0], ret[3]
+        o.set_output(True).set_dim(o_gpu.size()).set_stride(o_gpu.stride())
+        if bind_o is not None:
+            bind_o(o)
+        amax_o.set_output(True).set_dim([1, 1, 1, 1]).set_stride([1, 1, 1, 1]).set_data_type(cudnn.data_type.FLOAT)
+
+        graph.validate()
+        graph.build_operation_graph()
+        modes = [cudnn.heur_mode.OPENSOURCE] if oss else [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
+        if not (oss or auto):
+            _deselect_frost_sdpa(graph)
+        graph.create_execution_plans(modes)
+        graph.check_support()
+        graph.build_plans()
+        variant_pack = {q: q_gpu, k: k_gpu, v: v_gpu, o: o_gpu, amax_o: amax_o_gpu, **paged_pack}
+        if sink_gpu is not None:
+            variant_pack[kwargs["sink_token"]] = sink_gpu
+        for n in ones:
+            variant_pack[scalars[n]] = ones[n]
+        return graph, variant_pack
+
+    graph, variant_pack = timed_build(build)
     workspace = torch.empty(graph.get_workspace_size(), device="cuda", dtype=torch.uint8)
-    variant_pack = {q: q_gpu, k: k_gpu, v: v_gpu, o: o_gpu, amax_o: amax_o_gpu, **paged_pack}
-    if sink_gpu is not None:
-        variant_pack[kwargs["sink_token"]] = sink_gpu
-    for n in ones:
-        variant_pack[scalars[n]] = ones[n]
     handle = cudnn.create_handle()
     cudnn.set_stream(handle, torch.cuda.current_stream().cuda_stream)
 
@@ -1089,6 +1142,9 @@ def main():
             detail += f" [graph-replay x{args.graph_replay}]"
         else:
             ms = time_fn(fn, args.num_warmup_iterations, args.num_iterations)
+        if cudnn_leg:
+            HOST["host_exec_us"] = round(time_host_execute(fn), 3)
+            HOST.update(_versions())
 
     # FLOPs and bytes per request, at each request's own lengths.
     mask = attn_mask(args.phase, args.causal, args.q_tokens, args.kv_len, args.sliding_window_size)
@@ -1114,6 +1170,8 @@ def main():
     peak = get_peak_bw_gbps()
     sol = f"{gbps / peak * 100.0:.4f}" if peak else ""
 
+    if HOST:
+        print("META," + json.dumps(HOST, sort_keys=True))
     print(f"RESULT,{ms:.6f},{tflops:.3f},{gbps:.3f},{sol}," f"{torch.cuda.get_device_name().replace(',', ';')},{detail.replace(',', ';')}")
 
 

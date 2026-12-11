@@ -17,6 +17,10 @@ leg the nightly's default measured; a cell that does not is an offline fact gap,
 cell prices a FROST verdict at the default's own FROST time when the nightly default ran FROST, else at ``cudnn_oss``.
 ``publish`` writes the checked-in fixture: cells of ``PUBLIC_CC`` parts only, without suite (model) names, timings as
 ratios to the cell's faster leg. Cells of other parts go to the private file, which stays off the public tree.
+
+Every cell carries ``backend`` (the cuDNN version its backend leg was timed on) and ``fe`` (the frontend commit whose
+default FROST plan its FROST leg prices): a nightly's from its ``gpu_info.json``, a study's from the study JSON's
+``backend`` and the tree under test. A re-price that re-times a leg updates them.
 """
 
 from __future__ import annotations
@@ -163,6 +167,9 @@ def extract(boards, out, fp8_facts=()):
         except (OSError, ValueError):
             info = {}
         meta[board] = dict(run=os.path.basename(run.rstrip("/")), fe_commit=info.get("fe_commit"), cc=cc, sm=sm)
+        if not info.get("cudnn_full_version") or not info.get("fe_commit"):
+            raise SystemExit(f"{board}: {root}/gpu_info.json records no cudnn_full_version / fe_commit; a cell needs both")
+        prov = dict(backend=info["cudnn_full_version"], fe=info["fe_commit"][:10])
         captured = _captured(fp8_facts) if fp8_facts else {}
         inf_rows, train_rows, fp8_rows = [], [], []
         for path in glob.glob(os.path.join(root, "**", "*.csv"), recursive=True):
@@ -210,7 +217,7 @@ def extract(boards, out, fp8_facts=()):
                 print("skip", board, key, type(ex).__name__, ex, file=sys.stderr)
                 continue
             f = dataclasses.replace(f, device_sm_count=sm)
-            cells.append(_cell(board, "fwd", "inference/" + key[0], d["phase"], f, legs))
+            cells.append(_cell(board, "fwd", "inference/" + key[0], d["phase"], f, legs, prov))
         for key, legs in sorted(_legs(train_rows).items()):
             d = dict(zip(_TRAIN_KEY, key[1:]))
             fill = float(d["thd_min_fill"] or 1.0)
@@ -240,7 +247,7 @@ def extract(boards, out, fp8_facts=()):
                 is_backward=bwd,
                 deterministic=bwd and g["det"],
             )
-            cells.append(_cell(board, "bwd" if bwd else "fwd", "training/" + key[0], "train", f, legs))
+            cells.append(_cell(board, "bwd" if bwd else "fwd", "training/" + key[0], "train", f, legs, prov))
         missing = 0
         for (suite, ckey), legs in sorted(_legs(fp8_rows).items()):
             raw = captured.get(ckey)
@@ -250,7 +257,7 @@ def extract(boards, out, fp8_facts=()):
             f = _facts_from_captured(raw, cc, sm)
             inference = ckey.startswith('["inf"')
             direction = "bwd" if f.is_backward else "fwd"
-            cells.append(_cell(board, direction, ("inference/" if inference else "training/") + suite, "fp8", f, legs))
+            cells.append(_cell(board, direction, ("inference/" if inference else "training/") + suite, "fp8", f, legs, prov))
         print(board, meta[board], len(cells) - n0, "cells;", missing, "FP8 rows without captured facts", file=sys.stderr)
     json.dump(dict(meta=meta, cells=cells), open(out, "w"))
 
@@ -286,9 +293,10 @@ def _tensors(f):
     return dataclasses.replace(f, **kw)
 
 
-def _cell(board, direction, suite, phase, f, legs):
+def _cell(board, direction, suite, phase, f, legs, prov):
     f = _tensors(f)
     return dict(
+        **prov,
         board=board,
         dir=direction,
         suite=suite,
@@ -452,8 +460,11 @@ def extract_studies(study_paths, out, per_entry=8):
     os.environ.pop("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", None)
     buffers._cutedsl_has_sm107 = lambda: True
     cells, report = [], {}
+    fe = _tree_commit()
     for path in study_paths:
         st = json.load(open(path))
+        if not st.get("backend"):
+            raise SystemExit(f"{path}: a study JSON must record `backend`, the cuDNN version its legs were timed on")
         files = [f for k in ("train", "holdout") for f in ([st[k]] if isinstance(st.get(k), str) else list(st.get(k) or []))]
         files = [f for f in files if os.path.isfile(f)]
         recs = gen.load(files) if files else []
@@ -514,6 +525,8 @@ def extract_studies(study_paths, out, per_entry=8):
                     continue
                 cells.append(
                     dict(
+                        backend=st["backend"],
+                        fe=fe,
                         board="study",
                         dir=direction,
                         suite="study/" + st["id"],
@@ -528,6 +541,16 @@ def extract_studies(study_paths, out, per_entry=8):
         report[st["id"]] = dict(sm=sm, plan_hits=hits, entries=len(by_entry), kept=kept)
         print(st["id"], report[st["id"]], file=sys.stderr)
     json.dump(dict(report=report, cells=cells), open(out, "w"))
+
+
+def _tree_commit() -> str:
+    """Short commit of the importable ``cudnn``'s checkout: the tree whose default FROST plans the study cells price."""
+    import subprocess
+
+    import cudnn
+
+    root = os.path.dirname(os.path.abspath(cudnn.__file__))
+    return subprocess.check_output(["git", "-C", root, "rev-parse", "--short=10", "HEAD"], text=True).strip()
 
 
 def same_plan(a, b) -> bool:
@@ -570,7 +593,20 @@ def freeze(cells_path, verdict_paths, out, studies=None):
         else:  # cudnn_oss ran a FROST plan the default would not (an opt-in row, another split): FROST is unpriced
             dropped[(c["board"], "FROST plan unpriced")] += 1
             continue
-        kept.append(dict(board=c["board"], dir=c["dir"], suite=c["suite"], facts=c["facts"], be=round(c["be"], 5), fr=round(fr, 5), dflt=c["dflt"], plan=sig))
+        kept.append(
+            dict(
+                backend=c["backend"],
+                fe=c["fe"],
+                board=c["board"],
+                dir=c["dir"],
+                suite=c["suite"],
+                facts=c["facts"],
+                be=round(c["be"], 5),
+                fr=round(fr, 5),
+                dflt=c["dflt"],
+                plan=sig,
+            )
+        )
     meta = dict(data["meta"], dropped={f"{b}: {why}": n for (b, why), n in sorted(dropped.items())})
     meta["studies"] = {}
     for path in studies or ():
@@ -595,7 +631,7 @@ def publish(frozen, out, private_out):
         cell = dict(board=c["board"], dir=c["dir"], train=c["suite"].startswith("training/"), facts=c["facts"])
         if c["board"] == "study":
             cell["study"] = c["suite"].removeprefix("study/")
-        cell.update(be=round(c["be"] / best, 4), fr=round(c["fr"] / best, 4), dflt=c["dflt"], plan=c["plan"])
+        cell.update(be=round(c["be"] / best, 4), fr=round(c["fr"] / best, 4), dflt=c["dflt"], plan=c["plan"], backend=c["backend"], fe=c["fe"])
         split[tuple(c["facts"]["device_cc"]) in PUBLIC_CC].append(cell)
     for public, path in ((True, out), (False, private_out)):
         cells = split[public]
