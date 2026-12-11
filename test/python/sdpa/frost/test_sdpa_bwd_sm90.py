@@ -152,8 +152,8 @@ def _case(dt, d, causal, b, hq, hkv, sq, sk, deterministic=True, seed=729, botto
     graph.build_plans()
     prepared = graph._compiled_plans[graph._plan_index]._prepared
     assert prepared.spec.artifact.implementation == "relay"
-    required = relay_workspace_layout(b, hq, sq, dqk)[1]
-    assert graph.get_workspace_size() == required == prepared.spec.workspace_bytes
+    required = graph.get_workspace_size()
+    assert required == prepared.spec.workspace_bytes >= relay_workspace_layout(b, hq, sq, dqk)[1]
     refs.update(zip(("dq", "dk", "dv"), outputs))
     pack = {refs[n]: value for n, value in tensors.items()}
     workspace = torch.full((required,), 0xA5, dtype=torch.uint8, device="cuda")
@@ -528,6 +528,46 @@ def test_three_launches_without_allocation_or_sync():
     assert len(names[0]) == 3, names[0]
     for name, expected in zip(names[0], ("dot_do_o_kernel", "bprop_sm90_kernel", "cast_dq_d128_kernel")):
         assert expected in name, names[0]
+
+
+def test_group_split_choice():
+    """The split divides the head ratio, leaves MHA alone, splits an under-filled GQA grid, and ignores the batch count under a
+    deterministic request (its dK / dV summation order follows the split)."""
+    from cudnn.sdpa.bwd.d128_contract import relay_group_splits
+
+    for d in (64, 128, 192, 256):
+        for ratio in (1, 2, 3, 4, 8, 16):
+            for s in (1, 129, 877, 4096):
+                for offset in (None, 0):
+                    picks = {(b, det): relay_group_splits(b, 2, s, s, d, ratio, 132, offset, det) for b in (1, 4, 32) for det in (False, True)}
+                    assert all(ratio % p == 0 for p in picks.values())
+                    assert ratio > 1 or set(picks.values()) == {1}
+                    assert len({picks[(b, True)] for b in (1, 4, 32)}) == 1
+    assert relay_group_splits(1, 3, 877, 877, 128, 16, 132) > 1
+    assert relay_group_splits(1, 2, 1024, 1024, 128, 16, 132, 0, True) > 1
+
+
+@requires_hopper
+@pytest.mark.parametrize("deterministic", [True, False], ids=["deterministic", "default"])
+@pytest.mark.parametrize("d,causal", [(128, True), (64, False), (_WIDE, True), (256, False)], ids=["d128-causal", "d64", "d192x128-causal", "d256"])
+def test_split_group_matches_fp64_and_repeats_dk_dv(d, causal, deterministic):
+    """An under-filled GQA grid splits each KV head's query heads across CTAs: their fp32 dK / dV partial planes fold in plane
+    order after the main kernel, so dK and dV repeat bitwise under either request, and dQ too under a deterministic one."""
+    case = _case(torch.bfloat16, d, causal, 1, 16, 2, 385, 385, deterministic=deterministic)
+    names = cuda_launch_names(lambda: case.graph.execute(case.pack, case.workspace))
+    if names is not None:
+        assert sum("fold_dkv" in name for name in names[0]) == 2, names[0]
+    torch.cuda.synchronize()
+    repeat = ("dq", "dk", "dv") if deterministic else ("dk", "dv")
+    first = {name: case.tensors[name].clone() for name in repeat}
+    case.workspace.fill_(0x5A)
+    for name in ("dq", "dk", "dv"):
+        case.tensors[name].fill_(float("nan"))
+    case.graph.execute(case.pack, case.workspace)
+    torch.cuda.synchronize()
+    _check_case(case)
+    for name, expected in first.items():
+        assert torch.equal(case.tensors[name].contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)), f"{name} changed across executions"
 
 
 def _adapter(b, hq, hkv, s, d, **kw):

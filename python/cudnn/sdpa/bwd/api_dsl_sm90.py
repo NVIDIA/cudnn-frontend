@@ -8,7 +8,7 @@ from contextlib import nullcontext
 import torch
 
 from cudnn.sdpa.bwd.api_dsl import SdpaBwdDsl
-from .d128_contract import RELAY, relay_workspace_layout, validate_dense_bounds, validate_relay_launch
+from .d128_contract import RELAY, relay_group_splits, relay_workspace_layout, validate_dense_bounds, validate_relay_launch
 
 SM90_CC = (9, 0)
 SM90_DSL_FLOOR = (4, 8, 0)
@@ -20,7 +20,8 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
 
     The key-owner kernel accumulates dK / dV in registers and adds each step's dQ into an FP32 accumulator; a
     deterministic request adds them in a fixed per-query-tile turn order (bitwise repeatable), the default request as
-    they are staged. The workspace holds the FP32 dQ accumulator, the delta rows and the turn counters.
+    they are staged. The workspace holds the FP32 dQ accumulator, the delta rows and the turn counters, plus FP32 dK / dV
+    partial planes when an under-filled GQA grid splits each query-head group across CTAs.
     """
 
     _NAME = "sdpa_bwd_sm90"
@@ -160,6 +161,11 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
         self.head_dim_qk, self.head_dim_v = d, dv
         self.scale_softmax = d**-0.5 if self.scale_softmax is None else float(self.scale_softmax)
         require(math.isfinite(self.scale_softmax), "attn_scale must be finite")
+        from cudnn._device import device_info
+
+        diagonal_offset = (sk - sq if self.causal_bottom_right else 0) if self.is_causal else None
+        sms = device_info(resolve_device(self.q_desc.device)).sm_count
+        self.group_splits = relay_group_splits(b, hk, sq, sk, d, h // hk, sms, diagonal_offset, bool(self.deterministic))
         self._implementation = RELAY
         self._is_supported = True
         return True
@@ -171,9 +177,13 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
         self._prepared = compile_plan(self)
         self._compiled_kernel = self._prepared.artifact
 
-    def scratch_workspace_bytes(self):
+    def relay_workspace(self):
+        """(regions, bytes) of the chain's scratch for the declared problem."""
         self._ensure_support_checked()
-        return relay_workspace_layout(self.batch_size, self.h_q, self.s_q_max, self.head_dim_qk)[1]
+        return relay_workspace_layout(self.batch_size, self.h_q, self.s_q_max, self.head_dim_qk, self.h_kv, self.s_k_max, self.head_dim_v, self.group_splits)
+
+    def scratch_workspace_bytes(self):
+        return self.relay_workspace()[1]
 
     def execute(
         self,

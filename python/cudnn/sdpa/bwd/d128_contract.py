@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-only selection and workspace contract for dense d128 backward."""
 
+import functools
+import heapq
 import math
 import re
 import struct
@@ -213,12 +215,84 @@ def relay_halves(d):
     return 2 if d == 256 else 1
 
 
-def relay_workspace_layout(batch, heads, sq, d):
+# The split model's costs in 64-row query steps: a CTA's fixed work (resident tiles, fp32 partial stores), and the fold's
+# per-SM share of each split's partial key tiles. Fit to H100 split sweeps.
+_SPLIT_CTA_OVERHEAD = 4
+_SPLIT_FOLD_COST = 2
+_SPLIT_MAX_ITEMS = 1 << 15
+# a split must beat no split by this predicted margin; below it the model's error exceeds the gain
+_SPLIT_MIN_GAIN = 0.9
+
+
+def _split_makespan(batch, kv_heads, sq, skv, d, ratio, splits, sms, diagonal_offset):
+    """Greedy start-order makespan of the key-owner grid: each CTA's query steps plus its fixed work, claimed key-tile-major
+    (heaviest causal tiles first), plus the fold."""
+    nk, tiles = (skv + 127) // 128, (sq + 63) // 64
+    counts = []
+    for k in range(nk):
+        if diagonal_offset is None:
+            counts.append(tiles)
+        else:
+            first = max(0, k * 128 - diagonal_offset) // 64
+            counts.append(max(0, tiles - first))
+    work = [c * (ratio // splits) + _SPLIT_CTA_OVERHEAD for c in counts for _ in range(splits)]
+    slots = [0] * min(sms, batch * kv_heads * relay_halves(d) * len(work))
+    end = 0
+    for _ in range(batch * kv_heads * relay_halves(d)):
+        for w in work:
+            t = heapq.heappop(slots) + w
+            end = max(end, t)
+            heapq.heappush(slots, t)
+    fold = _SPLIT_FOLD_COST * splits * batch * kv_heads * nk * 2 / sms if splits > 1 else 0
+    return end + fold
+
+
+@functools.lru_cache(maxsize=1024)
+def relay_group_splits(batch, kv_heads, sq, skv, d, ratio, sms, diagonal_offset=None, deterministic=False):
+    """How many CTAs share each key tile, each walking ``ratio / splits`` of its query heads (a divisor of the ratio).
+
+    Splitting fills a grid of ``batch * kv_heads * ceil(S_kv / 128)`` CTAs (twice that at D 256) that leaves SMs idle, and
+    evens out causal key tiles of unequal length; each split adds fixed work per CTA and an fp32 dK / dV partial plane. The
+    pick minimizes a greedy schedule of the grid in claim order. A deterministic request must not depend on the batch count
+    (batch invariance), so it takes the split with the smallest worst regret over batches of 1, 4 and 16."""
+    if ratio <= 1 or sms <= 0:
+        return 1
+    candidates = [s for s in range(1, ratio + 1) if ratio % s == 0]
+
+    def costs(b):
+        if b * kv_heads * relay_halves(d) * ((skv + 127) // 128) * ratio > _SPLIT_MAX_ITEMS:
+            return None
+        return {s: _split_makespan(b, kv_heads, sq, skv, d, ratio, s, sms, diagonal_offset) for s in candidates}
+
+    if not deterministic:
+        c = costs(batch)
+        if c is None:
+            return 1
+        pick = min(candidates, key=lambda s: (c[s], s))
+        return pick if c[pick] < _SPLIT_MIN_GAIN * c[1] else 1
+    regret = {s: 1.0 for s in candidates}
+    first = None
+    for b in (1, 4, 16):
+        c = costs(b)
+        if c is None:
+            break
+        first = first or c
+        best = min(c.values())
+        for s in candidates:
+            regret[s] = max(regret[s], c[s] / best)
+    pick = min(candidates, key=lambda s: (regret[s], s))
+    return pick if first is not None and first[pick] < _SPLIT_MIN_GAIN * first[1] else 1
+
+
+def relay_workspace_layout(batch, heads, sq, d, kv_heads=None, skv=None, dv=None, splits=1):
     """The ordered-relay chain's scratch: the fp32 dQ accumulator and delta rows over the 128-row-rounded S_q, then one
     int32 turn counter per (batch, query head, 64-row query tile) and one key-tile ticket per (batch, query head), both
-    repeated per 128-column head-dim half at D 256."""
+    repeated per 128-column head-dim half at D 256. A split query-head group (``splits`` > 1) adds the fp32 dK and dV
+    partial planes, ``(batch * splits, S_kv rounded to 128, H_kv, D)`` each."""
     if any(type(n) is not int or n <= 0 for n in (batch, heads, sq)) or d not in (64, 128, 192, 256):
         raise ValueError("relay workspace dimensions must be positive integers with a head dimension of 64, 128, 192 or 256")
+    if type(splits) is not int or splits <= 0 or (splits > 1 and any(type(n) is not int or n <= 0 for n in (kv_heads, skv, dv))):
+        raise ValueError("a split relay workspace needs positive KV heads, S_kv and D_V")
     rounded = (sq + 127) // 128 * 128
     # per half: one turn counter per 64-row query tile, then the head's key-tile ticket
     slots = relay_halves(d) * (rounded // 64 + 1)
@@ -230,7 +304,14 @@ def relay_workspace_layout(batch, heads, sq, d):
         (dq_bytes, (batch, heads, rounded), (heads * rounded, rounded, 1)),
         (dq_bytes + delta_bytes, (batch, heads, slots), (heads * slots, slots, 1)),
     )
-    total = dq_bytes + delta_bytes + turn_bytes + WORKSPACE_SLACK
+    total = dq_bytes + delta_bytes + turn_bytes
+    if splits > 1:
+        kv_rounded = (skv + 127) // 128 * 128
+        for width in (d, dv):
+            offset = (total + WORKSPACE_ALIGNMENT - 1) // WORKSPACE_ALIGNMENT * WORKSPACE_ALIGNMENT
+            regions += ((offset, (batch * splits, kv_rounded, kv_heads, width), (kv_rounded * kv_heads * width, kv_heads * width, width, 1)),)
+            total = offset + 4 * batch * splits * kv_rounded * kv_heads * width
+    total += WORKSPACE_SLACK
     if total > 2**63 - 1:
         raise ValueError("relay workspace exceeds the signed pointer range")
     return regions, total
