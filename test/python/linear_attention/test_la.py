@@ -629,6 +629,31 @@ def test_plan_name_pins_the_backend(backend, variant):
 
 
 @pytest.mark.parametrize("variant", CUTILE_VARIANTS)
+def test_cutile_declines_without_tileiras(variant, monkeypatch):
+    """cuda.tile imports without its tileiras compiler and fails only when the first kernel compiles, so the cuTile
+    engines decline in check_support instead of failing in execute."""
+    from cuda.bindings import runtime
+
+    from cudnn.linear_attention.cutile.engine import CUTILE_MIN_CUDART
+
+    compile_module = pytest.importorskip("cuda.tile._compile")
+    if runtime.cudaRuntimeGetVersion()[1] < CUTILE_MIN_CUDART:
+        pytest.skip("the cuTile engines decline this CUDA runtime before the compiler lookup")
+
+    def tileiras_missing():
+        raise FileNotFoundError("'tileiras' compiler not found")
+
+    monkeypatch.setattr(compile_module, "_find_compiler_bin", tileiras_missing)
+    clear_caches()
+    try:
+        case = make_case(variant, torch.bfloat16, T=4 * CHUNK[variant])
+        with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="requires the tileiras compiler"):
+            pinned_op(Backend("cutile"), variant)(*op_args(case))
+    finally:
+        clear_caches()
+
+
+@pytest.mark.parametrize("variant", CUTILE_VARIANTS)
 def test_default_engine_is_frost(variant):
     """Unpinned GDN/KDA graphs run FROST on SM100 / SM103 / SM107, where the cuTile engines also accept them.
 
