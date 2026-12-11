@@ -4459,7 +4459,6 @@ STEP_DECLINES = {
     "checkpoints": ({}, dict(checkpoint_every_n_tokens=64), "call_invariant cannot combine with checkpoint_every_n_tokens"),
     "output-context": ({}, dict(output_context=True), "call_invariant cannot combine with context-parallel"),
     "preceding-summaries": ({}, dict(preceding=True), "call_invariant cannot combine with context-parallel"),
-    "long-call": (dict(T=8193), {}, "call_invariant serves at most"),
 }
 
 
@@ -4468,10 +4467,11 @@ def step_case(**layout):
     return make_case("gdp", torch.bfloat16, **{"K": 128, "V": 64, **layout})
 
 
-def step_fwd(case, initial_state=None, **kw):
-    """``(o, final_state)`` of the GDP forward under ``batch_invariant``; ``kw`` adds ``call_invariant`` and a plan."""
+def step_fwd(case, initial_state=None, window=None, **kw):
+    """``(o, final_state)`` of the GDP forward under ``batch_invariant``, over the tokens of ``window`` as one sequence
+    when given; ``kw`` adds ``call_invariant`` and a plan."""
     kw = {"batch_invariant": True, "output_final_state": True, **kw}
-    return op("gdp")(*op_args(case), initial_state=initial_state, **kw)[:2]
+    return op("gdp")(*op_args(case, window=window), initial_state=initial_state, **kw)[:2]
 
 
 def gdp_forward_engines():
@@ -4558,6 +4558,29 @@ def test_gdp_call_invariant_state_pool_matches_functional(backend):
     assert gdp_forward_engines() == [STEP_PLAN, STEP_PLAN]
     assert_bitwise("pool o", o_pool, o)
     assert_bitwise("pool rows", pool[indices.long()], final_state)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("seq_lens", [[400] * 24, [8256, 17, 192]], ids=["packed", "long-sequence"])
+def test_gdp_call_invariant_call_above_one_piece(backend, seq_lens):
+    """A ``call_invariant`` call of more than ``LENGTH_RULE_PIECE_TOKENS`` tokens runs on ``gdp_step_frost`` as one
+    call: every sequence returns the bytes it returns alone, and a sequence longer than the piece the bytes of two
+    calls cut at a block boundary."""
+    from cudnn.linear_attention.frost.common.piece_chain import LENGTH_RULE_PIECE_TOKENS
+
+    case = step_case(seq_lens=seq_lens, H=2)
+    assert sum(seq_lens) > LENGTH_RULE_PIECE_TOKENS
+    state = random_state(case)
+    o, final_state = step_fwd(case, state, call_invariant=True)
+    assert gdp_forward_engines() == [STEP_PLAN]
+    starts = [sum(seq_lens[:b]) for b in range(len(seq_lens))]
+    for b, (lo, length) in enumerate(zip(starts, seq_lens)):
+        row = state[b : b + 1]
+        cuts = sorted({0, min(length, LENGTH_RULE_PIECE_TOKENS), length})
+        for a, e in zip(cuts, cuts[1:]):
+            o_alone, row = step_fwd(case, row, call_invariant=True, window=(lo + a, lo + e))
+            assert_bitwise(f"sequence {b} tokens {a}..{e}", o_alone, o[lo + a : lo + e])
+        assert_bitwise(f"sequence {b} final state", row, final_state[b : b + 1])
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)

@@ -132,7 +132,7 @@ from ..common.blockwise_inverse import (
     blockwise_diagonal_32x32_to_64x64,
     invert_diagonal_NxN,
 )
-from ..common.rowwise_inverse import GROUP_ROWS, rowwise_inverse_64x64
+from ..common.rowwise_inverse import GROUP_ROWS
 
 RCP_LN2 = 1.4426950408889634  # 1/ln(2): natural-log gates -> the kernel's log2 domain
 from cudnn.frost.tile_dsl.barrier import (
@@ -2036,52 +2036,37 @@ def cg0_pair(
         inv_base = tinv1_base if warp_id >= 2 else tinv0_base
     do_inv = have_m1 or warp_id < 2
 
+    # ---- diagonal 8x8 inverse --------------------------------------------------------
     nvvm.barrier_cta_sync(
         cfg.inverse_barrier_id,
         thread_count=cfg.inverse_barrier_threads,
     )
-    if cutlass.const_expr(cfg.call_invariant_rows):
-        # ---- row-order forward substitution, two warps per matrix --------------------
-        inv_member = (warp_id // 2) if cutlass.const_expr(have_m1) else 0
-        inv_chunk = compute_start + pair_i * 2 + inv_member
-        rowwise_inverse_64x64(
-            cfg,
-            inv_base,
-            lane_idx,
-            inv_chunk % cutlass.Int32(cfg.expand_num),
-            inverse_local_warp,
-            do_inv,
-            cfg.inverse_barrier_id,
-            cfg.inverse_barrier_threads,
-        )
-    else:
-        # ---- diagonal 8x8 inverse ----------------------------------------------------
-        if do_inv:
-            invert_diagonal_NxN(cfg, inv_base, inv_base, (inverse_local_warp * cfg.threads_per_warp + lane_idx) // 8, cg0_tidx, 8)
-        nvvm.barrier_cta_sync(
-            cfg.inverse_barrier_id,
-            thread_count=cfg.inverse_barrier_threads,
-        )
+    if do_inv:
+        invert_diagonal_NxN(cfg, inv_base, inv_base, (inverse_local_warp * cfg.threads_per_warp + lane_idx) // 8, cg0_tidx, 8)
+    nvvm.barrier_cta_sync(
+        cfg.inverse_barrier_id,
+        thread_count=cfg.inverse_barrier_threads,
+    )
 
-        # ---- 8x8 -> 16x16 ------------------------------------------------------------
-        blockwise_diagonal_8x8_to_16x16(cfg, tinv0_base, tinv0_base, warp_id * 16, lane_idx)
-        if have_m1:
-            blockwise_diagonal_8x8_to_16x16(cfg, tinv1_base, tinv1_base, warp_id * 16, lane_idx)
-        nvvm.barrier_cta_sync(
-            cfg.inverse_barrier_id,
-            thread_count=cfg.inverse_barrier_threads,
-        )
+    # ---- 8x8 -> 16x16 ----------------------------------------------------------------
+    blockwise_diagonal_8x8_to_16x16(cfg, tinv0_base, tinv0_base, warp_id * 16, lane_idx)
+    if have_m1:
+        blockwise_diagonal_8x8_to_16x16(cfg, tinv1_base, tinv1_base, warp_id * 16, lane_idx)
+    nvvm.barrier_cta_sync(
+        cfg.inverse_barrier_id,
+        thread_count=cfg.inverse_barrier_threads,
+    )
 
-        # ---- 16x16 -> 32x32 ----------------------------------------------------------
-        if do_inv:
-            blockwise_diagonal_16x16_to_32x32(cfg, inv_base, inv_base, inverse_local_warp * 32, lane_idx)
-        nvvm.barrier_cta_sync(
-            cfg.inverse_barrier_id,
-            thread_count=cfg.inverse_barrier_threads,
-        )
+    # ---- 16x16 -> 32x32 --------------------------------------------------------------
+    if do_inv:
+        blockwise_diagonal_16x16_to_32x32(cfg, inv_base, inv_base, inverse_local_warp * 32, lane_idx)
+    nvvm.barrier_cta_sync(
+        cfg.inverse_barrier_id,
+        thread_count=cfg.inverse_barrier_threads,
+    )
 
-        # ---- 32x32 -> 64x64 ----------------------------------------------------------
-        blockwise_diagonal_32x32_to_64x64(cfg, inv_base, inv_base, inverse_local_warp, lane_idx, cfg.inverse_barrier_id, cfg.inverse_barrier_threads)
+    # ---- 32x32 -> 64x64 --------------------------------------------------------------
+    blockwise_diagonal_32x32_to_64x64(cfg, inv_base, inv_base, inverse_local_warp, lane_idx, cfg.inverse_barrier_id, cfg.inverse_barrier_threads)
     nvvm.barrier_cta_sync(
         cfg.inverse_barrier_id,
         thread_count=cfg.inverse_barrier_threads,
@@ -4679,11 +4664,11 @@ def build_cfg(
             "state, no sub-token expansion, one tile per head)"
         )
     if call_invariant_rows and not (
-        tinv_source == "compute" and expand_num == GROUP_ROWS and d_v == 64 and tiles_per_head == 1 and not enable_checkpoints and not has_composed
+        tinv_source == "gmem" and expand_num == GROUP_ROWS and d_v == 64 and tiles_per_head == 1 and not enable_checkpoints and not has_composed
     ):
         raise ValueError(
-            f"call_invariant_rows needs the chunk factor built in the kernel, expand_num = {GROUP_ROWS}, d_v = 64, one tile per head, no "
-            f"checkpoints and no composed state; got tinv_source={tinv_source!r}, expand_num={expand_num}, d_v={d_v}, "
+            f"call_invariant_rows needs the chunk factor of a call_invariant_rows chunk-factor pass, expand_num = {GROUP_ROWS}, d_v = 64, one tile "
+            f"per head, no checkpoints and no composed state; got tinv_source={tinv_source!r}, expand_num={expand_num}, d_v={d_v}, "
             f"tiles_per_head={tiles_per_head}, enable_checkpoints={bool(enable_checkpoints)}, has_composed={bool(has_composed)}"
         )
     cfg.call_invariant_rows = bool(call_invariant_rows)

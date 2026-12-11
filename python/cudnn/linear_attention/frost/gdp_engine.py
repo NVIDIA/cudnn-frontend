@@ -69,12 +69,6 @@ def step_support_gates(engine: str, facts) -> None:
         raise NotImplementedError(f"{engine}: call_invariant cannot combine with context-parallel summaries or a context")
     if facts.open_chunk_replay and not (facts.has_state_indices and facts.state_dtype == cudnn.data_type.FLOAT):
         raise NotImplementedError(f"{engine}: open_chunk requires an fp32 state pool addressed by state_indices, got state dtype {facts.state_dtype}")
-    from .common.piece_chain import LENGTH_RULE_PIECE_TOKENS
-
-    if facts.total_t > LENGTH_RULE_PIECE_TOKENS:
-        raise NotImplementedError(
-            f"{engine}: call_invariant serves at most {LENGTH_RULE_PIECE_TOKENS} tokens per call (a longer call runs a chain of pieces), got {facts.total_t}"
-        )
 
 
 class GdpStepFrostEngine(BaseEngine):

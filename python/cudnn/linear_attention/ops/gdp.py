@@ -1806,7 +1806,7 @@ def gated_delta_product(
         call_invariant: if ``True``, a token's output and the state behind it are computed by one rule whatever
             the call around the token is: a prefix of a sequence returns the bytes the whole sequence returns for
             those tokens.  The bytes differ from the default's.  Served by the ``gdp_step_frost`` plan: forward only,
-            ``batch_invariant=True``, ``num_householder = 3``, ``K = 128``, ``V = 64``, at most 8192 tokens per call,
+            ``batch_invariant=True``, ``num_householder = 3``, ``K = 128``, ``V = 64``,
             no checkpoints, no context-parallel summaries and no context; anything else is declined.
         open_chunk: with ``call_invariant``, the caller-owned uint8 buffer ``[N_pool, size]``
             (:func:`gated_delta_product_open_chunk_size`) that makes a sequence resumable at any token.  Row

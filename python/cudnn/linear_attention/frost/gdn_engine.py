@@ -203,7 +203,8 @@ class CompiledGdn:
     (one item per sequence and head), ``warmup`` (decay-warmup split-K), ``dv_split`` (two uncut items per sequence and head,
     each owning half of d_v) or ``chain`` (per-piece H and M from the fused summary, an fp32 state chain seeding every piece,
     the prefill over the pieces as independent sequences).  The chunk factor T comes from the T pass in chain
-    plans.  A GDN plan that overwrites its initial state, without a context port and without ``batch_invariant``, carries the
+    plans and in ``call_invariant`` plans, which stay uncut at every batch.
+    A GDN plan that overwrites its initial state, without a context port and without ``batch_invariant``, carries the
     length-rule chain group only where ``chain_group_pays``, and keeps a chain, whole-batch or tail, only where ``chain_pays``
     against the scheme it would run instead; a whole-batch chain whose scheme below would carry the chain group stays."""
 
@@ -319,6 +320,9 @@ class CompiledGdn:
         # chain_pays reads the chain against a plan without the chain group, so a chain whose plan below would carry one stays.
         if self.pieces and chain_by_cost and not chain_group and not chain_pays(pieces=self.pieces, num_seqs=B, total_tokens=self.q_rows, split=dv_split):
             self.pieces = 0
+        if self.call_invariant:
+            # one uncut item per sequence and head at any batch: a chain of pieces has other bytes
+            self.pieces = 0
         self.chain = self.pieces > 0
         self.dv_split = not self.chain and dv_split
         self.split = not self.chain and not self.dv_split and not self.batch_invariant and not self.overwrite_initial_state
@@ -381,7 +385,7 @@ class CompiledGdn:
         self.uncut_launch = None
         self.length_rule = self.chain and self.batch_invariant
         self.num_pieces = piece_capacity(num_seqs=B, pieces=self.pieces, total_tokens=self.q_rows, batch_invariant=self.batch_invariant) if self.chain else B
-        self.tinv_pass = self.chain
+        self.tinv_pass = self.chain or self.call_invariant
         self.output_context = bool(node.params.get("output_context", False))
         if self.output_context:
             from .kernel import gdn_tinv_f16 as tinv_module
@@ -787,6 +791,8 @@ class CompiledGdn:
             ragged_scalars=self.ragged_scalars if self.ragged_pieces else (),
             ragged_buffers=self.ragged_buffers((*views, *region.values(), None)) if self.ragged_pieces else (),
         )
+        if self.call_invariant:
+            buffers["factor_buffers"] = (region["tinv"], region["tinv_tensormaps"], region["tinv_rows"], region["tinv_row_count"])
         # A cut tile's second item starts from the row its first item stored: the plan is levelled only while ONE buffer
         # is bound as the seed and as the final state.  Two buffers run the uncut build over the same regions.
         level_plan = self.level_plan and data_ptr(state0) == data_ptr(final_state)
