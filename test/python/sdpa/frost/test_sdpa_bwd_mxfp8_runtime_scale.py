@@ -169,6 +169,7 @@ def test_runtime_attn_scale_thd_matches_static_on_rubin(scale):
 @pytest.mark.parametrize("d,dv", [(128, 128), (192, 128)], ids=["d128", "d192"])
 def test_runtime_attn_scale_is_not_served_on_the_kernel_pair(d, dv):
     """The pair heads require a finite positive compiled-in scale: the MXFP8 pair row is not offered a runtime scale."""
+    _require_d256_row()
     g, *_ = mx100._build_graph(1, 2, 2, 256, 256, d=d, dv=dv, runtime_scale=True)
     g.create_execution_plans([cudnn.heur_mode.A])
     names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
