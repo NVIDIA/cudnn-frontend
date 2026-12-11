@@ -967,8 +967,6 @@ To verify that cuDNN is installed and is running properly, build and run the `mn
    sudo apt-get -y install libfreeimage-dev
    ```
 
-   If CMake cannot find FreeImage, it prints a warning and skips the `mnistCUDNN` sample.
-
 3. Copy the samples to a writable path and go to that directory.
 
    ```
@@ -999,10 +997,8 @@ Test passed!
 You can also run the `mnistCUDNN` tests with CTest from the `cudnn_samples_v9` directory:
 
 ```
-ctest --test-dir build -L mnist --output-on-failure
+ctest --test-dir build -R '^mnistCUDNN_test$' --output-on-failure
 ```
-
-For more information about building and testing all of the cuDNN samples, refer to the `README.md` file in the `cudnn_samples_v9` directory.
 
 ### Upgrading From Older Versions of cuDNN to cuDNN 9.x.y
 
