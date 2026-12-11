@@ -4726,10 +4726,12 @@ def fused_cluster_bound(sm_count: int, split: int) -> int:
 
 # The D128 single-Q tile's form, keyed (SM count, split): the most grid units (one cluster of `split` CTAs each) up to which
 # the part has a measured cell with the form ahead of the two launches. Same reading as FUSED_CLUSTER_BOUND. Past one wave of
-# CTAs the form trails: a chunk that ended holds its SM until its cluster's slowest chunk ends.
+# CTAs the form trails: a chunk that ended holds its SM until its cluster's slowest chunk ends. Clusters of 8 stop fitting
+# together before the wave fills, so that row stops short of it.
 FUSED_SINGLE_Q_UNIT_BOUND: Dict[Tuple[int, int], int] = {
     (148, 2): 64,
     (148, 4): 32,
+    (148, 8): 12,
 }
 
 
