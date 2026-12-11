@@ -288,7 +288,8 @@ _SM120_SPLIT_KV_MIN_TILES = 1
 _SM120_SPLIT_KV_COMBINE_FLOOR = 0.1
 # SM120 THD prefill packs GQA by default up to this many query tokens (packing shares each K/V tile across the group) ...
 _SM120_THD_PACK_MAX_SQ = 64
-# ... once the packed launch has this many 128-row units; fewer leave the machine idle either way and await a KV split.
+# ... once the packed launch has this many 128-row units. A smaller launch packs only over paged K/V, where the KV split
+# refills the machine; unsplit, it idles either way.
 _SM120_THD_PACK_MIN_UNITS = 64
 # SM80 (A100, 108 SMs), half d128 dense causal graphs on the adapter's 128-row query tile: the model sees that
 # tile and the 64-key KV tile (_sm80_chunk_split), with these two constants. Fitted on a forced split ladder
@@ -2692,7 +2693,7 @@ def _sm90_paged_thd_packed(caps: Capabilities, facts) -> bool:
 
 
 def _sm120_thd_packed(caps: Capabilities, facts) -> bool:
-    """SM120 THD queries pack a short, plain (unwindowed, sink-free) GQA graph whose packed launch fills the machine."""
+    """SM120 THD queries pack a short, plain (unwindowed, sink-free) GQA graph whose packed launch fills the machine or splits KV."""
     group = facts.h_q // facts.h_kv if facts.h_kv > 0 else 1
     units = facts.b * facts.h_kv * _ceil_div(facts.s_q * group, 128)
     return (
@@ -2702,7 +2703,7 @@ def _sm120_thd_packed(caps: Capabilities, facts) -> bool:
         and facts.s_q <= _SM120_THD_PACK_MAX_SQ
         and facts.window_left is None
         and not facts.has_sink
-        and units >= _SM120_THD_PACK_MIN_UNITS
+        and (units >= _SM120_THD_PACK_MIN_UNITS or _sm120_paged_thd_split(caps, facts, None))
     )
 
 

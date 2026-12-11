@@ -828,9 +828,19 @@ SM120_PAGED_THD_WIDE_PARTIAL_MAX_TILES = 8  # D_v < D_qk: up to this many query 
 SM120_PAGED_THD_SHORT_MIN_KV = 512  # narrow unpacked short queries: shorter caches trail (1.04-1.13 at 256 keys)
 SM120_PAGED_THD_PACK_MAX_SQ = 64  # GQA D64: up to this many query tokens lead packed (heuristics._SM120_THD_PACK_MAX_SQ) ...
 SM120_PAGED_THD_PACK_MIN_UNITS = 64  # ... once b * h_kv * ceil(s_q * G / 128) packed units fill this many (heuristics._SM120_THD_PACK_MIN_UNITS)
-SM120_PAGED_THD_PACK_WIDE_MAX_SQ = 32  # GQA D128 leads packed only up to this many query tokens ...
-SM120_PAGED_THD_PACK_WIDE_MIN_GROUP = 4  # ... with at least this many query heads sharing each KV head ...
-SM120_PAGED_THD_PACK_WIDE_MIN_UNITS = 128  # ... and this many packed units
+SM120_PAGED_THD_PACK_WIDE_MAX_SQ = 32  # GQA D128 leads a filled packed launch only up to this many query tokens ...
+SM120_PAGED_THD_PACK_WIDE_MIN_GROUP = 4  # ... with at least this many query heads sharing each KV head
+SM120_PAGED_THD_SPLIT_MAX_UNITS = 64  # fewer 128-row units than this (packed or not) split KV on the general tile and lead ...
+SM120_PAGED_THD_SPLIT_WIDE_MIN_KV = 2048  # ... over SM120_PAGED_THD_SHORT_MIN_KV keys at D64 and this many at D128
+
+
+def _sm120_paged_thd_split_lead(facts, units: int) -> bool:
+    """Whether a plain short THD launch of ``units`` 128-row units leads on the general tile's KV split (module docstring)."""
+    if units >= SM120_PAGED_THD_SPLIT_MAX_UNITS or facts.d_qk != facts.d_v or facts.window_left is not None or facts.has_sink:
+        return False
+    if facts.d_qk == SM120_PAGED_THD_NARROW_HEAD:
+        return facts.s_kv >= SM120_PAGED_THD_SHORT_MIN_KV
+    return facts.d_qk == SM120_PAGED_THD_WIDE_HEAD and facts.s_kv >= SM120_PAGED_THD_SPLIT_WIDE_MIN_KV
 
 
 def _sm120_paged_thd_packed_lead(facts) -> bool:
@@ -842,10 +852,14 @@ def _sm120_paged_thd_packed_lead(facts) -> bool:
         return False
     group = facts.h_q // facts.h_kv
     units = facts.b * facts.h_kv * -(-facts.s_q * group // SM120_PAGED_THD_Q_TILE)
+    if facts.s_q > SM120_PAGED_THD_PACK_MAX_SQ:
+        return False
+    if units < SM120_PAGED_THD_SPLIT_MAX_UNITS:
+        return _sm120_paged_thd_split_lead(facts, units)
     if (facts.d_qk, facts.d_v) == (SM120_PAGED_THD_NARROW_HEAD, SM120_PAGED_THD_NARROW_HEAD):
-        return facts.s_q <= SM120_PAGED_THD_PACK_MAX_SQ and units >= SM120_PAGED_THD_PACK_MIN_UNITS
+        return units >= SM120_PAGED_THD_PACK_MIN_UNITS
     if (facts.d_qk, facts.d_v) == (SM120_PAGED_THD_WIDE_HEAD, SM120_PAGED_THD_WIDE_HEAD):
-        return facts.s_q <= SM120_PAGED_THD_PACK_WIDE_MAX_SQ and group >= SM120_PAGED_THD_PACK_WIDE_MIN_GROUP and units >= SM120_PAGED_THD_PACK_WIDE_MIN_UNITS
+        return facts.s_q <= SM120_PAGED_THD_PACK_WIDE_MAX_SQ and group >= SM120_PAGED_THD_PACK_WIDE_MIN_GROUP
     return False
 
 
@@ -878,7 +892,8 @@ def _sm120_paged_thd_lead(facts) -> bool:
     units = facts.b * facts.h_q * -(-facts.s_q // SM120_PAGED_THD_Q_TILE)
     sms = facts.device_sm_count or 0
     if facts.s_q <= SM120_PAGED_THD_SHORT_Q:
-        return _sm120_paged_thd_packed_lead(facts) or (narrow and not masked and units <= sms and facts.s_kv >= SM120_PAGED_THD_SHORT_MIN_KV)
+        plain_narrow = narrow and not masked and units <= sms and facts.s_kv >= SM120_PAGED_THD_SHORT_MIN_KV
+        return _sm120_paged_thd_packed_lead(facts) or _sm120_paged_thd_split_lead(facts, units) or plain_narrow
     behind_fast = facts.backend_lead_engine in SM120_PAGED_THD_FAST_BACKEND_ENGINES
     if masked:
         return narrow and facts.b == 1 and not behind_fast  # windowed batches were not measured

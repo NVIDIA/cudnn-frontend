@@ -803,9 +803,9 @@ def test_sm120_mxfp8_placement_leads_everywhere(over):
 
 @pytest.mark.L0
 def test_sm120_paged_thd_half_placement_properties():
-    """SM120 THD queries over paged K/V on the half general tile. Decode rows trail; short queries lead only with narrow,
-    unmasked heads, and a bigger batch never turns their trail into a lead; a smaller GPU never turns a trail into a lead; and a
-    backend engine measured fast never makes FROST lead where a slower one trails."""
+    """SM120 THD queries over paged K/V on the half general tile. Decode rows trail; short queries lead only unmasked, and at D128
+    only packed or as a launch small enough to split KV; a bigger batch never turns their trail into a lead; a smaller GPU never
+    turns a trail into a lead; and a backend engine measured fast never makes FROST lead where a slower one trails."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
@@ -828,7 +828,9 @@ def test_sm120_paged_thd_half_placement_properties():
             if q <= short:
                 packed_d128 = q <= placement.SM120_PAGED_THD_PACK_WIDE_MAX_SQ and h_q // h_kv >= placement.SM120_PAGED_THD_PACK_WIDE_MIN_GROUP
                 assert not any(row) or (window is None and not sink), f"{where}: a masked short query leads"
-                assert not any(row) or d <= placement.SM120_PAGED_THD_NARROW_HEAD or packed_d128, f"{where}: leads"
+                for b, lead in zip(batches, row):
+                    split = b * h_q * -(-q // placement.SM120_PAGED_THD_Q_TILE) < placement.SM120_PAGED_THD_SPLIT_MAX_UNITS
+                    assert not lead or d <= placement.SM120_PAGED_THD_NARROW_HEAD or packed_d128 or split, f"{where} b{b}: leads"
                 if q > placement.SM120_PAGED_THD_PACK_MAX_SQ:
                     assert row == sorted(row, reverse=True), f"{where}: a bigger batch turns a trail into a lead"
             for b, lead in zip(batches, row):
@@ -840,9 +842,9 @@ def test_sm120_paged_thd_half_placement_properties():
 
 @pytest.mark.L0
 def test_sm120_paged_thd_packed_placement_properties():
-    """SM120 short GQA THD queries over paged K/V that lead on the packed general tile: only plain D64 / D128 graphs, D128 only at
-    the shorter queries and larger groups; once the packed launch leads, a bigger batch, a longer cache or a bigger GPU keeps it
-    leading; MHA leads no packed D128 cell."""
+    """SM120 short GQA THD queries over paged K/V that lead on the packed general tile: only plain D64 / D128 graphs. A launch too
+    small to fill the GPU splits KV and leads; a filled D128 launch leads only at the shorter queries and larger groups, and once
+    a filled launch leads, a bigger batch, a longer cache or a bigger GPU keeps it leading; MHA leads no filled D128 cell."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
@@ -860,12 +862,14 @@ def test_sm120_paged_thd_packed_placement_properties():
             if window is not None or sink:
                 assert not any(row), f"{where}: a masked short query leads"
                 continue
+            units = [b * h_kv * -(-q * group // placement.SM120_PAGED_THD_Q_TILE) for b in batches]
+            filled = [led for led, u in zip(row, units) if u >= placement.SM120_PAGED_THD_SPLIT_MAX_UNITS]
             if d == 128:
                 wide = q <= placement.SM120_PAGED_THD_PACK_WIDE_MAX_SQ and group >= placement.SM120_PAGED_THD_PACK_WIDE_MIN_GROUP
-                assert not any(row) or wide, f"{where}: D128 leads outside the packed band"
-            first = row.index(True) if True in row else len(row)
-            if d == 128:
-                assert all(row[first:]), f"{where}: a bigger batch turns a packed lead into a trail"
+                assert not any(filled) or wide, f"{where}: D128 leads a filled launch outside the packed band"
+            assert filled == sorted(filled), f"{where}: a bigger batch turns a filled packed lead into a trail"
+            if d == 64 or s_kv >= placement.SM120_PAGED_THD_SPLIT_WIDE_MIN_KV:
+                assert all(led for led, u in zip(row, units) if u < placement.SM120_PAGED_THD_SPLIT_MAX_UNITS), f"{where}: a split launch trails"
             for b, led in zip(batches, row):
                 cell = dict(s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d)
                 assert not led or lead(sms=376, **cell), f"{where} b{b}: a bigger GPU trails"
@@ -876,7 +880,8 @@ def test_sm120_paged_thd_packed_placement_properties():
     big = dict(s_q=16, b=64, h_kv=8, s_kv=4096)
     assert not lead(h_q=8, d_qk=128, d_v=128, **big), "MHA leads a packed D128 cell"
     assert lead(h_q=32, d_qk=128, d_v=128, **big) and lead(h_q=64, d_qk=64, d_v=64, **big), "no packed lead at all"
-    mtp = dict(s_q=2, b=2, h_q=64, h_kv=8, s_kv=1024, d_qk=128, d_v=128, causal=True, bottom_right=True)
+    # Below SM120_PAGED_THD_SHORT_MIN_KV keys no KV split leads, so a lead here could only come from the decode-tile rule.
+    mtp = dict(s_q=2, b=2, h_q=64, h_kv=8, s_kv=placement.SM120_PAGED_THD_SHORT_MIN_KV // 2, d_qk=128, d_v=128, causal=True, bottom_right=True)
     assert not lead(**mtp), "a THD multi-token D128 graph leads on the decode-tile rule (the decode tile is dense-only)"
     short_cache = dict(s_q=16, b=1, h_q=16, h_kv=8, d_qk=64, d_v=64)
     assert lead(s_kv=placement.SM120_PAGED_THD_SHORT_MIN_KV, **short_cache) and not lead(s_kv=placement.SM120_PAGED_THD_SHORT_MIN_KV - 1, **short_cache)
