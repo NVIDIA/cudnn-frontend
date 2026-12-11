@@ -839,6 +839,7 @@ SM120_PAGED_THD_WIDE_SHORT_MIN_KV = 512  # wide heads, s_q <= SM120_PAGED_THD_SH
 SM120_PAGED_THD_WIDE_V_MIN_SQ = 2048  # D_v > D_qk > SM120_PAGED_THD_NARROW_HEAD: shorter queries trail ...
 SM120_PAGED_THD_WIDE_V_MIN_WAVES = 2  # ... as do fewer than this many waves of units
 SM120_PAGED_THD_WIDE_PARTIAL_MAX_TILES = 8  # D_v < D_qk: up to this many query tiles with the last at most half full trail
+SM120_PAGED_THD_WIDE_M64_SQ = 64  # D_v < D_qk: up to this many query rows run on one 64-row tile (heuristics._SM120_THD_WIDE_SHORT_TILE_M)
 SM120_PAGED_THD_SHORT_MIN_KV = 512  # narrow unpacked short queries: shorter caches trail (1.04-1.13 at 256 keys)
 SM120_PAGED_THD_PACK_MAX_SQ = 64  # GQA D64: up to this many query tokens lead packed (heuristics._SM120_THD_PACK_MAX_SQ) ...
 SM120_PAGED_THD_PACK_MIN_UNITS = 64  # ... once b * h_kv * ceil(s_q * G / 128) packed units fill this many (heuristics._SM120_THD_PACK_MIN_UNITS)
@@ -884,6 +885,10 @@ def _sm120_paged_thd_wide_lead(facts) -> bool:
     """Whether FROST leads a THD-query, paged-KV half graph with max(D) > 128 on SM120 (module docstring)."""
     tiles = -(-facts.s_q // SM120_PAGED_THD_Q_TILE)
     units = facts.b * facts.h_q * tiles
+    short_plain = facts.window_left is None and not facts.has_sink and facts.s_kv >= SM120_PAGED_THD_WIDE_SHORT_MIN_KV
+    if facts.d_v < facts.d_qk and facts.s_q <= SM120_PAGED_THD_WIDE_M64_SQ:
+        # One 64-row tile per sequence and head: plain launches lead within one wave of them.
+        return short_plain and 0 < units <= (facts.device_sm_count or 0)
     if not facts.device_sm_count or facts.s_q < SM120_PAGED_THD_WIDE_MIN_SQ or units < facts.device_sm_count // 2:
         return False
     if facts.d_v > facts.d_qk > SM120_PAGED_THD_NARROW_HEAD:
@@ -891,7 +896,6 @@ def _sm120_paged_thd_wide_lead(facts) -> bool:
     half_tail = (facts.s_q - 1) % SM120_PAGED_THD_Q_TILE < SM120_PAGED_THD_Q_TILE // 2
     if facts.d_v < facts.d_qk and tiles <= SM120_PAGED_THD_WIDE_PARTIAL_MAX_TILES and half_tail:
         return False
-    short_plain = facts.window_left is None and not facts.has_sink and facts.s_kv >= SM120_PAGED_THD_WIDE_SHORT_MIN_KV
     if facts.s_q <= SM120_PAGED_THD_SHORT_Q and not short_plain:
         return False
     narrow_band = facts.window_left is not None and facts.window_left + 1 < SM120_PAGED_THD_WIDE_MIN_WINDOW

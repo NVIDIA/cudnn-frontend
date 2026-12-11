@@ -897,8 +897,9 @@ def test_sm120_paged_thd_packed_placement_properties():
 def test_sm120_paged_thd_wide_placement_properties():
     """SM120 THD queries over paged K/V past D128. Decode and 16-row queries trail, and short queries trail a band, a sink and a
     short cache; more batch or a longer band never turns a lead into a trail, nor does a smaller GPU; D_v < D_qk under a short band
-    or with a half-empty last tile of up to eight trails; V wider than a QK past D64 trails short queries; dense queries over the
-    same pages trail; and every width leads somewhere."""
+    or with a half-empty last tile of two to eight trails; V wider than a QK past D64 trails short queries; dense queries over the
+    same pages trail; and every width leads somewhere. D_v < D_qk queries one 64-row tile holds lead plain launches within one
+    wave of units instead, so there more batch or a smaller GPU only turns a lead into a trail."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
@@ -917,13 +918,17 @@ def test_sm120_paged_thd_wide_placement_properties():
             grid = [[at(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v, window_left=w) for w in bands] for b in batches]
             where = f"d{d_qk}x{d_v} kv{s_kv} q{q}"
             led |= any(map(any, grid))
-            if q < placement.SM120_PAGED_THD_WIDE_MIN_SQ:
+            m64 = d_v < d_qk and 1 < q <= placement.SM120_PAGED_THD_WIDE_M64_SQ
+            if m64:
+                one_wave = [b * paged["h_q"] <= 188 for b in batches]
+                assert [row[-1] for row in grid] == [w and s_kv >= placement.SM120_PAGED_THD_WIDE_SHORT_MIN_KV for w in one_wave], f"{where}: plain lead"
+            elif q < placement.SM120_PAGED_THD_WIDE_MIN_SQ:
                 assert not any(map(any, grid)), f"{where}: a decode-shaped query leads"
             if q <= placement.SM120_PAGED_THD_SHORT_Q:
                 assert not any(any(row[:-1]) for row in grid), f"{where}: a short query leads under a band"
                 assert not at(s_q=q, b=batches[-1], s_kv=s_kv, d_qk=d_qk, d_v=d_v, has_sink=True), f"{where}: a short query leads with a sink"
                 assert s_kv >= placement.SM120_PAGED_THD_WIDE_SHORT_MIN_KV or not any(map(any, grid)), f"{where}: a short query leads a short cache"
-            if d_v < d_qk and q in (placement.SM120_PAGED_THD_WIDE_MIN_SQ, 129, 257, 777):
+            if d_v < d_qk and q in (129, 257, 777):
                 assert not any(map(any, grid)), f"{where}: D_v < D_qk leads with a half-empty last tile"
             if d_v > d_qk > placement.SM120_PAGED_THD_NARROW_HEAD and q < placement.SM120_PAGED_THD_WIDE_V_MIN_SQ:
                 assert not any(map(any, grid)), f"{where}: V wider than QK leads a short query"
@@ -932,10 +937,11 @@ def test_sm120_paged_thd_wide_placement_properties():
                 if d_v < d_qk:
                     assert not row[0], f"{where}: D_v < D_qk leads under a short band"
             for col in zip(*grid):
-                assert list(col) == sorted(col), f"{where}: a bigger batch turns a lead into a trail"
+                assert list(col) == sorted(col, reverse=m64), f"{where}: batch moves the lead the wrong way"
             for b in batches:
                 cell = dict(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v)
-                assert not at(sms=376, **cell) or at(**cell), f"{where} b{b}: a smaller GPU trails"
+                if_led, then_led = (at(**cell), at(sms=376, **cell)) if m64 else (at(sms=376, **cell), at(**cell))
+                assert not if_led or then_led, f"{where} b{b}: the GPU size moves the lead the wrong way"
                 assert q <= 16 or not at(thd=False, **cell), f"{where} b{b}: dense queries over paged K/V lead on the prefill body"
         assert led, f"d{d_qk}x{d_v} kv{s_kv}: never leads"
 
