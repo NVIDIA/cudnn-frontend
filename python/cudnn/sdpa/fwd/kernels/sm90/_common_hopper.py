@@ -174,17 +174,19 @@ def rescale_output(output, factors: cutlass.Vector):
 
 
 @cute.jit
-def store_fragment(words: cutlass.Vector, region: cutlass.Array, tid, column0: cutlass.Constexpr = 0):
+def store_fragment(words: cutlass.Vector, region: cutlass.Array, tid, column0: cutlass.Constexpr = 0, slab_elems: cutlass.Constexpr = 4096):
     """Store one m64 fragment to SW128 slabs with ``stmatrix.x4``, from tile column ``column0`` (a multiple of 16).
 
     All 128 lanes participate; four packed words per lane cover one 16x16 warp
-    tile. The caller owns conversion, readiness, and proxy publication.
+    tile. Slab ``c`` (head columns 64c .. 64c+63) starts ``slab_elems`` after slab
+    ``c - 1``: 4096 for slabs of 64 rows, more when the rows sit inside taller slabs.
+    The caller owns conversion, readiness, and proxy publication.
     """
     for block in cutlass.range_constexpr(words.shape[0] // 4):
         lane = tid % cute.arch.WARP_SIZE
         row = 16 * (tid // cute.arch.WARP_SIZE) + lane % 8 + 8 * ((lane // 8) % 2)
         column = column0 + 16 * block + 8 * (lane // 16)
-        offset = (column // 64) * 4096 + row * 64 + swizzle_xor_128b(row, column % 64)
+        offset = (column // 64) * slab_elems + row * 64 + swizzle_xor_128b(row, column % 64)
         prims.stmatrix(region.data_ptr() + offset, words[4 * block : 4 * block + 4], prims.MMALayout.ROW)
 
 

@@ -4105,18 +4105,23 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     order the template's route proposes (_sched_points with ``d128``): its other orders measured slower on causal
     graphs on H100 SXM, so the remaining slots go to the D512 body's sets, split and packed runners among them. Empty on
     every other row and graph, and below config_sm90.D128_LEAD_MIN_SQ query rows, where the D512 body's 64-row and
-    packed decode tiles keep the row's order (the template stays reachable by pinning its tile)."""
-    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, D192_128_FLAVOR, FLAVOR_TILES
+    packed decode tiles keep the row's order (the template stays reachable by pinning its tile). At exact (256, 256) the
+    set is the multi-Q body's 128 x 64 tile, and only inside config_sm90.multi_q_d256_lead, where placement leads."""
+    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, D192_128_FLAVOR, D256_FLAVOR, FLAVOR_TILES, multi_q_d256_lead
 
     caps = spec.capabilities
-    tile_m, tile_n = FLAVOR_TILES[D192_128_FLAVOR if (facts.d_qk, facts.d_v) == D192_128_FLAVOR else (128, 128)]
+    shape = (facts.d_qk, facts.d_v)
+    if shape == D256_FLAVOR and not multi_q_d256_lead(facts):
+        return []
+    tile_m, tile_n = FLAVOR_TILES[shape if shape in (D192_128_FLAVOR, D256_FLAVOR) else (128, 128)]
     lead = SdpaFwdKnobs(tile_m=tile_m, tile_n=tile_n, cga=1, pack_gqa=False, split_kv=1)
     if caps.sm_lo != 90 or 128 not in effective_tile_ms(caps, facts, lead) or mismatch(caps, facts, lead) is not None:
         return []
     # THD runs on the 128 tile when pinned (config_sm90.D128_PINNED_ONLY); no timing yet places it ahead of the D512 body.
     if facts.s_q < D128_LEAD_MIN_SQ or facts.thd:
         return []
-    scheds = _sched_points(caps, facts, d128=True)
+    # D256 runs one tile per CTA on causal plans (no walk), in the order the generic oracle proposes.
+    scheds = _sched_points(caps, facts, d128=shape != D256_FLAVOR)
     first, _ = _auto_sched_cga(spec, facts, split_kv=1, sched_policy=scheds[0], pack_gqa=False)
     unsplit = replace(lead, sched_policy=first)
     split = _sm90_d192_128_split(caps, facts, tile_m, tile_n) if (facts.d_qk, facts.d_v) == D192_128_FLAVOR else 1
