@@ -589,7 +589,8 @@ cuDNN legs at cuDNN 9.24.0.43, where the backend's engine 8 ran 3.6-5.1x FROST's
 Declared S_q 1-15 (study sm100_paged_short_declared_q_20261211): an exact paged THD declaration below 16 matched no lead
 (this prefix rule and the paged split choosers started at 8 / 16), so it fell to TRAIL and the backend's engine 8 / 10 ran
 it (e.g. B200 32/8 d128 b4 KV 64K S_q 8: 1354 us vs 176 us for FROST at a declared 16). The four floors now start at 1 on
-cc 10.0 / 10.3 (Rubin keeps 16). FlashInfer's paged wrapper, recorded facts, bf16 causal HND page 16, cuDNN 9.30 nightly,
+cc 10.0 / 10.3 (Rubin keeps 16), for THD Q only and, in the prefix rule, S_kv >= 2048 (dense Q, e.g. Q = 1 decode, keeps its
+own placement). FlashInfer's paged wrapper, recorded facts, bf16 causal HND page 16, cuDNN 9.30 nightly,
 B200 / B300 1000 W / 1100 W: 288 lattice cells (d64 / d128 / d256, groups 1 / 3 / 4 / 5 / 8 / 16, S_q 1 / 3 / 8 / 15,
 b 1-16, S_kv 4096-65552) and a 72-cell seeded holdout off the lattice (groups 2 / 6 / 8 / 16 at fresh head counts, S_q 2-14, b 2-12,
 S_kv 3000-100000). The 208 train cells whose default changed (backend -> FROST) came to 0.102 / 0.098 of the backend
@@ -1021,7 +1022,8 @@ SM100_FP8_PAGED_D128_PAGES = (16, 32, 64)  # measured page sizes
 FP8_SYNTH_KV_MIN_TILE_KV = 2**21  # S_kv off the KV tile, mask-free: Q tiles * s_kv from which FROST wins (0.41-0.89)
 SM100_PAGED_GQA16_MAX_B = 4  # SM100 paged bf16 GQA prefill: measured batch range (module docstring)
 SM100_PAGED_D128_PREFIX_MAX_B = 64  # SM100 paged bf16 d128 GQA prefix lead: measured bounds (module docstring)
-SM100_PAGED_D128_PREFIX_Q = (1, 2048)  # declared S_q 1-15: study sm100_paged_short_declared_q_20261211
+SM100_PAGED_D128_PREFIX_Q = (1, 2048)  # declared S_q 1-15: study sm100_paged_short_declared_q_20261211, THD Q only
+SM100_PAGED_D128_PREFIX_SHORT_MIN_KV = 2048  # S_q 1-15: the paged split envelopes' S_kv floor
 SM100_PAGED_D128_PREFIX_MAX_KV = 131072
 SM100_PAGED_D128_PREFIX_PAGES = (16, 64)
 SM100_PAGED_D128_PREFILL_CCS = ((10, 0), (10, 3))  # the paged bf16 d128 GQA prefill / full-square leads: measured on both parts
@@ -2321,6 +2323,7 @@ def _sm100_paged_d128_prefix(facts) -> bool:
         and group in (4, 8, 16)
         and 1 <= facts.b <= SM100_PAGED_D128_PREFIX_MAX_B
         and SM100_PAGED_D128_PREFIX_Q[0] <= facts.s_q <= SM100_PAGED_D128_PREFIX_Q[1]
+        and (facts.s_q >= 16 or (facts.thd and facts.s_kv >= SM100_PAGED_D128_PREFIX_SHORT_MIN_KV))
         and facts.s_q < facts.s_kv <= SM100_PAGED_D128_PREFIX_MAX_KV
         and facts.page_size in SM100_PAGED_D128_PREFIX_PAGES
         and facts.causal
