@@ -259,8 +259,12 @@ a two-subgroup row; each joins the existing parametrized suite of its body.
 - `sdpa_bwd_sm120_f16_fused` serves `attn_scale <= 0`, and packed graphs up to
   D256 on `sdpa_bwd_sm120_f16_two_subgroup` serve `D_V > D_QK`, sliding windows
   and `attn_scale <= 0`. The packed path up to D256 declines a deterministic
-  request, as before; the fused kernel multiplies a nonzero scale as before, so
-  its replay and golden cases are unchanged.
+  request, as before; the fused kernel multiplies a positive scale as before, so
+  its replay and golden cases are unchanged. The negative-scale and zero-scale
+  arms of the fused kernel take no golden:
+  `test_sdpa_bwd_dsl_sm120_deterministic_bitwise_nonpositive_scale` replays a
+  causal D64 graph three times at each and compares dQ / dK / dV bytes, and
+  `test_sdpa_bwd_dsl_sm120_nonpositive_scale` checks their values.
 - `sdpa/frost/test_sdpa_fwd_thd_sm80.py` runs on cc 9.0, 10.0, 10.3, 10.7 and
   12.x through `sdpa_fwd_prefill_sm80_later_parts`, the SM80 forward bodies
   compiled for the part. Its replay cases
@@ -269,7 +273,7 @@ a two-subgroup row; each joins the existing parametrized suite of its body.
   executions bytewise; it takes no golden.
 - `sdpa_bwd_sm120_f16_fused` serves `D_V > D_QK` on the equal geometry of the
   value width (`test_sdpa_bwd_dsl_sm120_value_head_wider_than_query_head`,
-  FP64 gradients); the fused kernel is unchanged.
+  gradients against the suite's FP32 reference); the fused kernel is unchanged.
 
 | Device | Suite | Result |
 |---|---|---|
