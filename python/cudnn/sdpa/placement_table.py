@@ -531,6 +531,12 @@ def log2_tiles(facts) -> float:
     return math.log2(max(1, facts.b * facts.h_kv * -(-facts.s_q * group // 128)))
 
 
+def log2_kv_tiles(facts) -> float:
+    """log2 of a key-owner backward's grid, b * h_kv * ceil(s_kv / 128): one CTA per 128-key tile and KV head, which few KV heads
+    or short keys leave under one wave however many query heads share them (``tiles`` counts the query side)."""
+    return math.log2(max(1, facts.b * facts.h_kv * -(-facts.s_kv // 128)))
+
+
 def log2_q_rows(facts) -> float:
     """log2 of the query rows in flight, b * h_q * s_q: what fills the SMs when KV cannot split and one tile runs all heads."""
     return math.log2(max(1, facts.b * facts.h_q * facts.s_q))
@@ -554,7 +560,7 @@ def log2_cluster_waves(facts) -> float:
     return math.log2(max(1, PAGED_UNPACKED_CLUSTER_CTAS * clusters) / sms) if sms else math.inf
 
 
-FEATURES = {"cost": log2_work, "tiles": log2_tiles, "rows": log2_q_rows, "kv": log2_kv, "q": log2_q, "waves": log2_cluster_waves}
+FEATURES = {"cost": log2_work, "tiles": log2_tiles, "rows": log2_q_rows, "kv": log2_kv, "q": log2_q, "waves": log2_cluster_waves, "kv_tiles": log2_kv_tiles}
 """The scalars a class may be thresholded on; the generator picks, per class, the one its data is monotone in."""
 
 
