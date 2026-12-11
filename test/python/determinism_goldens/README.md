@@ -13,12 +13,13 @@ the suites of those rows run on cc 8.6 as they do on cc 8.9.
 - `sdpa/frost/test_sdpa_bwd_sm89.py`: the deterministic cells of
   `test_graph_dense` (FP16 and BF16; head pairs 256/256, 192/128, 160/160,
   200/136, 128/128 and 64/64; unmasked, causal, left window and bottom-right
-  window; with and without padding) and of
-  `test_graph_thd_with_physical_origins` execute repeatedly and compare
+  window; with and without padding) execute three times and compare
   dQ / dK / dV bytes after the FP64 reference;
   `test_deterministic_replay_and_capture` (D256 GQA packed THD, bottom-right
   causal with a left window) replays three times and then replays a CUDA Graph
-  on changed inputs.
+  on changed inputs. The deterministic cells of
+  `test_graph_thd_with_physical_origins` execute twice against the FP64
+  reference; they do not compare bytes between the two launches.
 - `sdpa/frost/test_sdpa_bwd_wide_sm80.py`:
   `test_wide_deterministic_replay_batch_and_capture` and
   `test_d576_deterministic_replay_batch_and_capture` run the replay, batch and
@@ -35,7 +36,12 @@ the suites of those rows run on cc 8.6 as they do on cc 8.9.
 | cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_bwd_wide_sm80.py -k deterministic` | 9 passed, 6 skipped (the cc 9.0 / 10.x cases) |
 | cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_dense_cu_lengths_determinism.py test_sdpa_dense_cu_lengths.py` | 146 passed |
 | cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_bwd_sm89.py test_sdpa_bwd_wide_sm80.py -m "L0 or L1"`, every gradient against FP64 | 420 passed, 26 skipped (the cc 9.0 / 10.x cases) |
-| cc 8.0 (A100), cc 8.6 (RTX A6000), cc 9.0 (H100), cc 10.7, cc 12.0 (RTX 5090) | the SDPA test files this change touches, the suites of its rows, the contract suites and `sdpa/torch`, L0 | 3817, 3564, 3747, 3719 and 3921 passed; none failed |
+| cc 8.0 (A100, 108 SMs) | the targeted set (last command below), L0 | 3817 passed, 1279 skipped; none failed |
+| cc 8.6 (RTX A6000, 84 SMs) | the targeted set (last command below), L0 | 3564 passed, 1532 skipped; none failed |
+| cc 9.0 (H100, 132 SMs) | the targeted set (last command below), L0 | 3747 passed, 1349 skipped; none failed |
+| cc 10.3 (B300, 148 SMs) | the targeted set (last command below), L0 | 4069 passed, 1032 skipped; none failed |
+| cc 10.7 | the targeted set (last command below), L0 | 3723 passed, 1378 skipped; none failed |
+| cc 12.0 (RTX 5090, 170 SMs) | the targeted set (last command below), L0 | 3924 passed, 1177 skipped; none failed |
 
 Runtime on every device: PyTorch 2.15.0+cu132, CUDA 13.2, cuDNN 92900, CuTe DSL
 4.8.1 (compiles with CUDA 13.4), TVM FFI 0.1.16. The cc 8.6 device ran driver
@@ -47,7 +53,31 @@ export CUBLAS_WORKSPACE_CONFIG=:4096:8
 python -m pytest -m "L0 or L1" -q -rs sdpa/frost/test_sdpa_bwd_sm89.py -k "det1 or deterministic"
 python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_bwd_wide_sm80.py -k deterministic
 python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py sdpa/frost/test_sdpa_dense_cu_lengths.py
+python -m pytest -m L0 -q -rs sdpa/frost/test_band_capabilities.py sdpa/frost/test_sdpa_backend_guard.py \
+  sdpa/frost/test_sdpa_bwd_backend_guard.py sdpa/frost/test_sdpa_bwd_d128_accum_explicit_engines.py \
+  sdpa/frost/test_sdpa_bwd_d192_sm100.py sdpa/frost/test_sdpa_bwd_d256_envelope_sm107.py \
+  sdpa/frost/test_sdpa_bwd_d256_implementation_determinism.py sdpa/frost/test_sdpa_bwd_d256_sm100.py \
+  sdpa/frost/test_sdpa_bwd_d512_explicit_engines.py sdpa/frost/test_sdpa_bwd_d512_sm107.py \
+  sdpa/frost/test_sdpa_bwd_dsl_sm100.py sdpa/frost/test_sdpa_bwd_dsl_sm120.py sdpa/frost/test_sdpa_bwd_heuristics.py \
+  sdpa/frost/test_sdpa_bwd_sm107_d256_contract.py sdpa/frost/test_sdpa_bwd_sm120_wide.py \
+  sdpa/frost/test_sdpa_bwd_sm89.py sdpa/frost/test_sdpa_bwd_thd_capacity.py sdpa/frost/test_sdpa_bwd_thd_sm120.py \
+  sdpa/frost/test_sdpa_bwd_thd_sm120_eligibility.py sdpa/frost/test_sdpa_bwd_wide_sm80.py \
+  sdpa/frost/test_sdpa_dense_cu_lengths.py sdpa/frost/test_sdpa_frontend_integration.py \
+  sdpa/frost/test_sdpa_fwd_d256_implementation_contract.py sdpa/frost/test_sdpa_fwd_heuristics.py \
+  sdpa/frost/test_sdpa_fwd_sm90_wide_implementation.py sdpa/frost/test_sdpa_fwd_thd_sm80.py \
+  sdpa/frost/test_sdpa_graph_analyzer.py sdpa/frost/test_sdpa_native_admission_sm80.py \
+  sdpa/frost/test_sdpa_sm8x_sm110_parts.py sdpa/frost/test_split_kv_heuristic.py sdpa/frost/test_sdpa_bwd_sm90.py \
+  sdpa/frost/test_sdpa_bwd_explicit_engines.py sdpa/frost/test_placement_table.py \
+  sdpa/frost/test_sdpa_bwd_prepared_sm80.py sdpa/frost/test_sdpa_bwd_thd_sm80.py \
+  sdpa/frost/test_sdpa_dense_cu_lengths_determinism.py sdpa/frost/test_sdpa_bwd_thd_sm120_gqa.py \
+  sdpa/frost/test_sdpa_fwd_sm80_half_engines.py sdpa/frost/test_sdpa_fwd_placement.py \
+  sdpa/cutedsl/test_sdpa_bwd_sm80.py sdpa/torch
 ```
+
+The targeted set is the SDPA test files this change touches, the suites of its rows, the shared contract suites
+and `sdpa/torch`. Every file gates its cases by compute capability; the skipped tests are the cases of the other
+parts. The cc 8.0, 8.6 and 9.0 runs are on the change as first committed; the cc 10.3, 10.7 and 12.0 runs include
+the later changes to the cc 12.x fused backward, the torch provider and the compile gates.
 
 Not covered here: batch reordering and duplication of the `sdpa_bwd_sm89`
 graphs up to D256 on either part (the wide checks cover them above D256);

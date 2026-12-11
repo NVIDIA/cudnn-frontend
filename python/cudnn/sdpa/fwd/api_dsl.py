@@ -8663,6 +8663,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
         self._k_mod = _sm80_load_kernel_module(self.flavor, self._params, getattr(selected_kernel, "kernel_file", None))
         self.kernel_template = getattr(self._k_mod, "TEMPLATE_NAME", os.path.splitext(os.path.basename(self._k_mod.__file__))[0])
         if self.thd:
+            from cudnn.frost.compiled_cache import memo_device
             from cudnn.sdpa.fwd.kernels.sm80.prepared_host import compile_thd_host
 
             self._sm80_extended_origins = self.paged or self._sm80_origin_geometry is not None or any(s is not None for s in self._thd_origin_batch_strides)
@@ -8675,7 +8676,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                 lse_stride=self._lse_stride,
                 initialize_outputs=False,
                 gpu_arch=self._packed_gpu_arch,
-                device_part=None if self._packed_gpu_arch else self._device_cc,
+                device_key=memo_device(),
                 o_stride=(int(self.o_desc.stride[2]), int(self.o_desc.stride[1])),
                 dimensions=(self.head_dim_qk, self.head_dim_v),
                 paged_geometry=(

@@ -2874,12 +2874,12 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     if cutedsl_too_old(version):
         want = ".".join(str(v) for v in CUTEDSL_MIN_VERSION)
         return f"requires nvidia-cutlass-dsl >= {want}; found {version[1]}"
-    from cudnn.frost.device import dsl_target_error
+    from cudnn.frost.device import dsl_compiler_error, dsl_target_error
 
     target_error = dsl_target_error()
     if target_error is not None:
         return target_error
-    arch_error = cutedsl_arch_requirement_error(cc)
+    arch_error = cutedsl_arch_requirement_error(cc) or dsl_compiler_error(cc)
     if arch_error is not None:
         return arch_error
     if capabilities.d_pad_multiple and (facts.d_qk, facts.d_v) not in capabilities.d_shapes:

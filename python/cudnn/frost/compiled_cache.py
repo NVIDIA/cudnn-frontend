@@ -669,6 +669,13 @@ def _memo_device() -> Tuple[Optional[int], Optional[int]]:
     return ordinal(_dev.current_device), ordinal(_dev.ambient_device)
 
 
+def memo_device() -> Tuple[Optional[int], Optional[int]]:
+    """The device pair :func:`compile_cached` keys its in-process memo by. A cache placed in front of
+    :func:`compile_cached` adds this pair to its own key, so that it never returns one device context's object to
+    another."""
+    return _memo_device()
+
+
 def _locked_compile(cute, fn, args, kwargs):
     """``cute.compile`` under :func:`dsl_compile_lock`. Two keys may miss at once, but their traces must not overlap in
     one process (see ``_DSL_COMPILE_LOCK``); other processes are unaffected."""

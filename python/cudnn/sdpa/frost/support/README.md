@@ -71,6 +71,16 @@ Detectors: `test_dsl_target_error_names_a_device_zero_of_another_part` and
 `test_every_row_declines_when_the_dsl_targets_another_part` in
 `test_band_capabilities.py`.
 
+On a cc 10.7 device the compiler the installed CuTe DSL is bound to must be
+CUDA 13.4 or newer; an older one has no target for that part. Every forward
+and backward FROST row then declines before compilation, with a reason that
+names both versions; backend plans are unaffected.
+Enforcement: `dsl_compiler_error` in [frost/device.py](../../../frost/device.py)
+and `cutedsl_compiler_requirement_error` in
+[frost/buffers.py](../../../frost/buffers.py), read by the same two checks.
+Detector: `test_cc_10_7_plans_need_a_dsl_compiler_with_the_target` in
+`test_sdpa_sm8x_sm110_parts.py`.
+
 ## Reading a support page
 
 - **Supported** means an engine serves the stated graph domain, subject to all
