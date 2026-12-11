@@ -144,11 +144,25 @@ def _instruction_format(in_fmt, n, k, family):
     return mx_class_for(in_fmt, family)
 
 
-def widen_in_kernel(m: int, n: int) -> bool:
-    """Where a BF16 activation is widened (measured, B300). In the kernel each N tile widens its own copy of A on the 1-CTA
-    instruction; the cast pass widens A once, at the cost of a launch and 6 bytes per element of traffic. The kernel wins
-    when the launch dominates (decode) or when one or two N tiles cover the weight (a narrow router at large M)."""
-    return n <= TF32_WIDEN_KERNEL_MAX_N and (m <= TF32_WIDEN_KERNEL_DECODE_M or (n <= TF32_WIDEN_KERNEL_NARROW_N and m >= TF32_WIDEN_KERNEL_NARROW_M))
+def _decode_tile_n(m: int, n: int, chunks: int, sm_count: int) -> int:
+    """The widened decode placement's tile N: the narrowest of at least 32 whose tiles fit one wave."""
+    return next((tn for tn in (32, 64, 128, 256) if -(-m // 64) * -(-n // tn) * chunks <= sm_count), 256)
+
+
+def _decode_folds_in_cluster(m: int, n: int, chunks: int, sm_count: int) -> bool:
+    """Whether the widened decode placement folds the chunks in a cluster (else it takes the workspace split)."""
+    return chunks <= TF32_DECODE_MAX_CLUSTER_K or -(-m // 64) * -(-n // _decode_tile_n(m, n, chunks, sm_count)) * chunks <= sm_count // 2
+
+
+def widen_in_kernel(m: int, n: int, chunks: int, sm_count: int) -> bool:
+    """Where a BF16 activation is widened (measured, B300 / B200). In the kernel each N tile widens its own copy of A on the
+    1-CTA instruction; the cast pass widens A once, at the cost of a launch and 6 bytes per element of traffic. The kernel wins at decode when its placement folds the chunks in a cluster (with
+    the workspace split the cast pass is level or ahead), and when one or two N tiles cover the weight at large M."""
+    if n > TF32_WIDEN_KERNEL_MAX_N:
+        return False
+    if m <= TF32_WIDEN_KERNEL_DECODE_M:
+        return _decode_folds_in_cluster(m, n, chunks, sm_count)
+    return n <= TF32_WIDEN_KERNEL_NARROW_N and m >= TF32_WIDEN_KERNEL_NARROW_M
 
 
 def _ctas(m, n, knobs):
@@ -162,15 +176,12 @@ def _widened_decode(candidates, m, n, chunks, sm_count):
     within TF32_STAGE_MAX_BYTES in all (the widest below that). None when no such record is a candidate (the cost model places
     those)."""
     tm = 64
-    tns = [tn for tn in (32, 64, 128, 256) if -(-m // tm) * -(-n // tn) * chunks <= sm_count] or [256]
+    tn = _decode_tile_n(m, n, chunks, sm_count)
     rows = min(tm, max(8, 1 << (m - 1).bit_length()))  # the A box rows (`kernel._a_box_rows`): FP32 ring + BF16 landing per K
-    want = min(128, max(32, TF32_STAGE_B_BYTES // (4 * tns[0])), TF32_STAGE_MAX_BYTES // (6 * rows + 4 * tns[0]))
+    want = min(128, max(32, TF32_STAGE_B_BYTES // (4 * tn)), TF32_STAGE_MAX_BYTES // (6 * rows + 4 * tn))
     # the in-cluster fold of every chunk, or the workspace split where that cluster would be too wide for the grid
-    wide = chunks > TF32_DECODE_MAX_CLUSTER_K and -(-m // tm) * -(-n // tns[0]) * chunks > sm_count // 2
-    ck = 1 if wide else chunks
-    pool = [
-        c for c in candidates if c.mma_tiler_mn == (tm, tns[0]) and c.cluster_k == ck and not c.cta_chunks and c.raster_along == "m" and c.swizzle_size == 1
-    ]
+    ck = chunks if _decode_folds_in_cluster(m, n, chunks, sm_count) else 1
+    pool = [c for c in candidates if c.mma_tiler_mn == (tm, tn) and c.cluster_k == ck and not c.cta_chunks and c.raster_along == "m" and c.swizzle_size == 1]
     if not pool:
         return None
     kb = min({c.k_block or 32 for c in pool}, key=lambda kb: (kb > want, -kb))
@@ -218,7 +229,7 @@ def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, c
     capacity = dict(capacities)
     fmt = _instruction_format(in_fmt, n, k, part.family)
     chunks = chunks_for(n, k, fmt)
-    widen = ("kernel" if widen_in_kernel(m, n) else "prepass") if widen_a else ""
+    widen = ("kernel" if widen_in_kernel(m, n, chunks, sm_count) else "prepass") if widen_a else ""
     knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen == "kernel")
     pm, pn = (n, m) if knobs.swap_ab else (m, n)
     cm, cn = knobs.cluster_shape_mn
