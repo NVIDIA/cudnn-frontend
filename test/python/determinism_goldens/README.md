@@ -263,8 +263,9 @@ a two-subgroup row; each joins the existing parametrized suite of its body.
   its replay and golden cases are unchanged. The negative-scale and zero-scale
   arms of the fused kernel take no golden:
   `test_sdpa_bwd_dsl_sm120_deterministic_bitwise_nonpositive_scale` replays a
-  causal D64 graph three times at each and compares dQ / dK / dV bytes, and
-  `test_sdpa_bwd_dsl_sm120_nonpositive_scale` checks their values.
+  causal D64 graph three times at each under a deterministic request, compares
+  dQ / dK / dV bytes and checks the first run against the reference gradients;
+  `test_sdpa_bwd_dsl_sm120_nonpositive_scale` checks the default route's values.
 - `sdpa/frost/test_sdpa_fwd_thd_sm80.py` runs on cc 9.0, 10.0, 10.3, 10.7 and
   12.x through `sdpa_fwd_prefill_sm80_later_parts`, the SM80 forward bodies
   compiled for the part. Its replay cases

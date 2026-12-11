@@ -1265,8 +1265,9 @@ def test_sdpa_bwd_dsl_sm120_deterministic_numeric(mask: str):
     )
 
 
-def _run_bitwise_case(n_runs: int = 3, padding: tuple[list[int], list[int]] | None = None, **case_kwargs) -> None:
-    """Same inputs, ``n_runs`` independent graph runs: outputs must be bitwise equal."""
+def _run_bitwise_case(n_runs: int = 3, padding: tuple[list[int], list[int]] | None = None, check_reference: bool = False, **case_kwargs) -> None:
+    """Same inputs, ``n_runs`` independent graph runs: outputs must be bitwise equal. ``check_reference`` also compares
+    the runs' raw bytes and the first run with the reference gradients."""
 
     batch, heads, dtype = 2, 4, torch.float16
     s_q = case_kwargs.pop("s_q", 1024)
@@ -1279,7 +1280,7 @@ def _run_bitwise_case(n_runs: int = 3, padding: tuple[list[int], list[int]] | No
     k = _bhsd(batch, h_kv, s_kv, head_dim, dtype)
     v = _bhsd(batch, h_kv, s_kv, head_dim_v, dtype)
     do = _bhsd(batch, heads, s_q, head_dim_v, dtype)
-    o, stats, _, _, _, _ = _ref_bwd(
+    o, stats, dq_ref, dk_ref, dv_ref, _ = _ref_bwd(
         q,
         k,
         v,
@@ -1300,6 +1301,13 @@ def _run_bitwise_case(n_runs: int = 3, padding: tuple[list[int], list[int]] | No
         assert torch.equal(dq, dq0), f"run {run_i}: dQ is not bitwise reproducible"
         assert torch.equal(dk, dk0), f"run {run_i}: dK is not bitwise reproducible"
         assert torch.equal(dv, dv0), f"run {run_i}: dV is not bitwise reproducible"
+    if check_reference:
+        from determinism_utils import assert_bitwise
+
+        for run_i, (dq, dk, dv, _, _) in enumerate(runs[1:], start=1):
+            assert_bitwise({"dq": dq, "dk": dk, "dv": dv}, {"dq": dq0, "dk": dk0, "dv": dv0}, f"run {run_i}")
+        for got, ref in ((dq0, dq_ref), (dk0, dk_ref), (dv0, dv_ref)):
+            torch.testing.assert_close(got.float(), ref.float(), **_tolerances(dtype))
 
 
 @pytest.mark.L0
@@ -1320,9 +1328,9 @@ def test_sdpa_bwd_dsl_sm120_deterministic_bitwise(head_dim: int, mask: str):
 @pytest.mark.parametrize("scale", [-0.1, 0.0], ids=["negative", "zero"])
 @torch_fork_set_rng(seed=13)
 def test_sdpa_bwd_dsl_sm120_deterministic_bitwise_nonpositive_scale(scale: float):
-    """Repeated deterministic runs at attn_scale <= 0, with masked scores, are bitwise identical."""
+    """Repeated deterministic runs at attn_scale <= 0, with masked scores, return identical bytes and the reference gradients."""
 
-    _run_bitwise_case(head_dim=64, is_causal=True, scale=scale)
+    _run_bitwise_case(head_dim=64, is_causal=True, scale=scale, check_reference=True)
 
 
 @pytest.mark.L0
