@@ -4257,6 +4257,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 uniform_kv=not (self._fp8 or self._low_bit_kv),
                 use_pdl=self.use_pdl,
             )
+        elif tile == 0 and selected is None and self.flavor == (128, 128):
+            return "CLUSTER_K_REDUCE=1 on the D128 single-Q tile is served through the graph API (engine sdpa_fwd_sm100_d128_single_q)"
         elif tile == 0:
             return "CLUSTER_K_REDUCE=1 is a form of the SM100 split decode tiles (D256 swap-AB, D128 single-Q); this plan does not lower onto either"
         else:

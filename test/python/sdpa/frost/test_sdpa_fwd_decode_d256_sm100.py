@@ -925,3 +925,6 @@ class TestClusterReduce:
     test_explicit_record_outside_the_form_is_declined = staticmethod(_checks.test_explicit_record_outside_the_form_is_declined)
     test_standalone_request_outside_the_form_is_declined = staticmethod(_checks.test_standalone_request_outside_the_form_is_declined)
     test_python_frame_refuses_an_unaligned_workspace = staticmethod(_checks.test_python_frame_refuses_an_unaligned_workspace)
+    test_d128_reduction_matches_reference_and_two_launch_bytes = staticmethod(_checks.test_d128_reduction_matches_reference_and_two_launch_bytes)
+    test_d128_byte_identity_element_budget = staticmethod(_checks.test_d128_byte_identity_element_budget)
+    test_d128_batch_invariance_and_replay = staticmethod(_checks.test_d128_batch_invariance_and_replay)
