@@ -112,7 +112,8 @@ def test_batch_invariant_tf32_requires_the_down_convert_note(gemm_device):
     ids=["two-bias-bf16", "four-fp32", "eight-bias-fp32", "four-tf32"],
 )
 def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device, monkeypatch, chunks, biased, out_dtype, weight_dtype):
-    """The three folds of one chunk count produce the same bytes; partial M and N tiles, a single row."""
+    """The three folds of one chunk count produce the same bytes; partial M and N tiles, a single row; for tf32 also every
+    k-tile width."""
     from cudnn.gemm.batch_invariant import _schedule
     from cudnn.gemm.batch_invariant._knobs import Knobs
 
@@ -139,6 +140,11 @@ def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device
     assert_bitwise(assert_replays(build(slice(None), cta_chunks=True)), expected, "in-CTA fold vs workspace split")
     assert_bitwise(assert_replays(build(slice(None), cluster_k=chunks)), expected, "in-cluster fold vs workspace split")
     assert_bitwise(build(slice(29, 30), cluster_k=chunks)(), {"out": expected["out"][29:30]}, "in-cluster fold, one row")
+    if weight_dtype == torch.float32:
+        # the wider k-tiles: the same fold, and the one-row operand on the box-row A ring
+        for k_block in (64, 128):
+            assert_bitwise(assert_replays(build(slice(None), k_block=k_block)), expected, f"k-tile {k_block} vs 32")
+            assert_bitwise(build(slice(29, 30), cluster_k=chunks, k_block=k_block)(), {"out": expected["out"][29:30]}, f"k-tile {k_block}, one row")
 
 
 @pytest.mark.gpu_exclusive

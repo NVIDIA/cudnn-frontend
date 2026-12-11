@@ -21,7 +21,7 @@ from cutlass.tensor_utils import LayoutEnum
 
 from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
-from .._formats import WIDENED_FMTS
+from .._formats import MMA_K_OF, WIDENED_FMTS
 from .._knobs import Knobs
 from .arithmetic import CuteF32, EpilogueChain, MainloopBlock
 from .epilogue import cluster_epilogue_loop, epilogue_loop
@@ -43,6 +43,22 @@ from .operands import (
 from .producer import tma_producer_loop
 from .scheduler import SchedParams, TileScheduler, build_grid
 from .widen import widen_loop
+
+
+def _rows_staged(layout, tile_m: int, rows: int):
+    """The widened A ring with ``rows`` rows per 128-byte swizzle atom column instead of ``tile_m``: the K-major layout's
+    k-atom and stage strides (the strides of at least ``tile_m * 32`` elements) scale by ``rows / tile_m``, the in-atom
+    strides stay. The MMA still reads ``tile_m`` rows from each atom start; the rows past ``rows`` belong to the next
+    atom, stage or buffer and feed only output rows past M, which the store clips."""
+    if rows == tile_m:
+        return layout
+    assert rows % 8 == 0 and tile_m % rows == 0, (rows, tile_m)
+
+    def scale(t):
+        return tuple(scale(x) for x in t) if isinstance(t, tuple) else (t * rows // tile_m if t >= tile_m * 32 else t)
+
+    o = layout.outer
+    return cute.make_composed_layout(layout.inner, 0, cute.make_layout(o.shape, stride=scale(o.stride)))
 
 
 class BlockGemm:
@@ -107,10 +123,10 @@ class BlockGemm:
         if cutlass.const_expr(self.widened):
             if cutlass.const_expr(a.element_type is not cutlass.BFloat16 or b.element_type is not IN_DT[self.in_fmt]):
                 raise TypeError(f"the widened class takes a BF16 A and an FP32 B: {a.element_type}, {b.element_type}")
-            bk = 1024 // 32  # one 128-byte swizzle atom of FP32 per stage row
+            bk = self.knobs.k_block or 1024 // 32  # K per stage: whole 128-byte swizzle atoms of FP32 per row
             landing = cute.make_layout((self.landing_rows, bk), stride=(bk, 1))
-            # the landing stage and the widened ring's barrier pair, per stage
-            extra = cute.size_in_bytes(cutlass.BFloat16, landing) + 16
+            # per stage: the landing stage, the widened ring's barrier pair, and the A rows past the box given back
+            extra = cute.size_in_bytes(cutlass.BFloat16, landing) + 16 - (self.knobs.tile_m - self.landing_rows) * bk * 4
         elif cutlass.const_expr(a.element_type != b.element_type):
             raise TypeError(f"A and B must have one type: {a.element_type} != {b.element_type}")
         st = StaticPlan(
@@ -123,18 +139,25 @@ class BlockGemm:
             LayoutEnum.from_tensor(c),
             cta_chunks=self.cta_chunks,
             in_fmt=self.in_fmt,
-            **({"stage_extra_bytes": extra} if self.widened else {}),
+            # the shrunk ring's last atom still spans tile_m rows (its overrun past the last stage) and the landing ring's alignment
+            **(
+                {"stage_extra_bytes": extra, "k_blocks": bk // MMA_K_OF[self.in_fmt], "reserve_smem_bytes": (self.knobs.tile_m - self.landing_rows) * 128 + 128}
+                if self.widened
+                else {}
+            ),
         )
         self.st = st
         assert OUT_DT[self.out_fmt] is c.element_type, (self.out_fmt, c.element_type)
         assert self.widened or a.element_type is IN_DT[self.in_fmt], (self.in_fmt, a.element_type)
         # the generator's mainloop block for this format: its lowering is what mma_loop executes, and one smem stage holds
         # exactly one block of it
-        self.block = MainloopBlock(self.in_fmt)
+        self.block = MainloopBlock(self.in_fmt, k_block_override=self.knobs.k_block if self.widened else 0)
         self.lowering = self.block.lowering()
         assert st.mma_tiler[2] == self.block.k_block, (st.mma_tiler, self.block.k_block)
+        a_smem_layout_staged = st.a_smem_layout_staged
         if cutlass.const_expr(self.widened):
             assert st.mma_tiler[2] == bk and cute.cosize(cute.select(st.a_smem_layout_staged.outer, mode=[0, 1, 2])) == st.mma_tiler[0] * bk, st.mma_tiler
+            a_smem_layout_staged = _rows_staged(a_smem_layout_staged, st.mma_tiler[0], self.landing_rows)
             tma = TmaSetup(st, a, b, c, a_landing=landing)
         else:
             tma = TmaSetup(st, a, b, c, a_rows=self.a_box_rows)
@@ -156,7 +179,7 @@ class BlockGemm:
             tma.atom_c,
             tma.tensor_c,
             st.cluster_layout_vmnk,
-            st.a_smem_layout_staged,
+            a_smem_layout_staged,
             st.b_smem_layout_staged,
             st.c_smem_layout_staged,
             st.epi_tile,
@@ -466,7 +489,7 @@ class BlockGemm:
                     sLand,
                     sA,
                     self.landing_rows,
-                    st.mma_tiler[0],
+                    self.landing_rows,
                     st.mma_tiler[2],
                     tidx - 32 * CONVERT_WARPS[0],
                     chunks=chunk_count,

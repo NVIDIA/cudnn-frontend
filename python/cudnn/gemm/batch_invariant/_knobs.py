@@ -14,7 +14,7 @@ from typing import Tuple
 
 from ._formats import BLOCK_K, BLOCK_SCALED, B_ELEM_BITS_OF, ELEM_BITS_OF, FP8_BLOCKSCALE_FMTS, MMA_K_OF, MX_MIXED_FMTS, WIDENED_FMTS, chunk_unit, k_granule
 
-K_BLOCK_VALUES = {"mxfp4w8a": (128, 256), "mxfp4w8a_k64": (128, 256)}
+K_BLOCK_VALUES = {"mxfp4w8a": (128, 256), "mxfp4w8a_k64": (128, 256), "tf32": (64, 128)}
 SWAP_K_BLOCK = {"mxfp4w8a_k64": 256}
 
 TILES_N = (32, 64, 128, 192, 256)
@@ -260,8 +260,10 @@ def can_implement(
             k_tile = knobs.k_block or 1024 // ELEM_BITS_OF[in_fmt]
             tiles = -(-M // knobs.tile_m) * -(-N // knobs.tile_n)
             return chunks == knobs.cluster_k and K % (k_tile * chunks) == 0 and N % 8 == 0 and Kc % al_in == 0 and tiles <= 65535
-    if in_fmt in WIDENED_FMTS and (b_major != "k" or Kc % 8):
-        return False  # a K-major weight; the BF16 activation's chunk rows are whole 16-byte TMA rows
+    if in_fmt in WIDENED_FMTS and (b_major != "k" or Kc % 8 or (knobs.k_block and Kc % knobs.k_block)):
+        # a K-major weight; the BF16 activation's chunk rows are whole 16-byte TMA rows; a wider k-tile divides the chunk, so
+        # no k-tile is zero-padded past what the 32-wide one pads (a padded +0 product can turn a -0 sum into +0)
+        return False
     if in_fmt in FP8_BLOCKSCALE_FMTS:
         # the block-scale class: a K-major weight (the NT operator), K a whole number of scale blocks (= k-tiles), no split
         # variant, no in-CTA fold; the output is stored directly
@@ -301,7 +303,11 @@ def knob_product(
                     for raster in RASTERS:
                         for sw in swizzles:
                             for ck in cks:
-                                for swap in (False, True) if bs else (False,):
+                                for swap, kb in (
+                                    ((False, 0), (True, SWAP_K_BLOCK.get(in_fmt, 0)))
+                                    if bs
+                                    else tuple((False, kb) for kb in (0,) + K_BLOCK_VALUES[in_fmt]) if in_fmt in WIDENED_FMTS else ((False, 0),)
+                                ):
                                     for cc in (False, True) if cta_chunks else (False,):
                                         k = Knobs(
                                             (tm, tn),
@@ -314,7 +320,7 @@ def knob_product(
                                             cc,
                                             ck,
                                             swap,
-                                            SWAP_K_BLOCK.get(in_fmt, 0) if swap else 0,
+                                            kb,
                                         )
                                         if k.well_formed(in_fmt) and (bs or (k.mma_tiler_mn, two) not in PRUNED_DENSE):
                                             out.append(k)

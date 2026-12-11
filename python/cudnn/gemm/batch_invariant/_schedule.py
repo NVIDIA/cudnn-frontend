@@ -32,12 +32,18 @@ MIXED_SPLIT_MIN_CHUNKS = 8
 # chunk's fp32 chain exceeds CHAIN_MAX_K elements. Decode on such a weight is bound by that chain; on wider weights the in-CTA fold's cost at large M outweighs it
 CHAIN_MAX_K = 2048
 CHAIN_MAX_N = 256
-# tf32 weights: split K into the fewest power-of-two chunks that give TF32_SPLIT_CTAS weight tiles of TF32_SPLIT_TILE_N columns
-# (at most TF32_MAX_CHUNKS chunks). Decode streams an FP32 weight, and one tile per CTA
-# over the whole K leaves most of the part idle below that many tiles.
-TF32_SPLIT_TILE_N = 16
+# tf32 weights: split K into the fewest power-of-two chunks that give TF32_SPLIT_CTAS weight tiles of TF32_SPLIT_TILE_N columns,
+# at most TF32_MAX_CHUNKS: the in-cluster fold's width (a cluster of 8 folds slower than the workspace split). Decode streams an
+# FP32 weight, and one tile per CTA over the whole K leaves most of the part idle below that many tiles.
+TF32_SPLIT_TILE_N = 64
 TF32_SPLIT_CTAS = 128
-TF32_MAX_CHUNKS = 8
+TF32_MAX_CHUNKS = 4
+# tf32 placement up to this many rows: `_widened_decode`
+TF32_DECODE_M = 256
+# bytes of weight per smem stage the tf32 decode placement aims at: below it the per-stage hand-off, not the stream, paces a CTA
+TF32_STAGE_B_BYTES = 16384
+# ... and the most bytes one stage (FP32 A rows, BF16 landing, weight) may take, so the ring keeps several stages in flight
+TF32_STAGE_MAX_BYTES = 49152
 
 
 def chunks_for(N: int, K: int, in_fmt: str = "bf16") -> int:
@@ -135,10 +141,31 @@ def _instruction_format(in_fmt, n, k, family):
     return mx_class_for(in_fmt, family)
 
 
+def _widened_decode(candidates, m, n, chunks, sm_count):
+    """The tf32 decode placement: the 64-row 1-CTA instruction with the in-cluster fold of every chunk, the narrowest tile N of at
+    least 32 whose tiles fit one wave, and the k-tile that gives one smem stage TF32_STAGE_B_BYTES of weight within
+    TF32_STAGE_MAX_BYTES in all (the widest below that which divides the chunk). None when the record is not a candidate (the cost model places those)."""
+    tm = 64
+    tns = [tn for tn in (32, 64, 128, 256) if -(-m // tm) * -(-n // tn) * chunks <= sm_count] or [256]
+    rows = min(tm, max(8, 1 << (m - 1).bit_length()))  # the A box rows (`kernel._a_box_rows`): FP32 ring + BF16 landing per K
+    want = min(128, max(32, TF32_STAGE_B_BYTES // (4 * tns[0])), TF32_STAGE_MAX_BYTES // (6 * rows + 4 * tns[0]))
+    pool = [
+        c for c in candidates if c.mma_tiler_mn == (tm, tns[0]) and c.cluster_k == chunks and not c.cta_chunks and c.raster_along == "m" and c.swizzle_size == 1
+    ]
+    if not pool:
+        return None
+    kb = min({c.k_block or 32 for c in pool}, key=lambda kb: (kb > want, -kb))
+    return next(c for c in pool if (c.k_block or 32) == kb)
+
+
 def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity):
     candidates = [knobs for knobs in knob_product(cta_chunks=chunks > 1, in_fmt=fmt) if can_implement(knobs, m, n, k, b_major, chunks, fmt)]
     if not candidates:
         raise NotImplementedError(f"no batch_invariant_gemm placement for {(m, n, k)} in {fmt}, layout {b_major}, chunks {chunks}")
+    if fmt in WIDENED_FMTS and m <= TF32_DECODE_M:
+        knobs = _widened_decode(candidates, m, n, chunks, sm_count)
+        if knobs is not None:
+            return knobs
     swapped = any(knobs.swap_ab for knobs in candidates)
     blockscale = fmt in FP8_BLOCKSCALE_FMTS
     guarded = [knobs for knobs in candidates if decode_sane(knobs, m, swapped, blockscale)]
