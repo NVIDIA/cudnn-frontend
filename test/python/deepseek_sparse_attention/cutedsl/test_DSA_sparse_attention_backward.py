@@ -7497,7 +7497,7 @@ def test_DSA_sparse_attention_backward_sm90_kernels_have_public_symbol_prefix():
     source = inspect.getsource(module)
 
     assert source.count("@cute.kernel") == 5
-    assert source.count('.set_name_prefix("cudnn", remove_cutlass_symbol=True)') == 5
+    assert source.count('.set_name_prefix("cudnn")') == 5
 
 
 @pytest.mark.L0

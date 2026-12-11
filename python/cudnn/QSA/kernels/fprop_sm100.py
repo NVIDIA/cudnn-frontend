@@ -525,7 +525,7 @@ def frost_qsa_fprop_sm100(
                     nvvm.tcgen05_relinquish_alloc_permit(group=nvvm.CTAGroup.CTA_1)
 
 
-frost_qsa_fprop_sm100.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_fprop_sm100.set_name_prefix("cudnn")
 
 
 @cute.jit

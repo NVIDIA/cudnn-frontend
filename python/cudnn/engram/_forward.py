@@ -68,7 +68,7 @@ def engram_gate_saved_forward(
         _store(result, out, base + col, 4)
 
 
-engram_gate_saved_forward.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+engram_gate_saved_forward.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -1435,7 +1435,7 @@ class _NVFP4QDQKernel:
             self.align32,
         )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class _BatchedInlineNVFP4QDQKernel:
@@ -1541,7 +1541,7 @@ class _BatchedInlineNVFP4QDQKernel:
             self.align32,
         )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class _BatchedMetaNVFP4QDQKernel:
@@ -1599,7 +1599,7 @@ class _BatchedMetaNVFP4QDQKernel:
             self.align32,
         )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1716,7 +1716,7 @@ class _BatchedInlineNVFP4AmaxKernel:
             self.align32,
         )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 @dataclass(frozen=True)

@@ -2265,4 +2265,4 @@ def run_qk_norm_rope_tma(
     )
 
 
-frost_qk_norm_rope_tma.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qk_norm_rope_tma.set_name_prefix("cudnn")

@@ -333,7 +333,7 @@ class StreamingOutputNotifyConfig:
             if n_chunk < n_chunk_capacity:
                 n_chunk_signal[n_chunk] = -1
 
-    reset_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    reset_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def reset(self, workspace_ptr: cute.Pointer, kernel_workspace_bytes: cutlass.Constexpr, stream: cuda.CUstream) -> None:

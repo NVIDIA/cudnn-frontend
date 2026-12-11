@@ -554,7 +554,7 @@ def gemm_proj_rope_mxfp8_kernel(
         tmem.free(tmem_ptr)
 
 
-gemm_proj_rope_mxfp8_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+gemm_proj_rope_mxfp8_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

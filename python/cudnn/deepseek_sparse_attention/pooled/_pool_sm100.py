@@ -51,7 +51,7 @@ class PoolKeysKernel:
                     else:
                         out[b, task % n_pools, dim] = value
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class UnpoolBackwardKernel:
@@ -114,4 +114,4 @@ class UnpoolBackwardKernel:
             for j in cutlass.range_constexpr(4):
                 ape_partials[warp, i, lane + j * 32] = acc[i * 4 + j]
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")

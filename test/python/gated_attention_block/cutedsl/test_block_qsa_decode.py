@@ -1394,9 +1394,9 @@ def test_capture_of_the_first_execute_replays_bitwise_and_takes_new_lengths_tabl
 
 # The kernel names the CUDA profiler reports for the shared combine module's forms (its own pins name them the same way).
 _COMBINE_KERNELS = {
-    "decode_grid": ("cudnn_kernel__combine_decode_grid_kernel",),
-    "lean_walk": ("cudnn_kernel__combine_lean_walk_kernel",),
-    "own": ("cudnn_kernel__combine_kernel", "cudnn_kernel__combine_decode_kernel"),
+    "decode_grid": ("cudnn_kernel_cutlass__combine_decode_grid_kernel",),
+    "lean_walk": ("cudnn_kernel_cutlass__combine_lean_walk_kernel",),
+    "own": ("cudnn_kernel_cutlass__combine_kernel", "cudnn_kernel_cutlass__combine_decode_kernel"),
 }
 # (geometry, S_q, kv_lens, pinned split, the form the sparse stage pins its combine entry to): the decode-grid kernel on a small grid
 # from split 8 (B 2 x 8 heads: 16 lean blocks / 16 rows), the module's own forms on the same grid below split 8, the lean group walk on
@@ -1428,7 +1428,7 @@ def test_the_split_combine_takes_the_pinned_form_per_grid_and_two_executes_are_b
     kernels, _ = _cupti_kernels(lambda: case.execute())
     if kernels is None:
         pytest.skip("torch.profiler recorded no CUDA event (CUPTI unavailable on this node): the combine kernel's name is unverified here")
-    combines = [k for k in kernels if k.startswith("cudnn_kernel__combine")]
+    combines = [k for k in kernels if k.startswith("cudnn_kernel_cutlass__combine")]
     assert len(combines) == 1 and combines[0].startswith(_COMBINE_KERNELS[form]), (form, combines)
     others = tuple(k for f, ks in _COMBINE_KERNELS.items() if f != form for k in ks)
     assert not combines[0].startswith(others), (form, combines)
@@ -3182,7 +3182,7 @@ def test_pdl_census_names_the_same_kernels_as_the_plain_chain():
     if k_off is None or k_on is None:
         pytest.skip("torch.profiler recorded no CUDA event (CUPTI unavailable on this node): the census is unverified here")
     assert k_on == k_off, (k_on, k_off)
-    assert any(k.startswith("cudnn_kernel__combine") for k in k_on) and len(k_on) >= 4, k_on  # the GEMMs, the norm + RoPE pass, the core, its combine
+    assert any(k.startswith("cudnn_kernel_cutlass__combine") for k in k_on) and len(k_on) >= 4, k_on  # the GEMMs, the norm + RoPE pass, the core, its combine
     print(f"\ncensus with use_pdl: {k_on}")
 
 
@@ -3867,7 +3867,7 @@ def test_the_lean_route_matches_the_oracle_and_the_tcgen05_route_within_toleranc
 def test_the_lean_route_census_names_the_lean_kernel_and_matches_the_tcgen05_launch_count(s_q):
     """The CUPTI census of one execute on each body (the 24 / 2 geometry at S_q 1 and at S_q 4 -- the shared list, three m-tiles in one lean
     CTA --, the fill rule's split on the core, the default k on the lean tile): the lean route launches exactly ONE ``cudnn_sparse_lean_kernel``
-    and NO ``cudnn_kernel__kernel`` sparse core, the tcgen05 route the reverse; the launch COUNT is equal (the lean tile replaces the core one
+    and NO ``cudnn_kernel_cutlass__kernel`` sparse core, the tcgen05 route the reverse; the launch COUNT is equal (the lean tile replaces the core one
     for one; both routes run their pinned combine, the decode-grid kernel here: 24 / 96 rows, split 65 / 16); no memcpy / memset on either path."""
     from cudnn.gated_attention_block.api import sparse_decode_split_choice
 
@@ -3885,10 +3885,10 @@ def test_the_lean_route_census_names_the_lean_kernel_and_matches_the_tcgen05_lau
     print(f"tcgen05: {len(k_tc)} kernels:\n  " + "\n  ".join(n[:140] for n in k_tc))
     has = lambda names, tok: sum(tok in n for n in names)  # noqa: E731
     assert not (m_lean or m_tc), "a memset / memcpy on the execute path"
-    assert has(k_lean, "cudnn_sparse_lean_kernel") == 1 and has(k_lean, "cudnn_kernel__kernel") == 0, k_lean
-    assert has(k_tc, "cudnn_kernel__kernel") == 1 and has(k_tc, "cudnn_sparse_lean_kernel") == 0, k_tc
+    assert has(k_lean, "cudnn_sparse_lean_kernel") == 1 and has(k_lean, "cudnn_kernel_cutlass__kernel") == 0, k_lean
+    assert has(k_tc, "cudnn_kernel_cutlass__kernel") == 1 and has(k_tc, "cudnn_sparse_lean_kernel") == 0, k_tc
     assert len(k_lean) == len(k_tc), (len(k_lean), len(k_tc))
-    assert has(k_lean, "cudnn_kernel__combine_decode_grid_kernel") == 1 == has(k_tc, "cudnn_kernel__combine_decode_grid_kernel")
+    assert has(k_lean, "cudnn_kernel_cutlass__combine_decode_grid_kernel") == 1 == has(k_tc, "cudnn_kernel_cutlass__combine_decode_grid_kernel")
     sm = torch.cuda.get_device_properties(torch.device(_DEV)).multi_processor_count
     assert lean.blk.decode_split_kv == 65 and tc.blk.decode_split_kv == sparse_decode_split_choice(batch=1, h_kv=2, s_q=s_q, top_k=512, sm_count=sm) == 16
 

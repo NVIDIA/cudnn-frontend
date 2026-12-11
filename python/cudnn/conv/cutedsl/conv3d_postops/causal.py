@@ -74,7 +74,7 @@ def _pack_c12_input_kernel(
             )
 
 
-_pack_c12_input_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_pack_c12_input_kernel.set_name_prefix("cudnn")
 
 
 class CausalConv3dPackLaunch:

@@ -1722,5 +1722,5 @@ def run_quantize_mxfp8_dual(
     r.compiled(*args)
 
 
-frost_quantize_mxfp8.set_name_prefix("cudnn", remove_cutlass_symbol=True)
-frost_quantize_mxfp8_dual.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_quantize_mxfp8.set_name_prefix("cudnn")
+frost_quantize_mxfp8_dual.set_name_prefix("cudnn")

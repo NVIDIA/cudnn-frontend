@@ -268,7 +268,7 @@ def _rmsnorm_silu_pad_kernel(
             )
 
 
-_rmsnorm_silu_pad_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_rmsnorm_silu_pad_kernel.set_name_prefix("cudnn")
 
 
 class RmsNormSiluPadLaunch:

@@ -307,7 +307,7 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
         counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
         counter[0] = cutlass.Int32(0)
 
-    counter_reset_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    counter_reset_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def _expert_desc_slots(self, c_gemm, expert_idx, cta_row, column):
@@ -953,4 +953,4 @@ class BlockScaledMoEGroupedGemmWgradDenseKernel(BlockScaledMoEGroupedGemmWgradKe
         if cutlass.const_expr(self._wait_at_exit):
             cute.arch.griddepcontrol_wait()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")

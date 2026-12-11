@@ -497,4 +497,4 @@ def moved_bytes(n_keys_total: int, d: int, *, elem_bytes: int = 2) -> int:
     return 2 * int(n_keys_total) * int(d) * int(elem_bytes)
 
 
-frost_qsa_kbar_gather.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_kbar_gather.set_name_prefix("cudnn")

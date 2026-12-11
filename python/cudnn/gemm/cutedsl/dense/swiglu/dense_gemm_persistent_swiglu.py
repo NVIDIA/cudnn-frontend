@@ -1186,7 +1186,7 @@ class PersistentDenseGemmKernel:
             #
             c_pipeline.producer_tail()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def epilog_tmem_copy_and_partition(
         self,

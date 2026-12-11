@@ -56,7 +56,7 @@ def b2b_zero_grad(dwp: cute.Tensor, dwm: cute.Tensor, ds: cute.Tensor):
         ds[i] = ds.element_type(0)
 
 
-b2b_zero_grad.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+b2b_zero_grad.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -408,7 +408,7 @@ def b2b_fwd_persistent(
                 _store_tile(gated, batch, channel, start, result)
 
 
-b2b_fwd_persistent.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+b2b_fwd_persistent.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -732,7 +732,7 @@ def b2b_bwd_fused(
                         cute.arch.atomic_add(dwp.iterator + cutlass.Int64(3 * channel + c) * proj_width + k * 32 + lane, proj_grad[k, c])
 
 
-b2b_bwd_fused.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+b2b_bwd_fused.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -582,7 +582,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                 )
                 sched_counter[0] = cutlass.Int32(0)
 
-    helper_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    helper_kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
     # __call__
@@ -2127,7 +2127,7 @@ class BlockScaledMoEGroupedGemmQuantKernel:
                 c_pipeline.producer_tail()
             d_pipeline.producer_tail()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     # ------------------------------------------------------------------
     # Internal: create extension based on weight_mode

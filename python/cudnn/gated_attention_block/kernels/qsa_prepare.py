@@ -1406,4 +1406,4 @@ def moved_bytes(
     return total
 
 
-frost_qsa_prepare.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_prepare.set_name_prefix("cudnn")

@@ -112,7 +112,7 @@ def _frost_vision_rope_backward_hdt(
         cute.autovec_copy(values_v, cute.make_tensor(grad_qkv.iterator + destination_v, cute.make_layout(8)))
 
 
-_frost_vision_rope_backward_hdt.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_frost_vision_rope_backward_hdt.set_name_prefix("cudnn")
 
 
 @cute.jit

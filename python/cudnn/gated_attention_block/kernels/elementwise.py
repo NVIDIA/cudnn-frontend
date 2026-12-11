@@ -323,4 +323,4 @@ def moved_bytes(t: int, h: int, d: int, *, elem_bytes: int = 2, has_gate: bool =
     return (3 if has_gate else 2) * t * h * d * elem_bytes
 
 
-frost_elementwise_gate.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_elementwise_gate.set_name_prefix("cudnn")

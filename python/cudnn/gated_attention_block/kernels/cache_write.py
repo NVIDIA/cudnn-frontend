@@ -398,4 +398,4 @@ def moved_bytes(t: int, h: int, d: int, *, elem_bytes: int = 2, n_ops: int = 2, 
     return 2 * n_ops * t * h * d * elem_bytes + t * slot_bytes
 
 
-frost_cache_write.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_cache_write.set_name_prefix("cudnn")

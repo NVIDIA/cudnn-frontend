@@ -93,7 +93,7 @@ def causal_conv1d_dz(x: cute.Tensor, w: cute.Tensor, b: cute.Tensor, dy: cute.Te
             dz[batch, channel, t] = dy[batch, channel, t].to(compute) * (sig * (1.0 + value * (1.0 - sig)))
 
 
-causal_conv1d_dz.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+causal_conv1d_dz.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -107,7 +107,7 @@ def causal_conv1d_zero_grad(dw: cute.Tensor, db: cute.Tensor):
         db[i] = db.element_type(0)
 
 
-causal_conv1d_zero_grad.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+causal_conv1d_zero_grad.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -154,7 +154,7 @@ def causal_conv1d_bwd_nwc(
                 dx[batch, start + i, channel] = dx_reg[i].to(dx.element_type)
 
 
-causal_conv1d_bwd_nwc.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+causal_conv1d_bwd_nwc.set_name_prefix("cudnn")
 
 
 def _nwh_pair_masks(width, element_bits, silu):
@@ -305,7 +305,7 @@ def causal_conv1d_bwd_nwc_fused(
         cute.arch.atomic_add(db.iterator + channel, db_value)
 
 
-causal_conv1d_bwd_nwc_fused.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+causal_conv1d_bwd_nwc_fused.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -570,7 +570,7 @@ def causal_conv1d_bwd_ncw_fused(
                     cute.arch.atomic_add(dw.iterator + cutlass.Int64(channel) * width + k, value)
 
 
-causal_conv1d_bwd_ncw_fused.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+causal_conv1d_bwd_ncw_fused.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -985,7 +985,7 @@ def nwh_pipeline(
                 cute.arch.atomic_add(db.iterator + channel_start + tid, value)
 
 
-nwh_pipeline.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+nwh_pipeline.set_name_prefix("cudnn")
 
 
 def _use_nwh_pipeline(dtype, width, silu, shape):
