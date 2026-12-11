@@ -3571,7 +3571,8 @@ def _split_points(
         facts.has_paged_kv
         and facts.s_q == 1
         and (facts.d_qk, facts.d_v) == (128, 128)
-        and (not facts.causal or facts.bottom_right)
+        # a top-left diagonal or band (causal or widened right bound) walks only its first keys, not the cache
+        and (facts.bottom_right or not (facts.causal or facts.right_band_widening))
         and facts.window_left is None
         and not facts.has_sink
         and swap_pack_g * facts.h_kv == facts.h_q

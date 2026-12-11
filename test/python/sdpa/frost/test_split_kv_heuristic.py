@@ -1559,6 +1559,11 @@ def test_sm100_fp8_d128_swap_small_launch_split_only_raises(monkeypatch):
     d128 = dict(d_qk=128, d_v=128, h_q=8, h_kv=1, page=64)
     cells = [_fp8_paged_d64_decode((10, 0), b=b, s_kv=kv, **d128) for b in (1, 2, 4, 8) for kv in (1024, 4096, 16384)]
     big = [_fp8_paged_d64_decode((10, 0), b=19, s_kv=6464, **dict(d128, h_q=20, h_kv=4)), _fp8_paged_d64_decode((10, 0), b=1, s_kv=65536, **d128)]
+    # a top-left band widened by a positive right bound sees two of the 8192 keys, not the cache
+    big += [
+        _fp8_paged_d64_decode((10, 0), b=1, s_kv=8192, causal=False, right_band_widening=True, right_bound=1, cuda_graph_replay=replay, **d128)
+        for replay in (False, True)
+    ]
     with_rule = [_swap_ab_split(f) for f in cells + big]
     monkeypatch.setattr(H, "SM100_FP8_SWAP_AB_SMALL_LAUNCH_UNITS", 0)
     shared = [_swap_ab_split(f) for f in cells + big]
