@@ -146,7 +146,7 @@ VALIDATED_LIBRARY = "0.7.2.post1"
 FI_ATTENTION = "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64MultiCtasKvCgaVarSeqQ8Kv256StaticGroupedSwapsAbForGen"
 FI_ATTENTION_OTHER = "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64MultiCtasKvVarSeqQ8Kv256StaticGroupedSwapsAbForGen"
 ATTENTION_ENTRY = "flashinfer.decode.trtllm_batch_decode_with_kv_cache"
-#: the maximum length the scripts default to
+#: the maximum length a run defaults to
 DEFAULT_LENGTH = 2051
 #: the table of the stand-in library's attention kernel set, as (architecture, kernel): the two kernels its call reads at
 #: a step, one of the same geometry for compute capability 10.0 alone and one for 10.3 alone, and one of another head width
@@ -2490,14 +2490,20 @@ def test_a_call_served_by_another_entry_instance_fails_the_run(monkeypatch):
     assert session.traced.dump()["sites"][3]["served"] == {"PDL": True, "PDL_RELEASE": True}
 
 
+def _draft(arguments=()) -> list:
+    """The arguments of a run with draft tokens: ``--draft-tokens 5`` in front of ``arguments`` -- unless they bring a
+    client's object (``--speculative-config``), which selects that kind of run itself, with the count it names."""
+    return list(arguments) if "--speculative-config" in arguments else ["--draft-tokens", "5", *arguments]
+
+
 def _sample_script(monkeypatch):
-    """The sample script as a module, for its own functions; what loading it changes in the process leaves with the test."""
+    """The sample's program as a module, for its own functions; what loading it changes in the process leaves with the test."""
     import importlib.util
     import os
 
-    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts samples/models on the path
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    spec = importlib.util.spec_from_file_location("model_sample_qwen_dense_00_decode_census", MODELS / "qwen_dense" / "00_decode.py")
+    spec = importlib.util.spec_from_file_location("model_sample_run_census", MODELS / "run.py")
     sample = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sample)
     return sample
@@ -2639,8 +2645,8 @@ def test_the_samples_flags_for_the_kernel_check(monkeypatch, capsys):
         sample._writable("--dump-census", "/nowhere/at/all/census.json")
 
 
-def _sample_main(monkeypatch, capsys, arguments, total=0, free=80 * GIB, script="00_decode.py", stacked=True):
-    """``main()`` of a sample script on stated device facts (compute capability 10.0), up to its first load.  ``total``:
+def _sample_main(monkeypatch, capsys, arguments, total=0, free=80 * GIB, stacked=True):
+    """``main()`` of the sample's program on stated device facts (compute capability 10.0), up to its first load.  ``total``:
     the device's memory as a real device reports it; 0 states the facts only, and nothing is asked of an entry.
     A run that names no stack is planned on the validation stack of this module (``_stacked``); ``stacked=False`` hands
     the arguments over as they are: the run of the sample's own default."""
@@ -2659,7 +2665,7 @@ def _sample_main(monkeypatch, capsys, arguments, total=0, free=80 * GIB, script=
     monkeypatch.setattr(model_samples, "check_environment", lambda: model_samples.Environment("1.33.0", "1.33.0", True, "0123456789ab", "2.13.0", "4.8.0"))
     monkeypatch.setattr(model_samples.Session, "load", no_load)
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_census_main", MODELS / "qwen_dense" / script)
+    spec = importlib.util.spec_from_file_location("model_sample_run_census_main", MODELS / "run.py")
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)
@@ -2699,7 +2705,7 @@ def test_the_kernel_table_is_printed_before_the_load_and_a_decline_is_a_skip(mon
 
 
 def _sample_run(monkeypatch, capsys, arguments, cc=(10, 0), sms=148, **stand_in):
-    """``main()`` of the sample script to its LAST line, on the CPU: stated device facts (compute capability ``cc`` with
+    """``main()`` of a plain run of the sample's program to its LAST line, on the CPU: stated device facts (compute capability ``cc`` with
     ``sms`` SMs), the tiny geometry, and the stand-in providers and stand-in profiler of :func:`_stand_ins` (``stand_in``:
     its options).  Returns ``(exit code, the lines the run printed)``."""
     import importlib.util
@@ -2740,7 +2746,7 @@ def _sample_run(monkeypatch, capsys, arguments, cc=(10, 0), sms=148, **stand_in)
     monkeypatch.setattr(model_samples, "Session", session)
     monkeypatch.setattr(QwenDense, "reduced", classmethod(lambda cls, layers=None: _tiny_model()))
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location("model_sample_qwen_dense_00_decode_census_run", MODELS / "qwen_dense" / "00_decode.py")
+    spec = importlib.util.spec_from_file_location("model_sample_run_census_plain_run", MODELS / "run.py")
     module = importlib.util.module_from_spec(spec)
     capsys.readouterr()
     try:
@@ -4291,16 +4297,16 @@ def test_a_run_that_does_not_fit_is_declined_before_an_entry_builds_anything(mon
         assert table.count("none; unverified in CI") == 4, table
         gpu.update(total=180 * GIB, free=80 * GIB)
     # ... and with the validated version a sample announces the library's first use while it plans, in one line: the plain
-    # script, and the speculative script, whose plans hold the library's rows three times (one sentence, said once)
+    # run, and the run with draft tokens, whose plans hold the library's rows three times (one sentence, said once)
     monkeypatch.setattr(flashinfer_calls, "installed", lambda: VALIDATED_LIBRARY)
     monkeypatch.setattr(Step, "decline", target)
     monkeypatch.setattr(cudnn.frost, "cutedsl_runtime_available", lambda cc=None: False)
-    for script in ("00_decode.py", "02_speculative_decode.py"):
+    for tag, kind in (("[00]", []), ("[02]", _draft())):
         for stack, said in (("native", 1), ("fe-entries", 0)):
             with monkeypatch.context() as scoped:
-                code, out = _sample_main(scoped, capsys, ["--stack", stack], total=180 * GIB, free=80 * GIB, script=script)
-            line = f"[{script[:2]}] planning: first use of FlashInfer 0.7.2.post1: it builds the kernels"
-            assert code == 0 and sum(each.startswith(line) for each in out.splitlines()) == said, (script, stack, out)
+                code, out = _sample_main(scoped, capsys, [*kind, "--stack", stack], total=180 * GIB, free=80 * GIB)
+            line = f"{tag} planning: first use of FlashInfer 0.7.2.post1: it builds the kernels"
+            assert code == 0 and sum(each.startswith(line) for each in out.splitlines()) == said, (tag, stack, out)
 
 
 # ----------------------------------------------------------------------------------------------- an entry that a step calls in several forms
@@ -7418,9 +7424,9 @@ def test_a_traced_pass_of_speculative_steps_replays_the_prompt_untraced(monkeypa
     assert (status, unobserved) == (census.NOT_OBSERVED, why) and lines[0].endswith(f"not observed: {why}    {census.NOT_OBSERVED}")
 
 
-# ---------------------------------------------------------------- the speculative script on the stack native, to its last line
+# ---------------------------------------------------------------- a run with draft tokens on the stack native, to its last line
 def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
-    """``main()`` of ``02_speculative_decode.py`` to its LAST line, on the CPU: stated device facts (compute capability
+    """``main()`` of the sample's program with draft tokens to its LAST line, on the CPU: stated device facts (compute capability
     10.0), the tiny geometry with its seeded drafter, and the stand-in providers and stand-in profiler of
     :func:`_stand_ins` under every plan of the run -- the plain plan, the verify plan, the prompt's decode plan and the
     drafter's (its lookup is the stand-in of PyTorch's gather, which writes a launch into the log; its chains are the
@@ -7436,7 +7442,7 @@ def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
     stated = blocks.DeviceFacts((10, 0), "stated device", 148, 180 * GIB, 80 * GIB)
     real_session = getattr(model_samples.Session, "real", model_samples.Session)  # of a second run of one test: not the first run's wrapper
 
-    def session(model, text, **options):  # a session of the script on the CPU, every one of its plans on the stated facts and the stand-ins
+    def session(model, text, **options):  # a session of the run on the CPU, every one of its plans on the stated facts and the stand-ins
         made = real_session(model, text, **dict(options, device="cpu"))
 
         def plan(of, tokens, overrides, **more):
@@ -7465,14 +7471,12 @@ def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
     monkeypatch.setattr(model_samples, "Session", session)
     monkeypatch.setattr(QwenDense, "reduced", classmethod(lambda cls, layers=2, vocab=15520: _tiny_model()))
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location(
-        "model_sample_qwen_dense_02_speculative_decode_census_run", MODELS / "qwen_dense" / "02_speculative_decode.py"
-    )
+    spec = importlib.util.spec_from_file_location("model_sample_run_census_draft_run", MODELS / "run.py")
     module = importlib.util.module_from_spec(spec)
     capsys.readouterr()
     try:
         spec.loader.exec_module(module)
-        code = module.main(_stacked(["--force-tokens", "24", *arguments]))
+        code = module.main(_draft(_stacked(["--force-tokens", "24", *arguments])))
     finally:
         sys.path[:] = paths
     captured = capsys.readouterr()
@@ -7480,7 +7484,7 @@ def _speculative_run(monkeypatch, capsys, arguments, **stand_in):
 
 
 def test_the_speculative_sample_on_native_to_its_last_line(monkeypatch, capsys):
-    """``main()`` of ``02_speculative_decode.py`` with ``--stack native``, on stand-in providers and the stand-in profiler,
+    """``main()`` of a run with draft tokens with ``--stack native``, on stand-in providers and the stand-in profiler,
     to its last line.  The kernel check runs without a flag, on whole steps -- the lookups of the drafter's passes and
     the verify plan's rows, one by one.
     Launch records that hold: ``[02] PASS``.  A launch more between two exact rows of the verify step: ``[02] FAIL``,

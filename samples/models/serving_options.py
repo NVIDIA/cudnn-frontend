@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A request and its options for the samples of this family, in one module beside the scripts.
+"""A request and its options for the model sample, in one module beside its program.
 
 A sample is one process with greedy token choice.  Its user often brings the request body a chat client sends and the
 option names that go with it (``--max-tokens``, ``--max-model-len``).  This module reads that body as it is and
@@ -137,7 +137,7 @@ NEUTRAL = {
 
 #: The speculative configuration: the JSON object that says how tokens are drafted.  A key of it selects
 #: what is launched, so none is printed and ignored: a key is read, accepted at the value that changes nothing, or refused.
-#: The object ``02_speculative_decode.py`` runs when it is given none:
+#: The object ``--draft-tokens N`` stands for, with N in the place of 5:
 SPECULATIVE_DEFAULT = '{"method": "mtp", "num_speculative_tokens": 5, "use_local_argmax_reduction": true}'
 #: the keys the object is read for, each with what is accepted and why nothing else is; all three must be named
 SPECULATIVE_READ = {

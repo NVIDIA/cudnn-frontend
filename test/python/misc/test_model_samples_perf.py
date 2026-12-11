@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Host-only tests of the performance mode of the model samples (``samples/models/model_samples/perf.py``; ``--perf`` of
-``samples/models/qwen_dense/00_decode.py``).
+``samples/models/run.py``).
 
 * every statistic on constructed time stamps: the time per output token, the rate, the nearest-rank percentiles, the run's
   value as the median over its timed requests, the time to first token, and the step and the loop's host time at the
@@ -56,7 +56,7 @@ pytest.importorskip("cudnn")
 pytestmark = [pytest.mark.L0]
 
 MODELS = Path(__file__).resolve().parents[3] / "samples" / "models"
-SCRIPT = MODELS / "qwen_dense" / "00_decode.py"
+SCRIPT = MODELS / "run.py"  # the sample's program
 GIB = 1024**3
 # kernel names as the profiler reports them (heads of the names of one traced default run; a name is matched by its head)
 SYMBOL = (
@@ -2270,10 +2270,10 @@ def test_dump_census_schema_3(monkeypatch, capsys, tmp_path):
 
 # ---------------------------------------------------------------------------------------------- the flags and main()
 def _sample_script(monkeypatch):
-    """The sample script as a module, for its own functions; what loading it changes in the process leaves with the test."""
-    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts samples/models and its own folder on the path
+    """The sample's program as a module, for its own functions; what loading it changes in the process leaves with the test."""
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    spec = importlib.util.spec_from_file_location("model_sample_qwen_dense_00_decode_perf", SCRIPT)
+    spec = importlib.util.spec_from_file_location("model_sample_run_perf", SCRIPT)
     sample = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sample)
     return sample

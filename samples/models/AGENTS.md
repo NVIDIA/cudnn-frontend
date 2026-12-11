@@ -15,7 +15,7 @@ only together with a kernel, with the reference chain of a block that a kernel i
 entry. A library's own tuner may choose among that library's kernels for a call a row names; the choice is printed with
 the kernel check and is never a row. A change that needs any of these does not belong in a model sample.
 
-Also out: a `generate()` method on the helper layer (the loop is in the script), stop strings, constrained output, logit
+Also out: a `generate()` method on the helper layer (the loop is in the program), stop strings, constrained output, logit
 processors, tool-call parsing of the output, automatic choice of a stack or a route. A field of a request body that asks
 for one of them is a row of the table of rule 18 and is refused there by name, never served in part. A field that table
 does not hold is printed as not known and ignored, so a new name for one of them goes into the table.
@@ -57,7 +57,7 @@ does not hold is printed as not known and ignored, so a new name for one of them
      -- a sample switches the provider's own download off before its first use, and a binary that is not on the machine
      is named with the fix: a `SKIP` where a package or a directory is there and does not hold it, the stop of rule 1
      where no package of the binaries is installed.
-6. **The sample's stack is `native`.** It is the default of every script, with a checkpoint and without one, and its
+6. **The sample's stack is `native`.** It is the default of every run, plain or with draft tokens, with a checkpoint and without one, and its
    plain decode step is recorded once and replayed (rule 20); never chosen by what is installed, and never replaced:
    a missing package of it stops the run (rule 1). `native` is every block on a kernel that works on the stored
    weights. Every other stack is for functional validation, runs only where `--stack` names it, is launched from
@@ -112,7 +112,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
      weights`: fails by block and layer). An adapter never writes into its weight.
    - A row that is a reference chain or a multiply over a dequantised copy carries a `fallback` reason. A row no test of
      this repository runs prints `unverified in CI`.
-9. **A default run is a test.** A GPU test loads each sample's default run by path and records its verdict in the job log;
+9. **A default run is a test.** A GPU test loads the program by path, makes the plain default run and the seeded run with
+   draft tokens, and records each verdict in the job log;
    a required run that skips is uncovered, not passing. Host-only behaviour is tested under `test/python/misc/`.
 10. **The reference accumulates in fp64** and keeps every intermediate cast of the chain it models
     ([../../test/AGENTS.md](../../test/AGENTS.md): "fp32 operands and TF32 references"). The report prints its precision.
@@ -196,8 +197,8 @@ does not hold is printed as not known and ignored, so a new name for one of them
     one text: with several sequence counts the first count writes it and later counts report whether their sequence 0
     matched. No run line goes to standard output even when standard error is closed (`print` with no stream writes to
     standard output). The GPU test of a default run holds both streams, in this process and in a fresh interpreter.
-18. **A request body is answered field by field, beside the script.** A sample that takes the request body of a chat
-    client parses it in one module beside the family's scripts (`serving_options.py`), as data: fields read, fields stated or
+18. **A request body is answered field by field, beside the program.** A sample that takes the request body of a chat
+    client parses it in one module beside the program (`serving_options.py`), as data: fields read, fields stated or
     unused, and for every output-changing field the values at which it changes nothing.
     - Such a field at another value is an `ERROR` naming the field, value, reason and what is accepted. An unknown field is
       printed and ignored; nothing is dropped silently or decoded otherwise than the table says.
@@ -225,7 +226,7 @@ does not hold is printed as not known and ignored, so a new name for one of them
     The screen is rendered from the data the report file holds and from nothing else, at no more than 110 characters a
     line; a line of it that would be longer breaks at a separator or between two words. An ordinary run prints nothing
     of the mode and does not import the mode's module: the mode is a branch of its own in the
-    script, and a pull request that touches the loop, the census, the checks or the timing shows the area's plain runs
+    program, and a pull request that touches the loop, the census, the checks or the timing shows the area's plain runs
     line by line against the tree it started from (`test/python/misc/test_model_samples_perf.py`).
     The GPU is observed through the driver's `nvidia-smi` tool in child processes, with no package added, and never by
     a call of the timing process inside a request: the sampler is started in front of the warm-up request and its
@@ -307,7 +308,7 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   through); the stand-in keeps the library's defaults and records what it is handed.
 - A number pinned in a test moves with the table: derive it from the plan where possible, else list it among what a new
   row changes.
-- A README call or command block is run as written by a host test; a section names only flags a script of the folder
+- A README call or command block is run as written by a host test; a section names only flags the program
   has; a README block showing a run's output is rendered from the printing code; say under a shown call what it reads
   beyond what it prints.
 
@@ -492,18 +493,19 @@ A session that is handed the drafter runs the whole step of speculative decoding
 
 ## What building the speculative script taught
 
-`02_speculative_decode.py` runs the speculative step for one request: its own loop, the speculative
+A run with draft tokens (`run.py --draft-tokens N`; a script of its own when it was built) runs the speculative step
+for one request: its own loop, the speculative
 configuration key by key, the comparison with decode steps and the checks of every run.
 
 - A configuration that selects what is launched has no class "printed and ignored". Unknown keys are `ERROR`; keys that
   are read must be named (a key left to a default selects another launch set); a refused key's value is not printed.
-- A script that compares where another checks nothing needs the verdict's order. A failed line is `FAIL` on every stack,
-  in both scripts; one host test holds both `_verdict` functions to each other and to the README table.
-- What the library's comparison cannot see, the script holds itself. It compares the ids of both arms, with three wrong
+- A run that compares where another checks nothing needs the verdict's order. A failed line is `FAIL` on every stack,
+  in both kinds of run; one host test holds the one `_verdict` function over every input and to the README table.
+- What the library's comparison cannot see, the run holds itself. It compares the ids of both arms, with three wrong
   loops run through `main()` on host and device.
 - A default follows what it is the default of. A scheduled run needs enough new tokens to keep every count once: 17 at five drafted tokens, 38 at eight. The default follows the schedule; a typed count is still held.
-- A flag that is declared in order to be refused is still a string of the script. Tests ask each script whether it takes
-  the flag.
+- A flag that one kind of run refuses is still a flag of the program. Tests ask the program whether it takes the flag
+  alone and beside `--draft-tokens`.
 - A refusal belongs where the object is built. `Session` refuses a checkpoint's drafter without a checkpoint and a
   drafter of other widths, before a plan.
 - A stand-in that rounds otherwise is not given the product's band. The test says which line fails at the default.
@@ -528,7 +530,7 @@ Three blocks of `native` are library multiplies; the stack calls FlashInfer for 
   `if __name__ == "__main__":` guard.
 - When a stack gains rows, every dated README run of it is of another row set: name the rows it selected.
 - A figure of a greedy run on a checkpoint is a figure of a row set as well. A library multiply is inside the reference band but not the replaced multiply's bytes: with the three library rows the plain run of the default prompt was another text, and the speculative loop kept 3.27 tokens a step where it had kept 3.22 on the cuDNN Frontend rows. Such a figure is stated per row set that ran, each with its versions; it is never carried over.
-- A row a stack gains is a row of every script that plans the stack. The speculative script arrived while `native` had no library row. When the rows of a stack change, every script of the family is run on that stack again, and what it says of the stack is read.
+- A row a stack gains is a row of every kind of run that plans the stack. The run with draft tokens arrived while `native` had no library row. When the rows of a stack change, every kind of run of the family is made on that stack again, and what it says of the stack is read.
 
 ## What the attention preparation's row taught
 

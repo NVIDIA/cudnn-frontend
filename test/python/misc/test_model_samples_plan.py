@@ -396,8 +396,14 @@ def test_every_count_of_a_run_is_planned_before_the_first_load(monkeypatch):
         run(1, 4)
 
 
-def _sample_main(monkeypatch, capsys, arguments, cc=(10, 0), free=80 * GIB, environment=None, script="00_decode.py"):
-    """``main()`` of a sample script on stated device facts, up to its first load: no GPU is touched and nothing is loaded.
+def _draft(arguments=()) -> list:
+    """The arguments of a run with draft tokens: ``--draft-tokens 5`` in front of ``arguments`` -- unless they bring a
+    client's object (``--speculative-config``), which selects that kind of run itself, with the count it names."""
+    return list(arguments) if "--speculative-config" in arguments else ["--draft-tokens", "5", *arguments]
+
+
+def _sample_main(monkeypatch, capsys, arguments, cc=(10, 0), free=80 * GIB, environment=None):
+    """``main()`` of the sample's program on stated device facts, up to its first load: no GPU is touched and nothing is loaded.
     Returns ``(exit code, printed text)``; raises ``AssertionError("reached a load")`` when the run gets that far."""
     import importlib.util
 
@@ -416,7 +422,7 @@ def _sample_main(monkeypatch, capsys, arguments, cc=(10, 0), free=80 * GIB, envi
     monkeypatch.setattr(model_samples, "check_environment", environment or matching)
     monkeypatch.setattr(model_samples.Session, "load", no_load)
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_on_stated_facts", MODELS / "qwen_dense" / script)
+    spec = importlib.util.spec_from_file_location("model_sample_run_on_stated_facts", MODELS / "run.py")
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)
@@ -884,14 +890,14 @@ def _line(checks, start):
     return next(line for line in checks.lines if line.strip().startswith(start))
 
 
-def _sample_script(monkeypatch, script="00_decode.py"):
-    """A sample script as a module, for its own functions; what loading it changes in the process leaves with the test."""
+def _sample_script(monkeypatch):
+    """The sample's program as a module, for its own functions; what loading it changes in the process leaves with the test."""
     import importlib.util
     import os
 
-    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts samples/models on the path
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_functions", MODELS / "qwen_dense" / script)
+    spec = importlib.util.spec_from_file_location("model_sample_run_functions", MODELS / "run.py")
     sample = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sample)
     return sample
@@ -1325,20 +1331,19 @@ def test_one_session_with_two_plans_keeps_the_forms_both_read_and_counts_one_sta
     assert asked(with_prompt) == asked(two_sessions), "one reserve and one more state in both runs"
 
 
-# --------------------------------------------------------------------------- the speculative script: its plan, its verdict, its help
-
-SPECULATIVE_SCRIPT = "02_speculative_decode.py"
+# --------------------------------------------------------------------------- a run with draft tokens: its plan, its verdict, its help
 
 
-def test_the_speculative_script_plans_every_kind_of_step_before_its_first_load(monkeypatch, capsys):
-    """``main()`` of ``02_speculative_decode.py`` on stated device facts, up to its first load.  The plain plan, the verify
+def test_a_run_with_draft_tokens_plans_every_kind_of_step_before_its_first_load(monkeypatch, capsys):
+    """``main()`` of the program with draft tokens (``--draft-tokens 5``, or a client's object) on stated device facts, up
+    to its first load.  The plain plan, the verify
     plan, the prompt's decode plan and the drafter's are printed with ONE memory sentence, the drafter in it, behind the
     line that says what a prompt and a step are; a count of drafted tokens no verify row of the stack holds is declined
     by that row's sentence -- a ``SKIP``, before any load; so is a GPU with less free memory than the sentence asks for."""
     from model_samples import EnvironmentMismatch, loop
 
     def run(*arguments, **facts):
-        return _sample_main(monkeypatch, capsys, list(arguments), script=SPECULATIVE_SCRIPT, **facts)
+        return _sample_main(monkeypatch, capsys, _draft(arguments), **facts)
 
     with pytest.raises(AssertionError, match="reached a load"):
         run()
@@ -1352,7 +1357,7 @@ def test_the_speculative_script_plans_every_kind_of_step_before_its_first_load(m
     assert loop.PROMPT_ROWS in lines and loop.DRAFTER_ROWS.format(calls=18) in lines
     kinds = "a plain session of 1 sequence and a session of 1 sequence x 6 tokens behind its prompt with its drafter, one after the other"
     assert said.count("this stack needs about ") == 1 and f" GiB on this GPU for {kinds}; 80.0 GiB are free" in said, "one memory sentence for the run"
-    assert "[02] --speculative-config (the default): read: method" in said
+    assert '[02] --draft-tokens 5: read: method "mtp", num_speculative_tokens 5, use_local_argmax_reduction true.' in lines, "the flag's own count, key by key"
     assert "[02] draft vocabulary seeded list (seed 0): 3,880 ids of the model's 15,520, in ascending order" in said
     reductions = "acceptance is scheduled, not measured: the drafted tokens of every step are replaced by the plain run's tokens for 0, 1, .., 5 "
     assert reductions + "positions in turn and by another token behind them | the drafter runs on reference blocks" in lines[0]
@@ -1398,21 +1403,20 @@ def test_the_speculative_script_plans_every_kind_of_step_before_its_first_load(m
     capsys.readouterr()
 
 
-def test_both_scripts_end_in_the_same_verdict(monkeypatch):
-    """The last line of a run is one function per script, and the two answer alike over every input: a failed check is
-    ``FAIL`` on every stack -- the speculative script compares on the reference stack too --, then the reference stack's
+def test_both_kinds_of_run_end_in_the_same_verdict(monkeypatch):
+    """The last line of a run is one function for both kinds of run, each under its own tag: a failed check is
+    ``FAIL`` on every stack -- a run with draft tokens compares on the reference stack too --, then the reference stack's
     ``RAN``, kernels that could not be observed, and ``PASS`` only where provider blocks were judged."""
-    plain, speculative = _sample_script(monkeypatch), _sample_script(monkeypatch, SPECULATIVE_SCRIPT)
-    assert (plain.TAG, speculative.TAG) == ("[00]", "[02]")
+    sample = _sample_script(monkeypatch)
+    assert (sample.TAG, sample.DRAFT_TAG) == ("[00]", "[02]")
     reason = "the profiler failed (no tracing library)"
     said = {}
-    for stack in plain.STACKS:
+    for stack in sample.STACKS:
         for passed in (True, False):
             for judged in (0, 6):
                 for unobserved in ("", reason):
-                    answer = plain._verdict(stack, passed, judged, unobserved)
-                    assert speculative._verdict(stack, passed, judged, unobserved) == answer, (stack, passed, judged, unobserved)
-                    said[(stack, passed, judged, bool(unobserved))] = answer
+                    said[(stack, passed, judged, bool(unobserved))] = sample._verdict(stack, passed, judged, unobserved)
+    assert len(said) == 32, "every stack, held or failed, judged or not, observed or not"
     assert all(answer == "FAIL" for (_, passed, _, _), answer in said.items() if not passed), "a failed check, whatever else is true"
     assert {answer for (stack, passed, _, _), answer in said.items() if passed and stack == "reference"} == {"RAN reference stack (no provider checked)"}
     assert said[("native", True, 6, True)] == f"RAN native stack (kernels not observed: {reason})" == said[("native", True, 0, True)]
@@ -1421,14 +1425,14 @@ def test_both_scripts_end_in_the_same_verdict(monkeypatch):
     assert len(answers) == 5, "PASS, FAIL and three kinds of RAN: SKIP and ERROR are printed by main()"
 
 
-def test_the_speculative_scripts_help_states_the_memory_the_tree_computes(monkeypatch):
-    """The memory figures of the help text of ``02_speculative_decode.py``, per stack and GPU class, are the one memory
-    sentence of its run at the published widths on stated facts: a plain session and a session with the drafter (65,536
+def test_the_help_states_the_memory_of_a_run_with_draft_tokens_as_the_tree_computes_it(monkeypatch):
+    """The memory figures the help text states for a run with draft tokens, per stack and GPU class, are the one memory
+    sentence of such a run at the published widths on stated facts: a plain session and a session with the drafter (65,536
     listed ids) at the default context length."""
     from model_samples import Session, TextIO, blocks
     from model_samples.qwen_dense import QwenDense, QwenDenseDrafter
 
-    sample = _sample_script(monkeypatch, SPECULATIVE_SCRIPT)
+    sample = _sample_script(monkeypatch)
     model = QwenDense()
     text, drafter = TextIO.synthetic(model.geometry.vocab), QwenDenseDrafter.seeded(model, rows=65536)
 
@@ -1446,8 +1450,7 @@ def test_the_speculative_scripts_help_states_the_memory_the_tree_computes(monkey
     said = (
         f"about {cublas[0]} GiB of free GPU memory on the stack fe-cublas (about {cublas[3]} GiB on compute capability 12.x), on the stack fe-entries for "
         f"about {entries[0]} GiB on compute capability 10.0, about {entries[1]} GiB on the other 10.x classes and about {entries[3]} GiB elsewhere, and on "
-        f"the stack native, whose library rows need FlashInfer and its kernel-binary package (00_decode.py --help has the command), for about {native[0]} GiB and about "
-        f"{native[1]} GiB there"
+        f"the stack native, whose library rows need FlashInfer and its kernel-binary package, for about {native[0]} GiB and about {native[1]} GiB there"
     )
     assert said in " ".join(sample.EPILOG.split()) and "a list of 65,536 ids and the default context length" in " ".join(sample.EPILOG.split())
 
@@ -3706,7 +3709,7 @@ NATIVE_KERNELS = {
 
 
 def _stated_plan(layers=64, stack="native", tokens=1, cc=(10, 0), sms=148, sequences=1, overrides=None, table=None):
-    """``(plan, model)`` of ``stack`` on stated device facts, at the maximum length the scripts default to."""
+    """``(plan, model)`` of ``stack`` on stated device facts, at the maximum length a run defaults to."""
     from model_samples.blocks import DeviceFacts, plan
     from model_samples.qwen_dense import QwenDense
 

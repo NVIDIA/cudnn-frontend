@@ -407,25 +407,28 @@ while len(new) < limit:
 """
 
 
-def _scripts(monkeypatch) -> tuple:
-    """The two scripts of the family as modules, ``(00_decode, 02_speculative_decode)``, for their own functions; what loading
-    them changes in the process leaves with the test."""
-    monkeypatch.setattr(sys, "path", list(sys.path))  # a script puts samples/models and its own folder on the path
+def _program(monkeypatch):
+    """The sample's program (``samples/models/run.py``) as a module, for its own functions; what loading it changes in the
+    process leaves with the test."""
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    loaded = []
-    for script in ("00_decode.py", "02_speculative_decode.py"):
-        spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_for_the_recipe", MODELS / "qwen_dense" / script)
-        loaded.append(importlib.util.module_from_spec(spec))
-        spec.loader.exec_module(loaded[-1])
-    return tuple(loaded)
+    spec = importlib.util.spec_from_file_location("model_sample_run_for_the_recipe", MODELS / "run.py")
+    sample = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sample)
+    return sample
 
 
-def _takes(script, flag: str) -> bool:
-    """Whether a script takes ``flag`` on a run with a checkpoint: it parses the flag with a value and does not end in its
-    usage error.  A flag that is declared to be refused by a sentence is not taken; neither is one the script does not have."""
+#: the flag that makes a run one with draft tokens, as these tests select that kind of run
+DRAFT = ("--draft-tokens", "5")
+
+
+def _takes(sample, flag: str, *kind) -> bool:
+    """Whether a run of the program takes ``flag`` on a checkpoint -- a plain run, or with ``kind`` (``DRAFT``) a run with
+    draft tokens: it parses the flag with a value and does not end in its usage error.  A flag that kind of run refuses
+    by a sentence is not taken by it; neither is one the program does not have."""
     with contextlib.redirect_stderr(io.StringIO()):
         try:
-            script._arguments(["--model", "d", flag, "value"])
+            sample._arguments(["--model", "d", *kind, flag, "value"])
         except SystemExit:
             return False
     return True
@@ -438,13 +441,13 @@ def test_the_recipe_makes_a_draft_vocabulary_the_loader_reads(tmp_path, monkeypa
     from model_samples.qwen_dense.drafter import RECIPE, DraftVocab
 
     assert "README.md" in RECIPE
-    sample, speculative = _scripts(monkeypatch)
-    # a script that declares a flag to refuse it holds the flag's string as well: each script is asked, with the flag and a
-    # value, whether it ends in its usage error
-    assert all(_takes(sample, flag) or _takes(speculative, flag) for flag in ("--model", "--dump-tokens", "--draft-vocab", "--speculative-config"))
-    assert (_takes(sample, "--draft-vocab"), _takes(speculative, "--draft-vocab")) == (False, True), "declared by both, taken by one"
-    assert (_takes(sample, "--speculative-config"), _takes(speculative, "--speculative-config")) == (False, True)
-    assert (_takes(sample, "--dump-census"), _takes(speculative, "--dump-census")) == (True, False) and not _takes(sample, "--no-such-flag")
+    sample = _program(monkeypatch)
+    # one parser holds every flag, so a flag one kind of run refuses is still a string of the program: each kind of run is
+    # asked, with the flag and a value, whether it ends in its usage error
+    assert all(_takes(sample, flag) or _takes(sample, flag, *DRAFT) for flag in ("--model", "--dump-tokens", "--draft-vocab", "--speculative-config"))
+    assert (_takes(sample, "--draft-vocab"), _takes(sample, "--draft-vocab", *DRAFT)) == (False, True), "read beside draft tokens only: it selects nothing"
+    assert _takes(sample, "--speculative-config") and _takes(sample, "--speculative-config", *DRAFT), "the flag selects the run with draft tokens itself"
+    assert (_takes(sample, "--dump-census"), _takes(sample, "--dump-census", *DRAFT)) == (True, False) and not _takes(sample, "--no-such-flag")
     monkeypatch.chdir(tmp_path)
     one = [{"sequences": 1, "prompt": 0, "prompt_ids": [[248045, 846, 198, 70000]], "ids": [[70000, 70000, 12, 90000, 248046]]}]
     two = [
@@ -470,19 +473,20 @@ def test_the_recipe_makes_a_draft_vocabulary_the_loader_reads(tmp_path, monkeypa
     assert json.loads((tmp_path / "draft_vocab.json").read_text()) == [846, 70000, 248045], "the three ids the dumps hold most often: 3, 5 and 4 times"
 
 
-def test_the_recipe_reads_the_ids_of_both_scripts(tmp_path, monkeypatch):
-    """The recipe, on one file the plain script's ``--dump-tokens`` writer wrote and one the speculative
-    script's wrote: the second holds the kept count of every step beside the same ``prompt_ids`` and ``ids``, and the
-    recipe lists what both runs read and wrote."""
-    sample, speculative = _scripts(monkeypatch)
+def test_the_recipe_reads_the_ids_of_both_kinds_of_run(tmp_path, monkeypatch):
+    """The recipe, on one file the ``--dump-tokens`` writer wrote for a plain run and one it wrote for a run with draft
+    tokens: the second holds the kept count of every step beside the same ``prompt_ids`` and ``ids``, and carries that
+    run's own ``"sample"`` value and its count of drafted tokens; the recipe lists what both runs read and wrote."""
+    sample = _program(monkeypatch)
     monkeypatch.chdir(tmp_path)
     plain = [{"sequences": 1, "prompt": 0, "prompt_ids": [[248045, 846, 198]], "ids": [[70000, 12, 248046]]}]
     drafted = [{"sequences": 1, "prompt": 0, "prompt_ids": [[248045, 9, 198]], "ids": [[70000, 3, 90000, 5, 248046]], "kept": [2, 0]}]
-    assert (sample._dump("ids_1.json", "native", plain), speculative._dump("ids_2.json", "native", drafted, draft_tokens=5)) == ("", "")
+    with_draft_tokens = sample._dump("ids_2.json", "native", drafted, sample=sample.DRAFT_SAMPLE, draft_tokens=5)  # as such a run calls the writer
+    assert (sample._dump("ids_1.json", "native", plain), with_draft_tokens) == ("", "")
     written = json.loads((tmp_path / "ids_2.json").read_text())
     assert (written["sample"], written["draft_tokens"], written["greedy"]) == ("qwen_dense/02_speculative_decode", 5, True)
     assert written["runs"] == drafted and json.loads((tmp_path / "ids_1.json").read_text())["sample"] == "qwen_dense/00_decode"
-    exec(compile(_RECIPE.replace("rows = 65536", "rows = 12"), "the recipe on the files of both scripts", "exec"), {})
+    exec(compile(_RECIPE.replace("rows = 65536", "rows = 12"), "the recipe on the files of both kinds of run", "exec"), {})
     listed = json.loads((tmp_path / "draft_vocab.json").read_text())
     seen = {248045, 846, 198, 70000, 12, 248046, 9, 3, 90000, 5}
     assert set(listed) == seen | {0, 1} and listed == sorted(listed), "the ids both runs read and wrote, then the lowest ids not among them"

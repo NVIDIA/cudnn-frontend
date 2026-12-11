@@ -725,9 +725,9 @@ def _sample_on_stated_facts(tmp_path, monkeypatch, free):
     monkeypatch.setattr("model_samples.check_environment", lambda: Environment("1.33.0", "1.33.0", True, "0123456789ab", "2.13.0", "4.8.0"))
     monkeypatch.setattr(Checkpoint, "_read", no_read)
     monkeypatch.setattr(Session, "load", no_load)
-    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts samples/models on the path
-    monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # the script sets a default for the profiler's log level
-    spec = importlib.util.spec_from_file_location("model_sample_qwen_dense_00_decode_with_a_checkpoint", MODELS / "qwen_dense" / "00_decode.py")
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
+    monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # the program sets a default for the profiler's log level
+    spec = importlib.util.spec_from_file_location("model_sample_run_with_a_checkpoint", MODELS / "run.py")
     sample = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sample)
     main = sample.main

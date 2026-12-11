@@ -7,25 +7,25 @@ value heads of 128; attention with 24 query heads and 4 key/value heads of 256; 
 sample was last run with; the NVFP4 of its name is its 4-bit storage format (packed 4-bit codes with block scales and a
 global scale). Area rules, the helper layer and the words a run uses: [../README.md](../README.md).
 
-| script | what it runs | status |
+| command | what it runs | status |
 |---|---|---|
-| `00_decode.py` | plain greedy decode in one process: on the reduced seeded model, token ids in and out, self-checking; with `--model`, text in and text out on a checkpoint from local disk, from a prompt, chat messages or the request body a chat client sends, with the generated text on standard output | this page |
-| `02_speculative_decode.py` | speculative decoding with the checkpoint's drafter, one request in one process: the prompt through decode steps, then per step the drafter's passes on reference blocks, one verify step and one host read; on the reduced seeded model self-checking against decode steps of the same tokens, with `--model` text out and the tokens a step kept | the section "Speculative decoding" |
+| `run.py` | plain greedy decode in one process: on the reduced seeded model, token ids in and out, self-checking; with `--model`, text in and text out on a checkpoint from local disk, from a prompt, chat messages or the request body a chat client sends, with the generated text on standard output | this page |
+| `run.py --draft-tokens N` | speculative decoding with the checkpoint's drafter, one request in one process: the prompt through decode steps, then per step the drafter's passes on reference blocks, one verify step and one host read; on the reduced seeded model self-checking against decode steps of the same tokens, with `--model` text out and the tokens a step kept | the section "Speculative decoding" |
 
 ```bash
-python samples/models/qwen_dense/00_decode.py                          # the stack native: 2 layers, 1 and 4 sequences, 32 tokens each, the step recorded and replayed
-python samples/models/qwen_dense/00_decode.py --sequences 4 --layers 4
-python samples/models/qwen_dense/00_decode.py --no-capture             # the same stack, every block launched from Python
-python samples/models/qwen_dense/00_decode.py --stack fe-entries       # a functional-validation stack: no package beyond cuDNN Frontend and PyTorch
-python samples/models/qwen_dense/00_decode.py --stack reference        # every block on the reference: RAN, never PASS
+python samples/models/run.py                                           # the stack native: 2 layers, 1 and 4 sequences, 32 tokens each, the step recorded and replayed
+python samples/models/run.py --sequences 4 --layers 4
+python samples/models/run.py --no-capture                              # the same stack, every block launched from Python
+python samples/models/run.py --stack fe-entries                        # a functional-validation stack: no package beyond cuDNN Frontend and PyTorch
+python samples/models/run.py --stack reference                         # every block on the reference: RAN, never PASS
 
 # A checkpoint is your own download: the sample fetches nothing. 22 GB of disk; a GPU of compute capability 10.x with
 # about 28 GiB free on 10.0 and about 32 GiB on the other 10.x classes ("A checkpoint from local disk" has the details).
 pip install -r samples/models/requirements.txt                         # tokenizers, jinja2, safetensors; brings the hf command
 hf download nvidia/Qwen3.8-27B-NVFP4 --local-dir /data/Qwen3.8-27B-NVFP4
-python samples/models/qwen_dense/00_decode.py --model /data/Qwen3.8-27B-NVFP4 --prompt "Why is the sky blue?" --max-tokens 256
-python samples/models/qwen_dense/00_decode.py --model /data/Qwen3.8-27B-NVFP4 --messages chat.json --dump-tokens ids.json
-python samples/models/qwen_dense/00_decode.py --model /data/Qwen3.8-27B-NVFP4 --messages request.json > answer.txt   # a client's request body
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --prompt "Why is the sky blue?" --max-tokens 256
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --messages chat.json --dump-tokens ids.json
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --messages request.json > answer.txt   # a client's request body
 ```
 
 Where the output goes: the generated text of sequence 0 goes to standard output, as it is generated, and nothing else goes
@@ -48,7 +48,7 @@ produced the same text there.
 | `--no-stream` | off | with `--model`: the text is written once, after the report of its prompt, instead of piece by piece as it is generated |
 | `--sequences N[,N...]` | `1,4` without `--model`, `1` with it | sequences per run, fixed before the first step; a list repeats the run per count; with `--model` every sequence of a run gets the same prompt, and the text of a prompt is written once, with the first count of the list (a later count reports whether its sequence 0 produced the same text; `--dump-tokens` has the ids of every count) |
 | `--layers N` | `2` | layers of the reduced model: the last N of the published order, so the model ends in an attention layer; not with `--model` |
-| `--stack fe-cublas\|native\|fe-entries\|reference` | `fe-cublas` | `fe-cublas`: cuDNN Frontend + cuBLAS + PyTorch, checked against the reference. `native`: every block on a kernel that works on the stored weights ("The stack `native`" below); the kernel check is always on. `fe-entries`: the cuDNN Frontend rows of `native`, everything else on fallback rows. `reference`: every block in PyTorch, nothing checked. Explicit, never chosen by what is installed |
+| `--stack native\|fe-entries\|fe-cublas\|reference` | `native` | `fe-cublas`: cuDNN Frontend + cuBLAS + PyTorch, checked against the reference. `native`: every block on a kernel that works on the stored weights ("The stack `native`" below); the kernel check is always on. `fe-entries`: the cuDNN Frontend rows of `native`, everything else on fallback rows. `reference`: every block in PyTorch, nothing checked. Explicit, never chosen by what is installed |
 | `--provider BLOCK=KEY` | -- | selects one declared provider row of a block; the key list is closed. Block names are in the table a run prints, keys in the table below; an unknown block or key is an `ERROR` that lists the declared ones |
 | `--reference-precision fp64\|ieee-fp32` | `fp64` | accumulation of the reference blocks; printed in the header. `ieee-fp32` sets `torch.backends.cuda.matmul.fp32_precision` for the rest of the process, which ends with the run |
 | `--dump-tokens FILE` | -- | per prompt, the prompt ids and the produced ids of every sequence as JSON, for use outside the run |
@@ -69,7 +69,7 @@ otherwise writes before its answer.
 
 ## The performance mode
 
-`--perf` runs the timed-request protocol on this script and prints the decode performance report of this GPU; the
+`--perf` runs the timed-request protocol on a plain run and prints the decode performance report of this GPU; the
 protocol, every statistic with its definition, the labels and the report file are in
 [../README.md](../README.md#the-performance-mode). Its flags:
 
@@ -110,8 +110,8 @@ request as they are.
 | `"stream": true` | the text of sequence 0 goes to standard output as it is generated; `--no-stream` writes it once; `--text-out FILE` writes it to a file | every other line of the run goes to standard error |
 | concurrent requests | `--sequences N` | a fixed set of sequences that start together, each with the same prompt; nothing is admitted while a step runs |
 | which kernels serve the model | `--stack`, and `--provider BLOCK=KEY` for one block | a kernel choice is a row of the table a run prints before it loads anything |
-| a speculative configuration: the JSON object that says how tokens are drafted | `02_speculative_decode.py --speculative-config JSON` | every key of it is answered: read, accepted at the value that changes nothing, or refused by name (the section "Speculative decoding"). `00_decode.py` refuses the flag with the name of that script |
-| a draft vocabulary for the checkpoint's drafter | `02_speculative_decode.py --draft-vocab FILE` | a JSON list of token ids; the section "The checkpoint's drafter" has a recipe |
+| a speculative configuration: the JSON object that says how tokens are drafted | `--speculative-config JSON`; `--draft-tokens N` stands for the object with N drafted tokens | every key of it is answered: read, accepted at the value that changes nothing, or refused by name (the section "Speculative decoding"). Either flag makes the run one with draft tokens |
+| a draft vocabulary for the checkpoint's drafter | `--draft-vocab FILE`, beside one of those two flags | a JSON list of token ids; the section "The checkpoint's drafter" has a recipe. Without draft tokens the flag is a usage error |
 | a host, a port, an API key, a served model name, several GPUs, a memory budget | not here | one process on one GPU; the plan prints the memory a run needs before it loads anything |
 
 A request body, with a system turn, the reasoning switched off and what a client adds on its own:
@@ -125,8 +125,8 @@ A request body, with a system turn, the reasoning switched off and what a client
 ```
 
 ```bash
-python samples/models/qwen_dense/00_decode.py --model /data/Qwen3.8-27B-NVFP4 --messages request.json > answer.txt
-python samples/models/qwen_dense/00_decode.py --model /data/Qwen3.8-27B-NVFP4 --messages - < request.json 2> run.log
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --messages request.json > answer.txt
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --messages - < request.json 2> run.log
 ```
 
 A run prints one line for the body, which answers every field of it:
@@ -135,7 +135,7 @@ A run prints one line for the body, which answers every field of it:
 [00] --messages -: a chat request body. Read: messages (2), chat_template_kwargs (enable_thinking), max_completion_tokens 96. model ".../Qwen3.8-27B-NVFP4": names the checkpoint directory. Not used: stream true (the text goes where the command line says, as it is generated unless --no-stream); seed 7 (token choice is greedy, nothing is drawn). At the value that changes nothing: n 1, top_p 1.
 ```
 
-Every field of a body falls into one of these classes (`serving_options.py`, beside the script, holds them as data):
+Every field of a body falls into one of these classes (`serving_options.py`, beside the program, holds them as data):
 
 | class | fields | what the sample does |
 |---|---|---|
@@ -638,7 +638,7 @@ library's paged decode attention over the pool of pages the attention preparatio
 library" below). FlashInfer is a package of this stack alone: the sample's own stack calls it, the `nvidia-cudnn-frontend` package does not depend on it. It is
 imported inside the adapters of the rows that call it, on a device; no other stack and no plan on stated device facts
 imports it. Such a plan is made through the helper layer (`model_samples.blocks.plan` with a `DeviceFacts` of your
-own; the script has no flag for it) and shows these rows without the package -- as `unverified in CI`, because no
+own; the program has no flag for it) and shows these rows without the package -- as `unverified in CI`, because no
 requirement file of this repository's tests names the package. Install it with
 
 ```bash
@@ -1038,9 +1038,9 @@ instead of producing them one by one. `nvidia/Qwen3.8-27B-NVFP4` carries one.
 
 **What is here today is its loader and its draft pass on reference blocks, both reached from the library**
 (`QwenDenseDrafter`, `model_samples/qwen_dense/drafter.py`). A session that is handed the drafter runs its passes
-in front of every verify step (`Session.speculate`, in the section "The verify step"), and `02_speculative_decode.py`
-is the script that drafts with it (the section "Speculative decoding"). `00_decode.py` neither reads the drafter nor
-drafts: it declares `--speculative-config` and `--draft-vocab` to refuse them with the name of that script. The loader
+in front of every verify step (`Session.speculate`, in the section "The verify step"), and a run with draft tokens
+(`run.py --draft-tokens N`) drafts with it (the section "Speculative decoding"). A plain run neither reads the drafter nor
+drafts: `--draft-vocab` without draft tokens is a usage error. The loader
 is called from Python, from the root of this checkout:
 
 ```python
@@ -1075,7 +1075,7 @@ output head of its own; it reads the model's. The list is bound from `config.jso
 model's list and before a tensor is read. A checkpoint without a drafter, or with one that is another network -- more
 than one layer, an embedding table of its own, a tensor that is missing, stored in another format or of another shape,
 a tensor under the prefix that is not on the list -- is declined there with a sentence that names what does not fit
-(a `NotImplementedError`, which a script of this area prints as `SKIP`). For the published checkpoint the loader prints:
+(a `NotImplementedError`, which the program prints as `SKIP`). For the published checkpoint the loader prints:
 
 ```text
 drafter of checkpoint Qwen3.8-27B-NVFP4 (local): 15 tensors of its own under 'mtp.', 3 of the model's
@@ -1126,18 +1126,18 @@ has, and says how many entries it dropped. The drafter's head is then the rows o
 those ids -- packed codes and block scales byte for byte as the checkpoint stores them, with the head's own global
 scale and the static scale of its operand -- and `head_ids` gives the token id of every row. A file that is not a JSON
 list of whole numbers, or that lists no id of the model, is refused with a sentence that names the file by its own
-name (a `ValueError`, which a script of this area prints as `ERROR`); so is a checkpoint's drafter that is given no
+name (a `ValueError`, which the program prints as `ERROR`); so is a checkpoint's drafter that is given no
 list, and that sentence points to this section.
 
 **A recipe for the list.** Any ids of the model can be listed. One way to choose them needs nothing but this sample:
 let the model answer prompts of the kind you will give it, write the ids of every run with `--dump-tokens`, and list
 what the model read and wrote in those runs, then the lowest ids that are not among them until the list is as long as
-you want it. The files of both scripts of this folder are read alike: `02_speculative_decode.py` writes the same
+you want it. The files of both kinds of run are read alike: a run with draft tokens writes the same
 `prompt_ids` and `ids`, and the kept count of every step beside them.
 
 ```bash
-python samples/models/qwen_dense/00_decode.py --model /data/Qwen3.8-27B-NVFP4 --prompt "Why is the sky blue?" --dump-tokens ids_1.json
-python samples/models/qwen_dense/00_decode.py --model /data/Qwen3.8-27B-NVFP4 --messages chat.json --dump-tokens ids_2.json
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --prompt "Why is the sky blue?" --dump-tokens ids_1.json
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --messages chat.json --dump-tokens ids_2.json
 ```
 
 ```python
@@ -1344,7 +1344,7 @@ not.
 **What is not here.** The drafter has a draft pass on reference blocks, reached from the library
 (`QwenDenseDrafter.body`, `propose`, `draft`): every block of it is a reference chain in every stack, and its embedding
 lookup is PyTorch's gather. A session that is handed the drafter runs its passes (`Session.speculate`, in the next
-section); `02_speculative_decode.py` takes the list as `--draft-vocab FILE`, the loader as `draft_vocab=`. No kernel serves a block of the drafter and none has read these 8-bit weights. The loader and the pass have run on the CPU and on one GPU class, compute capability 10.0; a class they have not
+section); a run with draft tokens takes the list as `--draft-vocab FILE`, the loader as `draft_vocab=`. No kernel serves a block of the drafter and none has read these 8-bit weights. The loader and the pass have run on the CPU and on one GPU class, compute capability 10.0; a class they have not
 run on is uncovered, not passing. And the 8-bit weights are held to the rule above, not to the weights another
 implementation makes of the same checkpoint: no such comparison is part of this repository.
 
@@ -1354,7 +1354,7 @@ Speculative decoding drafts a few tokens ahead and lets the model check them in 
 token it kept last and the tokens drafted behind it -- `T` tokens per sequence at once -- and the step returns, for
 each of them, the greedy token that follows it. A run keeps the drafted tokens up to the first one the model would
 not have chosen, and goes on from there. This section is that step, the model's side of speculative decoding, and
-the step a session makes of it and the drafter's passes (**The speculative step**, below). `02_speculative_decode.py`
+the step a session makes of it and the drafter's passes (**The speculative step**, below). A run with draft tokens
 runs the second (the section "Speculative decoding"); both are reached from the helper layer as well, and for a
 verify step alone the caller names the tokens it is fed and how many of them are kept.
 
@@ -1612,7 +1612,7 @@ kept token 13; replay, the blocks of both kinds of step and the kernel check pas
 39.0 GiB, the GPU otherwise empty.
 
 **The speculative step.** `Session.speculate` runs one step of speculative decoding: the drafter's passes on
-reference blocks, one verify step, one host read. It is the step of `02_speculative_decode.py`, and is reached from
+reference blocks, one verify step, one host read. It is the step of a run with draft tokens, and is reached from
 the library too. The drafter's
 cache is filled by one pass of the drafter per prompt position, at one row. 
 
@@ -1819,29 +1819,33 @@ out-projection on compute capability 10.3 and 10.7 among them.
 
 ## Speculative decoding
 
-`02_speculative_decode.py` runs speculative decoding with the checkpoint's drafter in one process, for one request. The
-prompt goes through decode steps; then every step is the drafter's passes -- five by default -- ONE verify step of the
+`run.py --draft-tokens N` runs speculative decoding with the checkpoint's drafter in one process, for one request; `--speculative-config JSON`
+takes the object a client sends in the flag's place. The
+prompt goes through decode steps; then every step is the drafter's passes -- N of them, five in the commands of this page -- ONE verify step of the
 drafted tokens behind the token the run kept last, one host read, and the acceptance on the host: the loop keeps a
 drafted token while it equals the greedy token of the row in front of it. The drafter is the one of the section "The
 checkpoint's drafter", every block of it a reference chain in every stack but its embedding lookup; the step is
-`Session.speculate` of the section "The verify step". The loop itself is in the script.
+`Session.speculate` of the section "The verify step". The loop itself is in the program.
 
 ```bash
-python samples/models/qwen_dense/02_speculative_decode.py                      # the stack native: 2 layers, seeded weights, a seeded drafter: self-checking
-python samples/models/qwen_dense/02_speculative_decode.py --stack fe-entries   # a functional-validation stack: no package beyond cuDNN Frontend and PyTorch
+python samples/models/run.py --draft-tokens 5                      # the stack native: 2 layers, seeded weights, a seeded drafter: self-checking
+python samples/models/run.py --draft-tokens 5 --stack fe-entries   # a functional-validation stack: no package beyond cuDNN Frontend and PyTorch
 
 # with a checkpoint: the packages and the download of the first command block of this page, and a draft vocabulary
-python samples/models/qwen_dense/02_speculative_decode.py --model /data/Qwen3.8-27B-NVFP4 \
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 --draft-tokens 5 \
+    --draft-vocab draft_vocab.json --messages request.json --max-tokens 256 > answer.txt
+# the same run, from the object a client sends
+python samples/models/run.py --model /data/Qwen3.8-27B-NVFP4 \
     --speculative-config '{"method": "mtp", "num_speculative_tokens": 5, "use_local_argmax_reduction": true}' \
     --draft-vocab draft_vocab.json --messages request.json --max-tokens 256 > answer.txt
 ```
 
 | you need | |
 |---|---|
-| for the default run | this checkout and a GPU of compute capability 10.x or 12.x: no checkpoint. The stack is `native`, as for `00_decode.py` |
+| for the default run | this checkout and a GPU of compute capability 10.x or 12.x: no checkpoint. The stack is `native`, as for a plain run |
 | for the stack `native` on compute capability 10.x | FlashInfer at a validated version (the section "The rows a library serves"): the verify step and the decode steps call its multiplies on the stored weights. Without it the run stops before anything is loaded with `[02] ERROR the stack native cannot run:` and the package's name, exit code 1; `--stack fe-entries`, a functional-validation stack, runs the cuDNN Frontend rows without the package |
-| with `--model` | the packages of `samples/models/requirements.txt`, the checkpoint on local disk (22 GB), and a draft vocabulary: a JSON list of token ids, `--draft-vocab FILE`. The recipe of the section "The checkpoint's drafter" makes one from the files `--dump-tokens` writes, of this script or of `00_decode.py`. Without a list the run ends in one `ERROR` line that names that recipe |
-| GPU memory with the 27B checkpoint | with a list of 65,536 ids and the default context length a run asks for about 61 GiB free on the stack `fe-cublas` (about 64 GiB on compute capability 12.x); on the stack `fe-entries` for about 44 GiB on compute capability 10.0, about 48 GiB on the other 10.x classes and about 64 GiB elsewhere; on the stack `native`, whose library rows need FlashInfer and its kernel-binary package (the section "The rows a library serves"), for about 33 GiB and about 37 GiB there. That is the model as `00_decode.py` holds it, a state of six tokens per sequence, and the drafter with the bf16 copies its reference blocks multiply on. These are arithmetic on stated facts; the runs at the end of this section measured compute capability 10.0 |
+| with `--model` | the packages of `samples/models/requirements.txt`, the checkpoint on local disk (22 GB), and a draft vocabulary: a JSON list of token ids, `--draft-vocab FILE`. The recipe of the section "The checkpoint's drafter" makes one from the files `--dump-tokens` writes, of either kind of run. Without a list the run ends in one `ERROR` line that names that recipe |
+| GPU memory with the 27B checkpoint | with a list of 65,536 ids and the default context length a run asks for about 61 GiB free on the stack `fe-cublas` (about 64 GiB on compute capability 12.x); on the stack `fe-entries` for about 44 GiB on compute capability 10.0, about 48 GiB on the other 10.x classes and about 64 GiB elsewhere; on the stack `native`, whose library rows need FlashInfer and its kernel-binary package (the section "The rows a library serves"), for about 33 GiB and about 37 GiB there. That is the model as a plain run holds it, a state of six tokens per sequence, and the drafter with the bf16 copies its reference blocks multiply on. These are arithmetic on stated facts; the runs at the end of this section measured compute capability 10.0 |
 
 **What a run is.** A prompt of N tokens is N decode steps and N - 1 passes of the drafter before the first token; then
 every step is five draft passes and one verify step of six tokens, and keeps one to six of them. A run says so before it
@@ -1857,14 +1861,14 @@ the prompt's last decode step. The drafter decides how many tokens a step keeps,
 linear-attention layers up to 16 rows of a step); in `fe-cublas` for one, the linear-attention step. The speculative run
 is compared with decode steps of the same tokens at the steps the family's declared band decides. On a checkpoint, which
 declares no band, the comparison is reported: there a verify step and a decode step of the same tokens do not choose the
-same greedy token everywhere (this page has the run), so the text of a speculative run and the text of the plain script
+same greedy token everywhere (this page has the run), so the text of a speculative run and the text of a plain run
 part early; each is the greedy text of its own kind of step.
 
 The generated text goes to standard output piece by piece: the tokens a step kept are written between its host read and
 the next launch. Tokens of a step behind an end token or the limit of new tokens are not written. Every other line of
-a run goes to standard error, as for `00_decode.py`.
+a run goes to standard error, as for a plain run.
 
-**The default run** needs no checkpoint: the reduced seeded model with its seeded drafter (`QwenDenseDrafter.seeded`,
+**The default run** -- `--draft-tokens 5` and no other flag -- needs no checkpoint: the reduced seeded model with its seeded drafter (`QwenDenseDrafter.seeded`,
 a draft vocabulary of a quarter of the ids drawn from the seed). Seeded weights draft nothing a model accepts, so the
 run prints one more reduction -- "acceptance is scheduled, not measured: the drafted tokens of every step are replaced
 by the plain run's tokens for 0, 1, .., 5 positions in turn and by another token behind them" -- and schedules: a plain
@@ -1877,14 +1881,15 @@ is an `ERROR` before the plan; left to its default, the count follows the schedu
 
 | flag | default | meaning |
 |---|---|---|
-| `--speculative-config JSON` | `{"method": "mtp", "num_speculative_tokens": 5, "use_local_argmax_reduction": true}` | the speculative configuration, as the text of a JSON object; every key is answered (the table below), and a run prints one line for it |
-| `--draft-vocab FILE` | -- | with `--model`, required: the JSON list of token ids the drafter proposes from. Without `--model` the flag is an error: the seeded run draws its list from the seed |
-| `--sequences 1` | `1` | accepted at 1 only: this script serves one request. Another count is one `ERROR` line before the plan: "a session with a drafter serves one sequence: one request, as the drafter rows are for" |
+| `--draft-tokens N` | -- | makes the run one with draft tokens: N drafted tokens a step, a whole number from 1. It stands for the object `{"method": "mtp", "num_speculative_tokens": N, "use_local_argmax_reduction": true}`, and a run prints one line for it |
+| `--speculative-config JSON` | -- | the speculative configuration of a client, as the text of a JSON object; it makes the run one with draft tokens as well. Every key is answered (the table below), and a run prints one line for it. Beside `--draft-tokens N` the object is the one that is read, and the two must name one count: two counts are one `ERROR` line before the plan |
+| `--draft-vocab FILE` | -- | read only beside one of the two flags above. With `--model`, required: the JSON list of token ids the drafter proposes from. Without `--model` the flag is an error: the seeded run draws its list from the seed |
+| `--sequences N` | `1` | accepted at 1 only: a run with draft tokens serves one request. Another count, or the list a plain run takes, is one `ERROR` line before the plan: "a session with a drafter serves one sequence: one request, as the drafter rows are for" |
 | `--force-tokens N` | `32` without `--model`, or what the schedule needs if that is more; off with it | produce exactly N new tokens, ignoring the end token |
-| `--stack`, `--provider BLOCK=KEY`, `--check-kernels` | as in `00_decode.py` | the stack and the rows of the MODEL's blocks, in both kinds of its steps: a row selected with `--provider` must serve the verify step and the decode step, or the plan declines by that row's sentence. A block of the drafter has one row; naming one in `--provider` is a usage error |
-| `--dump-tokens FILE` | -- | the file of `00_decode.py` with `"sample": "qwen_dense/02_speculative_decode"`, the drafted tokens of a step (`draft_tokens`) and, per prompt, `kept`: the drafted tokens every step kept |
-| `--model`, `--prompt`, `--messages`, `--max-tokens`, `--max-model-len`, `--temperature`, `--text-out`, `--no-stream`, `--layers`, `--reference-precision` | as in `00_decode.py` | the flag table at the top of this page; a request body is answered field by field ("A request body and its options"); under `--max-model-len` the limit of new tokens is held together with the rows the last verify step writes behind the last new token (one fewer than the drafted tokens), so the limit that fits is that many smaller than in `00_decode.py` |
-| `--dump-census FILE` | -- | not in this script: a usage error. `00_decode.py` writes the launch records of a decode step |
+| `--stack`, `--provider BLOCK=KEY`, `--check-kernels` | as in a plain run | the stack and the rows of the MODEL's blocks, in both kinds of its steps: a row selected with `--provider` must serve the verify step and the decode step, or the plan declines by that row's sentence. A block of the drafter has one row; naming one in `--provider` is a usage error |
+| `--dump-tokens FILE` | -- | the file of a plain run with `"sample": "qwen_dense/02_speculative_decode"`, the drafted tokens of a step (`draft_tokens`) and, per prompt, `kept`: the drafted tokens every step kept |
+| `--model`, `--prompt`, `--messages`, `--max-tokens`, `--max-model-len`, `--temperature`, `--text-out`, `--no-stream`, `--layers`, `--reference-precision` | as in a plain run | the flag table at the top of this page; a request body is answered field by field ("A request body and its options"); under `--max-model-len` the limit of new tokens is held together with the rows the last verify step writes behind the last new token (one fewer than the drafted tokens), so the limit that fits is that many smaller than in a plain run |
+| `--dump-census FILE`, `--no-capture`, `--perf` and the flags of the performance mode | -- | not with draft tokens: each is a usage error. A plain run writes the launch records of a decode step, records its step and times it |
 
 **The speculative configuration.** `--speculative-config` takes the JSON object that says how tokens are drafted,
 as a client writes it. A key of this object selects what is launched, so -- unlike a field of
@@ -1921,11 +1926,12 @@ this table are those of the public JSON object of this name as it stood on 2026-
 object, with the names of its keys and the values the table knows:
 
 ```text
+[02] --draft-tokens 5: read: method "mtp", num_speculative_tokens 5, use_local_argmax_reduction true.
 [02] --speculative-config: read: method "mtp", num_speculative_tokens 5, use_local_argmax_reduction true. At the value that changes nothing: draft_sample_method "greedy".
 [02] ERROR --speculative-config: "use_local_argmax_reduction" is not named: the draft token is the largest of the listed rows of the head: the one form of the drafter's head this sample runs. Accepted: true
 ```
 
-**What a run reports.** The report of `00_decode.py`, and in the place of its rate two acceptance lines: `kept tokens
+**What a run reports.** The report of a plain run, and in the place of its rate two acceptance lines: `kept tokens
 per step X.XX of 6 (1 + accepted drafted tokens / steps), n steps; kept 1: .., .. 6: ..` and `accepted per draft: 1: x
 of n, 2: y of x, ..` -- per drafted token the steps that kept it among those that kept the one before. Every step counts
 in full, the last one included, whose tokens behind an end token are not written. The acceptance length is a figure of
@@ -1938,11 +1944,11 @@ acceptance line)": a draft pass multiplies in fp64 on copies, and a rate of such
 
 **What a run proves, per stack.** The default run proves the loop on the seeded model and says per stack what it
 gated. The lines are those of `tie_out.speculative_checks` (the section "The verify step" has each), one line of the
-script's own, and the checks of every run.
+run's own, and the checks of every run.
 
 | stack | what is gated |
 |---|---|
-| every stack | `tokens`: every kept token is the decode step's on the same tokens, inside the declared band, and the loop's greedy rule holds -- every window starts with the greedy token kept last, every kept drafted token is the greedy token of the row in front of it. `ids`, the script's own line: the new tokens are the plain session's of the same process (a drafted token that a loop emitted reaches no other line). `acceptance`: every step kept the count it was scheduled to keep, and every count from 0 to 5 was kept. `position`: the session stands where the decode steps stand, an integer. `prompt`: after the prompt, what every layer stands on and the logits of every prompt step are the decode session's bytes. `rejected rows`: a second replay with other tokens behind the kept ones is byte-identical -- a kept row does not read what a rejected draft wrote. `drafter cache`, `draft proposals`: what the drafter's passes are handed. `kept state`: the recurrent state of a linear-attention layer both runs fed the same rows, inside the fused step's band. `replay`, with the drafter's proposals, byte-identical |
+| every stack | `tokens`: every kept token is the decode step's on the same tokens, inside the declared band, and the loop's greedy rule holds -- every window starts with the greedy token kept last, every kept drafted token is the greedy token of the row in front of it. `ids`, the run's own line: the new tokens are the plain session's of the same process (a drafted token that a loop emitted reaches no other line). `acceptance`: every step kept the count it was scheduled to keep, and every count from 0 to 5 was kept. `position`: the session stands where the decode steps stand, an integer. `prompt`: after the prompt, what every layer stands on and the logits of every prompt step are the decode session's bytes. `rejected rows`: a second replay with other tokens behind the kept ones is byte-identical -- a kept row does not read what a rejected draft wrote. `drafter cache`, `draft proposals`: what the drafter's passes are handed. `kept state`: the recurrent state of a linear-attention layer both runs fed the same rows, inside the fused step's band. `replay`, with the drafter's proposals, byte-identical |
 | `reference` | also `bytes`: the logits of every kept row and what every layer stands on after every step are the decode steps' bytes. The run compares the reference with itself block by block and ends in `[02] RAN reference stack (no provider checked)`, or in `[02] FAIL` |
 | `fe-cublas`, `native`, `fe-entries` | also the blocks of both kinds of step against the reference, teacher-forced; `bytes` is reported |
 | `native` and `fe-entries`, and any stack with `--check-kernels` | also the kernel check of whole steps: the lookups of the drafter's passes and the verify plan's rows one by one, everything else a pass launches attributed to the drafter's fallback rows |
@@ -1959,7 +1965,7 @@ blocks and the kernel check are gated as on the seeded model; `tokens` is report
 differs; nothing is scheduled and no plain run is made for the ids, so the tokens a checkpoint run writes are held by no
 line of that run: the loop that writes them is the one the default run proves. The comparison covers the first 16 steps
 behind the prompt, the block check the first 16 prompt steps and the first 8 steps, the traced pass 16 steps. The last
-line of a run is the verdict of `00_decode.py` with the tag `[02]` ([../README.md](../README.md) has the table).
+line of a run is the verdict of a plain run with the tag `[02]` ([../README.md](../README.md) has the table).
 
 **What ran** (2026-11-19; PyTorch 2.13.0; compute capability 10.0, 148 SMs; a shared GPU: correctness only; `native` on
 the cuDNN Frontend rows -- the rows it selected when these runs were made and `fe-entries` selects today without the
@@ -1967,8 +1973,8 @@ attention preparation's row). The
 default run -- the seeded two-layer model with its seeded drafter, a prompt of 26 tokens, then 32 new tokens in 10
 steps scheduled to keep 0, 1, 2, 3, 4, 5, 0, 1, 2 and 3 drafted tokens -- ended in `[02] PASS` on `fe-cublas`,
 `native` and `fe-entries` and in `[02] RAN reference stack (no provider checked)` on `reference`. In each of the four
-the 32 new tokens were the plain run's of the same process (ids hash `11bfb9f9bcf5`, which is also what `00_decode.py
---sequences 1 --force-tokens 32 --stack native` printed), nothing was written to standard output, and every gated line
+the 32 new tokens were the plain run's of the same process (ids hash `11bfb9f9bcf5`, which is also what a plain run with
+`--sequences 1 --force-tokens 32 --stack native` printed), nothing was written to standard output, and every gated line
 of the table above passed, `acceptance` with 10 of 10 steps on their scheduled count. `bytes` passed on `reference`
 and was reported on the other three. On `native` and `fe-entries` the kernel check passed over 10 traced steps, with
 13 of the 20 block calls of the verify step on kernels. On `native`, three drafted tokens (`"num_speculative_tokens": 3`) passed in 13 steps; eight ended in `[02] SKIP cudnn.GdnVerifyFused serves 8 tokens per
@@ -2032,8 +2038,8 @@ steps' on the same tokens, the first that differs kept token 17. The kernel chec
 sentence asked for about 32.2 GiB.
 
 **What is not here.** The drafter on kernels: every block of it but its embedding lookup is a reference chain. More than one request: `--sequences` is
-accepted at 1. A rate. A count or a position per sequence. A recorded step: every step of this script is launched from Python, and a run says so in one line. `--dump-census`. A text equal to the plain
-script's on a checkpoint. Any GPU class but compute capability 10.0: the script has run there only, and a class it has
+accepted at 1. A rate. A count or a position per sequence. A recorded step: every step of a run with draft tokens is launched from Python, and a run says so in one line. `--dump-census`. A text equal to a plain
+run's on a checkpoint. Any GPU class but compute capability 10.0: a run with draft tokens has been made there only, and a class it has
 not run on is uncovered, not passing.
 
 ## Who serves each block (stack `fe-cublas`)

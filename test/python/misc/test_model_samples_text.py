@@ -8,8 +8,8 @@ uses (tool schemas, a reasoning block, tool calls and tool results, several turn
 stored strings, and a tokenizer trained in the test, encoded, decoded and streamed.  The requirement file of the area and
 its dependency-update entry are checked as text.  No real tokenizer or template file is committed; no GPU, no weights.
 
-And a request and its options (``samples/models/qwen_dense/serving_options.py`` and the flags of
-``00_decode.py``): the request body a chat client sends, answered field by field -- every field that is accepted at a
+And a request and its options (``samples/models/serving_options.py`` and the flags of the sample's program,
+``run.py``): the request body a chat client sends, answered field by field -- every field that is accepted at a
 neutral value, and every refusal by its own sentence; the limit of new tokens of a request against ``--max-model-len``;
 the line that states the decoding rule beside the checkpoint's own generation settings, and the one that says what a
 prompt costs before the first new token; where the generated text goes (standard output as it is generated, a file, or
@@ -36,8 +36,7 @@ torch = pytest.importorskip("torch")
 pytestmark = [pytest.mark.L0]
 
 REPO = Path(__file__).resolve().parents[3]
-MODELS = REPO / "samples" / "models"
-FAMILY = MODELS / "qwen_dense"  # the scripts of the family and, beside them, serving_options.py
+MODELS = REPO / "samples" / "models"  # the helper layer, the sample's program and, beside it, serving_options.py
 GIB = 1024**3
 #: what the system says when the reader of a pipe has gone away; an ``OSError`` built with this number is that error
 PIPE = os.strerror(errno.EPIPE)
@@ -126,12 +125,10 @@ WEATHER = {"type": "function", "function": {"name": "weather", "description": "W
 
 @pytest.fixture(scope="module", autouse=True)
 def helper_layer():
-    """``samples/models`` and the family's script folder on ``sys.path`` for this module only: the paths, every
-    ``model_samples`` module and ``serving_options`` leave with it."""
+    """``samples/models`` on ``sys.path`` for this module only: the path, every ``model_samples`` module and
+    ``serving_options`` leave with it."""
     sys.path.insert(0, str(MODELS))
-    sys.path.insert(0, str(FAMILY))
     yield
-    sys.path.remove(str(FAMILY))
     sys.path.remove(str(MODELS))
     for name in [n for n in sys.modules if n in ("model_samples", "serving_options") or n.startswith("model_samples.")]:
         del sys.modules[name]
@@ -1009,7 +1006,7 @@ def test_a_reader_of_standard_output_that_goes_away_ends_in_no_traceback():
     descriptor at the null device, so the interpreter's flush at exit has nothing to fail on."""
     code = f"""
 import sys
-sys.path.insert(0, {str(FAMILY)!r})
+sys.path.insert(0, {str(MODELS)!r})
 import serving_options
 sink = serving_options.TextSink()
 for piece in ("a", "b", "c"):
@@ -1043,7 +1040,7 @@ def test_silencing_standard_output_keeps_no_descriptor_of_its_own(monkeypatch):
 
     code = f"""
 import os, sys
-sys.path.insert(0, {str(FAMILY)!r})
+sys.path.insert(0, {str(MODELS)!r})
 import serving_options
 before = len(os.listdir("/proc/self/fd"))
 serving_options._silence_stdout()
@@ -1066,13 +1063,13 @@ def test_a_standard_stream_that_was_closed_before_the_process_started_ends_in_no
     processes, each with one descriptor closed before it starts: the sink remembers a standard output that is not there,
     a read of standard input is a ``ValueError`` in the sample's words, and a line of a run goes nowhere -- not to
     standard output, which is where ``print`` sends what it is handed no stream for."""
-    head = f"import sys\nsys.path.insert(0, {str(FAMILY)!r})\nimport serving_options\n"
+    head = f"import sys\nsys.path.insert(0, {str(MODELS)!r})\nimport serving_options\n"
     children = {
         1: head + "sink = serving_options.TextSink()\nsink.write('a')\nsink.write('b')\n"
         "sys.stderr.write(f'stdout={sys.stdout!r} error={sink.error} reported={sink.reported()}\\n')\n",
         0: head + "try:\n    serving_options.read_request('-')\nexcept ValueError as error:\n    sys.stderr.write(f'stdin={sys.stdin!r} {error}\\n')\n",
         2: "import importlib.util, sys\n"
-        f"spec = importlib.util.spec_from_file_location('sample_with_standard_error_closed', {str(FAMILY / '00_decode.py')!r})\n"
+        f"spec = importlib.util.spec_from_file_location('sample_with_standard_error_closed', {str(MODELS / 'run.py')!r})\n"
         "sample = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(sample)\n"
         "sample._say('[00] a line of the run', 'and a table', flush=True)\nprint(f'stderr={sys.stderr!r}: the text')\n",
     }
@@ -1100,12 +1097,18 @@ def test_a_standard_stream_that_was_closed_before_the_process_started_ends_in_no
     assert (done[2].returncode, done[2].stdout, done[2].stderr) == (0, "stderr=None: the text\n", ""), "no line of the run in the text"
 
 
-def _sample_script(monkeypatch, script="00_decode.py"):
-    """A sample script of the family as a module, for its own functions; what loading it changes in the process leaves with
+def _draft(arguments=()) -> list:
+    """The arguments of a run with draft tokens: ``--draft-tokens 5`` in front of ``arguments`` -- unless they bring a
+    client's object (``--speculative-config``), which selects that kind of run itself, with the count it names."""
+    return list(arguments) if "--speculative-config" in arguments else ["--draft-tokens", "5", *arguments]
+
+
+def _sample_script(monkeypatch):
+    """The sample's program as a module, for its own functions; what loading it changes in the process leaves with
     the test."""
-    monkeypatch.setattr(sys, "path", list(sys.path))  # the script puts samples/models and its own folder on the path
+    monkeypatch.setattr(sys, "path", list(sys.path))  # the program puts its folder, samples/models, on the path
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))  # and sets a default for the profiler's log level
-    spec = importlib.util.spec_from_file_location(f"model_sample_qwen_dense_{script[:2]}_serving_options", FAMILY / script)
+    spec = importlib.util.spec_from_file_location("model_sample_run_serving_options", MODELS / "run.py")
     sample = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sample)
     return sample
@@ -1117,7 +1120,7 @@ def test_the_request_flags_of_the_sample(monkeypatch, capsys):
     import serving_options
 
     sample = _sample_script(monkeypatch)
-    assert sample.serving_options is serving_options, "the script imports the module beside it"
+    assert sample.serving_options is serving_options, "the program imports the module beside it"
     seeded = sample._arguments([])
     assert (seeded.max_new_tokens, seeded.limit_given, seeded.limit_flag, seeded.max_model_len) == (256, False, "--max-tokens", 2051)
     assert (seeded.temperature, seeded.text_out, seeded.no_stream, seeded.messages) == (None, None, False, [])
@@ -1283,8 +1286,8 @@ def _checkpoint_directory(directory: Path, generation=None, drafter=False) -> Pa
     return directory
 
 
-def _sample_on_the_cpu(monkeypatch, loads=True, script="00_decode.py"):
-    """A sample script as a module whose runs stay on the CPU: stated device facts (compute capability 10.0), every
+def _sample_on_the_cpu(monkeypatch, loads=True):
+    """The sample's program as a module whose runs stay on the CPU: stated device facts (compute capability 10.0), every
     session on the CPU, and the environment check answered.  With ``loads`` false a load is an ``AssertionError``: what
     such a test looks at comes before it."""
     pytest.importorskip("cudnn")
@@ -1309,7 +1312,7 @@ def _sample_on_the_cpu(monkeypatch, loads=True, script="00_decode.py"):
     if not loads:
         monkeypatch.setattr(real_session, "load", no_load)
     monkeypatch.setattr(model_samples, "Session", session)
-    return _sample_script(monkeypatch, script)
+    return _sample_script(monkeypatch)
 
 
 def _lines(text, start):
@@ -1706,35 +1709,39 @@ def test_a_request_beyond_the_context_is_an_error_before_the_load(tmp_path, monk
     assert "served by (decided before the load" in err and err.index("[00] first token: ") < err.index("served by (decided before the load")
 
 
-def test_both_scripts_hand_the_context_length_to_every_session_they_build(monkeypatch, capsys):
-    """``--max-model-len`` is a constant of the run: every session a script builds is handed it (``Session(max_model_len=)``),
-    the default and a typed one.  The speculative script builds its sessions for the positions its last verify step
+def test_both_kinds_of_run_hand_the_context_length_to_every_session_they_build(monkeypatch, capsys):
+    """``--max-model-len`` is a constant of the run: every session a run builds is handed it (``Session(max_model_len=)``),
+    the default and a typed one.  A run with draft tokens builds its sessions for the positions its last verify step
     writes, which lie behind the last new token: a request that fills the context with them reaches the load."""
     import serving_options
 
     model_samples = importlib.import_module("model_samples")
-    for script in ("00_decode.py", "02_speculative_decode.py"):
+    for kind in ([], _draft()):
         with monkeypatch.context() as patched:
-            sample = _sample_on_the_cpu(patched, loads=False, script=script)
+            sample = _sample_on_the_cpu(patched, loads=False)
             through, built = model_samples.Session, []
             patched.setattr(model_samples, "Session", lambda model, text, **options: built.append(through(model, text, **options)) or built[-1])
             for typed, length in (([], serving_options.MAX_MODEL_LEN), (["--max-model-len", "300"], 300)):
                 built.clear()
                 with pytest.raises(AssertionError, match="reached a load"):
-                    sample.main(["--stack", "reference", *typed])
-                assert len(built) == 2 and {session.max_model_len for session in built} == {length}, (script, typed)
+                    sample.main([*kind, "--stack", "reference", *typed])
+                assert len(built) == 2 and {session.max_model_len for session in built} == {length}, (kind, typed)
+                assert [session.draft_tokens for session in built] == [
+                    None,
+                    5 if kind else None,
+                ], "a plain session; then the batched one, or the one that drafts"
             capsys.readouterr()
-            if script.startswith("02"):  # its sessions hold more positions than the prompt and its new tokens
+            if kind:  # its sessions hold more positions than the prompt and its new tokens
                 fits = max(session.capacity for session in built)
                 with pytest.raises(AssertionError, match="reached a load"):
-                    sample.main(["--stack", "reference", "--max-model-len", str(fits)])
+                    sample.main([*kind, "--stack", "reference", "--max-model-len", str(fits)])
                 assert {session.max_model_len for session in built[-2:]} == {fits} and "ERROR" not in capsys.readouterr().err
 
 
-def _speculative_script_and_its_sessions(monkeypatch):
-    """``02_speculative_decode.py`` on the CPU, where a load is an ``AssertionError``, and the list that every session a
+def _sample_and_the_sessions_of_its_runs(monkeypatch):
+    """The sample's program on the CPU, where a load is an ``AssertionError``, and the list that every session a
     call of its ``main()`` builds is added to."""
-    sample = _sample_on_the_cpu(monkeypatch, loads=False, script="02_speculative_decode.py")
+    sample = _sample_on_the_cpu(monkeypatch, loads=False)
     model_samples = importlib.import_module("model_samples")
     through, built = model_samples.Session, []
     monkeypatch.setattr(model_samples, "Session", lambda model, text, **options: built.append(through(model, text, **options)) or built[-1])
@@ -1762,11 +1769,11 @@ def test_a_speculative_request_that_names_no_limit_is_cut_to_what_fits_with_its_
     names no limit, under a context its default limit does not fit, has the default cut to what fits: the run says so
     in one line and reaches the load with sessions that hold exactly the context length.  The count that line names is
     the limit: asked for, it fills the context the same way, and one more does not fit."""
-    sample, built = _speculative_script_and_its_sessions(monkeypatch)
+    sample, built = _sample_and_the_sessions_of_its_runs(monkeypatch)
     request = [*_a_request_of_a_drafting_checkpoint(tmp_path), "--max-model-len", "100"]
     capsys.readouterr()
     with pytest.raises(AssertionError, match="reached a load"):
-        sample.main(request)
+        sample.main(_draft(request))
     err = capsys.readouterr().err
     assert "ERROR" not in err and len(built) == 2 and {(session.capacity, session.max_model_len) for session in built} == {(100, 100)}
     (said,) = [line for line in err.splitlines() if "not the default" in line]
@@ -1775,24 +1782,24 @@ def test_a_speculative_request_that_names_no_limit_is_cut_to_what_fits_with_its_
     assert sum(_prompt_and_rows(said)) + int(cut) == 100, said  # the prompt, the rows behind the last new token and the cut fill the context
     built.clear()
     with pytest.raises(AssertionError, match="reached a load"):
-        sample.main([*request, "--max-tokens", cut])
+        sample.main(_draft([*request, "--max-tokens", cut]))
     assert {session.capacity for session in built} == {100} and "not the default" not in capsys.readouterr().err
-    assert sample.main([*request, "--max-tokens", str(int(cut) + 1)]) == 1
+    assert sample.main(_draft([*request, "--max-tokens", str(int(cut) + 1)])) == 1
 
 
-def test_the_count_an_error_line_of_the_speculative_script_names_reaches_the_load_and_one_more_does_not(tmp_path, monkeypatch, capsys):
+def test_the_count_an_error_line_of_a_run_with_draft_tokens_names_reaches_the_load_and_one_more_does_not(tmp_path, monkeypatch, capsys):
     """A limit of new tokens somebody asked for that does not fit the context together with the rows of the last verify
     step is one ``[02] ERROR`` line before anything is planned.  The count that line names is the largest that fits:
     asked for, it reaches the load with sessions that hold exactly the context length, and one more is the line again,
     with the same count.  With a checkpoint (``--max-tokens``) and in the seeded run (``--force-tokens``)."""
-    sample, built = _speculative_script_and_its_sessions(monkeypatch)
+    sample, built = _sample_and_the_sessions_of_its_runs(monkeypatch)
     checkpoint = [*_a_request_of_a_drafting_checkpoint(tmp_path), "--max-model-len", "100"]
     for arguments, flag in ((checkpoint, "--max-tokens"), (["--stack", "reference", "--max-model-len", "50"], "--force-tokens")):
         length = int(arguments[-1])
 
         def refused(asked):
             capsys.readouterr()
-            code = sample.main([*arguments, flag, str(asked)])
+            code = sample.main(_draft([*arguments, flag, str(asked)]))
             out, err = capsys.readouterr()
             last = err.splitlines()[-1]
             assert code == 1 and out == "" and "served by" not in err and err.count(" ERROR ") == 1, (flag, asked, err[-600:])
@@ -1804,7 +1811,7 @@ def test_the_count_an_error_line_of_the_speculative_script_names_reaches_the_loa
         most, positions, line = refused(200)
         built.clear()
         with pytest.raises(AssertionError, match="reached a load"):
-            sample.main([*arguments, flag, str(most)])
+            sample.main(_draft([*arguments, flag, str(most)]))
         assert "ERROR" not in capsys.readouterr().err, (flag, most)
         assert len(built) == 2 and {(session.capacity, session.max_model_len) for session in built} == {(length, length)}, (flag, most)
         assert positions == 200 + length - most == 200 + sum(_prompt_and_rows(line)), line  # the prompt, the tokens asked for, the rows behind them
@@ -1816,14 +1823,14 @@ def test_a_speculative_request_no_count_fits_for_is_one_error_line_that_names_no
     names no limit and one that names one -- is one ``[02] ERROR`` line before anything is planned.  No line of that
     run names a count of new tokens, neither to decode nor to ask for; the line says to raise ``--max-model-len``.
     One position more, and one new token fits."""
-    sample, built = _speculative_script_and_its_sessions(monkeypatch)
+    sample, built = _sample_and_the_sessions_of_its_runs(monkeypatch)
     request = _a_request_of_a_drafting_checkpoint(tmp_path)
     with pytest.raises(AssertionError, match="reached a load"):
-        sample.main([*request, "--max-tokens", "1"])
+        sample.main(_draft([*request, "--max-tokens", "1"]))
     full = max(session.capacity for session in built) - 1  # the prompt and the rows behind the last new token: a context they fill
     for limit in ([], ["--max-tokens", "1"]):
         capsys.readouterr()
-        code = sample.main([*request, "--max-model-len", str(full), *limit])
+        code = sample.main(_draft([*request, "--max-model-len", str(full), *limit]))
         out, err = capsys.readouterr()
         last = err.splitlines()[-1]
         assert code == 1 and out == "" and "served by" not in err and err.count(" ERROR ") == 1, (limit, err[-600:])
@@ -1831,7 +1838,7 @@ def test_a_speculative_request_no_count_fits_for_is_one_error_line_that_names_no
         assert re.findall(r"\d+ new tokens", err) == [], (limit, err[-600:])
     built.clear()
     with pytest.raises(AssertionError, match="reached a load"):
-        sample.main([*request, "--max-model-len", str(full + 1), "--max-tokens", "1"])
+        sample.main(_draft([*request, "--max-model-len", str(full + 1), "--max-tokens", "1"]))
     assert {(session.capacity, session.max_model_len) for session in built} == {(full + 1, full + 1)}
 
 
@@ -1841,28 +1848,28 @@ def test_the_rows_the_speculative_limit_holds_are_one_fewer_than_the_tokens_the_
     the line of a limit that does not fit names none; a step that drafts two writes one, and the line names it.  At
     either count the count the line names reaches the load with sessions that hold exactly the context length, one
     more does not, and one more drafted token leaves one new token fewer."""
-    sample, built = _speculative_script_and_its_sessions(monkeypatch)
+    sample, built = _sample_and_the_sessions_of_its_runs(monkeypatch)
     request = [*_a_request_of_a_drafting_checkpoint(tmp_path), "--max-model-len", "100"]
     fits = {}
     for drafted in (1, 2):
         config = json.dumps({"method": "mtp", "num_speculative_tokens": drafted, "use_local_argmax_reduction": True})
         arguments = [*request, "--speculative-config", config]
         capsys.readouterr()
-        assert sample.main([*arguments, "--max-tokens", "200"]) == 1
+        assert sample.main(_draft([*arguments, "--max-tokens", "200"])) == 1
         last = capsys.readouterr().err.splitlines()[-1]
         rows = re.findall(r"verify step writes behind the last new token \((\d+)\)", last)
         assert last.startswith("[02] ERROR ") and rows == [str(drafted - 1)][: drafted - 1], last  # a run that writes no row names none
         (most,) = re.findall(r"ask for at most (\d+) new tokens", last)
         built.clear()
         with pytest.raises(AssertionError, match="reached a load"):
-            sample.main([*arguments, "--max-tokens", most])
+            sample.main(_draft([*arguments, "--max-tokens", most]))
         assert len(built) == 2 and {(session.capacity, session.max_model_len) for session in built} == {(100, 100)}, drafted
-        assert sample.main([*arguments, "--max-tokens", str(int(most) + 1)]) == 1
+        assert sample.main(_draft([*arguments, "--max-tokens", str(int(most) + 1)])) == 1
         fits[drafted] = int(most)
     assert fits[1] - fits[2] == 1, fits
 
 
-# --------------------------------------------------------------------------- the speculative script: its configuration, its flags, its last line
+# --------------------------------------------------------------------------- a run with draft tokens: its configuration, its flags, its last line
 
 SPECULATIVE = {"method": "mtp", "num_speculative_tokens": 5, "use_local_argmax_reduction": True}
 #: every key of a speculative configuration the sample holds, with one value it is refused at; a refused key is refused at any
@@ -2040,20 +2047,22 @@ def test_the_line_before_the_load_of_a_speculative_run_states_a_rule_and_counts(
     assert not re.search(r"\d ?(?:ms|s)\b", one + two), "no time: the report measures it"
 
 
-def test_the_speculative_scripts_flags_say_what_they_apply_to(tmp_path, monkeypatch, capsys):
-    """The flags of ``02_speculative_decode.py``: its defaults, what each applies to and every refusal by its sentence -- a
-    draft vocabulary without a checkpoint, a block of the drafter in ``--provider``, ``--dump-census``, each the usage
-    error; ``--sequences`` other than 1, one ``ERROR`` line in the session's own sentence, before the plan.  And the two
-    flags ``00_decode.py`` declares to refuse them by the name of this script."""
+def test_the_flags_of_a_run_with_draft_tokens_say_what_they_apply_to(tmp_path, monkeypatch, capsys):
+    """The flags of a run with draft tokens (``--draft-tokens 5`` here): its defaults, what each applies to and every refusal
+    by its sentence -- a draft vocabulary without a checkpoint, a block of the drafter in ``--provider``, ``--dump-census``,
+    each the usage error; ``--sequences`` other than 1, a list included, one ``ERROR`` line in the session's own sentence,
+    before the plan.  And what selects such a run: a client's object alone does; a draft vocabulary alone is the usage error
+    of a plain run, under the program's name."""
     import serving_options
     from model_samples import loop
 
-    sample = _sample_on_the_cpu(monkeypatch, loads=False, script="02_speculative_decode.py")
-    assert sample.serving_options is serving_options and sample.TAG == "[02]" and set(sample.STACKS) == set(loop.STACKS)
+    sample = _sample_on_the_cpu(monkeypatch, loads=False)
+    assert sample.serving_options is serving_options and (sample.TAG, sample.DRAFT_TAG) == ("[00]", "[02]") and set(sample.STACKS) == set(loop.STACKS)
     assert sample.STACKS == (sample.SAMPLE_STACK, *sample.VALIDATION_STACKS) and sample.SAMPLE_STACK == "native", "the sample's stack first, the default"
-    seeded = sample._arguments([])
+    seeded = sample._arguments(_draft())
     assert (seeded.model, seeded.sequences, seeded.layers, seeded.force_tokens, seeded.stack) == (None, 1, 2, 32, "native")
     assert (seeded.speculative_config, seeded.draft_vocab, seeded.max_new_tokens, seeded.max_model_len) == (None, None, 256, 2051)
+    assert (seeded.drafting, seeded.draft_tokens) == (True, 5)
     config = '{"method": "mtp", "num_speculative_tokens": 3, "use_local_argmax_reduction": true}'
     real = sample._arguments(["--model", "d", "--draft-vocab", "ids.json", "--speculative-config", config, "--max-tokens", "8", "--stack", "native"])
     assert (real.draft_vocab, real.speculative_config, real.max_new_tokens, real.force_tokens, real.stack) == ("ids.json", config, 8, None, "native")
@@ -2065,10 +2074,9 @@ def test_the_speculative_scripts_flags_say_what_they_apply_to(tmp_path, monkeypa
         ),
         (
             ["--dump-census", "census.json"],
-            "--dump-census: not in this script; 00_decode.py writes the launch records of a decode step",
+            "--dump-census: not with draft tokens; a plain run writes the launch records of a decode step",
         ),
         (["--check-kernels", "--stack", "reference"], "--check-kernels is for a provider stack; --stack reference checks no kernel"),
-        (["--sequences", "1,4"], "argument --sequences: invalid int value: '1,4'"),
         (["--model", "d", "--messages", "-", "--messages", "-"], "--messages - reads one request from standard input; it was given 2 times"),
         (["--max-tokens", "8"], "--max-tokens is for --model; the seeded run produces --force-tokens N (default 32)"),
         (["--model", "d", "--force-tokens", "40", "--max-tokens", "8"], "--force-tokens N produces exactly N tokens; --max-tokens does not apply beside it"),
@@ -2079,19 +2087,19 @@ def test_the_speculative_scripts_flags_say_what_they_apply_to(tmp_path, monkeypa
         (["--layers", "0"], "--layers, --max-tokens, --max-model-len and --force-tokens take positive integers"),
     ):
         with pytest.raises(SystemExit) as stop:
-            sample._arguments(wrong)
+            sample._arguments(_draft(wrong))
         assert stop.value.code == 2 and sentence in capsys.readouterr().err, wrong
     with pytest.raises(SystemExit) as stop:
         sample._arguments(["--help"])
     shown = " ".join(capsys.readouterr().out.split())  # argparse wraps its lines by the terminal's width
     assert stop.value.code == 0
     for part in (
+        "--draft-tokens N",
         "--speculative-config JSON",
-        f"(default {serving_options.SPECULATIVE_DEFAULT})",
+        f"(--draft-tokens N stands for {serving_options.SPECULATIVE_DEFAULT} with N drafted tokens)",
         "--draft-vocab FILE",
         "with --model, required: a JSON list of the token ids the drafter proposes from",
-        "--sequences 1",
-        "accepted at 1 only: this script serves one request",
+        "With draft tokens accepted at 1 only: such a run serves one request",
         "The drafter's blocks are reference chains in every stack",
         "The generated text goes to standard output; every other line of a run goes to standard error.",
         "samples/models/qwen_dense/README.md",
@@ -2101,6 +2109,7 @@ def test_the_speculative_scripts_flags_say_what_they_apply_to(tmp_path, monkeypa
     for wrong, line in (
         (["--sequences", "2"], f"[02] ERROR --sequences 2: {loop.ONE_SEQUENCE}"),
         (["--sequences", "0"], f"[02] ERROR --sequences 0: {loop.ONE_SEQUENCE}"),
+        (["--sequences", "1,4"], f"[02] ERROR --sequences 1,4: {loop.ONE_SEQUENCE}"),  # the list of a plain run: the same sentence
         (
             ["--force-tokens", "16"],
             "[02] ERROR --force-tokens 16: the seeded run schedules its steps to keep 0 to 5 drafted tokens in turn and needs 17 new tokens "
@@ -2115,13 +2124,13 @@ def test_the_speculative_scripts_flags_say_what_they_apply_to(tmp_path, monkeypa
         (["--model", "d", "--text-out", str(tmp_path / "nowhere" / "answer.txt")], "[02] ERROR --text-out answer.txt: cannot be written there"),
     ):
         capsys.readouterr()
-        code = sample.main(wrong)
+        code = sample.main(_draft(wrong))
         assert (code, capsys.readouterr().err.splitlines()) == (1, [line]), wrong
     # a standard stream that was closed before the process started: no text without a place for it is said before the plan,
     # and a line of the run goes nowhere -- never to standard output; a file in an ERROR line is named by its own name
     with monkeypatch.context() as patched:
         patched.setattr(sys, "stdout", None)
-        code = sample.main(["--model", "d"])
+        code = sample.main(_draft(["--model", "d"]))
     with monkeypatch.context() as patched:
         patched.setattr(sys, "stderr", None)
         sample._say("a line of the run")
@@ -2129,24 +2138,285 @@ def test_the_speculative_scripts_flags_say_what_they_apply_to(tmp_path, monkeypa
     assert (code, *capsys.readouterr()) == (1, "", closed)
     assert sample._reason(OSError(errno.ENOENT, "No such file or directory", "/data/somebody/request.json")) == "request.json: No such file or directory"
     assert loop.ONE_SEQUENCE == "a session with a drafter serves one sequence: one request, as the drafter rows are for"
-    # 00_decode.py declares the two flags to refuse them: the usage error, exit code 2, with the name of this script
-    plain = _sample_script(monkeypatch)
-    for wrong, sentence in (
-        (
-            ["--speculative-config", config],
-            "00_decode.py: error: --speculative-config: speculative decoding is the script 02_speculative_decode.py of this folder, "
-            "which takes the same JSON",
-        ),
-        (
-            ["--model", "d", "--draft-vocab", "ids.json"],
-            "00_decode.py: error: --draft-vocab: speculative decoding is the script 02_speculative_decode.py of this folder, which takes the same list",
-        ),
-    ):
-        monkeypatch.setattr(sys, "argv", ["00_decode.py"])  # the program's name in a usage error is the script's own
+    # a client's object alone selects a run with draft tokens, with the count it names: no usage error ...
+    alone = sample._arguments(["--speculative-config", config])
+    assert (alone.drafting, alone.draft_tokens, alone.speculative_config, alone.sequences) == (True, None, config, 1)
+    # ... and a draft vocabulary alone does not: the usage error of a plain run, exit code 2, under the program's name
+    needs = "run.py: error: --draft-vocab needs --draft-tokens N or --speculative-config JSON: a plain run has no drafter"
+    for wrong in (["--draft-vocab", "ids.json"], ["--model", "d", "--draft-vocab", "ids.json"]):
+        monkeypatch.setattr(sys, "argv", ["run.py"])  # the program's name in a usage error is its file's
         with pytest.raises(SystemExit) as stop:
-            plain._arguments(wrong)
-        assert stop.value.code == 2 and sentence in " ".join(capsys.readouterr().err.split()), wrong
-    assert (FAMILY / plain.SPECULATIVE).is_file(), "the script the sentence names is a script of this folder"
+            sample._arguments(wrong)
+        assert stop.value.code == 2 and needs in " ".join(capsys.readouterr().err.split()), wrong
+
+
+#: a client's object that drafts three tokens a step: another count than the 5 of ``_draft``
+THREE = '{"method": "mtp", "num_speculative_tokens": 3, "use_local_argmax_reduction": true}'
+NOT_TIMED = "not with draft tokens; the performance mode times the recorded step of a plain run, and a step with draft tokens is not recorded"
+NEEDS_DRAFT_TOKENS = "--draft-vocab needs --draft-tokens N or --speculative-config JSON: a plain run has no drafter"
+FROM_ONE = "--draft-tokens takes a whole number from 1: the number of tokens a step drafts"
+
+
+def test_the_flags_say_which_kind_of_run_it_is(monkeypatch, capsys):
+    """One program makes two kinds of run, and two flags decide which: a run that names neither ``--draft-tokens`` nor
+    ``--speculative-config`` is a plain run, and its flags parse to what they did before the program knew draft tokens;
+    either flag, or both, is a run with draft tokens; ``--draft-vocab`` selects nothing.  ``main()`` makes the run the
+    flags name: every tagged line of it carries that kind's tag, ``[00]`` or ``[02]``."""
+    sample = _sample_on_the_cpu(monkeypatch, loads=False)
+    plain = sample._arguments([])
+    assert (plain.drafting, plain.draft_tokens, plain.speculative_config, plain.draft_vocab) == (False, None, None, None)
+    assert (plain.sequences, plain.force_tokens, plain.layers, plain.stack) == ([1, 4], 32, 2, "native"), "the seeded default of a plain run"
+    assert sample._arguments(["--model", "d"]).sequences == [1] and sample._arguments(["--sequences", "2,8"]).sequences == [2, 8]
+    assert not any(sample._arguments(flags).drafting for flags in (["--check-kernels"], ["--no-capture"], ["--dump-tokens", "ids.json"], ["--perf"]))
+    for selects, count, config in (
+        (["--draft-tokens", "5"], 5, None),
+        (["--draft-tokens", "3"], 3, None),
+        (["--speculative-config", THREE], None, THREE),
+        (["--draft-tokens", "3", "--speculative-config", THREE], 3, THREE),
+    ):
+        drafting = sample._arguments(selects)
+        assert (drafting.drafting, drafting.draft_tokens, drafting.speculative_config) == (True, count, config), selects
+        assert (drafting.sequences, drafting.force_tokens, drafting.layers, drafting.stack) == (1, 32, 2, "native"), selects
+    with pytest.raises(SystemExit) as stop:
+        sample._arguments(["--draft-vocab", "ids.json"])
+    assert stop.value.code == 2 and NEEDS_DRAFT_TOKENS in " ".join(capsys.readouterr().err.split())
+    # main() makes the run the flags name, under that kind's tag
+    for kind, tag in (([], "[00] "), (["--draft-tokens", "5"], "[02] "), (["--speculative-config", THREE], "[02] ")):
+        with pytest.raises(AssertionError, match="reached a load"):
+            sample.main([*kind, "--stack", "reference"])
+        tagged = [line for line in capsys.readouterr().err.splitlines() if line.startswith("[")]
+        assert len(tagged) > 2 and all(line.startswith(tag) for line in tagged), (kind, tagged[:4])
+
+
+@pytest.mark.parametrize(
+    "arguments, sentence",
+    [
+        (["--draft-vocab", "ids.json"], NEEDS_DRAFT_TOKENS),
+        (["--model", "d", "--draft-vocab", "ids.json"], NEEDS_DRAFT_TOKENS),
+        (
+            ["--draft-tokens", "5", "--dump-census", "census.json"],
+            "--dump-census: not with draft tokens; a plain run writes the launch records of a decode step",
+        ),
+        (
+            ["--speculative-config", THREE, "--dump-census", "census.json"],
+            "--dump-census: not with draft tokens; a plain run writes the launch records of a decode step",
+        ),
+        (["--draft-tokens", "5", "--no-capture"], "--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so"),
+        (
+            ["--speculative-config", THREE, "--no-capture"],
+            "--no-capture: not with draft tokens; every step of such a run is launched from Python, and the run says so",
+        ),
+        (["--draft-tokens", "5", "--perf"], f"--perf: {NOT_TIMED}"),
+        (["--speculative-config", THREE, "--perf"], f"--perf: {NOT_TIMED}"),
+        (["--draft-tokens", "5", "--perf-steps", "8"], f"--perf-steps: {NOT_TIMED}"),  # without --perf: the sentence of this kind of run
+        (["--draft-tokens", "5", "--perf-report", "report.txt", "--perf", "--perf-warmup", "2"], f"--perf, --perf-warmup, --perf-report: {NOT_TIMED}"),
+        (["--draft-tokens", "5", "--perf-clock-lock", "1830"], f"--perf-clock-lock: {NOT_TIMED}"),
+        (["--draft-tokens", "0"], FROM_ONE),
+        (["--draft-tokens", "-2"], FROM_ONE),
+        (["--draft-tokens", "0", "--speculative-config", THREE], FROM_ONE),
+    ],
+    ids=[
+        "draft-vocab-alone",
+        "draft-vocab-and-model-alone",
+        "dump-census",
+        "dump-census-beside-an-object",
+        "no-capture",
+        "no-capture-beside-an-object",
+        "perf",
+        "perf-beside-an-object",
+        "perf-steps-without-perf",
+        "perf-and-two-of-its-flags",
+        "perf-clock-lock",
+        "draft-tokens-0",
+        "draft-tokens-below-0",
+        "draft-tokens-0-beside-an-object",
+    ],
+)
+def test_a_flag_of_one_kind_of_run_beside_the_other_is_a_usage_error_by_its_sentence(arguments, sentence, monkeypatch, capsys):
+    """What the two kinds of run refuse of each other: a draft vocabulary without draft tokens; the launch records, a
+    run that is not recorded and the performance mode -- ``--perf`` and every flag of it, named as they were given -- with
+    draft tokens; and a count of draft tokens below 1.  Each is the usage error, exit code 2, under the program's name,
+    before anything is imported: the sentence is the last thing standard error holds, behind the usage block."""
+    sample = _sample_script(monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["run.py"])  # the program's name in a usage error is its file's
+    with pytest.raises(SystemExit) as stop:
+        sample._arguments(arguments)
+    out, err = capsys.readouterr()
+    assert stop.value.code == 2 and out == "" and err.startswith("usage: run.py ") and err.endswith(f"run.py: error: {sentence}\n"), err[-400:]
+    assert not any(name in sys.modules for name in ("model_samples.perf", "model_samples.observe")), "a usage error imports no module of a mode"
+
+
+def test_a_flag_a_run_with_draft_tokens_refuses_is_a_plain_runs_own(monkeypatch, capsys):
+    """The flags a run with draft tokens refuses are a plain run's, and stay so: each parses there to what it did, and a
+    flag of the performance mode without ``--perf`` keeps the plain run's own sentence."""
+    sample = _sample_script(monkeypatch)
+    assert sample._arguments(["--dump-census", "census.json"]).dump_census == "census.json"
+    assert sample._arguments(["--no-capture"]).no_capture and sample._arguments(["--perf"]).perf
+    with pytest.raises(SystemExit) as stop:
+        sample._arguments(["--perf-steps", "8"])
+    said = " ".join(capsys.readouterr().err.split())
+    assert stop.value.code == 2 and "--perf-steps" in said and "--perf" in said and "not with draft tokens" not in said, said[-300:]
+    with pytest.raises(SystemExit) as stop:
+        sample._arguments(["--draft-tokens", "many"])
+    assert stop.value.code == 2 and "argument --draft-tokens: invalid int value: 'many'" in capsys.readouterr().err
+
+
+def test_the_count_of_draft_tokens_reaches_the_configuration_line_and_the_session(monkeypatch, capsys):
+    """``--draft-tokens N`` stands for the default object with N drafted tokens: the run prints that object key by key
+    under the flag's own name, plans steps of N draft passes and one verify step of N + 1 tokens, and builds a plain
+    session and a session that drafts N.  Beside a client's object of the same count the object is the one that is
+    read, under its flag's name; beside one of another count the run is one ``[02] ERROR`` line that names both, exit
+    code 1, before anything is planned."""
+    sample, built = _sample_and_the_sessions_of_its_runs(monkeypatch)
+    steps = {
+        5: "5 draft passes and one verify step of 6 tokens, and keeps 1 to 6 of them",
+        3: "3 draft passes and one verify step of 4 tokens, and keeps 1 to 4 of them",
+        1: "1 draft pass and one verify step of 2 tokens, and keeps 1 to 2 of them",
+    }
+    for count, step in steps.items():
+        built.clear()
+        capsys.readouterr()
+        with pytest.raises(AssertionError, match="reached a load"):
+            sample.main(["--draft-tokens", str(count), "--stack", "reference"])
+        lines = capsys.readouterr().err.splitlines()
+        assert f'[02] --draft-tokens {count}: read: method "mtp", num_speculative_tokens {count}, use_local_argmax_reduction true.' in lines, count
+        assert sum(line.startswith("[02] --") and ": read: method" in line for line in lines) == 1, "one configuration line"
+        assert sum(line.startswith("[02] prompt of ") and line.endswith(f"; then every step is {step}") for line in lines) == 1, count
+        assert [session.draft_tokens for session in built] == [None, count], "a plain session, then the one that drafts"
+    # beside a client's object: the same count is one run, read from the object; another count is refused by both
+    built.clear()
+    extra = THREE.replace("}", ', "draft_sample_method": "greedy"}')
+    with pytest.raises(AssertionError, match="reached a load"):
+        sample.main(["--draft-tokens", "3", "--speculative-config", extra, "--stack", "reference"])
+    lines = capsys.readouterr().err.splitlines()
+    read = '[02] --speculative-config: read: method "mtp", num_speculative_tokens 3, use_local_argmax_reduction true. '
+    assert read + 'At the value that changes nothing: draft_sample_method "greedy".' in lines and not any(
+        line.startswith("[02] --draft-tokens") for line in lines
+    )
+    assert [session.draft_tokens for session in built] == [None, 3]
+    built.clear()
+    code = sample.main(["--draft-tokens", "5", "--speculative-config", THREE, "--stack", "reference"])
+    out, err = capsys.readouterr()
+    two = "[02] ERROR --draft-tokens 5 and --speculative-config name two counts of drafted tokens, 5 and 3; a run has one"
+    assert (code, out, err.splitlines(), built) == (1, "", [two], []), err
+
+
+def test_a_run_with_draft_tokens_takes_one_sequence_and_refuses_a_list_or_a_word_by_one_line(monkeypatch, capsys):
+    """``--sequences`` is a plain run's list.  A run with draft tokens serves one request: ``1`` is accepted, and every
+    other value -- another count, the list a plain run takes, a word -- is one ``[02] ERROR`` line in the session's
+    own sentence with the value as it was typed, exit code 1, before anything is planned.  A plain run keeps its list
+    and its own usage error for a word."""
+    from model_samples import loop
+
+    sample, built = _sample_and_the_sessions_of_its_runs(monkeypatch)
+    with pytest.raises(AssertionError, match="reached a load"):
+        sample.main(_draft(["--sequences", "1", "--stack", "reference"]))
+    assert "ERROR" not in capsys.readouterr().err and [session.sequences for session in built] == [1, 1]
+    for typed in ("2", "0", "-1", "1,4", "1,1", "two"):
+        built.clear()
+        code = sample.main(_draft([f"--sequences={typed}", "--stack", "reference"]))
+        out, err = capsys.readouterr()
+        assert (code, out, err.splitlines(), built) == (1, "", [f"[02] ERROR --sequences {typed}: {loop.ONE_SEQUENCE}"], []), typed
+    assert sample._arguments(["--sequences", "1,4"]).sequences == [1, 4]
+    with pytest.raises(SystemExit) as stop:
+        sample._arguments(["--sequences", "two"])
+    assert stop.value.code == 2 and "--sequences takes N or N,N,..." in capsys.readouterr().err
+
+
+def test_the_program_and_its_flags_import_neither_cudnn_nor_pytorch_and_a_run_imports_cudnn_first():
+    """The import contract of the program, in a fresh interpreter.  Loading it, reading the flags of a plain run and of a
+    run with draft tokens, and printing the help import the standard library and ``serving_options`` and nothing else:
+    not PyTorch, not ``cudnn``, no module of the helper layer.  A run then asks for ``cudnn`` before anything else of
+    the three, in both kinds: with a finder that records what is asked for and has no ``cudnn`` to give, each run is
+    its one ``SKIP`` line, exit code 0, and PyTorch and the helper layer were never asked for."""
+    code = f"""
+import contextlib, importlib.abc, importlib.util, io, sys
+before = set(sys.modules)
+spec = importlib.util.spec_from_file_location("the_program", {str(MODELS / 'run.py')!r})
+program = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(program)
+kinds = [program._arguments(flags).drafting for flags in ([], ["--draft-tokens", "5"], ["--speculative-config", program.serving_options.SPECULATIVE_DEFAULT])]
+shown = io.StringIO()
+try:
+    with contextlib.redirect_stdout(shown):
+        program._arguments(["--help"])
+except SystemExit as stop:
+    helped = stop.code
+new = set(sys.modules) - before - {{"the_program"}}
+heavy = sorted(name for name in new if name.split(".")[0] in ("torch", "cudnn", "model_samples"))
+beyond = sorted(name for name in new if name.split(".")[0] not in sys.stdlib_module_names)
+print(kinds, helped, "--draft-tokens N" in shown.getvalue(), heavy, beyond)
+
+asked = []
+class Recorder(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("torch", "cudnn", "model_samples"):
+            asked.append(name)
+            if name == "cudnn":
+                raise ModuleNotFoundError("No module named 'cudnn'", name="cudnn")
+        return None
+for name in [n for n in sys.modules if n.split(".")[0] in ("torch", "cudnn", "model_samples")]:
+    del sys.modules[name]
+sys.meta_path.insert(0, Recorder())
+for flags in ([], ["--draft-tokens", "5"]):
+    asked.clear()
+    print(program.main(flags), asked)
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert (done.returncode, done.stdout) == (0, "[False, True, True] 0 True [] ['serving_options']\n0 ['cudnn']\n0 ['cudnn']\n"), done.stderr[-2000:]
+    skip = " SKIP needs nvidia-cudnn-frontend and PyTorch (No module named 'cudnn'): see samples/models/README.md"
+    assert done.stderr.splitlines() == ["[00]" + skip, "[02]" + skip]
+
+
+def test_a_run_with_draft_tokens_imports_no_module_of_the_performance_mode(monkeypatch, capsys):
+    """The performance mode and the module that reads the profiler's records for it are a plain run's, imported where
+    ``--perf`` asks for them.  A run with draft tokens, to its last line on the CPU, imports neither, and the package
+    holds neither name afterwards."""
+    from model_samples.qwen_dense import QwenDense
+
+    sample = _sample_on_the_cpu(monkeypatch)
+    monkeypatch.setattr(QwenDense, "reduced", classmethod(lambda cls, layers=2, vocab=15520: _tiny_model()))
+    model_samples = importlib.import_module("model_samples")
+    for name in ("model_samples.perf", "model_samples.observe"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+        monkeypatch.delattr(model_samples, name.rsplit(".", 1)[1], raising=False)
+    code = sample.main(_draft(["--stack", "reference", "--force-tokens", "24"]))
+    out, err = capsys.readouterr()
+    assert (code, out, err.splitlines()[-1]) == (0, "", "[02] RAN reference stack (no provider checked)"), err[-3000:]
+    assert "model_samples.perf" not in sys.modules and "model_samples.observe" not in sys.modules
+    assert not hasattr(model_samples, "perf") and not hasattr(model_samples, "observe")
+
+
+def test_one_help_text_holds_both_kinds_of_run_and_names_no_other_program(monkeypatch, capsys):
+    """``--help`` is one text for both kinds of run: the flags of a plain run with what each does with draft tokens, the
+    three flags of a run with draft tokens, and the notes behind them for a plain run and for one with draft tokens.
+    It names the program it is the help of and the family's README, and no other program file."""
+    sample = _sample_script(monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["run.py"])
+    with pytest.raises(SystemExit) as stop:
+        sample._arguments(["--help"])
+    out, err = capsys.readouterr()
+    shown = " ".join(out.split())  # argparse wraps its lines by the terminal's width
+    assert stop.value.code == 0 and err == "" and shown.startswith("usage: run.py [-h] [--model DIR]")
+    for part in (
+        "--sequences N[,N...]",  # a plain run's list, and what a run with draft tokens takes of it
+        "With draft tokens accepted at 1 only: such a run serves one request",
+        "--no-capture",
+        "--dump-census FILE",
+        "--perf ",
+        "; not with draft tokens",
+        "--draft-tokens N",
+        "--speculative-config JSON",
+        "--draft-vocab FILE",
+        "read only beside one of the two flags above",
+        "With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request, and every step is launched from Python.",
+        "Only compute capability 10.0 has run with draft tokens.",
+        "The generated text goes to standard output; every other line of a run goes to standard error.",
+        "samples/models/qwen_dense/README.md",
+    ):
+        assert part in shown, part
+    assert shown.count("; not with draft tokens") == 3, "--no-capture, --dump-census and --perf"
+    assert sorted(set(re.findall(r"[\w/.-]+\.py\b", out))) == ["run.py"], "the program's own name, and no other program file"
 
 
 COMPARED = ("tokens", "kept state", "position", "prompt", "recorded", "bytes", "rejected rows", "drafter cache", "draft proposals")
@@ -2158,7 +2428,7 @@ def _compared(lines, name):
 
 
 def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monkeypatch, capsys):
-    """``main()`` of ``02_speculative_decode.py`` on the CPU, on the reference stack, on a checkpoint directory with a
+    """``main()`` of a run with draft tokens on the CPU, on the reference stack, on a checkpoint directory with a
     drafter that is generated here: a request body from a file and from standard input.  Standard output holds the
     generated text and nothing else; standard error every line of the run, in its order, to the verdict -- what a prompt
     and a step are before the load, the measured acceptance before the comparison, the drafter's lines among the checks.
@@ -2169,7 +2439,7 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
 
     directory = _checkpoint_directory(tmp_path / "tiny-checkpoint", drafter=True)
     (tmp_path / "draft_vocab.json").write_text(json.dumps(list(range(0, WORDS + 1, 2))))
-    sample = _sample_on_the_cpu(monkeypatch, script="02_speculative_decode.py")
+    sample = _sample_on_the_cpu(monkeypatch)
     body = dict(CLIENT_BODY, messages=[{"role": "user", "content": "w3 w1 w4 w1 w5"}], max_completion_tokens=20)
     (tmp_path / "body.json").write_text(json.dumps(body))
     config = '{"method": "mtp", "num_speculative_tokens": 3, "use_local_argmax_reduction": true, "draft_sample_method": "greedy"}'
@@ -2178,7 +2448,7 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
     windows, compared = [], sampling.accepted
     monkeypatch.setattr(sampling, "accepted", lambda window, greedy: compared(window, greedy) if windows.append(list(window)) is None else None)
     capsys.readouterr()
-    code = sample.main([*arguments, "--messages", str(tmp_path / "body.json")])
+    code = sample.main(_draft([*arguments, "--messages", str(tmp_path / "body.json")]))
     out, err = capsys.readouterr()
     lines = err.splitlines()
     assert code == 0 and lines[-1] == "[02] RAN reference stack (no provider checked)", err[-3000:]
@@ -2207,7 +2477,7 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
         counts.append(sampling.accepted(window, greedy))
         session.accept(counts[-1])
         new += greedy[: counts[-1] + 1]
-    assert new[: len(ids)] == ids and counts == kept, "the script's loop is the library's: the same tokens, the same counts"
+    assert new[: len(ids)] == ids and counts == kept, "the program's loop is the library's: the same tokens, the same counts"
     checkpoint.close()
     # before the load: the configuration key by key, the list, the rule and the counts of a prompt and a step
     said = (
@@ -2272,20 +2542,20 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
 
     # the same body on standard input: the same tokens, the same text
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(body)))
-    code = sample.main([*arguments, "--messages", "-"])
+    code = sample.main(_draft([*arguments, "--messages", "-"]))
     again_out, again_err = capsys.readouterr()
     assert code == 0 and again_out == out and json.loads((tmp_path / "ids.json").read_text())["runs"][0] == run
     assert again_err.splitlines()[0] == "[02] --messages -: reading the request from standard input"
     # two prompts in one run, the default configuration, not streamed, into a file: a session keeps nothing between two prompts
     target = tmp_path / "answers.txt"
     two = ["--model", str(directory), "--stack", "reference", "--draft-vocab", str(tmp_path / "draft_vocab.json"), "--dump-tokens", str(tmp_path / "ids.json")]
-    code = sample.main([*two, "--prompt", "w3 w1 w4 w1 w5", "--prompt", "w9 w9", "--max-tokens", "9", "--text-out", str(target), "--no-stream"])
+    code = sample.main(_draft([*two, "--prompt", "w3 w1 w4 w1 w5", "--prompt", "w9 w9", "--max-tokens", "9", "--text-out", str(target), "--no-stream"]))
     both_out, both_err = capsys.readouterr()
     runs = json.loads((tmp_path / "ids.json").read_text())["runs"]
     assert code == 0 and both_out == "" and [(each["prompt"], len(each["prompt_ids"][0])) for each in runs] == [(0, 5), (1, 2)]
     texts = [" ".join(f"w{token}" for token in each["ids"][0] if token != WORDS) + "\n" for each in runs]
     assert target.read_text(encoding="utf-8") == texts[0] + texts[1] and all(len(each["ids"][0]) <= 9 for each in runs)
-    assert "[02] --speculative-config (the default): read: method" in both_err
+    assert '[02] --draft-tokens 5: read: method "mtp", num_speculative_tokens 5, use_local_argmax_reduction true.' in both_err.splitlines()
     assert (
         "[02] prompt of 5 tokens (--prompt 1) = 5 decode steps and 4 passes of the drafter before the first token; prompt of 2 tokens (--prompt 2) = "
         "2 decode steps and 1 passes of the drafter before the first token; then every step is 5 draft passes and one verify step of 6 tokens, "
@@ -2293,7 +2563,7 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
     ) in both_err.splitlines()
     assert both_err.count("\nspeculative against decode (") == 2 and both_err.splitlines()[-1] == "[02] RAN reference stack (no provider checked)"
     # a request whose first new token ends it: no step ran, nothing is compared, and the line says so
-    code = sample.main([*two, "--prompt", "w3 w1 w4 w1 w5", "--max-tokens", "1"])
+    code = sample.main(_draft([*two, "--prompt", "w3 w1 w4 w1 w5", "--max-tokens", "1"]))
     short_out, short_err = capsys.readouterr()
     assert code == 0 and short_out.count("\n") == 1 and "text out              1 tokens in 0 steps, " in short_err
     nothing = "speculative against decode: no step ran behind the prompt (its first new token ended the request): nothing to compare    REPORTED"
@@ -2301,41 +2571,41 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
     # a text that ends at an end token behind its steps is compared as any other: the eleventh new token of this run made the end token
     assert ids[10] not in ids[:10], "the token that ends the text is not produced before"
     ending = _checkpoint_directory(tmp_path / "ending", generation={"eos_token_id": ids[10], "do_sample": True}, drafter=True)
-    code = sample.main(["--model", str(ending), *two[2:], "--prompt", "w3 w1 w4 w1 w5", "--max-tokens", "20"])
+    code = sample.main(_draft(["--model", str(ending), *two[2:], "--prompt", "w3 w1 w4 w1 w5", "--max-tokens", "20"]))
     ended = capsys.readouterr().err.splitlines()
     assert code == 0 and "text out              11 tokens in 10 steps, ended at the end token: written to stdout as it was generated" in ended
     assert any(line.startswith("speculative against decode (1 sequence x 6 tokens per sequence, 10 speculative steps behind ") for line in ended)
     assert _compared(ended, "position").endswith("the session's own run ended there    PASS") and nothing not in ended
 
-    # what a user of the script can get wrong about the drafter: one line each, before the plan
-    code = sample.main(["--model", str(directory), "--stack", "reference"])
+    # what a user can get wrong about the drafter: one line each, before the plan
+    code = sample.main(_draft(["--model", str(directory), "--stack", "reference"]))
     last = capsys.readouterr().err.splitlines()[-1]
     assert code == 1 and last.startswith("[02] ERROR a checkpoint's drafter needs a draft vocabulary: a JSON list of the token ids its head is cut to.")
     assert "README.md" in last, "the error names where a draft vocabulary is made"
     (tmp_path / "not_a_list.json").write_text('{"ids": [1, 2]}')
-    code = sample.main(["--model", str(directory), "--draft-vocab", str(tmp_path / "not_a_list.json")])
+    code = sample.main(_draft(["--model", str(directory), "--draft-vocab", str(tmp_path / "not_a_list.json")]))
     last = capsys.readouterr().err.splitlines()[-1]
     assert code == 1 and last == "[02] ERROR draft vocabulary not_a_list.json: holds an object where a JSON list of token ids is expected"
     plain = _checkpoint_directory(tmp_path / "no-drafter")
-    code = sample.main(["--model", str(plain), "--draft-vocab", str(tmp_path / "draft_vocab.json")])
+    code = sample.main(_draft(["--model", str(plain), "--draft-vocab", str(tmp_path / "draft_vocab.json")]))
     last = capsys.readouterr().err.splitlines()[-1]
     assert code == 0 and last.startswith("[02] SKIP checkpoint no-drafter (local) holds no drafter"), last
     # ... and about the text side: a prompt that renders to no token; a tokenizer of more ids than the model's table has rows
-    code = sample.main([*two, "--prompt", ""])
+    code = sample.main(_draft([*two, "--prompt", ""]))
     last = capsys.readouterr().err.splitlines()[-1]
     assert code == 1 and last == "[02] ERROR --prompt 1: the checkpoint's chat template and tokenizer turn it into no token; there is nothing to decode from"
     tokenizers = pytest.importorskip("tokenizers")
     tokenizers.Tokenizer(tokenizers.models.WordLevel({f"w{index}": index for index in range(300)}, unk_token="w0")).save(str(plain / "tokenizer.json"))
-    code = sample.main(["--model", str(plain), "--draft-vocab", str(tmp_path / "draft_vocab.json")])
+    code = sample.main(_draft(["--model", str(plain), "--draft-vocab", str(tmp_path / "draft_vocab.json")]))
     last = capsys.readouterr().err.splitlines()[-1]
     mismatch = "the tokenizer has 300 ids, the model's embedding table 272 rows: not the tokenizer of this checkpoint"
     assert code == 1 and last == f"[02] ERROR --model no-drafter: {mismatch}"
-    # a body's tools and its template options reach the checkpoint's template: both scripts decode the prompt the body asks for
+    # a body's tools and its template options reach the checkpoint's template: both kinds of run decode the prompt the body asks for
     template = "{% if tools %}w7 {% endif %}{% if flag %}w8 {% endif %}{% for message in messages %}{{ message.content + ' ' }}{% endfor %}"
     (directory / "chat_template.jinja").write_text(template)
     (tmp_path / "tools.json").write_text(json.dumps(dict(body, tools=[WEATHER], chat_template_kwargs={"flag": True}, max_completion_tokens=1)))
-    for script, more in ((sample, two[2:]), (_sample_on_the_cpu(monkeypatch), [*two[2:4], *two[6:]])):
-        code = script.main(["--model", str(directory), *more, "--messages", str(tmp_path / "tools.json")])
+    for more in (_draft(two[2:]), [*two[2:4], *two[6:]]):  # with draft tokens; and plain, without the draft vocabulary
+        code = sample.main(["--model", str(directory), *more, "--messages", str(tmp_path / "tools.json")])
         assert code == 0 and "Read: messages (1), tools (1), chat_template_kwargs (flag), max_completion_tokens 1." in capsys.readouterr().err
         assert json.loads((tmp_path / "ids.json").read_text())["runs"][0]["prompt_ids"] == [[7, 8, 3, 1, 4, 1, 5]]
 
@@ -2348,7 +2618,7 @@ def test_the_speculative_sample_runs_to_its_last_line_on_the_cpu(tmp_path, monke
             pass
 
     monkeypatch.setattr(sys, "stdout", Gone())
-    code = sample.main([*arguments, "--messages", str(tmp_path / "body.json")])
+    code = sample.main(_draft([*arguments, "--messages", str(tmp_path / "body.json")]))
     monkeypatch.undo()
     last = capsys.readouterr().err.splitlines()[-1]
     assert (
@@ -2398,29 +2668,29 @@ WRONG_LOOPS = [
 
 
 @pytest.mark.parametrize("wrong, failing", WRONG_LOOPS)
-def test_a_wrong_loop_of_the_speculative_script_fails_its_line(monkeypatch, capsys, wrong, failing):
-    """The seeded default run of ``02_speculative_decode.py`` through ``main()``, on the CPU, the tiny geometry and the
+def test_a_wrong_loop_of_a_run_with_draft_tokens_fails_its_line(monkeypatch, capsys, wrong, failing):
+    """The seeded run with draft tokens (``--draft-tokens 5``) through ``main()``, on the CPU, the tiny geometry and the
     reference stack -- and the same run with ONE thing wrong in its loop.  A drafted token emitted where the verify
-    step chose another reaches no line of the comparison (the next window is the session's): the script's own ``ids``
+    step chose another reaches no line of the comparison (the next window is the session's): the run's own ``ids``
     fails.  A count kept beyond the compared one fails the token line's greedy rule, the schedule and the drafter's two
     lines (the first pass of the next step takes the greedy token of a kept row for the token that follows it); one
     kept below it fails the schedule alone.  A failed line ends the run in ``[02] FAIL``, exit code 1, on this stack too."""
     from model_samples import sampling
     from model_samples.qwen_dense import QwenDense
 
-    sample = _sample_on_the_cpu(monkeypatch, script="02_speculative_decode.py")
+    sample = _sample_on_the_cpu(monkeypatch)
     monkeypatch.setattr(QwenDense, "reduced", classmethod(lambda cls, layers=2, vocab=15520: _tiny_model()))
     if wrong is not None:
         monkeypatch.setattr(sampling, "accepted", wrong(sampling.accepted))
     capsys.readouterr()
-    code = sample.main(["--stack", "reference", "--force-tokens", "24"])
+    code = sample.main(_draft(["--stack", "reference", "--force-tokens", "24"]))
     out, err = capsys.readouterr()
     lines = err.splitlines()
     assert out == "", "a seeded run writes nothing to standard output"
     assert (code, lines[-1]) == ((1, "[02] FAIL") if failing else (0, "[02] RAN reference stack (no provider checked)")), err[-3000:]
     failed = [name for name in (*COMPARED, "acceptance", "ids") if _compared(lines, name).endswith("    FAIL")]
     assert tuple(sorted(failed)) == tuple(sorted(failing)), failed
-    assert "acceptance            scheduled, not measured (reduction): " in err, "the script hands force=: nothing was measured"
+    assert "acceptance            scheduled, not measured (reduction): " in err, "the run hands force=: nothing was measured"
     report, against = lines.index(next(line for line in lines if line.startswith("bytes per step "))), lines.index(
         next(line for line in lines if line.startswith("speculative against decode ("))
     )
@@ -2465,14 +2735,14 @@ def test_a_verify_step_and_a_decode_step_are_served_by_other_rows_for_two_blocks
 
 
 def test_the_speculative_loop_writes_the_tokens_a_step_kept_and_ends_inside_a_step_at_an_end_token(tmp_path, monkeypatch, capsys):
-    """The loop function of ``02_speculative_decode.py`` on a CPU session with a checkpoint's text side and scheduled
+    """The loop function of a run with draft tokens on a CPU session with a checkpoint's text side and scheduled
     drafts (its steps keep 0, 1, 2 drafted tokens): the tokens a step kept reach the sink between that step's host read
     and the next launch; an end token inside a step ends the text there, and the step still counts in full."""
     import serving_options
     from model_samples import Session, StopRule, TextIO, sampling, tie_out
     from model_samples.qwen_dense import QwenDenseDrafter
 
-    sample = _sample_script(monkeypatch, "02_speculative_decode.py")
+    sample = _sample_script(monkeypatch)
     model = _tiny_model()
     text = TextIO.from_checkpoint(str(_checkpoint_directory(tmp_path / "tiny-checkpoint")))  # a checkpoint's tokenizer: its text is language
     common = dict(sequences=1, stack="reference", device="cpu", capacity=5 + 12 + 4)

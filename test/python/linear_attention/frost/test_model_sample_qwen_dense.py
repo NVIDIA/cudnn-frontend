@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GPU smoke of the dense Qwen model sample (``samples/models/qwen_dense/00_decode.py``): the script is loaded by path and its
+"""GPU smoke of the dense Qwen model sample (``samples/models/run.py``): the program is loaded by path and its
 ``main()`` is called -- the reduced seeded model, 1 and 4 sequences, the sample's own checks against its
 fp64-accumulated reference (replay, every provider block teacher-forced, the greedy tokens, each sequence alone against the
 same sequence in the batch).  The run must print ``[00] PASS`` and the environment line; on a GPU, a library version or a
@@ -43,7 +43,7 @@ its kernel-binary package and is skipped elsewhere -- by this module where the l
 uncovered, not passing.  A second cell of that stack sets the library's directory variable to an empty directory: the
 run ends in ``[00] SKIP`` before anything is loaded, by one of the sample's own sentences, and neither stream holds a path.
 
-The attention core's cells run no script: a small program in a fresh interpreter takes the block of the stack ``native``
+The attention core's cells do not run the sample: a small program in a fresh interpreter takes the block of the stack ``native``
 for a step shape and calls it on a paged cache whose every row is drawn, judged in the row's band the way a run judges
 a call.  One cell holds five drawn cases at one sequence; one runs the control arms, each of which must fail -- a
 masked row let in, the newest row dropped, the last page exchanged with a full one, the scores at the library's default
@@ -59,8 +59,8 @@ The kernel that runs is the right one; its record's name is not.  A sample proce
 the cells of this module drop the sample's modules, and with them the entries of the stack that ran before.  Run in this
 process after the default cell, the kernel check failed one run in three by the name of the fused step alone.
 
-The verify cells run the step that feeds several tokens per sequence at once (``Session(tokens=T)``, ``Session.verify``): no
-script reaches it, so a small program drives the helper layer in a fresh interpreter -- a decode session and a verify
+The verify cells run the step that feeds several tokens per sequence at once (``Session(tokens=T)``, ``Session.verify``): a
+plain run does not reach it, so a small program drives the helper layer in a fresh interpreter -- a decode session and a verify
 session of the stack ``fe-entries`` on one load of the reduced seeded model; the decode run's token stream through verify
 steps that keep every possible number of tokens once, against the decode steps (``tie_out.verify_checks``); then the
 verify session's own checks with its kernel check (``tie_out.run_checks``).  The fused verify entry is judged, token by
@@ -69,7 +69,7 @@ the FP8 projection entry's in such a step where a row of the stack holds the ste
 16 rows; 10.3 and 10.7: 2 to 32), in the split of that row range, and is judged against the reference multiply under the
 name of its call site; the attention layer's out-projection, and both beyond those rows, are the multiply over a copy.
 
-The speculative cells run ``samples/models/qwen_dense/02_speculative_decode.py``: one request through the prompt's decode
+The speculative cells run the program with draft tokens (``--draft-tokens 5``): one request through the prompt's decode
 steps and then steps of speculative decoding -- the seeded drafter's passes on reference blocks, one verify step, one host
 read --, with the drafted tokens of every step scheduled, held line by line against decode steps of the same tokens and
 then by the checks of every run.  The L0 cell is its default run, loaded by path and run in this process, with both
@@ -86,7 +86,7 @@ arithmetic, then the session's own checks over all 80 steps.  Two verify cells r
 two sequences of six tokens with a step across the boundary and rejected rows on either side of it, and 16 sequences
 of five tokens, 80 rows in one launch.
 
-The paged-cache cell runs no script: it holds the two reference chains of an attention layer on the paged attention cache
+The paged-cache cell does not run the sample: it holds the two reference chains of an attention layer on the paged attention cache
 of a state (``state.PagedKvCache``), without the entry.  A small program in a fresh interpreter runs the two reference chains of an
 attention layer on a plain cache and on a paged one at the published widths, across the first page boundary, and holds
 the bytes of the two against each other, the pool against index arithmetic of its own, the state's cos / sin table against
@@ -94,7 +94,7 @@ the chain's function on the device, and the kernels the chains launch on the poo
 family serves the GPU and on compute capability 8.0, and is skipped by name on any other class; a host case holds that
 condition on stated compute capabilities.
 
-The recorded-step cells run no script either: a small program in a fresh interpreter builds two sessions of the stack
+The recorded-step cells do not run the sample either: a small program in a fresh interpreter builds two sessions of the stack
 ``native`` on one load -- one launched from Python, one that records its decode step once and replays it
 (``Session(capture=True)``) -- and holds a replayed request to the same request launched from Python: the ids, the
 logits byte for byte, the end-state digest, at 1 and at 4 sequences; then that a planted difference is found at its
@@ -104,9 +104,9 @@ changed in place and handed back, gives the request launched from Python on the 
 library is installed, as the ``native`` cell does.
 
 Every line of a run is read from standard error, which is not the sample's alone: a library may print there first, and
-behind the run's last line.  A cell that reads the header of a run finds it by the script's tag (``_header``), and
+behind the run's last line.  A cell that reads the header of a run finds it by the run's tag (``_header``), and
 one that reads the line in front of the verdict counts from the verdict (``_in_front_of_the_verdict``); host cases
-hold both, and the cells of the speculative script read every run between two lines that are not the sample's."""
+hold both, and the cells of a run with draft tokens read every run between two lines that are not the sample's."""
 
 import importlib.util
 import os
@@ -123,16 +123,16 @@ pytest.importorskip("cudnn")
 import frost_routing  # noqa: E402
 
 MODELS = Path(__file__).resolve().parents[4] / "samples" / "models"
-SCRIPT = MODELS / "qwen_dense" / "00_decode.py"
-SPECULATIVE = MODELS / "qwen_dense" / "02_speculative_decode.py"
+SCRIPT = MODELS / "run.py"  # the sample's program: a plain run, or -- behind DRAFT -- a run with draft tokens
+DRAFT = ["--draft-tokens", "5"]  # what makes a run one with draft tokens: the flag, at the count a step drafts when a client names none
 
 
-def _loaded(monkeypatch, script):
-    """A sample script as a module; its ``sys.path`` entries, every ``model_samples`` module and the default it sets for the
+def _loaded(monkeypatch):
+    """The sample's program as a module; its ``sys.path`` entry, every ``model_samples`` module and the default it sets for the
     profiler's log level leave with the test."""
     monkeypatch.setenv("KINETO_LOG_LEVEL", os.environ.get("KINETO_LOG_LEVEL", "6"))
     paths = list(sys.path)
-    spec = importlib.util.spec_from_file_location("model_sample_qwen_dense_" + script.stem, script)
+    spec = importlib.util.spec_from_file_location("model_sample_run", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     yield module
@@ -143,14 +143,8 @@ def _loaded(monkeypatch, script):
 
 @pytest.fixture()
 def sample(monkeypatch):
-    """The plain script, ``00_decode.py``."""
-    yield from _loaded(monkeypatch, SCRIPT)
-
-
-@pytest.fixture()
-def speculative(monkeypatch):
-    """The speculative script, ``02_speculative_decode.py``."""
-    yield from _loaded(monkeypatch, SPECULATIVE)
+    """The sample's program, ``run.py``: its ``main()`` makes a plain run, and behind ``DRAFT`` a run with draft tokens."""
+    yield from _loaded(monkeypatch)
 
 
 FE_CUBLAS = "by provider: cuDNN FE 1 | fallbacks 9 (cuBLAS over copies 4, PyTorch chains 5) | PyTorch 2"
@@ -169,8 +163,8 @@ NATIVE_CC100 = "by provider: cuDNN FE 7 | FlashInfer 4 | PyTorch 2 | unverified 
 CHILD_SECONDS = 1200  # the fresh interpreter's deadline: imports, the compiles of both sequence counts and the run, far above what they take
 
 
-def _fresh_interpreter(arguments, script=SCRIPT, tag="[00]", environment=None):
-    """A sample script as a user runs it: in a fresh interpreter, which imports the ``cudnn`` package this process imported.
+def _fresh_interpreter(arguments, tag="[00]", environment=None):
+    """The sample's program as a user runs it: in a fresh interpreter, which imports the ``cudnn`` package this process imported.
     Returns ``(exit code, the run's lines, what the run wrote to standard output)``: a sample writes every line of a run
     to standard error and keeps standard output for generated text.  The child arms its own stack dump before the
     parent's deadline; where the deadline passes, the failure carries what the child had printed.  ``environment``:
@@ -184,8 +178,8 @@ def _fresh_interpreter(arguments, script=SCRIPT, tag="[00]", environment=None):
         f"sys.path.insert(0, {package_root!r})\n"
         "import cudnn\n"
         f"assert cudnn.__file__ == {cudnn.__file__!r}, f'the child imported another cudnn: {{cudnn.__file__}}'\n"
-        f"sys.argv = [{str(script)!r}, *{list(arguments)!r}]\n"
-        f"runpy.run_path({str(script)!r}, run_name='__main__')\n"
+        f"sys.argv = [{str(SCRIPT)!r}, *{list(arguments)!r}]\n"
+        f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')\n"
     )
     try:
         env = None if environment is None else {**os.environ, **environment}
@@ -204,7 +198,7 @@ FE_CUBLAS_STACK = ["--stack", "fe-cublas"]  # the functional-validation stack th
 
 
 def _run(sample, capsys, arguments, stack="fe-cublas", by_provider=FE_CUBLAS, unobserved=False):
-    """Run the sample's ``main()`` and hold its output; with ``sample`` None, run the script in a fresh interpreter instead.
+    """Run the sample's ``main()`` and hold its output; with ``sample`` None, run the program in a fresh interpreter instead.
     ``unobserved`` accepts, beside ``[00] PASS``, the verdict of a run whose kernel check could not look (``RAN <stack> stack
     (kernels not observed: ...)``, exit code 0): the line is recorded as it is, so a CI job without the profiler's records
     shows as such in its log."""
@@ -258,8 +252,8 @@ def test_the_run_on_the_fe_cublas_stack_passes_its_own_checks(sample, capsys):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("script", ["00_decode.py", "02_speculative_decode.py"])
-def test_a_default_run_without_a_package_of_its_stack_stops_and_names_the_package(script, monkeypatch, capsys):
+@pytest.mark.parametrize("kind, name", [([], "00_decode"), (DRAFT, "02_speculative_decode")], ids=["plain", "draft-tokens"])
+def test_a_default_run_without_a_package_of_its_stack_stops_and_names_the_package(kind, name, monkeypatch, capsys):
     """A run that names no stack is a run of ``native``, and where a package that stack calls is not installed it stops:
     one ``[NN] ERROR`` line that names the package and the command that installs it, exit code 1, before anything is
     built or loaded -- never a ``SKIP``, and never another stack in its place.  The package's absence is stated to the
@@ -271,8 +265,8 @@ def test_a_default_run_without_a_package_of_its_stack_stops_and_names_the_packag
         pytest.skip("needs a CUDA GPU")
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("the library rows of the stack native claim compute capability 10.x: on this class the stack calls no package")
-    module = next(_loaded(monkeypatch, MODELS / "qwen_dense" / script))
-    tag = module.TAG
+    module = next(_loaded(monkeypatch))
+    tag = module.DRAFT_TAG if kind else module.TAG
     from model_samples import Session
     from model_samples.providers import flashinfer_calls
 
@@ -281,7 +275,7 @@ def test_a_default_run_without_a_package_of_its_stack_stops_and_names_the_packag
 
     monkeypatch.setattr(Session, "load", no_load)
     monkeypatch.setattr(flashinfer_calls, "installed", lambda: None)
-    code = module.main([])
+    code = module.main([*kind])
     captured = capsys.readouterr()
     lines = [line for line in captured.err.splitlines() if line.startswith(f"{tag} ")]
     stop = (
@@ -289,17 +283,17 @@ def test_a_default_run_without_a_package_of_its_stack_stops_and_names_the_packag
         "pip install -c samples/models/constraints-native.txt -r samples/models/requirements-flashinfer.txt; "
         "--stack fe-entries runs the cuDNN Frontend rows of this stack without the package"
     )
-    frost_routing.measured(f"model sample qwen_dense {script} (default), the library not installed", lines[-1])
+    frost_routing.measured(f"model sample qwen_dense {name} (default), the library not installed", lines[-1])
     assert code == 1 and lines[-1] == stop and captured.out == "", captured.err[-4000:]
     assert sum(" ERROR " in line for line in lines) == 1 and not any(" SKIP " in line or "stage " in line for line in lines), "one message, nothing loaded"
     assert any(line.endswith("| stack native") for line in lines), "the run was the sample's own stack"
     # a functional-validation stack does not call the package: its run plans to its load
     with pytest.raises(AssertionError, match="reached a load"):
-        module.main(["--stack", "fe-entries"])
+        module.main([*kind, "--stack", "fe-entries"])
     capsys.readouterr()
     # the kernel-binary package alone is missing: found where the attention core holds its binaries, before anything is loaded
     monkeypatch.undo()
-    module = next(_loaded(monkeypatch, MODELS / "qwen_dense" / script))
+    module = next(_loaded(monkeypatch))
     from model_samples import Session as Again
     from model_samples.providers import flashinfer_calls as calls
 
@@ -309,10 +303,10 @@ def test_a_default_run_without_a_package_of_its_stack_stops_and_names_the_packag
     monkeypatch.setattr(calls, "binaries_package", lambda: (None, False))
     monkeypatch.setattr(calls, "hold_binaries", lambda folder, family, cc, manifest=None: "its manifest is not there")
     monkeypatch.delenv(calls.BINARIES_DIRECTORY, raising=False)
-    code = module.main([])
+    code = module.main([*kind])
     captured = capsys.readouterr()
     last = [line for line in captured.err.splitlines() if line.startswith(f"{tag} ")][-1]
-    frost_routing.measured(f"model sample qwen_dense {script} (default), the kernel-binary package not installed", last)
+    frost_routing.measured(f"model sample qwen_dense {name} (default), the kernel-binary package not installed", last)
     head = f"{tag} ERROR the stack native cannot run: flashinfer.decode.trtllm_batch_decode_with_kv_cache needs the kernel-binary package flashinfer-cubin "
     assert code == 1 and last.startswith(head) and ", which is not installed: pip install --no-deps --index-url " in last, captured.err[-4000:]
 
@@ -1018,7 +1012,7 @@ def test_a_replayed_step_feeds_the_ids_it_is_handed_however_they_were_changed(se
 CORE_PROGRAM = """
 import faulthandler, os, sys
 faulthandler.dump_traceback_later({deadline}, exit=True)
-os.environ.setdefault("KINETO_LOG_LEVEL", "6")  # as the sample's scripts set it: the profiler's own lines stay off standard error
+os.environ.setdefault("KINETO_LOG_LEVEL", "6")  # as the sample's program sets it: the profiler's own lines stay off standard error
 sys.path.insert(0, {package_root!r})
 import cudnn
 assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
@@ -1081,7 +1075,7 @@ def judged(block, queries, cache, position, twin=None):
 
 
 def cases():
-    # one sequence at the maximum length the scripts default to, in a pool of 39 pages: two live rows at a step of one
+    # one sequence at the maximum length a run defaults to, in a pool of 39 pages: two live rows at a step of one
     # row -- the queries of the third draw four times as large --, six live rows at a step of six
     for pool_seed, query_seed, scale, tokens in ((1002, 2002, 1.0, 1), (2002, 4002, 1.0, 1), (3002, 6002, 4.0, 1), (3012, 4012, 1.0, 6), (6012, 8012, 1.0, 6)):
         live = 2 if tokens == 1 else 6
@@ -1201,7 +1195,7 @@ def test_the_librarys_attention_on_drawn_operands_is_inside_its_band_and_every_c
 QUANTISE_PROGRAM = """
 import faulthandler, os, sys
 faulthandler.dump_traceback_later({deadline}, exit=True)
-os.environ.setdefault("KINETO_LOG_LEVEL", "6")  # as the sample's scripts set it: the profiler's own lines stay off standard error
+os.environ.setdefault("KINETO_LOG_LEVEL", "6")  # as the sample's program sets it: the profiler's own lines stay off standard error
 sys.path.insert(0, {package_root!r})
 import cudnn
 assert cudnn.__file__ == {cudnn_file!r}, f'the child imported another cudnn: {{cudnn.__file__}}'
@@ -1653,7 +1647,7 @@ def test_a_verify_step_of_16_sequences_of_five_tokens_prepares_its_80_rows_in_on
 
 
 def _header(lines, tag):
-    """The header of a run among the lines of its standard error: the first line that begins with the script's tag.  Standard
+    """The header of a run among the lines of its standard error: the first line that begins with the run's tag.  Standard
     error is not the sample's alone -- a library may print a warning there before the sample's first line -- so the header
     is found, never taken to be line 0."""
     tagged = [line for line in lines if line.startswith(tag)]
@@ -1662,7 +1656,7 @@ def _header(lines, tag):
 
 
 def _in_front_of_the_verdict(lines, tag):
-    """The line of a run that stands directly in front of its verdict, the last line that begins with the script's tag.  As
+    """The line of a run that stands directly in front of its verdict, the last line that begins with the run's tag.  As
     for the header, the place is counted from a line of the run and never from the end of standard error: a library
     may print there behind the sample's last line (at interpreter exit)."""
     verdict = max((index for index, line in enumerate(lines) if line.startswith(tag)), default=0)
@@ -1670,7 +1664,7 @@ def _in_front_of_the_verdict(lines, tag):
     return lines[verdict - 1]
 
 
-#: what the cells of the speculative script read a run's lines between: a line in front of the run and one behind it, as a
+#: what the cells of a run with draft tokens read a run's lines between: a line in front of the run and one behind it, as a
 #: library prints them on standard error at import and at interpreter exit
 NOT_THE_SAMPLES = ("a line on standard error in front of the run: a library's, at import", "a line on standard error behind the run: a library's, at exit")
 
@@ -1679,13 +1673,13 @@ NOT_THE_SAMPLES = ("a line on standard error in front of the run: a library's, a
 def test_the_header_of_a_run_is_found_behind_a_line_a_library_printed_first():
     """A run's lines are read from standard error, and standard error is not the sample's alone: a library may print a
     warning there before the sample's first line (seen in a fresh interpreter on one host: the sample ended in ``PASS``
-    and the cell that took line 0 for its header failed).  The header is the first line with the script's tag."""
+    and the cell that took line 0 for its header failed).  The header is the first line with the run's tag."""
     header = "[02] qwen_dense speculative decode | reduced model: 2 of 64 layers (1 linear-attention + 1 attention) | the drafter runs on reference blocks"
     run = [header, "[02] planning: an entry of this stack builds its kernel now", "served by (decided before the load)", "[02] PASS"]
     warning = ["/site-packages/a_library/__init__.py:12: UserWarning: a library says something at import", "  warnings.warn(text)"]
     assert _header(run, "[02] ") == header
     assert _header(warning + run, "[02] ") == header, "two lines of a library in front of the run"
-    assert _header(run[:1] + warning + run[1:], "[02] ") == header and _header(["[00] a line of the other script", *run], "[02] ") == header
+    assert _header(run[:1] + warning + run[1:], "[02] ") == header and _header(["[00] a line of the other kind of run", *run], "[02] ") == header
     assert _header(["a library's line that quotes [02] PASS in passing", *run], "[02] ") == header, "a line of the run BEGINS with the tag"
     with pytest.raises(AssertionError, match=r"no line of the run begins with \[02\] : the run printed no header"):
         _header(warning, "[02] ")
@@ -1694,7 +1688,7 @@ def test_the_header_of_a_run_is_found_behind_a_line_a_library_printed_first():
 @pytest.mark.L0
 def test_the_line_in_front_of_the_verdict_is_found_where_a_library_printed_last():
     """The other end of a run's lines.  A cell that holds the line in front of the verdict counts from the verdict -- the
-    last line with the script's tag -- and not from the end of standard error, where a library may print behind the
+    last line with the run's tag -- and not from the end of standard error, where a library may print behind the
     sample's last line (seen with an interpreter made to print its import times: the sample ended in ``PASS`` and the
     cell that took the second line from the end failed).  Directly in front: no line of the run is skipped."""
     last = "[02] the drafter ran on reference blocks: none of its blocks was compared with a provider (no provider serves them yet)"
@@ -1900,7 +1894,7 @@ def test_the_cell_of_the_paged_cache_runs_where_the_family_serves_the_gpu_and_on
     the family's own table: the classes on which the default stack has a row for every block, which is what lets the
     other cells of this module run -- and on compute capability 8.0, and on no other class.  There it skips, and the
     sentence names the classes it runs on and the device.  Without a GPU it asks for no class: the runner skips."""
-    from model_samples.qwen_dense import configs  # on the path while the fixture holds the script
+    from model_samples.qwen_dense import configs  # on the path while the fixture holds the program
 
     def served(cc):  # the plan of the default stack declines a class on which one of its blocks has no row
         return all(any("fe-cublas" in row.stacks and row.serves_class(cc) for row in rows) for rows in configs.PROVIDERS.values())
@@ -2079,15 +2073,16 @@ def test_the_attention_preparations_entry_writes_the_pool_its_twin_would_across_
 
 
 def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
-    """Run ``main()`` of the speculative script and hold what every such run prints; with ``sample`` None, run the script in
-    a fresh interpreter instead.  Standard output must stay empty (a seeded run has no language); the verdict is ``[02]
-    PASS`` or, where the kernels were to be checked and the profiler's records could not be had, ``[02] RAN <stack> stack
-    (kernels not observed: ...)`` -- recorded as it is.  A ``SKIP`` skips the cell, unless a check failed before it."""
+    """Run ``main()`` of the program with draft tokens (``DRAFT`` in front of ``arguments``) and hold what every such run
+    prints; with ``sample`` None, run the program in a fresh interpreter instead.  Standard output must stay empty (a
+    seeded run has no language); the verdict is ``[02] PASS`` or, where the kernels were to be checked and the profiler's
+    records could not be had, ``[02] RAN <stack> stack (kernels not observed: ...)`` -- recorded as it is.  A ``SKIP``
+    skips the cell, unless a check failed before it."""
     start = time.perf_counter()
     if sample is None:
-        code, out, written = _fresh_interpreter(arguments, SPECULATIVE, "[02]")
+        code, out, written = _fresh_interpreter([*DRAFT, *arguments], "[02]")
     else:
-        code = sample.main(arguments)
+        code = sample.main([*DRAFT, *arguments])
         captured = capsys.readouterr()
         out, written = captured.err, captured.out
     seconds = time.perf_counter() - start
@@ -2113,7 +2108,7 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     assert "acceptance is scheduled, not measured: the drafted tokens of every step are replaced by the plain run's tokens for 0, 1, .., 5 positions" in header
     load = next(index for index, line in enumerate(lines) if line.startswith("[02] stage "))
     before = (
-        '[02] --speculative-config (the default): read: method "mtp", num_speculative_tokens 5, use_local_argmax_reduction true.',
+        '[02] --draft-tokens 5: read: method "mtp", num_speculative_tokens 5, use_local_argmax_reduction true.',
         "[02] draft vocabulary seeded list (seed 0): 3,880 ids of the model's 15,520, in ascending order (3,880 entries listed, none dropped)",
         "[02] prompt of 26 tokens = 26 decode steps and 25 passes of the drafter before the first token; then every step is 5 draft passes and one "
         "verify step of 6 tokens, and keeps 1 to 6 of them",
@@ -2138,7 +2133,7 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     assert any(line.startswith("steps (10) ") and line.endswith(" | 111 block calls per step") for line in lines), "five passes of 18 calls and the model's 21"
     assert any(line.startswith("bytes per step ") and " + drafter 5 x " in line for line in lines[:against])
     assert any(line.startswith("text out              32 tokens in 10 steps (seeded weights: not language): ") for line in lines[:against])
-    # the comparison with decode steps of the same tokens: every line of it, and the script's own line of the ids
+    # the comparison with decode steps of the same tokens: every line of it, and the run's own line of the ids
     for name in ("tokens", "position", "prompt", "recorded", "rejected rows", "drafter cache", "draft proposals", "acceptance", "ids"):
         (line,) = [line for line in lines if line.startswith(f"  {name} ") and "greedy tokens equal to the reference stack's" not in line]
         assert line.endswith("    PASS"), line
@@ -2168,13 +2163,13 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
 
 
 @pytest.mark.L0
-def test_the_speculative_run_on_the_fe_cublas_stack_passes_its_own_checks(speculative, capsys):
-    """``02_speculative_decode.py --stack fe-cublas``, a functional-validation stack, loaded by path, in this process, both
+def test_the_speculative_run_on_the_fe_cublas_stack_passes_its_own_checks(sample, capsys):
+    """``--draft-tokens 5 --stack fe-cublas``, a functional-validation stack, loaded by path, in this process, both
     streams held.  It is the only L0 cell that launches the fused verify step and the fused decode step on token 0 of a
     state of six tokens per sequence in the form of that stack; what their first launches took is recorded.  The
     kernels are not checked on this stack unless asked: no kernel line, and no statement about the drafter's kernels.
     The run says in one line that it is launched from Python and what its stack is."""
-    out = _speculative_run(speculative, capsys, FE_CUBLAS_STACK)
+    out = _speculative_run(sample, capsys, FE_CUBLAS_STACK)
     lines = out.splitlines()
     told = "[02] launched from Python: fe-cublas is a functional-validation stack, taken by --stack alone -- "
     assert sum(line.startswith(told) and line.endswith("; the sample's stack is native") for line in lines) == 1
@@ -2193,8 +2188,8 @@ def test_the_speculative_run_on_the_fe_cublas_stack_passes_its_own_checks(specul
 
 
 @pytest.mark.L0
-def test_the_speculative_default_run_is_the_native_stack_launched_from_python(capsys):
-    """The default run of ``02_speculative_decode.py`` -- no flag: the stack ``native`` --, in a fresh interpreter, both
+def test_a_run_with_draft_tokens_that_names_no_stack_is_native_launched_from_python(capsys):
+    """A run with draft tokens that names no stack -- ``--draft-tokens 5`` alone: the stack ``native`` --, in a fresh interpreter, both
     streams held, where the library the stack calls is installed.  A step of speculative decoding is not recorded: the
     run says so in one line, with the reason, and passes its checks on steps launched from Python."""
     _needs_the_library()
@@ -2211,7 +2206,7 @@ def test_the_speculative_default_run_is_the_native_stack_launched_from_python(ca
 
 @pytest.mark.L1
 def test_the_speculative_run_on_the_fe_entries_stack_passes_its_kernel_check(capsys):
-    """The default run of ``02_speculative_decode.py`` on the stack ``fe-entries``, in a fresh interpreter, both streams
+    """A run with draft tokens (``--draft-tokens 5``) on the stack ``fe-entries``, in a fresh interpreter, both streams
     held: the cuDNN Frontend rows of ``native`` under the verify step and under the prompt's decode steps, the drafter's
     passes on reference blocks in front of every verify step.  The traced pass holds whole steps behind the replayed
     prompt, and the kernel check holds them: the lookups of the passes and the verify plan's rows one by one, the
