@@ -21,6 +21,8 @@ from . import kda_engine
 from .common.context import backward_context, forward_apply_context
 from .engine import FrostLaPlan, context_gate, frost_la_gate, summary_support_gates
 
+TMA_PORTS = frozenset({"q", "k", "v", "O", "dO", "dQ", "dK", "dV", "g", "beta", "w", "dG", "dBeta", "dW", "state_checkpoints"})
+
 # the d_v split takes the prep path up to this fraction of the SM count in (sequence, head) tiles
 PREP_TILE_FRACTION = 0.425
 
@@ -131,6 +133,8 @@ class CompiledGdn2:
     summary, an fp32 state chain seeding every piece, the prefill over the pieces storing every piece's fp32 final state,
     the last filled piece gathered into ``final_state`` in the state dtype).  A rectangular state chains like a square
     one: the M pass runs k in place of v and w, so M is (DK, DK) while H and X are (DV, DK)."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, kernel_module):
         from .common.piece_chain import (
@@ -440,6 +444,7 @@ class CompiledGdn2:
             ragged_bytes = tensormap_workspace_bytes(kernel_module, slots)
             regions.append(("ragged_tensormaps", layout.add(ragged_bytes, align=128), "int64", (ragged_bytes // 8,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -799,6 +804,8 @@ class CompiledGdn2Bwd:
     fused summary and the forward chain (M alone when the series is passed back), G from the bprop summary, a reverse
     fp32 chain seeding every piece's outgoing gradient, the first piece of every sequence gathered into
     ``d_initial_state`` in the state dtype."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, bwd_module, recompute_module):
         from .common.piece_chain import chain_rows_per_cta, choose_pieces, piece_capacity, piece_table_layout, ragged_pieces
@@ -1206,6 +1213,7 @@ class CompiledGdn2Bwd:
             regions.append(("dstate_snapshot", layout.add(B * HO * V * K * d_bytes, align=128), d_name, (B, HO, V, K)))
         self.order_in_recompute = not self.has_state_checkpoints
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1648,6 +1656,9 @@ class Gdn2SummaryFrostEngine(BaseEngine):
             raise NotImplementedError(f"Gdn2SummaryFrostEngine: v head dim must be 64 or 128, got {facts.d_v}")
         if facts.gate_channels != facts.d_qk:
             raise NotImplementedError(f"Gdn2SummaryFrostEngine: g must carry d_qk = {facts.d_qk} channels, got {facts.gate_channels}")
+        checkpoint = facts.checkpoint_every_n_tokens
+        if checkpoint and checkpoint % 16 != 0:
+            raise NotImplementedError(f"Gdn2SummaryFrostEngine: checkpoint_every_n_tokens must be a positive multiple of 16 (got {checkpoint})")
         if facts.beta_guard and not facts.use_qk_l2norm:
             raise NotImplementedError("Gdn2SummaryFrostEngine: beta_guard requires use_qk_l2norm (the sensor is defined on the normalized key)")
         if facts.io_dtype is not None:
@@ -1666,6 +1677,8 @@ class CompiledGdn2Summary:
     or ``dv_split`` table, or in ``chain`` plans per filled piece, composed by one fp32 state chain whose tail is
     ``final_state`` and whose running product is ``transition``.  Without ``transition`` the state-only recompute kernel
     writes ``final_state`` alone."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, recompute_module):
         from .common.host import tensormap_workspace_bytes
@@ -1825,6 +1838,7 @@ class CompiledGdn2Summary:
             tail_fused_bytes = tensormap_workspace_bytes(summary_module, self.tail_pieces_total)
             regions.append(("tail_fused_tensormaps", layout.add(tail_fused_bytes, align=128), "int64", (tail_fused_bytes // 8,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 
@@ -1987,6 +2001,8 @@ class CompiledGdn2SummaryBwd:
     ``d_final_state`` (zero when unbound) writes ``d_initial_state``; a bound ``transition`` receives ``M^T`` from the
     recompute's transition arm.  ``chain`` summarizes every filled piece (G, M) and composes them with one reverse fp32
     state chain whose tail is ``d_initial_state`` and whose running product is ``transition``."""
+
+    tma_ports = TMA_PORTS
 
     def __init__(self, node, summary_module):
         from .common.host import get_dtype, tensormap_workspace_bytes
@@ -2172,6 +2188,7 @@ class CompiledGdn2SummaryBwd:
             tail_recompute_bytes = tensormap_workspace_bytes(tail_recompute_module, self.tail_pieces_total)
             regions.append(("tail_recompute_tensormaps_m", layout.add(tail_recompute_bytes, align=128), "int64", (tail_recompute_bytes // 8,)))
         self.workspace_size = layout.size
+        self.workspace_regions = tuple(regions)
         self.carve_names = [name for name, off, dt, shape in regions]
         self.carve = carve_plan(self.plan_name, [(off, dt, shape) for name, off, dt, shape in regions])
 

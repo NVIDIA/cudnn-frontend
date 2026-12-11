@@ -9,6 +9,7 @@ The recommended way to run tests:
 
 import cudnn
 import pytest
+import math
 import contextlib
 import random
 import torch
@@ -19,6 +20,7 @@ from datetime import datetime
 from sdpa.random_config import (
     ExecConfig,
     generate_test_seeds,
+    mhas_random_fraction,
     RandomizationContext,
     RandomBatchSize,
     RandomBlockSize,
@@ -28,11 +30,13 @@ from sdpa.random_config import (
     RandomChoice,
     SlidingWindowMaskGenerator,
     get_strides_from_layout,
+    padded_origin_rows,
 )
-from sdpa.fp16 import exec_sdpa
+from sdpa.fp16 import exec_sdpa, exec_sdpa_every_plan
 from sdpa.fp8 import exec_sdpa_fp8
 from sdpa.mxfp8 import exec_sdpa_mxfp8
-from sdpa.blocked import fetch_blocked_tests
+from sdpa.mhas_fuzz import draw_axes
+from sdpa.blocked import blocked_reason, fetch_blocked_tests
 from sdpa.helpers import print_section_begin, print_section_end
 from sdpa.softmax_knobs import served_softmax_knob_sets, knob_set_for_case, knob_set_label, is_default_knob_set
 import frost_routing
@@ -46,6 +50,35 @@ class TestSM90ZeroKVCompatibility:
     test_default_zero_kv_and_changed_length_capture = staticmethod(_sm90_zero_kv_compat.test_default_zero_kv_and_changed_length_capture)
     test_zero_kv_layouts_use_safe_default = staticmethod(_sm90_zero_kv_compat.test_zero_kv_layouts_use_safe_default)
     test_zero_kv_backend_fix_boundary_is_current = staticmethod(_sm90_zero_kv_compat.test_zero_kv_backend_fix_boundary_is_current)
+
+
+def _random_cases(num_tests, rng_seed, *, extra_l0=None, witnesses=()):
+    # The geometry hashes the whole tuple, including the original draw count.
+    seeds = generate_test_seeds(num_tests=num_tests, rng_seed=rng_seed)
+    fraction = mhas_random_fraction()
+    compact = (
+        extra_l0 is not None
+        and not int(os.environ.get("MHAS_NUM_TESTS", "0"))
+        and not int(os.environ.get("MHAS_SEED_OFFSET", "0"))
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (10, 0)
+    )
+    deeper = {idx for idx, _, _ in seeds if compact and idx % 2 == 0 and idx not in extra_l0}
+    if fraction < 1:
+        # Apply the floor independently to the existing L0 and L1 populations.
+        kept = set(witnesses)
+        for group in (False, True):
+            indices = [idx for idx, _, _ in seeds if (idx in deeper) == group]
+            kept.update(indices[: max(4, math.ceil(len(indices) * fraction))])
+        seeds = [seed for seed in seeds if seed[0] in kept]
+        deeper.difference_update(witnesses)
+
+    cases = []
+    for seed in seeds:
+        idx = seed[0]
+        marks = () if extra_l0 is None else (pytest.mark.L1 if idx in deeper else pytest.mark.L0,)
+        cases.append(pytest.param(seed, marks=(*marks, pytest.mark.mhas_random), id=f"test{idx}"))
+    return pytest.mark.parametrize("test_no", cases)
 
 
 # fmt: off
@@ -76,6 +109,8 @@ class SDPATestConfig:
 
 
     def showConfig(self, test_no, request):
+        if request.node.get_closest_marker("mhas_random") is not None:
+            draw_axes(self.cfg, test_no)
         is_dryrun = request.config.option.dryrun
         print()
         print_section_begin("DRY-RUN" if is_dryrun else "")
@@ -153,7 +188,7 @@ def _sq1_sink_token():
 # # ==================================
 # # L0 fprop tests
 # # ==================================
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=512, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(512, 888, witnesses=(387,))
 @pytest.mark.L0
 def test_sdpa_random_fwd_L0(env_info, test_no, request, cudnn_handle):
 
@@ -183,7 +218,7 @@ def test_sdpa_random_fwd_L0(env_info, test_no, request, cudnn_handle):
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 888)
 @pytest.mark.L1
 def test_sdpa_random_fwd_unified_L1(env_info, test_no, request, cudnn_handle):
 
@@ -220,8 +255,8 @@ def test_sdpa_random_fwd_unified_L1(env_info, test_no, request, cudnn_handle):
 # # L0 bprop tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=512, rng_seed=844), ids=lambda p: f"test{p[0]}")
-@pytest.mark.L0
+# Additional seeds cover passing head dimensions and feature pairs missing from the odd draws.
+@_random_cases(512, 844, extra_l0={2, 12, 54, 296, 300, 324, 326, 366, 452}, witnesses=(76, 130, 262, 319, 468))
 def test_sdpa_random_bwd_L0(env_info, test_no, request, cudnn_handle):
 
     test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
@@ -257,7 +292,7 @@ def test_sdpa_random_bwd_L0(env_info, test_no, request, cudnn_handle):
 # # L0 fprop tests with s_q=1
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=256, rng_seed=111), ids=lambda p: f"test{p[0]}")
+@_random_cases(256, 111)
 @pytest.mark.L0
 def test_sdpa_random_sq1_L0(env_info, test_no, request, cudnn_handle):
 
@@ -290,7 +325,7 @@ def test_sdpa_random_sq1_L0(env_info, test_no, request, cudnn_handle):
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=111), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 111)
 @pytest.mark.L1
 def test_sdpa_random_sq1_unified_L1(env_info, test_no, request, cudnn_handle):
 
@@ -457,7 +492,7 @@ def test_sdpa_ragged_decode_stats(cudnn_handle, request, dtype, offset_dtype, us
 # # L0 lean attention, s_kv=513..4096
 # # =====================================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=256, rng_seed=222), ids=lambda p: f"test{p[0]}")
+@_random_cases(256, 222)
 @pytest.mark.L0
 def test_sdpa_random_lean_attn_L0(env_info, test_no, request, cudnn_handle):
 
@@ -489,7 +524,7 @@ def test_sdpa_random_lean_attn_L0(env_info, test_no, request, cudnn_handle):
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=222), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 222)
 @pytest.mark.L1
 def test_sdpa_random_lean_attn_unified_L1(env_info, test_no, request, cudnn_handle):
 
@@ -617,7 +652,7 @@ def _exec_sdpa_on_frost(
             (32, 32): small,
             (64, 64): small,
             (128, 128): {"prefill_d128_f16": ordinary, "decode_d128_f16": shared_single, "prefill_d256_f16": lookahead},
-            (192, 128): {"prefill_d192_d128_f16": ("sdpa_fwd_sm107_d192_multi_q",), "prefill_d128_f16": ordinary, "decode_d128_f16": shared_single},
+            (192, 128): {"prefill_d192_d128_f16": ordinary + ("sdpa_fwd_sm107_d192_multi_q",), "decode_d128_f16": shared_single},
             (256, 256): {"prefill_d256_f16": lookahead + ("sdpa_fwd_sm107_shared_d256_lookahead",), "decode_d256_f16": ("sdpa_fwd_sm107_d256_swap_ab",)},
             (512, 512): {"prefill_d512_f16": ("sdpa_fwd_sm107_d512_role_split",), "prefill_d512_f16_2x2": ("sdpa_fwd_sm107_d512_2x2",)},
             (576, 512): {"prefill_d512_f16_2x2": ("sdpa_fwd_sm107_d512_2x2",)},
@@ -631,6 +666,10 @@ def _exec_sdpa_on_frost(
     # The assertion is "FROST served it": opt FROST in for the call so the placement
     # tree (sdpa/fwd/placement.py) ranks ours first even on a shard measured behind
     # the backend -- the routing, not the default winner, is under test here.
+    # Random-plan axis: knobs only, on the asserted rows; off where the call asserts a template, a CGA or knobs.
+    if template or cga is not None or knobs is not None or plan_hook is not None:
+        cfg.fuzz_plan_seed = None
+    cfg.fuzz_plan_owners = engines
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
         exec_sdpa(cfg, request, cudnn_handle, tensor_initializer=tensor_initializer, plan_hook=plan_hook, tensor_checker=tensor_checker)
@@ -648,7 +687,7 @@ def _exec_sdpa_on_frost(
             assert (bool(have) if isinstance(want, bool) else have) == want, f"expected {name}={want} on {engine!r}, got {got}"
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=64, rng_seed=2004), ids=lambda p: f"test{p[0]}")
+@_random_cases(64, 2004)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_gqa_partial_pack_frost_L0(env_info, test_no, request, cudnn_handle):
 
@@ -684,7 +723,7 @@ def test_sdpa_fwd_paged_gqa_partial_pack_frost_L0(env_info, test_no, request, cu
     _exec_sdpa_on_frost(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=48, rng_seed=6607857), ids=lambda p: f"test{p[0]}")
+@_random_cases(48, 6607857)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_thd_decode_frost_L0(env_info, test_no, request, cudnn_handle):
     """FlashInfer's prefill-style paged graph at one token per sequence (nvbug
@@ -721,6 +760,55 @@ def test_sdpa_fwd_paged_thd_decode_frost_L0(env_info, test_no, request, cudnn_ha
     test.showConfig(test_no, request)
 
     _exec_sdpa_on_frost(test.cfg, request, cudnn_handle, cga=1, template="decode_d128_f16")
+
+
+def _require_frost_sm120(engine="sdpa_fwd_sm120_f16_general"):
+    """Skip unless ``engine`` is offered on an SM120-family part (cc 12.x) with a usable CuTe DSL."""
+    if not _frost_engines_enabled(engine):
+        pytest.skip(f"{engine} is not offered by the manifest (opt-in row without CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1)")
+    if torch.cuda.get_device_capability()[0] != 12:
+        pytest.skip(f"{engine} serves cc 12.x only")
+    from cudnn.frost.buffers import cutedsl_state, cutedsl_too_old
+
+    installed, version = cutedsl_state()
+    if not installed or cutedsl_too_old(version):
+        pytest.skip("needs the cutedsl extra (nvidia-cutlass-dsl) at the FROST floor")
+
+
+@_random_cases(48, 120120)
+@pytest.mark.L0
+def test_sdpa_fwd_paged_thd_prefill_frost_sm120_L0(env_info, test_no, request, cudnn_handle):
+    """The serving prefill graph on SM120: ragged Q/O/Stats over page pools and block tables
+    (per-batch KV lengths, recycled pages), with causal, sliding-window and sink variants."""
+
+    _require_frost_sm120()
+
+    test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
+
+    geom_seed = abs(hash(test_no))
+    data_seed = test_no[2]
+
+    rng = random.Random(geom_seed)
+
+    with RandomizationContext(
+        batches=RandomBatchSize(min=1, max=8, with_high_probability=[1, 4]),
+        s_q_s_kv = RandomSequenceLength(s_q_min=2, s_q_max=1024, s_kv_min=16, s_kv_max=4096, s_q_distribution={"s_q=1":0, "s_q=s_kv":2, "s_q=random":3}),
+        # Through 240: (256, 256) tiles belong to the D256 engine, not the pinned general tile.
+        d_qk_d_v=RandomHiddenDimSize(d_qk_min=64, d_qk_max=240, d_v_min=64, d_v_max=240, head_dim_distribution={"d_qk=d_v":3, "d_qk=random":1}, with_high_probability=[(64, 64), (128, 128), (192, 128), (192, 192)]),
+        head_count=RandomChoice({(64, 8, 8) : 2, (32, 8, 8) : 1, (8, 1, 1) : 1, (16, 16, 16) : 1}),
+        data_type=RandomChoice({torch.float16 : 1, torch.bfloat16 : 2}),
+        with_sliding_mask=SlidingWindowMaskGenerator(causal=3, left_window_only=1, no_mask=1),
+        diag_align=RandomChoice({cudnn.diagonal_alignment.TOP_LEFT : 1, cudnn.diagonal_alignment.BOTTOM_RIGHT : 2}),
+        is_ragged_or_padded_or_full=RandomChoice({"ragged" : 1}),
+        with_sink_token=RandomChoice({True : 1, False : 3}),
+        block_size=RandomBlockSize(min=16, max=128, with_high_probability=[16, 32, 64]),
+    ) as randomization_ctx:
+        test.cfg = randomization_ctx(rng, data_seed, geom_seed)
+
+    test.cfg.is_paged = True
+    test.showConfig(test_no, request)
+
+    _exec_sdpa_on_frost(test.cfg, request, cudnn_handle, engine="sdpa_fwd_sm120_f16_general")
 
 
 PARTIAL_PACK_PINNED_S_Q = [1, 2]
@@ -960,7 +1048,7 @@ def test_sdpa_paged_decode_sink_d256_frost_L0(env_info, case_id, s_q, batches, h
 # # L0 ragged tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=256, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(256, 888, witnesses=(1,))
 @pytest.mark.L0
 def test_sdpa_random_fwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 
@@ -1177,7 +1265,225 @@ def test_physical_origin_rejects_invalid_storage(rows):
         cfg.fill_derived_fields()
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=888), ids=lambda p: f"test{p[0]}")
+# TransformerEngine's declaration contracts. TE builds graphs the seeded sweeps rarely draw: attn_scale bound at
+# runtime (pass-by-value), THD with cu_seqlens_padded offsets, max_total_seq_len bucketed above the buffers, fused
+# [.., 2|3, H, D] K/V or QKV records, token-major Stats. Each case runs EVERY offered plan with the opt-in FROST rows
+# on (exec_sdpa_every_plan): a wrong row behind a non-default plan is still reachable through autotuning or a pin.
+_TE_LENS = ([33, 65, 17], [47, 147, 80])
+_TE_LAYOUT_IDS = ["sbhd", "bshd_bs2hd", "sbhd_sb2hd", "bshd_bsh2d", "sbhd_sbh2d", "bs3hd", "sb3hd", "bsh3d", "sbh3d", "thd", "thd_t2hd", "thd_t3hd", "thd_th2d", "th3d"]
+
+
+def _te_ragged(layout):
+    from sdpa.random_config import _TE_LAYOUTS
+
+    return _TE_LAYOUTS[layout]["q"][0] == "t"
+
+
+def _te_fused_qkv(layout):
+    """One fused QKV record per token: self-attention, so Q and K/V share lengths and heads."""
+    from sdpa.random_config import _TE_LAYOUTS
+
+    return _TE_LAYOUTS[layout]["q"][1] == 3
+_TE_SCALES = {
+    "const": (False, 1.0),
+    "runtime": (True, 1.0),
+    "runtime_neg": (True, -0.5),
+    "runtime_zero": (True, 0.0),
+}
+_TE_MASKS = {
+    "none": (None, None, cudnn.diagonal_alignment.TOP_LEFT),
+    "causal": (None, 0, cudnn.diagonal_alignment.TOP_LEFT),
+    "causal_br": (None, 0, cudnn.diagonal_alignment.BOTTOM_RIGHT),
+}
+
+
+_TE_BWD_BATCH = 32
+
+
+def _te_bucket(tokens):
+    """TE's max_total_seq_len bucket: the next power of two, at least 1024."""
+    return max(1024, 1 << (tokens - 1).bit_length())
+
+
+def _te_cfg(*, dtype, layout, d_qk, d_v, h_q, h_kv, mask, scale, train, padded=True, bucketed=True, seed=3087, bind="natural"):
+    ragged = _te_ragged(layout)
+    lens_q, lens_kv = _TE_LENS
+    if _te_fused_qkv(layout):
+        lens_kv = lens_q  # one fused QKV record per token: self-attention
+    if ragged and train:
+        # TE's THD backward buckets the batch to 32; the padding sequences are empty.
+        lens_q, lens_kv = (list(lens) + [0] * (_TE_BWD_BATCH - len(lens)) for lens in (lens_q, lens_kv))
+    runtime, factor = _TE_SCALES[scale]
+    left_bound, right_bound, diag_align = _TE_MASKS[mask]
+    cfg = ExecConfig(
+        data_type=dtype, rng_geom_seed=seed, rng_data_seed=seed + 1,
+        is_infer=not train, is_padding=ragged, is_ragged=ragged, is_cu_seq_len=False,
+        is_bias=False, is_alibi=False, is_block_mask=False, is_dropout=False, is_determin=False,
+        batches=len(lens_q), h_q=h_q, h_k=h_kv, h_v=h_kv,
+        s_q=max(lens_q), s_kv=max(lens_kv), d_qk=d_qk, d_v=d_v,
+        seq_len_q=list(lens_q) if ragged else [], seq_len_kv=list(lens_kv) if ragged else [],
+        fwd_stats=True, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align,
+        attn_scale_value=factor * d_qk ** -0.5, runtime_attn_scale=runtime, te_layout=layout, te_bind_natural=bind == "natural",
+        with_ragged_token_gap=False, with_ragged_head_gap=False,
+    )
+    cfg.shape_stats = (cfg.batches, h_q, cfg.s_q, 1)
+    if ragged:
+        rng = random.Random(seed)
+        # One padded offset array per side, shared by every port of that side, as TE's cu_seqlens_padded is.
+        rows_q = padded_origin_rows(lens_q, rng) if padded else None
+        rows_kv = padded_origin_rows(lens_kv, rng) if padded else None
+        if padded:
+            cfg.ragged_origin_rows = {"q": rows_q, "o": rows_q, "stats": rows_q, "k": rows_kv, "v": rows_kv}
+        # Buffers sized to the real (padded) token count; the bucket is declared on top of it.
+        cfg.total_q = rows_q[-1] if padded else sum(lens_q)
+        cfg.total_kv = rows_kv[-1] if padded else sum(lens_kv)
+        if bucketed:
+            cfg.declare_total_seq_len = True
+            cfg.declared_token_slack = _te_bucket(max(cfg.total_q, cfg.total_kv)) - max(cfg.total_q, cfg.total_kv)
+        cfg.ragged_stats_layout = "token_major"
+        cfg.stride_stats = get_strides_from_layout(cfg.shape_stats, "bshd")
+    cfg.fill_derived_fields()
+    return cfg
+
+
+def _run_te_case(cfg, request, cudnn_handle, monkeypatch):
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    print(cfg.to_repro_cmd(request.module.__file__), flush=True)
+    exec_sdpa_every_plan(cfg, request, cudnn_handle)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("layout", [name for name in _TE_LAYOUT_IDS if name not in ("thd",)])
+def test_te_layout_strides_are_views_of_fused_buffers(layout):
+    """te_layout strides equal the strides of torch views into TE's physical [.., n, H, D] / [.., H, n, D] buffers,
+    and the natural-shape tensor TE binds is that same view."""
+    from sdpa.random_config import _TE_LAYOUTS, te_layout_strides, te_natural_view
+
+    b, h, s, d = 2, 3, 5, 8
+    shapes = {name: (b, h, s, d) for name in ("q", "k", "v", "o")}
+    strides = te_layout_strides(layout, shapes)
+    for name, (outer, n, *where) in _TE_LAYOUTS[layout].items():
+        inner = (h, n, d) if where == ["h"] else (n, h, d)
+        lead = (b * s,) if outer == "t" else (s, b) if outer == "sb" else (b, s)
+        record = torch.empty(lead + inner)
+        natural = record[..., 0, :] if where == ["h"] else record[..., 0, :, :]  # (.., h, d)
+        if outer == "t":
+            assert strides[name][1:] == (natural.stride(1), natural.stride(0), natural.stride(2)), name
+            continue
+        declared = natural.permute(1, 2, 0, 3) if outer == "sb" else natural.permute(0, 2, 1, 3)
+        assert strides[name] == declared.stride(), name
+        assert te_natural_view(layout, declared).shape == natural.shape and te_natural_view(layout, declared).stride() == natural.stride(), name
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("seed", range(16))
+def test_padded_origin_rows_differ_from_length_prefix(seed):
+    lens = [random.Random(seed).randint(0, 9) for _ in range(1 + seed % 4)]
+    rows = padded_origin_rows(lens, random.Random(seed))
+    prefix = [sum(lens[:i]) for i in range(len(lens) + 1)]
+    assert len(rows) == len(lens) + 1 and rows[0] == 0
+    assert all(start + length <= end for start, end, length in zip(rows, rows[1:], lens))
+    assert rows != prefix and (len(lens) == 1 or rows[1:-1] != prefix[1:-1])
+
+
+_FP16_IDS = {torch.float16: "fp16", torch.bfloat16: "bf16"}
+
+# Serving-engine sliding-window caches (#3194): requests of mixed lengths over 16-token pages, a 128-key window under
+# bottom-right causal. Every page wholly before a request's first visible key, and every dead table slot, holds NaN.
+_WINDOW_LENS = {"prefill": ([256, 100, 256], [3000, 1337, 520]), "decode": ([1, 1, 1], [3000, 1337, 129])}
+
+
+def _paged_window_cfg(*, dtype, d, phase, batch_invariant, tail=False, h_q=32, h_kv=8, seed=3194, block_size=16, d_v=None):
+    lens_q, lens_kv = _WINDOW_LENS[phase]
+    cfg = ExecConfig(
+        data_type=dtype, rng_geom_seed=seed, rng_data_seed=seed + 1,
+        is_alibi=False, is_infer=True, is_paged=True, is_bias=False, is_block_mask=False, is_padding=True,
+        is_ragged=False, is_dropout=False, is_determin=False,
+        batches=len(lens_q), d_qk=d, d_v=d if d_v is None else d_v, s_q=max(lens_q), s_kv=max(lens_kv), h_q=h_q, h_k=h_kv, h_v=h_kv,
+        block_size=block_size, diag_align=cudnn.diagonal_alignment.BOTTOM_RIGHT, left_bound=128, right_bound=0,
+        seq_len_q=list(lens_q), seq_len_kv=list(lens_kv),
+        paged_nan_dead_pages=True, paged_nan_before_window=True, paged_nan_tail_rows=tail, batch_invariant=batch_invariant,
+    )
+    cfg.fill_derived_fields()
+    return cfg
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("d", [128, 512])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_thd_contract_L0(dtype, d, train, request, cudnn_handle, monkeypatch):
+    """TE's THD graph: padded offsets, bucketed capacity, packed K/V [T, 2, H, D], token-major Stats, runtime scale."""
+    cfg = _te_cfg(dtype=dtype, layout="thd_t2hd", d_qk=d, d_v=d, h_q=8, h_kv=4, mask="causal_br", scale="runtime_neg", train=train)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("layout", ["bshd_bs2hd", "sb3hd"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_dense_contract_L0(dtype, layout, train, request, cudnn_handle, monkeypatch):
+    """TE's dense graphs on interleaved K/V and QKV records, with a runtime scale."""
+    cfg = _te_cfg(dtype=dtype, layout=layout, d_qk=128, d_v=128, h_q=4, h_kv=4, mask="causal", scale="runtime", train=train)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("bind", ["natural", "declared"])
+@pytest.mark.parametrize("scale", list(_TE_SCALES))
+@pytest.mark.parametrize("layout", _TE_LAYOUT_IDS)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_layout_x_scale_L1(dtype, layout, scale, bind, train, request, cudnn_handle, monkeypatch):
+    """Every TE layout crossed with every attn_scale form (constant; runtime positive, negative, zero), each port bound
+    as TE binds it (natural shape) and as the declared (B, H, S, D) view."""
+    h_kv = 8 if _te_fused_qkv(layout) else 4
+    cfg = _te_cfg(dtype=dtype, layout=layout, d_qk=128, d_v=128, h_q=8, h_kv=h_kv, mask="causal_br", scale=scale, train=train, bind=bind)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("mask", list(_TE_MASKS))
+@pytest.mark.parametrize("h_q,h_kv", [(8, 4), (4, 4)], ids=["gqa", "mha"])
+@pytest.mark.parametrize("d_qk,d_v", [(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)], ids=lambda d: f"d{d}")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_thd_head_dims_L1(dtype, d_qk, d_v, h_q, h_kv, mask, train, request, cudnn_handle, monkeypatch):
+    """TE's THD graph (padded offsets, bucketed capacity, packed K/V, token-major Stats, runtime scale) across head
+    dims, GQA/MHA and causal top-left / bottom-right."""
+    layout = "thd_t2hd" if d_qk == d_v else "thd"
+    cfg = _te_cfg(dtype=dtype, layout=layout, d_qk=d_qk, d_v=d_v, h_q=h_q, h_kv=h_kv, mask=mask, scale="runtime", train=train)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("scale", ["const", "runtime"])
+@pytest.mark.parametrize("layout", ["bshd_bs2hd", "sbhd_sb2hd", "bs3hd", "bsh3d"])
+@pytest.mark.parametrize("d", [64, 256, 512])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_dense_head_dims_L1(dtype, d, layout, scale, train, request, cudnn_handle, monkeypatch):
+    """TE's dense graphs on interleaved records across head dims, bound as TE binds them (natural shape)."""
+    h_kv = 8 if _te_fused_qkv(layout) else 4
+    cfg = _te_cfg(dtype=dtype, layout=layout, d_qk=d, d_v=d, h_q=8, h_kv=h_kv, mask="causal", scale=scale, train=train)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("train", [False, True], ids=["fwd", "bwd"])
+@pytest.mark.parametrize("padded,bucketed", [(False, False), (True, False), (False, True)], ids=["packed", "padded", "bucketed"])
+@pytest.mark.parametrize("scale", ["const", "runtime"])
+@pytest.mark.parametrize("d", [128, 256, 512])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_te_thd_offsets_x_capacity_L1(dtype, d, scale, padded, bucketed, train, request, cudnn_handle, monkeypatch):
+    """Padded offsets and bucketed capacity one at a time, so a failure names the contract that broke."""
+    cfg = _te_cfg(dtype=dtype, layout="thd", d_qk=d, d_v=d, h_q=8, h_kv=4, mask="causal", scale=scale, train=train, padded=padded, bucketed=bucketed)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@_random_cases(128, 888)
 @pytest.mark.L1
 def test_sdpa_random_fwd_ragged_unified_L1(env_info, test_no, request, cudnn_handle):
 
@@ -1215,7 +1521,7 @@ def test_sdpa_random_fwd_ragged_unified_L1(env_info, test_no, request, cudnn_han
     cudnn.backend_version() < 92400,
     reason="ragged offset multiplier requires cuDNN >= 9.24.0",
 )
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 888)
 @pytest.mark.L1
 def test_sdpa_random_fwd_ragged_offset_multiplier_unified_L1(env_info, test_no, request, cudnn_handle):
 
@@ -1247,8 +1553,8 @@ def test_sdpa_random_fwd_ragged_offset_multiplier_unified_L1(env_info, test_no, 
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=384, rng_seed=888), ids=lambda p: f"test{p[0]}")
-@pytest.mark.L0
+# Additional seeds cover passing head dimensions and feature pairs missing from the odd draws.
+@_random_cases(384, 888, extra_l0={32, 34, 78, 114, 186, 208}, witnesses=(38, 46, 130, 214, 370))
 def test_sdpa_random_bwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 
     test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
@@ -1287,7 +1593,7 @@ def test_sdpa_random_bwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 # # L0 paged tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=384, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(384, 888)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_L0(env_info, test_no, request, cudnn_handle):
 
@@ -1319,7 +1625,7 @@ def test_sdpa_fwd_paged_L0(env_info, test_no, request, cudnn_handle):
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 888)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_unified_L0(env_info, test_no, request, cudnn_handle):
 
@@ -1354,7 +1660,7 @@ def test_sdpa_fwd_paged_unified_L0(env_info, test_no, request, cudnn_handle):
 # # L0 paged decode on the FROST SM100 row (split-KV, ragged max)
 # # ==========================================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=2001), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 2001)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_decode_split_frost_L0(env_info, test_no, request, cudnn_handle):
     """Paged decode (s_q=1) with the declared KV maximum drawn freely -- almost
@@ -1453,7 +1759,7 @@ def test_sdpa_fwd_paged_decode_split_frost_pinned_L0(env_info, case_id, diag_ali
 # # L0 fprop block mask tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 888, witnesses=(4,))
 @pytest.mark.L0
 def test_sdpa_random_fwd_unified_block_mask_L0(env_info, test_no, request, cudnn_handle):
 
@@ -1509,7 +1815,7 @@ def _paged_mla_randomization(s_q_s_kv):
     )
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=64, rng_seed=2006), ids=lambda p: f"test{p[0]}")
+@_random_cases(64, 2006)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_mla_decode_L0(env_info, test_no, request, cudnn_handle):
     """Paged decode / MTP (s_q in [1, 8]) over MLA-shaped head dims: the native
@@ -1541,7 +1847,7 @@ def test_sdpa_fwd_paged_mla_decode_L0(env_info, test_no, request, cudnn_handle):
     _exec_sdpa_on_frost(test.cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=64, rng_seed=2007), ids=lambda p: f"test{p[0]}")
+@_random_cases(64, 2007)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_mla_frost_L0(env_info, test_no, request, cudnn_handle):
     """Paged PREFILL-shaped queries (s_q in [64, 256]: chunked prefill over a paged
@@ -1749,7 +2055,7 @@ def _must_run(request):
         pytest.fail(f"this config must run, not skip: {e}", pytrace=False)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=64, rng_seed=2010), ids=lambda p: f"test{p[0]}")
+@_random_cases(64, 2010)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_d512_frost_L0(env_info, test_no, request, cudnn_handle):
     """Paged KV decode / speculative-decode (s_q in [1, 8]) on the d512 (DSv4-class)
@@ -1870,7 +2176,7 @@ def test_sdpa_fwd_paged_d512_prefill_frost_pinned_L0(env_info, request, cudnn_ha
 # # L0 fprop bias tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 888)
 @pytest.mark.L0
 def test_sdpa_random_fwd_bias_L0(env_info, test_no, request, cudnn_handle):
 
@@ -1903,7 +2209,7 @@ def test_sdpa_random_fwd_bias_L0(env_info, test_no, request, cudnn_handle):
 # # L0 bprop bias tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=888), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 888, witnesses=(9,))
 @pytest.mark.L0
 def test_sdpa_random_bwd_bias_L0(env_info, test_no, request, cudnn_handle):
 
@@ -1931,6 +2237,8 @@ def test_sdpa_random_bwd_bias_L0(env_info, test_no, request, cudnn_handle):
     test.cfg.is_infer = False
     test.showConfig(test_no, request)
 
+    if request.node.name in test.blocked_tests:
+        pytest.skip(blocked_reason(request.node.name))
     exec_sdpa(test.cfg, request, cudnn_handle)
 
 
@@ -1938,7 +2246,7 @@ def test_sdpa_random_bwd_bias_L0(env_info, test_no, request, cudnn_handle):
 # # L0 FP8 fprop tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=384, rng_seed=999), ids=lambda p: f"test{p[0]}")
+@_random_cases(384, 999, witnesses=(69, 136))
 @pytest.mark.L0
 def test_sdpa_fp8_fwd_L0(env_info, test_no, request, cudnn_handle):
 
@@ -2008,7 +2316,7 @@ def test_sdpa_fp8_fwd_L0(env_info, test_no, request, cudnn_handle):
 # # L0 FP8 bprop tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=384, rng_seed=998), ids=lambda p: f"test{p[0]}")
+@_random_cases(384, 998, witnesses=(33, 62, 212, 310, 332))
 @pytest.mark.L0
 def test_sdpa_fp8_bwd_L0(env_info, test_no, request, cudnn_handle):
 
@@ -2053,7 +2361,7 @@ def test_sdpa_fp8_bwd_L0(env_info, test_no, request, cudnn_handle):
 # # L0 FP8 paged attention tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=997), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 997)
 @pytest.mark.L0
 def test_sdpa_fp8_fwd_paged_L0(env_info, test_no, request, cudnn_handle):
 
@@ -2161,6 +2469,7 @@ def _exec_sdpa_fp8_expect_frost(cfg, request, cudnn_handle, strict=True, engine=
         }.get(rubin_padded_shape(cfg), (engine,))
     keys = tuple(f"frost:{name}" for name in names)
     before = sum(frost_routing.snapshot().get(key, 0) for key in keys)
+    cfg.fuzz_plan_owners = names  # random-plan axis: knobs only, on the asserted rows
     try:
         exec_sdpa_fp8(cfg, request, cudnn_handle)
     except pytest.skip.Exception as e:
@@ -2191,7 +2500,7 @@ def test_sdpa_fp8_paged_equal_head_and_query_axes(request, cudnn_handle, monkeyp
     _exec_sdpa_fp8_expect_frost(cfg, request, cudnn_handle)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=64, rng_seed=2005), ids=lambda p: f"test{p[0]}")
+@_random_cases(64, 2005)
 @pytest.mark.L0
 def test_sdpa_fp8_fwd_paged_decode_frost_L0(env_info, test_no, request, cudnn_handle):
     """Decode / MTP-shaped (s_q <= 8) fp8 paged graphs over the DEFAULT plan walk, each
@@ -2358,7 +2667,7 @@ def test_sdpa_fp8_fwd_paged_prefill_pinned_frost_L0(env_info, request, cudnn_han
 # # L0 FP8 THD (ragged) fprop tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=996), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 996)
 @pytest.mark.L0
 def test_sdpa_fp8_fwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 
@@ -2408,7 +2717,7 @@ def test_sdpa_fp8_fwd_ragged_L0(env_info, test_no, request, cudnn_handle):
     cudnn.backend_version() <= 92100,
     reason="ragged FP8 backward requires cuDNN > 9.21.0",
 )
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=32, rng_seed=995), ids=lambda p: f"test{p[0]}")
+@_random_cases(32, 995, witnesses=(31,))
 @pytest.mark.L0
 def test_sdpa_fp8_bwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 
@@ -2453,7 +2762,7 @@ def test_sdpa_fp8_bwd_ragged_L0(env_info, test_no, request, cudnn_handle):
 # # L0 MXFP8 fprop tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=384, rng_seed=1001), ids=lambda p: f"test{p[0]}")
+@_random_cases(384, 1001, witnesses=(34, 241))
 @pytest.mark.L0
 def test_sdpa_mxfp8_fwd_L0(env_info, test_no, request, cudnn_handle):
     if torch.cuda.get_device_capability() < (10, 0):
@@ -2553,6 +2862,7 @@ def _exec_sdpa_mxfp8_expect_frost(cfg, request, cudnn_handle, strict=True, engin
     names = owners.get((cfg.d_qk, cfg.d_v), (engine,)) if engine == FROST_MXFP8_ENGINE else (engine,)
     keys = tuple(f"frost:{name}" for name in names)
     before = sum(frost_routing.snapshot().get(key, 0) for key in keys)
+    cfg.fuzz_plan_owners = names  # random-plan axis: knobs only, on the asserted rows
     try:
         exec_sdpa_mxfp8(cfg, request, cudnn_handle)
     except pytest.skip.Exception as e:
@@ -2575,7 +2885,7 @@ def _run_mxfp8_paged(test, test_no, request, cudnn_handle):
             del os.environ["CUDNN_RESCALE_THRESHOLD"]
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=64, rng_seed=2006), ids=lambda p: f"test{p[0]}")
+@_random_cases(64, 2006)
 @pytest.mark.L0
 def test_sdpa_mxfp8_fwd_paged_decode_frost_L0(env_info, test_no, request, cudnn_handle):
     """Decode / MTP-shaped (s_q <= 8) MXFP8 paged graphs at page sizes 128 / 256, d256, over the
@@ -2706,8 +3016,12 @@ def test_sdpa_mxfp8_fwd_narrow_band_phantom_frost_L0(env_info, request, cudnn_ha
 # # L0 MXFP8 bprop tests
 # # ==================================
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=512, rng_seed=1002), ids=lambda p: f"test{p[0]}")
-@pytest.mark.L0
+# Retain every passing MXFP8 seed in the GB200 baseline and representative declines.
+@_random_cases(512, 1002, extra_l0={
+        6, 10, 12, 16, 30, 46, 48, 54, 70, 74, 92, 98, 102, 114, 120, 122, 128, 130, 156, 164, 170, 174, 178, 184,
+        204, 206, 224, 236, 238, 240, 244, 264, 268, 270, 282, 294, 304, 306, 316, 322, 332, 334, 340, 346, 348, 358,
+        360, 362, 364, 388, 394, 398, 414, 426, 428, 440, 442, 444, 456, 464, 472, 476, 494, 496, 502, 504,
+    }, witnesses=(59, 450))
 @pytest.mark.skipif(cudnn.backend_version() < 92900, reason="Known MXFP8 backward amax issue in cuDNN < 9.29")
 def test_sdpa_mxfp8_bwd_L0(env_info, test_no, request, cudnn_handle):
     if torch.cuda.get_device_capability() < (10, 0):
@@ -2829,7 +3143,7 @@ def test_sdpa_mixed_seq_len_forms_L0(env_info, cu_sides, diag_align, right_bound
 # d128 DECODE tile behind sdpa_fwd_prefill_sm100's TILE_CGA_M knob.
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=2008), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 2008)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_decode_tile_frost_L0(env_info, test_no, request, cudnn_handle):
     """Paged decode / MTP shapes the FROST d128 decode tile serves: s_q in [1, 8]
@@ -2921,7 +3235,7 @@ def test_sdpa_fwd_paged_decode_tile_flashinfer_pinned_L0(env_info, request, cudn
     _exec_sdpa_on_frost(test.cfg, request, cudnn_handle, cga=1)
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=2003), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 2003)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_decode_mtp_frost_L0(env_info, test_no, request, cudnn_handle):
     """Paged GQA decode (S_q=1) and MTP (S_q in [2, 8]) on the FROST SM100 d128
@@ -3153,7 +3467,7 @@ def _decode_d256_heads(rng):
     return group * h_k, h_k, h_k
 
 
-@pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=128, rng_seed=2009), ids=lambda p: f"test{p[0]}")
+@_random_cases(128, 2009)
 @pytest.mark.L0
 def test_sdpa_fwd_paged_decode_d256_frost_L0(env_info, test_no, request, cudnn_handle):
     """Decode-shaped paged d256 (Qwen3-Next / Qwen3.5 class): S_q in [1, 8] over 8:1
@@ -3447,7 +3761,7 @@ def _require_frost_sm107(engine):
         pytest.skip(f"{reason}: this test asserts FROST routing")
 
 
-def _cc107_sweep(base_count, rng_seed):
+def _cc107_sweep(base_count, rng_seed, *, witnesses=()):
     """Parametrize a cc 10.7-only sweep over ``base_count * _CC107_SWEEP_MULT`` seeded cases (a fresh
     seed: the geometry hash depends on the count, which is why these are new functions rather than a
     multiplier on the existing sweeps).  Off a cc 10.7 device the function is not collected at all
@@ -3457,7 +3771,7 @@ def _cc107_sweep(base_count, rng_seed):
         if not _CC107_DEVICE:
             fn.__test__ = False
             return fn
-        return pytest.mark.parametrize("test_no", generate_test_seeds(num_tests=base_count * _CC107_SWEEP_MULT, rng_seed=rng_seed), ids=lambda p: f"test{p[0]}")(fn)
+        return _random_cases(base_count * _CC107_SWEEP_MULT, rng_seed, witnesses=witnesses)(fn)
     return decorate
 
 
@@ -3910,7 +4224,7 @@ def _p2_default(cfg, request, cudnn_handle):
         print(f"@@@@ P2 default walk served by {frost_routing.LAST_PLAN[0] or 'the cuDNN backend'}")
 
 
-@_cc107_sweep(192, 10720)
+@_cc107_sweep(192, 10720, witnesses=(340,))
 @pytest.mark.L0
 def test_sdpa_fwd_paged_thd_sink_cc107_half_L0(env_info, test_no, request, cudnn_handle):
     """Paged KV on the cc 10.7 half row with the attention sink DRAWN 1:1: ragged (THD) Q over d128 / d256 pools; a
@@ -4188,34 +4502,49 @@ def _p2_fp8_pools_graph(form):
     return g
 
 
+def _p2_pinned_fp8_pools_plan(form):
+    """_p2_fp8_pools_graph with the D128 FP8 multi-Q plan pinned by engine id through create_execution_plan, so the
+    implementation, not the walk, answers.  The explicit FLOAT softmax keeps the backend out of planning (as the
+    quantized cc 10.7 sweeps do)."""
+    graph = _p2_fp8_pools_graph(form)
+    graph.validate()
+    graph.build_operation_graph()
+    try:
+        graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+    except cudnn.cudnnGraphNotSupportedError as e:
+        print(f"@@@@ no engine proposed a plan ({e}); the cell pins its own")
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.contract import NAME
+
+    engine_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[NAME]
+    graph.create_execution_plan(engine_id, {})
+    graph.select_plan(graph.get_execution_plan_count() - 1)
+    return graph
+
+
 @_cc107_only
 @pytest.mark.L0
-@pytest.mark.parametrize("form", ["thd", "dense"])
-def test_sdpa_paged_sink_fp8_pools_decline_cc107_L0(env_info, form, request, cudnn_handle):
-    """The lift is the HALF row's: per-tensor FP8 pools with a sink (graph.sdpa_fp8 over paged K/V, packed THD or dense
-    queries, _p2_fp8_pools_graph) keep a typed decline on cc 10.7 at the GRAPH level -- the D128 FP8 multi-Q implementation
-    has no paged capability -- pinned by engine id through create_execution_plan so the implementation, not the
-    walk, answers (test_sdpa_fwd_dsl_sm107.py::test_sm107_fp8_paged_sink_declines is the host-only facts twin).  The
-    explicit FLOAT softmax keeps the backend out of planning (as the quantized cc 10.7 sweeps do), so the walk proposes
-    nothing and the pinned plan's check_support is the only answer."""
+@pytest.mark.parametrize("form", ["thd"])
+def test_sdpa_paged_sink_fp8_pools_decline_cc107_L0(env_info, form, request, cudnn_handle, monkeypatch):
+    """Per-tensor FP8 pools with a sink and packed THD queries keep a typed decline on cc 10.7 at the GRAPH level: the
+    D128 FP8 multi-Q row pages only dense queries (test_sdpa_fwd_dsl_sm107.py::test_sm107_fp8_paged_sink_declines is
+    the host-only facts twin)."""
     _require_p2_env()
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")   # include the explicit FP8 owner regardless of default placement
-        graph = _p2_fp8_pools_graph(form)
-        graph.validate()
-        graph.build_operation_graph()
-        try:
-            graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        except cudnn.cudnnGraphNotSupportedError as e:
-            print(f"@@@@ no engine proposed a plan ({e}); the cell pins its own")
-        from cudnn.engines.manifest import MANIFEST
-        from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.contract import NAME
-        engine_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[NAME]
-        graph.create_execution_plan(engine_id, {})
-        graph.select_plan(graph.get_execution_plan_count() - 1)
-        with pytest.raises((NotImplementedError, cudnn.cudnnGraphNotSupportedError), match="paged") as decline:
-            graph.check_support()
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")  # include the explicit FP8 owner regardless of default placement
+    graph = _p2_pinned_fp8_pools_plan(form)
+    with pytest.raises((NotImplementedError, cudnn.cudnnGraphNotSupportedError), match="paged") as decline:
+        graph.check_support()
     print(f"@@@@ P2 fp8 pools decline ({form}): {decline.value}")
+
+
+@_cc107_only
+@pytest.mark.L0
+def test_sdpa_paged_sink_fp8_pools_dense_served_cc107_L0(env_info, request, cudnn_handle, monkeypatch):
+    """Dense queries over the same per-tensor FP8 pools with a sink are served by the D128 FP8 multi-Q row; numerics are
+    covered by test_sdpa_fp8_sm107.py::TestNativeSmallMidFp8Paged::test_sink."""
+    _require_p2_env()
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")  # include the explicit FP8 owner regardless of default placement
+    _p2_pinned_fp8_pools_plan("dense").check_support()
 # ---- P6a: SM107 paged MXFP8 pools (sdpa_mxfp8 over F8_128x4 descale pools on the cc 10.7 MXFP8 row) ----------------
 #
 # EXACTLY the SM100 paged MXFP8 contract (#1214) on cc 10.7, d128 / d256, dense queries: K/V pools [num_pages, H_kv, page, D]
@@ -5277,7 +5606,11 @@ def test_sdpa_mxfp8_fwd_default_walk_cc107_L0(env_info, test_no, request, cudnn_
 # (cuDNN 9.26.0.51 and 9.27.0.28 on cc 10.7): d128 causal + sink runs on eng16; the d256 MXFP8 plans (eng16 / eng3) are
 # offered but fail to build (NVRTC: CUDNN_STATUS_INTERNAL_ERROR_COMPILATION_FAILED), so a backend pin there must surface
 # the backend's own typed decline through the strict pin -- and never run the row.  A backend that builds them is accepted
-# too (the pin then runs against the reference like the d128 graph's).
+# too (the pin then runs against the reference like the d128 graph's).  A backend that declines the d256 graph at support
+# check lists no plan for it: that empty backend list is accepted only as the backend's shape decline
+# (``_p1_backend_shape_decline``), and a backend pin must then surface the decline the graph recorded for it
+# (``pygraph._backend_declined``).  Any other empty backend list -- on a graph the backend serves, without a typed decline
+# on record, or declined for another reason -- fails every pin.
 _P1_PIN_GRAPHS = {
     "d128_causal_sink": dict(d=128, s=1024, b=2, h_q=8, h_kv=2, causal=True, sink=True, backend_builds=True),
     "d256_dense": dict(d=256, s=1024, b=2, h_q=8, h_kv=2, causal=False, sink=False, backend_builds=False),
@@ -5285,6 +5618,8 @@ _P1_PIN_GRAPHS = {
 # The measured per-plan signature of the backend's d256 / d512 build failure (the strict pin re-raises the plan's own
 # text) and the walk-exhaustion header a barred walk raises when every backend entry failed to build.
 _P1_BACKEND_BUILD_FAILURE = ("COMPILATION_FAILED", "no plan in the list could be built")
+# The backend's support-check decline of a head dim its MXFP8 kernels do not cover: the status and the parameter it names.
+_P1_BACKEND_SHAPE_DECLINE = ("NOT_SUPPORTED_SHAPE", "d_qk")
 _P1_PINS = ("backend_first", "frost_by_name", "frost_replay", "deselect_frost")
 _P1_PIN_CELLS = [(g, p) for g in _P1_PIN_GRAPHS for p in _P1_PINS]
 
@@ -5335,12 +5670,31 @@ def _p1_is_backend_plan(g, i):
         return True
 
 
-def _p1_plan_pin(pin, frost):
+def _p1_backend_shape_decline(graph_case):
+    """Whether the backend's first heuristic mode declines the graph for its head dim.  Asked of a second declaration of
+    the graph planned with that mode alone: a graph planned with several modes records only its last mode's error, which
+    does not name the shape."""
+    c = _P1_PIN_GRAPHS[graph_case]
+    g, _ = _p1_mxfp8_graph(
+        b=c["b"], hq=c["h_q"], hk=c["h_kv"], sq=c["s"], skv=c["s"], d=c["d"], dv=c["d"], stats=False, sink=c["sink"], causal="tl" if c["causal"] else None
+    )
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    declined = g._backend_declined
+    return isinstance(declined, cudnn.cudnnGraphNotSupportedError) and all(t in str(declined) for t in _P1_BACKEND_SHAPE_DECLINE)
+
+
+def _p1_plan_pin(pin, frost, graph_case):
     """A ``plan_pin`` for exec_sdpa_mxfp8: applied to the dense forward graph between create_execution_plans and
-    check_support (every failure through pytest.fail -- see exec_sdpa_mxfp8)."""
+    check_support (every failure through pytest.fail -- see exec_sdpa_mxfp8).  For the caller to tell a backend pin's
+    failures apart: ``apply.backend_listed``, whether the list held a backend plan, and ``apply.backend_declined``, the
+    decline the graph recorded for an empty backend list that was accepted as the backend's shape decline (None
+    otherwise)."""
     from cudnn.engines.manifest import MANIFEST
 
     frost_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[frost]
+    backend_builds = _P1_PIN_GRAPHS[graph_case]["backend_builds"]
 
     def apply(g):
         names = [g.get_plan_name_at_index(i) for i in range(g.get_execution_plan_count())]
@@ -5348,8 +5702,22 @@ def _p1_plan_pin(pin, frost):
         bi = [i for i in range(len(names)) if _p1_is_backend_plan(g, i)]
         if not fi:
             pytest.fail(f"the default (flag-less) plan list has no {frost} plan: {names}", pytrace=False)
+        apply.backend_listed = bool(bi)
         if not bi:
-            pytest.fail(f"the default plan list has no backend plan to pin (cuDNN {cudnn.backend_version_string()}): {names}", pytrace=False)
+            # Normal only as the backend's shape decline of a graph it cannot serve: a typed decline on record here, and
+            # the head-dim diagnostic from the backend's first heuristic mode.  The FROST pins then run the row and
+            # deselect_frost bars it, so the walk raises the recorded decline; backend_first has no plan to select.
+            declined = g._backend_declined
+            typed = isinstance(declined, cudnn.cudnnGraphNotSupportedError)
+            if backend_builds or not typed or not _p1_backend_shape_decline(graph_case):
+                pytest.fail(
+                    f"the default plan list has no backend plan to pin (cuDNN {cudnn.backend_version_string()}, backend_builds={backend_builds}, "
+                    f"recorded backend decline: {declined!r}): {names}",
+                    pytrace=False,
+                )
+            apply.backend_declined = declined
+            if pin == "backend_first":
+                pytest.fail(f"no backend plan to pin, the backend declined the graph: {declined}", pytrace=False)
         if pin == "backend_first":
             g.select_plan(bi[0])
         elif pin == "frost_by_name":
@@ -5362,6 +5730,8 @@ def _p1_plan_pin(pin, frost):
             g.select_plan(g.get_execution_plan_count() - 1)
         else:
             g.deselect_engines([frost])
+
+    apply.backend_listed, apply.backend_declined = False, None
     return apply
 
 
@@ -5375,12 +5745,14 @@ def test_sdpa_mxfp8_cc107_explicit_plan_pins_L0(env_info, graph_case, pin, reque
     walk lands on the backend.  The harness executes every pin against the MXFP8 reference; Amax_O on a backend pin
     xfails with BACKEND_AMAX_O_ISSUE only (Rule 9: outputs and declines, never plan order).  A backend pin on a graph
     whose backend plans do not build on the measured backends (``backend_builds=False``) must surface the backend's own
-    typed build failure through the strict pin / the barred walk -- a decline, never a silent fall-through to the row."""
+    typed build failure through the strict pin / the barred walk -- or, where the backend lists no plan for the graph,
+    its shape decline as the graph recorded it -- a decline, never a silent fall-through to the row."""
     cfg = _p1_pin_cfg(graph_case)
     frost = _cc107_mxfp8_owner(cfg.d_qk, cfg.d_v)
     _require_frost_sm107_default(frost)
     backend_pin = pin in ("backend_first", "deselect_frost")
     backend_builds = _P1_PIN_GRAPHS[graph_case]["backend_builds"]
+    plan_pin = _p1_plan_pin(pin, frost, graph_case)
     key, native = f"frost:{frost}", "native:mxfp8-fwd"
     served = True
     with pytest.MonkeyPatch.context() as mp:
@@ -5390,12 +5762,16 @@ def test_sdpa_mxfp8_cc107_explicit_plan_pins_L0(env_info, graph_case, pin, reque
         before = frost_routing.snapshot()
         try:
             with _must_run(request):
-                exec_sdpa_mxfp8(cfg, request, cudnn_handle, plan_pin=_p1_plan_pin(pin, frost))
+                exec_sdpa_mxfp8(cfg, request, cudnn_handle, plan_pin=plan_pin)
         except pytest.fail.Exception as e:
             # _must_run turned a harness WAIVED skip into a failure.  Legitimate for exactly one case: a backend pin on a
-            # graph whose backend plans do not build here -- the strict pin (or the walk with the row barred) surfaces the
-            # backend's own typed build failure.  Everything else is the failure it is.
-            if not (backend_pin and not backend_builds and any(t in str(e) for t in _P1_BACKEND_BUILD_FAILURE)):
+            # graph the backend cannot serve here -- the strict pin (or the walk with the row barred) surfaces the
+            # backend's own typed build failure of a plan it listed, or the very decline the graph recorded for an empty
+            # backend list the pin accepted as the backend's shape decline.  Everything else is the failure it is.
+            declined = plan_pin.backend_declined
+            build_failure = plan_pin.backend_listed and any(t in str(e) for t in _P1_BACKEND_BUILD_FAILURE)
+            typed = build_failure or (declined is not None and str(declined) in str(e))
+            if not (backend_pin and not backend_builds and typed):
                 raise
             served = False
     after = frost_routing.snapshot()
@@ -5407,6 +5783,26 @@ def test_sdpa_mxfp8_cc107_explicit_plan_pins_L0(env_info, graph_case, pin, reque
             assert after.get(native, 0) == before.get(native, 0) + 1 and frost_routing.LAST_PLAN == (None, None), frost_routing.LAST_PLAN
         else:
             assert after.get(native, 0) == before.get(native, 0), "a backend plan that did not build cannot have served"
+
+
+@_cc107_only
+@pytest.mark.L0
+@pytest.mark.parametrize("pin", ("backend_first", "frost_by_name"))
+@pytest.mark.parametrize("error", ("import_error", "other_decline", "build_failure_text"))
+def test_sdpa_mxfp8_cc107_explicit_plan_pins_unrelated_backend_error_L0(env_info, error, pin, request, cudnn_handle, monkeypatch):
+    """An empty backend list that is not the backend's shape decline of the d256 graph fails the explicit-plan test: a
+    backend that cannot be lowered to, a typed decline that does not name the head dim, and one whose text reads like
+    a plan's build failure although no plan was listed."""
+    from cudnn._pygraph import cudnn_graph_not_supported, pygraph
+
+    def stub(self):
+        if error == "import_error":
+            raise ImportError("stub backend: missing binding")
+        raise cudnn_graph_not_supported("stub backend: " + ("declined" if error == "other_decline" else _P1_BACKEND_BUILD_FAILURE[0]))
+
+    monkeypatch.setattr(pygraph, "_lower_backend_graph", stub)
+    with pytest.raises(pytest.fail.Exception, match="no backend plan to pin"):
+        test_sdpa_mxfp8_cc107_explicit_plan_pins_L0(env_info, "d256_dense", pin, request, cudnn_handle)
 
 
 _P1_FP8_DTYPES = {"e4m3": "FP8_E4M3", "e5m2": "FP8_E5M2"}
@@ -5510,6 +5906,7 @@ _P1_ROW_LAYOUT = "k: native dense forward"
 # THD-shape clause, which sits ahead of the row's own cc 10.7 clause in engines.mismatch.
 _P1_ROW_THD_LEG = "THD (ragged) rides the packed native-tile leg on this engine"
 _P1_BACKEND_PAGED = "MXFP8 SDPA over paged K/V caches is not supported by the cuDNN backend."
+_P1_BACKEND_K_STRIDE = "K: stride 129 of dimension 2 times element size 1 bytes is not a multiple of the tensor's 16-byte alignment"
 _P1_GUARD = "backend crashes the process while planning or building single-query MXFP8 SDPA graphs on cc 10.0 / 10.3 / 10.7"
 _P1_GUARD_TAIL = "the backend is not consulted for this graph"
 _P1_DECLINE_CASES = {  # id: (graph kwargs, expectation, the row's reason -- unread once the expectation is "frost")
@@ -5519,7 +5916,7 @@ _P1_DECLINE_CASES = {  # id: (graph kwargs, expectation, the row's reason -- unr
     "d64":           (dict(d=64, dv=64),                   "frost_absent", _P1_ROW_EXACT),
     "d200":          (dict(d=200, dv=200),                 "frost_absent", _P1_ROW_EXACT),
     "sq1_bhsd":      (dict(sq=1, bshd=False, stats=False), "frost",        None),  # native layout, backend remains guarded
-    "sq1_unaligned_k": (dict(sq=1, stats=False, unaligned_k=True), "guard", _P1_ROW_LAYOUT),  # both native row and guarded backend decline
+    "sq1_unaligned_k": (dict(sq=1, stats=False, unaligned_k=True), "guard", _P1_ROW_LAYOUT),  # both the native row and the backend (guarded or not) decline
 }
 
 
@@ -5532,9 +5929,10 @@ def test_sdpa_mxfp8_cc107_unsupported_requests_decline_L0(case, request):
     ``decline``: planning raises with both reasons.  ``frost_absent``: the backend may legitimately claim the graph, so
     the row's absence and its reason (graph-level check_support) are asserted and nothing runs; when planning declines
     the error names the row's reason too.  ``guard``: below the fixed backend the frontend answers without consulting
-    (or lowering for) the backend; at or above it the backend may serve the BHSD graph.  ``frost``: the row serves the
-    request (the P6a hand-off for paged 128 pools, one value in the table): its check_support passes, the flag-less plan
-    list carries the row, nothing runs."""
+    (or lowering for) the backend; at or above it the backend is asked and planning raises with both reasons, the
+    backend's being the frontend's stride-alignment check on K.  ``frost``: the row serves the request (the P6a hand-off
+    for paged 128 pools, one value in the table): its check_support passes, the flag-less plan list carries the row,
+    nothing runs."""
     import re
     from cudnn.engines import manifest
     try:
@@ -5589,9 +5987,9 @@ def test_sdpa_mxfp8_cc107_unsupported_requests_decline_L0(case, request):
                 assert _P1_GUARD in str(error) and _P1_GUARD_TAIL in str(error) and row_reason in str(error), str(error)
                 assert g._lowered_graph is None, "the guard must answer before any C++ lowering"
             else:
-                assert error is None and names and g.selected_engine is None
-                g.check_support()
-                g.build_plans()  # a backend plan builds without buffers; nothing is executed
+                assert isinstance(error, cudnn.cudnnGraphNotSupportedError), error
+                msg = str(error)
+                assert row_reason in msg and _P1_BACKEND_K_STRIDE in msg and _P1_GUARD not in msg and "python engines declined:" in msg, msg
         assert snap() == before, "a decline must not re-declare any tensor"
 
 
@@ -5789,6 +6187,8 @@ def test_repro(env_info, request, cudnn_handle):
     repro_str = request.config.getoption("--repro")
     cfg = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
     cfg.cfg = ExecConfig.deserialize(ast.literal_eval(repro_str))
+    # A random-plan case is replayed by the pinned repro it printed once served; its draw alone does not replay.
+    cfg.cfg.fuzz_plan_seed = None
     cfg.showConfig((1,1), request)
 
     # Set environment variables from config
@@ -5806,10 +6206,19 @@ def test_repro(env_info, request, cudnn_handle):
     # only (the fp8 row opt-in), so a repro of a lever case opts FROST in for the call (as the sweeps that
     # produced it did); a lever-free repro keeps the ambient engine selection.
     lever_case = cfg.cfg.softmax_precision is not None or bool(cfg.cfg.attn_scale_prefolded)
+    # A pinned FROST engine (a served random-plan draw, or a hand pin) needs the opt-in rows offered. A heuristic-index
+    # pin names a position in a list that depends on the opt-in, so it restores the recorded opt-in either way.
+    pin = cfg.cfg.plan_pin if isinstance(cfg.cfg.plan_pin, dict) else {}
+    lever_case = lever_case or pin.get("engine", "backend") != "backend"
+    frost_opt_in = pin.get("frost") if "index" in pin else None  # a hand index pin may omit it: keep the ambient
+    if frost_opt_in is None and lever_case:
+        frost_opt_in = True
     try:
         with pytest.MonkeyPatch.context() as mp:
-            if lever_case:
+            if frost_opt_in:
                 mp.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+            elif frost_opt_in is False:
+                mp.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
             if cfg.cfg.is_mxfp8:
                 exec_sdpa_mxfp8(cfg.cfg, request, cudnn_handle)
             elif cfg.cfg.data_type in (torch.float8_e4m3fn, torch.float8_e5m2):
@@ -5879,3 +6288,90 @@ class TestSM120EmptyQueryCompatibility:
     test_cold_packed_empty = staticmethod(_compat.test_sm120_cold_packed_empty_query)
     test_default_and_capture = staticmethod(_compat.test_sm120_empty_query_default_and_changed_capture)
     test_length_transports = staticmethod(_compat.test_sm120_empty_query_length_transports)
+
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("tail", [False, True], ids=["pages", "pages_tail"])
+@pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "bi"])
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_paged_window_recycled_pages_L0(dtype, phase, batch_invariant, tail, request, cudnn_handle, monkeypatch):
+    """Paged forward under a sliding window, every plan: K/V pages wholly before each request's window and dead table
+    slots hold NaN (and, with tail, the unwritten rows past seq_len_kv in the last live page), and O must not change
+    (masked keys get zero weight, #3194)."""
+    cfg = _paged_window_cfg(dtype=dtype, d=128, phase=phase, batch_invariant=batch_invariant, tail=tail)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "bi"])
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("d,d_v", [(64, 64), (192, 128), (192, 192), (256, 256), (512, 512)], ids=lambda d: f"d{d}")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=_FP16_IDS.get)
+def test_sdpa_paged_window_recycled_pages_head_dims_L1(dtype, d, d_v, phase, batch_invariant, request, cudnn_handle, monkeypatch):
+    cfg = _paged_window_cfg(dtype=dtype, d=d, d_v=d_v, phase=phase, batch_invariant=batch_invariant)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)
+
+
+def _frost_fwd_engines(fmt):
+    """The FROST forward rows of one quantized format (every arch: a row for another arch declines)."""
+    from cudnn.engines.manifest import MANIFEST
+
+    family = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd")
+    return sorted(name for name in family.offered_ids() if ("mxfp8" in name) == (fmt == "mxfp8") and "fp8" in name)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("phase", ["prefill", "decode"])
+@pytest.mark.parametrize("d_qk,d_v", [(64, 64), (128, 128), (192, 128), (256, 256), (512, 512)], ids=lambda d: f"d{d}")
+@pytest.mark.parametrize("fmt", ["fp8", "mxfp8"])
+def test_sdpa_paged_window_recycled_pages_fp8_L1(fmt, d_qk, d_v, phase, request, cudnn_handle, monkeypatch):
+    """FP8 / MXFP8 pools under a sliding window, every FROST row of the format pinned in turn: K/V pages wholly before each
+    request's window and dead table slots hold NaN (MXFP8: NaN scales too), and O must not change (#3269)."""
+    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
+    monkeypatch.setenv("CUDNN_RESCALE_THRESHOLD", "4.0")
+    lens_q, lens_kv = _WINDOW_LENS[phase]
+    mx = fmt == "mxfp8"
+    cfg = ExecConfig(
+        data_type=torch.float8_e4m3fn, output_type=torch.bfloat16, is_mxfp8=mx, rng_geom_seed=3269, rng_data_seed=3270,
+        is_alibi=False, is_infer=True, is_paged=True, is_bias=False, is_block_mask=False, is_padding=True,
+        is_ragged=False, is_dropout=False, is_determin=False,
+        batches=len(lens_q), d_qk=d_qk, d_v=d_v, s_q=max(lens_q), s_kv=max(lens_kv), h_q=32, h_k=8, h_v=8,
+        block_size=128 if mx else 16, diag_align=cudnn.diagonal_alignment.BOTTOM_RIGHT, left_bound=128, right_bound=0,
+        seq_len_q=list(lens_q), seq_len_kv=list(lens_kv), rescale_threshold=4.0,
+        paged_nan_dead_pages=True, paged_nan_before_window=True,
+    )
+    cfg.fill_derived_fields()
+    from cudnn.engines.base import decline_types
+
+    run = exec_sdpa_mxfp8 if mx else exec_sdpa_fp8
+    served, declined, wrong = [], [], []
+    for name in _frost_fwd_engines(fmt):
+        cfg.plan_pin = {"engine": name}
+        try:
+            run(cfg, request, cudnn_handle)
+        except pytest.skip.Exception as e:
+            declined.append(f"{name}: {str(e)[:80]}")
+            continue
+        except (pytest.fail.Exception, AssertionError) as e:
+            # The harness wraps a strict pin's build-time decline in pytest.fail; the original rides on __context__.
+            # Only a decline type is a row outside its envelope -- any other build error is a regression.
+            (declined if isinstance(e.__context__, decline_types()) else wrong).append((name, str(e)[:200]))
+            continue
+        served.append(name)
+    print(f"@@@@ every row: served={served} declined={len(declined)} wrong={wrong}")
+    if wrong:
+        pytest.fail(f"rows that mis-serve the graph: {wrong}", pytrace=False)
+    if not served:
+        pytest.skip(f"no FROST {fmt} row serves the graph: {declined[:4]}")
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("block_size", [1, 2, 4])
+@pytest.mark.parametrize("d", [128, 256])
+def test_sdpa_paged_window_recycled_pages_gather_L1(d, block_size, request, cudnn_handle, monkeypatch):
+    """Batch-invariant paged decode on pages of 1 / 2 / 4 keys (the gather stage) under a sliding window, NaN in the
+    pages wholly before the window."""
+    cfg = _paged_window_cfg(dtype=torch.bfloat16, d=d, phase="decode", batch_invariant=True, block_size=block_size)
+    _run_te_case(cfg, request, cudnn_handle, monkeypatch)

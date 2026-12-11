@@ -16,10 +16,11 @@ from cudnn.frost.tile_dsl.handles import GmemTileTma
 from cudnn.frost.tile_dsl.mma import mma_ss
 from cudnn.frost.tile_dsl.pointwise import abs_max_tree, amax_to_ue8m0_rp, exp2_emul_pair, ffma2, fmax_f32, fmul2, fp32_to_fp16, opaque_f32_zero
 from cudnn.frost.tile_dsl.scheduler import Sched, read_clc_payload
-from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
+from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait, tma_tensormap_acquire
 
 from cudnn.sdpa.bwd.kernels.sm100.fp8_pair.config_dq import make_config
-from cudnn.sdpa.bwd.kernels.sm100.fp8_pair.dkdv import _commit, _credit, _decode_flat, _mma_desc, _service_regs, _wait, _wait_tcgen
+from cudnn.sdpa.bwd.kernels.sm100.fp8_pair.dkdv import Thd, _commit, _credit, _decode_flat, _mma_desc, _service_regs, _seq, _src, _wait, _wait_tcgen
+from cudnn.sdpa.bwd.kernels.sm100._d128_thd_chain import MAP_DO_THD, MAP_DQ_THD, MAP_K_THD, MAP_Q_THD, MAP_V_THD, _map_ptr, delta_row, stats_row
 from cudnn.sdpa.bwd.kernels.sm100._fp8_common import (
     FP8,
     HALF_DTYPES,
@@ -93,12 +94,17 @@ def _bars(slab):
 
 
 @cute.jit
-def _next_tile(sched, bars, state, nheads, nq, causal: cutlass.Constexpr[bool], swizzle: cutlass.Constexpr[int], batch_heads: cutlass.Constexpr[int]):
+def _next_tile(sched, bars, state, nheads, nq, causal: cutlass.Constexpr[bool], swizzle: cutlass.Constexpr[int], batch_heads: cutlass.Constexpr[int], thd=None):
     _wait(bars.sched_full[state.idx], state.phase)
     x, yz, valid = read_clc_payload(sched, state.idx * 8, warp_broadcast=True)
-    if cutlass.const_expr(causal):
+    if cutlass.const_expr(causal and thd is None):
         block, head, batch = _decode_flat(x, nheads, nq, swizzle, batch_heads)
         qtile = nq - 1 - block
+    elif cutlass.const_expr(causal):
+        # THD causal: the 3D grid, heaviest query tile of the envelope first.
+        qtile = nq - 1 - x
+        head = yz & 0xFFFF
+        batch = (yz >> 16) & 0xFFFF
     else:
         qtile = x
         head = yz & 0xFFFF
@@ -118,15 +124,41 @@ def _kv_range(qtile, skv, causal: cutlass.Constexpr[bool]):
 
 
 @cute.jit
-def _row_stats(lse, delta, batch, head, q, sq, delta_scale, lse_shift):
+def _unit_range(qtile, sq, skv, causal: cutlass.Constexpr[bool], thd):
+    """``_kv_range`` plus the THD empty-unit flag.  The pipeline has no zero-tile path, so a THD query tile past its sequence
+    (or a sequence without keys) runs ONE forced tile whose loads are fully out of range of the clipped maps (zero fill) and
+    whose dQ is never stored."""
+    lo, hi = _kv_range(qtile, skv, causal)
+    empty = False
+    if cutlass.const_expr(thd is not None):
+        empty = (qtile * CFG.M >= sq) | (hi <= lo)
+        if empty:
+            lo = cutlass.Int32(0)
+            hi = cutlass.Int32(1)
+    return lo, hi, empty
+
+
+@cute.jit
+def _row_stats(lse, delta, batch, head, q, sq, delta_scale, lse_shift, thd=None, q_start=0):
     valid = q < sq
     clamped = cutlass.Int32(arith.select(valid.ir_value(), q.ir_value(), (sq - 1).ir_value()))
-    val = cutlass.Float32(lse[batch, head, clamped])
+    if cutlass.const_expr(thd is None):
+        val = cutlass.Float32(lse[batch, head, clamped])
+    else:
+        # An empty sequence reads nothing (its clamp would be row -1); its rows are masked below.
+        val = cutlass.Float32(0.0)
+        dval = cutlass.Float32(0.0)
+        if sq > 0:
+            val = stats_row(lse, thd.origins, thd.stats_origin, batch, q_start, head, clamped)
+            dval = delta_row(delta, head, q_start, clamped)
     stat = -cutlass.Float32(LOG2E) * val + lse_shift
     if val == cutlass.Float32(float("-inf")):
         stat = lse_shift
     stat = cutlass.Float32(arith.select(valid.ir_value(), stat.ir_value(), cutlass.Float32(float("-inf")).ir_value()))
-    dstat = -delta_scale * cutlass.Float32(delta[batch, head, clamped])
+    if cutlass.const_expr(thd is None):
+        dstat = -delta_scale * cutlass.Float32(delta[batch, head, clamped])
+    else:
+        dstat = -delta_scale * dval
     return stat, dstat
 
 
@@ -257,6 +289,7 @@ def _softmax_loop(
     swizzle: cutlass.Constexpr[int],
     scale,
     causal: cutlass.Constexpr[bool],
+    thd=None,
 ):
     nvvm.setmaxregister(CFG.SOFTMAX_REGS, nvvm.SetMaxRegisterAction.INCREASE)
     tid = cute.arch.thread_idx()[0]
@@ -285,24 +318,28 @@ def _softmax_loop(
     while valid != 0:
         _credit(bars.sched_empty[sched_state.idx])
         q = qtile * CFG.M + row
-        lo, hi = _kv_range(qtile, skv, causal)
-        stat, dstat = _row_stats(lse, delta, batch, head, q, sq, delta_scale, lse_shift)
+        if cutlass.const_expr(thd is None):
+            q_start, seq_q, seq_k = 0, sq, skv
+        else:
+            q_start, seq_q, seq_k = _seq(thd, batch)
+        lo, hi, empty = _unit_range(qtile, seq_q, seq_k, causal, thd)
+        stat, dstat = _row_stats(lse, delta, batch, head, q, seq_q, delta_scale, lse_shift, thd, q_start)
         edge = lo
         if cutlass.const_expr(WINDOW > 0):
             edge = cute.math.max(lo, cute.math.min(hi - 1, (qtile * CFG.M + CFG.M - WINDOW + CFG.N - 1) // CFG.N))
             for ktile in cutlass.range(lo, edge, 1, unroll=1):
                 phase, ring_idx, ring_phase, amax = _softmax_tile(
-                    slab, bars, tmem_base, q, group, skv, ktile, stat, dstat, s_scale, dp_scale, phase, ring_idx, ring_phase, amax, fold, False, False, True
+                    slab, bars, tmem_base, q, group, seq_k, ktile, stat, dstat, s_scale, dp_scale, phase, ring_idx, ring_phase, amax, fold, False, False, True
                 )
         for ktile in cutlass.range(edge, hi - 1, 1, unroll=1):
             phase, ring_idx, ring_phase, amax = _softmax_tile(
-                slab, bars, tmem_base, q, group, skv, ktile, stat, dstat, s_scale, dp_scale, phase, ring_idx, ring_phase, amax, fold, False, False
+                slab, bars, tmem_base, q, group, seq_k, ktile, stat, dstat, s_scale, dp_scale, phase, ring_idx, ring_phase, amax, fold, False, False
             )
         for ktile in cutlass.range(hi - 1, hi, 1, unroll=1):
             phase, ring_idx, ring_phase, amax = _softmax_tile(
-                slab, bars, tmem_base, q, group, skv, ktile, stat, dstat, s_scale, dp_scale, phase, ring_idx, ring_phase, amax, fold, causal, True, WINDOW > 0
+                slab, bars, tmem_base, q, group, seq_k, ktile, stat, dstat, s_scale, dp_scale, phase, ring_idx, ring_phase, amax, fold, causal, True, WINDOW > 0
             )
-        qtile, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, nheads, nq, causal, swizzle, batch_heads)
+        qtile, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, nheads, nq, causal, swizzle, batch_heads, thd)
     if cutlass.const_expr(fold):
         _fold_amax(amax * (cutlass.Float32(1.0) / scale_dp), amax_dp)
 
@@ -328,6 +365,7 @@ def _epilogue_loop(
     swizzle: cutlass.Constexpr[int],
     causal: cutlass.Constexpr[bool],
     grad_dtype: cutlass.Constexpr,
+    thd=None,
 ):
     nvvm.setmaxregister(CFG.EPILOGUE_REGS, nvvm.SetMaxRegisterAction.DECREASE)
     row = cute.arch.thread_idx()[0] % CFG.M
@@ -374,7 +412,7 @@ def _epilogue_loop(
                 _store_chunks(slab, CFG.OUT + (third % (2 if split else 3)) * CFG.M * CFG.SWIZZLE_BYTES, row, words, 0, 8)
         nvvm.fence_proxy("async.shared", space="cta")
         bars.out_full.arrive()
-        qtile, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, nheads, nq, causal, swizzle, batch_heads)
+        qtile, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, nheads, nq, causal, swizzle, batch_heads, thd)
     if cutlass.const_expr(fold):
         _fold_amax(amax, amax_dq)
 
@@ -415,6 +453,7 @@ def _mma_loop(
     batch_heads: cutlass.Constexpr[int],
     swizzle: cutlass.Constexpr[int],
     causal: cutlass.Constexpr[bool],
+    thd=None,
 ):
     score = _mma_desc(CFG.M, CFG.N, CFG.DQK, mx=MX, k_hw=CFG.K_HW)
     dpdesc = _mma_desc(CFG.M, CFG.N, CFG.DV, mx=MX, k_hw=CFG.K_HW)
@@ -438,7 +477,11 @@ def _mma_loop(
     valid = cutlass.Int32(1)
     while valid != 0:
         _credit(bars.sched_empty[sched_state.idx])
-        lo, hi = _kv_range(qtile, skv, causal)
+        if cutlass.const_expr(thd is None):
+            lo, hi = _kv_range(qtile, skv, causal)
+        else:
+            q_start, seq_q, seq_k = _seq(thd, batch)
+            lo, hi, empty = _unit_range(qtile, seq_q, seq_k, causal, thd)
         _wait_tcgen(bars.q_full, io_phase)
         _wait_tcgen(bars.do_full, io_phase)
         if cutlass.const_expr(MX):
@@ -554,7 +597,16 @@ def _mma_loop(
             v_state = v_next
             ring = advance(ring, CFG.DS_STAGES)
         _commit(bars.dq_done)
-        qtile, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, nheads, nq, causal, swizzle, batch_heads)
+        qtile, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, nheads, nq, causal, swizzle, batch_heads, thd)
+
+
+@cute.jit
+def _k_row(ktile, empty, k_oob, thd):
+    """K / V tile row; the THD forced empty unit's row is past its clipped maps (zero fill)."""
+    row = ktile * CFG.N
+    if cutlass.const_expr(thd is not None):
+        row = cutlass.Int32(arith.select(empty.ir_value(), k_oob.ir_value(), row.ir_value()))
+    return row
 
 
 @cute.jit
@@ -601,6 +653,7 @@ def _load_loop(
     swizzle: cutlass.Constexpr[int],
     causal: cutlass.Constexpr[bool],
     ratio: cutlass.Constexpr[int] = 1,
+    thd=None,
 ):
     k_state = PipelineState.start(phase=1)
     kt_state = PipelineState.start(phase=1)
@@ -612,16 +665,39 @@ def _load_loop(
     valid = cutlass.Int32(1)
     while valid != 0:
         _credit(bars.sched_empty[sched_state.idx])
-        lo, hi = _kv_range(qtile, skv, causal)
+        if cutlass.const_expr(thd is None):
+            lo, hi = _kv_range(qtile, skv, causal)
+            empty, k_oob = False, 0
+        else:
+            q_start, seq_q, seq_k = _seq(thd, batch)
+            lo, hi, empty = _unit_range(qtile, seq_q, seq_k, causal, thd)
+            # Out of range of every clipped map: an empty sequence's maps have extent 1, so row 0 would be live memory.
+            q_row = qtile * CFG.M + cutlass.Int32(arith.select((seq_q == 0).ir_value(), cutlass.Int32(1).ir_value(), cutlass.Int32(0).ir_value()))
+            k_oob = cute.math.max(seq_k, cutlass.Int32(1))
+            n_batch = thd.origins.shape[1]
+            for slot in cutlass.range_constexpr(4):
+                tma_tensormap_acquire(_map_ptr(thd.maps, batch, n_batch, (MAP_Q_THD, MAP_K_THD, MAP_V_THD, MAP_DO_THD)[slot]))
         plane = batch * (nheads // ratio) + head // ratio
         _wait(bars.q_empty, io_phase)
         bars.q_full.arrive(n_bytes=CFG.Q_TX, pred=nvvm.elect_sync())
-        tma_load_tile(_operand(slab, CFG.Q, FP8, CFG.M, CFG.DQK, swz=CFG.QK_SWZ), GmemTileTma(q_desc)(0, qtile * CFG.M, head, batch), bars.q_full.smem_ptr)
+        if cutlass.const_expr(thd is None):
+            q_row = qtile * CFG.M
+        tma_load_tile(
+            _operand(slab, CFG.Q, FP8, CFG.M, CFG.DQK, swz=CFG.QK_SWZ),
+            _src(q_desc, thd, batch, MAP_Q_THD, 0, q_row, head),
+            bars.q_full.smem_ptr,
+            acquire=thd is None,
+        )
         if cutlass.const_expr(MX):
             tma_load_tile(_sf_tile(slab, CFG.SF_Q, CFG.SF_QK_BYTES), GmemTileTma(sf_q_desc)(0, 0, qtile, head, batch), bars.q_full.smem_ptr)
         _wait(bars.do_empty, io_phase)
         bars.do_full.arrive(n_bytes=CFG.DO_TX, pred=nvvm.elect_sync())
-        tma_load_tile(_operand(slab, CFG.DO, FP8, CFG.M, CFG.DV, swz=CFG.V_SWZ), GmemTileTma(do_desc)(0, qtile * CFG.M, head, batch), bars.do_full.smem_ptr)
+        tma_load_tile(
+            _operand(slab, CFG.DO, FP8, CFG.M, CFG.DV, swz=CFG.V_SWZ),
+            _src(do_desc, thd, batch, MAP_DO_THD, 0, q_row, head),
+            bars.do_full.smem_ptr,
+            acquire=thd is None,
+        )
         if cutlass.const_expr(MX):
             tma_load_tile(_sf_tile(slab, CFG.SF_DO, CFG.SF_V_BYTES), GmemTileTma(sf_do_desc)(0, 0, qtile, head, batch), bars.do_full.smem_ptr)
         io_phase = io_phase ^ 1
@@ -632,8 +708,9 @@ def _load_loop(
             k_prev = k_state
             tma_load_tile(
                 _operand(slab, k_base, FP8, CFG.N, CFG.DQK, swz=CFG.QK_SWZ),
-                GmemTileTma(k_desc)(0, ktile * CFG.N, head // ratio, batch),
+                _src(k_desc, thd, batch, MAP_K_THD, 0, _k_row(ktile, empty, k_oob, thd), head // ratio),
                 bars.k_full[k_state.idx].smem_ptr,
+                acquire=thd is None,
             )
             if cutlass.const_expr(MX):
                 tma_load_tile(
@@ -646,8 +723,9 @@ def _load_loop(
             bars.v_full[v_state.idx].arrive(n_bytes=CFG.V_TX, pred=nvvm.elect_sync())
             tma_load_tile(
                 _operand(slab, CFG.V + v_state.idx * CFG.V_BYTES, FP8, CFG.N, CFG.DV, swz=CFG.V_SWZ),
-                GmemTileTma(v_desc)(0, ktile * CFG.N, head // ratio, batch),
+                _src(v_desc, thd, batch, MAP_V_THD, 0, _k_row(ktile, empty, k_oob, thd), head // ratio),
                 bars.v_full[v_state.idx].smem_ptr,
+                acquire=thd is None,
             )
             if cutlass.const_expr(MX):
                 tma_load_tile(
@@ -675,7 +753,7 @@ def _load_loop(
             if pending != 0:
                 _load_kt(slab, bars, kt_desc, sf_kt_desc, pk_idx, pk_phase, pktile, head // ratio, batch, plane)
             pending = cutlass.Int32(0)
-        qtile, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, nheads, nq, causal, swizzle, batch_heads)
+        qtile, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, nheads, nq, causal, swizzle, batch_heads, thd)
 
 
 @cute.jit
@@ -695,6 +773,7 @@ def _store_loop(
     swizzle: cutlass.Constexpr[int],
     causal: cutlass.Constexpr[bool],
     grad_dtype: cutlass.Constexpr,
+    thd=None,
 ):
     out_swz = CFG.QK_SWZ if cutlass.const_expr(grad_dtype == FP8) else CFG.SWIZZLE_BYTES
     split = cutlass.const_expr(OUT_SPLIT and grad_dtype != FP8)
@@ -713,12 +792,17 @@ def _store_loop(
             _wait(bars.out_full, full_phase)
             full_phase = full_phase ^ 1
             tma_store_tile(_operand(slab, CFG.OUT, grad_dtype, CFG.M, CFG.DQK - 128, swz=out_swz), GmemTileTma(dq_desc)(128, qtile * CFG.M, head, batch))
-        else:
+        elif cutlass.const_expr(thd is None):
             tma_store_tile(_operand(slab, CFG.OUT, grad_dtype, CFG.M, CFG.DQK, swz=out_swz), GmemTileTma(dq_desc)(0, qtile * CFG.M, head, batch))
+        else:
+            # A query tile past its sequence (the forced empty unit) stores nothing.
+            q_start, seq_q, seq_k = _seq(thd, batch)
+            if qtile * CFG.M < seq_q:
+                tma_store_tile(_operand(slab, CFG.OUT, grad_dtype, CFG.M, CFG.DQK, swz=out_swz), _src(dq_desc, thd, batch, MAP_DQ_THD, 0, qtile * CFG.M, head))
         tma_store_commit()
         tma_store_wait(0)
         bars.out_empty.arrive()
-        qtile, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, nheads, nq, causal, swizzle, batch_heads)
+        qtile, head, batch, valid, sched_state = _next_tile(sched, bars, sched_state, nheads, nq, causal, swizzle, batch_heads, thd)
 
 
 @cute.jit
@@ -772,13 +856,21 @@ def bprop_d192_dq_fp8_kernel(
     swizzle: cutlass.Constexpr[int],
     grad_dtype: cutlass.Constexpr,
     ratio: cutlass.Constexpr[int] = 1,
+    thd_maps: Optional[cute.Tensor] = None,
+    thd_meta: Optional[cute.Tensor] = None,
+    thd_origins: Optional[cute.Tensor] = None,
+    stats_origin: cutlass.Constexpr[int] = -1,
 ):
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     x, y, z = cute.arch.block_idx()
     nq = (sq + CFG.M - 1) // CFG.M
-    if cutlass.const_expr(causal):
+    # Packed THD (thd_meta bound): a 3D (query tile of the envelope, Q head, sequence) grid; sq / skv carry the envelopes.
+    thd = None if cutlass.const_expr(thd_meta is None) else Thd(thd_maps, thd_meta, thd_origins, stats_origin)
+    if cutlass.const_expr(causal and thd is None):
         block, head, batch = _decode_flat(x, nheads, nq, swizzle, batch_heads)
         qtile = nq - 1 - block
+    elif cutlass.const_expr(causal):
+        qtile, head, batch = nq - 1 - x, y, z
     else:
         qtile, head, batch = x, y, z
     slab = cutlass.Array(cutlass.Uint8, CFG.SMEM_BYTES, alignment=1024, space=cutlass.AddressSpace.smem)
@@ -828,6 +920,7 @@ def bprop_d192_dq_fp8_kernel(
             swizzle,
             scale,
             causal,
+            thd,
         )
     elif warp < 12:
         _epilogue_loop(
@@ -850,9 +943,10 @@ def bprop_d192_dq_fp8_kernel(
             swizzle,
             causal,
             grad_dtype,
+            thd,
         )
     elif warp == 12:
-        _mma_loop(slab, bars, sched, tmem_base, qtile, head, batch, sq, skv, nq, nheads, batch_heads, swizzle, causal)
+        _mma_loop(slab, bars, sched, tmem_base, qtile, head, batch, sq, skv, nq, nheads, batch_heads, swizzle, causal, thd)
     elif warp == 13:
         _load_loop(
             slab,
@@ -879,15 +973,20 @@ def bprop_d192_dq_fp8_kernel(
             swizzle,
             causal,
             ratio,
+            thd,
         )
     elif warp == 14:
-        _store_loop(slab, bars, sched, dq_desc, qtile, head, batch, sq, skv, nq, nheads, batch_heads, swizzle, causal, grad_dtype)
+        _store_loop(slab, bars, sched, dq_desc, qtile, head, batch, sq, skv, nq, nheads, batch_heads, swizzle, causal, grad_dtype, thd)
     else:
         _scheduler_loop(bars, sched)
     nvvm.barrier_cta_sync()
     if warp == 0:
         nvvm.tcgen05_fence(nvvm.Tcgen05Fence.AFTER_THREAD_SYNC)
         nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tmem_slot.load(), cutlass.Int8), cutlass.Int32(CFG.TMEM_COLS), group=nvvm.CTAGroup.CTA_1)
+    # dQ reads nothing dK/dV writes, so the wait sits at exit: the chain must not complete before its PDL primary (dK/dV).
+    if cutlass.const_expr(PDL):
+        if cute.arch.thread_idx()[0] == 0:
+            cute.arch.griddepcontrol_wait()
 
 
 bprop_d192_dq_fp8_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
@@ -990,3 +1089,79 @@ def host(
         grad_dtype,
         ratio,
     ).launch(grid=grid, block=(CFG.THREADS, 1, 1), stream=stream, min_blocks_per_mp=1, use_pdl=PDL)
+
+
+@cute.jit
+def host_thd(
+    templates,
+    lse: cute.Tensor,
+    delta: cute.Tensor,
+    maps: cute.Tensor,
+    meta: cute.Tensor,
+    origins: cute.Tensor,
+    descale_q: Optional[cute.Tensor],
+    descale_k: Optional[cute.Tensor],
+    descale_v: Optional[cute.Tensor],
+    descale_s: Optional[cute.Tensor],
+    scale_s: Optional[cute.Tensor],
+    descale_do: Optional[cute.Tensor],
+    descale_dp: Optional[cute.Tensor],
+    scale_dq: Optional[cute.Tensor],
+    scale_dp: Optional[cute.Tensor],
+    amax_dq: Optional[cute.Tensor],
+    amax_dp: Optional[cute.Tensor],
+    max_sq: cutlass.Int32,
+    max_skv: cutlass.Int32,
+    heads_q: cutlass.Constexpr[int],
+    stats_origin: cutlass.Constexpr[int],
+    scale: cutlass.Float32,
+    causal: cutlass.Constexpr[bool],
+    grad_dtype: cutlass.Constexpr,
+    stream: cuda.CUstream,
+    ratio: cutlass.Constexpr[int] = 1,
+):
+    """Packed THD dQ: one CTA per (query tile of the Q envelope, Q head, sequence) through the sequences' clipped maps."""
+    if cutlass.const_expr(MX or TS):
+        raise ValueError("the packed THD pair runs per-tensor FP8")
+    n_batch = origins.shape[1]
+    nq = cute.math.max((max_sq + CFG.M - 1) // CFG.M, cutlass.Int32(1))
+    q_map, k_map, v_map, do_map, dq_map, _, _ = templates
+    bprop_d192_dq_fp8_kernel(
+        q_map,
+        k_map,
+        v_map,
+        do_map,
+        dq_map,
+        k_map,
+        k_map,
+        k_map,
+        k_map,
+        k_map,
+        k_map,
+        lse,
+        delta,
+        descale_q,
+        descale_k,
+        descale_v,
+        descale_s,
+        scale_s,
+        descale_do,
+        descale_dp,
+        scale_dq,
+        scale_dp,
+        amax_dq,
+        amax_dp,
+        nq * CFG.M,
+        max_skv,
+        heads_q,
+        n_batch * heads_q,
+        scale,
+        causal,
+        1,
+        grad_dtype,
+        ratio,
+        maps,
+        meta,
+        origins,
+        stats_origin,
+    ).launch(grid=(nq, heads_q, n_batch), block=(CFG.THREADS, 1, 1), stream=stream, min_blocks_per_mp=1, use_pdl=PDL)

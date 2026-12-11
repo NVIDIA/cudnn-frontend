@@ -483,6 +483,7 @@ _SASS_KEYS = ("SPILL", "E2M1", "E4M3", "E8M0", "FCHK", "MUFU_RCP", "FMNMX3", "SH
 _PASSES = SF_TILE_ROWS // (DEFAULT_THREADS_PER_CTA // lanes_per_row(D))  # 8 row passes per lane at 256 threads / D=256
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("scale_in", [False, True], ids=["default", "scale_in"])
 @pytest.mark.parametrize("fmt", FORMAT_NAMES)
 def test_sm107_trace_compile_has_no_spills(fmt, scale_in, tmp_path):

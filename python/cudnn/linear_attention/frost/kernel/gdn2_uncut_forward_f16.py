@@ -565,6 +565,7 @@ def build_uncut_forward(
     ragged_chain_rows=0,
     ragged_enable=None,
     ragged_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags and bound, the d_v split, state and checkpoint
     presence, device) the uncut forward launch over the buffers of one plan.  The placeholders repeat the marks of the
@@ -582,7 +583,7 @@ def build_uncut_forward(
     state_dtype = get_dtype(state_src.dtype) if state_src is not None else cutlass.Float32
     fold_update, fold_transition, fold_seed, fold_composed = lead_buffers
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_update is not None else 0
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(beta.dtype),
@@ -591,7 +592,6 @@ def build_uncut_forward(
         str(dt_bias.dtype) if dt_bias is not None else "none",
         str(cu_seqlens.dtype),
         str(state_src.dtype) if state_src is not None else "none",
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -621,7 +621,8 @@ def build_uncut_forward(
         fold_rows,
         (int(ragged_pieces), int(ragged_unit_chunks), int(ragged_chain_rows)),
     )
-    if key not in uncut_forward_cache:
+    key = (*disk_key, int(device))
+    if compile_host is not None or key not in uncut_forward_cache:
         prefill_module = gdn2_prep_prefill_f16 if prep else gdn2_prefill_f16
         prefill_cfg = prefill_module.build_cfg(
             io_dtype,
@@ -848,7 +849,7 @@ def build_uncut_forward(
                     leading_dim=3
                 ),
             ]
-        uncut_forward_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             uncut_forward_host,
             int(b_t),
             int(num_sm),
@@ -893,10 +894,13 @@ def build_uncut_forward(
             *tail_constexprs,
             *tail_placeholders,
             *ragged_placeholders,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn2_uncut_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            uncut_forward_cache[key] = compiled
+        return compiled
     return uncut_forward_cache[key]
 
 
@@ -1235,6 +1239,7 @@ def build_uncut_summary(
     tail_chain_rows=0,
     tail_scalars=(),
     tail_buffers=(),
+    compile_host=None,
 ):
     """Compile (cached per static config) the uncut summary launch over the buffers of one plan."""
     DK, DV = k.shape[2], v.shape[2]
@@ -1243,7 +1248,7 @@ def build_uncut_summary(
         dt_bias = None
     io_dtype = get_dtype(k.dtype)
     gate_dtype = get_dtype(gate.dtype)
-    key = (
+    disk_key = (
         str(k.dtype),
         str(gate.dtype),
         str(beta.dtype),
@@ -1254,7 +1259,6 @@ def build_uncut_summary(
         str(state_in.dtype) if state_in is not None else "none",
         str(state_out.dtype),
         str(transition.dtype) if transition is not None else "none",
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1270,7 +1274,8 @@ def build_uncut_summary(
         item_limit_word is not None,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
     )
-    if key not in uncut_summary_cache:
+    key = (*disk_key, int(device))
+    if compile_host is not None or key not in uncut_summary_cache:
         flags = dict(
             l2norm=use_qk_l2norm,
             safe_gate=safe_gate,
@@ -1347,7 +1352,7 @@ def build_uncut_summary(
             ]
         work_items_placeholder = from_dlpack(work_items, assumed_align=16)
         work_items_placeholder.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1), divisibility=1)
-        uncut_summary_cache[key] = compile_cached(
+        compiled = (compile_cached if compile_host is None else compile_host)(
             uncut_summary_host,
             io_dtype,
             int(b_t),
@@ -1375,10 +1380,13 @@ def build_uncut_summary(
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
             *tail_constexprs,
             *tail_placeholders,
-            cache_key=repr((__name__, "summary", key)),
+            cache_key=repr((__name__, "summary", disk_key)),
             symbol="frost_la_gdn2_uncut_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
+        if compile_host is None:
+            uncut_summary_cache[key] = compiled
+        return compiled
     return uncut_summary_cache[key]
 
 

@@ -16,6 +16,8 @@ sdpa/frost/test_sdpa_fwd_d128_sm90.py::test_d128_persistent_is_bitwise_ov[pa-rin
 sdpa/frost/test_sdpa_fwd_d128_sm90.py::test_d128_paired_walk_is_bitwise_ov[pairs-t10-grid1]	d128 multi_q | d128 paired walk scheduler
 sdpa/frost/test_sdpa_fwd_d128_sm90.py::test_d128_natural_stride_is_bitwise_ov[t1-tl-mha-grid3]	d128 multi_q | d128 natural stride scheduler
 sdpa/frost/test_sdpa_fwd_d128_sm90.py::test_d128_claim_counter_is_bitwise_ov[pc1-t8-br-gqa-grid1]	d128 multi_q | d128 claim counter scheduler
+sdpa/frost/test_sdpa_fwd_d192x128_sm90.py::test_d192x128_graph_api[causal-bf16]	d192x128 multi_q | d192/v128 graph causal bf16
+sdpa/frost/test_sdpa_fwd_d192x128_sm90.py::test_d192x128_direct_matches_the_reference[causal-fp16]	d192x128 multi_q | d192/v128 direct causal fp16
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_native_graph[full-fp16-dims0]	f16 three_wg | three_wg 128/128 unmasked
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_native_graph[causal-bf16-dims1]	f16 three_wg | three_wg 256/256 causal
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_native_graph[swa-fp16-dims2]	f16 three_wg | three_wg 192/128 SWA
@@ -26,9 +28,14 @@ sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_layouts_and_masks[thd-causal
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_thd_physical_origins[head_major-128]	f16 three_wg | three_wg THD physical origins
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_multiple_stages[1-br_window--0.125-128]	f16 three_wg | three_wg multi-stage BR window
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_partial_pack_replay[12-128]	f16 three_wg | three_wg partial PackGQA
-sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[8-dims0-none-False-1-67-0-fp16]	f16 three_wg | paged 128/128
-sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[16-dims1-br_swa-True-3-5-1-bf16]	f16 three_wg | paged packed split BR-SWA
-sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[32-dims2-band-False-1-65-2-fp16]	f16 three_wg | paged band 256/256
+sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_graph_reference_replay_and_batch_invariance[dtype0-1]	f16 three_wg | paged MLA 576/512 FP16 packed bottom-right unsplit
+sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_graph_reference_replay_and_batch_invariance[dtype1-3]	f16 three_wg | paged MLA 576/512 BF16 packed bottom-right split
+sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_probability_ring_refill	f16 three_wg | paged MLA two-slot P ring refill
+sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_head_groups_pages_and_dense_kv[paged]	f16 three_wg | MLA 576/512 BF16 G12 partial pack, page 32, split
+sdpa/frost/test_sdpa_fwd_paged_mla_sm90.py::test_head_groups_pages_and_dense_kv[dense]	f16 three_wg | MLA 576/512 BF16 dense K/V, default plan
+sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[8-dims0-none-False-1-67-0-4-fp16]	f16 three_wg | paged 128/128
+sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[16-dims1-br_swa-True-3-5-1-4-bf16]	f16 three_wg | paged packed split BR-SWA
+sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_replay[32-dims2-band-False-1-65-2-4-fp16]	f16 three_wg | paged band 256/256
 sdpa/frost/test_sdpa_fwd_paged_sm90.py::test_paged_admission_and_optional_stats	f16 three_wg | paged optional stats
 sdpa/frost/test_sdpa_fwd_split_sm90.py::test_dense_split_partial_initialization[False-False-False-dtype0-dims0]	f16 three_wg | split-KV dense 512/512
 sdpa/frost/test_sdpa_fwd_split_sm90.py::test_partial_pack_graph_binding[False-12]	f16 three_wg | split-KV partial pack graph

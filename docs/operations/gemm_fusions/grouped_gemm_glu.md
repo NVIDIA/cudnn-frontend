@@ -49,6 +49,14 @@ limits, and linear offset on both Blackwell and Rubin. The corresponding
 configuration, with the parameter values included in the backward compiled-kernel
 cache key.
 
+With Torch tensors, the kernel is selected, compiled and launched for the GPU
+that holds the operands, even when another GPU is current, and the caller's
+current device is restored on return. On a host with GPUs of different
+architectures, CuTe DSL's default compile target and its occupancy query follow
+the process's default target, not the operands' GPU, and the call can fail
+with `CUDA_ERROR_NO_BINARY_FOR_GPU`. In that case set `CUTE_DSL_ARCH` to the
+operands' architecture (for example `CUTE_DSL_ARCH=sm_100a`) in that process.
+
 ## BF16 contract
 
 Pass `sfa_tensor=None`, `sfb_tensor=None` (or `sfb_ptrs=None`), and
@@ -64,7 +72,8 @@ experts, BF16 uses:
 - dense `B`: `(N, K, L)`, K-major stride `(K, 1, N*K)`, BF16;
 - discrete `b_ptrs`: contiguous CUDA int64 pointers to expert `(N, K)` BF16
   matrices, with `n=N`, `b_dtype=torch.bfloat16`, and `b_major="k"` or `"n"`;
-- `padded_offsets`: `(L,)`, stride `(1,)`, int32 cumulative 256-aligned ends;
+- `padded_offsets`: `(L,)`, stride `(1,)`, int32 or int64 cumulative 256-aligned ends
+  (values fit in int32);
 - `alpha`: `(L,)`, FP32; `prob`: `(M, 1, 1)`, stride `(1, 1, 1)`, FP32;
 - optional bias: `(N, L)`, stride `(1, N)`, BF16/FP16/FP32;
 - `C`: `(M, N, 1)`, stride `(N, 1, M*N)`;
@@ -121,19 +130,25 @@ scale buffers keep the ordinary activated-channel order in either mode.
 `supports_glu_layouts` on the public wrapper/class advertises this option;
 `supports_canonical_layouts` only describes tensor ranks and strides.
 
-`gate_then_up` requires SM100/SM103, Torch tensors, SwiGLU, K-major FC1
-weights, and `N/2` divisible by 128. Both packed expert weights and discrete
-expert pointers are supported. The supported precision contracts are:
+`gate_then_up` requires Torch tensors, SwiGLU, K-major FC1 weights, and
+`N/2` divisible by 128. Both packed expert weights and discrete expert
+pointers are supported. The supported precision contracts are:
 
-| A/B | Input scales | Saved C | D |
-| --- | --- | --- | --- |
-| BF16 | None | BF16 | BF16 |
-| NVFP4 E2M1 | E4M3, `sf_vec_size=16` | BF16 | BF16 |
-| MXFP8 E4M3 | E8M0, `sf_vec_size=32` | BF16 | E4M3 with row/column scales |
+| A/B | Input scales | Saved C | D | GPUs |
+| --- | --- | --- | --- | --- |
+| BF16 | None | BF16 | BF16 | SM100, SM103, SM107 |
+| NVFP4 E2M1 | E4M3, `sf_vec_size=16` | BF16 | BF16 | SM100, SM103, SM107 |
+| NVFP4 E2M1 | UE5M3, `sf_vec_size=16`, `sf_fp8_dtype_override="e5m3"` | BF16 | BF16 | SM107 |
+| MXFP8 E4M3 | E8M0, `sf_vec_size=32` | BF16 | E4M3 with row/column scales | SM100, SM103, SM107 |
 
 `supports_gate_then_up_precisions` advertises these precision names
-(`"bf16"`, `"nvfp4"`, `"mxfp8"`). JAX, SM107 and other precision/activation
+(`"bf16"`, `"nvfp4"`, `"mxfp8"`). JAX and other precision/activation
 combinations do not acquire canonical branch support from this option.
+On SM107, block-scaled canonical GLU requires tile N=256 and does not support
+M512/B-reuse. UE5M3 is advertised separately by
+`supports_gate_then_up_sf_fp8_dtype_overrides=("e5m3",)`. Its SFA/SFB tensors
+use E4M3 carrier storage containing actual UE5M3 bytes; the override does not
+convert E4M3 values. The existing MMA-packed scale layout is unchanged.
 The wrapper and public class advertise `preferred_gate_then_up_mma_tiler=(256, 256)`
 for the optimized two-CTA canonical path. Consumers may use this preference for
 regular block-scaled GLU, while keeping `(128, 256)` as a fallback with older
@@ -143,27 +158,38 @@ Specialized GLU + Hadamard kernels have their own supported tile metadata.
 This is a separate constraint from the existing token alignment: expert
 token counts still follow the 256-row padded-offset contract.
 
-The existing GEMM uses a nested TMA view to address canonical weights as
-32-channel gate/up pairs. Scale-factor loads pair complete 128-row scale
-atoms, then rearrange their four-byte quarters in shared memory before the
-scale transfer to tensor memory. The one-CTA kernel performs this work in
-the MMA warp. In the two-CTA kernel, each CTA waits for its own scale-factor
-TMA loads and reorders the scales with a dedicated warp. The peer publishes
-these shared-memory writes with a shared-restricted release fence and a
-relaxed cluster barrier arrival; the consuming warp uses a matching cluster
-acquire. This avoids ordering unrelated global-memory work at every K stage.
-The existing GEMM pipeline still controls stage reuse and waits for A, B and
-SFA separately, so a completed scale reorder cannot release a stage early.
-BF16 needs only the operand/output views. Bias loads and saved-C stores
-use the matching view. No persistent weight permutation or additional global
-repacking kernel is required. Pair this forward option with
+For canonical block-scaled weights, nested TMA views load 128 gate channels
+followed by 128 up channels. Weight-scale loads pair complete 128-row
+F8_128x4 atoms, preserving their internal swizzle. The existing AB pipeline
+covers A, B, SFA and SFB completion; no SFB permutation, dedicated reorder
+warp or separate cross-CTA scale handshake is needed. The epilogue pairs the
+two accumulator halves and waits until overlapping TMEM columns have been
+consumed before releasing them. Both 1CTA and 2CTA configurations retain
+this behavior without new alignment or padding requirements.
+
+On SM107 the canonical block-scaled path uses two disjoint accumulator
+stages when they fit beside the scale columns in the existing 576-column
+TMEM allocation. The 256-column tile uses 512 accumulator columns and 48
+scale columns, avoiding the early-release dependency of overlapping
+accumulators. This is internal to the kernel; callers keep
+`glu_layout="gate_then_up"` and do not select an interleave128 layout.
+
+Rubin's no-C class specialization remains explicitly rejected. The expanded
+SM107 tests also retain narrow expected-failure records for pre-existing
+partial-N-cluster cases with F=128 and discrete weights, reproduced on the
+pre-interleave128 implementation and legacy layout. These cases are not
+qualified by the default `(256,256)/(2,1)` validation.
+
+BF16 keeps its existing operand/output views. Bias loads and saved-C stores
+retain their canonical address mapping; no persistent weight permutation or
+additional global repacking kernel is required. Pair this forward option with
 `glu_layout="gate_then_up"` in [dGLU](grouped_gemm_dglu.md), which consumes C
 and writes FC1 gradients in the same canonical order.
 
 The remaining block-scaled examples use the default interleaved layout unless
 they explicitly select `gate_then_up`.
 
-#### Measured canonical-layout cost
+#### Historical canonical-layout cost (interleave32 inside the kernel)
 
 On GB200 SM100 (2026-11-10 UTC), a balanced DeepSeek-V3 MoE workload with
 H=7168, F=2048, 256 experts, top-8, EP8/TP1 and one 4096-token microbatch per
@@ -171,7 +197,8 @@ EP rank has 32 local groups, each with M=1024. FC1 has `(M,N,K)=(1024,4096,7168)
 FC2 dgrad plus dSwiGLU has `(1024,2048,7168)`. Total local rows are 32768.
 No token or channel padding is added for this shape.
 
-The following captured-device measurements include the descriptor fence fix
+These historical measurements predate the interleave128 scale-load simplification
+and do not measure the current canonical kernel. The captured-device measurements include the descriptor fence fix
 described below and use preallocated outputs, saved BF16 C and identical
 logical payloads/scales. All rows use `(256,256)` tiles and `(2,1)` clusters
 in both layouts. Each comparison has 24 paired repetitions of 30-call graph
@@ -209,7 +236,7 @@ Profiling isolated the earlier threefold two-CTA slowdown to scale-factor
 synchronization, rather than the canonical B TMA view. With uniform scale
 factors, a diagnostic that omitted only their reorder matched interleaved32
 time. Local scale-load completion and the shared-restricted publication
-sequence above remove the expensive cross-CTA notification and broad release
+sequence used in that implementation removed the expensive cross-CTA notification and broad release
 ordering while retaining the required memory-ordering guarantees.
 
 The default interleaved32 arithmetic and layout are preserved. The forward
@@ -446,7 +473,9 @@ op.execute(
 ```
 
 `use_dynamic_sched=False` uses static scheduling; `True` caches a dynamic-M
-callable for compatible shapes. Cache keys include compile-sensitive layouts,
+callable for compatible shapes. Wrapper calls allocate their scheduler counter
+and tensor maps per call, so same-signature wrapper calls may overlap on
+different streams. Cache keys include compile-sensitive layouts,
 dtypes, features, activation, scheduler, tile/cluster, output policy, and
 overlap margin, but not the runtime GeGLU `linear_offset`.
 
@@ -647,7 +676,7 @@ Providing both or neither raises `ValueError`.
 - **Scale factor tensors**: Same as contiguous swiglu (SFA, SFB, SFD_row, SFD_col)
   - SFB (discrete mode): use `sfb_ptrs` (1-D int64 device tensor of per-expert SFB pointers)
 
-- **Group offsets**: `padded_offsets` -- shape `(L,)`, dtype `int32`
+- **Group offsets**: `padded_offsets` -- shape `(L,)`, dtype `int32` or `int64` (values fit in int32)
 
 - **Scaling tensors**: `alpha` shape `(L,)`, `prob` shape `(valid_m, 1, 1)`, `amax` shape `(L, 1)`, `norm_const` shape `(1,)`
 
@@ -659,7 +688,7 @@ Providing both or neither raises `ValueError`.
   - `TILE_N = 256`; dense block-scaled weights on SM100 also accept `TILE_N = 128`
 - `cluster_shape_mn`: Thread Block cluster shape. Default: `(2, 1)` when `TILE_M=256`, `(1, 1)` otherwise
 - `sf_vec_size`: Scale factor vector size. `{16, 32}`. Default: `16`
-- `vector_f32`: Enable packed f32 operations. Default: `False`
+- `vector_f32`: Enable packed f32x2 operations in the epilogue. Default: `None`, which selects `True` on the block-scaled backend and `False` on BF16
 - `m_aligned`: Must be `256` (FIX_PAD_SIZE). Default: `256`
 - `discrete_col_sfd`: Generate discrete col-major scale factors. Default: `False`
 - `act_func`: Activation function. `"swiglu"` (default), `"geglu"`, or block-scaled `"situglu"`
@@ -824,3 +853,30 @@ internal counter-initialization launch, allowing existing caller preparation
 work to write the zero. A standalone `counter.zero_()` still adds a launch.
 Detect support with
 `grouped_gemm_glu_wrapper_sm100.supports_external_scheduler_counter`.
+
+### Streaming input (SM100 and SM107)
+
+The block-scaled wrapper can run as the consumer of a concurrent producer, for example an expert-parallel dispatch that
+writes A and SFA while the GEMM already runs. Keywords, appended at the end of the signature (defaults leave the call
+and its compiled kernel unchanged):
+
+- `streaming_signal_capacity=None`: the producer releases A and SFA one 256-row M tile at a time through `signal[]` in
+  `streaming_signal_workspace`.
+- `streaming_signal_workspace=None`: the caller-owned contiguous CUDA uint8 workspace, 128-byte aligned, of at least
+  `streaming_signal_workspace_offsets(streaming_signal_capacity=, num_experts=)["total_bytes"]` bytes
+  (`cudnn.gemm.cutedsl.grouped.moe_kernel_helpers`). Reset it before every call with
+  `reset_streaming_signal_workspace(workspace, streaming_signal_capacity=, num_experts=)`; the wrapper never allocates or
+  resets it, and a missing, wrong or unexpected workspace raises `ValueError`.
+- `device_layout=False`: the producer also writes the expert layout; `padded_offsets` is the view `layout[1:]`.
+- `use_pdl=False`: launch the GEMM as the programmatic dependent of the kernel before it on the stream. No amax is
+  allocated, so nothing is enqueued between that kernel and the GEMM.
+- `launch_pdl_dependents_at_entry=False`: let the GEMM's own dependent launch at its entry.
+- `compact_sfa_sf_warp=False`: take `sfa_tensor` as compact E8M0 rows `[M, K / 32]` (MXFP8, `K % 512 == 0`); on SM107
+  also compact E4M3 rows `[M, K / 16]` (NVFP4), and MXFP8 rows only with an FP8 `d_dtype` (a 16-bit D raises
+  `ValueError`: its epilogue and the SFD outputs leave too few A/B stages).
+
+They need dense weights and `use_dynamic_sched=True`, join the compile-cache and memo keys, and raise
+`NotImplementedError` on the BF16 backend and with JAX arrays. On SM107 they run the Rubin GLU kernel, with the same
+keywords and workspace; it needs C (`generate_c=True`) and cluster (2, 1) with the 256-row 2-CTA tile. The signal semantics, memory ordering
+and liveness rules are in the [streaming signal contract](../moe/streaming_signal_contract.md) (sections 1, 2, 4a and
+4c). Tests: `test/python/gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal.py`.

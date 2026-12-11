@@ -6,13 +6,14 @@
 import pytest
 import torch
 
-from cudnn.ops import qsa_backward, qsa_forward
+from cudnn.ops import qsa_backward, qsa_forward, qsa_indexed_backward, qsa_indexed_forward
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot
+from QSA.cutedsl.qsa_index_list_reference import assert_grads_close, queries_behind_keys, reference_backward, reference_forward
 from QSA.cutedsl.test_qsa import assert_close, make_inputs, reference, supported_gpu  # noqa: F401
 from QSA.cutedsl.test_qsa_backward_sm100 import _check, _entry_backward, _inputs, _skip_cu12
 
 
-def sequences(lengths, heads, *, mask="random", seed=20261104):
+def sequences(lengths, heads, *, mask="random", seed=20261104, dtype=torch.bfloat16):
     samples = []
     for index, length in enumerate(lengths):
         sample = make_inputs((length,), *heads, empty=mask == "empty-rows", all_selected=mask == "all-selected")
@@ -20,8 +21,8 @@ def sequences(lengths, heads, *, mask="random", seed=20261104):
             sample["sel_blocks"].zero_()
         rng = torch.Generator().manual_seed(seed + index)
         for name in ("q", "k", "v"):
-            sample[name] = torch.randn(sample[name].shape, generator=rng).to(torch.bfloat16).cuda()
-        sample["do"] = torch.randn(sample["q"].shape, generator=rng).to(torch.bfloat16).cuda()
+            sample[name] = torch.randn(sample[name].shape, generator=rng).to(dtype).cuda()
+        sample["do"] = torch.randn(sample["q"].shape, generator=rng).to(dtype).cuda()
         samples.append(sample)
     return samples
 
@@ -82,22 +83,24 @@ def check_reference(inputs, actual, backward):
 @pytest.mark.usefixtures("supported_gpu")
 class TestQSA:
     @pytest.mark.L0
-    @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)], ids=["q12-kv1", "q24-kv2", "q6-kv1"])
+    @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1), (8, 1), (16, 2)], ids=["q12-kv1", "q24-kv2", "q6-kv1", "q8-kv1", "q16-kv2"])
     @pytest.mark.parametrize("backward", [False, True], ids=["fprop", "bprop"])
-    def test_replay(self, heads, backward):
-        inputs = pack(sequences((65, 3, 17), heads))
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    def test_replay(self, heads, backward, dtype):
+        inputs = pack(sequences((65, 3, 17), heads, dtype=dtype))
         tensors = {name: value for name, value in inputs.items() if isinstance(value, torch.Tensor)}
         before = snapshot(tensors)
         assert_replays(lambda: run(inputs, backward))
         assert_bitwise(tensors, before, "inputs changed")
 
     @pytest.mark.L0
-    @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1)], ids=["q12-kv1", "q24-kv2", "q6-kv1"])
+    @pytest.mark.parametrize("heads", [(12, 1), (24, 2), (6, 1), (8, 1), (16, 2)], ids=["q12-kv1", "q24-kv2", "q6-kv1", "q8-kv1", "q16-kv2"])
     @pytest.mark.parametrize("backward", [False, True], ids=["fprop", "bprop"])
-    def test_batch_invariance(self, heads, backward):
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    def test_batch_invariance(self, heads, backward, dtype):
         if backward:
             pytest.skip("skip until fix: QSA backward gradients change with batch layout (PR #2266)")
-        samples = sequences((65, 3, 17), heads)
+        samples = sequences((65, 3, 17), heads, dtype=dtype)
         expected = split(run(pack(samples), backward), samples)
         for order in ((0,), (1, 0), (2, 1, 0)):
             selected = [samples[index] for index in order]
@@ -211,6 +214,9 @@ ENGINE_REPLAYS = [
     pytest.param("indexed", (26632,), 12, 1, id="sparse-windows-indexed-q12-kv1"),
     # a sparse sequence packed between dense ones, origins off the 4-token grid
     pytest.param("indexed", (3, 26633, 2051), 12, 1, id="sparse-packed-indexed-q12-kv1"),
+    pytest.param("indexed", (26632,), 24, 2, id="sparse-windows-indexed-q24-kv2"),
+    pytest.param("indexed", (4, 22529), 8, 1, id="sparse-packed-indexed-q8-kv1"),
+    pytest.param("indexed", (4, 22529), 16, 2, id="sparse-packed-indexed-q16-kv2"),
 ]
 
 
@@ -226,3 +232,53 @@ class TestQSABackwardEngine:
         run_entry = lambda: _entry_backward(entry, inputs, lengths, deterministic=True)
         grads = assert_replays(lambda: dict(zip(("dq", "dk", "dv"), run_entry())), repeats=4)
         _check(inputs, tuple(grads[name] for name in ("dq", "dk", "dv")))
+
+
+QUERIES_BEHIND_KEYS = [
+    # Queries that are the last rows of a longer K/V, query i at key position Q0 + i: Q0 off the four-row group grid with
+    # a partial last query tile (12 and 6 query heads per KV head, which reduce dQ as one box or one box per query), a
+    # shard that starts inside a packed document on the dense path (BF16 and FP16), and one whose last document runs the
+    # sparse record windows, with one and with two KV heads
+    pytest.param([0, 4099], 1026, 12, 1, torch.bfloat16, id="dense-q0-off-grid"),
+    pytest.param([0, 4099], 1026, 6, 1, torch.bfloat16, id="q6-kv1-dense-q0-off-grid"),
+    pytest.param([0, 4099], 1026, 8, 1, torch.bfloat16, id="q8-kv1-dense-q0-off-grid"),
+    pytest.param([0, 3499, 7000, 21000], 17497, 12, 1, torch.bfloat16, id="packed-dense-mid-document"),
+    pytest.param([0, 3499, 7000, 21000], 17497, 12, 1, torch.float16, id="fp16-packed-dense-mid-document"),
+    pytest.param([0, 3, 2054, 24583], 17500, 12, 1, torch.bfloat16, id="packed-sparse-mid-document"),
+    pytest.param([0, 3, 2054, 24583], 17500, 16, 2, torch.bfloat16, id="q16-kv2-packed-sparse-mid-document"),
+    pytest.param([0, 3, 2054, 24583], 17500, 24, 2, torch.bfloat16, id="q24-kv2-packed-sparse-mid-document"),
+]
+
+
+@pytest.mark.usefixtures("supported_gpu")
+class TestQSAIndexedQueriesBehindKeys:
+    """Replay of ``qsa_indexed_forward`` and ``qsa_indexed_backward(deterministic=True)`` with fewer queries than K/V rows.
+
+    Every output and input gradient is compared: out, out_fp32, lse, dq, dk and dv. Batch invariance is not claimed:
+    the backward's bytes follow the packed layout, as for the other QSA backward entries, and a shard's follow its Q0.
+    SM107 takes as many queries as K/V rows only.
+    """
+
+    @pytest.mark.L0
+    @pytest.mark.parametrize("bounds, queries, h_q, h_kv, dtype", QUERIES_BEHIND_KEYS)
+    def test_replay(self, bounds, queries, h_q, h_kv, dtype):
+        _skip_cu12(1)  # the indexed backward takes the CUDA 13 DSL at every head geometry
+        if torch.cuda.get_device_capability() == (10, 7):
+            pytest.skip("SM107 takes as many queries as K/V rows")
+        inputs, q0, options = queries_behind_keys(bounds, queries, seed=bounds[-1] + queries, h_q=h_q, h_kv=h_kv, dtype=dtype)
+        q, k, v, indices, dout = (inputs[name] for name in ("q", "k", "v", "topk_idxs", "dout"))
+        tensors = {name: value for name, value in inputs.items() if isinstance(value, torch.Tensor)}
+        before = snapshot(tensors)
+
+        def run():
+            out = qsa_indexed_forward(q[q0:], k, v, indices[q0:])
+            grads = qsa_indexed_backward(dout[q0:], q[q0:], k, v, out["out_fp32"], out["lse"], indices[q0:], deterministic=True, **options)
+            return snapshot({**dict(zip(("out", "out_fp32", "lse"), out)), **dict(zip(("dq", "dk", "dv"), grads))})
+
+        actual = assert_replays(run, repeats=4)
+        assert_bitwise(tensors, before, "inputs changed")
+        expected_out, _ = reference_forward(q[q0:], k, v, indices[q0:], torch.float32)
+        assert_grads_close("out_fp32", actual["out_fp32"], expected_out)
+        expected = reference_backward(q[q0:], k, v, actual["out_fp32"], dout[q0:], actual["lse"], indices[q0:])
+        for name, reference in zip(("dq", "dk", "dv"), expected):
+            assert_grads_close(name, actual[name], reference)

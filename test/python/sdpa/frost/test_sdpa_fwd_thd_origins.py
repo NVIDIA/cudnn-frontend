@@ -33,6 +33,11 @@ pytestmark = [requires_dsl]
         pytest.param(128, "float16", "head", True, False, 5, marks=pytest.mark.L0, id="d128_split5_origins"),
         pytest.param(256, "bfloat16", "token", True, False, 2, marks=pytest.mark.L0, id="d256_split2_origins"),
         pytest.param(256, "float16", "head", True, False, 5, marks=pytest.mark.L0, id="d256_split5_origins"),
+        pytest.param(64, "bfloat16", "token", True, False, 1, marks=pytest.mark.L0, id="d64_unpacked_origins"),
+        pytest.param(64, "float16", "head", False, False, 1, marks=pytest.mark.L1, id="d64_fp16_unpacked_origins"),
+        pytest.param(96, "bfloat16", "token", True, False, 1, marks=pytest.mark.L0, id="d96_multi_q_origins"),
+        pytest.param((192, 192), "bfloat16", "token", True, False, 1, marks=pytest.mark.L0, id="d192_lookahead_origins"),
+        pytest.param((192, 192), "float16", "head", False, False, 1, marks=pytest.mark.L1, id="d192_fp16_lookahead_origins"),
         pytest.param((576, 512), "bfloat16", "token", True, False, 1, marks=pytest.mark.L0, id="d576_unpacked"),
         pytest.param((576, 512), "bfloat16", "head", True, True, 1, marks=pytest.mark.L0, id="d576_partial_pack"),
         pytest.param((576, 512), "float16", "token", False, True, 1, marks=pytest.mark.L1, id="d576_fp16_partial_pack"),
@@ -72,11 +77,11 @@ def test_independent_thd_origins_rebind_and_capture(
         pytest.skip(f"{engine_name} physical THD origin path")
     torch.manual_seed(117)
     d_qk, d_v = dim if isinstance(dim, tuple) else (dim, dim)
-    if engine_name == "sdpa_fwd_prefill_sm100" and (d_qk, d_v) == (256, 256):
+    if engine_name == "sdpa_fwd_prefill_sm100" and (d_qk, d_v) in ((256, 256), (192, 192)):
         engine_name = "sdpa_fwd_sm100_d256_lookahead"
     if engine_name == "sdpa_fwd_prefill_sm100" and (d_qk, d_v) == (192, 128):
         engine_name = "sdpa_fwd_sm100_d128_single_q" if cga == 1 else "sdpa_fwd_sm100_d192_multi_q"
-    if engine_name == "sdpa_fwd_prefill_sm100" and d_qk == d_v and d_qk in (32, 64, 128):
+    if engine_name == "sdpa_fwd_prefill_sm100" and d_qk == d_v and d_qk in (32, 64, 96, 128):
         engine_name = "sdpa_fwd_sm100_d128_single_q" if splits > 1 and cga in (None, 1) else "sdpa_fwd_sm100_d128_multi_q"
     if sm120:
         from frost_test_utils import sm120_owner
@@ -92,8 +97,8 @@ def test_independent_thd_origins_rebind_and_capture(
     ports = ("q", "k", "v", "o", "stats")
     widths = (torch.int64, torch.int32, torch.int64, torch.int32, torch.int64)
     # +16 head padding must represent integral compact and gapped token origins.
-    qk_multiplier = 16 if d_qk in (64, 192, 512, 576) or sm120 else d_qk
-    o_multiplier = 16 if sm120 else d_v
+    qk_multiplier = 16 if d_qk in (64, 96, 192, 512, 576) or sm120 else d_qk
+    o_multiplier = 16 if sm120 or d_v in (96, 192) else d_v
     if origin_element_unit is not None:
         qk_multiplier = o_multiplier = origin_element_unit
     multipliers = (heads * qk_multiplier, qk_multiplier, 1, o_multiplier, 1)
@@ -213,7 +218,7 @@ def test_independent_thd_origins_rebind_and_capture(
     extra.update({name: nodes[name] for name in scale_values})
     if mxfp8:
         extra.update({"descale_" + name: nodes["sf_" + name] for name in ("q", "k", "v")})
-    extra.update(dict(generate_stats=True) if quantized else dict(is_inference=False))
+    extra.update(dict(generate_stats=True) if quantized else dict(generate_stats=True))
     outputs = (graph.sdpa_mxfp8 if mxfp8 else graph.sdpa_fp8 if fp8 else graph.sdpa)(
         q=nodes["q"],
         k=nodes["k"],
@@ -474,7 +479,7 @@ def test_compact_thd_origins_use_single_load_maps(dim):
         q=nodes["q"],
         k=nodes["k"],
         v=nodes["v"],
-        is_inference=False,
+        generate_stats=True,
         attn_scale=dim**-0.5,
         diagonal_band_right_bound=0,
         use_padding_mask=True,

@@ -655,7 +655,9 @@ init_properties(py::module_& m) {
         .value("CTA_GROUP", cudnn_frontend::KnobType_t::CTA_GROUP)
         .value("WARPS_M", cudnn_frontend::KnobType_t::WARPS_M)
         .value("WARPS_N", cudnn_frontend::KnobType_t::WARPS_N)
-        .value("CLUSTER_K_REDUCE", cudnn_frontend::KnobType_t::CLUSTER_K_REDUCE);
+        .value("CLUSTER_K_REDUCE", cudnn_frontend::KnobType_t::CLUSTER_K_REDUCE)
+        .value("KV_CHUNK_SPLIT", cudnn_frontend::KnobType_t::KV_CHUNK_SPLIT)
+        .value("SPLIT_KV_RUNTIME", cudnn_frontend::KnobType_t::SPLIT_KV_RUNTIME);
     m.attr("FRONTEND_KNOB_TYPE_BASE") = py::int_(cudnn_frontend::FRONTEND_KNOB_TYPE_BASE);
     m.def(
         "is_frontend_knob_type",
@@ -782,7 +784,8 @@ init_properties(py::module_& m) {
         .value("WINOGRAD_TILE_6x6", cudnn_frontend::NumericalNote_t::WINOGRAD_TILE_6x6)
         .value("WINOGRAD_TILE_13x13", cudnn_frontend::NumericalNote_t::WINOGRAD_TILE_13x13)
         .value("STRICT_NAN_PROP", cudnn_frontend::NumericalNote_t::STRICT_NAN_PROP)
-        .value("FULL_PRECISION_MATH", cudnn_frontend::NumericalNote_t::FULL_PRECISION_MATH);
+        .value("FULL_PRECISION_MATH", cudnn_frontend::NumericalNote_t::FULL_PRECISION_MATH)
+        .value("BATCH_INVARIANT", cudnn_frontend::NumericalNote_t::BATCH_INVARIANT);
 
     bind_enum<cudnn_frontend::CudaGraphRetention_t>(m, "cuda_graph_retention", R"pbdoc(
         How CUDA graphs recorded from a graph keep its execution plans' resources alive.

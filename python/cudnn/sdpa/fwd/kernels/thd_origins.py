@@ -171,6 +171,7 @@ def build_thd_origins(
     single_maps: cutlass.Constexpr[bool] = False,
     single_batch_fast: cutlass.Constexpr[bool] = False,
     row_dims: cutlass.Constexpr[tuple] = (2, 2, 2, 2),
+    skip_empty_maps: cutlass.Constexpr[bool] = False,
 ):
     """Lengths control work and clipping; physical offsets control addresses.
 
@@ -288,6 +289,7 @@ def build_thd_origins(
                     batch_step=cutlass.Int32(THD_SETUP_THREADS // 32),
                     origins=origins,
                     origin_row=3 if specs[3] is not None else -1,
+                    skip_empty=skip_empty_maps,
                 )
                 # A zero extent would make a map invalid rather than empty; an
                 # all-empty side is never loaded, so one row keeps the map valid.
@@ -324,6 +326,7 @@ def build_thd_origins(
                                 batch_step=cutlass.Int32(THD_SETUP_THREADS // 32 // map_count),
                                 origins=origins,
                                 origin_row=port if specs[port] is not None else -1,
+                                skip_empty=skip_empty_maps,
                             )
             nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
         # Optional packed Stats without offsets keeps the compact-prefix contract.

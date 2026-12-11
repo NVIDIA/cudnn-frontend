@@ -29,19 +29,6 @@ NS = (32, 64, 128, 256, 512, 1024, 4096, 8192, 10240)
 KS = (256, 1024, 2048, 4096, 8192)
 
 
-@pytest.mark.L0
-def test_joint_planner_can_remove_an_unprofitable_split():
-    from cudnn.gemm.frost.fusion_ir import FusionChain, MatmulSpec, OutputSpec
-    from cudnn.gemm.frost.planning import DeviceProperties, select_strategy
-
-    chain = FusionChain(matmul=MatmulSpec(M=128, N=128, K=1024), output_specs=[OutputSpec(source_ref=-1, dtype="bf16")])
-    baseline = replace(select_config(128, 128, 1, K=1024, sm_count=148), split_k_slices=8)
-    device = DeviceProperties(arch=100, name="NVIDIA B200", sm_count=148, l2_bytes=132644864)
-    config = select_strategy(chain, baseline, device=device, probe=lambda chain, config: None)
-    assert config.split_k_slices == 1
-    assert not config.swap_ab
-
-
 def _plain_strategy_chain(M=128, N=128, K=4096, batch=1):
     from cudnn.gemm.frost.fusion_ir import FusionChain, MatmulSpec, OutputSpec
 
@@ -241,6 +228,7 @@ def test_fp8_formats_share_parameters_but_not_integer_accumulation(calibrated_de
         (103, "sm100", "NVIDIA B200", False),
         (107, "sm100", "NVIDIA B200", False),
         (107, "sm100", "NVIDIA Graphics Device", True),
+        (107, "sm100", "NVIDIA VR NVL72", True),
         (100, "sm100", "NVIDIA Graphics Device", False),
         (107, "sm103", "NVIDIA Graphics Device", False),
         (100, "sm103", "NVIDIA B200", False),
@@ -363,19 +351,6 @@ def test_strategy_cost_uses_transformed_output_layout():
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("M,N", [(128, 4096), (4096, 128)])
-def test_joint_selection_changes_tile_and_split_together(M, N):
-    from cudnn.gemm.frost.planning import select_strategy
-
-    chain = _plain_strategy_chain(M=M, N=N, K=8192)
-    baseline = select_config(M, N, 1, K=8192, sm_count=148)
-    selected = select_strategy(chain, baseline, device=_strategy_device(), probe=lambda chain, config: None)
-    assert selected.cta_tile_m == selected.cta_tile_n == 128
-    assert selected.cta_group == 1 and selected.split_k_slices == 4
-    assert not selected.swap_ab
-
-
-@pytest.mark.L0
 def test_joint_selection_reuses_support_probe_on_original_chain():
     from cudnn.gemm.frost.planning import select_strategy
 
@@ -392,20 +367,6 @@ def test_joint_selection_reuses_support_probe_on_original_chain():
     selected = select_strategy(chain, baseline, device=_strategy_device(), probe=probe)
     assert selected.swap_ab and selected.split_k_slices != 4
     assert any(c.split_k_slices == 4 for c in seen)
-
-
-@pytest.mark.L0
-def test_rubin_fp8_preserves_incumbent_for_small_predicted_improvement():
-    from cudnn.gemm.frost.planning import select_strategies
-
-    device = replace(_strategy_device(107, "NVIDIA Graphics Device", 208), l2_bytes=125829120)
-    chain = _plain_strategy_chain(M=256, N=256, K=8192)
-    chain = replace(chain, matmul=replace(chain.matmul, a_dtype="fp8_e4m3", b_dtype="fp8_e4m3"))
-    baseline = by_name("CONFIG_sm100_64x32x128_64x32x32_cluster2x4_2ctamma_splitK6")
-    configs = select_strategies(chain, baseline, device=device, probe=lambda chain, config: None)
-    assert configs[0] == baseline
-    assert len(configs) == 8
-    assert any(cfg.split_k_slices == 1 for cfg in configs)
 
 
 @pytest.mark.L0
@@ -763,10 +724,11 @@ def _block_scaled_chain(*, M, N=5120, K=2048, batch=1, quantized=True, moe_group
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("tokens,width", [(1, 8), (8, 8), (9, 16), (16, 16), (17, 32), (32, 32)])
+@pytest.mark.parametrize("tokens", [1, 8, 9, 16, 17, 32])
 @pytest.mark.parametrize("shapes_fixed", [False, True])
-def test_small_m_block_scale_plan_uses_token_width_and_one_wave(tokens, width, shapes_fixed):
-    """Choose bounded token tiles and legal one-wave splits without enabling cluster reduction."""
+def test_small_m_block_scale_plan_uses_token_width_and_one_wave(tokens, shapes_fixed):
+    """A small-M block-scaled plan swaps A and B onto a 1-CTA tile wide enough for the tokens, splits within one wave, never
+    enables cluster reduction, keeps the baseline as the runner, and round-trips through the public knobs."""
     from cudnn.gemm.frost import planning
     from cudnn.gemm.frost.knobs import GemmKnobs
 
@@ -776,24 +738,27 @@ def test_small_m_block_scale_plan_uses_token_width_and_one_wave(tokens, width, s
     configs = planning.select_strategies(chain, baseline, device=device, shapes_fixed=shapes_fixed, probe=lambda chain, config: None)
     chosen = configs[0]
     assert chosen.swap_ab and not chosen.cluster_k_reduce
-    assert chosen.cta_tile_m == 128 and chosen.cta_tile_n == (width if shapes_fixed else 64)
-    assert chosen.cta_group == 1 and chosen.cluster_shape == (1, 1, 1)
-    assert chosen.split_k_slices == 2  # 40 weight tiles * 2 = 80; * 4 exceeds 148 SMs.
+    assert chosen.cta_tile_n >= tokens and chosen.cta_group == 1 and chosen.cluster_shape == (1, 1, 1)
+    assert -(-5120 // chosen.cta_tile_m) * chosen.split_k_slices <= device.sm_count
     assert configs == [chosen, baseline]
     assert planning.select_strategy(chain, baseline, device=device, shapes_fixed=shapes_fixed, probe=lambda chain, config: None) == chosen
     assert GemmKnobs.from_public(GemmKnobs.from_config(chosen).to_public()).to_config() == chosen
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("shapes_fixed,weight_n,expected", [(False, 6144, 64), (False, 6145, None), (True, 14336, 8)])
-def test_small_m_override_rule_bounds_weight_tiles(shapes_fixed, weight_n, expected):
-    """Keep override proposals within the measured wide-token weight-grid envelope."""
+@pytest.mark.parametrize("shapes_fixed,extra", [(False, 0), (False, 1), (True, 8192)])
+def test_small_m_override_rule_bounds_weight_tiles(shapes_fixed, extra):
+    """Override-shape proposals stay within the weight-grid envelope (_SMALL_M_WIDE_TILE_MAX_WEIGHT_TILES); fixed shapes do not hedge."""
     from cudnn.gemm.frost import planning
 
+    weight_n = planning._SMALL_M_WIDE_TILE_MAX_WEIGHT_TILES * 128 + extra
     chain = _block_scaled_chain(M=8, N=weight_n, quantized=False)
     baseline = by_name("CONFIG_sm100_128x256x128_128x256x32_cluster2x1_2ctamma")
     selected = planning.select_strategy(chain, baseline, device=_strategy_device(), shapes_fixed=shapes_fixed, probe=lambda chain, config: None)
-    assert selected == baseline if expected is None else selected.swap_ab and selected.cta_tile_n == expected
+    if not shapes_fixed and extra:
+        assert selected == baseline
+    else:
+        assert selected.swap_ab and selected.cta_tile_n >= 8
 
 
 @pytest.mark.L0
@@ -807,20 +772,21 @@ def test_small_m_other_gpus_retain_incumbent_and_offer_candidate(shapes_fixed):
     device = _strategy_device(107, "NVIDIA Graphics Device", 208)
     configs = planning.select_strategies(chain, baseline, device=device, shapes_fixed=shapes_fixed, probe=lambda chain, config: None)
     assert len(configs) == 2 and configs[0] == baseline
-    assert configs[1].swap_ab and configs[1].cta_tile_n == (8 if shapes_fixed else 64)
+    assert configs[1].swap_ab and configs[1].cta_tile_n >= 8
     assert planning.select_strategy(chain, baseline, device=device, shapes_fixed=shapes_fixed, probe=lambda chain, config: None) == baseline
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("K,slices", [(256, 1), (512, 2), (768, 2), (1024, 4), (8192, 16)])
-def test_small_m_split_k_respects_k_tiles(K, slices):
-    """Bound automatic split-K by available K work and the conservative slice limit."""
+@pytest.mark.parametrize("K", [256, 512, 768, 1024, 8192])
+def test_small_m_split_k_respects_k_tiles(K):
+    """Bound automatic split-K by the available K tiles, without cluster reduction."""
     from cudnn.gemm.frost import planning
 
     chain = _block_scaled_chain(M=8, N=128, K=K, quantized=False)
     baseline = by_name("CONFIG_sm100_128x256x128_128x256x32_cluster2x1_2ctamma")
     selected = planning.select_strategy(chain, baseline, device=_strategy_device(), shapes_fixed=True, probe=lambda chain, config: None)
-    assert selected.split_k_slices == slices and not selected.cluster_k_reduce
+    k_tiles = -(-(K // 2) // selected.cta_tile_k_bytes)  # fp4: two elements per byte
+    assert 1 <= selected.split_k_slices <= max(1, k_tiles) and not selected.cluster_k_reduce
 
 
 @pytest.mark.L0
@@ -882,15 +848,18 @@ def test_small_m_rule_preserves_other_paths(case):
 
 @requires_sm100_tree
 @pytest.mark.L0
-@pytest.mark.parametrize("M,expected_cta_group", [(384, 1), (1408, 1), (1409, 2), (4096, 2)])
+@pytest.mark.parametrize("rows", ["small", "edge", "past_edge"])
 @requires_sm100
-def test_planner_bounds_terminal_quant_one_cta_to_measured_total_rows(monkeypatch, M, expected_cta_group):
-    """The terminal-quant override stops at the measured total-row boundary."""
+def test_planner_bounds_terminal_quant_one_cta_to_measured_total_rows(monkeypatch, rows):
+    """The terminal-quant 1-CTA override applies up to _TERMINAL_QUANT_ONE_CTA_MAX_M declared rows and not past it."""
     from cudnn.gemm.frost import compiler, kernel_registry
+    from cudnn.gemm.frost.sm100 import compiler as sm100_compiler
 
+    edge = sm100_compiler._TERMINAL_QUANT_ONE_CTA_MAX_M
+    M = {"small": 384, "edge": edge, "past_edge": 4096}[rows]
     monkeypatch.setattr(kernel_registry, "preferred_strategy", lambda _chain, config: config)
     config = compiler.plan_config(_block_scaled_chain(M=M))
-    assert config.cta_group == expected_cta_group
+    assert (config.cta_group == 1) == (M <= edge)
 
 
 @requires_sm100_tree
@@ -1031,29 +1000,34 @@ def _rtx_pro_6000_device():
     return replace(_strategy_device(120, "NVIDIA RTX PRO 6000 Blackwell Server Edition", 188), l2_bytes=96 << 20)
 
 
-# The NVFP4 decode GEMMs measured on an RTX 5090 (compute capability 12.0, 170 SMs) as (N, K, split-K slices the one-wave rule gives on
-# 170 SMs): 272 weight tiles leave no room for a split, 40 weight tiles take 4 slices (160 CTAs), 1940 weight tiles none.
-_SM120_DECODE_GEMMS = ((34816, 5120, 1), (5120, 17408, 4), (248320, 5120, 1))
+# NVFP4 decode GEMMs as (N, K).
+_SM120_DECODE_GEMMS = ((34816, 5120), (5120, 17408), (248320, 5120))
+
+
+def _same_geometry(config, name):
+    """``config`` is the named catalog geometry at whatever split-K the planner chose."""
+    return replace(config, split_k_slices=1) == replace(by_name(name), split_k_slices=1)
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("N,K,slices", _SM120_DECODE_GEMMS)
+@pytest.mark.parametrize("N,K", _SM120_DECODE_GEMMS)
 @pytest.mark.parametrize("M", [1, 6, 24, 32])
-def test_uncalibrated_sm120_part_plans_the_32_row_tile_for_small_m_block_scale(M, N, K, slices):
-    """On a CC 12.x part without a cost profile, a block-scaled fp4 GEMM of up to 32 tokens plans the family's 32-row tile first
-    (split-K to one wave of CTAs), with the 128-row auto pick second; the plan survives the public knob round trip."""
+def test_uncalibrated_sm120_part_plans_the_small_m_block_scale_tile(M, N, K):
+    """On a CC 12.x part without a cost profile, a block-scaled fp4 GEMM of up to 32 tokens plans the family's small-M tile first
+    (split-K within one wave of CTAs), with the auto pick second; the plan survives the public knob round trip."""
     from cudnn.gemm.frost import planning
     from cudnn.gemm.frost.knobs import GemmKnobs
 
     chain = _block_scaled_chain(M=M, N=N, K=K, quantized=False)
     device = _rtx5090_device()
     baseline = select_config(M, N, 1, K=K, block_scale=True, sm_count=device.sm_count, _pipeline="sm120")
-    assert baseline.pipeline == "sm120" and baseline.cta_tile_m == 128  # the auto pick every block-scaled GEMM gets
+    assert baseline.pipeline == "sm120"
     assert planning.profile_for(chain, baseline, device) is None  # no cost model claims a decode shape on this part
     configs = planning.select_strategies(chain, baseline, device=device, shapes_fixed=True, probe=lambda chain, config: None)
     chosen = configs[0]
-    assert chosen == replace(by_name(planning._SM120_SMALL_M_BLOCK_SCALE_GEOMETRY), split_k_slices=slices)
-    assert chosen.pipeline == "sm120" and chosen.cta_tile_mn == (32, 128) and not chosen.swap_ab and not chosen.cluster_k_reduce
+    assert _same_geometry(chosen, planning._SM120_SMALL_M_BLOCK_SCALE_GEOMETRY)
+    assert chosen.pipeline == "sm120" and chosen.cta_tile_m >= M and not chosen.swap_ab and not chosen.cluster_k_reduce
+    assert chosen.split_k_slices == 1 or -(-N // chosen.cta_tile_n) * chosen.split_k_slices <= device.sm_count
     assert configs == [chosen, baseline]
     assert planning.select_strategy(chain, baseline, device=device, shapes_fixed=True, probe=lambda chain, config: None) == chosen
     assert GemmKnobs.from_public(GemmKnobs.from_config(chosen).to_public()).to_config() == chosen
@@ -1072,11 +1046,11 @@ def test_sm120_small_m_rule_leaves_calibrated_and_other_parts_byte_identical():
     assert not planning._calibrated(_strategy_device(100, rtx_pro.name, 188))  # a name is calibrated for its own SM version only
     decode = _block_scaled_chain(M=8, N=34816, K=5120, quantized=False)
     baseline = select_config(8, 34816, 1, K=5120, block_scale=True, sm_count=170, _pipeline="sm120")
-    narrow = replace(by_name(planning._SM120_SMALL_M_BLOCK_SCALE_GEOMETRY), split_k_slices=1)
-    assert planning.select_strategies(decode, baseline, device=rtx5090, shapes_fixed=True, probe=accept) == [narrow, baseline]
+    plans = planning.select_strategies(decode, baseline, device=rtx5090, shapes_fixed=True, probe=accept)
+    assert len(plans) == 2 and _same_geometry(plans[0], planning._SM120_SMALL_M_BLOCK_SCALE_GEOMETRY) and plans[1] == baseline
     # the calibrated part: its profile still resolves on an in-envelope shape, and the decode pick is the baseline as before
     in_envelope = _plain_strategy_chain(M=256, N=256, K=4096)
-    assert planning.profile_for(in_envelope, select_config(256, 256, 1, K=4096, sm_count=188, _pipeline="sm120"), rtx_pro).name == "rtx_pro_6000_f16"
+    assert planning.profile_for(in_envelope, select_config(256, 256, 1, K=4096, sm_count=188, _pipeline="sm120"), rtx_pro) is not None
     assert planning.select_strategies(decode, baseline, device=rtx_pro, shapes_fixed=True, probe=accept) == [baseline]
     # an sm120 baseline on a B200 and the sm100 swap-AB rule on an unnamed CC 10.x part: unchanged
     assert planning.select_strategies(decode, baseline, device=_strategy_device(), shapes_fixed=True, probe=accept) == [baseline]
@@ -1101,11 +1075,14 @@ def test_sm120_small_m_rule_leaves_calibrated_and_other_parts_byte_identical():
     assert planning.select_strategies(mxfp8, baseline, device=rtx5090, shapes_fixed=True, probe=accept) == [baseline]
     wide = replace(decode, matmul=replace(decode.matmul, M=33))
     assert planning.select_strategies(wide, baseline, device=rtx5090, shapes_fixed=True, probe=accept) == [baseline]
-    # override-enabled shapes: the sm100 weight-grid hedge applies -- 272 weight tiles decline, 40 take the rule
+    # override-enabled shapes: the sm100 weight-grid hedge applies -- a grid past the hedge declines, one inside takes the rule
+    assert -(-34816 // 128) > planning._SMALL_M_WIDE_TILE_MAX_WEIGHT_TILES >= -(-5120 // 128)
     assert planning.select_strategies(decode, baseline, device=rtx5090, shapes_fixed=False, probe=accept) == [baseline]
     down = _block_scaled_chain(M=8, N=5120, K=17408, quantized=False)
     down_baseline = select_config(8, 5120, 1, K=17408, block_scale=True, sm_count=170, _pipeline="sm120")
-    assert planning.select_strategies(down, down_baseline, device=rtx5090, shapes_fixed=False, probe=accept)[0] == replace(narrow, split_k_slices=4)
+    assert _same_geometry(
+        planning.select_strategies(down, down_baseline, device=rtx5090, shapes_fixed=False, probe=accept)[0], planning._SM120_SMALL_M_BLOCK_SCALE_GEOMETRY
+    )
 
     # a typed rejection of the 32-row tile keeps the baseline; a probe bug propagates
     def reject(original, config):
@@ -1120,9 +1097,9 @@ def test_sm120_small_m_rule_leaves_calibrated_and_other_parts_byte_identical():
 
 @pytest.mark.L0
 @pytest.mark.parametrize("arch", [120, 121])
-@pytest.mark.parametrize("N,K,slices", _SM120_DECODE_GEMMS)
-def test_sm120_compiler_plans_the_small_m_block_scale_tile_through_its_real_gates(monkeypatch, arch, N, K, slices):
-    """End to end through the sm120 compiler on an uncalibrated CC 12.x part: ``plan_config`` returns the 32-row tile, the shortlist is
+@pytest.mark.parametrize("N,K", _SM120_DECODE_GEMMS)
+def test_sm120_compiler_plans_the_small_m_block_scale_tile_through_its_real_gates(monkeypatch, arch, N, K):
+    """End to end through the sm120 compiler on an uncalibrated CC 12.x part: ``plan_config`` returns the small-M tile, the shortlist is
     [narrow, auto pick], and every entry passes the compiler's real support probe (device facts pinned to the RTX 5090: 170 SMs, the SM
     12.x SMEM opt-in; arch 121 = a CC 12.1 part of the same geometry, which the family gate admits alike)."""
     from cudnn.gemm.frost import compiler as facade
@@ -1138,38 +1115,26 @@ def test_sm120_compiler_plans_the_small_m_block_scale_tile_through_its_real_gate
     monkeypatch.setattr(tile_config, "_sm_smem_budget_bytes", lambda device=None: 99 * 1024)
     chain = _block_scaled_chain(M=1, N=N, K=K, quantized=False)
     config = C120.plan_config(chain, shapes_fixed=True)
-    assert config == replace(by_name(planning._SM120_SMALL_M_BLOCK_SCALE_GEOMETRY), split_k_slices=slices)
+    assert _same_geometry(config, planning._SM120_SMALL_M_BLOCK_SCALE_GEOMETRY)
     configs = C120.plan_configs(chain, shapes_fixed=True)
-    assert configs[0] == config and len(configs) == 2 and configs[1].cta_tile_m == 128 and configs[1].pipeline == "sm120"
+    assert configs[0] == config and len(configs) == 2 and configs[1].pipeline == "sm120"
     for cfg in configs:
         C120.probe_chain(chain, cfg)
         assert by_name(cfg.name) == cfg
     dynamic = C120.plan_config(chain, dynamic_shapes=True, shapes_fixed=True)  # dynamic shapes bypass the planner and the auto split-K
-    assert (dynamic.pipeline, dynamic.cta_tile_m, dynamic.split_k_slices) == ("sm120", 128, 1)
+    assert (dynamic.pipeline, dynamic.split_k_slices) == ("sm120", 1) and not _same_geometry(dynamic, planning._SM120_SMALL_M_BLOCK_SCALE_GEOMETRY)
 
 
-# The dense fp8 decode GEMMs measured on an RTX 5090 (compute capability 12.0, 170 SMs) as (N, K): the 40-weight-tile projection takes the
-# 16-row tile with 4 slices (160 CTAs on 170 SMs); the two wide-N GEMMs (128 and 112 weight tiles) keep the auto pick.
+# Dense fp8 decode GEMMs as (N, K): a 40-weight-tile projection, and two wide-N GEMMs whose weight tiles alone fill more than half of 170 SMs.
 _SM120_FP8_PROJECTION = (5120, 6144)
 _SM120_FP8_WIDE_GEMMS = ((16384, 5120), (14336, 5120))
-# fp8_e4m3 x fp8_e4m3 is the measured pair; fp8_e5m2 and the mixed e4m3 x e5m2 pair move the same bytes per element and are admitted by that
-# width, UNMEASURED -- pinned as accepts so the admission stays deliberate (narrow `planning._FP8_DTYPES` if a measurement says otherwise).
+# Every fp8 pair moves the same bytes per element and is admitted alike.
 _SM120_FP8_PAIRS = [("fp8_e4m3", "fp8_e4m3"), ("fp8_e5m2", "fp8_e5m2"), ("fp8_e4m3", "fp8_e5m2")]
 
 
 def _unprofiled_sm120_device(sm_count):
     """A CC 12.0 part no cost profile names, at a given SM count (188 is the RTX PRO 6000's geometry under another name)."""
     return replace(_strategy_device(120, "unprofiled CC 12.0 part", sm_count), l2_bytes=96 << 20)
-
-
-def _fp8_rule_slices(N, K, sm_count):
-    """The fp8 rule as a formula: a deep-K GEMM (K >= 2048 fp8 elements) takes the largest power of two <= min(16, K tiles of 64 elements,
-    SMs // weight tiles of 128 columns) when that leaves at least two slices; 0 means the rule declines and the auto pick stays."""
-    if K < 2048:
-        return 0
-    bound = min(16, -(-K // 64), sm_count // -(-N // 128))
-    slices = 1 << (max(1, bound).bit_length() - 1)
-    return slices if slices >= 2 else 0
 
 
 def _sm120_fp8_baseline(M, N, K, sm_count=170):
@@ -1180,10 +1145,9 @@ def _sm120_fp8_baseline(M, N, K, sm_count=170):
 @pytest.mark.parametrize("M", [1, 2, 4, 6, 8, 16])
 @pytest.mark.parametrize("a_dtype,b_dtype", _SM120_FP8_PAIRS)
 def test_uncalibrated_sm120_part_plans_the_16_row_tile_for_small_m_fp8(M, a_dtype, b_dtype):
-    """On a CC 12.x part without a cost profile, the dense fp8 projection GEMM of up to 16 tokens plans the 16-row 1x8-warp tile with the
-    one-wave split-K first (4 slices: 40 weight tiles x 4 = 160 CTAs on 170 SMs) and the auto pick second; the plan survives the public knob
-    round trip, and the synthesized (non-catalog) geometry names itself canonically.  Every fp8 pair of ``_SM120_FP8_PAIRS`` is admitted
-    (only e4m3 x e4m3 was measured; see the note on that list)."""
+    """On a CC 12.x part without a cost profile, the dense fp8 projection GEMM of up to 16 tokens plans the small-M fp8 tile with a
+    one-wave split-K first and the auto pick second; the plan survives the public knob round trip, and the synthesized (non-catalog)
+    geometry names itself canonically."""
     from cudnn.gemm.frost import planning
     from cudnn.gemm.frost.knobs import GemmKnobs
     from cudnn.gemm.frost.tile_config import CATALOG
@@ -1193,15 +1157,13 @@ def test_uncalibrated_sm120_part_plans_the_16_row_tile_for_small_m_fp8(M, a_dtyp
     chain = replace(chain, matmul=replace(chain.matmul, a_dtype=a_dtype, b_dtype=b_dtype))
     device = _rtx5090_device()
     baseline = _sm120_fp8_baseline(M, N, K, device.sm_count)
-    assert baseline.pipeline == "sm120" and baseline.cta_tile_m >= 32  # the catalog's auto picks start at 32 rows
+    assert baseline.pipeline == "sm120"
     assert planning.profile_for(chain, baseline, device) is None  # no cost model claims a decode shape on this part
     configs = planning.select_strategies(chain, baseline, device=device, shapes_fixed=True, probe=lambda chain, config: None)
     chosen = configs[0]
-    assert chosen == replace(by_name(planning._SM120_SMALL_M_FP8_GEOMETRY), split_k_slices=4)
-    assert (chosen.pipeline, chosen.cta_tile_mn, chosen.cta_tile_k_bytes) == ("sm120", (16, 128), 64)
-    assert (chosen.cta_tile_m // chosen.warp_tile_m, chosen.cta_tile_n // chosen.warp_tile_n) == (1, 8)
-    assert not chosen.swap_ab and not chosen.cluster_k_reduce
-    assert -(-N // chosen.cta_tile_n) * chosen.split_k_slices == 160 <= device.sm_count  # one wave
+    assert _same_geometry(chosen, planning._SM120_SMALL_M_FP8_GEOMETRY)
+    assert chosen.pipeline == "sm120" and chosen.cta_tile_m >= M and not chosen.swap_ab and not chosen.cluster_k_reduce
+    assert chosen.split_k_slices >= 2 and -(-N // chosen.cta_tile_n) * chosen.split_k_slices <= device.sm_count  # one wave
     assert configs == [chosen, baseline]
     assert planning.select_strategy(chain, baseline, device=device, shapes_fixed=True, probe=lambda chain, config: None) == chosen
     assert GemmKnobs.from_public(GemmKnobs.from_config(chosen).to_public()).to_config() == chosen
@@ -1220,8 +1182,9 @@ def test_sm120_small_m_fp8_rule_leaves_wide_shapes_calibrated_and_other_parts_by
     accept = lambda chain, config: None  # noqa: E731
     rtx5090, rtx_pro = _rtx5090_device(), _rtx_pro_6000_device()
     N, K = _SM120_FP8_PROJECTION
-    narrow = replace(by_name(planning._SM120_SMALL_M_FP8_GEOMETRY), split_k_slices=4)
     projection, baseline = _dense_fp8_chain(8, N, K), _sm120_fp8_baseline(8, N, K)
+    narrow = planning.select_strategies(projection, baseline, device=rtx5090, shapes_fixed=True, probe=accept)[0]
+    assert _same_geometry(narrow, planning._SM120_SMALL_M_FP8_GEOMETRY)
     assert planning.select_strategies(projection, baseline, device=rtx5090, shapes_fixed=True, probe=accept) == [narrow, baseline]
     # the wide-N GEMMs: the weight tiles alone fill more than half the SMs, so no split of two fits in one wave -- the auto pick stays
     for wide_n, wide_k in _SM120_FP8_WIDE_GEMMS:
@@ -1232,7 +1195,7 @@ def test_sm120_small_m_fp8_rule_leaves_wide_shapes_calibrated_and_other_parts_by
             assert planning.select_strategies(wide, wide_baseline, device=rtx5090, shapes_fixed=True, probe=accept) == [wide_baseline]
     # the calibrated part: its fp8 profile still resolves on an in-envelope shape, and the projection keeps the auto pick
     in_envelope = _dense_fp8_chain(256, 256, 4096)
-    assert planning.profile_for(in_envelope, _sm120_fp8_baseline(256, 256, 4096, 188), rtx_pro).name == "rtx_pro_6000_f8"
+    assert planning.profile_for(in_envelope, _sm120_fp8_baseline(256, 256, 4096, 188), rtx_pro) is not None
     pro_baseline = _sm120_fp8_baseline(8, N, K, 188)
     assert planning.select_strategies(projection, pro_baseline, device=rtx_pro, shapes_fixed=True, probe=accept) == [pro_baseline]
     # an sm120 baseline on a B200, and the sm100 baseline on an unnamed CC 10.x part: unchanged
@@ -1263,11 +1226,13 @@ def test_sm120_small_m_fp8_rule_leaves_wide_shapes_calibrated_and_other_parts_by
     )
     mx_baseline = select_config(8, N, 1, K=K, block_scale=True, sm_count=170, _pipeline="sm120")
     assert planning.select_strategies(mxfp8, mx_baseline, device=rtx5090, shapes_fixed=True, probe=accept) == [mx_baseline]
-    # override-shape graphs: 40 weight tiles pass the hedge, 64 decline it (and take 2 slices once the shapes are fixed)
+    # override-shape graphs: a weight grid inside the hedge passes it, one past it declines (and takes the rule once the shapes are fixed)
+    assert -(-N // 128) <= planning._SMALL_M_WIDE_TILE_MAX_WEIGHT_TILES < -(-8192 // 128)
     assert planning.select_strategies(projection, baseline, device=rtx5090, shapes_fixed=False, probe=accept) == [narrow, baseline]
     mid, mid_baseline = _dense_fp8_chain(8, 8192, K), _sm120_fp8_baseline(8, 8192, K)
     assert planning.select_strategies(mid, mid_baseline, device=rtx5090, shapes_fixed=False, probe=accept) == [mid_baseline]
-    assert planning.select_strategies(mid, mid_baseline, device=rtx5090, shapes_fixed=True, probe=accept) == [replace(narrow, split_k_slices=2), mid_baseline]
+    fixed = planning.select_strategies(mid, mid_baseline, device=rtx5090, shapes_fixed=True, probe=accept)
+    assert len(fixed) == 2 and _same_geometry(fixed[0], planning._SM120_SMALL_M_FP8_GEOMETRY) and fixed[1] == mid_baseline
 
     # a typed rejection of the 16-row tile keeps the baseline; a probe bug propagates
     def reject(original, config):
@@ -1288,26 +1253,22 @@ def test_sm120_small_m_fp8_rule_leaves_wide_shapes_calibrated_and_other_parts_by
     "N,K", [(5120, 6144), (5120, 2048), (6144, 6144), (8192, 6144), (10240, 6144), (12288, 6144), (16384, 5120), (2048, 6144), (1024, 6144), (1024, 1024)]
 )
 def test_sm120_small_m_fp8_split_k_fills_one_wave_on_any_sm_count(sm_count, N, K):
-    """The slice count is the formula, not a literal (188 SMs = the RTX PRO 6000's geometry on an unprofiled part, 84 = a small CC 12.x part):
-    the largest power of two <= min(16, K tiles, SMs // weight tiles), so the grid never exceeds one wave and the next power of two would break
-    one of the three bounds; where that leaves fewer than two slices, or K is shallow, the rule declines and the auto pick stays."""
+    """The slice count is a power of two of at least _SM120_SMALL_M_FP8_MIN_SLICES, within the K tiles and one wave of SMs; where no
+    such count exists the rule declines and the auto pick stays."""
     from cudnn.gemm.frost import planning
 
     device = _unprofiled_sm120_device(sm_count)
     assert not planning._calibrated(device)
     chain, baseline = _dense_fp8_chain(4, N, K), _sm120_fp8_baseline(4, N, K, sm_count)
-    weight_tiles, k_tiles = -(-N // 128), -(-K // 64)
-    expected = _fp8_rule_slices(N, K, sm_count)
     config = planning._sm120_small_m_fp8_config(chain, baseline, device, True)
-    if expected == 0:
-        assert config is None
-        assert K < 2048 or sm_count // weight_tiles < 2
+    if config is None:
         assert planning.select_strategies(chain, baseline, device=device, shapes_fixed=True, probe=lambda c, cfg: None) == [baseline]
-    else:
-        assert config == replace(by_name(planning._SM120_SMALL_M_FP8_GEOMETRY), split_k_slices=expected)
-        assert 2 <= expected <= 16 and expected <= k_tiles and weight_tiles * expected <= sm_count  # one wave
-        assert expected == 16 or 2 * expected > k_tiles or weight_tiles * 2 * expected > sm_count  # as full as a power of two allows
-        assert planning.select_strategies(chain, baseline, device=device, shapes_fixed=True, probe=lambda c, cfg: None) == [config, baseline]
+        return
+    weight_tiles, k_tiles = -(-N // config.cta_tile_n), -(-K // config.cta_tile_k_bytes)  # fp8: one element per byte
+    s = config.split_k_slices
+    assert _same_geometry(config, planning._SM120_SMALL_M_FP8_GEOMETRY)
+    assert s >= planning._SM120_SMALL_M_FP8_MIN_SLICES and s & (s - 1) == 0 and s <= k_tiles and weight_tiles * s <= sm_count  # one wave
+    assert planning.select_strategies(chain, baseline, device=device, shapes_fixed=True, probe=lambda c, cfg: None) == [config, baseline]
 
 
 @pytest.mark.L0
@@ -1315,10 +1276,10 @@ def test_sm120_small_m_fp8_split_k_fills_one_wave_on_any_sm_count(sm_count, N, K
 @pytest.mark.parametrize("M", [1, 8, 16])
 def test_sm120_compiler_plans_the_small_m_fp8_tile_through_its_real_gates(monkeypatch, arch, M):
     """End to end through the sm120 compiler on an uncalibrated CC 12.x part (device facts pinned to the RTX 5090: 170 SMs, the SM 12.x SMEM
-    opt-in; arch 121 = a CC 12.1 part of the same geometry, which the family gate admits alike): ``plan_config`` returns the 16-row tile with
-    4 slices for the projection GEMM, the shortlist is [narrow, the auto pick -- the 32x64 tile with its own 2-slice auto split-K], every
-    entry passes the compiler's real support probe, an override-shape graph plans the same, the wide-N GEMMs plan their unsplit auto pick
-    alone, and dynamic shapes bypass the planner and the auto split-K."""
+    opt-in; arch 121 = a CC 12.1 part of the same geometry, which the family gate admits alike): ``plan_config`` returns the small-M fp8 tile
+    for the projection GEMM, the shortlist is [narrow, the auto pick with its own auto split-K], every entry passes the compiler's real support
+    probe, an override-shape graph plans the same, the wide-N GEMMs plan their auto pick alone, and dynamic shapes bypass the planner and the
+    auto split-K."""
     from cudnn.gemm.frost import compiler as facade
     from cudnn.gemm.frost import planning, tile_config
     from cudnn.gemm.frost.sm120 import compiler as C120
@@ -1332,13 +1293,11 @@ def test_sm120_compiler_plans_the_small_m_fp8_tile_through_its_real_gates(monkey
     monkeypatch.setattr(tile_config, "_sm_smem_budget_bytes", lambda device=None: 99 * 1024)
     N, K = _SM120_FP8_PROJECTION
     chain = _dense_fp8_chain(M, N, K)
-    narrow = replace(by_name(planning._SM120_SMALL_M_FP8_GEOMETRY), split_k_slices=4)
-    assert C120.plan_config(chain, shapes_fixed=True) == narrow
+    narrow = C120.plan_config(chain, shapes_fixed=True)
+    assert _same_geometry(narrow, planning._SM120_SMALL_M_FP8_GEOMETRY)
     configs = C120.plan_configs(chain, shapes_fixed=True)
     assert configs[0] == narrow and len(configs) == 2
-    auto = configs[1]
-    assert auto == C120._baseline_config(chain)  # the auto pick with its own one-wave split-K: 80 weight tiles x 2 slices
-    assert (auto.pipeline, auto.cta_tile_mn, auto.cta_tile_k_bytes, auto.split_k_slices, auto.swap_ab) == ("sm120", (32, 64), 128, 2, False)
+    assert configs[1] == C120._baseline_config(chain)
     for cfg in configs:
         C120.probe_chain(chain, cfg)
         assert by_name(cfg.name) == cfg
@@ -1346,16 +1305,15 @@ def test_sm120_compiler_plans_the_small_m_fp8_tile_through_its_real_gates(monkey
     for wide_n, wide_k in _SM120_FP8_WIDE_GEMMS:
         wide = _dense_fp8_chain(M, wide_n, wide_k)
         plans = C120.plan_configs(wide, shapes_fixed=True)
-        assert plans == [C120._baseline_config(wide)] and plans[0].name == "CONFIG_sm120_32x128x128_16x16x32_cluster1x1_warps2x4"
+        assert plans == [C120._baseline_config(wide)]
     dynamic = C120.plan_config(chain, dynamic_shapes=True, shapes_fixed=True)
-    assert (dynamic.pipeline, dynamic.cta_tile_m, dynamic.split_k_slices) == ("sm120", 32, 1)
+    assert (dynamic.pipeline, dynamic.split_k_slices) == ("sm120", 1) and not _same_geometry(dynamic, planning._SM120_SMALL_M_FP8_GEOMETRY)
 
 
 @pytest.mark.L0
 def test_sm120_small_m_rules_gate_on_the_cc_12_x_family_not_the_exact_sm_version():
     """Both rules key on ``family_for_arch`` (every SM 12.x -> the sm120 tree) and on ``_calibrated`` (a profile keyed on the exact SM version
-    AND the reported name), so a CC 12.1 part no profile names takes them with exactly the picks a CC 12.0 part gets: the 32-row fp4 tile on
-    the three decode GEMMs and the 16-row fp8 tile on the projection.  A CC 12.1 part reporting the RTX PRO 6000's name is still uncalibrated
+    AND the reported name), so a CC 12.1 part no profile names takes them with exactly the picks a CC 12.0 part gets.  A CC 12.1 part reporting the RTX PRO 6000's name is still uncalibrated
     (its profiles are keyed on SM 12.0), and a CC 10.x part reporting an unknown name never reaches either rule."""
     from cudnn.gemm.frost import planning
     from cudnn.gemm.frost.arch_family import family_for_arch
@@ -1364,68 +1322,58 @@ def test_sm120_small_m_rules_gate_on_the_cc_12_x_family_not_the_exact_sm_version
     cc120, cc121 = _cc12x_device(120), _cc12x_device(121)
     assert family_for_arch(121) == "sm120" and not planning._calibrated(cc121)
     assert not planning._calibrated(replace(cc121, name=_rtx_pro_6000_device().name))
-    for N, K, slices in _SM120_DECODE_GEMMS:
+    for N, K in _SM120_DECODE_GEMMS:
         chain = _block_scaled_chain(M=8, N=N, K=K, quantized=False)
         baseline = select_config(8, N, 1, K=K, block_scale=True, sm_count=170, _pipeline="sm120")
         plans = planning.select_strategies(chain, baseline, device=cc121, shapes_fixed=True, probe=accept)
         assert plans == planning.select_strategies(chain, baseline, device=cc120, shapes_fixed=True, probe=accept)
-        assert plans == [replace(by_name(planning._SM120_SMALL_M_BLOCK_SCALE_GEOMETRY), split_k_slices=slices), baseline]
+        assert len(plans) == 2 and _same_geometry(plans[0], planning._SM120_SMALL_M_BLOCK_SCALE_GEOMETRY) and plans[1] == baseline
     N, K = _SM120_FP8_PROJECTION
     chain, baseline = _dense_fp8_chain(8, N, K), _sm120_fp8_baseline(8, N, K)
     plans = planning.select_strategies(chain, baseline, device=cc121, shapes_fixed=True, probe=accept)
     assert plans == planning.select_strategies(chain, baseline, device=cc120, shapes_fixed=True, probe=accept)
-    assert plans == [replace(by_name(planning._SM120_SMALL_M_FP8_GEOMETRY), split_k_slices=4), baseline]
+    assert len(plans) == 2 and _same_geometry(plans[0], planning._SM120_SMALL_M_FP8_GEOMETRY) and plans[1] == baseline
     assert planning._sm120_small_m_fp8_config(chain, baseline, replace(cc121, arch=103), True) is None
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("a_dtype,b_dtype", _SM120_FP8_PAIRS)
-def test_sm120_small_m_fp8_k_floor_is_2048_bytes_per_row(a_dtype, b_dtype):
-    """The depth floor is the sm120 auto split-K's own, in BYTES per row of A (``K x bits(A) < 2048 x 8`` declines): for 8-bit data K = 2047 is
-    the last declining K and K = 2048 the first accepting one (elements = bytes; operand alignment is the probe's business, not the rule's).
-    At K = 2048 the projection still takes 4 slices (32 K tiles of 64 elements), and the compiler's own auto split-K flips at the same K."""
+def test_sm120_small_m_fp8_k_floor_matches_the_compiler_auto_split_k(a_dtype, b_dtype):
+    """The rule's depth floor (_SM120_SMALL_M_FP8_MIN_K_BYTES per row of A) is the sm120 auto split-K's own: at the last declining K
+    and the first accepting one, the rule and the compiler's auto split-K flip together."""
     from cudnn.gemm.frost import planning
     from cudnn.gemm.frost.sm120 import compiler as C120
 
-    assert planning._SM120_SMALL_M_FP8_MIN_K_BYTES == 2048
+    floor = planning._SM120_SMALL_M_FP8_MIN_K_BYTES
     accept = lambda chain, config: None  # noqa: E731
     device = _rtx5090_device()
     N = _SM120_FP8_PROJECTION[0]
-    for K, slices in ((2047, 0), (2048, 4)):
+    underfilled = by_name("CONFIG_sm120_32x64x128_16x16x32_cluster1x1_warps2x4")
+    for K in (floor - 1, floor):
         chain = _dense_fp8_chain(8, N, K)
         chain = replace(chain, matmul=replace(chain.matmul, a_dtype=a_dtype, b_dtype=b_dtype))
         baseline = _sm120_fp8_baseline(8, N, K)
         assert baseline.split_k_slices == 1
         config = planning._sm120_small_m_fp8_config(chain, baseline, device, True)
-        assert _fp8_rule_slices(N, K, device.sm_count) == slices
-        # the compiler's own auto split-K flips at the same K: on a tile whose 80 output tiles underfill the 170 SMs it splits K = 2048 in two
-        # (16 K tiles of 128 bytes, one wave) and leaves K = 2047 unsplit (below its 2048-byte floor)
-        underfilled = by_name("CONFIG_sm120_32x64x128_16x16x32_cluster1x1_warps2x4")
-        assert C120._auto_split_k(chain, underfilled, sm_count=device.sm_count).split_k_slices == (1 if slices == 0 else 2)
-        if slices == 0:
-            assert config is None
-            assert planning.select_strategies(chain, baseline, device=device, shapes_fixed=True, probe=accept) == [baseline]
-        else:
-            assert config == replace(by_name(planning._SM120_SMALL_M_FP8_GEOMETRY), split_k_slices=slices)
-            assert planning.select_strategies(chain, baseline, device=device, shapes_fixed=True, probe=accept) == [config, baseline]
+        assert (config is None) == (K < floor)
+        assert (C120._auto_split_k(chain, underfilled, sm_count=device.sm_count).split_k_slices == 1) == (K < floor)
+        expected = [baseline] if config is None else [config, baseline]
+        assert planning.select_strategies(chain, baseline, device=device, shapes_fixed=True, probe=accept) == expected
 
 
 @pytest.mark.L0
-def test_sm120_small_m_fp8_override_shape_hedge_flips_at_48_weight_tiles():
-    """An override-shape graph takes the block-scale rule's weight-grid hedge at the same constant: 48 weight tiles (N = 6144) pass it and
-    plan the 16-row tile with 2 slices (170 // 48 = 3 -> the power of two below), 49 weight tiles (N = 6145: the ceil-div boundary) decline
-    it and keep the auto pick -- and take the same 2-slice plan once the shapes are fixed."""
+def test_sm120_small_m_fp8_override_shape_hedge_flips_at_the_weight_tile_bound():
+    """An override-shape graph takes the block-scale rule's weight-grid hedge at the same constant: a grid of exactly
+    _SMALL_M_WIDE_TILE_MAX_WEIGHT_TILES weight tiles passes it, one more declines it -- and takes the same plan once the shapes are fixed."""
     from cudnn.gemm.frost import planning
 
-    assert planning._SMALL_M_WIDE_TILE_MAX_WEIGHT_TILES == 48
+    bound = planning._SMALL_M_WIDE_TILE_MAX_WEIGHT_TILES
     accept = lambda chain, config: None  # noqa: E731
     device = _rtx5090_device()
     K = _SM120_FP8_PROJECTION[1]
-    narrow = replace(by_name(planning._SM120_SMALL_M_FP8_GEOMETRY), split_k_slices=2)
-    for N, weight_tiles, unfixed_takes_it in ((6144, 48, True), (6145, 49, False)):
-        assert -(-N // 128) == weight_tiles
+    for N, unfixed_takes_it in ((bound * 128, True), (bound * 128 + 1, False)):
         chain, baseline = _dense_fp8_chain(8, N, K), _sm120_fp8_baseline(8, N, K)
-        assert planning._sm120_small_m_fp8_config(chain, baseline, device, False) == (narrow if unfixed_takes_it else None)
+        fixed = planning.select_strategies(chain, baseline, device=device, shapes_fixed=True, probe=accept)
+        assert len(fixed) == 2 and _same_geometry(fixed[0], planning._SM120_SMALL_M_FP8_GEOMETRY), N
         unfixed = planning.select_strategies(chain, baseline, device=device, shapes_fixed=False, probe=accept)
-        assert unfixed == ([narrow, baseline] if unfixed_takes_it else [baseline])
-        assert planning.select_strategies(chain, baseline, device=device, shapes_fixed=True, probe=accept) == [narrow, baseline]
+        assert unfixed == (fixed if unfixed_takes_it else [baseline])

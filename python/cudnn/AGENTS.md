@@ -96,12 +96,12 @@ The kernel runs on `ExecutionContext.stream`; torch enqueues H2D uploads, `zero_
   ```
 
 - Use the function's real name and keep default `keep_mangled_name=True`; no compiler flags or symbol rewriting.
-- Verify: `(cd test/python && pytest -q test_frost_kernel_name_prefix.py)`.
+- Verify: `pre-commit run python-source-invariants --all-files` (`scripts/check_python_invariants.py`).
 - The call runs at import and may need a DSL newer than the `pyproject.toml` floor; it is legal only because Rule 7's gate runs before the kernel module is imported.
 
 **Rule 7 — gate the CuTe DSL version at runtime; never assume the installed DSL satisfies your kernel.**
 
-- The DSL floor must not exceed the lowest version any downstream pins exactly or caps: vLLM, SGLang, FlashInfer, TransformerEngine, Megatron-LM, and PyTorch's `torch/_native/cutedsl_utils.py` allowlist (4.8.0 as of 2026-11, set by vLLM/SGLang `==4.8.0`). `pyproject.toml` states it (`>=4.8.0`). The runtime floor `frost.buffers.CUTEDSL_MIN_VERSION` is still `(4, 7, 0)` until a follow-up raises it, so a kernel using a 4.8 API passes `floor=(4, 8, 0)` explicitly. Re-check the downstreams before raising either. Kernel-specific requirements still need runtime checks.
+- The DSL floor must not exceed the lowest version any downstream pins exactly or caps: vLLM, SGLang, FlashInfer, TransformerEngine, Megatron-LM, and PyTorch's `torch/_native/cutedsl_utils.py` allowlist (4.8.0 as of 2026-11, set by vLLM/SGLang `==4.8.0`). `pyproject.toml` states it (`>=4.8.0`). The runtime floor `frost.buffers.CUTEDSL_MIN_VERSION` is the same `(4, 8, 0)`. Re-check the downstreams before raising either. Kernel-specific requirements still need runtime checks.
 - Before a path imports a version-specific DSL API, check `cudnn.frost.buffers.cutedsl_state()` / `cutedsl_too_old()` (floor `CUTEDSL_MIN_VERSION`; a higher kernel floor is passed as `floor=`, never a second version parse) and **decline, or raise an error naming the version** via `cutedsl_requirement_error(what, floor=...)`. The failure must never surface as `AttributeError`/`TypeError`/`ModuleNotFoundError` from the DSL, nor as a `pip install` hint.
 - The gate sits at the caller's entry, before the kernel module import: the op's route check (`_can_route_causal_conv1d_bulk` in `ops/causal_conv1d.py`, `_validated_native_update` in `ops/_causal_conv1d_update.py`), an engine's `check_support`, or the family `__init__` lazy import. Kernel-file module scope may assume the floor only because of that gate (#799).
 - Pass an explicit kernel floor when qualification exceeds the helper floor. Detector: `test_old_dsl_fails_before_kernel_import` (simplified sparse attention, 4.8 floor). Check PyTorch conditional-graph capability before allocating filtered repair state (`test_filtered_runtime_declines_before_allocation`).
@@ -118,7 +118,7 @@ The kernel runs on `ExecutionContext.stream`; torch enqueues H2D uploads, `zero_
   - `cp.async.cg.shared.global.L2::cache_hint` with a `createpolicy` register (`gated_attention_block/kernels/qsa_score_paged.py`) → a DSL compiling with CUDA 13.4+ (cu13 flavor of 4.8.0 under a CUDA 13 driver). Older assemblers mis-encode it on sm_90/sm_100. The kernel reads `CUDA_VERSION` (`L2_HINT_MIN_COMPILER`), traces the plain copy below the floor, and declines a forced `l2_hint=True` by name, stating the observed defect and prescribing the cu13 flavor under a CUDA 13 driver (not a wheel number).
   - `cutlass.cute.experimental` layer (`@cute.experimental.kernel`/`.jit`/`.compile`, IR-level `allocate`/`tma_load`/`dot`/`partition_and_copy`; `gemm/frost/projection_decode`) → 4.8.0. The layer is deprecated, so the entry probes its names before importing the kernel and declines by name (`fp8_projection_decode.DSL_LAYER`, `dsl_layer_error`). No version ceiling.
 - **Bind DSL names that moved between releases through `cudnn._cutlass_compat`**, never their old home (old homes warn and will raise `AttributeError` inside the trace). Objects deprecated in place warn only when used (e.g. `cutlass.utils.StaticPersistentTileScheduler`, `PersistentTileSchedulerParams`); use the vendored `cudnn._cutlass_helpers.static_persistent_tile_scheduler`. Detectors: `test_kernel_module_reads_no_deprecated_name_off_a_dsl_module` and `test_trace_raises_no_deprecation_warning_from_the_kernel_package` (`test/python/gemm/frost/projection_decode/test_fp8_projection_decode.py`); `test_rendering_pins_the_convention` and the trace test in `test/python/gemm/frost/swiglu_decode/test_swiglu_fp4_decode.py`.
-- **A `cutlass.cute.experimental` kernel reads two env namespaces.** Cross-target render needs both `CUTE_DSL_ARCH` and `CUTE_EXPERIMENTAL_DSL_ARCH`. Dumps: `CUTE_EXPERIMENTAL_DSL_KEEP=cubin,ptx` with `CUTE_EXPERIMENTAL_DSL_DUMP_DIR` (`CUTE_DSL_KEEP` dumps nothing), plus `CUTE_EXPERIMENTAL_DSL_NO_CACHE=1` for a real compile. On 4.8.0 the unified `is_experimental=True` spelling does not preprocess such kernels, so keep the layer's own decorators (`test_frost_kernel_name_prefix.py` recognizes both).
+- **A `cutlass.cute.experimental` kernel reads two env namespaces.** Cross-target render needs both `CUTE_DSL_ARCH` and `CUTE_EXPERIMENTAL_DSL_ARCH`. Dumps: `CUTE_EXPERIMENTAL_DSL_KEEP=cubin,ptx` with `CUTE_EXPERIMENTAL_DSL_DUMP_DIR` (`CUTE_DSL_KEEP` dumps nothing), plus `CUTE_EXPERIMENTAL_DSL_NO_CACHE=1` for a real compile. On 4.8.0 the unified `is_experimental=True` spelling does not preprocess such kernels, so keep the layer's own decorators (`scripts/check_python_invariants.py` recognizes both).
 - **PTX compiler output depends on the kernel symbol name.** Rule 6's prefix changes the symbol, so compare "the same kernel" on PTX; do SASS comparisons and instruction-order audits on one rendering with its final symbol.
 - Tests that import a kernel module directly `pytest.skip` on a too-old DSL. CI `oss:` lanes span supported DSL versions (`ci/stages/python_tests/cutedsl.yml`, internal CI); a lane below your floor must show skips, not errors.
 - Keep declaration and execute-preflight validators out of modules that import newer DSL APIs. Exercise the public constructor and preflight in a fresh process on the floor wheel. Detector: `test_gated_block_declaration_and_execute_preflight_do_not_import_cache_kernel`.
@@ -195,7 +195,7 @@ Host-overhead migrations: measure warm enqueue and captured GPU replay separatel
 - The first version where a defect was measured is not its introduction. A lower bound needs evidence from an unaffected earlier release; otherwise exclude the engine until the verified fixed version. Test earlier supported versions in default planning and explicit replay without version-skipping the numerical detector (`test_sdpa_bwd_backend_guard.py`, SM90 ragged backward).
 - **Configuration-specific backend defects need a plan guard** that keeps the engine's valid knobs: filter enumeration records, check explicit replay after the backend resolves missing knobs, and stop delegators/custom ranking from restoring the rejected config. Check at planning/build, not execute; do not query knobs for unguarded families. Detector: `sdpa/frost/test_sdpa_fp8_backend_split_guard.py` (raw-backend controls, constant-V output oracle; correct Stats alone are insufficient).
 - **Provider support is not graph invalidity.** Keep the graph facts of a layout FROST cannot run and let the provider's matcher decline; an empty `invalid` fact record can bypass backend guards. Detector: mixed dense/ragged Q/K/V checks in `test_sdpa_bwd_backend_guard.py`.
-- **Names FlashInfer reads are pinned**: `cudnn.sdpa_capabilities()`, `cudnn.frost.cutedsl_runtime_available(device_cc=None)`, `cudnn.datatypes.torch_to_cudnn_data_type`, `pygraph.selected_engine` / `.backend_plan_entries()`, and private `_SdpaThdBinder.supports_*`, `datatypes._torch_to_cudnn_data_type`. Detector: `test/python/sdpa/frost/test_flashinfer_consumed_surface.py` (host-only, signatures, cc 10.7 + 4.7.x DSL → False). Renaming one requires updating FlashInfer's fallbacks first. The runtime probe is device-aware because the DSL floor is 4.7.0 generally and 4.8.0 on cc 10.7.
+- **Names FlashInfer reads are pinned**: `cudnn.sdpa_capabilities()`, `cudnn.frost.cutedsl_runtime_available(device_cc=None)`, `cudnn.datatypes.torch_to_cudnn_data_type`, `pygraph.selected_engine` / `.backend_plan_entries()`, and private `_SdpaThdBinder.supports_*`, `datatypes._torch_to_cudnn_data_type`. Detector: `test/python/sdpa/frost/test_flashinfer_consumed_surface.py` (host-only, signatures, cc 10.7 + DSL without `sm_107a` → False). Renaming one requires updating FlashInfer's fallbacks first. The runtime probe is device-aware because a DSL at the version floor can still lack `sm_107a`.
 
 **Rule 10 — a kwarg that makes a graph ineligible for the python engines is read by the family's analyzer under the spelling of EVERY op that takes it.**
 
@@ -212,6 +212,7 @@ Host-overhead migrations: measure warm enqueue and captured GPU replay separatel
 - **Do this:** release through `cudnn.frost.tile_dsl.consume`: `consume_then_arrive` (local; elected via `pred=`, counted via `count=`), `consume_then_arrive_on_peer`, `consume_then_read_tile_id_arrive` (scheduler slot credit). Each sums every loaded word, masks with the kernel's release-zero argument and adds it to the barrier address. Pass every value the lanes loaded since acquiring the stage, each once, never a derived value (differences can cancel). Every loading warp releases through the helper itself. Contract and cost: [frost/README.md](frost/README.md).
 - **Where the helper does not fit** (no address operand, e.g. a CTA barrier before a refill or a peer send; or another warp/block releases): put the release behind a store of a result computed from the values and show it in the disassembly; or, for an async-proxy refill (TMA load, bulk copy, cluster launch-control response), put `fence.proxy.async.shared::cta` between the last load and the release. Name the choice in the kernel's shared-memory buffer table and keep the site under warm stress.
 - **Never let the kernel know the mask.** The release-zero argument has exactly one use, `release_zero(arg)`. Any compare/branch/assert/assume on it (even an entry guard `if arg == 0:`) lets the optimizer constant-fold it; an inline-asm zero (`opaque_i32_zero`) is folded by the assembler. The host passes literal 0; non-zero is undefined behaviour.
+- **In-place layout changes.** Compare the lane reading each physical SMEM word with the lane that overwrites it. In the FROST linear-attention FP32 gate scan, the prefix swizzle permutes words within a warp. Consume the raw gate values and rendezvous all participating lanes before the prefix stores. The group barrier after those stores publishes the prefixes to their next consumers. Run Racecheck on both 64- and 128-channel prep geometries.
 - **Tensor memory** (precaution): keep `tcgen05.ld`'s `tcgen05.wait::ld` and the first read of its registers before the release that frees the slot. No exemption for tensor memory.
 - **Scope:** new and changed release sites. Existing sites keep their release arrive, fence or named barrier until moved onto the helper.
 - **Detectors.** Proof: in the disassembly of every shipped rendering, each load of a released stage has a read of every destination register before the release on every path. `warm_stress.assert_release_dependence` pins the helper's chain in PTX; `sdpa/frost/test_tile_dsl_consume_then_arrive.py` applies it to every form against an unsafe twin. Rate bound: `warm_stress.assert_warm_stress` ([test/AGENTS.md](../../test/AGENTS.md)) on a shape that refills the stage within one launch, with at least two thread blocks per SM where possible. Cold functional tests and launch-1-equals-launch-2 checks do not test this.
@@ -241,9 +242,11 @@ Control flow and helpers:
 - `for x in (a, b)` over a Python tuple becomes a dynamic `ir_loop` and cannot iterate heterogeneous objects (`GridConstant[TensorMap]`). Unroll or use `cutlass.range_constexpr`.
 - Never reuse a persistent loop index in a nested unrolled loop. Detectors: GDN-2 `test_prep_fwd_matches_uncut_and_reference`, `test_prep_checkpoint_series` in `linear_attention/test_la.py`.
 - Loaded integer vectors can infer `Int8` without signedness; set the declared dtype before widening to INT32. CuTeDSL 4.8.0 unary integer vector negation can crash; subtract from a typed zero vector. Keep each node's compute dtype. Detector: `gemm/frost/test_matmul_mainloop_fusion.py::test_mainloop_int8_identity_preserves_signed_arithmetic`.
+- **A kernel instance can be compiled more than once.** Never assign a constructor field (`self.<field> = ...`) in `__call__` or a traced method from a per-call argument; the value carries into the next compile of the same instance. Derive a per-trace name instead (`use_discrete_col_sfd` in the MXFP8 dGLU kernels). Detector: `gemm/cutedsl/test_grouped_gemm_dglu_blockscaled_column_outputs.py::test_dglu_column_outputs_across_compiles[without_then_with]`.
 
 Indexing and memory:
 - **Array slices need wide coordinates for wide strides.** In 4.8, `cutlass.Array` slicing (`a[batch, row, head, :]`) multiplies each coordinate by a stride cast to the coordinate's width; an Int64 layout does not prevent overflow. Widen each dynamic sliced coordinate first; full scalar indexing is a different path. Detector: `TestNativeHalfStrides::test_physical_wide_stride` (SM100/SM107 forward). Rerun spill checks per admitted form/dtype after widening (SM107 D256 decode probe at the 96-register limit).
+- **A tensor passed to the kernel as `.iterator` loses its layout.** Check rank, a static unit stride and any static extent where the tensor enters `__call__`, and a dynamic extent at binding on every call. Detector: `gemm/cutedsl/test_grouped_gemm_wgrad_streaming_signal.py::test_kernel_rejects_signal_layout_at_trace`.
 - Widen operands before triangular workspace products in producer and consumer; derive tile decoder bounds from the input extent (`test_triangular_offsets.py`).
 - An unused name can hold a required shared-memory allocation; keep the allocation when a later operand aliases it, remove only the binding (Hq16 sparse-attention teacher kernel, tests in `simplified_sparse_attention/cutedsl/`).
 - **Exact workspace reuse** needs an ownership proof and compiler-visible load-before-store order: keep the aliased load/store in one inline PTX block and hold loaded values in named temporaries until every input is consumed. Partial overlaps and cross-lane readers stay unsafe. Detector: KDA `test_state_chain_summary_alias_capture`; run it from a parent source tree and check the nested kernel module path (the linear-attention conftest overlays its sibling tree, so `cudnn.__file__` alone is insufficient).
@@ -253,11 +256,13 @@ Indexing and memory:
 - Resident block-scale SF words use only TMEM left after accumulator staging; account for every operand, M block and word; keep SF-ready/AB-ready waits and producer-stage release. Detectors: `test_block_scale_resident_sf_tmem_budget`, `test_block_scale_resident_sf_exact_fit`, one-sided dequant numerics in `gemm/frost/test_block_scale_matmul.py`.
 
 Barriers and synchronization:
-- **A named barrier reached from a warp-role branch is a subset barrier.** `pipeline.NamedBarrier` defaults to the aligned-CTA form; lower `barrier_cta_arrive` and `barrier_cta_sync` with `aligned=False` (split-phase protocols, TMEM alloc/dealloc gates). Do not call `TmemAllocator.wait_for_alloc()` there (it rebuilds an aligned barrier). In inline PTX, `bar.sync` is `barrier.sync.aligned`; use `barrier.sync`. Spell subset barriers via `tile_dsl.barrier.named_barrier_sync_unaligned`. Run `compute-sanitizer --tool synccheck` and inspect PTX. Detector: `test_rendering_pins_the_convention` in `test/python/gemm/frost/swiglu_decode/test_swiglu_fp4_decode.py` (five `barrier.sync`, three `bar.sync`).
+- **A named barrier whose participants reach it from different instructions is a subset barrier** (the TMEM-allocation wait of the MMA and epilogue warps). A barrier that every participant reaches at one instruction under warp-uniform control flow (one role's epilogue or scheduler barrier) may use the aligned form. Converting such a barrier to unaligned can change ptxas scheduling and cost kernel time; compare SASS and time before converting one. `pipeline.NamedBarrier` defaults to the aligned-CTA form; lower `barrier_cta_arrive` and `barrier_cta_sync` with `aligned=False` for subset barriers and split-phase protocols. Do not call `TmemAllocator.wait_for_alloc()` there (it rebuilds an aligned barrier). In inline PTX, `bar.sync` is `barrier.sync.aligned`; use `barrier.sync` for a subset barrier. Spell subset barriers via `tile_dsl.barrier.named_barrier_sync_unaligned`. Run `compute-sanitizer --tool synccheck` and inspect PTX. Detectors: `test_warp_role_barriers_are_subset_barriers` in `test/python/gemm/cutedsl/test_grouped_gemm_bf16_canonical.py` (block-scaled grouped GEMMs: TMEM wait unaligned, epilogue and scheduler barriers aligned); `test_rendering_pins_the_convention` in `test/python/gemm/frost/swiglu_decode/test_swiglu_fp4_decode.py` (that kernel keeps every role barrier unaligned: five `barrier.sync`, three `bar.sync`).
 - A nonblocking barrier arrival must complete before the same warp reuses that barrier; use a separate barrier for tile completion when consumers can outrun producers. Detector: `test_canonical_jax_glu_hadamard_quant_delayed_act`.
-- An `empty` mailbox acknowledgement must order prior reads before the producer overwrites (write-after-read, even for read-only consumers); `bar.warp.sync` is insufficient. Keep the MoE scheduler's release arrives. Detector: `test_moe_block_scale_mailbox_acknowledgements_order_prior_reads` in `gemm/frost/test_template_epilogue_parity.py`. Rule 11 is the general form.
+- An `empty` mailbox acknowledgement must order prior reads before the producer overwrites (write-after-read, even for read-only consumers); `bar.warp.sync` is insufficient. Keep the MoE scheduler's release arrives. Detector: the `mailbox-release` rule of `scripts/check_python_invariants.py` (pre-commit hook `python-source-invariants`). Rule 11 is the general form.
+- **A singleton tiled output dimension can lose an out-of-range CTA coordinate.** For discrete fixed-N GLU, CuTe may compact `RestN=1` to stride zero: excess cluster-N CTAs then alias valid C/D TMA stores instead of receiving an out-of-bounds coordinate. Predicate output stores and amax on the logical tile bound, while all CTAs keep participating in pipelines/barriers; retain explicit SF bounds. Detector: `test_gate_then_up_interleave128_feature_matrix` with F128 and cluster-N 2/4, both branch layouts.
 - **TMA-store epilogue buffer reuse.** Every `PipelineTmaStore.producer_commit()` needs a `producer_acquire()` in the issuing thread before the buffer is rewritten (after commit before the barrier, or before the next write). `producer_tail()` waits only at exit; another store's acquire can mask a missing one, so check every configuration that drops it (#2350). Detectors: `gemm/cutedsl/test_tma_store_buffer_reuse.py` (host-only), `gemm/cutedsl/test_grouped_gemm_glu.py::test_rubin_mxfp8_glu_without_c_matches_with_c`.
 - **`griddepcontrol.launch_dependents` behind warp-role branches fires at the first role reaching it.** Name the role in "released at the end" and document the consumer's obligation to issue its own wait. Detector: `test_dependent_that_waits_reads_the_eager_bytes` (SwiGLU FP4 decode); rendering pin counts one `launch_dependents`.
+- **An outcome test of a `pdl_mode` cannot see a missing exit `griddepcontrol.wait` or a missing `griddepcontrol.launch_dependents` after the wait** (with either deleted, the BF16 wgrad dependent-copy tests still passed). Pin where the kernel issues the wait and the trigger in its PTX. Detector: `test_bf16_pdl_placement_in_ptx` in `test/python/gemm/cutedsl/test_grouped_gemm_wgrad_pdl.py`.
 
 Instruction-level traps:
 - **The assembler folds `rcp.approx.ftz.f32` of an immediate.** State such factors as bits (`tile_dsl.pointwise.opaque_fp4_max_rcp()`, `0x3E2AAAAB`). Detectors: `test_rendering_of_every_helper` (`test/python/sdpa/frost/test_tile_dsl_quant_helpers.py`), SwiGLU FP4 rendering pin (two `rcp.approx.ftz.f32` per block-scale chain).
@@ -292,6 +297,11 @@ Performance claims:
 
 Public functions (`cudnn.ops.<op>_<direction>(...)` / `..._jax(...)`, see `docs/operations/api_conventions.md`) allocate outputs and return them in a stable documented order. PyTorch functions return a **`TupleDict`**; JAX functions return a plain tuple or dict (`jax.jit` rejects `TupleDict`).
 
+`linear_attention/frost/jax_launch.py` records each FROST plan's host and
+constexpr arguments through the builder's `compile_host` hook and binds XLA
+buffers through the same plan. Keep recordings local to the plan so concurrent
+traces each retain their own launch arguments.
+
 JAX: tracers do not reveal buffer placement. A default device may supply tuning properties only if launch and scratch sizes stay valid on every supported execution device. Pin the compiler architecture and query shared-memory limits for the build device; unrelated GPUs must not affect eligibility. Cache launchers by full configuration including device. Tests use `jax.default_device` without hiding other GPUs and reuse jitted functions on non-default devices with changed inputs and gradients (`test/python/norm/jax/test_norm_jax.py`).
 
 ## Adding a new frontend-only API — required checklist
@@ -307,6 +317,36 @@ Follow the `cutedsl-kernel-integration` skill (`skills/cutedsl-kernel-integratio
 
 ## Other notes
 
+### Adding a convolution graph engine family
+
+Use `conv/frost/fprop_heuristics.py` entry points and upstream dense analysis; keep
+only the private 2D reader in `conv/frost/family_analyzer.py`. Dense and 2D
+analysis do not share cache identity or cross-reader exception isolation. Reuse `ConvFamilyEngine` and `FamilySelector`; register
+an append-only manifest slot with `opt_in=True` explicitly. Decline unsupported suffixes, layouts,
+precision, multiplier and padding before importing the kernel or compiling it.
+
+Use existing public knob meanings and complete replay records. Automatic
+candidate order and placement come from public synthetic measurements and an
+independent hold-out, never a customer-shape lookup or CI timing assertion.
+Test candidate legality and transport independently of the measured winner.
+
+Compile fake tensor declarations through `frost.compiled_cache`, with the full
+configuration, declaration and source identity in the key. Gate the installed
+DSL version, target and compiler flavor before kernel import. Promise alignment
+only when the current bindings enforce it, and bound rounded CTA indices and
+masked halo arithmetic as well as logical tensor sizes. A compact physical
+address view is metadata; a repack is an extra kernel and must be declined.
+Pass the caller's raw stream to the compiled entry, including zero. Reserve any
+scratch through the caller workspace contract; no graph-owned device memory.
+
+`test_depthwise_configs.py`, `test_depthwise_support.py`,
+`test_depthwise_numerics.py`, `test_depthwise_execution.py` and
+`test_depthwise_gates.py` cover explicit replay, support boundaries, NaN-prefilled
+outputs, current-pointer validation, caller streams, cache reuse and replay.
+Qualify every legal replay configuration under memcheck, racecheck and synccheck,
+even when the automatic selector does not propose it. Source-port commits stay
+separate from import-only and formatter-only commits for device-code review.
+
 - `wrapper.py` `Graph` context manager requires cuDNN backend ≥ 9.12 (`backend_version() >= 91200`) and builds plans on `__exit__`.
 - Torch custom ops live with their operation family, may be re-exported from `experimental/ops/` (pattern: `docs/utilities/adding_torch_custom_ops.md`), cache built graphs per config and use stable `_UIDs` enums.
 - dtype conversions go through `datatypes.py`, which probes torch/cutlass lazily; keep it lazy.
@@ -318,6 +358,18 @@ Follow the `cutedsl-kernel-integration` skill (`skills/cutedsl-kernel-integratio
 Training may compact valid active indices only if forward and backward share that exact metadata. Score targets preserve original slots, mask invalid/inactive entries, and normalize over retained slots after summing heads; never expose compacted indices as target order. Detector: `deepseek_sparse_attention/cutedsl/test_DSA_training.py::test_native_training_and_original_score_slots`.
 
 ## Linear-attention decay factorisation range
+
+SM90 KDA apply kernels round state operands to BF16 for MMA. Do not derive
+the span transition by subtracting seeded apply results: `F(I,V)-F(0,V)`
+amplifies their V-dependent rounding. Use the direct FP32 summary engine.
+Its weak-decay path uses `expm1(g)` with FMA instead of materializing a
+rounded near-one factor; `test/python/linear_attention/hopper/test_kda_summary_sm90.py` pins V independence,
+FP64 state/transition parity, and 64-span composition without relaxing tolerances.
+The 16-token SM90 staging shares K/gate preprocessing without reassociating the
+recurrence, so its existing FP32 goldens remain unchanged. Alias checks must
+exclude zero-length address intervals even when a `DeviceView` carries a nonnull
+pointer inside another allocation; the same suite's
+`test_current_empty_input_does_not_alias_output` is the detector.
 
 Splitting decay `2^(g[t] - g[s])` into `exp2(+g[t])` and `rcp(exp2(g[s]))` on separate MMA operands breaks inside the documented gate range `alpha = exp(g)` in (0, 1]: at an in-tile log2 prefix of -126 with bf16 operands (NaN) and about -16 with fp16 (overflow). Tests drawing `alpha` from `uniform(0.5, 1)` miss this.
 

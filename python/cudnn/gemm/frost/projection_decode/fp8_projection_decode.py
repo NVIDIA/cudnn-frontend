@@ -47,11 +47,21 @@ a consumer launched without the attribute is unaffected.
 
 Rules 1-5 on the execute path: views only (``view(torch.uint8)``, ``reshape(1)``), no conversion, no copy, no device allocation, no
 device read; the launch goes onto torch's current stream of the entry's device.
+
+``out`` CAN BE A BUFFER ANOTHER DIRECT-CALL ENTRY OF THE DEVICE ALLOCATED FOR ITSELF AND RECORDED
+(``cudnn.frost.init_order``), whose initialization (a zero-fill, a fill torch adds under deterministic algorithms, a write its stream
+still owes a recycled block) is still queued on the stream that allocated it.  This entry allocates nothing, but its launch is ordered
+behind every such pending initialization of the bytes it writes, on whatever stream it runs: the launch stream waits for the event
+recorded behind the allocation -- no host wait, never a synchronization of a stream or of the device; under a stream capture the call
+waits for that ONE event on the host before its captured launch; nothing is read once the device has no pending record.  The operands
+the launch only reads stay the caller's to order.
 """
 
 from typing import Any, Dict, Optional, Tuple
 
+from cudnn.frost import init_order  # imports no framework at module level
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.pdl import cleared
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
 from .kernel.fp8_projection_decode_config import (
@@ -85,15 +95,10 @@ DSL_FLOOR_TEXT = ".".join(str(x) for x in DSL_FLOOR)
 #: refuses a Rubin target on a compiler up to CUDA 13.3 -- from inside the trace, as an internal error.  A default install binds the
 #: CUDA 12 flavor even under a CUDA 13 driver, so the combination is reachable on a real cc 10.7 part.
 DSL_COMPILER_FLOORS = {(10, 7): (13, 4)}
-#: the DSL names the kernel module binds at import or trace time, per module: probed before the kernel module is imported, so a DSL
-#: that clears the version floor but lacks the layer (a later release that folded it away, a differently numbered build) declines by
-#: name instead of raising from inside the DSL
+#: Probe these DSL exports before importing the kernel so a missing symbol gives a named decline.
 DSL_LAYER = (
-    (
-        "cutlass.cute.experimental",
-        ("jit", "kernel", "compile", "allocate", "tma_load", "dot", "partition_and_copy", "make_tmem_layout_acc", "make_t2r_rmem_layout", "get_cta_v_map_ab")
-        + ("OperationTypeEnum",),
-    ),
+    ("cutlass.cute.experimental", ("jit", "kernel", "compile", "allocate", "tma_load", "dot", "partition_and_copy", "OperationTypeEnum")),
+    ("cutlass.cute.experimental.utils", ("make_tmem_layout_acc", "make_t2r_rmem_layout", "get_cta_v_map_ab")),
     ("cutlass.utils.blackwell_helpers", ("make_trivial_tiled_mma", "make_smem_layout_a", "make_smem_layout_b", "get_tmem_load_op")),
     (
         "cutlass.cute.arch",
@@ -325,6 +330,8 @@ class Fp8ProjectionDecode:
         self.cfgs: Dict[int, Cfg] = {rows: self._resolve(rows) for rows in range(1, MAX_ROWS + 1)}
         self.compiled: Dict[Cfg, Any] = {}
         self._kernel_module = None
+        #: the device's records of entry-owned allocations whose initialization may be pending (shared by every entry of the device)
+        self._pending = init_order.pending_of(self.device)
 
     def _resolve(self, rows: int) -> Cfg:
         """The validated rendering of one row count: the given form, or the pick on this part's readings."""
@@ -333,7 +340,7 @@ class Fp8ProjectionDecode:
             form = pick(self.numerics, rows, r["SM_COUNT"], r["SMEM_PER_SM_BYTES"], r["SMEM_OPTIN_BYTES"])
         else:
             form = self.form
-        cfg = resolve_form(self.numerics, rows, form, r, pdl=self.pdl, pdl_release=self.pdl_release)
+        cfg = cleared(resolve_form(self.numerics, rows, form, r, pdl=self.pdl, pdl_release=self.pdl_release))
         try:
             validate_cfg(cfg)
         except ValueError as e:
@@ -419,5 +426,8 @@ class Fp8ProjectionDecode:
         # operands are built under the same guard -- their export negotiates with the current device, which need not be the entry's.
         with torch.cuda.device(self.device):
             args = self._kernel_module.launch_args(weight.view(torch.uint8), activation.view(torch.uint8), out, scale.reshape(1))
-            self.compiled[cfg](*args, cuda.CUstream(torch.cuda.current_stream(self.device).cuda_stream))
+            stream = torch.cuda.current_stream(self.device)
+            if self._pending:  # empty in the steady state: a warm call does nothing here
+                init_order.order_behind(self._pending, stream, (init_order.span(out),))
+            self.compiled[cfg](*args, cuda.CUstream(stream.cuda_stream))
         return out

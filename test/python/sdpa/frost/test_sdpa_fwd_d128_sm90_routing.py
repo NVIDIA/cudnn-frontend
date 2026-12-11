@@ -33,8 +33,8 @@ def _two_flavor_row(**over):
     shipped row (test_two_flavor_policy_retains_the_historical_geometry); ``over`` varies one field."""
     row = dataclasses.replace(
         _caps(),
-        tile_ms_by_d_shape=((_D128, frozenset({64, 128})),),
-        tile_ns_by_d_shape=((_D128, frozenset({64, 128})),),
+        tile_ms_by_d_shape=((_D128, frozenset({64, 128})), ((192, 128), frozenset({64, 128}))),
+        tile_ns_by_d_shape=((_D128, frozenset({64, 128})), ((192, 128), frozenset({64, 96}))),
     )
     return dataclasses.replace(row, **over)
 
@@ -70,6 +70,31 @@ def test_sm90_d128_set_leads_only_from_its_query_row_floor():
             for s_q in (floor, max(floor, 512)):
                 sets = heuristics._sm90_d128_knob_sets(spec, _facts(h_q=h_q, h_kv=h_kv, s_q=s_q, s_kv=4096, **mask))
                 assert len(sets) == 1 and (sets[0].tile_m, sets[0].tile_n) == (128, 128), (h_q, h_kv, mask, s_q, sets)
+
+
+def test_sm90_d192x128_split_lead_fills_at_most_one_wave():
+    """The D192/V128 lead splits KV only on a launch of at most half a wave of CTAs: the split set leads, is a power of two
+    whose launch fits one wave, is admitted by the row, and is followed by the unsplit set. A launch past half a wave leads
+    unsplit alone, and the split does not grow with the head count."""
+    import cudnn
+    from cudnn.sdpa.fwd import engines, heuristics
+
+    spec = engines.sm100_legacy_policy_spec(_ROW)
+    bf16 = dict(dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, causal=True, bottom_right=True)
+    for s_kv in (2048, 8192, 32768):
+        last = None
+        for h_q in (8, 16, 32, 64, 66, 67, 96, 128):
+            facts = _facts((192, 128), b=1, h_q=h_q, h_kv=h_q // 2 if h_q % 2 == 0 else h_q, s_q=128, s_kv=s_kv, **bf16)
+            sets = heuristics._sm90_d128_knob_sets(spec, facts)
+            split = sets[0].split_kv
+            if 2 * h_q > facts.device_sm_count:
+                assert [s.split_kv for s in sets] == [1], (s_kv, h_q, sets)
+            elif split > 1:
+                assert split & (split - 1) == 0 and split * h_q <= facts.device_sm_count, (s_kv, h_q, split)
+                assert len(sets) == 2 and sets[1] == dataclasses.replace(sets[0], split_kv=1, sched_policy=sets[1].sched_policy), sets
+            assert heuristics.mismatch(spec.capabilities, facts, sets[0]) is None, (s_kv, h_q, sets[0])
+            assert last is None or split <= last, (s_kv, h_q, split, last)
+            last = split
 
 
 def test_sm90_d128_sched_proposals_stay_in_the_legal_domain():
@@ -183,16 +208,25 @@ def test_two_flavor_policy_retains_the_historical_geometry():
 
 # --- The row against config_sm90 (rule 8b': row and adapter read the same constants) -------
 
+
 # Each D128_NOT_SERVED key as an exact (128, 128) graph declares it (facts) or a knob set asks for it (knobs).
+class _Fp32Bias:
+    """A bias tensor declaration's dtype, the one field the row reads from it."""
+
+    def get_data_type(self):
+        import cudnn
+
+        return cudnn.data_type.FLOAT
+
+
 _NOT_SERVED_GRAPHS = {
-    "thd": (dict(thd=True, padded=True), {}),
     "paged": (dict(has_paged_kv=True, page_size=64, padded=True), {}),
     "split_kv": ({}, dict(split_kv=2)),
     "sink": (dict(has_sink=True), {}),
     "window_left": (dict(causal=True, window_left=16), {}),
     "window_right": (dict(right_band_widening=True, right_bound=4), {}),
-    "lengths": (dict(padded=True), {}),
     "pack_gqa": (dict(h_kv=2), dict(pack_gqa=True)),
+    "bias_fp32": (dict(has_bias=True, bias_t=_Fp32Bias(), bias_dim=(1, 1, 512, 512), bias_stride=(512 * 512, 512 * 512, 512, 1)), {}),
 }
 
 
@@ -213,6 +247,10 @@ def test_the_row_mirrors_config_sm90_feature_by_feature():
         reason = engines.mismatch(row, facts, engines.SdpaFwdKnobs(tile_m=128, tile_n=128, **asked))
         assert reason == f"SM90's 128 x 128 tile (the D128 template) does not serve {c.D128_NOT_SERVED[key]}", (key, reason)
     assert "decode" not in c.D128_NOT_SERVED
+    # Dense-K/V THD is served on the pinned 128 x 128 tile (D128_PINNED_ONLY).
+    thd = _facts(128, thd=True, padded=True)
+    for tile in (64, 128):
+        assert engines.mismatch(row, thd, engines.SdpaFwdKnobs(tile_m=tile, tile_n=tile)) is None, tile
     decode = _facts(128, s_q=1)
     assert engines.mismatch(row, decode, engines.SdpaFwdKnobs(tile_m=64, tile_n=64)) is None
     assert (engines.mismatch(row, decode, engines.SdpaFwdKnobs(tile_m=128, tile_n=128)) or "").startswith("s_q == 1 (decode) is outside")
@@ -342,7 +380,7 @@ def test_tile_knobs_are_judged_per_flavor(d, tile, why):
         pytest.param(128, 512, 256, {}, "unpadded bottom-right S_q > S_kv is not yet supported on SM90", id="d128"),
         pytest.param(128, 256, 512, {}, None, id="d128-s_q-below-s_kv"),
         pytest.param(128, 512, 512, {}, None, id="d128-square"),
-        pytest.param(128, 512, 256, dict(padded=True), "SM90's 128 x 128 tile (the D128 template) does not serve per-batch lengths", id="d128-padded"),
+        pytest.param(128, 512, 256, dict(padded=True), None, id="d128-padded"),
         pytest.param(512, 512, 256, {}, None, id="d512"),
         pytest.param((264, 504), 512, 256, {}, None, id="envelope"),
     ],
@@ -350,7 +388,7 @@ def test_tile_knobs_are_judged_per_flavor(d, tile, why):
 def test_unpadded_bottom_right_above_s_kv_is_declined_at_d128(d, s_q, s_kv, declared, why):
     """The SM90 adapter declines unpadded bottom-right causal with S_q > S_kv at build on every flavor (its pending case;
     the cc 9.0 suite pins that side). On the 128 x 128 tile the shipped row declines it too, with the adapter's message, so
-    no D128 plan is ranked that cannot build; a padded graph meets the lengths decline first. The 64 x 64 tile, at D512,
+    no D128 plan is ranked that cannot build; a padded graph reads runtime lengths. The 64 x 64 tile, at D512,
     its envelope and (128, 128) alike, still ranks it and leaves the decline to the adapter, and on the 128 x 128 tile
     bottom-right with S_q <= S_kv and top-left causal at S_q > S_kv are served."""
     from cudnn.sdpa.fwd import engines
@@ -456,18 +494,39 @@ def test_the_shipped_row_proposes_each_flavors_own_geometry(kind):
 def test_pick_flavor_without_features_takes_d128_at_exactly_128():
     """Over the default pool (D512 alone) every declaration selects D512. Over the full pool, with no
     declared feature, D128 is picked at exactly (128, 128), its floor of 127 as the row will declare
-    it, and D512 everywhere else."""
+    it, each exact flavor at its own pair, and D512 everywhere else."""
     from cudnn.sdpa.fwd import config_sm90 as c
 
     pairs = [(a, b) for a in range(8, 513, 8) for b in range(8, 513, 8)]
     assert {c.pick_flavor(*pair) for pair in pairs} == {c.D512_FLAVOR}
     assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == c.D128_FLAVOR} == {(128, 128)}
     assert c.pick_flavor(520, 512, c.FLAVORS) == c.D512_FLAVOR, "total: head_dims_mismatch, not the picker, declines it"
-    assert c.FLAVORS == (c.D128_FLAVOR, c.D512_FLAVOR)
-    assert c.FLAVOR_TILES == {c.D512_FLAVOR: (c.TILE_M, c.TILE_N), c.D128_FLAVOR: (128, 128)}
+    for flavor in c.FLAVOR_EXACT:
+        assert {pair for pair in pairs if c.pick_flavor(*pair, c.FLAVORS) == flavor} == {flavor}
+    assert set(c.FLAVOR_TILES) == set(c.FLAVORS) and c.FLAVORS[-1] == c.D512_FLAVOR
 
 
-@pytest.mark.parametrize("feature", ["thd", "paged", "split_kv", "sink", "window_left", "window_right", "lengths", "pack_gqa"])
+@pytest.mark.parametrize("feature", ["thd", "paged", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32", "bias"])
+def test_pick_flavor_keeps_each_not_served_feature_on_d512_at_d192(feature):
+    """The D192/V128 template's table: a (192, 128) declaration naming a feature it does not serve (any additive bias
+    included) selects D512, and validate_params refuses the same declaration for flavor D192/V128."""
+    from cudnn.sdpa.fwd import config_sm90 as c
+
+    assert feature in c.D192_128_NOT_SERVED
+    assert c.pick_flavor(192, 128, c.FLAVORS, frozenset({feature})) == c.D512_FLAVOR
+    assert c.pick_flavor(192, 128, c.FLAVORS, frozenset({"lengths"})) == c.D192_128_FLAVOR
+
+
+def test_pick_flavor_keeps_dense_split_on_d192():
+    """The D192/V128 template serves a dense KV split; the wider multi-Q geometries still send it to D512."""
+    from cudnn.sdpa.fwd import config_sm90 as c
+
+    assert "split_kv" not in c.D192_128_NOT_SERVED
+    assert c.pick_flavor(192, 128, c.FLAVORS, frozenset({"split_kv", "lengths"})) == c.D192_128_FLAVOR
+    assert all("split_kv" in c.NOT_SERVED[flavor] for flavor in (c.D128_FLAVOR, c.D192_FLAVOR, c.D256_FLAVOR))
+
+
+@pytest.mark.parametrize("feature", ["paged", "split_kv", "sink", "window_left", "window_right", "pack_gqa", "bias_fp32"])
 def test_pick_flavor_keeps_each_not_served_feature_on_d512(feature):
     """Decided once, up front: a (128, 128) declaration naming a feature D128 does not serve selects
     D512 directly, with or without other features; one D128 serves selects D128."""
@@ -479,6 +538,17 @@ def test_pick_flavor_keeps_each_not_served_feature_on_d512(feature):
     assert c.pick_flavor(128, 128, c.FLAVORS, frozenset({"a_feature_d128_serves"})) == c.D128_FLAVOR
 
 
+def test_pick_flavor_takes_pinned_only_features_on_a_pinned_pool():
+    """THD selects D128 only from a pool without the D512 body (a pinned 128 tile); otherwise the D512 body keeps it."""
+    from cudnn.sdpa.fwd import config_sm90 as c
+
+    for feature in c.D128_PINNED_ONLY:
+        assert feature not in c.D128_NOT_SERVED
+        assert c.pick_flavor(128, 128, c.FLAVORS, frozenset({feature, "lengths"})) == c.D512_FLAVOR
+        assert c.pick_flavor(128, 128, (c.D128_FLAVOR,), frozenset({feature, "lengths"})) == c.D128_FLAVOR
+        assert c.pick_flavor(128, 128, (c.D128_FLAVOR,), frozenset({feature, "paged"})) == c.D512_FLAVOR
+
+
 def test_declared_features_spells_each_flag_once():
     """Absent bounds and plain causal (a right bound of 0) name nothing; each other flag names itself."""
     from cudnn.sdpa.fwd import config_sm90 as c
@@ -486,8 +556,8 @@ def test_declared_features_spells_each_flag_once():
     assert c.declared_features() == c.declared_features(window_left=None, window_right=0, split_kv=1) == frozenset()
     assert c.declared_features(window_left=0) == {"window_left"}
     assert c.declared_features(window_right=1) == {"window_right"}
-    named = c.declared_features(thd=True, sink=True, window_left=4, window_right=2, lengths=True, pack_gqa=True, paged=True, split_kv=2)
-    assert named == set(c.D128_NOT_SERVED)
+    named = c.declared_features(thd=True, sink=True, window_left=4, window_right=2, lengths=True, pack_gqa=True, paged=True, split_kv=2, bias_fp32=True)
+    assert named == set(c.D128_NOT_SERVED) | c.D128_PINNED_ONLY | {"lengths"}
 
 
 def test_d128_refusal_and_the_picker_read_one_table():
@@ -505,9 +575,13 @@ def test_d128_refusal_and_the_picker_read_one_table():
         pack_gqa=(False, True),
         page_size=(0, 64),
         split_kv=(1, 2),
+        has_bias=(False, True),
+        bias_fp32=(False, True),
     )
     for values in itertools.product(*flags.values()):
         params = dataclasses.replace(c.TemplateParams(), **dict(zip(flags, values)))
+        if params.bias_fp32 and not params.has_bias:
+            continue  # names the dtype of no bias: refused by both flavors (test_sm90_bias_template_refuses_unserved_legs)
         declared = c.declared_features(
             thd=params.thd_varlen,
             sink=params.has_sink,
@@ -517,13 +591,15 @@ def test_d128_refusal_and_the_picker_read_one_table():
             pack_gqa=params.pack_gqa,
             paged=params.page_size != 0,
             split_kv=params.split_kv,
+            bias_fp32=params.bias_fp32,
         )
         try:
             c.validate_params(params, flavor=c.D128_FLAVOR)
             refused = False
         except ValueError as exc:
             refused = str(exc).startswith("SM90 D128 does not serve ")
-        assert refused == (c.pick_flavor(128, 128, c.FLAVORS, declared) == c.D512_FLAVOR), (values, declared)
+        # Against the pinned 128 tile's pool, which also takes the D128_PINNED_ONLY features.
+        assert refused == (c.pick_flavor(128, 128, (c.D128_FLAVOR,), declared) == c.D512_FLAVOR), (values, declared)
 
 
 def test_d128_template_refuses_at_load_what_the_picker_keeps_away():
@@ -559,16 +635,15 @@ def test_d512_template_params_messages_are_unchanged():
 @pytest.mark.parametrize(
     ("over", "feature"),
     [
-        (dict(thd_varlen=True, seq_kv_lens_present=True), "THD"),
         (dict(has_sink=True), "attention sinks"),
         (dict(window_left=16), "a sliding window"),
         (dict(window_right=4), "a widened right band"),
-        (dict(seq_kv_lens_present=True), "per-batch lengths"),
         (dict(pack_gqa=True, qh_per_kh=2), "PackGQA"),
         (dict(page_size=64, seq_kv_lens_present=True), "paged KV"),
         (dict(split_kv=2), "split-KV"),
+        (dict(has_bias=True, bias_fp32=True, head_tile=128), "an FP32 additive bias"),
     ],
-    ids=["thd", "sink", "swa", "right-band", "lengths", "pack-gqa", "paged", "split"],
+    ids=["sink", "swa", "right-band", "pack-gqa", "paged", "split", "fp32-bias"],
 )
 def test_d128_template_params_refuse_what_d512_keeps(over, feature):
     """validate_params(flavor=D128), one case per refusal; each is a specialization D512 accepts."""
@@ -584,13 +659,23 @@ def test_d128_template_params_accept_the_dense_subset_under_their_own_name():
     from cudnn.frost.tile_dsl.constants import SCHED_LPT_L2
     from cudnn.sdpa.fwd import config_sm90 as c
 
-    for over in ({}, dict(causal=True), dict(causal=True, bottom_right=False), dict(has_lse=True, stats_log2=True), dict(scale_mode=c.SCALE_NEGATIVE)):
+    for over in (
+        {},
+        dict(causal=True),
+        dict(causal=True, bottom_right=False),
+        dict(has_lse=True, stats_log2=True),
+        dict(scale_mode=c.SCALE_NEGATIVE),
+        dict(has_bias=True),
+        dict(has_bias=True, causal=True, intra_wg_overlap=True, persistent=True, causal_walk=1),
+        dict(thd_varlen=True, seq_kv_lens_present=True, causal=True, intra_wg_overlap=True),
+        dict(thd_varlen=True, seq_kv_lens_present=True, head_tile=128, batch_invariant=True),
+    ):
         c.validate_params(dataclasses.replace(c.TemplateParams(), **over), flavor=c.D128_FLAVOR)
     c.validate_params(dataclasses.replace(c.TemplateParams(), qh_per_kh=8, sched_policy=SCHED_LPT_L2), flavor=c.D128_FLAVOR)
     with pytest.raises(ValueError, match=r"^SM90 D128 scale mode must be positive, zero, or negative$"):
         c.validate_params(dataclasses.replace(c.TemplateParams(), scale_mode=2), flavor=c.D128_FLAVOR)
-    with pytest.raises(ValueError, match=r"^SM90 has no \(256, 256\) template"):
-        c.validate_params(c.TemplateParams(), flavor=(256, 256))
+    with pytest.raises(ValueError, match=r"^SM90 has no \(96, 96\) template"):
+        c.validate_params(c.TemplateParams(), flavor=(96, 96))
 
 
 # --- The shared SM90 prepared host (read from source: no trace, no device) -------
@@ -607,6 +692,7 @@ def _sm90_host_sources():
     return [ast.parse((root / name).read_text(encoding="utf-8")) for name in ("d128_f16_multi_q/kernel.py", "f16_three_wg/kernel.py", "prepared_host.py")]
 
 
+@pytest.mark.host_only(80)
 def test_d128_template_fits_the_shared_sm90_prepared_host():
     """D128 launches through D512's prepared host, so that host's contract is D128's too: both templates import the same
     host entries and export the same PREPARED_* values, D128's ``__call__`` takes D512's parameters (the host passes
@@ -651,9 +737,14 @@ def test_d128_template_fits_the_shared_sm90_prepared_host():
         functions = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
         return assigned(method(tree, "__init__"), "self").union(*(assigned(f, "kernel") for f in functions))
 
-    assert ("host", "_host") in host_imports(d512) and host_imports(d128) == host_imports(d512), (host_imports(d128), host_imports(d512))
+    # Both templates take an additive bias, so both import the bias host and append the bias operand to __call__.
+    assert {("host", "_host"), ("host_bias", "_host_bias")} <= set(host_imports(d512)), host_imports(d512)
+    # D512 alone serves score outputs, so it additionally imports the score host; every other entry is shared.
+    assert ("host_scores", "_host_scores") in host_imports(d512) and ("host_scores", "_host_scores") not in host_imports(d128)
+    assert [i for i in host_imports(d512) if i[0] != "host_scores"] == host_imports(d128), (host_imports(d128), host_imports(d512))
     assert exports(d512) and exports(d128) == exports(d512), (exports(d128), exports(d512))
-    assert call_args(d128) == call_args(d512), (call_args(d128), call_args(d512))
+    scores = ["score_max", "score_sum_exp"]
+    assert call_args(d512)[-2:] == scores and call_args(d128) == call_args(d512)[:-2] and call_args(d128)[-1] == "bias", (call_args(d128), call_args(d512))
     head, extra = compile_args(d128)[: len(compile_args(d512))], compile_args(d128)[len(compile_args(d512)) :]
     assert head == compile_args(d512) and set(extra) <= {"persistent_ctas"}, (compile_args(d128), compile_args(d512))
     reads = {n.attr for n in ast.walk(host) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "kernel"}
@@ -782,7 +873,9 @@ def test_d128_causal_claim_is_the_int_0_or_1_on_a_persistent_causal_natural_reco
         c.validate_params(_record(**_CAUSAL_PERSISTENT, causal_claim=claim), flavor=c.D128_FLAVOR)
     with pytest.raises(ValueError, match="^SM90 D512 has no causal claim counter"):
         c.validate_params(_record(causal_claim=1))
-    assert [f.name for f in dataclasses.fields(c.TemplateParams)][-2:] == ["causal_walk", "causal_claim"]
+    # Pinned from the segment, as test_d128_switch_fields_are_appended_last does: fields appended later still pass.
+    names = [f.name for f in dataclasses.fields(c.TemplateParams)]
+    assert names[names.index("causal_walk") + 1] == "causal_claim", names
     assert c.TemplateParams().causal_claim == c.D128_CLAIM_OFF == 0 and c.D128_CLAIM_WORKSPACE_BYTES == 128
 
 
@@ -826,6 +919,7 @@ def test_d128_claim_hand_out_runs_every_item_once_and_leaves_the_item_count():
         assert sorted(ran) == list(range(items)) and ends == n and counter == items, (items, ctas)
 
 
+@pytest.mark.host_only(80)
 def test_d128_claim_counter_contract_is_one_in_python_and_the_binder():
     """The claim counter's workspace contract has one value on every side: config_sm90.D128_CLAIM_WORKSPACE_BYTES (the
     adapter's scratch_workspace_bytes), the native dense binder's kClaimWorkspaceBytes (its ordered path's check and
@@ -840,17 +934,20 @@ def test_d128_claim_counter_contract_is_one_in_python_and_the_binder():
     from cudnn.sdpa.fwd import prepared
 
     root = pathlib.Path(__file__).resolve().parents[4]  # the source tree this test file sits in
-    binder = (root / "python" / "pygraph" / "sdpa_dense_binding.cpp").read_text()
+    pygraph = root / "python" / "pygraph"
+    binder = (pygraph / "sdpa_dense_binding.cpp").read_text()
     assert re.search(r"constexpr int64_t kClaimWorkspaceBytes = (\d+);", binder).group(1) == str(c.D128_CLAIM_WORKSPACE_BYTES) == "128"
-    for name in ('"supports_claim_counter"', '"ordered_workspace_bytes"', 'get_driver_entry_point("cuMemsetD32Async")', 'flag("claim_counter")'):
+    assert '#include "sdpa_memset_d32.h"' in binder and 'get_driver_entry_point("cuMemsetD32Async")' in (pygraph / "sdpa_memset_d32.h").read_text()
+    for name in ('"supports_claim_counter"', '"ordered_workspace_bytes"', 'flag("claim_counter")'):
         assert name in binder, name
-    reset = binder[binder.index("reset_claim_counter(int64_t workspace") :]
+    reset = binder[binder.index("reset_words(int64_t workspace") :]
     assert "fill_word_" not in reset[: reset.index("first_scalar_role")]
     assert "claim_counter" in prepared.DenseLaunchSpec.__slots__
     api_src = (root / "python" / "cudnn" / "sdpa" / "fwd" / "api_dsl.py").read_text()
     assert re.search(r"^D128_CAUSAL_CLAIM: int = [01]$", api_src, re.M) and re.search(r"^D128_CLAIM_MIN_ROUNDS: int = \d+$", api_src, re.M)
 
 
+@pytest.mark.host_only(80)
 def test_each_causal_claim_is_its_own_module_and_digest():
     """A persistent causal record's two claim values are two modules with two digests (two compile keys), each carrying
     its value as CAUSAL_CLAIM; the record's default (0) is its static stride module."""
@@ -865,6 +962,7 @@ def test_each_causal_claim_is_its_own_module_and_digest():
     assert _load_kernel_template("sm90/d128_f16_multi_q/kernel.py", _record(**_CAUSAL_PERSISTENT), tag="claim_probe_sm90_d128") is mods[0]
 
 
+@pytest.mark.host_only(80)
 def test_each_causal_walk_is_its_own_module_and_digest():
     """A persistent causal record's two walks are two modules with two digests (two compile keys) in one process, each
     carrying its value as CAUSAL_WALK; the stride is the module the persistent causal record loads by default."""
@@ -878,6 +976,7 @@ def test_each_causal_walk_is_its_own_module_and_digest():
     assert _load_kernel_template("sm90/d128_f16_multi_q/kernel.py", _record(**_CAUSAL_PERSISTENT), tag="walk_probe_sm90_d128") is mods[0]
 
 
+@pytest.mark.host_only(80)
 def test_each_switch_combination_is_its_own_module_and_digest():
     """The loader keys modules on (path, record) and folds repr(record) into the digest, so the three switch records
     validate_params admits (v1, ov and ov + persistent) are three modules with three digests (three compile keys) in one
@@ -918,15 +1017,14 @@ def test_d128_compile_takes_a_cta_count_exactly_when_persistent():
 
 
 def test_sm90_persistent_cta_count_is_the_sm_count_and_ignores_the_thd_overrides(monkeypatch):
-    """SdpaFwdDslSm90._persistent_ctas is the device's SM count (_device_sm_count, cached per device), and the THD grid
-    overrides FROST_THD_CTAS / FROST_THD_CTAS_PER_SM do not reach it (a forced THD count must neither resize nor re-key
-    a D128 grid). Host-only: the cache answers."""
+    """SdpaFwdDslSm90._persistent_ctas is the SM count a plan may use (_device_sm_count, via
+    frost.device.multiprocessor_count), and the THD grid overrides FROST_THD_CTAS / FROST_THD_CTAS_PER_SM do not reach
+    it (a forced THD count must not resize a D128 grid). Host-only: the patched count answers."""
     import torch
     from cudnn.sdpa.fwd import api_dsl
 
-    # Not 132 (an H100's count), so a hard-coded count cannot pass: only a read of the cached SM count returns 77.
-    monkeypatch.setattr(api_dsl, "_THD_SMS_CACHE", {0: 77})
-    monkeypatch.setattr(api_dsl, "_THD_CTAS_CACHE", {})
+    # Not 132 (an H100's count), so a hard-coded count cannot pass: only a read of the SM count returns 77.
+    monkeypatch.setattr("cudnn.frost.device.multiprocessor_count", lambda device: 77)
     monkeypatch.setenv("FROST_THD_CTAS", "3")
     monkeypatch.setenv("FROST_THD_CTAS_PER_SM", "2")
     assert api_dsl.SdpaFwdDslSm90._persistent_ctas(None, torch.device("cuda", 0)) == 77
@@ -1035,6 +1133,7 @@ def _function(tree, name):
     return next(f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name == name)
 
 
+@pytest.mark.host_only(80)
 def test_q_release_follows_the_one_release_rule():
     """Q EMPTY is arrived at exactly the sites the one-release rule names: the one-tile-per-CTA epilogue, and under
     release_q the first tile (one KV tile) and the steady step at its last kv_step, each right after the wait that retires
@@ -1054,6 +1153,7 @@ def test_q_release_follows_the_one_release_rule():
     assert sites == {"epilogue": 1, "overlap_first_tile": 1, "overlap_kv_step": 1}, sites
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize(
     ("role", "barrier", "phase", "start"),
     [
@@ -1077,6 +1177,7 @@ def test_persistent_q_waits_read_the_carried_phase(role, barrier, phase, start):
     assert len(flips) == 1, [ast.unparse(n) for n in flips]
 
 
+@pytest.mark.host_only(80)
 def test_deferred_store_wait_sits_outside_the_row_guard():
     """The persistent epilogue's O store wait runs on every lane of warp 0, outside the row guard and outside elect_sync:
     stmatrix overwrites sO for every item, including one whose rows are all past q_output_limit, while the previous
@@ -1385,24 +1486,24 @@ def test_causal_walk_rule_honours_its_constants():
     assert mod.STRIDE_DEAL in ("auto", "straight", "snake")
 
 
-def test_causal_walk_rule_stays_cheap_on_large_plans():
-    """The rule runs once per compile, in Python: on four large plans (up to 262,144 items, T = 512 Q tiles over 512
-    groups with unequal pairs on the top-left S_q > S_kv one) it stays far below a compile's seconds. Measured at most
-    0.1 s each in the offline compile container (2 CPUs); the bound leaves room for a slow host."""
-    import time
-
+def test_causal_walk_rule_evaluates_at_most_one_walk_per_light_row_count(monkeypatch):
+    """The rule runs once per compile, in Python: on large plans (up to 262,144 items) it costs at most T + 1 walk
+    evaluations, T the Q tiles per group."""
     from cudnn.frost.tile_dsl.constants import SCHED_LPT_L2
+    from cudnn.sdpa.fwd import config_sm90
 
-    mod = _walk_module()
+    calls = []
+    unit_costs = config_sm90._walk_unit_costs
+    monkeypatch.setattr(config_sm90, "_walk_unit_costs", lambda *a, **k: calls.append(1) or unit_costs(*a, **k))
     for shape, bottom_right in [
         ((32, 32, 8, 32000, 32020), True),
         ((8, 64, 8, 65536, 32768), False),
         ((16, 32, 8, 16000, 16010), True),
         ((2, 16, 4, 4096, 2048), False),
     ]:
-        start = time.perf_counter()
-        mod.causal_walk_plan(shape, bottom_right, SCHED_LPT_L2, shape[1] // shape[2], 132, 2)
-        assert time.perf_counter() - start < 2.0, shape
+        calls.clear()
+        config_sm90.causal_walk_plan.__wrapped__(shape, bottom_right, SCHED_LPT_L2, shape[1] // shape[2], 132, 2)
+        assert len(calls) <= len(config_sm90.causal_kv_tiles(shape, bottom_right)) + 1, shape
 
 
 def test_causal_walk_record_carries_the_rule():
@@ -1749,6 +1850,7 @@ def test_d128_route_decides_the_earlier_routes_plans_by_l_alone():
     assert [name for name in vars(api_dsl) if name.startswith("_D128_ROUTE_")] == ["_D128_ROUTE_MAX_L"]
 
 
+@pytest.mark.host_only(80)
 def test_d128_route_runs_only_under_its_switch():
     """check_support calls the route at one place, under ``if causal_walk and D128_CAUSAL_WALK_ROUTE:``, so with the
     switch False no plan is routed and every causal record of the walk's rule keeps its record; where the route returns
@@ -1781,32 +1883,6 @@ def test_d128_route_runs_only_under_its_switch():
     ], ast.unparse(calls[0])
     records = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Sm90TemplateParams"]
     assert [ast.unparse(kw.value) for record in records for kw in record.keywords if kw.arg == "qh_per_kh"] == ["h_q // h_kv"]
-
-
-def test_d128_causal_walk_records_take_the_natural_order_unless_pinned():
-    """check_support gives a causal record of the walk's rule (causal_walk 1) the NATURAL order unless the caller pinned
-    one (sched_policy set): right after the persistence decision it keeps the order it chose (causal_sched, the one-tile
-    record's: _causal_sched_policy's LPT or LPT_L2 on a causal plan) and replaces it, under ``if causal_walk and
-    self.sched_policy is None:``, with SCHED_NATURAL, which the record's sched_policy then carries. A pinned LPT or
-    LPT_L2 reaches the record as pinned, and the stride walks that order under the deal the planner picks for it; a
-    record of D128_PERSISTENT_CAUSAL_WALK 1 (causal_walk 0) keeps the causal order. The cc 9.0 suite's adapter tests run
-    it through check_support."""
-    import ast
-
-    from cudnn.sdpa.fwd import api_dsl
-
-    with open(api_dsl.__file__, encoding="utf-8") as f:
-        tree = ast.parse(f.read())
-    pins = [node for node in ast.walk(tree) if isinstance(node, ast.If) and ast.unparse(node.test) == "causal_walk and self.sched_policy is None"]
-    assert len(pins) == 1 and [ast.unparse(node) for node in pins[0].body] == ["sched = SCHED_NATURAL"] and not pins[0].orelse
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    body = parents[pins[0]].body
-    at = body.index(pins[0])
-    assert ast.unparse(body[at - 1]) == "causal_sched = sched"
-    assert ast.unparse(body[at - 2]) == "persistent, causal_walk = _sm90_d128_persistence(self.flavor, band['causal'])"
-    record = body[at + 1]
-    assert isinstance(record, ast.Assign) and ast.unparse(record.targets[0]) == "self.params"
-    assert [ast.unparse(kw.value) for kw in record.value.keywords if kw.arg == "sched_policy"] == ["sched"]
 
 
 def test_d128_route_switch_and_cutoff_are_declared():
@@ -1893,6 +1969,7 @@ def test_paired_walk_record_launches_one_cta_per_unit():
     assert not plain.paired_walk and plain.n_ctas == 64
 
 
+@pytest.mark.host_only(80)
 def test_both_roles_walk_with_the_same_methods():
     """The producer (tmaldg_persistent) and the compute warpgroups (walk_items) start at first_item, loop while live,
     decode with work_of and step with next_item, so under either walk they visit the same items in the same order; each
@@ -1909,3 +1986,14 @@ def test_both_roles_walk_with_the_same_methods():
     for name in ("first_item", "live", "next_item", "work_of"):
         tests = [ast.unparse(n.test) for n in ast.walk(_function(tree, name)) if isinstance(n, ast.If)]
         assert tests[:1] == ["cutlass.const_expr(self.paired_walk)"], (name, tests)
+
+
+@pytest.mark.parametrize("q_lengths", [False, True])
+def test_d128_lengths_require_the_one_tile_pipeline(q_lengths):
+    from cudnn.sdpa.fwd import config_sm90 as c
+
+    params = dataclasses.replace(c.TemplateParams(), seq_q_lens_present=q_lengths, seq_kv_lens_present=True, intra_wg_overlap=True)
+    c.validate_params(params, flavor=c.D128_FLAVOR)
+    with pytest.raises(ValueError, match="per-batch lengths require one work tile per CTA"):
+        c.validate_params(dataclasses.replace(params, persistent=True), flavor=c.D128_FLAVOR)
+    assert c.pick_flavor(128, 128, c.FLAVORS, frozenset({"lengths"})) == c.D128_FLAVOR
