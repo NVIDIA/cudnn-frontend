@@ -43,7 +43,7 @@ def _dtype_name(dtype) -> Optional[str]:
     return None
 
 
-DETERMINISTIC_KEYED_ROWS = frozenset({"sdpa_bwd_sm120", "sdpa_bwd_sm80", "sdpa_bwd_sm100_d128", "sdpa_bwd_sm100_d256"})
+DETERMINISTIC_KEYED_ROWS = frozenset({"sdpa_bwd_sm120", "sdpa_bwd_sm80", "sdpa_bwd_sm100_d128", "sdpa_bwd_sm100_d256", "sdpa_bwd_sm90"})
 SM80_DET_NARROW_WINDOW_MAX_LEFT = 383  # window_left at or below keys `window_narrow` on sdpa_bwd_sm80 prefill_det (256 measured, 512 not)
 SM120_PAGED_BODY_MAX_S_Q = 16  # sdpa_fwd_prefill_sm120 paged d128 up to this s_q, off the decode tile, keys `gqa_body`
 SM100_WINDOW_PREFILL_MIN_S_Q = 256  # the smallest S_q the SM100 windowed packing studies timed (sm100_d192x128_swa_sink_pack_20261118)
@@ -533,6 +533,13 @@ def log2_tiles(facts) -> float:
     return math.log2(max(1, facts.b * facts.h_kv * -(-facts.s_q * group // 128)))
 
 
+def log2_kv_tiles(facts) -> float:
+    """log2 of the logical key tiles a key-owner backward splits its work into, b * h_kv * ceil(s_kv / 128), however many query
+    heads share a KV head (``tiles`` counts the query side). Few KV heads or short keys leave the launch under one wave. The launch
+    is this count times a constant per head dim (two CTAs per tile at D256 on SM90), which a per-class threshold absorbs."""
+    return math.log2(max(1, facts.b * facts.h_kv * -(-facts.s_kv // 128)))
+
+
 def log2_q_rows(facts) -> float:
     """log2 of the query rows in flight, b * h_q * s_q: what fills the SMs when KV cannot split and one tile runs all heads."""
     return math.log2(max(1, facts.b * facts.h_q * facts.s_q))
@@ -556,7 +563,7 @@ def log2_cluster_waves(facts) -> float:
     return math.log2(max(1, PAGED_UNPACKED_CLUSTER_CTAS * clusters) / sms) if sms else math.inf
 
 
-FEATURES = {"cost": log2_work, "tiles": log2_tiles, "rows": log2_q_rows, "kv": log2_kv, "q": log2_q, "waves": log2_cluster_waves}
+FEATURES = {"cost": log2_work, "tiles": log2_tiles, "rows": log2_q_rows, "kv": log2_kv, "q": log2_q, "waves": log2_cluster_waves, "kv_tiles": log2_kv_tiles}
 """The scalars a class may be thresholded on; the generator picks, per class, the one its data is monotone in."""
 
 
@@ -3326,4 +3333,25 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "mha", True): Entry(
         "ge", 31.503, "sm107_d256_bwd_causal_v2_20261122", "cost", ("ge", 9.001, "q")
     ),
+    # study sm90_bwd_20261210 (H100 SXM 80GB and H200 SXM, cuDNN 9.24.0.43 and 9.30.0.22, FE a4196d4bb; bf16 dense BSHD squares, d64 /
+    # d128 / d192x128 / d256, mask-free and top-left causal, default and deterministic, MHA and GQA groups 2-16; 640 train and 256
+    # holdout cells, one rule per class held on both boards against both builds, holdout scored once). Fourteen class sides ship;
+    # every other sm90 backward class keeps trailing the backend. GQA classes the fit led by work alone failed the holdout on
+    # under-filled key-owner grids (few KV heads, short keys).
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", False): Entry("le", 7.5, "sm90_bwd_20261210", "kv_tiles"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", True): Entry("le", 25.014, "sm90_bwd_20261210", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "none", False, "mha", False): Entry("always", None, "sm90_bwd_20261210"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "none", False, "mha", True): Entry("ge", 9.502, "sm90_bwd_20261210", "kv"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "none", False, "gqa", False): Entry("ge", 6.0, "sm90_bwd_20261210", "kv_tiles"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "none", False, "gqa", True): Entry("ge", 33.984, "sm90_bwd_20261210", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "none", False, "mha", False): Entry("ge", 30.322, "sm90_bwd_20261210", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "none", False, "mha", True): Entry(
+        "ge", 30.829, "sm90_bwd_20261210", "cost", also=("ge", 9.129, "tiles")
+    ),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (256, 256), "prefill", "dense", "none", False, "mha", False): Entry("le", 12.5, "sm90_bwd_20261210", "kv_tiles"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (256, 256), "prefill", "dense", "none", False, "mha", True): Entry("le", 9.705, "sm90_bwd_20261210", "kv_tiles"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill", "dense", "causal_br", False, "mha", False): Entry("always", None, "sm90_bwd_20261210"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill", "dense", "causal_br", False, "mha", True): Entry("always", None, "sm90_bwd_20261210"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", False): Entry("ge", 28.5, "sm90_bwd_20261210", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", True): Entry("ge", 25.017, "sm90_bwd_20261210", "cost"),
 }

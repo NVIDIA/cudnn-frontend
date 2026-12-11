@@ -427,11 +427,8 @@ class ConfigGenerator:
 # Test Execution
 # ============================================================================
 
-def create_tensors(config: MatmulConfig, rng: random.Random):
-    """Create input and output tensors based on configuration."""
-    torch_rng = torch.Generator(device='cuda')
-    torch_rng.manual_seed(config.rng_seed)
-
+def plan_layouts(config: MatmulConfig, rng: random.Random) -> None:
+    """Fill the config's shapes, strides and storage element counts (no allocation)."""
     # Compute shapes for matmul: C = A @ B
     # A: (batch, M, K)
     # B: (batch, K, N)
@@ -467,6 +464,41 @@ def create_tensors(config: MatmulConfig, rng: random.Random):
     config.a_elems = a_elems
     config.b_elems = b_elems
     config.c_elems = c_elems
+
+
+def estimated_peak_bytes(config: MatmulConfig) -> int:
+    """Upper estimate of one case's device memory, from the planned layouts.
+
+    Strided operands pad every dimension up to 4x, so the storage can be several times the
+    logical tensor. The reference makes dense fp32 copies of A and B; the fp32 product, its
+    epilogue and cast, the comparison's fp32 copies and mask, and the rerun output each hold
+    a C-sized buffer, about seven fp32 copies of C at the peak.
+    """
+    size = lambda dtype: torch.empty((), dtype=dtype).element_size()
+    logical_c = config.batch * config.M * config.N
+    storage = config.a_elems * size(config.a_dtype) + config.b_elems * size(config.b_dtype) + config.c_elems * size(config.c_dtype)
+    fill_temps = 8 * max(config.a_elems, config.b_elems, config.c_elems)
+    reference = 4 * config.batch * (config.M * config.K + config.K * config.N) + 7 * 4 * logical_c
+    return storage + fill_temps + reference
+
+
+def skip_if_over_memory_budget(config: MatmulConfig) -> None:
+    """Skip a case larger than a quarter of the device. CI runs several workers on one GPU, so on
+    16 GB parts the big batched cases OOM although each would fit the card alone."""
+    budget = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory // 4
+    need = estimated_peak_bytes(config)
+    if need > budget:
+        pytest.skip(f"needs ~{need / 2**30:.1f} GiB, over the {budget / 2**30:.1f} GiB per-case budget of this GPU")
+
+
+def create_tensors(config: MatmulConfig, rng: random.Random):
+    """Create input and output tensors based on configuration."""
+    torch_rng = torch.Generator(device='cuda')
+    torch_rng.manual_seed(config.rng_seed)
+    plan_layouts(config, rng)
+    a_shape, b_shape, c_shape = config.a_shape, config.b_shape, config.c_shape
+    a_strides, b_strides, c_strides = config.a_strides, config.b_strides, config.c_strides
+    a_elems, b_elems, c_elems = config.a_elems, config.b_elems, config.c_elems
 
     # Create tensors using sparse small integers for better low-precision testing
     a_storage = create_sparse_int_tensor((a_elems,), config.a_dtype, torch_rng)
@@ -809,6 +841,9 @@ def test_matmul_fuzz(test_num: int, total_tests: int, config_seed: int, config: 
     except Exception:
         max_diffs = 10
 
+    plan_layouts(config, random.Random(config_seed))
+    skip_if_over_memory_budget(config)
+
     # Create tensors
     rng = random.Random(config_seed)
     A, B, C, bias = create_tensors(config, rng)
@@ -875,6 +910,9 @@ def test_matmul_fuzz_unaligned(test_num: int, total_tests: int, config_seed: int
         max_diffs = request.config.getoption("--diffs", default=10)
     except Exception:
         max_diffs = 10
+
+    plan_layouts(config, random.Random(config_seed))
+    skip_if_over_memory_budget(config)
 
     # Create tensors
     rng = random.Random(config_seed)
