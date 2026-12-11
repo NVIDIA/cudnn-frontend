@@ -190,7 +190,8 @@ class LaGraphFacts:
     checkpoint_after_block: bool = False  # rows hold the state after each block (aligned end included) instead of before it
     batch_invariant: bool = False
     call_invariant: bool = False  # a token's bytes do not depend on the call around it (GDP sets it)
-    open_chunk_replay: bool = False  # the call replays a slot's open block from the state pool (GDP sets it)
+    has_open_chunk: bool = False  # the open_chunk operand: the pool rows are slots (GDP)
+    has_positions: bool = False  # the positions operand of the slots
     overwrite_initial_state: bool = False
     num_householder: int = 1
 
@@ -551,7 +552,8 @@ def analyze(graph: "cudnn.pygraph") -> Optional[LaGraphFacts]:
         checkpoint_after_block=checkpoint_after_block,
         batch_invariant=batch_invariant,
         call_invariant=bool(params.get("call_invariant", False)),
-        open_chunk_replay=bool(params.get("open_chunk_replay", False)),
+        has_open_chunk="open_chunk" in ins,
+        has_positions="positions" in ins,
         overwrite_initial_state=overwrite_initial_state,
         num_householder=num_householder,
         has_d="d" in ins,

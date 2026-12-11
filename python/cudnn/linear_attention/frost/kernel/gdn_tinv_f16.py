@@ -75,6 +75,7 @@ import cutlass.experimental.cuda.tensor_map as tma
 from cutlass.cute.runtime import from_dlpack
 
 from ..common.thd import (
+    SEQ_PLAN_K,
     emit_checkpoint_seq_descs,
     emit_family_descs,
     emit_seq_descs,
@@ -788,14 +789,20 @@ def build_descs_body(
     b_t: cutlass.Constexpr[int],
     expand_num: cutlass.Constexpr[int],
     k_slots: cutlass.Constexpr[int] = 1,
+    seq_plan=None,
+    n_emit=None,
 ) -> None:
-    """Per-batch descriptor-array build on one warp, the K array then the tinv array."""
+    """Per-batch descriptor-array build on one warp, the K array then the tinv array.  ``seq_plan``: the sequence plan
+    (``common/thd.py``) that places each sequence's k rows.  ``n_emit``: the sequences whose descriptors are emitted
+    (``n_batch``, or 0 for a launch without rows)."""
     arr_words = n_batch * cutlass.Int32(TENSOR_MAP_QWORDS)
+    if cutlass.const_expr(n_emit is not None):
+        n_batch = n_emit
     family_arrays = 1 if b_t % expand_num == 0 else expand_num + 1
     desc_k_arr = cute.make_tensor(desc_workspace.iterator, cute.make_layout((family_arrays * arr_words,), stride=(1,)))
     desc_tinv_arr = cute.make_tensor(desc_workspace.iterator + family_arrays * arr_words, cute.make_layout((arr_words,), stride=(1,)))
     if widx == 0:
-        emit_family_descs(base_k, desc_k_arr, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32)
+        emit_family_descs(base_k, desc_k_arr, cu_seqlens, k, n_batch, b_t, k_slots, expand_num, lanes=32, seq_plan=seq_plan, plan_field=SEQ_PLAN_K)
         emit_tile_seq_descs(base_tinv, desc_tinv_arr, cu_seqlens, tinv, n_batch, b_t, 3, expand_num, lanes=32)
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
 
@@ -813,17 +820,30 @@ def frost_gdn_tinv_prologue(
     mRows: cute.Tensor,
     mCount: cute.Tensor,
     k_slots: cutlass.Constexpr[int] = 1,
+    mSeqPlan: Optional[cute.Tensor] = None,
+    mEnable: Optional[cute.Tensor] = None,
 ):
     """One warp: emit the per-batch K and tinv descriptor arrays (from the kernel-parameter maps the launch encoded) into
-    the caller's workspace (a CUDA-graph replay re-emits from the captured maps), then build the row table."""
+    the caller's workspace (a CUDA-graph replay re-emits from the captured maps), then build the row table.  ``mEnable``:
+    a device word; at 0 the launch has no rows and emits nothing."""
     if cutlass.const_expr(USE_PDL):
         wait_on_dependent_grids()
     tidx, _, _ = cute.arch.thread_idx()
     widx = cutlass.Int32(tidx) // cutlass.Int32(32)
     lane_idx = cutlass.Int32(tidx) % cutlass.Int32(32)
     n_batch = cutlass.Int32(cu_seqlens.shape[0]) - cutlass.Int32(1)
-    build_descs_body(widx, base_k, base_tinv, desc_words, cu_seqlens, k, tinv, n_batch, b_t, expand_num, k_slots=k_slots)
-    emit_tinv_rows(b_t, expand_num, cu_seqlens, mRows, mCount, lane_idx)
+    n_emit = None
+    if cutlass.const_expr(mEnable is not None):
+        n_emit = n_batch if cutlass.Int32(mEnable[0]) != cutlass.Int32(0) else cutlass.Int32(0)
+    build_descs_body(widx, base_k, base_tinv, desc_words, cu_seqlens, k, tinv, n_batch, b_t, expand_num, k_slots=k_slots, seq_plan=mSeqPlan, n_emit=n_emit)
+    if cutlass.const_expr(mEnable is not None):
+        if cutlass.Int32(mEnable[0]) != cutlass.Int32(0):
+            emit_tinv_rows(b_t, expand_num, cu_seqlens, mRows, mCount, lane_idx)
+        else:
+            if lane_idx == cutlass.Int32(0):
+                mCount[0] = cutlass.Int32(0)
+    else:
+        emit_tinv_rows(b_t, expand_num, cu_seqlens, mRows, mCount, lane_idx)
 
 
 @cute.jit
@@ -841,6 +861,8 @@ def host(
     rows: cute.Tensor,
     row_count: cute.Tensor,
     stream: cuda.CUstream,
+    seq_plan: Optional[cute.Tensor] = None,
+    enable: Optional[cute.Tensor] = None,
 ):
     # ---- grid: one CTA per SM, capped by the tile count ------------------------------
     heads_out = cutlass.Int32(gate.shape[1])
@@ -880,9 +902,9 @@ def host(
 
     # ---- launch ----------------------------------------------------------------------
     if cutlass.const_expr(publish_desc):
-        frost_gdn_tinv_prologue(cfg.b_t, cfg.expand_num, base_desc_k, base_desc_tinv, k_desc, cu_seqlens, k, tinv, rows, row_count, cfg.k_slots).launch(
-            grid=(1, 1, 1), block=(cfg.threads_per_warp, 1, 1), stream=stream, use_pdl=USE_PDL
-        )
+        frost_gdn_tinv_prologue(
+            cfg.b_t, cfg.expand_num, base_desc_k, base_desc_tinv, k_desc, cu_seqlens, k, tinv, rows, row_count, cfg.k_slots, seq_plan, enable
+        ).launch(grid=(1, 1, 1), block=(cfg.threads_per_warp, 1, 1), stream=stream, use_pdl=USE_PDL)
     frost_gdn_tinv(
         cfg,
         cute.FastDivmodDivisorV2(heads_out),

@@ -4,8 +4,8 @@
 """FROST GDP engine: GDP / GDP_BWD nodes on the ``num_householder`` sub-token expansion (gate on sub-token 0, readout on
 sub-token ``n - 1``).  ``gdn_engine.py`` builds the plans on the shared GDN kernels, routing the d_v = 64 backward (n > 1) to
 the token-domain fork ``kernel/gdp_bprop_v64_f16.py``; the bprop summary reads compact q / dO at every d_v.
-``GdpStepFrostEngine`` serves the ``call_invariant`` forward, whose rows do not depend on the call around a token, and its
-replays of a slot's open block (``open_chunk``)."""
+``GdpStepFrostEngine`` serves the ``call_invariant`` forward, whose rows do not depend on the call around a token, and
+its slot form (the ``open_chunk`` and ``positions`` operands)."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class GdpFrostEngine(BaseEngine):
         frost_la_gate("GdpFrostEngine", facts, "GDP")
         if facts.call_invariant:
             raise NotImplementedError("GdpFrostEngine: call_invariant is served by gdp_step_frost, not by this engine")
-        if facts.open_chunk_replay:
+        if facts.has_open_chunk:
             raise NotImplementedError("GdpFrostEngine: open_chunk is served by gdp_step_frost under call_invariant, not by this engine")
         if facts.d_qk not in (64, 128):
             raise NotImplementedError(f"GdpFrostEngine: q/k head dim must be 64 or 128, got {facts.d_qk}")
@@ -67,8 +67,10 @@ def step_support_gates(engine: str, facts) -> None:
         raise NotImplementedError(f"{engine}: call_invariant cannot combine with checkpoint_every_n_tokens (got {facts.checkpoint_every_n_tokens})")
     if facts.has_composed_summaries or facts.has_composed_state or facts.input_context or facts.output_context:
         raise NotImplementedError(f"{engine}: call_invariant cannot combine with context-parallel summaries or a context")
-    if facts.open_chunk_replay and not (facts.has_state_indices and facts.state_dtype == cudnn.data_type.FLOAT):
+    if facts.has_open_chunk and not (facts.has_state_indices and facts.state_dtype == cudnn.data_type.FLOAT):
         raise NotImplementedError(f"{engine}: open_chunk requires an fp32 state pool addressed by state_indices, got state dtype {facts.state_dtype}")
+    if facts.has_open_chunk and (not facts.has_positions or facts.use_qk_l2norm):
+        raise NotImplementedError(f"{engine}: open_chunk requires positions and rows normalized by the caller (use_qk_l2norm off)")
 
 
 class GdpStepFrostEngine(BaseEngine):

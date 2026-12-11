@@ -4259,6 +4259,8 @@ _STRUCTURED_OPS = {
             "state_indices",
             "preceding_state_update",
             "preceding_transition",
+            "open_chunk",
+            "positions",
         ),
         attrs=(
             "num_householder",
@@ -4277,7 +4279,6 @@ _STRUCTURED_OPS = {
             "output_context",
             "qk_l2norm_eps",
             "call_invariant",
-            "open_chunk_replay",
         ),
         outputs=("O", "final_state", "state_checkpoints", "composed_initial_state"),
         maybe={

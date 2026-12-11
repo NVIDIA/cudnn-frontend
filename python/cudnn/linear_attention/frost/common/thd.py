@@ -14,6 +14,8 @@
 * The token-major (token, slot, head, dim) operands of the sub-token families (GDP's k / v, n = num_householder
   slots per token, any token stride): :func:`expanded_view`, :func:`slot_view`,
   :func:`emit_family_descs`, :func:`tma_load_family`.
+* The sequence plan (``SEQ_PLAN_*``): an int64 ``[N, SEQ_PLAN_FIELDS]`` device table that places each sequence's rows
+  anywhere in its operands instead of at ``cu_seqlens[b]``; ``cu_seqlens`` then only counts the sequence's tokens.
 """
 
 import cutlass
@@ -23,6 +25,14 @@ import cutlass.experimental.primitives as nvvm
 from cutlass.base_dsl.typing import Pointer
 
 from .host import TENSOR_MAP_QWORDS
+
+SEQ_PLAN_K = 0  # k's first element of the sequence, in elements from k's base
+SEQ_PLAN_V = 1  # v's first element, likewise
+SEQ_PLAN_QO = 2  # the q / O token that the sequence's token SEQ_PLAN_SKIP reads and writes
+SEQ_PLAN_QO_TOKENS = 3  # q / O tokens of the sequence: the tokens from SEQ_PLAN_SKIP on
+SEQ_PLAN_SKIP = 4  # leading tokens of the sequence without a q / O row, fewer than one block; 0 past the first block
+SEQ_PLAN_STORE = 5  # nonzero: the sequence's final state is stored
+SEQ_PLAN_FIELDS = 6
 
 TENSOR_MAP_BIT21 = 1 << 21  # qword 1: encoder's "tensor >= 128 KiB" flag; tensormap.replace does not update it (issue #1013)
 
@@ -44,6 +54,9 @@ def emit_seq_descs(
     seq_ord: cutlass.Constexpr[int],
     expand_num: cutlass.Constexpr[int] = 1,
     lanes: cutlass.Constexpr[int] = 1,
+    seq_plan=None,
+    plan_field: cutlass.Constexpr[int] = 0,
+    plan_box: cutlass.Constexpr[int] = 0,
 ) -> None:
     """Per-BATCH TMA-descriptor array for a VARLEN (THD) tensor whose base
     descriptor carries the head axis as a real dimension (``(d, head,
@@ -57,7 +70,13 @@ def emit_seq_descs(
     not here.  ``lanes == 1``: one electing thread emits every slot (the
     caller elects and release-fences GENERIC->TENSORMAP); ``lanes == 32``:
     the whole warp calls, lane ``l`` emits slots ``l, l + 32, ...`` and every
-    lane release-fences its own."""
+    lane release-fences its own.  ``seq_plan`` (the sequence plan) places the
+    sequence instead of ``cu_seqlens[b]``: at element ``seq_plan[b, plan_field]``
+    for ``SEQ_PLAN_K`` / ``SEQ_PLAN_V``, and for ``SEQ_PLAN_QO`` at that token
+    with GLOBAL_DIM capped to ``seq_plan[b, SEQ_PLAN_QO_TOKENS]`` and the box of
+    ``plan_box`` tokens shortened by ``seq_plan[b, SEQ_PLAN_SKIP]``: the box then
+    holds the block's tokens from that one on, which the kernel loads and stores
+    behind the skipped rows of its tile."""
     desc_base = desc_words.iterator.raw_ptr()
     src_words = Pointer(base_desc.get_ptr(), dtype=cutlass.Int64)
     cu = cutlass.make_array_view(cu_seqlens)
@@ -75,6 +94,15 @@ def emit_seq_descs(
         for i in cutlass.range_constexpr(TENSOR_MAP_QWORDS):
             (dptr + i).store((src_words + i).load())
         addr = base + cutlass.Int64(cu_b) * cutlass.Int64(base_ptr.stride[0])
+        if cutlass.const_expr(seq_plan is not None):
+            if cutlass.const_expr(plan_field == SEQ_PLAN_QO):
+                addr = base + cutlass.Int64(seq_plan[b, SEQ_PLAN_QO]) * cutlass.Int64(base_ptr.stride[0])
+                s_b = cutlass.Int32(seq_plan[b, SEQ_PLAN_QO_TOKENS])
+                nvvm.tensormap_replace(
+                    nvvm.TensormapField.BOX_DIM, dptr, new_value=cutlass.Int32(plan_box) - cutlass.Int32(seq_plan[b, SEQ_PLAN_SKIP]), ord=seq_ord
+                )
+            else:
+                addr = base + cutlass.Int64(seq_plan[b, plan_field])
         nvvm.tensormap_replace(
             nvvm.TensormapField.GLOBAL_ADDRESS,
             dptr,
@@ -282,6 +310,8 @@ def emit_family_descs(
     slots: cutlass.Constexpr[int],
     expand_num: cutlass.Constexpr[int] = 1,
     lanes: cutlass.Constexpr[int] = 1,
+    seq_plan=None,
+    plan_field: cutlass.Constexpr[int] = 0,
 ) -> None:
     """Per-BATCH descriptor family of a sub-token operand with ``slots`` slots per token (:func:`expanded_view`).
     ``slots == 1``: the operand's rows are uniform and ``base_desc`` is the (dim, head, row) map with the
@@ -290,10 +320,11 @@ def emit_family_descs(
     ``(granule, 1, slots, full_tokens)``: ``slots + 1`` arrays of ``n_batch`` descriptors each (one when ``slots`` divides ``b_t``; slot ``s`` at word
     ``s * n_batch * TENSOR_MAP_QWORDS``), the box re-patched per slot (BOX_DIM ord 3 = tokens, ord 2 = slots) and every
     descriptor patched per sequence over the TOKEN axis (GLOBAL_ADDRESS by ``cu[b] * base_ptr.stride[0]``, GLOBAL_DIM[3] =
-    the sequence's tokens, bit 21 recomputed).  ``lanes`` as in :func:`emit_seq_descs`."""
+    the sequence's tokens, bit 21 recomputed).  ``lanes`` and ``seq_plan`` (GLOBAL_ADDRESS at element
+    ``seq_plan[b, plan_field]``) as in :func:`emit_seq_descs`."""
     base_ptr = expanded_view(base_ptr, slots, expand_num)
     if cutlass.const_expr(slots == 1):
-        emit_seq_descs(base_desc, desc_words, cu_seqlens, base_ptr, n_batch, 2, expand_num, lanes)
+        emit_seq_descs(base_desc, desc_words, cu_seqlens, base_ptr, n_batch, 2, expand_num, lanes, seq_plan, plan_field)
     else:
         full_tokens = b_t // slots
         n_slots = 1 if b_t % slots == 0 else slots + 1
@@ -318,6 +349,8 @@ def emit_family_descs(
                     nvvm.tensormap_replace(nvvm.TensormapField.BOX_DIM, dptr, new_value=cutlass.Int32(1), ord=3)
                     nvvm.tensormap_replace(nvvm.TensormapField.BOX_DIM, dptr, new_value=cutlass.Int32(s - 1), ord=2)
                 addr = base + cutlass.Int64(cu_b) * cutlass.Int64(base_ptr.stride[0])
+                if cutlass.const_expr(seq_plan is not None):
+                    addr = base + cutlass.Int64(seq_plan[b, plan_field])
                 nvvm.tensormap_replace(
                     nvvm.TensormapField.GLOBAL_ADDRESS,
                     dptr,
