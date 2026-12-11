@@ -1537,7 +1537,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             #
             c_pipeline.producer_tail(c_pipeline_producer_state)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def mainloop_s2t_copy_and_partition(
         self,

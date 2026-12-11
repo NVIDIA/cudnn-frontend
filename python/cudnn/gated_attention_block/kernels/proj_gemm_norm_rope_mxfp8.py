@@ -2257,7 +2257,7 @@ def frost_sm100_block_scale_matmul_128x256x128_128x256x32_cluster2x1_2ctamma(
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
 
 
-frost_sm100_block_scale_matmul_128x256x128_128x256x32_cluster2x1_2ctamma.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_sm100_block_scale_matmul_128x256x128_128x256x32_cluster2x1_2ctamma.set_name_prefix("cudnn")
 
 
 @cute.jit

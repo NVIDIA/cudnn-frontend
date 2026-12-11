@@ -989,7 +989,7 @@ def bprop_d192_dq_fp8_kernel(
             cute.arch.griddepcontrol_wait()
 
 
-bprop_d192_dq_fp8_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+bprop_d192_dq_fp8_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -254,7 +254,7 @@ def _fixup_kernel(
             lse_out[batch, head, token] = lse
 
 
-_fixup_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_fixup_kernel.set_name_prefix("cudnn")
 
 
 def _operands(o_partial_ptr, ml_partial_ptr, o_out_ptr, lse_out_ptr, problem_size, n_splits, o_strides, lse_strides):
@@ -440,7 +440,7 @@ def _fixup_thd_kernel(
                 lse_out[0, head, stats_row] = lse
 
 
-_fixup_thd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_fixup_thd_kernel.set_name_prefix("cudnn")
 
 
 def launch_thd(

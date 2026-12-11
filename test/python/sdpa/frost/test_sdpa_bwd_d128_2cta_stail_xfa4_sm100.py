@@ -447,7 +447,7 @@ def test_xfa4_launch_count_and_cluster_facts():
     for event in prof.events():
         if event.device_type == torch.autograd.DeviceType.CUDA:
             names.append(event.name)
-    kernels = [n for n in names if n.startswith("cudnn_kernel_")]
+    kernels = [n for n in names if n.startswith("cudnn_kernel_cutlass_")]
     assert len(kernels) == 5, kernels
     assert any("bprop_d128_accum_grouped_2cta_stail_kernel" in n for n in kernels) and not any(
         "bprop_d128_accum_grouped_2cta_kernel" in n for n in kernels

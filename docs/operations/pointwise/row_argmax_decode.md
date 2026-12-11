@@ -101,7 +101,7 @@ The entry states what a row count launches without launching it: three read-only
 
 | fact | answer |
 | --- | --- |
-| `kernel_symbols_for(rows)` | the symbols of the kernels the entry has compiled, in compile order: one per compiled table kind, none until a kind is compiled. Every compiled kernel serves every row count. A symbol carries the form directly behind the kernel's name -- `cudnn_kernel_frost_row_argmax_w65536_int64_...`: the width and the table kind -- so two forms never share a symbol |
+| `kernel_symbols_for(rows)` | the symbols of the kernels the entry has compiled, in compile order: one per compiled table kind, none until a kind is compiled. Every compiled kernel serves every row count. A symbol carries the form directly behind the kernel's name -- `cudnn_kernel_cutlass_frost_row_argmax_w65536_int64_...`: the width and the table kind -- so two forms never share a symbol |
 | `form_for(rows)` | the form as plain data: the one field of the entry's config (`WIDTH`). The table kind is a fact of a call's operands, not of a row count. A fresh `dict` on every call |
 | `launch_shape_for(rows)` | `(grid, block, shared_memory)`: one thread block per row, 1024 threads, 256 bytes of shared memory -- `((3, 1, 1), (1024, 1, 1), 256)` for three rows, whatever the table kind. A profiler's kernel record of the launch reads the same three values |
 

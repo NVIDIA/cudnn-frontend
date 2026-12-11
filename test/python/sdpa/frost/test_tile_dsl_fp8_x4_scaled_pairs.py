@@ -74,7 +74,7 @@ _PROBE_SRC = textwrap.dedent('''
             st_global(mPairRef.iterator.toint() + pair64 + cutlass.Int64(4), q23, cutlass.Int32)
 
 
-    probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    probe.set_name_prefix("cudnn")
 
 
     @cute.jit

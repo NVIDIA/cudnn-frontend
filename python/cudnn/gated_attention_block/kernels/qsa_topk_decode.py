@@ -873,7 +873,7 @@ def frost_qsa_topk_decode(
                     run = run + cutlass.Int32(cute.arch.popc(bal))
 
 
-frost_qsa_topk_decode.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_topk_decode.set_name_prefix("cudnn")
 
 
 # ------------------------------------------------------------------------------------------------- the row-split CLUSTER form
@@ -1341,7 +1341,7 @@ def frost_qsa_topk_decode_cluster(
     cute.arch.cluster_wait()
 
 
-frost_qsa_topk_decode_cluster.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_topk_decode_cluster.set_name_prefix("cudnn")
 
 
 def smem_bytes_for_cluster(cols_cap: int, cluster_ctas: int) -> int:

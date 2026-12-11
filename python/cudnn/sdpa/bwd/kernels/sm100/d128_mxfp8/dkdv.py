@@ -687,4 +687,4 @@ def dkdv_kernel(
     prims.barrier_cluster_wait_aligned()
 
 
-dkdv_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dkdv_kernel.set_name_prefix("cudnn")

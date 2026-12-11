@@ -518,4 +518,4 @@ def run_quantize_fp4(r: QuantizeFp4Recipe, src: torch.Tensor, dst4: torch.Tensor
     )
 
 
-frost_quantize_fp4.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_quantize_fp4.set_name_prefix("cudnn")

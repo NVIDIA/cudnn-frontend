@@ -881,4 +881,4 @@ def moved_bytes(t: int, h_q: int, h_kv: int, d: int, *, elem_bytes: int = 2, wan
     return 2 * rows * d * elem_bytes + (rows * 4 if want_rstd else 0)
 
 
-frost_qk_norm_rope.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qk_norm_rope.set_name_prefix("cudnn")

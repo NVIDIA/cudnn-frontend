@@ -80,7 +80,7 @@ from launch_records import assert_facts_equal_the_launch  # noqa: E402
 pytestmark = [pytest.mark.L0]
 
 MAX_ROWS = kcfg.MAX_ROWS
-SYMBOL = "cudnn_kernel_frost_row_quantize_fp8_"
+SYMBOL = "cudnn_kernel_cutlass_frost_row_quantize_fp8_"
 #: structurally valid widths the entry does not serve: one vector, one warp, one full pass, two passes with a partial second, the limit
 UNSERVED_WIDTHS = (8, 256, 8192, 8200, 16384, kcfg.MAX_WIDTH)
 

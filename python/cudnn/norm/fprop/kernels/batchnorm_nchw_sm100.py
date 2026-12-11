@@ -539,7 +539,7 @@ def _bn_nchw_kernel(
             nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tptr[0], cutlass.Float32), TCOLS, is_exclusive=False)
 
 
-_bn_nchw_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_bn_nchw_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -712,7 +712,7 @@ def _bn_nchw_infer_kernel(
         n = n + nblk
 
 
-_bn_nchw_infer_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_bn_nchw_infer_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -98,4 +98,4 @@ def _splitk_reduce_kernel(
         epilogue(acc, row, col, batch_idx, m, n, splitk_reduce_elems, taps, strides, aux)
 
 
-_splitk_reduce_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_splitk_reduce_kernel.set_name_prefix("cudnn")

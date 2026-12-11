@@ -1128,7 +1128,7 @@ def bprop_d128_accum_fp8_kernel(
         nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tmem_slot.load(), cutlass.Int8), cutlass.Int32(CFG.TMEM_COLS), group=nvvm.CTAGroup.CTA_1)
 
 
-bprop_d128_accum_fp8_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+bprop_d128_accum_fp8_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

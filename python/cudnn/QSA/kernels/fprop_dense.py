@@ -377,7 +377,7 @@ def frost_qsa_fprop_dense(
                 mLSEF[Int64(head) * Int64(t_total) + row] = lse
 
 
-frost_qsa_fprop_dense.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_fprop_dense.set_name_prefix("cudnn")
 
 
 @cute.jit

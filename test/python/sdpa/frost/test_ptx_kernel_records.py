@@ -10,7 +10,7 @@ pytestmark = pytest.mark.L0
 
 
 def _entry(name, body="ret;"):
-    return f".visible .entry cudnn_kernel_{name}()\n{{\n{body}\n}}\n"
+    return f".visible .entry cudnn_kernel_cutlass_{name}()\n{{\n{body}\n}}\n"
 
 
 @pytest.mark.host_only(80)
@@ -21,7 +21,7 @@ def test_shared_fold_specializations_are_both_hashed():
     for module in (own + first + second, second + own + first):
         assert set(ptx_kernel_md5s(module)) == {"attention_kernel", name}
         for suffix, body in (("straight", "ret;"), ("strided", "bra loop;")):
-            symbol = f"cudnn_kernel_{name}_{suffix}"
+            symbol = f"cudnn_kernel_cutlass_{name}_{suffix}"
             entry, instructions = ptx_entry(module, symbol)
             assert entry == symbol and instructions.strip() == body
 

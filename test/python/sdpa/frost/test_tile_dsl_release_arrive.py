@@ -95,7 +95,7 @@ _PROBE_SRC = inspect.getsource(kernel_sass) + inspect.getsource(ptx_entry) + tex
             cga_wait()
 
 
-    probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    probe.set_name_prefix("cudnn")
 
 
     @cute.jit
@@ -118,7 +118,7 @@ _PROBE_SRC = inspect.getsource(kernel_sass) + inspect.getsource(ptx_entry) + tex
         ptxs = glob.glob(os.path.join(dump, f"*.{arch}.ptx"))
         if not ptxs:
             print("FAIL no ptx landed in", dump, os.listdir(dump)); sys.exit(3)
-        symbol, ptx = ptx_entry(open(ptxs[0]).read(), "cudnn_kernel_probe")
+        symbol, ptx = ptx_entry(open(ptxs[0]).read(), "cudnn_kernel_cutlass_probe")
         for key, pat in (("RELEASE_CLUSTER_CLUSTER", "mbarrier.arrive.release.cluster.shared::cluster.b64"),
                          ("RELAXED_CLUSTER_CLUSTER", "mbarrier.arrive.relaxed.cluster.shared::cluster.b64"),
                          ("ANY_CLUSTER_ARRIVE", "shared::cluster.b64 _")):

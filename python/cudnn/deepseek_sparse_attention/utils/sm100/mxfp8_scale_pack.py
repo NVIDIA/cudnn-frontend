@@ -129,7 +129,7 @@ def _pack_kernel(
                 target[dst_base + m1 * _ATOM_COLS + k0] = value
 
 
-_pack_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_pack_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -208,7 +208,7 @@ def _pack_qk_bshd_kernel(
                 k_target[dst_base + m1 * _ATOM_COLS + k0] = value
 
 
-_pack_qk_bshd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_pack_qk_bshd_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

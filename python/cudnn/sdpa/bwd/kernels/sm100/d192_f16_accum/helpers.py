@@ -69,7 +69,7 @@ def dot_do_o_d192_kernel(o: cute.Tensor, do: cute.Tensor, delta: cute.Tensor, dq
         (delta.iterator.raw_ptr() + delta_offset).store(dot)
 
 
-dot_do_o_d192_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dot_do_o_d192_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -113,7 +113,7 @@ def cast_dq_d192_kernel(dq_accum: cute.Tensor, dq_out: cute.Tensor, io_dtype: cu
             Pointer(cutlass.make_array_view(dq_out).data_ptr() + dst_offset, dtype=cutlass.Int32).store(packed, alignment=16)
 
 
-cast_dq_d192_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+cast_dq_d192_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -111,7 +111,7 @@ def frost_qsa_compact(
                 _compact_row(sel, lo, hi, first, last, ids, counts, Int64(row), Int32(lane))
 
 
-frost_qsa_compact.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_compact.set_name_prefix("cudnn")
 
 
 @cute.jit

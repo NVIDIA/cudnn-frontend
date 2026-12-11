@@ -60,7 +60,7 @@ def flat(
         )
 
 
-flat.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+flat.set_name_prefix("cudnn")
 
 
 class Depthwise:

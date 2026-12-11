@@ -204,7 +204,7 @@ _PROBE_SRC = textwrap.dedent('''
         mOut[tid] = acc + steps
 
 
-    consume_site_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    consume_site_kernel.set_name_prefix("cudnn")
 
 
     @cute.jit

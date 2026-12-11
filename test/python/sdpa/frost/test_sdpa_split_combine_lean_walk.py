@@ -42,7 +42,7 @@ from test_sdpa_split_combine_decode_grid import _DECODE_GRID_KERNEL, _check_refe
 pytestmark = [pytest.mark.L0]
 _gpu = [requires_dsl, requires_blackwell]
 
-_WALK_KERNEL = "cudnn_kernel__combine_lean_walk_kernel"
+_WALK_KERNEL = "cudnn_kernel_cutlass__combine_lean_walk_kernel"
 # The six cells of the measured regression (B, H_q, S_q, split): the serving step at B 32 / B 128, 24 or 32 Q heads, S_q 1 and 4,
 # whose lean combine grid (768 .. 3072 blocks) is past the decode-grid kernel's bound; and the eight decode-grid cells (the B 1 class
 # and B 4 x 128K) whose plan keeps the decode-grid kernel.

@@ -428,7 +428,7 @@ def _kernel(
         _scheduler_warp(sched, is_cga_first_cta)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # ============================================================================

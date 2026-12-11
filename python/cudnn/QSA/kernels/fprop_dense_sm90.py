@@ -376,7 +376,7 @@ def frost_qsa_fprop_dense_sm90(
                 _write_o_half(o_acc.load(0, 64), inv0, inv1, out.iterator.raw_ptr(), out_fp32.iterator.raw_ptr(), row0, row1, total, hq, head, 128, ltid, dtype)
 
 
-frost_qsa_fprop_dense_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_fprop_dense_sm90.set_name_prefix("cudnn")
 
 
 @cute.jit

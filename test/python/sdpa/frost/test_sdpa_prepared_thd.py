@@ -2371,7 +2371,7 @@ if _dsl_installed():
             else:
                 write_thd_live_and_ctr(meta, b, cutlass.Int32(3), cutlass.Int32(128), cutlass.Int32(7), cutlass.Int32(tid))
 
-    _prefix_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    _prefix_probe.set_name_prefix("cudnn")
 
     from cudnn.frost.tile_dsl.thd import thd_decode_unit, thd_decode_unit_prefix
 
@@ -2394,7 +2394,7 @@ if _dsl_installed():
             out[uid * 6 + 4] = pb
             out[uid * 6 + 5] = ph
 
-    _decode_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    _decode_probe.set_name_prefix("cudnn")
 
     @cute.jit
     def _decode_host(m, out, b: cutlass.Int32, n_uid: cutlass.Int32, reverse_rows: cutlass.Constexpr[bool], stream):

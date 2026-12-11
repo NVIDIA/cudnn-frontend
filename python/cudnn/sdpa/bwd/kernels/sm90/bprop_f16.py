@@ -675,7 +675,7 @@ def bprop_sm90_kernel(
         _consumer(slab, bars, wg - 1, tid, lse, delta, dk_desc, dv_desc, kv_tile, kv_head, half, batch, sq, skv, scale, dtype, diagonal_offset)
 
 
-bprop_sm90_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+bprop_sm90_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

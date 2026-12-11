@@ -51,4 +51,4 @@ class ExpandIndicesKernel:
                                 token = completed * self.pool_size + tail
             output[row, col] = Int32(token)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")

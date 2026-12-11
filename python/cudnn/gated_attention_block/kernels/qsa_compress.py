@@ -1703,5 +1703,5 @@ def build_qsa_compress_step(
     return r
 
 
-frost_qsa_compress.set_name_prefix("cudnn", remove_cutlass_symbol=True)
-frost_qsa_compress_step.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_compress.set_name_prefix("cudnn")
+frost_qsa_compress_step.set_name_prefix("cudnn")

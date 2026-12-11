@@ -1291,7 +1291,7 @@ class BlackwellFusedMultiHeadAttentionBackwardDKDVKernel:
         tmem.relinquish_alloc_permit()
         tmem.free(tmem_ptr)
 
-    dkdv_bwd.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    dkdv_bwd.set_name_prefix("cudnn")
 
     @cute.jit
     def get_Q_block_min_max(

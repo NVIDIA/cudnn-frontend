@@ -519,7 +519,7 @@ def qsa_bwd_sparse_key_sm107_kernel(
         prims.tcgen05_dealloc(prims.make_tmem_ptr(tmem_raw, F32), 128, group="cta_1")
 
 
-qsa_bwd_sparse_key_sm107_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_sparse_key_sm107_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1246,7 +1246,7 @@ def qsa_bwd_dense_pair_sm107_kernel(
                 prims.griddepcontrol("wait")
 
 
-qsa_bwd_dense_pair_sm107_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+qsa_bwd_dense_pair_sm107_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

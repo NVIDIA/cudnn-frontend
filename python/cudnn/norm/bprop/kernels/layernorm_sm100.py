@@ -232,7 +232,7 @@ def _ln_bwd_kernel(
             j = j + bt
 
 
-_ln_bwd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_ln_bwd_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -531,7 +531,7 @@ def _ln_bwd_pipe_kernel(
                         nvvm.store_ext(bseg, mDBp.iterator + (pbase + col0 + h * SEG))
 
 
-_ln_bwd_pipe_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_ln_bwd_pipe_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -572,7 +572,7 @@ def _ln_bwd_finalize_kernel(
             cute.arch.atomic_add(mDB.iterator + c, bsum)
 
 
-_ln_bwd_finalize_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_ln_bwd_finalize_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -762,7 +762,7 @@ def _ln_bwd_tiled_kernel(
                 mDGp[pbase + (col0 + e)] = dgp[it * V + e]
 
 
-_ln_bwd_tiled_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_ln_bwd_tiled_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

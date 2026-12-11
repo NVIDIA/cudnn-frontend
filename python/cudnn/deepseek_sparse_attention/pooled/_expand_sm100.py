@@ -57,4 +57,4 @@ class ExpandCompactKernel:
                 if lane == 0:
                     lengths[b, row] = n_valid * self.pool_size + tail
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")

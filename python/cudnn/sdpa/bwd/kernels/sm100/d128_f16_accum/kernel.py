@@ -758,7 +758,7 @@ def bprop_d128_accum_kernel(
         nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tmem_slot.load(), cutlass.Int8), cutlass.Int32(CFG_ACCUM.TMEM_COLS), group=nvvm.CTAGroup.CTA_1)
 
 
-bprop_d128_accum_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+bprop_d128_accum_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1731,7 +1731,7 @@ def bprop_d128_accum_thd_kernel(
         nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tmem_slot.load(), cutlass.Int8), cutlass.Int32(CFG_ACCUM_D128.TMEM_COLS), group=nvvm.CTAGroup.CTA_1)
 
 
-bprop_d128_accum_thd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+bprop_d128_accum_thd_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -2161,7 +2161,7 @@ def bprop_d128_accum_grouped_dense_kernel(
         nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tmem_slot.load(), cutlass.Int8), cutlass.Int32(CFG_ACCUM_D128.TMEM_COLS), group=nvvm.CTAGroup.CTA_1)
 
 
-bprop_d128_accum_grouped_dense_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+bprop_d128_accum_grouped_dense_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -2221,7 +2221,7 @@ def bprop_d128_accum_grouped_thd_kernel(
         nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tmem_slot.load(), cutlass.Int8), cutlass.Int32(CFG_ACCUM_D128.TMEM_COLS), group=nvvm.CTAGroup.CTA_1)
 
 
-bprop_d128_accum_grouped_thd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+bprop_d128_accum_grouped_thd_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

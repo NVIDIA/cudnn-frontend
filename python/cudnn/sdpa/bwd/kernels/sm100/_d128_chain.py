@@ -88,7 +88,7 @@ def dot_do_o_kernel(
         (delta.iterator.raw_ptr() + delta_offset).store(dot)
 
 
-dot_do_o_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dot_do_o_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -170,7 +170,7 @@ def cast_dq_d128_kernel(
         Pointer(cutlass.make_array_view(dq_out).data_ptr() + dst_offset, dtype=cutlass.Int32).store(packed, alignment=16)
 
 
-cast_dq_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+cast_dq_d128_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -220,7 +220,7 @@ def fold_dkv_d128_kernel(
         Pointer(cutlass.make_array_view(out).data_ptr() + dst_offset, dtype=cutlass.Int32).store(packed, alignment=16)
 
 
-fold_dkv_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+fold_dkv_d128_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

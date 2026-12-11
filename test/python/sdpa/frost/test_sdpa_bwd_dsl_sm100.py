@@ -1139,7 +1139,7 @@ _STAGE2_PTX_PROBE = inspect.getsource(ptx_entry) + "\n" + _textwrap.dedent(r"""
     with open(ptxs[-1], "rb") as f:
         ptx = f.read()
     print("PTX_MD5", hashlib.md5(ptx).hexdigest())
-    _, body = ptx_entry(ptx.decode(), "cudnn_kernel__kernel")
+    _, body = ptx_entry(ptx.decode(), "cudnn_kernel_cutlass__kernel")
     print("CLOCK64", int("%%clock64" in body))
     """) % {"body": _textwrap.dedent(_STAGE2_PROBE_BODY)}
 

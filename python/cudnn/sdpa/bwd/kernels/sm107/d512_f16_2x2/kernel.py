@@ -2051,7 +2051,7 @@ def _kernel(
             scheduler_warp_loop(sched, CFG.SCHEDULER_STAGES, is_cga_first_cta, CGA_SIZE)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # ---------------------------------------------------------------------------
@@ -2087,7 +2087,7 @@ def _clamp_thd_input_descs_kernel(
             _clamp_thd_input_descs(base_q_desc, base_do_desc, base_k_desc, base_v_desc, desc_words, meta_t, n_batch, n_clusters)
 
 
-_clamp_thd_input_descs_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_clamp_thd_input_descs_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -2164,7 +2164,7 @@ def _seq_thd_input_descs_kernel(
         )
 
 
-_seq_thd_input_descs_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_seq_thd_input_descs_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

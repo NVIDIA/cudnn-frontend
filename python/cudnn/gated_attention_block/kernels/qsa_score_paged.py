@@ -802,7 +802,7 @@ def frost_qsa_score_paged(
                         st_global(addr, out0, cutlass.Float32)
 
 
-frost_qsa_score_paged.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_score_paged.set_name_prefix("cudnn")
 
 
 @cute.jit

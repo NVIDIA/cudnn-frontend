@@ -197,7 +197,7 @@ def warm_stress_ring_kernel(
         nvvm.barrier_cluster_wait_aligned()
 
 
-warm_stress_ring_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+warm_stress_ring_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -231,7 +231,7 @@ def warm_stress_poison_kernel(pattern: cutlass.Int32, WORDS: cutlass.Constexpr[i
         i = i + THREADS
 
 
-warm_stress_poison_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+warm_stress_poison_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

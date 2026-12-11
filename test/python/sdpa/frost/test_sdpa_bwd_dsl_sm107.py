@@ -3196,7 +3196,7 @@ def _twin_on(monkeypatch, profile):
 class _LoadSpy:
     """Records every (kernel file, datapath_2x2_profile) the half adapter loads while a plan builds.  The pin that the body
     which RAN is the one the twin selected: the prepared host is compiled from exactly the module ``load_template`` hands
-    back, and the two bodies' kernel NAMES are identical under the profiler (``cudnn_kernel__kernel_...``), so a name
+    back, and the two bodies' kernel NAMES are identical under the profiler (``cudnn_kernel_cutlass__kernel_...``), so a name
     match cannot tell them apart."""
 
     def __init__(self, monkeypatch):
@@ -3995,7 +3995,7 @@ _GEMM_SASS_PROBE = inspect.getsource(kernel_sass) + "\n" + textwrap.dedent(r"""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-    sass = kernel_sass(sass, "cudnn_kernel__bprop_matmul_bh_sm100_kernel")
+    sass = kernel_sass(sass, "cudnn_kernel_cutlass__bprop_matmul_bh_sm100_kernel")
     def cnt(*subs):
         return sum(1 for ln in sass if all(sb in ln for sb in subs))
     print("SASS STL", cnt("STL"))

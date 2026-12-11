@@ -188,7 +188,7 @@ def _warp_fwd_kernel(
         row = row + stride
 
 
-_warp_fwd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_warp_fwd_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -427,7 +427,7 @@ def _warp_fwd_pipe_kernel(
             row = row + stride
 
 
-_warp_fwd_pipe_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_warp_fwd_pipe_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

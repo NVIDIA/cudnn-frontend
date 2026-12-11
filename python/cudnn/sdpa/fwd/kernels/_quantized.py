@@ -48,7 +48,7 @@ def _reset_amax_kernel(amax: cute.Pointer):
     amax.store(cutlass.Float32(0.0))
 
 
-_reset_amax_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_reset_amax_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -56,4 +56,4 @@ def _unscale_amax_kernel(amax: cute.Pointer, scale: cute.Pointer):
     amax.store(amax.load() / scale.load())
 
 
-_unscale_amax_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_unscale_amax_kernel.set_name_prefix("cudnn")

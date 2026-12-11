@@ -160,7 +160,7 @@ def causal_conv1d_fwd_ncw(
                 cute.copy(atom, values, view)
 
 
-causal_conv1d_fwd_ncw.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+causal_conv1d_fwd_ncw.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -205,7 +205,7 @@ def causal_conv1d_fwd_nwc(
                 )
 
 
-causal_conv1d_fwd_nwc.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+causal_conv1d_fwd_nwc.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -276,7 +276,7 @@ def causal_conv1d_fwd_nwc_vec(
                 cute.copy(store_atom, values, view)
 
 
-causal_conv1d_fwd_nwc_vec.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+causal_conv1d_fwd_nwc_vec.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -369,7 +369,7 @@ def causal_conv1d_fwd_nwc_grouped(
                 cute.copy(store_atom, values, view)
 
 
-causal_conv1d_fwd_nwc_grouped.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+causal_conv1d_fwd_nwc_grouped.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -567,7 +567,7 @@ def nwh_fwd_pipeline3(
     cute.arch.cp_async_wait_group(0)
 
 
-nwh_fwd_pipeline3.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+nwh_fwd_pipeline3.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -627,7 +627,7 @@ def nwh_fwd_pipeline(
     cute.arch.cp_async_wait_group(0)
 
 
-nwh_fwd_pipeline.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+nwh_fwd_pipeline.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -674,7 +674,7 @@ def nwh_wide_shared(
                 y[batch, start + i, channel] = _activate(result[i], silu, False).to(y.element_type)
 
 
-nwh_wide_shared.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+nwh_wide_shared.set_name_prefix("cudnn")
 
 
 @cute.jit

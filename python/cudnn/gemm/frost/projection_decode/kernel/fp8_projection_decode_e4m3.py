@@ -120,7 +120,7 @@ precede this CTA's own ``tcgen05.alloc``: a consumer that allocates tensor memor
 (at most ``SMEM_RESIDENT x TMEM_COLS`` per SM, 96 at the default forms) -- with the default 32 columns two instances of this kernel
 chain by construction.
 
-THE SYMBOL.  ``cudnn_kernel_frost_fp8_projection_decode_<text>_...``: the DSL appends the text of the kernel object and of the operand
+THE SYMBOL.  ``cudnn_kernel_cutlass_frost_fp8_projection_decode_<text>_...``: the DSL appends the text of the kernel object and of the operand
 types to the kernel's name and cuts the result.  ``<text>`` is the rendering's ``Cfg.SYMBOL_TEXT`` (geometry, split, rows, weight
 tile, stages, token tile, tensor-memory columns and the four switches) for every class but those of ``SHAPE_SYMBOL_CLASSES``, whose
 symbol names the weight's shape only -- there every rendering of one geometry shares a symbol, and the form is what the host entry's
@@ -409,7 +409,7 @@ class Fp8ProjectionDecodeKernel:
                 split_rank,
             )
 
-    frost_fp8_projection_decode.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    frost_fp8_projection_decode.set_name_prefix("cudnn")
 
     @cute.experimental.jit
     def dma_warp(

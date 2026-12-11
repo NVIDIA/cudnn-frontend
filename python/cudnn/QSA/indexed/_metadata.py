@@ -85,7 +85,7 @@ def frost_qsa_indexed_metadata(indices, ids, counts, lo, hi, first, last, TABLE:
         counts[row] = prefix[0]
 
 
-frost_qsa_indexed_metadata.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_indexed_metadata.set_name_prefix("cudnn")
 
 
 @cute.jit

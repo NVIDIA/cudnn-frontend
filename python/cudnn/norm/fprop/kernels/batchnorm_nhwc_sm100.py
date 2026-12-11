@@ -416,7 +416,7 @@ def _bn_nhwc_kernel(
             nvvm.tcgen05_dealloc(nvvm.make_tmem_ptr(tptr[0], cutlass.Float32), (BT // 128) * KT * CPP, is_exclusive=False)
 
 
-_bn_nhwc_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_bn_nhwc_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -542,7 +542,7 @@ def _bn_nhwc_infer_kernel(
         row = row + stride
 
 
-_bn_nhwc_infer_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_bn_nhwc_infer_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

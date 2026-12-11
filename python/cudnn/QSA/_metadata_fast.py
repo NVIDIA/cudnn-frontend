@@ -107,7 +107,7 @@ def frost_qsa_fast_compact(
             (p_counts + row).store(count)
 
 
-frost_qsa_fast_compact.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_fast_compact.set_name_prefix("cudnn")
 
 
 @cute.jit

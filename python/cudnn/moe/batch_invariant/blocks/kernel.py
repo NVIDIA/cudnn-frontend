@@ -829,7 +829,7 @@ class GroupedBlockGemm:
             named_barrier_sync_unaligned(BAR_EPI_JOIN, 32 * len(epilogue_warps))
             tmem.free(tmem_ptr)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

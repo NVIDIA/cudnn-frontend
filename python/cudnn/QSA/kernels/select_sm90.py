@@ -155,7 +155,7 @@ def frost_qsa_select_score_sm90(
                                     cand[base + output_key] = value * scale
 
 
-frost_qsa_select_score_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_select_score_sm90.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -67,7 +67,7 @@ def frost_qsa_fprop_sm107(
                     nvvm.tcgen05_relinquish_alloc_permit(group=nvvm.CTAGroup.CTA_1)
 
 
-frost_qsa_fprop_sm107.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_qsa_fprop_sm107.set_name_prefix("cudnn")
 
 
 def compile_kernel(dtype, query_heads: int, kv_heads: int, arch: int, gated=False):

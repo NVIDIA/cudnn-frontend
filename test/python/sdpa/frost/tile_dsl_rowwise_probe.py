@@ -95,7 +95,7 @@ def frost_rowwise_sum_probe(x: cute.Tensor, y: cute.Tensor, warps: cutlass.Const
     y[i] = block_reduce(x[i], first, second, slots, warps, kind="sum", order=order)
 
 
-frost_rowwise_sum_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_sum_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -110,7 +110,7 @@ def frost_rowwise_max_probe(x: cute.Tensor, y: cute.Tensor, warps: cutlass.Const
     y[i] = block_reduce(value, lane, warp, slots, warps, kind="max", order=None)
 
 
-frost_rowwise_max_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_max_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -134,7 +134,7 @@ def frost_rowwise_max_index_probe(
     first[i] = where
 
 
-frost_rowwise_max_index_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_max_index_probe.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -200,7 +200,7 @@ def frost_rowwise_pointwise_probe(a: cute.Tensor, b: cute.Tensor, out: cute.Tens
         out[6 * n + i] = min_xorsign_abs_f32(u, v)
 
 
-frost_rowwise_pointwise_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_pointwise_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -219,7 +219,7 @@ def frost_rowwise_render_probe(src: cute.Tensor, dst: cute.Tensor, helper: cutla
         dst[tid] = min_xorsign_abs_f32(u, v)
 
 
-frost_rowwise_render_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_render_probe.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -307,7 +307,7 @@ def frost_rowwise_scale_probe(amax: cute.Tensor, scale: cute.Tensor, inv: cute.T
         inv[i] = r
 
 
-frost_rowwise_scale_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_scale_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -322,7 +322,7 @@ def frost_rowwise_store_e4m3_probe(x: cute.Tensor, inv: cute.Tensor, codes: cute
         row_store8_e4m3((codes.iterator + (PAD + VEC * i)).toint(), vals, inv[i], clamp=clamp)
 
 
-frost_rowwise_store_e4m3_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_store_e4m3_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -337,7 +337,7 @@ def frost_rowwise_load8_probe(src: cute.Tensor, out: cute.Tensor, dtype: cutlass
             out[VEC * i + j] = vals[j]
 
 
-frost_rowwise_load8_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_load8_probe.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -351,7 +351,7 @@ def frost_rowwise_roundtrip_probe(src: cute.Tensor, dst: cute.Tensor, n: cutlass
         row_store8_bf16((dst.iterator + VEC * i).toint(), vals)
 
 
-frost_rowwise_roundtrip_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_roundtrip_probe.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -389,7 +389,7 @@ def frost_rowwise_store_e2m1_probe(x: cute.Tensor, encode: cute.Tensor, codes: c
         row_store16_e2m1((codes.iterator + (PAD + (BLOCK // 2) * i)).toint(), vals, encode[i])
 
 
-frost_rowwise_store_e2m1_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rowwise_store_e2m1_probe.set_name_prefix("cudnn")
 
 
 @cute.jit

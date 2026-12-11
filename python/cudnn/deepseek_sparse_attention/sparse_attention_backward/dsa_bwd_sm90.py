@@ -463,7 +463,7 @@ class _FlashAttentionDSABackwardPreprocessSm90:
                             lse_log2 = lse_max_log2 + cute.math.log2(sum_exp2)
                     gLSElog2[tidx] = lse_log2
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class _FlashAttentionDSABackwardDSinkSm90:
@@ -512,7 +512,7 @@ class _FlashAttentionDSABackwardDSinkSm90:
         if tidx == 0:
             mdSink[head_idx] = acc
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class _FlashAttentionDSABackwardRelayMasksSm90:
@@ -620,7 +620,7 @@ class _FlashAttentionDSABackwardRelayMasksSm90:
                     # tails reserved by the workspace layout; no mutable bitmap
                     # needs to be constructed here.
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class FlashAttentionDSABackwardSm90:
@@ -1337,7 +1337,7 @@ class FlashAttentionDSABackwardSm90:
                 TileSchedulerCls,
             )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def _relay_mask_word_ptr(
@@ -3227,7 +3227,7 @@ class _FlashAttentionDSABackwardPostprocessSm90:
                 val = sdKV[local_row, col]
                 mdKV_cur[kv_row, chunk_k * self.hdim_chunk + col] = val
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 __all__ = [
