@@ -714,13 +714,14 @@ def test_paged_thd_decode_engine_guard_version_bound(monkeypatch):
 def test_paged_decode_fixed_in_is_scoped_to_recovered_device(monkeypatch):
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
     for graph in (_PAGED_THD_DECODE, _PAGED_DENSE_DECODE):
+        assert sorted(_bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 0)}))) == [10]
+        assert sorted(_bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 3)}))) == [10]
+        assert sorted(_bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 7)}))) == [10, 18]
+
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
+    for graph in (_PAGED_THD_DECODE, _PAGED_DENSE_DECODE):
         assert _bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 0)})) == {}
         assert _bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 3)})) == {}
-        assert sorted(_bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 7)}))) == [10, 18]
-    monkeypatch.setattr(cudnn, "backend_version", lambda: 92900)
-    for graph in (_PAGED_THD_DECODE, _PAGED_DENSE_DECODE):
-        assert list(_bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 0)}))) == [10]
-        assert list(_bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 3)}))) == [10]
         assert sorted(_bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 7)}))) == [10, 18]
 
 
