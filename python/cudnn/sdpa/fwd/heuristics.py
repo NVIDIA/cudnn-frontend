@@ -329,6 +329,14 @@ SM90_PAGED_THD_DECODE_UNSPLIT_WAVES = 2
 # cells and 1.048 -> 1.014 on 47 holdout cells; no changed cell past 1.040 / 1.037 of the previous choice.
 _SM100_DECODE_SPLIT = dict(cta_cost=12.0, combine_floor=0.2, combine_launch=3.0)
 _SM100_DECODE_SPLIT_MAX_S_Q = 8
+# SM100 / SM103 paged per-tensor FP8 D64 / D128 decode on the dual-KV / multi-Q bodies (_sm100_fp8_paged_decode_split): a CTA
+# re-pays four KV tiles, a partial costs no floor, and the second (combine) launch costs six tiles whatever the split. Under the shared
+# constants a short cache split where one kernel is faster (b 8 32/8 S_q 1 over 1024 keys on B300, dual-KV: 16.4 us at split 2, 11.7
+# unsplit). Fitted on a forced pack x split x CGA ladder (study f5k_sm100_fp8_decode_split, B200 + B300, FlashInfer's paged decode
+# graph): regret 1.055 -> 1.021 on 54 train cells (KV 1k-128k) and 1.025 -> 1.014 on 55 holdout cells; no changed cell past 1.094 of
+# the previous choice (split_ladders_sm100_fp8_decode.json).
+_SM100_FP8_DECODE_SPLIT = dict(cta_cost=4.0, combine_floor=0.0, combine_launch=6.0)
+_SM100_FP8_DECODE_SPLIT_MAX_S_Q = 8
 # The SM count of the part the calibration timed (B200). Grace-Blackwell boards (152 SMs) keep the shared constants until timed there.
 _SM100_DECODE_SPLIT_SM_COUNT = 148
 # SM80 half d256 decode on the short-d256 tile (64-row Q tile, 32-key KV tiles), paged at S_q <= 16 and dense single-row: the wave
@@ -3117,6 +3125,8 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
         return dict(_SM80_PAGED_DECODE_SPLIT)
     if _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga):
         return dict(_SM100_FP8_D64_PAGED_SWAP_SPLIT)
+    if _sm100_fp8_paged_decode_split(caps, facts, pack_g, cga):
+        return dict(_SM100_FP8_DECODE_SPLIT)
     if _sm90_decode_split(caps, facts) or _sm90_paged_thd_split(caps, facts):
         return dict(
             cta_cost=_SM90_SPLIT_KV_CTA_COST,
@@ -3127,6 +3137,21 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
     if _sm100_half_decode_split(caps, facts, cga):
         return dict(_SM100_DECODE_SPLIT)
     return {}
+
+
+def _sm100_fp8_paged_decode_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
+    """A paged per-tensor FP8 D64 / D128 decode candidate (S_q <= 8, no window or sink, not THD) that resolves to the dual-KV or
+    multi-Q body, not a swap-AB tile: the domain of _SM100_FP8_DECODE_SPLIT."""
+    return (
+        _sm100_small_fp8(caps, facts)
+        and facts.has_paged_kv
+        and not facts.thd
+        and facts.window_left is None
+        and not facts.has_sink
+        and facts.s_q <= _SM100_FP8_DECODE_SPLIT_MAX_S_Q
+        and not _sm100_fp8_swap_ab_split(caps, facts, cga, pack_g)
+        and not _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga)
+    )
 
 
 def _sm100_half_decode_split(caps: Capabilities, facts, cga: Optional[int]) -> bool:
