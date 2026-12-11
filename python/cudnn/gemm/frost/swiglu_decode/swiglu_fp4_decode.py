@@ -55,6 +55,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from cudnn.frost import init_order  # imports no framework at module level
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error, cutedsl_state
+from cudnn.frost.pdl import cleared
 from cudnn.frost.launch_facts import LaunchShape, kernel_symbols, plain_form
 
 from .kernel.swiglu_fp4_decode_config import (
@@ -365,6 +366,7 @@ class SwigluFp4Decode:
             raise ValueError(f"{NAME}: cfg.GEOM is {cfg.GEOM!r} and geometry is {self.geometry!r}; give one source")
         if pdl is not None:
             cfg = replace(cfg, PDL=bool(pdl))
+        cfg = cleared(cfg)
         self.device_cc: Optional[Tuple[int, int]] = None
         if self.device.type == "cuda":
             import torch

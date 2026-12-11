@@ -9,6 +9,7 @@ from cudnn import data_type
 from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
 from ..small_fp8_contract import in_domain
 from ..fp8_flavor_contract import padded_shape
+from ..d256_f16_swap_ab.contract import d128_live_columns
 
 NAME = "sdpa_fwd_sm100_d128_fp8_swap_ab"
 TEMPLATE_NAME = "decode_d128_fp8"
@@ -31,6 +32,7 @@ class Geometry:
     cta_group: int = 1
     decode_q_tile: int = 16
     pack_gqa_requires_divisible: bool = PACK_GQA_REQUIRES_DIVISIBLE
+    live_columns: int = 8
 
     def canonical_knobs(self, knobs):
         return replace(
@@ -45,8 +47,18 @@ class Geometry:
         )
 
     def configure_params(self, params):
-        values = vars(params) | dict(d_flavor=self.d_flavor, cta_mma=1, dual_kv_stream=False, decode_q_tile=16, decode_head_dim=128, decode_live_columns=8)
+        values = vars(params) | dict(
+            d_flavor=self.d_flavor, cta_mma=1, dual_kv_stream=False, decode_q_tile=16, decode_head_dim=128, decode_live_columns=self.live_columns
+        )
         return TemplateParamsDecode(**values)
+
+
+def live_columns(facts, knobs) -> int:
+    """Eight live softmax columns, or sixteen for a paged D128 unit of nine to sixteen packed rows (d128_live_columns)."""
+    group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa and facts.h_kv else 1
+    if padded_shape(facts) != (128, 128) or not facts.has_paged_kv:
+        return 8
+    return d128_live_columns(facts.s_q, group, facts.device_cc) or 8
 
 
 def mismatch(facts, knobs):
@@ -66,13 +78,15 @@ def mismatch(facts, knobs):
         if knobs.cga not in (None, 1) or knobs.tile_m not in (None, 16) or knobs.tile_n not in (None, 128):
             return "swap-AB requires TILE_M=16, TILE_N=128 and TILE_CGA_M=1"
     group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa else 1
-    if group > 8:
-        return "swap-AB packs a whole group into eight live softmax columns"
+    if group > 16:
+        return "swap-AB packs a whole group into sixteen live softmax columns"
     if facts.has_paged_kv and facts.device_cc != (10, 0) and not (facts.device_cc == (10, 3) and padded_shape(facts) == (64, 64)):
         return "paged swap-AB requires SM100 (paged D64 also SM103)"
     if padded_shape(facts) == (64, 64) and facts.has_paged_kv:
         if not (0 < facts.s_q <= 4 * (8 // group)):
             return "D64 swap-AB supports at most four eight-column token units"
-    elif not (0 < facts.s_q * group <= 8):
-        return "swap-AB requires every live query row in eight columns"
+    elif not (
+        0 < facts.s_q * group <= 8 or (facts.has_paged_kv and padded_shape(facts) == (128, 128) and d128_live_columns(facts.s_q, group, facts.device_cc))
+    ):
+        return "swap-AB requires every live query row in eight columns (sixteen for paged D128 on SM100)"
     return None
