@@ -131,7 +131,7 @@ def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity):
     swapped = any(knobs.swap_ab for knobs in candidates)
     blockscale = fmt in FP8_BLOCKSCALE_FMTS
     guarded = [knobs for knobs in candidates if decode_sane(knobs, m, swapped, blockscale)]
-    if fmt == "bf16" and m <= DECODE_M:
+    if fmt == "bf16" and m <= DECODE_M and part.cta_stream_bytes_per_clk:
         # at decode the weight is the only HBM stream and cluster_m == 1 never multicasts it; an N cluster multicasts only
         # the token rows, which the L2 serves anyway, and constrains co-scheduling, so its (1, 1) twin dominates it
         guarded = [knobs for knobs in guarded if knobs.cluster_n == 1] or guarded

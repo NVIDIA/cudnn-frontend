@@ -19,7 +19,8 @@ from ._knobs import Knobs
 class Part:
     """A part's nominal numbers. ``family`` is the compute capability's family (sm_107 / sm_100 / sm_103); ``capacity`` the
     co-resident cluster count per cluster size at the nominal SM count (the driver's GPC-aware occupancy); the rates are per
-    SM per cycle, dense bf16 for the MMA; ``l2_bytes`` the L2 size."""
+    SM per cycle, dense bf16 for the MMA; ``l2_bytes`` the L2 size; ``cta_stream_bytes_per_clk`` the most weight bytes per
+    cycle one CTA streams from HBM at bf16 decode, None where unmeasured (that part keeps the general decode placement)."""
 
     family: str
     sm_count: int
@@ -28,6 +29,7 @@ class Part:
     load_bytes_per_clk: float = 64.0
     hbm_bytes_per_clk: float = 32.0
     l2_bytes: float = 112 * 2**20
+    cta_stream_bytes_per_clk: Optional[float] = None
 
 
 _SM107_CAPACITY = ((1, 204), (2, 102), (4, 42), (8, 20))
@@ -35,8 +37,8 @@ _B200_CAPACITY = ((1, 148), (2, 74), (4, 33), (8, 15))
 
 PART_TABLE: Dict[str, Part] = {
     "sm_107": Part("sm_107", 204, _SM107_CAPACITY, hbm_bytes_per_clk=32.0),
-    "sm_100": Part("sm_100", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20),
-    "sm_103": Part("sm_103", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20),
+    "sm_100": Part("sm_100", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20, cta_stream_bytes_per_clk=36.0),
+    "sm_103": Part("sm_103", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20, cta_stream_bytes_per_clk=36.0),
 }
 
 CONSTANTS: Dict[str, float] = dict(
@@ -50,7 +52,6 @@ CONSTANTS: Dict[str, float] = dict(
     refetch=1.3,  # the refetched bytes' HBM time beyond the absorbed share adds this many times over
     absorb=0.2,  # the fraction of the body's time during which refetched bytes stream without a stall
     step_floor=32.0,  # cycles per k-step no tile can beat
-    cta_stream_bytes_per_clk=36.0,  # the most weight bytes per cycle one CTA streams from HBM at decode (bf16)
     fixup_floor=8000.0,  # cycles of the workspace split's fixup launch
     fold_rate=10.0,  # bytes per cycle at which the in-cluster fold takes a partner CTA's fp32 partial tile through distributed shared memory, its barrier included
     raster_pow=0.05,  # the wrong raster: (tile-count imbalance) ** raster_pow
@@ -217,10 +218,10 @@ def estimate_cycles(
             + p["step_floor"]
         )
     body = waves * ksteps * step
-    if in_fmt == "bf16" and M <= DECODE_M:
+    if in_fmt == "bf16" and M <= DECODE_M and part.cta_stream_bytes_per_clk:
         # one CTA streams its weight panel from HBM at most this fast, so a decode grid that leaves SMs idle streams slower
         # than the part: the narrowest tile that still fits one wave puts the most CTAs on the weight
-        body = max(body, waves * ksteps * b_bytes / p["cta_stream_bytes_per_clk"])
+        body = max(body, waves * ksteps * b_bytes / part.cta_stream_bytes_per_clk)
     active = ctas_m * n_tiles * items * k.cluster_k
     l2_total = active * ksteps * (a_bytes + b_bytes) / (part.load_bytes_per_clk * sms * p["l2_frac"])
     body = max(body, l2_total)
