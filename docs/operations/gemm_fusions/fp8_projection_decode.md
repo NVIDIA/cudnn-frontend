@@ -142,8 +142,9 @@ Served byte classes of the per-channel-row form (`scale_form="per_channel_row"`)
 | `ProjectionGeometry(34816, 5120)` | 4 | the default of the geometry; the geometry is not served in the per-tensor form |
 | `ProjectionGeometry(5120, 17408)` | 2 | explicit `split_k=2`; the geometry's default split, 4, is not served; the geometry is not served in the per-tensor form |
 
-A decline names what IS served: the served geometries when no form serves the given one, the scale forms a geometry
-is served in when the given form is not among them, else the splits served at that geometry in that form.
+A decline names what IS served: the geometries served in the given form when no form serves the given one, the scale
+forms a geometry is served in when the given form is not among them, else the splits served at that geometry in that
+form. A decline of a per-tensor call names per-tensor classes only.
 
 On the validated cc 10.3 part, split 2 measured faster than split 4 at 17 .. 32 rows of
 `ProjectionGeometry(4608, 8192)`. The entry still never changes the split with the row count: a caller that wants
@@ -221,7 +222,13 @@ per SM, 160 at one per SM) and one wave on 212 SMs; the three split-2 classes of
 do the same; `(34816, 5120)` at split 4 (2,176 CTAs) takes 5 / 5 / 4 waves on 148 / 152 / 212 SMs at 1 .. 8 rows and
 8 / 8 / 6 from 9 rows; every other row of the table fits one wave on all three. A grid of
 more than one wave is admitted without a performance claim. The ledger of the previous section holds at every row (at
-most 96 columns per SM), and the other forms are reachable through `form=` in the same way.
+most 96 columns per SM), and the other forms are reachable through `form=` in the same way -- with one exception in the
+per-channel-row form: a class with more than one K slice takes the 64-row weight tile only, and
+`ProjectionForm(MMA_M=128, ...)` is declined there by name, a `ValueError` at construction. An epilogue thread reads a
+128-row tile in two accumulator loads, and a slice that ships its sums would issue its first remote store while the
+second load is still unread; the form ships one order only, in which every accumulator load of a thread has been read
+from before the thread's first store that completes bytes on a barrier. The split-1 class
+(`ProjectionGeometry(14336, 5120)`) has no remote store and takes both tiles.
 
 ## The tensor-memory release (`HOLD_TMEM`)
 
@@ -253,7 +260,8 @@ writes `weight` or `scale` (static weights and a static scale satisfy it).
 In the per-channel-row form `activation_scale` can be a predecessor's output like `activation` (a row quantiser writes
 both): under `pdl` the epilogue threads issue a wait of their own right before they read the scale vectors. **Caller
 obligation in that form:** no kernel that can still be in flight when the launch starts writes `weight` or
-`weight_scale`.
+`weight_scale`. `weight_scale` is held to the rule of `weight` on purpose: it is a layer constant, and where the kernel
+reads it is not part of the contract.
 
 `pdl_release` (default: follows `pdl`, as `GdnDecodeFused` does) releases the successor after the kernel's last weight
 issue. That creates an obligation for the consumer: a kernel launched behind this one WITH the attribute may start while
@@ -293,6 +301,7 @@ count outside 1 .. 32 is a typed decline (`ValueError` for one that is not a pos
 | dtypes | FP8 E4M3 weight and activation; one fp32 scale (per tensor), or one fp32 scale per weight row and one per activation row (`scale_form="per_channel_row"`); bf16 out; fp32 accumulation |
 | layouts | contiguous operands, 32-byte aligned storage (4-byte for `scale` and for the two scale vectors), every operand on the entry's device; `out` exactly `[rows, OUT_FEATURES]`; `weight_scale` `[OUT_FEATURES]` or `[OUT_FEATURES, 1]`, `activation_scale` `[rows]` or `[R, 1]` with `R >= rows`, neither sharing a byte with `out` |
 | tensor-memory release | per-tensor: early or late (the pick's, or a given `form=`); per-channel-row: late only, an early given form is declined by name |
+| weight tile | 64 or 128 rows per CTA (the pick's, or a given `form=`); per-channel-row at a split above one: 64 only, a given 128-row form is declined by name |
 | determinism | bitwise replay and batch invariance at every row count 1 .. 32 of every class, on the parts each class was validated on (the [status page](/operations/determinism)) |
 | backward | none: an inference step |
 | DSL | nvidia-cutlass-dsl >= 4.8.0 that provides the `cutlass.cute.experimental` layer the kernel is written on; the layer is probed by name before the kernel module is imported, and a DSL without it is declined by name. On cc 10.7 the DSL must compile with CUDA 13.4 or newer (its cu13 flavor); its CUDA 12 flavor has no target for that part and is declined by name before any compile |

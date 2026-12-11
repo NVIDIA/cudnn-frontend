@@ -64,6 +64,25 @@ def class_arm(numerics, arm):
     return dict(arm, form=replace(form, HOLD_TMEM=True))
 
 
+def weight_tiles(numerics):
+    """The weight tiles a class takes, the narrower first: both, except in the per-channel-row form at a split above one, which takes
+    the 64-row tile only (a given ``form`` of the 128-row tile is declined there by name).  Stated here, not read off the config."""
+    return (64,) if per_channel_row(numerics) and numerics.SPLIT_K > 1 else (64, 128)
+
+
+def takes(numerics, arm):
+    """Whether a class takes a constructor arm (as :func:`class_arm` hands it over): every arm but a given ``form`` of a weight tile
+    the class declines."""
+    form = arm.get("form")
+    return form is None or form.MMA_M in weight_tiles(numerics)
+
+
+def arm_cells(arms, ids):
+    """One ``(class, arm)`` parameter per served class and arm the class takes, class by class; the id is the class's, then the arm's.
+    An arm a class declines has no cell (its decline is a cell of its own in the functional module)."""
+    return [pytest.param(numerics, arm, id=f"{cid(numerics)}-{name}") for numerics in CLASSES for arm, name in zip(arms, ids) if takes(numerics, arm)]
+
+
 def from_codes(codes):
     """uint8 E4M3 codes as an E4M3 tensor (a view: the bytes are the operand)."""
     return codes.contiguous().view(E4M3)

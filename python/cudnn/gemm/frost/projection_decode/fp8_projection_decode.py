@@ -31,9 +31,10 @@ tensor memory): :func:`pick` per row count on THIS part's readings -- a measured
 row as written (not measured with this entry; its grid may take more than one wave) with the late tensor-memory release at every
 other class -- or the caller's ``form`` as a whole; no form changes a byte, and a row's bytes are the same alone and among up to 32
 rows.  Every class of the per-channel-row form runs its row as written and releases the tensor memory late; a caller's own ``form``
-there says ``HOLD_TMEM=True`` (the early release is declined by name at construction).
+there says ``HOLD_TMEM=True`` (the early release is declined by name at construction) and, at a split above one, keeps the 64-row
+weight tile (``MMA_M=128`` is declined by name there; the split-1 class takes both tiles).
 
-Served (declined otherwise, by name): the validated geometries, splits and scale forms (``SERVED_CLASSES``), rows 1 .. 32, contiguous
+Served (declined otherwise, by name): the geometries, splits and scale forms of ``SERVED_CLASSES``, rows 1 .. 32, contiguous
 operands with 32-byte aligned storage (4-byte for a scale operand), every operand on the entry's device, a compute capability 10.x
 part, a CuTe DSL >= 4.8.0 that provides the ``cutlass.cute.experimental`` layer the kernel is written on and whose bound compiler has
 the part's target (on compute capability 10.7 the DSL's CUDA 13.4 compiler or a newer one: its CUDA 12 flavor has no such target and
@@ -53,8 +54,9 @@ Launch knobs: ``pdl`` (default off) puts the programmatic-stream-serialization a
 predecessor right before it reads ``activation``, while the barrier inits, the tensor-memory allocation and the first weight K tiles
 run ahead of that wait.  CALLER OBLIGATION under ``pdl``: no kernel that can still be in flight when the launch starts writes
 ``weight`` or ``scale`` -- in the per-channel-row form ``weight`` or ``weight_scale``; ``activation_scale`` may be a predecessor's
-output like ``activation`` (the kernel waits again right before it reads it).  ``pdl_release`` (default: follows ``pdl``) releases
-the successor after the kernel's last weight issue: a
+output like ``activation`` (the kernel waits again right before it reads it).  ``weight_scale`` is held to the weight's rule on
+purpose: it is a layer constant, and where the kernel reads it is not part of the contract.  ``pdl_release`` (default: follows
+``pdl``) releases the successor after the kernel's last weight issue: a
 consumer launched behind it WITH the attribute may start while this kernel runs and must issue its own wait before it reads ``out``,
 and if it allocates tensor memory above that wait it must fit beside this kernel's columns (at most 96 per SM at the default forms);
 a consumer launched without the attribute is unaffected.

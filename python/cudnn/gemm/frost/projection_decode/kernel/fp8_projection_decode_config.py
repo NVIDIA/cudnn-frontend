@@ -28,7 +28,7 @@ take more than one wave -- and its pick releases the tensor memory late (``HOLD_
 are consumed before another CTA of the same launch can be given its columns.  ``Cfg.SYMBOL_TEXT`` is the text a rendering of those
 classes carries in its kernel symbol (the classes of ``SHAPE_SYMBOL_CLASSES`` keep the symbol they were validated with).  Every class of
 the per-channel-row scale form runs its row as written, and that form ships the late release ONLY: a caller's own ``Form`` that releases
-early is declined by name there (:func:`validate_cfg`).
+early is declined by name there, and so is the 128-row weight tile at a split above one (:func:`validate_cfg`).
 
 LEDGERS.  Shared memory: :func:`smem_bytes` mirrors the kernel's allocation order (the buffer table of the kernel module) and is what the
 launch reserves; ``Cfg.SMEM_RESIDENT`` = how many CTAs of that footprint shared memory lets the launcher place on one SM (an upper
@@ -115,8 +115,8 @@ class Geometry:
         return f"out features {self.OUT_FEATURES}, in features {self.IN_FEATURES}"
 
 
-#: the geometries the kernel was validated on, in at least one scale form; the host entry declines any other by name (the structural
-#: validator admits more, unmeasured)
+#: the geometries served in at least one scale form (``SERVED_CLASSES`` says in which, and at which split); the host entry declines any
+#: other by name (the structural validator admits more, unmeasured)
 SERVED_GEOMETRIES = (
     Geometry(4608, 8192),
     Geometry(8192, 2048),
@@ -151,8 +151,9 @@ class Numerics:
         return f"{self.GEOM.describe()}, split_k {self.SPLIT_K}{form}"
 
 
-#: the validated byte classes (a reference check each; a measured pick at the first three, a table row run as written at the others);
-#: every other ``(geometry, split_k, scale_form)`` is declined by name.  APPEND ONLY: the three class sets below are slices of this tuple.
+#: the served byte classes (a measured pick at the first three, a table row run as written at the others); every other
+#: ``(geometry, split_k, scale_form)`` is declined by name.  On which parts a class was validated is the status page's statement, not
+#: this tuple's.  APPEND ONLY: the three class sets below are slices of this tuple.
 SERVED_CLASSES = (
     Numerics(Geometry(4608, 8192), 4),
     Numerics(Geometry(4608, 8192), 2),
@@ -192,7 +193,8 @@ class Form:
     predecessor's output); False = every loader waits, the control arm.  ``HOLD_TMEM``: False = the epilogue releases the tensor memory
     right after its accumulator read and that read's ``tcgen05.wait`` (the deallocation then overlaps the reduction); True = it holds the
     columns until every register read from them is consumed and releases them as the last instruction of its role, which moves the
-    deallocation behind the output store (the CTA ends that much later).  The per-channel-row scale form takes ``HOLD_TMEM=True`` only."""
+    deallocation behind the output store (the CTA ends that much later).  The per-channel-row scale form takes ``HOLD_TMEM=True`` only,
+    and at a split above one the 64-row weight tile only."""
 
     MMA_M: int = 64
     STAGES: int = 7
@@ -246,8 +248,9 @@ def smem_bytes(mma_m: int, token_tile: int, split_k: int, stages: int) -> int:
 @dataclass(frozen=True)
 class Cfg:
     """One compiled rendering: the numerics, the form resolved for ``ROWS``, the launch knobs (``PDL``: the launch carries the
-    programmatic-stream-serialization attribute and the activation loader waits for the predecessor; ``PDL_RELEASE``: the weight loader
-    releases the successor after its last issue) and the part's readings.  Hashable: it is the host entry's compile key."""
+    programmatic-stream-serialization attribute and the activation loader waits for the predecessor -- in the per-channel-row scale
+    form the epilogue threads wait too, above their read of the scale vectors; ``PDL_RELEASE``: the weight loader releases the
+    successor after its last issue) and the part's readings.  Hashable: it is the host entry's compile key."""
 
     GEOM: Geometry
     SPLIT_K: int
@@ -353,18 +356,27 @@ class Cfg:
         )
 
 
-def check_geometry(geometry) -> Geometry:
-    """``geometry`` as a served ``Geometry``: ``TypeError`` for another type, ``NotImplementedError`` (by name) for one not validated."""
-    if not isinstance(geometry, Geometry):
-        raise TypeError(f"{NAME}: geometry must be a fp8_projection_decode_config.Geometry, got {type(geometry).__name__}")
-    if geometry not in SERVED_GEOMETRIES:
-        raise NotImplementedError(f"{NAME} serves {'; '.join(g.describe() for g in SERVED_GEOMETRIES)} (validated); got {geometry.describe()}")
-    return geometry
-
-
 def served_scale_forms(geometry: Geometry) -> Tuple[str, ...]:
     """The scale forms a geometry has a served class in, in the order of ``SCALE_FORMS``."""
     return tuple(f for f in SCALE_FORMS if any(c.GEOM == geometry and c.SCALE_FORM == f for c in SERVED_CLASSES))
+
+
+def _served_note(scale_form: str) -> str:
+    """What a decline says behind the classes it names: "(validated)" in the per-tensor form (the fixed wording of those declines),
+    the form itself in the per-channel-row form."""
+    return " (validated)" if scale_form == SCALE_PER_TENSOR else f" under scale_form {scale_form!r}"
+
+
+def check_geometry(geometry, scale_form: Optional[str] = None) -> Geometry:
+    """``geometry`` as a served ``Geometry``: ``TypeError`` for another type, ``NotImplementedError`` (by name) for one no scale form
+    serves -- the message names the geometries served in ``scale_form`` (None = ``"per_tensor"``)."""
+    if not isinstance(geometry, Geometry):
+        raise TypeError(f"{NAME}: geometry must be a fp8_projection_decode_config.Geometry, got {type(geometry).__name__}")
+    if geometry not in SERVED_GEOMETRIES:
+        scale_form = check_scale_form(scale_form)
+        served = "; ".join(g.describe() for g in SERVED_GEOMETRIES if scale_form in served_scale_forms(g))
+        raise NotImplementedError(f"{NAME} serves {served}{_served_note(scale_form)}; got {geometry.describe()}")
+    return geometry
 
 
 def check_geometry_form(geometry, scale_form: Optional[str] = None) -> Geometry:
@@ -372,23 +384,24 @@ def check_geometry_form(geometry, scale_form: Optional[str] = None) -> Geometry:
     and :func:`check_geometry`, then ``NotImplementedError`` naming the scale forms the geometry IS served in when the given one is
     not among them."""
     scale_form = check_scale_form(scale_form)
-    geometry = check_geometry(geometry)
+    geometry = check_geometry(geometry, scale_form)
     forms = served_scale_forms(geometry)
     if forms and scale_form not in forms:
         served = " or ".join(repr(f) for f in forms)
-        raise NotImplementedError(f"{NAME} serves {geometry.describe()} under scale_form {served} (validated); got scale_form {scale_form!r}")
+        raise NotImplementedError(f"{NAME} serves {geometry.describe()} under scale_form {served}; got scale_form {scale_form!r}")
     return geometry
 
 
 def check_numerics(geometry, split_k: Optional[int] = None, scale_form: Optional[str] = None) -> Numerics:
     """The byte class of ``(geometry, split_k, scale_form)`` (``split_k`` None = :func:`split_k_for`, ``scale_form`` None =
     ``"per_tensor"``): ``ValueError`` for a scale form outside ``SCALE_FORMS`` and for a split that is not 1 / 2 / 4 or does not cut the
-    geometry's K tiles evenly, ``NotImplementedError`` (by name) for a legal triple that was not validated -- the message names the
+    geometry's K tiles evenly, ``NotImplementedError`` (by name) for a legal triple that is not a served class -- the message names the
     scale forms the geometry IS served in when the given one is not among them, else the splits it is served at in that scale form,
     and says so when the declined split is the geometry's default (the default is a function of the geometry alone and is not a
-    served class at every geometry: such an entry is built with an explicit split)."""
+    served class at every geometry: such an entry is built with an explicit split).  A decline of a per-tensor call names per-tensor
+    classes only."""
     scale_form = check_scale_form(scale_form)
-    geometry = check_geometry(geometry)
+    geometry = check_geometry(geometry, scale_form)
     defaulted = split_k is None
     if split_k is None:
         split_k = split_k_for(geometry)
@@ -398,12 +411,13 @@ def check_numerics(geometry, split_k: Optional[int] = None, scale_form: Optional
         raise ValueError(f"{NAME}: split_k {split_k} does not cut the {geometry.K_TILES} K tiles of {geometry.describe()} into equal slices")
     numerics = Numerics(check_geometry_form(geometry, scale_form), split_k, scale_form)
     if numerics not in SERVED_CLASSES:
+        note = _served_note(scale_form)
         splits = [str(c.SPLIT_K) for c in SERVED_CLASSES if c.GEOM == geometry and c.SCALE_FORM == scale_form]
         if not splits:
-            raise NotImplementedError(f"{NAME} serves {'; '.join(c.describe() for c in SERVED_CLASSES)} (validated); got {numerics.describe()}")
-        at = geometry.describe() if scale_form == SCALE_PER_TENSOR else f"{geometry.describe()} under scale_form {scale_form!r}"
+            served = "; ".join(c.describe() for c in SERVED_CLASSES if c.SCALE_FORM == scale_form)
+            raise NotImplementedError(f"{NAME} serves {served}{note}; got {numerics.describe()}")
         how = " -- the default of the geometry; pass split_k" if defaulted else ""
-        raise NotImplementedError(f"{NAME} serves split_k {' or '.join(splits)} at {at} (validated); got split_k {split_k}{how}")
+        raise NotImplementedError(f"{NAME} serves split_k {' or '.join(splits)} at {geometry.describe()}{note}; got split_k {split_k}{how}")
     return numerics
 
 
@@ -452,6 +466,13 @@ def validate_cfg(cfg: Cfg) -> None:
         raise ValueError(
             f"{NAME}: scale_form={SCALE_PER_CHANNEL_ROW!r} releases the tensor memory late (the accumulator registers stay unread across the "
             f"reduction and the per-element scale loads otherwise); pass a Form with HOLD_TMEM=True, got HOLD_TMEM={cfg.HOLD_TMEM!r}"
+        )
+    if cfg.SCALE_FORM == SCALE_PER_CHANNEL_ROW and cfg.SPLIT_K > 1 and cfg.MMA_M != min(WEIGHT_TILES):
+        raise ValueError(
+            f"{NAME}: scale_form={SCALE_PER_CHANNEL_ROW!r} at split_k {cfg.SPLIT_K} takes the {min(WEIGHT_TILES)}-row weight tile only (a "
+            f"{cfg.MMA_M}-row tile is two accumulator loads per epilogue thread, and a slice that ships its sums issues its first remote store "
+            f"while the second load is unread: an order this form does not ship); pass a Form with MMA_M={min(WEIGHT_TILES)}, got "
+            f"MMA_M={cfg.MMA_M!r}"
         )
     part_readings(cfg.SMEM_PER_SM_BYTES, cfg.SMEM_OPTIN_BYTES, cfg.SM_COUNT)
     if cfg.SMEM_BYTES > cfg.SMEM_OPTIN_BYTES:

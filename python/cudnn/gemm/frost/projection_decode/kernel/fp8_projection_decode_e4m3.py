@@ -133,6 +133,12 @@ instruction of the role; the last consumption of the loaded registers is in fron
 >= 1; the mailbox adds, the two scale loads and multiplies, the cast and the output store on rank 0 -- so the anchor is a store of a
 result computed from the loaded values in front of the release.  (``tcgen05.wait::ld`` behind the read is an ordering point for the
 compiler, not a guarantee for every loaded register: the order of the release against the last use is what the form rests on.)
+At ``SPLIT_K`` > 1 that form takes the 64-row weight tile ONLY (the config declines ``MMA_M`` 128 there, by name).  An epilogue thread
+reads a 64-row tile in ONE ``tcgen05.ld`` and a 128-row tile in two; with two, a thread of a rank >= 1 issues its first remote store --
+which completes bytes on rank 0's ``bar_reduce`` -- while the registers of its second load are still unread.  That store frees nothing
+of the sending CTA (its columns go back through its own release arrives only), but the form ships one order alone: every accumulator
+load of a thread has been read from before the thread's first store that completes bytes on a barrier.  The split-1 class has no remote
+store and takes both tiles.
 
 PDL SITES.  ``PDL``: the launch carries the programmatic-stream-serialization attribute; warp 1 issues ``griddepcontrol.wait`` as its
 first instruction, i.e. BEFORE every read of ``activation``.  Above that wait run the barrier inits, the cluster sync, warp 2's
@@ -151,7 +157,8 @@ The per-channel-row form reads ``activation_scale``, which CAN be a predecessor'
 ``PDL`` the 128 epilogue threads of every CTA therefore issue a ``griddepcontrol.wait`` of their own directly above their
 ``bar_mma_epilog`` wait, i.e. above the role's first read of a scale vector (a wait behind a satisfied one returns at once).  CALLER
 OBLIGATION in that form: no kernel that can still be in flight when this launch starts may write ``weight`` or ``weight_scale``;
-``activation`` and ``activation_scale`` may be a predecessor's outputs.
+``activation`` and ``activation_scale`` may be a predecessor's outputs.  ``weight_scale`` is held to the weight's rule on purpose: it
+is a layer constant, and that this kernel reads it below the epilogue's wait is not part of the contract.
 
 THE SYMBOL.  ``cudnn_kernel_frost_fp8_projection_decode_<text>_...``: the DSL appends the text of the kernel object and of the operand
 types to the kernel's name and cuts the result.  ``<text>`` is the rendering's ``Cfg.SYMBOL_TEXT`` (geometry, split, rows, weight
@@ -198,6 +205,7 @@ from .fp8_projection_decode_config import (
     TMEM_BAR_ARRIVERS,
     TMEM_POINTER_BYTES,
     Cfg,
+    validate_cfg,
 )
 
 #: the cluster rank (K slice) that gathers the partial sums and stores the output
@@ -244,9 +252,13 @@ def _store_shared_remote_v4(
 
 
 class Fp8ProjectionDecodeKernel:
-    """One rendering of the kernel for a ``Cfg`` (its geometry, split, row count and form are trace-time constants)."""
+    """One rendering of the kernel for a ``Cfg`` (its geometry, split, row count and form are trace-time constants).  A ``Cfg`` the
+    config's validator declines is declined here by the same name, before anything is traced: no caller of :func:`compile_kernel`
+    renders a form the host entry does not serve (the early tensor-memory release or the 128-row weight tile at a split above one in
+    the per-channel-row scale form among them)."""
 
     def __init__(self, cfg: Cfg) -> None:
+        validate_cfg(cfg)
         self.cfg = cfg
         self.acc_dtype = cutlass.Float32
         self.cta_m = cfg.MMA_M

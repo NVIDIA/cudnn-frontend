@@ -7,7 +7,8 @@ the pick of the classes run as written (their table rows on every part, the late
 the splits each geometry is served at, the text a rendering carries in its kernel symbol, the typed declines of the host entry (CPU
 tensors), the DSL gate, the plan-time compile key and the lazy exports; for the per-channel-row scale form its five classes and
 their explicit splits, the pair's typed declines by operand name, the overlap check of the two scale vectors against ``out``, the
-decline of an early tensor-memory release and the scale slots a call hands the compiled entry.  On a cc 10.x device:
+declines of an early tensor-memory release and of the 128-row weight tile at a split above one, and the scale slots a call hands the
+compiled entry.  On a cc 10.x device:
 the entry against an fp64 reference of the E4M3 operands under a per-element bound, exact-integer cells byte for byte against the host,
 the edge rows (zeros, NaN, overflow), the output rows it must not touch, every performance arm bitwise with the default, a row alone
 against the same row in a batch, CUDA-graph replay, the warm call (a cache hit that reads nothing to the host and allocates nothing),
@@ -55,6 +56,7 @@ from fp8_projection_decode_utils import (  # noqa: E402  (the operand builders, 
     PER_CHANNEL_ROW,
     PER_TENSOR_CLASSES,
     SM100_READING,
+    arm_cells,
     assert_same_bytes,
     assert_same_bytes_nan_by_position,
     association_scales,
@@ -75,6 +77,8 @@ from fp8_projection_decode_utils import (  # noqa: E402  (the operand builders, 
     raw,
     scale_of,
     take_rows,
+    takes,
+    weight_tiles,
 )
 
 from cudnn.frost import init_order  # noqa: E402
@@ -278,7 +282,8 @@ def test_pick_returns_a_form_and_a_form_holds_no_numerics():
         k = build("cpu", numerics)
         assert {k.cfg_for(rows).SPLIT_K for rows in range(1, 33)} == {numerics.SPLIT_K}
         assert {k.cfg_for(rows).NUMERICS for rows in range(1, 33)} == {numerics}
-        given = build("cpu", numerics, **class_arm(numerics, dict(form=Form(MMA_M=128, STAGES=2))))
+        widest = weight_tiles(numerics)[-1]  # the 128-row tile wherever the class takes it
+        given = build("cpu", numerics, **class_arm(numerics, dict(form=Form(MMA_M=widest, STAGES=2))))
         assert {given.cfg_for(rows).SPLIT_K for rows in range(1, 33)} == {numerics.SPLIT_K}
         assert {given.cfg_for(rows).NUMERICS for rows in range(1, 33)} == {numerics}, "a form holds no scale form either"
 
@@ -399,12 +404,13 @@ def _cfg(**kw):
         (dict(TMEM_COLS=16), "TMEM_COLS"),
         (dict(PDL=1), "PDL"),
         (dict(HOLD_TMEM=None), "HOLD_TMEM"),
-        (dict(SCALE_FORM="per_row"), "scale_form must be one of"),
-        (dict(SCALE_FORM=None), "scale_form must be one of"),
-        (dict(SCALE_FORM=kcfg.SCALE_PER_CHANNEL_ROW), "HOLD_TMEM"),
         (dict(STAGES=16, ROWS=17, TOKEN_TILE=32, SMEM_OPTIN_BYTES=100 * 1024), "opt-in"),
         (dict(SMEM_OPTIN_BYTES=0), "positive int"),
         (dict(SMEM_PER_SM_BYTES=1024, SMEM_OPTIN_BYTES=2048), "cannot exceed"),
+        (dict(SCALE_FORM="per_row"), "scale_form must be one of"),
+        (dict(SCALE_FORM=None), "scale_form must be one of"),
+        (dict(SCALE_FORM=kcfg.SCALE_PER_CHANNEL_ROW), "HOLD_TMEM"),
+        (dict(SCALE_FORM=kcfg.SCALE_PER_CHANNEL_ROW, HOLD_TMEM=True, MMA_M=128), "split_k 4 takes the 64-row weight tile only"),
     ],
 )
 def test_cfg_knobs_validate_by_name(overrides, token):
@@ -513,34 +519,31 @@ def test_per_channel_row_classes_are_served_in_their_form_at_their_explicit_spli
     assert entry.Fp8ProjectionDecode("cpu", G_34K, scale_form=PER_CHANNEL_ROW).numerics == C_34K4R
     for numerics in (C_10K2R, C_14K1R, C_5K2R, C_17K2R):
         at = f"{numerics.GEOM.describe()} under scale_form 'per_channel_row'"
-        with pytest.raises(
-            NotImplementedError,
-            match=rf"serves split_k {numerics.SPLIT_K} at {at} \(validated\); got split_k 4 -- the default of the geometry; pass split_k$",
-        ):
+        with pytest.raises(NotImplementedError, match=rf"serves split_k {numerics.SPLIT_K} at {at}.* got split_k 4 .*the default.* pass split_k"):
             kcfg.check_numerics(numerics.GEOM, scale_form=PER_CHANNEL_ROW)
         with pytest.raises(NotImplementedError, match=r"got split_k 4 -- the default of the geometry; pass split_k"):
             entry.Fp8ProjectionDecode("cpu", numerics.GEOM, scale_form=PER_CHANNEL_ROW)
-    with pytest.raises(
-        NotImplementedError, match=r"serves split_k 4 at out features 34816, in features 5120 under scale_form 'per_channel_row' \(validated\); got split_k 2$"
-    ):
+    with pytest.raises(NotImplementedError, match=rf"serves split_k 4 at {G_34K.describe()} under scale_form 'per_channel_row'.* got split_k 2"):
         kcfg.check_numerics(G_34K, 2, PER_CHANNEL_ROW)
-    with pytest.raises(
-        NotImplementedError, match=r"serves split_k 2 at out features 5120, in features 6144 under scale_form 'per_channel_row' \(validated\); got split_k 4$"
-    ):
+    with pytest.raises(NotImplementedError, match=rf"serves split_k 2 at {G_5K.describe()} under scale_form 'per_channel_row'.* got split_k 4"):
         kcfg.check_numerics(G_5K, 4, PER_CHANNEL_ROW)  # split 4 is a per-tensor class of this geometry, not one of this form
     # a served geometry in a scale form that does not serve it: the decline names the forms that do
     for geometry, split in ((G_IN, None), (G_OUT, None), (G_16K, 1)):
-        with pytest.raises(
-            NotImplementedError, match=rf"serves {geometry.describe()} under scale_form 'per_tensor' \(validated\); got scale_form 'per_channel_row'$"
-        ):
+        with pytest.raises(NotImplementedError, match=rf"serves {geometry.describe()} under scale_form 'per_tensor'.* got scale_form 'per_channel_row'"):
             kcfg.check_numerics(geometry, split, PER_CHANNEL_ROW)
     for geometry, split in ((G_10K, 2), (G_34K, None), (G_17K, 2)):
-        with pytest.raises(
-            NotImplementedError, match=rf"serves {geometry.describe()} under scale_form 'per_channel_row' \(validated\); got scale_form 'per_tensor'$"
-        ):
+        with pytest.raises(NotImplementedError, match=rf"serves {geometry.describe()} under scale_form 'per_channel_row'.* got scale_form 'per_tensor'"):
             kcfg.check_numerics(geometry, split)
-        with pytest.raises(NotImplementedError, match=r"under scale_form 'per_channel_row' \(validated\); got scale_form 'per_tensor'"):
+        with pytest.raises(NotImplementedError, match=r"under scale_form 'per_channel_row'.* got scale_form 'per_tensor'"):
             entry.Fp8ProjectionDecode("cpu", geometry, split_k=split)
+    # a geometry no form serves: the decline names the geometries of the form that was asked for, and no other
+    unserved = Geometry(5120, 4096)
+    for scale_form, served in ((None, PER_TENSOR_CLASSES), (PER_CHANNEL_ROW, CHANNEL_ROW_CLASSES)):
+        with pytest.raises(NotImplementedError, match=rf"got {unserved.describe()}") as declined:
+            kcfg.check_numerics(unserved, scale_form=scale_form)
+        named = [g for g in kcfg.SERVED_GEOMETRIES if g.describe() in str(declined.value)]
+        assert named == [g for g in kcfg.SERVED_GEOMETRIES if g in {c.GEOM for c in served}] and len(named) == 5, (scale_form, str(declined.value))
+        assert ("scale_form 'per_channel_row'" in str(declined.value)) == (scale_form == PER_CHANNEL_ROW), str(declined.value)
     # the two geometries served in both forms: each form has its own classes
     assert kcfg.check_numerics(G_5K, 2) == C_5K2 != C_5K2R and kcfg.check_numerics(G_14K, 1) == C_14K1 != C_14K1R
     assert kcfg.served_scale_forms(G_5K) == kcfg.served_scale_forms(G_14K) == kcfg.SCALE_FORMS
@@ -580,6 +583,58 @@ def test_per_channel_row_declines_an_early_tensor_memory_release_by_name():
     with pytest.raises(ValueError, match=r"11 stages exceed the 10 K tiles of one slice of K 5120 at split_k 4"):
         build("cpu", C_34K4R, form=Form(MMA_M=64, STAGES=11, HOLD_TMEM=True))
     build("cpu", C_34K4R, form=Form(MMA_M=64, STAGES=10, HOLD_TMEM=True))
+
+
+def test_per_channel_row_declines_the_128_row_weight_tile_at_a_split_above_one_by_name():
+    """In the per-channel-row form a class with more than one K slice takes the 64-row weight tile only.  A caller's own ``form`` of the
+    128-row tile is a ``ValueError`` at construction that names ``MMA_M``, the scale form and the split, at each of the four such
+    classes and at every row count, while the 64-row tile at the same depth is served.  The split-1 class of the form takes both
+    tiles, and the same ``Form`` at a per-tensor class of the same geometry and split still constructs and is taken as given."""
+    part = kcfg.part_readings(SM100_READING["smem_per_sm"], SM100_READING["smem_optin"], SM100_READING["sm_count"])
+    wide = Form(MMA_M=128, STAGES=4, HOLD_TMEM=True)
+    sliced = [c for c in CHANNEL_ROW_CLASSES if c.SPLIT_K > 1]
+    assert sliced == [C_10K2R, C_5K2R, C_34K4R, C_17K2R] and [weight_tiles(c) for c in CHANNEL_ROW_CLASSES] == [(64,), (64, 128), (64,), (64,), (64,)]
+    assert all(weight_tiles(c) == (64, 128) for c in PER_TENSOR_CLASSES)
+    for numerics in sliced:
+        with pytest.raises(ValueError, match="MMA_M=64") as declined:
+            build("cpu", numerics, form=wide)
+        text = str(declined.value)
+        assert "scale_form='per_channel_row'" in text and f"split_k {numerics.SPLIT_K}" in text and "the form cannot be served at 1 rows" in text, text
+        for rows in range(1, kcfg.MAX_ROWS + 1):
+            with pytest.raises(ValueError, match="64-row weight tile only"):
+                kcfg.validate_cfg(kcfg.resolve_form(numerics, rows, wide, part))
+            kcfg.validate_cfg(kcfg.resolve_form(numerics, rows, replace(wide, MMA_M=64), part))
+    for mma_m in (64, 128):  # the split-1 class: no slice ships its sums, both tiles are served
+        both = build("cpu", C_14K1R, form=Form(MMA_M=mma_m, STAGES=8, HOLD_TMEM=True))
+        assert {c.MMA_M for c in both.cfgs.values()} == {mma_m}
+    for form in (wide, replace(wide, HOLD_TMEM=False)):  # the per-tensor class of a geometry and split that declines the tile above
+        assert {c.MMA_M for c in build("cpu", C_5K2, form=form).cfgs.values()} == {128}, "a per-tensor entry takes the form as given"
+    cfg = kcfg.resolve_form(C_34K4R, 9, wide, part)
+    with pytest.raises(ValueError, match=r"scale_form='per_channel_row' at split_k 4 takes the 64-row weight tile only .*MMA_M=64, got MMA_M=128"):
+        kcfg.validate_cfg(cfg)
+    kcfg.validate_cfg(replace(cfg, SCALE_FORM=kcfg.SCALE_PER_TENSOR))  # the same rendering, per-tensor: served
+
+
+def test_kernel_object_declines_what_the_validator_declines():
+    """The kernel object refuses, before anything is traced, a rendering the config's validator declines -- so no caller of the
+    kernel module's own compile renders a form the host entry does not serve: the early tensor-memory release and the 128-row weight
+    tile at a split above one in the per-channel-row form, and a knob outside its vocabulary.  A rendering the validator takes
+    constructs."""
+    msg = entry.dsl_error()
+    if msg is not None:
+        pytest.skip(msg)
+    from cudnn.gemm.frost.projection_decode.kernel import fp8_projection_decode_e4m3 as kernel
+
+    pick = build("cpu", C_34K4R).cfg_for(9)
+    assert kernel.Fp8ProjectionDecodeKernel(pick).cfg == pick
+    for overrides, token in ((dict(HOLD_TMEM=False), "HOLD_TMEM=True"), (dict(MMA_M=128), "64-row weight tile only"), (dict(TMEM_COLS=48), "TMEM_COLS")):
+        declined = replace(pick, **overrides)
+        with pytest.raises(ValueError, match=token):
+            kcfg.validate_cfg(declined)
+        with pytest.raises(ValueError, match=token):
+            kernel.Fp8ProjectionDecodeKernel(declined)
+        with pytest.raises(ValueError, match=token):
+            kernel.compile_kernel(declined)
 
 
 def test_association_search_finds_scales_whose_two_associations_differ_in_bf16():
@@ -776,11 +831,11 @@ def test_scale_is_what_the_scale_form_says():
     with pytest.raises(TypeError, match="scale must be a torch.Tensor, got tuple"):
         call_check(dict(per_tensor, scale=(per_tensor["scale"], per_tensor["scale"])))
     with pytest.raises(
-        NotImplementedError, match=r"serves out features 8192, in features 2048 under scale_form 'per_tensor' \(validated\); got scale_form 'per_channel_row'"
+        NotImplementedError, match=r"serves out features 8192, in features 2048 under scale_form 'per_tensor'.* got scale_form 'per_channel_row'"
     ):
         call_pair_check(_pair_ops(C_OUT2))
     narrow = _pair_ops(C_10K2R, 1)
-    with pytest.raises(NotImplementedError, match=r"under scale_form 'per_channel_row' \(validated\); got scale_form 'per_tensor'"):
+    with pytest.raises(NotImplementedError, match=r"under scale_form 'per_channel_row'.* got scale_form 'per_tensor'"):
         call_check(dict(narrow, scale=torch.ones(1)))
     with pytest.raises(ValueError, match="scale_form must be one of"):
         entry.check_binding(ops["weight"], ops["activation"], (one, two), ops["out"], scale_form="per_row")
@@ -1145,14 +1200,15 @@ LAUNCH_FACT_ARMS = [
     dict(form=Form(MMA_M=128, STAGES=4)),
     dict(form=Form(MMA_M=64, STAGES=2, TOKEN_TILE=16), pdl=True, pdl_release=False),
 ]
+LAUNCH_FACT_ARM_IDS = ["pick", "pick-pdl", "form-m128-s4", "form-m64-s2-tile16-pdl"]
 
 
-@pytest.mark.parametrize("arm", LAUNCH_FACT_ARMS, ids=["pick", "pick-pdl", "form-m128-s4", "form-m64-s2-tile16-pdl"])
-@pytest.mark.parametrize("numerics", CLASSES, ids=cid)
+@pytest.mark.parametrize("numerics, arm", arm_cells(LAUNCH_FACT_ARMS, LAUNCH_FACT_ARM_IDS))
 def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(numerics, arm):
-    """EVERY served row count, 1 .. 32, per served class and form arm (the pick, the pick under dependent launch, two given forms): the
-    launch shape is the configuration arithmetic of the rendering ``cfg_for`` returns -- its thread blocks are the rendering's ``CTAS``
-    -- and the form is that rendering's fields, the geometry nested: the rendering is the whole compile key, so nothing is added."""
+    """EVERY served row count, 1 .. 32, per served class and form arm (the pick, the pick under dependent launch, two given forms -- the
+    128-row one at the classes that take that tile): the launch shape is the configuration arithmetic of the rendering ``cfg_for``
+    returns -- its thread blocks are the rendering's ``CTAS`` -- and the form is that rendering's fields, the geometry nested: the
+    rendering is the whole compile key, so nothing is added."""
     k = build("cpu", numerics, **class_arm(numerics, arm))  # a per-channel-row class takes a given form with the late release
     for rows in range(1, kcfg.MAX_ROWS + 1):
         cfg = k.cfg_for(rows)
@@ -1272,7 +1328,8 @@ def test_symbol_text_names_the_rendering_of_a_class_run_as_written():
 def test_symbol_text_of_the_per_channel_row_form_ends_in_its_token():
     """A rendering of the per-channel-row form carries the per-tensor text of the same fields with the form token ``v1`` behind the
     four switches: at most 43 characters of ``[a-z0-9_]``, one text per rendering across the five classes, the 32 row counts, the
-    dependent-launch knobs and the form arms, unmoved by the part's readings.  The kernel's name is 41 characters and one separator
+    dependent-launch knobs and the form arms (the 128-row arm at the split-1 class, the one class of the form that takes that tile),
+    unmoved by the part's readings.  The kernel's name is 41 characters and one separator
     follows the text, so the token ends inside the first 100 characters of the symbol at the widest text the fields allow
     (41 + 43 + 1).  Classes of the two forms that share geometry and split differ in the token alone, so they never share a symbol."""
     kernel_name = "cudnn_kernel_frost_fp8_projection_decode_"
@@ -1287,6 +1344,8 @@ def test_symbol_text_of_the_per_channel_row_form_ends_in_its_token():
     texts = {}
     for numerics in CHANNEL_ROW_CLASSES:
         for arm in arms:
+            if not takes(numerics, arm):  # the 128-row tile at a split above one: declined by name, no rendering
+                continue
             k = build("cpu", numerics, **arm)
             for rows in range(1, 33):
                 cfg = k.cfg_for(rows)
@@ -1731,14 +1790,15 @@ FORM_ARMS = [
     dict(pdl=True, pdl_release=False),
     dict(pdl_release=True),
 ]
+FORM_ARM_IDS = [",".join(f"{k}={v}" for k, v in arm.items()).replace("Form", "") for arm in FORM_ARMS]
 
 
-@pytest.mark.parametrize("arm", FORM_ARMS, ids=lambda a: ",".join(f"{k}={v}" for k, v in a.items()).replace("Form", ""))
-@pytest.mark.parametrize("numerics", CLASSES, ids=cid)
+@pytest.mark.parametrize("numerics, arm", arm_cells(FORM_ARMS, FORM_ARM_IDS))
 def test_performance_arms_write_the_default_bytes(numerics, arm):
     """No performance knob changes a byte: ring depths from two stages up (two to nine CTAs per SM), the wider weight tile, more tensor-memory
     columns, a token tile wider than the rows need, the weight loader waiting too, the tensor memory held until its registers are
-    consumed, the dependent-launch attribute and the release."""
+    consumed, the dependent-launch attribute and the release.  One cell per class and arm the class takes: the per-channel-row
+    classes with more than one K slice decline the wider weight tile by name and have no cell of that arm."""
     dev = device_or_skip()
     ops = _ops(dev, numerics, "wide")
     default, other = _entry(dev, numerics), _entry(dev, numerics, **class_arm(numerics, arm))  # per-channel-row: the late release only
@@ -2112,7 +2172,8 @@ def test_reservation_covers_the_kernel_allocation(capfd):
         for rows in (1, 4, 5, 8, 9, 16, 17, 32):
             _run(k, ops, rows)
         for arm in (dict(form=Form(MMA_M=128, STAGES=4)), dict(form=Form(MMA_M=64, STAGES=2))):
-            _run(_entry(dev, numerics, **class_arm(numerics, arm)), ops, 9)
+            if takes(numerics, arm):  # the 128-row tile wherever the class takes it
+                _run(_entry(dev, numerics, **class_arm(numerics, arm)), ops, 9)
     torch.cuda.synchronize()
     captured = capfd.readouterr()
     assert "may exceed" not in captured.out + captured.err, (captured.out + captured.err)[-2000:]

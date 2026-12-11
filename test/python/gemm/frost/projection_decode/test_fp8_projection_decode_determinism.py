@@ -30,7 +30,8 @@ cell places a row -- alone, in a batch, permuted, inserted -- the row brings its
   waves among them -- writes the bytes of this part's pick.  A class that runs its table row as written returns that row on every SM
   count, so its arms are fixed: two shallower rings and the other weight tile under the pick's late tensor-memory release, the depth
   a part with less shared memory lowers the row to, and the pick's early-release twin -- the two release orders are compared at
-  every row count of those classes (the per-row scale form ships the late release only: it has no such twin);
+  every row count of those classes (the per-row scale form ships the late release only: it has no such twin, and its classes with
+  more than one K slice take the 64-row weight tile only: they have no other-tile arm);
 * the operands hold their bytes after the launches; 32 -> 33 rows is the typed decline, never another provider;
 * goldens: one small case per byte class and token tile (rows 3 / 12 / 20), compared only after the replay and the reference passed.
   Record a missing set into a NEW directory with ``CUDNN_DETERMINISM_RECORD``; a golden belongs to the one runtime that recorded it.
@@ -60,6 +61,7 @@ from fp8_projection_decode_utils import (  # noqa: E402
     new_out,
     per_channel_row,
     take_rows,
+    weight_tiles,
     with_activation,
 )
 
@@ -234,7 +236,8 @@ PICK_MODELS = {
 
 # The ring depths of the fixed arms of a class that runs its table row as written.  The pick of such a class is the table row on every
 # SM count, so the modelled parts above give it at most ONE other form (the ring lowered to fit a part with less shared memory); two
-# shallower rings and the other weight tile, each under the pick's own tensor-memory release, are added as forms of their own.
+# shallower rings and the other weight tile (where the class takes it), each under the pick's own tensor-memory release, are added as
+# forms of their own.
 AS_WRITTEN_ARM_STAGES = (2, 4)
 
 
@@ -242,7 +245,8 @@ def pick_arms(numerics, rows, default):
     """The forms ``rows`` is compared under besides this part's ``default``: the pick on each modelled part and every band of the pick's
     own table (the band a row count is not in included) -- for a class run as written the band of its one row is the pick's
     early-release twin, except in the per-row scale form, which ships the late release only (the band is then the pick itself) -- and,
-    for a class run as written, the fixed arms above.  ``{form: [where it comes from, ...]}``."""
+    for a class run as written, the fixed arms above: the other weight tile only where the class takes it (a per-row scale class with
+    more than one K slice declines the 128-row tile by name).  ``{form: [where it comes from, ...]}``."""
     arms = {}
     for name, (sm_count, smem_per_sm, smem_optin) in PICK_MODELS.items():
         arms.setdefault(kcfg.pick(numerics, rows, sm_count, smem_per_sm, smem_optin), []).append(name)
@@ -252,8 +256,8 @@ def pick_arms(numerics, rows, default):
     if numerics not in kcfg.ONE_WAVE_CLASSES:
         for stages in AS_WRITTEN_ARM_STAGES:
             arms.setdefault(replace(default, STAGES=stages), []).append(f"a ring of {stages} stages")
-        other = next(m for m in kcfg.WEIGHT_TILES if m != default.MMA_M)
-        arms.setdefault(replace(default, MMA_M=other, STAGES=AS_WRITTEN_ARM_STAGES[-1]), []).append(f"the {other}-row weight tile")
+        for other in (m for m in weight_tiles(numerics) if m != default.MMA_M):
+            arms.setdefault(replace(default, MMA_M=other, STAGES=AS_WRITTEN_ARM_STAGES[-1]), []).append(f"the {other}-row weight tile")
     arms.pop(default, None)
     return arms
 
@@ -263,7 +267,8 @@ def test_pick_arms_cover_other_ring_depths_at_every_class():
     OTHER than the depth of the pick they are compared with (the early-release twin of a class run as written has the pick's depth and
     is not counted), an arm never names a split, and every arm is a form the reference part validates at the row count it is used at.
     A class run as written has, at every row count, its early-release twin, both weight tiles and both fixed depths among its arms;
-    in the per-row scale form every arm releases late (the validator declines the early release there) and there is no twin."""
+    in the per-row scale form every arm releases late (the validator declines the early release there) and there is no twin, and a
+    class of that form with more than one K slice has the 64-row tile alone (the validator declines the 128-row tile there)."""
     part = kcfg.part_readings(kcfg.SM100_SMEM_PER_SM_BYTES, kcfg.SM100_SMEM_OPTIN_BYTES, kcfg.SM100_SM_COUNT)
     for numerics in CLASSES:
         depths = set()
@@ -280,7 +285,7 @@ def test_pick_arms_cover_other_ring_depths_at_every_class():
                     assert default.HOLD_TMEM and all(form.HOLD_TMEM for form in arms), (cid(numerics), rows)
                 else:
                     assert default.HOLD_TMEM and replace(default, HOLD_TMEM=False) in arms, (cid(numerics), rows)
-                assert {form.MMA_M for form in arms} == set(kcfg.WEIGHT_TILES), (cid(numerics), rows)
+                assert {form.MMA_M for form in arms} == set(weight_tiles(numerics)), (cid(numerics), rows)
                 assert set(AS_WRITTEN_ARM_STAGES) <= {form.STAGES for form in arms if form.MMA_M == default.MMA_M and form.HOLD_TMEM}, (cid(numerics), rows)
         assert len(depths) >= 2, (cid(numerics), sorted(depths))
 
@@ -293,7 +298,7 @@ def test_pick_is_byte_neutral(numerics):
     one CTA per SM and two waves), each built as the entry's ``form`` on this part.  A class run as written is compared with its
     fixed arms as well (two shallower rings, the other weight tile) and, through the band of its one table row, with its
     early-release twin: both tensor-memory release orders and both weight tiles at every row count (the per-row scale form: the late
-    release, its only order, and both weight tiles)."""
+    release, its only order, and the weight tiles the class takes -- both at split 1, the 64-row tile alone above it)."""
     dev = device_or_skip()
     ops = _ops(dev, numerics)
     default = _entry(dev, numerics)
@@ -317,7 +322,7 @@ def test_pick_is_byte_neutral(numerics):
     print(f"{did(numerics)}: {compared} (rows, form) cells bitwise with this part's pick; ring depths {depths}; weight tiles {tiles}; waves {sorted(waves)}")
     assert compared >= MAX_ROWS and len(forms) >= 2, (compared, sorted(forms))
     if numerics not in kcfg.ONE_WAVE_CLASSES:
-        assert releases == ({True} if per_channel_row(numerics) else {False, True}) and tiles == sorted(kcfg.WEIGHT_TILES), (sorted(releases), tiles)
+        assert releases == ({True} if per_channel_row(numerics) else {False, True}) and tiles == sorted(weight_tiles(numerics)), (sorted(releases), tiles)
 
 
 @pytest.mark.parametrize("numerics", CLASSES, ids=did)
