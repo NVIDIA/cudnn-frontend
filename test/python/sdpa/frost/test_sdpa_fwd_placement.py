@@ -899,13 +899,22 @@ def test_sm120_paged_thd_wide_placement_properties():
     short cache; more batch or a longer band never turns a lead into a trail, nor does a smaller GPU; D_v < D_qk under a short band
     or with a half-empty last tile of two to eight trails; V wider than a QK past D64 trails short queries; dense queries over the
     same pages trail; and every width leads somewhere. D_v < D_qk queries one 64-row tile holds lead plain launches within one
-    wave of units instead, so there more batch or a smaller GPU only turns a lead into a trail."""
+    wave of units under the bottom-right diagonal instead (other masks trail), so there more batch or a smaller GPU only turns a lead into
+    a trail."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
     paged = dict(has_paged_kv=True, page_size=16, device_cc=(12, 0), dtype=cudnn.data_type.BFLOAT16, h_q=32, h_kv=4)
     batches = (1, 2, 8, 32)
     bands = (127, 511, 1023, None)
+    # Masks the short D_v < D_qk study did not measure (it ran bottom-right causal only): top-left causal, mask-free, and a widened
+    # right band at either corner.
+    unmeasured = (
+        dict(bottom_right=False),
+        dict(causal=False, bottom_right=False),
+        dict(causal=False, bottom_right=True, right_band_widening=True),
+        dict(causal=False, bottom_right=False, right_band_widening=True),
+    )
 
     def at(sms=188, thd=True, **over):
         facts = _facts(**{**paged, **over, "thd": thd, "device_sm_count": sms, "backend_lead_engine": 8})
@@ -922,6 +931,8 @@ def test_sm120_paged_thd_wide_placement_properties():
             if m64:
                 one_wave = [b * paged["h_q"] <= 188 for b in batches]
                 assert [row[-1] for row in grid] == [w and s_kv >= placement.SM120_PAGED_THD_WIDE_SHORT_MIN_KV for w in one_wave], f"{where}: plain lead"
+                for mask in unmeasured:
+                    assert not any(at(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v, **mask) for b in batches), f"{where}: leads under {mask}"
             elif q < placement.SM120_PAGED_THD_WIDE_MIN_SQ:
                 assert not any(map(any, grid)), f"{where}: a decode-shaped query leads"
             if q <= placement.SM120_PAGED_THD_SHORT_Q:
