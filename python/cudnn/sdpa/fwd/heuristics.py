@@ -3896,6 +3896,7 @@ def sm100_paged_d128_split_class(facts) -> Tuple[int, bool]:
 SM100_PAGED_D128_WIDE_CCS = frozenset({(10, 0), (10, 3)})
 SM100_PAGED_D128_WIDE_PAGES = (16, 32, 64, 128)
 SM100_PAGED_D128_WIDE_MAX_B = 16
+SM100_PAGED_D128_PACKED_MAX_B = 512  # cc 10.0 / 10.3: one packed Q tile (s_q * G <= 128), study sm100_paged_d128_wide_batch_split_20261211
 SM100_PAGED_D128_WIDE_MIN_Q = 16  # cc 10.7
 SM100_PAGED_D128_SHORT_MIN_Q = 1  # cc 10.0 / 10.3: declared S_q 1-15 (study sm100_paged_short_declared_q_20261211)
 SM100_PAGED_D128_WIDE_MAX_KV = 131072
@@ -3912,6 +3913,12 @@ SM107_PAGED_D64_SPLIT_MAX_B = 16
 SM107_PAGED_D64_SPLIT_Q = (16, 1024)
 SM107_PAGED_D64_SPLIT_KV = (2048, 131072)
 SM107_PAGED_D64_SPLIT_PAGES = (16, 64)
+
+
+def _sm100_paged_d128_max_b(facts) -> int:
+    """Past SM100_PAGED_D128_WIDE_MAX_B requests only one packed Q tile per unit splits: unsplit, the pair tile leaves most rows idle."""
+    group = facts.h_q // facts.h_kv if facts.h_kv else 0
+    return SM100_PAGED_D128_PACKED_MAX_B if group > 1 and facts.s_q * group <= 128 else SM100_PAGED_D128_WIDE_MAX_B
 
 
 def _sm107_paged_d64_split_domain(caps: Capabilities, facts) -> bool:
@@ -3967,7 +3974,7 @@ def _measured_paged_thd_split_choice(caps: Capabilities, facts, *, first_wave: b
         and (facts.d_qk, facts.d_v) == (128, 128)
         and getattr(cudnn._pybind_module._SdpaThdBinder, "supports_paged_packed_split", False)
         and facts.dtype in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF)
-        and 1 <= facts.b <= (64 if caps.sm_lo == 107 else SM100_PAGED_D128_WIDE_MAX_B if wide else 4)
+        and 1 <= facts.b <= (64 if caps.sm_lo == 107 else _sm100_paged_d128_max_b(facts) if wide else 4)
         and 4 <= facts.h_q <= 64
         and facts.h_kv > 0
         and facts.h_q % facts.h_kv == 0

@@ -1853,6 +1853,27 @@ def test_b200_paged_d128_prefix_rule_admits_short_thd_queries(s_q, s_kv):
 
 @pytest.mark.L0
 @pytest.mark.parametrize(
+    "h_kv,s_q,b,split",
+    [
+        (8, 8, 17, True),  # one packed tile per unit past b 16: the pair tile would leave rows idle
+        (4, 16, 512, True),
+        (8, 32, 17, True),  # rows = 128 exactly
+        (8, 33, 17, False),  # past one packed tile: the b 16 envelope still holds
+        (32, 8, 17, False),  # MHA: nothing to pack
+        (8, 8, 513, False),
+    ],
+    ids=["g4_b17", "g8_b512", "rows128", "rows132", "mha", "b513"],
+)
+def test_sm100_paged_d128_wide_batch_split_needs_one_packed_tile(h_kv, s_q, b, split):
+    from cudnn.sdpa.fwd.heuristics import paged_thd_split_choice
+
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
+    got = paged_thd_split_choice(spec.capabilities, _sm100_paged_prefix(128, 32, h_kv, b=b, s_q=s_q, s_kv=8192))
+    assert (got[0] > 1) == split, got
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
     "over",
     [
         dict(b=16, s_q=1024, s_kv=4096),  # the packed launch fills the part: no split
