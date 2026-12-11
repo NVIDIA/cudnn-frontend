@@ -162,6 +162,7 @@ class GroupedGemmWgradSm100(APIBase):
         pdl_mode: str = "wait_at_start",
         sample_scheduler_counter: Optional[torch.Tensor] = None,
         streaming_signal_rows: int = 0,
+        producer_is_pdl_primary: bool = False,
     ) -> None:
         super().__init__()
         check_pdl_mode(pdl_mode, use_pdl, launch_pdl_dependents_at_entry)
@@ -197,9 +198,11 @@ class GroupedGemmWgradSm100(APIBase):
             else:
                 if detect_framework(kwargs["sample_a"]) == "jax":
                     raise ValueError(_BLOCK_SCALED_JAX_ERROR)
-                if kwargs.pop("streaming_signal_rows"):
-                    raise ValueError("streaming_signal_rows requires the BF16 WGrad backend")
-                self._implementation = GroupedGemmWgradBlockScaledAPI(**kwargs)
+                bf16_only = ("streaming_signal_rows", "producer_is_pdl_primary")
+                for name in bf16_only:
+                    if kwargs[name]:
+                        raise ValueError(f"{name} requires the BF16 WGrad backend")
+                self._implementation = GroupedGemmWgradBlockScaledAPI(**{k: v for k, v in kwargs.items() if k not in bf16_only})
             self._kernel = self._implementation._kernel
             self.weight_mode = self._implementation.weight_mode
         supported = self._implementation.check_support()

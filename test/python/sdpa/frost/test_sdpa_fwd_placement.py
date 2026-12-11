@@ -684,6 +684,25 @@ def test_sm100_fp8_paged_d128_q1_unit_cap_per_o_dtype(cc):
 
 
 @pytest.mark.L0
+def test_sm100_fp8_paged_d128_q1_group16_leads_past_the_unit_cap():
+    """A cc 10.0 half-O group of 16 at s_q == 1 leads past the unit cap (it rides sixteen live swap-AB columns); FP8 O, cc 10.3, a
+    group of 8 and a cache past the measured range keep the cap."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100_fp8")
+    graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": (10, 0), "device_sm_count": 148, "s_q": 1, "h_kv": 4, "s_kv": 4096}
+    cap = placement.SM100_FP8_PAGED_D128_Q1[((10, 0), "BFLOAT16")][0]
+    past = {**graph, "b": cap // 4 + 1}
+    for dtype_o in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF):
+        assert placement.place(spec, _facts(**{**past, "h_q": 64, "dtype_o": dtype_o})) == placement.LEAD
+    assert placement.place(spec, _facts(**{**past, "h_q": 32})) == placement.TRAIL
+    assert placement.place(spec, _facts(**{**past, "h_q": 64, "device_cc": (10, 3)})) == placement.TRAIL
+    assert placement.place(spec, _facts(**{**past, "h_q": 64, "s_kv": heuristics.SM100_FP8_SWAP_AB_LIVE16_MAX_KV + 1})) == placement.TRAIL
+    fp8_cap = placement.SM100_FP8_PAGED_D128_Q1[((10, 0), "FP8_E4M3")][0]
+    assert placement.place(spec, _facts(**{**graph, "b": fp8_cap // 4 + 1, "h_q": 64, "dtype_o": cudnn.data_type.FP8_E4M3})) == placement.TRAIL
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("kind", ["A", "FALLBACK"])
 def test_propose_ranks_the_rubin_fp8_row_first_without_the_flag(monkeypatch, kind):
     """The arm is wired into place(): with recommend mocked and the flag deleted, propose puts the row ahead of the backend

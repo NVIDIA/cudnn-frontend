@@ -313,7 +313,7 @@ generates the same code as without them):
 | Option | Effect | Use |
 |---|---|---|
 | `use_pdl=True` | The main kernel launches as the programmatic dependent of the kernel before it on the stream, so its setup (shared memory, barriers, scheduler state) overlaps that kernel's tail; every thread waits for that grid (`griddepcontrol.wait`) before its first global memory access. When the call launches the helper kernel (every block-scaled call; BF16 with TensorRagged inputs, discrete output or `atomic_counter_claim`), the helper launches the same way and waits for its predecessor at its start, and the main kernel waits for the helper: previous kernel, helper, main kernel. | Every configuration, BF16 and block-scaled. |
-| `launch_pdl_dependents_at_entry=True` | The main kernel lets its own programmatic dependent launch at its entry. The dependent must wait (`griddepcontrol.wait`) before it reads the wgrad output. | Every configuration, BF16 and block-scaled. |
+| `launch_pdl_dependents_at_entry=True` | The main kernel lets its own programmatic dependent launch at its entry. The dependent must wait (`griddepcontrol.wait`) before it reads the wgrad output. With `streaming_signal_rows` (BF16), each CTA lets it launch once its TMA warp has passed its last signal wait instead, unless `producer_is_pdl_primary=True` (below). | Every configuration, BF16 and block-scaled. |
 
 ### Split launches on a caller-owned counter (experimental)
 
@@ -370,7 +370,8 @@ which must have one element. The default, `"wait_at_start"`, is the `use_pdl`
 wait above.
 `"wait_then_trigger"` (with `use_pdl`, without
 `launch_pdl_dependents_at_entry`) waits the same way, then lets the kernel's own
-dependent launch, as for MXFP8. `"trigger_then_wait_at_exit"`
+dependent launch, as for MXFP8; with `streaming_signal_rows`, only once each
+CTA's TMA warp has also passed its last signal wait. `"trigger_then_wait_at_exit"`
 (with `use_pdl`, without `launch_pdl_dependents_at_entry`) lets the kernel's own
 dependent launch at entry and moves the wait to the kernel's end, so the GEMM
 runs beside the grid before it. That grid must write no input of the GEMM other
@@ -399,6 +400,13 @@ least `ceil(tokens_sum / R)` entries:
 - The producer must be able to run while the GEMM waits: give the GEMM fewer
   clusters than the device holds (`atomic_counter_claim`), or launch it as the
   producer's programmatic dependent with `pdl_mode="trigger_then_wait_at_exit"`.
+- `launch_pdl_dependents_at_entry=True` lets the GEMM's dependent launch only
+  after each CTA's last signal wait: a dependent that launched earlier could
+  take the SMs the producer still needs. `producer_is_pdl_primary=True`
+  (`GroupedGemmWgradSm100` and the BF16 kernel; it requires `streaming_signal_rows`
+  and `launch_pdl_dependents_at_entry`) keeps the release at entry. Set it only
+  when the producer is the GEMM's programmatic primary on the same stream, so
+  every producer CTA is resident or done before the GEMM launches.
 - The wait does not change the result: the output is the same bytes as without
   the signal. It is available on the SM100-class BF16 kernel (SM100, SM103,
   SM107) only; `cudnn.gemm.cutedsl.grouped.BF16_WGRAD_STREAMING_SIGNAL` reports

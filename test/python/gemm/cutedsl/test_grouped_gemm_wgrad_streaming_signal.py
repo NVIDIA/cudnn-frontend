@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Readiness wait of the SM100 BF16 grouped GEMM wgrad (``streaming_signal_rows``, ``streaming_signal``) and its
-``pdl_mode='trigger_then_wait_at_exit'``.
+"""Readiness wait of the SM100 BF16 grouped GEMM wgrad (``streaming_signal_rows``, ``streaming_signal``), its
+``pdl_mode='trigger_then_wait_at_exit'``, and where ``launch_pdl_dependents_at_entry`` releases with the signal.
 
 Before its first load of a tile, the kernel's TMA warp waits until every ``streaming_signal`` entry covering the tile's
 expert rows is set. The wait only delays loads, so every case compares raw bytes with the plain launch (no signal, CLC):
@@ -19,6 +19,7 @@ import torch
 
 import cudnn
 from determinism_utils import assert_bitwise, snapshot
+from gemm.cutedsl._streaming_signal import CHAIN_ENQUEUED, DEADLOCK_REPRO_ENV, TOPOLOGY_CHILD_ENV, topology_in_child
 from gemm.cutedsl.test_grouped_gemm_wgrad_bf16_utils import make_grouped_gemm_wgrad_bf16_problem
 
 
@@ -301,6 +302,120 @@ def test_signal_off_compiles_the_plain_kernel(tmp_path):
     assert len(wgrad_api._wgrad_wrapper_memo) == entries, "signal off: the wrapper compiled another kernel"
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "options, at_entry",
+    [
+        (dict(launch_pdl_dependents_at_entry=True), False),
+        (dict(launch_pdl_dependents_at_entry=True, producer_is_pdl_primary=True), True),
+        (dict(pdl_mode="wait_then_trigger"), False),
+    ],
+    ids=["after_last_wait", "entry", "wait_then_trigger"],
+)
+def test_signal_pdl_release_placement_in_ptx(tmp_path, options, at_entry):
+    """With the signal, the kernel lets its dependent launch only after the signal's acquire loads, both for
+    ``launch_pdl_dependents_at_entry`` and for ``pdl_mode='wait_then_trigger'`` (the predecessor's end does not make the
+    signal ready); ``producer_is_pdl_primary`` keeps the entry release in front of them (compile only)."""
+    config = L0_CONFIGS[1]
+    problem = _problem("mn")
+    kernel = _kernel(config, 256, "clc", use_pdl=True, **options)
+    signal = torch.full((_entries(256),), -1, dtype=torch.int32, device="cuda")
+    ptx = _ptx(kernel, problem, tmp_path / "ptx", None, None, signal)
+    releases = [i for i, line in enumerate(ptx) if "griddepcontrol.launch_dependents" in line]
+    acquires = [i for i, line in enumerate(ptx) if line.startswith("ld.") and ".acquire." in line]
+    where = f"launch_dependents on lines {releases}, signal acquires on lines {acquires[:1]}..{acquires[-1:]}"
+    assert releases and acquires, where
+    if at_entry:
+        assert min(releases) < min(acquires), f"entry release: {where}"
+    else:
+        assert min(releases) > max(acquires), f"release after the last signal wait: {where}"
+
+
+def _dependent_behind_signal_wgrad(producer_is_pdl_primary):
+    """The signal GEMM releasing its dependents (at entry or after its last signal wait, by ``producer_is_pdl_primary``),
+    its producer on another stream, and a dependent grid behind it that fills every free SM and waits.  Released at entry,
+    the dependent can take the SMs the producer needs while the GEMM waits on it: a deadlock.  Run in a child only."""
+    from pdl_dependent_copy import DependentCopy
+
+    config, signal_rows = L0_CONFIGS[1], 256
+    problem = _problem("mn")
+    expected = _plain(problem, config)
+    final = {"a": problem["a"].clone(), "b": problem["b"].clone()}
+    entries = _entries(signal_rows)
+    signal = torch.arange(entries, dtype=torch.int32, device="cuda")
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+    options = dict(use_pdl=True, launch_pdl_dependents_at_entry=True, producer_is_pdl_primary=producer_is_pdl_primary)
+    launch = _Launch(_kernel(config, signal_rows, "counter", **options), problem, signal, 4, counter)
+    dependent = DependentCopy(torch.device("cuda"))
+    # Far more 256-thread blocks than the device holds: the resident ones sit in their wait and take every free SM.
+    dependent_src = torch.zeros(torch.cuda.get_device_properties(0).multi_processor_count * 64 * 256, dtype=torch.uint8, device="cuda")
+    dependent_dst = torch.empty_like(dependent_src)
+    output = torch.full_like(problem["output"], float("nan"))
+    gemm_stream, producer_stream = torch.cuda.Stream(), torch.cuda.Stream()
+    # Load every module first (lazy loading makes a first launch wait for running work): the GEMM, the dependent, the producer's.
+    with torch.cuda.stream(gemm_stream):
+        counter.zero_()
+        launch(torch.empty_like(output), gemm_stream)
+        dependent(dependent_src, dependent_dst)
+    with torch.cuda.stream(producer_stream):
+        problem["a"][:, :signal_rows].copy_(final["a"][:, :signal_rows])
+        problem["b"][:signal_rows].copy_(final["b"][:signal_rows])
+        signal[0].fill_(0)
+    torch.cuda.synchronize()
+    gemm_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(gemm_stream):
+        signal.fill_(-1)
+        problem["a"].fill_(float("nan"))
+        problem["b"].fill_(float("nan"))
+        counter.zero_()
+    producer_stream.wait_stream(gemm_stream)
+    # Producer launches go before the GEMM's, so no host launch waits for the spinning GEMM. The sleep holds the producer
+    # back until the dependent could have filled the device.
+    with torch.cuda.stream(producer_stream):
+        torch.cuda._sleep(50_000_000)
+        for entry in range(entries):
+            rows = slice(entry * signal_rows, (entry + 1) * signal_rows)
+            problem["a"][:, rows].copy_(final["a"][:, rows])
+            problem["b"][rows].copy_(final["b"][rows])
+            signal[entry].fill_(entry)
+    with torch.cuda.stream(gemm_stream):
+        launch(output, gemm_stream)
+        dependent(dependent_src, dependent_dst)
+    print(CHAIN_ENQUEUED, flush=True)
+    torch.cuda.synchronize()
+    assert_bitwise({"wgrad": output}, expected, "signal GEMM with a dependent behind it vs plain launch")
+
+
+@pytest.mark.L0
+def test_dependent_launch_leaves_the_producer_its_sms(request):
+    """``launch_pdl_dependents_at_entry`` with the signal (``producer_is_pdl_primary`` False), the producer on another
+    stream and a dependent grid that fills every free SM and waits: the GEMM releases only after its last signal wait, so
+    the producer keeps its SMs and the chain ends, with the plain launch's bytes."""
+    if os.environ.get(TOPOLOGY_CHILD_ENV) == "1":
+        _dependent_behind_signal_wgrad(producer_is_pdl_primary=False)
+        return
+    killed, seconds, out = topology_in_child(request)
+    stage = "the chain (deadlock)" if CHAIN_ENQUEUED in out else "setup"
+    assert not killed, f"child killed in {stage}, {seconds:.0f} s after the chain was enqueued\n{out[-4000:]}"
+    assert "1 passed" in out, out[-8000:]
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(os.environ.get(DEADLOCK_REPRO_ENV) != "1", reason=f"deliberate deadlock: set {DEADLOCK_REPRO_ENV}=1 to run it")
+def test_entry_release_with_a_cross_stream_producer_deadlocks(request):
+    """The misuse ``producer_is_pdl_primary`` guards against: the entry release with the producer on another stream.
+    The dependent grid takes the producer's SMs and the chain never ends; the child is killed at the deadline, and the
+    device stays usable for this process."""
+    if os.environ.get(TOPOLOGY_CHILD_ENV) == "1":
+        _dependent_behind_signal_wgrad(producer_is_pdl_primary=True)
+        return
+    killed, seconds, out = topology_in_child(request)
+    assert CHAIN_ENQUEUED in out, f"the child never enqueued the chain (setup failed or timed out)\n{out[-4000:]}"
+    if not killed:
+        assert "1 passed" in out, f"the child failed instead of deadlocking:\n{out[-8000:]}"
+        pytest.skip(f"inconclusive: the chain completed {seconds:.0f} s after enqueue; the dependent did not take the producer's SMs")
+
+
 # ---------------------------------------------------------------------------
 # Rejections
 # ---------------------------------------------------------------------------
@@ -317,8 +432,20 @@ def test_signal_off_compiles_the_plain_kernel(tmp_path):
         (dict(use_pdl=True, launch_pdl_dependents_at_entry=True, pdl_mode="trigger_then_wait_at_exit"), "pdl_mode"),
         (dict(use_pdl=True, pdl_mode="trigger_then_wait_at_exit", weight_mode="discrete"), "pdl_mode"),
         (dict(use_pdl=True, pdl_mode="trigger_then_wait_at_exit", input_order="ragged"), "pdl_mode"),
+        (dict(use_pdl=True, launch_pdl_dependents_at_entry=True, producer_is_pdl_primary=True), "producer_is_pdl_primary"),
+        (dict(streaming_signal_rows=256, use_pdl=True, producer_is_pdl_primary=True), "producer_is_pdl_primary"),
     ],
-    ids=["negative_rows", "str_rows", "unknown_mode", "exit_without_pdl", "exit_with_entry_trigger", "exit_discrete", "exit_ragged"],
+    ids=[
+        "negative_rows",
+        "str_rows",
+        "unknown_mode",
+        "exit_without_pdl",
+        "exit_with_entry_trigger",
+        "exit_discrete",
+        "exit_ragged",
+        "primary_without_signal",
+        "primary_without_entry_release",
+    ],
 )
 def test_kernel_rejects_options(options, match):
     from cudnn.gemm.cutedsl.grouped.moe_utils import MoEWeightMode, WGradInputOrder
@@ -410,8 +537,22 @@ def test_api_rejects_bad_signal():
         sf_vec_size=32,
         streaming_signal_rows=256,
     )
-    with pytest.raises(ValueError, match="streaming_signal_rows requires the BF16"):
-        op.check_support()
+    for _ in range(2):
+        with pytest.raises(ValueError, match="streaming_signal_rows requires the BF16"):
+            op.check_support()
+    op = cudnn.GroupedGemmWgradSm100(
+        sample_a=fp8,
+        sample_b=fp8.t(),
+        sample_sfa=scales,
+        sample_sfb=scales,
+        sample_offsets=problem["offsets"],
+        sample_wgrad=torch.empty((len(GROUPS), 256, 256), dtype=torch.bfloat16, device="cuda"),
+        sf_vec_size=32,
+        producer_is_pdl_primary=True,
+    )
+    for _ in range(2):  # a repeated check keeps the ValueError (the pending options are not consumed)
+        with pytest.raises(ValueError, match="producer_is_pdl_primary requires the BF16"):
+            op.check_support()
 
 
 @pytest.mark.L0
