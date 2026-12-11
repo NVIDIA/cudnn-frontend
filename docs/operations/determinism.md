@@ -892,16 +892,16 @@ for replay, batch-invariance, and stress-test results.
   for a fixed batch layout. Reordering query rows can change which dK plane
   accumulates each row. See the [Hopper replay tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#hopper-compact-h32-sparse-indexer-backward).
 - On SM90, the default `deterministic_dkv_mode='records'` uses four
-  conflict-rank planes and fixed-order plane-zero overflow tickets. A resident
-  128-CTA wave pipelines independent dKV column groups; the two-launch schedule
-  uses one ticket per row. An explicit `deterministic_relay_cluster_size`
-  selects the shard relay instead. H20-3e BF16 H64/D512 and D576 high-conflict
-  replay/reference and H96/D576 changed-input CUDA Graph replay are verified.
-  The AIStudio H200 allocation additionally verifies the one-wave schedule with
-  the same high-conflict and changed-input CUDA Graph cases. Every phase is a
-  cooperative launch with at most one CTA per SM; smaller SM90 devices use
-  additional ordered power-of-two phases. Cross-wave dKV remains batch
-  dependent, so the SM90 BF16 status stays **Replay only**.
+  conflict-rank planes: the queries that select a KV row are ranked in query
+  order, rank `r` adds to plane `r % 4` after rank `r - 4` publishes a
+  column-phase ticket, and a query's head tiles follow each other on its
+  plane. One launch claims `(query, head tile)` items in order, so it needs
+  no co-resident wave or cooperative launch. An explicit
+  `deterministic_relay_cluster_size` selects the shard relay instead. H100 SXM
+  BF16 H64/D512 and D576 high-conflict replay/reference and changed-input CUDA
+  Graph replay are verified for this schedule. Plane assignment follows query
+  order, so dKV stays batch dependent and the SM90 BF16 status stays
+  **Replay only**.
   Duplicate active indices within one query are supported except with
   `cli_target`. FP16 and other SM90 head-count/dimension combinations
   are unverified for this new records path.
