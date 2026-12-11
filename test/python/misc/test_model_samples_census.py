@@ -50,13 +50,13 @@ def _stacked(arguments):
 
 # kernel names as the profiler reports them (heads of the names of one traced default run; a name is matched by its head)
 SYMBOL = (
-    "cudnn_kernel_frost_gdn_decode_fused_CfgTHREADS256TPR4K_RESIDENTTrueWARPGROUP_SPLITTrueCTAS_PER_SM0STATE_LOAD_PATHbulkSTATE_STREAMFalse"
+    "cudnn_kernel_cutlass_frost_gdn_decode_fused_CfgTHREADS256TPR4K_RESIDENTTrueWARPGROUP_SPLITTrueCTAS_PER_SM0STATE_LOAD_PATHbulkSTATE_STREAMFalse"
     "MIN_CTAS_PER_SM1PDLFalsePDL_RELEASEFalsePIN_ENTRY_L_0"
 )
 SHAPE = ((96, 1, 1), (256, 1, 1), 42112)
 WAITING_SYMBOL = SYMBOL.replace("PDLFalsePDL_RELEASEFalsePIN_ENTRY_L_0", "PDLTruePDL_RELEASETruePIN_ENTRY_LOA_0")  # the wait + release form
 GATE_SYMBOL = (
-    "cudnn_kernel_frost_attention_gate_quant_CfgTHREADS256PDL_RELEASETrue_tensorptrbf16gmemalign16o1_tensorptrbf16gmemalign16o1_tensorptrf32gmemo11_"
+    "cudnn_kernel_cutlass_frost_attention_gate_quant_CfgTHREADS256PDL_RELEASETrue_tensorptrbf16gmemalign16o1_tensorptrbf16gmemalign16o1_tensorptrf32gmemo11_"
     "tensorptri8gmemalign16o1__0"
 )
 GATE_SHAPE = ((3, 1, 1), (256, 1, 1), 0)
@@ -64,18 +64,18 @@ GATHER_SHAPE = ((40, 1, 1), (128, 1, 1), 0)
 NORM_SHAPE = ((1, 1, 1), (640, 1, 1), 80)  # of the add + norm + quantise entry at 1 row: one thread block per row
 #: the symbol of that entry's kernel in two of its forms, as a traced run reported them: the form's text follows the kernel's name
 NORM_SYMBOL = (
-    "cudnn_kernel_frost_add_rms_norm_quant_h5120_add_nvfp4_wait_release_eps358637bd_tensorptrbf16gmemalign16o1_tensorptrbf16_gmem_align16_o_1_"
+    "cudnn_kernel_cutlass_frost_add_rms_norm_quant_h5120_add_nvfp4_wait_release_eps358637bd_tensorptrbf16gmemalign16o1_tensorptrbf16_gmem_align16_o_1_"
     "tensorptrbf16gmemalign16o1_tensorptrf32_gmem_o_1_0"
 )
 NORM_SYMBOL_FIRST = (
-    "cudnn_kernel_frost_add_rms_norm_quant_h5120_store_bf16_e4m3_static_wait_release_eps358637bd_tensorptrbf16gmemalign16o1_tensorptrbf16_gmem_align16_o_1_"
+    "cudnn_kernel_cutlass_frost_add_rms_norm_quant_h5120_store_bf16_e4m3_static_wait_release_eps358637bd_tensorptrbf16gmemalign16o1_tensorptrbf16_gmem_align16_o_1_"
     "tensorptrbf16gmemalign16o1_tensorpt_0"
 )
 #: of the FP8 projection entry at 1 row, per weight shape of the two in-projections: one thread block per 128 weight rows
 PROJECTION_SHAPE = {16384: ((128, 1, 1), (256, 1, 1), 139520), 14336: ((112, 1, 1), (256, 1, 1), 139520)}
 #: the symbol of that entry's kernel, as a traced run reported it: the rendering follows the kernel's name
 PROJECTION_SYMBOL = (
-    "cudnn_kernel_frost_fp8_projection_decode_n16384k5120s1r1_m128g8t8c32_w1h1p1q1_tensorptri8gmemalign32o21_tensorptri8gmemalign32o21_"
+    "cudnn_kernel_cutlass_frost_fp8_projection_decode_n16384k5120s1r1_m128g8t8c32_w1h1p1q1_tensorptri8gmemalign32o21_tensorptri8gmemalign32o21_"
     "tensorptrbf16gmemalign32o21_tensorptrf32gmemo11_0"
 )
 #: of the same entry for the out-projection of a linear-attention layer in a step of several tokens per sequence: at 2 to 8 rows
@@ -85,7 +85,7 @@ OUT_SHAPE_SPLIT_4 = ((80, 4, 1), (256, 1, 1), 84352)
 #: of the fused verify step at one sequence of six tokens, and a symbol of its kernel (cut in front of its launch knobs and tokens)
 VERIFY_SHAPE = ((96, 1, 1), (256, 1, 1), 126512)
 VERIFY_SYMBOL = (
-    "cudnn_kernel_frost_gdn_verify_fused_CfgTPR4K_RESIDENTTrueNBUF3STATE_STREAMFalseMIN_CTAS_PER_SM1CTAS_PER_SM0BA_PREFETCH_CHUNKS3"
+    "cudnn_kernel_cutlass_frost_gdn_verify_fused_CfgTPR4K_RESIDENTTrueNBUF3STATE_STREAMFalseMIN_CTAS_PER_SM1CTAS_PER_SM0BA_PREFETCH_CHUNKS3"
     "NORM_FORMctas2STATE_LOAD_PATHbulkSTATE_STORE_PATHbulkBULK_I_0"
 )
 #: the form of the row of that entry in ``native`` and ``fe-entries``, and the further fields of its two call sites
@@ -94,7 +94,7 @@ PROJECTION_FORM = "[SPLIT_K 1, MMA_M 128, STAGES 8, TMEM_COLS 32, PREWAIT_WEIGHT
 SWIGLU_SHAPE = ((1, 1, 148), (192, 1, 1), 231424)
 #: the symbol of that entry's kernel, as a traced run reported it: the form's text follows the kernel's name
 SWIGLU_SYMBOL = (
-    "cudnn_kernel_frost_swiglu_fp4_decode_h5120_i17408_t8_pw2_evf_c148_pdl_SwigluFp4DecodeKernel_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____"
+    "cudnn_kernel_cutlass_frost_swiglu_fp4_decode_h5120_i17408_t8_pw2_evf_c148_pdl_SwigluFp4DecodeKernel_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____"
     "MMAAtom_ThrID10_ShapeMNK128864_TVLayoutA1128_0"
 )
 #: the form of the row of that entry in ``native`` and ``fe-entries`` at 1 to 8 rows
@@ -262,9 +262,11 @@ def test_canonical_ids_of_the_kernel_families_a_sample_launches():
         kernel(SWIGLU_SYMBOL) == kernel(SWIGLU_SYMBOL.replace("_t8_", "_t64_").replace("_pdl_", "_nopdl_")) == "swiglu_fp4"
     ), "every form of the fused gate / up kernel"
     assert (
-        kernel("cudnn_kernel_frost_gdn_verify_fused_CfgTPR4K_RESIDENTTrue_0") == "gdn_verify_fused"
+        kernel("cudnn_kernel_cutlass_frost_gdn_verify_fused_CfgTPR4K_RESIDENTTrue_0") == "gdn_verify_fused"
     ), "the verify step is a kernel of its own, never the decode step's"
-    assert kernel("cudnn_kernel_frost_shared_expert_decode_CfgTOKENS4_0") == "cudnn_fe", "a cuDNN Frontend kernel no pattern names is no family's member"
+    assert (
+        kernel("cudnn_kernel_cutlass_frost_shared_expert_decode_CfgTOKENS4_0") == "cudnn_fe"
+    ), "a cuDNN Frontend kernel no pattern names is no family's member"
     assert kernel(_row_quantize_symbol(dict(width=5120, pdl=True, pdl_release=True))) == "row_quantize_fp4", "the 4-bit row quantise, by its symbol's head"
     assert kernel(GATHER) == "embedding_gather" and kernel(GATHER.replace("SmallIndex", "LargeIndex")) == "embedding_gather"
     assert kernel(GATHER_VECTORIZED) == "embedding_gather", "from 17 rows the index-select of the embedding is PyTorch's vectorized gather"
@@ -546,8 +548,8 @@ def test_every_constructed_defect_fails_with_its_own_sentence():
         "launched 'some_other_library_kernel<float>' between embedding and linear_attention.step (layer 0); no block of the plan launches it",
     )
     one(
-        _compare([step[:-1] + [at("cudnn_kernel_frost_shared_expert_decode_CfgTOKENS4_0"), step[-1]]]),
-        "launched 'cudnn_kernel_frost_shared_expert_decode_CfgTOKENS4_0' after linear_attention.step (layer 0): the kernel cudnn_fe, "
+        _compare([step[:-1] + [at("cudnn_kernel_cutlass_frost_shared_expert_decode_CfgTOKENS4_0"), step[-1]]]),
+        "launched 'cudnn_kernel_cutlass_frost_shared_expert_decode_CfgTOKENS4_0' after linear_attention.step (layer 0): the kernel cudnn_fe, "
         "which no block of the plan declares",
     )
     # a copy between two exact rows
@@ -1131,9 +1133,7 @@ def _projection_symbol(fields, rows=1):
     behind the kernel's name, as the entry writes it (a row that names no split, weight tile, ring or token tile: the
     in-projection's)."""
     split, tile, stages, token_tile = (fields.get(name, default) for name, default in (("SPLIT_K", 1), ("MMA_M", 128), ("STAGES", 8), ("TOKEN_TILE", 8)))
-    return (
-        f"cudnn_kernel_frost_fp8_projection_decode_n{fields['OUT_FEATURES']}k{fields['IN_FEATURES']}s{split}r{rows}_m{tile}g{stages}t{token_tile}c32_w1h1p1q1_0"
-    )
+    return f"cudnn_kernel_cutlass_frost_fp8_projection_decode_n{fields['OUT_FEATURES']}k{fields['IN_FEATURES']}s{split}r{rows}_m{tile}g{stages}t{token_tile}c32_w1h1p1q1_0"
 
 
 def _projection_entry(calls, decline=None):
@@ -1220,14 +1220,14 @@ def _norm_symbol(form):
     entry writes it."""
     mode = "add" if form["ADD"] else ("store" if form.get("STORE_RESIDUAL") else "none")
     outputs = "_".join(part for part in ("bf16" if form["BF16_OUT"] else None, form["QUANT"]) if part)
-    return f"cudnn_kernel_frost_add_rms_norm_quant_h64_{mode}_{outputs}_wait_release_eps358637bd_0"
+    return f"cudnn_kernel_cutlass_frost_add_rms_norm_quant_h64_{mode}_{outputs}_wait_release_eps358637bd_0"
 
 
 def _swiglu_symbol(form):
     """The symbol a stand-in instance of the fused gate / up entry states for a form: the form's text behind the kernel's
     name, as the entry writes it."""
     policy, launch = ("evf" if form["L2_EVICT_FIRST"] else "dflt"), ("pdl" if form["PDL"] else "nopdl")
-    return f"cudnn_kernel_frost_swiglu_fp4_decode_h64_i96_t{form['TOKEN_TILE']}_pw{form['PREWAIT_STAGES']}_{policy}_c{form['MAX_CLUSTERS']}_{launch}_0"
+    return f"cudnn_kernel_cutlass_frost_swiglu_fp4_decode_h64_i96_t{form['TOKEN_TILE']}_pw{form['PREWAIT_STAGES']}_{policy}_c{form['MAX_CLUSTERS']}_{launch}_0"
 
 
 #: the form of the row of the attention preparation entry in ``native`` and ``fe-entries``
@@ -1247,7 +1247,7 @@ def _prepare_symbol(built):
     section = "".join(f"_{part}" for part in built["mrope_section"] or ())
     arm = "plain" if not built["pdl"] else ("wait" if built["pdl_release"] is False else "release_wait")
     return (
-        f"cudnn_kernel_frost_attention_prepare_h{g.HEADS}_{g.KV_HEADS}_d{g.HEAD_DIM}_r{g.ROTARY_DIM}_{built['positions']}{section}_p{built['page_size']}"
+        f"cudnn_kernel_cutlass_frost_attention_prepare_h{g.HEADS}_{g.KV_HEADS}_d{g.HEAD_DIM}_r{g.ROTARY_DIM}_{built['positions']}{section}_p{built['page_size']}"
         f"_i{built['position_dtype'][3:]}_i{built['slot_dtype'][3:]}_{arm}_eps358637bd_0"
     )
 
@@ -1385,7 +1385,7 @@ def _row_quantize_symbol(built):
     """The symbol a stand-in instance of the 4-bit row quantise entry states: the form's text behind the kernel's name, as the
     entry writes it -- the row width and the launch arm."""
     arm = ("wait_release" if built["pdl_release"] in (None, True) else "wait") if built["pdl"] else ("release" if built["pdl_release"] else "plain")
-    return f"cudnn_kernel_frost_row_quantize_fp4_w{built['width']}_{arm}_0"
+    return f"cudnn_kernel_cutlass_frost_row_quantize_fp4_w{built['width']}_{arm}_0"
 
 
 def _row_quantize_entry(calls, launch=None, defect="", decline=None, shape=None):
@@ -3506,7 +3506,7 @@ def test_the_recorded_step_line_against_the_traced_step():
     add = "void at::native::vectorized_elementwise_kernel<2, at::native::CUDAFunctorOnSelf_add<long>>"
     names = [
         "void at::native::(anonymous namespace)::indexSelectSmallIndex<c10::BFloat16>",
-        "cudnn_kernel_frost_gdn_decode_fused_Cfg",
+        "cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg",
         "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64",
     ]
     step = [kernel(names[0]), kernel(names[1], (2, 1, 1), (256, 1, 1), 4096), copy("Memset (Device)"), kernel(names[2], (1, 1, 148)), read]
@@ -3526,15 +3526,15 @@ def test_the_recorded_step_line_against_the_traced_step():
     for wrong, sentence in (
         (
             replayed(blocks[:1] + blocks[2:]),
-            "replayed step 0 launches a copy at launch 1, where the step launched from Python launches 'cudnn_kernel_frost_gdn_decode_fused_Cfg'",
+            "replayed step 0 launches a copy at launch 1, where the step launched from Python launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg'",
         ),
         (
             replayed([blocks[0], blocks[0], *blocks[1:]]),
-            "at launch 1, where the step launched from Python launches 'cudnn_kernel_frost_gdn_decode_fused_Cfg' (grid (2, 1, 1)",
+            "at launch 1, where the step launched from Python launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg' (grid (2, 1, 1)",
         ),
         (
             replayed([blocks[1], blocks[0], *blocks[2:]]),
-            "replayed step 0 launches 'cudnn_kernel_frost_gdn_decode_fused_Cfg' (grid (2, 1, 1), block (256, 1, 1), shared memory 4,096 B) at launch 0",
+            "replayed step 0 launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg' (grid (2, 1, 1), block (256, 1, 1), shared memory 4,096 B) at launch 0",
         ),
         (
             replayed([blocks[0], blocks[1]._replace(grid=(3, 1, 1)), *blocks[2:]]),
@@ -4588,7 +4588,7 @@ def test_the_norm_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     assert (
         facts.shape == NORM_SHAPE
         and facts.form["QUANT"] == "nvfp4"
-        and facts.symbols == ("cudnn_kernel_frost_add_rms_norm_quant_h5120_add_nvfp4_wait_release_eps358637bd_0",)
+        and facts.symbols == ("cudnn_kernel_cutlass_frost_add_rms_norm_quant_h5120_add_nvfp4_wait_release_eps358637bd_0",)
     )
     assert block.launch_facts(4, "mlp").shape == ((4, 1, 1), (640, 1, 1), 80) and len(built) == 1, "one instance per form, whatever the row count"
 
@@ -6989,7 +6989,7 @@ def test_the_loader_keeps_a_weight_in_the_layout_its_provider_multiplies_on(monk
 LA_OUT, FA_OUT = "projection.fp8.out at linear_attention.out", "projection.fp8.out at full_attention.out"
 #: the form of the row of the FP8 projection entry for the out-projection of a verify step of 2 to 8 rows, at its one call site
 OUT_FORM = "[SPLIT_K 2, MMA_M 64, STAGES 11, TOKEN_TILE 8, TMEM_COLS 32, PREWAIT_WEIGHTS True, HOLD_TMEM True, PDL True, PDL_RELEASE True, OUT_FEATURES 5120, IN_FEATURES 6144]"
-OUT_SYMBOL = "cudnn_kernel_frost_fp8_projection_decode_n5120k6144s2r6_m64g11t8c32_w1h1p1q1_0"
+OUT_SYMBOL = "cudnn_kernel_cutlass_frost_fp8_projection_decode_n5120k6144s2r6_m64g11t8c32_w1h1p1q1_0"
 
 
 def test_the_out_projection_row_of_a_verify_step_through_a_session_and_what_fails_it(monkeypatch):
@@ -7073,7 +7073,7 @@ def test_the_out_projection_row_of_a_verify_step_through_a_session_and_what_fail
                 f"(cudnn.Fp8ProjectionDecode #2); the row says {OUT_FORM}"
             ),
             (
-                f"{every}projection.fp8.out (layer 0) launched 'cudnn_kernel_frost_fp8_projection_decode_n5120k6144s4r6_m64g7t16c32_w1h1p1q1_0'; "
+                f"{every}projection.fp8.out (layer 0) launched 'cudnn_kernel_cutlass_frost_fp8_projection_decode_n5120k6144s4r6_m64g7t16c32_w1h1p1q1_0'; "
                 f"cudnn.Fp8ProjectionDecode names '{OUT_SYMBOL}' for this run"
             ),
         ]
@@ -8368,7 +8368,7 @@ def test_the_attention_preparation_entrys_adapter_over_a_stand_in_entry(monkeypa
     built = dict(seven, device="cpu", geometry=AttentionPrepareGeometry(24, 4, 256, 64), eps=1e-6)
     assert entry.built == built, "the row's seven fields, as the entry's own arguments, beside the model's geometry and its epsilon"
     assert facts.shape == ((3, 28, 1), (128, 1, 1), 16) and facts.symbols == (
-        "cudnn_kernel_frost_attention_prepare_h24_4_d256_r64_3d_11_11_10_p64_i64_i64_plain_eps358637bd_0",
+        "cudnn_kernel_cutlass_frost_attention_prepare_h24_4_d256_r64_3d_11_11_10_p64_i64_i64_plain_eps358637bd_0",
     )
     assert {name: facts.form[name] for name, _ in row.form} == dict(row.form)
 
@@ -9060,7 +9060,7 @@ def test_the_kernel_check_of_the_attention_preparation_on_constructed_records():
     assert census.canonical(record) == "attention_prepare" and [kernel_id for kernel_id, _ in census.FAMILIES].index("attention_prepare") < [
         kernel_id for kernel_id, _ in census.FAMILIES
     ].index("cudnn_fe"), "a pattern of its own, in front of the pattern for any other kernel of cuDNN Frontend"
-    assert census.canonical(record._replace(name="cudnn_kernel_frost_attention_gate_quant_x")) == "gate_quant"
+    assert census.canonical(record._replace(name="cudnn_kernel_cutlass_frost_attention_gate_quant_x")) == "gate_quant"
     exact = {kernel.id for factory in factories().values() for kernel in factory.kernels if kernel.relation == "exact"}
     assert "attention_prepare" in exact and exact <= {kernel_id for kernel_id, _ in census.FAMILIES}, "every exactly judged kernel id has a pattern of its own"
     for kernel_id in exact:
@@ -10383,7 +10383,7 @@ def test_the_row_quantise_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     (built,) = fe._ENTRIES.values()
     assert built.built == dict(device="cpu", width=5120, pdl=True, pdl_release=True), "the device, the row width and both knobs: nothing left to the entry"
     assert facts.form == dict(row.form) == {"WIDTH": 5120, "PDL": True, "PDL_RELEASE": True} and facts.shape == _row_quantize_shape(1)
-    assert facts.symbols == ("cudnn_kernel_frost_row_quantize_fp4_w5120_wait_release_0",), "the form is in the symbol"
+    assert facts.symbols == ("cudnn_kernel_cutlass_frost_row_quantize_fp4_w5120_wait_release_0",), "the form is in the symbol"
     assert block.launch_facts(1024).shape == ((1024, 1, 1), (320, 1, 1), 0) and len(fe._ENTRIES) == 1, "one instance, whatever the row count"
 
     generator = torch.Generator().manual_seed(11)
@@ -10418,7 +10418,7 @@ def test_the_row_quantise_entrys_adapter_over_a_stand_in_entry(monkeypatch):
     assert tuple(calls[-1][1]["codes"].shape) == (129, 2560) and tuple(calls[-1][1]["scales"].shape) == (256, 320), "129 rows: two whole bands"
     block.compile(128, 1)
     assert tuple(calls[-1][1]["codes"].shape) == (128, 2560) and tuple(calls[-1][1]["scales"].shape) == (128, 320), "128 rows: one whole band, none behind it"
-    symbol = "cudnn_kernel_frost_row_quantize_fp4_w5120_wait_release_0"
+    symbol = "cudnn_kernel_cutlass_frost_row_quantize_fp4_w5120_wait_release_0"
     assert launched == [(symbol, _row_quantize_shape(3), "kernel")] * 7 + [
         (symbol, _row_quantize_shape(rows), "kernel") for rows in (129, 128)
     ], "one kernel per call, nothing else"

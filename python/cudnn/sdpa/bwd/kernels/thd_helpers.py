@@ -249,7 +249,7 @@ def build_thd_bwd_setup_kernel(
     )
 
 
-build_thd_bwd_setup_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_thd_bwd_setup_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -309,7 +309,7 @@ def build_thd_meta_kernel(
         write_thd_prefix_warp(meta, cutlass.make_array_view(kv_lens_t), n_batch, 2 * n_batch + 1, (lens_form & 2) != 0, cutlass.Int32(tidx), store_lengths=True)
 
 
-build_thd_meta_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_thd_meta_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -416,7 +416,7 @@ def _pad_sf_atoms_thd(
         slab += cutlass.Int64(blocks)
 
 
-_pad_sf_atoms_thd.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_pad_sf_atoms_thd.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -489,7 +489,7 @@ def build_thd_meta_origins_kernel(
             write_thd_port_origins(org_t, ro[i], origins[i][0], origins[i][1], origins[i][2], n_batch, cutlass.Int32(tidx), cutlass.Int32(nthreads))
 
 
-build_thd_meta_origins_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_thd_meta_origins_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

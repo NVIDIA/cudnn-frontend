@@ -2089,7 +2089,7 @@ def _kernel(
     # else: the spare warp (CFG.SPARE_WARP_ID: 19 at two softmax column groups, 15 at one) exits.
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # === host =================================================================================================================

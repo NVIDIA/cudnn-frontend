@@ -110,7 +110,7 @@ def fold_dkv_fp8_kernel(
         _block_amax(amax_v, amax_dv, 1, scratch)
 
 
-fold_dkv_fp8_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+fold_dkv_fp8_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

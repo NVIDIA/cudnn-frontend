@@ -60,7 +60,7 @@ def _scan_padded_filter_planes(weight: cute.Tensor, flags: cute.Tensor):
         flags[channel] = cutlass.Int32(nonfinite)
 
 
-_scan_padded_filter_planes.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_scan_padded_filter_planes.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -926,7 +926,7 @@ def _kernel(
             prims.tcgen05_dealloc(tmem_ptr, num_tmem_cols, group=_cta_group)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # ---------------------------------------------------------------------------

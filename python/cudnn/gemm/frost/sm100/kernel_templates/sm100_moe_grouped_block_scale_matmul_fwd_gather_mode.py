@@ -2241,7 +2241,7 @@ def _kernel(
                         tf_iter += 1
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

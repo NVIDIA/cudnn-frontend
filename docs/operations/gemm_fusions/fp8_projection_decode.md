@@ -199,7 +199,7 @@ The entry states what a row count launches without launching it: three read-only
 At `ProjectionGeometry(4608, 8192)` and `ProjectionGeometry(8192, 2048)` the symbol names the weight's shape and
 nothing of the split, the form or the row count: every rendering of one geometry shares it. Compare the form, not the
 name. At the other served geometries the symbol carries the rendering right behind the kernel's name, inside its first
-100 characters -- `cudnn_kernel_frost_fp8_projection_decode_n16384k5120s1r6_m128g8t8c32_w1h1p1q1_...` reads out features
+100 characters -- `cudnn_kernel_cutlass_frost_fp8_projection_decode_n16384k5120s1r6_m128g8t8c32_w1h1p1q1_...` reads out features
 16384, in features 5120, split 1, 6 rows; weight tile 128, 8 stages, token tile 8, 32 tensor-memory columns; the
 weight stream ahead of the wait, the late tensor-memory release, the dependent-launch attribute and the release, each
 as 0 or 1 -- so two renderings that differ in any of these have two symbols; `form_for` still states the form. A row

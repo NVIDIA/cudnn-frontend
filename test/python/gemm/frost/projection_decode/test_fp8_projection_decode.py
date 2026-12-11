@@ -857,7 +857,7 @@ def test_symbol_text_names_the_rendering_of_a_class_run_as_written():
         for arm in (dict(), dict(pdl=True), dict(form=Form(MMA_M=128, STAGES=4))):
             k = entry.Fp8ProjectionDecode("cpu", numerics.GEOM, split_k=numerics.SPLIT_K, **arm)
             assert {k.cfg_for(rows).SYMBOL_TEXT for rows in range(1, 33)} == {""}
-    kernel_name = "cudnn_kernel_frost_fp8_projection_decode_"
+    kernel_name = "cudnn_kernel_cutlass_frost_fp8_projection_decode_"
     arms = [dict(), dict(pdl=True), dict(pdl=True, pdl_release=False), dict(pdl_release=True)]
     arms += [dict(form=Form(MMA_M=m, STAGES=g)) for m, g in ((64, 7), (64, 8), (128, 4))]
     arms += [
@@ -914,7 +914,7 @@ def test_kernel_symbol_is_that_of_the_rendering_compiled_for_the_row_count():
     form, not the symbol, tells them apart); a compiled object that does not expose its kernels is the typed decline, never a guess."""
     k = entry.Fp8ProjectionDecode("cpu", G_IN)
     assert all(k.kernel_symbols_for(rows) == () for rows in range(1, kcfg.MAX_ROWS + 1))
-    shared = "cudnn_kernel_frost_fp8_projection_decode_o460881921819210_0"
+    shared = "cudnn_kernel_cutlass_frost_fp8_projection_decode_o460881921819210_0"
     k.compiled[k.cfg_for(3)] = _CompiledStandIn(shared)
     assert k.kernel_symbols_for(3) == (shared,) and k.kernel_symbols_for(4) == () and k.kernel_symbols_for(1) == ()
     k.compiled[k.cfg_for(9)] = _CompiledStandIn(shared)
@@ -1606,12 +1606,12 @@ def test_launch_facts_equal_the_profilers_record_of_a_launch(numerics, rows, arm
     out = new_out(numerics.GEOM, rows, dev)
     assert k.kernel_symbols_for(rows) == (), "nothing is compiled yet"
     record = assert_facts_equal_the_launch(k, lambda: k(ops["weight"], ops["activation"][:rows], ops["scale"], out), rows, what=entry.NAME)
-    assert record.name.startswith("cudnn_kernel_frost_fp8_projection_decode_"), record.name
+    assert record.name.startswith("cudnn_kernel_cutlass_frost_fp8_projection_decode_"), record.name
     text = k.cfg_for(rows).SYMBOL_TEXT
     if numerics in kcfg.SHAPE_SYMBOL_CLASSES:
         assert text == "" and "Fp8ProjectionDecodeKernel" in record.name, record.name
     else:  # the launched kernel's name carries the rendering's text inside its first 100 characters
-        assert text and record.name[:100].startswith(f"cudnn_kernel_frost_fp8_projection_decode_{text}_"), (record.name, text)
+        assert text and record.name[:100].startswith(f"cudnn_kernel_cutlass_frost_fp8_projection_decode_{text}_"), (record.name, text)
     other = 32 if rows != 32 else 1
     assert k.kernel_symbols_for(other) == (), "a row count that was not compiled names nothing"
     assert k.form_for(rows) == asdict(k.cfg_for(rows)) and (k.form_for(rows)["PDL"], k.form_for(rows)["ROWS"]) == (bool(arm.get("pdl")), rows)
@@ -1637,7 +1637,7 @@ def test_renderings_of_a_class_run_as_written_have_a_symbol_each():
     for numerics in (C_5K4, C_14K1):
         found = symbols(numerics, 6) + symbols(numerics, 7)[:1]
         assert len({symbol for symbol, _ in found}) == len(found) == 5, found
-        assert all(text and symbol[:100].startswith(f"cudnn_kernel_frost_fp8_projection_decode_{text}_") for symbol, text in found), found
+        assert all(text and symbol[:100].startswith(f"cudnn_kernel_cutlass_frost_fp8_projection_decode_{text}_") for symbol, text in found), found
     shared = symbols(C_OUT2, 6)
     assert len({symbol for symbol, _ in shared}) == 1 and {text for _, text in shared} == {""}, shared
 

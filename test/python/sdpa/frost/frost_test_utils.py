@@ -648,7 +648,7 @@ print("SASS LINES", len(sass))
 """
 
 
-def kernel_sass(lines, symbol_prefix="cudnn_kernel__kernel", *, numbered_renderings=False):
+def kernel_sass(lines, symbol_prefix="cudnn_kernel_cutlass__kernel", *, numbered_renderings=False):
     """Return one kernel's instructions. For aggregate diagnostics, include its numbered renderings when requested."""
     import re
 
@@ -661,7 +661,7 @@ def kernel_sass(lines, symbol_prefix="cudnn_kernel__kernel", *, numbered_renderi
             if current is None:
                 continue
             # Implementation-owned attention kernels add their public name before the kernel symbol.
-            owned = symbol_prefix == "cudnn_kernel__kernel" and re.match(r"cudnn_sdpa_(?:fwd|bwd)_\w+_kernel__kernel(?:_|$)", current)
+            owned = symbol_prefix == "cudnn_kernel_cutlass__kernel" and re.match(r"cudnn_sdpa_(?:fwd|bwd)_\w+_kernel_cutlass__kernel(?:_|$)", current)
             if owned or current == symbol_prefix or current.startswith(symbol_prefix + "_"):
                 if current in entries:
                     raise AssertionError(f"duplicate attention text section {current}")
@@ -932,11 +932,11 @@ def run_d512_delayed_observer(tmp_path, engine):
 # each kernel's entry region alone; the module preamble (compiler banner, `.version` / `.target`, the dynamic-SMEM declaration) is not a kernel.
 D128_THD_SHARED_KERNELS = ("dkv_reduce_thd_origins_kernel",)  # the dK / dV group fold launched by the one-CTA AND the pair grouped THD chains
 _PTX_ENTRY = re.compile(r"^(?:\.visible )?\.entry (\S+?)\(", re.M)
-_KERNEL_NAME = re.compile(r"^cudnn_kernel_(\w+?_kernel)(?:_|$)")
+_KERNEL_NAME = re.compile(r"^cudnn_kernel_cutlass_(\w+?_kernel)(?:_|$)")
 
 
 def ptx_kernel_name(mangled: str) -> str:
-    """The DSL function's name from a mangled entry symbol: ``cudnn_kernel_<name>_kernel<type mangling>`` -> ``<name>_kernel``."""
+    """The DSL function's name from a mangled entry symbol: ``cudnn_kernel_cutlass_<name>_kernel<type mangling>`` -> ``<name>_kernel``."""
     m = _KERNEL_NAME.match(mangled)
     return m.group(1) if m else mangled
 

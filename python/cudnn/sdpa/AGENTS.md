@@ -287,7 +287,7 @@ from whatever GPU you have.**
 - All four warps of a warpgroup execute the same `setmaxnreg`. Put the shared service-role release before branching
   into role warps; keep the original register budget reachable by every releasing warp.
 - Detector: in PTX/SASS, one common `setmaxnreg.dec` / `USETMAXREG.DEALLOC` site before role dispatch; trace the release
-  guard to `tid.x` (counts alone are insufficient). Identify entries by the `cudnn_kernel__kernel_` symbol. Tests:
+  guard to `tid.x` (counts alone are insufficient). Identify entries by the `cudnn_kernel_cutlass__kernel_` symbol. Tests:
   `test_sdpa_fp8_sm107.py::TestNativeHalfRegisterRelease`, `TestServiceRegisterRelease` (SM100/SM107 entries, both D512
   MXFP8 V-half entries with negative controls). Also run replay and sanitizer checks.
 

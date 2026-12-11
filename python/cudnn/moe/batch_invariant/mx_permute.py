@@ -182,7 +182,7 @@ class ScatterMxKernel:
                         gg = (jj * wpr + part) * Int32(LANES) + lane
                         dst32[_sf_byte_offset(ps, Int32(SF_COL_TILE) * gg, pcols) // 4] = _sf_word(mSf, t, nb, gg, cutlass.Boolean(True))
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

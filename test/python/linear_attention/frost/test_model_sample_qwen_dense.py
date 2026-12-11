@@ -1248,7 +1248,7 @@ def traced(block, x, quant):
     timing.trace_steps(step, 1, DEVICE, records=records)
     if not outputs:  # no kernel activity records on this build: the call alone
         step(0)
-    return outputs[0], [record for record in records if record.name.startswith("cudnn_kernel_frost_row_quantize_fp4_")]
+    return outputs[0], [record for record in records if record.name.startswith("cudnn_kernel_cutlass_frost_row_quantize_fp4_")]
 
 
 def drawn(rows):

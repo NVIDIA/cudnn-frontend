@@ -146,7 +146,7 @@ class CombineKernel:
             if valid & (j < n_vec):
                 cute.copy(atom_out, out, cute.local_tile(row_out, (VEC,), (jc,)))
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 WARPS_PER_SM_TARGET = 32  # the combine's warp count target per SM: one warp's serial slabs of a row are latency-bound

@@ -273,7 +273,7 @@ def _gn_fwd_nhwc_kernel(
         p = p + PPL
 
 
-_gn_fwd_nhwc_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_gn_fwd_nhwc_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

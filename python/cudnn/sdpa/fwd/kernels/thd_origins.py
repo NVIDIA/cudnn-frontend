@@ -338,7 +338,7 @@ def build_thd_origins(
         write_thd_work_prefix(meta, batch, heads, tile_rows, clusters, tid, splits)
 
 
-build_thd_origins.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_thd_origins.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -371,7 +371,7 @@ def build_paged_split_q_maps(
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
 
 
-build_paged_split_q_maps.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_paged_split_q_maps.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -429,4 +429,4 @@ def build_split_load_maps(
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
 
 
-build_split_load_maps.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_split_load_maps.set_name_prefix("cudnn")

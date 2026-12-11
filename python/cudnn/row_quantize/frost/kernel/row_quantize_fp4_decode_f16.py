@@ -93,7 +93,7 @@ def frost_row_quantize_fp4(cfg: cutlass.Constexpr, x: cute.Tensor, scale: cute.T
     sf[sf_band_offset(row, tid, cfg.SF_ATOMS)] = byte.to(UINT8)
 
 
-frost_row_quantize_fp4.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_row_quantize_fp4.set_name_prefix("cudnn")
 
 
 @cute.jit

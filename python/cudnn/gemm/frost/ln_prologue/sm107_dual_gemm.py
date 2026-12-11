@@ -2346,7 +2346,7 @@ def frost_ln_dual_gemm_128x256x128_cluster2x1_2ctamma(
             tile_iter += 1
 
 
-frost_ln_dual_gemm_128x256x128_cluster2x1_2ctamma.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_ln_dual_gemm_128x256x128_cluster2x1_2ctamma.set_name_prefix("cudnn")
 
 
 @cute.jit

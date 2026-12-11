@@ -1052,7 +1052,7 @@ def test_head_subgroups_rebind_stream_replay_and_launch_count(monkeypatch):
         case.graph.execute(case.pack, case.workspace)
         torch.cuda.synchronize()
     kernels = Counter(e.name for e in profile.events() if e.device_type == torch.autograd.DeviceType.CUDA)
-    for pattern, expected in (("cudnn_kernel__kernel", 16), ("bprop_matmul_bh_sm100_kernel", 32), ("dkv_reduce_kernel", 1)):
+    for pattern, expected in (("cudnn_kernel_cutlass__kernel", 16), ("bprop_matmul_bh_sm100_kernel", 32), ("dkv_reduce_kernel", 1)):
         count = sum(n for name, n in kernels.items() if pattern in name)
         assert count == expected, f"{pattern}: expected {expected}, observed {count}; {kernels}"
     _check_prepared(case)
@@ -1276,7 +1276,7 @@ _SASS_PROBE = inspect.getsource(kernel_sass) + "\n" + textwrap.dedent(r"""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-    sass = kernel_sass(sass, "cudnn_kernel__kernel")
+    sass = kernel_sass(sass, "cudnn_kernel_cutlass__kernel")
     def cnt(*subs):
         return sum(1 for ln in sass if all(sb in ln for sb in subs))
     for k, subs in (("USETMAXREG", ("USETMAXREG",)), ("STL", ("STL",)), ("LDL", ("LDL",)), ("MEMBAR_GPU", ("MEMBAR.ALL.GPU",)), ("CGAERRBAR", ("CGAERRBAR",)),

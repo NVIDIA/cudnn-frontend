@@ -23,7 +23,7 @@ def _multiply(x: cute.Tensor, w: cute.Tensor, y: cute.Tensor, scratch: cute.Tens
         y[index] = scratch[index]
 
 
-_multiply.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_multiply.set_name_prefix("cudnn")
 
 
 @cute.jit

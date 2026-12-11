@@ -1201,7 +1201,7 @@ def _kernel(
         nvvm.barrier_cluster_wait()
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

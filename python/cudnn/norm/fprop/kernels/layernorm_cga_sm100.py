@@ -264,7 +264,7 @@ def _ln_fwd_cga_kernel(
         nvvm.store_ext(cutlass.Vector.from_elements(tuple(ys), et).bitcast(it_ty), mYi.iterator + (base + off))
 
 
-_ln_fwd_cga_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_ln_fwd_cga_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

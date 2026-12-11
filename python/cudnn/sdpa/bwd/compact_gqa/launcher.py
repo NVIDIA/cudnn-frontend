@@ -89,7 +89,7 @@ class FusedPipelined:
                         delta[head, token] = cutlass.Float32(0.0)
                         lse2[head, token] = cutlass.Float32(0.0)
 
-    pre.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    pre.set_name_prefix("cudnn")
 
 
 from .packed import PackedPre

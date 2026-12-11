@@ -113,7 +113,7 @@ def frost_row_argmax(
             st_global_v2(result, [low, high], INT32)
 
 
-frost_row_argmax.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_row_argmax.set_name_prefix("cudnn")
 
 
 @cute.jit

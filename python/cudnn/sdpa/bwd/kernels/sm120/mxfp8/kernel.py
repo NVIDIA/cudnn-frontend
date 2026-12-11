@@ -205,7 +205,7 @@ def kernel(
         _store(gradv, dv, batch, head, owner, chunk, cutlass.Float32(1.0), cutlass.Float32(1.0), amax_v)
 
 
-kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

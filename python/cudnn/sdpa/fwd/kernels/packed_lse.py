@@ -35,7 +35,7 @@ def _kernel(lse, prefix, output, batch, tokens, heads, max_seqlen, strides, pref
         target[index] = value
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -1734,7 +1734,7 @@ class SM120FusedMultiHeadAttentionForward:
                 score_scale=score_scale,
             )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -1979,7 +1979,7 @@ class SM120FusedMultiHeadAttentionForward:
 
 
 # Profilers and nsys report the owning engine's name; a symbol change, not a program change.
-SM120FusedMultiHeadAttentionForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}", remove_cutlass_symbol=True)
+SM120FusedMultiHeadAttentionForward.kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}")
 
 
 @lru_cache(maxsize=None)

@@ -138,7 +138,7 @@ def _zero_packed(dq_acc: cute.Tensor, sem: Optional[cute.Tensor], dsink: Optiona
         i += cutlass.Int64(blocks) * 256
 
 
-_zero_packed.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_zero_packed.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -164,7 +164,7 @@ def _zero_regions(workspace: cute.Pointer, regions: cutlass.Constexpr, max_words
         i += cutlass.Int64(blocks) * 256
 
 
-_zero_regions.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_zero_regions.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -186,7 +186,7 @@ def _copy_aux(
             sink_out.iterator[i] = sink_acc.iterator[i]
 
 
-_copy_aux.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_copy_aux.set_name_prefix("cudnn")
 
 
 @cute.jit

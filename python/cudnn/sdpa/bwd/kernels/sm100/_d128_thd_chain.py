@@ -192,7 +192,7 @@ def setup_thd_d128_kernel(
         nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
 
 
-setup_thd_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+setup_thd_d128_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -282,7 +282,7 @@ def delta_zero_thd_d128_kernel(
         _delta_zero_rows(o, do, delta, dq_accum, data, origins, n_batch, origin_specs, dk_acc, dv_acc, head, tid, column, row_block)
 
 
-delta_zero_thd_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+delta_zero_thd_d128_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -398,7 +398,7 @@ def cast_dq_thd_d128_kernel(
         )
 
 
-cast_dq_thd_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+cast_dq_thd_d128_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

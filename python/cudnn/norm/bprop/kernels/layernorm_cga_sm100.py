@@ -285,7 +285,7 @@ def _ln_bwd_cga_kernel(
                 nvvm.store_ext(bseg, mDBp.iterator + (pbase + off + h * 4))
 
 
-_ln_bwd_cga_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_ln_bwd_cga_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

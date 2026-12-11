@@ -157,7 +157,7 @@ class Mxfp8SfRepackSm100:
                     value = Int8(_E8M0_ONE)
             dst[idx] = value
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 __all__ = ["Mxfp8SfRepackSm100", "SF_LAYOUT_SFA", "SF_LAYOUT_SFB", "THREADS", "repack_geometry"]

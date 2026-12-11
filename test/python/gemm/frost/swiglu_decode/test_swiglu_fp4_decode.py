@@ -199,7 +199,7 @@ def test_form_text_names_every_performance_field():
     assert len(texts) == 7, "every performance field and the geometry change the text"
     assert str(replace(base, SM_COUNT=212, SMEM_OPTIN_BYTES=232448, SMEM_PER_SM_BYTES=233472)) == str(base), "a part reading is not a form"
     longest = str(Cfg(TOKEN_TILE=64, MAX_CLUSTERS=99999999, GEOM=G_DEFAULT))
-    assert len("cudnn_kernel_frost_swiglu_fp4_decode_") + len(longest) <= 100
+    assert len("cudnn_kernel_cutlass_frost_swiglu_fp4_decode_") + len(longest) <= 100
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -901,7 +901,7 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
         assert count("mbarrier.init") == 2 * operand + 4, f"{what}: the four rings' barriers and nothing else"
         assert ".reqntid 192" in ptx, what
         (symbol,) = symbols[spec]
-        head = f"cudnn_kernel_frost_swiglu_fp4_decode_h5120_i17408_t{tile}_pw{prewait}_evf_c148_nopdl_SwigluFp4DecodeKernel"
+        head = f"cudnn_kernel_cutlass_frost_swiglu_fp4_decode_h5120_i17408_t{tile}_pw{prewait}_evf_c148_nopdl_SwigluFp4DecodeKernel"
         assert symbol.startswith(head) and f".entry {symbol}" in ptx and len(head) <= 100, f"{what}: {symbol}"
         assert symbol not in seen, f"{what}: two forms share the symbol {symbol}"
         seen.add(symbol)
@@ -1254,7 +1254,7 @@ def test_plan_time_compile_covers_every_served_row_count(monkeypatch):
         U.run(k, ops)
     torch.cuda.synchronize()
     symbols = {k.kernel_symbols_for(rows) for rows in (1, 9, 17, 33)}
-    assert len(symbols) == 4 and all(len(s) == 1 and s[0].startswith("cudnn_kernel_frost_swiglu_fp4_decode_h5120_i128_t") for s in symbols)
+    assert len(symbols) == 4 and all(len(s) == 1 and s[0].startswith("cudnn_kernel_cutlass_frost_swiglu_fp4_decode_h5120_i128_t") for s in symbols)
 
 
 def test_a_failed_form_leaves_the_compiled_forms_launchable(monkeypatch):
@@ -1467,8 +1467,8 @@ def test_launch_facts_equal_the_profilers_record_of_a_launch(geometry, rows, arm
     assert k.kernel_symbols_for(rows) == (), "nothing is compiled yet"
     record = assert_facts_equal_the_launch(k, lambda: U.run(k, ops, out, out_scale), rows, what=entry.NAME)
     form = k.cfg_for(rows)
-    assert record.name.startswith(f"cudnn_kernel_frost_swiglu_fp4_decode_{form}_"), record.name
-    assert len(f"cudnn_kernel_frost_swiglu_fp4_decode_{form}") <= 100, "the form sits in the symbol's first 100 characters"
+    assert record.name.startswith(f"cudnn_kernel_cutlass_frost_swiglu_fp4_decode_{form}_"), record.name
+    assert len(f"cudnn_kernel_cutlass_frost_swiglu_fp4_decode_{form}") <= 100, "the form sits in the symbol's first 100 characters"
     other = 64 if kcfg.token_tile_for(rows) != 64 else 1
     assert k.kernel_symbols_for(other) == (), "a form that was not compiled names nothing"
     assert k.form_for(rows)["PDL"] is bool(arm.get("pdl")) and k.form_for(rows)["TOKEN_TILE"] == kcfg.token_tile_for(rows)

@@ -451,7 +451,7 @@ if not cubins:
 print("CUBIN_MD5", hashlib.md5(open(cubins[-1], "rb").read()).hexdigest())
 ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
 if ptxs:
-    entry_prefix = "cudnn_sparse_lean_kernel__kernel" if module_file.startswith("sparse_lean_") else "cudnn_kernel__kernel"
+    entry_prefix = "cudnn_sparse_lean_kernel__kernel" if module_file.startswith("sparse_lean_") else "cudnn_kernel_cutlass__kernel"
     module_ptx = open(ptxs[-1]).read()
     symbol, ptx = ptx_entry(module_ptx, entry_prefix)
     header = re.search(r"\\.entry\\s+" + re.escape(symbol) + r"(?=\\s*\\()[^{]*", module_ptx).group()
@@ -1770,11 +1770,11 @@ def test_explicit_lean_is_admitted_on_the_blackwell_parts_for_measurement():
 @pytest.mark.host_only(80)
 def test_lean_kernel_carries_its_census_name_and_the_tcgen05_core_keeps_its_own():
     """The two bodies are told apart BY NAME in a launch census: the lean module names its kernel ``cudnn_sparse_lean`` (the profiler reads
-    ``cudnn_sparse_lean_kernel__kernel_...``), the tcgen05 core keeps ``cudnn`` (``cudnn_kernel__kernel_...``); the dense decode tile's
+    ``cudnn_sparse_lean_kernel__kernel_...``), the tcgen05 core keeps ``cudnn`` (``cudnn_kernel_cutlass__kernel_...``); the dense decode tile's
     naming is the tcgen05 core's.  A source pin: the serving stacks' census and the block's kernel-name pins read these tokens."""
     lean, tc = _body(_lean_source()), _body(_tcgen05_source())
-    assert lean.count('_kernel.set_name_prefix("cudnn_sparse_lean", remove_cutlass_symbol=True)') == 1
-    assert tc.count('_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)') == 1 and "cudnn_sparse_lean" not in tc
+    assert lean.count('_kernel.set_name_prefix("cudnn_sparse_lean")') == 1
+    assert tc.count('_kernel.set_name_prefix("cudnn")') == 1 and "cudnn_sparse_lean" not in tc
 
 
 # ============================================================================ Rubin: the adapter on the lean route (tile_form="lean") against the oracle and the tcgen05 route

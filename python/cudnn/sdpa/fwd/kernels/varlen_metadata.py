@@ -39,7 +39,7 @@ def _kernel(q, kv, offsets, lengths, n, prefix_strides, token_strides, offset_pi
             lens[1, i] = cutlass.Int32(cutlass.Int64(kv_view[kv_offset + prefix_strides[1]]) - kv_value)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

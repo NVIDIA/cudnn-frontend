@@ -321,7 +321,7 @@ def _gn_bwd_cga_kernel(
             mDBp[p * CPG + tid] = aggb
 
 
-_gn_bwd_cga_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_gn_bwd_cga_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

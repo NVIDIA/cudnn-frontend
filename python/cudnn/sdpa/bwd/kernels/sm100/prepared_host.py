@@ -55,7 +55,7 @@ def _zero_workspace(first: cute.Tensor, second: cute.Tensor):
         i += cutlass.Int64(blocks) * 256
 
 
-_zero_workspace.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_zero_workspace.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -34,7 +34,7 @@ def _kernel(q, kv, sink, out_q, out_kv, out_sink, counts, strides):
                     output[index] = cutlass.Int32(value)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

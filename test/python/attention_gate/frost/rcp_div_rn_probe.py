@@ -24,7 +24,7 @@ def frost_rcp_div_rn_probe(src: cute.Tensor, dst: cute.Tensor, n: cutlass.Int32)
         dst[i] = rcp_div_rn(src[i])
 
 
-frost_rcp_div_rn_probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_rcp_div_rn_probe.set_name_prefix("cudnn")
 
 
 @cute.jit

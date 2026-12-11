@@ -2407,7 +2407,7 @@ class SM90FusedMultiHeadAttentionForward:
             ),
         )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -2708,7 +2708,7 @@ class SM90FusedMultiHeadAttentionForward:
             ).launch(grid=grid, block=(self.threads_per_cta, 1, 1), stream=stream)
 
 
-SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_f16_three_wg", remove_cutlass_symbol=True)
+SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_f16_three_wg")
 
 
 def compile(  # noqa: A001

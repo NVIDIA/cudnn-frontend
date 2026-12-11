@@ -935,4 +935,4 @@ class BlockScaleFp8Gemm:
         tmem.relinquish_alloc_permit()
         tmem.free(tmem_ptr)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")

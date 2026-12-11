@@ -417,7 +417,7 @@ class NvFP4QuantKernel:
         if enable_pdl:
             cute.arch.griddepcontrol_launch_dependents()
 
-    kernel_tile.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel_tile.set_name_prefix("cudnn")
 
     @cute.kernel
     def kernel(
@@ -518,7 +518,7 @@ class NvFP4QuantKernel:
         if enable_pdl:
             cute.arch.griddepcontrol_launch_dependents()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 class _Span:

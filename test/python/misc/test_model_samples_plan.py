@@ -2877,8 +2877,8 @@ def test_what_a_recorded_sequence_holds_is_held_against_the_plan(monkeypatch):
         site("token_choice", "pytorch", "PyTorch", relation="host"),
     ]
     norm, step, multiply = (
-        "cudnn_kernel_frost_add_rms_norm_quant_h64",
-        "cudnn_kernel_frost_gdn_decode_fused_Cfg",
+        "cudnn_kernel_cutlass_frost_add_rms_norm_quant_h64",
+        "cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg",
         "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm100X",
     )
     own = "_ZN2at6native29vectorized_elementwise_kernelILi2E"  # a kernel of PyTorch's, as a node names it

@@ -168,7 +168,7 @@ def dkv_reduce_thd_origins_kernel(
         _reduce_thd_port(dv_part, dv, origins, local_pos, batch, kv_head, start, length, dv_origin, dv.shape[3], group, io_dtype)
 
 
-dkv_reduce_thd_origins_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dkv_reduce_thd_origins_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

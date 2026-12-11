@@ -91,7 +91,7 @@ def frost_attention_gate_quant(cfg: cutlass.Constexpr, attn: cute.Tensor, gate: 
             out[idx + 2 * w + 1] = fp32_times_inv_to_e4m3(v_hi.to(FP32), inv)
 
 
-frost_attention_gate_quant.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_attention_gate_quant.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -68,7 +68,7 @@ def test_test_kernel_has_exact_cudnn_prefix():
     check_prefix(Path(__file__).with_name("shared_test_kernel.py").read_text())
 
 
-@pytest.mark.parametrize("naming", ["", 'k.set_name_prefix("other", remove_cutlass_symbol=True)', 'k.set_name_prefix("cudnn", remove_cutlass_symbol=False)'])
+@pytest.mark.parametrize("naming", ["", 'k.set_name_prefix("other")', 'k.set_name_prefix("cudnn", remove_cutlass_symbol=False)'])
 def test_prefix_detector_rejects_negative_controls(naming):
     with pytest.raises(AssertionError):
         check_prefix("@cute.kernel\ndef k():\n    pass\n" + naming + "\n")

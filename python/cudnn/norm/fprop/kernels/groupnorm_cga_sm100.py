@@ -235,7 +235,7 @@ def _gn_fwd_cga_kernel(
         iv = iv + BT
 
 
-_gn_fwd_cga_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_gn_fwd_cga_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

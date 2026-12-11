@@ -189,7 +189,7 @@ def frost_add_rms_norm_quant(
             sf[(row // SF_TILE_ROWS) * (cfg.SF_K_TILES * SF_ATOM_BYTES) + sf_atom_offset(row % SF_TILE_ROWS, block)] = s8.to(UINT8)
 
 
-frost_add_rms_norm_quant.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_add_rms_norm_quant.set_name_prefix("cudnn")
 
 
 @cute.jit

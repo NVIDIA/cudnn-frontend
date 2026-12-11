@@ -129,7 +129,7 @@ _PROBE_SRC = textwrap.dedent('''
             st_global(mOut.iterator.toint() + (tid * c.shape[0] + i).to(cutlass.Int64) * cutlass.Int64(4), c[i], cutlass.Float32)
 
 
-    probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    probe.set_name_prefix("cudnn")
 
 
     @cute.jit

@@ -2707,7 +2707,7 @@ class SM90FusedMultiHeadAttentionForward:
                 o_scale,
             )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def __call__(
@@ -3021,4 +3021,4 @@ def _compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, ls
     return compile_host(kernel, STORAGE_DTYPE, d_qk, d_v, PARAMS.has_lse, lse_head_major, _cache_key, target, bias_dtype=kernel.bias_dtype, kv_dtype=KV_DTYPE)
 
 
-SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_d128_multi_q", remove_cutlass_symbol=True)
+SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_d128_multi_q")

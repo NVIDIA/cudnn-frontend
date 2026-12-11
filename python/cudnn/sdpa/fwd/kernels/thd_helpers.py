@@ -176,7 +176,7 @@ def build_thd_meta_kernel(
         write_thd_live_and_ctr(meta, n_batch, n_qh, q_tile, n_ctas, cutlass.Int32(tidx))
 
 
-build_thd_meta_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_thd_meta_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -270,7 +270,7 @@ def build_thd_meta_o_kv_descs_kernel(
     write_thd_work_prefix(cutlass.make_array_view(meta_t), n_batch, n_qh, cga_tile_m, n_clusters, cutlass.Int32(tidx), splits)
 
 
-build_thd_meta_o_kv_descs_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_thd_meta_o_kv_descs_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -438,4 +438,4 @@ def build_thd_meta_o_descs_kernel(
         write_thd_work_prefix(cutlass.make_array_view(meta_t), n_batch, n_qh, cga_tile_m, n_clusters, cutlass.Int32(tidx), splits)
 
 
-build_thd_meta_o_descs_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_thd_meta_o_descs_kernel.set_name_prefix("cudnn")

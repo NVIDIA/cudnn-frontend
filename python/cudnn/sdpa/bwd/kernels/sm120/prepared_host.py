@@ -49,7 +49,7 @@ def _zero_bias(dst: cute.Tensor, elements: cutlass.Constexpr[int]):
         dst.iterator[i] = cutlass.Float32(0)
 
 
-_zero_bias.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_zero_bias.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -279,7 +279,7 @@ def frost_attention_prepare(
         st_global(copy_out, cw, INT32)
 
 
-frost_attention_prepare.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_attention_prepare.set_name_prefix("cudnn")
 
 #: the kernel's operand addresses and byte strides, in launch order (the host entry builds a launch's arguments by these names)
 OPERANDS = ("q", "gate", "k", "v", "q_weight", "k_weight", "cos_sin", "positions", "k_pool", "v_pool", "slot_mapping", "q_out", "gate_out")

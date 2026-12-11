@@ -1739,7 +1739,7 @@ class SwigluFp4DecodeKernel:
                 cute.arch.dealloc_tmem(acc_tmem_ptr, self.num_tmem_alloc_cols, is_two_cta=use_2cta_instrs)
         griddepcontrol_launch_dependents()
 
-    frost_swiglu_fp4_decode.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    frost_swiglu_fp4_decode.set_name_prefix("cudnn")
 
     @staticmethod
     def _compute_grid(

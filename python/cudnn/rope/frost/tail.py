@@ -81,7 +81,7 @@ def _frost_tail_rope(
         cute.autovec_copy(values, cute.make_tensor(out.iterator + at, cute.make_layout(vector)))
 
 
-_frost_tail_rope.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_frost_tail_rope.set_name_prefix("cudnn")
 
 
 @cute.jit

@@ -3139,7 +3139,7 @@ def bprop_d128_accum_grouped_2cta_stail_kernel(
         _tmem_dealloc_pair(bars, tmem_slot, rank, geo.TMEM_COLS)
 
 
-bprop_d128_accum_grouped_2cta_stail_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+bprop_d128_accum_grouped_2cta_stail_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

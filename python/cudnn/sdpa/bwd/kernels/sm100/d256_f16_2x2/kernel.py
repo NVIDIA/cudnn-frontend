@@ -1123,7 +1123,7 @@ def _kernel(
         )
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 # ============================================================================
@@ -2552,7 +2552,7 @@ def _thd_setup_kernel(
     )
 
 
-_thd_setup_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_thd_setup_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

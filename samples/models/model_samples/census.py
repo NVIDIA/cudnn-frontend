@@ -193,15 +193,15 @@ class Site:
 #: and of PyTorch that the blocks of this area launch.  A chain that gains an operator whose kernel no pattern names adds its
 #: pattern in the same change: an unnamed kernel fails the kernel check by name.
 FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
-    ("gdn_decode_fused", re.compile(r"^cudnn_kernel_frost_gdn_decode_fused_")),
-    ("gdn_verify_fused", re.compile(r"^cudnn_kernel_frost_gdn_verify_fused_")),
-    ("gate_quant", re.compile(r"^cudnn_kernel_frost_attention_gate_quant_")),
-    ("add_norm_quant", re.compile(r"^cudnn_kernel_frost_add_rms_norm_quant_")),
-    ("fp8_projection", re.compile(r"^cudnn_kernel_frost_fp8_projection_decode_")),
-    ("swiglu_fp4", re.compile(r"^cudnn_kernel_frost_swiglu_fp4_decode_")),
-    ("attention_prepare", re.compile(r"^cudnn_kernel_frost_attention_prepare_")),
-    ("row_quantize_fp4", re.compile(r"^cudnn_kernel_frost_row_quantize_fp4_")),
-    ("cudnn_fe", re.compile(r"^cudnn_kernel_frost_")),  # a kernel of cuDNN Frontend that no entry above names: never a family member
+    ("gdn_decode_fused", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_decode_fused_")),
+    ("gdn_verify_fused", re.compile(r"^cudnn_kernel_cutlass_frost_gdn_verify_fused_")),
+    ("gate_quant", re.compile(r"^cudnn_kernel_cutlass_frost_attention_gate_quant_")),
+    ("add_norm_quant", re.compile(r"^cudnn_kernel_cutlass_frost_add_rms_norm_quant_")),
+    ("fp8_projection", re.compile(r"^cudnn_kernel_cutlass_frost_fp8_projection_decode_")),
+    ("swiglu_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_swiglu_fp4_decode_")),
+    ("attention_prepare", re.compile(r"^cudnn_kernel_cutlass_frost_attention_prepare_")),
+    ("row_quantize_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_row_quantize_fp4_")),
+    ("cudnn_fe", re.compile(r"^cudnn_kernel_cutlass_frost_")),  # a kernel of cuDNN Frontend that no entry above names: never a family member
     # FlashInfer's multiplies on the stored formats.  The 4-bit multiply launches one of two kernel classes of one module, and
     # the class is in the name, behind what the pattern holds.  The 8-bit multiply is served by the kernel the library
     # chooses among its own: a cuBLASLt kernel of 8-bit operands, or the library's own CUTLASS multiply, whose name the

@@ -408,7 +408,7 @@ class SM90FusedMultiHeadAttentionForward:
             tma_q_desc, tma_k_desc, tma_v_desc, tma_o_desc, lse, sinks, seq_q_lens, seq_kv_lens, scale, sP_raw, sQ, sK, sV, sO, bars, wg, tile_id, head, batch
         )
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     def __init__(
         self,
@@ -1087,7 +1087,7 @@ class SM90FusedMultiHeadAttentionForward:
             )
 
 
-SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_d64_one_wg", remove_cutlass_symbol=True)
+SM90FusedMultiHeadAttentionForward.kernel.set_name_prefix("cudnn_sdpa_fwd_sm90_d64_one_wg")
 
 
 def compile(b, h_q, h_kv, s_q, s_kv, q_stride, k_stride, v_stride, o_stride, lse_stride, *, target="sm_90a", d_qk=64, d_v=64):

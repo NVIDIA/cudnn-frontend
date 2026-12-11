@@ -48,4 +48,4 @@ def _fold(chunks: cutlass.Constexpr, partials, out, scale_a, scale_b, bias, rows
                 out[row, col, 0] = acc.to(out.element_type)
 
 
-_fold.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_fold.set_name_prefix("cudnn")

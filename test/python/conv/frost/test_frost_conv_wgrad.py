@@ -486,8 +486,8 @@ def test_frost_wgrad_release_rendering(tmp_path):
     assert len(split_renders) == 1
     split_ptx = split_renders[0].read_text()
     assert_release_dependence(split_ptx, sites=1, words=32)
-    assert "cudnn_kernel__kernel_" in split_ptx
-    assert "cudnn_kernel__splitk_reduce_kernel_" in split_ptx
+    assert "cudnn_kernel_cutlass__kernel_" in split_ptx
+    assert "cudnn_kernel_cutlass__splitk_reduce_kernel_" in split_ptx
     assert "griddepcontrol.wait;" in split_ptx
 
 

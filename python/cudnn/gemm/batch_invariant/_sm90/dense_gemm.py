@@ -741,7 +741,7 @@ class HopperWgmmaGemmPersistentKernel:
 
             tma_store_pipeline.producer_tail()
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
     @staticmethod
     def _compute_stages(

@@ -158,7 +158,7 @@ The entry states what a row count launches without launching it: three read-only
 | `launch_shape_for(rows)` | `(grid, block, shared_memory)`: grid `(1, 1, min(INTERMEDIATE / 64, MAX_CLUSTERS))`, block `(192, 1, 1)` and the shared memory of the form (the table above) -- `((1, 1, 148), (192, 1, 1), 231424)` for one row of `SwigluGeometry(5120, 17408)`. A profiler's kernel record of the launch reads the same three values |
 
 One call is one kernel launch. The symbol carries the form right behind the kernel's name --
-`cudnn_kernel_frost_swiglu_fp4_decode_h5120_i17408_t8_pw2_evf_c148_nopdl_...` -- so two forms of one entry never share a
+`cudnn_kernel_cutlass_frost_swiglu_fp4_decode_h5120_i17408_t8_pw2_evf_c148_nopdl_...` -- so two forms of one entry never share a
 symbol. A row count outside 1 .. 64 is a typed decline (`ValueError` for one that is not a positive `int`,
 `NotImplementedError` past 64), and none of the three compiles, launches or touches device memory.
 

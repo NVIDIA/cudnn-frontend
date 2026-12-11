@@ -972,7 +972,7 @@ def _rmsnorm_kernel(
         cute.arch.cluster_wait()
 
 
-_rmsnorm_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_rmsnorm_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
