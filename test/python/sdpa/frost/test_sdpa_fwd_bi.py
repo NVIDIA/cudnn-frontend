@@ -1365,13 +1365,13 @@ def test_split_fold_matches_fused_past_one_fold_segment():
         _assert_rows_equal(reference, rows, "split vs fused over 137 chunks")
 
 
-def _unpadded(reqs, r, d, dtype):
+def _unpadded(reqs, r, d, dtype, descale=None):
     """One request as a dense, unpadded B=1 graph: the training-forward form the D128 placement serves."""
     g, vp = _graph(dtype), {}
     q, k, v = (x.transpose(0, 1).unsqueeze(0).contiguous() for x in reqs[r])
     qi, ki, vi = (g.tensor_like(x) for x in (q, k, v))
     vp.update({qi: q, ki: k, vi: v})
-    o, st = g.sdpa(q=qi, k=ki, v=vi, generate_stats=True, attn_scale=1.0 / math.sqrt(d), use_causal_mask_bottom_right=True)
+    o, st = g.sdpa(q=qi, k=ki, v=vi, generate_stats=True, attn_scale=1.0 / math.sqrt(d), use_causal_mask_bottom_right=True, **_descales(g, vp, descale))
     n = q.shape[2]
     out = {"o": torch.empty_like(q), "stats": torch.empty(1, H_Q, n, 1, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
@@ -1383,21 +1383,27 @@ def _unpadded(reqs, r, d, dtype):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM != 90, reason="the D128 body placement belongs to the SM90 class")
+@pytest.mark.parametrize(
+    "kv_dtype, descale",
+    [(None, None), (torch.float8_e4m3fn, None), (torch.float8_e5m2, None), (torch.float8_e4m3fn, (0.37, 2.5))],
+    ids=["half", "e4m3", "e5m2", "e4m3-descaled"],
+)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-def test_d128_placement_matches_the_class(dtype):
+def test_d128_placement_matches_the_class(dtype, kv_dtype, descale):
     """The dedicated D128 body's 128 x 128 placement (each 128-key load as two class tile steps) stores the three-WG
     body's bits for every row of a dense training-forward prefill, whichever plan the note offers; the THD prefill
-    (at its bound ragged offsets) offers the placement too and stores the same bits on every plan."""
+    (at its bound ragged offsets) offers the placement too and stores the same bits on every plan. FP8 K/V: both
+    bodies widen the same raw tiles exactly, and apply per-tensor descales the same way."""
     d = 128
-    reqs = _problem(dtype, d)
-    thd = _thd(reqs, _full(reqs), d, dtype)
+    reqs = _problem(dtype, d, kv_dtype=kv_dtype)
+    thd = _thd(reqs, _full(reqs), d, dtype, descale=descale)
     reference = thd.launch()
     tiles = [thd.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_M) for plan in thd.plans]
     assert 128 in tiles, tiles
     for plan in thd.plans:
         _assert_rows_equal(reference, thd.launch(plan), f"THD plan {thd.g.get_plan_name_at_index(plan)}")
     for r in (0, 1):
-        run = _unpadded(reqs, r, d, dtype)
+        run = _unpadded(reqs, r, d, dtype, descale=descale)
         tiles = [run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_M) for plan in run.plans]
         assert 128 in tiles, tiles
         for plan in run.plans:

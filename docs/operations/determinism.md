@@ -1101,7 +1101,8 @@ D64, D128, (192, 128), D256 and D512, with request lengths that cross the class'
 over pages of 1, 2 and 4 keys store the bytes page 16 stores, at D64, D128 and D256, under every plan and CUDA Graph
 replay. Unused paged-pool rows hold NaN in these checks. Outputs stay within the usual tolerance of an FP64 reference.
 E4M3 and E5M2 K/V under FP16 and BF16 Q/O at D64 and D128 (pages of at least 8 keys), with optional per-tensor
-`descale_k` / `descale_v`, keep the same invariances on the H100 NVL (cc 9.0). So do per-(token, KV head) `descale_k` /
+`descale_k` / `descale_v`, keep the same invariances on the H100 NVL (cc 9.0), and the D128 placement stores the same
+bits for them. So do per-(token, KV head) `descale_k` /
 `descale_v` over dense K/V and over paged K/V under dense or THD Q, and FP4_E2M1 K/V with E4M3 block scales and per-tensor
 descales (D64 and D128, dense or paged K/V, plain or 4-token-swizzled V scales).
 
@@ -1126,8 +1127,8 @@ tolerance of an FP64 reference.
 
 The class differs from the SM90 one and from FlashInfer's batch-invariant attention: bytes are not promised across
 architecture families or across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the
-class. Additive bias, per-key KV masks, score side outputs, FP8 and D above 256 are unsupported; THD queries run the fused
-fold. Backward graphs do not take the note.
+class. Additive bias, score side outputs, FP8 Q/O and D above 256 are unsupported; the per-row `key_mask` needs dense or
+padded Q, and FP8 or FP4_E2M1 K/V runs at D64 and D128 only; THD queries run the fused fold. Backward graphs do not take the note.
 
 The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, D64 on 20578, dense or padded queries) keeps the same promise: a
 row walks the tiles its causal and padding bounds give it whatever its bits, so a row's bytes depend only on its own key
