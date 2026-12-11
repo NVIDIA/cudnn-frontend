@@ -700,6 +700,7 @@ def build_warmup_forward(
         bool(gdn_prefill_f16.STATE_IO_COALESCED),
         bool(gdn_prefill_f16.TILE_HANDOVER_EARLY),
         bool(gdn_prefill_f16.STATE_SEED_COPY),
+        bool(gdn_prefill_f16.CALL_INVARIANT_ROWS),
         gdn_prefill_f16.level_build_key(bool(level_plan), level_group),
     )
     key = (*disk_key, int(device))
