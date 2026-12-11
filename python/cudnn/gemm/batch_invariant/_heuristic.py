@@ -43,6 +43,7 @@ PART_TABLE: Dict[str, Part] = {
 
 CONSTANTS: Dict[str, float] = dict(
     rows64_eff=0.7,  # MMA efficiency of a 64-row CTA tile relative to 128 rows
+    pair64_eff=0.8,  # ... of a 2-CTA pair's 128-row instruction (64 rows per CTA); the 1-CTA 64-row rate is rows64_eff
     eff16b=0.15,  # transaction efficiency of a B box 16 bytes wide ...
     eff32b=0.2,  # ... 32 bytes ...
     eff64b=0.6,  # ... 64 bytes (128 and wider: 1)
@@ -187,7 +188,7 @@ def estimate_cycles(
     waves = -(-clusters // capacity)
     ksteps = max(1.0, (K / (chunks if (ws or k.cluster_k > 1) else 1)) / kk)
     flops = 2.0 * rows * tn * kk
-    mma_eff = 1.0 if rows >= 128 else p["rows64_eff"]
+    mma_eff = 1.0 if rows >= 128 else p["pair64_eff"] if k.use_2cta_instrs else p["rows64_eff"]
     mma_cycles = flops / (rate * mma_eff)
     # a narrow N tile (the CTA's share tn / group, in bytes of a one-byte element): its B box wastes transactions for a
     # row-major weight and each MMA's A-operand read is amortised over fewer MACs in either layout; the cost is measured
