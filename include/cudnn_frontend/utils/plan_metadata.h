@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -21,6 +22,70 @@
 #include <algorithm>
 
 namespace cudnn_frontend::graph::plan_serialization_detail {
+
+// The backend writes the local CUDA ordinal into the top-level GPUProfile object as "cudaDeviceId". Loading ignores it
+// and binds to the handle's device, so it is zeroed to keep the blob identical across processes and GPU ordinals.
+// Only the digits of that one member change; every other byte is preserved. Input without it is returned unchanged.
+inline std::string
+normalize_backend_plan_json(std::string json) {
+    size_t depth         = 0;
+    bool profile_pending = false;
+    bool in_profile      = false;
+    for (size_t i = 0; i < json.size(); ++i) {
+        char const c = json[i];
+        if (c == '"') {
+            size_t const begin = ++i;
+            while (i < json.size() && json[i] != '"') {
+                i += (json[i] == '\\') ? 2 : 1;
+            }
+            if (i >= json.size()) {
+                return json;
+            }
+            size_t colon = i + 1;
+            while (colon < json.size() &&
+                   (json[colon] == ' ' || json[colon] == '\t' || json[colon] == '\n' || json[colon] == '\r')) {
+                ++colon;
+            }
+            if (colon >= json.size() || json[colon] != ':') {
+                continue;  // a string value, not a member name
+            }
+            auto const key = json.compare(begin, i - begin, "GPUProfile") == 0     ? 1
+                             : json.compare(begin, i - begin, "cudaDeviceId") == 0 ? 2
+                                                                                   : 0;
+            if (key == 1 && depth == 1) {
+                profile_pending = true;
+            } else if (key == 2 && in_profile && depth == 2) {
+                size_t first = colon + 1;
+                while (first < json.size() &&
+                       (json[first] == ' ' || json[first] == '\t' || json[first] == '\n' || json[first] == '\r')) {
+                    ++first;
+                }
+                size_t last = first;
+                while (last < json.size() && json[last] >= '0' && json[last] <= '9') {
+                    ++last;
+                }
+                if (last > first) {
+                    json.replace(first, last - first, "0");
+                }
+                return json;
+            }
+        } else if (c == '{' || c == '[') {
+            ++depth;
+            if (profile_pending) {
+                in_profile      = (c == '{' && depth == 2);
+                profile_pending = false;
+            }
+        } else if (c == '}' || c == ']') {
+            if (in_profile && depth == 2) {
+                return json;  // GPUProfile closed without the member
+            }
+            --depth;
+        } else if (profile_pending && c != ' ' && c != ':' && c != '\t' && c != '\n' && c != '\r') {
+            profile_pending = false;  // GPUProfile is not an object
+        }
+    }
+    return json;
+}
 
 using uid_t        = Tensor_attributes::uid_t;
 using Workspace    = std::unordered_map<uid_t, std::tuple<int64_t, int64_t, std::vector<float>>>;
