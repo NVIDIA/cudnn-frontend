@@ -1582,19 +1582,12 @@ def sm90_paged_thd_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
 
 
 def sm120_thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
-    """SM120 half THD queries over paged K/V on the general tile: compact per-token partials and the packed combine."""
-    return capabilities.implementation == _SM120_F16_GENERAL and sm120_thd_split_graph(facts)
-
-
-def sm120_thd_split_policy(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
-    """:func:`sm120_thd_split_domain` as the SM120 proposal sees it: the legacy policy row (no implementation) delegates these
-    shapes to the general tile, so it may propose the split too."""
-    return capabilities.sm_lo == 120 and capabilities.implementation in ("", _SM120_F16_GENERAL) and sm120_thd_split_graph(facts)
-
-
-def sm120_thd_split_graph(facts: "ga.SdpaGraphFacts") -> bool:
+    """SM120 half THD queries over paged K/V on the general tile: compact per-token partials and the packed combine. The legacy
+    SM120 policy row (no implementation) delegates these shapes to the general tile, so it proposes the split too."""
     return (
-        (facts.d_qk, facts.d_v) in _SM120_HALF_EXACT_SHAPES - {_SM120_D256}
+        capabilities.sm_lo == 120
+        and capabilities.implementation in ("", _SM120_F16_GENERAL)
+        and (facts.d_qk, facts.d_v) in _SM120_HALF_EXACT_SHAPES - {_SM120_D256}
         and facts.thd
         and facts.has_paged_kv
         and not (facts.is_fp8 or facts.is_mxfp8 or facts.has_epilogue_gate)
