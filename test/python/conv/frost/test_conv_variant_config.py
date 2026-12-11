@@ -145,6 +145,22 @@ def test_conv_variant_config_channel_tail_axis() -> None:
 
 
 @pytest.mark.L0
+def test_conv_variant_config_fp16_accumulator_symbol() -> None:
+    """An FP16-accumulate variant names its accumulator, so it never shares a symbol with its FP32 twin."""
+    tile = ConvTileConfig(128, 128, 128, 1)
+    for channel_tail in (False, True):
+        acc32 = ConvVariantConfig(tile=tile, ab_dtype="fp16", epilogue="relu", channel_tail=channel_tail)
+        acc16 = ConvVariantConfig(tile=tile, ab_dtype="fp16", acc_dtype="fp16", epilogue="relu", channel_tail=channel_tail)
+        assert acc16.acc_dtype == "float16"
+        assert acc16.symbol != acc32.symbol
+    assert ConvVariantConfig(tile=tile, ab_dtype="fp16", acc_dtype="fp16").symbol == "frost_conv_fprop_fp16_128x128x128_1cta_identity_accfp16"
+    assert (
+        ConvVariantConfig(tile=tile, ab_dtype="fp16", acc_dtype="fp16", channel_tail=True).symbol
+        == "frost_conv_fprop_fp16_128x128x128_1cta_identity_accfp16_ctail"
+    )
+
+
+@pytest.mark.L0
 def test_fprop_engine_knobs_round_trip_and_plan_routing(monkeypatch) -> None:
     from types import SimpleNamespace
     from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine

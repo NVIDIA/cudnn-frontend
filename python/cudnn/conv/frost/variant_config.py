@@ -250,6 +250,9 @@ class ConvVariantConfig:
             suffix += f"_s{self.knobs.stages}"
         if self.knobs.swizzle_size > 1:
             suffix += f"_swz{self.knobs.swizzle_size}"
+        if self.acc_dtype != "float32":
+            # Otherwise an FP16-accumulate variant would share its FP32 twin's name.
+            suffix += f"_acc{self.short_acc_dtype}"
         if self.channel_tail:
             suffix += "_ctail"
         return f"frost_{self.op}_{base}{suffix}"
