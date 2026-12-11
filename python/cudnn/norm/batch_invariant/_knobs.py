@@ -27,7 +27,9 @@ it reads the row back, reads the sum written over the staged X. A ``persistent``
 at once and walks the row groups; otherwise each CTA takes one row group and the
 hardware scheduler fills the SMs. The compiled kernel is the same either way; a
 launch whose grid holds every row group at once compiles its placement apart
-(``one_wave``), which changes when a CTA loads its words of the scale, not the bits.
+(``one_wave``): each CTA takes one step, loads its words of the scale with its rows
+and may form encode scales without the table. That changes the code, not the bits,
+and serves only a grid of every row group.
 
 ``L / C`` and ``T`` are multiples of 32 unless the row is one group of fewer
 lanes, so the partner of lane ``c * L / C + t + i * T`` at an offset ``< 32`` is
@@ -69,7 +71,8 @@ class Knobs:
     ``x_regs`` keeps the widened row in registers between the reduction and the store pass; without it a staged
     placement reads the row back from shared memory for the store pass. ``persistent`` sizes the grid to the
     resident CTAs; otherwise the grid has one CTA per row group. ``one_wave`` marks a launch whose grid holds every row
-    group at once, so that each CTA takes at most one; its kernel loads the scale after the rows (see ``kernel``).
+    group at once, so that each CTA takes at most one; its kernel serves no other grid (see ``kernel`` and
+    ``_heuristic.mark_one_wave``).
     """
 
     threads_per_row: int

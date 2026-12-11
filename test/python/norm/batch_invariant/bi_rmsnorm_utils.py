@@ -3,12 +3,15 @@
 
 """Graphs, inputs and the exact CPU model for the batch-invariant RMSNorm and add + RMSNorm tests."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
 
 import cudnn
 from cudnn.norm.batch_invariant import RmsNormClass, class_for
+from cudnn.norm.batch_invariant._knobs import ROWS_PER_CTA
 from cudnn.norm.batch_invariant._spec import GROUPS_PER_BLOCK
 
 TAGS = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
@@ -52,13 +55,26 @@ def qk_view(fused, first_head, heads, head_dim):
 
 #: Rows past the end of a launch that :func:`assert_placements` gives every packed output, which must stay untouched: as
 #: many as a CTA of the most rows holds past the last row.
-GUARD_ROWS = 32
+GUARD_ROWS = ROWS_PER_CTA[-1]
+
+
+def _launches(cls, rows, part, sm_count, placements):
+    """Each placement with the grids :func:`assert_placements` launches it at besides its scheduled one: 1 and 7 CTAs (or
+    clusters), and the placement marked ``one_wave`` where the launch holds every row group, at its scheduled grid only
+    (a kernel that takes one row group per CTA serves no other)."""
+    from cudnn.norm.batch_invariant._heuristic import mark_one_wave
+
+    for knobs in placements:
+        yield knobs, (1, 7)
+        if mark_one_wave(cls, rows, part, sm_count, knobs).one_wave:
+            yield replace(knobs, one_wave=True), ()
 
 
 def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, residual=False, quant=None, copy=None, both_layouts=False):
     """Each placement ``choose_placements(class)`` returns, among those the device launches, computes the class: at its
-    scheduled grid, and at grids of 1 and 7 CTAs (or clusters) that make each walk many row groups. Packed outputs
-    extend ``GUARD_ROWS`` rows past the launch's, which no store may reach.
+    scheduled grid, and at grids of 1 and 7 CTAs (or clusters) that make each walk many row groups; and marked
+    ``one_wave`` where the launch holds every row group (see :func:`_launches`). Packed outputs extend ``GUARD_ROWS``
+    rows past the launch's, which no store may reach.
 
     With ``heads`` above 1 the rows are ``heads`` per token of a fused projection, read and written through a token
     stride and a head stride; the rest of the output projection must stay untouched. With ``residual`` each row is the
@@ -100,13 +116,13 @@ def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, r
     y_ref, rstd_ref = exact(norm_input(x, r, fp32_sum).reshape(rows, hidden), w, in_dtype=dtype)
     kw = dict(residual=bool(residual), fp32_sum=fp32_sum)
     schedule, _ = build_kernel(rows, hidden, tag, tag, tag, True, device.index, **kw)
-    part, _ = part_for(device.index, schedule.cls)
+    part, sm_count = part_for(device.index, schedule.cls)
     placements = [k for k in choose_placements(schedule.cls) if k.cluster <= part.max_cluster]
     assert len(placements) > 1
     stream = torch.cuda.current_stream()
-    for knobs in placements:
+    for knobs, grids in _launches(schedule.cls, rows, part, sm_count, placements):
         sched, compiled = build_kernel(rows, hidden, tag, tag, tag, True, device.index, knobs, heads, **kw)
-        for grid in (sched.grid, 1, 7):
+        for grid in (sched.grid, *grids):
             # Y fills the last ``heads`` heads of a wider output projection; its first two heads must stay untouched.
             out = torch.full((tokens, (heads + 2) * hidden) if heads > 1 else (rows + GUARD_ROWS, hidden), float("nan"), dtype=dtype, device=device)
             y = qk_view(out, 2, heads, hidden) if heads > 1 else out[:rows]
@@ -180,41 +196,45 @@ def _assert_block_placements(device, rows, hidden, dtype, choose_placements, rec
     kw = dict(residual=bool(residual), quant=quant, store_y=copy is not None, sf_layout=layout, fp32_sum=residual == "fp32")
     kw.update(copy_dtype=copy_dtype, sf_linear=both_layouts)
     schedule, _ = build_kernel(rows, hidden, tag, tag, "fp32", True, device.index, **kw)
-    part, _ = part_for(device.index, schedule.cls)
+    part, sm_count = part_for(device.index, schedule.cls)
     placements = [k for k in choose_placements(schedule.cls) if k.cluster <= part.max_cluster]
     assert len(placements) > 1
     stream = torch.cuda.current_stream()
-    for knobs in placements:
+    # Scales of the rows past the end: as many entries as GUARD_ROWS rows take, past those of the launch's rows.
+    guard = GUARD_ROWS * (hidden // block)
+    for knobs, grids in _launches(schedule.cls, rows, part, sm_count, placements):
         sched, compiled = build_kernel(rows, hidden, tag, tag, "fp32", True, device.index, knobs, **kw)
-        for grid in (sched.grid, 1, 7):
+        for grid in (sched.grid, *grids):
             q_out = torch.full((rows + GUARD_ROWS, hidden * quant.element_bits // 8), 0x5A, dtype=torch.uint8, device=device)
             q = q_out[:rows]
-            sf = scale_buffer(rows, hidden, recipe, layout, device)
+            sf_out = scale_buffer(rows, hidden, recipe, layout, device, guard)
+            sf = sf_out[:-guard]
             rstd = torch.full((rows, 1), float("nan"), dtype=torch.float32, device=device)
             scale = gs.data_ptr() if quant.factor_op else 0
             added, got = {}, {}
-            guarded = {"Q": (q_out, 0x5A)}
+            guarded = {"Q": (q_out[rows:], 0x5A), "the scales": (sf_out[-guard:].view(torch.uint8), 0x5A)}
             if residual:
                 h_out = torch.full((rows + GUARD_ROWS, hidden), float("nan"), dtype=dtype, device=device)
                 h = h_out[:rows]
                 added, got = dict(residual=r.data_ptr(), h=h.data_ptr(), r_ld=hidden, h_ld=hidden), {"sum": h}
-                guarded["the sum"] = (h_out, None)
+                guarded["the sum"] = (h_out[rows:], None)
             y = 0
             if copy is not None:
                 y_out = torch.full((rows + GUARD_ROWS, hidden), float("nan"), dtype=copy, device=device)
                 got["y"] = y_out[:rows]
                 y = got["y"].data_ptr()
-                guarded["Y"] = (y_out, None)
+                guarded["Y"] = (y_out[rows:], None)
             if both_layouts:
-                got["sf_linear"] = torch.full((sf_numel(rows, hidden, block, "linear"),), 0x5A, dtype=torch.uint8, device=device)
+                linear_out = torch.full((sf_numel(rows, hidden, block, "linear") + guard,), 0x5A, dtype=torch.uint8, device=device)
+                got["sf_linear"] = linear_out[:-guard]
                 added["sf_linear"] = got["sf_linear"].data_ptr()
+                guarded["the linear scales"] = (linear_out[-guard:], 0x5A)
             compiled.execute(
                 x.data_ptr(), w.data_ptr(), y, rstd.data_ptr(), rows, hidden, hidden, EPS, grid, stream.cuda_stream,
                 q=q.data_ptr(), q_ld=hidden, scale=scale, sf=sf.data_ptr(), **added,
             )  # fmt: skip
             assert_bitwise({"q": q, "sf": sf, "rstd": rstd, **got}, expected, f"{recipe} placement {knobs}, grid {grid}")
-            for name, (full, fill) in guarded.items():
-                past = full[rows:]
+            for name, (past, fill) in guarded.items():
                 untouched = (past == fill).all() if fill is not None else torch.isnan(past.float()).all()
                 assert untouched, f"{recipe} placement {knobs}, grid {grid} wrote {name} past the last row"
 
@@ -588,16 +608,16 @@ def block_epilogue(recipe):
     return QuantEpilogue(recipe if nvfp4_chain(recipe) else "mx", fmt, "gs" if nvfp4_chain(recipe) else "", "fp32")
 
 
-def scale_buffer(rows, hidden, recipe, layout, device):
-    """A flat buffer for the scales of ``rows`` rows filled with ``0x5A`` bytes, so that padding the kernel must zero
-    stands out: scale bytes (``uint8``), or FP32 scales viewed as ``float32``."""
+def scale_buffer(rows, hidden, recipe, layout, device, guard=0):
+    """A flat buffer for the scales of ``rows`` rows, and ``guard`` more entries past them, filled with ``0x5A`` bytes, so
+    that padding the kernel must zero stands out: scale bytes (``uint8``), or FP32 scales viewed as ``float32``."""
     from cudnn.quantize.batch_invariant.layout import sf_numel
 
     block, _, sf_dtype = BLOCK_RECIPES[recipe]
     if sf_dtype != cudnn.data_type.FLOAT:
-        return torch.full((sf_numel(rows, hidden, block, layout),), 0x5A, dtype=torch.uint8, device=device)
+        return torch.full((sf_numel(rows, hidden, block, layout) + guard,), 0x5A, dtype=torch.uint8, device=device)
     count = hidden // block * (column_pitch(rows) if layout == "column" else rows)
-    return torch.full((4 * count,), 0x5A, dtype=torch.uint8, device=device).view(torch.float32)
+    return torch.full((4 * (count + guard),), 0x5A, dtype=torch.uint8, device=device).view(torch.float32)
 
 
 def scale_strides(lead, blocks, layout):

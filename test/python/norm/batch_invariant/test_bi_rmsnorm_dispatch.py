@@ -126,36 +126,19 @@ def test_classes_of_one_cta_keep_their_lanes():
             assert (cls.vector, cls.lanes) == (vector, lanes), f"{in_dtype} H={hidden}"
 
 
+@pytest.mark.parametrize("pdl", [False, True], ids=["no-pdl", "pdl"])
 @pytest.mark.parametrize("residual", [False, True], ids=["rmsnorm", "add-rmsnorm"])
-@pytest.mark.parametrize("quantized", [False, True], ids=["y", "nvfp4"])
-def test_pdl_placements_are_reachable(residual, quantized):
-    """A plan of a graph with ``enable_pdl`` built for row-count overrides compiles the placements ``reachable`` lists
-    for its launches, so the list holds every one ``choose`` returns under PDL, which packs short rows differently: every
-    row count up to 2048, then every 13th up to beyond the most waves a rule tests."""
-    from cudnn.norm.batch_invariant import class_for
-    from cudnn.norm.batch_invariant._heuristic import PART_TABLE, choose, reachable
-    from cudnn.norm.batch_invariant._spec import QuantEpilogue
-
-    quant = QuantEpilogue("nvfp4", "e2m1", "gs", "fp32") if quantized else None
-    part = PART_TABLE["sm_100"]
-    for hidden in (64, 128, 256, 512, 4096):
-        cls = class_for(hidden, "bf16", residual, quant)
-        placements = reachable(cls, part, part.sm_count, pdl=True)
-        rows = [*range(1, 2048), *range(2048, 2**17, 13)]
-        assert {choose(cls, r, part, part.sm_count, pdl=True) for r in rows} <= placements, cls.name
-
-
-@pytest.mark.parametrize("residual", [False, True], ids=["rmsnorm", "add-rmsnorm"])
-@pytest.mark.parametrize("recipe", ["tensor", "nvfp4", "nvfp4_b32", "mx", "fp8_1x128"])
-def test_quantized_classes_reach_every_scheduled_placement(residual, recipe):
+@pytest.mark.parametrize("recipe", [None, "tensor", "nvfp4", "nvfp4_b32", "mx", "fp8_1x128"], ids=["y", "tensor", "nvfp4", "nvfp4_b32", "mx", "fp8_1x128"])
+def test_classes_reach_every_scheduled_placement(residual, recipe, pdl):
     """A plan built for row-count overrides compiles the placements ``reachable`` lists, so the list holds every one
-    ``choose`` returns for a quantized class: every row count up to 2048, then every 13th up to beyond the most waves a
-    rule tests."""
+    ``choose`` returns, with and without PDL (which packs short rows differently): every row count up to 2048, then
+    every 13th up to beyond the most waves a rule tests."""
     from cudnn.norm.batch_invariant import class_for
     from cudnn.norm.batch_invariant._heuristic import PART_TABLE, choose, reachable
     from cudnn.norm.batch_invariant._spec import QuantEpilogue
 
     quant = {
+        None: None,
         "tensor": QuantEpilogue("tensor", "e4m3", "mul_rcp", "fp32"),
         "nvfp4": QuantEpilogue("nvfp4", "e2m1", "gs", "fp32"),
         "nvfp4_b32": QuantEpilogue("nvfp4_b32", "e2m1", "gs", "fp32"),
@@ -163,11 +146,13 @@ def test_quantized_classes_reach_every_scheduled_placement(residual, recipe):
         "fp8_1x128": QuantEpilogue("fp8_1x128", "e4m3", "", "bf16"),
     }[recipe]
     part = PART_TABLE["sm_100"]
-    for hidden in (1024, 2048, 4096, 7168, 8192, 32768):
+    rows = [*range(1, 2048), *range(2048, 2**17, 13)]
+    for hidden in (64, 256, 512, 1024, 4096, 7168, 32768):
+        if quant is not None and quant.block and hidden % quant.block:
+            continue
         cls = class_for(hidden, "bf16", residual, quant)
-        placements = reachable(cls, part, part.sm_count)
-        rows = [*range(1, 2048), *range(2048, 2**17, 13)]
-        assert {choose(cls, r, part, part.sm_count) for r in rows} <= placements, cls.name
+        placements = reachable(cls, part, part.sm_count, pdl)
+        assert {choose(cls, r, part, part.sm_count, pdl) for r in rows} <= placements, cls.name
 
 
 def test_blocks_of_128_stay_in_one_warp():
