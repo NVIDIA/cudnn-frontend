@@ -1198,6 +1198,7 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 has_o_scale=bool(getattr(api, "o_scale", False)),
                 # The plan's programmatic-dependent-launch form reaches the fixup as it reaches the combine.
                 use_pdl=bool(getattr(api, "use_pdl", False)),
+                fixup_ctas=s.b * s.qh * s.s_q_max,
             )
             s.combine_o_scale = True  # the fixup frame ends with o_scale (None unless compiled in)
             fn = positional_entry(owner)
