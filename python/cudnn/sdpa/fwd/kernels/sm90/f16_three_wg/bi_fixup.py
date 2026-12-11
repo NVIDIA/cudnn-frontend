@@ -59,17 +59,25 @@ def _fold_ascending_warp(o_partial, ml_partial, acc, n_splits, cols: cutlass.Con
     neg_inf, zero = cutlass.Float32(-cutlass.Float32.inf), cutlass.Float32(0.0)
     lane = tid % 32
     loaded_o = cutlass.Array(cutlass.Float32, 32 * cols, alignment=4)
+    m_k, l_k = neg_inf, zero
+    if lane < n_splits:
+        plane = batch + lane * b_count
+        m_k, l_k = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
+    # As in _fold_ascending, O folds only through the last live slot (L > 0); a later slot's O may never have been stored.
+    count = cutlass.Int32(0)
+    if l_k != zero:
+        count = lane + 1
+    for off in cutlass.range_constexpr(5):
+        count = cute.math.max(
+            count, cutlass.Int32(nvvm.shfl_sync(thread_mask=0xFFFFFFFF, val=count, offset=16 >> off, mask_and_clamp=0x1F, kind=nvvm.Shfl.BFLY))
+        )
     for kk in cutlass.range_constexpr(32):
-        if kk < n_splits:
+        if kk < count:
             plane = batch + kk * b_count
             for i in cutlass.range_constexpr(cols):
                 d = tid + i * THREADS
                 if d < d_v:
                     loaded_o[kk * cols + i] = o_partial[plane, token, head, d]
-    m_k, l_k = neg_inf, zero
-    if lane < n_splits:
-        plane = batch + lane * b_count
-        m_k, l_k = ml_partial[plane, head, token], ml_partial[plane + planes, head, token]
     top = m_k
     for off in cutlass.range_constexpr(5):
         y = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, 1 << off, 0, kind=nvvm.Shfl.UP))
@@ -90,10 +98,11 @@ def _fold_ascending_warp(o_partial, ml_partial, acc, n_splits, cols: cutlass.Con
             f2 = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, a2, kk, 0x1F, kind=nvvm.Shfl.IDX))
             lk = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, l_k, kk, 0x1F, kind=nvvm.Shfl.IDX))
             big_l = fp_rn.fma(lk, f2, fp_rn.mul(big_l, f1))
-            for i in cutlass.range_constexpr(cols):
-                d = tid + i * THREADS
-                if d < d_v:
-                    acc[i] = fp_rn.fma(loaded_o[kk * cols + i], f2, fp_rn.mul(acc[i], f1))
+            if kk < count:
+                for i in cutlass.range_constexpr(cols):
+                    d = tid + i * THREADS
+                    if d < d_v:
+                        acc[i] = fp_rn.fma(loaded_o[kk * cols + i], f2, fp_rn.mul(acc[i], f1))
     big_m = cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, top, n_splits - 1, 0x1F, kind=nvvm.Shfl.IDX))
     return big_m, big_l
 

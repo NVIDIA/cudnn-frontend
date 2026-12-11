@@ -1277,193 +1277,213 @@ def _kernel(
     batch_idx = cute.arch.block_idx()[1]
     split_idx = cute.arch.block_idx()[2]
 
-    sQ_raw = cutlass.Array(STORAGE_DTYPE, qBufferElems, alignment=1024, space=cutlass.AddressSpace.smem)
-    sKV_raw = cutlass.Array(STORAGE_DTYPE, STAGES * kvBufferElems, alignment=1024, space=cutlass.AddressSpace.smem)
-    sP_raw = cutlass.Array(cutlass.Int32, 2 * pBufferWords, alignment=1024, space=cutlass.AddressSpace.smem)
-    mred_smem = cutlass.Array(cutlass.Int32, MAX_RED_WORDS, alignment=16, space=cutlass.AddressSpace.smem)
-    # The class's per-tile row sums meet in two parity slots of the same scratch.
-    red_smem = cutlass.Array(cutlass.Float32, RED_WORDS * (2 if BI else 1), alignment=16, space=cutlass.AddressSpace.smem)
-    tmem_ptr_i32 = cutlass.Array(cutlass.Int32, 1, alignment=16, space=cutlass.AddressSpace.smem)
-
-    # Q^T: the K-major B operand of BMM1 (N_Q rows x TILE_K), one TMA sub-tile
-    # (N_Q rows x 128 B) per 64-wide head-dim granule.
-    sQ = SmemTile(
-        base=sQ_raw,
-        elems_per_stage=qBufferElems,
-        stages=1,
-        leading_byte_offset=0,
-        stride_byte_offset=STRIDE_BYTE_OFFSET_QK,
-        layout=SMEM_LAYOUT_QK,
-        tma_loads_per_tile=QK_ITERS,
-        tma_granu_elems=GRANU_ELEMS,
-        tma_subtile_stride_elems=N_Q * GRANU_ELEMS,
-    )
-    # The K/V ring, seen as the K-major A operand of BMM1 (TILE_N rows x TILE_K) ...
-    sK = SmemTile(
-        base=sKV_raw,
-        elems_per_stage=kvBufferElems,
-        stages=STAGES,
-        leading_byte_offset=0,
-        stride_byte_offset=STRIDE_BYTE_OFFSET_QK,
-        layout=SMEM_LAYOUT_QK,
-        tma_loads_per_tile=QK_ITERS,
-        tma_granu_elems=GRANU_ELEMS,
-        tma_subtile_stride_elems=TILE_N * GRANU_ELEMS,
-    )
-    # ... and as the MN-major A operand of BMM2 (V^T: d contiguous, LBO steps
-    # the 64-wide d atoms).  Same storage, different descriptor.
-    sVt = SmemTile(
-        base=sKV_raw,
-        elems_per_stage=kvBufferElems,
-        stages=STAGES,
-        leading_byte_offset=LEADING_BYTE_OFFSET_VT,
-        stride_byte_offset=STRIDE_BYTE_OFFSET_VT,
-        layout=SMEM_LAYOUT_QK,
-        tma_loads_per_tile=VO_ITERS,
-        tma_granu_elems=GRANU_ELEMS,
-        tma_subtile_stride_elems=TILE_N * GRANU_ELEMS,
-    )
-    # P^T: the MN-major B operand of BMM2, two buffers of TILE_N key rows.
-    sP = SmemTile(
-        base=sP_raw,
-        elems_per_stage=pBufferWords,
-        stages=2,
-        leading_byte_offset=0,
-        stride_byte_offset=STRIDE_BYTE_OFFSET_P,
-        layout=SMEM_LAYOUT_P,
-    )
-
-    bars = make_decode_bars()
-
-    if warp_idx == 0:
-        if nvvm.elect_sync():
-            bars.mb_q_full.init()
-            for s in cutlass.range_constexpr(STAGES):
-                bars.mb_kv_full[s].init()
-                bars.mb_kv_empty[s].init()
-            for p in cutlass.range_constexpr(2):
-                bars.mb_s_full[p].init()
-                bars.mb_s_empty[p].init()
-                bars.mb_p_full[p].init()
-                bars.mb_bmm2_done[p].init()
-            bars.mb_tmem_dealloc.init()
-
-    if cutlass.const_expr(Q_BOX_ROWS < N_Q):
-        # Zero the Q^T tail rows the TMA box does not cover (a head group that
-        # does not divide N_Q), so their never-stored columns stay finite.
-        if warp_idx < SOFTMAX_WARPS:
-            zero4 = cutlass.Vector.from_elements(tuple(cutlass.Int32(0) for _ in range(4)), cutlass.Int32)
-            tail_chunks = (N_Q - Q_BOX_ROWS) * 8  # 16 B chunks per sub-tile
-            for it in cutlass.range_constexpr((QK_ITERS * tail_chunks + SOFTMAX_LANES - 1) // SOFTMAX_LANES):
-                chunk = cutlass.Int32(it * SOFTMAX_LANES) + tidx
-                if chunk < cutlass.Int32(QK_ITERS * tail_chunks):
-                    sub = chunk // cutlass.Int32(tail_chunks)
-                    within = chunk % cutlass.Int32(tail_chunks)
-                    elem_off = sub * cutlass.Int32(N_Q * GRANU_ELEMS) + cutlass.Int32(Q_BOX_ROWS * GRANU_ELEMS) + within * cutlass.Int32(8)
-                    Pointer(sQ_raw.subview(elem_off).data_ptr(), dtype=cutlass.Int32).store(zero4, alignment=16)
-            nvvm.fence_proxy("async.shared", space="cta")
-
-    if warp_idx < SOFTMAX_WARPS:
-        if cutlass.const_expr(COLS < 16):
-            # The declared graph uses at most eight columns. Keep the MMA
-            # operand's unused columns initialized while processing only the
-            # live half in softmax; each lane owns one complete key row.
-            zero4 = cutlass.Vector.from_elements(tuple(cutlass.Int32(0) for _ in range(4)), cutlass.Int32)
-            for slot in cutlass.range_constexpr(2):
-                offset = cutlass.Int32(slot * pBufferWords + COLS // 2) + tidx * cutlass.Int32(P_ROW_WORDS)
-                Pointer(sP_raw.subview(offset).data_ptr(), dtype=cutlass.Int32).store_swizzled(zero4, _P_SMEM_SWIZZLE, alignment=16)
-            nvvm.fence_proxy("async.shared", space="cta")
-        # Arm every max-key slot (one word per lane): the first MAX_RED_SLOTS tiles find them at the smallest key.
-        if tidx < cutlass.Int32(MAX_RED_WORDS):
-            (Pointer(mred_smem.data_ptr(), dtype=cutlass.Int32) + tidx).store(cutlass.Int32(INT32_MIN))
-
-    nvvm.fence_mbarrier_init()
-    nvvm.barrier_cta_sync()
-
-    if warp_idx < SOFTMAX_WARPS:
-        _softmax_warp_group(
-            tmem_ptr_i32=tmem_ptr_i32,
-            bars=bars,
-            red_smem=red_smem,
-            mred_smem=mred_smem,
-            sP_raw=sP_raw,
-            o_tensor=o_tensor,
-            lse_tensor=lse_tensor,
-            sinks_tensor=sinks_tensor,
-            seq_kv_lens_tensor=seq_kv_lens_tensor,
-            seq_q_lens_addr=seq_q_lens_addr,
-            seqlen_q=seqlen_q,
-            seqlen_kv=seqlen_kv,
-            n_batch=n_batch,
-            head_idx=head_idx,
-            batch_idx=batch_idx,
-            split_idx=split_idx,
-            tok0=tok0,
-            scale_log2=scale_softmax_log2,
-            use_pdl=use_pdl,
-            reduce_follows=final_o_tensor is not None,
-            **({"key_mask": key_mask} if KEY_MASK else {}),
-        )
-    elif warp_idx == MMA_WARP_ID:
-        _mma_warp_group(
-            sQ=sQ,
-            sK=sK,
-            sVt=sVt,
-            sP=sP,
-            tmem_ptr_i32=tmem_ptr_i32,
-            bars=bars,
-            seq_kv_lens_tensor=seq_kv_lens_tensor,
-            seq_q_lens_addr=seq_q_lens_addr,
-            seqlen_q=seqlen_q,
-            seqlen_kv=seqlen_kv,
-            batch_idx=batch_idx,
-            split_idx=split_idx,
-            tok0=tok0,
-            use_pdl=use_pdl,
-        )
-    elif warp_idx == TMALDG_WARP_ID:
-        nvvm.prefetch_tensormap(tma_q_desc.get_ptr())
-        nvvm.prefetch_tensormap(tma_k_desc.get_ptr())
-        nvvm.prefetch_tensormap(tma_v_desc.get_ptr())
-        _tmaldg_warp_group(
-            tma_q_desc=tma_q_desc,
-            tma_k_desc=tma_k_desc,
-            tma_v_desc=tma_v_desc,
-            sQ=sQ,
-            sKV=sK,
-            bars=bars,
-            seq_kv_lens_tensor=seq_kv_lens_tensor,
-            seq_q_lens_addr=seq_q_lens_addr,
-            seqlen_q=seqlen_q,
-            seqlen_kv=seqlen_kv,
-            head_idx=head_idx,
-            batch_idx=batch_idx,
-            split_idx=split_idx,
-            tok0=tok0,
-            block_table_tensor=block_table_tensor,
-            block_table_v_tensor=block_table_v_tensor,
-            paged_hnd=paged_hnd,
-            use_pdl=use_pdl,
-        )
-    elif cutlass.const_expr(GATHER):
-        if warp_idx >= GATHER_WARP0:
+    # A chunk wholly past its unit's KV range skips the unit: the split's absolute chunks are sized by the graph's KV capacity,
+    # so a batch with one long request launches every unit at that request's chunk count. It stores only the dead partial's
+    # (m, l) = (-inf, 0): the ordered fixup never reads a row's O past its last live chunk.
+    skip = tidx < cutlass.Int32(0)  # False
+    if cutlass.const_expr(BI and SPLIT_KV > 1 and final_o_tensor is None and not KEY_MASK):
+        s_lo, s_hi, _s_kv, _s_q, _s_ql = _unit_bounds(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, split_idx, seqlen_q, seqlen_kv, tok0)
+        skip = (s_lo >= s_hi) & (s_lo == split_idx * cutlass.Int32(BI_CT))
+        if skip:
             if cutlass.const_expr(use_pdl):
                 wait_on_dependent_grids()
-            g_lo, g_hi, g_eff_kv, _geq, _gql = _unit_bounds(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, split_idx, seqlen_q, seqlen_kv, tok0)
-            g_kv_head = head_idx if cutlass.const_expr(CFG.PACK_GQA) else head_idx // cutlass.Int32(CFG.QH_PER_KH)
-            g_pages = (g_eff_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
-            g_first = swa_first_page(_geq, g_eff_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
-            ring = Ring(STAGES, kvBufferElems * BPE, TILE_N, CFG.TILE_K, BPE, sKV_raw.data_ptr().toint(), bars.mb_kv_full, bars.mb_kv_empty)
-            gather_k_ahead_of_v(
-                PagedSource(k_pool, block_table_tensor, g_pages, g_kv_head, PAGE_SIZE, cutlass.const_expr(k_pool.shape[3]), g_first),
-                PagedSource(v_pool, block_table_v_tensor, g_pages, g_kv_head, PAGE_SIZE, cutlass.const_expr(v_pool.shape[3]), g_first),
-                ring,
-                batch_idx,
-                g_lo,
-                g_hi - g_lo,
-                tidx - cutlass.Int32(32 * GATHER_WARP0),
-                GATHER_WARPS,
+            if cutlass.const_expr(lse_tensor is not None):
+                if tidx < cutlass.Int32(Q_BOX_ROWS):
+                    s_tok = tok0 + tidx // cutlass.Int32(HEADS_PER_TILE)
+                    s_head = head_idx * cutlass.Int32(HEADS_PER_TILE) + tidx % cutlass.Int32(HEADS_PER_TILE)
+                    if s_tok < seqlen_q:
+                        s_lse = cutlass.make_array_view(lse_tensor)
+                        s_batch = batch_idx + split_idx * n_batch
+                        s_lse[s_batch, s_head, s_tok] = cutlass.Float32(float("-inf"))
+                        s_lse[s_batch + n_batch * cutlass.Int32(SPLIT_KV), s_head, s_tok] = cutlass.Float32(0.0)
+    if not skip:
+        sQ_raw = cutlass.Array(STORAGE_DTYPE, qBufferElems, alignment=1024, space=cutlass.AddressSpace.smem)
+        sKV_raw = cutlass.Array(STORAGE_DTYPE, STAGES * kvBufferElems, alignment=1024, space=cutlass.AddressSpace.smem)
+        sP_raw = cutlass.Array(cutlass.Int32, 2 * pBufferWords, alignment=1024, space=cutlass.AddressSpace.smem)
+        mred_smem = cutlass.Array(cutlass.Int32, MAX_RED_WORDS, alignment=16, space=cutlass.AddressSpace.smem)
+        # The class's per-tile row sums meet in two parity slots of the same scratch.
+        red_smem = cutlass.Array(cutlass.Float32, RED_WORDS * (2 if BI else 1), alignment=16, space=cutlass.AddressSpace.smem)
+        tmem_ptr_i32 = cutlass.Array(cutlass.Int32, 1, alignment=16, space=cutlass.AddressSpace.smem)
+
+        # Q^T: the K-major B operand of BMM1 (N_Q rows x TILE_K), one TMA sub-tile
+        # (N_Q rows x 128 B) per 64-wide head-dim granule.
+        sQ = SmemTile(
+            base=sQ_raw,
+            elems_per_stage=qBufferElems,
+            stages=1,
+            leading_byte_offset=0,
+            stride_byte_offset=STRIDE_BYTE_OFFSET_QK,
+            layout=SMEM_LAYOUT_QK,
+            tma_loads_per_tile=QK_ITERS,
+            tma_granu_elems=GRANU_ELEMS,
+            tma_subtile_stride_elems=N_Q * GRANU_ELEMS,
+        )
+        # The K/V ring, seen as the K-major A operand of BMM1 (TILE_N rows x TILE_K) ...
+        sK = SmemTile(
+            base=sKV_raw,
+            elems_per_stage=kvBufferElems,
+            stages=STAGES,
+            leading_byte_offset=0,
+            stride_byte_offset=STRIDE_BYTE_OFFSET_QK,
+            layout=SMEM_LAYOUT_QK,
+            tma_loads_per_tile=QK_ITERS,
+            tma_granu_elems=GRANU_ELEMS,
+            tma_subtile_stride_elems=TILE_N * GRANU_ELEMS,
+        )
+        # ... and as the MN-major A operand of BMM2 (V^T: d contiguous, LBO steps
+        # the 64-wide d atoms).  Same storage, different descriptor.
+        sVt = SmemTile(
+            base=sKV_raw,
+            elems_per_stage=kvBufferElems,
+            stages=STAGES,
+            leading_byte_offset=LEADING_BYTE_OFFSET_VT,
+            stride_byte_offset=STRIDE_BYTE_OFFSET_VT,
+            layout=SMEM_LAYOUT_QK,
+            tma_loads_per_tile=VO_ITERS,
+            tma_granu_elems=GRANU_ELEMS,
+            tma_subtile_stride_elems=TILE_N * GRANU_ELEMS,
+        )
+        # P^T: the MN-major B operand of BMM2, two buffers of TILE_N key rows.
+        sP = SmemTile(
+            base=sP_raw,
+            elems_per_stage=pBufferWords,
+            stages=2,
+            leading_byte_offset=0,
+            stride_byte_offset=STRIDE_BYTE_OFFSET_P,
+            layout=SMEM_LAYOUT_P,
+        )
+
+        bars = make_decode_bars()
+
+        if warp_idx == 0:
+            if nvvm.elect_sync():
+                bars.mb_q_full.init()
+                for s in cutlass.range_constexpr(STAGES):
+                    bars.mb_kv_full[s].init()
+                    bars.mb_kv_empty[s].init()
+                for p in cutlass.range_constexpr(2):
+                    bars.mb_s_full[p].init()
+                    bars.mb_s_empty[p].init()
+                    bars.mb_p_full[p].init()
+                    bars.mb_bmm2_done[p].init()
+                bars.mb_tmem_dealloc.init()
+
+        if cutlass.const_expr(Q_BOX_ROWS < N_Q):
+            # Zero the Q^T tail rows the TMA box does not cover (a head group that
+            # does not divide N_Q), so their never-stored columns stay finite.
+            if warp_idx < SOFTMAX_WARPS:
+                zero4 = cutlass.Vector.from_elements(tuple(cutlass.Int32(0) for _ in range(4)), cutlass.Int32)
+                tail_chunks = (N_Q - Q_BOX_ROWS) * 8  # 16 B chunks per sub-tile
+                for it in cutlass.range_constexpr((QK_ITERS * tail_chunks + SOFTMAX_LANES - 1) // SOFTMAX_LANES):
+                    chunk = cutlass.Int32(it * SOFTMAX_LANES) + tidx
+                    if chunk < cutlass.Int32(QK_ITERS * tail_chunks):
+                        sub = chunk // cutlass.Int32(tail_chunks)
+                        within = chunk % cutlass.Int32(tail_chunks)
+                        elem_off = sub * cutlass.Int32(N_Q * GRANU_ELEMS) + cutlass.Int32(Q_BOX_ROWS * GRANU_ELEMS) + within * cutlass.Int32(8)
+                        Pointer(sQ_raw.subview(elem_off).data_ptr(), dtype=cutlass.Int32).store(zero4, alignment=16)
+                nvvm.fence_proxy("async.shared", space="cta")
+
+        if warp_idx < SOFTMAX_WARPS:
+            if cutlass.const_expr(COLS < 16):
+                # The declared graph uses at most eight columns. Keep the MMA
+                # operand's unused columns initialized while processing only the
+                # live half in softmax; each lane owns one complete key row.
+                zero4 = cutlass.Vector.from_elements(tuple(cutlass.Int32(0) for _ in range(4)), cutlass.Int32)
+                for slot in cutlass.range_constexpr(2):
+                    offset = cutlass.Int32(slot * pBufferWords + COLS // 2) + tidx * cutlass.Int32(P_ROW_WORDS)
+                    Pointer(sP_raw.subview(offset).data_ptr(), dtype=cutlass.Int32).store_swizzled(zero4, _P_SMEM_SWIZZLE, alignment=16)
+                nvvm.fence_proxy("async.shared", space="cta")
+            # Arm every max-key slot (one word per lane): the first MAX_RED_SLOTS tiles find them at the smallest key.
+            if tidx < cutlass.Int32(MAX_RED_WORDS):
+                (Pointer(mred_smem.data_ptr(), dtype=cutlass.Int32) + tidx).store(cutlass.Int32(INT32_MIN))
+
+        nvvm.fence_mbarrier_init()
+        nvvm.barrier_cta_sync()
+
+        if warp_idx < SOFTMAX_WARPS:
+            _softmax_warp_group(
+                tmem_ptr_i32=tmem_ptr_i32,
+                bars=bars,
+                red_smem=red_smem,
+                mred_smem=mred_smem,
+                sP_raw=sP_raw,
+                o_tensor=o_tensor,
+                lse_tensor=lse_tensor,
+                sinks_tensor=sinks_tensor,
+                seq_kv_lens_tensor=seq_kv_lens_tensor,
+                seq_q_lens_addr=seq_q_lens_addr,
+                seqlen_q=seqlen_q,
+                seqlen_kv=seqlen_kv,
+                n_batch=n_batch,
+                head_idx=head_idx,
+                batch_idx=batch_idx,
+                split_idx=split_idx,
+                tok0=tok0,
+                scale_log2=scale_softmax_log2,
+                use_pdl=use_pdl,
+                reduce_follows=final_o_tensor is not None,
+                **({"key_mask": key_mask} if KEY_MASK else {}),
             )
+        elif warp_idx == MMA_WARP_ID:
+            _mma_warp_group(
+                sQ=sQ,
+                sK=sK,
+                sVt=sVt,
+                sP=sP,
+                tmem_ptr_i32=tmem_ptr_i32,
+                bars=bars,
+                seq_kv_lens_tensor=seq_kv_lens_tensor,
+                seq_q_lens_addr=seq_q_lens_addr,
+                seqlen_q=seqlen_q,
+                seqlen_kv=seqlen_kv,
+                batch_idx=batch_idx,
+                split_idx=split_idx,
+                tok0=tok0,
+                use_pdl=use_pdl,
+            )
+        elif warp_idx == TMALDG_WARP_ID:
+            nvvm.prefetch_tensormap(tma_q_desc.get_ptr())
+            nvvm.prefetch_tensormap(tma_k_desc.get_ptr())
+            nvvm.prefetch_tensormap(tma_v_desc.get_ptr())
+            _tmaldg_warp_group(
+                tma_q_desc=tma_q_desc,
+                tma_k_desc=tma_k_desc,
+                tma_v_desc=tma_v_desc,
+                sQ=sQ,
+                sKV=sK,
+                bars=bars,
+                seq_kv_lens_tensor=seq_kv_lens_tensor,
+                seq_q_lens_addr=seq_q_lens_addr,
+                seqlen_q=seqlen_q,
+                seqlen_kv=seqlen_kv,
+                head_idx=head_idx,
+                batch_idx=batch_idx,
+                split_idx=split_idx,
+                tok0=tok0,
+                block_table_tensor=block_table_tensor,
+                block_table_v_tensor=block_table_v_tensor,
+                paged_hnd=paged_hnd,
+                use_pdl=use_pdl,
+            )
+        elif cutlass.const_expr(GATHER):
+            if warp_idx >= GATHER_WARP0:
+                if cutlass.const_expr(use_pdl):
+                    wait_on_dependent_grids()
+                g_lo, g_hi, g_eff_kv, _geq, _gql = _unit_bounds(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, split_idx, seqlen_q, seqlen_kv, tok0)
+                g_kv_head = head_idx if cutlass.const_expr(CFG.PACK_GQA) else head_idx // cutlass.Int32(CFG.QH_PER_KH)
+                g_pages = (g_eff_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
+                g_first = swa_first_page(_geq, g_eff_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
+                ring = Ring(STAGES, kvBufferElems * BPE, TILE_N, CFG.TILE_K, BPE, sKV_raw.data_ptr().toint(), bars.mb_kv_full, bars.mb_kv_empty)
+                gather_k_ahead_of_v(
+                    PagedSource(k_pool, block_table_tensor, g_pages, g_kv_head, PAGE_SIZE, cutlass.const_expr(k_pool.shape[3]), g_first),
+                    PagedSource(v_pool, block_table_v_tensor, g_pages, g_kv_head, PAGE_SIZE, cutlass.const_expr(v_pool.shape[3]), g_first),
+                    ring,
+                    batch_idx,
+                    g_lo,
+                    g_hi - g_lo,
+                    tidx - cutlass.Int32(32 * GATHER_WARP0),
+                    GATHER_WARPS,
+                )
 
     if cutlass.const_expr(final_o_tensor is not None):
         # In-launch reduction.  Every thread of every chunk of this unit's cluster reaches this point on every path: the three roles
