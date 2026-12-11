@@ -3493,7 +3493,8 @@ def _split_points(
         # an unpacked GQA unit shares the stream with its group's other heads, and that sharing is not modeled
         and facts.s_q == 1
         and (facts.d_qk, facts.d_v) == (128, 128)
-        and (facts.bottom_right or not (facts.causal or facts.right_band_widening))
+        # (a right bound reaching the last key binds nothing)
+        and (facts.bottom_right or not (facts.causal or (facts.right_band_widening and (facts.right_bound or 0) < facts.s_kv - 1)))
         and swap_pack_g * facts.h_kv == facts.h_q
         and facts.window_left is None
         and not facts.has_sink
