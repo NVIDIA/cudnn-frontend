@@ -355,7 +355,7 @@ def test_reduction_matches_reference_and_two_launch_bytes(name):
 
 
 @pytest.mark.parametrize(
-    "dtype,users,splits,needed,unpacked_tokens",
+    "dtype,users,splits,needed,unpacked_tokens,shape_kw",
     [
         (torch.bfloat16, 64, (4, 8, 8), 2_000_000, 0, {}),
         (torch.float16, 24, (8,), 250_000, 0, {}),
