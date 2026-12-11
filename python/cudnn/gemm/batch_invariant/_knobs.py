@@ -12,7 +12,7 @@ import functools
 from dataclasses import dataclass
 from typing import Tuple
 
-from ._formats import BLOCK_K, BLOCK_SCALED, B_ELEM_BITS_OF, ELEM_BITS_OF, FP8_BLOCKSCALE_FMTS, MMA_K_OF, MX_MIXED_FMTS, chunk_unit, k_granule
+from ._formats import BLOCK_K, BLOCK_SCALED, B_ELEM_BITS_OF, ELEM_BITS_OF, FP8_BLOCKSCALE_FMTS, MMA_K_OF, MX_MIXED_FMTS, WIDENED_FMTS, chunk_unit, k_granule
 
 K_BLOCK_VALUES = {"mxfp4w8a": (128, 256), "mxfp4w8a_k64": (128, 256)}
 SWAP_K_BLOCK = {"mxfp4w8a_k64": 256}
@@ -52,6 +52,7 @@ CTA_CHUNKS_MAX_TN = {
     "mxfp4w8a": 192,
     "mxfp4w8a_k64": 256,
     "e4m3_bs": 128,
+    "tf32": 256,
 }
 #: The block-scaled instruction fixes MMA M at 128 (1-CTA) / 256 (2-CTA): its scale-factor atom spans 128 rows, so no
 #: 64-row CTA tile exists; tile N below 64 would need sub-tile scale-factor addressing; a scale-factor tile multicasts to
@@ -74,6 +75,8 @@ MAX_TILE_N_CLUSTER_K = {2: 128, 4: 64}
 #: the (cluster_k - 1) fp32 mailbox tiles of the owner CTA fit DENSE_MAILBOX_BYTES of shared memory next to the A/B ring.
 CLUSTER_K_DENSE = (1, 2, 4, 8)
 DENSE_MAILBOX_BYTES = 64 * 1024
+#: The formats of the dense body's in-cluster split.
+CLUSTER_K_DENSE_FMTS = ("bf16",) + WIDENED_FMTS
 #: The decode specialisation (block-scaled body): operands swapped (the kernel computes C^T with the weights as the MMA's
 #: A operand on the 128-row axis and the tokens as B) with one token tile holding every token: the narrow tiles 8 / 16 / 32
 #: on the 1-CTA instruction, or the 64-wide tile on either CTA group. The block-scaled step is symmetric in its operands
@@ -187,17 +190,20 @@ class Knobs:
                 ok = ok and self.cluster_k == 1 and not self.swap_ab and not self.b_reuse and self.tile_n <= CTA_CHUNKS_MAX_TN[in_fmt]
             return ok
         tm_ok = self.tile_m in TILES_M[two]
-        # the decode tiles: N 16 on both CTA groups; N 8 on the 1-CTA kind::f16 instruction only
+        # the decode tiles: N 16 on both CTA groups; N 8 on the 1-CTA kind::f16 / kind::tf32 instruction only
         tn_ok = (32 <= self.tile_n <= 256 and self.tile_n % 32 == 0) or (
-            self.tile_n in TILES_N_DENSE_NARROW and (self.tile_n >= 16 or (not two and in_fmt == "bf16"))
+            self.tile_n in TILES_N_DENSE_NARROW and (self.tile_n >= 16 or (not two and in_fmt in ("bf16",) + WIDENED_FMTS))
         )
         ok = ok and tm_ok and tn_ok and self.cluster_k in CLUSTER_K_DENSE and not self.swap_ab
+        if in_fmt in WIDENED_FMTS:
+            # each CTA widens its own activation tile: the 1-CTA instruction, no multicast cluster
+            ok = ok and not two and (cm, cn) == (1, 1)
         if self.cta_chunks:
             ok = ok and self.tile_n <= CTA_CHUNKS_MAX_TN[in_fmt]  # the running sum fits next to the accumulator stages
         if self.cluster_k > 1:
             ok = (
                 ok
-                and in_fmt == "bf16"
+                and in_fmt in CLUSTER_K_DENSE_FMTS
                 and cm == 1
                 and cn == 1
                 and not two
@@ -254,6 +260,8 @@ def can_implement(
             k_tile = knobs.k_block or 1024 // ELEM_BITS_OF[in_fmt]
             tiles = -(-M // knobs.tile_m) * -(-N // knobs.tile_n)
             return chunks == knobs.cluster_k and K % (k_tile * chunks) == 0 and N % 8 == 0 and Kc % al_in == 0 and tiles <= 65535
+    if in_fmt in WIDENED_FMTS and (b_major != "k" or Kc % 8):
+        return False  # a K-major weight; the BF16 activation's chunk rows are whole 16-byte TMA rows
     if in_fmt in FP8_BLOCKSCALE_FMTS:
         # the block-scale class: a K-major weight (the NT operator), K a whole number of scale blocks (= k-tiles), no split
         # variant, no in-CTA fold; the output is stored directly
@@ -289,7 +297,7 @@ def knob_product(
                     if two and cl[0] % 2:
                         continue
                     # well_formed takes the dense in-cluster split only for bf16 on a 1-CTA, 1x1 cluster
-                    cks = CLUSTER_K if bs else CLUSTER_K_DENSE if in_fmt == "bf16" and not two and cl == (1, 1) else (1,)
+                    cks = CLUSTER_K if bs else CLUSTER_K_DENSE if in_fmt in CLUSTER_K_DENSE_FMTS and not two and cl == (1, 1) else (1,)
                     for raster in RASTERS:
                         for sw in swizzles:
                             for ck in cks:

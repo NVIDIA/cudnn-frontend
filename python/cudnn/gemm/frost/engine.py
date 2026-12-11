@@ -112,10 +112,10 @@ def FrostGemmEngines(ids):
     """The gemm engines the manifest asked for, with the ids it assigned."""
     out = []
     classes = [FrostGemmEngine]
-    if "batch_invariant_gemm" in ids:
-        from ..batch_invariant.engine import BatchInvariantGemmEngine
+    if "batch_invariant_gemm" in ids or "batch_invariant_gemm_tf32" in ids:
+        from ..batch_invariant.engine import BatchInvariantGemmEngine, BatchInvariantTf32GemmEngine
 
-        classes.append(BatchInvariantGemmEngine)
+        classes += [BatchInvariantGemmEngine, BatchInvariantTf32GemmEngine]
     for cls in classes:
         if cls.name in ids:
             engine = cls()

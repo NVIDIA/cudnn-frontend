@@ -7,6 +7,10 @@
 """Numeric formats and operand alignment for batch-invariant GEMM."""
 
 FP8_FMTS = ("e4m3", "e5m2")
+#: BF16 activation against an FP32 weight read as TF32 by the MMA (``kind::tf32``), FP32 sum. The kernel loads the BF16
+#: activation and widens it to FP32 in shared memory (exact: a BF16 value is a TF32 value); the weight is loaded as is and
+#: the MMA ignores its low 13 mantissa bits.
+WIDENED_FMTS = ("tf32",)
 #: The block-scale fp8 class (module docstring): e4m3 elements, fp32 scales per 1x128 block of A and per 128x128 block of B,
 #: the scales applied by the kernel's promotion pass once per K block (no instruction operand).
 FP8_BLOCKSCALE_FMTS = ("e4m3_bs",)
@@ -33,6 +37,7 @@ MMA_K_OF = {
     "mxfp4w8a": 32,
     "mxfp4w8a_k64": 64,
     "e4m3_bs": 32,
+    "tf32": 8,
 }
 ELEM_BITS_OF = {
     "bf16": 16,
@@ -47,10 +52,11 @@ ELEM_BITS_OF = {
     "mxfp4w8a": 8,
     "mxfp4w8a_k64": 8,
     "e4m3_bs": 8,
+    "tf32": 32,  # the MMA operands in shared memory (the activation after widening)
 }
-#: Per-operand element widths: the mixed classes take 8-bit activations (A) against 4-bit weights (B); every other format
-#: is symmetric.
-A_ELEM_BITS_OF = dict(ELEM_BITS_OF)
+#: Per-operand element widths as loaded: the mixed classes take 8-bit activations (A) against 4-bit weights (B), tf32 a 16-bit
+#: activation against a 32-bit weight; every other format is symmetric.
+A_ELEM_BITS_OF = {**ELEM_BITS_OF, "tf32": 16}  # tf32: the activation as loaded, before widening
 B_ELEM_BITS_OF = {**ELEM_BITS_OF, "mxfp4w8a": 4, "mxfp4w8a_k64": 4}
 SF_VEC = {
     "mxfp8": 32,
@@ -92,6 +98,7 @@ MMA_RATE_OF = {
     "mxfp4w8a": 2.0,  # the mixed step runs on the ``kind::mxf8f6f4`` pipeline: the 8-bit kind's rate
     "mxfp4w8a_k64": 2.0,
     "e4m3_bs": 2.0,
+    "tf32": 0.5,
 }
 
 

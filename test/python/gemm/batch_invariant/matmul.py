@@ -7,8 +7,15 @@ import torch
 import cudnn
 from cudnn.engines import is_backend_engine
 
+TF32_NOTES = (cudnn.numerical_note.BATCH_INVARIANT, cudnn.numerical_note.DOWN_CONVERT_INPUTS)
 
-def build_matmul(a, b, bias=None, out_dtype=torch.bfloat16):
+
+def tf32(w):
+    """The value the TF32 MMA reads from an FP32 weight: the low 13 mantissa bits dropped."""
+    return (w.contiguous().view(torch.int32) & ~0x1FFF).view(torch.float32).reshape(w.shape)
+
+
+def build_matmul(a, b, bias=None, out_dtype=torch.bfloat16, notes=(cudnn.numerical_note.BATCH_INVARIANT,)):
     graph = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     x = graph.tensor_like(a)
     w = graph.tensor_like(b)
@@ -20,9 +27,9 @@ def build_matmul(a, b, bias=None, out_dtype=torch.bfloat16):
         inputs[v] = bias
         y = graph.add(a=y, b=v)
     y.set_output(True).set_data_type(cudnn.data_type.FLOAT if out_dtype == torch.float32 else cudnn.data_type.BFLOAT16)
-    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    graph.select_numeric_notes(list(notes))
     graph.build()
-    assert graph.selected_engine.name == "batch_invariant_gemm"
+    assert graph.selected_engine.name == ("batch_invariant_gemm_tf32" if b.dtype == torch.float32 else "batch_invariant_gemm")
     work = torch.empty(graph.get_workspace_size(), dtype=torch.uint8, device=a.device)
 
     def run(out=None):

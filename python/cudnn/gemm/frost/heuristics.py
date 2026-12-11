@@ -49,7 +49,7 @@ def analyze_facts(graph) -> Optional[GemmFacts]:
 def recommend(kind: str, facts: GemmFacts, offered: Dict[str, int]) -> List[PlanConfig]:
     """Ordered, supported plans carrying exact public-replay knobs."""
     if facts.chain is None:
-        return [PlanConfig(offered["batch_invariant_gemm"])] if "batch_invariant_gemm" in offered else []
+        return [PlanConfig(offered[name]) for name in ("batch_invariant_gemm", "batch_invariant_gemm_tf32") if name in offered]
     engine_id = offered.get(ENGINE)
     if engine_id is None:
         return []

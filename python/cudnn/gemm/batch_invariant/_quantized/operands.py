@@ -33,6 +33,7 @@ IN_DT = {
     "mxfp4w8a": cutlass.Float8E4M3FN,  # the mixed classes: the A (activation) operand's dtype; B is e2m1 (blocks/blockscaled_mx_mixed.py)
     "mxfp4w8a_k64": cutlass.Float8E4M3FN,
     "e4m3_bs": cutlass.Float8E4M3FN,  # the block-scale fp8 class: e4m3 elements, fp32 block scales applied by the epilogue (blocks/blockscale_fp8.py)
+    "tf32": cutlass.Float32,  # the MMA operands in shared memory: the FP32 weight, the activation widened from BF16
 }
 OUT_DT = {
     "bf16": cutlass.BFloat16,
@@ -53,6 +54,7 @@ ALIGN = {
     "mxfp4w8a": 32,  # the mixed classes: the 4-bit weight row's alignment, the stricter of the two operands'
     "mxfp4w8a_k64": 32,
     "e4m3_bs": 16,
+    "tf32": 4,
     "f32": 4,
 }  # elements per 16-byte TMA alignment
 
@@ -67,6 +69,10 @@ EPILOGUE_WARPS = (0, 1, 2, 3)
 MMA_WARP = 4
 TMA_WARP = 5
 THREADS = 32 * (len(EPILOGUE_WARPS) + 2)
+#: The widened classes' converter warps (after the TMA warp): they widen each landed BF16 activation stage into the MMA's FP32
+#: stage. One thread per 8 elements of a 32-row slab of the stage.
+CONVERT_WARPS = (6, 7, 8, 9)
+THREADS_WIDENED = THREADS + 32 * len(CONVERT_WARPS)
 BAR_EPILOGUE = 1  # named barrier ids
 BAR_TMEM_ALLOC = 2
 
@@ -90,6 +96,7 @@ class StaticPlan:
         k_blocks: Optional[int] = None,
         acc_stages: Optional[int] = None,
         reserve_smem_bytes: int = 0,
+        stage_extra_bytes: int = 0,
     ):
         """``k_blocks`` overrides the instruction K-steps per smem stage (default ``MMA_K_BLOCKS``: one 128-byte swizzle atom
         of K per row; the grouped MoE kernels take two atoms for bf16) -- the lowering's inner radix, a placement of the same
@@ -107,6 +114,7 @@ class StaticPlan:
         self.extra_smem_bytes = extra_smem_bytes
         self.acc_stages = acc_stages
         self.reserve_smem_bytes = reserve_smem_bytes
+        self.stage_extra_bytes = stage_extra_bytes
         self.a_dtype, self.b_dtype, self.c_dtype, self.c_layout = (
             a_dtype,
             b_dtype,
@@ -172,7 +180,7 @@ class StaticPlan:
         becomes extra C stages. A placement: it moves no arithmetic."""
         a_one = utils.sm100.make_smem_layout_a(self.tiled_mma, self.mma_tiler, self.a_dtype, 1)
         b_one = utils.sm100.make_smem_layout_b(self.tiled_mma, self.mma_tiler, self.b_dtype, 1)
-        ab_bytes = cute.size_in_bytes(self.a_dtype, a_one) + cute.size_in_bytes(self.b_dtype, b_one)
+        ab_bytes = cute.size_in_bytes(self.a_dtype, a_one) + cute.size_in_bytes(self.b_dtype, b_one) + self.stage_extra_bytes
         c_bytes_per_stage = cute.size_in_bytes(self.c_dtype, c_one)
         num_acc = self.acc_stages or NUM_ACC_STAGE
         if self.cta_chunks:
@@ -194,15 +202,19 @@ class TmaSetup:
     """TMA atoms and coordinate tensors for A, B (loads, zero-fill out of bounds) and C (store,
     clipped), plus the transaction byte count of one A+B stage."""
 
-    def __init__(self, st: StaticPlan, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor = None, a_rows: int = 0):
+    def __init__(self, st: StaticPlan, a: cute.Tensor, b: cute.Tensor, c: cute.Tensor = None, a_rows: int = 0, a_landing=None):
         """``c=None``: no TMA store atom (kernels that store from registers). ``a_rows``: an A box of the first ``a_rows`` rows
-        of the tile, unicast (the caller loads it into the head of each A stage)."""
+        of the tile, unicast (the caller loads it into the head of each A stage). ``a_landing``: the widened classes' one-stage
+        layout of the unswizzled BF16 landing stage (rows, K block); A is loaded there, unicast, instead of into the MMA's stage."""
         a_op = utils.sm100.cluster_shape_to_tma_atom_A(st.cluster_shape_mn, st.tiled_mma.thr_id)
         a_one = cute.select(
             st.a_smem_layout_staged,
             mode=list(range(cute.rank(st.a_smem_layout_staged) - 1)),
         )
-        if a_rows:
+        if a_landing is not None:
+            a_one = a_landing
+            self.atom_a, self.tensor_a = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), a, a_one, a_landing.shape)
+        elif a_rows:
             atom = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW128, st.a_dtype)
             assert cute.size(atom, mode=[1]) == st.mma_tiler[2], (st.mma_tiler, "one stage must be one swizzle atom wide")
             a_one = cute.tile_to_shape(atom, (a_rows, st.mma_tiler[2]), (0, 1))
@@ -215,7 +227,8 @@ class TmaSetup:
             mode=list(range(cute.rank(st.b_smem_layout_staged) - 1)),
         )
         self.atom_b, self.tensor_b = cute.nvgpu.make_tiled_tma_atom_B(b_op, b, b_one, st.mma_tiler, st.tiled_mma, st.cluster_layout_vmnk.shape)
-        self.tx_bytes = (cute.size_in_bytes(st.a_dtype, a_one) + cute.size_in_bytes(st.b_dtype, b_one)) * st.atom_thr_size
+        a_dtype = a.element_type if a_landing is not None else st.a_dtype  # the landing stage holds the activation as loaded
+        self.tx_bytes = (cute.size_in_bytes(a_dtype, a_one) + cute.size_in_bytes(st.b_dtype, b_one)) * st.atom_thr_size
         self.atom_c = self.tensor_c = None
         if c is not None:
             epi_smem = cute.select(st.c_smem_layout_staged, mode=[0, 1])

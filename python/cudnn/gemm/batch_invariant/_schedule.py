@@ -12,7 +12,7 @@ from functools import lru_cache
 
 from cudnn._device import device_info, execution_context
 
-from ._formats import FP8_BLOCKSCALE_FMTS, MX_MIXED_FMTS, chunk_unit
+from ._formats import FP8_BLOCKSCALE_FMTS, MX_MIXED_FMTS, WIDENED_FMTS, chunk_unit
 from ._heuristic import PART_TABLE, TOKEN_BOX_ROWS, decode_sane, estimate_cycles
 from ._knobs import CLUSTER_K_DENSE, CLUSTERS, Knobs, can_implement, knob_product
 
@@ -32,6 +32,12 @@ MIXED_SPLIT_MIN_CHUNKS = 8
 # chunk's fp32 chain exceeds CHAIN_MAX_K elements. Decode on such a weight is bound by that chain; on wider weights the in-CTA fold's cost at large M outweighs it
 CHAIN_MAX_K = 2048
 CHAIN_MAX_N = 256
+# tf32 weights: split K into the fewest power-of-two chunks that give TF32_SPLIT_CTAS weight tiles of TF32_SPLIT_TILE_N columns
+# (at most TF32_MAX_CHUNKS chunks). Decode streams an FP32 weight, and one tile per CTA
+# over the whole K leaves most of the part idle below that many tiles.
+TF32_SPLIT_TILE_N = 16
+TF32_SPLIT_CTAS = 128
+TF32_MAX_CHUNKS = 8
 
 
 def chunks_for(N: int, K: int, in_fmt: str = "bf16") -> int:
@@ -39,6 +45,11 @@ def chunks_for(N: int, K: int, in_fmt: str = "bf16") -> int:
     if in_fmt in FP8_BLOCKSCALE_FMTS:
         return 1  # the block-scale class has no split variant: its block fold already partitions K
     step = chunk_unit(in_fmt)  # the format's MMA step; for the block-scaled classes also a whole scale-factor atom column
+    if in_fmt in WIDENED_FMTS:
+        C = 1
+        while -(-N // TF32_SPLIT_TILE_N) * C < TF32_SPLIT_CTAS and C * 2 <= TF32_MAX_CHUNKS and K % (step * C * 2) == 0 and K // (C * 2) >= SPLIT_MIN_KC:
+            C *= 2
+        return C
     if N <= 0 or -(-N // 32) >= SPLIT_MIN_CTAS:
         return 1
     budget = K // (16 * N)
@@ -136,7 +147,7 @@ def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity):
         guarded = wide or guarded
 
     # min preserves enumeration order for ties, including the order of raster and swizzle choices.
-    partials = fmt == "bf16" and n <= CHAIN_MAX_N
+    partials = (fmt == "bf16" and n <= CHAIN_MAX_N) or fmt in WIDENED_FMTS
     return min(guarded or candidates, key=lambda knobs: estimate_cycles(knobs, m, n, k, chunks, fmt, part, sm_count, capacity, l2, partials))
 
 

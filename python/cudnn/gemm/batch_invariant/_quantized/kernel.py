@@ -21,6 +21,7 @@ from cutlass.tensor_utils import LayoutEnum
 
 from cudnn.frost.tile_dsl.barrier import named_barrier_sync_unaligned
 
+from .._formats import WIDENED_FMTS
 from .._knobs import Knobs
 from .arithmetic import CuteF32, EpilogueChain, MainloopBlock
 from .epilogue import cluster_epilogue_loop, epilogue_loop
@@ -28,17 +29,20 @@ from .mainloop import mma_loop
 from .operands import (
     ACC_DTYPE,
     BAR_TMEM_ALLOC,
+    CONVERT_WARPS,
     EPILOGUE_WARPS,
     IN_DT,
     MMA_WARP,
     OUT_DT,
     THREADS,
+    THREADS_WIDENED,
     TMA_WARP,
     StaticPlan,
     TmaSetup,
 )
 from .producer import tma_producer_loop
 from .scheduler import SchedParams, TileScheduler, build_grid
+from .widen import widen_loop
 
 
 class BlockGemm:
@@ -61,8 +65,12 @@ class BlockGemm:
         self.a_box_rows = a_box_rows
         if a_box_rows:
             assert a_box_rows % 8 == 0 and a_box_rows < knobs.tile_m, (a_box_rows, knobs)
-            assert not knobs.use_2cta_instrs and knobs.cluster_shape_mn[0] == 1 and knobs.cluster_k == 1, knobs
+            assert not knobs.use_2cta_instrs and knobs.cluster_shape_mn[0] == 1 and (knobs.cluster_k == 1 or in_fmt in WIDENED_FMTS), knobs
         self.in_fmt = in_fmt
+        # the widened classes: A arrives as BF16 in a landing ring (the first a_box_rows rows, else the whole tile) and the
+        # converter warps widen it into the MMA's FP32 stage
+        self.widened = in_fmt in WIDENED_FMTS
+        self.landing_rows = (a_box_rows or knobs.tile_m) if self.widened else 0
         assert not cta_chunks or knobs.cta_chunks, knobs
         self.cta_chunks = cta_chunks
         self.cluster_shape_mn = knobs.cluster_shape_mn
@@ -95,11 +103,19 @@ class BlockGemm:
         b_scale,
         bias,
     ):
-        if cutlass.const_expr(a.element_type != b.element_type):
+        landing = None
+        if cutlass.const_expr(self.widened):
+            if cutlass.const_expr(a.element_type is not cutlass.BFloat16 or b.element_type is not IN_DT[self.in_fmt]):
+                raise TypeError(f"the widened class takes a BF16 A and an FP32 B: {a.element_type}, {b.element_type}")
+            bk = 1024 // 32  # one 128-byte swizzle atom of FP32 per stage row
+            landing = cute.make_layout((self.landing_rows, bk), stride=(bk, 1))
+            # the landing stage and the widened ring's barrier pair, per stage
+            extra = cute.size_in_bytes(cutlass.BFloat16, landing) + 16
+        elif cutlass.const_expr(a.element_type != b.element_type):
             raise TypeError(f"A and B must have one type: {a.element_type} != {b.element_type}")
         st = StaticPlan(
             self.knobs,
-            a.element_type,
+            IN_DT[self.in_fmt] if self.widened else a.element_type,
             b.element_type,
             c.element_type,
             LayoutEnum.from_tensor(a).mma_major_mode(),
@@ -107,16 +123,21 @@ class BlockGemm:
             LayoutEnum.from_tensor(c),
             cta_chunks=self.cta_chunks,
             in_fmt=self.in_fmt,
+            **({"stage_extra_bytes": extra} if self.widened else {}),
         )
         self.st = st
         assert OUT_DT[self.out_fmt] is c.element_type, (self.out_fmt, c.element_type)
-        assert a.element_type is IN_DT[self.in_fmt], (self.in_fmt, a.element_type)
+        assert self.widened or a.element_type is IN_DT[self.in_fmt], (self.in_fmt, a.element_type)
         # the generator's mainloop block for this format: its lowering is what mma_loop executes, and one smem stage holds
         # exactly one block of it
         self.block = MainloopBlock(self.in_fmt)
         self.lowering = self.block.lowering()
         assert st.mma_tiler[2] == self.block.k_block, (st.mma_tiler, self.block.k_block)
-        tma = TmaSetup(st, a, b, c, a_rows=self.a_box_rows)
+        if cutlass.const_expr(self.widened):
+            assert st.mma_tiler[2] == bk and cute.cosize(cute.select(st.a_smem_layout_staged.outer, mode=[0, 1, 2])) == st.mma_tiler[0] * bk, st.mma_tiler
+            tma = TmaSetup(st, a, b, c, a_landing=landing)
+        else:
+            tma = TmaSetup(st, a, b, c, a_rows=self.a_box_rows)
         self.num_tma_load_bytes = tma.tx_bytes
         params, grid = build_grid(st, c, max_active_clusters)
         cluster = (*self.cluster_shape_mn, 1)
@@ -146,7 +167,7 @@ class BlockGemm:
             n_chunks,
         ).launch(
             grid=grid,
-            block=[THREADS, 1, 1],
+            block=[THREADS_WIDENED if self.widened else THREADS, 1, 1],
             cluster=cluster,
             stream=stream,
             use_pdl=self.enable_pdl,
@@ -194,7 +215,20 @@ class BlockGemm:
         # --- scaffolding: barriers, pipelines, TMEM allocator; the in-cluster split adds its mailbox
         C = st.cluster_k
         smem = cutlass.memory.SmemAllocator()
-        if cutlass.const_expr(C > 1):
+        if cutlass.const_expr(C > 1 and self.widened):
+
+            @cute.struct
+            class SharedStorageClusterWidened:
+                ab_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
+                acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_acc_stage * 2]
+                tmem_dealloc_mbar: cutlass.Int64
+                tmem_holding_buf: cutlass.Int32
+                reduce_mbar: cute.struct.MemRange[cutlass.Int64, st.num_subtiles]
+                reduce_mailbox: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, st.mailbox_elems], 16]
+                a32_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
+
+            storage = smem.allocate(SharedStorageClusterWidened)
+        elif cutlass.const_expr(C > 1):
 
             @cute.struct
             class SharedStorageCluster:
@@ -206,6 +240,17 @@ class BlockGemm:
                 reduce_mailbox: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, st.mailbox_elems], 16]
 
             storage = smem.allocate(SharedStorageCluster)
+        elif cutlass.const_expr(self.widened):
+
+            @cute.struct
+            class SharedStorageWidened:
+                ab_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
+                acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_acc_stage * 2]
+                tmem_dealloc_mbar: cutlass.Int64
+                tmem_holding_buf: cutlass.Int32
+                a32_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
+
+            storage = smem.allocate(SharedStorageWidened)
         else:
 
             @cute.struct
@@ -228,7 +273,7 @@ class BlockGemm:
                     for s in cutlass.range_constexpr(st.num_subtiles):
                         cute.arch.mbarrier_init(reduce_mbar + s, 1)
             sync_shape = (C, 1)
-        ab_producer, ab_consumer = pipeline.PipelineTmaUmma.create(
+        ab_pipeline = pipeline.PipelineTmaUmma.create(
             barrier_storage=storage.ab_full_mbar_ptr.data_ptr(),
             num_stages=st.num_ab_stage,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
@@ -237,7 +282,20 @@ class BlockGemm:
             cta_layout_vmnk=cluster_layout_vmnk,
             enable_multicast_signaling=True,
             defer_sync=True,
-        ).make_participants()
+        )
+        ab_producer, ab_consumer = ab_pipeline.make_participants()
+        ab_observer = a32_producer = a32_consumer = None
+        if cutlass.const_expr(self.widened):
+            # the converter observes the TMA ring (it never releases it) and produces the widened ring the MMA consumes
+            ab_observer = ab_pipeline.make_consumer()
+            a32_producer, a32_consumer = pipeline.PipelineAsyncUmma.create(
+                barrier_storage=storage.a32_mbar_ptr.data_ptr(),
+                num_stages=st.num_ab_stage,
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(CONVERT_WARPS)),
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+                cta_layout_vmnk=cluster_layout_vmnk,
+                defer_sync=True,
+            ).make_participants()
         acc_pipeline = pipeline.PipelineUmmaAsync.create(
             barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
             num_stages=st.num_acc_stage,
@@ -310,7 +368,19 @@ class BlockGemm:
             cute.group_modes(sA, 0, 3),
             cute.group_modes(tCgA, 0, 3),
         )
-        if cutlass.const_expr(self.a_box_rows > 0):
+        sLand = None
+        if cutlass.const_expr(self.widened):
+            # the BF16 landing ring: unswizzled (rows, bk) stages, unicast
+            r, bk = self.landing_rows, st.mma_tiler[2]
+            sLand = smem.allocate_tensor(
+                element_type=cutlass.BFloat16,
+                layout=cute.make_layout((r, bk, st.num_ab_stage), stride=(bk, 1, r * bk)),
+                byte_alignment=128,
+            )
+            gA_land = cute.local_tile(mA_mkl, (r, bk), (None, None, None))
+            tAsA, tAgA = cpasync.tma_partition(tma_atom_a, 0, cute.make_layout(1), cute.group_modes(sLand, 0, 2), cute.group_modes(gA_land, 0, 2))
+            a_full_mcast_mask = None
+        elif cutlass.const_expr(self.a_box_rows > 0):
             # the first a_box_rows rows of each stage: whole 8-row swizzle atoms, so the stage's own swizzle applies unchanged;
             # each CTA loads its own (a few KiB), so A is not multicast
             r, bk = self.a_box_rows, st.mma_tiler[2]
@@ -384,7 +454,23 @@ class BlockGemm:
                 tCtAcc_base,
                 chunks=chunk_count,
                 cc=cc,
+                a_consumer=a32_consumer,
             )
+        if cutlass.const_expr(self.widened):
+            if warp_idx >= CONVERT_WARPS[0]:
+                widen_loop(
+                    k_tile_cnt,
+                    tile_sched,
+                    ab_observer,
+                    a32_producer,
+                    sLand,
+                    sA,
+                    self.landing_rows,
+                    st.mma_tiler[0],
+                    st.mma_tiler[2],
+                    tidx - 32 * CONVERT_WARPS[0],
+                    chunks=chunk_count,
+                )
         sC = smem.allocate_tensor(
             element_type=st.c_dtype,
             layout=c_smem_layout_staged.outer,
