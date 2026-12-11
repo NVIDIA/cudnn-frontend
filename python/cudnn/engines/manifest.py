@@ -347,6 +347,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm90_f16_three_wg": EngineSlot(40),
             "sdpa_fwd_sm90_d128_multi_q": EngineSlot(41),
             "sdpa_fwd_sm90_d192x128_multi_q": EngineSlot(79),
+            # Per-tensor FP8 Q/K/V on the D128 multi-Q body (dense uniform lengths).
+            "sdpa_fwd_sm90_d128_fp8": EngineSlot(82),
             "sdpa_fwd_prefill_sm120_mxfp8": EngineSlot(18),
             "sdpa_fwd_sm100_d256_lookahead": EngineSlot(19),
             "sdpa_fwd_sm100_d256_swap_ab": EngineSlot(20),
@@ -405,6 +407,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm107_bi": EngineSlot(77, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm100_bi_quad": EngineSlot(78, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
             "sdpa_fwd_sm120_bi": EngineSlot(80, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm100_bi_multi_q": EngineSlot(83, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         heuristics=("cudnn.sdpa.fwd.heuristics", "propose"),

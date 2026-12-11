@@ -737,6 +737,13 @@ class TemplateParams:
     kv_scale_th: bool = False
     # NVFP4 K/V (dtype_kv DTYPE_KV_NVFP4) over paged K/V at D128: V's block scales in the 4-token swizzle. Appended.
     v_sf_swizzled: bool = False
+    # O dtype of an FP8 graph (dtype_qkv DTYPE_E4M3 / DTYPE_E5M2): DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16 or DTYPE_FP16. -1
+    # keeps O in dtype_qkv. Appended.
+    dtype_o: int = -1
+    # Keys per KV tile of an FP8 graph, 128 or 256; 0 keeps the geometry's tile. Appended.
+    kv_tile: int = 0
+    # An FP8 graph that declares Amax_O. Appended.
+    has_amax: bool = False
 
 
 # The measured whole-group band: MTP graphs (declared S_q 2-16, a THD envelope included) with equal Q/K and V head dims,
@@ -901,8 +908,24 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError(f"{name} has no score outputs; the three-warpgroup body serves them")
         if params.split_kv != 1 or params.page_size or params.has_bias or params.has_sink or params.batch_invariant or params.pack_gqa:
             raise ValueError(f"{name} score outputs are served on unsplit, unpaged, unpacked plans without bias, sink or the batch-invariant class")
-    if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
+    if params.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2) and flavor == D128_FLAVOR:
+        # An FP8 graph: the multi-Q D128 body, dense, one tile per CTA.
+        if params.batch_invariant or params.has_bias or params.dtype_kv != -1 or params.persistent:
+            raise ValueError(f"{name} FP8 Q/K/V runs the D128 multi-Q body, one tile per CTA, without bias, low-bit K/V or the batch-invariant class")
+        if params.thd_varlen or params.seq_q_lens_present or params.seq_kv_lens_present or params.page_size:
+            raise ValueError(f"{name} FP8 Q/K/V serves dense uniform lengths")
+        if params.split_kv != 1 or params.has_sink or params.pack_gqa or params.causal_claim or params.causal_walk:
+            raise ValueError(f"{name} FP8 Q/K/V has no split, sink, packed GQA or causal claim / walk")
+        if params.dtype_o not in (-1, DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16):
+            raise ValueError(f"{name} FP8 O dtype must be E4M3, E5M2, BF16 or FP16")
+        if params.kv_tile not in (0, 128, 256):
+            raise ValueError(f"{name} FP8 kv_tile is 128 or 256")
+    elif params.kv_tile or params.has_amax:
+        raise ValueError(f"{name} kv_tile and has_amax are FP8 Q/K/V settings")
+    elif params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         raise ValueError(f"{name} requires uniform FP16 or BF16 Q/K/V/O")
+    elif params.dtype_o != -1:
+        raise ValueError(f"{name} dtype_o names the O of an FP8 graph")
     if params.dtype_kv not in (-1, DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4):
         raise ValueError(f"{name} dtype_kv must be -1 (Q/K/V dtype), DTYPE_E4M3, DTYPE_E5M2 or DTYPE_KV_NVFP4")
     if params.v_sf_swizzled and not (params.dtype_kv == DTYPE_KV_NVFP4 and params.page_size > 0):

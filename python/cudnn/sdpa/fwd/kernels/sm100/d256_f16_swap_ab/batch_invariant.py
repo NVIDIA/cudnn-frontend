@@ -118,31 +118,41 @@ class Geometry(D256Geometry):
         return TemplateParamsDecode(**values)
 
 
+def pdl_launch(facts) -> bool:
+    """Whether the placement launches its attention and ordered fixup with PDL. A split sink folds in the combine entries that
+    carry no PDL form (api_dsl declines that pair), so a sink plan launches plain."""
+    from cudnn.frost.pdl import graph_pdl_default
+
+    return graph_pdl_default() and not facts.has_sink
+
+
+def pdl_early_release(facts, knobs) -> bool:
+    """Whether the PDL release follows the prologue instead of grid exit: the grid fits one wave. ``knobs.split_kv`` is the
+    resolved chunk count (as ``lower`` sets it). One CTA per (batch, head unit, chunk); under an execute-time shape override
+    the dense binder caps a split launch at the declared B and S_q (heads are fixed), so the build-time grid bounds it, while
+    an unsplit plan may rebind B past it and keeps the grid-exit release."""
+    split = knobs.split_kv or 1
+    ctas = facts.b * (facts.h_kv if knobs.pack_gqa else facts.h_q) * split
+    bounded = not facts.shape_overrides or split > 1
+    return pdl_launch(facts) and bounded and ctas <= (facts.device_sm_count or 0)
+
+
 def lower(spec, facts, knobs, *, lower_impl, knob_type):
     knobs = knobs or knob_type()
     knobs = replace(knobs, sched_policy=0, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
     head_dim = 256 if facts.d_qk == 256 else 128
     # Eight live columns whenever the rows fit them, so those plans keep the eight-column cubin.
     live_columns = 8 if _live_rows(facts, knobs) <= 8 else LIVE_COLUMNS
-    from cudnn.frost.pdl import graph_pdl_default
-
-    # PDL on both launches lets a decode step start under the previous call's fixup. A split sink folds in the combine
-    # entries that carry no PDL form (api_dsl declines that pair), so a sink plan launches plain.
-    use_pdl = graph_pdl_default() and not facts.has_sink
-    # One CTA per (batch, head unit, chunk): a unit is a KV head's packed group or one Q head (<= 16 live rows either way).
-    # An execute-time shape override can rebind B past the build-time grid, so such a plan keeps the grid-exit release.
-    ctas = facts.b * (facts.h_kv if knobs.pack_gqa else facts.h_q) * knobs.split_kv
     # The persistent walk keeps the grid-exit release: an early fixup parks its CTAs on the walk's resident slots.
     persist_ctas = PERSIST_CTAS_PER_SM * facts.device_sm_count if knobs.kv_chunk_split == 2 else 0
-    early = use_pdl and not persist_ctas and not facts.shape_overrides and ctas <= (facts.device_sm_count or 0)
     geometry = Geometry(
         SWAP_AB,
         QUERY_TILE,
         head_dim=head_dim,
         live_columns=live_columns,
         early_q=True,
-        use_pdl=use_pdl,
-        pdl_early_release=early,
+        use_pdl=pdl_launch(facts),
+        pdl_early_release=not persist_ctas and pdl_early_release(facts, knobs),
         persist_ctas=persist_ctas,
     )
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)
