@@ -884,10 +884,10 @@ for replay, batch-invariance, and stress-test results.
   holds no state between thread blocks. No backward entry point exists.
 - DSA sparse attention backward and sparse indexer backward: set
   `deterministic=True`. Sparse attention backward requires unique active
-  indices per query, except in SM100/SM103 plans that store dKV in
-  conflict-rank storage, which accept duplicate indices: BF16 H128 two-CTA
-  plans and generic plans for which `deterministic_dkv_mode` selects records
-  or the chain relay.
+  indices per query, except in SM90 plans without `cli_target` and in
+  SM100/SM103 plans that store dKV in conflict-rank storage, which accept
+  duplicate indices: BF16 H128 two-CTA plans and generic plans for which
+  `deterministic_dkv_mode` selects records or the chain relay.
   With 32 heads on SM90, sparse indexer backward reproduces BF16 and FP32 dK
   for a fixed batch layout. Reordering query rows can change which dK plane
   accumulates each row. See the [Hopper replay tests](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#hopper-compact-h32-sparse-indexer-backward).
@@ -902,8 +902,8 @@ for replay, batch-invariance, and stress-test results.
   cooperative launch with at most one CTA per SM; smaller SM90 devices use
   additional ordered power-of-two phases. Cross-wave dKV remains batch
   dependent, so the SM90 BF16 status stays **Replay only**.
-  Duplicate active indices within one query remain outside the SM90
-  deterministic contract. FP16 and other SM90 head-count/dimension combinations
+  Duplicate active indices within one query are supported except with
+  `cli_target`. FP16 and other SM90 head-count/dimension combinations
   are unverified for this new records path.
 - On SM100/SM103, `deterministic_dkv_mode` selects the sparse attention
   backward dKV storage: `'records'` (default; conflict-rank storage where it

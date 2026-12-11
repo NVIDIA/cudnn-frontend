@@ -105,8 +105,9 @@ def flash_attn_bwd_sm90_workspace_size(
     deterministic: bool = False,
     deterministic_relay_cluster_size: int = SM90_DEFAULT_DETERMINISTIC_RELAY_CLUSTER_SIZE,
     deterministic_dkv_mode: str = "shards",
+    max_topk: int = 0,
 ) -> int:
-    """Caller scratch for SM90 stats and ordinary, conflict-rank, or relayed FP32 dKV planes."""
+    """Caller scratch for SM90 stats, FP32 dKV planes and, when deterministic, each query's sorted top-k rows."""
     seqlen_q_rounded, seqlen_k_rounded, head_dim_rounded = _workspace_extents(total_s_q, total_s_kv, head_dim)
     stats_bytes = ws_align(seqlen_q_rounded * int(num_heads) * torch.float32.itemsize)
     if deterministic:
@@ -119,9 +120,11 @@ def flash_attn_bwd_sm90_workspace_size(
             conflict_rank=deterministic_dkv_mode == "records",
         )
         dkv_elems = num_dkv_planes * physical_plane_elems
+        sorted_rows_bytes = ws_align(int(total_s_q) * int(max_topk) * torch.int32.itemsize)
     else:
         dkv_elems = seqlen_k_rounded * head_dim_rounded
-    return 2 * stats_bytes + ws_align(dkv_elems * torch.float32.itemsize)
+        sorted_rows_bytes = 0
+    return 2 * stats_bytes + ws_align(dkv_elems * torch.float32.itemsize) + sorted_rows_bytes
 
 
 def flash_attn_bwd_sm90(
@@ -300,6 +303,7 @@ def flash_attn_bwd_sm90(
             deterministic=deterministic,
             deterministic_relay_cluster_size=deterministic_relay_cluster_size,
             deterministic_dkv_mode=deterministic_dkv_mode,
+            max_topk=topk_idxs.shape[1],
         ),
         _WORKSPACE_OWNER,
     )
@@ -308,6 +312,10 @@ def flash_attn_bwd_sm90(
     dpsum = carver.take(seqlen_q_rounded * num_head, torch.float32).view(1, seqlen_q_rounded, num_head)
     lse_log2 = carver.take(seqlen_q_rounded * num_head, torch.float32).view(1, seqlen_q_rounded, num_head)
     dkv_accum = carver.take(num_dkv_shards * physical_plane_elems, torch.float32).view(1, num_dkv_shards, physical_plane_elems)
+    # Deterministic dKV ranks writers by query order, so every CTA walks its rows in ascending KV order: a writer then
+    # waits only for nearby rows of lower-ranked queries. CLI targets are written per original slot and keep slot order.
+    sort_rows = deterministic and cli_target is None
+    sorted_topk4 = carver.take(total_S_q * topk_idxs.shape[1], torch.int32).view(1, total_S_q, topk_idxs.shape[1]) if sort_rows else None
     # Validate workspace/indexing and carve every scratch view before modifying
     # caller outputs. Empty rows and unused target slots are not written below.
     if cli_target is not None:
@@ -424,6 +432,7 @@ def flash_attn_bwd_sm90(
             max_topk,
             num_head_tiles,
             head_dim_rounded,
+            sort_rows,
         )
         if compile_key_relay_masks not in flash_attn_bwd_sm90.compile_cache_relay_masks:
             dkv_accum_tensor = to_cute_tensor(dkv_accum, fully_dynamic=True)
@@ -435,12 +444,14 @@ def flash_attn_bwd_sm90(
                 num_head_tiles=num_head_tiles,
                 padded_head_dim=head_dim_rounded,
                 conflict_rank=conflict_rank,
+                sorted_topk=max_topk if sort_rows else 0,
             )
             flash_attn_bwd_sm90.compile_cache_relay_masks[compile_key_relay_masks] = cute.compile(
                 relay_masks,
                 dkv_accum_tensor,
                 topk_idxs_tensor,
                 topk_length_tensor,
+                to_cute_tensor(sorted_topk4) if sort_rows else None,
                 cutlass.Int32(0),
                 cutlass.Int32(0),
                 cutlass.Int32(0),
@@ -451,11 +462,14 @@ def flash_attn_bwd_sm90(
             dkv_accum,
             topk4,
             tlen4,
+            sorted_topk4,
             num_relay_waves,
             total_S_kv,
             seqlen_k_rounded,
             current_stream,
         )
+        if sort_rows:
+            topk4 = sorted_topk4
 
     compile_key = _Sm90MainCompileKey(
         dtype,
