@@ -13019,6 +13019,75 @@ cd test/python
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py   # 2 passed
 ```
 
+### Canonical GLU and dGLU activation parity on B300 - 2026-12-09
+
+Slurm runs used one NVIDIA B300 SXM6 AC (SM103) per compiler lane, with
+driver 580.126.09, cuDNN 9.24.0, PyTorch 2.14.1+cu132, and CuTe DSL 4.8.0.
+The source was `8ca040496` plus the working-tree changes. `PYTHONPATH` selected
+the workspace `cudnn-frontend/python` ahead of the installed frontend. The CUDA
+versions below identify the DSL compiler, not the PyTorch runtime.
+
+From `test/python`, full CUDA 13.4 compiler selection:
+
+```sh
+for suite in glu_branch_layout dglu_gate_then_up dglu_bf16_determinism dglu_activation; do
+  python -m pytest -m "L0 or L1" -q -ra "gemm/cutedsl/test_grouped_gemm_${suite}.py"
+done
+```
+
+Focused CUDA 12.9 compiler selection (DSL cache disabled):
+
+```sh
+export CUTE_DSL_NO_CACHE=1
+for suite in glu_branch_layout dglu_gate_then_up dglu_bf16_determinism dglu_activation; do
+  python -m pytest -m L0 -q -ra "gemm/cutedsl/test_grouped_gemm_${suite}.py" \
+    -k "parameterized_activations or activations or dsituglu or deterministic_dprob_overlap"
+done
+```
+
+On both compiler lanes:
+
+```sh
+python -m pytest -m "L0 or L1" -q -ra \
+  gemm/cutedsl/test_grouped_gemm_wrapper_memo.py \
+  gemm/cutedsl/test_grouped_gemm_cpp_launcher.py -k "glu_bf16 or dglu_bf16"
+```
+
+CUDA 13.4 (full, Slurm job 2098698, JAX 0.9.1 enabled): **369 passed,
+0 failed, 21 skipped**. Slurm allocation time: 13m54s.
+
+- Forward branch layout: 206 passed, 21 skipped (519.04 s). The skips are
+  Rubin-only UE5M3 and admission-contract cases.
+- Backward gate-then-up: 58 passed (123.36 s).
+- Backward BF16 determinism: 25 passed (60.26 s).
+- Backward activation: 69 passed (60.18 s).
+- BF16 wrapper memo and C++ launcher: 11 passed, 45 deselected (13.93 s).
+
+CUDA 12.9 (focused, Slurm job 2098745): **46 passed, 0 failed, 0 skipped**.
+Slurm allocation time: 2m42s.
+
+- Forward branch layout: 10 passed, 217 deselected (32.14 s).
+- Backward gate-then-up: 15 passed, 43 deselected (42.36 s).
+- Backward BF16 determinism: 7 passed, 18 deselected (17.20 s).
+- Backward activation: 3 passed, 66 deselected (5.55 s).
+- BF16 wrapper memo and C++ launcher: 11 passed, 45 deselected (14.39 s).
+
+Both outer Slurm steps reported exit code 1 after all pytest summaries
+printed. On the instrumented CUDA 12.9 rerun, each pytest process and the
+aggregate test command returned 0 before that Slurm exit.
+
+The forward activation tests check replay and `interleaved_32` parity, not
+batch invariance, for `geglu` (including clamped SwiGLU) and `situglu` on
+Torch BF16, MXFP8, and NVFP4. The backward BF16 tests check bitwise D and
+deterministic dprob under replay, expert reordering, duplication, and neighbor
+changes with both default and custom SiTU β, and check the optional
+activation output numerically. The new overlap test verifies rejection
+before either caller-owned buffer changes. Block-scaled dGeGLU and
+dSiTU-GLU tests check replay of live payloads, scales, dprob, and amax at
+single-N-tile configurations, not general batch invariance. Atomic dbias
+is checked numerically only. No golden bytes changed; SM100 and SM107 were
+not qualified by these runs.
+
 ### SM107 canonical dGLU optional column outputs - 2026-12-03
 
 Rebasing onto `556667643` retains optional MXFP8 D_col/SFD_col generation
