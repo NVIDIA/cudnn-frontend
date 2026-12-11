@@ -401,6 +401,18 @@ for the new values; FP64 tolerance over the descaled K / V), `test_fp8_kv_descal
 refusal cases. On 2026-12-05 these and the existing every-plan, FP8 K/V, warm-stress and D128 phase selections passed on a
 cc 10.0 part (68 SMs, PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0): **34 passed**. SM103 unverified.
 
+Per-tensor FP8 K/V at D256 (engine 20574: E4M3 / E5M2 K/V with FP16 / BF16 Q and O under dense or padded Q, unpacked; THD
+Q declined) is covered by `test_phases_agree_fp8_kv` and `test_phases_agree_fp8_kv_with_sink_and_window` at D256 (the
+phase matrix against the dense prefill rows, plus the half rows over the widened K/V), `test_fp8_kv_unit_descales_keep_the_bits`
+and `test_fp8_kv_descales_phases_plans_and_rebind` at D256 (FP64 tolerance over the descaled K / V),
+`test_fp8_kv_raw_slots_under_warm_stress[256]`, `test_fp8_kv_d256_declines_thd_queries`, and the golden leg
+`test_d256_multi_chunk_decode_golden[bf16-e4m3_kv]`, which has no recorded golden yet. On 2026-12-10 the BI suite at L0 + L1
+passed on a cc 10.0 part (148 SMs, PyTorch 2.13.0+cu130, cuDNN 9.28.1, CuTe DSL 4.8.1): **185 passed, 24 skipped** (other
+architectures' members, the non-invariant D256 low-bit leg, and the three D256 goldens unrecorded for this runtime). Warm stress of the D256 raw slab saw 0 wrong of 3000 warm and 3000 poisoned launches and
+its control failed 200 of 200; at one thread block per SM, below the control's geometry, the zero bounds little. The half
+lookahead cubins (38 renderings: batch-invariant and 20519, dense / THD / paged / PackGQA / gated / bias / kv_mask) are
+byte-identical to the previous kernel's on sm_100a and sm_107a. SM103 unverified.
+
 With pages of 1, 2 and 4 keys on engine 20573 (the gather stage), `test_small_pages_keep_the_page16_rows` (decode and
 multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay, raw bytes equal to page 16) passed on a B200
 (9 passed), and the BI suite with the D128 / D256 decode and live-columns suites passed on a B300 SXM6 AC (driver

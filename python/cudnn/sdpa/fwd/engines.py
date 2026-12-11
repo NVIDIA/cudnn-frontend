@@ -3955,6 +3955,10 @@ def _sm100_d256_specs():
         bias=False,  # the class's fold carries neither the bias nor the per-key kv_mask
         kv_mask=False,
         batch_invariant=True,
+        # Per-tensor FP8 K/V, widened exactly into the half ring by the TMA-LDG warp, with per-tensor descales; dense or
+        # padded Q without packing (the mixed D256 rule above).
+        mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
+        kv_descales=frozenset({"tensor"}),
     )
     return (
         EngineSpec(
