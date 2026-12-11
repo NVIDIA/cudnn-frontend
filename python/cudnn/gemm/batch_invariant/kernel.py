@@ -9,7 +9,7 @@
 
 The FP32 output is the value the BF16 output rounds: the same schedule and fold, with the final conversion omitted.
 
-The ``tf32`` class takes an FP32 weight that the MMA reads as TF32 (``kind::tf32``, K8 steps, the low 13 mantissa bits ignored)
+The ``tf32`` class takes an FP32 weight that the MMA reads as TF32 (``kind::tf32``, K8 steps, each operand rounded to TF32 to nearest even)
 against an FP32 activation, or a BF16 one widened exactly: by converter warps in shared memory, or by a cast kernel into the
 workspace first (``_schedule.widen_in_kernel`` places it; both give the same bits). FP32 accumulate, the
 same fixed K chunking and fold order as the other classes, FP32 or BF16 output."""

@@ -20,7 +20,7 @@ MX_FMTS = MXFP8_FMTS + MXFP4_FMTS + MX_MIXED_FMTS  # the UE8M0 formats
 FP4_FMTS = NVFP4_FMTS + MXFP4_FMTS
 BLOCK_SCALED = frozenset(MX_FMTS + NVFP4_FMTS)  # formats whose step takes scale-factor operands (the leaf carries them)
 ALPHA_GIVEN = frozenset(FP4_FMTS + MX_MIXED_FMTS)  # formats whose chain scalar is the caller's alpha, not the product of two per-tensor scales
-#: The TF32 class: FP32 operands read as TF32 by ``kind::tf32`` (the low 13 mantissa bits ignored), FP32 accumulate.
+#: The TF32 class: FP32 operands read as TF32 by ``kind::tf32`` (each rounded to TF32, to nearest even), FP32 accumulate.
 TF32_FMTS = ("tf32",)
 MMA_K_OF = {
     "bf16": 16,

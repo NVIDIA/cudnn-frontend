@@ -84,7 +84,7 @@ def _match(graph) -> _Matmul | ScaledMatmul:
             raise NotImplementedError("batch_invariant_gemm requires a contiguous bias vector broadcast over rows")
         out = add.outputs["OUT_0"]
 
-    # FP32 weight: the TF32 class (the MMA ignores the low 13 mantissa bits); the activation is BF16 (widened exactly) or FP32
+    # FP32 weight: the TF32 class (the MMA rounds it to TF32, to nearest even); the activation is BF16 (widened exactly) or FP32
     in_fmt = "tf32" if b.get_data_type() == data_type.FLOAT else "bf16"
     if in_fmt == "tf32":
         if b_major_of(b, n, k) != "k":
