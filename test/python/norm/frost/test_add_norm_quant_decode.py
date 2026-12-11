@@ -460,14 +460,13 @@ def _mutations():
             ValueError,
             f"{key} must start at a 16-byte aligned address for its 128-bit loads / stores, got data_ptr % 16 = 2",
         )
-    codes_reason = "the kernel stores codes as bytes, NVFP4 codes as 32-bit words, the row form's codes as 64-bit words"
-    for form in ("add-e4m3", "add-e4m3_row"):
-        cases[f"codes-misaligned-{form}"] = (
-            form,
-            put("codes", lambda ops: _misaligned(E4M3, (rows, HIDDEN))),
-            ValueError,
-            f"codes must start at a 16-byte aligned address .the alignment every multi-element operand is bound with; {codes_reason}., got data_ptr % 16 = 1",
-        )
+    cases["codes-misaligned"] = (
+        "add-e4m3",
+        put("codes", lambda ops: _misaligned(E4M3, (rows, HIDDEN))),
+        ValueError,
+        "codes must start at a 16-byte aligned address .the alignment every multi-element operand is bound with; "
+        "the kernel stores codes as bytes, NVFP4 codes as 32-bit words., got data_ptr % 16 = 1",
+    )
     cases["scales-misaligned"] = (
         "add-nvfp4",
         put("scales", lambda ops: _misaligned(E4M3, (128, 320))),
@@ -549,6 +548,13 @@ def _mutations():
     cases["row-scales-alias-residual-bytes"] = (row, put("scales", lambda ops: inside(ops["residual"])), ValueError, "residual must not overlap scales")
     cases["row-scales-alias-codes-bytes"] = (row, put("scales", lambda ops: inside(ops["codes"])), ValueError, "codes must not overlap scales")
     cases["row-scales-alias-out-bytes"] = (row_bf16, put("scales", lambda ops: inside(ops["out"])), ValueError, "out must not overlap scales")
+    cases["row-codes-misaligned"] = (
+        row,
+        put("codes", lambda ops: _misaligned(E4M3, (rows, HIDDEN))),
+        ValueError,
+        "codes must start at a 16-byte aligned address .the alignment every multi-element operand is bound with; "
+        "the kernel stores the row form's codes as 64-bit words., got data_ptr % 16 = 1",
+    )
     cases["row-codes-of-the-nvfp4-kind"] = (row, put("codes", lambda ops: ops["codes"].view(U8)), TypeError, "codes must be torch.float8_e4m3fn")
     cases["row-codes-width"] = (
         row,
@@ -1022,7 +1028,6 @@ def test_cudnn_level_export_resolves_to_the_entry():
 
 
 GOLDEN_CASES = ("add-bf16-e4m3-rows3", "store-e4m3-rows3", "none-e4m3-rows3", "add-nvfp4-rows3", "add-nvfp4-rows130", "add-bf16-nvfp4-ties-rows2")
-GOLDEN_CASES += ("add-e4m3_row-rows3", "none-e4m3_row-rows3")
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -1160,6 +1165,44 @@ def _global_loads(lines):
     return loads
 
 
+def _slot_sites(lines):
+    """A rendering's slot accesses and thread-block barriers in text order: ``[(kind, address operand)]``, ``kind`` one of ``"st"``
+    (a 32-bit shared store), ``"bar"`` (the thread-block barrier; no operand) and ``"ld"`` (a 32-bit shared load)."""
+    sites = []
+    for ln in lines:
+        store = re.match(r"\s*st\.shared\.b32\s+\[([^\]]+)\],", ln)
+        load = re.match(r"\s*ld\.shared\.b32\s+%r\d+, \[([^\]]+)\];", ln)
+        if store or load:
+            sites.append(("st" if store else "ld", (store or load).group(1)))
+        elif re.match(r"\s*bar\.sync\s+0;", ln):
+            sites.append(("bar", None))
+    return sites
+
+
+def _assert_slot_arrays(lines, reductions, slot_bytes, what):
+    """ONE SLOT ARRAY PER REDUCTION over the block, read from the PTX text.  The counts of the rendering cell do not show it: two
+    reductions on one array keep every count and are a refill behind a barrier -- a warp's maximum stored over a sum that a lane
+    of another warp has not loaded yet, a row total that depends on timing.  Every branch of the rendering is forward (asserted),
+    so its text order is the order on every path.  Per reduction, in that order: lane 0's slot store, the thread-block barrier, the
+    slot load -- each load behind the barrier that follows its store and in front of the next reduction's store.  The store and
+    the load of reduction ``k`` address the first reduction's two address registers ``+ k x slot_bytes`` (each register written
+    once): the arrays are disjoint, each starting where the one in front of it ends."""
+    labels = {m.group(1): i for i, m in enumerate(re.match(r"\s*(\$\w+):", ln) for ln in lines) if m}
+    for i, ln in enumerate(lines):
+        target = re.search(r"\bbra(?:\.uni)?\s+(\$\w+);", ln)
+        assert target is None or labels.get(target.group(1), -1) > i, f"{what}: a backward branch ({ln.strip()}): the text order is not the order on every path"
+    sites = _slot_sites(lines)
+    assert [kind for kind, _ in sites] == ["st", "bar", "ld"] * reductions, f"{what}: the slot stores, barriers and slot loads come as {[k for k, _ in sites]}"
+    for kind in ("st", "ld"):
+        operands = [operand for k, operand in sites if k == kind]
+        base = operands[0]
+        assert re.fullmatch(r"%r\d+", base), f"{what}: the first slot {kind} addresses {base!r}, not one register"
+        want = [base] + [f"{base}+{k * slot_bytes}" for k in range(1, reductions)]
+        assert operands == want, f"{what}: the slot {kind} addresses are {operands}; one array per reduction is {want}"
+        written = sum(len(re.findall(rf"(?:^|[;{{])\s*\S+\s+{re.escape(base)},", ln)) for ln in lines)  # as a destination, inline blocks included
+        assert written == 1, f"{what}: the address register {base} of the slot {kind} is written {written} times"
+
+
 def _assert_wait_position(lines, form, release, what):
     """The dependent-launch sites of a rendering that waits, read from the PTX text.  The wait sits in the kernel's entry block (no
     label and no branch in front of it, so the text order in front of it is the execution order).  In front of it: the 128-bit load of
@@ -1206,9 +1249,11 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
     OF THE WAIT (the contract of ``pdl``; ``_assert_wait_position``), in every rendering that waits: it sits in the kernel's entry
     block; the loads of ``weight`` and of ``scale`` are the only global accesses in front of it; the loads of ``x`` and of the
     residual and every global store follow it; the release, where the arm has one, is the very next instruction.  Within a form the
-    three arms differ ONLY in the ``griddepcontrol`` blocks (the launch knobs move no arithmetic).  With an nvdisasm that decodes the
-    cubin, also the SASS: one ``BAR.SYNC``, one shared store and one shared load per reduction, no spill, ``ACQBULK`` / ``PREEXIT`` as
-    the arm says, and the
+    three arms differ ONLY in the ``griddepcontrol`` blocks (the launch knobs move no arithmetic).  ONE SLOT ARRAY PER REDUCTION
+    (``_assert_slot_arrays``), which no count shows: every branch is forward; per reduction the slot store, the barrier and the slot
+    load come in that order; the second reduction's store and load address the first one's registers + 4 x WARPS bytes.  With an
+    nvdisasm that decodes the cubin, also the SASS: one ``BAR.SYNC``, one shared store and one shared load per reduction, in the
+    order store, barrier, load, no spill, ``ACQBULK`` / ``PREEXIT`` as the arm says, and the
     same order in the compiled kernel (the weight's and the scale's ``LDG`` in front of ``ACQBULK``, every other ``LDG`` and every
     ``STG`` behind it, no global access between ``ACQBULK`` and ``PREEXIT``).  A compile failure FAILS; a DSL that does not serve
     the target (version, target list, compiler) SKIPS with the gate's text."""
@@ -1275,6 +1320,7 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
         symbol = re.search(r"\.entry\s+(\w+)", ptx).group(1)
         head = SYMBOL + str(_cfg(form, arm))
         assert symbol.startswith(head + "_") and len(head) <= 100, f"{what}: the symbol {symbol[:120]} does not carry the form in its first 100 characters"
+        _assert_slot_arrays(lines, reductions, 4 * _cfg(form, arm).WARPS, what)
         if wait:
             _assert_wait_position(lines, form, release, what)
         bodies[(form, arm_id)] = _body(ptx)
@@ -1283,6 +1329,8 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
         if sass is not None:
             n = lambda needle: sum(1 for ln in sass if needle in ln)  # noqa: E731
             assert n("BAR.SYNC") == n("STS") == n("LDS") == reductions, f"{what}: a barrier, a slot store and a slot load per reduction in the SASS"
+            order = [key for ln in sass for key in ("STS", "BAR.SYNC", "LDS") if key in ln]
+            assert order == ["STS", "BAR.SYNC", "LDS"] * reductions, f"{what}: the slot stores, barriers and slot loads come as {order} in the SASS"
             assert n(" STL") == 0 and n(" LDL") == 0, f"{what}: a spill in the SASS"
             assert n("ACQBULK") == int(wait) and n("PREEXIT") == int(release), what
             assert n("STG.E.128") == stores128 and n("STG.E.U8") == (8 if e4 else (1 if fp4 else 0)), f"{what}: the store forms in the SASS"

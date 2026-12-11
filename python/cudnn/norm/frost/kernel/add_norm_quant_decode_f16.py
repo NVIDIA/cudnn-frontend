@@ -75,15 +75,25 @@ is the thread-block barrier (named barrier 0, the aligned form), issued once per
     QUANT "e4m3_row"   2: the row maximum (13)    block_reduce(kind="max")    cfg.THREADS    WARPS x 32, once each   const_expr(cfg.ROW_SCALE): compile time
 
 ``SUM(issuing lanes) = 32 x WARPS == THREADS`` for each barrier: every thread the barrier counts reaches it exactly once on every
-path.  The run-time branches around a barrier are ``block_reduce``'s own two and both rejoin before the next statement: lane 0's slot
-store in front of it, the slot load of lanes ``0 .. WARPS - 1`` behind it.  The barriers and the slot accesses of the table below are
-emitted by ``block_reduce``; the kernel reaches each call with every thread, outside any run-time branch.  In the row form the same
-named barrier is issued twice in sequence: every thread issues each exactly once and in the same order, so one generation completes
-before any thread reaches the next site, and no thread returns early.  The run-time branches BEHIND the last barrier guard single
-global stores only (the NVFP4 scale byte, the row scale).  No barrier depends on data.  The config pins ``THREADS == hidden / 8`` in
-full warps.
+path.  The barriers and the slot accesses of the table below are emitted by ``block_reduce``; the kernel reaches each call with every
+thread, outside any run-time branch.  In the row form the same named barrier is issued twice in sequence: every thread issues each
+exactly once and in the same order, so one generation completes before any thread reaches the next site, and no thread returns
+early.  THE RUN-TIME BRANCHES ON A THREAD'S WAY TO A BARRIER, each of which rejoins in front of it:
 
-SHARED-MEMORY TABLE.  One buffer per reduction, all from the kernel's ONE allocator; no tensor memory, no descriptor:
+1. lane 0's slot store in front of each barrier (``block_reduce``'s ``if lane == 0``);
+2. the slot load of lanes ``0 .. WARPS - 1`` behind each barrier (``block_reduce``'s ``if lane < warps``); in the row form the load
+   behind barrier 1 lies in front of barrier 2;
+3. in the row form, between barrier 1 and barrier 2, the IEEE division of the row total by the width (step 9).  The source has no
+   branch there and the PTX one ``div.rn.f32``; the machine code has a check (``FCHK``) with a conditional call of the compiler's
+   division routine.  This path is DATA DEPENDENT: the row total decides whether a thread takes it.  The routine touches no shared
+   or global memory and no barrier, and it returns to its call site, in front of the second slot store.
+
+Nothing else is conditional at run time in front of a barrier, and no barrier is issued under a condition, of a lane or of data.
+BEHIND the last barrier: the same check of every later IEEE division (the width's in the forms with one barrier, the reciprocal of
+the static scale, the row form's maximum by 448 and its reciprocal) and the guards of single global stores (the NVFP4 scale byte,
+the row scale).  The config pins ``THREADS == hidden / 8`` in full warps.
+
+SHARED-MEMORY TABLE.  One buffer per reduction, each an allocation of its own; no tensor memory, no descriptor:
 
     forms              buffer        dtype x elems    writer                          reader                               refilled in a launch
     every form         warp sums     fp32 x WARPS     lane 0 of warp w, slot w,       lanes 0 .. WARPS-1 of every warp,    no: written once, read
@@ -93,9 +103,13 @@ SHARED-MEMORY TABLE.  One buffer per reduction, all from the kernel's ONE alloca
 
 Lanes address the slots directly at a 4-byte stride (one word per lane in an access phase); no swizzle because no descriptor reads
 them.  The two reductions never share an array: a second fill of one array behind a barrier, while loads of the first fill can still
-be pending, is the refill hazard ``block_reduce`` forbids.  Each array is 4 x WARPS bytes at alignment 16 (80 bytes at 20 warps: the
-second starts where the first ends, without padding).  Each hand-over between lanes has its own barrier BETWEEN the writers' stores
-and the readers' loads, and neither array is written again, so no further synchronization is owed.
+be pending, is the refill hazard ``block_reduce`` forbids.  WHAT KEEPS THE ARRAYS APART: each ``allocate_tensor`` call is an
+allocation of its own, and the COMPILER places them -- 4 x WARPS bytes at alignment 16 each, the second where the first ends (byte
+80 at 20 warps, without padding).  The allocator object carries no layout from one call to the next, so the placement is a fact of
+the rendering, not of this source: the test module's rendering cell pins the second reduction's slot store and slot load at the
+first one's addresses + 4 x WARPS bytes, and each slot load behind its own barrier.  Each hand-over between lanes has its own
+barrier BETWEEN the writers' stores and the readers' loads, and neither array is written again, so no further synchronization is
+owed.
 
 PDL SITES.  Under ``cfg.PDL`` the launch carries the programmatic-stream-serialization attribute and every thread issues
 ``griddepcontrol.wait`` AFTER the pre-wait loads of step 2 and BEFORE its first read of ``x`` / ``residual`` and before every global
@@ -162,7 +176,7 @@ def frost_add_rms_norm_quant(
         wait_on_dependent_grids()
     if cutlass.const_expr(cfg.PDL_RELEASE):
         launch_dependent_grids()  # directly behind this launch's own wait (the config pins PDL_RELEASE -> PDL)
-    alloc = cutlass.memory.SmemAllocator()  # the kernel's ONE allocator: a slot array per reduction over the block
+    alloc = cutlass.memory.SmemAllocator()  # a slot array per reduction over the block: each its own allocation, placed by the compiler
     smem = alloc.allocate_tensor(FP32, cute.make_layout(cfg.WARPS), byte_alignment=16)
     vals = cute.make_rmem_tensor((VEC,), FP32)
     weights = cute.make_rmem_tensor((VEC,), FP32)

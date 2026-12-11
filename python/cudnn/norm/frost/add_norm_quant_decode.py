@@ -57,8 +57,9 @@ Output ownership is PER OUTPUT.  An output the caller passes is the caller's and
 ``rows`` are untouched).  An output the caller does not pass is the entry's: one set per row count holding only the form's outputs,
 the NVFP4 ``scales`` zero-filled, allocated by ``compile(rows)`` / ``outputs(rows)`` or at the first call of that row count -- call
 ``compile(rows)`` for every row count before a stream capture.  THE INITIALIZATION OF AN ENTRY-OWNED SET IS STREAM WORK of torch's
-current stream of the entry's device at the moment the set is allocated -- the allocation, the zero-fill of ``scales``, a fill torch
-adds to ``out`` / ``codes`` under deterministic algorithms, and whatever that stream still owes a block the allocator recycles -- and
+current stream of the entry's device at the moment the set is allocated -- the allocation, the zero-fill of the NVFP4 ``scales``, a
+fill torch adds to ``out`` / ``codes`` / the row form's ``scales`` (none of which the entry fills) under deterministic algorithms,
+and whatever that stream still owes a block the allocator recycles -- and
 EVERY launch that writes bytes of the set is ordered behind it on WHATEVER stream it runs, HOWEVER the tensor reached the call: the
 entry's own output of the row count, a tensor taken with ``outputs`` and passed back as an explicit output or as ``residual``, whole
 or as a view, at this row count or another, by this entry or by another entry that orders its launches the same way
@@ -330,11 +331,10 @@ def check_binding(cfg: Cfg, x, residual, weight, scale, out=None, codes=None, sc
         if t.data_ptr() % align:
             if name == "scale":
                 why = "for its 32-bit load"
+            elif name == "codes" and cfg.ROW_SCALE:
+                why = "(the alignment every multi-element operand is bound with; the kernel stores the row form's codes as 64-bit words)"
             elif name == "codes":
-                why = (
-                    "(the alignment every multi-element operand is bound with; the kernel stores codes as bytes, NVFP4 codes as 32-bit words, "
-                    "the row form's codes as 64-bit words)"
-                )
+                why = "(the alignment every multi-element operand is bound with; the kernel stores codes as bytes, NVFP4 codes as 32-bit words)"
             elif name == "scales" and cfg.ROW_SCALE:
                 why = "(the alignment every multi-element operand is bound with; the kernel stores each row scale as one 32-bit word)"
             elif name == "scales":
