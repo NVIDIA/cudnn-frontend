@@ -512,6 +512,8 @@ _FLAVOR_CASES = [
     pytest.param(128, dict(is_causal=True, window_size_left=16), _D512_FILE, id="d128-swa"),
     pytest.param(128, dict(is_causal=True, window_size_right=8), _D512_FILE, id="d128-right_band"),
     pytest.param(128, dict(b=1, thd=True), _D512_FILE, id="d128-thd"),
+    # THD runs on D128 only on its pinned tile (config_sm90.D128_PINNED_ONLY).
+    pytest.param(128, dict(b=2, thd=True, tile_m=128, tile_n=128), _D128_FILE, id="d128-thd_pinned"),
     pytest.param(128, dict(pack_gqa=True), _D512_FILE, id="d128-pack_gqa"),
     pytest.param(128, dict(split_kv=2), _D512_FILE, id="d128-split"),
     pytest.param(128, dict(bias="fp32"), _D512_FILE, id="d128-fp32_bias"),

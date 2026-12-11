@@ -4074,11 +4074,43 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     lead = SdpaFwdKnobs(tile_m=tile_m, tile_n=tile_n, cga=1, pack_gqa=False, split_kv=1)
     if caps.sm_lo != 90 or 128 not in effective_tile_ms(caps, facts, lead) or mismatch(caps, facts, lead) is not None:
         return []
-    if facts.s_q < D128_LEAD_MIN_SQ:
+    # THD runs on the 128 tile when pinned (config_sm90.D128_PINNED_ONLY); no timing yet places it ahead of the D512 body.
+    if facts.s_q < D128_LEAD_MIN_SQ or facts.thd:
         return []
     scheds = _sched_points(caps, facts, d128=True)
     first, _ = _auto_sched_cga(spec, facts, split_kv=1, sched_policy=scheds[0], pack_gqa=False)
-    return [replace(lead, sched_policy=first)]
+    unsplit = replace(lead, sched_policy=first)
+    split = _sm90_d192_128_split(caps, facts, tile_m, tile_n) if (facts.d_qk, facts.d_v) == D192_128_FLAVOR else 1
+    if split == 1:
+        return [unsplit]
+    sched, _ = _auto_sched_cga(spec, facts, split_kv=split, sched_policy=scheds[0], pack_gqa=False)
+    return [replace(lead, sched_policy=sched, split_kv=split), unsplit]
+
+
+def _sm90_d192_128_split(caps: Capabilities, facts, tile_m: int, tile_n: int) -> int:
+    """The D192/V128 template's KV split: the shared wave model under the SM90 split constants. It splits a launch at or below
+    half a wave of CTAs; a full-wave launch measured slower at every split."""
+    sm_count = facts.device_sm_count or 0
+    walk = min(facts.s_kv, facts.s_q) if facts.causal and not facts.bottom_right else facts.s_kv
+    q_tiles = -(-facts.s_q // tile_m)
+    if sm_count <= 0 or 2 * q_tiles * facts.h_q * facts.b > sm_count:
+        return 1
+    kv_tiles = -(-walk // tile_n)
+    split = choose_split_kv(
+        q_tiles=q_tiles,
+        heads_q=facts.h_q,
+        batch=facts.b,
+        kv_tiles=kv_tiles,
+        sm_count=sm_count,
+        combine_rows=facts.s_q * facts.h_q * facts.b,
+        candidates=split_kv_candidates(sm_count=sm_count, kv_tiles=kv_tiles),
+        cta_cost=_SM90_SPLIT_KV_CTA_COST,
+        combine_cost=_SM90_SPLIT_KV_COMBINE_COST,
+        combine_floor=_SM90_SPLIT_KV_COMBINE_FLOOR,
+    )
+    while split > 1 and facts.b * facts.h_q * facts.s_q * split * facts.d_v >= _SM90_SPLIT_PARTIAL_ELEMENTS_LIMIT:
+        split //= 2
+    return split
 
 
 def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> List[SdpaFwdKnobs]:
@@ -4381,15 +4413,35 @@ def _sm100_fp8_swap_ab_semantics(facts) -> bool:
     )
 
 
+# A sixteen-live-column swap-AB launch of more than half and at most one wave of KV units over at most this many keys keeps the
+# dual-KV body, whose single unsplit wave streams faster than any swap-AB split there.
+SM100_FP8_SWAP_AB_LIVE16_ONE_WAVE_MAX_KV = 6144
+SM100_FP8_SWAP_AB_LIVE16_MAX_KV = 32768  # widest measured cache; past it few KV heads lose to dual-KV
+
+
+def _sm100_fp8_live16_one_wave(facts, rows: int) -> bool:
+    """More than eight rows of ``s_q`` tokens whose launch of KV units fills more than half and at most one wave, over a short cache."""
+    units, sms = facts.b * facts.h_q // (rows // facts.s_q), facts.device_sm_count or 0
+    return rows > 8 and sms < 2 * units <= 2 * sms and facts.s_kv <= SM100_FP8_SWAP_AB_LIVE16_ONE_WAVE_MAX_KV
+
+
 def _sm100_fp8_d128_swap_ab_route(facts, shape, cga: int, rows: int) -> bool:
-    """The automatic cc 10.0 paged D128 swap-AB decode route: at most eight packed query rows on a CGA1 candidate."""
+    """The automatic cc 10.0 paged D128 swap-AB decode route: the packed query rows fit the live columns on a CGA1 candidate (eight, or
+    sixteen without a window, over at most ``SM100_FP8_SWAP_AB_LIVE16_MAX_KV`` keys, outside the one-wave band)."""
+    from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
+
     return (
         facts.device_cc == (10, 0)
         and shape == (128, 128)
         and cga == 1
         and facts.has_paged_kv
         and not facts.thd
-        and 0 < rows <= 8
+        and 0 < facts.s_q <= rows
+        and rows % facts.s_q == 0
+        and d128_live_columns(facts.s_q, rows // facts.s_q, facts.device_cc) > 0
+        # sixteen live columns were measured on full caches; a windowed graph past eight rows keeps its unpacked or dual-KV plan
+        and (rows <= 8 or (facts.window_left is None and facts.s_kv <= SM100_FP8_SWAP_AB_LIVE16_MAX_KV))
+        and not _sm100_fp8_live16_one_wave(facts, rows)
         and facts.b <= 65535
         and _sm100_fp8_swap_ab_semantics(facts)
     )
@@ -4449,7 +4501,9 @@ def select_sm100_small_fp8_geometry(facts, knobs):
         )
     )
     if decode_semantics and (explicit_decode or automatic_decode):
-        return SwapAB(d_flavor=shape[0])
+        from .kernels.sm100.d128_fp8_swap_ab.contract import live_columns
+
+        return SwapAB(d_flavor=shape[0], live_columns=live_columns(facts, knobs))
     if fp8_dual_kv_stream_routed() and shape == (128, 128) and knobs.cga == 1 and not facts.thd and rows <= FP8_DUAL_KV_STREAM_MAX_ROWS:
         return DualKV()
     return MultiQ(d_flavor=shape[0], cga=cga)

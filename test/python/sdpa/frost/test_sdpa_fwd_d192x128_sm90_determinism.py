@@ -6,7 +6,8 @@ Covers the D192/V128 template (engine 20579, 128 x 96 tile) and the multi-Q body
 (engine 20541, 128 x 64 tile under a pinned 128-row tile), each on the record the adapter ships. Fixed plans are compared
 within one GPU/compiler/runtime. No cross-runtime byte identity is claimed, and no golden is recorded. The query and key
 tails are partial tiles; the ``lengths`` cases give each request its own Q and KV length (live keys around the key tile, a
-Q tail inside the 128-row tile) over NaN padding.
+Q tail inside the 128-row tile) over NaN padding. The ``split3`` case runs the D192/V128 template under ``SPLIT_KV=3``
+(empty chunks included) and the shared combine.
 """
 
 import pytest
@@ -18,26 +19,26 @@ from frost_test_utils import _SM, requires_dsl
 pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM != 90, reason="requires native Hopper")]
 
 _HQ, _HKV, _SQ, _SKV = 16, 4, 300, 389
-# Per geometry: kernel file, pinned knobs, and per-source-request (Q, KV) lengths for the ``lengths`` cases (live keys
-# around the key tile); a reordered batch carries each request's own pair.
+# Per case: head dims, kernel file, pinned knobs, and per-source-request (Q, KV) lengths for the ``lengths`` cases (live
+# keys around the key tile); a reordered batch carries each request's own pair.
 _GEOMETRIES = {
-    (192, 128): ("d192x128_f16_multi_q", {}, ((300, 97), (129, 95), (257, 96))),
-    (192, 192): ("d128_f16_multi_q", {"tile_m": 128}, ((300, 65), (129, 63), (257, 128))),
-    (256, 256): ("d128_f16_multi_q", {"tile_m": 128}, ((300, 65), (129, 63), (257, 128))),
+    "d192x128": ((192, 128), "d192x128_f16_multi_q", {}, ((300, 97), (129, 95), (257, 96))),
+    "d192x128_split3": ((192, 128), "d192x128_f16_multi_q", {"split_kv": 3}, ((300, 97), (129, 95), (257, 96))),
+    "d192x192": ((192, 192), "d128_f16_multi_q", {"tile_m": 128}, ((300, 65), (129, 63), (257, 128))),
+    "d256x256": ((256, 256), "d128_f16_multi_q", {"tile_m": 128}, ((300, 65), (129, 63), (257, 128))),
 }
 
 
-@pytest.mark.parametrize("dims", list(_GEOMETRIES), ids=[f"d{d}x{v}" for d, v in _GEOMETRIES])
+@pytest.mark.parametrize("case", list(_GEOMETRIES))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
 @pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
 @pytest.mark.parametrize("lengths", [False, True], ids=["full", "lengths"])
-def test_sm90_wide_forward_determinism(dims, dtype, causal, lengths):
+def test_sm90_wide_forward_determinism(case, dtype, causal, lengths):
     """Replays with concurrent work, batch reordering and insertion with changed neighbours, and a captured replay: raw
     bytes of O and Stats, plus an independent FP64 reference."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
 
-    _DQK, _DV = dims
-    folder, knobs, _LENGTHS = _GEOMETRIES[dims]
+    (_DQK, _DV), folder, knobs, _LENGTHS = _GEOMETRIES[case]
     gen = torch.Generator().manual_seed(2194)
     base = {
         "q": (torch.randn(3, _HQ, _SQ, _DQK, generator=gen) * 0.2).to(dtype).cuda(),
@@ -78,12 +79,20 @@ def test_sm90_wide_forward_determinism(dims, dtype, causal, lengths):
         assert api.check_support() and api.flavor == (_DQK, _DV)
         api.compile()
         assert api._k_mod.__file__.replace("\\", "/").endswith(f"/sm90/{folder}/kernel.py")
+        workspace = torch.empty(api.scratch_workspace_bytes(), dtype=torch.uint8, device="cuda") if knobs.get("split_kv", 1) > 1 else None
 
         def run():
             tensors["o"].fill_(torch.nan)
             tensors["lse"].fill_(torch.nan)
             api.execute(
-                tensors["q"], tensors["k"], tensors["v"], tensors["o"], tensors["lse"], seq_q_lens=tensors.get("q_lens"), seq_kv_lens=tensors.get("kv_lens")
+                tensors["q"],
+                tensors["k"],
+                tensors["v"],
+                tensors["o"],
+                tensors["lse"],
+                seq_q_lens=tensors.get("q_lens"),
+                seq_kv_lens=tensors.get("kv_lens"),
+                workspace=workspace,
             )
             return {name: tensors[name] for name in ("o", "lse")}
 
