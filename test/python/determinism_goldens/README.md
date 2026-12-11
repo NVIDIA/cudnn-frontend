@@ -13067,12 +13067,18 @@ scale: a masked score times a negative or zero scale was +inf or NaN. On B300 (c
 S 256/256 and 384/512, scales 1/16 and 1/8) give the same dQ / dK / dV bytes with the parent revision's kernels and with this
 change. No golden was added or replaced. Batch invariance is not claimed.
 
+At attn_scale 0 the scores no longer enter P on either row (SM100 dQ and dK/dV kernels, SM107 kernel). Q = K = E4M3 1.0 under
+E8M0 scale 2^61 puts the block-scaled dot at 2^130, beyond FP32; with V = O = 0 and dO = 1 the runtime-zero plan gives dQ = dK = 0
+and dV = 1 exactly on B200, B300 and Rubin. A runtime attn_scale whose FP32 product with log2(e) is not finite is refused at
+execute, and such a static scale is not served. Against develop's kernels the same 48 positive-scale cases are byte-identical on
+B300 (SM100 kernels) and on Rubin (SM107 kernel).
+
 | GPU | Runtime | Result |
 | --- | --- | --- |
 | DRIVE P2021 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0 7 passed; `test_sdpa_bwd_mxfp8_sm100.py` L0 116 passed, 2 skipped |
-| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0+L1 31 passed, 1 skipped (THD, cc 10.7 only) |
-| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0+L1 31 passed, 1 skipped (THD, cc 10.7 only); sm100 L0 116 passed, 2 skipped |
-| Rubin (cc 10.7) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0+L1 32 passed; `test_sdpa_bwd_mxfp8_sm107.py` L0 162 passed, 30 skipped; THD sm107 L0 158 passed, 1 skipped |
+| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0+L1 35 passed, 1 skipped (THD, cc 10.7 only) |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0+L1 35 passed, 1 skipped (THD, cc 10.7 only); sm100 L0 116 passed, 2 skipped |
+| Rubin (cc 10.7) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0+L1 36 passed; `test_sdpa_bwd_mxfp8_sm107.py` L0 162 passed, 30 skipped; THD sm107 L0 158 passed, 1 skipped |
 
 From `test/python`:
 
