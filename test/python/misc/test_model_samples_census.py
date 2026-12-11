@@ -4276,14 +4276,14 @@ def test_a_run_that_does_not_fit_is_declined_before_an_entry_builds_anything(mon
 
         missing = isinstance(skipped.value, MissingPackage)
         assert missing == (version is None) and getattr(skipped.value, "package", None) == ("flashinfer-python" if missing else None)
-        ended = (1, f"[00] ERROR the stack native cannot run: {declined}") if missing else (0, f"[00] SKIP {declined}")
-        for named in (["--stack", "native"], ["--sequences", "1,4"]):  # by name, and as the default of a run that names no stack
+        # by name, and as the default of a run that names no stack; a plain run, and a run with draft tokens under its own tag
+        for tag, named in (("[00]", ["--stack", "native"]), ("[00]", ["--sequences", "1,4"]), ("[02]", _draft(["--stack", "native"])), ("[02]", _draft())):
+            ended = (1, f"{tag} ERROR the stack native cannot run: {declined}") if missing else (0, f"{tag} SKIP {declined}")
             with monkeypatch.context() as scoped:
                 code, out = _sample_main(scoped, capsys, named, total=180 * GIB, free=80 * GIB, stacked=False)
             assert (code, out.splitlines()[-1]) == ended and "first use of FlashInfer" not in out, out
-            assert (
-                "| stack native" in out and "\n[00] stage " not in out and out.count("[00] ERROR") + out.count("[00] SKIP") == 1
-            ), "one message, nothing loaded"
+            assert "| stack native" in out and f"\n{tag} stage " not in out and out.count(" ERROR ") + out.count(" SKIP ") == 1, "one message, nothing loaded"
+            assert all(line.startswith(tag) for line in out.splitlines() if line.startswith("[")), "every tagged line under the tag of its kind of run"
         del events[:]
         _, table = run("fe-entries", 1, 4)
         assert "FlashInfer" not in table and events == [

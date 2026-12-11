@@ -197,6 +197,11 @@ def _fresh_interpreter(arguments, tag="[00]", environment=None):
 FE_CUBLAS_STACK = ["--stack", "fe-cublas"]  # the functional-validation stack the in-process cells run, by its name
 
 
+def _job_key(arguments) -> str:
+    """The name a run of the program is recorded under in the job log: the program and the arguments of the run."""
+    return "model sample qwen_dense run " + (" ".join(arguments) or "(default)")
+
+
 def _run(sample, capsys, arguments, stack="fe-cublas", by_provider=FE_CUBLAS, unobserved=False):
     """Run the sample's ``main()`` and hold its output; with ``sample`` None, run the program in a fresh interpreter instead.
     ``unobserved`` accepts, beside ``[00] PASS``, the verdict of a run whose kernel check could not look (``RAN <stack> stack
@@ -218,8 +223,7 @@ def _run(sample, capsys, arguments, stack="fe-cublas", by_provider=FE_CUBLAS, un
     versions = next((line[5:] for line in tagged if line.startswith("[00] cuDNN Frontend ")), "no environment line")
     device = next((line[5:].split(" | ")[0] for line in tagged if " SMs)" in line), "no device line")
     verdict = tagged[-1] if tagged else "no output"
-    key = "model sample qwen_dense 00_decode " + (" ".join(arguments) or "(default)")
-    frost_routing.measured(key, f"{verdict}; stack {stack}; {device}; {versions}; {seconds:.0f} s")
+    frost_routing.measured(_job_key(arguments), f"{verdict}; stack {stack}; {device}; {versions}; {seconds:.0f} s")
     if verdict.startswith("[00] SKIP"):
         assert " FAIL" not in out and "[00] ERROR" not in out, out[-6000:]  # a skip never covers a failed check
         pytest.skip(verdict)
@@ -252,8 +256,8 @@ def test_the_run_on_the_fe_cublas_stack_passes_its_own_checks(sample, capsys):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("kind, name", [([], "00_decode"), (DRAFT, "02_speculative_decode")], ids=["plain", "draft-tokens"])
-def test_a_default_run_without_a_package_of_its_stack_stops_and_names_the_package(kind, name, monkeypatch, capsys):
+@pytest.mark.parametrize("kind", [[], DRAFT], ids=["plain", "draft-tokens"])
+def test_a_default_run_without_a_package_of_its_stack_stops_and_names_the_package(kind, monkeypatch, capsys):
     """A run that names no stack is a run of ``native``, and where a package that stack calls is not installed it stops:
     one ``[NN] ERROR`` line that names the package and the command that installs it, exit code 1, before anything is
     built or loaded -- never a ``SKIP``, and never another stack in its place.  The package's absence is stated to the
@@ -283,7 +287,7 @@ def test_a_default_run_without_a_package_of_its_stack_stops_and_names_the_packag
         "pip install -c samples/models/constraints-native.txt -r samples/models/requirements-flashinfer.txt; "
         "--stack fe-entries runs the cuDNN Frontend rows of this stack without the package"
     )
-    frost_routing.measured(f"model sample qwen_dense {name} (default), the library not installed", lines[-1])
+    frost_routing.measured(f"{_job_key(kind)}, the library not installed", lines[-1])
     assert code == 1 and lines[-1] == stop and captured.out == "", captured.err[-4000:]
     assert sum(" ERROR " in line for line in lines) == 1 and not any(" SKIP " in line or "stage " in line for line in lines), "one message, nothing loaded"
     assert any(line.endswith("| stack native") for line in lines), "the run was the sample's own stack"
@@ -306,7 +310,7 @@ def test_a_default_run_without_a_package_of_its_stack_stops_and_names_the_packag
     code = module.main([*kind])
     captured = capsys.readouterr()
     last = [line for line in captured.err.splitlines() if line.startswith(f"{tag} ")][-1]
-    frost_routing.measured(f"model sample qwen_dense {name} (default), the kernel-binary package not installed", last)
+    frost_routing.measured(f"{_job_key(kind)}, the kernel-binary package not installed", last)
     head = f"{tag} ERROR the stack native cannot run: flashinfer.decode.trtllm_batch_decode_with_kv_cache needs the kernel-binary package flashinfer-cubin "
     assert code == 1 and last.startswith(head) and ", which is not installed: pip install --no-deps --index-url " in last, captured.err[-4000:]
 
@@ -421,7 +425,7 @@ def test_default_run_on_the_fe_entries_stack_passes_its_own_checks_and_its_kerne
         assert "cudnn.Fp8ProjectionDecode" not in out, "the row claims compute capability 10.0 only"
         assert any(line.split()[:1] == ["projection.fp8.in"] and line.endswith("fallback: bf16 copy of 8-bit weights") for line in out.splitlines())
     observed = [line for line in out.splitlines() if line.startswith("  kernels  ")]
-    frost_routing.measured("model sample qwen_dense 00_decode --stack fe-entries: the kernel check", "; ".join(line.split("    ")[-1] for line in observed))
+    frost_routing.measured("model sample qwen_dense run --stack fe-entries: the kernel check", "; ".join(line.split("    ")[-1] for line in observed))
 
 
 @pytest.mark.L0
@@ -453,7 +457,7 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
     code, out, written = _fresh_interpreter(arguments)
     tagged = [line for line in out.splitlines() if line.startswith("[00] ")]
     verdict = tagged[-1] if tagged else "no output"
-    frost_routing.measured(f"model sample qwen_dense 00_decode --stack {stack} --perf", f"{verdict}; {time.perf_counter() - start:.0f} s")
+    frost_routing.measured(f"model sample qwen_dense run --stack {stack} --perf", f"{verdict}; {time.perf_counter() - start:.0f} s")
     if verdict.startswith("[00] SKIP"):
         assert " FAIL" not in out and "[00] ERROR" not in out, out[-6000:]  # a skip never covers a failed check
         pytest.skip(verdict)
@@ -643,7 +647,7 @@ def test_default_run_on_the_native_stack_with_its_library_rows(capsys):
         assert launched == rows * 2, "the line of every row the library serves names the kernel the library launched, at both sequence counts"
         named = [line for line in out.splitlines() if line.strip().startswith(served) and "; the library launched " in line]
         assert len(named) == 2 and all(line.endswith(" over the traced steps") and " fi_decode_attention by name; " in line for line in named)
-    frost_routing.measured("model sample qwen_dense 00_decode --stack native: the kernel check", "; ".join(line.split("    ")[-1] for line in observed))
+    frost_routing.measured("model sample qwen_dense run --stack native: the kernel check", "; ".join(line.split("    ")[-1] for line in observed))
 
 
 def _needs_the_library():
@@ -668,7 +672,7 @@ def test_the_native_stack_with_an_empty_kernel_binary_directory_is_a_skip_that_n
     empty.mkdir()
     code, out, written = _fresh_interpreter(["--stack", "native"], environment={"FLASHINFER_CUBIN_DIR": str(empty)})
     verdict = [line for line in out.splitlines() if line.startswith("[00] ")][-1]
-    frost_routing.measured("model sample qwen_dense 00_decode --stack native, an empty kernel-binary directory", verdict)
+    frost_routing.measured("model sample qwen_dense run --stack native, an empty kernel-binary directory", verdict)
     if importlib.util.find_spec("flashinfer_cubin") is None:
         sentence = (
             "the directory FLASHINFER_CUBIN_DIR names does not hold the kernel binaries the library's table names for this call's data types, head width, "
@@ -1400,7 +1404,7 @@ def test_the_memory_sentence_holds_what_a_run_of_85_sequences_takes(sample):
     code, out, written = _fresh_interpreter(["--stack", "fe-entries", "--sequences", "85"])
     tagged = [line for line in out.splitlines() if line.startswith("[00] ")]
     verdict = tagged[-1] if tagged else "no output"
-    frost_routing.measured("model sample qwen_dense 00_decode --stack fe-entries --sequences 85", f"{verdict}; {time.perf_counter() - start:.0f} s")
+    frost_routing.measured("model sample qwen_dense run --stack fe-entries --sequences 85", f"{verdict}; {time.perf_counter() - start:.0f} s")
     if verdict.startswith("[00] SKIP"):
         assert " FAIL" not in out and "[00] ERROR" not in out, out[-6000:]  # a skip never covers a failed check
         pytest.skip(verdict)
@@ -1427,7 +1431,7 @@ def test_the_memory_sentence_holds_what_a_run_of_85_sequences_takes(sample):
     state = model.state_bytes(85, capacity, **({} if page is None else {"page": page}))
     counted = (held + state + model.check_row_bytes(85, capacity)) / 2**30
     frost_routing.measured(
-        "model sample qwen_dense 00_decode --stack fe-entries --sequences 85: memory",
+        "model sample qwen_dense run --stack fe-entries --sequences 85: memory",
         f"the sentence {need} GiB; PyTorch's peak {peak} GiB; counted {counted:.2f} GiB",
     )
     assert abs(peak / counted - 1.0) <= 0.05, (
@@ -2095,8 +2099,7 @@ def _speculative_run(sample, capsys, arguments, stack="fe-cublas"):
     versions = next((line[5:] for line in tagged if line.startswith("[02] cuDNN Frontend ")), "no environment line")
     device = next((line[5:].split(" | ")[0] for line in tagged if " SMs)" in line), "no device line")
     verdict = tagged[-1] if tagged else "no output"
-    key = "model sample qwen_dense 02_speculative_decode " + (" ".join(arguments) or "(default)")
-    frost_routing.measured(key, f"{verdict}; stack {stack}; {device}; {versions}; {seconds:.0f} s")
+    frost_routing.measured(_job_key([*DRAFT, *arguments]), f"{verdict}; stack {stack}; {device}; {versions}; {seconds:.0f} s")
     if verdict.startswith("[02] SKIP"):
         assert " FAIL" not in out and "[02] ERROR" not in out, out[-6000:]  # a skip never covers a failed check
         pytest.skip(verdict)
@@ -2184,7 +2187,7 @@ def test_the_speculative_run_on_the_fe_cublas_stack_passes_its_own_checks(sample
     ], "the decode step on token 0 of the state of six tokens, then the verify step"
     # an entry builds its kernel at the plan (its first use) and launches it once at the load: both are recorded with their seconds
     plan = next(part.strip() for line in lines if line.startswith("[02] stage  ") for part in line.split(" | ") if part.strip().startswith("plan "))
-    frost_routing.measured("model sample qwen_dense 02_speculative_decode --stack fe-cublas: the two forms this cell alone launches", "; ".join([plan, *forms]))
+    frost_routing.measured("model sample qwen_dense run --draft-tokens 5 --stack fe-cublas: the two forms this cell alone launches", "; ".join([plan, *forms]))
 
 
 @pytest.mark.L0
@@ -2230,5 +2233,5 @@ def test_the_speculative_run_on_the_fe_entries_stack_passes_its_kernel_check(cap
     assert "    the prompt's decode steps: 26 replayed in front of the traced window, their kernels not observed (the check is of the verify steps)" in lines
     assert "; the library launched " not in out, "no row of this stack is a library's"
     frost_routing.measured(
-        "model sample qwen_dense 02_speculative_decode --stack fe-entries: the kernel check", "; ".join(line.split("    ")[-1] for line in observed)
+        "model sample qwen_dense run --draft-tokens 5 --stack fe-entries: the kernel check", "; ".join(line.split("    ")[-1] for line in observed)
     )

@@ -753,7 +753,7 @@ def write_report(path: str, data: dict) -> str:
 
 @dataclass
 class Outcome:
-    """What ``run`` hands back to the script: whether every check held, the provider blocks judged, why the kernels were not
+    """What ``run`` hands back to the program: whether every check held, the provider blocks judged, why the kernels were not
     observed (``""``: they were), the ids every sequence produced in the checked request, what could not be written, and
     PyTorch's peaks of the whole process in bytes (allocated, reserved), which the mode's own reset would otherwise hide."""
 
@@ -862,7 +862,7 @@ def run(
     the request -- render and tokenize -- and returns one prompt per sequence; ``say`` prints a line of the run;
     ``name`` is the model as the screen names it; ``facts`` the device's; ``environment`` the versions the run stated;
     ``sink`` takes the text of sequence 0 once, behind the report; ``report`` is the report file; ``verdict(passed,
-    judged, unobserved)`` is the script's last line without its tag; ``source`` says where the prompt came from;
+    judged, unobserved)`` is the run's last line without its tag; ``source`` says where the prompt came from;
     ``observer`` is the observation of the GPU the caller began before the load (``None``: it begins here)."""
     import torch
 

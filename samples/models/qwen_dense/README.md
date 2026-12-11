@@ -9,8 +9,8 @@ global scale). Area rules, the helper layer and the words a run uses: [../README
 
 | command | what it runs | status |
 |---|---|---|
-| `run.py` | plain greedy decode in one process: on the reduced seeded model, token ids in and out, self-checking; with `--model`, text in and text out on a checkpoint from local disk, from a prompt, chat messages or the request body a chat client sends, with the generated text on standard output | this page |
-| `run.py --draft-tokens N` | speculative decoding with the checkpoint's drafter, one request in one process: the prompt through decode steps, then per step the drafter's passes on reference blocks, one verify step and one host read; on the reduced seeded model self-checking against decode steps of the same tokens, with `--model` text out and the tokens a step kept | the section "Speculative decoding" |
+| `samples/models/run.py` | plain greedy decode in one process: on the reduced seeded model, token ids in and out, self-checking; with `--model`, text in and text out on a checkpoint from local disk, from a prompt, chat messages or the request body a chat client sends, with the generated text on standard output | this page |
+| `samples/models/run.py --draft-tokens N` | speculative decoding with the checkpoint's drafter, one request in one process: the prompt through decode steps, then per step the drafter's passes on reference blocks, one verify step and one host read; on the reduced seeded model self-checking against decode steps of the same tokens, with `--model` text out and the tokens a step kept | the section "Speculative decoding" |
 
 ```bash
 python samples/models/run.py                                           # the stack native: 2 layers, 1 and 4 sequences, 32 tokens each, the step recorded and replayed
@@ -34,6 +34,9 @@ there; every other line of a run -- the `[00]` lines, the tables, the report, th
 standard output. A request gets one text: with a list of sequence counts (`--sequences 1,4`) every prompt is decoded once
 per count, its text is written with the first count, and the `text out` line of a later count says whether sequence 0
 produced the same text there.
+
+`python samples/models/run.py --help` prints every flag of both kinds of run, the three flags of a run with draft tokens
+under a heading of their own, and the memory a checkpoint run asks for per stack.
 
 | flag | default | meaning |
 |---|---|---|
@@ -507,12 +510,13 @@ are not the chain's: on the seeded model the ids hash is the stack `fe-cublas`'s
 its first other token.
 
 What ran with this row (2026-11-20; compute capability 10.0, 148 SMs; a shared GPU: correctness only; `fe-entries` in
-PyTorch 2.13.0, `native` in PyTorch 2.14.0 with FlashInfer 0.7.2.post1). The default run of both scripts on the four
-stacks, beside the same runs of the tree before the row. On `fe-cublas` and `reference` every line was the line it had
+PyTorch 2.13.0, `native` in PyTorch 2.14.0 with FlashInfer 0.7.2.post1). The default run of both kinds, plain and with
+draft tokens, on the four stacks, beside the same runs of the tree before the row. On `fe-cublas` and `reference` every
+line was the line it had
 been but ONE, the environment line: its source hash now covers the entry's files, the contract of the paged pools and
 the module a call of an entry runs in front of its launch, so that an edit of any of them shows in the line a run
 prints. On `fe-entries` and `native` every ids
-hash was the one it had been (`1509c0dd53ac`, and `11bfb9f9bcf5` for the speculative script), the logits were 1.00 bf16
+hash was the one it had been (`1509c0dd53ac`, and `11bfb9f9bcf5` with draft tokens), the logits were 1.00 bf16
 unit from the reference's, inside the band of 4, and the kernel check passed, with 18 of the 20 block calls of a step on kernels on `native` and 13 of the 20 on `fe-entries`, and of a verify step 18 of the 20 and 14 of the 20. A traced step of the
 two-layer model was 130 kernel launches on `fe-entries`, where it had been 179, and 69 on `native`, where it had been
 118. The entry's line on `fe-entries` read 408,576 query and key elements at one sequence, none of them another byte
@@ -741,17 +745,18 @@ compared with a twin written at the kernel's rounding points, not with the chain
 
 What ran with this row (2026-11-23; compute capability 10.0, 148 SMs; a shared GPU: correctness only; `native` in
 PyTorch 2.14.0 with FlashInfer 0.7.2.post1 and its kernel-binary package, every other stack in PyTorch 2.13.0). The
-default run of both scripts on the four stacks, beside the same runs of the tree before the change that brought this
-row. That change also put the attention core of `native` on the library's kernel and counts the checks of the
+default run of both kinds, plain and with draft tokens, on the four stacks, beside the same runs of the tree before the
+change that brought this row. That change also put the attention core of `native` on the library's kernel and counts
+the checks of the
 sequences beyond the first into the memory sentence, so lines of those two moved with this row's. Every ids hash was
-the one it had been (`1509c0dd53ac`, and `11bfb9f9bcf5` for the speculative script). On `fe-cublas` and `reference`
+the one it had been (`1509c0dd53ac`, and `11bfb9f9bcf5` with draft tokens). On `fe-cublas` and `reference`
 every line was the line it had been but these: the environment line's source hash, which now covers the entry's files;
 one row more in every served-by table, `output_head.quantize  1  PyTorch  torch_ref.quantize  any  fallback: reference
 chain`; the by-provider line, `fallbacks 9 (cuBLAS over copies 4, PyTorch chains 5)` where it read `fallbacks 8
 (cuBLAS over copies 4, PyTorch chains 4)` on `fe-cublas`, and `fallbacks 10 (PyTorch chains 10)` where it read
 `fallbacks 9 (PyTorch chains 9)` on `reference`; the block calls of a step, 21 where they were 20 (111 where they were
-110 in the speculative script); the batch-invariance line of `fe-cublas`, which counts one block more; and
-the memory sentence of the plain script on `fe-cublas`, which names the part of the checks and asks for about 3.9 GiB
+110 with draft tokens); the batch-invariance line of `fe-cublas`, which counts one block more; and
+the memory sentence of the plain run on `fe-cublas`, which names the part of the checks and asks for about 3.9 GiB
 where it asked for about 3.7. On `native` the block read 18,240 block scales at one sequence, none another byte than
 the twin's, and 291,840 codes, 581 of them the second code of their bracket and none outside (72,960 and 1,167,360 at
 four sequences, 2,181 second codes); the head behind the entry was the bytes of its twin, and the kernel check passed:
@@ -759,9 +764,9 @@ a traced step of the two-layer model was 22 kernel launches and 1 copy, where it
 core and this block on their reference chains, and 20 of the 21 block calls of a step were on kernels,
 where 18 of 20 had been. On
 `fe-entries` the block read 556 and 2,326 second codes, none outside, and a traced step was 93 kernel launches, where
-it had been 130, with 14 of the 21 block calls of a step on kernels. No logits line of the plain script moved on `native`; on `fe-entries` the
+it had been 130, with 14 of the 21 block calls of a step on kernels. No logits line of the plain run moved on `native`; on `fe-entries` the
 head's line read 23.2% of elements one bf16 unit from the reference's at four sequences, where it had read 23.3%, at
-the same largest distance of one unit. In the speculative script the head's line of the verify steps read 23.2% on
+the same largest distance of one unit. In the run with draft tokens the head's line of the verify steps read 23.2% on
 `fe-entries` as well, where it had read 23.3%; and on `native` the largest logit distance of the kept tokens from the
 decode steps of the same tokens read 0.52 bf16 units, where it had read 1.00.
 
@@ -1882,14 +1887,19 @@ is an `ERROR` before the plan; left to its default, the count follows the schedu
 | flag | default | meaning |
 |---|---|---|
 | `--draft-tokens N` | -- | makes the run one with draft tokens: N drafted tokens a step, a whole number from 1. It stands for the object `{"method": "mtp", "num_speculative_tokens": N, "use_local_argmax_reduction": true}`, and a run prints one line for it |
-| `--speculative-config JSON` | -- | the speculative configuration of a client, as the text of a JSON object; it makes the run one with draft tokens as well. Every key is answered (the table below), and a run prints one line for it. Beside `--draft-tokens N` the object is the one that is read, and the two must name one count: two counts are one `ERROR` line before the plan |
+| `--speculative-config JSON` | -- | the speculative configuration of a client, as the text of a JSON object; it makes the run one with draft tokens as well. Every key is answered (the table below), and a run prints one line for it. Beside `--draft-tokens N` the object is the one that is read, and the two must name one count: two counts are one `ERROR` line of the run, before the plan |
 | `--draft-vocab FILE` | -- | read only beside one of the two flags above. With `--model`, required: the JSON list of token ids the drafter proposes from. Without `--model` the flag is an error: the seeded run draws its list from the seed |
-| `--sequences N` | `1` | accepted at 1 only: a run with draft tokens serves one request. Another count, or the list a plain run takes, is one `ERROR` line before the plan: "a session with a drafter serves one sequence: one request, as the drafter rows are for" |
+| `--sequences N` | `1` | accepted at 1 only: a run with draft tokens serves one request. Another count, the list a plain run takes, or a word is one `ERROR` line of the run, before the plan: "a session with a drafter serves one sequence: one request, as the drafter rows are for" |
 | `--force-tokens N` | `32` without `--model`, or what the schedule needs if that is more; off with it | produce exactly N new tokens, ignoring the end token |
 | `--stack`, `--provider BLOCK=KEY`, `--check-kernels` | as in a plain run | the stack and the rows of the MODEL's blocks, in both kinds of its steps: a row selected with `--provider` must serve the verify step and the decode step, or the plan declines by that row's sentence. A block of the drafter has one row; naming one in `--provider` is a usage error |
 | `--dump-tokens FILE` | -- | the file of a plain run with `"sample": "qwen_dense/02_speculative_decode"`, the drafted tokens of a step (`draft_tokens`) and, per prompt, `kept`: the drafted tokens every step kept |
 | `--model`, `--prompt`, `--messages`, `--max-tokens`, `--max-model-len`, `--temperature`, `--text-out`, `--no-stream`, `--layers`, `--reference-precision` | as in a plain run | the flag table at the top of this page; a request body is answered field by field ("A request body and its options"); under `--max-model-len` the limit of new tokens is held together with the rows the last verify step writes behind the last new token (one fewer than the drafted tokens), so the limit that fits is that many smaller than in a plain run |
 | `--dump-census FILE`, `--no-capture`, `--perf` and the flags of the performance mode | -- | not with draft tokens: each is a usage error. A plain run writes the launch records of a decode step, records its step and times it |
+
+A usage error is printed on every host, before anything is imported, with exit code 2. An `ERROR` line of the run -- two
+counts, a `--sequences` other than 1 -- is printed by the run, which starts with its imports and the check that a CUDA
+GPU is there: on a host without one the same command ends in `[02] SKIP needs a CUDA GPU`, exit code 0, and the mistake
+is said where the run can start.
 
 **The speculative configuration.** `--speculative-config` takes the JSON object that says how tokens are drafted,
 as a client writes it. A key of this object selects what is launched, so -- unlike a field of
@@ -1983,7 +1993,7 @@ four-layer model (`--layers 4`, on the stack `fe-cublas`) passed. The memory sen
 6.3 GiB on `fe-cublas` and `reference` and about 6.1 GiB on `native` and `fe-entries`; PyTorch reserved between 3.8
 and 4.6 GiB in the four runs, and the device grew by about 0.2 GiB more in each.
 
-In one process on `native`, three runs of the script with one thing wrong in its loop each, between two runs of the
+In one process on `native`, three runs with draft tokens with one thing wrong in the loop each, between two runs of the
 tree as it is, which passed; each of the three ended in `[02] FAIL`. A drafted token written out where the verify step
 chose another failed `ids` alone; one drafted token kept beyond the compared count failed `tokens`, `drafter cache`,
 `draft proposals`, `acceptance` and `ids`; one kept below it failed `acceptance` alone.

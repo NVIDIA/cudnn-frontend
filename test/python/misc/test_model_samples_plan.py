@@ -402,6 +402,13 @@ def _draft(arguments=()) -> list:
     return list(arguments) if "--speculative-config" in arguments else ["--draft-tokens", "5", *arguments]
 
 
+#: what a run on a provider stack says before it plans, per kind of run: an entry builds its kernel for what that kind runs
+BUILDS = (
+    "{tag} planning: on a GPU an entry of this stack builds its kernel for each {each} now, before anything is loaded (what it needs of the "
+    "installed toolchain is asked here; a first build prints nothing while it runs)"
+)
+
+
 def _sample_main(monkeypatch, capsys, arguments, cc=(10, 0), free=80 * GIB, environment=None):
     """``main()`` of the sample's program on stated device facts, up to its first load: no GPU is touched and nothing is loaded.
     Returns ``(exit code, printed text)``; raises ``AssertionError("reached a load")`` when the run gets that far."""
@@ -462,6 +469,9 @@ def test_the_sample_declines_before_its_first_load_and_checks_the_gpu_before_the
         _sample_main(monkeypatch, capsys, [], cc=(12, 0), free=8 * GIB)
     out = capsys.readouterr().err
     assert f"this stack needs about 6.9 GiB on this GPU for 1 and 4 sequences, one count after the other, {checks}; 8.0 GiB are free" in out
+    # said once, before the tables, in the words of a plain run: a kernel for each sequence count
+    assert [line for line in out.splitlines() if " planning: on a GPU " in line] == [BUILDS.format(tag="[00]", each="sequence count")]
+    assert out.index(" planning: on a GPU ") < out.index("served by (decided before the load")
     assert "[00] cuDNN Frontend 1.33.0 (editable checkout, source hash 0123456789ab; distribution 1.33.0)" in out and "SKIP" not in out
 
 
@@ -1361,6 +1371,9 @@ def test_a_run_with_draft_tokens_plans_every_kind_of_step_before_its_first_load(
     assert "[02] draft vocabulary seeded list (seed 0): 3,880 ids of the model's 15,520, in ascending order" in said
     reductions = "acceptance is scheduled, not measured: the drafted tokens of every step are replaced by the plain run's tokens for 0, 1, .., 5 "
     assert reductions + "positions in turn and by another token behind them | the drafter runs on reference blocks" in lines[0]
+    # said once, before the tables, in the words of a run with draft tokens: a kernel for each kind of step
+    assert [line for line in lines if " planning: on a GPU " in line] == [BUILDS.format(tag="[02]", each="kind of step")]
+    assert lines.index(BUILDS.format(tag="[02]", each="kind of step")) < first
     # eight drafted tokens are nine tokens per sequence: no verify row of a provider stack holds them
     eight = '{"method": "mtp", "num_speculative_tokens": 8, "use_local_argmax_reduction": true}'
     code, out = run("--speculative-config", eight)  # the seeded default of new tokens follows the schedule: 38 here, said in the stop rule
@@ -1450,7 +1463,8 @@ def test_the_help_states_the_memory_of_a_run_with_draft_tokens_as_the_tree_compu
     said = (
         f"about {cublas[0]} GiB of free GPU memory on the stack fe-cublas (about {cublas[3]} GiB on compute capability 12.x), on the stack fe-entries for "
         f"about {entries[0]} GiB on compute capability 10.0, about {entries[1]} GiB on the other 10.x classes and about {entries[3]} GiB elsewhere, and on "
-        f"the stack native, whose library rows need FlashInfer and its kernel-binary package, for about {native[0]} GiB and about {native[1]} GiB there"
+        f"the stack native, whose library rows need FlashInfer and its kernel-binary package, for about {native[0]} GiB on compute capability 10.0 and about "
+        f"{native[1]} GiB on the other 10.x classes: the model as a plain run holds it"
     )
     assert said in " ".join(sample.EPILOG.split()) and "a list of 65,536 ids and the default context length" in " ".join(sample.EPILOG.split())
 
@@ -3035,7 +3049,7 @@ def test_the_report_of_a_replayed_run_and_how_far_its_recomputation_reaches(monk
     step line names the replay with the launches of the recorded sequence -- or the recorded step, where the
     installation states none --, the traced pass prints two GPU-busy figures with their launches and nothing set
     against the period, and no note says what bounds a step.  A run launched from Python prints the lines it printed.
-    And the decode script's own arithmetic: how many steps a replayed checkpoint run records and recomputes."""
+    And a plain run's own arithmetic: how many steps a replayed checkpoint run records and recomputes."""
     from model_samples.timing import Report, Trace
 
     def report(replayed, launches=None, tail=True):

@@ -246,9 +246,12 @@ def _ids_hash(ids) -> str:
     return hashlib.sha256(b"".join(int(i).to_bytes(4, "little") for i in ids)).hexdigest()[:12]
 
 
+#: the object ``--draft-tokens N`` stands for, as the help text writes it: the default object of a client with N in the place of its count
+DRAFT_OBJECT = json.dumps({**json.loads(serving_options.SPECULATIVE_DEFAULT), "num_speculative_tokens": "N"}).replace('"N"', "N")
+
 EPILOG = """\
-The stack of every run is native unless --stack names another: the step is recorded once and replayed for every token.
-On compute capability 10.x its library rows need FlashInfer and its kernel-binary package (pip install -c
+The stack of every run is native unless --stack names another: a plain run records its step once and replays it for
+every token.  On compute capability 10.x its library rows need FlashInfer and its kernel-binary package (pip install -c
 samples/models/constraints-native.txt -r samples/models/requirements-flashinfer.txt; the README: "The rows a library
 serves"); a run without them stops with an ERROR that names the package.  The default run needs no checkpoint; it
 needs a GPU of compute capability 10.x or 12.x.
@@ -259,13 +262,15 @@ without a bf16 copy.  The functional-validation stacks, by --stack alone: fe-ent
 10.0, about 41 GiB on the other 10.x classes, about 57 GiB elsewhere; fe-cublas, which holds a bf16 copy of every
 weight, about 57 GiB.
 With draft tokens (--draft-tokens N, or --speculative-config JSON for a client's object): one request, and every step is
-launched from Python.  With --model it needs a draft vocabulary (--draft-vocab FILE).  With the 27B checkpoint, a list
-of 65,536 ids and the default context length a run asks for about 61 GiB of free GPU memory on the stack fe-cublas
-(about 64 GiB on compute capability 12.x), on the stack fe-entries for about 44 GiB on compute capability 10.0, about
-48 GiB on the other 10.x classes and about 64 GiB elsewhere, and on the stack native, whose library rows need FlashInfer
-and its kernel-binary package, for about 33 GiB and about 37 GiB there: the model as a plain run holds it, a state of
-six tokens per sequence, and the drafter with the bf16 copies its reference blocks multiply on.  Only compute
-capability 10.0 has run with draft tokens.
+launched from Python.  With --model it needs a draft vocabulary (--draft-vocab FILE):
+    python samples/models/run.py --model DIR --draft-tokens 5 --draft-vocab FILE --prompt TEXT
+With the 27B checkpoint, a list of 65,536 ids and the default context length a run asks for about 61 GiB of free GPU
+memory on the stack fe-cublas (about 64 GiB on compute capability 12.x), on the stack fe-entries for about 44 GiB on
+compute capability 10.0, about 48 GiB on the other 10.x classes and about 64 GiB elsewhere, and on the stack native,
+whose library rows need FlashInfer and its kernel-binary package, for about 33 GiB on compute capability 10.0 and about
+37 GiB on the other 10.x classes: the model as a plain run holds it, a state of six tokens per sequence, and the drafter
+with the bf16 copies its reference blocks multiply on.  Only compute capability 10.0 has run with draft tokens: the
+figures of the other classes are the plan's, and no run was made there.
 The generated text goes to standard output; every other line of a run goes to standard error.
 The checkpoint, the memory, the checks, a request body field by field, what a run with draft tokens proves per stack,
 the speculative configuration key by key and every flag: samples/models/qwen_dense/README.md
@@ -392,23 +397,26 @@ def _arguments(argv):
         "reader outside of the run; implies --check-kernels; not with draft tokens",
     )
     _perf_flags(parser)
-    parser.add_argument(
+    # the three flags of a run with draft tokens under a heading of their own, behind the flags both kinds of run share
+    draft_flags = parser.add_argument_group("a run with draft tokens", "--draft-tokens or --speculative-config makes the run one; no other flag does")
+    draft_flags.add_argument(
         "--draft-tokens",
         type=int,
         default=None,
         metavar="N",
-        help="draft N tokens a step with the checkpoint's drafter and keep those the model would have chosen itself: speculative decoding "
-        "for one request, every step launched from Python (--speculative-config takes a client's object in its place)",
+        help="draft N tokens a step, a whole number from 1 (5 in the commands of the README), and keep those the model would have chosen "
+        "itself: speculative decoding for one request, every step launched from Python.  With --model the checkpoint's drafter, which needs "
+        "--draft-vocab; without it the reduced seeded model with a seeded drafter, self-checking.  Beside --speculative-config the client's "
+        "object is the one that is read, and the two must name one count",
     )
-    parser.add_argument(
+    draft_flags.add_argument(
         "--speculative-config",
         default=None,
         metavar="JSON",
         help="the speculative configuration of a client, as the text of a JSON object: a run with draft tokens; every key is answered: read, "
-        "accepted at the value that changes nothing, or an error that names it (--draft-tokens N stands for "
-        f"{serving_options.SPECULATIVE_DEFAULT} with N drafted tokens)",
+        f"accepted at the value that changes nothing, or an error that names it (--draft-tokens N stands for {DRAFT_OBJECT})",
     )
-    parser.add_argument(
+    draft_flags.add_argument(
         "--draft-vocab",
         metavar="FILE",
         help="read only beside one of the two flags above; with --model, required: a JSON list of the token ids the drafter proposes from (the "

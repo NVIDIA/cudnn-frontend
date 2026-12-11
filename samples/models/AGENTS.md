@@ -308,8 +308,9 @@ Each item below once let a wrong provider or a wrong text pass every test; the h
   through); the stand-in keeps the library's defaults and records what it is handed.
 - A number pinned in a test moves with the table: derive it from the plan where possible, else list it among what a new
   row changes.
-- A README call or command block is run as written by a host test; a section names only flags the program
-  has; a README block showing a run's output is rendered from the printing code; say under a shown call what it reads
+- A README call is run as written by a host test. A command block of a page and the flags a section names are held by
+  the page's reviewer: each command is given to the program's own parser, and a section names only flags the program
+  has. A README block showing a run's output is rendered from the printing code; say under a shown call what it reads
   beyond what it prints.
 
 **Kernel check and census**
@@ -491,7 +492,7 @@ A session that is handed the drafter runs the whole step of speculative decoding
 - The names beside a snippet are run as the text says they may be. In the README loop a session that was not handed the checkpoint drew seeded weights, and the drafter's with them, without a word (it now refuses the drafter of a checkpoint by name). The README loop runs as written in a test.
 - Shared weights are described at the session that loaded them: the load now follows `share=` to its end (`Session._weights_owner`) and draws a seeded drafter from the seed its checkpoint records.
 
-## What building the speculative script taught
+## What building the run with draft tokens taught
 
 A run with draft tokens (`run.py --draft-tokens N`; a script of its own when it was built) runs the speculative step
 for one request: its own loop, the speculative
@@ -500,7 +501,8 @@ configuration key by key, the comparison with decode steps and the checks of eve
 - A configuration that selects what is launched has no class "printed and ignored". Unknown keys are `ERROR`; keys that
   are read must be named (a key left to a default selects another launch set); a refused key's value is not printed.
 - A run that compares where another checks nothing needs the verdict's order. A failed line is `FAIL` on every stack,
-  in both kinds of run; one host test holds the one `_verdict` function over every input and to the README table.
+  in both kinds of run; one host test holds the one `_verdict` function over every input, and the README table of the
+  verdicts is held against it by the page's reviewer.
 - What the library's comparison cannot see, the run holds itself. It compares the ids of both arms, with three wrong
   loops run through `main()` on host and device.
 - A default follows what it is the default of. A scheduled run needs enough new tokens to keep every count once: 17 at five drafted tokens, 38 at eight. The default follows the schedule; a typed count is still held.
