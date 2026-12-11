@@ -1752,11 +1752,12 @@ def _kernel(
     # (m, l) = (-inf, 0): the ordered fixup never reads a row's O past its last live chunk.
     skip = tidx < cutlass.Int32(0)  # False
     if cutlass.const_expr(BI and SPLIT_KV > 1 and final_o_tensor is None and not KEY_MASK and not BI_PERSIST):
+        if cutlass.const_expr(use_pdl):
+            # The lengths may come from the previous grid: the skip test reads them only behind the wait.
+            wait_on_dependent_grids()
         s_lo, s_hi, _s_kv, _s_q, _s_ql = _unit_bounds(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, split_idx, seqlen_q, seqlen_kv, tok0)
         skip = (s_lo >= s_hi) & (s_lo == split_idx * cutlass.Int32(BI_CPC * BI_CT))
         if skip:
-            if cutlass.const_expr(use_pdl):
-                wait_on_dependent_grids()
             if cutlass.const_expr(lse_tensor is not None):
                 if tidx < cutlass.Int32(Q_BOX_ROWS):
                     s_tok = tok0 + tidx // cutlass.Int32(HEADS_PER_TILE)
