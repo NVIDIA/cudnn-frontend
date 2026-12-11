@@ -1467,7 +1467,7 @@ def _swap_ab_split(facts):
 
 
 def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
-    """Paged per-tensor FP8 D64 decode with S_q x G within d64_paged_max_rows (32 on cc 10.0 with G dividing 16, else 8),
+    """Paged per-tensor FP8 D64 decode with S_q x G within d64_paged_max_rows (32 on cc 10.0 with G dividing 8, else 8),
     window and sink or not, splits with the swap-AB constants; D128, more live rows, THD, a dense cache and another row keep
     theirs."""
     from dataclasses import replace
@@ -1488,7 +1488,6 @@ def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
         replace(facts, h_q=16, h_kv=2),
         replace(facts, h_q=8, h_kv=8),
         replace(facts, h_q=16, h_kv=2, s_q=2, causal=True, bottom_right=True),
-        replace(facts, h_q=32, h_kv=2),
         replace(facts, h_q=16, h_kv=2, s_q=4, causal=True, bottom_right=True),
     )
     for f in inside:
@@ -1496,7 +1495,7 @@ def test_sm100_fp8_paged_d64_swap_split_model_covers_its_fitted_domain():
     outside = (
         replace(facts, d_qk=128, d_v=128),
         replace(facts, h_q=16, h_kv=2, s_q=2, causal=True, bottom_right=True, device_cc=(10, 3)),
-        replace(facts, h_q=32, h_kv=2, device_cc=(10, 3)),
+        replace(facts, h_q=32, h_kv=2),
         replace(facts, h_q=16, h_kv=2, s_q=5, causal=True, bottom_right=True),
         replace(facts, h_q=6, h_kv=2, s_q=4, causal=True, bottom_right=True),
         replace(facts, thd=True),

@@ -160,7 +160,7 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
             source = "sm100" if body == "swap_ab" else arch
             assert api._k_mod.__file__.endswith("sm100/d256_fp8_single_q/kernel.py" if body == "d256" else f"{source}/d128_fp8_{body}/kernel.py")
             if body == "swap_ab":
-                # Nine or more packed rows fill sixteen live columns on cc 10.0 (D64: a group dividing 16, two groups past 16 rows).
+                # Nine or more packed rows fill sixteen live columns on cc 10.0 (D64: a group dividing 8, two groups past 16 rows).
                 wide = arch == "sm100" and torch.cuda.get_device_capability() == (10, 0) and sq * h > 8 and (max(d, dv) == 128 or 16 % h == 0)
                 n_q = 32 if wide and max(d, dv) <= 64 and sq * h > 16 else 16
                 assert (api._k_mod.STAGES, api._k_mod.COLS, api._k_mod.N_Q) == (5, 16 if wide else 8, n_q)

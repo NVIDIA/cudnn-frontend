@@ -68,8 +68,8 @@ def _group(facts, knobs) -> int:
 
 
 def d64_paged_max_rows(device_cc, group: int) -> int:
-    """Most packed S_q x G rows one paged D64 swap-AB unit holds: 32 for a group dividing 16 on ``D64_WIDE_CCS``, else 8."""
-    return 32 if tuple(device_cc) in D64_WIDE_CCS and 0 < group and 16 % group == 0 else 8
+    """Most packed S_q x G rows one paged D64 swap-AB unit holds: 32 for a group dividing 8 on ``D64_WIDE_CCS``, else 8."""
+    return 32 if tuple(device_cc) in D64_WIDE_CCS and 0 < group and 8 % group == 0 else 8
 
 
 def d64_columns(rows: int, group: int, device_cc, tile_m=None) -> Tuple[int, int]:

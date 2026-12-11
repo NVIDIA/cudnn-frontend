@@ -45,7 +45,7 @@ def _d64_auto_tile(sq, group):
     """(MMA columns, live columns per sixteen-column group) of the automatic paged D64 swap-AB route, or None for multi-Q:
     up to 32 packed rows of a group dividing sixteen on cc 10.0, up to 8 elsewhere."""
     rows = sq * group
-    if torch.cuda.get_device_capability() == (10, 0) and 16 % group == 0 and rows <= 32:
+    if torch.cuda.get_device_capability() == (10, 0) and 8 % group == 0 and rows <= 32:
         return (32, 16) if rows > 16 else (16, 16) if rows > 8 else (16, 8)
     return (16, 8) if rows <= 8 else None
 
