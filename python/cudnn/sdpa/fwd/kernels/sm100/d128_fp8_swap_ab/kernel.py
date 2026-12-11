@@ -156,6 +156,9 @@ O_BLOCKS = TILE_O // 128
 # eight or sixteen live query columns within the 16-column MMA tile; unused P
 # columns are zero-padded.
 COLS = getattr(PARAMS, "decode_live_columns", 0) or 16
+# Under PDL the TMA role releases the dependent grid after its prologue (1) or leaves it to grid exit (0): an early release
+# parks the dependent's CTAs on SMs that later waves of this grid need.
+PDL_EARLY_RELEASE = bool(getattr(PARAMS, "decode_pdl_early_release", 0))
 COL_GROUPS = N_Q // 16
 if COLS not in (8, 16) or (COLS == 8 and N_Q != 16):
     raise ValueError("swap-AB decode: a reduced softmax width needs a single 16-column MMA group")
@@ -378,7 +381,8 @@ def _tmaldg_warp_group(
         wait_on_dependent_grids()
         # The prologue is behind this CTA: release the dependent grid so it stages its own while the mainloop runs (its wait
         # still blocks on this grid's completion and memory flush, wherever this trigger sits).
-        launch_dependent_grids()
+        if cutlass.const_expr(PDL_EARLY_RELEASE):
+            launch_dependent_grids()
 
     lo, hi, eff_seqlen_kv, _eq, _ql = _unit_bounds(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, split_idx, seqlen_q, seqlen_kv, tok0)
     n_tiles = hi - lo
@@ -1184,6 +1188,7 @@ def _host(
     prepared: cutlass.Constexpr[bool] = True,
     descale_s_t: Optional[cute.Tensor] = None,
     scale_s_t: Optional[cute.Tensor] = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
     stream: _cuda_driver.CUstream = None,
 ):
     B, QH, KH, SQ, SKV, _ = problem_size
@@ -1238,10 +1243,11 @@ def _host(
         n_tok_units,
     )
 
-    _kernel(*kernel_args, block_table_tensor, block_table_v_tensor, paged_hnd, False, cutlass.Int32(0), descale_s_t=descale_s_t, scale_s_t=scale_s_t).launch(
+    _kernel(*kernel_args, block_table_tensor, block_table_v_tensor, paged_hnd, use_pdl, cutlass.Int32(0), descale_s_t=descale_s_t, scale_s_t=scale_s_t).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
         stream=stream,
+        use_pdl=use_pdl,
     )
 
 
@@ -1256,6 +1262,7 @@ def compile_prepared(
     paged_hnd: bool = False,
     has_amax: bool = True,
     scale_o_in_combine: bool = False,
+    use_pdl: bool = False,
 ) -> Callable:
     cache_key = _template_key(globals(), locals(), "compile_prepared")
     from cudnn.sdpa.fwd.kernels._fp8_host import compile_host
@@ -1282,6 +1289,7 @@ def compile_prepared(
         paged_hnd,
         optional_amax=True,
         amax_prescaled=True,
+        use_pdl=use_pdl,
     )
 
 

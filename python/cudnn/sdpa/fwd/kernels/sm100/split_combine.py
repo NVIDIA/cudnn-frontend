@@ -63,7 +63,7 @@ words: ``red_m[8]``, ``red_den[8]``, then ``red_acc[8 chains][16 column
 groups][4]``) is lane-written and lane-read at the same per-thread 16-byte
 stride -- 16 threads x 16 B = two full 128-byte bank cycles per chain, no
 descriptor reads it, so it carries no swizzle.  Programmatic dependent launch
-(``compile_ptr(use_pdl=True)``, the sink-free dense half entries): every form
+(``compile_ptr(use_pdl=True)``, the sink-free dense entries, half or quantized): every form
 carries the griddepcontrol pair under one constexpr -- the wait before its
 first global read (the partial slabs are the split tile's output), the release
 right after (the pass has no prologue to overlap) -- and the launch carries the
@@ -2934,6 +2934,7 @@ def _host_ptr_quantized(
     has_scale_o: cutlass.Constexpr[bool],
     stats_log2: cutlass.Constexpr[bool],
     stream: _cuda_driver.CUstream = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Preserve the sink-free quantized entry's original positional ABI."""
     _host_ptr_quantized_sink(
@@ -2950,6 +2951,7 @@ def _host_ptr_quantized(
         has_scale_o,
         stats_log2,
         stream,
+        use_pdl=use_pdl,
     )
 
 
@@ -2970,6 +2972,7 @@ def _host_ptr_quantized_sink(
     stream: _cuda_driver.CUstream = None,
     sinks_ptr: Optional[cute.Pointer] = None,
     q_lens_ptr: Optional[cute.Pointer] = None,
+    use_pdl: cutlass.Constexpr[bool] = False,
 ) -> None:
     """Reduce FP8-input partials, then scale/cast and report the recombined Amax.
 
@@ -3016,6 +3019,7 @@ def _host_ptr_quantized_sink(
         stream,
         sinks,
         q_lens,
+        use_pdl,
     )
     if cutlass.const_expr(amax_o_ptr is not None and not has_scale_o and scale_o_ptr is not None):
         _unscale_amax_kernel(amax_o_ptr, scale_o_ptr).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
@@ -3411,8 +3415,8 @@ def compile_ptr(
     lean-grid-overflow plan at a split of at most ``LEAN_WALK_G_S``
     (``heuristics.decode_combine_lean_walk_selected``).
     The quantized and packed entries ignore every value (always their own kernel).
-    ``use_pdl=True`` (appended; in the key; the sink-free dense half entries
-    ``_host_ptr`` / ``_host_ptr_gated`` only) traces the programmatic-dependent-launch
+    ``use_pdl=True`` (appended; in the key; the sink-free dense entries
+    ``_host_ptr`` / ``_host_ptr_gated`` / ``_host_ptr_quantized`` only) traces the programmatic-dependent-launch
     form of the same reduction: the launch attribute plus every form's
     ``griddepcontrol`` wait before its first read and release right after -- the
     same math, bitwise.  A sink entry declines it (a typed error) until that
@@ -3488,10 +3492,10 @@ def compile_ptr(
         raise ValueError("has_q_lens serves the dense sink entry (the ragged and packed placements have no padded rows)")
     if decode_grid not in (DECODE_GRID_AUTO, DECODE_GRID_ON, DECODE_GRID_OFF, DECODE_GRID_LEAN_WALK):
         raise ValueError("decode_grid must be DECODE_GRID_AUTO, DECODE_GRID_ON, DECODE_GRID_OFF or DECODE_GRID_LEAN_WALK")
-    if use_pdl and (packed or quantized or ragged):
-        raise ValueError("use_pdl=True is served by the dense half entries only (no packed partials, no quantized O, no ragged placement)")
+    if use_pdl and (packed or ragged):
+        raise ValueError("use_pdl=True is served by the dense entries only (no packed partials, no ragged placement)")
     if use_pdl and has_sink:
-        raise ValueError("use_pdl=True is served by the sink-free dense half entries only (the sink entries' programmatic-dependent-launch form is not wired)")
+        raise ValueError("use_pdl=True is served by the sink-free dense entries only (the sink entries' programmatic-dependent-launch form is not wired)")
     _cache_key = _template_key(globals(), locals(), "compile_ptr")
     gmem = cute.AddressSpace.gmem
 

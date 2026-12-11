@@ -4,9 +4,11 @@
 """Fixed swap-AB entry using shared graph lowering services."""
 
 from .contract import Geometry
+from ...sm100.d128_fp8_swap_ab.contract import pdl_fields
 from ..fp8_flavor_contract import padded_shape
 
 
 def lower(spec, facts, knobs, *, lower_impl, knob_type):
-    geometry = Geometry(d_flavor=padded_shape(facts)[0])
-    return lower_impl(spec, facts, geometry.canonical_knobs(knobs or knob_type()), selected_kernel=geometry)
+    knobs = Geometry().canonical_knobs(knobs or knob_type())
+    geometry = Geometry(d_flavor=padded_shape(facts)[0], **pdl_fields(facts, knobs, Geometry.live_columns))
+    return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

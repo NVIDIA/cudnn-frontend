@@ -2974,7 +2974,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             f"decode_q_tile_max={self.decode_q_tile_max} caps the Rubin (cc 10.7) d256 decode route's width table; this plan lowers for "
             f"cc {major}.{minor}, whose decode tile has one routed width",
         )
-        # The split combine's programmatic-dependent-launch form is wired on its sink-free dense half entries only (the sink entries
+        # The split combine's programmatic-dependent-launch form is wired on its sink-free dense entries only (the sink entries
         # carry no use_pdl): a split plan with an attention sink declares use_pdl=False -- refused HERE, before any entry is compiled,
         # on every arch line (the same knob combination compile_ptr refuses; this is the typed decline a ranked plan must see).
         self._not_implemented_error_if(

@@ -5844,6 +5844,8 @@ def lower_dsl_prefill(
         **({"swap_ab": knobs.swap_ab} if knobs is not None and knobs.swap_ab is not None else {}),
         # CLUSTER_K_REDUCE: forwarded only when SET (mismatch admitted it on this row), so only an adapter that declares it sees it.
         **({"cluster_reduce": True} if knobs is not None and knobs.cluster_reduce else {}),
+        # A placement that declares the programmatic-dependent-launch form (the SM100 batch-invariant swap-AB decode tile).
+        **({"use_pdl": True} if getattr(selected_kernel, "use_pdl", False) else {}),
         # BATCH_INVARIANT: forwarded only by a batch-invariant row, so only the adapter that serves the class sees it.
         **({"batch_invariant": True} if spec.capabilities.batch_invariant else {}),
         # FP8 K/V descale_v: compiled in only when the graph declares it (kv_descales admitted the row).
