@@ -164,7 +164,13 @@ the backend's time and follow the rule above. D128 x V192 / V256 lost up to 2.9x
 and lead only past both (0.62-0.92). D_v < D_qk with up to eight query tiles, the last at most half full, trails: 2-3 tiles
 (s_q 129-192, 257-320) ran up to 1.21, and an ABBA ledger (144 seeded cells) found 1.52 at one tile (s_q 64) and 1.08 at
 seven (s_q 777); full tiles at those sizes led at 0.72-0.99 and 24 tiles with a short tail at 0.71-0.96. Over the study the
-placed default led 258 cells, worst 0.99. Dense queries over paged K/V at these widths were not measured and trail with the rule above. Paged
+placed default led 258 cells, worst 0.99. Up to 64 query rows D_v < D_qk instead runs one 64-row tile per sequence
+and head (heuristics._sm120_prefers_tile_m_64: 0.75 of the 128-row tile's time unsplit, 57 of 59 cells faster; past 64 rows 1.12;
+study sm120_paged_thd_wide_m64_20261211, 168 seeded cells, s_q 2-128, b 1-32, KV 512-32k, groups 1-16, bf16 / f16). Plain
+launches within one wave of b * h_q tiles lead with the KV split; fuller launches ran 0.78-1.32 and trail. A 124-cell ABBA ledger
+(s_q <= 64, 88 fit and 36 holdout cells) placed 0.655 / 0.654 of the backend's
+time on 9.24 / 9.30: 55 cells led at 0.385 / 0.384 (0.10-1.02 / 0.09-1.01; the holdout's 14 at 0.12-0.64), and no trailed cell
+exceeded 1.034 / 1.017. Dense queries over paged K/V at these widths were not measured and trail with the rule above. Paged
 decode-shaped graphs that fit the decode tile keep the rules below and study sm120_decode_20261112's entries. The rule covers
 head dims the decode tile can take (d <= 256): wide paged MLA (d512 / D576xV512) runs a different body and leads its MTP rows,
 0.04-0.40 of the backend over 108 nightly cells (deepseek_v4, kimi_k3, s_q 2-4, groups 8-128, run 534 and run 540).
