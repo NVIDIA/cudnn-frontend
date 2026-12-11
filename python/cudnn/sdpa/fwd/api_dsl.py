@@ -7624,7 +7624,8 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             # Quantized split partials exclude the sink; the prepared spec
             # retains api.has_sink and folds it once in the final combine.
             has_sink=self.has_sink and not (self._fp8 and self.split_kv > 1),
-            stats_log2=self.stats_log2 and self.split_kv == 1,
+            # The kernel keeps split partials natural-log; a THD split's packed combine reads this flag for the final base.
+            stats_log2=self.stats_log2 and (self.split_kv == 1 or self.packed_thd_split),
             thd_varlen=self.thd,
             q_tile=self.q_tile,
             kv_tile=self.kv_tile,

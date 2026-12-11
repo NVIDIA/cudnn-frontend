@@ -1188,6 +1188,15 @@ def test_sm120_frost_paged_thd_split_determinism(dtype_name, d, packed, split_kv
     test_thd_batch_and_golden(dtype_name, 1, packed, 64, d=d, arch="sm120", tile_m=tile_m, split_kv=split_kv)
 
 
+@pytest.mark.parametrize("dtype_name,d,packed,split_kv,tile_m", [("bfloat16", 128, False, 3, 64), ("float16", 64, True, 2, 128), ("float16", 64, True, 1, 128)])
+def test_sm120_frost_paged_thd_split_stats_log2(dtype_name, d, packed, split_kv, tile_m):
+    """A THD graph asking for base-2 Stats gets them under a KV split too: the partials stay natural-log and the packed
+    combine converts once."""
+    from native_d64_paged_thd_determinism import test_thd_batch_and_golden
+
+    test_thd_batch_and_golden(dtype_name, 1, packed, 64, d=d, arch="sm120", tile_m=tile_m, split_kv=split_kv, stats_log2=True)
+
+
 @pytest.mark.parametrize(
     "dtype_name,d,d_v,tile_m,tile_n",
     [
