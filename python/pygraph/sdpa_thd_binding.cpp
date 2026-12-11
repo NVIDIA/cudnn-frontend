@@ -317,6 +317,7 @@ class SdpaThdBinder {
             off_partial_lse_ = split[3];
             // A fifth field: the partial token budget of a device-chosen split count (splits_ is then its maximum).
             split_rows_            = split.size() == 5 ? split[4] : 0;
+            pointer_split_         = py::hasattr(spec, "pointer_split") && py::cast<bool>(spec.attr("pointer_split"));
             const int64_t split_dq = integer(spec, "d_qk"), split_dv = integer(spec, "d_v");
             const bool d64_split = cga_tile_m_ == 128 && split_dq == 64 && split_dv == 64;
             const bool d128_split =
@@ -325,15 +326,23 @@ class SdpaThdBinder {
             const bool d576_split = cga_tile_m_ == 128 && split_dq == 576 && split_dv == 512;
             // SM90 three-WG paged split: 64-row tiles, any admitted head pair through D512; the combine folds sinks.
             const bool sm90_split = cga_tile_m_ == 64 && paged_ && split_dq <= 512 && split_dv <= 512;
-            if ((has_sink_ && !(d576_split || sm90_split || (paged_ && d128_split && split_dq == 128))) ||
+            // Pointer-host paged splits (SM120 general tile): half head pairs through D256, no tensor maps; the combine
+            // folds sinks.
+            const bool pointer_split =
+                pointer_split_ && paged_ && split_rows_ == 0 && split_dq <= 256 && split_dv <= 256;
+            if ((has_sink_ &&
+                 !(d576_split || sm90_split || pointer_split || (paged_ && d128_split && split_dq == 128))) ||
                 splits_ <= 1 || split_capacity_ <= 0 || split_capacity_ > INT32_MAX || off_partial_o_ < 0 ||
                 off_partial_lse_ < 0 || off_partial_o_ % 16 || off_partial_lse_ % 16 || split_rows_ < 0 ||
-                split_rows_ > INT32_MAX || !(d64_split || d128_split || d256_split || d576_split || sm90_split))
+                split_rows_ > INT32_MAX ||
+                !(d64_split || d128_split || d256_split || d576_split || sm90_split || pointer_split))
                 invalid("invalid prepared packed split geometry");
             const int64_t partial_rows = multiply(split_rows_ ? split_rows_ : multiply(splits_, split_capacity_), qh_);
             // A device-chosen count also keeps one count word after the partial Stats.
             const int64_t count_bytes = split_rows_ ? 16 : 0;
-            if (off_partial_o_ < add(off_o_desc_, multiply(add(b_, 3), 128)) ||
+            // A pointer host reserves no per-sequence descriptors ahead of its partials.
+            const int64_t descriptor_bytes = pointer_split ? 0 : multiply(add(b_, 3), 128);
+            if (off_partial_o_ < add(off_o_desc_, descriptor_bytes) ||
                 off_partial_lse_ < add(off_partial_o_, multiply(partial_rows, multiply(split_dv, 4))) ||
                 integer(spec, "scratch_bytes") < add(add(off_partial_lse_, multiply(partial_rows, 4)), count_bytes))
                 invalid("packed split workspace regions overlap or exceed the reservation");
@@ -403,7 +412,7 @@ class SdpaThdBinder {
             const bool sm90_split = !quantized_ && paged_ && cga_tile_m_ == 64 && splits_ > 1;
             if ((quantized_ && !nonpaged_fp8_origin_caps && mx_scales_ && paged_) ||
                 (splits_ != 1 && !d64_split && !d128_split && !d192_split && !d256_split && !d576_split &&
-                 !sm90_split) ||
+                 !sm90_split && !pointer_split_) ||
                 has_gate_)
                 invalid(
                     "physical THD origins require ungated half unsplit/D64/D128 split/nonpaged D192 split/D256 "
@@ -412,7 +421,7 @@ class SdpaThdBinder {
                     "per-tensor FP8/nonpaged MXFP8 map or FP8/MXFP8 per-port-capacity pointer-origin plans");
             auto specs = py::cast<py::tuple>(spec.attr("origin_specs"));
             if (specs.size() != 5) invalid("physical THD origins require five ports");
-            if (d64_split || d128_split || d192_split || d256_split || d576_split) {
+            if (!pointer_split_ && (d64_split || d128_split || d192_split || d256_split || d576_split)) {
                 if ((d64_split || d128_split || d192_split) && specs[static_cast<size_t>(Q)].is_none())
                     invalid("physical D64/D128/D192 split plans require Q offsets");
                 // Origin maps/rows precede compact partials in the same caller workspace.
@@ -1220,6 +1229,7 @@ class SdpaThdBinder {
     int64_t wave_envelope_ = 0, resident_units_ = 0, initial_wave_limit_ = 0;
     int64_t unit_rows_, unit_heads_;
     int64_t splits_ = 1, split_capacity_ = 0, off_partial_o_ = 0, off_partial_lse_ = 0, split_rows_ = 0;
+    bool pointer_split_ = false;  // the spec's pointer_split: partials of a pointer host without tensor maps
     int64_t sq_max_ = 0, lse_elements_ = 0, lse_span_ = 0, live_sq_max_ = -1;
     std::array<int64_t, 3> lse_strides_{};
     bool lse_padded_    = false;
@@ -1273,6 +1283,7 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_stats_stride_override", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_sm90_paged_packed_split", [](py::object) { return true; })
+        .def_prop_ro_static("supports_pointer_paged_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_split_sink", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_d64_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_d64_split_physical_origins", [](py::object) { return true; })

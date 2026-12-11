@@ -1179,6 +1179,15 @@ def test_sm120_frost_paged_thd_packed_determinism(dtype_name, d, tile_n):
     test_thd_batch_and_golden(dtype_name, 1, True, tile_n, d=d, arch="sm120", tile_m=128)
 
 
+@pytest.mark.parametrize("dtype_name,d,packed,split_kv,tile_m", [("float16", 128, False, 3, 64), ("bfloat16", 64, True, 2, 128)])
+def test_sm120_frost_paged_thd_split_determinism(dtype_name, d, packed, split_kv, tile_m):
+    """THD queries split over K/V on the half general tile (sinks folded in the packed combine): fixed split counts keep
+    replay, batch invariance and goldens."""
+    from native_d64_paged_thd_determinism import test_thd_batch_and_golden
+
+    test_thd_batch_and_golden(dtype_name, 1, packed, 64, d=d, arch="sm120", tile_m=tile_m, split_kv=split_kv)
+
+
 @pytest.mark.parametrize(
     "dtype_name,d,d_v,tile_m,tile_n",
     [

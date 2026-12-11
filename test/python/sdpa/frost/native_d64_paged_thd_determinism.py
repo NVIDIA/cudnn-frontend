@@ -24,6 +24,8 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
 
     if arch == "sm107":
         _rubin_only()
+    # The SM120 packed combine folds the sink into split partials; the SM100 split runs without one.
+    with_sink = split_kv == 1 or arch == "sm120"
     dtype = getattr(torch, dtype_name)
     d_v = d_v or d
     kv_dtype = getattr(torch, kv_name or dtype_name)
@@ -69,7 +71,7 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
                 is_causal=True,
                 causal_bottom_right=True,
                 window_size_left=73,
-                has_sink=split_kv == 1,
+                has_sink=with_sink,
                 seq_kv_lens_present=True,
                 paged_page_size=page,
                 paged_max_seq_len_kv=page * blocks,
@@ -103,7 +105,7 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
             v,
             obind,
             lflat,
-            sinks=sink if split_kv == 1 else None,
+            sinks=sink if with_sink else None,
             seq_q_lens=ql,
             seq_kv_lens=kl,
             block_table=tables[0],
@@ -125,7 +127,7 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
             diagonal = torch.arange(nq)[:, None] + nk - nq
             keys = torch.arange(nk)[None, :]
             scores.masked_fill_((keys > diagonal) | (keys < diagonal - 73), -torch.inf)
-            all_scores = torch.cat([scores, sink.cpu().double().view(h, 1, 1).expand(h, nq, 1)], -1) if split_kv == 1 else scores
+            all_scores = torch.cat([scores, sink.cpu().double().view(h, 1, 1).expand(h, nq, 1)], -1) if with_sink else scores
             ref_o = (all_scores.softmax(-1)[..., :nk].nan_to_num() @ vv).transpose(0, 1)
             ref_lse = all_scores.logsumexp(-1).t()
             torch.testing.assert_close(oflat[offset : offset + nq].cpu().double(), ref_o, atol=0.003, rtol=0.02)
