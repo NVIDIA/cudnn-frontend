@@ -124,6 +124,7 @@ from cudnn.sdpa.fwd.engines import (
     packed_thd_split,
     thd_split_domain,
     sm90_paged_thd_domain,
+    sm120_thd_split_domain,
     _selected_d_shape,
     _synth_kv_padding,
     _thd_decode_leg,
@@ -285,9 +286,15 @@ _SPLIT_KV_COMBINE_FLOOR = 0.35
 # regret 5.3% -> 0.5%, worst 43% -> 21%; any floor in [0.02, 0.1] makes the same choices.
 _SM120_SPLIT_KV_MIN_TILES = 1
 _SM120_SPLIT_KV_COMBINE_FLOOR = 0.1
+# SM120 paged THD prefill on the general tile (_sm120_paged_thd_split): a CTA costs about one KV tile beyond its loop and a partial
+# about 0.02, so the launch splits until one wave is full. 3 and 6 fill it where 4 and 8 spill a tail wave. The forced ladder
+# (study sm120_paged_thd_split_20261210) ran splits up to 16 on launches up to 1.4 waves deep; deeper launches keep the constants above.
+_SM120_PAGED_THD_SPLIT_MAX_WAVES = 1.5
+_SM120_PAGED_THD_SPLIT = dict(min_tiles=1, cta_cost=1.0, combine_cost=0.02, combine_floor=0.02, candidates=[1, 2, 3, 4, 6, 8, 16])
 # SM120 THD prefill packs GQA by default up to this many query tokens (packing shares each K/V tile across the group) ...
 _SM120_THD_PACK_MAX_SQ = 64
-# ... once the packed launch has this many 128-row units; fewer leave the machine idle either way and await a KV split.
+# ... once the packed launch has this many 128-row units. A smaller launch packs only over paged K/V, where the KV split
+# refills the machine; unsplit, it idles either way.
 _SM120_THD_PACK_MIN_UNITS = 64
 # SM80 (A100, 108 SMs), half d128 dense causal graphs on the adapter's 128-row query tile: the model sees that
 # tile and the 64-key KV tile (_sm80_chunk_split), with these two constants. Fitted on a forced split ladder
@@ -2675,6 +2682,14 @@ def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
     return (facts.causal and facts.h_q // facts.h_kv in (4, 8, 16)) or facts.s_q <= SM90_PAGED_THD_DECODE_MAX_S_Q
 
 
+def _sm120_paged_thd_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:
+    """SM120 paged THD graphs whose general-tile launch takes the split model: plain or causal masks without a sink, window, bias
+    or kv_mask (the timed domain)."""
+    if not (facts.has_paged_kv and sm120_thd_split_domain(caps, facts) and not sm120_decode_tile(caps, tile_m)):
+        return False
+    return not (facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask)
+
+
 def _sm90_paged_thd_packed(caps: Capabilities, facts) -> bool:
     """The SM90 paged THD split domain packs every group the 64-row Q tile divides (packed 0.22-0.99 of unpacked on F1K's rows), and
     on the three-WG body's whole-group band (config_sm90.packs_whole_group) a group it does not divide."""
@@ -2683,7 +2698,7 @@ def _sm90_paged_thd_packed(caps: Capabilities, facts) -> bool:
 
 
 def _sm120_thd_packed(caps: Capabilities, facts) -> bool:
-    """SM120 THD queries pack a short, plain (unwindowed, sink-free) GQA graph whose packed launch fills the machine."""
+    """SM120 THD queries pack a short, plain (unwindowed, sink-free) GQA graph whose packed launch fills the machine or splits KV."""
     group = facts.h_q // facts.h_kv if facts.h_kv > 0 else 1
     units = facts.b * facts.h_kv * _ceil_div(facts.s_q * group, 128)
     return (
@@ -2693,7 +2708,7 @@ def _sm120_thd_packed(caps: Capabilities, facts) -> bool:
         and facts.s_q <= _SM120_THD_PACK_MAX_SQ
         and facts.window_left is None
         and not facts.has_sink
-        and units >= _SM120_THD_PACK_MIN_UNITS
+        and (units >= _SM120_THD_PACK_MIN_UNITS or _sm120_paged_thd_split(caps, facts, None))
     )
 
 
@@ -3110,6 +3125,9 @@ def _sm100_fp8_window_split_pack(caps: Capabilities, facts, cga: Optional[int]) 
 def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pack_g: int = 1, cga: Optional[int] = None) -> dict:
     """The constants choose_split_kv takes in place of the shared (SM100-fitted) ones, for the machines fitted on their own."""
     if caps.sm_lo == 120 and not (caps.is_fp8 or caps.is_mxfp8):
+        units = facts.b * (facts.h_q // pack_g) * _ceil_div(facts.s_q * pack_g, tile_m or 128)
+        if _sm120_paged_thd_split(caps, facts, tile_m) and units <= _SM120_PAGED_THD_SPLIT_MAX_WAVES * (facts.device_sm_count or 0):
+            return dict(_SM120_PAGED_THD_SPLIT)
         return dict(min_tiles=_SM120_SPLIT_KV_MIN_TILES, combine_floor=_SM120_SPLIT_KV_COMBINE_FLOOR)
     if _sm80_chunk_split(caps, facts, tile_m):
         return dict(cta_cost=_SM80_SPLIT_KV_CTA_COST, combine_cost=_SM80_SPLIT_KV_COMBINE_COST)
@@ -3338,7 +3356,7 @@ def _split_points(
     # A windowed FP8 sink graph keeps the unsplit plan (its splits are unmeasured), except on the paged D64 swap-AB tile,
     # whose split was fitted under a window; MXFP8 keeps it too, and a gated graph's split (the gate rides its combine) carries no sink.
     if (
-        (facts.thd and not ragged_decode and not _sm90_paged_thd_split(caps, facts))
+        (facts.thd and not ragged_decode and not _sm90_paged_thd_split(caps, facts) and not _sm120_paged_thd_split(caps, facts, tile_m))
         or (
             facts.has_sink
             and (

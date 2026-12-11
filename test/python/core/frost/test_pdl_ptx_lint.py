@@ -42,6 +42,17 @@ def test_s1_checks_every_function_on_its_own():
     assert [name for name, _ in s1_violations(ptx)] == ["b"]
 
 
+L2_HINT = "\tprefetch.global.L2 \t[%rd1];"
+TMA_L2_HINT = "\tcp.async.bulk.prefetch.tensor.2d.L2.global.tile [%rd11, {%r1, %r2}];"
+
+
+@pytest.mark.parametrize("hint", [L2_HINT, TMA_L2_HINT], ids=["prefetch", "tensor-prefetch"])
+def test_s1_flags_a_prefetch_and_ignores_the_descriptor_prefetch(hint):
+    assert s1_violations(_entry("\n".join([hint, WAIT, LOAD]))) == [("k", hint.strip())]
+    assert s1_violations(_entry("\n".join([WAIT, hint, LOAD]))) == []
+    assert s1_violations(_entry("\n".join(["\tprefetch.tensormap \t[%rd8];", WAIT, LOAD]))) == []
+
+
 def test_s3_flags_a_spin_behind_the_release():
     assert s3_violations(_entry("\n".join([RELEASE, SPIN]))) == [("k", "$L__BB0_1")]
     assert s3_violations(_entry("\n".join([SPIN, RELEASE]))) == []

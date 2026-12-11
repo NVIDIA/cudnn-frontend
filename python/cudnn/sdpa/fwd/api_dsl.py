@@ -7144,9 +7144,10 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             self._not_implemented_error_if(
                 self.split_kv > 1
                 and not fp8_paged
+                and not self.thd
                 and self.tile_m not in _SM120_DECODE_Q_TILES
                 and _sm120_pick_flavor(int(self.q_desc.shape[3]), int(self.v_desc.shape[3]), False) not in _SM120_WIDE_F16_FLAVORS,
-                "SM120 paged KV split requires a decode tile (tile_m=16 or 32) or a D512/D576 tile",
+                "SM120 paged KV split requires a decode tile (tile_m=16 or 32), a D512/D576 tile, or THD queries",
             )
             self._not_implemented_error_if(not self.seq_kv_lens_present, "SM120 paged KV requires device KV lengths")
             self._value_error_if(
@@ -7548,7 +7549,11 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             #
             # Half templates and qualified per-tensor FP8/MXFP8 lowering write
             # sink-free partials; only the final combine folds the sink.
-            self._not_implemented_error_if(self.thd, "split_kv > 1 is dense-only (THD packs its own flat grid)")
+            # THD queries over paged K/V split on the half general tile: compact per-token partials, then the packed combine.
+            self._not_implemented_error_if(
+                self.thd and (not self.paged or self._fp8 or self.flavor is not None or decode_tile or self.thd_stats_padded or self.batch_invariant),
+                "split_kv > 1 over THD queries runs on the FP16/BF16 general tile over paged K/V with ragged Stats",
+            )
             self._value_error_if(
                 self.has_sink
                 and self._fp8
@@ -7575,6 +7580,7 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             # Paged per-tensor FP8 splits the per-batch masked KV range; an empty chunk writes the combine's identity.
             self._value_error_if(
                 (self.seq_kv_lens_present or self.seq_q_lens_present)
+                and not self.thd
                 and not (self.paged and (decode_tile or self.flavor in _SM120_WIDE_F16_FLAVORS or (self._fp8 and self._pertensor))),
                 "split_kv > 1 with device lengths requires a native paged decode, D512/D576 or per-tensor FP8 tile",
             )
@@ -7595,6 +7601,7 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
         self.head_dim_qk = int(d_q)
         self.head_dim_v = int(d_v)
         self._check_native_dense_layouts()
+        self.packed_thd_split = self.thd and self.split_kv > 1
         self._is_supported = True
 
         self._logger.debug("check_support completed successfully")
@@ -7643,7 +7650,8 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             # Quantized split partials exclude the sink; the prepared spec
             # retains api.has_sink and folds it once in the final combine.
             has_sink=self.has_sink and not (self._fp8 and self.split_kv > 1),
-            stats_log2=self.stats_log2 and self.split_kv == 1,
+            # The kernel keeps split partials natural-log; a THD split's packed combine reads this flag for the final base.
+            stats_log2=self.stats_log2 and (self.split_kv == 1 or self.packed_thd_split),
             thd_varlen=self.thd,
             q_tile=self.q_tile,
             kv_tile=self.kv_tile,
@@ -7677,7 +7685,8 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             skv=1,
             d_qk=self.head_dim_qk,
             d_v=self.head_dim_v,
-            has_lse=(self.lse_desc is not None) or self.split_kv > 1,
+            # A THD split always writes partial Stats; has_lse names the final (declared) output there.
+            has_lse=(self.lse_desc is not None) or (self.split_kv > 1 and not self.thd),
             lse_head_major=self.thd_stats_head_major,
             lse_head_stride=self.thd_stats_head_stride,
             lse_padded_rows=self.s_q_max if self.thd_stats_padded else 0,
@@ -7927,9 +7936,26 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             # SM120 has no per-sequence O descriptor. This common ABI slot is dead.
             off_o_desc=0,
             scratch_bytes=self.scratch_workspace_bytes(),
+            split_workspace=self._thd_workspace_layout()[0],
+            pointer_split=getattr(self, "packed_thd_split", False),
             total_q=self.max_total_seq_len_q,
             total_kv=self.max_total_seq_len_kv,
         )
+
+    def _thd_workspace_layout(self):
+        """``(split layout or None, scratch bytes)``: the THD metadata, then a split's compact partial
+        regions sized for the bounded packed-Q capacity."""
+        from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
+
+        base = ws_align(THD_WORK_META_WORDS(self.batch_size) * 4)
+        if not getattr(self, "packed_thd_split", False):
+            return None, base
+        from cudnn.sdpa.fwd.prepared import thd_split_workspace
+
+        capacity = self.batch_size * self.s_q_max
+        if self.max_total_seq_len_q is not None:
+            capacity = min(capacity, self.max_total_seq_len_q)
+        return thd_split_workspace(base, self.split_kv, capacity, self.h_q, self.head_dim_v)
 
     def _execute_thd(
         self,
@@ -8016,12 +8042,11 @@ class SdpaFwdDslSm120(SdpaFwdDsl):
             # kernel (issue #552). No sinks-dummy chunk: the kernel None-specializes
             # on sinks. No O-descriptor chunk: SM120 stores O with plain
             # guarded GMEM stores, so THD needs no per-sequence tensor maps.
-            from cudnn.frost.tile_dsl.thd import THD_WORK_META_WORDS
-
             # [kv | cu_q | cu_k | remap | live | ctr | unit prefix]: the setup
             # launch publishes the remap-ordered unit prefix the kernel's unit
-            # decode binary-searches (thd_decode_unit_prefix).
-            return ws_align(THD_WORK_META_WORDS(self.batch_size) * 4)
+            # decode binary-searches (thd_decode_unit_prefix). A split appends
+            # its partial regions.
+            return self._thd_workspace_layout()[1]
         if self.split_kv > 1:
             # Split-major partial slabs (see the SM100 sibling): O_s in the O
             # dtype (half) + lse_s fp32, carved from the caller's workspace.

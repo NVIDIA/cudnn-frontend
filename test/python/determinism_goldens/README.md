@@ -31,6 +31,22 @@ ordered fixup and carry no such form.
 Not covered: SM103 (declined), other SM100 SM counts (the heuristics do not apply the form there), the concurrent-load replay of the D256 suite, golden records for
 the D128 form, and equality across split counts or with the unsplit plan (not expected).
 
+### SM120 THD-Q paged-KV half forward, split KV (2026-12-10 PT)
+
+`sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_split_determinism` runs the same harness with the KV
+walk split on engine 20544 and the partials folded by the packed combine (sink included): FP16 D128 unpacked M64/N64 at
+split 3 and BF16 D64 packed M128/N64 at split 2. A fixed split count fixes the reduction order, so replay, batch invariance
+(inserted, removed and reordered sequences) and goldens hold as in the unsplit sections below; goldens are
+`9e65719bf18ebccb/sdpa-half-d{64,128}-thd-paged-*-split{2,3}-sm120-m{64,128}.json` (two new files, recorded with
+`CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_split_determinism or thd_packed_determinism or thd_wide_determinism or thd_determinism"` | 16 passed (the two cases above plus the fourteen below) |
+
+Not covered: SM121, and equality across split counts (the heuristic's split count follows the launch size, so a batch
+that changes the unit count may change the split and the bits; the fixed-split cases above pin it).
+
 ### SM120 THD-Q paged-KV half forward, packed GQA (2026-12-09 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_packed_determinism` runs the same harness with the
