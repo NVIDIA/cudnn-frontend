@@ -52,12 +52,28 @@ class BlockGemm:
     scaled = False
     biased = False
 
-    def __init__(self, knobs: Knobs, in_fmt: str, out_fmt: str, cta_chunks: bool = False, enable_pdl: bool = False, a_box_rows: int = 0):
+    def __init__(
+        self,
+        knobs: Knobs,
+        in_fmt: str,
+        out_fmt: str,
+        cta_chunks: bool = False,
+        enable_pdl: bool = False,
+        a_box_rows: int = 0,
+        b_prefetch_tiles: int = 0,
+    ):
         """``a_box_rows``: load only the first ``a_box_rows`` rows of each A tile (a multiple of 8 below ``tile_m``; 1-CTA, no
         M cluster, one M tile). The unloaded smem rows feed only output rows past M, which the store clips, so the kept rows'
-        bits are those of the full box."""
+        bits are those of the full box.
+
+        ``b_prefetch_tiles`` (PDL only): release the dependents at entry, and before the PDL wait prefetch the first
+        ``b_prefetch_tiles`` k-tiles of the CTA's first B tile into L2. B must be the weight, which no grid ahead on the stream
+        writes; A, the scales and the bias are read only after the wait. A prefetch moves no value into the CTA, so the bits are
+        unchanged."""
         self.knobs = knobs
         self.enable_pdl = enable_pdl
+        assert not b_prefetch_tiles or enable_pdl, "the B prefetch overlaps the PDL wait"
+        self.b_prefetch_tiles = b_prefetch_tiles
         self.a_box_rows = a_box_rows
         if a_box_rows:
             assert a_box_rows % 8 == 0 and a_box_rows < knobs.tile_m, (a_box_rows, knobs)
@@ -178,6 +194,9 @@ class BlockGemm:
         cc = st.cta_chunks  # the in-CTA chunk fold (static); its count is the operands' batch extent
         chunk_count = n_chunks if cc else 1
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        if cutlass.const_expr(self.b_prefetch_tiles > 0):
+            # the dependents launch now, so their weight prefetch overlaps this grid; they still wait for its completion
+            cute.arch.griddepcontrol_launch_dependents()
         if warp_idx == TMA_WARP:
             cpasync.prefetch_descriptor(tma_atom_a)
             cpasync.prefetch_descriptor(tma_atom_b)
@@ -258,12 +277,6 @@ class BlockGemm:
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
         )
         pipeline_init_arrive(cluster_shape_mn=sync_shape, is_relaxed=True)
-        if cutlass.const_expr(self.enable_pdl):
-            # the preceding grid's writes (the operands, the scales, the output's last readers) are complete and visible
-            cute.arch.griddepcontrol_wait()
-        alpha = None
-        if cutlass.const_expr(self.scaled):
-            alpha = CuteF32.mul(a_scale[0], b_scale[0])  # the chain's alpha: one .rn multiply per CTA on the device
 
         # --- operand staging: smem rings, multicast masks, global tiles and partitions
         sA = smem.allocate_tensor(
@@ -340,6 +353,27 @@ class BlockGemm:
             sched_bidx = (cutlass.Int32(0), cutlass.Int32(0), sched_bidx[2])
             sched_grid = (cutlass.Int32(1), cutlass.Int32(1), sched_grid[2])
         tile_sched = TileScheduler.create(tile_sched_params, sched_bidx, sched_grid)
+        if cutlass.const_expr(self.b_prefetch_tiles > 0):
+            if warp_idx == TMA_WARP:
+                first = tile_sched.initial_work_tile_info()
+                if first.is_valid_tile:
+                    coord = first.tile_idx
+                    chunk = coord[2]  # the producer's first chunk: the tile's own, the split's rank, or the in-CTA fold's first
+                    if cutlass.const_expr(C > 1):
+                        chunk = rank
+                    if cutlass.const_expr(cc):
+                        chunk = cutlass.Int32(0)
+                    with cute.arch.elect_one():
+                        for kk in cutlass.range_constexpr(self.b_prefetch_tiles):
+                            if kk < k_tile_cnt:
+                                cute.prefetch(tma_atom_b, tBgB[(None, coord[1], kk, chunk)])
+        if cutlass.const_expr(self.enable_pdl):
+            # the preceding grid's writes (the operands, the scales, the output's last readers) are complete and visible;
+            # everything above is address arithmetic, barrier setup and the weight's L2 prefetch
+            cute.arch.griddepcontrol_wait()
+        alpha = None
+        if cutlass.const_expr(self.scaled):
+            alpha = CuteF32.mul(a_scale[0], b_scale[0])  # the chain's alpha: one .rn multiply per CTA on the device
         pipeline_init_wait(cluster_shape_mn=sync_shape)
         tmem.allocate(st.num_tmem_alloc_cols)
         # Only MMA and epilogue warps consume TMEM. The TMA warp can start its first transfer during allocation.
@@ -437,7 +471,7 @@ class BlockGemm:
                 )
 
         cute.arch.sync_threads()
-        if cutlass.const_expr(self.enable_pdl):
+        if cutlass.const_expr(self.enable_pdl and self.b_prefetch_tiles == 0):
             cute.arch.griddepcontrol_launch_dependents()
         tmem.relinquish_alloc_permit()
         tmem.free(tmem.retrieve_ptr(ACC_DTYPE))

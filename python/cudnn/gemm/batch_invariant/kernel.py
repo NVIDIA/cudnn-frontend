@@ -37,14 +37,22 @@ def _a_box_rows(m, knobs):
 
 
 class _Gemm:
-    def __init__(self, b_major, chunks, biased, knobs, out_fmt, pdl, a_box_rows=0):
+    def __init__(self, b_major, chunks, biased, knobs, out_fmt, pdl, a_box_rows=0, b_prefetch_tiles=0):
         self.b_major = b_major
         self.chunks = chunks
         self.biased = biased
         self.out_dtype = OUT_DT[out_fmt]
         self.workspace_split = chunks > 1 and not knobs.cta_chunks and knobs.cluster_k == 1
         body = BiasedBlockGemm if biased and not self.workspace_split else BlockGemm
-        self.body = body(knobs, "bf16", "f32" if self.workspace_split else out_fmt, cta_chunks=knobs.cta_chunks, enable_pdl=pdl, a_box_rows=a_box_rows)
+        self.body = body(
+            knobs,
+            "bf16",
+            "f32" if self.workspace_split else out_fmt,
+            cta_chunks=knobs.cta_chunks,
+            enable_pdl=pdl,
+            a_box_rows=a_box_rows,
+            b_prefetch_tiles=b_prefetch_tiles,
+        )
 
     @cute.jit
     def __call__(
@@ -117,9 +125,10 @@ def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16"):
     knobs, chunks = cfg.knobs, cfg.chunks
     pdl = graph_pdl_default()
     a_rows = _a_box_rows(m, knobs)
+    b_prefetch = cfg.b_prefetch_tiles if pdl else 0
     with device_context(device):
         launch = compile_cached(
-            _Gemm(b_major, chunks, bias, knobs, out_fmt, pdl, a_rows),
+            _Gemm(b_major, chunks, bias, knobs, out_fmt, pdl, a_rows, b_prefetch),
             *([Int64(0)] * 5),
             Int32(0),
             Int32(0),
@@ -130,7 +139,8 @@ def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16"):
             cache_key=f"batch_invariant_persistent_bf16_v2_{b_major}_{chunks}_{int(bias)}_{knobs}"
             + ("" if out_fmt == "bf16" else f"_{out_fmt}")
             + ("_pdl" if pdl else "")
-            + (f"_a{a_rows}" if a_rows else ""),
+            + (f"_a{a_rows}" if a_rows else "")
+            + (f"_bpf{b_prefetch}" if b_prefetch else ""),
             symbol="batch_invariant_gemm_bf16",
             options="--enable-tvm-ffi",
         )

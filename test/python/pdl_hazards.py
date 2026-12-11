@@ -6,8 +6,11 @@ child process compiles.  Not a test module; imported by name (``test/python`` is
 
 The two lint rules, per ``.entry`` / ``.func`` body of a PTX text:
 
-* S1: no global access (``ld.global`` / ``st.global`` / ``atom.global`` / ``red.global`` / ``cp.async.bulk`` / ``cp.reduce.async.bulk``)
-  and no ``clusterlaunchcontrol`` in front of the body's first ``griddepcontrol.wait``.
+* S1: no global access (``ld.global`` / ``st.global`` / ``atom.global`` / ``red.global`` / ``cp.async.bulk`` / ``cp.reduce.async.bulk``
+  / a ``prefetch`` into L1 or L2) and no ``clusterlaunchcontrol`` in front of the body's first ``griddepcontrol.wait``.  One
+  exemption: a TMA L2 prefetch (``cp.async.bulk.prefetch.tensor...L2``) whose tensor map is a kernel parameter the caller declares
+  read-only across the PDL edge (``read_only_maps``): a weight that is a graph input, which no grid ahead on the stream writes.
+  The map must trace to that parameter in the PTX. A prefetch of any other tensor stays a finding: a predecessor could produce it.
 * S2: every kernel LAUNCHED with PDL holds a ``griddepcontrol.wait``.  Which kernels are PDL launches is not in the PTX: the probe
   child records it at the DSL's launch op (:func:`dump_ptx`), and :func:`pdl_lint` checks every recorded PDL launch, so a kernel
   that never waits is a failure, not a body the lint skips.
@@ -28,7 +31,12 @@ import time
 from typing import Dict, List, NamedTuple
 
 _BODY = re.compile(r"^\s*(?:\.visible\s+|\.weak\s+)?\.(?:entry|func)\s+(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)", re.M)
-_GLOBAL = re.compile(r"^\s*(?:@!?%\w+\s+)?(?:ld|st|atom|red)(?:\.\w+)*\.global\b|^\s*(?:@!?%\w+\s+)?cp\.(?:reduce\.)?async\.bulk\b|clusterlaunchcontrol")
+_GLOBAL = re.compile(
+    r"^\s*(?:@!?%\w+\s+)?(?:ld|st|atom|red)(?:\.\w+)*\.global\b|^\s*(?:@!?%\w+\s+)?cp\.(?:reduce\.)?async\.bulk\b"
+    r"|^\s*(?:@!?%\w+\s+)?prefetchu?(?:\.global)?\.L[12]\b|clusterlaunchcontrol"
+)
+_TMA_L2_PREFETCH = re.compile(r"^\s*(?:@!?%\w+\s+)?cp\.async\.bulk\.prefetch\.tensor\.\w+\.L2\.global\S*\s*\[\s*([%\w$]+)")
+_MAP_PARAM = re.compile(r"^\s*\.param\s+\.align\s+64\s+\.b8\s+([\w$]+)\[128\]")
 _SPIN_LOAD = re.compile(r"^\s*(?:@!?%\w+\s+)?ld(?:\.\w+)*\.(?:acquire|relaxed|volatile)(?:\.\w+)*\.global\b|^\s*(?:@!?%\w+\s+)?ld\.volatile\.global\b")
 _LABEL = re.compile(r"^\s*(\$?[\w$]+):\s*$")
 _BRANCH = re.compile(r"\bbra(?:\.uni)?\s+(\$?[\w$]+)\s*;")
@@ -45,18 +53,50 @@ def _bodies(ptx):
     return out
 
 
-def s1_violations(ptx):
+def s1_violations(ptx, read_only_maps=None):
     """``[(function, line)]``: the first global access or CLC query in front of the first wait, per function that waits (which
-    functions must wait is :func:`pdl_lint`'s job)."""
-    return [(name, early) for name, lines in _bodies(ptx) if (early := _early_access(lines)) is not None]
+    functions must wait is :func:`pdl_lint`'s job).  ``read_only_maps``: see :func:`pdl_lint`."""
+    return [(name, early) for name, lines in _bodies(ptx) if (early := _early_access(lines, _exempt_maps(name, read_only_maps))) is not None]
 
 
-def _early_access(lines):
-    """The first global access or CLC query in front of the first wait of one body; ``None`` without either."""
+def _exempt_maps(name, read_only_maps):
+    """The tensor-map ordinals ``read_only_maps`` declares for the body ``name`` (matched by substring)."""
+    return frozenset(i for key, ordinals in (read_only_maps or {}).items() if key in name for i in ordinals)
+
+
+def _map_ordinal(lines, before, reg):
+    """The ordinal, among the body's 128-byte tensor-map parameters, of the map ``reg`` addresses at line ``before``; ``None``
+    unless ``reg`` is the parameter itself or a ``cvta.param`` of a register last set to it."""
+    maps = [m.group(1) for ln in lines if (m := _MAP_PARAM.match(ln))]
+    for _ in range(2):  # the map register, then the register its cvta.param reads
+        if reg in maps:
+            return maps.index(reg)
+        src = None
+        for ln in reversed(lines[:before]):
+            m = re.match(rf"^\s*(cvta\.param\.u64|mov\.[bu]64)\s+{re.escape(reg)}\s*,\s*([%\w$]+)\s*;", ln)
+            if m:
+                src = m.group(2)
+                break
+        if src is None:
+            return None
+        reg = src
+    return maps.index(reg) if reg in maps else None
+
+
+def _early_access(lines, exempt_maps=frozenset()):
+    """The first global access or CLC query in front of the first wait of one body; ``None`` without either.  A TMA L2 prefetch
+    of a map in ``exempt_maps`` (ordinals among the body's tensor-map parameters) is not an access."""
     wait = next((i for i, ln in enumerate(lines) if "griddepcontrol.wait" in ln), None)
     if wait is None:
         return None
-    return next((ln.strip() for ln in lines[:wait] if _GLOBAL.search(ln)), None)
+    for i, ln in enumerate(lines[:wait]):
+        if not _GLOBAL.search(ln):
+            continue
+        m = _TMA_L2_PREFETCH.match(ln)
+        if m and _map_ordinal(lines, i, m.group(1)) in exempt_maps:
+            continue
+        return ln.strip()
+    return None
 
 
 def s3_violations(ptx):
@@ -139,9 +179,11 @@ def dump_ptx(tmp_path, script, *argv, paths=()) -> PtxDump:
     return PtxDump({p.name: p.read_text() for p in sorted(dump.rglob("*.ptx"))}, json.loads(record.read_text()))
 
 
-def pdl_lint(dump: PtxDump) -> List[str]:
+def pdl_lint(dump: PtxDump, read_only_maps=None) -> List[str]:
     """Every rule over a probe's dump; ``[]`` when clean.  S2 and S1 cover every recorded PDL launch, S3 every compiled body.
-    A dump with no PDL launch, or a PDL launch whose body is not in the PTX, is a finding: the lint would otherwise check nothing."""
+    A dump with no PDL launch, or a PDL launch whose body is not in the PTX, is a finding: the lint would otherwise check nothing.
+    ``read_only_maps``: ``{kernel-name substring: tensor-map ordinals}`` (0-based, in parameter order) whose tensors no grid ahead
+    on the stream writes, so S1 lets a TMA L2 prefetch of them run ahead of the wait."""
     bodies = {}
     for text in dump.ptx.values():
         for name, lines in _bodies(text):
@@ -156,7 +198,7 @@ def pdl_lint(dump: PtxDump) -> List[str]:
             found.append(f"{name}: launched with PDL, no PTX body of that name (bodies: {sorted(bodies)})")
         elif not any("griddepcontrol.wait" in ln for ln in body):
             found.append(f"{name}: launched with PDL, never executes griddepcontrol.wait (S2)")
-        elif (early := _early_access(body)) is not None:
+        elif (early := _early_access(body, _exempt_maps(name, read_only_maps))) is not None:
             found.append(f"{name}: {early} in front of the first wait (S1)")
     for text in dump.ptx.values():
         found += [f"{fn}: spins at {label} after launch_dependents (S3)" for fn, label in s3_violations(text)]

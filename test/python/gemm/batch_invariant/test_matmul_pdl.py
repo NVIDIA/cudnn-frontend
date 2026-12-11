@@ -125,5 +125,7 @@ def test_ptx_waits_before_global_access_and_never_spins_after_release(gemm_devic
     if not graph_pdl_default():  # CUDNN_FRONTEND_DISABLE_PDL=1: the GEMM launches, plainly
         assert dump.launches and not any(dump.launches.values()), dump.launches
         return
-    findings = pdl_lint(dump)
+    # the kernel's tensor maps in parameter order are A, B (the weight, a graph input no grid ahead writes), C: its decode
+    # path prefetches B into L2 ahead of the wait
+    findings = pdl_lint(dump, read_only_maps={"BlockGemm": (1,)})
     assert not findings, "\n".join(findings)
