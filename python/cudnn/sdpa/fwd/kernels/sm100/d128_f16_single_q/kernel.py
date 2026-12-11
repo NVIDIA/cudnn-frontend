@@ -3739,7 +3739,8 @@ def _correction_warp_group(
                 o_row_valid = q_row_global < cutlass.Int32(_ocu[n_batch + batch_idx + cutlass.Int32(1)]) - _o_cu_q_b
                 _o_base = thd_port_origin(thd_origins, thd_o_row, batch_idx, _o_cu_q_b) if cutlass.const_expr(thd_origins is not None) else _o_cu_q_b
                 o_row_batch = cutlass.Int32(0)
-                o_row = cutlass.Int32(_o_base + cutlass.Int64(q_row_global))
+                # 64-bit: an O port's origins may address past 2**31 token rows (sparse ragged offsets).
+                o_row = cutlass.Int64(_o_base + cutlass.Int64(q_row_global))
             _store_o_tile_direct(
                 o_direct,
                 tmem_base_epi,
