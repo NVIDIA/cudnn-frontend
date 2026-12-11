@@ -633,6 +633,11 @@ class CompiledGdn:
             )
             self.open_launch = None
             self.phase_launches = {}
+            # the one-token step and the fill behind a longer call: bf16 rows, plain gates, one head count
+            self.step_served = self.io_name == "bfloat16" and not self.safe_gate and not self.use_beta_sigmoid and HK == HO == HQ == int(v.dim[-2])
+            self.step_call = self.step_served and tokens == B
+            self.step_launch = None
+            self.fill_launch = None
         if self.use_qk_l2norm and not self.output_normalized_rows:
             regions.append(("q_n", layout.add(self.q_rows * HQ * K * 2), self.io_name, (self.q_rows, HQ, K)))
             if not self.has_k_normalized:
@@ -904,13 +909,49 @@ class CompiledGdn:
         self.run_warmup_forward(*launch, **buffers, checkpoint_every_n_tokens=self.checkpoint, scale=self.scale, stream=stream)
 
     def run_open_chunk(self, q, k, v, g, beta, cu, pool, o, final_state, a_log, dt_bias, state_indices, open_chunk, positions, region, stream) -> None:
-        """The slot form of the ``call_invariant`` forward: ``enter``, the forwards of the phases the call's shape allows
-        (each over the pool, on the tables ``enter`` wrote) and ``leave``."""
-        from .common.gdp_slot import format_word
+        """The slot form of the ``call_invariant`` forward.  A call of one token per sequence by its shape is the step of
+        ``kernel/gdp_step_f16.py``; any other call is ``enter``, the forwards of the phases its shape allows (each over
+        the pool, on the tables ``enter`` wrote), ``leave`` and the fill that brings the step regions to the new position."""
+        from .common.gdp_slot import FORMAT_STEP, format_word
         from .common.piece_chain import LENGTH_RULE_PIECE_TOKENS
         from .kernel import gdp_open_chunk_f16 as slot_kernels
 
         slot = dict(zip(self.slot_names, self.slot_carve.carve(data_ptr(open_chunk), self.slot_bytes, self.device)))
+        word = format_word(self.heads_k, self.heads_v, self.n_heads_out, self.io_name, self.gate_name, self.beta_name)
+        if self.step_served:
+            from .kernel import gdp_step_f16 as step_kernels
+
+            word |= FORMAT_STEP
+            step = dict(
+                positions=positions,
+                cu_seqlens=cu,
+                state_indices=state_indices,
+                header=slot["header"],
+                q=q,
+                k=k,
+                v=v,
+                gate=g,
+                beta=beta,
+                slot_beta=slot["slot_beta"],
+                slot_g=slot["slot_g"],
+                pool=pool,
+                o=o,
+            )
+            step_launch = dict(
+                row_bytes=int(open_chunk.stride()[0]),
+                n_pool=int(open_chunk.shape[0]),
+                word=word,
+                max_tokens=LENGTH_RULE_PIECE_TOKENS,
+                scale=self.scale,
+                num_ctas=self.num_seqs * self.n_heads_out,
+                stream=stream,
+            )
+            build = dict(log_gate=self.log_gate, heads=self.n_heads_out, device=self.device, stream=stream)
+            if self.step_call:
+                if self.step_launch is None:
+                    self.step_launch = step_kernels.build_step(step, fill=False, **build)
+                step_kernels.run_step(self.step_launch, step, fill=False, **step_launch)
+                return
         buffers = dict(
             positions=positions,
             cu_seqlens=cu,
@@ -942,7 +983,7 @@ class CompiledGdn:
         launch = dict(
             row_bytes=int(open_chunk.stride()[0]),
             n_pool=int(open_chunk.shape[0]),
-            word=format_word(self.heads_k, self.heads_v, self.n_heads_out, self.io_name, self.gate_name, self.beta_name),
+            word=word,
             max_tokens=LENGTH_RULE_PIECE_TOKENS,
             num_ctas=min(self.num_sm, self.num_seqs),
             stream=stream,
@@ -999,6 +1040,10 @@ class CompiledGdn:
                 )
             self.run_warmup_forward(*compiled, **forward, checkpoint_every_n_tokens=0, scale=self.scale, stream=stream)
         slot_kernels.run_leave(leave, buffers, **launch)
+        if self.step_served:
+            if self.fill_launch is None:
+                self.fill_launch = step_kernels.build_step(step, fill=True, **build)
+            step_kernels.run_step(self.fill_launch, step, fill=True, **step_launch)
 
     def run_chain(
         self, q, k, v, g, beta, cu, state0, composed, o, final_state, state_checkpoints, a_log, dt_bias, state_indices, region, stream, lead_buffers

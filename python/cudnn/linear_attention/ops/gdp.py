@@ -1798,10 +1798,11 @@ def gated_delta_product(
             (:func:`gated_delta_product_open_chunk_size`) that makes a sequence resumable at any token.  Row
             ``state_indices[i]`` of it and of the fp32 ``initial_state`` pool are sequence ``i``'s slot: the pool row is
             the state at the sequence's last 64-token boundary and the buffer row holds the inputs (k, v, beta and g
-            rows as given) of the tokens behind that boundary.  The call replays those tokens with its own from the
-            boundary state, returns ``O`` for its own tokens only, and leaves the slot at the new last boundary.  The
-            outputs and the slot are the bytes one call over the whole sequence gives, however the sequence is cut
-            into calls, one token per call included.  The kernels read and write the slots on the device: the call's
+            rows as given) of the tokens behind that boundary and the open 64-row chunk of the one-token step.  A call
+            of several tokens replays the open tokens with its own from the boundary state; a call of one token per
+            sequence continues the open chunk.  Either returns ``O`` for its own tokens only and leaves the slot at
+            the new position.  The outputs, the pool row and the slot's live bytes are those one call over the whole
+            sequence gives, however the sequence is cut into calls.  The kernels read and write the slots on the device: the call's
             launches follow from its shapes alone, so it can be captured in a CUDA graph and replayed at other
             positions.  Requires ``state_indices`` and ``positions``; the pool is always written.  A call holds 1 to
             4096 sequences and a sequence over a slot at most 8192 tokens; q and k are normalized by the caller

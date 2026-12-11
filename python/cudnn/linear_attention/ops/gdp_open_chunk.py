@@ -3,7 +3,7 @@
 
 """Host side of the ``open_chunk`` slots of ``gated_delta_product(..., call_invariant=True)``: the buffer's size and the
 checks of the slot operands that need no value from the device.  The row layout is ``frost/common/gdp_slot.py``'s; the
-engine reads and writes the slots on the device (``frost/kernel/gdp_open_chunk_f16.py``)."""
+engine reads and writes the slots on the device (``frost/kernel/gdp_open_chunk_f16.py``, ``frost/kernel/gdp_step_f16.py``)."""
 
 from typing import Optional
 

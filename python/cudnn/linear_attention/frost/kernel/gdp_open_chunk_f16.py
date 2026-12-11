@@ -17,8 +17,8 @@ to three sequences of the ``call_invariant`` forward, each from the state pool r
 that the open block takes to the slot, writes the three phases' token counts (``cu``), sequence plans and pool rows,
 packs the gates and betas each phase reads and leaves each phase's token count as the word that enables its forward.
 A sequence whose position, slot or token range is refused gets no tokens in any phase.  ``leave`` runs behind them: it
-stores the tokens behind the new last boundary in the slot, zeroes the rows behind them, writes the header and fills
-the O rows of a refused sequence with NaN.
+stores the tokens behind the new last boundary in the slot, writes the header and fills the O rows of a refused sequence
+with NaN.  The fill build of ``gdp_step_f16.py`` then brings the heads' step regions to the header's position.
 
 Nothing here depends on the host knowing a position: the launches and their shapes follow from the operand shapes.
 """
@@ -147,44 +147,6 @@ def copy_tokens(
         token = u // cutlass.Int32(heads_o)
         head = u - token * cutlass.Int32(heads_o)
         (slot_g + (cutlass.Int64(dst_token + token) * cutlass.Int64(heads_o) + cutlass.Int64(head))).store(mG[src_token + token, head])
-        u = u + cutlass.Int32(BLOCK)
-
-
-@cute.jit
-def zero_tokens(
-    tidx,
-    geometry: cutlass.Constexpr,
-    mSlotK,
-    mSlotV,
-    mSlotBeta,
-    mSlotG,
-    row,
-    row_bytes,
-    first_token,
-):
-    """Zero the slot's rows of the tokens from ``first_token`` to the end of the block, by every thread of the CTA."""
-    steps, heads_k, heads_v, heads_o, d_k, d_v = geometry
-    io_bytes = cutlass.const_expr(mSlotK.element_type.width // 8)
-    zero = cutlass.Int32(0)
-    count = cutlass.Int32(BLOCK_TOKENS) - first_token
-    for heads, dim, table in ((heads_k, d_k, mSlotK), (heads_v, d_v, mSlotV)):
-        vectors_per_token = cutlass.const_expr(steps * heads * dim * io_bytes // 16)
-        slot_base = table.iterator.toint() + row * row_bytes + cutlass.Int64(first_token) * cutlass.Int64(vectors_per_token * 16)
-        u = tidx
-        while u < count * cutlass.Int32(vectors_per_token):
-            st_global_v4(slot_base + cutlass.Int64(u) * cutlass.Int64(16), (zero, zero, zero, zero), cutlass.Int32)
-            u = u + cutlass.Int32(BLOCK)
-    beta_bytes = cutlass.const_expr(mSlotBeta.element_type.width // 8)
-    slot_beta = mSlotBeta.iterator.raw_ptr() + row * (row_bytes // cutlass.Int64(beta_bytes)) + cutlass.Int64(first_token) * cutlass.Int64(steps * heads_o)
-    u = tidx
-    while u < count * cutlass.Int32(steps * heads_o):
-        (slot_beta + cutlass.Int64(u)).store(cutlass.Float32(0.0).to(mSlotBeta.element_type))
-        u = u + cutlass.Int32(BLOCK)
-    g_bytes = cutlass.const_expr(mSlotG.element_type.width // 8)
-    slot_g = mSlotG.iterator.raw_ptr() + row * (row_bytes // cutlass.Int64(g_bytes)) + cutlass.Int64(first_token) * cutlass.Int64(heads_o)
-    u = tidx
-    while u < count * cutlass.Int32(heads_o):
-        (slot_g + cutlass.Int64(u)).store(cutlass.Float32(0.0).to(mSlotG.element_type))
         u = u + cutlass.Int32(BLOCK)
 
 
@@ -429,10 +391,6 @@ def frost_gdp_open_chunk_leave(
         if good:
             if tokens >= cutlass.Int32(BLOCK_TOKENS):
                 copy_tokens(tidx, geometry, mK, mV, mG, mBeta, mSlotK, mSlotV, mSlotBeta, mSlotG, row, row_bytes, left, first + length - left, cutlass.Int32(0))
-                zero_tokens(tidx, geometry, mSlotK, mSlotV, mSlotBeta, mSlotG, row, row_bytes, left)
-            else:
-                if position == cutlass.Int64(0):
-                    zero_tokens(tidx, geometry, mSlotK, mSlotV, mSlotBeta, mSlotG, row, row_bytes, left)
         else:
             if (first >= cutlass.Int32(0)) and (length > cutlass.Int32(0)) and (first + length <= total):
                 u = tidx
