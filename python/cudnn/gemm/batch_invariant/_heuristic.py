@@ -47,7 +47,7 @@ CONSTANTS: Dict[str, float] = dict(
     eff16b=0.15,  # transaction efficiency of a B box 16 bytes wide ...
     eff32b=0.2,  # ... 32 bytes ...
     eff64b=0.6,  # ... 64 bytes (128 and wider: 1)
-    pair_eff64b=0.72,  # the 2-CTA pair's 64-byte B half with 16-bit inputs (the pair's MMA still spans the full tile N)
+    pair_eff64b=0.72,  # the 2-CTA pair's 64-byte B half with 16-bit inputs on sm_100 / sm_103 (the pair's MMA spans the full tile N)
     mcast_pow=1.25,  # multicast divides an operand's traffic by cluster_dim ** mcast_pow
     l2_frac=1.0,  # the shared L2 fabric delivers this fraction of SMs x load bandwidth in aggregate
     l2_resident=0.6,  # the fraction of the L2 the HBM traffic model may keep resident between a panel's uses
@@ -196,8 +196,8 @@ def estimate_cycles(
     # alike in both layouts, per MMA column: a 4-bit element is a column like an 8-bit one
     wb = tn / group * max(eb, 1.0)
     b_eff = p["eff16b"] if wb <= 16 else p["eff32b"] if wb <= 32 else p["eff64b"] if wb <= 64 else 1.0
-    if k.use_2cta_instrs and eb >= 2 and 32 < wb <= 64:
-        b_eff = p["pair_eff64b"]
+    if k.use_2cta_instrs and eb >= 2 and 32 < wb <= 64 and part.family in ("sm_100", "sm_103"):
+        b_eff = p["pair_eff64b"]  # sm_107 keeps eff64b: the pair loses there
     if k.swap_ab:
         b_eff = 1.0  # the swapped record's narrow tile is the token tile, one per CTA for the whole K: no such cost is measured for it
     a_bytes = rows * kk * ea / (cn ** p["mcast_pow"])
