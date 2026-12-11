@@ -34,6 +34,7 @@ import gzip
 import json
 import math
 import os
+import re
 import sys
 
 csv.field_size_limit(1 << 30)
@@ -294,7 +295,7 @@ def _tensors(f):
 
 
 def _cell(board, direction, suite, phase, f, legs, prov):
-    f = _tensors(f)
+    f = _tensors(dataclasses.replace(f, backend_lead_engine=lead_engine(legs["cudnn"][1])))
     return dict(
         **prov,
         board=board,
@@ -347,6 +348,16 @@ _SIG = (
     ("TILE_CGA_M", "cga"),
     ("SCHED_POLICY", "sched_policy"),
 )
+
+
+_BACKEND_ENGINE = re.compile(r"(?:^|plan=)eng(\d+)")
+
+
+def lead_engine(detail):
+    """Engine id of the backend leg's plan (``plan=engN_...``): the ``backend_lead_engine`` fact ``rank`` gives placement.
+    None when the leg recorded no plan."""
+    m = _BACKEND_ENGINE.search(detail or "")
+    return int(m.group(1)) if m else None
 
 
 def plan_signature(detail: str) -> str:
@@ -474,7 +485,7 @@ def extract_studies(study_paths, out, per_entry=8):
         def facts(rec, sm):
             f = (_facts_bias if st["adapter"] == "bias" else gen.ADAPTERS[st["adapter"]])(rec["cudnn"]["case"], st)
             f = dataclasses.replace(f, device_sm_count=sm, is_backward=direction == "bwd") if sm else f
-            return _tensors(f)
+            return _tensors(dataclasses.replace(f, backend_lead_engine=lead_engine(rec["cudnn"].get("plan"))))
 
         good = []
         for rec in recs:

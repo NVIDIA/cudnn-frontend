@@ -13,7 +13,8 @@ pick (``be``) and the FROST plan ``plan`` that the default dispatch runs (``fr``
 
 Every cell records its provenance: ``backend``, the cuDNN version the backend leg ``be`` was timed on, and ``fe``, the
 frontend commit whose default FROST plan ``fr`` prices. A cell without them is refused: a timing is only evidence for the
-backend it was taken on (a newer backend can make a FROST lead stale).
+backend it was taken on (a newer backend can make a FROST lead stale). Facts carry ``backend_lead_engine``, the engine
+of the backend leg's plan, where the source record kept it, so rules that read it are scored on the engine that was timed.
 
 For each cell the test asks the family's ``propose`` which leg runs first and prices it: regret = t(leg) / min(be, fr).
 
@@ -202,6 +203,9 @@ def _check(level):
     for k in report:
         tiers[k[:-1]].add(k[-1])
     print(f"classes timed on one backend tier only: {sum(len(t) == 1 for t in tiers.values())} of {len(tiers)}")
+    print(
+        f"cells without the backend's lead engine: {sum('backend_lead_engine' not in c['facts'] for cs in selected.values() for c in cs)} of {sum(map(len, selected.values()))}"
+    )
     stale = [s for (_, _, _, ss) in report.values() for s in ss]
     n_cells = sum(map(len, selected.values()))
     assert len(stale) <= STALE_BOUND * n_cells, (
@@ -243,6 +247,7 @@ def test_fixture_is_well_formed():
             assert cell["study"] in data["meta"]["studies"]
         else:
             assert tuple(cell["facts"]["device_cc"]) == tuple(data["meta"][cell["board"]]["cc"])
+        assert isinstance(cell["facts"].get("backend_lead_engine", 0), int)
         pools = cell["facts"].get("paged_pool_counts")
         if pools:
             assert [cell["facts"]["k_t"][0][0], cell["facts"]["v_t"][0][0]] == pools
