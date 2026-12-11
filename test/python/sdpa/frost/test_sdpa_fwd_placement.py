@@ -1246,6 +1246,28 @@ def test_sm90_paged_thd_packed_domain_packs_splits_and_places():
 
 
 @pytest.mark.L0
+def test_sm120_paged_thd_split_proposed_and_admitted():
+    """SM120 THD queries over paged K/V: an underfilled short-Q launch on the general tile leads with an admitted split; a launch
+    already several waves deep, windows and sinks stay unsplit."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch
+    from cudnn.sdpa.fwd.kernels.sm120.half_exact_contract import GENERAL
+
+    row = next(s for s in ENGINE_SPECS if s.name == GENERAL)
+    f = lambda **over: _sm107_paged_facts(
+        **{**dict(b=1, h_q=16, h_kv=16, s_q=8, s_kv=8192, max_total_seq_len_q=8, device_cc=(12, 0), device_sm_count=188), **over}
+    )
+
+    def first(row, x):
+        return next(k for k in heuristics._knob_sets(row, x) if mismatch(row.capabilities, x, k) is None)
+
+    for x in (f(), f(d_qk=64, d_v=64), f(causal=False, bottom_right=False), f(h_q=64, h_kv=8, s_q=2, max_total_seq_len_q=2)):
+        assert first(row, x).split_kv > 1, x
+    assert (first(row, f(b=64, max_total_seq_len_q=512)).split_kv or 1) == 1  # 1024 unsplit units: past five waves
+    for x in (f(window_left=1024), f(has_sink=True)):
+        assert first(row, x).split_kv in (None, 1), x
+
+
+@pytest.mark.L0
 def test_sm90_paged_thd_decode_splits_and_places():
     """Study sm90_paged_thd_decode_20261201: SM90 THD-Q paged decode / MTP (S_q <= 16) of any group, causal or mask-free, takes
     the SM90 split model (packed where the group divides the 64-row tile or packs whole) and leads ahead of the padded-Q paged table, except
