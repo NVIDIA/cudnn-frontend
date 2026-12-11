@@ -218,7 +218,9 @@ constexpr std::array<const char *, NumHostSlots> host_slot_names = {"q_ptr",
 constexpr std::array<HostSlot, 4> pointer_slots                  = {QPtr, KPtr, VPtr, OPtr};
 // K/V side-scale host slots, in the order of sf_index_.
 constexpr std::array<const char *, 4> sf_slot_names = {"sf_k_ptr", "sf_v_ptr", "sf_k_strides", "sf_v_strides"};
-constexpr std::array<HostSlot, 4> stride_slots      = {QStrides, KStrides, VStrides, OStrides};
+// The batch-invariant class's per-row key mask host slots, in the order of key_mask_index_.
+constexpr std::array<const char *, 2> key_mask_slot_names = {"key_mask_ptr", "key_mask_strides"};
+constexpr std::array<HostSlot, 4> stride_slots            = {QStrides, KStrides, VStrides, OStrides};
 
 struct BoundLaunch {
     py::object frame;
@@ -263,6 +265,9 @@ class SdpaThdBinder {
         kv_pack_     = py::hasattr(spec, "nvfp4_kv") && py::cast<bool>(spec.attr("nvfp4_kv")) ? 2 : 1;
         side_scales_ = kv_pack_ == 2 || (py::hasattr(spec, "kv_scale_th") && py::cast<bool>(spec.attr("kv_scale_th")));
         if (side_scales_ && (quantized_ || !paged_)) invalid("THD K/V side scales bind a half plan over paged K/V");
+        // The per-row key mask (padded (B, 1, S_q_max, W) int32 words), bound per call like the side scales.
+        key_mask_ = py::hasattr(spec, "has_key_mask") && py::cast<bool>(spec.attr("has_key_mask"));
+        if (key_mask_ && quantized_) invalid("a THD key mask binds a half plan");
         fixed_batch_         = py::hasattr(spec, "fixed_batch") && py::cast<bool>(spec.attr("fixed_batch"));
         workspace_alignment_ = py::hasattr(spec, "workspace_alignment") ? integer(spec, "workspace_alignment") : 16;
         if (workspace_alignment_ < 16 || (workspace_alignment_ & (workspace_alignment_ - 1)))
@@ -449,6 +454,11 @@ class SdpaThdBinder {
             auto found = std::find(order.begin(), order.end(), sf_slot_names[i]);
             if (side_scales_ && found == order.end()) invalid("a K/V side-scale plan's host has no scale slots");
             sf_index_[i] = found == order.end() ? SIZE_MAX : static_cast<size_t>(found - order.begin());
+        }
+        for (size_t i = 0; i < key_mask_slot_names.size(); ++i) {
+            auto found = std::find(order.begin(), order.end(), key_mask_slot_names[i]);
+            if (key_mask_ && found == order.end()) invalid("a key-mask plan's host has no key_mask slots");
+            key_mask_index_[i] = found == order.end() ? SIZE_MAX : static_cast<size_t>(found - order.begin());
         }
         // The batch-invariant D256 prefill's merged-O scratch, at this workspace offset, bound in o_partial_ptr. Its
         // leading bi_om_lock_words Int32 slot locks are zeroed on the launch stream before every launch.
@@ -821,15 +831,18 @@ class SdpaThdBinder {
             py::object scale,
             int64_t gate_index,
             py::object o_scale         = py::none(),
-            py::object kv_block_scales = py::none()) const {
+            py::object kv_block_scales = py::none(),
+            py::object key_mask        = py::none()) const {
         if (o_scale.is_none() != (o_scale_index_ == SIZE_MAX))
             invalid(o_scale.is_none() ? "this plan needs its o_scale (descale_v) per call"
                                       : "this plan takes no o_scale");
         if (kv_block_scales.is_none() == side_scales_)
             invalid(kv_block_scales.is_none() ? "this K/V plan needs its side scales per call"
                                               : "this plan takes no K/V side scales");
+        if (key_mask.is_none() == key_mask_)
+            invalid(key_mask.is_none() ? "this plan needs its key_mask per call" : "this plan takes no key_mask");
         auto bound = bind_launch(pack, indices, workspace, stream, std::move(scale), gate_index);
-        if ((!o_scale.is_none() || !kv_block_scales.is_none()) && !bound.frame.is_none()) {
+        if ((!o_scale.is_none() || !kv_block_scales.is_none() || !key_mask.is_none()) && !bound.frame.is_none()) {
             py::list args(bound.frame);
             if (!o_scale.is_none()) args[o_scale_index_] = o_scale;
             if (!kv_block_scales.is_none()) {
@@ -841,6 +854,13 @@ class SdpaThdBinder {
                 args[sf_index_[2]] = sf[1];
                 args[sf_index_[1]] = sf[2];
                 args[sf_index_[3]] = sf[3];
+            }
+            if (!key_mask.is_none()) {
+                // (key_mask_ptr, (batch, row) element strides), validated against the graph's declaration in Python.
+                auto km = py::cast<py::tuple>(key_mask);
+                if (km.size() != 2) invalid("a key_mask is (ptr, (batch, row) strides)");
+                args[key_mask_index_[0]] = km[0];
+                args[key_mask_index_[1]] = km[1];
             }
             bound.frame = py::tuple(args);
         }
@@ -910,8 +930,8 @@ class SdpaThdBinder {
                                          &workspace_device);
         // Complete unsupported producer protocols in the existing shared Python
         // normalizer. Never re-read supported operands or discard observations.
-        if (scratch_bytes_ < 0 || o_scale_index_ != SIZE_MAX || side_scales_ || !py::cast<py::list>(read[1]).empty() ||
-            read[2].is_none())
+        if (scratch_bytes_ < 0 || o_scale_index_ != SIZE_MAX || side_scales_ || key_mask_ ||
+            !py::cast<py::list>(read[1]).empty() || read[2].is_none())
             return read;
         const auto extent = py::cast<py::tuple>(read[2]);
         const int64_t ptr = py::cast<int64_t>(extent[0]);
@@ -1197,6 +1217,8 @@ class SdpaThdBinder {
     int64_t kv_pack_      = 1;
     bool side_scales_     = false;
     std::array<size_t, 4> sf_index_{SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
+    bool key_mask_ = false;
+    std::array<size_t, 2> key_mask_index_{SIZE_MAX, SIZE_MAX};
     std::array<size_t, NumHostSlots> index_;
     std::array<std::array<int64_t, 6>, 4> declarations_;
     std::array<int, 4> dtype_code_, dtype_bits_;
@@ -1260,6 +1282,8 @@ init_sdpa_thd_binding(py::module_ &m) {
         .def_prop_ro_static("supports_mixed_fp8_kv", [](py::object) { return true; })
         .def_prop_ro_static("supports_o_scale", [](py::object) { return true; })
         .def_prop_ro_static("supports_kv_side_scales", [](py::object) { return true; })
+        // The batch-invariant class's per-row key mask over THD queries, bound per call (``key_mask`` of execute).
+        .def_prop_ro_static("supports_key_mask_thd", [](py::object) { return true; })
         .def_prop_ro_static("supports_native_d576_packed_split", [](py::object) { return true; })
         .def_prop_ro_static("supports_paged_physical_origins", [](py::object) { return true; })
         .def_prop_ro_static("supports_thd_score_outputs", [](py::object) { return true; })
@@ -1314,7 +1338,8 @@ init_sdpa_thd_binding(py::module_ &m) {
              py::arg("scale")           = py::none(),
              py::arg("gate")            = -1,
              py::arg("o_scale")         = py::none(),
-             py::arg("kv_block_scales") = py::none());
+             py::arg("kv_block_scales") = py::none(),
+             py::arg("key_mask")        = py::none());
 }
 
 }  // namespace python_bindings

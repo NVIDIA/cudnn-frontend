@@ -41,7 +41,7 @@ this module, which registers the ops; ``torch`` is not imported before then).
 import logging
 import threading
 from enum import IntEnum
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 
@@ -323,6 +323,7 @@ def _build_graph(
     batch_invariant: bool = False,
     bias_desc=None,
     kv_mask_desc=None,
+    batch_invariant_class: Optional[str] = None,
 ):
     """``page_table``: ``(max_pages, table_stride)`` when K/V are page pools; ``k_stride`` / ``v_stride`` are then
     ``(num_pages, page_size, stride)`` of a ``[num_pages, H, page_size, D]`` descriptor and ``S_kv`` is the declared
@@ -394,6 +395,7 @@ def _build_graph(
         sink_token=sinks_t,
         **masks,
         **({"paged_attention_k_table": tables[0], "paged_attention_v_table": tables[1], "paged_attention_max_seq_len_kv": S_kv} if is_paged else {}),
+        **({"batch_invariant": batch_invariant_class} if batch_invariant_class else {}),
     )
 
     o_t.set_uid(_UIDs.O).set_output(True).set_dim([B, H_q, S_q, D_v]).set_stride(list(o_stride)).set_data_type(io_dtype)
@@ -453,7 +455,7 @@ _lib.define(
     "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_kv=None, "
     "int max_seqlen_q=0, int max_seqlen_kv=0, "
     "bool return_lse=True, Tensor? block_table=None, bool batch_invariant=False, "
-    "Tensor? bias=None, Tensor? kv_mask=None) -> (Tensor, Tensor)"
+    "Tensor? bias=None, Tensor? kv_mask=None, str? batch_invariant_class=None) -> (Tensor, Tensor)"
 )
 
 
@@ -478,6 +480,7 @@ def _sdpa_fwd_impl(
     batch_invariant: bool = False,
     bias: Optional[torch.Tensor] = None,
     kv_mask: Optional[torch.Tensor] = None,
+    batch_invariant_class: Optional[str] = None,
     _out: Optional[torch.Tensor] = None,
     _probe: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -629,6 +632,7 @@ def _sdpa_fwd_impl(
         batch_invariant,
         bias_desc,
         kv_mask_desc,
+        batch_invariant_class,
         q.device,
     )
 
@@ -664,6 +668,7 @@ def _sdpa_fwd_impl(
             batch_invariant=batch_invariant,
             bias_desc=bias_desc,
             kv_mask_desc=kv_mask_desc,
+            batch_invariant_class=batch_invariant_class,
         ),
     )
     if _probe:
@@ -736,6 +741,7 @@ def _sdpa_fwd_fake(
     batch_invariant=False,
     bias=None,
     kv_mask=None,
+    batch_invariant_class=None,
 ):
     # Mirrors the REAL kernel's output metadata exactly — torch.compile plans
     # downstream layouts from these strides.
@@ -1322,6 +1328,7 @@ def _sdpa_setup_context(ctx, inputs, output):
         _batch_invariant,
         bias,
         kv_mask,
+        _batch_invariant_class,
     ) = inputs
     o, stats = output
     ctx.paged = block_table is not None
@@ -1372,7 +1379,7 @@ def thd_lse_to_padded(lse_th: torch.Tensor, cu_seqlens_q: torch.Tensor, max_seql
 def _sdpa_backward(ctx, grad_o, _grad_stats):  # stats marked non-differentiable
     q, k, v, o, stats, cu_q, cu_kv, bias = ctx.saved_tensors
     if grad_o is None:  # o unused in the loss; stats is non-differentiable
-        return (None,) * 20
+        return (None,) * 21
     if bias is not None and ctx.additive_kv_mask:
         bias = bias.expand(bias.shape[0], 1, q.shape[2], bias.shape[3])
     if ctx.paged:
@@ -1403,7 +1410,7 @@ def _sdpa_backward(ctx, grad_o, _grad_stats):  # stats marked non-differentiable
             is_deterministic=torch.are_deterministic_algorithms_enabled(),
             bias=bias,
         )
-        return (dq, dk, dv) + (None,) * 17
+        return (dq, dk, dv) + (None,) * 18
 
     dq, dk, dv = torch.ops.cudnn.sdpa_bwd(
         grad_o,
@@ -1426,8 +1433,8 @@ def _sdpa_backward(ctx, grad_o, _grad_stats):  # stats marked non-differentiable
     # One grad slot per op input: (q, k, v, attn_scale, is_causal,
     # causal_bottom_right, window_left, window_right, sinks, seq_len_q,
     # seq_len_kv, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv,
-    # return_lse, block_table, batch_invariant, bias, kv_mask).
-    return (dq, dk, dv) + (None,) * 17
+    # return_lse, block_table, batch_invariant, bias, kv_mask, batch_invariant_class).
+    return (dq, dk, dv) + (None,) * 18
 
 
 torch.library.register_autograd("cudnn::sdpa_fwd", _sdpa_backward, setup_context=_sdpa_setup_context)
@@ -1457,7 +1464,7 @@ def sdpa(
     max_seqlen_kv: int = 0,
     return_lse: bool = False,
     block_table: Optional[torch.Tensor] = None,
-    batch_invariant: bool = False,
+    batch_invariant: Union[bool, str] = False,
     bias: Optional[torch.Tensor] = None,
     kv_mask: Optional[torch.Tensor] = None,
 ):
@@ -1486,8 +1493,9 @@ def sdpa(
         max_seqlen_kv=max_seqlen_kv,
         return_lse=return_lse,
         block_table=block_table,
-        batch_invariant=batch_invariant,
+        batch_invariant=bool(batch_invariant),
         bias=bias,
         kv_mask=kv_mask,
+        batch_invariant_class=batch_invariant if isinstance(batch_invariant, str) else None,
     )
     return (o, lse) if return_lse else o
