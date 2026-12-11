@@ -162,7 +162,7 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
         BI_CPC=1 if persist else cpc,
         BI_PERSIST=int(persist),
         BI_PERSIST_CTAS=ctas if persist else 0,
-        PDL_EARLY_RELEASE=int(bool(getattr(params, "decode_pdl_early_release", 0)) or persist),
+        PDL_EARLY_RELEASE=int(bool(getattr(params, "decode_pdl_early_release", 0)) and not persist),
     )
 
 
