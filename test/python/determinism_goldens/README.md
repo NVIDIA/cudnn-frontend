@@ -418,6 +418,13 @@ bytes, a keyless row included; max |O - FP64| was 7.7e-3 and max |Stats - FP64| 
 launch stored the unmasked causal graph's raw bytes. `test_key_mask_rows_keep_their_bits` now requires the quadrant plan
 at D64.
 
+`test_key_mask_with_a_sliding_window` composes `key_mask` with a 200-key left band bound: an all-keys mask stores the
+window-only graph's bytes, and a hashed key-set mask with a sink stores, under every plan, decode and mixed-length verify
+rows (pages wholly before the window filled with NaN), paged and chunked prefill, the dense prefill's bytes, within the
+FP64 tolerance over mask AND window; D256 runs on engine 20573. On a cc 10.0 part (148 SMs, PyTorch 2.13.0+cu130, cuDNN
+9.28.1, CuTe DSL 4.8.1), `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k key_mask`: **12 passed, 1 skipped**
+(D64, D128 and D256 window cases included). SM103 unverified.
+
 With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K / V with `cp.async`),
 `test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
 4 and 16 stored the dense reference's bytes (64 of 64), and the BI L0 suite passed on a cc 10.0 part (PyTorch

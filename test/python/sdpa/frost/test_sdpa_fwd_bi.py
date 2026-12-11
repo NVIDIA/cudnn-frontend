@@ -1899,6 +1899,54 @@ def test_key_mask_with_a_sink_over_padded_queries(d):
         assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in rows.items()) < 1e-4, name
 
 
+def _all_keys_mask(n, r):
+    return torch.ones(n, n, dtype=torch.bool, device="cuda")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
+@pytest.mark.parametrize("d", [128, 64, 256])
+def test_key_mask_with_a_sliding_window(d):
+    """key_mask ANDed with a left band bound: an all-keys mask stores the window-only graph's bits, and a tree mask with
+    a window and a sink stores, under every plan and phase (decode and verify rows of mixed lengths, pages wholly before
+    the window filled with NaN), the dense prefill's rows, within the usual tolerance of FP64 over mask AND window. D256
+    serves key_mask on the swap-AB placement only (decode and verify rows)."""
+    dtype, window = torch.bfloat16, 200
+    lengths = _lengths_for(d)
+    reqs = _problem(dtype, d, lengths)
+    n0, n1 = lengths[:2]
+    sink = torch.linspace(-0.75, 0.9375, H_Q, device="cuda")
+    decode = [(0, p, p + 1) for p in (0, 199, 511, 512, n0 - 1)] + [(1, n1 - 1, n1), (2, 37, 38), (3, 0, 1)]
+    verify = [(0, n0 - 5, n0), (1, n1 - 2, n1), (2, 34, 40)]  # mixed draft lengths (tree verify)
+    if d == 256:
+        # the class's D256 mask placement is swap-AB: the reference is its own decode over pages of 64
+        reference = _dense(reqs, decode + verify, d, dtype, sink=sink, window=window, page=64, key_mask=_tree_key_mask).launch()
+    else:
+        unmasked = _dense(reqs, _full(reqs), d, dtype, window=window).launch()
+        for label, segments, page in (("prefill", _full(reqs), None), ("paged decode", decode, 16), ("paged verify", verify, 16)):
+            run = _dense(reqs, segments, d, dtype, window=window, page=page, nan_before_window=page is not None, key_mask=_all_keys_mask)
+            for plan in run.plans:
+                _assert_rows_equal(unmasked, run.launch(plan), f"all-keys mask + window, {label}, plan {run.g.get_plan_name_at_index(plan)}")
+        reference = _dense(reqs, _full(reqs), d, dtype, sink=sink, window=window, key_mask=_tree_key_mask).launch()
+    exact = _reference(reqs, d, sink=sink, window=window, key_mask=_tree_key_mask)
+    assert _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items()) < 2e-2
+    assert _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items()) < 1e-4
+    o, st = reference[(2, 37)]
+    assert torch.equal(_bits(o), _bits(torch.zeros_like(o))) and torch.equal(st, sink), "a keyless row stores O = +0 and its sink logit"
+    phases = {
+        "paged decode, NaN before the window": (decode, 16),
+        "paged decode, reversed": (decode[::-1], 64),
+        "paged verify, NaN before the window": (verify, 16),
+    }
+    if d != 256:
+        phases["prefill over paged K/V, NaN before the window"] = (_full(reqs), 16)
+        phases["chunked prefill"] = ([(0, 0, 300), (0, 300, 512), (0, 512, 700), (0, 700, n0)], None)
+    for label, (segments, page) in phases.items():
+        run = _dense(reqs, segments, d, dtype, sink=sink, window=window, page=page, nan_before_window=page is not None, key_mask=_tree_key_mask)
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
+
+
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="key_mask is served by the SM100 / SM103 class")
 def test_key_mask_declines_thd_queries():
