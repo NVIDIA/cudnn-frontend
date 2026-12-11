@@ -6912,6 +6912,91 @@ def test_bwd_graph_declines_do_dtype_other_than_io(backend, variant, node):
 
 
 # ---------------------------------------------------------------------------
+# The dense model's prefill call: 16 key / 48 value heads, a fresh prompt written in place into a decode-layout state pool
+# ---------------------------------------------------------------------------
+SERVING_HEADS = (16, 48)  # key heads, value heads; both of width 128
+SERVING_EDGE_LENS = [2, 58, 64, 65, 257]  # two tokens, inside one chunk, one chunk, one token past it, one token past four
+SERVING_A_LOG_SHIFTS = {"decay_as_drawn": 0.0, "slow_decay": -4.0}  # added to the drawn a_log: about one half and 0.99 per token
+SERVING_SENTINEL = 3.25  # what every pool row outside the table holds
+
+
+def serving_case(seq_lens, a_log_shift, seed=SEED + 11):
+    """``(case, op kwargs, oracle kwargs)`` of the dense model's prefill call on packed sequences: bf16 inputs at
+    ``SERVING_HEADS``, q and k off the unit sphere, raw gate and beta logits in the io dtype, a per-head ``a_log`` (fp32,
+    ``a_log_shift`` added to the draw) and ``dt_bias`` (io dtype) -- so the q / k normalization, the beta sigmoid and the safe
+    gate all run in the kernel.  The oracle kwargs name the same transforms in the references' vocabulary."""
+    H, HV = SERVING_HEADS
+    case = make_case("gdn", torch.bfloat16, seq_lens=list(seq_lens), H=H, HV=HV, seed=seed)
+    g = torch.randn_like(case.gates["g"]).to(case.dtype)
+    beta = torch.randn_like(case.gates["beta"]).to(case.dtype)
+    a_log = torch.randn(case.HO, device="cuda") * 0.5 + a_log_shift
+    dt_bias = (torch.randn(case.HO, device="cuda") * 0.5).to(case.dtype)
+    gate = dict(safe_gate=True, a_log=a_log, dt_bias=dt_bias)
+    case = case.clone(q=(case.q.float() * 3.0).to(case.dtype), k=(case.k.float() * 3.0).to(case.dtype), gates=dict(case.gates, g=g, beta=beta))
+    return case, dict(gate, use_qk_l2norm_in_kernel=True, use_beta_sigmoid_in_kernel=True), dict(gate, l2norm=True, use_beta_sigmoid=True)
+
+
+def serving_call(backend, case, op_kw, table, **kw):
+    """The call on a fresh pool in the decode step's layout, ``[len(table) + 2, 48, 128, 128]`` fp32: sequence ``n`` starts
+    from zeros at row ``table[n]`` and every other row -- row 0, the decode step's null row, among them -- holds
+    ``SERVING_SENTINEL``.  Returns ``(o, pool)`` after checking that the op handed the pool back and left the rows outside
+    the table as they were.  A decline is a failure here: the ``backend`` fixture already skipped where no engine serves."""
+    indices = torch.tensor(table, dtype=torch.int32, device="cuda")
+    pool = torch.full((len(table) + 2, case.HO, case.V, case.K), SERVING_SENTINEL, device="cuda")
+    pool[indices.long()] = 0.0
+    o, fs = pinned_op(backend, case.variant)(*op_args(case), initial_state=pool, state_indices=indices, output_final_state=True, **op_kw, **kw)
+    assert fs is pool, "the op did not hand back the caller's pool"
+    outside = [row for row in range(pool.shape[0]) if row not in table]
+    assert (pool[outside] == SERVING_SENTINEL).all(), "a pool row outside state_indices changed"
+    return o, pool
+
+
+@pytest.mark.parametrize("decay", list(SERVING_A_LOG_SHIFTS))
+@pytest.mark.parametrize("T", SERVING_EDGE_LENS)
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdn_serving_call_at_16_key_48_value_heads(backend, T, decay):
+    """Two prompts of ``T`` tokens at a non-monotone table: the pool is written in place, the same call again and its
+    ``batch_invariant`` twin return the same bytes (o and pool), and o and the pool rows are within the fp64 reference's
+    tolerance."""
+    case, op_kw, oracle_kw = serving_case([T, T], SERVING_A_LOG_SHIFTS[decay])
+    table = [2, 1]
+    o, pool = serving_call(backend, case, op_kw, table)
+    o_again, pool_again = serving_call(backend, case, op_kw, table)
+    assert_bitwise("o of the same call again", o_again, o)
+    assert_bitwise("pool of the same call again", pool_again, pool)
+    o_invariant, pool_invariant = serving_call(backend, case, op_kw, table, batch_invariant=True)
+    assert_bitwise("o under batch_invariant", o_invariant, o)
+    assert_bitwise("pool under batch_invariant", pool_invariant, pool)
+    o_ref, fs_ref = reference(case, **oracle_kw)
+    assert_rms_close("o", o, o_ref, FWD_TOL[case.dtype])
+    assert_rms_close("final_state", pool[table], fs_ref, STATE_TOL[case.dtype])
+
+
+@pytest.mark.parametrize("form", ["default", "batch_invariant"])
+@pytest.mark.parametrize("decay", list(SERVING_A_LOG_SHIFTS))
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdn_serving_call_ragged_matches_each_sequence_alone(backend, decay, form):
+    """The edge lengths as five prompts of one packed call: o and the pool rows are within the fp64 reference's tolerance,
+    and each sequence's rows of o and its pool row are bitwise those of the sequence's own call.  Nothing chains at these
+    lengths.  The packed call runs the uncut plan; a one-sequence call takes the value-width split where its thread blocks
+    fit in one wave of SMs, and the split writes the uncut plan's bytes (``test_gdn_value_width_split.py``).  So the default
+    form holds this as ``batch_invariant`` does."""
+    case, op_kw, oracle_kw = serving_case(SERVING_EDGE_LENS, SERVING_A_LOG_SHIFTS[decay])
+    kw = {"batch_invariant": True} if form == "batch_invariant" else {}
+    table = [3, 5, 1, 4, 2]
+    o, pool = serving_call(backend, case, op_kw, table, **kw)
+    o_ref, fs_ref = reference(case, **oracle_kw)
+    assert_rms_close("o", o, o_ref, FWD_TOL[case.dtype])
+    assert_rms_close("final_state", pool[table], fs_ref, STATE_TOL[case.dtype])
+    bounds = case.cu.tolist()
+    for n, row in enumerate(table):
+        o_own, pool_own = serving_call(backend, sequence_window(case, n, n + 1), op_kw, [1], **kw)
+        tokens = bounds[n + 1] - bounds[n]
+        assert_bitwise(f"o of sequence {n} ({tokens} tokens)", o[bounds[n] : bounds[n + 1]], o_own)
+        assert_bitwise(f"pool row of sequence {n} ({tokens} tokens)", pool[row], pool_own[1])
+
+
+# ---------------------------------------------------------------------------
 # Heads at half the SM count: the default call against its batch_invariant run and the fp64 reference
 # ---------------------------------------------------------------------------
 NEAR_HALF_SM_VARIANTS = ("kda", "gdn2")
