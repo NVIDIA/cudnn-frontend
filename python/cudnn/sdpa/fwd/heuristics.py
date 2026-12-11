@@ -124,7 +124,7 @@ from cudnn.sdpa.fwd.engines import (
     packed_thd_split,
     thd_split_domain,
     sm90_paged_thd_domain,
-    sm120_thd_split_domain,
+    sm120_thd_split_policy,
     _selected_d_shape,
     _synth_kv_padding,
     _thd_decode_leg,
@@ -2679,7 +2679,7 @@ def _sm90_paged_thd_split(caps: Capabilities, facts) -> bool:
 def _sm120_paged_thd_split(caps: Capabilities, facts, tile_m: Optional[int]) -> bool:
     """SM120 paged THD graphs whose general-tile launch takes the split model: plain or causal masks without a sink, window, bias
     or kv_mask (the timed domain)."""
-    if not (caps.sm_lo == 120 and facts.has_paged_kv and sm120_thd_split_domain(caps, facts) and not sm120_decode_tile(caps, tile_m)):
+    if not (facts.has_paged_kv and sm120_thd_split_policy(caps, facts) and not sm120_decode_tile(caps, tile_m)):
         return False
     return not (facts.window_left is not None or facts.right_band_widening or facts.has_sink or facts.has_bias or facts.has_kv_mask)
 
