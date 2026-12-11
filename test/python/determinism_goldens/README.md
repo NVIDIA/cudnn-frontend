@@ -6539,9 +6539,11 @@ twelve the suite collects 902 cases (901 on a device, 1 host-only): `test_replay
 classes are 375 of them (160, 15, 155, 15, 5, 0, 5, 5, 0 and 15).  In that form a row's scale is a function of the row's own bytes, so
 a row brings its scale wherever a cell places it (alone, in a batch, permuted, inserted); the fp64 reference takes the per-element
 scale product under the form's own bound (one more fp32 rounding than the per-tensor bound, stated for normal-range products); and
-the form ships the late tensor-memory release only, so `test_pick_is_byte_neutral` compares its arms with that one order and both
-weight tiles, without an early-release twin.  In `test_fp8_projection_decode.py` the arms cell holds 180 cases (15 arms per class)
-and the warm stress of the classes run as written 20.  Golden names: `fp8-projection-decode-n<OUT>-k<IN>-split<S>-tile<T>-chanrow`, 15
+the form ships the late tensor-memory release only, so `test_pick_is_byte_neutral` compares its arms with that one order, without an
+early-release twin, and with both weight tiles at the `split_k` 1 class alone: at a `split_k` above one the form takes the 64-row
+weight tile only (a given 128-row form is declined by name).  In `test_fp8_projection_decode.py` the arms cell holds 176 cases (15
+arms per class, 14 at the four per-channel-row classes with a `split_k` above one) and the warm stress of the classes run as written
+20.  Golden names: `fp8-projection-decode-n<OUT>-k<IN>-split<S>-tile<T>-chanrow`, 15
 files per runtime (5 classes x 3 token tiles).  NONE is recorded: no device run of the five classes exists yet, so on every runtime
 their 15 `test_golden` cases skip by default and fail under `CUDNN_DETERMINISM_GOLDENS` (a missing file), and the status page reads
 Unverified for the form.  The 21 + 9 committed files of the per-tensor classes are unchanged.
