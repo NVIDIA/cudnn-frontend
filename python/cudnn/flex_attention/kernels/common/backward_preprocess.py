@@ -1,5 +1,8 @@
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 # Copyright (c) 2025, Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao.
+# ASpec modifications Copyright (c) 2026 Ant Group Co., Ltd.
+# Virtual-row GQA backward folding adapted from https://github.com/inclusionAI/ASpec
+# (aspec/kernels/cutedsl/cudnn_gqa/preprocess.py); see LICENSING.md and THIRD_PARTY_LICENSES.txt.
 # A reimplementation of https://github.com/Dao-AILab/flash-attention/blob/main/hopper/flash_bwd_preprocess_kernel.h
 # from Cutlass C++ to Cute-DSL.
 #

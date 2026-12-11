@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
-# Modifications Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Modifications are licensed under Apache-2.0. Pre-existing code retains
-# its BSD-3-Clause terms; see LICENSING.md and THIRD_PARTY_LICENSES.txt.
 # Copyright (c) 2025, Tri Dao.
-# Virtual-row GQA backward layout helpers adapted from ASpec (https://github.com/inclusionAI/aspec).
+# ASpec modifications Copyright (c) 2026 Ant Group Co., Ltd.
+# Virtual-row GQA backward layout helpers adapted from https://github.com/inclusionAI/ASpec
+# (aspec/kernels/cutedsl/cudnn_gqa/helpers.py); see LICENSING.md and THIRD_PARTY_LICENSES.txt.
 
 from dataclasses import dataclass
 from typing import Union, Tuple

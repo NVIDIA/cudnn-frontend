@@ -135,18 +135,23 @@ def _make_multi_interval_endpoints(q_lengths: tuple[int, ...], k_lengths: tuple[
     return torch.cat(parts, dim=1).unsqueeze(0).contiguous()
 
 
+def _assert_bitwise_equal(first: torch.Tensor, second: torch.Tensor) -> None:
+    assert first.shape == second.shape
+    assert first.dtype == second.dtype
+    assert torch.equal(first.contiguous().view(torch.uint8), second.contiguous().view(torch.uint8))
+
+
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-@pytest.mark.L1
 @pytest.mark.parametrize(
     ("dtype", "hq", "hkv", "head_dim", "head_dim_v", "seqlen_q", "seqlen_k", "deterministic", "with_dlse"),
     [
-        (torch.bfloat16, 8, 2, 128, 128, 257, 260, False, True),
-        (torch.float16, 16, 2, 128, 128, 193, 256, False, False),
-        (torch.bfloat16, 8, 4, 64, 64, 131, 135, False, True),
-        (torch.bfloat16, 8, 2, 192, 128, 130, 260, False, False),
-        (torch.bfloat16, 8, 2, 72, 72, 130, 130, False, False),
-        (torch.bfloat16, 8, 2, 128, 128, 257, 260, True, False),
+        pytest.param(torch.bfloat16, 8, 2, 128, 128, 257, 260, False, True, marks=pytest.mark.L0, id="bf16_g4_d128_dlse"),
+        pytest.param(torch.float16, 16, 2, 128, 128, 193, 256, False, False, marks=pytest.mark.L1, id="fp16_g8_d128"),
+        pytest.param(torch.bfloat16, 8, 4, 64, 64, 131, 135, False, True, marks=pytest.mark.L1, id="bf16_g2_d64_dlse"),
+        pytest.param(torch.bfloat16, 8, 2, 192, 128, 130, 260, False, False, marks=pytest.mark.L1, id="bf16_g4_d192_dv128"),
+        pytest.param(torch.bfloat16, 8, 2, 72, 72, 130, 130, False, False, marks=pytest.mark.L1, id="bf16_g4_d72"),
+        pytest.param(torch.bfloat16, 8, 2, 128, 128, 257, 260, True, False, marks=pytest.mark.L0, id="bf16_g4_d128_det"),
     ],
 )
 def test_pack_gqa_bwd_fixed_matches_fp32_reference(dtype, hq, hkv, head_dim, head_dim_v, seqlen_q, seqlen_k, deterministic, with_dlse):
@@ -184,13 +189,19 @@ def test_pack_gqa_bwd_fixed_matches_fp32_reference(dtype, hq, hkv, head_dim, hea
         out2 = flex_attn_func(q, k, v, mask_plan=plan, deterministic=True)
         dq2, dk2, dv2 = torch.autograd.grad(out2, (q, k, v), dout)
         for first, second in ((dq, dq2), (dk, dk2), (dv, dv2)):
-            torch.testing.assert_close(first, second, atol=0, rtol=0)
+            _assert_bitwise_equal(first, second)
 
 
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
-@pytest.mark.L1
-@pytest.mark.parametrize(("hq", "hkv", "deterministic"), [(8, 2, False), (16, 2, False), (8, 2, True)])
+@pytest.mark.parametrize(
+    ("hq", "hkv", "deterministic"),
+    [
+        pytest.param(8, 2, False, marks=pytest.mark.L0, id="varlen_g4"),
+        pytest.param(16, 2, False, marks=pytest.mark.L1, id="varlen_g8"),
+        pytest.param(8, 2, True, marks=pytest.mark.L0, id="varlen_g4_det"),
+    ],
+)
 def test_pack_gqa_bwd_varlen_matches_fp32_reference(hq, hkv, deterministic):
     _require_supported_arch()
 
@@ -240,7 +251,7 @@ def test_pack_gqa_bwd_varlen_matches_fp32_reference(hq, hkv, deterministic):
         loss2 = (out2.float() * dout.float()).sum() + (lse2 * dlse).sum()
         dq2, dk2, dv2 = torch.autograd.grad(loss2, (q, k, v))
         for first, second in ((dq, dq2), (dk, dk2), (dv, dv2)):
-            torch.testing.assert_close(first, second, atol=0, rtol=0)
+            _assert_bitwise_equal(first, second)
 
 
 @pytest.mark.gpu_exclusive

@@ -3,6 +3,9 @@
 # Modifications are licensed under Apache-2.0. Pre-existing code retains
 # its BSD-3-Clause terms; see LICENSING.md and THIRD_PARTY_LICENSES.txt.
 # Copyright (c) 2025, Ted Zadouri, Markus Hoehnerbach, Jay Shah, Tri Dao.
+# ASpec modifications Copyright (c) 2026 Ant Group Co., Ltd.
+# Virtual-row GQA backward folding adapted from https://github.com/inclusionAI/ASpec
+# (aspec/kernels/cutedsl/cudnn_gqa/backward.py).
 
 
 import math
