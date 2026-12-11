@@ -20,7 +20,10 @@ from cudnn.sdpa.native_sm80 import SM80_FORWARD_LATER_PARTS
 
 _CC = tuple(torch.cuda.get_device_capability()) if torch.cuda.is_available() else None
 _LATER_PART = _CC in SM80_FORWARD_LATER_PARTS
-_SM80 = pytest.mark.skipif(_CC != (8, 0) and not _LATER_PART, reason="needs an SM80 (A100) GPU or a later part that runs the SM80 bodies")
+_SM80 = pytest.mark.skipif(
+    (_CC != (8, 0) and not _LATER_PART) or not cudnn.frost.cutedsl_runtime_available(_CC),
+    reason="needs an SM80 (A100) GPU or a later part that runs the SM80 bodies, and a CuTe DSL that builds for it",
+)
 pytestmark = [pytest.mark.L0, _SM80, requires_dsl]
 _ENGINE = "sdpa_fwd_prefill_sm80"
 _LATER_PARTS_ROW = "sdpa_fwd_prefill_sm80_later_parts"
