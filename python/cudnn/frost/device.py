@@ -183,6 +183,21 @@ def dsl_target_error() -> str | None:
     return f"CUTE_DSL_ARCH={named} does not target the current device {device} ({want}); name this device's target or expose it as device 0"
 
 
+def dsl_compiler_error(cc) -> str | None:
+    """Why the compiler the CuTe DSL is bound to cannot build a kernel of compute capability ``cc`` here, or None.
+
+    The compiler half of :func:`dsl_target_error`. Only a plan for the current device's own part is checked: that is
+    the kernel this process compiles."""
+    from cudnn.frost.buffers import cutedsl_compiler_requirement_error
+
+    try:
+        if cc is None or tuple(cc) != tuple(compute_capability(current_device())):
+            return None
+    except Exception:  # noqa: BLE001 -- no device answers: nothing is built here
+        return None
+    return cutedsl_compiler_requirement_error(cc)
+
+
 def resolve_device(device=None) -> int:
     """Normalize ``None`` / int / ``"cuda:N"`` / ``torch.device`` to an index.
 
