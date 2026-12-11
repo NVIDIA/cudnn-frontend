@@ -254,13 +254,18 @@ def resolve_bounds(low: float, high: float, dtype_tag: str) -> tuple[float, floa
     if low_f > high_f:
         raise ValueError(f"oblivious_uniform: requires low <= high; got low={low}, high={high}.")
 
+    # Canonicalize signed zero (-0.0 -> +0.0) so bounds caching (which treats -0.0 == +0.0)
+    # and PTX min/fma instructions always produce call-order-independent output bytes.
+    low_f = low_f + 0.0
+    high_f = high_f + 0.0
+
     if dtype_tag == "float64":
         span = high_f - low_f
         if not math.isfinite(span):
             raise ValueError(f"oblivious_uniform: high - low overflows float64; got low={low}, high={high}.")
         if low_f >= high_f:
             return low_f, 0.0, low_f
-        return low_f, span, math.nextafter(high_f, -math.inf)
+        return low_f, span, math.nextafter(high_f, -math.inf) + 0.0
 
     if dtype_tag == "float32":
         dtype_max = _F32_MAX
@@ -278,15 +283,15 @@ def resolve_bounds(low: float, high: float, dtype_tag: str) -> tuple[float, floa
     if not math.isfinite(span) or span > _F32_MAX:
         raise ValueError(f"oblivious_uniform: high - low overflows float32; got low={low}, high={high}.")
 
-    low_f32 = _f32_round(low_f)
-    high_f32 = _f32_round(high_f)
-    low_t = _cast_f32_to_dtype_value(low_f32, dtype_tag)
-    high_t = _cast_f32_to_dtype_value(high_f32, dtype_tag)
+    low_f32 = _f32_round(low_f) + 0.0
+    high_f32 = _f32_round(high_f) + 0.0
+    low_t = _cast_f32_to_dtype_value(low_f32, dtype_tag) + 0.0
+    high_t = _cast_f32_to_dtype_value(high_f32, dtype_tag) + 0.0
     if low_t >= high_t:
         return low_t, 0.0, low_t
 
     scale_f32 = _f32_round(span)
-    max_val = _prev_representable(high_t, dtype_tag)
+    max_val = _prev_representable(high_t, dtype_tag) + 0.0
     if max_val < low_t:
         max_val = low_t
     return low_f32, scale_f32, max_val

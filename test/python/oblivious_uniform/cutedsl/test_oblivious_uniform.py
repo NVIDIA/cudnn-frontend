@@ -517,3 +517,45 @@ def test_multi_gpu_device_preservation():
     assert torch.cuda.current_device() == 0
     ref = oblivious_uniform_reference((8192,), -1.0, 1.0, dtype=torch.float32, seed=31, param_id="gpu1")
     assert torch.equal(t1.cpu(), ref)
+
+
+@pytest.mark.parametrize(
+    "dtype,int_dtype",
+    [
+        (torch.float32, torch.int32),
+        (torch.bfloat16, torch.int16),
+        (torch.float16, torch.int16),
+        (torch.float64, torch.int64),
+    ],
+)
+def test_signed_zero_bounds_independent_of_cache_order(dtype, int_dtype):
+    """Signed-zero bounds (-0.0 vs +0.0) produce identical output bytes regardless of cache history."""
+    _require_gpu_and_dsl()
+    import cudnn
+    import cudnn.oblivious_uniform.api as api_mod
+
+    for neg_pair, pos_pair in (
+        ((-0.0, -0.0), (0.0, 0.0)),
+        ((-0.0, 0.0), (0.0, 0.0)),
+        ((-0.0, 1.0), (0.0, 1.0)),
+        ((-1.0, -0.0), (-1.0, 0.0)),
+    ):
+        # Cold negative-zero first.
+        api_mod._BOUNDS_CACHE.clear()
+        resolve_bounds.cache_clear()
+        cold_neg = torch.empty(64, dtype=dtype, device="cuda")
+        cudnn.ops.oblivious_uniform(cold_neg, *neg_pair, seed=19, param_id="zero_order")
+
+        # Warm positive-zero first, then call negative-zero.
+        api_mod._BOUNDS_CACHE.clear()
+        resolve_bounds.cache_clear()
+        warm_pos = torch.empty(64, dtype=dtype, device="cuda")
+        cudnn.ops.oblivious_uniform(warm_pos, *pos_pair, seed=19, param_id="zero_order")
+        after_pos = torch.empty(64, dtype=dtype, device="cuda")
+        cudnn.ops.oblivious_uniform(after_pos, *neg_pair, seed=19, param_id="zero_order")
+
+        ref = oblivious_uniform_reference((64,), *neg_pair, dtype=dtype, seed=19, param_id="zero_order")
+        # Compare integer bit views because torch.equal treats +0.0 == -0.0.
+        assert torch.equal(cold_neg.view(int_dtype), after_pos.view(int_dtype))
+        assert torch.equal(cold_neg.view(int_dtype), warm_pos.view(int_dtype))
+        assert torch.equal(cold_neg.cpu().view(int_dtype), ref.view(int_dtype))
