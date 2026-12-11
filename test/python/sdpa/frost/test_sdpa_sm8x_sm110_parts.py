@@ -159,24 +159,19 @@ def test_dsl_target_requirement_names_the_part(monkeypatch):
     assert "SM107 requires a CuTe DSL build supporting sm_107a" in buffers.cutedsl_arch_requirement_error((10, 7))
 
 
-@pytest.mark.parametrize("compiler,declined", [((13, 3), True), ((13, 4), False), ((14, 0), False)])
+@pytest.mark.parametrize("compiler,declined", [((13, 3), True), ((13, 4), False), ((14, 0), False), (None, False)])
 def test_cc_10_7_plans_need_a_dsl_compiler_with_the_target(monkeypatch, compiler, declined):
-    """On a cc 10.7 device every forward and backward row declines, by version, a DSL bound to a compiler below its floor."""
-    from types import SimpleNamespace
-
-    from cudnn.frost import device
-    from cutlass.base_dsl import version_info
-
+    """A cc 10.7 plan declines, by version, a DSL bound to a compiler below its floor; the public probe agrees."""
     monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
-    monkeypatch.setattr(device, "current_device", lambda: 0)
-    monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 7))
-    monkeypatch.setattr(version_info, "CUDA_VERSION", SimpleNamespace(major=compiler[0], minor=compiler[1]))
-    fwd = fwd_engines.mismatch(_row(fwd_engines.ENGINE_SPECS, "sdpa_fwd_prefill_sm80_later_parts"), _fwd_facts(device_cc=(10, 7)))
-    bwd = bwd_engines.mismatch(_row(bwd_engines.ENGINE_SPECS, "sdpa_bwd_sm100_f16_two_subgroup"), _bwd_facts(device_cc=(10, 7)))
-    for reason in (fwd, bwd):
+    monkeypatch.setattr(buffers, "_cutedsl_compiler_version", lambda: compiler)
+    fwd_row = _row(fwd_engines.ENGINE_SPECS, "sdpa_fwd_prefill_sm80_later_parts")
+    bwd_row = _row(bwd_engines.ENGINE_SPECS, "sdpa_bwd_sm100_f16_two_subgroup")
+    for reason in (fwd_engines.mismatch(fwd_row, _fwd_facts(device_cc=(10, 7))), bwd_engines.mismatch(bwd_row, _bwd_facts(device_cc=(10, 7)))):
         assert (reason is not None and "CUDA 13.4" in reason and f"CUDA {compiler[0]}.{compiler[1]}" in reason) if declined else reason is None, reason
-    # A plan for another part is not compiled on this device, so the compiler floor of cc 10.7 does not decline it.
-    assert fwd_engines.mismatch(_row(fwd_engines.ENGINE_SPECS, "sdpa_fwd_prefill_sm80_later_parts"), _fwd_facts(device_cc=(10, 0))) is None
+    assert cudnn.frost.cutedsl_runtime_available((10, 7)) is not declined
+    # The floor belongs to cc 10.7: another part and the device-blind probe do not read the compiler.
+    assert fwd_engines.mismatch(fwd_row, _fwd_facts(device_cc=(10, 0))) is None
+    assert cudnn.frost.cutedsl_runtime_available((10, 0)) is True and cudnn.frost.cutedsl_runtime_available() is True
 
 
 def test_sm80_policy_row_delegates_on_every_admitted_part():

@@ -75,9 +75,10 @@ On a cc 10.7 device the compiler the installed CuTe DSL is bound to must be
 CUDA 13.4 or newer; an older one has no target for that part. Every forward
 and backward FROST row then declines before compilation, with a reason that
 names both versions; backend plans are unaffected.
-Enforcement: `dsl_compiler_error` in [frost/device.py](../../../frost/device.py)
-and `cutedsl_compiler_requirement_error` in
-[frost/buffers.py](../../../frost/buffers.py), read by the same two checks.
+`cudnn.frost.cutedsl_runtime_available((10, 7))` reads False there.
+Enforcement: `cutedsl_compiler_requirement_error` in
+[frost/buffers.py](../../../frost/buffers.py), read by the same two checks
+and by the probe.
 Detector: `test_cc_10_7_plans_need_a_dsl_compiler_with_the_target` in
 `test_sdpa_sm8x_sm110_parts.py`.
 

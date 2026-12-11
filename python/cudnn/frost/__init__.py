@@ -37,7 +37,9 @@ def cutedsl_runtime_available(device_cc=None) -> bool:
     * **target** -- with ``device_cc``, a ``(major, minor)`` compute capability
       such as ``torch.cuda.get_device_capability()``, the DSL must also know the
       part: cc 10.7 needs a DSL whose ``Arch`` has ``sm_107a``
-      (:func:`cudnn.frost.buffers.cutedsl_arch_requirement_error`).
+      (:func:`cudnn.frost.buffers.cutedsl_arch_requirement_error`), and the
+      compiler the DSL is bound to must have that target
+      (:func:`cudnn.frost.buffers.cutedsl_compiler_requirement_error`).
       A part below cc 8.0 has no target in any DSL and reads False.
       This half imports the DSL once, on a cc 10.7 part only.
 
@@ -49,7 +51,7 @@ def cutedsl_runtime_available(device_cc=None) -> bool:
     False when the DSL is absent or below the floor (no exception); a
     ``device_cc`` that is not a pair of integers raises ``TypeError``.
     """
-    from .buffers import cutedsl_arch_requirement_error, cutedsl_state, cutedsl_too_old
+    from .buffers import cutedsl_arch_requirement_error, cutedsl_compiler_requirement_error, cutedsl_state, cutedsl_too_old
 
     installed, version = cutedsl_state()
     if not installed or cutedsl_too_old(version):
@@ -62,4 +64,4 @@ def cutedsl_runtime_available(device_cc=None) -> bool:
         raise TypeError(f"device_cc must be a (major, minor) compute capability, got {device_cc!r}") from e
     if len(cc) != 2:
         raise TypeError(f"device_cc must be a (major, minor) compute capability, got {device_cc!r}")
-    return cutedsl_arch_requirement_error(cc) is None
+    return cutedsl_arch_requirement_error(cc) is None and cutedsl_compiler_requirement_error(cc) is None

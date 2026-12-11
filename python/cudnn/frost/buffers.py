@@ -691,21 +691,25 @@ def cutedsl_arch_requirement_error(device_cc):
 _COMPILER_FLOORS = {(10, 7): (13, 4)}
 
 
-def cutedsl_compiler_requirement_error(device_cc):
-    """Reject a DSL whose bound compiler lacks the target of ``device_cc`` before kernel compilation.
-
-    The COMPILER half of the target gate, after :func:`cutedsl_arch_requirement_error`. None when the part has no
-    compiler floor, when the compiler clears it, or when the DSL does not report its compiler; otherwise the message
-    names the part, the floor, and the installed DSL with its compiler."""
-    floor = None if device_cc is None else _COMPILER_FLOORS.get(tuple(device_cc))
-    if floor is None:
-        return None
+def _cutedsl_compiler_version():
+    """``(major, minor)`` of the CUDA compiler the installed CuTe DSL is bound to, or None when it does not report one."""
     try:
         from cutlass.base_dsl import version_info
     except ImportError:
         return None
-    compiler = (int(version_info.CUDA_VERSION.major), int(version_info.CUDA_VERSION.minor))
-    if compiler >= floor:
+    return (int(version_info.CUDA_VERSION.major), int(version_info.CUDA_VERSION.minor))
+
+
+def cutedsl_compiler_requirement_error(device_cc):
+    """Reject a DSL whose bound compiler lacks the target of ``device_cc`` before kernel compilation.
+
+    The COMPILER half of the target gate, after :func:`cutedsl_arch_requirement_error`, and with it part of the public
+    probe :func:`cudnn.frost.cutedsl_runtime_available`. None when the part has no compiler floor, when the compiler
+    clears it, or when the DSL does not report its compiler; otherwise the message names the part, the floor, and the
+    installed DSL with its compiler."""
+    floor = None if device_cc is None else _COMPILER_FLOORS.get(tuple(device_cc))
+    compiler = None if floor is None else _cutedsl_compiler_version()
+    if compiler is None or compiler >= floor:
         return None
     _, version = cutedsl_state()
     found = "unknown version" if version is None else " ".join(version)

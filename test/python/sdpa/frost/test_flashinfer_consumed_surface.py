@@ -176,11 +176,12 @@ def test_device_blind_probe_equals_the_version_gate_flashinfer_spells_today():
 
 @pytest.fixture
 def dsl_state(monkeypatch):
-    """Pin the DSL state where the engines read it: the metadata pair and the sm_107a target probe."""
+    """Pin the DSL state where the engines read it: the metadata pair, the sm_107a target probe and the bound compiler."""
 
-    def pin(installed, version, has_sm107):
+    def pin(installed, version, has_sm107, compiler=(13, 4)):
         monkeypatch.setattr(buffers, "_DSL_STATE", (installed, version))
         monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: has_sm107)
+        monkeypatch.setattr(buffers, "_cutedsl_compiler_version", lambda: compiler)
 
     return pin
 
