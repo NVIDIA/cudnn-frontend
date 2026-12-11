@@ -1650,6 +1650,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
         sf_dO=facts.sf_dO_t,
         sf_dO_T=facts.sf_dO_T_t,
         **amaxes,
+        attn_scale=facts.scale_t,
         **{"ragged_" + port: ro for port, (ro, _, _) in ragged.items()},
     )
 
@@ -1659,7 +1660,7 @@ def lower_dsl_bwd_mxfp8(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested:
     return SimpleNamespace(
         binding=binding,
         workspace_bytes=total_workspace_bytes,
-        prepared=PreparedBwdLaunch(api._prepared, binding),
+        prepared=PreparedBwdLaunch(api._prepared, binding, runtime_scale=facts.dynamic_scale),
         default_stream=lambda: _cuda_driver().CUstream(torch.cuda.current_stream(api.q_desc.device).cuda_stream),
     )
 
@@ -1736,6 +1737,13 @@ def _sm100_mxfp8_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Op
         return "the mxfp8 row serves a sliding window while every query row keeps a key (S_q <= S_kv + left offset)"
     if facts.d_qk != 256 and facts.scale is not None and not (math.isfinite(facts.scale) and facts.scale > 0):
         return "the mxfp8 kernel pair (D_QK 64, 128, 192) requires a finite positive attn_scale"
+    return _d256_mxfp8_scale_mismatch(facts)
+
+
+def _d256_mxfp8_scale_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
+    """The D256 MXFP8 kernels fold attn_scale * log2(e) into an FP32 exponent multiplier (a runtime scale is checked at execute)."""
+    if facts.d_qk == 256 and facts.scale is not None and not ga.attn_scale_in_range(facts.scale):
+        return "the D256 mxfp8 backward requires attn_scale and attn_scale * log2(e) finite in FP32"
     return None
 
 
@@ -1806,7 +1814,14 @@ def _sm100_d256_mxfp8_spec() -> EngineSpec:
     from .kernels.sm100.d256_mxfp8.host import lower
 
     lower_impl = partial(lower_dsl_bwd_mxfp8, api_type=_SM100_MXFP8)
-    return explicit_engine(_sm100_mxfp8_spec(), _sm100_q.D256_MXFP8, partial(lower, lower_impl=lower_impl), d=frozenset({256}))
+    # The runtime attn_scale (a pass-by-value FP32 scalar read at every execute): the backend has no D256 MXFP8 backward.
+    return explicit_engine(
+        _sm100_mxfp8_spec(),
+        _sm100_q.D256_MXFP8,
+        partial(lower, lower_impl=lower_impl),
+        d=frozenset({256}),
+        dynamic_scale=frozenset({(10, 0), (10, 3)}),
+    )
 
 
 def _sm107_spec() -> EngineSpec:
@@ -2182,8 +2197,9 @@ def _sm107_mxfp8_spec() -> EngineSpec:
         name="sdpa_bwd_sm107_mxfp8",
         capabilities=Capabilities(
             implementation="sdpa_bwd_sm107_mxfp8",
-            declaration_check=_sm107_chunk_launch_mismatch,
+            declaration_check=_sm107_mxfp8_mismatch,
             zero_scale=True,
+            dynamic_scale=frozenset({(10, 7)}),  # the runtime attn_scale: the backend has no D256 MXFP8 backward on cc 10.7
             sm_lo=_RUBIN[0],
             sm_hi=_RUBIN[1],
             d=frozenset({256}),
@@ -2230,6 +2246,10 @@ def _d192_accumulation_serves(facts: "ga.SdpaGraphFacts", ccs=None, deterministi
         and facts.device_cc is not None
         and tuple(facts.device_cc) in ccs
     )
+
+
+def _sm107_mxfp8_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
+    return _sm107_chunk_launch_mismatch(facts, version) or _d256_mxfp8_scale_mismatch(facts)
 
 
 def _sm107_chunk_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2671,7 +2691,7 @@ def _sm100_d128_pair_spec() -> EngineSpec:
     )
 
 
-_SM90_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128))
+_SM90_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128), (256, 256))
 
 
 def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2717,7 +2737,7 @@ def _sm90_spec() -> EngineSpec:
         capabilities=Capabilities(
             sm_lo=90,
             sm_hi=90,
-            d=frozenset({64, 128, 192}),
+            d=frozenset({64, 128, 192, 256}),
             dqk_ge_dv=True,
             causal=True,
             bottom_right=True,

@@ -246,6 +246,8 @@ def compute_ref_backward(q_fp8, q_t_fp8, k_fp8, k_t_fp8, v_fp8, o_f16, dO_f16, d
         else:
             p = torch.exp(s_raw * attn_scale - lse).nan_to_num().float()
 
+        # A masked score is -inf: scaled by a negative attn_scale it would read +inf, so masked cells are zeroed on P.
+        p = p.masked_fill(torch.isneginf(s_raw), 0.0)
         if mask.q_row_mask is not None:
             p = p.masked_fill(mask.q_row_mask, 0.0)
         p_fp8 = (p * 256.0).to(torch_itype).float() * (1.0 / 256.0)

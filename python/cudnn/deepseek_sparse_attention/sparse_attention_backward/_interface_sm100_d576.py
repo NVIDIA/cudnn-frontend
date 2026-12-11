@@ -21,7 +21,6 @@ from ._interface_sm100_common import (
     _requires_wide_data_addressing,
     _workspace_shapes_sm100,
     deterministic_dkv_mode_error,
-    flash_attn_bwd_sm100_workspace_size,
 )
 
 BACKEND = "h128_d576_2cta_m64"
@@ -35,26 +34,44 @@ def _workspace_alignment(deterministic: bool) -> int:
     return 32 if deterministic else 16
 
 
+def _logical_dkv(sq, skv, num_heads, max_topk, deterministic, dkv_dtype):
+    """Use public-order deposits for sparse multi-query plans at the measured widths."""
+    supported_shape = num_heads in (96, 128) and (max_topk in (128, 512) or (max_topk == 2048 and (num_heads == 96 or dkv_dtype == torch.bfloat16)))
+    return not deterministic and supported_shape and sq > 1 and skv >= 64 * sq
+
+
 def _workspace_sizes(
-    total_s_q: int, total_s_kv: int, deterministic: bool = False, num_heads: int = 128, max_topk=None, launch_pairs=None, dkv_mode: str = "records"
+    total_s_q: int,
+    total_s_kv: int,
+    deterministic: bool = False,
+    num_heads: int = 128,
+    max_topk=None,
+    launch_pairs=None,
+    dkv_mode: str = "records",
+    dkv_dtype=torch.bfloat16,
 ) -> tuple[int, int]:
-    """Byte sizes of the FP32 LSE/OdO and dKV workspace segments (``flash_attn_bwd_sm100_workspace_size``)."""
+    """Byte sizes of the statistics and dKV scratch segments. Direct deposits need only statistics."""
     backend = H96_BACKEND if num_heads == 96 else BACKEND
-    return tuple(
-        math.prod(shape)
-        for shape in _workspace_shapes_sm100(
-            total_s_q, total_s_kv, 576, num_heads, deterministic, backend, max_topk=max_topk, launch_pairs=launch_pairs, dkv_mode=dkv_mode
-        )
+    stats, dkv = _workspace_shapes_sm100(
+        total_s_q, total_s_kv, 576, num_heads, deterministic, backend, max_topk=max_topk, launch_pairs=launch_pairs, dkv_mode=dkv_mode
     )
+    direct = dkv_dtype == torch.float32 and _logical_dkv(total_s_q, total_s_kv, num_heads, max_topk, deterministic, dkv_dtype)
+    return math.prod(stats), 0 if direct else math.prod(dkv)
 
 
 def _workspace_bytes(
-    total_s_q: int, total_s_kv: int, deterministic: bool = False, num_heads: int = 128, max_topk=None, launch_pairs=None, dkv_mode: str = "records"
+    total_s_q: int,
+    total_s_kv: int,
+    deterministic: bool = False,
+    num_heads: int = 128,
+    max_topk=None,
+    launch_pairs=None,
+    dkv_mode: str = "records",
+    dkv_dtype=torch.bfloat16,
 ) -> int:
-    """Caller scratch bytes for the selected deterministic dKV layout."""
-    backend = H96_BACKEND if num_heads == 96 else BACKEND
-    return flash_attn_bwd_sm100_workspace_size(
-        total_s_q, total_s_kv, 576, num_heads, deterministic, backend=backend, max_topk=max_topk, launch_pairs=launch_pairs, dkv_mode=dkv_mode
+    """Aligned caller scratch for the selected dKV layout."""
+    return sum(
+        _align_workspace_bytes(size) for size in _workspace_sizes(total_s_q, total_s_kv, deterministic, num_heads, max_topk, launch_pairs, dkv_mode, dkv_dtype)
     )
 
 
@@ -141,9 +158,14 @@ def _compile_d576_2cta(
     wide_addressing: bool = False,
     rank_rounds: int = 0,
     odo_precompute: bool = False,
+    dkv_dtype: torch.dtype = torch.bfloat16,
+    logical_dkv: bool = False,
 ):
     """Compile from metadata; sequence extents and scale remain runtime inputs.
 
+    ``dkv_dtype`` selects the output type independently of BF16 inputs.
+    ``logical_dkv`` selects public-order deposits. FP32 output then doubles as
+    the accumulator, while BF16 output is rounded from an FP32 workspace.
     ``rank_rounds`` is the conflict-rank plan's wave round count (zero: private-plane
     or nondeterministic plan, see ``_rank_shard_rounds``);
     ``odo_precompute`` selects the O*dO precompute launch (``_odo_precompute``)
@@ -162,6 +184,9 @@ def _compile_d576_2cta(
         FlashAttentionDSABackwardSm100H128D576TwoCTADeterministicRankShard,
     )
 
+    if dkv_dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("D576 two-CTA dkv must be BF16 or FP32")
+    output_type = cutlass.Float32 if dkv_dtype == torch.float32 else cutlass.BFloat16
     sq, skv = cute.sym_int(), cute.sym_int()
 
     def tensor(dtype, shape, alignment=16):
@@ -185,7 +210,7 @@ def _compile_d576_2cta(
         sink = runtime_tensor(cutlass.Float32, 1)
         lengths = runtime_tensor(cutlass.Int32, 1, 4) if has_topk_length else None
         dq = runtime_tensor(cutlass.BFloat16, 3, divisibility=576)
-        dkv = runtime_tensor(cutlass.BFloat16, 2, divisibility=576)
+        dkv = runtime_tensor(output_type, 2, divisibility=576)
         d_sink = runtime_tensor(cutlass.Float32, 1)
         indices = cute.runtime.make_fake_tensor(
             cutlass.Int32,
@@ -201,12 +226,13 @@ def _compile_d576_2cta(
         lse = tensor(cutlass.Float32, (sq, num_heads), 8)
         sink = tensor(cutlass.Float32, (num_heads,))
         lengths = tensor(cutlass.Int32, (sq,), 4) if has_topk_length else None
-        dq, dkv, d_sink = q, kv, sink
+        dq, d_sink = q, sink
+        dkv = tensor(output_type, (skv, 576))
         indices = tensor(cutlass.Int32, (sq, max_topk))
     # Deterministic dKV scratch exceeds 2 GiB for long sequences. Its byte
     # extent must remain wide when TVM-FFI binds the caller-owned workspace.
     stats_workspace = tensor(cutlass.Uint8, (cute.sym_int64(),))
-    dkv_workspace = tensor(cutlass.Uint8, (cute.sym_int64(),), _workspace_alignment(deterministic))
+    dkv_workspace = None if logical_dkv and dkv_dtype == torch.float32 else tensor(cutlass.Uint8, (cute.sym_int64(),), _workspace_alignment(deterministic))
     if not deterministic:
         kernel_cls = FlashAttentionDSABackwardSm100H128D576TwoCTA
     elif rank_rounds:
@@ -228,6 +254,7 @@ def _compile_d576_2cta(
             kernel_kwargs["rank_rounds"] = int(rank_rounds)
             kernel_kwargs["odo_precompute"] = bool(odo_precompute)
     kernel = kernel_cls(**kernel_kwargs)
+    kernel.logical_bf16_scratch = logical_dkv and dkv_dtype == torch.bfloat16
     return cute.compile(
         kernel,
         (cutlass.Int32(1), cutlass.Int32(1), cutlass.Int32(576), (cutlass.Int32(num_heads), cutlass.Int32(1))),
@@ -271,6 +298,7 @@ def _execute_d576_2cta(
     current_stream,
     deterministic=False,
     dkv_mode="records",
+    dkv_dtype=torch.bfloat16,
 ):
     """Validate preallocated arguments and launch without allocation or copies.
 
@@ -289,7 +317,7 @@ def _execute_d576_2cta(
         ("attn_sink", attn_sink, (num_heads,), torch.float32, 16),
         ("topk_idxs", topk_idxs, (sq, topk_idxs.shape[1]), torch.int32, 16),
         ("dq", dq, (sq, num_heads, 576), torch.bfloat16, 16),
-        ("dkv", dkv, (skv, 576), torch.bfloat16, 16),
+        ("dkv", dkv, (skv, 576), dkv_dtype, 16),
         ("d_sink", d_sink, (num_heads,), torch.float32, 16),
     )
     if topk_length is not None:
@@ -304,7 +332,8 @@ def _execute_d576_2cta(
 
     max_topk = topk_idxs.shape[1]
     launch_pairs = _launch_pairs(q.device, deterministic, _rank_shard_rounds(skv, max_topk, deterministic, num_heads, dkv_mode))
-    required = _workspace_bytes(sq, skv, deterministic, num_heads, max_topk, launch_pairs, dkv_mode)
+    stats_bytes, dkv_bytes = _workspace_sizes(sq, skv, deterministic, num_heads, max_topk, launch_pairs, dkv_mode, dkv_dtype)
+    required = _align_workspace_bytes(stats_bytes) + _align_workspace_bytes(dkv_bytes)
     if not isinstance(workspace, torch.Tensor):
         raise ValueError(f"the H{num_heads} D576 two-CTA backend requires a {required}-byte caller workspace")
     if workspace.dtype != torch.uint8 or workspace.device != q.device or not workspace.is_contiguous():
@@ -314,11 +343,10 @@ def _execute_d576_2cta(
     workspace_alignment = _workspace_alignment(deterministic)
     if workspace.data_ptr() % workspace_alignment:
         raise ValueError(f"workspace must be {workspace_alignment}-byte aligned; got data_ptr=0x{workspace.data_ptr():x}")
-    stats_bytes, dkv_bytes = _workspace_sizes(sq, skv, deterministic, num_heads, max_topk, launch_pairs, dkv_mode)
     flat = workspace.view(-1)
     dkv_begin = _align_workspace_bytes(stats_bytes)
     stats_workspace = flat[:stats_bytes]
-    dkv_workspace = flat[dkv_begin : dkv_begin + dkv_bytes]
+    dkv_workspace = flat[dkv_begin : dkv_begin + dkv_bytes] if dkv_bytes else None
     scale = 1.0 / math.sqrt(576) if softmax_scale is None else softmax_scale
     if not isinstance(scale, (float, int)):
         raise TypeError("softmax_scale must be a Python scalar")
@@ -370,6 +398,9 @@ def flash_attn_bwd_sm100_d576_2cta(
 ):
     """Direct entry point: allocate omitted outputs and scratch, then launch.
 
+    Supply an FP32 ``dkv`` to preserve the FP32 fold at writeback. An omitted
+    buffer has the BF16 KV dtype.
+
     ``SparseAttentionBackward`` keeps compilation at plan time and forbids
     allocation in ``execute()``. This direct entry point can allocate omitted
     outputs and scratch and is also used by ``flash_attn_bwd_sm100``.
@@ -378,6 +409,7 @@ def flash_attn_bwd_sm100_d576_2cta(
     """
     sq, skv = q.shape[0], kv.shape[0]
     num_heads = q.shape[1]
+    dkv_dtype = kv.dtype if dkv is None else dkv.dtype
     max_topk = topk_idxs.shape[1]
     mode_error = deterministic_dkv_mode_error(dkv_mode, deterministic, H96_BACKEND if num_heads == 96 else BACKEND)
     if mode_error is not None:
@@ -409,6 +441,8 @@ def flash_attn_bwd_sm100_d576_2cta(
             ),
             rank_rounds,
             _odo_precompute(skv, max_topk, deterministic, num_heads, dkv_mode),
+            dkv_dtype,
+            _logical_dkv(sq, skv, num_heads, max_topk, deterministic, dkv_dtype),
         )
         current_stream = resolve_stream(current_stream)
         with torch_stream_context(current_stream):
@@ -420,7 +454,7 @@ def flash_attn_bwd_sm100_d576_2cta(
                 d_sink = torch.empty_like(attn_sink)
             if workspace is None:
                 workspace = torch.empty(
-                    _workspace_bytes(sq, skv, deterministic, num_heads, max_topk, _launch_pairs(q.device, deterministic, rank_rounds), dkv_mode),
+                    _workspace_bytes(sq, skv, deterministic, num_heads, max_topk, _launch_pairs(q.device, deterministic, rank_rounds), dkv_mode, dkv_dtype),
                     dtype=torch.uint8,
                     device=q.device,
                 )
@@ -443,6 +477,7 @@ def flash_attn_bwd_sm100_d576_2cta(
         current_stream,
         deterministic,
         dkv_mode,
+        dkv_dtype,
     )
 
 

@@ -126,7 +126,7 @@ answer first for the classes they measured. That rule was measured before the fo
 ran 15-27x behind the backend; on cuDNN 9.24.0.43 the same b1 q2048 kv2048 32/8 graph now runs 0.159 ms against eng11's 0.160 ms,
 so the dense-query rule awaits a re-placement study. A 72-cell seeded holdout's verify rows came out 0.04-0.09x of today's default
 with the backend.
-THD queries over paged K/V (D <= 128, the half general tile) are placed by ``_sm120_paged_thd_lead`` (study
+THD queries over paged K/V (D <= 256) are placed by ``_sm120_paged_thd_lead`` (study
 sm120_paged_thd_prefill_20261207, RTX PRO 6000 Server, CUDA-graph replay, FROST against cuDNN 9.24.0.43 / 9.30.0.22, both
 leading eng8 here). The unpacked 128-row tile reads the cache once per query head, so it wins only when the backend leaves SMs
 idle. Up to 256 query rows (396-cell lattice, s_q 1-256, b 1 / 8 / 32, KV 8k / 64k) D64 without a window or sink leads within
@@ -135,7 +135,32 @@ more than one wave (0.97-1.15), sink plus window (0.85-1.7), D128 (1.5-2.2x belo
 (150 nightly-shaped cells) lead ragged batches (0.52-1.01) and, behind eng8 only, one D64 sequence up to three waves (0.48-0.93,
 windowed included); one sequence behind eng11 runs 0.91-1.16 and trails, as does D128 (0.98-1.02). A seeded 64-cell holdout
 (s_q 3-224, b 2-16, groups 1-8) led 10 cells, all faster (worst 0.89 / 0.97), and trailed none faster on both. The placed default
-measured 0.898 / 0.919 of the backend's time on the 150 cells (worst 1.007 / 1.000). Paged
+measured 0.898 / 0.919 of the backend's time on the 150 cells (worst 1.007 / 1.000).
+Short GQA queries pack the group into each 128-row tile (``_sm120_paged_thd_packed_lead``; study sm120_paged_thd_pack_20261208,
+same GPU, eng8 on every cell on both backends). Over 89 GQA cells (s_q 16-256, D64 / D128, groups 4 / 8 / 16, pages 16 / 64)
+packing ran 0.17-1.06 of the unpacked tile's time up to 64 query rows and 0.99-1.06 from 128. Plain D64 up to 64 query rows
+with at least 64 packed units (b * h_kv * ceil(s_q * G / 128)) ran 0.19-0.89 of the backend's time (unpacked 1.03-1.20);
+plain D128 up to 32 rows from group 4 with at least 128 packed units ran 0.37-1.02. Group 2, D128 at 33-64 rows and smaller
+launches trail (D128 near 1.75x of the backend's time packed or not: these await a KV split). A seeded holdout found the
+unpacked narrow rule leading 256-key caches at 1.04-1.13, so that rule now needs 512 keys. A 72-cell ABBA ledger (D64 / D128,
+s_q 2-256, MHA and GQA) placed 0.812 / 0.828 of the backend's time on 9.24 / 9.30, 27 led at 0.569 / 0.605 (worst 0.921 / 1.004). THD decode-shaped graphs key as unpacked in the
+placement table: the decode tile is dense-only.
+Heads past D128 (D192, D192xV128, D256xV128 on the general tile, D256 on the D256 tile) follow ``_sm120_paged_thd_wide_lead``
+(study sm120_paged_thd_wide_20261208, same GPU and backends, 409 / 369 cells: s_q 16-32768, b 1-16, KV 512-131k, windows 128 /
+512 / 1024, sinks). They lead from 64 query rows once the units fill half the SMs; 246 / 214 cells led at 0.30-1.05 of the
+backend's time (geomean 0.62 / 0.61). They trail 16 query rows (the backend at 0.45-1.14 of FROST's time), fewer units
+(0.64-1.14), and D_v < D_qk under a band shorter than 512 (0.74-0.94; a 512 band led at 0.87, a sink alone does not matter).
+Up to 256 query rows they also trail a band, a sink and caches under 512 keys. Two seeded holdouts set that clause: the
+first (64 cells) led four such cells at 1.08-1.23 of the backend's time (96-key caches, bands 512-2048), the second (48)
+led banded short cells at 0.43-0.89 and a sink at 1.18, so the region is mixed and only plain short cells lead (0.45-0.83
+over 27 fit cells). The placed default measured 0.748 / 0.749 of the backend's time over the fit cells (worst 1.05); under
+the final rule the holdouts lead 36 / 16 cells at 0.66, worst 1.02 / 1.00. A second study (sm120_paged_thd_wide_v_20261208,
+436 cells, the backend eng8 on every cell) adds V wider than QK and partial query tiles. D64 x V192 / V256 ran 0.27-0.82 of
+the backend's time and follow the rule above. D128 x V192 / V256 lost up to 2.9x below 2048 query rows or two waves of units
+and lead only past both (0.62-0.92). D_v < D_qk with up to eight query tiles, the last at most half full, trails: 2-3 tiles
+(s_q 129-192, 257-320) ran up to 1.21, and an ABBA ledger (144 seeded cells) found 1.52 at one tile (s_q 64) and 1.08 at
+seven (s_q 777); full tiles at those sizes led at 0.72-0.99 and 24 tiles with a short tail at 0.71-0.96. Over the study the
+placed default led 258 cells, worst 0.99. Dense queries over paged K/V at these widths were not measured and trail with the rule above. Paged
 decode-shaped graphs that fit the decode tile keep the rules below and study sm120_decode_20261112's entries. The rule covers
 head dims the decode tile can take (d <= 256): wide paged MLA (d512 / D576xV512) runs a different body and leads its MTP rows,
 0.04-0.40 of the backend over 108 nightly cells (deepseek_v4, kimi_k3, s_q 2-4, groups 8-128, run 534 and run 540).
@@ -180,6 +205,15 @@ train 0.35-0.97, holdout geomean 0.58-0.69 per class, worst 0.90 -> LEAD. FP32 b
 sinks, paged or THD K/V, causal off the square and S_q below ``SM90_BIAS_MIN_S_Q`` were not measured -> the rules
 above, as before.
 
+SM90 f16/bf16 row, exact dense d256 on the multi-Q body's 128 x 64 tile (``config_sm90.multi_q_d256_lead``), ahead of
+the table (whose d256 chunk entries were fitted on the three-warpgroup body): H100 SXM, cuDNN 9.24 and 9.30, ABBA graph
+replay of the graph API's default plan against the backend-only plan (eng9); squares of S 1024-16384 on a 16k-token
+batch ladder, MHA 16/16 and GQA 32/4, unmasked and causal, BF16 (FP16 at S 4096). From S 4096 with at least 512 Q tiles,
+16 cells: 0.917-0.996 of the backend's time, geomean 0.964 (9.24) and 0.965 (9.30) -> LEAD. S 1024-2048 ran 1.00-1.17
+on the multi-Q body -> the backend. Per-batch lengths, masks, bias, chunks (S_q != S_kv), fewer Q tiles and D192 (causal
+1.02-1.38, unmasked at parity) were not led. Cells the default left on eng9 (eng9 against itself) spread 0.92-1.09 in
+the same run.
+
 SM100 per-tensor FP8 row (B200, E4M3 Q/K/V/O, Amax_O; FROST does not produce Amax_S, so graphs
 requesting it keep the backend): prefill d256 0.47-0.58 and d512 0.34-0.49 -> LEAD; d192 0.92-0.99 and
 d128 0.98-1.03 squares -> TRAIL. ``s_q == 1``: d128 loses 1.3-2.7x; for d192-d512 the backend has no
@@ -187,8 +221,10 @@ engine. Decode-shaped GQA (``s_q <= 16``, dense or paged, measured 2026-10-26 ag
 cases: d64 sink +/- SWA128, d128, d256; q 1-16; kv 4k/64k; b 1/32/128; plus the 120 paged d64 sink cases
 FROST serves since #1874): ``2 <= s_q <= 16`` FROST wins every d128 (0.03-0.37) and d256 (0.01-0.25) cell ->
 LEAD. d64 with a sink wins from 32 KV units (0.06-0.98) and a single SWA query row wins at any batch
-(0.06-0.90) -> LEAD; below 32 units the full-cache single row loses 1.20-1.23 unsplit and paged SWA ``s_q >= 2``
-1.09-1.49 (dense ``s_q >= 2`` is 0.88-1.06 parity) -> TRAIL. Over the whole cache the per-tensor FP8 sink graph splits
+(0.06-0.90) -> LEAD; below 32 units the full-cache single row loses 1.20-1.23 unsplit -> TRAIL. Windowed ``s_q >= 2`` below
+32 units lost 1.09-1.49 then; study deca_fp8_d64_sink_swa_20261207 (B200, B300, cuDNN 9.24.0.43 and 9.30.0.22, paged, half O,
+2-24 KV units, S_q 2-16, a 128-key window: 320 train cells, 0.32-0.76; windows of 256 / 1024 keys, pages of 16: a 160-cell
+hold-out scored once, 0.51-0.62 geomean, worst 0.78) -> LEAD on cc 10.0 / 10.3. Over the whole cache the per-tensor FP8 sink graph splits
 (``heuristics._split_points``; the combine folds the sink once), and where the proposed plan splits it leads at any batch
 (studies sm100_fp8_sink_split_20261126 and sm100_fp8_sink_place_v2_20261126, B200 and B300, S_q 1-16, b 1-128, dense and
 paged, cuDNN 9.24.0.43 and a newer build: 0.03-0.36 of the backend). An unsplit plan keeps the bound: a dense KV tail the
@@ -228,6 +264,8 @@ on KV units (b * h_kv): past it, more units over a short or intermediate cache l
 cc 10.3 one partly filled wave of CTAs (0.7-1.0 of the SMs) over a cache below 4k loses, and a half O also trails below 32 units
 over a cache below 16k. FP16 and BF16 O time the same (geomean 1.00), so FP16 takes the BF16 box. Fresh holdout (288 cells per part):
 led cells run at 0.76 / 0.67 (B200 E4M3 / half) and 0.81 / 0.81 (B300) of the backend's time, worst 1.01.
+A cc 10.0 half-O group of 16 over at most 32k keys leads past its unit cap: sixteen live swap-AB columns hold the whole group (fresh B200 holdout
+0.84 / 0.93 of 9.30 / 9.24 geomean, worst 1.10 at 160 units over 20k keys).
 cuDNN 9.24's ``eng3`` writes a wrong BF16 O on this graph (rel_rms 10-161 against an
 fp32 reference; FP16 / E4M3 O and 9.30's ``eng10`` agree with FROST within 3%).
 Half O (``_fp8_decode_dtypes``): the decode classes above take a BF16 or FP16 O (what serving callers bind over an E4M3 cache)
@@ -419,8 +457,11 @@ and the backend has no plan for one row -> LEAD; the hold-out never fell behind 
 
 Paged d64 / d128 / d256 decode / MTP (``_fp8_paged_decode``, studies f5h_paged_fp8kv_place_20261130 and
 f5h2_rubin_fp8_mtp_units_20261201, numbers in the PRs): d256 LEADs; d64 LEADs where the row packs a GQA group whole; d128 LEADs
-packed at s_q > 1, a group of 2 only up to ``SM107_FP8_PAGED_D128_MAX_UNITS``.
-MHA, unpacked d64 / d128 groups and d128 S_q 1 keep the backend. A sink takes the same d64 / d128 verdicts (study
+packed at s_q > 1, a group of 2 only up to ``SM107_FP8_PAGED_D128_MAX_UNITS``. d128 S_q 1 (study sm107_fp8_paged_d128_q1_20261209,
+the swap-AB body against eng18 on cuDNN 9.30) LEADs for packed groups of 4-8, except a full cache below one b * h_kv unit per SM within
+``SM107_FP8_PAGED_D128_Q1_TRAIL_KV_FROM_UNITS`` (a window as wide as the cache counts as the full cache); the 9.24 backend
+builds no plan for these graphs, so FROST runs them either way.
+MHA and unpacked d64 / d128 groups keep the backend. A sink takes the same d64 / d128 verdicts (study
 f5h3_rubin_fp8_sink_decode_20261201); d256 / d512 sinks keep the backend. A BF16 or FP16 O takes the E4M3-O verdict (SM100
 per-tensor FP8 row, "Half O").
 
@@ -666,6 +707,7 @@ from typing import Optional
 
 import cudnn
 
+from .config_common import pack_gqa_supported
 from .engines import (
     Capabilities,
     _selected_d_shape,
@@ -785,18 +827,67 @@ SM120_PAGED_THD_SINGLE_MAX_WAVES = 3  # a single longer D64 sequence leads up to
 # Backend engines that run single-sequence SM120 paged THD prefill at least as fast as the half general tile (eng11, which cuDNN
 # 9.30 leads with; 9.24 leads eng8).
 SM120_PAGED_THD_FAST_BACKEND_ENGINES = frozenset({11})
+SM120_PAGED_THD_WIDE_HEAD = 128  # wider heads (D192 / D256 tiles) follow _sm120_paged_thd_wide_lead
+SM120_PAGED_THD_WIDE_MIN_SQ = 64  # wide heads: 16 query rows lost at every size
+SM120_PAGED_THD_WIDE_MIN_WINDOW = 512  # wide heads with d_v < d_qk: a shorter band (cuDNN length) trails
+SM120_PAGED_THD_WIDE_SHORT_MIN_KV = 512  # wide heads, s_q <= SM120_PAGED_THD_SHORT_Q: fewer keys trail, as do a band and a sink
+SM120_PAGED_THD_WIDE_V_MIN_SQ = 2048  # D_v > D_qk > SM120_PAGED_THD_NARROW_HEAD: shorter queries trail ...
+SM120_PAGED_THD_WIDE_V_MIN_WAVES = 2  # ... as do fewer than this many waves of units
+SM120_PAGED_THD_WIDE_PARTIAL_MAX_TILES = 8  # D_v < D_qk: up to this many query tiles with the last at most half full trail
+SM120_PAGED_THD_SHORT_MIN_KV = 512  # narrow unpacked short queries: shorter caches trail (1.04-1.13 at 256 keys)
+SM120_PAGED_THD_PACK_MAX_SQ = 64  # GQA D64: up to this many query tokens lead packed (heuristics._SM120_THD_PACK_MAX_SQ) ...
+SM120_PAGED_THD_PACK_MIN_UNITS = 64  # ... once b * h_kv * ceil(s_q * G / 128) packed units fill this many (heuristics._SM120_THD_PACK_MIN_UNITS)
+SM120_PAGED_THD_PACK_WIDE_MAX_SQ = 32  # GQA D128 leads packed only up to this many query tokens ...
+SM120_PAGED_THD_PACK_WIDE_MIN_GROUP = 4  # ... with at least this many query heads sharing each KV head ...
+SM120_PAGED_THD_PACK_WIDE_MIN_UNITS = 128  # ... and this many packed units
+
+
+def _sm120_paged_thd_packed_lead(facts) -> bool:
+    """Whether a plain short GQA THD graph leads on the packed general tile (module docstring)."""
+    if facts.window_left is not None or facts.has_sink or facts.h_q == facts.h_kv:
+        return False
+    # The lead is the packed plan's: a group the tile cannot hold has none.
+    if not pack_gqa_supported(facts.h_q, facts.h_kv, SM120_PAGED_THD_Q_TILE, requires_divisible=False):
+        return False
+    group = facts.h_q // facts.h_kv
+    units = facts.b * facts.h_kv * -(-facts.s_q * group // SM120_PAGED_THD_Q_TILE)
+    if (facts.d_qk, facts.d_v) == (SM120_PAGED_THD_NARROW_HEAD, SM120_PAGED_THD_NARROW_HEAD):
+        return facts.s_q <= SM120_PAGED_THD_PACK_MAX_SQ and units >= SM120_PAGED_THD_PACK_MIN_UNITS
+    if (facts.d_qk, facts.d_v) == (SM120_PAGED_THD_WIDE_HEAD, SM120_PAGED_THD_WIDE_HEAD):
+        return facts.s_q <= SM120_PAGED_THD_PACK_WIDE_MAX_SQ and group >= SM120_PAGED_THD_PACK_WIDE_MIN_GROUP and units >= SM120_PAGED_THD_PACK_WIDE_MIN_UNITS
+    return False
+
+
+def _sm120_paged_thd_wide_lead(facts) -> bool:
+    """Whether FROST leads a THD-query, paged-KV half graph with max(D) > 128 on SM120 (module docstring)."""
+    tiles = -(-facts.s_q // SM120_PAGED_THD_Q_TILE)
+    units = facts.b * facts.h_q * tiles
+    if not facts.device_sm_count or facts.s_q < SM120_PAGED_THD_WIDE_MIN_SQ or units < facts.device_sm_count // 2:
+        return False
+    if facts.d_v > facts.d_qk > SM120_PAGED_THD_NARROW_HEAD:
+        return facts.s_q >= SM120_PAGED_THD_WIDE_V_MIN_SQ and units >= SM120_PAGED_THD_WIDE_V_MIN_WAVES * facts.device_sm_count
+    half_tail = (facts.s_q - 1) % SM120_PAGED_THD_Q_TILE < SM120_PAGED_THD_Q_TILE // 2
+    if facts.d_v < facts.d_qk and tiles <= SM120_PAGED_THD_WIDE_PARTIAL_MAX_TILES and half_tail:
+        return False
+    short_plain = facts.window_left is None and not facts.has_sink and facts.s_kv >= SM120_PAGED_THD_WIDE_SHORT_MIN_KV
+    if facts.s_q <= SM120_PAGED_THD_SHORT_Q and not short_plain:
+        return False
+    narrow_band = facts.window_left is not None and facts.window_left + 1 < SM120_PAGED_THD_WIDE_MIN_WINDOW
+    return not (facts.d_v < facts.d_qk and narrow_band)
 
 
 def _sm120_paged_thd_lead(facts) -> bool:
-    """Whether FROST leads a THD-query, paged-KV half graph with D <= 128 on SM120 (module docstring)."""
+    """Whether FROST leads a THD-query, paged-KV half graph on SM120 (module docstring)."""
     if facts.s_q < 2:
         return False
+    if max(facts.d_qk, facts.d_v) > SM120_PAGED_THD_WIDE_HEAD:
+        return _sm120_paged_thd_wide_lead(facts)
     narrow = max(facts.d_qk, facts.d_v) <= SM120_PAGED_THD_NARROW_HEAD
     masked = facts.window_left is not None or facts.has_sink
     units = facts.b * facts.h_q * -(-facts.s_q // SM120_PAGED_THD_Q_TILE)
     sms = facts.device_sm_count or 0
     if facts.s_q <= SM120_PAGED_THD_SHORT_Q:
-        return narrow and not masked and units <= sms
+        return _sm120_paged_thd_packed_lead(facts) or (narrow and not masked and units <= sms and facts.s_kv >= SM120_PAGED_THD_SHORT_MIN_KV)
     behind_fast = facts.backend_lead_engine in SM120_PAGED_THD_FAST_BACKEND_ENGINES
     if masked:
         return narrow and facts.b == 1 and not behind_fast  # windowed batches were not measured
@@ -873,7 +964,7 @@ SM100_FP8_DECODE_MIN_KV = 1024  # the measured decode caches: 4k / 64k grid, 1k-
 # 64 heads or 8 requests (0.12-0.69) and a 2k cache (0.43-0.89) win. Each floor sits halfway (log2) to the first win.
 SM100_FP8_D512_MTP_FLOOR_HEADS = 45  # b * h_q
 SM100_FP8_D512_MTP_FLOOR_KV = 1448
-SM100_FP8_SINK_DECODE_MIN_KV_UNITS = 32  # d64 sink below 32 KV units, unsplit: full-cache s_q == 1 loses 1.20-1.23, paged SWA s_q >= 2 1.09-1.49
+SM100_FP8_SINK_DECODE_MIN_KV_UNITS = 32  # d64 sink below 32 KV units, unsplit, full cache: s_q == 1 loses 1.20-1.23
 # _sm100_fp8_decode_gap (study sm100_fp8_decode_gaps_20261118): each bound sits halfway between measured train values
 SM100_FP8_GAP_MAX_GROUP = 16  # measured GQA groups 2-16
 SM100_FP8_GAP_PAGE = 16  # measured page size
@@ -931,6 +1022,9 @@ SM107_FP8_D192_GAP_MAX_GROUP = 16  # cc 10.7 FP8 dense d192 x 128 decode / verif
 SM107_FP8_D192_MIN_KV = 1024  # ... and caches from 1k (2k-128k grid, 1k-128k holdout)
 SM107_FP8_D192_SINK_MIN_TOKENS = 3208  # ... with a window and a sink: b * h_kv * keys per row; the b 1 rows (~11 us) lose
 SM107_FP8_PAGED_D128_MAX_UNITS = 362  # cc 10.7 FP8 paged d128 packed group-2 s_q > 1 leads up to this b * h_kv (2^8.5)
+SM107_FP8_PAGED_D128_Q1_GROUPS = (4, 8)  # cc 10.7 FP8 paged d128 s_q == 1 leads for these packed GQA groups, except a full cache
+# below one b * h_kv unit per SM of at most this many keys from this many units (eng18 1.02-1.29 faster there)
+SM107_FP8_PAGED_D128_Q1_TRAIL_KV_FROM_UNITS = ((1024, 1), (3072, 56), (4608, 128))
 SM120_FP8_SHORT_KV = 512  # cc 12.x per-tensor FP8 d128 prefill at or below this cache: 0.81-1.19 on 13-60 us launches
 SM120_FP8_MASKFREE_SHORT_KV = 1024  # ... mask-free at or below this cache: 0.93-1.16
 SM120_FP8_SINK_SHORT_WINDOW = 383  # cc 12.x FP8 d64 with a sink: a left window of at most this many keys (cuDNN length) ...
@@ -1213,6 +1307,8 @@ def place(spec, facts, knobs=None) -> str:
         object.__setattr__(facts, "bottom_right", True)
     if _sm107_divisor_lead(spec, facts):
         return LEAD
+    if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
+        return LEAD
     measured = placement_table.lookup(spec.name, facts)
     if measured is not None:
         return LEAD if measured else TRAIL
@@ -1345,6 +1441,14 @@ def _sm107_paged_gqa_prefill(facts) -> bool:
     )
     square = facts.s_q == facts.s_kv and 768 <= facts.s_q <= 8192
     return chunk or square
+
+
+def _sm90_multi_q_d256_lead(facts) -> bool:
+    """The SM90 row's D256 multi-Q geometry leads its domain (config_sm90.multi_q_d256_lead) ahead of the table: the
+    table's d256 chunk entries were fitted on the three-warpgroup body, before this geometry ran unpinned."""
+    from cudnn.sdpa.fwd.config_sm90 import multi_q_d256_lead
+
+    return multi_q_d256_lead(facts)
 
 
 def _sm107_divisor_lead(spec, facts) -> bool:
@@ -1541,8 +1645,10 @@ def _sm100_fp8_decode_leads(facts, knobs=None) -> bool:
     if sink_d64:
         if facts.window_left is None and _planned_split("sdpa_fwd_prefill_sm100_fp8", facts, knobs) >= 2:
             return True  # the whole cache splits (heuristics._split_points), at any batch (sm100_fp8_sink_place_v2_20261126)
-        # a single SWA query row wins at any batch; otherwise a few KV units lose (paged SWA b=1 to 1.49x)
-        return facts.b * facts.h_kv >= SM100_FP8_SINK_DECODE_MIN_KV_UNITS or (facts.s_q == 1 and facts.window_left is not None)
+        # windowed: one query row at any batch; any S_q on cc 10.0 / 10.3 (study deca_fp8_d64_sink_swa_20261207). Full cache: a
+        # few KV units lose unsplit
+        windowed = facts.window_left is not None and (facts.s_q == 1 or facts.device_cc in ((10, 0), (10, 3)))
+        return facts.b * facts.h_kv >= SM100_FP8_SINK_DECODE_MIN_KV_UNITS or windowed
     return facts.s_q >= 2 and shape in ((128, 128), (256, 256))
 
 
@@ -1616,14 +1722,18 @@ def _sm100_fp8_paged_d128_decode_leads(caps: Capabilities, facts, knobs=None) ->
     group = facts.h_q // facts.h_kv
     if not 1 < group <= SM100_FP8_GAP_MAX_GROUP:
         return False
-    from .heuristics import _pack_gqa_eligible, _pack_gqa_group
+    from .heuristics import SM100_FP8_SWAP_AB_LIVE16_MAX_KV, _pack_gqa_eligible, _pack_gqa_group
 
     if _pack_gqa_group(caps, facts, 128, _pack_gqa_eligible(caps, facts, 128)) != group:
         return False
     o = "FP8_E4M3" if facts.dtype_o == cudnn.data_type.FP8_E4M3 else "BFLOAT16"
     max_units, floor, wave = SM100_FP8_PAGED_D128_Q1[(facts.device_cc, o)]
     units = facts.b * facts.h_kv
-    if units > max_units or (floor is not None and units < floor[0] and facts.s_kv < floor[1]):
+    # a cc 10.0 half-O group of 16 rides the sixteen-live-column swap-AB body (or the one-wave dual-KV one) at any unit count
+    g16 = facts.device_cc == (10, 0) and o == "BFLOAT16" and group == 16 and facts.s_kv <= SM100_FP8_SWAP_AB_LIVE16_MAX_KV
+    if units > max_units and not g16:
+        return False
+    if floor is not None and units < floor[0] and facts.s_kv < floor[1]:
         return False
     if wave is not None and facts.s_kv < wave[1]:
         # one partly filled wave of CTAs over a short cache loses to the backend
@@ -1740,8 +1850,8 @@ def _fp8_paged_decode(facts, sink: bool = False, half_o: bool = False) -> bool:
 
 def _sm107_fp8_paged_decode_leads(caps: Capabilities, facts) -> bool:
     """cc 10.7 per-tensor FP8 paged decode / MTP (module docstring, "SM107 per-tensor FP8 row"): d256 leads; d64 / d128 lead
-    where the row packs a GQA group whole, d128 only for s_q > 1 (a group of 2 up to SM107_FP8_PAGED_D128_MAX_UNITS), with or without a
-    sink; d512 leads for GQA without a window."""
+    where the row packs a GQA group whole, d128 for s_q > 1 (a group of 2 up to SM107_FP8_PAGED_D128_MAX_UNITS) and for s_q == 1 outside
+    the short full caches of _sm107_fp8_paged_d128_q1_trails, with or without a sink; d512 leads for GQA without a window."""
     if facts.device_cc != (10, 7) or not _fp8_paged_decode(facts, sink=True, half_o=True):
         return False
     heads, group = (facts.d_qk, facts.d_v), facts.h_q // facts.h_kv
@@ -1753,11 +1863,27 @@ def _sm107_fp8_paged_decode_leads(caps: Capabilities, facts) -> bool:
         return True
     if heads not in ((64, 64), (128, 128)) or group == 1:
         return False
-    if heads == (128, 128) and (facts.s_q == 1 or (group == 2 and facts.b * facts.h_kv > SM107_FP8_PAGED_D128_MAX_UNITS)):
+    if heads == (128, 128) and facts.s_q == 1 and _sm107_fp8_paged_d128_q1_trails(facts, group):
+        return False
+    if heads == (128, 128) and facts.s_q > 1 and group == 2 and facts.b * facts.h_kv > SM107_FP8_PAGED_D128_MAX_UNITS:
         return False
     from .heuristics import _pack_gqa_eligible, _pack_gqa_group
 
     return _pack_gqa_group(caps, facts, 128, _pack_gqa_eligible(caps, facts, 128)) == group
+
+
+def _sm107_fp8_paged_d128_q1_trails(facts, group: int) -> bool:
+    """cc 10.7 per-tensor FP8 paged d128 single-row decode (module docstring, "SM107 per-tensor FP8 row") that keeps the backend:
+    a group outside the measured ones, or a short full cache where eng18 is faster than the swap-AB body."""
+    lo, hi = SM107_FP8_PAGED_D128_Q1_GROUPS
+    if not lo <= group <= hi:
+        return True
+    units = facts.b * facts.h_kv
+    # a window as wide as the cache walks the full cache
+    window = facts.window_left is not None and facts.window_left + 1 < facts.s_kv
+    if window or (facts.device_sm_count and units >= facts.device_sm_count):
+        return False
+    return any(facts.s_kv <= keys and units >= few for keys, few in SM107_FP8_PAGED_D128_Q1_TRAIL_KV_FROM_UNITS)
 
 
 def _sm107_fp8_d192_decode_gap(caps: Capabilities, facts) -> Optional[str]:
@@ -2047,7 +2173,7 @@ def _place_sm120_f16(caps: Capabilities, facts) -> str:
     from .heuristics import _SM120_GENERAL_HEAD_TILE_MAX, _sm120_decode_tile_m
 
     key = placement_table.class_key("sdpa_fwd_prefill_sm120", facts)
-    if key is not None and key[:-1] == _SM120_PAGED_MTP_D128_CLASS:
+    if key is not None and key[:-1] == _SM120_PAGED_MTP_D128_CLASS and not facts.thd:
         # The group decides (the class key cannot carry it). Decode-tile graphs only: past 32 packed rows the prefill body runs and
         # the `gqa_body` entries answer (sm120_paged_d128_body_20261117). Holdouts: groups 5-16, 49 changed at 0.42-0.44, worst 1.06;
         # groups 4-5, 32 at 0.78-0.82, worst 1.03.

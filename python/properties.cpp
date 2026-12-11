@@ -656,7 +656,8 @@ init_properties(py::module_& m) {
         .value("WARPS_M", cudnn_frontend::KnobType_t::WARPS_M)
         .value("WARPS_N", cudnn_frontend::KnobType_t::WARPS_N)
         .value("CLUSTER_K_REDUCE", cudnn_frontend::KnobType_t::CLUSTER_K_REDUCE)
-        .value("KV_CHUNK_SPLIT", cudnn_frontend::KnobType_t::KV_CHUNK_SPLIT);
+        .value("KV_CHUNK_SPLIT", cudnn_frontend::KnobType_t::KV_CHUNK_SPLIT)
+        .value("SPLIT_KV_RUNTIME", cudnn_frontend::KnobType_t::SPLIT_KV_RUNTIME);
     m.attr("FRONTEND_KNOB_TYPE_BASE") = py::int_(cudnn_frontend::FRONTEND_KNOB_TYPE_BASE);
     m.def(
         "is_frontend_knob_type",

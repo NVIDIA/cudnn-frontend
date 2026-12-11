@@ -251,6 +251,13 @@ def paged_host(
     n_blocks = skv // kernel.page_size
     table = cute.make_tensor(block_table_ptr, cute.make_layout((b, n_blocks), stride=table_strides))
     table_v = cute.make_tensor(block_table_v_ptr, cute.make_layout((b, n_blocks), stride=table_v_strides))
+    # Page-box TMA loaders bound their descriptors by the pool's page count; the copy loaders take the logical views.
+    pools = {}
+    if cutlass.const_expr(getattr(kernel, "page_boxes", 0)):
+        pools = dict(
+            k_pool=_bshd(k_ptr, n_pages, kernel.page_size, kh, d_qk, k_strides, False),
+            v_pool=_bshd(v_ptr, n_pages, kernel.page_size, kh, d_v, v_strides, False),
+        )
     origins = None
     if cutlass.const_expr(thd_origin_ptrs is not None):
         origins = tuple(None if ptr is None else cute.make_tensor(ptr, cute.make_layout((problem_size[0] + 1,), stride=(1,))) for ptr in thd_origin_ptrs)
@@ -274,6 +281,7 @@ def paged_host(
         **({"thd_origins": origins, "thd_origin_specs": thd_origin_specs} if cutlass.const_expr(thd_origin_specs is not None) else {}),
         block_table=table,
         block_table_v=table_v,
+        **pools,
     )
 
 

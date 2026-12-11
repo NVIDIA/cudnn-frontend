@@ -105,8 +105,14 @@ def _device_cc() -> Optional[tuple]:
 
 
 def _device_sm_count() -> Optional[int]:
-    """SM count of the device the facts describe, or None without CUDA."""
-    return _device_fact("sm_count")
+    """SMs the plan may use on the device the facts describe (a green-context partition's, else the
+    device's), or None without CUDA."""
+    from cudnn.frost.device import current_device, multiprocessor_count
+
+    try:
+        return multiprocessor_count(current_device())
+    except (NotImplementedError, RuntimeError, ValueError):
+        return None
 
 
 def _device_l2_bytes() -> Optional[int]:
@@ -1408,9 +1414,24 @@ def read_runtime_scale(pack, index: int, name: str = "attn_scale") -> float:
     kind, _ = pack.observed_device(index)
     if not ptr or kind not in (-1, 1) or 0 <= pack.observed_bytes(index) < 4:
         raise ValueError(f"cudnn.sdpa: {name} must be bound as a host FP32 scalar (pass-by-value)")
-    value = ctypes.c_float.from_address(ptr).value
-    if not math.isfinite(value) or (name != "attn_scale" and not value > 0):
-        raise ValueError(f"cudnn.sdpa: {name} must be {'finite' if name == 'attn_scale' else 'positive and finite'}; got {value}")
+    return _checked_runtime_scalar(ctypes.c_float.from_address(ptr).value, name)
+
+
+_LOG2E_F32 = ctypes.c_float(math.log2(math.e)).value
+
+
+def attn_scale_in_range(value: float) -> bool:
+    """Whether ``attn_scale`` and the FP32 exponent multiplier ``attn_scale * log2(e)`` the kernels fold are both finite."""
+    scale = ctypes.c_float(value).value
+    return math.isfinite(scale) and math.isfinite(ctypes.c_float(scale * _LOG2E_F32).value)
+
+
+def _checked_runtime_scalar(value: float, name: str) -> float:
+    if name == "attn_scale":
+        if not attn_scale_in_range(value):
+            raise ValueError(f"cudnn.sdpa: attn_scale must keep attn_scale * log2(e) finite in FP32; got {value}")
+    elif not (math.isfinite(value) and value > 0):
+        raise ValueError(f"cudnn.sdpa: {name} must be positive and finite; got {value}")
     return value
 
 
@@ -1659,9 +1680,7 @@ def read_runtime_scale_buffer(buf, name: str = "attn_scale") -> float:
         raise ValueError(f"cudnn.sdpa: {name} must be bound as a host FP32 scalar (pass-by-value); got a device buffer")
     else:
         value = float(buf.reshape(-1)[0]) if hasattr(buf, "reshape") else float(buf)
-    if not math.isfinite(value) or (name != "attn_scale" and not value > 0):
-        raise ValueError(f"cudnn.sdpa: {name} must be {'finite' if name == 'attn_scale' else 'positive and finite'}; got {value}")
-    return value
+    return _checked_runtime_scalar(value, name)
 
 
 def resolve_variant_pack(variant_pack: dict, binding: SdpaBinding) -> dict:

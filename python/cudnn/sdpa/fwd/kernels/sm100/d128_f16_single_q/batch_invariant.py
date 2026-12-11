@@ -119,7 +119,7 @@ def class_mismatch(facts, knobs):
         if knobs.cga not in (None, 1):
             return "the batch-invariant class runs one-CTA clusters"
         if knobs.pack_gqa and facts.thd and not _thd_pack_builds(facts):
-            return "THD PackGQA on the fused single-Q body needs paged D128 with S_q > 1 on SM100"
+            return "THD PackGQA on the fused single-Q body needs paged D128 with S_q > 1"
         if knobs.kv_chunk_split:
             if facts.thd:
                 return "KV_CHUNK_SPLIT serves dense or padded queries"

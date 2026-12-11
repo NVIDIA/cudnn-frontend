@@ -212,6 +212,7 @@ Host-overhead migrations: measure warm enqueue and captured GPU replay separatel
 - **Do this:** release through `cudnn.frost.tile_dsl.consume`: `consume_then_arrive` (local; elected via `pred=`, counted via `count=`), `consume_then_arrive_on_peer`, `consume_then_read_tile_id_arrive` (scheduler slot credit). Each sums every loaded word, masks with the kernel's release-zero argument and adds it to the barrier address. Pass every value the lanes loaded since acquiring the stage, each once, never a derived value (differences can cancel). Every loading warp releases through the helper itself. Contract and cost: [frost/README.md](frost/README.md).
 - **Where the helper does not fit** (no address operand, e.g. a CTA barrier before a refill or a peer send; or another warp/block releases): put the release behind a store of a result computed from the values and show it in the disassembly; or, for an async-proxy refill (TMA load, bulk copy, cluster launch-control response), put `fence.proxy.async.shared::cta` between the last load and the release. Name the choice in the kernel's shared-memory buffer table and keep the site under warm stress.
 - **Never let the kernel know the mask.** The release-zero argument has exactly one use, `release_zero(arg)`. Any compare/branch/assert/assume on it (even an entry guard `if arg == 0:`) lets the optimizer constant-fold it; an inline-asm zero (`opaque_i32_zero`) is folded by the assembler. The host passes literal 0; non-zero is undefined behaviour.
+- **In-place layout changes.** Compare the lane reading each physical SMEM word with the lane that overwrites it. In the FROST linear-attention FP32 gate scan, the prefix swizzle permutes words within a warp. Consume the raw gate values and rendezvous all participating lanes before the prefix stores. The group barrier after those stores publishes the prefixes to their next consumers. Run Racecheck on both 64- and 128-channel prep geometries.
 - **Tensor memory** (precaution): keep `tcgen05.ld`'s `tcgen05.wait::ld` and the first read of its registers before the release that frees the slot. No exemption for tensor memory.
 - **Scope:** new and changed release sites. Existing sites keep their release arrive, fence or named barrier until moved onto the helper.
 - **Detectors.** Proof: in the disassembly of every shipped rendering, each load of a released stage has a read of every destination register before the release on every path. `warm_stress.assert_release_dependence` pins the helper's chain in PTX; `sdpa/frost/test_tile_dsl_consume_then_arrive.py` applies it to every form against an unsafe twin. Rate bound: `warm_stress.assert_warm_stress` ([test/AGENTS.md](../../test/AGENTS.md)) on a shape that refills the stage within one launch, with at least two thread blocks per SM where possible. Cold functional tests and launch-1-equals-launch-2 checks do not test this.
@@ -255,12 +256,13 @@ Indexing and memory:
 - Resident block-scale SF words use only TMEM left after accumulator staging; account for every operand, M block and word; keep SF-ready/AB-ready waits and producer-stage release. Detectors: `test_block_scale_resident_sf_tmem_budget`, `test_block_scale_resident_sf_exact_fit`, one-sided dequant numerics in `gemm/frost/test_block_scale_matmul.py`.
 
 Barriers and synchronization:
-- **A named barrier reached from a warp-role branch is a subset barrier.** `pipeline.NamedBarrier` defaults to the aligned-CTA form; lower `barrier_cta_arrive` and `barrier_cta_sync` with `aligned=False` (split-phase protocols, TMEM alloc/dealloc gates). Do not call `TmemAllocator.wait_for_alloc()` there (it rebuilds an aligned barrier). In inline PTX, `bar.sync` is `barrier.sync.aligned`; use `barrier.sync`. Spell subset barriers via `tile_dsl.barrier.named_barrier_sync_unaligned`. Run `compute-sanitizer --tool synccheck` and inspect PTX. Detector: `test_rendering_pins_the_convention` in `test/python/gemm/frost/swiglu_decode/test_swiglu_fp4_decode.py` (five `barrier.sync`, three `bar.sync`).
+- **A named barrier whose participants reach it from different instructions is a subset barrier** (the TMEM-allocation wait of the MMA and epilogue warps). A barrier that every participant reaches at one instruction under warp-uniform control flow (one role's epilogue or scheduler barrier) may use the aligned form. Converting such a barrier to unaligned can change ptxas scheduling and cost kernel time; compare SASS and time before converting one. `pipeline.NamedBarrier` defaults to the aligned-CTA form; lower `barrier_cta_arrive` and `barrier_cta_sync` with `aligned=False` for subset barriers and split-phase protocols. Do not call `TmemAllocator.wait_for_alloc()` there (it rebuilds an aligned barrier). In inline PTX, `bar.sync` is `barrier.sync.aligned`; use `barrier.sync` for a subset barrier. Spell subset barriers via `tile_dsl.barrier.named_barrier_sync_unaligned`. Run `compute-sanitizer --tool synccheck` and inspect PTX. Detectors: `test_warp_role_barriers_are_subset_barriers` in `test/python/gemm/cutedsl/test_grouped_gemm_bf16_canonical.py` (block-scaled grouped GEMMs: TMEM wait unaligned, epilogue and scheduler barriers aligned); `test_rendering_pins_the_convention` in `test/python/gemm/frost/swiglu_decode/test_swiglu_fp4_decode.py` (that kernel keeps every role barrier unaligned: five `barrier.sync`, three `bar.sync`).
 - A nonblocking barrier arrival must complete before the same warp reuses that barrier; use a separate barrier for tile completion when consumers can outrun producers. Detector: `test_canonical_jax_glu_hadamard_quant_delayed_act`.
 - An `empty` mailbox acknowledgement must order prior reads before the producer overwrites (write-after-read, even for read-only consumers); `bar.warp.sync` is insufficient. Keep the MoE scheduler's release arrives. Detector: the `mailbox-release` rule of `scripts/check_python_invariants.py` (pre-commit hook `python-source-invariants`). Rule 11 is the general form.
 - **A singleton tiled output dimension can lose an out-of-range CTA coordinate.** For discrete fixed-N GLU, CuTe may compact `RestN=1` to stride zero: excess cluster-N CTAs then alias valid C/D TMA stores instead of receiving an out-of-bounds coordinate. Predicate output stores and amax on the logical tile bound, while all CTAs keep participating in pipelines/barriers; retain explicit SF bounds. Detector: `test_gate_then_up_interleave128_feature_matrix` with F128 and cluster-N 2/4, both branch layouts.
 - **TMA-store epilogue buffer reuse.** Every `PipelineTmaStore.producer_commit()` needs a `producer_acquire()` in the issuing thread before the buffer is rewritten (after commit before the barrier, or before the next write). `producer_tail()` waits only at exit; another store's acquire can mask a missing one, so check every configuration that drops it (#2350). Detectors: `gemm/cutedsl/test_tma_store_buffer_reuse.py` (host-only), `gemm/cutedsl/test_grouped_gemm_glu.py::test_rubin_mxfp8_glu_without_c_matches_with_c`.
 - **`griddepcontrol.launch_dependents` behind warp-role branches fires at the first role reaching it.** Name the role in "released at the end" and document the consumer's obligation to issue its own wait. Detector: `test_dependent_that_waits_reads_the_eager_bytes` (SwiGLU FP4 decode); rendering pin counts one `launch_dependents`.
+- **An outcome test of a `pdl_mode` cannot see a missing exit `griddepcontrol.wait` or a missing `griddepcontrol.launch_dependents` after the wait** (with either deleted, the BF16 wgrad dependent-copy tests still passed). Pin where the kernel issues the wait and the trigger in its PTX. Detector: `test_bf16_pdl_placement_in_ptx` in `test/python/gemm/cutedsl/test_grouped_gemm_wgrad_pdl.py`.
 
 Instruction-level traps:
 - **The assembler folds `rcp.approx.ftz.f32` of an immediate.** State such factors as bits (`tile_dsl.pointwise.opaque_fp4_max_rcp()`, `0x3E2AAAAB`). Detectors: `test_rendering_of_every_helper` (`test/python/sdpa/frost/test_tile_dsl_quant_helpers.py`), SwiGLU FP4 rendering pin (two `rcp.approx.ftz.f32` per block-scale chain).
@@ -314,6 +316,36 @@ JAX: tracers do not reveal buffer placement. A default device may supply tuning 
 Follow the `cutedsl-kernel-integration` skill (`skills/cutedsl-kernel-integration/`) for any kernel integration, including family classification.
 
 ## Other notes
+
+### Adding a convolution graph engine family
+
+Use `conv/frost/fprop_heuristics.py` entry points and upstream dense analysis; keep
+only the private 2D reader in `conv/frost/family_analyzer.py`. Dense and 2D
+analysis do not share cache identity or cross-reader exception isolation. Reuse `ConvFamilyEngine` and `FamilySelector`; register
+an append-only manifest slot with `opt_in=True` explicitly. Decline unsupported suffixes, layouts,
+precision, multiplier and padding before importing the kernel or compiling it.
+
+Use existing public knob meanings and complete replay records. Automatic
+candidate order and placement come from public synthetic measurements and an
+independent hold-out, never a customer-shape lookup or CI timing assertion.
+Test candidate legality and transport independently of the measured winner.
+
+Compile fake tensor declarations through `frost.compiled_cache`, with the full
+configuration, declaration and source identity in the key. Gate the installed
+DSL version, target and compiler flavor before kernel import. Promise alignment
+only when the current bindings enforce it, and bound rounded CTA indices and
+masked halo arithmetic as well as logical tensor sizes. A compact physical
+address view is metadata; a repack is an extra kernel and must be declined.
+Pass the caller's raw stream to the compiled entry, including zero. Reserve any
+scratch through the caller workspace contract; no graph-owned device memory.
+
+`test_depthwise_configs.py`, `test_depthwise_support.py`,
+`test_depthwise_numerics.py`, `test_depthwise_execution.py` and
+`test_depthwise_gates.py` cover explicit replay, support boundaries, NaN-prefilled
+outputs, current-pointer validation, caller streams, cache reuse and replay.
+Qualify every legal replay configuration under memcheck, racecheck and synccheck,
+even when the automatic selector does not propose it. Source-port commits stay
+separate from import-only and formatter-only commits for device-code review.
 
 - `wrapper.py` `Graph` context manager requires cuDNN backend ≥ 9.12 (`backend_version() >= 91200`) and builds plans on `__exit__`.
 - Torch custom ops live with their operation family, may be re-exported from `experimental/ops/` (pattern: `docs/utilities/adding_torch_custom_ops.md`), cache built graphs per config and use stable `_UIDs` enums.
