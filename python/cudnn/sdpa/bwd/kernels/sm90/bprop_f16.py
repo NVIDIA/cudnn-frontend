@@ -259,12 +259,12 @@ def _mma_rs(acc, words, b_desc_mn, k0: cutlass.Constexpr[int], dtype: cutlass.Co
 
 
 @cute.jit
-def _mma_dq(ds_desc_mn, k_desc_mn, dtype: cutlass.Constexpr):
-    """One 64-column slab of the step's fp32 dQ: dS of both warpgroups' key rows against the whole resident key tile,
-    both MN-major."""
+def _mma_dq(ds_desc_mn, k_desc_mn, dtype: cutlass.Constexpr, rows: cutlass.Constexpr[int] = OWNED_ROWS):
+    """One 64-column slab of the step's fp32 dQ: dS of the first ``rows`` key rows against the same rows of the resident
+    key tile, both MN-major."""
     acc = _zeros(32)
     prims.wgmma_fence_aligned()
-    for k in cutlass.range_constexpr(OWNED_ROWS // 16):
+    for k in cutlass.range_constexpr(rows // 16):
         acc = wgmma_m64nNk16_f32(
             acc, ds_desc_mn + K16_ROW_UNITS * k, k_desc_mn + K16_ROW_UNITS * k, dtype, transpose_a=True, transpose_b=True, accumulate=k != 0
         )
@@ -483,6 +483,13 @@ def _step(
     _wait(bars.x_full[state.idx], state.phase)
     _wait(bars.y_full[state.idx], state.phase)
     _wait(bars.s_full[state.idx], state.phase)
+    # Warpgroup 1's key rows can all lie past S_kv or right of the step's last query; warpgroup 0 always sees a key. Its
+    # P and dS are then zero: it skips its products and the dQ contraction stops at warpgroup 0's 64 rows.
+    upper_row0 = kv_row0 + (1 - w) * 64
+    upper_live = upper_row0 < skv
+    if cutlass.const_expr(diagonal_offset is not None):
+        upper_live = upper_live and upper_row0 <= q0 + (STEP_ROWS - 1) + diagonal_offset
+    live = upper_live or w == 0
     q_region = _view(slab, RING + state.idx * STAGE_BYTES, dtype, STEP_ROWS * DQK, alignment=1024)
     do_region = _view(slab, RING + state.idx * STAGE_BYTES + STEP_Q_BYTES, dtype, STEP_ROWS * DV, alignment=1024)
     qd = _desc(q_region, STEP_ROWS)
@@ -496,41 +503,45 @@ def _step(
     delta_slot = _view(slab, STATS + state.idx * STATS_BYTES + STEP_ROWS * 4, cutlass.Float32, STEP_ROWS)
     # this warpgroup's 64 key rows of the dS^T tile, the A operand of its own dQ partial
     ds_region = _view(slab, DS + buf * DS_BYTES + w * HALF_DS_BYTES, dtype, 64 * STEP_ROWS, alignment=1024)
-    for h in cutlass.range_constexpr(SPLIT):
-        # S^T and dP^T of the step's query columns [h * HALF_ROWS, (h + 1) * HALF_ROWS); a 32-row offset keeps the SW128 phase
-        b_offset = h * HALF_ROWS * 128 // 16
-        cs = _mma_ss(_zeros(HALF_ROWS // 2), kd, qd + b_offset, OWNED_ROWS, STEP_ROWS, DQK, dtype)
-        cdp = _mma_ss(_zeros(HALF_ROWS // 2), vd, dod + b_offset, OWNED_ROWS, STEP_ROWS, DV, dtype)
-        col_base = q0 + h * HALF_ROWS + 2 * (tid % 4)
-        # the thread's Stats and deltas of this half's columns from the stage's stats slot
-        stats, deltas = [], []
-        for c in cutlass.range_constexpr(HALF_ROWS // 4):
-            column = h * HALF_ROWS + 2 * (tid % 4) + (c % 2) + 8 * (c // 2)
-            stats.append(lse_slot[column])
-            deltas.append(delta_slot[column])
-        prims.wgmma_wait_group_sync_aligned(0)
-        p, ds = [], []
-        for i in cutlass.range_constexpr(HALF_ROWS // 2):
-            q = col_base + (i % 2) + 8 * (i // 4)
-            kv = row_base + 8 * ((i // 2) % 2)
-            c = (i % 2) + 2 * (i // 4)
-            value = cute.math.exp2(cs[i] * scale_log2 - stats[c], fastmath=True)
-            value = _select(q < sq, value)
-            value = _select(kv < skv, value)
-            if cutlass.const_expr(diagonal_offset is not None):
-                value = _select(q + diagonal_offset >= kv, value)
-            p.append(value)
-            ds.append(value * (cdp[i] - deltas[c]) * scale)
-        p_words = cutlass.Vector.from_elements(tuple(p), cutlass.Float32).to(dtype).bitcast(cutlass.Uint32)
-        ds_words = cutlass.Vector.from_elements(tuple(ds), cutlass.Float32).to(dtype).bitcast(cutlass.Uint32)
-        dv = _mma_rs(dv, p_words, dodt, h * HALF_ROWS // 16, dtype)
-        if cutlass.const_expr(HALVES > 1):
-            # the previous step's first dQ slab sits over the dS^T tile until the relay has read it
-            _wait(bars.dq_empty, dq_phase)
-        store_fragment(ds_words, ds_region, tid, column0=h * HALF_ROWS)
-        prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
-        dk = _mma_rs(dk, ds_words, qdt, h * HALF_ROWS // 16, dtype)
-        prims.wgmma_wait_group_sync_aligned(0)
+    if live:
+        for h in cutlass.range_constexpr(SPLIT):
+            # S^T and dP^T of the step's query columns [h * HALF_ROWS, (h + 1) * HALF_ROWS); a 32-row offset keeps the SW128 phase
+            b_offset = h * HALF_ROWS * 128 // 16
+            cs = _mma_ss(_zeros(HALF_ROWS // 2), kd, qd + b_offset, OWNED_ROWS, STEP_ROWS, DQK, dtype)
+            if cutlass.const_expr(h == 0):
+                # the resident V tile lands behind K: the CTA's first S^T product overlaps it
+                _wait(bars.b_full, cutlass.Int32(0))
+            cdp = _mma_ss(_zeros(HALF_ROWS // 2), vd, dod + b_offset, OWNED_ROWS, STEP_ROWS, DV, dtype)
+            col_base = q0 + h * HALF_ROWS + 2 * (tid % 4)
+            # the thread's Stats and deltas of this half's columns from the stage's stats slot
+            stats, deltas = [], []
+            for c in cutlass.range_constexpr(HALF_ROWS // 4):
+                column = h * HALF_ROWS + 2 * (tid % 4) + (c % 2) + 8 * (c // 2)
+                stats.append(lse_slot[column])
+                deltas.append(delta_slot[column])
+            prims.wgmma_wait_group_sync_aligned(0)
+            p, ds = [], []
+            for i in cutlass.range_constexpr(HALF_ROWS // 2):
+                q = col_base + (i % 2) + 8 * (i // 4)
+                kv = row_base + 8 * ((i // 2) % 2)
+                c = (i % 2) + 2 * (i // 4)
+                value = cute.math.exp2(cs[i] * scale_log2 - stats[c], fastmath=True)
+                value = _select(q < sq, value)
+                value = _select(kv < skv, value)
+                if cutlass.const_expr(diagonal_offset is not None):
+                    value = _select(q + diagonal_offset >= kv, value)
+                p.append(value)
+                ds.append(value * (cdp[i] - deltas[c]) * scale)
+            p_words = cutlass.Vector.from_elements(tuple(p), cutlass.Float32).to(dtype).bitcast(cutlass.Uint32)
+            ds_words = cutlass.Vector.from_elements(tuple(ds), cutlass.Float32).to(dtype).bitcast(cutlass.Uint32)
+            dv = _mma_rs(dv, p_words, dodt, h * HALF_ROWS // 16, dtype)
+            if cutlass.const_expr(HALVES > 1):
+                # the previous step's first dQ slab sits over the dS^T tile until the relay has read it
+                _wait(bars.dq_empty, dq_phase)
+            store_fragment(ds_words, ds_region, tid, column0=h * HALF_ROWS)
+            prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
+            dk = _mma_rs(dk, ds_words, qdt, h * HALF_ROWS // 16, dtype)
+            prims.wgmma_wait_group_sync_aligned(0)
     bars.x_empty[state.idx].arrive()
     bars.y_empty[state.idx].arrive()
     # both warpgroups' dS rows are in shared memory before either contracts them
@@ -539,14 +550,22 @@ def _step(
     ds_all = _desc(_view(slab, DS + buf * DS_BYTES, dtype, OWNED_ROWS * STEP_ROWS, alignment=1024), 64, mn_major=True)
     if cutlass.const_expr(HALVES > 1):
         # the half's two slabs, one per warpgroup; warpgroup 0 stages its slab over the dS^T tile
-        dq = _mma_dq(ds_all, kdq + (half * (OWN_QK // 64) + w) * SLAB_UNITS, dtype)
+        dq = _zeros(32)
+        if upper_live:
+            dq = _mma_dq(ds_all, kdq + (half * (OWN_QK // 64) + w) * SLAB_UNITS, dtype)
+        else:
+            dq = _mma_dq(ds_all, kdq + (half * (OWN_QK // 64) + w) * SLAB_UNITS, dtype, 64)
         prims.wgmma_wait_group_sync_aligned(0)
         prims.barrier_cta_sync(5, thread_count=2 * cute.arch.THREADS_PER_WARPGROUP)
         _stage_dq(dq, slab, tid, w * 64)
     else:
         for chunk in cutlass.range_constexpr(DQK // 64):
             if w == chunk % 2:
-                dq = _mma_dq(ds_all, kdq + chunk * SLAB_UNITS, dtype)
+                dq = _zeros(32)
+                if upper_live:
+                    dq = _mma_dq(ds_all, kdq + chunk * SLAB_UNITS, dtype)
+                else:
+                    dq = _mma_dq(ds_all, kdq + chunk * SLAB_UNITS, dtype, 64)
                 prims.wgmma_wait_group_sync_aligned(0)
                 if cutlass.const_expr(chunk < 2):  # the warpgroup's first slab: the relay has read the previous step's
                     _wait(bars.dq_empty, dq_phase)
@@ -590,7 +609,6 @@ def _consumer(
     kv_row0 = kv_tile * OWNED_ROWS + w * 64
     if count > 0:
         _wait(bars.a_full, cutlass.Int32(0))
-        _wait(bars.b_full, cutlass.Int32(0))
         kd = _desc(_view(slab, w * ROWS64_BYTES, dtype, OWNED_ROWS * DQK, alignment=1024), OWNED_ROWS)
         vd = _desc(_view(slab, RESIDENT_K_BYTES + w * ROWS64_BYTES, dtype, OWNED_ROWS * DV, alignment=1024), OWNED_ROWS)
         # the whole resident key tile as the dQ contraction's MN-major B operand (a 64-column slab is OWNED_ROWS rows away)
