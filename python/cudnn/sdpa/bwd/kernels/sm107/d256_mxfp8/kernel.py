@@ -1838,6 +1838,8 @@ def _softmax_warp_group(
         causal_diag = _causal_diag(eff_seqlen_q, eff_seqlen_kv)
         q_lo, q_hi = _q_loop_bounds(kv_block_base, seqlen_q, eff_seqlen_q, eff_seqlen_kv)
         kv_abs = kv_block_base + kv_lane_base0
+        s_scale_is_zero = s_scale_log2 == cutlass.Float32(0.0)
+        s_zeros = cutlass.Vector.from_elements((cutlass.Float32(0.0),) * _SMX_CHUNK, cutlass.Float32)
 
         for q_iter in cutlass.range(q_lo, q_hi, 1, unroll=1):
             # ---- stats ring: this q tile's lse_s / delta_s (lane = kv row reads the SAME q cols -> broadcast LDS) ----
@@ -1861,7 +1863,9 @@ def _softmax_warp_group(
             lse_vec = cutlass.Vector.from_elements(tuple(lse_elems), cutlass.Float32)
             # P in TRUE units: S_acc is dequantized in-MMA and the stats warp folded lse * log2e with NO constant shift (the oracle's
             # arithmetic order, mxfp8_ref.py; folding the P scale's +8 into this argument costs 2^-21 of argument rounding against the oracle).
-            chunk_P = cute.math.exp2(reg_S.vec * s_scale_log2 - lse_vec, fastmath=True)
+            # attn_scale = 0: S must not enter the exponent (an overflowed block-scaled S times 0 is NaN).
+            s_vec = cutlass.Vector(arith.select(s_scale_is_zero.ir_value(), s_zeros.ir_value(), reg_S.vec.ir_value()), dtype=cutlass.Float32)
+            chunk_P = cute.math.exp2(s_vec * s_scale_log2 - lse_vec, fastmath=True)
             # Transposed mask: zero P on masked (kv = lane, q = col) cells -> the e4m3 P (dV) AND dS inherit it; plus the
             # q < seqlen_q_real band under MASK_Q_PAD (a SEPARATE const_expr arm).  No IR at NONE without the band.
             if cutlass.const_expr(CFG.MASK_FLAGS != MASK_NONE or CFG.MASK_Q_PAD):

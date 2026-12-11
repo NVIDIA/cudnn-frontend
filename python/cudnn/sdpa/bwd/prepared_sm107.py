@@ -915,7 +915,10 @@ def compile_plan_mxfp8_thd(api, main, mm_dk, mm_dq):
     )
     if origins:
         # Frame: 23 operands (delta last) + 13 offsets, then workspace, scale_log2, scale, lens_form, the two SF tile counts, stream.
-        spec = replace(spec, fn=_ThdOriginEntry(spec.fn, operands, offset, delta=22, scale=38, n_offsets=len(THD_ORIGIN_PORTS_MXFP8), n_tail=2))
+        # The MXFP8 body zeroes P on masked cells after the exp2 and keeps S out of P at zero scale: any finite sign is served.
+        spec = replace(
+            spec, fn=_ThdOriginEntry(spec.fn, operands, offset, delta=22, scale=38, n_offsets=len(THD_ORIGIN_PORTS_MXFP8), n_tail=2, signed_scale=True)
+        )
     return spec
 
 

@@ -560,6 +560,7 @@ class FusedMask:
             index_q,
             index_k,
         ),
+        mask_value: cutlass.Constexpr = float("-inf"),
     ):
         """
         Apply the appropriate mask to the attention scores.
@@ -581,6 +582,7 @@ class FusedMask:
         :type window_size_left: Optional[int]
         :param window_size_right: Right-side sliding window size for attention masking.
         :type window_size_right: Optional[int]
+        :param mask_value: Value written to masked cells: -inf before the softmax scale is applied to the scores, or 0.0 over P (any sign of the scale).
         """
 
         tidx, tidy, tidx = cute.arch.thread_idx()
@@ -593,22 +595,22 @@ class FusedMask:
             if cutlass.const_expr(window_size_left is not None or window_size_right is not None):
                 if cutlass.const_expr(window_size_left is None):
                     if index_q + offset + window_size_right < index_k:
-                        acc_qk[i] = -Float32.inf
+                        acc_qk[i] = Float32(mask_value)
                     if index_k >= seqlen_k or index_q >= seqlen_q:  # residual mask
-                        acc_qk[i] = -Float32.inf
+                        acc_qk[i] = Float32(mask_value)
                 elif cutlass.const_expr(window_size_right is None):
                     if index_q + offset - window_size_left > index_k:
-                        acc_qk[i] = -Float32.inf
+                        acc_qk[i] = Float32(mask_value)
                     if index_k >= seqlen_k or index_q >= seqlen_q:  # residual mask
-                        acc_qk[i] = -Float32.inf
+                        acc_qk[i] = Float32(mask_value)
                 else:
                     max_K_index = min(index_q + offset + window_size_right, seqlen_k)
                     min_K_index = max(0, index_q + offset - window_size_left)
                     if index_k > max_K_index or index_k < min_K_index:
-                        acc_qk[i] = -Float32.inf
+                        acc_qk[i] = Float32(mask_value)
                     if index_k >= seqlen_k or index_q >= seqlen_q:  # residual mask
-                        acc_qk[i] = -Float32.inf
+                        acc_qk[i] = Float32(mask_value)
 
             if cutlass.const_expr(mask_type == MaskEnum.RESIDUAL_MASK or mask_type == MaskEnum.RESIDUAL_MASK_BWD):
                 if index_k >= seqlen_k or index_q >= seqlen_q:
-                    acc_qk[i] = -Float32.inf
+                    acc_qk[i] = Float32(mask_value)
