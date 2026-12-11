@@ -780,8 +780,8 @@ def test_d128_byte_identity_element_budget():
     _device()
     compared = 0
     for i, split in enumerate((2, 4, 8)):
-        runner = Runner(d=128, heads=(32, 2), page=16, s_q=2, causal=True, lens=[2048] * 32, seed=300 + i)
-        order = list(range(32))
+        runner = Runner(d=128, heads=(32, 2), page=16, s_q=2, causal=True, lens=[2048] * 48, seed=300 + i)
+        order = list(range(48))
         two, _ = _d128_run(runner, order, split, None)
         one, _ = _d128_run(runner, order, split, True)
         assert_bitwise(one, two, f"D128 in-launch reduction, split {split}")
