@@ -502,6 +502,11 @@ class SdpaGraphFacts:
     key_mask_dim: tuple = ()
     key_mask_stride: tuple = ()
 
+    def __post_init__(self):
+        # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
+        if self.batch_invariant and self.bi_class is None:
+            object.__setattr__(self, "bi_class", "decode_optimized")
+
     @property
     def band(self) -> "band.BandFacts":
         """This graph's mask band, in the canonical model (cudnn.sdpa.band).

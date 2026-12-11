@@ -4090,3 +4090,22 @@ def test_paged_independent_pool_counts_are_capability_gated(monkeypatch):
     assert "equal K/V" in engines.mismatch(caps, replace(facts, device_cc=(10, 0)))
     original.v_t.set_dim((dims[0], dims[1], dims[2] * 2, dims[3]))
     assert ga.analyze(graph).invalid is not None
+
+
+def test_direct_batch_invariant_facts_name_the_decode_class():
+    """Facts built with batch_invariant=True and no class are the decode-optimized class: the BI rows admit and recommend
+    them; the prefill-optimized class is declined by a decode-only row."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    dt = cudnn.data_type.BFLOAT16
+    facts = ga.SdpaGraphFacts(
+        b=2, h_q=8, h_kv=8, s_q=600, s_kv=600, d_qk=128, d_v=128, dtype=dt, dtype_o=dt, causal=True, bottom_right=True, device_cc=(10, 0), batch_invariant=True
+    )
+    assert facts.bi_class == ga.BI_DECODE_OPTIMIZED
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_bi")
+    assert engines.mismatch(spec.capabilities, facts) is None
+    assert heuristics.recommend("A", facts, {spec.name: 20572})
+    quad = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_bi_quad")
+    assert "batch-invariant class" in engines.mismatch(quad.capabilities, replace(facts, d_qk=64, d_v=64, bi_class=ga.BI_PREFILL_OPTIMIZED))
