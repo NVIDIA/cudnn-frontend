@@ -905,6 +905,12 @@ SM90_D128_MHA_TRAIL_MAX_L = 3.5  # exact dense d128, causal MHA with at most 3.5
 SM90_PAGED_THD_D256_FAST_BACKEND_ENGINES = frozenset({9})
 # ... and the share of that engine's launched tile capacity doing useful work (_sm90_backend_tile_use) from which it leads them.
 SM90_PAGED_THD_D256_MAX_BACKEND_TILE_USE = 0.9
+# Backend engines that run B200 paged d192 x 128 GQA context faster than FROST once FROST's 128-row query tiles overflow one wave
+# at the shortest query length the class leads from, and the first backend that runs them on it. Older backends rank eng10
+# first too but run eng8, about 4x slower than FROST, so the lead engine alone does not say which one runs.
+SM100_PAGED_D192X128_FAST_BACKEND_ENGINES = frozenset({10})
+SM100_PAGED_D192X128_FAST_BACKEND_SINCE = 92900
+SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q = 256
 SM90_BIAS_MIN_S_Q = 32  # biased dense d128 / d256: the smallest query length study sm90_bias_fwd_20261123 timed
 D512_SWA_MIN_S_Q = 128  # d512 sliding-window prefill: measured from this query length ...
 D512_SWA_MIN_KV = 1024  # ... and this cache length (B200 / H100 / Rubin 0.18-0.97, module docstring)
@@ -1153,6 +1159,8 @@ def place(spec, facts, knobs=None) -> str:
 
     # Studies for an explicit implementation take precedence over inherited
     # placement, including a measured TRAIL and non-default legal variants.
+    if _sm100_paged_d192x128_behind_fast_backend(facts):
+        return TRAIL
     measured = placement_table.lookup(spec.name, facts)
     if measured is not None:
         return LEAD if measured else TRAIL
@@ -1309,6 +1317,8 @@ def place(spec, facts, knobs=None) -> str:
         return LEAD
     if spec.name == "sdpa_fwd_prefill_sm90" and _sm90_multi_q_d256_lead(facts):
         return LEAD
+    if _sm100_paged_d192x128_behind_fast_backend(facts):
+        return TRAIL
     measured = placement_table.lookup(spec.name, facts)
     if measured is not None:
         return LEAD if measured else TRAIL
@@ -2325,6 +2335,28 @@ def _sm100_paged_mha_prefill(facts) -> bool:
     if (facts.d_qk, facts.d_v) == (256, 256):
         return facts.s_q <= SM100_PAGED_MHA_PREFILL_MAX_Q
     return (facts.d_qk, facts.d_v) == (64, 64) and facts.s_q <= SM100_PAGED_MHA_PREFILL_D64_MAX_Q
+
+
+_SM100_PAGED_D192X128_CLASSES = frozenset(
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (192, 128), "prefill", "paged", "causal_br", False, "gqa", on_tile) for on_tile in (False, True)
+)
+
+
+def _sm100_paged_d192x128_behind_fast_backend(facts) -> bool:
+    """B200 paged d192 x 128 GQA context, in the classes whose table entries lead from S_q 256 (priced on cuDNN 9.24), trails a
+    backend engine in SM100_PAGED_D192X128_FAST_BACKEND_ENGINES, on a backend that runs it here, at S_q <=
+    SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q once FROST's 128-row query tiles overflow one wave (study
+    sm100_d192x128_paged_v2_20261118, its cuDNN 9.30.0.8 cells)."""
+    from cudnn.sdpa import placement_table
+
+    if facts.backend_lead_engine not in SM100_PAGED_D192X128_FAST_BACKEND_ENGINES or facts.s_q > SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q:
+        return False
+    if cudnn.backend_version() < SM100_PAGED_D192X128_FAST_BACKEND_SINCE:
+        return False
+    key = placement_table.class_key("sdpa_fwd_prefill_sm100", facts)
+    if key is None or key[:2] + ("bf16",) + key[3:] not in _SM100_PAGED_D192X128_CLASSES:
+        return False
+    return bool(facts.device_sm_count) and -(-facts.s_q // 128) * facts.b * facts.h_q > facts.device_sm_count
 
 
 def _place_sm100_f16(caps: Capabilities, facts) -> str:

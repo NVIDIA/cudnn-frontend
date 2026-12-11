@@ -883,6 +883,41 @@ def test_sm120_paged_thd_packed_placement_properties():
 
 
 @pytest.mark.L0
+def test_sm100_paged_d192x128_short_prefill_trails_only_a_fast_backend_engine(monkeypatch):
+    """B200 paged d192 x 128 GQA context at the shortest query length its entries lead from: behind a backend engine in
+    SM100_PAGED_D192X128_FAST_BACKEND_ENGINES, on a backend that runs it, the d192 body trails once its 128-row query tiles
+    overflow one wave, and leads below it. Behind any other engine, on an older backend, on B300, or at a longer query, the
+    table decides as before; a bigger launch never turns a trail back into a lead."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    since = placement.SM100_PAGED_D192X128_FAST_BACKEND_SINCE
+    version = [since]
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: version[0])
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.SM100_PAGED_D192X128_FAST_BACKEND_ENGINES))
+    q = placement.SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q
+    paged = dict(has_paged_kv=True, page_size=16, thd=True, padded=True, d_qk=192, d_v=128, h_kv=8, s_kv=16384)
+
+    def lead(engine=fast, cc=(10, 0), s_q=q, **over):
+        facts = _facts(**{**paged, "device_cc": cc, "s_q": s_q, "backend_lead_engine": engine, **over})
+        return placement.place(spec, facts) == placement.LEAD
+
+    heads = (16, 32, 64, 96, 128, 256, 512)
+    row = [lead(h_q=h) for h in heads]
+    assert row == sorted(row, reverse=True), "a bigger launch turns a trail back into a lead"
+    assert row[0] and not row[-1]
+    for h in heads:
+        assert lead(h_q=h, engine=fast + 1) and lead(h_q=h, engine=None), f"{h} heads: trails behind an engine the gate does not name"
+        assert lead(h_q=h, cc=(10, 3)), f"{h} heads: B300 trails"
+        version[0] = since - 1
+        assert lead(h_q=h), f"{h} heads: trails on a backend that ranks the engine first but does not run it"
+        version[0] = since
+        assert lead(h_q=h, s_q=2 * q), f"{h} heads: a longer query trails"
+        assert lead(h_q=h, device_sm_count=2 * 148) or not lead(h_q=h), f"{h} heads: a bigger GPU trails where a smaller one leads"
+
+
+@pytest.mark.L0
 def test_sm120_paged_thd_wide_placement_properties():
     """SM120 THD queries over paged K/V past D128. Decode and 16-row queries trail, and short queries trail a band, a sink and a
     short cache; more batch or a longer band never turns a lead into a trail, nor does a smaller GPU; D_v < D_qk under a short band
