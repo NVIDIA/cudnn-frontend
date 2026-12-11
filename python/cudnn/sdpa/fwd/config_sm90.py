@@ -73,12 +73,13 @@ FLAVOR_TILES = {
 }
 # The multi-Q body (sm90/d128_f16_multi_q) per (D_QK, D_V) head pair: (kv_tile, kv_stages, overlapped record ships).
 # The 128-row Q tile is fixed. A wider head takes a narrower KV tile so that the 64-row O accumulator and the score
-# fragment stay under the 240-register budget, and fewer K/V stages so that Q, K, V and O fit shared memory. Every
-# geometry compiles both loops; the third field is the record the adapter selects (overlapped and persistent, or v1).
+# fragment stay under the 240-register budget. Where Q, two K/V stages and a separate O region overflow shared memory
+# (D256), each compute warpgroup stages its O rows in its own Q rows, dead after its last QK. Every geometry compiles
+# both loops; the third field is the record the adapter selects (overlapped and persistent, or v1).
 MULTI_Q_GEOMETRY = {
     D128_FLAVOR: (128, 2, True),
     D192_FLAVOR: (64, 2, True),
-    D256_FLAVOR: (64, 1, False),
+    D256_FLAVOR: (64, 2, True),
 }
 # Native-range floor per flavor, in the engine row's d_envelope_floors vocabulary: D128
 # serves head dims in (127, 128], i.e. exactly (128, 128). D512 has no template floor: it
@@ -591,6 +592,26 @@ def multi_q_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -
         if feature in declared:
             return f"SM90's 128 x {MULTI_Q_GEOMETRY[shape][0]} tile (the D{shape[0]} multi-Q geometry) does not serve {label}"
     return _row_graph_declines(facts, declared)
+
+
+# Where the D256 multi-Q geometry leads the SM90 row (placement._sm90_multi_q_d256_lead, heuristics._sm90_d128_knob_sets):
+# squares of at least this many tokens per sequence with at least this many 128-row Q tiles, the measured domain's edges
+# (placement module docstring).
+MULTI_Q_D256_LEAD_MIN_S = 4096
+MULTI_Q_D256_LEAD_MIN_ITEMS = 512
+
+
+def multi_q_d256_lead(facts) -> bool:
+    """Whether a graph lies in the D256 multi-Q geometry's lead domain: exact dense (256, 256) that the geometry serves
+    unsplit and unpacked, without per-batch lengths, a key mask or a bias, on a square of at least
+    ``MULTI_Q_D256_LEAD_MIN_S`` tokens with at least ``MULTI_Q_D256_LEAD_MIN_ITEMS`` Q tiles. Unmeasured graphs keep the
+    backend first."""
+    if (facts.d_qk, facts.d_v) != D256_FLAVOR or multi_q_graph_decline(facts) is not None:
+        return False
+    if facts.padded or facts.has_kv_mask or facts.has_bias or not facts.h_kv or facts.h_q % facts.h_kv:
+        return False
+    q_tiles = (facts.s_q + FLAVOR_TILES[D256_FLAVOR][0] - 1) // FLAVOR_TILES[D256_FLAVOR][0]
+    return facts.s_q == facts.s_kv >= MULTI_Q_D256_LEAD_MIN_S and facts.b * facts.h_q * q_tiles >= MULTI_Q_D256_LEAD_MIN_ITEMS
 
 
 def dense_bind_strides(shape: tuple, strides: tuple, elem_bytes: int) -> tuple | None:

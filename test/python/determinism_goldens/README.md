@@ -1321,6 +1321,15 @@ Commands, from `test/python`:
 (2 passed). H100 NVL (cc 9.0, 132 SMs), cuDNN 9.29.0, PyTorch 2.14.1+cu130,
 CuTe DSL 4.8.0. Other SM90 parts are unverified for the new geometries.
 
+2026-12-08: D256 on the multi-Q body moves to two K/V stages, with each compute
+warpgroup staging its O rows in its own Q rows, and ships the overlapped loop
+(persistent when dense, as D192). The 24 cases above rerun on that record, and
+the K/V-ring warm stress now runs it against the v1 loop's bytes (3,840 refills
+per launch, 132 thread blocks): 0 wrong of 256 warm and 256 poisoned launches,
+the control reproducing. Same commands: 24 passed and 2 passed. H100 NVL (cc 9.0,
+132 SMs), cuDNN 9.29.0, PyTorch 2.14.1+cu130, CuTe DSL 4.8.0. Other SM90 parts
+are unverified for the new record.
+
 2026-12-09: a `d192x128_split3` case runs the D192/V128 template under
 `SPLIT_KV=3` and the shared combine, 32 cases in all. Its `lengths` requests
 (97, 95 and 96 keys) leave chunks empty, and its full-length requests (389 keys)
