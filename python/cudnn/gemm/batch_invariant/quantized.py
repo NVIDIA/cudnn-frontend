@@ -166,8 +166,10 @@ def build(op, device):
     alpha = op.alpha is not None and fmt in ALPHA_GIVEN
     pdl = bool(getattr(op, "enable_pdl", False))
     knobs = grid.knobs
-    # Stage consecutive K scales together. Other graph strides use the per-block ring directly.
-    native_k = fmt == "e4m3_bs" and op.sa_strides[1] == 1 and op.sb_strides[1] == 1
+    # Stage consecutive K scales together when the tiles fit in one wave; with more waves the per-block ring reads
+    # the same K-contiguous scales faster. Other graph strides always use the per-block ring. Bits never depend on it.
+    one_wave = m <= 64 or grid.total_clusters <= grid.resident_clusters
+    native_k = fmt == "e4m3_bs" and op.sa_strides[1] == 1 and op.sb_strides[1] == 1 and one_wave
     resident = grid.resident_clusters
     args = (
         m,

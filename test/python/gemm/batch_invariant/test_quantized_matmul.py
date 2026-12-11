@@ -69,6 +69,15 @@ def test_quantized_direct_training_preserves_rows(gemm_device, fmt):
     assert_bitwise(actual, {"out": training[..., indices, :]}, "repacked and repeated training rows")
 
 
+def test_groupwise_k_scale_staging_preserves_rows(gemm_device):
+    # K-contiguous scales: the multi-wave launch and the few-row launch stage them differently.
+    case = make_case("groupwise", gemm_device, m=4096, n=4096, k=512)
+    full = build_quantized(case, torch.bfloat16)()["out"]
+    indices = [4095, 0, 1717]
+    actual = build_quantized(case.select_rows(indices), torch.bfloat16)()
+    assert_bitwise(actual, {"out": full[..., indices, :]}, "rows of the multi-wave launch")
+
+
 @pytest.mark.parametrize("chunks", [2, 4])
 def test_quantized_cluster_split_matches_workspace(gemm_device, monkeypatch, chunks):
     from cudnn.gemm.batch_invariant import _schedule
