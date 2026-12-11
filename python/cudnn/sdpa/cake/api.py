@@ -11,6 +11,7 @@ from functools import lru_cache
 
 import torch
 
+from cudnn._api import cudnn_api, kernel_range
 from cudnn._buffer_utils import check_buffers_disjoint
 from cudnn._torch_stream import launch_stream, stream_context
 from cudnn._tupledict import TupleDict
@@ -107,7 +108,7 @@ class _Plan:
 
         entry, names = self.entries[stage]
         grid = self.jit.grid(stage, sm_count=self.sm_count, **dims)
-        with tvm_ffi.use_torch_stream():
+        with tvm_ffi.use_torch_stream(), kernel_range("gqa_attention_" + stage):
             entry(*(values[name] for name in names), *grid)
 
     def forward(self, q, k, v, cu_q, cu_k, out, lse, workspace, scale, stream):
@@ -208,6 +209,7 @@ def _plan(device, backward):
     return _Plan(device, backward)
 
 
+@cudnn_api(stability="experimental")
 def gqa_attention_forward(q, k, v, cu_seqlens_q, cu_seqlens_k, *, softmax_scale=None, out=None, lse=None, workspace=None, stream=None):
     """Return ``(out, lse)`` for packed bottom-right causal GQA, D=256.
 
@@ -226,6 +228,7 @@ def gqa_attention_forward(q, k, v, cu_seqlens_q, cu_seqlens_k, *, softmax_scale=
     return TupleDict(out=out, lse=lse)
 
 
+@cudnn_api(stability="experimental")
 def gqa_attention_backward(
     q, k, v, out, lse, grad_out, cu_seqlens_q, cu_seqlens_k, *, softmax_scale=None, max_seqlen_k=None, dq=None, dk=None, dv=None, workspace=None, stream=None
 ):

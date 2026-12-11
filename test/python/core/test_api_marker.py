@@ -137,10 +137,41 @@ def test_jax_tracing_emits_no_api_range(ranges):
 
 @pytest.mark.parametrize(
     "name, framework",
-    [("sdpa_forward_jax", "jax"), ("sdpa_backward_jax", "jax")],
+    [("sdpa_forward_jax", "jax"), ("sdpa_backward_jax", "jax"), ("gqa_attention_forward", "torch"), ("gqa_attention_backward", "torch")],
 )
 def test_first_marked_ops(name, framework):
     pytest.importorskip(framework)
     import cudnn
 
     assert api_info(getattr(cudnn.ops, name)) == ApiInfo("cudnn.ops." + name, "experimental")
+
+
+def test_gqa_attention_marks_each_kernel_launch(ranges):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from cudnn._cake import loader
+    from cudnn.sdpa.cake import api
+
+    try:
+        loader.check_toolkit(loader.device_arch(torch.cuda.current_device()), "GQA tests")
+    except (RuntimeError, NotImplementedError) as error:
+        pytest.skip(str(error))
+    device = torch.device("cuda", torch.cuda.current_device())
+    q = torch.randn((21, 4, 256), dtype=torch.bfloat16, device=device)
+    k = torch.randn((17, 1, 256), dtype=torch.bfloat16, device=device)
+    cu_q = torch.tensor([0, 7, 21], dtype=torch.int32, device=device)
+    cu_k = torch.tensor([0, 11, 17], dtype=torch.int32, device=device)
+    forward, backward = (cudnn_api(stability="experimental")(inspect.unwrap(fn)) for fn in (api.gqa_attention_forward, api.gqa_attention_backward))
+    out, lse = forward(q, k, k, cu_q, cu_k)
+    backward(q, k, k, out, lse, torch.ones_like(out), cu_q, cu_k)
+    pushed = [event[1] for event in ranges if event[0] == "push"]
+    assert pushed == [
+        "cudnn.ops.gqa_attention_forward",
+        "cudnn.kernel.gqa_attention_fwd",
+        "cudnn.ops.gqa_attention_backward",
+        "cudnn.kernel.gqa_attention_bwd_pre",
+        "cudnn.kernel.gqa_attention_bwd_bf16",
+        "cudnn.kernel.gqa_attention_bwd_post",
+    ]
+    assert len(ranges) == 2 * len(pushed)
