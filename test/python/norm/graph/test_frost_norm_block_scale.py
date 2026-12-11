@@ -762,6 +762,37 @@ def test_frost_norm_block_scale_forward_declines(cudnn_handle, monkeypatch, case
     assert expected in engine._decline_reason(g, None)
 
 
+@pytest.mark.parametrize("case", ["copy", "scale"])
+@pytest.mark.L0
+def test_frost_norm_block_scale_declines_other_y_epilogues(cudnn_handle, monkeypatch, case):
+    """The analyzer puts quantizations of Y in the Y epilogue next to a copy or scale of Y; only quantizations fuse here."""
+    from cudnn.norm import graph_analyzer
+    from cudnn.norm.fprop.engine import FrostNormFwdEngine
+    from cudnn.norm.fprop.engines import ENGINE_SPECS
+    import cutlass.cute as cute
+
+    x = torch.ones((2, 32, 96), device="cuda", dtype=torch.bfloat16)
+    gamma = torch.ones((1, 1, 96), device="cuda")
+    g, _, _, _, source = _quantized_graph(cudnn_handle, "rms", x, gamma, None, "fprop", torch.float32, torch.float8_e4m3fn)
+    quantizers = g.nodes[-2:]
+    facts = graph_analyzer.analyze(g)
+    assert facts.quantize_nodes == tuple(quantizers) and len(facts.y_epilogue.quantizes) == 2
+    engine = FrostNormFwdEngine(ENGINE_SPECS[0], 21000)
+    assert engine._decline_reason(g, None) is None
+    if case == "copy":
+        copy = g.identity(input=source, name="y_copy")
+        copy.set_output(True).set_data_type(torch.bfloat16).set_dim(list(x.shape)).set_stride(list(x.stride()))
+    else:
+        factor = g.tensor(name="factor", dim=[1, 1, 1], stride=[1, 1, 1], data_type=torch.float32)
+        scaled = g.mul(a=source, b=factor)
+        for node in quantizers:
+            node.inputs["input"] = scaled
+    facts = graph_analyzer.analyze(g)
+    assert (facts.y_epilogue.copy_t is not None) if case == "copy" else (facts.y_epilogue.factor_op == "mul")
+    monkeypatch.setattr(cute, "compile", lambda *a, **k: pytest.fail("declined graph compiled"))
+    assert "scale or copy of Y" in engine._decline_reason(g, None)
+
+
 @pytest.mark.parametrize("storage", ["uint8", "float32", "matrix"])
 @pytest.mark.L0
 def test_norm_workspace_binds_any_cuda_tensor_as_bytes(storage):
