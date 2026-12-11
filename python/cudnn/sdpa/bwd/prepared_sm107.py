@@ -327,6 +327,75 @@ def _thd_delta_operand(api):
     return Operand("float32", shape, strides, math.prod(shape), 16, 4)
 
 
+# The dense half plan's runtime sequence extents (``prepared_host.host_f16_runtime_s``), framed after ``scale`` in this order.
+RUNTIME_S_DIMS = ("s_q", "s_kv", "s_q_pad", "s_kv_pad")
+# Operand slots whose S axis is runtime: (geometry slot, shape axis, dim).  Kernel order [B, S, H, D]; Stats [B, H, S_q];
+# the delta [B, H, S_q_pad].  The per-batch kv lengths [B] carry none.
+_RUNTIME_S_AXES = ((0, 1, 0), (1, 1, 1), (2, 1, 1), (3, 1, 0), (4, 1, 0), (5, 2, 0), (6, 1, 0), (7, 1, 1), (8, 1, 1), (10, 2, 2))
+# Dense ``_scratch_shapes`` regions: {axis: dim} of their sequence axes (the GQA partials / folds take S_kv or its pad).
+_RUNTIME_S_REGION_AXES = {
+    "delta": {2: 2},
+    "ds_ws": {2: 3, 3: 2},
+    "q_pad": {1: 2},
+    "do_pad": {1: 2},
+    "lse_pad": {2: 2},
+    "k_pad": {1: 3},
+    "v_pad": {1: 3},
+}
+_INT32_MAX = 2**31 - 1
+
+
+def _runtime_s_template(api, config, geometry, regions):
+    """The dense half plan with its sequence extents made runtime (:mod:`.runtime_extent`): ``((config, geometry, regions)
+    templates, dims)``, or None when a layout cannot be spelled from the dims (a pitched or gapped stride) or a span passes
+    Int32 -- that plan keeps the S-specialized artifact.  Every template evaluated at this plan's dims reproduces the plan's
+    exact facts, and the key holds only templates, so all S share one artifact per structure (padding, chunking)."""
+    from . import runtime_extent as rx
+
+    dims = (int(api.s_q_max), int(api.s_k_max), int(api._sq_pad), int(api._skv_pad))
+    config_t = tuple(rx.dim(i - 4) if 4 <= i <= 7 else v for i, v in enumerate(config))
+    geometry_t = list(geometry)
+    for slot, axis, i in _RUNTIME_S_AXES:
+        shape, strides = geometry[slot]
+        shape = tuple(rx.dim(i) if a == axis else n for a, n in enumerate(shape))
+        geometry_t[slot] = (shape, rx.symbolic_strides(shape, strides))
+    # Workspace regions: the sequence axes of each ``_scratch_shapes`` entry.  A region missing here keeps its ints (then
+    # its S is in the key: correct, only not shared); the check below rejects an axis named wrongly.
+    region_axes = dict(_RUNTIME_S_REGION_AXES)
+    kv_rows = 3 if api._kv_padded else 1
+    region_axes.update({name: {1: kv_rows} for name in ("dv_part", "dk_part", "dk_fold", "dv_fold")})
+    by_name, base, terms = {}, 0, []
+    for name, shape, dtype in api._scratch_shapes():
+        axes = region_axes.get(name, {})
+        shape = tuple(rx.dim(axes[a]) if a in axes else int(n) for a, n in enumerate(shape))
+        strides = tuple(_product(shape[a + 1 :]) for a in range(len(shape)))
+        by_name[name] = (rx.offset_template(base, terms), shape, strides)
+        numel = _product(shape)
+        if isinstance(numel, rx.Extent):
+            terms.append((numel, dtype.itemsize))
+        else:
+            base += ws_align(numel * dtype.itemsize)
+    regions_t = tuple(by_name.get(name) for name in _REGION_SLOTS_F16)
+    geometry_t = tuple(geometry_t)
+    templates = (rx.to_template(config_t), rx.to_template(geometry_t), rx.to_template(regions_t))
+    if tuple(rx.evaluate(t, dims) for t in templates) != (tuple(config), tuple(geometry), tuple(regions)):
+        return None
+    # A span past Int32 needs the widened index math the static layouts select per tensor: that plan keeps its own artifact,
+    # so a runtime-extent artifact only ever runs Int32-sized operands.
+    spans = [1 + sum((n - 1) * st for n, st in zip(shape, strides)) for shape, strides in geometry[:11]]
+    spans += [math.prod(r[1]) for r in regions if r is not None]
+    if any(s > _INT32_MAX for s in spans):
+        return None
+    return templates, dims
+
+
+def _product(values):
+    out = 1
+    for v in values:
+        out = out * v
+    return out
+
+
 def compile_plan(api, main, mm_dk, mm_dq):
     """The half row's spec.  ``main`` / ``mm_dk`` / ``mm_dq`` are the loaded templates (their ``_host`` functions are baked into the
     artifact; their ``FROST_SOURCE_DIGEST`` keys it together with the plan's geometry and carve).  Two appended operands follow
@@ -353,8 +422,16 @@ def compile_plan(api, main, mm_dk, mm_dq):
     config = _config(api)
     sm = _sm(api)
     dtype = _dsl_dtype(api.dtype)
-    key = (tuple(mod.FROST_SOURCE_DIGEST for mod in (main, mm_dk, mm_dq)), config, geometry, regions, _dtype_name(api.dtype), sm, seq_kv_present, external)
-    key = repr(key if bias_op is None else key + (bias_op.dtype,))
+    digests = tuple(mod.FROST_SOURCE_DIGEST for mod in (main, mm_dk, mm_dq))
+    # Without a bias, the sequence extents are runtime arguments: one artifact serves every S of a structure.
+    runtime_s = _runtime_s_template(api, config, geometry, regions) if bias_op is None else None
+    runtime_ints = ()
+    if runtime_s is not None:
+        (config, geometry, regions), runtime_ints = runtime_s
+        key = repr((digests, config, geometry, regions, _dtype_name(api.dtype), sm, seq_kv_present, external, RUNTIME_S_DIMS))
+    else:
+        key = (digests, config, geometry, regions, _dtype_name(api.dtype), sm, seq_kv_present, external)
+        key = repr(key if bias_op is None else key + (bias_op.dtype,))
     entry = compile_host_f16(
         main._host,
         None if getattr(main.CFG, "FUSE_DK", False) else mm_dk._host,
@@ -371,6 +448,7 @@ def compile_plan(api, main, mm_dk, mm_dq):
         # d256 row's own on ``sdpa_bwd_sm100_d256``); the host_f16 chain is the same for both.
         symbol=f"frost_{api._NAME}_prepared",
         bias_dtype=bias_dtype,
+        runtime_s=bool(runtime_ints),
     )
     return _spec(
         api,
@@ -383,6 +461,7 @@ def compile_plan(api, main, mm_dk, mm_dq):
         scale_log2=False,
         standalone_only_roles=(EXTERNAL_DELTA_ROLE,),
         native_binding=True,
+        runtime_ints=runtime_ints,
     )
 
 
@@ -936,6 +1015,7 @@ def _spec(
     length_form=False,
     packed_tile_groups=(),
     native_binding,
+    runtime_ints=(),
 ):
     owner = SimpleNamespace(entry=entry, workspace_bytes=offset)
     fn = positional_entry(entry)
@@ -955,6 +1035,7 @@ def _spec(
         scale_log2=scale_log2,
         standalone_only_roles=tuple(standalone_only_roles),
         packed_tile_groups=tuple(tuple(g) for g in packed_tile_groups),
+        runtime_ints=tuple(runtime_ints),
         native_binding=native_binding,
     )
 

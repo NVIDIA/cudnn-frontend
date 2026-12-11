@@ -51,9 +51,12 @@ from cudnn.frost.tile_dsl.tma import st_global_v4
 from cudnn.sdpa.bwd.config_sm100 import STAGE3_THD_SF_CU_K_OFF, STAGE3_THD_SF_CU_Q_OFF, stage3_thd_sfb_layout
 from cudnn.sdpa.bwd.config_sm107 import DS_SF_P_B, DS_SF_P_C, DS_SF_POLICY_DEFAULT, MX_BLOCK, SF_ATOM_BYTES, SF_ATOM_ROWS
 from cudnn.frost.tile_dsl.thd import THD_CU_K_TOTAL_OFF, THD_CU_Q_TOTAL_OFF
+from cudnn.sdpa.bwd import runtime_extent as _rx
 from cudnn.sdpa.bwd.kernels.bprop_chain_common import (
     DOT_CHUNK_ELEMS,
     DOT_Q_TILE,
+    bshd_strided,
+    dot_io_strided,
     dkv_reduce_bounded_host,
     dkv_reduce_host,
     dot_do_o_host,
@@ -118,8 +121,18 @@ AMAX_SLOT_DP, AMAX_SLOT_DV_KERNEL = 3, 4
 # --- small chain kernels ------------------------------------------------------------------------------------------------
 
 
+def _wide(n):
+    """A count factor: a runtime extent (``host_f16_runtime_s``) is widened before products; a plan int stays an int."""
+    return n if isinstance(n, int) else cutlass.Int64(n)
+
+
+def _grid_cap(blocks, cap=4096):
+    """A grid-stride launch's block count, capped; a plan int stays an int."""
+    return min(blocks, cap) if isinstance(blocks, int) else cutlass.Int32(cutlass.min(blocks, cap))
+
+
 @cute.kernel
-def _zero_bytes(t: cute.Tensor, n16: cutlass.Constexpr[int]):
+def _zero_bytes(t: cute.Tensor, n16: cutlass.Int64):
     """Zero a 128-B-aligned region whose byte size is a multiple of 16 (one 128-bit store per 16 B)."""
     tid, _, _ = cute.arch.thread_idx()
     bid, _, _ = cute.arch.block_idx()
@@ -141,8 +154,8 @@ def _zero_ds(ds_full, config: cutlass.Constexpr, stream):
     for (``api_dsl_sm107._stage3_needs_zero_fill``): once per execute ahead of every chunk (``_stage2_inputs``), or ahead of
     EACH chunk under the caller's per-batch kv lengths (``host_f16``)."""
     b, h, hk, d, sq, skv, sqp, skvp, bc, hc, zero_ws, itemsize, bpe_ds, dq_bhg = config
-    n16 = bc * hc * skvp * sqp * bpe_ds // 16
-    _zero_bytes(ds_full, n16).launch(grid=(min((n16 + _THREADS - 1) // _THREADS, 4096), 1, 1), block=(_THREADS, 1, 1), stream=stream)
+    n16 = bc * hc * bpe_ds * _wide(skvp) * _wide(sqp) // 16
+    _zero_bytes(ds_full, n16).launch(grid=(_grid_cap((n16 + _THREADS - 1) // _THREADS), 1, 1), block=(_THREADS, 1, 1), stream=stream)
 
 
 @cute.kernel
@@ -155,26 +168,25 @@ def _pad_rows(src: cute.Tensor, dst: cute.Tensor):
     every row copied).
     """
     tid, _, _ = cute.arch.thread_idx()
-    bid, _, _ = cute.arch.block_idx()
+    bid, b, _ = cute.arch.block_idx()
     blocks, _, _ = cute.arch.grid_dim()
-    B, S_dst, H, row_words = dst.shape
+    _, S_dst, H, row_words = dst.shape
     S_src = src.shape[1]
-    total = B * S_dst * H * row_words // 4  # 16-byte steps over dst
-    src_ptr = src.iterator.raw_ptr()
-    dst_ptr = dst.iterator.raw_ptr()
+    total = _wide(S_dst) * (H * row_words // 4)  # 16-byte steps over dst batch b
+    b = cutlass.Int64(b)
+    src_ptr = src.iterator.raw_ptr() + b * src.stride[0]
+    dst_ptr = dst.iterator.raw_ptr() + b * dst.stride[0]
     zeros = cutlass.Vector.from_elements((cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0), cutlass.Int32(0)), cutlass.Int32)
     i = cutlass.Int64(bid) * _THREADS + tid
     while i < total:
-        pos = i * 4  # dst offset in 32-bit words
+        pos = i * 4  # dst offset in 32-bit words within batch b
         col = pos % row_words
-        row = pos // row_words  # (b * S_dst + s) * H + h
+        row = pos // row_words  # s * H + h
         h = row % H
-        bs = row // H
-        s = bs % S_dst
-        b = bs // S_dst
-        dst_offset = b * dst.stride[0] + s * dst.stride[1] + h * dst.stride[2] + col
+        s = row // H
+        dst_offset = s * dst.stride[1] + h * dst.stride[2] + col
         if s < S_src:
-            src_offset = b * src.stride[0] + s * src.stride[1] + h * src.stride[2] + col
+            src_offset = s * src.stride[1] + h * src.stride[2] + col
             v = (src_ptr + src_offset).load(count=4)
             (dst_ptr + dst_offset).store(v, alignment=16)
         else:
@@ -189,31 +201,30 @@ _pad_rows.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 def _pad_lse(src: cute.Tensor, dst: cute.Tensor):
     """``dst[r, s] = src[r, s]`` for ``s < S``, ``+inf`` past it: a q row past the real length gets ``P = exp2(S - inf) = 0``.
 
-    ``src`` is the contiguous ``[B, H, S]`` fp32 Stats, ``dst`` the ``[B, H, S_pad]`` staging copy."""
+    ``src`` is the contiguous ``[B, H, S]`` fp32 Stats, ``dst`` the ``[B, H, S_pad]`` staging copy; one ``(b, h)`` row per
+    ``blockIdx.x``, grid-striding over ``S_pad`` along ``y``."""
     tid, _, _ = cute.arch.thread_idx()
-    bid, _, _ = cute.arch.block_idx()
-    blocks, _, _ = cute.arch.grid_dim()
-    rows = dst.shape[0] * dst.shape[1]
+    row, bid, _ = cute.arch.block_idx()
+    _, blocks, _ = cute.arch.grid_dim()
     S, S_pad = src.shape[2], dst.shape[2]
-    src_ptr = src.iterator.raw_ptr()
-    dst_ptr = dst.iterator.raw_ptr()
+    r = cutlass.Int64(row)
+    src_ptr = src.iterator.raw_ptr() + r * S
+    dst_ptr = dst.iterator.raw_ptr() + r * S_pad
     inf = cutlass.Float32(float("inf"))
-    i = cutlass.Int64(bid) * _THREADS + tid
-    while i < rows * S_pad:
-        r = i // S_pad
-        s = i % S_pad
+    s = cutlass.Int64(bid) * _THREADS + tid
+    while s < S_pad:
         if s < S:
-            (dst_ptr + i).store((src_ptr + r * S + s).load())
+            (dst_ptr + s).store((src_ptr + s).load())
         else:
-            (dst_ptr + i).store(inf)
-        i += cutlass.Int64(blocks) * _THREADS
+            (dst_ptr + s).store(inf)
+        s += cutlass.Int64(blocks) * _THREADS
 
 
 _pad_lse.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 
 
 @cute.kernel
-def _fill_i32(dst: cute.Tensor, value: cutlass.Constexpr[int]):
+def _fill_i32(dst: cute.Tensor, value: cutlass.Int32):
     """``dst[:] = value`` over an int32 vector of ANY length (the per-batch kv lengths the padded mask arm reads): one block,
     every thread striding by ``_THREADS``.  A bare ``tid < size`` guard covers 256 entries only -- a ragged-S_kv graph with
     B > 256 then reads an UNWRITTEN ``seq_kv_lens[b]`` for every batch past the block (workspace residue; a 0 there is a dead
@@ -559,7 +570,10 @@ def _words(tensor: cute.Tensor, itemsize: cutlass.Constexpr[int]):
 def _pad_copy(src: cute.Tensor, dst: cute.Tensor, itemsize: cutlass.Constexpr[int], stream):
     """Copy row-contiguous tensors using their physical strides; rows past ``src``'s extent read as zero."""
     d = _words(dst, itemsize)
-    _pad_rows(_words(src, itemsize), d).launch(grid=(min((cute.size(d) // 4 + _THREADS - 1) // _THREADS, 4096), 1, 1), block=(_THREADS, 1, 1), stream=stream)
+    batch, s_dst, h, row_words = d.shape
+    per_batch = _wide(s_dst) * (h * row_words // 4)
+    grid_x = _grid_cap((per_batch + _THREADS - 1) // _THREADS, max(1, 4096 // batch))
+    _pad_rows(_words(src, itemsize), d).launch(grid=(grid_x, batch, 1), block=(_THREADS, 1, 1), stream=stream)
 
 
 @cute.kernel
@@ -699,7 +713,7 @@ def _slot(scratch: cute.Tensor, index: cutlass.Constexpr[int]):
 
 @cute.jit
 def _grid_16b(t: cute.Tensor, itemsize: cutlass.Constexpr[int]):
-    return (min((cute.size(t) * itemsize // 16 + _THREADS - 1) // _THREADS, 4096), 1, 1)
+    return (_grid_cap((cute.size(t) * itemsize // 16 + _THREADS - 1) // _THREADS), 1, 1)
 
 
 @cute.jit
@@ -733,7 +747,7 @@ def _stage2_inputs(
         lse_k = _scratch(workspace, regions[R_LSE_PAD], cutlass.Float32)
         _pad_copy(q, q_k, itemsize, stream)
         _pad_copy(do, do_k, itemsize, stream)
-        _pad_lse(stats, lse_k).launch(grid=(min((b * h * sqp + _THREADS - 1) // _THREADS, 4096), 1, 1), block=(_THREADS, 1, 1), stream=stream)
+        _pad_lse(stats, lse_k).launch(grid=(b * h, _grid_cap((sqp + _THREADS - 1) // _THREADS, 64), 1), block=(_THREADS, 1, 1), stream=stream)
     if cutlass.const_expr(regions[R_K_PAD] is not None):
         k_k = _scratch(workspace, regions[R_K_PAD], dtype)
         v_k = _scratch(workspace, regions[R_V_PAD], dtype)
@@ -1161,6 +1175,88 @@ def host_f16(
 
 
 @cute.jit
+def host_f16_runtime_s(
+    q_ptr: cute.Pointer,
+    k_ptr: cute.Pointer,
+    v_ptr: cute.Pointer,
+    o_ptr: cute.Pointer,
+    do_ptr: cute.Pointer,
+    stats_ptr: cute.Pointer,
+    dq_ptr: cute.Pointer,
+    dk_ptr: cute.Pointer,
+    dv_ptr: cute.Pointer,
+    seq_kv_ptr: Optional[cute.Pointer],
+    delta_ptr: Optional[cute.Pointer],
+    workspace: cute.Pointer,
+    scale: cutlass.Float32,
+    s_q: cutlass.Int32,
+    s_kv: cutlass.Int32,
+    s_q_pad: cutlass.Int32,
+    s_kv_pad: cutlass.Int32,
+    main: cutlass.Constexpr,
+    mm_dk: cutlass.Constexpr,
+    mm_dq: cutlass.Constexpr,
+    config: cutlass.Constexpr,
+    geometry: cutlass.Constexpr,
+    regions: cutlass.Constexpr,
+    dtype: cutlass.Constexpr,
+    stream: driver.CUstream,
+):
+    """:func:`host_f16` with the sequence extents as runtime arguments (``prepared_sm107.RUNTIME_S_DIMS``): ``config`` /
+    ``geometry`` / ``regions`` are :mod:`cudnn.sdpa.bwd.runtime_extent` templates over them, so one artifact serves every S
+    of a structure.  Layout predicates that select code paths are taken on the templates, never on a runtime value."""
+    dims = (s_q, s_kv, s_q_pad, s_kv_pad)
+    runtime = (_rx.symbolic(geometry), _rx.symbolic(regions))
+    _host_f16_chain(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        o_ptr,
+        do_ptr,
+        stats_ptr,
+        dq_ptr,
+        dk_ptr,
+        dv_ptr,
+        seq_kv_ptr,
+        delta_ptr,
+        None,
+        workspace,
+        scale,
+        main,
+        mm_dk,
+        mm_dq,
+        _rx.resolve(config, dims, cutlass.Int32, cutlass.Int64),
+        _rx.resolve(geometry, dims, cutlass.Int32, cutlass.Int64),
+        _rx.resolve(regions, dims, cutlass.Int32, cutlass.Int64),
+        dtype,
+        stream,
+        runtime,
+    )
+
+
+def _window_symbolic(geom, extents):
+    """A template layout ``(shape, strides)`` narrowed to ``extents`` ({axis: count}) -- ``_window``'s shape, same strides."""
+    shape, strides = geom
+    return tuple(extents.get(a, n) for a, n in enumerate(shape)), strides
+
+
+def _region_symbolic(region):
+    return region[1], region[2]
+
+
+def _dot_facts(o, do, d_v):
+    """``dot_do_o``'s ``layout_facts`` on template layouts: the same predicate the static path takes; runtime-extent plans are
+    Int32-sized (``prepared_sm107._runtime_s_template``)."""
+    strides = tuple(o[1])[:3] + tuple(do[1])[:3]
+    return dot_io_strided(o[0], o[1], do[1], d_v), all(st % 8 == 0 for st in strides), False
+
+
+def _fold_facts(dk, dv, d_qk, d_v):
+    """``dkv_reduce``'s ``layout_facts`` on template layouts."""
+    return bshd_strided(dk[0], dk[1], d_qk), bshd_strided(dv[0], dv[1], d_v), False
+
+
+@cute.jit
 def host_f16_bias(
     q_ptr: cute.Pointer,
     k_ptr: cute.Pointer,
@@ -1236,7 +1332,10 @@ def _host_f16_chain(
     regions: cutlass.Constexpr,
     dtype: cutlass.Constexpr,
     stream: driver.CUstream,
+    runtime: cutlass.Constexpr = None,
 ):
+    """``runtime`` (appended; ``host_f16_runtime_s``): the symbolic ``(geometry, regions)`` the layout predicates of the
+    delta and fold launches are taken on; None = the static layouts carry them."""
     b, h, hk, d, sq, skv, sqp, skvp, bc, hc, zero_ws, itemsize, bpe_ds, dq_bhg = config
     q = _view(q_ptr, geometry[0])
     k = _view(k_ptr, geometry[1])
@@ -1278,7 +1377,10 @@ def _host_f16_chain(
     if cutlass.const_expr(not external_delta):
         # Whole chunks: the kernel reads only the columns below the operands' own width.
         d_dot = -(-d_v // DOT_CHUNK_ELEMS) * DOT_CHUNK_ELEMS
-        dot_do_o_host(o, do, delta, None, None, DOT_Q_TILE, d_dot, d_dot, DOT_CHUNK_ELEMS, False, False, stream)
+        dot_facts = None
+        if cutlass.const_expr(runtime is not None):
+            dot_facts = _dot_facts(runtime[0][3], runtime[0][4], d_dot)
+        dot_do_o_host(o, do, delta, None, None, DOT_Q_TILE, d_dot, d_dot, DOT_CHUNK_ELEMS, False, False, stream, dot_facts)
 
     for bi in range(b // bc):
         bb = bi * bc
@@ -1337,7 +1439,12 @@ def _host_f16_chain(
                 # whole GQA group is consumed before its workspace is reused.
                 dk_out = _window(_window(dk, 0, bb, bc), 2, hb // group, hc // group)
                 dv_out = _window(_window(dv, 0, bb, bc), 2, hb // group, hc // group)
-                dkv_reduce_host(dk_tgt, dv_k, dk_out, dv_out, d, d_v, group, dtype, False, stream)
+                fold_facts = None
+                if cutlass.const_expr(runtime is not None):
+                    fold_facts = _fold_facts(
+                        _window_symbolic(runtime[0][7], {0: bc, 2: hc // group}), _window_symbolic(runtime[0][8], {0: bc, 2: hc // group}), d, d_v
+                    )
+                dkv_reduce_host(dk_tgt, dv_k, dk_out, dv_out, d, d_v, group, dtype, False, stream, fold_facts)
             else:
                 if cutlass.const_expr(mm_dk is None):
                     main(
@@ -1367,7 +1474,13 @@ def _host_f16_chain(
     if cutlass.const_expr(group > 1 and not chunk_partials):
         dk_out = _scratch(workspace, regions[R_DK_FOLD], dtype) if cutlass.const_expr(kv_padded) else dk
         dv_out = _scratch(workspace, regions[R_DV_FOLD], dtype) if cutlass.const_expr(kv_padded) else dv
-        dkv_reduce_host(dk_tgt, dv_k, dk_out, dv_out, d, d_v, group, dtype, False, stream)
+        fold_facts = None
+        if cutlass.const_expr(runtime is not None):
+            if cutlass.const_expr(kv_padded):
+                fold_facts = _fold_facts(_region_symbolic(runtime[1][R_DK_FOLD]), _region_symbolic(runtime[1][R_DV_FOLD]), d, d_v)
+            else:
+                fold_facts = _fold_facts(runtime[0][7], runtime[0][8], d, d_v)
+        dkv_reduce_host(dk_tgt, dv_k, dk_out, dv_out, d, d_v, group, dtype, False, stream, fold_facts)
         if cutlass.const_expr(kv_padded):
             _pad_copy(dk_out, dk, itemsize, stream)
             _pad_copy(dv_out, dv, itemsize, stream)
@@ -3328,6 +3441,7 @@ def compile_host_f16(
     symbol: str = "frost_sdpa_bwd_sm107_prepared",
     *,
     bias_dtype=None,
+    runtime_s=False,
 ):
     """The half rows' artifact: ``dtype`` is the io / gradient DSL type (bf16 or fp16).  Two appended flags, each default False
     and independent of the other, decide the two appended pointer slots -- the slot stays in the positional ABI either way
@@ -3345,11 +3459,17 @@ def compile_host_f16(
     if bias_dtype is not None:
         args += [_ptr(bias_dtype, 4 if bias_dtype is cutlass.Float32 else 2)]
     # The persistent artifact wrapper accepts primitive constexpr tuples; a dataclass argument prevents export.
+    # ``runtime_s`` (appended): ``config`` / ``geometry`` / ``regions`` are runtime-extent templates and the four sequence
+    # extents follow ``scale`` in the frame (``host_f16_runtime_s``; no bias).
+    if runtime_s and bias_dtype is not None:
+        raise ValueError("runtime sequence extents are not implemented with a bias")
+    entry = host_f16_runtime_s if runtime_s else host_f16 if bias_dtype is None else host_f16_bias
     return compile_cached(
-        host_f16 if bias_dtype is None else host_f16_bias,
+        entry,
         *args,
         _ptr(cutlass.Uint8),
         cutlass.Float32(1),
+        *((cutlass.Int32(1),) * 4 if runtime_s else ()),
         main,
         mm_dk,
         mm_dq,

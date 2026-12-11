@@ -75,6 +75,36 @@ def _dot_launch_grid(q_blocks: int, heads: int, batch: int):
     return (work, 1, 1), q_blocks
 
 
+def bshd_strided(shape, strides, d) -> bool:
+    """A ``[B, S, H, D]`` operand whose batch / sequence / head strides are not the compact ``(S*H*d, H*d, d)``.  Plan ints at
+    trace time, or ``runtime_extent.Extent`` values when the extents are runtime (a template is compact for every plan
+    sharing it, or it is not)."""
+    return tuple(strides)[:3] != (shape[1] * shape[2] * d, shape[2] * d, d)
+
+
+def dot_io_strided(o_shape, o_strides, do_strides, d_v) -> bool:
+    """``dot_do_o``'s O / dO take the strided path: a padded head dim or a non-compact layout of either."""
+    return o_shape[3] != d_v or bshd_strided(o_shape, o_strides, d_v) or bshd_strided(o_shape, do_strides, d_v)
+
+
+def _dot_layout(o, do, d_v, thd, facts):
+    """Trace-time ``(io_strided, rows_aligned8, wide)`` of ``dot_do_o``'s O / dO: derived from their static layouts, or
+    ``facts`` -- ``(strided, rows_aligned8, wide)`` -- from a host whose extents are runtime.  ``wide`` None = per tensor
+    (``wide_index``)."""
+    if facts is not None:
+        return thd or facts[0], facts[1], facts[2]
+    strided = thd or dot_io_strided(tuple(o.shape), tuple(o.stride), tuple(do.stride), d_v)
+    aligned8 = all(isinstance(st, int) and st % 8 == 0 for st in tuple(o.stride)[:3] + tuple(do.stride)[:3])
+    return strided, aligned8, None
+
+
+def _wi(index, tensor, wide):
+    """``wide_index``, or the host's ``wide`` fact when it supplies one."""
+    if wide is None:
+        return wide_index(index, tensor)
+    return cutlass.Int64(index) if wide else index
+
+
 def _fp8_rows_aligned(o, do, D_V) -> bool:
     """Trace-time: both FP8 payloads keep every eight-element lane chunk 8-byte aligned (base alignment and every stride)."""
     strides = tuple(o.stride)[:3] + tuple(do.stride)[:3]
@@ -108,6 +138,7 @@ def dot_do_o_kernel(
     thd_origin_rows: cutlass.Constexpr = (-1, -1),
     thd_n_batch: cutlass.Int32 = 0,
     flat_q_blocks: cutlass.Constexpr[int] = 0,
+    layout_facts: cutlass.Constexpr = None,
 ):
     if cutlass.const_expr(use_pdl):
         cute.arch.griddepcontrol_launch_dependents()
@@ -138,16 +169,10 @@ def dot_do_o_kernel(
 
     o_batch_stride, o_seq_stride, o_head_stride, _ = o.stride
     do_batch_stride, do_seq_stride, do_head_stride, _ = do.stride
-    compact = (S_Q * H * D_V, H * D_V, D_V)
-    io_strided = (
-        thd_meta is not None
-        or o.shape[3] != D_V
-        or (o_batch_stride, o_seq_stride, o_head_stride) != compact
-        or (do_batch_stride, do_seq_stride, do_head_stride) != compact
-    )
+    io_strided, rows_aligned8, wide = _dot_layout(o, do, D_V, thd_meta is not None, layout_facts)
     if cutlass.const_expr(io_strided):
-        o_base = wide_index(batch, o) * o_batch_stride + wide_index(q_block, o) * Q_TILE * o_seq_stride + wide_index(head, o) * o_head_stride
-        do_base = wide_index(batch, do) * do_batch_stride + wide_index(q_block, do) * Q_TILE * do_seq_stride + wide_index(head, do) * do_head_stride
+        o_base = _wi(batch, o, wide) * o_batch_stride + _wi(q_block, o, wide) * Q_TILE * o_seq_stride + _wi(head, o, wide) * o_head_stride
+        do_base = _wi(batch, do, wide) * do_batch_stride + _wi(q_block, do, wide) * Q_TILE * do_seq_stride + _wi(head, do, wide) * do_head_stride
     else:
         row_stride = H * D_V
         # Rule S7: this compact base is a 32-bit product chain (block indices x static extents) that the DSL
@@ -156,8 +181,8 @@ def dot_do_o_kernel(
         # >= 58K): those rows read 8 GiB below the tensor -- a silently wrong delta (B1 S64K H72 / H96), an illegal
         # address at 2^32 elements (B1 S64K H128, B32 S2K H128).  Promote the block indices BEFORE the multiply when
         # the declared span needs Int64 (`wide_index` is the identity below it: smaller shapes render unchanged).
-        base = ((wide_index(batch, o) * S_Q + wide_index(q_block, o) * Q_TILE) * H + wide_index(head, o)) * D_V
-    delta_base = (wide_index(batch, delta) * H + wide_index(head, delta)) * S_Q_R + wide_index(q_block, delta) * Q_TILE
+        base = ((_wi(batch, o, wide) * S_Q + _wi(q_block, o, wide) * Q_TILE) * H + _wi(head, o, wide)) * D_V
+    delta_base = (_wi(batch, delta, wide) * H + _wi(head, delta, wide)) * S_Q_R + _wi(q_block, delta, wide) * Q_TILE
     q_left = S_Q - q_block * Q_TILE
     if cutlass.const_expr(thd_meta is not None):
         meta = cutlass.make_array_view(thd_meta)
@@ -180,8 +205,8 @@ def dot_do_o_kernel(
         acc = cutlass.Float32(0.0)
         if row < q_left:
             if cutlass.const_expr(io_strided):
-                o_off = o_base + wide_index(row, o) * o_seq_stride + col0
-                do_off = do_base + wide_index(row, do) * do_seq_stride + col0
+                o_off = o_base + _wi(row, o, wide) * o_seq_stride + col0
+                do_off = do_base + _wi(row, do, wide) * do_seq_stride + col0
                 for chunk in cutlass.range_constexpr(n_chunks):
                     if cutlass.const_expr(o.shape[3] != D_V):
                         # Head dim is padded: gmem rows are only o.shape[3] wide.
@@ -194,8 +219,7 @@ def dot_do_o_kernel(
                         if cutlass.const_expr(
                             (D_V == 256 and o.element_type == cutlass.BFloat16 and do.element_type == cutlass.BFloat16)
                             and (o.iterator.alignment >= 16 and do.iterator.alignment >= 16)
-                            and (o_batch_stride % 8 == 0 and o_seq_stride % 8 == 0 and o_head_stride % 8 == 0)
-                            and (do_batch_stride % 8 == 0 and do_seq_stride % 8 == 0 and do_head_stride % 8 == 0)
+                            and rows_aligned8
                         ):
                             # Pitched BF16 rows retain 16-byte alignment when
                             # every physical origin and eight-element lane
@@ -302,10 +326,29 @@ def dot_do_o_host(
     use_pdl: cutlass.Constexpr[bool],
     deterministic: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
+    layout_facts: cutlass.Constexpr = None,
 ):
+    """``layout_facts`` (appended): ``(strided, rows_aligned8, wide)`` from a host whose O / dO extents are runtime
+    (``dot_io_strided`` on its layout template); None = derived from the static layouts."""
     q_blocks = ceil_div(o.shape[1], q_tile)
     grid, flat_q_blocks = _dot_launch_grid(q_blocks, o.shape[2], o.shape[0])
-    dot_do_o_kernel(o, do, delta, dq_accum, dq_sem, q_tile, D_QK, D_V, chunk_elems, use_pdl, deterministic, None, None, flat_q_blocks=flat_q_blocks).launch(
+    dot_do_o_kernel(
+        o,
+        do,
+        delta,
+        dq_accum,
+        dq_sem,
+        q_tile,
+        D_QK,
+        D_V,
+        chunk_elems,
+        use_pdl,
+        deterministic,
+        None,
+        None,
+        flat_q_blocks=flat_q_blocks,
+        layout_facts=layout_facts,
+    ).launch(
         grid=grid,
         block=(256, 1, 1),
         stream=stream,
@@ -537,6 +580,18 @@ def _span_exceeds_int32(*tensors) -> bool:
     return any(1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride)) > 2**31 - 1 for t in tensors)
 
 
+def _reduce_layout(dk, dv, dk_ws, dv_ws, d_qk, d_v, facts):
+    """Trace-time ``(dk_strided, dv_strided, wide)`` of ``dkv_reduce``: derived from the static layouts, or ``facts`` from a
+    host whose extents are runtime."""
+    if facts is not None:
+        return facts
+    return (
+        bshd_strided(tuple(dk.shape), tuple(dk.stride), d_qk),
+        bshd_strided(tuple(dv.shape), tuple(dv.stride), d_v),
+        _span_exceeds_int32(dk_ws, dv_ws, dk, dv),
+    )
+
+
 @cute.kernel
 def dkv_reduce_kernel(
     dk_ws: cute.Tensor,  # [B, S_KV, H_Q, D] one dK partial per q head, in the PARTIAL's own dtype (fp32 or the io dtype; the load is typed by the pointer)
@@ -550,6 +605,7 @@ def dkv_reduce_kernel(
     use_pdl: cutlass.Constexpr[bool],
     row_limit: Optional[cute.Tensor],  # int32 [1]: fold the kv rows [0, row_limit) of every batch only (a packed THD chain's live
     # total cu_k[B], read on device); None = every row of the extent.  The rows past the limit hold partials no kernel wrote.
+    layout_facts: cutlass.Constexpr = None,  # (dk_strided, dv_strided, wide) from a runtime-extent host; None = derived
 ):
     # One thread per 16 B output vector; serial fp32 accumulation over the
     # group's q-head slices (fixed order -> deterministic).
@@ -569,11 +625,9 @@ def dkv_reduce_kernel(
     dv_ptr = dv.iterator.raw_ptr()
     dk_batch_stride, dk_seq_stride, dk_head_stride, _ = dk.stride
     dv_batch_stride, dv_seq_stride, dv_head_stride, _ = dv.stride
-    dk_strided = (dk_batch_stride, dk_seq_stride, dk_head_stride) != (S_KV * H_KV * D_QK, H_KV * D_QK, D_QK)
-    dv_strided = (dv_batch_stride, dv_seq_stride, dv_head_stride) != (S_KV * H_KV * D_V, H_KV * D_V, D_V)
     # Rule S7: the per-q-head partials hold B x S_KV x H_Q x D elements (the io count of q / dq) -- past 2^31 the
     # Int32 vector index wraps exactly like dot_do_o's compact base; promote it inside the reducer when any span needs it.
-    wide = _span_exceeds_int32(dk_ws, dv_ws, dk, dv)
+    dk_strided, dv_strided, wide = _reduce_layout(dk, dv, dk_ws, dv_ws, D_QK, D_V, layout_facts)
     gidx = bidx * 256 + tidx  # host launch 256 threads
     # The THD row-limit guard decodes the vector's kv row from the ELEMENT index, so it is widened with the address path
     # (an Int32 ``gidx * VEC`` wraps at the same 2^31 the reducer promotes for); the Int32 form renders unchanged below it.
@@ -686,13 +740,16 @@ def dkv_reduce_host(
     io_dtype: cutlass.Constexpr[Type[cutlass.Numeric]],
     use_pdl: cutlass.Constexpr[bool],
     stream: cuda_driver.CUstream,
+    layout_facts: cutlass.Constexpr = None,
 ):
+    """``layout_facts`` (appended): ``(dk_strided, dv_strided, wide)`` from a host whose extents are runtime; None = derived
+    from the static layouts."""
     if cutlass.const_expr(D_QK == D_V):
         out_vecs = ceil_div(dk.shape[0] * dk.shape[1] * dk.shape[2] * D_QK, 8)
     else:
         # Split index space: one thread per dK vector plus one per dV vector.
         out_vecs = ceil_div(dk.shape[0] * dk.shape[1] * dk.shape[2] * (D_QK + D_V), 8)
-    dkv_reduce_kernel(dk_ws, dv_ws, dk, dv, D_QK, D_V, group, io_dtype, use_pdl, None).launch(
+    dkv_reduce_kernel(dk_ws, dv_ws, dk, dv, D_QK, D_V, group, io_dtype, use_pdl, None, layout_facts).launch(
         grid=(ceil_div(out_vecs, 256), 1, 1),
         block=(256, 1, 1),
         stream=stream,

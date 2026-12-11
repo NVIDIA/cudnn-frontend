@@ -671,6 +671,27 @@ def test_two_launches_are_bitwise_and_race_free(dt):
 
 
 @requires_pre_rubin_blackwell
+def test_sequence_lengths_share_one_compiled_artifact(monkeypatch):
+    """Two sequence lengths of one structure (both sides tile-padded) build one artifact: the extents, strides and workspace
+    offsets are runtime arguments.  Raw bits equal the artifact specialized on S (the static key)."""
+    from cudnn.sdpa.bwd import prepared_sm107
+    from cudnn.sdpa.bwd.kernels.sm107 import prepared_host
+
+    keys = []
+    compile_cached = prepared_host.compile_cached
+    monkeypatch.setattr(prepared_host, "compile_cached", lambda *a, **k: keys.append(k["cache_key"]) or compile_cached(*a, **k))
+    kw = dict(b=2, hq=4, hkv=2, use_causal_mask=True, poison=float("nan"))
+    runs = [_run(sq=s, skv=s, keep=_causal_keep(s, s), **kw).check() for s in (500, 700)]
+    assert len(keys) == 2 and keys[0] == keys[1], "a new sequence length recompiled the chain"
+    monkeypatch.setattr(prepared_sm107, "_runtime_s_template", lambda *a, **k: None)
+    static = _run(sq=700, skv=700, keep=_causal_keep(700, 700), **kw)
+    assert keys[2] != keys[1]
+    for name, x, y in zip(("dQ", "dK", "dV"), runs[1].outs[0], static.outs[0]):
+        n_diff = (x.view(torch.int16) != y.view(torch.int16)).sum().item()
+        assert n_diff == 0, f"{name}: {n_diff} elements differ from the S-specialized artifact"
+
+
+@requires_pre_rubin_blackwell
 @pytest.mark.parametrize("b", [257])
 def test_ragged_kv_batches_past_the_fill_block_read_their_own_kv_length(b):
     _run(b=b, hq=1, hkv=1, sq=128, skv=129, ws_poison=0, poison=float("nan")).check()

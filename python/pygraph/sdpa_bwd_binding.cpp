@@ -43,6 +43,7 @@ class SdpaBwdBinder : private FixedSdpaOperands {
     int64_t workspace_bytes_;
     double scale_;
     bool scale_log2_, length_form_;
+    std::vector<int64_t> runtime_ints_;  // framed before the stream (BwdLaunchSpec.runtime_ints)
 
     int64_t
     numel(const NativeOperandView &f) const {
@@ -123,7 +124,8 @@ class SdpaBwdBinder : private FixedSdpaOperands {
           workspace_bytes_(py::cast<int64_t>(spec.attr("workspace_bytes"))),
           scale_(py::cast<double>(spec.attr("scale"))),
           scale_log2_(py::cast<bool>(spec.attr("scale_log2"))),
-          length_form_(py::cast<bool>(spec.attr("length_form"))) {
+          length_form_(py::cast<bool>(spec.attr("length_form"))),
+          runtime_ints_(py::cast<std::vector<int64_t>>(py::getattr(spec, "runtime_ints", py::tuple()))) {
         if (workspace_bytes_ < 0 || device_ < 0) invalid("invalid fixed backward workspace or device");
         const auto roles = py::cast<std::vector<std::string>>(spec.attr("roles"));
         const auto ops   = py::cast<py::tuple>(spec.attr("operands"));
@@ -275,6 +277,7 @@ class SdpaBwdBinder : private FixedSdpaOperands {
         if (length_form_)
             frame.append(
                 py::int_(length_form));  // Graph declarations bind B lengths; standalone also accepts B+1 prefixes.
+        for (auto value : runtime_ints_) frame.append(py::int_(value));
         frame.append(py::int_(stream));
         return py::tuple(frame);
     }
