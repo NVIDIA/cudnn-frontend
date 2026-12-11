@@ -222,7 +222,7 @@ def test_zero_attn_scale_declined_where_the_kernel_cannot_run_it(attn_scale):
 
 def test_zero_attn_scale_claims():
     """The rows claiming zero_scale are those qualified at zero scale on GPU, masked and unmasked: SM80 / SM90 forward
-    (score_sign / SCALE_ZERO) and the SM80 / SM89 / SM100 / SM107 backward families. A new row claims it only with that qualification."""
+    (score_sign / SCALE_ZERO) and the SM80 / SM89 / SM90 / SM100 / SM107 backward families. A new row claims it only with that qualification."""
     fwd = {s.name for s in engines.ENGINE_SPECS if s.capabilities.zero_scale}
     bwd = {s.name for s in bwd_engines.ENGINE_SPECS if s.capabilities.zero_scale}
     assert fwd == {
@@ -233,11 +233,13 @@ def test_zero_attn_scale_claims():
         "sdpa_fwd_sm90_d64_one_wg",
         "sdpa_fwd_sm90_f16_three_wg",
         "sdpa_fwd_sm90_d128_multi_q",
+        "sdpa_fwd_sm90_d192x128_multi_q",
     }
     assert bwd == {
         "sdpa_bwd_sm80",
         "sdpa_bwd_sm89",
         "sdpa_bwd_sm89_f16_d64",
+        "sdpa_bwd_sm90",
         "sdpa_bwd_sm80_f16_d64",
         "sdpa_bwd_sm80_f16_two_subgroup",
         "sdpa_bwd_sm100",
@@ -348,13 +350,20 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
     if d <= 256:
         assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=16, split_kv=2)) is None
     if d == 256:
-        assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, split_kv=1)) is not None
+        # The D256 template pages unsplit prefill tiles; mixed FP8 pages there stay on the decode tile.
+        assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, tile_n=64, split_kv=1)) is None
+        assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, tile_n=64, split_kv=2)) is not None
     if d == 512:
         for split in (1, 3):
             assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, tile_n=32, split_kv=split)) is None
         for dims in ((256, 512), (512, 256), (513, 512), (257, 512)):
             assert engines._prepared_decline_reason(spec.capabilities, replace(paged, d_qk=dims[0], d_v=dims[1]), 1) is not None
-    for change in (dict(thd=True), dict(is_fp8=True), dict(is_mxfp8=True)):
+    # THD queries over the paged pool bind on the half prefill tiles through D256, not the D512 envelopes.
+    thd_paged = engines._prepared_decline_reason(spec.capabilities, replace(paged, thd=True), 1)
+    assert (thd_paged is None) == (d <= 256), thd_paged
+    if d == 128:
+        assert engines._prepared_decline_reason(spec.capabilities, replace(paged, thd=True, d_qk=192), 1) is None
+    for change in (dict(is_fp8=True), dict(is_mxfp8=True)):
         assert engines._prepared_decline_reason(spec.capabilities, replace(paged, **change), 1) is not None, change
     if d <= 256:
         # Per-tensor FP8 pools bind on the FP8 row's general tiles, not on a half row.
@@ -1235,9 +1244,13 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     sm100_bi = "sdpa_fwd_sm100_bi"
     assert by_name[sm100_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_single_q"].pack_gqa_partial_d_shapes
     assert by_name["sdpa_fwd_sm100_bi_lookahead"].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d256_lookahead"].pack_gqa_partial_d_shapes
+    assert by_name["sdpa_fwd_sm100_bi_multi_q"].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm100_d128_multi_q"].pack_gqa_partial_d_shapes
     # The Rubin class runs the shared single-Q body, so it packs as that row does.
     sm107_bi = "sdpa_fwd_sm107_bi"
     assert by_name[sm107_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm107_shared_single_q"].pack_gqa_partial_d_shapes
+    # The SM120 class runs the general body, so it packs as that row does.
+    sm120_bi = "sdpa_fwd_sm120_bi"
+    assert by_name[sm120_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm120_f16_general"].pack_gqa_partial_d_shapes
     native_sm120 = engines.engine_name(arch="sm120")
     assert by_name[native_sm120].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
     assert by_name["sdpa_fwd_sm120_d512_paired"].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
@@ -1266,6 +1279,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             engines.engine_name(),
             "sdpa_fwd_sm100_d256_lookahead",
             "sdpa_fwd_sm100_bi_lookahead",
+            "sdpa_fwd_sm100_bi_multi_q",
             "sdpa_fwd_sm100_d512_2x2",
             native_sm107,
             "sdpa_fwd_sm107_d512_2x2",
@@ -1273,6 +1287,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             sm90_bi,
             sm100_bi,
             sm107_bi,
+            sm120_bi,
             native_sm120,
             "sdpa_fwd_sm120_d512_paired",
             *small_half_owners,
@@ -1548,7 +1563,7 @@ def test_kv_mask_is_described_with_its_dtype_and_makes_the_node_python_only(dtyp
     the ONE python-only ``sdpa`` input registered, and a graph without it reads ``has_kv_mask`` False."""
     from cudnn import _pygraph
 
-    assert _pygraph._CAPTURED_OPS["sdpa"]["python_only_in_kwargs"] == ("kv_mask", "descale_k", "descale_v", "key_mask")
+    assert _pygraph._CAPTURED_OPS["sdpa"]["python_only_in_kwargs"] == ("kv_mask", "descale_k", "descale_v", "key_mask", "block_descale_k", "block_descale_v")
     assert _facts(_mk_small_d_graph()).has_kv_mask is False
     for dims in ((B, 1, 1, S), (1, 1, 1, S)):
         g = _mk_small_d_graph(kv_mask=(dims, _compact(dims), dt))
@@ -4075,3 +4090,22 @@ def test_paged_independent_pool_counts_are_capability_gated(monkeypatch):
     assert "equal K/V" in engines.mismatch(caps, replace(facts, device_cc=(10, 0)))
     original.v_t.set_dim((dims[0], dims[1], dims[2] * 2, dims[3]))
     assert ga.analyze(graph).invalid is not None
+
+
+def test_direct_batch_invariant_facts_name_the_decode_class():
+    """Facts built with batch_invariant=True and no class are the decode-optimized class: the BI rows admit and recommend
+    them; the prefill-optimized class is declined by a decode-only row."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics
+
+    dt = cudnn.data_type.BFLOAT16
+    facts = ga.SdpaGraphFacts(
+        b=2, h_q=8, h_kv=8, s_q=600, s_kv=600, d_qk=128, d_v=128, dtype=dt, dtype_o=dt, causal=True, bottom_right=True, device_cc=(10, 0), batch_invariant=True
+    )
+    assert facts.bi_class == ga.BI_DECODE_OPTIMIZED
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_bi")
+    assert engines.mismatch(spec.capabilities, facts) is None
+    assert heuristics.recommend("A", facts, {spec.name: 20572})
+    quad = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_bi_quad")
+    assert "batch-invariant class" in engines.mismatch(quad.capabilities, replace(facts, d_qk=64, d_v=64, bi_class=ga.BI_PREFILL_OPTIMIZED))

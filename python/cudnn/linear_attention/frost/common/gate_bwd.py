@@ -44,8 +44,9 @@ from cudnn.frost.tile_dsl.pointwise import (
 )
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 from cudnn.frost.tile_dsl.tma import ld_global_v2, ld_global_v4, st_global_v2, st_global_v4
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 GATE_BWD_BLOCKS = 128  # channel-gate token stripes (partials carve = GATE_BWD_BLOCKS * HO * d_k fp32)
 CHANNEL_BLOCK = 128  # channel-gate partial-kernel CTA threads

@@ -105,8 +105,14 @@ def _device_cc() -> Optional[tuple]:
 
 
 def _device_sm_count() -> Optional[int]:
-    """SM count of the device the facts describe, or None without CUDA."""
-    return _device_fact("sm_count")
+    """SMs the plan may use on the device the facts describe (a green-context partition's, else the
+    device's), or None without CUDA."""
+    from cudnn.frost.device import current_device, multiprocessor_count
+
+    try:
+        return multiprocessor_count(current_device())
+    except (NotImplementedError, RuntimeError, ValueError):
+        return None
 
 
 def _device_l2_bytes() -> Optional[int]:
@@ -316,6 +322,10 @@ class SdpaGraphFacts:
     device_cc: Optional[tuple] = None  # current CUDA device capability
     device_sm_count: Optional[int] = None  # current CUDA device SM count
     device_l2_bytes: Optional[int] = None  # current CUDA device L2 size
+    # The engine of the backend's own first (mode A / B) plan for this graph, set by engines.heuristics.rank from the backend's
+    # plan list (None: the backend proposes nothing, or no plan list was asked for). Placement reads it where the backend's
+    # speed depends on which engine it picks.
+    backend_lead_engine: Optional[int] = None
 
     # IR tensor refs for binding
     q_t: Any = None
@@ -356,6 +366,13 @@ class SdpaGraphFacts:
     # the host at execute.  The scores use attn_scale * descale_k; O is multiplied by descale_v before its one rounding.
     kv_descale_k_t: Any = None
     kv_descale_v_t: Any = None
+    # The two descales are per (token, KV head) instead: device FP32 tensors of K's / V's dims with D -> 1, bound per call.
+    kv_descale_token_head: bool = False
+    # FP4_E2M1 K / V's E4M3 block scales (python-only inputs; K / V dims with D -> D / 16, addressed like K / V), and
+    # whether the V scales use the 4-token in-page swizzle (``block_descale_v_layout="token_swizzle_4"``).
+    kv_block_descale_k_t: Any = None
+    kv_block_descale_v_t: Any = None
+    kv_block_descale_v_swizzled: bool = False
     kv_mask_dim: tuple = ()
     kv_mask_stride: tuple = ()
     kv_mask_dtype: Optional[Any] = None
@@ -474,6 +491,9 @@ class SdpaGraphFacts:
     paged_pool_counts: tuple[int, int] = (0, 0)  # independent K/V physical page capacities
     # The graph requests the BATCH_INVARIANT numerical note: only a batch-invariant row may serve it.
     batch_invariant: bool = False
+    # Which batch-invariant class (BI_CLASSES), set with batch_invariant: the sdpa op attribute ``batch_invariant``, or
+    # "decode_optimized" when only the note is requested. The classes compute different bits.
+    bi_class: Optional[str] = None
     # The per-row key mask (the python-only ``key_mask`` input of ``sdpa``): int32 keep words ``(B, 1, S_q, W)``, row ``(b, s)``
     # sees key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
     # walk in whole 128-key tiles.  Judged by the rows that fold it (``Capabilities.key_mask``).
@@ -481,6 +501,11 @@ class SdpaGraphFacts:
     key_mask_t: Any = None
     key_mask_dim: tuple = ()
     key_mask_stride: tuple = ()
+
+    def __post_init__(self):
+        # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
+        if self.batch_invariant and self.bi_class is None:
+            object.__setattr__(self, "bi_class", "decode_optimized")
 
     @property
     def band(self) -> "band.BandFacts":
@@ -849,12 +874,15 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     if _fp8_family and (dsc_q is None or dsc_k is None or dsc_v is None):
         op = "sdpa_mxfp8_backward" if is_mxfp8_bwd else "sdpa_mxfp8" if is_mxfp8 else "sdpa_fp8_backward" if is_fp8_bwd else "sdpa_fp8"
         return _invalid(f"{op} requires descale_q / descale_k / descale_v")
-    kv_dsc_k = kv_dsc_v = None
+    kv_dsc_k = kv_dsc_v = kv_bdsc_k = kv_bdsc_v = None
+    kv_bdsc_v_swizzled = False
     if not _fp8_family and not is_backward:
-        low_bit_reason = validate_low_bit_kv(q, k, v, dsc_k, dsc_v)
+        bdsc_k, bdsc_v, bdsc_v_layout = rec.get("block_descale_k"), rec.get("block_descale_v"), rec.get("block_descale_v_layout")
+        low_bit_reason = validate_low_bit_kv(q, k, v, dsc_k, dsc_v, bdsc_k, bdsc_v, bdsc_v_layout, page_size)
         if low_bit_reason is not None:
             return _invalid(low_bit_reason)
-        kv_dsc_k, kv_dsc_v = dsc_k, dsc_v
+        kv_dsc_k, kv_dsc_v, kv_bdsc_k, kv_bdsc_v = dsc_k, dsc_v, bdsc_k, bdsc_v
+        kv_bdsc_v_swizzled = bdsc_v_layout == "token_swizzle_4"
     # The MXFP8 backward additionally carries one block-scale tensor per
     # transposed payload and for dO (see the port table in _pygraph.py).
     dsc_q_T, dsc_k_T, dsc_dO, dsc_dO_T = (rec.get(n) for n in ("descale_q_T", "descale_k_T", "descale_dO", "descale_dO_T"))
@@ -1082,6 +1110,10 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
         kv_mask_t=kv_mask,
         kv_descale_k_t=kv_dsc_k,
         kv_descale_v_t=kv_dsc_v,
+        kv_descale_token_head=kv_dsc_k is not None and not all(int(d) == 1 for d in kv_dsc_k.get_dim()),
+        kv_block_descale_k_t=kv_bdsc_k,
+        kv_block_descale_v_t=kv_bdsc_v,
+        kv_block_descale_v_swizzled=kv_bdsc_v_swizzled,
         kv_mask_dim=kv_mask_dim,
         kv_mask_stride=kv_mask_stride,
         kv_mask_dtype=kv_mask_dtype,
@@ -1152,6 +1184,14 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     )
 
 
+# The batch-invariant classes. A deployment uses one: their bits differ. decode_optimized folds each row in absolute
+# 512-key chunks, so a decode step can split its cache over CTAs; prefill_optimized folds every key tile of a row in one
+# pass (no KV split), which keeps O on chip in the prefill bodies.
+BI_DECODE_OPTIMIZED = "decode_optimized"
+BI_PREFILL_OPTIMIZED = "prefill_optimized"
+BI_CLASSES = (BI_DECODE_OPTIMIZED, BI_PREFILL_OPTIMIZED)
+
+
 def _as_bool_flag(value):
     """A bool-valued op attribute as Python bool: bool, numpy bool (``numpy.bool_`` -- named ``bool`` on numpy 2),
     or the 0 / 1 a config file carries.  None for None and for anything else (the caller reports the latter)."""
@@ -1212,9 +1252,18 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
     if getattr(graph, "is_cuda_graph_replay_expected", False):
         facts = replace(facts, cuda_graph_replay=True)
     if getattr(graph, "_requires_batch_invariant", False):
-        facts = replace(facts, batch_invariant=True)
+        facts = replace(facts, batch_invariant=True, bi_class=BI_DECODE_OPTIMIZED)
     if facts.invalid is not None:
         return facts
+    # sdpa(..., batch_invariant=...): the class, a python-only op attribute; the builder also requests the note.
+    bi_requested = node.params.get("batch_invariant")
+    if bi_requested is not None and bi_requested is not False:
+        bi_class = BI_DECODE_OPTIMIZED if bi_requested is True else bi_requested
+        if bi_class not in BI_CLASSES:
+            return replace(facts, invalid=f"cudnn.sdpa: batch_invariant must be True, False or one of {BI_CLASSES}; got {bi_requested!r}")
+        if facts.is_backward and bi_class != BI_DECODE_OPTIMIZED:
+            return replace(facts, invalid=f"cudnn.sdpa_backward: batch_invariant={bi_class!r} is a forward class")
+        facts = replace(facts, batch_invariant=True, bi_class=bi_class)
     facts = _own_block_fact(node, facts)
     if facts.invalid is not None:
         return facts
@@ -1265,41 +1314,103 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
 
 # Low-bit K/V storage on ``graph.sdpa`` (16-bit MMA; FP8 MMA is ``sdpa_fp8``). The K/V dtype is read from the K / V
 # tensors and a scale's granularity from its shape; there is no mode flag.
-_LOW_BIT_KV = (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
+_FP8_KV = (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)
+_LOW_BIT_KV = _FP8_KV + (cudnn.data_type.FP4_E2M1,)
 _HALF = (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16)
+_BLOCK_DESCALE_LAYOUTS = ("linear", "token_swizzle_4")
+_NVFP4_BLOCK = 16
 
 
-def validate_low_bit_kv(q, k, v, descale_k, descale_v) -> Optional[str]:
+def validate_low_bit_kv(
+    q, k, v, descale_k, descale_v, block_descale_k=None, block_descale_v=None, block_descale_v_layout=None, page_size: int = 0
+) -> Optional[str]:
     """Every graph-contract rule for low-bit K/V on a ``graph.sdpa`` forward; the refusal reason (naming the operand), or None.
 
     ============================  ==============================  ===========================================
-    K / V dtype (both the same)   ``descale_k`` / ``descale_v``   granularity (from the scale's shape)
+    K / V dtype (both the same)   scales                          granularity (from the scale's shape)
     ============================  ==============================  ===========================================
-    Q's dtype (FP16 / BF16)       must be unset                   --
-    FP8_E4M3 / FP8_E5M2           optional, each independently    per tensor: (1, 1, 1, 1) pass-by-value FLOAT,
-                                  (unset = 1)                     positive and finite at execute
+    Q's dtype (FP16 / BF16)       none                            --
+    FP8_E4M3 / FP8_E5M2           ``descale_k`` / ``descale_v``:  per tensor: (1, 1, 1, 1) pass-by-value FLOAT,
+                                  optional, each independently    positive and finite at execute
+                                  (unset = 1)
+    FP8_E4M3 / FP8_E5M2           ``descale_k`` / ``descale_v``:  per (token, KV head): FLOAT device tensors
+                                  both set                        with the K / V dims and D -> 1, addressed like
+                                                                  K / V (same page tables when paged)
+    FP4_E2M1                      ``descale_k`` / ``descale_v``:  per tensor, as above
+                                  required (1.0 allowed)
+                                  ``block_descale_k`` /           FP8_E4M3, the K / V dims with D -> D / 16 (one
+                                  ``block_descale_v``: required   scale per 16 elements along D), addressed like
+                                                                  K / V (same page tables when paged)
     ============================  ==============================  ===========================================
 
-    Q and O are FP16 / BF16: the MMA is 16-bit and low-bit K / V are widened exactly into it. A graph whose Q is FP8
-    belongs on ``sdpa_fp8`` (FP8 MMA). Which engines serve a valid graph (head dims, arch, phases) is the engines'
-    capability rows, not this function."""
+    ``block_descale_v_layout`` (FP4_E2M1 only): ``"linear"`` (unset) or ``"token_swizzle_4"``, the 4-token swizzle of
+    the V scales inside a page (paged only, page size a multiple of 4). The scale bytes cannot tell the two apart.
+
+    Q and O are FP16 / BF16: the MMA is 16-bit and low-bit K / V are widened exactly into it (an FP4 value times its
+    E4M3 block scale has at most 6 significant bits). A graph whose Q is FP8 belongs on ``sdpa_fp8`` (FP8 MMA). Which
+    engines serve a valid graph (head dims, arch, phases) is the engines' capability rows, not this function."""
     k_dt, v_dt = k.get_data_type(), v.get_data_type()
     low_bit = k_dt in _LOW_BIT_KV or v_dt in _LOW_BIT_KV
+    nvfp4 = low_bit and k_dt == v_dt == cudnn.data_type.FP4_E2M1
+    if not low_bit and (descale_k is not None or descale_v is not None):
+        return "descale_k / descale_v apply to low-bit (FP8 / FP4) K / V only"
+    if not nvfp4:
+        if block_descale_k is not None or block_descale_v is not None:
+            return "block_descale_k / block_descale_v apply to FP4_E2M1 K / V only"
+        if block_descale_v_layout is not None:
+            return "block_descale_v_layout applies to FP4_E2M1 K / V only"
     if not low_bit:
-        if descale_k is not None or descale_v is not None:
-            return "descale_k / descale_v apply to low-bit (FP8) K / V only"
         return None
     if k_dt != v_dt:
         return f"low-bit K / V dtypes must match; got K {k_dt} and V {v_dt}"
     if q.get_data_type() not in _HALF:
         return "low-bit K / V on sdpa need FP16 / BF16 Q (16-bit MMA); an FP8 Q graph is sdpa_fp8"
+    per_key = [t is not None and not all(int(d) == 1 for d in t.get_dim()) for t in (descale_k, descale_v)]
+    if any(per_key):
+        if nvfp4:
+            return "descale_k / descale_v: FP4_E2M1 K / V take per-tensor (1, 1, 1, 1) scales; per-(token, KV head) scales are for FP8 K / V"
+        if not all(per_key):
+            return "descale_k / descale_v: per-(token, KV head) scales need both, each of its K / V dims with D -> 1"
+        for name, t, kv in (("descale_k", descale_k, k), ("descale_v", descale_v, v)):
+            want = tuple(int(d) for d in kv.get_dim())[:-1] + (1,)
+            if tuple(int(d) for d in t.get_dim()) != want:
+                return f"{name}: per-(token, KV head) dims must be the {'K' if kv is k else 'V'} dims with D -> 1 = {want}; got {tuple(t.get_dim())}"
+            if t.get_data_type() != cudnn.data_type.FLOAT:
+                return f"{name}: per-(token, KV head) scales must be FLOAT; got {t.get_data_type()}"
+            by_value = t.get_is_pass_by_value() if hasattr(t, "get_is_pass_by_value") else getattr(t, "is_pass_by_value", False)
+            if by_value:
+                return f"{name}: per-(token, KV head) scales are a device tensor, not pass-by-value"
+        return None
     for name, t in (("descale_k", descale_k), ("descale_v", descale_v)):
         if t is None:
+            if nvfp4:
+                return f"{name} is required with FP4_E2M1 K / V (the per-tensor global scale; 1.0 allowed)"
             continue
-        if not all(int(d) == 1 for d in t.get_dim()):
+        if tuple(int(d) for d in t.get_dim()) != (1, 1, 1, 1):
             return f"{name}: only per-tensor (1, 1, 1, 1) scales are supported; got dims {tuple(t.get_dim())}"
         if not _host_fp32_scalar(t):
             return f"{name} must be a pass-by-value FLOAT (1, 1, 1, 1) scalar"
+    if not nvfp4:
+        return None
+    for name, t, kv in (("block_descale_k", block_descale_k, k), ("block_descale_v", block_descale_v, v)):
+        if t is None:
+            return f"{name} is required with FP4_E2M1 K / V (FP8_E4M3, one scale per {_NVFP4_BLOCK} elements along D)"
+        if t.get_data_type() != cudnn.data_type.FP8_E4M3:
+            return f"{name} must be FP8_E4M3; got {t.get_data_type()}"
+        kv_dim = tuple(int(d) for d in kv.get_dim())
+        if kv_dim[-1] % _NVFP4_BLOCK:
+            return f"{name}: FP4_E2M1 head dim must be a multiple of {_NVFP4_BLOCK}; got {kv_dim[-1]}"
+        want = kv_dim[:-1] + (kv_dim[-1] // _NVFP4_BLOCK,)
+        got = tuple(int(d) for d in t.get_dim())
+        if got != want:
+            return f"{name}: dims must be the {'K' if kv is k else 'V'} dims with D -> D / {_NVFP4_BLOCK} = {want}; got {got}"
+        # The kernel reads each token's D / 16 scales as one contiguous row; a strided view would read padding.
+        if int(t.get_stride()[-1]) != 1:
+            return f"{name}: the D / {_NVFP4_BLOCK} scale axis must be contiguous (inner stride 1); got stride {tuple(t.get_stride())}"
+    if block_descale_v_layout not in (None,) + _BLOCK_DESCALE_LAYOUTS:
+        return f"block_descale_v_layout must be one of {_BLOCK_DESCALE_LAYOUTS}; got {block_descale_v_layout!r}"
+    if block_descale_v_layout == "token_swizzle_4" and (page_size <= 0 or page_size % 4):
+        return f"block_descale_v_layout='token_swizzle_4' needs a paged K / V cache with page size % 4 == 0; got page size {page_size or None}"
     return None
 
 
@@ -1328,9 +1439,24 @@ def read_runtime_scale(pack, index: int, name: str = "attn_scale") -> float:
     kind, _ = pack.observed_device(index)
     if not ptr or kind not in (-1, 1) or 0 <= pack.observed_bytes(index) < 4:
         raise ValueError(f"cudnn.sdpa: {name} must be bound as a host FP32 scalar (pass-by-value)")
-    value = ctypes.c_float.from_address(ptr).value
-    if not math.isfinite(value) or (name != "attn_scale" and not value > 0):
-        raise ValueError(f"cudnn.sdpa: {name} must be {'finite' if name == 'attn_scale' else 'positive and finite'}; got {value}")
+    return _checked_runtime_scalar(ctypes.c_float.from_address(ptr).value, name)
+
+
+_LOG2E_F32 = ctypes.c_float(math.log2(math.e)).value
+
+
+def attn_scale_in_range(value: float) -> bool:
+    """Whether ``attn_scale`` and the FP32 exponent multiplier ``attn_scale * log2(e)`` the kernels fold are both finite."""
+    scale = ctypes.c_float(value).value
+    return math.isfinite(scale) and math.isfinite(ctypes.c_float(scale * _LOG2E_F32).value)
+
+
+def _checked_runtime_scalar(value: float, name: str) -> float:
+    if name == "attn_scale":
+        if not attn_scale_in_range(value):
+            raise ValueError(f"cudnn.sdpa: attn_scale must keep attn_scale * log2(e) finite in FP32; got {value}")
+    elif not (math.isfinite(value) and value > 0):
+        raise ValueError(f"cudnn.sdpa: {name} must be positive and finite; got {value}")
     return value
 
 
@@ -1579,9 +1705,7 @@ def read_runtime_scale_buffer(buf, name: str = "attn_scale") -> float:
         raise ValueError(f"cudnn.sdpa: {name} must be bound as a host FP32 scalar (pass-by-value); got a device buffer")
     else:
         value = float(buf.reshape(-1)[0]) if hasattr(buf, "reshape") else float(buf)
-    if not math.isfinite(value) or (name != "attn_scale" and not value > 0):
-        raise ValueError(f"cudnn.sdpa: {name} must be {'finite' if name == 'attn_scale' else 'positive and finite'}; got {value}")
-    return value
+    return _checked_runtime_scalar(value, name)
 
 
 def resolve_variant_pack(variant_pack: dict, binding: SdpaBinding) -> dict:

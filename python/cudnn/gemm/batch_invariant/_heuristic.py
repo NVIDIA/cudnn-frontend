@@ -19,7 +19,9 @@ from ._knobs import Knobs
 class Part:
     """A part's nominal numbers. ``family`` is the compute capability's family (sm_107 / sm_100 / sm_103); ``capacity`` the
     co-resident cluster count per cluster size at the nominal SM count (the driver's GPC-aware occupancy); the rates are per
-    SM per cycle, dense bf16 for the MMA; ``l2_bytes`` the L2 size."""
+    SM per cycle, dense bf16 for the MMA; ``l2_bytes`` the L2 size; ``cta_stream_bytes_per_clk`` the most weight bytes per
+    cycle one CTA streams from HBM at bf16 decode, None where unmeasured (that part keeps the general decode placement);
+    ``decode_b_prefetch_tiles`` the weight k-tiles a bf16 decode CTA prefetches into L2 after its PDL wait (with an early release), 0 where unmeasured."""
 
     family: str
     sm_count: int
@@ -28,6 +30,8 @@ class Part:
     load_bytes_per_clk: float = 64.0
     hbm_bytes_per_clk: float = 32.0
     l2_bytes: float = 112 * 2**20
+    cta_stream_bytes_per_clk: Optional[float] = None
+    decode_b_prefetch_tiles: int = 0
 
 
 _SM107_CAPACITY = ((1, 204), (2, 102), (4, 42), (8, 20))
@@ -35,8 +39,8 @@ _B200_CAPACITY = ((1, 148), (2, 74), (4, 33), (8, 15))
 
 PART_TABLE: Dict[str, Part] = {
     "sm_107": Part("sm_107", 204, _SM107_CAPACITY, hbm_bytes_per_clk=32.0),
-    "sm_100": Part("sm_100", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20),
-    "sm_103": Part("sm_103", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20),
+    "sm_100": Part("sm_100", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20, cta_stream_bytes_per_clk=36.0, decode_b_prefetch_tiles=4),
+    "sm_103": Part("sm_103", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20, cta_stream_bytes_per_clk=36.0, decode_b_prefetch_tiles=4),
 }
 
 CONSTANTS: Dict[str, float] = dict(
@@ -148,8 +152,10 @@ def estimate_cycles(
     sms: int,
     cap: dict[int, int],
     l2: int,
+    split_partials: bool = False,
 ) -> float:
-    """Estimate SM cycles for the mainloop, memory traffic and the output fold."""
+    """Estimate SM cycles for the mainloop, memory traffic and the output fold. ``split_partials`` charges the workspace
+    split for its fp32 partials instead of the output; the placements calibrated without it keep it off."""
     p = CONSTANTS
     out_bytes = 2  # Match the placement policy for both BF16 and FP16/FP32 outputs.
     tm, tn = k.mma_tiler_mn
@@ -214,6 +220,10 @@ def estimate_cycles(
             + p["step_floor"]
         )
     body = waves * ksteps * step
+    if in_fmt == "bf16" and M <= DECODE_M and part.cta_stream_bytes_per_clk:
+        # one CTA streams its weight panel from HBM at most this fast, so a decode grid that leaves SMs idle streams slower
+        # than the part: the narrowest tile that still fits one wave puts the most CTAs on the weight
+        body = max(body, waves * ksteps * b_bytes / part.cta_stream_bytes_per_clk)
     active = ctas_m * n_tiles * items * k.cluster_k
     l2_total = active * ksteps * (a_bytes + b_bytes) / (part.load_bytes_per_clk * sms * p["l2_frac"])
     body = max(body, l2_total)
@@ -239,6 +249,8 @@ def estimate_cycles(
         p["l2_resident"] * l2,
         ea,
     )
+    if ws and split_partials:
+        hbm_bytes += M * N * (chunks * 4.0 - out_bytes)
     unique = (pm * K * ea + K * pn * eb) + pm * pn * out_bytes
     bw = part.hbm_bytes_per_clk * sms
     # the operands' own bytes bound the launch from below (overlapped with the body). The bytes the tile order fetches

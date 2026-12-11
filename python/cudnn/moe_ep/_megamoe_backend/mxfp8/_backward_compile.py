@@ -34,7 +34,7 @@ class PreparedMxfp8BackwardKernel:
     launch_cluster_count: int
     workspace_requirements: WorkspaceRequirements
     pool_token_capacity: int
-    pre_reduced_activation_offset: int
+    pre_reduced_activation_offset: int | None
     pre_reduced_activation_bytes_per_token: int
     pre_reduced_activation_sf_offset: int | None
     pre_reduced_activation_sf_bytes_per_token: int
@@ -93,7 +93,7 @@ def _dgrad_selector_kwargs(
     ds3 = config.dgrad_optimization == "ds3_ep4_pattern"
     return {
         "schedule_mode": "grouped" if config.dgrad_optimization == "baseline" else "phase_interleave",
-        "input_dedup_mode": "rank" if ds3 else "off",
+        "input_dedup_mode": config.input_dedup_mode,
         "token_in_async_flags": ds3,
     }
 
@@ -163,6 +163,8 @@ def _validate_resolved_dgrad_profile(
 
     profiles = _BLACKWELL_RESOLVED_DGRAD_PROFILES if kernel_architecture is BLACKWELL_SM100 else _RESOLVED_DGRAD_PROFILES
     expected = profiles[config.dgrad_optimization]
+    if kernel_architecture is not BLACKWELL_SM100:
+        expected = {**expected, "input_dedup_mode": config.input_dedup_mode}
     resolved_dgrad = kernel.resolved_dgrad_config
     actual = {name: resolved_dgrad[name] for name in expected}
     if actual != expected:
@@ -237,6 +239,10 @@ def prepare_backward_kernel(
         raise NotImplementedError(
             "MoeEp training backward dgrad_optimization='ds3_ep4_pattern' is qualified on " f"{kernel_architecture.name} only for the DS3 EP4 workload: {error}"
         ) from error
+    for name in ("token_back_mode", "input_dedup_mode"):
+        actual, expected = getattr(kernel, name), getattr(config, name)
+        if actual != expected:
+            raise RuntimeError(f"MegaMoE backward {name} resolved to {actual!r}, expected {expected!r}")
     _validate_resolved_dgrad_profile(config, kernel, kernel_architecture)
     local_bytes, shared_bytes = kernel.get_workspace_sizes()
     local_zero, shared_zero = kernel.require_zero_workspace_leading_bytes
@@ -279,18 +285,13 @@ def prepare_backward_kernel(
         backward_aux_data_bytes=aux_data_bytes,
         backward_aux_scale_bytes=aux_scale_bytes,
     )
-    pre_reduced_offset, pre_reduced_bytes_per_token = _pre_reduced_workspace_metadata(
-        device_workspace,
-        config,
-        shared_bytes,
-    )
-    if pre_reduced_offset is None or pre_reduced_bytes_per_token <= 0:
-        raise RuntimeError("MegaMoE MXFP8 backward requires standalone pre-reduced activation")
-    pre_reduced_sf_offset, pre_reduced_sf_bytes_per_token = _pre_reduced_sf_workspace_metadata(
-        device_workspace,
-        config,
-        shared_bytes,
-    )
+    pre_reduced_offset, pre_reduced_bytes_per_token = None, 0
+    pre_reduced_sf_offset, pre_reduced_sf_bytes_per_token = None, 0
+    if config.token_back_mode is not None:
+        pre_reduced_offset, pre_reduced_bytes_per_token = _pre_reduced_workspace_metadata(device_workspace, config, shared_bytes)
+        if pre_reduced_offset is None or pre_reduced_bytes_per_token <= 0:
+            raise RuntimeError("MegaMoE MXFP8 backward requires standalone pre-reduced activation")
+        pre_reduced_sf_offset, pre_reduced_sf_bytes_per_token = _pre_reduced_sf_workspace_metadata(device_workspace, config, shared_bytes)
     return PreparedMxfp8BackwardKernel(
         config=config,
         device=torch.device(device),

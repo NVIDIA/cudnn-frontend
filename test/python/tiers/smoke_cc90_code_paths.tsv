@@ -16,6 +16,8 @@ sdpa/frost/test_sdpa_fwd_d128_sm90.py::test_d128_persistent_is_bitwise_ov[pa-rin
 sdpa/frost/test_sdpa_fwd_d128_sm90.py::test_d128_paired_walk_is_bitwise_ov[pairs-t10-grid1]	d128 multi_q | d128 paired walk scheduler
 sdpa/frost/test_sdpa_fwd_d128_sm90.py::test_d128_natural_stride_is_bitwise_ov[t1-tl-mha-grid3]	d128 multi_q | d128 natural stride scheduler
 sdpa/frost/test_sdpa_fwd_d128_sm90.py::test_d128_claim_counter_is_bitwise_ov[pc1-t8-br-gqa-grid1]	d128 multi_q | d128 claim counter scheduler
+sdpa/frost/test_sdpa_fwd_d192x128_sm90.py::test_d192x128_graph_api[causal-bf16]	d192x128 multi_q | d192/v128 graph causal bf16
+sdpa/frost/test_sdpa_fwd_d192x128_sm90.py::test_d192x128_direct_matches_the_reference[causal-fp16]	d192x128 multi_q | d192/v128 direct causal fp16
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_native_graph[full-fp16-dims0]	f16 three_wg | three_wg 128/128 unmasked
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_native_graph[causal-bf16-dims1]	f16 three_wg | three_wg 256/256 causal
 sdpa/frost/test_sdpa_fwd_native_heads_sm90.py::test_native_graph[swa-fp16-dims2]	f16 three_wg | three_wg 192/128 SWA

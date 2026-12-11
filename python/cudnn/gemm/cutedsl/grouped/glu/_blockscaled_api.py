@@ -148,6 +148,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
+        producer_is_pdl_primary: bool = False,
     ):
         """Initialize the GroupedGemmGluSm100 API.
 
@@ -189,7 +190,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             ``4.0`` enables an exact sigmoid-reuse specialization.
         :param b_major: Major dimension for B tensor, one of "k" or "n"
         :param use_dynamic_sched: Enable dynamic tile scheduling for load balancing
-        :param streaming_signal_capacity, device_layout, use_pdl, launch_pdl_dependents_at_entry, compact_sfa_sf_warp:
+        :param streaming_signal_capacity, device_layout, use_pdl, launch_pdl_dependents_at_entry, compact_sfa_sf_warp, producer_is_pdl_primary:
             the streaming input options of the SM100 kernel and its SM107 (Rubin) twin (dense weights,
             ``use_dynamic_sched``; compact SFA rows: MXFP8, and on SM107 also NVFP4); see
             docs/operations/moe/streaming_signal_contract.md (sections 4a and 4c). With ``streaming_signal_capacity``
@@ -313,6 +314,7 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
             compact_sfa_sf_warp=compact_sfa_sf_warp,
+            producer_is_pdl_primary=producer_is_pdl_primary,
         )
         if self._is_rubin_kernel:
             reject_rubin_streaming_options(self.streaming_options, "glu")

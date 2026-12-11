@@ -175,6 +175,9 @@ class ThdLaunchSpec:
     build with immutable declared geometry."""
 
     __slots__ = (
+        "pointer_split",
+        "nvfp4_kv",
+        "kv_scale_th",
         "fn",
         "owner",
         "order",
@@ -223,20 +226,23 @@ class ThdLaunchSpec:
         "neg_inf",
         "device_index",
         "origin_specs",
+        "has_key_mask",
+        "key_mask_s_kv",
     )
 
 
 # The host slot vocabulary the prepared launch binds: constants written once at build, and slots the native THD binder writes per call.
 _FILLED_AT_BUILD = frozenset(
-    "q_strides o_strides k_strides v_strides lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units seq_q_lens_addr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
+    "q_strides o_strides k_strides v_strides lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units n_splits split_rows split_sm_count seq_q_lens_addr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
     # The bias / kv_mask slots of the sm107 f16 d128-file host (dense-only arms; a THD plan never requests them).
-    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale".split()
+    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale "
+    "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides".split()
 )
 _FILLED_PER_CALL = frozenset(
     "q_ptr k_ptr v_ptr o_ptr lse_ptr sinks_ptr meta_ptr o_desc_ptr problem_size k_strides v_strides lse_ext n_pages thd_q_lens_ptr thd_kv_lens_ptr "
-    "block_table_ptr block_table_v_ptr table_strides table_v_strides gate_ptr gate_strides stream".split()
+    "block_table_ptr block_table_v_ptr table_strides table_v_strides gate_ptr gate_strides key_mask_ptr key_mask_strides stream".split()
 )
 
 
@@ -322,6 +328,11 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     s.paged_v_hnd = _declared_paged_hnd(api, which_v=True) if s.paged else False
     s.decl = dict(q=plan.q, k=plan.k, v=plan.v, o=plan.o)  # (h, d, token_stride, head_stride, elem_stride, row_span)
     s.expect = {n: str(getattr(api, f"{n}_desc").dtype).split(".")[-1] for n in ("q", "k", "v", "o")}
+    # K / V side scales (NVFP4 block scales, per-key FP32 scales): bound per call (KvBlockScales), paged K / V only.
+    s.nvfp4_kv = bool(getattr(api, "_nvfp4_kv", False))
+    s.kv_scale_th = bool(getattr(api, "kv_scale_th", False))
+    if s.nvfp4_kv:  # packed e2m1 K / V bind as their bytes (two values each)
+        s.expect["k"] = s.expect["v"] = "uint8"
     # The kernel's epilogue gate on a THD plan (the f16/bf16 d256 prefill is the only THD body with the gate seams; it
     # maps G through the same packed [1, T, H, D] form as Q / O): G is a PER-CALL operand the native binder validates and
     # binds like Q / O -- the template keeps gate_ptr / gate_strides at None and the binder fills them from the gate's
@@ -352,11 +363,17 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     s.n_q_lens, s.n_kv_lens, s.lens_form = int(plan.n_q_lens), int(plan.n_kv_lens), int(plan.lens_form)
     s.off_o_desc, s.scratch_bytes = int(plan.off_o_desc), int(plan.scratch_bytes)
     s.split_workspace = getattr(plan, "split_workspace", None)
+    # A pointer host's split (the SM120 general tile) reserves no per-sequence tensor maps ahead of its partials.
+    s.pointer_split = s.split_workspace is not None and bool(getattr(plan, "pointer_split", False))
     # The batch-invariant D256 prefill binds its merged-O scratch (at this workspace offset) in o_partial_ptr; -1 = none.
     s.bi_om_offset = int(getattr(plan, "bi_om_offset", -1))
     s.bi_om_lock_words = int(getattr(plan, "bi_om_lock_words", 0))
     s.neg_inf = _buffers.init_word("fp32", float("-inf"))
     s.device_index = int(api.q_desc.device.index or 0)
+    # The batch-invariant class's per-row key mask: a per-call operand (thd_key_mask_role) in its padded (B, 1, S_q_max, W)
+    # form; its words cover the declared S_kv, or the bound table's capacity when paged.
+    s.has_key_mask = getattr(api, "key_mask_desc", None) is not None
+    s.key_mask_s_kv = int(api.k_desc.shape[2])
     scale = float(api.scale_softmax if scale_softmax is None else scale_softmax)
 
     t: List[Any] = [None] * len(order)
@@ -382,8 +399,15 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     put("scale_softmax", scale)  # SM90 retains natural units, including literal zero.
     # FP8 K/V descale_v: the O multiplier, written per call by the native binder (1.0 placeholder).
     put("o_scale", 1.0 if getattr(api, "o_scale", False) else None)
+    for name in ("sf_k_ptr", "sf_v_ptr", "sf_k_strides", "sf_v_strides"):  # NVFP4 K/V block scales: bound per call
+        put(name, None)
     put("thd_max_sq", int(api.s_q_max))
     put("n_thd_units", int(plan.units))
+    # 0: the kernel chooses the count on the device within the partial budget (split_rows); otherwise the plan's count.
+    device_split = getattr(api, "split_kv_runtime", False) and isinstance(s.split_workspace, ThdDeviceSplitWorkspace)
+    put("n_splits", 0 if device_split else int(api.split_kv))
+    put("split_rows", int(s.split_workspace.rows) if device_split else 0)
+    put("split_sm_count", int(api._device_sm_count_for_split()) if device_split else 0)
     put("ragged_q_addr", 0)
     put("ragged_q_div", 1)
     put("seq_q_lens_addr", 0)
@@ -408,6 +432,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     put("kv_mask_ptr", None)
     put("kv_mask_batch_stride", 0)
     put("inv_scale_softmax", 1.0)
+    put("key_mask_ptr", None)  # a key-mask plan's binder fills both per call (s.has_key_mask)
+    put("key_mask_strides", (0, 0))
     split_slots = {"lse_partial_ptr", "partial_o_strides"} if s.split_workspace is not None else set()
     unfilled = sorted(set(order) - _FILLED_AT_BUILD - _FILLED_PER_CALL - _quant_slots(s.quant) - split_slots)
     if unfilled:
@@ -423,6 +449,9 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
             "cudnn.sdpa: the prepared THD binder of this build has no epilogue-gate role (the pybind extension predates the THD gate "
             "descriptor); rebuild the extension, or run the gate as its own stage"
         )
+    if s.has_key_mask and not getattr(_pybind_module._SdpaThdBinder, "supports_key_mask_thd", False):
+        # The binder of an older extension has no key-mask role: the plan would launch with a null mask pointer.
+        raise NotImplementedError("cudnn.sdpa: a THD key_mask requires rebuilding the native extension (its THD binder has no key_mask role)")
     if s.wave_policy is not None and not getattr(_pybind_module._SdpaThdBinder, "supports_initial_waves", False):
         raise NotImplementedError("cudnn.sdpa: this prepared THD launch requires runtime initial-wave binding; rebuild the extension")
     if s.wave_geometry is not None and not getattr(_pybind_module._SdpaThdBinder, "supports_initial_wave_geometry", False):
@@ -515,12 +544,21 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
         and not getattr(_pybind_module._SdpaThdBinder, "supports_nonpaged_d64_packed_split", False)
     ):
         raise NotImplementedError("nonpaged D64 THD split requires rebuilding the native extension")
-    if s.split_workspace is not None and s.cga_tile_m == 64 and not getattr(_pybind_module._SdpaThdBinder, "supports_sm90_paged_packed_split", False):
+    if s.pointer_split and not getattr(_pybind_module._SdpaThdBinder, "supports_pointer_paged_packed_split", False):
+        raise NotImplementedError("SM120 paged THD split requires rebuilding the native extension")
+    if (
+        s.split_workspace is not None
+        and s.cga_tile_m == 64
+        and not s.pointer_split
+        and not getattr(_pybind_module._SdpaThdBinder, "supports_sm90_paged_packed_split", False)
+    ):
         raise NotImplementedError("SM90 paged THD split requires rebuilding the native extension")
     if s.quant is not None and s.paged and not getattr(_pybind_module._SdpaThdBinder, "supports_paged_fp8_physical_origins", False):
         raise NotImplementedError("paged FP8 THD requires rebuilding the native extension")
     if s.bi_om_offset >= 0 and not getattr(_pybind_module._SdpaThdBinder, "supports_bi_om_locks", False):
         raise NotImplementedError("this extension's native THD binder does not reset the merged-O scratch's slot locks")
+    if (s.nvfp4_kv or s.kv_scale_th) and not getattr(_pybind_module._SdpaThdBinder, "supports_kv_side_scales", False):
+        raise NotImplementedError("THD K / V side scales (NVFP4 block scales, per-key scales) require rebuilding the native extension")
     _require_s_scale_roles(s.quant, _pybind_module._SdpaThdBinder)
     s.native = _pybind_module._SdpaThdBinder(s)
     return s
@@ -533,14 +571,34 @@ class ThdSplitWorkspace(NamedTuple):
     off_lse: int
 
 
-def thd_split_workspace(base_bytes: int, splits: int, capacity: int, heads: int, d_v: int, stats_slabs: int = 1):
-    """Fixed caller-owned partial regions shared by graph and standalone plans; ``stats_slabs`` Stats planes per split."""
-    if capacity <= 0 or capacity > _I32_MAX or splits <= 1:
+# The largest THD split count a device-chosen plan can take (the grid envelope and the count rule's cap).
+DEVICE_SPLIT_MAX = 16
+
+
+class ThdDeviceSplitWorkspace(NamedTuple):
+    """A device-chosen split count: ``splits`` is its maximum and ``rows`` the partial token budget it stays within."""
+
+    splits: int
+    capacity: int
+    off_o: int
+    off_lse: int
+    rows: int
+
+
+def thd_split_workspace(base_bytes: int, splits: int, capacity: int, heads: int, d_v: int, stats_slabs: int = 1, rows: Optional[int] = None):
+    """Fixed caller-owned partial regions shared by graph and standalone plans; ``stats_slabs`` Stats planes per split.
+
+    ``rows``: a device-chosen count's partial token budget (``splits`` is then its maximum); the regions hold ``rows`` tokens
+    and one count word follows the partial Stats."""
+    if capacity <= 0 or capacity > _I32_MAX or splits <= 1 or (rows is not None and not 0 < rows <= _I32_MAX):
         raise ValueError("packed split requires positive Int32 capacity and split_kv > 1")
+    tokens = splits * capacity if rows is None else rows
     off_o = (base_bytes + 255) // 256 * 256
-    off_lse = off_o + splits * capacity * heads * d_v * 4
-    scratch_bytes = (off_lse + stats_slabs * splits * capacity * heads * 4 + 255) // 256 * 256
-    return ThdSplitWorkspace(splits, capacity, off_o, off_lse), scratch_bytes
+    off_lse = off_o + tokens * heads * d_v * 4
+    scratch_bytes = (off_lse + stats_slabs * tokens * heads * 4 + (0 if rows is None else 16) + 255) // 256 * 256
+    if rows is None:
+        return ThdSplitWorkspace(splits, capacity, off_o, off_lse), scratch_bytes
+    return ThdDeviceSplitWorkspace(splits, capacity, off_o, off_lse, rows), scratch_bytes
 
 
 _NATIVE_THD_ROLES = ("q", "k", "v", "o", "q_lens", "kv_lens", "lse", "sinks", "block_table", "block_table_v", "score_max", "score_sum_exp")
@@ -562,7 +620,7 @@ def _native_pack_from_facts(facts, roles=_NATIVE_THD_ROLES):
     return _pybind_module._native_pack_from_facts(facts, roles, _buffers.DTYPES, _buffers.DTYPE_ITEMSIZE)
 
 
-def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, lse_bhs_geometry=None, gate=None, scores=(None, None)):
+def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, lse_bhs_geometry=None, gate=None, scores=(None, None), key_mask=None):
     """Standalone observation, shared native validation/launch with graph.execute.
 
     Each invocation owns its pack and frame. Frameworks without the DLPack
@@ -573,6 +631,8 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
     ungated plan or a missing one on a gated plan.
     ``scores`` (appended): ``(score_max, score_sum_exp)``. ``buffers`` keeps the ten-role prefix followed by the quant /
     origin suffix, so a caller that has no score outputs is unchanged; the score slots are spliced in after the prefix here.
+    ``key_mask`` (appended): the padded ``(B, 1, S_q_max, W)`` keep words of a key-mask plan (``spec.has_key_mask``),
+    checked by :func:`thd_key_mask_role`; the binder refuses a mask on a plan without one and a missing one on a plan with one.
     """
     from cudnn import _pybind_module
 
@@ -603,9 +663,12 @@ def execute_native_thd_tensors(spec, buffers, workspace_ptr, stream, scale, *, l
                 # Standalone BHS and packed TH1 can have identical shapes at S=1.
                 # Disambiguate metadata using the declaration, without a tensor view.
                 _set_native_fact(pack, index, lse._replace(shape=(*lse.shape, 1), strides=(*lse.strides, 1)))
+    extra = {}
+    if key_mask is not None:
+        extra["key_mask"] = thd_key_mask_role(spec, facts_of_tensor(key_mask), facts_of_tensor(buffers[8]) if spec.paged else None)
     if gate_index >= 0:
-        return spec.native.execute(pack, tuple(range(len(roles))), workspace_ptr, stream, scale, gate_index)
-    return spec.native.execute(pack, tuple(range(len(roles))), workspace_ptr, stream, scale)
+        return spec.native.execute(pack, tuple(range(len(roles))), workspace_ptr, stream, scale, gate_index, **extra)
+    return spec.native.execute(pack, tuple(range(len(roles))), workspace_ptr, stream, scale, **extra)
 
 
 @lru_cache(maxsize=256)
@@ -645,18 +708,90 @@ class KvDescale:
         return scale, (None if iv is None else read_runtime_scale(pack, iv, "descale_v"))
 
 
+class KvBlockScales:
+    """K / V side scales bound per call: NVFP4's E4M3 block scales, or (``per_key``) the FP32 per-(token, KV head)
+    scales of FP8 K / V. Holds the graph-declared geometry (fixed at plan time) and, per call, the bound addresses, as
+    ``(sf_k_ptr, sf_k_strides, sf_v_ptr, sf_v_strides)`` for the native dense binder. Strides are the kernel's
+    (batch-or-page, seq-or-row, head) elements; the last axis is unit-stride or extent 1 (checked by the engine row)."""
+
+    __slots__ = ("_uids", "_index", "_strides", "_spans", "_names")
+
+    def __init__(self, sf_k, sf_v, per_key: bool = False):
+        self._uids = (sf_k.get_uid(), sf_v.get_uid())
+        self._names = ("descale_k", "descale_v") if per_key else ("block_descale_k", "block_descale_v")
+        itemsize = 4 if per_key else 1
+        self._strides, self._spans = [], []
+        for t in (sf_k, sf_v):
+            dims, st = [int(d) for d in t.get_dim()], [int(x) for x in t.get_stride()]
+            self._strides.append((st[0], st[2], st[1]))
+            self._spans.append(itemsize * (1 + sum((d - 1) * x for d, x in zip(dims, st))))
+        self._index = None
+
+    def prepare(self, index_of) -> None:
+        self._index = tuple(index_of(u) for u in self._uids)
+
+    def read(self, pack) -> tuple:
+        out = []
+        for name, i, strides, span in zip(self._names, self._index, self._strides, self._spans):
+            ptr = pack.native.pointer(i)
+            kind, _ = pack.observed_device(i)
+            if not ptr or kind == 1:
+                raise ValueError(f"cudnn.sdpa: {name} must be a device buffer")
+            have = pack.observed_bytes(i)
+            if 0 <= have < span:
+                raise ValueError(f"cudnn.sdpa: {name} spans {have} bytes; its declared geometry needs {span}")
+            out += [ptr, strides]
+        return tuple(out)
+
+
+def thd_key_mask_role(spec: ThdLaunchSpec, mask: Optional[BufferFacts], table: Optional[BufferFacts]):
+    """A THD plan's per-row key mask as ``(ptr, (batch, row) element strides)`` for the native THD binder. The mask keeps
+    its padded per-request form while Q / O are packed, so it is checked like the dense one against the declared
+    ``(B, S_q_max)``; its words cover the bound K table's capacity in keys (paged), else the declared S_kv."""
+    s_kv = spec.key_mask_s_kv
+    if table is not None:
+        (_, max_pages), _ = _paged_table_layout(tuple(int(x) for x in table.shape), tuple(int(x) for x in table.strides))
+        s_kv = max_pages * spec.page_size
+    return _key_mask_role(spec, {"key_mask": mask}, spec.b, spec.s_q_max, s_kv)
+
+
+class ThdKeyMask:
+    """A THD plan's key mask bound per call: the mask's (and, paged, the K table's) facts read from the pack in one
+    crossing and checked by :func:`thd_key_mask_role`."""
+
+    __slots__ = ("_uids", "_index")
+
+    def __init__(self, binding, paged: bool):
+        self._uids = (binding.key_mask.get_uid(),) + ((binding.paged_k_table.get_uid(),) if paged else ())
+        self._index = None
+
+    def prepare(self, index_of) -> None:
+        self._index = [index_of(u) for u in self._uids]
+
+    def read(self, spec: ThdLaunchSpec, pack) -> tuple:
+        facts = facts_of_roles(pack, self._index)
+        return thd_key_mask_role(spec, facts[0], facts[1] if len(facts) > 1 else None)
+
+
 class PreparedThdLaunch:
     """The graph plan's THD f16 launch: the spec plus this graph's operand uids."""
 
-    def __init__(self, spec: ThdLaunchSpec, binding, *, stats_stride_override=False, runtime_scale=None, kv_descale=None):
+    def __init__(self, spec: ThdLaunchSpec, binding, *, stats_stride_override=False, runtime_scale=None, kv_descale=None, kv_block_scales=None):
         # runtime_scale: the adapter's conversion of a runtime attn_scale (read from the pack at every execute) to the
         # kernel's scale argument; None for a plan with a static scale.  kv_descale: a KvDescale (never with runtime_scale).
+        # kv_block_scales: a KvBlockScales, exactly when the spec takes K / V side scales.
         if runtime_scale is not None and kv_descale is not None:
             raise NotImplementedError("cudnn.sdpa: FP8 K / V descales need a static attn_scale")
+        nvfp4, per_key = bool(getattr(spec, "nvfp4_kv", False)), bool(getattr(spec, "kv_scale_th", False))
+        if (kv_block_scales is not None) != (nvfp4 or per_key) or (nvfp4 and kv_descale is None):
+            raise NotImplementedError("cudnn.sdpa: this THD launch's K / V scales are not bound by the plan")
+        self._kv_block_scales = kv_block_scales
         self._runtime_scale = runtime_scale
         self._kv_descale = kv_descale
         self._scale_uid = binding.attn_scale.get_uid() if runtime_scale is not None else None
         self._scale_index = None
+        # The batch-invariant class's per-row key mask: a per-call operand, so the ordered native lane is off for it.
+        self._key_mask = ThdKeyMask(binding, spec.paged) if getattr(spec, "has_key_mask", False) else None
         if stats_stride_override and spec.has_lse and spec.lse_head_major and not spec.lse_padded and spec.quant is None:
             # Keep the standalone adapter's declared-stride contract immutable.
             # Only override-enabled graph plans bind an effective HN stride.
@@ -721,21 +856,31 @@ class PreparedThdLaunch:
             self._scale_index = index_of(self._scale_uid)
         if self._kv_descale is not None:
             self._kv_descale.prepare(index_of)
+        if self._kv_block_scales is not None:
+            self._kv_block_scales.prepare(index_of)
+        if self._key_mask is not None:
+            self._key_mask.prepare(index_of)
 
     @property
     def reads_runtime_scale(self) -> bool:
-        """Whether execute reads a runtime scalar (attn_scale, K / V descales) from the pack (the plan then skips the ordered native lane)."""
-        return self._runtime_scale is not None or self._kv_descale is not None
+        """Whether execute reads a per-call operand outside the native roles (attn_scale, K / V descales and scales, the key
+        mask) from the pack (the plan then skips the ordered native lane)."""
+        return self._runtime_scale is not None or self._kv_descale is not None or self._kv_block_scales is not None or self._key_mask is not None
 
     def execute(self, pack, workspace_ptr: int, stream, stream_int: int) -> None:
         if self._native_indices is None:
             self._prepare_indices(pack.index_of)
-        if self._kv_descale is not None:
-            scale, o_scale = self._kv_descale.read(pack)
-            self.spec.native.execute(pack.native, self._native_indices, workspace_ptr, stream, scale, o_scale=o_scale)
+        extra = {} if self._key_mask is None else {"key_mask": self._key_mask.read(self.spec, pack)}
+        if self._kv_descale is not None or self._kv_block_scales is not None:
+            scale = o_scale = None
+            if self._kv_descale is not None:
+                scale, o_scale = self._kv_descale.read(pack)
+            if self._kv_block_scales is not None:
+                extra["kv_block_scales"] = self._kv_block_scales.read(pack)
+            self.spec.native.execute(pack.native, self._native_indices, workspace_ptr, stream, scale, o_scale=o_scale, **extra)
             return
         scale = None if self._runtime_scale is None else self._runtime_scale(read_runtime_scale(pack, self._scale_index))
-        self.spec.native.execute(pack.native, self._native_indices, workspace_ptr, stream, scale)
+        self.spec.native.execute(pack.native, self._native_indices, workspace_ptr, stream, scale, **extra)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -748,7 +893,8 @@ _FILLED_AT_BUILD_DENSE = frozenset(
     "lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units seq_q_lens_addr thd_q_lens_ptr thd_kv_lens_ptr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
-    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale key_mask_ptr key_mask_strides".split()
+    "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale key_mask_ptr key_mask_strides "
+    "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides".split()
 )
 _FILLED_PER_CALL_DENSE = frozenset(
     "q_ptr k_ptr v_ptr o_ptr q_strides k_strides v_strides o_strides lse_ptr lse_strides sinks_ptr meta_ptr o_desc_ptr problem_size seq_q_lens_addr "
@@ -891,6 +1037,10 @@ class DenseLaunchSpec:
         "combine_q_lens",
         # The batch-invariant fixup ends its frame with the FP8 V descale (o_scale, or None); the native binder appends it per call.
         "combine_o_scale",
+        # NVFP4 K/V: K / V bind as packed bytes and the block scales arrive per call (KvBlockScales).
+        "nvfp4_kv",
+        # Per-(token, KV head) FP32 K / V scales over FP8 K / V: bound per call through the block-scale slots (KvBlockScales).
+        "kv_scale_th",
         "ragged_q_lens",
         "tile_n",
         "kv_tail_native",
@@ -1000,6 +1150,10 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     s.bi_om_bytes = int(getattr(api, "_bi_om_bytes", lambda: 0)())
     s.bi_om_lock_words = int(getattr(api, "_bi_om_lock_words", lambda: 0)())
     s.expect = {n: str(getattr(api, f"{n}_desc").dtype).split(".")[-1] for n in ("q", "k", "v", "o")}
+    s.nvfp4_kv = bool(getattr(api, "_nvfp4_kv", False))
+    s.kv_scale_th = bool(getattr(api, "kv_scale_th", False))
+    if s.nvfp4_kv:  # packed e2m1 K / V bind as their bytes (two values each)
+        s.expect["k"] = s.expect["v"] = "uint8"
     if s.split > 1:  # the main kernel writes the split-major partial slabs, in the partial dtype
         s.expect["o"] = str(api._partial_torch_dtype()).split(".")[-1]
     if s.quant is not None and s.quant.block_output is not None and s.quant.block_output.pack == 2:
@@ -1104,6 +1258,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
                 # The fold follows the class's fused walk: SM90 descending, the SM100 class ascending.
                 ascending=type(api).__name__ != "SdpaFwdDslSm90",
                 has_o_scale=bool(getattr(api, "o_scale", False)),
+                # The plan's programmatic-dependent-launch form reaches the fixup as it reaches the combine.
+                use_pdl=bool(getattr(api, "use_pdl", False)),
             )
             s.combine_o_scale = True  # the fixup frame ends with o_scale (None unless compiled in)
             fn = positional_entry(owner)
@@ -1190,6 +1346,8 @@ def build_dense_spec(api, *, scale_softmax: Optional[float]) -> DenseLaunchSpec:
     put("scale_softmax_log2", effective_scale * math.log2(math.e))
     put("scale_softmax", scale)  # SM90 (including zero) and the SM120 bias host retain natural units.
     put("o_scale", 1.0 if getattr(api, "o_scale", False) else None)
+    for name in ("sf_k_ptr", "sf_v_ptr", "sf_k_strides", "sf_v_strides"):  # NVFP4 K/V block scales: bound per call
+        put(name, None)
     put("thd_max_sq", int(api.s_q_max))
     put("n_thd_units", 0)
     put("seq_q_lens_addr", 0)
@@ -1907,8 +2065,14 @@ def _ragged_lse_layout(shape, strides, heads, head_major_decl):
 class PreparedDenseLaunch:
     """The graph plan's dense f16 launch: the spec plus this graph's operand uids."""
 
-    def __init__(self, spec: DenseLaunchSpec, binding, *, seq_kv_src=None, seq_q_src=None, gate_src=None, runtime_scale=None, kv_descale=None):
+    def __init__(
+        self, spec: DenseLaunchSpec, binding, *, seq_kv_src=None, seq_q_src=None, gate_src=None, runtime_scale=None, kv_descale=None, kv_block_scales=None
+    ):
         self.spec = spec
+        nvfp4, per_key = bool(getattr(spec, "nvfp4_kv", False)), bool(getattr(spec, "kv_scale_th", False))
+        if (kv_block_scales is not None) != (nvfp4 or per_key) or (nvfp4 and kv_descale is None):
+            raise NotImplementedError("cudnn.sdpa: an NVFP4 or per-key-scale K/V plan binds its side scales (and NVFP4 its descales) per call")
+        self._kv_block_scales = kv_block_scales
         # runtime_scale, kv_descale: as on PreparedThdLaunch.
         if runtime_scale is not None and kv_descale is not None:
             raise NotImplementedError("cudnn.sdpa: FP8 K / V descales need a static attn_scale")
@@ -1977,12 +2141,14 @@ class PreparedDenseLaunch:
             self._scale_index = index_of(self._scale_uid)
         if self._kv_descale is not None:
             self._kv_descale.prepare(index_of)
+        if self._kv_block_scales is not None:
+            self._kv_block_scales.prepare(index_of)
         return self._indices
 
     @property
     def reads_runtime_scale(self) -> bool:
         """Whether execute reads a runtime scalar (attn_scale, K / V descales) from the pack (the plan then skips the ordered native lane)."""
-        return self._runtime_scale is not None or self._kv_descale is not None
+        return self._runtime_scale is not None or self._kv_descale is not None or self._kv_block_scales is not None
 
     def execute(self, pack, workspace_ptr: int, stream, stream_int: int) -> None:
         indices = self._indices
@@ -1992,9 +2158,12 @@ class PreparedDenseLaunch:
         if self._combine_gate_index is not None:
             # One native crossing for G's facts, bound to the gated combine for this launch (no sync, no allocation).
             self.spec.combine.gate.bind(facts_of_roles(pack, [self._combine_gate_index])[0])
-        if self._kv_descale is not None:
-            scale, o_scale = self._kv_descale.read(pack)
-            self.spec.native.execute(pack.native, self._native_indices, stream, scale, workspace=workspace_ptr, o_scale=o_scale)
+        if self._kv_descale is not None or self._kv_block_scales is not None:
+            o_scale = None
+            if self._kv_descale is not None:
+                scale, o_scale = self._kv_descale.read(pack)
+            extra = {} if self._kv_block_scales is None else {"kv_block_scales": self._kv_block_scales.read(pack)}
+            self.spec.native.execute(pack.native, self._native_indices, stream, scale, workspace=workspace_ptr, o_scale=o_scale, **extra)
             return
         if self.spec.native is not None:
             self.spec.native.execute(pack.native, self._native_indices, stream, scale, workspace=workspace_ptr)

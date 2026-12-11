@@ -43,7 +43,7 @@ def _dtype_name(dtype) -> Optional[str]:
     return None
 
 
-DETERMINISTIC_KEYED_ROWS = frozenset({"sdpa_bwd_sm120", "sdpa_bwd_sm80", "sdpa_bwd_sm100_d128", "sdpa_bwd_sm100_d256"})
+DETERMINISTIC_KEYED_ROWS = frozenset({"sdpa_bwd_sm120", "sdpa_bwd_sm80", "sdpa_bwd_sm100_d128", "sdpa_bwd_sm100_d256", "sdpa_bwd_sm90"})
 SM80_DET_NARROW_WINDOW_MAX_LEFT = 383  # window_left at or below keys `window_narrow` on sdpa_bwd_sm80 prefill_det (256 measured, 512 not)
 SM120_PAGED_BODY_MAX_S_Q = 16  # sdpa_fwd_prefill_sm120 paged d128 up to this s_q, off the decode tile, keys `gqa_body`
 SM100_WINDOW_PREFILL_MIN_S_Q = 256  # the smallest S_q the SM100 windowed packing studies timed (sm100_d192x128_swa_sink_pack_20261118)
@@ -90,6 +90,8 @@ def _decode_pack_group(row: str, facts) -> Optional[int]:
             depth = _VERIFY_MAX_S_Q
     if not row.startswith("sdpa_fwd") or facts.s_q > depth or facts.h_q == facts.h_kv:
         return None
+    if facts.thd and row == "sdpa_fwd_prefill_sm120":
+        return 1  # the SM120 decode tile is dense-only: a THD decode-shaped graph runs the prefill tile and keys with the unpacked
     return _row_pack_group(row, facts)
 
 
@@ -500,6 +502,13 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
 
         if d128_graph_decline(facts) is not None:
             return None
+    if row == "sdpa_fwd_prefill_sm90" and (facts.d_qk, facts.d_v) == (192, 128) and layout == "dense" and phase == "prefill":
+        # Likewise for the D192/V128 template: its entries answer the graphs it leads with (S_q from D128_LEAD_MIN_SQ, the
+        # features it serves); every other dense (192, 128) prefill runs the 64 x 64 tile and keeps the hand-written rules.
+        from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, d192_128_graph_decline
+
+        if facts.s_q < D128_LEAD_MIN_SQ or d192_128_graph_decline(facts) is not None:
+            return None
     return (row, tuple(facts.device_cc or ()), dtype, (facts.d_qk, facts.d_v), phase, layout, mask, bool(facts.has_sink), group, kv_off_tile)
 
 
@@ -522,6 +531,13 @@ def log2_tiles(facts) -> float:
     """log2 of the grid's parallel tiles before any KV split: b * h_kv * ceil(s_q * G / 128) (packed Q rows per KV head)."""
     group = max(1, facts.h_q // max(1, facts.h_kv))
     return math.log2(max(1, facts.b * facts.h_kv * -(-facts.s_q * group // 128)))
+
+
+def log2_kv_tiles(facts) -> float:
+    """log2 of the logical key tiles a key-owner backward splits its work into, b * h_kv * ceil(s_kv / 128), however many query
+    heads share a KV head (``tiles`` counts the query side). Few KV heads or short keys leave the launch under one wave. The launch
+    is this count times a constant per head dim (two CTAs per tile at D256 on SM90), which a per-class threshold absorbs."""
+    return math.log2(max(1, facts.b * facts.h_kv * -(-facts.s_kv // 128)))
 
 
 def log2_q_rows(facts) -> float:
@@ -547,7 +563,7 @@ def log2_cluster_waves(facts) -> float:
     return math.log2(max(1, PAGED_UNPACKED_CLUSTER_CTAS * clusters) / sms) if sms else math.inf
 
 
-FEATURES = {"cost": log2_work, "tiles": log2_tiles, "rows": log2_q_rows, "kv": log2_kv, "q": log2_q, "waves": log2_cluster_waves}
+FEATURES = {"cost": log2_work, "tiles": log2_tiles, "rows": log2_q_rows, "kv": log2_kv, "q": log2_q, "waves": log2_cluster_waves, "kv_tiles": log2_kv_tiles}
 """The scalars a class may be thresholded on; the generator picks, per class, the one its data is monotone in."""
 
 
@@ -1332,7 +1348,12 @@ TABLE: Dict[Tuple, Entry] = {
         "le", 5.5, "sm107_window_gaps_20261118", "q"
     ),
     # (128, 128) mtp paged window gqa on the tile: retired; the SM107 hand rule decides it (sm107_d128_window_mtp_v4_20261118).
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry("ge", 33.293, "sm107_window_gaps_20261118"),
+    # (128, 128) mtp paged window gqa off the tile: study sm107_d128_window_whole_pack_20261205 (Rubin 204 SMs, cuDNN 9.30.0.21; every
+    # GQA group packed whole; 960 train cells at groups 2-16, windows 128-2048; 100 holdout cells at fresh head pairs and windows 256 /
+    # 768 / 1536, scored once): 8 changed holdout cells at 0.397 of the default, worst 0.801. The on-tile twin had no feasible rule.
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry(
+        "ge", 9.696, "sm107_d128_window_whole_pack_20261205", "rows"
+    ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", False): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", True): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "window", False, "gqa", False): Entry(
@@ -2596,6 +2617,22 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "verify", "dense", "window", True, "gqa", True): Entry(
         "ge", 4.404, "sm90_d192x128_dense_sink_verify_v2_20261118", "tiles"
     ),
+    # study sm90_d192x128_prefill_20261205_930 (H200 700 W, cuDNN 9.30.0.22 and 9.28.1.4; 426 train cells, 80 holdout cells at fresh head
+    # pairs scored once per build): dense d192 x 128 causal prefill on the dedicated D192/V128 body leads from 2^11.5 / 2^11.0 KV tokens
+    # (MHA, on / off the tile) and 2^10.5 / 2^10.0 (GQA); holdout 0.93-0.97, worst 1.067. Unmasked prefill keeps the backend: its fit
+    # leads every on-tile MHA graph, and the training graph B1 H128 S2048 (Stats on, which these classes do not separate) is slower.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
+        "ge", 10.5, "sm90_d192x128_prefill_20261205_930", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
+        "ge", 10.008, "sm90_d192x128_prefill_20261205_930", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "mha", False): Entry(
+        "ge", 11.5, "sm90_d192x128_prefill_20261205_930", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "mha", True): Entry(
+        "ge", 11.002, "sm90_d192x128_prefill_20261205_930", "kv"
+    ),
     # study sm90_paged_decode_gaps_20261118 (H100 NVL 400 W, cuDNN 9.30.0.8; 1380 train cells, 100 holdout cells at fresh head pairs
     # and windows scored once): the h200 nightly's new paged generation models. Windowed d128 MTP leads always and verify from 2^9.2
     # query rows (step37 / ripple / laguna; holdout 0.32-0.48); d192 x 192 MTP / verify leads always, full cache or windowed, except
@@ -3296,4 +3333,25 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "mha", True): Entry(
         "ge", 31.503, "sm107_d256_bwd_causal_v2_20261122", "cost", ("ge", 9.001, "q")
     ),
+    # study sm90_bwd_20261210 (H100 SXM 80GB and H200 SXM, cuDNN 9.24.0.43 and 9.30.0.22, FE a4196d4bb; bf16 dense BSHD squares, d64 /
+    # d128 / d192x128 / d256, mask-free and top-left causal, default and deterministic, MHA and GQA groups 2-16; 640 train and 256
+    # holdout cells, one rule per class held on both boards against both builds, holdout scored once). Fourteen class sides ship;
+    # every other sm90 backward class keeps trailing the backend. GQA classes the fit led by work alone failed the holdout on
+    # under-filled key-owner grids (few KV heads, short keys).
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", False): Entry("le", 7.5, "sm90_bwd_20261210", "kv_tiles"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", True): Entry("le", 25.014, "sm90_bwd_20261210", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "none", False, "mha", False): Entry("always", None, "sm90_bwd_20261210"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "none", False, "mha", True): Entry("ge", 9.502, "sm90_bwd_20261210", "kv"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "none", False, "gqa", False): Entry("ge", 6.0, "sm90_bwd_20261210", "kv_tiles"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "none", False, "gqa", True): Entry("ge", 33.984, "sm90_bwd_20261210", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "none", False, "mha", False): Entry("ge", 30.322, "sm90_bwd_20261210", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "none", False, "mha", True): Entry(
+        "ge", 30.829, "sm90_bwd_20261210", "cost", also=("ge", 9.129, "tiles")
+    ),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (256, 256), "prefill", "dense", "none", False, "mha", False): Entry("le", 12.5, "sm90_bwd_20261210", "kv_tiles"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (256, 256), "prefill", "dense", "none", False, "mha", True): Entry("le", 9.705, "sm90_bwd_20261210", "kv_tiles"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill", "dense", "causal_br", False, "mha", False): Entry("always", None, "sm90_bwd_20261210"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill", "dense", "causal_br", False, "mha", True): Entry("always", None, "sm90_bwd_20261210"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", False): Entry("ge", 28.5, "sm90_bwd_20261210", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", True): Entry("ge", 25.017, "sm90_bwd_20261210", "cost"),
 }

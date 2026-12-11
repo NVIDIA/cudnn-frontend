@@ -342,6 +342,57 @@ def test_bi_short_unit_split_leads_only_while_grid_rows_per_chunk_fit(device_cc,
     assert (over[0][1].split_kv or 1) == 1 and any((k.split_kv or 1) > 1 for _, k in over), over[:3]
 
 
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("s_kv", [8192, 32768])
+def test_bi_multi_wave_split_leads_only_while_unit_rows_fit(device_cc, s_kv):
+    """On an SM100 / SM103 BI grid of more than a quarter of the SMs, the split leads only while a packed unit holds at
+    most max(BI_SPLIT_WAVE_ROWS, chunks) query rows (there the swap-AB placement leads it over a GQA group up to
+    BI_SWAP_SPLIT_ROWS rows); one query more and the fused plan leads, with the split still offered."""
+    from cudnn.sdpa.fwd.heuristics import BI_SPLIT_WAVE_ROWS, BI_SPLIT_WAVE_UNITS_DIV, BI_SWAP_SPLIT_ROWS
+
+    b, h_q, h_kv = 8, 32, 8
+    g = h_q // h_kv
+    assert BI_SPLIT_WAVE_UNITS_DIV * b * h_kv > B200_SMS
+    shape = dict(device_cc=device_cc, b=b, h_q=h_q, h_kv=h_kv, d_qk=128, d_v=128, page_size=64, s_kv=s_kv)
+    chunks = next(k.split_kv for _, k in _bi_plans(**shape, s_q=1) if (k.split_kv or 1) > 1)
+    s_q = max(BI_SPLIT_WAVE_ROWS, chunks) // g
+    fits = _bi_plans(**shape, s_q=s_q)
+    over = _bi_plans(**shape, s_q=s_q + 1)
+    assert (fits[0][1].split_kv or 1) == chunks, fits[:2]
+    assert (fits[0][0] == "sdpa_fwd_sm100_bi_swap") == (s_q * g <= BI_SWAP_SPLIT_ROWS), fits[:2]
+    assert (over[0][1].split_kv or 1) == 1 and any((k.split_kv or 1) > 1 for _, k in over), over[:3]
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+def test_bi_split_swap_ab_leads_gqa_up_to_swap_split_rows(device_cc):
+    """A split SM100 / SM103 BI decode over a GQA group leads with the swap-AB placement while the group's packed query
+    rows stay within BI_SWAP_SPLIT_ROWS; one query more and the single-Q body leads the split."""
+    from cudnn.sdpa.fwd.heuristics import BI_SWAP_SPLIT_ROWS
+
+    g = 4
+    shape = dict(device_cc=device_cc, b=4, h_q=8 * g, h_kv=8, d_qk=128, d_v=128, page_size=64, s_kv=8192)
+    s_q = BI_SWAP_SPLIT_ROWS // g
+    assert s_q * g > 8
+    fits = _bi_plans(**shape, s_q=s_q)
+    over = _bi_plans(**shape, s_q=s_q + 1)
+    assert fits[0][0] == "sdpa_fwd_sm100_bi_swap" and fits[0][1].kv_chunk_split, fits[:2]
+    assert over[0][0] == "sdpa_fwd_sm100_bi" and over[0][1].kv_chunk_split, over[:2]
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+def test_bi_short_gqa_query_leads_unpacked_while_unpacked_grid_fits(device_cc):
+    """An SM100 / SM103 BI GQA query shorter than the tile leads unpacked while the unpacked grid (query heads x chunks)
+    fits the SMs; at twice the batch it no longer fits and the packed plan leads."""
+    shape = dict(device_cc=device_cc, h_q=32, h_kv=8, d_qk=128, d_v=128, page_size=64, s_kv=2048, s_q=32)
+    small = _bi_plans(**shape, b=1)
+    large = _bi_plans(**shape, b=2)
+    chunks = small[0][1].split_kv or 1
+    assert 32 * chunks <= B200_SMS < 2 * 32 * chunks
+    assert small[0][0] == "sdpa_fwd_sm100_bi" and not small[0][1].pack_gqa, small[:2]
+    assert any(k.pack_gqa for _, k in small), small[:3]
+    assert large[0][0] == "sdpa_fwd_sm100_bi" and large[0][1].pack_gqa, large[:2]
+
+
 @pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3)])
 @pytest.mark.parametrize("thd", [False, True])
 def test_bi_causal_prefill_leads_plain_lpt_while_kv_fits_l2(device_cc, thd):
@@ -595,6 +646,23 @@ def test_bi_packed_plans_follow_the_launched_group(h_q, s_q, b):
         assert plans[0].knobs.pack_gqa and bool(plans[0].knobs.kv_chunk_split) == (2 * units <= 132), (plans[0], units)
 
 
+def test_sm90_whole_group_band():
+    """The SM90 three-WG body packs a non-dividing group whole on MTP graphs (S_q 2-16) at equal head dims, left-windowed or not;
+    single-row graphs, a widened right band, unequal head dims, longer graphs and dividing groups keep the divisor pack."""
+    from cudnn.sdpa.fwd.config_sm90 import pack_group, packs_whole_group
+
+    for d in (64, 128, 192, 256, 512):
+        for s_q in (2, 4, 16):
+            assert packs_whole_group(6, s_q, d, d, False)
+    assert not packs_whole_group(6, 1, 128, 128, False)
+    assert not packs_whole_group(6, 17, 128, 128, False)
+    assert not packs_whole_group(6, 4, 192, 128, False)
+    assert not packs_whole_group(6, 4, 128, 128, True)
+    assert not packs_whole_group(8, 4, 128, 128, False)
+    assert pack_group(6, packs_whole_group(6, 4, 64, 64, False)) == 6
+    assert pack_group(6, packs_whole_group(6, 4, 192, 128, False)) == 2
+
+
 def test_split_domains_match_the_wired_lowerings():
     """Guards the pairing: a row sets split_kv_supported exactly when its
     adapter forwards the knob into TemplateParams and launches the combine.
@@ -605,6 +673,7 @@ def test_split_domains_match_the_wired_lowerings():
     assert advertising == {
         "sdpa_fwd_prefill_sm80",
         "sdpa_fwd_sm90_f16_three_wg",
+        "sdpa_fwd_sm90_d192x128_multi_q",
         # The batch-invariant classes: KV_CHUNK_SPLIT forwards the absolute-chunk count and launches bi_fixup.
         "sdpa_fwd_sm90_bi",
         "sdpa_fwd_sm100_bi",
@@ -1098,6 +1167,7 @@ def test_every_combine_call_site_matches_the_compiled_arity(kind, stats):
     assert len(seen) == 1, "no prepared combine frame checked"
 
 
+@pytest.mark.host_only(80)
 def test_every_split_capable_sm100_kernel_has_the_slot():
     """A split-capable SM100 kernel either carries the o_partial_f32 slot, or the
     adapter must know it does not.
@@ -1505,6 +1575,7 @@ _SWAP_SPLIT_GEOMEAN_BOUND = 1.03
 _SWAP_SPLIT_CELL_BOUND = 1.25
 
 
+@pytest.mark.host_only(80)
 def test_sm100_fp8_paged_d64_swap_split_is_near_best_on_recorded_ladders():
     import json
     import math
@@ -1782,3 +1853,40 @@ def test_sm103_fp8_decode_first_plan_is_near_best(cell):
     plan = (int(bool(first.pack_gqa)), first.split_kv or 1, first.cga or 1)
     assert plan in times, f"first plan {plan} was not timed"
     assert times[plan] <= 1.10 * min(times.values()), (plan, times[plan], min(times.values()))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
+def test_d128_swap_ab_decode_splits_at_least_as_deep_as_its_d256_twin(device_cc):
+    """A packed D128 paged decode runs on the swap-AB decode tile, the D256 tile's machine at half the bytes per KV tile:
+    twice as many of its streams fit under HBM saturation, so on the same grid it never splits less than the D256 graph,
+    and a longer cache never splits it less."""
+    from dataclasses import replace
+
+    from cudnn.engines.manifest import MANIFEST
+
+    names = {i: n for n, i in next(fam for fam in MANIFEST if fam.name == "frost_sdpa_fwd").offered_ids().items()}
+    for b, hq, hkv in ((1, 8, 1), (1, 16, 2), (2, 32, 4), (4, 64, 8)):
+        prev = 1
+        for s_kv in (16384, 32768, 65536):
+            d128, d256 = (_first_plan(_bf16_facts(device_cc, B200_SMS, b, hq, hkv, 1, s_kv, d, d, paged=True)) for d in (128, 256))
+            assert "swap_ab" in names[d128[1]] and d128[2].pack_gqa, (b, hq, hkv, s_kv, d128[2])
+            cell = f"b{b} {hq}/{hkv} {s_kv} keys"
+            assert d128[2].split_kv >= d256[2].split_kv, f"{cell}: D128 split {d128[2].split_kv} < D256 split {d256[2].split_kv}"
+            assert d128[2].split_kv >= prev, f"{cell}: split {d128[2].split_kv} below the shorter cache's {prev}"
+            prev = d128[2].split_kv
+            # a top-left causal single query sees only the first key: it never splits deeper than the full cache
+            top_left = _first_plan(replace(d128[0], causal=True, bottom_right=False))
+            assert top_left[2].split_kv <= d128[2].split_kv, f"{cell}: top-left causal split {top_left[2].split_kv} past the full cache's"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)], ids=["sm100", "sm103"])
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_bi_d128_decode_over_warp_gathered_pages_leads_swap_ab(device_cc, page):
+    """Over pages the single-Q body's warps gather one at a time, a D128 decode leads the swap-AB placement whatever the
+    grid: the single-Q body leads an under-full grid over a long cache only where it streams the pages by TMA."""
+    for b in (1, 4, 16, 64):
+        for s_kv in (8192, 32768):
+            plans = _bi_plans(b=b, h_q=32, h_kv=8, s_kv=s_kv, d_qk=128, d_v=128, page_size=page, causal=False, bottom_right=False, device_cc=device_cc)
+            assert plans and plans[0][0] == "sdpa_fwd_sm100_bi_swap", (b, s_kv, plans[:2])

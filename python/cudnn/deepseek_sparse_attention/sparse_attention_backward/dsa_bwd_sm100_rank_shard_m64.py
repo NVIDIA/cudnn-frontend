@@ -1121,12 +1121,12 @@ class RankShardM64Reduction(ConflictRankReducerMixin):
             for i in cutlass.range_constexpr(num_128_tiles):
                 for j in cutlass.range_constexpr(2):
                     dim_idx = tidx // 4 + tidx % 4 * 8 + j * 32 + i * 64
-                    out_row[dim_idx] = self.element_dtype(acc[2 * i + j])
+                    out_row[dim_idx] = mdKV.element_type(acc[2 * i + j])
             if cutlass.const_expr(not self.same_hdim_kv):
                 for j in cutlass.range_constexpr(2):
                     k = tidx // 2 + j * 16
                     dim_idx = self.head_dim_main + (k // 8) * 16 + k % 8 + (tidx % 2) * 8
-                    out_row[dim_idx] = self.element_dtype(acc[2 * num_128_tiles + j])
+                    out_row[dim_idx] = mdKV.element_type(acc[2 * num_128_tiles + j])
 
     @cute.jit
     def launch_rank_fold_convert(self, mdKV_acc: cute.Tensor, mdKV: cute.Tensor, seqlen_kv: Int32, stream: cuda.CUstream):

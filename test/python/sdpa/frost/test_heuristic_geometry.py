@@ -204,7 +204,8 @@ def test_paged_split_record_and_older_native_extension_fallback(monkeypatch, spl
 @pytest.mark.parametrize("wants_stats", [False, True])
 @pytest.mark.parametrize("d,device_cc,cga,packed", [(128, (10, 0), 1, False), (128, (10, 0), 1, True), (256, (10, 7), 2, False)])
 def test_paged_split_proposal_preserves_selected_packing(monkeypatch, packed, batch, h_q, h_kv, d, device_cc, cga, wants_stats):
-    """Transport the measured choice without asserting a performance ranking."""
+    """Transport the measured choice without asserting a performance ranking. SM100 / SM103 paged D128 keeps the packing and
+    leaves the count to the kernel (SPLIT_KV_RUNTIME)."""
     from cudnn.sdpa.fwd import placement
 
     from cudnn.frost import buffers
@@ -214,7 +215,8 @@ def test_paged_split_proposal_preserves_selected_packing(monkeypatch, packed, ba
     facts = _paged_split_facts(b=batch, h_q=h_q, h_kv=h_kv, d_qk=d, d_v=d, device_cc=device_cc, wants_stats=wants_stats)
     monkeypatch.setattr(heur, "paged_thd_split_choice", lambda caps, facts, **_: (3, packed), raising=False)
     selected = heur._knob_sets(spec, facts)[0]
-    assert (selected.cga, selected.split_kv, selected.pack_gqa) == (cga, 3, packed)
+    device = d == 128 and device_cc in ((10, 0), (10, 3))
+    assert (selected.cga, selected.split_kv, selected.pack_gqa, bool(selected.split_kv_runtime)) == (cga, 2 if device else 3, packed, device)
     if device_cc == (10, 7):
         spec, selected = _rubin_record(facts, selected)
     assert mismatch(spec.capabilities, facts, selected) is None
@@ -763,6 +765,32 @@ def test_paged_split_empty_declared_capacity_has_no_division():
     spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107")
     facts = _paged_split_facts(device_cc=(10, 7), max_total_seq_len_q=0)
     assert heur.paged_thd_split_choice(spec.capabilities, facts)[0] == 1
+
+
+@requires_dsl
+@pytest.mark.L0
+def test_sm120_thd_packs_short_plain_gqa_first():
+    """SM120 THD queries rank the packed set first only on a short, plain GQA graph at D64 / D128 whose packed launch fills
+    _SM120_THD_PACK_MIN_UNITS or, over paged K/V, splits KV; a longer query, a window, a sink, MHA, a small unsplit packed launch,
+    a group the tile cannot hold or a wider head keep unpacked first."""
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm120")
+    base = dict(thd=True, has_paged_kv=True, page_size=16, causal=True, bottom_right=True, device_cc=(12, 0), device_sm_count=188)
+    base.update(s_kv=4096, b=16, h_q=64, h_kv=8, s_q=16)
+
+    def first_packed(**over):
+        sets = heur._knob_sets(spec, _facts(**{**base, **over}))
+        return bool(sets) and bool(sets[0].pack_gqa)
+
+    max_sq = heur._SM120_THD_PACK_MAX_SQ
+    for d in (64, 128):
+        assert first_packed(d_qk=d, d_v=d)
+        assert first_packed(d_qk=d, d_v=d, s_q=max_sq)
+        assert not first_packed(d_qk=d, d_v=d, s_q=max_sq + 1)
+        small = dict(b=1, h_q=16, h_kv=2, s_q=2)
+        assert first_packed(d_qk=d, d_v=d, **small)
+        for over in (dict(window_left=127), dict(has_sink=True), dict(h_kv=64), dict(small, has_paged_kv=False), dict(h_q=192, h_kv=1)):
+            assert not first_packed(d_qk=d, d_v=d, **over), over
+    assert not first_packed(d_qk=192, d_v=128)
 
 
 @requires_dsl

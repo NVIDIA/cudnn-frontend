@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from frost_test_utils import _SM, assert_no_new_spills, requires_dsl, run_sass_probe, sass_probe_source
+from frost_test_utils import _SM, assert_no_new_spills, requires_dsl, run_sass_probe, forward_sass_probe_source
 from test_utils import torch_fork_set_rng
 
 
@@ -170,12 +170,13 @@ def test_half_fused_correction_rebind_and_capture(b, sq, sk, hq, hkv, pack, sink
             cudnn.set_stream(handle, saved_stream)
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.L0
 @requires_dsl
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_103a"])
 @pytest.mark.parametrize("sched", [0, 1], ids=["natural", "lpt"])
 def test_half_fused_correction_register_codegen(tmp_path, arch, sched):
-    src = sass_probe_source(
+    src = forward_sass_probe_source(
         """
         params = TemplateParams(dtype_qkv=2, window_right=0, pack_gqa=True, qh_per_kh=16, **params_kw)
         mod = _load_sm100_kernel_module((256, 256), params, fp8=False, pertensor=False, rubin=False)

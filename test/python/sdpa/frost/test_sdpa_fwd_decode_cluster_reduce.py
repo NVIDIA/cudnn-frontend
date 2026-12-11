@@ -387,6 +387,7 @@ def test_row_declines_more_than_one_token_unit_with_the_knob():
     assert engines.mismatch(caps, one_unit, SdpaFwdKnobs(tile_m=16, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=8, cluster_reduce=True)) is None
 
 
+@pytest.mark.host_only(80)
 def test_form_needs_a_head_width_of_whole_warps():
     """In the in-launch form the epilogue's tensor-memory load sits behind its store's range guard, and that load is
     warp-collective: the guard must be one value per warp, which holds for head widths that are multiples of 32. Another
@@ -479,6 +480,7 @@ def _function(tree, name):
     return next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name)
 
 
+@pytest.mark.host_only(80)
 def test_cluster_barrier_is_one_ordered_pair_behind_every_role():
     """The reduction reads the peers' partials behind ONE ordered cluster barrier that every thread of every chunk passes.
     Pinned in the kernel's source: the arrive and the wait occur once each, consecutively, at the top level of the kernel
@@ -518,6 +520,7 @@ def test_cluster_barrier_is_one_ordered_pair_behind_every_role():
     assert len(guards) == 1 and ast.unparse(guards[0].body[0]) == "o_loaded = o_loaded & (d_idx < cutlass.Int32(D_V))"
 
 
+@pytest.mark.host_only(80)
 def test_form_holds_the_split_counts_of_the_lean_group():
     """The contract's split range is the lean group of the separate pass (read from its source: the module needs the DSL)."""
     combine = ast.parse((Path(prep.__file__).parent / "kernels/sm100/split_combine.py").read_text())
@@ -611,7 +614,7 @@ def test_standalone_adapter_declines_like_the_row_and_adds_the_installation_chec
     half = SimpleNamespace(dtype="bfloat16", device=SimpleNamespace(index=0))
     api = SimpleNamespace(
         _fp8=False,
-        _mixed_fp8_kv=False,
+        _low_bit_kv=False,
         _device_cc=(10, 7) if change == "rubin" else (10, 0),
         _decode_q_tile=lambda: 0 if change == "prefill" else 16,
         flavor=(256, 256),

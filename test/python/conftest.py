@@ -43,6 +43,8 @@ except (ImportError, OSError):
 
 import cudnn
 
+from host_only_checks import require_host_only_markers
+
 # Caller-owned DSA plan contracts: host-sync and compile-allocation detectors.
 from rule8_detector import _execute_never_blocks_the_host, compile_allocates_nothing  # noqa: E402,F401
 
@@ -472,6 +474,24 @@ def _require_level_markers(items):
         raise pytest.UsageError(f"{len(unmarked)} test(s) carry no level marker (L0..L4):\n  {shown}")
 
 
+def _select_host_only_tests(config, items):
+    # The CI runner exports its accepted compute capabilities (e.g. "120 121").
+    # Local pytest has no lane assignment and can exercise every offline compiler target.
+    lane_caps = os.environ.get("EXPECTED_COMPUTE_CAP", "").split()
+    if not lane_caps:
+        return
+    selected, deselected = [], []
+    for item in items:
+        owner = item.get_closest_marker("host_only")
+        if owner is None or str(owner.args[0]) in lane_caps:
+            selected.append(item)
+        else:
+            deselected.append(item)
+    if deselected:
+        items[:] = selected
+        config.hook.pytest_deselected(items=deselected)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     # The tier markers must be ON the items before the built-in mark plugin's impl of this hook deselects by `-m`
@@ -480,6 +500,8 @@ def pytest_collection_modifyitems(config, items):
     # (pinned by test_tiers.py).  The JAX skip markers are order-independent.
     _require_level_markers(items)
     _apply_tier_markers(config, items)
+    require_host_only_markers(items)
+    _select_host_only_tests(config, items)
     _skip_jax_tests_when_xla_cannot_compile(items)
 
 

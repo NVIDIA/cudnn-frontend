@@ -6,6 +6,8 @@ answers (thresholds, second conditions, transfers, the verify fallback) and the 
 graphs. Entries are exercised synthetically; whether the measured entries pick near-best plans is
 ``test_placement_near_best.py``'s job, on recorded timings."""
 
+import math
+
 import pytest
 
 import cudnn
@@ -165,6 +167,17 @@ def test_cost_proxy_is_byte_bound_for_decode_and_flop_bound_for_prefill():
     assert pt.log2_work(_facts(h_q=4, **dec)) == pytest.approx(pt.log2_work(_facts(h_q=16, **dec)), abs=0.01)
     pre = dict(d_qk=256, d_v=256, s_kv=4096, h_kv=2, b=1, h_q=32)
     assert pt.log2_work(_facts(s_q=4096, **pre)) == pytest.approx(pt.log2_work(_facts(s_q=2048, **pre)) + 1)
+
+
+@pytest.mark.L0
+def test_kv_tiles_counts_logical_key_tiles():
+    """``kv_tiles`` counts logical key tiles, b * h_kv * ceil(S_kv / 128): unchanged by the query heads sharing a KV head, and one
+    more tile per partial 128-key tile."""
+    f = lambda **o: _facts(**dict(dict(has_paged_kv=False, s_q=4096, s_kv=4096, d_qk=128, d_v=128, b=1, h_q=32, h_kv=2), **o))  # noqa: E731
+    assert pt.log2_kv_tiles(f()) == pytest.approx(6.0)
+    assert pt.log2_kv_tiles(f(h_q=16)) == pt.log2_kv_tiles(f())
+    assert pt.log2_kv_tiles(f(b=2)) == pytest.approx(7.0) and pt.log2_kv_tiles(f(h_kv=4, h_q=32)) == pytest.approx(7.0)
+    assert pt.log2_kv_tiles(f(s_kv=4097)) == pytest.approx(math.log2(66))
 
 
 @pytest.mark.L0
@@ -425,3 +438,16 @@ def test_f16_borrows_the_transferred_studies(row):
         assert (pt._class_entry(twin) is entry) == lends, key
         borrowed |= {entry.study} if lends else set()
     assert borrowed == set(studies)  # every transferred study lends at least one class
+
+
+@pytest.mark.L0
+def test_sm90_d192x128_prefill_is_keyed_only_where_its_template_leads():
+    """SM90 dense (192, 128) prefill gets a class key only from D128_LEAD_MIN_SQ query rows, where the D192/V128 template
+    serves it; shorter graphs keep the hand-written rules."""
+    from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, d192_128_graph_decline
+
+    row = "sdpa_fwd_prefill_sm90"
+    dense = dict(h_q=16, h_kv=16, s_kv=4096, d_qk=192, d_v=128, causal=True, bottom_right=True, has_paged_kv=False, device_cc=(9, 0))
+    served = _facts(**dense, s_q=D128_LEAD_MIN_SQ)
+    assert d192_128_graph_decline(served) is None and pt.class_key(row, served) is not None
+    assert pt.class_key(row, _facts(**dense, s_q=D128_LEAD_MIN_SQ - 1)) is None

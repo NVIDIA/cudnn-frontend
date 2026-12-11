@@ -21,6 +21,7 @@ class MegaMoeArchitecture:
     # The forward kernel takes ``schedule_mode`` (``phase_interleave``) and the
     # mixed-CGA fallback/preferred cluster split.
     supports_forward_schedule_options: bool
+    supports_backward_transport_options: bool
     # The forward kernel stages FC2 bulk stores only for a quantized (MXFP8) combine.
     forward_bulk_store_requires_quantized_combine: bool
     # A vendored MXFP8 WGrad kernel serves ``MoeEp.training_wgrad``.
@@ -54,6 +55,15 @@ class MegaMoeArchitecture:
         if self.forward_bulk_store_requires_quantized_combine and tuning.fc2_bulk_store != "off" and combine_format == "bf16":
             raise NotImplementedError(f"MoeEp MegaMoE {name}.fc2_bulk_store requires combine_format='mxfp8' on {self.name}, got 'bf16'")
 
+    def validate_backward_tuning(self, tuning: Any) -> None:
+        """Check backward transport modes outside the existing Blackwell presets."""
+        if self.supports_backward_transport_options:
+            return
+        if tuning.token_back_mode != "epi_warps":
+            raise NotImplementedError(f"MoeEp training_backward_tuning.token_back_mode={tuning.token_back_mode!r} is not supported on {self.name}")
+        if tuning._effective_input_dedup_mode == "rank" and tuning.dgrad_optimization != "ds3_ep4_pattern":
+            raise NotImplementedError(f"MoeEp training_backward_tuning.input_dedup_mode='rank' requires the DS3 preset on {self.name}")
+
 
 def _import_kernel_class(module: str, name: str) -> Any:
     """Import a vendored kernel class only when a kernel is prepared."""
@@ -70,6 +80,7 @@ BLACKWELL_SM100 = MegaMoeArchitecture(
     cute_dsl_arch="sm_100a",
     supports_inference=False,
     supports_forward_schedule_options=False,
+    supports_backward_transport_options=False,
     forward_bulk_store_requires_quantized_combine=True,
     supports_training_wgrad=False,
     forward_kernel=(
@@ -87,6 +98,7 @@ RUBIN_SM107 = MegaMoeArchitecture(
     cute_dsl_arch="sm_107a",
     supports_inference=True,
     supports_forward_schedule_options=True,
+    supports_backward_transport_options=True,
     forward_bulk_store_requires_quantized_combine=False,
     supports_training_wgrad=True,
     forward_kernel=(

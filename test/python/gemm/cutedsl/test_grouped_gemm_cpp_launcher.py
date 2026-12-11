@@ -175,7 +175,58 @@ def test_outputs_are_allocated_on_the_launch_stream(case):
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     replayed_outputs = call(run, dict(kwargs, current_stream=cuda.CUstream(side.cuda_stream)), {})
-    assert_same_outputs(replayed_outputs, call(plain, dict(kwargs, current_stream=cuda.CUstream(side.cuda_stream)), {}))
+    expected = call(plain, dict(kwargs, current_stream=cuda.CUstream(side.cuda_stream)), {})
+    try:
+        assert_same_outputs(replayed_outputs, expected)
+    except AssertionError as e:  # intermittent on CI only (GitHub #3187): leave the next failure root-causable
+        raise AssertionError(f"{e}\n{side_stream_replay_diagnosis(run, kwargs, side, replayed_outputs, expected)}") from e
+
+
+def side_stream_replay_diagnosis(run, kwargs, side, replayed, expected):
+    """Recording, stream and input state after a mismatching side-stream replay, then replays on fresh side streams with
+    every output's block poisoned first. A replay's outputs reuse cached blocks, so an output that matches may hold the
+    previous call's bytes; an output still poisoned afterwards was never written."""
+    from cuda.bindings import driver as cuda
+    import cudnn
+
+    rec = the_recording(run)
+    lines = [
+        f"torch {torch.__version__} cudnn-fe {cudnn.__version__} {torch.cuda.get_device_name()} sm_count {torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count}",
+        f"recording: outputs {rec.outputs} arenas {rec.arenas} side {rec.side} stream_arg {rec.stream_arg}",
+        f"streams: current {torch.cuda.current_stream().cuda_stream:#x} side {side.cuda_stream:#x} side idle {side.query()}",
+    ]
+    for name, t in kwargs.items():
+        if isinstance(t, torch.Tensor):
+            lines.append(f"input {name}: {tuple(t.shape)} {tuple(t.stride())} {t.dtype} {t.data_ptr():#x} byte sum {int(raw_bytes(t).sum(dtype=torch.int64))}")
+    for name, t in replayed.items():
+        if t is not None:
+            lines.append(f"replayed {name}: {t.flatten()[:8].tolist()} expected {expected[name].flatten()[:8].tolist()}")
+    for attempt in range(4):
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        poisoned = {}
+        for name, t in expected.items():
+            if t is None:
+                continue
+            on_side = any(on for shape, _, dtype, on in rec.outputs if tuple(shape) == tuple(t.shape) and dtype == t.dtype)
+            with torch.cuda.stream(s if on_side else torch.cuda.current_stream()):
+                block = torch.empty_like(t)
+                block.view(torch.uint8).fill_(0xFF)
+                poisoned[name] = block.data_ptr()
+                del block
+        out = run(**dict(kwargs, current_stream=cuda.CUstream(s.cuda_stream)))
+        s_idle = s.query()
+        torch.cuda.synchronize()
+        for name, t in out.items():
+            if t is None:
+                continue
+            got, want = raw_bytes(t), raw_bytes(expected[name])
+            unwritten = int(((got == 0xFF) & (want != 0xFF)).sum())
+            lines.append(
+                f"re-replay {attempt} {name}: equal {torch.equal(got, want)} poisoned block reused {t.data_ptr() == poisoned.get(name)} "
+                f"unwritten bytes {unwritten}/{got.numel()} stream idle at return {s_idle} head {t.flatten()[:4].tolist()}"
+            )
+    return "\n".join(lines)
 
 
 @pytest.mark.gpu_exclusive

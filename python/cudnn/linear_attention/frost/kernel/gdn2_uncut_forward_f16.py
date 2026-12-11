@@ -583,7 +583,7 @@ def build_uncut_forward(
     state_dtype = get_dtype(state_src.dtype) if state_src is not None else cutlass.Float32
     fold_update, fold_transition, fold_seed, fold_composed = lead_buffers
     fold_rows = chain_rows_per_cta(DV, DK, 1, gate.shape[1], num_sm) if fold_update is not None else 0
-    key = (
+    disk_key = (
         str(q.dtype),
         str(gate.dtype),
         str(beta.dtype),
@@ -592,7 +592,6 @@ def build_uncut_forward(
         str(dt_bias.dtype) if dt_bias is not None else "none",
         str(cu_seqlens.dtype),
         str(state_src.dtype) if state_src is not None else "none",
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -622,6 +621,7 @@ def build_uncut_forward(
         fold_rows,
         (int(ragged_pieces), int(ragged_unit_chunks), int(ragged_chain_rows)),
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in uncut_forward_cache:
         prefill_module = gdn2_prep_prefill_f16 if prep else gdn2_prefill_f16
         prefill_cfg = prefill_module.build_cfg(
@@ -894,7 +894,7 @@ def build_uncut_forward(
             *tail_constexprs,
             *tail_placeholders,
             *ragged_placeholders,
-            cache_key=repr((__name__, key)),
+            cache_key=repr((__name__, disk_key)),
             symbol="frost_la_gdn2_uncut_forward_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )
@@ -1248,7 +1248,7 @@ def build_uncut_summary(
         dt_bias = None
     io_dtype = get_dtype(k.dtype)
     gate_dtype = get_dtype(gate.dtype)
-    key = (
+    disk_key = (
         str(k.dtype),
         str(gate.dtype),
         str(beta.dtype),
@@ -1259,7 +1259,6 @@ def build_uncut_summary(
         str(state_in.dtype) if state_in is not None else "none",
         str(state_out.dtype),
         str(transition.dtype) if transition is not None else "none",
-        int(device),
         int(num_sm),
         DK,
         DV,
@@ -1275,6 +1274,7 @@ def build_uncut_summary(
         item_limit_word is not None,
         (int(tail.unit_chunks), int(tail_chain_rows)) if tail is not None else None,
     )
+    key = (*disk_key, int(device))
     if compile_host is not None or key not in uncut_summary_cache:
         flags = dict(
             l2norm=use_qk_l2norm,
@@ -1380,7 +1380,7 @@ def build_uncut_summary(
             from_dlpack(item_limit_word, assumed_align=16).mark_layout_dynamic() if item_limit_word is not None else None,
             *tail_constexprs,
             *tail_placeholders,
-            cache_key=repr((__name__, "summary", key)),
+            cache_key=repr((__name__, "summary", disk_key)),
             symbol="frost_la_gdn2_uncut_summary_f16",
             options="--enable-tvm-ffi --opt-level 2",
         )

@@ -26,6 +26,7 @@ import torch
 
 from cudnn._tupledict import TupleDict
 from cudnn.frost.buffers import cutedsl_arch_requirement_error, cutedsl_requirement_error
+from cudnn.frost.pdl import graph_pdl_default
 
 from .layout import layout_name, padded_sf_cols, padded_sf_rows, sf_numel
 from .mx_schedule import BLOCK, MXQuantConfig, default_config, num_blocks
@@ -193,7 +194,7 @@ def mx_quantize(
     assert x2.stride(0) % vec == 0 or M == 1, "input row stride must be a multiple of 16 bytes"
     assert codes.stride(0) % 16 == 0 or M == 1, "codes row stride must be a multiple of 16 bytes"
     assert nb >= 1
-    kernel = get_compiled_kernel(_DTYPE_STR[x.dtype], K, config, fmt, rule, swizzled, bool(enable_pdl), x.device.index)
+    kernel = get_compiled_kernel(_DTYPE_STR[x.dtype], K, config, fmt, rule, swizzled, bool(enable_pdl) and graph_pdl_default(), x.device.index)
     kernel(x2, codes, sf, M, K, padded_M)
     return codes.view(*x.shape[:-1], kbytes), sf
 

@@ -47,6 +47,11 @@ def host_thd_split(
     o_partial_ptr: cute.Pointer,
     lse_partial_ptr: cute.Pointer,
     partial_o_strides: Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64],
+    o_scale: Optional[cutlass.Float32],
+    sf_k_ptr: Optional[cute.Pointer],
+    sf_v_ptr: Optional[cute.Pointer],
+    sf_k_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]],
+    sf_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64, cutlass.Int64]],
     kernel: cutlass.Constexpr,
     d_qk: cutlass.Constexpr[int],
     d_v: cutlass.Constexpr[int],
@@ -55,7 +60,8 @@ def host_thd_split(
 ):
     """THD split: the SM90 tile writes compact ``[split, token, head, D]`` partials (storage
     dtype O, natural-log FP32 Stats) in the binder's partial regions, then the shared packed
-    combine folds sinks and the Stats base and writes the final rows at their origins."""
+    combine folds sinks and the Stats base and writes the final rows at their origins. ``o_scale`` (FP8 K/V's V
+    descale, None unless compiled in) reaches the batch-invariant fixup, which applies it before the one rounding."""
     b, qh, _, tq, _, _ = problem_size
     tokens, heads = cutlass.Int64(tq), cutlass.Int64(qh)
     host(
@@ -88,6 +94,11 @@ def host_thd_split(
         table_strides,
         table_v_strides,
         n_pages,
+        o_scale,
+        sf_k_ptr,
+        sf_v_ptr,
+        sf_k_strides,
+        sf_v_strides,
         kernel,
         d_qk,
         d_v,
@@ -129,6 +140,7 @@ def host_thd_split(
             origin_specs=origin_specs,
             n_batch=cutlass.Int32(b),
             origin_caps=origin_caps,
+            o_scale=o_scale,
         )
     else:
         _launch_packed(
