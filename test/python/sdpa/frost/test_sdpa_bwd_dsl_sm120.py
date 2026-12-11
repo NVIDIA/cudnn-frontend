@@ -1305,7 +1305,7 @@ def _run_bitwise_case(
     head_dim = case_kwargs.pop("head_dim", 64)
     head_dim_v = case_kwargs.pop("head_dim_v", head_dim)
     h_kv = case_kwargs.pop("h_kv", heads)
-    scale = scale_mult / math.sqrt(head_dim)
+    scale = case_kwargs.pop("scale", scale_mult / math.sqrt(head_dim))
     q = _bhsd(batch, heads, s_q, head_dim, dtype)
     k = _bhsd(batch, h_kv, s_kv, head_dim, dtype)
     v = _bhsd(batch, h_kv, s_kv, head_dim_v, dtype)
@@ -1382,6 +1382,15 @@ def test_sdpa_bwd_dsl_sm120_deterministic_bitwise(head_dim: int, mask: str):
         scale_mult=-0.75 if negative else 1.0,
         isolation=negative,
     )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("scale", [-0.1, 0.0], ids=["negative", "zero"])
+@torch_fork_set_rng(seed=13)
+def test_sdpa_bwd_dsl_sm120_deterministic_bitwise_nonpositive_scale(scale: float):
+    """Repeated deterministic runs at attn_scale <= 0, with masked scores, are bitwise identical."""
+
+    _run_bitwise_case(head_dim=64, is_causal=True, scale=scale)
 
 
 @pytest.mark.L0
