@@ -94,7 +94,7 @@ PROJECTION_FORM = "[SPLIT_K 1, MMA_M 128, STAGES 8, TMEM_COLS 32, PREWAIT_WEIGHT
 SWIGLU_SHAPE = ((1, 1, 148), (192, 1, 1), 231424)
 #: the symbol of that entry's kernel, as a traced run reported it: the form's text follows the kernel's name
 SWIGLU_SYMBOL = (
-    "cudnn_kernel_cutlass_frost_swiglu_fp4_decode_h5120_i17408_t8_pw2_evf_c148_pdl_SwigluFp4DecodeKernel_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____"
+    "cudnn_kernel_cutlass_frost_swiglu_fp4_dec_h5120_i17408_t8_pw2_evf_c148_pdl_SwigluFp4DecodeKernel_TiledMMA_ThrLayoutVMNK11110000_PermutationMNK____"
     "MMAAtom_ThrID10_ShapeMNK128864_TVLayoutA1128_0"
 )
 #: the form of the row of that entry in ``native`` and ``fe-entries`` at 1 to 8 rows
@@ -1227,7 +1227,7 @@ def _swiglu_symbol(form):
     """The symbol a stand-in instance of the fused gate / up entry states for a form: the form's text behind the kernel's
     name, as the entry writes it."""
     policy, launch = ("evf" if form["L2_EVICT_FIRST"] else "dflt"), ("pdl" if form["PDL"] else "nopdl")
-    return f"cudnn_kernel_cutlass_frost_swiglu_fp4_decode_h64_i96_t{form['TOKEN_TILE']}_pw{form['PREWAIT_STAGES']}_{policy}_c{form['MAX_CLUSTERS']}_{launch}_0"
+    return f"cudnn_kernel_cutlass_frost_swiglu_fp4_dec_h64_i96_t{form['TOKEN_TILE']}_pw{form['PREWAIT_STAGES']}_{policy}_c{form['MAX_CLUSTERS']}_{launch}_0"
 
 
 #: the form of the row of the attention preparation entry in ``native`` and ``fe-entries``
