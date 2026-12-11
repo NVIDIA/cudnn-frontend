@@ -4303,6 +4303,9 @@ class BlackwellFmhaBackwardDQ256:
 
             log2_e = Float32(math.log2(math.e))
             softmax_scale_log2_e = scale_softmax * log2_e
+            # attn_scale = 0: S must not enter the exponent (an overflowed block-scaled S times 0 is NaN).
+            if softmax_scale_log2_e == Float32(0.0):
+                tTR_rS.fill(0.0)
             for i in cutlass.range(0, cute.size(tTR_rS), 2, unroll_full=True):
                 tTR_rS[i], tTR_rS[i + 1] = cute.arch.fma_packed_f32x2(
                     (tTR_rS[i], tTR_rS[i + 1]),

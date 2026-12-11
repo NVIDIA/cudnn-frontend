@@ -1414,9 +1414,19 @@ def read_runtime_scale(pack, index: int, name: str = "attn_scale") -> float:
     kind, _ = pack.observed_device(index)
     if not ptr or kind not in (-1, 1) or 0 <= pack.observed_bytes(index) < 4:
         raise ValueError(f"cudnn.sdpa: {name} must be bound as a host FP32 scalar (pass-by-value)")
-    value = ctypes.c_float.from_address(ptr).value
-    if not math.isfinite(value) or (name != "attn_scale" and not value > 0):
-        raise ValueError(f"cudnn.sdpa: {name} must be {'finite' if name == 'attn_scale' else 'positive and finite'}; got {value}")
+    return _checked_runtime_scalar(ctypes.c_float.from_address(ptr).value, name)
+
+
+# The largest |attn_scale| a runtime scale may carry: kernels fold attn_scale * log2(e) into an FP32 exponent multiplier.
+ATTN_SCALE_MAX = 2.0**127
+
+
+def _checked_runtime_scalar(value: float, name: str) -> float:
+    if name == "attn_scale":
+        if not (math.isfinite(value) and abs(value) <= ATTN_SCALE_MAX):
+            raise ValueError(f"cudnn.sdpa: attn_scale must be finite with |attn_scale| <= 2^127; got {value}")
+    elif not (math.isfinite(value) and value > 0):
+        raise ValueError(f"cudnn.sdpa: {name} must be positive and finite; got {value}")
     return value
 
 
@@ -1665,9 +1675,7 @@ def read_runtime_scale_buffer(buf, name: str = "attn_scale") -> float:
         raise ValueError(f"cudnn.sdpa: {name} must be bound as a host FP32 scalar (pass-by-value); got a device buffer")
     else:
         value = float(buf.reshape(-1)[0]) if hasattr(buf, "reshape") else float(buf)
-    if not math.isfinite(value) or (name != "attn_scale" and not value > 0):
-        raise ValueError(f"cudnn.sdpa: {name} must be {'finite' if name == 'attn_scale' else 'positive and finite'}; got {value}")
-    return value
+    return _checked_runtime_scalar(value, name)
 
 
 def resolve_variant_pack(variant_pack: dict, binding: SdpaBinding) -> dict:

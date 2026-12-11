@@ -3684,6 +3684,9 @@ class BlackwellFmhaBackwardDKDV256:
             tTR_tKQ = self.split_wg(tTR_tKQ_full, num_warp_groups, wg_idx_valid)
 
             cute.copy(tiled_t2r, tTR_tKQ, tTR_rKQ)
+            # attn_scale = 0: S must not enter the exponent (an overflowed block-scaled S times 0 is NaN).
+            if softmax_scale_log2_e == Float32(0.0):
+                tTR_rKQ.fill(0.0)
 
             for i in cutlass.range(0, cute.size(tTR_rKQ), 2, unroll_full=True):
                 lse = (
