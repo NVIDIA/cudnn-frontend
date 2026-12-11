@@ -96,6 +96,7 @@ The kernel runs on `ExecutionContext.stream`; torch enqueues H2D uploads, `zero_
   ```
 
 - Use the function's real name and keep default `keep_mangled_name=True`; no compiler flags or symbol rewriting.
+- `remove_cutlass_symbol=True` can change the SASS ptxas emits from identical PTX. The SM100 batch-invariant GEMM bodies keep the symbol (`set_name_prefix("cudnn")`) because they ran slower without it. For a latency-critical kernel, compare both names' SASS and kernel time before choosing.
 - Verify: `pre-commit run python-source-invariants --all-files` (`scripts/check_python_invariants.py`).
 - The call runs at import and may need a DSL newer than the `pyproject.toml` floor; it is legal only because Rule 7's gate runs before the kernel module is imported.
 

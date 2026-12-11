@@ -452,7 +452,8 @@ def blockscale_epilogue_loop(
                 scale_pipeline.consumer_wait(scale_state)  # the group's scales are in the ring
                 a4 = _vec4(sSFA, (irow, 0, scale_state.index)).load()  # this row's four block scales: one 16-byte read
                 b4 = _vec4(sSFB, (gsel * blk_per_group, 0, scale_state.index)).load()
-                consume_then_arrive(scale_pipeline.consumer_get_barrier(scale_state), (a4.ir_value(), b4.ir_value()), rz)
+                # Released after the group's folds: a release right after the loads waits for them on every hand-off.
+                scale_bar = scale_pipeline.consumer_get_barrier(scale_state)
                 scale_state.advance()
                 for jb in cutlass.range_constexpr(SCALE_GROUP):  # blocks ascending: the block fold digit
                     scale = CuteF32.mul(a4[jb], b4[jb])  # mul.rn(s_a[m, kb], s_b[n // 128, kb]), once
@@ -486,6 +487,7 @@ def blockscale_epilogue_loop(
                     with cute.arch.elect_one():
                         acc_pipeline.consumer_release(acc_state)  # one arrive per warp: the stage is free once all arrived
                     acc_state.advance()
+                consume_then_arrive(scale_bar, (a4.ir_value(), b4.ir_value()), rz)
             # Keep the last group's four scales in registers across the dynamically bounded tail.
             tail_scales = cute.make_rmem_tensor((SCALE_GROUP,), ACC_DTYPE)
             if k_tail > 0:
@@ -534,7 +536,8 @@ def blockscale_epilogue_loop(
                 scale_pipeline.consumer_wait(scale_state)  # block kb's scales are in the ring
                 scale_a = sSFA[(irow, scale_state.index)]
                 scale_b = sSFB[(gsel * blk_per_group, scale_state.index)]
-                consume_then_arrive(scale_pipeline.consumer_get_barrier(scale_state), (scale_a, scale_b), rz)
+                # Released after the block's fold: a release right after the loads waits for them on every hand-off.
+                scale_bar = scale_pipeline.consumer_get_barrier(scale_state)
                 scale = CuteF32.mul(scale_a, scale_b)
                 scale_state.advance()
                 acc_pipeline.consumer_wait(acc_state)  # block kb's fold is complete
@@ -567,6 +570,7 @@ def blockscale_epilogue_loop(
                 with cute.arch.elect_one():
                     acc_pipeline.consumer_release(acc_state)  # one arrive per warp: the stage is free once all arrived
                 acc_state.advance()
+                consume_then_arrive(scale_bar, (scale_a, scale_b), rz)
         # the chain (one cvt.rn) and the store of this group's half of the tile's fold, subtile by subtile
         if active:
             for k in cutlass.range_constexpr(per_group):
@@ -935,4 +939,5 @@ class BlockScaleFp8Gemm:
         tmem.relinquish_alloc_permit()
         tmem.free(tmem_ptr)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    # Keep "cutlass" in the symbol: ptxas schedules this body differently without it (same PTX, slower SASS).
+    kernel.set_name_prefix("cudnn")
