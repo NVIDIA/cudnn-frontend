@@ -1249,6 +1249,9 @@ def _host(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
         stream=stream,
+        # Two 320-thread CTAs per SM need <= 96 registers a thread; the FP8-O AMAX epilogue otherwise compiles past it,
+        # leaving one CTA resident and a short walk with nothing to overlap.
+        min_blocks_per_mp=2 if N_Q == 32 else 0,
     )
 
 
