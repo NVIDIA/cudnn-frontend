@@ -1856,13 +1856,14 @@ def test_b200_paged_d128_prefix_rule_admits_short_thd_queries(s_q, s_kv):
     "h_kv,s_q,b,split",
     [
         (8, 8, 17, True),  # one packed tile per unit past b 16: the pair tile would leave rows idle
-        (4, 16, 512, True),
+        (4, 16, 128, True),
         (8, 32, 17, True),  # rows = 128 exactly
         (8, 33, 17, False),  # past one packed tile: the b 16 envelope still holds
         (32, 8, 17, False),  # MHA: nothing to pack
-        (8, 8, 513, False),
+        (4, 16, 256, False),  # split partials past a 128 MiB caller workspace
+        (4, 1, 513, False),
     ],
-    ids=["g4_b17", "g8_b512", "rows128", "rows132", "mha", "b513"],
+    ids=["g4_b17", "g8_b128", "rows128", "rows132", "mha", "partials_past_128mib", "b513"],
 )
 def test_sm100_paged_d128_wide_batch_split_needs_one_packed_tile(h_kv, s_q, b, split):
     from cudnn.sdpa.fwd.heuristics import paged_thd_split_choice
