@@ -22,7 +22,7 @@ one launch.  The consumer reads ``code * scale``.  Every step is exactly specifi
 alone, on every served part: a zero row has the floor scale and the codes of its signed zeros; the elements that hold the row
 maximum have the codes of +-448 once the maximum is above ``2**-9`` (the floor's knee).
 
-Served (declined otherwise, by name): ``width`` 17408; ``rows`` 1 .. 1024 (a RUNTIME kernel argument); ``x`` bf16
+Served (declined otherwise, by name): ``width`` 5120, 10240 or 17408; ``rows`` 1 .. 1024 (a RUNTIME kernel argument); ``x`` bf16
 ``[rows, width]``, contiguous along its last axis, its row stride a multiple of 8 elements (whole 16-byte vectors: the rows of a
 wider slab bind as they are); ``codes`` E4M3 ``[>= rows, width]`` and ``scales`` fp32 ``[>= rows, 1]``, both contiguous; ``x``
 16-byte aligned (its 128-bit loads), ``codes`` 8-byte (its 64-bit stores), ``scales`` 4-byte; every operand on the entry's device;
