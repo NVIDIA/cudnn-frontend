@@ -14,13 +14,13 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64
 
-OUT_DTYPES = {"bf16": BFloat16, "f32": Float32}
-
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.device import device_context
 
 from .._fixup import reduce_partials
 from .dense_gemm import HopperWgmmaGemmPersistentKernel
+
+OUT_DTYPES = {"bf16": BFloat16, "f32": Float32}
 
 
 @dataclass(frozen=True)
