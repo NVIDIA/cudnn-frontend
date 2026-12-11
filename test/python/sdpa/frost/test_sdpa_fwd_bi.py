@@ -146,11 +146,15 @@ def _plans(g, bi=True):
     return range(len(g.plans))
 
 
-def _ragged(g, x, rows_per_token, starts, vp):
-    ro = torch.tensor(starts, dtype=torch.int64, device="cuda").view(-1, 1, 1, 1)
-    node = g.tensor_like(ro)
+def _ragged(g, x, rows_per_token, starts, vp, share=None):
+    """Bind ``starts`` (token units) as ``x``'s ragged offset; ``share``: another port's offset node, reused as is."""
+    node = share
+    if node is None:
+        ro = torch.tensor(starts, dtype=torch.int64, device="cuda").view(-1, 1, 1, 1)
+        node = g.tensor_like(ro)
+        vp[node] = ro
     x.set_ragged_offset(node).set_ragged_offset_multiplier(rows_per_token)
-    vp[node] = ro
+    return node
 
 
 def _lengths(g, values, vp):
@@ -233,12 +237,14 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
     vp[q] = q_store
     paging = {}
     if page is None:
-        kv = {}
+        kv, offsets = {}, {}
+        # Per-key scales (ks / vs) sit at K's / V's token rows and carry K's / V's ragged offset tensor.
         for idx, name, w in ((1, "k", dq), (2, "v", dv)) + (((3, "ks", 1), (4, "vs", 1)) if len(reqs[0]) == 5 else ()):
-            starts_kv = _starts(kv_lens, gaps[min(idx, 2)])
-            store = _store([reqs[r][idx][:n] for r, _, n in segments], starts_kv, gaps[idx])
+            port = idx if idx < 3 else idx - 2
+            starts_kv = _starts(kv_lens, gaps[port])
+            store = _store([reqs[r][idx][:n] for r, _, n in segments], starts_kv, gaps[port])
             node = g.tensor(dim=[b, H_KV, s_kv, w], stride=[s_kv * H_KV * w, w, H_KV * w, 1], data_type=_io(store.dtype))
-            _ragged(g, node, H_KV * w, starts_kv, vp)
+            offsets[port] = _ragged(g, node, H_KV * w, starts_kv, vp, share=offsets.get(port))
             vp[node] = store
             kv[name] = node
     else:
@@ -2631,6 +2637,15 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
         "multi-token decode over paged K/V": _dense(reqs, [(0, 1020, 1025), (1, 513, 517), (2, 60, 64)], d, dtype, page=8),
     }
     if THD_Q:
+        if _SM in (100, 103):
+            phases.update(
+                {
+                    "THD prefill over ragged K/V": _thd(reqs, _full(reqs), d, dtype),
+                    "THD prefill over ragged K/V at independent origins": _thd(reqs, _full(reqs)[::-1], d, dtype, gaps=(3, 5, 2, 1, 4)),
+                    "chunked THD prefill over ragged K/V": _thd(reqs, [(0, 0, 300), (1, 0, 200), (0, 300, n), (2, 0, 64)], d, dtype),
+                    "THD decode over ragged K/V": _thd(reqs, _paged_decode(reqs), d, dtype),
+                }
+            )
         phases.update(
             {
                 "THD prefill over paged K/V": _thd(reqs, _full(reqs), d, dtype, page=16),
@@ -2645,12 +2660,46 @@ def test_fp8_kv_token_head_scales_phases_agree(d, kv_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.skipif(128 not in TH_KV_DIMS or not THD_Q, reason="the class takes FP8 K/V and THD queries on SM90 / SM100 / SM103")
+@pytest.mark.skipif(_SM != 90 or not THD_Q, reason="SM90's class takes FP8 K/V and THD queries; SM100 / SM103 serve ragged K/V scales")
 def test_fp8_kv_token_head_scales_ragged_kv_refused():
-    """Per-key scales address keys through the page table or the dense (batch, row) view: ragged K / V are refused."""
+    """SM90 addresses per-key scales through the page table or the dense (batch, row) view: ragged K / V are refused."""
     reqs = _th_problem(128)
     with pytest.raises(Exception, match="descale_k / descale_v"):
         _thd(reqs, _full(reqs), 128, torch.bfloat16)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.parametrize("case", ["own_offsets", "no_offsets"])
+def test_fp8_kv_token_head_scales_ragged_kv_need_kv_offsets(case, monkeypatch):
+    """Over ragged K / V the scales sit at K's / V's token rows, so each must carry its port's ragged offset tensor: a scale
+    tensor with its own offset tensor, or with none, is refused."""
+    real = _ragged
+
+    def ragged(g, x, rows, starts, vp, share=None):
+        if share is None or case == "own_offsets":
+            return real(g, x, rows, starts, vp)
+        return share
+
+    monkeypatch.setattr(sys.modules[__name__], "_ragged", ragged)
+    reqs = _th_problem(128)
+    with pytest.raises(Exception, match="ragged offset"):
+        _thd(reqs, _full(reqs), 128, torch.bfloat16)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.parametrize("port", [0, 1], ids=["descale_k", "descale_v"])
+def test_fp8_kv_token_head_scales_ragged_kv_undersized_refused(port):
+    """A ragged scale buffer holding fewer tokens than its K / V buffer is refused at execute: the kernel reads scales at
+    K's / V's token rows."""
+    reqs = _th_problem(128)
+    run = _thd(reqs, _full(reqs), 128, torch.bfloat16)
+    scales = [n for n, t in run.vp.items() if t.dtype == torch.float32 and t.dim() == 3 and t.shape[-1] == 1]
+    assert len(scales) == 2
+    run.vp[scales[port]] = run.vp[scales[port]][:-64].clone()
+    with pytest.raises(ValueError, match="holds"):
+        run.launch()
 
 
 @pytest.mark.L0

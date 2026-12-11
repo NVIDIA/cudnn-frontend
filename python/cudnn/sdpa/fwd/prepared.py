@@ -704,25 +704,44 @@ class KvBlockScales:
     ``(sf_k_ptr, sf_k_strides, sf_v_ptr, sf_v_strides)`` for the native dense binder. Strides are the kernel's
     (batch-or-page, seq-or-row, head) elements; the last axis is unit-stride or extent 1 (checked by the engine row)."""
 
-    __slots__ = ("_uids", "_index", "_strides", "_spans", "_names")
+    __slots__ = ("_uids", "_index", "_strides", "_spans", "_names", "_ragged", "_kv_index")
 
-    def __init__(self, sf_k, sf_v, per_key: bool = False):
+    def __init__(self, sf_k, sf_v, per_key: bool = False, kv=None):
         self._uids = (sf_k.get_uid(), sf_v.get_uid())
         self._names = ("descale_k", "descale_v") if per_key else ("block_descale_k", "block_descale_v")
         itemsize = 4 if per_key else 1
         self._strides, self._spans = [], []
-        for t in (sf_k, sf_v):
-            dims, st = [int(d) for d in t.get_dim()], [int(x) for x in t.get_stride()]
+        # Ragged per-key scales sit at K's / V's token origins, so no declared span bounds them. Each is instead held to
+        # the token capacity of its K / V buffer (``kv``: the FP8 K and V, one byte per element): every key row inside
+        # K / V then has its scale inside the scale buffer. Per side: ((uid, token stride, row elements) of the scale,
+        # then of K / V), or None.
+        self._ragged = []
+        for t, x in zip((sf_k, sf_v), kv or (None, None)):
+            dims, st = [int(d) for d in t.get_dim()], [int(v) for v in t.get_stride()]
             self._strides.append((st[0], st[2], st[1]))
-            self._spans.append(itemsize * (1 + sum((d - 1) * x for d, x in zip(dims, st))))
+            ragged = getattr(t, "ragged_offset", None) is not None
+            self._spans.append(0 if ragged else itemsize * (1 + sum((d - 1) * v for d, v in zip(dims, st))))
+            if ragged:
+                if x is None:
+                    raise ValueError("cudnn.sdpa: ragged per-key scales need their K / V tensors")
+                xd, xs = [int(d) for d in x.get_dim()], [int(v) for v in x.get_stride()]
+                self._ragged.append(((st[2], (dims[1] - 1) * st[1] + 1), (x.get_uid(), xs[2], (xd[1] - 1) * xs[1] + xd[3])))
+            else:
+                self._ragged.append(None)
         self._index = None
+        self._kv_index = None
 
     def prepare(self, index_of) -> None:
         self._index = tuple(index_of(u) for u in self._uids)
+        self._kv_index = tuple(None if r is None else index_of(r[1][0]) for r in self._ragged)
+
+    @staticmethod
+    def _tokens(n_elems: int, ts: int, row: int) -> int:
+        return 0 if n_elems < row else (n_elems - row) // ts + 1
 
     def read(self, pack) -> tuple:
         out = []
-        for name, i, strides, span in zip(self._names, self._index, self._strides, self._spans):
+        for name, i, strides, span, ragged, kv_i in zip(self._names, self._index, self._strides, self._spans, self._ragged, self._kv_index):
             ptr = pack.native.pointer(i)
             kind, _ = pack.observed_device(i)
             if not ptr or kind == 1:
@@ -730,6 +749,14 @@ class KvBlockScales:
             have = pack.observed_bytes(i)
             if 0 <= have < span:
                 raise ValueError(f"cudnn.sdpa: {name} spans {have} bytes; its declared geometry needs {span}")
+            if ragged is not None:
+                (ts, row), (_, kv_ts, kv_row) = ragged
+                kv_have = pack.observed_bytes(kv_i)
+                if have < 0 or kv_have < 0:
+                    raise ValueError(f"cudnn.sdpa: ragged {name} and its K / V need sized buffers, not bare addresses")
+                tokens, kv_tokens = self._tokens(have // 4, ts, row), self._tokens(kv_have, kv_ts, kv_row)
+                if tokens < kv_tokens:
+                    raise ValueError(f"cudnn.sdpa: ragged {name} holds {tokens} tokens; its K / V buffer holds {kv_tokens}")
             out += [ptr, strides]
         return tuple(out)
 

@@ -140,6 +140,20 @@ change no byte. Outputs stay within the usual tolerance of an FP64 reference ove
 
 Not covered: H100 SXM / H200, packed (non-paged) THD K/V and per-tensor `descale_v` together with per-key scales (declined).
 
+The same per-key scales over ragged (packed THD) K/V on SM100 / SM103 (2026-12-11 PT): each scale tensor carries its
+K / V port's ragged offset, so the scales follow the K / V rows. The token_head cells store the dense prefill's O and
+Stats bytes for THD prefill over ragged K/V, the same at independent K, V, Q and O origins over a reversed batch,
+chunked THD prefill over ragged K/V and THD decode over ragged K/V. A scale tensor with its own or no ragged offset is
+refused. With the kernel's origin lookup disabled, the independent-origins phase fails (NaN O at request 3), so the
+phase checks the origins.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs) | cuDNN 9.30.0 dev, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_graph_analyzer.py determinism_goldens` | 798 passed, 22 skipped |
+| B300 SXM6 AC (SM103, 148 SMs) | cuDNN 9.30.0 dev, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | same | 796 passed, 24 skipped |
+
+Not covered: SM90 ragged K/V with per-key scales (declined), block (NVFP4) scales over ragged K/V (declined).
+
 FP4_E2M1 K/V with E4M3 block scales and per-tensor `descale_k` / `descale_v` on the same placement (2026-12-09 PT): the
 NVFP4 cells at D64 and D128 store the dense prefill's O and Stats bytes across a reversed batch, paged K/V (pages 8, 16,
 64; plain and 4-token-swizzled V scales), chunked prefill, decode and multi-token decode, THD prefill and decode over
