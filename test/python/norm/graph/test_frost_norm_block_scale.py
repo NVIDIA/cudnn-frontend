@@ -3,13 +3,91 @@
 
 """Norm block quantization: exact quantizer bytes and graph reference checks."""
 
+import itertools
+
 import pytest
 import torch
 import cudnn
 
 from cudnn.norm._lazy import dsl_unavailable
 
-pytestmark = pytest.mark.L0
+_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_FP8 = (torch.float8_e4m3fn, torch.float8_e5m2)
+# (id, kind, layout, has_bias): the LN / RMSNorm / AdaLN / AdaRMSNorm variants the block-scale graphs cover.
+_VARIANTS = (
+    ("ln", "ln", "shared", True),
+    ("rms", "rms", "shared", False),
+    ("adaln", "ln", "batch", True),
+    ("adaln_sequence", "ln", "sequence", True),
+    ("adarms_batch_scale", "rms", "batch", False),
+    ("adarms_sequence_scale", "rms", "sequence", False),
+    ("adarms_batch_scale_shift", "rms", "batch", True),
+    ("adarms_sequence_scale_shift", "rms", "sequence", True),
+)
+
+
+def _name(dtype):
+    return str(dtype).removeprefix("torch.")
+
+
+def _level(is_l0):
+    # Each swept case carries exactly one level: the representative cases run at L0, the rest of the product at L1.
+    return pytest.mark.L0 if is_l0 else pytest.mark.L1
+
+
+def _mxfp8_quantizer_cases():
+    # L0: every shape in both column layouts, rotating the input dtype per shape and the FP8 format per layout.
+    return [
+        pytest.param(
+            shape,
+            dtype,
+            out_dtype,
+            transpose,
+            marks=_level(dtype == _DTYPES[i] and out_dtype == _FP8[int(transpose)]),
+            id=f"{'x'.join(map(str, shape))}-{_name(dtype)}-{_name(out_dtype)}-{'transpose' if transpose else 'contiguous'}",
+        )
+        for (i, shape), dtype, out_dtype, transpose in itertools.product(enumerate([(2, 64, 256), (1, 64, 96), (1, 96, 192)]), _DTYPES, _FP8, (False, True))
+    ]
+
+
+def _forward_backward_cases():
+    # L0: every variant at BF16 input with an FP32 intermediate, plus every input/intermediate pair on LN with
+    # zero-centered gamma and E5M2. L1: the rest of the 288-case product.
+    return [
+        pytest.param(
+            kind,
+            layout,
+            has_bias,
+            dtype,
+            intermediate_dtype,
+            zero_centered_gamma,
+            out_dtype,
+            marks=_level(
+                (dtype, intermediate_dtype, zero_centered_gamma, out_dtype) == (torch.bfloat16, torch.float32, False, torch.float8_e4m3fn)
+                or (variant == "ln" and zero_centered_gamma and out_dtype == torch.float8_e5m2)
+            ),
+            id=f"{variant}-{_name(dtype)}-{_name(intermediate_dtype)}-zcg{int(zero_centered_gamma)}-{_name(out_dtype)}",
+        )
+        for (variant, kind, layout, has_bias), dtype, intermediate_dtype, zero_centered_gamma, out_dtype in itertools.product(
+            _VARIANTS, _DTYPES, _DTYPES, (False, True), _FP8
+        )
+    ]
+
+
+def _nvfp4_inference_cases():
+    # L0: every variant at BF16 without zero-centered gamma, plus each input dtype on LN with it. L1: the rest.
+    return [
+        pytest.param(
+            dtype,
+            kind,
+            layout,
+            has_bias,
+            zero_centered_gamma,
+            marks=_level((dtype == torch.bfloat16 and not zero_centered_gamma) or (variant == "ln" and zero_centered_gamma)),
+            id=f"{variant}-{_name(dtype)}-zcg{int(zero_centered_gamma)}",
+        )
+        for (variant, kind, layout, has_bias), dtype, zero_centered_gamma in itertools.product(_VARIANTS, _DTYPES, (False, True))
+    ]
 
 
 @pytest.fixture(autouse=True)
@@ -69,10 +147,7 @@ def _launch_quant(fn, tensors):
     fn(*args, cur_stream())
 
 
-@pytest.mark.parametrize("shape", [(2, 64, 256), (1, 64, 96), (1, 96, 192)])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("out_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
-@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("shape,dtype,out_dtype,transpose", _mxfp8_quantizer_cases())
 def test_frost_norm_mxfp8_quantizer(shape, dtype, out_dtype, transpose):
     torch.manual_seed(2026)
     x = torch.randn(shape, device="cuda", dtype=dtype)
@@ -170,24 +245,7 @@ def _check_quantized(staged, outputs, dtype):
         torch.testing.assert_close(sf.view(torch.uint8), ref_sf, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "kind,layout,has_bias",
-    [
-        pytest.param("ln", "shared", True, id="ln"),
-        pytest.param("rms", "shared", False, id="rms"),
-        pytest.param("ln", "batch", True, id="adaln"),
-        pytest.param("ln", "sequence", True, id="adaln_sequence"),
-        pytest.param("rms", "batch", False, id="adarms_batch_scale"),
-        pytest.param("rms", "sequence", False, id="adarms_sequence_scale"),
-        pytest.param("rms", "batch", True, id="adarms_batch_scale_shift"),
-        pytest.param("rms", "sequence", True, id="adarms_sequence_scale_shift"),
-    ],
-)
-@pytest.mark.parametrize(
-    "dtype,intermediate_dtype", [(x, y) for x in (torch.bfloat16, torch.float16, torch.float32) for y in (torch.bfloat16, torch.float16, torch.float32)]
-)
-@pytest.mark.parametrize("zero_centered_gamma", [False, True])
-@pytest.mark.parametrize("out_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("kind,layout,has_bias,dtype,intermediate_dtype,zero_centered_gamma,out_dtype", _forward_backward_cases())
 def test_frost_norm_block_scale_forward_backward(cudnn_handle, kind, layout, has_bias, dtype, intermediate_dtype, zero_centered_gamma, out_dtype):
     from test_frost_norm_affine import _reference
 
@@ -261,21 +319,7 @@ def nvfp4_reference(x):
     return packed, raw.clamp_max(448).to(torch.float8_e4m3fn).view(torch.uint8)
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize(
-    "kind,layout,has_bias",
-    [
-        pytest.param("ln", "shared", True, id="ln"),
-        pytest.param("rms", "shared", False, id="rms"),
-        pytest.param("ln", "batch", True, id="adaln"),
-        pytest.param("ln", "sequence", True, id="adaln_sequence"),
-        pytest.param("rms", "batch", False, id="adarms_batch_scale"),
-        pytest.param("rms", "sequence", False, id="adarms_sequence_scale"),
-        pytest.param("rms", "batch", True, id="adarms_batch_scale_shift"),
-        pytest.param("rms", "sequence", True, id="adarms_sequence_scale_shift"),
-    ],
-)
-@pytest.mark.parametrize("zero_centered_gamma", [False, True])
+@pytest.mark.parametrize("dtype,kind,layout,has_bias,zero_centered_gamma", _nvfp4_inference_cases())
 def test_frost_norm_nvfp4_inference(cudnn_handle, dtype, kind, layout, has_bias, zero_centered_gamma):
     from test_frost_norm_affine import _graph, _reference
 
@@ -310,6 +354,7 @@ def test_frost_norm_nvfp4_inference(cudnn_handle, dtype, kind, layout, has_bias,
 
 
 @pytest.mark.parametrize("explicit_stride", [True, False])
+@pytest.mark.L0
 def test_frost_norm_block_scale_transposed_forward(cudnn_handle, explicit_stride):
     x = torch.randn((2, 64, 96), device="cuda", dtype=torch.bfloat16)
     gamma = torch.randn((1, 1, 96), device="cuda", dtype=torch.float32)
@@ -330,6 +375,7 @@ def test_frost_norm_block_scale_transposed_forward(cudnn_handle, explicit_stride
 
 @pytest.mark.parametrize("out_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("columns", [False, True])
+@pytest.mark.L0
 def test_frost_norm_quantizer_boundaries(out_dtype, columns):
     # Include exact exponent transitions and their adjacent FP32 values,
     # the FLT_MIN clamp, subnormals, signed zero, and large finite values.
@@ -381,6 +427,7 @@ def test_frost_norm_quantizer_boundaries(out_dtype, columns):
         "malformed_adaptive_scale",
     ],
 )
+@pytest.mark.L0
 def test_frost_norm_block_scale_declines(cudnn_handle, monkeypatch, case):
     from cudnn.norm.bprop.engine import FrostNormBwdEngine
     from cudnn.norm.bprop.engines import ENGINE_SPECS
@@ -449,6 +496,7 @@ def test_frost_norm_block_scale_declines(cudnn_handle, monkeypatch, case):
 
 
 @pytest.mark.parametrize("phase", ["fprop", "bprop"])
+@pytest.mark.L0
 def test_frost_norm_block_scale_rebind_capture_and_serdes(cudnn_handle, monkeypatch, phase):
     import cutlass.cute as cute
     from test_frost_norm_no_alloc import _AllocWatch
@@ -540,6 +588,7 @@ def test_frost_norm_block_scale_rebind_capture_and_serdes(cudnn_handle, monkeypa
         "workspace_type",
     ],
 )
+@pytest.mark.L0
 def test_frost_norm_block_scale_rejects_before_writes(cudnn_handle, monkeypatch, invalid):
     x = torch.randn((2, 32, 96), device="cuda", dtype=torch.bfloat16)
     gamma = torch.ones((1, 1, 96), device="cuda")
@@ -586,6 +635,7 @@ def test_frost_norm_block_scale_rejects_before_writes(cudnn_handle, monkeypatch,
 @pytest.mark.parametrize("shape", [(37, 64), (2, 1, 37, 96), (2, 1, 32, 128)])
 @pytest.mark.parametrize("byte_storage", [False, True])
 @pytest.mark.parametrize("canonical_declaration", [False, True])
+@pytest.mark.L0
 def test_frost_norm_block_scale_singletons_and_byte_offsets(cudnn_handle, shape, byte_storage, canonical_declaration):
     from test_frost_norm_affine import _graph, _reference
 
@@ -628,6 +678,7 @@ def test_frost_norm_block_scale_singletons_and_byte_offsets(cudnn_handle, shape,
 
 
 @pytest.mark.parametrize("out_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.L0
 def test_frost_norm_quantizer_infinite_blocks(out_dtype):
     x = torch.ones((1, 32, 32), device="cuda")
     x[0, 0, 0] = float("inf")
@@ -648,6 +699,7 @@ def test_frost_norm_quantizer_infinite_blocks(out_dtype):
 
 
 @pytest.mark.parametrize("width", [32, 64, 128])
+@pytest.mark.L0
 def test_frost_norm_nvfp4_exact_boundaries(width):
     import cutlass
     from cutlass.cute.runtime import make_fake_tensor
@@ -688,6 +740,7 @@ def test_frost_norm_nvfp4_exact_boundaries(width):
         ("malformed_adaptive_scale", "adaptive scale"),
     ],
 )
+@pytest.mark.L0
 def test_frost_norm_block_scale_forward_declines(cudnn_handle, monkeypatch, case, expected):
     from cudnn.norm.fprop.engine import FrostNormFwdEngine
     from cudnn.norm.fprop.engines import ENGINE_SPECS
@@ -710,6 +763,7 @@ def test_frost_norm_block_scale_forward_declines(cudnn_handle, monkeypatch, case
 
 
 @pytest.mark.parametrize("storage", ["uint8", "float32", "matrix"])
+@pytest.mark.L0
 def test_norm_workspace_binds_any_cuda_tensor_as_bytes(storage):
     """The graph API's workspace is untyped: its capacity is bytes, whatever the element type or rank."""
     from cudnn.norm.utils import Workspace
@@ -722,6 +776,7 @@ def test_norm_workspace_binds_any_cuda_tensor_as_bytes(storage):
 
 
 @pytest.mark.parametrize("invalid", ["stride", "alignment", "plan_device", "current_device"])
+@pytest.mark.L0
 def test_norm_workspace_rejects_invalid_cuda_storage(monkeypatch, invalid):
     from cudnn.norm.utils import Workspace
 
@@ -740,6 +795,7 @@ def test_norm_workspace_rejects_invalid_cuda_storage(monkeypatch, invalid):
 
 
 @pytest.mark.parametrize("format", ["e4m3", "e5m2", "nvfp4", "nvfp4_x2"])
+@pytest.mark.L0
 def test_norm_block_scale_default_fp32_intermediate(cudnn_handle, format):
     """The shared graph contract retains FP32 between norm and quantization.
 
