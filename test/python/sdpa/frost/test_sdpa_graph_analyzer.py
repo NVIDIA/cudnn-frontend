@@ -222,7 +222,7 @@ def test_zero_attn_scale_declined_where_the_kernel_cannot_run_it(attn_scale):
 
 def test_zero_attn_scale_claims():
     """The rows claiming zero_scale are those qualified at zero scale on GPU, masked and unmasked: SM80 / SM90 forward
-    (score_sign / SCALE_ZERO) and the SM80 / SM89 / SM100 / SM107 backward families. A new row claims it only with that qualification."""
+    (score_sign / SCALE_ZERO) and the SM80 / SM89 / SM90 / SM100 / SM107 backward families. A new row claims it only with that qualification."""
     fwd = {s.name for s in engines.ENGINE_SPECS if s.capabilities.zero_scale}
     bwd = {s.name for s in bwd_engines.ENGINE_SPECS if s.capabilities.zero_scale}
     assert fwd == {
@@ -239,6 +239,7 @@ def test_zero_attn_scale_claims():
         "sdpa_bwd_sm80",
         "sdpa_bwd_sm89",
         "sdpa_bwd_sm89_f16_d64",
+        "sdpa_bwd_sm90",
         "sdpa_bwd_sm80_f16_d64",
         "sdpa_bwd_sm80_f16_two_subgroup",
         "sdpa_bwd_sm100",
@@ -349,15 +350,19 @@ def test_sm120_override_admits_prepared_and_declines_legacy_routes(monkeypatch, 
     if d <= 256:
         assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=16, split_kv=2)) is None
     if d == 256:
-        assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, split_kv=1)) is not None
+        # The D256 template pages unsplit prefill tiles; mixed FP8 pages there stay on the decode tile.
+        assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, tile_n=64, split_kv=1)) is None
+        assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, tile_n=64, split_kv=2)) is not None
     if d == 512:
         for split in (1, 3):
             assert engines.mismatch(spec.capabilities, paged, engines.SdpaFwdKnobs(tile_m=64, tile_n=32, split_kv=split)) is None
         for dims in ((256, 512), (512, 256), (513, 512), (257, 512)):
             assert engines._prepared_decline_reason(spec.capabilities, replace(paged, d_qk=dims[0], d_v=dims[1]), 1) is not None
-    # THD queries over the paged pool bind on the half general tile through D128 only.
+    # THD queries over the paged pool bind on the half prefill tiles through D256, not the D512 envelopes.
     thd_paged = engines._prepared_decline_reason(spec.capabilities, replace(paged, thd=True), 1)
-    assert (thd_paged is None) == (d <= 128), thd_paged
+    assert (thd_paged is None) == (d <= 256), thd_paged
+    if d == 128:
+        assert engines._prepared_decline_reason(spec.capabilities, replace(paged, thd=True, d_qk=192), 1) is None
     for change in (dict(is_fp8=True), dict(is_mxfp8=True)):
         assert engines._prepared_decline_reason(spec.capabilities, replace(paged, **change), 1) is not None, change
     if d <= 256:
@@ -1242,6 +1247,9 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
     # The Rubin class runs the shared single-Q body, so it packs as that row does.
     sm107_bi = "sdpa_fwd_sm107_bi"
     assert by_name[sm107_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm107_shared_single_q"].pack_gqa_partial_d_shapes
+    # The SM120 class runs the general body, so it packs as that row does.
+    sm120_bi = "sdpa_fwd_sm120_bi"
+    assert by_name[sm120_bi].pack_gqa_partial_d_shapes == by_name["sdpa_fwd_sm120_f16_general"].pack_gqa_partial_d_shapes
     native_sm120 = engines.engine_name(arch="sm120")
     assert by_name[native_sm120].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
     assert by_name["sdpa_fwd_sm120_d512_paired"].pack_gqa_partial_d_shapes == frozenset({(512, 512), (576, 512)})
@@ -1277,6 +1285,7 @@ def test_pack_gqa_partial_d_shapes_in_lockstep_with_the_adapter():
             sm90_bi,
             sm100_bi,
             sm107_bi,
+            sm120_bi,
             native_sm120,
             "sdpa_fwd_sm120_d512_paired",
             *small_half_owners,

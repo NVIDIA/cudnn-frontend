@@ -30,3 +30,7 @@ def pytest_collection_modifyitems(config, items):
     if drop:
         config.hook.pytest_deselected(items=drop)
         items[:] = keep
+
+    from pr_grid_cases import select_pr_grids
+
+    select_pr_grids(config, items)

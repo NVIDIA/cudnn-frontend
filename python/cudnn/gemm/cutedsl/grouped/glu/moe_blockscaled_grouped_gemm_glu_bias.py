@@ -215,7 +215,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
           of expert[i] in the padded A tensor.
         - Expert i processes A[padded_offsets[i-1]:padded_offsets[i], :] (with padded_offsets[-1]=0)
 
-    :param streaming_signal_capacity, device_layout, use_pdl, launch_pdl_dependents_at_entry:
+    :param streaming_signal_capacity, device_layout, use_pdl, launch_pdl_dependents_at_entry, producer_is_pdl_primary:
         a streaming input producer of A and SFA; see docs/operations/moe/streaming_signal_contract.md (section 4a).
     :param compact_sfa_sf_warp: ``sfa`` is compact E8M0 rows ``[M, K / 32]`` (as an EP dispatch delivers them), not SF
         atoms; a dedicated SF warp builds the atoms (MXFP8, ``K % 512 == 0``, cluster (2, 1); contract section 4a).
@@ -286,6 +286,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
+        producer_is_pdl_primary: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled grouped GEMM GLU kernel.
 
@@ -343,6 +344,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
             device_layout=device_layout,
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+            producer_is_pdl_primary=producer_is_pdl_primary,
             # Discrete weights always launch the helper; the dynamic counter reset also needs no scheduler_counter (__call__).
             launches_helper=weight_mode == MoEWeightMode.DISCRETE,
         )
@@ -387,8 +389,6 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         # compact_sfa_sf_warp: the SF warp goes last; it consumes tile_info like the TMA warp.
         self.sf_warp_id = len(all_warps) if compact_sfa_sf_warp else None
         if compact_sfa_sf_warp:
-            if self.glu_layout != "interleaved_32":
-                raise ValueError("compact_sfa_sf_warp requires the interleaved GLU layout")
             all_warps.append(self.sf_warp_id)
             warps_wo_sched.append(self.sf_warp_id)
         self.threads_per_cta = self.threads_per_warp * len(all_warps)
@@ -1294,7 +1294,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
             amax_smem[warp_idx] = cutlass.Float32(warp_amax)
 
         # Ensure all epilogue warps complete their writes before block reduction
-        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+        self.epilog_sync_barrier.arrive_and_wait()
 
         # Block-level reduction: only first epilogue warp's lane 0 handles this
         if warp_idx == self.epilog_warp_id[0] and cute.arch.lane_idx() == 0:
@@ -1338,7 +1338,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         )
         # Fence and barrier to make sure shared memory store is visible to TMA store
         cute.arch.fence_proxy("async.shared", space="cta")
-        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+        self.epilog_sync_barrier.arrive_and_wait()
         #
         # TMA store smem to global memory
         #
@@ -1352,7 +1352,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
             # Fence and barrier to make sure shared memory store is visible to TMA store
             c_pipeline.producer_commit()
             c_pipeline.producer_acquire()
-        named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+        self.epilog_sync_barrier.arrive_and_wait()
 
     @cute.jit
     def quant_sfd_row(
@@ -1979,7 +1979,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                     sInfo[(3, tile_info_producer_state.index)] = work_tile_info.k_tile_cnt
                 cute.arch.fence_proxy("async.shared", space="cta")
 
-                named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
+                self.sched_sync_barrier.arrive_and_wait()
                 tile_info_pipeline.producer_commit(tile_info_producer_state)
                 tile_info_producer_state.advance()
 
@@ -1993,7 +1993,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                 sInfo[(2, tile_info_producer_state.index)] = cutlass.Int32(0)
                 sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(0)
             cute.arch.fence_proxy("async.shared", space="cta")
-            named_barrier_sync_unaligned(self.sched_sync_barrier.barrier_id, self.sched_sync_barrier.num_threads)
+            self.sched_sync_barrier.arrive_and_wait()
             tile_info_pipeline.producer_commit(tile_info_producer_state)
             tile_info_producer_state.advance()
             tile_info_pipeline.producer_tail(tile_info_producer_state)
@@ -3052,7 +3052,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                         )
                     # Fence and barrier to make sure shared memory store is visible to TMA store
                     cute.arch.fence_proxy("async.shared", space="cta")
-                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+                    self.epilog_sync_barrier.arrive_and_wait()
                     if cutlass.const_expr(self.overlapping_accum and self.glu_layout == "gate_then_up" and not self.generate_c):
                         if subtile_idx == self.iter_acc_early_release_in_epilogue:
                             # The D stores consume both loaded accumulator slices
@@ -3082,7 +3082,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                         # The next subtile overwrites sD/sD_col[(n + 1) % num_d_stage]: wait until the TMA store that
                         # last read that buffer is done reading (cp.async.bulk.wait_group.read num_d_stage - 1).
                         d_pipeline.producer_acquire()
-                    named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+                    self.epilog_sync_barrier.arrive_and_wait()
 
                 #
                 # Async arrive accumulator buffer empty
@@ -3112,7 +3112,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
             # Dealloc the tensor memory buffer
             #
             tmem.relinquish_alloc_permit()
-            named_barrier_sync_unaligned(self.epilog_sync_barrier.barrier_id, self.epilog_sync_barrier.num_threads)
+            self.epilog_sync_barrier.arrive_and_wait()
             tmem.free(tmem_ptr)
             #
             # Wait for C/D store complete

@@ -89,9 +89,16 @@ def row_reduction(K: int, leaf_x: Callable) -> Reduction:
 
 
 # ----------------------------------------------------------------------------- the chains
-def sf_value(fp, amax, gs):
-    """``sf_f = mul(amax, mul(gs, 1/6))``: the unrounded block scale (TE's ``vecMax * (SFScaleVal * fp4_max_inv)``)."""
-    return fp.mul(amax, fp.mul(gs, fp.const(C_SIXTH)))
+def tensor_terms(fp, gs):
+    """``(mul(gs, 1/6), div(1, gs))``: the terms of :func:`sf_value` and :func:`inv_scale` that depend on the global
+    scale alone, which a kernel may form once for every block it encodes under that scale."""
+    return fp.mul(gs, fp.const(C_SIXTH)), fp.div(fp.const(1.0), gs)
+
+
+def sf_value(fp, amax, gs, terms=None):
+    """``sf_f = mul(amax, mul(gs, 1/6))``: the unrounded block scale (TE's ``vecMax * (SFScaleVal * fp4_max_inv)``).
+    ``terms`` are the :func:`tensor_terms` of ``gs`` when already formed."""
+    return fp.mul(amax, (terms or tensor_terms(fp, gs))[0])
 
 
 def sf_quant(fp, sf_f):
@@ -99,11 +106,11 @@ def sf_quant(fp, sf_f):
     return fp.cvt_out(sf_f, E4M3_FMT)
 
 
-def inv_scale(fp, sf_d, gs):
+def inv_scale(fp, sf_d, gs, terms=None):
     """``inv = fmin(div(1, mul(sf_d, div(1, gs))), FLT_MAX)``: TE's encode scale, correctly rounded
-    (FlashInfer's default path uses ``rcp.approx.ftz`` twice here)."""
-    one = fp.const(1.0)
-    return fp.fmin(fp.div(one, fp.mul(sf_d, fp.div(one, gs))), fp.const(F32_MAX))
+    (FlashInfer's default path uses ``rcp.approx.ftz`` twice here). ``terms`` are the :func:`tensor_terms` of ``gs``
+    when already formed."""
+    return fp.fmin(fp.div(fp.const(1.0), fp.mul(sf_d, (terms or tensor_terms(fp, gs))[1])), fp.const(F32_MAX))
 
 
 def block_chain(fp, amax, gs):

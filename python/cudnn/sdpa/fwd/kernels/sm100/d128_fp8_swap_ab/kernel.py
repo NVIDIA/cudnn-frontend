@@ -7,8 +7,9 @@ The D64 flavor uses TMA zero fill for the physical tile's extra columns;
 output stores retain the runtime logical widths. Short MTP queries span
 token units sized by the live softmax columns, not padded MMA columns.
 
-Keys occupy the 128-lane MMA M axis; at most eight live packed query rows
-occupy a 16-column N tile. Four softmax warps process only the live half.
+Keys occupy the 128-lane MMA M axis; eight live packed query rows occupy
+half of a 16-column N tile, or sixteen fill it (paged D128). Four softmax
+warps process only the live columns.
 K and V alternate through five 16-KiB shared-memory slots, allowing the
 TMA producer to overlap future loads with the current MMA/softmax work.
 The remaining two warps issue MMA and TMA operations.
@@ -152,7 +153,7 @@ while TMEM_COLS < 4 * N_Q:
 O_BLOCKS = TILE_O // 128
 
 # Four softmax warps read the 128 TMEM lanes (warp_id % 4). They process
-# eight live query columns within the 16-column MMA tile; the unused P
+# eight or sixteen live query columns within the 16-column MMA tile; unused P
 # columns are zero-padded.
 COLS = getattr(PARAMS, "decode_live_columns", 0) or 16
 COL_GROUPS = N_Q // 16
@@ -962,6 +963,9 @@ def _kernel(
     rz = release_zero(rz_arg)
     # The following combine owns the reduction; one producer initializes it.
     if cutlass.const_expr(SPLIT_KV > 1 and amax_o_tensor is not None):
+        if cutlass.const_expr(use_pdl):
+            # The store would race a predecessor still reading Amax.
+            wait_on_dependent_grids()
         _initialize_split_amax(amax_o_tensor)
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     tidx, _, _ = cute.arch.thread_idx()

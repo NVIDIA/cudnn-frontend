@@ -19,18 +19,19 @@ from sm107_half_test_utils import _rubin_only
         ("bfloat16", 1, True, 64),
     ],
 )
-def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1, d=64, arch="sm107", tile_m=None):
+def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1, d=64, arch="sm107", tile_m=None, d_v=None):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100, SdpaFwdDslSm120
 
     if arch == "sm107":
         _rubin_only()
     dtype = getattr(torch, dtype_name)
+    d_v = d_v or d
     kv_dtype = getattr(torch, kv_name or dtype_name)
     h, kh, sq, page, blocks = 8, 2, 17, 16, 17
     rng = torch.Generator().manual_seed(93612)
     q = (torch.randn(5, h, sq, d, generator=rng) * 0.3).to(dtype).cuda()
     k = (torch.randn(89, kh, page, d, generator=rng) * 0.3).to(kv_dtype).cuda()
-    v = (torch.randn(89, page, kh, d, generator=rng) * 0.3).to(kv_dtype).cuda().transpose(1, 2)
+    v = (torch.randn(89, page, kh, d_v, generator=rng) * 0.3).to(kv_dtype).cuda().transpose(1, 2)
     kt = torch.stack([torch.randperm(89, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
     vt = torch.stack([torch.randperm(89, generator=rng)[:blocks] for _ in range(5)]).int().cuda()
     qlens, klens = [17, 9, 0, 1, 16], [257, 1, 0, 33, 129]
@@ -45,9 +46,9 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
         kv_lengths = [klens[i] for i in order]
         total = sum(lengths)
         qb = torch.full((b, sq, h, d), torch.nan, device="cuda", dtype=dtype)
-        ob = torch.full_like(qb, -123.0)
+        ob = torch.full((b, sq, h, d_v), -123.0, device="cuda", dtype=dtype)
         lb = torch.full((b, sq, h), -123.0, device="cuda")
-        qflat, oflat, lflat = qb.view(-1, h, d), ob.view(-1, h, d), lb.view(-1, h)
+        qflat, oflat, lflat = qb.view(-1, h, d), ob.view(-1, h, d_v), lb.view(-1, h)
         offset = 0
         for sequence, nq in zip(order, lengths):
             qflat[offset : offset + nq].copy_(q[sequence, :, :nq].transpose(0, 1))
@@ -81,7 +82,8 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
             api.check_support()
             api.compile()
             if arch == "sm120":
-                assert api._k_mod.__file__.endswith("sm120/f16_general/kernel.py")
+                expected = "sm120/d256_f16_all_compute/kernel.py" if min(d, d_v) > 240 else "sm120/f16_general/kernel.py"
+                assert api._k_mod.__file__.endswith(expected), api._k_mod.__file__
                 assert api._k_mod.PARAMS.page_size == page and api._k_mod.PARAMS.thd_varlen
             else:
                 if d == 64:
@@ -118,7 +120,7 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
                 continue
             qq = q[sequence, :, :nq].cpu().double()
             kk = k[kt[sequence].long()].cpu().transpose(0, 1).reshape(kh, page * blocks, d)[:, :nk].double().repeat_interleave(h // kh, 0)
-            vv = v[vt[sequence].long()].cpu().transpose(0, 1).reshape(kh, page * blocks, d)[:, :nk].double().repeat_interleave(h // kh, 0)
+            vv = v[vt[sequence].long()].cpu().transpose(0, 1).reshape(kh, page * blocks, d_v)[:, :nk].double().repeat_interleave(h // kh, 0)
             scores = qq @ kk.transpose(-1, -2) * d**-0.5
             diagonal = torch.arange(nq)[:, None] + nk - nq
             keys = torch.arange(nk)[None, :]
@@ -144,7 +146,8 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
     storage = f"-{kv_name}" if kv_name is not None else ""
     split_tag = f"-split{split_kv}" if split_kv > 1 else ""
     arch_tag = f"-{arch}-m{tile_m}" if arch != "sm107" else ""
-    assert_golden(f"sdpa-half-d{d}-thd-paged-{dtype_name}{storage}-cga{cga}-pack{int(packed)}-n{tile_n}{split_tag}{arch_tag}", inputs, actual)
+    width = f"d{d}" if d_v == d else f"d{d}v{d_v}"
+    assert_golden(f"sdpa-half-{width}-thd-paged-{dtype_name}{storage}-cga{cga}-pack{int(packed)}-n{tile_n}{split_tag}{arch_tag}", inputs, actual)
 
 
 @pytest.mark.parametrize("dtype_name,packed,split_kv", [("float16", False, 2), ("bfloat16", True, 9)])

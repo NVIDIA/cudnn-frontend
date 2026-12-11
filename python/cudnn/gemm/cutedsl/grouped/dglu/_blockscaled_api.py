@@ -176,10 +176,11 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
+        producer_is_pdl_primary: bool = False,
     ):
         """Initialize the GroupedGemmDgluSm100 API.
 
-        ``streaming_signal_capacity``, ``use_pdl``, ``launch_pdl_dependents_at_entry`` and ``compact_sfa_sf_warp`` are the
+        ``streaming_signal_capacity``, ``use_pdl``, ``launch_pdl_dependents_at_entry``, ``compact_sfa_sf_warp`` and ``producer_is_pdl_primary`` are the
         streaming input options of the SM100 kernel and its SM107 (Rubin) twin (dense weights, ``use_dynamic_sched``;
         compact SFA rows: MXFP8); see docs/operations/moe/streaming_signal_contract.md (sections 4a and 4c). With
         ``streaming_signal_capacity`` the ``execute`` workspace is the caller's signal workspace, which the caller resets
@@ -239,7 +240,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             keeps gate/up halves contiguous, including both output scale directions.
         :param sample_h: Optional h output (valid_m, n, 1) in D's FP8 dtype: the forward activation
             prob * silu(beta * gate) * (beta * up), column-quantized for the FC2 weight gradient.
-            Requires dswiglu, FP8 D with E8M0 scales, interleaved_32 and SM100/103/107. Give both or neither.
+            Requires dswiglu, FP8 D with E8M0 scales and SM100/103/107. Give both or neither.
         :param sample_sfh_col: Column scales of h, 1-D E8M0 (valid_m * n / 32,): one scale per 32-row block
             of a column, per expert in the MMA scale-factor layout of an n x rows operand
         """
@@ -395,6 +396,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
             compact_sfa_sf_warp=compact_sfa_sf_warp,
+            producer_is_pdl_primary=producer_is_pdl_primary,
         )
         if self._is_rubin_kernel:
             reject_rubin_streaming_options(self.streaming_options, "dglu")
@@ -812,8 +814,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         if self.h_desc is not None or self.sfh_col_desc is not None:
             self._value_error_if(self.h_desc is None or self.sfh_col_desc is None, "sample_h and sample_sfh_col must be given together")
             self._value_error_if(
-                self.act_func != "dswiglu" or not self.generate_sfd or self.glu_layout != "interleaved_32",
-                "sample_h requires dswiglu, an MXFP8 D (FP8 D with E8M0 scales) and the interleaved_32 GLU layout",
+                self.act_func != "dswiglu" or not self.generate_sfd,
+                "sample_h requires dswiglu and an MXFP8 D (FP8 D with E8M0 scales)",
             )
             self._value_error_if(n % 128 != 0, f"sample_h requires N divisible by 128, got N={n}")
             self._check_tensor_shape(self.h_desc, (tensor_m, n, 1), "h")

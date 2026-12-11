@@ -26,6 +26,7 @@ def test_flat_grid_limit_is_checked_before_launch():
             _dot_launch_grid(q_blocks, 32, 65536)
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arch", ["sm_80", "sm_89", "sm_90a", "sm_100a", "sm_103a", "sm_107a", "sm_120a"])
 @pytest.mark.parametrize("scaled", [False, True], ids=["half", "fp8"])
 def test_flat_delta_compiles_for_other_architectures(arch, scaled):
