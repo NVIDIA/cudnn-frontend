@@ -4947,12 +4947,8 @@ def _recommend_batch_invariant(kind, facts, offered):
         and bool(lead.knobs.kv_chunk_split)
         and facts.s_q * (facts.h_q // facts.h_kv) <= 8
         and swap_units * lead.knobs.split_kv <= BI_SWAP_D64_SPLIT_CTAS_PER_SM * (facts.device_sm_count or 132)
-        # Over a couple of chunks the lead holds only with the swap-AB grid's early release (its lower(): one wave, no shape
-        # overrides).
-        and (
-            lead.knobs.split_kv >= BI_SWAP_D64_SPLIT_MIN_CHUNKS
-            or (not facts.shape_overrides and swap_units * lead.knobs.split_kv <= (facts.device_sm_count or 0))
-        )
+        # Over a couple of chunks the lead holds only with the swap-AB grid's early release.
+        and (lead.knobs.split_kv >= BI_SWAP_D64_SPLIT_MIN_CHUNKS or _sm100_bi_swap.pdl_early_release(facts, lead.knobs))
     )
     quad_leads = not d64_swap_split and any(quad_grouped(plan) for plan in out)
     swap_leads = (
