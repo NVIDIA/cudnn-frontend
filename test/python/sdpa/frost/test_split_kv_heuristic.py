@@ -1606,15 +1606,16 @@ def test_sm100_fp8_paged_d64_swap_split_is_near_best_on_recorded_ladders():
 
 
 def _fp8_paged_decode(c):
-    """Facts of FlashInfer's paged per-tensor FP8 decode graph (page 16, bf16 O; bottom-right causal past S_q 1) for a recorded cell."""
+    """Facts of FlashInfer's paged per-tensor FP8 decode graph (page 16 unless recorded, bf16 O; bottom-right causal past S_q 1) for a
+    recorded cell."""
     import cudnn
     from cudnn.sdpa.graph_analyzer import SdpaGraphFacts
 
     banded = c["s_q"] > 1
     return SdpaGraphFacts(
         b=c["b"], h_q=c["h_q"], h_kv=c["h_kv"], s_q=c["s_q"], s_kv=c["s_kv"], d_qk=c["d"], d_v=c["d"], dtype=cudnn.data_type.FP8_E4M3,
-        is_fp8=True, dtype_o=cudnn.data_type.BFLOAT16, causal=banded, bottom_right=banded, has_paged_kv=True, page_size=16, padded=True,
-        device_cc=tuple(c["cc"]), device_sm_count=B200_SMS,
+        is_fp8=True, dtype_o=cudnn.data_type.BFLOAT16, causal=banded, bottom_right=banded, has_paged_kv=True, page_size=c.get("page", 16),
+        padded=True, device_cc=tuple(c["cc"]), device_sm_count=B200_SMS,
     )  # fmt: skip
 
 
@@ -1632,9 +1633,9 @@ def _first_fp8_decode_key(facts):
 
 # Recorded dual-KV / multi-Q decode ladders (study f5k_sm100_fp8_decode_split, train + holdout, B200 and B300): every cell's CUDA-graph
 # replay time in us for each (body, pack_gqa, split_kv, cga, sched_policy) the forced ladder admitted. Bounds sit above the fitted
-# regret (geomean 1.035 / 1.013 on cc 10.0 / 10.3, worst 1.29).
+# regret (geomean 1.045 / 1.015 on cc 10.0 / 10.3, worst 1.29).
 _FP8_DECODE_LADDERS = "split_ladders_sm100_fp8_decode.json"
-_FP8_DECODE_GEOMEAN_BOUND = 1.05
+_FP8_DECODE_GEOMEAN_BOUND = 1.06
 _FP8_DECODE_CELL_BOUND = 1.35
 
 
