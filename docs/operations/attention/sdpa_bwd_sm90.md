@@ -42,13 +42,13 @@ Three launches serve every graph, five when the query-head group is split:
    its accumulators match D128's. The halves add into disjoint dQ columns and keep separate turn counters and tickets,
    so the deterministic order holds per half.
 
-   **Split query-head group.** A GQA grid of `B * H_kv * ceil(S_kv / 128)` CTAs (twice that at D256) can leave most
-   of the SMs idle when `H_kv` is small. The chain then splits every key tile's group of `H_q / H_kv` query heads
-   across `splits` CTAs (a divisor of the ratio, chosen to minimize waves times heads walked per CTA; see
-   `d128_contract.relay_group_splits`). Each CTA walks its share of the heads and stores fp32 dK and dV partials in its
-   own plane instead of the outputs. A deterministic request picks the split as for a batch of one, so its dK / dV
-   summation order does not depend on the batch size. The ticket hands out key tiles split-major, so a query
-   head's key tiles are still claimed in index order;
+   **Split query-head group (default request only).** A GQA grid of `B * H_kv * ceil(S_kv / 128)` CTAs (twice that
+   at D256) can leave most of the SMs idle when `H_kv` is small. A default request then splits every key tile's group
+   of `H_q / H_kv` query heads across `splits` CTAs: a divisor of the ratio, picked by a greedy schedule of the grid
+   (`d128_contract.relay_group_splits`) and only when it is predicted to save at least 10%. Each CTA walks its share of
+   the heads and stores fp32 dK and dV partials in its own plane instead of the outputs. The split follows the batch
+   count and sets the dK / dV summation order, so a deterministic request never splits. The ticket hands out key tiles
+   key-tile-major, so a query head's key tiles are still claimed in index order;
 3. the **dQ cast** from the fp32 accumulator to the output type;
 4. with a split group, one **fold** each for dK and dV that sums the partial planes in plane order and converts.
 

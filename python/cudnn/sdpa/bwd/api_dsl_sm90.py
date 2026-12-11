@@ -21,7 +21,7 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
     The key-owner kernel accumulates dK / dV in registers and adds each step's dQ into an FP32 accumulator; a
     deterministic request adds them in a fixed per-query-tile turn order (bitwise repeatable), the default request as
     they are staged. The workspace holds the FP32 dQ accumulator, the delta rows and the turn counters, plus FP32 dK / dV
-    partial planes when an under-filled GQA grid splits each query-head group across CTAs.
+    partial planes when a default request on an under-filled GQA grid splits each query-head group across CTAs.
     """
 
     _NAME = "sdpa_bwd_sm90"
@@ -165,7 +165,8 @@ class SdpaBwdDslSm90(SdpaBwdDsl):
 
         diagonal_offset = (sk - sq if self.causal_bottom_right else 0) if self.is_causal else None
         sms = device_info(resolve_device(self.q_desc.device)).sm_count
-        self.group_splits = relay_group_splits(b, hk, sq, sk, d, h // hk, sms, diagonal_offset, bool(self.deterministic))
+        # the split's dK / dV summation order follows the batch count: a deterministic request keeps one CTA per key tile
+        self.group_splits = 1 if self.deterministic else relay_group_splits(b, hk, sq, sk, d, h // hk, sms, diagonal_offset)
         self._implementation = RELAY
         self._is_supported = True
         return True

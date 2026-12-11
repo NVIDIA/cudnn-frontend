@@ -531,32 +531,31 @@ def test_three_launches_without_allocation_or_sync():
 
 
 def test_group_split_choice():
-    """The split divides the head ratio, leaves MHA alone, splits an under-filled GQA grid, and ignores the batch count under a
-    deterministic request (its dK / dV summation order follows the split)."""
+    """The split divides the head ratio, leaves MHA alone and splits an under-filled GQA grid."""
     from cudnn.sdpa.bwd.d128_contract import relay_group_splits
 
     for d in (64, 128, 192, 256):
         for ratio in (1, 2, 3, 4, 8, 16):
             for s in (1, 129, 877, 4096):
                 for offset in (None, 0):
-                    picks = {(b, det): relay_group_splits(b, 2, s, s, d, ratio, 132, offset, det) for b in (1, 4, 32) for det in (False, True)}
-                    assert all(ratio % p == 0 for p in picks.values())
-                    assert ratio > 1 or set(picks.values()) == {1}
-                    assert len({picks[(b, True)] for b in (1, 4, 32)}) == 1
+                    picks = {relay_group_splits(b, 2, s, s, d, ratio, 132, offset) for b in (1, 4, 32)}
+                    assert all(ratio % p == 0 for p in picks)
+                    assert ratio > 1 or picks == {1}
     assert relay_group_splits(1, 3, 877, 877, 128, 16, 132) > 1
-    assert relay_group_splits(1, 2, 1024, 1024, 128, 16, 132, 0, True) > 1
+    assert relay_group_splits(1, 2, 1024, 1024, 128, 16, 132, 0) > 1
 
 
 @requires_hopper
 @pytest.mark.parametrize("deterministic", [True, False], ids=["deterministic", "default"])
 @pytest.mark.parametrize("d,causal", [(128, True), (64, False), (_WIDE, True), (256, False)], ids=["d128-causal", "d64", "d192x128-causal", "d256"])
 def test_split_group_matches_fp64_and_repeats_dk_dv(d, causal, deterministic):
-    """An under-filled GQA grid splits each KV head's query heads across CTAs: their fp32 dK / dV partial planes fold in plane
-    order after the main kernel, so dK and dV repeat bitwise under either request, and dQ too under a deterministic one."""
+    """A default request on an under-filled GQA grid splits each KV head's query heads across CTAs: their fp32 dK / dV partial
+    planes fold in plane order after the main kernel, so dK and dV still repeat bitwise. A deterministic request keeps one CTA
+    per key tile (the split follows the batch count) and repeats dQ too."""
     case = _case(torch.bfloat16, d, causal, 1, 16, 2, 385, 385, deterministic=deterministic)
     names = cuda_launch_names(lambda: case.graph.execute(case.pack, case.workspace))
     if names is not None:
-        assert sum("fold_dkv" in name for name in names[0]) == 2, names[0]
+        assert sum("fold_dkv" in name for name in names[0]) == (0 if deterministic else 2), names[0]
     torch.cuda.synchronize()
     repeat = ("dq", "dk", "dv") if deterministic else ("dk", "dv")
     first = {name: case.tensors[name].clone() for name in repeat}

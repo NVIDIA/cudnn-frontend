@@ -248,40 +248,21 @@ def _split_makespan(batch, kv_heads, sq, skv, d, ratio, splits, sms, diagonal_of
 
 
 @functools.lru_cache(maxsize=1024)
-def relay_group_splits(batch, kv_heads, sq, skv, d, ratio, sms, diagonal_offset=None, deterministic=False):
+def relay_group_splits(batch, kv_heads, sq, skv, d, ratio, sms, diagonal_offset=None):
     """How many CTAs share each key tile, each walking ``ratio / splits`` of its query heads (a divisor of the ratio).
 
     Splitting fills a grid of ``batch * kv_heads * ceil(S_kv / 128)`` CTAs (twice that at D 256) that leaves SMs idle, and
     evens out causal key tiles of unequal length; each split adds fixed work per CTA and an fp32 dK / dV partial plane. The
-    pick minimizes a greedy schedule of the grid in claim order. A deterministic request must not depend on the batch count
-    (batch invariance), so it takes the split with the smallest worst regret over batches of 1, 4 and 16."""
+    pick minimizes a greedy schedule of the grid in claim order. The split depends on the batch count and sets the dK / dV
+    summation order, so a deterministic (batch-invariant) request must not use it."""
     if ratio <= 1 or sms <= 0:
         return 1
+    if batch * kv_heads * relay_halves(d) * ((skv + 127) // 128) * ratio > _SPLIT_MAX_ITEMS:
+        return 1
     candidates = [s for s in range(1, ratio + 1) if ratio % s == 0]
-
-    def costs(b):
-        if b * kv_heads * relay_halves(d) * ((skv + 127) // 128) * ratio > _SPLIT_MAX_ITEMS:
-            return None
-        return {s: _split_makespan(b, kv_heads, sq, skv, d, ratio, s, sms, diagonal_offset) for s in candidates}
-
-    if not deterministic:
-        c = costs(batch)
-        if c is None:
-            return 1
-        pick = min(candidates, key=lambda s: (c[s], s))
-        return pick if c[pick] < _SPLIT_MIN_GAIN * c[1] else 1
-    regret = {s: 1.0 for s in candidates}
-    first = None
-    for b in (1, 4, 16):
-        c = costs(b)
-        if c is None:
-            break
-        first = first or c
-        best = min(c.values())
-        for s in candidates:
-            regret[s] = max(regret[s], c[s] / best)
-    pick = min(candidates, key=lambda s: (regret[s], s))
-    return pick if first is not None and first[pick] < _SPLIT_MIN_GAIN * first[1] else 1
+    cost = {s: _split_makespan(batch, kv_heads, sq, skv, d, ratio, s, sms, diagonal_offset) for s in candidates}
+    pick = min(candidates, key=lambda s: (cost[s], s))
+    return pick if cost[pick] < _SPLIT_MIN_GAIN * cost[1] else 1
 
 
 def relay_workspace_layout(batch, heads, sq, d, kv_heads=None, skv=None, dv=None, splits=1):
