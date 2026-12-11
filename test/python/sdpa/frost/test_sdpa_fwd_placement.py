@@ -11,6 +11,7 @@ validation; tuning a real workload's ranking must not change these contracts.
 from unittest.mock import Mock
 
 import itertools
+from types import SimpleNamespace
 
 import pytest
 
@@ -885,6 +886,11 @@ def test_sm120_paged_thd_packed_placement_properties():
     assert not lead(**mtp), "a THD multi-token D128 graph leads on the decode-tile rule (the decode tile is dense-only)"
     short_cache = dict(s_q=16, b=1, h_q=16, h_kv=8, d_qk=64, d_v=64)
     assert lead(s_kv=placement.SM120_PAGED_THD_SHORT_MIN_KV, **short_cache) and not lead(s_kv=placement.SM120_PAGED_THD_SHORT_MIN_KV - 1, **short_cache)
+    # Padded (per-sequence) Stats have no THD split, so a launch that leads only on the split stays with the backend.
+    for split_only in (dict(s_q=16, b=1, h_q=16, h_kv=8), dict(s_q=8, b=8, h_q=1, h_kv=1)):  # packed GQA, unpacked MHA
+        split_only.update(s_kv=4096, d_qk=128, d_v=128)
+        assert lead(**split_only) and not lead(stats_t=SimpleNamespace(ragged_offset=None), **split_only), f"{split_only}: padded Stats lead"
+        assert lead(stats_t=SimpleNamespace(ragged_offset=object()), **split_only), f"{split_only}: ragged Stats lose the split lead"
 
 
 @pytest.mark.L0
@@ -1278,7 +1284,7 @@ def test_sm120_paged_thd_split_proposed_and_admitted():
         ctas = x.b * (x.h_q // g) * -(-x.s_q * g // 128) * (k.split_kv or 1)
         assert k.split_kv > 1 and ctas <= 188 < 2 * ctas, (x, k)
     assert (first(row, f(b=64, max_total_seq_len_q=512)).split_kv or 1) == 1  # 1024 unsplit units: past five waves
-    for x in (f(window_left=1024), f(has_sink=True)):
+    for x in (f(window_left=1024), f(has_sink=True), f(stats_t=SimpleNamespace(ragged_offset=None))):
         assert first(row, x).split_kv in (None, 1), x
 
 

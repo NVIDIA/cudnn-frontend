@@ -1570,6 +1570,11 @@ def effective_tile_ns(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
     return capabilities.tile_ns
 
 
+def thd_stats_ragged(facts: "ga.SdpaGraphFacts") -> bool:
+    """No Stats output, or Stats in the packed ragged layout a THD split's combine writes (not padded per sequence)."""
+    return facts.stats_t is None or getattr(facts.stats_t, "ragged_offset", None) is not None
+
+
 def sm90_paged_thd_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
     """SM90 half THD queries over paged K/V (the three-WG body): PackGQA and the packed split apply."""
     return (
@@ -1577,7 +1582,7 @@ def sm90_paged_thd_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
         and facts.thd
         and facts.has_paged_kv
         and not (facts.is_fp8 or facts.is_mxfp8 or facts.has_epilogue_gate)
-        and (facts.stats_t is None or getattr(facts.stats_t, "ragged_offset", None) is not None)
+        and thd_stats_ragged(facts)
     )
 
 
@@ -1591,7 +1596,7 @@ def sm120_thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts
         and facts.thd
         and facts.has_paged_kv
         and not (facts.is_fp8 or facts.is_mxfp8 or facts.has_epilogue_gate)
-        and (facts.stats_t is None or getattr(facts.stats_t, "ragged_offset", None) is not None)
+        and thd_stats_ragged(facts)
     )
 
 

@@ -720,6 +720,7 @@ from .engines import (
     rubin_dense_d128_shared_leg,
     sm100_legacy_policy_spec,
     sm90_wide_head_mismatch,
+    thd_stats_ragged,
 )
 
 LEAD = "lead"  # FROST's proposals ahead of the backend block
@@ -848,8 +849,11 @@ SM120_PAGED_THD_SPLIT_WIDE_MIN_KV = 2048  # ... over SM120_PAGED_THD_SHORT_MIN_K
 
 
 def _sm120_paged_thd_split_lead(facts, units: int) -> bool:
-    """Whether a plain short THD launch of ``units`` 128-row units leads on the general tile's KV split (module docstring)."""
+    """Whether a plain short THD launch of ``units`` 128-row units leads on the general tile's KV split (module docstring). Padded
+    Stats have no split, and the unsplit launch trails."""
     if units >= SM120_PAGED_THD_SPLIT_MAX_UNITS or facts.d_qk != facts.d_v or facts.window_left is not None or facts.has_sink:
+        return False
+    if not thd_stats_ragged(facts):
         return False
     if facts.d_qk == SM120_PAGED_THD_NARROW_HEAD:
         return facts.s_kv >= SM120_PAGED_THD_SHORT_MIN_KV
