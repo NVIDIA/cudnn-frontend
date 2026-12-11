@@ -111,7 +111,8 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     # entries that carry no PDL form (api_dsl declines that pair), so a sink plan launches plain.
     use_pdl = graph_pdl_default() and not facts.has_sink
     # One CTA per (batch, head unit, chunk): a unit is a KV head's packed group or one Q head (<= 16 live rows either way).
+    # An execute-time shape override can rebind B past the build-time grid, so such a plan keeps the grid-exit release.
     ctas = facts.b * (facts.h_kv if knobs.pack_gqa else facts.h_q) * knobs.split_kv
-    early = use_pdl and ctas <= (facts.device_sm_count or 0)
+    early = use_pdl and not facts.shape_overrides and ctas <= (facts.device_sm_count or 0)
     geometry = Geometry(SWAP_AB, QUERY_TILE, head_dim=head_dim, live_columns=live_columns, early_q=True, use_pdl=use_pdl, pdl_early_release=early)
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)
