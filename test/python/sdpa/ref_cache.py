@@ -75,6 +75,7 @@ _REF_SOURCES = (  # CLOSED under its own relative / `sdpa.` imports (pinned by t
     "sdpa/fp8.py",
     "sdpa/mxfp8.py",
     "sdpa/mxfp8_quant.py",
+    "sdpa/mhas_fuzz.py",
     "sdpa/block_scale_o_ref.py",
     "sdpa/random_config.py",
     "sdpa/ci_mode.py",

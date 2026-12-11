@@ -4820,7 +4820,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.paged
             and not self.thd
             and not self._low_bit_kv
-            and (0 < decode_rows <= 8 or fp8_d64_decode or (not self._fp8 and d128_live_columns(self.s_q_max, decode_pack, self._device_cc)))
+            and (0 < decode_rows <= 8 or fp8_d64_decode or d128_live_columns(self.s_q_max, decode_pack, self._device_cc))
             and (
                 (not self._fp8 and params.dtype_o in (-1, params.dtype_qkv))
                 or (
@@ -4845,7 +4845,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.score_max_desc is None
             and self.score_sum_exp_desc is None
         ):
-            live = 8 if self._fp8 else d128_live_columns(self.s_q_max, decode_pack, self._device_cc)
+            live = 8 if fp8_d64_decode else d128_live_columns(self.s_q_max, decode_pack, self._device_cc) or 8
             params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live)
         return params
 
@@ -6549,7 +6549,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._not_implemented_error_if(scale_mode != _SM90_SCALE_POSITIVE, "SM90 batch-invariant SDPA requires a positive attn_scale")
             self._not_implemented_error_if(self.bias_desc is not None, "SM90 batch-invariant SDPA does not support an additive bias")
             self._not_implemented_error_if(
-                self.flavor == _SM90_D128_FLAVOR and (self.seq_q_lens_present or self.seq_kv_lens_present),
+                self.flavor == _SM90_D128_FLAVOR and not self.thd and (self.seq_q_lens_present or self.seq_kv_lens_present),
                 "SM90 batch-invariant D128 placement serves uniform lengths only; per-batch lengths run on the 64/64 tile",
             )
             if self.split_kv > 1:
