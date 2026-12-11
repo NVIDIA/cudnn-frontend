@@ -35,6 +35,24 @@ def test_batch_invariant_bf16_chunk_rule_bounds_the_chain():
             previous = c
 
 
+@pytest.mark.parametrize("family", ["sm_100", "sm_103"])
+def test_batch_invariant_bf16_decode_placement_spreads_the_weight(family):
+    """At decode a bf16 weight streams on 1-CTA tiles with no N cluster, at the narrowest tile whose CTAs fit one wave."""
+    from cudnn.gemm.batch_invariant import _schedule as S
+    from cudnn.gemm.batch_invariant._knobs import TILES_N
+
+    part = S.PART_TABLE[family]
+    cap = dict(part.capacity)
+    for n in (2048, 4096, 4608, 5120, 6400, 8704, 10240, 16384):
+        for k in (2048, 4608, 8192, 16384):
+            if S.chunks_for(n, k) != 1:
+                continue
+            want = min(t for t in TILES_N if -(-n // t) <= cap[1])
+            for m in (1, 8, 32, 64):
+                knobs = S._pick(m, n, k, "k", "bf16", 1, part, part.sm_count, part.l2_bytes, cap)
+                assert (knobs.cluster_n, knobs.use_2cta_instrs, knobs.tile_n) == (1, False, want), (n, k, m, knobs)
+
+
 def _sm100_host(monkeypatch):
     """Substitute only the device probe and kernel compilation; selection uses the shipped manifest."""
     from cudnn.engines.base import CompiledPlan
