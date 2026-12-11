@@ -39,9 +39,9 @@ the suites of those rows run on cc 8.6 as they do on cc 8.9.
 | cc 8.0 (A100, 108 SMs) | the targeted set (last command below), L0 | 3817 passed, 1279 skipped; none failed |
 | cc 8.6 (RTX A6000, 84 SMs) | the targeted set (last command below), L0 | 3564 passed, 1532 skipped; none failed |
 | cc 9.0 (H100, 132 SMs) | the targeted set (last command below), L0 | 3747 passed, 1349 skipped; none failed |
-| cc 10.3 (B300, 148 SMs) | the targeted set (last command below), L0 | 4071 passed, 1032 skipped; none failed |
-| cc 10.7 | the targeted set (last command below), L0 | 3725 passed, 1378 skipped; none failed |
-| cc 12.0 (RTX 5090, 170 SMs) | the targeted set (last command below), L0 | 3924 passed, 1177 skipped; none failed |
+| cc 10.3 (B300, 148 SMs) | the targeted set (last command below), L0 | 4074 passed, 1032 skipped; none failed |
+| cc 10.7 | the targeted set (last command below), L0 | 3728 passed, 1378 skipped; none failed |
+| cc 12.0 (RTX 5090, 170 SMs) | the targeted set (last command below), L0 | 3929 passed, 1177 skipped; none failed |
 
 Runtime on every device: PyTorch 2.15.0+cu132, CUDA 13.2, cuDNN 92900, CuTe DSL
 4.8.1 (compiles with CUDA 13.4), TVM FFI 0.1.16. The cc 8.6 device ran driver

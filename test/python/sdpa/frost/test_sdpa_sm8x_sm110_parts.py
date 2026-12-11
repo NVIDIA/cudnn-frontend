@@ -19,6 +19,12 @@ pytestmark = [pytest.mark.L0]
 A100, GA10X = native_sm80.SMEM_OPTIN_BYTES[(8, 0)], native_sm80.SMEM_OPTIN_BYTES[(8, 9)]
 
 
+@pytest.fixture(autouse=True)
+def _dsl_compiler_is_not_read(monkeypatch):
+    """These tests read the architecture tables: the compiler the installed DSL is bound to does not decide them."""
+    monkeypatch.setattr(buffers, "_cutedsl_compiler_version", lambda: None)
+
+
 def _fwd_facts(**over):
     base = dict(b=2, h_q=4, h_kv=4, s_q=512, s_kv=512, d_qk=128, d_v=128, dtype=cudnn.data_type.BFLOAT16, dtype_o=cudnn.data_type.BFLOAT16, device_cc=(8, 9))
     base.update(over)

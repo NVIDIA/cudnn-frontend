@@ -2333,8 +2333,20 @@ def _sm100_d256_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[s
     return None
 
 
+def _dense_flex_pitch_mismatch(facts: "ga.SdpaGraphFacts") -> Optional[str]:
+    """The dense-flex adapters' TMA rule on each dense data port: every extent above one at a multiple of 8 elements."""
+    if facts.thd:
+        return None
+    from cudnn.sdpa.layout import tma_dense_layout_ok
+
+    for name, dim, stride in facts.port_layouts:
+        if name.lower() in ("q", "k", "v", "o", "do", "dq", "dk", "dv") and not tma_dense_layout_ok(tuple(dim), tuple(stride)):
+            return f"{name} needs non-overlapping dense strides with D stride 1 and 16-byte outer pitches; got stride {tuple(stride)}"
+    return None
+
+
 def _sm100_d256_launch_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
-    return _sm100_d256_head_mismatch(facts, version) or _sm107_chunk_launch_mismatch(facts, version)
+    return _sm100_d256_head_mismatch(facts, version) or _dense_flex_pitch_mismatch(facts) or _sm107_chunk_launch_mismatch(facts, version)
 
 
 def _sm100_d192_head_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
@@ -2444,7 +2456,7 @@ def _sm107_d192_spec() -> EngineSpec:
 def _sm107_d256_envelope_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
     if not _sm107_d256_envelope(facts.d_qk, facts.d_v):
         return "the cc 10.7 D256-geometry backward serves D_QK and D_V up to 256 in multiples of 8, other than (256, 256) and (192, 128)"
-    return _sm107_chunk_launch_mismatch(facts, version)
+    return _dense_flex_pitch_mismatch(facts) or _sm107_chunk_launch_mismatch(facts, version)
 
 
 def _sm107_d256_envelope_spec() -> EngineSpec:

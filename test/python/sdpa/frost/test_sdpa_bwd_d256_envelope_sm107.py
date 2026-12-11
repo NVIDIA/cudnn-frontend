@@ -16,6 +16,24 @@ pytestmark = [pytest.mark.L0, requires_dsl]
 _ENGINE = "sdpa_bwd_sm107_d256_envelope"
 
 
+def _padded_sequence_pitch(shape):
+    """BSHD rows one element apart: nonoverlapping, with a sequence pitch that is not a multiple of 8 elements."""
+    b, h, s, d = shape
+    return [s * (h * d + 1), d, h * d + 1, 1]
+
+
+@pytest.mark.parametrize("engine,cc,d,dv", [(_ENGINE, (10, 7), 128, 128), ("sdpa_bwd_sm100_d256", (10, 0), 64, 128)])
+def test_dense_pitch_is_checked_at_admission(monkeypatch, engine, cc, d, dv):
+    """A dense port whose sequence pitch is not 16-byte aligned is declined by the row, before lowering."""
+    from cudnn.frost import buffers
+
+    monkeypatch.setattr(buffers, "_cutedsl_has_sm107", lambda: True)
+    monkeypatch.setattr(buffers, "_cutedsl_compiler_version", lambda: None)
+    assert _decline_reason(monkeypatch, engine=engine, cc=cc, d=d, d_v=dv, hq=1) is None
+    reason = _decline_reason(monkeypatch, engine=engine, cc=cc, d=d, d_v=dv, hq=1, stride_fn={"q": _padded_sequence_pitch})
+    assert reason is not None and "16-byte outer pitches" in reason, reason
+
+
 @pytest.mark.parametrize(
     "d,dv,served",
     [
