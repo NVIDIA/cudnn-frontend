@@ -86,7 +86,7 @@ from launch_records import assert_facts_equal_the_launch  # noqa: E402
 
 pytestmark = [pytest.mark.L0]
 
-SYMBOL = "cudnn_kernel_cutlass_frost_attention_prepare_"
+SYMBOL = "cudnn_kernel_cutlass_frost_attn_prep_"
 TOKENS = (1, 2, 3, 4, 8, 16, 17, 32, 64, 160, 1024)
 
 

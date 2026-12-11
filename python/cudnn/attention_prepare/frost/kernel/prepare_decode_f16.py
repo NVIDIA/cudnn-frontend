@@ -136,7 +136,7 @@ def _load_int(addr, wide: cutlass.Constexpr[bool]):
 
 
 @cute.kernel
-def frost_attention_prepare(
+def frost_attn_prep(
     cfg: cutlass.Constexpr,
     q: cutlass.Int64,  # device addresses: bf16 [T, HEADS, D] / [T, KV_HEADS, D] views, D contiguous
     gate: cutlass.Int64,
@@ -279,7 +279,7 @@ def frost_attention_prepare(
         st_global(copy_out, cw, INT32)
 
 
-frost_attention_prepare.set_name_prefix("cudnn")
+frost_attn_prep.set_name_prefix("cudnn")
 
 #: the kernel's operand addresses and byte strides, in launch order (the host entry builds a launch's arguments by these names)
 OPERANDS = ("q", "gate", "k", "v", "q_weight", "k_weight", "cos_sin", "positions", "k_pool", "v_pool", "slot_mapping", "q_out", "gate_out")
@@ -340,7 +340,7 @@ def launch(
 ):
     """One launch: grid ``(rows, HEADS + KV_HEADS, 1)``, ``cfg.THREADS`` threads, the programmatic-stream-serialization attribute
     under ``cfg.PDL``.  ``rows`` (the tokens), every address and every stride are runtime arguments; the config is the compile key."""
-    frost_attention_prepare(
+    frost_attn_prep(
         cfg,
         q,
         gate,
