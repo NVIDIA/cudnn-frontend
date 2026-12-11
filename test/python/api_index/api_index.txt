@@ -1648,6 +1648,9 @@ cudnn.ops.SimplifiedSparseAttentionMetadata
 cudnn.ops.SimplifiedSparseAttentionMetadata.all_query_rows_valid
 cudnn.ops.SimplifiedSparseAttentionMetadata.fuse_boundary_ops
 cudnn.ops.b2b_causal_conv1d
+cudnn.ops.batch_invariant_moe_bf16_forward
+cudnn.ops.batch_invariant_moe_fp4_forward
+cudnn.ops.batch_invariant_moe_fp8_per_tensor_forward
 cudnn.ops.block_sparse_attention_backward
 cudnn.ops.block_sparse_attention_backward_jax
 cudnn.ops.block_sparse_attention_backward_metadata
@@ -1662,6 +1665,8 @@ cudnn.ops.cutemok_backward
 cudnn.ops.cutemok_forward
 cudnn.ops.cutemok_prepare
 cudnn.ops.cutemok_quantize_weights
+cudnn.ops.deco_attention_forward
+cudnn.ops.deco_attention_prepare_forward
 cudnn.ops.dense_gemm_backward
 cudnn.ops.dense_gemm_forward
 cudnn.ops.dense_indexer_kl_forward
@@ -1771,6 +1776,7 @@ cudnn.ops.nvfp4_block_scale_quantize_forward
 cudnn.ops.nvfp4_qdq_forward
 cudnn.ops.nvfp4_qdq_grouped_forward
 cudnn.ops.nvfp4_quantize_forward
+cudnn.ops.prepare_batch_invariant_moe_weights
 cudnn.ops.prepare_mok_training
 cudnn.ops.qsa_backward
 cudnn.ops.qsa_forward

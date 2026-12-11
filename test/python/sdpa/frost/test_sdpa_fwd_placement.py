@@ -684,6 +684,25 @@ def test_sm100_fp8_paged_d128_q1_unit_cap_per_o_dtype(cc):
 
 
 @pytest.mark.L0
+def test_sm100_fp8_paged_d128_q1_group16_leads_past_the_unit_cap():
+    """A cc 10.0 half-O group of 16 at s_q == 1 leads past the unit cap (it rides sixteen live swap-AB columns); FP8 O, cc 10.3, a
+    group of 8 and a cache past the measured range keep the cap."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100_fp8")
+    graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": (10, 0), "device_sm_count": 148, "s_q": 1, "h_kv": 4, "s_kv": 4096}
+    cap = placement.SM100_FP8_PAGED_D128_Q1[((10, 0), "BFLOAT16")][0]
+    past = {**graph, "b": cap // 4 + 1}
+    for dtype_o in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF):
+        assert placement.place(spec, _facts(**{**past, "h_q": 64, "dtype_o": dtype_o})) == placement.LEAD
+    assert placement.place(spec, _facts(**{**past, "h_q": 32})) == placement.TRAIL
+    assert placement.place(spec, _facts(**{**past, "h_q": 64, "device_cc": (10, 3)})) == placement.TRAIL
+    assert placement.place(spec, _facts(**{**past, "h_q": 64, "s_kv": heuristics.SM100_FP8_SWAP_AB_LIVE16_MAX_KV + 1})) == placement.TRAIL
+    fp8_cap = placement.SM100_FP8_PAGED_D128_Q1[((10, 0), "FP8_E4M3")][0]
+    assert placement.place(spec, _facts(**{**graph, "b": fp8_cap // 4 + 1, "h_q": 64, "dtype_o": cudnn.data_type.FP8_E4M3})) == placement.TRAIL
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("kind", ["A", "FALLBACK"])
 def test_propose_ranks_the_rubin_fp8_row_first_without_the_flag(monkeypatch, kind):
     """The arm is wired into place(): with recommend mocked and the flag deleted, propose puts the row ahead of the backend
@@ -807,13 +826,60 @@ def test_sm120_paged_thd_half_placement_properties():
             if q == 1:
                 assert not any(row), f"{where}: a decode row leads"
             if q <= short:
-                assert not any(row) or (d <= placement.SM120_PAGED_THD_NARROW_HEAD and window is None and not sink), f"{where}: leads"
-                assert row == sorted(row, reverse=True), f"{where}: a bigger batch turns a trail into a lead"
+                packed_d128 = q <= placement.SM120_PAGED_THD_PACK_WIDE_MAX_SQ and h_q // h_kv >= placement.SM120_PAGED_THD_PACK_WIDE_MIN_GROUP
+                assert not any(row) or (window is None and not sink), f"{where}: a masked short query leads"
+                assert not any(row) or d <= placement.SM120_PAGED_THD_NARROW_HEAD or packed_d128, f"{where}: leads"
+                if q > placement.SM120_PAGED_THD_PACK_MAX_SQ:
+                    assert row == sorted(row, reverse=True), f"{where}: a bigger batch turns a trail into a lead"
             for b, lead in zip(batches, row):
                 cell = dict(s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d, window_left=window, has_sink=sink)
                 assert not lead or at(engine, sms=376, **cell), f"{where} b{b}: a bigger GPU trails"
                 if engine == fast:
                     assert not lead or at(8, **cell), f"{where} b{b}: a fast backend lead engine hands FROST the lead"
+
+
+@pytest.mark.L0
+def test_sm120_paged_thd_packed_placement_properties():
+    """SM120 short GQA THD queries over paged K/V that lead on the packed general tile: only plain D64 / D128 graphs, D128 only at
+    the shorter queries and larger groups; once the packed launch leads, a bigger batch, a longer cache or a bigger GPU keeps it
+    leading; MHA leads no packed D128 cell."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
+    paged = dict(thd=True, has_paged_kv=True, page_size=16, device_cc=(12, 0), dtype=cudnn.data_type.BFLOAT16)
+    batches = (1, 2, 4, 8, 16, 32, 64)
+
+    def lead(sms=188, **over):
+        return placement.place(spec, _facts(**{**paged, **over, "device_sm_count": sms})) == placement.LEAD
+
+    for (h_q, h_kv), d, q, s_kv in itertools.product(((16, 8), (32, 8), (64, 4), (64, 16), (128, 8)), (64, 128), (2, 16, 32, 48, 64), (512, 65536)):
+        group = h_q // h_kv
+        for window, sink in ((None, False), (127, False), (None, True)):
+            row = [lead(s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d, window_left=window, has_sink=sink) for b in batches]
+            where = f"h{h_q}/{h_kv} d{d} q{q} kv{s_kv} window {window} sink {sink}"
+            if window is not None or sink:
+                assert not any(row), f"{where}: a masked short query leads"
+                continue
+            if d == 128:
+                wide = q <= placement.SM120_PAGED_THD_PACK_WIDE_MAX_SQ and group >= placement.SM120_PAGED_THD_PACK_WIDE_MIN_GROUP
+                assert not any(row) or wide, f"{where}: D128 leads outside the packed band"
+            first = row.index(True) if True in row else len(row)
+            if d == 128:
+                assert all(row[first:]), f"{where}: a bigger batch turns a packed lead into a trail"
+            for b, led in zip(batches, row):
+                cell = dict(s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=s_kv, d_qk=d, d_v=d)
+                assert not led or lead(sms=376, **cell), f"{where} b{b}: a bigger GPU trails"
+                if led and s_kv == 512:
+                    assert lead(**{**cell, "s_kv": 65536}), f"{where} b{b}: a longer cache trails"
+    for (h_q, h_kv), q, b in itertools.product(((129, 1), (192, 1), (512, 2)), (2, 16, 32), batches):
+        assert not lead(s_q=q, b=b, h_q=h_q, h_kv=h_kv, s_kv=2048, d_qk=128, d_v=128), f"h{h_q}/{h_kv} q{q} b{b}: leads with no packed plan"
+    big = dict(s_q=16, b=64, h_kv=8, s_kv=4096)
+    assert not lead(h_q=8, d_qk=128, d_v=128, **big), "MHA leads a packed D128 cell"
+    assert lead(h_q=32, d_qk=128, d_v=128, **big) and lead(h_q=64, d_qk=64, d_v=64, **big), "no packed lead at all"
+    mtp = dict(s_q=2, b=2, h_q=64, h_kv=8, s_kv=1024, d_qk=128, d_v=128, causal=True, bottom_right=True)
+    assert not lead(**mtp), "a THD multi-token D128 graph leads on the decode-tile rule (the decode tile is dense-only)"
+    short_cache = dict(s_q=16, b=1, h_q=16, h_kv=8, d_qk=64, d_v=64)
+    assert lead(s_kv=placement.SM120_PAGED_THD_SHORT_MIN_KV, **short_cache) and not lead(s_kv=placement.SM120_PAGED_THD_SHORT_MIN_KV - 1, **short_cache)
 
 
 @pytest.mark.L0

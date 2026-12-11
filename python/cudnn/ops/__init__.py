@@ -15,6 +15,10 @@ from typing import Any
 _OPTIONAL_DEPENDENCY_INSTALL_HINT = "Install with 'pip install nvidia-cudnn-frontend[cutedsl]'"
 
 _LAZY_EXPORTS = {
+    "prepare_batch_invariant_moe_weights": ("cudnn.moe.batch_invariant.api", "prepare_batch_invariant_moe_weights"),
+    "batch_invariant_moe_bf16_forward": ("cudnn.moe.batch_invariant.api", "batch_invariant_moe_bf16_forward"),
+    "batch_invariant_moe_fp8_per_tensor_forward": ("cudnn.moe.batch_invariant.api", "batch_invariant_moe_fp8_per_tensor_forward"),
+    "batch_invariant_moe_fp4_forward": ("cudnn.moe.batch_invariant.api", "batch_invariant_moe_fp4_forward"),
     "sdpa_forward_jax": ("cudnn.sdpa.jax_api", "sdpa_forward_jax"),
     "sdpa_backward_jax": ("cudnn.sdpa.jax_api", "sdpa_backward_jax"),
     "dense_indexer_kl_forward": ("cudnn.simplified_sparse_attention.api", "dense_indexer_kl_forward"),
@@ -27,6 +31,8 @@ _LAZY_EXPORTS = {
     "dense_gemm_forward": ("cudnn.gemm.cake.dense", "dense_gemm_forward"),
     "dense_gemm_backward": ("cudnn.gemm.cake.dense", "dense_gemm_backward"),
     "gemm_glu_forward": ("cudnn.gemm.cutedsl.dense.swiglu.api", "gemm_glu_forward"),
+    "deco_attention_prepare_forward": ("cudnn.deco_attention.api", "deco_attention_prepare_forward"),
+    "deco_attention_forward": ("cudnn.deco_attention.api", "deco_attention_forward"),
     "gemm_glu_forward_jax": ("cudnn.gemm.cutedsl.dense.swiglu.jax_api", "gemm_glu_forward_jax"),
     "grouped_gemm_dglu_backward": ("cudnn.gemm.cutedsl.grouped.dglu.api", "grouped_gemm_dglu_backward"),
     "grouped_gemm_wgrad_backward": ("cudnn.gemm.cutedsl.grouped.wgrad.api", "grouped_gemm_wgrad_backward"),

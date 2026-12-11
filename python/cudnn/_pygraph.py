@@ -114,7 +114,7 @@ def _destroy_default_handles() -> None:
 atexit.register(_destroy_default_handles)
 
 
-_PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive"})
+_PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive", "enable_pdl"})
 # Integer python-only attributes whose 0 is the default (off): ``causal_exclude_own_block=0`` is plain causal.
 _PYTHON_ONLY_ZERO_OFF_ATTRS = frozenset({"causal_exclude_own_block"})
 
@@ -1047,8 +1047,10 @@ class pygraph:
         usage, and auto-marking it would make its uid required in the variant
         pack.
         """
-        if not self._requires_batch_invariant and any(node.node_type == NodeType.MATMUL and node.params.get("enable_pdl") for node in self._nodes):
-            raise cudnn_graph_not_supported("matmul enable_pdl requires the BATCH_INVARIANT numerical note")
+        if not self._requires_batch_invariant:
+            for node in self._nodes:
+                if node.node_type in (NodeType.MATMUL, NodeType.RMSNORM) and node.params.get("enable_pdl"):
+                    raise cudnn_graph_not_supported(f"{node.node_type.name.lower()} enable_pdl requires the BATCH_INVARIANT numerical note")
         try:
             for node in self._nodes:
                 node.infer_properties(self._context)
@@ -3851,8 +3853,9 @@ _STRUCTURED_OPS = {
     "rmsnorm": dict(
         node_type=NodeType.RMSNORM,
         inputs=("input", "scale", "bias", "epsilon"),
-        attrs=("norm_forward_phase", "adaptive"),
-        python_only_attrs=("adaptive",),
+        # enable_pdl: programmatic dependent launch of the batch-invariant forward (a launch request, same bits).
+        attrs=("norm_forward_phase", "adaptive", "enable_pdl"),
+        python_only_attrs=("adaptive", "enable_pdl"),
         outputs=("Y", "inv_var"),
         maybe={"inv_var": _training_phase},
         infer={"Y": _like("input"), "inv_var": _rmsnorm_stats},
@@ -4806,8 +4809,8 @@ def _install_structured_builders() -> None:
             for ak in attr_kws:
                 v = kwargs.pop(ak, None)
                 if v is not None:
-                    if ak == "adaptive" and not isinstance(v, bool):
-                        raise TypeError(f"{op}(): adaptive must be a bool")
+                    if ak in ("adaptive", "enable_pdl") and not isinstance(v, bool):
+                        raise TypeError(f"{op}(): {ak} must be a bool")
                     node.params[ak] = v
             if kwargs:
                 raise TypeError(f"{op}() got unexpected arguments {sorted(kwargs)}; tensor ports are {input_ports}, attrs are {attr_kws}")

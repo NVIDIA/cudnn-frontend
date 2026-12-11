@@ -23,14 +23,17 @@ def _implementation(q, direction):
     if not installed or cutedsl_too_old(version):
         raise ImportError(cutedsl_requirement_error("QSA") or "QSA requires nvidia-cutlass-dsl")
     cc = device_info(q.device.index).compute_capability
-    if cc not in ((10, 0), (10, 3), (10, 7)):
-        raise NotImplementedError(f"QSA requires SM100, SM103 or SM107, got SM{cc[0]}{cc[1]}")
+    if cc not in ((9, 0), (10, 0), (10, 3), (10, 7)):
+        raise NotImplementedError(f"QSA requires SM90, SM100, SM103 or SM107, got SM{cc[0]}{cc[1]}")
     reason = cutedsl_arch_requirement_error(cc)
     if reason:
         raise NotImplementedError(reason)
     arch = cc[0] * 10 + cc[1]
-    # the forward has a Rubin flavor, the backward launch sequence picks its Rubin kernels itself
-    name = f".kernels.fprop_sm{107 if arch == 107 else 100}" if direction == "fprop" else "._backward"
+    # the forward has SM90/SM107 flavors, the backward launch sequence picks its arch kernels itself
+    if direction == "fprop":
+        name = ".kernels.fprop_sm90" if arch == 90 else f".kernels.fprop_sm{107 if arch == 107 else 100}"
+    else:
+        name = "._backward"
     return importlib.import_module(name, __package__), arch
 
 

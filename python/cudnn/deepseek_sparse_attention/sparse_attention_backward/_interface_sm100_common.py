@@ -108,6 +108,11 @@ def _align_workspace_bytes(num_bytes: int) -> int:
     return -(-int(num_bytes) // _WORKSPACE_ALIGNMENT) * _WORKSPACE_ALIGNMENT
 
 
+def _direct_d512_dkv(total_s_q, total_s_kv, backend, max_topk, deterministic, fp32_dkv):
+    """Deposit into FP32 output on sparse H128 two-CTA plans at the measured widths."""
+    return fp32_dkv and not deterministic and backend == "h128_2cta_m64" and max_topk in (128, 512, 2048) and total_s_q > 1 and total_s_kv >= 64 * total_s_q
+
+
 def _workspace_shapes_sm100(
     total_s_q: int,
     total_s_kv: int,
@@ -119,6 +124,7 @@ def _workspace_shapes_sm100(
     max_topk: Optional[int] = None,
     launch_pairs: Optional[int] = None,
     dkv_mode: str = "records",
+    fp32_dkv: bool = False,
 ) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
     """Return byte-shaped LSE/OdO and dKV scratch layouts for one launch.
 
@@ -149,6 +155,8 @@ def _workspace_shapes_sm100(
         1,
         acc_dtype,
     )
+    if _direct_d512_dkv(total_s_q, total_s_kv, backend, max_topk, deterministic, fp32_dkv):
+        return workspace_lse_odo_shape, (0,)
     if (
         deterministic
         and backend == "h128_2cta_m64"
@@ -262,6 +270,7 @@ def flash_attn_bwd_sm100_workspace_size(
     launch_pairs: Optional[int] = None,
     dkv_mode: str = "records",
     device_capability: Optional[Tuple[int, int]] = None,
+    fp32_dkv: bool = False,
 ) -> int:
     """Return the reusable caller scratch required by one SM100 launch.
 
@@ -287,7 +296,10 @@ def flash_attn_bwd_sm100_workspace_size(
     upper bound for every device. H96 D576 two-CTA backends use the 96-plane
     layout; unspecified backends use the conservative fixed 128-plane layout.
     The result includes alignment padding and is the minimum byte count for a
-    contiguous ``torch.uint8`` workspace.
+    contiguous ``torch.uint8`` workspace with the default output dtype.
+    For H128 D512, pass ``fp32_dkv=True`` to size for an FP32 output.
+    For H96/H128 D576 plans that deposit directly into FP32 dKV this query is
+    an upper bound. The prepared plan reports its exact scratch size.
 
     Deterministic generic M64 plans store dKV in conflict-rank storage where
     ``rank_dkv_route`` selects it, which needs the plan's top-k width: pass
@@ -319,5 +331,6 @@ def flash_attn_bwd_sm100_workspace_size(
         max_topk=max_topk,
         launch_pairs=launch_pairs,
         dkv_mode=dkv_mode,
+        fp32_dkv=fp32_dkv,
     )
     return _align_workspace_bytes(math.prod(workspace_lse_odo_shape)) + _align_workspace_bytes(math.prod(workspace_dkv_shape))

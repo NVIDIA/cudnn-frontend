@@ -91,7 +91,6 @@ FLAVOR_FLOORS = {D128_FLAVOR: 127}
 # names one of its features, so such a declaration runs on the D512 body, which serves them
 # all; validate_params(flavor=...) refuses them with these labels, in this order.
 D128_NOT_SERVED = {
-    "thd": "THD (ragged) layouts",
     "paged": "paged KV",
     "split_kv": "split-KV",
     "sink": "attention sinks",
@@ -100,8 +99,13 @@ D128_NOT_SERVED = {
     "pack_gqa": "PackGQA",
     "bias_fp32": "an FP32 additive bias",
 }
-D192_128_NOT_SERVED = {**D128_NOT_SERVED, "bias": "an additive bias"}
-NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED, D192_128_FLAVOR: D192_128_NOT_SERVED, D192_FLAVOR: D192_128_NOT_SERVED, D256_FLAVOR: D192_128_NOT_SERVED}
+# What the D128 template serves only on its pinned 128 tile: pick_flavor keeps such a declaration on the D512 body
+# unless the caller pins 128 (the batch-invariant class's D128 placement does). Dense-K/V THD, packed or at caller origins.
+D128_PINNED_ONLY = frozenset({"thd"})
+_WIDE_NOT_SERVED = {"thd": "THD (ragged) layouts", **D128_NOT_SERVED, "bias": "an additive bias"}
+# The D192/V128 template splits dense KV for the shared combine.
+D192_128_NOT_SERVED = {feature: label for feature, label in _WIDE_NOT_SERVED.items() if feature != "split_kv"}
+NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED, D192_128_FLAVOR: D192_128_NOT_SERVED, D192_FLAVOR: _WIDE_NOT_SERVED, D256_FLAVOR: _WIDE_NOT_SERVED}
 
 # The route's cutoff on L, a causal plan's mean KV tiles per Q tile: from L 48 every causal D128 plan of the walk's rule
 # goes one tile per CTA, whatever kind the rule picks (d128_causal_route). On H100 SXM GPUs (#1159's harness, bf16,
@@ -480,10 +484,13 @@ def pick_flavor(d_qk: int, d_v: int, flavors: tuple[tuple[int, int], ...] = (D51
     unchanged. ``flavors`` is the caller's pool (the flavors with a template,
     ``api_dsl._SM90_KERNEL_FILES``, as ``api_dsl._pick_flavor``'s ``candidates`` on the
     SM100 line); the default pool is D512 alone, so every declaration selects D512.
-    ``declared`` is ``declared_features`` of the declaration.
+    ``declared`` is ``declared_features`` of the declaration. A ``D128_PINNED_ONLY`` feature
+    selects D128 only from a pool without D512 (a pinned 128 tile).
     """
     for flavor in FLAVORS:
         if flavor == D512_FLAVOR or flavor not in flavors or declared & NOT_SERVED.get(flavor, {}).keys():
+            continue
+        if flavor == D128_FLAVOR and D512_FLAVOR in flavors and declared & D128_PINNED_ONLY:
             continue
         if flavor in FLAVOR_EXACT:
             if (d_qk, d_v) == flavor:
@@ -879,8 +886,9 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     if params.batch_invariant:
         if flavor == D128_FLAVOR and (params.intra_wg_overlap or params.persistent or params.split_kv != 1):
             raise ValueError(f"{name} batch-invariant placement runs the one-tile v1 loop, unsplit")
-        if flavor == D128_FLAVOR and (params.seq_q_lens_present or params.seq_kv_lens_present):
-            # Its step masks scores past kv_len but does not clear the V tail, so a NaN there would reach O.
+        if flavor == D128_FLAVOR and (params.seq_q_lens_present or (params.seq_kv_lens_present and not params.thd_varlen)):
+            # Its step masks scores past kv_len but does not clear the V tail, so a NaN there would reach O. THD reads
+            # only the next sequence's finite tokens or TMA-OOB zeros past kv_len, which a masked p of +0 discards.
             raise ValueError(f"{name} batch-invariant placement serves uniform lengths only")
         if params.scale_mode != SCALE_POSITIVE or params.has_bias:
             raise ValueError(f"{name} batch-invariant class requires a positive scale and no bias")

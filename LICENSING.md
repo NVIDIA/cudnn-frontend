@@ -36,6 +36,10 @@ Apache-2.0 license and attribution; entry 12 identifies the FlashInfer source.
 The SDPA gather stage in `python/cudnn/sdpa/fwd/kernels/_load_stage.py` adapts the gather warps of FlashInfer's
 batch-invariant swap-AB attention. It retains the upstream Apache-2.0 license and attribution; entry 12 identifies the source.
 
+The routed MoE kernels in `python/cudnn/moe/batch_invariant/` and the Lean models and cases in
+`test/python/moe/cutedsl/lean/` adapt FlashInfer’s Apache-2.0 batch-invariant expert FFNs.
+Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
+
 ## Apache-2.0 modifications to existing licensed code
 
 The OSS warning cleanup licenses its NVIDIA modifications under Apache-2.0,
@@ -53,6 +57,8 @@ carries both an MIT declaration and a BSD notice, its expression retains both.
 The adapted CUTLASS static scheduler in `python/cudnn/_cutlass_helpers/` likewise
 retains BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.
 The decode-row block-scaled SwiGLU kernel in `python/cudnn/gemm/frost/swiglu_decode/kernel/`
+likewise retains BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.
+The SM90 wgmma body of the batch-invariant GEMM, `python/cudnn/gemm/batch_invariant/_sm90/dense_gemm.py`,
 likewise retains BSD-3-Clause for the upstream code and applies Apache-2.0 to local changes.
 
 An Apache-2.0 modification does not assert that upstream authors relicensed

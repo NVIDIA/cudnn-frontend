@@ -1171,6 +1171,14 @@ def test_sm120_frost_paged_thd_determinism(dtype_name, d, tile_m, tile_n):
     test_thd_batch_and_golden(dtype_name, 1, False, tile_n, d=d, arch="sm120", tile_m=tile_m)
 
 
+@pytest.mark.parametrize("dtype_name,d,tile_n", [("bfloat16", 64, 128), ("float16", 128, 64)])
+def test_sm120_frost_paged_thd_packed_determinism(dtype_name, d, tile_n):
+    """THD queries packing the GQA group into the 128-row tile: replay, batch invariance and goldens."""
+    from native_d64_paged_thd_determinism import test_thd_batch_and_golden
+
+    test_thd_batch_and_golden(dtype_name, 1, True, tile_n, d=d, arch="sm120", tile_m=128)
+
+
 @pytest.mark.parametrize(
     "dtype_name,d,d_v,tile_m,tile_n",
     [
