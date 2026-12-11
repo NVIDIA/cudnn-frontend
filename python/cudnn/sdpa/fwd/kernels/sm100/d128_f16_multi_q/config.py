@@ -390,10 +390,12 @@ def _bi_fields(params: TemplateParams) -> dict:
         return {}
     from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import BI_PREFILL_OPTIMIZED, chunk_tiles
 
-    if params.split_kv != 1 or params.dtype_kv != -1 or params.d_flavor != 128:
-        raise ValueError("2-Q batch-invariant: D128 over half K/V, the fused fold")
+    if params.split_kv != 1 or params.dtype_kv != -1 or params.d_flavor not in (64, 128):
+        raise ValueError("2-Q batch-invariant: D64 / D128 over half K/V, the fused fold")
     if params.batch_invariant == BI_PREFILL_OPTIMIZED:
         return dict(BI=1, BI_CHUNK_TILES=0)
+    if params.d_flavor != 128:
+        raise ValueError("2-Q batch-invariant: the decode-optimized class runs D128 only")
     if params.bi_om_slots <= 0:
         raise ValueError("2-Q batch-invariant: the decode-optimized class merges its chunks through a slotted merged-O scratch")
     return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(128), BI_OM_SLOTS=int(params.bi_om_slots))
@@ -492,6 +494,10 @@ class CfgD64:
     PAGED_KV: int = 0
     PAGE_SIZE: int = 0
     DTYPE_KV: int = -1
+    # The batch-invariant class (CfgD128's fields): D64 runs the prefill-optimized class only.
+    BI: int = 0
+    BI_CHUNK_TILES: int = 0
+    BI_OM_SLOTS: int = 0
 
 
 def _validate_cfg_d64(cfg: CfgD64) -> None:
@@ -600,6 +606,7 @@ def make_cfg_d64(params: TemplateParams) -> Tuple[CfgD64, TmaIters]:
         PACK_G=_pack_g(params, CfgD64.TILE_M, partial=False),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
+        **_bi_fields(params),
     )
     _validate_cfg_d64(cfg)
     return cfg, _tma_iters(cfg)

@@ -3820,13 +3820,12 @@ def _sm100_small_half_specs():
         cgas_by_d_shape=(),
         tile_ns_by_d_shape=(),
     )
-    # The batch-invariant class's D128 prefill placement on this body: dense, padded, THD or paged queries over half K/V,
-    # fused only; _sm100_bi_multi_q_owner.mismatch holds the rest.
-    d128 = frozenset({(128, 128)})
+    # The batch-invariant class's prefill placement on this body (D128; D64 in the prefill-optimized class): dense, padded,
+    # THD or paged queries over half K/V, fused only; _sm100_bi_multi_q_owner.mismatch holds the rest.
     bi_multi_q = replace(
         multi_q,
         implementation=_sm100_bi_multi_q_owner.NAME,
-        d_shapes=d128,
+        d_shapes=frozenset({(128, 128), (64, 64)}),
         d_pad_multiple=0,
         dynamic_scale=frozenset(),  # the class needs a positive scale, known at build
         zero_scale=False,

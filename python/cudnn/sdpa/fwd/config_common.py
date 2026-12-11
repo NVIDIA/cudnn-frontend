@@ -469,7 +469,9 @@ def _validate_params(
     # A merged-O scratch (bi_om_slots) marks the slotted placements: the lookahead pair at D256 and the 2-Q body at D128.
     # The prefill-optimized class needs no scratch; at D128 only the 2-Q body runs it on a CTA pair.
     slotted_d128 = flavor == "d128" and (k.bi_om_slots > 0 or (k.batch_invariant == 2 and k.cta_mma == 2))
-    bi_body = (k.cta_mma == 1 and flavor in ("d64", "d128")) or (k.cta_mma == 2 and flavor == "d256") or slotted_d128
+    # The 2-Q body also runs the prefill-optimized class at D64 on a CTA pair.
+    prefill_pair_d64 = flavor == "d64" and k.batch_invariant == 2 and k.cta_mma == 2
+    bi_body = (k.cta_mma == 1 and flavor in ("d64", "d128")) or (k.cta_mma == 2 and flavor == "d256") or slotted_d128 or prefill_pair_d64
     if k.runtime_split and not (k.thd_varlen and k.split_kv > 1 and not k.batch_invariant):
         raise ValueError(f"{flavor}: runtime_split requires the THD split path (thd_varlen, split_kv > 1, not batch-invariant)")
     if k.runtime_split and (k.key_mask or k.kv_scale_th or k.dtype_kv == DTYPE_KV_NVFP4):
@@ -480,7 +482,7 @@ def _validate_params(
     bi_kv = k.dtype_kv == -1 or (k.cta_mma == 1 and not slotted_d128 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4))
     if k.batch_invariant and not (bi_body and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and bi_kv):
         raise ValueError(
-            f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V), 2-Q (D128, half K/V) and "
+            f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V), 2-Q (D128; D64 in the prefill-optimized class; half K/V) and "
             "lookahead (D256, half K/V) bodies"
         )
     if k.key_mask and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and k.dtype_kv == -1):

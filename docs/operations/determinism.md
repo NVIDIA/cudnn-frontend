@@ -1133,8 +1133,8 @@ padded Q, and FP8 or FP4_E2M1 K/V runs at D64 and D128 only; THD queries run the
 
 `batch_invariant="prefill_optimized"` on `pygraph.sdpa` selects a second class for prefill-only deployments (diffusion
 LMs, scoring): each row folds its absolute 128-key tiles in ascending order in one CTA, with no 512-key chunk boundary
-and no KV split. Engine 20583 (`sdpa_fwd_sm100_bi_multi_q`, the 2-Q prefill body) serves it at D128 and engine 20572 at
-D64 and D128; the swap-AB, quadrant and D256 lookahead placements decline it, as do `key_mask` and FP8 or FP4_E2M1 K/V. Within the class, O keeps its bytes across
+and no KV split. Engine 20583 (`sdpa_fwd_sm100_bi_multi_q`, the 2-Q prefill body) serves it at D64 and D128, and engine 20572
+at D64 and D128; the swap-AB, quadrant and D256 lookahead placements decline it, as do `key_mask` and FP8 or FP4_E2M1 K/V. Within the class, O keeps its bytes across
 dense and THD queries, paged and unpaged K/V, every plan, batch order, isolation, duplication and CUDA Graph replay.
 The two classes are not bitwise compatible: rows of at most 512 keys store the same bytes in both, longer rows differ.
 Pick one class per deployment. `batch_invariant=True` or the note alone is `"decode_optimized"`, the class above.
