@@ -77,7 +77,8 @@ def test_csa_compressor_jax_matches_overlap_reference(head_dim):
         ratio=4,
         coff=2,
         out_tol=(8e-3, 8e-3),
-        grad_tol=(1e-7, 1e-6),
+        # One bf16 ulp: XLA's autodiff of the bf16 reference may round differently by version.
+        grad_tol=(1e-7, 2**-7),
         ape_tol=(1e-6, 1e-6),
     )
 
