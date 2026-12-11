@@ -101,6 +101,10 @@ def _kernel(
     padded_plane_flags,
     # Optional FP32 scale on the accumulator (cuDNN's alpha); None compiles no scaling.
     alpha,
+    # Optional FP32 scale on a source tensor added before the activation (cuDNN's
+    # beta) and that (N, Z, P, Q, K) source. None compiles no source read.
+    beta,
+    c_src,
 ) -> None:
     """Implicit-GEMM fprop kernel: TMA load + tcgen05 MMA + TMA store."""
 
@@ -678,6 +682,19 @@ def _kernel(
         tmem_ptr = prims.make_tmem_ptr(tmem_ptr_i32.load(), acc_dtype)
         tmem_raw_addr = tmem_ptr_i32.load()
 
+        if cutlass.const_expr(beta is not None):
+            # beta == 0 must not read the source: cuDNN allows it to hold anything.
+            c_src_active = beta != cutlass.Float32(0.0)
+            # Each thread blends the 32 channels of its own output row (the 32x32b
+            # LDTM row, also its row in the C SMEM band); the host refuses beta on
+            # the other datapaths.
+            c_row_in_band = tidx - warp_n_idx * mma_tiler_per_cta_m
+            c_band_k = warp_n_idx * (mma_tiler[1] // warp_n_count)
+            # c_vals holds the subtile being blended; c_next is read one subtile
+            # ahead so the global-load latency overlaps the previous store.
+            c_vals = cute.make_rmem_tensor(cute.make_layout(32), c_dtype)
+            c_next = cute.make_rmem_tensor(cute.make_layout(32), c_dtype)
+
         # Persistent loop: outer over work-tiles (one per acc stage), inner over
         # epilogue subtiles within each tile.
         acc_stage_idx = 0
@@ -701,12 +718,6 @@ def _kernel(
                     cur_tile_coord[2],
                 )
 
-                # Wait for MMA warp to commit acc_full for this stage.
-                # try_wait_parity is one non-blocking attempt; loop until the MMA
-                # warp's commit advances the phase.
-                while not prims.mbarrier_try_wait_parity(acc_full_mbar_ptr_stage, current_full_phase_bit, time_limit=10000000):
-                    pass
-
                 # Per-stage TMEM column origin. Lower 16 bits of tmem_raw_addr is
                 # the column id; upper 16 bits is the row id (always 0 for warp 0).
                 base_col_id = (tmem_raw_addr & 0xFFFF) + (current_acc_stage * mma_tiler[1])
@@ -727,12 +738,59 @@ def _kernel(
                 n_out, z_out = divmod(div, z_divisor)
                 # K-out channel base for this N-tile (no cta_rank, see above).
                 k_off_base = mma_tile_coord_mnl[1] * mma_tiler[1]
+                if cutlass.const_expr(beta is not None):
+                    # This thread's output pixel. Rows past N*Z*P*Q are dropped
+                    # by the TMA store, so they skip the source read.
+                    c_div, c_q = divmod(m_off_cta + c_row_in_band, q_divisor)
+                    c_div, c_p = divmod(c_div, p_divisor)
+                    c_n, c_z = divmod(c_div, z_divisor)
+                    c_row_valid = c_n < c_src.shape[0]
+                    c_row_offset = (
+                        cutlass.Int64(c_n) * cutlass.Int64(c_src.stride[0])
+                        + cutlass.Int64(c_z) * cutlass.Int64(c_src.stride[1])
+                        + cutlass.Int64(c_p) * cutlass.Int64(c_src.stride[2])
+                        + cutlass.Int64(c_q) * cutlass.Int64(c_src.stride[3])
+                    )
+                    # Read the first subtile's source while the MMA finishes.
+                    if c_src_active:
+                        if c_row_valid:
+                            c_k_first = k_off_base + c_band_k
+                            c_next.fill(0.0)
+                            # K is a multiple of vsize (16-byte rows), so a vector is
+                            # either wholly in range or wholly past K.
+                            for j in cutlass.range_constexpr(32 // vsize):
+                                if c_k_first + j * vsize < c_src.shape[4]:
+                                    cute.autovec_copy(
+                                        cute.make_tensor((c_src.iterator + (c_row_offset + (c_k_first + j * vsize))).align(16), cute.make_layout(vsize)),
+                                        cute.make_tensor((c_next.iterator + j * vsize).align(16), cute.make_layout(vsize)),
+                                    )
+
+                # Wait for MMA warp to commit acc_full for this stage.
+                # try_wait_parity is one non-blocking attempt; loop until the MMA
+                # warp's commit advances the phase.
+                while not prims.mbarrier_try_wait_parity(acc_full_mbar_ptr_stage, current_full_phase_bit, time_limit=10000000):
+                    pass
 
                 # Subtile loop on the N axis.
                 for subtile_idx in cutlass.range(subtile_cnt):
                     # Rotate through C SMEM stages so the previous TMA store can
                     # drain in parallel with the next t2r/r2s.
                     epi_stage_idx = (epi_stage_idx + 1) % num_c_stage
+
+                    if cutlass.const_expr(beta is not None):
+                        if c_src_active:
+                            if c_row_valid:
+                                # Take this subtile's source, then read the next one.
+                                c_vals.store(c_next.load())
+                                if subtile_idx + 1 < subtile_cnt:
+                                    c_k_next = k_off_base + c_band_k + (subtile_idx + 1) * subtile_n
+                                    c_next.fill(0.0)
+                                    for j in cutlass.range_constexpr(32 // vsize):
+                                        if c_k_next + j * vsize < c_src.shape[4]:
+                                            cute.autovec_copy(
+                                                cute.make_tensor((c_src.iterator + (c_row_offset + (c_k_next + j * vsize))).align(16), cute.make_layout(vsize)),
+                                                cute.make_tensor((c_next.iterator + j * vsize).align(16), cute.make_layout(vsize)),
+                                            )
 
                     # TMEM -> RMEM: per-warp LDTM. The column origin advances ONLY by
                     # subtile_n and carries NO warp_n term: tcgen05_ld routes by the
@@ -773,6 +831,15 @@ def _kernel(
                     if cutlass.const_expr(alpha is not None):
                         # epilogue_op(alpha * acc): the scale comes before the activation.
                         t2r_rmem = t2r_rmem * _full_like(t2r_rmem, alpha)
+                    if cutlass.const_expr(beta is not None):
+                        # epilogue_op(alpha * acc + beta * source), in FP32.
+                        blended = cutlass.Array(cutlass.Float32, 32)
+                        blended[0:32] = t2r_rmem
+                        if c_src_active:
+                            if c_row_valid:
+                                for element in cutlass.range_constexpr(32):
+                                    blended[element] = blended[element] + beta * c_vals[element].to(cutlass.Float32)
+                        t2r_rmem = blended[0:32]
                     t2r_rmem = epilogue_op(t2r_rmem)
 
                     # RMEM -> SMEM. sC is a flat cutlass.Array (c_dtype elements);
@@ -1399,16 +1466,35 @@ class _FpropKernel:
         epilogue_op: cutlass.Constexpr = lambda x: x,
         padded_plane_flags=None,
         alpha=None,
+        beta=None,
+        c_input=None,
     ):
         """Materialise kernel arguments from setup attrs and launch the device kernel.
 
         ``alpha`` is an optional runtime FP32 scale on the accumulator, applied
         before ``epilogue_op``. Leaving it ``None`` compiles the unscaled kernel.
+
+        ``beta`` is an optional runtime FP32 scale on a source tensor added to
+        the scaled accumulator before ``epilogue_op``:
+        ``c = epilogue_op(alpha * acc + beta * source)``. The source is
+        ``c_input`` (same shape, dtype and layout as ``c``) or, when that is
+        ``None``, the previous contents of ``c``. ``beta == 0`` does not read the
+        source. Leaving ``beta`` ``None`` compiles no source read. Only tiles whose
+        epilogue stores through the 32-column swizzled datapath take ``beta``.
         """
         p = self._setup
         # Derive the integer mma/stage/byte config.
         p._setup_conv_input_attrs(a, b, c)
         p._setup_attributes()
+        c_src = None
+        if cutlass.const_expr(beta is not None):
+            epi_m = p.mma_tiler[0] // 2 if p.use_2cta_instrs else p.mma_tiler[0]
+            epi = _select_epi_datapath(epi_m, p.use_2cta_instrs, p.c_dtype)
+            if cutlass.const_expr(epi.store_kind != "swizzled"):
+                raise ValueError(f"beta needs the swizzled epilogue datapath; this tile stores through {epi.store_kind}")
+            c_src = c if cutlass.const_expr(c_input is None) else c_input
+            if cutlass.const_expr(c_src.element_type is not p.c_dtype):
+                raise ValueError(f"beta source dtype {c_src.element_type} must match the output dtype {p.c_dtype}")
         # Reuse each B tile across four adjacent output-M tiles. Keep four
         # independent accumulators, so every output retains the original C32
         # reduction order. Five AB stages leave room for all four A tiles.
@@ -1573,6 +1659,8 @@ class _FpropKernel:
             epilogue_op,
             padded_plane_flags,
             alpha,
+            beta,
+            c_src,
         ).launch(
             grid=grid,
             block=[p.threads_per_cta, 1, 1],
