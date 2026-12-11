@@ -664,6 +664,22 @@ def test_graph_thd_declines_linear_grid_schedulers(sched_policy):
     assert reason is not None and "natural scheduler" in reason
 
 
+def test_graph_thd_builds_a_record_that_names_one_cta():
+    """A record with TILE_CGA_M = 1, the only clustering of these bodies, builds on every part that runs them."""
+    from cudnn.engines.manifest import MANIFEST
+
+    graph, _, _, _ = _make_graph((144, 96), (160, 128), causal=True)
+    graph.validate()
+    graph.build_operation_graph()
+    graph.create_execution_plans([cudnn.heur_mode.A])
+    engine_id = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()[_owner(128, 128)]
+    graph.create_execution_plan(engine_id, {cudnn.knob_type.TILE_CGA_M: 1})
+    graph.select_plan(graph.get_execution_plan_count() - 1)
+    graph.check_support()
+    graph.build_plans()
+    assert graph.get_workspace_size() >= 0
+
+
 def test_graph_thd_declines_dense_padded_stats():
     graph, _, nodes, _ = _make_graph((144, 96), (160, 128))
     nodes[4].set_ragged_offset(None)

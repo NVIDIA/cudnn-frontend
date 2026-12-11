@@ -5956,6 +5956,7 @@ def lower_dsl_prefill(
     if (
         (
             facts.thd
+            and lowering_row_name not in SM80_KERNEL_ROWS  # the SM80 bodies sample the offsets themselves, on every part
             and not getattr(api, "thd_decode_leg", False)
             and facts.epilogue_gate_t is None
             and (facts.device_cc in _THD_ORIGIN_CCS or (facts.device_cc == (10, 7) and facts.d_qk == 128 and not (facts.is_fp8 or facts.is_mxfp8)))
