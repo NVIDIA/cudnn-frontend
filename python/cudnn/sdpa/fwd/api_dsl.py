@@ -4806,9 +4806,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from .kernels.sm100.d256_f16_swap_ab.contract import d128_live_columns
 
         # D64 uses the same 128-element physical envelope: TMA zero-fills
-        # the extra columns, with no staging copy. Up to four eight-column
-        # token units cover short MTP queries without running both 128-row
-        # prefill sub-tiles. D128 keeps its existing one-unit envelope.
+        # the extra columns, with no staging copy. Short MTP queries run
+        # swap-AB token units (d64_columns) instead of both 128-row prefill
+        # sub-tiles. D128 keeps its existing one-unit envelope.
         explicit_fp8_decode = self.swap_ab == 1 and self._fp8_swap_ab_leg()
         fp8_d64_decode = explicit_fp8_decode and self.flavor == (64, 64)
         if explicit_fp8_decode and (not self.paged or self._device_cc == (10, 7)):
@@ -4845,8 +4845,14 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             and self.score_max_desc is None
             and self.score_sum_exp_desc is None
         ):
-            live = 8 if fp8_d64_decode else d128_live_columns(self.s_q_max, decode_pack, self._device_cc) or 8
-            params = Sm100DecodeTemplateParams(**vars(replace(params, decode_q_tile=16, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live)
+            q_tile, live = 16, d128_live_columns(self.s_q_max, decode_pack, self._device_cc) or 8
+            if fp8_d64_decode:
+                from .kernels.sm100.d128_fp8_swap_ab.contract import d64_columns
+
+                q_tile, live = d64_columns(decode_rows, decode_pack, self._device_cc, self.tile_m)
+            params = Sm100DecodeTemplateParams(
+                **vars(replace(params, decode_q_tile=q_tile, dual_kv_stream=False)), decode_head_dim=128, decode_live_columns=live
+            )
         return params
 
     def compile(self) -> None:

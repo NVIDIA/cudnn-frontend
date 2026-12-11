@@ -89,7 +89,7 @@ SPLIT_KV = CFG.SPLIT_KV
 # group that does not divide the live softmax width leaves tail rows, zero-filled
 # once at kernel start (their S^T / O^T columns are computed and never stored).
 HEADS_PER_TILE = CFG.QH_PER_KH if CFG.PACK_GQA else 1
-LIVE_Q_COLUMNS = getattr(PARAMS, "decode_live_columns", 0) or N_Q
+LIVE_Q_COLUMNS = (getattr(PARAMS, "decode_live_columns", 0) or 16) * (N_Q // 16)
 # The sixteen-column MMA has only eight computed softmax columns. Counting
 # its padded columns as tokens would skip every second token unit under G8.
 Q_BOX_TOKENS = LIVE_Q_COLUMNS // HEADS_PER_TILE
@@ -570,14 +570,9 @@ def _mma_warp_group(
 
 @cute.jit
 def _warp_reduce_max(x):
-    # ftz=True (the FMNMX intrinsic, as tile_dsl's row_max_reduction and the sparse sibling spell it): the bare
-    # cute.math.max lowers to compare + select -- FSETP.NAN + FSETP.GTU + two FSEL per max, every predicate register busy
-    # -- which tipped the 18-warp (N_Q = 64) tile's KV loop over ptxas's 96-register cap; the inline-asm max.f32 form
-    # pins its operands around each asm block and spilled more.  Softmax maxima are finite or -inf, so only a score below
-    # the fp32 normal range (|s| < 2^-126) could read differently (flushed to 0).
-    for off in cutlass.range_constexpr(5):
-        x = cute.math.max(x, cutlass.Float32(nvvm.shfl_sync(0xFFFFFFFF, x, 16 >> off, 31, kind=nvvm.Shfl.BFLY)), ftz=True)
-    return x
+    # One redux.sync per column. It keeps subnormal scores; maxima are finite or -inf, so only |s| < 2^-126 could
+    # compare differently from a flush-to-zero max.
+    return cutlass.Float32(cute.arch.warp_redux_sync(x, "fmax"))
 
 
 @cute.jit
@@ -676,24 +671,36 @@ def _softmax_warp_group(
         consume_then_arrive(bars.mb_s_empty[par], s_raw, rz)
 
         key_abs = kv_tile * cutlass.Int32(TILE_N) + lane
-        # Per-column (= per Q row) mask in the transposed orientation: the key
-        # index = the thread's lane, the Q token = the unit's first token + the column's row // G.
-        s_cols = []
-        for j in cutlass.range_constexpr(COLS):
-            v = cutlass.Float32(s_raw[j]) * scale_log2
-            if cutlass.const_expr(CFG.MASK_FLAGS != 0):
-                q_abs = tok0 + (col0 + cutlass.Int32(j)) // G
-                masked = None
-                if cutlass.const_expr(CFG.MASK_FLAGS & MASK_PADDED):
-                    masked = key_abs >= eff_seqlen_kv
-                if cutlass.const_expr(CFG.MASK_FLAGS & MASK_CAUSAL):
-                    term = key_abs > (q_abs + causal_diag + cutlass.Int32(CFG.WINDOW_RIGHT))
-                    masked = term if masked is None else (masked | term)
-                if cutlass.const_expr(CFG.MASK_FLAGS & MASK_SWA):
-                    term = key_abs < (q_abs + causal_diag - cutlass.Int32(CFG.WINDOW_LEFT))
-                    masked = term if masked is None else (masked | term)
-                v = _select_f32(masked, NEG_INF, v)
-            s_cols.append(v)
+        s_vec = cutlass.Vector.from_elements(tuple(cutlass.Float32(s_raw[j]) * scale_log2 for j in range(COLS)), cutlass.Float32)
+        if cutlass.const_expr(CFG.MASK_FLAGS != 0):
+            # Only a tile that reaches a length, causal or window bound of the unit's tokens masks (uniform per CTA).
+            key_lo = kv_tile * cutlass.Int32(TILE_N)
+            key_hi = key_lo + cutlass.Int32(TILE_N - 1)
+            need_mask = key_lo < cutlass.Int32(0)  # False
+            if cutlass.const_expr(CFG.MASK_FLAGS & MASK_PADDED):
+                need_mask = need_mask | (key_hi >= eff_seqlen_kv)
+            if cutlass.const_expr(CFG.MASK_FLAGS & MASK_CAUSAL):
+                need_mask = need_mask | (key_hi > (tok0 + causal_diag + cutlass.Int32(CFG.WINDOW_RIGHT)))
+            if cutlass.const_expr(CFG.MASK_FLAGS & MASK_SWA):
+                need_mask = need_mask | (key_lo < (tok0 + cutlass.Int32(Q_BOX_TOKENS - 1) + causal_diag - cutlass.Int32(CFG.WINDOW_LEFT)))
+            if need_mask:
+                # Per-column (= per Q row) mask in the transposed orientation: the key
+                # index = the thread's lane, the Q token = the unit's first token + the column's row // G.
+                masked_cols = []
+                for j in cutlass.range_constexpr(COLS):
+                    q_abs = tok0 + (col0 + cutlass.Int32(j)) // G
+                    masked = None
+                    if cutlass.const_expr(CFG.MASK_FLAGS & MASK_PADDED):
+                        masked = key_abs >= eff_seqlen_kv
+                    if cutlass.const_expr(CFG.MASK_FLAGS & MASK_CAUSAL):
+                        term = key_abs > (q_abs + causal_diag + cutlass.Int32(CFG.WINDOW_RIGHT))
+                        masked = term if masked is None else (masked | term)
+                    if cutlass.const_expr(CFG.MASK_FLAGS & MASK_SWA):
+                        term = key_abs < (q_abs + causal_diag - cutlass.Int32(CFG.WINDOW_LEFT))
+                        masked = term if masked is None else (masked | term)
+                    masked_cols.append(_select_f32(masked, NEG_INF, cutlass.Float32(s_vec[j])))
+                s_vec = cutlass.Vector.from_elements(tuple(masked_cols), cutlass.Float32)
+        s_cols = [cutlass.Float32(s_vec[j]) for j in range(COLS)]
 
         # Column max over the tile's 128 keys: butterfly inside the warp, then the group's four warps meet in the
         # tile's 16-word slot through red.shared.max on order-preserving keys; after the barrier every lane reads the
@@ -1062,14 +1069,14 @@ def _kernel(
             nvvm.fence_proxy("async.shared", space="cta")
 
     if warp_idx < SOFTMAX_WARPS:
-        if cutlass.const_expr(FP8 or COLS < 16):
-            # The declared graph uses at most eight columns. Keep the MMA
-            # operand's unused columns initialized while processing only the
-            # live half in softmax; each lane owns one complete key row.
-            zero4 = cutlass.Vector.from_elements(tuple(cutlass.Int32(0) for _ in range(4)), cutlass.Int32)
-            for slot in cutlass.range_constexpr(2):
-                offset = cutlass.Int32(slot * pBufferWords + P_CHUNKS_PER_GROUP * 4) + tidx * cutlass.Int32(P_ROW_WORDS)
-                Pointer(sP_raw.subview(offset).data_ptr(), dtype=cutlass.Int32).store_swizzled(zero4, _P_SMEM_SWIZZLE, alignment=16)
+        if cutlass.const_expr(COL_GROUPS * COLS * BPE < CFG.P_SWZ_BYTES):
+            # Keep the MMA operand's unused P^T bytes initialized while softmax
+            # writes only the live ones; one lane per key row.
+            if tidx < cutlass.Int32(TILE_N):
+                zero4 = cutlass.Vector.from_elements(tuple(cutlass.Int32(0) for _ in range(4)), cutlass.Int32)
+                for slot in cutlass.range_constexpr(2):
+                    offset = cutlass.Int32(slot * pBufferWords + P_CHUNKS_PER_GROUP * 4) + tidx * cutlass.Int32(P_ROW_WORDS)
+                    Pointer(sP_raw.subview(offset).data_ptr(), dtype=cutlass.Int32).store_swizzled(zero4, _P_SMEM_SWIZZLE, alignment=16)
             nvvm.fence_proxy("async.shared", space="cta")
         # Arm every max-key slot (one word per lane): the first MAX_RED_SLOTS tiles find them at the smallest key.
         if tidx < cutlass.Int32(MAX_RED_WORDS):

@@ -4,6 +4,7 @@
 """Identity of the small-head FP8 swap_ab implementation."""
 
 from dataclasses import dataclass, replace
+from typing import Optional, Tuple
 
 from cudnn import data_type
 from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
@@ -48,17 +49,60 @@ class Geometry:
 
     def configure_params(self, params):
         values = vars(params) | dict(
-            d_flavor=self.d_flavor, cta_mma=1, dual_kv_stream=False, decode_q_tile=16, decode_head_dim=128, decode_live_columns=self.live_columns
+            d_flavor=self.d_flavor,
+            cta_mma=1,
+            dual_kv_stream=False,
+            decode_q_tile=self.decode_q_tile,
+            decode_head_dim=128,
+            decode_live_columns=self.live_columns,
         )
         return TemplateParamsDecode(**values)
 
 
+# Parts where paged D64 runs nine to thirty-two packed rows on sixteen-column groups (measured on cc 10.0 only).
+D64_WIDE_CCS = ((10, 0),)
+
+
+def _group(facts, knobs) -> int:
+    return facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa and facts.h_kv else 1
+
+
+def d64_paged_max_rows(device_cc, group: int) -> int:
+    """Most packed S_q x G rows one paged D64 swap-AB unit holds: 32 for a group dividing 16 on ``D64_WIDE_CCS``, else 8."""
+    return 32 if tuple(device_cc) in D64_WIDE_CCS and 0 < group and 16 % group == 0 else 8
+
+
+def d64_columns(rows: int, group: int, device_cc, tile_m=None) -> Tuple[int, int]:
+    """(MMA columns, live columns per sixteen-column group) of a paged D64 unit of ``rows`` packed rows: two full groups for 17
+    to 32 rows unless TILE_M is 16 (any other TILE_M, a policy knob set's, is not a request for this body), one full group for
+    9 to 16, else eight live columns."""
+    wide = d64_paged_max_rows(device_cc, group) == 32
+    if wide and 16 < rows <= 32 and tile_m != 16:
+        return 32, 16
+    return 16, 16 if wide and 8 < rows <= 16 else 8
+
+
+def _d64_columns(facts, knobs) -> Optional[Tuple[int, int]]:
+    if padded_shape(facts) != (64, 64) or not facts.has_paged_kv:
+        return None
+    group = _group(facts, knobs)
+    return d64_columns(facts.s_q * group, group, facts.device_cc, None if knobs is None else knobs.tile_m)
+
+
 def live_columns(facts, knobs) -> int:
-    """Eight live softmax columns, or sixteen for a paged D128 unit of nine to sixteen packed rows (d128_live_columns)."""
-    group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa and facts.h_kv else 1
-    if padded_shape(facts) != (128, 128) or not facts.has_paged_kv:
+    """Live softmax columns per sixteen-column group: eight, or sixteen for a paged D128 unit of nine to sixteen packed rows
+    (d128_live_columns) and a paged D64 unit past eight rows (d64_columns)."""
+    if not facts.has_paged_kv:
         return 8
-    return d128_live_columns(facts.s_q, group, facts.device_cc) or 8
+    d64 = _d64_columns(facts, knobs)
+    if d64 is not None:
+        return d64[1]
+    return d128_live_columns(facts.s_q, _group(facts, knobs), facts.device_cc) or 8
+
+
+def geometry(facts, knobs) -> "Geometry":
+    tile = (_d64_columns(facts, knobs) or (16,))[0]
+    return Geometry(d_flavor=padded_shape(facts)[0], live_columns=live_columns(facts, knobs), query_tile=tile, decode_q_tile=tile)
 
 
 def mismatch(facts, knobs):
@@ -75,8 +119,10 @@ def mismatch(facts, knobs):
     if facts.h_kv <= 0 or facts.h_q <= 0 or facts.h_q % facts.h_kv:
         return "swap-AB requires an integral Q/KV head ratio"
     if knobs is not None:
-        if knobs.cga not in (None, 1) or knobs.tile_m not in (None, 16) or knobs.tile_n not in (None, 128):
-            return "swap-AB requires TILE_M=16, TILE_N=128 and TILE_CGA_M=1"
+        if knobs.cga not in (None, 1) or knobs.tile_n not in (None, 128):
+            return "swap-AB requires TILE_N=128 and TILE_CGA_M=1"
+        if knobs.tile_m not in (None, 16) and not (knobs.tile_m == 32 and (_d64_columns(facts, knobs) or (16,))[0] == 32):
+            return "swap-AB requires TILE_M=16 (32 for 17 to 32 packed paged D64 rows on SM100)"
     group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa else 1
     if group > 16:
         return "swap-AB packs a whole group into sixteen live softmax columns"
