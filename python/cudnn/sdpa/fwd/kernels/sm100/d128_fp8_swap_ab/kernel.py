@@ -156,9 +156,9 @@ O_BLOCKS = TILE_O // 128
 # eight or sixteen live query columns within the 16-column MMA tile; unused P
 # columns are zero-padded.
 COLS = getattr(PARAMS, "decode_live_columns", 0) or 16
-# Under PDL the TMA role releases the dependent grid after its prologue (1) or leaves it to grid exit (0): an early release
-# parks the dependent's CTAs on SMs that later waves of this grid need.
-PDL_EARLY_RELEASE = bool(getattr(PARAMS, "decode_pdl_early_release", 0))
+# Under PDL the TMA role releases the dependent grid after its prologue when the launched grid has at most this many CTAs, else
+# leaves it to grid exit (0: always): an early release parks the dependent's CTAs on SMs that later waves of this grid need.
+PDL_RELEASE_CTAS = int(getattr(PARAMS, "decode_pdl_release_ctas", 0))
 COL_GROUPS = N_Q // 16
 if COLS not in (8, 16) or (COLS == 8 and N_Q != 16):
     raise ValueError("swap-AB decode: a reduced softmax width needs a single 16-column MMA group")
@@ -381,8 +381,10 @@ def _tmaldg_warp_group(
         wait_on_dependent_grids()
         # The prologue is behind this CTA: release the dependent grid so it stages its own while the mainloop runs (its wait
         # still blocks on this grid's completion and memory flush, wherever this trigger sits).
-        if cutlass.const_expr(PDL_EARLY_RELEASE):
-            launch_dependent_grids()
+        if cutlass.const_expr(PDL_RELEASE_CTAS > 0):
+            grid_x, grid_y, grid_z = cute.arch.grid_dim()
+            if grid_x * grid_y * grid_z <= cutlass.Int32(PDL_RELEASE_CTAS):
+                launch_dependent_grids()
 
     lo, hi, eff_seqlen_kv, _eq, _ql = _unit_bounds(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, split_idx, seqlen_q, seqlen_kv, tok0)
     n_tiles = hi - lo

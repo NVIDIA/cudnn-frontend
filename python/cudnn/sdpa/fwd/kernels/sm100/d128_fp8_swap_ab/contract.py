@@ -35,8 +35,8 @@ class Geometry:
     live_columns: int = 8
     # The plan's programmatic-dependent-launch form (the tile and its split combine), read by the lowering.
     use_pdl: bool = False
-    # Release the dependent grid after the prologue (the grid fits one wave) instead of at grid exit.
-    pdl_early_release: bool = False
+    # Release the dependent grid after the prologue when the launched grid fits this many CTAs (0: at grid exit).
+    pdl_release_ctas: int = 0
 
     def canonical_knobs(self, knobs):
         return replace(
@@ -58,7 +58,7 @@ class Geometry:
             decode_q_tile=16,
             decode_head_dim=128,
             decode_live_columns=self.live_columns,
-            decode_pdl_early_release=int(self.pdl_early_release),
+            decode_pdl_release_ctas=self.pdl_release_ctas,
         )
         return TemplateParamsDecode(**values)
 
@@ -104,8 +104,9 @@ def mismatch(facts, knobs):
 
 def pdl_fields(facts, knobs, live_columns: int) -> dict:
     """The lowering's PDL fields: the tile and its split combine launch with PDL unless opted out or a split sink folds in combine
-    entries without a PDL form. A grid that fits one wave of SMs releases its dependent after the prologue. A wider grid releases at
-    exit, and takes PDL only where that is faster: SM100, and SM107 when each CTA streams at most PDL_WIDE_KEYS keys."""
+    entries without a PDL form. The tile releases its dependent after the prologue only when the grid it is LAUNCHED with fits one wave
+    of SMs (checked in the kernel: a plan's batch can exceed the graph's), else at exit. A graph whose grid is wider than one wave
+    takes PDL only where that is faster: SM100, and SM107 when each CTA streams at most PDL_WIDE_KEYS keys."""
     from cudnn.frost.pdl import graph_pdl_default
 
     heads_per_tile = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
@@ -115,7 +116,7 @@ def pdl_fields(facts, knobs, live_columns: int) -> dict:
     one_wave = ctas <= (facts.device_sm_count or 0)
     wide_ok = facts.device_cc == (10, 0) or (facts.device_cc == (10, 7) and -(-facts.s_kv // split) <= PDL_WIDE_KEYS)
     use_pdl = graph_pdl_default() and not facts.has_sink and (one_wave or wide_ok)
-    return dict(use_pdl=use_pdl, pdl_early_release=use_pdl and one_wave)
+    return dict(use_pdl=use_pdl, pdl_release_ctas=(facts.device_sm_count or 0) if use_pdl else 0)
 
 
 PDL_WIDE_KEYS = 2048

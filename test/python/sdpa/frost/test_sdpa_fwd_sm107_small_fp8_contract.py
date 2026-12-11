@@ -315,8 +315,9 @@ def test_envelope_owner_uses_covering_geometry_and_preserves_thd_boundary(dq, dv
 @pytest.mark.parametrize("sink", [False, True])
 @pytest.mark.parametrize("opted_out", [False, True])
 def test_swap_lowering_declares_pdl_with_an_admissible_release(b, split, sink, opted_out, monkeypatch):
-    """The swap-AB lowering declares PDL on its tile and split combine unless opted out or a sink rides the split; the early
-    release (after the prologue) is declared only with PDL and only on a grid that fits one wave of SMs."""
+    """The swap-AB lowering declares PDL on its tile and split combine unless opted out or a sink rides the split. The early
+    release bound is the device's one wave whatever the graph's batch (the kernel compares its launched grid against it, so a
+    plan run at a larger batch than its graph releases at exit), and is declared only with PDL."""
     if opted_out:
         monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
     else:
@@ -329,4 +330,4 @@ def test_swap_lowering_declares_pdl_with_an_admissible_release(b, split, sink, o
     (knobs, geometry), ctas = calls[0], b * f.h_kv * split
     assert not (geometry.use_pdl and (opted_out or sink))
     assert geometry.use_pdl or opted_out or sink or ctas > f.device_sm_count
-    assert geometry.pdl_early_release == (geometry.use_pdl and ctas <= f.device_sm_count)
+    assert geometry.pdl_release_ctas == (f.device_sm_count if geometry.use_pdl else 0)
