@@ -2688,6 +2688,21 @@ def test_fp8_kv_token_head_scales_ragged_kv_need_kv_offsets(case, monkeypatch):
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+@pytest.mark.parametrize("port", [0, 1], ids=["descale_k", "descale_v"])
+def test_fp8_kv_token_head_scales_ragged_kv_undersized_refused(port):
+    """A ragged scale buffer holding fewer tokens than its K / V buffer is refused at execute: the kernel reads scales at
+    K's / V's token rows."""
+    reqs = _th_problem(128)
+    run = _thd(reqs, _full(reqs), 128, torch.bfloat16)
+    scales = [n for n, t in run.vp.items() if t.dtype == torch.float32 and t.dim() == 3 and t.shape[-1] == 1]
+    assert len(scales) == 2
+    run.vp[scales[port]] = run.vp[scales[port]][:-64].clone()
+    with pytest.raises(ValueError, match="holds"):
+        run.launch()
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(128 not in TH_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103")
 def test_fp8_kv_unit_token_head_scales_keep_the_bits():
     """Per-key scales of 1 store, plan for plan, the bits of the same FP8 graph without scales (both multiplies are

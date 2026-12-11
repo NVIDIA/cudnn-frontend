@@ -6580,7 +6580,7 @@ def lower_dsl_prefill(
         kv_block_scales = (
             KvBlockScales(facts.kv_block_descale_k_t, facts.kv_block_descale_v_t)
             if facts.kv_block_descale_k_t is not None
-            else KvBlockScales(facts.kv_descale_k_t, facts.kv_descale_v_t, per_key=True) if facts.kv_descale_token_head else None
+            else KvBlockScales(facts.kv_descale_k_t, facts.kv_descale_v_t, per_key=True, kv=(facts.k_t, facts.v_t)) if facts.kv_descale_token_head else None
         )
         if facts.thd and getattr(api, "_thd_spec", None) is not None:
             # The selected adapter has built a THD launch. Its concrete LSE
