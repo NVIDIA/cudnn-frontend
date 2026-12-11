@@ -33,6 +33,7 @@ from .common import (
     summary_setup_context,
     torch_dtype_to_cudnn,
 )
+from .gdp_open_chunk import check_open_chunk, open_chunk_size, replay_open_chunk
 
 # ---------------------------------------------------------------------------
 # Module-level state
@@ -101,6 +102,7 @@ def make_fprop_cache_key(
     state_indices_dtype=None,
     qk_l2norm_eps=DEFAULT_QK_L2NORM_EPS,
     call_invariant=False,
+    open_chunk_replay=False,
 ):
     return (
         "gdp_fprop",
@@ -141,6 +143,7 @@ def make_fprop_cache_key(
         state_indices_dtype,
         float(qk_l2norm_eps),
         bool(call_invariant),
+        bool(open_chunk_replay),
     )
 
 
@@ -298,6 +301,7 @@ def build_fprop_graph(
     output_context=False,
     qk_l2norm_eps=DEFAULT_QK_L2NORM_EPS,
     call_invariant=False,
+    open_chunk_replay=False,
 ):
     graph = cudnn.pygraph()
     HO = max(H, HV)
@@ -355,6 +359,7 @@ def build_fprop_graph(
         output_context=output_context or None,
         qk_l2norm_eps=None if qk_l2norm_eps == DEFAULT_QK_L2NORM_EPS else float(qk_l2norm_eps),
         call_invariant=call_invariant or None,
+        open_chunk_replay=open_chunk_replay or None,
         name="gdp",
     )
     if state_checkpoints_t is not None:
@@ -417,6 +422,7 @@ def run_gdp_fwd(
     output_context: bool = False,
     qk_l2norm_eps: Optional[float] = None,
     call_invariant: bool = False,
+    open_chunk_replay: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal GDP forward over a cached single-node GDP pygraph in THD layout.
 
@@ -435,7 +441,8 @@ def run_gdp_fwd(
     uint8 context this forward leaves for the backward of the same tokens (zero-size without it, or when the plan keeps
     nothing).  ``qk_l2norm_eps`` is the additive epsilon of the q/k normalization (``None``: the default ``1e-6``); the
     rows a ``context`` already holds were normalized by the summary that wrote it, at the summary's epsilon.
-    ``call_invariant`` selects the ``gdp_step_frost`` forward (:func:`gated_delta_product`).
+    ``call_invariant`` selects the ``gdp_step_frost`` forward (:func:`gated_delta_product`); ``open_chunk_replay`` marks a
+    call that replays a slot's open block from the state pool (``open_chunk``), for the engines to serve or decline.
     """
     total, H, K = q.shape
     n = int(num_householder)
@@ -582,6 +589,7 @@ def run_gdp_fwd(
         state_indices_dtype=state_indices.dtype if state_indices is not None else None,
         qk_l2norm_eps=eps,
         call_invariant=bool(call_invariant),
+        open_chunk_replay=bool(open_chunk_replay),
     ) + (family_slots(k, n, 3), family_slots(v, n, 3), family_slots(beta, n, 2), has_context, bool(output_context))
     if cache_key not in fprop_cache:
         fprop_cache[cache_key] = build_fprop_graph(
@@ -622,6 +630,7 @@ def run_gdp_fwd(
             output_context=bool(output_context),
             qk_l2norm_eps=eps,
             call_invariant=bool(call_invariant),
+            open_chunk_replay=bool(open_chunk_replay),
         )
         select_plan(fprop_cache[cache_key][0], plan_name)
 
@@ -761,6 +770,7 @@ def gdp_fwd_overwrite_state(
     checkpoint_after_block: bool = False,
     qk_l2norm_eps: Optional[float] = None,
     call_invariant: bool = False,
+    open_chunk_replay: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """GDP forward whose final state overwrites ``initial_state``, the rows ``state_indices`` names when that int32 or int64 ``[N]``
     table addresses a state pool.  The engine runs the chain or the uncut schedule and
@@ -794,6 +804,7 @@ def gdp_fwd_overwrite_state(
         checkpoint_after_block=checkpoint_after_block,
         qk_l2norm_eps=qk_l2norm_eps,
         call_invariant=call_invariant,
+        open_chunk_replay=open_chunk_replay,
     )
     return o, state_checkpoints
 
@@ -899,6 +910,7 @@ def gdp_fwd_overwrite_state_fake(
     checkpoint_after_block=False,
     qk_l2norm_eps=None,
     call_invariant=False,
+    open_chunk_replay=False,
 ):
     o, _, state_checkpoints, _, _ = gdp_fwd_fake(
         q=q,
@@ -1619,6 +1631,50 @@ class EagerGdp(torch.autograd.Function):
 # ---------------------------------------------------------------------------
 
 
+def open_chunk_forward(q, k, v, g, beta, cu_seqlens, num_householder, scale, initial_state, state_indices, open_chunk, positions, **options):
+    """``(o, initial_state)`` of the slot form of :func:`gated_delta_product`: the forward over the state pool, run by
+    :func:`replay_open_chunk` on the open blocks of the slots; ``options`` are the pool forward's."""
+    from ..frost.common.piece_chain import LENGTH_RULE_PIECE_TOKENS
+
+    k, v, beta = (t.contiguous() if 0 in t.stride() else t for t in (k, v, beta))
+    check_gdp_rows("gated_delta_product", q.shape[0], num_householder, k, v, beta, g)
+    check_tma_strides("gated_delta_product", "k", k)
+    check_tma_strides("gated_delta_product", "v", v)
+    if q.data_ptr() % 16:
+        raise ValueError("gated_delta_product: q needs a 16-byte aligned base")
+    positions = check_open_chunk(open_chunk, positions, q, k, v, g, beta, initial_state, state_indices, num_householder)
+
+    def run(q, k, v, g, beta, cu_seqlens, state_indices, write_state):
+        # token-major k / v; g and expanded beta start 16-byte aligned, which a token range of the caller's need not
+        g, beta = (t if t.data_ptr() % 16 == 0 else t.clone() for t in (g, beta.flatten(0, 1)))
+        return torch.ops.cudnn.gated_delta_product_fwd_overwrite_state(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            cu_seqlens,
+            num_householder,
+            scale,
+            initial_state=initial_state,
+            state_indices=state_indices,
+            output_final_state=write_state,
+            open_chunk_replay=True,
+            **options,
+        )[0]
+
+    o = replay_open_chunk(run, q, k, v, g, beta, cu_seqlens, initial_state, state_indices, open_chunk, positions, LENGTH_RULE_PIECE_TOKENS)
+    return o, initial_state
+
+
+def gated_delta_product_open_chunk_size(num_heads: int, num_v_heads: Optional[int] = None, num_k_heads: Optional[int] = None) -> int:
+    """Bytes of one row of the ``open_chunk`` buffer of :func:`gated_delta_product` for ``num_heads`` query heads
+    (``num_v_heads`` value heads and ``num_k_heads`` key heads, each ``num_heads`` when ``None``).  Allocate the buffer
+    as ``torch.uint8`` ``[N_pool, size]`` on the device, one row per row of the state pool; its first contents do not
+    matter.  The head counts are the call's (the heads of one rank under tensor parallelism)."""
+    return open_chunk_size(num_heads, num_v_heads, num_k_heads)
+
+
 def gated_delta_product(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1650,6 +1706,8 @@ def gated_delta_product(
     output_context: bool = False,
     qk_l2norm_eps: Optional[float] = None,
     call_invariant: bool = False,
+    open_chunk: Optional[torch.Tensor] = None,
+    positions=None,
 ):
     """Gated DeltaProduct (GDP) linear attention.
 
@@ -1750,6 +1808,22 @@ def gated_delta_product(
             those tokens.  The bytes differ from the default's.  Served by the ``gdp_step_frost`` plan: forward only,
             ``batch_invariant=True``, ``num_householder = 3``, ``K = 128``, ``V = 64``, at most 8192 tokens per call,
             no checkpoints, no context-parallel summaries and no context; anything else is declined.
+        open_chunk: with ``call_invariant``, the caller-owned uint8 buffer ``[N_pool, size]``
+            (:func:`gated_delta_product_open_chunk_size`) that makes a sequence resumable at any token.  Row
+            ``state_indices[i]`` of it and of the fp32 ``initial_state`` pool are sequence ``i``'s slot: the pool row is
+            the state at the sequence's last 64-token boundary and the buffer row holds the inputs (k, v, beta and g
+            rows as given) of the tokens behind that boundary.  The call replays those tokens with its own from the
+            boundary state, returns ``O`` for its own tokens only, and leaves the slot at the new last boundary.  The
+            outputs and the slot are the bytes one call over the whole sequence gives, however the sequence is cut
+            into calls, one token per call included.  Requires ``state_indices`` and ``positions``; the pool is always
+            written.  A sequence over a slot holds at most 8192 tokens.
+        positions: with ``open_chunk``, the tokens each sequence has consumed before this call: ``[N]`` integers, a
+            CPU tensor or a sequence (a CUDA tensor is read back).  At ``0`` the sequence starts: the pool row is its
+            initial state and the buffer row's contents are ignored.  Elsewhere the position is checked against the
+            count the slot holds; on a mismatch (another sequence's slot, a skipped or repeated call, other head
+            counts or dtypes) the sequence's rows of ``O`` are NaN and the slot stays invalid, every later call on it
+            returning NaN, until a call at position ``0`` restarts it.  The state row of an invalid slot is
+            unspecified.
 
     ``preceding_state_update`` / ``preceding_transition`` (context parallelism) and the fourth output
     ``composed_initial_state`` they add follow :func:`gated_delta_net` as well, and so do ``context`` (the forward
@@ -1764,6 +1838,10 @@ def gated_delta_product(
         qk_l2norm_eps = check_qk_l2norm_eps("gated_delta_product", qk_l2norm_eps, use_qk_l2norm_in_kernel)
     if state_indices is not None and initial_state is None:
         raise ValueError("gated_delta_product: state_indices selects rows of the initial_state pool, so initial_state is required")
+    if positions is not None and open_chunk is None:
+        raise ValueError("gated_delta_product: positions are the token counts of open_chunk slots, so open_chunk is required")
+    if open_chunk is not None and state_indices is None:
+        raise ValueError("gated_delta_product: open_chunk requires the state pool (initial_state with state_indices)")
     if overwrite_initial_state or state_indices is not None:
         if initial_state is None:
             raise ValueError("gated_delta_product: overwrite_initial_state requires initial_state")
@@ -1771,6 +1849,36 @@ def gated_delta_product(
             raise ValueError("gated_delta_product: preceding summaries cannot combine with overwrite_initial_state or state_indices")
         if output_context:
             raise ValueError("gated_delta_product: output_context cannot combine with overwrite_initial_state or state_indices (inference only)")
+        if open_chunk is not None:
+            return open_chunk_forward(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                cu_seqlens,
+                int(num_householder),
+                float(scale),
+                initial_state,
+                state_indices,
+                open_chunk,
+                positions,
+                use_qk_l2norm_in_kernel=bool(use_qk_l2norm_in_kernel),
+                batch_invariant=bool(batch_invariant),
+                use_beta_sigmoid_in_kernel=bool(use_beta_sigmoid_in_kernel),
+                allow_neg_eigval=bool(allow_neg_eigval),
+                safe_gate=bool(safe_gate),
+                gate_domain=str(gate_domain),
+                a_log=a_log,
+                dt_bias=dt_bias,
+                checkpoint_every_n_tokens=int(checkpoint_every_n_tokens),
+                checkpoint_dtype=checkpoint_dtype,
+                plan_name=plan_name,
+                context=context,
+                checkpoint_after_block=bool(checkpoint_after_block),
+                qk_l2norm_eps=qk_l2norm_eps,
+                call_invariant=bool(call_invariant),
+            )
         o, state_checkpoints = torch.ops.cudnn.gated_delta_product_fwd_overwrite_state(
             q,
             k,

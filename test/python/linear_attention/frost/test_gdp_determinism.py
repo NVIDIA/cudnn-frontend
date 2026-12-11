@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+from cudnn.linear_attention.ops import gated_delta_product, gated_delta_product_open_chunk_size
 from determinism_utils import assert_bitwise, assert_replays
 from linear_attention.determinism import LinearAttentionDeterminism, check_partitions, check_reference, pack, run, sequences
 
@@ -69,3 +70,45 @@ class TestGDP(LinearAttentionDeterminism):
         expected = assert_replays(lambda: run(self.variant, pack([whole]), False, **STEP), repeats=4)
         actual = run(self.variant, pack([prefix]), False, **STEP)
         assert_bitwise({"out": actual["out"]}, {"out": expected["out"][:length]}, f"first {length} tokens")
+
+    @pytest.mark.L0
+    def test_call_invariant_open_chunk(self):
+        """``open_chunk`` slots (BF16, K = 128, V = 64, three steps, fprop; the backward is unsupported): five sequences
+        fed in three packed calls that leave them inside chunks and blocks return, in four executions from fresh slots,
+        the bytes of the one ``call_invariant`` call over the batch."""
+        samples = sequences(self.variant, (65, 17, 3, 192, 22), key_dim=128)
+        lengths = [sample["q"].shape[0] for sample in samples]
+        n = samples[0]["k"].shape[0] // lengths[0]
+        size = gated_delta_product_open_chunk_size(samples[0]["q"].shape[1])
+        indices = torch.tensor([4, 1, 0, 5, 2], dtype=torch.int32, device="cuda")
+
+        def fed():
+            pool = torch.zeros(6, *samples[0]["initial_state"].shape[1:], device="cuda")
+            pool[indices.long()] = torch.cat([sample["initial_state"] for sample in samples])
+            chunk = torch.zeros(6, size, dtype=torch.uint8, device="cuda")
+            done, outs = [0] * len(samples), [[] for _ in samples]
+            for upto in ([21, 17, 1, 100, 0], [64, 17, 2, 129, 22], lengths):
+                spans = list(zip(done, upto))
+                rows = (("q", 1), ("k", n), ("v", n), ("g", 1), ("beta", n))
+                piece = [torch.cat([s[name][a * r : b * r] for s, (a, b) in zip(samples, spans)]) for name, r in rows]
+                cu = torch.tensor([0] + [b - a for a, b in spans], dtype=torch.int32, device="cuda").cumsum(0, dtype=torch.int32)
+                out, _ = gated_delta_product(
+                    *piece,
+                    cu,
+                    n,
+                    initial_state=pool,
+                    state_indices=indices,
+                    open_chunk=chunk,
+                    positions=done,
+                    batch_invariant=True,
+                    call_invariant=True,
+                    plan_name="gdp_step_frost",
+                )
+                for parts, part in zip(outs, out.split([b - a for a, b in spans])):
+                    parts.append(part)
+                done = upto
+            return {"out": torch.cat([part for parts in outs for part in parts]), "pool": pool, "open_chunk": chunk}
+
+        actual = assert_replays(fed, repeats=4)
+        expected = run(self.variant, pack(samples), False, **STEP)
+        assert_bitwise({"out": actual["out"]}, {"out": expected["out"]}, "slots vs one call")

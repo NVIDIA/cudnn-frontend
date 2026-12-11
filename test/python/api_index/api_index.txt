@@ -1164,6 +1164,7 @@ cudnn.linear_attention.gated_delta_net_v2
 cudnn.linear_attention.gated_delta_net_v2_summary
 cudnn.linear_attention.gated_delta_net_v2_summary_bwd
 cudnn.linear_attention.gated_delta_product
+cudnn.linear_attention.gated_delta_product_open_chunk_size
 cudnn.linear_attention.gated_delta_product_summary
 cudnn.linear_attention.gated_delta_product_summary_bwd
 cudnn.linear_attention.kimi_delta_attention
@@ -1180,6 +1181,7 @@ cudnn.linear_attention.ops.gated_delta_net_v2
 cudnn.linear_attention.ops.gated_delta_net_v2_summary
 cudnn.linear_attention.ops.gated_delta_net_v2_summary_bwd
 cudnn.linear_attention.ops.gated_delta_product
+cudnn.linear_attention.ops.gated_delta_product_open_chunk_size
 cudnn.linear_attention.ops.gated_delta_product_summary
 cudnn.linear_attention.ops.gated_delta_product_summary_bwd
 cudnn.linear_attention.ops.kimi_delta_attention

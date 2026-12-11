@@ -4,6 +4,29 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### GDP `open_chunk` slots (2026-12-11)
+
+`linear_attention/frost/test_gdp_determinism.py` gains `test_call_invariant_open_chunk` (fprop, BF16, two heads, K=128,
+V=64, three Householder steps, nonzero FP32 state pool rows): lengths 65, 17, 3, 192 and 22 fed through `open_chunk`
+slots in three packed calls that leave the sequences inside chunks and blocks, four executions from fresh slots (outputs,
+pool and buffer), against the one `call_invariant` call over the batch. `linear_attention/test_la.py` gains thirteen slot
+cases: a sequence of 1, 63, 64, 65, 187 and 400 tokens cut in two calls at 21, 22, 63, 64, 65 and 128, in up to 14 calls
+and one token per call, against its one call (outputs, pool row, buffer row); the control (a resume from the state alone
+equals the one call at tokens 64 and 128 and differs at 21 and 100); a packed batch at different positions against each
+sequence's own call; slot reuse; the position guard; a call that fails between its forwards; the declines. No golden is
+recorded for this form.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B300 (SM103) | cuDNN 9.26.0.51, Torch 2.17.0.dev20261208+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 46 passed, 2 skipped |
+| B300 (SM103) | same | `pytest -m L0 linear_attention/test_la.py -k "gdp_open_chunk or gdp_state_only"` | 13 passed |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 46 passed, 2 skipped |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/test_la.py -k "gdp_open_chunk or gdp_state_only"` | 13 passed |
+
+The runs loaded this change's Python sources over the compiled 1.34.0 package, with `CUDNN_DETERMINISM_GOLDENS` unset.
+Not covered: the backward (unsupported, as for `call_invariant`), FP16, SM107, a CUDA-graph capture and concurrent
+streams on one slot buffer.
+
 ### GDP `call_invariant` forward (2026-12-11)
 
 `linear_attention/frost/test_gdp_determinism.py` gains eleven fprop cases on `gated_delta_product(..., call_invariant=True)`,
@@ -6053,7 +6076,7 @@ saved baseline. The new head-layout, GDP step-count, isolated-loss, and QSA
 mask-replay cases also check an independent reference. A reference pass alone
 does not establish bitwise determinism.
 
-### Linear attention: 28 cases per family, plus nineteen GDP cases
+### Linear attention: 28 cases per family, plus twenty GDP cases
 
 The shared implementation is `linear_attention/determinism.py`. Each FROST
 wrapper pins one operation. Except where listed, inputs use BF16, two Q/K/V
@@ -6073,6 +6096,7 @@ heads, K=V=64, and a nonzero FP32 initial state.
 | GDP `test_householder_steps` | L0 | fprop/bprop × 1/2 steps; the other GDP tests use 3 steps | +4 for GDP |
 | GDP `test_qk_l2norm` | L0 | fprop/bprop × the fused q/k normalization at the default epsilon and at `qk_l2norm_eps=1e-10`; lengths 65, 17, 3; rows scaled around both epsilons; reference, four executions, partitions | +4 for GDP |
 | GDP `test_call_invariant_fprop`, `test_call_invariant_many_work_items_fprop`, `test_call_invariant_prefix` | L0 | fprop with `call_invariant=True` on `gdp_step_frost`, K=128, V=64; reference, replay, partitions, more work items than SMs, nine prefixes of a 400-token sequence | +11 for GDP |
+| GDP `test_call_invariant_open_chunk` | L0 | fprop through `open_chunk` slots, K=128, V=64; five sequences in three packed calls, replay, against the one call | +1 for GDP |
 
 The three head layouts are `(Q/K heads, V heads, K dimension, V dimension)`:
 `(1, 4, 64, 128)`, `(4, 1, 128, 64)`, and `(2, 2, 128, 128)`.

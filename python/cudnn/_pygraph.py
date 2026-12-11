@@ -4277,6 +4277,7 @@ _STRUCTURED_OPS = {
             "output_context",
             "qk_l2norm_eps",
             "call_invariant",
+            "open_chunk_replay",
         ),
         outputs=("O", "final_state", "state_checkpoints", "composed_initial_state"),
         maybe={

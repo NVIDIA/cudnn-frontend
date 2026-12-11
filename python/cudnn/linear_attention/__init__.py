@@ -10,6 +10,7 @@ _LAZY_EXPORTS = {
     "kimi_delta_attention": ("cudnn.linear_attention.ops", "kimi_delta_attention"),
     "gated_delta_net_v2": ("cudnn.linear_attention.ops", "gated_delta_net_v2"),
     "gated_delta_product": ("cudnn.linear_attention.ops", "gated_delta_product"),
+    "gated_delta_product_open_chunk_size": ("cudnn.linear_attention.ops", "gated_delta_product_open_chunk_size"),
     "gated_delta_net_summary": ("cudnn.linear_attention.ops", "gated_delta_net_summary"),
     "kimi_delta_attention_summary": ("cudnn.linear_attention.ops", "kimi_delta_attention_summary"),
     "gated_delta_net_v2_summary": ("cudnn.linear_attention.ops", "gated_delta_net_v2_summary"),
