@@ -1257,7 +1257,10 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
             # paged D128 THD leg instead owns bounded packed partial regions.
             return (
                 None
-                if _thd_decode_leg(capabilities, facts) or thd_split_domain(capabilities, facts) or sm90_paged_thd_domain(capabilities, facts)
+                if _thd_decode_leg(capabilities, facts)
+                or thd_split_domain(capabilities, facts)
+                or sm90_paged_thd_domain(capabilities, facts)
+                or sm120_thd_split_domain(capabilities, facts)
                 else "prepared THD overrides cannot use split-KV"
             )
         return None
