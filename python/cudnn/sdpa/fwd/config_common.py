@@ -454,8 +454,17 @@ def _validate_params(
         raise ValueError(f"{flavor}: DTYPE_QKV must be E4M3/E5M2/BF16/FP16 (0..3); got {k.dtype_qkv}")
     fp8 = k.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2)
     mixed_kv_flavor = flavor == "d128" or (flavor == "d64" and k.batch_invariant and k.cta_mma == 1)
-    if k.dtype_kv != -1 and not (mixed_kv_flavor and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4)):
-        raise ValueError(f"{flavor}: independent FP8 KV storage is wired only on the half-input d128 pipeline (and the batch-invariant d64 single-Q body)")
+    # The batch-invariant D256 lookahead pair widens per-tensor FP8 K/V in its TMA-LDG warp (no NVFP4 / per-key scales).
+    bi_d256_fp8_kv = flavor == "d256" and k.batch_invariant and k.cta_mma == 2 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2) and not k.kv_scale_th
+    if k.dtype_kv != -1 and not (
+        (mixed_kv_flavor or bi_d256_fp8_kv) and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4)
+    ):
+        raise ValueError(
+            f"{flavor}: independent FP8 KV storage is wired only on the half-input d128 pipeline (and the batch-invariant d64 single-Q and d256 "
+            f"lookahead bodies)"
+        )
+    if bi_d256_fp8_kv and (k.thd_varlen or k.pack_gqa or k.epilogue_gate):
+        raise ValueError(f"{flavor}: FP8 K/V on the batch-invariant lookahead serves dense or padded Q without packing or a gate")
     if fp8 and flavor not in ("d64", "d128", "d192", "d256", "d512"):
         raise ValueError(f"{flavor}: FP8/MXFP8 inputs (DTYPE_QKV 0/1) are only supported on d64, d128, d192, d256, and d512")
     if k.softmax_f16 and not fp8:
@@ -473,11 +482,12 @@ def _validate_params(
         raise ValueError(f"{flavor}: runtime_split binds no key mask or K/V side-scale pointers (NVFP4, kv_scale_th)")
     if k.device_split and not k.runtime_split:
         raise ValueError(f"{flavor}: device_split requires runtime_split")
-    # FP8 K/V is widened exactly into the single-Q body's half KV ring; the lookahead body takes uniform half K/V only.
-    bi_kv = k.dtype_kv == -1 or (k.cta_mma == 1 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4))
+    # Low-bit K/V is widened exactly into the half KV ring: FP8 or NVFP4 on the single-Q body, per-tensor FP8 on the lookahead.
+    bi_kv = k.dtype_kv == -1 or (k.cta_mma == 1 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4)) or bi_d256_fp8_kv
     if k.batch_invariant and not (bi_body and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and bi_kv):
         raise ValueError(
-            f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V) and lookahead (D256, half K/V) bodies"
+            f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V) and lookahead (D256, half or "
+            f"per-tensor FP8 K/V) bodies"
         )
     if k.key_mask and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and k.dtype_kv == -1):
         raise ValueError(f"{flavor}: key_mask is served by the batch-invariant single-Q and swap-AB bodies over half K/V")
