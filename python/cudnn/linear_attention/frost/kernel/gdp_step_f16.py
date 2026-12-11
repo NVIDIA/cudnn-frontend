@@ -15,12 +15,16 @@ region holds, with every product an ``mma.sync`` m16n8k16 chain with fp32 accumu
 * at row 63 the chunk closes: ``state = state 2^cs63 + round(U 2^(cs63 - cs))^T K``; tokens 21 and 42 open the next chunk
   with their remaining rows and read the closed state; token 63 stores the block's state in the pool row.
 
-Two builds: the step (tokens of the call; guards the position, records the token's rows in the slot, writes ``O`` and the
-header) and the fill (no ``q``, no ``O``: brings a head's region to the header's position from the rows a call of several
-tokens left in the slot).  Both run a sequence's tokens in order, so a call of ``N`` tokens over ``N`` sequences is served
-whatever its ``cu_seqlens`` holds.
+The step kernel guards the position, records the token's rows in the slot, writes ``O`` and the header; it runs a
+sequence's tokens in order, so a call of ``N`` tokens over ``N`` sequences is served whatever its ``cu_seqlens`` holds.
+
+The fill kernel brings a head's region to the header's position from the rows a call of several tokens left in the slot,
+one 64-row chunk of the open block per pass and with the step's bytes: two warps form ``-M`` of the chunk's rows and
+solve the factor by rows (``common/rowwise_inverse.py``) while the other two form ``Y``; a chunk that is whole is then
+closed, the open one stores its rows of the factor, ``Y`` and ``u_bf``.
 """
 
+from dataclasses import dataclass
 from typing import Optional
 
 import cuda.bindings.driver as cuda
@@ -37,6 +41,7 @@ from cudnn.frost.tile_dsl.mma import mma_m16n8k16_f32
 from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fp32_to_fp16, opaque_f32_zero, opaque_i32_zero, sub_f16x2
 from cudnn.frost.tile_dsl.tma import ld_shared_v4, st_global, st_shared_v4
 
+from ..common.rowwise_inverse import rowwise_inverse_64x64
 from ..common.gdp_slot import (
     BLOCK_TOKENS,
     INVALID_POSITION,
@@ -65,6 +70,14 @@ CTAS_PER_SM = 4  # the register budget ptxas gets: 128 per thread
 I32, I64, F32, BF16 = cutlass.Int32, cutlass.Int64, cutlass.Float32, cutlass.BFloat16
 FULL = 0xFFFFFFFF
 M10, M20, M21 = 0, 1, 2
+SOLVE_BARRIER = 1  # the two warps that form -M and solve the factor
+
+
+@dataclass(frozen=True)
+class FactorTile:
+    b_t: int = 64
+    io_dtype: type = BF16
+
 
 step_cache = {}
 
@@ -225,6 +238,31 @@ def restart(tidx, a_pool, pool_row_bytes, a_step):
 
 
 @cute.jit
+def scale_factor(tidx, a_step, chunk_row, sT, held=None):
+    """The factor's rows in shared memory times the rows' betas, in place.  ``held``: the rows below it go to the head's
+    region first, as they are."""
+    zero = opaque_f32_zero()
+    row = tidx >> 1
+    half = tidx & 1
+    s_t = smem32(sT)
+    a_be = a_step + I64(STEP_BETA + (chunk_row + half * 32) * 4)
+    a_row = a_step + I64(STEP_FACTOR + row * 128 + half * 64)
+    for p in cutlass.range_constexpr(4):
+        at = s_t + (row * 8 + ((half * 4 + p) ^ (row & 7))) * 16
+        words = ld_shared_v4(at, I32)
+        if cutlass.const_expr(held is not None):
+            if row < held:
+                stg_v(a_row, words, p * 16)
+        be = list(ldg_v(4, a_be, p * 32, F32)) + list(ldg_v(4, a_be, p * 32 + 16, F32))
+        scaled = []
+        for e in cutlass.range_constexpr(4):
+            lo, hi = f16x2_to_f32(words[e], dtype=BF16)
+            j = half * 32 + p * 8 + 2 * e
+            scaled.append(fp32_to_fp16(mul_rn(lo, be[2 * e] if j <= row else zero), mul_rn(hi, be[2 * e + 1] if j + 1 <= row else zero), dtype=BF16))
+        st_shared_v4(at, scaled, I32)
+
+
+@cute.jit
 def close_chunk(carry: cutlass.Constexpr[bool], tidx, a_step, a_pool, pool_row_bytes, c0, chunk_row, row_lo, row_hi, cs63, a_k, a_q, sT, sY, sK):
     """Close the open chunk, whose 64 rows of the factor, Y and K are in shared memory: U of the whole chunk, then the
     next chunk's state into the head's states (the pool row at the block's end; the block's first chunk starts from the
@@ -236,21 +274,7 @@ def close_chunk(carry: cutlass.Constexpr[bool], tidx, a_step, a_pool, pool_row_b
     mA = warp * 16 + lq
     zero = opaque_f32_zero()
     cp63 = ex2(cs63)
-    # ---- the factor's rows times the rows' betas, in place ----
-    row = tidx >> 1
-    half = tidx & 1
-    s_t = smem32(sT)
-    a_be = a_step + I64(STEP_BETA + (chunk_row + half * 32) * 4)
-    for p in cutlass.range_constexpr(4):
-        at = s_t + (row * 8 + ((half * 4 + p) ^ (row & 7))) * 16
-        words = ld_shared_v4(at, I32)
-        be = list(ldg_v(4, a_be, p * 32, F32)) + list(ldg_v(4, a_be, p * 32 + 16, F32))
-        scaled = []
-        for e in cutlass.range_constexpr(4):
-            lo, hi = f16x2_to_f32(words[e], dtype=BF16)
-            j = half * 32 + p * 8 + 2 * e
-            scaled.append(fp32_to_fp16(mul_rn(lo, be[2 * e] if j <= row else zero), mul_rn(hi, be[2 * e + 1] if j + 1 <= row else zero), dtype=BF16))
-        st_shared_v4(at, scaled, I32)
+    scale_factor(tidx, a_step, chunk_row, sT)
     nvvm.barrier_cta_sync()
     # ---- U of the chunk's 64 rows, decayed to the chunk's end, as this lane's fragments of the state update ----
     tile = sT.data_ptr()
@@ -339,7 +363,6 @@ def readout(tidx, qs_a, qs_b, tcs, scale, groups, sU, sBo, a_o):
 
 @cute.jit
 def token_step(
-    fill: cutlass.Constexpr[bool],
     log_gate: cutlass.Constexpr[bool],
     heads: cutlass.Constexpr[int],
     tidx,
@@ -540,12 +563,11 @@ def token_step(
             sScal[M21] = lower_b
         sts_u16(s_m + (128 + mA) * 2, m2_a if mA < i0 else blank)
         sts_u16(s_m + (128 + mB) * 2, m2_b if mB < i0 else blank)
-        if cutlass.const_expr(not fill):
-            w_a = mul_rn(mul_rn(kq1, ex2(sub_rn(tcs, cs_a))), scale) if mA <= ihi else zero
-            w_b = mul_rn(mul_rn(kq3, ex2(sub_rn(tcs, cs_b))), scale) if mB <= ihi else zero
-            weights = fp32_to_fp16(w_a, w_b, dtype=BF16)
-            sts_u16(s_bo + mA * 2, weights)
-            sts_u16(s_bo + mB * 2, weights >> 16)
+        w_a = mul_rn(mul_rn(kq1, ex2(sub_rn(tcs, cs_a))), scale) if mA <= ihi else zero
+        w_b = mul_rn(mul_rn(kq3, ex2(sub_rn(tcs, cs_b))), scale) if mB <= ihi else zero
+        weights = fp32_to_fp16(w_a, w_b, dtype=BF16)
+        sts_u16(s_bo + mA * 2, weights)
+        sts_u16(s_bo + mB * 2, weights >> 16)
     nvvm.barrier_cta_sync()
 
     # ---- the factor's rows of the token: prefix product, then the token's rows in order ----
@@ -619,12 +641,10 @@ def token_step(
     qs_a = pick(ks[1], lane ^ 1)
     qs_b = pick(ks[3], lane ^ 1)
     if ihi < 63:
-        if cutlass.const_expr(not fill):
-            readout(tidx, qs_a, qs_b, tcs, scale, groups_held, sU, sBo, a_o)
+        readout(tidx, qs_a, qs_b, tcs, scale, groups_held, sU, sBo, a_o)
     else:
         if n0 == 3:
-            if cutlass.const_expr(not fill):
-                readout(tidx, qs_a, qs_b, tcs, scale, groups_held, sU, sBo, a_o)
+            readout(tidx, qs_a, qs_b, tcs, scale, groups_held, sU, sBo, a_o)
             close_chunk(False, tidx, a_step, a_pool, pool_row_bytes, c0, chunk_row, row_lo, row_hi, cs63, a_k, a_q, sT, sY, sK)
         else:
             k1 = close_chunk(True, tidx, a_step, a_pool, pool_row_bytes, c0, chunk_row, row_lo, row_hi, cs63, a_k, a_q, sT, sY, sK)
@@ -693,41 +713,319 @@ def token_step(
                     stg_u16(a_y + I64((64 + mB) * 2), y_nb >> 16)
                     stg_u16(a_ub + I64((64 + mA) * 2), u_na >> 16)
                     stg_u16(a_ub + I64((64 + mB) * 2), u_nb >> 16)
-            if cutlass.const_expr(not fill):
-                tcs_n = sub_rn(tct, pre_1 if c0 == 0 else pre_2)
-                gain = ex2(tcs_n)
-                w_0 = rounded(mul_rn(mul_rn(qk_1 if two else qk_2, ex2(sub_rn(tcs_n, cs_0))), scale))
-                w_1 = rounded(mul_rn(mul_rn(qk_2, ex2(sub_rn(tcs_n, cs_1))), scale)) if two else zero
-                b_o = fp32_to_fp16(w_0, w_1, dtype=BF16)
-                b_o = b_o if lane == 0 else blank
-                acc = [mul_rn(mul_rn(qs_1a, gain), scale) if lr == 0 else zero, zero, mul_rn(mul_rn(qs_1b, gain), scale) if lr == 0 else zero, zero]
-                acc = mma([u_na if lr == 0 else blank, u_nb if lr == 0 else blank, blank, blank], b_o, blank, acc)
-                for _ in cutlass.range_constexpr(3):
-                    acc = mma([blank, blank, blank, blank], blank, blank, acc)
-                if lr == 0:
-                    o_pair = fp32_to_fp16(acc[0], acc[2], dtype=BF16)
-                    stg_u16(a_o + I64(mA * 2), o_pair)
-                    stg_u16(a_o + I64(mB * 2), o_pair >> 16)
+            tcs_n = sub_rn(tct, pre_1 if c0 == 0 else pre_2)
+            gain = ex2(tcs_n)
+            w_0 = rounded(mul_rn(mul_rn(qk_1 if two else qk_2, ex2(sub_rn(tcs_n, cs_0))), scale))
+            w_1 = rounded(mul_rn(mul_rn(qk_2, ex2(sub_rn(tcs_n, cs_1))), scale)) if two else zero
+            b_o = fp32_to_fp16(w_0, w_1, dtype=BF16)
+            b_o = b_o if lane == 0 else blank
+            acc = [mul_rn(mul_rn(qs_1a, gain), scale) if lr == 0 else zero, zero, mul_rn(mul_rn(qs_1b, gain), scale) if lr == 0 else zero, zero]
+            acc = mma([u_na if lr == 0 else blank, u_nb if lr == 0 else blank, blank, blank], b_o, blank, acc)
+            for _ in cutlass.range_constexpr(3):
+                acc = mma([blank, blank, blank, blank], blank, blank, acc)
+            if lr == 0:
+                o_pair = fp32_to_fp16(acc[0], acc[2], dtype=BF16)
+                stg_u16(a_o + I64(mA * 2), o_pair)
+                stg_u16(a_o + I64(mB * 2), o_pair >> 16)
+
+
+@cute.jit
+def token_log(log_gate: cutlass.Constexpr[bool], gate, zero):
+    """A token's log2 gate."""
+    if cutlass.const_expr(log_gate):
+        log = mul_rn(gate, zero + F32(RCP_LN2))
+    else:
+        log = lg2(add_rn(gate, zero + F32(1e-10)))
+    return log
+
+
+@cute.jit
+def drain_rows(tidx, tile, a_step, offset: cutlass.Constexpr[int], held):
+    """The first ``held`` rows of a 64 x 64 tile in shared memory to the head's region at ``offset``."""
+    row = tidx >> 3
+    at = tile + (row * 8 + ((tidx & 7) ^ (row & 7))) * 16
+    a_piece = a_step + I64(tidx * 16)
+    for u in cutlass.range_constexpr(4):
+        if row + 16 * u < held:
+            stg_v(a_piece, ld_shared_v4(at + u * 2048, I32), offset + u * 2048)
+
+
+@cute.jit
+def chunk_y(heads: cutlass.Constexpr[int], lane, head, column, chunk_row, held, row_lo, row_hi, a_slot_v, a_step, sK, sY):
+    """``Y = v - round(state_bf K^T 2^cs)`` of the chunk's rows at the 16 columns from ``column``; +0 behind the held rows."""
+    lq = lane // 4
+    lr = lane % 4
+    zero = opaque_f32_zero()
+    rows = sK.data_ptr()
+    s_y = smem32(sY)
+    mA = column + lq
+    mB = mA + 8
+    a_sb = a_step + I64(STEP_STATE_BF + mA * 16 + lr * 4)
+    sb = [ldg("b32", a_sb, (2 * g + d) * BLOCK_BYTES + m * 16) for g in range(8) for d in (0, 1) for m in (0, 8)]
+    for nb in cutlass.range(8, unroll=1):
+        n_0 = 8 * nb + 2 * lr
+        n_1 = n_0 + 1
+        a_v0 = a_slot_v + I64(((chunk_row + n_0) * heads + head) * (VALUE_DIM * 2))
+        a_v1 = a_v0 + I64(heads * VALUE_DIM * 2)
+        v_a = ldg_u16(a_v0 + I64(mA * 2)) | (ldg_u16(a_v1 + I64(mA * 2)) << 16)
+        v_b = ldg_u16(a_v0 + I64(mB * 2)) | (ldg_u16(a_v1 + I64(mB * 2)) << 16)
+        k0, k1, k2, k3 = zero, zero, zero, zero
+        if 8 * nb < held:
+            r = 8 * nb + lane % 8
+            for pair in cutlass.range_constexpr(4):
+                bt = nvvm.ldmatrix(rows + r * KEY_DIM + swz(r, 32 * pair + (lane // 8) * 8), 4, nvvm.MMALayout.ROW)
+                f = 8 * pair
+                k0, k1, k2, k3 = mma_m16n8k16_f32(sb[f], sb[f + 1], sb[f + 2], sb[f + 3], bt[0], bt[1], k0, k1, k2, k3, BF16)
+                k0, k1, k2, k3 = mma_m16n8k16_f32(sb[f + 4], sb[f + 5], sb[f + 6], sb[f + 7], bt[2], bt[3], k0, k1, k2, k3, BF16)
+        cs = row_lo if nb < 4 else row_hi
+        e_0 = ex2(pick(cs, n_0 & 31))
+        e_1 = ex2(pick(cs, n_1 & 31))
+        keep = (I32(0xFFFF) if n_0 < held else I32(0)) | (I32(-65536) if n_1 < held else I32(0))
+        y_a = sub_f16x2(v_a, fp32_to_fp16(mul_rn(k0, e_0), mul_rn(k1, e_1), dtype=BF16), BF16) & keep
+        y_b = sub_f16x2(v_b, fp32_to_fp16(mul_rn(k2, e_0), mul_rn(k3, e_1), dtype=BF16), BF16) & keep
+        sts_u16(s_y + (n_0 * 64 + swz(n_0, mA)) * 2, y_a)
+        sts_u16(s_y + (n_1 * 64 + swz(n_1, mA)) * 2, y_a >> 16)
+        sts_u16(s_y + (n_0 * 64 + swz(n_0, mB)) * 2, y_b)
+        sts_u16(s_y + (n_1 * 64 + swz(n_1, mB)) * 2, y_b >> 16)
+
+
+@cute.jit
+def chunk_minus_m(lane, column, held, row_lo, row_hi, be_lo, be_hi, sK, sM):
+    """``-M = -round(K K^T 2^(cs_n - cs_r) beta_n)`` at the 16 columns ``r`` from ``column``, rows ``n > r`` that are held;
+    +0 elsewhere."""
+    lq = lane // 4
+    lr = lane % 4
+    zero = opaque_f32_zero()
+    rows = sK.data_ptr()
+    s_m = smem32(sM)
+    mA = column + lq
+    mB = mA + 8
+    a = [frag_rows(rows, column, 16 * g, lane, KEY_DIM) for g in range(8)]
+    cs_r = row_lo if column < 32 else row_hi
+    cs_a = pick(cs_r, mA & 31)
+    cs_b = pick(cs_r, mB & 31)
+    for nb in cutlass.range(8, unroll=1):
+        n_0 = 8 * nb + 2 * lr
+        n_1 = n_0 + 1
+        q0, q1, q2, q3 = zero, zero, zero, zero
+        if (8 * nb + 7 > column) and (8 * nb < held):
+            r = 8 * nb + lane % 8
+            for pair in cutlass.range_constexpr(4):
+                bt = nvvm.ldmatrix(rows + r * KEY_DIM + swz(r, 32 * pair + (lane // 8) * 8), 4, nvvm.MMALayout.ROW)
+                lo, hi = a[2 * pair], a[2 * pair + 1]
+                q0, q1, q2, q3 = mma_m16n8k16_f32(lo[0], lo[1], lo[2], lo[3], bt[0], bt[1], q0, q1, q2, q3, BF16)
+                q0, q1, q2, q3 = mma_m16n8k16_f32(hi[0], hi[1], hi[2], hi[3], bt[2], bt[3], q0, q1, q2, q3, BF16)
+        cs = row_lo if nb < 4 else row_hi
+        be = be_lo if nb < 4 else be_hi
+        c_0 = pick(cs, n_0 & 31)
+        c_1 = pick(cs, n_1 & 31)
+        b_0 = sub_rn(zero, pick(be, n_0 & 31))
+        b_1 = sub_rn(zero, pick(be, n_1 & 31))
+        m_a = fp32_to_fp16(
+            mul_rn(mul_rn(q0, ex2(sub_rn(c_0, cs_a))), b_0) if (mA < n_0) and (n_0 < held) else zero,
+            mul_rn(mul_rn(q1, ex2(sub_rn(c_1, cs_a))), b_1) if (mA < n_1) and (n_1 < held) else zero,
+            dtype=BF16,
+        )
+        m_b = fp32_to_fp16(
+            mul_rn(mul_rn(q2, ex2(sub_rn(c_0, cs_b))), b_0) if (mB < n_0) and (n_0 < held) else zero,
+            mul_rn(mul_rn(q3, ex2(sub_rn(c_1, cs_b))), b_1) if (mB < n_1) and (n_1 < held) else zero,
+            dtype=BF16,
+        )
+        sts_u16(s_m + (n_0 * 64 + swz(n_0, mA)) * 2, m_a)
+        sts_u16(s_m + (n_1 * 64 + swz(n_1, mA)) * 2, m_a >> 16)
+        sts_u16(s_m + (n_0 * 64 + swz(n_0, mB)) * 2, m_b)
+        sts_u16(s_m + (n_1 * 64 + swz(n_1, mB)) * 2, m_b >> 16)
+
+
+@cute.jit
+def chunk_u(tidx, held, sT, sY, sU):
+    """``u_bf = round(Y^T (T beta))`` of the held rows into the tile ``sU``; ``sT`` holds the factor times the betas."""
+    warp = tidx // 32
+    lane = tidx % 32
+    lq = lane // 4
+    lr = lane % 4
+    zero = opaque_f32_zero()
+    tile = sT.data_ptr()
+    s_u = smem32(sU)
+    mA = warp * 16 + lq
+    mB = mA + 8
+    ya = [frag_cols(sY.data_ptr(), 16 * g, warp * 16, lane, 64) for g in range(4)]
+    for nb in cutlass.range(8, unroll=1):
+        if 8 * nb < held:
+            r = 8 * nb + lane % 8
+            c = [zero, zero, zero, zero]
+            for pair in cutlass.range_constexpr(2):
+                bt = nvvm.ldmatrix(tile + r * 64 + swz(r, 32 * pair + (lane // 8) * 8), 4, nvvm.MMALayout.ROW)
+                c = mma(ya[2 * pair], bt[0], bt[1], c)
+                c = mma(ya[2 * pair + 1], bt[2], bt[3], c)
+            n_0 = 8 * nb + 2 * lr
+            n_1 = n_0 + 1
+            u_a = fp32_to_fp16(c[0], c[1], dtype=BF16)
+            u_b = fp32_to_fp16(c[2], c[3], dtype=BF16)
+            sts_u16(s_u + (n_0 * 64 + swz(n_0, mA)) * 2, u_a)
+            sts_u16(s_u + (n_1 * 64 + swz(n_1, mA)) * 2, u_a >> 16)
+            sts_u16(s_u + (n_0 * 64 + swz(n_0, mB)) * 2, u_b)
+            sts_u16(s_u + (n_1 * 64 + swz(n_1, mB)) * 2, u_b >> 16)
+
+
+@cute.jit
+def fill_chunk(
+    log_gate: cutlass.Constexpr[bool],
+    heads: cutlass.Constexpr[int],
+    tidx,
+    head,
+    c0,
+    rows_held,
+    a_slot_k,
+    a_slot_v,
+    slot_g,
+    slot_beta,
+    a_step,
+    a_pool,
+    pool_row_bytes,
+    sK,
+    sT,
+    sY,
+    sM,
+):
+    """Chunk ``c0`` of the open block from the slot's rows and the head's state at the chunk's start: closed when its 64
+    rows are held, else its held rows of the factor, Y and ``u_bf`` into the head's region."""
+    warp = tidx // 32
+    lane = tidx % 32
+    zero = opaque_f32_zero()
+    blank = opaque_i32_zero()
+    chunk_row = c0 * 64
+    held = cutlass.min(rows_held - chunk_row, I32(64))
+
+    # ---- the chunk's k rows into shared memory, +0 behind the held rows ----
+    whole = blank + I32(16)
+    k_row = tidx >> 4
+    k_at = smem32(sK) + (k_row * 16 + ((tidx & 15) ^ (k_row & 7))) * 16
+    a_held = a_slot_k + I64(((chunk_row + k_row) * heads + head) * (KEY_DIM * 2) + (tidx & 15) * 16)
+    for u in cutlass.range_constexpr(8):
+        stage16(k_at + u * 2048, a_held + I64(u * 8 * heads * KEY_DIM * 2), 0, whole if k_row + 8 * u < held else blank)
+
+    # ---- the chunk's row logs as two 32-wide scans, the rows' betas ----
+    lg1 = token_log(log_gate, zero if cutlass.const_expr(log_gate) else zero + F32(1.0), zero)
+    r_lo = chunk_row + lane
+    r_hi = r_lo + 32
+    owner_lo = r_lo // 3
+    owner_hi = r_hi // 3
+    lg_lo = token_log(log_gate, (slot_g + I64(owner_lo * heads + head)).load().to(F32), zero)
+    lg_hi = token_log(log_gate, (slot_g + I64(owner_hi * heads + head)).load().to(F32), zero)
+    y_lo = (lg_lo if r_lo - owner_lo * 3 == 0 else lg1) if lane < held else zero
+    y_hi = (lg_hi if r_hi - owner_hi * 3 == 0 else lg1) if lane + 32 < held else zero
+    row_lo = scan32(y_lo, lane)
+    row_hi = scan32(y_hi, lane) + pick(row_lo, 31)
+    be_lo = (slot_beta + I64(r_lo * heads + head)).load().to(F32)
+    be_hi = (slot_beta + I64(r_hi * heads + head)).load().to(F32)
+    staged()
+    nvvm.barrier_cta_sync()
+
+    # ---- two warps: -M, then the factor by rows; the other two: Y ----
+    if warp >= 2:
+        chunk_y(heads, lane, head, (warp - 2) * 32, chunk_row, held, row_lo, row_hi, a_slot_v, a_step, sK, sY)
+        chunk_y(heads, lane, head, (warp - 2) * 32 + 16, chunk_row, held, row_lo, row_hi, a_slot_v, a_step, sK, sY)
+    else:
+        chunk_minus_m(lane, warp * 16, held, row_lo, row_hi, be_lo, be_hi, sK, sM)
+        chunk_minus_m(lane, (I32(3) - warp) * 16, held, row_lo, row_hi, be_lo, be_hi, sK, sM)
+        nvvm.barrier_cta_sync(SOLVE_BARRIER, thread_count=64)
+        rowwise_inverse_64x64(FactorTile(), sM.data_ptr(), sT.data_ptr(), lane, c0, warp, held)
+    nvvm.barrier_cta_sync()
+
+    if held == 64:
+        close_chunk(False, tidx, a_step, a_pool, pool_row_bytes, c0, chunk_row, row_lo, row_hi, pick(row_hi, 31), [a_step, a_step, a_step], a_step, sT, sY, sK)
+    else:
+        # ---- the open chunk's rows of the factor, Y and u_bf; the tile of -M takes u_bf ----
+        scale_factor(tidx, a_step, chunk_row, sT, held)
+        drain_rows(tidx, smem32(sY), a_step, STEP_Y, held)
+        nvvm.barrier_cta_sync()
+        chunk_u(tidx, held, sT, sY, sM)
+        nvvm.barrier_cta_sync()
+        drain_rows(tidx, smem32(sM), a_step, STEP_U_BF, held)
+
+
+@cute.kernel
+def frost_gdp_fill(
+    log_gate: cutlass.Constexpr[bool],
+    heads: cutlass.Constexpr[int],
+    mIdx: cute.Tensor,
+    mHeader: cute.Tensor,
+    mSlotBeta: cute.Tensor,
+    mSlotG: cute.Tensor,
+    mPool: cute.Tensor,
+    row_bytes: cutlass.Int64,
+    n_pool: cutlass.Int32,
+    word: cutlass.Int64,
+) -> None:
+    if cutlass.const_expr(USE_PDL):
+        wait_on_dependent_grids()
+    tidx = I32(cute.arch.thread_idx()[0])
+    bidx = I32(cute.arch.block_idx()[0])
+    b = bidx // heads
+    head = bidx - b * heads
+    tables = slot_tables(heads, heads, heads)
+    sK = cutlass.Array(BF16, 64 * KEY_DIM, space=cutlass.AddressSpace.smem, alignment=16)
+    sT = cutlass.Array(BF16, 64 * 64, space=cutlass.AddressSpace.smem, alignment=16)
+    sY = cutlass.Array(BF16, 64 * 64, space=cutlass.AddressSpace.smem, alignment=16)
+    sM = cutlass.Array(BF16, 64 * 64, space=cutlass.AddressSpace.smem, alignment=16)
+    zero = opaque_f32_zero()
+
+    slot = I64(mIdx[b])
+    slot_ok = (slot >= I64(0)) and (slot < I64(n_pool))
+    row = slot if slot_ok else I64(0)
+    a_row = mHeader.iterator.toint() + row * row_bytes
+    a_step = a_row + I64(tables.step) + I64(head) * I64(STEP_BYTES)
+    a_slot_k = a_row + I64(tables.k)
+    a_slot_v = a_row + I64(tables.v)
+    a_pool = mPool.iterator.toint() + (row * I64(mPool.stride[0]) + I64(head) * I64(mPool.stride[1])) * I64(4)
+    pool_row_bytes = I64(mPool.stride[2]) * I64(4)
+    slot_beta = mSlotBeta.iterator.raw_ptr() + row * (row_bytes // I64(mSlotBeta.element_type.width // 8))
+    slot_g = mSlotG.iterator.raw_ptr() + row * (row_bytes // I64(mSlotG.element_type.width // 8))
+    position = ldg_b64(a_row)
+    good = slot_ok and (position >= I64(0)) and (ldg_b64(a_row + I64(8)) == word)
+    count = I32(position & I64(BLOCK_TOKENS - 1)) if good else I32(0)
+    rows_held = count * STEPS
+    if good:
+        restart(tidx, a_pool, pool_row_bytes, a_step)
+        # the open tokens' logs and the open rows' betas as fp32
+        if tidx < count:
+            st_global(a_step + I64(STEP_LOG + tidx * 4), token_log(log_gate, (slot_g + I64(tidx * heads + head)).load().to(F32), zero), F32)
+        for u in cutlass.range_constexpr(2):
+            if tidx + 128 * u < rows_held:
+                st_global(a_step + I64(STEP_BETA + (tidx + 128 * u) * 4), (slot_beta + I64((tidx + 128 * u) * heads + head)).load().to(F32), F32)
+        nvvm.barrier_cta_sync()
+
+    c0 = I32(0)
+    while c0 * I32(64) < rows_held:
+        fill_chunk(log_gate, heads, tidx, head, c0, rows_held, a_slot_k, a_slot_v, slot_g, slot_beta, a_step, a_pool, pool_row_bytes, sK, sT, sY, sM)
+        nvvm.barrier_cta_sync()
+        c0 = c0 + I32(1)
+
+    if slot_ok and (tidx == 0):
+        stg_b64(a_step + I64(STEP_POSITION), position if good else I64(INVALID_POSITION))
+
+
+frost_gdp_fill.set_name_prefix("cudnn", remove_cutlass_symbol=False)
 
 
 @cute.kernel
 def frost_gdp_step(
-    fill: cutlass.Constexpr[bool],
     log_gate: cutlass.Constexpr[bool],
     heads: cutlass.Constexpr[int],
-    mPos: Optional[cute.Tensor],
-    mCu: Optional[cute.Tensor],
+    mPos: cute.Tensor,
+    mCu: cute.Tensor,
     mIdx: cute.Tensor,
     mHeader: cute.Tensor,
-    mQ: Optional[cute.Tensor],
-    mK: Optional[cute.Tensor],
-    mV: Optional[cute.Tensor],
-    mG: Optional[cute.Tensor],
-    mBeta: Optional[cute.Tensor],
+    mQ: cute.Tensor,
+    mK: cute.Tensor,
+    mV: cute.Tensor,
+    mG: cute.Tensor,
+    mBeta: cute.Tensor,
     mSlotBeta: cute.Tensor,
     mSlotG: cute.Tensor,
     mPool: cute.Tensor,
-    mO: Optional[cute.Tensor],
+    mO: cute.Tensor,
     row_bytes: cutlass.Int64,
     n_pool: cutlass.Int32,
     word: cutlass.Int64,
@@ -767,79 +1065,59 @@ def frost_gdp_step(
     rcp_ln2 = zero + F32(RCP_LN2)
     floor = zero + F32(1e-10)
 
-    if cutlass.const_expr(fill):
-        position = ldg_b64(a_row)
-        good = slot_ok and (position >= I64(0)) and (held_format == word)
-        count = I32(position & I64(BLOCK_TOKENS - 1)) if good else I32(0)
-        start = I32(0)
-        first = I32(0)
-        if good:
+    total = I32(mO.shape[0])
+    position = I64(mPos[b])
+    first = I32(mCu[b])
+    length = I32(mCu[b + I32(1)]) - first
+    held = ldg_b64(a_step + I64(STEP_POSITION))
+    in_call = (first >= I32(0)) and (length >= I32(0)) and (first + length <= total)
+    in_range = in_call and (position >= I64(0)) and (position + I64(length) <= I64(max_tokens))
+    matches = (position == I64(0)) or ((held == position) and (held_format == word))
+    good = slot_ok and in_range and matches
+    count = length if good else I32(0)
+    start = I32(position & I64(BLOCK_TOKENS - 1))
+    if good:
+        if (position == I64(0)) and (length > I32(0)):
             restart(tidx, a_pool, pool_row_bytes, a_step)
             nvvm.barrier_cta_sync()
     else:
-        total = I32(mO.shape[0])
-        position = I64(mPos[b])
-        first = I32(mCu[b])
-        length = I32(mCu[b + I32(1)]) - first
-        held = ldg_b64(a_step + I64(STEP_POSITION))
-        in_call = (first >= I32(0)) and (length >= I32(0)) and (first + length <= total)
-        in_range = in_call and (position >= I64(0)) and (position + I64(length) <= I64(max_tokens))
-        matches = (position == I64(0)) or ((held == position) and (held_format == word))
-        good = slot_ok and in_range and matches
-        count = length if good else I32(0)
-        start = I32(position & I64(BLOCK_TOKENS - 1))
-        if good:
-            if (position == I64(0)) and (length > I32(0)):
-                restart(tidx, a_pool, pool_row_bytes, a_step)
-                nvvm.barrier_cta_sync()
-        else:
-            if in_call and (length > I32(0)) and (tidx < 64):
-                a_refused = mO.iterator.toint() + (I64(first) * I64(mO.stride[0]) + I64(head) * I64(mO.stride[1])) * I64(2)
-                bits = fp32_to_fp16(nan, nan, dtype=BF16)
-                for refused in cutlass.range(length, unroll=1):
-                    stg_u16(a_refused + I64(refused) * I64(mO.stride[0]) * I64(2) + I64(tidx * 2), bits)
+        if in_call and (length > I32(0)) and (tidx < 64):
+            a_refused = mO.iterator.toint() + (I64(first) * I64(mO.stride[0]) + I64(head) * I64(mO.stride[1])) * I64(2)
+            bits = fp32_to_fp16(nan, nan, dtype=BF16)
+            for refused in cutlass.range(length, unroll=1):
+                stg_u16(a_refused + I64(refused) * I64(mO.stride[0]) * I64(2) + I64(tidx * 2), bits)
 
     done = I32(0)
     while done < count:
         t = (start + done) & I32(BLOCK_TOKENS - 1)
         block_row = t * 3
-        if cutlass.const_expr(fill):
-            a_k = [a_slot_k + I64(((block_row + n) * heads + head) * (KEY_DIM * 2)) for n in range(STEPS)]
-            a_v = [a_slot_v + I64(((block_row + n) * heads + head) * (VALUE_DIM * 2)) for n in range(STEPS)]
-            a_q = a_k[0]
-            a_o = a_k[0]
-            gate = (slot_g + I64(t * heads + head)).load().to(F32)
-            betas = [(slot_beta + I64((block_row + n) * heads + head)).load().to(F32) for n in range(STEPS)]
-        else:
-            token = first + done
-            a_k = [
-                mK.iterator.toint() + (I64(token) * I64(mK.stride[0]) + I64(n) * I64(mK.stride[1]) + I64(head) * I64(mK.stride[2])) * I64(2)
-                for n in range(STEPS)
-            ]
-            a_v = [
-                mV.iterator.toint() + (I64(token) * I64(mV.stride[0]) + I64(n) * I64(mV.stride[1]) + I64(head) * I64(mV.stride[2])) * I64(2)
-                for n in range(STEPS)
-            ]
-            a_q = mQ.iterator.toint() + (I64(token) * I64(mQ.stride[0]) + I64(head) * I64(mQ.stride[1])) * I64(2)
-            a_o = mO.iterator.toint() + (I64(token) * I64(mO.stride[0]) + I64(head) * I64(mO.stride[1])) * I64(2)
-            gate = mG[token, head].to(F32)
-            betas = [mBeta[token, n, head].to(F32) for n in range(STEPS)]
-            # the token's rows into the slot's tables
-            if tidx < 48:
-                nk = tidx // 16
-                src_k = a_k[0] if nk == 0 else (a_k[1] if nk == 1 else a_k[2])
-                piece_k = ldg_v(4, src_k + I64((tidx % 16) * 16))
-                stg_v(a_slot_k + I64(((block_row + nk) * heads + head) * (KEY_DIM * 2) + (tidx % 16) * 16), piece_k)
-            if (tidx >= 48) and (tidx < 72):
-                nv = (tidx - 48) // 8
-                src_v = a_v[0] if nv == 0 else (a_v[1] if nv == 1 else a_v[2])
-                piece_v = ldg_v(4, src_v + I64(((tidx - 48) % 8) * 16))
-                stg_v(a_slot_v + I64(((block_row + nv) * heads + head) * (VALUE_DIM * 2) + ((tidx - 48) % 8) * 16), piece_v)
-            if (tidx >= 72) and (tidx < 75):
-                nb = tidx - 72
-                (slot_beta + I64((block_row + nb) * heads + head)).store(mBeta[token, nb, head])
-            if tidx == 75:
-                (slot_g + I64(t * heads + head)).store(mG[token, head])
+        token = first + done
+        a_k = [
+            mK.iterator.toint() + (I64(token) * I64(mK.stride[0]) + I64(n) * I64(mK.stride[1]) + I64(head) * I64(mK.stride[2])) * I64(2) for n in range(STEPS)
+        ]
+        a_v = [
+            mV.iterator.toint() + (I64(token) * I64(mV.stride[0]) + I64(n) * I64(mV.stride[1]) + I64(head) * I64(mV.stride[2])) * I64(2) for n in range(STEPS)
+        ]
+        a_q = mQ.iterator.toint() + (I64(token) * I64(mQ.stride[0]) + I64(head) * I64(mQ.stride[1])) * I64(2)
+        a_o = mO.iterator.toint() + (I64(token) * I64(mO.stride[0]) + I64(head) * I64(mO.stride[1])) * I64(2)
+        gate = mG[token, head].to(F32)
+        betas = [mBeta[token, n, head].to(F32) for n in range(STEPS)]
+        # the token's rows into the slot's tables
+        if tidx < 48:
+            nk = tidx // 16
+            src_k = a_k[0] if nk == 0 else (a_k[1] if nk == 1 else a_k[2])
+            piece_k = ldg_v(4, src_k + I64((tidx % 16) * 16))
+            stg_v(a_slot_k + I64(((block_row + nk) * heads + head) * (KEY_DIM * 2) + (tidx % 16) * 16), piece_k)
+        if (tidx >= 48) and (tidx < 72):
+            nv = (tidx - 48) // 8
+            src_v = a_v[0] if nv == 0 else (a_v[1] if nv == 1 else a_v[2])
+            piece_v = ldg_v(4, src_v + I64(((tidx - 48) % 8) * 16))
+            stg_v(a_slot_v + I64(((block_row + nv) * heads + head) * (VALUE_DIM * 2) + ((tidx - 48) % 8) * 16), piece_v)
+        if (tidx >= 72) and (tidx < 75):
+            nb = tidx - 72
+            (slot_beta + I64((block_row + nb) * heads + head)).store(mBeta[token, nb, head])
+        if tidx == 75:
+            (slot_g + I64(t * heads + head)).store(mG[token, head])
         if cutlass.const_expr(log_gate):
             lg_new = mul_rn(gate, rcp_ln2)
         else:
@@ -850,21 +1128,18 @@ def frost_gdp_step(
             na = tidx - 77
             st_global(a_step + I64(STEP_BETA) + I64((block_row + na) * 4), betas[0] if na == 0 else (betas[1] if na == 1 else betas[2]), F32)
         token_step(
-            fill, log_gate, heads, tidx, head, t, a_k, a_v, a_q, a_o, lg_new, betas, a_slot_k, a_step, a_pool, pool_row_bytes, scale,
+            log_gate, heads, tidx, head, t, a_k, a_v, a_q, a_o, lg_new, betas, a_slot_k, a_step, a_pool, pool_row_bytes, scale,
             sK, sT, sY, sU, sM, sTb, sBo, sScal,
         )  # fmt: skip
         nvvm.barrier_cta_sync()
         done = done + I32(1)
 
     if slot_ok and (tidx == 0):
-        if cutlass.const_expr(fill):
-            stg_b64(a_step + I64(STEP_POSITION), position if good else I64(INVALID_POSITION))
-        else:
-            after = (position + I64(length)) if good else I64(INVALID_POSITION)
-            stg_b64(a_step + I64(STEP_POSITION), after)
-            if head == 0:
-                stg_b64(a_row, after)
-                stg_b64(a_row + I64(8), word)
+        after = (position + I64(length)) if good else I64(INVALID_POSITION)
+        stg_b64(a_step + I64(STEP_POSITION), after)
+        if head == 0:
+            stg_b64(a_row, after)
+            stg_b64(a_row + I64(8), word)
 
 
 frost_gdp_step.set_name_prefix("cudnn", remove_cutlass_symbol=False)
@@ -901,34 +1176,12 @@ def step_host(
     row_bytes = cutlass.Int64(row_units) * cutlass.Int64(16)
     word = cutlass.Int64(word_hi) * cutlass.Int64(1 << 32) + cutlass.Int64(word_lo)
     if cutlass.const_expr(fill):
-        frost_gdp_step(
-            fill,
-            log_gate,
-            heads,
-            None,
-            None,
-            mIdx,
-            mHeader,
-            None,
-            None,
-            None,
-            None,
-            None,
-            mSlotBeta,
-            mSlotG,
-            mPool,
-            None,
-            row_bytes,
-            n_pool,
-            word,
-            max_tokens,
-            scale,
-            nan,
-        ).launch(grid=(num_ctas, 1, 1), block=(THREADS, 1, 1), stream=stream, use_pdl=USE_PDL, min_blocks_per_mp=CTAS_PER_SM)
+        frost_gdp_fill(log_gate, heads, mIdx, mHeader, mSlotBeta, mSlotG, mPool, row_bytes, n_pool, word).launch(
+            grid=(num_ctas, 1, 1), block=(THREADS, 1, 1), stream=stream, use_pdl=USE_PDL, min_blocks_per_mp=CTAS_PER_SM
+        )
     else:
         rows_k, rows_v, rows_beta = token_major(mK, STEPS, 3), token_major(mV, STEPS, 3), token_major(mBeta, STEPS, 2)
         frost_gdp_step(
-            fill,
             log_gate,
             heads,
             mPos,

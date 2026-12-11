@@ -18,7 +18,7 @@ that the open block takes to the slot, writes the three phases' token counts (``
 packs the gates and betas each phase reads and leaves each phase's token count as the word that enables its forward.
 A sequence whose position, slot or token range is refused gets no tokens in any phase.  ``leave`` runs behind them: it
 stores the tokens behind the new last boundary in the slot, writes the header and fills the O rows of a refused sequence
-with NaN.  The fill build of ``gdp_step_f16.py`` then brings the heads' step regions to the header's position.
+with NaN.  The fill kernel of ``gdp_step_f16.py`` then brings the heads' step regions to the header's position.
 
 Nothing here depends on the host knowing a position: the launches and their shapes follow from the operand shapes.
 """

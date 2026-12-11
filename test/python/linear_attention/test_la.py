@@ -4942,6 +4942,20 @@ def test_gdp_open_chunk_every_split_of_a_block(backend):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("H", [2, 6])
+def test_gdp_open_chunk_fill_leaves_the_slot_of_the_steps(backend, H):
+    """A call of several tokens leaves the slot that as many one-token calls leave, compared right behind the call: the
+    fill works one 64-row chunk per pass, so the lengths sit around the chunk boundaries of a block (tokens 21 and 42
+    straddle two chunks), on its last token, on a block boundary and in the chunks of a second and a third block."""
+    lengths = [1, 20, 21, 22, 42, 43, 63, 64, 65, 85, 86, 106, 107, 127, 128, 150, 191]
+    case = step_case(seq_lens=[max(lengths)], H=H)
+    state = random_state(case)
+    for length in lengths:
+        stepped = slot_run(case, state, [[t] for t in range(1, length + 1)])
+        assert_slot_bitwise(f"a call of {length} tokens", slot_run(case, state, [[length]]), stepped)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
 def test_gdp_open_chunk_step_mixed_positions_match_solo(backend):
     """One-token calls over a batch whose sequences stand at different positions (in front of a chunk's last row, on the
     tokens that straddle two chunks, on a block's last token, at position 0, behind a boundary): every sequence's rows

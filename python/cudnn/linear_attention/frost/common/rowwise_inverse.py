@@ -148,10 +148,10 @@ def solve_tiers(m_base, t_base, n_k16: cutlass.Constexpr[int], half: cutlass.Con
 
 
 @cute.jit
-def rowwise_inverse_64x64(cfg, m_base, t_base, lane_idx, phase, half):
+def rowwise_inverse_64x64(cfg, m_base, t_base, lane_idx, phase, half, held=None):
     """``T^-1`` of ``M`` into the swizzled 64 x 64 16-bit tile at ``t_base`` from the tile at ``m_base`` that holds
     ``-M``, for the chunk index ``phase`` modulo 3.  Called by both warps of the tile (``half`` 0 / 1) once ``-M`` is
-    whole."""
+    whole.  ``held``: the chunk's row count; the groups from that row on stay +0."""
     BT = cfg.b_t
     dt = cfg.io_dtype
     zero = opaque_f32_zero()
@@ -165,8 +165,15 @@ def rowwise_inverse_64x64(cfg, m_base, t_base, lane_idx, phase, half):
     for s in cutlass.range(GROUPS, unroll=1):
         r0 = cutlass.max(cutlass.Int32(GROUP_ROWS) * s - phase, cutlass.Int32(0))
         r1 = cutlass.min(cutlass.Int32(GROUP_ROWS) * s + cutlass.Int32(GROUP_ROWS) - phase, cutlass.Int32(BT))
-        if half == 0:
-            solve_tiers(m_base, t_base, 0, 0, r0, r1, lane_idx, zero, BT, dt)
+        if cutlass.const_expr(held is None):
+            if half == 0:
+                solve_tiers(m_base, t_base, 0, 0, r0, r1, lane_idx, zero, BT, dt)
+            else:
+                solve_tiers(m_base, t_base, 0, 1, r0, r1, lane_idx, zero, BT, dt)
         else:
-            solve_tiers(m_base, t_base, 0, 1, r0, r1, lane_idx, zero, BT, dt)
+            if r0 < held:
+                if half == 0:
+                    solve_tiers(m_base, t_base, 0, 0, r0, r1, lane_idx, zero, BT, dt)
+                else:
+                    solve_tiers(m_base, t_base, 0, 1, r0, r1, lane_idx, zero, BT, dt)
         nvvm.bar_warp_sync(cute.arch.FULL_MASK)
