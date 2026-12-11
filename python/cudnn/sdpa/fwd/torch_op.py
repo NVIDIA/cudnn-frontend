@@ -1379,7 +1379,7 @@ def thd_lse_to_padded(lse_th: torch.Tensor, cu_seqlens_q: torch.Tensor, max_seql
 def _sdpa_backward(ctx, grad_o, _grad_stats):  # stats marked non-differentiable
     q, k, v, o, stats, cu_q, cu_kv, bias = ctx.saved_tensors
     if grad_o is None:  # o unused in the loss; stats is non-differentiable
-        return (None,) * 20
+        return (None,) * 21
     if bias is not None and ctx.additive_kv_mask:
         bias = bias.expand(bias.shape[0], 1, q.shape[2], bias.shape[3])
     if ctx.paged:
@@ -1410,7 +1410,7 @@ def _sdpa_backward(ctx, grad_o, _grad_stats):  # stats marked non-differentiable
             is_deterministic=torch.are_deterministic_algorithms_enabled(),
             bias=bias,
         )
-        return (dq, dk, dv) + (None,) * 17
+        return (dq, dk, dv) + (None,) * 18
 
     dq, dk, dv = torch.ops.cudnn.sdpa_bwd(
         grad_o,
