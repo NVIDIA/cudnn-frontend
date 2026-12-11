@@ -4956,8 +4956,10 @@ def _recommend_batch_invariant(kind, facts, offered):
         and (bool(lead.knobs.kv_chunk_split) or (facts.d_qk == 128 and not d128_long_partial_wave) or facts.d_qk == 256)
     )
 
-    # The 2-Q placement, offered only for a D128 prefill (more than one 128-row tile of packed rows), leads it.
+    # The 2-Q placement, offered only for a D128 prefill (more than one 128-row tile of packed rows), leads it, except a
+    # decode-optimized GQA THD prefill over ragged K/V: there the packed single-Q plan measured faster.
     multi_q_id = offered.get(_sm100_bi_multi_q.NAME)
+    single_q_leads_ragged = facts.thd and not facts.has_paged_kv and facts.h_q > facts.h_kv and _sm100_bi.thd_pack_builds(facts)
 
     def rank(plan):
         if plan.engine_id == quad_id:
@@ -4965,7 +4967,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         if plan.engine_id == swap_id:
             return 1 if swap_leads else 3
         if plan.engine_id == multi_q_id:
-            return 1.5
+            return 2.5 if single_q_leads_ragged else 1.5
         return 2
 
     out.sort(key=rank)

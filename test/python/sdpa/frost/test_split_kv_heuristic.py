@@ -381,15 +381,20 @@ def test_bi_split_swap_ab_leads_gqa_up_to_swap_split_rows(device_cc):
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3), (10, 7)])
 def test_bi_ragged_thd_gqa_prefill_leads_packed(device_cc):
-    """A ragged-K/V THD GQA prefill on the SM100 / SM103 BI class leads with its PackGQA plan and keeps the unpacked one; the
-    Rubin class, which runs the body unmeasured on that form, offers the unpacked plans only."""
-    plans = _bi_plans(device_cc=device_cc, b=8, h_q=32, h_kv=8, d_qk=128, d_v=128, s_q=4096, s_kv=4096, thd=True, has_paged_kv=False, page_size=0, padded=False)
+    """A ragged-K/V THD GQA prefill on the SM100 / SM103 decode-optimized BI class leads with the single-Q PackGQA plan, ahead of
+    the 2-Q plans, and keeps the unpacked one; the prefill-optimized class keeps the 2-Q lead; the Rubin class, which runs the
+    body unmeasured on that form, offers the unpacked plans only."""
+    shape = dict(device_cc=device_cc, b=8, h_q=32, h_kv=8, d_qk=128, d_v=128, s_q=4096, s_kv=4096, thd=True, has_paged_kv=False, page_size=0, padded=False)
+    plans = _bi_plans(**shape)
     bi = [k for name, k in plans if name.endswith("_bi")]
     assert bi, plans[:2]
     if device_cc == (10, 7):
         assert not any(k.pack_gqa for k in bi), bi
-    else:
-        assert bi[0].pack_gqa and any(not k.pack_gqa for k in bi), bi
+        return
+    assert plans[0][0] == "sdpa_fwd_sm100_bi" and plans[0][1].pack_gqa, plans[:2]
+    assert any(not k.pack_gqa for k in bi), bi
+    prefill = _bi_plans(**shape, bi_class="prefill_optimized")
+    assert prefill[0][0] == "sdpa_fwd_sm100_bi_multi_q", prefill[:2]
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
