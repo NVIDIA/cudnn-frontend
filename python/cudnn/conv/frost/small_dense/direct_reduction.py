@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Warp-group reduction for tiny projections and small-spatial convolutions."""
 
+from typing import Optional
+
 import cutlass
 import cutlass.cute as cute
 from cutlass.experimental import primitives as p
-from cutlass.cute.runtime import from_dlpack
 import cuda.bindings.driver as cuda
 
 
@@ -13,8 +14,8 @@ import cuda.bindings.driver as cuda
 def direct_reduce(
     X: cute.Tensor,
     W: cute.Tensor,
-    B: cute.Tensor,
-    SIDE: cute.Tensor,
+    B: Optional[cute.Tensor],
+    SIDE: Optional[cute.Tensor],
     Y: cute.Tensor,
     N: cutlass.Constexpr[int],
     HI: cutlass.Constexpr[int],
@@ -45,7 +46,7 @@ def direct_reduce(
     n = m // (HO * WO)
     oh = m // WO % HO
     ow = m % WO
-    xp, wp, bp, sp, yp = X.iterator.raw_ptr(), W.iterator.raw_ptr(), B.iterator.raw_ptr(), SIDE.iterator.raw_ptr(), Y.iterator.raw_ptr()
+    xp, wp, yp = X.iterator.raw_ptr(), W.iterator.raw_ptr(), Y.iterator.raw_ptr()
     acc0, acc1 = cutlass.Float32(0.0), cutlass.Float32(0.0)
     for it in cutlass.range((R * S * CI + 2 * LANES - 1) // (2 * LANES), unroll_full=UNROLL):
         k = it * (2 * LANES) + lane * 2
@@ -89,19 +90,19 @@ def direct_reduce(
         if cutlass.const_expr((1 << offset) < LANES):
             val += cutlass.Float32(p.shfl_sync(0xFFFFFFFF, val, 1 << offset, 31, kind=p.Shfl.BFLY))
     if (lane == 0) & (out < N * HO * WO * CO):
-        if cutlass.const_expr(SIDE_SCALE != 0):
-            val += p.load_ext(sp + out, dtype=cutlass.Int16).bitcast(Y.element_type).to(cutlass.Float32)
         if cutlass.const_expr(BIAS):
-            val += p.load_ext(bp + oc, dtype=cutlass.Int16).bitcast(Y.element_type).to(cutlass.Float32)
+            val += p.load_ext(B.iterator.raw_ptr() + oc, dtype=cutlass.Int16).bitcast(Y.element_type).to(cutlass.Float32)
+        if cutlass.const_expr(SIDE_SCALE != 0):
+            val += p.load_ext(SIDE.iterator.raw_ptr() + out, dtype=cutlass.Int16).bitcast(Y.element_type).to(cutlass.Float32)
         if cutlass.const_expr(RELU):
             val = cute.arch.fmax(val, cutlass.Float32(0.0))
         p.store_ext(val.to(Y.element_type).bitcast(cutlass.Int16), yp + out)
 
 
-direct_reduce.set_name_prefix("cudnn_small_reduction", remove_cutlass_symbol=True)
+direct_reduce.set_name_prefix("cudnn")
 
 
-class Reduction:
+class SmallDense:
     def __init__(self, shape, lanes, threads, unroll):
         n, hi, wi, ci, co, ho, wo, r, s, sh, sw, ph, pw, groups, bias, side, relu = shape
         assert groups == 1 and lanes in (4, 8, 16, 32) and threads in (32, 64, 128, 256)
@@ -110,23 +111,5 @@ class Reduction:
         self.threads = threads
 
     @cute.jit
-    def __call__(self, x: cute.Tensor, w: cute.Tensor, b: cute.Tensor, side: cute.Tensor, y: cute.Tensor, stream: cuda.CUstream):
+    def __call__(self, x: cute.Tensor, w: cute.Tensor, b: Optional[cute.Tensor], side: Optional[cute.Tensor], y: cute.Tensor, stream: cuda.CUstream):
         direct_reduce(x, w, b, side, y, *self.args).launch(grid=self.grid, block=(self.threads, 1, 1), stream=stream)
-
-
-def make_runner(tensors, shape, config=(32, 128, True)):
-    from prototype_contract import validate
-
-    validate(tensors, shape)
-    import torch
-
-    def args(t):
-        return [from_dlpack(v, assumed_align=16) for v in t]
-
-    compiled = cute.compile(Reduction(shape, *config), *args(tensors), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    def run(t):
-        compiled(*args(t), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    run.compiled = compiled
-    return run

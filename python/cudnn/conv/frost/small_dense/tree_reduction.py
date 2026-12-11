@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Warp-group reduction for tiny projections and small-spatial convolutions."""
 
+from typing import Optional
+
 import cutlass
 import cutlass.cute as cute
 from cutlass.experimental import primitives as p
-from cutlass.cute.runtime import from_dlpack
 import cuda.bindings.driver as cuda
 
 
@@ -13,8 +14,8 @@ import cuda.bindings.driver as cuda
 def direct_reduce(
     X: cute.Tensor,
     W: cute.Tensor,
-    B: cute.Tensor,
-    SIDE: cute.Tensor,
+    B: Optional[cute.Tensor],
+    SIDE: Optional[cute.Tensor],
     Y: cute.Tensor,
     N: cutlass.Constexpr[int],
     HI: cutlass.Constexpr[int],
@@ -45,12 +46,14 @@ def direct_reduce(
     oc = out % CO
     m = out // CO
 
-    xp, wp, bp, sp, yp = X.iterator.raw_ptr(), W.iterator.raw_ptr(), B.iterator.raw_ptr(), SIDE.iterator.raw_ptr(), Y.iterator.raw_ptr()
+    xp, wp, yp = X.iterator.raw_ptr(), W.iterator.raw_ptr(), Y.iterator.raw_ptr()
     bias_value = cutlass.Float32(0.0)
     side_value = cutlass.Float32(0.0)
     if cutlass.const_expr(BIAS):
+        bp = B.iterator.raw_ptr()
         bias_value = p.load_ext(bp + oc, dtype=cutlass.Int16).bitcast(Y.element_type).to(cutlass.Float32)
     if cutlass.const_expr(SIDE_SCALE != 0):
+        sp = SIDE.iterator.raw_ptr()
         shalf = p.inline_ptx(
             "{ .reg .pred p;setp.ne.u32 p,{$r1},0;mov.b16 {$w0},0;@p ld.global.b16 {$w0},[{$r0}]; }",
             read_only_args=[sp + out, cutlass.Int32(out < N * HO * WO * CO)],
@@ -110,28 +113,32 @@ def direct_reduce(
             avec[it * VEC // 2 + v], wvec[it * VEC // 2 + v] = aa[v], ww[v]
     parts = cutlass.Array(cutlass.Float32, ACCS)
     for a in cutlass.range_constexpr(ACCS):
-        parts[a] = p.inline_ptx("mov.b32 {$w0},0;",write_only_types=[cutlass.Float32])
+        parts[a] = p.inline_ptx("mov.b32 {$w0},0;", write_only_types=[cutlass.Float32])
     for v in cutlass.range_constexpr(ITERS * VEC // 2):
         a0: cutlass.Constexpr = (v * 2) % ACCS
         a1: cutlass.Constexpr = (v * 2 + 1) % ACCS
         if cutlass.const_expr(X.element_type == cutlass.BFloat16):
-            parts[a0],parts[a1] = p.inline_ptx(
+            parts[a0], parts[a1] = p.inline_ptx(
                 "{.reg .b16 a,b,c,d;mov.b32 {a,b},{$r0};mov.b32 {c,d},{$r1}; fma.rn.f32.bf16 {$w0},a,c,{$r2};fma.rn.f32.bf16 {$w1},b,d,{$r3};}",
-                read_only_args=[avec[v],wvec[v],parts[a0],parts[a1]],write_only_types=[cutlass.Float32,cutlass.Float32])
+                read_only_args=[avec[v], wvec[v], parts[a0], parts[a1]],
+                write_only_types=[cutlass.Float32, cutlass.Float32],
+            )
         else:
-            parts[a0],parts[a1] = p.inline_ptx(
+            parts[a0], parts[a1] = p.inline_ptx(
                 "{.reg .b16 a,b,c,d;mov.b32 {a,b},{$r0};mov.b32 {c,d},{$r1}; fma.rn.f32.f16 {$w0},a,c,{$r2};fma.rn.f32.f16 {$w1},b,d,{$r3};}",
-                read_only_args=[avec[v],wvec[v],parts[a0],parts[a1]],write_only_types=[cutlass.Float32,cutlass.Float32])
+                read_only_args=[avec[v], wvec[v], parts[a0], parts[a1]],
+                write_only_types=[cutlass.Float32, cutlass.Float32],
+            )
     val = parts[0] + parts[1]
     if cutlass.const_expr(ACCS == 4):
         val += parts[2] + parts[3]
     for offset in cutlass.range_constexpr(5):
         if cutlass.const_expr((1 << offset) < LANES):
             val += cutlass.Float32(p.shfl_sync(0xFFFFFFFF, val, 1 << offset, 31, kind=p.Shfl.BFLY))
-    if cutlass.const_expr(SIDE_SCALE != 0):
-        val += side_value
     if cutlass.const_expr(BIAS):
         val += bias_value
+    if cutlass.const_expr(SIDE_SCALE != 0):
+        val += side_value
     if cutlass.const_expr(RELU):
         val = cute.arch.fmax(val, cutlass.Float32(0.0))
     bits = val.to(Y.element_type).bitcast(cutlass.Int16)
@@ -141,43 +148,20 @@ def direct_reduce(
     )
 
 
-direct_reduce.set_name_prefix("cudnn_conv_tree", remove_cutlass_symbol=True)
+direct_reduce.set_name_prefix("cudnn")
 
 
-class Reduction:
+class SmallDense:
     def __init__(self, shape, lanes, threads, unroll, vec=4, accs=2):
         n, hi, wi, ci, co, ho, wo, r, s, sh, sw, ph, pw, groups, bias, side, relu = shape
-        assert accs in (2,4)
+        assert accs in (2, 4)
         assert (
-            groups == 1
-            and r == s and r in (1,3,5)
-            and vec in (2, 4, 8)
-            and ci % vec == 0
-            and lanes in (1, 2, 4, 8, 16, 32)
-            and threads in (32, 64, 128, 256)
+            groups == 1 and r == s and r in (1, 3, 5) and vec in (2, 4, 8) and ci % vec == 0 and lanes in (1, 2, 4, 8, 16, 32) and threads in (32, 64, 128, 256)
         )
         self.args = n, hi, wi, ci, co, ho, wo, r, s, sh, sw, ph, pw, bias, side, relu, vec, accs, lanes, threads, unroll
         self.grid = ((n * ho * wo * co + threads // lanes - 1) // (threads // lanes), 1, 1)
         self.threads = threads
 
     @cute.jit
-    def __call__(self, x: cute.Tensor, w: cute.Tensor, b: cute.Tensor, side: cute.Tensor, y: cute.Tensor, stream: cuda.CUstream):
+    def __call__(self, x: cute.Tensor, w: cute.Tensor, b: Optional[cute.Tensor], side: Optional[cute.Tensor], y: cute.Tensor, stream: cuda.CUstream):
         direct_reduce(x, w, b, side, y, *self.args).launch(grid=self.grid, block=(self.threads, 1, 1), stream=stream)
-
-
-def make_runner(tensors, shape, config=(32, 128, True, 4)):
-    from prototype_contract import validate
-
-    validate(tensors, shape)
-    import torch
-
-    def args(t):
-        return [from_dlpack(v, assumed_align=16) for v in t]
-
-    compiled = cute.compile(Reduction(shape, *config), *args(tensors), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    def run(t):
-        compiled(*args(t), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    run.compiled = compiled
-    return run

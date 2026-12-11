@@ -2,70 +2,80 @@
 # SPDX-License-Identifier: Apache-2.0
 """Small-channel implicit convolution using FROST-style register MMA primitives."""
 
-from importlib.metadata import version
+from typing import Optional
 
-_dsl_version = version("nvidia-cutlass-dsl")
-if tuple(int(x) for x in _dsl_version.split(".")[:2]) < (4, 7):
-    raise RuntimeError(f"CUTLASS DSL >=4.7.0 required, installed {_dsl_version}")
 import cutlass
 import cutlass.cute as cute
 from cutlass.experimental import primitives as prims
-from cutlass.cute.runtime import from_dlpack
 import cuda.bindings.driver as cuda
 from cudnn.frost.tile_dsl.mma import mma_m16n8k16_f32
 
 
-
 @cute.kernel
-def finalize(P: cute.Tensor,B: cute.Tensor,SIDE: cute.Tensor,Y: cute.Tensor,M: cutlass.Constexpr[int],CO: cutlass.Constexpr[int],SPLIT: cutlass.Constexpr[int],BIAS: cutlass.Constexpr[bool],SIDE_SCALE: cutlass.Constexpr[int],RELU: cutlass.Constexpr[bool],V: cutlass.Constexpr[int],THREADS: cutlass.Constexpr[int]):
+def finalize(
+    P: cute.Tensor,
+    B: Optional[cute.Tensor],
+    SIDE: Optional[cute.Tensor],
+    Y: cute.Tensor,
+    M: cutlass.Constexpr[int],
+    CO: cutlass.Constexpr[int],
+    SPLIT: cutlass.Constexpr[int],
+    BIAS: cutlass.Constexpr[bool],
+    SIDE_SCALE: cutlass.Constexpr[int],
+    RELU: cutlass.Constexpr[bool],
+    V: cutlass.Constexpr[int],
+    THREADS: cutlass.Constexpr[int],
+):
     pos = (cute.arch.block_idx()[0] * THREADS + cute.arch.thread_idx()[0]) * V
     if pos < M * CO:
-        bias = cutlass.Array(cutlass.Float32,V)
-        side = cutlass.Array(cutlass.Float32,V)
+        bias = cutlass.Array(cutlass.Float32, V)
+        side = cutlass.Array(cutlass.Float32, V)
         for i in cutlass.range_constexpr(V):
             bias[i] = cutlass.Float32(0)
             side[i] = cutlass.Float32(0)
         if cutlass.const_expr(BIAS):
             for i in cutlass.range_constexpr(V):
-                bias[i] = prims.load_ext(B.iterator.raw_ptr() + pos % CO + i,dtype=cutlass.Int16).bitcast(Y.element_type).to(cutlass.Float32)
+                bias[i] = prims.load_ext(B.iterator.raw_ptr() + pos % CO + i, dtype=cutlass.Int16).bitcast(Y.element_type).to(cutlass.Float32)
         if cutlass.const_expr(SIDE_SCALE != 0):
             for i in cutlass.range_constexpr(V):
-                side[i] = prims.load_ext(SIDE.iterator.raw_ptr() + pos + i,dtype=cutlass.Int16).bitcast(Y.element_type).to(cutlass.Float32)
-        allp = cutlass.Array(cutlass.Float32,V*SPLIT)
+                side[i] = prims.load_ext(SIDE.iterator.raw_ptr() + pos + i, dtype=cutlass.Int16).bitcast(Y.element_type).to(cutlass.Float32)
+        allp = cutlass.Array(cutlass.Float32, V * SPLIT)
         for sk in cutlass.range_constexpr(SPLIT):
             if cutlass.const_expr(V == 1):
-                allp[sk] = prims.load_ext(P.iterator.raw_ptr()+sk*M*CO+pos,dtype=cutlass.Float32)
+                allp[sk] = prims.load_ext(P.iterator.raw_ptr() + sk * M * CO + pos, dtype=cutlass.Float32)
             else:
-                vals = prims.load_ext(P.iterator.raw_ptr()+sk*M*CO+pos,dtype=cutlass.Float32,count=V)
+                vals = prims.load_ext(P.iterator.raw_ptr() + sk * M * CO + pos, dtype=cutlass.Float32, count=V)
                 for i in cutlass.range_constexpr(V):
-                    allp[sk*V+i] = vals[i]
-        out = cutlass.Array(cutlass.Int16,V)
+                    allp[sk * V + i] = vals[i]
+        out = cutlass.Array(cutlass.Int16, V)
         for i in cutlass.range_constexpr(V):
             acc = cutlass.Float32(0)
             for sk in cutlass.range_constexpr(SPLIT):
-                acc += allp[sk*V+i]
-            if cutlass.const_expr(SIDE_SCALE != 0):acc += side[i]
-            if cutlass.const_expr(BIAS):acc += bias[i]
-            if cutlass.const_expr(RELU):acc = cute.arch.fmax(acc,cutlass.Float32(0))
+                acc += allp[sk * V + i]
+            if cutlass.const_expr(BIAS):
+                acc += bias[i]
+            if cutlass.const_expr(SIDE_SCALE != 0):
+                acc += side[i]
+            if cutlass.const_expr(RELU):
+                acc = cute.arch.fmax(acc, cutlass.Float32(0))
             out[i] = acc.to(Y.element_type).bitcast(cutlass.Int16)
         if cutlass.const_expr(V == 1):
-            prims.store_ext(out[0],Y.iterator.raw_ptr()+pos)
+            prims.store_ext(out[0], Y.iterator.raw_ptr() + pos)
         elif cutlass.const_expr(V == 2):
-            vals = cutlass.Vector.from_elements((out[0],out[1]),cutlass.Int16).bitcast(cutlass.Int32)
-            prims.store_ext(vals[0],Y.iterator.raw_ptr()+pos)
+            vals = cutlass.Vector.from_elements((out[0], out[1]), cutlass.Int16).bitcast(cutlass.Int32)
+            prims.store_ext(vals[0], Y.iterator.raw_ptr() + pos)
         else:
-            vals = cutlass.Vector.from_elements((out[0],out[1],out[2],out[3]),cutlass.Int16).bitcast(cutlass.Int32)
-            prims.store_ext(vals,Y.iterator.raw_ptr()+pos)
+            vals = cutlass.Vector.from_elements((out[0], out[1], out[2], out[3]), cutlass.Int16).bitcast(cutlass.Int32)
+            prims.store_ext(vals, Y.iterator.raw_ptr() + pos)
 
-finalize.set_name_prefix("cudnn_split_finalize_prefetch_v2",remove_cutlass_symbol=True)
+
+finalize.set_name_prefix("cudnn")
 
 
 @cute.kernel
 def lowc_conv(
     X: cute.Tensor,
     W: cute.Tensor,
-    B: cute.Tensor,
-    SIDE: cute.Tensor,
     Y: cute.Tensor,
     N: cutlass.Constexpr[int],
     HI: cutlass.Constexpr[int],
@@ -80,9 +90,6 @@ def lowc_conv(
     SW: cutlass.Constexpr[int],
     PH: cutlass.Constexpr[int],
     PW: cutlass.Constexpr[int],
-    BIAS: cutlass.Constexpr[bool],
-    SIDE_SCALE: cutlass.Constexpr[int],
-    RELU: cutlass.Constexpr[bool],
     WM: cutlass.Constexpr[int],
     WN: cutlass.Constexpr[int],
     TN: cutlass.Constexpr[int],
@@ -98,7 +105,7 @@ def lowc_conv(
     row0 = bx * (16 * WM * TM) + warp_m * 16 + lane // 4
     col0 = by * (8 * WN * TN) + warp_n * 8
     cc = (lane % 4) * 2
-    xp, wp, bp, sp, yp = X.iterator.raw_ptr(), W.iterator.raw_ptr(), B.iterator.raw_ptr(), SIDE.iterator.raw_ptr(), Y.iterator.raw_ptr()
+    xp, wp, yp = X.iterator.raw_ptr(), W.iterator.raw_ptr(), Y.iterator.raw_ptr()
     acc = cutlass.Array(cutlass.Float32, TM * TN * 4, alignment=16)
     for i in cutlass.range_constexpr(TM * TN * 4):
         acc[i] = cutlass.Float32(0.0)
@@ -177,53 +184,29 @@ def lowc_conv(
                 oc = col0 + ni * WN * 8 + cc
                 if (m < N * HO * WO) & (oc < CO):
                     idx: cutlass.Constexpr = (mi * TN + ni) * 4 + rr * 2
-                    vals = cutlass.Vector.from_elements((acc[idx],acc[idx+1]),cutlass.Float32)
-                    prims.store_ext(vals,yp+(sk * N * HO * WO + m)*CO+oc)
+                    vals = cutlass.Vector.from_elements((acc[idx], acc[idx + 1]), cutlass.Float32)
+                    prims.store_ext(vals, yp + (sk * N * HO * WO + m) * CO + oc)
 
 
-lowc_conv.set_name_prefix("cudnn_mma_grid_split_fast_v2", remove_cutlass_symbol=True)
+lowc_conv.set_name_prefix("cudnn")
 
 
-class Conv:
+class SmallDense:
     def __init__(self, shape, wm, wn, tn, tm, split, vec, ethreads):
         n, hi, wi, ci, co, ho, wo, r, s, sh, sw, ph, pw, groups, bias, side, relu = shape
-        assert groups == 1 and co % 2 == 0 and 1 <= ci <= 512 and r == s and r in (1, 3, 7)
-        self.args = (n, hi, wi, ci, co, ho, wo, r, s, sh, sw, ph, pw, bias, side, relu, wm, wn, tn, tm, split)
+        assert groups == 1 and co % 2 == 0 and 1 <= ci <= 512 and r == s and r in (1, 3)
+        self.args = (n, hi, wi, ci, co, ho, wo, r, s, sh, sw, ph, pw, wm, wn, tn, tm, split)
         self.grid = ((n * ho * wo + 16 * wm * tm - 1) // (16 * wm * tm), (co + 8 * wn * tn - 1) // (8 * wn * tn), split)
         self.threads = wm * wn * 32
         self.epi = n * ho * wo, co, split, bias, side, relu, vec, ethreads
-        self.ethreads=ethreads
-        assert co % vec == 0 and vec in (1,2,4)
-        self.eg = ((n * ho * wo * co + vec*ethreads - 1) // (vec*ethreads),1,1)
-        assert 1 <= split <= (r*s*ci+15)//16
+        self.ethreads = ethreads
+        assert co % vec == 0 and vec in (1, 2, 4)
+        self.eg = ((n * ho * wo * co + vec * ethreads - 1) // (vec * ethreads), 1, 1)
+        assert 1 <= split <= (r * s * ci + 15) // 16
 
     @cute.jit
-    def __call__(self, x: cute.Tensor, w: cute.Tensor, b: cute.Tensor, side: cute.Tensor, y: cute.Tensor, part: cute.Tensor, stream: cuda.CUstream):
-        lowc_conv(x, w, b, side, part, *self.args).launch(grid=self.grid, block=(self.threads, 1, 1), stream=stream)
-        finalize(part,b,side,y,*self.epi).launch(grid=self.eg,block=(self.ethreads,1,1),stream=stream)
-
-
-def make_runner(tensors, shape, config=(4, 1, 8, 1)):
-    from prototype_contract import validate
-
-    validate(tensors, shape)
-    import torch
-
-    assert tensors[0].dtype in (torch.float16, torch.bfloat16)
-    assert all(t.shape[1] == 1 or t.stride(1) == 1 for t in (tensors[0], tensors[-1]))
-    assert tensors[1].is_contiguous(memory_format=torch.channels_last)
-
-    n,hi,wi,ci,co,ho,wo,*_ = shape
-    part = torch.empty((config[4],n*ho*wo,co),device=tensors[0].device,dtype=torch.float32)
-
-    def args(t):
-        return [from_dlpack(x, assumed_align=16) for x in (*t,part)]
-
-    compiled = cute.compile(Conv(shape, *config), *args(tensors), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    def run(t):
-        compiled(*args(t), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-
-    run.compiled = compiled
-    run.workspace = part
-    return run
+    def __call__(
+        self, x: cute.Tensor, w: cute.Tensor, b: Optional[cute.Tensor], side: Optional[cute.Tensor], y: cute.Tensor, part: cute.Tensor, stream: cuda.CUstream
+    ):
+        lowc_conv(x, w, part, *self.args).launch(grid=self.grid, block=(self.threads, 1, 1), stream=stream)
+        finalize(part, b, side, y, *self.epi).launch(grid=self.eg, block=(self.ethreads, 1, 1), stream=stream)
