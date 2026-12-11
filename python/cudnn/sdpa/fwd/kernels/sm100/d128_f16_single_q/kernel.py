@@ -383,7 +383,8 @@ _E2E_ENABLED = (
 # correction warps merge finished chunks into a register accumulator (_bi_merge). The exp2 form is the class's, the same in
 # every rendering (masked or interior tile, window or not, cc 10.0 or 10.3).
 BI = bool(getattr(CFG, "BI", 0))
-BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))
+# 0 is the prefill-optimized class: one chunk over every key tile, so no tile index ever starts another.
+BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0)) or (1 << 30)
 if BI:
     _E2E_ENABLED = bool(CFG.BI_E2E)
 # The class's quadrant placement (BI and QUAD, batch_invariant_quad.py): the live rows sit in all four lane quadrants as
@@ -2879,8 +2880,21 @@ def _softmax_warp_group(
         stat_empty_phase = stat_empty_phase ^ 1
         # 3-segment kv loop: LEFT-masked / fully-unmasked / RIGHT-masked.
         if cutlass.const_expr(KEY_MASK):
-            # Rows past S_q read the last row's words (their results are never stored).
-            key_mask_at = (key_mask, batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)))
+            if cutlass.const_expr(CFG.THD_VARLEN):
+                # THD: the mask keeps its padded (B, S_q_max, W) form and seqlen_q is the packed capacity, so rows past the
+                # request's own length read its last row's words (never stored). The request's length and row are read
+                # for live units only: a dead unit (batch_idx == n_batch) walks no key tile and keeps row 0 of the last request.
+                km_b = n_batch - cutlass.Int32(1)
+                km_r = cutlass.Int32(0)
+                if batch_idx < n_batch:
+                    _cu = cutlass.make_array_view(seq_kv_lens_tensor)
+                    km_s_q = cutlass.Int32(_cu[n_batch + batch_idx + cutlass.Int32(1)]) - cutlass.Int32(_cu[n_batch + batch_idx])
+                    km_b = batch_idx
+                    km_r = cute.math.max(cute.math.min(q_abs, km_s_q - cutlass.Int32(1)), cutlass.Int32(0))
+                key_mask_at = (key_mask, km_b, km_r)
+            else:
+                # Rows past S_q read the last row's words (their results are never stored).
+                key_mask_at = (key_mask, batch_idx, cute.math.min(q_abs, seqlen_q - cutlass.Int32(1)))
             for kv_loop in cutlass.range(bounds.left, bounds.right, 1, unroll=1):
                 total_max, total_max_safe, total_sum, s_idx, s_phase, stat_empty_phase = _softmax_step(
                     True,
@@ -4521,8 +4535,6 @@ def compile(  # noqa: A001
     _cache_key = _template_key(globals(), locals(), "compile")
     if has_key_mask != KEY_MASK:
         raise ValueError(f"compile(has_key_mask={has_key_mask}) disagrees with the module's KEY_MASK={KEY_MASK}")
-    if has_key_mask and (CFG.THD_VARLEN or thd_origin_specs is not None):
-        raise ValueError("key_mask serves dense or padded queries")
     if ragged_i64 and not RAGGED_Q:
         raise ValueError("ragged_i64 is a RAGGED_Q specialization")
     if LOW_BIT_KV and (d_qk, d_v) not in (((128, 128), (64, 64)) if BI else ((128, 128),)):

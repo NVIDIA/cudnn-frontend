@@ -19,11 +19,11 @@ pytestmark = pytest.mark.L0
     [(72, 264, False, torch.bfloat16), (128, 8192, True, torch.bfloat16), (72, 264, True, torch.float32), (128, 8192, True, torch.float32)],
     ids=["kfold-tail", "four-chunks-bias", "kfold-tail-bias-fp32", "four-chunks-bias-fp32"],
 )
-def test_batch_invariant_rows_and_replays(gemm_device, n, k, biased, out_dtype):
-    rng = torch.Generator(device=gemm_device).manual_seed(981)
-    x = torch.randn((135, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
-    b = (torch.randn((n, k), device=gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5).T
-    bias = torch.randn((1, n), device=gemm_device, dtype=torch.bfloat16, generator=rng) if biased else None
+def test_batch_invariant_rows_and_replays(bf16_gemm_device, n, k, biased, out_dtype):
+    rng = torch.Generator(device=bf16_gemm_device).manual_seed(981)
+    x = torch.randn((135, k), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng)
+    b = (torch.randn((n, k), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5).T
+    bias = torch.randn((1, n), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng) if biased else None
     out = assert_replays(build_matmul(x, b, bias, out_dtype))["out"]
     assert out.dtype == out_dtype
     ref = x.double() @ b.double()
@@ -52,13 +52,13 @@ def test_batch_invariant_decode_rows_match_the_batch(gemm_device):
 
 
 @pytest.mark.parametrize("n,k", [(64, 2048), (128, 4096), (256, 7168)], ids=["experts64", "experts128", "experts256"])
-def test_batch_invariant_fp32_router_logits(gemm_device, n, k):
+def test_batch_invariant_fp32_router_logits(bf16_gemm_device, n, k):
     """Router GEMM: tokens x hidden against an (experts, hidden) weight, FP32 logits.
 
     The three weights take two, two and four K chunks."""
-    rng = torch.Generator(device=gemm_device).manual_seed(4242)
-    x = torch.randn((1000, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
-    w = torch.randn((n, k), device=gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5
+    rng = torch.Generator(device=bf16_gemm_device).manual_seed(4242)
+    x = torch.randn((1000, k), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng)
+    w = torch.randn((n, k), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5
     logits = assert_replays(build_matmul(x, w.T, out_dtype=torch.float32))["out"]
     ref = x.double() @ w.double().T
     torch.testing.assert_close(logits.double(), ref, atol=1e-4, rtol=1e-4)
@@ -70,6 +70,50 @@ def test_batch_invariant_fp32_router_logits(gemm_device, n, k):
         assert_bitwise(build_matmul(x[lo:hi], w.T, out_dtype=torch.float32)(), {"out": logits[lo:hi]}, f"tokens {lo}:{hi}")
     rows = [999, 0, 3, 3, 512, 17, 128]
     assert_bitwise(build_matmul(x[rows], w.T, out_dtype=torch.float32)(), {"out": logits[rows]}, "reorder and duplicate")
+
+
+@pytest.mark.parametrize(
+    "n,k,out_dtype",
+    [(200, 4096, torch.float32), (1536, 1024, torch.bfloat16)],
+    ids=["router-two-chunks-fp32", "dense-bf16"],
+)
+def test_batch_invariant_batch_edits_and_cuda_graph(bf16_gemm_device, n, k, out_dtype):
+    """Batch split, insertion, removal and reorder across batch sizes that take different token tiles and persistent waves;
+    partial weight-row tiles; replay of a captured CUDA graph on fresh inputs."""
+    rng = torch.Generator(device=bf16_gemm_device).manual_seed(5150)
+    x = torch.randn((2100, k), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng)
+    extra = torch.randn((9, k), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng)
+    w = (torch.randn((n, k), device=bf16_gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5).T
+    out = assert_replays(build_matmul(x, w, out_dtype=out_dtype))["out"]
+    ref = x.double() @ w.double()
+    tol = 1e-4 if out_dtype == torch.float32 else 0.01
+    torch.testing.assert_close(out.double(), ref, atol=tol, rtol=tol)
+
+    for lo, hi in ((0, 1), (1, 3), (3, 20), (20, 100), (100, 400), (400, 2100)):
+        assert_bitwise(build_matmul(x[lo:hi], w, out_dtype=out_dtype)(), {"out": out[lo:hi]}, f"tokens {lo}:{hi}")
+    inserted = torch.cat((x[:40], extra, x[40:70]))
+    got = build_matmul(inserted, w, out_dtype=out_dtype)()["out"]
+    assert_bitwise({"out": torch.cat((got[:40], got[49:]))}, {"out": out[:70]}, "insertion")
+    kept = torch.cat((torch.arange(0, 500), torch.arange(900, 2100))).to(bf16_gemm_device)
+    assert_bitwise(build_matmul(x[kept], w, out_dtype=out_dtype)(), {"out": out[kept]}, "removal")
+    order = torch.randperm(2100, generator=torch.Generator().manual_seed(9)).to(bf16_gemm_device)[:777]
+    assert_bitwise(build_matmul(x[order], w, out_dtype=out_dtype)(), {"out": out[order]}, "reorder")
+
+    rows = torch.empty((37, k), device=bf16_gemm_device, dtype=torch.bfloat16)
+    run = build_matmul(rows, w, out_dtype=out_dtype)
+    captured = torch.empty((37, n), device=bf16_gemm_device, dtype=out_dtype)
+    stream = torch.cuda.Stream(bf16_gemm_device)
+    with torch.cuda.stream(stream):
+        run(captured)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run(captured)
+    for lo in (0, 1000, 2063):
+        rows.copy_(x[lo : lo + 37])
+        graph.replay()
+        torch.cuda.synchronize(bf16_gemm_device)
+        assert_bitwise({"out": captured}, {"out": out[lo : lo + 37]}, f"graph replay rows {lo}")
 
 
 @pytest.mark.parametrize(
@@ -182,10 +226,10 @@ def test_batch_invariant_forward_with_native_cudnn_linear_backward(gemm_device):
 
 
 @pytest.mark.parametrize("n,k", [(64, 120), (16, 1024)], ids=["kfold", "kchunk"])
-def test_batch_invariant_forward_golden(gemm_device, n, k):
+def test_batch_invariant_forward_golden(bf16_gemm_device, n, k):
     # Exact dyadic values make the reference independent of the reference GEMM's reduction order.
     rng = torch.Generator().manual_seed(43)
-    a, b, bias = [(torch.randint(-8, 9, shape, generator=rng).to(device=gemm_device, dtype=torch.bfloat16) / 8) for shape in ((5, k), (k, n), (1, n))]
+    a, b, bias = [(torch.randint(-8, 9, shape, generator=rng).to(device=bf16_gemm_device, dtype=torch.bfloat16) / 8) for shape in ((5, k), (k, n), (1, n))]
     output = assert_replays(build_matmul(a, b, bias), repeats=2)
     expected = (a.double() @ b.double() + bias.double()).bfloat16()
     assert_bitwise(output, {"out": expected})
@@ -276,8 +320,8 @@ def test_batch_invariant_tf32_cuda_graph(gemm_device):
 
 
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
-def test_batch_invariant_note_rejects_fp16_matmul(gemm_device, out_dtype):
-    a = torch.ones((1, 32, 128), device=gemm_device, dtype=torch.float16)
-    b = torch.ones((1, 128, 64), device=gemm_device, dtype=torch.float16)
+def test_batch_invariant_note_rejects_fp16_matmul(bf16_gemm_device, out_dtype):
+    a = torch.ones((1, 32, 128), device=bf16_gemm_device, dtype=torch.float16)
+    b = torch.ones((1, 128, 64), device=bf16_gemm_device, dtype=torch.float16)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         build_matmul(a, b, out_dtype=out_dtype)

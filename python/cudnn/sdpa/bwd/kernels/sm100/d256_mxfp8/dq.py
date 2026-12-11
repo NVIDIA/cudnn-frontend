@@ -4301,6 +4301,22 @@ class BlackwellFmhaBackwardDQ256:
             if cutlass.const_expr(wg_idx == 0):
                 self.dS_sync_barrier_compute0.arrive()
 
+            log2_e = Float32(math.log2(math.e))
+            softmax_scale_log2_e = scale_softmax * log2_e
+            # attn_scale = 0: S must not enter the exponent (an overflowed block-scaled S times 0 is NaN).
+            if softmax_scale_log2_e == Float32(0.0):
+                tTR_rS.fill(0.0)
+            for i in cutlass.range(0, cute.size(tTR_rS), 2, unroll_full=True):
+                tTR_rS[i], tTR_rS[i + 1] = cute.arch.fma_packed_f32x2(
+                    (tTR_rS[i], tTR_rS[i + 1]),
+                    (softmax_scale_log2_e, softmax_scale_log2_e),
+                    (lse, lse),
+                )
+
+                tTR_rS[i] = cute.math.exp2(tTR_rS[i], fastmath=True)
+                tTR_rS[i + 1] = cute.math.exp2(tTR_rS[i + 1], fastmath=True)
+
+            # Masked cells are zeroed on P, after the exponent (see the dK/dV kernel).
             if is_masked_tile:
                 fmha_masks.FusedMask.apply_mask(
                     self.mask_type,
@@ -4314,19 +4330,8 @@ class BlackwellFmhaBackwardDQ256:
                         index_q + blk_coord_q_mask * (self.tile_shape_Q // self.use_2cta_divisor),
                         index_k + iter_index * self.tile_shape_K,
                     ),
+                    mask_value=0.0,
                 )
-
-            log2_e = Float32(math.log2(math.e))
-            softmax_scale_log2_e = scale_softmax * log2_e
-            for i in cutlass.range(0, cute.size(tTR_rS), 2, unroll_full=True):
-                tTR_rS[i], tTR_rS[i + 1] = cute.arch.fma_packed_f32x2(
-                    (tTR_rS[i], tTR_rS[i + 1]),
-                    (softmax_scale_log2_e, softmax_scale_log2_e),
-                    (lse, lse),
-                )
-
-                tTR_rS[i] = cute.math.exp2(tTR_rS[i], fastmath=True)
-                tTR_rS[i + 1] = cute.math.exp2(tTR_rS[i + 1], fastmath=True)
 
             # S is already in registers: overlap softmax with the independent
             # dO @ V MMA, then wait only when dP is actually consumed.

@@ -80,8 +80,8 @@ def mismatch(facts, knobs):
         # The three-warpgroup producer widens raw FP8 tiles whole, one TMA box per page part.
         if facts.has_paged_kv and facts.page_size and facts.page_size < 8:
             return "FP8 K/V needs pages of at least 8 tokens"
-        if knobs is not None and knobs.tile_m == 128:
-            return "FP8 K/V runs the 64 x 64 three-WG placement of the class"
+        if facts.kv_descale_token_head and knobs is not None and knobs.tile_m == 128:
+            return "per-(token, KV head) FP8 descales run the 64 x 64 three-WG placement of the class"
     if nvfp4_kv(facts):
         # The same producer widens raw NVFP4 tiles with their block scales; only the 64 x 64 placement takes them.
         if facts.has_paged_kv and facts.page_size and facts.page_size < 8:

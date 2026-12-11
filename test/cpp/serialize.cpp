@@ -2320,3 +2320,24 @@ TEST_CASE("Graph::serialize rejects unbuilt candidate; get_name_at_index rejects
 
     cudnnDestroy(handle);
 }
+
+TEST_CASE("Backend plan JSON normalization changes only GPUProfile.cudaDeviceId", "[serialize][determinism]") {
+    namespace psd = cudnn_frontend::graph::plan_serialization_detail;
+    std::string const before =
+        R"({"a":{"cudaDeviceId":5,"GPUProfile":{"cudaDeviceId":9}},"s":"\"GPUProfile\":{\"cudaDeviceId\":7}",)"
+        R"("GPUProfile" : { "x":[1,{"cudaDeviceId":3}], "cudaDeviceId" : 12 , "y":2.50 },"cudaDeviceId":4,"z":[1e3,null]})";
+    std::string const after =
+        R"({"a":{"cudaDeviceId":5,"GPUProfile":{"cudaDeviceId":9}},"s":"\"GPUProfile\":{\"cudaDeviceId\":7}",)"
+        R"("GPUProfile" : { "x":[1,{"cudaDeviceId":3}], "cudaDeviceId" : 0 , "y":2.50 },"cudaDeviceId":4,"z":[1e3,null]})";
+    CHECK(psd::normalize_backend_plan_json(before) == after);
+    CHECK(psd::normalize_backend_plan_json(after) == after);
+
+    for (std::string const unchanged : {R"({"a":1})",
+                                        R"({"GPUProfile":{"b":1},"cudaDeviceId":4})",
+                                        R"({"GPUProfile":3,"c":{"cudaDeviceId":4}})",
+                                        R"({"GPUProfile":{"cudaDeviceId":"x"}})",
+                                        R"({"GPUProfile":{"cudaDeviceId")",
+                                        ""}) {
+        CHECK(psd::normalize_backend_plan_json(unchanged) == unchanged);
+    }
+}

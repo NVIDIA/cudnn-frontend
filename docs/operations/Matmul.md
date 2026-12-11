@@ -40,7 +40,7 @@ set_compute_data_type(DataType_t value)
 
 ### Batch-invariant BF16 forward
 
-The Python graph API offers the `batch_invariant_gemm` engine on SM100, SM103 and SM107.
+The Python graph API offers the `batch_invariant_gemm` engine on SM90, SM100, SM103 and SM107.
 Request it with the `BATCH_INVARIANT` numerical note on both the rollout and training forward graphs.
 
 ```python
@@ -71,6 +71,10 @@ The output can be `BFLOAT16` or `FLOAT`. An FP32 output, for example router
 logits, stores the FP32 sum without rounding to BF16. It uses the same
 accumulation order as the BF16 output, so the BF16 output equals the FP32
 output rounded to nearest even.
+
+On SM90 the engine runs the same class contract (chunk count from the weight shape, K16 steps ascending within a chunk,
+chunks added in order) on wgmma, with BF16 inputs only. Its bits are not specified to equal those of SM100, SM103 or
+SM107, so run rollout and training on the same architecture family.
 
 The engine accepts rank-2 matrices or rank-3 matrices with a singleton batch
 dimension, positive M, and positive K and N divisible by eight. A has row-major

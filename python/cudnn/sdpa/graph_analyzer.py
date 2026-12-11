@@ -491,6 +491,9 @@ class SdpaGraphFacts:
     paged_pool_counts: tuple[int, int] = (0, 0)  # independent K/V physical page capacities
     # The graph requests the BATCH_INVARIANT numerical note: only a batch-invariant row may serve it.
     batch_invariant: bool = False
+    # Which batch-invariant class (BI_CLASSES), set with batch_invariant: the sdpa op attribute ``batch_invariant``, or
+    # "decode_optimized" when only the note is requested. The classes compute different bits.
+    bi_class: Optional[str] = None
     # The per-row key mask (the python-only ``key_mask`` input of ``sdpa``): int32 keep words ``(B, 1, S_q, W)``, row ``(b, s)``
     # sees key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
     # walk in whole 128-key tiles.  Judged by the rows that fold it (``Capabilities.key_mask``).
@@ -498,6 +501,11 @@ class SdpaGraphFacts:
     key_mask_t: Any = None
     key_mask_dim: tuple = ()
     key_mask_stride: tuple = ()
+
+    def __post_init__(self):
+        # Facts built directly with batch_invariant=True (not by the analyzer) name the default class.
+        if self.batch_invariant and self.bi_class is None:
+            object.__setattr__(self, "bi_class", "decode_optimized")
 
     @property
     def band(self) -> "band.BandFacts":
@@ -1176,6 +1184,14 @@ def _extract_facts(rec: dict) -> SdpaGraphFacts:
     )
 
 
+# The batch-invariant classes. A deployment uses one: their bits differ. decode_optimized folds each row in absolute
+# 512-key chunks, so a decode step can split its cache over CTAs; prefill_optimized folds every key tile of a row in one
+# pass (no KV split), which keeps O on chip in the prefill bodies.
+BI_DECODE_OPTIMIZED = "decode_optimized"
+BI_PREFILL_OPTIMIZED = "prefill_optimized"
+BI_CLASSES = (BI_DECODE_OPTIMIZED, BI_PREFILL_OPTIMIZED)
+
+
 def _as_bool_flag(value):
     """A bool-valued op attribute as Python bool: bool, numpy bool (``numpy.bool_`` -- named ``bool`` on numpy 2),
     or the 0 / 1 a config file carries.  None for None and for anything else (the caller reports the latter)."""
@@ -1236,9 +1252,18 @@ def analyze(graph: "cudnn.pygraph") -> Optional[SdpaGraphFacts]:
     if getattr(graph, "is_cuda_graph_replay_expected", False):
         facts = replace(facts, cuda_graph_replay=True)
     if getattr(graph, "_requires_batch_invariant", False):
-        facts = replace(facts, batch_invariant=True)
+        facts = replace(facts, batch_invariant=True, bi_class=BI_DECODE_OPTIMIZED)
     if facts.invalid is not None:
         return facts
+    # sdpa(..., batch_invariant=...): the class, a python-only op attribute; the builder also requests the note.
+    bi_requested = node.params.get("batch_invariant")
+    if bi_requested is not None and bi_requested is not False:
+        bi_class = BI_DECODE_OPTIMIZED if bi_requested is True else bi_requested
+        if bi_class not in BI_CLASSES:
+            return replace(facts, invalid=f"cudnn.sdpa: batch_invariant must be True, False or one of {BI_CLASSES}; got {bi_requested!r}")
+        if facts.is_backward and bi_class != BI_DECODE_OPTIMIZED:
+            return replace(facts, invalid=f"cudnn.sdpa_backward: batch_invariant={bi_class!r} is a forward class")
+        facts = replace(facts, batch_invariant=True, bi_class=bi_class)
     facts = _own_block_fact(node, facts)
     if facts.invalid is not None:
         return facts
@@ -1414,9 +1439,24 @@ def read_runtime_scale(pack, index: int, name: str = "attn_scale") -> float:
     kind, _ = pack.observed_device(index)
     if not ptr or kind not in (-1, 1) or 0 <= pack.observed_bytes(index) < 4:
         raise ValueError(f"cudnn.sdpa: {name} must be bound as a host FP32 scalar (pass-by-value)")
-    value = ctypes.c_float.from_address(ptr).value
-    if not math.isfinite(value) or (name != "attn_scale" and not value > 0):
-        raise ValueError(f"cudnn.sdpa: {name} must be {'finite' if name == 'attn_scale' else 'positive and finite'}; got {value}")
+    return _checked_runtime_scalar(ctypes.c_float.from_address(ptr).value, name)
+
+
+_LOG2E_F32 = ctypes.c_float(math.log2(math.e)).value
+
+
+def attn_scale_in_range(value: float) -> bool:
+    """Whether ``attn_scale`` and the FP32 exponent multiplier ``attn_scale * log2(e)`` the kernels fold are both finite."""
+    scale = ctypes.c_float(value).value
+    return math.isfinite(scale) and math.isfinite(ctypes.c_float(scale * _LOG2E_F32).value)
+
+
+def _checked_runtime_scalar(value: float, name: str) -> float:
+    if name == "attn_scale":
+        if not attn_scale_in_range(value):
+            raise ValueError(f"cudnn.sdpa: attn_scale must keep attn_scale * log2(e) finite in FP32; got {value}")
+    elif not (math.isfinite(value) and value > 0):
+        raise ValueError(f"cudnn.sdpa: {name} must be positive and finite; got {value}")
     return value
 
 
@@ -1665,9 +1705,7 @@ def read_runtime_scale_buffer(buf, name: str = "attn_scale") -> float:
         raise ValueError(f"cudnn.sdpa: {name} must be bound as a host FP32 scalar (pass-by-value); got a device buffer")
     else:
         value = float(buf.reshape(-1)[0]) if hasattr(buf, "reshape") else float(buf)
-    if not math.isfinite(value) or (name != "attn_scale" and not value > 0):
-        raise ValueError(f"cudnn.sdpa: {name} must be {'finite' if name == 'attn_scale' else 'positive and finite'}; got {value}")
-    return value
+    return _checked_runtime_scalar(value, name)
 
 
 def resolve_variant_pack(variant_pack: dict, binding: SdpaBinding) -> dict:

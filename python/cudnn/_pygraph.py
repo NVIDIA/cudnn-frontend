@@ -114,7 +114,7 @@ def _destroy_default_handles() -> None:
 atexit.register(_destroy_default_handles)
 
 
-_PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive"})
+_PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive", "enable_pdl", "batch_invariant"})
 # Integer python-only attributes whose 0 is the default (off): ``causal_exclude_own_block=0`` is plain causal.
 _PYTHON_ONLY_ZERO_OFF_ATTRS = frozenset({"causal_exclude_own_block"})
 
@@ -1047,8 +1047,10 @@ class pygraph:
         usage, and auto-marking it would make its uid required in the variant
         pack.
         """
-        if not self._requires_batch_invariant and any(node.node_type == NodeType.MATMUL and node.params.get("enable_pdl") for node in self._nodes):
-            raise cudnn_graph_not_supported("matmul enable_pdl requires the BATCH_INVARIANT numerical note")
+        if not self._requires_batch_invariant:
+            for node in self._nodes:
+                if node.node_type in (NodeType.MATMUL, NodeType.RMSNORM) and node.params.get("enable_pdl"):
+                    raise cudnn_graph_not_supported(f"{node.node_type.name.lower()} enable_pdl requires the BATCH_INVARIANT numerical note")
         try:
             for node in self._nodes:
                 node.infer_properties(self._context)
@@ -3851,8 +3853,9 @@ _STRUCTURED_OPS = {
     "rmsnorm": dict(
         node_type=NodeType.RMSNORM,
         inputs=("input", "scale", "bias", "epsilon"),
-        attrs=("norm_forward_phase", "adaptive"),
-        python_only_attrs=("adaptive",),
+        # enable_pdl: programmatic dependent launch of the batch-invariant forward (a launch request, same bits).
+        attrs=("norm_forward_phase", "adaptive", "enable_pdl"),
+        python_only_attrs=("adaptive", "enable_pdl"),
         outputs=("Y", "inv_var"),
         maybe={"inv_var": _training_phase},
         infer={"Y": _like("input"), "inv_var": _rmsnorm_stats},
@@ -4806,8 +4809,8 @@ def _install_structured_builders() -> None:
             for ak in attr_kws:
                 v = kwargs.pop(ak, None)
                 if v is not None:
-                    if ak == "adaptive" and not isinstance(v, bool):
-                        raise TypeError(f"{op}(): adaptive must be a bool")
+                    if ak in ("adaptive", "enable_pdl") and not isinstance(v, bool):
+                        raise TypeError(f"{op}(): {ak} must be a bool")
                     node.params[ak] = v
             if kwargs:
                 raise TypeError(f"{op}() got unexpected arguments {sorted(kwargs)}; tensor ports are {input_ports}, attrs are {attr_kws}")
@@ -4954,8 +4957,10 @@ _CAPTURED_OPS = {
         # rather than a tuning knob.  `attn_scale_prefolded` (bool, default False)
         # states that the caller pre-multiplied Q by attn_scale * log2(e): the
         # engine applies no softmax scale (attn_scale must stay unset); False
-        # counts as unset.  Served by the cc 10.7 python engines only.
-        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "block_descale_v_layout"),
+        # counts as unset.  Served by the cc 10.7 python engines only.  `batch_invariant`
+        # (True | "decode_optimized" | "prefill_optimized") picks the batch-invariant
+        # class and requests the BATCH_INVARIANT note; False counts as unset.
+        python_only_attrs=("softmax_precision", "attn_scale_prefolded", "block_descale_v_layout", "batch_invariant"),
         # ``kv_mask``: a per-key mask ``(1|B, 1, 1, S_kv)`` (broadcast over the heads
         # and the query rows) the backend has no field for -- an INPUT python engines
         # fold in-kernel; a graph that binds it is python-engines-only (see
@@ -4970,7 +4975,8 @@ _CAPTURED_OPS = {
         # rounding.  Unset keeps the pre-folded contract (scale folded by the caller).
         # ``key_mask``: int32 keep words ``(B, 1, S_q, W)``, one row per query token, shared by the heads: row ``(b, s)`` sees
         # key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
-        # walk in whole 128-key tiles.  Python engines only (the SM100 batch-invariant class).
+        # walk in whole 128-key tiles; THD (ragged) queries keep this padded form, S_q their declared maximum.  Python
+        # engines only (the SM100 batch-invariant class).
         # ``block_descale_k`` / ``block_descale_v``: FP4_E2M1 K / V's E4M3 block scales
         # (one per 16 elements along D); ``block_descale_v_layout`` (attr) names the
         # V scales' in-page layout.  Rules: graph_analyzer.validate_low_bit_kv.
@@ -5171,6 +5177,9 @@ def _install_captured_builders() -> None:
                 self._register_tensor(o)
                 rets.append(o)
             self._nodes.append(node)
+            if "batch_invariant" in spec.get("python_only_attrs", ()) and _python_only_attr_is_set("batch_invariant", node.params.get("batch_invariant")):
+                if not self._requires_batch_invariant:
+                    self.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
             return list(rets)  # always full arity; classic returns a LIST
 
         builder.__name__ = op
