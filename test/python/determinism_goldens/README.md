@@ -13968,3 +13968,11 @@ Shared backward is unsupported.
 The S4 case also reuses that capture while updating activation values, native
 FC2 payloads, and route indices at their existing addresses. Each update has
 its own tolerance check against the independent reference.
+
+Slurm job `3594630` at revision `9cb580de3` ran the public case on all four
+Rubin ranks with the default (8 token-back warps) and explicit counts of 2, 4,
+and 8. Each configuration passed 20 fixed-input byte comparisons, the
+independent reference checks, and the updated-input replay checks. The run
+used the same shape, CUDA 13 and public CuTe DSL 4.8.1. Each rank passed
+the four configuration cases and the public tuning contract test, with zero
+failures or skips. The case IDs are `default`, `back2`, `back4` and `back8`.
