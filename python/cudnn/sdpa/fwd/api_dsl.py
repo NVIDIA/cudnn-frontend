@@ -6614,7 +6614,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self.thd and sched != SCHED_NATURAL,
             "SM90 SDPA: THD walks its live units with the natural single-tile work decoder; SCHED_LPT and SCHED_LPT_L2 are dense-only",
         )
-        right_widened = band.get("window_right") is not None
+        # The declared bound, as the planner's right_band_widening fact reads it; the canonical band drops one past Q + KV.
+        right_widened = bool(self.window_right)
         pack_whole = (
             self.pack_gqa and tile_m == _SM90_TILE_M and h_kv > 0 and h_q % h_kv == 0 and _sm90_packs_whole_group(h_q // h_kv, s_q, d_qk, d_v, right_widened)
         )
