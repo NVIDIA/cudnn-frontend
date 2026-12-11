@@ -995,6 +995,25 @@ def test_sdpa_bwd_dsl_sm120_nonpositive_scale(scale: float, head_dim: int, mask:
 
 
 @pytest.mark.L0
+def test_sdpa_bwd_dsl_sm120_zero_scale_ignores_score_magnitude():
+    """attn_scale = 0 with one finite score near the FP32 maximum: every key keeps the uniform probability."""
+
+    _require_dsl()
+    from cudnn.sdpa.bwd.api_dsl import sdpa_bwd_wrapper_dsl_sm120
+
+    s, head_dim, dtype = 128, 64, torch.bfloat16
+    q = torch.full((1, 1, s, head_dim), 2.0**60, dtype=dtype, device="cuda")
+    k = torch.zeros(1, 1, s, head_dim, dtype=dtype, device="cuda")
+    k[0, 0, 0] = 2.0**60  # the score of key 0 is head_dim * 2**120
+    v, o, do = torch.zeros_like(k), torch.zeros_like(q), torch.ones_like(q)
+    stats = torch.full((1, 1, s, 1), math.log(s), dtype=torch.float32, device="cuda")
+    out = sdpa_bwd_wrapper_dsl_sm120(q, k, v, o, do, stats, scale_softmax=0.0)
+    # dV = P^T dO with P = 1 / s on every key; dS is zero, so dQ and dK are.
+    torch.testing.assert_close(out["dv_tensor"].float(), torch.ones_like(v, dtype=torch.float32), **_tolerances(dtype))
+    assert not out["dq_tensor"].any() and not out["dk_tensor"].any()
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("head_dim", [8, 40, 120])
 @pytest.mark.parametrize("is_causal", [False, True], ids=["dense", "causal"])
 @torch_fork_set_rng(seed=13)

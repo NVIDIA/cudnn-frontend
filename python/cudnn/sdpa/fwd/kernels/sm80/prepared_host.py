@@ -529,8 +529,11 @@ def compile_thd_host(
     ragged_geometry=None,
     origin_batch_strides=(None, None, None, None, None),
     gpu_arch="sm_80",
+    device_part=None,
 ):
-    """One pointer artifact per immutable flavor/head/mask contract; ``gpu_arch`` None compiles for the device's own target."""
+    """One pointer artifact per immutable flavor/head/mask contract and compile target. ``gpu_arch`` None compiles for
+    the device's own target; ``device_part`` then names that device's compute capability, so each part gets its own
+    artifact."""
     p = module.PARAMS
     dimensions = (p.d_qk, p.d_v) if dimensions is None else tuple(dimensions)
     dtype = cutlass.BFloat16 if p.io_bf16 else cutlass.Float16

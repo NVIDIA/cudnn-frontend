@@ -353,8 +353,7 @@ def test_varlen_attn(Hq, Hkv, D, lens, window, enable_gqa, kv_packed, entrypoint
     ref, qr, kr, vr = ref_varlen(q, k, v, cu, cu, is_causal, window[0], window[1])
     ref.backward(grad.float())
     if kv_packed:
-        kv_grad = torch.stack([kr.grad, vr.grad], dim=1)
-        pairs = {"dk": (kv.grad, kv_grad), "dv": (kv.grad, kv_grad)}
+        pairs = {"dk": (kv.grad[:, 0], kr.grad), "dv": (kv.grad[:, 1], vr.grad)}
     else:
         pairs = {"dk": (k.grad, kr.grad), "dv": (v.grad, vr.grad)}
     pairs.update(o=(out, ref), dq=(q.grad, qr.grad))

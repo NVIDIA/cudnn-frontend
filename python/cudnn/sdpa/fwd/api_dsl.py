@@ -8675,6 +8675,7 @@ class SdpaFwdDslSm80(SdpaFwdDsl):
                 lse_stride=self._lse_stride,
                 initialize_outputs=False,
                 gpu_arch=self._packed_gpu_arch,
+                device_part=None if self._packed_gpu_arch else self._device_cc,
                 o_stride=(int(self.o_desc.stride[2]), int(self.o_desc.stride[1])),
                 dimensions=(self.head_dim_qk, self.head_dim_v),
                 paged_geometry=(

@@ -86,8 +86,6 @@ from cudnn.sdpa.bwd.kernels.sm120._common import (
 )
 from cudnn.sdpa.bwd.kernels.sm120.bprop_chain_f16 import SM120DetDqGemmKernel
 
-_MIN_NORMAL_F32 = 1.1754943508222875e-38
-
 # The FROST loader injects one immutable specialization before executing this
 # module. A direct import uses the dense FP16 defaults.
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
@@ -912,14 +910,15 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                     do_mask_window = kv_base < (q_block * Q_TILE + Q_TILE - 1 + diag_off - self.window_size_left)
                 if cutlass.const_expr(self.seq_kv_lens_present):
                     do_mask_pad = (kv_base + KV_TILE) > seqlen_kv
-                # A masked score reaches exp2 as -inf: its fill is the infinity the scale multiplies into -inf. A zero
-                # scale multiplies by the smallest positive normal instead, which is absorbed by every live exponent.
+                # A masked score reaches exp2 as -inf: its fill is the infinity the scale multiplies into -inf. At a zero
+                # scale every live score is set to zero first and the fill is multiplied by one.
                 masked = cutlass.Float32(float("-inf"))
                 score_scale = softmax_scale_log2
                 if softmax_scale_log2 < cutlass.Float32(0.0):
                     masked = cutlass.Float32(float("inf"))
-                if softmax_scale_log2 == cutlass.Float32(0.0):
-                    score_scale = cutlass.Float32(_MIN_NORMAL_F32)
+                zero_scale = softmax_scale_log2 == cutlass.Float32(0.0)
+                if zero_scale:
+                    score_scale = cutlass.Float32(1.0)
                 for row_blk in cutlass.range_constexpr(SDP_ROW_BLOCKS):
                     for col_frag in cutlass.range_constexpr(SDP_COL_FRAGS):
                         off = (row_blk * SDP_COL_FRAGS + col_frag) * 4
@@ -932,6 +931,11 @@ class SM120FusedMultiHeadAttentionFP16Backward:
                         s1 = acc_s[off + 1]
                         s2 = acc_s[off + 2]
                         s3 = acc_s[off + 3]
+                        if zero_scale:
+                            s0 = cutlass.Float32(0.0)
+                            s1 = cutlass.Float32(0.0)
+                            s2 = cutlass.Float32(0.0)
+                            s3 = cutlass.Float32(0.0)
                         if cutlass.const_expr(self.is_causal):
                             if do_mask_causal:
                                 hi0 = r0 + diag_off + self.right_slack
