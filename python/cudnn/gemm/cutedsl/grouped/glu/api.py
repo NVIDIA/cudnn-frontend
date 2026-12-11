@@ -95,7 +95,14 @@ def _block_scaled_dtype_pairs():
 
 from ._bf16_api import GroupedGemmGluBf16API
 
-_GLU_STREAMING_OPTION_NAMES = ("streaming_signal_capacity", "device_layout", "use_pdl", "launch_pdl_dependents_at_entry", "compact_sfa_sf_warp")
+_GLU_STREAMING_OPTION_NAMES = (
+    "streaming_signal_capacity",
+    "device_layout",
+    "use_pdl",
+    "launch_pdl_dependents_at_entry",
+    "compact_sfa_sf_warp",
+    "producer_is_pdl_primary",
+)
 
 
 def _glu_streaming_options(values) -> dict:
@@ -158,6 +165,7 @@ class GluCall:
     use_pdl: bool = False
     launch_pdl_dependents_at_entry: bool = False
     compact_sfa_sf_warp: bool = False
+    producer_is_pdl_primary: bool = False
 
 
 class GroupedGemmGluSm100(APIBase):
@@ -241,6 +249,7 @@ class GroupedGemmGluSm100(APIBase):
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
+        producer_is_pdl_primary: bool = False,
     ) -> None:
         super().__init__()
         validate_glu_layout(glu_layout)
@@ -1376,6 +1385,7 @@ def grouped_gemm_glu_wrapper_sm100(
     use_pdl: bool = False,
     launch_pdl_dependents_at_entry: bool = False,
     compact_sfa_sf_warp: bool = False,
+    producer_is_pdl_primary: bool = False,
 ) -> TupleDict:
     """Dispatch grouped GEMM GLU with metadata caching.
 
@@ -1403,7 +1413,11 @@ def grouped_gemm_glu_wrapper_sm100(
     device_layout lets the producer also write padded_offsets (the view layout[1:]).
     use_pdl launches the GEMM as the programmatic dependent of the kernel before it
     (no amax is allocated, so nothing is enqueued ahead of the GEMM);
-    launch_pdl_dependents_at_entry lets the GEMM's own dependent launch at entry.
+    launch_pdl_dependents_at_entry lets the GEMM's own dependent launch at entry;
+    producer_is_pdl_primary (with streaming_signal_capacity and launch_pdl_dependents_at_entry) keeps that release at
+    entry. Without it the signal GEMM releases after each CTA's last claim: a kernel that lets its dependents launch must
+    not then wait on a grid that may still need SMs. Set it only when the producer is this GEMM's programmatic primary
+    on the same stream (every producer CTA is resident or done before the GEMM launches).
     compact_sfa_sf_warp takes sfa_tensor as compact E8M0 rows [M, K / 32] (MXFP8,
     K % 512 == 0; on SM107 also NVFP4 E4M3 rows [M, K / 16]). The defaults leave the
     call and its compiled kernel unchanged.
@@ -1423,6 +1437,7 @@ def grouped_gemm_glu_wrapper_sm100(
         use_pdl=use_pdl,
         launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
         compact_sfa_sf_warp=compact_sfa_sf_warp,
+        producer_is_pdl_primary=producer_is_pdl_primary,
     )
     if detect_framework(a_tensor) == "jax":
         reject_streaming_options(streaming_options, "with JAX arrays")
@@ -1522,6 +1537,7 @@ def grouped_gemm_glu_wrapper_sm100(
         bool(launch_pdl_dependents_at_entry),
         bool(compact_sfa_sf_warp),
         streaming_signal_workspace is not None,
+        bool(producer_is_pdl_primary),
         os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"),
         os.getenv("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0",
     )
@@ -1636,6 +1652,7 @@ def grouped_gemm_glu_wrapper_sm100(
         use_pdl=use_pdl,
         launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
         compact_sfa_sf_warp=compact_sfa_sf_warp,
+        producer_is_pdl_primary=producer_is_pdl_primary,
     )
     framework = detect_framework(a_tensor)
     if framework not in ("torch", "jax"):

@@ -2671,12 +2671,14 @@ def _sm100_d128_pair_spec() -> EngineSpec:
     )
 
 
-_SM90_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128))
+_SM90_HEAD_PAIRS = ((64, 64), (128, 128), (192, 128), (256, 256))
 
 
 def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[str]:
-    """The Hopper chain serves dense compact-BSHD half-precision graphs: unmasked or causal in either alignment, MHA or an integral head ratio."""
-    from .d128_contract import validate_dense_bounds, validate_relay_launch
+    """The Hopper chain serves dense half-precision graphs: unmasked or causal in either alignment, MHA or an integral head ratio."""
+    from cudnn.sdpa.layout import tma_dense_layout_ok
+
+    from .d128_contract import validate_dense_bounds, validate_relay_launch, validate_signed_scale
 
     if (facts.d_qk, facts.d_v) not in _SM90_HEAD_PAIRS:
         return f"the SM90 backward chain serves (D_QK, D_V) in {_SM90_HEAD_PAIRS}; graph has ({facts.d_qk}, {facts.d_v})"
@@ -2690,12 +2692,13 @@ def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[
         return "the SM90 backward chain serves graphs without bias, sinks or dropout"
     if facts.h_kv <= 0 or facts.h_q % facts.h_kv:
         return "the SM90 backward chain requires an integral head ratio"
+    for name, dim, stride in facts.port_layouts:
+        if not tma_dense_layout_ok(dim, stride):
+            return f"the SM90 backward chain needs 16-byte outer pitches on {name}; got stride {tuple(stride)}"
     if version is None or cutedsl_too_old(version, floor=(4, 8, 0)):
         return f"the SM90 backward chain requires nvidia-cutlass-dsl >= 4.8.0; found {version}"
-    scale = facts.d_qk**-0.5 if facts.scale is None else facts.scale
-    if not (scale > 0 and scale < float("inf")):
-        return "the SM90 backward chain requires a positive finite attn_scale"
     try:
+        validate_signed_scale(facts.d_qk**-0.5 if facts.scale is None else facts.scale)
         validate_dense_bounds(facts.b, facts.h_q, facts.s_q, facts.s_kv, None)
         validate_relay_launch(facts.b, facts.h_q)
     except ValueError as error:
@@ -2706,21 +2709,27 @@ def _sm90_declaration_mismatch(facts: "ga.SdpaGraphFacts", version) -> Optional[
 def _sm90_spec() -> EngineSpec:
     """Hopper dense d64 / d128 / d192x128 backward: the key-owner kernel with the ordered dQ relay (cc 9.0 only).
 
-    Every request runs the same ordered chain, so the row claims ``deterministic`` for free; the row is opt-in
-    (``EngineSlot.opt_in``).
+    A deterministic request compiles the relay that orders the dQ adds per query tile; the default request adds them as
+    staged. Offered by default behind the backend (``heuristics.TRAIL_ONLY_ROWS``).
     """
     return EngineSpec(
         name="sdpa_bwd_sm90",
         capabilities=Capabilities(
             sm_lo=90,
             sm_hi=90,
-            d=frozenset({64, 128, 192}),
+            d=frozenset({64, 128, 192, 256}),
             dqk_ge_dv=True,
             causal=True,
             bottom_right=True,
             deterministic=True,
-            compact_bshd=True,
+            # Q/K/V/O/dO and the gradients in any B/H/S stride order with 16-byte pitches: TransformerEngine's packed
+            # bs3hd / sb3hd / bs2hd views. The tensor maps take each port's strides; interleaved gradients share no address.
+            layouts=frozenset({"bshd", "dense_flex"}),
             gqa=True,
+            # Masks select after the exponential, so any finite scale (zero and negative included) is served; it is a launch
+            # argument of the compiled chain, so a pass-by-value tensor scale is read at execute.
+            zero_scale=True,
+            dynamic_scale=frozenset({(9, 0)}),
             declaration_check=_sm90_declaration_mismatch,
         ),
         lower=partial(lower_dsl_bwd, api_type=_SM90),

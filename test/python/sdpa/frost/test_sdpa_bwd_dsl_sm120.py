@@ -2124,3 +2124,103 @@ def test_sdpa_bwd_dsl_sm120_retired_row_record_is_declined(monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "RECORD_SLOT", 0)
     with pytest.raises((NotImplementedError, cudnn.cudnnGraphNotSupportedError), match="owned by the explicit implementation engine sdpa_bwd_sm120_f16_fused"):
         _run_case(head_dim=64, is_causal=True, q_tile=64, kv_tile=128)
+
+
+@pytest.mark.L0
+def test_sdpa_bwd_dsl_sm120_pdl_waits_behind_an_early_releasing_writer(monkeypatch):
+    """The backward chain's programmatic-dependent-launch form reads no Q / K / V / O / dO / Stats in front of its waits. The six
+    inputs share one buffer that a predecessor writes after releasing its dependents first (``pdl_dependent_copy.
+    EarlyReleaseWriter``: one thread block, several passes, only the last leaves the written bytes), so the chain's kernels may
+    start while their operands hold other bytes. The PDL plan must store the plain plan's dQ / dK / dV bytes, eager and under
+    CUDA graph replay. A control without a wait must see the early start first; where it does not, the case skips (a coverage
+    gap, not a pass)."""
+    _require_dsl()
+    from cudnn.frost.pdl import ENV_DISABLE
+    from cudnn.sdpa.bwd.api_dsl import SdpaBwdDslSm120
+    from pdl_dependent_copy import DependentCopy, EarlyReleaseWriter
+
+    dev = torch.device("cuda")
+    b, h, s, d, dtype = 2, 4, 512, 128, torch.bfloat16
+    scale = 1.0 / math.sqrt(d)
+    gen = torch.Generator(device="cpu").manual_seed(47)
+    q, k, v, do = ((torch.randn(b, s, h, d, generator=gen) * 0.5).to(dtype).to(dev).transpose(1, 2) for _ in range(4))
+    o_ref, stats_ref = _ref_bwd(q, k, v, do, scale=scale)[:2]
+    parts = [t.transpose(1, 2).contiguous().view(torch.uint8).reshape(-1) for t in (q, k, v, o_ref.to(dtype), do)]
+    parts.append(stats_ref.float().contiguous().view(torch.uint8).reshape(-1))
+    new_bytes = torch.cat(parts)
+    stale = torch.zeros_like(new_bytes)
+    buf = stale.clone()
+    views, at = [], 0
+    for p in parts[:5]:
+        views.append(buf[at : at + p.numel()].view(dtype).view(b, s, h, d).transpose(1, 2))
+        at += p.numel()
+    views.append(buf[at:].view(torch.float32).view(b, h, s, 1))
+    grads = tuple(torch.empty(b, s, h, d, dtype=dtype, device=dev).transpose(1, 2) for _ in range(3))
+
+    def plan(pdl):
+        if pdl:
+            monkeypatch.delenv(ENV_DISABLE, raising=False)
+        else:
+            monkeypatch.setenv(ENV_DISABLE, "1")
+        api = SdpaBwdDslSm120(*views, *grads, deterministic=True)
+        api.check_support()
+        api.compile()
+        assert api._k_mod.PARAMS.use_pdl is pdl
+        return api, torch.empty(max(api.scratch_workspace_bytes(), 1), dtype=torch.uint8, device=dev)
+
+    plain, pdl = plan(False), plan(True)
+
+    def backward(p):
+        p[0].execute(*views, *grads, scale_softmax=scale, workspace=p[1])
+
+    buf.copy_(new_bytes)
+    backward(plain)
+    torch.cuda.synchronize()
+    want = tuple(g.clone() for g in grads)
+
+    writer, unwaited = EarlyReleaseWriter(dev, passes=2), DependentCopy(dev, wait=False)
+    tail = 4096
+    seen = torch.zeros(tail, dtype=torch.uint8, device=dev)
+
+    def control():
+        writer(new_bytes, buf)
+        unwaited(buf[-tail:], seen)
+
+    def runs(run, check):
+        hits = 0
+        for _ in range(4):
+            buf.copy_(stale)
+            seen.zero_()
+            for g in grads:
+                g.fill_(float("nan"))
+            torch.cuda.synchronize()
+            run()
+            torch.cuda.synchronize()
+            assert torch.equal(buf, new_bytes), "the writer leaves the written bytes"
+            hits += check()
+        return hits
+
+    def replayed(body):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            body()
+        return graph.replay
+
+    control()
+    torch.cuda.synchronize()
+    early = runs(control, lambda: int(not torch.equal(seen, new_bytes[-tail:])))
+    early += runs(replayed(control), lambda: int(not torch.equal(seen, new_bytes[-tail:])))
+    if early == 0:
+        pytest.skip("a dependent without a wait never started early on this device (a coverage gap, not a pass)")
+
+    def chain():
+        writer(new_bytes, buf)
+        backward(pdl)
+
+    def same():
+        for name, got, ref in zip(("dQ", "dK", "dV"), grads, want):
+            assert torch.equal(got.view(torch.int16), ref.view(torch.int16)), f"{name} bytes differ from the plain plan's"
+        return 0
+
+    runs(chain, same)
+    runs(replayed(chain), same)

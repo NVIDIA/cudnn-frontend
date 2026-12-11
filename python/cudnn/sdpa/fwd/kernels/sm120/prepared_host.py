@@ -56,8 +56,10 @@ def _operands(
         if cutlass.const_expr(not getattr(kernel, "page_size", 0)):
             k_extent, v_extent = k_capacity, v_capacity
     q = _bshd(q_ptr, b, q_extent, qh, d_qk, q_strides, kernel.thd_varlen)
-    k = _bshd(k_ptr, b, k_extent, kh, d_qk, k_strides, kernel.thd_varlen)
-    v = _bshd(v_ptr, b, v_extent, kh, d_v, v_strides, kernel.thd_varlen)
+    # Paged K/V are page pools (page, row, head, D) under THD queries too.
+    kv_packed = kernel.thd_varlen and not getattr(kernel, "page_size", 0)
+    k = _bshd(k_ptr, b, k_extent, kh, d_qk, k_strides, kv_packed)
+    v = _bshd(v_ptr, b, v_extent, kh, d_v, v_strides, kv_packed)
     o = _bshd(o_ptr, b * kernel.split_kv, o_extent, qh, d_v // (2 if getattr(kernel, "o_block_scale", 0) == 16 else 1), o_strides, kernel.thd_varlen)
     lse = None
     if cutlass.const_expr(lse_ptr is not None):
@@ -249,6 +251,13 @@ def paged_host(
     n_blocks = skv // kernel.page_size
     table = cute.make_tensor(block_table_ptr, cute.make_layout((b, n_blocks), stride=table_strides))
     table_v = cute.make_tensor(block_table_v_ptr, cute.make_layout((b, n_blocks), stride=table_v_strides))
+    # Page-box TMA loaders bound their descriptors by the pool's page count; the copy loaders take the logical views.
+    pools = {}
+    if cutlass.const_expr(getattr(kernel, "page_boxes", 0)):
+        pools = dict(
+            k_pool=_bshd(k_ptr, n_pages, kernel.page_size, kh, d_qk, k_strides, False),
+            v_pool=_bshd(v_ptr, n_pages, kernel.page_size, kh, d_v, v_strides, False),
+        )
     origins = None
     if cutlass.const_expr(thd_origin_ptrs is not None):
         origins = tuple(None if ptr is None else cute.make_tensor(ptr, cute.make_layout((problem_size[0] + 1,), stride=(1,))) for ptr in thd_origin_ptrs)
@@ -272,6 +281,7 @@ def paged_host(
         **({"thd_origins": origins, "thd_origin_specs": thd_origin_specs} if cutlass.const_expr(thd_origin_specs is not None) else {}),
         block_table=table,
         block_table_v=table_v,
+        **pools,
     )
 
 

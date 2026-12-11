@@ -500,6 +500,13 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
 
         if d128_graph_decline(facts) is not None:
             return None
+    if row == "sdpa_fwd_prefill_sm90" and (facts.d_qk, facts.d_v) == (192, 128) and layout == "dense" and phase == "prefill":
+        # Likewise for the D192/V128 template: its entries answer the graphs it leads with (S_q from D128_LEAD_MIN_SQ, the
+        # features it serves); every other dense (192, 128) prefill runs the 64 x 64 tile and keeps the hand-written rules.
+        from cudnn.sdpa.fwd.config_sm90 import D128_LEAD_MIN_SQ, d192_128_graph_decline
+
+        if facts.s_q < D128_LEAD_MIN_SQ or d192_128_graph_decline(facts) is not None:
+            return None
     return (row, tuple(facts.device_cc or ()), dtype, (facts.d_qk, facts.d_v), phase, layout, mask, bool(facts.has_sink), group, kv_off_tile)
 
 
@@ -1332,7 +1339,12 @@ TABLE: Dict[Tuple, Entry] = {
         "le", 5.5, "sm107_window_gaps_20261118", "q"
     ),
     # (128, 128) mtp paged window gqa on the tile: retired; the SM107 hand rule decides it (sm107_d128_window_mtp_v4_20261118).
-    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry("ge", 33.293, "sm107_window_gaps_20261118"),
+    # (128, 128) mtp paged window gqa off the tile: study sm107_d128_window_whole_pack_20261205 (Rubin 204 SMs, cuDNN 9.30.0.21; every
+    # GQA group packed whole; 960 train cells at groups 2-16, windows 128-2048; 100 holdout cells at fresh head pairs and windows 256 /
+    # 768 / 1536, scored once): 8 changed holdout cells at 0.397 of the default, worst 0.801. The on-tile twin had no feasible rule.
+    ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", True): Entry(
+        "ge", 9.696, "sm107_d128_window_whole_pack_20261205", "rows"
+    ),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", False): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "mtp", "paged", "window", False, "gqa", True): Entry("always", None, "sm107_window_gaps_20261118"),
     ("sdpa_fwd_prefill_sm107", (10, 7), "bf16", (192, 192), "prefill", "paged", "window", False, "gqa", False): Entry(
@@ -2595,6 +2607,22 @@ TABLE: Dict[Tuple, Entry] = {
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "verify", "dense", "window", True, "gqa", True): Entry(
         "ge", 4.404, "sm90_d192x128_dense_sink_verify_v2_20261118", "tiles"
+    ),
+    # study sm90_d192x128_prefill_20261205_930 (H200 700 W, cuDNN 9.30.0.22 and 9.28.1.4; 426 train cells, 80 holdout cells at fresh head
+    # pairs scored once per build): dense d192 x 128 causal prefill on the dedicated D192/V128 body leads from 2^11.5 / 2^11.0 KV tokens
+    # (MHA, on / off the tile) and 2^10.5 / 2^10.0 (GQA); holdout 0.93-0.97, worst 1.067. Unmasked prefill keeps the backend: its fit
+    # leads every on-tile MHA graph, and the training graph B1 H128 S2048 (Stats on, which these classes do not separate) is slower.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "gqa", False): Entry(
+        "ge", 10.5, "sm90_d192x128_prefill_20261205_930", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "gqa", True): Entry(
+        "ge", 10.008, "sm90_d192x128_prefill_20261205_930", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "mha", False): Entry(
+        "ge", 11.5, "sm90_d192x128_prefill_20261205_930", "kv"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "causal_br", False, "mha", True): Entry(
+        "ge", 11.002, "sm90_d192x128_prefill_20261205_930", "kv"
     ),
     # study sm90_paged_decode_gaps_20261118 (H100 NVL 400 W, cuDNN 9.30.0.8; 1380 train cells, 100 holdout cells at fresh head pairs
     # and windows scored once): the h200 nightly's new paged generation models. Windowed d128 MTP leads always and verify from 2^9.2

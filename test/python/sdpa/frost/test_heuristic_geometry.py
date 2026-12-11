@@ -204,7 +204,8 @@ def test_paged_split_record_and_older_native_extension_fallback(monkeypatch, spl
 @pytest.mark.parametrize("wants_stats", [False, True])
 @pytest.mark.parametrize("d,device_cc,cga,packed", [(128, (10, 0), 1, False), (128, (10, 0), 1, True), (256, (10, 7), 2, False)])
 def test_paged_split_proposal_preserves_selected_packing(monkeypatch, packed, batch, h_q, h_kv, d, device_cc, cga, wants_stats):
-    """Transport the measured choice without asserting a performance ranking."""
+    """Transport the measured choice without asserting a performance ranking. SM100 / SM103 paged D128 keeps the packing and
+    leaves the count to the kernel (SPLIT_KV_RUNTIME)."""
     from cudnn.sdpa.fwd import placement
 
     from cudnn.frost import buffers
@@ -214,7 +215,8 @@ def test_paged_split_proposal_preserves_selected_packing(monkeypatch, packed, ba
     facts = _paged_split_facts(b=batch, h_q=h_q, h_kv=h_kv, d_qk=d, d_v=d, device_cc=device_cc, wants_stats=wants_stats)
     monkeypatch.setattr(heur, "paged_thd_split_choice", lambda caps, facts, **_: (3, packed), raising=False)
     selected = heur._knob_sets(spec, facts)[0]
-    assert (selected.cga, selected.split_kv, selected.pack_gqa) == (cga, 3, packed)
+    device = d == 128 and device_cc in ((10, 0), (10, 3))
+    assert (selected.cga, selected.split_kv, selected.pack_gqa, bool(selected.split_kv_runtime)) == (cga, 2 if device else 3, packed, device)
     if device_cc == (10, 7):
         spec, selected = _rubin_record(facts, selected)
     assert mismatch(spec.capabilities, facts, selected) is None

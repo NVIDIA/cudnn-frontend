@@ -12,7 +12,7 @@ from cuda.bindings import driver
 
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.template_loader import load_template
-from cudnn.sdpa.bwd.d128_contract import ABI_VERSION
+from cudnn.sdpa.bwd.d128_contract import ABI_VERSION, relay_halves
 from cudnn.sdpa.bwd.kernels.sm100._d128_chain import cast_dq_host, delta_zero_turns_host
 
 # (D, ratio) for a square head, (D_QK, D_V, ratio) for the 192 x 128 pair, as the kernel template takes them.
@@ -58,6 +58,7 @@ def host(
     geometry: cutlass.Constexpr,
     regions: cutlass.Constexpr,
     diagonal_offset: cutlass.Constexpr,
+    ordered: cutlass.Constexpr,
     stream: driver.CUstream,
 ):
     q = _view(q_ptr, geometry[0])
@@ -73,8 +74,8 @@ def host(
     dq_accum = _scratch(payload, regions[0], cutlass.Float32)
     delta = _scratch(payload, regions[1], cutlass.Float32)
     turns = _scratch(payload, regions[2], cutlass.Int32)
-    delta_zero_turns_host(o, do, delta, dq_accum, turns, stream)
-    bprop_host(q, k, v, do, lse, delta, dq_accum, turns, dk, dv, scale, diagonal_offset, stream)
+    delta_zero_turns_host(o, do, delta, dq_accum, turns, stream, relay_halves(_TEMPLATE[0]))
+    bprop_host(q, k, v, do, lse, delta, dq_accum, turns, dk, dv, scale, diagonal_offset, ordered, stream)
     cast_dq_host(dq_accum, dq, q.element_type, stream)
 
 
@@ -87,12 +88,12 @@ def _tag(template):
     return f"sdpa_bwd_sm90_{dims}_g{template[-1]}"
 
 
-def compile_host(geometry, regions, dtype, diagonal_offset, ratio=1):
+def compile_host(geometry, regions, dtype, diagonal_offset, ratio=1, ordered=True):
     """Compile from declarations only; addresses and scale remain runtime slots."""
     template = _template(geometry[0][0][3], geometry[2][0][3], int(ratio))
     if template != _TEMPLATE:
         module = load_template(__file__, template, tag=_tag(template) + "_host")
-        return module.compile_host(geometry, regions, dtype, diagonal_offset, ratio)
+        return module.compile_host(geometry, regions, dtype, diagonal_offset, ratio, ordered)
     _bind()
     types = [dtype] * 5 + [cutlass.Float32] + [dtype] * 3
     args = [cute.runtime.make_ptr(t, 16, cute.AddressSpace.gmem, assumed_align=4 if i == 5 else 16) for i, t in enumerate(types)]
@@ -104,8 +105,9 @@ def compile_host(geometry, regions, dtype, diagonal_offset, ratio=1):
         geometry,
         regions,
         diagonal_offset,
+        bool(ordered),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi --gpu-arch sm_90a",
-        cache_key=repr(("sdpa_bwd_sm90_relay", ABI_VERSION, geometry, regions, str(dtype), diagonal_offset) + _TEMPLATE),
+        cache_key=repr(("sdpa_bwd_sm90_relay", ABI_VERSION, geometry, regions, str(dtype), diagonal_offset, bool(ordered)) + _TEMPLATE),
         symbol="frost_sdpa_bwd_sm90_prepared",
     )

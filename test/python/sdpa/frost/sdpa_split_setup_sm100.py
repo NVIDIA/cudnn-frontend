@@ -52,3 +52,46 @@ def test_runtime_batch_bytes(dim, packed, paged, dtype_name):
     from test_sdpa_single_sequence_setup_sm107 import test_single_sequence_batch_bytes as check
 
     check(dim, dtype_name, 1, packed, 128, engine_name="sdpa_fwd_sm100_d128_single_q", paged=paged, splits=5)
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+def test_runtime_batch_device_split(dtype_name):
+    """A plan declared at batch 256 picks its split count per launch: B1 (255 empty declared rows), B3, B5, B129."""
+    from test_sdpa_single_sequence_setup_sm107 import test_single_sequence_batch_bytes as check
+
+    check(128, dtype_name, 1, True, 128, engine_name="sdpa_fwd_sm100_d128_single_q", paged=True, splits=2, device_split=True)
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+def test_device_split_fits_padded_reservation(dtype_name):
+    """The Q total declared at the padded Q capacity (8 x 320 rows, as a class graph declares it) puts the slab pitch there,
+    over few live tokens and a 17K-key bottom-right cache: the device count keeps the last partial slab inside the reservation."""
+    from test_sdpa_single_sequence_setup_sm107 import test_single_sequence_batch_bytes as check
+
+    orders = ([3] * 7 + [0], [0] + [3] * 7, [1, 0, 3, 3, 3, 3, 3, 2])
+    check(
+        128,
+        dtype_name,
+        1,
+        True,
+        128,
+        engine_name="sdpa_fwd_sm100_d128_single_q",
+        paged=True,
+        splits=2,
+        device_split=True,
+        kv_len=17000,
+        declared_batch=8,
+        device_orders=orders,
+        bottom_right=True,
+        declared_total=8 * 320,
+    )
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+def test_device_split_empty_slots(dtype_name):
+    """Runtime batch 16 with the only live sequence in the first slot, then the last: the empty slots get no
+    descriptors and the first-row shortcuts pick the same rows as the search, through a poisoned-workspace replay."""
+    from test_sdpa_single_sequence_setup_sm107 import test_single_sequence_batch_bytes as check
+
+    orders = ([0] + [2] * 15, [2] * 15 + [0])
+    check(128, dtype_name, 1, True, 128, engine_name="sdpa_fwd_sm100_d128_single_q", paged=True, splits=2, device_split=True, device_orders=orders)

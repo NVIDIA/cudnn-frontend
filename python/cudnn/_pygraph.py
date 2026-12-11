@@ -20,7 +20,8 @@ Example (pass torch tensors directly):
 """
 
 import atexit
-from contextlib import nullcontext
+import contextvars
+from contextlib import ExitStack, nullcontext
 import ctypes
 from dataclasses import dataclass
 import logging
@@ -70,14 +71,36 @@ def _default_backend_handle() -> int:
     return to_backend_handle(_default_handle(ambient_device()))
 
 
-def _device_scope(handle: Any):
-    """Scope device facts and JIT builds to ``handle``'s GPU; no scope without a handle."""
-    device = getattr(handle, "device", None)
-    if device is None:
-        return nullcontext()
-    from .frost.device import build_device
+# Set inside _device_scope, so a nested planning step (each facts lookup) reuses the scope instead of re-querying the driver.
+_IN_DEVICE_SCOPE: contextvars.ContextVar = contextvars.ContextVar("cudnn_pygraph_in_device_scope", default=False)
 
-    return build_device(device.ordinal)
+
+def _device_scope(handle: Any, stream: Any = None):
+    """Scope device facts and JIT builds to ``handle``'s GPU (no device scope without a handle) and
+    to the green-context partition of ``stream`` (default: the handle's, else the caller's)."""
+    from ._device import execution_partition
+    from .frost.device import build_device, build_partition, current_device
+
+    device = getattr(handle, "device", None)
+    scope = ExitStack()
+    try:  # a failed setup must not leave its half-entered scope (or the flag) behind for the next graph
+        if device is not None:
+            scope.enter_context(build_device(device.ordinal))
+        try:
+            ordinal = device.ordinal if device is not None else current_device()
+        except (NotImplementedError, RuntimeError):  # no visible device: nothing to partition
+            ordinal = None
+        if ordinal is not None:
+            if stream is None:
+                stream = getattr(handle, "stream", None)
+            if stream is None:
+                stream = _current_stream(ordinal)
+            scope.enter_context(build_partition(execution_partition(stream, ordinal)))
+        scope.callback(_IN_DEVICE_SCOPE.reset, _IN_DEVICE_SCOPE.set(True))
+    except BaseException:
+        scope.close()
+        raise
+    return scope
 
 
 def _destroy_default_handles() -> None:
@@ -91,7 +114,7 @@ def _destroy_default_handles() -> None:
 atexit.register(_destroy_default_handles)
 
 
-_PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive"})
+_PYTHON_ONLY_BOOL_ATTRS = frozenset({"attn_scale_prefolded", "adaptive", "enable_pdl"})
 # Integer python-only attributes whose 0 is the default (off): ``causal_exclude_own_block=0`` is plain causal.
 _PYTHON_ONLY_ZERO_OFF_ATTRS = frozenset({"causal_exclude_own_block"})
 
@@ -375,7 +398,7 @@ class pygraph:
         self._reserved_uids: set = set()  # user-specified uids _alloc_uid must skip
         self._ambiguous_names: set = set()  # duplicate labels: excluded from the name index
         self._candidates: Optional[List["BaseEngine"]] = None  # manifest matches + registered
-        self._facts: Dict[Any, Any] = {}  # analyzer callable -> its record; see _facts_for()
+        self._facts: Dict[Any, Any] = {}  # analyzer (and SM partition) -> its record; see _facts_for()
         self._backend_declined: Optional[Exception] = None  # why the backend has no entries
         self._backend_entries: Optional[List[Any]] = None  # backend_plan_entries(), once
         self._backend_mode_spans: List[Any] = []  # (mode, lo, hi) over the C++ plan list
@@ -1024,8 +1047,10 @@ class pygraph:
         usage, and auto-marking it would make its uid required in the variant
         pack.
         """
-        if not self._requires_batch_invariant and any(node.node_type == NodeType.MATMUL and node.params.get("enable_pdl") for node in self._nodes):
-            raise cudnn_graph_not_supported("matmul enable_pdl requires the BATCH_INVARIANT numerical note")
+        if not self._requires_batch_invariant:
+            for node in self._nodes:
+                if node.node_type in (NodeType.MATMUL, NodeType.RMSNORM) and node.params.get("enable_pdl"):
+                    raise cudnn_graph_not_supported(f"{node.node_type.name.lower()} enable_pdl requires the BATCH_INVARIANT numerical note")
         try:
             for node in self._nodes:
                 node.infer_properties(self._context)
@@ -1297,7 +1322,8 @@ class pygraph:
             why = []
             if self._backend_declined is not None:
                 why.append(f"the backend declined: {self._backend_declined}")
-            declined, accepted = decline_reasons(self._candidate_engines(), self)
+            with self._planning_scope():  # the device the ranking judged, not the ambient one
+                declined, accepted = decline_reasons(self._candidate_engines(), self)
             if declined:
                 why.append("python engines declined: " + "; ".join(msg if msg.startswith(name) else f"{name}: {msg}" for name, msg in declined.items()))
             if accepted:
@@ -1312,7 +1338,7 @@ class pygraph:
         (an execute-supplied handle)."""
         from .frost.device import build_scope_device
 
-        if self._handle is None or build_scope_device() is not None:
+        if build_scope_device() is not None or _IN_DEVICE_SCOPE.get():
             return nullcontext()
         return _device_scope(self._handle)
 
@@ -1377,20 +1403,31 @@ class pygraph:
                 self._facts_for(analyzer)
 
     def _facts_for(self, analyzer):
-        """The record ``analyzer`` produced for this graph, computing it once.
+        """The record ``analyzer`` produced for this graph, computing it once per SM partition.
 
         Keyed by the analyzer itself so the ranking and the engine reach ONE
         record with no name to keep in sync -- two extractions of a graph is
-        how a feature vector drifts from what the kernel does.
+        how a feature vector drifts from what the kernel does. Always computed
+        in the planning scope, and keyed by its green-context partition: a
+        caller that reaches the facts first (``key()`` lowering runs the backend
+        guards) must not fix the SM count the ranking sees.
         """
-        if not self._frozen:
-            # Still mutable (a direct engine probe before planning): answer, but
-            # do not remember. Memoizing a graph that can still change is what
-            # made facts go stale across two validate() calls.
-            return analyzer(self)
-        if analyzer not in self._facts:
-            self._facts[analyzer] = analyzer(self)
-        return self._facts[analyzer]
+        from .frost.device import build_scope_partition, current_device
+
+        with self._planning_scope():
+            if not self._frozen:
+                # Still mutable (a direct engine probe before planning): answer, but
+                # do not remember. Memoizing a graph that can still change is what
+                # made facts go stale across two validate() calls.
+                return analyzer(self)
+            try:
+                partition = build_scope_partition(current_device())
+            except (NotImplementedError, RuntimeError):  # no visible device
+                partition = None
+            key = analyzer if partition is None else (analyzer, int(partition.context), partition.sm_count)
+            if key not in self._facts:
+                self._facts[key] = analyzer(self)
+            return self._facts[key]
 
     def _unlowerable_node(self) -> Optional[Node]:
         """The first node with no C++ lowering, or None when the whole graph has one.
@@ -2087,12 +2124,12 @@ class pygraph:
         what makes "backend first, python next" actually reachable; if nothing
         builds, the walk raises with every failure listed.
         """
-        from .engines.base import decline_types
+        from .engines.base import check_engine_support, decline_types
 
         eng = self.selected_engine
         if eng is not None:
             with self._planning_scope():
-                eng.check_support(self)
+                check_engine_support(eng, self)
             return
         if self._plans and self._plans[self._plan_index].cpp_index is None:
             self._materialize_backend_plan(self._plan_index)  # else C++ is asked about a plan it has never seen
@@ -2241,11 +2278,14 @@ class pygraph:
         ambient device."""
         from .frost import compiled_cache
 
+        from .engines.base import refuse_unhonored_carveout
+
         handle = ctx.handle if ctx is not None else self._handle
-        with _device_scope(handle):
-            device = self._python_plan_device(handle)
-            if ctx is None:
-                ctx = ExecutionContext(handle=handle, stream=self._resolve_stream(handle, device))
+        device = self._python_plan_device(handle)
+        if ctx is None:
+            ctx = ExecutionContext(handle=handle, stream=self._resolve_stream(handle, device))
+        with _device_scope(handle, ctx.stream):
+            refuse_unhonored_carveout(eng, self)  # a pinned or deserialized entry skipped the ranking's check
             with compiled_cache.record_entries() as entries:
                 plan = eng.build_plan(self, self._plans[index], ctx)
         self._compiled_plans[index] = plan
@@ -3813,8 +3853,9 @@ _STRUCTURED_OPS = {
     "rmsnorm": dict(
         node_type=NodeType.RMSNORM,
         inputs=("input", "scale", "bias", "epsilon"),
-        attrs=("norm_forward_phase", "adaptive"),
-        python_only_attrs=("adaptive",),
+        # enable_pdl: programmatic dependent launch of the batch-invariant forward (a launch request, same bits).
+        attrs=("norm_forward_phase", "adaptive", "enable_pdl"),
+        python_only_attrs=("adaptive", "enable_pdl"),
         outputs=("Y", "inv_var"),
         maybe={"inv_var": _training_phase},
         infer={"Y": _like("input"), "inv_var": _rmsnorm_stats},
@@ -3935,6 +3976,8 @@ _STRUCTURED_OPS = {
     "block_scale_quantize": dict(
         node_type=NodeType.BLOCK_SCALE_QUANTIZE,
         inputs=("input", "group_offset"),
+        keyword_inputs=("global_scale",),
+        python_only_in_kwargs=("global_scale",),
         attrs=("block_size", "axis", "transpose"),
         outputs=("Y", "scale"),
         infer={"Y": _like("input"), "scale": _block_quant_scale_dims},
@@ -4767,8 +4810,8 @@ def _install_structured_builders() -> None:
             for ak in attr_kws:
                 v = kwargs.pop(ak, None)
                 if v is not None:
-                    if ak == "adaptive" and not isinstance(v, bool):
-                        raise TypeError(f"{op}(): adaptive must be a bool")
+                    if ak in ("adaptive", "enable_pdl") and not isinstance(v, bool):
+                        raise TypeError(f"{op}(): {ak} must be a bool")
                     node.params[ak] = v
             if kwargs:
                 raise TypeError(f"{op}() got unexpected arguments {sorted(kwargs)}; tensor ports are {input_ports}, attrs are {attr_kws}")

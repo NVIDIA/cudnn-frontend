@@ -63,6 +63,10 @@ def mismatch(capabilities: Capabilities, facts: "ga.NormGraphFacts", requested: 
         return facts.invalid
     if facts.x_addends:
         return "engine does not fuse an add into X"
+    if facts.y_epilogue is not None:
+        return "engine does not fuse a scale or quantization of Y"
+    if facts.enable_pdl:
+        return "engine does not launch with programmatic dependent launch (enable_pdl)"
     reason = ga.rowwise_axes_mismatch(facts)
     if reason is not None:
         return reason

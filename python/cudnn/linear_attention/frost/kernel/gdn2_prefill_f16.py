@@ -137,8 +137,9 @@ from cudnn.frost.tile_dsl.pointwise import (
 )
 
 from ..common.residual import residual_operand
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 LOG2_E: float = 1.4426950408889634
 DEFAULT_GATE_LOWER_BOUND: float = -5.0
@@ -1209,6 +1210,9 @@ def compute0_warp_group(
                 steep_scan_ptr,
                 steep_last_ptr,
             )
+            # FP32 exchange stores reuse the raw gate tile with a different lane permutation.
+            if cutlass.const_expr(cfg.gate_dtype == cutlass.Float32):
+                nvvm.bar_warp_sync(cute.arch.FULL_MASK)
             for row_off in cutlass.range_constexpr(store_rows):
                 if cutlass.const_expr(channel_rows < cfg.threads_per_warp):
                     row = store_row_base + cutlass.Int32(row_off)

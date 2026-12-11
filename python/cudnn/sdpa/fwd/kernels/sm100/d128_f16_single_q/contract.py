@@ -27,6 +27,10 @@ class Geometry:
     d_flavor: int = 128
     head_dim: int = 192
     early_q: bool = False
+    # The split count is a launch argument (TemplateParams.runtime_split): SM100/SM103 D128 THD split.
+    runtime_split: bool = False
+    # SPLIT_KV_RUNTIME: the kernel chooses the count on the device (TemplateParams.device_split).
+    device_split: bool = False
 
     @property
     def pack_gqa_requires_divisible(self):
@@ -45,6 +49,8 @@ class Geometry:
         )
 
     def configure_params(self, params):
+        if self.runtime_split and params.thd_varlen and params.split_kv > 1 and not params.batch_invariant:
+            params = replace(params, split_kv=2, runtime_split=True, device_split=self.device_split)
         return replace(
             params,
             d_flavor=self.d_flavor,
@@ -62,7 +68,11 @@ def small_geometry(facts, knobs, *, d_flavor=None):
     """Local geometry of an already-selected single-Q implementation."""
     d_flavor = (64 if max(facts.d_qk, facts.d_v) <= 64 else 128) if d_flavor is None else d_flavor
     early_q = facts.device_cc in ((10, 0), (10, 3)) and (not facts.thd or (facts.device_cc == (10, 0) and d_flavor == 128 and (knobs.split_kv or 1) > 1))
-    return Geometry(d_flavor=d_flavor, head_dim=128, early_q=early_q)
+    # K/V side scales (NVFP4 block scales, per-key scales) keep the compile-time split count: _host_split binds no scale pointers.
+    side_scales = facts.kv_block_descale_k_t is not None or facts.kv_descale_token_head
+    runtime_split = facts.device_cc in ((10, 0), (10, 3)) and facts.thd and d_flavor == 128 and (knobs.split_kv or 1) > 1 and not side_scales
+    device_split = runtime_split and bool(knobs.split_kv_runtime)
+    return Geometry(d_flavor=d_flavor, head_dim=128, early_q=early_q, runtime_split=runtime_split, device_split=device_split)
 
 
 def mismatch(facts, knobs):

@@ -105,8 +105,9 @@ from cudnn.frost.tile_dsl.pointwise import (
 )
 
 from ..common.residual import residual_operand
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 STATE_DIMS = (64, 128)
 
 LOG2_E: float = 1.4426950408889634

@@ -702,6 +702,7 @@ _SASS_LN_ONCE_PINS = {
 }
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("arm,k,ln_pass_form,has_bias,ln_once", sorted(_SASS_LN_ONCE_PINS))
 def test_sm107_ln_once_renderings_spill_pins(tmp_path, arm, k, ln_pass_form, has_bias, ln_once):
     """Trace-compile the LayerNorm-once renderings for sm_107a (no GPU): STL / LDL within the measured bounds, USETMAXREG 0 (the dropped split, as the
@@ -737,6 +738,7 @@ _SASS_LN_ONCE_FOLD_PINS = {
 }
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math,has_bias,hint,order,ln_once", sorted(_SASS_LN_ONCE_FOLD_PINS))
 def test_sm107_ln_once_block_item_fold_rendering_spill_pin(tmp_path, arm, k, ln_pass_form, epi_math, has_bias, hint, order, ln_once):
     """Trace-compile the production bias-on fold rendering of the LayerNorm-once block item for sm_107a (no GPU): the spills within the measured
@@ -786,6 +788,7 @@ _SASS_SPLIT_HINT_PINS = {
 }
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math,has_bias,hint,order", sorted(_SASS_SPLIT_HINT_PINS))
 def test_sm107_register_split_hint_renderings_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math, has_bias, hint, order):
     """Trace-compile the rule's hinted renderings and the c 128 floor rendering for sm_107a (no GPU): the spill counts are bounds like the table
@@ -809,6 +812,7 @@ def test_sm107_register_split_hint_renderings_spill_pins(tmp_path, arm, k, ln_pa
     )
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize(
     "arm,k,ln_pass_form,order",
     [
@@ -836,6 +840,7 @@ def test_sm107_packed_bias_forms_render_one_cubin_without_biases(tmp_path, arm, 
     assert len(set(md5.values())) == 1 and all(md5.values()), f"{arm} K={k} {ln_pass_form}: the packed forms differ WITHOUT biases: {md5}"
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math", sorted(_SASS_SPILL_PINS))
 def test_sm107_rendering_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math):
     """Trace-compile the rendering for sm_107a (no GPU needed), read STL / LDL / USETMAXREG off the SASS: the served widths' spill counts are
@@ -892,6 +897,7 @@ _SASS_SM100_HINT_PINS = {
 }
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math,has_bias,hint,order,ln_once", sorted(_SASS_SM100_HINT_PINS))
 def test_sm100_renderings_under_the_hint_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math, has_bias, hint, order, ln_once):
     """Trace-compile the SM100 column's hinted production rendering (and the output stage's twins) for sm_100a (no GPU): STL / LDL within the pins,
@@ -927,6 +933,7 @@ def test_sm100_renderings_under_the_hint_spill_pins(tmp_path, arm, k, ln_pass_fo
     assert st["CGAERRBAR"] == 0
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("arm,k,ln_pass_form,epi_math,has_bias,order,ln_once", sorted(_SASS_SM100_PINS))
 def test_sm100_rendering_spill_pins(tmp_path, arm, k, ln_pass_form, epi_math, has_bias, order, ln_once):
     """Trace-compile the sm100 body's production renderings for sm_100a (no GPU): the ring depth and TMEM columns the body resolved (6 / 4
