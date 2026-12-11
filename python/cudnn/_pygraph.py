@@ -4973,7 +4973,8 @@ _CAPTURED_OPS = {
         # rounding.  Unset keeps the pre-folded contract (scale folded by the caller).
         # ``key_mask``: int32 keep words ``(B, 1, S_q, W)``, one row per query token, shared by the heads: row ``(b, s)`` sees
         # key ``k`` iff bit ``k % 32`` of word ``k // 32`` is set, ANDed with padding, window and causal; ``W`` covers the KV
-        # walk in whole 128-key tiles.  Python engines only (the SM100 batch-invariant class).
+        # walk in whole 128-key tiles; THD (ragged) queries keep this padded form, S_q their declared maximum.  Python
+        # engines only (the SM100 batch-invariant class).
         # ``block_descale_k`` / ``block_descale_v``: FP4_E2M1 K / V's E4M3 block scales
         # (one per 16 elements along D); ``block_descale_v_layout`` (attr) names the
         # V scales' in-page layout.  Rules: graph_analyzer.validate_low_bit_kv.

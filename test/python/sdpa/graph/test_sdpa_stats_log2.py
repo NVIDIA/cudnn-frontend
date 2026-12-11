@@ -68,6 +68,9 @@ def _run_sdpa(cudnn_handle, q, k, v, attn_scale, right_bound, implementation, st
         pytest.skip(f"graph not supported ({implementation}): {e}")
 
     workspace = torch.empty(graph.get_workspace_size(), dtype=torch.uint8, device="cuda")
+    # cudnn_handle runs on its own non-blocking stream, which does not wait for the torch
+    # stream that produced q/k/v; a warm build no longer synchronizes the device either.
+    torch.cuda.synchronize()
     graph.execute({q_t: q, k_t: k, v_t: v, o_t: o, stats_t: stats}, workspace, handle=cudnn_handle)
     torch.cuda.synchronize()
     return o, stats

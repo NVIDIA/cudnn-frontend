@@ -816,6 +816,10 @@ class Capabilities:
     # (d_qk, d_v) at which FP4_E2M1 K / V with E4M3 block scales (block_descale_k / _v) widen into the 16-bit MMA.
     # APPENDED after key_mask (append-only contract above).
     nvfp4_kv_d_shapes: frozenset[tuple[int, int]] = frozenset()
+    # The row folds the key mask over THD (ragged) queries too: the mask keeps its padded (B, 1, S_q, W) form while Q / O /
+    # Stats are packed. Callers probe it to route masked steps of mixed query lengths to THD. APPENDED after
+    # nvfp4_kv_d_shapes (append-only contract above).
+    key_mask_thd: bool = False
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -3114,6 +3118,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         (facts.has_kv_mask, capabilities.kv_mask, "kv_mask"),
         (_has_kv_descale(facts), ("token_head" if facts.kv_descale_token_head else "tensor") in capabilities.kv_descales, "descale_k / descale_v"),
         (facts.has_key_mask, capabilities.key_mask, "key_mask"),
+        (facts.has_key_mask and facts.thd, capabilities.key_mask_thd, "key_mask over THD (ragged) queries"),
         (facts.has_score_max, capabilities.score_max, "score_max output"),
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp output"),
         (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
@@ -3732,7 +3737,8 @@ def _sm100_d192_half_specs():
         thd_pack_gqa_d_shapes=bi_shapes,
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
-        key_mask=True,  # dense or padded queries; _sm100_bi_owner.mismatch declines THD
+        key_mask=True,
+        key_mask_thd=True,
         # D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
         small_pages=frozenset({1, 2, 4}),
     )
@@ -3759,6 +3765,7 @@ def _sm100_d192_half_specs():
         thd=False,
         thd_padded_stats=False,
         thd_pack_gqa_d_shapes=frozenset(),
+        key_mask_thd=False,
     )
     bi_quad_spec = EngineSpec(
         _sm100_bi_quad_owner.NAME,

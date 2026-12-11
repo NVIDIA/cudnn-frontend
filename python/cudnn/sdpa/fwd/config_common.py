@@ -479,8 +479,8 @@ def _validate_params(
         raise ValueError(
             f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V) and lookahead (D256, half K/V) bodies"
         )
-    if k.key_mask and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and not k.thd_varlen and k.dtype_kv == -1):
-        raise ValueError(f"{flavor}: key_mask is served by the batch-invariant single-Q and swap-AB bodies over dense or padded queries and half K/V")
+    if k.key_mask and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and k.dtype_kv == -1):
+        raise ValueError(f"{flavor}: key_mask is served by the batch-invariant single-Q and swap-AB bodies over half K/V")
     if k.causal_exclude_own_block:
         # The one body that reads the field is the MXFP8 d128 prefill (dense, unpadded, unpaged).
         if k.causal_exclude_own_block != 32:
