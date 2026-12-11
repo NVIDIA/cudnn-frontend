@@ -854,7 +854,9 @@ for replay, batch-invariance, and stress-test results.
   the approximate reciprocal), and a golden recorded on one runtime does not
   qualify another. No backward entry point exists.
 - FP8 row quantization decode step (`RowQuantizeFp8Decode`): no
-  determinism switch and no numerics knob. A row's bytes -- its codes and its
+  determinism switch and no numerics knob. The entry serves the widths 5120,
+  10240 and 17408, each with its own thread plan (one, two and three passes of
+  a row's thread block). A row's bytes -- its codes and its
   one scale -- are a function of its values: the one reduction, the row
   maximum of magnitudes, never leaves the row's thread block and is exact in
   any order, and every step behind it (two correctly rounded divisions, one
@@ -864,15 +866,19 @@ for replay, batch-invariance, and stress-test results.
   (`pdl`, `pdl_release`), the row stride of `x` and the owner of an output
   write the same bytes. The status covers finite rows: a row that holds a NaN
   or an infinity has unspecified bytes and leaves every other row as it is.
-  SM100 is verified on cc 10.0 (148 SMs) with the committed goldens of that
-  one runtime, recorded under CuTe DSL 4.8.0 and checked under both of its
-  compiler flavours. cc 10.3 and cc 10.7 have not been run, so SM103 and SM107
+  SM100 is verified on cc 10.0 (148 SMs) at every served width with the
+  committed goldens of that one runtime (two cases per width): the replay,
+  batch-invariance, locality and golden cases ran there at widths 5120, 10240
+  and 17408. The goldens were recorded under CuTe DSL 4.8.0, and both of its
+  compiler flavours (CUDA 12.9 and CUDA 13.4) wrote their bytes at every
+  served width. cc 10.3 and cc 10.7 have not been
+  run, so SM103 and SM107
   are unverified: the entry admits compute capability 10.x, the kernel
   compiles for the `sm_100a`, `sm_103a` and `sm_107a` targets, and cc 10.7
   needs the DSL's CUDA 13 compiler flavour. SM90 and SM120 are declined by
-  type. The 1024-row call crosses scheduling waves on every served part (seven
-  waves on 148 SMs, where one thread block occupies an SM); the kernel holds
-  no state between thread blocks. No
+  type. The 1024-row call crosses scheduling waves on every served part at
+  every width (at width 17408 seven waves on 148 SMs, where one thread block
+  occupies an SM); the kernel holds no state between thread blocks. No
   instruction of the chain is approximate, so the bytes are not expected to
   differ between GPU architectures; that is unverified until a second
   architecture has run, and a golden recorded on one runtime does not qualify
