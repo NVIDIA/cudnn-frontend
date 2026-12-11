@@ -21,7 +21,7 @@ class Part:
     co-resident cluster count per cluster size at the nominal SM count (the driver's GPC-aware occupancy); the rates are per
     SM per cycle, dense bf16 for the MMA; ``l2_bytes`` the L2 size; ``cta_stream_bytes_per_clk`` the most weight bytes per
     cycle one CTA streams from HBM at bf16 decode, None where unmeasured (that part keeps the general decode placement);
-    ``decode_b_prefetch_tiles`` the weight k-tiles a bf16 decode CTA prefetches into L2 ahead of its PDL wait, 0 where unmeasured."""
+    ``decode_b_prefetch_tiles`` the weight k-tiles a bf16 decode CTA prefetches into L2 after its PDL wait (with an early release), 0 where unmeasured."""
 
     family: str
     sm_count: int

@@ -42,31 +42,14 @@ def test_s1_checks_every_function_on_its_own():
     assert [name for name, _ in s1_violations(ptx)] == ["b"]
 
 
-_MAPS = "\t.param .align 64 .b8 k_param_0[128],\n\t.param .align 64 .b8 k_param_1[128]"
 L2_HINT = "\tprefetch.global.L2 \t[%rd1];"
+TMA_L2_HINT = "\tcp.async.bulk.prefetch.tensor.2d.L2.global.tile [%rd11, {%r1, %r2}];"
 
 
-def _map_prefetch(param, reg="%rd11"):
-    return f"\tmov.b64 \t%rd1, {param};\n\tcvta.param.u64 \t{reg}, %rd1;\n\tcp.async.bulk.prefetch.tensor.2d.L2.global.tile [{reg}, {{%r1, %r2}}];"
-
-
-def _mapped_entry(body, name="k"):
-    return f".version 8.8\n.target sm_100a\n.visible .entry {name}(\n{_MAPS}\n)\n{{\n{body}\n}}\n"
-
-
-def test_s1_exempts_only_an_l2_prefetch_of_a_declared_read_only_map():
-    weight = _mapped_entry("\n".join([_map_prefetch("k_param_1"), WAIT, LOAD]))
-    assert s1_violations(weight, {"k": (1,)}) == []
-    assert [name for name, _ in s1_violations(weight)] == ["k"]  # undeclared: a predecessor could have written it
-    activation = _mapped_entry("\n".join([_map_prefetch("k_param_0"), WAIT, LOAD]))
-    assert [name for name, _ in s1_violations(activation, {"k": (1,)})] == ["k"]
-    assert [name for name, _ in s1_violations(weight, {"other_kernel": (1,)})] == ["k"]
-    untraced = _mapped_entry("\n".join(["\tcp.async.bulk.prefetch.tensor.2d.L2.global.tile [%rd9, {%r1, %r2}];", WAIT, LOAD]))
-    assert [name for name, _ in s1_violations(untraced, {"k": (0, 1)})] == ["k"]
-
-
-def test_s1_flags_a_plain_prefetch_and_ignores_the_descriptor_prefetch():
-    assert s1_violations(_entry("\n".join([L2_HINT, WAIT, LOAD]))) == [("k", L2_HINT.strip())]
+@pytest.mark.parametrize("hint", [L2_HINT, TMA_L2_HINT], ids=["prefetch", "tensor-prefetch"])
+def test_s1_flags_a_prefetch_and_ignores_the_descriptor_prefetch(hint):
+    assert s1_violations(_entry("\n".join([hint, WAIT, LOAD]))) == [("k", hint.strip())]
+    assert s1_violations(_entry("\n".join([WAIT, hint, LOAD]))) == []
     assert s1_violations(_entry("\n".join(["\tprefetch.tensormap \t[%rd8];", WAIT, LOAD]))) == []
 
 

@@ -66,13 +66,12 @@ class BlockGemm:
         M cluster, one M tile). The unloaded smem rows feed only output rows past M, which the store clips, so the kept rows'
         bits are those of the full box.
 
-        ``b_prefetch_tiles`` (PDL only): release the dependents at entry, and before the PDL wait prefetch the first
-        ``b_prefetch_tiles`` k-tiles of the CTA's first B tile into L2. B must be the weight, which no grid ahead on the stream
-        writes; A, the scales and the bias are read only after the wait. A prefetch moves no value into the CTA, so the bits are
-        unchanged."""
+        ``b_prefetch_tiles`` (PDL only): release the dependents at entry, and once the PDL wait returns prefetch the first
+        ``b_prefetch_tiles`` k-tiles of the CTA's first B tile into L2, ahead of the barrier and TMEM setup. A prefetch moves no
+        value into the CTA, so the bits are unchanged."""
         self.knobs = knobs
         self.enable_pdl = enable_pdl
-        assert not b_prefetch_tiles or enable_pdl, "the B prefetch overlaps the PDL wait"
+        assert not b_prefetch_tiles or enable_pdl, "the early release needs the PDL wait"
         self.b_prefetch_tiles = b_prefetch_tiles
         self.a_box_rows = a_box_rows
         if a_box_rows:
@@ -195,7 +194,7 @@ class BlockGemm:
         chunk_count = n_chunks if cc else 1
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         if cutlass.const_expr(self.b_prefetch_tiles > 0):
-            # the dependents launch now, so their weight prefetch overlaps this grid; they still wait for its completion
+            # the dependents launch now, so their setup overlaps this grid; they still wait for its completion
             cute.arch.griddepcontrol_launch_dependents()
         if warp_idx == TMA_WARP:
             cpasync.prefetch_descriptor(tma_atom_a)
@@ -277,6 +276,12 @@ class BlockGemm:
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
         )
         pipeline_init_arrive(cluster_shape_mn=sync_shape, is_relaxed=True)
+        if cutlass.const_expr(self.enable_pdl):
+            # the preceding grid's writes (the operands, the scales, the output's last readers) are complete and visible
+            cute.arch.griddepcontrol_wait()
+        alpha = None
+        if cutlass.const_expr(self.scaled):
+            alpha = CuteF32.mul(a_scale[0], b_scale[0])  # the chain's alpha: one .rn multiply per CTA on the device
 
         # --- operand staging: smem rings, multicast masks, global tiles and partitions
         sA = smem.allocate_tensor(
@@ -367,13 +372,6 @@ class BlockGemm:
                         for kk in cutlass.range_constexpr(self.b_prefetch_tiles):
                             if kk < k_tile_cnt:
                                 cute.prefetch(tma_atom_b, tBgB[(None, coord[1], kk, chunk)])
-        if cutlass.const_expr(self.enable_pdl):
-            # the preceding grid's writes (the operands, the scales, the output's last readers) are complete and visible;
-            # everything above is address arithmetic, barrier setup and the weight's L2 prefetch
-            cute.arch.griddepcontrol_wait()
-        alpha = None
-        if cutlass.const_expr(self.scaled):
-            alpha = CuteF32.mul(a_scale[0], b_scale[0])  # the chain's alpha: one .rn multiply per CTA on the device
         pipeline_init_wait(cluster_shape_mn=sync_shape)
         tmem.allocate(st.num_tmem_alloc_cols)
         # Only MMA and epilogue warps consume TMEM. The TMA warp can start its first transfer during allocation.

@@ -83,7 +83,7 @@ class Geometry:
     knobs: Knobs
     total_clusters: int
     resident_clusters: int
-    b_prefetch_tiles: int = 0  # the bf16 kernel's weight L2 prefetch ahead of its PDL wait (BlockGemm.b_prefetch_tiles)
+    b_prefetch_tiles: int = 0  # the bf16 kernel's early release and weight L2 prefetch (BlockGemm.b_prefetch_tiles)
 
 
 @lru_cache(maxsize=None)
