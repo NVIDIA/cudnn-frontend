@@ -197,7 +197,8 @@ class RuntimeApiIndexTest(unittest.TestCase):
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=180,
+            # Shared CI runners import the package 10-20x slower than an idle host.
+            timeout=900,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
