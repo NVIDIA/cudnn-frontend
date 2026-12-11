@@ -492,6 +492,7 @@ def test_compile_context_is_per_plan_device_and_foreign_launch_declines(monkeypa
     from cudnn.frost import device as device_utils
 
     calls = []
+    monkeypatch.setattr("cudnn._device.execution_partition", lambda stream, ordinal: None)
     monkeypatch.setattr(device_utils, "ambient_device", lambda: 0)
     monkeypatch.setattr(engine_base, "compute_capability", lambda d: (10, 0))
     monkeypatch.setattr("cudnn.frost.device.compute_capability", lambda d: (10, 0))

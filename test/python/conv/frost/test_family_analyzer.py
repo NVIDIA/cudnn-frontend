@@ -245,6 +245,8 @@ def test_dense_analysis_is_independent_of_the_family_cache():
 def test_family_facts_resolve_target_without_a_graph_handle(monkeypatch):
     from cudnn.frost import device
 
+    monkeypatch.setattr("cudnn._pygraph._current_stream", lambda ordinal: 0)
+    monkeypatch.setattr("cudnn._device.execution_partition", lambda stream, ordinal: None)
     monkeypatch.setattr(device, "current_device", lambda: 7)
     # The mock device has no CUDA stream or execution partition.
     monkeypatch.setattr("cudnn._pygraph._current_stream", lambda ordinal: 0)
