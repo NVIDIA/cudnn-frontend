@@ -125,12 +125,12 @@ WEATHER = {"type": "function", "function": {"name": "weather", "description": "W
 
 @pytest.fixture(scope="module", autouse=True)
 def helper_layer():
-    """``samples/models`` on ``sys.path`` for this module only: the path, every ``model_samples`` module and
-    ``serving_options`` leave with it."""
+    """``samples/models`` on ``sys.path`` for this module only: the path, every ``model_samples`` module, ``serving_options``
+    and the program's two modules beside it (``run_options``, ``run_report``) leave with it."""
     sys.path.insert(0, str(MODELS))
     yield
     sys.path.remove(str(MODELS))
-    for name in [n for n in sys.modules if n in ("model_samples", "serving_options") or n.startswith("model_samples.")]:
+    for name in [n for n in sys.modules if n in ("model_samples", "serving_options", "run_options", "run_report") or n.startswith("model_samples.")]:
         del sys.modules[name]
 
 
@@ -2578,7 +2578,8 @@ def test_the_lines_behind_the_load_and_of_the_first_launches_are_those_of_the_ki
 
 def test_the_program_and_its_flags_import_neither_cudnn_nor_pytorch_and_a_run_imports_cudnn_first():
     """The import contract of the program, in a fresh interpreter.  Loading it, reading the flags of a plain run and of a
-    run with draft tokens, and printing the help import the standard library and ``serving_options`` and nothing else:
+    run with draft tokens, and printing the help import the standard library, the program's own ``run_options`` and
+    ``run_report``, and ``serving_options``, and nothing else:
     not PyTorch, not ``cudnn``, no module of the helper layer.  A run then asks for ``cudnn`` before anything else of
     the three, in both kinds: with a finder that records what is asked for and has no ``cudnn`` to give, each run is
     its one ``SKIP`` line, exit code 0, and PyTorch and the helper layer were never asked for."""
@@ -2616,7 +2617,8 @@ for flags in ([], ["--draft-tokens", "5"]):
     print(program.main(flags), asked)
 """
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
-    assert (done.returncode, done.stdout) == (0, "[False, True, True] 0 True [] ['serving_options']\n0 ['cudnn']\n0 ['cudnn']\n"), done.stderr[-2000:]
+    loaded = "['run_options', 'run_report', 'serving_options']"  # beyond the standard library: the program's own modules and no other
+    assert (done.returncode, done.stdout) == (0, f"[False, True, True] 0 True [] {loaded}\n0 ['cudnn']\n0 ['cudnn']\n"), done.stderr[-2000:]
     skip = " SKIP needs nvidia-cudnn-frontend and PyTorch (No module named 'cudnn'): see samples/models/README.md"
     assert done.stderr.splitlines() == ["[00]" + skip, "[02]" + skip]
 

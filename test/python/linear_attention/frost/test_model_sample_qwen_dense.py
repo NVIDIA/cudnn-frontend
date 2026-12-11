@@ -137,7 +137,7 @@ def _loaded(monkeypatch):
     spec.loader.exec_module(module)
     yield module
     sys.path[:] = paths
-    for name in [n for n in sys.modules if n in ("model_samples", "serving_options") or n.startswith("model_samples.")]:
+    for name in [n for n in sys.modules if n in ("model_samples", "serving_options", "run_options", "run_report") or n.startswith("model_samples.")]:
         del sys.modules[name]
 
 

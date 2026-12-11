@@ -6,6 +6,11 @@ and a self-check against a plain-PyTorch reference. Start with [README.md](READM
 [../../AGENTS.md](../../AGENTS.md). Host tests in `test/python/misc/test_model_samples_*.py` hold sentences of this file
 verbatim: run them after editing it.
 
+The program is three files by role -- `run.py`, the entry point and the phases of a run; `run_options.py`, its flags, help
+text and refusals between flags; `run_report.py`, what a run prints and writes beside its phases -- and at module level each
+imports the standard library and the modules beside it, never `cudnn`, PyTorch or the helper layer (a host test loads the
+program in a fresh interpreter and holds it).
+
 ## The tripwire
 
 A model sample has no socket, no request queue and no admission of work while a step runs. The set of sequences is fixed
