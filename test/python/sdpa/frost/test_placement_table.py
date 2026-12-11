@@ -170,9 +170,9 @@ def test_cost_proxy_is_byte_bound_for_decode_and_flop_bound_for_prefill():
 
 
 @pytest.mark.L0
-def test_kv_tiles_counts_the_key_owner_grid():
-    """``kv_tiles`` is the key-owner backward's grid, b * h_kv * ceil(S_kv / 128): unchanged by the query heads sharing a KV head,
-    and one more tile per partial 128-key tile."""
+def test_kv_tiles_counts_logical_key_tiles():
+    """``kv_tiles`` counts logical key tiles, b * h_kv * ceil(S_kv / 128): unchanged by the query heads sharing a KV head, and one
+    more tile per partial 128-key tile."""
     f = lambda **o: _facts(**dict(dict(has_paged_kv=False, s_q=4096, s_kv=4096, d_qk=128, d_v=128, b=1, h_q=32, h_kv=2), **o))  # noqa: E731
     assert pt.log2_kv_tiles(f()) == pytest.approx(6.0)
     assert pt.log2_kv_tiles(f(h_q=16)) == pt.log2_kv_tiles(f())

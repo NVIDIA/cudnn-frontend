@@ -534,8 +534,9 @@ def log2_tiles(facts) -> float:
 
 
 def log2_kv_tiles(facts) -> float:
-    """log2 of a key-owner backward's grid, b * h_kv * ceil(s_kv / 128): one CTA per 128-key tile and KV head, which few KV heads
-    or short keys leave under one wave however many query heads share them (``tiles`` counts the query side)."""
+    """log2 of the logical key tiles a key-owner backward splits its work into, b * h_kv * ceil(s_kv / 128), however many query
+    heads share a KV head (``tiles`` counts the query side). Few KV heads or short keys leave the launch under one wave. The launch
+    is this count times a constant per head dim (two CTAs per tile at D256 on SM90), which a per-class threshold absorbs."""
     return math.log2(max(1, facts.b * facts.h_kv * -(-facts.s_kv // 128)))
 
 
