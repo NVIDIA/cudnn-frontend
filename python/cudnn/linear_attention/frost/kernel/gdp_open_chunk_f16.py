@@ -20,8 +20,8 @@ A sequence whose position, slot or token range is refused gets no tokens in any 
 stores the tokens behind the new last boundary in the slot, writes the header and fills the O rows of a refused sequence
 with NaN.  The fill kernel of ``gdp_step_f16.py`` then brings the heads' step regions to the header's position.
 
-A call of fewer sequences than the device has multiprocessors launches several thread blocks per sequence, which share
-its rows in stripes (``shares``).
+A call with at most half as many sequences as the device has multiprocessors launches several thread blocks per
+sequence, which share its rows in stripes (``shares``).
 
 Nothing here depends on the host knowing a position: the launches and their shapes follow from the operand shapes.
 """
