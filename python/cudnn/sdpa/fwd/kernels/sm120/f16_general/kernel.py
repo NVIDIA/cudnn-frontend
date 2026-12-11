@@ -109,6 +109,8 @@ TEMPLATE_NAME = _implementation_contract.TEMPLATE_NAME
 _dense_host = _prepared_host.host
 _paged_host = _prepared_host.paged_host
 _host_bias = _prepared_host.bias_host
+_dense_host_thd_split = _prepared_host.thd_split_host
+_paged_host_thd_split = _prepared_host.thd_split_paged_host
 _compile_prepared_host = _prepared_host.compile_host
 
 # The FROST loader injects one immutable specialization before executing this
@@ -118,8 +120,9 @@ _compile_prepared_host = _prepared_host.compile_host
 PREPARED_KV_TAIL_NATIVE = True
 
 PARAMS: TemplateParams = globals().get("FROST_TEMPLATE_PARAMS", TemplateParams())
-validate_params(PARAMS, allow_paged=True, allow_paged_thd=True)
+validate_params(PARAMS, allow_paged=True, allow_paged_thd=True, allow_thd_split=True)
 _host = _paged_host if PARAMS.page_size else _dense_host
+_host_thd_split = _paged_host_thd_split if PARAMS.page_size else _dense_host_thd_split
 
 STORAGE_DTYPE = {DTYPE_FP16: cutlass.Float16, DTYPE_BF16: cutlass.BFloat16}[PARAMS.dtype_qkv]
 KV_STORAGE_DTYPE = {DTYPE_E4M3: cutlass.Float8E4M3FN, DTYPE_E5M2: cutlass.Float8E5M2}.get(PARAMS.dtype_kv, STORAGE_DTYPE)
@@ -302,6 +305,7 @@ class SM120FusedMultiHeadAttentionForward:
         # KV split: SPLIT_KV CTAs per (q_tile, batch, head), each covering a
         # contiguous slice of that tile's KV-tile range.  1 = off (folds away).
         self.split_kv = split_kv
+        self.thd_split = thd_varlen and split_kv > 1
 
         # Warp roles
         if self.q_tile == 128:
@@ -1005,8 +1009,10 @@ class SM120FusedMultiHeadAttentionForward:
             if cutlass.const_expr(self.page_size == 0):
                 kv_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 1, batch_idx, k.stride[1], kv_row_base))
                 v_row_base = cutlass.Int32(thd_row_origin(thd_origins, thd_origin_specs, 2, batch_idx, v.stride[1], v_row_base))
-            o_row_base = thd_row_origin(thd_origins, thd_origin_specs, 3, batch_idx, o.stride[1], o_row_base)
-            if cutlass.const_expr(lse is not None and not self.thd_lse_padded):
+            # Split partials sit at the packed prefix; the combine places the final rows at their origins.
+            if cutlass.const_expr(not self.thd_split):
+                o_row_base = thd_row_origin(thd_origins, thd_origin_specs, 3, batch_idx, o.stride[1], o_row_base)
+            if cutlass.const_expr(lse is not None and not self.thd_lse_padded and not self.thd_split):
                 stats_stride = lse.stride[1] if cutlass.const_expr(self.thd_lse_head_major) else lse.stride[0]
                 stats_row_base = thd_row_origin(thd_origins, thd_origin_specs, 4, batch_idx, stats_stride, stats_row_base)
 
@@ -1028,6 +1034,9 @@ class SM120FusedMultiHeadAttentionForward:
             # sequence-local.
             q_head_off = q_row_base * q_seq_stride + q_head_base * q_head_stride
             o_head_off = o_row_base * o_seq_stride + q_head_base * o_head_stride
+            if cutlass.const_expr(self.thd_split):
+                # Compact [split, token, head, D] partials: the split is O's batch mode.
+                o_head_off += o_batch_idx * o_batch_stride
         else:
             q_head_off = batch_idx * q_batch_stride + q_head_base * q_head_stride
             o_head_off = o_batch_idx * o_batch_stride + q_head_base * o_head_stride
@@ -1413,7 +1422,9 @@ class SM120FusedMultiHeadAttentionForward:
                             if cutlass.const_expr(self.dead_rows):
                                 lse_row_live = lse_row_live and _lse_row_in_cta < self.live_rows
                             if lse_row_live:
-                                if cutlass.const_expr(self.thd_lse_padded):
+                                if cutlass.const_expr(self.thd_split):
+                                    lse_arr[o_batch_idx, _lse_head, stats_row_base + lse_q_idx] = lse_out
+                                elif cutlass.const_expr(self.thd_lse_padded):
                                     # per-batch padded Stats (B, H, s_max), no ragged offsets
                                     lse_arr[batch_idx, _lse_head, lse_q_idx] = lse_out
                                 elif cutlass.const_expr(self.thd_lse_head_major):
@@ -1613,11 +1624,19 @@ class SM120FusedMultiHeadAttentionForward:
             # grid: the barriers are armed once above, so each unit picks the
             # phase up where the previous one left it.
             _phase = cutlass.Int32(0)
-            while _uid < _live:
+            # A split claims (unit, split) pairs, unit-major, so the splits of one
+            # unit run side by side on the same Q rows.
+            _total = _live * cutlass.Int32(self.split_kv) if cutlass.const_expr(self.split_kv > 1) else _live
+            while _uid < _total:
+                _unit = _uid
+                _split = cutlass.Int32(0)
+                if cutlass.const_expr(self.split_kv > 1):
+                    _unit = _uid // cutlass.Int32(self.split_kv)
+                    _split = _uid - _unit * cutlass.Int32(self.split_kv)
                 _qt, _b, _h = thd_decode_unit_prefix(
                     _meta,
                     cutlass.Int32(_nb),
-                    _uid,
+                    _unit,
                     cutlass.Int32(q.shape[2] // self.qh_per_kh if self.pack_gqa else q.shape[2]),
                     cutlass.Int32(self.tile_tokens),
                     self.is_causal,
@@ -1642,8 +1661,8 @@ class SM120FusedMultiHeadAttentionForward:
                     lane,
                     warp,
                     _phase,
-                    cutlass.Int32(0),
-                    _b,
+                    _split,
+                    _split,
                     _qt,
                     _b,
                     _h,

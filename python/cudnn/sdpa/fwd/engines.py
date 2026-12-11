@@ -141,6 +141,7 @@ from .kernels.sm100.d256_f16_lookahead import batch_invariant as _sm100_bi_looka
 from .kernels.sm107.shared_f16_single_q import batch_invariant as _sm107_bi_owner
 from .kernels.sm120.f16_general import batch_invariant as _sm120_bi_owner
 from .kernels.sm100.d128_f16_multi_q import contract as _small_half_multi_q
+from .kernels.sm100.d128_f16_multi_q import batch_invariant as _sm100_bi_multi_q_owner
 from .kernels.sm100.d64_f16_quadrant import contract as _half_quadrant
 
 _SMALL_FP8_CONTRACTS = {module.NAME: module for module in (_small_fp8_multi_q, _small_fp8_dual_kv, _small_fp8_swap_ab)}
@@ -815,6 +816,13 @@ class Capabilities:
     # (d_qk, d_v) at which FP4_E2M1 K / V with E4M3 block scales (block_descale_k / _v) widen into the 16-bit MMA.
     # APPENDED after key_mask (append-only contract above).
     nvfp4_kv_d_shapes: frozenset[tuple[int, int]] = frozenset()
+    # The row folds the key mask over THD (ragged) queries too: the mask keeps its padded (B, 1, S_q, W) form while Q / O /
+    # Stats are packed. Callers probe it to route masked steps of mixed query lengths to THD. APPENDED after
+    # nvfp4_kv_d_shapes (append-only contract above).
+    key_mask_thd: bool = False
+    # The batch-invariant classes (SdpaGraphFacts.bi_class) a batch-invariant row computes. APPENDED after
+    # key_mask_thd (append-only contract above).
+    bi_classes: frozenset[str] = frozenset({"decode_optimized"})
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -1257,7 +1265,10 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
             # paged D128 THD leg instead owns bounded packed partial regions.
             return (
                 None
-                if _thd_decode_leg(capabilities, facts) or thd_split_domain(capabilities, facts) or sm90_paged_thd_domain(capabilities, facts)
+                if _thd_decode_leg(capabilities, facts)
+                or thd_split_domain(capabilities, facts)
+                or sm90_paged_thd_domain(capabilities, facts)
+                or sm120_thd_split_domain(capabilities, facts)
                 else "prepared THD overrides cannot use split-KV"
             )
         return None
@@ -1567,6 +1578,11 @@ def effective_tile_ns(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
     return capabilities.tile_ns
 
 
+def thd_stats_ragged(facts: "ga.SdpaGraphFacts") -> bool:
+    """No Stats output, or Stats in the packed ragged layout a THD split's combine writes (not padded per sequence)."""
+    return facts.stats_t is None or getattr(facts.stats_t, "ragged_offset", None) is not None
+
+
 def sm90_paged_thd_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
     """SM90 half THD queries over paged K/V (the three-WG body): PackGQA and the packed split apply."""
     return (
@@ -1574,7 +1590,21 @@ def sm90_paged_thd_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
         and facts.thd
         and facts.has_paged_kv
         and not (facts.is_fp8 or facts.is_mxfp8 or facts.has_epilogue_gate)
-        and (facts.stats_t is None or getattr(facts.stats_t, "ragged_offset", None) is not None)
+        and thd_stats_ragged(facts)
+    )
+
+
+def sm120_thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
+    """SM120 half THD queries over paged K/V on the general tile: compact per-token partials and the packed combine. The legacy
+    SM120 policy row (no implementation) delegates these shapes to the general tile, so it proposes the split too."""
+    return (
+        capabilities.sm_lo == 120
+        and capabilities.implementation in ("", _SM120_F16_GENERAL)
+        and (facts.d_qk, facts.d_v) in _SM120_HALF_EXACT_SHAPES - {_SM120_D256}
+        and facts.thd
+        and facts.has_paged_kv
+        and not (facts.is_fp8 or facts.is_mxfp8 or facts.has_epilogue_gate)
+        and thd_stats_ragged(facts)
     )
 
 
@@ -1582,6 +1612,8 @@ def packed_thd_split(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kno
     """Whether these knobs split a THD graph through the prepared packed split host (``_thd_split_host``)."""
     if capabilities.sm_lo == 90:
         return knobs.cga in (None, 1) and (knobs.split_kv or 1) > 1 and sm90_paged_thd_domain(capabilities, facts)
+    if capabilities.sm_lo == 120:
+        return (knobs.split_kv or 1) > 1 and not sm120_decode_tile(capabilities, knobs.tile_m) and sm120_thd_split_domain(capabilities, facts)
     split_cga = knobs.cga if knobs.cga is not None else (1 if (facts.d_qk, facts.d_v) == (64, 64) else 2)
     return (
         split_cga == (2 if (facts.d_qk, facts.d_v) in ((256, 256), SM100_NATIVE_D576_SHAPE) else 1)
@@ -2846,6 +2878,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             if facts.batch_invariant
             else "a batch-invariant row serves only graphs that request the BATCH_INVARIANT numerical note"
         )
+    if facts.batch_invariant and facts.bi_class not in capabilities.bi_classes:
+        return f"computes the batch-invariant class {'/'.join(sorted(capabilities.bi_classes))}, not {facts.bi_class}"
     for owner in (
         _sm90_d64_owner,
         _sm90_three_wg_owner,
@@ -2856,6 +2890,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         _sm100_bi_quad_owner,
         _sm100_bi_swap_owner,
         _sm100_bi_lookahead_owner,
+        _sm100_bi_multi_q_owner,
         _sm107_bi_owner,
         _sm120_bi_owner,
     ):
@@ -3110,6 +3145,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         (facts.has_kv_mask, capabilities.kv_mask, "kv_mask"),
         (_has_kv_descale(facts), ("token_head" if facts.kv_descale_token_head else "tensor") in capabilities.kv_descales, "descale_k / descale_v"),
         (facts.has_key_mask, capabilities.key_mask, "key_mask"),
+        (facts.has_key_mask and facts.thd, capabilities.key_mask_thd, "key_mask over THD (ragged) queries"),
         (facts.has_score_max, capabilities.score_max, "score_max output"),
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp output"),
         (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
@@ -3239,8 +3275,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 and (knobs.split_kv or 1) > 1
                 and knobs.tile_m not in (16, 32)
                 and _selected_d_shape(capabilities, facts, knobs) not in WIDE_F16_FLAVORS
+                and not packed_thd_split(capabilities, facts, knobs)
             ):
-                return "SM120 paged KV split requires a decode tile (tile_m=16 or 32) or a D512/D576 tile"
+                return "SM120 paged KV split requires a decode tile (tile_m=16 or 32), a D512/D576 tile, or THD queries on the general tile"
             # The D256 template pages through TMA boxes, which cannot widen FP8 pages.
             if (
                 knobs is not None
@@ -3728,9 +3765,11 @@ def _sm100_d192_half_specs():
         thd_pack_gqa_d_shapes=bi_shapes,
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
-        key_mask=True,  # dense or padded queries; _sm100_bi_owner.mismatch declines THD
+        key_mask=True,
+        key_mask_thd=True,
         # D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
         small_pages=frozenset({1, 2, 4}),
+        bi_classes=frozenset({"decode_optimized", "prefill_optimized"}),
     )
     bi_spec = EngineSpec(
         _sm100_bi_owner.NAME,
@@ -3755,6 +3794,8 @@ def _sm100_d192_half_specs():
         thd=False,
         thd_padded_stats=False,
         thd_pack_gqa_d_shapes=frozenset(),
+        key_mask_thd=False,
+        bi_classes=frozenset({"decode_optimized"}),
     )
     bi_quad_spec = EngineSpec(
         _sm100_bi_quad_owner.NAME,
@@ -3804,6 +3845,32 @@ def _sm100_small_half_specs():
         cgas_by_d_shape=(),
         tile_ns_by_d_shape=(),
     )
+    # The batch-invariant class's D128 prefill placement on this body: dense, padded, THD or paged queries over half K/V,
+    # fused only; _sm100_bi_multi_q_owner.mismatch holds the rest.
+    d128 = frozenset({(128, 128)})
+    bi_multi_q = replace(
+        multi_q,
+        implementation=_sm100_bi_multi_q_owner.NAME,
+        d_shapes=d128,
+        d_pad_multiple=0,
+        dynamic_scale=frozenset(),  # the class needs a positive scale, known at build
+        zero_scale=False,
+        split_kv_supported=False,
+        split_d_shapes=frozenset(),
+        dense_only_d_shapes=frozenset(),
+        mixed_fp8_kv_d_shapes=frozenset(),
+        nvfp4_kv_d_shapes=frozenset(),
+        kv_descales=frozenset(),
+        bias=False,
+        kv_mask=False,
+        score_max=False,
+        score_sum_exp=False,
+        cgas=frozenset({1, 2}),
+        cgas_by_d_shape=(),
+        tile_ns_by_d_shape=(),
+        batch_invariant=True,
+        bi_classes=frozenset({"decode_optimized", "prefill_optimized"}),
+    )
     return (
         EngineSpec(
             multi_q.implementation,
@@ -3818,6 +3885,12 @@ def _sm100_small_half_specs():
             packed_hn_stats_override=multi_q_host.PACKED_HN_STATS_OVERRIDE,
         ),
         EngineSpec(quadrant.implementation, quadrant, partial(lower_quadrant, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs)),
+        EngineSpec(
+            _sm100_bi_multi_q_owner.NAME,
+            bi_multi_q,
+            partial(_sm100_bi_multi_q_owner.lower, lower_impl=lower_dsl_prefill, knob_type=SdpaFwdKnobs),
+            packed_hn_stats_override=multi_q_host.PACKED_HN_STATS_OVERRIDE,
+        ),
     )
 
 
