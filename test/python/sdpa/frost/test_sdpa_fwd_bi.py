@@ -44,13 +44,14 @@ QUAD = "sdpa_fwd_sm100_bi_quad"
 # Its D128 prefill placement on the 2-Q body.
 MULTI_Q = "sdpa_fwd_sm100_bi_multi_q"
 # Head dims whose class takes FP8 K/V (widened exactly into the half KV ring; the caller folds the scales).
-FP8_KV_DIMS = {90: (64, 128), 100: (64, 128), 103: (64, 128), 107: (64, 128)}.get(_SM, ())
+# SM100 / SM103 also take per-tensor FP8 K/V at D256 (the lookahead placement).
+FP8_KV_DIMS = {90: (64, 128), 100: (64, 128, 256), 103: (64, 128, 256), 107: (64, 128)}.get(_SM, ())
 # NVFP4 K/V and per-(token, KV head) FP8 scales: the SM100 / SM103 class only (the Rubin row takes per-tensor FP8).
-LOW_BIT_EXT_DIMS = FP8_KV_DIMS if _SM in (100, 103) else ()
+LOW_BIT_EXT_DIMS = (64, 128) if _SM in (100, 103) else ()
 # Per-(token, KV head) FP8 scales in the class: SM90 / SM100 / SM103.
-TH_KV_DIMS = FP8_KV_DIMS if _SM in (90, 100, 103) else ()
+TH_KV_DIMS = (64, 128) if _SM in (90, 100, 103) else ()
 # NVFP4 K/V in the class: SM90 / SM100 / SM103.
-NVFP4_KV_DIMS = FP8_KV_DIMS if _SM in (90, 100, 103) else ()
+NVFP4_KV_DIMS = (64, 128) if _SM in (90, 100, 103) else ()
 # Low-bit K/V without the note runs on the SM100 / SM103 single-Q row; SM107 has no non-invariant low-bit provider here.
 NON_BI_LOW_BIT = _SM in (100, 103)
 H_Q, H_KV = 8, 2
@@ -1297,9 +1298,11 @@ def test_unserved_request_raises_instead_of_falling_back(when):
 @pytest.mark.skipif(_SM not in (100, 103, 107), reason="the SM100 class's admission, on SM100 / SM103 and the Rubin row")
 @pytest.mark.parametrize("case", ["d96", "fp8_kv_d256", "runtime_scale_d256", "bias"])
 def test_note_declines_what_the_class_does_not_serve(case):
-    """The class serves exact head dims with a positive build-time scale and no bias, and FP8 K/V only on the single-Q
-    body's D64 / D128: a D96 graph, BF16 Q over FP8 K/V at D256, a runtime (pass-by-value) attn_scale, whose sign is
-    unknown at build, and an additive bias get no plan from the note."""
+    """The class serves exact head dims with a positive build-time scale and no bias, and on the Rubin row FP8 K/V only
+    at D64 / D128: a D96 graph, BF16 Q over FP8 K/V at D256 (Rubin), a runtime (pass-by-value) attn_scale, whose sign
+    is unknown at build, and an additive bias get no plan from the note."""
+    if case == "fp8_kv_d256" and 256 in FP8_KV_DIMS:
+        pytest.skip("SM100 / SM103 serve FP8 K/V at D256")
     d = {"d96": 96, "bias": 128}.get(case, 256)
     io, kv = cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3 if case.startswith("fp8_kv") else cudnn.data_type.BFLOAT16
     g = _graph(torch.bfloat16)
@@ -1869,6 +1872,36 @@ def test_fp8_kv_descales_phases_plans_and_rebind(kv_dtype):
         buf.fill_(value)
     for plan in run.plans:
         _assert_rows_equal(fresh, run.launch(plan), f"rebound, plan {run.g.get_plan_name_at_index(plan)}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(256 not in FP8_KV_DIMS, reason="the class takes FP8 K/V at D256 on SM100 / SM103")
+@pytest.mark.parametrize("dtype, kv_dtype", [(torch.bfloat16, torch.float8_e4m3fn), (torch.float16, torch.float8_e5m2)], ids=["bf16-e4m3", "fp16-e5m2"])
+def test_fp8_kv_d256_phases_plans_and_descales(dtype, kv_dtype):
+    """FP8 K/V at D256 (the lookahead placement): every phase stores the reference layout's rows and stays within
+    tolerance of FP64; every offered plan, a repeat and every plan with descales store the descaled reference rows."""
+    d = 256
+    _check_phases(dtype, d, kv_dtype=kv_dtype)
+    reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype)
+    base = _layout()(reqs, _full(reqs), d, dtype)
+    reference = base.launch()
+    for plan in base.plans:
+        _assert_rows_equal(reference, base.launch(plan), f"plan {base.g.get_plan_name_at_index(plan)}")
+    _assert_rows_equal(reference, base.launch(), "repeat")
+    dk, dv = _DESCALE
+    scaled = _layout()(reqs, _full(reqs), d, dtype, descale=_DESCALE).launch()
+    exact = _reference(_scaled(reqs, dk, dv), d)
+    worst_o = _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in scaled.items()) / dv
+    worst_lse = _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in scaled.items())
+    assert worst_o < (2e-2 if dtype == torch.bfloat16 else 4e-3) and worst_lse < 1e-4, (worst_o, worst_lse)
+    n = reqs[0][0].shape[0]
+    decode = [(0, p, p + 1) for p in (511, 512, n - 1)] + [(1, 516, 517)]
+    for label, run in (
+        ("dense prefill over paged K/V", _dense(reqs, _full(reqs)[::-1], d, dtype, page=16, descale=_DESCALE)),
+        ("decode over paged K/V", _dense(reqs, decode, d, dtype, page=64, descale=_DESCALE)),
+    ):
+        for plan in run.plans:
+            _assert_rows_equal(scaled, run.launch(plan), f"{label}, plan {run.g.get_plan_name_at_index(plan)}")
 
 
 @pytest.mark.L0
