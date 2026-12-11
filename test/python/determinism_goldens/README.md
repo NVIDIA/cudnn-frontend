@@ -992,6 +992,27 @@ row at the largest M. No goldens changed. SM107 remains unverified for this path
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 -q -rs gemm/batch_invariant/
 ```
 
+### SM90 BF16 batch-invariant matmul (2026-12-10 PT)
+
+`batch_invariant_gemm` runs the BF16 class on SM90 with a wgmma body: the chunk count comes from the weight shape,
+K16 steps run in order within a chunk, and the chunks are added in order through scratch. On an H100 SXM (132 SMs,
+700 W) with cuDNN 9.29.0, CuTe DSL 4.8.0 and PyTorch 2.14.1+cu130, the batch-invariant suite reported **23 passed,
+74 skipped**. The skips are the quantized formats and the SM100 fold and placement tests, which do not run on SM90,
+FlashInfer not installed, and the two goldens before they were recorded. The BF16 tests passed. They cover replay
+under concurrent work, the FP64 reference, the BF16 output equal to the rounded FP32 output, and the FP32 router
+logits at 64, 128 and 256 experts. They also cover token ranges and batch removal, insertion and reorder across
+batch sizes that change the token tile, partial weight-row tiles, and CUDA-graph replay on fresh inputs. On exact
+dyadic inputs, the recorded H100 goldens hold the same output bytes as the SM100 goldens. With general inputs, SM90
+bits are not specified to match SM100. H200 is unverified.
+
+Outside the suite, a tile sweep timed 12 tile shapes (64 or 128 weight rows by 8 to 256 tokens) at M = 1 to 16384
+for 14 weight shapes. Every tile that compiled gave the same bytes, and each row matched the same row at the largest
+M. The 8-token tiles do not compile.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -n0 -q -rs gemm/batch_invariant/
+```
+
 ### BF16 batch-invariant matmul, FP32 output (2026-12-08 PT)
 
 The FP32 output of `batch_invariant_gemm` stores the FP32 sum that the BF16 output
