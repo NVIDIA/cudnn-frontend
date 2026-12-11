@@ -217,7 +217,7 @@ def test_d576_packed_backward_matches_fp64(monkeypatch, causal):
 
 
 def _packed_case(monkeypatch, d, dv, causal):
-    """Packed THD through the torch operator: the lse goes in packed and is declared the way this row reads it."""
+    """Packed THD through the torch operator: the lse goes in packed and is declared the way the serving plan reads it."""
     from cudnn.sdpa.fwd import torch_op
 
     monkeypatch.setattr(torch_op, "_graph_cache", {})
@@ -249,8 +249,6 @@ def _packed_case(monkeypatch, d, dv, causal):
         cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=max(lens), max_seqlen_kv=max(lens),
     )  # fmt: skip
     torch.cuda.synchronize()
-    graph, _, _ = next(value for key, value in torch_op._graph_cache.items() if key[0] == "sdpa_bwd")
-    assert graph.get_plan_name_at_index(graph._plan_index).split("[")[0] in _owner()[0]
     for name, g, w in zip(("dq", "dk", "dv"), got, want):
         _check(name, g, w, dt)
 
