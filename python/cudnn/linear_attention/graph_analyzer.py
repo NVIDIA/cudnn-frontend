@@ -189,6 +189,7 @@ class LaGraphFacts:
     checkpoint_every_n_tokens: int = 0
     checkpoint_after_block: bool = False  # rows hold the state after each block (aligned end included) instead of before it
     batch_invariant: bool = False
+    call_invariant: bool = False  # a token's bytes do not depend on the call around it (GDP sets it)
     overwrite_initial_state: bool = False
     num_householder: int = 1
 
@@ -548,6 +549,7 @@ def analyze(graph: "cudnn.pygraph") -> Optional[LaGraphFacts]:
         checkpoint_every_n_tokens=checkpoint,
         checkpoint_after_block=checkpoint_after_block,
         batch_invariant=batch_invariant,
+        call_invariant=bool(params.get("call_invariant", False)),
         overwrite_initial_state=overwrite_initial_state,
         num_householder=num_householder,
         has_d="d" in ins,

@@ -298,3 +298,21 @@ def test_gdp_qk_l2norm_eps_is_part_of_the_recorded_call(monkeypatch):
             assert_bitwise([run(qk_l2norm_eps=eps)[0]], [want[eps]])
     assert len(gdp.run_gdp_fwd.recordings) == len(epsilons)
     gdp.run_gdp_fwd.recordings.clear()
+
+
+def test_gdp_call_invariant_is_part_of_the_recorded_call(monkeypatch):
+    """GDP's ``call_invariant`` is part of the call the launcher records: the two forms are two recordings, and the
+    replay of each matches the op's Python in that form."""
+    case = make_case("gdp", torch.bfloat16, T=2048, H=8, V=64)
+    run = functools.partial(op("gdp"), *op_args(case), batch_invariant=True)
+    forms = (False, True)
+    with monkeypatch.context() as python_only:
+        python_only.setattr(cpp_launcher, "HOT_CALLS", 1 << 30)  # nothing recorded and nothing hot: the op's Python
+        want = {form: run(call_invariant=form)[0] for form in forms}
+    assert not torch.equal(want[False], want[True])
+    gdp.run_gdp_fwd.recordings.clear()
+    for _ in range(4):
+        for form in forms:
+            assert_bitwise([run(call_invariant=form)[0]], [want[form]])
+    assert len(gdp.run_gdp_fwd.recordings) == len(forms)
+    gdp.run_gdp_fwd.recordings.clear()

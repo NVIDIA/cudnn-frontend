@@ -4444,6 +4444,151 @@ def test_gdp_qk_l2norm_eps_change_compiles_nothing(backend):
     assert not torch.equal(o_other, o) and not torch.equal(grads_other["q"], grads["q"])
 
 
+# ---------------------------------------------------------------------------
+# GDP call_invariant (the gdp_step_frost engine)
+# ---------------------------------------------------------------------------
+
+STEP_PLAN = "gdp_step_frost"
+FROST_DECLINES_STEP = "GdpFrostEngine: call_invariant is served by gdp_step_frost"
+# name: (make_case layout, op options, the decline of gdp_step_frost)
+STEP_DECLINES = {
+    "no-batch-invariant": ({}, dict(batch_invariant=False), "call_invariant requires batch_invariant"),
+    "k64": (dict(K=64), {}, "call_invariant requires q/k head dim"),
+    "v128": (dict(V=128), {}, "call_invariant requires v head dim"),
+    "two-steps": (dict(n=2), {}, "call_invariant requires num_householder"),
+    "checkpoints": ({}, dict(checkpoint_every_n_tokens=64), "call_invariant cannot combine with checkpoint_every_n_tokens"),
+    "output-context": ({}, dict(output_context=True), "call_invariant cannot combine with context-parallel"),
+    "preceding-summaries": ({}, dict(preceding=True), "call_invariant cannot combine with context-parallel"),
+    "long-call": (dict(T=8193), {}, "call_invariant serves at most"),
+}
+
+
+def step_case(**layout):
+    """A GDP case in the ``call_invariant`` domain: three steps, K = 128, V = 64."""
+    return make_case("gdp", torch.bfloat16, **{"K": 128, "V": 64, **layout})
+
+
+def step_fwd(case, initial_state=None, **kw):
+    """``(o, final_state)`` of the GDP forward under ``batch_invariant``; ``kw`` adds ``call_invariant`` and a plan."""
+    kw = {"batch_invariant": True, "output_final_state": True, **kw}
+    return op("gdp")(*op_args(case), initial_state=initial_state, **kw)[:2]
+
+
+def gdp_forward_engines():
+    """The engines of the forward plans the GDP op holds."""
+    from cudnn.linear_attention.ops import gdp
+
+    return sorted(graph.selected_engine.name for graph, _ in gdp.fprop_cache.values())
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_call_invariant_selects_the_step_engine(backend):
+    """``call_invariant`` routes the forward to ``gdp_step_frost``, pinned or not, and without it ``gdp_frost`` serves the
+    graph and ``gdp_step_frost`` is not offered.  Both forms run in one process: their bytes differ, both match the
+    reference, and the default's bytes after a ``call_invariant`` run are the ones before it."""
+    case = step_case(seq_lens=[17, 400])
+    state = random_state(case)
+    default = step_fwd(case, state)
+    assert gdp_forward_engines() == ["gdp_frost"]
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="no gdp_step_frost plan"):
+        step_fwd(case, state, plan_name=STEP_PLAN)
+    clear_caches()
+    flagged = step_fwd(case, state, call_invariant=True)
+    assert gdp_forward_engines() == [STEP_PLAN]
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="no gdp_frost plan"):
+        step_fwd(case, state, call_invariant=True, plan_name="gdp_frost")
+    clear_caches()
+    pinned = step_fwd(case, state, call_invariant=True, plan_name=STEP_PLAN)
+    again = step_fwd(case, state)
+    want = reference(case, initial_state=state)
+    for i, (name, tol) in enumerate((("o", FWD_TOL), ("final_state", STATE_TOL))):
+        assert_bitwise(f"pinned call_invariant {name}", pinned[i], flagged[i])
+        assert_bitwise(f"default {name} after a call_invariant run", again[i], default[i])
+        assert not torch.equal(bits(flagged[i]), bits(default[i])), f"call_invariant {name} equals the default's"
+        assert_rms_close(f"call_invariant {name}", flagged[i], want[i], tol[case.dtype])
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+@pytest.mark.parametrize("name", STEP_DECLINES)
+def test_gdp_call_invariant_declines_by_name(backend, name):
+    """A ``call_invariant`` graph outside what ``gdp_step_frost`` computes is declined by both GDP engines, each by name,
+    instead of running the default arithmetic."""
+    layout, options, reason = STEP_DECLINES[name]
+    case = step_case(**{"T": 128, **layout})
+    options = dict(options)
+    if options.pop("preceding", False):
+        options["preceding_state_update"] = torch.zeros(1, case.HO, case.V, case.K, device="cuda")
+        options["preceding_transition"] = torch.zeros(1, case.HO, case.K, case.K, device="cuda")
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError) as declined:
+        step_fwd(case, call_invariant=True, **options)
+    assert f"GdpStepFrostEngine: {reason}" in str(declined.value)
+    assert FROST_DECLINES_STEP in str(declined.value)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_step_engine_declines_a_graph_without_the_keyword(backend):
+    """``gdp_step_frost`` serves ``call_invariant`` only: a graph without it that ``gdp_frost`` declines has no plan."""
+    case = step_case(T=128, K=32)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: serves call_invariant=True only"):
+        step_fwd(case)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_call_invariant_backward_is_declined(backend):
+    """No engine serves the backward of a ``call_invariant`` forward: autograd raises their declines instead of running
+    the default backward on other bytes."""
+    case = step_case(T=128)
+    leaves = [t.requires_grad_(True) for t in thd_tensors(case)]
+    out = op("gdp")(*leaves, *op_tail(case), batch_invariant=True, call_invariant=True)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: forward only") as declined:
+        torch.autograd.grad(out[0], leaves, torch.randn_like(out[0]))
+    assert FROST_DECLINES_STEP in str(declined.value)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_call_invariant_state_pool_matches_functional(backend):
+    """The in-place form over a ``state_indices`` pool returns the functional form's bytes under ``call_invariant``."""
+    case = step_case(seq_lens=[17, 192, 65])
+    state = random_state(case)
+    o, final_state = step_fwd(case, state, call_invariant=True)
+    indices = torch.tensor([3, 0, 4], dtype=torch.int32, device="cuda")
+    pool = torch.zeros(5, case.HO, case.V, case.K, device="cuda")
+    pool[indices.long()] = state
+    o_pool, _ = step_fwd(case, pool, call_invariant=True, state_indices=indices)
+    assert gdp_forward_engines() == [STEP_PLAN, STEP_PLAN]
+    assert_bitwise("pool o", o_pool, o)
+    assert_bitwise("pool rows", pool[indices.long()], final_state)
+
+
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_call_invariant_is_a_compile_key(backend, monkeypatch):
+    """``call_invariant`` is a plan fact in the forward's compile key: the two forms compile under two cache keys, and a
+    second plan of either form compiles nothing."""
+    from cudnn.frost import compiled_cache
+    from cudnn.linear_attention.frost.kernel import gdn_warmup_forward_f16 as warmup
+
+    keys = []
+    compile_cached = warmup.compile_cached
+
+    def recording_compile(*args, **kwargs):
+        keys.append(kwargs["cache_key"])
+        return compile_cached(*args, **kwargs)
+
+    monkeypatch.setattr(warmup, "compile_cached", recording_compile)
+    monkeypatch.setattr(warmup, "warmup_forward_cache", {})
+    case = step_case(T=128)
+    state = random_state(case)
+    step_fwd(case, state)
+    default_keys = list(keys)
+    del keys[:]
+    step_fwd(case, state, call_invariant=True)
+    assert default_keys and keys and set(keys).isdisjoint(default_keys)
+    clear_caches()
+    with compiled_cache.refuse_compiles():
+        step_fwd(case, state)
+        step_fwd(case, state, call_invariant=True)
+
+
 def token_major_views(case, pad=24):
     """The case's expanded k / v / beta as the per-token column slices of a joint projection buffer: ``[T, pad | n*HV*V |
     n*HK*K | H*K | pad]`` viewed ``[T, n, HV, V]`` / ``[T, n, HK, K]`` with the joint token stride, beta from a ``[T, pad |

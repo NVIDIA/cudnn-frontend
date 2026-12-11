@@ -240,6 +240,9 @@ class CompiledGdn:
         self.chain_buffer_names = CHAIN_FORWARD_BUFFERS
         self.stream_type = CUstream
         self.plan_name = "GdpFrostEngine (GDP)" if node.node_type.name == "GDP" else "GdnFrostEngine (GDN)"
+        self.call_invariant = bool(node.params.get("call_invariant", False))
+        if self.call_invariant:
+            self.plan_name = "GdpStepFrostEngine (GDP)"
         self.device = current_device()
         self.num_householder = int(node.params.get("num_householder", 1) or 1)
         self.expand_num = self.num_householder
@@ -340,6 +343,8 @@ class CompiledGdn:
                 self.tail = None
         # The levelled table (level_plan_refusal); everything else keeps the plan above.  A measured cell's levelled table
         # runs the whole batch: it ranks above the tail, which is dropped there.
+        if self.call_invariant and (self.chain or self.dv_split or self.split or self.tail is not None or self.ragged_pieces):
+            raise ValueError(f"{self.plan_name}: call_invariant runs one uncut item per sequence and head (batch_invariant, no chain of pieces)")
         self.level_group = HO // HK if HK and HO % HK == 0 else 1
         self.level_refusal = level_plan_refusal(
             kernel_module,
@@ -819,6 +824,7 @@ class CompiledGdn:
                 stream=stream,
                 level_plan=level_plan,
                 level_group=self.level_group,
+                call_invariant_rows=self.call_invariant,
             )
             if level_plan == self.level_plan:
                 self.warmup_launch = launch

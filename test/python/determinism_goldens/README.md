@@ -4,6 +4,26 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### GDP `call_invariant` forward (2026-12-11)
+
+`linear_attention/frost/test_gdp_determinism.py` gains eleven fprop cases on `gated_delta_product(..., call_invariant=True)`,
+pinned to `gdp_step_frost` (BF16, two heads unless listed, K=128, V=64, three Householder steps, nonzero FP32 initial state,
+`batch_invariant=True`): `test_call_invariant_fprop` (lengths 65, 17, 3, 192, 22; reference, four executions, each sequence
+alone, the reversed batch, a duplicated first sequence), `test_call_invariant_many_work_items_fprop` (four sequences, more
+(sequence, head) items than SMs, eight executions) and `test_call_invariant_prefix` (the first 1, 21, 22, 63, 64, 65, 128,
+187 and 192 tokens of a 400-token sequence, run alone, against those rows of the whole call after four executions of it).
+No golden is recorded for this form.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B300 (SM103) | cuDNN 9.26.0.51, Torch 2.17.0.dev20261208+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 45 passed, 2 skipped (the eleven cases above passed) |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py -k call_invariant` | 11 passed |
+
+Both runs loaded this change's Python sources over the compiled 1.34.0 package, with `CUDNN_DETERMINISM_GOLDENS` unset.
+Not covered: the backward (unsupported: every engine declines the backward of a `call_invariant` forward), FP16, SM107.
+The prefix cases also hold without `call_invariant` on these inputs, so they do not separate the two forms; the bytes of
+the two forms differ (`test_gdp_call_invariant_selects_the_step_engine` in `linear_attention/test_la.py`).
+
 ### SM120 THD-Q paged-KV half forward, packed GQA (2026-12-09 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_packed_determinism` runs the same harness with the
@@ -6033,7 +6053,7 @@ saved baseline. The new head-layout, GDP step-count, isolated-loss, and QSA
 mask-replay cases also check an independent reference. A reference pass alone
 does not establish bitwise determinism.
 
-### Linear attention: 28 cases per family, plus eight GDP cases
+### Linear attention: 28 cases per family, plus nineteen GDP cases
 
 The shared implementation is `linear_attention/determinism.py`. Each FROST
 wrapper pins one operation. Except where listed, inputs use BF16, two Q/K/V
@@ -6052,6 +6072,7 @@ heads, K=V=64, and a nonzero FP32 initial state.
 | `test_gradient_source` | L0 | bprop with output loss only or final-state loss only | 2 |
 | GDP `test_householder_steps` | L0 | fprop/bprop × 1/2 steps; the other GDP tests use 3 steps | +4 for GDP |
 | GDP `test_qk_l2norm` | L0 | fprop/bprop × the fused q/k normalization at the default epsilon and at `qk_l2norm_eps=1e-10`; lengths 65, 17, 3; rows scaled around both epsilons; reference, four executions, partitions | +4 for GDP |
+| GDP `test_call_invariant_fprop`, `test_call_invariant_many_work_items_fprop`, `test_call_invariant_prefix` | L0 | fprop with `call_invariant=True` on `gdp_step_frost`, K=128, V=64; reference, replay, partitions, more work items than SMs, nine prefixes of a 400-token sequence | +11 for GDP |
 
 The three head layouts are `(Q/K heads, V heads, K dimension, V dimension)`:
 `(1, 4, 64, 128)`, `(4, 1, 128, 64)`, and `(2, 2, 128, 128)`.

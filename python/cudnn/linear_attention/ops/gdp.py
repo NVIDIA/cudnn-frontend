@@ -6,7 +6,8 @@ PyTorch custom operator for Gated DeltaProduct (GDP) linear attention: ``num_hou
 per token with one scalar decay per token, run as the GDN recurrence on an expanded sub-token timeline (gate on sub-token
 0, readout on sub-token ``n - 1``).  k/v/beta arrive expanded at ``total_tokens * n`` rows or token-major
 (``[total_tokens, n, ...]`` with any token stride, a joint projection's column slices as they are); q/g and O/dQ/dG live at
-real tokens.  A thin adapter over cached single-node ``GDP`` / ``GDP_BWD`` pygraphs served by ``GdpFrostEngine``.
+real tokens.  A thin adapter over cached single-node ``GDP`` / ``GDP_BWD`` pygraphs served by ``GdpFrostEngine``
+(``GdpStepFrostEngine`` under ``call_invariant``).
 """
 
 import math
@@ -99,6 +100,7 @@ def make_fprop_cache_key(
     checkpoint_after_block=False,
     state_indices_dtype=None,
     qk_l2norm_eps=DEFAULT_QK_L2NORM_EPS,
+    call_invariant=False,
 ):
     return (
         "gdp_fprop",
@@ -138,6 +140,7 @@ def make_fprop_cache_key(
         bool(checkpoint_after_block),
         state_indices_dtype,
         float(qk_l2norm_eps),
+        bool(call_invariant),
     )
 
 
@@ -177,6 +180,7 @@ def make_bprop_cache_key(
     composed_rows=None,
     checkpoint_after_block=False,
     qk_l2norm_eps=DEFAULT_QK_L2NORM_EPS,
+    call_invariant=False,
 ):
     return (
         "gdp_bprop",
@@ -215,6 +219,7 @@ def make_bprop_cache_key(
         composed_rows,
         bool(checkpoint_after_block),
         float(qk_l2norm_eps),
+        bool(call_invariant),
     )
 
 
@@ -292,6 +297,7 @@ def build_fprop_graph(
     checkpoint_after_block=False,
     output_context=False,
     qk_l2norm_eps=DEFAULT_QK_L2NORM_EPS,
+    call_invariant=False,
 ):
     graph = cudnn.pygraph()
     HO = max(H, HV)
@@ -348,6 +354,7 @@ def build_fprop_graph(
         checkpoint_after_block=checkpoint_after_block or None,
         output_context=output_context or None,
         qk_l2norm_eps=None if qk_l2norm_eps == DEFAULT_QK_L2NORM_EPS else float(qk_l2norm_eps),
+        call_invariant=call_invariant or None,
         name="gdp",
     )
     if state_checkpoints_t is not None:
@@ -409,6 +416,7 @@ def run_gdp_fwd(
     checkpoint_after_block: bool = False,
     output_context: bool = False,
     qk_l2norm_eps: Optional[float] = None,
+    call_invariant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal GDP forward over a cached single-node GDP pygraph in THD layout.
 
@@ -427,6 +435,7 @@ def run_gdp_fwd(
     uint8 context this forward leaves for the backward of the same tokens (zero-size without it, or when the plan keeps
     nothing).  ``qk_l2norm_eps`` is the additive epsilon of the q/k normalization (``None``: the default ``1e-6``); the
     rows a ``context`` already holds were normalized by the summary that wrote it, at the summary's epsilon.
+    ``call_invariant`` selects the ``gdp_step_frost`` forward (:func:`gated_delta_product`).
     """
     total, H, K = q.shape
     n = int(num_householder)
@@ -572,6 +581,7 @@ def run_gdp_fwd(
         checkpoint_after_block=bool(checkpoint_after_block),
         state_indices_dtype=state_indices.dtype if state_indices is not None else None,
         qk_l2norm_eps=eps,
+        call_invariant=bool(call_invariant),
     ) + (family_slots(k, n, 3), family_slots(v, n, 3), family_slots(beta, n, 2), has_context, bool(output_context))
     if cache_key not in fprop_cache:
         fprop_cache[cache_key] = build_fprop_graph(
@@ -611,6 +621,7 @@ def run_gdp_fwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             output_context=bool(output_context),
             qk_l2norm_eps=eps,
+            call_invariant=bool(call_invariant),
         )
         select_plan(fprop_cache[cache_key][0], plan_name)
 
@@ -687,6 +698,7 @@ def gdp_fwd(
     checkpoint_after_block: bool = False,
     output_context: bool = False,
     qk_l2norm_eps: Optional[float] = None,
+    call_invariant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Functional GDP forward: :func:`run_gdp_fwd` with fresh outputs; the autograd formula registers below."""
     return run_gdp_fwd(
@@ -717,6 +729,7 @@ def gdp_fwd(
         checkpoint_after_block=checkpoint_after_block,
         output_context=output_context,
         qk_l2norm_eps=qk_l2norm_eps,
+        call_invariant=call_invariant,
     )
 
 
@@ -747,6 +760,7 @@ def gdp_fwd_overwrite_state(
     context: Optional[torch.Tensor] = None,
     checkpoint_after_block: bool = False,
     qk_l2norm_eps: Optional[float] = None,
+    call_invariant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """GDP forward whose final state overwrites ``initial_state``, the rows ``state_indices`` names when that int32 or int64 ``[N]``
     table addresses a state pool.  The engine runs the chain or the uncut schedule and
@@ -779,6 +793,7 @@ def gdp_fwd_overwrite_state(
         context=context,
         checkpoint_after_block=checkpoint_after_block,
         qk_l2norm_eps=qk_l2norm_eps,
+        call_invariant=call_invariant,
     )
     return o, state_checkpoints
 
@@ -812,6 +827,7 @@ def gdp_fwd_fake(
     checkpoint_after_block=False,
     output_context=False,
     qk_l2norm_eps=None,
+    call_invariant=False,
 ):
     total, H, K = q.shape
     HK = k.shape[-2]
@@ -882,6 +898,7 @@ def gdp_fwd_overwrite_state_fake(
     context=None,
     checkpoint_after_block=False,
     qk_l2norm_eps=None,
+    call_invariant=False,
 ):
     o, _, state_checkpoints, _, _ = gdp_fwd_fake(
         q=q,
@@ -953,6 +970,7 @@ def build_bprop_graph(
     checkpoint_after_block=False,
     context_from_forward=False,
     qk_l2norm_eps=DEFAULT_QK_L2NORM_EPS,
+    call_invariant=False,
 ):
     graph = cudnn.pygraph()
     HO = max(H, HV)
@@ -1013,6 +1031,7 @@ def build_bprop_graph(
         input_context=input_context or None,
         context_from_forward=context_from_forward or None,
         qk_l2norm_eps=None if qk_l2norm_eps == DEFAULT_QK_L2NORM_EPS else float(qk_l2norm_eps),
+        call_invariant=call_invariant or None,
         name="gdp_bwd",
     )
     return graph, dict(
@@ -1077,6 +1096,7 @@ def run_gdp_bwd(
     checkpoint_after_block: bool = False,
     context_from_forward: bool = False,
     qk_l2norm_eps: Optional[float] = None,
+    call_invariant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Internal GDP backward over a cached single-node GDP_BWD pygraph in THD layout.
 
@@ -1095,7 +1115,8 @@ def run_gdp_bwd(
     ``output_context``, prepared at the forward's ``checkpoint_every_n_tokens`` and ``batch_invariant``, which this call
     must be given); a zero-size tensor is none.  ``qk_l2norm_eps`` is the forward's (``None``: the default ``1e-6``): the
     backward normalizes q/k again at this epsilon unless a ``context`` hands it the normalized rows and their inverse
-    norms, which then carry the epsilon of the call that wrote them.
+    norms, which then carry the epsilon of the call that wrote them.  ``call_invariant`` is the forward's: no engine
+    serves the backward of a ``call_invariant`` forward, and the graph is declined.
     """
     total, H, K = q.shape
     n = int(num_householder)
@@ -1219,6 +1240,7 @@ def run_gdp_bwd(
             composed_rows=composed_rows or None,
             checkpoint_after_block=bool(checkpoint_after_block),
             qk_l2norm_eps=eps,
+            call_invariant=bool(call_invariant),
         )
         + (family_slots(k, n, 3), family_slots(v, n, 3), family_slots(beta, n, 2), composed_state is not None)
         + (has_context, has_context and bool(context_from_forward))
@@ -1260,6 +1282,7 @@ def run_gdp_bwd(
             checkpoint_after_block=bool(checkpoint_after_block),
             context_from_forward=has_context and bool(context_from_forward),
             qk_l2norm_eps=eps,
+            call_invariant=bool(call_invariant),
         )
         select_plan(bprop_cache[cache_key][0], plan_name)
 
@@ -1353,6 +1376,7 @@ def gdp_bwd_fake(
     checkpoint_after_block=False,
     context_from_forward=False,
     qk_l2norm_eps=None,
+    call_invariant=False,
 ):
     check_qk_l2norm_eps("gated_delta_product", qk_l2norm_eps, use_qk_l2norm_in_kernel)
     dstate_dtype = initial_state.dtype if initial_state is not None else torch.float32
@@ -1407,6 +1431,7 @@ def gdp_setup_context(ctx, inputs, output):
         checkpoint_after_block,
         output_context,
         qk_l2norm_eps,
+        call_invariant,
     ) = inputs
     saved = [q, k, v, g, beta, cu_seqlens]
     ctx.checkpoint_reuse = (
@@ -1440,6 +1465,7 @@ def gdp_setup_context(ctx, inputs, output):
     ctx.scale = scale
     ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
     ctx.qk_l2norm_eps = qk_l2norm_eps
+    ctx.call_invariant = bool(call_invariant)
     ctx.batch_invariant = batch_invariant
     ctx.plan_name = plan_name
     ctx.use_beta_sigmoid_in_kernel = bool(use_beta_sigmoid_in_kernel)
@@ -1493,6 +1519,7 @@ def gdp_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, 
         context=context,
         context_from_forward=ctx.context_from_forward,
         qk_l2norm_eps=ctx.qk_l2norm_eps,
+        call_invariant=ctx.call_invariant,
     )
     return (
         dq,
@@ -1513,6 +1540,7 @@ def gdp_backward(ctx, dO, dFinal, dstate_checkpoints, d_composed_initial_state, 
         None,
         d_a_log if ctx.has_a_log else None,
         d_dt_bias if ctx.has_dt_bias else None,
+        None,
         None,
         None,
         None,
@@ -1564,6 +1592,7 @@ FWD_ARGS = (
     "checkpoint_after_block",
     "output_context",
     "qk_l2norm_eps",
+    "call_invariant",
 )
 
 
@@ -1620,6 +1649,7 @@ def gated_delta_product(
     checkpoint_after_block: bool = False,
     output_context: bool = False,
     qk_l2norm_eps: Optional[float] = None,
+    call_invariant: bool = False,
 ):
     """Gated DeltaProduct (GDP) linear attention.
 
@@ -1715,6 +1745,11 @@ def gated_delta_product(
             runs at the forward's epsilon.  Under context parallelism give
             the summary ops and the raw backward op the same value: a
             context carries the rows its writer normalized.
+        call_invariant: if ``True``, a token's output and the state behind it are computed by one rule whatever
+            the call around the token is: a prefix of a sequence returns the bytes the whole sequence returns for
+            those tokens.  The bytes differ from the default's.  Served by the ``gdp_step_frost`` plan: forward only,
+            ``batch_invariant=True``, ``num_householder = 3``, ``K = 128``, ``V = 64``, at most 8192 tokens per call,
+            no checkpoints, no context-parallel summaries and no context; anything else is declined.
 
     ``preceding_state_update`` / ``preceding_transition`` (context parallelism) and the fourth output
     ``composed_initial_state`` they add follow :func:`gated_delta_net` as well, and so do ``context`` (the forward
@@ -1762,6 +1797,7 @@ def gated_delta_product(
             context=context,
             checkpoint_after_block=bool(checkpoint_after_block),
             qk_l2norm_eps=qk_l2norm_eps,
+            call_invariant=bool(call_invariant),
         )
         final_state = initial_state if (output_final_state or overwrite_initial_state) else initial_state.new_empty(0)
     else:
@@ -1793,6 +1829,7 @@ def gated_delta_product(
             bool(checkpoint_after_block),
             bool(output_context),
             qk_l2norm_eps,
+            bool(call_invariant),
         )
         if not eager_dispatch(args):
             outputs = torch.ops.cudnn.gated_delta_product_fwd(*args)

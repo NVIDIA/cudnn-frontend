@@ -604,17 +604,22 @@ def build_warmup_forward(
     level_group=1,
     level_order=None,
     compile_host=None,
+    call_invariant_rows=False,
 ):
     """Compile (cached per static config: dtypes, heads, dims, gate flags, the split-K geometry, the d_v split, state and checkpoint
-    presence, device, ``level_plan``) the warmup or uncut forward launch over the buffers of one plan.  The placeholders repeat the marks
+    presence, device, ``level_plan``, ``call_invariant_rows``) the warmup or uncut forward launch over the buffers of one plan.
+    The placeholders repeat the marks
     of the standalone split-table and prefill builds so every kernel compiles as it does there.  ``l2norm_eps`` (the q/k
     normalize's additive epsilon) is a launch argument, absent from the key.  ``level_plan``: the uncut prologue writes the
     levelled work-item table for ``num_sm`` CTAs, in groups of ``level_group`` tiles, and its order entries into
     ``level_order`` -- or the uncut table where the batch's lengths or pool rows cannot take the levelled one -- and the
     prefill runs it (``gdn_prefill_f16.LEVEL_PLAN``); ``scheduler`` then carries a level word per CTA behind the ticket
-    words."""
+    words.  ``call_invariant_rows``: the prefill's call-invariant rows (``gdn_prefill_f16.build_cfg``), on an uncut plan
+    without a tail."""
     DK = q.shape[2]
     DV = v.shape[-1]
+    if call_invariant_rows and (split or tail is not None or ragged_pieces or level_plan):
+        raise ValueError("call_invariant_rows runs one uncut item per sequence and head: no split-K table, tail, chain group or level plan")
     if level_plan and (item_limit_word is not None or tail_enable is not None):
         # the levelled table is written by two CTAs of the prologue: both take the item number from its argument
         raise ValueError("a level plan has no tail: its prologue takes no item-limit word and no tail-enable word")
@@ -700,7 +705,7 @@ def build_warmup_forward(
         bool(gdn_prefill_f16.STATE_IO_COALESCED),
         bool(gdn_prefill_f16.TILE_HANDOVER_EARLY),
         bool(gdn_prefill_f16.STATE_SEED_COPY),
-        bool(gdn_prefill_f16.CALL_INVARIANT_ROWS),
+        bool(call_invariant_rows),
         gdn_prefill_f16.level_build_key(bool(level_plan), level_group),
     )
     key = (*disk_key, int(device))
@@ -730,6 +735,7 @@ def build_warmup_forward(
             beta_slots=beta_slots,
             level_plan=bool(level_plan),
             level_group=level_group,
+            call_invariant_rows=bool(call_invariant_rows),
         )
 
         gate_table_placeholder = None

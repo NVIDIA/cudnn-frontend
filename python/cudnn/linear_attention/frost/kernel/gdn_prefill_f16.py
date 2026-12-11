@@ -235,8 +235,6 @@ STATE_SEED_KEY_NONE = -1  # an empty slot of the final-state keys
 #   as TILE_HANDOVER_EARLY has it: a held publication may be the one that item's CTA takes next, and its set must not
 #   wait for it.
 LEVEL_PLAN = False
-# Build switch, off: three-step product rows whose bytes do not depend on the call (docs/operations/LinearAttention.md).
-CALL_INVARIANT_ROWS = False
 
 
 class LevelCell(NamedTuple):
@@ -4580,6 +4578,7 @@ def build_cfg(
     has_composed: bool = False,
     level_plan: bool = False,
     level_group: int = 1,
+    call_invariant_rows: bool = False,
 ) -> GdnPrefillCfg:
     """Build the per-compile ``GdnPrefillCfg`` (io_dtype in {Float16, BFloat16}; acc is
     always Float32).  ``tinv_source`` "compute" builds the chunk factor in compute
@@ -4587,7 +4586,9 @@ def build_cfg(
     ``tiles_per_head`` tiles of ``d_v`` value columns each (the d_v split).  ``level_plan``: the work-item table is the
     levelled one in groups of ``level_group`` tiles, so every item, a CTA's first included, comes by the ticket and starts
     from the stored state; such a build orders the two items of a cut tile, takes the module's test knobs only under
-    ``LEVEL_TEST`` and raises where it does not take the seed copy (``level_plan_form``)."""
+    ``LEVEL_TEST`` and raises where it does not take the seed copy (``level_plan_form``).  ``call_invariant_rows``: the
+    three-step product rows whose bytes do not depend on the call (docs/operations/LinearAttention.md); raises outside the
+    builds that have them."""
     if tinv_source not in TINV_SOURCES:
         raise ValueError(f"tinv_source must be one of {TINV_SOURCES}, got {tinv_source!r}")
     cfg = GdnPrefillCfg(
@@ -4677,15 +4678,15 @@ def build_cfg(
             "state table that is stored back at d_v 128 with the factor built in the kernel, no checkpoints, no composed "
             "state, no sub-token expansion, one tile per head)"
         )
-    cfg.call_invariant_rows = bool(
-        CALL_INVARIANT_ROWS
-        and tinv_source == "compute"
-        and expand_num == GROUP_ROWS
-        and d_v == 64
-        and tiles_per_head == 1
-        and not enable_checkpoints
-        and not has_composed
-    )
+    if call_invariant_rows and not (
+        tinv_source == "compute" and expand_num == GROUP_ROWS and d_v == 64 and tiles_per_head == 1 and not enable_checkpoints and not has_composed
+    ):
+        raise ValueError(
+            f"call_invariant_rows needs the chunk factor built in the kernel, expand_num = {GROUP_ROWS}, d_v = 64, one tile per head, no "
+            f"checkpoints and no composed state; got tinv_source={tinv_source!r}, expand_num={expand_num}, d_v={d_v}, "
+            f"tiles_per_head={tiles_per_head}, enable_checkpoints={bool(enable_checkpoints)}, has_composed={bool(has_composed)}"
+        )
+    cfg.call_invariant_rows = bool(call_invariant_rows)
     n_cg0 = len(cfg.compute_group_0_warp_ids)
     n_cg1 = len(cfg.compute_group_1_warp_ids)
     cfg.threads_per_cta = cfg.threads_per_warp * (4 + n_cg0 + n_cg1)

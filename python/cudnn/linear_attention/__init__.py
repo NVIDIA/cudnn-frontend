@@ -108,6 +108,7 @@ def GdpEngines(ids):
         ids,
         ("gdp_frost", "cudnn.linear_attention.frost.gdp_engine", "GdpFrostEngine"),
         ("gdp_summary_frost", "cudnn.linear_attention.frost.gdp_engine", "GdpSummaryFrostEngine"),
+        ("gdp_step_frost", "cudnn.linear_attention.frost.gdp_engine", "GdpStepFrostEngine"),
     )
 
 
