@@ -45,6 +45,9 @@ sys.stdout.buffer.write(bytes(graph.serialize()))
 """
 
 _RAW_DATA = re.compile(rb'"rawData":"[^"]*"')
+# Direct member of the backend's GPUProfile object, which holds only scalars and arrays.
+_PROFILE_DEVICE_ID = re.compile(rb'"GPUProfile":\{[^{}]*?"cudaDeviceId":(\d+)')
+_PYTHON_PLAN_MAGIC = b"CUDNN_FE_PYPLAN"
 
 
 def _visible_devices():
@@ -96,9 +99,13 @@ def test_serialize_is_ordinal_independent(tokens, graph):
         pytest.skip("requires two visible GPUs")
     low = _serialize(tokens[:1], 0, graph)
     high = _serialize([tokens[1], tokens[0]], 1, graph)
-    # Python-engine plans carry no backend GPUProfile, so the list may be empty.
-    assert all(ordinal == b"0" for ordinal in re.findall(rb'"cudaDeviceId":(\d+)', high))
     assert _without_kernel_params(low) == _without_kernel_params(high)
+    if high.startswith(_PYTHON_PLAN_MAGIC):
+        # Python-engine plans have no backend GPUProfile; the byte comparison above is the whole check.
+        if graph == "conv":
+            pytest.skip("conv selected a python engine; no backend plan to check")
+        return
+    assert _PROFILE_DEVICE_ID.findall(high) == [b"0"]
 
 
 @pytest.mark.parametrize("graph", ["conv", "sdpa"])
