@@ -1124,6 +1124,12 @@ D64 and D256 paged decode rows also keep their bytes across every plan, batch or
 NaN in these checks. A B200 (cc 10.0), a B300 (cc 10.3) and, at D64 and D128, a Rubin part (cc 10.7) store the same bytes. Outputs stay within the usual
 tolerance of an FP64 reference.
 
+Low-bit K/V over pages of 1, 2 and 4 keys (engine 20572, D64 and D128): E4M3 K/V with per-tensor or per-(token, KV head)
+descales, and FP4_E2M1 K/V with E4M3 block scales, store the bytes the same format stores at page 16 for decode,
+multi-token decode, verify-width steps, chunked prefill and THD chunked prefill, under every plan and CUDA Graph replay.
+Under a left window they store the dense K/V rows while the pages wholly before the window hold NaN codes and scales.
+Tested on cc 10.0; SM103 unverified. SM90 and SM107 take low-bit K/V over pages of at least 8 keys only.
+
 The class differs from the SM90 one and from FlashInfer's batch-invariant attention: bytes are not promised across
 architecture families or across a change of the class. Positive `attn_scale` only; score-scale overflow is outside the
 class. Additive bias, per-key KV masks, score side outputs, FP8 and D above 256 are unsupported; THD queries run the fused

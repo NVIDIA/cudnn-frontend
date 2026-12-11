@@ -387,7 +387,7 @@ matched the previous kernel's bytes: 26 of 26 digests.
 FP8 K/V (E4M3 / E5M2 K/V with FP16 / BF16 Q and O, D64 and D128, engine 20572 only; the swap-AB and D256 rows decline
 FP8) is covered by `test_phases_agree_fp8_kv`, `test_phases_agree_fp8_kv_with_sink_and_window`, the E4M3 legs of
 `test_batch_composition_plans_and_replay` and `test_every_plan_matches_the_fused_rows`, and
-`test_fp8_kv_raw_slots_under_warm_stress`. On 2026-12-04 the full BI suite passed on a cc 10.0 part (148 SMs, PyTorch
+`test_low_bit_kv_raw_slots_under_warm_stress`. On 2026-12-04 the full BI suite passed on a cc 10.0 part (148 SMs, PyTorch
 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0): **63 passed, 7 skipped**, and the every-plan and warm-stress selection
 **5 passed**. On a B300 SXM6 AC (cc 10.3, 148 SMs, same stack) `-k "fp8 or e4m3 or every_plan or warm_stress"`
 passed: **21 passed**. Warm stress saw 0 wrong of 6000 launches on both parts and its control failed 200 of 200; the
@@ -422,6 +422,16 @@ With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K 
 `test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
 4 and 16 stored the dense reference's bytes (64 of 64), and the BI L0 suite passed on a cc 10.0 part (PyTorch
 2.14.1+cu130, cuDNN 9.24.0): **53 passed, 5 skipped**.
+
+With low-bit K/V over pages of 1, 2 and 4 keys on engine 20572 (D64 / D128; the TMA-LDG warp gathers the raw bytes and
+scales into the converters' raw slots), `test_low_bit_small_pages_keep_the_page16_rows` (E4M3 with per-tensor descales,
+E4M3 with per-(token, KV head) scales, FP4_E2M1 with linear or 4-token-swizzled V scales; decode, multi-token decode,
+verify-width steps, chunked prefill and THD chunked prefill; every plan and CUDA Graph replay) matched the page-16 rows of
+the same format bytewise, and `test_low_bit_kv_skips_pages_before_the_window` matched the dense K/V rows with NaN codes and
+scales before the window. `test_low_bit_kv_raw_slots_under_warm_stress` at page 1 saw 0 wrong of 3000 warm and 3000
+poisoned launches for each format (control 200 of 200; one thread block per SM, so the zero bounds little). The BI suite
+at L0 and L1 passed on a cc 10.0 part (148 SMs, PyTorch 2.13.0+cu130, cuDNN 9.28.1, CuTe DSL 4.8.1): **213 passed, 22
+skipped** (other architectures' cases and two goldens absent for this runtime). SM103 unverified.
 
 With units of 9 to 16 live rows on engine 20573 (its 16-column tile), `test_swap_ab_sixteen_live_rows` (unpacked S_q 9 to 16,
 packed S_q 3 / 4 x G 4; D64 / D128 / D256; pages 16 and 1; every plan and CUDA Graph replay, raw bytes equal across plans)
