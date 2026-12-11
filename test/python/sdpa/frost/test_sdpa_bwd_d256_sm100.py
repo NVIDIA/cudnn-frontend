@@ -673,8 +673,10 @@ def test_two_launches_are_bitwise_and_race_free(dt):
 @requires_pre_rubin_blackwell
 def test_sequence_lengths_share_one_compiled_artifact(monkeypatch):
     """Two sequence lengths of one structure (both sides tile-padded) build one artifact: the extents, strides and workspace
-    offsets are runtime arguments.  Raw bits equal the artifact specialized on S (the static key)."""
-    from cudnn.sdpa.bwd import prepared_sm107
+    offsets are runtime arguments.  An extension whose binder cannot frame them gets the artifact specialized on S (its own
+    key) with the same raw bits, and a spec carrying runtime ints is refused on it."""
+    from cudnn import _pybind_module
+    from cudnn.sdpa.bwd import prepared
     from cudnn.sdpa.bwd.kernels.sm107 import prepared_host
 
     keys = []
@@ -683,12 +685,23 @@ def test_sequence_lengths_share_one_compiled_artifact(monkeypatch):
     kw = dict(b=2, hq=4, hkv=2, use_causal_mask=True, poison=float("nan"))
     runs = [_run(sq=s, skv=s, keep=_causal_keep(s, s), **kw).check() for s in (500, 700)]
     assert len(keys) == 2 and keys[0] == keys[1], "a new sequence length recompiled the chain"
-    monkeypatch.setattr(prepared_sm107, "_runtime_s_template", lambda *a, **k: None)
-    static = _run(sq=700, skv=700, keep=_causal_keep(700, 700), **kw)
+
+    binder = _pybind_module._SdpaBwdBinder
+
+    class OlderBinder:  # an extension built before runtime_ints: same binder, no capability
+        supports_zero_workspace = True
+
+        def __new__(cls, spec, declared):
+            return binder(spec, declared)
+
+    monkeypatch.setattr(_pybind_module, "_SdpaBwdBinder", OlderBinder)
+    static = _run(sq=700, skv=700, keep=_causal_keep(700, 700), **kw).check()
     assert keys[2] != keys[1]
     for name, x, y in zip(("dQ", "dK", "dV"), runs[1].outs[0], static.outs[0]):
         n_diff = (x.view(torch.int16) != y.view(torch.int16)).sum().item()
         assert n_diff == 0, f"{name}: {n_diff} elements differ from the S-specialized artifact"
+    with pytest.raises(RuntimeError, match="runtime_ints"):
+        prepared.BwdLaunchSpec(None, None, (), 0, 0, 1.0, runtime_ints=(1,), native_binding=True)
 
 
 @requires_pre_rubin_blackwell

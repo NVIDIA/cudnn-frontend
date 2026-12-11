@@ -19,6 +19,13 @@ ROLES = ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv", "seq_q", "seq_kv",
 ATTRIBUTES = ("q", "k", "v", "o", "do", "stats", "dq", "dk", "dv", "seq_len_q", "seq_len_kv", "sink_token", "dsink", "bias", "dbias")
 
 
+def native_frames_runtime_ints() -> bool:
+    """The loaded extension's ``_SdpaBwdBinder`` frames ``BwdLaunchSpec.runtime_ints``; an older build omits them."""
+    from cudnn import _pybind_module
+
+    return bool(getattr(getattr(_pybind_module, "_SdpaBwdBinder", None), "supports_runtime_ints", False))
+
+
 @dataclass(frozen=True)
 class Operand:
     dtype: str
@@ -93,6 +100,8 @@ class BwdLaunchSpec:
         if self.native_binding:
             from cudnn import _pybind_module
 
+            if self.runtime_ints and not native_frames_runtime_ints():
+                raise RuntimeError(f"{self.name}: the loaded frontend extension does not frame runtime_ints; rebuild it")
             object.__setattr__(self, "native_roles", self.roles[: len(self.operands)])
             object.__setattr__(self, "native_indices", tuple(range(len(self.operands))))
             object.__setattr__(self, "native", _pybind_module._SdpaBwdBinder(self, (None,) * len(self.operands)))

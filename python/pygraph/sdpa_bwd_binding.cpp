@@ -300,6 +300,7 @@ init_sdpa_bwd_binding(py::module_ &m) {
     py::class_<SdpaBwdBinder>(m, "_SdpaBwdBinder")
         .def(py::init<const py::object &, const py::tuple &>())
         .def_prop_ro_static("supports_zero_workspace", [](py::object) { return true; })
+        .def_prop_ro_static("supports_runtime_ints", [](py::object) { return true; })
         .def("bind",
              &SdpaBwdBinder::bind,
              py::arg("pack"),

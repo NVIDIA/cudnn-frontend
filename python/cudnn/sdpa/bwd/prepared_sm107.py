@@ -22,7 +22,7 @@ from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.fwd.api_dsl import ws_align
 from cudnn.sdpa.fwd.config_sm100 import canonical_bhsd_strides
 from .d128_contract import WORKSPACE_SLACK
-from .prepared import ATTRIBUTES, BwdLaunchSpec, Operand, ROLES, guard_bytes, origin_min_span
+from .prepared import ATTRIBUTES, BwdLaunchSpec, Operand, ROLES, guard_bytes, native_frames_runtime_ints, origin_min_span
 from .d128_thd_contract import ORIGIN_PORTS as THD_ORIGIN_PORTS, RAGGED_ROLES, KV_PORTS
 from .d128_thd_contract import ORIGIN_PORTS_MXFP8 as THD_ORIGIN_PORTS_MXFP8, RAGGED_ROLES_MXFP8
 
@@ -423,8 +423,9 @@ def compile_plan(api, main, mm_dk, mm_dq):
     sm = _sm(api)
     dtype = _dsl_dtype(api.dtype)
     digests = tuple(mod.FROST_SOURCE_DIGEST for mod in (main, mm_dk, mm_dq))
-    # Without a bias, the sequence extents are runtime arguments: one artifact serves every S of a structure.
-    runtime_s = _runtime_s_template(api, config, geometry, regions) if bias_op is None else None
+    # Without a bias, the sequence extents are runtime arguments: one artifact serves every S of a structure.  An extension
+    # whose binder cannot frame them keeps the S-specialized artifact.
+    runtime_s = _runtime_s_template(api, config, geometry, regions) if bias_op is None and native_frames_runtime_ints() else None
     runtime_ints = ()
     if runtime_s is not None:
         (config, geometry, regions), runtime_ints = runtime_s
