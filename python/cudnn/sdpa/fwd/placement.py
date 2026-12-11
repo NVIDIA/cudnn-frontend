@@ -1336,6 +1336,9 @@ def place(spec, facts, knobs=None) -> str:
         return _place_sm107_fp8(spec.capabilities, facts, knobs)
     if spec.name == "sdpa_fwd_prefill_sm120_fp8":
         return _place_sm120_fp8(facts)
+    if spec.name == "sdpa_fwd_sm90_d128_fp8":
+        # The backend serves SM90 FP8 with FP8 O only, and runs it faster; a half O has no backend plan.
+        return TRAIL if facts.dtype_o in (cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2) else LEAD
     if spec.name == "sdpa_fwd_prefill_sm120_mxfp8":
         return LEAD  # the backend declines MXFP8 SDPA on cc 12.x ("only supported on Blackwell Data Center")
     if spec.name == MXFP8_LEGACY_ROW and _sm100_quant_window_square_leads(spec.capabilities, facts, mxfp8=True):

@@ -19,9 +19,10 @@ from typing import NamedTuple
 import cutlass
 import cutlass.cute as cute
 from cutlass.experimental import primitives as prims
+from cutlass._mlir.dialects import llvm
 
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor_128b
-from cudnn.frost.tile_dsl.wgmma import wgmma_m64nNk16_f32, wgmma_smem_desc
+from cudnn.frost.tile_dsl.wgmma import wgmma_m64nNk16_f32, wgmma_m64nNk32_f8_f32, wgmma_smem_desc
 from cudnn.sdpa.fwd.config_sm90 import SCALE_POSITIVE, SCALE_ZERO
 
 # The SCHED_LPT_L2 budget, which the SM90 templates import from here: single-sourced in config_sm90, whose D128 planner
@@ -103,7 +104,11 @@ def mma_qk(
         # A k16 step is 32 B (2 units) inside a 64-column slab; every fourth step enters the next slab (rows x 8 units).
         q_offset = (k // 4) * (q_slab_rows * 8) + (k % 4) * 2
         k_offset = (k // 4) * (k_slab_rows * 8) + (k % 4) * 2
-        c = wgmma_m64nNk16_f32(c, q_desc + q_offset, k_desc + k_offset, ab_dtype, accumulate=k != 0)
+        if cutlass.const_expr(ab_dtype.width == 8):
+            # FP8: a k32 step is the same 32 bytes, so the offsets above hold with 128 columns per slab.
+            c = wgmma_m64nNk32_f8_f32(c, q_desc + q_offset, k_desc + k_offset, ab_dtype, ab_dtype, accumulate=k != 0)
+        else:
+            c = wgmma_m64nNk16_f32(c, q_desc + q_offset, k_desc + k_offset, ab_dtype, accumulate=k != 0)
     prims.wgmma_commit_group_sync_aligned()
     if cutlass.const_expr(wg_wait == 0):
         prims.wgmma_wait_group_sync_aligned(0)
@@ -111,17 +116,27 @@ def mma_qk(
 
 
 @cute.jit
-def mma_pv(mma_params, p, is_first_kv_tile: cutlass.Constexpr, *, ab_dtype: cutlass.Constexpr, k_steps: cutlass.Constexpr = 4, wg_wait: cutlass.Constexpr = 0):
+def mma_pv(
+    mma_params,
+    p,
+    is_first_kv_tile: cutlass.Constexpr,
+    *,
+    ab_dtype: cutlass.Constexpr,
+    k_steps: cutlass.Constexpr = 4,
+    wg_wait: cutlass.Constexpr = 0,
+    v_slab_units: cutlass.Constexpr = 0,
+):
     """Accumulate P V into the native-width O fragment with ``k_steps`` k16 PV steps (16 keys each).
 
     ``p`` is ``4 * k_steps`` RS words or a K-major P descriptor (SS, at most
     four steps: one 64-key slab). The default four steps are the D512
     kernel's 64-key tile. ``wg_wait`` is as in :func:`mma_qk`: the default 0
-    completes C before the output store; -1 leaves O in flight.
+    completes C before the output store; -1 leaves O in flight. ``v_slab_units`` (FP8 only): the descriptor distance
+    between V^T's 128-key SW128 slabs, which a tile past 128 keys crosses every four k32 steps.
     """
     if cutlass.const_expr(wg_wait not in (-1, 0)):
         raise ValueError(f"mma_pv: wg_wait is 0 (complete C) or -1 (issue only), got {wg_wait}")
-    if cutlass.const_expr(isinstance(p, cutlass.Vector) and p.shape[0] != 4 * k_steps):
+    if cutlass.const_expr(isinstance(p, cutlass.Vector) and p.shape[0] != 4 * k_steps):  # FP8: k32 steps
         raise ValueError(f"mma_pv: RS P needs four words per k16 step, got {p.shape[0]} words for {k_steps} steps")
     if cutlass.const_expr(not isinstance(p, cutlass.Vector) and k_steps > 4):
         raise ValueError(f"mma_pv: an SS P descriptor advances inside one 64-key slab, so at most 4 k16 steps, got {k_steps}")
@@ -130,7 +145,13 @@ def mma_pv(mma_params, p, is_first_kv_tile: cutlass.Constexpr, *, ab_dtype: cutl
     prims.wgmma_fence_aligned()
     for k in cutlass.range_constexpr(k_steps):
         a = p[4 * k : 4 * k + 4] if cutlass.const_expr(isinstance(p, cutlass.Vector)) else p + 2 * k
-        c = wgmma_m64nNk16_f32(c, a, v_desc + 128 * k, ab_dtype, transpose_b=True, accumulate=not is_first_kv_tile or k != 0)
+        if cutlass.const_expr(ab_dtype.width == 8):
+            # FP8: V^T is K-major (keys contiguous), so a k32 step moves 32 bytes along its 128-key rows; P is E4M3.
+            c = wgmma_m64nNk32_f8_f32(
+                c, a, v_desc + (k // 4) * v_slab_units + 2 * (k % 4), cutlass.Float8E4M3FN, ab_dtype, accumulate=not is_first_kv_tile or k != 0
+            )
+        else:
+            c = wgmma_m64nNk16_f32(c, a, v_desc + 128 * k, ab_dtype, transpose_b=True, accumulate=not is_first_kv_tile or k != 0)
     prims.wgmma_commit_group_sync_aligned()
     if cutlass.const_expr(wg_wait == 0):
         prims.wgmma_wait_group_sync_aligned(0)
@@ -267,3 +288,79 @@ def normalize_sink_row(anchor, scale, total, row_sink, scale_mode: cutlass.Const
         inv = shrink * cute.math.rcp(mass, approx=True, ftz=True)
         value = cutlass.Float32(top + cutlass.Float64(cute.math.log2(mass, fastmath=True)) * cutlass.Float64(LN2))
     return inv, value
+
+
+# FP8 P V: the P words of a k32 step pack C slots in the order ``fp8_p_words`` gives, which reads keys
+# ``16 * m + 2 * (t % 4) + {0, 1, 8, 9}`` into A columns ``16 * m + 4 * (t % 4) + {0, 1, 2, 3}``. V^T stores each
+# 16-key block in that same order, so P V needs no register shuffle.
+def fp8_key_of_column(j: int) -> int:
+    """The key that FP8 A / V^T column ``j`` holds inside its 16-key block (host model of the permutation)."""
+    block, t, i = j // 16, (j % 16) // 4, j % 4
+    return 16 * block + 2 * t + (i % 2) + 8 * (i // 2)
+
+
+def fp8_p_word_slots(k_steps: int):
+    """C slot indices of each FP8 RS A word, four per word, word ``4 * c + 2 * h + r`` of k32 step ``c``."""
+    words = []
+    for c in range(k_steps):
+        for h in range(2):
+            for r in range(2):
+                m = 2 * c + h
+                words.append(tuple(4 * kf + 2 * r + j for kf in (2 * m, 2 * m + 1) for j in range(2)))
+    return words
+
+
+@cute.jit
+def fp8_transpose_lane(d0, lane):
+    """Per-lane, tile-invariant part of :func:`transpose_fp8_unit_at` for the 32-column block at ``d0`` (a multiple of
+    32, warp-uniform): ``(src_offset, dst_row_offset, dst_row_mod8, sel_even, sel_odd)``. Hoist it out of the tile loop;
+    each unit then costs one add for its source and one xor for its destination chunk."""
+    m, i = lane // 8, lane % 8
+    # Source key key0 + i + 8 (m % 2): key0 is a multiple of 16, so the key's SW128 phase is i.
+    src_offset = (i + 8 * (m % 2)) * 128 + ((((d0 // 16) + (m // 2)) ^ i) * 16)
+    row = d0 + 16 * (m // 2) + 2 * i + ((m % 2) ^ (i // 4))
+    # The data a lane stores goes to row lane // 4 of each matrix (the address rows above are lane % 8).
+    swap = lane // 16
+    return (
+        cutlass.Int32(src_offset),
+        cutlass.Int32(row * 128),
+        cutlass.Int32(row % 8),
+        cutlass.Int32(0x6420) + swap * 0x1111,
+        cutlass.Int32(0x7531) - swap * 0x1111,
+    )
+
+
+@cute.jit
+def transpose_fp8_unit_at(
+    src_base: cutlass.Int32, dst_base: cutlass.Int32, key0: cutlass.Constexpr[int], lane_part, dst_slab_bytes: cutlass.Constexpr[int] = 16384
+):
+    """Transpose one 16-key x 32-column block of an FP8 V tile into V^T, one warp, keys in the P V order.
+
+    ``src_base`` addresses a SW128 slab of 128-byte V rows (one key per row); ``dst_base`` the SW128 slabs of 128-key V^T
+    rows (one head column per row), ``dst_slab_bytes`` apart. ``key0`` (a multiple of 16) is the block's first key; ``lane_part`` is
+    :func:`fp8_transpose_lane` of its column block. ``ldmatrix.trans`` gives each lane two keys of a 16-bit column
+    pair, ``prmt`` splits the pair by column and joins keys k, k + 8 so a word holds keys ``2t + {0, 1, 8, 9}``
+    (``fp8_key_of_column``), and ``stmatrix`` writes them. A lane in the upper half of a matrix's eight rows swaps
+    its two selectors, so each stmatrix matrix covers eight distinct rows mod 8: no bank conflict.
+    """
+    src_offset, dst_row_offset, dst_row_mod8, sel_even, sel_odd = lane_part
+    src = src_base + src_offset + key0 * 128
+    dst = dst_base + (key0 // 128) * dst_slab_bytes + dst_row_offset + ((((key0 % 128) // 16) ^ dst_row_mod8) * 16)
+    llvm.inline_asm(
+        None,
+        [cutlass.Int32(v).ir_value() for v in (src, dst, sel_even, sel_odd)],
+        "{ .reg .b32 r0, r1, r2, r3, s0, s1, s2, s3;\n"
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {r0, r1, r2, r3}, [$0];\n"
+        "prmt.b32 s0, r0, r1, $2; prmt.b32 s1, r0, r1, $3; prmt.b32 s2, r2, r3, $2; prmt.b32 s3, r2, r3, $3;\n"
+        "stmatrix.sync.aligned.m8n8.x4.shared.b16 [$1], {s0, s1, s2, s3}; }",
+        "r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@cute.jit
+def transpose_fp8_unit(src_base: cutlass.Int32, dst_base: cutlass.Int32, key0: cutlass.Constexpr[int], d0, lane):
+    """:func:`transpose_fp8_unit_at` with its lane part computed in place."""
+    transpose_fp8_unit_at(src_base, dst_base, key0, fp8_transpose_lane(d0, lane))

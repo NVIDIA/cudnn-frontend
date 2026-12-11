@@ -4113,6 +4113,21 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     return [replace(lead, sched_policy=sched, split_kv=split), unsplit]
 
 
+def _sm90_fp8_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
+    """The SM90 per-tensor FP8 row's lead set: a full band on 256-key tiles in natural order, a causal band on 128-key
+    tiles in LPT order (the fastest of each on H100 SXM; FP8 has no persistent walk). Empty on every other row."""
+    from .kernels.sm90.d128_f16_multi_q import contract_fp8
+
+    caps = spec.capabilities
+    if caps.implementation != contract_fp8.NAME:
+        return []
+    if facts.causal:
+        lead = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1, sched_policy=SCHED_LPT)
+    else:
+        lead = SdpaFwdKnobs(tile_m=128, tile_n=256, cga=1, pack_gqa=False, split_kv=1, sched_policy=SCHED_NATURAL)
+    return [lead] if mismatch(caps, facts, lead) is None else []
+
+
 def _sm90_d192_128_split(caps: Capabilities, facts, tile_m: int, tile_n: int) -> int:
     """The D192/V128 template's KV split: the shared wave model under the SM90 split constants. It splits a launch at or below
     half a wave of CTAs; a full-wave launch measured slower at every split."""
@@ -4340,7 +4355,7 @@ def _knob_sets(spec: EngineSpec, facts, device_split: Optional[bool] = None) -> 
             unique.append(plain)
     # SM90 at exact (128, 128): the dedicated D128 template's 128 x 128 set first, where it serves the graph, then the
     # D512 body's 64 x 64 sets above.
-    lead = _sm90_d128_knob_sets(spec, facts)
+    lead = _sm90_fp8_knob_sets(spec, facts) or _sm90_d128_knob_sets(spec, facts)
     return (lead + [knobs for knobs in unique if knobs not in lead])[:_MAX_SETS_PER_ENGINE]
 
 

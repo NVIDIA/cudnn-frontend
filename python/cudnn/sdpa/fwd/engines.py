@@ -42,6 +42,7 @@ from .kernels.sm90.d64_f16_one_wg import contract as _sm90_d64_owner
 from .kernels.sm90.f16_three_wg import contract as _sm90_three_wg_owner
 from .kernels.sm90.f16_three_wg import batch_invariant as _sm90_bi_owner
 from .kernels.sm90.d128_f16_multi_q import contract as _sm90_d128_owner
+from .kernels.sm90.d128_f16_multi_q import contract_fp8 as _sm90_d128_fp8_owner
 from .kernels.sm90.d192x128_f16_multi_q import contract as _sm90_d192_128_owner
 from cudnn.sdpa import graph_analyzer as ga
 from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole
@@ -1226,11 +1227,11 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
     ):
         return "prepared MXFP8 serves SM100 fixed dense or bounded THD, SM107 fixed dense (split-KV at D128 with half outputs) or bounded THD scalar outputs, and SM120 fixed dense or THD plans"
     if facts.is_fp8 and (
-        capabilities.sm_lo not in (100, 107, 120)
+        capabilities.sm_lo not in (90, 100, 107, 120)
         or facts.dtype_o not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2, cudnn.data_type.FP4_E2M1)
         or (facts.has_epilogue_gate and capabilities.sm_lo != 107)
     ):
-        return "prepared FP8 serves SM100, SM107 or SM120 scalar-scaled outputs"
+        return "prepared FP8 serves SM90, SM100, SM107 or SM120 scalar-scaled outputs"
     if capabilities.sm_lo == 120 and facts.has_paged_kv:
         if facts.thd and (facts.is_fp8 or facts.is_mxfp8 or capabilities.is_fp8 or not _sm120_paged_head_dims_supported(facts.d_qk, facts.d_v)):
             return "SM120 THD queries over paged KV are served by the FP16/BF16 prefill tiles with head dims through 256, divisible by 8"
@@ -2287,6 +2288,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
     if (
         capabilities.sm_lo == 90
         and isinstance(knobs, SdpaFwdKnobs)
+        # The FP8 row's owner checks its own tiles (contract_fp8.mismatch).
+        and capabilities.implementation != _sm90_d128_fp8_owner.NAME
         and (
             (128 in (knobs.tile_m, knobs.tile_n) and 128 in effective_tile_ms(capabilities, facts, knobs))
             or (knobs.tile_n == 96 and 96 in effective_tile_ns(capabilities, facts, knobs))
@@ -2850,6 +2853,7 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         _sm90_d64_owner,
         _sm90_three_wg_owner,
         _sm90_d128_owner,
+        _sm90_d128_fp8_owner,
         _sm90_d192_128_owner,
         _sm90_bi_owner,
         _sm100_bi_owner,
@@ -6787,6 +6791,7 @@ def _sm90_specs():
     from .kernels.sm90.d64_f16_one_wg.host import lower as native_lower
     from .kernels.sm90.f16_three_wg.host import lower as three_wg_lower
     from .kernels.sm90.d128_f16_multi_q.host import lower as d128_lower
+    from .kernels.sm90.d128_f16_multi_q.host_fp8 import lower as fp8_lower
     from .kernels.sm90.d192x128_f16_multi_q.host import lower as d192_128_lower
     from cudnn.sdpa.fwd.config_sm90 import D192_128_FLAVOR, MULTI_Q_GEOMETRY
 
@@ -6885,6 +6890,26 @@ def _sm90_specs():
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))
     )
+    # Per-tensor FP8 on the D128 multi-Q body: dense uniform lengths, FP8 or half O, Stats optional, Amax_O.
+    d128 = next(spec.capabilities for spec in specs if spec.name == _sm90_d128_owner.NAME)
+    fp8 = replace(
+        d128,
+        implementation=_sm90_d128_fp8_owner.NAME,
+        d_shapes=frozenset({(128, 128)}),
+        dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
+        out_dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
+        is_fp8=True,
+        tile_ns=frozenset(_sm90_d128_fp8_owner.KV_TILES),
+        tile_ns_by_d_shape=(),
+        thd=False,
+        cu_seq_len=False,
+        padded=False,
+        bias=False,
+        bias_io_dtype_only=False,
+        zero_scale=False,
+        declaration_check=_sm90_d128_fp8_owner.declaration_mismatch,
+    )
+    specs.append(EngineSpec(_sm90_d128_fp8_owner.NAME, fp8, partial(fp8_lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs)))
     return tuple(specs)
 
 

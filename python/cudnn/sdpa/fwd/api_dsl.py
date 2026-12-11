@@ -1832,6 +1832,10 @@ class SdpaFwdDsl(APIBase):
                 f"got shape {tuple(desc.shape)}, strides {tuple(desc.stride)}",
             )
 
+    def _prepared_softmax_scale(self, scale):
+        """The softmax scale in the prepared FP8 host's units (log2 on the SM100 / SM120 hosts)."""
+        return scale * math.log2(math.e)
+
     def _can_prepare_block_output(self):
         return bool(self.o_block_scale) and not (
             self.thd or self.paged or self.split_kv > 1 or self.pack_gqa or self.gate_desc is not None or getattr(self, "pv_bf16", False)
@@ -1880,14 +1884,14 @@ class SdpaFwdDsl(APIBase):
                 buffers += origins if origins is not None else (None,) * 5
             with device_context(q.device):
                 _ensure_current_context(stream_int, q.device.index)
-                launched = execute_native_thd_tensors(spec, buffers, ws.ptr, stream, scale * math.log2(math.e))
+                launched = execute_native_thd_tensors(spec, buffers, ws.ptr, stream, self._prepared_softmax_scale(scale))
         else:
             buffers = (q, k, v, o, lse, sinks, kv_lens, q_lens, block_table, block_table_v, scales.get("gate"))
             buffers += (None,) * (len(_NATIVE_DENSE_ROLES) - len(buffers))
             buffers += tuple(scales.get(role) for role in _native_quant_roles(spec.quant))
             with device_context(q.device):
                 _ensure_current_context(stream_int, q.device.index)
-                execute_native_dense_tensors(spec, buffers, stream, scale * math.log2(math.e), ws.ptr)
+                execute_native_dense_tensors(spec, buffers, stream, self._prepared_softmax_scale(scale), ws.ptr)
             launched = True
         # Preserve the retired tensor path's diagnostics at the live entry.
         if self.thd and getattr(self, "_prepared_mxfp8", False):
@@ -6220,6 +6224,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         self.thd_stats_head_stride = 0
         # Kernel flavor (config_sm90.FLAVORS), chosen by check_support.
         self.flavor: Optional[tuple[int, int]] = None
+        # Per-tensor FP8 Q/K/V on the D128 multi-Q body, bound through the shared prepared FP8 binder.
+        self._prepared_fp8 = False
 
     def check_support(self) -> bool:
         """Validate the Hopper tile geometry and native operand layouts."""
@@ -6287,7 +6293,13 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # NVFP4 K/V (packed E2M1, logical D) with E4M3 block scales bound per call: the same body widens them exactly.
         self._nvfp4_kv = _torch_fp4() is not None and self.k_desc.dtype == _torch_fp4() and self.q_desc.dtype in (torch.float16, torch.bfloat16)
         low_bit_kv = self._mixed_fp8_kv or self._nvfp4_kv
+        # Per-tensor FP8: E4M3 / E5M2 Q, K, V of one dtype; O in FP8 or a half type.
+        self._fp8 = self._pertensor and not self.pv_bf16 and self.q_desc.dtype in _SM100_FP8_DTYPES
+        if self._fp8:
+            self._check_dtype(self.o_desc, [*_SM100_FP8_DTYPES, torch.bfloat16, torch.float16], name="O")
         for desc in descs[1:]:
+            if self._fp8 and desc is self.o_desc:
+                continue
             want = self.k_desc.dtype if low_bit_kv and desc in (self.k_desc, self.v_desc) else self.q_desc.dtype
             self._check_dtype(desc, want, name=desc.name, extra_error_msg=f"{desc.name} must match {'K' if want is not self.q_desc.dtype else 'Q'}")
         self._value_error_if(self.thd_stats_padded and not self.thd, "SM90 SDPA: thd_stats_padded requires thd=True")
@@ -6328,7 +6340,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             for flavor in _SM90_FLAVORS
             if flavor in _SM90_KERNEL_FILES
             and self.tile_m in (None, _SM90_FLAVOR_TILES[flavor][0])
-            and self.tile_n in (None, _SM90_FLAVOR_TILES[flavor][1])
+            and (self.tile_n in (None, _SM90_FLAVOR_TILES[flavor][1]) or (self._fp8 and flavor == _SM90_D128_FLAVOR and self.tile_n == 256))
             and (flavor not in _SM90_FLAVOR_PINNED_ONLY or self.tile_m == _SM90_FLAVOR_TILES[flavor][0])
             # The batch-invariant class runs the three-warpgroup body, or the D128 body when its 128 tile is pinned.
             and (not self.batch_invariant or flavor == _SM90_D512_FLAVOR or self.tile_m == 128)
@@ -6349,11 +6361,31 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         # Well-formed declarations this engine does not serve.
         refusals = (
             (self.gate_desc is not None, "epilogue gate fusion (served by the SM107 d256 SDPA engines only)"),
-            (self._pertensor or self.pv_bf16, "FP8 or PV BF16 inputs"),
+            (self.pv_bf16 or (self._pertensor and not self._fp8), "PV BF16 or per-tensor FP8 inputs other than E4M3 / E5M2"),
+            (
+                self._fp8
+                and (
+                    self.flavor != _SM90_D128_FLAVOR
+                    or (d_qk, d_v) != (128, 128)
+                    or self.thd
+                    or self.paged
+                    or self.seq_q_lens_present
+                    or self.seq_kv_lens_present
+                    or self.split_kv > 1
+                    or self.has_sink
+                    or self.pack_gqa
+                    or self.batch_invariant
+                    or self.bias_desc is not None
+                    or left is not None
+                    or right not in (None, 0)
+                ),
+                "per-tensor FP8 outside D128 dense uniform-length graphs (no THD, paging, lengths, split-KV, sink, PackGQA, bias, "
+                "sliding window or batch invariance)",
+            ),
             (bool(self.causal_exclude_own_block), "causal_exclude_own_block (served by the SM100 MXFP8 D128 kernel only)"),
             # has_amax_o is a quantized-path flag; inert here, so only the declared output is refused.
-            (self.amax_o_desc is not None, "an Amax_O output"),
-            (self.dtype_o is not None and self.dtype_o != self.q_desc.dtype, "an output dtype different from Q"),
+            (self.amax_o_desc is not None and not self._fp8, "an Amax_O output"),
+            (self.dtype_o is not None and self.dtype_o != self.q_desc.dtype and not self._fp8, "an output dtype different from Q"),
             (
                 self.softmax_precision is not None and getattr(self.softmax_precision, "name", str(self.softmax_precision)).lower() not in ("float", "float32"),
                 "non-FP32 softmax precision",
@@ -6408,9 +6440,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 self.bias_desc is not None and (self.thd or self.paged or self.split_kv > 1 or self.pack_gqa),
                 "an additive bias with THD, paged KV, split-KV or PackGQA",
             ),
-            (self.tile_m not in (None, tile_m) or self.tile_n not in (None, tile_n), f"tiles other than {tile_m}/{tile_n}"),
+            (
+                self.tile_m not in (None, tile_m) or self.tile_n not in (None, tile_n, *((256,) if self._fp8 else ())),
+                f"tiles other than {tile_m}/{tile_n}" + (" or 128/256" if self._fp8 else ""),
+            ),
             (self.cga not in (None, 1), "CGA other than 1"),
-            (self.q_desc.dtype not in (torch.float16, torch.bfloat16), "Q/K/V/O other than FP16/BF16"),
+            (self.q_desc.dtype not in (torch.float16, torch.bfloat16) and not self._fp8, "Q/K/V/O other than FP16/BF16"),
             (self.lse_desc is not None and self.lse_desc.dtype != torch.float32, "Stats other than FP32"),
             (any(value >= 2**31 for value in (b, h_q, h_kv, s_q, s_kv)), "graph dimensions outside positive Int32"),
         )
@@ -6564,7 +6599,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         sched = self.sched_policy
         if sched is None:
             # The shared heuristic's first candidate and the sibling adapters' rule.
-            sched = SCHED_NATURAL if self.thd or not self.is_causal else _causal_sched_policy(s_kv, d_qk, d_v, elem_bytes=2)
+            sched = SCHED_NATURAL if self.thd or not self.is_causal else _causal_sched_policy(s_kv, d_qk, d_v, elem_bytes=1 if self._fp8 else 2)
         self._not_implemented_error_if(
             sched not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2), "SM90 SDPA supports only NATURAL/LPT/LPT_L2 single-tile scheduling"
         )
@@ -6592,10 +6627,10 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             self._not_implemented_error_if(max(b * self.split_kv, units) >= 2**31, "SM90 split-KV batch planes and flat grid must fit positive Int32")
         # D128 only, read at call time (the module constants above); causal plans as D128_PERSISTENT_CAUSAL_WALK says.
         persistent, causal_walk = _sm90_d128_persistence(self.flavor, band["causal"])
-        if self.seq_q_lens_present or self.seq_kv_lens_present:
+        if self.seq_q_lens_present or self.seq_kv_lens_present or self._fp8:
             # Runtime lengths can make any item empty. The dedicated D128
             # persistent loop requires KV work in every item; use its existing
-            # one-tile pipeline, which owns and writes empty output rows too.
+            # one-tile pipeline, which owns and writes empty output rows too. FP8 has only the one-tile pipeline.
             persistent, causal_walk = False, 0
         # A causal record of the walk's rule walks NATURAL unless the caller pinned an order: the stride it may keep
         # then runs a group's Q tiles in one round (D128_PERSISTENT_CAUSAL_WALK's comment). The one-tile record keeps
@@ -6604,7 +6639,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         if causal_walk and self.sched_policy is None:
             sched = SCHED_NATURAL
         self.params = Sm90TemplateParams(
-            dtype_qkv=DTYPE_BF16 if self.q_desc.dtype == torch.bfloat16 else DTYPE_FP16,
+            dtype_qkv=_SM100_DTYPE_QKV_CODE[self.q_desc.dtype] if self._fp8 else DTYPE_BF16 if self.q_desc.dtype == torch.bfloat16 else DTYPE_FP16,
             head_tile=next(width for width in (128, 256, 512, 576) if max(d_qk, d_v) <= width),
             **band,
             thd_varlen=self.thd,
@@ -6637,6 +6672,18 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             kv_scale_th=self.kv_scale_th,
             v_sf_swizzled=self.nvfp4_v_sf_swizzled,
         )
+        if self._fp8:
+            # 256-key tiles without the intra-warpgroup overlap lead a full band; a causal band keeps 128-key overlapped
+            # tiles, whose diagonal wastes less. A pinned TILE_N picks either.
+            fp8_kv_tile = self.tile_n or (128 if self.is_causal else 256)
+            self.params = replace(
+                self.params,
+                dtype_o=_SM100_DTYPE_QKV_CODE[self.o_desc.dtype],
+                kv_tile=fp8_kv_tile,
+                intra_wg_overlap=fp8_kv_tile == 128,
+                has_amax=self.has_amax_o,
+            )
+        self._prepared_fp8 = self._fp8
         self._native_d64 = selected_kernel.native_d64 if selected_kernel is not None else False
         if selected_kernel is None and (d_qk, d_v) == (64, 64) and not self.paged:
             from cudnn.sdpa.fwd.config_sm90 import native_d64_mismatch
@@ -6747,11 +6794,21 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         bound as ``seq_kv_lens``; a dense split plan holds O/Stats partials, and a dense claim-counter record
         (causal_claim) its work-item counter (config_sm90.D128_CLAIM_WORKSPACE_BYTES, word 0)."""
         self._ensure_support_checked()
+        if self._prepared_fp8:
+            return self._prepared_quant_offset() + ws_align(8)
         if not self.thd:
             if self.split_kv > 1:
                 return self._split_workspace_bytes()
             return _SM90_D128_CLAIM_WORKSPACE_BYTES if self.params.causal_claim else 0
         return self._thd_workspace_layout()[1]
+
+    def _prepared_quant_offset(self):
+        # Dense unsplit FP8 plans carve nothing else from the workspace.
+        return 0
+
+    def _prepared_softmax_scale(self, scale):
+        # SM90 hosts take the scale in natural units.
+        return scale
 
     def _thd_workspace_layout(self):
         """``(split layout or None, scratch bytes)``: the THD metadata and maps, then a split's
@@ -6795,15 +6852,34 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         bias_tensor: Optional[torch.Tensor] = None,
         score_max_tensor: Optional[torch.Tensor] = None,
         score_sum_exp_tensor: Optional[torch.Tensor] = None,
+        descale_q: Optional[torch.Tensor] = None,
+        descale_k: Optional[torch.Tensor] = None,
+        descale_v: Optional[torch.Tensor] = None,
+        scale_o: Optional[torch.Tensor] = None,
+        amax_o: Optional[torch.Tensor] = None,
+        descale_s: Optional[torch.Tensor] = None,
+        scale_s: Optional[torch.Tensor] = None,
     ) -> None:
         """Execute tensors matching the compiled specialization, on the plan's device: the launcher only checks that operands agree.
 
         ``bias_tensor`` (appended) is the ``sample_bias`` plan's additive bias; the prepared binder checks its
         dtype, shape, strides, alignment and device against the declaration. ``score_max_tensor`` / ``score_sum_exp_tensor``
-        (appended) are the THD plan's ``sample_score_max`` / ``sample_score_sum_exp`` outputs, laid out like Stats."""
+        (appended) are the THD plan's ``sample_score_max`` / ``sample_score_sum_exp`` outputs, laid out like Stats.
+
+        ``descale_q`` .. ``scale_s`` (appended, per-tensor FP8 only): one-element FP32 device scalars, as on the SM100
+        adapter. descale_q / descale_k / descale_v are required; an omitted scale_o / descale_s / scale_s is 1; amax_o
+        receives max |O| before scale_o when the plan has an Amax_O."""
         self._logger.debug("Entering execute")
         if self._compiled_kernel is None:
             raise RuntimeError("SM90 SDPA: execute requires a compiled plan; runtime JIT is forbidden")
+        quant = dict(descale_q=descale_q, descale_k=descale_k, descale_v=descale_v, scale_o=scale_o, amax_o=amax_o, descale_s=descale_s, scale_s=scale_s)
+        if not self._prepared_fp8:
+            given = [name for name, t in quant.items() if t is not None]
+            self._value_error_if(bool(given), f"{', '.join(given)} apply to per-tensor FP8 plans only")
+        else:
+            for name in ("descale_q", "descale_k", "descale_v"):
+                self._value_error_if(quant[name] is None, f"{name} is required by this per-tensor FP8 specialization")
+            self._value_error_if(amax_o is not None and not self.has_amax_o, "this specialization was compiled with has_amax_o=False; it produces no Amax_O")
         self._value_error_if(self.bias_desc is not None and bias_tensor is None, "bias_tensor is required by this compiled specialization")
         self._value_error_if(
             self.bias_desc is None and bias_tensor is not None, "this specialization was compiled without a bias; construct the API with sample_bias"
@@ -6841,6 +6917,12 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                     any(size != 1 and actual != expected for size, actual, expected in zip(desc.shape, tensor.stride(), strides)),
                     f"{desc.name} tensor stride mismatch: expected {strides} (size-1 axes ignored), got {tensor.stride()}",
                 )
+        if self._prepared_fp8:
+            self._execute_fp8_prepared(
+                q_tensor, k_tensor, v_tensor, o_tensor, lse_tensor, sinks, seq_q_lens, seq_kv_lens, quant, scale, workspace, current_stream
+            )
+            self._logger.debug("execute (FP8 per-tensor) completed")
+            return
         spec = self._thd_spec if self.thd else self._dense_spec
         if self.thd:
             if workspace is None:
