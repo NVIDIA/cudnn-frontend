@@ -6,8 +6,9 @@ child process compiles.  Not a test module; imported by name (``test/python`` is
 
 The two lint rules, per ``.entry`` / ``.func`` body of a PTX text:
 
-* S1: no global access (``ld.global`` / ``st.global`` / ``atom.global`` / ``red.global`` / ``cp.async.bulk`` / ``cp.reduce.async.bulk``)
-  and no ``clusterlaunchcontrol`` in front of the body's first ``griddepcontrol.wait``.
+* S1: no global access (``ld.global`` / ``st.global`` / ``atom.global`` / ``red.global`` / ``cp.async.bulk``, its tensor L2 prefetch
+  included / ``cp.reduce.async.bulk`` / a ``prefetch`` into L1 or L2) and no ``clusterlaunchcontrol`` in front of the body's first
+  ``griddepcontrol.wait``.  A prefetch is a weak read in the memory model: ahead of the wait it races a predecessor's write.
 * S2: every kernel LAUNCHED with PDL holds a ``griddepcontrol.wait``.  Which kernels are PDL launches is not in the PTX: the probe
   child records it at the DSL's launch op (:func:`dump_ptx`), and :func:`pdl_lint` checks every recorded PDL launch, so a kernel
   that never waits is a failure, not a body the lint skips.
@@ -28,7 +29,10 @@ import time
 from typing import Dict, List, NamedTuple
 
 _BODY = re.compile(r"^\s*(?:\.visible\s+|\.weak\s+)?\.(?:entry|func)\s+(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)", re.M)
-_GLOBAL = re.compile(r"^\s*(?:@!?%\w+\s+)?(?:ld|st|atom|red)(?:\.\w+)*\.global\b|^\s*(?:@!?%\w+\s+)?cp\.(?:reduce\.)?async\.bulk\b|clusterlaunchcontrol")
+_GLOBAL = re.compile(
+    r"^\s*(?:@!?%\w+\s+)?(?:ld|st|atom|red)(?:\.\w+)*\.global\b|^\s*(?:@!?%\w+\s+)?cp\.(?:reduce\.)?async\.bulk\b"
+    r"|^\s*(?:@!?%\w+\s+)?prefetchu?(?:\.global)?\.L[12]\b|clusterlaunchcontrol"
+)
 _SPIN_LOAD = re.compile(r"^\s*(?:@!?%\w+\s+)?ld(?:\.\w+)*\.(?:acquire|relaxed|volatile)(?:\.\w+)*\.global\b|^\s*(?:@!?%\w+\s+)?ld\.volatile\.global\b")
 _LABEL = re.compile(r"^\s*(\$?[\w$]+):\s*$")
 _BRANCH = re.compile(r"\bbra(?:\.uni)?\s+(\$?[\w$]+)\s*;")
