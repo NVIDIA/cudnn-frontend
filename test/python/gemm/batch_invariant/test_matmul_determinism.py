@@ -96,6 +96,7 @@ def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device
     # Pin the chunk count and the placement; the schedule cache would otherwise key both placements alike.
     monkeypatch.setattr(_schedule, "_schedule_for_profile", _schedule._schedule_for_profile.__wrapped__)
     monkeypatch.setattr(_schedule, "chunks_for", lambda N, K, fmt="bf16": chunks)
+    monkeypatch.setattr(_schedule, "widen_in_kernel", lambda m, n: True)  # tf32: the converter warps' ring and k-tiles
     w = w.to(weight_dtype)
 
     def build(rows, **fold):
@@ -120,13 +121,17 @@ def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device
 @pytest.mark.gpu_exclusive
 @pytest.mark.xdist_group(name="gpu_exclusive")
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "tf32"])
-def test_batch_invariant_matmul_pipeline_refill(gemm_device, weight_dtype):
+def test_batch_invariant_matmul_pipeline_refill(gemm_device, monkeypatch, weight_dtype):
     """tf32: the converter warps read each landed BF16 stage before the TMA refills it."""
+    from cudnn.gemm.batch_invariant import _schedule
     from cudnn.gemm.batch_invariant._schedule import select_schedule
     from warm_stress import StressCase, assert_warm_stress, stress_validation
 
     m, n, k = 2048, 2048, 2048
     widened = weight_dtype == torch.float32
+    if widened:
+        monkeypatch.setattr(_schedule, "_schedule_for_profile", _schedule._schedule_for_profile.__wrapped__)
+        monkeypatch.setattr(_schedule, "widen_in_kernel", lambda m, n: True)
     schedule = select_schedule(m, n, k, "k" if widened else "n", gemm_device.index, in_fmt="tf32" if widened else "bf16", widen_a=widened)
     rng = torch.Generator().manual_seed(83)
     a = torch.randint(-4, 5, (m, k), generator=rng).to(device=gemm_device, dtype=torch.bfloat16)

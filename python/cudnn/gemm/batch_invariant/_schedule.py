@@ -35,8 +35,12 @@ CHAIN_MAX_N = 256
 # tf32 weights (routers): the same rule at half the chain (twice the bytes per element) and up to TF32_CHAIN_MAX_N columns
 TF32_CHAIN_MAX_K = 1024
 TF32_CHAIN_MAX_N = 2048
-# the widened tf32 placement up to this many rows: `_widened_decode`
-TF32_DECODE_M = 256
+# `widen_in_kernel`: the in-kernel widen up to TF32_WIDEN_KERNEL_DECODE_M rows on weights up to TF32_WIDEN_KERNEL_MAX_N columns,
+# and from TF32_WIDEN_KERNEL_NARROW_M rows on weights up to TF32_WIDEN_KERNEL_NARROW_N columns
+TF32_WIDEN_KERNEL_MAX_N = 2048
+TF32_WIDEN_KERNEL_DECODE_M = 32
+TF32_WIDEN_KERNEL_NARROW_N = 256
+TF32_WIDEN_KERNEL_NARROW_M = 512
 # bytes of weight per smem stage the widened decode placement aims at: below it the per-stage hand-off, not the stream, paces a CTA
 TF32_STAGE_B_BYTES = 16384
 # ... and the most bytes one stage (FP32 A rows, BF16 landing, weight) may take, so the ring keeps several stages in flight
@@ -93,6 +97,9 @@ class Geometry:
     knobs: Knobs
     total_clusters: int
     resident_clusters: int
+    #: tf32 with a BF16 activation: "kernel" (converter warps widen it in shared memory) or "prepass" (a cast kernel widens
+    #: it into the workspace and the GEMM reads FP32); "" otherwise. Both read the same values, so the bits are the same.
+    widen: str = ""
 
 
 @lru_cache(maxsize=None)
@@ -134,6 +141,13 @@ def _instruction_format(in_fmt, n, k, family):
     return mx_class_for(in_fmt, family)
 
 
+def widen_in_kernel(m: int, n: int) -> bool:
+    """Where a BF16 activation is widened (measured, B300). In the kernel each N tile widens its own copy of A on the 1-CTA
+    instruction; the cast pass widens A once, at the cost of a launch and 6 bytes per element of traffic. The kernel wins
+    when the launch dominates (decode) or when one or two N tiles cover the weight (a narrow router at large M)."""
+    return n <= TF32_WIDEN_KERNEL_MAX_N and (m <= TF32_WIDEN_KERNEL_DECODE_M or (n <= TF32_WIDEN_KERNEL_NARROW_N and m >= TF32_WIDEN_KERNEL_NARROW_M))
+
+
 def _widened_decode(candidates, m, n, chunks, sm_count):
     """The widened tf32 decode placement: the 64-row 1-CTA instruction with the in-cluster fold of every chunk, the narrowest
     tile N of at least 32 whose tiles fit one wave, and the k-tile that gives one smem stage TF32_STAGE_B_BYTES of weight
@@ -157,7 +171,7 @@ def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a=F
         candidates = [c for c in candidates if widen_ok(c, k, b_major, chunks)] if widen_a else [c for c in candidates if not c.k_block]
     if not candidates:
         raise NotImplementedError(f"no batch_invariant_gemm placement for {(m, n, k)} in {fmt}, layout {b_major}, chunks {chunks}")
-    if widen_a and m <= TF32_DECODE_M:
+    if widen_a and m <= TF32_WIDEN_KERNEL_DECODE_M:
         knobs = _widened_decode(candidates, m, n, chunks, sm_count)
         if knobs is not None:
             return knobs
@@ -175,7 +189,8 @@ def _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a=F
 
 def select_schedule(m, n, k, b_major, device, *, in_fmt="bf16", batch=1, widen_a=False):
     """Select the instruction, chunk fold, persistent tile order and grid for a graph plan. ``widen_a``: the tf32 class with
-    a BF16 activation (the chunk count is the FP32 activation's, so both give the same bits)."""
+    a BF16 activation; ``Geometry.widen`` says where it is widened. The chunk count is the FP32 activation's, so both give
+    the same bits."""
     if min(m, n, k, batch) <= 0 or max(m, n, k, batch) >= 2**31:
         raise NotImplementedError("batch_invariant_gemm requires positive int32 dimensions")
     part, sm_count, l2, capacity = _hardware(device)
@@ -189,7 +204,8 @@ def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, c
     capacity = dict(capacities)
     fmt = _instruction_format(in_fmt, n, k, part.family)
     chunks = chunks_for(n, k, fmt)
-    knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen_a)
+    widen = ("kernel" if widen_in_kernel(m, n) else "prepass") if widen_a else ""
+    knobs = _pick(m, n, k, b_major, fmt, chunks, part, sm_count, l2, capacity, widen == "kernel")
     pm, pn = (n, m) if knobs.swap_ab else (m, n)
     cm, cn = knobs.cluster_shape_mn
     rows, cols = knobs.cta_tile_mn
@@ -206,4 +222,4 @@ def _schedule_for_profile(m, n, k, b_major, in_fmt, batch, part, sm_count, l2, c
     slow_axis = clusters_m if knobs.raster_along == "m" else clusters_n
     if max(total * size, total - 1 + advance, slow_axis * knobs.swizzle_size) >= 2**31:
         raise NotImplementedError("batch_invariant_gemm matrix geometry exceeds the persistent scheduler's int32 counters")
-    return Geometry(fmt, chunks, knobs, total, resident)
+    return Geometry(fmt, chunks, knobs, total, resident, widen)
