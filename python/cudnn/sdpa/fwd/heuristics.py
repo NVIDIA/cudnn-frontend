@@ -4979,6 +4979,11 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         policy_facts = replace(
             policy_facts, kv_block_descale_k_t=None, kv_block_descale_v_t=None, kv_block_descale_v_swizzled=False, kv_dtype=data_type.FP8_E4M3
         )
+    small_pages = facts.has_paged_kv and 0 < facts.page_size < 8
+    if small_pages:
+        # Pages below one TMA box: the policy generates the knob sets of 8-key pages; only implementations with a gather stage
+        # (Capabilities.small_pages) admit the real facts below.
+        policy_facts = replace(policy_facts, page_size=8)
     if mismatch(policy.capabilities, policy_facts) is not None:
         return []
     sets = (
@@ -4987,11 +4992,11 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         else [_fallback_knobs(policy, policy_facts)]
     )
     by_name = {s.name: s for s in ENGINE_SPECS}
-    out = []
-    for knobs in sets:
+
+    def resolve(knobs):
         if mismatch(policy.capabilities, policy_facts, knobs) is not None:
             if knobs.split_kv != 1 or launch_grid_mismatch(policy.capabilities, policy_facts, knobs) is None:
-                continue
+                return None
             knobs = next(
                 (
                     lpt
@@ -5001,21 +5006,28 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
                 None,
             )
             if knobs is None:
-                continue
+                return None
         geometry = select_geometry(facts, knobs)
         engine_id = offered.get(geometry.implementation)
         if engine_id is None:
-            continue
+            return None
         resolved = geometry.canonical_knobs(knobs)
         if mismatch(by_name[geometry.implementation].capabilities, facts, resolved) is not None:
-            continue
+            return None
         if True in by_name[geometry.implementation].capabilities.cluster_reduces and fused_selected(facts, resolved):
             # Same set, same split; only the launch count differs. Honoured or never listed: the row re-checks the marked set.
             fused = replace(resolved, cluster_reduce=True)
             if mismatch(by_name[geometry.implementation].capabilities, facts, fused) is None:
                 resolved = fused
-        plan = PlanConfig(engine_id, resolved)
-        if plan not in out:
+        return PlanConfig(engine_id, resolved)
+
+    out = []
+    for knobs in sets:
+        plan = resolve(knobs)
+        if plan is None and small_pages and knobs.cga not in (None, 1):
+            # Only one-CTA bodies gather small pages: a cluster's knob set falls back to its one-CTA twin.
+            plan = resolve(replace(knobs, cga=1))
+        if plan is not None and plan not in out:
             out.append(plan)
     return out
 

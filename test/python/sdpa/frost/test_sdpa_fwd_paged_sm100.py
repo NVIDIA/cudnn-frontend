@@ -731,6 +731,178 @@ def test_paged_graph_declines_off_contract():
     assert not _offers(_build(16, padding=False)), "paged KV requires the padding mask"
 
 
+# --- pages of 1 / 2 / 4 keys ------------------------------------------------------
+#
+# Below one 8-row TMA box the single-Q body's TMA-LDG warp (D128) and the swap-AB decode body's gather warps (D128 / D256)
+# copy K / V rows with cp.async into the layout the boxes write, so a plan stores the same bytes at page 1 as at page 16.
+
+SMALL_PAGE_CASES = {
+    # name: (d, B, H, KH, s_q, lens, hnd, kwargs)
+    "decode": (128, 5, 8, 2, 1, [300, 77, 0, 1, 1024], False, dict(stats=True)),
+    "mtp_sink": (128, 4, 32, 8, 4, [517, 4, 130, 2049], True, dict(causal_br=True, sink=True, stats=True)),
+    "window": (128, 3, 16, 2, 2, [700, 129, 2048], False, dict(causal_br=True, window_left=33)),
+    "prefill": (128, 2, 8, 8, 96, [96, 1000], True, dict(causal_br=True, stats=True)),
+    "d256_decode": (256, 4, 16, 2, 1, [300, 1, 0, 1500], False, dict(stats=True)),
+    "d256_mtp_window": (256, 3, 8, 2, 4, [700, 4, 2048], True, dict(causal_br=True, window_left=100)),
+}
+
+
+def _check_small_pages(page, case):
+    d, B, H, KH, s_q, lens, hnd, kw = SMALL_PAGE_CASES[case]
+    _run_graph(B, H, KH, d, page, -(-max(lens) // page) + 1, lens, hnd, dtype=torch.bfloat16, s_q=s_q, replay=True, **kw)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("case", ["decode", "d256_decode"])
+def test_paged_graph_small_pages(case):
+    """A page of one key: D128 and D256 decode with Stats, empty and one-key sequences, under CUDA graph replay."""
+    _check_small_pages(1, case)
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("case", list(SMALL_PAGE_CASES))
+@pytest.mark.parametrize("page", [1, 2, 4])
+def test_paged_graph_small_pages_sweep(page, case):
+    """Pages of 1, 2 and 4 keys on decode, multi-token decode with a sink, a sliding window and prefill-shaped rows."""
+    _check_small_pages(page, case)
+
+
+def _small_page_graph(q_gpu, k_pool, v_pool, bt, lens, page, s_q):
+    """The bottom-right causal graph over NHD pools of ``page``-key pages laid out by ``bt``; returns (graph, variant pack, O)."""
+    import cudnn
+    import cudnn.sdpa  # noqa: F401
+
+    B, H, d = q_gpu.shape[0], q_gpu.shape[1], q_gpu.shape[-1]
+    k_c, v_c = k_pool.permute(0, 2, 1, 3), v_pool.permute(0, 2, 1, 3)
+    o_gpu = torch.empty(B, s_q, H, d, device="cuda", dtype=q_gpu.dtype).transpose(1, 2)
+    slq = torch.full((B, 1, 1, 1), s_q, dtype=torch.int32, device="cuda")
+    slk = torch.tensor(lens, dtype=torch.int32, device="cuda").view(B, 1, 1, 1)
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    q, k, v, tk, tv = g.tensor_like(q_gpu), g.tensor_like(k_c), g.tensor_like(v_c), g.tensor_like(bt), g.tensor_like(bt)
+    sq_t, sk_t = g.tensor_like(slq), g.tensor_like(slk)
+    o, _ = g.sdpa(
+        name="sdpa",
+        q=q,
+        k=k,
+        v=v,
+        generate_stats=False,
+        attn_scale=1.0 / math.sqrt(d),
+        use_padding_mask=True,
+        seq_len_q=sq_t,
+        seq_len_kv=sk_t,
+        paged_attention_k_table=tk,
+        paged_attention_v_table=tv,
+        paged_attention_max_seq_len_kv=bt.shape[2] * page,
+        diagonal_alignment=cudnn.diagonal_alignment.BOTTOM_RIGHT,
+        diagonal_band_right_bound=0,
+    )
+    o.set_output(True).set_dim(o_gpu.shape).set_stride(o_gpu.stride())
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    return g, {q: q_gpu, k: k_c, v: v_c, tk: bt, tv: bt, sq_t: slq, sk_t: slk, o: o_gpu}, o_gpu
+
+
+def _execute(g, vp, o, index):
+    g.select_plan(index)
+    g.build_plans()
+    ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+    o.fill_(float("nan"))
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    return o.clone()
+
+
+def _small_page_pair(d, page, s_q, lens, H=32, KH=8):
+    """The same requests over page-16 pools and over ``page``-key pools holding the same K / V rows in shuffled pages; the
+    table slots past each request's pages point at NaN pages. Returns the page-16 and small-page (graph, pack, O)."""
+    torch.manual_seed(0)
+    B, big = len(lens), 16
+    pages16 = -(-max(lens) // big)
+    q_gpu = torch.randn(B, s_q, H, d, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    k16 = torch.randn(B * pages16, big, KH, d, device="cuda", dtype=torch.bfloat16)
+    v16 = torch.randn_like(k16)
+    bt16 = torch.arange(B * pages16, device="cuda", dtype=torch.int32).view(B, 1, pages16, 1)
+    per, spare = big // page, 7
+    n_small = B * pages16 * per
+    perm = torch.randperm(n_small + spare, device="cuda")
+    k_small = torch.full((n_small + spare, page, KH, d), float("nan"), device="cuda", dtype=torch.bfloat16)
+    v_small = torch.full_like(k_small, float("nan"))
+    k_small[perm[:n_small]] = k16.reshape(-1, page, KH, d)
+    v_small[perm[:n_small]] = v16.reshape(-1, page, KH, d)
+    bt_small = perm[:n_small].to(torch.int32).view(B, 1, pages16 * per, 1).contiguous()
+    for b, n in enumerate(lens):
+        bt_small[b, 0, -(-n // page) :, 0] = perm[n_small + b % spare].to(torch.int32)
+    return _small_page_graph(q_gpu, k16, v16, bt16, lens, big, s_q), _small_page_graph(q_gpu, k_small, v_small, bt_small, lens, page, s_q)
+
+
+def _check_small_page_bytes(d, page, s_q):
+    """Every FROST plan offered at ``page`` stores the bytes the same plan (engine and knobs) stores at page 16."""
+    (ref_g, ref_vp, ref_o), (g, vp, o) = _small_page_pair(d, page, s_q, [1, 517, 2048, 130])
+    seen = []
+    for i in range(len(g.plans)):
+        name = g.get_plan_name_at_index(i)
+        if not name.startswith("sdpa_fwd_sm100_"):
+            continue
+        engine, knobs = g.get_engine_and_knobs_at_index(i)
+        got = _execute(g, vp, o, i)
+        ref_g.create_execution_plan(engine, knobs)
+        want = _execute(ref_g, ref_vp, ref_o, len(ref_g.plans) - 1)
+        assert not torch.isnan(got).any(), name
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16)), f"page {page}, plan {name}"
+        seen.append(name)
+    assert seen, f"no FROST plan at page {page}"
+    return seen
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d", [128, 256])
+def test_paged_graph_small_pages_keep_the_page16_bytes(d):
+    """Decode with eight packed rows: the swap-AB decode body's gather warps, and at D128 the single-Q body's warp gather."""
+    seen = _check_small_page_bytes(d, 1, 2)
+    assert any(n.startswith("sdpa_fwd_sm100_d256_swap_ab") for n in seen), seen
+
+
+@pytest.mark.L1
+@pytest.mark.parametrize("d, page, s_q", [(128, 2, 2), (128, 4, 2), (256, 4, 2), (128, 1, 64), (128, 4, 300)])
+def test_paged_graph_small_pages_keep_the_page16_bytes_sweep(d, page, s_q):
+    """Pages of 2 and 4 keys, and prefill-shaped rows on the single-Q body."""
+    _check_small_page_bytes(d, page, s_q)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("body, s_q", [("d256_swap_ab", 1), ("d128_single_q", 64)])
+def test_paged_graph_small_pages_under_warm_stress(body, s_q):
+    """Page 1: the gather warps refill the K / V ring many times per CTA. Warm launches and launches behind a shared-memory
+    poison store the bytes the same plan stores at page 16."""
+    import re
+
+    import warm_stress
+
+    lens = [2048, 1999, 1024, 777, 2047, 1500, 64, 2048] * (8 if s_q == 1 else 4)
+    (ref_g, ref_vp, ref_o), (g, vp, o) = _small_page_pair(128, 1, s_q, lens)
+    index = next((i for i in range(len(g.plans)) if g.get_plan_name_at_index(i).startswith(f"sdpa_fwd_sm100_{body}")), None)
+    assert index is not None, [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    name = g.get_plan_name_at_index(index)
+    engine, knobs = g.get_engine_and_knobs_at_index(index)
+    ref_g.create_execution_plan(engine, knobs)
+    want = _execute(ref_g, ref_vp, ref_o, len(ref_g.plans) - 1)
+    _execute(g, vp, o, index)
+    ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
+    knob = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", name)}
+    B, H, KH = len(lens), o.shape[1], 8
+    rows = s_q * (H // KH if knob["PACK_GQA"] else 1)
+    case = warm_stress.StressCase(
+        name=f"non-BI page-1 gather ({name}, S_q {s_q})",
+        launch=lambda: g.execute(vp, ws),
+        outputs={"o": o.transpose(1, 2)},
+        thread_blocks=B * (KH if knob["PACK_GQA"] else H) * -(-rows // knob["TILE_M"]) * knob["SPLIT_KV"],
+        refills_per_launch=2 * (KH if knob["PACK_GQA"] else H) * -(-rows // knob["TILE_M"]) * sum(-(-n // knob["TILE_N"]) for n in lens),
+        reference={"o": want.transpose(1, 2).contiguous()},
+    )
+    warm_stress.assert_warm_stress(case)
+
+
 # --- decode-shaped launches on the graph path ---------------------------------
 #
 # S_q * PACK_G <= 128 live Q rows per (batch, packed head) unit: the heuristics

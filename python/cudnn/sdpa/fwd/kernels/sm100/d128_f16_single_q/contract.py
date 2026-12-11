@@ -4,6 +4,8 @@
 """Fixed half single-Q body with D64/D128 and D192 geometry variants."""
 
 from dataclasses import dataclass, replace
+
+from cudnn import data_type
 from ..d192_half_contract import in_domain as in_d192_domain
 from ..small_half_contract import in_domain as in_small_domain
 
@@ -80,6 +82,12 @@ def mismatch(facts, knobs):
         return "half single-Q requires supported dtypes and a D32/D64/D128 or D192/V128 covering geometry on SM100/SM103"
     if facts.has_bias or facts.has_kv_mask or facts.has_score_max or facts.has_score_sum_exp:
         return "half single-Q has no bias, KV-mask or score-output stores"
+    if facts.has_paged_kv and facts.page_size < 8:
+        # The gather stage writes whole 128-element FP16 / BF16 rows.
+        if (facts.d_qk, facts.d_v) != (128, 128):
+            return "half single-Q gathers pages below 8 keys on the D128 tile only"
+        if facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
+            return "half single-Q gathers pages below 8 keys for FP16 / BF16 K/V only"
     if knobs is not None:
         if knobs.cga not in (None, 1) or knobs.tile_m not in (None, 128) or knobs.tile_n not in (None, 128):
             return "half single-Q requires a 128x128 physical tile and TILE_CGA_M=1"

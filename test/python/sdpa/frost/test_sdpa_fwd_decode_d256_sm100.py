@@ -825,7 +825,7 @@ def test_decode_prefill_backstop_rejects_decode_record():
         make_cfg_d256_decode(TemplateParams(decode_q_tile=16, pack_gqa=True, qh_per_kh=32))
     # A paged record with a degenerate page size is a ValueError like every other
     # rejected record, not a ZeroDivisionError out of the divisibility test.
-    for page in (0, 4, 48):
+    for page in (0, 3, 48):
         with pytest.raises(ValueError, match="page_size must be a positive multiple of 8"):
             make_cfg_d256_decode(TemplateParams(decode_q_tile=16, paged_kv=True, page_size=page, seq_kv_lens_present=True))
     cfg, _ = make_cfg_d256_decode(params)

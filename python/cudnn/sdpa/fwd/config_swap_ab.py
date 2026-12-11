@@ -80,7 +80,15 @@ class CfgD256DecodeBI(CfgD256Decode):
     GATHER_WARPS: int = 0
 
 
-# Gather warps for the batch-invariant decode over pages smaller than one 8-row TMA box.
+@dataclass(frozen=True)
+class CfgD256DecodeGather(CfgD256Decode):
+    """The decode body over pages of 1 / 2 / 4 keys outside the batch-invariant class: the gather warps alone. A subclass,
+    so the TMA-page records keep their fields."""
+
+    GATHER_WARPS: int = 0
+
+
+# Gather warps for the decode over pages smaller than one 8-row TMA box.
 BI_GATHER_PAGES = (1, 2, 4)
 _BI_GATHER_WARPS = 8
 
@@ -117,7 +125,7 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
             or (cfg.PAGE_SIZE >= 8 and cfg.PAGE_SIZE % 8 == 0 and (128 % cfg.PAGE_SIZE == 0 or cfg.PAGE_SIZE % 128 == 0))
             or (cfg.PAGE_SIZE in BI_GATHER_PAGES and getattr(cfg, "GATHER_WARPS", 0) > 0),
             "d256 decode: page_size must be a positive multiple of 8 that divides the 128-row tile or is a multiple of it "
-            "(pages of 1 / 2 / 4 keys: the batch-invariant gather body only)",
+            "(pages of 1 / 2 / 4 keys: the gather body only)",
         ),
         (
             getattr(cfg, "GATHER_WARPS", 0) == 0 or (cfg.PAGED_KV and cfg.PAGE_SIZE in BI_GATHER_PAGES),
@@ -188,8 +196,10 @@ def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D25
     if decode_head_dim not in (128, 256):
         raise ValueError("swap-AB decode: head-dimension envelope must be 128 or 256")
     bi = _bi_fields(params, decode_head_dim)
+    if not bi and params.paged_kv and int(params.page_size) in BI_GATHER_PAGES:
+        bi = dict(GATHER_WARPS=_BI_GATHER_WARPS)
     gather_warps = bi.get("GATHER_WARPS", 0)
-    cfg = (CfgD256DecodeBI if bi else CfgD256Decode)(
+    cfg = (CfgD256DecodeBI if params.batch_invariant else CfgD256DecodeGather if gather_warps else CfgD256Decode)(
         TILE_K=decode_head_dim,
         TILE_O=decode_head_dim,
         N_Q=int(params.decode_q_tile),
