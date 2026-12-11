@@ -30,6 +30,7 @@ The experimental API catalog includes:
 - [FLA Integration Shims](/operations/LinearAttention/fla)
 - [Linear Attention in JAX](/operations/LinearAttention/linear_attention_jax) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/linear_attention_jax.md)) — Gated DeltaNet, Kimi Delta Attention, Gated DeltaNet v2, Gated DeltaProduct, and Mamba-2, and the context-parallel summaries of all five families
 - [Fused GDN Decode / Verify Steps as a FlashInfer Backend (SM100 / SM120)](/operations/LinearAttention/gdn_decode_flashinfer_backend) — the fused Gated DeltaNet decode step and MTP verify step of a Qwen 3.5-architecture dense model's GDN sub-layer as one FROST launch each, registered as the `frost_fe` backend of FlashInfer's experimental Qwen 3.5 GDN block (bf16 operands, fp32 state, FP8 output)
+- [Batch-invariant routed MoE forward](/operations/MoeGroupedMatmul/batch_invariant_moe) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/moe/batch_invariant_moe.md)) — BF16, calibrated per-tensor FP8 and block-scaled FP4 expert FFNs with logits or precomputed routing
 - [Shared-Expert Decode Pair (SM100-class)](/operations/MoeGroupedMatmul/shared_expert_decode) — the bf16 shared expert next to a routed MoE at decode-time token counts (1 .. 24) as two FROST launches (gate_up + SiLU-mul with the gate logit, down + sigmoid gate), bitwise repeatable and batch-invariant
 - [CuTe MoK (SM100 / SM103)](/operations/MoeGroupedMatmul/cutemok) — one expert-parallel MoE layer (token dispatch across ranks, the routed and shared experts' SwiGLU MLPs, combine) as one persistent CuTe DSL megakernel per direction, BF16 or MXFP8 routed weights, derived from Mixture-of-Kittens
 - [Attention Gate + Quantize Decode Step (SM100-class)](/operations/Attention/gate_quant_decode) — the sigmoid output gate of an attention block fused with the static FP8 (E4M3) quantization of the following projection's input, at decode-time row counts (1 .. 160), as one FROST launch (bf16 in, E4M3 out), bitwise repeatable and batch-invariant
@@ -90,9 +91,11 @@ The experimental API catalog includes:
 - [Compact GQA Backward (SM107)](/operations/Attention/compact_gqa_backward)
 - [Packed GQA training (Cake)](/operations/gqa_training)
 - [NVFP4 Attention QAT Backward](/operations/Attention/nvfp4_attention_qat_backward)
+- [DeCo Attention, NVFP4 QK with compensation channels and FP8 PV (SM100 / SM103, experimental)](/operations/Attention/deco_attention) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/attention/deco_attention.md))
 - [RMSNorm + SiLU](/operations/Normalizations/rmsnorm_silu)
 - [Fused Conv3D + Bias + Residual + RMSNorm + SiLU](/operations/Convolutions/conv3d_postops)
 - [NVFP4 Block-Scale Conversion](/operations/BlockScaling/nvfp4_block_scale_conversion)
+- [Fused NVFP4 Quantize-Dequantize (QDQ)](/operations/BlockScaling/nvfp4_qdq) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/block_scaling/nvfp4_qdq.md))
 - [Batch-invariant MXFP8, MXFP4 and NVFP4 quantization](/operations/BlockScaling/batch_invariant_mx_quantize)
 - [FP4 Row Quantization Decode Step (SM100-class)](/operations/BlockScaling/row_quantize_fp4_decode)
 - [FP8 Row Quantization Decode Step (SM100-class)](/operations/Pointwise/row_quantize_fp8_decode)

@@ -579,6 +579,40 @@ def test_sm107_fp8_paged_decode_placement_structure():
 
 
 @pytest.mark.L0
+def test_sm107_fp8_paged_d128_q1_placement_structure():
+    """cc 10.7 per-tensor FP8 paged d128 single-row decode: a packed group in the measured range leads, except a short full cache
+    below one unit per SM, where each tier of the module's staircase trails from its unit count; a window leads at any length, and a
+    sink takes the verdict of the same graph without it. This pins the gate's structure, not a measured boundary."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm107_fp8")
+    sms = 208
+    base = dict(_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, d_qk=128, d_v=128, device_cc=(10, 7), s_q=1, causal=False, bottom_right=False)
+    lo, hi = placement.SM107_FP8_PAGED_D128_Q1_GROUPS
+    tiers = placement.SM107_FP8_PAGED_D128_Q1_TRAIL_KV_FROM_UNITS
+
+    def place(units, s_kv, group=hi, **over):
+        graph = {**base, "device_sm_count": sms, "b": units, "h_kv": 1, "h_q": group, "s_kv": s_kv}
+        return placement.place(spec, _facts(**{**graph, **over}))
+
+    L, T = placement.LEAD, placement.TRAIL
+    assert [keys for keys, _ in tiers] == sorted(keys for keys, _ in tiers) and [u for _, u in tiers] == sorted(u for _, u in tiers)
+    for keys, few in tiers:
+        assert [place(u, keys) for u in (few, sms - 1, sms)] == [T, T, L], (keys, few)
+        if few > 1:
+            assert place(few - 1, keys) == L, (keys, few)
+    longest = tiers[-1][0]
+    assert [place(u, longest + 1) for u in (1, sms - 1)] == [L, L]
+    assert [place(u, tiers[0][0], window_left=511) for u in (1, sms - 1)] == [L, L]
+    for keys, few in tiers:
+        # a bottom-right window as wide as the cache, or wider, walks the full cache
+        assert [place(few, keys, window_left=w) for w in (keys - 1, 2 * keys, keys - 2)] == [T, T, L], (keys, few)
+    assert [place(sms - 1, 4 * longest, group=g) for g in (1, lo - 1, lo, hi, hi * 2)] == [T, T, L, L, T]
+    for units, s_kv in ((sms - 1, longest), (sms - 1, 4 * longest), (1, tiers[0][0])):
+        assert place(units, s_kv, has_sink=True) == place(units, s_kv), (units, s_kv)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("name,cc", [("sdpa_fwd_prefill_sm100_fp8", (10, 0)), ("sdpa_fwd_prefill_sm100_fp8", (10, 3)), ("sdpa_fwd_prefill_sm107_fp8", (10, 7))])
 def test_fp8_decode_half_o_takes_the_e4m3_o_verdict(name, cc):
     """SM10x per-tensor FP8 decode / MTP: a BF16 or FP16 O (what FlashInfer and vLLM bind) takes the verdict of the same graph
@@ -647,6 +681,25 @@ def test_sm100_fp8_paged_d128_q1_unit_cap_per_o_dtype(cc):
             dtypes = (o, cudnn.data_type.HALF) if half else (o,)
             for dtype_o in dtypes:
                 assert placement.place(spec, _facts(**{**graph, "b": b_, "dtype_o": dtype_o})) == want, (cc, dtype_o, b_)
+
+
+@pytest.mark.L0
+def test_sm100_fp8_paged_d128_q1_group16_leads_past_the_unit_cap():
+    """A cc 10.0 half-O group of 16 at s_q == 1 leads past the unit cap (it rides sixteen live swap-AB columns); FP8 O, cc 10.3, a
+    group of 8 and a cache past the measured range keep the cap."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == "sdpa_fwd_prefill_sm100_fp8")
+    graph = {**_FP8_PAGED_DECODE, **_SM107_FP8_QUANT, "device_cc": (10, 0), "device_sm_count": 148, "s_q": 1, "h_kv": 4, "s_kv": 4096}
+    cap = placement.SM100_FP8_PAGED_D128_Q1[((10, 0), "BFLOAT16")][0]
+    past = {**graph, "b": cap // 4 + 1}
+    for dtype_o in (cudnn.data_type.BFLOAT16, cudnn.data_type.HALF):
+        assert placement.place(spec, _facts(**{**past, "h_q": 64, "dtype_o": dtype_o})) == placement.LEAD
+    assert placement.place(spec, _facts(**{**past, "h_q": 32})) == placement.TRAIL
+    assert placement.place(spec, _facts(**{**past, "h_q": 64, "device_cc": (10, 3)})) == placement.TRAIL
+    assert placement.place(spec, _facts(**{**past, "h_q": 64, "s_kv": heuristics.SM100_FP8_SWAP_AB_LIVE16_MAX_KV + 1})) == placement.TRAIL
+    fp8_cap = placement.SM100_FP8_PAGED_D128_Q1[((10, 0), "FP8_E4M3")][0]
+    assert placement.place(spec, _facts(**{**graph, "b": fp8_cap // 4 + 1, "h_q": 64, "dtype_o": cudnn.data_type.FP8_E4M3})) == placement.TRAIL
 
 
 @pytest.mark.L0

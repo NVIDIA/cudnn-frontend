@@ -1367,10 +1367,10 @@ class SM120FusedMultiHeadAttentionForward:
                         new_sum = row_sum[row_half] * alpha + cute.math.exp(sink_logit - new_max, fastmath=True)
                         row_sum_inv[row_half] = alpha / new_sum
                         row_lse[row_half] = new_max + cute.math.log(new_sum, fastmath=True)
-                    if cutlass.const_expr(self.page_size > 0):
+                    if cutlass.const_expr(bias is None):
                         # Extended sink limits: +inf owns all virtual-key mass;
-                        # -inf contributes none, including an empty denominator.
-                        # Keep the established unpaged epilogue unchanged.
+                        # -inf contributes none, including an empty denominator
+                        # (a keyless row stores O = 0, Stats = -inf, not 0/0).
                         if sink_logit == cutlass.Float32.inf:
                             row_sum_inv[row_half] = cutlass.Float32(0.0)
                             row_lse[row_half] = cutlass.Float32.inf

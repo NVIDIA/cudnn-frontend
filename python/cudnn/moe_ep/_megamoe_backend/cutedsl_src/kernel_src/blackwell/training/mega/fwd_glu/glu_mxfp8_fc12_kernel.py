@@ -108,7 +108,17 @@ class Sm100Mxfp8GluFc12Kernel:
         fc2_tma_stages: Optional[int] = None,
         weight_storage_mode: WeightStorageMode = "contiguous",
         use_stg_fc1_c: bool = False,
+        gate_up_interleaved: bool = True,
     ) -> None:
+        # Non-interleaved fc1 weight: rows [0, I) are gate and rows [I, 2I) are up.
+        if not gate_up_interleaved and (
+            static_expert_shape is None or static_expert_shape[1] % mma_tiler_mnk[1] != 0
+        ):
+            raise ValueError(
+                "gate_up_interleaved=False requires static_expert_shape with "
+                f"intermediate_gateup a multiple of {mma_tiler_mnk[1]}; got {static_expert_shape!r}."
+            )
+        self.gate_up_interleaved = gate_up_interleaved
         # Discrete TensorMaps, bulk stores, and top-k reduction use the shared
         # training ABI.  Keep the SM100 MMA/overlapping-accumulator geometry;
         # those memory and communication choices do not change its TMEM plan.
@@ -489,6 +499,7 @@ class Sm100Mxfp8GluFc12Kernel:
             generate_c=self.generate_c,
             use_stg_fc1=self.use_stg_fc1,
             use_stg_fc1_c=self.use_stg_fc1_c,
+            gate_up_interleaved=self.gate_up_interleaved,
             combine_format=getattr(self, "combine_format", None),
             act_func=self.act_func,
             fc2_use_bulk=self.fc2_use_bulk,
@@ -2177,6 +2188,38 @@ class Sm100Mxfp8GluFc12Kernel:
                         "fc1_weight_sf", tma_tensor_fc1_weight_sf, work_tile_info,
                     )
 
+                    fc1_b_slice_n = work_tile_info.tile_n_idx
+                    if cutlass.const_expr(not self.gate_up_interleaved):
+                        # Tile t pairs gate rows [t*N/2, +N/2) (V=0 CTA) with up rows [I + t*N/2, +N/2) (V=1 CTA).
+                        half_tile_n = self.mma_tiler[1] // 2
+                        gate_up_half_n = self.static_expert_shape[1] // 2
+                        fc1_tile_odd_rows = (
+                            work_tile_info.tile_n_idx % cutlass.Int32(2)
+                        ) * cutlass.Int32(half_tile_n)
+                        fc1_b_slice_n = work_tile_info.tile_n_idx // cutlass.Int32(2)
+                        real_b = cute.domain_offset(
+                            (
+                                mma_tile_coord_v * cutlass.Int32(gate_up_half_n - half_tile_n)
+                                + fc1_tile_odd_rows,
+                                0,
+                                0,
+                            ),
+                            real_b,
+                        )
+                        # SFB is multicast: the CTAs in the upper half of the cluster M load the up rows.
+                        sfb_is_up_half = block_in_cluster_coord_sfb_vmnk[1] // cutlass.Int32(
+                            self.cluster_shape_mn[0] // 2
+                        )
+                        real_sfb = cute.domain_offset(
+                            (
+                                sfb_is_up_half * cutlass.Int32(gate_up_half_n - half_tile_n)
+                                + fc1_tile_odd_rows,
+                                0,
+                                0,
+                            ),
+                            real_sfb,
+                        )
+
                     # N-K tiling for N-side weight (N=intermediate, K=hidden).
                     gB_nkl = cute.local_tile(
                         real_b,
@@ -2210,8 +2253,8 @@ class Sm100Mxfp8GluFc12Kernel:
                     tBgSFB = cute.filter_zeros(tBgSFB)
 
                     # Use tile_n_idx for N-side weight: invariant across token blocks.
-                    tBgB_slice = tBgB[(None, work_tile_info.tile_n_idx, None, 0)]
-                    tBgSFB_slice = tBgSFB[(None, work_tile_info.tile_n_idx, None, 0)]
+                    tBgB_slice = tBgB[(None, fc1_b_slice_n, None, 0)]
+                    tBgSFB_slice = tBgSFB[(None, fc1_b_slice_n, None, 0)]
 
                     b_producer.reset()
                     peek_b_empty_status = b_producer.try_acquire()

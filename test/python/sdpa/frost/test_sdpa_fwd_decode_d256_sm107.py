@@ -2715,7 +2715,7 @@ _SM107_DECODE_SPILL_PROBE = inspect.getsource(kernel_sass) + textwrap.dedent("""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
-    sass = kernel_sass(sass)
+    sass = kernel_sass(sass, numbered_renderings=True)
     print("SASS STL", sum(1 for ln in sass if "STL" in ln))
     print("SASS LDL", sum(1 for ln in sass if "LDL" in ln))
     print("SASS LINES", len(sass))
@@ -2740,7 +2740,7 @@ def _nvdisasm_candidates():
     return [c for c in dict.fromkeys(cands) if os.path.isfile(c) and os.access(c, os.X_OK)]
 
 
-@pytest.mark.host_only(80)
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize(
     ("g", "form"),
     [

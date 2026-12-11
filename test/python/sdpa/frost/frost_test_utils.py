@@ -648,8 +648,8 @@ print("SASS LINES", len(sass))
 """
 
 
-def kernel_sass(lines, symbol_prefix="cudnn_kernel__kernel"):
-    """Return instructions in one named kernel, excluding setup and reset entries."""
+def kernel_sass(lines, symbol_prefix="cudnn_kernel__kernel", *, numbered_renderings=False):
+    """Return one kernel's instructions. For aggregate diagnostics, include its numbered renderings when requested."""
     import re
 
     entries = {}
@@ -668,9 +668,16 @@ def kernel_sass(lines, symbol_prefix="cudnn_kernel__kernel"):
                 entries[current] = []
         elif current in entries:
             entries[current].append(line)
-    if len(entries) != 1 or not any(re.search(r"/\*\s*[0-9a-fA-F]+\s*\*/", line) and ";" in line for line in next(iter(entries.values()))):
+    if numbered_renderings and len(entries) > 1:
+        stems = {re.sub(r"_\d+$", "", name) for name in entries}
+        if len(stems) != 1 or not all(re.search(r"_\d+$", name) for name in entries):
+            raise AssertionError(f"expected numbered renderings of one attention kernel, found {list(entries)}")
+    elif len(entries) != 1:
         raise AssertionError(f"expected one nonempty attention text section, found {list(entries)}")
-    return next(iter(entries.values()))
+    for name, section in entries.items():
+        if not any(re.search(r"/\*\s*[0-9a-fA-F]+\s*\*/", line) and ";" in line for line in section):
+            raise AssertionError(f"empty attention text section {name}")
+    return [line for section in entries.values() for line in section]
 
 
 def sass_probe_source(body: str, counts: dict = SASS_OPCODE_COUNTS) -> str:

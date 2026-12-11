@@ -276,7 +276,7 @@ class _DeterministicReductionPolicy:
                         tile = cute.flat_divide(cute.flat_divide(row, (64,)), (32,))
                         acc += tile[tidx, j, i]
                     dim_idx = tidx // 4 + tidx % 4 * 8 + j * 32 + i * 64
-                    cur_mdKV_row[dim_idx] = self.element_dtype(acc)
+                    cur_mdKV_row[dim_idx] = mdKV.element_type(acc)
             if cutlass.const_expr(not self.same_hdim_kv):
                 for j in cutlass.range(2, unroll_full=True):
                     acc = Float32(0.0)
@@ -287,7 +287,7 @@ class _DeterministicReductionPolicy:
                         acc += tile[tidx, j, num_128_tiles]
                     k = tidx // 2 + j * 16
                     dim_idx = self.head_dim_main + (k // 8) * 16 + k % 8 + (tidx % 2) * 8
-                    cur_mdKV_row[dim_idx] = self.element_dtype(acc)
+                    cur_mdKV_row[dim_idx] = mdKV.element_type(acc)
 
     def dSink_grid_q(self, problem_shape):
         """Use one query-reduction block so each head has one dSink writer."""
@@ -675,7 +675,7 @@ class _FlashAttentionDSABackwardSm100DeterministicRelay(FlashAttentionDSABackwar
                         tile = cute.flat_divide(cute.flat_divide(row, (64,)), (32,))
                         acc += tile[tidx, j, i]
                     dim_idx = tidx // 4 + tidx % 4 * 8 + j * 32 + i * 64
-                    cur_mdKV_row[dim_idx] = self.element_dtype(acc)
+                    cur_mdKV_row[dim_idx] = mdKV.element_type(acc)
             if cutlass.const_expr(not self.same_hdim_kv):
                 for j in cutlass.range(2, unroll_full=True):
                     acc = Float32(0.0)
@@ -686,7 +686,7 @@ class _FlashAttentionDSABackwardSm100DeterministicRelay(FlashAttentionDSABackwar
                         acc += tile[tidx, j, num_128_tiles]
                     k = tidx // 2 + j * 16
                     dim_idx = self.head_dim_main + (k // 8) * 16 + k % 8 + (tidx % 2) * 8
-                    cur_mdKV_row[dim_idx] = self.element_dtype(acc)
+                    cur_mdKV_row[dim_idx] = mdKV.element_type(acc)
 
 
 class FlashAttentionDSABackwardSm100DeterministicCluster8(_FlashAttentionDSABackwardSm100DeterministicRelay):

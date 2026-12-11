@@ -230,7 +230,7 @@ class ThdLaunchSpec:
 
 # The host slot vocabulary the prepared launch binds: constants written once at build, and slots the native THD binder writes per call.
 _FILLED_AT_BUILD = frozenset(
-    "q_strides o_strides k_strides v_strides lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units n_splits seq_q_lens_addr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
+    "q_strides o_strides k_strides v_strides lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units n_splits split_rows split_sm_count seq_q_lens_addr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
     # The bias / kv_mask slots of the sm107 f16 d128-file host (dense-only arms; a THD plan never requests them).
@@ -394,7 +394,11 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
         put(name, None)
     put("thd_max_sq", int(api.s_q_max))
     put("n_thd_units", int(plan.units))
-    put("n_splits", int(api.split_kv))
+    # 0: the kernel chooses the count on the device within the partial budget (split_rows); otherwise the plan's count.
+    device_split = getattr(api, "split_kv_runtime", False) and isinstance(s.split_workspace, ThdDeviceSplitWorkspace)
+    put("n_splits", 0 if device_split else int(api.split_kv))
+    put("split_rows", int(s.split_workspace.rows) if device_split else 0)
+    put("split_sm_count", int(api._device_sm_count_for_split()) if device_split else 0)
     put("ragged_q_addr", 0)
     put("ragged_q_div", 1)
     put("seq_q_lens_addr", 0)
@@ -546,14 +550,34 @@ class ThdSplitWorkspace(NamedTuple):
     off_lse: int
 
 
-def thd_split_workspace(base_bytes: int, splits: int, capacity: int, heads: int, d_v: int, stats_slabs: int = 1):
-    """Fixed caller-owned partial regions shared by graph and standalone plans; ``stats_slabs`` Stats planes per split."""
-    if capacity <= 0 or capacity > _I32_MAX or splits <= 1:
+# The largest THD split count a device-chosen plan can take (the grid envelope and the count rule's cap).
+DEVICE_SPLIT_MAX = 16
+
+
+class ThdDeviceSplitWorkspace(NamedTuple):
+    """A device-chosen split count: ``splits`` is its maximum and ``rows`` the partial token budget it stays within."""
+
+    splits: int
+    capacity: int
+    off_o: int
+    off_lse: int
+    rows: int
+
+
+def thd_split_workspace(base_bytes: int, splits: int, capacity: int, heads: int, d_v: int, stats_slabs: int = 1, rows: Optional[int] = None):
+    """Fixed caller-owned partial regions shared by graph and standalone plans; ``stats_slabs`` Stats planes per split.
+
+    ``rows``: a device-chosen count's partial token budget (``splits`` is then its maximum); the regions hold ``rows`` tokens
+    and one count word follows the partial Stats."""
+    if capacity <= 0 or capacity > _I32_MAX or splits <= 1 or (rows is not None and not 0 < rows <= _I32_MAX):
         raise ValueError("packed split requires positive Int32 capacity and split_kv > 1")
+    tokens = splits * capacity if rows is None else rows
     off_o = (base_bytes + 255) // 256 * 256
-    off_lse = off_o + splits * capacity * heads * d_v * 4
-    scratch_bytes = (off_lse + stats_slabs * splits * capacity * heads * 4 + 255) // 256 * 256
-    return ThdSplitWorkspace(splits, capacity, off_o, off_lse), scratch_bytes
+    off_lse = off_o + tokens * heads * d_v * 4
+    scratch_bytes = (off_lse + stats_slabs * tokens * heads * 4 + (0 if rows is None else 16) + 255) // 256 * 256
+    if rows is None:
+        return ThdSplitWorkspace(splits, capacity, off_o, off_lse), scratch_bytes
+    return ThdDeviceSplitWorkspace(splits, capacity, off_o, off_lse, rows), scratch_bytes
 
 
 _NATIVE_THD_ROLES = ("q", "k", "v", "o", "q_lens", "kv_lens", "lse", "sinks", "block_table", "block_table_v", "score_max", "score_sum_exp")
