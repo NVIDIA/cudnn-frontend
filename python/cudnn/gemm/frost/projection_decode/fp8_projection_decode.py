@@ -14,22 +14,34 @@ scale and the weight scale; read on the device, never on the host), ``out`` [row
 fp32 accumulation in a fixed order per output element (the kernel module's docstring): the K axis is cut into ``split_k`` slices, each
 slice is one tensor-core chain in ascending K, the slice sums are added in slice order, the sum is scaled and cast once.
 
-NUMERICS AND PICKS.  The output bytes are a function of ``(geometry, split_k)`` on one runtime.  ``split_k`` is therefore fixed at
-construction -- given, or :func:`split_k_for` of the geometry alone -- and never depends on the row count: a caller that wants another
-split builds another entry and owns the statement that the two are different byte classes.  The default split is not a served class
+TWO SCALE FORMS, fixed at construction (``scale_form``).  ``"per_tensor"`` (the default): ``scale`` is that one fp32 element.
+``"per_channel_row"``: ``scale`` is the pair ``(weight_scale, activation_scale)`` -- ``weight_scale`` fp32 ``[OUT_FEATURES]`` or
+``[OUT_FEATURES, 1]``, one per weight row; ``activation_scale`` fp32 ``[rows]``, or ``[R, 1]`` with ``R >= rows`` of which the first
+``rows`` elements are read (a row quantiser's own scale buffer binds as it is) -- and the kernel forms
+``scale[t, n] = fp32(weight_scale[n] * activation_scale[t])`` first, one fp32 multiply, then multiplies the sum by it and casts:
+``out[t, n] = bf16(sum * (weight_scale[n] * activation_scale[t]))``, that association.  Both vectors are read on the device.
+
+NUMERICS AND PICKS.  The output bytes are a function of ``(geometry, split_k, scale_form)`` on one runtime.  ``split_k`` is therefore
+fixed at construction -- given, or :func:`split_k_for` of the geometry alone -- and never depends on the row count: a caller that wants
+another split builds another entry and owns the statement that the two are different byte classes.  The default split is not a served class
 at every geometry: where it is not, the entry is built with an explicit ``split_k`` (``split_k=1`` = one K slice per weight tile, no
 cluster reduction) and the decline names the splits the geometry is served at.  Everything else is a performance ``Form``
 (weight tile, ring stages, tensor-memory columns, token tile, the weight stream ahead of the dependent-launch wait, the release of the
 tensor memory): :func:`pick` per row count on THIS part's readings -- a measured form at the classes of ``ONE_WAVE_CLASSES``, the table
 row as written (not measured with this entry; its grid may take more than one wave) with the late tensor-memory release at every
 other class -- or the caller's ``form`` as a whole; no form changes a byte, and a row's bytes are the same alone and among up to 32
-rows.
+rows.  Every class of the per-channel-row form runs its row as written and releases the tensor memory late; a caller's own ``form``
+there says ``HOLD_TMEM=True`` (the early release is declined by name at construction).
 
-Served (declined otherwise, by name): the validated geometries and splits (``SERVED_CLASSES``), rows 1 .. 32, contiguous operands with
-32-byte aligned storage, every operand on the entry's device, a compute capability 10.x part, a CuTe DSL >= 4.8.0 that provides the
-``cutlass.cute.experimental`` layer the kernel is written on and whose bound compiler has the part's target (on compute capability
-10.7 the DSL's CUDA 13.4 compiler or a newer one: its CUDA 12 flavor has no such target and is declined by name before any compile).
-``out`` must not overlap ``weight``, ``activation`` or ``scale`` (not checked).
+Served (declined otherwise, by name): the validated geometries, splits and scale forms (``SERVED_CLASSES``), rows 1 .. 32, contiguous
+operands with 32-byte aligned storage (4-byte for a scale operand), every operand on the entry's device, a compute capability 10.x
+part, a CuTe DSL >= 4.8.0 that provides the ``cutlass.cute.experimental`` layer the kernel is written on and whose bound compiler has
+the part's target (on compute capability 10.7 the DSL's CUDA 13.4 compiler or a newer one: its CUDA 12 flavor has no such target and
+is declined by name before any compile).
+``out`` must not overlap ``weight``, ``activation`` or the per-tensor ``scale`` (not checked).  The two operands of the
+per-channel-row form ARE checked before every launch: ``weight_scale`` (its ``OUT_FEATURES`` elements) and ``activation_scale`` (its
+first ``rows`` elements, what the kernel reads) may not share a byte with ``out`` -- ``activation_scale`` is typically another
+kernel's output carved from a caller's buffer, and the result of an overlap would depend on the order thread blocks run in.
 
 THE ROW COUNT IS A COMPILE KEY (a stated deviation from python/cudnn/AGENTS.md Rule 4, bounded and precedented).  The kernel is
 specialised on ``rows`` (its output bounds and token tile are trace-time constants), so there is one rendering per row count: at most
@@ -40,13 +52,16 @@ cache hit; a launch at a row count that was not compiled compiles it on first us
 Launch knobs: ``pdl`` (default off) puts the programmatic-stream-serialization attribute on every launch; the kernel then waits for its
 predecessor right before it reads ``activation``, while the barrier inits, the tensor-memory allocation and the first weight K tiles
 run ahead of that wait.  CALLER OBLIGATION under ``pdl``: no kernel that can still be in flight when the launch starts writes
-``weight`` or ``scale``.  ``pdl_release`` (default: follows ``pdl``) releases the successor after the kernel's last weight issue: a
+``weight`` or ``scale`` -- in the per-channel-row form ``weight`` or ``weight_scale``; ``activation_scale`` may be a predecessor's
+output like ``activation`` (the kernel waits again right before it reads it).  ``pdl_release`` (default: follows ``pdl``) releases
+the successor after the kernel's last weight issue: a
 consumer launched behind it WITH the attribute may start while this kernel runs and must issue its own wait before it reads ``out``,
 and if it allocates tensor memory above that wait it must fit beside this kernel's columns (at most 96 per SM at the default forms);
 a consumer launched without the attribute is unaffected.
 
-Rules 1-5 on the execute path: views only (``view(torch.uint8)``, ``reshape(1)``), no conversion, no copy, no device allocation, no
-device read; the launch goes onto torch's current stream of the entry's device.
+Rules 1-5 on the execute path: views only (``view(torch.uint8)``, ``reshape(1)``; ``reshape(-1)`` and a leading slice of the two
+scale vectors), no conversion, no copy, no device allocation, no device read; the launch goes onto torch's current stream of the
+entry's device.
 
 ``out`` CAN BE A BUFFER ANOTHER DIRECT-CALL ENTRY OF THE DEVICE ALLOCATED FOR ITSELF AND RECORDED
 (``cudnn.frost.init_order``), whose initialization (a zero-fill, a fill torch adds under deterministic algorithms, a write its stream
@@ -68,6 +83,8 @@ from .kernel.fp8_projection_decode_config import (
     MAX_ROWS,
     NAME,
     OPERAND_ALIGN_BYTES,
+    SCALE_ALIGN_BYTES,
+    SCALE_PER_CHANNEL_ROW,
     SM100_SM_COUNT,
     SM100_SMEM_OPTIN_BYTES,
     SM100_SMEM_PER_SM_BYTES,
@@ -76,8 +93,9 @@ from .kernel.fp8_projection_decode_config import (
     Form,
     Geometry,
     Numerics,
-    check_geometry,
+    check_geometry_form,
     check_numerics,
+    check_scale_form,
     part_readings,
     pick,
     resolve_form,
@@ -107,6 +125,9 @@ DSL_LAYER = (
     ),
     ("cutlass.cute.nvgpu.tcgen05", ("commit", "make_tmem_copy", "CtaGroup", "Field")),
     ("cutlass.cutlass_dsl", ("dsl_user_op", "T")),
+    # the output tile and, in the per-channel-row scale form, its coordinates and the clamp of a padding row's scale index
+    ("cutlass.cute", ("local_tile", "make_identity_tensor")),
+    ("cutlass", ("min",)),
     # the tree's shim over the DSL names that moved between releases: it binds each from its owning module and falls back to the older
     # home, so the kernel never reads a deprecated alias; a DSL on which the shim itself does not import declines here, by name
     ("cudnn._cutlass_compat", ("LayoutEnum",)),
@@ -223,27 +244,38 @@ def _check_device(tensors, device, anchor) -> None:
             raise ValueError(f"{NAME}: every operand must live on one device, {whose} ({want}); {name} is on {t.device}")
 
 
-def check_binding(weight, activation, scale, out, device=None, geometry: Optional[Geometry] = None) -> int:
+def check_binding(weight, activation, scale, out, device=None, geometry: Optional[Geometry] = None, scale_form: Optional[str] = None) -> int:
     """The binding checks, run before every launch (compile-cache hits included): ``TypeError`` for a non-tensor or a dtype,
     ``ValueError`` for an inconsistent shape, alignment or device, ``NotImplementedError`` for a row count, a geometry or a memory
     layout this kernel does not serve (no copy is ever made to serve one).  Returns ``rows = activation.shape[0]``.  ``device`` (an
     entry's: a concrete CUDA ordinal) requires every operand on exactly that device; without it the operands must share ``weight``'s.
-    ``geometry`` defaults to the weight's own shape.  Host-only metadata arithmetic, no device work."""
+    ``geometry`` defaults to the weight's own shape.  ``scale_form`` (None = ``"per_tensor"``) says what ``scale`` is: one fp32 element,
+    or under ``"per_channel_row"`` the pair ``(weight_scale, activation_scale)`` -- ``TypeError`` for anything but a pair, each member
+    checked under its own name, and ``ValueError`` when the elements the kernel reads of either share a byte with ``out``.  Host-only
+    metadata arithmetic, no device work."""
     import torch
 
-    tensors = dict(weight=weight, activation=activation, scale=scale, out=out)
+    per_channel_row = check_scale_form(scale_form) == SCALE_PER_CHANNEL_ROW
+    if per_channel_row:
+        if not isinstance(scale, (tuple, list)) or len(scale) != 2:
+            raise TypeError(f"{NAME}: scale must be (weight_scale, activation_scale) under scale_form={SCALE_PER_CHANNEL_ROW!r}, got {type(scale).__name__}")
+        scales = dict(weight_scale=scale[0], activation_scale=scale[1])
+    else:
+        scales = dict(scale=scale)
+    tensors = dict(weight=weight, activation=activation, **scales, out=out)
     for name, t in tensors.items():
         if not isinstance(t, torch.Tensor):
             raise TypeError(f"{NAME}: {name} must be a torch.Tensor, got {type(t).__name__}")
     _check_device(tensors, device, "weight")
-    for name, want in (("weight", torch.float8_e4m3fn), ("activation", torch.float8_e4m3fn), ("scale", torch.float32), ("out", torch.bfloat16)):
-        if tensors[name].dtype != want:
-            raise TypeError(f"{NAME}: {name} must be {want} (kernel-native; callers convert), got {tensors[name].dtype}")
+    dtypes = dict(weight=torch.float8_e4m3fn, activation=torch.float8_e4m3fn, out=torch.bfloat16, **{name: torch.float32 for name in scales})
+    for name, t in tensors.items():
+        if t.dtype != dtypes[name]:
+            raise TypeError(f"{NAME}: {name} must be {dtypes[name]} (kernel-native; callers convert), got {t.dtype}")
     if geometry is None:
         if weight.dim() != 2:
             raise ValueError(f"{NAME}: weight must be [out features, in features]; got {tuple(weight.shape)}")
         geometry = Geometry(int(weight.shape[0]), int(weight.shape[1]))
-    geometry = check_geometry(geometry)  # the served-geometry decline, by name
+    geometry = check_geometry_form(geometry, scale_form)  # the served-geometry declines, by name
     n, k = geometry.OUT_FEATURES, geometry.IN_FEATURES
     if tuple(weight.shape) != (n, k):
         raise ValueError(f"{NAME}: weight must be [{n}, {k}] at {geometry.describe()}; got {tuple(weight.shape)}")
@@ -253,25 +285,44 @@ def check_binding(weight, activation, scale, out, device=None, geometry: Optiona
     token_tile_for(rows)  # ValueError below one row, NotImplementedError past the ceiling
     if tuple(out.shape) != (rows, n):
         raise ValueError(f"{NAME}: out must be exactly [{rows}, {n}] (the rows of the activation); got {tuple(out.shape)}")
-    if scale.numel() != 1:
+    if per_channel_row:
+        weight_scale, activation_scale = scale
+        if tuple(weight_scale.shape) not in ((n,), (n, 1)):
+            raise ValueError(f"{NAME}: weight_scale must be [{n}] or [{n}, 1] (one fp32 per weight row); got {tuple(weight_scale.shape)}")
+        shape = tuple(activation_scale.shape)
+        if shape != (rows,) and not (len(shape) == 2 and shape[1] == 1 and shape[0] >= rows):
+            raise ValueError(
+                f"{NAME}: activation_scale must be [{rows}], or [R, 1] with R >= {rows} (one fp32 per activation row; the first {rows} are "
+                f"read); got {shape}"
+            )
+    elif scale.numel() != 1:
         raise ValueError(f"{NAME}: scale must hold one fp32 element (the per-tensor scale product); got {tuple(scale.shape)}")
-    for name in ("weight", "activation", "out"):
+    for name in ("weight", "activation", "out", *(scales if per_channel_row else ())):
         if not tensors[name].is_contiguous():
             raise NotImplementedError(
                 f"{NAME} serves contiguous operands; {name} has shape {tuple(tensors[name].shape)} and strides {tuple(tensors[name].stride())}"
             )
-    for name, align in (("weight", OPERAND_ALIGN_BYTES), ("activation", OPERAND_ALIGN_BYTES), ("out", OPERAND_ALIGN_BYTES), ("scale", 4)):
+    aligns = dict(weight=OPERAND_ALIGN_BYTES, activation=OPERAND_ALIGN_BYTES, out=OPERAND_ALIGN_BYTES, **{name: SCALE_ALIGN_BYTES for name in scales})
+    for name in ("weight", "activation", "out", *scales):
+        align = aligns[name]
         if tensors[name].data_ptr() % align:
             raise ValueError(f"{NAME}: {name} must start at a {align}-byte aligned address, got data_ptr % {align} = {tensors[name].data_ptr() % align}")
+    if per_channel_row:
+        # The two operands this form adds are checked against the bytes the launch writes; each over the elements the kernel reads.
+        written = init_order.span(out)
+        for name, elements in (("weight_scale", n), ("activation_scale", rows)):
+            read = init_order.span(tensors[name], elements)
+            if read[0] < written[1] and written[0] < read[1]:
+                raise ValueError(f"{NAME}: {name} must not overlap out: the {elements} fp32 elements read of it share bytes with the [{rows}, {n}] out")
     return rows
 
 
-def check_support(weight, activation, scale, out, device_cc=None, device=None, geometry: Optional[Geometry] = None) -> int:
+def check_support(weight, activation, scale, out, device_cc=None, device=None, geometry: Optional[Geometry] = None, scale_form: Optional[str] = None) -> int:
     """Typed declines, before any DSL import: the binding checks of :func:`check_binding` plus the architecture gate
     (``NotImplementedError`` for a part this kernel does not serve).  ``device_cc`` overrides the compute-capability probe (tests)."""
     import torch
 
-    rows = check_binding(weight, activation, scale, out, device=device, geometry=geometry)
+    rows = check_binding(weight, activation, scale, out, device=device, geometry=geometry, scale_form=scale_form)
     dev = weight.device
     if device_cc is None and dev.type != "cuda":
         raise NotImplementedError(f"{NAME} serves CUDA tensors only; the operands are on {dev}")
@@ -282,13 +333,15 @@ def check_support(weight, activation, scale, out, device_cc=None, device=None, g
 
 
 class Fp8ProjectionDecode:
-    """One projection geometry at one split, compiled per row count and shared by every layer of that geometry: the tensors are launch
-    arguments, nothing is captured at construction.
+    """One projection geometry at one split and one scale form, compiled per row count and shared by every layer of that geometry: the
+    tensors are launch arguments, nothing is captured at construction.
 
     ``geometry``: the weight's ``Geometry(OUT_FEATURES, IN_FEATURES)``.  ``split_k``: the number of K slices, a NUMERICS attribute (None =
     :func:`split_k_for` of the geometry); it is fixed for the entry's life.  ``form``: a ``Form`` that overrides the measured pick as a
     whole for every row count (it has no numerics field); without it the entry takes :func:`pick` per row count on this part's
-    readings.  ``pdl`` / ``pdl_release``: the launch knobs of the module docstring (None = off / follows ``pdl``).
+    readings.  ``pdl`` / ``pdl_release``: the launch knobs of the module docstring (None = off / follows ``pdl``).  ``scale_form``: what
+    ``scale`` is at every call, a NUMERICS attribute fixed for the entry's life -- None or ``"per_tensor"`` = one fp32 element,
+    ``"per_channel_row"`` = the pair ``(weight_scale, activation_scale)`` of the module docstring.
 
     The device is resolved to a concrete CUDA ordinal at construction and every operand of every launch must live on exactly it.  An
     entry built for a non-CUDA device (host tests) keeps the SM100-class reference readings; it validates and picks, and declines to
@@ -307,11 +360,13 @@ class Fp8ProjectionDecode:
         form: Optional[Form] = None,
         pdl: Optional[bool] = None,
         pdl_release: Optional[bool] = None,
+        scale_form: Optional[str] = None,
     ):
         self.device = resolve_device(device)
-        self.numerics: Numerics = check_numerics(geometry, split_k)
+        self.numerics: Numerics = check_numerics(geometry, split_k, scale_form)
         self.geometry: Geometry = self.numerics.GEOM
         self.split_k: int = self.numerics.SPLIT_K
+        self.scale_form: str = self.numerics.SCALE_FORM
         if form is not None and not isinstance(form, Form):
             raise TypeError(f"{NAME}: form must be a fp8_projection_decode_config.Form, got {type(form).__name__}")
         self.form: Optional[Form] = form
@@ -375,8 +430,8 @@ class Fp8ProjectionDecode:
     def form_for(self, rows: int) -> Dict[str, Any]:
         """The form of ``rows`` as plain data: every field of the rendering :meth:`cfg_for` returns -- the geometry as a nested
         ``dict``, the split, the row count, the performance form resolved for it (weight tile, stages, token tile, tensor-memory
-        columns, the weight stream ahead of the wait, the tensor-memory release), the launch knobs and this part's readings.  The
-        rendering is the whole compile key, so nothing else is part of it."""
+        columns, the weight stream ahead of the wait, the tensor-memory release), the launch knobs, this part's readings and the scale
+        form.  The rendering is the whole compile key, so nothing else is part of it."""
         return plain_form(self.cfg_for(rows))
 
     def launch_shape_for(self, rows: int) -> LaunchShape:
@@ -412,20 +467,26 @@ class Fp8ProjectionDecode:
         self._kernel_module = mod
 
     def __call__(self, weight, activation, scale, out):
-        """Launch on torch's current stream of the entry's device; returns ``out`` (the caller's tensor, every row written).  Every launch
-        re-runs the binding checks before the compiled kernel is looked up.  Compiles on first use of a row count that
-        :meth:`compile` has not seen."""
+        """Launch on torch's current stream of the entry's device; returns ``out`` (the caller's tensor, every row written).  ``scale``
+        is what the entry's scale form says: one fp32 element, or the pair ``(weight_scale, activation_scale)``.  Every launch re-runs
+        the binding checks before the compiled kernel is looked up.  Compiles on first use of a row count that :meth:`compile` has not
+        seen."""
         import cuda.bindings.driver as cuda
         import torch
 
-        rows = check_binding(weight, activation, scale, out, device=self.device, geometry=self.geometry)
+        rows = check_binding(weight, activation, scale, out, device=self.device, geometry=self.geometry, scale_form=self.scale_form)
         cfg = self.cfgs[rows]
         if cfg not in self.compiled:
             self.compile(rows)
         # A compiled launchable belongs to its device's context: launch under the one it was compiled in.  The DLPack views of the
         # operands are built under the same guard -- their export negotiates with the current device, which need not be the entry's.
         with torch.cuda.device(self.device):
-            args = self._kernel_module.launch_args(weight.view(torch.uint8), activation.view(torch.uint8), out, scale.reshape(1))
+            # The three scale slots of the compiled entry: the form's own operands as views, None where the form has no such operand.
+            if self.scale_form == SCALE_PER_CHANNEL_ROW:
+                scales = (None, scale[0].reshape(-1), scale[1].reshape(-1)[:rows])
+            else:
+                scales = (scale.reshape(1), None, None)
+            args = self._kernel_module.launch_args(weight.view(torch.uint8), activation.view(torch.uint8), out, *scales)
             stream = torch.cuda.current_stream(self.device)
             if self._pending:  # empty in the steady state: a warm call does nothing here
                 init_order.order_behind(self._pending, stream, (init_order.span(out),))

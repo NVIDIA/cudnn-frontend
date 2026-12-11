@@ -3,14 +3,18 @@
 
 """Determinism of the FP8 split-K projection for decode rows (``cudnn.Fp8ProjectionDecode``), forward direction, raw bytes only.
 
-DIRECTIONS.  The entry is an inference step: it has ONE direction (fprop: E4M3 weight and activation, one fp32 scale, bf16 ``out``) and
-ONE result (``out``; no scratch, no state, no saved statistic).  There is NO backward entry point -- no gradient kernel and no autograd
-function -- so this module holds no backward cell; that direction is unsupported by contract, not skipped.
+DIRECTIONS.  The entry is an inference step: it has ONE direction (fprop: E4M3 weight and activation, the fp32 scale operands of the
+class's scale form, bf16 ``out``) and ONE result (``out``; no scratch, no state, no saved statistic).  There is NO backward entry
+point -- no gradient kernel and no autograd function -- so this module holds no backward cell; that direction is unsupported by
+contract, not skipped.
 
-WHAT IS PINNED, per served byte class ``(geometry, split_k)`` -- ``(4608, 8192)`` at split 4 and at split 2, ``(8192, 2048)`` at split
-2, ``(5120, 6144)`` at split 4 and at split 2, ``(16384, 5120)`` and ``(14336, 5120)`` at split 1 (one K slice per weight tile: no
-cluster reduction) -- and for EVERY served row count 1 .. 32 (the kernel is specialised on the row count, so each count is its own
-rendering and gets its own cells; nothing here is a sampled set):
+WHAT IS PINNED, per served byte class ``(geometry, split_k, scale_form)`` -- with one fp32 scale: ``(4608, 8192)`` at split 4 and at
+split 2, ``(8192, 2048)`` at split 2, ``(5120, 6144)`` at split 4 and at split 2, ``(16384, 5120)`` and ``(14336, 5120)`` at split 1
+(one K slice per weight tile: no cluster reduction); with one scale per weight row times one per activation row: ``(5120, 10240)`` at
+split 2, ``(14336, 5120)`` at split 1, ``(5120, 6144)`` at split 2, ``(34816, 5120)`` at split 4 and ``(5120, 17408)`` at split 2 -- and
+for EVERY served row count 1 .. 32 (the kernel is specialised on the row count, so each count is its own rendering and gets its own
+cells; nothing here is a sampled set).  In the per-row scale form a row's scale is a function of the row's own bytes, so wherever a
+cell places a row -- alone, in a batch, permuted, inserted -- the row brings its scale:
 
 * replay: eight executions on fresh output buffers under side-stream contention, then the independent fp64 reference;
 * two fresh entries on two operand sets drawn afresh (the compile, the buffers and the operands all new);
@@ -26,13 +30,14 @@ rendering and gets its own cells; nothing here is a sampled set):
   waves among them -- writes the bytes of this part's pick.  A class that runs its table row as written returns that row on every SM
   count, so its arms are fixed: two shallower rings and the other weight tile under the pick's late tensor-memory release, the depth
   a part with less shared memory lowers the row to, and the pick's early-release twin -- the two release orders are compared at
-  every row count of those classes;
+  every row count of those classes (the per-row scale form ships the late release only: it has no such twin);
 * the operands hold their bytes after the launches; 32 -> 33 rows is the typed decline, never another provider;
 * goldens: one small case per byte class and token tile (rows 3 / 12 / 20), compared only after the replay and the reference passed.
   Record a missing set into a NEW directory with ``CUDNN_DETERMINISM_RECORD``; a golden belongs to the one runtime that recorded it.
 
 Every comparison of results is raw bytes (``determinism_utils``); the fp64 reference with its per-element bound is a separate
-correctness check (``fp8_projection_decode_utils.error_over_bound``).  The operands are drawn by a CPU generator, so the bytes of an
+correctness check (``fp8_projection_decode_utils.error_over_reference``: the bound of the class's scale form).  The operands are
+drawn by a CPU generator, so the bytes of an
 operand set do not depend on the device that runs the test.  The remaining performance knobs (weight tile, tensor-memory columns,
 a wider token tile, the weight loader's wait, the tensor-memory release, the dependent-launch attribute and release) are bitwise with
 the default in ``test_fp8_projection_decode.py``, which also holds the CUDA-graph replay and the warm-launch stress."""
@@ -44,11 +49,22 @@ import pytest
 torch = pytest.importorskip("torch")
 cudnn = pytest.importorskip("cudnn")
 
-from fp8_projection_decode_utils import CLASSES, cid, device_or_skip, error_over_bound, make_operands, new_out  # noqa: E402
+from fp8_projection_decode_utils import (  # noqa: E402
+    CLASSES,
+    build,
+    cid,
+    device_or_skip,
+    error_over_reference,
+    launch,
+    make_operands,
+    new_out,
+    per_channel_row,
+    take_rows,
+    with_activation,
+)
 
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot  # noqa: E402
 
-from cudnn.gemm.frost.projection_decode import fp8_projection_decode as entry  # noqa: E402
 from cudnn.gemm.frost.projection_decode.kernel import fp8_projection_decode_config as kcfg  # noqa: E402
 
 # ``no_workspace_shim``: this directory's conftest wraps the GEMM engine's MoE plans for every test unless a test opts out, which would
@@ -77,25 +93,26 @@ def rid(rows):
 def _entry(dev, numerics, form=None):
     key = (str(dev), numerics, form)
     if key not in _ENTRIES:
-        _ENTRIES[key] = entry.Fp8ProjectionDecode(dev, numerics.GEOM, split_k=numerics.SPLIT_K, form=form)
+        _ENTRIES[key] = build(dev, numerics, form=form)
     return _ENTRIES[key]
 
 
-def _ops(dev, geometry, seed=0, kind="wide"):
-    """A 32-row operand set of a geometry, built once per (seed, kind) and sliced by the cells: every finite E4M3 code by default (large
+def _ops(dev, numerics, seed=0, kind="wide"):
+    """A 32-row operand set of a class, built once per (seed, kind) and sliced by the cells: every finite E4M3 code by default (large
     partial sums and cancellation, so that another association would show)."""
-    key = (str(dev), geometry, seed, kind)
+    key = (str(dev), numerics, seed, kind)
     if key not in _OPS:
-        _OPS[key] = make_operands(geometry, MAX_ROWS, dev, seed, kind)
+        _OPS[key] = make_operands(numerics, MAX_ROWS, dev, seed, kind)
     return _OPS[key]
 
 
 def run(k, ops, activation=None):
     """One launch into a FRESH output buffer (pre-filled with NaN: an element the kernel did not write fails the snapshot); the result
-    compared as bytes is ``out`` [rows, OUT_FEATURES] bf16 -- the entry's only result."""
-    x = ops["activation"] if activation is None else activation
-    out = new_out(k.geometry, x.shape[0], x.device)
-    k(ops["weight"], x, ops["scale"], out)
+    compared as bytes is ``out`` [rows, OUT_FEATURES] bf16 -- the entry's only result.  ``activation``: other rows than the set's own
+    (in the per-row scale form each row brings its scale)."""
+    sub = ops if activation is None else with_activation(ops, activation)
+    out = new_out(k.geometry, sub["activation"].shape[0], sub["activation"].device)
+    launch(k, sub, out)
     return {"out": out}
 
 
@@ -108,14 +125,14 @@ def _alone(dev, numerics):
     """Every row of the fixed operand set launched ALONE (one row: the 8-row token tile, accumulator column 0), built once per class."""
     key = (str(dev), numerics)
     if key not in _ALONE:
-        k, ops = _entry(dev, numerics), _ops(dev, numerics.GEOM)
+        k, ops = _entry(dev, numerics), _ops(dev, numerics)
         parts = [snapshot(run(k, ops, ops["activation"][t : t + 1]))["out"] for t in range(MAX_ROWS)]
         _ALONE[key] = {"out": torch.cat(parts, dim=0)}
     return _ALONE[key]
 
 
 def _in_bound(out, ops, activation, numerics, label):
-    ratio, bad = error_over_bound(out, dict(ops, activation=activation), numerics.SPLIT_K)
+    ratio, bad = error_over_reference(out, with_activation(ops, activation), numerics.SPLIT_K)
     assert bad == 0, f"{label}: {bad} elements are non-finite where the reference is finite (or the reverse)"
     assert ratio <= 1.0, f"{label}: max |out - ref| / bound = {ratio:.4f} > 1"
 
@@ -126,7 +143,7 @@ def test_replay(numerics, rows):
     """Eight executions on fresh output buffers under side-stream contention: every byte of ``out`` matches the first execution; then
     the fp64 reference under its bound.  One cell per served row count (each is its own rendering)."""
     dev = device_or_skip()
-    ops = _ops(dev, numerics.GEOM)
+    ops = _ops(dev, numerics)
     k = _entry(dev, numerics)
     x = ops["activation"][:rows]
     expected = assert_replays(lambda: run(k, ops, x), repeats=8)
@@ -142,8 +159,8 @@ def test_replay_on_a_fresh_entry_and_fresh_operands(numerics, rows):
     dev = device_or_skip()
     results = []
     for _ in range(2):
-        k = entry.Fp8ProjectionDecode(dev, numerics.GEOM, split_k=numerics.SPLIT_K)
-        results.append(snapshot(run(k, make_operands(numerics.GEOM, rows, dev, seed=9, kind="wide"))))
+        k = build(dev, numerics)
+        results.append(snapshot(run(k, make_operands(numerics, rows, dev, seed=9, kind="wide"))))
     assert_bitwise(results[1], results[0], f"{did(numerics)} rows {rows}: a fresh entry on fresh operands")
 
 
@@ -153,7 +170,7 @@ def test_batch_invariance(numerics, rows):
     """Every row of an R-row call writes the bytes it writes alone, for EVERY served R = 2 .. 32 (so across the 8 / 16 / 32 token tiles
     and every accumulator column), in the reversed batch and in a shuffled batch.  The operands are built once and sliced."""
     dev = device_or_skip()
-    ops = _ops(dev, numerics.GEOM)
+    ops = _ops(dev, numerics)
     k = _entry(dev, numerics)
     alone = _alone(dev, numerics)
     x = ops["activation"][:rows]
@@ -173,7 +190,7 @@ def test_inserting_or_removing_a_row_keeps_the_other_rows_bytes(numerics, rows):
     rows: 8 -> 9 and 16 -> 17 change the token tile, 31 -> 32 reaches the ceiling): the original rows keep their bytes at their new
     positions and the inserted row writes the bytes it writes alone.  Read from the larger batch it is the removal of that row."""
     dev = device_or_skip()
-    ops, other = _ops(dev, numerics.GEOM), _ops(dev, numerics.GEOM, seed=77)
+    ops, other = _ops(dev, numerics), _ops(dev, numerics, seed=77)
     k = _entry(dev, numerics)
     x, new_row = ops["activation"][:rows], other["activation"][5:6]
     base = snapshot(run(k, ops, x))
@@ -190,7 +207,7 @@ def test_duplicated_row_and_redrawn_neighbours(numerics):
     """A row duplicated inside a batch: both copies write its alone bytes.  The other rows redrawn around it (another operand draw),
     with the row at the head, in the middle and at the tail of an 8-, a 16- and a 32-row batch: its bytes do not move."""
     dev = device_or_skip()
-    ops, other = _ops(dev, numerics.GEOM), _ops(dev, numerics.GEOM, seed=78)
+    ops, other = _ops(dev, numerics), _ops(dev, numerics, seed=78)
     k = _entry(dev, numerics)
     x, y = ops["activation"], other["activation"]
     alone = rows_of(_alone(dev, numerics), slice(2, 3))
@@ -224,12 +241,14 @@ AS_WRITTEN_ARM_STAGES = (2, 4)
 def pick_arms(numerics, rows, default):
     """The forms ``rows`` is compared under besides this part's ``default``: the pick on each modelled part and every band of the pick's
     own table (the band a row count is not in included) -- for a class run as written the band of its one row is the pick's
-    early-release twin -- and, for a class run as written, the fixed arms above.  ``{form: [where it comes from, ...]}``."""
+    early-release twin, except in the per-row scale form, which ships the late release only (the band is then the pick itself) -- and,
+    for a class run as written, the fixed arms above.  ``{form: [where it comes from, ...]}``."""
     arms = {}
     for name, (sm_count, smem_per_sm, smem_optin) in PICK_MODELS.items():
         arms.setdefault(kcfg.pick(numerics, rows, sm_count, smem_per_sm, smem_optin), []).append(name)
     for lo, hi, mma_m, stages in kcfg.PICKS[numerics]:
-        arms.setdefault(Form(MMA_M=mma_m, STAGES=stages, TMEM_COLS=kcfg.tmem_cols_for(kcfg.token_tile_for(rows))), []).append(f"the band of rows {lo}-{hi}")
+        band = Form(MMA_M=mma_m, STAGES=stages, TMEM_COLS=kcfg.tmem_cols_for(kcfg.token_tile_for(rows)), HOLD_TMEM=per_channel_row(numerics))
+        arms.setdefault(band, []).append(f"the band of rows {lo}-{hi}")
     if numerics not in kcfg.ONE_WAVE_CLASSES:
         for stages in AS_WRITTEN_ARM_STAGES:
             arms.setdefault(replace(default, STAGES=stages), []).append(f"a ring of {stages} stages")
@@ -243,7 +262,8 @@ def test_pick_arms_cover_other_ring_depths_at_every_class():
     """Host: the arms of :func:`test_pick_is_byte_neutral` are not vacuous -- at every served class they hold at least two ring depths
     OTHER than the depth of the pick they are compared with (the early-release twin of a class run as written has the pick's depth and
     is not counted), an arm never names a split, and every arm is a form the reference part validates at the row count it is used at.
-    A class run as written has, at every row count, its early-release twin, both weight tiles and both fixed depths among its arms."""
+    A class run as written has, at every row count, its early-release twin, both weight tiles and both fixed depths among its arms;
+    in the per-row scale form every arm releases late (the validator declines the early release there) and there is no twin."""
     part = kcfg.part_readings(kcfg.SM100_SMEM_PER_SM_BYTES, kcfg.SM100_SMEM_OPTIN_BYTES, kcfg.SM100_SM_COUNT)
     for numerics in CLASSES:
         depths = set()
@@ -256,7 +276,10 @@ def test_pick_arms_cover_other_ring_depths_at_every_class():
                 if form.STAGES != default.STAGES:
                     depths.add(form.STAGES)
             if numerics not in kcfg.ONE_WAVE_CLASSES:
-                assert default.HOLD_TMEM and replace(default, HOLD_TMEM=False) in arms, (cid(numerics), rows)
+                if per_channel_row(numerics):
+                    assert default.HOLD_TMEM and all(form.HOLD_TMEM for form in arms), (cid(numerics), rows)
+                else:
+                    assert default.HOLD_TMEM and replace(default, HOLD_TMEM=False) in arms, (cid(numerics), rows)
                 assert {form.MMA_M for form in arms} == set(kcfg.WEIGHT_TILES), (cid(numerics), rows)
                 assert set(AS_WRITTEN_ARM_STAGES) <= {form.STAGES for form in arms if form.MMA_M == default.MMA_M and form.HOLD_TMEM}, (cid(numerics), rows)
         assert len(depths) >= 2, (cid(numerics), sorted(depths))
@@ -269,9 +292,10 @@ def test_pick_is_byte_neutral(numerics):
     the ring depth: three to nine CTAs per SM) and against every band of the pick's table (a deep ring at the wider token tiles takes
     one CTA per SM and two waves), each built as the entry's ``form`` on this part.  A class run as written is compared with its
     fixed arms as well (two shallower rings, the other weight tile) and, through the band of its one table row, with its
-    early-release twin: both tensor-memory release orders and both weight tiles at every row count."""
+    early-release twin: both tensor-memory release orders and both weight tiles at every row count (the per-row scale form: the late
+    release, its only order, and both weight tiles)."""
     dev = device_or_skip()
-    ops = _ops(dev, numerics.GEOM)
+    ops = _ops(dev, numerics)
     default = _entry(dev, numerics)
     part = default.readings
     compared, forms, waves, releases = 0, set(), set(), set()
@@ -293,18 +317,19 @@ def test_pick_is_byte_neutral(numerics):
     print(f"{did(numerics)}: {compared} (rows, form) cells bitwise with this part's pick; ring depths {depths}; weight tiles {tiles}; waves {sorted(waves)}")
     assert compared >= MAX_ROWS and len(forms) >= 2, (compared, sorted(forms))
     if numerics not in kcfg.ONE_WAVE_CLASSES:
-        assert releases == {False, True} and tiles == sorted(kcfg.WEIGHT_TILES), (sorted(releases), tiles)
+        assert releases == ({True} if per_channel_row(numerics) else {False, True}) and tiles == sorted(kcfg.WEIGHT_TILES), (sorted(releases), tiles)
 
 
 @pytest.mark.parametrize("numerics", CLASSES, ids=did)
 def test_inputs_are_not_modified(numerics):
-    """Every operand holds the bytes it held before the launches (one launch per token tile and the row-alone form)."""
+    """Every operand holds the bytes it held before the launches (one launch per token tile and the row-alone form): the scale operands
+    of the class's form among them, each launch reading the first rows of the set's own buffers."""
     dev = device_or_skip()
-    ops = make_operands(numerics.GEOM, MAX_ROWS, dev, seed=600, kind="wide")
+    ops = make_operands(numerics, MAX_ROWS, dev, seed=600, kind="wide")
     k = _entry(dev, numerics)
     before = snapshot(ops)
     for rows in (1, 8, 9, 16, 17, 32):
-        run(k, ops, ops["activation"][:rows])
+        run(k, take_rows(ops, slice(0, rows)))
     torch.cuda.synchronize()
     assert_bitwise(snapshot(ops), before, f"{did(numerics)}: the operands after six launches")
 
@@ -330,11 +355,12 @@ def test_golden(numerics, rows):
     reference cells pass; a golden set belongs to the one runtime that recorded it, and a change of the split, of the K tile or of the
     cast is a new set with a stated reason)."""
     dev = device_or_skip()
-    ops = make_operands(numerics.GEOM, rows, dev, seed=500 + rows, kind="wide")
-    k = entry.Fp8ProjectionDecode(dev, numerics.GEOM, split_k=numerics.SPLIT_K)
+    ops = make_operands(numerics, rows, dev, seed=500 + rows, kind="wide")
+    k = build(dev, numerics)
     actual = assert_replays(lambda: run(k, ops), repeats=3)
     _in_bound(actual["out"], ops, ops["activation"], numerics, f"{did(numerics)} golden rows {rows}")
     cfg = k.cfg_for(rows)
     assert cfg.NUMERICS == numerics and cfg.TOKEN_TILE == kcfg.token_tile_for(rows) and cfg.ROWS == rows
     g = numerics.GEOM
-    assert_golden(f"fp8-projection-decode-n{g.OUT_FEATURES}-k{g.IN_FEATURES}-split{numerics.SPLIT_K}-tile{cfg.TOKEN_TILE}", ops, actual)
+    form = "-chanrow" if per_channel_row(numerics) else ""  # the per-row scale form is another byte class of a geometry and split
+    assert_golden(f"fp8-projection-decode-n{g.OUT_FEATURES}-k{g.IN_FEATURES}-split{numerics.SPLIT_K}-tile{cfg.TOKEN_TILE}{form}", ops, actual)
