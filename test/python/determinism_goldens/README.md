@@ -465,6 +465,14 @@ prefill bytes at D256. `test_d256_multi_chunk_decode_golden` stores O and Stats 
 4500 keys, nine chunks; FP16 and BF16). Recorded on a B300 (`98a778ce33bb9402`) and a B200 (`4454e0954b1dcfc7`), then
 re-checked in a new process: 2 passed each, and both GPUs stored the same output bytes.
 
+With unsplit THD storing O directly from the correction warps and ragged D128 THD packing the GQA group (engine 20572,
+SM100 / SM103), O and Stats bytes matched the previous kernel on 15 cells (ragged and paged mixed batches, chunked
+prefill, uniform, single sequence, decode, multi-token decode, mixed decode + prefill) on a B200 and a B300; ragged vs
+paged, packed vs unpacked and both schedulers stored the same bytes. `test_thd_offers_packed_and_unpacked_plans` covers
+ragged and paged K/V. On 2026-12-11 (PyTorch 2.14.1+cu130, cuDNN 9.24.0, CuTe DSL 4.8.0), `pytest -m L0
+sdpa/frost/test_sdpa_fwd_bi.py` passed on a B200 (cc 10.0, 148 SMs): **155 passed, 23 skipped**; with
+`test_split_kv_heuristic.py` on a B300 SXM6 AC (cc 10.3): **578 passed, 26 skipped**. Rubin unchanged and unverified.
+
 ```bash
 pytest -q -o addopts='' -m 'L0 or L1' sdpa/frost/test_sdpa_fwd_bi.py
 ```
