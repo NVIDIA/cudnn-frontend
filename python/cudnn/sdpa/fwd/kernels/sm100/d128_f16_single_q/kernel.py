@@ -343,9 +343,10 @@ _FP32_PARTIALS = SPLIT_KV > 1
 # handshake), so the TMA-LDG warp loads the NEXT tile's Q while this tile is still in its tail -- a tile of one or two KV steps (a sliding window,
 # a short cache at batch) no longer pays the O drain + alias round trip + Q load latency in series.  It needs O out of the slab: the fp32 split
 # partials already go straight from TMEM to the workspace, and the dense / paged half output is stored directly by the correction warps
-# (DIRECT_O). Unsplit THD keeps the staged TMA store; split THD writes FP32 partials directly, so it can release Q after the final BMM1 too.
+# (DIRECT_O). Split THD writes FP32 partials directly, so it can release Q after the final BMM1 too; unsplit THD stores O directly on the
+# batch-invariant class (each row at its sequence's O origin) and keeps the staged TMA store elsewhere.
 # ``PARAMS.early_q`` (the adapter's claim of the measured cc) gates it: a part nobody measured keeps the staged store.
-EARLY_Q = bool(PARAMS.early_q) and (not CFG.THD_VARLEN or _FP32_PARTIALS) and (not RAGGED_Q)
+EARLY_Q = bool(PARAMS.early_q) and (not CFG.THD_VARLEN or _FP32_PARTIALS or bool(getattr(CFG, "BI", 0))) and (not RAGGED_Q)
 DIRECT_O = EARLY_Q and not _FP32_PARTIALS
 # Quadrant-cooperative softmax (``PARAMS.decode_quad``, the d64 flavor).  A decode step has at most QUAD_ROWS = 32 live Q rows (S_q x PACK_G), a quarter
 # of the tile's 128 TMEM lanes, yet each of the four softmax warps -- one per lane quadrant -- exponentiates all 128 key columns of its 32 lanes, so the
@@ -589,6 +590,8 @@ def _kernel(
     o_direct: Optional[cute.Tensor] = None,
     thd_origins: Optional[cute.Tensor] = None,
     o_scale: Optional[cutlass.Float32] = None,
+    # The origins row of O under THD_VARLEN with origins (-1: O is bound without offsets and sits at the compact Q prefix).
+    thd_o_row: cutlass.Constexpr[int] = 3,
     # NVFP4 K/V: the E4M3 block scales, K's / V's view with D -> D / 16 (None-specialized otherwise).
     sf_k_tensor: Optional[cute.Tensor] = None,
     sf_v_tensor: Optional[cute.Tensor] = None,
@@ -907,6 +910,7 @@ def _kernel(
             thd_origins=thd_origins,
             o_scale=o_scale,
             n_splits=rt_splits,
+            thd_o_row=thd_o_row,
         )
 
     elif warp_idx == CFG.MMA_WARP_ID:
@@ -3326,6 +3330,7 @@ def _correction_warp_group(
     thd_origins=None,
     o_scale=None,
     n_splits=None,
+    thd_o_row: cutlass.Constexpr[int] = 3,
 ):
     """Correction warp group: 4 warps x 32 lanes = 128 lanes, 1 lane per O row.
 
@@ -3710,15 +3715,26 @@ def _correction_warp_group(
                 row_zero = row_zero | (bounds.right <= bounds.left)
             if cutlass.const_expr(CFG.SEQ_Q_LENS_PRESENT):
                 row_zero = row_zero | row_trim
+            o_row_valid = q_row_global < seqlen_q
+            o_row_batch = batch_idx
+            o_row = q_row_global
+            if cutlass.const_expr(CFG.THD_VARLEN):
+                # Packed [1, T, H, D] O: the row's token is its sequence's O origin plus its sequence-local row.
+                _ocu = cutlass.make_array_view(seq_kv_lens_tensor)
+                _o_cu_q_b = cutlass.Int32(_ocu[n_batch + batch_idx])
+                o_row_valid = q_row_global < cutlass.Int32(_ocu[n_batch + batch_idx + cutlass.Int32(1)]) - _o_cu_q_b
+                _o_base = thd_port_origin(thd_origins, thd_o_row, batch_idx, _o_cu_q_b) if cutlass.const_expr(thd_origins is not None) else _o_cu_q_b
+                o_row_batch = cutlass.Int32(0)
+                o_row = cutlass.Int32(_o_base + cutlass.Int64(q_row_global))
             _store_o_tile_direct(
                 o_direct,
                 tmem_base_epi,
                 LAYOUT.O0_OFF,
                 inv_sum,
                 row_zero,
-                q_row_global < seqlen_q,
-                batch_idx,
-                q_row_global,
+                o_row_valid,
+                o_row_batch,
+                o_row,
                 row_head_idx,
                 CFG.TILE_O,
                 O_CHUNK,
@@ -3992,6 +4008,7 @@ def _launch(
         o_tensor if cutlass.const_expr(DIRECT_O) else None,
         thd_origins=origins if cutlass.const_expr(thd_origin_ptrs is not None) else None,
         o_scale=o_scale if cutlass.const_expr(O_SCALE) else None,
+        thd_o_row=3 if cutlass.const_expr(thd_origin_specs is not None and thd_origin_specs[3] is not None) else -1,
         sf_k_tensor=sf_k_tensor if cutlass.const_expr(NVFP4_KV or TH_KV) else None,
         sf_v_tensor=sf_v_tensor if cutlass.const_expr(NVFP4_KV or TH_KV) else None,
         n_splits=n_splits if RUNTIME_SPLIT else cutlass.Int32(SPLIT_KV),

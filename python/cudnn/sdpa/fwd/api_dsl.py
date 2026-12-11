@@ -145,6 +145,7 @@ from cudnn.sdpa.fwd.config_sm100 import (
     supports_quantized_split_sink,
     supports_thd_split_sink,
     supports_paged_prefill_cga1,
+    supports_bi_ragged_d128_thd_pack_gqa,
     supports_paged_d256_pack_gqa,
     supports_nonpaged_d128_thd_prefill,
     supports_sm100_nonpaged_d128_thd_single_cta,
@@ -3229,6 +3230,18 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                         or (self._device_cc in ((10, 0), (10, 3)) and self.flavor == (64, 64))
                         or paged_prefill_cga1
                         or self._rubin_native_thd_prefill_leg()
+                        or (
+                            self.batch_invariant
+                            and supports_bi_ragged_d128_thd_pack_gqa(
+                                (int(d_qk), int(d_v)),
+                                device_cc=self._device_cc,
+                                fp8=self._fp8,
+                                thd=self.thd,
+                                paged=self.paged,
+                                split_kv=self.split_kv,
+                                max_q=int(s_qo),
+                            )
+                        )
                     )
                     and self.split_kv == 1
                 ),

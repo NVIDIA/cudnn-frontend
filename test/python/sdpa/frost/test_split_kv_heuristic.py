@@ -379,6 +379,19 @@ def test_bi_split_swap_ab_leads_gqa_up_to_swap_split_rows(device_cc):
     assert over[0][0] == "sdpa_fwd_sm100_bi" and over[0][1].kv_chunk_split, over[:2]
 
 
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3), (10, 7)])
+def test_bi_ragged_thd_gqa_prefill_leads_packed(device_cc):
+    """A ragged-K/V THD GQA prefill on the SM100 / SM103 BI class leads with its PackGQA plan and keeps the unpacked one; the
+    Rubin class, which runs the body unmeasured on that form, offers the unpacked plans only."""
+    plans = _bi_plans(device_cc=device_cc, b=8, h_q=32, h_kv=8, d_qk=128, d_v=128, s_q=4096, s_kv=4096, thd=True, has_paged_kv=False, page_size=0, padded=False)
+    bi = [k for name, k in plans if name.endswith("_bi")]
+    assert bi, plans[:2]
+    if device_cc == (10, 7):
+        assert not any(k.pack_gqa for k in bi), bi
+    else:
+        assert bi[0].pack_gqa and any(not k.pack_gqa for k in bi), bi
+
+
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 def test_bi_short_gqa_query_leads_unpacked_while_unpacked_grid_fits(device_cc):
     """An SM100 / SM103 BI GQA query shorter than the tile leads unpacked while the unpacked grid (query heads x chunks)

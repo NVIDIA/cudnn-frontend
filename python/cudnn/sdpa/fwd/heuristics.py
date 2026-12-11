@@ -4826,7 +4826,7 @@ def _recommend_batch_invariant(kind, facts, offered):
             continue
         owner, tile_m, tile_n, split_domain = owners[spec.name]
         packs = [False]
-        if facts.h_q > facts.h_kv and not (facts.thd and not facts.has_paged_kv):
+        if facts.h_q > facts.h_kv and not (facts.thd and not facts.has_paged_kv and not (owner is _sm100_bi and _sm100_bi.thd_pack_builds(facts))):
             # SM100 prefill leads packed too: the packed tile fills more rows per CTA.
             packs = [True, False] if facts.s_q < 64 or owner is not _sm90_bi else [False, True]
         scheds = [SCHED_NATURAL]

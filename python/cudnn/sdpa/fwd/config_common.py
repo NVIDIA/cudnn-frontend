@@ -590,7 +590,7 @@ def _validate_params(
                 or (
                     flavor == "d128"
                     and (
-                        ((k.cta_mma == 2 or (k.cta_mma == 1 and k.paged_kv)) and k.split_kv == 1)
+                        ((k.cta_mma == 2 or (k.cta_mma == 1 and (k.paged_kv or k.batch_invariant))) and k.split_kv == 1)
                         or (k.cta_mma == 1 and k.split_kv > 1 and k.single_q_head_dim == 128)
                     )
                 )
@@ -600,7 +600,7 @@ def _validate_params(
             )
         ):
             raise ValueError(
-                f"{flavor}: THD PackGQA requires half d128 cga2 unsplit/cga1 split, half d64 cga1/2 unsplit or cga1 split, "
+                f"{flavor}: THD PackGQA requires half d128 cga2 unsplit/cga1 split (cga1 unsplit: paged or batch-invariant), half d64 cga1/2 unsplit or cga1 split, "
                 "paged half d256 cga2, paged half d512 cga2 unsplit, or native half d576 cga2"
             )
     if k.ragged_q:

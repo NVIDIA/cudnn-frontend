@@ -59,14 +59,13 @@ def chunk_count(facts) -> int:
     return max(1, -(-s_kv // (chunk_tiles(facts.d_qk) * TILE_KEYS)))
 
 
-def _thd_pack_builds(facts) -> bool:
-    """Whether the build admits THD PackGQA on this class's fused one-CTA single-Q body: only the paged D128 prefill form
-    (api_dsl's THD PackGQA check; the body's D64 form packs THD only under a split, which THD never takes here)."""
-    from cudnn.sdpa.fwd.config_sm100 import supports_paged_prefill_cga1
+def thd_pack_builds(facts) -> bool:
+    """Whether the build admits THD PackGQA on this class's fused one-CTA single-Q body: the D128 prefill form, paged or
+    ragged (api_dsl's THD PackGQA check; the body's D64 form packs THD only under a split, which THD never takes here)."""
+    from cudnn.sdpa.fwd.config_sm100 import supports_bi_ragged_d128_thd_pack_gqa, supports_paged_prefill_cga1
 
-    return supports_paged_prefill_cga1(
-        (facts.d_qk, facts.d_v), device_cc=facts.device_cc, fp8=False, thd=True, paged=facts.has_paged_kv, split_kv=1, max_q=facts.s_q
-    )
+    form = dict(device_cc=facts.device_cc, fp8=False, thd=True, paged=facts.has_paged_kv, split_kv=1, max_q=facts.s_q)
+    return supports_paged_prefill_cga1((facts.d_qk, facts.d_v), **form) or supports_bi_ragged_d128_thd_pack_gqa((facts.d_qk, facts.d_v), **form)
 
 
 def in_domain(facts):
@@ -118,8 +117,8 @@ def class_mismatch(facts, knobs):
             return "the batch-invariant class is the 128 x 128 tile"
         if knobs.cga not in (None, 1):
             return "the batch-invariant class runs one-CTA clusters"
-        if knobs.pack_gqa and facts.thd and not _thd_pack_builds(facts):
-            return "THD PackGQA on the fused single-Q body needs paged D128 with S_q > 1"
+        if knobs.pack_gqa and facts.thd and not thd_pack_builds(facts):
+            return "THD PackGQA on the fused single-Q body needs D128 with S_q > 1"
         if knobs.kv_chunk_split:
             if facts.thd:
                 return "KV_CHUNK_SPLIT serves dense or padded queries"
@@ -144,6 +143,7 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
         knobs = replace(knobs, sched_policy=0)
     knobs = replace(knobs, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
     d_flavor = 64 if max(facts.d_qk, facts.d_v) <= 64 else 128
-    # Early Q release needs O out of the Q slab: the dense direct store or the split's partials; THD keeps the staged store.
-    geometry = Geometry(d_flavor=d_flavor, head_dim=128, early_q=not facts.thd)
+    # Early Q release needs O out of the Q slab: the direct store (dense, or THD at its sequence's origin on the measured SM100 / SM103) or
+    # the split's partials.
+    geometry = Geometry(d_flavor=d_flavor, head_dim=128, early_q=not facts.thd or facts.device_cc in ((10, 0), (10, 3)))
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)
