@@ -20,6 +20,9 @@ A sequence whose position, slot or token range is refused gets no tokens in any 
 stores the tokens behind the new last boundary in the slot, writes the header and fills the O rows of a refused sequence
 with NaN.  The fill kernel of ``gdp_step_f16.py`` then brings the heads' step regions to the header's position.
 
+A call of fewer sequences than the device has multiprocessors launches several thread blocks per sequence, which share
+its rows in stripes (``shares``).
+
 Nothing here depends on the host knowing a position: the launches and their shapes follow from the operand shapes.
 """
 
@@ -83,6 +86,15 @@ def sequence_facts(b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tok
 
 
 @cute.jit
+def shares(tidx, bidx, num_ctas, n_seqs):
+    """``(b, at, step)`` of thread block ``bidx``: its first sequence, and the items ``at, at + step, ..`` of a sequence's
+    rows that this thread takes.  With ``num_ctas`` a multiple of ``n_seqs`` the blocks of a sequence stripe its rows,
+    consecutive items on consecutive blocks."""
+    stripes = cutlass.max(num_ctas // n_seqs, cutlass.Int32(1))
+    return bidx % n_seqs, tidx * stripes + bidx // n_seqs, stripes * cutlass.Int32(BLOCK)
+
+
+@cute.jit
 def copy_rows(src, dst, vectors: cutlass.Constexpr[int]):
     """``vectors`` 16-byte pieces from address ``src`` to address ``dst``, every load issued in front of the stores."""
     pieces = [ld_global_v4(src + cutlass.Int64(16 * i), cutlass.Int32) for i in range(vectors)]
@@ -92,7 +104,8 @@ def copy_rows(src, dst, vectors: cutlass.Constexpr[int]):
 
 @cute.jit
 def copy_tokens(
-    tidx,
+    at,
+    step_items,
     geometry: cutlass.Constexpr,
     mK,
     mV,
@@ -108,8 +121,8 @@ def copy_tokens(
     src_token,
     dst_token,
 ):
-    """The call's k, v, beta and g rows of ``count`` tokens from ``src_token`` into the slot's rows from ``dst_token``,
-    by every thread of the CTA."""
+    """The call's k, v, beta and g rows of ``count`` tokens from ``src_token`` into the slot's rows from ``dst_token``:
+    this thread's items (``shares``)."""
     steps, heads_k, heads_v, heads_o, d_k, d_v = geometry
     io_bytes = cutlass.const_expr(mK.element_type.width // 8)
     for heads, dim, source, table in ((heads_k, d_k, mK, mSlotK), (heads_v, d_v, mV, mSlotV)):
@@ -120,7 +133,7 @@ def copy_tokens(
         token_stride = cutlass.Int64(source.stride[0]) * cutlass.Int64(io_bytes)
         step_stride = cutlass.Int64(source.stride[1]) * cutlass.Int64(io_bytes)
         head_stride = cutlass.Int64(source.stride[2]) * cutlass.Int64(io_bytes)
-        u = tidx
+        u = at
         while u < count * cutlass.Int32(rows_per_token):
             token = u // cutlass.Int32(rows_per_token)
             r = u - token * cutlass.Int32(rows_per_token)
@@ -129,45 +142,46 @@ def copy_tokens(
             src = base + cutlass.Int64(src_token + token) * token_stride + cutlass.Int64(step) * step_stride + cutlass.Int64(head) * head_stride
             dst = slot_base + (cutlass.Int64(dst_token + token) * cutlass.Int64(rows_per_token) + cutlass.Int64(r)) * cutlass.Int64(row_size)
             copy_rows(src, dst, row_size // 16)
-            u = u + cutlass.Int32(BLOCK)
+            u = u + step_items
     beta_bytes = cutlass.const_expr(mBeta.element_type.width // 8)
     slot_beta = mSlotBeta.iterator.raw_ptr() + row * (row_bytes // cutlass.Int64(beta_bytes))
-    u = tidx
+    u = at
     while u < count * cutlass.Int32(steps * heads_o):
         token = u // cutlass.Int32(steps * heads_o)
         r = u - token * cutlass.Int32(steps * heads_o)
         step = r // cutlass.Int32(heads_o)
         head = r - step * cutlass.Int32(heads_o)
         (slot_beta + (cutlass.Int64(dst_token + token) * cutlass.Int64(steps * heads_o) + cutlass.Int64(r))).store(mBeta[src_token + token, step, head])
-        u = u + cutlass.Int32(BLOCK)
+        u = u + step_items
     g_bytes = cutlass.const_expr(mG.element_type.width // 8)
     slot_g = mSlotG.iterator.raw_ptr() + row * (row_bytes // cutlass.Int64(g_bytes))
-    u = tidx
+    u = at
     while u < count * cutlass.Int32(heads_o):
         token = u // cutlass.Int32(heads_o)
         head = u - token * cutlass.Int32(heads_o)
         (slot_g + (cutlass.Int64(dst_token + token) * cutlass.Int64(heads_o) + cutlass.Int64(head))).store(mG[src_token + token, head])
-        u = u + cutlass.Int32(BLOCK)
+        u = u + step_items
 
 
 @cute.jit
-def pack_gates(tidx, geometry: cutlass.Constexpr, mG, mBeta, mGateOut, mBetaOut, count, src_token, dst_token):
-    """The call's g and beta rows of ``count`` tokens from ``src_token`` into the packed tables from ``dst_token``."""
+def pack_gates(at, step_items, geometry: cutlass.Constexpr, mG, mBeta, mGateOut, mBetaOut, count, src_token, dst_token):
+    """The call's g and beta rows of ``count`` tokens from ``src_token`` into the packed tables from ``dst_token``: this
+    thread's items (``shares``)."""
     steps, heads_k, heads_v, heads_o, d_k, d_v = geometry
-    u = tidx
+    u = at
     while u < count * cutlass.Int32(heads_o):
         token = u // cutlass.Int32(heads_o)
         head = u - token * cutlass.Int32(heads_o)
         mGateOut[dst_token + token, head] = mG[src_token + token, head]
-        u = u + cutlass.Int32(BLOCK)
-    u = tidx
+        u = u + step_items
+    u = at
     while u < count * cutlass.Int32(steps * heads_o):
         r = u // cutlass.Int32(heads_o)
         head = u - r * cutlass.Int32(heads_o)
         token = r // cutlass.Int32(steps)
         step = r - token * cutlass.Int32(steps)
         mBetaOut[(dst_token + token) * cutlass.Int32(steps) + step, head] = mBeta[src_token + token, step, head]
-        u = u + cutlass.Int32(BLOCK)
+        u = u + step_items
 
 
 @cute.jit
@@ -312,36 +326,36 @@ def frost_gdp_open_chunk_enter(
             mEnable[phase, 0] = tokens
     nvvm.barrier_cta_sync()
 
-    # ---- every thread: the rows of the sequences this CTA owns ----
+    # ---- every thread: its share of the rows of the sequences this CTA owns ----
     g_bytes = cutlass.const_expr(mG.element_type.width // 8)
     beta_bytes = cutlass.const_expr(mBeta.element_type.width // 8)
-    b = bidx
+    b, at, step_items = shares(tidx, bidx, num_ctas, n_seqs)
     while b < n_seqs:
         good, slot_ok, row, position, first, length, opened, n_slot, appended, n_whole, n_tail = sequence_facts(
             b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total
         )
-        copy_tokens(tidx, geometry, mK, mV, mG, mBeta, mSlotK, mSlotV, mSlotBeta, mSlotG, row, row_bytes, appended, first, opened)
+        copy_tokens(at, step_items, geometry, mK, mV, mG, mBeta, mSlotK, mSlotV, mSlotBeta, mSlotG, row, row_bytes, appended, first, opened)
         start = sStart[PHASE_SLOT * MAX_SEQS + b]
         held_g = mSlotG.iterator.raw_ptr() + row * (row_bytes // cutlass.Int64(g_bytes))
         held_beta = mSlotBeta.iterator.raw_ptr() + row * (row_bytes // cutlass.Int64(beta_bytes))
         held = opened if n_slot > cutlass.Int32(0) else cutlass.Int32(0)
-        u = tidx
+        u = at
         while u < held * cutlass.Int32(heads_o):
             token = u // cutlass.Int32(heads_o)
             head = u - token * cutlass.Int32(heads_o)
             mGateSlot[start + token, head] = (held_g + cutlass.Int64(u)).load()
-            u = u + cutlass.Int32(BLOCK)
-        u = tidx
+            u = u + step_items
+        u = at
         while u < held * cutlass.Int32(steps * heads_o):
             r = u // cutlass.Int32(heads_o)
             head = u - r * cutlass.Int32(heads_o)
             mBetaSlot[start * cutlass.Int32(steps) + r, head] = (held_beta + cutlass.Int64(u)).load()
-            u = u + cutlass.Int32(BLOCK)
-        pack_gates(tidx, geometry, mG, mBeta, mGateSlot, mBetaSlot, appended, first, start + held)
+            u = u + step_items
+        pack_gates(at, step_items, geometry, mG, mBeta, mGateSlot, mBetaSlot, appended, first, start + held)
         if cutlass.const_expr(mGateWhole is not None):
-            pack_gates(tidx, geometry, mG, mBeta, mGateWhole, mBetaWhole, n_whole, first + appended, sStart[PHASE_WHOLE * MAX_SEQS + b])
+            pack_gates(at, step_items, geometry, mG, mBeta, mGateWhole, mBetaWhole, n_whole, first + appended, sStart[PHASE_WHOLE * MAX_SEQS + b])
         if cutlass.const_expr(mGateTail is not None):
-            pack_gates(tidx, geometry, mG, mBeta, mGateTail, mBetaTail, n_tail, first + appended + n_whole, sStart[PHASE_TAIL * MAX_SEQS + b])
+            pack_gates(at, step_items, geometry, mG, mBeta, mGateTail, mBetaTail, n_tail, first + appended + n_whole, sStart[PHASE_TAIL * MAX_SEQS + b])
         b = b + num_ctas
 
 
@@ -380,7 +394,7 @@ def frost_gdp_open_chunk_leave(
     steps, heads_k, heads_v, heads_o, d_k, d_v = geometry
     total = cutlass.Int32(mO.shape[0])
     row_elems = cutlass.const_expr(heads_o * d_v)
-    b = bidx
+    b, at, step_items = shares(tidx, bidx, num_ctas, n_seqs)
     while b < n_seqs:
         good, slot_ok, row, position, first, length, opened, n_slot, appended, n_whole, n_tail = sequence_facts(
             b, mPos, mCu, mIdx, mHeader, row_words, n_pool, word, max_tokens, total
@@ -390,17 +404,34 @@ def frost_gdp_open_chunk_leave(
         left = tokens & cutlass.Int32(BLOCK_TOKENS - 1)
         if good:
             if tokens >= cutlass.Int32(BLOCK_TOKENS):
-                copy_tokens(tidx, geometry, mK, mV, mG, mBeta, mSlotK, mSlotV, mSlotBeta, mSlotG, row, row_bytes, left, first + length - left, cutlass.Int32(0))
+                copy_tokens(
+                    at,
+                    step_items,
+                    geometry,
+                    mK,
+                    mV,
+                    mG,
+                    mBeta,
+                    mSlotK,
+                    mSlotV,
+                    mSlotBeta,
+                    mSlotG,
+                    row,
+                    row_bytes,
+                    left,
+                    first + length - left,
+                    cutlass.Int32(0),
+                )
         else:
             if (first >= cutlass.Int32(0)) and (length > cutlass.Int32(0)) and (first + length <= total):
-                u = tidx
+                u = at
                 while u < length * cutlass.Int32(row_elems):
                     token = u // cutlass.Int32(row_elems)
                     r = u - token * cutlass.Int32(row_elems)
                     head = r // cutlass.Int32(d_v)
                     mO[first + token, head, r - head * cutlass.Int32(d_v)] = nan.to(mO.element_type)
-                    u = u + cutlass.Int32(BLOCK)
-        if slot_ok and (tidx == cutlass.Int32(0)):
+                    u = u + step_items
+        if slot_ok and (at == cutlass.Int32(0)):
             header = mHeader.iterator.raw_ptr() + row * row_words
             header.store((position + cutlass.Int64(length)) if good else cutlass.Int64(INVALID_POSITION))
             (header + 1).store(word)

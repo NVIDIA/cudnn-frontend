@@ -985,7 +985,8 @@ class CompiledGdn:
             n_pool=int(open_chunk.shape[0]),
             word=word,
             max_tokens=LENGTH_RULE_PIECE_TOKENS,
-            num_ctas=min(self.num_sm, self.num_seqs),
+            # every multiprocessor takes a share of a short batch's rows
+            num_ctas=self.num_seqs * (self.num_sm // self.num_seqs) if self.num_seqs <= self.num_sm else self.num_sm,
             stream=stream,
         )
         slot_kernels.run_enter(enter, buffers, **launch)
