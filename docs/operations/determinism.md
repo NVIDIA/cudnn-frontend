@@ -1828,14 +1828,18 @@ built with that constant writes, amax included
 
 ## SM120 packed backward
 
-The native FP16/BF16 THD backward path through D256/GQA retains unordered
-FP32 dQ atomic accumulation. General deterministic backward and batch
-invariance are unsupported by this path; deterministic-mode graphs decline.
-The bounded single-KV-tile test compares dQ/dK/dV bytes across replays,
-fresh storage, duplicated/reordered batches and changed-neighbor capture.
-That limited coverage passes on SM121 (GB10); SM120 remains unverified.
-It does not extend the deterministic contract to multiple KV tiles. This change adds
-no forward kernel.
+The native FP16/BF16 THD backward path through D256/GQA accumulates dQ with
+unordered FP32 atomics by default. A deterministic-mode graph takes the ordered
+dQ route of the shared SM80 body instead, the route the cc 8.6 / 8.9 rows run
+with the same template settings; dK/dV are fixed-order in both modes.
+`sdpa/frost/test_sdpa_bwd_sm120_wide.py::test_packed_up_to_d256_deterministic_replay_batch_and_capture`
+compares dQ/dK/dV bytes at D64 and D256, FP16 and BF16, across three replays,
+batches of 1, 3 and 129 sequences in changed order, and a changed-neighbor
+CUDA Graph replay. Verified on SM120 (cc 12.0); SM121 is unverified. The
+bounded single-KV-tile test of the default route still compares bytes across
+replays, fresh storage, duplicated/reordered batches and changed-neighbor
+capture; that route makes no multi-tile promise. This change adds no forward
+kernel.
 
 ## SM120 per-tensor FP8 backward
 

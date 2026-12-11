@@ -965,14 +965,19 @@ a two-subgroup row; each joins the existing parametrized suite of its body.
   cc 9.0, 10.0, 10.3 and 10.7.
 - `sdpa_bwd_sm120_f16_fused` serves `attn_scale <= 0`, and packed graphs up to
   D256 on `sdpa_bwd_sm120_f16_two_subgroup` serve `D_V > D_QK`, sliding windows
-  and `attn_scale <= 0`. The packed path up to D256 declines a deterministic
-  request, as before; the fused kernel multiplies a positive scale as before, so
+  and `attn_scale <= 0`. The fused kernel multiplies a positive scale as before, so
   its replay and golden cases are unchanged. The negative-scale and zero-scale
   arms of the fused kernel take no golden:
   `test_sdpa_bwd_dsl_sm120_deterministic_bitwise_nonpositive_scale` replays a
   causal D64 graph three times at each under a deterministic request, compares
   dQ / dK / dV bytes and checks the first run against the reference gradients;
   `test_sdpa_bwd_dsl_sm120_nonpositive_scale` checks the default route's values.
+- Packed graphs up to D256 on `sdpa_bwd_sm120_f16_two_subgroup` take a
+  deterministic request (they declined it before): the ordered dQ route of the
+  shared SM80 body, as on the cc 8.6 / 8.9 rows.
+  `sdpa/frost/test_sdpa_bwd_sm120_wide.py::test_packed_up_to_d256_deterministic_replay_batch_and_capture`
+  runs the wide suite's replay, batch and capture check at D64 and D256, FP16
+  and BF16; it takes no golden.
 - `sdpa/frost/test_sdpa_fwd_thd_sm80.py` runs on cc 9.0, 10.0, 10.3, 10.7 and
   12.x through `sdpa_fwd_prefill_sm80_later_parts`, the SM80 forward bodies
   compiled for the part. Its replay cases
@@ -993,7 +998,8 @@ a two-subgroup row; each joins the existing parametrized suite of its body.
 | cc 8.0, 8.9, 9.0, 10.0, 10.3, 10.7 | `test_sdpa_bwd_wide_sm80.py -k d576_deterministic` | 2 passed on each |
 | cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_wide_sm80.py -k d576_deterministic` | 2 passed |
 | cc 9.0, 10.0, 10.3, 10.7 | `test_sdpa_bwd_wide_sm80.py -k two_subgroup_deterministic` | 4 passed on each |
-| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_sm120_wide.py -k deterministic_replay` | 2 skipped at the golden comparison, after the replay, batch and capture byte checks (no golden of this runtime) |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_sm120_wide.py -k test_deterministic_replay` | 2 skipped at the golden comparison, after the replay, batch and capture byte checks (no golden of this runtime) |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_sm120_wide.py -k packed_up_to_d256_deterministic` | 4 passed |
 | cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_dsl_sm120.py`, `test_sdpa_bwd_sm120_wide.py`, `test_sdpa_bwd_thd_sm120.py`, `test_frost_sdpa_bias_sm120_determinism.py` | all passed or skipped at a golden comparison; none failed |
 
 Runtime on every device: PyTorch 2.15.0+cu132, CUDA 13.2, cuDNN 92900, CuTe DSL

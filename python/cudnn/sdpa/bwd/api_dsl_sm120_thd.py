@@ -37,7 +37,6 @@ class SdpaBwdDslSm120Thd(SdpaBwdDslSm80):
     def check_support(self):
         self._not_implemented_error_if(not self.thd, "SM120 packed backward requires thd=True; dense graphs use the dense adapter")
         for enabled, label in (
-            (self.deterministic, "deterministic"),
             (self.sink_desc is not None or self.dsink_desc is not None, "sink / dSink"),
             (self.bias_desc is not None or self.dbias_desc is not None or self._has_bias, "bias / dBias"),
             (self._has_rope, "RoPE"),

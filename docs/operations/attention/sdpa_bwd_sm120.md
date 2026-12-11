@@ -303,8 +303,7 @@ only the unused relay operand remains in the kernel ABI.
   on the equal geometry of the value width.
   Graphs with `256 < d_qk <= 576` and `d_v <= min(d_qk, 512)`, dense or THD,
   run the two-subgroup kernel on 16 x 16 tiles.
-- `attn_scale`: any finite value for `d_qk <= 256`, zero and negative
-  included; above 256 the scale must be positive.
+- `attn_scale`: any finite value, zero and negative included.
 - Masks: none, causal (top-left or bottom-right), right-band-widened causal
   (`diagonal_band_right_bound` > 0, the causal diagonal shifted right by a
   compile-time R), sliding window (left-window offset, with or without
@@ -329,8 +328,8 @@ only the unused relay operand remains in the kernel ABI.
   io-dtype output adds the `dbias_cvt` cast.
 - THD (packed / ragged), on SM120 and SM121: eight-aligned `d_qk` and `d_v`
   up to 256 in either order, GQA/MQA, causal in either alignment, and sliding
-  windows; not with deterministic mode, an attention sink / dSink, or a bias.
-  Above `d_qk` 256 a THD graph runs with or without deterministic mode.
+  windows, with or without deterministic mode; not with an attention sink / dSink or a bias.
+  Above `d_qk` 256 a THD graph also runs with or without deterministic mode.
 - No dropout / ALiBi / softcap
 - Workspace (carved from the caller's buffer): fp32 `delta` scratch, plus
   fp32 `dq_accum` and int32 relay-counter storage (non-deterministic and

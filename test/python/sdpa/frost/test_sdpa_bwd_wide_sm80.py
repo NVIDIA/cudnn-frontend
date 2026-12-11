@@ -118,7 +118,7 @@ def _owner():
     return _ROWS[_SM], *_OWNER[_SM]
 
 
-def _dense_case(dt, dqk, dv, causal, bottom_right, b, hq, hkv, sq, sk, seed=11):
+def _dense_case(dt, dqk, dv, causal, bottom_right, b, hq, hkv, sq, sk, seed=11, scale=None):
     gen = torch.Generator(device="cpu").manual_seed(seed)
 
     def draw(s, h, width):
@@ -126,7 +126,7 @@ def _dense_case(dt, dqk, dv, causal, bottom_right, b, hq, hkv, sq, sk, seed=11):
 
     q, k, v, do = draw(sq, hq, dqk), draw(sk, hkv, dqk), draw(sk, hkv, dv), draw(sq, hq, dv)
     keep = _causal_keep(sq, sk, bottom_right=bottom_right) if causal else None
-    o64, lse, _, *expected = _reference64(q, k, v, do, keep, group=hq // hkv)
+    o64, lse, _, *expected = _reference64(q, k, v, do, keep, group=hq // hkv, scale=scale)
     tensors = dict(q=q, k=k, v=v, do=do, o=_bshd_empty(b, sq, hq, dv, dt).copy_(o64), stats=lse.float().unsqueeze(-1).contiguous())
     tensors.update(
         dq=_bshd_empty(b, sq, hq, dqk, dt, fill=float("nan")),
@@ -137,7 +137,7 @@ def _dense_case(dt, dqk, dv, causal, bottom_right, b, hq, hkv, sq, sk, seed=11):
 
     graph, refs, outputs = _build_graph(
         b=b, hq=hq, hkv=hkv, sq=sq, skv=sk, d=dqk, d_v=dv, dt=dt,
-        use_causal_mask=causal and not bottom_right, use_causal_mask_bottom_right=bottom_right, scale="default",
+        use_causal_mask=causal and not bottom_right, use_causal_mask_bottom_right=bottom_right, scale="default" if scale is None else scale,
     )  # fmt: skip
     select_engine(graph, _owner()[0])
     graph.check_support()
@@ -178,6 +178,23 @@ def test_wide_dense_matches_fp64(dt, d, causal, bottom_right, hq, hkv, sq, sk):
 def test_d576_dense_matches_fp64(dt, d, causal, bottom_right, hq, hkv, sq, sk):
     """Above D_QK 512 the body computes on its (576, 512) geometry."""
     _dense_case(dt, d[0], d[1], causal, bottom_right, 2, hq, hkv, sq, sk)
+
+
+@pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("scale", [-0.1, 0.0], ids=["negative-scale", "zero-scale"])
+@pytest.mark.parametrize(
+    "d,causal,bottom_right,hq,hkv,sq,sk",
+    [
+        pytest.param((320, 320), True, False, 4, 4, 300, 300, marks=_ON_FAMILY, id="d320-causal"),
+        pytest.param((512, 256), True, True, 8, 2, 257, 513, marks=_ON_FAMILY, id="d512x256-gqa-bottom-right"),
+        pytest.param((576, 512), False, False, 2, 2, 129, 65, marks=_ON_D576, id="d576x512-dense-tail"),
+        pytest.param((544, 256), True, False, 4, 1, 64, 200, marks=_ON_D576, id="d544x256-mqa-causal"),
+    ],
+)
+def test_wide_dense_nonpositive_scale_matches_fp64(dt, scale, d, causal, bottom_right, hq, hkv, sq, sk):
+    """The wide geometries take a negative and a zero attn_scale over the mask-free tail, the diagonal and the
+    bottom-right diagonal; at zero the reference dQ and dK are exactly zero."""
+    _dense_case(dt, d[0], d[1], causal, bottom_right, 2, hq, hkv, sq, sk, scale=scale)
 
 
 @pytest.mark.parametrize(

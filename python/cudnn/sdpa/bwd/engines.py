@@ -894,7 +894,7 @@ def _sm120_spec() -> EngineSpec:
     return EngineSpec(
         name="sdpa_bwd_sm120",
         capabilities=Capabilities(
-            zero_scale=True,  # the fused body and packed graphs up to D256; the wide body's declaration check declines it
+            zero_scale=True,
             sm_lo=_BLACKWELL_GEFORCE[0],
             sm_hi=_BLACKWELL_GEFORCE[1],
             # Any head size multipled of 8

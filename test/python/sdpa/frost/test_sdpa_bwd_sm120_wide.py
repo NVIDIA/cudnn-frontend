@@ -155,6 +155,15 @@ def test_deterministic_replay_batch_and_capture(dtype):
     check_deterministic_replay_batch_and_capture(dtype, _graph_case, f"sdpa-sm120-wide-bwd-d512-gqa-swa-{dtype}")
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("d", [64, 256])
+def test_packed_up_to_d256_deterministic_replay_batch_and_capture(dtype, d):
+    """A deterministic request on a packed graph up to D256: the same replay, batch and capture checks on the body's flavor tiles."""
+    from test_sdpa_bwd_thd_sm120 import _graph_case
+
+    check_deterministic_replay_batch_and_capture(dtype, _graph_case, None, dims=(d, d))
+
+
 def check_deterministic_replay_batch_and_capture(dtype, _graph_case, golden, dims=(512, 512)):
     """Replay, batch reordering and duplication, and changed-neighbor capture replay of the wide body on the caller's engine."""
     from d128_thd_test_utils import GRADS, copy_case_storage

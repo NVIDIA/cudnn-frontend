@@ -589,6 +589,8 @@ Backward (d512 stage 2):
   scores to zero and leave the fill unscaled, or zero the probability after the exponential; a small positive
   multiplier in place of zero keeps a large finite score live. Run a negative and a zero scale over every mask path
   (diagonal, window, padding, partial last key tile), and the zero scale with a score near the FP32 maximum.
+  Run them on every geometry an adapter compiles the body for: a declaration check can decline a sign the kernel
+  serves (`test_wide_dense_nonpositive_scale_matches_fp64`).
   Detectors: `test_sdpa_bwd_dsl_sm120_nonpositive_scale`,
   `test_sdpa_bwd_dsl_sm120_zero_scale_ignores_score_magnitude`. A
   backend engine with this defect gets an engine guard and its re-measuring detector

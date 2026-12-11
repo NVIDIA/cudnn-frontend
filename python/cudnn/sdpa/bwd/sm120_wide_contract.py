@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared declaration bounds for native SM120 wide backward."""
 
-from .d128_contract import validate_accumulation_scale
+from .d128_contract import validate_signed_scale
 
 SM80_WIDE_PARTS = ((8, 0), (8, 6), (8, 9))  # the SM80-family parts the wide body has run on
 SM90_WIDE_PARTS = ((9, 0),)
@@ -25,7 +25,7 @@ def validate_bounds(batch, heads, kv_heads, sq, skv, dq, dv, cap_q, cap_kv, scal
         raise ValueError("SM120 wide backward scratch exceeds the Int32 element launch range")
     if deterministic and batch * heads * 2 * ((sq + 15) // 16) >= 2**31:
         raise ValueError("SM120 wide backward deterministic relay exceeds the Int32 index range")
-    validate_accumulation_scale(dq**-0.5 if scale is None else scale)
+    validate_signed_scale(dq**-0.5 if scale is None else scale)
 
 
 def graph_mismatch(facts, version):

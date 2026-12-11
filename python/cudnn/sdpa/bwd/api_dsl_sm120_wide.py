@@ -3,7 +3,7 @@
 """SM120 native wide backward with independent gradient-column CTAs."""
 
 from .api_dsl import SdpaBwdDslSm80, _SM80_BWD_FLAVOR_DIMS
-from .d128_contract import validate_accumulation_scale
+from .d128_contract import validate_signed_scale
 from .sm120_wide_contract import WIDE576_DQK_MAX, validate_bounds
 
 
@@ -19,7 +19,7 @@ class SdpaBwdDslSm120Wide(SdpaBwdDslSm80):
         self._value_error_if(self.tile_m not in (None, 16) or self.tile_n not in (None, 16), "SM120 wide backward requires native 16x16 tiles")
 
     def _check_native_scale(self, scale):
-        validate_accumulation_scale(self.scale_softmax if scale is None else scale)
+        validate_signed_scale(self.scale_softmax if scale is None else scale)
 
     def check_support(self):
         b, h, sq, dq = self.q_desc.shape

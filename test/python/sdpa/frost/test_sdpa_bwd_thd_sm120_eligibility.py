@@ -43,7 +43,6 @@ def test_frost_thd_sm120_admission(packing, dtype):
         ({"d_qk": 257, "d_v": 128}, "8"),
         ({"d_qk": 127, "d_v": 120}, "8"),
         ({"d_qk": 64, "d_v": 264}, "256"),
-        ({"deterministic": True}, "deterministic"),
         ({"has_sink": True}, "sink"),
         ({"scale": float("inf")}, "finite"),
         ({"scale": float("nan")}, "finite"),
@@ -58,8 +57,16 @@ def test_frost_thd_sm120_declines_outside_scope(overrides, token):
 
 @pytest.mark.parametrize(
     "overrides",
-    [{"d_qk": 64, "d_v": 128}, {"d_qk": 8, "d_v": 256}, {"window_left": 64}, {"window_left": 64, "right_band_widening": True}, {"scale": -0.1}, {"scale": 0.0}],
-    ids=["d64x128", "d8x256", "left-window", "widened-right-band", "negative-scale", "zero-scale"],
+    [
+        {"d_qk": 64, "d_v": 128},
+        {"d_qk": 8, "d_v": 256},
+        {"window_left": 64},
+        {"window_left": 64, "right_band_widening": True},
+        {"scale": -0.1},
+        {"scale": 0.0},
+        {"deterministic": True},
+    ],
+    ids=["d64x128", "d8x256", "left-window", "widened-right-band", "negative-scale", "zero-scale", "deterministic"],
 )
 def test_frost_thd_sm120_serves_head_pairs_windows_and_scale_signs(overrides):
     assert reason(**overrides) is None
@@ -160,8 +167,8 @@ def test_wide_native_row_and_knobs(thd, dims, deterministic):
     [
         ({"d_qk": 584}, "envelope"),
         ({"d_qk": 576, "d_v": 576}, "D_V"),
-        ({"scale": -0.1}, "positive"),
-        ({"scale": 0.0}, "positive"),
+        ({"scale": float("inf")}, "finite"),
+        ({"scale": float("nan")}, "finite"),
         ({"has_bias": True}, "bias"),
         ({"has_sink": True}, "sink"),
         ({"max_total_seq_len_q": 2**21}, "Int32"),
@@ -171,6 +178,12 @@ def test_wide_bounds_decline(overrides, token):
     args = dict(d_qk=512, d_v=512)
     args.update(overrides)
     assert token.lower() in reason(**args).lower()
+
+
+@pytest.mark.parametrize("scale", [-0.1, 0.0], ids=["negative-scale", "zero-scale"])
+@pytest.mark.parametrize("dims", [(512, 512), (576, 512)])
+def test_wide_bounds_serve_scale_signs(scale, dims):
+    assert reason(d_qk=dims[0], d_v=dims[1], scale=scale) is None
 
 
 def test_wide_flavor_does_not_expand_sm80():
