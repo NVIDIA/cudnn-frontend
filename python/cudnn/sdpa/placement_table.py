@@ -90,6 +90,8 @@ def _decode_pack_group(row: str, facts) -> Optional[int]:
             depth = _VERIFY_MAX_S_Q
     if not row.startswith("sdpa_fwd") or facts.s_q > depth or facts.h_q == facts.h_kv:
         return None
+    if facts.thd and row == "sdpa_fwd_prefill_sm120":
+        return 1  # the SM120 decode tile is dense-only: a THD decode-shaped graph runs the prefill tile and keys with the unpacked
     return _row_pack_group(row, facts)
 
 
