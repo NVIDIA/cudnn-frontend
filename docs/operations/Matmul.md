@@ -85,6 +85,29 @@ and an FP32 sum over the rows of `dY` for the bias gradient. The backward graphs
 use the saved input and weight and do not require the `BATCH_INVARIANT` note.
 See the [determinism support matrix](https://docs.nvidia.com/cudnn/operations/determinism).
 
+### Batch-invariant FP32-weight (TF32) forward
+
+The same engine takes an FP32 weight, for example an lm_head or router weight, against a
+BF16 or FP32 activation, with FP32 accumulation and a `FLOAT` or `BFLOAT16` output.
+The tensor cores read both operands as TF32: each FP32 value is rounded to 10 mantissa
+bits, to nearest even. A BF16 activation is exact in TF32; the engine widens it to FP32
+in its scratch before the GEMM. These plans carry the `DOWN_CONVERT_INPUTS` numerical
+note, so `g.deselect_numeric_notes([cudnn.numerical_note.DOWN_CONVERT_INPUTS])` declines
+them.
+
+```python
+a = g.tensor(dim=[m, k], stride=[k, 1], data_type=cudnn.data_type.BFLOAT16)
+w = g.tensor(dim=[k, n], stride=[1, k], data_type=cudnn.data_type.FLOAT)  # an (N, K) weight
+y = g.matmul(A=a, B=w)
+y.set_output(True).set_data_type(cudnn.data_type.FLOAT)
+g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+```
+
+The batch-invariance contract is the BF16 one, with K8 TF32 steps. The weight must be
+K-major (the `(N, K)` layout of a linear layer) and the graph takes no bias. Weights of at
+most 2048 columns split K into chunks of at most 1024 elements; the split depends only on
+the weight shape.
+
 ### Batch-invariant FP8 and FP4 forward
 
 Select `cudnn.numerical_note.BATCH_INVARIANT` on the training graph and pass

@@ -946,6 +946,31 @@ reproduced on both devices. Fourteen small quantized forward cases per GPU
 also passed strict [golden comparison](../gemm/batch_invariant/goldens/). SM103 hardware execution
 remains unverified.
 
+### FP32-weight (TF32) batch-invariant matmul (2026-12-10 PT)
+
+A new class of the dense kernel: an FP32 weight read as TF32 by `tcgen05.mma kind::tf32`
+(K8 steps; the instruction rounds each FP32 operand to TF32 to nearest even, measured by
+`test_batch_invariant_tf32_rounds_weight_to_nearest`), a BF16 activation widened exactly
+to FP32 in the workspace or an FP32 activation, FP32 accumulation, FP32 or BF16 output.
+K-major weights only; no bias. Weights of at most 2048 columns split K until a chunk is at
+most 1024 elements. The class is new, so no existing bits change and no goldens were
+added (the dyadic rounding test pins the exact bytes against an FP64 reference).
+
+On a B200 (SM100, 1000 W) and a B300 SXM6 (SM103, 1100 W) with cuDNN 9.27.0, CuTe DSL
+4.8.0 and PyTorch 2.13.0+cu130: replays, sub-batches at offsets 0:1, 1:10, 10:43 and
+43:135, row reorder and duplication, BF16-as-FP32 activation equality, BF16 output as the
+rounded FP32 output and CUDA-graph replay all matched byte for byte, for a K-tail weight,
+an eight-chunk router weight and a 4096-column weight. The FP64 reference on the
+RNE-TF32 operands agreed to 1e-4. The tf32 and dispatch selection ran **14 passed**;
+`test_matmul_determinism.py`, `test_dispatch.py` and `test_matmul_pdl.py` together ran
+**34 passed, 2 failed** on each GPU, the two failures being the BF16 goldens, which have no
+record for this runtime hash. SM107 is unverified.
+
+```sh
+CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -q -rs gemm/batch_invariant/test_matmul_determinism.py \
+    gemm/batch_invariant/test_dispatch.py gemm/batch_invariant/test_matmul_pdl.py
+```
+
 ### BF16 batch-invariant matmul, chain-length chunk rule (2026-12-08 PT)
 
 BF16 weights of at most 256 columns now keep halving their K chunks while a chunk
