@@ -648,7 +648,7 @@ def _declared_mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", r
         (facts.has_score_sum_exp, capabilities.score_sum_exp, "score_sum_exp"),
         (facts.dynamic_scale, facts.device_cc in capabilities.dynamic_scale, "tensor attn_scale"),
         (facts.scale == 0.0, capabilities.zero_scale, "attn_scale = 0"),
-        (facts.scale is not None and not ga.attn_scale_in_range(facts.scale), False, "attn_scale * log2(e) beyond FP32"),
+        (facts.scale is not None and math.isfinite(facts.scale) and not ga.attn_scale_in_range(facts.scale), False, "attn_scale * log2(e) beyond FP32"),
         (facts.has_unfuse_fma, capabilities.unfuse_fma, "unfuse_fma"),
         (facts.seq_q_trim, capabilities.seq_q_trim, "seq_len_q without padding mask"),
         # Symmetric on every axis (see fwd/engines.py): the mode the graph asks
