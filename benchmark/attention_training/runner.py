@@ -246,6 +246,9 @@ class BenchmarkRunner:
                 cudnn_backend_version=result.get("cudnn_backend_version"),
                 peak_mma_tflops=result.get("peak_mma_tflops"),
                 backend_detail=result.get("backend_detail"),
+                host_build_ms=result.get("host_build_ms"),
+                host_exec_us=result.get("host_exec_us"),
+                dsl_version=result.get("dsl_version"),
             )
 
         except UnsupportedConfigError as e:
