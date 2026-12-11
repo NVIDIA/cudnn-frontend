@@ -4458,6 +4458,24 @@ consumer loop. With kernel source blob `404e88d95656`, the full file passed 116 
 (cc 9.0, 132 SMs) with the same cuDNN, PyTorch and DSL versions. The three sanitizer cases above again reported 0 hazards
 and 0 errors on that GPU.
 
+
+### SM90 backward split query-head group — validation, 2026-12-11 (UTC)
+
+An under-filled GQA grid now splits each key tile's query-head group across CTAs. Each CTA stores fp32 dK / dV partial
+planes, and two fold launches sum them in plane order. A deterministic request picks its split without reading the batch
+count, so batch invariance holds. The existing replay, multi-wave and batch-invariance cases take the split wherever
+their GQA grid under-fills, which covers the BF16 causal GQA, FP16 unmasked GQA, D192-V128 causal GQA and D256 causal GQA
+batch-invariance cells. `test_split_group_matches_fp64_and_repeats_dk_dv` adds D64 / D128 / D192-V128 / D256 at H_q 16 : H_kv 2
+under both requests. It checks FP64, compares dK and dV bytes across executions with a poisoned workspace (and dQ bytes
+under the deterministic request), and asserts the two fold launches.
+
+The full file passed 125 cases at L0 and L1, with kernel source blob `9fd4fa1306f6`, PyTorch 2.14.1+cu130, cuDNN 9.30.0 and
+CuTe DSL 4.8.0, on H100 NVL and on H100 SXM 80GB (cc 9.0, 132 SMs). The command was
+`pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_sm90.py`. On H100 SXM, `compute-sanitizer --tool racecheck --kernel-name
+kns=bprop_sm90` reported 0 hazards on four split cases. On H100 NVL, `--tool memcheck --report-api-errors no` reported
+0 errors on the same four cases: `_case(torch.bfloat16, 128, True, 1, 8, 1, 65, 257)`,
+`_case(torch.float16, 64, False, 1, 16, 2, 193, 193)`, `_case(torch.bfloat16, (192, 128), True, 1, 4, 1, 129, 129)` and
+`_case(torch.bfloat16, 256, True, 1, 8, 2, 200, 200)`. H200 was not run.
 ### SM90 bottom-right causal backward — validation, 2026-11-18 (UTC)
 
 On GH200 (cc 9.0), the opt-in `sdpa_bwd_sm90` chain passed the 57-case suite
