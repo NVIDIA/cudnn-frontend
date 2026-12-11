@@ -14,7 +14,7 @@ import torch
 import cudnn
 from cudnn.engines import MANIFEST, is_backend_engine, is_python_engine
 
-from frost_test_utils import SM80_BODY_TRAIL_ROWS, requires_pre_rubin_blackwell, requires_dsl, requires_sm80, _dsl_installed, _is_plan_for
+from frost_test_utils import SM80_BODY_TRAIL_ROWS, requires_pre_rubin_blackwell, requires_dsl, requires_sm80, _is_plan_for
 
 _FROST = "sdpa_fwd_sm100_d512_2x2"  # exact D512 half owner for the graphs below
 
