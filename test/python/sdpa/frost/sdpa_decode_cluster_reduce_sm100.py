@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The SM100 D256 swap-AB split decode tile reducing its partials inside the launch (``CLUSTER_K_REDUCE``).
+"""The SM100 split decode tiles (D256 swap-AB, D128 single-Q) reducing their partials inside the launch (``CLUSTER_K_REDUCE``).
 
 Forward only; a paged cache with per-batch lengths unless a cell says otherwise. Every cell runs the two-launch form and the
 in-launch form of the same split on the same inputs and compares raw bytes, beside an independent float64 reference. The
@@ -145,7 +145,10 @@ class Runner:
             )
             api.check_support()
             api.compile()
-            assert api._k_mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py") and api._k_mod.N_Q == 16
+            if self.d == 128:
+                assert api._k_mod.__file__.endswith("sm100/d128_f16_single_q/kernel.py"), api._k_mod.__file__
+            else:
+                assert api._k_mod.__file__.endswith("sm100/d256_f16_swap_ab/kernel.py") and api._k_mod.N_Q == 16
             assert api._dense_spec.fused_split == bool(reduce)
             assert (api._dense_spec.combine.fn is None) == bool(reduce)
             self._plans[key] = api
@@ -332,6 +335,15 @@ CELLS = {
     "bf16-q2-u-s2-dense-causal": dict(s_q=2, split=2, page=0, pack=False, causal=True, kv_lens=False, q_lens_present=False, lens=(2048, 2048)),
     "bf16-q2-p-s4-causal-top-left": dict(s_q=2, split=4, causal="top-left", lens=(2048, 700)),
     "bf16-q1-p-s8-window": dict(s_q=1, split=8, causal=True, window_left=300, lens=(2048, 700, 100)),
+    # the D128 single-Q tile (more than 16 packed rows: the swap-AB tile does not take them)
+    "d128-bf16-h32x2-q2-p-s2-causal": dict(
+        d=128, heads=(32, 2), s_q=2, split=2, page=16, causal=True, lens=(4096, 1027, 0, 1), q_lens=(2, 1, 2, 2), declared=4096
+    ),
+    "d128-f16-h32x2-q2-p-s4-causal": dict(dtype=torch.float16, d=128, heads=(32, 2), s_q=2, split=4, page=16, causal=True, lens=(2048, 513, 129)),
+    "d128-bf16-h64x4-q2-p-s8-short-live": dict(d=128, heads=(64, 4), s_q=2, split=8, page=16, causal=True, lens=(0, 1, 127, 128, 129, 1000, 2048)),
+    "d128-bf16-h32x4-q4-p-s3-nostats": dict(d=128, heads=(32, 4), s_q=4, split=3, page=32, causal=True, stats=False, declared=1536, lens=(1536, 700)),
+    "d128-bf16-h32x2-q1-p-s2-dense": dict(d=128, heads=(32, 2), s_q=1, split=2, page=0, kv_lens=False, q_lens_present=False, lens=(2048, 2048)),
+    "d128-bf16-h128x8-q2-p-s2-window": dict(d=128, heads=(128, 8), s_q=2, split=2, page=16, causal=True, window_left=300, lens=(2048, 700)),
 }
 
 
@@ -344,10 +356,15 @@ def test_reduction_matches_reference_and_two_launch_bytes(name):
 
 @pytest.mark.parametrize(
     "dtype,users,splits,needed,unpacked_tokens",
-    [(torch.bfloat16, 64, (4, 8, 8), 2_000_000, 0), (torch.float16, 24, (8,), 250_000, 0), (torch.bfloat16, 24, (4, 8), 1_500_000, 6)],
-    ids=["bf16", "f16", "bf16-unpacked"],
+    [
+        (torch.bfloat16, 64, (4, 8, 8), 2_000_000, 0, {}),
+        (torch.float16, 24, (8,), 250_000, 0, {}),
+        (torch.bfloat16, 24, (4, 8), 1_500_000, 6, {}),
+        (torch.bfloat16, 32, (2, 4, 8), 2_000_000, 0, dict(d=128, heads=(32, 2), page=16)),
+    ],
+    ids=["bf16", "f16", "bf16-unpacked", "d128-bf16"],
 )
-def test_byte_identity_element_budget(dtype, users, splits, needed, unpacked_tokens):
+def test_byte_identity_element_budget(dtype, users, splits, needed, unpacked_tokens, shape_kw):
     """A one-ulp fp32 difference reaches a stored half element with probability about 2^-16 (bf16) or 2^-13 (f16), so byte
     identity is asserted over enough elements to see one: full caches, random scores (every chunk carries comparable weight),
     4 and 8 chunks, with the reverse-order control. Packed two-token units, and unpacked six-token units of the same budget."""
@@ -355,7 +372,7 @@ def test_byte_identity_element_budget(dtype, users, splits, needed, unpacked_tok
     compared = 0
     for i, split in enumerate(splits):
         shape = dict(s_q=unpacked_tokens, pack=False) if unpacked_tokens else dict(s_q=2)
-        runner = Runner(dtype=dtype, split=split, causal=True, lens=[2048] * users, seed=100 + i, **shape)
+        runner = Runner(dtype=dtype, split=split, causal=True, lens=[2048] * users, seed=100 + i, **shape, **shape_kw)
         compared += _compare_forms(runner, list(range(users)), reordered_control=True)
     # every compared element was asserted byte-equal by _compare_forms above
     print(f"byte identity of the in-launch reduction: {compared} {str(dtype).split('.')[-1]} O elements compared and equal")
@@ -385,14 +402,16 @@ def test_two_chunks_follow_the_split_order():
     print(f"two chunks: {compared} bfloat16 O elements compared and equal in split order; the reverse order moves {moved} of them")
 
 
+@pytest.mark.parametrize("shape_kw", [{}, dict(d=128, heads=(32, 2), page=16, s_q=2)], ids=["d256", "d128"])
 @pytest.mark.parametrize("reduce", [False, True], ids=["two-launch", "in-launch"])
-def test_stale_partials_are_never_read(reduce):
+def test_stale_partials_are_never_read(reduce, shape_kw):
     """A long launch followed by a short one on the SAME workspace, not re-poisoned: the short launch's chunks past the live
     tiles must rewrite their partials, or the reduction would read the previous launch's finite ones."""
     _device()
     long_lens, short_lens = (2048, 2048, 2048), (1, 100, 0)
-    full = Runner(s_q=1, split=8, lens=long_lens, seed=31)
-    short = Runner(s_q=1, split=8, lens=short_lens, seed=31)  # the same sequences, shorter live caches
+    shape_kw = {"s_q": 1, **shape_kw}
+    full = Runner(split=8, lens=long_lens, seed=31, **shape_kw)
+    short = Runner(split=8, lens=short_lens, seed=31, **shape_kw)  # the same sequences, shorter live caches
     t, api, ws = full.run([0, 1, 2], reduce)
     full.check(t, "long")
     short._plans = full._plans  # one compiled plan, one workspace
@@ -403,13 +422,17 @@ def test_stale_partials_are_never_read(reduce):
 
 
 @pytest.mark.parametrize("reduce", [False, True], ids=["two-launch", "in-launch"])
-@pytest.mark.parametrize("pack,s_q,split", [(True, 2, 8), (False, 6, 4)], ids=["packed-q2-split8", "unpacked-q6-split4"])
-def test_batch_invariance(reduce, pack, s_q, split):
+@pytest.mark.parametrize(
+    "pack,s_q,split,shape_kw",
+    [(True, 2, 8, {}), (False, 6, 4, {}), (True, 2, 2, dict(d=128, heads=(32, 2), page=16)), (True, 2, 4, dict(d=128, heads=(32, 2), page=16))],
+    ids=["packed-q2-split8", "unpacked-q6-split4", "d128-q2-split2", "d128-q2-split4"],
+)
+def test_batch_invariance(reduce, pack, s_q, split, shape_kw):
     """A sequence alone, among 8 and among 64, reordered, duplicated and with other neighbours: its O and Stats bytes do not
     move at a fixed split."""
     _device()
     lens = [2048, 1000, 0, 129, 1536, 64, 2047, 1]
-    runner = Runner(s_q=s_q, split=split, pack=pack, causal=True, lens=lens, seed=53)
+    runner = Runner(s_q=s_q, split=split, pack=pack, causal=True, lens=lens, seed=53, **shape_kw)
     t, _, _ = runner.run([0], reduce)
     target = snapshot(runner.check(t, "alone"))
     orders = ([0, 1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1, 0], [3, 0, 0, 5], [1, 4] * 16 + [0] + [6, 2] * 15 + [0], [0] + [7] * 63)

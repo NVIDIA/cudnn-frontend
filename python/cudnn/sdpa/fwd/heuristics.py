@@ -4724,8 +4724,49 @@ def fused_cluster_bound(sm_count: int, split: int) -> int:
     return FUSED_CLUSTER_BOUND.get((int(sm_count), int(split)), 0)
 
 
-def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
+# The D128 single-Q tile's form, keyed (SM count, split): the most grid units (one cluster of `split` CTAs each) up to which
+# the part has a measured cell with the form ahead of the two launches. Same reading as FUSED_CLUSTER_BOUND. Past one wave of
+# CTAs the form trails: a chunk that ended holds its SM until its cluster's slowest chunk ends.
+FUSED_SINGLE_Q_UNIT_BOUND: Dict[Tuple[int, int], int] = {
+    (148, 2): 64,
+    (148, 4): 32,
+}
+
+
+def _fused_single_q_selected(facts, knobs: SdpaFwdKnobs) -> bool:
+    """:func:`fused_selected` for a listed set of the SM100 D128 single-Q tile: its contract's ``cluster_reduce_decline``, and
+    at most :data:`FUSED_SINGLE_Q_UNIT_BOUND` units for the part and the set's split."""
+    from .kernels.sm100.d128_f16_single_q.contract import cluster_reduce_decline
+
+    split = int(knobs.split_kv or 1)
+    sm_count = int(facts.device_sm_count or 0)
+    if split < 2 or sm_count <= 0 or not facts.h_kv:
+        return False
+    declined = cluster_reduce_decline(
+        device_cc=facts.device_cc,
+        d_flavor=64 if max(facts.d_qk, facts.d_v) <= 64 else 128,
+        split_kv=split,
+        sched_policy=knobs.sched_policy,
+        thd=facts.thd,
+        has_sink=facts.has_sink,
+        stats_log2=facts.has_stats_log2,
+        gated=facts.has_epilogue_gate,
+        o_matches_qkv=facts.dtype_o in (None, facts.dtype),
+        uniform_kv=facts.uniform_dtype,
+    )
+    if declined is not None or max(facts.d_qk, facts.d_v) > 128:
+        return False
+    group = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
+    tokens_per_tile = max(128 // group, 1)
+    units = int(facts.b) * (int(facts.h_q) // group) * _ceil_div(int(facts.s_q), tokens_per_tile)
+    if units <= 0 or units > FUSED_SINGLE_Q_UNIT_BOUND.get((sm_count, split), 0):
+        return False
+    return bool(getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False))
+
+
+def fused_selected(facts, knobs: SdpaFwdKnobs, implementation: Optional[str] = None) -> bool:
     """Whether a LISTED knob set of the SM100 D256 swap-AB engine reduces its split inside the launch (``CLUSTER_K_REDUCE``).
+    ``implementation`` (the set's resolved geometry) routes the D128 single-Q tile's sets to :func:`_fused_single_q_selected`.
 
     A pure function of the facts, the set and the installed extension: the form's own domain (the swap-AB contract's
     ``cluster_reduce_decline``: the part, the 16-column tile, 2 .. 8 chunks, one token unit, a head width of whole warps, no fold
@@ -4737,7 +4778,10 @@ def fused_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     own, so the summation order of a default plan is what it was."""
     from .kernels.sm100.d256_f16_swap_ab.contract import cluster_reduce_decline
     from .kernels.sm100.half_flavor_contract import padded_shape
+    from .kernels.sm100.d128_f16_single_q.contract import NAME as SINGLE_Q
 
+    if implementation == SINGLE_Q:
+        return _fused_single_q_selected(facts, knobs)
     split = int(knobs.split_kv or 1)
     sm_count = int(facts.device_sm_count or 0)
     if split < 2 or sm_count <= 0 or knobs.tile_m is None or not (knobs.pack_gqa and facts.h_kv):
@@ -5009,7 +5053,7 @@ def _recommend_sm100_implementation(kind, facts, offered, select_geometry, *, po
         resolved = geometry.canonical_knobs(knobs)
         if mismatch(by_name[geometry.implementation].capabilities, facts, resolved) is not None:
             continue
-        if True in by_name[geometry.implementation].capabilities.cluster_reduces and fused_selected(facts, resolved):
+        if True in by_name[geometry.implementation].capabilities.cluster_reduces and fused_selected(facts, resolved, geometry.implementation):
             # Same set, same split; only the launch count differs. Honoured or never listed: the row re-checks the marked set.
             fused = replace(resolved, cluster_reduce=True)
             if mismatch(by_name[geometry.implementation].capabilities, facts, fused) is None:
