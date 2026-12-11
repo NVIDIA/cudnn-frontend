@@ -3728,7 +3728,8 @@ def _sm100_d192_half_specs():
         zero_scale=False,  # the class needs a positive scale
         batch_invariant=True,
         key_mask=True,  # dense or padded queries; _sm100_bi_owner.mismatch declines THD
-        # D64 / D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
+        # D64 / D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async, low-bit
+        # K/V as raw bytes into the converters' raw slots.
         small_pages=frozenset({1, 2, 4}),
     )
     bi_spec = EngineSpec(

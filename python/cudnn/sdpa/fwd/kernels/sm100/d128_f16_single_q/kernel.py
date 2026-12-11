@@ -445,8 +445,28 @@ TMA_GATHER = (
     and CFG.K_SWZ_BYTES == 128
     and CFG.V_SWZ_BYTES == 128
 )
-if PAGED_KV and PAGE_SIZE < 8 and not TMA_GATHER:
+# Low-bit K/V over pages below 8 keys: the same warp gathers each tile's raw bytes into its raw slot, in the layout the
+# byte TMA writes there (subtiles of TILE_N rows of RAW_ROW_BYTES: 64 B under the 64-byte swizzle for FP8, 32 B under the
+# 32-byte one for NVFP4), so the converters read it unchanged. A key row is RAW_GATHER_GRANS granules (D / 16 for FP8,
+# D / 32 for NVFP4); lane l copies granule l % RAW_GATHER_GRANS of keys l // RAW_GATHER_GRANS, + 32 / RAW_GATHER_GRANS, ...
+RAW_GATHER = (
+    PAGED_KV
+    and PAGE_SIZE < 8
+    and LOW_BIT_KV
+    and CFG.TILE_N == 128
+    and CFG.TILE_K == CFG.TILE_O
+    and CFG.TILE_K in (64, 128)
+    and CFG.BPE == 2
+    and CFG.K_SWZ_BYTES == 128
+    and CFG.V_SWZ_BYTES == 128
+)
+if PAGED_KV and PAGE_SIZE < 8 and not (TMA_GATHER or RAW_GATHER):
     raise ValueError(f"d128 single-Q: pages of {PAGE_SIZE} keys are gathered on the D64 / half D128 tile only")
+RAW_ROW_BYTES = 64 // KV_PACK
+RAW_SUB_GRANS = RAW_ROW_BYTES // 16
+RAW_GATHER_GRANS = CFG.TILE_K // (16 * KV_PACK)
+RAW_GATHER_KEY_STEP = 32 // RAW_GATHER_GRANS
+RAW_GATHER_KEYS_PER_LANE = CFG.TILE_N // RAW_GATHER_KEY_STEP
 TMA_GATHER_GRANS = CFG.TILE_K * CFG.BPE // 16
 TMA_GATHER_KEY_STEP = 32 // TMA_GATHER_GRANS
 TMA_GATHER_KEYS_PER_LANE = CFG.TILE_N // TMA_GATHER_KEY_STEP
@@ -721,6 +741,10 @@ def _kernel(
         else None
     )
     # Raw slot s (K slots 0 .. RAW_STAGES - 1, then the V slots) is free again once every converter thread has read it.
+    # Release order (AGENTS.md Rule 11): each converter asm block stores every group it loaded, from the raw bytes and,
+    # NVFP4, their block scales, before the release. A TMA-filled slot also has fence.proxy.async.shared::cta between
+    # the last load and the release. A RAW_GATHER slot is refilled by cp.async, so the release relies on those stores
+    # alone; under TH_KV it also follows the stores of the slot's per-key scales into the softmax ring.
     mb_raw_empty = (
         MBarrier(
             cutlass.Array(cutlass.Int64, 2 * RAW_STAGES, alignment=16, space=cutlass.AddressSpace.smem),
@@ -1246,6 +1270,50 @@ def _warp_gather_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_id
 
 
 @cute.jit
+def _warp_gather_raw_tile(slot_addr, pool, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar_ptr):
+    """RAW_GATHER: this lane's 16 B copies of one low-bit K or V tile into its raw slot, then its
+    ``cp.async.mbarrier.arrive`` on ``mbar_ptr``, which adds one pending arrival the copies complete (the caller's
+    elected arrive is the phase's counted one).
+
+    Writes the layout the byte TMA writes: key ``k``, granule ``g`` of subtile ``s`` at byte
+    ``s * TILE_N * RAW_ROW_BYTES + k * RAW_ROW_BYTES + 16 * (g ^ swz(k))``, where ``swz(k)`` is bits 7 and up of the row's
+    byte offset ``k * RAW_ROW_BYTES`` (``(k >> 1) & 3`` at 64 B rows, ``(k >> 2) & 1`` at 32 B rows). A lane's keys step
+    by less than the swizzle's 8-row period at some widths, so each copy computes its own term. Dead keys and the page ids
+    follow :func:`_warp_gather_tile`: a key past the live pages or on a page before ``first_page_b`` copies zero bytes, which
+    widen to +0.
+    """
+    lane = cute.arch.lane_idx()
+    col = lane % cutlass.Int32(RAW_GATHER_GRANS)
+    key_off = lane // cutlass.Int32(RAW_GATHER_GRANS)
+    sub = col // cutlass.Int32(RAW_SUB_GRANS)
+    gran = col % cutlass.Int32(RAW_SUB_GRANS)
+    # One-byte elements: the strides are byte strides, kept 64-bit as in _warp_gather_tile.
+    s_page_b = cutlass.Int64(pool.stride[0])
+    s_row_b = cutlass.Int64(pool.stride[1])
+    base = cutlass.Uint64(pool.iterator.toint() + kv_head_idx.to(cutlass.Int64) * pool.stride[2] + (col * cutlass.Int32(16)).to(cutlass.Int64))
+    bt = cutlass.make_array_view(block_table_tensor)
+    slot0 = kv_tile * cutlass.Int32(TMA_GATHER_SLOTS)
+    held = []
+    for r in cutlass.range_constexpr(TMA_GATHER_SLOT_REGS):
+        slot = slot0 + lane + cutlass.Int32(32 * r)
+        live = (slot >= first_page_b) & (slot < n_pages_b)
+        held.append(_select_i32(live, cutlass.Int32(bt[batch_idx, _select_i32(live, slot, cutlass.Int32(0))]), cutlass.Int32(-1)))
+    dst_lane = slot_addr + (sub * cutlass.Int32(CFG.TILE_N * RAW_ROW_BYTES) + key_off * cutlass.Int32(RAW_ROW_BYTES)).to(cutlass.Int64)
+    for i in cutlass.range_constexpr(RAW_GATHER_KEYS_PER_LANE):
+        key = key_off + cutlass.Int32(RAW_GATHER_KEY_STEP * i)
+        page = cutlass.Int32(cute.arch.shuffle_sync(held[(RAW_GATHER_KEY_STEP * i) // (32 * PAGE_SIZE)], (key // cutlass.Int32(PAGE_SIZE)) % cutlass.Int32(32)))
+        live = page >= cutlass.Int32(0)
+        src = base + cutlass.Uint64(_select_i32(live, page, cutlass.Int32(0)).to(cutlass.Int64) * s_page_b)
+        if cutlass.const_expr(PAGE_SIZE > 1):
+            src = src + cutlass.Uint64((key % cutlass.Int32(PAGE_SIZE)).to(cutlass.Int64) * s_row_b)
+        swz = ((key * cutlass.Int32(RAW_ROW_BYTES)) >> cutlass.Int32(7)) & cutlass.Int32(RAW_SUB_GRANS - 1)
+        dst = dst_lane + (cutlass.Int32(RAW_GATHER_KEY_STEP * i * RAW_ROW_BYTES) + (gran ^ swz) * cutlass.Int32(16)).to(cutlass.Int64)
+        size = _select_i32(live, cutlass.Int32(16), cutlass.Int32(0))
+        inline_ptx("cp.async.cg.shared.global [$0], [$1], 16, $2;", write_only_types=[], read_only_args=[dst, src, size])
+    inline_ptx("cp.async.mbarrier.arrive.shared.b64 [$0];", write_only_types=[], read_only_args=[mbar_ptr])
+
+
+@cute.jit
 def _mixed_fp8_issue(
     like,
     raw,
@@ -1265,12 +1333,16 @@ def _mixed_fp8_issue(
     sf_row: cutlass.Constexpr[int] = 0,
     th=None,
     pages=None,
+    pool=None,
 ):
     """TMA one low-bit tile into its raw slot (``like`` gives the half tile's geometry; the raw tile is its bytes).
 
     NVFP4: the tile's block-scale rows go first, as ``cp.async`` copies hooked to the raw slot's barrier (each lane adds
     one pending arrival they complete); the warp's ``bar.warp.sync`` then orders every lane's hook and fallback stores
-    before the elected lane's expect_tx arrive, so the phase completes only once the scales and the raw bytes landed."""
+    before the elected lane's expect_tx arrive, so the phase completes only once the scales and the raw bytes landed.
+
+    RAW_GATHER: the raw bytes come from ``pool`` the same way (:func:`_warp_gather_raw_tile`), and the elected arrive
+    carries no bytes."""
     src = _raw_tile(like, raw)
     if cutlass.const_expr(NVFP4_KV):
         _stage_block_scales(
@@ -1283,11 +1355,16 @@ def _mixed_fp8_issue(
             th[0], th[1], th[2], block_table, th[3], batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, dense_row, tma_batch, copy_bar.smem_ptr
         )
         cute.arch.sync_warp()
-    copy_bar.arrive(n_bytes=src.elems_per_stage, pred=nvvm.elect_sync())
-    if cutlass.const_expr(PAGED_KV):
-        _paged_load_tile(src, tma, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, copy_bar.smem_ptr, granu_elems // KV_PACK, pages)
+    if cutlass.const_expr(RAW_GATHER):
+        _warp_gather_raw_tile(raw.data_ptr().toint(), pool, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, copy_bar.smem_ptr)
+        cute.arch.sync_warp()
+        copy_bar.arrive(n_bytes=0, pred=nvvm.elect_sync())
     else:
-        tma_load_tile(src, tma(cutlass.Int32(0), kv_head_idx, dense_row, tma_batch), copy_bar.smem_ptr, cta_group=1, acquire=False)
+        copy_bar.arrive(n_bytes=src.elems_per_stage, pred=nvvm.elect_sync())
+        if cutlass.const_expr(PAGED_KV):
+            _paged_load_tile(src, tma, block_table, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, copy_bar.smem_ptr, granu_elems // KV_PACK, pages)
+        else:
+            tma_load_tile(src, tma(cutlass.Int32(0), kv_head_idx, dense_row, tma_batch), copy_bar.smem_ptr, cta_group=1, acquire=False)
 
 
 @cute.jit
@@ -1338,13 +1415,17 @@ def _convert_warp_group(sK, sV, sKV_copy, mb_kv_copy, mb_raw_empty, raw_cmd, bar
             else:
                 convert_fp8_smem_tile(replace(dst, base=raw_k), dst, CFG.K_SWZ_BYTES, STORAGE_DTYPE, chunks=CVT_CHUNKS, part=part, parts=CFG.CONVERT_WARPS)
             nvvm.fence_proxy("async.shared", space="cta")
-            mb_raw_empty[raw_state.idx].arrive()
+            # RAW_GATHER under TH_KV: the raw K slot is released after the ring stores of its staged per-key scales.
+            if cutlass.const_expr(not (RAW_GATHER and TH_KV)):
+                mb_raw_empty[raw_state.idx].arrive()
             bars.mb_k_full[kv_state.idx].arrive(cta_group=1, leader_cta_id=cutlass.Int32(0))
             if cutlass.const_expr(TH_KV):
                 th[2][th_state.idx].wait(th_state.phase)
                 slot = cutlass.Int32(TH_SLOT) * (th_state.idx + cutlass.Int32(RAW_STAGES))
                 th[0][slot + th_t] = ks_t
                 th[0][slot + cutlass.Int32(CFG.TILE_N) + th_t] = vs_t
+                if cutlass.const_expr(RAW_GATHER):
+                    mb_raw_empty[raw_state.idx].arrive()
                 th[1][th_state.idx].arrive()
                 th_state = advance(th_state, LAYOUT.S_STAGES)
 
@@ -1563,9 +1644,10 @@ def _tmaldg_warp_group(
 
                 if cutlass.const_expr(LOW_BIT_KV):
                     # The converter warpgroup owns the half ring's credits; this warp only refills the raw slots.
-                    # Paged: read the tile's K and V page ids before waiting, so the reads overlap the conversion.
+                    # Paged: read the tile's K and V page ids before waiting, so the reads overlap the conversion. RAW_GATHER
+                    # reads them in the gather, and the NVFP4 scale rows take their per-key page reads.
                     pages_k = pages_v = None
-                    if cutlass.const_expr(PAGED_KV):
+                    if cutlass.const_expr(PAGED_KV and not RAW_GATHER):
                         pages_k = _tile_pages(block_table_tensor, batch_idx, n_pages_b, first_page_b, kv_loop)
                     mb_raw_empty[raw_state.idx].wait(raw_state.phase)
                     _mixed_fp8_issue(
@@ -1591,8 +1673,9 @@ def _tmaldg_warp_group(
                             else None
                         ),
                         pages_k,
+                        k_pool,
                     )
-                    if cutlass.const_expr(PAGED_KV):
+                    if cutlass.const_expr(PAGED_KV and not RAW_GATHER):
                         pages_v = _tile_pages(block_table_v_tensor, batch_idx, n_pages_b, first_page_b, kv_loop)
                     mb_raw_empty[raw_state.idx + cutlass.Int32(RAW_STAGES)].wait(raw_state.phase)
                     _mixed_fp8_issue(
@@ -1614,6 +1697,7 @@ def _tmaldg_warp_group(
                         SF_ROW_V,
                         None,
                         pages_v,
+                        v_pool,
                     )
                     raw_state = advance(raw_state, RAW_STAGES)
                 elif cutlass.const_expr(TMA_GATHER):
@@ -4005,8 +4089,8 @@ def _launch(
         split_pitch=split_pitch if DEVICE_SPLIT else cutlass.Int32(0),
         split_count=split_count if DEVICE_SPLIT else None,
         **({"key_mask": key_mask_tensor} if KEY_MASK else {}),
-        k_pool=k_tensor if cutlass.const_expr(TMA_GATHER) else None,
-        v_pool=v_tensor if cutlass.const_expr(TMA_GATHER) else None,
+        k_pool=k_tensor if cutlass.const_expr(TMA_GATHER or RAW_GATHER) else None,
+        v_pool=v_tensor if cutlass.const_expr(TMA_GATHER or RAW_GATHER) else None,
         use_pdl=use_pdl,
     ).launch(
         grid=grid_shape,
