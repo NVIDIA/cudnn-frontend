@@ -109,6 +109,22 @@ checks match the section above; goldens are `9e65719bf18ebccb/sdpa-half-d{192,25
 
 Not covered: SM121, split plans and mixed FP8 pages on the D256 tile (declined), and equality across query tiles.
 
+### SM100 / SM103 batch-invariant forward with FP8 K/V at D256 (2026-12-11 PT)
+
+`sdpa/frost/test_sdpa_fwd_bi.py::test_fp8_kv_d256_phases_plans_and_descales` runs E4M3 K/V under BF16 Q/O and E5M2
+K/V under FP16 Q/O at D256 on engine 20574's two-CTA lookahead placement. It compares O and Stats bytes across dense,
+paged (dense-Q and THD-Q) and ragged THD layouts, prefill, chunked prefill and decode phases, and every plan with a
+repeat; with per-tensor `descale_k` / `descale_v` every plan stays within tolerance of an FP64 reference over the scaled
+K / V. RED controls on B200: dropping the O-side descale fails the descale check (max error 1.95 vs 0.02), and dropping
+the V tail zeroing fails the byte comparison (NaN rows).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_graph_analyzer.py determinism_goldens` | 808 passed, 22 skipped |
+| B300 (SM103, 148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | same | 806 passed, 24 skipped |
+
+Not covered: per-(token, KV head) scales and NVFP4 K/V at D256, bias or key masks with FP8 K/V at D256 (declined), SM90 D256.
+
 ### SM90 batch-invariant forward with FP8 K/V (2026-12-08 PT)
 
 `sdpa/frost/test_sdpa_fwd_bi.py` runs its FP8 K/V cells on engine 20571's 64 x 64 three-warpgroup placement: E4M3 and
