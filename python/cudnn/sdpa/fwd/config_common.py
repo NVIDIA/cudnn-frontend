@@ -467,7 +467,8 @@ def _validate_params(
     if k.pv_bf16 and (not fp8 or flavor not in ("d128", "d192")):
         raise ValueError(f"{flavor}: pv_bf16 is an experimental MXFP8 D128/D192 specialization")
     # A merged-O scratch (bi_om_slots) marks the slotted placements: the lookahead pair at D256 and the 2-Q body at D128.
-    slotted_d128 = flavor == "d128" and k.bi_om_slots > 0
+    # The prefill-optimized class needs no scratch; at D128 only the 2-Q body runs it on a CTA pair.
+    slotted_d128 = flavor == "d128" and (k.bi_om_slots > 0 or (k.batch_invariant == 2 and k.cta_mma == 2))
     bi_body = (k.cta_mma == 1 and flavor in ("d64", "d128")) or (k.cta_mma == 2 and flavor == "d256") or slotted_d128
     if k.runtime_split and not (k.thd_varlen and k.split_kv > 1 and not k.batch_invariant):
         raise ValueError(f"{flavor}: runtime_split requires the THD split path (thd_varlen, split_kv > 1, not batch-invariant)")

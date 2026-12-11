@@ -388,10 +388,14 @@ def make_cfg_d128(params: TemplateParams, *, cga1_kv_stages: int = 2) -> Tuple[C
 def _bi_fields(params: TemplateParams) -> dict:
     if not params.batch_invariant:
         return {}
-    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import chunk_tiles
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import BI_PREFILL_OPTIMIZED, chunk_tiles
 
-    if params.bi_om_slots <= 0 or params.split_kv != 1 or params.dtype_kv != -1 or params.d_flavor != 128:
-        raise ValueError("2-Q batch-invariant: D128 over half K/V, the fused fold over a slotted merged-O scratch")
+    if params.split_kv != 1 or params.dtype_kv != -1 or params.d_flavor != 128:
+        raise ValueError("2-Q batch-invariant: D128 over half K/V, the fused fold")
+    if params.batch_invariant == BI_PREFILL_OPTIMIZED:
+        return dict(BI=1, BI_CHUNK_TILES=0)
+    if params.bi_om_slots <= 0:
+        raise ValueError("2-Q batch-invariant: the decode-optimized class merges its chunks through a slotted merged-O scratch")
     return dict(BI=1, BI_CHUNK_TILES=chunk_tiles(128), BI_OM_SLOTS=int(params.bi_om_slots))
 
 

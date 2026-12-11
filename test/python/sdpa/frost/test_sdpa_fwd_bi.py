@@ -108,7 +108,10 @@ def _descales(g, vp, descale):
     return kw
 
 
-def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, causal=True, **paging):
+def _sdpa(g, q, k, v, ql, kl, d, sink=None, window=None, descales=None, causal=True, bi_class=None, **paging):
+    """``bi_class``: the op's batch-invariant class (sdpa's ``batch_invariant``); None leaves it to the note."""
+    if bi_class is not None:
+        paging["batch_invariant"] = bi_class
     return g.sdpa(
         q=q,
         k=k,
@@ -213,7 +216,7 @@ def _store(parts, starts, gap):
     return out
 
 
-def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0), descale=None, bi=True, causal=True):
+def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0), descale=None, bi=True, causal=True, bi_class=None):
     """THD (ragged) queries; K/V ragged too, or paged with permuted tables and NaN-filled spare pages. ``gaps`` puts the
     Q, K, V, O and Stats sequences at independent, noncompact origins: that many spare tokens before each sequence."""
     g, vp = _graph(dtype), {}
@@ -246,7 +249,7 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     descales = dict(descale_k=kv["ks"], descale_v=kv["vs"]) if "ks" in kv else _descales(g, vp, descale)
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, **paging)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, bi_class=bi_class, **paging)
     starts_o, starts_st = _starts(q_lens, gaps[3]), _starts(q_lens, gaps[4])
     out = {"o": torch.empty(starts_o[-1], H_Q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(starts_st[-1], H_Q, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim([b, H_Q, s_q, dv]).set_stride([s_q * H_Q * dv, dv, H_Q * dv, 1])
@@ -337,6 +340,7 @@ def _dense(
     key_mask=None,
     capacity=1,
     causal=True,
+    bi_class=None,
 ):
     """Dense padded queries [B, H_q, S_q, D]; dense padded K/V, or paged K/V. ``key_mask(n, r)``: the request's [n, n]
     visibility matrix, bound as the graph's key_mask."""
@@ -374,7 +378,7 @@ def _dense(
         sink_node = g.tensor_like(sink_t)
         vp[sink_node] = sink_t
     descales = dict(descale_k=kv["ks"], descale_v=kv["vs"]) if "ks" in kv else _descales(g, vp, descale)
-    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, **paging)
+    o, st = _sdpa(g, q, kv["k"], kv["v"], ql, kl, d, sink=sink_node, window=window, descales=descales, causal=causal, bi_class=bi_class, **paging)
     out = {"o": torch.empty(b, H_Q, s_q, dv, dtype=dtype, device="cuda"), "stats": torch.empty(b, H_Q, s_q, 1, dtype=torch.float32, device="cuda")}
     o.set_output(True).set_dim(list(out["o"].shape)).set_stride(list(out["o"].stride()))
     st.set_output(True).set_dim(list(out["stats"].shape)).set_stride(list(out["stats"].stride())).set_data_type(cudnn.data_type.FLOAT)
@@ -441,10 +445,10 @@ def _layout():
     return _thd if THD_Q else _dense
 
 
-def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None):
+def _check_phases(dtype, d, sink_value=None, window=None, kv_dtype=None, bi_class=None):
     reqs = _problem(dtype, d, lengths=_lengths_for(d), kv_dtype=kv_dtype)
     sink = None if sink_value is None else torch.linspace(-sink_value, sink_value, H_Q, device="cuda")
-    kw = dict(sink=sink, window=window)
+    kw = dict(sink=sink, window=window, bi_class=bi_class)
     reference = _layout()(reqs, _full(reqs), d, dtype, **kw).launch()
     # Accuracy, against FP64.
     exact = _reference(reqs, d, sink, window)
@@ -1023,6 +1027,102 @@ def test_d128_multi_q_placement_stores_the_single_q_rows(causal):
             "THD Q over ragged K/V": (_thd(reqs, _full(reqs), d, dtype, causal=causal), True),
         }
     )
+
+
+# The prefill-optimized class (sdpa(batch_invariant="prefill_optimized")): one fold over every key tile of a row, served
+# by the SM100 / SM103 2-Q (D128 prefill) and single-Q placements.
+PREFILL = "prefill_optimized"
+PREFILL_SM = (100, 103)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in PREFILL_SM, reason="the prefill-optimized class runs on SM100 / SM103")
+@pytest.mark.parametrize("dtype,d", [(torch.bfloat16, 128), (torch.float16, 128), (torch.bfloat16, 64)], ids=["bf16-d128", "fp16-d128", "bf16-d64"])
+def test_prefill_class_phases_agree(dtype, d):
+    """Every layout and phase (prefill, chunked prefill, decode, multi-token decode; dense, THD, paged) stores the same rows
+    in the prefill-optimized class, within tolerance of FP64."""
+    _check_phases(dtype, d, bi_class=PREFILL)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in PREFILL_SM, reason="the prefill-optimized class runs on SM100 / SM103")
+@pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidir"])
+def test_prefill_class_plans_batches_and_replay(causal):
+    """The 2-Q placement leads; every plan (2-Q at either CTA pairing, single-Q) stores the same bits; permuted, sub-batched
+    and duplicated batches, a CUDA graph replay and concurrent work keep them; FP64 agrees; no plan splits the KV."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    kw = dict(causal=causal, bi_class=PREFILL)
+    for label, run in {
+        "THD over ragged K/V": _thd(reqs, _full(reqs), d, dtype, **kw),
+        "dense over 16-key pages": _dense(reqs, _full(reqs), d, dtype, page=16, **kw),
+    }.items():
+        names = [run.g.get_plan_name_at_index(p) for p in run.plans]
+        assert names[0].startswith(MULTI_Q) and any(n.startswith(BI + "[") for n in names), (label, names)
+        assert all(run.g.get_engine_and_knobs_at_index(p)[1].get(cudnn.knob_type.SPLIT_KV, 1) == 1 for p in run.plans), (label, names)
+        reference = run.launch()
+        exact = _reference(reqs, d, causal=causal)
+        worst_o = _worst((o.double() - exact[key][0]).abs().max().item() for key, (o, _) in reference.items())
+        worst_lse = _worst((st.double() - exact[key][1]).abs().max().item() for key, (_, st) in reference.items())
+        assert worst_o < 2e-2 and worst_lse < 1e-4, (label, worst_o, worst_lse)
+        for plan in run.plans:
+            _assert_rows_equal(reference, run.launch(plan), f"{label}, plan {names[plan]}")
+    run.g.select_plan(0)
+    run.g.build_plans()
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        run.launch()
+        cuda_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cuda_graph, stream=stream):
+            run.g.execute(run.vp, run.ws)
+    run.out["o"].fill_(float("nan"))
+    busy = torch.randn(4096, 4096, device="cuda")
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):
+        for _ in range(4):
+            busy = busy @ busy.T / 64
+    cuda_graph.replay()
+    torch.cuda.synchronize()
+    _assert_rows_equal(reference, run.rows(), "CUDA graph replay beside concurrent work")
+    for order in ([3, 0, 2, 1], [1], [0, 0, 2], [2, 1, 1, 3, 0]):
+        segments = [(r, 0, reqs[r][0].shape[0]) for r in order]
+        _assert_rows_equal(reference, _thd(reqs, segments, d, dtype, **kw).launch(), f"batch order {order}")
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in PREFILL_SM, reason="the prefill-optimized class runs on SM100 / SM103")
+def test_prefill_class_differs_from_decode_class_past_one_chunk():
+    """The two classes fold a row of at most 512 keys the same way, so those rows agree; a longer row folds its chunks
+    separately in the decode-optimized class, and some such row's bits differ."""
+    dtype, d = torch.bfloat16, 128
+    reqs = _problem(dtype, d)
+    prefill = _thd(reqs, _full(reqs), d, dtype, bi_class=PREFILL).launch()
+    decode = _thd(reqs, _full(reqs), d, dtype, bi_class="decode_optimized").launch()
+    note_only = _thd(reqs, _full(reqs), d, dtype).launch()
+    _assert_rows_equal(decode, note_only, "the note alone selects the decode-optimized class")
+    short = _Rows()
+    short.update({key: row for key, row in prefill.items() if key[1] < 512})
+    _assert_rows_equal(decode, short, "rows within one 512-key chunk")
+    assert any(not torch.equal(_bits(prefill[key][0]), _bits(decode[key][0])) for key in prefill if key[1] >= 512)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(_SM not in PREFILL_SM, reason="the prefill-optimized class runs on SM100 / SM103")
+def test_prefill_class_declines_what_it_does_not_serve():
+    """A KV split, a head dim outside the class's bodies and an unknown class are refused, never served by another class."""
+    dtype = torch.bfloat16
+    reqs = _problem(dtype, 128)
+    run = _dense(reqs, _full(reqs), 128, dtype, bi_class=PREFILL)
+    engine, knobs = run.g.get_engine_and_knobs_at_index(run.plans[-1])
+    with pytest.raises((cudnn.cudnnGraphNotSupportedError, ValueError, NotImplementedError, RuntimeError), match="(?i)split"):
+        run.g.create_execution_plan(engine, {**knobs, cudnn.knob_type.SPLIT_KV: 3})
+        run.g.select_plan(run.g.get_execution_plan_count() - 1)
+        run.g.check_support()
+        run.g.build_plans()
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        _dense(_problem(dtype, 256, lengths=(600, 3)), [(0, 0, 600), (1, 0, 3)], 256, dtype, bi_class=PREFILL)
+    with pytest.raises(Exception, match="batch_invariant"):
+        _dense(reqs, _full(reqs), 128, dtype, bi_class="training_optimized")
 
 
 @pytest.mark.L1

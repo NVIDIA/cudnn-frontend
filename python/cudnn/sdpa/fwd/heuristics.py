@@ -4840,7 +4840,8 @@ def _recommend_batch_invariant(kind, facts, offered):
         # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid fills at most
         # half the SMs. Past that it stays an alternative only while its FP32 partials fit BI_SPLIT_ALTERNATIVE_BYTES
         # (explicit knobs still reach it).
-        chunks = owner.chunk_count(facts) if split_domain(facts) else 1
+        # The prefill-optimized class has no KV split.
+        chunks = owner.chunk_count(facts) if split_domain(facts) and facts.bi_class != "prefill_optimized" else 1
         splits = [False]
         if chunks > 1:
             g = facts.h_q // facts.h_kv

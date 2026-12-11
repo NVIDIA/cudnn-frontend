@@ -816,6 +816,9 @@ class Capabilities:
     # (d_qk, d_v) at which FP4_E2M1 K / V with E4M3 block scales (block_descale_k / _v) widen into the 16-bit MMA.
     # APPENDED after key_mask (append-only contract above).
     nvfp4_kv_d_shapes: frozenset[tuple[int, int]] = frozenset()
+    # The batch-invariant classes (SdpaGraphFacts.bi_class) a batch-invariant row computes. APPENDED after
+    # nvfp4_kv_d_shapes (append-only contract above).
+    bi_classes: frozenset[str] = frozenset({"decode_optimized"})
 
 
 # The block sizes the own-block-excluded causal bound is wired for: the MXFP8 V
@@ -2847,6 +2850,8 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
             if facts.batch_invariant
             else "a batch-invariant row serves only graphs that request the BATCH_INVARIANT numerical note"
         )
+    if facts.batch_invariant and facts.bi_class not in capabilities.bi_classes:
+        return f"computes the batch-invariant class {'/'.join(sorted(capabilities.bi_classes))}, not {facts.bi_class}"
     for owner in (
         _sm90_d64_owner,
         _sm90_three_wg_owner,
@@ -3733,6 +3738,7 @@ def _sm100_d192_half_specs():
         key_mask=True,  # dense or padded queries; _sm100_bi_owner.mismatch declines THD
         # D128 only (_sm100_bi_owner.mismatch): the TMA-LDG warp gathers pages below one TMA box with cp.async.
         small_pages=frozenset({1, 2, 4}),
+        bi_classes=frozenset({"decode_optimized", "prefill_optimized"}),
     )
     bi_spec = EngineSpec(
         _sm100_bi_owner.NAME,
@@ -3757,6 +3763,7 @@ def _sm100_d192_half_specs():
         thd=False,
         thd_padded_stats=False,
         thd_pack_gqa_d_shapes=frozenset(),
+        bi_classes=frozenset({"decode_optimized"}),
     )
     bi_quad_spec = EngineSpec(
         _sm100_bi_quad_owner.NAME,
@@ -3830,6 +3837,7 @@ def _sm100_small_half_specs():
         cgas_by_d_shape=(),
         tile_ns_by_d_shape=(),
         batch_invariant=True,
+        bi_classes=frozenset({"decode_optimized", "prefill_optimized"}),
     )
     return (
         EngineSpec(

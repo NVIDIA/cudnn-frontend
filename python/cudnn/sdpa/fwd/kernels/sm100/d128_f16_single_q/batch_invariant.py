@@ -16,6 +16,10 @@ scaled units:
   then ``O * rcp(l) + 0`` and ``Stats = m + lg2(l)`` (natural: times ln 2); a sink is one more merge after the last chunk.
 
 Placements that keep the bits: the scheduler order, PackGQA and KV_CHUNK_SPLIT (one chunk per CTA, then the fixup).
+
+That is the decode-optimized class. The prefill-optimized class (``sdpa(batch_invariant="prefill_optimized")``) is the
+same tile step with one chunk over all of a row's key tiles: no merge but the finish's, and no KV split. Its bits differ
+from the decode-optimized class's.
 """
 
 from dataclasses import dataclass, replace
@@ -25,6 +29,15 @@ from cudnn import data_type
 from .contract import Geometry as _SingleQGeometry
 
 NAME = "sdpa_fwd_sm100_bi"
+# TemplateParams.batch_invariant per class: the body folds absolute CHUNK_TILES chunks (1) or one chunk (2).
+BI_DECODE_OPTIMIZED = 1
+BI_PREFILL_OPTIMIZED = 2
+
+
+def template_class(facts) -> int:
+    return BI_PREFILL_OPTIMIZED if facts.bi_class == "prefill_optimized" else BI_DECODE_OPTIMIZED
+
+
 TILE_KEYS = 128
 CHUNK_TILES = 4
 CHUNK_KEYS = CHUNK_TILES * TILE_KEYS
@@ -121,6 +134,8 @@ def class_mismatch(facts, knobs):
         if knobs.pack_gqa and facts.thd and not _thd_pack_builds(facts):
             return "THD PackGQA on the fused single-Q body needs paged D128 with S_q > 1"
         if knobs.kv_chunk_split:
+            if facts.bi_class == "prefill_optimized":
+                return "the prefill-optimized class folds each row in one CTA (no KV split)"
             if facts.thd:
                 return "KV_CHUNK_SPLIT serves dense or padded queries"
             if knobs.split_kv not in (None, chunk_count(facts)):
@@ -133,9 +148,10 @@ def class_mismatch(facts, knobs):
 @dataclass(frozen=True)
 class Geometry(_SingleQGeometry):
     implementation: str = NAME
+    bi_class: int = BI_DECODE_OPTIMIZED
 
     def configure_params(self, params):
-        return replace(super().configure_params(params), batch_invariant=1)
+        return replace(super().configure_params(params), batch_invariant=self.bi_class)
 
 
 def lower(spec, facts, knobs, *, lower_impl, knob_type):
@@ -145,5 +161,5 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     knobs = replace(knobs, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
     d_flavor = 64 if max(facts.d_qk, facts.d_v) <= 64 else 128
     # Early Q release needs O out of the Q slab: the dense direct store or the split's partials; THD keeps the staged store.
-    geometry = Geometry(d_flavor=d_flavor, head_dim=128, early_q=not facts.thd)
+    geometry = Geometry(d_flavor=d_flavor, head_dim=128, early_q=not facts.thd, bi_class=template_class(facts))
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

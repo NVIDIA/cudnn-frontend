@@ -76,9 +76,10 @@ class Geometry(_MultiQGeometry):
     bi: bool = True
     om_slots: int = 0
     om_rows: int = SLOT_ROWS
+    bi_class: int = _class.BI_DECODE_OPTIMIZED
 
     def configure_params(self, params):
-        return replace(super().configure_params(params), batch_invariant=1, bi_om_slots=self.om_slots)
+        return replace(super().configure_params(params), batch_invariant=self.bi_class, bi_om_slots=self.om_slots)
 
 
 def lower(spec, facts, knobs, *, lower_impl, knob_type):
@@ -87,5 +88,8 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
 
     knobs = knobs or knob_type()
     knobs = replace(knobs, split_kv=1, kv_chunk_split=None, sched_policy=0 if knobs.sched_policy is None else knobs.sched_policy)
-    geometry = Geometry(d_flavor=128, cga=knobs.cga or 2, tile_n=128, om_slots=device_info(current_device()).sm_count)
+    bi_class = _class.template_class(facts)
+    # The prefill-optimized class keeps O in TMEM: no merged-O scratch.
+    om_slots = 0 if bi_class == _class.BI_PREFILL_OPTIMIZED else device_info(current_device()).sm_count
+    geometry = Geometry(d_flavor=128, cga=knobs.cga or 2, tile_n=128, om_slots=om_slots, bi_class=bi_class)
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)
