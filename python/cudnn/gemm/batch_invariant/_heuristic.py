@@ -50,6 +50,7 @@ CONSTANTS: Dict[str, float] = dict(
     refetch=1.3,  # the refetched bytes' HBM time beyond the absorbed share adds this many times over
     absorb=0.2,  # the fraction of the body's time during which refetched bytes stream without a stall
     step_floor=32.0,  # cycles per k-step no tile can beat
+    cta_stream_bytes_per_clk=36.0,  # the most weight bytes per cycle one CTA streams from HBM at decode (bf16)
     fixup_floor=8000.0,  # cycles of the workspace split's fixup launch
     fold_rate=10.0,  # bytes per cycle at which the in-cluster fold takes a partner CTA's fp32 partial tile through distributed shared memory, its barrier included
     raster_pow=0.05,  # the wrong raster: (tile-count imbalance) ** raster_pow
@@ -216,6 +217,10 @@ def estimate_cycles(
             + p["step_floor"]
         )
     body = waves * ksteps * step
+    if in_fmt == "bf16" and M <= DECODE_M:
+        # one CTA streams its weight panel from HBM at most this fast, so a decode grid that leaves SMs idle streams slower
+        # than the part: the narrowest tile that still fits one wave puts the most CTAs on the weight
+        body = max(body, waves * ksteps * b_bytes / p["cta_stream_bytes_per_clk"])
     active = ctas_m * n_tiles * items * k.cluster_k
     l2_total = active * ksteps * (a_bytes + b_bytes) / (part.load_bytes_per_clk * sms * p["l2_frac"])
     body = max(body, l2_total)
