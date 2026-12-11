@@ -18,40 +18,44 @@ The op, per row of an ``[rows, hidden]`` slab (fp32 arithmetic on bf16 operands)
     out      = y                                                    (bf16=True)
     codes    = e4m3( y * (1 / scale) )                              (quant="e4m3_static": scale = the consumer's static per-tensor scale)
     codes, scales = nvfp4( y ; global scale )                       (quant="nvfp4": 16-element blocks, E4M3 block scales, 128 x 4 layout)
+    codes, scales = e4m3( y * (1 / s) ), s                          (quant="e4m3_row": s = max(max|y| / 448, 1 / (448 * 512)), one fp32 per row)
 
 The row's sum of squares is accumulated in a fixed order that depends on ``hidden`` alone; the codes are those of quantizing ``y``
 itself.  A decode-step entry: the residual add, the normalization and the quantization the next projection consumes, in one launch;
 for a standalone normalization use the Normalizations graph API.
 
-FORMS.  Three residual modes (``add=True``; ``add=False, store_residual=True``; neither) times five output sets (``bf16`` alone,
-``bf16`` with either quant form, either quant form alone): fifteen forms, each one compiled kernel that serves every row count.
+FORMS.  Three residual modes (``add=True``; ``add=False, store_residual=True``; neither) times seven output sets (``bf16`` alone,
+``bf16`` with one of the three quant forms, a quant form alone): twenty-one forms, each one compiled kernel that serves every row count.
 ``add``, ``bf16`` and ``quant`` are required keywords -- the forms are peers, none is a default.  ``quant`` is ONE vocabulary
 (``None`` and ``kernel.add_norm_quant_decode_config.QUANT_FORMS``); the call's return is the same 3-tuple ``(out, codes, scales)`` for
 every form, with ``None`` in a slot the form does not produce.
 
 Served (declined otherwise, by name): ``hidden`` 5120; ``rows`` 1 .. 1024 (a RUNTIME kernel argument); ``x`` / ``residual`` /
 ``weight`` / ``out`` bf16; ``scale`` one fp32 element (0-d or ``[1]``; by contract a finite positive value in ``2**-100 .. 2**100`` --
-its value is never read on the host, and outside that range the reciprocal chains overflow or flush); ``codes`` E4M3
-``[>= rows, hidden]`` (``"e4m3_static"``) or uint8 ``[>= rows, hidden / 2]`` (``"nvfp4"``: two codes per byte, the even element in the
-low nibble); ``scales`` E4M3 ``[>= scale_rows(rows), hidden / 16]`` in the 128 x 4 scale layout over (rows, blocks); every operand
+its value is never read on the host, and outside that range the reciprocal chains overflow or flush) under ``"e4m3_static"`` and
+``"nvfp4"``, and ``None`` under ``"e4m3_row"``, which forms each row's scale from the row; ``codes`` E4M3 ``[>= rows, hidden]``
+(``"e4m3_static"``, ``"e4m3_row"``) or uint8 ``[>= rows, hidden / 2]`` (``"nvfp4"``: two codes per byte, the even element in the
+low nibble); ``scales`` E4M3 ``[>= scale_rows(rows), hidden / 16]`` in the 128 x 4 scale layout over (rows, blocks) (``"nvfp4"``) or
+fp32 ``[>= rows, 1]`` (``"e4m3_row"``: one scale per row, the value a consumer multiplies the row's codes by); every operand
 contiguous, 16-byte aligned (``scale``: 4) and on the entry's device; no written operand overlapping another operand; a compute
 capability 10.x part; a CuTe DSL >= 4.8.0 that holds the part's target and compiles it (cc 10.7: the CUDA 13 toolchain flavour).
-A NaN or infinite element makes its row's ``out`` non-finite and leaves that row's codes unspecified; every other row is unaffected.
-A row whose sum of squares overflows fp32 normalizes to zeros.  Nothing is checked on the host (Rule 3).
+A NaN or infinite element makes its row's ``out`` non-finite and leaves that row's codes -- and its row scale -- unspecified; every
+other row is unaffected.  A row whose sum of squares overflows fp32 normalizes to zeros.  Nothing is checked on the host (Rule 3).
 
 Launch knobs, default off, neither changes a byte.  ``pdl=True``: the launch carries the programmatic-stream-serialization attribute
-and the kernel waits for its stream predecessor AFTER it has loaded ``weight`` and ``scale`` and BEFORE it reads ``x`` / ``residual``
-or writes anything.  CALLER OBLIGATION: ``weight`` and ``scale`` are not written by any launch that may still be running when this
-one starts (they are constants of the layer).  ``pdl_release`` (``None`` follows ``pdl``; ``True`` needs ``pdl=True``): the kernel
-releases its dependents directly after its OWN wait -- on this entry the release never precedes the wait.  CALLER OBLIGATION: every
-launch that can start before this one completes waits for it before reading its outputs or writing any operand of this call.
+and the kernel waits for its stream predecessor AFTER it has loaded ``weight`` (and ``scale``, where the form takes one) and BEFORE
+it reads ``x`` / ``residual`` or writes anything.  CALLER OBLIGATION: ``weight`` and ``scale`` are not written by any launch that may
+still be running when this one starts (they are constants of the layer).  ``pdl_release`` (``None`` follows ``pdl``; ``True`` needs
+``pdl=True``): the kernel releases its dependents directly after its OWN wait -- on this entry the release never precedes the wait.
+CALLER OBLIGATION: every launch that can start before this one completes waits for it before reading its outputs or writing any
+operand of this call.
 Whether the release helps depends on the row count (a released consumer occupies SMs): a caller that wants it for some row counts
 only builds two entries.  The launch runs on ``torch.cuda.current_stream`` of the entry's device, under that device, and the
 caller's current device is restored behind it (Rule 5).
 
 Output ownership is PER OUTPUT.  An output the caller passes is the caller's and is returned as given (never re-sliced: rows past
 ``rows`` are untouched).  An output the caller does not pass is the entry's: one set per row count holding only the form's outputs,
-``scales`` zero-filled, allocated by ``compile(rows)`` / ``outputs(rows)`` or at the first call of that row count -- call
+the NVFP4 ``scales`` zero-filled, allocated by ``compile(rows)`` / ``outputs(rows)`` or at the first call of that row count -- call
 ``compile(rows)`` for every row count before a stream capture.  THE INITIALIZATION OF AN ENTRY-OWNED SET IS STREAM WORK of torch's
 current stream of the entry's device at the moment the set is allocated -- the allocation, the zero-fill of ``scales``, a fill torch
 adds to ``out`` / ``codes`` under deterministic algorithms, and whatever that stream still owes a block the allocator recycles -- and
@@ -78,7 +82,8 @@ freed).  A returned entry-owned output cannot come back as an operand of a call 
 whose ``x``, ``residual``, ``weight``, ``scale`` or passed output overlaps an entry-owned output it does not pass is declined
 (``ValueError``) before the launch -- pass a caller-owned output to feed a result back in.  THE KERNEL WRITES THE LIVE ROWS' SCALE
 BYTES ONLY: a caller-owned ``scales`` buffer serves one row count, or its owner clears it when the row count shrinks (after a call
-with more rows, a call with fewer leaves the earlier bytes in the rows between ``rows`` and ``scale_rows(rows)``).  Workspace: none.
+with more rows, a call with fewer leaves the earlier bytes in the rows between ``rows`` and ``scale_rows(rows)``; the row form
+writes the scales of rows ``0 .. rows - 1`` and nothing past them).  Workspace: none.
 The warm path allocates nothing and reads no device memory to the host; the one host wait of the entry is the one above, of a
 captured launch into a set whose initialization is still pending.
 """
@@ -229,8 +234,8 @@ def make_cfg(hidden, eps, *, add, bf16, quant, store_residual=False, pdl=None, p
 
 def produced_slots(cfg: Cfg) -> Tuple[str, ...]:
     """The output slots the form writes, in the order of the returned tuple: ``out`` under ``BF16_OUT``, ``codes`` under a quant
-    form, ``scales`` under ``"nvfp4"``."""
-    writes = dict(out=cfg.BF16_OUT, codes=cfg.QUANT is not None, scales=cfg.QUANT == "nvfp4")
+    form, ``scales`` under ``"nvfp4"`` (the block scales) and ``"e4m3_row"`` (the row scales)."""
+    writes = dict(out=cfg.BF16_OUT, codes=cfg.QUANT is not None, scales=cfg.QUANT == "nvfp4" or cfg.ROW_SCALE)
     return tuple(name for name in OUTPUT_SLOTS if writes[name])
 
 
@@ -241,11 +246,11 @@ def _byte_range(t, elements: int) -> Tuple[int, int]:
 
 def _touched_ranges(cfg: Cfg, rows: int, tensors: Dict[str, Any]) -> Dict[str, Tuple[int, int]]:
     """The byte range a launch of ``rows`` rows touches of each operand in ``tensors`` (by operand name): the live rows of a slab
-    (the whole padded scale tiles), the weight row, the one scale."""
+    (the whole padded scale tiles of NVFP4; one fp32 per live row of the row form), the weight row, the one scale."""
     hidden = cfg.HIDDEN
     codes_width = hidden // 2 if cfg.QUANT == "nvfp4" else hidden
     touched = dict(x=rows * hidden, residual=rows * hidden, weight=hidden, scale=1, out=rows * hidden, codes=rows * codes_width)
-    touched["scales"] = scale_rows(rows) * (hidden // SF_BLOCK)
+    touched["scales"] = rows if cfg.ROW_SCALE else scale_rows(rows) * (hidden // SF_BLOCK)
     return {name: _byte_range(t, touched[name]) for name, t in tensors.items()}
 
 
@@ -265,8 +270,10 @@ def check_binding(cfg: Cfg, x, residual, weight, scale, out=None, codes=None, sc
         raise ValueError(f"{NAME}: residual is required by this form (add / store_residual)")
     if not uses_residual and residual is not None:
         raise ValueError(f"{NAME}: residual was given but the entry was built without add or store_residual; pass None")
-    if cfg.QUANT is not None and scale is None:
+    if cfg.TAKES_SCALE and scale is None:
         raise ValueError(f"{NAME}: scale is required by quant={cfg.QUANT!r}")
+    if cfg.ROW_SCALE and scale is not None:
+        raise ValueError(f"{NAME}: scale was given but quant={cfg.QUANT!r} forms the scale from the row; pass None")
     if cfg.QUANT is None and scale is not None:
         raise ValueError(f"{NAME}: scale was given but the entry writes no codes; pass None")
     produced = produced_slots(cfg)
@@ -290,8 +297,9 @@ def check_binding(cfg: Cfg, x, residual, weight, scale, out=None, codes=None, sc
         if t.device != want:
             raise ValueError(f"{NAME}: every operand must live on one device, {whose} ({want}); {name} is on {t.device}")
     codes_dtype = torch.uint8 if cfg.QUANT == "nvfp4" else torch.float8_e4m3fn
+    scales_dtype = torch.float32 if cfg.ROW_SCALE else torch.float8_e4m3fn
     dtypes = dict(
-        x=torch.bfloat16, residual=torch.bfloat16, weight=torch.bfloat16, scale=torch.float32, out=torch.bfloat16, codes=codes_dtype, scales=torch.float8_e4m3fn
+        x=torch.bfloat16, residual=torch.bfloat16, weight=torch.bfloat16, scale=torch.float32, out=torch.bfloat16, codes=codes_dtype, scales=scales_dtype
     )
     for name, t in tensors.items():
         if t.dtype != dtypes[name]:
@@ -306,7 +314,8 @@ def check_binding(cfg: Cfg, x, residual, weight, scale, out=None, codes=None, sc
     if scale is not None and scale.numel() != 1:
         raise ValueError(f"{NAME}: scale must be one fp32 element (0-d or [1]); got {tuple(scale.shape)}")
     codes_width = hidden // 2 if cfg.QUANT == "nvfp4" else hidden
-    slabs = dict(residual=(rows, hidden), out=(rows, hidden), codes=(rows, codes_width), scales=(scale_rows(rows), hidden // SF_BLOCK))
+    scales_slab = (rows, 1) if cfg.ROW_SCALE else (scale_rows(rows), hidden // SF_BLOCK)
+    slabs = dict(residual=(rows, hidden), out=(rows, hidden), codes=(rows, codes_width), scales=scales_slab)
     for name, (need_rows, width) in slabs.items():
         t = tensors.get(name)
         if t is not None and (t.dim() != 2 or t.shape[0] < need_rows or t.shape[1] != width):
@@ -322,7 +331,12 @@ def check_binding(cfg: Cfg, x, residual, weight, scale, out=None, codes=None, sc
             if name == "scale":
                 why = "for its 32-bit load"
             elif name == "codes":
-                why = "(the alignment every multi-element operand is bound with; the kernel stores codes as bytes, NVFP4 codes as 32-bit words)"
+                why = (
+                    "(the alignment every multi-element operand is bound with; the kernel stores codes as bytes, NVFP4 codes as 32-bit words, "
+                    "the row form's codes as 64-bit words)"
+                )
+            elif name == "scales" and cfg.ROW_SCALE:
+                why = "(the alignment every multi-element operand is bound with; the kernel stores each row scale as one 32-bit word)"
             elif name == "scales":
                 why = "(the alignment every multi-element operand is bound with; the kernel stores scales as bytes)"
             else:
@@ -436,14 +450,16 @@ class AddNormQuantDecode:
 
     def launch_shape_for(self, rows: int) -> LaunchShape:
         """``(grid, block, shared memory)`` of the launch of ``rows``: one thread block per row, ``hidden / 8`` threads, and the
-        kernel's one shared-memory buffer (an fp32 slot per warp)."""
+        kernel's shared memory -- one buffer per reduction over the block, an fp32 slot per warp each (the row sum; in the row form
+        the row maximum too)."""
         cfg = self._fact_cfg(rows)
         return LaunchShape((int(rows), 1, 1), (cfg.THREADS, 1, 1), cfg.SMEM_BYTES)
 
     # ---- entry-owned outputs ----
     def outputs(self, rows: int) -> Dict[str, Any]:
         """The entry-owned output buffers of ``rows``: the form's subset of ``out`` (bf16 ``[rows, hidden]``), ``codes`` (E4M3
-        ``[rows, hidden]`` or uint8 ``[rows, hidden / 2]``) and ``scales`` (E4M3 ``[scale_rows(rows), hidden / 16]``, zero-filled).
+        ``[rows, hidden]`` or uint8 ``[rows, hidden / 2]``) and ``scales`` (E4M3 ``[scale_rows(rows), hidden / 16]``, zero-filled;
+        or the row form's fp32 ``[rows, 1]``, every element of which every launch of that row count writes).
         Allocated once per row count; see the module docstring for their lifetime and for what is ordered behind their
         initialization.  Returns a copy of the entry's table (the same tensors), without waiting."""
         return dict(self._owned(rows))
@@ -458,8 +474,10 @@ class AddNormQuantDecode:
             cfg, dev, bufs = self.cfg, self.device, {}
             if cfg.BF16_OUT:
                 bufs["out"] = torch.empty(rows, cfg.HIDDEN, dtype=torch.bfloat16, device=dev)
-            if cfg.QUANT == "e4m3_static":
+            if cfg.QUANT == "e4m3_static" or cfg.ROW_SCALE:
                 bufs["codes"] = torch.empty(rows, cfg.HIDDEN, dtype=torch.float8_e4m3fn, device=dev)
+            if cfg.ROW_SCALE:
+                bufs["scales"] = torch.empty(rows, 1, dtype=torch.float32, device=dev)
             if cfg.QUANT == "nvfp4":
                 bufs["codes"] = torch.empty(rows, cfg.HIDDEN // 2, dtype=torch.uint8, device=dev)
                 bufs["scales"] = torch.zeros(scale_rows(rows), cfg.HIDDEN // SF_BLOCK, dtype=torch.float8_e4m3fn, device=dev)
@@ -474,7 +492,8 @@ class AddNormQuantDecode:
         return tuple(_touched_ranges(self.cfg, rows, written).values())
 
     def _output_view(self, name: str, t):
-        """The DSL view of an output: bf16 as it is, the code and scale bytes through their ``uint8`` view (one byte per element)."""
+        """The DSL view of an output: bf16 as it is, the code and scale bytes through their ``uint8`` view (one byte per element;
+        the fp32 row scales as four bytes per row)."""
         import torch
 
         return _flat(t if t.dtype == torch.bfloat16 else t.view(torch.uint8))
@@ -552,7 +571,7 @@ class AddNormQuantDecode:
                 x = torch.zeros(1, cfg.HIDDEN, dtype=torch.bfloat16, device=self.device)
                 residual = torch.zeros(1, cfg.HIDDEN, dtype=torch.bfloat16, device=self.device) if (cfg.ADD or cfg.STORE_RESIDUAL) else None
                 weight = torch.zeros(cfg.HIDDEN, dtype=torch.bfloat16, device=self.device)
-                scale = torch.ones(1, dtype=torch.float32, device=self.device) if cfg.QUANT is not None else None
+                scale = torch.ones(1, dtype=torch.float32, device=self.device) if cfg.TAKES_SCALE else None
                 bind_rows = 1 if rows is None else rows
                 args = self._args(x, residual, weight, scale, self._owned_views(bind_rows))
                 self.compiled[self.key()] = cute.compile(mod.launch, cfg, *args, cutlass.Int32(bind_rows), make_fake_stream())
