@@ -3330,4 +3330,25 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_bwd_sm107", (10, 7), "bf16", (256, 256), "prefill", "dense", "causal_br", False, "mha", True): Entry(
         "ge", 31.503, "sm107_d256_bwd_causal_v2_20261122", "cost", ("ge", 9.001, "q")
     ),
+    # study sm90_bwd_20261210 (H100 SXM 80GB and H200 SXM, cuDNN 9.24.0.43 and 9.30.0.22, FE a4196d4bb; bf16 dense BSHD squares, d64 /
+    # d128 / d192x128 / d256, mask-free and top-left causal, default and deterministic, MHA and GQA groups 2-16; 640 train and 256
+    # holdout cells, one rule per class held on both boards against both builds, holdout scored once). Fourteen class sides ship;
+    # every other sm90 backward class keeps trailing the backend. GQA classes the fit led by work alone failed the holdout on
+    # under-filled key-owner grids (few KV heads, short keys).
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", False): Entry("le", 7.5, "sm90_bwd_20261210", "kv_tiles"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (128, 128), "prefill_det", "dense", "causal_br", False, "mha", True): Entry("le", 25.014, "sm90_bwd_20261210", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "none", False, "mha", False): Entry("always", None, "sm90_bwd_20261210"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill", "dense", "none", False, "mha", True): Entry("ge", 9.502, "sm90_bwd_20261210", "kv"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "none", False, "gqa", False): Entry("ge", 6.0, "sm90_bwd_20261210", "kv_tiles"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "none", False, "gqa", True): Entry("ge", 33.984, "sm90_bwd_20261210", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "none", False, "mha", False): Entry("ge", 30.322, "sm90_bwd_20261210", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (192, 128), "prefill_det", "dense", "none", False, "mha", True): Entry(
+        "ge", 30.829, "sm90_bwd_20261210", "cost", also=("ge", 9.129, "tiles")
+    ),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (256, 256), "prefill", "dense", "none", False, "mha", False): Entry("le", 12.5, "sm90_bwd_20261210", "kv_tiles"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (256, 256), "prefill", "dense", "none", False, "mha", True): Entry("le", 9.705, "sm90_bwd_20261210", "kv_tiles"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill", "dense", "causal_br", False, "mha", False): Entry("always", None, "sm90_bwd_20261210"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill", "dense", "causal_br", False, "mha", True): Entry("always", None, "sm90_bwd_20261210"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", False): Entry("ge", 28.5, "sm90_bwd_20261210", "cost"),
+    ("sdpa_bwd_sm90", (9, 0), "bf16", (64, 64), "prefill_det", "dense", "none", False, "gqa", True): Entry("ge", 25.017, "sm90_bwd_20261210", "cost"),
 }
