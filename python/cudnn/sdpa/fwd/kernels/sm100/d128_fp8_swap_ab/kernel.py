@@ -110,6 +110,9 @@ PAGED_KV = bool(CFG.PAGED_KV)
 PAGE_SIZE = CFG.PAGE_SIZE if PAGED_KV else 0
 KV_BOX_ROWS = min(PAGE_SIZE, TILE_N) if PAGED_KV else TILE_N
 KV_BOXES = TILE_N // KV_BOX_ROWS
+# Paged K/V tiles whose page ids one warp-wide block-table read covers (one entry per lane).
+PF_TILES = 32 // KV_BOXES
+assert not PAGED_KV or 32 % KV_BOXES == 0, "a warp's block-table read must cover whole tiles"
 
 # TMA granule: one 128 B swizzle atom of the head dim (128 FP8 elements).
 GRANU_ELEMS = _TMA.QK_GRANU_ELEMS
@@ -320,6 +323,28 @@ def _paged_load_tile(
 
 
 @cute.jit
+def _paged_chunk(block_table_tensor, batch_idx, n_pages_b, first_page_b, base_tile, chunk, lane):
+    """This lane's page id for box ``lane % KV_BOXES`` of tile ``base_tile + chunk * PF_TILES + lane // KV_BOXES``
+    (page -1 = TMA-OOB zeros, as in _paged_load_tile)."""
+    bt = cutlass.make_array_view(block_table_tensor)
+    last_live = cute.math.max(n_pages_b - cutlass.Int32(1), cutlass.Int32(0))
+    tile = base_tile + chunk * cutlass.Int32(PF_TILES) + lane // cutlass.Int32(KV_BOXES)
+    slot = (tile * cutlass.Int32(TILE_N) + (lane % cutlass.Int32(KV_BOXES)) * cutlass.Int32(KV_BOX_ROWS)) // cutlass.Int32(PAGE_SIZE)
+    page_live = cutlass.Int32(bt[batch_idx, cute.math.min(slot, last_live)])
+    return _select_i32((slot >= first_page_b) & (slot < n_pages_b), page_live, cutlass.Int32(-1))
+
+
+@cute.jit
+def _paged_issue(smem_tile, tma, kv_head_idx, kv_tile, pages, mbar):
+    """One paged K or V tile from its boxes' page ids (``_paged_chunk`` values shuffled out of a chunk)."""
+    for j in cutlass.range_constexpr(KV_BOXES):
+        g = kv_tile * cutlass.Int32(TILE_N) + cutlass.Int32(j * KV_BOX_ROWS)
+        tma_load_tile(
+            smem_tile.shifted(j * KV_BOX_ROWS * GRANU_ELEMS), tma(cutlass.Int32(0), kv_head_idx, g % cutlass.Int32(PAGE_SIZE), pages[j]), mbar, cta_group=1
+        )
+
+
+@cute.jit
 def _load_kv(smem_tile, tma, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, mbar):
     """One K or V tile (TILE_N keys x TILE_K) into ``smem_tile``: dense TMA box or
     the paged block-table walk."""
@@ -389,6 +414,16 @@ def _tmaldg_warp_group(
     if cutlass.const_expr(PAGED_KV):
         n_pages_b = (eff_seqlen_kv + cutlass.Int32(PAGE_SIZE - 1)) // cutlass.Int32(PAGE_SIZE)
         first_page_b = swa_first_page(_eq, eff_seqlen_kv, CFG.WINDOW_LEFT, CFG.MASK_FLAGS, PAGE_SIZE, bool(CFG.BOTTOM_RIGHT))
+    # Paged loads take their page ids from per-lane registers filled one PF_TILES chunk ahead (kc*/vc*: K's stream starts at
+    # lo + 1, K(lo) being the prologue load), so no block-table latency sits between a ring slot freeing and its TMA issue.
+    lane = cute.arch.lane_idx()
+    kc0 = cutlass.Int32(0)
+    kc1 = cutlass.Int32(0)
+    vc0 = cutlass.Int32(0)
+    vc1 = cutlass.Int32(0)
+    if cutlass.const_expr(PAGED_KV):
+        kc0 = _paged_chunk(block_table_tensor, batch_idx, n_pages_b, first_page_b, lo + cutlass.Int32(1), cutlass.Int32(0), lane)
+        vc0 = _paged_chunk(block_table_v_tensor, batch_idx, n_pages_b, first_page_b, lo, cutlass.Int32(0), lane)
 
     if n_tiles > cutlass.Int32(0):
         bars.mb_q_full.arrive(n_bytes=Q_TX_BYTES, pred=nvvm.elect_sync())
@@ -404,29 +439,61 @@ def _tmaldg_warp_group(
         bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
         _load_kv(sKV[kv_state.idx], tma_k, block_table_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, lo, bars.mb_kv_full[kv_state.idx].smem_ptr)
         kv_state = advance(kv_state, STAGES)
+        if cutlass.const_expr(PAGED_KV):
+            kc1 = _paged_chunk(block_table_tensor, batch_idx, n_pages_b, first_page_b, lo + cutlass.Int32(1), cutlass.Int32(1), lane)
+            vc1 = _paged_chunk(block_table_v_tensor, batch_idx, n_pages_b, first_page_b, lo, cutlass.Int32(1), lane)
         for i in cutlass.range(0, n_tiles, 1, unroll=1):
             kv_tile = lo + i
-            if i + cutlass.Int32(1) < n_tiles:
+            if cutlass.const_expr(PAGED_KV):
+                if i > cutlass.Int32(0) and i % cutlass.Int32(PF_TILES) == cutlass.Int32(0):
+                    kc0 = kc1
+                    vc0 = vc1
+                    kc1 = _paged_chunk(
+                        block_table_tensor, batch_idx, n_pages_b, first_page_b, lo + cutlass.Int32(1), i // cutlass.Int32(PF_TILES) + cutlass.Int32(1), lane
+                    )
+                    vc1 = _paged_chunk(block_table_v_tensor, batch_idx, n_pages_b, first_page_b, lo, i // cutlass.Int32(PF_TILES) + cutlass.Int32(1), lane)
+                src_lane = (i % cutlass.Int32(PF_TILES)) * cutlass.Int32(KV_BOXES)
+                pages_k = [cute.arch.shuffle_sync(kc0, src_lane + cutlass.Int32(j)) for j in range(KV_BOXES)]
+                pages_v = [cute.arch.shuffle_sync(vc0, src_lane + cutlass.Int32(j)) for j in range(KV_BOXES)]
+                if i + cutlass.Int32(1) < n_tiles:
+                    bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
+                    bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
+                    _paged_issue(sKV[kv_state.idx], tma_k, kv_head_idx, kv_tile + cutlass.Int32(1), pages_k, bars.mb_kv_full[kv_state.idx].smem_ptr)
+                    kv_state = advance(kv_state, STAGES)
+                bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
+                bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
+                _paged_issue(sKV[kv_state.idx], tma_v, kv_head_idx, kv_tile, pages_v, bars.mb_kv_full[kv_state.idx].smem_ptr)
+                kv_state = advance(kv_state, STAGES)
+            else:
+                if i + cutlass.Int32(1) < n_tiles:
+                    bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
+                    bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
+                    _load_kv(
+                        sKV[kv_state.idx],
+                        tma_k,
+                        block_table_tensor,
+                        batch_idx,
+                        kv_head_idx,
+                        n_pages_b,
+                        first_page_b,
+                        kv_tile + cutlass.Int32(1),
+                        bars.mb_kv_full[kv_state.idx].smem_ptr,
+                    )
+                    kv_state = advance(kv_state, STAGES)
                 bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
                 bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
                 _load_kv(
                     sKV[kv_state.idx],
-                    tma_k,
-                    block_table_tensor,
+                    tma_v,
+                    block_table_v_tensor,
                     batch_idx,
                     kv_head_idx,
                     n_pages_b,
                     first_page_b,
-                    kv_tile + cutlass.Int32(1),
+                    kv_tile,
                     bars.mb_kv_full[kv_state.idx].smem_ptr,
                 )
                 kv_state = advance(kv_state, STAGES)
-            bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase)
-            bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
-            _load_kv(
-                sKV[kv_state.idx], tma_v, block_table_v_tensor, batch_idx, kv_head_idx, n_pages_b, first_page_b, kv_tile, bars.mb_kv_full[kv_state.idx].smem_ptr
-            )
-            kv_state = advance(kv_state, STAGES)
 
 
 @cute.jit
