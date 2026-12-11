@@ -4475,7 +4475,7 @@ CuTe DSL 4.8.0, on H100 NVL and on H100 SXM 80GB (cc 9.0, 132 SMs). The command 
 kns=bprop_sm90` reported 0 hazards on four split cases. On H100 NVL, `--tool memcheck --report-api-errors no` reported
 0 errors on the same four cases: `_case(torch.bfloat16, 128, True, 1, 8, 1, 65, 257)`,
 `_case(torch.float16, 64, False, 1, 16, 2, 193, 193)`, `_case(torch.bfloat16, (192, 128), True, 1, 4, 1, 129, 129)` and
-`_case(torch.bfloat16, 256, True, 1, 8, 2, 200, 200)`. The same pytest command passed 125 cases on H200 (cc 9.0, 132 SMs).
+`_case(torch.bfloat16, 256, True, 1, 8, 2, 200, 200)`. The same pytest command passed 125 cases on H200 (cc 9.0, 132 SMs). With deterministic requests no longer splitting, it passed 125 cases again on H100 SXM 80GB and on H200.
 
 ### SM90 bottom-right causal backward — validation, 2026-11-18 (UTC)
 
