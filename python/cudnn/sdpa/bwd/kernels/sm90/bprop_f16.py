@@ -8,7 +8,9 @@ P^T and dS^T in registers as the A operands of dV += P^T dO and dK += dS^T Q, an
 The step's fp32 dQ partial contracts both warpgroups' dS^T against the whole resident key tile; each warpgroup
 owns whole 64-column slabs of it, so nothing is folded. A relay warp adds every
 partial into the fp32 dQ accumulator with a TMA reduction once the query tile's turn counter reaches the
-key tile index, so every query tile accumulates its key tiles in index order. A CTA claims its key tile
+key tile index, so every query tile accumulates its key tiles in index order. When key tile 0 reaches every query tile
+(no mask, or a causal diagonal at or right of the top-left corner) it stores its partial instead and the accumulator is
+never cleared; the other key tiles add only after that store has landed. A CTA claims its key tile
 from a per-head ticket when it starts, so the tiles it waits for always belong to CTAs that are already
 running; causal CTAs walk the query tiles from the sequence end down to their diagonal, unmasked CTAs walk
 them upward. Consecutive CTAs take consecutive key tiles of one head, so co-resident CTAs stream the same Q / dO rows
@@ -40,7 +42,7 @@ from cutlass.experimental.cuda import tensor_map as tmap
 from cudnn.frost.tile_dsl.barrier import MBarrier, PipelineState, Producer, advance
 from cudnn.frost.tile_dsl.handles import GmemTileTma, SmemTile
 from cudnn.frost.tile_dsl.pointwise import opaque_f32_zero
-from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_reduce_add_subtile, tma_store_commit, tma_store_tile, tma_store_wait
+from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_reduce_add_subtile, tma_store_commit, tma_store_subtile, tma_store_tile, tma_store_wait
 from cudnn.frost.tile_dsl.wgmma import wgmma_m64nNk16_f32, wgmma_smem_desc
 from cudnn.sdpa.fwd.kernels.sm90._common_hopper import store_fragment
 
@@ -376,9 +378,24 @@ def _spin(slot, target):
 
 
 @cute.jit
-def _relay(slab, bars, dq_desc, turns, kv_tile, kv_head, half, batch, sq, lane, diagonal_offset: cutlass.Constexpr, ordered: cutlass.Constexpr):
+def _relay(
+    slab,
+    bars,
+    dq_desc,
+    turns,
+    kv_tile,
+    kv_head,
+    half,
+    batch,
+    sq,
+    lane,
+    diagonal_offset: cutlass.Constexpr,
+    ordered: cutlass.Constexpr,
+    store_first: cutlass.Constexpr,
+):
     """Add every step's dQ partial into the accumulator; ``ordered``, once the query tile's turn counter reaches the key tile
-    index (a fixed summation order), otherwise as soon as it is staged."""
+    index (a fixed summation order), otherwise as soon as it is staged. ``store_first``: key tile 0 stores its partials
+    into the uncleared accumulator and releases each query tile's counter; the other key tiles add once it reads 1."""
     start, count, tiles = _walk(kv_tile, sq, diagonal_offset)
     phase = cutlass.Int32(0)
     tile = _dq_tile(slab)
@@ -400,17 +417,34 @@ def _relay(slab, bars, dq_desc, turns, kv_tile, kv_head, half, batch, sq, lane, 
             if lane == 0:
                 _spin(slot, kv_tile)
             prims.bar_warp_sync(cute.arch.FULL_MASK)
-        for s in cutlass.range_constexpr(DQ_SLICES):
-            tma_reduce_add_subtile(tile, GmemTileTma(dq_desc)(half * OWN_QK, q_tile * STEP_ROWS, head, batch), s)
+        elif cutlass.const_expr(store_first):
+            if lane == 0 and kv_tile > 0:
+                _spin(slot, cutlass.Int32(1))
+            prims.bar_warp_sync(cute.arch.FULL_MASK)
+        target = GmemTileTma(dq_desc)(half * OWN_QK, q_tile * STEP_ROWS, head, batch)
+        if cutlass.const_expr(store_first):
+            if kv_tile == 0:
+                if prims.elect_sync():
+                    for s in cutlass.range_constexpr(DQ_SLICES):
+                        tma_store_subtile(tile, target, s)
+            else:
+                for s in cutlass.range_constexpr(DQ_SLICES):
+                    tma_reduce_add_subtile(tile, target, s)
+        else:
+            for s in cutlass.range_constexpr(DQ_SLICES):
+                tma_reduce_add_subtile(tile, target, s)
         tma_store_commit()
         prims.cp_async_bulk_wait_group(0, read=True)
         bars.dq_empty.arrive()
-        if cutlass.const_expr(ordered):
+        if cutlass.const_expr(ordered or store_first):
             # the release follows the global add itself, not only the read of the staging tile
             prims.cp_async_bulk_wait_group(0)
             prims.bar_warp_sync(cute.arch.FULL_MASK)
             if lane == 0:
-                prims.store_ext((kv_tile + cutlass.Int32(1)).ir_value(), slot, order=prims.MemOrder.RELEASE, scope=prims.MemScope.GPU)
+                if cutlass.const_expr(ordered):
+                    prims.store_ext((kv_tile + cutlass.Int32(1)).ir_value(), slot, order=prims.MemOrder.RELEASE, scope=prims.MemScope.GPU)
+                elif kv_tile == 0:
+                    prims.store_ext(cutlass.Int32(1).ir_value(), slot, order=prims.MemOrder.RELEASE, scope=prims.MemScope.GPU)
         phase = phase ^ 1
 
 
@@ -632,6 +666,7 @@ def bprop_sm90_kernel(
     dtype: cutlass.Constexpr,
     diagonal_offset: cutlass.Constexpr,
     ordered: cutlass.Constexpr,
+    store_first: cutlass.Constexpr,
 ):
     block, _, batch = cute.arch.block_idx()
     # consecutive CTAs take consecutive key tiles (and both head-dim halves of each) of one head, so co-resident CTAs share
@@ -667,7 +702,7 @@ def bprop_sm90_kernel(
         if warp == 0:
             _producer(slab, bars, k_desc, v_desc, q_desc, do_desc, kv_tile, kv_head, batch, sq, dtype, diagonal_offset)
         if warp == 1:
-            _relay(slab, bars, dq_desc, turns, kv_tile, kv_head, half, batch, sq, tid % cute.arch.WARP_SIZE, diagonal_offset, ordered)
+            _relay(slab, bars, dq_desc, turns, kv_tile, kv_head, half, batch, sq, tid % cute.arch.WARP_SIZE, diagonal_offset, ordered, store_first)
         if warp == 2:
             _stats_loader(slab, bars, lse, delta, kv_tile, kv_head, batch, sq, tid % cute.arch.WARP_SIZE, diagonal_offset)
     else:
@@ -694,6 +729,7 @@ def bprop_host(
     diagonal_offset: cutlass.Constexpr,
     ordered: cutlass.Constexpr,
     stream: cuda.CUstream,
+    store_first: cutlass.Constexpr = False,
 ):
     if cutlass.const_expr(q.element_type not in (cutlass.BFloat16, cutlass.Float16)):
         raise ValueError("the Hopper backward kernel requires BF16 / FP16")
@@ -717,4 +753,5 @@ def bprop_host(
         q.element_type,
         diagonal_offset,
         ordered,
+        store_first,
     ).launch(grid=(nk * HALVES * k.shape[2], 1, q.shape[0]), block=(THREADS, 1, 1), stream=stream, min_blocks_per_mp=1)

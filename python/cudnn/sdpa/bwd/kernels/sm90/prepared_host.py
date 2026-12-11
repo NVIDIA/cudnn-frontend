@@ -74,8 +74,10 @@ def host(
     dq_accum = _scratch(payload, regions[0], cutlass.Float32)
     delta = _scratch(payload, regions[1], cutlass.Float32)
     turns = _scratch(payload, regions[2], cutlass.Int32)
-    delta_zero_turns_host(o, do, delta, dq_accum, turns, stream, relay_halves(_TEMPLATE[0]))
-    bprop_host(q, k, v, do, lse, delta, dq_accum, turns, dk, dv, scale, diagonal_offset, ordered, stream)
+    # key tile 0 reaches every query row unless the causal diagonal starts left of the top-left corner
+    store_first = diagonal_offset is None or diagonal_offset >= 0
+    delta_zero_turns_host(o, do, delta, dq_accum, turns, stream, relay_halves(_TEMPLATE[0]), not store_first)
+    bprop_host(q, k, v, do, lse, delta, dq_accum, turns, dk, dv, scale, diagonal_offset, ordered, stream, store_first)
     cast_dq_host(dq_accum, dq, q.element_type, stream)
 
 

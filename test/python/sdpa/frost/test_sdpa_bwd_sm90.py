@@ -127,7 +127,7 @@ def _tensors(dt, d, causal, b, hq, hkv, sq, sk, seed=729, bottom_right=False):
     return tensors, expected, keep
 
 
-def _case(dt, d, causal, b, hq, hkv, sq, sk, deterministic=True, seed=729, bottom_right=False):
+def _case(dt, d, causal, b, hq, hkv, sq, sk, deterministic=True, seed=729, bottom_right=False, workspace_fill=0xA5):
     """A dense graph pinned to the Hopper chain: its three launches, its workspace, the fp64 gate."""
     from cudnn.sdpa.bwd.d128_contract import relay_workspace_layout
 
@@ -156,7 +156,7 @@ def _case(dt, d, causal, b, hq, hkv, sq, sk, deterministic=True, seed=729, botto
     assert graph.get_workspace_size() == required == prepared.spec.workspace_bytes
     refs.update(zip(("dq", "dk", "dv"), outputs))
     pack = {refs[n]: value for n, value in tensors.items()}
-    workspace = torch.full((required,), 0xA5, dtype=torch.uint8, device="cuda")
+    workspace = torch.full((required,), workspace_fill, dtype=torch.uint8, device="cuda")
     graph.execute(pack, workspace)
     torch.cuda.synchronize()
     case = SimpleNamespace(graph=graph, tensors=tensors, refs=refs, pack=pack, expected=expected, keep=keep, dt=dt, workspace=workspace)
@@ -251,6 +251,35 @@ def test_default_request_matches_fp64_with_repeatable_dk_dv(d, causal, hq, hkv, 
     _check_case(case)
     for name, expected in first.items():
         assert torch.equal(case.tensors[name].contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)), f"{name} changed across executions"
+
+
+@requires_hopper
+@pytest.mark.parametrize(
+    "d,causal,bottom_right,deterministic,sq,sk",
+    [
+        (128, False, False, False, 257, 193),
+        (128, True, False, True, 257, 257),
+        (128, True, False, False, 257, 257),
+        (64, True, True, True, 130, 257),
+        (_WIDE, True, False, True, 129, 129),
+        (_WIDE, False, False, False, 257, 385),
+        (256, True, False, False, 257, 257),
+        (256, True, True, True, 129, 450),
+    ],
+    ids=[
+        "d128-dense",
+        "d128-causal-det",
+        "d128-causal",
+        "d64-bottom-right-det",
+        "d192x128-causal-det",
+        "d192x128-dense",
+        "d256-causal",
+        "d256-bottom-right-det",
+    ],
+)
+def test_nan_workspace_does_not_reach_dq(d, causal, bottom_right, deterministic, sq, sk):
+    """The chain writes every dQ scratch row it reads, so a NaN-filled workspace still gives the fp64 result."""
+    _case(torch.bfloat16, d, causal, 2, 4, 2, sq, sk, deterministic=deterministic, bottom_right=bottom_right, workspace_fill=0xFF)
 
 
 @requires_hopper

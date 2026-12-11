@@ -110,11 +110,14 @@ def delta_zero_turns_host(
     turns: cute.Tensor,
     stream: cuda_driver.CUstream,
     turn_halves: cutlass.Constexpr[int] = 1,
+    clear_dq: cutlass.Constexpr[bool] = True,
 ):
-    """One dense launch over dQ's rounded rows that also resets the per-query-tile turn counters and the key-tile tickets."""
+    """One dense launch over dQ's rounded rows that also resets the per-query-tile turn counters and the key-tile tickets,
+    and clears dQ unless the caller's first add into every dQ row is a store."""
     lanes = o.shape[3] // ELEMENTS_PER_LANE
     rows = THREADS // lanes
-    dot_do_o_kernel(o, do, delta, dq_accum, cutlass.Float32(1.0), lanes, rows, turns, dq_accum.shape[3] // lanes, turn_halves).launch(
+    cleared = dq_accum if cutlass.const_expr(clear_dq) else None
+    dot_do_o_kernel(o, do, delta, cleared, cutlass.Float32(1.0), lanes, rows, turns, dq_accum.shape[3] // lanes, turn_halves).launch(
         grid=(dq_accum.shape[1] // rows, o.shape[0], o.shape[2]), block=(THREADS, 1, 1), stream=stream
     )
 
