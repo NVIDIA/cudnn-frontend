@@ -4786,6 +4786,8 @@ BI_GATHER_SPLIT_MAX_UNITS = 512
 # A D64 split swap-AB decode of at most 8 packed rows per unit leads the quadrant placement while its split grid (units x
 # chunks) is at most this many CTAs per SM.
 BI_SWAP_D64_SPLIT_CTAS_PER_SM = 2
+# Below this many chunks that lead also needs the swap-AB grid's early programmatic-dependent release.
+BI_SWAP_D64_SPLIT_MIN_CHUNKS = 4
 
 
 def bi_split_partial_bytes(facts, chunks: int) -> int:
@@ -4945,6 +4947,12 @@ def _recommend_batch_invariant(kind, facts, offered):
         and bool(lead.knobs.kv_chunk_split)
         and facts.s_q * (facts.h_q // facts.h_kv) <= 8
         and swap_units * lead.knobs.split_kv <= BI_SWAP_D64_SPLIT_CTAS_PER_SM * (facts.device_sm_count or 132)
+        # Over a couple of chunks the lead holds only with the swap-AB grid's early release (its lower(): one wave, no shape
+        # overrides).
+        and (
+            lead.knobs.split_kv >= BI_SWAP_D64_SPLIT_MIN_CHUNKS
+            or (not facts.shape_overrides and swap_units * lead.knobs.split_kv <= (facts.device_sm_count or 0))
+        )
     )
     quad_leads = not d64_swap_split and any(quad_grouped(plan) for plan in out)
     swap_leads = (
