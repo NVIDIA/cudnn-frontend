@@ -1171,7 +1171,7 @@ class SdpaFwdDsl(APIBase):
         o_scale: bool = False,
         # APPENDED: the batch-invariant class's per-row key mask -- int32 keep words (B, 1, S_q, W), row (b, s) sees key k iff
         # bit k % 32 of word k // 32 is set (ANDed with padding, window and causal). Served by the SM100 single-Q class over
-        # dense or padded queries; declined typed elsewhere.
+        # dense, padded or THD queries; declined typed elsewhere.
         sample_key_mask: Optional[torch.Tensor | TensorDesc] = None,
         # APPENDED: NVFP4 K/V's V block scales in the 4-token in-page swizzle (the graph's block_descale_v_layout=
         # "token_swizzle_4"). Paged NVFP4 K/V on the SM100 single-Q body only.
@@ -2749,8 +2749,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
 
             selected = getattr(self, "_selected_kernel", None)
             self._not_implemented_error_if(
-                not self.batch_invariant or self.thd or selected is None or not (selected.implementation == _sm100_bi.NAME or getattr(selected, "bi", False)),
-                "key_mask is served by the SM100 batch-invariant single-Q and swap-AB bodies over dense or padded queries",
+                not self.batch_invariant
+                or selected is None
+                or not (selected.implementation == _sm100_bi.NAME or (getattr(selected, "bi", False) and not self.thd)),
+                "key_mask is served by the SM100 batch-invariant single-Q body, and by the swap-AB body over dense or padded queries",
             )
             self._check_dtype(self.key_mask_desc, [torch.int32], name="key_mask")
             _md, _ms = tuple(int(x) for x in self.key_mask_desc.shape), tuple(int(x) for x in self.key_mask_desc.stride)
@@ -5658,6 +5660,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 block_table_v=block_table_v,
                 gate=gate,
                 origins=origins,
+                key_mask=key_mask_tensor,
             )
             return
 
@@ -5922,6 +5925,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         block_table_v=None,
         gate=None,
         origins=None,
+        key_mask=None,
     ):
         """THD / varlen execute (f16 kernels): shared packing + launch.
 
@@ -5937,7 +5941,8 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         on runtime data: the kernels compile with DYNAMIC token extents, so a
         new packed total re-binds the same artifact.  ``gate`` (appended): the
         epilogue gate G of a gated plan -- a packed ``(T, H_q, D_v)`` buffer (or the
-        graph's ``(B, H_q, S, D_v)`` view) the binder validates like Q / O."""
+        graph's ``(B, H_q, S, D_v)`` view) the binder validates like Q / O.  ``key_mask`` (appended): the padded
+        ``(B, 1, S_q_max, W)`` keep words of a key-mask plan; rows stay per request while Q / O are packed."""
         from cudnn.sdpa.fwd.prepared import execute_native_thd_tensors
 
         spec = self._thd_spec
@@ -5965,6 +5970,7 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             current_stream,
             scale_softmax_log2,
             gate=gate,
+            key_mask=key_mask,
         )
         if not launched:
             self._logger.debug("execute (THD): no addressable Q token, nothing to do")
