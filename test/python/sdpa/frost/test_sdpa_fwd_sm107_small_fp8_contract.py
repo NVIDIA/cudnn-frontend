@@ -318,6 +318,10 @@ def test_swap_lowering_declares_pdl_with_an_admissible_release(b, split, sink, o
     """The swap-AB lowering declares PDL on its tile and split combine unless opted out or a sink rides the split. The early
     release bound is the device's one wave whatever the graph's batch (the kernel compares its launched grid against it, so a
     plan run at a larger batch than its graph releases at exit), and is declared only with PDL."""
+    from cudnn.frost import pdl
+
+    # A process that read both policies marks its compiled cache "unknown" (pdl.cache_tag); keep this test's reads its own.
+    monkeypatch.setattr(pdl, "_SEEN", set())
     if opted_out:
         monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
     else:
