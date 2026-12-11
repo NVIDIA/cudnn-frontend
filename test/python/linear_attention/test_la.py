@@ -5074,7 +5074,7 @@ def test_gdp_open_chunk_slot_named_twice_is_refused(backend, tokens, count):
     call at position 0.  The sequences beside them and the slot the call did not name are untouched."""
     from cudnn.linear_attention.frost.common import gdp_slot
 
-    length, start = 34, 30
+    length, start = 36, 30
     case = step_case(seq_lens=[length] * count, H=2)
     state = random_state(case)
     whole = slot_run(case, state, [[length] * count])
