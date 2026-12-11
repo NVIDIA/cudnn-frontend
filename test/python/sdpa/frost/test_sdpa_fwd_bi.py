@@ -2911,3 +2911,102 @@ def test_fixup_pdl_waits_behind_an_early_releasing_split(ascending):
 
     runs(chain, same)
     runs(replayed(chain), same)
+
+
+_SWAP_PDL_PROBE = """
+import os
+os.environ["CUDNN_FRONTEND_ENABLE_FROST_ENGINES"] = "1"
+import sys
+import torch
+import cudnn
+import test_sdpa_fwd_bi as t
+
+
+def one_split_swap_plan(g, bi=True):
+    # Build one split swap-AB plan (attention + ordered fixup), so the child compiles and dumps only that plan's kernels.
+    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans([cudnn.heur_mode.A])
+    g.check_support()
+    names = [g.get_plan_name_at_index(i) for i in range(len(g.plans))]
+    plan = next(i for i, name in enumerate(names) if name.startswith("sdpa_fwd_sm100_bi_swap") and "KV_CHUNK_SPLIT=1" in name)
+    g.select_plan(plan)
+    g.build_plans()
+    return [plan]
+
+
+t._plans = one_split_swap_plan
+dtype, d = torch.bfloat16, 128
+segments = [(r, n - 1, n) for r, n in enumerate(t.LENGTHS)]
+run = t._dense(t._problem(dtype, d), segments, d, dtype, page=int(sys.argv[1]))
+for plan in run.plans:
+    run.launch(plan)
+torch.cuda.synchronize()
+"""
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("opt_out", [False, True], ids=["pdl", "opt-out"])
+def test_swap_ab_decode_launches_with_pdl(tmp_path, monkeypatch, opt_out):
+    """The public swap-AB decode placement (page 16, and page 1 through its gather stage) launches its attention and ordered
+    fixup with PDL, every PDL kernel waiting before its global reads; ``CUDNN_FRONTEND_DISABLE_PDL`` launches them plain."""
+    if _SM not in (100, 103):
+        pytest.skip("the swap-AB decode placement is SM100 / SM103")
+    import pathlib
+    import re
+
+    from pdl_hazards import _bodies, dump_ptx, s1_violations, s3_violations
+
+    entry = re.compile(r"\.entry\s+([A-Za-z_$][\w$]*)")
+
+    if opt_out:
+        monkeypatch.setenv("CUDNN_FRONTEND_DISABLE_PDL", "1")
+    else:
+        monkeypatch.delenv("CUDNN_FRONTEND_DISABLE_PDL", raising=False)
+    here = pathlib.Path(__file__).resolve().parent
+    # One probe per page size, each building one split swap-AB plan: the dump holds exactly that plan's kernels.
+    for page in (16, 1):
+        work = tmp_path / f"page{page}"
+        work.mkdir()
+        dump = dump_ptx(work, _SWAP_PDL_PROBE, page, paths=[here, here.parent.parent])
+        if opt_out:
+            assert not any(dump.launches.values()), (page, dump.launches)
+            continue
+        # The attention kernel and its ordered fixup, every launch with PDL.
+        assert len(dump.launches) >= 2 and all(dump.launches.values()), (page, dump.launches)
+        # The launch hook names the swap-AB attention by its TMA arguments, not by its PTX symbol, so the waits are checked
+        # over the plan's compiled kernels: each waits, none reads global memory in front of its first wait (S1) or spins
+        # after releasing its dependents (S3).
+        kernels = {name: lines for text in dump.ptx.values() for name, lines in _bodies(text) if name in set(entry.findall(text))}
+        assert len(kernels) >= 2, (page, sorted(kernels))
+        unwaited = sorted(name for name, lines in kernels.items() if not any("griddepcontrol.wait" in ln for ln in lines))
+        assert not unwaited, (page, unwaited)
+        findings = [f"{fn}: {line}" for text in dump.ptx.values() for fn, line in s1_violations(text)]
+        findings += [f"{fn}: spins at {label}" for text in dump.ptx.values() for fn, label in s3_violations(text)]
+        assert not findings, f"page {page}:\n" + "\n".join(findings)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "case, split, early",
+    [
+        ({}, 4, True),
+        ({"shape_overrides": True}, 4, True),  # the binder caps a split launch at the declared B and S_q
+        ({"shape_overrides": True}, 1, False),  # an unsplit plan may rebind B past the build-time grid
+        ({"b": 64}, 4, False),  # 128 x 4 CTAs: more than one wave
+        ({"has_sink": True}, 4, False),  # a split sink launches plain
+    ],
+    ids=["one-wave", "override-split", "override-unsplit", "two-waves", "sink"],
+)
+def test_swap_ab_pdl_release_point(case, split, early, monkeypatch):
+    """The swap-AB placement releases its fixup after the prologue only when every launch the plan admits fits one wave."""
+    from types import SimpleNamespace
+
+    from cudnn.frost import pdl
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import batch_invariant as swap
+
+    monkeypatch.setattr(pdl, "_SEEN", set())
+    monkeypatch.delenv(pdl.ENV_DISABLE, raising=False)
+    facts = SimpleNamespace(**{**dict(b=4, h_q=8, h_kv=2, has_sink=False, shape_overrides=False, device_sm_count=148), **case})
+    assert swap.pdl_early_release(facts, SimpleNamespace(split_kv=split, pack_gqa=True)) is early
