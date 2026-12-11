@@ -91,3 +91,38 @@ and `gnn`.
 | `cudnn.jax.kimi_delta_attention_fwd` | `cudnn.ops.kimi_delta_attention_forward_jax` |
 | `cudnn.ops.causal_conv1d` | `cudnn.ops.causal_conv1d_forward` |
 | `cudnn.causal_conv1d_forward` (raw pointers) | `cudnn.ops.causal_conv1d_forward_standalone` |
+
+## Marking an op
+
+Mark each public op function with `cudnn_api` where it is defined, and wrap each
+kernel launch in `kernel_range`:
+
+```python
+from cudnn._api import cudnn_api, kernel_range
+
+
+@cudnn_api(stability="experimental")
+def my_op_forward(x, *, out=None):
+    ...
+    with kernel_range("my_op_fwd"):
+        launch(...)
+```
+
+- `stability` is `"experimental"` or `"stable"`. New ops start as
+  `experimental`. The level and the public name are recorded on the function:
+  `cudnn._api.api_info(cudnn.ops.my_op_forward)`.
+- The public name defaults to `cudnn.ops.<function name>`. Pass `name=` when the
+  op is exported under another name or in a family:
+  `@cudnn_api(stability="experimental", name="cudnn.ops.dsa.indexer_forward")`.
+- A call emits an NVTX range named for the public name. A launch emits
+  `cudnn.kernel.<label>` inside it.
+- Ranges are on when an NVTX tool such as Nsight Systems is attached.
+  `CUDNN_FRONTEND_NVTX=1` forces them on and `0` off. When they are off,
+  `cudnn_api` returns the function unchanged.
+- The ranges use PyTorch's NVTX binding when PyTorch is loaded, otherwise the
+  `nvtx` package when it is installed. Without either, no range is emitted and
+  nothing fails.
+- A JAX op emits no API range while JAX is tracing it (`jax.jit`, `jax.grad`,
+  `jax.vmap`): that call records the op and launches nothing. Mark the launch in
+  the native call that XLA executes, as `python/cudnn/sdpa/jax_ffi.cc` does; it
+  then appears on every execution.

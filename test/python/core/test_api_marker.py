@@ -133,3 +133,14 @@ def test_jax_tracing_emits_no_api_range(ranges):
     jax.jit(lambda: double_jax(x))()
     jax.vmap(double_jax)(x)
     assert ranges == []
+
+
+@pytest.mark.parametrize(
+    "name, framework",
+    [("sdpa_forward_jax", "jax"), ("sdpa_backward_jax", "jax")],
+)
+def test_first_marked_ops(name, framework):
+    pytest.importorskip(framework)
+    import cudnn
+
+    assert api_info(getattr(cudnn.ops, name)) == ApiInfo("cudnn.ops." + name, "experimental")
