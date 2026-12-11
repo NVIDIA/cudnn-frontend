@@ -73,6 +73,7 @@ KERNEL_PREFIX_ROOTS = (
     "python/cudnn/gemm/",
     "python/cudnn/moe/batch_invariant/",
     "python/cudnn/norm/",
+    "python/cudnn/oblivious_uniform/",
     "python/cudnn/sdpa/",
     "python/cudnn/engram/",
     "python/cudnn/rope/",

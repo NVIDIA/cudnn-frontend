@@ -87,6 +87,7 @@ _LAZY_EXPORTS = {
     "nvfp4_quantize_forward": ("cudnn.quantize.batch_invariant", "nvfp4_quantize_forward"),
     "nvfp4_qdq_forward": ("cudnn.quantize.nvfp4_qdq", "nvfp4_qdq_forward"),
     "nvfp4_qdq_grouped_forward": ("cudnn.quantize.nvfp4_qdq", "nvfp4_qdq_grouped_forward"),
+    "oblivious_uniform": ("cudnn.oblivious_uniform.api", "oblivious_uniform"),
     "block_sparse_attention_forward": ("cudnn.block_sparse_attention", "block_sparse_attention_forward"),
     "block_sparse_attention_backward": ("cudnn.block_sparse_attention", "block_sparse_attention_backward"),
     "block_sparse_attention_fp8_forward": ("cudnn.block_sparse_attention", "block_sparse_attention_fp8_forward"),

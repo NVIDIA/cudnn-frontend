@@ -286,6 +286,9 @@ navigation:
           - page: Row Argmax Decode Step (SM100-class)
             path: ../../operations/pointwise/row_argmax_decode.md
             slug: row_argmax_decode
+          - page: Oblivious Uniform Initialization
+            path: ../../operations/pointwise/oblivious_uniform.md
+            slug: oblivious_uniform
       - page: Resampling
         path: ../../operations/Resampling.md
         slug: operations/Resampling
