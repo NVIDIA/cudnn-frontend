@@ -28,6 +28,7 @@ def dynamic():
 @pytest.mark.L0
 def test_geometry_cache_boundaries(monkeypatch, dynamic):
     import cutlass
+    from cudnn.conv.frost import ConvVariantConfig
     from cudnn.conv.frost.tile_config import ConvTileConfig
 
     calls = []
@@ -80,6 +81,9 @@ def test_geometry_cache_boundaries(monkeypatch, dynamic):
     tail = dynamic.compile(**(a | dict(ncdhw=(1, 40, 3, 5, 7))))
     assert tail is not first
     assert calls[-1][1].shape[4].divisibility == 8
+    # Exported variant metadata describes the same promise on C as the JIT compile.
+    assert ConvVariantConfig(tile=tile, channel_tail=True).channel_divisibility == calls[-1][1].shape[4].divisibility
+    assert ConvVariantConfig(tile=tile).channel_divisibility == fa.shape[4].divisibility
     assert dynamic.compile(**(b | dict(ncdhw=(2, 24, 5, 7, 9)))) is tail
     assert dynamic.compile(**(a | dict(ncdhw=(1, 72, 3, 5, 7)))) is tail
     assert dynamic.compile(**(b | dict(ncdhw=(2, 128, 5, 7, 9)))) is first

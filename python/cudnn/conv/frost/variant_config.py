@@ -102,6 +102,9 @@ class ConvVariantConfig:
     epilogue_attrs: tuple[tuple[str, float], ...] = ()
     gpu_arch: str = "sm_100a"
     knobs: Optional[ConvKnobs] = field(default=None, kw_only=True)
+    # Accept input channels that end in a partial mainloop tile. The variant
+    # then promises only 16-byte channel rows, so it is a separate artifact.
+    channel_tail: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.op not in _SUPPORTED_OPS:
@@ -115,6 +118,9 @@ class ConvVariantConfig:
         object.__setattr__(self, "ab_dtype", ab_canonical)
         object.__setattr__(self, "c_dtype", c_canonical)
         object.__setattr__(self, "acc_dtype", acc_canonical)
+
+        if self.channel_tail and (self.op != "conv_fprop" or ab_canonical == "float4_e2m1fn_x2"):
+            raise ValueError(f"channel_tail applies to dense conv_fprop only; got op={self.op!r}, ab_dtype={ab_canonical!r}")
 
         if self.epilogue not in SUPPORTED_UNARY_EPILOGUES:
             raise ValueError(f"Unsupported epilogue {self.epilogue!r}; expected one of {sorted(SUPPORTED_UNARY_EPILOGUES)}")
@@ -177,6 +183,11 @@ class ConvVariantConfig:
         return self.tile.cta_tile_k(self.ab_dtype_bits)
 
     @property
+    def channel_divisibility(self) -> int:
+        """Input-channel divisibility the variant assumes: the whole mainloop tile, or one 16-byte row for a channel tail."""
+        return 128 // self.ab_dtype_bits if self.channel_tail else self.k
+
+    @property
     def cga_shape(self) -> tuple[int, int, int]:
         return self.tile.cga_shape
 
@@ -229,6 +240,7 @@ class ConvVariantConfig:
             and self.knobs.split_k_slices == 1
             and self.knobs.stages is None
             and self.knobs.swizzle_size == 1
+            and not self.channel_tail
         ):
             return f"frost_{base}"
         suffix = ""
@@ -238,4 +250,6 @@ class ConvVariantConfig:
             suffix += f"_s{self.knobs.stages}"
         if self.knobs.swizzle_size > 1:
             suffix += f"_swz{self.knobs.swizzle_size}"
+        if self.channel_tail:
+            suffix += "_ctail"
         return f"frost_{self.op}_{base}{suffix}"

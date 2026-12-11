@@ -122,6 +122,29 @@ def test_conv_variant_config_normalization_and_knobs() -> None:
 
 
 @pytest.mark.L0
+def test_conv_variant_config_channel_tail_axis() -> None:
+    """A channel-tail variant keeps the mainloop tile, promises only 16-byte rows, and has its own symbol."""
+    tile = ConvTileConfig(128, 128, 128, 2)
+    full = ConvVariantConfig(tile=tile, ab_dtype="bf16")
+    tail = ConvVariantConfig(tile=tile, ab_dtype="bf16", channel_tail=True)
+
+    assert not full.channel_tail
+    assert full.channel_divisibility == full.k == tail.k == 64
+    assert tail.channel_divisibility == 8
+    assert tail != full
+    assert full.symbol == "frost_bf16_128x128x128_2cta_identity"
+    assert tail.symbol == "frost_conv_fprop_bf16_128x128x128_2cta_identity_ctail"
+    assert tail.pipeline_and_smem() == full.pipeline_and_smem()
+    assert ConvVariantConfig(tile=tile, ab_dtype="fp16", channel_tail=True).channel_divisibility == 8
+    assert ConvVariantConfig(tile=tile, ab_dtype="fp32", channel_tail=True).channel_divisibility == 4
+    assert ConvVariantConfig(tile=tile, ab_dtype="fp8_e4m3", c_dtype="bf16", channel_tail=True).channel_divisibility == 16
+
+    for unsupported in (dict(op="conv_wgrad"), dict(ab_dtype="fp4")):
+        with pytest.raises(ValueError, match="channel_tail applies to dense conv_fprop only"):
+            ConvVariantConfig(tile=tile, channel_tail=True, **unsupported)
+
+
+@pytest.mark.L0
 def test_fprop_engine_knobs_round_trip_and_plan_routing(monkeypatch) -> None:
     from types import SimpleNamespace
     from cudnn.conv.frost.fprop_engine import FrostConvFpropEngine
