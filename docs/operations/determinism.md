@@ -1131,11 +1131,12 @@ architecture families or across a change of the class. Positive `attn_scale` onl
 class. Additive bias, score side outputs, FP8 Q/O and D above 256 are unsupported; the per-row `key_mask` needs dense or
 padded Q, and FP8 or FP4_E2M1 K/V runs at D64 and D128 only; THD queries run the fused fold. Backward graphs do not take the note.
 
-The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, D64 on 20578, dense or padded queries) keeps the same promise: a
-row walks the tiles its causal and padding bounds give it whatever its bits, so a row's bytes depend only on its own key
-set, and a mask equal to the causal pattern stores the causal graph's bytes. Tested on cc 10.0 across every plan, phases,
-CUDA Graph replay and a keyless row (`O = +0`, `Stats = -inf`), and with a left band bound and a sink (D64 / D128, and D256 on
-engine 20573), where a row's bytes depend on its key set ANDed with its window. THD queries and the D256 lookahead decline it.
+The per-row `key_mask` input (D64 and D128 on engines 20572 and 20573, D64 on 20578, dense or padded queries; D64 and D128 on
+20572 over THD queries) keeps the same promise: a row walks the tiles its causal and padding bounds give it whatever its bits,
+so a row's bytes depend only on its own key set, and a mask equal to the causal pattern stores the causal graph's bytes. THD
+rows store the dense padded rows' bytes. Tested on cc 10.0 across every plan, phases, layouts, CUDA Graph replay and a keyless
+row (`O = +0`, `Stats = -inf`), and with a left band bound and a sink (D64 / D128, and D256 on engine 20573), where a row's
+bytes depend on its key set ANDed with its window. The D256 lookahead declines it.
 
 ## SM120 batch-invariant SDPA forward
 
