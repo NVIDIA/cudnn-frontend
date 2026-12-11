@@ -8062,10 +8062,11 @@ def test_packed_sink_combine_counts_virtual_key_once(dtype_name, stats):
                 torch.cuda.current_stream().cuda_stream,
                 sinks.data_ptr(),
                 # The packed host's physical-origin slots (paged THD): compact partials carry none, so the compiled frame's two
-                # None operands, then n_batch -- the one batch the packed entry serves, as the prepared split host passes B.
+                # None operands, n_batch, then a None split_count_ptr for this fixed split count.
                 None,
                 None,
                 b,
+                None,
             )
 
         run()

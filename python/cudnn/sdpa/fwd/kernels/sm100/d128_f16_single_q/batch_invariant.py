@@ -16,6 +16,10 @@ scaled units:
   then ``O * rcp(l) + 0`` and ``Stats = m + lg2(l)`` (natural: times ln 2); a sink is one more merge after the last chunk.
 
 Placements that keep the bits: the scheduler order, PackGQA and KV_CHUNK_SPLIT (one chunk per CTA, then the fixup).
+
+That is the decode-optimized class. The prefill-optimized class (``sdpa(batch_invariant="prefill_optimized")``) is the
+same tile step with one chunk over all of a row's key tiles: no merge but the finish's, and no KV split. Its bits differ
+from the decode-optimized class's.
 """
 
 from dataclasses import dataclass, replace
@@ -25,6 +29,15 @@ from cudnn import data_type
 from .contract import Geometry as _SingleQGeometry
 
 NAME = "sdpa_fwd_sm100_bi"
+# TemplateParams.batch_invariant per class: the body folds absolute CHUNK_TILES chunks (1) or one chunk (2).
+BI_DECODE_OPTIMIZED = 1
+BI_PREFILL_OPTIMIZED = 2
+
+
+def template_class(facts) -> int:
+    return BI_PREFILL_OPTIMIZED if facts.bi_class == "prefill_optimized" else BI_DECODE_OPTIMIZED
+
+
 TILE_KEYS = 128
 CHUNK_TILES = 4
 CHUNK_KEYS = CHUNK_TILES * TILE_KEYS
@@ -65,7 +78,9 @@ def thd_pack_builds(facts) -> bool:
     from cudnn.sdpa.fwd.config_sm100 import supports_bi_ragged_d128_thd_pack_gqa, supports_paged_prefill_cga1
 
     form = dict(device_cc=facts.device_cc, fp8=False, thd=True, paged=facts.has_paged_kv, split_kv=1, max_q=facts.s_q)
-    return supports_paged_prefill_cga1((facts.d_qk, facts.d_v), **form) or supports_bi_ragged_d128_thd_pack_gqa((facts.d_qk, facts.d_v), **form)
+    if supports_paged_prefill_cga1((facts.d_qk, facts.d_v), **form):
+        return True
+    return facts.bi_class != "prefill_optimized" and supports_bi_ragged_d128_thd_pack_gqa((facts.d_qk, facts.d_v), **form)
 
 
 def in_domain(facts):
@@ -98,8 +113,10 @@ def class_mismatch(facts, knobs):
     """The class's rules on a graph its architecture serves; shared with the Rubin row, which runs this body too."""
     if max(facts.d_qk, facts.d_v) > 128:
         return "the SM100 batch-invariant class serves head dims up to 128"
-    if facts.has_key_mask and facts.thd:
-        return "key_mask on the batch-invariant class serves dense or padded queries"
+    if template_class(facts) == BI_PREFILL_OPTIMIZED and facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
+        return "the prefill-optimized batch-invariant class serves FP16 / BF16 K/V"
+    if template_class(facts) == BI_PREFILL_OPTIMIZED and facts.has_key_mask:
+        return "the prefill-optimized batch-invariant class does not take a key_mask"
     if facts.has_key_mask and facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
         return "key_mask on the batch-invariant class serves FP16 / BF16 K/V"
     if warp_gathered(facts):
@@ -120,6 +137,8 @@ def class_mismatch(facts, knobs):
         if knobs.pack_gqa and facts.thd and not thd_pack_builds(facts):
             return "THD PackGQA on the fused single-Q body needs D128 with S_q > 1"
         if knobs.kv_chunk_split:
+            if facts.bi_class == "prefill_optimized":
+                return "the prefill-optimized class folds each row in one CTA (no KV split)"
             if facts.thd:
                 return "KV_CHUNK_SPLIT serves dense or padded queries"
             if knobs.split_kv not in (None, chunk_count(facts)):
@@ -132,9 +151,10 @@ def class_mismatch(facts, knobs):
 @dataclass(frozen=True)
 class Geometry(_SingleQGeometry):
     implementation: str = NAME
+    bi_class: int = BI_DECODE_OPTIMIZED
 
     def configure_params(self, params):
-        return replace(super().configure_params(params), batch_invariant=1)
+        return replace(super().configure_params(params), batch_invariant=self.bi_class)
 
 
 def lower(spec, facts, knobs, *, lower_impl, knob_type):
@@ -143,7 +163,9 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
         knobs = replace(knobs, sched_policy=0)
     knobs = replace(knobs, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
     d_flavor = 64 if max(facts.d_qk, facts.d_v) <= 64 else 128
-    # Early Q release needs O out of the Q slab: the direct store (dense, or THD at its sequence's origin on the measured SM100 / SM103) or
-    # the split's partials.
-    geometry = Geometry(d_flavor=d_flavor, head_dim=128, early_q=not facts.thd or facts.device_cc in ((10, 0), (10, 3)))
+    # Early Q release needs O out of the Q slab: the direct store (dense, or decode-optimized THD at its sequence's origin on
+    # the measured SM100 / SM103) or the split's partials.
+    bi_class = template_class(facts)
+    early_q = not facts.thd or (bi_class == BI_DECODE_OPTIMIZED and facts.device_cc in ((10, 0), (10, 3)))
+    geometry = Geometry(d_flavor=d_flavor, head_dim=128, early_q=early_q, bi_class=bi_class)
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)
