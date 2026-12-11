@@ -9,7 +9,7 @@ This report holds test coverage, measured results, and failure diagnostics.
 `linear_attention/frost/test_gdp_determinism.py` has `test_call_invariant_open_chunk` (fprop, BF16, two heads, K=128,
 V=64, three Householder steps, nonzero FP32 state pool rows): lengths 65, 17, 3, 192 and 22 fed through `open_chunk`
 slots in three packed calls that leave the sequences inside chunks and blocks, four executions from fresh slots (outputs,
-pool and buffer), against the one `call_invariant` call over the batch. `linear_attention/test_la.py` has 36 slot
+pool and buffer), against the one `call_invariant` call over the batch. `linear_attention/test_la.py` has 37 slot
 cases: a sequence of 1, 63, 64, 65, 187 and 400 tokens cut in two calls at 21, 22, 63, 64, 65 and 128, in up to 14 calls
 and one token per call, against its one call (outputs, pool row, the buffer row's live bytes); the control (a resume from
 the state alone equals the one call at tokens 64 and 128 and differs at 21 and 100); a packed batch at different positions
@@ -20,7 +20,7 @@ For the one-token step (a call of N tokens over N sequences): 200 tokens one per
 1 to 187 tokens (2 and 6 heads); every split point of a block's 192 rows (a call up to the split, three one-token
 calls, the rest); ten sequences at mixed positions (in front of a chunk's last row, on the tokens that straddle two
 chunks, on a block's last token, at position 0) against each sequence's own run and against a batch of three of them; a
-call whose `cu_seqlens` gives one sequence two tokens and the other none; 6, 10, 12, 20, 24, 40 and 80 heads; a wrong
+call whose `cu_seqlens` gives one sequence two tokens and the other none; 6, 10, 12, 20, 24, 40, 80 and 128 heads; a wrong
 position and a buffer of another layout version (NaN rows for that sequence alone, the slot invalid until position 0);
 4096 sequences. Seven cases on what a call refuses and on a busy device: a slot that two sequences of one call name
 (one-token calls of 3, 12 and 300 sequences and calls of five tokens of 3 and 300 sequences: NaN rows for both, the slot
@@ -36,13 +36,13 @@ tokens is not specified.
 | GPU | Runtime | Command (from `test/python`) | Result |
 | --- | --- | --- | --- |
 | B300 (SM103) | cuDNN 9.26.0.51, Torch 2.15.0+cu134, CuTe DSL 4.8.0 (CUDA 13.4) | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 46 passed, 2 skipped |
-| B300 (SM103) | same | `pytest -m L0 linear_attention/test_la.py -k "call_invariant or open_chunk"` | 50 passed |
+| B300 (SM103) | same | `pytest -m L0 linear_attention/test_la.py -k "call_invariant or open_chunk"` | 51 passed |
 | B300 (SM103) | same | `pytest -m L0 linear_attention/frost/test_la_cpp_launcher.py` | 35 passed |
 | B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 46 passed, 2 skipped |
-| B200 (SM100) | same | `pytest -m L0 linear_attention/test_la.py -k "call_invariant or open_chunk"` | 50 passed |
+| B200 (SM100) | same | `pytest -m L0 linear_attention/test_la.py -k "call_invariant or open_chunk"` | 51 passed |
 | B200 (SM100) | same | `pytest -m L0 linear_attention/frost/test_la_cpp_launcher.py` | 35 passed |
 | R100 (SM107) | same | `pytest -m L0 linear_attention/frost/test_gdp_determinism.py` | 46 passed, 2 skipped |
-| R100 (SM107) | same | `pytest -m L0 linear_attention/test_la.py -k "call_invariant or open_chunk"` | 50 passed |
+| R100 (SM107) | same | `pytest -m L0 linear_attention/test_la.py -k "call_invariant or open_chunk"` | 51 passed |
 | R100 (SM107) | same | `pytest -m L0 linear_attention/frost/test_la_cpp_launcher.py` | 35 passed |
 
 The runs loaded this change's Python sources over the compiled package of the image, with `CUDNN_DETERMINISM_GOLDENS`

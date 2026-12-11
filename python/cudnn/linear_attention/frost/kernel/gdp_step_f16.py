@@ -63,6 +63,7 @@ from ..common.gdp_slot import (
     STEPS,
     VALUE_DIM,
     slot_tables,
+    word_halves,
 )
 from ..common.split_k import RCP_LN2
 from .gdp_open_chunk_f16 import token_major
@@ -1312,8 +1313,7 @@ def run_step(compiled, buffers, *, fill, row_bytes, n_pool, word, max_tokens, sc
         *(None if name in absent else buffers[name] for name in STEP_BUFFERS),
         int(row_bytes) // 16,
         int(n_pool),
-        int(word) & 0xFFFFFFFF,
-        int(word) >> 32,
+        *word_halves(int(word)),
         int(max_tokens),
         float(scale),
         float("nan"),

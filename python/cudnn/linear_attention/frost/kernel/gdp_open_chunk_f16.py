@@ -42,7 +42,7 @@ from cudnn.frost.pdl import graph_pdl_default
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 from cudnn.frost.tile_dsl.tma import ld_global_v4, st_global_v4
 
-from ..common.gdp_slot import BLOCK_TOKENS, INVALID_POSITION, MAX_SEQUENCES
+from ..common.gdp_slot import BLOCK_TOKENS, INVALID_POSITION, MAX_SEQUENCES, word_halves
 from ..common.thd import SEQ_PLAN_K, SEQ_PLAN_QO, SEQ_PLAN_QO_TOKENS, SEQ_PLAN_SKIP, SEQ_PLAN_STORE, SEQ_PLAN_V
 
 USE_PDL = graph_pdl_default()
@@ -714,8 +714,7 @@ def run_enter(compiled, buffers, *, row_bytes, n_pool, word, max_tokens, num_cta
         *(buffers[name] for name in ENTER_BUFFERS),
         int(row_bytes) // 16,
         int(n_pool),
-        int(word) & 0xFFFFFFFF,
-        int(word) >> 32,
+        *word_halves(int(word)),
         int(max_tokens),
         int(num_ctas),
         cuda.CUstream(int(stream)),
@@ -728,8 +727,7 @@ def run_leave(compiled, buffers, *, row_bytes, n_pool, word, max_tokens, num_cta
         *(buffers[name] for name in LEAVE_BUFFERS),
         int(row_bytes) // 16,
         int(n_pool),
-        int(word) & 0xFFFFFFFF,
-        int(word) >> 32,
+        *word_halves(int(word)),
         int(max_tokens),
         float("nan"),
         int(num_ctas),

@@ -95,6 +95,12 @@ def format_word(heads_k: int, heads_v: int, heads_o: int, io_dtype: str, g_dtype
     )
 
 
+def word_halves(word: int):
+    """``(low, high)`` int32 halves of a format word for a launch: ``high * 2**32 + low`` is the word, with ``low`` signed."""
+    low, high = word & 0xFFFFFFFF, word >> 32
+    return (low - (1 << 32), high + 1) if low >= 1 << 31 else (low, high)
+
+
 def live_bytes(position: int, heads_k: int, heads_v: int, heads_o: int, step: bool = True, g_bytes: int = GATE_BYTES, beta_bytes: int = GATE_BYTES):
     """The ``(offset, length)`` byte ranges of a row that are live at ``position`` tokens; ``step``: the step regions too."""
     tables = slot_tables(heads_k, heads_v, heads_o)

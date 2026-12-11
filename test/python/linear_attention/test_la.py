@@ -5015,10 +5015,10 @@ def test_gdp_open_chunk_step_call_of_uneven_sequences(backend):
 
 
 @pytest.mark.parametrize("backend", ["frost"], indirect=True)
-@pytest.mark.parametrize("H", [6, 10, 12, 20, 24, 40, 80])
+@pytest.mark.parametrize("H", [6, 10, 12, 20, 24, 40, 80, 128])
 def test_gdp_open_chunk_step_head_counts(backend, H):
-    """The step at every head count of the three model sizes and their tensor-parallel ranks: one token per call across
-    a chunk close and a block close."""
+    """The step at every head count of the three model sizes and their tensor-parallel ranks, and at 128 heads (where
+    the format word's low half has its top bit set): one token per call across a chunk close and a block close."""
     length = 70
     case = step_case(seq_lens=[length], H=H)
     state = random_state(case)
