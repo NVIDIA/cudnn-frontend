@@ -1364,6 +1364,11 @@ CuTe DSL 4.8.0. Other SM90 parts are unverified for the split case.
 
 ### H100 SM90 BF16 grouped GEMM determinism (2026-11-22)
 
+The SM90 entry point is now `cudnn.ops.grouped_gemm_forward`. The record below was measured
+when it was named `grouped_gemm_wrapper_sm90` (same kernel and arguments); the rerun under the
+new name is pending. The int64 `padded_offsets` cases for SM90 forward and dgrad
+(`test_grouped_gemm_offsets_dtype_determinism.py`) are unverified until that run.
+
 Forward and dgrad have no golden record. Replay, batch invariance and warm stress cover both
 directions and both warp-group schedules; `test_sm90_pingpong_matches_cooperative` checks that
 pingpong (128x192 tile, (2, 1) cluster) gives the cooperative bytes for forward and dgrad.
