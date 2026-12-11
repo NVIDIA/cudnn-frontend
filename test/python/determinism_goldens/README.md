@@ -413,6 +413,13 @@ its control failed 200 of 200; at one thread block per SM, below the control's g
 lookahead cubins (38 renderings: batch-invariant and 20519, dense / THD / paged / PackGQA / gated / bias / kv_mask) are
 byte-identical to the previous kernel's on sm_100a and sm_107a. SM103 unverified.
 
+The widening then took its strided form, and each CTA got a second raw slab (K and V each fill their own, so the next
+fill's TMA overlaps the widening). On 2026-12-11, on the same part and runtime, `pytest -m "L0 or L1"
+sdpa/frost/test_sdpa_fwd_bi.py -k 256` gave **32 passed, 5 skipped**, `-k "fp8 and 256"` on the final kernel **12 passed,
+1 skipped** (warm stress of the two slabs: 0 wrong of 3000 warm and 3000 poisoned launches), and
+`sdpa/frost/test_sdpa_fwd_mixed_kv_sm100.py -m "L0 or L1"` **94 passed**. The half lookahead cubins (40 renderings) stay
+byte-identical to develop's on sm_100a and sm_107a, and the 8 FP8 renderings compile for both.
+
 With pages of 1, 2 and 4 keys on engine 20573 (the gather stage), `test_small_pages_keep_the_page16_rows` (decode and
 multi-token decode, D64 / D128 / D256, every plan and CUDA Graph replay, raw bytes equal to page 16) passed on a B200
 (9 passed), and the BI suite with the D128 / D256 decode and live-columns suites passed on a B300 SXM6 AC (driver
