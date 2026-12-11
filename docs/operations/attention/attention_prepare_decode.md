@@ -217,7 +217,7 @@ argument.
 
 | fact | answer |
 | --- | --- |
-| `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every token count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_cutlass_frost_attention_prepare_h24_4_d256_r64_3d_11_11_10_p64_i64_i64_plain_eps358637bd_...`: the geometry, the position form with its section, the page size, the position and slot dtypes, the launch arm and the fp32 bits of `eps` -- so two forms never share a symbol |
+| `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every token count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_cutlass_frost_attn_prep_h24_4_d256_r64_3d_11_11_10_p64_i64_i64_plain_eps358637bd_...`: the geometry, the position form with its section, the page size, the position and slot dtypes, the launch arm and the fp32 bits of `eps` -- so two forms never share a symbol |
 | `form_for(rows)` | the form as plain data: the nine fields of the entry's config (`GEOMETRY` as a nested `dict`, `EPS`, `POSITIONS`, `SECTION`, `PAGE_SIZE`, `POSITION_DTYPE`, `SLOT_DTYPE`, `PDL`, `PDL_RELEASE`). The compile key is the config alone. A fresh `dict` on every call |
 | `launch_shape_for(rows)` | `(grid, block, shared_memory)`: one thread block per (token, head) over the query and the key / value heads, `HEAD_DIM / 2` threads, one fp32 slot of shared memory per warp -- `((3, 28, 1), (128, 1, 1), 16)` for three tokens. A profiler's kernel record of the launch reads the same three values |
 

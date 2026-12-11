@@ -199,7 +199,7 @@ FAMILIES: Tuple[Tuple[str, "re.Pattern"], ...] = (
     ("add_norm_quant", re.compile(r"^cudnn_kernel_cutlass_frost_add_rms_norm_quant_")),
     ("fp8_projection", re.compile(r"^cudnn_kernel_cutlass_frost_fp8_projection_decode_")),
     ("swiglu_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_swiglu_fp4_decode_")),
-    ("attention_prepare", re.compile(r"^cudnn_kernel_cutlass_frost_attention_prepare_")),
+    ("attention_prepare", re.compile(r"^cudnn_kernel_cutlass_frost_attn_prep_")),
     ("row_quantize_fp4", re.compile(r"^cudnn_kernel_cutlass_frost_row_quantize_fp4_")),
     ("cudnn_fe", re.compile(r"^cudnn_kernel_cutlass_frost_")),  # a kernel of cuDNN Frontend that no entry above names: never a family member
     # FlashInfer's multiplies on the stored formats.  The 4-bit multiply launches one of two kernel classes of one module, and

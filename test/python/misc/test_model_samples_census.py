@@ -1247,7 +1247,7 @@ def _prepare_symbol(built):
     section = "".join(f"_{part}" for part in built["mrope_section"] or ())
     arm = "plain" if not built["pdl"] else ("wait" if built["pdl_release"] is False else "release_wait")
     return (
-        f"cudnn_kernel_cutlass_frost_attention_prepare_h{g.HEADS}_{g.KV_HEADS}_d{g.HEAD_DIM}_r{g.ROTARY_DIM}_{built['positions']}{section}_p{built['page_size']}"
+        f"cudnn_kernel_cutlass_frost_attn_prep_h{g.HEADS}_{g.KV_HEADS}_d{g.HEAD_DIM}_r{g.ROTARY_DIM}_{built['positions']}{section}_p{built['page_size']}"
         f"_i{built['position_dtype'][3:]}_i{built['slot_dtype'][3:]}_{arm}_eps358637bd_0"
     )
 
@@ -8368,7 +8368,7 @@ def test_the_attention_preparation_entrys_adapter_over_a_stand_in_entry(monkeypa
     built = dict(seven, device="cpu", geometry=AttentionPrepareGeometry(24, 4, 256, 64), eps=1e-6)
     assert entry.built == built, "the row's seven fields, as the entry's own arguments, beside the model's geometry and its epsilon"
     assert facts.shape == ((3, 28, 1), (128, 1, 1), 16) and facts.symbols == (
-        "cudnn_kernel_cutlass_frost_attention_prepare_h24_4_d256_r64_3d_11_11_10_p64_i64_i64_plain_eps358637bd_0",
+        "cudnn_kernel_cutlass_frost_attn_prep_h24_4_d256_r64_3d_11_11_10_p64_i64_i64_plain_eps358637bd_0",
     )
     assert {name: facts.form[name] for name, _ in row.form} == dict(row.form)
 
