@@ -1825,8 +1825,14 @@ def _sm100_paged_prefix(d, h_q, h_kv, **over):
         dict(s_kv=131073),
         dict(page_size=32),
         dict(h_q=32, h_kv=32),
+        # S_q 1-15 was studied on THD Q over S_kv >= 2048 only: dense Q (Q = 1 decode) and shorter caches keep their placement.
+        dict(s_q=1, s_kv=16, thd=False, padded=False, max_total_seq_len_q=None),
+        dict(s_q=1, s_kv=257, thd=False, padded=False, max_total_seq_len_q=None),
+        dict(s_q=1, s_kv=8192, thd=False, padded=False, max_total_seq_len_q=None),
+        dict(s_q=8, s_kv=8192, thd=False, padded=False, max_total_seq_len_q=None),
+        dict(s_q=8, s_kv=2047),
     ],
-    ids=["square", "q2049", "rubin", "b65", "kv_past_128k", "page32", "mha"],
+    ids=["square", "q2049", "rubin", "b65", "kv_past_128k", "page32", "mha", "dense_q1_kv16", "dense_q1_kv257", "dense_q1_kv8192", "dense_q8", "thd_q8_kv2047"],
 )
 def test_b200_paged_d128_prefix_rule_stays_inside_its_study(over):
     from cudnn.sdpa.fwd import placement
@@ -1835,6 +1841,36 @@ def test_b200_paged_d128_prefix_rule_stays_inside_its_study(over):
     values.update(over)
     h_q, h_kv = values.pop("h_q"), values.pop("h_kv")
     assert not placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, h_q, h_kv, **values))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("s_q,s_kv", [(1, 2048), (8, 2048), (15, 131072)])
+def test_b200_paged_d128_prefix_rule_admits_short_thd_queries(s_q, s_kv):
+    from cudnn.sdpa.fwd import placement
+
+    assert placement._sm100_paged_d128_prefix(_sm100_paged_prefix(128, 32, 8, b=4, s_q=s_q, s_kv=s_kv, max_total_seq_len_q=None))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "h_kv,s_q,b,split",
+    [
+        (8, 8, 17, True),  # one packed tile per unit past b 16: the pair tile would leave rows idle
+        (4, 16, 128, True),
+        (8, 32, 17, True),  # rows = 128 exactly
+        (8, 33, 17, False),  # past one packed tile: the b 16 envelope still holds
+        (32, 8, 17, False),  # MHA: nothing to pack
+        (4, 16, 256, False),  # split partials past a 128 MiB caller workspace
+        (4, 1, 513, False),
+    ],
+    ids=["g4_b17", "g8_b128", "rows128", "rows132", "mha", "partials_past_128mib", "b513"],
+)
+def test_sm100_paged_d128_wide_batch_split_needs_one_packed_tile(h_kv, s_q, b, split):
+    from cudnn.sdpa.fwd.heuristics import paged_thd_split_choice
+
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == "sdpa_fwd_sm100_d128_single_q")
+    got = paged_thd_split_choice(spec.capabilities, _sm100_paged_prefix(128, 32, h_kv, b=b, s_q=s_q, s_kv=8192))
+    assert (got[0] > 1) == split, got
 
 
 @pytest.mark.L0
@@ -1868,11 +1904,11 @@ def test_sm100_paged_packed_split_stays_inside_its_domain(over):
         dict(max_total_seq_len_q=8 * 64),  # a total-Q declaration was not measured
         dict(b=17),
         dict(s_kv=131073),
-        dict(s_q=8),
+        dict(s_q=1025),
         dict(dtype=cudnn.data_type.FP8_E4M3),
         dict(window_left=128),
     ],
-    ids=["rubin", "total_q", "b17", "kv_past_128k", "q8", "fp8", "window"],
+    ids=["rubin", "total_q", "b17", "kv_past_128k", "q_past_1024", "fp8", "window"],
 )
 def test_sm100_paged_tail_split_stays_inside_its_study(over):
     from cudnn.sdpa.fwd import heuristics, placement
