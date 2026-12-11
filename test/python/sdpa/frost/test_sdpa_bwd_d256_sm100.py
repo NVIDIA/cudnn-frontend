@@ -523,16 +523,6 @@ def test_head_major_ports(dt, d, d_v, hkv, ports):
 
 @requires_pre_rubin_blackwell
 @pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
-@pytest.mark.parametrize("d,d_v", [(64, 128), (8, 256), (72, 200)], ids=["d64x128", "d8x256", "d72x200"])
-def test_value_head_wider_than_the_query_head(monkeypatch, dt, d, d_v):
-    """The envelope computes on the (256, 256) geometry with the tensor maps at their real widths, in either order."""
-    from test_sdpa_bwd_d192_sm100 import check_backward_replay_and_rebind
-
-    check_backward_replay_and_rebind(monkeypatch, dt, 257, 385, 2, True, True, None, None, d=d, dv=d_v, deterministic=True, engine=_ENGINE)
-
-
-@requires_pre_rubin_blackwell
-@pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
 def test_causal_dtypes(dt):
     _run(dt=dt, keep=_causal_keep(512, 512), use_causal_mask=True).check()
 

@@ -35,7 +35,7 @@ the suites of those rows run on cc 8.6 as they do on cc 8.9.
 | cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_bwd_wide_sm80.py -k deterministic` | 9 passed, 6 skipped (the cc 9.0 / 10.x cases) |
 | cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_dense_cu_lengths_determinism.py test_sdpa_dense_cu_lengths.py` | 146 passed |
 | cc 8.6 (RTX A6000, 84 SMs) | `test_sdpa_bwd_sm89.py test_sdpa_bwd_wide_sm80.py -m "L0 or L1"`, every gradient against FP64 | 420 passed, 26 skipped (the cc 9.0 / 10.x cases) |
-| cc 8.0 (A100), cc 8.6 (RTX A6000), cc 9.0 (H100), cc 10.7, cc 12.0 (RTX 5090) | the SDPA test files this change touches, the suites of its rows, the contract suites and `sdpa/torch`, L0 | 3817, 3564, 3747, 3719 and 3920 passed; none failed |
+| cc 8.0 (A100), cc 8.6 (RTX A6000), cc 9.0 (H100), cc 10.7, cc 12.0 (RTX 5090) | the SDPA test files this change touches, the suites of its rows, the contract suites and `sdpa/torch`, L0 | 3817, 3564, 3747, 3719 and 3921 passed; none failed |
 
 Runtime on every device: PyTorch 2.15.0+cu132, CUDA 13.2, cuDNN 92900, CuTe DSL
 4.8.1 (compiles with CUDA 13.4), TVM FFI 0.1.16. The cc 8.6 device ran driver

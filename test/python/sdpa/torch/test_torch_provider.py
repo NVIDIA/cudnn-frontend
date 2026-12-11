@@ -176,32 +176,44 @@ def test_attn_mask_without_a_python_plan_runs_the_cpp_worker(monkeypatch):
 
 
 @pytest.mark.L0
-def test_worker_failure_is_recorded_per_configuration(monkeypatch):
-    """A configuration the C++ worker raised on is not sent again; another configuration and an out-of-memory error are."""
-    monkeypatch.setattr(sdpa_provider, "_worker_failures", {})
-    entered = []
+def test_worker_build_failure_is_recorded_per_configuration_and_thread(monkeypatch):
+    """A configuration whose graph build raised is not sent again from that thread. Another configuration, another
+    thread, an execution error and an out-of-memory error reach the worker."""
+    import threading
 
-    def failing(kind):
+    monkeypatch.setattr(sdpa_provider, "_worker_failures", threading.local())
+    entered = []
+    build = "cuDNN Frontend error: no plan"
+
+    def failing(kind, message):
         def call():
-            entered.append(kind)
-            raise kind("worker says no")
+            entered.append(message)
+            raise kind(message)
 
         return call
 
     for _ in range(3):
-        with pytest.raises(RuntimeError, match="worker says no"):
-            sdpa_provider._worker("bwd", ("a",), failing(RuntimeError))
-    assert entered == [RuntimeError]
-    with pytest.raises(RuntimeError, match="worker says no"):
-        sdpa_provider._worker("bwd", ("b",), failing(RuntimeError))
-    with pytest.raises(RuntimeError, match="worker says no"):
-        sdpa_provider._worker("fwd", ("a",), failing(RuntimeError))
+        with pytest.raises(RuntimeError, match="no plan"):
+            sdpa_provider._worker("bwd", ("a",), failing(RuntimeError, build))
+    assert entered == [build]
+    for name, config in (("bwd", ("b",)), ("fwd", ("a",))):
+        with pytest.raises(RuntimeError, match="no plan"):
+            sdpa_provider._worker(name, config, failing(RuntimeError, build))
     assert len(entered) == 3
-    for _ in range(2):
-        with pytest.raises(torch.OutOfMemoryError):
-            sdpa_provider._worker("fwd", ("c",), failing(torch.OutOfMemoryError))
-    assert entered[3:] == [torch.OutOfMemoryError] * 2
-    assert sdpa_provider._worker("fwd", ("d",), lambda: 7) == 7
+
+    other_thread = []
+    thread = threading.Thread(target=lambda: other_thread.append(sdpa_provider._worker("bwd", ("a",), lambda: 7)))
+    thread.start()
+    thread.join()
+    assert other_thread == [7]
+
+    for kind, message in ((RuntimeError, "cuDNN SDPA execution failed with error code 3"), (torch.OutOfMemoryError, "CUDA out of memory")):
+        entered.clear()
+        for _ in range(2):
+            with pytest.raises(kind):
+                sdpa_provider._worker("fwd", ("c",), failing(kind, message))
+        assert len(entered) == 2
+    assert sdpa_provider._worker("fwd", ("c",), lambda: 7) == 7
 
 
 _UNBUILDABLE_BIAS_CHILD = """

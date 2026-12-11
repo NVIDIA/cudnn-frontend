@@ -43,6 +43,7 @@ later call with that configuration raises the recorded error (``_worker``).
 """
 
 import math
+import threading
 from typing import Optional
 
 import torch
@@ -59,10 +60,12 @@ _lib: Optional[torch.library.Library] = None
 # torch = varlen calls passed to torch's own op body, see _honoring_backend).
 calls = {"fwd": 0, "bwd": 0, "fwd_cpp": 0, "bwd_cpp": 0, "fwd_fa2": 0, "bwd_fa2": 0, "fwd_torch": 0, "bwd_torch": 0}
 
-# The C++ worker inserts a null entry into its graph cache before it builds the graph and keeps that entry when the
-# build raises; the next call with the same cache key dereferences it. The key below holds what the worker's key
-# holds (never more), so a configuration that failed once does not reach the worker again.
-_worker_failures: dict = {}
+# The C++ worker keeps its graph caches per thread. It inserts a null entry before it builds the graph and keeps that
+# entry when the build raises; the next call with the same cache key in that thread dereferences it. A build failure
+# is recorded per thread, under a key that holds what the worker's key holds (never more), so that configuration
+# does not reach the worker again from that thread. Any other error leaves the worker's cache as it was.
+_worker_failures = threading.local()
+_GRAPH_BUILD_FAILURES = ("cuDNN Frontend error", "cuDNN SDPA got attn_bias of unsupported dtype")
 
 
 def _layout(t: Optional[torch.Tensor]):
@@ -70,20 +73,22 @@ def _layout(t: Optional[torch.Tensor]):
 
 
 def _worker(name: str, config: tuple, call):
-    """Run a C++ worker op; a configuration it raised on raises the same message without entering the worker again.
+    """Run a C++ worker op; a configuration whose graph build raised in this thread raises the same message without
+    entering the worker again.
 
-    Out-of-memory errors are not recorded, so that a retry after freeing memory still reaches the worker.
+    Only a graph-build error is recorded. An out-of-memory or execution error is raised as it is, and the next call
+    with that configuration reaches the worker; so does a call from another thread.
     """
+    failures = _worker_failures.__dict__
     key = (name, *config)
-    message = _worker_failures.get(key)
+    message = failures.get(key)
     if message is not None:
         raise RuntimeError(message)
     try:
         return call()
-    except torch.OutOfMemoryError:
-        raise
     except RuntimeError as error:
-        _worker_failures[key] = str(error)
+        if str(error).startswith(_GRAPH_BUILD_FAILURES):
+            failures[key] = str(error)
         raise
 
 

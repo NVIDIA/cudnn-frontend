@@ -1410,8 +1410,6 @@ def _nonpositive_scale_wrong(o, ref):
 @pytest.mark.parametrize("scale", [0.0, -0.1], ids=["zero", "negative"])
 def test_nonpositive_scale_graph_never_offers_the_native_engines_and_every_backend_plan_is_right(monkeypatch, scale):
     _requires_nonpositive_scale_device()
-    import torch
-
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
     g, pack, o, ref = _nonpositive_scale_graph(scale)
     g.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
@@ -1426,7 +1424,6 @@ def test_nonpositive_scale_graph_never_offers_the_native_engines_and_every_backe
         o.fill_(float("nan"))
         _run_plan(g, pack, index)
         assert not _nonpositive_scale_wrong(o, ref), g.get_plan_name_at_index(index)
-    del torch
 
 
 def test_nonpositive_scale_engine_guard_is_current(monkeypatch):
