@@ -396,22 +396,25 @@ def test_bi_short_gqa_query_leads_unpacked_while_unpacked_grid_fits(device_cc):
 @pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3)])
 @pytest.mark.parametrize("thd", [False, True])
 def test_bi_causal_prefill_leads_plain_lpt_while_kv_fits_l2(device_cc, thd):
-    """A causal SM100 / SM103 BI prefill whose whole K/V fits the device L2 leads plain LPT; one byte less of L2 and it
-    leads the per-head L2 choice again. SM90 keeps the per-head choice whatever the L2."""
+    """A causal SM100 / SM103 BI prefill whose whole K/V fits the device L2 leads plain LPT on the placements that weigh
+    the fit (the single-Q body, and the 2-Q body in the prefill class); one byte less of L2 and they lead the per-head L2
+    choice again. SM90 keeps the per-head choice whatever the L2."""
     from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_LPT_L2
 
     b, h_kv, s, d = 4, 8, 2048, 128
     kv_bytes = b * h_kv * s * 2 * d * 2
     shape = dict(device_cc=device_cc, b=b, h_q=32, h_kv=h_kv, d_qk=d, d_v=d, page_size=64, s_q=s, s_kv=s, thd=thd)
-    fits = _bi_plans(**shape, device_l2_bytes=kv_bytes)
-    spills = _bi_plans(**shape, device_l2_bytes=kv_bytes - 1)
-    unknown = _bi_plans(**shape)
-    assert fits and spills and unknown
-    lead = [p[0][1].sched_policy for p in (fits, spills, unknown)]
-    if device_cc == (9, 0):
-        assert len(set(lead)) == 1, lead
-    else:
-        assert lead == [SCHED_LPT, SCHED_LPT_L2, SCHED_LPT_L2], lead
+    weighed = [(None, None)] if device_cc == (9, 0) else [("sdpa_fwd_sm100_bi", None), ("sdpa_fwd_sm100_bi_multi_q", "prefill_optimized")]
+    for name, bi_class in weighed:
+        cls = {} if bi_class is None else dict(bi_class=bi_class)
+        fits = _bi_plans(**shape, **cls, device_l2_bytes=kv_bytes)
+        spills = _bi_plans(**shape, **cls, device_l2_bytes=kv_bytes - 1)
+        unknown = _bi_plans(**shape, **cls)
+        lead = [next(k.sched_policy for n, k in p if name in (None, n)) for p in (fits, spills, unknown)]
+        if device_cc == (9, 0):
+            assert len(set(lead)) == 1, lead
+        else:
+            assert lead == [SCHED_LPT, SCHED_LPT_L2, SCHED_LPT_L2], (name, lead)
 
 
 @pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3), (10, 7)])
@@ -452,7 +455,9 @@ def test_bi_class_admits_the_same_graphs_on_every_blackwell_arch(device_cc):
         facts.update(wants_stats=True, batch_invariant=True, device_cc=device_cc, device_sm_count=148, **kw)
         return {names[p.engine_id] for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)}
 
-    assert plans() == {bi} and plans(d_qk=128, d_v=128) == {bi}
+    # The SM100 / SM103 2-Q placement also serves the D128 prefill (S_q * G > 128 packed rows).
+    multi_q = set() if device_cc == (10, 7) else {"sdpa_fwd_sm100_bi_multi_q"}
+    assert plans() == {bi} and plans(d_qk=128, d_v=128) == {bi} | multi_q
     assert plans(has_bias=True) == set()
     assert plans(has_kv_mask=True) == set()
     assert plans(has_score_max=True) == set()

@@ -4822,6 +4822,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         _sm120_bi.NAME: (_sm120_bi, 128, _sm120_bi.TILE_KEYS, _sm120_bi.split_domain),
     }
     out = []
+    single_q_split_leads = False
     for spec in ENGINE_SPECS:
         engine_id = offered.get(spec.name)
         if engine_id is None or not spec.capabilities.batch_invariant or mismatch(spec.capabilities, facts) is not None:
@@ -4885,6 +4886,7 @@ def _recommend_batch_invariant(kind, facts, offered):
                 split_leads = 3 * units <= sms and 4 * chunks >= units
             if split_leads:
                 splits = [True, False]
+                single_q_split_leads = single_q_split_leads or owner is _sm100_bi
             elif bi_split_partial_bytes(facts, chunks) <= BI_SPLIT_ALTERNATIVE_BYTES:
                 splits = [False, True]
         # The SM100 D128 single-Q body leads a query shorter than its tile unpacked when the unpacked grid (one unit per
@@ -4955,7 +4957,8 @@ def _recommend_batch_invariant(kind, facts, offered):
         and (bool(lead.knobs.kv_chunk_split) or (facts.d_qk == 128 and not d128_long_partial_wave) or facts.d_qk == 256)
     )
 
-    # The 2-Q placement, offered only for a D128 prefill (more than one 128-row tile of packed rows), leads it.
+    # The 2-Q placement, offered only for a D128 prefill (more than one 128-row tile of packed rows), leads it unless the
+    # single-Q split leads: the 2-Q body has no KV split, so a small grid over a long cache would stream it on few SMs.
     multi_q_id = offered.get(_sm100_bi_multi_q.NAME)
 
     def rank(plan):
@@ -4964,7 +4967,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         if plan.engine_id == swap_id:
             return 1 if swap_leads else 3
         if plan.engine_id == multi_q_id:
-            return 1.5
+            return 2.5 if single_q_split_leads else 1.5
         return 2
 
     out.sort(key=rank)

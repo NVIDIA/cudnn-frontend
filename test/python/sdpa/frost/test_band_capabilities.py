@@ -285,6 +285,10 @@ def _values(kind: str, caps, d_qk: int, d_v: int) -> dict:
         # Quadrant cooperation serves at most 32 live query rows. Keep the
         # baseline inside that domain before varying any mask axis.
         values["s_q"] = 32
+    if getattr(caps, "implementation", "") == "sdpa_fwd_sm100_bi_multi_q":
+        # The BI 2-Q placement serves more than one 128-row tile of packed query rows. A group of 8 keeps every
+        # sampled S_q above 16 inside that domain.
+        values["h_kv"] = 1
     if getattr(caps, "implementation", "") == "sdpa_fwd_sm100_d128_single_q" and (d_qk, d_v) == (192, 128):
         # D192 single-Q is THD-only; the same body also serves dense small heads.
         values.update(thd=True, padded=True)
@@ -648,7 +652,9 @@ def test_band_covers_kv_tail_is_the_band_x_geometry_rule():
             # Keep Q inside the body's live-query limit. An unmasked KV tail
             # is also uncovered and reaches the same tile-tail gate.
             uncovered = legal_facts(kind, caps, s_q=2, s_kv=s_kv, **band_unmasked())
-        covered = legal_facts(kind, caps, s_q=2, s_kv=s_kv, **band_causal_top_left())
+        # The BI 2-Q placement serves only more than one tile of packed rows.
+        covered_s_q = 32 if caps.implementation == "sdpa_fwd_sm100_bi_multi_q" else 2
+        covered = legal_facts(kind, caps, s_q=covered_s_q, s_kv=s_kv, **band_causal_top_left())
         reason = _probe(kind)(caps, uncovered)
         if uncovered.thd:
             # Packed per-sequence lengths mask their own tails. A scalar
