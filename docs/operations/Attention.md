@@ -547,8 +547,10 @@ of key ranges. A query with no visible key follows the empty-row convention (`O 
 
 The mask never narrows the KV walk: a row walks the tiles its causal and padding bounds give it, so a mask equal to the
 causal pattern stores the causal graph's bits. The cuDNN backend has no field for `key_mask`; the SM100 / SM103
-batch-invariant class (numerical note `BATCH_INVARIANT`, engines 20572, 20573 and 20578) serves it over dense or padded queries, and
-any other graph that binds it is unsupported rather than silently unmasked.
+batch-invariant class (numerical note `BATCH_INVARIANT`, engines 20572, 20573 and 20578) serves it over dense or padded queries,
+engine 20572 at D64 / D128 also over THD (ragged) queries, and any other graph that binds it is unsupported rather than
+silently unmasked. Under THD queries the mask keeps its padded $(B, 1, S_q, W)$ form, with $S_q$ the declared maximum query
+length: row $(b, s)$ is request $b$'s query token $s$, and the rows past a request's length are never read.
 
 #### Score side outputs (`score_max`, `score_sum_exp`)
 
@@ -742,6 +744,21 @@ on the dedicated D128 body's 128 x 128 tile, again with the same bits. A graph i
 instead of running a non-invariant plan. The class and its proofs are described in
 [the SM90 support page](../../python/cudnn/sdpa/frost/support/sm90.md#batch-invariant-class) and
 [determinism](determinism.md#sm90-batch-invariant-sdpa-forward).
+
+#### Batch-invariant classes (SM100 / SM103)
+
+The `batch_invariant` attribute of `sdpa` picks the class and also requests the note:
+
+```python
+o, stats = g.sdpa(q=q, k=k, v=v, generate_stats=True, attn_scale=scale, use_causal_mask_bottom_right=True,
+                  batch_invariant="prefill_optimized")  # or "decode_optimized" (the default, same as True or the note alone)
+```
+
+`decode_optimized` folds each row in absolute 512-key chunks, so a decode step can split a long cache across CTAs.
+`prefill_optimized` folds every key tile of a row in one pass with no KV split, which lets the prefill bodies keep O on
+chip; it suits prefill-only workloads (diffusion LMs, scoring). Rows of at most 512 keys store the same bits in both
+classes, longer rows do not. The classes, their engines and limits are in
+[the SM100 support page](../../python/cudnn/sdpa/frost/support/sm100.md#batch-invariant-class).
 
 ### SDPA FP16/BF16 Backward
 
@@ -1005,7 +1022,11 @@ aten contract cannot express:
   (`max_pages * page_size`). Forward only.
 - **batch invariance** — `batch_invariant=True` selects plans with the
   `BATCH_INVARIANT` numerical note (a sequence's bytes do not depend on the
-  rest of the batch); the call raises when no plan has it.
+  rest of the batch); the call raises when no plan has it. On SM100 / SM103,
+  `batch_invariant="prefill_optimized"` selects the prefill-optimized class
+  (no KV split; faster prefill, slower long-cache decode) and
+  `"decode_optimized"` the default class. The two classes store different bits
+  for rows past 512 keys, so a deployment uses one of them.
 
 The ops build cuDNN pygraph `sdpa` / `sdpa_backward` nodes; the engine Router
 picks the best serving plan (FROST OSS kernels or cuDNN-backend engines) per

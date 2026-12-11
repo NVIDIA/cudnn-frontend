@@ -470,6 +470,16 @@ FP64 tolerance over mask AND window; D256 runs on engine 20573. On a cc 10.0 par
 9.28.1, CuTe DSL 4.8.1), `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k key_mask`: **12 passed, 1 skipped**
 (D64, D128 and D256 window cases included). SM103 unverified.
 
+With THD queries on engine 20572 (D64 / D128, the mask in its padded `(B, 1, S_q, W)` form),
+`test_key_mask_thd_rows_keep_the_dense_rows` checks tree verify over mixed query lengths, prefill, chunked prefill,
+multi-token decode at independent noncompact origins and decode with an empty final request, over paged and ragged K/V, in
+both batch orders, under every plan, CUDA Graph replay and a mask rewritten in place: every row stored the dense padded
+prefill's raw bytes. `test_key_mask_thd_dead_units_store_nothing` (an over-launched grid, an empty final request, a replay
+with every length zero) found no write outside the live rows and no compute-sanitizer memcheck or initcheck error. With
+them, `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py` passed on a cc 10.0 part (148 SMs, PyTorch 2.13.0+cu130,
+cuDNN 9.28.1, CuTe DSL 4.8.1): **177 passed, 22 skipped** (other architectures' members, and the two D256 paged-decode
+goldens with no record for this environment). SM103 unverified.
+
 With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K / V with `cp.async`),
 `test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
 4 and 16 stored the dense reference's bytes (64 of 64), and the BI L0 suite passed on a cc 10.0 part (PyTorch
