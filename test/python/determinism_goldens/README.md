@@ -2959,7 +2959,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `moe/cutedsl/test_batch_invariant_moe.py` | Three `ops.batch_invariant_moe_*_forward` entries with prepared expert weights | BF16 token output across six numerical recipes, top-3 slot order under cancellation, plus BF16 shard rows, slot weights and slot map | Forward only |
 | `moe/frost/test_shared_expert_decode_determinism.py` | `SharedExpertDecode` (the shared-expert decode kernel pair, `Geometry(HIDDEN, INTERMEDIATE)`) | BF16 output `y`, the inter-launch BF16 `act` and FP32 `gate_part` scratch rows | — (inference-only step kernels; no backward) |
 | `attention_gate/frost/test_gate_quant_decode_determinism.py` | `AttentionGateQuantDecode` (the attention gate + quantize decode step, rows 1 .. 160) | FP8 E4M3 output `out` | — (inference-only step kernel; no backward) |
-| `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` | `Fp8ProjectionDecode` (the FP8 split-K projection for decode rows, `ProjectionGeometry(OUT_FEATURES, IN_FEATURES)` at a fixed `split_k`) | BF16 output `out` (the entry's only result) | — (inference-only step kernel; no backward) |
+| `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` | `Fp8ProjectionDecode` (the FP8 split-K projection for decode rows, `ProjectionGeometry(OUT_FEATURES, IN_FEATURES)` at a fixed `split_k` and a fixed `scale_form`) | BF16 output `out` (the entry's only result) | — (inference-only step kernel; no backward) |
 | `norm/frost/test_add_norm_quant_decode_determinism.py` | `AddNormQuantDecode` (the add + RMSNorm + quantize decode step, hidden 5120, rows 1 .. 1024) | the updated BF16 residual, BF16 output `out`, FP8 E4M3 or packed E2M1 `codes`, the NVFP4 E4M3 block `scales` | — (inference-only step kernel; no backward) |
 | `attention_prepare/frost/test_attention_prepare_decode_determinism.py` | `AttentionPrepareDecode` (the attention preparation decode step, 24 query and 4 key/value heads of width 256, tokens 1 .. 1024) | BF16 `q_out` and `gate_out`, the K and V rows of the paged cache | — (inference-only step kernel; no backward) |
 | `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, width 5120, rows 1 .. 1024) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
@@ -6526,6 +6526,25 @@ instead of comparing); the 21 records hold the input and output hashes of the co
 committed; `pytest <module> -m L0 -q -rs -n 0 -k "not performance_arms"` -> 417 passed, 1 skipped, and `-k performance_arms` -> 105
 passed.  With its CUDA 12.9 compiler flavor: the same determinism command -> 531 passed, and its 21 records hold the committed
 hashes too; the functional module was not run in that combination.
+
+The per-channel-row scale form (`scale_form="per_channel_row"`: one fp32 scale per weight row times one per activation row, the
+product formed first in fp32) adds five byte classes to the suite: `ProjectionGeometry(5120, 10240)` at `split_k` 2,
+`ProjectionGeometry(14336, 5120)` at `split_k` 1, `ProjectionGeometry(5120, 6144)` at `split_k` 2, `ProjectionGeometry(34816, 5120)` at
+`split_k` 4 and `ProjectionGeometry(5120, 17408)` at `split_k` 2 (case ids end in `-chanrow`; two of them share geometry and split with
+a per-tensor class and are other byte classes).  The table and the records above count the seven per-tensor classes.  With all
+twelve the suite collects 902 cases (901 on a device, 1 host-only): `test_replay` 384, `test_replay_on_a_fresh_entry_and_fresh_operands`
+36, `test_batch_invariance` 372, `test_inserting_or_removing_a_row_keeps_the_other_rows_bytes` 36,
+`test_duplicated_row_and_redrawn_neighbours` 12, `test_pick_arms_cover_other_ring_depths_at_every_class` 1, `test_pick_is_byte_neutral`
+12, `test_inputs_are_not_modified` 12, `test_thirty_two_to_thirty_three_rows_is_the_typed_decline` 1, `test_golden` 36 -- the five new
+classes are 375 of them (160, 15, 155, 15, 5, 0, 5, 5, 0 and 15).  In that form a row's scale is a function of the row's own bytes, so
+a row brings its scale wherever a cell places it (alone, in a batch, permuted, inserted); the fp64 reference takes the per-element
+scale product under the form's own bound (one more fp32 rounding than the per-tensor bound, stated for normal-range products); and
+the form ships the late tensor-memory release only, so `test_pick_is_byte_neutral` compares its arms with that one order and both
+weight tiles, without an early-release twin.  In `test_fp8_projection_decode.py` the arms cell holds 180 cases (15 arms per class)
+and the warm stress of the classes run as written 20.  Golden names: `fp8-projection-decode-n<OUT>-k<IN>-split<S>-tile<T>-chanrow`, 15
+files per runtime (5 classes x 3 token tiles).  NONE is recorded: no device run of the five classes exists yet, so on every runtime
+their 15 `test_golden` cases skip by default and fail under `CUDNN_DETERMINISM_GOLDENS` (a missing file), and the status page reads
+Unverified for the form.  The 21 + 9 committed files of the per-tensor classes are unchanged.
 
 ### Add + RMSNorm + quantize decode step: replay, batch invariance and goldens per numerical path and residual mode
 

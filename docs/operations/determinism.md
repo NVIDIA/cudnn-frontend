@@ -128,6 +128,7 @@ arbitrary user callbacks.
 | `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
+| `Fp8ProjectionDecode` with `scale_form="per_channel_row"` (the same projection with one scale per weight row and one per activation row) | fprop (inference step) | FP8 E4M3 in, one FP32 scale per weight row and one per activation row; BF16 out; FP32 accumulate | Unsupported | Unverified | Unverified |
 | `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `SwigluFp4Decode` (block-scaled FP4 gate / up product with SwiGLU for decode rows) | fprop (inference step) | FP4 E2M1 in / out with E4M3 block scales; FP32 accumulate; BF16 intermediate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `AttentionPrepareDecode` (attention preparation decode step) | fprop (inference step) | BF16 in and out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -719,7 +720,8 @@ for replay, batch-invariance, and stress-test results.
   fixed runtime, and a golden recorded on one runtime does not qualify
   another.
 - FP8 projection for decode rows (`Fp8ProjectionDecode`): no determinism
-  switch. The result bytes are a function of `(geometry, split_k)` on one
+  switch. The result bytes are a function of
+  `(geometry, split_k, scale_form)` on one
   runtime: the number of K slices is fixed when the entry is built (given, or
   a function of the geometry alone -- never of the row count or of the part),
   and every other knob, including the pick per row count and part and the
@@ -740,8 +742,19 @@ for replay, batch-invariance, and stress-test results.
   not been run. Goldens are committed for one cc 10.3 runtime (the first three
   classes) and for one cc 10.0 runtime (all seven); on any other runtime the
   status rests on the replay and batch-invariance cells and the golden
-  comparison is not covered. No backward entry point exists. SM90 and SM120
-  are declined by type.
+  comparison is not covered. The per-channel-row scale form
+  (`scale_form="per_channel_row"`: one fp32 scale per weight row times one per
+  activation row, the product formed first in fp32, then the sum times it) is
+  another numerics attribute fixed when the entry is built, and five more
+  classes: `ProjectionGeometry(5120, 10240)` at split 2,
+  `ProjectionGeometry(14336, 5120)` at split 1, `ProjectionGeometry(5120, 6144)`
+  at split 2, `ProjectionGeometry(34816, 5120)` at split 4 and
+  `ProjectionGeometry(5120, 17408)` at split 2. A row brings its own scale
+  wherever it is placed, so the batch-invariance statement is the same one.
+  The replay, batch-invariance and golden cells of these five classes are in
+  the suite and have not been run on a device: their status is Unverified on
+  every part, and no golden set is committed for them. No backward entry
+  point exists. SM90 and SM120 are declined by type.
 - Add + RMSNorm + quantize decode step (`AddNormQuantDecode`): no
   determinism switch and no numerics knob. A row's sum of squares is one
   fixed tree whose shape is a function of `hidden` alone (a fused chain over
