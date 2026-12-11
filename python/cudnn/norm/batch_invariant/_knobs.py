@@ -25,7 +25,9 @@ widened row in registers between its two passes (``x_regs``) or read it back
 from shared memory. A class with a residual add stages both addends and, when
 it reads the row back, reads the sum written over the staged X. A ``persistent`` placement launches the CTAs the device holds
 at once and walks the row groups; otherwise each CTA takes one row group and the
-hardware scheduler fills the SMs. The compiled kernel is the same either way.
+hardware scheduler fills the SMs. The compiled kernel is the same either way; a
+launch whose grid holds every row group at once compiles its placement apart
+(``one_wave``), which changes when a CTA loads its words of the scale, not the bits.
 
 ``L / C`` and ``T`` are multiples of 32 unless the row is one group of fewer
 lanes, so the partner of lane ``c * L / C + t + i * T`` at an offset ``< 32`` is
@@ -66,7 +68,8 @@ class Knobs:
     ``stages`` row-group buffers in shared memory carry a ``cp.async`` prefetch ``stages - 1`` row groups deep.
     ``x_regs`` keeps the widened row in registers between the reduction and the store pass; without it a staged
     placement reads the row back from shared memory for the store pass. ``persistent`` sizes the grid to the
-    resident CTAs; otherwise the grid has one CTA per row group.
+    resident CTAs; otherwise the grid has one CTA per row group. ``one_wave`` marks a launch whose grid holds every row
+    group at once, so that each CTA takes at most one; its kernel loads the scale after the rows (see ``kernel``).
     """
 
     threads_per_row: int
@@ -75,6 +78,7 @@ class Knobs:
     x_regs: bool = True
     persistent: bool = True
     cluster: int = 1
+    one_wave: bool = False
 
     @property
     def cta_threads(self) -> int:

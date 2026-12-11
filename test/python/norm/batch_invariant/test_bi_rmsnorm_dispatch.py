@@ -127,6 +127,25 @@ def test_classes_of_one_cta_keep_their_lanes():
 
 
 @pytest.mark.parametrize("residual", [False, True], ids=["rmsnorm", "add-rmsnorm"])
+@pytest.mark.parametrize("quantized", [False, True], ids=["y", "nvfp4"])
+def test_pdl_placements_are_reachable(residual, quantized):
+    """A plan of a graph with ``enable_pdl`` built for row-count overrides compiles the placements ``reachable`` lists
+    for its launches, so the list holds every one ``choose`` returns under PDL, which packs short rows differently: every
+    row count up to 2048, then every 13th up to beyond the most waves a rule tests."""
+    from cudnn.norm.batch_invariant import class_for
+    from cudnn.norm.batch_invariant._heuristic import PART_TABLE, choose, reachable
+    from cudnn.norm.batch_invariant._spec import QuantEpilogue
+
+    quant = QuantEpilogue("nvfp4", "e2m1", "gs", "fp32") if quantized else None
+    part = PART_TABLE["sm_100"]
+    for hidden in (64, 128, 256, 512, 4096):
+        cls = class_for(hidden, "bf16", residual, quant)
+        placements = reachable(cls, part, part.sm_count, pdl=True)
+        rows = [*range(1, 2048), *range(2048, 2**17, 13)]
+        assert {choose(cls, r, part, part.sm_count, pdl=True) for r in rows} <= placements, cls.name
+
+
+@pytest.mark.parametrize("residual", [False, True], ids=["rmsnorm", "add-rmsnorm"])
 @pytest.mark.parametrize("recipe", ["tensor", "nvfp4", "nvfp4_b32", "mx", "fp8_1x128"])
 def test_quantized_classes_reach_every_scheduled_placement(residual, recipe):
     """A plan built for row-count overrides compiles the placements ``reachable`` lists, so the list holds every one

@@ -195,3 +195,21 @@ def lg2_approx_ftz(a: Float32, *, loc=None, ip=None) -> Float32:
             asm_dialect=llvm.AsmDialect.AD_ATT,
         )
     )
+
+
+@dsl_user_op
+def rcp_rn(a: Float32, *, loc=None, ip=None) -> Float32:
+    """PTX ``rcp.rn.f32``: the correctly rounded reciprocal, no flush-to-zero, so the bits of ``div.rn(1, a)`` for every
+    ``a`` (both round the same real number; ``1/±0 = ±inf``, ``1/±inf = ±0``, a NaN stays NaN). Its fast path is shorter
+    than the general division's (no remainder correction), which matters on a latency-bound chain."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(a).ir_value(loc=loc, ip=ip)],
+            "rcp.rn.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )

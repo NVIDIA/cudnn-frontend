@@ -50,9 +50,15 @@ def qk_view(fused, first_head, heads, head_dim):
     return fused[:, first_head * head_dim : (first_head + heads) * head_dim].view(fused.shape[0], heads, head_dim)
 
 
+#: Rows past the end of a launch that :func:`assert_placements` gives every packed output, which must stay untouched: as
+#: many as a CTA of the most rows holds past the last row.
+GUARD_ROWS = 32
+
+
 def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, residual=False, quant=None, copy=None, both_layouts=False):
     """Each placement ``choose_placements(class)`` returns, among those the device launches, computes the class: at its
-    scheduled grid, and at grids of 1 and 7 CTAs (or clusters) that make each walk many row groups.
+    scheduled grid, and at grids of 1 and 7 CTAs (or clusters) that make each walk many row groups. Packed outputs
+    extend ``GUARD_ROWS`` rows past the launch's, which no store may reach.
 
     With ``heads`` above 1 the rows are ``heads`` per token of a fused projection, read and written through a token
     stride and a head stride; the rest of the output projection must stay untouched. With ``residual`` each row is the
@@ -102,15 +108,15 @@ def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, r
         sched, compiled = build_kernel(rows, hidden, tag, tag, tag, True, device.index, knobs, heads, **kw)
         for grid in (sched.grid, 1, 7):
             # Y fills the last ``heads`` heads of a wider output projection; its first two heads must stay untouched.
-            out = torch.full((tokens, (heads + 2) * hidden) if heads > 1 else (rows, hidden), float("nan"), dtype=dtype, device=device)
-            y = qk_view(out, 2, heads, hidden) if heads > 1 else out
+            out = torch.full((tokens, (heads + 2) * hidden) if heads > 1 else (rows + GUARD_ROWS, hidden), float("nan"), dtype=dtype, device=device)
+            y = qk_view(out, 2, heads, hidden) if heads > 1 else out[:rows]
             rstd = torch.full((rows, 1), float("nan"), dtype=torch.float32, device=device)
             strides = (x.stride(0), y.stride(0), x.stride(1), y.stride(1)) if heads > 1 else (hidden, hidden, 0, 0)
             added = {}
             if residual:
                 # The sum fills heads 1 ... heads of its own projection; its head 0 must stay untouched.
-                h_out = torch.full((tokens, (heads + 1) * hidden) if heads > 1 else (rows, hidden), float("nan"), dtype=dtype, device=device)
-                h = qk_view(h_out, 1, heads, hidden) if heads > 1 else h_out
+                h_out = torch.full((tokens, (heads + 1) * hidden) if heads > 1 else (rows + GUARD_ROWS, hidden), float("nan"), dtype=dtype, device=device)
+                h = qk_view(h_out, 1, heads, hidden) if heads > 1 else h_out[:rows]
                 (r_ld, r_hs), (h_ld, h_hs) = strides_of(r), strides_of(h)
                 added = dict(residual=r.data_ptr(), h=h.data_ptr(), r_ld=r_ld, h_ld=h_ld, r_hs=r_hs, h_hs=h_hs)
             compiled.execute(
@@ -136,6 +142,10 @@ def assert_placements(device, rows, hidden, dtype, choose_placements, heads=1, r
                 assert torch.isnan(out[:, : 2 * hidden].float()).all(), f"placement {knobs} wrote outside the rows of Y"
                 if residual:
                     assert torch.isnan(h_out[:, :hidden].float()).all(), f"placement {knobs} wrote outside the rows of the sum"
+            else:
+                assert torch.isnan(out[rows:].float()).all(), f"placement {knobs}, grid {grid} wrote Y past the last row"
+                if residual:
+                    assert torch.isnan(h_out[rows:].float()).all(), f"placement {knobs}, grid {grid} wrote the sum past the last row"
 
 
 def _assert_block_placements(device, rows, hidden, dtype, choose_placements, recipe, residual=False, copy=None, both_layouts=False):
@@ -177,18 +187,24 @@ def _assert_block_placements(device, rows, hidden, dtype, choose_placements, rec
     for knobs in placements:
         sched, compiled = build_kernel(rows, hidden, tag, tag, "fp32", True, device.index, knobs, **kw)
         for grid in (sched.grid, 1, 7):
-            q = torch.full((rows, hidden * quant.element_bits // 8), 0x5A, dtype=torch.uint8, device=device)
+            q_out = torch.full((rows + GUARD_ROWS, hidden * quant.element_bits // 8), 0x5A, dtype=torch.uint8, device=device)
+            q = q_out[:rows]
             sf = scale_buffer(rows, hidden, recipe, layout, device)
             rstd = torch.full((rows, 1), float("nan"), dtype=torch.float32, device=device)
             scale = gs.data_ptr() if quant.factor_op else 0
             added, got = {}, {}
+            guarded = {"Q": (q_out, 0x5A)}
             if residual:
-                h = torch.full((rows, hidden), float("nan"), dtype=dtype, device=device)
+                h_out = torch.full((rows + GUARD_ROWS, hidden), float("nan"), dtype=dtype, device=device)
+                h = h_out[:rows]
                 added, got = dict(residual=r.data_ptr(), h=h.data_ptr(), r_ld=hidden, h_ld=hidden), {"sum": h}
+                guarded["the sum"] = (h_out, None)
             y = 0
             if copy is not None:
-                got["y"] = torch.full((rows, hidden), float("nan"), dtype=copy, device=device)
+                y_out = torch.full((rows + GUARD_ROWS, hidden), float("nan"), dtype=copy, device=device)
+                got["y"] = y_out[:rows]
                 y = got["y"].data_ptr()
+                guarded["Y"] = (y_out, None)
             if both_layouts:
                 got["sf_linear"] = torch.full((sf_numel(rows, hidden, block, "linear"),), 0x5A, dtype=torch.uint8, device=device)
                 added["sf_linear"] = got["sf_linear"].data_ptr()
@@ -197,6 +213,10 @@ def _assert_block_placements(device, rows, hidden, dtype, choose_placements, rec
                 q=q.data_ptr(), q_ld=hidden, scale=scale, sf=sf.data_ptr(), **added,
             )  # fmt: skip
             assert_bitwise({"q": q, "sf": sf, "rstd": rstd, **got}, expected, f"{recipe} placement {knobs}, grid {grid}")
+            for name, (full, fill) in guarded.items():
+                past = full[rows:]
+                untouched = (past == fill).all() if fill is not None else torch.isnan(past.float()).all()
+                assert untouched, f"{recipe} placement {knobs}, grid {grid} wrote {name} past the last row"
 
 
 def cluster_placements(cls):

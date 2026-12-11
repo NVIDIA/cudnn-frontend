@@ -11,7 +11,12 @@ through shared memory and a wide one loads it directly. With a few waves
 persistent CTAs prefetch the next row groups with ``cp.async``. With many waves
 each CTA stages one row group and the hardware scheduler keeps the SMs full,
 which keeps more rows in flight than a persistent CTA's prefetch does, except
-for the widest rows, which keep persistent CTAs.
+for the widest rows, which keep persistent CTAs and read the row back from shared
+memory. Short rows of one granule per lane load directly beyond about a wave too,
+and a short launch of rows of many granules per lane places one row per CTA. Under
+programmatic dependent launch, short rows of about a wave pack into larger CTAs. A
+launch whose row groups the device holds at once marks its placement ``one_wave``:
+the grid is the same, and its kernel prepares for one row group per CTA.
 
 A row one CTA cannot hold spreads over a cluster of as many CTAs as the device
 clusters. A wide row does too while each SM takes few row groups, over more CTAs
@@ -22,9 +27,10 @@ A class with a residual add reads two rows per normalized row, so staging costs
 it twice the shared memory, and reading the row back costs a shared-memory store. A
 short launch keeps the summed row in registers between the two passes when each
 thread holds few elements; a launch of about one wave stages its rows even when
-it is wide; a persistent prefetch takes one row group fewer below ``DEEP_WAVES``;
-with ``RESIDUAL_DIRECT_WAVES`` or more persistent CTAs load two rows directly; and
-a wide row of a short launch spreads over a cluster from half the row bytes (see
+it is wide; from ``RESIDUAL_SPREAD_WAVES`` short rows spread their row groups; a
+persistent prefetch takes one row group fewer below ``DEEP_WAVES``; with
+``RESIDUAL_DIRECT_WAVES`` or more each CTA loads one row group directly; and a wide
+row of a short launch spreads over a cluster from half the row bytes (see
 :func:`_residual`).
 
 A quantized class writes codes instead of Y, so its store pass computes more per
@@ -50,7 +56,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Dict, Optional
 
-from ._knobs import CLUSTERS, MAX_CTA_THREADS, ROWS_PER_CTA, Knobs, stageable, staged_bytes, well_formed
+from ._knobs import CLUSTERS, MAX_CTA_THREADS, ROWS_PER_CTA, Knobs, knob_space, stageable, staged_bytes, well_formed
 from ._spec import CTA_LANES, ELEMENT_BYTES, SCALE_TABLE_ENTRIES, RmsNormClass
 
 
@@ -94,15 +100,18 @@ MANY_WAVES = 8
 WIDE_LAUNCH_ROWS = 1024
 #: Threads of a CTA that packs several rows of a class of at most 32 lanes.
 PACKED_CTA_THREADS = 128
+#: Under programmatic dependent launch, packed rows of about a wave go in CTAs of at least this many row bytes: a CTA
+#: holding fewer leaves the next grid's early CTAs competing with a grid of many small ones.
+PDL_PACKED_CTA_BYTES = 4096
 #: Waves of packed CTAs (see :func:`packed_waves`) between which short rows load directly; fewer stage their rows,
-#: more prefetch three row groups.
+#: more prefetch three row groups (rows of one granule per lane keep loading directly).
 SHORT_DIRECT_WAVES = (0.4, 2.0)
 #: Bytes of a row above which it takes the fewest threads that hold it and a prefetch as deep as shared memory allows.
 WIDE_ROW_BYTES = 16384
 #: Bytes of a row up to which many waves take one CTA per row group; wider rows keep persistent CTAs.
 PER_GROUP_ROW_BYTES = 28672
-#: Elements per thread up to which a row stays in registers between the two passes: in a persistent CTA of a wide
-#: row at many waves, and in the direct loads of a row narrower than ``NARROW_HIDDEN``.
+#: Elements per thread up to which a row stays in registers between the two passes: in the direct loads of a row
+#: narrower than ``NARROW_HIDDEN``, and in a residual class's short launch.
 HELD_ELEMENTS = 40
 #: Bytes such a persistent CTA prefetches ahead of the row group it reduces, at most, but at least one row.
 PREFETCH_BYTES = 65536
@@ -125,8 +134,17 @@ RESIDUAL_HELD_WAVES = 0.25
 #: each row over a cluster of CTAs of ``FEW_ROW_THREADS`` threads, holding the row in registers.
 RESIDUAL_CLUSTER_ROW_BYTES = 16384
 RESIDUAL_CLUSTER_ROWS_PER_SM = 1 / 2
-#: Waves of a residual class from which persistent CTAs of two rows load them directly.
+#: Waves of a residual class from which each CTA, of ``PACKED_CTA_THREADS`` threads, takes one row group of the grid
+#: and loads it directly.
 RESIDUAL_DIRECT_WAVES = 16
+#: Waves from which a residual class of at most 32 lanes spreads its row groups: one row per CTA over a grid of every
+#: row group where each lane folds more than ``SPREAD_GRANULES`` granules, persistent CTAs of ``SPREAD_ROWS`` rows
+#: otherwise.
+RESIDUAL_SPREAD_WAVES = 5
+SPREAD_ROWS = 16
+#: Granules per lane above which a short launch of a class of at most 32 lanes places one row per CTA, spread over the
+#: SMs, where it would pack rows (see :func:`choose`), and a residual class spreads its rows (``RESIDUAL_SPREAD_WAVES``).
+SPREAD_GRANULES = 2
 
 
 def shared_bytes(knobs: Knobs, cls: RmsNormClass) -> int:
@@ -165,6 +183,18 @@ def packed(cls: RmsNormClass) -> Knobs:
     return Knobs(cls.lanes, max(least, min(ROWS_PER_CTA[-1], PACKED_CTA_THREADS // cls.lanes)), 0)
 
 
+def _pdl_packed(cls: RmsNormClass, knobs: Knobs) -> Knobs:
+    """``knobs`` of :func:`packed` with its rows doubled until a CTA holds ``PDL_PACKED_CTA_BYTES`` row bytes, up to
+    ``ROWS_PER_CTA[-1]`` rows, among well-formed placements."""
+    row_bytes = cls.hidden * ELEMENT_BYTES[cls.in_dtype]
+    while knobs.rows_per_cta * row_bytes < PDL_PACKED_CTA_BYTES and knobs.rows_per_cta < ROWS_PER_CTA[-1]:
+        wider = replace(knobs, rows_per_cta=knobs.rows_per_cta * 2)
+        if not well_formed(wider, cls):
+            break
+        knobs = wider
+    return knobs
+
+
 def packed_waves(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> float:
     """Row groups each resident CTA of :func:`packed` walks."""
     knobs = packed(cls)
@@ -183,17 +213,6 @@ def _row_threads(cls: RmsNormClass, rows_per_cta: int, stages: int, persistent: 
     while t < cls.lanes and not well_formed(_placed(cls, Knobs(t, rows_per_cta, stages, False, persistent)), cls):
         t *= 2
     return t
-
-
-def _held_threads(cls: RmsNormClass, stages: int) -> Optional[int]:
-    """The fewest threads per row, from ``ROW_THREADS``, that keep at most ``HELD_ELEMENTS`` elements each, or None."""
-    t = min(cls.lanes, ROW_THREADS)
-    while t <= cls.lanes:
-        knobs = Knobs(t, 1, stages)
-        if well_formed(knobs, cls) and knobs.elements_per_thread(cls) <= HELD_ELEMENTS:
-            return t
-        t *= 2
-    return None
 
 
 def _narrow(cls: RmsNormClass) -> bool:
@@ -231,8 +250,12 @@ def _residual(cls: RmsNormClass, rows: int, part: Part, sm_count: int, knobs: Op
       most ``HELD_ELEMENTS`` elements.
     - A row of at least ``NARROW_HIDDEN`` elements in a launch of about one wave stages two row groups instead of
       loading directly.
+    - From ``RESIDUAL_SPREAD_WAVES``, a class of at most 32 lanes stages two row groups: one row per CTA in a grid of
+      every row group where each lane folds more than ``SPREAD_GRANULES`` granules, else persistent CTAs of
+      ``SPREAD_ROWS`` rows.
     - A persistent prefetch of three row groups takes two.
-    - From ``RESIDUAL_DIRECT_WAVES``, persistent CTAs of two rows load them directly and keep them in registers.
+    - From ``RESIDUAL_DIRECT_WAVES``, CTAs of ``PACKED_CTA_THREADS`` threads, each one row group of the grid, load their
+      rows directly and keep them in registers.
     """
     if knobs is None or knobs.cluster > 1:
         return knobs
@@ -251,12 +274,19 @@ def _residual(cls: RmsNormClass, rows: int, part: Part, sm_count: int, knobs: Op
         staged = _staged(cls, Knobs(cls.lanes, max(1, 32 // cls.lanes), 2, x_regs=False))
         if staged is not None:
             return staged
+    if cls.lanes <= 32 and w >= RESIDUAL_SPREAD_WAVES:
+        if cls.granules_per_lane > SPREAD_GRANULES:
+            spread = _staged(cls, Knobs(cls.lanes, max(1, 32 // cls.lanes), 2, persistent=False))
+        else:
+            spread = _staged(cls, Knobs(cls.lanes, SPREAD_ROWS, 2))
+        if spread is not None:
+            return spread
     if knobs.persistent and knobs.stages == 3:
         shallower = _staged(cls, replace(knobs, stages=2))
         if shallower is not None:
             return shallower
     if w >= RESIDUAL_DIRECT_WAVES:
-        direct = Knobs(cls.lanes, 2 * max(1, 32 // cls.lanes), 0)
+        direct = Knobs(cls.lanes, max(1, PACKED_CTA_THREADS // cls.lanes), 0, persistent=False)
         if well_formed(direct, cls):
             return direct
     return knobs
@@ -329,10 +359,11 @@ def _float_scaled(cls: RmsNormClass, knobs: Optional[Knobs]) -> Optional[Knobs]:
     return halved if well_formed(halved, cls) else knobs
 
 
-def choose(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> Knobs:
+def choose(cls: RmsNormClass, rows: int, part: Part, sm_count: int, pdl: bool = False) -> Knobs:
     """The placement for ``rows`` rows of ``cls``: rows per CTA, staging depth and grid by the class width and by
     waves; a residual class then adjusts it (:func:`_residual`), a quantized class after that (:func:`_quantized`), and
-    one with FP32 block scales last (:func:`_float_scaled`)."""
+    one with FP32 block scales last (:func:`_float_scaled`). ``pdl`` (the launch uses programmatic dependent launch)
+    packs short rows of about a wave into larger CTAs (``PDL_PACKED_CTA_BYTES``)."""
     w = waves(cls, rows, part, sm_count)
     row_bytes = cls.hidden * ELEMENT_BYTES[cls.in_dtype]
     least = max(1, 32 // cls.lanes)  # rows that fill a warp
@@ -344,30 +375,27 @@ def choose(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> Knobs:
         direct = base(cls)
     elif cls.lanes <= 32:
         # Short rows, packed: about a wave of CTAs loads directly; a smaller launch stages its rows, and CTAs that
-        # walk more row groups prefetch row groups ahead.
+        # walk more row groups prefetch row groups ahead, unless each lane holds one granule: such a row is one load per
+        # thread, which persistent CTAs keep in flight across row groups without staging them.
         direct = packed(cls)
         p = packed_waves(cls, rows, part, sm_count)
-        if SHORT_DIRECT_WAVES[0] <= p <= SHORT_DIRECT_WAVES[1]:
-            knobs = direct
+        if SHORT_DIRECT_WAVES[0] <= p <= SHORT_DIRECT_WAVES[1] or (p > SHORT_DIRECT_WAVES[1] and cls.granules_per_lane == 1):
+            knobs = _pdl_packed(cls, direct) if pdl else direct
         elif p < SHORT_DIRECT_WAVES[0]:
-            knobs = _staged(cls, replace(direct, stages=2))
+            # A row of many granules per lane is long work for its few threads: a short launch spreads one row per CTA.
+            spread = replace(direct, rows_per_cta=max(1, 32 // cls.lanes)) if cls.granules_per_lane > SPREAD_GRANULES else direct
+            knobs = _staged(cls, replace(spread, stages=2))
         else:
             knobs = _prefetching(cls, replace(direct, stages=3))
     elif row_bytes > WIDE_ROW_BYTES and (w < MANY_WAVES or row_bytes > PER_GROUP_ROW_BYTES):
-        # Wide rows. Below many waves: the fewest threads that hold a row, the row read back from shared memory for
-        # the store pass. At many waves: a prefetch of at most PREFETCH_BYTES, and the row kept in registers by as
-        # few threads as keep at most HELD_ELEMENTS each (read back from shared memory if none do).
+        # Wide rows: the fewest threads that hold a row, the row read back from shared memory for the store pass, so
+        # that the registers stay free for more CTAs; at many waves a prefetch of at most PREFETCH_BYTES.
         if w < MANY_WAVES:
             stages = 2 if w <= ONE_ROW_WAVES else 3
-            held = None
         else:
             stages = 1 + max(1, PREFETCH_BYTES // row_bytes)
-            held = _held_threads(cls, stages)
         staged = _staged if w <= ONE_ROW_WAVES else _prefetching
-        if held is not None:
-            knobs = staged(cls, Knobs(held, 1, stages))
-        else:
-            knobs = staged(cls, Knobs(_row_threads(cls, 1, stages, True), 1, stages, x_regs=False))
+        knobs = staged(cls, Knobs(_row_threads(cls, 1, stages, True), 1, stages, x_regs=False))
     elif w <= ONE_ROW_WAVES:
         # About one row per CTA: staging shortens a small launch's load path, but costs a wide one.
         knobs = direct if rows >= WIDE_LAUNCH_ROWS else _staged(cls, Knobs(cls.lanes, least, 2, x_regs=False))
@@ -395,7 +423,16 @@ def choose(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> Knobs:
         if cls.quant.float_scales:
             knobs = _float_scaled(cls, knobs)
     # A rule may not fit a class it was not measured on (shared memory of a long row); fall back to direct loads.
-    return knobs if knobs is not None else direct
+    return _one_pass(cls, rows, part, sm_count, knobs if knobs is not None else direct)
+
+
+def _one_pass(cls: RmsNormClass, rows: int, part: Part, sm_count: int, knobs: Knobs) -> Knobs:
+    """``knobs``, marked ``one_wave`` where the device holds every row group of the launch at once (the grid is the
+    same either way), so that its kernel prepares for one row group per CTA (see ``kernel``)."""
+    capacity = resident_ctas(knobs, cls, part) * sm_count // knobs.cluster
+    if -(-rows // knobs.rows_per_cta) <= capacity:
+        return replace(knobs, one_wave=True)
+    return knobs
 
 
 def may_cluster(cls: RmsNormClass) -> bool:
@@ -440,12 +477,13 @@ def _clustered(cls: RmsNormClass, rows: int, cluster: int, part: Part, sm_count:
     return knobs
 
 
-def reachable(cls: RmsNormClass, part: Part, sm_count: int) -> frozenset:
+def reachable(cls: RmsNormClass, part: Part, sm_count: int, pdl: bool = False) -> frozenset:
     """Every placement :func:`choose` returns for some row count of ``cls``.
 
     ``choose`` depends on the row count only through the waves thresholds (of :func:`waves`, and of
     :func:`packed_waves` for short rows), ``WIDE_LAUNCH_ROWS``, the row groups per SM of ``CLUSTER_ROWS_PER_SM`` and
-    ``RESIDUAL_CLUSTER_ROWS_PER_SM`` and the clusters of each size the device holds at once, so its answer is constant between consecutive breakpoints;
+    ``RESIDUAL_CLUSTER_ROWS_PER_SM``, the clusters of each size the device holds at once and the row count each
+    placement's persistent grid holds at once (:func:`_one_pass`), so its answer is constant between consecutive breakpoints;
     evaluating it on both sides of each breakpoint covers every answer.
     """
     knobs = base(cls)
@@ -459,8 +497,11 @@ def reachable(cls: RmsNormClass, part: Part, sm_count: int) -> frozenset:
     if cls.lanes <= 32:
         knobs = packed(cls)
         bounds += [(w, resident_ctas(knobs, cls, part) * knobs.rows_per_cta * sm_count) for w in SHORT_DIRECT_WAVES]
+    # Where a placement's persistent grid stops holding every row group (see _one_pass).
+    for knobs in knob_space(cls):
+        bounds.append((knobs.rows_per_cta, resident_ctas(knobs, cls, part) * sm_count // knobs.cluster))
     edges = {1, WIDE_LAUNCH_ROWS, 2**31 - 1}
     for w, rows_per_wave in bounds:
         edge = int(w * rows_per_wave)
         edges.update((edge, edge + 1))
-    return frozenset(choose(cls, rows, part, sm_count) for rows in edges if 1 <= rows < 2**31)
+    return frozenset(choose(cls, rows, part, sm_count, pdl) for rows in edges if 1 <= rows < 2**31)

@@ -85,15 +85,16 @@ def grid_for(knobs: Knobs, cls: RmsNormClass, rows: int, part: Part, sm_count: i
     return max(1, min(groups, resident_ctas(knobs, cls, part) * sm_count // knobs.cluster))
 
 
-def schedule_for(cls: RmsNormClass, rows: int, part: Part, sm_count: int, knobs: Optional[Knobs] = None) -> Schedule:
-    """The schedule of ``rows`` rows of ``cls`` on the ``part`` and SM count :func:`part_for` gives.
+def schedule_for(cls: RmsNormClass, rows: int, part: Part, sm_count: int, knobs: Optional[Knobs] = None, pdl: bool = False) -> Schedule:
+    """The schedule of ``rows`` rows of ``cls`` on the ``part`` and SM count :func:`part_for` gives, for a launch with
+    programmatic dependent launch when ``pdl``.
 
     ``knobs`` pins a placement; any well-formed one gives the same bits.
     """
     if rows <= 0 or rows >= 2**31:
         raise NotImplementedError("batch_invariant_rmsnorm requires a positive int32 row count")
     if knobs is None:
-        knobs = _pick(cls, rows, part, sm_count)
+        knobs = _pick(cls, rows, part, sm_count, pdl)
     elif not well_formed(knobs, cls) or knobs.cluster > part.max_cluster:
         raise NotImplementedError(f"batch_invariant_rmsnorm: {knobs} is not a placement of {cls.name} on this device")
     return Schedule(cls, knobs, grid_for(knobs, cls, rows, part, sm_count))
@@ -108,21 +109,22 @@ def select_schedule(
     residual: bool = False,
     quant: Optional[QuantEpilogue] = None,
     fp32_sum: bool = False,
+    pdl: bool = False,
 ) -> Schedule:
     """The schedule of one launch shape on ``device``; ``residual`` normalizes the sum of two rows (unrounded with
-    ``fp32_sum``), and ``quant`` encodes Y.
+    ``fp32_sum``), ``quant`` encodes Y, and ``pdl`` launches with programmatic dependent launch.
 
     ``knobs`` pins a placement; any well-formed one gives the same bits.
     """
     if rows <= 0 or rows >= 2**31:
         raise NotImplementedError("batch_invariant_rmsnorm requires a positive int32 row count")
     cls = class_for(hidden, in_dtype, residual, quant, fp32_sum)
-    return schedule_for(cls, rows, *part_for(device, cls, knobs), knobs)
+    return schedule_for(cls, rows, *part_for(device, cls, knobs), knobs, pdl)
 
 
 @lru_cache(maxsize=4096)
-def _pick(cls: RmsNormClass, rows: int, part: Part, sm_count: int) -> Knobs:
-    knobs = choose(cls, rows, part, sm_count)
+def _pick(cls: RmsNormClass, rows: int, part: Part, sm_count: int, pdl: bool = False) -> Knobs:
+    knobs = choose(cls, rows, part, sm_count, pdl)
     if not well_formed(knobs, cls):
         raise NotImplementedError(f"batch_invariant_rmsnorm has no placement of {cls.name} for {rows} rows")
     if knobs.cluster > part.max_cluster:
