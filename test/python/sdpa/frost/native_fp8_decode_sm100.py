@@ -34,11 +34,20 @@ def _observe_loader(monkeypatch):
     return loaded
 
 
-def _assert_decode(mod, *, envelope=False, cols=8):
+def _assert_decode(mod, *, envelope=False, cols=8, n_q=16):
     expected = "sm100/d128_fp8_swap_ab/kernel.py" if envelope else "sm100/d128_fp8_swap_ab/kernel.py"
     assert mod.__file__.endswith(expected)
     assert mod.FROST_SOURCE_DIGEST
-    assert (mod.TILE_K, mod.TILE_O, mod.N_Q, mod.COLS, mod.STAGES) == (128, 128, 16, cols, 5)
+    assert (mod.TILE_K, mod.TILE_O, mod.N_Q, mod.COLS, mod.STAGES) == (128, 128, n_q, cols, 5)
+
+
+def _d64_auto_tile(sq, group):
+    """(MMA columns, live columns per sixteen-column group) of the automatic paged D64 swap-AB route, or None for multi-Q:
+    up to 32 packed rows of a group dividing sixteen on cc 10.0, up to 8 elsewhere."""
+    rows = sq * group
+    if torch.cuda.get_device_capability() == (10, 0) and 8 % group == 0 and rows <= 32:
+        return (32, 16) if rows > 16 else (16, 16) if rows > 8 else (16, 8)
+    return (16, 8) if rows <= 8 else None
 
 
 def _live_columns(sq, group, d):
@@ -254,14 +263,19 @@ def test_native_fp8_decode_features(feature, monkeypatch):
         explicit_swap_ab=1 if d <= 64 else None,
         **kwargs,
     )
-    _assert_decode(loaded[-1], envelope=d != dv or d not in (64, 128))
+    n_q, cols = (_d64_auto_tile(sq, group) or (16, 8)) if feature.startswith("d64_mtp") else (16, 8)
+    _assert_decode(loaded[-1], envelope=d != dv or d not in (64, 128), n_q=n_q, cols=cols)
 
 
 @pytest.mark.parametrize("split", [1, 4])
-@pytest.mark.parametrize("sq,group", [(1, 8), (2, 4)])
+@pytest.mark.parametrize("sq,group", [(1, 8), (2, 4), (2, 8), (3, 4), (4, 8)])
 def test_d64_paged_decode_takes_swap_ab_with_sink_and_window(sq, group, split, monkeypatch):
-    """Paged D64 decode with every live row in one eight-column unit takes the swap-AB tile without a swap-AB request,
-    on cc 10.0 and cc 10.3, with a sink and a window together (the split walks the window-clipped range)."""
+    """Paged D64 decode with every live row in one swap-AB unit takes the swap-AB tile without a swap-AB request, with a sink
+    and a window together (the split walks the window-clipped range): up to 8 packed rows on cc 10.0 and cc 10.3, up to 32
+    on cc 10.0 (sixteen live columns per group, two groups past 16 rows)."""
+    tile = _d64_auto_tile(sq, group)
+    if tile is None:
+        pytest.skip("more than eight packed rows run multi-Q on this part")
     loaded = _observe_loader(monkeypatch)
     paged._run_graph_fp8(
         3,
@@ -283,7 +297,7 @@ def test_d64_paged_decode_takes_swap_ab_with_sink_and_window(sq, group, split, m
         explicit_split=split,
         explicit_cga=1,
     )
-    _assert_decode(loaded[-1])
+    _assert_decode(loaded[-1], n_q=tile[0], cols=tile[1])
 
 
 @pytest.mark.parametrize("sq,group,cga,d", [(1, 32, 1, 128), (17, 1, 1, 128), (3, 8, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64)])
@@ -316,12 +330,14 @@ def test_d64_swap_ab_public_choice(swap_ab, monkeypatch):
         return_case=True,
         override=True,
     )
-    expected = "d128_fp8_swap_ab/kernel.py" if swap_ab == 1 else "d128_fp8_multi_q/kernel.py"
+    # Four tokens of G8: an explicit request runs two sixteen-column units; the automatic cc 10.0 route one 32-column unit.
+    tile = 16 if swap_ab == 1 else (_d64_auto_tile(4, 8) or (128,))[0] if swap_ab is None else 128
+    expected = "d128_fp8_multi_q/kernel.py" if tile == 128 else "d128_fp8_swap_ab/kernel.py"
     assert loaded[-1].__file__.endswith("sm100/" + expected)
     engine_id, public = graph.get_engine_and_knobs_at_index(graph._plan_index)
-    assert engine_id == (20529 if swap_ab == 1 else 20527)
+    assert engine_id == (20527 if tile == 128 else 20529)
     assert cudnn.knob_type.SWAP_AB not in public
-    assert public[cudnn.knob_type.TILE_M] == (16 if swap_ab == 1 else 128)
+    assert public[cudnn.knob_type.TILE_M] == tile
     assert SdpaFwdKnobs.from_public(public).to_public() == public
 
 
