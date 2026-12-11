@@ -501,12 +501,13 @@ def _compile_varlen_geometry(
     cu_total_bwd_m_blocks: torch.Tensor | None,
     cu_total_bwd_n_blocks: torch.Tensor | None,
     metadata_invalid: torch.Tensor,
+    bwd_qhead_per_kvhead: int = 1,
 ):
     """Compile architecture-neutral Varlen block-prefix materialization."""
 
     build_backward = cu_total_bwd_m_blocks is not None
     key = (
-        "arbitrary_plan_varlen_geometry_v1",
+        "arbitrary_plan_varlen_geometry_v2",
         arch,
         fwd_tile_m,
         fwd_tile_n,
@@ -514,6 +515,7 @@ def _compile_varlen_geometry(
         build_backward,
         bwd_tile_m,
         bwd_tile_n,
+        bwd_qhead_per_kvhead,
     )
     if key not in _VARLEN_GEOMETRY_COMPILE_CACHE:
         kernel = VarlenGeometry(
@@ -523,6 +525,7 @@ def _compile_varlen_geometry(
             build_backward=build_backward,
             bwd_tile_m=bwd_tile_m,
             bwd_tile_n=bwd_tile_n,
+            bwd_qhead_per_kvhead=bwd_qhead_per_kvhead,
         )
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         started_at = time.perf_counter()
@@ -1190,6 +1193,7 @@ def _build_packed_mask_plan(
             hmask=metadata["hmask"],
             pack_gqa=pack_gqa,
         )
+        sm90_bwd_pack_gqa_req = False if (pack_gqa is True and q.shape[-1] > 64 and (q.shape[-2] // k.shape[-2]) > 64) else pack_gqa
         bwd_config = (
             resolve_sm90_bwd_consumer_config(
                 arch=arch,
@@ -1200,6 +1204,8 @@ def _build_packed_mask_plan(
                 num_kv_heads=k.shape[-2],
                 is_varlen=metadata["is_varlen"],
                 deterministic=_deterministic_bwd,
+                hmask=metadata["hmask"],
+                pack_gqa=sm90_bwd_pack_gqa_req,
             )
             if build_backward
             else None
@@ -1297,6 +1303,8 @@ def _build_packed_mask_plan(
                     num_q_heads=q.shape[-2],
                     num_kv_heads=k.shape[-2],
                     is_varlen=metadata["is_varlen"],
+                    hmask=metadata["hmask"],
+                    pack_gqa=pack_gqa,
                 )
                 if build_backward
                 else None
@@ -1312,7 +1320,8 @@ def _build_packed_mask_plan(
     fwd_upper_total_m_blocks = metadata["batch_size"] * fwd_max_m_blocks
     fwd_num_words = max(1, math.ceil(fwd_max_n_blocks / 32))
 
-    bwd_max_m_blocks = math.ceil(metadata["max_seqlen_q"] / bwd_config.sparse_tile_m) if bwd_config is not None else 0
+    bwd_qratio = bwd_config.qhead_per_kvhead if (bwd_config is not None and getattr(bwd_config, "pack_gqa", False)) else 1
+    bwd_max_m_blocks = math.ceil(metadata["max_seqlen_q"] * bwd_qratio / bwd_config.sparse_tile_m) if bwd_config is not None else 0
     bwd_sparse_tile_n = (
         bwd_config.sparse_tile_n
         if isinstance(
@@ -1363,7 +1372,7 @@ def _build_packed_mask_plan(
                 assert cu_total_bwd_m_blocks is not None
                 assert cu_total_bwd_n_blocks is not None
                 bwd_m_counts = torch.div(
-                    q_lengths + bwd_config.sparse_tile_m - 1,
+                    q_lengths * bwd_qratio + bwd_config.sparse_tile_m - 1,
                     bwd_config.sparse_tile_m,
                     rounding_mode="floor",
                 ).to(torch.int32)
@@ -1401,6 +1410,7 @@ def _build_packed_mask_plan(
                 cu_total_bwd_m_blocks=cu_total_bwd_m_blocks,
                 cu_total_bwd_n_blocks=cu_total_bwd_n_blocks,
                 metadata_invalid=metadata_invalid,
+                bwd_qhead_per_kvhead=bwd_qratio,
             )
             varlen_geometry(
                 cu_seqlens_q,
@@ -2259,7 +2269,7 @@ def _build_packed_mask_plan(
             mask_block_offset=bwd_partial_offsets,
             full_block_offset=bwd_full_offsets,
             mask_block_masks=bwd_partial_masks,
-            pack_gqa=None,
+            pack_gqa=bool(getattr(bwd_config, "pack_gqa", False)),
             bwd_tensors=None,
             plan_signature=_consumer_plan_signature(bwd_config),
             topology_tensors=ArbitraryTopologyTensors(

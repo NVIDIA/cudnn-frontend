@@ -24,6 +24,7 @@ from cudnn.flex_attention._compat import layout_utils
 from cudnn.flex_attention._compat import sm90_utils
 
 from cudnn.flex_attention.kernels.common import device_utils as utils
+from cudnn.flex_attention.kernels.common.pack_gqa import fold_gqa_tokens
 from cudnn.flex_attention.runtime.dsl_utils import assume_tensor_aligned
 from cudnn.flex_attention.kernels.common.seqlen_info import SeqlenInfoQK
 import cutlass.cute.nvgpu.tcgen05 as tcgen05
@@ -49,6 +50,7 @@ class FlexAttentionBackwardPostprocess:
         accum_row_major: bool = False,
         use_2cta_instrs: bool = False,
         cluster_size: int = 1,  # for varlen offsets
+        pack_gqa_group: int = 1,
     ):
         """
         :param head_dim: head dimension
@@ -56,6 +58,8 @@ class FlexAttentionBackwardPostprocess:
         :param tile_m: m block size
         :type tile_m: int
         """
+        if pack_gqa_group < 1 or tile_m % pack_gqa_group != 0:
+            raise ValueError(f"pack_gqa_group ({pack_gqa_group}) must be positive and divide tile_m ({tile_m})")
         self.dtype = dtype
         self.tile_m = tile_m
         assert arch in (90, 100, 103), "Only SM90, SM100, and SM103 are supported"
@@ -67,6 +71,7 @@ class FlexAttentionBackwardPostprocess:
         self.accum_row_major = accum_row_major
         self.use_2cta_instrs = use_2cta_instrs and arch in (100, 103) and head_dim != 64
         self.cluster_size = cluster_size
+        self.pack_gqa_group = pack_gqa_group
 
     def _get_tiled_mma(self):
         if const_expr(self.arch == 90):
@@ -177,6 +182,8 @@ class FlexAttentionBackwardPostprocess:
                 raise TypeError("dQaccum tensor must be Float32")
 
         mdQaccum, mdQ = [assume_tensor_aligned(t) for t in (mdQaccum, mdQ)]
+        if const_expr(self.pack_gqa_group > 1):
+            mdQ = fold_gqa_tokens(mdQ, self.pack_gqa_group, mCuSeqlensQ is not None)
 
         self.tiled_mma = self._get_tiled_mma()
         self._setup_attributes()
@@ -195,7 +202,7 @@ class FlexAttentionBackwardPostprocess:
             TileScheduler = SingleTileScheduler
             num_head = mdQ.shape[2]
             num_batch = mdQ.shape[0]
-            num_block = cute.ceil_div(mdQ.shape[1], self.tile_m)
+            num_block = cute.ceil_div(cute.size(mdQ.shape[1]), self.tile_m)
 
         tile_sched_args = TileSchedulerArguments(
             num_block=num_block,
@@ -204,7 +211,7 @@ class FlexAttentionBackwardPostprocess:
             seqlen_k=0,
             headdim=mdQ.shape[2],
             headdim_v=0,
-            total_q=mdQ.shape[0],
+            total_q=cute.size(mdQ.shape[0]),
             tile_shape_mn=(self.tile_m, 1),
             mCuSeqlensQ=mCuSeqlensQ,
         )
@@ -266,7 +273,7 @@ class FlexAttentionBackwardPostprocess:
         if work_tile.is_valid_tile:
             seqlen = SeqlenInfoQK.create(
                 batch_idx,
-                mdQ.shape[1],
+                cute.size(mdQ.shape[1]),
                 0,
                 mCuSeqlensQ=mCuSeqlensQ,
                 mCuSeqlensK=None,
@@ -277,7 +284,10 @@ class FlexAttentionBackwardPostprocess:
                 mdQaccum_cur = mdQaccum[batch_idx, head_idx, None]
                 head_dim = mdQ.shape[3]
             else:
-                mdQ_cur = cute.domain_offset((seqlen.offset_q, 0), mdQ[None, head_idx, None])
+                if const_expr(self.pack_gqa_group > 1):
+                    mdQ_cur = cute.domain_offset(((0, seqlen.offset_q // self.pack_gqa_group), 0), mdQ[None, head_idx, None])
+                else:
+                    mdQ_cur = cute.domain_offset((seqlen.offset_q, 0), mdQ[None, head_idx, None])
                 mdQaccum_cur = cute.domain_offset(
                     (seqlen.padded_offset_q * self.tile_hdim,),
                     mdQaccum[head_idx, None],
@@ -351,7 +361,7 @@ class FlexAttentionBackwardPostprocess:
 
             seqlen = SeqlenInfoQK.create(
                 batch_idx,
-                mdQ.shape[1],
+                cute.size(mdQ.shape[1]),
                 0,
                 mCuSeqlensQ=mCuSeqlensQ,
                 mCuSeqlensK=None,
@@ -363,7 +373,10 @@ class FlexAttentionBackwardPostprocess:
                 head_dim = mdQ.shape[3]
             else:
                 padded_offset_q = seqlen.padded_offset_q
-                mdQ_cur = cute.domain_offset((seqlen.offset_q, 0), mdQ[None, head_idx, None])
+                if const_expr(self.pack_gqa_group > 1):
+                    mdQ_cur = cute.domain_offset(((0, seqlen.offset_q // self.pack_gqa_group), 0), mdQ[None, head_idx, None])
+                else:
+                    mdQ_cur = cute.domain_offset((seqlen.offset_q, 0), mdQ[None, head_idx, None])
                 mdQaccum_cur = cute.domain_offset((padded_offset_q * self.tile_hdim,), mdQaccum[head_idx, None])
                 head_dim = mdQ.shape[2]
 

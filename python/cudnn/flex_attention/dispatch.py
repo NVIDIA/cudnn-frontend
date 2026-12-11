@@ -832,11 +832,13 @@ def _symbolic_fake_strides(rank: int, divisibility: int):
     return tuple(cute.sym_int64(divisibility=divisibility) for _ in range(rank - 1)) + (1,)
 
 
-def _make_fake_bwd_aux_tensors(dtype, is_varlen: bool):
+def _make_fake_bwd_aux_tensors(dtype, is_varlen: bool, pack_gqa_group: int = 1):
     sym = cute.sym_int
     divisibility = 128 // dtype.width
     batch, seqlen_q = sym(), sym()
-    num_q_heads, head_dim, head_dim_v = sym(), sym(), sym()
+    num_q_heads = sym(divisibility=pack_gqa_group) if pack_gqa_group > 1 else sym()
+    num_bwd_heads = sym() if pack_gqa_group > 1 else num_q_heads
+    head_dim, head_dim_v = sym(), sym()
     total_q = sym()
     q_rounded = sym()
     q_d_rounded = sym()
@@ -855,14 +857,14 @@ def _make_fake_bwd_aux_tensors(dtype, is_varlen: bool):
     )
     if is_varlen:
         lse_shape = (num_q_heads, total_q)
-        lse_log2_shape = (num_q_heads, q_rounded)
-        dpsum_shape = (num_q_heads, q_rounded)
-        dq_accum_shape = (num_q_heads, q_d_rounded)
+        lse_log2_shape = (num_bwd_heads, q_rounded)
+        dpsum_shape = (num_bwd_heads, q_rounded)
+        dq_accum_shape = (num_bwd_heads, q_d_rounded)
     else:
         lse_shape = (batch, num_q_heads, seqlen_q)
-        lse_log2_shape = (batch, num_q_heads, q_rounded)
-        dpsum_shape = (batch, num_q_heads, q_rounded)
-        dq_accum_shape = (batch, num_q_heads, q_d_rounded)
+        lse_log2_shape = (batch, num_bwd_heads, q_rounded)
+        dpsum_shape = (batch, num_bwd_heads, q_rounded)
+        dq_accum_shape = (batch, num_bwd_heads, q_d_rounded)
     lse, lse_log2, dpsum, dq_accum = (
         cute.runtime.make_fake_tensor(
             Float32,
@@ -889,8 +891,9 @@ def _compile_bwd_preprocess(
     has_dlse,
     has_dq_accum,
     use_padded_offsets,
+    pack_gqa_group=1,
 ):
-    out, dout, _, lse, lse_log2, dpsum, dq_accum = _make_fake_bwd_aux_tensors(dtype, is_varlen)
+    out, dout, _, lse, lse_log2, dpsum, dq_accum = _make_fake_bwd_aux_tensors(dtype, is_varlen, pack_gqa_group=pack_gqa_group)
     cu_q = cute.runtime.make_fake_tensor(Int32, (cute.sym_int(),), stride=(1,), assumed_align=4) if is_varlen else None
     dlse = cute.runtime.make_fake_tensor(Float32, lse.shape, stride=_symbolic_fake_strides(len(lse.shape), 1), assumed_align=4) if has_dlse else None
     kernel = FlexAttentionBackwardPreprocess(
@@ -899,6 +902,7 @@ def _compile_bwd_preprocess(
         head_dim_v,
         tile_m,
         use_padded_offsets=use_padded_offsets,
+        pack_gqa_group=pack_gqa_group,
     )
     return _compile_with_timing(
         kernel,
@@ -931,6 +935,7 @@ def _bwd_preprocess(
     tile_m,
     max_seqlen_q,
     use_padded_offsets,
+    pack_gqa_group=1,
 ):
     compiled_kernel = _get_bwd_preprocess_kernel(
         dtype,
@@ -941,6 +946,7 @@ def _bwd_preprocess(
         dlse is not None,
         dq_accum is not None,
         use_padded_offsets,
+        pack_gqa_group,
     )
     if not is_fake_mode():
         compiled_kernel(
@@ -965,6 +971,7 @@ def _get_bwd_preprocess_kernel(
     has_dlse,
     has_dq_accum,
     use_padded_offsets,
+    pack_gqa_group=1,
 ):
     compile_key = (
         dtype,
@@ -975,6 +982,7 @@ def _get_bwd_preprocess_kernel(
         has_dlse,
         has_dq_accum,
         use_padded_offsets,
+        pack_gqa_group,
     )
     if compile_key not in _bwd_preprocess.compile_cache:
         _bwd_preprocess.compile_cache[compile_key] = _compile_bwd_preprocess(*compile_key)
@@ -996,8 +1004,9 @@ def _compile_bwd_postprocess(
     use_2cta_instrs,
     cluster_size,
     arch,
+    pack_gqa_group=1,
 ):
-    _, _, output, _, _, _, accum = _make_fake_bwd_aux_tensors(dtype, is_varlen)
+    _, _, output, _, _, _, accum = _make_fake_bwd_aux_tensors(dtype, is_varlen, pack_gqa_group=pack_gqa_group)
     cu_q = cute.runtime.make_fake_tensor(Int32, (cute.sym_int(),), stride=(1,), assumed_align=4) if is_varlen else None
     kernel = FlexAttentionBackwardPostprocess(
         dtype,
@@ -1010,6 +1019,7 @@ def _compile_bwd_postprocess(
         accum_row_major,
         use_2cta_instrs=use_2cta_instrs,
         cluster_size=cluster_size,
+        pack_gqa_group=pack_gqa_group,
     )
     return _compile_with_timing(
         kernel,
@@ -1040,6 +1050,7 @@ def _bwd_postprocess_convert(
     accum_row_major=False,
     use_2cta_instrs=False,
     cluster_size=1,
+    pack_gqa_group=1,
 ):
     compiled_kernel = _get_bwd_postprocess_kernel(
         dtype,
@@ -1053,6 +1064,7 @@ def _bwd_postprocess_convert(
         use_2cta_instrs,
         cluster_size,
         arch,
+        pack_gqa_group,
     )
     if not is_fake_mode():
         compiled_kernel(
@@ -1076,6 +1088,7 @@ def _get_bwd_postprocess_kernel(
     use_2cta_instrs,
     cluster_size,
     arch,
+    pack_gqa_group=1,
 ):
     compile_key = (
         dtype,
@@ -1089,6 +1102,7 @@ def _get_bwd_postprocess_kernel(
         use_2cta_instrs,
         cluster_size,
         arch,
+        pack_gqa_group,
     )
     if compile_key not in _bwd_postprocess_convert.compile_cache:
         _bwd_postprocess_convert.compile_cache[compile_key] = _compile_bwd_postprocess(*compile_key)
@@ -1168,6 +1182,7 @@ def _flex_attn_bwd(
     _native_inputs: bool = False,
     _validate_only: bool = False,
     _compile_outputs: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    _cu_seqlens_q_bwd: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor] | Tuple[torch.Tensor, torch.Tensor, torch.Tensor, _CompiledBwd]:
     """Run packed arbitrary-mask backward."""
 
@@ -1347,6 +1362,7 @@ def _flex_attn_bwd(
         use_2cta = True
         cluster_size = 2
     else:
+        nested_pack_gqa = bool(nested_plan.pack_gqa) if nested_plan.pack_gqa is not None else False
         bwd_config = (
             resolve_sm90_bwd_consumer_config(
                 arch=arch,
@@ -1357,6 +1373,8 @@ def _flex_attn_bwd(
                 num_kv_heads=num_kv_heads,
                 is_varlen=is_varlen,
                 deterministic=deterministic,
+                hmask=hmask,
+                pack_gqa=nested_pack_gqa,
             )
             if arch == 90
             else resolve_sm100_bwd_consumer_config(
@@ -1367,6 +1385,8 @@ def _flex_attn_bwd(
                 num_q_heads=num_q_heads,
                 num_kv_heads=num_kv_heads,
                 is_varlen=is_varlen,
+                hmask=hmask,
+                pack_gqa=nested_pack_gqa,
             )
         )
         if arch != 90:
@@ -1375,10 +1395,17 @@ def _flex_attn_bwd(
                 bwd_config.plan_signature,
                 context="arbitrary nested backward plan",
             )
+        elif nested_signature.pack_gqa != bwd_config.pack_gqa:
+            raise ValueError(f"arbitrary nested backward plan pack_gqa mismatch: expected {bwd_config.pack_gqa!r}, got {nested_signature.pack_gqa!r}")
         use_2cta = arch != 90 and bwd_config.cta_group_size == 2
         if use_2cta and utils.get_disable_2cta_default():
             raise NotImplementedError("the resolved arbitrary backward plan requires 2CTA")
         cluster_size = 2 if use_2cta else 1
+
+    bwd_pack_gqa = bool(getattr(bwd_config, "pack_gqa", False))
+    pack_gqa_group = qhead_per_kvhead if bwd_pack_gqa else 1
+    effective_qhead_per_kvhead = 1 if bwd_pack_gqa else qhead_per_kvhead
+    num_bwd_q_heads = num_kv_heads if bwd_pack_gqa else num_q_heads
 
     dq_swap_ab = arch == 90 and head_dim == head_dim_v == 256 and not deterministic and num_q_heads == num_kv_heads
     if arch == 90:
@@ -1430,7 +1457,19 @@ def _flex_attn_bwd(
         dv.zero_()
         return dq, dk, dv
 
-    seqlen_q_rounded = math.ceil(seqlen_q / tile_m) * tile_m
+    seqlen_q_bwd = seqlen_q * pack_gqa_group
+    total_q_bwd = total_q * pack_gqa_group
+    resolved_max_q_bwd = resolved_max_q * pack_gqa_group
+    if is_varlen and bwd_pack_gqa:
+        if _cu_seqlens_q_bwd is not None:
+            _validate_tensor(_cu_seqlens_q_bwd, "cu_seqlens_q_bwd", tuple(cu_seqlens_q.shape), torch.int32, q.device)
+            cu_seqlens_q_bwd = _cu_seqlens_q_bwd
+        else:
+            cu_seqlens_q_bwd = (cu_seqlens_q * pack_gqa_group).to(torch.int32)
+    else:
+        cu_seqlens_q_bwd = cu_seqlens_q
+
+    seqlen_q_rounded = math.ceil(seqlen_q_bwd / tile_m) * tile_m
     seqlen_k_rounded = math.ceil(seqlen_k / tile_n) * tile_n
     if cluster_size == 2 and (seqlen_k_rounded // tile_n) % 2:
         seqlen_k_rounded += tile_n
@@ -1440,12 +1479,12 @@ def _flex_attn_bwd(
     head_dim_rounded = math.ceil(head_dim / 16) * 16
     head_dim_v_rounded = math.ceil(head_dim_v / 16) * 16
     if is_varlen:
-        total_q_padded = (total_q + cu_seqlens_q.shape[0] * tile_m - 1) // tile_m * tile_m
-        dq_accum_shape = None if use_hd256 else (num_q_heads, total_q_padded * head_dim_rounded)
-        dpsum_shape = (num_q_heads, total_q_padded)
+        total_q_padded = (total_q_bwd + cu_seqlens_q_bwd.shape[0] * tile_m - 1) // tile_m * tile_m
+        dq_accum_shape = None if use_hd256 else (num_bwd_q_heads, total_q_padded * head_dim_rounded)
+        dpsum_shape = (num_bwd_q_heads, total_q_padded)
     else:
-        dq_accum_shape = None if use_hd256 else (batch_size, num_q_heads, seqlen_q_rounded * head_dim_rounded)
-        dpsum_shape = (batch_size, num_q_heads, seqlen_q_rounded)
+        dq_accum_shape = None if use_hd256 else (batch_size, num_bwd_q_heads, seqlen_q_rounded * head_dim_rounded)
+        dpsum_shape = (batch_size, num_bwd_q_heads, seqlen_q_rounded)
 
     if _preallocated is None:
         dq_accum = torch.empty(dq_accum_shape, dtype=torch.float32, device=q.device) if dq_accum_shape is not None else None
@@ -1459,7 +1498,9 @@ def _flex_attn_bwd(
     # The SM100 direct dK/dV epilogue stores full 16-element MMA columns.  Route
     # padded MHA dimensions through the FP32 workspace as well, so the shared
     # postprocess owns the final head-dimension predicate.
-    dkv_postprocess = not use_hd256 and (qhead_per_kvhead > 1 or (arch in (100, 103) and (head_dim_rounded != head_dim or head_dim_v_rounded != head_dim_v)))
+    dkv_postprocess = not use_hd256 and (
+        effective_qhead_per_kvhead > 1 or (arch in (100, 103) and (head_dim_rounded != head_dim or head_dim_v_rounded != head_dim_v))
+    )
     dk_accum_shape = dv_accum_shape = None
     if dkv_postprocess:
         if is_varlen:
@@ -1487,10 +1528,11 @@ def _flex_attn_bwd(
             head_dim,
             head_dim_v,
             tile_m,
-            cu_seqlens_q is not None,
+            cu_seqlens_q_bwd is not None,
             dlse is not None,
             dq_accum is not None,
             use_hd256,
+            pack_gqa_group,
         )
     )
     normalized_bwd = normalize_arbitrary_block_sparse_config_bwd(
@@ -1507,6 +1549,7 @@ def _flex_attn_bwd(
         expected_spt=bwd_config.spt,
         expected_fixed_total_n_blocks=(None if is_varlen else batch_size * math.ceil(seqlen_k / bwd_config.block_size[1])),
         require_dq_write_order=not use_hd256,
+        expected_pack_gqa=bwd_pack_gqa,
     )
     normalized_dq = None
     if use_hd256:
@@ -1525,8 +1568,10 @@ def _flex_attn_bwd(
             expected_fixed_total_m_blocks=(None if is_varlen else batch_size * math.ceil(seqlen_q / dq_config.block_size[0])),
         )
     spt = deterministic and not use_hd256
-    dq_semaphore_shape = (batch_size, num_q_heads, seqlen_q_rounded // tile_m, cluster_size) if deterministic and not use_hd256 else None
-    dk_semaphore_shape = (batch_size, num_kv_heads, seqlen_k_rounded // tile_n, 2) if deterministic and qhead_per_kvhead > 1 and not use_hd256 else None
+    dq_semaphore_shape = (batch_size, num_bwd_q_heads, seqlen_q_rounded // tile_m, cluster_size) if deterministic and not use_hd256 else None
+    dk_semaphore_shape = (
+        (batch_size, num_kv_heads, seqlen_k_rounded // tile_n, 2) if deterministic and effective_qhead_per_kvhead > 1 and not use_hd256 else None
+    )
     if _preallocated is None:
         dQ_semaphore = torch.zeros(dq_semaphore_shape, dtype=torch.int32, device=q.device) if dq_semaphore_shape is not None else None
         dK_semaphore = torch.zeros(dk_semaphore_shape, dtype=torch.int32, device=q.device) if dk_semaphore_shape is not None else None
@@ -1568,6 +1613,7 @@ def _flex_attn_bwd(
         get_broadcast_dims(dk),
         get_broadcast_dims(dv),
         use_hd256,
+        pack_gqa_group,
     )
     api_compile_key = compile_key + (dlse is not None,)
     if _compiled is not None and _compiled.compile_key != api_compile_key:
@@ -1580,7 +1626,7 @@ def _flex_attn_bwd(
         dq_accum_tensor = dq_tensor if use_hd256 else to_cute_tensor(dq_accum)
         dk_output_tensor = to_cute_tensor(dk_accum) if dkv_postprocess else dk_tensor
         dv_output_tensor = to_cute_tensor(dv_accum) if dkv_postprocess else dv_tensor
-        cu_q_tensor, cu_k_tensor = [to_cute_tensor(tensor, assumed_align=4) if tensor is not None else None for tensor in (cu_seqlens_q, cu_seqlens_k)]
+        cu_q_tensor, cu_k_tensor = [to_cute_tensor(tensor, assumed_align=4) if tensor is not None else None for tensor in (cu_seqlens_q_bwd, cu_seqlens_k)]
         sem_tensors = []
         for semaphore in (dQ_semaphore, dK_semaphore, dV_semaphore):
             if semaphore is None:
@@ -1617,7 +1663,7 @@ def _flex_attn_bwd(
                 dtype,
                 head_dim,
                 head_dim_v,
-                qhead_per_kvhead,
+                effective_qhead_per_kvhead,
                 deterministic=deterministic,
                 spt=spt,
                 tile_m=tile_m,
@@ -1631,6 +1677,7 @@ def _flex_attn_bwd(
                 AtomLayoutMdQ=atom_layout_m_dq,
                 dQ_single_wg=dq_single_wg,
                 dQ_swapAB=dq_swap_ab,
+                pack_gqa_group=pack_gqa_group,
             )
             compile_args = [
                 kernel,
@@ -1683,10 +1730,11 @@ def _flex_attn_bwd(
             kernel = FlexAttentionBackwardSm100(
                 head_dim,
                 head_dim_v,
-                qhead_per_kvhead=qhead_per_kvhead,
+                qhead_per_kvhead=effective_qhead_per_kvhead,
                 use_2cta_instrs=use_2cta,
                 deterministic=deterministic,
                 spt=spt,
+                pack_gqa_group=pack_gqa_group,
             )
             compile_args = [
                 kernel,
@@ -1731,9 +1779,9 @@ def _flex_attn_bwd(
             lse,
             lse_log2,
             dq_accum,
-            cu_seqlens_q,
+            cu_seqlens_q_bwd,
             dlse,
-            resolved_max_q,
+            resolved_max_q_bwd,
         )
         dq_accum_arg = dq if use_hd256 else dq_accum
         dk_arg = dk_accum if dkv_postprocess else dk
@@ -1750,13 +1798,13 @@ def _flex_attn_bwd(
                 dk_arg,
                 dv_arg,
                 softmax_scale,
-                cu_seqlens_q,
+                cu_seqlens_q_bwd,
                 cu_seqlens_k,
                 dQ_semaphore,
                 dK_semaphore,
                 dV_semaphore,
                 _block_sparse_runtime_tuple(normalized_bwd),
-                resolved_max_q,
+                resolved_max_q_bwd,
                 resolved_max_k,
             ]
         elif use_hd256:
@@ -1790,7 +1838,7 @@ def _flex_attn_bwd(
                 dk_arg,
                 dv_arg,
                 softmax_scale,
-                cu_seqlens_q,
+                cu_seqlens_q_bwd,
                 cu_seqlens_k,
                 dQ_semaphore,
                 dK_semaphore,
@@ -1818,10 +1866,11 @@ def _flex_attn_bwd(
                 use_2cta,
                 1,
                 arch,
+                pack_gqa_group,
             )
         )
         if not _compile_only and not is_fake_mode():
-            post_dq_kernel(dq_accum, dq, softmax_scale, cu_seqlens_q, resolved_max_q)
+            post_dq_kernel(dq_accum, dq, softmax_scale, cu_seqlens_q_bwd, resolved_max_q_bwd)
         if dkv_postprocess:
             accum_row_major = arch == 90 and atom_layout_n_dkv == 1
             post_dk_kernel = (

@@ -24,6 +24,7 @@ from cudnn.flex_attention._compat.sm90_utils import gemm_zero_init, gemm_w_idx
 from cudnn.flex_attention.runtime.dsl_utils import assume_tensor_aligned
 from cudnn.flex_attention.kernels.common.copy_utils import cpasync_bulk_get_copy_fn
 from cudnn.flex_attention.kernels.common import device_utils as utils
+from cudnn.flex_attention.kernels.common.pack_gqa import fold_gqa_tokens
 from cudnn.flex_attention.kernels.common.seqlen_info import SeqlenInfoQK
 from cudnn.flex_attention.kernels.common import pipeline
 from cudnn.flex_attention._compat.cute_dsl_utils import ParamsBase
@@ -71,6 +72,7 @@ class FlexAttentionBackwardSm90:
         AtomLayoutMdQ: int = 1,
         dQ_single_wg: bool = False,
         dQ_swapAB: bool = False,
+        pack_gqa_group: cutlass.Constexpr[int] = 1,
     ):
         self.dtype = dtype
         # padding head_dim to a multiple of 16 as k_block_size
@@ -79,8 +81,13 @@ class FlexAttentionBackwardSm90:
         self.same_hdim_kv = head_dim == head_dim_v
         self.tile_hdimv = int(math.ceil(head_dim_v / hdim_multiple_of) * hdim_multiple_of)
         self.qhead_per_kvhead = qhead_per_kvhead
+        self.pack_gqa_group = pack_gqa_group
+        if self.pack_gqa_group < 1 or tile_m % self.pack_gqa_group != 0:
+            raise ValueError(f"pack_gqa_group ({self.pack_gqa_group}) must be positive and divide tile_m ({tile_m})")
+        if self.pack_gqa_group > 1 and self.qhead_per_kvhead != 1:
+            raise ValueError("pack_gqa_group > 1 requires virtual MHA (qhead_per_kvhead == 1)")
         self.deterministic = deterministic
-        self.dQ_direct_atomic = head_dim == head_dim_v == 256 and not deterministic and qhead_per_kvhead == 1
+        self.dQ_direct_atomic = head_dim == head_dim_v == 256 and not deterministic and qhead_per_kvhead == 1 and pack_gqa_group == 1
         self.spt_override = spt
         self.tile_m = tile_m
         self.tile_n = tile_n
@@ -329,6 +336,9 @@ class FlexAttentionBackwardSm90:
         self.is_varlen_q = mCuSeqlensQ is not None
 
         mQ, mK, mV, mdO, mLSE, mdPsum, mdQaccum, mdK, mdV = [assume_tensor_aligned(t) for t in (mQ, mK, mV, mdO, mLSE, mdPsum, mdQaccum, mdK, mdV)]
+        if const_expr(self.pack_gqa_group > 1):
+            mQ = fold_gqa_tokens(mQ, self.pack_gqa_group, mCuSeqlensQ is not None)
+            mdO = fold_gqa_tokens(mdO, self.pack_gqa_group, mCuSeqlensQ is not None)
 
         # Non-varlen inputs are (b, s, n, h), varlen inputs are (s, n, h).
         # We convert both to a seqlen-major view with head-dim second.
@@ -624,7 +634,7 @@ class FlexAttentionBackwardSm90:
 
         SeqlenInfoCls = partial(
             SeqlenInfoQK.create,
-            seqlen_q_static=mQ.shape[0],
+            seqlen_q_static=cute.size(mQ.shape[0]),
             seqlen_k_static=mK.shape[0],
             mCuSeqlensQ=mCuSeqlensQ,
             mCuSeqlensK=mCuSeqlensK,
@@ -765,9 +775,18 @@ class FlexAttentionBackwardSm90:
                 gK = cute.local_tile(mK_cur, (self.tile_n, self.tile_hdim), (n_block, 0))
                 gV = cute.local_tile(mV_cur, (self.tile_n, self.tile_hdimv), (n_block, 0))
 
-                mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
+                if const_expr(self.pack_gqa_group > 1):
+                    if const_expr(self.is_varlen_q):
+                        q_tok_offset = seqlen.offset_q // self.pack_gqa_group
+                        mQ_cur = cute.domain_offset(((0, q_tok_offset), 0), mQ[None, None, head_idx])
+                        mdO_cur = cute.domain_offset(((0, q_tok_offset), 0), mdO[None, None, head_idx])
+                    else:
+                        mQ_cur = mQ[None, None, head_idx, batch_idx]
+                        mdO_cur = mdO[None, None, head_idx, batch_idx]
+                else:
+                    mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
+                    mdO_cur = seqlen.offset_batch_Q(mdO, batch_idx, dim=3)[None, None, head_idx]
                 mLSE_cur = seqlen.offset_batch_Q(mLSE, batch_idx, dim=2, padded=True)[None, head_idx]
-                mdO_cur = seqlen.offset_batch_Q(mdO, batch_idx, dim=3)[None, None, head_idx]
                 mdPsum_cur = seqlen.offset_batch_Q(mdPsum, batch_idx, dim=2, padded=True)[None, head_idx]
                 gQ = cute.local_tile(mQ_cur, (self.tile_m, self.tile_hdim), (None, 0))
                 gdO = cute.local_tile(mdO_cur, (self.tile_m, self.tile_hdimv), (None, 0))

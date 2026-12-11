@@ -1,16 +1,22 @@
-# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+# Modifications Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Modifications are licensed under Apache-2.0. Pre-existing code retains
+# its BSD-3-Clause terms; see LICENSING.md and THIRD_PARTY_LICENSES.txt.
 # Copyright (c) 2025, Tri Dao.
+# Virtual-row GQA backward layout helpers adapted from ASpec (https://github.com/inclusionAI/aspec).
 
 from dataclasses import dataclass
 from typing import Union, Tuple
 
 import cutlass
 import cutlass.cute as cute
+from cutlass import Constexpr, const_expr
 from cutlass.cute.nvgpu import cpasync
 
 
 from cudnn.flex_attention._compat import layout_utils
 import cudnn.flex_attention.kernels.common.device_utils as utils
+from cudnn.flex_attention.runtime.dsl_utils import assume_tensor_aligned
 
 
 def pack_gqa_layout(T, qhead_per_kvhead, nheads_kv, head_idx):
@@ -215,3 +221,84 @@ class PackGQA:
                             tOrO[None, m, k],
                             mO_cur_copy[None, ki],
                         )
+
+
+@cute.jit
+def fold_gqa_tokens(
+    t: cute.Tensor,
+    group: Constexpr[int],
+    varlen: Constexpr[bool],
+):
+    """Fold ``group`` adjacent query heads into virtual query rows ``group * t + r``.
+
+    Maps ``(B, Sq, Hq, D)`` -> ``(B, (group, Sq), Hkv, D)`` for fixed-length
+    tensors and ``(total_q, Hq, D)`` -> ``((group, total_q), Hkv, D)`` for
+    varlen tensors without copying data.
+    """
+    if const_expr(group == 1):
+        return t
+    t = assume_tensor_aligned(t)
+    if const_expr(varlen):
+        shape = ((group, t.shape[0]), t.shape[1] // group, t.shape[2])
+        stride = ((t.stride[1], t.stride[0]), t.stride[1] * group, t.stride[2])
+    else:
+        shape = (t.shape[0], (group, t.shape[1]), t.shape[2] // group, t.shape[3])
+        stride = (t.stride[0], (t.stride[2], t.stride[1]), t.stride[2] * group, t.stride[3])
+    return cute.make_tensor(t.iterator, cute.make_layout(shape, stride=stride))
+
+
+@cute.jit
+def fold_gqa_stats(
+    t: cute.Tensor,
+    group: Constexpr[int],
+    varlen: Constexpr[bool],
+):
+    """Fold ``group`` adjacent query heads into virtual row statistics.
+
+    Maps ``(B, Hq, Sq)`` -> ``(B, Hkv, (group, Sq))`` for fixed-length tensors
+    and ``(Hq, total_q)`` -> ``(Hkv, (group, total_q))`` for varlen tensors
+    without copying data.
+    """
+    if const_expr(group == 1):
+        return t
+    if const_expr(varlen):
+        shape = (t.shape[0] // group, (group, t.shape[1]))
+        stride = (t.stride[0] * group, (t.stride[0], t.stride[1]))
+    else:
+        shape = (t.shape[0], t.shape[1] // group, (group, t.shape[2]))
+        stride = (t.stride[0], t.stride[1] * group, (t.stride[1], t.stride[2]))
+    return cute.make_tensor(t.iterator, cute.make_layout(shape, stride=stride))
+
+
+@cute.jit
+def slice_folded_token_sample(
+    t: cute.Tensor,
+    batch: cutlass.Int32,
+    head: cutlass.Int32,
+    offset: cutlass.Int32,
+    group: Constexpr[int],
+    varlen: Constexpr[bool],
+):
+    """Slice one sample and KV head from a ``fold_gqa_tokens`` tensor."""
+    if const_expr(varlen):
+        if const_expr(group > 1):
+            return cute.domain_offset(((0, offset // group), 0), t[None, head, None])
+        return cute.domain_offset((offset, 0), t[None, head, None])
+    return t[batch, None, head, None]
+
+
+@cute.jit
+def slice_folded_stat_sample(
+    t: cute.Tensor,
+    batch: cutlass.Int32,
+    head: cutlass.Int32,
+    offset: cutlass.Int32,
+    group: Constexpr[int],
+    varlen: Constexpr[bool],
+):
+    """Slice one sample and KV head from a transposed ``fold_gqa_stats`` tensor."""
+    if const_expr(varlen):
+        if const_expr(group > 1):
+            return cute.domain_offset(((0, offset // group),), t[None, head])
+        return cute.domain_offset((offset,), t[None, head])
+    return t[None, head, batch]

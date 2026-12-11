@@ -18,6 +18,7 @@ from cutlass.cute.nvgpu import warpgroup
 from cudnn._cutlass_compat import OperandMajorMode
 
 from cudnn.flex_attention.kernels.sm90.fwd.forward_config import sm90_native_fwd_can_implement
+from cudnn.flex_attention.plan.mask_plan import resolve_arbitrary_bwd_pack_gqa
 
 _SM90_BWD_NUM_MMA_WG = 2
 _SM90_BWD_NUM_MMA_THREADS = _SM90_BWD_NUM_MMA_WG * 128
@@ -65,6 +66,7 @@ class _ResolvedSm90BwdConsumerConfig:
     payload_values_per_thread: int
     payload_valid_words: int
     payload_padded_words: int
+    pack_gqa: bool = False
 
     @property
     def block_size(self) -> tuple[int, int]:
@@ -90,6 +92,7 @@ class _ResolvedSm90BwdConsumerConfig:
             self.spt,
             self.payload_valid_words,
             self.payload_padded_words,
+            self.pack_gqa,
         )
 
 
@@ -240,6 +243,8 @@ def resolve_sm90_bwd_consumer_config(
     num_kv_heads: int,
     is_varlen: bool,
     deterministic: bool = False,
+    hmask: int = 1,
+    pack_gqa: bool | None = False,
 ) -> _ResolvedSm90BwdConsumerConfig:
     """Resolve the arbitrary SM90 backward consumer before inspecting a plan."""
 
@@ -270,6 +275,17 @@ def resolve_sm90_bwd_consumer_config(
     # Arbitrary masking changes K2Q traversal and payload application without
     # changing the dimension-specific tile or pipeline configuration.
     cfg = _tile_size_bwd_sm90(head_dim, head_dim_v, deterministic, num_q_heads // num_kv_heads)
+    if head_dim == 256 and head_dim_v == 256:
+        resolved_pack_gqa = False
+        qhead_per_kvhead = num_q_heads // num_kv_heads
+    else:
+        resolved_pack_gqa, qhead_per_kvhead = resolve_arbitrary_bwd_pack_gqa(
+            requested_pack_gqa=pack_gqa,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            hmask=hmask,
+            tile_m=cfg.m_block_size,
+        )
     payload_values_per_thread, remainder = divmod(cfg.m_block_size * cfg.n_block_size, _SM90_BWD_NUM_MMA_THREADS)
     if remainder:
         raise AssertionError("SdP accumulator values must partition evenly across MMA threads")
@@ -287,7 +303,7 @@ def resolve_sm90_bwd_consumer_config(
         head_dim_v=head_dim_v,
         num_q_heads=num_q_heads,
         num_kv_heads=num_kv_heads,
-        qhead_per_kvhead=num_q_heads // num_kv_heads,
+        qhead_per_kvhead=qhead_per_kvhead,
         is_varlen=is_varlen,
         tile_m=cfg.m_block_size,
         tile_n=cfg.n_block_size,
@@ -308,6 +324,7 @@ def resolve_sm90_bwd_consumer_config(
         payload_values_per_thread=payload_values_per_thread,
         payload_valid_words=payload_valid_words,
         payload_padded_words=payload_padded_words,
+        pack_gqa=resolved_pack_gqa,
     )
 
 

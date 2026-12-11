@@ -20,6 +20,7 @@ from cudnn._cutlass_compat import LayoutEnum, OperandMajorMode, SmemAllocator, T
 import cuda.bindings.driver as cuda
 from cudnn.flex_attention.kernels.common import barrier, copy_utils, pipeline
 from cudnn.flex_attention.kernels.common import device_utils as utils
+from cudnn.flex_attention.kernels.common.pack_gqa import fold_gqa_tokens
 from cudnn.flex_attention.kernels.sm100.blackwell_helpers import gemm_ptx_w_idx, gemm_w_idx  # noqa
 from cudnn.flex_attention.kernels.common.block_info import BlockInfo
 from cudnn.flex_attention.plan.kernels.packed_mask import (
@@ -57,6 +58,7 @@ class FlexAttentionBackwardSm100:
         deterministic: bool = False,
         spt: Optional[bool] = None,
         use_2cta_instrs: bool = False,
+        pack_gqa_group: cutlass.Constexpr[int] = 1,
     ):
         # padding head_dim to a multiple of 16 as k_block_size
         hdim_multiple_of = 16
@@ -98,6 +100,11 @@ class FlexAttentionBackwardSm100:
         if self.use_2cta_instrs:
             assert (head_dim, head_dim_v) in ((128, 128), (192, 128)), "arbitrary cooperative backward requires " "D/Dv=128/128 or 192/128"
         self.qhead_per_kvhead = qhead_per_kvhead
+        self.pack_gqa_group = pack_gqa_group
+        if self.pack_gqa_group < 1 or self.tile_m % self.pack_gqa_group != 0:
+            raise ValueError(f"pack_gqa_group ({self.pack_gqa_group}) must be positive and divide tile_m ({self.tile_m})")
+        if self.pack_gqa_group > 1 and self.qhead_per_kvhead != 1:
+            raise ValueError("pack_gqa_group > 1 requires virtual MHA (qhead_per_kvhead == 1)")
         self.deterministic = deterministic
         self.spt_override = spt
 
@@ -392,6 +399,9 @@ class FlexAttentionBackwardSm100:
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
+        if const_expr(self.pack_gqa_group > 1):
+            mQ = fold_gqa_tokens(mQ, self.pack_gqa_group, mCuSeqlensQ is not None)
+            mdO = fold_gqa_tokens(mdO, self.pack_gqa_group, mCuSeqlensQ is not None)
         self.q_dtype = mQ.element_type
         self.k_dtype = mK.element_type
         self.v_dtype = mV.element_type
@@ -1239,7 +1249,7 @@ class FlexAttentionBackwardSm100:
         )
         SeqlenInfoCls = partial(
             SeqlenInfoQK.create,
-            seqlen_q_static=mQ.shape[0],
+            seqlen_q_static=cute.size(mQ.shape[0]),
             seqlen_k_static=mK.shape[0],
             mCuSeqlensQ=mCuSeqlensQ,
             mCuSeqlensK=mCuSeqlensK,
@@ -1586,13 +1596,22 @@ class FlexAttentionBackwardSm100:
             n_blocks_per_sample = cute.ceil_div(seqlen.seqlen_k, self.tile_n * self.cta_group_size)
 
             # GMEM tensors (varlen-aware)
-            mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
+            if const_expr(self.pack_gqa_group > 1):
+                if const_expr(not seqlen.has_cu_seqlens_q):
+                    mQ_cur = mQ[None, None, head_idx, batch_idx]
+                    mdO_cur = mdO[None, None, head_idx, batch_idx]
+                else:
+                    q_tok_offset = seqlen.offset_q // self.pack_gqa_group
+                    mQ_cur = cute.domain_offset(((0, q_tok_offset), 0), mQ[None, None, head_idx])
+                    mdO_cur = cute.domain_offset((0, (0, q_tok_offset)), mdO[None, None, head_idx])
+            else:
+                mQ_cur = seqlen.offset_batch_Q(mQ, batch_idx, dim=3)[None, None, head_idx]
+                if const_expr(not seqlen.has_cu_seqlens_q):
+                    mdO_cur = mdO[None, None, head_idx, batch_idx]
+                else:
+                    mdO_cur = cute.domain_offset((0, seqlen.offset_q), mdO[None, None, head_idx])
             mK_cur = seqlen.offset_batch_K(mK, batch_idx, dim=3)[None, None, head_idx_kv]
             mV_cur = seqlen.offset_batch_K(mV, batch_idx, dim=3)[None, None, head_idx_kv]
-            if const_expr(not seqlen.has_cu_seqlens_q):
-                mdO_cur = mdO[None, None, head_idx, batch_idx]
-            else:
-                mdO_cur = cute.domain_offset((0, seqlen.offset_q), mdO[None, None, head_idx])
             mLSE_cur = seqlen.offset_batch_Q(mLSE, batch_idx, dim=2, padded=True)[None, head_idx]
             mdPsum_cur = seqlen.offset_batch_Q(mdPsum, batch_idx, dim=2, padded=True)[None, head_idx]
 
@@ -1600,6 +1619,10 @@ class FlexAttentionBackwardSm100:
                 if const_expr(not seqlen.has_cu_seqlens_q):
                     mQt_cur = mQt[None, None, head_idx, batch_idx]
                     mdOt_cur = mdOt[None, None, head_idx, batch_idx]
+                elif const_expr(self.pack_gqa_group > 1):
+                    q_tok_offset = seqlen.offset_q // self.pack_gqa_group
+                    mQt_cur = cute.domain_offset((0, (0, q_tok_offset), 0), mQt)[None, None, head_idx]
+                    mdOt_cur = cute.domain_offset(((0, q_tok_offset), 0, 0), mdOt)[None, None, head_idx]
                 else:
                     mQt_cur = cute.domain_offset((0, seqlen.offset_q, 0), mQt)[None, None, head_idx]
                     mdOt_cur = cute.domain_offset((seqlen.offset_q, 0, 0), mdOt)[None, None, head_idx]

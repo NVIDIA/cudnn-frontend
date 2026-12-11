@@ -417,6 +417,46 @@ def resolve_arbitrary_pack_gqa(
     return num_q_heads > num_kv_heads and can_pack, qhead_per_kvhead
 
 
+def resolve_arbitrary_bwd_pack_gqa(
+    *,
+    requested_pack_gqa: bool | None,
+    num_q_heads: int,
+    num_kv_heads: int,
+    hmask: int,
+    tile_m: int,
+) -> tuple[bool, int]:
+    """Resolve virtual-row PackGQA selection for generic arbitrary backward.
+
+    Folding ``G = Hq // Hkv`` adjacent query heads into virtual query rows
+    ``G * t + r`` runs GQA backward as virtual MHA over ``Hkv`` heads,
+    accumulating ``dK``/``dV`` on-chip without cross-CTA FP32 reduction.
+    """
+
+    if num_q_heads <= 0 or num_kv_heads <= 0:
+        raise ValueError("num_q_heads and num_kv_heads must be positive")
+    if num_q_heads % num_kv_heads != 0:
+        raise ValueError("num_q_heads must be divisible by num_kv_heads")
+    if hmask not in (1, num_q_heads):
+        raise ValueError(f"Hmask must be 1 or Hq ({num_q_heads}); got {hmask}")
+    qhead_per_kvhead = num_q_heads // num_kv_heads
+    if qhead_per_kvhead <= 1:
+        return False, qhead_per_kvhead
+    qratio_is_power_of_two = (qhead_per_kvhead & (qhead_per_kvhead - 1)) == 0
+    can_pack = hmask == 1 and qratio_is_power_of_two and tile_m % qhead_per_kvhead == 0
+    if requested_pack_gqa is False:
+        return False, qhead_per_kvhead
+    if requested_pack_gqa is True:
+        if not can_pack:
+            raise ValueError(
+                f"backward pack_gqa=True requires Hmask=1 and power-of-two qratio dividing tile_m ({tile_m}); " f"got Hmask={hmask}, qratio={qhead_per_kvhead}"
+            )
+        return True, qhead_per_kvhead
+    # Auto heuristic: G in {2, 4} wins across both dense and sparse workloads,
+    # whereas G >= 8 shrinks the K-head CTA grid and stretches the longest
+    # K-tile loop by Gx; callers can still opt into higher G with pack_gqa=True.
+    return can_pack and qhead_per_kvhead <= 4, qhead_per_kvhead
+
+
 def validate_arbitrary_plan_signature(
     signature: object,
     expected: ArbitraryPlanSignature,
@@ -546,6 +586,7 @@ class MaskPlanMetadata:
     nfunc: int
     pack_gqa: bool
     has_backward: bool
+    bwd_pack_gqa: bool = False
 
 
 class MaskPlan:
@@ -555,6 +596,7 @@ class MaskPlan:
         "_packed_plan",
         "_deterministic_packed_plan",
         "_cu_seqlens_q",
+        "_cu_seqlens_q_bwd",
         "_cu_seqlens_k",
         "_metadata",
     )
@@ -574,6 +616,10 @@ class MaskPlan:
         self._deterministic_packed_plan = None
         self._cu_seqlens_q = geometry.cu_seqlens_q
         self._cu_seqlens_k = geometry.cu_seqlens_k
+        bwd_tensors = getattr(packed_plan, "bwd_tensors", None)
+        bwd_pack_gqa = bool(getattr(bwd_tensors, "pack_gqa", False)) if bwd_tensors is not None else False
+        qhead_per_kvhead = geometry.num_q_heads // geometry.num_kv_heads
+        self._cu_seqlens_q_bwd = (geometry.cu_seqlens_q * qhead_per_kvhead).to(torch.int32) if (geometry.cu_seqlens_q is not None and bwd_pack_gqa) else None
         self._metadata = MaskPlanMetadata(
             mode="varlen" if geometry.is_varlen else "fixed",
             arch=geometry.arch,
@@ -591,7 +637,8 @@ class MaskPlan:
             hmask=geometry.hmask,
             nfunc=geometry.nfunc,
             pack_gqa=bool(getattr(packed_plan, "pack_gqa")),
-            has_backward=getattr(packed_plan, "bwd_tensors", None) is not None,
+            has_backward=bwd_tensors is not None,
+            bwd_pack_gqa=bwd_pack_gqa,
         )
         expected_arch_family = "sm90" if geometry.arch == 90 else "sm100"
         if signature.arch_family != expected_arch_family:
@@ -687,6 +734,7 @@ __all__ = [
     "MaskPlan",
     "MaskPlanMetadata",
     "canonical_blackwell_arch_family",
+    "resolve_arbitrary_bwd_pack_gqa",
     "resolve_arbitrary_pack_gqa",
     "validate_arbitrary_attention_plan",
     "validate_arbitrary_plan_runtime_binding",

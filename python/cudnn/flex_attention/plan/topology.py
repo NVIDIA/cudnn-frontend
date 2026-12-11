@@ -35,7 +35,7 @@ def _consumer_plan_signature(config) -> ArbitraryPlanSignature:
             tile_n=config.tile_n,
             q_stage=config.physical_subtiles,
             cta_group_size=1,
-            pack_gqa=False,
+            pack_gqa=config.pack_gqa,
             qhead_per_kvhead=config.qhead_per_kvhead,
             mma_atom_layout_id=f"sm90_wgmma_f32_ss_sdp_m{config.tile_m}n{config.tile_n}_atom_m1_wg2_major_kk",
             swap_ab=config.sdp_swap_ab,
@@ -70,7 +70,7 @@ class _ResolvedSm90BwdTopologyConfig:
 
     @property
     def pack_gqa(self) -> bool:
-        return False
+        return self.consumer.pack_gqa
 
     @property
     def qhead_per_kvhead(self) -> int:
@@ -107,8 +107,8 @@ class _ResolvedSm90BwdTopologyConfig:
             self.tile_m,
             self.tile_n,
             self.is_varlen,
-            False,
-            1,
+            self.pack_gqa,
+            self.qhead_per_kvhead if self.pack_gqa else 1,
         )
 
 
@@ -139,7 +139,7 @@ class _ResolvedSm100BwdTopologyConfig:
 
     @property
     def pack_gqa(self) -> bool:
-        return False
+        return self.consumer.pack_gqa
 
     @property
     def qhead_per_kvhead(self) -> int:

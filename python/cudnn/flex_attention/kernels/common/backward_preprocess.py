@@ -25,6 +25,12 @@ from cutlass import Float32, const_expr
 from cudnn.flex_attention._compat import copy_utils, layout_utils
 
 from cudnn.flex_attention.kernels.common import device_utils as utils
+from cudnn.flex_attention.kernels.common.pack_gqa import (
+    fold_gqa_stats,
+    fold_gqa_tokens,
+    slice_folded_stat_sample,
+    slice_folded_token_sample,
+)
 from cudnn.flex_attention.kernels.common.seqlen_info import SeqlenInfo
 from cudnn.flex_attention._compat.cute_dsl_utils import ParamsBase
 from cudnn.flex_attention.kernels.common.tile_scheduler import (
@@ -32,6 +38,7 @@ from cudnn.flex_attention.kernels.common.tile_scheduler import (
     SingleTileMaxVarlenScheduler,
     TileSchedulerArguments,
 )
+from cudnn.flex_attention.runtime.dsl_utils import assume_tensor_aligned
 
 
 class FlexAttentionBackwardPreprocess:
@@ -42,6 +49,7 @@ class FlexAttentionBackwardPreprocess:
         head_dim_v: int,
         tile_m: int = 128,
         use_padded_offsets: bool = True,
+        pack_gqa_group: int = 1,
     ):
         """
         All contiguous dimensions must be at least 16 bytes aligned which indicates the head dimension
@@ -52,6 +60,8 @@ class FlexAttentionBackwardPreprocess:
         :param tile_m: m block size
         :type tile_m: int
         """
+        if pack_gqa_group < 1 or tile_m % pack_gqa_group != 0:
+            raise ValueError(f"pack_gqa_group ({pack_gqa_group}) must be positive and divide tile_m ({tile_m})")
         self.dtype = dtype
         self.tile_m = tile_m
         # Accumulator storage must use the same head-dimension padding as the
@@ -61,6 +71,7 @@ class FlexAttentionBackwardPreprocess:
         self.check_hdim_v_oob = head_dim_v != self.head_dim_v_padded
         self.num_threads = 256
         self.use_padded_offsets = use_padded_offsets
+        self.pack_gqa_group = pack_gqa_group
 
     def _setup_attributes(self):
         # ///////////////////////////////////////////////////////////////////////////////
@@ -116,6 +127,15 @@ class FlexAttentionBackwardPreprocess:
             if const_expr(mdLSE.element_type not in [Float32]):
                 raise TypeError("dLSE tensor must be Float32")
 
+        if const_expr(self.pack_gqa_group > 1):
+            mdQaccum = assume_tensor_aligned(mdQaccum)
+            mO = fold_gqa_tokens(mO, self.pack_gqa_group, mCuSeqlensQ is not None)
+            mdO = fold_gqa_tokens(mdO, self.pack_gqa_group, mCuSeqlensQ is not None)
+            if const_expr(mLSE is not None):
+                mLSE = fold_gqa_stats(mLSE, self.pack_gqa_group, mCuSeqlensQ is not None)
+            if const_expr(mdLSE is not None):
+                mdLSE = fold_gqa_stats(mdLSE, self.pack_gqa_group, mCuSeqlensQ is not None)
+
         self._setup_attributes()
 
         # (batch, nheads, seqlen) -> (seqlen, nheads, batch) or (total_q, nheads) -> (nheads, total_q)
@@ -138,7 +158,7 @@ class FlexAttentionBackwardPreprocess:
             TileScheduler = SingleTileScheduler
             num_head = mO.shape[2]
             num_batch = mO.shape[0]
-            num_block = cute.ceil_div(mO.shape[1], self.tile_m)
+            num_block = cute.ceil_div(cute.size(mO.shape[1]), self.tile_m)
 
         tile_sched_args = TileSchedulerArguments(
             num_block=num_block,
@@ -147,7 +167,7 @@ class FlexAttentionBackwardPreprocess:
             seqlen_k=0,
             headdim=0,
             headdim_v=mO.shape[2],
-            total_q=mO.shape[0],
+            total_q=cute.size(mO.shape[0]),
             tile_shape_mn=(self.tile_m, 1),
             mCuSeqlensQ=mCuSeqlensQ,
         )
@@ -209,9 +229,13 @@ class FlexAttentionBackwardPreprocess:
             # ///////////////////////////////////////////////////////////////////////////////
             # Get the appropriate tiles for this thread block.
             # ///////////////////////////////////////////////////////////////////////////////
-            seqlen = SeqlenInfo.create(batch_idx, mO.shape[1], mCuSeqlensQ, tile=self.tile_m)
-            mO_cur = seqlen.offset_batch(mO, batch_idx, dim=0)[None, head_idx, None]
-            mdO_cur = seqlen.offset_batch(mdO, batch_idx, dim=0)[None, head_idx, None]
+            seqlen = SeqlenInfo.create(batch_idx, cute.size(mO.shape[1]), mCuSeqlensQ, tile=self.tile_m)
+            if const_expr(self.pack_gqa_group > 1):
+                mO_cur = slice_folded_token_sample(mO, batch_idx, head_idx, seqlen.offset, self.pack_gqa_group, mCuSeqlensQ is not None)
+                mdO_cur = slice_folded_token_sample(mdO, batch_idx, head_idx, seqlen.offset, self.pack_gqa_group, mCuSeqlensQ is not None)
+            else:
+                mO_cur = seqlen.offset_batch(mO, batch_idx, dim=0)[None, head_idx, None]
+                mdO_cur = seqlen.offset_batch(mdO, batch_idx, dim=0)[None, head_idx, None]
             # Stats buffers (dpsum/lse_log2) are always consumed with padded q-offsets
             # on the generic backward path (mdQaccum is present). Keep dedicated hd256
             # behavior controlled by self.use_padded_offsets.
@@ -226,7 +250,10 @@ class FlexAttentionBackwardPreprocess:
 
             lse = None
             if const_expr(mLSE is not None):
-                mLSE_cur = seqlen.offset_batch(mLSE, batch_idx, dim=2)[None, head_idx]
+                if const_expr(self.pack_gqa_group > 1):
+                    mLSE_cur = slice_folded_stat_sample(mLSE, batch_idx, head_idx, seqlen.offset, self.pack_gqa_group, mCuSeqlensQ is not None)
+                else:
+                    mLSE_cur = seqlen.offset_batch(mLSE, batch_idx, dim=2)[None, head_idx]
                 gLSE = cute.local_tile(mLSE_cur, (self.tile_m,), (m_block,))
                 lse = Float32.inf
                 if tidx < self.tile_m and tidx < seqlen_limit:
@@ -269,7 +296,10 @@ class FlexAttentionBackwardPreprocess:
             # If dLSE is provided, compute D' = D - dLSE (see module docstring for derivation).
             gdLSE = None
             if const_expr(mdLSE is not None):
-                mdLSE_cur = seqlen.offset_batch(mdLSE, batch_idx, dim=2)[None, head_idx]
+                if const_expr(self.pack_gqa_group > 1):
+                    mdLSE_cur = slice_folded_stat_sample(mdLSE, batch_idx, head_idx, seqlen.offset, self.pack_gqa_group, mCuSeqlensQ is not None)
+                else:
+                    mdLSE_cur = seqlen.offset_batch(mdLSE, batch_idx, dim=2)[None, head_idx]
                 gdLSE = cute.local_tile(mdLSE_cur, (self.tile_m,), (m_block,))
 
             # Write PdPsum from rmem -> gmem
