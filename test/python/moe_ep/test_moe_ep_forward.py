@@ -642,6 +642,16 @@ def test_forward_kernel_tuning_public_contract_and_phase_scope():
     for fc2_bulk_store in ("off", "auto", 1, 2, 4, 8):
         assert MoeEpTuningConfig(fc2_bulk_store=fc2_bulk_store).fc2_bulk_store == fc2_bulk_store
     assert MoeEpTuningConfig(mixed_cga=True).mixed_cga is True
+    assert baseline.shared_expert_token_back_warps is None
+    for warps in (2, 4, 8):
+        tuning = MoeEpTuningConfig(shared_expert_token_back_warps=warps)
+        assert _moe_ep_config(**_forward_config(), training_forward_tuning=tuning).training_forward_tuning is tuning
+        for phase in ("inference_tuning", "training_backward_tuning"):
+            with pytest.raises(ValueError, match=rf"{phase}\.shared_expert_token_back_warps"):
+                _moe_ep_config(**_forward_config(), **{phase: tuning})
+    for invalid in (True, False, 0, 3, 16, "8", 8.0):
+        with pytest.raises(ValueError, match="shared_expert_token_back_warps"):
+            MoeEpTuningConfig(shared_expert_token_back_warps=invalid)
 
     with pytest.raises(ValueError, match="scheduling must be one of"):
         MoeEpTuningConfig(scheduling="cluster_launch_control")

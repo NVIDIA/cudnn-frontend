@@ -12,7 +12,7 @@ import torch
 
 from ..._backend import training_preflight
 from ..._config import ResolvedMoeEpConfig
-from ..._tuning import MoeEpTuningConfig
+from ..._tuning import _DEFAULT_SHARED_EXPERT_TOKEN_BACK_WARPS, MoeEpTuningConfig
 from ..._types import MoeEpNativeForwardWeights, MoeEpTrainingForwardOutputs, MoeFormat
 from .._runtime import _runtime_debug
 from ._compile import PreparedMxfp8Kernel, prepare_environment, prepare_kernel, prepare_mixed_cga_launch
@@ -34,8 +34,9 @@ def prepare_shared_forward(resolved: ResolvedMoeEpConfig, device: torch.device) 
         raise NotImplementedError("enable_shared_expert requires BF16 combine")
     if public.training_weight_storage_mode.value != "contiguous":
         raise NotImplementedError("enable_shared_expert requires contiguous native weights")
-    if public.training_forward_tuning != MoeEpTuningConfig():
-        raise ValueError("enable_shared_expert requires default training_forward_tuning")
+    requested_tuning = public.training_forward_tuning
+    if requested_tuning != MoeEpTuningConfig(shared_expert_token_back_warps=requested_tuning.shared_expert_token_back_warps):
+        raise ValueError("enable_shared_expert accepts only shared_expert_token_back_warps in training_forward_tuning")
     if public.model.hidden_size % 256:
         raise NotImplementedError("enable_shared_expert requires hidden_size divisible by 256")
     version = _public_cutedsl_version()
@@ -55,7 +56,13 @@ def prepare_shared_forward(resolved: ResolvedMoeEpConfig, device: torch.device) 
     )
     tuned = replace(resolved, public_config=replace(public, training_forward_tuning=tuning))
     config = Mxfp8KernelConfig.for_training_forward(tuned, launch_cluster_count=mixed.launch_cluster_count, mixed_cga_launch=mixed)
-    return prepare_kernel(resolved, replace(config, group_hint=384), device, architecture=architecture, enable_shared_expert=True)
+    return prepare_kernel(
+        resolved,
+        replace(config, group_hint=384),
+        device,
+        architecture=architecture,
+        shared_expert_token_back_warps=requested_tuning.shared_expert_token_back_warps or _DEFAULT_SHARED_EXPERT_TOKEN_BACK_WARPS,
+    )
 
 
 def _stage_shared_scale(src: torch.Tensor, dst: torch.Tensor) -> None:

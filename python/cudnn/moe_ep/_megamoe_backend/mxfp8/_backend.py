@@ -306,8 +306,10 @@ class Mxfp8Backend:
                         state = _Mxfp8TrainingState(self.resolved_config, self.device, forward, None)
                         state.public_requirements()
                     else:
-                        architecture, launch_cluster_count = self._ensure_prepare_context()
                         forward_tuning = self.resolved_config.public_config.training_forward_tuning
+                        if forward_tuning.shared_expert_token_back_warps is not None:
+                            raise ValueError("shared_expert_token_back_warps requires enable_shared_expert=True")
+                        architecture, launch_cluster_count = self._ensure_prepare_context()
                         # Before the mixed-CGA occupancy query and any allocation, so every rank declines alike.
                         kernel_architecture = architecture_for(architecture)
                         kernel_architecture.validate_forward_tuning(

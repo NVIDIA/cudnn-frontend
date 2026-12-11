@@ -157,7 +157,7 @@ def prepare_kernel(
     device: torch.device,
     *,
     architecture: tuple[int, int],
-    enable_shared_expert: bool = False,
+    shared_expert_token_back_warps: int | None = None,
 ) -> PreparedMxfp8Kernel:
     """Instantiate the kernel and derive exact allocation requirements."""
 
@@ -227,11 +227,13 @@ def prepare_kernel(
         # The tuning check declines these before preparation; keep the kernel from silently dropping them.
         raise NotImplementedError(f"MoeEp MegaMoE forward schedule options {schedule_kwargs} are not supported on " f"{kernel_architecture.name}")
     shared_expert = None
-    if enable_shared_expert:
+    if shared_expert_token_back_warps is not None:
         from ..cutedsl_src.kernel_src.rubin.training.mega.fwd_glu.shared_expert_entry import RubinTrainingSharedExpertFwd
 
         kernel_kwargs.pop("drop_on_overflow")  # The CTA-Sp entry always completes the transport protocol.
-        shared_expert = RubinTrainingSharedExpertFwd(**kernel_kwargs, comm_clusters=9, comm_warps=(4, 2), use_stg_fc1=True)
+        shared_expert = RubinTrainingSharedExpertFwd(
+            **kernel_kwargs, comm_clusters=9, comm_warps=(4, shared_expert_token_back_warps), use_stg_fc1=True
+        )
         kernel = shared_expert.routed
         (local_bytes, local_alignment, local_zero_bytes, *_), (shared_bytes, shared_alignment, shared_zero_bytes, *_) = shared_expert.workspace_layout
     else:

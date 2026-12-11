@@ -41,6 +41,7 @@ _EPI_FLAG_BATCHES = frozenset(
     }
 )
 _TOKEN_IN_FLAG_BATCHES = frozenset({1, 2, 4, 8, 16})
+_DEFAULT_SHARED_EXPERT_TOKEN_BACK_WARPS = 8
 _GROUP_HINTS = frozenset({64, 128, 256, 512, 768, 1024})
 _DGRAD_OPTIMIZATIONS = frozenset(
     {
@@ -123,6 +124,10 @@ class MoeEpTuningConfig:
     Blackwell SM100 training forward kernel has neither the interleaved
     schedule nor mixed-CGA launches: ``scheduling='phase_interleave'`` and
     ``mixed_cga=True`` are declined there when training is prepared.
+
+    ``shared_expert_token_back_warps`` selects 2, 4 or 8 token-back warps
+    per communication CTA in Rubin BF16 Shared Expert forward. ``None``
+    selects the default of 8 for this mode.
     """
 
     token_back_mode: TokenBackMode = "epi_warps"
@@ -138,8 +143,12 @@ class MoeEpTuningConfig:
     fc2_bulk_store: Literal["off", "auto"] | int = "off"
     mixed_cga: bool = False
     input_dedup_mode: InputDedupMode | None = None
+    shared_expert_token_back_warps: Literal[2, 4, 8] | None = None
 
     def __post_init__(self) -> None:
+        warps = self.shared_expert_token_back_warps
+        if warps is not None and (type(warps) is not int or warps not in (2, 4, 8)):
+            raise ValueError("shared_expert_token_back_warps must be None, 2, 4, or 8")
         if not isinstance(self.token_back_mode, str) or self.token_back_mode not in _TOKEN_BACK_MODES:
             raise ValueError("token_back_mode must be one of " f"{tuple(sorted(_TOKEN_BACK_MODES))}, got " f"{self.token_back_mode!r}")
         if not isinstance(self.epi_flag_batch, tuple) or self.epi_flag_batch not in _EPI_FLAG_BATCHES:

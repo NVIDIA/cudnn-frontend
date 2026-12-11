@@ -4,6 +4,7 @@
 """Product ABI probe for BF16-combine shared forward on a single Rubin EP4 node."""
 
 import functools
+from dataclasses import replace
 
 import pytest
 import torch
@@ -11,7 +12,7 @@ import torch.distributed as dist
 
 from determinism_utils import assert_bitwise, snapshot
 from moe_ep.moe_ep_test_support import _training_config, quantize_mxfp8
-from moe_ep.test_moe_ep_multinode import torchrun_world  # noqa: F401
+from moe_ep.test_moe_ep_multinode import torchrun_world as torchrun_world
 
 
 def _pack_probe_weights(experts, hidden, intermediate, device, *, fc2_byte=0x38):
@@ -316,8 +317,9 @@ def test_shared_expert_bf16_product_abi(torchrun_world):
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.moe_ep_multinode
-def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch):
-    from cudnn import MoeEp, MoeEpTrainingForwardOutputs
+@pytest.mark.parametrize("token_back_warps", (None, 2, 4, 8), ids=("default", "back2", "back4", "back8"))
+def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, token_back_warps):
+    from cudnn import MoeEp, MoeEpTrainingForwardOutputs, MoeEpTuningConfig
     from cudnn.moe_ep._backend import training_preflight
 
     world = torchrun_world
@@ -336,12 +338,26 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch):
         max_tokens_per_rank=capacity,
         physical_recv_pool_rows=physical_rows,
         combine_format="bf16",
+        training_forward_tuning=MoeEpTuningConfig(shared_expert_token_back_warps=token_back_warps),
     )
     preflight = functools.partial(training_preflight, config, device=device)
+    if token_back_warps is None:
+        mismatched = replace(
+            config.public_config,
+            training_forward_tuning=MoeEpTuningConfig(shared_expert_token_back_warps=2 if rank == 0 else 8),
+        )
+        with MoeEp(mismatched) as op, pytest.raises(RuntimeError, match="prepare_training config must match"):
+            op.prepare_training(device=device, enable_shared_expert=True)
+        with MoeEp(mismatched) as op, pytest.raises(RuntimeError, match="prepare_training config must match"):
+            op.prepare_training(device=device)
+    elif token_back_warps == 2:
+        with MoeEp(config.public_config) as op, pytest.raises((RuntimeError, ValueError), match="requires enable_shared_expert=True"):
+            op.prepare_training(device=device)
     stream = torch.cuda.Stream(device=device)
     with torch.cuda.stream(stream), MoeEp(config.public_config) as op:
-        with pytest.raises(RuntimeError, match="enable_shared_expert must match"):
-            op.prepare_training(device=device, enable_shared_expert=rank != 0)
+        if token_back_warps is None:
+            with pytest.raises(RuntimeError, match="enable_shared_expert must match"):
+                op.prepare_training(device=device, enable_shared_expert=rank != 0)
         requirements = op.prepare_training(device=device, enable_shared_expert=True)
         buffers = op.training_symmetric_buffers()
         with preflight(stage="public shared destinations"):
@@ -409,7 +425,9 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch):
             diagnostics.setenv("MOE_EP_DEBUG_RUNTIME", "1")
             result = forward(source, routes, scores, out)
         with preflight(stage="public shared numerical reference"):
-            assert op._training_state.forward_prepared.shared_expert.name().startswith("cta_sp_")
+            kernel = op._training_state.forward_prepared.shared_expert.name()
+            assert kernel.startswith("cta_sp_")
+            assert f"_commw4x{token_back_warps or 8}_" in kernel
             assert result.data_ptr() == buffers["output"].data_ptr()
             torch.testing.assert_close(result, expected, atol=0.0625, rtol=0.05)
             assert out.valid_route_counts.tolist() == [capacity, capacity]
@@ -423,6 +441,10 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch):
         with preflight(stage="public shared dynamic tokens"):
             assert empty.shape == (0, hidden)
             torch.testing.assert_close(short, expected[:1], atol=0.0625, rtol=0.05)
+        active = capacity if rank != 0 else 0
+        uneven = forward(source[:active], routes[:active], scores[:active], other)
+        with preflight(stage="public shared empty local rank"):
+            torch.testing.assert_close(uneven, expected[:active], atol=0.0625, rtol=0.05)
         result = forward(prequantized, routes, scores, other)
         with preflight(stage="public shared prequantized input and saved-state lifetime"):
             torch.testing.assert_close(result, expected, atol=0.0625, rtol=0.05)

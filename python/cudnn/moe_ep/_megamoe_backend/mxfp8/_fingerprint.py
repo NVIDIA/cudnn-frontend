@@ -100,6 +100,10 @@ def build_kernel_fingerprint(
     kernel = prepared.kernel
     source_root = Path(__file__).resolve().parents[1] / "cutedsl_src"
     effective_config = prepared.config.effective_config()
+    shared_expert = getattr(prepared, "shared_expert", None)
+    if shared_expert is not None:
+        token_in, token_back = shared_expert.routed.comm_warps
+        effective_config.update(shared_expert_token_in_warps=token_in, shared_expert_token_back_warps=token_back)
     launch_geometry = {
         "grid": [
             prepared.config.cluster_shape_mnk[0],
@@ -114,7 +118,7 @@ def build_kernel_fingerprint(
     layout = _json_layout_signature(layout_signature)
     fingerprint = {
         "schema_version": FINGERPRINT_SCHEMA_VERSION,
-        "kernel_name": str((getattr(prepared, "shared_expert", None) or kernel).name()),
+        "kernel_name": str((shared_expert if shared_expert is not None else kernel).name()),
         "kernel_source": "vendored-training-mega",
         "effective_config": effective_config,
         "cutlass_version": _cutlass_version(),
