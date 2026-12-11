@@ -4,6 +4,33 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 D128 single-Q in-launch reduction (2026-12-11 PT)
+
+`sdpa/frost/sdpa_decode_cluster_reduce_sm100.py` (collected through
+`test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce`) also covers the SM100 D128 single-Q split decode tile
+(`sdpa_fwd_sm100_d128_single_q`) with `CLUSTER_K_REDUCE=1`. Forward only, through `pygraph.sdpa` with a pinned engine
+and knob record; the standalone adapter declines the form on this tile. Each cell runs the two-launch and the
+in-launch form of one split count on the same inputs, checks each against the float64 reference, then compares O and
+FP32 Stats byte for byte.
+
+| Group | Cells | What varies |
+| --- | --- | --- |
+| Numerics and two-form bytes | 6 | splits 2, 3, 4 and 8; head ratios 32/2, 32/4, 64/4 and 128/8; 1, 2 and 4 query tokens; FP16/BF16; pages 16 and 32; causal and non-causal; a 4,096-key declaration with live lengths 4,096, 1,027, 0 and 1 and per-batch query lengths; live lengths 0, 1, 127, 128, 129, 1,000 and 2,048 at 8 chunks |
+| Element budget | 1 | 48 users x 2 tokens x 32/2 heads, full 2,048-key caches, at 2, 4 and 8 chunks (1,179,648 BF16 O elements) |
+| Batch invariance and replay | 2 | at 2 and 4 chunks, one sequence alone, among 8, among 64, reversed and duplicated keeps its bytes; eight fresh-workspace launches of one batch store the same bytes |
+
+The CPU cells in `test_sdpa_fwd_decode_cluster_reduce.py` cover the contract predicate, the heuristics rule over a
+grid of batches, query lengths, key lengths, head ratios and SM counts (marks only splits the plan list already holds,
+only within `FUSED_SINGLE_Q_UNIT_BOUND`, nothing on a 152-SM part), and the batch-invariant rows, which keep their
+ordered fixup and carry no such form.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs, 1000 W) | cuDNN 9.28.1.4, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 8 sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce"` plus the decode, heuristics, placement and API-contract suites | 1762 passed, 2 skipped (the D256 suite and the D128 cells above among them) |
+
+Not covered: SM103 (declined), other SM100 SM counts (the heuristics do not apply the form there), the concurrent-load replay of the D256 suite, golden records for
+the D128 form, and equality across split counts or with the unsplit plan (not expected).
+
 ### SM120 THD-Q paged-KV half forward, packed GQA (2026-12-09 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_packed_determinism` runs the same harness with the
