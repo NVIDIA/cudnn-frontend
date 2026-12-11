@@ -11,7 +11,6 @@ import re
 import subprocess
 import sys
 
-import cudnn
 import pytest
 import torch
 
