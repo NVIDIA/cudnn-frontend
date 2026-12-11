@@ -184,6 +184,18 @@ TEST_CASE("disable_cooperative declines a restored plan saved without it", "[gra
     REQUIRE(restore(plain_blob, true).get_code() == fe::error_code_t::GRAPH_NOT_SUPPORTED);
     REQUIRE(restore(flagged_blob, true).is_good());
     REQUIRE(restore(flagged_blob, false).is_good());
+
+    // Restored without the flag and flagged afterwards, a plan saved without it is declined rather than run; one
+    // saved with it still runs (here it stops at the missing buffers instead).
+    auto execute_after_late_flag = [&](std::vector<uint8_t> const &blob) {
+        fe::graph::Graph restored;
+        REQUIRE(restored.deserialize(handle, blob, false, false).is_good());
+        restored.set_disable_cooperative(true);
+        std::unordered_map<int64_t, void *> no_buffers;
+        return restored.execute(handle, no_buffers, nullptr).get_code();
+    };
+    REQUIRE(execute_after_late_flag(plain_blob) == fe::error_code_t::GRAPH_NOT_SUPPORTED);
+    REQUIRE(execute_after_late_flag(flagged_blob) == fe::error_code_t::INVALID_VARIANT_PACK);
 }
 
 TEST_CASE("disable_cooperative keeps the open-source RmsNorm+SiLU engine out", "[graph][disable_cooperative]") {
@@ -291,4 +303,26 @@ TEST_CASE("disable_cooperative set after the plans were created is declined", "[
     cleared->set_disable_cooperative(false);
     REQUIRE(cleared->check_support().is_good());
     REQUIRE(cleared->build_plans().is_good());
+
+    // Plans already built when the flag is set are not run either. Every call that launches or records a plan
+    // declines before looking at the buffers.
+    auto built = make_mxfp8_rmsnorm_graph(handle, false);
+    REQUIRE(built->create_execution_plans(modes).is_good());
+    REQUIRE(built->check_support().is_good());
+    REQUIRE(built->build_plans().is_good());
+    built->set_disable_cooperative(true);
+    std::unordered_map<int64_t, void *> no_buffers;
+    REQUIRE(built->execute(handle, no_buffers, nullptr).get_code() == fe::error_code_t::GRAPH_NOT_SUPPORTED);
+    REQUIRE(built->execute(handle, nullptr, 0, nullptr).get_code() == fe::error_code_t::GRAPH_NOT_SUPPORTED);
+    REQUIRE(built->autotune(handle, no_buffers, nullptr).get_code() == fe::error_code_t::GRAPH_NOT_SUPPORTED);
+    cudaGraph_t cuda_graph = nullptr;
+    REQUIRE(cudaGraphCreate(&cuda_graph, 0) == cudaSuccess);
+    std::unique_ptr<CUgraph_st, decltype(&cudaGraphDestroy)> cuda_graph_guard(cuda_graph, cudaGraphDestroy);
+    REQUIRE(built->populate_cuda_graph(handle, no_buffers, nullptr, cuda_graph).get_code() ==
+            fe::error_code_t::GRAPH_NOT_SUPPORTED);
+    REQUIRE(built->update_cuda_graph(handle, no_buffers, nullptr, cuda_graph).get_code() ==
+            fe::error_code_t::GRAPH_NOT_SUPPORTED);
+    // Cleared again, execution gets past the check and stops at the missing buffers.
+    built->set_disable_cooperative(false);
+    REQUIRE(built->execute(handle, no_buffers, nullptr).get_code() == fe::error_code_t::INVALID_VARIANT_PACK);
 }

@@ -137,8 +137,9 @@ class Graph : public ICudnn, public INode {
     // set_cuda_graph_retention(), if called; see get_cuda_graph_retention().
     std::optional<CudaGraphRetention_t> cuda_graph_retention;
 
-    // Whether a plan or the OSS engine was queued while set_disable_cooperative was off. Such a plan may need every
-    // CTA resident, so setting the flag afterwards declines check_support() and the builds instead of ignoring it.
+    // Whether a plan or the OSS engine was queued, or a plan saved without the flag was restored, while
+    // set_disable_cooperative was off. Such a plan may need every CTA resident, so setting the flag afterwards
+    // declines check_support(), the builds and execution instead of ignoring it.
     bool queued_without_disable_cooperative = false;
 
     // Rebuild host_copy_sources from cached_workspace_modifications.
@@ -821,6 +822,7 @@ class Graph : public ICudnn, public INode {
                       std::unordered_map<Tensor_attributes::uid_t, void *> &caller_uid_to_device_ptrs,
                       void *workspace,
                       cudaGraph_t cudnn_cuda_graph) {
+        CHECK_CUDNN_FRONTEND_ERROR(check_queued_plans_honor_disable_cooperative_());
         UidBindings local_bindings;
         auto &uid_to_device_ptrs = cuda_graph_bindings_(caller_uid_to_device_ptrs, local_bindings);
         // Initializes this cudnn graph
@@ -989,6 +991,7 @@ class Graph : public ICudnn, public INode {
                         std::unordered_map<Tensor_attributes::uid_t, void *> &caller_uid_to_device_ptrs,
                         void *workspace,
                         cudaGraph_t cudnn_cuda_graph) {
+        CHECK_CUDNN_FRONTEND_ERROR(check_queued_plans_honor_disable_cooperative_());
         UidBindings local_bindings;
         auto &uid_to_device_ptrs = cuda_graph_bindings_(caller_uid_to_device_ptrs, local_bindings);
         // Only a cuDNN execution plan can be recorded into a CUDA graph by this
@@ -1676,6 +1679,7 @@ class Graph : public ICudnn, public INode {
              void *workspace,
              void *user_impl = nullptr) {
         (void)user_impl;  // reserved for future use
+        CHECK_CUDNN_FRONTEND_ERROR(check_queued_plans_honor_disable_cooperative_());
 
         const int maxIterCount = 100;
         const float threshold  = 0.95f;
@@ -1851,6 +1855,7 @@ class Graph : public ICudnn, public INode {
                           std::vector<int64_t> const &override_uids                 = {},
                           std::vector<std::vector<int64_t>> const &override_shapes  = {},
                           std::vector<std::vector<int64_t>> const &override_strides = {}) const {
+        CHECK_CUDNN_FRONTEND_ERROR(check_queued_plans_honor_disable_cooperative_());
         CHECK_CUDNN_FRONTEND_ERROR(check_unrecorded_scalar_bindings_(tensor_uid_to_pointer_map));
         return execute_uid_map_impl(handle,
                                     tensor_uid_to_pointer_map,
@@ -1912,6 +1917,7 @@ class Graph : public ICudnn, public INode {
                           std::vector<int64_t> const &override_uids                 = {},
                           std::vector<std::vector<int64_t>> const &override_shapes  = {},
                           std::vector<std::vector<int64_t>> const &override_strides = {}) const {
+        CHECK_CUDNN_FRONTEND_ERROR(check_queued_plans_honor_disable_cooperative_());
         return execute_ordered_impl(handle,
                                     sorted_user_ptrs,
                                     n_user,
@@ -2521,15 +2527,15 @@ class Graph : public ICudnn, public INode {
         }();
         CHECK_CUDNN_FRONTEND_ERROR(plans.mark_restored_streamk_decode(is_sdpa_fwd));
         // The backend records the flag on a saved plan's engine. A plan saved without it may need every CTA
-        // resident, so a graph that disables cooperative configs declines it instead of running it.
-        if (context.get_disable_cooperative()) {
-            auto const saved_with_flag = backend_graph.is_object() && backend_graph.contains("engine") &&
-                                         backend_graph.at("engine").is_object() &&
-                                         backend_graph.at("engine").value("disableCooperative", false);
-            RETURN_CUDNN_FRONTEND_ERROR_IF(!saved_with_flag,
-                                           error_code_t::GRAPH_NOT_SUPPORTED,
-                                           "The serialized plan was saved without set_disable_cooperative(true).");
-        }
+        // resident, so a graph that disables cooperative configs declines it instead of running it, now or once the
+        // flag is set later.
+        auto const saved_with_flag = backend_graph.is_object() && backend_graph.contains("engine") &&
+                                     backend_graph.at("engine").is_object() &&
+                                     backend_graph.at("engine").value("disableCooperative", false);
+        RETURN_CUDNN_FRONTEND_ERROR_IF(context.get_disable_cooperative() && !saved_with_flag,
+                                       error_code_t::GRAPH_NOT_SUPPORTED,
+                                       "The serialized plan was saved without set_disable_cooperative(true).");
+        queued_without_disable_cooperative = !saved_with_flag;
 
         auto const backend_workspace = plans.execution_plans.at(0)->getWorkspaceSize();
         RETURN_CUDNN_FRONTEND_ERROR_IF(
@@ -2614,9 +2620,9 @@ class Graph : public ICudnn, public INode {
     //! normalization engines and most runtime fusion convolution, matmul and attention engines honor it; other
     //! engines ignore it. The heuristics query leaves those configurations out, create_execution_plan(engine_id,
     //! knobs) refuses them, a restored plan must have been saved with the flag set, and the open-source
-    //! RmsNorm+SiLU engine is skipped. Call it before create_execution_plans() and before deserialize(): plans
-    //! created without it make check_support(), build_plans() and build_plan_at_index() return GRAPH_NOT_SUPPORTED
-    //! once it is set, and a plan deserialized without it is already built and keeps running without it.
+    //! RmsNorm+SiLU engine is skipped. Call it before create_execution_plans() and before deserialize(): once it is
+    //! set, plans created without it, or restored from a plan saved without it, make check_support(), the builds,
+    //! execute(), autotune() and the CUDA graph calls return GRAPH_NOT_SUPPORTED.
     Graph &
     set_disable_cooperative(bool disable);
     Graph &
@@ -2966,13 +2972,15 @@ class Graph : public ICudnn, public INode {
 #endif
     }
 
-    // Plans queued before set_disable_cooperative(true) were chosen without it; decline them rather than build them.
+    // Plans queued or restored before set_disable_cooperative(true) were chosen without it; decline them rather than
+    // build or run them.
     error_t
     check_queued_plans_honor_disable_cooperative_() const {
         RETURN_CUDNN_FRONTEND_ERROR_IF(context.get_disable_cooperative() && queued_without_disable_cooperative,
                                        error_code_t::GRAPH_NOT_SUPPORTED,
                                        "set_disable_cooperative(true) was called after execution plans were created "
-                                       "without it; call it before create_execution_plans().");
+                                       "or deserialized without it; call it before create_execution_plans() and "
+                                       "deserialize().");
         return {error_code_t::OK, ""};
     }
 
