@@ -26,7 +26,7 @@ documented in the parent backend `README.md`.
 - **Raw exported source files**: 78 (plus 22 generated package markers).
 - **Expected vendored Python files**: 100 after the local overlay.
 - **Expected vendored Python tree SHA256**:
-  `ee0c970b29a0c292852aa81ded19e827882bac8252a108ebfec87e7fe05ecd70`.
+  `b8f69274a84b59c47bb1513a1f529ea34b32df8ede9c425649496d9ee481a045`.
   This uses the same relative-path-and-content algorithm as
   `_megamoe_backend.mxfp8._fingerprint.source_tree_sha256`.
 
@@ -149,6 +149,10 @@ The synchronized Python sources use BSD-3-Clause SPDX identifiers.
   entries, including repeated expert IDs. Remove the overlay when upstream
   sizing covers repeated IDs or its callers enforce unique IDs per token.
   [PR #3277 review](https://github.com/NVIDIA/cudnn-frontend/pull/3277#discussion_r4833905081)
+- The Rubin shared-forward entry passes up to 32 typed `Int64` peer offsets
+  individually through the CuTeDSL TVM FFI for the EP32 evaluation. At each
+  EP size the mapper uses the applicable prefix of that fixed signature.
+  Remove the overlay when the upstream entry exposes these offsets.
 - Repository-required copyright and BSD-3-Clause SPDX headers are added to
   generated empty package markers, `communication/nvlink_domain/cta_split.py`,
   `communication/nvlink_domain/token_comm_cta_mainloop.py`, and the Blackwell

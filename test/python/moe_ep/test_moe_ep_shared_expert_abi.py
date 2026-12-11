@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Product ABI probe for BF16-combine shared forward on a single Rubin EP4 node."""
+"""Product ABI and CUDA Graph replay checks for Rubin BF16 Shared Expert forward."""
 
 import functools
+import socket
 from dataclasses import replace
 
 import pytest
@@ -317,22 +318,34 @@ def test_shared_expert_bf16_product_abi(torchrun_world):
 @pytest.mark.L0
 @pytest.mark.gpu_exclusive
 @pytest.mark.moe_ep_multinode
-@pytest.mark.parametrize("token_back_warps", (None, 2, 4, 8), ids=("default", "back2", "back4", "back8"))
-def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, token_back_warps):
+@pytest.mark.parametrize(
+    ("ep_size", "token_back_warps"),
+    ((4, None), (4, 2), (4, 4), (4, 8), (32, None)),
+    ids=("default", "back2", "back4", "back8", "ep32"),
+)
+def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, ep_size, token_back_warps):
     from cudnn import MoeEp, MoeEpTrainingForwardOutputs, MoeEpTuningConfig
     from cudnn.moe_ep._backend import training_preflight
 
     world = torchrun_world
-    if world.world_size != 4 or world.local_world_size != 4 or torch.cuda.get_device_capability(world.device) != (10, 7):
-        pytest.skip("shared expert forward requires single-node Rubin EP4")
+    if world.world_size != ep_size or world.local_world_size != 4 or torch.cuda.get_device_capability(world.device) != (10, 7):
+        pytest.skip(f"shared expert forward requires Rubin EP{ep_size} with four GPUs per node")
     device, rank = world.device, world.rank
+    if ep_size == 32:
+        hosts = [None] * ep_size
+        dist.all_gather_object(hosts, socket.gethostname())
+        assert len(set(hosts)) == 8 and all(hosts.count(host) == 4 for host in set(hosts))
+        shift = next(index for index, host in enumerate(hosts) if host != hosts[0])
+        assert all(host != hosts[(index + shift) % ep_size] for index, host in enumerate(hosts))
+    else:
+        shift = 1
     hidden, intermediate, capacity, physical_rows = 1024, 512, 129, 640
     config = _training_config(
-        ep_size=4,
+        ep_size=ep_size,
         ep_rank=rank,
-        ep_global_ranks=(0, 1, 2, 3),
+        ep_global_ranks=tuple(range(ep_size)),
         ep_group=dist.group.WORLD,
-        num_experts=8,
+        num_experts=2 * ep_size,
         hidden_size=hidden,
         intermediate_size=intermediate,
         max_tokens_per_rank=capacity,
@@ -391,7 +404,7 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, token_ba
             source = torch.zeros((capacity, hidden), dtype=torch.bfloat16, device=device)
             source[:, 0] = 1
             source[::2, 0] = 0.5
-            owner = (rank + 1) % 4
+            owner = (rank + shift) % ep_size
             routes = torch.tensor([2 * owner, 2 * owner + 1], dtype=torch.int32, device=device).expand(capacity, -1).contiguous()
             overflow_routes = torch.tensor([0, 1], dtype=torch.int32, device=device).expand(capacity, -1).contiguous()
             scores = torch.tensor([1.0, 0.5], device=device).expand(capacity, -1).contiguous()
@@ -427,11 +440,15 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, token_ba
         with preflight(stage="public shared numerical reference"):
             kernel = op._training_state.forward_prepared.shared_expert.name()
             assert kernel.startswith("cta_sp_")
+            assert f"_ep{ep_size}_" in kernel
             assert f"_commw4x{token_back_warps or 8}_" in kernel
             assert result.data_ptr() == buffers["output"].data_ptr()
             torch.testing.assert_close(result, expected, atol=0.0625, rtol=0.05)
             assert out.valid_route_counts.tolist() == [capacity, capacity]
             assert out.expert_offsets.tolist() == [256, 512]
+            for start in (0, 256):
+                assert torch.equal(out.fc1_preact[start : start + capacity, 0], source[:, 0])
+                assert torch.equal(out.fc1_preact[start : start + capacity, 32], source[:, 0])
             assert torch.equal(out.shared_fc1_preact[:capacity, 0], source[:, 0])
             assert torch.equal(out.shared_fc1_preact[:capacity, 32], source[:, 0])
             saved = snapshot({"preact": out.shared_fc1_preact[:capacity], "a": out.shared_fc1_a[:capacity], "sfa": out.shared_fc1_sfa})
@@ -445,6 +462,8 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, token_ba
         uneven = forward(source[:active], routes[:active], scores[:active], other)
         with preflight(stage="public shared empty local rank"):
             torch.testing.assert_close(uneven, expected[:active], atol=0.0625, rtol=0.05)
+            expected_received = 0 if rank == shift else capacity
+            assert other.valid_route_counts.tolist() == [expected_received] * 2
         result = forward(prequantized, routes, scores, other)
         with preflight(stage="public shared prequantized input and saved-state lifetime"):
             torch.testing.assert_close(result, expected, atol=0.0625, rtol=0.05)
@@ -506,23 +525,25 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, token_ba
                     assert out.expert_offsets.tolist() == [256, 512]
 
             # Reuse every address from the capture while changing one operand group at a time.
-            source[:, 0] = 0.5 + rank / 4
-            source[::2, 0] = 1.5 - rank / 4
+            source[:, 0] = 0.5 + (rank % 4) / 4
+            source[::2, 0] = 1.5 - (rank % 4) / 4
             check_updated_replay("public shared graph updated activation")
 
             routed_fc2_bytes = routed.fc2.payload.view(torch.uint8)
             shared_fc2_bytes = shared.fc2.payload.view(torch.uint8)
             first_expert_weights = (2.0, 3.0, 4.0, 6.0)
             first_expert_bytes = (0x40, 0x44, 0x48, 0x4C)
-            routed_fc2_bytes[0, 0, 0].fill_(first_expert_bytes[rank])
+            routed_fc2_bytes[0, 0, 0].fill_(first_expert_bytes[(rank + rank // 4) % 4])
             routed_fc2_bytes[1, 0, 0].fill_(0x30)  # 0.5
             shared_fc2_bytes[0, 0, 0].fill_(0x48)  # 4.0
-            check_updated_replay("public shared graph updated weights", (first_expert_weights[owner], 0.5), 4.0)
+            weight_at_owner = first_expert_weights[(owner + owner // 4) % 4]
+            check_updated_replay("public shared graph updated weights", (weight_at_owner, 0.5), 4.0)
 
-            owner = (rank + 2) % 4
+            owner = (rank + 2 * shift) % ep_size
             routes[:, 0].fill_(2 * owner + 1)
             routes[:, 1].fill_(2 * owner)
-            check_updated_replay("public shared graph updated routes", (0.5, first_expert_weights[owner]), 4.0)
+            weight_at_owner = first_expert_weights[(owner + owner // 4) % 4]
+            check_updated_replay("public shared graph updated routes", (0.5, weight_at_owner), 4.0)
         finally:
             stream.synchronize()
             graph.reset()

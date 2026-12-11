@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Single-node Rubin CTA-Sp shared forward preparation and launch."""
+"""Rubin CTA-Sp shared forward preparation and launch."""
 
 from __future__ import annotations
 
@@ -28,8 +28,8 @@ if TYPE_CHECKING:
 
 def prepare_shared_forward(resolved: ResolvedMoeEpConfig, device: torch.device) -> PreparedMxfp8Kernel:
     public = resolved.public_config
-    if torch.cuda.get_device_capability(device) != (10, 7) or resolved.topology.ep_size != 4:
-        raise NotImplementedError("enable_shared_expert requires a Rubin SM107 EP4 group")
+    if torch.cuda.get_device_capability(device) != (10, 7) or resolved.topology.ep_size not in (4, 32):
+        raise NotImplementedError("enable_shared_expert requires a Rubin SM107 EP4 or EP32 group")
     if public.data_path.combine_format is not MoeFormat.BF16:
         raise NotImplementedError("enable_shared_expert requires BF16 combine")
     if public.training_weight_storage_mode.value != "contiguous":

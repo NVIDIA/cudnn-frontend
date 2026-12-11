@@ -1242,8 +1242,8 @@ class MoeEp:
                 raise RuntimeError("enable_combine_wgrad must match on every expert-parallel rank")
             if any((value[2] is not None) != enable_shared_expert for value in modes):
                 raise RuntimeError("enable_shared_expert must match on every expert-parallel rank")
-            if enable_shared_expert and any(value[2] != shared_host for value in modes):
-                raise NotImplementedError("enable_shared_expert requires all EP ranks on one host")
+            if enable_shared_expert and resolved.topology.ep_size == 4 and any(value[2] != shared_host for value in modes):
+                raise NotImplementedError("enable_shared_expert requires all EP4 ranks on one host")
             assert resolved_device is not None
             signature = _training_prepare_signature(resolved)
             if any(

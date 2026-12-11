@@ -22,7 +22,7 @@ class _FixedCapacityStage(Sm107GluThreeStageKernel):
 class RubinTrainingSharedExpertFwd(KernelClass):
     """Run three CTA-Sp roles over one workspace with runtime local token count."""
 
-    mapper_offset_count = 8
+    mapper_offset_count = 32
 
     @classmethod
     def problem_desc_require(cls):
@@ -35,7 +35,7 @@ class RubinTrainingSharedExpertFwd(KernelClass):
     def __init__(self, *, comm_clusters, comm_warps, data_token_capacity, **config):
         self.world = config["world_size"]
         if not 1 <= self.world <= self.mapper_offset_count:
-            raise ValueError("The shared-forward mapper ABI requires 1 to 8 EP ranks.")
+            raise ValueError("The shared-forward mapper ABI requires 1 to 32 EP ranks.")
         self.forward = Sm107MegaSharedMoEMxfp8GluCtaSpKernel(
             [
                 _FixedCapacityStage.from_kwargs(
@@ -123,9 +123,20 @@ class RubinTrainingSharedExpertFwd(KernelClass):
         shared_workspace: cute.Pointer, tokens: Int32,
         base: Int64, offset0: Int64, offset1: Int64, offset2: Int64, offset3: Int64,
         offset4: Int64, offset5: Int64, offset6: Int64, offset7: Int64,
+        offset8: Int64, offset9: Int64, offset10: Int64, offset11: Int64,
+        offset12: Int64, offset13: Int64, offset14: Int64, offset15: Int64,
+        offset16: Int64, offset17: Int64, offset18: Int64, offset19: Int64,
+        offset20: Int64, offset21: Int64, offset22: Int64, offset23: Int64,
+        offset24: Int64, offset25: Int64, offset26: Int64, offset27: Int64,
+        offset28: Int64, offset29: Int64, offset30: Int64, offset31: Int64,
         rank: Int32, stream: cuda.CUstream,
     ) -> None:
-        offsets = (offset0, offset1, offset2, offset3, offset4, offset5, offset6, offset7)
+        offsets = (
+            offset0, offset1, offset2, offset3, offset4, offset5, offset6, offset7,
+            offset8, offset9, offset10, offset11, offset12, offset13, offset14, offset15,
+            offset16, offset17, offset18, offset19, offset20, offset21, offset22, offset23,
+            offset24, offset25, offset26, offset27, offset28, offset29, offset30, offset31,
+        )
         mapper = SymmetricBufferHost(base, offsets[:self.world], rank, self.world)
         # Launch before the router's peer exchange. All ranks clear their own
         # landing buffer before any rank can begin returning routed results.
