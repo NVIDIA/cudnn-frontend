@@ -51,7 +51,8 @@ def _visible_devices():
     """Device tokens the parent may use, in its own ordinal order (honors CUDA_VISIBLE_DEVICES)."""
     configured = os.environ.get("CUDA_VISIBLE_DEVICES")
     if configured is not None:
-        return [token for token in configured.split(",") if token]
+        # CUDA stops at the first invalid entry, so only the first device_count() tokens are visible.
+        return [token.strip() for token in configured.split(",")][: torch.cuda.device_count()]
     return [str(i) for i in range(torch.cuda.device_count())]
 
 
