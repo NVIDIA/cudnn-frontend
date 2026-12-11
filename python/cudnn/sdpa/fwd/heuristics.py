@@ -4783,6 +4783,9 @@ BI_SWAP_D128_PARTIAL_WAVE_MAX_KV = 4096
 # while its unsplit grid is at most BI_GATHER_SPLIT_MAX_UNITS units.
 BI_GATHER_SPLIT_MIN_CHUNKS = 16
 BI_GATHER_SPLIT_MAX_UNITS = 512
+# A D64 split swap-AB decode of at most 8 packed rows per unit leads the quadrant placement while its split grid (units x
+# chunks) is at most this many CTAs per SM.
+BI_SWAP_D64_SPLIT_CTAS_PER_SM = 2
 
 
 def bi_split_partial_bytes(facts, chunks: int) -> int:
@@ -4934,7 +4937,16 @@ def _recommend_batch_invariant(kind, facts, offered):
     def quad_grouped(plan):
         return plan.engine_id == quad_id and (facts.h_q == facts.h_kv or bool(plan.knobs.pack_gqa))
 
-    quad_leads = any(quad_grouped(plan) for plan in out)
+    # A short D64 split decode under cross-call PDL: the swap-AB split grid starts beside the previous call and walks only live
+    # rows, which beats the quadrant placement while that grid stays within a couple of waves.
+    d64_swap_split = (
+        facts.d_qk == 64
+        and lead is not None
+        and bool(lead.knobs.kv_chunk_split)
+        and facts.s_q * (facts.h_q // facts.h_kv) <= 8
+        and swap_units * lead.knobs.split_kv <= BI_SWAP_D64_SPLIT_CTAS_PER_SM * (facts.device_sm_count or 132)
+    )
+    quad_leads = not d64_swap_split and any(quad_grouped(plan) for plan in out)
     swap_leads = (
         not quad_leads
         and lead is not None
@@ -4948,7 +4960,7 @@ def _recommend_batch_invariant(kind, facts, offered):
 
     def rank(plan):
         if plan.engine_id == quad_id:
-            return 0 if quad_grouped(plan) else 3
+            return 0 if quad_leads and quad_grouped(plan) else (2 if quad_grouped(plan) else 3)
         if plan.engine_id == swap_id:
             return 1 if swap_leads else 3
         return 2
