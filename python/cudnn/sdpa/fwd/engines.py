@@ -3047,9 +3047,14 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
         if (
             capabilities.sm_lo in (100, 107)
             and (facts.d_qk, facts.d_v) == (256, 256)
-            and (facts.thd or facts.has_epilogue_gate or (knobs is not None and (knobs.cga not in (None, 2) or knobs.pack_gqa)))
+            and (
+                facts.has_epilogue_gate
+                or (knobs is not None and knobs.cga not in (None, 2))
+                # The batch-invariant lookahead placement takes THD and packed queries over FP8 K/V.
+                or (not capabilities.batch_invariant and (facts.thd or (knobs is not None and knobs.pack_gqa)))
+            )
         ):
-            return "native mixed D256 requires dense Q, two CTAs, no gate and no packing"
+            return "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing"
         if facts.device_cc == (10, 7) and (facts.d_qk, facts.d_v) == (64, 64) and facts.thd and knobs is not None and (knobs.split_kv or 1) > 1:
             return "native D64 mixed FP8 KV keeps THD execution unsplit"
         binder = cudnn._pybind_module._SdpaThdBinder if facts.thd else cudnn._pybind_module._SdpaDenseBinder
@@ -4004,6 +4009,9 @@ def _sm100_d256_specs():
         bias=False,  # the class's fold carries neither the bias nor the per-key kv_mask
         kv_mask=False,
         batch_invariant=True,
+        # FP8 K/V widened exactly in the load warp, with per-tensor descales (descale_v multiplies O before its rounding).
+        mixed_fp8_kv_d_shapes=frozenset({(256, 256)}),
+        kv_descales=frozenset({"tensor"}),
     )
     return (
         EngineSpec(

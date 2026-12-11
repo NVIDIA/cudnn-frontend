@@ -533,7 +533,8 @@ paged K / V under dense, padded or THD Q; ragged (non-paged THD) K / V are refus
 there is no separate scaling pass. Descales need a static `attn_scale` (not a tensor, not `attn_scale_prefolded`) and are
 forward only. Every rule in the table is checked in one place, at `validate()`, and a violation is refused with an error
 that names the operand. The cuDNN backend does not take descales on this path. Today the FROST SM100 / SM103 single-Q
-row and the batch-invariant class (engine 20572) serve them; see the
+row and the batch-invariant class (engine 20572; at D256 engine 20574, FP8 K/V with per-tensor descales only) serve
+them; see the
 [SM100 support page](https://github.com/NVIDIA/cudnn-frontend/blob/develop/python/cudnn/sdpa/frost/support/sm100.md).
 
 #### Per-row key mask (`key_mask`, batch-invariant class only)
