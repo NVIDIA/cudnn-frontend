@@ -4777,9 +4777,9 @@ BI_SPLIT_WAVE_UNITS_DIV = 4
 BI_SPLIT_WAVE_ROWS = 32
 # A split swap-AB decode over a GQA group leads the single-Q body up to this many packed query rows.
 BI_SWAP_SPLIT_ROWS = 16
-# The swap-AB persistent walk (KV_CHUNK_SPLIT=2) leads over a grid of at most this many units per SM and a cache of at
-# least this many chunks: its fixed grid follows the live chunks, so a skewed batch no longer pays its longest request's
-# envelope on every unit, at a few percent on a uniform one.
+# Past the grid where the one-chunk-per-CTA split leads, the swap-AB persistent walk (KV_CHUNK_SPLIT=2) leads over at most
+# this many units per SM and a cache of at least this many chunks: its fixed grid follows the live chunks, so a skewed
+# batch no longer pays its longest request's envelope on every unit, at a few percent on a uniform one.
 BI_PERSIST_LEAD_UNITS_PER_SM = 2
 BI_PERSIST_LEAD_MIN_CHUNKS = 16
 # The longest cache over which an unsplit D128 swap-AB grid smaller than the SM count still leads the single-Q body.
@@ -4889,7 +4889,8 @@ def _recommend_batch_invariant(kind, facts, offered):
         # KV_CHUNK_SPLIT modes: 0 fused, 1 one chunk per CTA, 2 the persistent walk (swap-AB only, beside or ahead of 1).
         modes = [1 if split else 0 for split in splits]
         if 1 in modes and spec.name == _sm100_bi_swap.NAME and _sm100_bi_swap.persistent_domain(facts):
-            persist_leads = units <= BI_PERSIST_LEAD_UNITS_PER_SM * sms and chunks >= BI_PERSIST_LEAD_MIN_CHUNKS
+            # Where the one-chunk-per-CTA split already leads, its envelope grid fits the SMs and the walk follows it.
+            persist_leads = not splits[0] and units <= BI_PERSIST_LEAD_UNITS_PER_SM * sms and chunks >= BI_PERSIST_LEAD_MIN_CHUNKS
             modes = [2] + modes if persist_leads else [m for mode in modes for m in ((1, 2) if mode == 1 else (mode,))]
         # The SM100 D128 single-Q body leads a query shorter than its tile unpacked when the unpacked grid (one unit per
         # query head) still fits the SMs: packing then only removes CTAs.
@@ -4930,7 +4931,8 @@ def _recommend_batch_invariant(kind, facts, offered):
     # over pages its warps gather one at a time it streams slower than the swap-AB placement, which keeps the lead.
     swap_id = offered.get(_sm100_bi_swap.NAME)
     quad_id = offered.get(_sm100_bi_quad.NAME)
-    lead = next((plan for plan in out if plan.engine_id == swap_id), None)
+    # The engines' order is decided on the fused / one-chunk-per-CTA plans; the walk leads only within the swap-AB plans.
+    lead = next((plan for plan in out if plan.engine_id == swap_id and plan.knobs.kv_chunk_split != 2), None)
     swap_units = facts.b * (facts.h_kv if lead is not None and lead.knobs.pack_gqa else facts.h_q)
     d128_long_partial_wave = (
         facts.d_qk == 128
