@@ -56,6 +56,7 @@ Some execution plans need all of their CTAs resident on the GPU at the same time
 - Deserializing a plan that was saved without the flag returns `GRAPH_NOT_SUPPORTED`.
 - The open-source RmsNorm+SiLU engine (`HeurMode_t::OPENSOURCE`) is skipped for every shape. When it is the only mode requested, `create_execution_plans()` returns `GRAPH_NOT_SUPPORTED`.
 - Plans created before the flag was set are not built: `check_support()`, `build_plans()` and `build_plan_at_index()` return `GRAPH_NOT_SUPPORTED`. Set the flag before `create_execution_plans()`.
+- A plan deserialized before the flag was set is already built and keeps running without it. When restoring plans from a cache, set the flag before `deserialize()`.
 - With older cuDNN headers or an older backend, `create_execution_plans()` and `create_execution_plan()` return `GRAPH_NOT_SUPPORTED` instead of ignoring the setting.
 
 The plans these configurations leave are slower when the GPU is otherwise idle, so set the flag only for graphs that run next to such kernels.

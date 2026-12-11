@@ -2614,8 +2614,9 @@ class Graph : public ICudnn, public INode {
     //! normalization engines and most runtime fusion convolution, matmul and attention engines honor it; other
     //! engines ignore it. The heuristics query leaves those configurations out, create_execution_plan(engine_id,
     //! knobs) refuses them, a restored plan must have been saved with the flag set, and the open-source
-    //! RmsNorm+SiLU engine is skipped. Call it before create_execution_plans(): plans created without it make
-    //! check_support(), build_plans() and build_plan_at_index() return GRAPH_NOT_SUPPORTED once it is set.
+    //! RmsNorm+SiLU engine is skipped. Call it before create_execution_plans() and before deserialize(): plans
+    //! created without it make check_support(), build_plans() and build_plan_at_index() return GRAPH_NOT_SUPPORTED
+    //! once it is set, and a plan deserialized without it is already built and keeps running without it.
     Graph &
     set_disable_cooperative(bool disable);
     Graph &
