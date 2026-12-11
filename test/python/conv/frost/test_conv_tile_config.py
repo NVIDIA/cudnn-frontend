@@ -85,10 +85,13 @@ def test_dense_predicate_selects_cta_group_from_implicit_m() -> None:
 
 @pytest.mark.L0
 @requires_dense_cutedsl
-def test_dense_predicate_scores_n_and_rejects_narrow_channel_rows() -> None:
+def test_dense_predicate_scores_n_and_accepts_channel_tails() -> None:
     full_k = _get_dense_config(4096, 512, 4096, channel_bytes=128)
+    # TMA zero-fills a partial final channel tile, so a narrower row keeps the
+    # 128-byte CTA K tile; can_implement still requires 16-byte rows.
+    assert _get_dense_config(4096, 512, 4096, channel_bytes=64) == full_k
     with pytest.raises(ValueError, match="no compatible convolution tile configurations"):
-        _get_dense_config(4096, 512, 4096, channel_bytes=64)
+        _get_dense_config(4096, 512, 4096, channel_bytes=0)
 
     assert full_k.cta_tile_n == 128
     assert full_k.cta_tile_k_bytes == 128

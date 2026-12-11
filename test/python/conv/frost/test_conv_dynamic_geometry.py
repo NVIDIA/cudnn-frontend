@@ -75,6 +75,17 @@ def test_geometry_cache_boundaries(monkeypatch, dynamic):
         assert dynamic.compile(**(a | change)) is not first
     assert len(calls) == 5
     assert dynamic.compile(**a) is first
+    # A partial final channel tile compiles one tail variant that promises only
+    # 16-byte rows; channel counts that fill whole tiles keep the first artifact.
+    tail = dynamic.compile(**(a | dict(ncdhw=(1, 40, 3, 5, 7))))
+    assert tail is not first
+    assert calls[-1][1].shape[4].divisibility == 8
+    assert dynamic.compile(**(b | dict(ncdhw=(2, 24, 5, 7, 9)))) is tail
+    assert dynamic.compile(**(a | dict(ncdhw=(1, 72, 3, 5, 7)))) is tail
+    assert dynamic.compile(**(b | dict(ncdhw=(2, 128, 5, 7, 9)))) is first
+    assert dynamic.compile(**(a | dict(ncdhw=(1, 36, 3, 5, 7), ab_dtype=cutlass.Float32))) is not tail
+    assert calls[-1][1].shape[4].divisibility == 4
+    assert len(calls) == 7
     monkeypatch.setattr(dynamic, "build_target", lambda: (1, "sm_100a"))
     assert dynamic.compile(**a) is not first
     monkeypatch.setattr(dynamic, "build_target", lambda: (0, "sm_103a"))

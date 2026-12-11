@@ -53,7 +53,6 @@ from cudnn.conv.frost.utils import (
     _ONE,
     _ZERO,
     _storage_dtype_name,
-    _input_channel_tile,
     _tuple_param,
     _channels_last_3d_stride,
     _physical_channel_shape,
@@ -114,12 +113,14 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
             input_dtype=image_dtype,
             output_dtype=output_dtype,
         )
-        input_channel_tile = _input_channel_tile(image_dtype)
+        # C need not fill the mainloop channel tile: TMA zero-fills a partial
+        # final tile. The exception is BF16 C96 with K96 or K192, which the
+        # template always schedules with its C96 variant; that variant is
+        # qualified only for causal geometry without an epilogue.
+        c96_family = image_dtype == output_dtype == "bfloat16" and image.dim[1] == 96 and weight.dim[0] in (96, 192)
         c96_causal = (
-            image_dtype == output_dtype == "bfloat16"
-            and image.dim[1] == 96
+            c96_family
             and analysis.epilogue_node is None
-            and weight.dim[0] in (96, 192)
             and tuple(weight.dim[2:]) == (3, 3, 3)
             and _tuple_param(node, "stride", _ONE) == _ONE
             and _tuple_param(node, "dilation", _ONE) == _ONE
@@ -128,9 +129,10 @@ class _Sm100FrostConvFpropPlan(CompiledPlan):
         )
         if c96_causal and buffers.current_sm() != 100:
             raise NotImplementedError("frost_conv: BF16 C96 causal convolution is qualified only on SM100")
-        if image.dim[1] % input_channel_tile and not c96_causal:
+        if c96_family and not c96_causal:
             raise NotImplementedError(
-                f"frost_conv requires input channels to be a multiple of the {input_channel_tile}-element mainloop tile for {image_dtype}; got {image.dim[1]}"
+                "frost_conv: BF16 C96 with K96 or K192 is qualified only for causal 3x3x3 convolution: pre-padding (0..2, 1, 1), "
+                "post-padding (0, 1, 1), unit stride and dilation, and no epilogue"
             )
 
         _check_output_shapes(expected_output, (("output", output),))
