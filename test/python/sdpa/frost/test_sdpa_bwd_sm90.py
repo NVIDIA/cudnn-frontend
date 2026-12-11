@@ -322,8 +322,17 @@ def test_deterministic_request_replays_bitwise(bottom_right, d):
         (torch.bfloat16, 64, True, 2, 8, 4, 129, 2177, True),
         (torch.bfloat16, _WIDE, True, 2, 8, 8, 1536, 1536, False),
         (torch.float16, 256, True, 2, 8, 4, 1536, 2177, True),
+        # past the causal round-order limits: 65 key tiles a head, 2080 CTAs in head-major order
+        (torch.bfloat16, 64, True, 1, 32, 32, 128, 8320, True),
     ],
-    ids=["d128-dense-256cta", "d64-causal-144cta", "d64-bottom-right-gqa-144cta", "d192x128-causal-192cta", "d256-bottom-right-gqa-288cta"],
+    ids=[
+        "d128-dense-256cta",
+        "d64-causal-144cta",
+        "d64-bottom-right-gqa-144cta",
+        "d192x128-causal-192cta",
+        "d256-bottom-right-gqa-288cta",
+        "d64-bottom-right-head-major-2080cta",
+    ],
 )
 def test_multiwave_grid_matches_fp64_and_repeats(dt, d, causal, b, hq, hkv, sq, sk, bottom_right):
     assert (sk + 127) // 128 * hkv * b > torch.cuda.get_device_properties(0).multi_processor_count

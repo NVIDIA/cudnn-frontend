@@ -12,7 +12,9 @@ key tile index, so every query tile accumulates its key tiles in index order. A 
 from a per-head ticket when it starts, so the tiles it waits for always belong to CTAs that are already
 running; causal CTAs walk the query tiles from the sequence end down to their diagonal, unmasked CTAs walk
 them upward. Consecutive CTAs take consecutive key tiles of one head, so co-resident CTAs stream the same Q / dO rows
-and add into the same dQ rows while those lines are still in L2.
+and add into the same dQ rows while those lines are still in L2. A causal launch with few CTAs, or an ordered relay over at
+most 64 key tiles, instead hands out each head's tiles in four rounds of consecutive tiles, so the long low-index tiles of
+every head start in the first round rather than at the end of the launch.
 
 Sequence lengths need not be tile multiples: tail loads zero-fill, tail stores clip, tail query columns
 and key rows are masked before the exponent. Grouped heads walk the group's query heads inside every query step.
@@ -70,6 +72,11 @@ HALF_ROWS = STEP_ROWS // SPLIT
 STAGES = 1 if HALVES > 1 else 2 if WIDE else 3
 DS_BUFS = 1 if WIDE or HALVES > 1 else 2
 THREADS = 384
+CAUSAL_ROUNDS = 4  # causal launches hand out every head's key tiles in this many rounds of consecutive tiles
+# Rounds pay where the last long tile's tail is a large share of the launch: small grids, or an ordered relay over a short
+# chain of key tiles. Elsewhere head-major L2 reuse wins.
+ROUNDS_MAX_CTAS = 2048
+ROUNDS_MAX_ORDERED_TILES = 64
 # at 232 consumer registers ptxas spills the D 192 x 128 and D 256 step loops to the stack
 PRODUCER_REGS = 24 if WIDE or HALVES > 1 else 32
 CONSUMER_REGS = 240 if WIDE or HALVES > 1 else 232
@@ -636,8 +643,27 @@ def bprop_sm90_kernel(
     block, _, batch = cute.arch.block_idx()
     # consecutive CTAs take consecutive key tiles (and both head-dim halves of each) of one head, so co-resident CTAs share
     # its K / V / Q / dO / dQ lines in L2
-    kv_head = block // (((skv + OWNED_ROWS - 1) // OWNED_ROWS) * HALVES)
+    tiles = (skv + OWNED_ROWS - 1) // OWNED_ROWS
+    unit = block // HALVES
     half = block % HALVES
+    kv_head = unit // tiles
+    if cutlass.const_expr(diagonal_offset is not None):
+        # causal key tiles shrink with their index: hand out a chunk of every head's tiles before the next chunk of any, so
+        # the long tiles of the last heads do not start at the end of the launch
+        grid = cute.arch.grid_dim()
+        use_rounds = grid[0] * grid[2] <= ROUNDS_MAX_CTAS
+        if cutlass.const_expr(ordered):
+            use_rounds = use_rounds | (tiles <= ROUNDS_MAX_ORDERED_TILES)
+        # branch, not select: the divisions below slow the head-major launches measurably
+        if use_rounds:
+            heads = grid[0] // (tiles * HALVES)
+            chunk = (tiles + CAUSAL_ROUNDS - 1) // CAUSAL_ROUNDS
+            full = tiles // chunk
+            kv_head = _select_i32(
+                unit < full * chunk * heads,
+                (unit % (chunk * heads)) // chunk,
+                (unit - full * chunk * heads) // cute.math.max(tiles - full * chunk, cutlass.Int32(1)),
+            )
     slab = cutlass.Array(cutlass.Uint8, SMEM_BYTES, alignment=1024, space=cutlass.AddressSpace.smem)
     bars = _bars(slab)
     ticket = _view(slab, TICKET, cutlass.Int32, 4)
