@@ -112,10 +112,10 @@ def class_mismatch(facts, knobs):
     """The class's rules on a graph its architecture serves; shared with the Rubin row, which runs this body too."""
     if max(facts.d_qk, facts.d_v) > 128:
         return "the SM100 batch-invariant class serves head dims up to 128"
-    if facts.has_key_mask and facts.thd:
-        return "key_mask on the batch-invariant class serves dense or padded queries"
     if template_class(facts) == BI_PREFILL_OPTIMIZED and facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
         return "the prefill-optimized batch-invariant class serves FP16 / BF16 K/V"
+    if template_class(facts) == BI_PREFILL_OPTIMIZED and facts.has_key_mask:
+        return "the prefill-optimized batch-invariant class does not take a key_mask"
     if facts.has_key_mask and facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
         return "key_mask on the batch-invariant class serves FP16 / BF16 K/V"
     if warp_gathered(facts):
