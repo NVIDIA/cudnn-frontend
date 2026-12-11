@@ -233,6 +233,7 @@ _FILLED_AT_BUILD = frozenset(
     "q_strides o_strides k_strides v_strides lse_strides lse_ext scale_softmax_log2 scale_softmax thd_max_sq n_thd_units n_splits split_rows split_sm_count seq_q_lens_addr thd_lens_form thd_origin_ptrs thd_origin_caps o_partial_ptr "
     "block_table_ptr block_table_v_ptr table_strides table_v_strides n_pages gate_ptr gate_strides ragged_q_addr ragged_q_div "
     "score_max_ptr score_sum_exp_ptr score_max_strides score_sum_exp_strides "
+    "final_o_ptr final_lse_ptr final_o_strides final_lse_strides "
     # The bias / kv_mask slots of the sm107 f16 d128-file host (dense-only arms; a THD plan never requests them).
     "bias_ptr bias_strides bias_extents kv_mask_ptr kv_mask_batch_stride inv_scale_softmax o_scale "
     "sf_k_ptr sf_v_ptr sf_k_strides sf_v_strides".split()
@@ -416,6 +417,11 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     put("score_sum_exp_ptr", None)
     put("score_max_strides", (0, 0, 0))
     put("score_sum_exp_strides", (0, 0, 0))
+    # In-launch split reduction: the THD form declines it, so the slots stay null.
+    put("final_o_ptr", None)
+    put("final_lse_ptr", None)
+    put("final_o_strides", (0, 0, 0))
+    put("final_lse_strides", (0, 0, 0))
     # Bias / kv_mask: dense-only slots of the same host; a THD build never binds them (the config factory declines).
     put("bias_ptr", None)
     put("bias_strides", (0, 0, 0))
