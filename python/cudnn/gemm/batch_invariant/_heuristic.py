@@ -20,7 +20,8 @@ class Part:
     """A part's nominal numbers. ``family`` is the compute capability's family (sm_107 / sm_100 / sm_103); ``capacity`` the
     co-resident cluster count per cluster size at the nominal SM count (the driver's GPC-aware occupancy); the rates are per
     SM per cycle, dense bf16 for the MMA; ``l2_bytes`` the L2 size; ``cta_stream_bytes_per_clk`` the most weight bytes per
-    cycle one CTA streams from HBM at bf16 decode, None where unmeasured (that part keeps the general decode placement)."""
+    cycle one CTA streams from HBM at bf16 decode, None where unmeasured (that part keeps the general decode placement);
+    ``decode_b_prefetch_tiles`` the weight k-tiles a bf16 decode CTA prefetches into L2 after its PDL wait (with an early release), 0 where unmeasured."""
 
     family: str
     sm_count: int
@@ -30,6 +31,7 @@ class Part:
     hbm_bytes_per_clk: float = 32.0
     l2_bytes: float = 112 * 2**20
     cta_stream_bytes_per_clk: Optional[float] = None
+    decode_b_prefetch_tiles: int = 0
 
 
 _SM107_CAPACITY = ((1, 204), (2, 102), (4, 42), (8, 20))
@@ -37,8 +39,8 @@ _B200_CAPACITY = ((1, 148), (2, 74), (4, 33), (8, 15))
 
 PART_TABLE: Dict[str, Part] = {
     "sm_107": Part("sm_107", 204, _SM107_CAPACITY, hbm_bytes_per_clk=32.0),
-    "sm_100": Part("sm_100", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20, cta_stream_bytes_per_clk=36.0),
-    "sm_103": Part("sm_103", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20, cta_stream_bytes_per_clk=36.0),
+    "sm_100": Part("sm_100", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20, cta_stream_bytes_per_clk=36.0, decode_b_prefetch_tiles=4),
+    "sm_103": Part("sm_103", 148, _B200_CAPACITY, hbm_bytes_per_clk=28.0, l2_bytes=126.5 * 2**20, cta_stream_bytes_per_clk=36.0, decode_b_prefetch_tiles=4),
 }
 
 CONSTANTS: Dict[str, float] = dict(
