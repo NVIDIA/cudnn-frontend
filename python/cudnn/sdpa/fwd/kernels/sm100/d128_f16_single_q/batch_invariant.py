@@ -114,6 +114,8 @@ def class_mismatch(facts, knobs):
         return "the SM100 batch-invariant class serves head dims up to 128"
     if facts.has_key_mask and facts.thd:
         return "key_mask on the batch-invariant class serves dense or padded queries"
+    if template_class(facts) == BI_PREFILL_OPTIMIZED and facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
+        return "the prefill-optimized batch-invariant class serves FP16 / BF16 K/V"
     if facts.has_key_mask and facts.kv_dtype not in (data_type.HALF, data_type.BFLOAT16):
         return "key_mask on the batch-invariant class serves FP16 / BF16 K/V"
     if warp_gathered(facts):
