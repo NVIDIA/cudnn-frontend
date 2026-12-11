@@ -28,6 +28,7 @@ class _Matmul:
     lda: int
     b_major: str
     out_fmt: str
+    in_fmt: str = "bf16"
 
 
 def _match(graph) -> _Matmul | ScaledMatmul:
@@ -83,9 +84,20 @@ def _match(graph) -> _Matmul | ScaledMatmul:
             raise NotImplementedError("batch_invariant_gemm requires a contiguous bias vector broadcast over rows")
         out = add.outputs["OUT_0"]
 
-    for tensor in (a, b) + ((bias,) if bias is not None else ()):
-        if tensor.is_virtual or tensor.get_data_type() != data_type.BFLOAT16:
-            raise NotImplementedError("batch_invariant_gemm requires BF16 input and bias buffers")
+    # FP32 weight: the TF32 class (the MMA ignores the low 13 mantissa bits); the activation is BF16 (widened exactly) or FP32
+    in_fmt = "tf32" if b.get_data_type() == data_type.FLOAT else "bf16"
+    if in_fmt == "tf32":
+        if b_major_of(b, n, k) != "k":
+            raise NotImplementedError("batch_invariant_gemm with an FP32 weight requires a K-major (N, K) weight")
+        if bias is not None:
+            raise NotImplementedError("batch_invariant_gemm with an FP32 weight takes no bias")
+        for tensor in (a, b):
+            if tensor.is_virtual or tensor.get_data_type() not in ((data_type.BFLOAT16, data_type.FLOAT) if tensor is a else (data_type.FLOAT,)):
+                raise NotImplementedError("batch_invariant_gemm with an FP32 weight requires a BF16 or FP32 activation")
+    else:
+        for tensor in (a, b) + ((bias,) if bias is not None else ()):
+            if tensor.is_virtual or tensor.get_data_type() != data_type.BFLOAT16:
+                raise NotImplementedError("batch_invariant_gemm requires BF16 input and bias buffers")
     if out.is_virtual or out.get_data_type() not in (data_type.BFLOAT16, data_type.FLOAT):
         raise NotImplementedError("batch_invariant_gemm requires a BF16 or FP32 output buffer")
     for tensor in (a, b, out) + ((bias,) if bias is not None else ()):
@@ -96,13 +108,18 @@ def _match(graph) -> _Matmul | ScaledMatmul:
     lda = a.stride[-2] if m > 1 else k
     if a.stride[-1] != 1 or lda < k or lda % 8:
         raise NotImplementedError("batch_invariant_gemm requires row-major A with an aligned leading dimension")
-    if tuple(b.stride[-2:]) == (n, 1):
-        b_major = "n"
-    elif tuple(b.stride[-2:]) == (1, k):
-        b_major = "k"
-    else:
+    b_major = b_major_of(b, n, k)
+    if b_major is None:
         raise NotImplementedError("batch_invariant_gemm requires compact row-major or column-major B")
-    return _Matmul(a, b, out, bias, m, n, k, lda, b_major, "f32" if out.get_data_type() == data_type.FLOAT else "bf16")
+    return _Matmul(a, b, out, bias, m, n, k, lda, b_major, "f32" if out.get_data_type() == data_type.FLOAT else "bf16", in_fmt)
+
+
+def b_major_of(b, n, k):
+    if tuple(b.stride[-2:]) == (n, 1):
+        return "n"
+    if tuple(b.stride[-2:]) == (1, k):
+        return "k"
+    return None
 
 
 def _geometry(shape, strides):
@@ -125,7 +142,7 @@ class _BatchInvariantGemmPlan(CompiledPlan):
             nbytes = storage_slot_bytes(dtype) * (1 + sum((size - 1) * step for size, step in layout))
             reordered = tensor.get_reordering_type() == tensor_reordering.F8_128x4
             # FP32 scalars and scales need 4 bytes; matrix operands and the output are TMA boxes.
-            alignment = 4 if dtype == data_type.FLOAT and tensor is not op.out else 16
+            alignment = 4 if dtype == data_type.FLOAT and tensor not in (op.a, op.b, op.out) else 16
             if self.scaled and tensor is op.b and op.kind == "mxfp8_mxfp4" and devices.compute_capability(device) != (10, 7):
                 # The SM100/SM103 TMA unpacking format requires a 32-byte weight base.
                 alignment = 32
@@ -195,6 +212,14 @@ class BatchInvariantGemmEngine(BaseEngine):
     behavior_notes = (behavior_note.RUNTIME_COMPILATION,)
     numerical_notes = (numerical_note.BATCH_INVARIANT, numerical_note.TENSOR_CORE)
 
+    def get_numerical_notes(self, graph, plan):
+        # An FP32 weight is read as TF32: the backend's vocabulary for that is DOWN_CONVERT_INPUTS.
+        try:
+            op = graph._facts_for(_match)
+        except NotImplementedError:
+            return self.numerical_notes
+        return self.numerical_notes + ((numerical_note.DOWN_CONVERT_INPUTS,) if getattr(op, "in_fmt", "bf16") == "tf32" else ())
+
     def check_support(self, graph):
         self._operation(graph)
 
@@ -218,7 +243,7 @@ class BatchInvariantGemmEngine(BaseEngine):
         else:
             from ._schedule import select_schedule
 
-            select_schedule(op.m, op.n, op.k, op.b_major, device)
+            select_schedule(op.m, op.n, op.k, op.b_major, device, in_fmt=op.in_fmt)
         return op
 
     def build_plan(self, graph, plan, ctx=None):
@@ -233,5 +258,6 @@ class BatchInvariantGemmEngine(BaseEngine):
         else:
             from .kernel import build
 
-            kernel = build(op.m, op.n, op.k, op.lda, op.b_major, op.bias is not None, device, op.out_fmt)
+            a_widen = op.in_fmt == "tf32" and op.a.get_data_type() == data_type.BFLOAT16
+            kernel = build(op.m, op.n, op.k, op.lda, op.b_major, op.bias is not None, device, op.out_fmt, op.in_fmt, a_widen)
         return _BatchInvariantGemmPlan(op, kernel, device)

@@ -22,6 +22,7 @@ from .arithmetic import MMA_K_BLOCKS
 ACC_DTYPE = cutlass.Float32
 IN_DT = {
     "bf16": cutlass.BFloat16,
+    "tf32": cutlass.TFloat32,  # FP32 storage: the kernel views the fp32 operands as TF32
     "e4m3": cutlass.Float8E4M3FN,
     "e5m2": cutlass.Float8E5M2,
     "mxfp8": cutlass.Float8E4M3FN,  # the block-scaled classes: e4m3 elements, UE8M0 scales per 32 (blocks/blockscaled.py)
@@ -41,6 +42,7 @@ OUT_DT = {
 }  # f32: the split class's workspace partials (and the fp8 direct entry's optional fp32 output)
 ALIGN = {
     "bf16": 8,
+    "tf32": 4,
     "f16": 8,
     "e4m3": 16,
     "e5m2": 16,

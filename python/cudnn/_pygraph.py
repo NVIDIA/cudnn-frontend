@@ -1845,7 +1845,7 @@ class pygraph:
             return ()
         if kind == "behavior":
             return tuple(eng.get_behavior_notes(self, cfg) or ())
-        return tuple(getattr(eng, f"{kind}_notes", ()) or ())
+        return tuple(eng.get_numerical_notes(self, cfg) or ())
 
     def _resolve_stream(self, handle: Any, device: Optional[int] = None) -> int:
         """The stream every engine launches on: a supplied handle's (classic set_stream

@@ -20,8 +20,11 @@ MX_FMTS = MXFP8_FMTS + MXFP4_FMTS + MX_MIXED_FMTS  # the UE8M0 formats
 FP4_FMTS = NVFP4_FMTS + MXFP4_FMTS
 BLOCK_SCALED = frozenset(MX_FMTS + NVFP4_FMTS)  # formats whose step takes scale-factor operands (the leaf carries them)
 ALPHA_GIVEN = frozenset(FP4_FMTS + MX_MIXED_FMTS)  # formats whose chain scalar is the caller's alpha, not the product of two per-tensor scales
+#: The TF32 class: FP32 operands read as TF32 by ``kind::tf32`` (the low 13 mantissa bits ignored), FP32 accumulate.
+TF32_FMTS = ("tf32",)
 MMA_K_OF = {
     "bf16": 16,
+    "tf32": 8,
     "e4m3": 32,
     "e5m2": 32,
     "mxfp8": 32,
@@ -36,6 +39,7 @@ MMA_K_OF = {
 }
 ELEM_BITS_OF = {
     "bf16": 16,
+    "tf32": 32,
     "e4m3": 8,
     "e5m2": 8,
     "mxfp8": 8,
@@ -81,6 +85,7 @@ def chunk_unit(in_fmt: str) -> int:
 
 MMA_RATE_OF = {
     "bf16": 1.0,
+    "tf32": 0.5,
     "e4m3": 2.0,
     "e5m2": 2.0,
     "mxfp8": 2.0,

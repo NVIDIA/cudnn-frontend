@@ -476,6 +476,10 @@ class BaseEngine(ABC):
         """
         return self.behavior_notes
 
+    def get_numerical_notes(self, graph: "pygraph", plan: PlanConfig) -> tuple:
+        """Numerical notes for this graph/config, under the same contract as ``get_behavior_notes``."""
+        return self.numerical_notes
+
     def check_support(self, graph: "pygraph") -> None:
         """Raise to decline ``graph``.
 

@@ -169,6 +169,69 @@ def test_batch_invariant_forward_golden(gemm_device, n, k):
     assert_golden(f"batch_invariant_bf16_matmul_n{n}_k{k}_bias", {"a": a, "b": b, "bias": bias}, output, baseline_dir=Path(__file__).with_name("goldens"))
 
 
+def _tf32(t):
+    """The value the MMA reads: binary32 rounded to TF32 (10 mantissa bits), to nearest, ties to even."""
+    i = t.float().view(torch.int32).long()
+    return ((i + 0xFFF + ((i >> 13) & 1)) & ~0x1FFF).to(torch.int32).view(torch.float32)
+
+
+@pytest.mark.parametrize(
+    "n,k,a_dtype",
+    [(72, 264, torch.bfloat16), (64, 8192, torch.bfloat16), (4096, 1024, torch.float32)],
+    ids=["kfold-tail-bf16x", "router-chunks-bf16x", "lm-head-fp32x"],
+)
+def test_batch_invariant_tf32_rows_and_replays(gemm_device, n, k, a_dtype):
+    """FP32 weight read as TF32 against a BF16 or FP32 activation, FP32 output: rows of any batch are the batch's rows."""
+    rng = torch.Generator(device=gemm_device).manual_seed(3217)
+    x = torch.randn((135, k), device=gemm_device, dtype=torch.float32, generator=rng).to(a_dtype)
+    w = torch.randn((n, k), device=gemm_device, dtype=torch.float32, generator=rng) * k**-0.5
+    b = w.T
+    out = assert_replays(build_matmul(x, b, out_dtype=torch.float32))["out"]
+    torch.testing.assert_close(out.double(), _tf32(x).double() @ _tf32(b).double(), atol=1e-4, rtol=1e-4)
+    assert_bitwise(build_matmul(x, b)(), {"out": out.bfloat16()}, "bf16 output is the rounded fp32 output")
+    if a_dtype == torch.bfloat16:
+        assert_bitwise(build_matmul(x.float(), b, out_dtype=torch.float32)(), {"out": out}, "the bf16 activation widens exactly")
+    for lo, hi in ((0, 1), (1, 10), (10, 43), (43, 135)):
+        assert_bitwise(build_matmul(x[lo:hi], b, out_dtype=torch.float32)(), {"out": out[lo:hi]}, f"tokens {lo}:{hi}")
+    rows = [129, 0, 129, 134, 17]
+    assert_bitwise(build_matmul(x[rows], b, out_dtype=torch.float32)(), {"out": out[rows]}, "reorder and duplicate")
+
+
+def test_batch_invariant_tf32_rounds_weight_to_nearest(gemm_device):
+    """The MMA rounds the weight to TF32, to nearest: dyadic values exact in TF32, plus 3/4 of a TF32 ulp, read one ulp up."""
+    rng = torch.Generator().manual_seed(11)
+    a = (torch.randint(-8, 9, (5, 256), generator=rng) / 8).to(device=gemm_device, dtype=torch.bfloat16)
+    w = (torch.randint(-8, 9, (64, 256), generator=rng) / 8).to(device=gemm_device, dtype=torch.float32).T
+    dirty = w + w.abs() * 0.75 * 2.0**-10
+    assert not torch.equal(_tf32(dirty), w)
+    exact = (a.double() @ _tf32(dirty).double()).float()
+    assert_bitwise(assert_replays(build_matmul(a, dirty, out_dtype=torch.float32), repeats=2), {"out": exact})
+
+
+def test_batch_invariant_tf32_declines_n_major_weight(gemm_device):
+    x = torch.randn((4, 256), device=gemm_device, dtype=torch.bfloat16)
+    w = torch.randn((256, 64), device=gemm_device, dtype=torch.float32)
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError):
+        build_matmul(x, w, out_dtype=torch.float32)
+
+
+def test_batch_invariant_tf32_cuda_graph(gemm_device):
+    x = torch.randn((9, 1024), device=gemm_device, dtype=torch.bfloat16)
+    w = torch.randn((2048, 1024), device=gemm_device, dtype=torch.float32) * 1024**-0.5
+    run = build_matmul(x, w.T, out_dtype=torch.float32)
+    out = torch.empty((9, 2048), device=gemm_device, dtype=torch.float32)
+    expected = run()["out"]
+    run(out)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(out)
+    out.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert_bitwise({"out": out}, {"out": expected}, "graph replay")
+
+
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
 def test_batch_invariant_note_rejects_fp16_matmul(gemm_device, out_dtype):
     a = torch.ones((1, 32, 128), device=gemm_device, dtype=torch.float16)

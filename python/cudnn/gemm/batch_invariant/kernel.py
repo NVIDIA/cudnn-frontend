@@ -7,14 +7,18 @@
 
 """BF16 forward GEMM with fixed K16 arithmetic, an optional column bias and a BF16 or FP32 output.
 
-The FP32 output is the value the BF16 output rounds: the same schedule and fold, with the final conversion omitted."""
+The FP32 output is the value the BF16 output rounds: the same schedule and fold, with the final conversion omitted.
+
+The ``tf32`` class takes an FP32 weight that the MMA reads as TF32 (``kind::tf32``, K8 steps, the low 13 mantissa bits ignored)
+against an FP32 activation, or a BF16 one that a cast kernel widens exactly into the workspace first. FP32 accumulate, the
+same fixed K chunking and fold order as the other classes, FP32 or BF16 output."""
 
 from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass import BFloat16, Float32, Int32, Int64
+from cutlass import BFloat16, Float32, Int32, Int64, TFloat32
 
 from cudnn.frost.compiled_cache import compile_cached
 from cudnn.frost.device import device_context
@@ -35,15 +39,45 @@ def _a_box_rows(m, knobs):
     return rows if single and rows < knobs.tile_m else 0
 
 
+_CAST_THREADS = 256
+_CAST_VEC = 8
+
+
+@cute.kernel
+def _widen_kernel(a: cute.Tensor, out: cute.Tensor, rows: Int32):
+    """``out[r, c] = f32(a[r, c])`` (exact: BF16 is a prefix of binary32). Row pitch of ``out`` is K."""
+    bx, by, _ = cute.arch.block_idx()
+    col0 = (bx * _CAST_THREADS + cute.arch.thread_idx()[0]) * _CAST_VEC
+    m, k = a.shape
+    if col0 < k:
+        for i in cutlass.range((m - 1 - by) // rows + 1, unroll=1):
+            row = by + i * rows
+            for j in cutlass.range_constexpr(_CAST_VEC):
+                out[row, col0 + j] = a[row, col0 + j].to(Float32)
+
+
+_widen_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+
+
+@cute.jit
+def _widen(a, out, stream):
+    m, k = a.shape
+    rows = cutlass.min(m, Int32(65535))
+    _widen_kernel(a, out, rows).launch(grid=((k - 1) // (_CAST_THREADS * _CAST_VEC) + 1, rows, 1), block=(_CAST_THREADS, 1, 1), stream=stream)
+
+
 class _Gemm:
-    def __init__(self, b_major, chunks, biased, knobs, out_fmt, pdl, a_box_rows=0):
+    def __init__(self, b_major, chunks, biased, knobs, out_fmt, pdl, a_box_rows=0, in_fmt="bf16", a_widen=False):
+        self.in_fmt = in_fmt
+        self.in_dt = TFloat32 if in_fmt == "tf32" else BFloat16
+        self.a_widen = a_widen  # tf32 with a BF16 activation: widen it into the workspace first
         self.b_major = b_major
         self.chunks = chunks
         self.biased = biased
         self.out_dtype = OUT_DT[out_fmt]
         self.workspace_split = chunks > 1 and not knobs.cta_chunks and knobs.cluster_k == 1
         body = BiasedBlockGemm if biased and not self.workspace_split else BlockGemm
-        self.body = body(knobs, "bf16", "f32" if self.workspace_split else out_fmt, cta_chunks=knobs.cta_chunks, enable_pdl=pdl, a_box_rows=a_box_rows)
+        self.body = body(knobs, in_fmt, "f32" if self.workspace_split else out_fmt, cta_chunks=knobs.cta_chunks, enable_pdl=pdl, a_box_rows=a_box_rows)
 
     @cute.jit
     def __call__(
@@ -61,20 +95,36 @@ class _Gemm:
         stream: cuda.CUstream,
     ):
         chunks = self.chunks
+        in_dt = self.in_dt
         kc = cute.assume(k // chunks, divby=8)
         n = cute.assume(n, divby=8)
         row_pitch = cute.assume(lda, divby=8)
         k_stride = cute.assume(Int64(k), divby=8)
         n_stride = cute.assume(Int64(n), divby=8)
         kc_stride = cute.assume(Int64(kc), divby=8)
+        partial_addr = workspace_addr
+        if cutlass.const_expr(self.a_widen):
+            wide_addr = workspace_addr
+            partial_addr = workspace_addr + Int64(m) * k_stride * 4
+            src = cute.make_tensor(
+                cute.make_ptr(BFloat16, a_addr, cute.AddressSpace.gmem, assumed_align=16),
+                cute.make_layout((m, k), stride=(row_pitch, 1)),
+            )
+            wide = cute.make_tensor(
+                cute.make_ptr(Float32, wide_addr, cute.AddressSpace.gmem, assumed_align=16),
+                cute.make_layout((m, k), stride=(k_stride, 1)),
+            )
+            _widen(src, wide, stream)
+            a_addr = wide_addr
+            row_pitch = cute.assume(Int64(k), divby=8)
         a = cute.make_tensor(
-            cute.make_ptr(BFloat16, a_addr, cute.AddressSpace.gmem, assumed_align=16),
+            cute.make_ptr(in_dt, a_addr, cute.AddressSpace.gmem, assumed_align=16),
             cute.make_layout((m, kc, chunks), stride=(row_pitch, 1, kc_stride)),
         )
         # Graph B has shape (K,N); the MMA instruction consumes the transposed (N,K) view.
         b_strides = (k_stride, 1, kc_stride) if self.b_major == "k" else (1, n_stride, kc_stride * n_stride)
         b = cute.make_tensor(
-            cute.make_ptr(BFloat16, b_addr, cute.AddressSpace.gmem, assumed_align=16),
+            cute.make_ptr(in_dt, b_addr, cute.AddressSpace.gmem, assumed_align=16),
             cute.make_layout((n, kc, chunks), stride=b_strides),
         )
         out = cute.make_tensor(
@@ -86,7 +136,7 @@ class _Gemm:
             bias = cute.make_tensor(cute.make_ptr(BFloat16, bias_addr, cute.AddressSpace.gmem, assumed_align=16), cute.make_layout((n,)))
         if cutlass.const_expr(self.workspace_split):
             partials = cute.make_tensor(
-                cute.make_ptr(Float32, workspace_addr, cute.AddressSpace.gmem, assumed_align=16),
+                cute.make_ptr(Float32, partial_addr, cute.AddressSpace.gmem, assumed_align=16),
                 cute.make_layout((m, n, chunks), stride=(n_stride, 1, Int64(m) * n_stride)),
             )
             self.body(a, b, partials, resident, stream)
@@ -105,14 +155,14 @@ class _Compiled:
         self.launch(a, b, out, bias or 0, workspace or 0, *self.args, cuda.CUstream(stream))
 
 
-def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16"):
-    cfg = select_schedule(m, n, k, b_major, device)
+def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16", in_fmt="bf16", a_widen=False):
+    cfg = select_schedule(m, n, k, b_major, device, in_fmt=in_fmt)
     knobs, chunks = cfg.knobs, cfg.chunks
     pdl = graph_pdl_default()
     a_rows = _a_box_rows(m, knobs)
     with device_context(device):
         launch = compile_cached(
-            _Gemm(b_major, chunks, bias, knobs, out_fmt, pdl, a_rows),
+            _Gemm(b_major, chunks, bias, knobs, out_fmt, pdl, a_rows, in_fmt, a_widen),
             *([Int64(0)] * 5),
             Int32(0),
             Int32(0),
@@ -120,12 +170,15 @@ def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16"):
             Int64(0),
             Int32(0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
-            cache_key=f"batch_invariant_persistent_bf16_v2_{b_major}_{chunks}_{int(bias)}_{knobs}"
+            cache_key=f"batch_invariant_persistent_{in_fmt}_v2_{b_major}_{chunks}_{int(bias)}_{knobs}"
             + ("" if out_fmt == "bf16" else f"_{out_fmt}")
+            + ("_widen" if a_widen else "")
             + ("_pdl" if pdl else "")
             + (f"_a{a_rows}" if a_rows else ""),
-            symbol="batch_invariant_gemm_bf16",
+            symbol=f"batch_invariant_gemm_{in_fmt}",
             options="--enable-tvm-ffi",
         )
     workspace_bytes = chunks * m * n * 4 if chunks > 1 and not knobs.cta_chunks and knobs.cluster_k == 1 else 0
+    if a_widen:
+        workspace_bytes += m * k * 4
     return _Compiled(launch, (m, n, k, lda, cfg.resident_clusters), workspace_bytes)

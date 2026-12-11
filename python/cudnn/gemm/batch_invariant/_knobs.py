@@ -17,6 +17,8 @@ from ._formats import BLOCK_K, BLOCK_SCALED, B_ELEM_BITS_OF, ELEM_BITS_OF, FP8_B
 K_BLOCK_VALUES = {"mxfp4w8a": (128, 256), "mxfp4w8a_k64": (128, 256)}
 SWAP_K_BLOCK = {"mxfp4w8a_k64": 256}
 
+#: The dense formats on the ``kind::f16`` / ``kind::tf32`` instructions: N 8 on the 1-CTA instruction, the in-cluster split.
+DENSE_F16_KIND_FMTS = ("bf16", "tf32")
 TILES_N = (32, 64, 128, 192, 256)
 #: The decode tiles: tile N 8 / 16 on the 1-CTA instruction (kind::f16 admits N >= 8 step 8; kind::f8f6f4 N >= 16) and 16
 #: on the 2-CTA one. More CTAs on the weight stream at small M (bytes in flight = CTAs x stages x B-stage bytes).
@@ -41,6 +43,7 @@ SWIZZLES = (1, 2, 4, 8)
 #: TMEM: tile N <= CTA_CHUNKS_MAX_TN[format] (192 under the 512-column budget of the sm_100 block-scaled class, 256 otherwise).
 CTA_CHUNKS_MAX_TN = {
     "bf16": 256,
+    "tf32": 256,
     "e4m3": 256,
     "e5m2": 256,
     "mxfp8": 192,
@@ -189,7 +192,7 @@ class Knobs:
         tm_ok = self.tile_m in TILES_M[two]
         # the decode tiles: N 16 on both CTA groups; N 8 on the 1-CTA kind::f16 instruction only
         tn_ok = (32 <= self.tile_n <= 256 and self.tile_n % 32 == 0) or (
-            self.tile_n in TILES_N_DENSE_NARROW and (self.tile_n >= 16 or (not two and in_fmt == "bf16"))
+            self.tile_n in TILES_N_DENSE_NARROW and (self.tile_n >= 16 or (not two and in_fmt in DENSE_F16_KIND_FMTS))
         )
         ok = ok and tm_ok and tn_ok and self.cluster_k in CLUSTER_K_DENSE and not self.swap_ab
         if self.cta_chunks:
@@ -197,7 +200,7 @@ class Knobs:
         if self.cluster_k > 1:
             ok = (
                 ok
-                and in_fmt == "bf16"
+                and in_fmt in DENSE_F16_KIND_FMTS
                 and cm == 1
                 and cn == 1
                 and not two
@@ -226,7 +229,7 @@ def can_implement(
         return False
     if knobs.cta_chunks and chunks == 1:
         return False  # the in-CTA chunk fold is a record of the split classes only
-    if in_fmt != "bf16" and knobs.tile_n < 32 and knobs.use_2cta_instrs and b_major == "n":
+    if in_fmt not in DENSE_F16_KIND_FMTS and knobs.tile_n < 32 and knobs.use_2cta_instrs and b_major == "n":
         return False
     Kc, al_in = K // chunks, 128 // B_ELEM_BITS_OF[in_fmt]
     # the output is stored directly (no fp32 workspace) by the unsplit class and by the in-CTA and in-cluster chunk folds
@@ -289,7 +292,7 @@ def knob_product(
                     if two and cl[0] % 2:
                         continue
                     # well_formed takes the dense in-cluster split only for bf16 on a 1-CTA, 1x1 cluster
-                    cks = CLUSTER_K if bs else CLUSTER_K_DENSE if in_fmt == "bf16" and not two and cl == (1, 1) else (1,)
+                    cks = CLUSTER_K if bs else CLUSTER_K_DENSE if in_fmt in DENSE_F16_KIND_FMTS and not two and cl == (1, 1) else (1,)
                     for raster in RASTERS:
                         for sw in swizzles:
                             for ck in cks:
