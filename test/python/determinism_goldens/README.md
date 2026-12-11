@@ -4,6 +4,20 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM120 THD-Q paged-KV half forward, packed GQA (2026-12-09 PT)
+
+`sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_packed_determinism` runs the same harness with the
+GQA group packed into the 128-row query tile (H8/KH2, 32 tokens per tile) on engine 20544: BF16 D64 N128 and FP16 D128 N64.
+The checks match the section below, window and sink included; goldens are
+`9e65719bf18ebccb/sdpa-half-d{64,128}-thd-paged-*-pack1-*-sm120-m128.json` (two new files, recorded with
+`CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_packed_determinism or thd_wide_determinism or thd_determinism"` | 12 passed (the two cases above plus the ten THD cases below) |
+
+Not covered: SM121, packed THD at widths other than D64 / D128 (declined), and equality between packed and unpacked plans.
+
 ### DeCo attention forward (2026-12-09 PT)
 
 `cudnn.ops.deco_attention_forward` (experimental; `python/cudnn/deco_attention/`), forward only. Operands come from
