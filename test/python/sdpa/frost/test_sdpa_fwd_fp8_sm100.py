@@ -1856,7 +1856,7 @@ def test_fp8_decode_s_scales_scale_o_on_every_plan(d, H_q, H_kv, S_q, mask):
             continue
         try:
             g.build_plan_at_index(i)
-        except Exception:  # noqa: BLE001 -- declining the graph is allowed
+        except (cudnn.cudnnGraphNotSupportedError, NotImplementedError):  # a decline; anything else fails the test
             continue
         ws = torch.empty(max(g.get_workspace_size(), 1), device="cuda", dtype=torch.uint8)
         outs = []
