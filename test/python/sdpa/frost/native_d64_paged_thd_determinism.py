@@ -3,6 +3,8 @@
 """Fixed-payload compact THD batch checks for page loads: SM107 native D64, the D512 2x2 and shared D256-envelope bodies, and the
 SM120 half general tile (``arch="sm120"``)."""
 
+import math
+
 import pytest
 import torch
 
@@ -19,11 +21,13 @@ from sm107_half_test_utils import _rubin_only
         ("bfloat16", 1, True, 64),
     ],
 )
-def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1, d=64, arch="sm107", tile_m=None, d_v=None):
+def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, split_kv=1, d=64, arch="sm107", tile_m=None, d_v=None, stats_log2=False):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100, SdpaFwdDslSm120
 
     if arch == "sm107":
         _rubin_only()
+    # The SM120 packed combine folds the sink into split partials; the SM100 split runs without one.
+    with_sink = split_kv == 1 or arch == "sm120"
     dtype = getattr(torch, dtype_name)
     d_v = d_v or d
     kv_dtype = getattr(torch, kv_name or dtype_name)
@@ -69,7 +73,7 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
                 is_causal=True,
                 causal_bottom_right=True,
                 window_size_left=73,
-                has_sink=split_kv == 1,
+                has_sink=with_sink,
                 seq_kv_lens_present=True,
                 paged_page_size=page,
                 paged_max_seq_len_kv=page * blocks,
@@ -77,6 +81,7 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
                 split_kv=split_kv,
                 pack_gqa=packed,
                 tile_n=tile_n,
+                stats_log2=stats_log2,
                 **({"tile_m": tile_m} if tile_m is not None else {}),
             )
             api.check_support()
@@ -103,7 +108,7 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
             v,
             obind,
             lflat,
-            sinks=sink if split_kv == 1 else None,
+            sinks=sink if with_sink else None,
             seq_q_lens=ql,
             seq_kv_lens=kl,
             block_table=tables[0],
@@ -125,9 +130,9 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
             diagonal = torch.arange(nq)[:, None] + nk - nq
             keys = torch.arange(nk)[None, :]
             scores.masked_fill_((keys > diagonal) | (keys < diagonal - 73), -torch.inf)
-            all_scores = torch.cat([scores, sink.cpu().double().view(h, 1, 1).expand(h, nq, 1)], -1) if split_kv == 1 else scores
+            all_scores = torch.cat([scores, sink.cpu().double().view(h, 1, 1).expand(h, nq, 1)], -1) if with_sink else scores
             ref_o = (all_scores.softmax(-1)[..., :nk].nan_to_num() @ vv).transpose(0, 1)
-            ref_lse = all_scores.logsumexp(-1).t()
+            ref_lse = all_scores.logsumexp(-1).t() * (math.log2(math.e) if stats_log2 else 1.0)
             torch.testing.assert_close(oflat[offset : offset + nq].cpu().double(), ref_o, atol=0.003, rtol=0.02)
             torch.testing.assert_close(lflat[offset : offset + nq].cpu().double(), ref_lse, atol=0.0006, rtol=0)
             offset += nq
@@ -147,6 +152,8 @@ def test_thd_batch_and_golden(dtype_name, cga, packed, tile_n, kv_name=None, spl
     split_tag = f"-split{split_kv}" if split_kv > 1 else ""
     arch_tag = f"-{arch}-m{tile_m}" if arch != "sm107" else ""
     width = f"d{d}" if d_v == d else f"d{d}v{d_v}"
+    if stats_log2:  # the goldens record natural-log Stats; the reference above checks the base
+        return
     assert_golden(f"sdpa-half-{width}-thd-paged-{dtype_name}{storage}-cga{cga}-pack{int(packed)}-n{tile_n}{split_tag}{arch_tag}", inputs, actual)
 
 

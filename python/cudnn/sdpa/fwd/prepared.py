@@ -175,6 +175,7 @@ class ThdLaunchSpec:
     build with immutable declared geometry."""
 
     __slots__ = (
+        "pointer_split",
         "nvfp4_kv",
         "kv_scale_th",
         "fn",
@@ -362,6 +363,8 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
     s.n_q_lens, s.n_kv_lens, s.lens_form = int(plan.n_q_lens), int(plan.n_kv_lens), int(plan.lens_form)
     s.off_o_desc, s.scratch_bytes = int(plan.off_o_desc), int(plan.scratch_bytes)
     s.split_workspace = getattr(plan, "split_workspace", None)
+    # A pointer host's split (the SM120 general tile) reserves no per-sequence tensor maps ahead of its partials.
+    s.pointer_split = s.split_workspace is not None and bool(getattr(plan, "pointer_split", False))
     # The batch-invariant D256 prefill binds its merged-O scratch (at this workspace offset) in o_partial_ptr; -1 = none.
     s.bi_om_offset = int(getattr(plan, "bi_om_offset", -1))
     s.bi_om_lock_words = int(getattr(plan, "bi_om_lock_words", 0))
@@ -541,7 +544,14 @@ def build_thd_spec(api, *, scale_softmax: Optional[float]) -> ThdLaunchSpec:
         and not getattr(_pybind_module._SdpaThdBinder, "supports_nonpaged_d64_packed_split", False)
     ):
         raise NotImplementedError("nonpaged D64 THD split requires rebuilding the native extension")
-    if s.split_workspace is not None and s.cga_tile_m == 64 and not getattr(_pybind_module._SdpaThdBinder, "supports_sm90_paged_packed_split", False):
+    if s.pointer_split and not getattr(_pybind_module._SdpaThdBinder, "supports_pointer_paged_packed_split", False):
+        raise NotImplementedError("SM120 paged THD split requires rebuilding the native extension")
+    if (
+        s.split_workspace is not None
+        and s.cga_tile_m == 64
+        and not s.pointer_split
+        and not getattr(_pybind_module._SdpaThdBinder, "supports_sm90_paged_packed_split", False)
+    ):
         raise NotImplementedError("SM90 paged THD split requires rebuilding the native extension")
     if s.quant is not None and s.paged and not getattr(_pybind_module._SdpaThdBinder, "supports_paged_fp8_physical_origins", False):
         raise NotImplementedError("paged FP8 THD requires rebuilding the native extension")

@@ -1265,7 +1265,10 @@ def _prepared_decline_reason(capabilities: Capabilities, facts: "ga.SdpaGraphFac
             # paged D128 THD leg instead owns bounded packed partial regions.
             return (
                 None
-                if _thd_decode_leg(capabilities, facts) or thd_split_domain(capabilities, facts) or sm90_paged_thd_domain(capabilities, facts)
+                if _thd_decode_leg(capabilities, facts)
+                or thd_split_domain(capabilities, facts)
+                or sm90_paged_thd_domain(capabilities, facts)
+                or sm120_thd_split_domain(capabilities, facts)
                 else "prepared THD overrides cannot use split-KV"
             )
         return None
@@ -1575,6 +1578,11 @@ def effective_tile_ns(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kn
     return capabilities.tile_ns
 
 
+def thd_stats_ragged(facts: "ga.SdpaGraphFacts") -> bool:
+    """No Stats output, or Stats in the packed ragged layout a THD split's combine writes (not padded per sequence)."""
+    return facts.stats_t is None or getattr(facts.stats_t, "ragged_offset", None) is not None
+
+
 def sm90_paged_thd_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
     """SM90 half THD queries over paged K/V (the three-WG body): PackGQA and the packed split apply."""
     return (
@@ -1582,7 +1590,21 @@ def sm90_paged_thd_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts"
         and facts.thd
         and facts.has_paged_kv
         and not (facts.is_fp8 or facts.is_mxfp8 or facts.has_epilogue_gate)
-        and (facts.stats_t is None or getattr(facts.stats_t, "ragged_offset", None) is not None)
+        and thd_stats_ragged(facts)
+    )
+
+
+def sm120_thd_split_domain(capabilities: Capabilities, facts: "ga.SdpaGraphFacts") -> bool:
+    """SM120 half THD queries over paged K/V on the general tile: compact per-token partials and the packed combine. The legacy
+    SM120 policy row (no implementation) delegates these shapes to the general tile, so it proposes the split too."""
+    return (
+        capabilities.sm_lo == 120
+        and capabilities.implementation in ("", _SM120_F16_GENERAL)
+        and (facts.d_qk, facts.d_v) in _SM120_HALF_EXACT_SHAPES - {_SM120_D256}
+        and facts.thd
+        and facts.has_paged_kv
+        and not (facts.is_fp8 or facts.is_mxfp8 or facts.has_epilogue_gate)
+        and thd_stats_ragged(facts)
     )
 
 
@@ -1590,6 +1612,8 @@ def packed_thd_split(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", kno
     """Whether these knobs split a THD graph through the prepared packed split host (``_thd_split_host``)."""
     if capabilities.sm_lo == 90:
         return knobs.cga in (None, 1) and (knobs.split_kv or 1) > 1 and sm90_paged_thd_domain(capabilities, facts)
+    if capabilities.sm_lo == 120:
+        return (knobs.split_kv or 1) > 1 and not sm120_decode_tile(capabilities, knobs.tile_m) and sm120_thd_split_domain(capabilities, facts)
     split_cga = knobs.cga if knobs.cga is not None else (1 if (facts.d_qk, facts.d_v) == (64, 64) else 2)
     return (
         split_cga == (2 if (facts.d_qk, facts.d_v) in ((256, 256), SM100_NATIVE_D576_SHAPE) else 1)
@@ -3251,8 +3275,9 @@ def mismatch(capabilities: Capabilities, facts: "ga.SdpaGraphFacts", knobs: Opti
                 and (knobs.split_kv or 1) > 1
                 and knobs.tile_m not in (16, 32)
                 and _selected_d_shape(capabilities, facts, knobs) not in WIDE_F16_FLAVORS
+                and not packed_thd_split(capabilities, facts, knobs)
             ):
-                return "SM120 paged KV split requires a decode tile (tile_m=16 or 32) or a D512/D576 tile"
+                return "SM120 paged KV split requires a decode tile (tile_m=16 or 32), a D512/D576 tile, or THD queries on the general tile"
             # The D256 template pages through TMA boxes, which cannot widen FP8 pages.
             if (
                 knobs is not None
