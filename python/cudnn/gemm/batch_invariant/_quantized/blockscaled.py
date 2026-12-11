@@ -1112,7 +1112,7 @@ class BlockScaledGemm:
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
-        tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=BAR_TMEM_ALLOC, num_threads=THREADS)
+        tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=BAR_TMEM_ALLOC, num_threads=32 * (len(EPILOGUE_WARPS) + 1))
         tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -1232,7 +1232,9 @@ class BlockScaledGemm:
         tile_sched = TileScheduler.create(tile_sched_params, sched_bidx, sched_grid)
         pipeline_init_wait(cluster_shape_mn=sync_shape)
         tmem.allocate(st.num_tmem_alloc_cols)
-        tmem.wait_for_alloc()
+        # Only MMA and epilogue warps consume TMEM. The TMA warp can start its first transfer during allocation.
+        if warp_idx < TMA_WARP:
+            tmem.wait_for_alloc()
         tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
 
         # --- roles

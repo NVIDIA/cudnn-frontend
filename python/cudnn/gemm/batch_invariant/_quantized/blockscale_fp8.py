@@ -755,7 +755,7 @@ class BlockScaleFp8Gemm:
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32 * len(PROMO_WARPS)),
             defer_sync=True,
         )
-        tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=BAR_TMEM_ALLOC, num_threads=THREADS_BS)
+        tmem_alloc_barrier = pipeline.NamedBarrier(barrier_id=BAR_TMEM_ALLOC, num_threads=32 * (len(PROMO_WARPS) + 1))
         tmem = cutlass.memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
             barrier_for_retrieve=tmem_alloc_barrier,
@@ -851,7 +851,9 @@ class BlockScaleFp8Gemm:
         tile_sched = TileScheduler.create(tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim())
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
         tmem.allocate(st.num_tmem_alloc_cols)
-        tmem.wait_for_alloc()
+        # Only the promotion and MMA warps consume TMEM. The TMA warp can start its first transfer during allocation.
+        if warp_idx <= MMA_WARP_BS:
+            tmem.wait_for_alloc()
         tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
 
         # --- roles
