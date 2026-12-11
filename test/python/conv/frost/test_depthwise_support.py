@@ -18,7 +18,7 @@ def test_plain_convolution_only(monkeypatch, suffix):
 
     monkeypatch.setattr(engine_base, "compute_capability", lambda ordinal: (10, 0))
     monkeypatch.setattr(device, "compute_capability", lambda ordinal: (10, 0))
-    with pytest.raises(NotImplementedError, match="suffix"):
+    with pytest.raises(NotImplementedError, match="plain convolution"):
         ConvDepthwiseEngine().check_support(graph_for(suffix=suffix))
 
 
