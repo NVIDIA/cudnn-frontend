@@ -430,6 +430,11 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, ep_size,
 
         with preflight(stage="public shared build numerical reference"):
             expected, first, shared_reference = reference(source)
+            # A 128-bit router vector carries two tokens at K=2. Each warp
+            # scatters its even-token entries before its odd-token entries.
+            token_indices = torch.arange(capacity, device=device)
+            routed_order = torch.cat([torch.cat((warp[::2], warp[1::2])) for warp in token_indices.split(64)])
+            routed_preact_reference = source[routed_order, 0]
 
         def forward(activation, indices, weights, destinations):
             return op.training_forward(activation, indices, weights, weights=routed, out=destinations, shared_weights=shared)
@@ -447,8 +452,8 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, ep_size,
             assert out.valid_route_counts.tolist() == [capacity, capacity]
             assert out.expert_offsets.tolist() == [256, 512]
             for start in (0, 256):
-                assert torch.equal(out.fc1_preact[start : start + capacity, 0], source[:, 0])
-                assert torch.equal(out.fc1_preact[start : start + capacity, 32], source[:, 0])
+                assert torch.equal(out.fc1_preact[start : start + capacity, 0], routed_preact_reference)
+                assert torch.equal(out.fc1_preact[start : start + capacity, 32], routed_preact_reference)
             assert torch.equal(out.shared_fc1_preact[:capacity, 0], source[:, 0])
             assert torch.equal(out.shared_fc1_preact[:capacity, 32], source[:, 0])
             saved = snapshot({"preact": out.shared_fc1_preact[:capacity], "a": out.shared_fc1_a[:capacity], "sfa": out.shared_fc1_sfa})
@@ -474,11 +479,6 @@ def test_shared_expert_bf16_public_forward(torchrun_world, monkeypatch, ep_size,
             # With two experts and P=640, the maximum logical capacity is 513.
             # Expert-major truncation admits 513 rows of the first expert.
             keep = max(0, min(capacity, 513 - rank * capacity))
-            # Each router lane reads a 128-bit vector of Int32 indices
-            # (two tokens at K=2). The warp scatters its even-token entries
-            # first, then the odd-token entries for the same expert.
-            token_indices = torch.arange(capacity, device=device)
-            routed_order = torch.cat([torch.cat((warp[::2], warp[1::2])) for warp in token_indices.split(64)])
             retained = routed_order[:keep]
             overflow_reference = torch.zeros_like(source)
             overflow_reference[:, 0] = shared_reference.to(torch.bfloat16)
