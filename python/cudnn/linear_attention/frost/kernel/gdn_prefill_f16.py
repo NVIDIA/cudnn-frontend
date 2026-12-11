@@ -3019,9 +3019,7 @@ def compute1_warp_group(
                                     o_scale_vals.append(cute.math.exp2(token_log - prefix_start, fastmath=True))
                             else:
                                 for k in cutlass.range_constexpr(num_vals):
-                                    o_scale_vals.append(
-                                        cute.math.exp2(sCumsumToken[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), rescale_slot], fastmath=True)
-                                    )
+                                    o_scale_vals.append(cute.math.exp2(sCumsumToken[(lane_idx % 4) * 2 + ((k // 4) * 8 + k % 2), rescale_slot], fastmath=True))
                         q_state_ptrs = []
                         q_state_vecs = []
                         for half in cutlass.range_constexpr(dv_halves):
