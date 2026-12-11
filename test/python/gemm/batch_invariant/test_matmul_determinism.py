@@ -14,21 +14,95 @@ from .matmul import build_matmul, execute_native, native_matmul
 pytestmark = pytest.mark.L0
 
 
-@pytest.mark.parametrize("n,k,biased", [(72, 264, False), (128, 8192, True)], ids=["kfold-tail", "four-chunks-bias"])
-def test_batch_invariant_rows_and_replays(gemm_device, n, k, biased):
+@pytest.mark.parametrize(
+    "n,k,biased,out_dtype",
+    [(72, 264, False, torch.bfloat16), (128, 8192, True, torch.bfloat16), (72, 264, True, torch.float32), (128, 8192, True, torch.float32)],
+    ids=["kfold-tail", "four-chunks-bias", "kfold-tail-bias-fp32", "four-chunks-bias-fp32"],
+)
+def test_batch_invariant_rows_and_replays(gemm_device, n, k, biased, out_dtype):
     rng = torch.Generator(device=gemm_device).manual_seed(981)
     x = torch.randn((135, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
     b = (torch.randn((n, k), device=gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5).T
     bias = torch.randn((1, n), device=gemm_device, dtype=torch.bfloat16, generator=rng) if biased else None
-    out = assert_replays(build_matmul(x, b, bias))["out"]
+    out = assert_replays(build_matmul(x, b, bias, out_dtype))["out"]
+    assert out.dtype == out_dtype
     ref = x.double() @ b.double()
     if biased:
         ref += bias.double()
-    torch.testing.assert_close(out.double(), ref, atol=0.01, rtol=0.01)
+    tol = 1e-4 if out_dtype == torch.float32 else 0.01
+    torch.testing.assert_close(out.double(), ref, atol=tol, rtol=tol)
+    if out_dtype == torch.float32:
+        # The BF16 output rounds exactly the value the FP32 output stores.
+        assert_bitwise(build_matmul(x, b, bias)(), {"out": out.bfloat16()}, "bf16 output is the rounded fp32 output")
 
     rows = [129, 0, 129, 134, 17]
-    assert_bitwise(build_matmul(x[rows], b.contiguous(), bias)(), {"out": out[rows]}, "reorder and duplicate")
-    assert_bitwise(build_matmul(x[129:130], b, bias)(), {"out": out[129:130]}, "rollout row")
+    assert_bitwise(build_matmul(x[rows], b.contiguous(), bias, out_dtype)(), {"out": out[rows]}, "reorder and duplicate")
+    assert_bitwise(build_matmul(x[129:130], b, bias, out_dtype)(), {"out": out[129:130]}, "rollout row")
+
+
+def test_batch_invariant_decode_rows_match_the_batch(gemm_device):
+    """Decode token counts load a short A box (8, 16, 32 rows); their rows equal the full batch's."""
+    rng = torch.Generator(device=gemm_device).manual_seed(77)
+    x = torch.randn((80, 2048), device=gemm_device, dtype=torch.bfloat16, generator=rng)
+    w = torch.randn((8192, 2048), device=gemm_device, dtype=torch.bfloat16, generator=rng) * 2048**-0.5
+    out = build_matmul(x, w.T)()["out"]
+    torch.testing.assert_close(out.double(), x.double() @ w.double().T, atol=0.01, rtol=0.01)
+    for m in (1, 9, 17, 33):
+        assert_bitwise(build_matmul(x[80 - m :], w.T)(), {"out": out[80 - m :]}, f"tokens {m}")
+
+
+@pytest.mark.parametrize("n,k", [(64, 2048), (128, 4096), (256, 7168)], ids=["experts64", "experts128", "experts256"])
+def test_batch_invariant_fp32_router_logits(gemm_device, n, k):
+    """Router GEMM: tokens x hidden against an (experts, hidden) weight, FP32 logits.
+
+    The three weights take two, two and four K chunks."""
+    rng = torch.Generator(device=gemm_device).manual_seed(4242)
+    x = torch.randn((1000, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
+    w = torch.randn((n, k), device=gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5
+    logits = assert_replays(build_matmul(x, w.T, out_dtype=torch.float32))["out"]
+    ref = x.double() @ w.double().T
+    torch.testing.assert_close(logits.double(), ref, atol=1e-4, rtol=1e-4)
+    rounded = build_matmul(x, w.T)()["out"]
+    assert_bitwise({"out": rounded}, {"out": logits.bfloat16()}, "bf16 output is the rounded fp32 output")
+    assert (logits.double() - ref).abs().max() * 16 < (rounded.double() - ref).abs().max()
+
+    for lo, hi in ((0, 1), (1, 8), (8, 41), (41, 1000)):
+        assert_bitwise(build_matmul(x[lo:hi], w.T, out_dtype=torch.float32)(), {"out": logits[lo:hi]}, f"tokens {lo}:{hi}")
+    rows = [999, 0, 3, 3, 512, 17, 128]
+    assert_bitwise(build_matmul(x[rows], w.T, out_dtype=torch.float32)(), {"out": logits[rows]}, "reorder and duplicate")
+
+
+@pytest.mark.parametrize(
+    "chunks,biased,out_dtype",
+    [(2, True, torch.bfloat16), (4, False, torch.float32), (8, True, torch.float32)],
+    ids=["two-bias-bf16", "four-fp32", "eight-bias-fp32"],
+)
+def test_batch_invariant_cluster_fold_matches_workspace_and_cta_fold(gemm_device, monkeypatch, chunks, biased, out_dtype):
+    """The three folds of one chunk count produce the same bytes; partial M and N tiles, a single row."""
+    from cudnn.gemm.batch_invariant import _schedule
+    from cudnn.gemm.batch_invariant._knobs import Knobs
+
+    rng = torch.Generator(device=gemm_device).manual_seed(77)
+    m, n, k = 37, 264, 896 * chunks
+    x = torch.randn((m, k), device=gemm_device, dtype=torch.bfloat16, generator=rng)
+    w = (torch.randn((n, k), device=gemm_device, dtype=torch.bfloat16, generator=rng) * k**-0.5).T
+    bias = torch.randn((1, n), device=gemm_device, dtype=torch.bfloat16, generator=rng) if biased else None
+    # Pin the chunk count and the placement; the schedule cache would otherwise key both placements alike.
+    monkeypatch.setattr(_schedule, "_schedule_for_profile", _schedule._schedule_for_profile.__wrapped__)
+    monkeypatch.setattr(_schedule, "chunks_for", lambda N, K, fmt="bf16": chunks)
+
+    def build(rows, **fold):
+        knobs = Knobs(mma_tiler_mn=(64, 32), cluster_shape_mn=(1, 1), use_2cta_instrs=False, **fold)
+        monkeypatch.setattr(_schedule, "knob_product", lambda **kwargs: (knobs,))
+        return build_matmul(x[rows], w, bias, out_dtype)
+
+    expected = assert_replays(build(slice(None)))
+    ref = x.double() @ w.double() + (bias.double() if biased else 0)
+    tol = 1e-4 if out_dtype == torch.float32 else 0.01
+    torch.testing.assert_close(expected["out"].double(), ref, atol=tol, rtol=tol)
+    assert_bitwise(assert_replays(build(slice(None), cta_chunks=True)), expected, "in-CTA fold vs workspace split")
+    assert_bitwise(assert_replays(build(slice(None), cluster_k=chunks)), expected, "in-cluster fold vs workspace split")
+    assert_bitwise(build(slice(29, 30), cluster_k=chunks)(), {"out": expected["out"][29:30]}, "in-cluster fold, one row")
 
 
 @pytest.mark.gpu_exclusive
@@ -90,11 +164,14 @@ def test_batch_invariant_forward_golden(gemm_device, n, k):
     output = assert_replays(build_matmul(a, b, bias), repeats=2)
     expected = (a.double() @ b.double() + bias.double()).bfloat16()
     assert_bitwise(output, {"out": expected})
+    exact = (a.double() @ b.double() + bias.double()).float()
+    assert_bitwise(assert_replays(build_matmul(a, b, bias, torch.float32), repeats=2), {"out": exact}, "fp32 output")
     assert_golden(f"batch_invariant_bf16_matmul_n{n}_k{k}_bias", {"a": a, "b": b, "bias": bias}, output, baseline_dir=Path(__file__).with_name("goldens"))
 
 
-def test_batch_invariant_note_rejects_fp16_matmul(gemm_device):
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+def test_batch_invariant_note_rejects_fp16_matmul(gemm_device, out_dtype):
     a = torch.ones((1, 32, 128), device=gemm_device, dtype=torch.float16)
     b = torch.ones((1, 128, 64), device=gemm_device, dtype=torch.float16)
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
-        build_matmul(a, b)
+        build_matmul(a, b, out_dtype=out_dtype)

@@ -90,7 +90,6 @@ class TestHalfForwardOwnerRegressions:
     test_wide_thd_batch_and_golden = staticmethod(_paged_thd.test_wide_thd_batch_and_golden)
 
 
-@requires_rubin
 @pytest.mark.L0
 class TestSparseDecodeForwardRegressions:
     """Exercise the reference ABI and explicit decode body through the CI entry."""
@@ -117,6 +116,17 @@ class TestE4M3PeakedRowTailMass:
 
 
 @requires_rubin
+class TestSignedRuntimeScale:
+    """Keep the signed and zero attn_scale regressions in the selected SM107 CI entry."""
+
+    from sdpa.frost import test_sdpa_bwd_dsl_sm107 as _bwd
+    from sdpa.frost import test_sdpa_fwd_dsl_sm107 as _fwd
+
+    test_runtime_attn_scale = staticmethod(_bwd.test_runtime_attn_scale_on_the_sm107_lane)
+    test_standalone_zero_attn_scale = staticmethod(_fwd.test_standalone_zero_attn_scale_on_the_sm107_lane)
+
+
+@requires_rubin
 class TestD256HalfSplitOrigins:
     """Keep the shared half D256 origin regression in the selected SM107 CI entry."""
 
@@ -136,6 +146,29 @@ class TestD128Fp8PhysicalOrigins:
     test_independent_origins_rebind_replay = staticmethod(_origins.test_independent_origins_rebind_replay)
     test_origins_without_total_hints = staticmethod(_origins.test_origins_without_total_hints)
     test_origin_golden = staticmethod(_origins.test_origin_golden)
+
+
+@requires_rubin
+class TestNativeFp8WholeGroupPack:
+    """Whole-group PackGQA on the paged D64 / D128 per-tensor FP8 multi-Q body: dead tail rows write nothing."""
+
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+    from sdpa.frost import native_fp8_decode_determinism as _determinism
+
+    test_whole_group_pack = staticmethod(_decode.test_native_fp8_whole_group_pack)
+    test_whole_group_replay_batch = staticmethod(_determinism.test_whole_group_replay_batch)
+
+
+@requires_rubin
+class TestNativeFp8PagedSwapAB:
+    """Paged D128 per-tensor FP8 decode on the swap-AB body: replay, batch-order and warm-refill bytes."""
+
+    from sdpa.frost import native_fp8_decode_determinism as _determinism
+
+    test_replay_batch = staticmethod(_determinism.test_replay_batch)
+    test_golden = staticmethod(_determinism.test_golden)
+    test_warm_refill = staticmethod(_determinism.test_warm_refill)
+    test_whole_group_swap_ab_replay_batch = staticmethod(_determinism.test_whole_group_swap_ab_replay_batch)
 
 
 @requires_rubin

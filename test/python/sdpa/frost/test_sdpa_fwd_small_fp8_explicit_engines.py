@@ -120,7 +120,7 @@ def test_dense_whole_group_fixed_record(monkeypatch, variant, heads, sq, cga, sp
             assert torch.equal(buffers[name].view(torch.uint8), output.view(torch.uint8)), name
 
 
-@pytest.mark.parametrize("d,sq,group", [(48, 3, 8), (64, 3, 8), (64, 4, 8), (112, 1, 8), (128, 1, 8)])
+@pytest.mark.parametrize("d,sq,group", [(48, 3, 8), (64, 3, 8), (64, 4, 8), (112, 1, 8), (128, 1, 8), (128, 2, 8), (128, 4, 4), (128, 1, 16)])
 @pytest.mark.parametrize("split", [1, 4])
 def test_paged_swap_ab_fixed_record_and_live_columns(monkeypatch, d, sq, group, split):
     from cudnn.sdpa.fwd import heuristics

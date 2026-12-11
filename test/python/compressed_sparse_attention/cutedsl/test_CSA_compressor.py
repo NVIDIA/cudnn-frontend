@@ -508,6 +508,8 @@ _SHAPES = [
     pytest.param([260], 65, 4, 2, id="b1-d65-odd-r4"),
     # a zero-length segment inside the pack (degenerate cu_seqlens entry).
     pytest.param([64, 0, 253, 3], 128, 4, 2, id="empty-seg-d128-r4"),
+    # static slot capacity: trailing zero-length segments after a zero-block one.
+    pytest.param([64, 253, 3, *[0] * 61], 128, 4, 2, id="trailing-empty-d128-r4"),
     # coff == 1: the non-overlapping window form (win = ratio, own-block tokens only).
     pytest.param([2048], 128, 4, 1, id="b1-d128-r4-coff1"),
     pytest.param([1023, 2048, 509], 128, 4, 1, id="ragged3-d128-r4-coff1"),
@@ -537,6 +539,7 @@ _SHAPES = [
     pytest.param([8192], 128, 128, 1, id="b1x8192-d128-r128c1"),
     pytest.param([1023, 2048, 509], 128, 128, 1, id="ragged3-d128-r128c1"),
     pytest.param([127, 8192, 0, 129, 128, 3, 515, 1024], 128, 128, 1, id="edgepack-d128-r128c1"),
+    pytest.param([2048, 509, 3, *[0] * 61], 128, 128, 1, id="trailing-empty-d128-r128c1"),
     pytest.param([8192], 128, 128, 2, id="b1x8192-d128-r128c2"),
     pytest.param([127, 8192, 0, 129, 128, 3, 515, 1024], 128, 128, 2, id="edgepack-d128-r128c2"),
     pytest.param([2048, 509], 512, 128, 1, id="ragged2-d512-r128c1"),

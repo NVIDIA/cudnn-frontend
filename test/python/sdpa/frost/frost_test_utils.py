@@ -12,6 +12,7 @@ while the engines they test serve the whole line.
 
 import contextlib
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -137,6 +138,51 @@ def process_watchdog(seconds: float, what: str):
         timer.cancel()
 
 
+@contextlib.contextmanager
+def tensor_ending_at_unmapped_page(like):
+    """A copy of the contiguous CUDA tensor ``like`` whose last byte is the last mapped byte of its reservation.
+
+    The next granule is reserved but never mapped, so a kernel that reads past the tensor's end faults on every run,
+    where an ordinary allocation usually hides the read inside a neighbouring block.
+    """
+    import torch
+    from cuda.bindings import driver as cu
+
+    def ok(result):
+        err, *value = result if isinstance(result, tuple) else (result,)
+        assert err == cu.CUresult.CUDA_SUCCESS, err
+        return value[0] if value else None
+
+    assert like.is_cuda and like.is_contiguous()
+    prop = cu.CUmemAllocationProp()
+    prop.type = cu.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = like.device.index
+    gran = ok(cu.cuMemGetAllocationGranularity(prop, cu.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM))
+    nbytes = like.numel() * like.element_size()
+    size = -(-nbytes // gran) * gran
+    handle = ok(cu.cuMemCreate(size, prop, 0))
+    base = ok(cu.cuMemAddressReserve(size + gran, 0, 0, 0))
+    try:
+        ok(cu.cuMemMap(base, size, 0, handle, 0))
+        access = cu.CUmemAccessDesc()
+        access.location = prop.location
+        access.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+        ok(cu.cuMemSetAccess(base, size, [access], 1))
+
+        class _View:
+            __cuda_array_interface__ = dict(shape=(nbytes,), typestr="|u1", data=(int(base) + size - nbytes, False), version=3, strides=None)
+
+        tail = torch.as_tensor(_View(), device=like.device).view(like.dtype).view(like.shape)
+        tail.copy_(like)
+        yield tail
+        torch.cuda.synchronize(like.device)
+    finally:
+        cu.cuMemUnmap(base, size)
+        cu.cuMemAddressFree(base, size + gran)
+        cu.cuMemRelease(handle)
+
+
 def _dsl_installed() -> bool:
     """For the few call sites that gate inside a test body rather than on it."""
     return _DSL_OK
@@ -231,7 +277,7 @@ def half_engine_names(arch="sm100") -> tuple[str, ...]:
             "sdpa_fwd_sm120_f16_general",
         )
     if arch == "sm90":
-        return ("sdpa_fwd_sm90_d64_one_wg", "sdpa_fwd_sm90_f16_three_wg", "sdpa_fwd_sm90_d128_multi_q")
+        return ("sdpa_fwd_sm90_d64_one_wg", "sdpa_fwd_sm90_f16_three_wg", "sdpa_fwd_sm90_d128_multi_q", "sdpa_fwd_sm90_d192x128_multi_q")
     if arch == "sm80":
         return ("sdpa_fwd_prefill_sm80", "sdpa_fwd_sm80_f16_k_prefetch", "sdpa_fwd_sm80_d256_kv_prefetch", "sdpa_fwd_sm80_wide_cooperative")
     return (f"sdpa_fwd_prefill_{arch}",)
@@ -590,6 +636,7 @@ for c in cands:
 if nvd is None:
     print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
 sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+%(scope)s
 def cnt(*subs):
     if subs and subs[0] == "regex:":  # ("regex:", <pattern>): one match per line
         pat = re.compile(subs[1])
@@ -601,13 +648,54 @@ print("SASS LINES", len(sass))
 """
 
 
+def kernel_sass(lines, symbol_prefix="cudnn_kernel__kernel", *, numbered_renderings=False):
+    """Return one kernel's instructions. For aggregate diagnostics, include its numbered renderings when requested."""
+    import re
+
+    entries = {}
+    current = None
+    for line in lines:
+        if re.match(r"\s*\.section\s+", line):
+            match = re.match(r"\s*\.section\s+\.text\.([^,\s]+)", line)
+            current = match.group(1) if match else None
+            if current is None:
+                continue
+            # Implementation-owned attention kernels add their public name before the kernel symbol.
+            owned = symbol_prefix == "cudnn_kernel__kernel" and re.match(r"cudnn_sdpa_(?:fwd|bwd)_\w+_kernel__kernel(?:_|$)", current)
+            if owned or current == symbol_prefix or current.startswith(symbol_prefix + "_"):
+                if current in entries:
+                    raise AssertionError(f"duplicate attention text section {current}")
+                entries[current] = []
+        elif current in entries:
+            entries[current].append(line)
+    if numbered_renderings and len(entries) > 1:
+        stems = {re.sub(r"_\d+$", "", name) for name in entries}
+        if len(stems) != 1 or not all(re.search(r"_\d+$", name) for name in entries):
+            raise AssertionError(f"expected numbered renderings of one attention kernel, found {list(entries)}")
+    elif len(entries) != 1:
+        raise AssertionError(f"expected one nonempty attention text section, found {list(entries)}")
+    for name, section in entries.items():
+        if not any(re.search(r"/\*\s*[0-9a-fA-F]+\s*\*/", line) and ";" in line for line in section):
+            raise AssertionError(f"empty attention text section {name}")
+    return [line for section in entries.values() for line in section]
+
+
 def sass_probe_source(body: str, counts: dict = SASS_OPCODE_COUNTS) -> str:
     """The source of a SASS-probe subprocess.  ``body`` (dedented, column-0 statements) builds ``params`` from
     ``TemplateParams(..., **params_kw)``, loads the module with ``_load_sm100_kernel_module``, prints any
     module-derived expectation as ``<UPPER_NAME> <int>`` lines (e.g. ``EXPECT_MUFU_EX2 194``) and calls
     ``mod.compile(...)``; the template around it fixes the arch, dumps the cubin, picks an nvdisasm and prints one
     ``SASS <key> <count>`` line per entry of ``counts``."""
-    return _SASS_PROBE_TEMPLATE % {"body": textwrap.dedent(body).strip("\n"), "counts": json.dumps(counts)}
+    return _SASS_PROBE_TEMPLATE % {"body": textwrap.dedent(body).strip("\n"), "counts": json.dumps(counts), "scope": ""}
+
+
+def forward_sass_probe_source(body: str, counts: dict = SASS_OPCODE_COUNTS) -> str:
+    """Generate a forward probe that counts only instructions in its attention entry."""
+    return _SASS_PROBE_TEMPLATE % {
+        "body": textwrap.dedent(body).strip("\n"),
+        "counts": json.dumps(counts),
+        "scope": inspect.getsource(kernel_sass) + "\nsass = kernel_sass(sass)",
+    }
 
 
 def nvdisasm_candidates() -> list:
@@ -851,6 +939,31 @@ def ptx_kernel_name(mangled: str) -> str:
     """The DSL function's name from a mangled entry symbol: ``cudnn_kernel_<name>_kernel<type mangling>`` -> ``<name>_kernel``."""
     m = _KERNEL_NAME.match(mangled)
     return m.group(1) if m else mangled
+
+
+def ptx_entry(text: str, symbol_prefix: str) -> tuple[str, str]:
+    """Return the symbol and body of one PTX entry, excluding siblings and out-of-line functions."""
+    import re
+
+    entries = list(re.finditer(r"(?m)^[ \t]*(?:\.(?:visible|weak)\s+)?\.entry\s+([^\s(]+)", text))
+    matches = [i for i, entry in enumerate(entries) if entry[1] == symbol_prefix or entry[1].startswith(symbol_prefix + "_")]
+    assert len(matches) == 1, f"expected one PTX entry for {symbol_prefix}, found {[entry[1] for entry in entries]}"
+    index = matches[0]
+    end = entries[index + 1].start() if index + 1 < len(entries) else len(text)
+    region = text[entries[index].end() : end]
+    depth = 0
+    for token in re.finditer(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|[{}]', region, re.S):
+        if token[0] == "{":
+            if depth == 0:
+                start = token.end()
+            depth += 1
+        elif token[0] == "}":
+            depth -= 1
+            if depth == 0:
+                body = region[start : token.start()]
+                assert body.strip(), f"empty PTX body for {symbol_prefix}"
+                return entries[index][1], body
+    raise AssertionError(f"incomplete PTX body for {symbol_prefix}")
 
 
 def ptx_kernel_md5s(text: str) -> dict:

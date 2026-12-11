@@ -30,6 +30,7 @@ from cutlass._mlir.dialects.nvvm import MMABlockScaleKind as _MMABlockScaleKind
 from cutlass._mlir.dialects.nvvm import MMATypes as _MMATypes
 from cutlass._mlir.dialects.nvvm import ScaleVecSize as _ScaleVecSize
 from cuda.bindings import driver as _cuda
+from cudnn.frost.pdl import graph_pdl_default
 
 # @@INJECT_TILE_CONSTANTS@@
 
@@ -49,7 +50,7 @@ SCHED_STAGES = 2
 SCHED_SLOT_WORDS = 8
 
 # Programmatic Dependent Launch (PDL, sm_90+; supported on sm_120).
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 EPI_SYNC_BAR_ID = 1
 

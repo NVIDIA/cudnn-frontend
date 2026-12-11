@@ -29,8 +29,9 @@ from .helpers import (
     profile_execution,
     note_frost_routing,
 )
-from .random_config import packed_token_capacity
-from .fp16 import _apply_plan_pin, kv_packed
+from .random_config import mhas_random_fraction, packed_token_capacity
+from .mhas_fuzz import execute_forward, with_rebind
+from .fp16 import _apply_plan_pin, _first_visible_keys, kv_packed
 
 # fmt: off
 
@@ -793,7 +794,7 @@ def assert_amax_o(amax_o_gpu, o_amax_ref, *, torch_itype, torch_otype, o_gpu=Non
         pytest.xfail(f"{known_issue}: {exc}")
 
 
-def create_paged_container_and_block_table(tensor, block_size, seq_lens=None):
+def create_paged_container_and_block_table(tensor, block_size, seq_lens=None, first_keys=None):
     """Page a dense [B, H, S, D] tensor: container [B*blocks, H, block_size, D] (page p of
     batch b at pool index p*B + b) + a row-major (B, 1, blocks, 1) int32 table.
 
@@ -806,7 +807,10 @@ def create_paged_container_and_block_table(tensor, block_size, seq_lens=None):
     table and masks the scores, so it needs finite data in every table slot (its default
     ``exec_sdpa_fp8`` path passes ``seq_lens=None``; see ``ExecConfig.paged_nan_dead_pages``).
     Rows INSIDE the last live page but past the length keep their finite data either way:
-    the paged-attention contract lets a kernel load and mask them."""
+    the paged-attention contract lets a kernel load and mask them.
+
+    ``first_keys`` (per-batch first key any query row sees under a left window) NaN-fills every page wholly before it:
+    the pages serving engines recycle behind a sliding window (#3269)."""
     B, H, S, D = tensor.shape
     blocks_per_batch = math.ceil(S / block_size)
 
@@ -823,6 +827,10 @@ def create_paged_container_and_block_table(tensor, block_size, seq_lens=None):
             live_pages = math.ceil(int(length) / block_size)
             for p in range(live_pages, blocks_per_batch):
                 container[p * B + b] = float("nan")
+    if first_keys is not None:
+        for b, first in enumerate(first_keys):
+            for p in range(min(int(first) // block_size, blocks_per_batch)):
+                container[p * B + b] = float("nan")
 
     table_size = math.ceil(S / block_size)
     block_table_temp = torch.linspace(0, B * table_size - 1, B * table_size, device="cuda", dtype=torch.int32).reshape(table_size, 1, B, 1)
@@ -833,6 +841,7 @@ def create_paged_container_and_block_table(tensor, block_size, seq_lens=None):
 
     return (container, block_table)
 
+@with_rebind
 def exec_sdpa_fp8(cfg, request, cudnn_handle):
     """Build, run and validate one fp8 SDPA forward (and backward when cfg.is_train) against fp8_ref."""
     if request.config.option.dryrun:
@@ -918,8 +927,6 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
     v_ragged_offset_gpu = None
 
     if is_ragged:
-        seq_len_q_gpu = torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda").view(-1)
-        seq_len_kv_gpu = torch.tensor(seq_len_kv_list, dtype=torch.int32, device="cuda").view(-1)
         # Guaranteed capacity tail (> total tokens); convert_uniform_to_packed
         # NaN-fills it, so engines that read past the last ragged offset fail
         # deterministically (GitHub #624). First-class total_q/total_kv widen
@@ -927,6 +934,51 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         max_t_q = getattr(cfg, "total_q", None) or packed_token_capacity(seq_len_q_list)
         max_t_kv = getattr(cfg, "total_kv", None) or packed_token_capacity(seq_len_kv_list)
 
+    def plan_forward():
+        try:
+            graph_fwd = generate_graph_fwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, block_size, is_ragged=is_ragged, generate_stats=generate_stats, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, is_cu_seq_len=is_cu_seq_len, with_ragged_offset_multiplier=with_ragged_offset_multiplier, implementation=cfg.implementation,
+                                           max_total_seq_len_q=max_t_q if (is_ragged and getattr(cfg, "declare_total_seq_len", False)) else None,
+                                           max_total_seq_len_kv=max_t_kv if (is_kv_packed and getattr(cfg, "declare_total_seq_len", False)) else None,
+                                           o_block_scale=o_block_scale, softmax_precision=softmax_precision)
+            graph_fwd.validate()
+            graph_fwd.build_operation_graph()
+            graph_fwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            _apply_plan_pin(graph_fwd, cfg)  # ExecConfig.plan_pin (shared with the f16 harness): an explicit backend / FROST knob-set selection, strict
+            graph_fwd.check_support()
+            graph_fwd.build_plans()
+            note_frost_routing(graph_fwd, label="fp8-fwd")
+        except cudnn.cudnnGraphNotSupportedError as e:
+            pytest.skip(f"unsupported forward graph: {e}")
+        except Exception as e:
+            pytest.fail(f"Error building forward graph: {e}")
+        return graph_fwd
+
+    def plan_backward():
+        try:
+            graph_bwd = generate_graph_bwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, deterministic, is_ragged=is_ragged, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, with_ragged_offset_multiplier=with_ragged_offset_multiplier,
+                                                 max_total_seq_len_q=max_t_q if (is_ragged and cfg.declare_total_seq_len) else None,
+                                                 max_total_seq_len_kv=max_t_kv if (is_ragged and cfg.declare_total_seq_len) else None)
+            graph_bwd.validate()
+            graph_bwd.build_operation_graph()
+            graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            graph_bwd.check_support()
+            graph_bwd.build_plans()
+            note_frost_routing(graph_bwd, label="fp8-bwd")
+        except cudnn.cudnnGraphNotSupportedError as e:
+            pytest.skip(f"unsupported backward graph: {e}")
+        except Exception as e:
+            pytest.fail(f"Error building backward graph: {e}")
+        return graph_bwd
+
+    # Full runs check the forward output even when backward will decline.
+    early = mhas_random_fraction() < 1
+    if early:
+        graph_fwd = plan_forward()
+    graph_bwd = plan_backward() if early and not cfg.is_infer else None
+
+    if is_ragged:
+        seq_len_q_gpu = torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda").view(-1)
+        seq_len_kv_gpu = torch.tensor(seq_len_kv_list, dtype=torch.int32, device="cuda").view(-1)
         # With the ragged offset multiplier, offsets are stored in coarser units
         # (divided by the per-tensor multiplier; always divides evenly) and the
         # engine scales them back to element offsets.
@@ -944,23 +996,8 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
             cu_seq_len_q_gpu = prefix_sum(seq_len_q_gpu).to(torch.int32).view(-1)
             cu_seq_len_kv_gpu = prefix_sum(seq_len_kv_gpu).to(torch.int32).view(-1)
 
-    # Build forward graph (always needed)
-    try:
-        graph_fwd = generate_graph_fwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, block_size, is_ragged=is_ragged, generate_stats=generate_stats, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, is_cu_seq_len=is_cu_seq_len, with_ragged_offset_multiplier=with_ragged_offset_multiplier, implementation=cfg.implementation,
-                                       max_total_seq_len_q=max_t_q if (is_ragged and getattr(cfg, "declare_total_seq_len", False)) else None,
-                                       max_total_seq_len_kv=max_t_kv if (is_kv_packed and getattr(cfg, "declare_total_seq_len", False)) else None,
-                                       o_block_scale=o_block_scale, softmax_precision=softmax_precision)
-        graph_fwd.validate()
-        graph_fwd.build_operation_graph()
-        graph_fwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        _apply_plan_pin(graph_fwd, cfg)  # ExecConfig.plan_pin (shared with the f16 harness): an explicit backend / FROST knob-set selection, strict
-        graph_fwd.check_support()
-        graph_fwd.build_plans()
-        note_frost_routing(graph_fwd, label="fp8-fwd")
-    except cudnn.cudnnGraphNotSupportedError as e:
-        pytest.skip(f"unsupported forward graph: {e}")
-    except Exception as e:
-        pytest.fail(f"Error building forward graph: {e}")
+    if not early:
+        graph_fwd = plan_forward()
 
     rng_data = torch.Generator(device="cuda").manual_seed(cfg.rng_data_seed)
 
@@ -1057,8 +1094,9 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         # paged tests set it; the default path serves the backend engine, whose
         # contract lets it read (and mask) every page the table names.
         poison_lens = paged_seq_len_kv if getattr(cfg, "paged_nan_dead_pages", False) else None
-        container_k_gpu, k_block_table_gpu = create_paged_container_and_block_table(k_gpu_bhsd, block_size, seq_lens=poison_lens)
-        container_v_gpu, v_block_table_gpu = create_paged_container_and_block_table(v_gpu_bhsd, block_size, seq_lens=poison_lens)
+        first_keys = _first_visible_keys(cfg) if getattr(cfg, "paged_nan_before_window", False) else None
+        container_k_gpu, k_block_table_gpu = create_paged_container_and_block_table(k_gpu_bhsd, block_size, seq_lens=poison_lens, first_keys=first_keys)
+        container_v_gpu, v_block_table_gpu = create_paged_container_and_block_table(v_gpu_bhsd, block_size, seq_lens=poison_lens, first_keys=first_keys)
 
     # Allocate forward output tensors
     if is_ragged:
@@ -1134,7 +1172,7 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         times_ms = time_execution(graph_fwd.execute, variant_pack, workspace, cudnn_handle)
         print(f"@@@@ FP8 Fwd graph_fwd.execute avg_time_ms={times_ms.mean().item():.3f}")
         profile_execution(graph_fwd.execute, variant_pack, workspace, cudnn_handle)
-    graph_fwd.execute(variant_pack, workspace, handle=cudnn_handle)
+    execute_forward(graph_fwd, variant_pack, workspace, cudnn_handle)
     torch.cuda.synchronize()
     if not perf and generate_stats and origins:
         stats_ref_physical = convert_uniform_to_packed(stats_ref, seq_len_q_ref, max_t_q, origins=origins.get("stats"))
@@ -1277,20 +1315,8 @@ def exec_sdpa_fp8(cfg, request, cudnn_handle):
         dV_scale_gpu = torch.tensor([get_fp8_scale_factor(dV_amax, torch_otype)], dtype=torch.float, device="cuda")
         dP_scale_gpu = torch.tensor([get_fp8_scale_factor(dP_amax, torch_otype)], dtype=torch.float, device="cuda")
 
-        try:
-            graph_bwd = generate_graph_bwd(cudnn_itype, cudnn_otype, b, h_q, h_k, h_v, s_qo, s_kv, d_qk, d_vo, attn_scale, deterministic, is_ragged=is_ragged, left_bound=left_bound, right_bound=right_bound, diag_align=diag_align, with_sink_token=with_sink_token, with_ragged_offset_multiplier=with_ragged_offset_multiplier,
-                                                 max_total_seq_len_q=max_t_q if (is_ragged and cfg.declare_total_seq_len) else None,
-                                                 max_total_seq_len_kv=max_t_kv if (is_ragged and cfg.declare_total_seq_len) else None)
-            graph_bwd.validate()
-            graph_bwd.build_operation_graph()
-            graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-            graph_bwd.check_support()
-            graph_bwd.build_plans()
-            note_frost_routing(graph_bwd, label="fp8-bwd")
-        except cudnn.cudnnGraphNotSupportedError as e:
-            pytest.skip(f"unsupported backward graph: {e}")
-        except Exception as e:
-            pytest.fail(f"Error building backward graph: {e}")
+        if graph_bwd is None:
+            graph_bwd = plan_backward()
 
         if is_ragged:
             dO_gpu = convert_uniform_to_packed(torch.einsum("bshd->bhsd", dO_fp8), torch.tensor(seq_len_q_list, dtype=torch.int32, device="cuda"), max_t_q, origins=origins.get("o"))

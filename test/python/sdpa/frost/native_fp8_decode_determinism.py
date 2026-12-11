@@ -30,10 +30,18 @@ IDS = [
 ]
 
 
-def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap_ab"):
+def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap_ab", cga=1):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
 
-    if torch.cuda.get_device_capability() != (10, 0) and max(d, dv) > 64:
+    arch = "sm107" if torch.cuda.get_device_capability() == (10, 7) else "sm100"
+    if arch == "sm107" and body == "swap_ab" and max(d, dv) <= 64:
+        pytest.skip("cc 10.7 serves paged per-tensor FP8 D64 on its multi-Q body only")
+    if arch == "sm107" and body not in ("swap_ab", "multi_q"):
+        pytest.skip("cc 10.7 serves paged per-tensor FP8 on its swap-AB and multi-Q bodies")
+    if arch == "sm107" and body == "multi_q" and d == 128 and cga != 2:
+        pytest.skip("the cc 10.7 D128 multi-Q body runs two-CTA clusters")
+
+    if arch == "sm100" and body == "swap_ab" and torch.cuda.get_device_capability() != (10, 0) and max(d, dv) > 64:
         pytest.skip("paged swap-AB above D64 is SM100-only")
 
     rng = torch.Generator().manual_seed(83519)
@@ -131,23 +139,28 @@ def _runner(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2, body="swap
                 paged_max_seq_len_kv=page * blocks,
                 paged_table_stride=t["kt"].stride(),
                 paged_table_v_stride=t["vt"].stride(),
-                cga=1,
+                cga=cga,
                 split_kv=split,
                 pack_gqa=True,
-                swap_ab=1 if body == "swap_ab" and max(d, dv) <= 64 else None,
+                swap_ab=1 if body == "swap_ab" and (max(d, dv) <= 64 or arch == "sm107") else None,
             )
             if body != "swap_ab":
                 # The fixed implementation record the graph engine binds before support: it owns the packing contract.
                 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_dual_kv.contract import Geometry as DualKv
                 from cudnn.sdpa.fwd.kernels.sm100.d128_fp8_multi_q.contract import Geometry as MultiQ
                 from cudnn.sdpa.fwd.kernels.sm100.d256_fp8_single_q.contract import Geometry as D256
+                from cudnn.sdpa.fwd.kernels.sm107.d128_fp8_multi_q.contract import Geometry as RubinMultiQ
 
-                api._selected_kernel = {"dual_kv": DualKv(), "d256": D256()}.get(body) or MultiQ(d_flavor=d, cga=1)
+                if arch == "sm107":
+                    api._selected_kernel = RubinMultiQ(d_flavor=d, cga=cga)
+                else:
+                    api._selected_kernel = {"dual_kv": DualKv(), "d256": D256()}.get(body) or MultiQ(d_flavor=d, cga=cga)
             api.check_support()
             api.compile()
-            assert api._k_mod.__file__.endswith("sm100/d256_fp8_single_q/kernel.py" if body == "d256" else f"sm100/d128_fp8_{body}/kernel.py")
+            source = "sm100" if body == "swap_ab" else arch
+            assert api._k_mod.__file__.endswith("sm100/d256_fp8_single_q/kernel.py" if body == "d256" else f"{source}/d128_fp8_{body}/kernel.py")
             if body == "swap_ab":
-                assert api._k_mod.STAGES == 5 and api._k_mod.COLS == 8
+                assert api._k_mod.STAGES == 5 and api._k_mod.COLS == (16 if arch == "sm100" and max(d, dv) == 128 and sq * h > 8 else 8)
             assert api._amax_folded_out == (not amax)
             plans[b] = api
         api = plans[b]
@@ -222,17 +235,53 @@ def test_replay_batch(dtype, out_dtype, sq, h, d, dv, split, amax, stats, log2):
 
 
 @pytest.mark.parametrize(
-    "body,dtype,out_dtype,sq,h,d,split",
+    "body,dtype,out_dtype,sq,h,d,split,cga",
     [
-        ("dual_kv", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 128, 4),
-        ("multi_q", torch.float8_e5m2, torch.float8_e4m3fn, 8, 10, 64, 1),
-        ("d256", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 256, 2),
+        ("dual_kv", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 128, 4, 1),
+        ("multi_q", torch.float8_e5m2, torch.float8_e4m3fn, 8, 10, 64, 1, 1),
+        ("multi_q", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 128, 4, 2),
+        ("d256", torch.float8_e4m3fn, torch.bfloat16, 4, 6, 256, 2, 1),
     ],
-    ids=["dual_kv-g6-q4-split4", "multi_q-d64-g10-q8", "d256-g6-q4-split2"],
+    ids=["dual_kv-g6-q4-split4", "multi_q-d64-g10-q8", "multi_q-cga2-g6-q4-split4", "d256-g6-q4-split2"],
 )
-def test_whole_group_replay_batch(body, dtype, out_dtype, sq, h, d, split):
+def test_whole_group_replay_batch(body, dtype, out_dtype, sq, h, d, split, cga):
     """Groups that do not divide the 128-row tile pack whole; the dead tail rows leave every live row's bytes unchanged."""
-    run, _, _, _, _ = _runner(dtype, out_dtype, sq, h, d, d, split, True, True, False, body=body)
+    run, _, _, _, _ = _runner(dtype, out_dtype, sq, h, d, d, split, True, True, False, body=body, cga=cga)
+    target = assert_replays(lambda: run([0]), repeats=4)
+    names = [name for name in target if name != "amax"]
+    for order in ([1, 0, 2], [0, 1, 0, 2, 3], [1] * 256 + [0] + [2] * 256):
+        actual = snapshot(run(order))
+        for row, sequence in enumerate(order):
+            if sequence == 0:
+                assert_bitwise({name: actual[name][row : row + 1] for name in names}, {name: target[name] for name in names}, f"batch row {row}")
+    run([0, 1, 2, 3, 4], capture=True)
+
+
+@pytest.mark.parametrize("h", [5, 6, 7], ids=["g5", "g6", "g7"])
+def test_whole_group_swap_ab_replay_batch(h):
+    """A group that does not divide the eight-column unit packs whole on the swap-AB body through an explicit request."""
+    run, _, _, _, _ = _runner(torch.float8_e4m3fn, torch.bfloat16, 1, h, 128, 128, 4, True, True, False)
+    target = assert_replays(lambda: run([0]), repeats=2)
+    names = [name for name in target if name != "amax"]
+    actual = snapshot(run([1, 0, 2, 0]))
+    for row in (1, 3):
+        assert_bitwise({name: actual[name][row : row + 1] for name in names}, {name: target[name] for name in names}, f"batch row {row}")
+
+
+@pytest.mark.parametrize(
+    "dtype,out_dtype,sq,h,split",
+    [
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, 2, 8, 1),
+        (torch.float8_e5m2, torch.bfloat16, 4, 4, 4),
+        (torch.float8_e4m3fn, torch.float16, 1, 16, 4),
+    ],
+    ids=["e4-e4-q2-g8", "e5-bf16-q4-g4-split4", "e4-f16-q1-g16-split4"],
+)
+def test_sixteen_live_swap_ab_replay_batch(dtype, out_dtype, sq, h, split):
+    """Nine to sixteen packed rows fill all sixteen live columns of the cc 10.0 paged D128 swap-AB body."""
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("sixteen live D128 swap-AB columns are cc 10.0 only")
+    run, _, _, _, _ = _runner(dtype, out_dtype, sq, h, 128, 128, split, True, True, False)
     target = assert_replays(lambda: run([0]), repeats=4)
     names = [name for name in target if name != "amax"]
     for order in ([1, 0, 2], [0, 1, 0, 2, 3], [1] * 256 + [0] + [2] * 256):

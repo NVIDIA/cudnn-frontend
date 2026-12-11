@@ -19,6 +19,14 @@ This kernel performs:
 2. **Per-row gating**: Multiplies output by per-row gating probability
 3. **Optional quantized output**: Produces row and column scale factors for downstream quantization
 
+With Torch tensors, the kernel is selected, compiled and launched for the GPU
+that holds the operands, even when another GPU is current, and the caller's
+current device is restored on return. On a host with GPUs of different
+architectures, CuTe DSL's default compile target and its occupancy query follow
+the process's default target, not the operands' GPU, and the call can fail
+with `CUDA_ERROR_NO_BINARY_FOR_GPU`. In that case set `CUTE_DSL_ARCH` to the
+operands' architecture (for example `CUTE_DSL_ARCH=sm_100a`) in that process.
+
 ### Shapes
 
 - **Inputs**
@@ -293,6 +301,29 @@ api.execute(
 
 - `d_dtype: torch.dtype`: Output D tensor data type. Default: `torch.bfloat16`
 - `cd_major: str`: Major dimension for D tensors. Must be `"n"` (only N-major layout is supported). Default: `"n"`
+
+### Streaming output (SM100)
+
+The wrapper can publish each finished N chunk of BF16 D to a concurrent consumer, for example an expert-parallel
+combine, while the GEMM still runs. Keywords, appended at the end of the signature (defaults leave the call and its
+compiled kernel unchanged):
+
+- `streaming_output_notify=None`: a `StreamingOutputNotifyConfig` in mode `N_CHUNK`
+  (`cudnn.gemm.cutedsl.grouped.moe_streaming_output_chunk_tile_scheduler`); the GEMM sets `signal[u] = u` once every row
+  of chunk `u` is in global memory. BF16 D only, with `generate_amax=False`.
+- `streaming_signal_workspace=None`: the caller-owned contiguous CUDA uint8 workspace, 128-byte aligned, of at least
+  `streaming_output_notify_offsets(streaming_output_notify=)["total_bytes"]` bytes
+  (`cudnn.gemm.cutedsl.grouped.moe_kernel_helpers`), which also gives the `signal[]` offset to hand to the consumer. The
+  GEMM resets `signal[]` itself unless `caller_reset`; the wrapper never allocates it, and a missing, wrong or unexpected
+  workspace raises `ValueError`.
+- `use_pdl=False`: launch the GEMM as the programmatic dependent of the kernel before it on the stream (requires
+  `generate_amax=False`, so nothing is enqueued ahead of the GEMM).
+- `launch_pdl_dependents_at_entry=False`: let the GEMM's own dependent (the chunk consumer) launch at its entry.
+
+They need dense weights and `use_dynamic_sched=True`, join the compile-cache and memo keys, and raise
+`NotImplementedError` on Rubin (SM107) and with JAX arrays. Pass `d_tensor` to choose the D the chunks publish. The
+contract is in the [streaming signal contract](../moe/streaming_signal_contract.md) (sections 3, 4b and 4c). Tests:
+`test/python/gemm/cutedsl/test_grouped_gemm_blockscaled_streaming_signal.py`.
 
 ### Wrapper Return Values
 

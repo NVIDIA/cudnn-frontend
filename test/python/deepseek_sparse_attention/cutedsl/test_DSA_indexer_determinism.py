@@ -181,7 +181,8 @@ class TestDSAIndexerForward:
         check_batch(samples, forward_run)
 
     @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32], ids=["w-bf16", "w-fp32"])
-    def test_ragged_batch(self, weight_dtype):
+    @pytest.mark.parametrize("empty_slots", [0, 40], ids=["exact-slots", "trailing-empty-slots"])
+    def test_ragged_batch(self, weight_dtype, empty_slots):
         samples = [forward_sample(queries=q, keys=k, weight_dtype=weight_dtype, seed=20261104 + i) for i, (q, k) in enumerate(((3, 7), (17, 129)))]
         expected = [forward_run(sample, 4) for sample in samples]
         for sample, result in zip(samples, expected):
@@ -191,9 +192,12 @@ class TestDSAIndexerForward:
             q_lengths = [sample["q"].shape[1] for sample in chosen]
             k_lengths = [sample["k"].shape[1] for sample in chosen]
             inputs = {name: torch.cat([sample[name].squeeze(0) for sample in chosen]) for name in ("q", "k", "w")}
-            inputs.update(q_causal_offsets=torch.cat([sample["q_causal_offsets"] for sample in chosen]))
+            # Zero-length slots after the real sequences, as callers with a static sequence capacity pass them.
+            padding = torch.zeros(empty_slots, dtype=torch.int32, device="cuda")
+            inputs.update(q_causal_offsets=torch.cat([*[sample["q_causal_offsets"] for sample in chosen], padding]))
             for name, lengths in (("cu_seqlens_q", q_lengths), ("cu_seqlens_k", k_lengths)):
-                inputs[name] = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device="cuda", dtype=torch.int32)
+                prefix = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], device="cuda", dtype=torch.int32)
+                inputs[name] = torch.cat([prefix, prefix[-1:].expand(empty_slots)])
             actual = assert_replays(lambda: forward_run(inputs, 4, max_seqlen_q=max(q_lengths), max_seqlen_k=max(k_lengths)), repeats=4, allowed_inf=SCORE_INF)[
                 "scores"
             ]

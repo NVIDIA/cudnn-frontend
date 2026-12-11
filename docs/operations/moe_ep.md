@@ -8,7 +8,8 @@ Inference and training share one `MoeEp` object but use separate call
 surfaces:
 
 - `MoeEp.__call__` and `warmup` for inference;
-- `prepare_training`, `training_forward`, and `training_backward` for training.
+- `prepare_training`, `training_forward`, `training_backward`, and the opt-in Rubin
+  `training_backward_with_wgrad` for training.
 
 Training is stateless with respect to caller tensors. The operator retains
 compiled kernels, runtime state, and one instance-owned NVSHMEM workspace, but it does not
@@ -146,12 +147,11 @@ The old constructor accepted negative `gate_up_clamp` values and used their
 absolute magnitude. The config-only API rejects negatives; callers must pass
 the intended non-negative magnitude explicitly.
 
-The three phase tuning fields are independent. Training backward accepts only
-`token_back_mode="epi_warps"`. `dgrad_optimization` is a backward-only tuning
-choice; inference and training forward require its default value,
-`"baseline"`. Conversely, `scheduling`, `fc2_bulk_store`, and `mixed_cga`
-select forward-kernel implementations: inference and training forward accept
-them, and training backward requires their defaults.
+The three phase tuning fields are independent. `dgrad_optimization` and rank
+input deduplication apply to training backward. Inference and training forward
+require `dgrad_optimization="baseline"` and deduplication disabled.
+`scheduling`, `fc2_bulk_store`, and `mixed_cga` select implementations for
+inference and training forward. Training backward requires their defaults.
 
 ### Dgrad optimization profiles
 
@@ -160,13 +160,20 @@ dgrad configurations:
 
 - `"baseline"` preserves the grouped schedule and all existing defaults;
 - `"rolling"` selects the upstream phase-interleaved schedule with its tuned
-  defaults (M16 traversal and scaled FP8 conversion);
+  defaults;
 - `"ds3_ep4_pattern"` selects the upstream preset named for its original DS3
   EP4 workload. It adds rank input deduplication and asynchronous token-in
   flags to the `"rolling"` schedule.
 
-`"rolling"` and `"ds3_ep4_pattern"` require compiling for `sm_107a`, which is
-the default when `CUTE_DSL_ARCH` is unset.
+The tuned defaults of `"rolling"` and `"ds3_ep4_pattern"` depend on the
+architecture:
+
+- On Rubin SM107 both use M16 traversal and scaled FP8 conversion and require
+  compiling for `sm_107a`, which is the default when `CUTE_DSL_ARCH` is unset.
+- On Blackwell SM100 both keep the portable FP8 conversion and `"rolling"`
+  keeps M1 traversal. `"ds3_ep4_pattern"` is qualified only for the DS3 EP4
+  workload; `prepare_training()` raises `NotImplementedError` for other
+  workloads.
 
 For example:
 
@@ -183,17 +190,56 @@ config = replace(
 )
 ```
 
-The name identifies the preset's origin, not an EP4-only runtime restriction.
-Additional topologies and problem shapes are supported, subject to the generic
-kernel resource, layout, output, full-route-capacity, and MXFP8 constraints.
+On Rubin SM107 the name identifies the preset's origin, not an EP4-only runtime
+restriction. Additional topologies and problem shapes are supported, subject
+to the generic kernel resource, layout, output, full-route-capacity, and MXFP8
+constraints.
 Both contiguous and discrete native backward weights are supported.
 
+`"rolling"` and `"ds3_ep4_pattern"` both publish dFC2 progress through a ready
+mask of at most 30 bits, two for each 256-column tile of the intermediate
+dimension, so both profiles require `intermediate_size <= 3840`. This limit is
+the same on Rubin SM107 and Blackwell SM100. For a larger `intermediate_size`,
+`prepare_training()` raises `ValueError` on every rank, because the check
+depends only on the configuration that all ranks share. Use `"baseline"` for
+such models.
+
 DS3 owns its scheduling and transport preset fields. It requires
-`token_back_mode="epi_warps"`, `token_in_flag_batch=1`, and `group_hint=None`.
+`token_back_mode="epi_warps"`, rank input deduplication,
+`token_in_flag_batch=1`, and `group_hint=None`.
 The default `epi_flag_batch=(1, 1)` is treated
 as handing that field to the preset and is canonicalized to `(4, 2)`;
 explicit `(4, 2)` is equivalent. Other values are rejected instead of
 creating a custom DS3 variant.
+
+### Backward combine and dispatch
+
+Training backward defaults to `token_back_mode="epi_warps"`. On Rubin SM107,
+`"standalone_warps"` uses dedicated warps to return the per-route input
+gradients for combine. Both combine modes support the `"baseline"` and
+`"rolling"` profiles.
+
+`input_dedup_mode="rank"` allows backward dispatch to fetch one input per
+source token and destination rank when several experts on that rank use it.
+Use `"off"` to disable deduplication. Omitting the field or passing `None`
+selects the profile default, which is `"rank"` for `"ds3_ep4_pattern"` and
+`"off"` for the other profiles. The DS3 preset requires `"rank"`.
+
+For example, set `training_backward_tuning` to the following on Rubin:
+
+```python
+MoeEpTuningConfig(
+    dgrad_optimization="rolling",
+    token_back_mode="standalone_warps",
+    input_dedup_mode="rank",
+)
+```
+
+Rank deduplication requires a receive pool large enough for all routes in the
+EP topology. Use `physical_recv_pool_rows=None` to size it automatically, or
+set an explicit capacity that meets the same bound. Training preparation
+raises `NotImplementedError` if the required padded capacity reaches
+`2**22` rows.
 
 ### Forward kernel scheduling and transport
 
@@ -225,6 +271,8 @@ messages name:
   combine) under `epi_warps`, and to 8 stages under the dispatch modes.
   `"auto"` uses one stage for peer copies and up to four stages, bounded by
   the free FC1 scratch memory, for TMA stores.
+  For dispatch token-back, the communication component completes pending
+  writes to peer ranks before the kernel reaches its tail barrier.
 - `mixed_cga=True` launches preferred (4, 1, 1) clusters and fills the SMs
   they leave idle with fallback (2, 1, 1) clusters, the only combination that
   upstream validates. With `P` resident 4-CTA clusters and `F` resident 2-CTA
@@ -236,6 +284,11 @@ messages name:
   mixed-CGA outputs with the reference for inference at EP4, EP8, EP12 and
   EP16 and for training at EP4, EP8, EP16 and EP32, and replay training
   CUDA Graphs with mixed CGA at EP2, EP4, EP8, EP16 and EP32.
+- The Blackwell SM100 training forward kernel has neither the interleaved
+  schedule nor mixed-CGA launches, and stages FC2 bulk stores only for an
+  MXFP8 combine. `prepare_training()` raises `NotImplementedError` there for
+  `scheduling="phase_interleave"`, `mixed_cga=True`, and an `fc2_bulk_store`
+  other than `"off"` with `combine_format="bf16"`.
 
 The forward kernel is persistent: every launched CTA must be co-resident.
 The backend sizes the launch from the device's occupancy, so MoeEp requires
@@ -638,6 +691,24 @@ defined. For local expert `e`, let `begin` be zero when `e == 0` and
 expert's K extent from adjacent `expert_offsets`, so both consume these
 operands directly.
 
+### Rubin fused backward and WGrad
+
+Set `enable_combine_wgrad=True` in `op.prepare_training(device=device)` on
+every EP rank. Use `training_backward_with_wgrad` with the same forward
+state and backward output buffers shown above, plus `wgrad_out` with dense,
+row-major BF16 buffers of shapes `(E_local, H, 2I)` and `(E_local, I, H)`.
+The method returns the active grad-activation and dprob views and overwrites
+both weight gradients. Use the same CUDA stream for the forward and backward.
+Warm the requested input geometry before CUDA Graph capture and keep the same
+buffer addresses and token count during replay.
+
+Fused training requires Rubin SM107, a CuTe DSL CUDA compiler version 13.4 or
+later with Rubin TMA overrides, contiguous native weights, and
+`drop_on_overflow=False`. Use up to eight EP ranks within one NVLink domain.
+Hidden and intermediate sizes must be multiples of 512. Use `baseline + off`
+or `rolling + rank` backward tuning with the default `token_back_mode`.
+Prepare a separate instance for the standalone training path.
+
 ### Training WGrad
 
 ```python
@@ -690,7 +761,8 @@ supported CUTLASS DSL, public `nvidia-cutlass-dsl` 4.8.0 and later, provides
 them. If an installed DSL lacks them, `prepare_training()` still succeeds for
 forward and backward, and `training_wgrad` raises `RuntimeError` naming the
 missing capability; the grouped WGrad API remains available as the consumer
-of `operands`.
+of `operands`. Blackwell SM100 has no vendored WGrad kernel, so
+`training_wgrad` raises `RuntimeError` there in the same way.
 
 The K tile equals the 128-row token padding, so no expert's reduction reads
 past its segment, and every M and N tile is complete, so no TMA box is
@@ -725,6 +797,10 @@ clipped.
   launch order and required CUDA-event dependencies on every EP rank.
 - All EP ranks must submit distributed forward/backward calls in identical
   order.
+- Use the same wheel build on every rank in an EP group. For NCCL groups, bind
+  each rank to its CUDA device before calling training preparation or training
+  autotuning. This lets ranks exchange preparation errors before entering the
+  NVSHMEM runtime.
 - Concurrent replay of multiple graphs from one instance is unsupported,
   including replay on independent CUDA streams. For multiple instances on
   different streams, the caller must establish the same total device-execution
@@ -794,13 +870,27 @@ new operator preparation; caller-address changes require recapture.
 
 ## Execution support
 
-- NVIDIA Rubin SM107 GPUs (compute capability 10.7).
+- NVIDIA Rubin SM107 GPUs (compute capability 10.7): inference and training,
+  including `training_wgrad`, backward standalone combine, and backward rank
+  deduplication with `"baseline"` and `"rolling"`.
+- NVIDIA Blackwell SM100 GPUs (compute capability 10.0): training only
+  (`prepare_training`, `training_forward`, `training_backward`). Inference
+  raises `NotImplementedError`, and `training_wgrad` raises `RuntimeError`
+  because no WGrad kernel is vendored for SM100; the grouped WGrad API
+  remains available as the consumer of the WGrad operands. Training backward
+  uses epilogue combine, with rank deduplication available through the DS3
+  preset. Training preparation raises `NotImplementedError` for other
+  backward transport configurations on SM100. Other compute
+  capabilities, including SM103, are declined with `NotImplementedError`.
+- `CUTE_DSL_ARCH` must name the device's target (`sm_107a` or `sm_100a`, with
+  or without the `a` suffix). When it is unset, MoeEp sets it from the
+  device; another value raises `RuntimeError`.
 - CUDA and PyTorch execution.
 - `nvidia-cutlass-dsl[cu13]>=4.8.0`, provided by the package-wide required
   dependency except on Windows ARM64. The CuTe DSL and TVM-FFI runtime dependencies
   are excluded from the base installation on Windows ARM64, so the base install
-  does not enable these kernels there. The Rubin kernels also
-  check target support at runtime.
+  does not enable these kernels there. The kernels also check target support
+  at runtime.
 - Fused SwiGLU with contiguous expert sharding.
 - `apply_topk_in_fc1=True`.
 - `hidden_size` divisible by 128.

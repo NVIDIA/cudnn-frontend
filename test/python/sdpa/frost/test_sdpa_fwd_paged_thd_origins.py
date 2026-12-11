@@ -42,6 +42,11 @@ pytestmark = [requires_dsl]
         pytest.param(128, "float16", "nhd", "head", 1, 3, True, marks=pytest.mark.L1, id="split3_nhd"),
         pytest.param(128, "bfloat16", "mixed", "token", 1, 8, True, marks=pytest.mark.L1, id="split8_mixed"),
         pytest.param(128, "bfloat16", "hnd", "head", 1, 2, False, marks=pytest.mark.L1, id="split2_unpacked"),
+        pytest.param((192, 128), "bfloat16", "hnd", "head", 2, 1, False, marks=pytest.mark.L0, id="d192x128_multi_q"),
+        pytest.param((192, 128), "float16", "nhd", "token", 2, 1, False, marks=pytest.mark.L1, id="d192x128_multi_q_fp16"),
+        pytest.param((192, 128), "bfloat16", "mixed", "token", 1, 1, False, marks=pytest.mark.L0, id="d192x128_multi_q_cga1"),
+        pytest.param((512, 512), "bfloat16", "hnd", "head", 4, 1, False, marks=pytest.mark.L0, id="d512_role_split"),
+        pytest.param((512, 512), "float16", "nhd", "token", 4, 1, False, marks=pytest.mark.L1, id="d512_role_split_fp16"),
     ],
 )
 def test_paged_thd_origins_rebind_and_capture(
@@ -107,6 +112,8 @@ def test_paged_thd_origins_rebind_and_capture(
         engine = "sdpa_fwd_sm100_d192_multi_q"
     elif not rubin and (d_qk, d_v) == (576, 512):
         engine = "sdpa_fwd_sm100_d512_2x2"
+    elif not rubin and (d_qk, d_v) == (512, 512):
+        engine = "sdpa_fwd_sm100_d512_role_split"
     elif not rubin and d_qk == d_v and d_qk in (32, 64, 128):
         engine = (
             "sdpa_fwd_sm100_d128_single_q"
@@ -267,7 +274,7 @@ def test_paged_thd_origins_rebind_and_capture(
         q=nodes["q"],
         k=nodes["k"],
         v=nodes["v"],
-        is_inference=False,
+        generate_stats=True,
         attn_scale=scale,
         **mask_options,
         diagonal_band_left_bound=window_left,

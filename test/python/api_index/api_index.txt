@@ -60,6 +60,7 @@ cudnn.GroupedGemmGluHadamardSm100
 cudnn.GroupedGemmGluSm100
 cudnn.GroupedGemmQuantSm100
 cudnn.GroupedGemmSm100
+cudnn.GroupedGemmSm90
 cudnn.GroupedGemmSreluSm100
 cudnn.GroupedGemmSwigluSm100
 cudnn.GroupedGemmWgradSm100
@@ -464,6 +465,7 @@ cudnn.engines.BaseEngine.engine_id
 cudnn.engines.BaseEngine.execute
 cudnn.engines.BaseEngine.get_behavior_notes
 cudnn.engines.BaseEngine.get_workspace_size
+cudnn.engines.BaseEngine.honors_sm_count
 cudnn.engines.BaseEngine.knobs_from_public
 cudnn.engines.BaseEngine.knobs_to_public
 cudnn.engines.BaseEngine.name
@@ -483,6 +485,7 @@ cudnn.engines.EngineFamily.heuristics
 cudnn.engines.EngineFamily.id_end
 cudnn.engines.EngineFamily.offered_ids
 cudnn.engines.EngineFamily.owns
+cudnn.engines.EngineFamily.skip_hooks_when_disabled
 cudnn.engines.EngineFamily.validator
 cudnn.engines.ExecutionContext
 cudnn.engines.ExecutionContext.context
@@ -856,7 +859,9 @@ cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.compile
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.execute
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.scratch_workspace_bytes
+cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.supports_gate_then_up_archs
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.supports_gate_then_up_precisions
+cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 cudnn.gemm.cutedsl.grouped.GroupedGemmDgluSm100.supports_glu_layouts
 cudnn.gemm.cutedsl.grouped.GroupedGemmDsreluSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmDsreluSm100.check_support
@@ -883,11 +888,13 @@ cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_u
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_launch_configs_by_arch
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_mma_tilers
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_precisions
+cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardQuantSm100.supports_glu_layouts
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.compile
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.execute
+cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.supports_gate_then_up_archs
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.supports_gate_then_up_mma_tilers
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.supports_gate_then_up_precisions
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluHadamardSm100.supports_glu_layouts
@@ -896,7 +903,9 @@ cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.compile
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.execute
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.preferred_gate_then_up_mma_tiler
+cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.supports_gate_then_up_archs
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.supports_gate_then_up_precisions
+cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.supports_gate_then_up_sf_fp8_dtype_overrides
 cudnn.gemm.cutedsl.grouped.GroupedGemmGluSm100.supports_glu_layouts
 cudnn.gemm.cutedsl.grouped.GroupedGemmQuantSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmQuantSm100.check_support
@@ -906,6 +915,10 @@ cudnn.gemm.cutedsl.grouped.GroupedGemmSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmSm100.compile
 cudnn.gemm.cutedsl.grouped.GroupedGemmSm100.execute
+cudnn.gemm.cutedsl.grouped.GroupedGemmSm90
+cudnn.gemm.cutedsl.grouped.GroupedGemmSm90.check_support
+cudnn.gemm.cutedsl.grouped.GroupedGemmSm90.compile
+cudnn.gemm.cutedsl.grouped.GroupedGemmSm90.execute
 cudnn.gemm.cutedsl.grouped.GroupedGemmSreluSm100
 cudnn.gemm.cutedsl.grouped.GroupedGemmSreluSm100.check_support
 cudnn.gemm.cutedsl.grouped.GroupedGemmSreluSm100.compile
@@ -948,6 +961,7 @@ cudnn.gemm.cutedsl.grouped.grouped_gemm_swiglu_wrapper_sm100
 cudnn.gemm.cutedsl.grouped.grouped_gemm_wgrad_jax_sm100
 cudnn.gemm.cutedsl.grouped.grouped_gemm_wgrad_wrapper_sm100
 cudnn.gemm.cutedsl.grouped.grouped_gemm_wrapper_sm100
+cudnn.gemm.cutedsl.grouped.grouped_gemm_wrapper_sm90
 cudnn.gemm.cutedsl.grouped.prepare_grouped_gemm
 cudnn.gemm.mhc_projection_backward
 cudnn.gemm.mhc_projection_bwd
@@ -1044,6 +1058,7 @@ cudnn.grouped_gemm_swiglu_wrapper_sm100
 cudnn.grouped_gemm_wgrad_jax_sm100
 cudnn.grouped_gemm_wgrad_wrapper_sm100
 cudnn.grouped_gemm_wrapper_sm100
+cudnn.grouped_gemm_wrapper_sm90
 cudnn.heur_mode
 cudnn.heur_mode.A
 cudnn.heur_mode.B
@@ -1114,6 +1129,7 @@ cudnn.knob_type.SPLIT_COLS
 cudnn.knob_type.SPLIT_H
 cudnn.knob_type.SPLIT_K
 cudnn.knob_type.SPLIT_KV
+cudnn.knob_type.SPLIT_KV_RUNTIME
 cudnn.knob_type.SPLIT_K_BUF
 cudnn.knob_type.SPLIT_K_SLC
 cudnn.knob_type.SPLIT_P_SLC
@@ -1214,6 +1230,7 @@ cudnn.moe_ep.MoeEp.token_padding_size
 cudnn.moe_ep.MoeEp.top_k
 cudnn.moe_ep.MoeEp.training_backward
 cudnn.moe_ep.MoeEp.training_backward_tuning
+cudnn.moe_ep.MoeEp.training_backward_with_wgrad
 cudnn.moe_ep.MoeEp.training_forward
 cudnn.moe_ep.MoeEp.training_forward_tuning
 cudnn.moe_ep.MoeEp.training_symmetric_buffers
@@ -1437,6 +1454,7 @@ cudnn.moe_ep.MoeEpTuningConfig.dgrad_optimization
 cudnn.moe_ep.MoeEpTuningConfig.epi_flag_batch
 cudnn.moe_ep.MoeEpTuningConfig.fc2_bulk_store
 cudnn.moe_ep.MoeEpTuningConfig.group_hint
+cudnn.moe_ep.MoeEpTuningConfig.input_dedup_mode
 cudnn.moe_ep.MoeEpTuningConfig.mixed_cga
 cudnn.moe_ep.MoeEpTuningConfig.scheduling
 cudnn.moe_ep.MoeEpTuningConfig.token_back_mode
@@ -1630,6 +1648,9 @@ cudnn.ops.SimplifiedSparseAttentionMetadata
 cudnn.ops.SimplifiedSparseAttentionMetadata.all_query_rows_valid
 cudnn.ops.SimplifiedSparseAttentionMetadata.fuse_boundary_ops
 cudnn.ops.b2b_causal_conv1d
+cudnn.ops.batch_invariant_moe_bf16_forward
+cudnn.ops.batch_invariant_moe_fp4_forward
+cudnn.ops.batch_invariant_moe_fp8_per_tensor_forward
 cudnn.ops.block_sparse_attention_backward
 cudnn.ops.block_sparse_attention_backward_jax
 cudnn.ops.block_sparse_attention_backward_metadata
@@ -1644,6 +1665,8 @@ cudnn.ops.cutemok_backward
 cudnn.ops.cutemok_forward
 cudnn.ops.cutemok_prepare
 cudnn.ops.cutemok_quantize_weights
+cudnn.ops.deco_attention_forward
+cudnn.ops.deco_attention_prepare_forward
 cudnn.ops.dense_gemm_backward
 cudnn.ops.dense_gemm_forward
 cudnn.ops.dense_indexer_kl_forward
@@ -1752,7 +1775,10 @@ cudnn.ops.nsa.top_k_reduction_forward
 cudnn.ops.nsa.top_k_reduction_forward_jax
 cudnn.ops.nvfp4_block_scale_dequantize_forward
 cudnn.ops.nvfp4_block_scale_quantize_forward
+cudnn.ops.nvfp4_qdq_forward
+cudnn.ops.nvfp4_qdq_grouped_forward
 cudnn.ops.nvfp4_quantize_forward
+cudnn.ops.prepare_batch_invariant_moe_weights
 cudnn.ops.prepare_kda_cp
 cudnn.ops.prepare_mok_training
 cudnn.ops.qsa_backward

@@ -1,0 +1,105 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The swap-AB decode placement of the SM100 / SM103 batch-invariant class.
+
+The same class as ``d128_f16_single_q/batch_invariant.py`` (the same rows, bit for bit), computed with keys on the MMA
+M axis and at most 16 live query rows on N, so a decode step exponentiates and merges only its live rows. Served for
+exact D64 and D128 over paged K/V with dense queries and at most 16 live rows per unit, both on the body's 128-wide head
+envelope (zero K-steps leave the D64 class's scores unchanged), and D256 at the body's native width; fused, or one absolute chunk per CTA (``KV_CHUNK_SPLIT``)
+with the ordered fixup.
+"""
+
+from dataclasses import dataclass, replace
+
+from ..d128_f16_single_q import batch_invariant as _class
+from cudnn.sdpa.fwd.config_common import decode_tile_packs_whole, pack_gqa_supported
+from ..d256_f16_contract import SWAP_AB, D256Geometry
+
+NAME = "sdpa_fwd_sm100_bi_swap"
+QUERY_TILE = 16
+LIVE_COLUMNS = 16
+
+
+def split_domain(facts) -> bool:
+    return True
+
+
+def chunk_count(facts) -> int:
+    return _class.chunk_count(facts)
+
+
+def _live_rows(facts, knobs) -> int:
+    group = facts.h_q // facts.h_kv if knobs is not None and knobs.pack_gqa else 1
+    return facts.s_q * group
+
+
+def _packs(facts) -> bool:
+    """The adapter's PackGQA rule for this placement (``api_dsl`` check_support, 128-row ``tile_m``): the D128 envelope
+    packs the whole group, except on a windowed launch below one wave, where it compiles the divisor form
+    (``decode_tile_packs_whole``); that form and D256 need a group sharing a factor with the tile, D64 one dividing it."""
+    if facts.d_qk == 128 and decode_tile_packs_whole(facts.b, facts.h_kv, facts.window_left is not None, facts.device_sm_count or 0):
+        return True
+    return pack_gqa_supported(facts.h_q, facts.h_kv, 128, partial=facts.d_qk != 64)
+
+
+def mismatch(facts, knobs):
+    if not facts.batch_invariant:
+        return "serves only graphs that request the BATCH_INVARIANT numerical note"
+    if not _class.in_domain(facts):
+        return "requires an SM100 / SM103 FP16/BF16 forward graph"
+    if (facts.d_qk, facts.d_v) not in ((64, 64), (128, 128), (256, 256)):
+        return "the batch-invariant swap-AB placement serves exact D64, D128 and D256"
+    if facts.thd or not facts.has_paged_kv:
+        return "the batch-invariant swap-AB placement serves dense queries over paged K/V"
+    if facts.softmax_precision is not None:
+        from cudnn import data_type
+
+        if facts.softmax_precision != data_type.FLOAT:
+            return "the batch-invariant class computes the softmax in FP32"
+    if facts.scale is not None and not facts.scale > 0:
+        return "the batch-invariant class requires a positive attn_scale"
+    if facts.h_kv <= 0 or facts.h_q % facts.h_kv:
+        return "the batch-invariant swap-AB placement needs an integral Q/KV head ratio"
+    if not 0 < _live_rows(facts, knobs) <= LIVE_COLUMNS:
+        return "the batch-invariant swap-AB placement serves at most 16 live query rows per unit"
+    if knobs is not None and knobs.pack_gqa and not _packs(facts):
+        return "PackGQA on the batch-invariant swap-AB placement needs a group the adapter packs at this head dim"
+    if knobs is not None:
+        if knobs.tile_m not in (None, QUERY_TILE) or knobs.tile_n not in (None, 128):
+            return "the batch-invariant swap-AB placement is the 16-row tile over 128-key tiles"
+        if knobs.cga not in (None, 1) or knobs.sched_policy not in (None, 0) or knobs.cluster_reduce:
+            return "the batch-invariant swap-AB placement runs one-CTA units on the direct grid"
+        if knobs.kv_chunk_split:
+            if knobs.split_kv not in (None, chunk_count(facts)):
+                return "KV_CHUNK_SPLIT runs one CTA per absolute 512-key chunk; SPLIT_KV is that count, never tuned"
+        elif (knobs.split_kv or 1) != 1:
+            return "the batch-invariant class splits KV only by absolute chunk (KV_CHUNK_SPLIT=1)"
+    return None
+
+
+@dataclass(frozen=True)
+class Geometry(D256Geometry):
+    # The template routing reads the swap-AB implementation; ``bi`` marks the class's placement.
+    bi: bool = True
+
+    def configure_params(self, params):
+        params = replace(params, batch_invariant=1)
+        if self.head_dim != 256:
+            return super().configure_params(params)
+        from cudnn.sdpa.fwd.config_fp8_decode_common import TemplateParamsDecode
+
+        # The native D256 width keeps the body's own Q and K/V streams; only the live-column softmax is the class's.
+        values = vars(replace(params, decode_q_tile=self.query_tile)).copy()
+        values.update(decode_head_dim=256, decode_live_columns=self.live_columns)
+        return TemplateParamsDecode(**values)
+
+
+def lower(spec, facts, knobs, *, lower_impl, knob_type):
+    knobs = knobs or knob_type()
+    knobs = replace(knobs, sched_policy=0, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
+    head_dim = 256 if facts.d_qk == 256 else 128
+    # Eight live columns whenever the rows fit them, so those plans keep the eight-column cubin.
+    live_columns = 8 if _live_rows(facts, knobs) <= 8 else LIVE_COLUMNS
+    geometry = Geometry(SWAP_AB, QUERY_TILE, head_dim=head_dim, live_columns=live_columns, early_q=True)
+    return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

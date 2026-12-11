@@ -481,6 +481,9 @@ class SM120FusedMultiHeadAttentionFP16Backward:
         attn_scale: cutlass.Float32,  # linear scale (dq/dk output)
         tma_dsws_desc: Optional[cutlass.GridConstant[cuda.TensorMap]],  # dS workspace store map (det_2kernel only)
     ) -> None:
+        if cutlass.const_expr(self.use_pdl):
+            # Before any global access on every warp role: the lengths, Q / K / V / dO / LSE and delta are earlier launches' outputs.
+            cute.arch.griddepcontrol_wait()
         io_dtype = self.in_dtype
         D_QK = self.d_qk
         D_V = self.d_v
@@ -824,9 +827,6 @@ class SM120FusedMultiHeadAttentionFP16Backward:
             acc_s = cutlass.Array(cutlass.Float32, SDP_ROW_BLOCKS * SDP_COL_FRAGS * 4, alignment=16)
             acc_dp = cutlass.Array(cutlass.Float32, SDP_ROW_BLOCKS * SDP_COL_FRAGS * 4, alignment=16)
             acc_dq = cutlass.Array(cutlass.Float32, DQ_ROW_BLOCKS * DQ_COL_FRAGS * 4, alignment=16)
-
-            if cutlass.const_expr(self.use_pdl):
-                cute.arch.griddepcontrol_wait()
 
             # ---- main loop: q_block descending --------------------------------
             math_step = cutlass.Int32(0)

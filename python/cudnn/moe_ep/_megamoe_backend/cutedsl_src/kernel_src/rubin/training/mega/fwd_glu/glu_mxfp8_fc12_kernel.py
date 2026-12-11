@@ -152,6 +152,7 @@ class Sm107Mxfp8GluFc12Kernel:
         fc2_tma_stages: Optional[int] = None,
         use_pdl: bool = False,
         weight_storage_mode: WeightStorageMode = "contiguous",
+        gate_up_interleaved: bool = True,
     ) -> None:
         if not force_static_sched:
             raise NotImplementedError(
@@ -250,6 +251,20 @@ class Sm107Mxfp8GluFc12Kernel:
                     f"mma_tiler (128,n) requires K tile 128; got "
                     f"{mma_tiler_mnk[2]}."
                 )
+
+        # Non-interleaved fc1 weight: rows [0, I) are gate and rows [I, 2I) are up.
+        if not gate_up_interleaved:
+            if _geom != ((256, 256), True):
+                raise ValueError(
+                    "gate_up_interleaved=False requires mma_tiler (256,256) with "
+                    f"use_2cta_instrs=True; got {mma_tiler_mnk}, use_2cta_instrs={use_2cta_instrs}."
+                )
+            if static_expert_shape is None or static_expert_shape[1] % n != 0:
+                raise ValueError(
+                    "gate_up_interleaved=False requires static_expert_shape with "
+                    f"intermediate_gateup a multiple of {n}; got {static_expert_shape!r}."
+                )
+        self.gate_up_interleaved = gate_up_interleaved
 
         # Store ab_dtype so workspace-size helpers can use it without tensors.
         self.ab_dtype = ab_dtype
@@ -786,6 +801,7 @@ class Sm107Mxfp8GluFc12Kernel:
             fc2_tma_stages=self._fc2_tma_stages_arg,
             # One-shot: exactly one work tile per CTA, so a single accumulator stage suffices.
             one_task_per_cta=self.one_shot_sched,
+            gate_up_interleaved=self.gate_up_interleaved,
         )
         # The tiler picks the epilogue class (B-reuse tile -> two-warpgroup epilogue).
         _epi_cls = GluMxfp8BreuseEpilogue if self.enable_breuse else GluMxfp8Epilogue
@@ -2918,6 +2934,38 @@ class Sm107Mxfp8GluFc12Kernel:
                         is_fallback_cluster,
                     )
 
+                    fc1_b_slice_n = work_tile_info.tile_n_idx
+                    if cutlass.const_expr(not self.gate_up_interleaved):
+                        # Tile t pairs gate rows [t*N/2, +N/2) (V=0 CTA) with up rows [I + t*N/2, +N/2) (V=1 CTA).
+                        half_tile_n = self.mma_tiler[1] // 2
+                        gate_up_half_n = self.static_expert_shape[1] // 2
+                        fc1_tile_odd_rows = (
+                            work_tile_info.tile_n_idx % cutlass.Int32(2)
+                        ) * cutlass.Int32(half_tile_n)
+                        fc1_b_slice_n = work_tile_info.tile_n_idx // cutlass.Int32(2)
+                        real_b = cute.domain_offset(
+                            (
+                                mma_tile_coord_v * cutlass.Int32(gate_up_half_n - half_tile_n)
+                                + fc1_tile_odd_rows,
+                                0,
+                                0,
+                            ),
+                            real_b,
+                        )
+                        # SFB is multicast: the CTAs in the upper half of the cluster M load the up rows.
+                        sfb_is_up_half = sfb_partition_coord // cutlass.Int32(
+                            self.cluster_shape_mn[0] // 2
+                        )
+                        real_sfb = cute.domain_offset(
+                            (
+                                sfb_is_up_half * cutlass.Int32(gate_up_half_n - half_tile_n)
+                                + fc1_tile_odd_rows,
+                                0,
+                                0,
+                            ),
+                            real_sfb,
+                        )
+
                     # N-K tiling for N-side weight (N=intermediate, K=hidden).
                     gB_nkl = cute.local_tile(
                         real_b,
@@ -2951,10 +2999,10 @@ class Sm107Mxfp8GluFc12Kernel:
                     tBgSFB = cute.filter_zeros(tBgSFB)
 
                     # Use tile_n_idx for N-side weight: invariant across token blocks.
-                    tBgB_slice = tBgB[(None, work_tile_info.tile_n_idx, None, 0)]
+                    tBgB_slice = tBgB[(None, fc1_b_slice_n, None, 0)]
                     # N64: one SFB block covers two N tiles, so the gmem slice index halves;
                     # the MMA side selects the odd half in TMEM.
-                    fc1_sfb_slice_n = work_tile_info.tile_n_idx
+                    fc1_sfb_slice_n = fc1_b_slice_n
                     if cutlass.const_expr(self.cta_tile_shape_mnk[1] == 64):
                         fc1_sfb_slice_n = work_tile_info.tile_n_idx // 2
                     tBgSFB_slice = tBgSFB[(None, fc1_sfb_slice_n, None, 0)]
@@ -2977,7 +3025,7 @@ class Sm107Mxfp8GluFc12Kernel:
                         tBsSFB_fallback = cute.filter_zeros(tBsSFB_fallback)
                         tBgSFB_fallback = cute.filter_zeros(tBgSFB_fallback)
                         tBgB_fallback_slice = tBgB_fallback[
-                            (None, work_tile_info.tile_n_idx, None, 0)
+                            (None, fc1_b_slice_n, None, 0)
                         ]
                         tBgSFB_fallback_slice = tBgSFB_fallback[
                             (None, fc1_sfb_slice_n, None, 0)

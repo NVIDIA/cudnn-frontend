@@ -22,7 +22,17 @@ from __future__ import annotations
 from .moe_blockscaled_grouped_gemm_dglu_dbias import BlockScaledMoEGroupedGemmDgluDbiasKernel
 from ..moe_utils import MoEWeightMode
 from ..glu_layout import GLU_LAYOUTS, validate_glu_layout
-from ..backend_utils import kernel_stream, rubin_single_group_offsets_kwarg
+from ..backend_utils import (
+    kernel_stream,
+    on_operand_device,
+    operand_device_index,
+    operand_device_scope,
+    reject_rubin_streaming_options,
+    rubin_single_group_offsets_kwarg,
+    streaming_kernel_options,
+    streaming_needs_static_shapes,
+)
+from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace, streaming_signal_workspace_offsets
 from ..canonical import (
     b_nkl,
     canonical_b_fake,
@@ -102,6 +112,12 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         api.execute(...)
     """
 
+    #: Bytes of the caller's streaming signal workspace with ``streaming_signal_capacity``; None without it (also for
+    #: instances that skip ``__init__``).
+    streaming_workspace_bytes: Optional[int] = None
+    #: The declared ``streaming_signal_capacity`` (None without it, also for instances that skip ``__init__``).
+    streaming_signal_capacity: Optional[int] = None
+
     supports_glu_layouts = GLU_LAYOUTS
     # The optional h output's descriptors (set by __init__ when requested).
     h_desc = None
@@ -156,8 +172,19 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         glu_layout: str = "interleaved_32",
         sample_h: Optional[torch.Tensor] = None,
         sample_sfh_col: Optional[torch.Tensor] = None,
+        streaming_signal_capacity: Optional[int] = None,
+        use_pdl: bool = False,
+        launch_pdl_dependents_at_entry: bool = False,
+        compact_sfa_sf_warp: bool = False,
+        producer_is_pdl_primary: bool = False,
     ):
         """Initialize the GroupedGemmDgluSm100 API.
+
+        ``streaming_signal_capacity``, ``use_pdl``, ``launch_pdl_dependents_at_entry``, ``compact_sfa_sf_warp`` and ``producer_is_pdl_primary`` are the
+        streaming input options of the SM100 kernel and its SM107 (Rubin) twin (dense weights, ``use_dynamic_sched``;
+        compact SFA rows: MXFP8); see docs/operations/moe/streaming_signal_contract.md (sections 4a and 4c). With
+        ``streaming_signal_capacity`` the ``execute`` workspace is the caller's signal workspace, which the caller resets
+        before every call.
 
         :param sample_a: Sample A tensor (valid_m, k, 1)
         :param sample_c: Sample C tensor -- forward activations (valid_m, n, 1)
@@ -213,7 +240,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             keeps gate/up halves contiguous, including both output scale directions.
         :param sample_h: Optional h output (valid_m, n, 1) in D's FP8 dtype: the forward activation
             prob * silu(beta * gate) * (beta * up), column-quantized for the FC2 weight gradient.
-            Requires dswiglu, FP8 D with E8M0 scales, interleaved_32 and SM100/103. Give both or neither.
+            Requires dswiglu, FP8 D with E8M0 scales and SM100/103/107. Give both or neither.
         :param sample_sfh_col: Column scales of h, 1-D E8M0 (valid_m * n / 32,): one scale per 32-row block
             of a column, per expert in the MMA scale-factor layout of an n x rows operand
         """
@@ -228,7 +255,10 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
 
         if acc_dtype is None:
             acc_dtype = torch.float32
-        super().__init__()
+        # The architecture (Rubin twin or SM100 kernel) and every later device read follow sample_a's GPU.
+        self._device_index = operand_device_index(sample_a)
+        with operand_device_scope(self._device_index):
+            super().__init__()
 
         self._warn_experimental_api()
         self._logger.debug("Entering __init__")
@@ -361,6 +391,22 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         self._interpret_uint8_as_fp4x2 = True
         self._has_dbias = self.dbias_desc is not None
         self._kernel = _get_rubin_kernel() if self._is_rubin_kernel else BlockScaledMoEGroupedGemmDgluDbiasKernel
+        self.streaming_options = streaming_kernel_options(
+            streaming_signal_capacity=streaming_signal_capacity,
+            use_pdl=use_pdl,
+            launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
+            compact_sfa_sf_warp=compact_sfa_sf_warp,
+            producer_is_pdl_primary=producer_is_pdl_primary,
+        )
+        if self._is_rubin_kernel:
+            reject_rubin_streaming_options(self.streaming_options, "dglu")
+        self.streaming_workspace_bytes = (
+            None
+            if streaming_signal_capacity is None
+            else streaming_signal_workspace_offsets(streaming_signal_capacity=streaming_signal_capacity, num_experts=self.expert_cnt)["total_bytes"]
+        )
+        check_streaming_signal_capacity(streaming_signal_capacity, sample_a)
+        self.streaming_signal_capacity = streaming_signal_capacity
 
         self.num_cluster_overlap_margin = int(os.getenv("CUDNNFE_CLUSTER_OVERLAP_MARGIN", "0"))
         self._logger.debug(f"setting num_cluster_overlap_margin: {self.num_cluster_overlap_margin}")
@@ -383,8 +429,10 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
                 weight_mode=self.weight_mode,
                 act_func=self.act_func,
                 use_dynamic_sched=self.use_dynamic_sched,
-                **({"situ_beta1": self.situ_beta1, "glu_layout": self.glu_layout} if not self._is_rubin_kernel else {}),
+                glu_layout=self.glu_layout,
+                **({"situ_beta1": self.situ_beta1} if not self._is_rubin_kernel else {}),
                 **({"deterministic": True} if self._deterministic else {}),
+                **self.streaming_options,
                 **rubin_single_group_offsets_kwarg(self._is_rubin_kernel, self.use_single_group_runtime_offsets),
                 # Only the Rubin kernel accepts sf_fp8_dtype_override, and check_support
                 # rejects "e5m3" unless _is_rubin_kernel -- the same flag that selected
@@ -394,11 +442,17 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
             )
         return self._kernel_obj
 
+    @on_operand_device
     def scratch_workspace_bytes(self) -> int:
         """Caller-provided scratch (TMA descriptor slots + scheduler counter) ``execute()`` carves (recipe R2)."""
         self._ensure_support_checked()
         if not hasattr(self, "_scratch_nbytes"):
-            self._scratch_nbytes = max(align_up(self._kernel_instance().get_workspace_bytes(), 128), 128)
+            # With streaming_signal_capacity the workspace is the caller's signal workspace, exactly the kernel's bytes.
+            self._scratch_nbytes = (
+                self.streaming_workspace_bytes
+                if self.streaming_workspace_bytes is not None
+                else max(align_up(self._kernel_instance().get_workspace_bytes(), 128), 128)
+            )
         return self._scratch_nbytes
 
     @staticmethod
@@ -441,6 +495,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         self._value_error_if(tuple(h_tensor.shape) != h_shape, f"h_tensor must have shape {h_shape}, got {tuple(h_tensor.shape)}")
         self._value_error_if(not h_tensor.is_contiguous(), f"h_tensor must be dense and n-major, got stride {tuple(h_tensor.stride())}")
         self._value_error_if(h_tensor.dtype != self.h_desc.dtype, f"h_tensor must have dtype {self.h_desc.dtype}, got {h_tensor.dtype}")
+        # The kernel writes h with 32-byte vector stores.
+        self._value_error_if(h_tensor.data_ptr() % 32 != 0, "h_tensor must have a 32-byte aligned data pointer")
         sfh_shape = (rows * n // 32,)
         self._value_error_if(tuple(sfh_col_tensor.shape) != sfh_shape, f"sfh_col_tensor must have shape {sfh_shape}, got {tuple(sfh_col_tensor.shape)}")
         self._value_error_if(not sfh_col_tensor.is_contiguous(), f"sfh_col_tensor must be contiguous, got stride {tuple(sfh_col_tensor.stride())}")
@@ -455,6 +511,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
     #  check_support
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def check_support(self) -> bool:
         """Check if the kernel configuration is supported.
 
@@ -495,8 +552,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         if self.glu_layout == "gate_then_up":
             if self.act_func != "dswiglu":
                 raise NotImplementedError("gate_then_up dGLU currently supports dswiglu only")
-            if self._is_rubin_kernel:
-                raise NotImplementedError("gate_then_up dGLU is implemented only for SM100/103")
+            if self._is_rubin_kernel and (self.mma_tiler_mn[1] != 256 or self.mma_tiler_mn[0] == 512):
+                raise NotImplementedError("Rubin gate_then_up dGLU requires tile N=256 without M512 B-reuse")
             canonical_mxfp8 = self.a_desc.dtype == torch.float8_e4m3fn and self.sf_vec_size == 32 and self.sfa_desc.dtype == torch.float8_e8m0fnu
             canonical_nvfp4 = (
                 self.a_desc.dtype in (torch.float4_e2m1fn_x2, torch.uint8) and self.sf_vec_size == 16 and self.sfa_desc.dtype == torch.float8_e4m3fn
@@ -756,10 +813,9 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         # ---- Optional h output ----
         if self.h_desc is not None or self.sfh_col_desc is not None:
             self._value_error_if(self.h_desc is None or self.sfh_col_desc is None, "sample_h and sample_sfh_col must be given together")
-            self._value_error_if(self._is_rubin_kernel, "sample_h (the h output) requires SM100/103")
             self._value_error_if(
-                self.act_func != "dswiglu" or not self.generate_sfd or self.glu_layout != "interleaved_32",
-                "sample_h requires dswiglu, an MXFP8 D (FP8 D with E8M0 scales) and the interleaved_32 GLU layout",
+                self.act_func != "dswiglu" or not self.generate_sfd,
+                "sample_h requires dswiglu and an MXFP8 D (FP8 D with E8M0 scales)",
             )
             self._value_error_if(n % 128 != 0, f"sample_h requires N divisible by 128, got N={n}")
             self._check_tensor_shape(self.h_desc, (tensor_m, n, 1), "h")
@@ -884,8 +940,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
 
         major, minor = torch.cuda.get_device_capability(device)
         compute_capability = major * 10 + minor
-        if self.glu_layout == "gate_then_up" and (major, minor) not in ((10, 0), (10, 3)):
-            raise NotImplementedError(f"gate_then_up dGLU is implemented only for SM100/103, found SM{compute_capability}")
+        if self.glu_layout == "gate_then_up" and (major, minor) not in ((10, 0), (10, 3), (10, 7)):
+            raise NotImplementedError(f"gate_then_up dGLU is implemented only for SM100/103/107, found SM{compute_capability}")
         if not has_tcgen05(major):
             raise RuntimeError(
                 f"GroupedGemmDglu requires SM100+ compute capability with tcgen05 (not cc 12.x), " f"but found SM{compute_capability} on device {device}"
@@ -899,6 +955,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
     #  compile
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def compile(self) -> None:
         """Compile the kernel."""
         self._logger.debug("Entering compile")
@@ -932,7 +989,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
 
     def _compile_dense(self, gemm_dglu, max_active_clusters, fake_stream) -> None:
         """Compile for dense (contiguous) weight mode."""
-        use_full_dynamic = os.environ.get("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0"
+        # The streaming options check N or K at build time (signal capacity, compact SFA rows).
+        use_full_dynamic = os.environ.get("CUDNN_FE_GROUPED_GEMM_DYNAMIC_MNKL", "1") != "0" and not streaming_needs_static_shapes(self.streaming_options)
 
         fake_workspace_ptr = self._fake_workspace_ptr()
 
@@ -1238,7 +1296,14 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
                 dprob_tensor,
             )
             if self._is_rubin_kernel:
-                launch(_compiled_kernel, *kernel_args, cutlass.Float32(self.linear_offset), dbias_tensor, kernel_stream(stream))
+                launch(
+                    _compiled_kernel,
+                    *kernel_args,
+                    cutlass.Float32(self.linear_offset),
+                    dbias_tensor,
+                    kernel_stream(stream),
+                    *(() if h_tensor is None else (h_tensor, sfh_col_tensor)),
+                )
             else:
                 launch(_compiled_kernel, *kernel_args, dbias_tensor, kernel_stream(stream), *(() if h_tensor is None else (h_tensor, sfh_col_tensor)))
 
@@ -1459,7 +1524,14 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
                 dprob_tensor,
             )
             if self._is_rubin_kernel:
-                launch(_compiled_kernel, *kernel_args, cutlass.Float32(self.linear_offset), dbias_tensor, kernel_stream(stream))
+                launch(
+                    _compiled_kernel,
+                    *kernel_args,
+                    cutlass.Float32(self.linear_offset),
+                    dbias_tensor,
+                    kernel_stream(stream),
+                    *(() if h_tensor is None else (h_tensor, sfh_col_tensor)),
+                )
             else:
                 launch(_compiled_kernel, *kernel_args, dbias_tensor, kernel_stream(stream), *(() if h_tensor is None else (h_tensor, sfh_col_tensor)))
 
@@ -1469,6 +1541,7 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
     #  execute
     # --------------------------------------------------------------------- #
 
+    @on_operand_device
     def execute(
         self,
         a_tensor: torch.Tensor,
@@ -1526,10 +1599,12 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         :param current_stream: CUDA stream
         :param workspace: Device buffer of at least ``scratch_workspace_bytes()`` bytes,
             128-byte aligned, that the launch carves (recipe R2). Required.
-        :param h_tensor: h output; given exactly when ``sample_h`` was
+        :param h_tensor: h output, 32-byte aligned; given exactly when ``sample_h`` was
         :param sfh_col_tensor: Column scales of h; given exactly when ``sample_sfh_col`` was
         """
         self._logger.debug("Entering execute")
+        # A cached plan may be executed with a larger A than its sample: check the capacity against this call's rows.
+        check_streaming_signal_capacity(self.streaming_signal_capacity, a_tensor)
         if (h_tensor is None) != (self.h_desc is None) or (sfh_col_tensor is None) != (self.sfh_col_desc is None):
             raise ValueError("h_tensor / sfh_col_tensor presence must match sample_h / sample_sfh_col at construction")
         if h_tensor is not None:
@@ -1560,6 +1635,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
                 dbias_tensor is None,
                 "dbias_tensor is required when GroupedGemmDgluSm100 is configured with sample_dbias",
             )
+        if self.streaming_workspace_bytes is not None:
+            check_streaming_signal_workspace(workspace, self.streaming_workspace_bytes, a_tensor, "streaming_signal_capacity")
         nbytes = self.scratch_workspace_bytes()
         ws_view = Workspace(workspace, nbytes, type(self).__name__, device=self.a_desc.device.index).take(nbytes, "uint8")
         validate_workspace_aliases(

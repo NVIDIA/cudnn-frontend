@@ -67,6 +67,24 @@ class CfgD256Decode:
     THREADS_PER_CTA: int = 6 * 32
 
 
+@dataclass(frozen=True)
+class CfgD256DecodeBI(CfgD256Decode):
+    """The SM100 batch-invariant class's decode placement (TemplateParams.batch_invariant): the absolute chunk in tiles
+    and the class's rescale threshold. A subclass, so the records that extend CfgD256Decode keep their own fields."""
+
+    BI: int = 1
+    BI_CHUNK_TILES: int = 0
+    BI_THRESHOLD: float = 0.0
+    KEY_MASK: int = 0
+    # Pages of 1 / 2 / 4 keys: warps behind the TMA warp that gather K / V rows through the page table (gather.py). 0 = none.
+    GATHER_WARPS: int = 0
+
+
+# Gather warps for the batch-invariant decode over pages smaller than one 8-row TMA box.
+BI_GATHER_PAGES = (1, 2, 4)
+_BI_GATHER_WARPS = 8
+
+
 def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D256_DECODE_Q_TILES) -> None:
     """``q_tiles`` (appended): the tile widths the CALLING arch line compiles -- the Blackwell set by default; the
     cc 10.7 factory passes its own (config_sm107._D256_DECODE_Q_TILES_SM107, which adds the 64-column tile the 320 KiB
@@ -78,8 +96,10 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
         (cfg.N_Q in q_tiles, f"d256 decode: N_Q must be one of {q_tiles}"),
         (cfg.SOFTMAX_WARPS == 4 * (cfg.N_Q // 16), "d256 decode: 4 softmax warps per 16 Q columns"),
         (
-            cfg.MMA_WARP_ID == cfg.SOFTMAX_WARPS and cfg.TMALDG_WARP_ID == cfg.SOFTMAX_WARPS + 1 and cfg.TOTAL_WARPS == cfg.SOFTMAX_WARPS + 2,
-            "d256 decode: role layout is softmax warps, then the MMA warp, then the TMA warp",
+            cfg.MMA_WARP_ID == cfg.SOFTMAX_WARPS
+            and cfg.TMALDG_WARP_ID == cfg.SOFTMAX_WARPS + 1
+            and cfg.TOTAL_WARPS == cfg.SOFTMAX_WARPS + 2 + getattr(cfg, "GATHER_WARPS", 0),
+            "d256 decode: role layout is softmax warps, then the MMA warp, then the TMA warp, then any gather warps",
         ),
         (cfg.THREADS_PER_CTA == 32 * cfg.TOTAL_WARPS, "d256 decode: THREADS_PER_CTA must be 32 * TOTAL_WARPS"),
         (cfg.TILE_N == 128, "d256 decode: the KV tile is the 128-lane TMEM layout"),
@@ -93,13 +113,34 @@ def _validate_cfg_d256_decode(cfg: CfgD256Decode, q_tiles: Tuple[int, ...] = _D2
         (cfg.SPLIT_KV >= 1, "d256 decode: split_kv must be >= 1"),
         (not cfg.PAGED_KV or cfg.SEQ_KV_LENS_PRESENT == 1, "d256 decode: paged KV requires per-batch KV lengths"),
         (
-            not cfg.PAGED_KV or (cfg.PAGE_SIZE >= 8 and cfg.PAGE_SIZE % 8 == 0 and (128 % cfg.PAGE_SIZE == 0 or cfg.PAGE_SIZE % 128 == 0)),
-            "d256 decode: page_size must be a positive multiple of 8 that divides the 128-row tile or is a multiple of it",
+            not cfg.PAGED_KV
+            or (cfg.PAGE_SIZE >= 8 and cfg.PAGE_SIZE % 8 == 0 and (128 % cfg.PAGE_SIZE == 0 or cfg.PAGE_SIZE % 128 == 0))
+            or (cfg.PAGE_SIZE in BI_GATHER_PAGES and getattr(cfg, "GATHER_WARPS", 0) > 0),
+            "d256 decode: page_size must be a positive multiple of 8 that divides the 128-row tile or is a multiple of it "
+            "(pages of 1 / 2 / 4 keys: the batch-invariant gather body only)",
+        ),
+        (
+            getattr(cfg, "GATHER_WARPS", 0) == 0 or (cfg.PAGED_KV and cfg.PAGE_SIZE in BI_GATHER_PAGES),
+            "d256 decode: gather warps serve paged K/V with pages of 1 / 2 / 4 keys only",
         ),
     )
     for ok, msg in checks:
         if not ok:
             raise ValueError(msg)
+
+
+def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
+    if not params.batch_invariant:
+        if params.key_mask:
+            raise ValueError("swap-AB decode: key_mask is served by the batch-invariant class only")
+        return {}
+    from cudnn.sdpa.fwd.config_common import rescale_threshold
+    from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q.batch_invariant import chunk_tiles
+
+    if head_dim not in (128, 256) or params.decode_q_tile != 16 or not params.paged_kv or getattr(params, "decode_live_columns", 0) not in (8, 16):
+        raise ValueError("swap-AB batch-invariant: the D128 envelope or D256, 16-row tile, 8 or 16 live columns over paged K/V")
+    gather = _BI_GATHER_WARPS if int(params.page_size) in BI_GATHER_PAGES else 0
+    return dict(BI_CHUNK_TILES=chunk_tiles(head_dim), BI_THRESHOLD=rescale_threshold(params.dtype_qkv), KEY_MASK=int(params.key_mask), GATHER_WARPS=gather)
 
 
 def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D256_DECODE_Q_TILES) -> Tuple[CfgD256Decode, TmaIters]:
@@ -146,15 +187,17 @@ def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D25
     decode_head_dim = getattr(params, "decode_head_dim", 256)
     if decode_head_dim not in (128, 256):
         raise ValueError("swap-AB decode: head-dimension envelope must be 128 or 256")
-    cfg = CfgD256Decode(
+    bi = _bi_fields(params, decode_head_dim)
+    gather_warps = bi.get("GATHER_WARPS", 0)
+    cfg = (CfgD256DecodeBI if bi else CfgD256Decode)(
         TILE_K=decode_head_dim,
         TILE_O=decode_head_dim,
         N_Q=int(params.decode_q_tile),
         SOFTMAX_WARPS=softmax_warps,
         MMA_WARP_ID=softmax_warps,
         TMALDG_WARP_ID=softmax_warps + 1,
-        TOTAL_WARPS=softmax_warps + 2,
-        THREADS_PER_CTA=(softmax_warps + 2) * 32,
+        TOTAL_WARPS=softmax_warps + 2 + gather_warps,
+        THREADS_PER_CTA=(softmax_warps + 2 + gather_warps) * 32,
         DTYPE_QKV=params.dtype_qkv,
         DTYPE_O=dtype_o,
         BPE=b,
@@ -173,6 +216,7 @@ def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D25
         QH_PER_KH=int(params.qh_per_kh),
         PAGED_KV=int(params.paged_kv),
         PAGE_SIZE=int(params.page_size),
+        **bi,
     )
     _validate_cfg_d256_decode(cfg, q_tiles)
     return cfg, _tma_iters(cfg)

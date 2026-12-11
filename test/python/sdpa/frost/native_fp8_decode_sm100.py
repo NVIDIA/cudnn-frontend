@@ -34,11 +34,17 @@ def _observe_loader(monkeypatch):
     return loaded
 
 
-def _assert_decode(mod, *, envelope=False):
+def _assert_decode(mod, *, envelope=False, cols=8):
     expected = "sm100/d128_fp8_swap_ab/kernel.py" if envelope else "sm100/d128_fp8_swap_ab/kernel.py"
     assert mod.__file__.endswith(expected)
     assert mod.FROST_SOURCE_DIGEST
-    assert (mod.TILE_K, mod.TILE_O, mod.N_Q, mod.COLS, mod.STAGES) == (128, 128, 16, 8, 5)
+    assert (mod.TILE_K, mod.TILE_O, mod.N_Q, mod.COLS, mod.STAGES) == (128, 128, 16, cols, 5)
+
+
+def _live_columns(sq, group, d):
+    """Sixteen live columns for nine to sixteen packed D128 rows on cc 10.0 (a group dividing sixteen), eight otherwise."""
+    sixteen = d == 128 and 8 < sq * group <= 16 and 16 % group == 0 and torch.cuda.get_device_capability() == (10, 0)
+    return 16 if sixteen else 8
 
 
 @pytest.mark.parametrize(
@@ -59,6 +65,11 @@ def _assert_decode(mod, *, envelope=False):
         ("e4m3", torch.float8_e4m3fn, 3, 8, 1, True, True, 64),
         ("e5m2", torch.bfloat16, 4, 8, 4, True, False, 64),
         ("e4m3", torch.float16, 9, 2, 1, False, True, 64),
+        ("e4m3", torch.float8_e4m3fn, 2, 8, 1, True, True, 128),
+        ("e5m2", torch.bfloat16, 2, 8, 4, True, False, 128),
+        ("e4m3", torch.bfloat16, 4, 4, 4, True, True, 128),
+        ("e4m3", torch.float16, 3, 4, 1, False, False, 128),
+        ("e5m2", torch.float8_e5m2, 1, 16, 4, True, True, 128),
     ],
 )
 def test_native_fp8_decode_graph(in_key, out_dtype, sq, group, split, stats, hnd, d, monkeypatch):
@@ -92,7 +103,7 @@ def test_native_fp8_decode_graph(in_key, out_dtype, sq, group, split, stats, hnd
     prepared = graph._compiled_plans[graph._plan_index]._prepared
     assert prepared is not None
     mod = loaded[-1]
-    _assert_decode(mod)
+    _assert_decode(mod, cols=_live_columns(sq, group, d))
     row["geometry"] = dict(m=mod.TILE_N, n=mod.N_Q, threads=mod.CFG.THREADS_PER_CTA, tmem_cols=mod.TMEM_COLS)
     row["workspace_bytes"] = ws.numel()
     row["engine"], knobs = graph.get_engine_and_knobs_at_index(graph._plan_index)
@@ -275,7 +286,7 @@ def test_d64_paged_decode_takes_swap_ab_with_sink_and_window(sq, group, split, m
     _assert_decode(loaded[-1])
 
 
-@pytest.mark.parametrize("sq,group,cga,d", [(1, 16, 1, 128), (9, 1, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64)])
+@pytest.mark.parametrize("sq,group,cga,d", [(1, 32, 1, 128), (17, 1, 1, 128), (3, 8, 1, 128), (1, 8, 2, 128), (5, 8, 1, 64), (33, 1, 1, 64), (1, 16, 1, 64)])
 def test_native_fp8_decode_route_boundaries(sq, group, cga, d, monkeypatch):
     loaded = _observe_loader(monkeypatch)
     paged._run_graph_fp8(2, 2 * group, 2, d, 16, 9, [129, 77], True, s_q=sq, explicit_pack=True, explicit_split=1, explicit_cga=cga)
@@ -314,7 +325,20 @@ def test_d64_swap_ab_public_choice(swap_ab, monkeypatch):
     assert SdpaFwdKnobs.from_public(public).to_public() == public
 
 
-@pytest.mark.parametrize("sq,group,d", [(5, 8, 64), (33, 1, 64), (1, 16, 64), (2, 8, 128)])
+def test_d128_sixteen_live_swap_ab_choice(monkeypatch):
+    import cudnn
+
+    loaded = _observe_loader(monkeypatch)
+    graph, _, _, _, _ = paged._run_graph_fp8(
+        2, 16, 2, 128, 16, 9, [129, 77], True, s_q=2, explicit_pack=True, explicit_split=1, explicit_cga=1, explicit_swap_ab=1, return_case=True, override=True
+    )
+    assert loaded[-1].__file__.endswith("sm100/d128_fp8_swap_ab/kernel.py")
+    assert loaded[-1].COLS == _live_columns(2, 8, 128) == 16
+    engine_id, public = graph.get_engine_and_knobs_at_index(graph._plan_index)
+    assert (engine_id, public[cudnn.knob_type.TILE_M]) == (20529, 16)
+
+
+@pytest.mark.parametrize("sq,group,d", [(5, 8, 64), (33, 1, 64), (1, 16, 64), (3, 8, 128)])
 def test_d64_swap_ab_declines_unsupported(sq, group, d):
     with pytest.raises(NotImplementedError, match="swap-AB"):
         paged._run_graph_fp8(
@@ -371,6 +395,8 @@ def test_native_fp8_decode_config():
         (128, 6, 4, 1, 4, None, torch.bfloat16),
         (128, 3, 4, 1, 1, None, torch.float8_e4m3fn),
         (128, 10, 8, 2, 1, None, torch.bfloat16),
+        (128, 6, 4, 2, 4, None, torch.bfloat16),
+        (128, 6, 44, 2, 2, None, torch.bfloat16),  # several Q tiles: a dead lane names the next tile's live row
         (64, 5, 8, 1, 4, None, torch.float8_e4m3fn),
         (128, 5, 1, 1, 4, 1, torch.bfloat16),
         (256, 6, 4, 1, 4, None, torch.bfloat16),
@@ -383,6 +409,11 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
     """A group that does not divide the 128-row tile packs whole: dead tail rows write no output, Stats or amax."""
     if swap and torch.cuda.get_device_capability() != (10, 0):
         pytest.skip("paged small-head swap-AB retains its SM100-only contract")
+    rubin = torch.cuda.get_device_capability() == (10, 7)
+    if rubin and d == 128 and cga != 2:
+        pytest.skip("the cc 10.7 D128 multi-Q body runs two-CTA clusters")
+    if rubin and d == 256:
+        pytest.skip("cc 10.7 packs D256 FP8 only for dividing groups")
     loaded = _observe_loader(monkeypatch)
     b, kh, page, pages = 3, 2, 16, 33
     torch.manual_seed(918)
@@ -402,7 +433,7 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
         explicit_split=split,
         explicit_pack=True,
         explicit_cga=cga,
-        explicit_swap_ab=None if d == 256 else swap or 0,
+        explicit_swap_ab=None if d == 256 else swap or (None if rubin else 0),
         v_table_layout="strided",
         q_lens=[sq, max(0, sq - 1), sq],
         return_case=True,
@@ -412,8 +443,9 @@ def test_native_fp8_whole_group_pack(d, group, sq, cga, split, swap, out_dtype, 
     if swap:
         _assert_decode(mod)
     else:
-        body = "d256_fp8_single_q" if d == 256 else f"d128_fp8_{'multi_q' if cga == 2 or d == 64 else 'dual_kv'}"
-        assert mod.__file__.endswith(f"sm100/{body}/kernel.py"), mod.__file__
+        body = f"sm100/d128_fp8_{'multi_q' if cga == 2 or d == 64 else 'dual_kv'}"
+        body = "sm107/d128_fp8_multi_q" if rubin else "sm100/d256_fp8_single_q" if d == 256 else body
+        assert mod.__file__.endswith(f"{body}/kernel.py"), mod.__file__
         assert mod.LIVE_Q_ROWS == (128 // group) * group
     torch.cuda.synchronize()
     q = buf["q"].cpu().double()
@@ -565,6 +597,7 @@ def check_architecture_route(monkeypatch):
     assert loaded[-1].__file__.endswith("sm100/" + expected)
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("dtype_qkv,dtype_o,split", [(0, 0, 1), (1, 2, 4), (0, 3, 4), (1, 0, 1)])
 def test_native_fp8_decode_score_release(tmp_path, dtype_qkv, dtype_o, split):
     """The production score-credit address must depend on all eight TMEM words."""

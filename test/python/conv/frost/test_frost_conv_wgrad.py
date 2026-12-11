@@ -102,8 +102,10 @@ def prepare(monkeypatch, xshape, wshape, *, handle=None, seed=3, dtype=torch.bfl
     g.select_plan(len(g.plans) - 1)
     g.check_support()
     g.build_plans()
-    assert g.get_workspace_size() == 0
-    workspace = torch.empty(0, dtype=torch.uint8, device="cuda")
+    ws_size = g.get_workspace_size()
+    split_k = (knobs or {}).get(cudnn.knob_type.SPLIT_K_SLC, 1)
+    assert (ws_size > 0) == (split_k > 1)
+    workspace = torch.empty(ws_size, dtype=torch.uint8, device="cuda")
     return g, {gx: x, gy: dy, gw: dw}, workspace, (x, dy, dw)
 
 
@@ -143,7 +145,9 @@ def test_frost_wgrad_numerics(monkeypatch, xshape, wshape):
         ({"xshape": (1, 65, 1, 8, 8), "wshape": (128, 65, 1, 1, 1)}, "aligned"),
         ({"wshape": (65, 128, 1, 1, 1)}, "aligned"),
         ({"xshape": (1, 128, 18, 1, 64), "wshape": (128, 128, 18, 1, 1)}, "corners"),
-        ({"xshape": (1, 128, 16, 128, 128), "wshape": (128, 128, 1, 1, 1)}, "262144"),
+        ({"xshape": (1, 128, 256, 128, 128), "wshape": (128, 128, 1, 1, 1)}, "131072"),
+        ({"xshape": (1, 128, 128, 128, 128), "wshape": (128, 128, 1, 1, 1), "dtype": cudnn.data_type.HALF}, "65536"),
+        ({"xshape": (1, 128, 128, 128, 128), "wshape": (128, 128, 1, 1, 1), "output_dtype": cudnn.data_type.FLOAT}, "65536"),
     ],
 )
 def test_frost_wgrad_rejections(monkeypatch, change, match):
@@ -153,9 +157,49 @@ def test_frost_wgrad_rejections(monkeypatch, change, match):
     graph, _ = declaration(**args)
     with pytest.raises(NotImplementedError, match=match):
         engine.FrostConvWgradEngine().check_support(graph)
-    if match == "262144":
-        below_limit, _ = declaration(xshape=(1, 128, 1, 1, 262143), wshape=(128, 128, 1, 1, 1))
+    if match == "131072":
+        from cudnn.conv.frost.templates import sm100_split_k_conv_wgrad
+
+        compiled = []
+        monkeypatch.setattr(sm100_split_k_conv_wgrad, "compile", lambda *a, **kw: compiled.append((a, kw)) or "artifact")
+        below_limit, _ = declaration(xshape=(1, 128, 1, 1, 131071), wshape=(128, 128, 1, 1, 1))
         engine.FrostConvWgradEngine().check_support(below_limit)
+        bf16_2m, _ = declaration(xshape=(1, 128, 128, 128, 128), wshape=(128, 128, 1, 1, 1))
+        engine.FrostConvWgradEngine().check_support(bf16_2m)
+        unsplit_over_limit, _ = declaration(xshape=(1, 128, 8, 128, 128), wshape=(128, 128, 1, 1, 1))
+        engine.FrostConvWgradEngine().check_support(unsplit_over_limit)
+        with pytest.raises(NotImplementedError, match="131072"):
+            engine.FrostConvWgradEngine().build_plan(unsplit_over_limit, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 1}))
+        for whole_tile_over_limit in (
+            declaration(xshape=(1, 128, 1, 2, 131071), wshape=(128, 128, 1, 1, 1))[0],
+            declaration(xshape=(1, 128, 1, 1, 262017), wshape=(128, 128, 1, 1, 1))[0],
+            declaration(xshape=(1, 128, 1, 1, 262080), wshape=(128, 128, 1, 1, 1))[0],
+        ):
+            with pytest.raises(NotImplementedError, match=r"got 131072 \(N\*Z\*P\*Q=262\d+, split_k_slices=2\)"):
+                engine.FrostConvWgradEngine().build_plan(whole_tile_over_limit, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2}))
+        for fp16_or_fp32_over_limit in (
+            declaration(xshape=(1, 128, 4, 128, 128), wshape=(128, 128, 1, 1, 1), dtype=cudnn.data_type.HALF)[0],
+            declaration(xshape=(1, 128, 4, 128, 128), wshape=(128, 128, 1, 1, 1), output_dtype=cudnn.data_type.FLOAT)[0],
+        ):
+            engine.FrostConvWgradEngine().check_support(fp16_or_fp32_over_limit)
+            with pytest.raises(NotImplementedError, match="65536"):
+                engine.FrostConvWgradEngine().build_plan(fp16_or_fp32_over_limit, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 1}))
+        fp16_long, _ = declaration(xshape=(1, 32, 1, 480, 1024), wshape=(32, 32, 1, 1, 1), dtype=cudnn.data_type.HALF)
+        for bad_split in (2, 7):
+            with pytest.raises(
+                NotImplementedError, match=rf"requires per-slice reduction length < 65536; got \d+ \(N\*Z\*P\*Q=491520, split_k_slices={bad_split}\)"
+            ):
+                engine.FrostConvWgradEngine().build_plan(fp16_long, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: bad_split}))
+        assert not compiled
+        tilek64_ok, _ = declaration(xshape=(1, 128, 1, 1, 262080), wshape=(128, 128, 1, 1, 1))
+        engine.FrostConvWgradEngine().build_plan(tilek64_ok, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2, cudnn.knob_type.TILEK: 64}))
+        tilek128_ok, _ = declaration(xshape=(1, 128, 1, 1, 262016), wshape=(128, 128, 1, 1, 1))
+        engine.FrostConvWgradEngine().build_plan(tilek128_ok, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2}))
+        engine.FrostConvWgradEngine().build_plan(fp16_long, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 8}))
+        assert len(compiled) == 3
+        short_reduction, _ = declaration(xshape=(1, 128, 1, 8, 8), wshape=(128, 128, 1, 1, 1))
+        with pytest.raises(NotImplementedError, match="exceeds reduction tiles"):
+            engine.FrostConvWgradEngine().build_plan(short_reduction, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2}))
 
 
 @pytest.mark.parametrize("axis", range(3), ids=("D", "H", "W"))
@@ -172,7 +216,7 @@ def test_frost_wgrad_filter_offset_limit(monkeypatch, axis, filter_extent, value
     original_import = builtins.__import__
 
     def guarded_import(name, *args, **kwargs):
-        assert not name.endswith("templates.sm100_conv_wgrad"), "filter-offset rejection must precede kernel import"
+        assert not name.endswith(("templates.sm100_conv_wgrad", "templates.sm100_split_k_conv_wgrad")), "filter-offset rejection must precede kernel import"
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", guarded_import)
@@ -180,7 +224,11 @@ def test_frost_wgrad_filter_offset_limit(monkeypatch, axis, filter_extent, value
     if (filter_extent - 1) * value <= 31:
         candidate.check_support(graph)
     else:
-        for call in (lambda: candidate.check_support(graph), lambda: candidate.build_plan(graph, SimpleNamespace(knobs={}))):
+        for call in (
+            lambda: candidate.check_support(graph),
+            lambda: candidate.build_plan(graph, SimpleNamespace(knobs={})),
+            lambda: candidate.build_plan(graph, SimpleNamespace(knobs={cudnn.knob_type.SPLIT_K_SLC: 2})),
+        ):
             with pytest.raises(NotImplementedError, match="dilated filter offsets .* at most 31"):
                 call()
 
@@ -241,20 +289,21 @@ def test_frost_wgrad_dynamic_replay(monkeypatch):
 @requires_wgrad_gpu
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda dt: "in-" + str(dt).removeprefix("torch."))
 @pytest.mark.parametrize("group", (1, 2))
-def test_frost_wgrad_warm_refill(monkeypatch, dtype, group):
+@pytest.mark.parametrize("split_k", (1, 2))
+def test_frost_wgrad_warm_refill(monkeypatch, dtype, group, split_k):
     g, pack, ws, (x, dy, dw) = prepare(
         monkeypatch,
-        (2, 384, 5, 10, 10),
+        (2, 384, 4 * split_k + 1, 10, 10),
         (384, 384, 4, 3, 3),
         dtype=dtype,
-        knobs={cudnn.knob_type.CTA_GROUP: group, cudnn.knob_type.TILEK: 64, cudnn.knob_type.STAGES: 3},
+        knobs={cudnn.knob_type.CTA_GROUP: group, cudnn.knob_type.TILEK: 64, cudnn.knob_type.STAGES: 3, cudnn.knob_type.SPLIT_K_SLC: split_k},
     )
-    # L=256: operand slots wrap for every dtype with the 64-byte stage below.
+    # 256 pixels per split: operand slots wrap for every dtype with the 64-byte stage below.
     out = dw.permute(0, 2, 3, 4, 1)
     want = reference(x, dy, dw.shape, output_dtype=dtype).permute(0, 2, 3, 4, 1).contiguous()
     assert_warm_stress(
         StressCase(
-            f"frost_conv_wgrad_{dtype}_group{group}",
+            f"frost_conv_wgrad_{dtype}_group{group}_split{split_k}",
             lambda: g.execute(pack, ws),
             {"dw": out},
             min(324 if group == 1 else 216, cutlass_utils.HardwareInfo().get_max_active_clusters(group)) * group,
@@ -320,14 +369,19 @@ def test_frost_wgrad_knob_rejection():
     for stages in (1, 7):
         with pytest.raises(ValueError, match="configuration"):
             engine.knobs_from_public({cudnn.knob_type.STAGES: stages})
+    for split_k in range(1, 33):
+        assert engine.knobs_from_public({cudnn.knob_type.SPLIT_K_SLC: split_k})[cudnn.knob_type.SPLIT_K_SLC] == split_k
+    for split_k in (0, -1, 33):
+        with pytest.raises(ValueError, match="configuration"):
+            engine.knobs_from_public({cudnn.knob_type.SPLIT_K_SLC: split_k})
     for key in fixed_knobs():
         with pytest.raises(ValueError, match="configuration"):
             engine.knobs_from_public(fixed_knobs() | {key: 99})
-    with pytest.raises(ValueError):
-        engine.knobs_from_public({cudnn.knob_type.SPLIT_K_SLC: 2})
     for value in (True, 1.0):
         with pytest.raises(ValueError):
             engine.knobs_from_public({cudnn.knob_type.CTA_GROUP: value})
+        with pytest.raises(ValueError):
+            engine.knobs_from_public({cudnn.knob_type.SPLIT_K_SLC: value})
 
 
 @pytest.mark.parametrize("role", [0, 1, 2])
@@ -357,10 +411,50 @@ def test_frost_wgrad_binding_rejection(monkeypatch, role, field):
     with pytest.raises(ValueError):
         plan.execute(graph, pack, ExecutionContext(stream=None if field == "stream" else 0))
     assert not calls
+    split_plan = engine._SplitKWgradPlan(lambda *a: calls.append(a), analysis, 0, 2)
+    with pytest.raises(ValueError):
+        split_plan.execute(
+            graph,
+            SimpleNamespace(
+                index_of=lambda uid: indices[uid], operands=lambda i: operands, workspace=1024 * 1024, workspace_bytes=split_plan.get_workspace_size(), device=0
+            ),
+            ExecutionContext(stream=None if field == "stream" else 0, workspace=SimpleNamespace(__dlpack_device__=lambda: (2, 0 if field != "stream" else 1))),
+        )
+    assert not calls
+    if role == 0 and field == "stream":
+        ws = torch.empty(split_plan.get_workspace_size(), dtype=torch.uint8, device="cuda")
+        local_device = ws.device.index
+        wrong_device = local_device + 1
+        monkeypatch.setattr(engine, "current_device", lambda: wrong_device)
+        foreign_plan = engine._SplitKWgradPlan(lambda *a: calls.append(a), analysis, wrong_device, 2)
+        foreign_pack = SimpleNamespace(
+            index_of=lambda uid: indices[uid],
+            operands=lambda i: operands,
+            workspace=ws.data_ptr(),
+            workspace_bytes=split_plan.get_workspace_size(),
+            device=wrong_device,
+        )
+        for raw_or_cai in (ws.data_ptr(), SimpleNamespace(__cuda_array_interface__=ws.__cuda_array_interface__)):
+            with pytest.raises(ValueError, match=rf"workspace must be on cuda:{wrong_device}, got cuda:{local_device}"):
+                foreign_plan.execute(graph, foreign_pack, ExecutionContext(stream=0, workspace=raw_or_cai))
+            assert not calls
+        monkeypatch.setattr(engine, "current_device", lambda: local_device)
+        local_plan = engine._SplitKWgradPlan(lambda *a: calls.append(a), analysis, local_device, 2)
+        local_pack = SimpleNamespace(
+            index_of=lambda uid: indices[uid],
+            operands=lambda i: operands,
+            workspace=ws.data_ptr(),
+            workspace_bytes=split_plan.get_workspace_size(),
+            device=local_device,
+        )
+        for raw_or_cai in (ws.data_ptr(), SimpleNamespace(__cuda_array_interface__=ws.__cuda_array_interface__)):
+            local_plan.execute(graph, local_pack, ExecutionContext(stream=0, workspace=raw_or_cai))
+        assert len(calls) == 2
 
 
 @requires_dense_cutedsl
 @requires_wgrad_gpu
+@pytest.mark.host_only(100)
 def test_frost_wgrad_release_rendering(tmp_path):
     # Compile in a fresh process so the dump options precede the DSL import.
     source = "import cudnn\n" f"assert cudnn.__file__ == {cudnn.__file__!r}\n" "from cudnn.conv.frost.templates.sm100_conv_wgrad import compile\n" "compile()\n"
@@ -376,6 +470,25 @@ def test_frost_wgrad_release_rendering(tmp_path):
     assert "tcgen05.ld.sync.aligned.32x32b.x64.b32" in ptx
     # Epilogue barrier 2 is used only once (at kernel exit before TMEM dealloc), never inside the subtile loop.
     assert ptx.count("barrier.sync \t2, 128;") == 1
+
+    split_dir = tmp_path / "split_k"
+    split_dir.mkdir()
+    split_source = (
+        "import cudnn\n"
+        f"assert cudnn.__file__ == {cudnn.__file__!r}\n"
+        "from cudnn.conv.frost.templates.sm100_split_k_conv_wgrad import compile\n"
+        "compile(split_k_slices=2)\n"
+    )
+    split_env = dict(os.environ, CUTE_DSL_KEEP="ptx,cubin", CUTE_DSL_DUMP_DIR=str(split_dir), CUTE_DSL_CACHE_DIR=str(split_dir / "cache"))
+    split_result = subprocess.run([sys.executable, "-c", split_source], env=split_env, capture_output=True, text=True, timeout=120)
+    assert split_result.returncode == 0, split_result.stdout + split_result.stderr
+    split_renders = list(Path(split_dir).glob("*.ptx"))
+    assert len(split_renders) == 1
+    split_ptx = split_renders[0].read_text()
+    assert_release_dependence(split_ptx, sites=1, words=32)
+    assert "cudnn_kernel__kernel_" in split_ptx
+    assert "cudnn_kernel__splitk_reduce_kernel_" in split_ptx
+    assert "griddepcontrol.wait;" in split_ptx
 
 
 def test_frost_wgrad_slot_and_ranking(monkeypatch):
@@ -393,14 +506,47 @@ def test_frost_wgrad_slot_and_ranking(monkeypatch):
     assert [(e.name, e.engine_id) for e in engines] == [("frost_conv_wgrad", FROST_CONV_WGRAD_ID_BASE)]
     assert engine_for_id(FROST_CONV_WGRAD_ID_BASE) is engines[0]
     facts = resolve_analyzer(family)(graph)
-    candidates = resolve_heuristics(family)("A", facts, family.offered_ids())
-    assert candidates[0] is BACKEND
-    assert candidates[1].engine_id == FROST_CONV_WGRAD_ID_BASE
+    propose_fn = resolve_heuristics(family)
+    candidates = propose_fn("A", facts, family.offered_ids())
+    assert len(candidates) > 2
+    assert candidates[-1] is BACKEND
+    assert all(c.engine_id == FROST_CONV_WGRAD_ID_BASE for c in candidates[:-1])
+    assert len({(c.knobs[cudnn.knob_type.TILE_M], c.knobs[cudnn.knob_type.TILE_N]) for c in candidates[:-1]}) > 1
+    for c in candidates[:-1]:
+        assert engine.FrostConvWgradEngine().knobs_from_public(c.knobs) == c.knobs
+    fallback = propose_fn("FALLBACK", facts, family.offered_ids())
+    assert len(fallback) == 2 and fallback[0] == candidates[0] and fallback[1] is BACKEND
     monkeypatch.setattr(engine, "_check_sm100", lambda: None)
     monkeypatch.setattr(engine, "_check_cutedsl", lambda *a: None)
-    assert [p.engine_id for p in rank(graph, engines, [])] == [FROST_CONV_WGRAD_ID_BASE]
+    ranked = rank(graph, engines, [])
+    assert [p.engine_id for p in ranked] == [FROST_CONV_WGRAD_ID_BASE] * len(ranked)
+    # Output tiles < active SM count and reduction_tiles >= 2 enables split-K.
+    under_occupied_graph, _ = declaration((1, 128, 1, 16, 16), (128, 128, 1, 1, 1))
+    under_ranked = rank(under_occupied_graph, engines, [])
+    assert under_ranked and all(p.knobs[cudnn.knob_type.SPLIT_K_SLC] > 1 for p in under_ranked)
+    # Output tiles >= active SM count stays unsplit when L < _max_reduction_length(dW).
+    full_wave_graph, _ = declaration((1, 1024, 3, 20, 20), (1024, 1024, 3, 3, 3))
+    full_ranked = rank(full_wave_graph, engines, [])
+    assert full_ranked and all(p.knobs[cudnn.knob_type.SPLIT_K_SLC] == 1 for p in full_ranked)
+    bf16_64k_graph, _ = declaration((1, 1024, 66, 34, 34), (1024, 1024, 3, 3, 3))
+    bf16_64k_ranked = rank(bf16_64k_graph, engines, [])
+    assert bf16_64k_ranked and all(p.knobs[cudnn.knob_type.SPLIT_K_SLC] == 1 for p in bf16_64k_ranked)
+    for half_or_fp32_64k_graph in (
+        declaration((1, 1024, 66, 34, 34), (1024, 1024, 3, 3, 3), dtype=cudnn.data_type.HALF)[0],
+        declaration((1, 1024, 66, 34, 34), (1024, 1024, 3, 3, 3), output_dtype=cudnn.data_type.FLOAT)[0],
+    ):
+        ranked_64k = rank(half_or_fp32_64k_graph, engines, [])
+        assert ranked_64k and all(p.knobs[cudnn.knob_type.SPLIT_K_SLC] == 2 for p in ranked_64k)
     large_graph, _ = declaration((1, 128, 16, 128, 128), (128, 128, 1, 1, 1))
-    assert rank(large_graph, engines, []) == []
+    large_ranked = rank(large_graph, engines, [])
+    assert large_ranked and all(p.knobs[cudnn.knob_type.SPLIT_K_SLC] >= 3 for p in large_ranked)
+    large_fp16_graph, _ = declaration((1, 128, 16, 128, 128), (128, 128, 1, 1, 1), dtype=cudnn.data_type.HALF)
+    large_fp16_ranked = rank(large_fp16_graph, engines, [])
+    assert large_fp16_ranked and all(p.knobs[cudnn.knob_type.SPLIT_K_SLC] >= 5 for p in large_fp16_ranked)
+    too_large_fp16_graph, _ = declaration((1, 128, 128, 128, 128), (128, 128, 1, 1, 1), dtype=cudnn.data_type.HALF)
+    assert rank(too_large_fp16_graph, engines, []) == []
+    too_large_graph, _ = declaration((1, 128, 256, 128, 128), (128, 128, 1, 1, 1))
+    assert rank(too_large_graph, engines, []) == []
 
 
 @requires_dense_cutedsl
@@ -644,3 +790,108 @@ def test_frost_wgrad_filter_offset_boundary(monkeypatch, cudnn_handle, dtype, gr
     x.copy_(-x.float())
     capture.replay()
     torch.testing.assert_close(dw, reference(x, dy, dw.shape, output_dtype=torch.float32, padding=geometry["padding"], dilation=dilation), atol=0, rtol=0)
+
+
+@requires_dense_cutedsl
+@requires_wgrad_gpu
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda dt: "in-" + str(dt).removeprefix("torch."))
+@pytest.mark.parametrize("output_dtype", DTYPES, ids=lambda dt: "out-" + str(dt).removeprefix("torch."))
+@pytest.mark.parametrize("split_k", (2, 3))
+def test_frost_wgrad_split_k_numerics(monkeypatch, dtype, output_dtype, split_k):
+    k = cudnn.knob_type
+    knobs = {k.TILE_M: 128, k.TILE_N: 128, k.TILEK: 64, k.CTA_GROUP: 1, k.SPLIT_K_SLC: split_k}
+    g, pack, ws, (x, dy, dw) = prepare(monkeypatch, (2, 80, 3, 5, 11), (144, 80, 2, 2, 2), dtype=dtype, output_dtype=output_dtype, knobs=knobs)
+    ws.fill_(0xFF)
+    g.execute(pack, ws)
+    torch.testing.assert_close(dw.float(), reference(x, dy, dw.shape, output_dtype=output_dtype).float(), atol=0, rtol=0)
+
+
+@requires_dense_cutedsl
+@requires_wgrad_gpu
+@pytest.mark.parametrize(
+    "tile_m,tile_n,group,split_k",
+    ((64, 64, 1, 2), (64, 64, 2, 3), (128, 128, 2, 5)),
+)
+def test_frost_wgrad_split_k_tiles_and_groups(monkeypatch, tile_m, tile_n, group, split_k):
+    k = cudnn.knob_type
+    knobs = {k.TILE_M: tile_m, k.TILE_N: tile_n, k.TILEK: 64, k.CTA_GROUP: group, k.SPLIT_K_SLC: split_k}
+    g, pack, ws, (x, dy, dw) = prepare(monkeypatch, (2, 80, 4, 7, 11), (144, 80, 2, 2, 2), dtype=torch.bfloat16, output_dtype=torch.bfloat16, knobs=knobs)
+    ws.fill_(0xFF)
+    g.execute(pack, ws)
+    torch.testing.assert_close(dw, reference(x, dy, dw.shape), atol=0, rtol=0)
+
+
+@requires_dense_cutedsl
+@requires_wgrad_gpu
+def test_frost_wgrad_split_k_epilogue_and_large_reduction(monkeypatch):
+    # Fused epilogue with split-K.
+    epilogue = EPILOGUE_CASES[0]
+    g, pack, ws, (x, dy, dw) = prepare(
+        monkeypatch,
+        (1, 80, 3, 7, 19),
+        (144, 80, 1, 1, 1),
+        output_dtype=torch.float32,
+        epilogue=epilogue,
+        knobs={cudnn.knob_type.SPLIT_K_SLC: 3, cudnn.knob_type.TILEK: 64},
+    )
+    x.mul_(0.25)
+    dy.mul_(0.25)
+    ws.fill_(0xFF)
+    g.execute(pack, ws)
+    torch.testing.assert_close(dw, reference(x, dy, dw.shape, output_dtype=torch.float32, epilogue=epilogue), atol=3e-6, rtol=3e-5)
+
+    # BF16 reduction length L = 131,072 requires split_k_slices >= 2.
+    g_large, pack_large, ws_large, (xl, dyl, dwl) = prepare(
+        monkeypatch,
+        (1, 64, 8, 128, 128),
+        (64, 64, 1, 1, 1),
+        knobs={cudnn.knob_type.SPLIT_K_SLC: 2, cudnn.knob_type.CTA_GROUP: 2},
+    )
+    ws_large.fill_(0xFF)
+    g_large.execute(pack_large, ws_large)
+    torch.testing.assert_close(dwl, reference(xl, dyl, dwl.shape), atol=0, rtol=0)
+
+    # Fractional long-reduction regression (L = 491,520 in FP16 requires split_k_slices >= 8).
+    xshape_fp16, wshape_fp16 = (1, 32, 1, 480, 1024), (32, 32, 1, 1, 1)
+    with pytest.raises(NotImplementedError, match="65536"):
+        prepare(monkeypatch, xshape_fp16, wshape_fp16, dtype=torch.float16, knobs={cudnn.knob_type.SPLIT_K_SLC: 2})
+    g_fp16, pack_fp16, ws_fp16, (xf, dyf, dwf) = prepare(
+        monkeypatch,
+        xshape_fp16,
+        wshape_fp16,
+        dtype=torch.float16,
+        knobs={cudnn.knob_type.SPLIT_K_SLC: 8},
+    )
+    generator = torch.Generator(device="cuda").manual_seed(3147)
+    scale = xshape_fp16[1] ** -0.5
+    xf.copy_(torch.randn(xshape_fp16, device="cuda", dtype=torch.float32, generator=generator) * scale)
+    dyf.copy_(torch.randn(xshape_fp16, device="cuda", dtype=torch.float32, generator=generator) * scale)
+    ws_fp16.fill_(0xFF)
+    g_fp16.execute(pack_fp16, ws_fp16)
+    tol_fp16 = 2 * torch.finfo(torch.float16).eps
+    torch.testing.assert_close(dwf, reference(xf, dyf, wshape_fp16, output_dtype=torch.float16), atol=tol_fp16, rtol=tol_fp16)
+
+
+@requires_dense_cutedsl
+@requires_wgrad_gpu
+def test_frost_wgrad_split_k_workspace_validation(monkeypatch):
+    g, pack, ws, (x, dy, dw) = prepare(monkeypatch, (1, 80, 3, 5, 19), (144, 80, 1, 1, 1), output_dtype=torch.float32, knobs={cudnn.knob_type.SPLIT_K_SLC: 2})
+    dw.fill_(float("nan"))
+    # Short workspace is rejected before any write.
+    with pytest.raises(ValueError, match="workspace"):
+        g.execute(pack, ws[:-16])
+    # Misaligned workspace is rejected before any write.
+    big_ws = torch.empty(ws.numel() + 128, dtype=torch.uint8, device="cuda")
+    with pytest.raises(ValueError, match="aligned"):
+        g.execute(pack, big_ws[16 : 16 + ws.numel()])
+    # Overlapping workspace with X, dY, or dW is rejected before any write.
+    for role_tensor in (x, dy, dw):
+        alias_ws = torch.empty(0, dtype=torch.uint8, device="cuda").set_(
+            role_tensor.untyped_storage(), 0, (max(ws.numel(), role_tensor.numel() * role_tensor.element_size()),), (1,)
+        )
+        if alias_ws.numel() >= ws.numel() and alias_ws.data_ptr() % 128 == 0:
+            with pytest.raises(ValueError, match="overlap"):
+                g.execute(pack, alias_ws)
+    assert torch.isnan(dw).all()
+    g.execute(pack, ws)
+    assert torch.isfinite(dw).all()

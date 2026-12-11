@@ -54,8 +54,8 @@ def _fixture(arch="sm100", dtype="bfloat16", features=True, wide=0, workspace_by
         assert names[:4] == ["t_q", "t_kv", "max_sq", "max_skv"]
         names = names[4:]
     if arch in _D128_THD_ARCHES:
-        assert names[:7] == ["t_q", "t_kv", "t_q_phys", "t_kv_phys", "max_sq", "max_skv", "stats_head_stride"]
-        names = names[7:]
+        assert names[:8] == ["t_q", "t_kv", "t_q_phys", "t_kv_phys", "max_sq", "max_skv", "stats_head_stride", "batch"]
+        names = names[8:]
     aliases = {"lse": "stats", "q_lens": "seq_q", "kv_lens": "seq_kv"}
     if arch in _D128_THD_ARCHES:
         aliases.update({"ro_" + port: "ragged_" + port for port in ("q", "k", "v", "o", "do", "dq", "dk", "dv", "stats")})
@@ -535,10 +535,10 @@ def test_d128_accumulation_guard_is_shared_by_graph_and_standalone():
 @pytest.mark.parametrize("arch", _D128_THD_ARCHES)
 @pytest.mark.parametrize("role", ["seq_q", "ragged_stats", "ragged_dv"])
 def test_d128_thd_guard_rejects_output_metadata_aliases(arch, role):
-    from cudnn.sdpa.bwd.prepared_sm100_d128_thd import _GuardedEntry
+    from cudnn.sdpa.bwd.thd_plan import GuardedFrame
 
     spec, _, facts, _, frames = _fixture(arch)
-    spec = replace(spec, fn=_GuardedEntry(spec.fn, spec.operands, spec.workspace_bytes), native_binding=True)
+    spec = replace(spec, fn=GuardedFrame(spec.fn, spec.operands, spec.workspace_bytes), native_binding=True)
     prep.execute(spec, facts, _WORKSPACE, 17)
     changed = facts | {role: facts[role]._replace(ptr=facts["dk"].ptr)}
     with pytest.raises(ValueError, match="overlaps"):
@@ -553,14 +553,14 @@ def test_d128_thd_guard_rejects_output_metadata_aliases(arch, role):
 @pytest.mark.parametrize("role", ["seq_q", "seq_kv"])
 @pytest.mark.parametrize("arch", _D128_THD_ARCHES)
 def test_d128_thd_guard_includes_the_last_prefix_element(arch, role):
-    from cudnn.sdpa.bwd.prepared_sm100_d128_thd import _GuardedEntry
+    from cudnn.sdpa.bwd.thd_plan import GuardedFrame
 
     spec, _, facts, _, frames = _fixture(arch)
     operands = list(spec.operands)
     slot = spec.roles.index(role)
     operands[slot] = replace(operands[slot], allowed_numels=(2, 3))
     spec = replace(spec, operands=tuple(operands))
-    spec = replace(spec, fn=_GuardedEntry(spec.fn, spec.operands, spec.workspace_bytes), native_binding=True)
+    spec = replace(spec, fn=GuardedFrame(spec.fn, spec.operands, spec.workspace_bytes), native_binding=True)
     # Two lengths fit immediately before dK; a third prefix word aliases it.
     current = facts | {role: facts[role]._replace(ptr=facts["dk"].ptr - 8)}
     prep.execute(spec, current, _WORKSPACE, 17)
@@ -658,3 +658,40 @@ def test_gradient_overlap_uses_declared_graph_addresses(engine, shift, flat):
     # host cannot accept a different layout, even if storage is sufficient.
     with pytest.raises(ValueError, match="runtime geometry"):
         spec.native.execute(_pack(spec, changed), indices, _WORKSPACE, 17, (spec.roles.index("dk"),))
+
+
+@pytest.mark.parametrize("native_binding", [False, True])
+@pytest.mark.parametrize("token_stride", [16, 32])
+@pytest.mark.parametrize("pair", [("dq", "dk"), ("dk", "dv")])
+@pytest.mark.parametrize("bucketed", ["all", "first"])
+def test_bucketed_gradients_are_checked_pairwise_on_every_row(native_binding, token_stride, pair, bucketed):
+    """THD gradients bound below their declared capacity (``min_span``): pairs are compared by their bound extents and
+    declared runs, on a row outside the native list. With one bucketed gradient, its full-span peers are compared too."""
+    spec, _, facts, _, frames = _fixture("sm100", features=False)
+    shape, strides, live = (1, 8, 2, 8), (8 * token_stride, token_stride, 8, 1), 3
+    span, bound = 1 + 7 * token_stride + 15, 1 + (live - 1) * token_stride + 15
+    ops = list(spec.operands)
+    first, second = pair
+    for role in ("dq", "dk", "dv"):
+        i = spec.roles.index(role)
+        tight = bucketed == "all" or role == first
+        ops[i] = replace(ops[i], shape=shape, strides=strides, span=span, min_span=1 if tight else -1)
+        rows = live if tight else 8
+        facts[role] = facts[role]._replace(shape=(rows, 2, 8), strides=(token_stride, 8, 1), span=bound if tight else span)
+    spec = replace(spec, name="sdpa_bwd_sm100_d128", operands=tuple(ops), native_binding=native_binding)
+    itemsize = ops[spec.roles.index(first)].itemsize
+
+    def bind(offset_bytes):
+        current = dict(facts)
+        current[second] = facts[second]._replace(ptr=facts[first].ptr + offset_bytes)
+        return prep.bind(spec, current, _WORKSPACE, 17)
+
+    # Right after the first gradient's bound rows, inside its declared capacity: legal for a bucketed caller.
+    bind((bound * itemsize + 15) // 16 * 16)
+    for shift in (0, 16, (bound - 16) * itemsize // 16 * 16):
+        with pytest.raises(ValueError, match=first + " overlaps " + second):
+            bind(shift)
+    if token_stride == 32:
+        # Interleaved [T, 2, H, D] rows: disjoint although the extents overlap.
+        bind(16 * itemsize)
+    assert not frames

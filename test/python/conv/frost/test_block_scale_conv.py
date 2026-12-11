@@ -109,12 +109,22 @@ def operands_and_reference():
     return operands
 
 
-def _build_graph(output_shape, output_dtype, epilogue: str | EpilogueCase):
-    n, c, d, h, w = _NCDHW
-    k, _c, t, r, s = _KCTRS
+def _build_graph(
+    output_shape,
+    output_dtype,
+    epilogue: str | EpilogueCase,
+    ncdhw=_NCDHW,
+    kctrs=_KCTRS,
+    pre_padding=_PADDING,
+    post_padding=_PADDING,
+    stride=(1, 1, 1),
+    dilation=(1, 1, 1),
+):
+    n, c, d, h, w = ncdhw
+    k, _c, t, r, s = kctrs
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
-    image = graph.tensor(name="A", dim=_NCDHW, stride=_channels_last_stride(_NCDHW), data_type=cudnn.data_type.FP4_E2M1)
-    weight = graph.tensor(name="B", dim=_KCTRS, stride=_channels_last_stride(_KCTRS), data_type=cudnn.data_type.FP4_E2M1)
+    image = graph.tensor(name="A", dim=ncdhw, stride=_channels_last_stride(ncdhw), data_type=cudnn.data_type.FP4_E2M1)
+    weight = graph.tensor(name="B", dim=kctrs, stride=_channels_last_stride(kctrs), data_type=cudnn.data_type.FP4_E2M1)
     sfa = graph.tensor(
         name="SFA",
         dim=(n, c // _BLOCK_SIZE, d, h, w),
@@ -146,10 +156,10 @@ def _build_graph(output_shape, output_dtype, epilogue: str | EpilogueCase):
         dequant_image,
         dequant_weight,
         name="nvfp4_conv",
-        pre_padding=_PADDING,
-        post_padding=_PADDING,
-        stride=(1, 1, 1),
-        dilation=(1, 1, 1),
+        pre_padding=pre_padding,
+        post_padding=post_padding,
+        stride=stride,
+        dilation=dilation,
         compute_data_type=cudnn.data_type.FLOAT,
     )
 

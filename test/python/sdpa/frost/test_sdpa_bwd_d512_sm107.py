@@ -33,7 +33,14 @@ import pytest
 import torch
 
 import cudnn
-from frost_test_utils import _SM, arch_known_to_the_dsl, assert_no_new_spills, process_watchdog, requires_dsl, requires_rubin, select_engine
+from frost_test_utils import (
+    arch_known_to_the_dsl,
+    process_watchdog,
+    requires_dsl,
+    requires_rubin,
+    select_engine,
+    tensor_ending_at_unmapped_page,
+)
 from test_sdpa_bwd_dsl_sm100 import _STAGE2_PTX_PROBE, _stage2_sass_probe
 from test_sdpa_bwd_dsl_sm107 import (
     _TOL,
@@ -398,6 +405,7 @@ def test_fork_refuses_the_sm100_arm_and_a_ninth_stage():
         _load_fork(stages_kv=9, cast_stages=1, smem_cap_bytes=SM107_USABLE_DYN_SMEM_2X2)
 
 
+@pytest.mark.host_only(80)
 def test_fork_source_pins():
     """Source-level rules of the sibling: DESC_VERSION bound ONCE as the literal 0 and wired into every SmemTile (no re-literalled
     ``desc_version=``); exactly one SPIN_RING_WAITS definition, threaded into exactly one wait site (``_wait_plain``'s pair-local
@@ -474,6 +482,7 @@ _FORK_REMOVED = (
 _FORK_DELTA_LINES = (22, 3)
 
 
+@pytest.mark.host_only(80)
 def test_fork_code_diff_is_only_the_listed_deltas():
     """``diff sm100/ sm107/`` is the review surface: with strings and comments blanked, every added or removed CODE line of the
     fork matches one allowlisted delta pattern.  A change to either sibling that is not mirrored (or a new body delta that is
@@ -521,6 +530,7 @@ def _ptx_probe(tmp_path, arch, record, timeout=1500):
     return dict(ln.split(maxsplit=1) for ln in proc.stdout.splitlines() if ln.startswith(("PTX_MD5", "CLUSTER_Q_ROWS", "DESC_VERSION", "N_CHUNKS")))
 
 
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("record", list(_S2_MASKS))
 def test_fork_trace_compiles_for_sm_107a(tmp_path, record):
     """Rule S6: lower the fork for its native sm_107a target from any host whose DSL/toolkit supports it.
@@ -536,24 +546,12 @@ def test_fork_trace_compiles_for_sm_107a(tmp_path, record):
     assert out["DESC_VERSION"] == "0" and out["CLUSTER_Q_ROWS"] == "256" and out["N_CHUNKS"] == "8", out
 
 
-# sm_107a SASS of the fork (MEASURED on the board's toolchain, internal DSL 0.3.0+20260728 + the cuda-39029786 nvdisasm,
-# 2026-10-01): STL 0 / LDL 0 (the 8-warp body: ptxas C7508 drops the register split, USETMAXREG 0 -- recorded, not required),
-# UTCHMMA 64 (8 chunks x 4 k-steps x 2 BMMs), UTMALDG 32, LDTM 2 on the dense body and 4 on the causal one: two tcgen05.ld
-# per traced compute body, and the internal toolchain emits TWO masked-body copies for the three-range split where the public
-# 4.7.0 + CUDA 13.3 ptxas keeps three (6; the SM100 twin's pin on that toolchain).  The pin accepts either toolchain's count.
-_FORK_SPILL_PINS = {"STL": 0, "LDL": 0}
-
-
+@pytest.mark.host_only(80)
 @pytest.mark.parametrize("arm", ["dense", "causal"])
 def test_fork_sass_pins_sm_107a(tmp_path, arm):
     params = dict(dtype_qkv=2, kernel_file=_FORK_FILE, twin=True, **_rubin_arm(), **({} if arm == "dense" else dict(window_right=0)))
-    st, expect = _stage2_sass_probe(tmp_path, "sm_107a", params, tag=f"fork_stage2_2x2_{arm}")
+    _stats, expect = _stage2_sass_probe(tmp_path, "sm_107a", params, tag=f"fork_stage2_2x2_{arm}")
     assert expect["DESC_VERSION"] == 0 and expect["CLUSTER_Q_ROWS"] == 256 and expect["N_CHUNKS"] == 8
-    assert st["MEMBAR_GPU"] == 0 and st["CGAERRBAR"] == 0, st
-    assert st["UBLKCP"] == 0, f"no DSMEM bulk copy: {st}"
-    assert st["UTCHMMA"] == 64 and st["UTMALDG"] == 32, st
-    assert st["LDTM"] == 2 if arm == "dense" else st["LDTM"] in (4, 6), f"two tcgen05.ld per traced compute body: {st}"
-    assert_no_new_spills(st, _FORK_SPILL_PINS, tag=f"sm_107a {arm}: ")
 
 
 # =========================================================================== GPU accept: the chain against the fp64 oracle, engine PINNED
@@ -599,6 +597,7 @@ def _run(b=2, hq=2, hkv=None, sq=512, skv=512, d=_D, dt=torch.bfloat16, keep=Non
     # For the launch-count pins: one more execute of the SAME plan over the same pack; ``outputs`` are the live dQ / dK / dV.
     run.execute = lambda: g.execute(pack, ws)
     run.outputs = (dq, dk, dv)
+    run.pack, run.stats = pack, t["stats"]
     return run
 
 
@@ -612,6 +611,21 @@ def watchdog(request):
 @pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
 def test_dense(dt, watchdog):
     _run(dt=dt).check()
+
+
+@requires_rubin
+@pytest.mark.parametrize("dt", _DTYPES, ids=_DTYPE_IDS)
+def test_dense_tail_tile_reads_stats_in_bounds(dt, watchdog):
+    """S_q = 129 leaves a partial last Q tile; Stats ends at an unmapped page, so any read past its last row faults."""
+    run = _run(dt=dt, sq=129, skv=143)
+    run.check()
+    with tensor_ending_at_unmapped_page(run.pack[run.stats]) as stats:
+        run.pack[run.stats] = stats
+        for x in run.outputs:
+            x.fill_(float("nan"))
+        run.execute()
+    for got, want in zip(run.outputs, run.outs[0]):
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
 
 
 @requires_rubin

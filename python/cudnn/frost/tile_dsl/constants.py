@@ -24,6 +24,8 @@ DTYPE_FP16 = 3
 # Output-only block-scaled codes (per-tensor FP8 fprop epilogue): the data
 # dtype plus a scale-factor tensor written alongside O.
 DTYPE_O_NVFP4 = 4  # E2M1 data (2 per byte) + E4M3 scale per 16 d-elements
+# K/V storage code (TemplateParams.dtype_kv): NVFP4 K/V, the same E2M1 + per-16 E4M3 pairing as DTYPE_O_NVFP4.
+DTYPE_KV_NVFP4 = DTYPE_O_NVFP4
 DTYPE_O_MXFP8 = 5  # E4M3 data + UE8M0 scale per 32 d-elements
 # Output-only fp32 code (4 B/element): a backward kernel's per-Q-head PARTIAL that a
 # later fold sums in fp32 and rounds once (never an io / payload dtype).
@@ -44,3 +46,6 @@ O_BLOCK_SCALE_BY_DTYPE = {DTYPE_E4M3: 0, DTYPE_E5M2: 0, DTYPE_BF16: 0, DTYPE_FP1
 #   [ seq_kv_lens(B) | cu_q(B+1) | cu_k(B+1) | remap(B) | live | ctr | row_off(B+1) | unit prefix(B+1) ]
 #   = THD_BWD_WORK_PREFIX_OFF(b) + (b + 1).
 THD_BWD_META_WORDS = lambda b: 6 * b + 6  # noqa: E731
+# The forward/d128-backward metadata with the unit prefix: [ THD_META_WORDS(b) | unit prefix(B+1) ]. Host workspace
+# contracts size it before any kernel module loads.
+THD_WORK_META_WORDS = lambda b: 5 * b + 5  # noqa: E731

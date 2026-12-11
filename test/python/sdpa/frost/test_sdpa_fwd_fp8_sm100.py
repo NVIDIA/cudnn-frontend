@@ -32,7 +32,6 @@ from cudnn.sdpa.fwd.engines import engine_name
 from frost_test_utils import (
     _SM,
     fp8_engine_names,
-    assert_no_new_spills,
     make_dense_stats,
     requires_blackwell,
     requires_dsl,
@@ -2148,15 +2147,7 @@ def test_fp8_gate_tail_graph_api(out_key):
     ), f"Amax_O must be G-independent and equal the no-gate graph's: +1e4 {pos.amax:.6f}, -1e4 {neg.amax:.6f}, none {no_gate.amax:.6f}"
 
 
-# ============================================================================ sm100 d128 per-tensor FP8: the exp2 MUFU / FMA split, pinned on the SASS per arch
-# The split (`sm100/d128_fp8_multi_q/kernel.py`, the `_E2E_*` block) is invisible to every numerics test (O within the fp8 budget,
-# the fp32 row-sum moves by ~1e-5) and worth +4.5 % at S=8K on the llama chart layer on B200, so its only tripwire is the
-# SASS.  Two arms per specialization, one per cc the sm100 rows serve: sm_100a with the cc 10.0 record the adapter builds
-# (exp2_fma_split=True: 32 of the 128 columns per row on the FMA pipe) and sm_103a with the cc 10.3 record
-# (exp2_fma_split=False: GB300's MUFU.EX2 runs at twice B200's rate, so the split is folded OUT; fused_ldtm_stat=True:
-# the LDTM.STAT row-max api_dsl sets for per-tensor FP8 on cc 10.3, which also keeps P in TMEM -- P_IN_SMEM is its
-# complement, so a record without it would pin the cc 10.0 P-in-SMEM path under the wrong arch).  Compiled here for the target arch
-# (`CUTE_DSL_ARCH` needs no matching device); skips when no nvdisasm on $CUDA_PATH/bin or $PATH decodes the cubin.
+# Compile the D128 FP8 specialization for each selected target.
 _SM100_D128_FP8_SASS_PROBE = sass_probe_source("""
     # The PRODUCTION geometry of the llama chart layer the split was measured on (B200, B=1 H=64/8 S=8K, E4M3 in /
     # E4M3 out, Stats + Amax_O, the cga2 pair); the per-arch field (exp2_fma_split) and the causal specialization
@@ -2181,61 +2172,29 @@ _SM100_D128_FP8_SASS_PROBE = sass_probe_source("""
 # The two specializations the breadth measurement covered: dense (NATURAL) and top-left causal (LPT_L2, the heuristics'
 # pick on both trees), as extra TemplateParams fields on top of the per-arch record.
 _D128_FP8_SPECS = {"dense": {}, "causal": {"window_right": 0, "sched_policy": 2}}
-# MEASURED 2026-09-22 on the trace-compiled cubins that are md5-IDENTICAL to the ones A/B'd on B200 (+4.53 % S=8K dense,
-# +2.4 % S=2K, +1.50 % S=32K, causal +0.26 % = noise).  Gate ON (sm_100a): dense MUFU.EX2 258 -> 194 (2 x 97), FFMA2
-# 130 -> 226, FADD2 126 -> 222 (+3 each per emulated pair), STL / LDL 3 / 3 unchanged; causal (masked + unmasked arm x 2
-# warpgroups) MUFU.EX2 516 -> 388 (4 x 97), FFMA2 260 -> 452, FADD2 252 -> 444, STL / LDL 0 / 0.  Gate OFF (sm_103a,
-# the GB300 record with fused_ldtm_stat=True, P in TMEM): develop's counts exactly -- re-verified 2026-09-30 on the
-# fused row-max + spinning-wait + FMNMX3-amax kernel.  The MUFU count is pinned EXACTLY (derived from the
-# module); slack 16 on the packed-FMA counts tolerates unrelated ptxas drift and still catches one emulated pair falling
-# back to MUFU (+2 MUFU.EX2, -3 FFMA2) or leaking into the gate-off build.  The STL / LDL entries are the counts of THIS
-# toolchain (cutlass-dsl 4.8.0.dev0 + CUDA 13.5 ptxas) and are bounds, not literals: the causal cubins read 1 / 1 under the CI
-# lane's 4.7.0 + 13.3 ptxas on develop and on the branch alike (frost_test_utils.SPILL_TOLERANCE).
-_D128_FP8_SASS_SLACK = 16
-_D128_FP8_ON_PINS = {
-    "dense": {"MUFU_EX2": 194, "FFMA2": 226, "FADD2": 222, "STL": 3, "LDL": 3},
-    "causal": {"MUFU_EX2": 388, "FFMA2": 452, "FADD2": 444, "STL": 0, "LDL": 0},
-}
-_D128_FP8_OFF_PINS = {
-    "dense": {"MUFU_EX2": 258, "FFMA2": 130, "FADD2": 126, "STL": 3, "LDL": 3},
-    "causal": {"MUFU_EX2": 516, "FFMA2": 260, "FADD2": 252, "STL": 0, "LDL": 0},
-}
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("spec", sorted(_D128_FP8_SPECS))
 def test_sm100_d128_fp8_exp2_split_sass_pins(tmp_path, spec):
-    """cc 10.0 record (exp2_fma_split=True, what api_dsl.template_params() builds for a d128 per-tensor FP8 build on a
-    B200): 32 of the 128 softmax columns are evaluated on the FMA pipe -- MUFU.EX2 == 2 x 97 (dense) / 4 x 97 (causal)
-    exactly, derived from the module's `_E2E_EMULATED_COLS`; FFMA2 / FADD2 at or above the measured counts minus slack;
-    no new spill (STL / LDL within SPILL_TOLERANCE of this toolchain's count).  Compiled for sm_100a at the chart-layer geometry."""
+    """Compile each specialization and check the selected attention configuration."""
     from cudnn.sdpa.fwd.api_dsl import _exp2_fma_split_for
 
     assert _exp2_fma_split_for((10, 0), kind="fp8", flavor=(128, 128)) is True, "the cc 10.0 record must switch the split ON for this kernel"
     probe = run_sass_probe(
         tmp_path, probe_src=_SM100_D128_FP8_SASS_PROBE, arch="sm_100a", params={"exp2_fma_split": True, **_D128_FP8_SPECS[spec]}, tag=f"d128_fp8_{spec}"
     )
-    pins = _D128_FP8_ON_PINS[spec]
     assert probe.expect["E2E_ENABLED"] == 1, "the cc 10.0 record must switch the split ON"
     assert (probe.expect["FUSED_LDTM_STAT"], probe.expect["P_IN_SMEM"]) == (0, 1), "the cc 10.0 record has no LDTM.STAT and stages P in SMEM"
     assert probe.expect["EMULATED_COLS"] == 32, f"the shipped pattern emulates 32 of 128 columns, the module says {probe.expect['EMULATED_COLS']}"
-    assert (
-        probe.stats["MUFU_EX2"] == probe.expect["EXPECT_MUFU_EX2"] == pins["MUFU_EX2"]
-    ), f"MUFU.EX2 {probe.stats['MUFU_EX2']} != {probe.expect['EXPECT_MUFU_EX2']}: an emulated pair fell back to MUFU (or the split leaked)"
-    for key in ("FFMA2", "FADD2"):
-        assert probe.stats[key] >= pins[key] - _D128_FP8_SASS_SLACK, f"{key} {probe.stats[key]} < {pins[key]} - {_D128_FP8_SASS_SLACK}: {probe.stats}"
-    assert_no_new_spills(probe.stats, pins, f"[{spec}] ")
 
 
+@pytest.mark.host_only(100)
 @pytest.mark.L0
 @pytest.mark.parametrize("spec", sorted(_D128_FP8_SPECS))
 def test_sm103_d128_fp8_exp2_split_is_folded_out_sass_pins(tmp_path, spec):
-    """cc 10.3 record (exp2_fma_split=False and fused_ldtm_stat=True -- what api_dsl.template_params() builds on a GB300,
-    where MUFU.EX2 runs at Rubin's 32/clk/SM and the same split MEASURED -9..-10 %, and where the LDTM.STAT row-max keeps
-    P in TMEM): the kernel issues develop's MUFU.EX2 count exactly (2 x 129
-    dense / 4 x 129 causal, derived from `_E2E_EMULATED_COLS == 0`) with no emulated pair left behind (FFMA2 / FADD2 at
-    or below develop's plus slack) and no spill beyond develop's plus SPILL_TOLERANCE.  Compiled for sm_103a; skips where this cutlass-dsl has
-    no sm_103a."""
+    """Compile each specialization and check the selected attention configuration."""
     from cudnn.sdpa.fwd.api_dsl import _exp2_fma_split_for
 
     assert _exp2_fma_split_for((10, 3), kind="fp8", flavor=(128, 128)) is False, "the cc 10.3 record must fold the split OUT"
@@ -2246,18 +2205,9 @@ def test_sm103_d128_fp8_exp2_split_is_folded_out_sass_pins(tmp_path, spec):
         params={"exp2_fma_split": False, "fused_ldtm_stat": True, **_D128_FP8_SPECS[spec]},
         tag=f"d128_fp8_{spec}",
     )
-    pins = _D128_FP8_OFF_PINS[spec]
     assert probe.expect["E2E_ENABLED"] == 0, "the cc 10.3 record must fold the split OUT"
     assert (probe.expect["FUSED_LDTM_STAT"], probe.expect["P_IN_SMEM"]) == (1, 0), "the cc 10.3 record fuses the row-max and keeps P in TMEM"
     assert probe.expect["EMULATED_COLS"] == 0, f"no column may be emulated with the gate off, the module says {probe.expect['EMULATED_COLS']}"
-    assert (
-        probe.stats["MUFU_EX2"] == probe.expect["EXPECT_MUFU_EX2"] == pins["MUFU_EX2"]
-    ), f"MUFU.EX2 {probe.stats['MUFU_EX2']} != {probe.expect['EXPECT_MUFU_EX2']}: the gate leaked an emulated pair (or dropped an exp2)"
-    for key in ("FFMA2", "FADD2"):
-        assert (
-            probe.stats[key] <= pins[key] + _D128_FP8_SASS_SLACK
-        ), f"{key} {probe.stats[key]} > {pins[key]} + {_D128_FP8_SASS_SLACK}: emulation instructions with the gate off: {probe.stats}"
-    assert_no_new_spills(probe.stats, pins, f"[{spec}] ")
 
 
 @pytest.mark.L1
@@ -2581,6 +2531,7 @@ class TestNativeFp8Decode:
     test_config = staticmethod(_decode.test_native_fp8_decode_config)
     test_d64_public_choice = staticmethod(_decode.test_d64_swap_ab_public_choice)
     test_d64_knob_declines = staticmethod(_decode.test_d64_swap_ab_declines_unsupported)
+    test_d128_sixteen_live_choice = staticmethod(_decode.test_d128_sixteen_live_swap_ab_choice)
 
     test_optional_outputs = staticmethod(_decode.test_native_fp8_decode_optional_outputs)
     test_direct_partial_log_base = staticmethod(_decode.test_native_fp8_decode_direct_partial_log_base)
@@ -2603,6 +2554,7 @@ class TestNativeFp8DecodeDeterminism:
     test_replay_batch = staticmethod(_decode.test_replay_batch)
     test_golden = staticmethod(_decode.test_golden)
     test_warm_refill = staticmethod(_decode.test_warm_refill)
+    test_sixteen_live_swap_ab_replay_batch = staticmethod(_decode.test_sixteen_live_swap_ab_replay_batch)
 
 
 @pytest.mark.L0

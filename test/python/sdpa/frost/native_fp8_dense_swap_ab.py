@@ -215,6 +215,7 @@ _CASES = [
     pytest.param(dict(lengths=True, padded=True, skv=1025, split=1), id="e4-bf16-empty-q-kv-strides"),
     pytest.param(dict(stats=False, amax=False, split=1), id="e4-bf16-unsplit-no-stats-amax"),
     pytest.param(dict(stats=True, amax=False, split=3), id="e4-bf16-split3-no-amax"),
+    pytest.param(dict(sq=2, group=3, split=3), id="e4-bf16-q2-g3-whole-group"),
 ]
 
 
@@ -444,7 +445,6 @@ def test_domain(cc):
         dict(b=0),
         dict(s_q=2),
         dict(thd=True),
-        dict(has_paged_kv=True),
         dict(d_qk=192),
         dict(device_cc=(12, 0)),
         dict(h_q=32),
@@ -459,13 +459,12 @@ def test_domain(cc):
         dict(softmax_precision=cudnn.data_type.BFLOAT16),
     ):
         assert engines.effective_swap_abs(caps, replace(facts, **change), knobs) == frozenset(), change
+    paged = replace(facts, has_paged_kv=True, page_size=16, padded=True)
+    assert engines.effective_swap_abs(caps, paged, knobs) == (frozenset({0, 1}) if cc == (10, 7) else frozenset())
     for change in (dict(cga=2), dict(cga=None), dict(tile_n=64)):
         assert engines.effective_swap_abs(caps, facts, replace(knobs, **change)) == frozenset(), change
     whole_group = actual_mismatch(replace(facts, h_q=6), knobs)
-    if cc == (10, 7):
-        assert whole_group is not None, "the cc 10.7 owner keeps the dividing-group packing contract"
-    else:
-        assert whole_group is None, whole_group  # G3 packs whole: three live columns of eight
+    assert whole_group is None, whole_group  # G3 packs whole: three live columns of eight
     assert actual_mismatch(replace(facts, padded=True), knobs) is not None, "D128 padded splits retain their common decline"
 
 

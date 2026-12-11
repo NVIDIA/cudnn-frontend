@@ -1902,6 +1902,89 @@ def test_a_plan_needing_more_than_the_device_holds_is_skipped(monkeypatch, limit
     assert g.selected_engine.name == ("stub" if limit is None else "hungry")
 
 
+def _sized(name, offset, need):
+    """A stub engine whose plans need ``need`` workspace bytes."""
+
+    class Sized(StubEngine):
+        def build_plan(self, graph, plan, ctx=None):
+            built = super().build_plan(graph, plan, ctx)
+            built.get_workspace_size = lambda: need
+            return built
+
+    Sized.name, Sized.engine_id = name, _FAKE + offset
+    return Sized()
+
+
+def _walk(monkeypatch, *engines, limit=None, pin=None, sdpa=True):
+    """Build a graph whose ranked list is ``engines`` in order on a 8192-byte GPU; return the selected engine's name. ``sdpa``
+    stands in for an SDPA graph (the soft cap's scope, asserted on real graphs below)."""
+    from cudnn import _pygraph
+    from cudnn.engines.base import PlanConfig
+
+    monkeypatch.setattr(_pygraph.pygraph, "_workspace_soft_cap_applies", lambda self: sdpa)
+    _device_of_bytes(monkeypatch, 8192)
+    _ranking(monkeypatch, lambda graph, engines, backend_plans, modes=None: [PlanConfig(e.engine_id, None) for e in engines])
+    g = pygraph()
+    _offer(monkeypatch, *engines)
+    g.matmul(torch.randn(2, 3), torch.randn(3, 2))
+    g._lowered_graph = _FakeBackend()
+    g._lowered_graph.deselect_workspace_greater_than = lambda limit: None
+    g._cpp_plans_created = g._cpp_bog_done = True
+    if limit is not None:
+        g.deselect_workspace_greater_than(limit)
+    g.validate()
+    g.build_operation_graph()
+    g.create_execution_plans()
+    if pin is not None:
+        g.select_plan(_index_of(g, pin))
+    g.check_support()
+    g.build_plans()
+    assert g._is_built
+    return g.selected_engine.name
+
+
+@pytest.mark.parametrize("need,expected", [(4096, "big"), (4097, "small"), (8192, "small")])
+def test_a_plan_over_half_the_gpu_yields_to_a_later_plan(monkeypatch, need, expected):
+    """With no caller limit, a built plan whose workspace exceeds half of its GPU's memory is passed over for a later entry that
+    builds within it; at exactly half it is kept."""
+    assert _walk(monkeypatch, _sized("big", 80, need), _sized("small", 81, 16)) == expected
+
+
+def test_the_deferred_plan_serves_when_no_later_entry_fits(monkeypatch):
+    """The over-share plan is the fallback: later entries that decline or also exceed the share leave it selected."""
+
+    class BuildDeclines(StubEngine):
+        name = "declines"
+        engine_id = _FAKE + 82
+
+        def build_plan(self, graph, plan, ctx=None):
+            raise NotImplementedError("declines: no")
+
+    assert _walk(monkeypatch, _sized("big", 83, 6000), BuildDeclines(), _sized("bigger", 84, 7000)) == "big"
+    assert _walk(monkeypatch, _sized("big", 85, 6000)) == "big"
+
+
+def test_a_caller_limit_or_a_pin_keeps_the_over_share_plan(monkeypatch):
+    """deselect_workspace_greater_than() states what the caller can allocate, and select_plan() is strict: neither is second-guessed."""
+    assert _walk(monkeypatch, _sized("big", 86, 6000), _sized("small", 87, 16), limit=1 << 20) == "big"
+    assert _walk(monkeypatch, _sized("big", 88, 6000), _sized("small", 89, 16), pin="big") == "big"
+
+
+def test_the_soft_cap_is_sdpa_placement_only(monkeypatch):
+    """Outside an SDPA graph the walk keeps the first plan that builds, whatever its workspace; an SDPA graph (forward or
+    backward, recognised as the analyzer recognises it) is in scope and a matmul is not."""
+    import cudnn
+
+    g = cudnn.pygraph(io_data_type=cudnn.data_type.BFLOAT16, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
+    q, k, v = (g.tensor(name=n, dim=[1, 2, 64, 64], stride=[8192, 64, 128, 1]) for n in "qkv")
+    g.sdpa(q=q, k=k, v=v, attn_scale=0.125, generate_stats=True)
+    assert g._workspace_soft_cap_applies()
+    m = pygraph()
+    m.matmul(torch.randn(2, 3), torch.randn(3, 2))
+    assert not m._workspace_soft_cap_applies()
+    assert _walk(monkeypatch, _sized("big", 90, 6000), _sized("small", 91, 16), sdpa=False) == "big"
+
+
 def test_a_cached_plan_is_capped_by_the_gpu_it_was_built_for(monkeypatch):
     """A rebuild reuses a compiled plan on the GPU it was built for, so a smaller GPU made current since does not reject it; a
     caller's limit still applies."""
@@ -2008,3 +2091,47 @@ def test_behavior_notes_follow_plan_configuration_and_selection(monkeypatch):
     assert 0 in g._barred_indices() and 1 not in g._barred_indices()
     g.deselect_behavior_notes([note])
     assert {0, 1}.issubset(g._barred_indices())
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "entries, want",
+    [
+        pytest.param([(1, None), (5, "FALLBACK"), (9, "A"), (8, "A")], 9, id="first-A-entry"),
+        pytest.param([(7, "B"), (9, "A")], 7, id="first-B-entry"),
+        pytest.param([(1, None), (5, "FALLBACK")], None, id="no-A-or-B-entry"),
+        pytest.param([], None, id="no-backend-plan"),
+    ],
+)
+def test_rank_hands_the_backend_lead_engine_to_a_family_that_declares_it(monkeypatch, entries, want):
+    """``rank`` gives a family whose facts declare ``backend_lead_engine`` the engine of the backend's first mode-A / B entry:
+    a mode-less delegate and FALLBACK entries never count, and no such entry is None (the placement keys on it)."""
+    from dataclasses import dataclass
+    from typing import Optional
+
+    import cudnn
+    from cudnn.engines import heuristics, manifest
+    from cudnn.engines.base import PlanConfig
+
+    @dataclass(frozen=True)
+    class Facts:
+        backend_lead_engine: Optional[int] = None
+
+    seen = []
+
+    def hook(kind, facts, offered):
+        seen.append(facts.backend_lead_engine)
+        return []
+
+    class Graph:
+        def _facts_for(self, analyzer):
+            return analyzer(self)
+
+    family = object()
+    monkeypatch.setattr(manifest, "family_for", lambda graph: family)
+    monkeypatch.setattr(manifest, "resolve_heuristics", lambda fam: hook)
+    monkeypatch.setattr(manifest, "resolve_analyzer", lambda fam: lambda graph: Facts())
+    modes = {"A": cudnn.heur_mode.A, "B": cudnn.heur_mode.B, "FALLBACK": cudnn.heur_mode.FALLBACK, None: None}
+    plans = [PlanConfig(e, None, cpp_index=i, mode=modes[m]) for i, (e, m) in enumerate(entries)]
+    heuristics.rank(Graph(), [], plans, [cudnn.heur_mode.A, cudnn.heur_mode.B, cudnn.heur_mode.FALLBACK])
+    assert seen and set(seen) == {want}, seen
