@@ -65,6 +65,39 @@ def test_runtime_attn_scale_follows_the_value_at_every_execute():
             torch.testing.assert_close(out.view(torch.int16), ref, rtol=0, atol=0)
 
 
+@pytest.mark.L1
+@pytest.mark.parametrize("causal", [False, True], ids=["dense", "causal"])
+@pytest.mark.parametrize("hkv", [8, 4, 2, 1], ids=lambda h: f"hq8_hkv{h}")
+@pytest.mark.parametrize("scale", _SCALES[:3], ids=lambda x: f"{x:+.4f}")
+def test_runtime_attn_scale_matrix(scale, hkv, causal):
+    """MHA and GQA 2 / 4 / 8 over ragged tiles: the runtime plan matches the reference, replays bitwise (eager and CUDA graph,
+    over NaN and finite stale outputs), and is bit-identical to the static plan of the same value."""
+    _require_d256_row()
+    case = dict(b=2, hq=8, hkv=hkv, sq=257, skv=320, causal=causal, d=_D, repeat_outputs=4)
+    stream = torch.cuda.Stream()  # CUDA graph capture needs a non-default stream
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        runtime = mx100._run(scale_value=scale, runtime_scale=True, **case)
+        static = mx100._run(scale_value=scale, **case)
+    stream.synchronize()
+    for got, ref in zip(_bits(runtime), _bits(static)):
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+
+@pytest.mark.L0
+def test_runtime_attn_scale_thd_matches_static_on_rubin():
+    """The packed (THD) graph on cc 10.7 reads the runtime scale too, bit-identical to the static graph."""
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("THD MXFP8 backward is served on cc 10.7 only")
+    import test_sdpa_bwd_thd_mxfp8_sm107 as thd
+
+    lens = ((300, 128, 200), (300, 128, 200))
+    static = thd._run_mx_graph(*lens, h=4, hkv=2, use_causal_mask=True)
+    runtime = thd._run_mx_graph(*lens, h=4, hkv=2, use_causal_mask=True, runtime_scale=True)
+    for name, a, b in zip(("dQ", "dK", "dV"), runtime.outs[0], static.outs[0]):
+        torch.testing.assert_close(a.view(torch.int16), b.view(torch.int16), rtol=0, atol=0, msg=name)
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("d,dv", [(128, 128), (192, 128)], ids=["d128", "d192"])
 def test_runtime_attn_scale_is_not_served_on_the_kernel_pair(d, dv):

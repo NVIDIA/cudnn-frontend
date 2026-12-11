@@ -12954,3 +12954,31 @@ python -m pytest sdpa/frost/test_sdpa_bwd_thd_sm107.py -m L0 \
 python -m pytest sdpa/frost/test_sdpa_bwd_thd_fp8_sm107.py -m L0 -k "padded_origins or origins_rebind"
 python -m pytest sdpa/frost/test_sdpa_bwd_thd_mxfp8_sm107.py -m L0 -k "padded_origins or origins_rebind"
 ```
+
+## SM100/SM103 D256 MXFP8 backward, runtime attn_scale — 2026-12-10 (PT)
+
+`sdpa_bwd_sm100_d256_mxfp8` (20625, cc 10.0 / 10.3) and `sdpa_bwd_sm107_mxfp8` (20606, cc 10.7) serve an `attn_scale` declared
+as a pass-by-value FP32 tensor. `test_sdpa_bwd_mxfp8_runtime_scale.py` checks each plan against the MXFP8 backward reference and
+requires the runtime plan's dQ / dK / dV bytes to equal those of the plan that declares the same value. The L1 matrix covers
+D256, S_q=257, S_kv=320, B=2, H_q=8 with H_kv 8 / 4 / 2 / 1, causal and unmasked, scales 1/16, 1/8 and -1/16. Each case also
+replays the plan four times (eager and CUDA Graph, over NaN and finite stale outputs) and requires identical bytes. Re-executing a
+built plan with a new scale gives the static plan's bytes for that value. On cc 10.7 the THD graph's runtime and static plans are
+byte-identical too.
+
+The SM100 D256 kernels now zero masked probabilities after the exponent rather than writing -inf into the scores before the
+scale: a masked score times a negative or zero scale was +inf or NaN. On B300 (cc 10.3), 48 served cases (the matrix shapes plus
+S 256/256 and 384/512, scales 1/16 and 1/8) give the same dQ / dK / dV bytes with the parent revision's kernels and with this
+change. No golden was added or replaced. Batch invariance is not claimed.
+
+| GPU | Runtime | Result |
+| --- | --- | --- |
+| DRIVE P2021 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0 7 passed; `test_sdpa_bwd_mxfp8_sm100.py` L0 116 passed, 2 skipped |
+| B200 (cc 10.0) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0+L1 31 passed, 1 skipped (THD, cc 10.7 only) |
+| B300 (cc 10.3) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0+L1 31 passed, 1 skipped (THD, cc 10.7 only); sm100 L0 116 passed, 2 skipped |
+| Rubin (cc 10.7) | torch 2.14.1+cu130, cuDNN 9.29, CuTe DSL 4.8.0 | runtime-scale L0+L1 32 passed; `test_sdpa_bwd_mxfp8_sm107.py` L0 162 passed, 30 skipped; THD sm107 L0 158 passed, 1 skipped |
+
+From `test/python`:
+
+```bash
+python -m pytest sdpa/frost/test_sdpa_bwd_mxfp8_runtime_scale.py -m "L0 or L1"
+```

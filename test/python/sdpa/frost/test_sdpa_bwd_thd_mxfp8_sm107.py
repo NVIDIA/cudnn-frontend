@@ -1392,12 +1392,13 @@ _GRAPH_SF = {
 }
 
 
-def _build_thd_mx_graph(case, *, stats_layout="head_major", declare_totals=True, envelope_q=None, origins=None, **sdpa_kwargs):
+def _build_thd_mx_graph(case, *, stats_layout="head_major", declare_totals=True, envelope_q=None, origins=None, runtime_scale=False, **sdpa_kwargs):
     """A ragged ``sdpa_mxfp8_backward`` graph over ``case``'s packed buffers: the nine payload / half ports declared as the ENVELOPE
     (B, H, S_max, D) plus a per-tensor ragged offset -- how cuDNN spells a packed tensor -- the seven scale-factor tensors declared
     with the envelope's F8_128x4 dims (``(B, H, ceil128(S_max), 8)``: the forward's ragged convention; the PACKED buffer bound to them
     carries the packed tile count in its byte size), the Stats ragged in either packing.  ``declare_totals`` passes
-    ``max_total_seq_len_q/kv`` (the node attribute the quantized backward bindings carry)."""
+    ``max_total_seq_len_q/kv`` (the node attribute the quantized backward bindings carry); ``runtime_scale`` binds the case's scale
+    through a pass-by-value FP32 attn_scale tensor."""
     b, h, hkv, d, dev = case.b, case.h, case.hkv, case.d, case.q.device
     e4m3, bf16, f32 = cudnn.data_type.FP8_E4M3, cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT
     s_max_q, s_max_kv = envelope_q or max(max(case.lens_q), 1), max(max(case.lens_kv), 1)
@@ -1451,6 +1452,9 @@ def _build_thd_mx_graph(case, *, stats_layout="head_major", declare_totals=True,
     tk_len = g.tensor(name="seq_len_kv", dim=[b, 1, 1, 1], stride=[1, 1, 1, 1], data_type=cudnn.data_type.INT32)
     vp[tq_len], vp[tk_len] = slq, slk
     kw = dict(name="mb", attn_scale=case.scale, use_padding_mask=True, seq_len_q=tq_len, seq_len_kv=tk_len)
+    if runtime_scale:
+        kw["attn_scale"] = g.tensor(name="attn_scale", dim=[1, 1, 1, 1], stride=[1, 1, 1, 1], data_type=f32, is_pass_by_value=True)
+        vp[kw["attn_scale"]] = torch.tensor([case.scale], dtype=torch.float32)
     if declare_totals:
         kw.update(max_total_seq_len_q=case.cap_q, max_total_seq_len_kv=case.cap_kv)
     kw.update(sdpa_kwargs)
