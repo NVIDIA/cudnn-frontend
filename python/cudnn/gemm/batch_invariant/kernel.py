@@ -78,7 +78,7 @@ def _widen(a, out, stream, pdl: cutlass.Constexpr):
 
 
 class _Gemm:
-    def __init__(self, b_major, chunks, biased, knobs, out_fmt, pdl, a_box_rows=0, in_fmt="bf16", widen=""):
+    def __init__(self, b_major, chunks, biased, knobs, out_fmt, pdl, a_box_rows=0, in_fmt="bf16", widen="", b_prefetch_tiles=0):
         self.in_fmt = in_fmt
         self.in_dt = TFloat32 if in_fmt == "tf32" else BFloat16
         self.a_widen = widen == "prepass"  # tf32 with a BF16 activation: widen it into the workspace first
@@ -98,6 +98,7 @@ class _Gemm:
             enable_pdl=pdl,
             a_box_rows=a_box_rows,
             widen_a=widen == "kernel",
+            b_prefetch_tiles=b_prefetch_tiles,
         )
 
     @cute.jit
@@ -192,9 +193,10 @@ def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16", in_fmt="bf16", a_
     knobs, chunks = cfg.knobs, cfg.chunks
     pdl = graph_pdl_default()
     a_rows = _a_box_rows(m, knobs, widen == "kernel")
+    b_prefetch = cfg.b_prefetch_tiles if pdl else 0
     with device_context(device):
         launch = compile_cached(
-            _Gemm(b_major, chunks, bias, knobs, out_fmt, pdl, a_rows, in_fmt, widen),
+            _Gemm(b_major, chunks, bias, knobs, out_fmt, pdl, a_rows, in_fmt, widen, b_prefetch),
             *([Int64(0)] * 5),
             Int32(0),
             Int32(0),
@@ -206,7 +208,8 @@ def build(m, n, k, lda, b_major, bias, device, out_fmt="bf16", in_fmt="bf16", a_
             + ("" if out_fmt == "bf16" else f"_{out_fmt}")
             + (f"_widen{widen}" if widen else "")
             + ("_pdl" if pdl else "")
-            + (f"_a{a_rows}" if a_rows else ""),
+            + (f"_a{a_rows}" if a_rows else "")
+            + (f"_bpf{b_prefetch}" if b_prefetch else ""),
             symbol=f"batch_invariant_gemm_{in_fmt}",
             options="--enable-tvm-ffi",
         )
