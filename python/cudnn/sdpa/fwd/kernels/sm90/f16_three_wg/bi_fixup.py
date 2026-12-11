@@ -644,6 +644,7 @@ def compile_ptr(
     has_o_scale: bool = False,
     use_pdl: bool = False,
     fixup_ctas: int = 0,
+    max_splits: int = 0,
 ):
     """Compile the fixup's pointer entry for O dtype ``dtype_o`` ("f16" / "bf16") and V width ``d_v``.
 
@@ -651,20 +652,21 @@ def compile_ptr(
     ``(B, H, S_q, D_v)``, the split count, O strides (BSHD) and Stats strides (BHS); the sink entries append the FP32
     ``[H]`` sink logits and, with ``has_q_lens``, the int32 ``(B,)`` padded-Q lengths; then the stream; with ``has_o_scale``,
     the FP32 V descale O is multiplied by before its rounding. ``use_pdl`` launches the pass as a programmatic dependent of
-    the split kernel in front of it: it waits before its first read and releases the next grid at once. ``fixup_ctas``, the
-    plan's ``B * H * S_q`` (0: unknown), is a performance hint: an ascending fold whose grid fits one wave stages its O
-    partials in shared memory (same bits).
+    the split kernel in front of it: it waits before its first read and releases the next grid at once. ``fixup_ctas`` (the
+    plan's ``B * H * S_q``) and ``max_splits`` (its split capacity), 0 when unknown, are performance hints: an ascending
+    fold whose grid fits one wave and whose splits pass the warp fold's 32 stages its O partials in shared memory (same bits).
     """
     if dtype_o not in _ELEM:
         raise ValueError(f"the batch-invariant fixup stores f16 or bf16 O; got {dtype_o!r}")
     if has_q_lens and not has_sink:
         raise ValueError("has_q_lens is a sink specialization")
-    # A stage holds the SM, so only a grid of at most one CTA per SM takes it; two when the per-block opt-in holds them.
+    # A stage holds the SM (and keeps a programmatic dependent from starting beside the split kernel), so only a one-wave grid
+    # that can reach the segmented fold takes it; two when the per-block opt-in holds them.
     info = device_info(current_device())
     staged_buffers = 0
-    if ascending and 0 < fixup_ctas <= info.sm_count:
+    if ascending and max_splits > 32 and 0 < fixup_ctas <= info.sm_count:
         staged_buffers = 2 if info.shared_memory_per_block_optin >= 2 * STAGE_ELEMS * 4 + 4096 else 1
-    key_args = {k: v for k, v in locals().items() if k not in ("fixup_ctas", "info")}
+    key_args = {k: v for k, v in locals().items() if k not in ("fixup_ctas", "max_splits", "info")}
     _cache_key = _template_key(globals(), key_args, "compile_ptr")
     gmem = cute.AddressSpace.gmem
 
