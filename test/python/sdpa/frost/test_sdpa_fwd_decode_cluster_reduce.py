@@ -8,6 +8,7 @@ facts. The device cells are in ``sdpa_decode_cluster_reduce_sm100.py``.
 
 import ast
 import dataclasses
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -739,7 +740,9 @@ D128_GRID = [
 
 def _d128_units(f, knobs):
     group = f.h_q // f.h_kv if knobs.pack_gqa else 1
-    return f.b * (f.h_q // group) * -(-f.s_q // max(128 // group, 1))
+    divisor = 128 % group and f.window_left is not None and f.b * f.h_kv < f.device_sm_count
+    pack = math.gcd(group, 128) if divisor else group
+    return f.b * (f.h_q // pack) * -(-f.s_q // max(128 // pack, 1))
 
 
 @pytest.mark.parametrize(
@@ -784,6 +787,17 @@ def test_d128_rule_marks_only_listed_splits_inside_the_recorded_units(monkeypatc
     for cell, plans in marked.items():
         cleared = [(name, dataclasses.replace(k, cluster_reduce=None)) for name, k in plans]
         assert cleared == _plans(d128_facts(*cell[:4], heads=cell[4])), cell
+
+
+@pytest.mark.parametrize("window_left", [None, 256])
+def test_d128_rule_counts_the_lowered_pack(window_left):
+    """A group of 12 packs whole (32 units at 16 users) but, windowed below one wave, the divisor form packs 4 of its heads
+    (96 units): only the unwindowed graph fits the split-4 row."""
+    f = d128_facts(16, s_q=1, heads=(24, 2), window_left=window_left)
+    k = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, sched_policy=0, pack_gqa=True, split_kv=4)
+    assert _d128_units(f, k) == (32 if window_left is None else 96)
+    assert heur.fused_selected(f, k, single_q.NAME) == (window_left is None)
+    assert heur.fused_selected(d128_facts(5, s_q=1, heads=(24, 2), window_left=window_left), k, single_q.NAME)
 
 
 def test_d128_rule_follows_the_recorded_rows(monkeypatch):

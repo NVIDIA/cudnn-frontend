@@ -4776,9 +4776,15 @@ def _fused_single_q_selected(facts, knobs: SdpaFwdKnobs) -> bool:
     )
     if declined is not None or max(facts.d_qk, facts.d_v) > 128:
         return False
+    from .config_common import decode_tile_packs_whole, pack_gqa_group_size
+
     group = facts.h_q // facts.h_kv if knobs.pack_gqa else 1
-    tokens_per_tile = max(128 // group, 1)
-    units = int(facts.b) * (int(facts.h_q) // group) * _ceil_div(int(facts.s_q), tokens_per_tile)
+    # The heads the lowering packs per tile: the divisor form (api_dsl._decode_tile_pack_g_divisor) packs gcd(G, 128).
+    divisor = (
+        128 % group != 0 and int(knobs.cga or 1) == 1 and not decode_tile_packs_whole(int(facts.b), int(facts.h_kv), facts.window_left is not None, sm_count)
+    )
+    pack = pack_gqa_group_size(group, 128, partial=True, requires_divisible=divisor) or 1
+    units = int(facts.b) * (int(facts.h_q) // pack) * _ceil_div(int(facts.s_q), max(128 // pack, 1))
     if units <= 0 or units > FUSED_SINGLE_Q_UNIT_BOUND.get((sm_count, split), 0):
         return False
     return bool(getattr(cudnn._pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False))
