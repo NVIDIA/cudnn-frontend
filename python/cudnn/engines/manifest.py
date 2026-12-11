@@ -45,7 +45,8 @@ from .engine_ids import (
     GDN_ID_BASE,
     GDP_ID_BASE,
     KDA_ID_BASE,
-    FROST_CONV_ID_BASE,
+    FROST_CONV_FPROP_ID_BASE,
+    FROST_CONV_WGRAD_ID_BASE,
     MAMBA2_ID_BASE,
 )
 
@@ -79,6 +80,8 @@ class EngineSlot:
     # sibling serves it, so withholding the slot leaves the graph with no plan at all rather than with
     # the backend's.  Every other graph still sees the slot only under the opt-in flag.
     unlocked_by: Tuple[str, ...] = ()
+    # A numerical-mode engine is offered only when the caller requests its contract.
+    required_numeric_note: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +138,10 @@ class EngineFamily:
     # resolved defaults on explicit replay. The opaque BACKEND_HEURISTIC_ENGINE_ID sentinel may also be declined
     # when its unfiltered fallback cannot be made safe. This is a measured defect, never ranking policy.
     backend_plan_guard: Optional[Tuple[str, str]] = None
+    # Skip analyzer/proposal imports and graph analysis when no slot can be offered.
+    # Declare only when engines do not need cached facts while disabled and backend
+    # guards do not consume those facts. Other families retain their existing hooks.
+    skip_hooks_when_disabled: bool = False
 
     @property
     def id_end(self) -> int:
@@ -152,7 +159,16 @@ class EngineFamily:
         """
         enabled = opt_in_engines_enabled()
         set_attrs = _set_params(graph) if graph is not None else frozenset()
-        return {name: self.engine_id + s.slot for name, s in self.slots.items() if enabled or not s.opt_in or not set_attrs.isdisjoint(s.unlocked_by)}
+        requested = {note.name for kind, note, keep in getattr(graph, "_note_filters", ()) if kind == "numerical" and keep}
+        return {
+            name: self.engine_id + slot.slot
+            for name, slot in self.slots.items()
+            if (
+                slot.required_numeric_note in requested
+                if slot.required_numeric_note
+                else enabled or not slot.opt_in or not set_attrs.isdisjoint(slot.unlocked_by)
+            )
+        }
 
 
 def _set_params(graph) -> frozenset:
@@ -188,7 +204,8 @@ _ANCHOR_NODE_TO_FAMILY = {
     "MATMUL": "frost_gemm",
     "MATMUL_FP8": "frost_gemm",
     "MOE_GROUPED_MATMUL": "frost_gemm",
-    "CONV_FPROP": "frost_conv",
+    "CONV_FPROP": "frost_conv_fprop",
+    "CONV_WGRAD": "frost_conv_wgrad",
     "SDPA": "frost_sdpa_fwd",
     "SDPA_FP8": "frost_sdpa_fwd",
     "SDPA_MXFP8": "frost_sdpa_fwd",
@@ -228,8 +245,17 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "gdn",
         "cudnn.linear_attention",
         "GdnEngines",
-        slots={"gdn_frost": EngineSlot(0), "gdn_cutile": EngineSlot(1), "gdn_summary_frost": EngineSlot(2), "gdn_cake_det": EngineSlot(3, opt_in=True)},
+        slots={
+            "gdn_frost": EngineSlot(0),
+            "gdn_cutile": EngineSlot(1),
+            "gdn_summary_frost": EngineSlot(2),
+            "gdn_cake_det": EngineSlot(3, opt_in=True),
+            "gdn_hopper_cuda": EngineSlot(4),
+        },
         analyzer=("cudnn.linear_attention.graph_analyzer", "analyze"),
+        # Ordering only, and only on Hopper: without it the slot-1 cuTile engine
+        # wins every sm90 graph ahead of the dedicated sm90 engine at slot 4.
+        heuristics=("cudnn.linear_attention.gdn_heuristics", "recommend"),
     ),
     EngineFamily(
         KDA_ID_BASE,
@@ -247,6 +273,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "kda_hopper": EngineSlot(4),
             "kda_hopper_cuda": EngineSlot(5),
             "kda_cake_det": EngineSlot(6, opt_in=True),
+            "kda_summary_hopper_cuda": EngineSlot(7),
+            "kda_summary_hopper_scan": EngineSlot(8),
         },
         analyzer=("cudnn.linear_attention.graph_analyzer", "analyze"),
         # Ordering only, and only on Hopper: slot order is identity, not
@@ -283,7 +311,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "frost_gemm",
         "cudnn.gemm.frost.engine",
         "FrostGemmEngines",
-        slots={"frost_gemm": EngineSlot(0, opt_in=True)},
+        slots={"frost_gemm": EngineSlot(0, opt_in=True), "batch_invariant_gemm": EngineSlot(1, opt_in=True, required_numeric_note="BATCH_INVARIANT")},
         # Facts + heuristics: the plan the engine would build, listed WITH its
         # tile config spelled as public knobs, so a recorded (engine_id, knobs)
         # pins the exact kernel (cudnn.gemm.frost.heuristics). One candidate for
@@ -318,6 +346,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm90_d64_one_wg": EngineSlot(39),
             "sdpa_fwd_sm90_f16_three_wg": EngineSlot(40),
             "sdpa_fwd_sm90_d128_multi_q": EngineSlot(41),
+            "sdpa_fwd_sm90_d192x128_multi_q": EngineSlot(79),
             "sdpa_fwd_prefill_sm120_mxfp8": EngineSlot(18),
             "sdpa_fwd_sm100_d256_lookahead": EngineSlot(19),
             "sdpa_fwd_sm100_d256_swap_ab": EngineSlot(20),
@@ -334,9 +363,9 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm107_shared_d256_lookahead": EngineSlot(70),
             "sdpa_fwd_sm100_d512_fp8_role_split": EngineSlot(23),
             "sdpa_fwd_sm100_d256_fp8_single_q": EngineSlot(24),
-            "sdpa_fwd_sm100_d256_mxfp8_single_q": EngineSlot(45, opt_in=True),
-            "sdpa_fwd_sm100_d128_mxfp8_multi_q": EngineSlot(50, opt_in=True, unlocked_by=("causal_exclude_own_block",)),
-            "sdpa_fwd_sm100_d192_mxfp8_multi_q": EngineSlot(51, opt_in=True),
+            "sdpa_fwd_sm100_d256_mxfp8_single_q": EngineSlot(45),
+            "sdpa_fwd_sm100_d128_mxfp8_multi_q": EngineSlot(50, unlocked_by=("causal_exclude_own_block",)),
+            "sdpa_fwd_sm100_d192_mxfp8_multi_q": EngineSlot(51),
             "sdpa_fwd_sm100_d192_fp8_multi_q": EngineSlot(25),
             "sdpa_fwd_sm120_d512_paired": EngineSlot(26),
             "sdpa_fwd_sm100_d128_fp8_multi_q": EngineSlot(27),
@@ -357,9 +386,9 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm80_d256_kv_prefetch": EngineSlot(47),
             "sdpa_fwd_sm80_wide_cooperative": EngineSlot(48),
             "sdpa_fwd_sm107_d512_fp8_role_split": EngineSlot(49),
-            # Opt-in like the MXFP8 row they split; that row's causal_exclude_own_block unlock serves D128 only.
-            "sdpa_fwd_sm100_d512_mxfp8_slice_recompute": EngineSlot(52, opt_in=True),
-            "sdpa_fwd_sm100_d512_mxfp8_retained_p": EngineSlot(53, opt_in=True),
+            # Offered by default behind the backend (placement.TRAIL_ONLY_ROWS), unlike the opt-in MXFP8 row they split.
+            "sdpa_fwd_sm100_d512_mxfp8_slice_recompute": EngineSlot(52),
+            "sdpa_fwd_sm100_d512_mxfp8_retained_p": EngineSlot(53),
             "sdpa_fwd_sm107_d192_fp8_multi_q": EngineSlot(61),
             "sdpa_fwd_sm107_d256_fp8_single_q": EngineSlot(62),
             "sdpa_fwd_sm107_d128_fp8_multi_q": EngineSlot(63),
@@ -368,6 +397,14 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm107_d192_mxfp8_multi_q": EngineSlot(66),
             "sdpa_fwd_sm107_d256_mxfp8_single_q": EngineSlot(67),
             "sdpa_fwd_sm107_d512_mxfp8_role_split": EngineSlot(68),
+            # The batch-invariant class: offered only to a graph that requests the BATCH_INVARIANT numerical note.
+            "sdpa_fwd_sm90_bi": EngineSlot(71, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm100_bi": EngineSlot(72, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm100_bi_swap": EngineSlot(73, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm100_bi_lookahead": EngineSlot(74, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm107_bi": EngineSlot(77, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm100_bi_quad": EngineSlot(78, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+            "sdpa_fwd_sm120_bi": EngineSlot(80, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
         },
         analyzer=("cudnn.sdpa.graph_analyzer", "analyze"),
         heuristics=("cudnn.sdpa.fwd.heuristics", "propose"),
@@ -387,27 +424,27 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_bwd_sm100": EngineSlot(2),
             "sdpa_bwd_sm100_mxfp8": EngineSlot(3, opt_in=True),
             "sdpa_bwd_sm107": EngineSlot(4),
-            "sdpa_bwd_sm107_fp8": EngineSlot(5, opt_in=True),
-            "sdpa_bwd_sm107_mxfp8": EngineSlot(6, opt_in=True),
+            "sdpa_bwd_sm107_fp8": EngineSlot(5),
+            "sdpa_bwd_sm107_mxfp8": EngineSlot(6),
             "sdpa_bwd_sm100_d256": EngineSlot(7),
             "sdpa_bwd_sm107_d512": EngineSlot(8),
             "sdpa_bwd_sm100_d128": EngineSlot(9),
-            "sdpa_bwd_sm107_d192": EngineSlot(10, opt_in=True),
+            "sdpa_bwd_sm107_d192": EngineSlot(10),
             "sdpa_bwd_sm100_d128_fp8": EngineSlot(11, opt_in=True),
             "sdpa_bwd_sm100_d192": EngineSlot(12, opt_in=True),
-            "sdpa_bwd_sm100_d192_fp8": EngineSlot(13, opt_in=True),
-            "sdpa_bwd_d512_fp8": EngineSlot(14, opt_in=True),
-            "sdpa_bwd_d512_mxfp8": EngineSlot(15, opt_in=True),
-            "sdpa_bwd_sm120_fp8": EngineSlot(16, opt_in=True),
-            "sdpa_bwd_sm120_mxfp8": EngineSlot(17, opt_in=True),
+            "sdpa_bwd_sm100_d192_fp8": EngineSlot(13),
+            "sdpa_bwd_d512_fp8": EngineSlot(14),
+            "sdpa_bwd_d512_mxfp8": EngineSlot(15),
+            "sdpa_bwd_sm120_fp8": EngineSlot(16),
+            "sdpa_bwd_sm120_mxfp8": EngineSlot(17),
             "sdpa_bwd_sm120_f16_fused": EngineSlot(18),
             "sdpa_bwd_sm80_f16_d64": EngineSlot(19),
             "sdpa_bwd_sm80_f16_two_subgroup": EngineSlot(20),
             "sdpa_bwd_sm120_f16_two_subgroup": EngineSlot(21),
-            "sdpa_bwd_sm100_d128_fp8_pair": EngineSlot(22, opt_in=True),
-            "sdpa_bwd_sm100_d128_fp8_accumulation": EngineSlot(23, opt_in=True),
-            "sdpa_bwd_sm100_mxfp8_pair": EngineSlot(24, opt_in=True),
-            "sdpa_bwd_sm100_d256_mxfp8": EngineSlot(25, opt_in=True),
+            "sdpa_bwd_sm100_d128_fp8_pair": EngineSlot(22),
+            "sdpa_bwd_sm100_d128_fp8_accumulation": EngineSlot(23),
+            "sdpa_bwd_sm100_mxfp8_pair": EngineSlot(24),
+            "sdpa_bwd_sm100_d256_mxfp8": EngineSlot(25),
             "sdpa_bwd_sm100_d512_role_split": EngineSlot(26),
             "sdpa_bwd_sm100_d512_2x2": EngineSlot(27, opt_in=True),
             "sdpa_bwd_sm100_d128_recompute": EngineSlot(28),
@@ -416,7 +453,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_bwd_sm100_d128_accumulation_2cta": EngineSlot(31),
             "sdpa_bwd_sm107_d256_f16_4x1": EngineSlot(32),
             "sdpa_bwd_sm107_d256_f16_2x2": EngineSlot(33, opt_in=True),
-            "sdpa_bwd_sm90": EngineSlot(34, opt_in=True),
+            "sdpa_bwd_sm90": EngineSlot(34),
             "sdpa_bwd_sm89": EngineSlot(35),
             "sdpa_bwd_sm89_f16_d64": EngineSlot(36),
             "sdpa_bwd_sm100_d128_mxfp8": EngineSlot(37, opt_in=True),
@@ -429,13 +466,23 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         backend_engine_guard=("cudnn.sdpa.bwd.backend_guard", "backend_engine_guard"),
     ),
     EngineFamily(
-        FROST_CONV_ID_BASE,
-        "frost_conv",
-        "cudnn.conv.frost.engine",
-        "FrostConvEngines",
-        slots={"frost_conv": EngineSlot(0, opt_in=True)},
-        analyzer=("cudnn.conv.frost.heuristics", "analyze_facts"),
-        heuristics=("cudnn.conv.frost.heuristics", "propose"),
+        FROST_CONV_FPROP_ID_BASE,
+        "frost_conv_fprop",
+        "cudnn.conv.frost.fprop_engine",
+        "FrostConvFpropEngines",
+        slots={"frost_conv_fprop": EngineSlot(0, opt_in=True), "conv_depthwise": EngineSlot(1, opt_in=True)},
+        analyzer=("cudnn.conv.frost.fprop_heuristics", "analyze_facts"),
+        heuristics=("cudnn.conv.frost.fprop_heuristics", "propose"),
+        skip_hooks_when_disabled=True,
+    ),
+    EngineFamily(
+        FROST_CONV_WGRAD_ID_BASE,
+        "frost_conv_wgrad",
+        "cudnn.conv.frost.wgrad_engine",
+        "FrostConvWgradEngines",
+        slots={"frost_conv_wgrad": EngineSlot(0, opt_in=True)},
+        analyzer=("cudnn.conv.frost.wgrad_heuristics", "analyze_facts"),
+        heuristics=("cudnn.conv.frost.wgrad_heuristics", "propose"),
     ),
     EngineFamily(
         FROST_NORM_FWD_ID_BASE,
@@ -443,9 +490,13 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "cudnn.norm.fprop.engine",
         "FrostNormFwdEngines",
         # Slots are FIXED FOREVER; append the next free one, never reorder.
-        slots={"norm_fprop_sm100": EngineSlot(0), "norm_fprop_sm90": EngineSlot(1, opt_in=True)},
+        slots={
+            "norm_fprop_sm100": EngineSlot(0),
+            "norm_fprop_sm90": EngineSlot(1, opt_in=True),
+            "batch_invariant_rmsnorm": EngineSlot(2, opt_in=True, required_numeric_note="BATCH_INVARIANT"),
+        },
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
-        validator=("cudnn.norm.affine", "validate_graph"),
+        validator=("cudnn._norm_validate", "validate_graph"),
     ),
     EngineFamily(
         FROST_NORM_BWD_ID_BASE,
@@ -454,7 +505,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "FrostNormBwdEngines",
         slots={"norm_bprop_sm100": EngineSlot(0), "norm_bprop_sm90": EngineSlot(1, opt_in=True)},
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
-        validator=("cudnn.norm.affine", "validate_graph"),
+        validator=("cudnn._norm_validate", "validate_graph"),
     ),
 )
 
@@ -507,6 +558,11 @@ def _resolve(family: EngineFamily, ref: Optional[Tuple[str, str]], what: str):
         return None
 
 
+def _skip_disabled_hooks(family: EngineFamily) -> bool:
+    # Resolvers have no graph: an unlocked_by attribute could still offer a slot.
+    return family.skip_hooks_when_disabled and not family.offered_ids() and not any(slot.unlocked_by for slot in family.slots.values())
+
+
 def resolve_heuristics(family: EngineFamily):
     """The family's proposal callable, or None when it declares none.
 
@@ -515,7 +571,14 @@ def resolve_heuristics(family: EngineFamily):
     block goes (ours first when absent). Mode blocks, the delegating entry and
     dedup happen once for every family in ``engines/heuristics._assemble``.
     """
+    if _skip_disabled_hooks(family):
+        return None
     return _resolve(family, family.heuristics, "heuristics")
+
+
+def _no_facts(graph):
+    """Keep declared analyzers callable without reading a disabled family's graph."""
+    return None
 
 
 def resolve_analyzer(family: EngineFamily):
@@ -524,6 +587,8 @@ def resolve_analyzer(family: EngineFamily):
     Planning resolves it and attaches the record to the frozen graph; the
     family's heuristics and engines then read that same record back.
     """
+    if _skip_disabled_hooks(family):
+        return _no_facts
     return _resolve(family, family.analyzer, "analyzer")
 
 

@@ -245,11 +245,13 @@ def test_dglu_blockscaled_workspace_alias_rejected_before_launch(discrete, opera
 
     # Exercise the real execute gate, intercepting only the compiled consumer.
     op = object.__new__(GroupedGemmDgluBlockScaledAPI)
+    op.glu_layout = "interleaved_32"
     op._logger = Mock()
     op._get_default_stream = lambda stream: stream
     op._has_dbias = True
     op.a_desc = Mock(device=torch.device("cuda", torch.cuda.current_device()))
     op.weight_mode = MoEWeightMode.DISCRETE if discrete else MoEWeightMode.DENSE
+    op.d_col_desc = Mock()
     op._compiled_kernel = Mock()
     op.scratch_workspace_bytes = lambda: 128
     monkeypatch.setattr(op, "_record_pointer_stream", lambda *a: None)

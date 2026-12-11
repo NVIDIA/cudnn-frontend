@@ -16,6 +16,30 @@ SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 Third-party attributions are in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
 
+The BF16 and quantized kernels in `python/cudnn/gemm/batch_invariant/` adapt
+FlashInfer's batch-invariant GEMMs. The kernels and the adapted BF16 input
+generator in `test/python/gemm/batch_invariant/test_flashinfer_integration.py`
+retain the upstream Apache-2.0 license and attribution. Entry 12 in
+[THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
+
+The MXFP8, MXFP4 and NVFP4 quantizers in `python/cudnn/quantize/batch_invariant/` adapt FlashInfer's
+batch-invariant quantizers, the reduction engine and the floating-point interface they share. The Lean model of the
+quantizers in `test/python/quantize/batch_invariant/lean/` and its case generator adapt FlashInfer's as well. They retain the
+upstream Apache-2.0 license and attribution; entry 12 identifies the sources.
+
+The fused NVFP4 quantize-dequantize kernels in `python/cudnn/quantize/nvfp4_qdq/cutedsl/kernels.py` adapt vectorized load,
+FP4 conversion, and Four Over Six structure from FlashInfer's CuTe DSL NVFP4 quantizer
+(https://github.com/flashinfer-ai/flashinfer/pull/3448) and `radixark/miles` (`miles/kernels/quant/nvfp4_qdq.py`,
+https://github.com/radixark/miles/pull/2864 and https://github.com/radixark/miles/pull/5206). They retain the upstream
+Apache-2.0 license and attribution; entry 12 identifies the FlashInfer source.
+
+The SDPA gather stage in `python/cudnn/sdpa/fwd/kernels/_load_stage.py` adapts the gather warps of FlashInfer's
+batch-invariant swap-AB attention. It retains the upstream Apache-2.0 license and attribution; entry 12 identifies the source.
+
+The routed MoE kernels in `python/cudnn/moe/batch_invariant/` and the Lean models and cases in
+`test/python/moe/cutedsl/lean/` adapt FlashInfer’s Apache-2.0 batch-invariant expert FFNs.
+Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
+
 ## Apache-2.0 modifications to existing licensed code
 
 The OSS warning cleanup licenses its NVIDIA modifications under Apache-2.0,

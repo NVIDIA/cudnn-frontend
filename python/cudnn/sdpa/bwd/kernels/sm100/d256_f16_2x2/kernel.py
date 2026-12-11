@@ -127,6 +127,9 @@ Raw templates default to ``fuse_dk=False`` and retain this frame. An explicitly
 fused D192 template appends ``dk_tensor`` and, for THD, ``dk_maps`` (``(2*B+1)*16``
 int64 words aligned to 128 bytes). Prepared graph and standalone plans select
 this fusion internally and carve the maps from caller workspace.
+A dense plan with an additive bias passes ``bias_tensor`` (``[1|B, 1|H_q, 1|S_q, S_kv]``,
+io dtype or fp32): the softmax adds it to the scaled scores, per key row when the
+query axis has extent 1 and per cell otherwise.
 
 Grid: NATURAL ``(ceil(SKV / KV_BLOCK_ROWS) * 2, QH_CHUNK, B_CHUNK)``, cluster (2, 1, 1); LPT / LPT_L2 flatten to
 ``(kv_blocks * QH_CHUNK * B_CHUNK * 2, 1, 1)`` (``config_d256_2x2.launch_grid_2x2``).
@@ -521,6 +524,12 @@ def _mask_p_chunk(reg_P, kv_abs, q_col_base, eff_seqlen_kv, causal_diag, N: int,
     return apply_mask_words(reg_P, words, mask_value=0.0, n_cols=N)
 
 
+def _bias_log2(value):
+    """One additive bias element in the exponent's log2 units; a masked (``-inf`` or lowest-finite) element stays finite and
+    underflows ``exp2`` to zero."""
+    return cute.math.max(value.to(cutlass.Float32), cutlass.Float32(-1.0e30)) * cutlass.Float32(_LOG2E)
+
+
 # ============================================================================
 # Bars -- barrier inventory (init counts are the named constants above; see the table)
 # ============================================================================
@@ -720,6 +729,8 @@ def _kernel(
     tma_qdk_desc: Optional[cutlass.GridConstant[tmap.TensorMap]],
     tma_dk_desc: Optional[cutlass.GridConstant[tmap.TensorMap]],
     dk_maps,
+    bias_tensor,  # [1|B, 1|H_q, 1|S_q, S_kv] additive bias, io dtype or fp32; None folds the arm out
+    bias_bcast: cutlass.Constexpr,  # (batch, head, query): the axis has extent 1
 ) -> None:
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -992,6 +1003,9 @@ def _kernel(
             cta_in_pair=cta_in_pair,
             leader_cta_id=leader_cta_id,
             partner_cta_id=partner_cta_id,
+            bias_tensor=bias_tensor,
+            bias_bcast=bias_bcast,
+            head_base=head_base,
         )
 
     elif warp_idx == cutlass.Int32(CFG.MMA_WARP_ID):
@@ -1812,6 +1826,9 @@ def _compute_warp(
     cta_in_pair,
     leader_cta_id,
     partner_cta_id,
+    bias_tensor=None,
+    bias_bcast: cutlass.Constexpr = (False, False, False),
+    head_base=None,
 ) -> None:
     """8 compute warps.  Warp w: lane quadrant ``qd = w & 3`` -> TMEM lanes 32qd..+31 = kv row ``r = 32*(qd&1) + t`` of
     the 64-row sub-block tile and q-column half ``h = qd >> 1`` (the 2x2 D atom: lane r + 64h holds row r, columns
@@ -1829,7 +1846,8 @@ def _compute_warp(
     """
     nvvm.barrier_cta_sync(barrier_id=1, thread_count=32 * (CFG.SOFTMAX_WARPGROUPS * CFG.SOFTMAX_WG_WARPS + 1))
 
-    kv_super_idx, _head_idx, batch_idx = _boot_tile(sched, seq_kv_lens_tensor, n_batch, n_qh_grid)
+    kv_super_idx, head_idx, batch_idx = _boot_tile(sched, seq_kv_lens_tensor, n_batch, n_qh_grid)
+    bias_arr = cutlass.make_array_view(bias_tensor) if cutlass.const_expr(bias_tensor is not None) else None
 
     lane = cute.arch.thread_idx()[0] & cutlass.Int32(31)
     qd = warp_idx & cutlass.Int32(3)  # lane quadrant
@@ -1871,6 +1889,18 @@ def _compute_warp(
         causal_diag = _causal_diag(eff_seqlen_q, eff_seqlen_kv)
         q_lo, q_hi = _q_loop_bounds(kv_block_base, seqlen_q, eff_seqlen_q, eff_seqlen_kv)
         kv_abs = kv_block_base + kv_lane_base0
+        bias_b = cutlass.Int32(0)
+        bias_h = cutlass.Int32(0)
+        bias_kv = cutlass.Int32(0)
+        bias_row = cutlass.Float32(0.0)
+        if cutlass.const_expr(bias_tensor is not None):
+            if cutlass.const_expr(not bias_bcast[0]):
+                bias_b = batch_idx + batch_base
+            if cutlass.const_expr(not bias_bcast[1]):
+                bias_h = head_idx + head_base
+            bias_kv = cute.math.min(kv_abs, seqlen_kv_real - cutlass.Int32(1))
+            if cutlass.const_expr(bias_bcast[2]):
+                bias_row = _bias_log2(bias_arr[bias_b, bias_h, cutlass.Int32(0), bias_kv])
 
         for q_iter in cutlass.range(q_lo, q_hi, 1, unroll=1):
             q_col_abs = q_iter * cutlass.Int32(CFG.TILE_N) + q_col_local
@@ -1896,7 +1926,19 @@ def _compute_warp(
                 tuple(sStats_raw.subview(stats_base + cutlass.Int32(STATS_LSE_OFF + i)).load() for i in range(COLS_PER_LANE)),
                 cutlass.Float32,
             )
-            chunk_P = cute.math.exp2(reg_S.vec * attn_scale_log2e - lse_vec, fastmath=True)
+            score = reg_S.vec * attn_scale_log2e - lse_vec
+            if cutlass.const_expr(bias_tensor is not None):
+                if cutlass.const_expr(bias_bcast[2]):
+                    score = score + bias_row
+                else:
+                    score = score + cutlass.Vector.from_elements(
+                        tuple(
+                            _bias_log2(bias_arr[bias_b, bias_h, cute.math.min(q_col_abs + cutlass.Int32(i), seqlen_q_real - cutlass.Int32(1)), bias_kv])
+                            for i in range(COLS_PER_LANE)
+                        ),
+                        cutlass.Float32,
+                    )
+            chunk_P = cute.math.exp2(score, fastmath=True)
             # Mask (the transpose of the forward): zero P on masked (kv = lane, q = col) cells so dV AND dS inherit it.
             if cutlass.const_expr(CFG.MASK_FLAGS != MASK_NONE):
                 chunk_P = _mask_p_chunk(chunk_P, kv_abs, q_col_abs, eff_seqlen_kv, causal_diag, COLS_PER_LANE, eff_seqlen_q)
@@ -1984,7 +2026,7 @@ def _compute_warp(
         wait(sched.mb_scheduler.subview(sched_state.idx), sched_state.phase)
         nxt_t0, nxt_t1, nxt_v = read_clc_payload(sched, sched_state.idx * cutlass.Int32(8))
         is_valid_tile = cute.arch.make_warp_uniform(nxt_v)
-        kv_super_idx, _head_idx, batch_idx = _decode_tile_words(sched, nxt_t0, nxt_t1, seq_kv_lens_tensor, n_batch, n_qh_grid)
+        kv_super_idx, head_idx, batch_idx = _decode_tile_words(sched, nxt_t0, nxt_t1, seq_kv_lens_tensor, n_batch, n_qh_grid)
         sched_state = advance(sched_state, CFG.SCHEDULER_STAGES)
 
     # P15: the pre-armed mb_p_empty consumer leaves the LAST tiles' BMM2 commits (multicast onto this CTA's own bar)
@@ -2535,6 +2577,7 @@ def _host_chain(
     thd_origin_rows: cutlass.Constexpr = (-1,) * 9,
     dk_tensor=None,
     dk_maps=None,
+    bias_tensor=None,  # [1|B, 1|H_q, 1|S_q, S_kv] io dtype or fp32 (dense)
 ) -> None:
     B, QH, KH, SQ, SKV, QH_CHUNK, B_CHUNK, SQ_REAL, SKV_REAL = problem_size[:9]
     N_THD_UNITS = problem_size[9] if len(problem_size) > 9 else 0
@@ -2659,6 +2702,8 @@ def _host_chain(
         tma_qdk_desc,
         tma_dk_desc,
         dk_maps,
+        bias_tensor,
+        tuple(n == 1 for n in bias_tensor.shape[:3]) if cutlass.const_expr(bias_tensor is not None) else (False, False, False),
     ).launch(
         grid=grid_shape,
         block=[CFG.THREADS_PER_CTA, 1, 1],
@@ -2687,6 +2732,7 @@ def _host(
     dv_batch_base=None,
     dk_tensor=None,
     dk_maps=None,
+    bias_tensor=None,
 ) -> None:
     """Preserve the compact exported runtime frame."""
     _host_chain(
@@ -2708,6 +2754,7 @@ def _host(
         dv_batch_base,
         dk_tensor=dk_tensor,
         dk_maps=dk_maps,
+        bias_tensor=bias_tensor,
     )
 
 

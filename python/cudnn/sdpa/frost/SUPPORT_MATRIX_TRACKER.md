@@ -36,12 +36,14 @@ policy threshold or selected-plan Stats-stride behavior note is added.
 
 **Plan behavior notes:** `SUPPORTS_SDPA_STATS_STRIDE_OVERRIDE` is declared per
 graph/config for admitted override-enabled half THD plans with packed HN Stats
-and the matching prepared binder on qualified SM100/SM103, SM107 and SM120
-(cc 12.0) devices. The native owner lifecycle suite covers changing packed
+when the implementation opts in and the selected plan uses the matching prepared
+binder, including mixed FP8 K/V graphs admitted by a half Q/O template.
+The implementation declaration applies across its admitted devices.
+The native lifecycle suite on SM100/SM103, SM107 and SM120/SM121 covers changing packed
 head strides, fresh bindings, retained captures and both FP16/BF16. This includes
 eligible explicit small, mid and wide half owners and the admitted packed/split
 paths, not swap-AB, dense decode, quantized or all FROST plans. NH, padded Stats
-and override-disabled plans remain unmarked; SM121 remains unqualified.
+and override-disabled plans remain unmarked.
 Detector: `test_sdpa_stats_override_qualified.py`. See [the graph contract](../../../../docs/utilities/python_graph_and_execution_backends.md#plan-specific-stats-stride-override-note).
 
 **SM100/SM103 exact half D256 implementation engines (refactor pilot):**
@@ -83,6 +85,11 @@ delegates these exact cells and retains smaller flavors and head envelopes.
 The explicit row reports TILE_M=128 and physical TILE_CGA_M=4, with a fixed
 two-CTA MMA group. Its kernel, configuration, contract and host entry live in
 `sm100/d512_fp8_role_split/`; half and block-scaled kernels keep separate owners.
+Dense queries also support exact D576/V512 for absorbed MLA, including FP8 K/V
+views over one 576-element record. The 512-column V prefix retains the record
+stride in dense and paged storage. The D576 variant uses two score stages and
+requires the matching native dense binder. Paged and dense THD at D576 remain
+outside its domain.
 Dense Q over dense/paged KV retains masks, sinks, whole-group packing and split-KV;
 nonpaged THD retains its existing unsplit contract. Paged THD and block-scaled
 output remain declined. Central selection preserves the old candidate order,
@@ -1249,7 +1256,7 @@ MMA as d=512.
 | **Decode tile** (decode + MTP; f16/bf16, dense or paged: d128 `S_q · PACK_G ≤ 128`ᵈᵗ, d256 `S_q · G` within the routed rowsᵈ) | ❌ (prefill tile) | ✅ᵈ⁶⁴ **native** (f16/bf16; an explicit cga2 runs the prefill tile) | ✅ᵈᵗ **native** | ❌ (prefill tile) | ✅ᵈ (d256 decode tile, swap-AB) | ❌ (prefill tile) | — |  —  |
 | Paged KV cache (`paged_attention_k/v_table` + padding mask)ᵖ | via the native d64 flavorᵗ⁰ | ✅ᵖ f16 + fp8 (native d64; mxfp8 d64 is unpaged) | ✅ᵖ f16 + fp8 + mxfp8 | ✅ᵖ f16 + mxfp8 (native (192, 128)) | ✅ᵖ ᵈ f16 + fp8 + mxfp8 | ✅ᵖ f16 + fp8 + mxfp8 (native 512; (256, 512] envelope; FP8 dense Q only) | ❌ |  ❌  |
 | Fused epilogue gate (sdpa virtual `O_v` → `mul(O_v, sigmoid(G))`; the SM107 rows serve it, see the SM107 table) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |  ❌  |
-| Index-list sparse attention (QSA: per-query lists of 4-token blocks + the open tail; frontend-only, the SM100 / SM103 / SM107 engine behind `cudnn.ops.qsa_backward` and `qsa_indexed_backward` (`QSA/_backward.py` launching the kernels of `QSA/kernels/bprop_sm100.py`, and on SM107 the dense pair and key-major kernels of `QSA/kernels/bprop_sm107.py`), no graph form) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | bf16 ✅ (SM100, SM103 and SM107, cc 10.0 / 10.3 / 10.7; 24 Q / 2 KV heads, 12 Q / 1 KV head or 6 Q / 1 KV head (the two- and four-way tensor-parallel shards; the 6-head shard pads the 12-row query tiles; CuTe DSL CUDA 13 compiler required), any softmax scale, one sequence or packed sequences (`cu_seqlens` of the indexed entry, `tok_base` of the bitmap entry) of `T <= 349525` rows (`699050` at 12 / 1, `1398101` at 6 / 1); blocks may start anywhere and the key bounds may cut them, keys after the query within `hi` are attended, a query past the dense prefix holds at most 513 blocks (a longer list contributes nothing and its dQ is NaN); with `deterministic=True` the gradients repeat bitwise for fixed inputs and a fixed packed layout; no context parallel) |
+| Index-list sparse attention (QSA: per-query lists of 4-token blocks + the open tail; frontend-only, the SM100 / SM103 / SM107 engine behind `cudnn.ops.qsa_backward` and `qsa_indexed_backward` (`QSA/_backward.py` launching the kernels of `QSA/kernels/bprop_sm100.py`, and on SM107 the dense pair and key-major kernels of `QSA/kernels/bprop_sm107.py`), no graph form) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | bf16 / fp16 ✅ (SM100, SM103 and SM107, cc 10.0 / 10.3 / 10.7; 24Q/2KV, 12Q/1KV and 6Q/1KV for Qwen3.8-Flash-Next, 16Q/2KV and 8Q/1KV for Qwen4-35B-A3B; indexed backward and one-KV bitmap backward require the CuTe DSL CUDA 13 compiler, any softmax scale, one sequence or packed sequences (`cu_seqlens` of the indexed entry, `tok_base` of the bitmap entry) of `T * Hq * 256 <= INT32_MAX`; blocks may start anywhere and the key bounds may cut them, keys after the query within `hi` are attended, a query past the dense prefix holds at most 513 blocks (a longer list contributes nothing and its dQ is NaN); with `deterministic=True` the gradients repeat bitwise for fixed inputs and a fixed packed layout; no context parallel) |
 
 ᵗ⁰ **The 32-wide small tile on SM100 / SM103 (`sm100/prefill_d128_f16.py` at `d_flavor = 32`; `config_sm100.make_cfg_d32`).** The SM100 twin
 of the Rubin small tile (ᵗ in the SM107 table), landed 2026-10-13 as the first step of the small-tile port: the f16/bf16 d128 FILE at `TILE_K =

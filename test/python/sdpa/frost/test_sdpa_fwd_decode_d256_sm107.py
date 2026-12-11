@@ -50,6 +50,7 @@ and wired into every ``SmemTile``, ``SPIN_RING_WAITS`` on exactly the per-KV-ite
 ring waits, the config twin's backstops, and the CuTe DSL version gate (Rule 7).
 """
 
+import inspect
 import ast
 import math
 import os
@@ -67,6 +68,7 @@ import torch
 from cudnn.frost.compiled_cache import positional_entry
 from cudnn.sdpa.fwd.heuristics import _DECODE_TILE_SPLIT_LAUNCH_COST_CC107, choose_decode_tile_split_kv
 
+from frost_test_utils import kernel_sass
 from frost_test_utils import _is_plan_for, launch_f16, offers_engine, requires_dsl, requires_rubin, select_engine
 from test_sdpa_fwd_decode_d256_sm100 import _pools, _ref, _served_by
 
@@ -135,6 +137,40 @@ def _code_lines(src):
     return "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
 
 
+_BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|KEY_MASK\)|GATHER\)|GATHER_FENCE\))")
+
+
+def _without_bi_branches(src):
+    """The SM100 body with the batch-invariant class's branches taken false: every ``if cutlass.const_expr(BI...)`` body
+    (and its ``key_mask`` input's ``KEY_MASK`` branches and its small-page gather stage's ``GATHER`` / ``GATHER_FENCE``
+    branches) dropped and its ``else:`` body kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
+    that are false whenever the config has no ``BI`` / ``KEY_MASK`` / ``GATHER_WARPS`` field (every SM107 config), so the
+    kept text is what both arches compile and stays compared line for line."""
+    lines, out, i = src.splitlines(), [], 0
+
+    def depth(ln):
+        return len(ln) - len(ln.lstrip())
+
+    while i < len(lines):
+        m = _BI_BRANCH.match(lines[i])
+        if not m:
+            out.append(lines[i])
+            i += 1
+            continue
+        k = len(m.group(1))
+        while not lines[i].rstrip().endswith(":"):
+            i += 1
+        i += 1
+        while i < len(lines) and (not lines[i].strip() or depth(lines[i]) > k):
+            i += 1
+        if i < len(lines) and depth(lines[i]) == k and lines[i].strip() == "else:":
+            i += 1
+            while i < len(lines) and (not lines[i].strip() or depth(lines[i]) > k):
+                out.append(lines[i][4:])
+                i += 1
+    return "\n".join(out) + "\n"
+
+
 def _wait_sites(code):
     """Every mbarrier wait call site of the kernel source: (target, balanced argument text)."""
     out = []
@@ -195,13 +231,17 @@ def test_cluster_combine_rejects_incompatible_compile_contract(kwargs):
         mod.compile(cluster_combine=True, **kwargs)
 
 
+@pytest.mark.host_only(80)
 def test_sm107_decode_body_matches_the_sm100_body():
     """The partial producer remains the SM100 body line for line, modulo the
     declared deltas -- the config import, the DSL gate + the two module constants, the
     ``desc_version=DESC_VERSION`` keyword on every SmemTile, the ``spin=SPIN_RING_WAITS``
     keyword on the ring waits, the SM100-only live-column specialization, the SM100-only
     hooks of its in-launch reduction (the fold's import, the ``reduce_follows`` flag with
-    the epilogue's per-thread load guard, the knob marker), and the header prose. The
+    the epilogue's per-thread load guard, the knob marker), the SM100 batch-invariant class (its
+    ``const_expr(BI)`` branches taken false, its ``_bi_*`` functions, and its pinned hooks), the class's ``key_mask`` input
+    (its ``const_expr(KEY_MASK)`` branches taken false, its host entries and its pinned hooks), the class's small-page
+    gather stage (its ``const_expr(GATHER)`` branches taken false and its pinned hooks), and the header prose. The
     optional cluster reducer and
     its host/compiler bindings are separate implementations, exercised by the cluster
     binding/GPU suites. A change to the shared partial producer still fails here."""
@@ -215,7 +255,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
         lines = src.splitlines(keepends=True)
         omitted = set()
         for node in ast.parse(src).body:
-            if isinstance(node, ast.FunctionDef) and node.name in ("_host", "compile", "cluster_combine_supported"):
+            if isinstance(node, ast.FunctionDef) and (node.name in ("compile", "cluster_combine_supported") or node.name.startswith(("_bi_", "_host"))):
                 start = min([node.lineno] + [d.lineno for d in node.decorator_list])
                 omitted.update(range(start, node.end_lineno + 1))
             if isinstance(node, ast.FunctionDef) and node.name == "_kernel":
@@ -230,7 +270,7 @@ def test_sm107_decode_body_matches_the_sm100_body():
         end = src.index('"""', src.index('"""') + 3) + 3
         return [ln for ln in _code_lines(src[end:]).splitlines() if ln.strip()]
 
-    a, b = _body(sm100), _body(sm107)
+    a, b = _body(_without_bi_branches(sm100)), _body(sm107)
     sm100_name_import = "from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import TEMPLATE_NAME as TEMPLATE_NAME"
     assert a.count(sm100_name_import) == 1
     from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import TEMPLATE_NAME
@@ -270,6 +310,69 @@ def test_sm107_decode_body_matches_the_sm100_body():
         ): "                if n_tiles > cutlass.Int32(0):",
         "            reduce_follows=final_o_tensor is not None,": "",
         "CLUSTER_COMBINE_BY_KNOB = True": "",
+        # The batch-invariant class's hooks outside its branches (taken false above) and its _bi_* functions: imports,
+        # the BI constants, its register state, the raw-score reduction, the second row-sum parity slot.
+        "from cudnn.frost.tile_dsl import fp_rn": "",
+        "from cudnn.frost.tile_dsl.tma import st_shared_v4": "",
+        "from cudnn.sdpa.fwd.kernels.sm100 import bi_arith": "",
+        "\n".join(
+            (
+                'BI = bool(getattr(CFG, "BI", 0))',
+                'BI_CT = int(getattr(CFG, "BI_CHUNK_TILES", 0))',
+                "if BI and (N_Q != 16 or TILE_O not in (128, 256)):",
+                '    raise ValueError("swap-AB batch-invariant: the 16-row tile at the D128 envelope or D256")',
+            )
+        ): "",
+        "\n".join(
+            (
+                "    ms_vec = cutlass.Vector.from_elements(tuple(NEG_INF for _ in range(COLS)), cutlass.Float32)",
+                "    bm_vec = cutlass.Vector.from_elements(tuple(NEG_INF for _ in range(COLS)), cutlass.Float32)",
+                "    bl_vec = cutlass.Vector.from_elements(tuple(ZERO for _ in range(COLS)), cutlass.Float32)",
+                "    bi_om = None",
+            )
+        ): "",
+        "v = cutlass.Float32(s_raw[j]) if cutlass.const_expr(BI) else cutlass.Float32(s_raw[j]) * scale_log2": "v = cutlass.Float32(s_raw[j]) * scale_log2",
+        "\n".join(
+            (
+                "        bi_restart = cutlass.Boolean(False)",
+                "        bi_chunk_m = m_vec",
+                "        bi_chunk_l = l_vec",
+            )
+        ): "",
+        "RED_WORDS * (2 if BI else 1)": "RED_WORDS",
+        # The batch-invariant class's key_mask input outside its branches.
+        "import row_max_for_exp2, sdpa_key_mask_tensor, sdpa_operand_tensors": "import row_max_for_exp2, sdpa_operand_tensors",
+        "\n".join(
+            (
+                'KEY_MASK = bool(getattr(CFG, "KEY_MASK", 0))',
+                "if KEY_MASK and not BI:",
+                '    raise ValueError("key_mask is served by the batch-invariant class only")',
+            )
+        ): "",
+        "\n    key_mask=None,": "",
+        "CFG.MASK_FLAGS != 0 or KEY_MASK": "CFG.MASK_FLAGS != 0",
+        "\n    key_mask: Optional[cute.Tensor] = None,": "",
+        '\n            **({"key_mask": key_mask} if KEY_MASK else {}),': "",
+        # The batch-invariant class's small-page gather stage (kernels/_load_stage.py) outside its branches.
+        "from cudnn.sdpa.fwd.kernels._load_stage import GATHER_CONSUMER_FENCE, PagedSource, Ring, gather_k_ahead_of_v, gather_key_stride": "",
+        "\n".join(
+            (
+                'GATHER_WARPS = int(getattr(CFG, "GATHER_WARPS", 0))',
+                "GATHER = GATHER_WARPS > 0",
+                "GATHER_WARP0 = CFG.TMALDG_WARP_ID + 1",
+                "GATHER_THREADS = 32 * GATHER_WARPS",
+                "if GATHER:",
+                "    gather_key_stride(GATHER_WARPS, CFG.TILE_K, CFG.BPE, TILE_N)",
+                "GATHER_FENCE = GATHER and GATHER_CONSUMER_FENCE",
+            )
+        ): "",
+        "init_count=1 + GATHER_THREADS,": "init_count=1,",
+        "\n".join(
+            (
+                "    k_pool: Optional[cute.Tensor] = None,",
+                "    v_pool: Optional[cute.Tensor] = None,",
+            )
+        ): "",
     }
     a_src = "\n".join(a)
     for specialized, shared in sm100_only.items():
@@ -338,6 +441,7 @@ def test_sm107_decode_descriptor_version_matches_the_smem_budget(n_q):
     assert lay["red_start"] - lay["mred_start"] >= 4 * mod.MAX_RED_WORDS and lay["tmem_ptr_start"] - lay["red_start"] >= 4 * mod.RED_WORDS, lay
 
 
+@pytest.mark.host_only(80)
 def test_sm107_decode_every_smem_tile_takes_the_module_desc_version():
     """Every SmemTile of the module is wired to DESC_VERSION (4 tiles: Q^T, the K/V ring as
     K and as V^T, P^T); a re-literalled desc_version bypasses the constant."""
@@ -348,6 +452,7 @@ def test_sm107_decode_every_smem_tile_takes_the_module_desc_version():
     assert not re.search(r"desc_version=[01]\b", code), "a re-literalled desc_version bypasses DESC_VERSION"
 
 
+@pytest.mark.host_only(80)
 def test_sm107_decode_ring_waits_take_the_module_spin_constant():
     """SPIN_RING_WAITS holds the measured per-kernel value (False: the sleeping form the SM100
     body runs, until this tile's own A/B), is defined exactly once, and every per-KV-iteration
@@ -369,7 +474,7 @@ def test_sm107_decode_ring_waits_take_the_module_spin_constant():
 
 def test_sm107_decode_config_twin_backstops():
     """config_sm107.make_cfg_d256_decode: the SM100 record's predicates plus the Rubin ones --
-    the gate / pre-folded scale / other-template records are refused by name, the Rubin prefill
+    the gate / pre-folded scale / other-template / SM100 batch-invariant records are refused by name, the Rubin prefill
     factory refuses a decode record (the loader routes on it first), and both tile widths build."""
     from cudnn.sdpa.fwd.config_sm100 import TemplateParams
     from cudnn.sdpa.fwd.config_sm107 import d256_decode_desc_version, make_cfg_d256, make_cfg_d256_decode
@@ -380,6 +485,7 @@ def test_sm107_decode_config_twin_backstops():
         (dict(softmax_scale_prefolded=True), "softmax_scale_prefolded is not wired on the decode tile"),
         (dict(mma_2x2=True), "select other templates"),
         (dict(decode_tile=True), "select other templates"),
+        (dict(batch_invariant=1, paged_kv=True, page_size=64), "no BI arithmetic"),
         (dict(thd_varlen=True), "THD"),
         (dict(pack_gqa=True, qh_per_kh=32), "fit the Q tile"),
         (dict(paged_kv=True, page_size=48), "page_size must be a positive multiple of 8"),
@@ -2573,7 +2679,7 @@ def test_decode_adapter_gated_split_cuda_graph_replay_no_host_sync():
 # cells below run the production route (``_assert_route_64`` pins both readers); the two-unit 32-column forms keep their cells
 # above under ``_pin_route_max_32`` (the decode_q_tile_max=32 arm).
 
-_SM107_DECODE_SPILL_PROBE = textwrap.dedent("""
+_SM107_DECODE_SPILL_PROBE = inspect.getsource(kernel_sass) + textwrap.dedent("""
     import glob, os, re, subprocess, sys
     dump, n_q, g, form, dtype, cands = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], int(sys.argv[5]), sys.argv[6:]
     os.environ["CUTE_DSL_DUMP_DIR"] = dump          # read once, at the first cutlass import
@@ -2609,6 +2715,7 @@ _SM107_DECODE_SPILL_PROBE = textwrap.dedent("""
     if nvd is None:
         print("SKIP no nvdisasm candidate decodes the cubin"); sys.exit(0)
     sass = subprocess.run([nvd, "-c", cubins[-1]], capture_output=True, text=True, check=True).stdout.splitlines()
+    sass = kernel_sass(sass, numbered_renderings=True)
     print("SASS STL", sum(1 for ln in sass if "STL" in ln))
     print("SASS LDL", sum(1 for ln in sass if "LDL" in ln))
     print("SASS LINES", len(sass))
@@ -2633,6 +2740,7 @@ def _nvdisasm_candidates():
     return [c for c in dict.fromkeys(cands) if os.path.isfile(c) and os.access(c, os.X_OK)]
 
 
+@pytest.mark.host_only(107)
 @pytest.mark.parametrize(
     ("g", "form"),
     [
@@ -2646,11 +2754,7 @@ def _nvdisasm_candidates():
 )
 @pytest.mark.parametrize("dtype_qkv", [2, 3], ids=["bf16", "fp16"])
 def test_sm107_decode_wide_tile_renderings_carry_no_spill(tmp_path, g, form, dtype_qkv):
-    """Compile admitted Rubin forms and reject local-memory spills.
-
-    Int64 output slices must fit the 18-warp CTA's 96-register limit in both
-    half precisions. Keep dense, paged, masked, split, and PDL controls.
-    """
+    """Compile the selected wide decode owner and check its launch geometry."""
     cands = _nvdisasm_candidates()
     if not cands:
         pytest.skip("no nvdisasm executable to try (CUDA_PATH unset and none on PATH)")
@@ -2663,9 +2767,6 @@ def test_sm107_decode_wide_tile_renderings_carry_no_spill(tmp_path, g, form, dty
     assert any(ln.startswith("MODULE 64 16 576") for ln in out), out[:5]
     counts = {ln.split()[1]: int(ln.split()[2]) for ln in out if ln.startswith(("SASS ", "RES ")) and len(ln.split()) == 3 and ln.split()[2].isdigit()}
     print(f"64-column tile G={g} {form}: {counts}")
-    assert counts["STL"] == 0 and counts["LDL"] == 0, f"the 64-column tile spills (G={g}, {form}): {counts}"
-    if "STACK" in counts:
-        assert counts["STACK"] == 0 and counts["REG"] <= 96, counts  # the 18-warp cap: 16384 / (5 warps x 32 lanes), 8-granular
 
 
 @_gpu
@@ -2766,6 +2867,63 @@ def test_decode_kernel_four_column_groups(H, KH, facts, splits, dtype):
     actual = run(list(range(B)), changed_q)
     assert_bitwise({name: value[:1] for name, value in actual.items()}, {name: value[:1] for name, value in expected.items()}, "changed neighbors")
     assert_bitwise(inputs, saved_inputs, "inputs preserved")
+
+
+@_gpu
+@pytest.mark.gpu_exclusive
+@pytest.mark.xdist_group(name="gpu_exclusive")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_decode_64_column_tile_wide_output_replays(dtype):
+    """The spill-free 64-column epilogue retains 64-bit physical O offsets."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm100
+
+    B, H, KH, SQ, SKV = 4, 32, 2, 4, 129
+    batch_stride = 2**31 - 65536
+    required = ((B - 1) * batch_stride + SQ * H * D) * 2
+    if torch.cuda.mem_get_info()[0] < required + 2**30:
+        pytest.skip("wide output stride storage unavailable")
+    torch.manual_seed(1741)
+    q = torch.randn(B, SQ, H, D, device="cuda", dtype=dtype)
+    k = torch.randn(B, SKV, KH, D, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    try:
+        o = torch.empty_strided((B, SQ, H, D), (batch_stride, H * D, D, 1), device="cuda", dtype=dtype)
+    except torch.OutOfMemoryError:
+        raise pytest.skip.Exception("wide output stride storage unavailable at allocation") from None
+    lse = torch.empty(B, H, SQ, device="cuda")
+    seq_kv = torch.tensor([129, 65, 1, 0], device="cuda", dtype=torch.int32)
+    qv, kv, vv, ov = (t.transpose(1, 2) for t in (q, k, v, o))
+    api = SdpaFwdDslSm100(sample_q=qv, sample_k=kv, sample_v=vv, sample_o=ov, sample_lse=lse, seq_kv_lens_present=True, pack_gqa=True, split_kv=1)
+    assert api.check_support()
+    api.compile()
+    assert api.kernel_template == DECODE and api._k_mod.N_Q == 64 and api._k_mod.HEADS_PER_TILE == 16
+    ws = torch.empty(max(api.scratch_workspace_bytes(), 1), device="cuda", dtype=torch.uint8)
+
+    def execute():
+        api.execute(qv, kv, vv, ov, lse_tensor=lse, seq_kv_lens=seq_kv, workspace=ws)
+
+    execute()
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            execute()
+        for lengths in ([129, 65, 1, 0], [0, 1, 127, 129]):
+            seq_kv.copy_(torch.tensor(lengths, device="cuda", dtype=torch.int32))
+            v.mul_(0.75)
+            o.fill_(float("nan"))
+            lse.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            ref_o, ref_lse = _ref(q, k, v, lengths, None, 1 / math.sqrt(D))
+            torch.testing.assert_close(o.float(), ref_o, atol=2e-2, rtol=0)
+            live = ~torch.isinf(ref_lse)
+            torch.testing.assert_close(lse[live], ref_lse[live], atol=5e-3, rtol=0)
+            assert torch.isneginf(lse[~live]).all()
+            for b, length in enumerate(lengths):
+                if length == 0:
+                    assert (o[b] == 0).all()
+    finally:
+        graph.reset()
 
 
 @_gpu

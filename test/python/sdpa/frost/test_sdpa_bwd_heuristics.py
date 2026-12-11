@@ -5,6 +5,7 @@
 row lists exactly one entry, and the entry spells the tiles the lowering would
 pick when handed no knobs -- so a recorded (engine_id, knobs) pins the kernel."""
 
+import dataclasses
 import pytest
 
 import cudnn
@@ -40,8 +41,10 @@ _OFFERED = {
     "sdpa_bwd_sm100_mxfp8": 20603,
     "sdpa_bwd_sm107": 20604,  # retained record; delegated to the fixed native owner
     "sdpa_bwd_sm107_d256_f16_4x1": 20632,
+    "sdpa_bwd_sm100_d192_fp8": 20613,
     "sdpa_bwd_sm107_fp8": 20605,
     "sdpa_bwd_sm107_mxfp8": 20606,
+    "sdpa_bwd_sm107_d192": 20610,
     "sdpa_bwd_sm100_d256": 20607,
     "sdpa_bwd_sm107_d512": 20608,
     "sdpa_bwd_sm100_d128": 20609,
@@ -59,6 +62,10 @@ _OFFERED = {
     "sdpa_bwd_sm100_d256_mxfp8": 20625,
     "sdpa_bwd_sm89": 20635,
     "sdpa_bwd_sm89_f16_d64": 20636,
+    "sdpa_bwd_d512_fp8": 20614,
+    "sdpa_bwd_d512_mxfp8": 20615,
+    "sdpa_bwd_sm120_fp8": 20616,
+    "sdpa_bwd_sm120_mxfp8": 20617,
 }
 
 
@@ -142,8 +149,8 @@ def test_sm107_half_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
 def test_sm100_d256_row_lists_one_knobless_entry_on_the_sm100_line(monkeypatch, cc, listed):
     """The SM100 d256 bf16 / fp16 backward row (slot 7 -> 20607, the 2x2-datapath body) lists one knob-less entry on the
     SM100 line (cc 10.0-10.6: the row's ``sm_hi = 106`` admits every pre-Rubin Blackwell datacenter cc, like the MXFP8
-    row) for the causal GQA graph too, and nowhere else (the other lines list their own rows); on the SM100 line it never
-    lists for d != 256 or for a decode-shaped graph."""
+    row) for the causal GQA graph too, and nowhere else (the other lines list their own rows); on the SM100 line it lists
+    last for a head pair of its envelope (d = 128 below), and never for d = 512 or for a decode-shaped graph."""
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
     assert any(s.name == "sdpa_bwd_sm100_d256" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm100_d256 is not registered"
     facts = _facts(d_qk=256, d_v=256, h_kv=2, dtype=cudnn.data_type.BFLOAT16, causal=True, device_cc=cc)
@@ -154,7 +161,7 @@ def test_sm100_d256_row_lists_one_knobless_entry_on_the_sm100_line(monkeypatch, 
         assert [p.engine_id for p in plans] == [20607]
         assert 20607 not in [p.engine_id for p in recommend("A", _facts(d_qk=512, d_v=512, device_cc=cc), _OFFERED)]
         expected = [20630, 20628, 20629] if cc in ((10, 0), (10, 3)) else [20628]
-        assert [p.engine_id for p in recommend("A", _facts(d_qk=128, d_v=128, device_cc=cc), _OFFERED)] == expected
+        assert [p.engine_id for p in recommend("A", _facts(d_qk=128, d_v=128, device_cc=cc), _OFFERED)] == expected + [20607]
         assert recommend("A", _facts(d_qk=256, d_v=256, s_q=1, device_cc=cc), _OFFERED) == []
 
 
@@ -173,20 +180,23 @@ def test_sm100_d256_row_lists_ahead_of_the_d192_half_row_on_dense_graphs(monkeyp
 
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (10, 6), (10, 7), (11, 0)], ids=["cc10.0", "cc10.3", "cc10.6", "cc10.7", "cc11.0"])
 def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
-    """Dense MHA offers recompute explicitly; grouped and THD retain the accumulation row."""
-    from cudnn.sdpa.bwd.d128_contract import ACCUMULATION_CCS
+    """Dense MHA offers recompute explicitly; grouped and THD retain the accumulation row. The D256 row's head-pair
+    envelope lists after them on its own line (cc 10.0-10.6 and Thor), and alone for a grouped FP16 graph."""
+    from cudnn.sdpa.bwd.d128_contract import ACCUMULATION_CCS, PAIR_CCS
 
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
     facts = _facts(device_cc=cc)
     expected = [(20630, None), (20628, None)] if cc in ACCUMULATION_CCS else [(20628, None)]
-    if cc in ((10, 0), (10, 3)):
+    if cc in PAIR_CCS:
         expected.append((20629, None))
-    assert [(p.engine_id, p.knobs) for p in recommend("A", facts, _OFFERED)] == expected
+    envelope = [(20607, None)] if cc != (10, 7) else []
+    assert [(p.engine_id, p.knobs) for p in recommend("A", facts, _OFFERED)] == expected + envelope
     grouped = recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.BFLOAT16), _OFFERED)
     two_cta = [(20631, None)] if cc != (11, 0) else []  # the two-CTA accumulation row keeps its named parts (no Thor)
-    assert [(p.engine_id, p.knobs) for p in grouped] == ([(20630, None)] + two_cta if cc in ACCUMULATION_CCS else [])
+    assert [(p.engine_id, p.knobs) for p in grouped] == ([(20630, None)] + two_cta if cc in ACCUMULATION_CCS else []) + envelope
     assert ((10, 7) in ACCUMULATION_CCS) and ((10, 6) not in ACCUMULATION_CCS)  # the admitted parts are named, the envelope's hypothetical ccs are not
-    assert recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.HALF), _OFFERED) == []
+    half_grouped = recommend("A", _facts(device_cc=cc, h_kv=2, dtype=cudnn.data_type.HALF), _OFFERED)
+    assert [(p.engine_id, p.knobs) for p in half_grouped] == envelope
 
 
 @pytest.mark.parametrize(
@@ -199,8 +209,8 @@ def test_sm100_d128_dense_owners_keep_default_order(monkeypatch, cc):
         ((10, 0), 512, [20626, 20627]),
         ((10, 3), 512, [20626, 20627]),
         ((10, 7), 256, [20632]),
-        ((10, 7), 128, [20630, 20628]),  # accumulation default, followed by explicit recompute; never the d512 row
-        ((11, 0), 128, [20630, 20628]),  # Thor: the SM100 d128 rows (sm_extra), the cc 10.7 order
+        ((10, 7), 128, [20630, 20628, 20629]),  # accumulation default, explicit recompute, then the pair; never the d512 row
+        ((11, 0), 128, [20630, 20628, 20607]),  # Thor: the SM100 d128 rows (sm_extra), the cc 10.7 order, then the D256 row's envelope
         ((12, 0), 512, [20621]),  # SM120's two-subgroup body
     ],
     ids=["sm107-d512", "sm110-d512", "sm107-d264", "sm107-d504", "sm100-d512", "sm103-d512", "sm107-d256", "sm107-d128", "sm110-d128", "sm120-d512"],
@@ -209,7 +219,7 @@ def test_sm107_d512_row_lists_one_knobless_entry_on_the_rubin_line(monkeypatch, 
     """The cc 10.7 d512 bf16 / fp16 backward row (slot 8 -> 20608) is fixed-geometry: on the Rubin line (cc 10.7-11.x) a
     d in (256, 512] graph lists exactly one entry with NO knobs (``{}`` is the complete record); the SM100 line keeps its
     explicit d512 owners (20626 then 20627); d = 256 on the Rubin line stays the d256 row's (20632: the envelope floor is exclusive at 256);
-    d = 128 on cc 10.7 lists accumulation then explicit recompute; past that range (cc 11.0) neither is listed,
+    d = 128 on cc 10.7 lists accumulation, explicit recompute and the pair; past that range (cc 11.0) neither is listed,
     on SM120 the native wide row lists its 16x16 tile pair."""
     monkeypatch.setattr(bwd_engines, "cutedsl_state", lambda: (True, ("nvidia-cutlass-dsl", "4.8.0")))
     assert any(s.name == "sdpa_bwd_sm107_d512" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm107_d512 is not registered"
@@ -221,10 +231,10 @@ def test_sm107_d512_row_lists_one_knobless_entry_on_the_rubin_line(monkeypatch, 
     assert all(p.mode is None and p.cpp_index is None for p in plans)
 
 
-@pytest.mark.parametrize("cc, want", [((10, 7), [20605]), ((10, 0), []), ((12, 0), [])], ids=["sm107", "sm100", "sm120"])
-def test_sm107_fp8_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
+@pytest.mark.parametrize("cc, want", [((10, 7), [20605]), ((10, 0), [20614]), ((10, 3), [20614]), ((12, 0), [20616])], ids=["sm107", "sm100", "sm103", "sm120"])
+def test_d256_fp8_architecture_owner(cc, want):
     """The per-tensor FP8 d256 backward row (slot 5 -> 20605): one knob-less entry for an E4M3 ``sdpa_fp8_backward``
-    graph with FP8 gradients on Rubin; no python row serves that graph off the Rubin line."""
+    graph with FP8 gradients on Rubin; SM100/103 use 20614 and SM120 uses 20616."""
     assert any(s.name == "sdpa_bwd_sm107_fp8" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm107_fp8 is not registered (plan s7)"
     facts = _facts(d_qk=256, d_v=256, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.FP8_E4M3, is_fp8=True, causal=True, device_cc=cc)
     plans = recommend("A", facts, _OFFERED)
@@ -233,13 +243,13 @@ def test_sm107_fp8_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
 
 @pytest.mark.parametrize(
     "cc, want",
-    [((10, 7), [20606]), ((11, 0), []), ((10, 0), [20625]), ((10, 3), [20625]), ((12, 0), [])],
+    [((10, 7), [20606]), ((11, 0), []), ((10, 0), [20625]), ((10, 3), [20625]), ((12, 0), [20617])],
     ids=["sm107", "sm110", "sm100", "sm103", "sm120"],
 )
 def test_sm107_mxfp8_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
     """The block-scale MXFP8 d256 backward row (slot 6 -> 20606): one knob-less entry for an E4M3 ``sdpa_mxfp8_backward`` graph
     with bf16 gradients on the Rubin line (the sm107 rows have no tile axis, unlike the SM100 MXFP8 row's single-point domain);
-    on the SM100 line only that line's own D256 chain (20625, the 20603 row's body) lists; nothing on SM120."""
+    on the SM100 line only that line's own D256 chain (20625, the 20603 row's body) lists; on SM120 only its own MXFP8 row (20617)."""
     assert any(s.name == "sdpa_bwd_sm107_mxfp8" for s in bwd_engines.ENGINE_SPECS), "sdpa_bwd_sm107_mxfp8 is not registered"
     facts = _facts(d_qk=256, d_v=256, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.BFLOAT16, is_mxfp8=True, causal=True, device_cc=cc)
     plans = recommend("A", facts, _OFFERED)
@@ -247,87 +257,72 @@ def test_sm107_mxfp8_row_lists_one_knobless_entry_on_the_rubin_line(cc, want):
     assert all(p.knobs is None for p in plans if p.engine_id == 20606), "the Rubin MXFP8 row has no tile axis: {} is the complete record"
 
 
-def test_sm100_d128_leads_the_backend_only_on_unwindowed_d128_thd(monkeypatch):
-    """The default d128 backward row ranks ahead of the backend for d128 THD without a window and behind it elsewhere;
-    the FROST opt-in keeps it first everywhere (cudnn.sdpa.bwd.heuristics._leads)."""
-    from cudnn.engines.base import PlanConfig
-    from cudnn.engines.heuristics import is_backend_block
+@pytest.mark.parametrize("cc", [(10, 0), (10, 7)], ids=["sm100", "sm107"])
+def test_d192_fp8_pair_is_the_first_trailing_fallback(monkeypatch, cc):
+    """FP8 D192/V128 backward keeps the backend first; behind it the shared pair (20613) precedes cc 10.7's native body (20605)."""
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa.bwd import heuristics
+
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd").offered_ids()
+    facts = _facts(
+        device_cc=cc, d_qk=192, d_v=128, h_q=8, h_kv=8, s_q=4096, s_kv=4096, dtype=cudnn.data_type.FP8_E4M3, dtype_o=cudnn.data_type.FP8_E4M3, is_fp8=True
+    )
+    tags = ["backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else p.engine_id for p in heuristics.propose("A", facts, offered)]
+    assert tags[:3] == ["backend", "last_resort", 20613], tags
+    if cc == (10, 7):
+        assert 20605 in tags[3:], tags
+
+
+@pytest.mark.parametrize("dt", ["fp8", "mxfp8"])
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3)])
+def test_sm100_quantized_bodies_are_offered_by_default_and_bounded_outside_their_box(monkeypatch, dt, cc):
+    """The SM100 / SM103 FP8 and MXFP8 bodies are offered by default. Each graph is either led by a body or ranked behind the
+    backend and LAST_RESORT, never between them; graphs outside the measured box (unequal lengths, unmeasured gradient
+    dtypes, D192, deterministic per-tensor FP8, the FP8 D128 pair on cc 10.7) trail; the FROST opt-in keeps a body first everywhere. Which in-box classes lead is a measured verdict
+    (studies sm100_fp8_bwd_default_20261201 and, for S off the 128-key tile, sm100_fp8_bwd_offtile_20261201) and is not asserted here."""
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
     from cudnn.engines.manifest import MANIFEST
     from cudnn.sdpa.bwd import heuristics
 
     family = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd")
-    assert not family.slots["sdpa_bwd_sm100_d128"].opt_in
-    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
-    eid = _OFFERED["sdpa_bwd_sm100_d128_accumulation"]
-    monkeypatch.setattr(heuristics, "recommend", lambda kind, facts, offered: [PlanConfig(eid, None)])
+    bodies = ("sdpa_bwd_sm100_d128_fp8_pair", "sdpa_bwd_sm100_d128_fp8_accumulation", "sdpa_bwd_sm100_mxfp8_pair")
+    assert not any(family.slots[n].opt_in for n in bodies)
+    fp8 = dt == "fp8"
+    base = dict(device_cc=cc, h_q=8, h_kv=8, s_q=4096, s_kv=4096, dtype=cudnn.data_type.FP8_E4M3, is_fp8=fp8, is_mxfp8=not fp8)
+    base["dtype_o"] = cudnn.data_type.FP8_E4M3 if fp8 else cudnn.data_type.BFLOAT16
+    tag = lambda p: "backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else "frost"
 
     def order(**over):
-        plans = heuristics.propose("A", _facts(**{"device_cc": (10, 0), **over}), _OFFERED)
-        return ["backend" if is_backend_block(p) else "frost" for p in plans]
-
-    assert order(thd=True) == ["frost"]
-    assert order() == ["backend", "frost"]  # dense d128: parity
-    assert order(thd=True, window_left=1024) == ["backend", "frost"]  # a window loses ~2x
-    assert order(thd=True, d_qk=64, d_v=64) == ["backend", "frost"]
-    assert order(thd=True, device_cc=(10, 3)) == ["frost"]  # cc 10.3 runs the cc 10.0 rule (the sm103 precedent)
-    # cc 10.7 (Rubin, measured 2026-11-03): the backend serves no d128 THD backward plan there, so the row leads its box as on cc 10.0;
-    # dense d128 read parity (+1.6 % at 16K, noise at 8K) and trails (heuristics.D128_LEAD_CCS)
-    assert order(thd=True, device_cc=(10, 7)) == ["frost"]
-    assert order(device_cc=(10, 7)) == ["backend", "frost"]
-    assert order(thd=True, device_cc=(10, 7), window_left=1024) == ["backend", "frost"]
-    monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
-    assert order() == ["frost"]
-
-
-def test_sm100_d256_leads_the_backend_only_inside_its_measured_box(monkeypatch):
-    """The default d256 backward row ranks ahead of the backend for d256 on cc 10.0 and behind it for D192x128, other parts,
-    unmeasured features and mask-free ragged THD past S_q 4096; on cc 10.3 the placement table decides bf16 THD graphs. The
-    FROST opt-in keeps it first everywhere."""
-    from cudnn.engines.base import PlanConfig
-    from cudnn.engines.heuristics import is_backend_block
-    from cudnn.engines.manifest import MANIFEST
-    from cudnn.sdpa.bwd import heuristics
-
-    family = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd")
-    assert not family.slots["sdpa_bwd_sm100_d256"].opt_in
-    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
-    eid = _OFFERED["sdpa_bwd_sm100_d256"]
-    monkeypatch.setattr(heuristics, "recommend", lambda kind, facts, offered: [PlanConfig(eid, None)])
-
-    def order(**over):
-        base = dict(device_cc=(10, 0), d_qk=256, d_v=256, dtype=cudnn.data_type.BFLOAT16, b=8, h_q=16, h_kv=2, s_q=4096, s_kv=4096)
         plans = heuristics.propose("A", _facts(**{**base, **over}), _OFFERED)
-        return ["backend" if is_backend_block(p) else "frost" for p in plans]
+        assert [p.engine_id for p in plans if tag(p) == "frost"], ("no quantized body admits the graph", over)
+        return [tag(p) for p in plans]
 
-    lead, trail = ["frost"], ["backend", "frost"]
-    assert order() == lead
-    assert order(causal=False) == lead
-    assert order(thd=True, causal=False, max_total_seq_len_q=8 * 4096) == lead  # full-length THD
-    assert order(thd=True, causal=False, b=32, s_q=1024, s_kv=1024, max_total_seq_len_q=24 * 1024) == lead  # short ragged
-    assert order(thd=True, causal=False, max_total_seq_len_q=6 * 4096) == trail  # mask-free ragged past 4096
-    assert order(thd=True, max_total_seq_len_q=6 * 4096) == lead  # causal ragged
-    assert order(d_qk=192, d_v=128, h_kv=16) == trail
-    assert order(device_cc=(10, 3)) == trail  # dense on cc 10.3: no table entry, and the box is cc 10.0's
-    for unmeasured in (dict(deterministic=True), dict(has_bias=True), dict(has_dropout=True), dict(window_left=1024), dict(has_sink=True)):
-        assert order(**unmeasured) == trail, unmeasured
-    # cc 10.3 bf16 THD on the 128-key tile: the placement table's own entries (study sm103_d256_bwd_v2_20261031) decide
-    thd103 = dict(device_cc=(10, 3), thd=True, max_total_seq_len_q=8 * 4096)
-    assert order(**thd103) == lead
-    assert order(device_cc=(10, 3), thd=True, causal=False, b=1, h_q=16, h_kv=16, s_q=1024, s_kv=1024, max_total_seq_len_q=1024) == lead
-    assert order(device_cc=(10, 3), thd=True, causal=False, b=1, h_q=8, h_kv=8, s_q=256, s_kv=256, max_total_seq_len_q=256) == trail
-    for unmeasured in (dict(deterministic=True), dict(has_bias=True), dict(window_left=1024), dict(dtype=cudnn.data_type.HALF)):
-        assert order(**thd103, **unmeasured) == trail, unmeasured
-    # off the 128-key tile: the twin entries (study sm103_d256_bwd_thd_offtile_20261031)
-    assert order(device_cc=(10, 3), thd=True, s_q=4000, s_kv=4000, max_total_seq_len_q=8 * 4000) == lead
-    assert order(device_cc=(10, 3), thd=True, causal=False, b=1, h_q=16, h_kv=16, s_q=3000, s_kv=3000, max_total_seq_len_q=3000) == lead
-    assert order(device_cc=(10, 3), thd=True, causal=False, b=1, h_q=8, h_kv=8, s_q=1000, s_kv=1000, max_total_seq_len_q=1000) == trail
-    assert order(device_cc=(10, 3), s_q=4000, s_kv=4000) == trail  # dense off the tile: no entry
+    lead, trail = ["frost"], ["backend", "last_resort", "frost"]
+    in_box = (dict(h_kv=1), dict(), dict(h_kv=1, causal=False), dict(d_qk=64, d_v=64, window_left=127))
+    off_tile = dict(s_q=4000, s_kv=4000)
+    in_box += (off_tile, dict(h_kv=1, causal=False, **off_tile), dict(d_qk=64, d_v=64, window_left=127, **off_tile))
+    if not fp8:  # deterministic D64 has an MXFP8 body only
+        in_box += (dict(d_qk=64, d_v=64, h_kv=1, window_left=127, deterministic=True),)
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    for over in in_box:
+        assert order(**over) in (lead, trail), over
+    wrong_dtype_o = cudnn.data_type.BFLOAT16 if fp8 else cudnn.data_type.HALF
+    outside = [dict(h_kv=1, s_kv=512), dict(s_q=4000, s_kv=3968), dict(h_kv=1, dtype_o=wrong_dtype_o), dict(d_qk=192, d_v=128, h_kv=1)]
+    if fp8:  # deterministic per-tensor FP8 was not in the study
+        outside += [dict(device_cc=(10, 7), h_kv=1), dict(h_kv=1, deterministic=True)]
+    for over in outside:
+        if over.get("d_qk") == 192 and fp8:
+            continue  # no FP8 D192 body admits GQA; test_d192_fp8_pair_is_the_first_trailing_fallback orders the MHA graph
+        assert order(**over) == trail, over
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
-    assert order(d_qk=192, d_v=128, h_kv=16) == lead
+    for over in in_box:
+        assert order(**over) == lead, over
 
 
 def test_trail_only_rows_rank_behind_the_backend(monkeypatch):
-    """The default 16-bit rows with no measured lead shard sit after the LAST_RESORT marker: behind every requested mode's
+    """The default rows with no measured lead shard sit after the LAST_RESORT marker: behind every requested mode's
     backend block (a correctness fallback for graphs the backend declines); the FROST opt-in keeps them first."""
     from cudnn.engines.base import PlanConfig
     from cudnn.engines.heuristics import is_backend_block, is_last_resort
@@ -337,176 +332,19 @@ def test_trail_only_rows_rank_behind_the_backend(monkeypatch):
     tag = lambda p: "backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else "frost"
     family = next(f for f in MANIFEST if f.name == "frost_sdpa_bwd")
     monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+    specs = {s.name: s for s in bwd_engines.ENGINE_SPECS}
     for name in heuristics.TRAIL_ONLY_ROWS:
-        assert not family.slots[name].opt_in, name
-        eid = _OFFERED[name]
-        monkeypatch.setattr(heuristics, "recommend", lambda kind, facts, offered, eid=eid: [PlanConfig(eid, None)])
-        # d256: no study timed these head dims, so no placement_table entry lifts the row
-        assert [tag(p) for p in heuristics.propose("A", _facts(d_qk=256, d_v=256), _OFFERED)] == ["backend", "last_resort", "frost"], name
+        # A delegating row never runs itself: its default-offered explicit owners are what trails.
+        owners = sorted(specs[name].capabilities.delegated) or [name]
+        offered = [n for n in owners if not family.slots[n].opt_in]
+        assert offered, name
+        for owner in offered:
+            eid = _OFFERED[owner]
+            monkeypatch.setattr(heuristics, "recommend", lambda kind, facts, offered, eid=eid: [PlanConfig(eid, None)])
+            # d256: no study timed these head dims, so no placement_table entry lifts the row
+            assert [tag(p) for p in heuristics.propose("A", _facts(d_qk=256, d_v=256), _OFFERED)] == ["backend", "last_resort", "frost"], owner
     monkeypatch.setenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", "1")
     assert [tag(p) for p in heuristics.propose("A", _facts(), _OFFERED)] == ["frost"]
-
-
-def test_measured_lead_lifts_a_trail_only_row_only_inside_its_classes(monkeypatch):
-    """A placement_table entry puts a trail-only row ahead of the backend on the measured part and classes; any other graph
-    keeps the row behind LAST_RESORT."""
-    from cudnn.engines.base import PlanConfig
-    from cudnn.engines.heuristics import is_backend_block, is_last_resort
-    from cudnn.sdpa.bwd import heuristics
-
-    tag = lambda p: "backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else "frost"
-    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
-    eid = _OFFERED["sdpa_bwd_sm120"]
-    monkeypatch.setattr(heuristics, "recommend", lambda kind, facts, offered: [PlanConfig(eid, None)])
-    order = lambda **over: [tag(p) for p in heuristics.propose("A", _facts(**{"device_cc": (12, 1), **over}), _OFFERED)]
-    trails = ["backend", "last_resort", "frost"]
-
-    for dtype in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
-        for d in (64, 128):
-            assert order(dtype=dtype, d_qk=d, d_v=d)[0] == "frost"
-            assert order(dtype=dtype, d_qk=d, d_v=d, causal=False)[0] == "frost"
-            assert order(dtype=dtype, d_qk=d, d_v=d, window_left=256)[0] == "frost"
-            assert order(dtype=dtype, d_qk=d, d_v=d, h_q=32, h_kv=8, s_q=300, s_kv=300)[0] == "frost"
-    assert order(device_cc=(10, 0)) == trails  # another part
-    assert order(d_qk=256, d_v=256) == trails  # head dims no study timed
-    assert order(s_q=4, s_kv=4) == trails  # MTP-shaped
-    assert order(thd=True, max_total_seq_len_q=512) == trails  # packed layout
-    assert order(padded=True) == trails  # runtime lengths
-    assert order(seq_q_trim=True) == trails
-    assert order(causal=False, s_q=512, s_kv=1024)[0] == "frost"  # the GB10 studies are not square-only
-
-
-@pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
-def test_sm89_fixed_d64_leads_only_for_measured_square_class(monkeypatch, dtype):
-    from cudnn.engines.base import PlanConfig
-    from cudnn.engines.heuristics import is_backend_block
-    from cudnn.sdpa import placement_table
-    from cudnn.sdpa.bwd import heuristics
-
-    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
-    fixed = _OFFERED["sdpa_bwd_sm89_f16_d64"]
-    generic = _OFFERED["sdpa_bwd_sm89"]
-    offer = {name: _OFFERED[name] for name in ("sdpa_bwd_sm89_f16_d64", "sdpa_bwd_sm89")}
-    base = dict(d_qk=64, d_v=64, dtype=dtype, causal=False, device_cc=(8, 9))
-
-    def order(**overrides):
-        return heuristics.propose("A", _facts(**{**base, **overrides}), offer)
-
-    short_dtype = "f16" if dtype == cudnn.data_type.HALF else "bf16"
-    study = placement_table.matched_entry("sdpa_bwd_sm89_f16_d64", _facts(**base))
-    assert study.study == f"sm89_bwd_d64_4090_{short_dtype}_20261118"
-    assert placement_table.class_key("sdpa_bwd_sm89_f16_d64", _facts(**base, s_q=192, s_kv=192)) is None
-    for length in (128, 768, 2048):
-        assert order(s_q=length, s_kv=length)[0].engine_id == fixed
-    for overrides in (
-        dict(s_q=128, s_kv=256),
-        dict(s_q=256, s_kv=128),
-        dict(s_q=192, s_kv=192),
-        dict(s_q=2176, s_kv=2176),
-        dict(b=5),
-        dict(h_q=3, h_kv=3),
-        dict(h_q=17, h_kv=17),
-        dict(causal=True),
-        dict(padded=True),
-        dict(deterministic=True),
-        dict(h_kv=4),
-        dict(d_qk=128, d_v=128),
-    ):
-        assert is_backend_block(order(**overrides)[0]), overrides
-
-    # A placement entry for the fixed body must not lift the generic owner.
-    monkeypatch.setattr(heuristics, "recommend", lambda kind, facts, offered: [PlanConfig(generic, None)])
-    assert is_backend_block(order()[0])
-
-
-def test_rtx5090_backward_entries_lift_the_sm120_row_on_cc_12_0(monkeypatch):
-    """cc 12.0 has its own measured dense d64 / d128 classes for the trail-only row, separate from cc 12.1; anything outside them keeps trailing."""
-    from cudnn.engines.base import PlanConfig
-    from cudnn.engines.heuristics import is_backend_block, is_last_resort
-    from cudnn.sdpa import placement_table as pt
-    from cudnn.sdpa.bwd import heuristics
-
-    tag = lambda p: "backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else "frost"
-    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
-    eid = _OFFERED["sdpa_bwd_sm120"]
-    monkeypatch.setattr(heuristics, "recommend", lambda kind, facts, offered: [PlanConfig(eid, None)])
-    facts = lambda **over: _facts(**{"device_cc": (12, 0), **over})
-    order = lambda **over: [tag(p) for p in heuristics.propose("A", facts(**over), _OFFERED)]
-    trails = ["backend", "last_resort", "frost"]
-
-    for dtype, study in ((cudnn.data_type.HALF, "sm120_bwd_f16_20261107"), (cudnn.data_type.BFLOAT16, "sm120_bwd_bf16_20261107")):
-        for d in (64, 128):
-            assert order(dtype=dtype, d_qk=d, d_v=d)[0] == "frost"
-            assert order(dtype=dtype, d_qk=d, d_v=d, causal=False)[0] == "frost"
-            assert order(dtype=dtype, d_qk=d, d_v=d, window_left=256)[0] == "frost"
-            assert order(dtype=dtype, d_qk=d, d_v=d, h_q=32, h_kv=8, s_q=300, s_kv=300)[0] == "frost"
-            assert pt.TABLE[pt.class_key("sdpa_bwd_sm120", facts(dtype=dtype, d_qk=d, d_v=d))].study == study
-            for s_q, s_kv in ((512, 1024), (1024, 512)):  # the key does not see squareness, the guard does
-                assert pt.lookup("sdpa_bwd_sm120", facts(dtype=dtype, d_qk=d, d_v=d, causal=False, s_q=s_q, s_kv=s_kv)) is True
-                assert order(dtype=dtype, d_qk=d, d_v=d, causal=False, s_q=s_q, s_kv=s_kv) == trails
-            assert order(dtype=dtype, d_qk=d, d_v=d, deterministic=True) == trails  # no study timed deterministic reductions
-    assert order(d_qk=256, d_v=256) == trails  # head dims no study timed
-    assert order(s_q=4, s_kv=4) == trails  # MTP-shaped
-    assert order(thd=True, max_total_seq_len_q=512) == trails  # packed layout
-    assert order(padded=True) == trails  # runtime lengths
-    assert order(seq_q_trim=True) == trails
-
-
-def test_a100_backward_window_entries_lift_only_square_sm80_graphs(monkeypatch):
-    """Every cc 8.0 class with a square study entry leads on a square graph and trails on a non-square graph of the same class, which lookup still answers True for."""
-    from cudnn.engines.base import PlanConfig
-    from cudnn.engines.heuristics import is_backend_block, is_last_resort
-    from cudnn.sdpa import placement_table as pt
-    from cudnn.sdpa.bwd import heuristics
-
-    tag = lambda p: "backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else "frost"
-    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
-    eid = _OFFERED["sdpa_bwd_sm80"]
-    monkeypatch.setattr(heuristics, "recommend", lambda kind, facts, offered: [PlanConfig(eid, None)])
-    facts = lambda **over: _facts(**{"device_cc": (8, 0), "window_left": 256, "bottom_right": True, **over})
-    order = lambda **over: [tag(p) for p in heuristics.propose("A", facts(**over), _OFFERED)]
-    trails = ["backend", "last_resort", "frost"]
-    dtypes = {"bf16": cudnn.data_type.BFLOAT16, "f16": cudnn.data_type.HALF}
-
-    entries = [k for k, e in pt.TABLE.items() if e.study.startswith("sm80_bwd_square_")]
-    assert entries
-    for key in entries:
-        dtype, (d, _), group, off_tile = dtypes[key[2]], key[3], key[8], key[9]
-        kv = 4096 + (37 if off_tile else 0)
-        common = dict(dtype=dtype, d_qk=d, d_v=d, h_q=32, h_kv=8 if group == "gqa" else 32)
-        assert pt.class_key("sdpa_bwd_sm80", facts(s_q=kv, s_kv=kv, **common)) == key
-        assert order(s_q=kv, s_kv=kv, **common)[0] == "frost"
-        assert pt.class_key("sdpa_bwd_sm80", facts(s_q=512, s_kv=kv, **common)) == key  # the key does not see squareness ...
-        assert pt.lookup("sdpa_bwd_sm80", facts(s_q=512, s_kv=kv, **common)) is True
-        assert order(s_q=512, s_kv=kv, **common) == trails  # ... and the guard does
-        assert order(s_q=kv, s_kv=kv, padded=True, **common) == trails
-        assert order(s_q=kv, s_kv=kv, window_left=None, **common) == trails
-        assert order(s_q=kv, s_kv=kv, device_cc=(8, 6), **common) == trails
-
-
-@pytest.mark.parametrize("dtype", [cudnn.data_type.HALF, cudnn.data_type.BFLOAT16])
-@pytest.mark.parametrize("d", [64, 128])
-@pytest.mark.parametrize("mask", ["none", "causal", "window"])
-@pytest.mark.parametrize("h_kv", [6, 2])
-def test_sm120_short_square_class_keeps_default_and_long_square_leads(monkeypatch, dtype, d, mask, h_kv):
-    """All 24 off-tile classes distinguish an unqualified first partial tile from qualified long squares."""
-    from cudnn.engines.heuristics import BACKEND
-    from cudnn.sdpa import placement_table as pt
-    from cudnn.sdpa.bwd.heuristics import propose
-
-    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
-    for s in (5, 16, 63, 64, 127, 128, 129, 2037):
-        facts = _facts(dtype=dtype, d_qk=d, d_v=d, h_q=6, h_kv=h_kv, s_q=s, s_kv=s, causal=mask != "none", window_left=3 if mask == "window" else None)
-        key = pt.class_key("sdpa_bwd_sm120", facts)
-        plans = propose("A", facts, {"sdpa_bwd_sm120": 20600, "sdpa_bwd_sm120_f16_fused": 20618})
-        if s < 128:
-            assert key[4] == "prefill_short_square"
-            assert pt.lookup("sdpa_bwd_sm120", facts) is None
-            assert plans[0] is BACKEND
-        else:
-            assert key[4] == "prefill"
-            assert pt.lookup("sdpa_bwd_sm120", facts) is True
-            assert plans[0].engine_id == 20618  # the fused body inherits the row's measured entries
 
 
 @pytest.mark.parametrize("row,cc", [("sdpa_bwd_sm120", (12, 1)), ("sdpa_bwd_sm80", (8, 0)), ("sdpa_fwd_prefill_sm120", (12, 0))])
@@ -522,3 +360,44 @@ def test_sm120_short_square_split_preserves_other_phases(sq, sk, phase):
     from cudnn.sdpa import placement_table as pt
 
     assert pt.class_key("sdpa_bwd_sm120", _facts(s_q=sq, s_kv=sk))[4] == phase
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d, cc", [(128, (10, 0)), (128, (10, 3)), (128, (10, 7)), (256, (10, 0))])
+def test_thd_lead_boxes_on_capacity_shaped_declarations(monkeypatch, d, cc):
+    """A THD graph whose S_q spans the whole declared token total over a bucketed batch (TransformerEngine's backward:
+    B = 32, S_q = token capacity) trails the backend in the d256 lead box and leads in the d128 box (the d128 grids follow
+    the packed totals). The same tokens declared with S_q the longest sequence lead in both, however wide the batch, and so
+    does a single sequence spanning the total. Through propose(), the plan list a framework gets: for d256 the backend comes
+    first from the box's minimum batch on, with the FROST plans still offered behind it, and FROST leads one sequence below
+    it; for d128 FROST leads at B = 32."""
+    from cudnn.engines.heuristics import is_backend_block, is_last_resort
+    from cudnn.sdpa.bwd import heuristics
+    from cudnn.sdpa.bwd.engines import ENGINE_SPECS
+
+    spec = next(s for s in ENGINE_SPECS if s.name == ("sdpa_bwd_sm100_d128" if d == 128 else "sdpa_bwd_sm100_d256"))
+    defers = d == 256
+    cap = 8192
+
+    def leads(b, s_q, total):
+        f = _facts(device_cc=cc, d_qk=d, d_v=d, dtype=cudnn.data_type.BFLOAT16, h_q=16, h_kv=4, b=b, s_q=s_q, s_kv=s_q, thd=True, padded=True)
+        return heuristics._leads(spec, dataclasses.replace(f, max_total_seq_len_q=total, max_total_seq_len_kv=total))
+
+    assert leads(32, cap, cap) != defers  # TransformerEngine's declaration
+    assert leads(8, 1024, 7 * 1024) and leads(48, 1024, 7 * 1024)  # S_q = the longest sequence
+    assert leads(1, cap, cap)  # one sequence spanning the total
+
+    monkeypatch.delenv("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", raising=False)
+
+    def order(b):
+        f = _facts(device_cc=cc, d_qk=d, d_v=d, dtype=cudnn.data_type.BFLOAT16, h_q=16, h_kv=4, b=b, s_q=cap, s_kv=cap, thd=True, padded=True)
+        f = dataclasses.replace(f, max_total_seq_len_q=cap, max_total_seq_len_kv=cap)
+        return ["backend" if is_backend_block(p) else "last_resort" if is_last_resort(p) else "frost" for p in heuristics.propose("A", f, _OFFERED)]
+
+    if not defers:
+        assert order(32)[0] == "frost", order(32)
+        return
+    k = heuristics.SM100_D256_CAPACITY_MIN_B
+    at_k, below = order(k), order(k - 1)
+    assert at_k[0] == "backend" and "frost" in at_k, at_k
+    assert below[0] == "frost", below

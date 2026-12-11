@@ -300,13 +300,13 @@ class Testpygraph:
         """Every op in _STRUCTURED_OPS builds a first-class node: named ports
         (== C++ kwargs), attrs stored verbatim, declared outputs — via both
         keyword and positional-tensor call styles."""
-        from cudnn._pygraph import _STRUCTURED_OPS
+        from cudnn._pygraph import _PYTHON_ONLY_BOOL_ATTRS, _STRUCTURED_OPS
 
         for op, spec in _STRUCTURED_OPS.items():
             for style in ("keyword", "positional"):
                 g = pygraph()
                 tensors = {port: g.tensor(dim=[4, 8], name=f"{port}_in") for port in spec["inputs"]}
-                attrs = {ak: False if ak == "adaptive" else "ATTR_SENTINEL" for ak in spec.get("attrs", ())}
+                attrs = {ak: False if ak in _PYTHON_ONLY_BOOL_ATTRS else "ATTR_SENTINEL" for ak in spec.get("attrs", ())}
                 lists = {lp: [g.tensor(dim=[4, 8], name=f"{lp}{i}_in") for i in range(2)] for lp in spec.get("list_inputs", ())}
                 if style == "keyword":
                     outs = getattr(g, op)(**tensors, **attrs, **lists)
@@ -384,15 +384,29 @@ class Testpygraph:
         K = g.tensor(dim=[2, 8, 128, 64], name="K")
         V = g.tensor(dim=[2, 8, 128, 64], name="V")
 
-        O, stats = g.sdpa(Q, K, V, is_inference=True, use_causal_mask=True, name="attn")
+        O, stats = g.sdpa(Q, K, V, generate_stats=False, use_causal_mask=True, name="attn")
 
         assert len(g.nodes) == 1
         assert g.nodes[0].node_type == NodeType.SDPA
-        assert g.nodes[0].params["is_inference"] is True
+        assert g.nodes[0].params["generate_stats"] is False
         assert g.nodes[0].params["use_causal_mask"] is True
         assert "O" in g.nodes[0].outputs
         assert stats is None  # classic API returns [O, None] in inference mode
         assert O.dim == [2, 8, 128, 64]  # q dims with v's head dim
+
+    @pytest.mark.parametrize("is_inference", [True, False])
+    def test_sdpa_legacy_is_inference(self, is_inference):
+        """The deprecated is_inference keyword still selects whether Stats is produced."""
+        g = pygraph()
+        Q = g.tensor(dim=[2, 8, 128, 64], name="Q")
+        K = g.tensor(dim=[2, 8, 128, 64], name="K")
+        V = g.tensor(dim=[2, 8, 128, 64], name="V")
+
+        O, stats = g.sdpa(Q, K, V, is_inference=is_inference, name="attn")
+
+        assert "O" in g.nodes[0].outputs
+        assert ("Stats" in g.nodes[0].outputs) is not is_inference
+        assert (stats is None) is is_inference
 
     def test_sdpa_training(self):
         """Test SDPA forward training mode (returns stats)."""
@@ -401,10 +415,10 @@ class Testpygraph:
         K = g.tensor(dim=[2, 8, 128, 64], name="K")
         V = g.tensor(dim=[2, 8, 128, 64], name="V")
 
-        O, stats = g.sdpa(Q, K, V, is_inference=False, attn_scale=0.125, name="attn")
+        O, stats = g.sdpa(Q, K, V, generate_stats=True, attn_scale=0.125, name="attn")
 
         assert len(g.nodes) == 1
-        assert g.nodes[0].params["is_inference"] is False
+        assert g.nodes[0].params["generate_stats"] is True
         assert g.nodes[0].params["attn_scale"] == 0.125
         assert "O" in g.nodes[0].outputs
         assert "Stats" in g.nodes[0].outputs
@@ -459,7 +473,7 @@ class TestIntegration:
         K = g.tensor(dim=[2, 8, 128, 64], name="K")
         V = g.tensor(dim=[2, 8, 128, 64], name="V")
 
-        O, _ = g.sdpa(Q, K, V, is_inference=True, use_causal_mask=True, name="attn")
+        O, _ = g.sdpa(Q, K, V, generate_stats=False, use_causal_mask=True, name="attn")
         O.set_output(True)
 
         try:

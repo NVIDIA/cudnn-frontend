@@ -479,13 +479,16 @@ def _spy_template_loads(monkeypatch, *, load=False):
     return loads
 
 
-def _api_at(d, h_q=8, h_kv=8, s=96, b=2, stats=False, **kw):
-    """A dense SM90 adapter at head dims ``d`` (an int for D_QK == D_V, else a pair), optionally with Stats."""
+def _api_at(d, h_q=8, h_kv=8, s=96, b=2, stats=False, bias=None, **kw):
+    """A dense SM90 adapter at head dims ``d`` (an int for D_QK == D_V, else a pair), optionally with Stats and an
+    additive bias (``bias``: None, ``"io"`` for one in the Q/K/V dtype or ``"fp32"``)."""
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
 
     d_qk, d_v = (d, d) if isinstance(d, int) else d
     q, k, v, o = (_bhsd(b, h, s, dim, torch.float16) for h, dim in ((h_q, d_qk), (h_kv, d_qk), (h_kv, d_v), (h_q, d_v)))
     lse = torch.empty(b, h_q, s, dtype=torch.float32, device="cuda") if stats else None
+    if bias is not None:
+        kw["sample_bias"] = torch.zeros(b, h_q, s, s, dtype=torch.float32 if bias == "fp32" else torch.float16, device="cuda")
     return SdpaFwdDslSm90(q, k, v, o, sample_lse=lse, **kw)
 
 
@@ -500,16 +503,20 @@ _FLAVOR_CASES = [
     pytest.param(128, dict(scale_softmax=-0.5), _D128_FILE, id="d128-negative_scale"),
     pytest.param(128, dict(sched_policy=SCHED_LPT_L2), _D128_FILE, id="d128-lpt_l2"),
     pytest.param(128, dict(tile_m=128, tile_n=128), _D128_FILE, id="d128-own_tile"),
+    pytest.param(128, dict(bias="io", is_causal=True), _D128_FILE, id="d128-io_bias"),
+    pytest.param(128, dict(seq_q_lens_present=True, seq_kv_lens_present=True), _D128_FILE, id="d128-lengths"),
     # Vacuous bounds name no feature: a left bound at or beyond S_q + S_kv masks nothing.
     pytest.param(128, dict(is_causal=True, window_size_left=10**6), _D128_FILE, id="d128-vacuous_window"),
     # What D128 does not serve (config_sm90.D128_NOT_SERVED), each staying on D512.
     pytest.param(128, dict(has_sink=True), _D512_FILE, id="d128-sink"),
     pytest.param(128, dict(is_causal=True, window_size_left=16), _D512_FILE, id="d128-swa"),
     pytest.param(128, dict(is_causal=True, window_size_right=8), _D512_FILE, id="d128-right_band"),
-    pytest.param(128, dict(seq_q_lens_present=True, seq_kv_lens_present=True), _D512_FILE, id="d128-lengths"),
     pytest.param(128, dict(b=1, thd=True), _D512_FILE, id="d128-thd"),
+    # THD runs on D128 only on its pinned tile (config_sm90.D128_PINNED_ONLY).
+    pytest.param(128, dict(b=2, thd=True, tile_m=128, tile_n=128), _D128_FILE, id="d128-thd_pinned"),
     pytest.param(128, dict(pack_gqa=True), _D512_FILE, id="d128-pack_gqa"),
     pytest.param(128, dict(split_kv=2), _D512_FILE, id="d128-split"),
+    pytest.param(128, dict(bias="fp32"), _D512_FILE, id="d128-fp32_bias"),
     # A pinned tile names its flavor: the D512 body's 64/64 keeps a (128, 128) declaration on D512.
     pytest.param(128, dict(tile_m=64, tile_n=64), _D512_FILE, id="d128-d512_tile"),
     # Other head dims never take D128.
@@ -535,6 +542,27 @@ def test_sm90_adapter_picks_d128_for_what_it_serves(monkeypatch, d, declared, ex
     assert loads == [expected], loads
 
 
+def test_sm90_batch_invariant_d128_refuses_per_batch_lengths(monkeypatch):
+    """The batch-invariant D128 step does not clear the V tail past kv_len, so both the adapter and the template
+    refuse per-batch lengths on it; the unpinned declaration keeps the 64/64 body, and plain D128 keeps lengths."""
+    import dataclasses
+
+    from cudnn.sdpa.fwd import config_sm90
+
+    _spy_template_loads(monkeypatch)
+    lengths = dict(seq_q_lens_present=True, seq_kv_lens_present=True)
+    with pytest.raises(NotImplementedError, match="serves uniform lengths only"):
+        _api_at(128, batch_invariant=True, tile_m=128, tile_n=128, **lengths).check_support()
+    api = _api_at(128, batch_invariant=True, **lengths)
+    assert api.check_support() and api.flavor == (512, 512)
+    api = _api_at(128, tile_m=128, tile_n=128, **lengths)
+    assert api.check_support() and api.flavor == (128, 128)
+    params = dataclasses.replace(config_sm90.TemplateParams(), head_tile=128, batch_invariant=True, seq_kv_lens_present=True)
+    with pytest.raises(ValueError, match="serves uniform lengths only"):
+        config_sm90.validate_params(params, config_sm90.D128_FLAVOR)
+    config_sm90.validate_params(dataclasses.replace(params, seq_kv_lens_present=False), config_sm90.D128_FLAVOR)
+
+
 def test_sm90_adapter_tile_and_pack_gqa_messages_name_the_chosen_flavor(monkeypatch):
     """A pinned 128/128 tile names the D128 template: on a (128, 128) declaration D128 does not serve it
     is refused with the reason; at head dims D128 does not cover, and with a mixed tile, it meets D512's
@@ -546,6 +574,8 @@ def test_sm90_adapter_tile_and_pack_gqa_messages_name_the_chosen_flavor(monkeypa
         _api_at(128, tile_m=128, tile_n=128, has_sink=True).check_support()
     with pytest.raises(NotImplementedError, match="does not serve split-KV$"):
         _api_at(128, tile_m=128, tile_n=128, split_kv=2).check_support()
+    with pytest.raises(NotImplementedError, match="does not serve an FP32 additive bias$"):
+        _api_at(128, tile_m=128, tile_n=128, bias="fp32").check_support()
     with pytest.raises(NotImplementedError, match="does not support tiles other than 64/64$"):
         _api_at(128, tile_m=128, tile_n=64).check_support()
     with pytest.raises(NotImplementedError, match="SM90 D512 PackGQA requires a head ratio sharing a factor with tile_m=64$"):
@@ -616,7 +646,6 @@ def test_sm90_template_params_are_validated(over, why):
     [
         pytest.param(dict(device_cc=(8, 9)), id="sm89"),
         pytest.param(dict(device_cc=(10, 0)), id="sm100"),
-        pytest.param(dict(has_paged_kv=True, page_size=128, padded=True, thd=True), id="paged-thd"),
     ],
 )
 def test_sm90_row_declines_what_it_never_claimed(declared):

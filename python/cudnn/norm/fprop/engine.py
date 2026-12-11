@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 from cudnn import behavior_note
 from cudnn.engines.base import BaseEngine, CompiledPlan, ExecutionContext, PlanConfig
+from cudnn.frost.device import current_device
 
 if TYPE_CHECKING:
     from cudnn.norm.fprop.engines import EngineSpec
@@ -28,6 +29,7 @@ class _FrostNormPlan(CompiledPlan):
     def __init__(self, name: str, run):
         self._name = name
         self._run = run
+        self._device = current_device()  # built inside the graph's device scope: the plan's GPU
         # The lowering sizes its scratch at build time; 0 means the kernels this
         # graph routes to carve nothing, which is most of them.
         self._ws_bytes = int(getattr(run, "workspace_bytes", 0) or 0)
@@ -42,7 +44,7 @@ class _FrostNormPlan(CompiledPlan):
         # stream, so the handle's stream has to be made current for the whole
         # call -- see on_stream().
         ws = Workspace(getattr(ctx, "workspace", None)) if self._ws_bytes else None
-        with on_stream(getattr(ctx, "stream", None)):
+        with on_stream(getattr(ctx, "stream", None), self._device):
             self._run(variant_pack, ws)
 
 
@@ -118,4 +120,11 @@ def FrostNormFwdEngines(ids) -> List[FrostNormFwdEngine]:
     """
     from .engines import ENGINE_SPECS
 
-    return [FrostNormFwdEngine(spec, ids[spec.name]) for spec in ENGINE_SPECS if spec.name in ids]
+    engines = [FrostNormFwdEngine(spec, ids[spec.name]) for spec in ENGINE_SPECS if spec.name in ids]
+    if "batch_invariant_rmsnorm" in ids:
+        from ..batch_invariant.engine import BatchInvariantRmsNormEngine
+
+        engine = BatchInvariantRmsNormEngine()
+        engine.engine_id = ids[engine.name]
+        engines.append(engine)
+    return engines

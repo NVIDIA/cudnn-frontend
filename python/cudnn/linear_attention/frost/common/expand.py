@@ -14,8 +14,9 @@ from cutlass.cute.runtime import from_dlpack
 from cudnn.frost.device import current_device
 from cudnn.frost.tile_dsl.barrier import wait_on_dependent_grids
 from cudnn.frost.tile_dsl.tma import ld_global_v4, st_global_v4
+from cudnn.frost.pdl import graph_pdl_default
 
-USE_PDL = True
+USE_PDL = graph_pdl_default()
 
 BLOCK = 256
 
@@ -253,3 +254,7 @@ def build_gather_dq(dq_x, dq, num_householder, stream) -> GatherDqRecipe:
     r = GatherDqRecipe(compiled_cache[key], grid_x, dq_heads)
     run_gather_dq(r, dq_x, dq, stream)
     return r
+
+
+pack_bwd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=False)
+gather_dq_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=False)

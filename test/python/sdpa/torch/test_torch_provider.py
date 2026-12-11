@@ -126,6 +126,65 @@ def test_sdpa_dense_parity(B, Hq, Hkv, Sq, Skv, D, dtype, is_causal, scale, enab
         assert ours <= max(3 * flash, floor), f"{name}: cudnn err {ours:.4f} vs flash {flash:.4f}"
 
 
+def _attn_mask(form, B, H, S):
+    keep = torch.ones(B, 1, 1, S, dtype=torch.bool, device="cuda")
+    keep[0, ..., S - 96 :] = False
+    upper = torch.ones(S, S, dtype=torch.bool, device="cuda").triu(1)
+    return {
+        "key_padding": lambda: keep,
+        "key_padding_expanded": lambda: keep.expand(B, H, S, S),
+        "causal_2d": lambda: torch.zeros(S, S, device="cuda").masked_fill_(upper, float("-inf")),
+        "additive_4d": lambda: (torch.randn(B, 1, S, S, device="cuda") * 0.5).to(torch.bfloat16),
+    }[form]()
+
+
+def _masked_parity(mask, expected_calls):
+    B, H, S, D = mask.shape[0] if mask.dim() == 4 else 2, 8, mask.shape[-1], 64
+    q, k, v = (torch.randn(B, S, H, D, dtype=torch.bfloat16, device="cuda").transpose(1, 2).requires_grad_(True) for _ in range(3))
+    before = dict(provider.calls)
+    try:
+        with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+            o = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    except RuntimeError as error:
+        if "No available kernel" in str(error):
+            pytest.skip("this torch does not select cuDNN for the mask")
+        raise
+    grad_o = torch.randn_like(o)
+    o.backward(grad_o)
+    assert {name: n - before[name] for name, n in provider.calls.items() if n != before[name]} == expected_calls
+
+    q_ref, k_ref, v_ref = (t.detach().float().requires_grad_(True) for t in (q, k, v))
+    with sdpa_kernel([SDPBackend.MATH]):
+        o_ref = F.scaled_dot_product_attention(q_ref, k_ref, v_ref, attn_mask=mask if mask.dtype == torch.bool else mask.float())
+    o_ref.backward(grad_o.float())
+    for ours, want in ((o, o_ref), (q.grad, q_ref.grad), (k.grad, k_ref.grad), (v.grad, v_ref.grad)):
+        assert (ours.detach().float() - want.detach()).abs().max().item() < 2.5e-2
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("form", ["key_padding", "key_padding_expanded", "causal_2d", "additive_4d"])
+def test_attn_mask_runs_on_python_api(form):
+    torch.manual_seed(0)
+    _masked_parity(_attn_mask(form, 2, 8, 512), {"fwd": 1, "bwd": 1})
+
+
+@pytest.mark.L0
+def test_attn_mask_without_a_python_plan_runs_the_cpp_worker(monkeypatch):
+    torch.manual_seed(0)
+    monkeypatch.setattr(sdpa_provider, "_dense_mask", lambda *args: None)
+    _masked_parity(_attn_mask("additive_4d", 2, 8, 512), {"fwd_cpp": 1, "bwd_cpp": 1})
+
+
+@pytest.mark.L0
+def test_per_key_mask_detection():
+    keep = torch.ones(2, 1, 1, 64, dtype=torch.bool, device="cuda")
+    for mask, batches in ((keep.expand(2, 4, 32, 64), 2), (keep[:1].expand(2, 1, 32, 64), 1), (keep.expand(2, 1, 1, 64), 2)):
+        vector = sdpa_provider._per_key(mask)
+        assert tuple(vector.shape) == (batches, 1, 1, 64) and vector.data_ptr() == keep.data_ptr()
+    assert sdpa_provider._per_key(torch.zeros(2, 1, 32, 64, device="cuda")) is None
+    assert sdpa_provider._per_key(torch.zeros(2, 4, 1, 64, device="cuda")) is None
+
+
 def ref_varlen(q, k, v, cu_q, cu_kv, is_causal, window_left=-1, window_right=-1):
     """Per-sequence fp32 dense reference; returns (out, q_ref, k_ref, v_ref)."""
     qr, kr, vr = (t.detach().float().requires_grad_(True) for t in (q, k, v))
@@ -277,7 +336,10 @@ def test_varlen_backward_does_not_sync():
 @pytest.mark.L0
 @pytest.mark.parametrize("case", ["causal", "gqa", "no_sync"])
 def test_varlen_backward_uses_prepared_stats(case, monkeypatch):
+    """The backward hands packed Stats on where the backend reads them ragged, and repads them with the prepared
+    conversion elsewhere; the Torch conversion serves neither."""
     from cudnn.sdpa import packed_lse
+    from cudnn.sdpa.fwd import torch_op
     from sdpa.torch.test_packed_lse import _require_prepared
 
     _require_prepared()
@@ -294,7 +356,10 @@ def test_varlen_backward_uses_prepared_stats(case, monkeypatch):
         test_varlen_backward_does_not_sync()
     else:
         test_varlen_attn(*next(param.values for param in VARLEN_CASES if param.id == case), entrypoint="provider")
-    assert calls, "provider backward did not launch the prepared Stats conversion"
+    if torch_op._bwd_reads_ragged_stats(torch.device("cuda")):
+        assert not calls, "provider backward repadded Stats the backend reads ragged"
+    else:
+        assert calls, "provider backward did not launch the prepared Stats conversion"
 
 
 @pytest.mark.L0

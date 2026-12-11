@@ -58,6 +58,8 @@ import cutlass.experimental.cuda as cuda
 import cutlass.cute as cute
 
 from cutlass.experimental import primitives as prims
+from cudnn.frost.tile_dsl.constants import MASK_SWA
+from cudnn.frost.tile_dsl.mask import swa_first_page
 from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, DTYPE_E4M3, DTYPE_E5M2
 from cudnn.frost.tile_dsl.mma import mma_m16n8k16_f32
 from cudnn.frost.tile_dsl.swizzle import swizzle_xor
@@ -260,6 +262,13 @@ class SM120DecodeForward:
         self.k_tma_swizzle, self.k_tma_swizzle_chunks, self.k_swizzle_chunk_elems = get_swizzle(self.head_tile_qk)
         self.v_tma_swizzle, self.v_tma_swizzle_chunks, self.v_swizzle_chunk_elems = get_swizzle(self.head_tile_v)
 
+    def kv_first_row(self, seqlen_q, seqlen_k):
+        """First K/V row of the request's first visible page under a left window (paged only; see swa_first_page)."""
+        if cutlass.const_expr(self.page_size == 0):
+            return None
+        mask = MASK_SWA if self.window_size_left is not None else 0
+        return swa_first_page(seqlen_q, seqlen_k, self.window_size_left or 0, mask, self.page_size, self.bottom_right) * cutlass.Int32(self.page_size)
+
     @cute.jit
     def load_paged_kv_region(
         self,
@@ -271,6 +280,7 @@ class SM120DecodeForward:
         seq_coord: cutlass.Int32,
         seqlen_k: cutlass.Int32,
         is_v: cutlass.Constexpr[bool],
+        first_row=None,
     ) -> None:
         """All producer lanes fill one ring region; the caller publishes K and V together."""
         copy_paged_half_tile(
@@ -285,6 +295,7 @@ class SM120DecodeForward:
             self.kv_stage,
             self.head_tile_v if is_v else self.head_tile_qk,
             self.v_swizzle_chunk_elems if is_v else self.k_swizzle_chunk_elems,
+            first_row=first_row,
         )
 
     @cute.jit
@@ -709,6 +720,7 @@ class SM120DecodeForward:
         if cutlass.const_expr(self.is_causal):
             kv_end = cute.math.max(cutlass.Int32(0), cute.math.min(last_token + diagonal_offset + 1 + self.window_right, seqlen_k))
         kv_begin = cutlass.Int32(0)
+        kv_first_row = self.kv_first_row(seqlen_q, seqlen_k)
         if cutlass.const_expr(self.window_size_left is not None):
             kv_begin = cute.math.max(cutlass.Int32(0), q_seq_idx + diagonal_offset - self.window_size_left)
         stage_lo = kv_begin // self.kv_stage
@@ -748,9 +760,17 @@ class SM120DecodeForward:
                 seq_coord = (stage_lo + t) * cutlass.Int32(self.kv_stage)
                 s_k = ring_ptr + slot * cutlass.Int32(self.stage_elems)
                 if cutlass.const_expr(self.page_size > 0):
-                    self.load_paged_kv_region(s_k, k, block_table, batch_idx, kv_head_idx, seq_coord, seqlen_k, is_v=False)
+                    self.load_paged_kv_region(s_k, k, block_table, batch_idx, kv_head_idx, seq_coord, seqlen_k, is_v=False, first_row=kv_first_row)
                     self.load_paged_kv_region(
-                        s_k + cutlass.Int32(self.k_region_elems), v, block_table_v, batch_idx, kv_head_idx, seq_coord, seqlen_k, is_v=True
+                        s_k + cutlass.Int32(self.k_region_elems),
+                        v,
+                        block_table_v,
+                        batch_idx,
+                        kv_head_idx,
+                        seq_coord,
+                        seqlen_k,
+                        is_v=True,
+                        first_row=kv_first_row,
                     )
                     if cutlass.const_expr(k.dtype in (cutlass.Float8E4M3FN, cutlass.Float8E5M2)):
                         # All 32 lanes release their generic widening stores.
@@ -1060,7 +1080,7 @@ def compile(  # noqa: A001
         raise ValueError("the SM120 decode tile binds runtime strides through the prepared pointer entry only")
     if PARAMS.thd_varlen or lse_head_major or lse_padded_rows:
         raise ValueError("the SM120 decode tile is dense-only")
-    if PARAMS.page_size and not paged_head_dims_supported(d_qk, d_v, decode=True):
+    if PARAMS.page_size and not paged_head_dims_supported(d_qk, d_v):
         raise NotImplementedError("SM120 paged KV requires head dims divisible by 8 through 256")
     kernel = SM120DecodeForward(
         in_dtype=STORAGE_DTYPE,

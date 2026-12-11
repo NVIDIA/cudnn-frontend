@@ -23,7 +23,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import NamedTuple, Optional
 
-from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_FP16, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
+from cudnn.frost.tile_dsl.constants import DTYPE_BF16, DTYPE_E4M3, DTYPE_E5M2, DTYPE_FP16, DTYPE_KV_NVFP4, SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
+from cudnn.sdpa.fwd.config_common import pack_gqa_group_size
 
 SCALE_POSITIVE = 1
 SCALE_ZERO = 0
@@ -35,6 +36,7 @@ SCALE_NEGATIVE = -1
 # extents, with zero-filled loads and clipped stores at head tails. Eight elements
 # satisfy the TMA 16-byte global-stride rule for both half types.
 D_TILE = 512
+MLA_DECODE_SHAPE = (576, 512)
 D_ALIGN = 8
 # Sequence tile geometry shared by the native head widths.
 TILE_M = 64
@@ -48,12 +50,36 @@ TILE_N = 64
 # NOT_SERVED. The adapter, the engine row and the tests share these spellings.
 D512_FLAVOR = (D_TILE, D_TILE)
 D128_FLAVOR = (128, 128)
-FLAVORS = (D128_FLAVOR, D512_FLAVOR)
+# The dedicated 128 x 96 MLA-width template: exact (192, 128) heads, dense, without a bias or the D128 NOT_SERVED features.
+D192_128_FLAVOR = (192, 128)
+# Exact D192 and D256 heads on the multi-Q body (MULTI_Q_GEOMETRY), selected only where a 128-row tile is pinned
+# (FLAVOR_PINNED_ONLY): unpinned declarations keep the D512 body until placement measures the new geometries.
+D192_FLAVOR = (192, 192)
+D256_FLAVOR = (256, 256)
+FLAVORS = (D128_FLAVOR, D192_128_FLAVOR, D192_FLAVOR, D256_FLAVOR, D512_FLAVOR)
+# Flavors that serve only their own (D_QK, D_V) pair; the others serve every pair up to theirs above FLAVOR_FLOORS.
+FLAVOR_EXACT = frozenset({D192_128_FLAVOR, D192_FLAVOR, D256_FLAVOR})
+FLAVOR_PINNED_ONLY = frozenset({D192_FLAVOR, D256_FLAVOR})
 # Each flavor's fixed CTA tile, (tile_m, tile_n): Q rows by keys. A pinned tile names the
 # flavor whose tile it is (a 128 tile the D128 template, a 64 tile the D512 body), and the
 # adapter refuses a tile no flavor of the declaration has; the engine row states the same
 # (Capabilities.tile_ms_by_d_shape / tile_ns_by_d_shape).
-FLAVOR_TILES = {D512_FLAVOR: (TILE_M, TILE_N), D128_FLAVOR: (128, 128)}
+FLAVOR_TILES = {
+    D512_FLAVOR: (TILE_M, TILE_N),
+    D128_FLAVOR: (128, 128),
+    D192_128_FLAVOR: (128, 96),
+    D192_FLAVOR: (128, 64),
+    D256_FLAVOR: (128, 64),
+}
+# The multi-Q body (sm90/d128_f16_multi_q) per (D_QK, D_V) head pair: (kv_tile, kv_stages, overlapped record ships).
+# The 128-row Q tile is fixed. A wider head takes a narrower KV tile so that the 64-row O accumulator and the score
+# fragment stay under the 240-register budget, and fewer K/V stages so that Q, K, V and O fit shared memory. Every
+# geometry compiles both loops; the third field is the record the adapter selects (overlapped and persistent, or v1).
+MULTI_Q_GEOMETRY = {
+    D128_FLAVOR: (128, 2, True),
+    D192_FLAVOR: (64, 2, True),
+    D256_FLAVOR: (64, 1, False),
+}
 # Native-range floor per flavor, in the engine row's d_envelope_floors vocabulary: D128
 # serves head dims in (127, 128], i.e. exactly (128, 128). D512 has no template floor: it
 # serves every pair up to its tile (the engine row's floors are ROW decisions,
@@ -64,16 +90,21 @@ FLAVOR_FLOORS = {D128_FLAVOR: 127}
 # names one of its features, so such a declaration runs on the D512 body, which serves them
 # all; validate_params(flavor=...) refuses them with these labels, in this order.
 D128_NOT_SERVED = {
-    "thd": "THD (ragged) layouts",
     "paged": "paged KV",
     "split_kv": "split-KV",
     "sink": "attention sinks",
     "window_left": "a sliding window",
     "window_right": "a widened right band",
-    "lengths": "per-batch lengths",
     "pack_gqa": "PackGQA",
+    "bias_fp32": "an FP32 additive bias",
 }
-NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED}
+# What the D128 template serves only on its pinned 128 tile: pick_flavor keeps such a declaration on the D512 body
+# unless the caller pins 128 (the batch-invariant class's D128 placement does). Dense-K/V THD, packed or at caller origins.
+D128_PINNED_ONLY = frozenset({"thd"})
+_WIDE_NOT_SERVED = {"thd": "THD (ragged) layouts", **D128_NOT_SERVED, "bias": "an additive bias"}
+# The D192/V128 template splits dense KV for the shared combine.
+D192_128_NOT_SERVED = {feature: label for feature, label in _WIDE_NOT_SERVED.items() if feature != "split_kv"}
+NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED, D192_128_FLAVOR: D192_128_NOT_SERVED, D192_FLAVOR: _WIDE_NOT_SERVED, D256_FLAVOR: _WIDE_NOT_SERVED}
 
 # The route's cutoff on L, a causal plan's mean KV tiles per Q tile: from L 48 every causal D128 plan of the walk's rule
 # goes one tile per CTA, whatever kind the rule picks (d128_causal_route). On H100 SXM GPUs (#1159's harness, bf16,
@@ -372,13 +403,16 @@ def d128_claim_coords(item: int, q_tiles: int, heads: int) -> tuple[int, int, in
     return item % q_tiles, (item // q_tiles) % heads, item // (q_tiles * heads)
 
 
-def declared_features(*, thd=False, sink=False, window_left=None, window_right=None, lengths=False, pack_gqa=False, paged=False, split_kv=1) -> frozenset[str]:
+def declared_features(
+    *, thd=False, sink=False, window_left=None, window_right=None, lengths=False, pack_gqa=False, paged=False, split_kv=1, bias_fp32=False, bias=False
+) -> frozenset[str]:
     """The features one declaration names, in the vocabulary of ``NOT_SERVED``.
 
     ``window_left`` is the sliding-window offset and ``window_right`` a widened right bound,
     each None when absent; a ``window_right`` of 0 is plain causal and names nothing.
     ``lengths`` is any per-batch Q or KV length tensor, ``paged`` a paged K/V pool and
-    ``split_kv`` the KV partition count (1, unsplit, names nothing).
+    ``split_kv`` the KV partition count (1, unsplit, names nothing) and ``bias_fp32`` an
+    additive score bias in FP32 (one in the Q/K/V dtype names nothing unless ``bias`` is set, which names any bias).
     """
     named = (
         ("thd", thd),
@@ -389,6 +423,8 @@ def declared_features(*, thd=False, sink=False, window_left=None, window_right=N
         ("window_right", bool(window_right)),
         ("lengths", lengths),
         ("pack_gqa", pack_gqa),
+        ("bias_fp32", bias_fp32),
+        ("bias", bias),
     )
     return frozenset(feature for feature, on in named if on)
 
@@ -406,10 +442,13 @@ def native_d64_mismatch(
     s_q=0,
     s_kv=0,
     split_kv=1,
+    bias=False,
 ):
     """The bounded native D64 leg, shared by graph and standalone admission."""
     if split_kv != 1:
         return "native SM90 D64 does not support split-KV"
+    if bias:
+        return "native SM90 D64 does not serve an additive bias"
     if thd or sink or pack_gqa or q_lengths or kv_lengths or window_left is not None or window_right is not None:
         return "native SM90 D64 serves dense, unpadded, unpacked Q/K/V without sinks or window bands"
     if bottom_right and s_q > s_kv:
@@ -417,8 +456,14 @@ def native_d64_mismatch(
     return None
 
 
-def head_dims_mismatch(d_qk, d_v) -> str | None:
-    """Why ``(d_qk, d_v)`` is outside the D envelope, or None; D_QK != D_V is served."""
+def head_dims_mismatch(d_qk, d_v, *, h_kv=0, s_q=0, thd=False, sink=False, bias=False, causal=False, bottom_right=False, windowed=False) -> str | None:
+    """Why ``(d_qk, d_v)`` is outside the D envelope, or None; D_QK != D_V is served. Exact D576/V512 is MLA decode: the
+    head count, page size and dense or paged K/V follow the D512 body's own rules (PackGQA, paged KV)."""
+    if (d_qk, d_v) == MLA_DECODE_SHAPE and all(isinstance(d, numbers.Integral) for d in (d_qk, d_v)):
+        plain_decode = not (thd or sink or bias or windowed) and (not causal or bottom_right)
+        if h_kv == 1 and 1 <= s_q <= 8 and plain_decode:
+            return None
+        return "SM90 D576/V512 requires dense Q, H_KV=1, S_q <= 8 and unmasked or bottom-right causal decode"
     for value in (d_qk, d_v):
         if isinstance(value, bool) or not isinstance(value, numbers.Integral) or not 0 < value <= D_TILE or value % D_ALIGN:
             return (
@@ -438,12 +483,18 @@ def pick_flavor(d_qk: int, d_v: int, flavors: tuple[tuple[int, int], ...] = (D51
     unchanged. ``flavors`` is the caller's pool (the flavors with a template,
     ``api_dsl._SM90_KERNEL_FILES``, as ``api_dsl._pick_flavor``'s ``candidates`` on the
     SM100 line); the default pool is D512 alone, so every declaration selects D512.
-    ``declared`` is ``declared_features`` of the declaration.
+    ``declared`` is ``declared_features`` of the declaration. A ``D128_PINNED_ONLY`` feature
+    selects D128 only from a pool without D512 (a pinned 128 tile).
     """
     for flavor in FLAVORS:
         if flavor == D512_FLAVOR or flavor not in flavors or declared & NOT_SERVED.get(flavor, {}).keys():
             continue
-        if d_qk <= flavor[0] and d_v <= flavor[1] and min(d_qk, d_v) > FLAVOR_FLOORS.get(flavor, 0):
+        if flavor == D128_FLAVOR and D512_FLAVOR in flavors and declared & D128_PINNED_ONLY:
+            continue
+        if flavor in FLAVOR_EXACT:
+            if (d_qk, d_v) == flavor:
+                return flavor
+        elif d_qk <= flavor[0] and d_v <= flavor[1] and min(d_qk, d_v) > FLAVOR_FLOORS.get(flavor, 0):
             return flavor
     return D512_FLAVOR
 
@@ -461,6 +512,43 @@ def d128_decline(d_qk: int, d_v: int, declared: frozenset[str] = frozenset()) ->
     return None
 
 
+def declares_lengths(facts) -> bool:
+    """Whether the graph declares per-batch lengths (a padding mask, a Q trim, or seq_len / cu_seq_len tensors)."""
+    return bool(
+        facts.seq_q_trim
+        or facts.padded
+        or facts.seq_q_t is not None
+        or facts.cu_seq_q_t is not None
+        or facts.seq_kv_t is not None
+        or facts.cu_seq_kv_t is not None
+    )
+
+
+def _graph_declared(facts, pack_gqa: bool, split_kv: int) -> frozenset[str]:
+    import cudnn
+
+    return declared_features(
+        thd=facts.thd,
+        sink=facts.has_sink,
+        window_left=facts.window_left,
+        window_right=(facts.right_bound or 1) if facts.right_band_widening else None,
+        lengths=declares_lengths(facts),
+        pack_gqa=pack_gqa,
+        paged=facts.has_paged_kv,
+        split_kv=split_kv,
+        bias_fp32=bool(facts.has_bias and facts.bias_t is not None and facts.bias_t.get_data_type() == cudnn.data_type.FLOAT),
+        bias=bool(facts.has_bias),
+    )
+
+
+def _row_graph_declines(facts, declared: frozenset[str]) -> str | None:
+    if facts.s_q == 1:
+        return "s_q == 1 (decode) is outside the SM90 D128 template's scope; the 64 x 64 tile serves it"
+    if facts.causal and facts.bottom_right and facts.s_q > facts.s_kv and "lengths" not in declared:
+        return "unpadded bottom-right S_q > S_kv is not yet supported on SM90"
+    return None
+
+
 def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
     """Why the SM90 row's 128 x 128 tile, the dedicated D128 template (#378), cannot run this graph with this packing
     and split, or None: :func:`d128_decline` on the graph's declared features, then the two declines that are the
@@ -469,31 +557,40 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
     declines it for D64 so the row ranks no D128 plan that cannot build. ``facts`` is the graph's
     ``graph_analyzer.SdpaGraphFacts``. It lives here, beside the decline it extends, so the row's placement can ask it
     without importing the engines module."""
-    declared = declared_features(
-        thd=facts.thd,
-        sink=facts.has_sink,
-        window_left=facts.window_left,
-        window_right=(facts.right_bound or 1) if facts.right_band_widening else None,
-        lengths=bool(
-            facts.seq_q_trim
-            or facts.padded
-            or facts.seq_q_t is not None
-            or facts.cu_seq_q_t is not None
-            or facts.seq_kv_t is not None
-            or facts.cu_seq_kv_t is not None
-        ),
-        pack_gqa=pack_gqa,
-        paged=facts.has_paged_kv,
-        split_kv=split_kv,
-    )
+    declared = _graph_declared(facts, pack_gqa, split_kv)
     why = d128_decline(facts.d_qk, facts.d_v, declared)
-    if why is not None:
-        return why
-    if facts.s_q == 1:
-        return "s_q == 1 (decode) is outside the SM90 D128 template's scope; the 64 x 64 tile serves it"
-    if facts.causal and facts.bottom_right and facts.s_q > facts.s_kv:
-        return "unpadded bottom-right S_q > S_kv is not yet supported on SM90"
+    return why if why is not None else _row_graph_declines(facts, declared)
+
+
+def d192_128_decline(d_qk: int, d_v: int, declared: frozenset[str] = frozenset()) -> str | None:
+    """Why the D192/V128 template does not serve a ``(d_qk, d_v)`` declaration naming ``declared``, or None."""
+    if pick_flavor(d_qk, d_v, FLAVORS) != D192_128_FLAVOR:
+        return f"SM90's 128 x 96 tile (the D192/V128 template) serves exact (192, 128) head dims; graph has D_QK={d_qk}/D_V={d_v}"
+    for feature, label in D192_128_NOT_SERVED.items():
+        if feature in declared:
+            return f"SM90's 128 x 96 tile (the D192/V128 template) does not serve {label}"
     return None
+
+
+def d192_128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
+    """:func:`d128_graph_decline` for the D192/V128 template: its declined features, then the row's S_q == 1 and
+    unpadded bottom-right S_q > S_kv declines."""
+    declared = _graph_declared(facts, pack_gqa, split_kv)
+    why = d192_128_decline(facts.d_qk, facts.d_v, declared)
+    return why if why is not None else _row_graph_declines(facts, declared)
+
+
+def multi_q_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> str | None:
+    """:func:`d128_graph_decline` for a wide multi-Q geometry (``MULTI_Q_GEOMETRY`` past D128): its declined features
+    (``NOT_SERVED``), then the row's S_q == 1 and unpadded bottom-right S_q > S_kv declines."""
+    shape = (facts.d_qk, facts.d_v)
+    if shape not in MULTI_Q_GEOMETRY or shape == D128_FLAVOR:
+        return f"SM90's wide multi-Q geometries serve exact (D_QK, D_V) in {sorted(set(MULTI_Q_GEOMETRY) - {D128_FLAVOR})}; graph has D_QK={facts.d_qk}/D_V={facts.d_v}"
+    declared = _graph_declared(facts, pack_gqa, split_kv)
+    for feature, label in NOT_SERVED[shape].items():
+        if feature in declared:
+            return f"SM90's 128 x {MULTI_Q_GEOMETRY[shape][0]} tile (the D{shape[0]} multi-Q geometry) does not serve {label}"
+    return _row_graph_declines(facts, declared)
 
 
 def dense_bind_strides(shape: tuple, strides: tuple, elem_bytes: int) -> tuple | None:
@@ -550,8 +647,8 @@ class TemplateParams:
     # Overlap switch of the D128 template (sm90/d128_f16_multi_q/kernel.py), appended so every earlier specialization
     # keeps its defaults: False renders the v1 loop. intra_wg_overlap issues QK(t) and PV(t-1) as two WGMMA groups in
     # flight together inside each compute warpgroup, and computes the same O and Stats bit for bit, up to the sign of a
-    # zero O element. SdpaFwdDslSm90 sets the shipped value (api_dsl.D128_INTRA_WG_OVERLAP) for the D128 flavor only;
-    # D512 refuses it.
+    # zero O element. SdpaFwdDslSm90 sets the shipped value (api_dsl.D128_INTRA_WG_OVERLAP) for the D128 flavor; the
+    # D192/V128 template requires it and D512 refuses it.
     intra_wg_overlap: bool = False
     # Persistent switch of the D128 template, appended after the overlap one so every earlier specialization keeps its
     # default (False: one work tile per CTA). persistent launches min(work items, persistent_ctas) CTAs that each loop
@@ -587,6 +684,64 @@ class TemplateParams:
     # sets it from api_dsl.D128_CAUSAL_CLAIM on causal persistent records the route keeps, above
     # api_dsl.D128_CLAIM_MIN_ROUNDS rounds of items per CTA. D512 refuses it.
     causal_claim: int = 0
+    # Additive score bias, appended so every earlier specialization keeps its defaults. ``has_bias`` binds one
+    # [1|B, 1|H_q, S_q, S_kv] operand (key dim contiguous) whose element is added to scale * Q.K in natural units before
+    # masking and softmax (SDPA Rule S17); ``bias_fp32`` loads it as FP32 instead of the Q/K/V dtype. The bias leg is
+    # dense, nonpaged, unsplit and unpacked, and FP32 only on the D512 body below its 512-column storage (a staged FP32
+    # tile fits beside neither that storage nor the D128 template's, D128_NOT_SERVED); validate_params refuses the rest.
+    has_bias: bool = False
+    bias_fp32: bool = False
+    # The batch-invariant class (the BATCH_INVARIANT numerical note), appended so every earlier specialization keeps
+    # its defaults. A row's bits then depend only on its own Q, K, V, position and the class: absolute 64-key tiles,
+    # explicitly rounded exponents and sums, a per-tile row-sum tree, and an ordered merge of absolute BI_CHUNK_TILES
+    # chunks (bi_chunk_tiles). D512/D576 storage has no room for the merged accumulator, so its class folds every tile
+    # into one chunk. Positive scale only; score-scale overflow is outside the class.
+    batch_invariant: bool = False
+    # PackGQA packs the WHOLE group of qh_per_kh heads (packs_whole_group), appended so every earlier specialization keeps its
+    # defaults. False packs pack_group's divisor form.
+    pack_whole: bool = False
+    # Score side outputs (the graph's ``score_max`` / ``score_sum_exp`` fp32 rows, stored beside the Stats at the same
+    # row addresses): the three-warpgroup body's finalization holds the row's exact raw-score extremum and its sum
+    # relative to it. Appended so every earlier specialization keeps its defaults.
+    has_score_max: bool = False
+    has_score_sum_exp: bool = False
+    # Low-bit K/V of the batch-invariant three-warpgroup body, appended so every earlier specialization keeps its
+    # defaults: -1 keeps K/V in dtype_qkv; DTYPE_E4M3 / DTYPE_E5M2 load FP8 K/V into raw slots that the producer
+    # warpgroup widens exactly into the half ring. ``o_scale`` binds the per-tensor V descale, multiplied into O before
+    # its one rounding.
+    dtype_kv: int = -1
+    o_scale: bool = False
+    # FP8 K/V with FP32 per-(token, KV head) scales (descale_k / descale_v shaped like K / V with D -> 1), appended:
+    # the softmax scales each key's score and PV operand. Not with o_scale; dense or paged K/V.
+    kv_scale_th: bool = False
+    # NVFP4 K/V (dtype_kv DTYPE_KV_NVFP4) over paged K/V at D128: V's block scales in the 4-token swizzle. Appended.
+    v_sf_swizzled: bool = False
+
+
+# The measured whole-group band: MTP graphs (declared S_q 2-16, a THD envelope included) with equal Q/K and V head dims,
+# left-windowed or not, pack a group that does not divide the 64-row tile whole, 64 // G tokens per tile, the rows past
+# (64 // G) * G dead. A widened right band, unequal head dims and longer graphs keep the divisor pack gcd(G, 64), which leaves no
+# dead rows.
+PACK_WHOLE_S_Q = (2, 16)
+
+
+def packs_whole_group(qh_per_kh: int, s_q: int, d_qk: int, d_v: int, right_widened: bool, tile_m: int = TILE_M) -> bool:
+    """Whether PackGQA packs the whole non-dividing group (the adapter, engines and heuristics ask this)."""
+    return 1 < qh_per_kh <= tile_m and tile_m % qh_per_kh != 0 and PACK_WHOLE_S_Q[0] <= s_q <= PACK_WHOLE_S_Q[1] and d_qk == d_v and not right_widened
+
+
+def pack_group(qh_per_kh: int, pack_whole: bool, tile_m: int = TILE_M) -> int:
+    """Heads one packed Q tile row-group holds: the whole group under ``pack_whole``, else its largest divisor of the tile."""
+    return pack_gqa_group_size(qh_per_kh, tile_m, partial=True, requires_divisible=not pack_whole)
+
+
+# Tiles per merged chunk of the batch-invariant class: 512 keys.
+BI_CHUNK_TILES = 8
+
+
+def bi_chunk_tiles(params) -> int:
+    """Tiles per merged chunk of a batch-invariant specialization; 0 folds the whole row as one chunk."""
+    return BI_CHUNK_TILES if params.head_tile <= 256 else 0
 
 
 # The ports of ``TemplateParams.thd_origins``, in order.
@@ -631,7 +786,7 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     other than 0, 1 and 2 or outside a persistent causal NATURAL record without the
     walk, then runs the same checks under its own name.
     """
-    if flavor == D128_FLAVOR:
+    if flavor in FLAVORS and flavor != D512_FLAVOR:
         declared = declared_features(
             thd=params.thd_varlen,
             sink=params.has_sink,
@@ -641,10 +796,20 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             pack_gqa=params.pack_gqa,
             paged=params.page_size != 0,
             split_kv=params.split_kv,
+            bias_fp32=params.bias_fp32,
+            bias=params.has_bias,
         )
-        for feature, label in D128_NOT_SERVED.items():
+        if params.persistent and (params.seq_q_lens_present or params.seq_kv_lens_present):
+            raise ValueError("SM90 D128 per-batch lengths require one work tile per CTA")
+        for feature, label in NOT_SERVED[flavor].items():
             if feature in declared:
-                raise ValueError(f"SM90 D128 does not serve {label}; the D512 body (tile 64) serves such declarations")
+                raise ValueError(f"SM90 D{flavor[0]} does not serve {label}; the D512 body (tile 64) serves such declarations")
+        if flavor == D192_128_FLAVOR and not params.intra_wg_overlap:
+            raise ValueError("SM90 D192 runs the overlapped loop only (intra_wg_overlap)")
+        if flavor == D192_128_FLAVOR and (params.persistent or params.causal_walk or params.causal_claim):
+            raise ValueError("SM90 D192 runs one work tile per CTA: no persistent loop, causal walk or claim counter")
+        if flavor in MULTI_Q_GEOMETRY and flavor != D128_FLAVOR and params.batch_invariant:
+            raise ValueError(f"SM90 D{flavor[0]} has no batch-invariant placement; the three-warpgroup body serves it")
     elif flavor != D512_FLAVOR:
         raise ValueError(f"SM90 has no {flavor} template; flavors: {sorted(FLAVORS)}")
     if flavor == D512_FLAVOR and params.intra_wg_overlap:
@@ -676,22 +841,61 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         raise ValueError("SM90 page_size must be a nonnegative integer")
     if params.page_size:
         p = params.page_size
-        if p % 8 or (p < TILE_N and TILE_N % p) or (p >= TILE_N and p % TILE_N):
-            raise ValueError("SM90 page_size must be divisible by 8 and divide 64 or be a multiple of 64")
-        if params.thd_varlen or not params.seq_kv_lens_present:
-            raise ValueError("SM90 paged KV requires dense Q and device KV lengths")
-    if type(params.head_tile) is not int or params.head_tile not in (128, 256, 512):
-        raise ValueError("SM90 head_tile must be 128, 256 or 512")
+        small_page = params.batch_invariant and p in (1, 2, 4)
+        if not small_page and (p % 8 or (p < TILE_N and TILE_N % p) or (p >= TILE_N and p % TILE_N)):
+            raise ValueError("SM90 page_size must be divisible by 8 and divide 64 or be a multiple of 64 (batch-invariant: also 1, 2 or 4)")
+        if not params.seq_kv_lens_present:
+            raise ValueError("SM90 paged KV requires device KV lengths")
+        if params.thd_origins is not None and (params.thd_origins[1] is not None or params.thd_origins[2] is not None):
+            raise ValueError("SM90 paged K/V origins are described by the page tables, not THD offsets")
+    if type(params.head_tile) is not int or params.head_tile not in (128, 256, 512, 576):
+        raise ValueError("SM90 head_tile must be 128, 256, 512 or 576")
+    if params.head_tile == 576 and (flavor != D512_FLAVOR or params.thd_varlen):
+        raise ValueError("SM90 D576 requires dense Q and the three-warpgroup D512 body")
+    if params.bias_fp32 and not params.has_bias:
+        raise ValueError(f"{name} bias_fp32 names the dtype of a bias the specialization does not bind")
+    if params.has_bias and (params.thd_varlen or params.page_size or params.split_kv != 1 or params.pack_gqa):
+        raise ValueError(f"{name} additive bias is dense, nonpaged, unsplit and unpacked")
+    if params.bias_fp32 and params.head_tile == 512:
+        raise ValueError(f"{name} D512 storage leaves no room for an FP32 bias tile; the D512 bias is in the Q/K/V dtype")
+    if params.has_bias and params.causal_claim:
+        raise ValueError(f"{name} additive bias binds through the python dense frame, which has no claim counter; a bias plan keeps the static schedules")
     if type(params.split_kv) is not int or not 1 <= params.split_kv <= 65535:
         raise ValueError("SM90 split_kv must be an integer in [1, 65535]")
-    if params.thd_varlen and params.split_kv > 1:
-        raise ValueError("SM90 split-KV requires dense Q")
+    if params.batch_invariant:
+        if flavor == D128_FLAVOR and (params.intra_wg_overlap or params.persistent or params.split_kv != 1):
+            raise ValueError(f"{name} batch-invariant placement runs the one-tile v1 loop, unsplit")
+        if flavor == D128_FLAVOR and (params.seq_q_lens_present or (params.seq_kv_lens_present and not params.thd_varlen)):
+            # Its step masks scores past kv_len but does not clear the V tail, so a NaN there would reach O. THD reads
+            # only the next sequence's finite tokens or TMA-OOB zeros past kv_len, which a masked p of +0 discards.
+            raise ValueError(f"{name} batch-invariant placement serves uniform lengths only")
+        if params.scale_mode != SCALE_POSITIVE or params.has_bias:
+            raise ValueError(f"{name} batch-invariant class requires a positive scale and no bias")
+        if params.split_kv != 1 and (bi_chunk_tiles(params) == 0 or (params.thd_varlen and not params.page_size)):
+            raise ValueError(f"{name} batch-invariant split needs merged chunks (head tile <= 256) and dense queries or paged K/V")
+    if params.thd_varlen and params.split_kv > 1 and not params.page_size:
+        raise ValueError("SM90 THD split-KV requires paged KV")
+    if params.has_score_max or params.has_score_sum_exp:
+        if flavor != D512_FLAVOR:
+            raise ValueError(f"{name} has no score outputs; the three-warpgroup body serves them")
+        if params.split_kv != 1 or params.page_size or params.has_bias or params.has_sink or params.batch_invariant or params.pack_gqa:
+            raise ValueError(f"{name} score outputs are served on unsplit, unpaged, unpacked plans without bias, sink or the batch-invariant class")
     if params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):
         raise ValueError(f"{name} requires uniform FP16 or BF16 Q/K/V/O")
-    from .config_sm100 import pack_gqa_supported
-
-    if params.qh_per_kh < 1 or (params.pack_gqa and not pack_gqa_supported(params.qh_per_kh, 1, tile_m, partial=True)):
+    if params.dtype_kv not in (-1, DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4):
+        raise ValueError(f"{name} dtype_kv must be -1 (Q/K/V dtype), DTYPE_E4M3, DTYPE_E5M2 or DTYPE_KV_NVFP4")
+    if params.v_sf_swizzled and not (params.dtype_kv == DTYPE_KV_NVFP4 and params.page_size > 0):
+        raise ValueError(f"{name} v_sf_swizzled lays out paged NVFP4 V block scales")
+    if params.o_scale and params.dtype_kv == -1:
+        raise ValueError(f"{name} o_scale is the V descale of FP8 K/V")
+    if params.kv_scale_th and (params.dtype_kv in (-1, DTYPE_KV_NVFP4) or params.o_scale or (params.thd_varlen and params.page_size == 0)):
+        raise ValueError(f"{name} kv_scale_th needs FP8 K/V without o_scale over dense or paged K/V")
+    if params.dtype_kv != -1 and (flavor != D512_FLAVOR or not params.batch_invariant or params.head_tile != 128 or 0 < params.page_size < 8):
+        raise ValueError(f"{name} FP8 K/V runs on the batch-invariant three-warpgroup body at head tile 128 (paged: pages of at least 8)")
+    if params.qh_per_kh < 1 or (params.pack_gqa and pack_group(params.qh_per_kh, params.pack_whole, tile_m) in (0, 1) and params.qh_per_kh != 1):
         raise ValueError(f"{name} PackGQA requires a positive head ratio sharing a factor with tile_m={tile_m}")
+    if params.pack_whole and not (params.pack_gqa and tile_m == TILE_M):
+        raise ValueError(f"{name} whole-group PackGQA needs pack_gqa on the 64-row tile")
     if params.sched_policy not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2):
         raise ValueError(f"{name} supports only NATURAL/LPT/LPT_L2 single-tile scheduling")
     if params.thd_varlen and params.sched_policy != SCHED_NATURAL:
@@ -709,8 +913,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         for port, entry in zip(THD_ORIGIN_PORTS, params.thd_origins):
             if entry is not None and (len(entry) != 2 or entry[0] not in (32, 64) or type(entry[1]) is not int or entry[1] < 1):
                 raise ValueError(f"{name} thd_origins[{port}] must be (32 or 64, multiplier >= 1)")
-        if params.thd_origins[4] is not None and not params.has_lse:
-            raise ValueError(f"{name} Stats origins require has_lse")
+        if params.thd_origins[4] is not None and not (params.has_lse or params.has_score_max or params.has_score_sum_exp):
+            raise ValueError(f"{name} Stats origins require has_lse or a score output")
     if params.causal and params.window_right is not None:
         raise ValueError(f"{name} plain causal is causal=True; window_right holds only a widened right bound")
     for bound_name, bound, low in (("window_left", params.window_left, 0), ("window_right", params.window_right, 1)):

@@ -62,9 +62,9 @@ Choose an entry by its input and saved-state contract:
 
 | Need | Entry point | Contract |
 |---|---|---|
-| Packed training with a block-selection bitmap | `cudnn.ops.qsa_forward`, `qsa_backward` | The bitmap API documented on this page; 24Q/2KV, 12Q/1KV or 6Q/1KV |
-| Packed training with selected token IDs | `cudnn.ops.qsa_indexed_forward`, `qsa_indexed_backward` ([docs](/operations/sparse_attention/qsa/qsa_indexed), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/sparse_attention/qsa_indexed.md)) | 12Q/1KV or 6Q/1KV on SM100/SM103/SM107; shares the QSA attention kernels |
-| Generate selected blocks from indexer Q and compressed K | `cudnn.ops.qsa_select_forward`, `qsa_select_decode_forward` | QSA selector over the shared DSA scorer and top-k; returns local block IDs, not token IDs |
+| Packed training with a block-selection bitmap | `cudnn.ops.qsa_forward`, `qsa_backward` | See [training support](#support-and-execution) |
+| Packed training with selected token IDs | `cudnn.ops.qsa_indexed_forward`, `qsa_indexed_backward` ([docs](/operations/sparse_attention/qsa/qsa_indexed), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/sparse_attention/qsa_indexed.md)) | Shares the bitmap API’s [training support](#support-and-execution) |
+| Generate selected blocks from indexer Q and compressed K | `cudnn.ops.qsa_select_forward`, `qsa_select_decode_forward` | QSA selector on SM90 and SM100-family; returns local block IDs, not token IDs |
 | Decode selection over a paged compressed-key cache | `cudnn.ops.qsa_select_decode_paged_forward` | BF16 indexer cache; see the paged selector's architecture and layout requirements in its docstring |
 | Integrated projection, compression, selection and attention | `GatedAttentionBlockFwd` with `QsaSpec(index_source="indexer")` ([docs](/operations/Attention/gated_attention_block), [GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/attention/gated_attention_block.md)) | Use the integrated block's own architecture, layout and inference support matrix |
 
@@ -89,8 +89,8 @@ top-k tie rules must also be checked before replacing an external selector.
 
 On every architecture both training entries run one backward engine
 (`cudnn.QSA._backward` launching the kernels of `cudnn.QSA.kernels.bprop_sm100`,
-and on SM107 the Rubin dense pair and key-major kernels of
-`cudnn.QSA.kernels.bprop_sm107`): the prefix of every sequence
+with SM90 WGMMA/TMA compute kernels from `cudnn.QSA.kernels.bprop_sm90` on Hopper
+and Rubin dense pair and key-major kernels from `cudnn.QSA.kernels.bprop_sm107` on SM107): the prefix of every sequence
 (its first 20480 queries, or all of them below 22528 tokens) on a dense
 key-tile kernel that masks per key token through a bitmap, the remaining
 queries on a query-major pass that writes P / dS records and a key-major pass
@@ -103,8 +103,8 @@ selected key within `lo <= j <= hi`, keys after itself included. A query inside
 the dense prefix of a long sequence that selects a key past that prefix leaves
 its dQ NaN and contributes nothing to those keys' dK / dV. A query past the
 dense prefix holds at most 513 selected blocks (top-512 and the causal tail);
-a longer list contributes nothing and leaves that query's dQ NaN. The one-KV-head
-flavors (12Q/1KV and 6Q/1KV) need the CUDA 13 build of CuTe DSL; 6Q/1KV runs the
+a longer list contributes nothing and leaves that query's dQ NaN. On SM100-family GPUs, the one-KV-head
+flavors (12Q/1KV, 8Q/1KV and 6Q/1KV) need the CUDA 13 build of CuTe DSL (SM90 supports both CUDA 12 and CUDA 13 builds); 6Q/1KV runs the
 same kernels with six real head rows in the 12-row query tiles, so it costs as much as 12Q/1KV.
 The bitmap entry reads the sequences from `tok_base`;
 `qsa_indexed_backward` describes packed documents through
@@ -126,19 +126,19 @@ all sequences. All tensors must be contiguous and on the same CUDA device.
 
 | Tensor | Shape | Dtype | Meaning |
 |---|---|---|---|
-| `q` | `[T, Hq, 256]` | BF16 | Query vectors |
-| `k`, `v` | `[T, Hkv, 256]` | BF16 | Key and value vectors |
+| `q` | `[T, Hq, 256]` | BF16 or FP16 | Query vectors |
+| `k`, `v` | `[T, Hkv, 256]` | Same as `q` | Key and value vectors |
 | `sel_blocks` | `[T, NB]` | uint8 | Nonzero selects a global block for that query |
 | `lo`, `hi` | `[T]` | int32 | Inclusive allowed key-token bounds |
 | `blk_base` | `[T]` | int32 | First global block of the query's sequence |
 | `tok_base` | `[T]` | int32 | First global token of the query's sequence |
 | `block_first`, `block_last` | `[NB]` | int32 | Inclusive global token span of each block |
-| `out` | `[T, Hq, 256]` | BF16 | Attention output |
-| `out_fp32` | `[T, Hq, 256]` | FP32 | Output before its BF16 cast; save for backward |
+| `out` | `[T, Hq, 256]` | Same as `q` | Attention output |
+| `out_fp32` | `[T, Hq, 256]` | FP32 | Output before its cast to the input type; save for backward |
 | `lse` | `[Hq, T]` | FP32 | Natural-log softmax normalizer; save for backward |
-| `grad_out` | `[T, Hq, 256]` | BF16 | Upstream output gradient |
-| `dq` | Same as `q` | BF16 | Query gradient |
-| `dk`, `dv` | Same as `k`, `v` | BF16 | Key/value gradients, summed over query heads |
+| `grad_out` | `[T, Hq, 256]` | Same as `q` | Upstream output gradient |
+| `dq` | Same as `q` | Same as `q` | Query gradient |
+| `dk`, `dv` | Same as `k`, `v` | Same as `q` | Key/value gradients, summed over query heads |
 
 Q/K/V, `grad_out`, and `out_fp32` must be 16-byte aligned. FP32 LSE and int32
 metadata must be 4-byte aligned. The implementation rejects unsupported layouts
@@ -164,19 +164,19 @@ other tiles. GPU preparation checks the current K/V values and bounds, then
 builds exact masks. Nonfinite K/V uses the gather path to exclude unused values
 before arithmetic. Both paths compute scaled QK scores, apply the bounds, and
 use online softmax followed by PV. They write FP32 output and natural-log LSE,
-then cast output to BF16. Empty rows produce zero output and negative-infinity LSE.
+then cast output to the input type. Empty rows produce zero output and negative-infinity LSE.
 
 Backward compacts the current selection, computes
 `delta = sum(grad_out * out_fp32, dim=-1)`, reconstructs probabilities from QK
-and LSE, and forms dQ/dK/dV. Accumulation uses FP32; output gradients use BF16.
+and LSE, and forms dQ/dK/dV. Accumulation uses FP32; output gradients use the input type.
 K/V gradient contributions from all query heads are summed. Without
 `deterministic=True`, floating-point reductions of the dense prefix can change
 low bits between runs. The dense prefix of each sequence
 runs on a key-tile kernel whose two CTAs share a key tile and accumulate dK / dV
-on chip; the remaining queries write bf16 P / dS records that a key-major pass
+on chip; the remaining queries write P / dS records in the input type that a key-major pass
 sums per block, so no per-pair floating-point atomics are issued. dS reaches
-the dQ MMAs rounded to BF16. The dense prefix forms it from a P that one CTA
-sends the other in BF16, the remaining queries from an FP32 P. A nonfinite
+the dQ MMAs rounded to the input type. The dense prefix forms it from a P that one CTA
+sends the other in the input type, the remaining queries from an FP32 P. A nonfinite
 K / V value of a masked token adds exact zeros. One of a selected token poisons
 the queries that select it and that block's dK / dV, nothing else. A nonfinite
 Q or dO value is not contained: it can also reach the dQ of neighboring sparse
@@ -206,7 +206,7 @@ full score or probability matrices.
 | Forward | Dense or gathered QK, online softmax, PV | `out`, `out_fp32`, `lse` |
 | Backward | Preparation | FP32 `delta`; cleared gradient accumulators |
 | Backward | Gather, probability reconstruction, gradient products | FP32 dQ/dK/dV accumulators |
-| Backward | Final cast | BF16 `dq`, `dk`, `dv` |
+| Backward | Final cast | `dq`, `dk`, `dv` in the input type |
 
 The selection bitmap must include any desired causal tail. The implementation
 does not add a tail automatically. The forward does not truncate the selection
@@ -226,21 +226,32 @@ and a plan without a sparse path carries two more FP32 dK / dV accumulators.
 
 ## Support and execution
 
-Supported geometry is BF16, head dimension 256, head counts 24Q/2KV, 12Q/1KV or
-6Q/1KV (the full model and its two- and four-way tensor-parallel shards, the KV
-head replicated at four-way), and `block_size=4`. `T > 0`, `NB > 0`, and `T * Hq * 256 <= INT32_MAX` are required.
-`scale` is a finite host scalar, normally `1 / sqrt(256)`.
+Both training APIs support BF16 and FP16 with head dimension 256 and four-token blocks.
 
-The public functions select one of two architecture families internally:
+| Model | Q/KV heads |
+| --- | --- |
+| Qwen3.8-Flash-Next | 24Q/2KV, 12Q/1KV, 6Q/1KV |
+| Qwen4-35B-A3B | 16Q/2KV, 8Q/1KV |
+
+The training kernels run on Hopper SM90, Blackwell SM100/SM103, and Rubin SM107.
+Blackwell SM120 is outside this support matrix. On SM100/SM103/SM107, indexed
+backward and bitmap backward with one KV head require the CUDA 13 build of CuTe
+DSL; Hopper SM90 supports both the CUDA 12 and CUDA 13 builds.
+
+For bitmap training, `T > 0`, `NB > 0`, and `T * Hq * 256 <= INT32_MAX`
+are required. `scale` is a finite host scalar, normally `1 / sqrt(256)`.
+
+The public functions select one of three architecture families internally:
 
 | Family | Forward kernel | Backward kernel |
 |---|---|---|
+| Hopper SM90 | `cudnn_frost_qsa_fprop_sm90`, `cudnn_frost_qsa_fprop_dense_sm90` | `cudnn_qsa_bwd_*` (shared metadata engine with SM90 WGMMA/TMA compute kernels) |
 | Blackwell SM100/SM103 | `cudnn_frost_qsa_fprop_sm100` | `cudnn_qsa_bwd_*` (dense pair, query-major, key-major and index kernels) |
 | Rubin SM107 | `cudnn_frost_qsa_fprop_sm107` | `cudnn_qsa_bwd_*` (the same engine with its SM107 dense pair and key-major kernels) |
 
 Kernel symbols are implementation details; Rubin kernels compile for SM107.
 Selection rows are compacted 16 bytes per lane on every architecture, preserving block order.
-CuTeDSL 4.7 or newer is
+CuTeDSL 4.8 or newer is
 required; Rubin also requires a build with the `sm_107a` target. On SM107 the
 backward runs Rubin flavors of the dense pair and key-major kernels,
 which use the oversized shared memory carveout and a 576-column TMEM allocation

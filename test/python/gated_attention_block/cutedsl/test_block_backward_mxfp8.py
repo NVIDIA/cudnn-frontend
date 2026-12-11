@@ -41,10 +41,12 @@ cell; the SDPA stage under the MXFP8 row's recipe (``_GRAD_TOL`` atol 0.08 / rto
 budget) against the row's own ONCE-ROUNDED reference, its per-Q-head partials (on their live rows) against the per-head reference (fp32 ``dk_part``,
 bf16 ``dv_part``) under the same recipe, and the bf16 bound FORM printed against the once-rounded fold and asserted against
 the FOLD-MODELLED one (dK once-rounded from fp32 partials, dV per-Q-head bf16 partials summed in the fold kernel's fixed
-order) once the first run recorded its margin; ``dh / dW_o / dW_*_norm`` against the oracle SEEDED with the block's own bf16
+order) once the first run recorded its margin; ``dW_o / dW_*_norm`` against the oracle SEEDED with the block's own bf16
 dQ / dK / dV under the bf16 block's bound, ``dW_qkvg`` in the row-budgeted form with its attribution (every row outside a row
 a ``dqkvg_t8`` code flip touched -- an e4m3 code of block ``(n, t // 32)`` differing from the oracle's bf16 band quantized at the
-kernel's own scale byte -- whose pre-cast band is itself inside its bound); end to end against the fold-modelled (M) oracle
+kernel's own scale byte -- whose pre-cast band is itself inside its bound), ``dh`` in the same form on the twin cast (every row
+outside holding a ``dqkvg8`` flip against the oracle's own cast, its pre-cast slab row inside its bands' bound) and inside the
+bound on every cell once the flips' term is removed; end to end against the fold-modelled (M) oracle
 (asserted in the row-budget form once measured), the once-rounded (M) and the unquantized-gradient (U) oracles (printed).
 
 Launch count: ``mxfp8_expected_launches`` (host-checkable, COMPUTED -- no typed count anywhere in this module): the block's
@@ -182,6 +184,14 @@ and end to end on that dataset in the (M) row-budget form -- inside the budget o
     s256_causal_b2_rope-rope_only    0.999996  0/512 (26.2)     0.999996  0/5120 (26.2)     0.999999  0/512 (2.62)   2/512 / 33/5120        inside
     s512_causal_b2_delayed-norm      0.999992  0/1024 (52.4)    0.999993  2/5120 (52.4)     0.999999  0/512 (5.24)   0/1024 / 50/5120       inside
     s1000_causal_b1_dgrad_only-norm  0.999993  0/1000 (51.2)    -         -                 0.999999  0/512 (5.12)   0/1000 / -             inside
+
+The seeded ``dh`` has since taken the flip-attributed form (``_assert_seeded_dh_flip_attributed``; the plain per-cell bound above
+held it until then).  ``dh`` is downstream of the ``dqkvg8`` twin of the cast whose flips the ``dW_qkvg`` form attributes, and the
+plain bound has no room for them: once the forward's E4M3 P cast moved to a 2^8 bias the 212-SM dataset put one ``dh`` cell of the
+fp4 module at 1.014 of it -- two near-amax dK_pre ``dqkvg8`` flips, 0.014 once they are removed (``test_block_backward_fp4.py``).
+This module on that dataset after the change: the seeded ``dh`` worst cell 0.222-0.871 (s992_dense_b1-norm), 0 rows outside on every
+cell, and 0.115-0.156 of the bound on every cell once the flips' term is removed (13308-106398 ``dqkvg8`` cells, about 1 %, differ
+from the oracle's cast).  The 204-SM dataset was not re-measured.
 """
 
 import dataclasses
@@ -236,6 +246,7 @@ from gated_block_stream_probe import park_the_default_stream  # noqa: E402
 from test_block_backward import (  # noqa: E402
     _ATOL_FRAC,
     _COMMON,
+    _COS_MIN,
     _GEOM_397B,
     _KNOBS,
     _MXFP8_LIVE_CONSTS,
@@ -1132,6 +1143,16 @@ def _oracle_seeded(res) -> dict:
     return _oracle(res, modelled=True, seeded=seed)
 
 
+def _band_frac(got: torch.Tensor, band_ref: torch.Tensor) -> torch.Tensor:
+    """Per cell, a bf16 band against its fp64 reference as a fraction of the bf16 block's bound (``_ATOL_FRAC x max|ref| + _RTOL x |ref|``).
+    An all-zero reference band has a zero bound: an exact match is 0 of it and any other value is infinitely outside -- never ``0 / 0``,
+    whose NaN would propagate through a row maximum across bands and compare False against 1.0, hiding another band's miss."""
+    ref64 = band_ref.double()
+    bound = _ATOL_FRAC[got.dtype] * ref64.abs().max() + _RTOL[got.dtype] * ref64.abs()
+    diff = (got.double() - ref64).abs()
+    return torch.where(bound > 0, diff / bound, torch.where(diff == 0, 0.0, math.inf))
+
+
 def _report_seeded_intermediates(res, v: dict, ref: dict) -> dict:
     """Localisation between B4 and the outputs (no new bound): the block's bf16 ``dqkvg`` bands (B3's dG, B5+B6's dQ_pre / dK_pre)
     against the seeded oracle's fp64 bands as a fraction of the bf16 block's bound, PRINTED; the slab's V band ``torch.equal`` the
@@ -1140,8 +1161,9 @@ def _report_seeded_intermediates(res, v: dict, ref: dict) -> dict:
     ``2^(e - 127)``: a flip of ``dqkvg_t8`` at ``[n, t]`` moves ``dW_qkvg`` row ``n`` by ``flip x deq(h_t)[:, t]``, a flip of ``dqkvg8``
     at ``[t, n]`` moves ``dh`` row ``t`` by ``flip x deq(w_qkvg_t)[:, n]``.  Returns that flip evidence for
     ``_assert_seeded_dw_qkvg_row_budgeted``: ``flips_t`` (bool ``[N, T]``), ``deq_t`` / ``deq_t_ref`` (fp32 ``[N, T]``: the kernel's
-    and the oracle's dequantized transposed gradient at the kernel's scales), ``dw_qkvg_rows`` / ``dh_rows`` and ``band_col_worst``
-    (per slab column: the PRE-cast band's worst cell as a fraction of its band's bound)."""
+    and the oracle's dequantized transposed gradient at the kernel's scales), ``dw_qkvg_rows`` / ``dh_rows`` and ``band_col_worst`` /
+    ``band_row_worst`` (per slab column / per slab row: the PRE-cast bands' worst cell as a fraction of its band's bound; the row
+    form is ``_assert_seeded_dh_flip_attributed``'s)."""
     _test_python_root()
     from sdpa.mxfp8_quant import e8m0_to_float
 
@@ -1152,16 +1174,19 @@ def _report_seeded_intermediates(res, v: dict, ref: dict) -> dict:
     bands = ((o_q, g.h_q, "dq_pre", "dq_pre"), (o_g, g.h_q, "dg", "dg"), (o_k, g.h_kv, "dk_pre", "dk_pre"), (o_v, g.h_kv, "dv", "dv_band"))
     ref_slab = torch.empty(t, n, dtype=torch.float64, device=dqkvg.device)
     band_col_worst = torch.empty(n, dtype=torch.float64, device=dqkvg.device)
+    band_row_worst = torch.zeros(t, dtype=torch.float64, device=dqkvg.device)
     for off, heads, name, key in bands:
         _report_close(_cols(dqkvg, off, heads, d), ref[key], f"band {name} vs the seeded oracle")
         band_ref = ref[key].reshape(t, heads * d)
         ref_slab[:, off : off + heads * d] = band_ref
-        band_bound = _ATOL_FRAC[dqkvg.dtype] * band_ref.abs().max() + _RTOL[dqkvg.dtype] * band_ref.abs()
-        band_col_worst[off : off + heads * d] = ((_cols(dqkvg, off, heads, d).reshape(t, heads * d).double() - band_ref).abs() / band_bound).amax(dim=0)
+        band_frac = _band_frac(_cols(dqkvg, off, heads, d).reshape(t, heads * d), band_ref)
+        band_col_worst[off : off + heads * d] = band_frac.amax(dim=0)
+        band_row_worst = torch.maximum(band_row_worst, band_frac.amax(dim=1))
     assert torch.equal(_cols(dqkvg, o_v, g.h_kv, d).contiguous(), v["dv"]), "the slab's V band is not bitwise the block's own dV slot"
     ref16 = ref_slab.to(torch.bfloat16)
     out = dict(
         band_col_worst=band_col_worst,
+        band_row_worst=band_row_worst,
         dw_qkvg_rows=torch.zeros(0, dtype=torch.long, device=dqkvg.device),
         dh_rows=torch.zeros(0, dtype=torch.long, device=dqkvg.device),
     )
@@ -1254,6 +1279,120 @@ def _assert_seeded_dw_qkvg_row_budgeted(res, v: dict, ref: dict, flip_ev: dict, 
     return worst
 
 
+def _assert_seeded_dh_flip_attributed(
+    got: torch.Tensor, ref64: torch.Tensor, deq: torch.Tensor, deq_ref: torch.Tensor, deq_w_t: torch.Tensor, band_row_worst: torch.Tensor, what: str
+) -> float:
+    """The SEEDED ``dh`` in the flip-attributed form, the twin of ``_assert_seeded_dw_qkvg_row_budgeted`` on the OTHER canonical cast:
+    ``dh = deq(dqkvg8) . deq(w_qkvg_t)^T``, and a ``dqkvg8`` e4m3 flip at ``[t, n]`` moves ``dh`` row ``t`` by ``flip x deq(w_qkvg_t)[:, n]``
+    -- near amax that is a large share of the bf16 bound of a cell, by itself (two dK_pre flips put one cell at 1.014 of the bound,
+    0.014 once they are removed).  Over ``deq`` / ``deq_ref`` (fp64 ``[T, N]``: the kernel's ``dqkvg8`` and the seeded oracle's own cast,
+    each dequantized through its own blob) and ``deq_w_t`` (fp64 ``[d_model, N]``): (1) the rows with a cell outside the bf16 block's
+    bound stay within ``_row_budget`` (keys = N); (2) EVERY such row holds a ``dqkvg8`` flip (a cell where the two dequantized casts
+    differ: a code or the block's scale byte); (3) for EVERY such row the PRE-cast slab row is itself inside the bf16 bound of its
+    bands (``band_row_worst``) -- the flip is the cast's rounding, not a band's miss; (4) the WHOLE ``dh``, every cell, is inside the
+    bf16 bound once the flips' term ``(deq - deq_ref) . deq_w_t^T`` is removed -- the error that is not the cast's keeps the bound the
+    plain form gave it; and the cosine floor of ``_assert_grad_close``.  Printed per row outside: its flip count, its pre-cast row's
+    worst, its worst before / after the flips' term is removed.  Returns the per-cell worst (``_report_close``)."""
+    assert torch.isfinite(got).all(), f"{what}: non-finite cells"
+    worst = _report_close(got, ref64, what)
+    t, dm = deq.shape[0], deq_w_t.shape[0]
+    got64, r64 = got.detach().double().reshape(t, dm), ref64.detach().double().reshape(t, dm)
+    deq, deq_ref, deq_w_t = deq.double(), deq_ref.double().to(deq.device), deq_w_t.double().to(deq.device)
+    bound = _ATOL_FRAC[got.dtype] * r64.abs().max() + _RTOL[got.dtype] * r64.abs()
+    flips = deq != deq_ref  # [T, N]
+    flip_term = (deq - deq_ref) @ deq_w_t.t()  # [T, d_model]: every flip's rank-1 contribution, at once
+    before = ((got64 - r64).abs() / bound).amax(dim=1)
+    after = ((got64 - r64 - flip_term).abs() / bound).amax(dim=1)
+    rows_out = torch.nonzero(before > 1.0).flatten()
+    n_out, n_rows = int(rows_out.numel()), t
+    budget = _row_budget(n_rows, deq.shape[1])
+    n_flips = flips.sum(dim=1)
+    band_row_worst = band_row_worst.to(rows_out.device)
+    unexplained = rows_out[n_flips[rows_out] == 0]
+    not_the_casts = rows_out[~(band_row_worst[rows_out] <= 1.0)]  # NaN-safe: an unmeasurable pre-cast row is not inside
+    for nn in rows_out.tolist():
+        print(
+            f"{what}: row {nn} outside the bf16 bound -- worst {before[nn].item():.3f} of the bound, {int(n_flips[nn])} dqkvg8 flips in its row, "
+            f"{after[nn].item():.3f} after removing their term; its pre-cast slab row at {band_row_worst[nn].item():.3f} of its bands' bound"
+        )
+    residual = after.max().item()
+    cos = _cos(got64, r64)
+    print(
+        f"{what}: {n_out} of {n_rows} rows outside the bf16 bound (row budget 1e-5 x rows x keys = {budget:.3g}), {int(unexplained.numel())} of them "
+        f"without a dqkvg8 flip, {int(not_the_casts.numel())} with the pre-cast slab row itself outside its bands' bound; {int(flips.sum())} of "
+        f"{flips.numel()} dqkvg8 cells differ from the oracle's cast; worst cell {residual:.3f} of the bound once their term is removed; cos={cos:.6f}"
+    )
+    assert n_out <= budget, f"{what}: {n_out} of {n_rows} rows outside the bf16 bound exceed the row budget {budget:.3g} -- rows {rows_out.tolist()}"
+    assert unexplained.numel() == 0, f"{what}: rows {unexplained.tolist()} are outside the bf16 bound and hold no dqkvg8 flip (not the cast's flip class)"
+    assert not_the_casts.numel() == 0, (
+        f"{what}: rows {not_the_casts.tolist()} are outside the bf16 bound and their PRE-cast slab rows are themselves outside the bands' bound "
+        f"({[round(x, 3) for x in band_row_worst[not_the_casts].tolist()]} of it): a miss of a band upstream of the cast"
+    )
+    assert residual <= 1.0, f"{what}: worst cell {residual:.3f} of the bf16 bound once the dqkvg8 flips' term is removed (row {int(after.argmax())})"
+    assert cos >= _COS_MIN, f"{what}: cos={cos:.6f} < {_COS_MIN}"
+    return worst
+
+
+def _dh_flip_fixture(*, t: int = 512, n: int = 512, dm: int = 32, seed: int = 0) -> tuple:
+    """A CPU fixture of ``_assert_seeded_dh_flip_attributed``'s inputs: the oracle's dequantized cast ``deq_ref`` ``[t, n]``, the block's
+    ``deq`` = the same with ONE single-step e4m3 flip at ``[3, 5]`` (384 -> 416, the ``[256, 512)`` binade's step of 32 at unit scale),
+    ``deq(w_qkvg_t)`` ``[dm, n]`` with a large entry ``[0, 5]`` so the flip moves ``dh[3, 0]`` by 128; the block's ``dh`` the fp64 GEMM of
+    its own operands rounded to bf16, the reference the oracle's in fp64.  Returns ``(got, ref64, deq, deq_ref, deq_w_t, band_row_worst)``."""
+    gen = torch.Generator().manual_seed(seed)
+    deq_ref = torch.round(torch.randn(t, n, generator=gen, dtype=torch.float64) * 16.0)
+    deq_ref[3, 5] = 384.0
+    deq = deq_ref.clone()
+    deq[3, 5] = 416.0
+    deq_w_t = torch.randn(dm, n, generator=gen, dtype=torch.float64)
+    deq_w_t[0, 5] = 4.0
+    got = (deq @ deq_w_t.t()).to(torch.bfloat16)
+    ref64 = deq_ref @ deq_w_t.t()
+    return got, ref64, deq, deq_ref, deq_w_t, torch.zeros(t, dtype=torch.float64)
+
+
+def test_seeded_dh_flip_attributed_form_rejects_what_the_cast_does_not_explain():
+    """The seeded ``dh`` form's mutation pin (host, no device).  One legitimate ``dqkvg8`` flip (``_dh_flip_fixture``) puts exactly its
+    ``dh`` row outside the bf16 bound: the plain form (``_assert_grad_close``) REJECTS it, the flip-attributed form accepts it.  The same
+    inputs with (a) a cell of an UNFLIPPED row moved, (b) the flipped row's pre-cast slab row outside its bands' bound, (c) a second
+    error in the flipped row on top of the flip must each be REJECTED, by the attribution, the pre-cast condition and the post-flip
+    residual respectively; so must (d) a band miss on that row next to an all-zero reference band (``_band_frac``: 0 for an exact
+    match of a zero band, infinite otherwise, never NaN) and (e) a NaN pre-cast row maximum."""
+    got, ref64, deq, deq_ref, deq_w_t, band_row_worst = _dh_flip_fixture()
+    outside = torch.nonzero(_rows_outside_mask(got, ref64)).flatten().tolist()
+    assert outside == [3], f"the flipped row (and only it) must be outside the bf16 bound, got {outside}"
+    with pytest.raises(AssertionError):
+        _assert_grad_close(got, ref64, "plain form (one legitimate flip)")
+    assert _assert_seeded_dh_flip_attributed(got, ref64, deq, deq_ref, deq_w_t, band_row_worst, "control (one legitimate flip)") > 1.0
+    unflipped = got.clone()
+    unflipped[100, 7] += 1000.0
+    with pytest.raises(AssertionError, match="hold no dqkvg8 flip"):
+        _assert_seeded_dh_flip_attributed(unflipped, ref64, deq, deq_ref, deq_w_t, band_row_worst, "mutant (a): an unflipped row moved")
+    upstream = band_row_worst.clone()
+    upstream[3] = 1.5
+    with pytest.raises(AssertionError, match="PRE-cast slab rows"):
+        _assert_seeded_dh_flip_attributed(got, ref64, deq, deq_ref, deq_w_t, upstream, "mutant (b): the band upstream of the cast missed")
+    on_top = got.clone()
+    on_top[3, 1] += 1000.0
+    with pytest.raises(AssertionError, match="flips' term is removed"):
+        _assert_seeded_dh_flip_attributed(on_top, ref64, deq, deq_ref, deq_w_t, band_row_worst, "mutant (c): an error on top of the flip")
+    # an all-zero reference band next to a missed one on the flipped row: the row maximum must stay the miss, never NaN
+    t = got.shape[0]
+    zero_band = _band_frac(torch.zeros(t, 8, dtype=torch.bfloat16), torch.zeros(t, 8, dtype=torch.float64))
+    assert bool((zero_band == 0).all()), "an exact match of an all-zero band is 0 of its bound"
+    moved = torch.zeros(t, 8, dtype=torch.bfloat16)
+    moved[3, 2] = 2.0**-20
+    assert math.isinf(_band_frac(moved, torch.zeros(t, 8, dtype=torch.float64))[3, 2].item()), "any value against an all-zero band is outside it"
+    missed = band_row_worst.clone()
+    missed[3] = 1.2
+    across = torch.maximum(zero_band.amax(dim=1), missed)
+    with pytest.raises(AssertionError, match="PRE-cast slab rows"):
+        _assert_seeded_dh_flip_attributed(got, ref64, deq, deq_ref, deq_w_t, across, "mutant (d): a band miss next to an all-zero band")
+    unmeasured = band_row_worst.clone()
+    unmeasured[3] = math.nan
+    with pytest.raises(AssertionError, match="PRE-cast slab rows"):
+        _assert_seeded_dh_flip_attributed(got, ref64, deq, deq_ref, deq_w_t, unmeasured, "mutant (e): a NaN pre-cast row")
+
+
 # ---------------------------------------------------------------------------
 # ACCEPT (Rubin)
 # ---------------------------------------------------------------------------
@@ -1269,8 +1408,9 @@ def test_mxfp8_stage_localised_bounds(cell):
     it in place); B7 / B8 under the GEMM bound on fp64 of the operands dequantized THROUGH THE BLOBS (the orientation guard);
     the SDPA stage under the row's recipe against its once-rounded reference per gradient, the kernel's per-Q-head partials
     (fp32 ``dk_part``, bf16 ``dv_part``) against the per-head reference under the same recipe, the bf16 bound FORM printed against
-    the once-rounded fold and the fold-modelled one (asserted once the first run recorded it); ``dh / dW_o / dW_*_norm`` against
-    the oracle SEEDED with the block's own dQ / dK / dV, ``dW_qkvg`` row-budgeted with its attribution on ``dqkvg_t8`` flips."""
+    the once-rounded fold and the fold-modelled one (asserted once the first run recorded it); ``dW_o / dW_*_norm`` against
+    the oracle SEEDED with the block's own dQ / dK / dV, ``dW_qkvg`` row-budgeted with its attribution on ``dqkvg_t8`` flips, ``dh``
+    with its attribution on ``dqkvg8`` flips and inside the bound once their term is removed."""
     res = _cell_backward(cell)
     blk, g, sc, sp, saved = res.blk, res.geom, res.scalars, res.spec, res.saved
     b, s, d = res.batch, res.seq_len, g.d_head
@@ -1290,9 +1430,9 @@ def test_mxfp8_stage_localised_bounds(cell):
         b64 = mx_dequant_rowwise_2d(res.art["h_t"], res.art["h_t_sf"]).double()  # [d_model, T] through the caller's blob
         _gemm_bound(res.grads["dw_qkvg"], a64 @ b64.t(), "B7 dW_qkvg = dqkvg_t8 . h_t^T (block scales through the blobs)")
     if blk.need_dh:
-        a64 = mx_dequant_rowwise_2d(v["dqkvg8"], v["sf_dqkvg"]).double()  # [T, N]
-        b64 = mx_dequant_rowwise_2d(res.art["w_qkvg_t"], res.art["w_qkvg_t_sf"]).double()  # [d_model, N]
-        _gemm_bound(res.grads["dh"].view(t, g.d_model), a64 @ b64.t(), "B8 dh = dqkvg8 . w_qkvg_t^T (block scales through the blobs)")
+        deq_dqkvg8 = mx_dequant_rowwise_2d(v["dqkvg8"], v["sf_dqkvg"]).double()  # [T, N]
+        deq_w_qkvg_t = mx_dequant_rowwise_2d(res.art["w_qkvg_t"], res.art["w_qkvg_t_sf"]).double()  # [d_model, N]
+        _gemm_bound(res.grads["dh"].view(t, g.d_model), deq_dqkvg8 @ deq_w_qkvg_t.t(), "B8 dh = dqkvg8 . w_qkvg_t^T (block scales through the blobs)")
     # --- the SDPA stage: bitwise the row's own pre-pass, then the row's recipe against its once-rounded reference ---------
     _assert_sdpa_stage_bitwise_the_rows_own_pre_pass(res, v)
     grad_tol, assert_close_fp8_grad = _row_tol()
@@ -1333,9 +1473,13 @@ def test_mxfp8_stage_localised_bounds(cell):
     ref = _oracle_seeded(res)
     flip_ev = _report_seeded_intermediates(res, v, ref)
     worst = {}
-    for name in ("dh", "dw_o"):
-        if res.grads[name] is not None:
-            worst[name] = _assert_grad_close(res.grads[name], ref[name], f"{name} vs the seeded oracle")
+    if res.grads["dh"] is not None:
+        deq_ref = mx_dequant_rowwise_2d(ref["dqkvg8"], ref["dqkvg_sf"])  # the seeded oracle's own dqkvg8 cast, through its blob
+        worst["dh"] = _assert_seeded_dh_flip_attributed(
+            res.grads["dh"], ref["dh"], deq_dqkvg8, deq_ref, deq_w_qkvg_t, flip_ev["band_row_worst"], "dh vs the seeded oracle"
+        )
+    if res.grads["dw_o"] is not None:
+        worst["dw_o"] = _assert_grad_close(res.grads["dw_o"], ref["dw_o"], "dw_o vs the seeded oracle")
     if res.grads["dw_qkvg"] is not None:
         worst["dw_qkvg"] = _assert_seeded_dw_qkvg_row_budgeted(res, v, ref, flip_ev, "dw_qkvg vs the seeded oracle")
     for name in ("dw_q_norm", "dw_k_norm"):
