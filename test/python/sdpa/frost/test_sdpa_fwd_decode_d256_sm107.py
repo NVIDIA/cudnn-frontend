@@ -138,12 +138,14 @@ def _code_lines(src):
 
 
 _BI_BRANCH = re.compile(r"^(\s*)(?:el)?if cutlass\.const_expr\((?:BI(?:\)| and )|KEY_MASK\)|GATHER\)|GATHER_FENCE\))")
+# ``not BI or ...`` holds whenever BI is false: its body is the arm both arches compile.
+_NOT_BI_BRANCH = re.compile(r"^(\s*)if cutlass\.const_expr\(not BI or ")
 
 
 def _without_bi_branches(src):
     """The SM100 body with the batch-invariant class's branches taken false: every ``if cutlass.const_expr(BI...)`` body
     (and its ``key_mask`` input's ``KEY_MASK`` branches and its small-page gather stage's ``GATHER`` / ``GATHER_FENCE``
-    branches) dropped and its ``else:`` body kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
+    branches) dropped and its ``else:`` body kept, dedented; an ``if cutlass.const_expr(not BI or ...)`` body is kept, dedented. ``BI``, ``KEY_MASK`` and ``GATHER`` are compile-time constants
     that are false whenever the config has no ``BI`` / ``KEY_MASK`` / ``GATHER_WARPS`` field (every SM107 config), so the
     kept text is what both arches compile and stays compared line for line."""
     lines, out, i = src.splitlines(), [], 0
@@ -152,6 +154,16 @@ def _without_bi_branches(src):
         return len(ln) - len(ln.lstrip())
 
     while i < len(lines):
+        m = _NOT_BI_BRANCH.match(lines[i])
+        if m:
+            k = len(m.group(1))
+            while not lines[i].rstrip().endswith(":"):
+                i += 1
+            i += 1
+            while i < len(lines) and (not lines[i].strip() or depth(lines[i]) > k):
+                out.append(lines[i][4:])
+                i += 1
+            continue
         m = _BI_BRANCH.match(lines[i])
         if not m:
             out.append(lines[i])
