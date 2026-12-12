@@ -134,10 +134,11 @@ Everything the entry does not serve is declined by name: `TypeError` for a non-t
 256 in 256 .. 8192), `pdl_release=True` without `pdl=True`, a shape (a `gate` whose row count is not `attn`'s included), a
 row stride of an input that is not whole 16-byte vectors, an alignment, a device mismatch, an overlap, or an empty call;
 `NotImplementedError` for a structurally valid width other than 6144, a row count above 160, an input that is not contiguous
-along its last axis, an output that is not contiguous, a compute capability outside 10.x, and the CuTe DSL gates (not
-installed, below 4.8.0, without the part's target, or with a compiler that cannot assemble it). The operand checks import no
-DSL module and run before every launch; the architecture gate and the DSL gates run in `compile()`, before the kernel module
-is imported.
+along its last axis, an output that is not contiguous, an operand whose lazy negative bit is set (`Tensor.is_neg()`, for
+example `.imag` of a conjugated complex tensor: its values are the negation of the bytes the kernel reads and writes), a
+compute capability outside 10.x, and the CuTe DSL gates (not installed, below 4.8.0, without the part's target, or with a
+compiler that cannot assemble it). The operand checks import no DSL module and run before every launch; the architecture
+gate and the DSL gates run in `compile()`, before the kernel module is imported.
 
 ## Launch knobs and the caller's obligations
 

@@ -340,6 +340,45 @@ def test_typed_declines_name_the_operand(name):
         _bind(ops)
 
 
+@pytest.mark.parametrize("name", entry.INPUT_SLOTS + entry.OUTPUT_SLOTS)
+def test_declines_a_view_whose_lazy_negative_bit_is_set(name):
+    """A launch reads and writes the bytes at an operand's address, and the values of a view with torch's lazy negative bit are
+    the NEGATION of those bytes: the kernel would read the opposite sign of such an input, and the caller would read the
+    opposite sign of what the launch stored into such an output.  Every operand declines the view by name, in front of the
+    compile, the allocation and the launch; the tensor of the same address, shape, strides and dtype without the bit is
+    served, and so is the view resolved to a tensor of its own.  ``scales`` is the view a public operation returns -- ``.imag``
+    of a conjugated complex tensor, contiguous at one row; no complex dtype has bf16 or E4M3 parts, so the other operands take
+    the bit from the view operation behind it."""
+    rows = 1 if name == "scales" else 3
+    ops = _host_operands(rows)
+    if name == "scales":
+        z = torch.ones((1, 1), dtype=torch.complex64)
+        plain, lazy = torch.view_as_real(z)[..., 1], z.conj().imag
+    else:
+        plain = ops[name]
+        lazy = torch._neg_view(plain)
+    assert lazy.is_neg() and not lazy.is_conj() and not plain.is_neg() and lazy.is_contiguous()
+    assert (lazy.data_ptr(), lazy.dtype, lazy.shape, lazy.stride()) == (plain.data_ptr(), plain.dtype, plain.shape, plain.stride())
+    served, declined = dict(ops, **{name: plain}), dict(ops, **{name: lazy})
+    assert _bind(served) == rows and _check(served, device_cc=(10, 0)) == rows, "the same bytes without the bit"
+    if plain.dtype != E4M3:  # torch does not negate E4M3: a view of it with the bit cannot even be read back
+        plain.fill_(0.5)
+        assert torch.equal(lazy.float(), -plain.float()), "the view's values are the negation of the stored ones"
+        resolved = lazy.resolve_neg()
+        assert not resolved.is_neg() and _bind(dict(ops, **{name: resolved})) == rows, "the view resolved to a tensor of its own"
+    pattern = f"needs {name} without the lazy negative bit"
+    with pytest.raises(NotImplementedError, match=pattern):
+        _bind(declined)
+    with pytest.raises(NotImplementedError, match=pattern):
+        _check(declined, device_cc=(10, 0))
+    k = make_row_entry("cpu")
+    with pytest.raises(NotImplementedError, match=pattern):
+        k(**declined)
+    assert not k.compiled and not k.buffers, "declined in front of the compile, the allocation and the launch"
+    with pytest.raises(NotImplementedError, match="CUDA devices only"):  # the checks passed: the next gate is the device's
+        k(**served)
+
+
 def test_only_the_live_rows_of_an_output_count_as_written():
     """The overlap rule follows what a launch touches: the rows of a taller output past the call's rows may share bytes with
     another operand; its live rows may not."""
@@ -2038,7 +2077,13 @@ def test_warm_entry_rejects_a_bad_binding_before_the_compiled_kernel_is_looked_u
     with pytest.raises(NotImplementedError, match=f"at most {MAX_ROWS} rows"):
         tall = torch.zeros(1, WIDTH, dtype=BF16, device=dev).expand(MAX_ROWS + 1, WIDTH)
         k(tall, tall, **sentinel)
+    z = torch.ones((1, 1), device=dev, dtype=torch.complex64)  # its ``.conj().imag``: a contiguous fp32 view with the lazy negative bit
+    with pytest.raises(NotImplementedError, match="needs scales without the lazy negative bit"):
+        k(attn[:1], gate[:1], codes=sentinel["codes"], scales=z.conj().imag)
+    with pytest.raises(NotImplementedError, match="needs attn without the lazy negative bit"):
+        k(torch._neg_view(attn), gate, **sentinel)
     torch.cuda.synchronize()
+    assert torch.view_as_real(z).flatten().tolist() == [1.0, 0.0], "a declined warm call wrote the storage under the view"
     _assert_untouched(sentinel, 0, "a declined warm call", codes_fill=0x77, scales_fill=-3.0)
     _assert_same(_snap(k, attn, gate), want, "the entry after the declines")
 
