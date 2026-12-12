@@ -1,0 +1,111 @@
+{
+  "inputs": {
+    "attn_sink": {
+      "dtype": "torch.float32",
+      "sha256": "dcb2d4e4bab11380ebe81cdf1e1773d34701dfba92dcc3bffa6fb4c23d75903a",
+      "shape": [
+        64
+      ]
+    },
+    "dout": {
+      "dtype": "torch.float16",
+      "sha256": "8190c851e83be9c08845ee8ccbf3f18fc3edd32d5046873690f8ae6cf1a002a8",
+      "shape": [
+        11,
+        64,
+        512
+      ]
+    },
+    "kv": {
+      "dtype": "torch.float16",
+      "sha256": "9c4a58c3547a3f08bb3d9fd962850585de68f2f12ca5d7070d3a6ea61698681c",
+      "shape": [
+        195,
+        576
+      ]
+    },
+    "q": {
+      "dtype": "torch.float16",
+      "sha256": "25733cff2838eb0e0459a9ae517e50f4afc06e02e84eb29f049ada7079147059",
+      "shape": [
+        11,
+        64,
+        576
+      ]
+    },
+    "topk_idxs": {
+      "dtype": "torch.int32",
+      "sha256": "19555850e9971e7d0abdc848a17fee904e5dd273fca68c1424eb9527e80a272c",
+      "shape": [
+        11,
+        64
+      ]
+    }
+  },
+  "outputs": {
+    "d_sink": {
+      "dtype": "torch.float32",
+      "sha256": "92cc07ab2cec2f7e9e003e426a2828800a0373f8c4d05f20becfaadef0fb587f",
+      "shape": [
+        64
+      ]
+    },
+    "dkv": {
+      "dtype": "torch.float32",
+      "sha256": "c6fab4f250dc7ee76c7599c103f163693d7895ee54a73cde3d481cbca891f022",
+      "shape": [
+        195,
+        576
+      ]
+    },
+    "dq": {
+      "dtype": "torch.float16",
+      "sha256": "11edc60765cab28bc36ccd4b312cc2397cf5904cf5cc0e2f65788e26fd37810e",
+      "shape": [
+        11,
+        64,
+        576
+      ]
+    },
+    "lse": {
+      "dtype": "torch.float32",
+      "sha256": "047f6037fc6f834895f22219232139502a016654213b18dc388e99b39f9bcc47",
+      "shape": [
+        11,
+        64
+      ]
+    },
+    "max_logits": {
+      "dtype": "torch.float32",
+      "sha256": "2d66d2f1da2d597e66030a3643856fde1edac122db10289fb0b65dd6e22c03c2",
+      "shape": [
+        11,
+        64
+      ]
+    },
+    "out": {
+      "dtype": "torch.float16",
+      "sha256": "921de8ec62865ad57f3449f90943075db64a5451f52a111c2ebced4223264f79",
+      "shape": [
+        11,
+        64,
+        512
+      ]
+    }
+  },
+  "runtime": {
+    "cuda": "13.0",
+    "cuda_driver": 13000,
+    "cudnn": 92000,
+    "cutlass": "4.8.0",
+    "gpu": "NVIDIA L20X",
+    "sm": [
+      9,
+      0
+    ],
+    "sm_count": 132,
+    "torch": "2.12.1+cu130",
+    "tvm_ffi": "0.1.11"
+  },
+  "schema": 1
+}
