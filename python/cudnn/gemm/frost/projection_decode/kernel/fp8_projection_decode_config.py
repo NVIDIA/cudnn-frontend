@@ -7,10 +7,13 @@ entry (``projection_decode/fp8_projection_decode.py``) validates and picks on a 
 
 TWO KINDS OF KNOBS, kept in two types so that one can never reach the other:
 
-* ``Numerics(GEOM, SPLIT_K)`` -- what the BYTES depend on.  ``out[t, n] = bf16(scale * sum_k activation[t, k] * weight[n, k])`` with fp32
-  accumulation: the K axis is cut into ``SPLIT_K`` equal slices (one CTA of a cluster each), every slice is one tensor-core chain over its
-  128-element K tiles in ascending K, the slice sums are added in slice order, the sum is scaled and cast once.  ``SPLIT_K`` therefore
-  changes the fp32 association: it is fixed for the life of a host entry and is never a function of the row count.
+* ``Numerics(GEOM, SPLIT_K, SCALE_FORM)`` -- what the BYTES depend on.  ``out[t, n] = bf16(scale * sum_k activation[t, k] * weight[n, k])``
+  with fp32 accumulation: the K axis is cut into ``SPLIT_K`` equal slices (one CTA of a cluster each), every slice is one tensor-core
+  chain over its 128-element K tiles in ascending K, the slice sums are added in slice order, the sum is scaled and cast once.
+  ``SPLIT_K`` therefore changes the fp32 association: it is fixed for the life of a host entry and is never a function of the row count.
+  ``SCALE_FORM`` says what ``scale`` is: ``"per_tensor"`` = ONE fp32 element; ``"per_channel_row"`` = one fp32 per weight row times one
+  fp32 per activation row, ``scale[t, n] = fp32(weight_scale[n] * activation_scale[t])`` -- that product is one more fp32 rounding in
+  front of the scale multiply, so the two forms are different byte classes of one geometry and split.
 * ``Form(MMA_M, STAGES, TMEM_COLS, TOKEN_TILE, PREWAIT_WEIGHTS, HOLD_TMEM)`` -- performance only: the weight rows per CTA, the depth of
   the operand ring, the tensor-memory columns a CTA allocates, the token tile, whether the weight stream runs ahead of the
   dependent-launch wait and when the epilogue releases the tensor memory.  None of them enters a sum.  :func:`pick` returns a ``Form``
@@ -23,7 +26,9 @@ that goes with it: the ring is lowered until the grid fits one wave on the part.
 -- the row was not measured with this entry, the ring is lowered only until a CTA fits the part's per-CTA shared memory, and the grid may
 take more than one wave -- and its pick releases the tensor memory late (``HOLD_TMEM_CLASSES``), so that a CTA's accumulator registers
 are consumed before another CTA of the same launch can be given its columns.  ``Cfg.SYMBOL_TEXT`` is the text a rendering of those
-classes carries in its kernel symbol (the classes of ``SHAPE_SYMBOL_CLASSES`` keep the symbol they were validated with).
+classes carries in its kernel symbol (the classes of ``SHAPE_SYMBOL_CLASSES`` keep the symbol they were validated with).  Every class of
+the per-channel-row scale form runs its row as written, and that form ships the late release ONLY: a caller's own ``Form`` that releases
+early is declined by name there, and so is the 128-row weight tile at a split above one (:func:`validate_cfg`).
 
 LEDGERS.  Shared memory: :func:`smem_bytes` mirrors the kernel's allocation order (the buffer table of the kernel module) and is what the
 launch reserves; ``Cfg.SMEM_RESIDENT`` = how many CTAs of that footprint shared memory lets the launcher place on one SM (an upper
@@ -61,6 +66,10 @@ MAILBOX_ALIGN_BYTES = 128
 SMEM_ALIGN_BYTES = 128
 SMEM_CTA_RESERVE_BYTES = 1024  # per-CTA shared memory the launcher accounts beside the kernel's own reservation
 OPERAND_ALIGN_BYTES = 32  # every tensor operand's base address (the compiled entry assumes it)
+SCALE_ALIGN_BYTES = 4  # the base address of an fp32 scale operand
+SCALE_PER_TENSOR = "per_tensor"  # scale = ONE fp32 element
+SCALE_PER_CHANNEL_ROW = "per_channel_row"  # scale = (one fp32 per weight row, one fp32 per activation row)
+SCALE_FORMS = (SCALE_PER_TENSOR, SCALE_PER_CHANNEL_ROW)
 
 # Barrier init counts: SUM(issuing lanes) == init (the barrier table of the kernel module).
 FULL_BAR_ARRIVERS = 2  # one elected lane of the weight loader + one elected lane of the activation loader, each with its expect-tx
@@ -106,23 +115,45 @@ class Geometry:
         return f"out features {self.OUT_FEATURES}, in features {self.IN_FEATURES}"
 
 
-#: the geometries the kernel was validated on; the host entry declines any other by name (the structural validator admits more, unmeasured)
-SERVED_GEOMETRIES = (Geometry(4608, 8192), Geometry(8192, 2048), Geometry(5120, 6144), Geometry(16384, 5120), Geometry(14336, 5120))
+#: the geometries served in at least one scale form (``SERVED_CLASSES`` says in which, and at which split); the host entry declines any
+#: other by name (the structural validator admits more, unmeasured)
+SERVED_GEOMETRIES = (
+    Geometry(4608, 8192),
+    Geometry(8192, 2048),
+    Geometry(5120, 6144),
+    Geometry(16384, 5120),
+    Geometry(14336, 5120),
+    Geometry(5120, 10240),
+    Geometry(34816, 5120),
+    Geometry(5120, 17408),
+)
+
+
+def check_scale_form(scale_form) -> str:
+    """``scale_form`` as one of ``SCALE_FORMS`` (None = ``"per_tensor"``): ``ValueError`` naming the vocabulary for anything else."""
+    if scale_form is None:
+        return SCALE_PER_TENSOR
+    if not isinstance(scale_form, str) or scale_form not in SCALE_FORMS:
+        raise ValueError(f"{NAME}: scale_form must be one of {SCALE_FORMS} (None = {SCALE_PER_TENSOR!r}), got {scale_form!r}")
+    return scale_form
 
 
 @dataclass(frozen=True)
 class Numerics:
-    """What the output bytes are a function of (on one runtime): the geometry and the number of K slices."""
+    """What the output bytes are a function of (on one runtime): the geometry, the number of K slices and the scale form."""
 
     GEOM: Geometry
     SPLIT_K: int
+    SCALE_FORM: str = SCALE_PER_TENSOR
 
     def describe(self) -> str:
-        return f"{self.GEOM.describe()}, split_k {self.SPLIT_K}"
+        form = "" if self.SCALE_FORM == SCALE_PER_TENSOR else f", scale_form {self.SCALE_FORM!r}"
+        return f"{self.GEOM.describe()}, split_k {self.SPLIT_K}{form}"
 
 
-#: the validated byte classes (a reference check each; a measured pick at the first three, a table row run as written at the others);
-#: every other ``(geometry, split_k)`` is declined by name
+#: the served byte classes (a measured pick at the first three, a table row run as written at the others); every other
+#: ``(geometry, split_k, scale_form)`` is declined by name.  On which parts a class was validated is the status page's statement, not
+#: this tuple's.  APPEND ONLY: the three class sets below are slices of this tuple.
 SERVED_CLASSES = (
     Numerics(Geometry(4608, 8192), 4),
     Numerics(Geometry(4608, 8192), 2),
@@ -131,6 +162,11 @@ SERVED_CLASSES = (
     Numerics(Geometry(5120, 6144), 2),
     Numerics(Geometry(16384, 5120), 1),
     Numerics(Geometry(14336, 5120), 1),
+    Numerics(Geometry(5120, 10240), 2, SCALE_PER_CHANNEL_ROW),
+    Numerics(Geometry(14336, 5120), 1, SCALE_PER_CHANNEL_ROW),
+    Numerics(Geometry(5120, 6144), 2, SCALE_PER_CHANNEL_ROW),
+    Numerics(Geometry(34816, 5120), 4, SCALE_PER_CHANNEL_ROW),
+    Numerics(Geometry(5120, 17408), 2, SCALE_PER_CHANNEL_ROW),
 )
 
 #: the classes whose pick is lowered to ONE wave (rule 3 of :func:`pick`): the classes that rule was measured on.  Every other served
@@ -157,7 +193,8 @@ class Form:
     predecessor's output); False = every loader waits, the control arm.  ``HOLD_TMEM``: False = the epilogue releases the tensor memory
     right after its accumulator read and that read's ``tcgen05.wait`` (the deallocation then overlaps the reduction); True = it holds the
     columns until every register read from them is consumed and releases them as the last instruction of its role, which moves the
-    deallocation behind the output store (the CTA ends that much later)."""
+    deallocation behind the output store (the CTA ends that much later).  The per-channel-row scale form takes ``HOLD_TMEM=True`` only,
+    and at a split above one the 64-row weight tile only."""
 
     MMA_M: int = 64
     STAGES: int = 7
@@ -211,8 +248,9 @@ def smem_bytes(mma_m: int, token_tile: int, split_k: int, stages: int) -> int:
 @dataclass(frozen=True)
 class Cfg:
     """One compiled rendering: the numerics, the form resolved for ``ROWS``, the launch knobs (``PDL``: the launch carries the
-    programmatic-stream-serialization attribute and the activation loader waits for the predecessor; ``PDL_RELEASE``: the weight loader
-    releases the successor after its last issue) and the part's readings.  Hashable: it is the host entry's compile key."""
+    programmatic-stream-serialization attribute and the activation loader waits for the predecessor -- in the per-channel-row scale
+    form the epilogue threads wait too, above their read of the scale vectors; ``PDL_RELEASE``: the weight loader releases the
+    successor after its last issue) and the part's readings.  Hashable: it is the host entry's compile key."""
 
     GEOM: Geometry
     SPLIT_K: int
@@ -228,10 +266,11 @@ class Cfg:
     SMEM_PER_SM_BYTES: int = SM100_SMEM_PER_SM_BYTES
     SMEM_OPTIN_BYTES: int = SM100_SMEM_OPTIN_BYTES
     SM_COUNT: int = SM100_SM_COUNT
+    SCALE_FORM: str = SCALE_PER_TENSOR
 
     @property
     def NUMERICS(self) -> Numerics:
-        return Numerics(self.GEOM, self.SPLIT_K)
+        return Numerics(self.GEOM, self.SPLIT_K, self.SCALE_FORM)
 
     @property
     def FORM(self) -> Form:
@@ -299,12 +338,15 @@ class Cfg:
     @property
     def SYMBOL_TEXT(self) -> str:
         """The text of this rendering in its kernel symbol, right behind the kernel's name: ``n<OUT_FEATURES>k<IN_FEATURES>s<SPLIT_K>
-        r<ROWS>_m<MMA_M>g<STAGES>t<TOKEN_TILE>c<TMEM_COLS>_w<PREWAIT_WEIGHTS>h<HOLD_TMEM>p<PDL>q<PDL_RELEASE>`` -- every field the
-        rendered kernel depends on (the part's readings are not among them), at most 41 characters, so two renderings that differ in
-        one of them never share a symbol.  Empty for a class of ``SHAPE_SYMBOL_CLASSES``, whose symbol names the weight's shape only."""
+        r<ROWS>_m<MMA_M>g<STAGES>t<TOKEN_TILE>c<TMEM_COLS>_w<PREWAIT_WEIGHTS>h<HOLD_TMEM>p<PDL>q<PDL_RELEASE>``, with ``v1`` appended in
+        the per-channel-row scale form and nothing in the per-tensor form -- every field the rendered kernel depends on (the part's
+        readings are not among them), at most 41 characters in the per-tensor form and 43 in the per-channel-row form, so two
+        renderings that differ in one of them never share a symbol.  Empty for a class of ``SHAPE_SYMBOL_CLASSES``, whose symbol names
+        the weight's shape only."""
         if self.NUMERICS in SHAPE_SYMBOL_CLASSES:
             return ""
         flags = f"w{int(self.PREWAIT_WEIGHTS)}h{int(self.HOLD_TMEM)}p{int(self.PDL)}q{int(self.PDL_RELEASE)}"
+        flags += "v1" if self.SCALE_FORM == SCALE_PER_CHANNEL_ROW else ""
         return f"n{self.N}k{self.K}s{self.SPLIT_K}r{self.ROWS}_m{self.MMA_M}g{self.STAGES}t{self.TOKEN_TILE}c{self.TMEM_COLS}_{flags}"
 
     def describe(self) -> str:
@@ -314,21 +356,52 @@ class Cfg:
         )
 
 
-def check_geometry(geometry) -> Geometry:
-    """``geometry`` as a served ``Geometry``: ``TypeError`` for another type, ``NotImplementedError`` (by name) for one not validated."""
+def served_scale_forms(geometry: Geometry) -> Tuple[str, ...]:
+    """The scale forms a geometry has a served class in, in the order of ``SCALE_FORMS``."""
+    return tuple(f for f in SCALE_FORMS if any(c.GEOM == geometry and c.SCALE_FORM == f for c in SERVED_CLASSES))
+
+
+def _served_note(scale_form: str) -> str:
+    """What a decline says behind the classes it names: "(validated)" in the per-tensor form (the fixed wording of those declines),
+    the form itself in the per-channel-row form."""
+    return " (validated)" if scale_form == SCALE_PER_TENSOR else f" under scale_form {scale_form!r}"
+
+
+def check_geometry(geometry, scale_form: Optional[str] = None) -> Geometry:
+    """``geometry`` as a served ``Geometry``: ``TypeError`` for another type, ``NotImplementedError`` (by name) for one no scale form
+    serves -- the message names the geometries served in ``scale_form`` (None = ``"per_tensor"``)."""
     if not isinstance(geometry, Geometry):
         raise TypeError(f"{NAME}: geometry must be a fp8_projection_decode_config.Geometry, got {type(geometry).__name__}")
     if geometry not in SERVED_GEOMETRIES:
-        raise NotImplementedError(f"{NAME} serves {'; '.join(g.describe() for g in SERVED_GEOMETRIES)} (validated); got {geometry.describe()}")
+        scale_form = check_scale_form(scale_form)
+        served = "; ".join(g.describe() for g in SERVED_GEOMETRIES if scale_form in served_scale_forms(g))
+        raise NotImplementedError(f"{NAME} serves {served}{_served_note(scale_form)}; got {geometry.describe()}")
     return geometry
 
 
-def check_numerics(geometry, split_k: Optional[int] = None) -> Numerics:
-    """The byte class of ``(geometry, split_k)`` (``split_k`` None = :func:`split_k_for`): ``ValueError`` for a split that is not 1 / 2 / 4
-    or does not cut the geometry's K tiles evenly, ``NotImplementedError`` (by name) for a legal pair that was not validated -- the
-    message names the splits the geometry IS served at, and says so when the declined split is the geometry's default (the default
-    is a function of the geometry alone and is not a served class at every geometry: such an entry is built with an explicit split)."""
-    geometry = check_geometry(geometry)
+def check_geometry_form(geometry, scale_form: Optional[str] = None) -> Geometry:
+    """``geometry`` as a served geometry that ``scale_form`` serves (None = ``"per_tensor"``): the declines of :func:`check_scale_form`
+    and :func:`check_geometry`, then ``NotImplementedError`` naming the scale forms the geometry IS served in when the given one is
+    not among them."""
+    scale_form = check_scale_form(scale_form)
+    geometry = check_geometry(geometry, scale_form)
+    forms = served_scale_forms(geometry)
+    if forms and scale_form not in forms:
+        served = " or ".join(repr(f) for f in forms)
+        raise NotImplementedError(f"{NAME} serves {geometry.describe()} under scale_form {served}; got scale_form {scale_form!r}")
+    return geometry
+
+
+def check_numerics(geometry, split_k: Optional[int] = None, scale_form: Optional[str] = None) -> Numerics:
+    """The byte class of ``(geometry, split_k, scale_form)`` (``split_k`` None = :func:`split_k_for`, ``scale_form`` None =
+    ``"per_tensor"``): ``ValueError`` for a scale form outside ``SCALE_FORMS`` and for a split that is not 1 / 2 / 4 or does not cut the
+    geometry's K tiles evenly, ``NotImplementedError`` (by name) for a legal triple that is not a served class -- the message names the
+    scale forms the geometry IS served in when the given one is not among them, else the splits it is served at in that scale form,
+    and says so when the declined split is the geometry's default (the default is a function of the geometry alone and is not a
+    served class at every geometry: such an entry is built with an explicit split).  A decline of a per-tensor call names per-tensor
+    classes only."""
+    scale_form = check_scale_form(scale_form)
+    geometry = check_geometry(geometry, scale_form)
     defaulted = split_k is None
     if split_k is None:
         split_k = split_k_for(geometry)
@@ -336,13 +409,15 @@ def check_numerics(geometry, split_k: Optional[int] = None) -> Numerics:
         raise ValueError(f"{NAME}: split_k must be one of {SPLITS}, got {split_k!r}")
     if geometry.K_TILES % split_k:
         raise ValueError(f"{NAME}: split_k {split_k} does not cut the {geometry.K_TILES} K tiles of {geometry.describe()} into equal slices")
-    numerics = Numerics(geometry, split_k)
+    numerics = Numerics(check_geometry_form(geometry, scale_form), split_k, scale_form)
     if numerics not in SERVED_CLASSES:
-        splits = [str(c.SPLIT_K) for c in SERVED_CLASSES if c.GEOM == geometry]
+        note = _served_note(scale_form)
+        splits = [str(c.SPLIT_K) for c in SERVED_CLASSES if c.GEOM == geometry and c.SCALE_FORM == scale_form]
         if not splits:
-            raise NotImplementedError(f"{NAME} serves {'; '.join(c.describe() for c in SERVED_CLASSES)} (validated); got {numerics.describe()}")
+            served = "; ".join(c.describe() for c in SERVED_CLASSES if c.SCALE_FORM == scale_form)
+            raise NotImplementedError(f"{NAME} serves {served}{note}; got {numerics.describe()}")
         how = " -- the default of the geometry; pass split_k" if defaulted else ""
-        raise NotImplementedError(f"{NAME} serves split_k {' or '.join(splits)} at {geometry.describe()} (validated); got split_k {split_k}{how}")
+        raise NotImplementedError(f"{NAME} serves split_k {' or '.join(splits)} at {geometry.describe()}{note}; got split_k {split_k}{how}")
     return numerics
 
 
@@ -385,6 +460,20 @@ def validate_cfg(cfg: Cfg) -> None:
     for name in ("PREWAIT_WEIGHTS", "HOLD_TMEM", "PDL", "PDL_RELEASE"):
         if not isinstance(getattr(cfg, name), bool):
             raise ValueError(f"{NAME}: {name} must be a bool, got {getattr(cfg, name)!r}")
+    if cfg.SCALE_FORM not in SCALE_FORMS:
+        raise ValueError(f"{NAME}: scale_form must be one of {SCALE_FORMS}, got {cfg.SCALE_FORM!r}")
+    if cfg.SCALE_FORM == SCALE_PER_CHANNEL_ROW and not cfg.HOLD_TMEM:
+        raise ValueError(
+            f"{NAME}: scale_form={SCALE_PER_CHANNEL_ROW!r} releases the tensor memory late (the accumulator registers stay unread across the "
+            f"reduction and the per-element scale loads otherwise); pass a Form with HOLD_TMEM=True, got HOLD_TMEM={cfg.HOLD_TMEM!r}"
+        )
+    if cfg.SCALE_FORM == SCALE_PER_CHANNEL_ROW and cfg.SPLIT_K > 1 and cfg.MMA_M != min(WEIGHT_TILES):
+        raise ValueError(
+            f"{NAME}: scale_form={SCALE_PER_CHANNEL_ROW!r} at split_k {cfg.SPLIT_K} takes the {min(WEIGHT_TILES)}-row weight tile only (a "
+            f"{cfg.MMA_M}-row tile is two accumulator loads per epilogue thread, and a slice that ships its sums issues its first remote store "
+            f"while the second load is unread: an order this form does not ship); pass a Form with MMA_M={min(WEIGHT_TILES)}, got "
+            f"MMA_M={cfg.MMA_M!r}"
+        )
     part_readings(cfg.SMEM_PER_SM_BYTES, cfg.SMEM_OPTIN_BYTES, cfg.SM_COUNT)
     if cfg.SMEM_BYTES > cfg.SMEM_OPTIN_BYTES:
         raise ValueError(
@@ -412,6 +501,12 @@ PICKS: Dict[Numerics, Tuple[Tuple[int, int, int, int], ...]] = {
     Numerics(Geometry(5120, 6144), 2): ((1, 32, 64, 11),),
     Numerics(Geometry(16384, 5120), 1): ((1, 32, 128, 8),),
     Numerics(Geometry(14336, 5120), 1): ((1, 32, 128, 8),),
+    # The per-channel-row scale form: rows run as written, like the four above.
+    Numerics(Geometry(5120, 10240), 2, SCALE_PER_CHANNEL_ROW): ((1, 32, 64, 11),),
+    Numerics(Geometry(14336, 5120), 1, SCALE_PER_CHANNEL_ROW): ((1, 32, 128, 8),),
+    Numerics(Geometry(5120, 6144), 2, SCALE_PER_CHANNEL_ROW): ((1, 32, 64, 11),),
+    Numerics(Geometry(34816, 5120), 4, SCALE_PER_CHANNEL_ROW): ((1, 32, 64, 7),),
+    Numerics(Geometry(5120, 17408), 2, SCALE_PER_CHANNEL_ROW): ((1, 32, 64, 11),),
 }
 
 
@@ -430,6 +525,7 @@ def resolve_form(numerics: Numerics, rows: int, form: Form, readings: Dict[str, 
         HOLD_TMEM=form.HOLD_TMEM,
         PDL=pdl,
         PDL_RELEASE=pdl_release,
+        SCALE_FORM=numerics.SCALE_FORM,
         **readings,
     )
 

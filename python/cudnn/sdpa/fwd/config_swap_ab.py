@@ -78,6 +78,8 @@ class CfgD256DecodeBI(CfgD256Decode):
     KEY_MASK: int = 0
     # Pages of 1 / 2 / 4 keys: warps behind the TMA warp that gather K / V rows through the page table (gather.py). 0 = none.
     GATHER_WARPS: int = 0
+    # Under PDL, release the dependent fixup after the prologue (1) or at grid exit (0).
+    PDL_EARLY_RELEASE: int = 0
 
 
 # Gather warps for the batch-invariant decode over pages smaller than one 8-row TMA box.
@@ -140,7 +142,13 @@ def _bi_fields(params: TemplateParams, head_dim: int) -> dict:
     if head_dim not in (128, 256) or params.decode_q_tile != 16 or not params.paged_kv or getattr(params, "decode_live_columns", 0) not in (8, 16):
         raise ValueError("swap-AB batch-invariant: the D128 envelope or D256, 16-row tile, 8 or 16 live columns over paged K/V")
     gather = _BI_GATHER_WARPS if int(params.page_size) in BI_GATHER_PAGES else 0
-    return dict(BI_CHUNK_TILES=chunk_tiles(head_dim), BI_THRESHOLD=rescale_threshold(params.dtype_qkv), KEY_MASK=int(params.key_mask), GATHER_WARPS=gather)
+    return dict(
+        BI_CHUNK_TILES=chunk_tiles(head_dim),
+        BI_THRESHOLD=rescale_threshold(params.dtype_qkv),
+        KEY_MASK=int(params.key_mask),
+        GATHER_WARPS=gather,
+        PDL_EARLY_RELEASE=int(getattr(params, "decode_pdl_early_release", 0)),
+    )
 
 
 def make_cfg_d256_decode(params: TemplateParams, q_tiles: Tuple[int, ...] = _D256_DECODE_Q_TILES) -> Tuple[CfgD256Decode, TmaIters]:
