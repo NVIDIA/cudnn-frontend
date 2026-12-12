@@ -937,6 +937,59 @@ def test_per_channel_row_declines_a_scale_vector_that_shares_bytes_with_out():
     assert entry.check_support(per_tensor["weight"], per_tensor["activation"], per_tensor["scale"], per_tensor["out"], device_cc=(10, 3)) == rows
 
 
+NEG_VIEW_CELLS = [("per_tensor", name) for name in ("weight", "activation", "scale", "out")] + [
+    (PER_CHANNEL_ROW, name) for name in ("weight", "activation", "weight_scale", "activation_scale", "out")
+]
+
+
+@pytest.mark.parametrize("scale_form, name", NEG_VIEW_CELLS, ids=[f"{scale_form}-{name}" for scale_form, name in NEG_VIEW_CELLS])
+def test_declines_a_view_whose_lazy_negative_bit_is_set(scale_form, name):
+    """A launch reads and writes the bytes at an operand's address, and the values of a view with torch's lazy negative bit are the
+    NEGATION of those bytes: the kernel would read the opposite sign of such an input, and the caller would read the opposite sign of
+    what the launch stored into such an ``out``.  Every operand of both scale forms declines the view by name, in front of the compile
+    and the launch (the entry owns no buffer: nothing is allocated either way); the tensor of the same address, shape, strides and
+    dtype without the bit is served, and so is the view resolved to a tensor of its own.  The fp32 scale operands that bind one
+    element take the view a public operation returns -- ``.imag`` of a conjugated complex tensor: the per-tensor ``scale``, and
+    ``activation_scale`` at one row.  That view of more than one element is not contiguous and no complex dtype has E4M3 or bf16
+    parts, so ``weight_scale`` and the other operands take the bit from the view operation behind it."""
+    chanrow = scale_form == PER_CHANNEL_ROW
+    public = name in ("scale", "activation_scale")
+    rows = 1 if public else 3
+    numerics = C_5K2R if chanrow else C_OUT2
+    ops = _pair_ops(numerics, rows) if chanrow else _host_ops(numerics.GEOM, rows)
+    if public:
+        z = torch.ones((1, 1), dtype=torch.complex64)
+        plain, lazy = torch.view_as_real(z)[..., 1], z.conj().imag
+    else:
+        plain = ops[name]
+        lazy = torch._neg_view(plain)
+    assert lazy.is_neg() and not lazy.is_conj() and not plain.is_neg() and lazy.is_contiguous()
+    assert (lazy.data_ptr(), lazy.dtype, lazy.shape, lazy.stride()) == (plain.data_ptr(), plain.dtype, plain.shape, plain.stride())
+    served, declined = dict(ops, **{name: plain}), dict(ops, **{name: lazy})
+    check = call_pair_check if chanrow else call_check
+
+    def bind(o):
+        return entry.check_binding(o["weight"], o["activation"], scale_of(o), o["out"], scale_form=scale_form)
+
+    assert bind(served) == rows and check(served, device_cc=(10, 0)) == rows, "the same bytes without the bit"
+    if plain.dtype != E4M3:  # torch does not negate E4M3: a view of it with the bit cannot even be read back
+        plain.fill_(0.5)
+        assert torch.equal(lazy.float(), -plain.float()), "the view's values are the negation of the stored ones"
+        resolved = lazy.resolve_neg()
+        assert not resolved.is_neg() and bind(dict(ops, **{name: resolved})) == rows, "the view resolved to a tensor of its own"
+    pattern = rf"without the lazy negative bit \(.*\); {name} has is_neg\(\) set"
+    with pytest.raises(NotImplementedError, match=pattern):
+        bind(declined)
+    with pytest.raises(NotImplementedError, match=pattern):
+        check(declined, device_cc=(10, 0))
+    k = build("cpu", numerics)
+    with pytest.raises(NotImplementedError, match=pattern):
+        launch(k, declined, declined["out"])
+    assert not k.compiled and k._kernel_module is None, "declined in front of the compile and the launch"
+    with pytest.raises(NotImplementedError, match="CUDA devices only"):  # the checks passed: the next gate is the device's
+        launch(k, served, served["out"])
+
+
 def _class_kw(numerics):
     """The constructor keywords of a served class."""
     return dict(geometry=numerics.GEOM, split_k=numerics.SPLIT_K, scale_form=numerics.SCALE_FORM)
@@ -2122,6 +2175,11 @@ def test_warm_entry_rejects_a_bad_binding_before_the_compiled_kernel_is_looked_u
         k(_ops(dev, G_IN, "random")["weight"], act, ops["scale"], out)
     with pytest.raises(NotImplementedError, match="contiguous"):
         k(ops["weight"], act, ops["scale"], torch.empty(G_OUT.OUT_FEATURES, 3, dtype=torch.bfloat16, device=dev).t())
+    z = torch.ones((1, 1), device=dev, dtype=torch.complex64)  # its ``.conj().imag``: a contiguous fp32 view with the lazy negative bit
+    with pytest.raises(NotImplementedError, match=r"without the lazy negative bit \(.*\); scale has is_neg\(\) set"):
+        k(ops["weight"], act, z.conj().imag, out)
+    with pytest.raises(NotImplementedError, match=r"without the lazy negative bit \(.*\); activation has is_neg\(\) set"):
+        k(ops["weight"], torch._neg_view(act), ops["scale"], out)
 
 
 @pytest.mark.parametrize("numerics", (C_IN4, C_5K2R), ids=cid)

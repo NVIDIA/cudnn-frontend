@@ -310,8 +310,9 @@ count outside 1 .. 32 is a typed decline (`ValueError` for one that is not a pos
 Typed declines, all before any DSL import: `TypeError` for a non-tensor, a dtype or a `scale` that is not the pair in
 the per-channel-row form; `ValueError` for a shape, an alignment, a device, a knob combination, a scale form outside the
 two words or a scale vector that shares bytes with `out`; `NotImplementedError` for a row count, a geometry, a split, a
-scale form a geometry is not served in, a memory layout, a part or a DSL the kernel does not serve. No copy is ever made
-to serve a layout.
+scale form a geometry is not served in, a memory layout, an operand whose lazy negative bit is set (`Tensor.is_neg()`,
+for example `.imag` of a conjugated complex tensor: its values are the negation of the bytes the kernel reads and
+writes), a part or a DSL the kernel does not serve. No copy is ever made to serve a layout.
 
 The kernel is derived from FlashInfer's cluster split-K dense GEMM (Apache-2.0); the kernel file's header and
 `THIRD_PARTY_LICENSES.txt` carry the notice and the list of changes.

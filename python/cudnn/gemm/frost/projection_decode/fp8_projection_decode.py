@@ -4,9 +4,9 @@
 """Host entry of the FP8 split-K projection for decode rows (``kernel/fp8_projection_decode_e4m3.py``): validation with typed declines,
 the plan-time compile and the launch.  No DSL import at module level -- the CuTe DSL is imported inside
 :meth:`Fp8ProjectionDecode.compile` after the version / architecture / layer gate (python/cudnn/AGENTS.md Rule 7), so a host without it
-can still construct the entry and run its declines.  The binding checks (:func:`check_binding`: type, dtype, device, shape, contiguity
-and alignment of every operand) run before EVERY launch, compile-cache hits included: a compiled DSL entry accepts a tensor of another
-dtype, footprint or device silently, so the host is a launch's only guard.
+can still construct the entry and run its declines.  The binding checks (:func:`check_binding`: type, dtype, device, the lazy negative
+bit, shape, contiguity and alignment of every operand) run before EVERY launch, compile-cache hits included: a compiled DSL entry accepts
+a tensor of another dtype, footprint or device silently, so the host is a launch's only guard.
 
 The op: ``out[t, n] = bf16(scale * sum_k activation[t, k] * weight[n, k])`` -- ``weight`` [OUT_FEATURES, IN_FEATURES] and ``activation``
 [rows, IN_FEATURES] hold E4M3 values (``torch.float8_e4m3fn``), ``scale`` is ONE fp32 element (the caller's product of the activation
@@ -35,10 +35,11 @@ there says ``HOLD_TMEM=True`` (the early release is declined by name at construc
 weight tile (``MMA_M=128`` is declined by name there; the split-1 class takes both tiles).
 
 Served (declined otherwise, by name): the geometries, splits and scale forms of ``SERVED_CLASSES``, rows 1 .. 32, contiguous
-operands with 32-byte aligned storage (4-byte for a scale operand), every operand on the entry's device, a compute capability 10.x
-part, a CuTe DSL >= 4.8.0 that provides the ``cutlass.cute.experimental`` layer the kernel is written on and whose bound compiler has
-the part's target (on compute capability 10.7 the DSL's CUDA 13.4 compiler or a newer one: its CUDA 12 flavor has no such target and
-is declined by name before any compile).
+operands with 32-byte aligned storage (4-byte for a scale operand), every operand on the entry's device, no operand a view with torch's
+lazy negative bit (``Tensor.is_neg()``, e.g. ``.imag`` of a conjugated complex tensor: its values are the negation of the bytes the
+kernel addresses), a compute capability 10.x part, a CuTe DSL >= 4.8.0 that provides the ``cutlass.cute.experimental`` layer the kernel
+is written on and whose bound compiler has the part's target (on compute capability 10.7 the DSL's CUDA 13.4 compiler or a newer one:
+its CUDA 12 flavor has no such target and is declined by name before any compile).
 ``out`` must not overlap ``weight``, ``activation`` or the per-tensor ``scale`` (not checked).  The two operands of the
 per-channel-row form ARE checked before every launch: ``weight_scale`` (its ``OUT_FEATURES`` elements) and ``activation_scale`` (its
 first ``rows`` elements, what the kernel reads) may not share a byte with ``out`` -- ``activation_scale`` is typically another
@@ -249,7 +250,10 @@ def _check_device(tensors, device, anchor) -> None:
 def check_binding(weight, activation, scale, out, device=None, geometry: Optional[Geometry] = None, scale_form: Optional[str] = None) -> int:
     """The binding checks, run before every launch (compile-cache hits included): ``TypeError`` for a non-tensor or a dtype,
     ``ValueError`` for an inconsistent shape, alignment or device, ``NotImplementedError`` for a row count, a geometry or a memory
-    layout this kernel does not serve (no copy is ever made to serve one).  Returns ``rows = activation.shape[0]``.  ``device`` (an
+    layout this kernel does not serve (no copy is ever made to serve one) -- an operand that is not contiguous, or one whose lazy
+    negative bit is set (``Tensor.is_neg()``: the view's values are the negation of the stored bytes, which are what a launch reads
+    and writes; every operand in either scale form, ``out`` included; the lazy conjugate bit exists on complex dtypes only, and none
+    is served).  Returns ``rows = activation.shape[0]``.  ``device`` (an
     entry's: a concrete CUDA ordinal) requires every operand on exactly that device; without it the operands must share ``weight``'s.
     ``geometry`` defaults to the weight's own shape.  ``scale_form`` (None = ``"per_tensor"``) says what ``scale`` is: one fp32 element,
     or under ``"per_channel_row"`` the pair ``(weight_scale, activation_scale)`` -- ``TypeError`` for anything but a pair, each member
@@ -273,6 +277,12 @@ def check_binding(weight, activation, scale, out, device=None, geometry: Optiona
     for name, t in tensors.items():
         if t.dtype != dtypes[name]:
             raise TypeError(f"{NAME}: {name} must be {dtypes[name]} (kernel-native; callers convert), got {t.dtype}")
+    for name, t in tensors.items():
+        if t.is_neg():
+            raise NotImplementedError(
+                f"{NAME} serves operands without the lazy negative bit (the kernel reads and writes the stored bytes, and the values of such a "
+                f"view are their negation; no copy is made); {name} has is_neg() set"
+            )
     if geometry is None:
         if weight.dim() != 2:
             raise ValueError(f"{NAME}: weight must be [out features, in features]; got {tuple(weight.shape)}")
