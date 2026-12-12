@@ -6,7 +6,7 @@
 from dataclasses import dataclass
 
 from cudnn import data_type
-from cudnn.frost.tile_dsl.constants import SCHED_NATURAL
+from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_LPT_L2, SCHED_NATURAL
 
 from .contract import Geometry, KERNEL_FILE, LEGACY_ROW, TEMPLATE_NAME
 
@@ -45,12 +45,38 @@ def kv_tiles(facts):
     return tiles if facts.d_qk != 256 or _fp8_o(facts) else tuple(t for t in tiles if t != 128)
 
 
+# D128 dense causal KV lengths bounding the scheduling ladder: at most SHORT the launch is small enough that NATURAL
+# leads; from LONG the 256-key tile and LPT_L2 lead at every group size.
+CAUSAL_SHORT_SKV = 1024
+CAUSAL_LONG_SKV = 8192
+
+
+def d128_kv_tile(causal, thd, s_kv):
+    """D128: a full band leads on 256-key tiles, a causal band on 128 (its diagonal wastes less) until the walk is long."""
+    return 128 if causal and (thd or s_kv < CAUSAL_LONG_SKV) else 256
+
+
 def default_kv_tile(facts):
-    # D128: a full band leads on 256-key tiles, a causal band on 128 (its diagonal wastes less). D64 and D256: the
-    # widest tile that fits.
+    # D64 and D256: the widest tile that fits.
     if facts.d_qk == 128:
-        return 128 if facts.causal else 256
+        return d128_kv_tile(facts.causal, facts.thd, facts.s_kv)
     return max(kv_tiles(facts))
+
+
+def lead_sched(causal, thd, d_qk, s_kv, h_q, h_kv):
+    """The lead scheduling policy. THD walks its live units in natural order; a D128 dense causal band takes LPT_L2
+    except a short walk (NATURAL) and mid-length GQA (LPT)."""
+    if not causal or thd:
+        return SCHED_NATURAL
+    if d_qk != 128:
+        return SCHED_LPT
+    if s_kv <= CAUSAL_SHORT_SKV:
+        return SCHED_NATURAL
+    return SCHED_LPT_L2 if s_kv >= CAUSAL_LONG_SKV or h_q == h_kv else SCHED_LPT
+
+
+def default_sched(facts):
+    return lead_sched(facts.causal, facts.thd, facts.d_qk, facts.s_kv, facts.h_q, facts.h_kv)
 
 
 def geometry(facts, knobs=None) -> Fp8Geometry:

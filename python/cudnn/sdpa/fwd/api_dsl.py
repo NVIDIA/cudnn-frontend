@@ -6635,6 +6635,10 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         if sched is None:
             # The shared heuristic's first candidate and the sibling adapters' rule.
             sched = SCHED_NATURAL if self.thd or not self.is_causal else _causal_sched_policy(s_kv, d_qk, d_v, elem_bytes=1 if self._fp8 else 2)
+            if self._fp8:
+                from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract_fp8
+
+                sched = contract_fp8.lead_sched(self.is_causal, self.thd, d_qk, s_kv, h_q, h_kv)
         self._not_implemented_error_if(
             sched not in (SCHED_NATURAL, SCHED_LPT, SCHED_LPT_L2), "SM90 SDPA supports only NATURAL/LPT/LPT_L2 single-tile scheduling"
         )
@@ -6708,15 +6712,17 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             v_sf_swizzled=self.nvfp4_v_sf_swizzled,
         )
         if self._fp8:
-            # D128: 256-key tiles without the intra-warpgroup overlap lead a full band; a causal band keeps 128-key
-            # overlapped tiles, whose diagonal wastes less. D64: 256-key tiles for either band. D256: 128-key tiles where an
+            # D128: contract_fp8.d128_kv_tile (128-key overlapped tiles for a causal band short of a long walk, 256-key
+            # tiles without the overlap otherwise). D64: 256-key tiles for either band. D256: 128-key tiles where an
             # FP8 O stages in Q's rows; a half O leaves room for 64. D64 and D256 run without the overlap. A pinned TILE_N
             # picks any tile of the domain.
             fp8_o = self.o_desc.dtype in _SM100_FP8_DTYPES
             if self.flavor == _SM90_D64_FP8:
                 fp8_kv_tile = self.tile_n or 256
             elif self.flavor == _SM90_D128_FLAVOR:
-                fp8_kv_tile = self.tile_n or (128 if self.is_causal else 256)
+                from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract_fp8
+
+                fp8_kv_tile = self.tile_n or contract_fp8.d128_kv_tile(self.is_causal, self.thd, s_kv)
             else:
                 fp8_kv_tile = self.tile_n or (128 if fp8_o else 64)
             self._not_implemented_error_if(
