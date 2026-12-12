@@ -179,6 +179,55 @@ def test_sm90_fp8_batch_invariance(d, mask, output_dtype):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("d,tile_n,output_dtype", [(256, 64, torch.bfloat16), (256, 128, torch.float8_e4m3fn)])
+def test_sm90_fp8_replays_across_ring_refills(d, tile_n, output_dtype):
+    """Enough keys to refill the K/V ring many times over: two executes write the same O, Stats and Amax_O bytes."""
+    from dataclasses import replace
+
+    g, vp, ws, bufs, tensors = harness._case(arch="sm90", b=2, heads=(4, 2), sq=384, skv=4096 + 77, d=d, output_dtype=output_dtype)
+    chosen = select_engine(g, _ROW)
+    g.create_execution_plan(chosen.engine_id, replace(chosen.knobs, tile_n=tile_n))
+    g.select_plan(len(g.plans) - 1)
+    g.check_support()
+    g.build_plans()
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    _check(bufs, "none")
+    first = {name: bufs[name].clone() for name in ("o", "lse", "amax_o")}
+    for name in first:
+        bufs[name] = torch.full_like(bufs[name], float("nan")) if bufs[name].dtype == torch.float32 else torch.zeros_like(bufs[name])
+        vp[tensors[name]] = bufs[name]
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for name, value in first.items():
+        assert torch.equal(value.view(torch.uint8), bufs[name].view(torch.uint8)), name
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("d,output_dtype", [(128, torch.bfloat16), (256, torch.bfloat16), (256, torch.float8_e4m3fn)])
+def test_sm90_fp8_fallback_plan_builds(d, output_dtype):
+    """A FALLBACK-only caller gets the row with a KV tile its head pair and O dtype admit, and the plan builds and computes."""
+    from cudnn.engines.manifest import MANIFEST
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd import engines, heuristics
+
+    g, vp, ws, bufs, _ = harness._case(arch="sm90", d=d, output_dtype=output_dtype)
+    facts = g._facts_for(ga.analyze)
+    offered = next(f for f in MANIFEST if f.name == "frost_sdpa_fwd").offered_ids()
+    plans = [p for p in heuristics.recommend("FALLBACK", facts, offered) if p.engine_id == offered[_ROW]]
+    assert plans, "FALLBACK offers no SM90 FP8 plan"
+    spec = next(s for s in engines.ENGINE_SPECS if s.name == _ROW)
+    assert engines.mismatch(spec.capabilities, facts, plans[0].knobs) is None
+    g.create_execution_plan(plans[0].engine_id, plans[0].knobs)
+    g.select_plan(len(g.plans) - 1)
+    g.check_support()
+    g.build_plans()
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    _check(bufs, "none")
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("output_dtype,first", [(torch.bfloat16, True), (torch.float8_e4m3fn, False)])
 @pytest.mark.parametrize("d", [128, 256])
 def test_sm90_fp8_placement(d, output_dtype, first):
