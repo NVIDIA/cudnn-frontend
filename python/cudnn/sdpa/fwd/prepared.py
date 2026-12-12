@@ -728,9 +728,10 @@ class KvBlockScales:
         itemsize = 4 if per_key else 1
         self._strides, self._spans = [], []
         # Ragged per-key scales sit at K's / V's token origins, so no declared span bounds them. Each is instead held to
-        # the token capacity of its K / V buffer (``kv``: the FP8 K and V, one byte per element): every key row inside
-        # K / V then has its scale inside the scale buffer. Per side: ((uid, token stride, row elements) of the scale,
-        # then of K / V), or None.
+        # the token capacity of its K / V buffer (``kv``: the FP8 K and V, one byte per element), measured per call on
+        # the geometry the native THD binder addresses: every key row inside K / V then has its scale inside the scale
+        # buffer. K / V must bind at their declared token stride: the scale rows follow the declared token units.
+        # Per side: ((token stride, row elements) of the scale, (uid, declared token stride) of K / V), or None.
         self._ragged = []
         for t, x in zip((sf_k, sf_v), kv or (None, None)):
             dims, st = [int(d) for d in t.get_dim()], [int(v) for v in t.get_stride()]
@@ -740,8 +741,7 @@ class KvBlockScales:
             if ragged:
                 if x is None:
                     raise ValueError("cudnn.sdpa: ragged per-key scales need their K / V tensors")
-                xd, xs = [int(d) for d in x.get_dim()], [int(v) for v in x.get_stride()]
-                self._ragged.append(((st[2], (dims[1] - 1) * st[1] + 1), (x.get_uid(), xs[2], (xd[1] - 1) * xs[1] + xd[3])))
+                self._ragged.append(((st[2], (dims[1] - 1) * st[1] + 1), (x.get_uid(), int(x.get_stride()[2]))))
             else:
                 self._ragged.append(None)
         self._index = None
@@ -755,6 +755,23 @@ class KvBlockScales:
     def _tokens(n_elems: int, ts: int, row: int) -> int:
         return 0 if n_elems < row else (n_elems - row) // ts + 1
 
+    @classmethod
+    def _bound_tokens(cls, native, i: int, n_elems: int, declared_ts: int, name: str) -> int:
+        """K / V tokens as the native THD binder counts them, on the bound buffer's (T, H, D) / (B-or-1, H, S, D)
+        geometry; its token stride must be the declared one."""
+        shape, st = [int(v) for v in native.shape(i)], [int(v) for v in native.stride(i)]
+        if 0 in shape:
+            return 0
+        if len(shape) not in (3, 4):
+            raise ValueError(f"cudnn.sdpa: ragged {name}'s K / V must be (T, H, D) or (B, H, S, D)")
+        ts, hs, h, d = (st[2], st[1], shape[1], shape[3]) if len(shape) == 4 else (st[0], st[1], shape[1], shape[2])
+        if ts != declared_ts and shape[0 if len(shape) == 3 else 2] > 1:
+            raise ValueError(f"cudnn.sdpa: ragged {name}'s K / V bind at token stride {ts}; the graph declares {declared_ts}")
+        row = (h - 1) * hs + d
+        if hs < d or ts < row:
+            raise ValueError(f"cudnn.sdpa: ragged {name}'s K / V token stride must cover its heads")
+        return cls._tokens(n_elems, ts, row)
+
     def read(self, pack) -> tuple:
         out = []
         for name, i, strides, span, ragged, kv_i in zip(self._names, self._index, self._strides, self._spans, self._ragged, self._kv_index):
@@ -766,11 +783,11 @@ class KvBlockScales:
             if 0 <= have < span:
                 raise ValueError(f"cudnn.sdpa: {name} spans {have} bytes; its declared geometry needs {span}")
             if ragged is not None:
-                (ts, row), (_, kv_ts, kv_row) = ragged
+                (ts, row), (_, kv_ts) = ragged
                 kv_have = pack.observed_bytes(kv_i)
                 if have < 0 or kv_have < 0:
                     raise ValueError(f"cudnn.sdpa: ragged {name} and its K / V need sized buffers, not bare addresses")
-                tokens, kv_tokens = self._tokens(have // 4, ts, row), self._tokens(kv_have, kv_ts, kv_row)
+                tokens, kv_tokens = self._tokens(have // 4, ts, row), self._bound_tokens(pack.native, kv_i, kv_have, kv_ts, name)
                 if tokens < kv_tokens:
                     raise ValueError(f"cudnn.sdpa: ragged {name} holds {tokens} tokens; its K / V buffer holds {kv_tokens}")
             out += [ptr, strides]

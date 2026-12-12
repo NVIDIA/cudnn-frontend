@@ -870,8 +870,10 @@ def _th_scales_follow_ragged_kv(facts):
         if (kv_off is None) != (sf_off is None) or (kv_off is not None and kv_off.get_uid() != sf_off.get_uid()):
             return f"per-(token, KV head) descale_{port} over ragged K / V must carry {port.upper()}'s ragged offset tensor"
         if kv_off is not None:
-            units = [int(t.get_ragged_offset_multiplier() or 1) / int(t.get_stride()[2]) for t in (kv, scale)]
-            if units[0] != units[1]:
+            (mk, sk), (ms, ss) = [(int(t.get_ragged_offset_multiplier() or 1), int(t.get_stride()[2])) for t in (kv, scale)]
+            if sk <= 0 or ss <= 0:
+                return f"per-(token, KV head) descale_{port} over ragged K / V needs positive token strides on {port.upper()} and its scale"
+            if mk * ss != ms * sk:
                 return f"per-(token, KV head) descale_{port}'s ragged offset multiplier must address the same token rows as {port.upper()}'s"
     return None
 

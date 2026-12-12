@@ -221,9 +221,25 @@ def _store(parts, starts, gap):
     return out
 
 
-def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0, 0, 0, 0), descale=None, bi=True, causal=True, key_mask=None, bi_class=None):
+def _thd(
+    reqs,
+    segments,
+    d,
+    dtype,
+    sink=None,
+    window=None,
+    page=None,
+    gaps=(0, 0, 0, 0, 0),
+    descale=None,
+    bi=True,
+    causal=True,
+    key_mask=None,
+    bi_class=None,
+    kv_pitch=1,
+):
     """THD (ragged) queries; K/V ragged too, or paged with permuted tables and NaN-filled spare pages. ``gaps`` puts the
     Q, K, V, O and Stats sequences at independent, noncompact origins: that many spare tokens before each sequence.
+    ``kv_pitch``: ragged K / V are declared with that many times their row as token stride, but bound compact.
     ``key_mask(n, r)``: the request's [n, n] visibility matrix, bound as the graph's key_mask in its padded per-request form."""
     g, vp = _graph(dtype), {}
     dq, dv = _dims(d)
@@ -244,8 +260,9 @@ def _thd(reqs, segments, d, dtype, sink=None, window=None, page=None, gaps=(0, 0
             port = idx if idx < 3 else idx - 2
             starts_kv = _starts(kv_lens, gaps[port])
             store = _store([reqs[r][idx][:n] for r, _, n in segments], starts_kv, gaps[port])
-            node = g.tensor(dim=[b, H_KV, s_kv, w], stride=[s_kv * H_KV * w, w, H_KV * w, 1], data_type=_io(store.dtype))
-            offsets[port] = _ragged(g, node, H_KV * w, starts_kv, vp, share=offsets.get(port))
+            ts = H_KV * w * (kv_pitch if idx < 3 else 1)
+            node = g.tensor(dim=[b, H_KV, s_kv, w], stride=[s_kv * ts, w, ts, 1], data_type=_io(store.dtype))
+            offsets[port] = _ragged(g, node, ts, starts_kv, vp, share=offsets.get(port))
             vp[node] = store
             kv[name] = node
     else:
@@ -2738,6 +2755,17 @@ def test_fp8_kv_token_head_scales_ragged_kv_undersized_refused(port):
     assert len(scales) == 2
     run.vp[scales[port]] = run.vp[scales[port]][:-64].clone()
     with pytest.raises(ValueError, match="holds"):
+        run.launch()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+def test_fp8_kv_token_head_scales_ragged_kv_bound_stride_refused():
+    """K / V declared with twice their row as token stride but bound compact are refused at execute: the scale rows follow
+    the declared token units, which the bound buffer no longer has, and its scales would be counted on the wrong rows."""
+    reqs = _th_problem(128)
+    run = _thd(reqs, _full(reqs), 128, torch.bfloat16, kv_pitch=2)
+    with pytest.raises(ValueError, match="token stride"):
         run.launch()
 
 
