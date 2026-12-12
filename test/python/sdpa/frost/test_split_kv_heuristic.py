@@ -1678,6 +1678,33 @@ def test_sm100_fp8_paged_decode_split_model_covers_dual_kv_and_multi_q_only(devi
     assert H._split_model_overrides(caps, d128, 128, 1, 2) == H._SM100_FP8_DECODE_SPLIT
 
 
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("s_q", [1, 4])
+def test_sm100_fp8_decode_split_keeps_clipped_top_left_prefixes_on_the_previous_model(device_cc, s_q, monkeypatch):
+    """A top-left band that stops short of the cache walks s_q + right keys, not the s_kv the FP8 decode fit charged: it keeps the
+    previous split choice. Bands that reach the last key, and bottom-right causal, stay in the fitted domain."""
+    from dataclasses import replace
+
+    from cudnn.sdpa.fwd import heuristics as H
+
+    caps = _row_caps("sdpa_fwd_prefill_sm100_fp8")
+    full = replace(_fp8_paged_decode(dict(cc=device_cc, b=1, h_q=8, h_kv=1, s_q=s_q, s_kv=8192, d=128)), causal=False, bottom_right=False)
+    top_left = replace(full, causal=True, right_bound=0)
+    right_1 = replace(full, right_bound=1, right_band_widening=True)
+    for clipped in (top_left, right_1):
+        assert not H._sm100_fp8_paged_decode_split(caps, clipped, 1, 2)
+    chosen = {name: _first_fp8_decode_key(f) for name, f in (("top_left", top_left), ("right_1", right_1))}
+    monkeypatch.setattr(H, "_sm100_fp8_paged_decode_split", lambda *a: False)
+    assert chosen == {name: _first_fp8_decode_key(f) for name, f in (("top_left", top_left), ("right_1", right_1))}
+    monkeypatch.undo()
+    for reaching in (
+        replace(full, causal=True, bottom_right=True, right_bound=0),
+        replace(top_left, s_kv=s_q),
+        replace(right_1, s_kv=s_q + 1),
+    ):
+        assert H._sm100_fp8_paged_decode_split(caps, reaching, 1, 2)
+
+
 def test_mxfp8_sink_keeps_the_unsplit_plan():
     from dataclasses import replace
 

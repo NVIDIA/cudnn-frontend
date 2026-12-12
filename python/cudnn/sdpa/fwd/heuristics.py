@@ -3160,7 +3160,10 @@ def _split_model_overrides(caps: Capabilities, facts, tile_m: Optional[int], pac
 def _sm100_fp8_paged_decode_split(caps: Capabilities, facts, pack_g: int, cga: Optional[int]) -> bool:
     """A paged per-tensor FP8 D64 / D128 decode candidate (S_q <= 8, no window or sink, not THD) on the timed parts' SM count that
     resolves to the dual-KV or multi-Q body, not a swap-AB tile: the domain of _SM100_FP8_DECODE_SPLIT. Grace-Blackwell boards keep
-    the shared constants until timed there."""
+    the shared constants until timed there, and so does a top-left band that stops short of the cache: its walk is s_q + right keys,
+    not the s_kv the fit charged."""
+    top_left = (facts.causal or facts.right_band_widening) and not facts.bottom_right
+    right = facts.right_bound if facts.right_band_widening else 0
     return (
         _sm100_small_fp8(caps, facts)
         and facts.device_sm_count == _SM100_DECODE_SPLIT_SM_COUNT
@@ -3169,6 +3172,7 @@ def _sm100_fp8_paged_decode_split(caps: Capabilities, facts, pack_g: int, cga: O
         and facts.window_left is None
         and not facts.has_sink
         and facts.s_q <= _SM100_FP8_DECODE_SPLIT_MAX_S_Q
+        and not (top_left and facts.s_q + right < facts.s_kv)
         and not _sm100_fp8_swap_ab_split(caps, facts, cga, pack_g)
         and not _sm100_fp8_paged_d64_swap_split(caps, facts, pack_g, cga)
     )
