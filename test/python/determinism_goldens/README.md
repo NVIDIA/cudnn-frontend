@@ -8944,6 +8944,22 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 CUTE_DSL_LINEINFO=1 \
     "$suite::test_sm90_indexer_backward_dk_destination_rows" -m L0 -q -rs
 ```
 
+### Hopper DSA sparse attention backward, conflict-rank dKV
+
+`deterministic=True` with the default `deterministic_dkv_mode='records'` on
+H100 80 GB HBM3 (132 SMs), PyTorch 2.15.0+cu132, cuDNN 9.26.0 and CuTe DSL
+4.8.1. The SM90 cases of the backward test file passed 59/59, including the
+high-overlap replay: every query selects the same rows, each at least twice,
+one row's copies straddle a block boundary, and every repetition poisons the
+workspace with a different byte, NaN included. dQ, dKV and dSink match the
+first run bitwise. No golden is recorded; dKV plane assignment follows query
+order, so this path is Replay only.
+
+```bash
+python -m pytest deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py \
+  -k sm90 -m "L0 or L1" -q
+```
+
 ### 2026-11-09: native SM107 per-tensor FP8 paged D512
 
 `TestNativeD512Fp8Paged` in `sdpa/frost/test_sdpa_fp8_sm107.py` exercises
