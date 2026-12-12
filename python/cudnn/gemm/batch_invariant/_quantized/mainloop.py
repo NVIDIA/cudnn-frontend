@@ -26,9 +26,11 @@ def mma_fold(
     tCrA: cute.Tensor,
     tCrB: cute.Tensor,
     tCtAcc_base: cute.Tensor,
+    a_consumer=None,
 ):
     """One ``kstep`` fold (a tile, or one chunk of a tile) into the accumulator stage ``acc_state`` points at, then the
-    stage's commit to the epilogue. Returns the participants it advanced (the DSL carries a loop's objects only through
+    stage's commit to the epilogue. ``a_consumer``: the widened classes' A ring, filled by the converter warps in lockstep with
+    the TMA ring (the same stage index). Returns the participants it advanced (the DSL carries a loop's objects only through
     names the loop body stores)."""
     tCtAcc = tCtAcc_base[(None, None, None, acc_state.index)]
     ab_consumer.reset()
@@ -38,11 +40,16 @@ def mma_fold(
     for k_tile in range(k_tile_cnt):  # blocks ascending (the lowering's outer loop)
         if is_leader_cta:
             handle = ab_consumer.wait_and_advance(peek_full)
+            a_handle = None
+            if cutlass.const_expr(a_consumer is not None):
+                a_handle = a_consumer.wait_and_advance()
             for j in cutlass.range_constexpr(lowering.inner):
                 tiled_mma.set(tcgen05.Field.ACCUMULATE, lowering.accumulate(k_tile, j))  # off on the fold's first step only
                 crd = (None, None, j, handle.index)
                 cute.gemm(tiled_mma, tCtAcc, tCrA[crd], tCrB[crd], tCtAcc)  # one fold step
             handle.release()
+            if cutlass.const_expr(a_consumer is not None):
+                a_handle.release()
             if handle.count + 1 < k_tile_cnt:
                 peek_full = ab_consumer.try_wait()
             else:
@@ -50,6 +57,8 @@ def mma_fold(
     if is_leader_cta:
         acc_pipeline.producer_commit(acc_state)  # accumulator complete: hand to the epilogue
     acc_state.advance()
+    if cutlass.const_expr(a_consumer is not None):
+        return ab_consumer, acc_state, a_consumer
     return ab_consumer, acc_state
 
 
@@ -68,14 +77,31 @@ def mma_loop(
     tCtAcc_base: cute.Tensor,
     chunks=1,
     cc: cutlass.Constexpr = False,
+    a_consumer=None,
 ):
     """``cc``: the in-CTA chunk fold (static); ``chunks`` is then the class's chunk count, a runtime value (``k_tile_cnt``
-    is the k-tiles of ONE chunk and the fold is issued per chunk, chunks ascending, each committed to the epilogue)."""
+    is the k-tiles of ONE chunk and the fold is issued per chunk, chunks ascending, each committed to the epilogue).
+    ``a_consumer``: the widened classes' A ring (``mma_fold``)."""
     assert cute.size(tCrA, mode=[2]) == lowering.inner, "one smem stage must hold exactly the lowering's inner steps"
     acc_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, num_acc_stage)
     work_tile = tile_sched.initial_work_tile_info()
     while work_tile.is_valid_tile:
-        if cutlass.const_expr(not cc):
+        if cutlass.const_expr(a_consumer is not None):
+            for _ in cutlass.range(0, chunks if cc else 1, 1, unroll=1):  # chunks ascending, each a fold from +0 into the next stage
+                ab_consumer, acc_state, a_consumer = mma_fold(
+                    lowering,
+                    k_tile_cnt,
+                    is_leader_cta,
+                    tiled_mma,
+                    ab_consumer,
+                    acc_pipeline,
+                    acc_state,
+                    tCrA,
+                    tCrB,
+                    tCtAcc_base,
+                    a_consumer,
+                )
+        elif cutlass.const_expr(not cc):
             ab_consumer, acc_state = mma_fold(
                 lowering,
                 k_tile_cnt,
