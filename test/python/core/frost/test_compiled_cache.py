@@ -326,6 +326,15 @@ def test_the_source_digest_follows_a_linked_package_directory(tmp_path):
     assert after == cc.source_tree_digest(copy)
 
 
+def test_the_source_digest_matches_py_by_the_platforms_case_rule(tmp_path):
+    """Where ``*.py`` matches without case (Windows), ``kernel.PY`` imports as
+    source: the digest takes the same files ``rglob("*.py")`` takes."""
+    (tmp_path / "kernel.PY").write_text("TILE = 64\n")
+    before = cc.source_tree_digest(tmp_path)
+    (tmp_path / "kernel.PY").write_text("TILE = 128\n")
+    assert (cc.source_tree_digest(tmp_path) != before) == any(tmp_path.rglob("*.py"))
+
+
 def test_prune_retires_dead_environments_oldest_first_and_keeps_the_current_one(tmp_path, monkeypatch):
     """Every edited checkout (and every CI commit) mints an environment that is
     never hit again; a persistent home would grow by hundreds of MB per commit.

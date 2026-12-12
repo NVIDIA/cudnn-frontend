@@ -262,7 +262,7 @@ def source_tree_digest(root: Path) -> str:
             ancestors[child] = chain | {real}
             kept.append(name)
         dirs[:] = kept
-        paths.extend(Path(dirpath, name) for name in files if name.endswith(".py"))
+        paths.extend(Path(dirpath, name) for name in files if Path(name).match("*.py"))  # case-insensitive on Windows, as rglob was
     h = hashlib.sha256()
     for path in sorted(paths):
         h.update(str(path.relative_to(root)).encode("utf-8"))
