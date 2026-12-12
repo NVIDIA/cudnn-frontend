@@ -42,6 +42,9 @@ CUDNN_LEGS = ("cudnn", "cudnn_oss", "cudnn_auto")
 FI_PINNED_LEGS = ("flashinfer_fa2", "flashinfer_cudnn")
 
 
+_META_FIELDS = ("cudnn_backend_version", "dsl_version", "host_build_ms", "host_exec_us")
+
+
 def kv_layouts_for(config, backend, phase, model=None) -> List[str]:
     """The cudnn legs sweep ``config.kv_layouts``; every other backend runs its native layout once (the paged-KV backends
     page their generation cache, except b12x's dense sliding-window GQA fallback; their prefill reads contiguous K/V)."""
@@ -290,8 +293,9 @@ class InferenceBenchmarkRunner:
                 tail = "\n".join((proc.stderr or proc.stdout).splitlines()[-12:])
                 return BenchmarkResult(**base, time_ms=float("inf"), tflops=0.0, gbps=0.0, sol_pct=None, success=False, error_message=tail[-1500:])
             _, ms, tflops, gbps, sol, gpu, detail = line.split(",", 6)
+            meta = next((json.loads(l[5:]) for l in proc.stdout.splitlines() if l.startswith("META,")), {})
             return BenchmarkResult(
-                **base,
+                **{**base, **{k: v for k, v in meta.items() if k in _META_FIELDS}},
                 time_ms=float(ms),
                 tflops=float(tflops),
                 gbps=float(gbps),

@@ -126,3 +126,20 @@ def test_baseline_pairs_within_compatible_schemas(tmp_path):
     )
     assert "matched cases: 2" in out.stdout and "1 with a new default plan" in out.stdout, out.stdout
     assert out.returncode == 1
+
+
+def test_host_columns_are_measurements_not_case_keys(tmp_path):
+    """Legs whose host columns differ still pair as one case, and the host table reports them."""
+    extra = ("host_exec_us", "host_build_ms")
+    _write(
+        tmp_path / "r.csv",
+        [
+            dict(backend="cudnn", q_tokens=1024, kv_len=1024, time_ms="0.010", host_exec_us="8.0", host_build_ms="1.5"),
+            dict(backend="cudnn_oss", q_tokens=1024, kv_len=1024, time_ms="0.020", host_exec_us="30.0", host_build_ms="4.0"),
+            dict(backend="cudnn_auto", q_tokens=1024, kv_len=1024, time_ms="0.010", host_exec_us="9.0", host_build_ms="2.0"),
+        ],
+        extra,
+    )
+    out = subprocess.run([sys.executable, "-m", "benchmark.heuristics_regret", str(tmp_path)], capture_output=True, text=True)
+    assert "compared cases: 1" in out.stdout, out.stdout
+    assert "| cudnn_oss | 1 | 30.0 | 30.0 | 4.00 | 1 |" in out.stdout, out.stdout

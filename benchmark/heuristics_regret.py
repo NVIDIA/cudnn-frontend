@@ -18,6 +18,9 @@ spread is run-to-run noise, reported as the noise floor the threshold has to cle
 same case there (matched on the configuration columns both runs record). A case slower by more than ``--regress`` is
 listed under "plan changed" when its default plan differs between the runs (a dispatch change) and under "same plan"
 otherwise (a kernel, backend or measurement change); cases whose default stopped running are listed apart.
+
+Rows that carry the harness's host columns (``host_exec_us``, ``host_build_ms``) add a host-time table per leg: median
+warm execute and rebuild cost, and how many cases spend longer on the host per execute than on the GPU.
 """
 
 import argparse
@@ -25,6 +28,7 @@ import csv
 import glob
 import math
 import os
+import statistics
 import sys
 from collections import defaultdict
 
@@ -80,10 +84,38 @@ def _load(paths):
                 if leg in found[key]:
                     print(f"skipping {f}: two {leg} rows for one case; cannot tell which measurement to compare", file=sys.stderr)
                     break
-                found[key][leg] = (t if t and t > 0 else None, row.get("backend_detail") or "")
+                found[key][leg] = (
+                    t if t and t > 0 else None,
+                    row.get("backend_detail") or "",
+                    _float(row.get("host_exec_us")),
+                    _float(row.get("host_build_ms")),
+                )
             else:
                 cases.update(found)
     return cases
+
+
+def _float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _report_host(cases):
+    """Per leg: median warm execute host time, median warm rebuild time, and the cases whose host execute outlasts the kernel."""
+    rows = []
+    for leg in LEGS:
+        got = [v for legs in cases.values() if (v := legs.get(leg)) and v[0] and v[2] is not None]
+        if not got:
+            continue
+        execs, builds = sorted(v[2] for v in got), sorted(v[3] for v in got if v[3] is not None)
+        host_bound = sum(v[2] > v[0] * 1e3 for v in got)
+        build = f"{statistics.median(builds):.2f}" if builds else "n/a"
+        rows.append(f"| {leg} | {len(got)} | {statistics.median(execs):.1f} | {execs[-1]:.1f} | {build} | {host_bound} |")
+    if rows:
+        print("| leg | cases | host execute median (us) | max (us) | warm rebuild median (ms) | host > GPU time |\n|---|---|---|---|---|---|")
+        print("\n".join(rows) + "\n")
 
 
 def _plan(detail):
@@ -144,7 +176,7 @@ def _pairs(now, then):
 
 def _report_baseline(paths, baseline, regress, top):
     ratios, changed, same, lost = [], [], [], []
-    for case, (t, detail), prev in _pairs(_defaults(paths), _defaults(baseline)):
+    for case, (t, detail, *_), prev in _pairs(_defaults(paths), _defaults(baseline)):
         if t is None:
             if prev[0] is not None:
                 lost.append((case, prev))
@@ -218,6 +250,7 @@ def main():
     if same_plan:
         print(f"- same plan as the faster leg (regret 1.0): {len(same_plan)}; their timing spread, the noise floor: max {max(same_plan):.3f}")
     print()
+    _report_host(cases)
     if misranks:
         print(f"| regret | case | default pick | faster leg (ms) | default (ms) |\n|---|---|---|---|---|")
         for r, key, auto, best_leg, tb in sorted(misranks, key=lambda x: -x[0])[: a.top]:
