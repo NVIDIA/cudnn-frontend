@@ -3231,6 +3231,45 @@ For a runtime without an existing golden environment, use the standard
 parent-record/strict-compare protocol. Never record the old paths from the
 candidate merely to remove a missing-golden failure.
 
+### Packed KDA context parallelism on B200
+
+The explicit PyTorch CP API runs on equal contiguous THD slabs. The fixed-layout suite uses BF16 Q/K/V, FP32 log gates and beta, 128-wide heads and checkpoint interval 16. The impulse golden also runs with FP16 Q/K/V.
+
+| Layout / execution path | Forward evidence | Backward evidence |
+| --- | --- | --- |
+| Rank summaries, regular and compact per-piece AllGather, two-rank neighbor exchange and split neighbor interiors | An exact impulse golden carries a scalar state of 0.5 across ranks. Only the last active token reads it. | Closed-form gradients for Q/K/V, gates and beta are compared on every rank. Replaying with misaligned upstream gradient storage must also reproduce all six tensors byte-for-byte. |
+| Packed slabs, fixed document grouping, two independent neighbors and aligned local documents | Fixed-layout replay and an aligned target document alone, reordered and duplicated | Byte replay of all five gradients, with independent unsharded grouped-head checks |
+| 2,048 tokens/rank, one interior rank, Hout 16 then 128 on the same plan | Explicit and automatic interior cuts agree by bytes, and the interior rank checks its actual transition count | Two outstanding frames run backward in reverse order on a second stream and match the corresponding fixed plans by bytes |
+
+The impulse uses exactly representable inputs and closed-form expected values for both directions, so its golden is directly readable in the test. Byte replay is checked separately to catch signed-zero changes. The FP16 evidence covers the impulse and its byte replay. General batch invariance across arithmetic groupings and SM103 execution remain unverified.
+
+On B200 with PyTorch 2.11.0+cu130, CUDA 13.0 and CuTeDSL 4.8.1, revision `d2b66ed8c` (2026-12-07) passed all 36 tests on each of four CP4 ranks and each of eight CP8 ranks. On the same packed layout, the suite injects half- and quarter-slab choices and checks byte replay against independently prepared fixed plans. The unmodified selector is checked numerically against rank summaries. Grouped K/V outputs and gradients are checked against the independent FP64 recurrence. The tests also exercise odd token cuts with misaligned BF16 and FP16 beta, isolated and overlapping forward frames, a delayed producer and a consumer on a second stream, rank-local preparation failures and fragmented-checkpoint planning.
+
+The original qualification log did not capture the native compiler path or driver. A subsequent probe of the B200 regression environment on 2026-12-07 found driver 580.95.05 and PyTorch 2.11.0+cu130. The virtual environment contained `nvidia-cutlass-dsl` and its `-libs-base`, `-libs-core`, `-libs-cu12` and `-libs-cu13` distributions at 4.8.1. The system site-packages also exposed the DSL, base and cu13 distributions at 4.5.1. After importing Cutlass, the process mapped `$VIRTUAL_ENV/lib/python3.12/site-packages/nvidia_cutlass_dsl/dsl_packages/cutlass/_mlir/_mlir_libs/_cutlass_ir.cu13.cpython-312-x86_64-linux-gnu.so`. The loaded `cutlass.base_dsl.version_info.CUDA_VERSION.major` and `.minor` were 13 and 4.
+
+The 1,048,576-token harness additionally checked CP4 `mixed96` and CP8 `short256` with 64 heads. For the output and all five gradients, both layouts had zero full-tensor RMS difference from two-piece AllGather and byte-identical replay against the selected fixed schedule. The largest relative RMS error against FP64 across the sampled windows on the first two heads was 0.00425 or less for both layouts.
+
+From `test/python`, run the following commands with the FROST engines enabled.
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py
+torchrun --standalone --nproc-per-node=8 -m pytest --noconftest -q -o addopts='' linear_attention/test_kimi_cp_exchange.py
+```
+
+### Packed KDA safe-gate replay on SM100
+
+On 2026-12-07, four SM100 ranks ran the grouped-KV replay tests from `45a366f00` with PyTorch `2.8.0a0+34c6371d24.nv25.08`, CUDA 13.0, NCCL 2.27.7, cuDNN 9.19.0, CuTe DSL 4.8.0 and TVM FFI 0.1.16. Each of ranks 0, 1, 2 and 3 reported **2 passed, 0 failed, 0 skipped** (55.01–55.03 s per rank).
+
+Both cases use BF16 Q/K/V, FP32 logits and beta, Hq=4, Hk=Hv=2, K=V=128 and checkpoint interval 16. The fixed crossing layout has document lengths 19 and 237. The default case omits gate parameters; the second case supplies `a_log` and a shifted `dt_bias` view and sets the lower bound to −3.5. A second stream queues independent GPU work during replay. Output, five token gradients and any supplied local parameter gradients match the fixed-pack snapshot byte-for-byte. With an aligned 16-token target alone, reordered and duplicated, output and token gradients match at every target occurrence. On eight B200 ranks, revision `27a085067` passed both cases on every rank (318.08–318.62 s per rank) using PyTorch 2.11.0+cu130, CUDA 13.0, NCCL 2.28.9, cuDNN 9.19.0, CuTe DSL 4.8.0 and TVM FFI 0.1.16. The CP8 crossing layout has document lengths 19 and 493. To reproduce, change the process count in the command below to eight. SM103 safe-gate replay is unverified.
+
+From `test/python` with the FROST engines enabled, run:
+
+```bash
+CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 torchrun --standalone --nproc-per-node=4 -m pytest --noconftest -o addopts='' -x -q -rs --disable-warnings \
+    'linear_attention/test_kimi_cp_exchange.py::test_grouped_kv_cp_backward_summary_frost[default]' \
+    'linear_attention/test_kimi_cp_exchange.py::test_grouped_kv_cp_backward_summary_frost[parameters]'
+```
+
 ### Hopper CUDA KDA optional recurrent states
 
 On H200, BF16 KDA forward and backward matched bit for bit for all four

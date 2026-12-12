@@ -1,0 +1,503 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Experimental explicit distributed KDA. Ranks call forward/backward in matching order."""
+
+import hashlib
+import sys
+from array import array
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, field
+
+import torch
+import torch.distributed as dist
+
+
+@dataclass(frozen=True)
+class Layout:
+    offsets: tuple
+    preceding: range
+    following: range
+
+    @classmethod
+    def from_bounds(cls, bounds, size, rank):
+        if not 0 <= rank < size or len(bounds) < 2 or bounds[0] != 0 or any(a >= b for a, b in zip(bounds, bounds[1:])):
+            raise ValueError("expected strictly increasing packed boundaries starting at zero and a valid rank")
+        slab, remainder = divmod(bounds[-1], size)
+        if not slab or remainder:
+            raise ValueError("packed stream must divide into nonempty equal slabs")
+        return cls._from_validated(bounds, slab, rank)
+
+    @classmethod
+    def _from_validated(cls, bounds, slab, rank):
+        lo, hi = rank * slab, (rank + 1) * slab
+        first, stop = bisect_right(bounds, lo), bisect_left(bounds, hi)
+        offsets = (0, *(x - lo for x in bounds[first:stop]), slab)
+        return cls(offsets, range(bounds[first - 1] // slab, rank), range(rank + 1, (bounds[stop] - 1) // slab + 1))
+
+
+def _select_strategy(bounds, size):
+    """Choose once, using the same global layout on every CP rank."""
+    slab = bounds[-1] // size
+    crossings = 0
+    long_end = False
+    for start, stop in zip(bounds, bounds[1:]):
+        first, last = start // slab, (stop - 1) // slab
+        if first == last:
+            continue
+        head = (first + 1) * slab - start
+        tail = stop - last * slab
+        crossings += 1
+        if 2 * max(head, tail) > slab:
+            # One short document crossing one edge needs only its ordinary KDA
+            # boundary states. The other ranks can process local documents.
+            if last > first + 1 or stop - start > slab:
+                return "pieces"
+            long_end = True
+        if long_end and crossings > 1:
+            return "pieces"
+    return "doc_boundary"
+
+
+def _auto_boundary_split(bounds, size):
+    """Choose a document grouping for adjacent-rank exchange from the packed offsets."""
+    slab = bounds[-1] // size
+    short_edges = 0
+    for start, stop in zip(bounds, bounds[1:]):
+        if start // slab == (stop - 1) // slab:
+            continue
+        left, right = slab - start % slab, (stop - 1) % slab + 1
+        if 4 * max(left, right) <= slab:
+            short_edges += 1
+        if max(left, right) >= 2 * min(left, right):
+            # With few documents, a midpoint usually leaves work on both sides.
+            # Denser packs favor a shorter first group for backward's outgoing gradient.
+            return 0.5 if len(bounds) - 1 <= 4 * size else 0.25
+    # Short independent ends on every edge can otherwise require three KDA
+    # launches per rank. Limit grouping to packs averaging at most two docs per quarter-slab.
+    if short_edges == size - 1 and size > 1 and len(bounds) - 1 <= 8 * size:
+        return 0.25
+    return None
+
+
+def _fragmented(bounds):
+    documents = len(bounds) - 1
+    return documents > 256 or (documents > 16 and 16 * documents >= bounds[-1] - bounds[0])
+
+
+def _local_batches(bounds):
+    """Batch fragmented local documents, omitting periodic state for single-chunk documents."""
+    if not _fragmented(bounds):
+        yield bounds, False
+        return
+    for start in range(0, len(bounds) - 1, 256):
+        batch = bounds[start : start + 257]
+        lengths = [b - a for a, b in zip(batch, batch[1:])]
+        long = [n for n in lengths if n > 16]
+        if not long:
+            yield batch, True
+            continue
+        # At chunk cadence the ordinary graph reserves T // 16 + N rows.
+        # Coalesce mixed documents when their total stays within twice the
+        # long documents' budget. Otherwise isolate checkpoint-free runs.
+        all_rows = sum(lengths) // 16 + len(lengths)
+        long_rows = sum(long) // 16 + len(long)
+        if all_rows <= 2 * long_rows:
+            yield batch, False
+            continue
+        first = 0
+        for i in range(1, len(lengths)):
+            if (lengths[i] <= 16) != (lengths[first] <= 16):
+                yield batch[first : i + 1], lengths[first] <= 16
+                first = i
+        yield batch[first:], lengths[first] <= 16
+
+
+@dataclass
+class Plan:
+    layout: Layout
+    group: object
+    ranks: tuple
+    cu: torch.Tensor
+    strategy: str
+    ready: object = None
+    offset_tensors: tuple = ()
+    rank_blocks: object = None
+    compact_pieces: object = None
+    piece_exchange: object = None
+    doc_boundary: object = None
+    sent_bytes: int = 0
+    received_bytes: int = 0
+    closed: bool = False
+    graphs: dict = field(default_factory=dict, repr=False)
+
+    # A None boundary selects the prepared piece exchange for that head count.
+    boundaries_by_heads: dict = field(default_factory=dict, repr=False)
+
+    def boundary_for_heads(self, heads):
+        return self.boundaries_by_heads.get(heads, self.doc_boundary)
+
+    def strategy_for_heads(self, heads):
+        """Communication route selected for this output head count."""
+        return "pieces" if self.piece_exchange is not None and self.boundary_for_heads(heads) is None else self.strategy
+
+    def close(self):
+        """Drop private communication streams after the last backward."""
+        if self.doc_boundary is not None:
+            self.doc_boundary.links.clear()
+        self.graphs.clear()
+        self.closed = True
+
+
+def prepare_kda_cp(global_cu_seqlens_cpu, cp_group):
+    """Collectively prepare an eager KDA plan for equal contiguous THD shards on SM100.
+
+    All members of the NCCL process group supply identical 1D CPU int32 or int64
+    document offsets, strictly increasing from zero to the global token count.
+    Set the current CUDA device before calling. Preparation initializes the
+    communicator and confirms that all ranks built their plans from matching
+    offsets. Each forward must use the same output head count on all ranks.
+    In eligible short-boundary packs, a 64-head forward can select a different
+    prepared route. Inspect plan.strategy_for_heads(Hout) for the route used.
+    Interior neighbor shards also select local cuts by head count. Close the
+    plan after its last explicit backward.
+    """
+    return _prepare_kda_cp(global_cu_seqlens_cpu, cp_group)
+
+
+def _prepare_kda_cp(global_cu_seqlens_cpu, cp_group, *, strategy=None, pieces_per_rank=None, boundary_split=None):
+    """Shared preparation with schedule overrides for benchmarks and reference checks."""
+    # Reserve the NCCL vote before building the route so a local preparation
+    # failure can still participate. The first byte is the success flag.
+    size = dist.get_world_size(cp_group)
+    vote = torch.zeros((size + 1, 17), device="cuda", dtype=torch.uint8)
+    local, gathered = vote[:1], vote[1:]
+    try:
+        strategy = _prepare_strategy(strategy, pieces_per_rank, boundary_split)
+        if global_cu_seqlens_cpu.device.type != "cpu" or global_cu_seqlens_cpu.ndim != 1 or global_cu_seqlens_cpu.dtype not in (torch.int32, torch.int64):
+            raise ValueError("expected 1D CPU integer document offsets")
+        bounds = global_cu_seqlens_cpu.tolist()
+        plan = _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split)
+        # Equal offsets in either supported integer dtype have the same signature.
+        offsets = array("q", bounds)
+        if sys.byteorder != "little":
+            offsets.byteswap()
+        signature = hashlib.blake2b(repr((strategy, pieces_per_rank, boundary_split)).encode("ascii"), digest_size=16)
+        signature.update(offsets)
+        local.copy_(torch.tensor([[1, *signature.digest()]], dtype=torch.uint8, device="cpu"))
+    finally:
+        dist.all_gather_into_tensor(gathered, local, group=cp_group)
+    reports = gathered.tolist()
+    if any(report[0] == 0 for report in reports):
+        raise RuntimeError("KDA CP preparation failed on another rank")
+    if any(report != reports[0] for report in reports[1:]):
+        raise ValueError("KDA CP ranks must supply identical document offsets and preparation options")
+    return plan
+
+
+def _prepare_strategy(strategy=None, pieces_per_rank=None, boundary_split=None):
+    if pieces_per_rank is not None and (type(pieces_per_rank) is not int or pieces_per_rank < 1):
+        raise ValueError("pieces_per_rank must be a positive integer")
+    if strategy is None:
+        strategy = "auto" if pieces_per_rank is None else ("baseline" if pieces_per_rank == 1 else "pieces")
+    if strategy not in ("auto", "baseline", "pieces", "doc_boundary"):
+        raise ValueError("expected auto, baseline, pieces or doc_boundary")
+    if strategy == "baseline" and pieces_per_rank not in (None, 1):
+        raise ValueError("baseline requires one rank summary")
+    if strategy == "pieces" and pieces_per_rank == 1:
+        raise ValueError("pieces requires at least two pieces per rank; use baseline for a single rank summary")
+    if boundary_split is not None and (strategy != "doc_boundary" or type(boundary_split) is not float or not 0 < boundary_split < 1):
+        raise ValueError("boundary_split requires doc_boundary and a float between 0 and 1")
+    return strategy
+
+
+def _prepare_local(bounds, cp_group, strategy, pieces_per_rank, boundary_split):
+    from .frost.engine import check_frost_la_runtime
+
+    check_frost_la_runtime("KDA CP")
+    size, rank = dist.get_world_size(cp_group), dist.get_rank(cp_group)
+    layout = Layout.from_bounds(bounds, size, rank)
+    if layout.offsets[-1] > torch.iinfo(torch.int32).max:
+        raise ValueError("local token slab exceeds int32 offsets")
+    automatic = strategy == "auto"
+    if automatic:
+        strategy = _select_strategy(bounds, size)
+        if strategy == "pieces" and pieces_per_rank == 1:
+            strategy = "baseline"
+    cu = torch.tensor(layout.offsets, device="cuda", dtype=torch.int32)
+    ranks = tuple(dist.get_global_rank(cp_group, i) for i in range(size))
+    plan = Plan(layout, cp_group, ranks, cu, strategy)
+    if strategy == "pieces":
+        from ._kimi_cp_pieces import PieceExchange, PiecePartition
+
+        count = pieces_per_rank or 2
+        partition = PiecePartition(bounds, size, count)
+        alternative = partition.compact_route(bounds) if automatic and pieces_per_rank is None else None
+        if alternative is None:
+            plan.piece_exchange = PieceExchange(bounds, size, rank, count, cu.device, partition=partition)
+        else:
+            plan.strategy = strategy = alternative
+            # Keep the edge fragments separate: the cost bound used their true lengths.
+            automatic = False
+    if strategy == "doc_boundary":
+        from ._kimi_cp_boundary import BoundaryExchange
+
+        # Use the same NCCL submission mode on both ends, including single-neighbor ranks.
+        slab = layout.offsets[-1]
+        batched = all((b - 1) // slab - a // slab <= 1 for a, b in zip(bounds, bounds[1:]))
+        # Each packed sequence can need an additional FP32 state row (256 BF16
+        # token rows per head). Keep at least 1K tokens per row on this rank.
+        split = _auto_boundary_split(bounds, size) if automatic and batched else boundary_split
+        if automatic and len(layout.offsets) - 1 <= slab // 1024:
+            boundary_split = split
+        plan.doc_boundary = BoundaryExchange(plan, cu.device, batched=batched, fraction=boundary_split, middle_pieces=pieces_per_rank)
+        if automatic and split is not None and pieces_per_rank is None:
+            from ._kimi_cp_schedule import packed_schedule
+
+            # Only global inputs may choose between collectives.
+            alternative, cuts = packed_schedule(bounds, size, split)
+            if alternative == "isolated" and boundary_split is not None:
+                plan.boundaries_by_heads[64] = BoundaryExchange(plan, cu.device, batched=batched, links=plan.doc_boundary.links)
+            if alternative == "pieces":
+                from ._kimi_cp_pieces import PieceExchange
+
+                plan.piece_exchange = PieceExchange(bounds, size, rank, 1, cu.device, extra_cuts=cuts)
+                plan.boundaries_by_heads[64] = None
+    if strategy == "baseline" and _fragmented(layout.offsets):
+        from ._kimi_cp_pieces import RankSummaryBlocks
+
+        plan.rank_blocks = RankSummaryBlocks(layout.offsets, cu.device)
+    plan.offset_tensors = (cu,)
+    if plan.rank_blocks is not None:
+        plan.offset_tensors += tuple(block.cu for block in plan.rank_blocks.blocks)
+    if plan.doc_boundary is not None:
+        plan.offset_tensors += tuple(run.cu for run in plan.doc_boundary.runs)
+    for boundary in plan.boundaries_by_heads.values():
+        if boundary is not None:
+            plan.offset_tensors += tuple(run.cu for run in boundary.runs)
+    if plan.piece_exchange is not None:
+        plan.compact_pieces = plan.piece_exchange.compact
+        if plan.compact_pieces is not None:
+            plan.offset_tensors += tuple(b.cu for b in plan.compact_pieces.blocks if b.cu is not None)
+        else:
+            plan.offset_tensors += (plan.piece_exchange.cu,)
+    plan.ready = torch.cuda.current_stream(cu.device).record_event()
+    return plan
+
+
+@dataclass
+class Saved:
+    inputs: tuple
+    plan: Plan
+    seed: torch.Tensor | None
+    checkpoints: object
+    scale: float
+    cadence: int
+    stream: torch.cuda.Stream
+    piece_transitions: torch.Tensor | None = None
+    frames: dict | None = None
+    beta_dtype: torch.dtype | None = None
+    gate: dict = field(default_factory=dict, repr=False)
+    ready: torch.cuda.Event = field(init=False)
+
+    def __post_init__(self):
+        self.ready = self.stream.record_event()
+
+
+def _rank_boundary(plan, inputs, reverse, scale, cadence, gate, dout=None):
+    from . import ops
+
+    q, k, v, g, beta = inputs
+    if reverse:
+        keep_context = len(plan.layout.offsets) == 2
+        summary = ops.kimi_delta_attention_summary_bwd(
+            q,
+            k,
+            g,
+            beta,
+            dout,
+            plan.cu[:2],
+            scale=scale,
+            plan_name="kda_summary_frost",
+            output_transition=True,
+            output_context=keep_context,
+            **gate,
+            checkpoint_every_n_tokens=cadence,
+        )
+        h, m = summary[:2]
+        context = summary[2] if keep_context else None
+        peers = plan.layout.following
+    else:
+        h, m = ops.kimi_delta_attention_summary(k, v, g, beta, plan.cu[-2:], plan_name="kda_summary_frost", **gate)
+        peers = plan.layout.preceding
+        context = None
+    outputs = []
+    for local in (h, m):
+        wire = local.new_empty((len(plan.ranks), *local.shape[1:]))
+        dist.all_gather_into_tensor(wire, local.contiguous(), group=plan.group)
+        plan.sent_bytes += local.nbytes * (len(plan.ranks) - 1)
+        plan.received_bytes += wire.nbytes - local.nbytes
+        outputs.append(wire[peers.start : peers.stop])
+    return outputs[0], outputs[1], context
+
+
+@torch.no_grad()
+def kda_cp_forward(q, k, v, g, beta, *, plan, scale=None, checkpoint_every_n_tokens=None, safe_gate=True, gate_lower_bound=None, a_log=None, dt_bias=None):
+    """Run explicit THD forward and return (output, per-invocation saved state).
+
+    Accepts matching FP16 or BF16 Q/K/V, gate logits (or log gates with safe_gate=False) and activated beta, equal 128-wide
+    heads, and checkpoint intervals divisible by 16 (default 16, zero disables periodic checkpoints). The smaller of Hq and Hv must divide the
+    larger. Hk must equal either count, and output and dO have max(Hq, Hv) heads.
+    Inputs remain live and unmodified through backward. Each process issues calls
+    on its current CUDA stream in group order.
+    """
+    if plan.closed:
+        raise ValueError("KDA CP plan is closed")
+    tensors = (q, k, v, g, beta)
+    if any(x.ndim != dims or x.device != plan.cu.device or x.shape[0] != plan.layout.offsets[-1] for x, dims in zip(tensors, (3, 3, 3, 3, 2))):
+        raise ValueError("KDA tensors must have the expected THD/TH rank and match the plan's local slab and device")
+    heads = max(q.shape[1], v.shape[1])
+    if not min(q.shape[1], v.shape[1]) or heads % min(q.shape[1], v.shape[1]) or k.shape[1] not in (q.shape[1], v.shape[1]):
+        raise ValueError("KDA requires compatible Q/K/V head counts")
+    if g.shape[1] != heads or beta.shape[1] != heads or any(x.shape[2] != 128 for x in tensors[:4]):
+        raise ValueError("SM100 CP expects 128-wide heads and one gate and beta per output head")
+    if q.dtype not in (torch.float16, torch.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype or beta.dtype not in (q.dtype, torch.float32):
+        raise ValueError("expected matching half-precision Q/K/V and IO-precision or FP32 beta")
+    if g.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("expected FP16, BF16 or FP32 gates")
+    if type(safe_gate) is not bool:
+        raise TypeError("safe_gate must be a bool")
+    gate = {}
+    if safe_gate:
+        for name, param, shape in (("a_log", a_log, (heads,)), ("dt_bias", dt_bias, (heads, 128))):
+            if param is not None and (param.device != q.device or param.dtype != torch.float32 or tuple(param.shape) != shape or not param.is_contiguous()):
+                raise ValueError(f"{name} must be contiguous FP32 on the input device with shape {shape}")
+        gate = dict(safe_gate=True, gate_lower_bound=gate_lower_bound, a_log=a_log, dt_bias=dt_bias)
+    elif any(x is not None for x in (a_log, dt_bias, gate_lower_bound)):
+        raise ValueError("gate parameters require safe_gate=True")
+    scale = k.shape[-1] ** -0.5 if scale is None else scale
+    cadence = 16 if checkpoint_every_n_tokens is None else checkpoint_every_n_tokens
+    if type(cadence) is not int or cadence < 0 or cadence % 16:
+        raise ValueError("checkpoint cadence must be zero or a positive multiple of 16")
+    current = torch.cuda.current_stream(plan.cu.device)
+    current.wait_event(plan.ready)
+    for tensor in (*tensors, *plan.offset_tensors, *(p for p in (a_log, dt_bias) if p is not None)):
+        tensor.record_stream(current)
+    # Normalize TMA operands before any receive is posted. Aligned THD views
+    # keep their storage. The scalar beta and dbeta adapters require four-byte alignment.
+    q, k, v, g = (_aligned_thd(x) for x in tensors[:4])
+    if beta.dtype != torch.float32 and heads % 2:
+        # A token cut can start on an odd halfword, including in the gradient
+        # destination. FP32 rows keep all subviews aligned in both directions.
+        beta = beta.to(dtype=torch.float32, memory_format=torch.contiguous_format)
+    elif beta.data_ptr() % 4:
+        beta = beta.clone(memory_format=torch.contiguous_format)
+    else:
+        beta = beta.contiguous()
+    if dt_bias is not None:
+        # FROST vector-loads the bias with a 16-byte alignment assumption.
+        gate["dt_bias"] = _aligned_thd(dt_bias)
+    tensors = (q, k, v, g, beta)
+    out, saved = _forward(tensors, plan, scale, cadence, gate)
+    saved.gate = gate
+    return out, saved
+
+
+def _forward(tensors, plan, scale, cadence, gate):
+    from . import ops
+
+    boundary = plan.boundary_for_heads(tensors[3].shape[1])
+    if boundary is not None:
+        return boundary.forward(tensors, plan, scale, cadence, gate)
+    if plan.compact_pieces is not None:
+        return plan.compact_pieces.apply(tensors, plan, scale, cadence, gate=gate)
+    if plan.piece_exchange is not None:
+        out, seed, ckpt, transitions = plan.piece_exchange.forward(tensors, plan, scale, cadence, gate)
+        return out, Saved(tensors, plan, seed, ckpt, scale, cadence, torch.cuda.current_stream(plan.cu.device), transitions)
+    rows, trans, _ = _rank_boundary(plan, tensors, False, scale, cadence, gate)
+    if plan.rank_blocks is not None:
+        return plan.rank_blocks.apply(tensors, plan, scale, cadence, rows, trans, gate=gate)
+    out, _, ckpt, seed = ops.kimi_delta_attention(
+        *tensors, plan.cu, scale, plan_name="kda_frost", preceding_state_update=rows, preceding_transition=trans, checkpoint_every_n_tokens=cadence, **gate
+    )
+    return out, Saved(tensors, plan, seed, ckpt, scale, cadence, torch.cuda.current_stream(plan.cu.device))
+
+
+def _aligned_thd(tensor):
+    # A contiguous view may still have a misaligned storage offset.
+    unit = 16 // tensor.element_size()
+    strides = tensor.stride()
+    if tensor.data_ptr() % 16 or strides[-1] != 1 or 0 in strides or any(s % unit for s in strides[:-1]):
+        return tensor.clone(memory_format=torch.contiguous_format)
+    return tensor
+
+
+@torch.no_grad()
+def kda_cp_backward(dO, saved):
+    """Differentiate this forward and accumulate optional gate parameter gradients over the local slab."""
+    plan = saved.plan
+    if plan.closed:
+        raise ValueError("KDA CP plan is closed")
+    if (
+        dO.dtype != saved.inputs[0].dtype
+        or dO.device != plan.cu.device
+        or dO.shape != (saved.inputs[0].shape[0], saved.inputs[3].shape[1], saved.inputs[2].shape[-1])
+    ):
+        raise ValueError("dO must match the local KDA output")
+    current = torch.cuda.current_stream(plan.cu.device)
+    dO.record_stream(current)
+    for tensor in (*saved.inputs, *(p for p in (saved.gate.get("a_log"), saved.gate.get("dt_bias")) if p is not None)):
+        tensor.record_stream(current)
+    if current != saved.stream:
+        current.wait_event(saved.ready)
+        for tensor in (*plan.offset_tensors, saved.seed, saved.checkpoints, saved.piece_transitions):
+            if tensor is not None:
+                tensor.record_stream(current)
+        for frame in (saved.frames or {}).values():
+            for tensor in frame:
+                if tensor is not None:
+                    tensor.record_stream(current)
+    dO = _aligned_thd(dO)
+    parameter_grads = [None, None] if saved.gate.get("a_log") is not None or saved.gate.get("dt_bias") is not None else None
+    grads = _backward(dO, saved, parameter_grads)
+    return (*grads, *parameter_grads) if parameter_grads is not None else grads
+
+
+def _accumulate_gate_grads(acc, result):
+    if acc is not None:
+        for i, grad in enumerate(result[6:8]):
+            if grad.numel():
+                if acc[i] is None:
+                    acc[i] = grad
+                else:
+                    acc[i].add_(grad)
+
+
+def _backward(dO, saved, parameter_grads):
+    plan = saved.plan
+    boundary = plan.boundary_for_heads(saved.inputs[3].shape[1])
+    if boundary is not None:
+        return boundary.backward(dO, saved, parameter_grads)
+    if plan.compact_pieces is not None:
+        return plan.compact_pieces.apply(saved.inputs, plan, saved.scale, saved.cadence, dO, saved, gate=saved.gate, parameter_grads=parameter_grads)
+    if saved.piece_transitions is not None:
+        return plan.piece_exchange.backward(dO, saved, parameter_grads)
+    rows, trans, ctx = _rank_boundary(plan, saved.inputs, True, saved.scale, saved.cadence, saved.gate, dO)
+    if plan.rank_blocks is not None:
+        return plan.rank_blocks.apply(saved.inputs, plan, saved.scale, saved.cadence, rows, trans, dO, saved, gate=saved.gate, parameter_grads=parameter_grads)
+    result = torch.ops.cudnn.kimi_delta_attention_bwd(
+        dO,
+        *saved.inputs,
+        plan.cu,
+        saved.scale,
+        composed_initial_state=saved.seed if saved.seed.numel() else None,
+        following_state_grad=rows,
+        following_transition=trans,
+        state_checkpoints=saved.checkpoints if saved.checkpoints.numel() else None,
+        checkpoint_every_n_tokens=saved.cadence,
+        plan_name="kda_frost",
+        context=ctx,
+        **saved.gate,
+    )
+    _accumulate_gate_grads(parameter_grads, result)
+    return result[:5]

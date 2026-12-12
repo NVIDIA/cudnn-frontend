@@ -116,6 +116,8 @@ arbitrary user callbacks.
 | `kimi_delta_attention`, `plan_name="kda_hopper_cuda"` | fprop, bprop | BF16 Q/K/V; FP32 gates and state | Supported for the qualified configurations below | Unsupported | Unsupported |
 | `kimi_delta_attention_summary` | state / transition summary | BF16 inputs, FP32 outputs | Supported | Unverified | Unverified |
 | `kimi_delta_attention_summary_bwd` | state-gradient / transition summary | BF16 inputs, FP32 outputs | Supported | Unverified | Unverified |
+| `kda_cp_forward` | fprop | BF16 inputs and FP16 impulse case, FP32 gates and beta, cadence 16 | Unsupported | SM100: four- and eight-rank fixed-layout BF16 log-gate replay, exact FP16 impulse and replay. CP4 and CP8 safe-gate output replay with grouped KV. SM103 execution unverified | Unverified |
+| `kda_cp_backward` | bprop | BF16 inputs and FP16 impulse case, FP32 gates and beta, cadence 16 | Unsupported | SM100: four- and eight-rank fixed-layout BF16 log-gate replay, exact FP16 impulse and replay. CP4 and CP8 safe-gate token and optional rank-local parameter gradients replay with grouped KV. SM103 execution unverified | Unverified |
 | KDA reverse summary, G-only request on SM90 | reverse state G only | BF16 ordinary-backward scan, FP32 output | Supported | Unsupported | Unsupported |
 | `conv_depthwise` graph engine | fprop | FP16, BF16 | Unsupported | SM100: Supported; SM103: qualified on an earlier backend only, current-backend requalification pending | Supported |
 | `conv_depthwise` graph engine | dgrad, wgrad | FP16, BF16 | Unsupported | Unsupported | Unsupported |
@@ -1886,3 +1888,17 @@ forward/backward calls on SM90 and SM100. This case has no bias. General batch
 invariance, dBias determinism, FP16 byte determinism, concurrency, golden hashes,
 and other GPUs (including SM103) remain unverified.
 This does not establish determinism for frontend kernel plans.
+
+### Packed distributed KDA on SM100
+
+The explicit [packed KDA context parallelism](/operations/LinearAttention/kda_cp) ([GitHub](https://github.com/NVIDIA/cudnn-frontend/blob/develop/docs/operations/linear_attention/kda_cp.md)) prepares its communication routes from CPU document boundaries. Each forward selects its prepared route using the output head count shared by all ranks. The four- and eight-rank L0 replay covers BF16 activations, FP32 log gates (`safe_gate=False`) and beta, K=V=128 and checkpoint interval 16. It compares output and all five gradients byte-for-byte between automatic and explicit selection of the same strategy. A closed-form impulse also checks the output and five gradients in BF16 and FP16, including repeated execution with misaligned inputs. Adjacent crossing documents exercise separate and batched P2P with the same KDA calls. An aligned 16-token target also replays alone, reordered and duplicated with different neighbors under all three explicit routes. The separate correctness harness checks against FP64. Changing the partition or the selected grouping can change floating-point association. Fixed reference schedules are available in the benchmark and accuracy harnesses. General batch invariance, cross-device replay and CUDA Graph capture with distributed communication are unverified.
+
+The grouped-KV L0 test also checks the public default with raw logits, both with and without replicated gate parameters. On CP4 and CP8 configurations it replays a fixed crossing layout with independent GPU work queued on another stream and compares the output, five token gradients, and any rank-local parameter gradients byte-for-byte. An aligned 16-token document is also checked alone, reordered and duplicated with different neighbors. That comparison covers the output and token gradients of each target occurrence. Parameter gradients aggregate the loss over the entire pack. The [CP4 and CP8 safe-gate replay record](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#packed-kda-safe-gate-replay-on-sm100) gives the runtime, command and per-rank results.
+
+Splitting an interior shard changes the order of FP32 state composition. Fixed-layout
+checks on CP4 and CP8 cover two local pieces, BF16 activations, FP32 log gates and beta,
+and cadence 16. Two forwards followed by backwards in reverse order on a second
+CUDA stream reproduced the corresponding output and five gradients byte-for-byte.
+The split and uncut routes were also compared with an independent FP64 recurrence.
+For fixed-layout replay, use the same global offsets, CP group size, head geometry,
+device configuration and software version. These determine the automatic schedule and local cuts. The [distributed replay report](https://github.com/NVIDIA/cudnn-frontend/blob/develop/test/python/determinism_goldens/README.md#packed-kda-context-parallelism-on-b200) records the layouts, runtime and commands.
