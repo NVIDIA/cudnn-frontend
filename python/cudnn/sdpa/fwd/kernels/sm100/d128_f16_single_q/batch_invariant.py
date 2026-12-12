@@ -151,9 +151,19 @@ def class_mismatch(facts, knobs):
 class Geometry(_SingleQGeometry):
     implementation: str = NAME
     bi_class: int = BI_DECODE_OPTIMIZED
+    # The plan's programmatic-dependent-launch form (the attention and its ordered fixup), read by the lowering.
+    use_pdl: bool = False
 
     def configure_params(self, params):
         return replace(super().configure_params(params), batch_invariant=self.bi_class)
+
+
+def pdl_form(facts, split_kv) -> bool:
+    """Whether a placement of the class launches with PDL. A split sink folds in the combine entries that carry no PDL form
+    (api_dsl declines that pair), so such a plan launches plain."""
+    from cudnn.frost.pdl import graph_pdl_default
+
+    return graph_pdl_default() and not (facts.has_sink and split_kv > 1)
 
 
 def lower(spec, facts, knobs, *, lower_impl, knob_type):
@@ -163,5 +173,5 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     knobs = replace(knobs, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
     d_flavor = 64 if max(facts.d_qk, facts.d_v) <= 64 else 128
     # Early Q release needs O out of the Q slab: the dense direct store or the split's partials; THD keeps the staged store.
-    geometry = Geometry(d_flavor=d_flavor, head_dim=128, early_q=not facts.thd, bi_class=template_class(facts))
+    geometry = Geometry(d_flavor=d_flavor, head_dim=128, early_q=not facts.thd, bi_class=template_class(facts), use_pdl=pdl_form(facts, knobs.split_kv))
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)
