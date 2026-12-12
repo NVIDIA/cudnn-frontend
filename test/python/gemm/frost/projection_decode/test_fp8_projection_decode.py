@@ -1358,7 +1358,7 @@ def test_symbol_text_names_the_rendering_of_a_class_run_as_written():
     """``Cfg.SYMBOL_TEXT``: empty for the classes whose symbol names the weight's shape only; for every other class a text of at most 41
     characters of ``[a-z0-9_]`` (the DSL drops other characters from a symbol) that differs whenever a field the kernel depends on
     differs -- across the classes, the 32 row counts, the dependent-launch knobs and the form arms -- and does not move with the
-    part's readings.  The kernel's name is 41 characters, so the text ends inside the first 100 characters of the symbol."""
+    part's readings.  The kernel's name is 49 characters, so the text ends inside the first 100 characters of the symbol."""
     assert kcfg.SHAPE_SYMBOL_CLASSES == {C_IN4, C_IN2, C_OUT2}
     for numerics in (C_IN4, C_IN2, C_OUT2):
         for arm in (dict(), dict(pdl=True), dict(form=Form(MMA_M=128, STAGES=4))):
@@ -1394,11 +1394,11 @@ def test_symbol_text_of_the_per_channel_row_form_ends_in_its_token():
     """A rendering of the per-channel-row form carries the per-tensor text of the same fields with the form token ``v1`` behind the
     four switches: at most 43 characters of ``[a-z0-9_]``, one text per rendering across the five classes, the 32 row counts, the
     dependent-launch knobs and the form arms (the 128-row arm at the split-1 class, the one class of the form that takes that tile),
-    unmoved by the part's readings.  The kernel's name is 41 characters and one separator
+    unmoved by the part's readings.  The kernel's name is 49 characters and one separator
     follows the text, so the token ends inside the first 100 characters of the symbol at the widest text the fields allow
-    (41 + 43 + 1).  Classes of the two forms that share geometry and split differ in the token alone, so they never share a symbol."""
+    (49 + 43 + 1).  Classes of the two forms that share geometry and split differ in the token alone, so they never share a symbol."""
     kernel_name = "cudnn_kernel_cutlass_frost_fp8_projection_decode_"
-    assert len(kernel_name) == 41 and 41 + 43 + 1 <= 100
+    assert len(kernel_name) == 49 and 49 + 43 + 1 <= 100
     arms = [dict(), dict(pdl=True), dict(pdl=True, pdl_release=False), dict(pdl_release=True)]
     arms += [dict(form=Form(MMA_M=m, STAGES=g, HOLD_TMEM=True)) for m, g in ((64, 7), (64, 8), (128, 4))]
     arms += [
