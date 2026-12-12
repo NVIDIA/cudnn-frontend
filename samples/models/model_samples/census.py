@@ -77,6 +77,14 @@ copies in its order, each with its name and launch shape, and behind them the st
 copy of the chosen ids and the position updates.  A launch that left the sequence, one more, two exchanged or another
 launch shape fails with its sentence; records without a graph id are reported as not observed.
 
+**What only a recording holds.**  An entry may initialise scratch of its own inside a recording, in front of its first
+launch there: a launch the recorded step holds and the step launched from Python does not.  The adapter of that entry
+states it (``recording_only`` of a block: :class:`RecordingOnly` -- the kernel by its name, how many, and what is
+initialised, so that calls sharing it state it once), and it is held as stated, never left to a remainder: by its count
+when the step is recorded (:func:`recorded_launches`), and under the kernel check at its place, in front of the first
+exact launch of the call that states it (:func:`recorded_step`).  A launch no row states, a stated one that is missing,
+one more of it, or one at another place fails with its sentence.
+
 A session with a drafter traces whole steps of speculative decoding: the sites of such a step are, for every draft
 pass, the drafter's wiring with the pass's number in the place of the layer (:func:`passes`), then the model's.
 
@@ -165,6 +173,17 @@ class Facts(NamedTuple):
     shape: tuple
 
 
+class RecordingOnly(NamedTuple):
+    """Launches that a recorded step holds and the same step launched from Python does not, as the adapter of the block whose
+    entry issues them states them (``recording_only`` of a block): an entry that keeps scratch per recording initialises
+    it inside the recording, in front of its own first launch there."""
+
+    what: str  # how a line names the launches
+    kernel: str  # the pattern of the kernel's name, in both spellings: a node of the CUDA runtime (mangled) and a profiler record
+    scratch: tuple  # what is initialised: calls of a step that state the same statement share its launches, issued once per recording
+    launches: int  # how many: stated by the adapter with the rest, never a default
+
+
 @dataclass
 class Site:
     """One block call of a step in wiring order, with what is expected of it."""
@@ -177,6 +196,7 @@ class Site:
     facts: Optional[Facts] = None  # of an entry that states its launch
     wrong: str = ""  # why such an entry stated none: a wrong table
     site: str = ""  # the call site, for a block whose entry is called in several forms (``form`` and ``facts`` are this site's)
+    recording: Tuple[RecordingOnly, ...] = ()  # what a recording of the step holds for this call beside its kernels
 
     @property
     def name(self) -> str:
@@ -378,9 +398,10 @@ def expected(plan, model, rows: Optional[int] = None) -> List[Site]:
     facts there at ``rows`` (default: the plan's sequences x tokens).  The row and the block are those of the call's site
     (``Plan.at``): where several rows serve the calls of a block, each call has the census entries of its own row.  An entry that declines to state them for a row count
     its row claims, or a call site the row has no form for, is recorded on the site (``wrong``): the check then fails,
-    because the table is wrong."""
+    because the table is wrong.  A block that states what a recording of the step holds beside its kernels
+    (``recording_only``) is asked for it at the same rows (``Site.recording``)."""
     rows = plan.sequences * plan.tokens if rows is None else rows
-    stated: Dict[Tuple[str, str], Tuple[tuple, Optional[Facts], str]] = {}
+    stated: Dict[Tuple[str, str], Tuple[tuple, Optional[Facts], str, tuple]] = {}
     sites = []
     for (name, layer), at in zip(model.wiring(), call_sites(model)):
         unserved = ""
@@ -401,9 +422,29 @@ def expected(plan, model, rows: Optional[int] = None) -> List[Site]:
                     wrong = str(error)
                 if facts is None and not wrong:
                     wrong = "the adapter states no launch facts"
-            stated[(name, at)] = (form, facts, wrong)
-        sites.append(Site(name, layer, tuple(block.kernels), block.entry, *stated[(name, at)], at))
+            only, states = (), getattr(block, "recording_only", None)
+            if not wrong and callable(states):
+                try:
+                    only = tuple(states(rows, at) if at else states(rows))
+                except (ValueError, NotImplementedError) as error:
+                    wrong = str(error)
+            stated[(name, at)] = (form, facts, wrong, only)
+        form, facts, wrong, only = stated[(name, at)]
+        sites.append(Site(name, layer, tuple(block.kernels), block.entry, form, facts, wrong, at, only))
     return sites
+
+
+def recording_only(sites: Sequence[Site]) -> List[Tuple[int, RecordingOnly]]:
+    """What a recording of the step of ``sites`` holds beside the step's own launches: ``(index of the site, the launches)``
+    in wiring order, every statement once -- at the first site that makes it, in front of whose first exact launch the
+    recording holds them."""
+    seen, found = set(), []
+    for index, site in enumerate(sites):
+        for launch in site.recording:
+            if launch not in seen:
+                seen.add(launch)
+                found.append((index, launch))
+    return found
 
 
 def recorded_launches(nodes: Sequence[Tuple[str, str]], sites: Sequence[Site], copies: int = 1, updates: int = 3) -> Tuple[dict, List[str]]:
@@ -417,11 +458,14 @@ def recorded_launches(nodes: Sequence[Tuple[str, str]], sites: Sequence[Site], c
     plan launches it in a step.  A block that left the sequence, or is in it twice, fails by its kernel's id.  PyTorch's
     own kernels are stated by a node under names these patterns do not read, so they are counted together: the plan's
     exact ones (the lookup), the token choice -- whose launches no row states --, and the copies and updates; what is
-    left of them for the token choice must be at least one launch.
+    left of them for the token choice must be at least one launch.  What the sites state that only a recording holds
+    (:func:`recording_only`) is not left to that remainder: its kernel is counted by the name the statement gives, and
+    the sequence holds exactly the stated launches of it -- none missing, none more.  The count is of the whole
+    sequence, for all statements that name one kernel together: a recorded step holds no other launch of that name.
 
     Returns ``(counts, sentences)``: ``launches`` (all nodes), ``held`` (the launches held kernel by kernel), ``lookup``,
-    ``token_choice``, ``copies``, ``updates``; and one sentence per kernel that is not there as planned -- none where the
-    sequence holds the plan's launches."""
+    ``recording_only``, ``token_choice``, ``copies``, ``updates``; and one sentence per kernel that is not there as
+    planned -- none where the sequence holds the plan's launches."""
     planned: Dict[str, int] = {}
     own = 0  # the plan's exact launches of PyTorch's own kernels
     for site in sites:
@@ -438,14 +482,33 @@ def recorded_launches(nodes: Sequence[Tuple[str, str]], sites: Sequence[Site], c
         for kernel_id, count in planned.items()
         if found.get(kernel_id, 0) != count
     ]
-    held = sum(planned.values())
-    chosen = len(nodes) - held - own - copies - updates
+    stated: Dict[str, int] = {}  # the kernel's pattern -> the launches the rows state of it for a recording
+    named: Dict[str, List[str]] = {}  # and what those rows call them
+    for _, launch in recording_only(sites):
+        stated[launch.kernel] = stated.get(launch.kernel, 0) + launch.launches
+        named.setdefault(launch.kernel, []).append(launch.what)
+    for kernel, count in stated.items():
+        have = sum(kind == "kernel" and bool(re.search(kernel, name)) for kind, name in nodes)
+        if have != count:
+            what = " and ".join(dict.fromkeys(named[kernel]))
+            sentences.append(f"the recorded sequence holds {have} launch{'es' if have != 1 else ''} of {what}, the plan's rows state {count} for a recording")
+    held, only = sum(planned.values()), sum(stated.values())
+    chosen = len(nodes) - held - own - only - copies - updates
     if not sentences and chosen < 1:
+        beside = ", what only a recording holds" if only else ""
         sentences.append(
-            f"the recorded sequence holds {len(nodes)} launches and the plan's blocks, the copy of the chosen ids and the position updates are "
-            f"{held + own + copies + updates}: none is left for the token choice"
+            f"the recorded sequence holds {len(nodes)} launches and the plan's blocks{beside}, the copy of the chosen ids and the position updates are "
+            f"{held + own + only + copies + updates}: none is left for the token choice"
         )
-    return {"launches": len(nodes), "held": held, "lookup": own, "token_choice": chosen, "copies": copies, "updates": updates}, sentences
+    return {
+        "launches": len(nodes),
+        "held": held,
+        "lookup": own,
+        "recording_only": only,
+        "token_choice": chosen,
+        "copies": copies,
+        "updates": updates,
+    }, sentences
 
 
 def passes(plan, drafter, count: int) -> List[Site]:
@@ -741,15 +804,37 @@ def _launched(record: Launch) -> tuple:
     return (record.name, record.grid, record.block, record.shared_memory)
 
 
-def _worded(key: tuple) -> str:
-    """Such a record in a sentence: its name and, where the record carries one, its launch shape."""
+def _worded(key: tuple, width: int = 72) -> str:
+    """Such a record in a sentence: its name, cut at ``width``, and, where the record carries one, its launch shape."""
     if key == (COPY,):
         return "a copy"
     name, *shape = key
-    return _short(name, 72) + (f" ({shape_text(shape)})" if None not in shape else "")
+    return _short(name, width) + (f" ({shape_text(shape)})" if None not in shape else "")
 
 
-def recorded_step(python: Sequence[Sequence[Launch]], replayed: Sequence[Sequence[Launch]], copies: int = 1, updates: int = 3) -> Tuple[str, str]:
+def _places(body: Sequence[Launch], sites: Sequence[Site], only: Sequence[Tuple[int, RecordingOnly]]) -> Optional[List[Tuple[int, int, RecordingOnly]]]:
+    """Where a recording holds what it alone holds, in the launch records of the same step launched from Python (``body``:
+    everything in front of its host read): ``(place, index of the site, the launches)`` for every statement, the place
+    that of the first exact launch of its site -- the exact launches found as the kernel check finds them
+    (:func:`compare`: by their ids, in the wiring order).  ``None`` where the step's exact launches are not the plan's,
+    or the site of a statement has none: nothing can then be placed."""
+    anchors = [(index, kernel.id) for index, site in enumerate(sites) for kernel in site.kernels if kernel.relation == "exact" for _ in range(kernel.launches)]
+    ids = [canonical(record) for record in body]
+    exact = {kernel_id for _, kernel_id in anchors}
+    at = [position for position, kernel_id in enumerate(ids) if kernel_id in exact]
+    if [ids[position] for position in at] != [kernel_id for _, kernel_id in anchors]:
+        return None
+    first: Dict[int, int] = {}
+    for position, (index, _) in zip(at, anchors):
+        first.setdefault(index, position)
+    if any(index not in first for index, _ in only):
+        return None
+    return [(first[index], index, launch) for index, launch in only]
+
+
+def recorded_step(
+    python: Sequence[Sequence[Launch]], replayed: Sequence[Sequence[Launch]], copies: int = 1, updates: int = 3, sites: Sequence[Site] = ()
+) -> Tuple[str, str]:
     """A recorded step against the same step launched from Python: ``(PASS | FAIL | NOT OBSERVED, the line's text)``.
     ``python[i]`` and ``replayed[i]`` are the launch records of step ``i`` of a traced pass in the two forms, each ended by
     its host read.  Of a replayed step the records that carry a graph id are the sequence's own; whatever else it
@@ -758,7 +843,12 @@ def recorded_step(python: Sequence[Sequence[Launch]], replayed: Sequence[Sequenc
     Held, step by step: the sequence's records are the kernels and copies of the step launched from Python -- everything
     in front of its host read -- in its order, each with its name, grid, block and shared memory, a copy as a copy in
     either spelling; and behind them stands the recorded step's own tail and nothing else: ``copies`` copies (of the
-    chosen ids) and ``updates`` kernels of PyTorch's (the position updates).  The first difference is the sentence."""
+    chosen ids) and ``updates`` kernels of PyTorch's (the position updates).  The first difference is the sentence.
+
+    What the ``sites`` of the step state that only a recording holds (:func:`recording_only`) is part of the sequence
+    that is held: the stated launches, each a kernel of the stated name -- its launch shape is PyTorch's or a library's
+    own and not compared --, directly in front of the first exact launch of the site that states them.  A replay
+    without them, with one more, or with them at another place differs there, and fails."""
     count = len(replayed)
     head = f"the recorded step: {count} replayed step{'s' if count != 1 else ''}"
     if not count or len(python) < count:
@@ -766,35 +856,62 @@ def recorded_step(python: Sequence[Sequence[Launch]], replayed: Sequence[Sequenc
             NOT_OBSERVED,
             f"{head}: not observed: the pass holds {len(python)} step{'s' if len(python) != 1 else ''} launched from Python to hold them against",
         )
+    only = recording_only(sites)
+    more = sum(launch.launches for _, launch in only)
+    alone = f" and {more} that only a recording holds" if more else ""
     planned = 0
     for index, (step, again) in enumerate(zip(python, replayed)):
-        want = [_launched(record) for record in step[:-1]]  # everything in front of the host read
+        want: list = [_launched(record) for record in step[:-1]]  # everything in front of the host read
         inside = [record for record in again if record.graph[0]]
         if not inside:
             return NOT_OBSERVED, f"{head}: not observed: the profiler's records of a replayed step carry no graph id"
+        planned = len(want)
+        if only:  # the sequence a recording holds: the step's launches, and in front of a site's first exact launch what the site states
+            places = _places(step[:-1], sites, only)
+            if places is None:
+                named = ", ".join(launch.what for _, launch in only)
+                return FAIL, f"{head}: step {index} launched from Python does not launch the plan's exact kernels in the wiring order: {named} cannot be placed"
+            for position, site, launch in reversed(places):  # from the last place on: a place in front stays where it is
+                want[position:position] = [(launch, sites[site].name)] * launch.launches
         got = [_launched(record) for record in inside]
         blocks, own = got[: len(want)], inside[len(want) :]
         where = f"replayed step {index}"
-        if blocks != want:
-            at = next((i for i, (a, b) in enumerate(zip(blocks, want)) if a != b), min(len(blocks), len(want)))
+        at = next((i for i, (a, b) in enumerate(zip(blocks, want)) if not _same(a, b)), min(len(blocks), len(want)))
+        if at < len(want):
+            stated = isinstance(want[at][0], RecordingOnly)
+            wanted = f"{want[at][0].what}, in front of {want[at][1]}" if stated else _worded(want[at])
             if at >= len(blocks):
                 return (
                     FAIL,
-                    f"{head}: {where} holds {len(got)} launches where the step launched from Python has {len(want)}: it ends in front of {_worded(want[at])}",
+                    f"{head}: {where} holds {len(got)} launches where the step launched from Python has {planned}{alone}: it ends in front of {wanted}",
                 )
-            return FAIL, f"{head}: {where} launches {_worded(blocks[at])} at launch {at}, where the step launched from Python launches {_worded(want[at])}"
+            if stated:  # the name at a width that shows what is filled: a fill of another type is another kernel
+                return FAIL, f"{head}: {where} launches {_worded(blocks[at], 120)} at launch {at}, where a recording holds {wanted}"
+            return FAIL, f"{head}: {where} launches {_worded(blocks[at])} at launch {at}, where the step launched from Python launches {wanted}"
         tail = [canonical(record) for record in own]
         if tail != [COPY] * copies + ["pytorch"] * updates:
             found = ", ".join(_worded(_launched(record)) for record in own) or "nothing"
+            behind = f"behind the {planned} launches of the step launched from Python{alone + ',' if alone else ''} {where} holds {found}"
             return FAIL, (
-                f"{head}: behind the {len(want)} launches of the step launched from Python {where} holds {found}, where the recorded step has "
-                f"{copies} cop{'ies' if copies != 1 else 'y'} of the chosen ids and {updates} position updates"
+                f"{head}: {behind}, where the recorded step has {copies} cop{'ies' if copies != 1 else 'y'} of the chosen ids and {updates} position updates"
             )
-        planned = len(want)
+    beside = "".join(
+        f", with {launch.launches} launch{'es' if launch.launches != 1 else ''} that only a recording holds -- {launch.what}, in front of {sites[site].name} --"
+        for site, launch in only
+    )
     return PASS, (
-        f"{head} launch the {planned} kernels and copies of the same steps launched from Python, in their order and launch shapes, and behind them "
+        f"{head} launch the {planned} kernels and copies of the same steps launched from Python, in their order and launch shapes{beside}, and behind them "
         f"{copies} cop{'ies' if copies != 1 else 'y'} of the chosen ids and {updates} position updates"
     )
+
+
+def _same(found: tuple, wanted: tuple) -> bool:
+    """Whether a launch record of a replayed step (:func:`_launched`) is what the recorded step holds at its place: the
+    record of the step launched from Python, or -- for launches that only a recording holds, ``(the statement, its
+    site)`` -- a kernel of the stated name."""
+    if isinstance(wanted[0], RecordingOnly):
+        return found != (COPY,) and bool(re.search(wanted[0].kernel, found[0]))
+    return found == wanted
 
 
 # ---------------------------------------------------------------------------------------------------------- a traced pass
@@ -842,7 +959,7 @@ class Traced:
                 NOT_OBSERVED,
                 f"the recorded step: not observed: {self.unobserved or self.missing or 'the launch records cannot be cut into the traced steps'}",
             )
-        return recorded_step(self.steps, self.replayed, *self.own_tail)
+        return recorded_step(self.steps, self.replayed, *self.own_tail, sites=self.sites)
 
     def judge(self) -> Tuple[str, List[str]]:
         """Run the kernel check on this pass: ``(PASS | FAIL | NOT OBSERVED, the lines under the check's own line)``.  Where the

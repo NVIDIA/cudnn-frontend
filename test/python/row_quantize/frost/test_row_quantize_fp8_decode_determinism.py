@@ -7,8 +7,13 @@ side stream; batch invariance of every row -- alone (a one-row call) against the
 operand set, inside the reversed batch, after an insertion, a removal and a permutation of its neighbours, duplicated inside one
 call, and with every other row redrawn or replaced by rows of huge values; the inputs unmodified by a launch; a change of ONE
 element moving the bytes of its own row and nothing else (its own code byte alone while the row maximum stands); the row ceiling
-call across scheduling waves; the row ceiling and the empty call as typed declines; and the goldens (two small cases, recorded with
-``CUDNN_DETERMINISM_RECORD=<new dir>`` only after the replay and the reference pass).
+call across scheduling waves; the row ceiling and the empty call as typed declines; and the goldens (two small cases per served
+width, recorded with ``CUDNN_DETERMINISM_RECORD=<new dir>`` only after the replay and the reference pass).
+
+WIDTHS.  The entry serves three widths, each with its own thread plan.  The cells whose schedule or columns follow the plan run at
+every served width: the replay (one row and the row ceiling at the widths besides ``WIDTH``), batch invariance around this part's
+first scheduling-wave edges, locality at the plan's edge columns, the row ceiling call, the typed declines and the goldens.  The
+other cells permute rows of one width and run at ``WIDTH``, the widest.
 
 DIRECTIONS.  The step is an INFERENCE step: forward only.  It has no backward entry, no gradient and no state, so this module
 has no backward cell -- that direction does not exist by contract; it is not a coverage gap of an existing path.  The results are
@@ -33,12 +38,16 @@ from row_quantize_fp8_decode_utils import (  # noqa: E402
     FP32,
     LAUNCH_ARM_IDS,
     LAUNCH_ARMS,
+    OTHER_WIDTHS,
+    SERVED_WIDTHS,
     U8,
     WIDTH,
     _device_or_skip,
     assert_reference,
+    boundary_columns,
     make_entry,
     make_operands,
+    pass_starts,
 )
 
 from determinism_utils import assert_bitwise, assert_golden, assert_replays, snapshot  # noqa: E402
@@ -53,9 +62,9 @@ INSIDE = (2, 3, 8, 16, 17, 64, 129, 160)
 
 
 def run(k, x):
-    """One launch into FRESH caller-owned buffers, sentinel-filled.  Returns ``{"codes", "scales"}``."""
-    rows, dev = x.shape[0], x.device
-    outs = dict(codes=torch.full((rows, WIDTH), 0xA5, dtype=U8, device=dev).view(E4M3), scales=torch.full((rows, 1), -7.0, dtype=FP32, device=dev))
+    """One launch into FRESH caller-owned buffers of the operand's width, sentinel-filled.  Returns ``{"codes", "scales"}``."""
+    (rows, width), dev = x.shape, x.device
+    outs = dict(codes=torch.full((rows, width), 0xA5, dtype=U8, device=dev).view(E4M3), scales=torch.full((rows, 1), -7.0, dtype=FP32, device=dev))
     k(x, **outs)
     return outs
 
@@ -83,21 +92,25 @@ def pick(results, order):
 
 def wave_edges(dev, below=MAX_ROWS):
     """The row counts below ``below`` at which a scheduling wave of this part can end: every multiple of its SM count.  A wave runs
-    one thread block per SM or two -- the compiled kernel's registers decide, not the config -- and an edge of either is such a
-    multiple."""
+    one thread block per SM or up to the form's ``CTAS_PER_SM`` (two; three at width 5120) -- the compiled kernel's registers
+    decide, not the config -- and an edge of any of them is such a multiple."""
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
     return list(range(sms, below, sms))
 
 
-@pytest.mark.parametrize("rows", (1, 17, 297, MAX_ROWS), ids=lambda rows: f"rows{rows}")
-def test_replay(rows):
+#: ``(width, rows)`` of the replay cells: four row counts at ``WIDTH``; one row and the row ceiling at the other widths
+REPLAYS = [(WIDTH, rows) for rows in (1, 17, 297, MAX_ROWS)] + [(width, rows) for width in OTHER_WIDTHS for rows in (1, MAX_ROWS)]
+
+
+@pytest.mark.parametrize("width, rows", REPLAYS, ids=[f"w{width}-rows{rows}" for width, rows in REPLAYS])
+def test_replay(width, rows):
     """Eight executions into fresh buffers under side-stream contention: every byte of the codes and every bit of the scales
     matches the first execution; then the independent reference."""
     dev = _device_or_skip()
-    k = make_entry(dev)
-    x = make_operands(rows, dev, seed=200 + rows, kind="structured")
+    k = make_entry(dev, width=width)
+    x = make_operands(rows, dev, seed=200 + rows, kind="structured", width=width)
     expected = assert_replays(lambda: run(k, x), repeats=8)
-    assert_reference(expected["codes"], expected["scales"], x, label=f"replay rows {rows}")
+    assert_reference(expected["codes"], expected["scales"], x, label=f"replay width {width} rows {rows}")
 
 
 def test_replay_on_a_fresh_entry_and_fresh_operands():
@@ -127,20 +140,21 @@ def test_launch_on_a_side_stream_writes_the_same_bytes(arm, arm_id):
     assert_bitwise(got, want, f"side stream vs the current stream, {arm_id}")
 
 
-def test_batch_invariance():
+@pytest.mark.parametrize("width", SERVED_WIDTHS, ids=lambda width: f"w{width}")
+def test_batch_invariance(width):
     """ONE operand set of 1024 rows.  Every row alone (a one-row call) writes the bytes it writes inside the 1024-row call, inside
-    every shorter call that holds it (the first 2 .. 160 rows and the rows around this part's first two scheduling-wave edges) and inside
-    the reversed batch: its codes and its scale.  What changes between "alone" and "inside" is the grid, the row's thread block
-    and the scheduling wave it runs in."""
+    every shorter call that holds it (the first 2 .. 160 rows and the rows around this part's first scheduling-wave edges: as many
+    as thread blocks of the width's form can share an SM, two or three) and inside the reversed batch: its codes and its scale.
+    What changes between "alone" and "inside" is the grid, the row's thread block and the scheduling wave it runs in."""
     dev = _device_or_skip()
-    k = make_entry(dev)
-    x = make_operands(MAX_ROWS, dev, seed=300, kind="structured")
+    k = make_entry(dev, width=width)
+    x = make_operands(MAX_ROWS, dev, seed=300, kind="structured", width=width)
     full = as_bytes(assert_replays(lambda: run(k, x), repeats=3))
-    assert_reference(full["codes"], full["scales"], x, label=f"batch invariance: the {MAX_ROWS}-row call")
+    assert_reference(full["codes"], full["scales"], x, label=f"batch invariance at width {width}: the {MAX_ROWS}-row call")
     singles = [rows_of(k, x[r : r + 1]) for r in range(MAX_ROWS)]
     alone = {name: torch.cat([one[name] for one in singles]) for name in full}
     assert_bitwise(alone, full, f"every row alone vs inside {MAX_ROWS} rows")
-    around = {n for edge in wave_edges(dev)[:2] for n in (edge - 1, edge, edge + 1) if 1 < n < MAX_ROWS}
+    around = {n for edge in wave_edges(dev)[: k.cfg.CTAS_PER_SM] for n in (edge - 1, edge, edge + 1) if 1 < n < MAX_ROWS}
     for inside in sorted({*INSIDE, *around}):
         batch = rows_of(k, x[:inside])
         assert_bitwise(batch, {name: t[:inside] for name, t in alone.items()}, f"the first {inside} rows as one call vs each row alone")
@@ -207,21 +221,35 @@ def test_inputs_are_unmodified():
     assert_bitwise(snapshot(dict(x=x)), before, f"the inputs after {launches} launches")
 
 
-def test_one_element_moves_only_its_own_row():
+def locality_columns(width):
+    """The row's first and last column and both sides of every pass boundary of the width's plan (of the row's middle where the
+    plan has one pass), increasing."""
+    return sorted({0, width - 1, *boundary_columns(width), *(column for start in pass_starts(width) for column in (start - 1, start))})
+
+
+def test_locality_columns_of_every_served_width():
+    """On the host: the changed columns are the pass edges of each plan, as literals."""
+    assert locality_columns(WIDTH) == [0, 8191, 8192, 16383, 16384, WIDTH - 1]
+    assert locality_columns(10240) == [0, 8191, 8192, 10239] and locality_columns(5120) == [0, 2559, 2560, 5119]
+    assert kcfg.SERVED_WIDTH == SERVED_WIDTHS, "the cells of this module run at the entry's served widths"
+
+
+@pytest.mark.parametrize("width", SERVED_WIDTHS, ids=lambda width: f"w{width}")
+def test_one_element_moves_only_its_own_row(width):
     """Locality.  A change of ONE element that leaves its row's maximum standing moves that element's code byte and NO other
     byte of the call.  A change that makes the element its row's new maximum moves that row's scale and codes and no byte of
-    another row.  For elements of the first and the last vector of each of the three passes, in the first row, a row in the
-    middle and the last row."""
+    another row.  For elements of the first and the last vector of each pass of the width's plan (``locality_columns``), in the
+    first row, a row in the middle and the last row."""
     dev = _device_or_skip()
     rows = 9
-    k = make_entry(dev)
+    k = make_entry(dev, width=width)
     gen = torch.Generator(device="cpu").manual_seed(555)
-    x = (torch.randn(rows, WIDTH, generator=gen) * 0.05).to(BF16)
+    x = (torch.randn(rows, width, generator=gen) * 0.05).to(BF16)
     x[:, 3] = 4.0  # every row's maximum, away from the columns changed below
     x = x.to(dev)
     base = rows_of(k, x)
     for row in (0, 4, rows - 1):
-        for column in (0, 8191, 8192, 16383, 16384, WIDTH - 1):
+        for column in locality_columns(width):
             where = f"element ({row}, {column})"
             changed = x.clone()
             changed[row, column] = 2.0  # below the row's maximum: another code for this element alone
@@ -240,16 +268,18 @@ def test_one_element_moves_only_its_own_row():
             ), f"{where} as the new maximum: the row did not move"
 
 
-def test_the_row_ceiling_call():
+@pytest.mark.parametrize("width", SERVED_WIDTHS, ids=lambda width: f"w{width}")
+def test_the_row_ceiling_call(width):
     """The 1024-row call, eight executions under side-stream contention, and rows alone against the same rows inside it: the
     rows on both sides of every scheduling-wave edge of this part below the ceiling (every multiple of its SM count: an edge
-    whether one thread block occupies an SM or two share it), and rows 0, 511, 512 and 1023 on every part.  How many rows were
-    compared is one line of the run's "measured" section, never an assertion: the kernel holds no state between thread blocks."""
+    whether one thread block occupies an SM or several share it), and rows 0, 511, 512 and 1023 on every part.  How many rows
+    were compared is one line of the run's "measured" section, never an assertion: the kernel holds no state between thread
+    blocks."""
     dev = _device_or_skip()
     import frost_routing
 
-    k = make_entry(dev)
-    x = make_operands(MAX_ROWS, dev, seed=900)
+    k = make_entry(dev, width=width)
+    x = make_operands(MAX_ROWS, dev, seed=900, width=width)
     full = as_bytes(assert_replays(lambda: run(k, x), repeats=8))
     edges = {r for edge in wave_edges(dev) for r in (edge - 1, edge, edge + 1) if 0 <= r < MAX_ROWS}
     rows = sorted(edges | {0, 511, 512, MAX_ROWS - 1})
@@ -258,44 +288,50 @@ def test_the_row_ceiling_call():
     assert_bitwise(alone, pick(full, rows), f"rows {rows} alone vs inside {MAX_ROWS} rows")
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
     frost_routing.measured(
-        "FP8 row quantization, the row ceiling call",
+        "FP8 row quantization, the row ceiling call" + ("" if width == WIDTH else f", width {width}"),
         f"rows compared alone against the {MAX_ROWS}-row call: {len(rows)} (rows 0, 511, 512, {MAX_ROWS - 1} and both sides of every multiple of {sms} SMs)",
     )
 
 
-def test_row_ceiling_is_the_typed_decline():
-    """The row ceiling and the empty call decline by type -- never a launch, never another provider."""
+@pytest.mark.parametrize("width", SERVED_WIDTHS, ids=lambda width: f"w{width}")
+def test_row_ceiling_is_the_typed_decline(width):
+    """The row ceiling and the empty call decline by type, and so does an operand of another served width -- never a launch,
+    never another provider."""
     dev = _device_or_skip()
-    k = make_entry(dev)
-    x = make_operands(MAX_ROWS + 1, dev, seed=25)
+    k = make_entry(dev, width=width)
+    x = make_operands(MAX_ROWS + 1, dev, seed=25, width=width)
     snapshot(run(k, x[:MAX_ROWS]))
     sentinel = dict(
-        codes=torch.full((MAX_ROWS + 1, WIDTH), 0x77, dtype=U8, device=dev).view(E4M3), scales=torch.full((MAX_ROWS + 1, 1), -3.0, dtype=FP32, device=dev)
+        codes=torch.full((MAX_ROWS + 1, width), 0x77, dtype=U8, device=dev).view(E4M3), scales=torch.full((MAX_ROWS + 1, 1), -3.0, dtype=FP32, device=dev)
     )
-    with pytest.raises(NotImplementedError, match=f"at most {MAX_ROWS} rows"):
+    with pytest.raises(NotImplementedError, match=f"serves at most {MAX_ROWS} rows per call; got {MAX_ROWS + 1}"):
         k(x, **sentinel)
     with pytest.raises(ValueError, match="at least one row"):
         k(x[:0], **sentinel)
+    other = next(w for w in SERVED_WIDTHS if w != width)
+    with pytest.raises(ValueError, match=rf"x must be \[rows, {width}\] with at least one row; got \(3, {other}\)"):
+        k(torch.zeros(3, other, dtype=BF16, device=dev), **sentinel)
     torch.cuda.synchronize()
     assert bool((sentinel["codes"].view(U8) == 0x77).all()) and bool((sentinel["scales"] == -3.0).all()), "a declined call launches nothing"
 
 
 @pytest.mark.parametrize("case, rows", [pytest.param("random", 1, id="random-rows1"), pytest.param("structured", 8, id="structured-rows8")])
-def test_golden(case, rows):
-    """Two small cases -- one random row, and eight structured rows (a zero row, a row of negative zeros, a row under the floor
-    scale, rows whose one dominant element sits in the last column, the first column and at the edge of the passes, a row of two
-    values): three executions, the independent reference, the launch arms on the same operands (each writes the default's bytes,
-    so the one golden holds for every arm), then the saved hashes of the codes and the scales.  Recorded into a NEW directory
-    with ``CUDNN_DETERMINISM_RECORD`` only after the replay and reference cells pass; a change of these hashes is a change of the
-    rounding chain and needs a stated numerical reason.  Every step of the chain is exactly specified: the bytes do not depend
-    on the part."""
+@pytest.mark.parametrize("width", SERVED_WIDTHS, ids=lambda width: f"w{width}")
+def test_golden(width, case, rows):
+    """Two small cases per served width -- one random row, and eight structured rows (a zero row, a row of negative zeros, a row
+    under the floor scale, rows whose one dominant element sits in the last column, the first column and on both sides of the
+    last pass boundary, a row of two values): three executions, the independent reference, the launch arms on the same operands
+    (each writes the default's bytes, so the one golden holds for every arm), then the saved hashes of the codes and the scales.
+    Recorded into a NEW directory with ``CUDNN_DETERMINISM_RECORD`` only after the replay and reference cells pass; a change of
+    these hashes is a change of the rounding chain and needs a stated numerical reason.  Every step of the chain is exactly
+    specified: the bytes do not depend on the part."""
     dev = _device_or_skip()
-    k = make_entry(dev)
-    x = make_operands(rows, dev, seed=500 + rows, kind=case)
-    label = f"golden {case} rows {rows}"
+    k = make_entry(dev, width=width)
+    x = make_operands(rows, dev, seed=500 + rows, kind=case, width=width)
+    label = f"golden width {width} {case} rows {rows}"
     actual = assert_replays(lambda: run(k, x), repeats=3)
     assert_reference(actual["codes"], actual["scales"], x, label=label)
     for arm, arm_id in zip(LAUNCH_ARMS[1:], LAUNCH_ARM_IDS[1:]):
-        other = snapshot(run(make_entry(dev, arm), x))
+        other = snapshot(run(make_entry(dev, arm, width), x))
         assert_bitwise(other, actual, f"{label}: the {arm_id} arm")
-    assert_golden(f"row-quantize-fp8-decode-w{WIDTH}-{case}-rows{rows}", dict(x=x), actual)
+    assert_golden(f"row-quantize-fp8-decode-w{width}-{case}-rows{rows}", dict(x=x), actual)

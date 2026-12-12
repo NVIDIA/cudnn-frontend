@@ -545,6 +545,16 @@ def test_the_performance_mode_of_the_seeded_run_reports_and_writes_its_file(stac
             assert 1 <= again["steps"] <= 16 and len(again["per_step"]["gpu_busy_ms"]) == again["steps"] and min(again["per_step"]["gpu_busy_ms"]) > 0
             assert of_replays["value"] == again["gpu_busy_ms"] > 0 and of_replays["n"] == again["steps"] and requests[5]["ids_sha256"] is not None
             assert data["protocol"]["recorded_step"]["block_launches_planned"] == kernels["exact_launches_per_step"]
+            # what the recorded step holds beyond the traced step: the fill of the fused step's reader tickets, named and counted
+            only, held = data["protocol"]["recorded_step"]["recording_only"], data["protocol"]["recorded_step"]["held"]
+            assert only == [{"what": "the fill of the reader tickets of cudnn.GdnDecodeFused", "launches": 1}]
+            assert held is None or (held["recording_only"] == 1 and held["launches"] == sum(count for key, count in held.items() if key != "launches"))
+            also = "1 launch that only a recording holds: "  # where the installation does not state the recorded sequence
+            if held is not None:  # with the step's own tail: the table's launches and this line are the launches of the step line
+                more = 1 + held["copies"] + held["updates"]
+                also = f"{more} launches that no row here has: 1 that only a recording holds ("
+                assert sum(row["launches_per_step"] for row in rows if row["relation"] != "read") + more == held["launches"] == again["launches"]
+            assert any(line.startswith("  a replayed step also holds " + also) for line in screen)
         else:
             assert (
                 overhead["remainder_ms"] == overhead["mean"] and overhead["label"].startswith("an estimate") and overhead["value"] in (None, overhead["mean"])
@@ -597,6 +607,16 @@ def test_default_run_on_the_native_stack_with_its_library_rows(capsys):
         assert len(recorded) == 2 and all(
             line.endswith("replayed once per token (--no-capture launches every block from Python)") for line in recorded
         ), recorded
+        assert all(
+            "1 that only a recording holds (the fill of the reader tickets of cudnn.GdnDecodeFused)" in line for line in recorded
+        ), "what the fused step's entry initialises inside a recording is named with its count, never left to the token choice"
+        fills = [line for line in out.splitlines() if line.strip().startswith("the recorded step: 2 replayed steps launch the ")]
+        assert len(fills) == 2 and all(
+            "with 1 launch that only a recording holds -- the fill of the reader tickets of cudnn.GdnDecodeFused, in front of linear_attention.step (layer 0) --"
+            in line
+            and line.endswith("    PASS")
+            for line in fills
+        ), "and under the kernel check the replayed steps hold it at its place, at both sequence counts"
         assert out.count(" | capture ") == 2, "recording the step is a stage of each load"
         held = [line for line in out.splitlines() if line.startswith("  recorded step ")]
         assert len(held) == 2 and all(

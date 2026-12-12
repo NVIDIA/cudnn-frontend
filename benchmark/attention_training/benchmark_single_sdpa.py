@@ -18,6 +18,7 @@ Can be used as CLI or imported as a module:
 """
 
 import argparse
+import json
 import sys
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -30,6 +31,22 @@ import time
 from typing import Optional, Dict, Any
 
 from torch.profiler import profile, record_function, ProfilerActivity
+
+# Host-side measurements of the cuDNN legs, printed as a META,{json} line ahead of the result line.
+HOST = {}
+
+
+def time_host_execute_us(fn, num_calls=50):
+    """Median wall time of one ``fn()`` issued on an idle GPU: the host cost of an execute, not the kernel."""
+    times = []
+    for _ in range(num_calls):
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        fn()
+        times.append((time.perf_counter() - t0) * 1e6)
+    torch.cuda.synchronize()
+    return float(np.median(times))
+
 
 if __package__:
     from .flops import count_causal_nonmasked_elems
@@ -611,7 +628,12 @@ def run_benchmark(
         except ValueError:
             pass
 
+    meta = next((json.loads(line[5:]) for line in result.stdout.splitlines() if line.startswith("META,")), {})
+
     return {
+        "host_build_ms": meta.get("host_build_ms"),
+        "host_exec_us": meta.get("host_exec_us"),
+        "dsl_version": meta.get("dsl_version"),
         "backend_detail": ",".join(parts[15:]) or None,
         "time_ms": time_ms,
         "tflops": tflops,
@@ -925,682 +947,686 @@ else:
             dropout_offset = torch.full((1, 1, 1, 1), 789, dtype=torch.int64, device="cuda")
 
         # cuDNN graph forward
-        graph_fwd = cudnn.pygraph(
-            io_data_type=convert_to_cudnn_type(target_dtype),
-            intermediate_data_type=cudnn.data_type.FLOAT,
-            compute_data_type=cudnn.data_type.FLOAT,
-        )
-
-        if is_dropout:
-            seed_fwd = graph_fwd.tensor_like(dropout_seed)
-            offset_fwd = graph_fwd.tensor_like(dropout_offset)
-            dropout_tuple = (dropout_prob, seed_fwd, offset_fwd)
-
-        # Compute diagonal band bounds for masking (shared by FP8 and non-FP8)
-        right_bound = None if args.attn_mask == "no_mask" else 0
-        left_bound = args.sliding_window_size if args.sliding_window_size else None
-        diagonal_align = cudnn.diagonal_alignment.BOTTOM_RIGHT if args.attn_mask == "bottom_right" else cudnn.diagonal_alignment.TOP_LEFT
-
-        if args.data_type == "fp8":
-            q_fwd = graph_fwd.tensor_like(query).set_data_type(cudnn.data_type.FP8_E4M3)
-            k_fwd = graph_fwd.tensor_like(key).set_data_type(cudnn.data_type.FP8_E4M3)
-            v_fwd = graph_fwd.tensor_like(value).set_data_type(cudnn.data_type.FP8_E4M3)
-            thd_kwargs = {}
-            if thd:
-                thd_fwd = {name: graph_fwd.tensor_like(t) for name, t in thd_buffers.items()}
-                for t, name in ((q_fwd, "q"), (k_fwd, "k"), (v_fwd, "v")):
-                    t.set_ragged_offset(thd_fwd[name])
-                thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_fwd["seq_len_q"], seq_len_kv=thd_fwd["seq_len_kv"], **thd_totals)
-
-            descale_q_fwd = graph_fwd.tensor_like(descale_q_gpu)
-            descale_k_fwd = graph_fwd.tensor_like(descale_k_gpu)
-            descale_v_fwd = graph_fwd.tensor_like(descale_v_gpu)
-            descale_s_fwd = graph_fwd.tensor_like(descale_s_gpu)
-            scale_s_fwd = graph_fwd.tensor_like(scale_s_gpu)
-            scale_o_fwd = graph_fwd.tensor_like(scale_o_gpu)
-
-            sf_o_fwd = None
-            if o_block_scale:
-                sf_o_fwd = graph_fwd.tensor_like(sf_o_gpu).set_data_type(cudnn.data_type.FP8_E4M3 if o_block_scale == 16 else cudnn.data_type.FP8_E8M0)
-            # Amax_S is returned unconditionally but never requested: it only becomes a
-            # real graph output if set_output(True) is called on it, and nothing here
-            # consumes it. Leaving it virtual also keeps the graph servable by engines
-            # that do not produce Amax_S.
-            o_fwd, stats_fwd, _amax_s_unused, amax_o_fwd = graph_fwd.sdpa_fp8(
-                q=q_fwd,
-                k=k_fwd,
-                v=v_fwd,
-                descale_q=descale_q_fwd,
-                descale_k=descale_k_fwd,
-                descale_v=descale_v_fwd,
-                descale_s=descale_s_fwd,
-                scale_s=scale_s_fwd,
-                scale_o=scale_o_fwd,
-                generate_stats=not is_infer,
-                attn_scale=attn_scale,
-                diagonal_alignment=diagonal_align,
-                left_bound=left_bound,
-                right_bound=right_bound,
-                # dropout=dropout_tuple if is_dropout else None,
-                **({"sf_o": sf_o_fwd} if o_block_scale else {}),
-                **thd_kwargs,
-            )
-        elif args.data_type == "mxfp8":
-            q_fwd = graph_fwd.tensor_like(query)
-            k_fwd = graph_fwd.tensor_like(key)
-            v_fwd = graph_fwd.tensor_like(value)
-
-            sf_q_fwd = graph_fwd.tensor(
-                dim=(batch_size, num_q_heads, s_q_padded, d_qk_scale_padded),
-                stride=(num_q_heads * s_q_padded * d_qk_scale_padded, s_q_padded * d_qk_scale_padded, d_qk_scale_padded, 1),
-                data_type=cudnn.data_type.FP8_E8M0,
-                reordering_type=cudnn.tensor_reordering.F8_128x4,
-            )
-            sf_k_fwd = graph_fwd.tensor(
-                dim=(batch_size, num_kv_heads, s_kv_padded, d_qk_scale_padded),
-                stride=(num_kv_heads * s_kv_padded * d_qk_scale_padded, s_kv_padded * d_qk_scale_padded, d_qk_scale_padded, 1),
-                data_type=cudnn.data_type.FP8_E8M0,
-                reordering_type=cudnn.tensor_reordering.F8_128x4,
-            )
-            sf_v_fwd = graph_fwd.tensor(
-                dim=(batch_size, num_kv_heads, s_kv_scale_padded, d_vo_padded),
-                stride=(num_kv_heads * s_kv_scale_padded * d_vo_padded, s_kv_scale_padded * d_vo_padded, 1, s_kv_scale_padded),
-                data_type=cudnn.data_type.FP8_E8M0,
-                reordering_type=cudnn.tensor_reordering.F8_128x4,
-            )
-
-            sf_o_fwd = scale_o_fwd = None
-            if o_block_scale:
-                # Block-scaled O rides sdpa_mxfp8 the way it rides sdpa_fp8: the sf_o
-                # output, plus scale_o (a python-only input) as the FP4 global scale.
-                sf_o_fwd = graph_fwd.tensor_like(sf_o_gpu).set_data_type(cudnn.data_type.FP8_E4M3 if o_block_scale == 16 else cudnn.data_type.FP8_E8M0)
-                if o_block_scale == 16:
-                    scale_o_fwd = graph_fwd.tensor_like(scale_o_gpu)
-
-            o_fwd, stats_fwd, amax_o_fwd = graph_fwd.sdpa_mxfp8(
-                q=q_fwd,
-                k=k_fwd,
-                v=v_fwd,
-                descale_q=sf_q_fwd,
-                descale_k=sf_k_fwd,
-                descale_v=sf_v_fwd,
-                attn_scale=attn_scale,
-                diagonal_alignment=diagonal_align,
-                diagonal_band_left_bound=left_bound,
-                diagonal_band_right_bound=right_bound,
-                generate_stats=True,
-                **({"sf_o": sf_o_fwd} if o_block_scale else {}),
-                **({"causal_exclude_own_block": args.causal_exclude_own_block} if args.causal_exclude_own_block else {}),
-                **({"scale_o": scale_o_fwd} if scale_o_fwd is not None else {}),
-            )
-        else:
-            q_fwd = graph_fwd.tensor_like(query)
-            k_fwd = graph_fwd.tensor_like(key)
-            v_fwd = graph_fwd.tensor_like(value)
-            thd_kwargs = {}
-            if thd:
-                thd_fwd = {name: graph_fwd.tensor_like(t) for name, t in thd_buffers.items()}
-                for t, name in ((q_fwd, "q"), (k_fwd, "k"), (v_fwd, "v")):
-                    t.set_ragged_offset(thd_fwd[name])
-                thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_fwd["seq_len_q"], seq_len_kv=thd_fwd["seq_len_kv"], **thd_totals)
-            o_fwd, stats_fwd = graph_fwd.sdpa(
-                q=q_fwd,
-                k=k_fwd,
-                v=v_fwd,
-                generate_stats=not is_infer,
-                attn_scale=attn_scale,
-                diagonal_alignment=diagonal_align,
-                diagonal_band_left_bound=left_bound,
-                diagonal_band_right_bound=right_bound,
-                dropout=dropout_tuple if is_dropout else None,
-                **thd_kwargs,
-            )
-
-        if run_bwd:
-            if args.data_type == "fp8":
-                o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride()).set_data_type(cudnn.data_type.FP8_E4M3)
-                (stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT) if not is_infer else None)
-            elif args.data_type == "mxfp8":
-                o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride()).set_data_type(convert_to_cudnn_type(output_dtype))
-                stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT)
-            else:
-                o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride())
-                (stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT) if not is_infer else None)
-        else:
-            # The graph is built as a training forward (generate_stats=True), so
-            # stats IS an output — mark it real in fwd-only mode too (mxfp8
-            # already did; bf16/fp8 relied on the native backend pruning the
-            # unmarked tensor, which the FROST engines' variant-pack binding
-            # does not do). The stats buffer is already in every variant pack.
-            if args.data_type == "fp8":
-                if o_block_scale == 16:
-                    # FP4 O: logical (B, H, S, d) dims over the packed byte container.
-                    o_dims = list(output.size())
-                    o_dims[-1] *= 2
-                    o_strides = [s * 2 if s != 1 else 1 for s in output.stride()]
-                    o_fwd.set_output(True).set_dim(o_dims).set_stride(o_strides).set_data_type(cudnn.data_type.FP4_E2M1)
-                else:
-                    o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride()).set_data_type(cudnn.data_type.FP8_E4M3)
-                if o_block_scale:
-                    sf_o_fwd.set_output(True)
-                (stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT) if not is_infer else None)
-            elif args.data_type == "mxfp8":
-                if o_block_scale == 16:
-                    # FP4 O: logical (B, H, S, d) dims over the packed byte container.
-                    o_dims = list(output.size())
-                    o_dims[-1] *= 2
-                    o_strides = [s * 2 if s != 1 else 1 for s in output.stride()]
-                    o_fwd.set_output(True).set_dim(o_dims).set_stride(o_strides).set_data_type(cudnn.data_type.FP4_E2M1)
-                else:
-                    o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride()).set_data_type(convert_to_cudnn_type(output_dtype))
-                if o_block_scale:
-                    sf_o_fwd.set_output(True)
-                stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT)
-            else:
-                o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride())
-                (stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT) if not is_infer else None)
-
-        if thd:
-            o_fwd.set_ragged_offset(thd_fwd["o"])
-            stats_fwd.set_ragged_offset(thd_fwd["stats"])
-
-        if args.data_type == "fp8":
-            amax_o_fwd.set_output(True).set_dim(amax_o_gpu.size()).set_stride(amax_o_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
-        elif args.data_type == "mxfp8":
-            amax_o_fwd.set_output(True).set_dim(amax_o_gpu.size()).set_stride(amax_o_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
-
-        def pin_frost_engine_or_skip(graph, pass_name, required):
-            """`cudnn_oss` backend: pin the first FROST OSS engine in the ranked plan list.
-
-            After create_execution_plans() the Router has merged the python
-            engines that claimed this graph into graph.plans alongside the
-            backend's plans. select_plan() is strict — the OSS kernel is
-            guaranteed to serve the graph, with no silent fallback to the
-            native cuDNN backend. When no FROST engine claimed the graph and
-            this graph is the one being measured, the case is reported as
-            unsupported so the runner skips it.
-            """
-            from cudnn.engines.manifest import MANIFEST
-
-            oss_names = {name for fam in MANIFEST for name in fam.slots}
-            names = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
-            # Plan display names may carry a knob suffix ("engine[Knobs(...)]");
-            # match on the engine name alone.
-            eligible = [n for n in names if n.split("[")[0] in oss_names]
-            if not eligible:
-                if required:
-                    exit_unsupported(f"no FROST OSS engine serves this {pass_name} graph (shape/pass/feature not covered)")
-                return
-            # The plan list is ranked; the first OSS entry is the engine the
-            # router prefers for this graph.
-            graph.select_plan(names.index(eligible[0]))
-            if args.verbose:
-                print(f"[INFO] cudnn_oss: pinned FROST engine '{eligible[0]}' for {pass_name}")
-
-        graph_fwd.validate()
-        graph_fwd.build_operation_graph()
-        _deselect_frost_sdpa(graph_fwd)
-        graph_fwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        if args.sdpa_backend == "cudnn_oss" and run_fwd:
-            # Only the measured pass must run on an OSS kernel. For bwd-only
-            # runs the fwd graph is just input prep — leave it fully unpinned,
-            # or a FROST engine whose build fails (e.g. an arch the probe
-            # accepts but the lowering rejects) crashes a case whose measured
-            # pass never needed it.
-            pin_frost_engine_or_skip(graph_fwd, "fwd", required=True)
-        graph_fwd.check_support()
-        if args.sdpa_backend == "cudnn_oss" and run_fwd:
-            try:
-                graph_fwd.build_plans()
-            except Exception as e:
-                # A pinned FROST engine that fails to build (e.g. missing CuTe
-                # DSL deps, kernel-side rejection) means this config cannot be
-                # measured on OSS kernels — skip rather than fail.
-                exit_unsupported(f"FROST OSS fwd engine failed to build: {e}")
-        else:
-            graph_fwd.build_plans()
-
-        # If backward is requested, set up backward graph.
-        if run_bwd:
-            graph_bwd = cudnn.pygraph(
-                io_data_type=(cudnn.data_type.FP8_E4M3 if args.data_type == "fp8" else convert_to_cudnn_type(target_dtype)),
+        # Build twice; the second build, in a warm process, is the host build time the META line reports.
+        for _build_pass in range(2):
+            _t_build = time.perf_counter()
+            graph_fwd = cudnn.pygraph(
+                io_data_type=convert_to_cudnn_type(target_dtype),
                 intermediate_data_type=cudnn.data_type.FLOAT,
                 compute_data_type=cudnn.data_type.FLOAT,
             )
 
-            stats_bwd = graph_bwd.tensor_like(stats)
             if is_dropout:
-                seed_bwd = graph_bwd.tensor_like(dropout_seed)
-                offset_bwd = graph_bwd.tensor_like(dropout_offset)
-                dropout_tuple = (dropout_prob, seed_bwd, offset_bwd)
+                seed_fwd = graph_fwd.tensor_like(dropout_seed)
+                offset_fwd = graph_fwd.tensor_like(dropout_offset)
+                dropout_tuple = (dropout_prob, seed_fwd, offset_fwd)
+
+            # Compute diagonal band bounds for masking (shared by FP8 and non-FP8)
+            right_bound = None if args.attn_mask == "no_mask" else 0
+            left_bound = args.sliding_window_size if args.sliding_window_size else None
+            diagonal_align = cudnn.diagonal_alignment.BOTTOM_RIGHT if args.attn_mask == "bottom_right" else cudnn.diagonal_alignment.TOP_LEFT
 
             if args.data_type == "fp8":
-                q_bwd = graph_bwd.tensor_like(query).set_data_type(cudnn.data_type.FP8_E4M3)
-                k_bwd = graph_bwd.tensor_like(key).set_data_type(cudnn.data_type.FP8_E4M3)
-                v_bwd = graph_bwd.tensor_like(value).set_data_type(cudnn.data_type.FP8_E4M3)
-                o_bwd = graph_bwd.tensor_like(output).set_data_type(cudnn.data_type.FP8_E4M3)
-                dO_bwd = graph_bwd.tensor_like(dOutput).set_data_type(cudnn.data_type.FP8_E4M3)
-
-                descale_q_bwd = graph_bwd.tensor_like(descale_q_gpu)
-                descale_k_bwd = graph_bwd.tensor_like(descale_k_gpu)
-                descale_v_bwd = graph_bwd.tensor_like(descale_v_gpu)
-                descale_o_bwd = graph_bwd.tensor_like(descale_o_gpu)
-                descale_dO_bwd = graph_bwd.tensor_like(descale_dO_gpu)
-                descale_s_bwd = graph_bwd.tensor_like(descale_s_gpu)
-                descale_dP_bwd = graph_bwd.tensor_like(descale_dP_gpu)
-                scale_s_bwd = graph_bwd.tensor_like(scale_s_gpu)
-                scale_dQ_bwd = graph_bwd.tensor_like(scale_dQ_gpu)
-                scale_dK_bwd = graph_bwd.tensor_like(scale_dK_gpu)
-                scale_dV_bwd = graph_bwd.tensor_like(scale_dV_gpu)
-                scale_dP_bwd = graph_bwd.tensor_like(scale_dP_gpu)
+                q_fwd = graph_fwd.tensor_like(query).set_data_type(cudnn.data_type.FP8_E4M3)
+                k_fwd = graph_fwd.tensor_like(key).set_data_type(cudnn.data_type.FP8_E4M3)
+                v_fwd = graph_fwd.tensor_like(value).set_data_type(cudnn.data_type.FP8_E4M3)
                 thd_kwargs = {}
                 if thd:
-                    thd_bwd = {name: graph_bwd.tensor_like(t) for name, t in thd_buffers.items()}
-                    for t, name in ((q_bwd, "q"), (k_bwd, "k"), (v_bwd, "v"), (o_bwd, "o"), (dO_bwd, "o"), (stats_bwd, "stats")):
-                        t.set_ragged_offset(thd_bwd[name])
-                    thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_bwd["seq_len_q"], seq_len_kv=thd_bwd["seq_len_kv"], **thd_totals)
+                    thd_fwd = {name: graph_fwd.tensor_like(t) for name, t in thd_buffers.items()}
+                    for t, name in ((q_fwd, "q"), (k_fwd, "k"), (v_fwd, "v")):
+                        t.set_ragged_offset(thd_fwd[name])
+                    thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_fwd["seq_len_q"], seq_len_kv=thd_fwd["seq_len_kv"], **thd_totals)
 
-                (
-                    dQ_bwd,
-                    dK_bwd,
-                    dV_bwd,
-                    amax_dQ_bwd,
-                    amax_dK_bwd,
-                    amax_dV_bwd,
-                    amax_dP_bwd,
-                ) = graph_bwd.sdpa_fp8_backward(
-                    q=q_bwd,
-                    k=k_bwd,
-                    v=v_bwd,
-                    o=o_bwd,
-                    dO=dO_bwd,
-                    stats=stats_bwd,
-                    descale_q=descale_q_bwd,
-                    descale_k=descale_k_bwd,
-                    descale_v=descale_v_bwd,
-                    descale_o=descale_o_bwd,
-                    descale_dO=descale_dO_bwd,
-                    descale_s=descale_s_bwd,
-                    descale_dP=descale_dP_bwd,
-                    scale_s=scale_s_bwd,
-                    scale_dQ=scale_dQ_bwd,
-                    scale_dK=scale_dK_bwd,
-                    scale_dV=scale_dV_bwd,
-                    scale_dP=scale_dP_bwd,
+                descale_q_fwd = graph_fwd.tensor_like(descale_q_gpu)
+                descale_k_fwd = graph_fwd.tensor_like(descale_k_gpu)
+                descale_v_fwd = graph_fwd.tensor_like(descale_v_gpu)
+                descale_s_fwd = graph_fwd.tensor_like(descale_s_gpu)
+                scale_s_fwd = graph_fwd.tensor_like(scale_s_gpu)
+                scale_o_fwd = graph_fwd.tensor_like(scale_o_gpu)
+
+                sf_o_fwd = None
+                if o_block_scale:
+                    sf_o_fwd = graph_fwd.tensor_like(sf_o_gpu).set_data_type(cudnn.data_type.FP8_E4M3 if o_block_scale == 16 else cudnn.data_type.FP8_E8M0)
+                # Amax_S is returned unconditionally but never requested: it only becomes a
+                # real graph output if set_output(True) is called on it, and nothing here
+                # consumes it. Leaving it virtual also keeps the graph servable by engines
+                # that do not produce Amax_S.
+                o_fwd, stats_fwd, _amax_s_unused, amax_o_fwd = graph_fwd.sdpa_fp8(
+                    q=q_fwd,
+                    k=k_fwd,
+                    v=v_fwd,
+                    descale_q=descale_q_fwd,
+                    descale_k=descale_k_fwd,
+                    descale_v=descale_v_fwd,
+                    descale_s=descale_s_fwd,
+                    scale_s=scale_s_fwd,
+                    scale_o=scale_o_fwd,
+                    generate_stats=not is_infer,
                     attn_scale=attn_scale,
-                    use_causal_mask=(args.attn_mask == "top_left"),
-                    use_causal_mask_bottom_right=(args.attn_mask == "bottom_right"),
-                    # The sliding-window band, as the fp8 forward and the half backward pass it.  `left_bound` ONLY: the
-                    # binding folds `right_bound = 0` out of the causal flags and raises when both are given.  Without
-                    # it a `--sliding_window_size` run built a PLAIN-causal fp8 backward while the FLOP model counted
-                    # window pairs (the sm107 d256 fp8 SWA640 cell read 148 TFLOPS on 11.14 ms that way, 2026-09-24).
+                    diagonal_alignment=diagonal_align,
                     left_bound=left_bound,
-                    dropout=dropout_tuple if is_dropout else None,
-                    use_deterministic_algorithm=args.deterministic_bwd,
+                    right_bound=right_bound,
+                    # dropout=dropout_tuple if is_dropout else None,
+                    **({"sf_o": sf_o_fwd} if o_block_scale else {}),
                     **thd_kwargs,
                 )
             elif args.data_type == "mxfp8":
-                # MXFP8 backward requires transposed tensor views and scale factors
-                # Q, K, V in FP8_E4M3
-                q_bwd = graph_bwd.tensor_like(query)
-                k_bwd = graph_bwd.tensor_like(key)
-                v_bwd = graph_bwd.tensor_like(value)
+                q_fwd = graph_fwd.tensor_like(query)
+                k_fwd = graph_fwd.tensor_like(key)
+                v_fwd = graph_fwd.tensor_like(value)
 
-                # Create transposed tensor views (separate storage with transposed strides)
-                q_t_bwd = graph_bwd.tensor_like(query)
-                k_t_bwd = graph_bwd.tensor_like(key)
-
-                # O in BFLOAT16 (forward output)
-                o_bwd = graph_bwd.tensor(
-                    dim=output.size(),
-                    stride=output.stride(),
-                    data_type=cudnn.data_type.BFLOAT16,
-                )
-                # dO in FP8 and BFLOAT16
-                dO_bwd = graph_bwd.tensor_like(dOutput)
-                dO_t_bwd = graph_bwd.tensor_like(dOutput)
-                dO_f16_bwd = graph_bwd.tensor(
-                    dim=dOutput.size(),
-                    stride=dOutput.stride(),
-                    data_type=cudnn.data_type.BFLOAT16,
-                )
-
-                # Scale factor tensors with E8M0 dtype and F8_128x4 reordering
-                # SF_Q: [b, h_q, s_q_padded, d_qk_scale_padded]
-                sf_q_bwd = graph_bwd.tensor(
+                sf_q_fwd = graph_fwd.tensor(
                     dim=(batch_size, num_q_heads, s_q_padded, d_qk_scale_padded),
                     stride=(num_q_heads * s_q_padded * d_qk_scale_padded, s_q_padded * d_qk_scale_padded, d_qk_scale_padded, 1),
                     data_type=cudnn.data_type.FP8_E8M0,
                     reordering_type=cudnn.tensor_reordering.F8_128x4,
                 )
-                # SF_Q_T: [b, h_q, s_q_scale_padded, d_qk_padded]
-                sf_q_t_bwd = graph_bwd.tensor(
-                    dim=(batch_size, num_q_heads, s_q_scale_padded, d_qk_padded),
-                    stride=(num_q_heads * s_q_scale_padded * d_qk_padded, s_q_scale_padded * d_qk_padded, 1, s_q_scale_padded),
-                    data_type=cudnn.data_type.FP8_E8M0,
-                    reordering_type=cudnn.tensor_reordering.F8_128x4,
-                )
-                # SF_K: [b, h_kv, s_kv_padded, d_qk_scale_padded]
-                sf_k_bwd = graph_bwd.tensor(
+                sf_k_fwd = graph_fwd.tensor(
                     dim=(batch_size, num_kv_heads, s_kv_padded, d_qk_scale_padded),
                     stride=(num_kv_heads * s_kv_padded * d_qk_scale_padded, s_kv_padded * d_qk_scale_padded, d_qk_scale_padded, 1),
                     data_type=cudnn.data_type.FP8_E8M0,
                     reordering_type=cudnn.tensor_reordering.F8_128x4,
                 )
-                # SF_K_T: [b, h_kv, s_kv_scale_padded, d_qk_padded]
-                sf_k_t_bwd = graph_bwd.tensor(
-                    dim=(batch_size, num_kv_heads, s_kv_scale_padded, d_qk_padded),
-                    stride=(num_kv_heads * s_kv_scale_padded * d_qk_padded, s_kv_scale_padded * d_qk_padded, 1, s_kv_scale_padded),
-                    data_type=cudnn.data_type.FP8_E8M0,
-                    reordering_type=cudnn.tensor_reordering.F8_128x4,
-                )
-                # SF_V: [b, h_kv, s_kv_padded, d_vo_scale_padded]
-                sf_v_bwd = graph_bwd.tensor(
-                    dim=(batch_size, num_kv_heads, s_kv_padded, d_vo_scale_padded),
-                    stride=(num_kv_heads * s_kv_padded * d_vo_scale_padded, s_kv_padded * d_vo_scale_padded, d_vo_scale_padded, 1),
-                    data_type=cudnn.data_type.FP8_E8M0,
-                    reordering_type=cudnn.tensor_reordering.F8_128x4,
-                )
-                # SF_dO: [b, h_q, s_q_padded, d_vo_scale_padded]
-                sf_dO_bwd = graph_bwd.tensor(
-                    dim=(batch_size, num_q_heads, s_q_padded, d_vo_scale_padded),
-                    stride=(num_q_heads * s_q_padded * d_vo_scale_padded, s_q_padded * d_vo_scale_padded, d_vo_scale_padded, 1),
-                    data_type=cudnn.data_type.FP8_E8M0,
-                    reordering_type=cudnn.tensor_reordering.F8_128x4,
-                )
-                # SF_dO_T: [b, h_q, s_q_scale_padded, d_vo_padded]
-                sf_dO_t_bwd = graph_bwd.tensor(
-                    dim=(batch_size, num_q_heads, s_q_scale_padded, d_vo_padded),
-                    stride=(num_q_heads * s_q_scale_padded * d_vo_padded, s_q_scale_padded * d_vo_padded, 1, s_q_scale_padded),
+                sf_v_fwd = graph_fwd.tensor(
+                    dim=(batch_size, num_kv_heads, s_kv_scale_padded, d_vo_padded),
+                    stride=(num_kv_heads * s_kv_scale_padded * d_vo_padded, s_kv_scale_padded * d_vo_padded, 1, s_kv_scale_padded),
                     data_type=cudnn.data_type.FP8_E8M0,
                     reordering_type=cudnn.tensor_reordering.F8_128x4,
                 )
 
-                (
-                    dQ_bwd,
-                    dK_bwd,
-                    dV_bwd,
-                    amax_dQ_bwd,
-                    amax_dK_bwd,
-                    amax_dV_bwd,
-                ) = graph_bwd.sdpa_mxfp8_backward(
-                    q=q_bwd,
-                    q_T=q_t_bwd,
-                    k=k_bwd,
-                    k_T=k_t_bwd,
-                    v=v_bwd,
-                    o_f16=o_bwd,
-                    dO_f16=dO_f16_bwd,
-                    dO=dO_bwd,
-                    dO_T=dO_t_bwd,
-                    stats=stats_bwd,
-                    descale_q=sf_q_bwd,
-                    descale_q_T=sf_q_t_bwd,
-                    descale_k=sf_k_bwd,
-                    descale_k_T=sf_k_t_bwd,
-                    descale_v=sf_v_bwd,
-                    descale_dO=sf_dO_bwd,
-                    descale_dO_T=sf_dO_t_bwd,
+                sf_o_fwd = scale_o_fwd = None
+                if o_block_scale:
+                    # Block-scaled O rides sdpa_mxfp8 the way it rides sdpa_fp8: the sf_o
+                    # output, plus scale_o (a python-only input) as the FP4 global scale.
+                    sf_o_fwd = graph_fwd.tensor_like(sf_o_gpu).set_data_type(cudnn.data_type.FP8_E4M3 if o_block_scale == 16 else cudnn.data_type.FP8_E8M0)
+                    if o_block_scale == 16:
+                        scale_o_fwd = graph_fwd.tensor_like(scale_o_gpu)
+
+                o_fwd, stats_fwd, amax_o_fwd = graph_fwd.sdpa_mxfp8(
+                    q=q_fwd,
+                    k=k_fwd,
+                    v=v_fwd,
+                    descale_q=sf_q_fwd,
+                    descale_k=sf_k_fwd,
+                    descale_v=sf_v_fwd,
                     attn_scale=attn_scale,
-                    use_causal_mask=(args.attn_mask == "top_left"),
-                    use_causal_mask_bottom_right=(args.attn_mask == "bottom_right"),
-                    left_bound=left_bound,
                     diagonal_alignment=diagonal_align,
-                    use_deterministic_algorithm=args.deterministic_bwd,
+                    diagonal_band_left_bound=left_bound,
+                    diagonal_band_right_bound=right_bound,
+                    generate_stats=True,
+                    **({"sf_o": sf_o_fwd} if o_block_scale else {}),
+                    **({"causal_exclude_own_block": args.causal_exclude_own_block} if args.causal_exclude_own_block else {}),
+                    **({"scale_o": scale_o_fwd} if scale_o_fwd is not None else {}),
                 )
             else:
-                q_bwd = graph_bwd.tensor_like(query)
-                k_bwd = graph_bwd.tensor_like(key)
-                v_bwd = graph_bwd.tensor_like(value)
-                o_bwd = graph_bwd.tensor_like(output)
-                dO_bwd = graph_bwd.tensor_like(dOutput)
+                q_fwd = graph_fwd.tensor_like(query)
+                k_fwd = graph_fwd.tensor_like(key)
+                v_fwd = graph_fwd.tensor_like(value)
                 thd_kwargs = {}
                 if thd:
-                    thd_bwd = {name: graph_bwd.tensor_like(t) for name, t in thd_buffers.items()}
-                    for t, name in ((q_bwd, "q"), (k_bwd, "k"), (v_bwd, "v"), (o_bwd, "o"), (dO_bwd, "o"), (stats_bwd, "stats")):
-                        t.set_ragged_offset(thd_bwd[name])
-                    thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_bwd["seq_len_q"], seq_len_kv=thd_bwd["seq_len_kv"], **thd_totals)
-
-                dQ_bwd, dK_bwd, dV_bwd = graph_bwd.sdpa_backward(
-                    q=q_bwd,
-                    k=k_bwd,
-                    v=v_bwd,
-                    o=o_bwd,
-                    dO=dO_bwd,
-                    stats=stats_bwd,
+                    thd_fwd = {name: graph_fwd.tensor_like(t) for name, t in thd_buffers.items()}
+                    for t, name in ((q_fwd, "q"), (k_fwd, "k"), (v_fwd, "v")):
+                        t.set_ragged_offset(thd_fwd[name])
+                    thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_fwd["seq_len_q"], seq_len_kv=thd_fwd["seq_len_kv"], **thd_totals)
+                o_fwd, stats_fwd = graph_fwd.sdpa(
+                    q=q_fwd,
+                    k=k_fwd,
+                    v=v_fwd,
+                    generate_stats=not is_infer,
                     attn_scale=attn_scale,
                     diagonal_alignment=diagonal_align,
                     diagonal_band_left_bound=left_bound,
                     diagonal_band_right_bound=right_bound,
                     dropout=dropout_tuple if is_dropout else None,
-                    use_deterministic_algorithm=args.deterministic_bwd,
                     **thd_kwargs,
                 )
 
-            if args.data_type == "fp8":
-                dQ_bwd.set_output(True).set_dim(dQuery.size()).set_stride(dQuery.stride()).set_data_type(cudnn.data_type.FP8_E4M3)
-                dK_bwd.set_output(True).set_dim(dKey.size()).set_stride(dKey.stride()).set_data_type(cudnn.data_type.FP8_E4M3)
-                dV_bwd.set_output(True).set_dim(dValue.size()).set_stride(dValue.stride()).set_data_type(cudnn.data_type.FP8_E4M3)
-                amax_dQ_bwd.set_output(True).set_dim(amax_dQ_gpu.size()).set_stride(amax_dQ_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
-                amax_dK_bwd.set_output(True).set_dim(amax_dK_gpu.size()).set_stride(amax_dK_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
-                amax_dV_bwd.set_output(True).set_dim(amax_dV_gpu.size()).set_stride(amax_dV_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
-                amax_dP_bwd.set_output(True).set_dim(amax_dP_gpu.size()).set_stride(amax_dP_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
-                if thd:
-                    for t, name in ((dQ_bwd, "q"), (dK_bwd, "k"), (dV_bwd, "v")):
-                        t.set_ragged_offset(thd_bwd[name])
-            elif args.data_type == "mxfp8":
-                # MXFP8 backward outputs in BFLOAT16
-                dQ_bwd.set_output(True).set_dim(dQuery.size()).set_stride(dQuery.stride()).set_data_type(cudnn.data_type.BFLOAT16)
-                dK_bwd.set_output(True).set_dim(dKey.size()).set_stride(dKey.stride()).set_data_type(cudnn.data_type.BFLOAT16)
-                dV_bwd.set_output(True).set_dim(dValue.size()).set_stride(dValue.stride()).set_data_type(cudnn.data_type.BFLOAT16)
-                # amax_dQ/dK/dV stay virtual on every leg, as Transformer Engine builds this graph (the gradients
-                # are half precision); validate() still needs their dims.
-                for _amax_t, _amax_gpu in ((amax_dQ_bwd, amax_dQ_gpu), (amax_dK_bwd, amax_dK_gpu), (amax_dV_bwd, amax_dV_gpu)):
-                    _amax_t.set_dim(_amax_gpu.size()).set_stride(_amax_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
+            if run_bwd:
+                if args.data_type == "fp8":
+                    o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride()).set_data_type(cudnn.data_type.FP8_E4M3)
+                    (stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT) if not is_infer else None)
+                elif args.data_type == "mxfp8":
+                    o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride()).set_data_type(convert_to_cudnn_type(output_dtype))
+                    stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT)
+                else:
+                    o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride())
+                    (stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT) if not is_infer else None)
             else:
-                dQ_bwd.set_output(True).set_dim(dQuery.size()).set_stride(dQuery.stride())
-                dK_bwd.set_output(True).set_dim(dKey.size()).set_stride(dKey.stride())
-                dV_bwd.set_output(True).set_dim(dValue.size()).set_stride(dValue.stride())
-                if thd:
-                    for t, name in ((dQ_bwd, "q"), (dK_bwd, "k"), (dV_bwd, "v")):
-                        t.set_ragged_offset(thd_bwd[name])
+                # The graph is built as a training forward (generate_stats=True), so
+                # stats IS an output — mark it real in fwd-only mode too (mxfp8
+                # already did; bf16/fp8 relied on the native backend pruning the
+                # unmarked tensor, which the FROST engines' variant-pack binding
+                # does not do). The stats buffer is already in every variant pack.
+                if args.data_type == "fp8":
+                    if o_block_scale == 16:
+                        # FP4 O: logical (B, H, S, d) dims over the packed byte container.
+                        o_dims = list(output.size())
+                        o_dims[-1] *= 2
+                        o_strides = [s * 2 if s != 1 else 1 for s in output.stride()]
+                        o_fwd.set_output(True).set_dim(o_dims).set_stride(o_strides).set_data_type(cudnn.data_type.FP4_E2M1)
+                    else:
+                        o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride()).set_data_type(cudnn.data_type.FP8_E4M3)
+                    if o_block_scale:
+                        sf_o_fwd.set_output(True)
+                    (stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT) if not is_infer else None)
+                elif args.data_type == "mxfp8":
+                    if o_block_scale == 16:
+                        # FP4 O: logical (B, H, S, d) dims over the packed byte container.
+                        o_dims = list(output.size())
+                        o_dims[-1] *= 2
+                        o_strides = [s * 2 if s != 1 else 1 for s in output.stride()]
+                        o_fwd.set_output(True).set_dim(o_dims).set_stride(o_strides).set_data_type(cudnn.data_type.FP4_E2M1)
+                    else:
+                        o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride()).set_data_type(convert_to_cudnn_type(output_dtype))
+                    if o_block_scale:
+                        sf_o_fwd.set_output(True)
+                    stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT)
+                else:
+                    o_fwd.set_output(True).set_dim(output.size()).set_stride(output.stride())
+                    (stats_fwd.set_output(True).set_dim(stats.size()).set_stride(stats.stride()).set_data_type(cudnn.data_type.FLOAT) if not is_infer else None)
 
-            graph_bwd.validate()
-            graph_bwd.build_operation_graph()
-            _deselect_frost_sdpa(graph_bwd)
-            graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-            if args.sdpa_backend == "cudnn_oss":
-                # FROST bwd currently ships only sdpa_bwd_sm120, so on other
-                # archs every cudnn_oss bwd case reports unsupported and is
-                # skipped; this probes rather than hard-codes that so new bwd
-                # engines light up when they land.
-                pin_frost_engine_or_skip(graph_bwd, "bwd", required=True)
-            graph_bwd.check_support()
-            if args.sdpa_backend == "cudnn_oss":
+            if thd:
+                o_fwd.set_ragged_offset(thd_fwd["o"])
+                stats_fwd.set_ragged_offset(thd_fwd["stats"])
+
+            if args.data_type == "fp8":
+                amax_o_fwd.set_output(True).set_dim(amax_o_gpu.size()).set_stride(amax_o_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
+            elif args.data_type == "mxfp8":
+                amax_o_fwd.set_output(True).set_dim(amax_o_gpu.size()).set_stride(amax_o_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
+
+            def pin_frost_engine_or_skip(graph, pass_name, required):
+                """`cudnn_oss` backend: pin the first FROST OSS engine in the ranked plan list.
+
+                After create_execution_plans() the Router has merged the python
+                engines that claimed this graph into graph.plans alongside the
+                backend's plans. select_plan() is strict — the OSS kernel is
+                guaranteed to serve the graph, with no silent fallback to the
+                native cuDNN backend. When no FROST engine claimed the graph and
+                this graph is the one being measured, the case is reported as
+                unsupported so the runner skips it.
+                """
+                from cudnn.engines.manifest import MANIFEST
+
+                oss_names = {name for fam in MANIFEST for name in fam.slots}
+                names = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
+                # Plan display names may carry a knob suffix ("engine[Knobs(...)]");
+                # match on the engine name alone.
+                eligible = [n for n in names if n.split("[")[0] in oss_names]
+                if not eligible:
+                    if required:
+                        exit_unsupported(f"no FROST OSS engine serves this {pass_name} graph (shape/pass/feature not covered)")
+                    return
+                # The plan list is ranked; the first OSS entry is the engine the
+                # router prefers for this graph.
+                graph.select_plan(names.index(eligible[0]))
+                if args.verbose:
+                    print(f"[INFO] cudnn_oss: pinned FROST engine '{eligible[0]}' for {pass_name}")
+
+            graph_fwd.validate()
+            graph_fwd.build_operation_graph()
+            _deselect_frost_sdpa(graph_fwd)
+            graph_fwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            if args.sdpa_backend == "cudnn_oss" and run_fwd:
+                # Only the measured pass must run on an OSS kernel. For bwd-only
+                # runs the fwd graph is just input prep — leave it fully unpinned,
+                # or a FROST engine whose build fails (e.g. an arch the probe
+                # accepts but the lowering rejects) crashes a case whose measured
+                # pass never needed it.
+                pin_frost_engine_or_skip(graph_fwd, "fwd", required=True)
+            graph_fwd.check_support()
+            if args.sdpa_backend == "cudnn_oss" and run_fwd:
                 try:
-                    graph_bwd.build_plans()
+                    graph_fwd.build_plans()
                 except Exception as e:
-                    exit_unsupported(f"FROST OSS bwd engine failed to build: {e}")
+                    # A pinned FROST engine that fails to build (e.g. missing CuTe
+                    # DSL deps, kernel-side rejection) means this config cannot be
+                    # measured on OSS kernels — skip rather than fail.
+                    exit_unsupported(f"FROST OSS fwd engine failed to build: {e}")
             else:
-                graph_bwd.build_plans()
+                graph_fwd.build_plans()
 
-            if args.data_type == "fp8":
-                variant_pack_fwd = {
-                    q_fwd: query,
-                    k_fwd: key,
-                    v_fwd: value,
-                    o_fwd: output,
-                    stats_fwd: stats,
-                    descale_q_fwd: descale_q_gpu,
-                    descale_k_fwd: descale_k_gpu,
-                    descale_v_fwd: descale_v_gpu,
-                    descale_s_fwd: descale_s_gpu,
-                    scale_s_fwd: scale_s_gpu,
-                    scale_o_fwd: scale_o_gpu,
-                    amax_o_fwd: amax_o_gpu,
-                }
-
-                variant_pack_bwd = {
-                    q_bwd: query,
-                    k_bwd: key,
-                    v_bwd: value,
-                    o_bwd: output,
-                    dQ_bwd: dQuery,
-                    dK_bwd: dKey,
-                    dV_bwd: dValue,
-                    dO_bwd: dOutput,
-                    stats_bwd: stats,
-                    descale_q_bwd: descale_q_gpu,
-                    descale_k_bwd: descale_k_gpu,
-                    descale_v_bwd: descale_v_gpu,
-                    descale_o_bwd: descale_o_gpu,
-                    descale_s_bwd: descale_s_gpu,
-                    descale_dP_bwd: descale_dP_gpu,
-                    descale_dO_bwd: descale_dO_gpu,
-                    scale_s_bwd: scale_s_gpu,
-                    scale_dQ_bwd: scale_dQ_gpu,
-                    scale_dK_bwd: scale_dK_gpu,
-                    scale_dV_bwd: scale_dV_gpu,
-                    scale_dP_bwd: scale_dP_gpu,
-                    amax_dQ_bwd: amax_dQ_gpu,
-                    amax_dK_bwd: amax_dK_gpu,
-                    amax_dV_bwd: amax_dV_gpu,
-                    amax_dP_bwd: amax_dP_gpu,
-                }
-
-                workspace = torch.empty(
-                    max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
-                    device="cuda",
-                    dtype=torch.uint8,
-                )
-            elif args.data_type == "mxfp8":
-                # Create additional tensors needed for MXFP8 backward
-                # Output and dOutput in output_dtype format for backward
-                output_f16 = output.to(output_dtype)
-                dOutput_f16 = dOutput.float().to(output_dtype)
-                # Transposed tensors (use same data, just for passing to graph)
-                query_t = query.clone()
-                key_t = key.clone()
-                dOutput_t = dOutput.clone()
-
-                variant_pack_fwd = {
-                    q_fwd: query,
-                    k_fwd: key,
-                    v_fwd: value,
-                    o_fwd: output,
-                    stats_fwd: stats,
-                    sf_q_fwd: sf_q_gpu,
-                    sf_k_fwd: sf_k_gpu,
-                    sf_v_fwd: sf_v_gpu,
-                    amax_o_fwd: amax_o_gpu,
-                }
-                variant_pack_bwd = {
-                    q_bwd: query,
-                    q_t_bwd: query_t,
-                    k_bwd: key,
-                    k_t_bwd: key_t,
-                    v_bwd: value,
-                    o_bwd: output_f16,
-                    dO_bwd: dOutput,
-                    dO_t_bwd: dOutput_t,
-                    dO_f16_bwd: dOutput_f16,
-                    stats_bwd: stats,
-                    sf_q_bwd: sf_q_gpu,
-                    sf_q_t_bwd: sf_q_t_gpu,
-                    sf_k_bwd: sf_k_gpu,
-                    sf_k_t_bwd: sf_k_t_gpu,
-                    sf_v_bwd: sf_v_gpu,
-                    sf_dO_bwd: sf_dO_gpu,
-                    sf_dO_t_bwd: sf_dO_t_gpu,
-                    dQ_bwd: dQuery,
-                    dK_bwd: dKey,
-                    dV_bwd: dValue,
-                }
-                workspace = torch.empty(
-                    max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
-                    device="cuda",
-                    dtype=torch.uint8,
-                )
-            else:
-                variant_pack_fwd = {
-                    q_fwd: query,
-                    k_fwd: key,
-                    v_fwd: value,
-                    o_fwd: output,
-                    stats_fwd: stats,
-                }
-                variant_pack_bwd = {
-                    q_bwd: query,
-                    k_bwd: key,
-                    v_bwd: value,
-                    o_bwd: output,
-                    dO_bwd: dOutput,
-                    stats_bwd: stats,
-                    dQ_bwd: dQuery,
-                    dK_bwd: dKey,
-                    dV_bwd: dValue,
-                }
-                workspace = torch.empty(
-                    max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
-                    device="cuda",
-                    dtype=torch.uint8,
-                )
-        else:
-            if args.data_type == "fp8":
-                variant_pack_fwd = {
-                    q_fwd: query,
-                    k_fwd: key,
-                    v_fwd: value,
-                    o_fwd: output,
-                    stats_fwd: stats,
-                    descale_q_fwd: descale_q_gpu,
-                    descale_k_fwd: descale_k_gpu,
-                    descale_v_fwd: descale_v_gpu,
-                    descale_s_fwd: descale_s_gpu,
-                    scale_s_fwd: scale_s_gpu,
-                    scale_o_fwd: scale_o_gpu,
-                    amax_o_fwd: amax_o_gpu,
-                }
-                if o_block_scale:
-                    variant_pack_fwd[sf_o_fwd] = sf_o_gpu
-                workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
-            elif args.data_type == "mxfp8":
-                variant_pack_fwd = {
-                    q_fwd: query,
-                    k_fwd: key,
-                    v_fwd: value,
-                    o_fwd: output,
-                    stats_fwd: stats,
-                    sf_q_fwd: sf_q_gpu,
-                    sf_k_fwd: sf_k_gpu,
-                    sf_v_fwd: sf_v_gpu,
-                    amax_o_fwd: amax_o_gpu,
-                }
-                if o_block_scale:
-                    variant_pack_fwd[sf_o_fwd] = sf_o_gpu
-                    if scale_o_fwd is not None:
-                        variant_pack_fwd[scale_o_fwd] = scale_o_gpu
-                workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
-            else:
-                variant_pack_fwd = {
-                    q_fwd: query,
-                    k_fwd: key,
-                    v_fwd: value,
-                    o_fwd: output,
-                }
-                if not is_infer:
-                    variant_pack_fwd[stats_fwd] = stats
-                workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
-        if thd:
-            variant_pack_fwd.update({thd_fwd[name]: t for name, t in thd_buffers.items()})
+            # If backward is requested, set up backward graph.
             if run_bwd:
-                variant_pack_bwd.update({thd_bwd[name]: t for name, t in thd_buffers.items()})
-        if is_dropout:
-            variant_pack_fwd[seed_fwd] = dropout_seed
-            variant_pack_fwd[offset_fwd] = dropout_offset
-            if run_bwd:
-                variant_pack_bwd[seed_bwd] = dropout_seed
-                variant_pack_bwd[offset_bwd] = dropout_offset
+                graph_bwd = cudnn.pygraph(
+                    io_data_type=(cudnn.data_type.FP8_E4M3 if args.data_type == "fp8" else convert_to_cudnn_type(target_dtype)),
+                    intermediate_data_type=cudnn.data_type.FLOAT,
+                    compute_data_type=cudnn.data_type.FLOAT,
+                )
+
+                stats_bwd = graph_bwd.tensor_like(stats)
+                if is_dropout:
+                    seed_bwd = graph_bwd.tensor_like(dropout_seed)
+                    offset_bwd = graph_bwd.tensor_like(dropout_offset)
+                    dropout_tuple = (dropout_prob, seed_bwd, offset_bwd)
+
+                if args.data_type == "fp8":
+                    q_bwd = graph_bwd.tensor_like(query).set_data_type(cudnn.data_type.FP8_E4M3)
+                    k_bwd = graph_bwd.tensor_like(key).set_data_type(cudnn.data_type.FP8_E4M3)
+                    v_bwd = graph_bwd.tensor_like(value).set_data_type(cudnn.data_type.FP8_E4M3)
+                    o_bwd = graph_bwd.tensor_like(output).set_data_type(cudnn.data_type.FP8_E4M3)
+                    dO_bwd = graph_bwd.tensor_like(dOutput).set_data_type(cudnn.data_type.FP8_E4M3)
+
+                    descale_q_bwd = graph_bwd.tensor_like(descale_q_gpu)
+                    descale_k_bwd = graph_bwd.tensor_like(descale_k_gpu)
+                    descale_v_bwd = graph_bwd.tensor_like(descale_v_gpu)
+                    descale_o_bwd = graph_bwd.tensor_like(descale_o_gpu)
+                    descale_dO_bwd = graph_bwd.tensor_like(descale_dO_gpu)
+                    descale_s_bwd = graph_bwd.tensor_like(descale_s_gpu)
+                    descale_dP_bwd = graph_bwd.tensor_like(descale_dP_gpu)
+                    scale_s_bwd = graph_bwd.tensor_like(scale_s_gpu)
+                    scale_dQ_bwd = graph_bwd.tensor_like(scale_dQ_gpu)
+                    scale_dK_bwd = graph_bwd.tensor_like(scale_dK_gpu)
+                    scale_dV_bwd = graph_bwd.tensor_like(scale_dV_gpu)
+                    scale_dP_bwd = graph_bwd.tensor_like(scale_dP_gpu)
+                    thd_kwargs = {}
+                    if thd:
+                        thd_bwd = {name: graph_bwd.tensor_like(t) for name, t in thd_buffers.items()}
+                        for t, name in ((q_bwd, "q"), (k_bwd, "k"), (v_bwd, "v"), (o_bwd, "o"), (dO_bwd, "o"), (stats_bwd, "stats")):
+                            t.set_ragged_offset(thd_bwd[name])
+                        thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_bwd["seq_len_q"], seq_len_kv=thd_bwd["seq_len_kv"], **thd_totals)
+
+                    (
+                        dQ_bwd,
+                        dK_bwd,
+                        dV_bwd,
+                        amax_dQ_bwd,
+                        amax_dK_bwd,
+                        amax_dV_bwd,
+                        amax_dP_bwd,
+                    ) = graph_bwd.sdpa_fp8_backward(
+                        q=q_bwd,
+                        k=k_bwd,
+                        v=v_bwd,
+                        o=o_bwd,
+                        dO=dO_bwd,
+                        stats=stats_bwd,
+                        descale_q=descale_q_bwd,
+                        descale_k=descale_k_bwd,
+                        descale_v=descale_v_bwd,
+                        descale_o=descale_o_bwd,
+                        descale_dO=descale_dO_bwd,
+                        descale_s=descale_s_bwd,
+                        descale_dP=descale_dP_bwd,
+                        scale_s=scale_s_bwd,
+                        scale_dQ=scale_dQ_bwd,
+                        scale_dK=scale_dK_bwd,
+                        scale_dV=scale_dV_bwd,
+                        scale_dP=scale_dP_bwd,
+                        attn_scale=attn_scale,
+                        use_causal_mask=(args.attn_mask == "top_left"),
+                        use_causal_mask_bottom_right=(args.attn_mask == "bottom_right"),
+                        # The sliding-window band, as the fp8 forward and the half backward pass it.  `left_bound` ONLY: the
+                        # binding folds `right_bound = 0` out of the causal flags and raises when both are given.  Without
+                        # it a `--sliding_window_size` run built a PLAIN-causal fp8 backward while the FLOP model counted
+                        # window pairs (the sm107 d256 fp8 SWA640 cell read 148 TFLOPS on 11.14 ms that way, 2026-09-24).
+                        left_bound=left_bound,
+                        dropout=dropout_tuple if is_dropout else None,
+                        use_deterministic_algorithm=args.deterministic_bwd,
+                        **thd_kwargs,
+                    )
+                elif args.data_type == "mxfp8":
+                    # MXFP8 backward requires transposed tensor views and scale factors
+                    # Q, K, V in FP8_E4M3
+                    q_bwd = graph_bwd.tensor_like(query)
+                    k_bwd = graph_bwd.tensor_like(key)
+                    v_bwd = graph_bwd.tensor_like(value)
+
+                    # Create transposed tensor views (separate storage with transposed strides)
+                    q_t_bwd = graph_bwd.tensor_like(query)
+                    k_t_bwd = graph_bwd.tensor_like(key)
+
+                    # O in BFLOAT16 (forward output)
+                    o_bwd = graph_bwd.tensor(
+                        dim=output.size(),
+                        stride=output.stride(),
+                        data_type=cudnn.data_type.BFLOAT16,
+                    )
+                    # dO in FP8 and BFLOAT16
+                    dO_bwd = graph_bwd.tensor_like(dOutput)
+                    dO_t_bwd = graph_bwd.tensor_like(dOutput)
+                    dO_f16_bwd = graph_bwd.tensor(
+                        dim=dOutput.size(),
+                        stride=dOutput.stride(),
+                        data_type=cudnn.data_type.BFLOAT16,
+                    )
+
+                    # Scale factor tensors with E8M0 dtype and F8_128x4 reordering
+                    # SF_Q: [b, h_q, s_q_padded, d_qk_scale_padded]
+                    sf_q_bwd = graph_bwd.tensor(
+                        dim=(batch_size, num_q_heads, s_q_padded, d_qk_scale_padded),
+                        stride=(num_q_heads * s_q_padded * d_qk_scale_padded, s_q_padded * d_qk_scale_padded, d_qk_scale_padded, 1),
+                        data_type=cudnn.data_type.FP8_E8M0,
+                        reordering_type=cudnn.tensor_reordering.F8_128x4,
+                    )
+                    # SF_Q_T: [b, h_q, s_q_scale_padded, d_qk_padded]
+                    sf_q_t_bwd = graph_bwd.tensor(
+                        dim=(batch_size, num_q_heads, s_q_scale_padded, d_qk_padded),
+                        stride=(num_q_heads * s_q_scale_padded * d_qk_padded, s_q_scale_padded * d_qk_padded, 1, s_q_scale_padded),
+                        data_type=cudnn.data_type.FP8_E8M0,
+                        reordering_type=cudnn.tensor_reordering.F8_128x4,
+                    )
+                    # SF_K: [b, h_kv, s_kv_padded, d_qk_scale_padded]
+                    sf_k_bwd = graph_bwd.tensor(
+                        dim=(batch_size, num_kv_heads, s_kv_padded, d_qk_scale_padded),
+                        stride=(num_kv_heads * s_kv_padded * d_qk_scale_padded, s_kv_padded * d_qk_scale_padded, d_qk_scale_padded, 1),
+                        data_type=cudnn.data_type.FP8_E8M0,
+                        reordering_type=cudnn.tensor_reordering.F8_128x4,
+                    )
+                    # SF_K_T: [b, h_kv, s_kv_scale_padded, d_qk_padded]
+                    sf_k_t_bwd = graph_bwd.tensor(
+                        dim=(batch_size, num_kv_heads, s_kv_scale_padded, d_qk_padded),
+                        stride=(num_kv_heads * s_kv_scale_padded * d_qk_padded, s_kv_scale_padded * d_qk_padded, 1, s_kv_scale_padded),
+                        data_type=cudnn.data_type.FP8_E8M0,
+                        reordering_type=cudnn.tensor_reordering.F8_128x4,
+                    )
+                    # SF_V: [b, h_kv, s_kv_padded, d_vo_scale_padded]
+                    sf_v_bwd = graph_bwd.tensor(
+                        dim=(batch_size, num_kv_heads, s_kv_padded, d_vo_scale_padded),
+                        stride=(num_kv_heads * s_kv_padded * d_vo_scale_padded, s_kv_padded * d_vo_scale_padded, d_vo_scale_padded, 1),
+                        data_type=cudnn.data_type.FP8_E8M0,
+                        reordering_type=cudnn.tensor_reordering.F8_128x4,
+                    )
+                    # SF_dO: [b, h_q, s_q_padded, d_vo_scale_padded]
+                    sf_dO_bwd = graph_bwd.tensor(
+                        dim=(batch_size, num_q_heads, s_q_padded, d_vo_scale_padded),
+                        stride=(num_q_heads * s_q_padded * d_vo_scale_padded, s_q_padded * d_vo_scale_padded, d_vo_scale_padded, 1),
+                        data_type=cudnn.data_type.FP8_E8M0,
+                        reordering_type=cudnn.tensor_reordering.F8_128x4,
+                    )
+                    # SF_dO_T: [b, h_q, s_q_scale_padded, d_vo_padded]
+                    sf_dO_t_bwd = graph_bwd.tensor(
+                        dim=(batch_size, num_q_heads, s_q_scale_padded, d_vo_padded),
+                        stride=(num_q_heads * s_q_scale_padded * d_vo_padded, s_q_scale_padded * d_vo_padded, 1, s_q_scale_padded),
+                        data_type=cudnn.data_type.FP8_E8M0,
+                        reordering_type=cudnn.tensor_reordering.F8_128x4,
+                    )
+
+                    (
+                        dQ_bwd,
+                        dK_bwd,
+                        dV_bwd,
+                        amax_dQ_bwd,
+                        amax_dK_bwd,
+                        amax_dV_bwd,
+                    ) = graph_bwd.sdpa_mxfp8_backward(
+                        q=q_bwd,
+                        q_T=q_t_bwd,
+                        k=k_bwd,
+                        k_T=k_t_bwd,
+                        v=v_bwd,
+                        o_f16=o_bwd,
+                        dO_f16=dO_f16_bwd,
+                        dO=dO_bwd,
+                        dO_T=dO_t_bwd,
+                        stats=stats_bwd,
+                        descale_q=sf_q_bwd,
+                        descale_q_T=sf_q_t_bwd,
+                        descale_k=sf_k_bwd,
+                        descale_k_T=sf_k_t_bwd,
+                        descale_v=sf_v_bwd,
+                        descale_dO=sf_dO_bwd,
+                        descale_dO_T=sf_dO_t_bwd,
+                        attn_scale=attn_scale,
+                        use_causal_mask=(args.attn_mask == "top_left"),
+                        use_causal_mask_bottom_right=(args.attn_mask == "bottom_right"),
+                        left_bound=left_bound,
+                        diagonal_alignment=diagonal_align,
+                        use_deterministic_algorithm=args.deterministic_bwd,
+                    )
+                else:
+                    q_bwd = graph_bwd.tensor_like(query)
+                    k_bwd = graph_bwd.tensor_like(key)
+                    v_bwd = graph_bwd.tensor_like(value)
+                    o_bwd = graph_bwd.tensor_like(output)
+                    dO_bwd = graph_bwd.tensor_like(dOutput)
+                    thd_kwargs = {}
+                    if thd:
+                        thd_bwd = {name: graph_bwd.tensor_like(t) for name, t in thd_buffers.items()}
+                        for t, name in ((q_bwd, "q"), (k_bwd, "k"), (v_bwd, "v"), (o_bwd, "o"), (dO_bwd, "o"), (stats_bwd, "stats")):
+                            t.set_ragged_offset(thd_bwd[name])
+                        thd_kwargs = dict(use_padding_mask=True, seq_len_q=thd_bwd["seq_len_q"], seq_len_kv=thd_bwd["seq_len_kv"], **thd_totals)
+
+                    dQ_bwd, dK_bwd, dV_bwd = graph_bwd.sdpa_backward(
+                        q=q_bwd,
+                        k=k_bwd,
+                        v=v_bwd,
+                        o=o_bwd,
+                        dO=dO_bwd,
+                        stats=stats_bwd,
+                        attn_scale=attn_scale,
+                        diagonal_alignment=diagonal_align,
+                        diagonal_band_left_bound=left_bound,
+                        diagonal_band_right_bound=right_bound,
+                        dropout=dropout_tuple if is_dropout else None,
+                        use_deterministic_algorithm=args.deterministic_bwd,
+                        **thd_kwargs,
+                    )
+
+                if args.data_type == "fp8":
+                    dQ_bwd.set_output(True).set_dim(dQuery.size()).set_stride(dQuery.stride()).set_data_type(cudnn.data_type.FP8_E4M3)
+                    dK_bwd.set_output(True).set_dim(dKey.size()).set_stride(dKey.stride()).set_data_type(cudnn.data_type.FP8_E4M3)
+                    dV_bwd.set_output(True).set_dim(dValue.size()).set_stride(dValue.stride()).set_data_type(cudnn.data_type.FP8_E4M3)
+                    amax_dQ_bwd.set_output(True).set_dim(amax_dQ_gpu.size()).set_stride(amax_dQ_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
+                    amax_dK_bwd.set_output(True).set_dim(amax_dK_gpu.size()).set_stride(amax_dK_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
+                    amax_dV_bwd.set_output(True).set_dim(amax_dV_gpu.size()).set_stride(amax_dV_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
+                    amax_dP_bwd.set_output(True).set_dim(amax_dP_gpu.size()).set_stride(amax_dP_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
+                    if thd:
+                        for t, name in ((dQ_bwd, "q"), (dK_bwd, "k"), (dV_bwd, "v")):
+                            t.set_ragged_offset(thd_bwd[name])
+                elif args.data_type == "mxfp8":
+                    # MXFP8 backward outputs in BFLOAT16
+                    dQ_bwd.set_output(True).set_dim(dQuery.size()).set_stride(dQuery.stride()).set_data_type(cudnn.data_type.BFLOAT16)
+                    dK_bwd.set_output(True).set_dim(dKey.size()).set_stride(dKey.stride()).set_data_type(cudnn.data_type.BFLOAT16)
+                    dV_bwd.set_output(True).set_dim(dValue.size()).set_stride(dValue.stride()).set_data_type(cudnn.data_type.BFLOAT16)
+                    # amax_dQ/dK/dV stay virtual on every leg, as Transformer Engine builds this graph (the gradients
+                    # are half precision); validate() still needs their dims.
+                    for _amax_t, _amax_gpu in ((amax_dQ_bwd, amax_dQ_gpu), (amax_dK_bwd, amax_dK_gpu), (amax_dV_bwd, amax_dV_gpu)):
+                        _amax_t.set_dim(_amax_gpu.size()).set_stride(_amax_gpu.stride()).set_data_type(cudnn.data_type.FLOAT)
+                else:
+                    dQ_bwd.set_output(True).set_dim(dQuery.size()).set_stride(dQuery.stride())
+                    dK_bwd.set_output(True).set_dim(dKey.size()).set_stride(dKey.stride())
+                    dV_bwd.set_output(True).set_dim(dValue.size()).set_stride(dValue.stride())
+                    if thd:
+                        for t, name in ((dQ_bwd, "q"), (dK_bwd, "k"), (dV_bwd, "v")):
+                            t.set_ragged_offset(thd_bwd[name])
+
+                graph_bwd.validate()
+                graph_bwd.build_operation_graph()
+                _deselect_frost_sdpa(graph_bwd)
+                graph_bwd.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+                if args.sdpa_backend == "cudnn_oss":
+                    # FROST bwd currently ships only sdpa_bwd_sm120, so on other
+                    # archs every cudnn_oss bwd case reports unsupported and is
+                    # skipped; this probes rather than hard-codes that so new bwd
+                    # engines light up when they land.
+                    pin_frost_engine_or_skip(graph_bwd, "bwd", required=True)
+                graph_bwd.check_support()
+                if args.sdpa_backend == "cudnn_oss":
+                    try:
+                        graph_bwd.build_plans()
+                    except Exception as e:
+                        exit_unsupported(f"FROST OSS bwd engine failed to build: {e}")
+                else:
+                    graph_bwd.build_plans()
+
+                if args.data_type == "fp8":
+                    variant_pack_fwd = {
+                        q_fwd: query,
+                        k_fwd: key,
+                        v_fwd: value,
+                        o_fwd: output,
+                        stats_fwd: stats,
+                        descale_q_fwd: descale_q_gpu,
+                        descale_k_fwd: descale_k_gpu,
+                        descale_v_fwd: descale_v_gpu,
+                        descale_s_fwd: descale_s_gpu,
+                        scale_s_fwd: scale_s_gpu,
+                        scale_o_fwd: scale_o_gpu,
+                        amax_o_fwd: amax_o_gpu,
+                    }
+
+                    variant_pack_bwd = {
+                        q_bwd: query,
+                        k_bwd: key,
+                        v_bwd: value,
+                        o_bwd: output,
+                        dQ_bwd: dQuery,
+                        dK_bwd: dKey,
+                        dV_bwd: dValue,
+                        dO_bwd: dOutput,
+                        stats_bwd: stats,
+                        descale_q_bwd: descale_q_gpu,
+                        descale_k_bwd: descale_k_gpu,
+                        descale_v_bwd: descale_v_gpu,
+                        descale_o_bwd: descale_o_gpu,
+                        descale_s_bwd: descale_s_gpu,
+                        descale_dP_bwd: descale_dP_gpu,
+                        descale_dO_bwd: descale_dO_gpu,
+                        scale_s_bwd: scale_s_gpu,
+                        scale_dQ_bwd: scale_dQ_gpu,
+                        scale_dK_bwd: scale_dK_gpu,
+                        scale_dV_bwd: scale_dV_gpu,
+                        scale_dP_bwd: scale_dP_gpu,
+                        amax_dQ_bwd: amax_dQ_gpu,
+                        amax_dK_bwd: amax_dK_gpu,
+                        amax_dV_bwd: amax_dV_gpu,
+                        amax_dP_bwd: amax_dP_gpu,
+                    }
+
+                    workspace = torch.empty(
+                        max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
+                        device="cuda",
+                        dtype=torch.uint8,
+                    )
+                elif args.data_type == "mxfp8":
+                    # Create additional tensors needed for MXFP8 backward
+                    # Output and dOutput in output_dtype format for backward
+                    output_f16 = output.to(output_dtype)
+                    dOutput_f16 = dOutput.float().to(output_dtype)
+                    # Transposed tensors (use same data, just for passing to graph)
+                    query_t = query.clone()
+                    key_t = key.clone()
+                    dOutput_t = dOutput.clone()
+
+                    variant_pack_fwd = {
+                        q_fwd: query,
+                        k_fwd: key,
+                        v_fwd: value,
+                        o_fwd: output,
+                        stats_fwd: stats,
+                        sf_q_fwd: sf_q_gpu,
+                        sf_k_fwd: sf_k_gpu,
+                        sf_v_fwd: sf_v_gpu,
+                        amax_o_fwd: amax_o_gpu,
+                    }
+                    variant_pack_bwd = {
+                        q_bwd: query,
+                        q_t_bwd: query_t,
+                        k_bwd: key,
+                        k_t_bwd: key_t,
+                        v_bwd: value,
+                        o_bwd: output_f16,
+                        dO_bwd: dOutput,
+                        dO_t_bwd: dOutput_t,
+                        dO_f16_bwd: dOutput_f16,
+                        stats_bwd: stats,
+                        sf_q_bwd: sf_q_gpu,
+                        sf_q_t_bwd: sf_q_t_gpu,
+                        sf_k_bwd: sf_k_gpu,
+                        sf_k_t_bwd: sf_k_t_gpu,
+                        sf_v_bwd: sf_v_gpu,
+                        sf_dO_bwd: sf_dO_gpu,
+                        sf_dO_t_bwd: sf_dO_t_gpu,
+                        dQ_bwd: dQuery,
+                        dK_bwd: dKey,
+                        dV_bwd: dValue,
+                    }
+                    workspace = torch.empty(
+                        max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
+                        device="cuda",
+                        dtype=torch.uint8,
+                    )
+                else:
+                    variant_pack_fwd = {
+                        q_fwd: query,
+                        k_fwd: key,
+                        v_fwd: value,
+                        o_fwd: output,
+                        stats_fwd: stats,
+                    }
+                    variant_pack_bwd = {
+                        q_bwd: query,
+                        k_bwd: key,
+                        v_bwd: value,
+                        o_bwd: output,
+                        dO_bwd: dOutput,
+                        stats_bwd: stats,
+                        dQ_bwd: dQuery,
+                        dK_bwd: dKey,
+                        dV_bwd: dValue,
+                    }
+                    workspace = torch.empty(
+                        max(graph_fwd.get_workspace_size(), graph_bwd.get_workspace_size()),
+                        device="cuda",
+                        dtype=torch.uint8,
+                    )
+            else:
+                if args.data_type == "fp8":
+                    variant_pack_fwd = {
+                        q_fwd: query,
+                        k_fwd: key,
+                        v_fwd: value,
+                        o_fwd: output,
+                        stats_fwd: stats,
+                        descale_q_fwd: descale_q_gpu,
+                        descale_k_fwd: descale_k_gpu,
+                        descale_v_fwd: descale_v_gpu,
+                        descale_s_fwd: descale_s_gpu,
+                        scale_s_fwd: scale_s_gpu,
+                        scale_o_fwd: scale_o_gpu,
+                        amax_o_fwd: amax_o_gpu,
+                    }
+                    if o_block_scale:
+                        variant_pack_fwd[sf_o_fwd] = sf_o_gpu
+                    workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
+                elif args.data_type == "mxfp8":
+                    variant_pack_fwd = {
+                        q_fwd: query,
+                        k_fwd: key,
+                        v_fwd: value,
+                        o_fwd: output,
+                        stats_fwd: stats,
+                        sf_q_fwd: sf_q_gpu,
+                        sf_k_fwd: sf_k_gpu,
+                        sf_v_fwd: sf_v_gpu,
+                        amax_o_fwd: amax_o_gpu,
+                    }
+                    if o_block_scale:
+                        variant_pack_fwd[sf_o_fwd] = sf_o_gpu
+                        if scale_o_fwd is not None:
+                            variant_pack_fwd[scale_o_fwd] = scale_o_gpu
+                    workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
+                else:
+                    variant_pack_fwd = {
+                        q_fwd: query,
+                        k_fwd: key,
+                        v_fwd: value,
+                        o_fwd: output,
+                    }
+                    if not is_infer:
+                        variant_pack_fwd[stats_fwd] = stats
+                    workspace = torch.empty(graph_fwd.get_workspace_size(), device="cuda", dtype=torch.uint8)
+            if thd:
+                variant_pack_fwd.update({thd_fwd[name]: t for name, t in thd_buffers.items()})
+                if run_bwd:
+                    variant_pack_bwd.update({thd_bwd[name]: t for name, t in thd_buffers.items()})
+            if is_dropout:
+                variant_pack_fwd[seed_fwd] = dropout_seed
+                variant_pack_fwd[offset_fwd] = dropout_offset
+                if run_bwd:
+                    variant_pack_bwd[seed_bwd] = dropout_seed
+                    variant_pack_bwd[offset_bwd] = dropout_offset
+            HOST["host_build_ms"] = (time.perf_counter() - _t_build) * 1e3
     ## Done setting up cuDNN graph.
 
     # For backends MATH, EFFICIENT_ATTENTION, CUDNN_ATTENTION, PYTORCH_FLASH_ATTENTION
@@ -2347,6 +2373,18 @@ else:
                 _plan = "unknown"
         if args.graph_replay > 0 and is_cudnn_fe:
             _plan = f"{_plan} [graph-replay x{args.graph_replay}]"
+        if is_cudnn_fe:
+            if run_fwd:
+                HOST["host_exec_us"] = time_host_execute_us(lambda: graph_fwd.execute(variant_pack_fwd, workspace))
+            else:
+                HOST["host_exec_us"] = time_host_execute_us(lambda: graph_bwd.execute(variant_pack_bwd, workspace))
+            from importlib.metadata import PackageNotFoundError, version
+
+            try:
+                HOST["dsl_version"] = version("nvidia-cutlass-dsl")
+            except PackageNotFoundError:
+                HOST["dsl_version"] = None
+            print("META," + json.dumps(HOST))
         print(
             f"{args.case_tag},{args.sdpa_backend},{args.batch_size},{args.q_seqlen},{args.kv_seqlen},{args.num_q_heads},{args.num_kv_heads},{head_dim_qk},{fwd_median_time:.3f},{bwd_median_time:.3f},{fwd_tflops:.0f},{bwd_tflops:.0f},{max_diff},{num_iters},{f'{_peak_mma_tflops:.0f}' if _peak_mma_tflops else ''},{_plan}"
         )
