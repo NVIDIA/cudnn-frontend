@@ -589,14 +589,16 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
 
 def fp8_graph_decline(facts) -> str | None:
     """Why the per-tensor FP8 mode of the multi-Q body cannot run this graph, or None: an exact head pair of
-    ``FP8_KV_TILES``, none of the D128 template's ``NOT_SERVED`` features, then the row declines of
+    ``FP8_KV_TILES``, none of that head pair's ``NOT_SERVED`` features (THD at D128 only), then the row declines of
     :func:`d128_graph_decline`."""
     if (facts.d_qk, facts.d_v) not in FP8_KV_TILES:
         return f"SM90 per-tensor FP8 serves exact head dims {sorted(FP8_KV_TILES)}; graph has D_QK={facts.d_qk}/D_V={facts.d_v}"
     declared = _graph_declared(facts, False, 1)
-    for feature, label in D128_NOT_SERVED.items():
+    for feature, label in NOT_SERVED[(facts.d_qk, facts.d_v)].items():
         if feature in declared:
-            return f"SM90 per-tensor FP8 does not serve {label}"
+            return f"SM90 per-tensor FP8 at D{facts.d_qk} does not serve {label}"
+    if "lengths" in declared and (facts.d_qk, facts.d_v) != D128_FLAVOR:
+        return f"SM90 per-tensor FP8 at D{facts.d_qk} does not serve per-sequence lengths"
     return _row_graph_declines(facts, declared)
 
 
@@ -949,8 +951,10 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         # An FP8 graph: the multi-Q body at an exact FP8 head pair, dense, one tile per CTA.
         if params.batch_invariant or params.has_bias or params.dtype_kv != -1 or params.persistent:
             raise ValueError(f"{name} FP8 Q/K/V runs the multi-Q body, one tile per CTA, without bias, low-bit K/V or the batch-invariant class")
-        if params.thd_varlen or params.seq_q_lens_present or params.seq_kv_lens_present or params.page_size:
-            raise ValueError(f"{name} FP8 Q/K/V serves dense uniform lengths")
+        if params.page_size:
+            raise ValueError(f"{name} FP8 Q/K/V serves dense K/V")
+        if (params.thd_varlen or params.seq_q_lens_present or params.seq_kv_lens_present) and flavor != D128_FLAVOR:
+            raise ValueError(f"{name} FP8 Q/K/V serves THD and per-sequence lengths at D128 only")
         if params.split_kv != 1 or params.has_sink or params.pack_gqa or params.causal_claim or params.causal_walk:
             raise ValueError(f"{name} FP8 Q/K/V has no split, sink, packed GQA or causal claim / walk")
         if params.dtype_o not in (-1, DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16):

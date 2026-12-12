@@ -4140,7 +4140,7 @@ def _sm90_fp8_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
     if caps.implementation != contract_fp8.NAME or not contract_fp8.in_domain(facts):
         return []
     tile_n = contract_fp8.default_kv_tile(facts)
-    sched = SCHED_LPT if facts.causal else SCHED_NATURAL
+    sched = SCHED_LPT if facts.causal and not facts.thd else SCHED_NATURAL  # THD walks its live units in natural order
     lead = SdpaFwdKnobs(tile_m=128, tile_n=tile_n, cga=1, pack_gqa=False, split_kv=1, sched_policy=sched)
     return [lead] if mismatch(caps, facts, lead) is None else []
 

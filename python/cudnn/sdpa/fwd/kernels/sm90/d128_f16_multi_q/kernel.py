@@ -90,7 +90,7 @@ from cudnn.frost.tile_dsl.pointwise import f16x2_to_f32, fp32_to_fp16, opaque_f3
 from cudnn.frost.tile_dsl.regtile import RegTile, vec_concat
 from cudnn.frost.tile_dsl.scheduler import SCHED_LPT_L2, SCHED_NATURAL, lpt_l2_tile_coords, lpt_tile_coords
 from cudnn.frost.tile_dsl.thd import TENSOR_MAP_QWORDS, THD_MAPS_OFF, thd_port_origin
-from cudnn.frost.tile_dsl.tma import tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
+from cudnn.frost.tile_dsl.tma import st_shared_v4, tma_load_tile, tma_store_commit, tma_store_tile, tma_store_wait
 from cudnn.sdpa.fwd.config_sm90 import (  # noqa: F401 (the planner's names stay this module's attributes)
     CAUSAL_WALK_CUT_MAX_QH,
     CAUSAL_WALK_L2_CAP,
@@ -526,10 +526,8 @@ class SM90FusedMultiHeadAttentionForward:
         if self.fp8:
             if out_dtype not in (cutlass.Float8E4M3FN, cutlass.Float8E5M2, cutlass.BFloat16, cutlass.Float16):
                 raise ValueError(f"prefill_d128_f16_sm90: an FP8 graph's O is E4M3, E5M2, BF16 or FP16; got {out_dtype}")
-            if has_bias or batch_invariant or kv_dtype is not None or persistent or thd_varlen:
-                raise ValueError("prefill_d128_f16_sm90: FP8 Q/K/V is dense, one tile per CTA, without bias or the batch-invariant class")
-            if seq_q_lens_present or seq_kv_lens_present:
-                raise ValueError("prefill_d128_f16_sm90: FP8 Q/K/V does not serve per-batch lengths yet")
+            if has_bias or batch_invariant or kv_dtype is not None or persistent:
+                raise ValueError("prefill_d128_f16_sm90: FP8 Q/K/V runs one tile per CTA, without bias or the batch-invariant class")
             if kv_tile not in (0, *FP8_KV_TILES[head_dims]):
                 raise ValueError(f"prefill_d128_f16_sm90: an FP8 kv_tile at head dims {head_dims} is one of {FP8_KV_TILES[head_dims]}; got {kv_tile}")
         elif kv_tile:
@@ -978,11 +976,14 @@ class SM90FusedMultiHeadAttentionForward:
             lane_parts = [fp8_transpose_lane(part * band + 32 * block, lane, self.KV_TILE * 128) for block in range(band // 32)]
             raw_state = PipelineState.start(phase=0)
             ring_state = PipelineState.start(phase=1)
-            for _ in cutlass.range(work.iterations, unroll=1):
+            for step in cutlass.range(work.iterations, unroll=1):
                 bars.mb_raw_full[raw_state.idx].wait(raw_state.phase)
                 bars.mb_tma_v_empty[ring_state.idx].wait(ring_state.phase)
                 src = cutlass.Int32(sRaw[raw_state.idx].base.data_ptr().toint(cutlass.Uint32))
                 dst = cutlass.Int32(sV[ring_state.idx].base.data_ptr().toint(cutlass.Uint32))
+                if cutlass.const_expr(self.dense_kv_lengths):
+                    if step == 0:
+                        self.clear_raw_v_tail(src, work, part * band, lane, band)
                 for block in cutlass.range_constexpr(band // 32):
                     for key_block in cutlass.range_constexpr(self.KV_TILE // 16):
                         transpose_fp8_unit_at(src, dst, key_block * 16, lane_parts[block], dst_slab_bytes=self.HEAD_V * 128)
@@ -994,6 +995,24 @@ class SM90FusedMultiHeadAttentionForward:
             for _ in cutlass.range_constexpr(self.KV_STAGES):
                 bars.mb_tma_v_empty[ring_state.idx].wait(ring_state.phase)
                 ring_state = advance(ring_state, self.KV_STAGES)
+
+    @cute.jit
+    def clear_raw_v_tail(self, src, work, col0, lane, band: cutlass.Constexpr[int]):
+        """FP8 Q/K/V with runtime KV lengths: zero the raw V rows past the sequence in head columns ``[col0, col0 + band)``
+        before this warp transposes them (P=0 cannot suppress NaN padding). Only the first reverse-walk tile can hold
+        the tail; the band lies in one SW128 slab, and the warp reads back only its own band."""
+        row_lo = work.kv_len - (work.kv_right - 1) * self.KV_TILE
+        if row_lo < self.KV_TILE:
+            chunks = band // 16
+            base = src + (col0 // 128) * (self.KV_TILE * 128)
+            chunk0 = (col0 % 128) // 16
+            zero = cutlass.Uint32(0)
+            for step in cutlass.range_constexpr(self.KV_TILE * chunks // 32):
+                row = (step * 32 + lane) // chunks
+                if row >= row_lo:
+                    chunk = chunk0 + (step * 32 + lane) % chunks
+                    st_shared_v4(base + row * 128 + ((chunk ^ (row % 8)) * 16), (zero, zero, zero, zero), cutlass.Uint32)
+            prims.bar_warp_sync(cute.arch.FULL_MASK)
 
     @cute.jit
     def widen_kv_tiles(self, sRaw, s_ring, ring_full, ring_empty, bars, work, side: cutlass.Constexpr[int]):
@@ -1447,6 +1466,9 @@ class SM90FusedMultiHeadAttentionForward:
         """
         work = basic_params.work
         row_lo = work.kv_len - (work.kv_right - 1) * self.KV_TILE
+        # FP8: the ring holds V^T; the transposer cleared the raw tail (clear_raw_v_tail).
+        if cutlass.const_expr(self.fp8):
+            row_lo = cutlass.Int32(self.KV_TILE)
         if row_lo < self.KV_TILE:
             region = basic_params.sV[stage].base
             tid = cute.arch.thread_idx()[0] - cute.arch.THREADS_PER_WARPGROUP

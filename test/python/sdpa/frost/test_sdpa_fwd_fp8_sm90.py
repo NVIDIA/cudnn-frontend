@@ -236,6 +236,45 @@ def test_sm90_fp8_fallback_plan_builds(d, output_dtype):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("mask", ["none", "top_left", "bottom_right"])
+def test_sm90_fp8_thd_matches_dense(mask, output_dtype):
+    """Packed (THD) Q/K/V/O at D128 write the dense run's O bytes, sequence by sequence."""
+    shape = dict(b=3, heads=(4, 2), sq=200, skv=333, mask=mask, output_dtype=output_dtype)
+    _, _, _, dense, _ = _run(**shape)
+    _, _, _, packed, _ = _run(thd=True, **shape)
+    got = packed["o"].view(3, 200, 4, 128).transpose(1, 2)
+    assert torch.equal(dense["o"].contiguous().view(torch.uint8), got.contiguous().view(torch.uint8))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("mask", ["none", "top_left", "bottom_right"])
+def test_sm90_fp8_lengths_match_reference(mask, output_dtype):
+    """Dense Q/K/V with per-sequence lengths at D128: each sequence's live rows match the reference on that sequence alone,
+    with NaN in the K/V padding past each length."""
+    lens_q, lens_kv = [200, 77, 1], [333, 100, 150]
+    g, vp, ws, bufs, _ = harness._case(
+        arch="sm90", sdpa_kwargs=_CAUSAL[mask], b=3, heads=(4, 2), sq=200, skv=333, output_dtype=output_dtype, seq_lens=(lens_q, lens_kv)
+    )
+    assert g.get_plan_name_at_index(g._plan_index).startswith(_ROW)
+    for i, skv in enumerate(lens_kv):
+        for name in ("k", "v"):
+            bufs[name][i, :, skv:].view(torch.uint8).fill_(0x7F)
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for i, (sq, skv) in enumerate(zip(lens_q, lens_kv)):
+        one = {name: bufs[name][i : i + 1, :, : (sq if name in ("q", "o", "lse") else skv)] for name in ("q", "k", "v", "o", "lse")}
+        one.update({name: bufs[name] for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o")})
+        ref, stats, _ = _reference(one, mask)
+        atol = 0.03
+        if output_dtype == torch.float8_e4m3fn:
+            atol = max(atol, 3.0 * (ref - ref.to(output_dtype).float()).abs().max().item())
+        torch.testing.assert_close(one["o"].float(), ref, atol=atol, rtol=0.03)
+        torch.testing.assert_close(one["lse"], stats, atol=0.01, rtol=0.01)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("output_dtype,first", [(torch.bfloat16, True), (torch.float8_e4m3fn, False)])
 @pytest.mark.parametrize("d", [64, 128, 256])
 def test_sm90_fp8_placement(d, output_dtype, first):
@@ -276,7 +315,7 @@ def test_sm90_fp8_adapter_declines_wide_d256_tile_with_half_o():
 @pytest.mark.parametrize(
     "kw",
     [
-        dict(seq_q_lens_present=True, seq_kv_lens_present=True),
+        dict(d=256, seq_q_lens_present=True, seq_kv_lens_present=True),
         dict(has_sink=True),
         dict(d=192),
         dict(is_causal=True, window_size_left=64),

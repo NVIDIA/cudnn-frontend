@@ -6,6 +6,7 @@
 from dataclasses import dataclass
 
 from cudnn import data_type
+from cudnn.frost.tile_dsl.constants import SCHED_NATURAL
 
 from .contract import Geometry, KERNEL_FILE, LEGACY_ROW, TEMPLATE_NAME
 
@@ -65,6 +66,8 @@ def mismatch(facts, knobs):
             return f"SM90 sdpa_fwd_sm90_d128_fp8 requires TILE_M=128 and TILE_N in {kv_tiles(facts)} for this graph"
         if knobs.cga not in (None, 1):
             return "SM90 sdpa_fwd_sm90_d128_fp8 requires one-CTA clusters"
+        if facts.thd and knobs.sched_policy not in (None, SCHED_NATURAL):
+            return "SM90 sdpa_fwd_sm90_d128_fp8 walks THD in natural order"
     return None
 
 

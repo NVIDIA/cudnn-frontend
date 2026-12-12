@@ -6978,7 +6978,8 @@ def _sm90_specs():
     )
     from cudnn.sdpa.fwd.config_sm90 import FP8_KV_TILES
 
-    # Per-tensor FP8 on the multi-Q body at D64, D128 and D256: dense uniform lengths, FP8 or half O, Stats optional, Amax_O.
+    # Per-tensor FP8 on the multi-Q body at D64, D128 and D256 (THD and per-sequence lengths at D128 only; fp8_graph_decline):
+    # FP8 or half O, Stats optional, Amax_O.
     d128 = next(spec.capabilities for spec in specs if spec.name == _sm90_d128_owner.NAME)
     fp8 = replace(
         d128,
@@ -6989,9 +6990,6 @@ def _sm90_specs():
         is_fp8=True,
         tile_ns=frozenset(_sm90_d128_fp8_owner.KV_TILES),
         tile_ns_by_d_shape=tuple((shape, frozenset(tiles)) for shape, tiles in FP8_KV_TILES.items()),
-        thd=False,
-        cu_seq_len=False,
-        padded=False,
         bias=False,
         bias_io_dtype_only=False,
         zero_scale=False,
