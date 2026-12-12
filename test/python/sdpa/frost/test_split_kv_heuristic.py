@@ -1882,6 +1882,15 @@ def test_d128_swap_ab_decode_splits_at_least_as_deep_as_its_d256_twin(device_cc)
             # a top-left causal single query sees only the first key: it never splits deeper than the full cache
             top_left = _first_plan(replace(d128[0], causal=True, bottom_right=False))
             assert top_left[2].split_kv <= d128[2].split_kv, f"{cell}: top-left causal split {top_left[2].split_kv} past the full cache's"
+            # a top-left band one key wider sees two keys: it never splits deeper than the top-left causal graph, eager or replayed
+            for replay in (False, True):
+                band = _first_plan(replace(d128[0], causal=False, bottom_right=False, right_band_widening=True, right_bound=1, cuda_graph_replay=replay))
+                assert band[2].split_kv <= top_left[2].split_kv, f"{cell} replay={replay}: top-left band split {band[2].split_kv} past top-left causal's"
+                # a right bound reaching the last key binds nothing: the graph reads the whole cache and splits like it
+                full = _first_plan(replace(d128[0], cuda_graph_replay=replay))
+                for right in (s_kv - 1, s_kv):
+                    wide = _first_plan(replace(band[0], right_bound=right))
+                    assert wide[2].split_kv == full[2].split_kv, f"{cell} replay={replay} right={right}: split {wide[2].split_kv} != full cache's"
 
 
 @pytest.mark.L0
