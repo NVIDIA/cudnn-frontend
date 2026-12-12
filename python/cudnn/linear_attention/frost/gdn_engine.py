@@ -917,6 +917,8 @@ class CompiledGdn:
         from .common.piece_chain import LENGTH_RULE_PIECE_TOKENS
         from .kernel import gdp_open_chunk_f16 as slot_kernels
 
+        if final_state is None or data_ptr(final_state) != data_ptr(pool):
+            raise ValueError(f"{self.plan_name}: open_chunk writes each sequence's state to the pool, so final_state must be bound to the initial_state buffer")
         slot = dict(zip(self.slot_names, self.slot_carve.carve(data_ptr(open_chunk), self.slot_bytes, self.device)))
         word = format_word(self.heads_k, self.heads_v, self.n_heads_out, self.io_name, self.gate_name, self.beta_name)
         if self.step_served:
@@ -1007,7 +1009,7 @@ class CompiledGdn:
                 cu_seqlens=region[f"oc_cu_{name}"],
                 state_in=pool,
                 composed=None,
-                state_out=final_state,
+                state_out=pool,
                 seed_indices=region["oc_rows"],
                 final_indices=region["oc_rows"],
                 checkpoints=None,

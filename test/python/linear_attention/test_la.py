@@ -5196,6 +5196,33 @@ def test_gdp_open_chunk_declines_by_name(backend):
     assert_bitwise("open_chunk after the refusals", chunk, held[1])
 
 
+@pytest.mark.parametrize("backend", ["frost"], indirect=True)
+def test_gdp_open_chunk_state_output_is_the_pool(backend):
+    """A graph whose ``final_state`` is not the state pool does not run over ``open_chunk`` slots: without
+    ``overwrite_initial_state`` (no ``final_state``, or a fresh one) ``gdp_step_frost`` declines it by name, and a
+    ``final_state`` bound to another buffer is refused when the call runs, in a call of several forwards and in the
+    one-token step.  The pool, the slot buffer and the other buffer are not written."""
+    from cudnn.linear_attention.ops.gdp import run_gdp_fwd
+
+    case = step_case(seq_lens=[129])
+    pool, chunk = new_slots(case, 2)
+    other = torch.zeros_like(pool)
+    held = pool.clone(), chunk.clone()
+    index = torch.ones(1, dtype=torch.int32, device="cuda")
+    start = torch.zeros(1, dtype=torch.int64, device="cuda")
+    kw = dict(scale=case.K**-0.5, batch_invariant=True, call_invariant=True, initial_state=pool, state_indices=index, open_chunk=chunk, positions=start)
+    for tokens in (129, 1):
+        args = op_args(case, window=(0, tokens))
+        for fresh in (False, True):
+            with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="GdpStepFrostEngine: open_chunk requires overwrite_initial_state"):
+                run_gdp_fwd(*args, output_final_state=fresh, **kw)
+        with pytest.raises(ValueError, match="final_state must be bound to the initial_state buffer"):
+            run_gdp_fwd(*args, output_final_state=True, final_state_out=other, **kw)
+    assert_bitwise("pool after the refusals", pool, held[0])
+    assert_bitwise("open_chunk after the refusals", chunk, held[1])
+    assert not other.any(), "the other state buffer after the refusals"
+
+
 def token_major_views(case, pad=24):
     """The case's expanded k / v / beta as the per-token column slices of a joint projection buffer: ``[T, pad | n*HV*V |
     n*HK*K | H*K | pad]`` viewed ``[T, n, HV, V]`` / ``[T, n, HK, K]`` with the joint token stride, beta from a ``[T, pad |

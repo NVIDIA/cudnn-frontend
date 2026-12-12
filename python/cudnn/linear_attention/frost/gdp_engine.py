@@ -71,6 +71,8 @@ def step_support_gates(engine: str, facts) -> None:
         raise NotImplementedError(f"{engine}: open_chunk requires an fp32 state pool addressed by state_indices, got state dtype {facts.state_dtype}")
     if facts.has_open_chunk and (not facts.has_positions or facts.use_qk_l2norm):
         raise NotImplementedError(f"{engine}: open_chunk requires positions and rows normalized by the caller (use_qk_l2norm off)")
+    if facts.has_open_chunk and not facts.overwrite_initial_state:
+        raise NotImplementedError(f"{engine}: open_chunk requires overwrite_initial_state: the state pool receives each sequence's state")
 
 
 class GdpStepFrostEngine(BaseEngine):

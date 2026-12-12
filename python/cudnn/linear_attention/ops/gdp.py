@@ -451,7 +451,7 @@ def run_gdp_fwd(
     rows a ``context`` already holds were normalized by the summary that wrote it, at the summary's epsilon.
     ``call_invariant`` selects the ``gdp_step_frost`` forward (:func:`gated_delta_product`); ``open_chunk`` and
     ``positions`` (a CUDA int32 or int64 ``[N]`` tensor) are the slot operands of that forward over the state pool,
-    which the engine reads and writes on the device.
+    which the engine reads and writes on the device; ``final_state_out`` is then that pool (``initial_state``).
     """
     total, H, K = q.shape
     n = int(num_householder)
