@@ -256,7 +256,8 @@ def test_the_run_on_the_fe_cublas_stack_passes_its_own_checks(sample, capsys):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("kind", [[], DRAFT], ids=["plain", "draft-tokens"])
+# the cell with draft tokens carries the word the names of the module's other such cells carry, so one -k word selects them all
+@pytest.mark.parametrize("kind", [[], DRAFT], ids=["plain", "speculative"])
 def test_a_default_run_without_a_package_of_its_stack_stops_and_names_the_package(kind, monkeypatch, capsys):
     """A run that names no stack is a run of ``native``, and where a package that stack calls is not installed it stops:
     one ``[NN] ERROR`` line that names the package and the command that installs it, exit code 1, before anything is
@@ -2191,7 +2192,7 @@ def test_the_speculative_run_on_the_fe_cublas_stack_passes_its_own_checks(sample
 
 
 @pytest.mark.L0
-def test_a_run_with_draft_tokens_that_names_no_stack_is_native_launched_from_python(capsys):
+def test_the_speculative_default_run_is_the_native_stack_launched_from_python(capsys):
     """A run with draft tokens that names no stack -- ``--draft-tokens 5`` alone: the stack ``native`` --, in a fresh interpreter, both
     streams held, where the library the stack calls is installed.  A step of speculative decoding is not recorded: the
     run says so in one line, with the reason, and passes its checks on steps launched from Python."""
