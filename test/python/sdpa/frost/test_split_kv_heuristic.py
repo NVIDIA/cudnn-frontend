@@ -509,8 +509,69 @@ def test_bi_d128_unsplit_partial_wave_leads_by_cache_length(device_cc, s_kv):
 def test_bi_swap_split_leads_by_its_own_unit_count(group, batch):
     """The swap-AB placement packs a KV head's whole group into one unit, so its split leads exactly when those units
     fill at most half the SMs."""
-    plans = [(name, k) for name, k in _bi_plans(b=batch, h_q=4 * group, d_qk=256, d_v=256, device_cc=(10, 0)) if name == "sdpa_fwd_sm100_bi_swap"]
+    # The persistent walk's lead is test_bi_swap_persistent_walk_placement's.
+    plans = [
+        (name, k)
+        for name, k in _bi_plans(b=batch, h_q=4 * group, d_qk=256, d_v=256, device_cc=(10, 0))
+        if name == "sdpa_fwd_sm100_bi_swap" and k.kv_chunk_split != 2
+    ]
     assert bool(plans[0][1].kv_chunk_split) == (2 * batch * 4 <= B200_SMS), plans[:2]
+
+
+@pytest.mark.parametrize("batch", [8, 32, 64, 100])
+def test_bi_swap_persistent_walk_placement(batch):
+    """KV_CHUNK_SPLIT=2 (the persistent walk) is offered beside every swap-AB split plan and leads, past the grid where the
+    one-chunk-per-CTA split leads, a grid of at most BI_PERSIST_LEAD_UNITS_PER_SM units per SM over a long cache; it never reaches a gathered page,
+    a window or another engine."""
+    from cudnn.sdpa.fwd.heuristics import BI_PERSIST_LEAD_MIN_CHUNKS, BI_PERSIST_LEAD_UNITS_PER_SM
+
+    hk = 8
+    plans = _bi_plans(b=batch, h_q=4 * hk, h_kv=hk, d_qk=128, d_v=128, s_kv=32768, device_cc=(10, 0))
+    assert all(name == "sdpa_fwd_sm100_bi_swap" for name, k in plans if k.kv_chunk_split == 2), plans
+    assert any(k.kv_chunk_split == 2 for _, k in plans), plans
+    assert 32768 // 512 >= BI_PERSIST_LEAD_MIN_CHUNKS
+    leads = B200_SMS < 2 * batch * hk and batch * hk <= BI_PERSIST_LEAD_UNITS_PER_SM * B200_SMS
+    swap = [k for name, k in plans if name == "sdpa_fwd_sm100_bi_swap"]
+    assert (swap[0].kv_chunk_split == 2) == leads, swap[:2]
+    if leads and batch * hk >= B200_SMS:  # a full grid keeps the swap-AB engine's lead
+        assert plans[0][1].kv_chunk_split == 2, plans[:2]
+    for kw in (dict(page_size=1), dict(window_left=1024)):
+        assert not any(k.kv_chunk_split == 2 for _, k in _bi_plans(b=batch, h_q=4 * hk, h_kv=hk, d_qk=128, d_v=128, s_kv=32768, device_cc=(10, 0), **kw)), kw
+    # A top-left causal Q1 row reaches only key 0: one chunk, so the walk keeps its place behind the fused plan.
+    top_left = [
+        k
+        for name, k in _bi_plans(b=batch, h_q=4 * hk, h_kv=hk, d_qk=128, d_v=128, s_kv=32768, device_cc=(10, 0), bottom_right=False)
+        if name == "sdpa_fwd_sm100_bi_swap"
+    ]
+    assert top_left[0].kv_chunk_split != 2, top_left[:2]
+
+
+@pytest.mark.parametrize("s_kv, admitted", [(128, False), (512, False), (513, True), (1024, True)])
+def test_bi_swap_persistent_walk_pin_needs_a_split_launch(s_kv, admitted):
+    """A pinned KV_CHUNK_SPLIT=2 is admitted exactly where the swap-AB configuration builds it: two chunks or more."""
+    from cudnn import data_type
+    from cudnn.sdpa import graph_analyzer as ga
+    from cudnn.sdpa.fwd.engines import SdpaFwdKnobs
+    from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab import batch_invariant as swap
+
+    facts = ga.SdpaGraphFacts(
+        b=1,
+        h_q=32,
+        h_kv=8,
+        s_q=1,
+        s_kv=s_kv,
+        d_qk=128,
+        d_v=128,
+        dtype=data_type.BFLOAT16,
+        has_paged_kv=True,
+        page_size=16,
+        padded=True,
+        batch_invariant=True,
+        device_sm_count=B200_SMS,
+        device_cc=(10, 0),
+    )
+    knobs = SdpaFwdKnobs(kv_chunk_split=2, pack_gqa=True)
+    assert (swap.mismatch(facts, knobs) is None) == admitted, swap.mismatch(facts, knobs)
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
@@ -527,7 +588,8 @@ def test_bi_swap_split_leads_a_gathered_decode_past_half_the_sms(device_cc, d):
     common = dict(h_q=4 * hk, h_kv=hk, d_qk=d, d_v=d, device_cc=device_cc)
 
     def lead(**kw):
-        plans = _bi_plans(**{**common, **kw})
+        # The fused / one-chunk-per-CTA order; the persistent walk's lead is test_bi_swap_persistent_walk_placement's.
+        plans = [(name, k) for name, k in _bi_plans(**{**common, **kw}) if k.kv_chunk_split != 2]
         assert plans and (plans[0][0] == "sdpa_fwd_sm100_bi_swap" or kw["page_size"] not in BI_GATHER_PAGES), plans[:2]
         return bool(plans[0][1].kv_chunk_split)
 

@@ -136,6 +136,8 @@ def class_mismatch(facts, knobs):
         if knobs.pack_gqa and facts.thd and not _thd_pack_builds(facts):
             return "THD PackGQA on the fused single-Q body needs paged D128 with S_q > 1"
         if knobs.kv_chunk_split:
+            if knobs.kv_chunk_split == 2:
+                return "KV_CHUNK_SPLIT=2 (the persistent live-chunk walk) is the swap-AB placement's form"
             if facts.bi_class == "prefill_optimized":
                 return "the prefill-optimized class folds each row in one CTA (no KV split)"
             if facts.thd:
