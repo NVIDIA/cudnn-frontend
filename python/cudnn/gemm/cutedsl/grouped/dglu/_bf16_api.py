@@ -25,7 +25,6 @@ from cudnn.datatypes import _convert_to_cutlass_data_type
 from cudnn.cpp_launcher import launch
 from cudnn.frost import buffers
 from cudnn.frost.workspace import Workspace, align_up
-from ._workspace import validate_workspace_aliases
 from cudnn.gemm.cutedsl.grouped.unfused._bf16_api import _validate_pointer_tensor
 from cudnn.tensor_adapter import (
     canonicalize_unit_dim_strides,
@@ -41,7 +40,7 @@ from cudnn.tensor_adapter import (
     is_torch_tensor,
 )
 
-from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream, streaming_kernel_options
+from ..backend_utils import debug_validate_offsets, debug_validate_pointer_values, kernel_stream, streaming_kernel_options, validate_workspace_aliases
 from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace, streaming_signal_workspace_offsets
 from ..canonical import canonical_b_fake, canonical_mx_fake, canonical_prob_fake, live_kernel_view, normalize_b, normalize_mx, normalize_prob, validate_once
 from ..moe_utils import MoEWeightMode

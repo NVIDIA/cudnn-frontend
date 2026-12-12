@@ -31,6 +31,7 @@ from ..backend_utils import (
     rubin_single_group_offsets_kwarg,
     streaming_kernel_options,
     streaming_needs_static_shapes,
+    validate_workspace_aliases,
 )
 from ..moe_kernel_helpers import check_streaming_signal_capacity, check_streaming_signal_workspace, streaming_signal_workspace_offsets
 from ..canonical import (
@@ -61,7 +62,6 @@ from cudnn.cpp_launcher import launch
 from cudnn._torch_stream import as_torch_stream
 from cudnn.api_base import APIBase, ceil_div, is_power_of_2
 from cudnn.frost.workspace import Workspace, align_up
-from ._workspace import validate_workspace_aliases
 
 
 def _get_rubin_kernel():
