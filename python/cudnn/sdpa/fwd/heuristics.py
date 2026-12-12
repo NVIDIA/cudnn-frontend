@@ -4820,9 +4820,12 @@ def fused_selected(facts, knobs: SdpaFwdKnobs, implementation: Optional[str] = N
     from .kernels.sm100.d256_f16_swap_ab.contract import cluster_reduce_decline
     from .kernels.sm100.half_flavor_contract import padded_shape
     from .kernels.sm100.d128_f16_single_q.contract import NAME as SINGLE_Q
+    from .kernels.sm100.d128_fp8_swap_ab.contract import NAME as FP8_SWAP_AB
 
     if implementation == SINGLE_Q:
         return _fused_single_q_selected(facts, knobs)
+    if implementation == FP8_SWAP_AB:
+        return False  # the FP8 swap-AB tile reduces in the launch by an explicit CLUSTER_K_REDUCE knob only
     split = int(knobs.split_kv or 1)
     sm_count = int(facts.device_sm_count or 0)
     if split < 2 or sm_count <= 0 or knobs.tile_m is None or not (knobs.pack_gqa and facts.h_kv):
