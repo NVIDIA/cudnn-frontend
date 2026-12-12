@@ -13,8 +13,9 @@ pick (``be``) and the FROST plan ``plan`` that the default dispatch runs (``fr``
 
 Every cell records its provenance: ``backend``, the cuDNN version the backend leg ``be`` was timed on, and ``fe``, the
 frontend commit whose default FROST plan ``fr`` prices. ``fe_timed`` says whether ``fe`` is the tree that timed ``fr``
-or, for a study that did not record it, only the tree that replayed dispatch and confirmed the plan. A cell without them is refused: a timing is only evidence for the
-backend it was taken on (a newer backend can make a FROST lead stale). Facts carry ``backend_lead_engine``, the engine
+or, where the timed revision is not a recorded commit, only the tree that replayed dispatch and confirmed the plan. A
+cell without them is refused: a timing is only evidence for the backend it was taken on (a newer backend can make a
+FROST lead stale). Facts carry ``backend_lead_engine``, the engine
 of the backend leg's plan, where the source record kept it, so rules that read it are scored on the engine that was timed.
 
 For each cell the test asks the family's ``propose`` which leg runs first and prices it: regret = t(leg) / min(be, fr).
