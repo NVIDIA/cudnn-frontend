@@ -770,6 +770,10 @@ def test_paged_page1_decode_engine_guard_version_bound(monkeypatch):
 def test_paged_page1_decode_recovery_keeps_the_dense_gqa_guard(monkeypatch):
     # A page-1 graph that also meets the dense GQA >= 17 rule stays guarded by that rule once only the page-1 cutoff is recorded.
     facts = _facts(**dict(_PAGED_DENSE_DECODE, page_size=1, device_cc=(10, 7)))
+    # Pin both cutoffs: the dense-GQA rule stays unfixed and only the page-1 cutoff moves.
+    monkeypatch.setattr(_bg, "PAGED_THD_SQ1_WRONG_O_FIXED_IN", None)
+    monkeypatch.setattr(_bg, "PAGED_THD_SQ1_WRONG_O_FIXED_IN_BY_DEVICE", {})
+    monkeypatch.setattr(_bg, "PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN", None)
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
     assert "page size 1" in _bg.backend_engine_guard(None, facts)[10]
     monkeypatch.setattr(_bg, "PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN", 93000)
