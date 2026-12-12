@@ -1676,8 +1676,9 @@ front of the gate (gated in place).
 What the method does not promise: the values of rows the call did not serve (the pad rows of a packed call, a padded entry's rows, the
 rows past `num_tokens_live`); a view's validity for another declaration or another workspace; the kernels a call launches (the block
 states no kernel names).  `ValueError` for a workspace that is not a 1-D contiguous uint8 tensor on the block's device, starts at a
-byte of its storage the activation dtype cannot be viewed at, or is too small to hold the views (the buffer handed to `execute`, or a
-slice of it at an even byte, is served).  **Declined by name** (`NotImplementedError`, each naming its knob and its lift): the
+byte of its storage or at an address the activation dtype cannot be viewed at, or is too small to hold the views (the buffer handed to
+`execute`, or a slice of it at an even byte, is served; a byte buffer borrowed at an odd address is at storage offset 0 and is
+refused by its address).  **Declined by name** (`NotImplementedError`, each naming its knob and its lift): the
 self-attention forms (`kv_source="self"`, dense or packed, with or without the write-through -- their stages live in other buffers on
 several pipelines: compact Q / K / V out of place, the caller's record under `save_for_backward`, e4m3 operands on the quantized
 pipelines), a `QsaSpec` geometry over the pools (further stages these keys do not name), `inplace_qkv=False` (the attention stage

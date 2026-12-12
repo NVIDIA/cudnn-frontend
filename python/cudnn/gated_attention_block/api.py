@@ -12517,7 +12517,8 @@ class GatedAttentionBlockFwd(APIBase):
         padded entry's rows, the rows past ``num_tokens_live`` -- hold no promised value.
 
         ``ValueError`` for a ``workspace`` that is not a 1-D contiguous uint8 tensor on the block's device, starts at a byte of its
-        storage the activation dtype cannot be viewed at, or is too small to hold the views; ``NotImplementedError``, naming the knob,
+        storage or at an address the activation dtype cannot be viewed at (a byte buffer borrowed at an odd address is at storage
+        offset 0), or is too small to hold the views; ``NotImplementedError``, naming the knob,
         on a declaration whose stages are not handed out: the self-attention forms (``kv_source="self"``), a ``QsaSpec`` geometry,
         ``inplace_qkv=False``, and the chains that fold a stage into another stage's kernel (``fuse_norm_rope=True``,
         ``fuse_gate=True``, as declared)."""
@@ -12537,15 +12538,20 @@ class GatedAttentionBlockFwd(APIBase):
                 else type(workspace).__name__
             )
             raise ValueError(f"stage_views: workspace must be a 1-D contiguous uint8 tensor on {self.device}, got {got}")
-        g, lay, act = self.geom, self._layout(), self.act_dtype
-        if workspace.storage_offset() % _itemsize(act):
+        g, act = self.geom, self.act_dtype
+        # The item sizes are read off the dtypes and recorded in the module's memo BEFORE the carve and the view builders ask it: the
+        # memo's own first answer for a dtype comes from a scratch tensor on the default device, and this call makes no tensor.
+        size = _ITEMSIZE.setdefault(act, act.itemsize)
+        lay = self._layout()
+        if workspace.storage_offset() % size:
             raise ValueError(
-                f"stage_views: workspace starts at byte {workspace.storage_offset()} of its storage; the {act} views need a start "
-                f"divisible by {_itemsize(act)}"
+                f"stage_views: workspace starts at byte {workspace.storage_offset()} of its storage; the {act} views need a start divisible by {size}"
             )
+        if workspace.data_ptr() % size:  # a borrowed buffer is at storage offset 0 wherever its bytes lie
+            raise ValueError(f"stage_views: workspace starts at the address {workspace.data_ptr():#x}; the {act} views need an address divisible by {size}")
         t = self.batch * self.seq_len
         o_rows = (t, g.h_q, g.d_head)
-        need = max(lay.proj + t * g.n_qkvg * _itemsize(act), lay.o + t * g.h_q * g.d_head * _itemsize(act))
+        need = max(lay.proj + t * g.n_qkvg * size, lay.o + t * g.h_q * g.d_head * size)
         if lay.o8 >= 0:
             need = max(need, lay.o8 + t * g.h_q * g.d_head)
         if workspace.numel() < need:
@@ -12560,6 +12566,7 @@ class GatedAttentionBlockFwd(APIBase):
             "gated": _view(workspace, lay.o, o_rows, act),
         }
         if lay.o8 >= 0:
+            _ITEMSIZE.setdefault(torch.float8_e4m3fn, torch.float8_e4m3fn.itemsize)  # as for the activation dtype, before the 8-bit view
             views["gated_quantized"] = _view(workspace, lay.o8, o_rows, torch.float8_e4m3fn)
         return views
 

@@ -3,15 +3,17 @@
 """``GatedAttentionBlockFwd.stage_views``: the stage outputs of a call as named views of the caller's workspace.
 
 The accessor is judged through the public surface only: the views it returns, the workspace, the operands of the call and the pools.
+One step is not: a COLD call empties the package's item-size memo around the call, which is what the first call of a process finds.
 
 * Host cells (declared blocks, any device): the declarations whose stages are not handed out decline by name; the argument rows are
-  typed; on the paged serving forms -- EXTEND and DECODE, bf16 / f16 and the FP8-projection + bf16-attention mode -- the key set, the
-  shapes, dtypes and strides, and ALIASING: every view lies in the workspace, a write through one view changes exactly that view's
-  bytes of the workspace, reads back through a second call of the accessor and shows through no other key; the byte the views end at
-  is the size row's boundary, and a second buffer gets its own views.
+  typed, a byte buffer BORROWED at an odd address among them (storage offset 0; judged by its address, which is all the cell
+  inspects); on the paged serving forms -- EXTEND and DECODE, bf16 / f16 and the FP8-projection + bf16-attention mode -- the key
+  set, the shapes, dtypes and strides, and ALIASING: every view lies in the workspace, a write through one view changes exactly that
+  view's bytes of the workspace, reads back through a second call of the accessor and shows through no other key; the byte the views
+  end at is the size row's boundary, and a second buffer gets its own views; a cold call makes no tensor, on any device.
 * Device cells, on a compiled block of each form (bf16 and the mode, on every served part; 16-bit CONTENTS are judged on bf16, the f16
-  form by its layout in the host cells): the accessor neither synchronises nor allocates; the same form and aliasing pins on the
-  block's own workspace; then what the views hold behind a call --
+  form by its layout in the host cells): the accessor, called cold, neither synchronises nor allocates; the same form and aliasing
+  pins on the block's own workspace; then what the views hold behind a call --
 
   - ``"q"`` and ``"gate"``: the projection of the call's own tokens, recomputed in torch from the operands (the oracles' arithmetic), the
     Q band normed and rotated -- cos > 0.999, the suite's bar for a stage against its reference;
@@ -27,9 +29,11 @@ projection or the gate, the chain the accessor serves, so every served part runs
 
 import os
 import sys
+from unittest import mock
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from cudnn.frost.buffers import cutedsl_requirement_error
 
@@ -45,6 +49,7 @@ requires_dense_part = pytest.mark.requires_dense_part  # the registered marker (
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from cudnn.gated_attention_block import api as _api  # noqa: E402  (the item-size memo a cold call finds empty)
 from gated_block_reference import dequant_e4m3, qk_norm_rope_reference, quant_e4m3  # noqa: E402
 from test_block_serving_decode import _LENS, _case, _make_block as _declare_decode, _mode_declaration  # noqa: E402
 from test_block_serving_extend import (  # noqa: E402
@@ -72,6 +77,14 @@ _FORMS = [
 ]
 # The DECODE suite's compiled case declares both fusions unless told otherwise; the views are stated without them.
 _UNFUSED = dict(fuse_norm_rope=False, fuse_gate=False)
+# The served forms as DECLARED blocks, with whether the form is the mode (the host cells' "declare, mode" rows).
+_SERVED_FORMS = [
+    pytest.param(lambda: _declare_extend(4, 512, max_kv_len=512)[0], False, id="extend_bf16"),
+    pytest.param(lambda: _declare_extend(4, 512, max_kv_len=512, dtype=torch.float16)[0], False, id="extend_f16"),
+    pytest.param(lambda: _declare_extend(4, 512, max_kv_len=512, quant=True)[0], True, id="extend_fp8_proj_bf16_attention"),
+    pytest.param(lambda: _declare_decode(6, 4, 2)[0], False, id="decode_bf16"),
+    pytest.param(lambda: _mode_declaration(6, 4, 2), True, id="decode_fp8_proj_bf16_attention"),
+]
 
 
 def _cos(a, b):
@@ -146,6 +159,47 @@ def _extent(view):
     return first, first + (sum((n - 1) * s for n, s in zip(view.shape, view.stride())) + 1) * view.element_size()
 
 
+def _borrowed(n):
+    """Two 1-D contiguous uint8 tensors of ``n`` bytes on ``_DEV`` that BORROW the bytes of one owner, from its byte 1 and from its
+    byte 2 on (host: ``torch.frombuffer``; device: the CUDA array interface).  Each one's storage starts at its own first byte, so its
+    ``storage_offset()`` is 0 wherever it lies, and one of the two lies at an odd address.  Returns ``(odd, even, owner)``; the owner
+    keeps the bytes alive."""
+    if _DEV == "cuda":
+        owner = torch.zeros(n + 2, dtype=torch.uint8, device=_DEV)
+        at = lambda first: dict(shape=(n,), typestr="|u1", data=(owner.data_ptr() + first, False), version=2)  # noqa: E731
+        made = [torch.as_tensor(type("_Bytes", (), {"__cuda_array_interface__": at(first)})(), device=_DEV) for first in (1, 2)]
+    else:
+        owner = bytearray(n + 2)
+        made = [torch.frombuffer(owner, dtype=torch.uint8, count=n, offset=first) for first in (1, 2)]
+    odd, even = sorted(made, key=lambda buf: buf.data_ptr() % 2, reverse=True)
+    return odd, even, owner
+
+
+@pytest.mark.parametrize("declare", [lambda: _declare_extend(4, 512, max_kv_len=512)[0], lambda: _declare_decode(6, 4, 2)[0]], ids=["extend", "decode"])
+def test_a_borrowed_workspace_is_judged_by_its_address(declare):
+    """The 16-bit views need an even ADDRESS, and a byte buffer that borrows its memory is contiguous at storage offset 0 wherever that
+    memory lies: borrowed at an odd address it is the typed ``ValueError`` naming the argument; borrowed one byte further it is served,
+    every view at a multiple of its item size inside the buffer.  The storage-offset row stays beside the address row: the odd buffer
+    from its byte 1 on lies at an even address but at an odd byte of its storage, where torch cannot retype it -- typed as well.
+    Only addresses are inspected: no byte of a borrowed buffer is read or written."""
+    blk = declare()
+    size = blk.act_dtype.itemsize
+    odd, even, owner = _borrowed(1 << 24)  # large enough for the views: the row under test is the one that raises
+    for buf in (odd, even):
+        assert buf.dim() == 1 and buf.dtype == torch.uint8 and buf.is_contiguous() and buf.storage_offset() == 0 and buf.device == blk.device
+    assert odd.data_ptr() % size and not even.data_ptr() % size and not odd[1:].data_ptr() % size
+    lo = even.data_ptr()
+    at = {key: (_extent(view)[0] - lo, _extent(view)[1] - lo, view.data_ptr() % view.element_size()) for key, view in blk.stage_views(even).items()}
+    inside = all(0 <= first and last <= even.numel() and not rest for first, last, rest in at.values())
+    assert at and inside, f"the views of the buffer borrowed at an even address, as (first byte, end, address modulo the item size): {at}"
+    rows = {"borrowed at an odd address (storage offset 0)": odd, "at an even address but an odd byte of its storage": odd[1:]}
+    for what, workspace in rows.items():
+        with pytest.raises(ValueError, match="workspace"):
+            blk.stage_views(workspace)
+            pytest.fail(f"stage_views served a workspace that is {what}")
+    del owner
+
+
 def _assert_form_and_aliasing(blk, ws, views, mode):
     """The key set, shapes, dtypes and strides of ``views`` for ``blk``; every view ALIASES ``ws`` -- it lies inside the buffer and a
     write through it changes exactly its bytes there, so no key is a copy; the write reads back through a second call of the accessor and
@@ -178,16 +232,7 @@ def _assert_form_and_aliasing(blk, ws, views, mode):
         ws.zero_()
 
 
-@pytest.mark.parametrize(
-    "declare, mode",
-    [
-        pytest.param(lambda: _declare_extend(4, 512, max_kv_len=512)[0], False, id="extend_bf16"),
-        pytest.param(lambda: _declare_extend(4, 512, max_kv_len=512, dtype=torch.float16)[0], False, id="extend_f16"),
-        pytest.param(lambda: _declare_extend(4, 512, max_kv_len=512, quant=True)[0], True, id="extend_fp8_proj_bf16_attention"),
-        pytest.param(lambda: _declare_decode(6, 4, 2)[0], False, id="decode_bf16"),
-        pytest.param(lambda: _mode_declaration(6, 4, 2), True, id="decode_fp8_proj_bf16_attention"),
-    ],
-)
+@pytest.mark.parametrize("declare, mode", _SERVED_FORMS)
 def test_the_views_of_a_declared_block_alias_the_workspace(declare, mode):
     """The layout is a fact of the declaration: on a DECLARED block of each served form the accessor hands out the form's keys --
     ``"gated_quantized"`` under ``QuantSpec.bf16_attention`` and on no 16-bit declaration (absent, not ``None``) -- as views of the
@@ -206,6 +251,41 @@ def test_the_views_of_a_declared_block_alias_the_workspace(declare, mode):
         blk.stage_views(exact[: need - 1])
 
 
+class _TensorsMade(TorchDispatchMode):
+    """Every tensor the torch operations run under this mode return, with the operation's name."""
+
+    def __init__(self):
+        super().__init__()
+        self.made = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        self.made += [(str(func), x) for x in (out if isinstance(out, (tuple, list)) else (out,)) if isinstance(x, torch.Tensor)]
+        return out
+
+
+def _cold_views(blk, ws):
+    """``blk.stage_views(ws)`` as the FIRST call of a process finds the package: its item-size memo empty (emptied around the call and
+    put back behind it).  Returns the views and, as ``"<operation> -> <dtype> on <device>"``, every tensor an operation of the call
+    returned that does not live in ``ws``'s storage: an allocation, on whatever device."""
+    home = ws.untyped_storage().data_ptr()
+    with mock.patch.dict(_api._ITEMSIZE, clear=True), _TensorsMade() as ops:
+        views = blk.stage_views(ws)
+    return views, [f"{name} -> {x.dtype} on {x.device}" for name, x in ops.made if x.untyped_storage().data_ptr() != home]
+
+
+@pytest.mark.parametrize("declare, mode", _SERVED_FORMS)
+def test_a_cold_first_call_makes_no_tensor(declare, mode):
+    """The accessor allocates nothing on its FIRST call either, on any device: with the package's item-size memo empty -- what a
+    declared block finds when nothing ran before it -- every torch operation of the call returns a view of the caller's buffer.  (A
+    scratch tensor made to ask a dtype for its item size would land on the default device, which a caller may have set to the GPU.)"""
+    blk = declare()
+    ws = torch.zeros(1 << 24, dtype=torch.uint8, device=_DEV)
+    views, strays = _cold_views(blk, ws)
+    assert tuple(views) == (_MODE_KEYS if mode else _BF16_KEYS)
+    assert not strays, f"a cold stage_views call made tensors that are not views of the workspace: {strays}"
+
+
 # ---------------------------------------------------------------------------
 # Device cells: the views of a compiled block, before and behind its calls
 # ---------------------------------------------------------------------------
@@ -213,16 +293,18 @@ def test_the_views_of_a_declared_block_alias_the_workspace(declare, mode):
 
 def _views_without_a_sync_or_an_allocation(blk, ws):
     """``blk.stage_views(ws)`` on the device, under the accessor's own promise: the call does not synchronise with the device (sync
-    debug mode ``error`` around it) and allocates nothing there (the allocator's count of allocations is the same behind it)."""
+    debug mode ``error`` around it) and allocates nothing there (the allocator's count of allocations is the same behind it) -- nor
+    on any other device: the call is a COLD one, and no operation of it returns a tensor outside the workspace (:func:`_cold_views`)."""
     before = torch.cuda.memory_stats()["allocation.all.allocated"]
     mode = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
-        views = blk.stage_views(ws)
+        views, strays = _cold_views(blk, ws)
     finally:
         torch.cuda.set_sync_debug_mode(mode)
     made = torch.cuda.memory_stats()["allocation.all.allocated"] - before
     assert made == 0, f"stage_views made {made} device allocation(s): its views are not views only"
+    assert not strays, f"a cold stage_views call made tensors that are not views of the workspace: {strays}"
     return views
 
 
