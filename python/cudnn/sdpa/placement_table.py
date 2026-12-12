@@ -776,7 +776,9 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
     # study sm90_d128_h100_refit_20261114: 24 f16 cells of its classes timed against the bf16 entries, none slower than the measured
     # default beyond the noise band. study f16_transfer_ampere_hopper_20261129 (H100 80GB HBM3 700 W, cuDNN 9.24.0.43): f16 twins of the
     # H200 nightly's rows whose verdict the transfer changes, timed against the other studies' bf16 verdicts: 87 changed cells ran 0.224
-    # of develop's FE default, worst 1.019, every class at geomean <= 1.0.
+    # of develop's FE default, worst 1.019, every class at geomean <= 1.0. study sm90_q1_whole_pack_refit_20261211: its 140 holdout
+    # cells timed in f16 (H200, cuDNN 9.24.0.43 / 9.30.0.21) against develop's f16 default: every entry's changed cells at geomean
+    # 0.38-0.79, worst 1.038.
     ("sdpa_fwd_prefill_sm90", "f16"): (
         "bf16",
         frozenset(
@@ -796,6 +798,7 @@ DTYPE_TRANSFERS: Dict[Tuple[str, str], Tuple[str, FrozenSet[str]]] = {
                 "sm90_paged_window_mtp_gaps_20261121",
                 "sm90_paged_window_q1_v2_20261121",
                 "sm90_q1_decode_resplit_20261124",
+                "sm90_q1_whole_pack_refit_20261211",
             }
         ),
     ),
@@ -2658,7 +2661,8 @@ TABLE: Dict[Tuple, Entry] = {
     # and windows scored once): the h200 nightly's new paged generation models. Windowed d128 MTP leads always and verify from 2^9.2
     # query rows (step37 / ripple / laguna; holdout 0.32-0.48); d192 x 192 MTP / verify leads always, full cache or windowed, except
     # windowed MTP under 2^1.5 parallel tiles on the KV tile (step5; holdout 0.12-0.36). d256 single-row decode the row packs only in
-    # part (gqa_partial) keeps the backend (qwen36_27b 24/4; holdout 0.380 / 0.426).
+    # part (gqa_partial) keeps the backend (qwen36_27b 24/4; holdout 0.380 / 0.426) off the KV tile; its on-tile twin moved to
+    # sm90_q1_whole_pack_refit_20261211.
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "mtp", "paged", "window", False, "gqa", False): Entry(
         "always", None, "sm90_paged_decode_gaps_20261118"
     ),
@@ -2692,15 +2696,12 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "verify", "paged", "window", False, "gqa", True): Entry(
         "always", None, "sm90_paged_decode_gaps_20261118"
     ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa_partial", False): Entry(
-        "never", None, "sm90_paged_decode_gaps_20261118"
-    ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa_partial", True): Entry(
         "never", None, "sm90_paged_decode_gaps_20261118"
     ),
     # study sm90_paged_window_mtp_gaps_20261121: paged d128 MTP whose group the decode tile does not divide (gqa_unpacked), windowed d128
-    # single-row decode, windowed d128 verify off the KV tile (its on-tile twin keeps the entry above). Its windowed d64 MTP and verify
-    # entries moved to sm90_d64_decode_pack_split_20261201.
+    # single-row decode on the KV tile (off it: sm90_q1_whole_pack_refit_20261211), windowed d128 verify off the KV tile (its on-tile
+    # twin keeps the entry above). Its windowed d64 MTP and verify entries moved to sm90_d64_decode_pack_split_20261201.
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "mtp", "paged", "causal_br", False, "gqa_unpacked", False): Entry(
         "le", 4.0, "sm90_paged_window_mtp_gaps_20261121", "tiles", ("ge", 9.0, "kv")
     ),
@@ -2710,25 +2711,37 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", False): Entry(
         "le", 6.161, "sm90_paged_window_mtp_gaps_20261121", "rows"
     ),
-    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", True): Entry(
-        "le", 6.161, "sm90_paged_window_mtp_gaps_20261121", "rows"
-    ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "verify", "paged", "window", False, "gqa", True): Entry(
         "ge", 1.5, "sm90_paged_window_mtp_gaps_20261121", "tiles"
     ),
     # study sm90_paged_window_q1_v2_20261121: windowed paged d192 x 192 single-row decode, keyed by the row's pack group
-    # (`_sm90_partial_pack`): a whole pack keys gqa, a partial pack gqa_partial.
+    # (`_sm90_partial_pack`): a power-of-two group keys gqa; its gqa_partial entries moved to sm90_q1_whole_pack_refit_20261211.
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa", False): Entry(
         "always", None, "sm90_paged_window_q1_v2_20261121"
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa", True): Entry(
         "always", None, "sm90_paged_window_q1_v2_20261121"
     ),
+    # study sm90_q1_whole_pack_refit_20261211 (H200 700 W; fit on cuDNN 9.24.0.43, 2376 train cells, also held on 9.30.0.21; holdout 140
+    # cells at fresh head pairs scored once on H200 9.24 / 9.30 and H100 NVL 9.30): single-row decode whose even non-dividing group the
+    # row now packs whole (gqa_partial), and windowed d128 off the KV tile. Holdout changed cells ran 0.38-0.87 of the default.
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (128, 128), "q1", "paged", "window", False, "gqa", True): Entry(
+        "le", 7.5, "sm90_q1_whole_pack_refit_20261211", "tiles"
+    ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa_partial", False): Entry(
-        "le", 5.5, "sm90_paged_window_q1_v2_20261121", "tiles"
+        "always", None, "sm90_q1_whole_pack_refit_20261211"
     ),
     ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (192, 192), "q1", "paged", "window", False, "gqa_partial", True): Entry(
-        "le", 4.5, "sm90_paged_window_q1_v2_20261121", "tiles"
+        "always", None, "sm90_q1_whole_pack_refit_20261211"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "q1", "dense", "none", False, "gqa_partial", False): Entry(
+        "ge", 24.169, "sm90_q1_whole_pack_refit_20261211"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "q1", "dense", "none", False, "gqa_partial", True): Entry(
+        "ge", 21.505, "sm90_q1_whole_pack_refit_20261211"
+    ),
+    ("sdpa_fwd_prefill_sm90", (9, 0), "bf16", (256, 256), "q1", "paged", "none", False, "gqa_partial", False): Entry(
+        "ge", 24.169, "sm90_q1_whole_pack_refit_20261211"
     ),
     # Windowed paged d64 MTP keeps the verdict of its earlier studies (always). The packed plans key whole power-of-two packs gqa where
     # the unpacked ones keyed gqa_unpacked; sm90_d64_decode_pack_split_20261201 fitted no entry for these classes that passed both its
