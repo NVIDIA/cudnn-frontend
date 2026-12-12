@@ -172,4 +172,6 @@ rows whose bytes are stated as literals, the rows of a wider slab and a repeated
 ownership, the bit-neutral arms, the wait behind a predecessor that released early, the release beside a dependent launch,
 CUDA-graph replay, the warm path, a warm launch behind a pending allocation on another stream) and
 `test_row_quantize_fp8_decode_determinism.py` (replay, batch invariance, locality, goldens). The cells that read the thread
-plan run at every served width; the others at `width` 17408. Source: `python/cudnn/row_quantize/frost/`.
+plan run at every served width; the others at `width` 17408. Every cell is level L0 except the sweep over every finite row
+maximum at `width` 5120 and 10240, which is L1: there L0 holds rows whose only maximum sits in each of the 20 warps (5120) and
+on both sides of the pass boundary (10240). Source: `python/cudnn/row_quantize/frost/`.

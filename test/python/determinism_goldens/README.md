@@ -7149,7 +7149,10 @@ launch with the entry's facts in 11 of 11 cells: the nine of width 17408 and one
 other widths (block `(640, 1, 1)` and 80 B of shared memory at width 5120; block `(1024, 1, 1)` and 128 B at width 10240).  The
 reference cases found no differing byte: every code and every scale bit of the random and structured rows at 1, 8 and 1024 rows of
 widths 5120 and 10240 and at 1 .. 1024 rows of width 17408, and the scale and the codes of all 32,640 finite bf16 magnitudes as a
-row maximum at each served width.  The two dependent-launch cases compared as in the first record (8 of 8 launches equal; the
+row maximum at each served width.  (The sweep over the finite magnitudes has since moved to L1 at widths 5120 and 10240: `-m L0`
+keeps it at width 17408 and holds, at the two other widths, rows whose only maximum sits in each of the 20 warps and on both
+sides of the pass boundary -- at the floor's knee, one magnitude above it and under scale 1.  The command above selects as many
+cases as before.)  The two dependent-launch cases compared as in the first record (8 of 8 launches equal; the
 release read in 4 of 4 eager launches and 4 of 4 replays, each behind its control).  Those two cases, the overlap case
 (`test_release_overlaps_a_dependent_without_changing_bytes`) and the side-stream case run at width 17408 only: at widths 5120 and
 10240 the launch arms are compared on an idle stream (`test_bit_neutral_arms_write_the_default_bytes` at 1 and 1024 rows, and inside
