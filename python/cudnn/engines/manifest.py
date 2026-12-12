@@ -347,6 +347,8 @@ MANIFEST: Tuple[EngineFamily, ...] = (
             "sdpa_fwd_sm90_f16_three_wg": EngineSlot(40),
             "sdpa_fwd_sm90_d128_multi_q": EngineSlot(41),
             "sdpa_fwd_sm90_d192x128_multi_q": EngineSlot(79),
+            # Per-tensor FP8 Q/K/V on the D128 multi-Q body (dense uniform lengths).
+            "sdpa_fwd_sm90_d128_fp8": EngineSlot(82),
             "sdpa_fwd_prefill_sm120_mxfp8": EngineSlot(18),
             "sdpa_fwd_sm100_d256_lookahead": EngineSlot(19),
             "sdpa_fwd_sm100_d256_swap_ab": EngineSlot(20),
@@ -498,6 +500,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         },
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
         validator=("cudnn._norm_validate", "validate_graph"),
+        heuristics=("cudnn.norm.heuristics", "propose"),
     ),
     EngineFamily(
         FROST_NORM_BWD_ID_BASE,
@@ -507,6 +510,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         slots={"norm_bprop_sm100": EngineSlot(0), "norm_bprop_sm90": EngineSlot(1, opt_in=True)},
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
         validator=("cudnn._norm_validate", "validate_graph"),
+        heuristics=("cudnn.norm.heuristics", "propose"),
     ),
 )
 

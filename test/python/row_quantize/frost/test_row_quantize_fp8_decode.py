@@ -18,6 +18,15 @@ column) -- rows of a wider slab and a repeated row, rows that hold a NaN or an i
 ownership, the launch arms (bit-neutral; the wait behind a predecessor that released early; the release beside a dependent),
 one compile for every row count, CUDA-graph replay, the warm path, the order behind a pending allocation on another stream, and
 the launch facts against the profiler's record of a launch.
+
+WIDTHS.  The entry serves three widths and each decides another thread plan (``SERVED_PLANS``).  The cells that read the plan run
+at every served width: the plan, the form texts, the declines whose text carries the width, the launch facts and the rendering on
+the host; the reference, every finite row maximum, the literal rows, a wider slab, the launch arms, the profiler's record and the
+thread-block bound on a device.  Every other cell reads no width and runs at ``WIDTH``, the widest.
+
+LEVELS.  Every cell is L0 but the sweep over every finite row maximum at the two widths besides ``WIDTH``, which is L1: the
+conversion is the same at every width and a width changes the thread plan alone.  At L0 those two widths hold a row maximum in
+each of the 20 warps (5120) and on both sides of the pass boundary (10240), at the floor's knee, above it and under scale 1.
 """
 
 import json
@@ -44,17 +53,22 @@ from row_quantize_fp8_decode_utils import (  # noqa: E402  (the launch arms, the
     KNEE_PATTERN,
     LAUNCH_ARM_IDS,
     LAUNCH_ARMS,
+    OTHER_WIDTHS,
+    SERVED_WIDTHS,
     U8,
     VEC,
     WIDTH,
     _device_or_skip,
     assert_reference,
     bf16_from_patterns,
+    boundary_columns,
     e4m3_encode,
     e4m3_values,
     f32,
     make_entry,
     make_operands,
+    pass_starts,
+    reference,
     row_scales,
     spike_reference,
     spike_rows,
@@ -77,12 +91,16 @@ from init_order_schedules import (  # noqa: E402, F401  (settled_records is a fi
 )
 from launch_records import assert_facts_equal_the_launch  # noqa: E402
 
-pytestmark = [pytest.mark.L0]
-
 MAX_ROWS = kcfg.MAX_ROWS
 SYMBOL = "cudnn_kernel_frost_row_quantize_fp8_"
-#: structurally valid widths the entry does not serve: one vector, one warp, one full pass, two passes with a partial second, the limit
-UNSERVED_WIDTHS = (8, 256, 8192, 8200, 16384, kcfg.MAX_WIDTH)
+#: the thread plan of every served width, stated here and not computed: threads, passes, the threads that own a vector in the
+#: last pass, shared-memory bytes, thread blocks per SM at most
+SERVED_PLANS = {5120: (640, 1, 640, 80, 3), 10240: (1024, 2, 256, 128, 2), 17408: (1024, 3, 128, 128, 2)}
+#: what the decline of an unserved width names
+SERVED_TEXT = ", ".join(str(width) for width in SERVED_WIDTHS)
+#: structurally valid widths the entry does not serve: one vector, one warp, one full pass, two passes with a partial second, the
+#: limit; half the smallest served width, the widths one vector below and above the two smaller served widths, one between them
+UNSERVED_WIDTHS = (8, 256, 8192, 8200, 16384, kcfg.MAX_WIDTH, 2560, 5112, 5128, 6144, 10232, 10248)
 
 
 def _cfg(arm=(None, None), width=WIDTH):
@@ -92,7 +110,8 @@ def _cfg(arm=(None, None), width=WIDTH):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the width's structure, the thread plan, the launch knobs
 # ---------------------------------------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("width", (WIDTH,) + UNSERVED_WIDTHS)
+@pytest.mark.L0
+@pytest.mark.parametrize("width", kcfg.SERVED_WIDTH + UNSERVED_WIDTHS)
 def test_width_decides_a_thread_plan_that_covers_every_vector_once(width):
     """Whatever the structurally valid width: full warps, at most 1024 threads and three passes, every pass but the last owned by
     every thread, and the owners of all passes together are exactly the row's vectors -- no vector twice, none past the row."""
@@ -104,42 +123,56 @@ def test_width_decides_a_thread_plan_that_covers_every_vector_once(width):
     assert cfg.SMEM_BYTES == 4 * cfg.WARPS and cfg.CTAS_PER_SM * cfg.THREADS <= kcfg.SM_THREADS
 
 
-def test_served_width_and_its_plan():
-    cfg = _cfg()
-    assert kcfg.SERVED_WIDTH == (WIDTH,) and (cfg.THREADS, cfg.PASSES, cfg.live_threads(2), cfg.SMEM_BYTES) == (1024, 3, 128, 128)
-    assert MAX_ROWS > cfg.CTAS_PER_SM * 212, "the row ceiling crosses a scheduling wave on every served part"
+@pytest.mark.L0
+def test_served_widths_and_their_plans():
+    """The served list, ascending, and per served width the plan of the table above: one pass of 640 threads in 20 warps; two
+    passes of 1024 threads with 256 owners in the second; three with 128 owners in the third."""
+    assert kcfg.SERVED_WIDTH == SERVED_WIDTHS == tuple(sorted(SERVED_PLANS))
+    for width, plan in SERVED_PLANS.items():
+        cfg = _cfg(width=width)
+        assert (cfg.THREADS, cfg.PASSES, cfg.live_threads(cfg.PASSES - 1), cfg.SMEM_BYTES, cfg.CTAS_PER_SM) == plan, width
+        assert list(kcfg.barrier_ledger(cfg).values()) == [plan[0]], f"width {width}: ONE barrier, issued once by every thread of the block"
+        assert [(row["elems"], row["refilled_in_a_launch"]) for row in kcfg.smem_table(cfg)] == [(plan[0] // 32, False)], f"width {width}: one word per warp"
+        assert MAX_ROWS > cfg.CTAS_PER_SM * 212, f"width {width}: the row ceiling crosses a scheduling wave on every served part"
 
 
-@pytest.mark.parametrize("width", (4, 0, -8, 12, WIDTH + 1, WIDTH + 4, kcfg.MAX_WIDTH + 8))
+@pytest.mark.L0
+@pytest.mark.parametrize("width", (4, 0, -8, 12, WIDTH + 1, WIDTH + 4, kcfg.MAX_WIDTH + 8, 5121, 10244))
 def test_declines_a_width_outside_the_structure(width):
     with pytest.raises(ValueError, match="width must be a multiple of 8"):
         make_entry("cpu", width=width)
 
 
-@pytest.mark.parametrize("width", (float(WIDTH), str(WIDTH), None, True))
+@pytest.mark.L0
+@pytest.mark.parametrize("width", (float(WIDTH), str(WIDTH), None, True, 5120.0, "10240"))
 def test_declines_a_width_that_is_not_an_int(width):
     with pytest.raises(TypeError, match="width must be an int"):
         make_entry("cpu", width=width)
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("width", UNSERVED_WIDTHS)
 def test_declines_a_structurally_valid_width_it_does_not_serve(width):
-    with pytest.raises(NotImplementedError, match=f"serves width {WIDTH}.*got width {width}"):
+    with pytest.raises(NotImplementedError, match=rf"serves width {re.escape(SERVED_TEXT)}\b.*got width {width}$"):
         make_entry("cpu", width=width)
 
 
+@pytest.mark.L0
 def test_launch_knobs_validate_by_name():
-    """``pdl`` ``None`` is off; ``pdl_release`` ``None`` follows ``pdl``; the release needs the wait; a knob is a ``bool`` or
-    ``None``.  The form text names the width and the launch arm, one text per arm."""
+    """``pdl`` ``None`` is off; ``pdl_release`` ``None`` follows ``pdl``; the release needs the wait, at every served width; a
+    knob is a ``bool`` or ``None``.  The form text names the width and the launch arm: one text per served width and arm."""
     arms = {(None, None): (False, False), (False, None): (False, False), (True, None): (True, True), (True, True): (True, True), (True, False): (True, False)}
     for (pdl, release), (wait, released) in arms.items():
         cfg = _cfg((pdl, release))
         assert (cfg.PDL, cfg.PDL_RELEASE) == (wait, released) and make_entry("cpu", (pdl, release)).cfg == cfg
-    assert {str(_cfg(arm)) for arm in LAUNCH_ARMS} == {f"w{WIDTH}_plain", f"w{WIDTH}_wait", f"w{WIDTH}_release_wait"}
-    for release in (True,):
+    texts = [str(_cfg(arm, width)) for width in SERVED_WIDTHS for arm in LAUNCH_ARMS]
+    assert texts == [f"w{width}_{arm}" for width in SERVED_WIDTHS for arm in ("plain", "wait", "release_wait")]
+    assert len(set(texts)) == 3 * len(SERVED_WIDTHS), "one text per width and arm"
+    assert all(len(SYMBOL + text) <= 100 for text in texts), "the form text lies inside the symbol's first 100 characters"
+    for width in SERVED_WIDTHS:
         for pdl in (None, False):
             with pytest.raises(ValueError, match="pdl_release.*needs pdl=True"):
-                make_entry("cpu", (pdl, release))
+                make_entry("cpu", (pdl, True), width=width)
     for bad in (1, 0, "yes", 1.0):
         with pytest.raises(TypeError, match="pdl must be a bool or None"):
             make_entry("cpu", (bad, None))
@@ -160,17 +193,17 @@ def _e4m3(*shape):
     return torch.zeros(*shape, dtype=U8).view(E4M3)
 
 
-def _host_operands(rows=3, own=True, extra_rows=0):
+def _host_operands(rows=3, own=True, extra_rows=0, width=WIDTH):
     """Served CPU operands of ``rows`` rows: ``x`` and (``own``) caller-owned ``codes`` and ``scales``."""
-    ops = dict(x=torch.zeros(rows, WIDTH, dtype=BF16))
+    ops = dict(x=torch.zeros(rows, width, dtype=BF16))
     if own:
-        ops["codes"] = _e4m3(rows + extra_rows, WIDTH)
+        ops["codes"] = _e4m3(rows + extra_rows, width)
         ops["scales"] = torch.zeros(rows + extra_rows, 1, dtype=FP32)
     return ops
 
 
-def _check(ops, **kw):
-    return entry.check_support(_cfg(), ops["x"], ops.get("codes"), ops.get("scales"), **kw)
+def _check(ops, *, width=WIDTH, **kw):
+    return entry.check_support(_cfg(width=width), ops["x"], ops.get("codes"), ops.get("scales"), **kw)
 
 
 def _at_offset(dtype, shape, offset):
@@ -186,15 +219,21 @@ def _at_offset(dtype, shape, offset):
     return t
 
 
+@pytest.mark.L0
 def test_served_operands_pass_the_host_checks():
-    """What the entry serves, on the host: every row count band, caller-owned or entry-owned outputs, taller outputs, the rows of a
-    wider slab (a row stride that is whole 16-byte vectors), a repeated row (stride 0), ONE row of a slab of any row stride, and
-    every operand at the smallest alignment its accesses need."""
-    for rows in (1, 3, 1024):
-        for own in (True, False):
-            for extra in (0, 5):
-                for cc in ((10, 0), (10, 3), (10, 7)):
-                    assert _check(_host_operands(rows, own, extra), device_cc=cc) == rows
+    """What the entry serves, on the host: at every served width every row count band, caller-owned or entry-owned outputs and
+    taller outputs; the rows of a wider slab (a row stride that is whole 16-byte vectors) -- the first columns of a slab of
+    another served width among them -- a repeated row (stride 0), ONE row of a slab of any row stride, and every operand at the
+    smallest alignment its accesses need."""
+    for width in SERVED_WIDTHS:
+        for rows in (1, 3, 1024):
+            for own in (True, False):
+                for extra in (0, 5):
+                    for cc in ((10, 0), (10, 3), (10, 7)):
+                        assert _check(_host_operands(rows, own, extra, width), width=width, device_cc=cc) == rows
+    small, large = OTHER_WIDTHS
+    head = torch.zeros(3, large, dtype=BF16)[:, :small]
+    assert _check(dict(_host_operands(width=small), x=head), width=small, device_cc=(10, 0)) == 3 and head.stride(0) == large
     ops = _host_operands()
     slab = torch.zeros(3, WIDTH + 24, dtype=BF16)
     assert _check(dict(ops, x=slab[:, :WIDTH]), device_cc=(10, 0)) == 3 and slab[:, :WIDTH].stride(0) == WIDTH + 24
@@ -255,6 +294,7 @@ def _mutations():
     }
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("name", sorted(_mutations()))
 def test_typed_declines_name_the_operand(name):
     """One mutation per decline: the type, and a message that names the operand.  Every decline is raised by host metadata
@@ -266,6 +306,31 @@ def test_typed_declines_name_the_operand(name):
         entry.check_binding(_cfg(), ops["x"], ops.get("codes"), ops.get("scales"))
 
 
+@pytest.mark.L0
+@pytest.mark.parametrize("width, other", ((5120, 10240), (10240, 5120), (17408, 10240)))
+def test_declines_that_name_the_width_at_every_served_width(width, other):
+    """The declines of a call whose text carries the entry's width, at every served width and from both checks: ``x`` and
+    ``codes`` of ANOTHER SERVED width (a slab of a neighbouring width is not this entry's operand; its first columns, sliced,
+    are) name the shape the entry wants and the one it got; a row count above the ceiling is the ceiling's decline.  Every other
+    decline reads no width and is held at ``WIDTH`` by the mutations above."""
+    ops = _host_operands(width=width)
+    declines = (
+        (dict(ops, x=torch.zeros(3, other, dtype=BF16)), ValueError, f"x must be [rows, {width}] with at least one row; got (3, {other})"),
+        (dict(ops, codes=_e4m3(3, other)), ValueError, f"codes must be [>= 3, {width}]; got (3, {other})"),
+        (_host_operands(MAX_ROWS + 1, own=False, width=width), NotImplementedError, f"serves at most {MAX_ROWS} rows per call; got {MAX_ROWS + 1}"),
+    )
+    for changed, error, text in declines:
+        with pytest.raises(error, match=re.escape(text) + "$"):
+            _check(changed, width=width, device_cc=(10, 0))
+        with pytest.raises(error, match=re.escape(text) + "$"):
+            entry.check_binding(_cfg(width=width), changed["x"], changed.get("codes"), changed.get("scales"))
+    k = make_entry("cpu", width=width)
+    for fact in (k.compile, k.outputs, k.cfg_for, k.launch_shape_for):
+        with pytest.raises(NotImplementedError, match=f"at most {MAX_ROWS} rows"):
+            fact(MAX_ROWS + 1)
+
+
+@pytest.mark.L0
 def test_only_the_live_rows_of_an_output_count_as_written():
     """The overlap rule follows what a launch touches: the rows of a taller output past the call's rows may share bytes with
     another operand; its live rows may not."""
@@ -279,6 +344,7 @@ def test_only_the_live_rows_of_an_output_count_as_written():
         entry.check_binding(_cfg(), x, codes, scales_live)
 
 
+@pytest.mark.L0
 def test_operands_that_only_touch_are_served():
     """The overlap rule is one of half-open byte ranges: an output that starts at the byte where another operand ends shares no
     byte with it.  ``x``, ``codes`` and ``scales`` laid back to back in ONE buffer bind; the same ``scales`` moved one row down
@@ -295,6 +361,7 @@ def test_operands_that_only_touch_are_served():
         entry.check_binding(_cfg(), x, codes, inside)
 
 
+@pytest.mark.L0
 def test_binding_check_requires_every_operand_on_the_given_device():
     ops = _host_operands()
     with pytest.raises(ValueError, match="every operand must live on one device.*x is on cpu"):
@@ -304,6 +371,7 @@ def test_binding_check_requires_every_operand_on_the_given_device():
     assert entry.check_binding(_cfg(), ops["x"], ops["codes"], ops["scales"], device="cpu") == 3
 
 
+@pytest.mark.L0
 def test_declines_an_operand_that_overlaps_an_entry_owned_output():
     """An output the call does not pass is the entry's own buffer of the row count, and a tensor an earlier call returned can come
     back as an operand: a ``scales`` laid inside the entry-owned ``codes`` is declined by name BEFORE the compile and the launch;
@@ -324,6 +392,7 @@ def test_declines_an_operand_that_overlaps_an_entry_owned_output():
     assert not k.compiled
 
 
+@pytest.mark.L0
 def test_compile_and_outputs_decline_a_bad_row_count():
     k = make_entry("cpu")
     for method in (k.compile, k.outputs):
@@ -346,6 +415,7 @@ def test_compile_and_outputs_decline_a_bad_row_count():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the order of a launch behind an entry-owned allocation (cudnn.frost.init_order), on stand-ins
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.L0
 def test_the_entry_owned_pair_is_recorded_before_a_launch_can_find_it(monkeypatch):
     """The record of a pair's allocation, on stand-ins (no device): both tensors are allocated and only THEN one event is
     recorded on the stream that is current at that moment, with the whole byte range of each, BEFORE the entry holds the pair.
@@ -374,6 +444,7 @@ def test_the_entry_owned_pair_is_recorded_before_a_launch_can_find_it(monkeypatc
     )
 
 
+@pytest.mark.L0
 def test_a_call_orders_its_launch_behind_a_pending_record_over_the_outputs_it_writes(monkeypatch):
     """The wiring, on stand-ins with the launch intercepted (no device): IN FRONT of the launch and on the LAUNCH stream, a call
     is ordered behind a pending record over the bytes of an output it writes -- passed, or the entry's own -- and behind none
@@ -403,6 +474,7 @@ def test_a_call_orders_its_launch_behind_a_pending_record_over_the_outputs_it_wr
     assert ordering_of_a_call()[0] == [("launch", 100)] and s.calls == [("launch", 100)], "without a record: the launch alone"
 
 
+@pytest.mark.L0
 def test_a_declined_call_compile_or_outputs_allocates_nothing_and_leaves_no_record(monkeypatch):
     """A decline touches nothing, on stand-ins (no device).  Whatever declines a call or a ``compile(rows)`` that would use an
     entry-owned pair -- a part the kernel does not serve, a DSL gate, a binding check, the row count, a host device -- runs IN
@@ -450,6 +522,7 @@ def test_a_declined_call_compile_or_outputs_allocates_nothing_and_leaves_no_reco
     assert [c[0] for c in s.calls] == ["empty", "empty", "enter", "record", "leave"] and len(k._pending) == 1 and set(k.buffers) == {3}
 
 
+@pytest.mark.L0
 def test_compile_and_launch_run_under_the_entrys_device(monkeypatch):
     """The device is implicit state like the stream: the trace-compile, and a call's whole launch step -- the entry-owned pair, the
     launch stream, the order behind a pending allocation, the launch -- run inside the scope of the ENTRY's device and leave it
@@ -486,6 +559,7 @@ def test_compile_and_launch_run_under_the_entrys_device(monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the compute-capability gate, the compile key, the launch facts
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.L0
 def test_declines_an_unserved_compute_capability_by_name():
     ops = _host_operands()
     for cc in ((9, 0), (9, 9), (8, 0), (8, 9), (12, 0), (12, 1), (11, 0)):
@@ -495,11 +569,13 @@ def test_declines_an_unserved_compute_capability_by_name():
     assert all(entry.cc_supported(cc) for cc in ((10, 0), (10, 3), (10, 7), (10, 9))) and not entry.cc_supported(None)
 
 
+@pytest.mark.L0
 def test_declines_cpu_operands_when_no_capability_is_given():
     with pytest.raises(NotImplementedError, match="CUDA tensors only"):
         _check(_host_operands())
 
 
+@pytest.mark.L0
 def test_compile_declines_an_unserved_part_on_the_entrys_own_path(monkeypatch):
     """The capability decline a CALLER reaches: an entry's calls run the binding checks, and the part is gated in ``compile()``.  On
     MODELLED part facts (an entry for ``cuda:0`` with the device's compute capability patched: no device is touched)
@@ -530,6 +606,7 @@ def test_compile_declines_an_unserved_part_on_the_entrys_own_path(monkeypatch):
         assert not k.compiled and not k.buffers
 
 
+@pytest.mark.L0
 def test_compile_key_is_plan_time_only():
     """One key per entry whatever the row count; it changes with each field of the config."""
     k = make_entry("cpu", (True, None))
@@ -542,13 +619,17 @@ def test_compile_key_is_plan_time_only():
         k.cfg_for(MAX_ROWS + 1)
 
 
+@pytest.mark.L0
 @pytest.mark.parametrize("arm, arm_id", list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS)), ids=LAUNCH_ARM_IDS)
-def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm, arm_id):
-    """EVERY served row count, 1 .. 1024, per launch arm: one thread block per row, the config's threads and shared memory; the
-    form is the config's fields -- nothing else, because the compile key is the config alone."""
-    k = make_entry("cpu", arm)
+@pytest.mark.parametrize("width", SERVED_WIDTHS)
+def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(width, arm, arm_id):
+    """EVERY served row count, 1 .. 1024, per served width and launch arm: one thread block per row, the config's threads and
+    shared memory (the width's plan); the form is the config's fields -- nothing else, because the compile key is the config
+    alone."""
+    k = make_entry("cpu", arm, width)
     want_form = asdict(k.cfg)
-    assert want_form == dict(WIDTH=WIDTH, PDL=bool(arm[0]), PDL_RELEASE=arm_id == "release-wait")
+    assert want_form == dict(WIDTH=width, PDL=bool(arm[0]), PDL_RELEASE=arm_id == "release-wait")
+    assert (k.cfg.THREADS, k.cfg.SMEM_BYTES) == (SERVED_PLANS[width][0], SERVED_PLANS[width][3])
     for rows in range(1, MAX_ROWS + 1):
         shape = k.launch_shape_for(rows)
         assert shape == ((rows, 1, 1), (k.cfg.THREADS, 1, 1), k.cfg.SMEM_BYTES), (rows, shape)
@@ -557,6 +638,7 @@ def test_launch_facts_equal_the_configuration_arithmetic_at_every_row_count(arm,
     assert k.kernel_symbols_for(1) == () == k.kernel_symbols_for(MAX_ROWS), "nothing is compiled: no symbol"
 
 
+@pytest.mark.L0
 def test_launch_facts_are_plain_fresh_and_decline_an_unserved_row_count():
     k = make_entry("cpu", (True, None))
     form = k.form_for(7)
@@ -583,6 +665,7 @@ class _CompiledStandIn:
         self.kernel_info = {symbol: {} for symbol in symbols}
 
 
+@pytest.mark.L0
 def test_kernel_symbol_is_that_of_the_compiled_form_at_every_row_count():
     k = make_entry("cpu")
     assert k.kernel_symbols_for(1) == () == k.kernel_symbols_for(MAX_ROWS)
@@ -595,6 +678,7 @@ def test_kernel_symbol_is_that_of_the_compiled_form_at_every_row_count():
         k.kernel_symbols_for(1)
 
 
+@pytest.mark.L0
 def test_launch_arguments_are_the_addresses_and_the_row_stride_in_bytes():
     ops = _host_operands(5)
     slab = torch.zeros(5, WIDTH + 8, dtype=BF16)
@@ -606,6 +690,7 @@ def test_launch_arguments_are_the_addresses_and_the_row_stride_in_bytes():
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: the DSL gates (installed -> version floor -> the part's target -> the compiler that assembles it)
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.L0
 def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     from cudnn.frost import buffers
 
@@ -616,6 +701,7 @@ def test_declines_a_dsl_below_the_floor_by_version(monkeypatch):
     assert entry._dsl_version_error() is None
 
 
+@pytest.mark.L0
 def test_declines_a_missing_dsl(monkeypatch):
     from cudnn.frost import buffers
 
@@ -624,6 +710,7 @@ def test_declines_a_missing_dsl(monkeypatch):
         assert "nvidia-cutlass-dsl >= 4.8.0" in msg and "not installed" in msg
 
 
+@pytest.mark.L0
 def test_declines_a_dsl_without_the_parts_target_by_name(monkeypatch):
     """A version floor does not guarantee the part's target: with the version gate passed and a DSL whose target list lacks
     ``sm_107a`` cc 10.7 is declined naming the target, cc 10.0 / 10.3 are admitted.  The version gate runs first: the target probe
@@ -644,6 +731,7 @@ def test_declines_a_dsl_without_the_parts_target_by_name(monkeypatch):
     assert "found 4.7.0" in entry._dsl_error((10, 7))
 
 
+@pytest.mark.L0
 def test_declines_a_compiler_that_rejects_the_parts_target(monkeypatch):
     """cc 10.7 under a DSL whose compiler is the CUDA 12 toolchain flavour: declined BEFORE JIT, naming the compiler found and the
     one required.  cc 10.0 / 10.3 are served by both flavours."""
@@ -665,6 +753,7 @@ def test_declines_a_compiler_that_rejects_the_parts_target(monkeypatch):
 # ---------------------------------------------------------------------------------------------------------------------------
 # host-only: exports and the import boundary
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.L0
 def test_cudnn_level_export_resolves_to_the_entry():
     import importlib
 
@@ -678,6 +767,7 @@ def test_cudnn_level_export_resolves_to_the_entry():
             module.NoSuchName
 
 
+@pytest.mark.L0
 def test_constructing_an_entry_imports_neither_the_dsl_nor_the_kernel():
     """The lazy boundary, in fresh interpreters: what a statement imports is a DELTA against an empty interpreter.  Importing
     cudnn loads none of the family's modules; the family packages, the config module and the host entry load neither torch nor
@@ -749,8 +839,8 @@ _RENDER_PROBE = textwrap.dedent("""
 _UNSERVED = "Unsupported GPU architecture"  # the DSL's message when its compiler flavour has no such target
 
 
-def _spec(arm):
-    return "|".join(str(v) for v in (WIDTH, arm[0], arm[1]))
+def _spec(arm, width=WIDTH):
+    return "|".join(str(v) for v in (width, arm[0], arm[1]))
 
 
 def _render(tmp_path, arch, specs):
@@ -795,43 +885,53 @@ def _first(body, token):
     return None if found is None else found.start()
 
 
+@pytest.mark.L0
+@pytest.mark.host_only(100)
 @pytest.mark.parametrize("arch, cc", (("sm_100a", (10, 0)), ("sm_103a", (10, 3)), ("sm_107a", (10, 7))))
 def test_rendering_synchronizes_once_and_waits_before_every_global_access(arch, cc, tmp_path):
-    """The kernel compiles for every claimed target under the installed DSL, in every launch arm, with the properties its text
-    states: ONE thread-block barrier and no other synchronization object (no mbarrier, no asynchronous copy, no tensor memory, no
-    atomic); under ``pdl`` the dependent-launch wait in front of EVERY global load and store, under ``pdl_release`` the release
-    in front of the wait, neither in the plain arm; the two divisions of the scale are the correctly rounded ones and no
+    """The kernel compiles for every claimed target under the installed DSL, at every served width and in every launch arm, with
+    the properties its text states: ONE thread-block barrier and no other synchronization object (no mbarrier, no asynchronous
+    copy, no tensor memory, no atomic); the one store of a warp's maximum in front of that barrier and the one load of the
+    warps' maxima behind it (a load in front of it reads a word another warp has not written yet); where the block has fewer
+    than 32 warps, the identity of a maximum for the lanes past the warp count, which load no word (a block of 20 warps owns
+    20); under ``pdl`` the dependent-launch wait in front of EVERY global load and store, under ``pdl_release`` the release in
+    front of the wait, neither in the plain arm; the two divisions of the scale are the correctly rounded ones and no
     approximate reciprocal or division appears; the floor is the stated bit pattern; the clamp is in the stream.  Where a
     disassembler of the toolkit decodes the image: no local-memory access (nothing is spilled).  A target the installed
     compiler flavour does not assemble is the entry's own typed decline, and the cell says so instead of passing."""
-    compiler, kept, rejected = _render(tmp_path, arch, [_spec(arm) for arm in LAUNCH_ARMS])
+    compiler, kept, rejected = _render(tmp_path, arch, [_spec(arm, width) for width in SERVED_WIDTHS for arm in LAUNCH_ARMS])
     if rejected:
         assert all(_UNSERVED in text for text in rejected.values()) and cc == (10, 7) and compiler < entry.SM107_MIN_COMPILER, rejected
         pytest.skip(f"the installed DSL compiles with CUDA {compiler[0]}.{compiler[1]}, which does not assemble {arch}: the entry declines it by name")
-    for arm, arm_id in zip(LAUNCH_ARMS, LAUNCH_ARM_IDS):
-        cfg = _cfg(arm)
-        what = f"{arch} {arm_id}"
-        with open(kept[_spec(arm)]["ptx"]) as text:
-            ptx = text.read()
-        body = re.sub(r"//[^\n]*", "", ptx[ptx.index(".entry") :])
-        assert len(re.findall(r"\bbar\.sync\b", body)) == 1, f"{what}: the one thread-block barrier"
-        assert len(re.findall(r"\bst\.shared\b", body)) == 1 and len(re.findall(r"\bld\.shared\b", body)) == 1, f"{what}: one slot store, one slot load"
-        for absent in ("mbarrier", "cp.async", "tcgen05", "atom.", "rcp.approx", "div.full", "div.approx", "sqrt"):
-            assert absent not in body, f"{what}: {absent}"
-        assert len(re.findall(r"\bdiv\.rn\.f32\b", body)) == 2 and f"0x{FLOOR_BITS:08X}" in body.upper().replace("0X", "0x"), f"{what}: the scale's chain"
-        assert "min.xorsign.abs.f32" in body and "cvt.rn.satfinite.e4m3x2.f32" in body, f"{what}: the clamp and the saturating convert"
-        assert f".reqntid {cfg.THREADS}" in body and re.search(r"\.entry\s+(\w+)", ptx).group(1).startswith(SYMBOL + str(cfg) + "_"), what
-        wait, release = _first(body, "griddepcontrol.wait"), _first(body, "griddepcontrol.launch_dependents")
-        accesses = [m.start() for m in re.finditer(r"\b(?:ld|st)\.global\b", body)]
-        assert accesses, what
-        assert (wait is not None) == cfg.PDL and (release is not None) == cfg.PDL_RELEASE, f"{what}: the arm's control instructions"
-        if cfg.PDL:
-            assert wait < min(accesses), f"{what}: a global access in front of the wait"
-        if cfg.PDL_RELEASE:
-            assert release < wait, f"{what}: the release behind the wait"
-        sass = _sass(kept[_spec(arm)]["cubin"])
-        if sass is not None:
-            assert not re.search(r"\b(?:STL|LDL)\b", sass), f"{what}: a local-memory access"
+    for width in SERVED_WIDTHS:
+        for arm, arm_id in zip(LAUNCH_ARMS, LAUNCH_ARM_IDS):
+            cfg = _cfg(arm, width)
+            what = f"{arch} width {width} {arm_id}"
+            with open(kept[_spec(arm, width)]["ptx"]) as text:
+                ptx = text.read()
+            body = re.sub(r"//[^\n]*", "", ptx[ptx.index(".entry") :])
+            assert len(re.findall(r"\bbar\.sync\b", body)) == 1, f"{what}: the one thread-block barrier"
+            assert len(re.findall(r"\bst\.shared\b", body)) == 1 and len(re.findall(r"\bld\.shared\b", body)) == 1, f"{what}: one slot store, one slot load"
+            store, barrier, load = (_first(body, token) for token in ("st.shared", "bar.sync", "ld.shared"))
+            assert store < barrier < load, f"{what}: the slot store in front of the barrier, the slot load behind it"
+            if cfg.WARPS < kcfg.WARP:
+                assert "0FFF800000" in body.upper(), f"{what}: the lanes past the warp count load no slot and hold -inf, the identity of a maximum"
+            for absent in ("mbarrier", "cp.async", "tcgen05", "atom.", "rcp.approx", "div.full", "div.approx", "sqrt"):
+                assert absent not in body, f"{what}: {absent}"
+            assert len(re.findall(r"\bdiv\.rn\.f32\b", body)) == 2 and f"0x{FLOOR_BITS:08X}" in body.upper().replace("0X", "0x"), f"{what}: the scale's chain"
+            assert "min.xorsign.abs.f32" in body and "cvt.rn.satfinite.e4m3x2.f32" in body, f"{what}: the clamp and the saturating convert"
+            assert f".reqntid {cfg.THREADS}" in body and re.search(r"\.entry\s+(\w+)", ptx).group(1).startswith(SYMBOL + str(cfg) + "_"), what
+            wait, release = _first(body, "griddepcontrol.wait"), _first(body, "griddepcontrol.launch_dependents")
+            accesses = [m.start() for m in re.finditer(r"\b(?:ld|st)\.global\b", body)]
+            assert accesses, what
+            assert (wait is not None) == cfg.PDL and (release is not None) == cfg.PDL_RELEASE, f"{what}: the arm's control instructions"
+            if cfg.PDL:
+                assert wait < min(accesses), f"{what}: a global access in front of the wait"
+            if cfg.PDL_RELEASE:
+                assert release < wait, f"{what}: the release behind the wait"
+            sass = _sass(kept[_spec(arm, width)]["cubin"])
+            if sass is not None:
+                assert not re.search(r"\b(?:STL|LDL)\b", sass), f"{what}: a local-memory access"
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -840,25 +940,25 @@ def test_rendering_synchronizes_once_and_waits_before_every_global_access(arch, 
 _ENTRIES = {}
 
 
-def _entry(dev, arm=(None, None)):
-    """One compiled entry per (device, launch arm) for the cells that only launch."""
-    key = (str(dev), arm)
+def _entry(dev, arm=(None, None), width=WIDTH):
+    """One compiled entry per (device, launch arm, width) for the cells that only launch."""
+    key = (str(dev), arm, width)
     if key not in _ENTRIES:
-        _ENTRIES[key] = make_entry(dev, arm)
+        _ENTRIES[key] = make_entry(dev, arm, width)
     return _ENTRIES[key]
 
 
-def _outs(rows, dev, extra=0, codes_fill=0xA5, scales_fill=-7.0):
+def _outs(rows, dev, extra=0, codes_fill=0xA5, scales_fill=-7.0, width=WIDTH):
     """Fresh caller-owned outputs of ``rows + extra`` rows, sentinel-filled."""
     return dict(
-        codes=torch.full((rows + extra, WIDTH), codes_fill, dtype=U8, device=dev).view(E4M3),
+        codes=torch.full((rows + extra, width), codes_fill, dtype=U8, device=dev).view(E4M3),
         scales=torch.full((rows + extra, 1), scales_fill, dtype=FP32, device=dev),
     )
 
 
 def _snap(k, x):
-    """One launch into fresh caller-owned buffers: ``{"codes": uint8, "scales": fp32}`` clones."""
-    outs = _outs(x.shape[0], x.device)
+    """One launch into fresh caller-owned buffers of the operand's width: ``{"codes": uint8, "scales": fp32}`` clones."""
+    outs = _outs(x.shape[0], x.device, width=x.shape[1])
     k(x, **outs)
     torch.cuda.synchronize()
     return dict(codes=outs["codes"].view(U8).clone(), scales=outs["scales"].clone())
@@ -881,50 +981,101 @@ def _assert_untouched(outs, rows, label, codes_fill=0xA5, scales_fill=-7.0):
     assert bool((outs["scales"][rows:] == scales_fill).all()), f"{label}: a scale past the call's rows was written"
 
 
+#: ``(width, rows)`` of the reference cells: every row count band at ``WIDTH``; one row, a few rows and the row ceiling at the others
+_REFERENCE_CELLS = [(WIDTH, rows) for rows in (1, 2, 3, 4, 6, 8, 16, 64, MAX_ROWS)] + [(width, rows) for width in OTHER_WIDTHS for rows in (1, 8, MAX_ROWS)]
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("kind", ("random", "structured"))
-@pytest.mark.parametrize("rows", (1, 2, 3, 4, 6, 8, 16, 64, MAX_ROWS))
-def test_matches_the_reference(rows, kind):
+@pytest.mark.parametrize("width, rows", _REFERENCE_CELLS)
+def test_matches_the_reference(width, rows, kind):
     """Every code byte and every scale bit against the independent reference, into outputs one row taller than the call (the row
-    past the call keeps its sentinel: a thread without a vector in the last pass stores nothing behind the last row)."""
+    past the call keeps its sentinel: a thread without a vector in the last pass stores nothing behind the last row).  One
+    structured row is a zero row; from eight rows on the structured set holds the zero rows of both signs, the floor row and a
+    dominant element in the last column, the first and on both sides of the last pass boundary."""
     dev = _device_or_skip()
-    x = make_operands(rows, dev, seed=11 * rows + (kind == "structured"), kind=kind)
-    outs = _outs(rows, dev, extra=1)
-    codes, scales = _entry(dev)(x, **outs)
+    x = make_operands(rows, dev, seed=11 * rows + (kind == "structured"), kind=kind, width=width)
+    outs = _outs(rows, dev, extra=1, width=width)
+    codes, scales = _entry(dev, width=width)(x, **outs)
     torch.cuda.synchronize()
     assert codes is outs["codes"] and scales is outs["scales"]
-    assert_reference(codes, scales, x, label=f"{kind} rows {rows}")
-    _assert_untouched(outs, rows, f"{kind} rows {rows}")
+    assert_reference(codes, scales, x, label=f"width {width} {kind} rows {rows}")
+    _assert_untouched(outs, rows, f"width {width} {kind} rows {rows}")
 
 
-def test_scale_and_code_of_every_finite_row_maximum():
+def _warp_columns(width):
+    """One column in EVERY warp of the width's thread block: warp ``w``, its lane ``w``, element ``w % 8`` of that thread's first
+    vector."""
+    return [(32 * warp + warp) * VEC + warp % VEC for warp in range(_cfg(width=width).WARPS)]
+
+
+def _edge_columns(width):
+    """The columns a row of ONE non-zero element walks: the row's first vector and the first column of the next, both sides of
+    every pass boundary, the last vector a thread owns in the last pass, the row's last column and the one a vector in front of
+    it.  Where the plan has fewer than 32 warps -- behind the barrier the lanes past the warp count load no slot -- also one
+    column in EVERY warp (warp ``w``: its lane ``w``), so each warp's slot is once the only holder of the row maximum."""
+    cfg = _cfg(width=width)
+    starts = pass_starts(width)
+    last_owned = (starts[-1] if starts else 0) + (cfg.live_threads(cfg.PASSES - 1) - 1) * VEC
+    columns = [0, 7, 8] + [column for start in starts for column in (start - 1, start)] + [last_owned, width - 1 - VEC, width - 1]
+    if cfg.WARPS < 32:
+        columns += _warp_columns(width)
+    return columns
+
+
+@pytest.mark.L0
+def test_edge_columns_of_every_served_width():
+    """The walked columns, on the host: at ``WIDTH`` the pass edges as literals; at 10240 both sides of the one pass boundary and
+    the last owner's vector; at 5120 a column in each of the 20 warps.  Every column lies inside its row.  The witness rows of
+    the widths besides ``WIDTH`` hold their ONE maximum in each of the 20 warps (5120) and on both sides of the pass boundary
+    (10240), and the reference states their literal bytes."""
+    assert _edge_columns(WIDTH) == [0, 7, 8, 8191, 8192, 16383, 16384, 16384 + 127 * VEC, WIDTH - 1 - VEC, WIDTH - 1]
+    assert _edge_columns(10240) == [0, 7, 8, 8191, 8192, 8192 + 255 * VEC, 10240 - 1 - VEC, 10240 - 1]
+    assert sorted({column // (32 * VEC) for column in _edge_columns(5120)}) == list(range(20))
+    assert (boundary_columns(5120), boundary_columns(10240), boundary_columns(WIDTH)) == ((2559, 2560), (8191, 8192), (16383, 16384))
+    for width in SERVED_WIDTHS:
+        assert all(0 <= column < width for column in (*_edge_columns(width), *boundary_columns(width))), width
+    assert [column // (32 * VEC) for column in _maximum_columns(5120)] == list(range(20)) and _maximum_columns(10240) == [8191, 8192]
+    for width in OTHER_WIDTHS:
+        x = _maximum_witness_rows(width)
+        for row, column, _, _ in _maximum_witness_cells(width):
+            for r in (row, row + 1, row + 2):
+                assert int((x[r].float().abs() == x[r].float().abs().max()).sum()) == 1 and int(x[r].float().abs().argmax()) == column, (width, r)
+        _assert_maximum_witnesses(width, *reference(x), f"the reference at width {width}")
+
+
+@pytest.mark.parametrize("width", [pytest.param(width, marks=pytest.mark.L0 if width == WIDTH else pytest.mark.L1) for width in SERVED_WIDTHS])
+def test_scale_and_code_of_every_finite_row_maximum(width):
     """EVERY finite bf16 magnitude as the maximum of a row -- one non-zero element per row, of either sign, in a column that walks
-    the row's first and last columns, the edges of the three passes and the last thread that owns a vector of the third.  The
-    scale is a function of the row maximum alone: its bits are the reference's for all 32,640 magnitudes -- the floor for every
-    magnitude up to the knee ``2**-9`` and the correctly rounded quotient above it -- and the row's codes are the code of ``+0``
-    everywhere but at the element, whose code is the reference's (``0x7E`` / ``0xFE`` above the knee)."""
+    the row's first and last columns, the edges of the width's passes, the last thread that owns a vector of the last pass and,
+    at the width whose block has 20 warps, every warp (``_edge_columns``).  The scale is a function of the row maximum alone:
+    its bits are the reference's for all 32,640 magnitudes -- the floor for every magnitude up to the knee ``2**-9`` and the
+    correctly rounded quotient above it -- and the row's codes are the code of ``+0`` everywhere but at the element, whose code
+    is the reference's (``0x7E`` / ``0xFE`` above the knee).  L0 at ``WIDTH``; L1 at the other widths, which share the
+    conversion and differ in the thread plan alone: their L0 rows are ``test_row_maximum_in_every_warp_and_beside_the_pass_boundary``."""
     dev = _device_or_skip()
-    k = _entry(dev)
+    k = _entry(dev, width=width)
     patterns = torch.arange(BF16_FINITE, dtype=torch.int64)
     patterns = patterns | ((patterns % 3 == 1).to(torch.int64) << 15)  # a third of the rows hold a negative maximum
-    edges = torch.tensor([0, 7, 8, 8191, 8192, 16383, 16384, 16384 + 127 * VEC, WIDTH - 1 - VEC, WIDTH - 1], dtype=torch.int64)
+    edges = torch.tensor(_edge_columns(width), dtype=torch.int64)
     index = torch.arange(BF16_FINITE, dtype=torch.int64)
-    columns = torch.where(index % 2 == 0, edges[(index // 2) % len(edges)], (index * 7919) % WIDTH)
+    columns = torch.where(index % 2 == 0, edges[(index // 2) % len(edges)], (index * 7919) % width)
     want_code, want_scale = spike_reference(patterns)
     rows = 1020
     assert BF16_FINITE % rows == 0
     wrong = []
     for start in range(0, BF16_FINITE, rows):
         part = slice(start, start + rows)
-        x = spike_rows(patterns[part], columns[part]).to(dev)
-        outs = _outs(rows, dev)
+        x = spike_rows(patterns[part], columns[part], width).to(dev)
+        outs = _outs(rows, dev, width=width)
         k(x, **outs)
-        expected = torch.zeros(rows, WIDTH, dtype=U8)
+        expected = torch.zeros(rows, width, dtype=U8)
         expected[torch.arange(rows), columns[part]] = want_code[part]
         codes_differ = int((outs["codes"].view(U8) != expected.to(dev)).sum())
         scales_differ = int((outs["scales"].view(torch.int32).cpu().reshape(-1) != want_scale[part].view(torch.int32)).sum())
         if codes_differ or scales_differ:
             wrong.append((start, codes_differ, scales_differ))
-    assert not wrong, f"(first pattern, differing codes, differing scales) per call of {rows} rows: {wrong}"
+    assert not wrong, f"width {width}: (first pattern, differing codes, differing scales) per call of {rows} rows: {wrong}"
     knee = int((want_scale.view(torch.int32) == FLOOR_BITS).sum())
     assert knee == KNEE_PATTERN + 1, "the floor holds for every magnitude up to the knee and for no other"
     above = want_code[(patterns & 0x7FFF) > KNEE_PATTERN] & 0x7F
@@ -954,14 +1105,17 @@ _LITERAL_CODES = (
 )
 
 
-def test_rows_whose_bytes_are_stated_as_literals():
+@pytest.mark.L0
+@pytest.mark.parametrize("width", SERVED_WIDTHS)
+def test_rows_whose_bytes_are_stated_as_literals(width):
     """Rows with bytes written out here, not computed: a zero row and a row of negative zeros (the floor scale; the codes of the
     signed zeros); the floor on both sides of its knee; a row under scale 1 that holds exact rounding ties (to the even code),
     the saturated codes, the subnormal codes and signed zeros; a row whose maximum is its LAST element and one whose maximum is
     its first; and each of them between a row of tiny and a row of huge values (a row's maximum never crosses into a
-    neighbour).  The whole call is also held to the reference."""
+    neighbour).  The whole call is also held to the reference.  At every served width: the positions are the row's first
+    vectors and its last ones."""
     dev = _device_or_skip()
-    x = torch.zeros(12, WIDTH, dtype=BF16)
+    x = torch.zeros(12, width, dtype=BF16)
     x[1] = -0.0
     below, knee, above = (bf16_from_patterns(torch.tensor([p])) for p in (KNEE_PATTERN - 1, KNEE_PATTERN, KNEE_PATTERN + 1))
     x[2, 5], x[3, 5], x[4, 5] = below, knee, above
@@ -969,19 +1123,19 @@ def test_rows_whose_bytes_are_stated_as_literals():
     values = torch.tensor([v for v, _ in _LITERAL_CODES]).to(BF16)
     assert torch.equal(values.float(), torch.tensor([v for v, _ in _LITERAL_CODES])), "every literal is a bf16 value"
     x[5, 100 : 100 + len(values)] = values
-    x[5, WIDTH - len(values) :] = values  # the same values in the vectors of the last pass
+    x[5, width - len(values) :] = values  # the same values in the vectors of the last pass
     below_448 = values[2:]  # without the two values that hold the maximum themselves
-    x[6, WIDTH - 1] = -448.0  # the row's ONLY maximum is its last element
+    x[6, width - 1] = -448.0  # the row's ONLY maximum is its last element
     x[6, : len(below_448)] = below_448
     x[7, 0] = 448.0  # the row's ONLY maximum is its first element
-    x[7, WIDTH - len(below_448) :] = below_448
+    x[7, width - len(below_448) :] = below_448
     x[8] = 2.0**-40  # a row of tiny values ...
     x[9] = 3.0e38  # ... beside a row of huge ones
     x[10] = 2.0**-40
     x[11, ::2], x[11, 1::2] = 448.0, -448.0
     x = x.to(dev)
-    got = _snap(_entry(dev), x)
-    assert_reference(got["codes"], got["scales"], x, label="the literal rows")
+    got = _snap(_entry(dev, width=width), x)
+    assert_reference(got["codes"], got["scales"], x, label=f"the literal rows at width {width}")
     codes, scales = got["codes"].cpu(), got["scales"].view(torch.int32).cpu().reshape(-1)
     one = 0x3F800000
     assert int(scales[0]) == FLOOR_BITS and bool((codes[0] == 0x00).all()), "a zero row"
@@ -990,13 +1144,76 @@ def test_rows_whose_bytes_are_stated_as_literals():
     assert int(scales[4]) > FLOOR_BITS and [int(codes[r, 5]) for r in (2, 3, 4)] == [0x7E] * 3, "around the knee"
     assert int(codes[2, 9]) == 0x76, "under the floor scale half the knee is the code of 224"
     want = torch.tensor([c for _, c in _LITERAL_CODES], dtype=U8)
-    assert int(scales[5]) == one and torch.equal(codes[5, 100 : 100 + len(want)], want) and torch.equal(codes[5, WIDTH - len(want) :], want)
-    assert int(scales[6]) == one and int(codes[6, WIDTH - 1]) == 0xFE and torch.equal(codes[6, : len(want) - 2], want[2:]), "a maximum in the last column"
-    assert int(scales[7]) == one and int(codes[7, 0]) == 0x7E and torch.equal(codes[7, WIDTH - len(want) + 2 :], want[2:]), "a maximum in the first column"
+    assert int(scales[5]) == one and torch.equal(codes[5, 100 : 100 + len(want)], want) and torch.equal(codes[5, width - len(want) :], want)
+    assert int(scales[6]) == one and int(codes[6, width - 1]) == 0xFE and torch.equal(codes[6, : len(want) - 2], want[2:]), "a maximum in the last column"
+    assert int(scales[7]) == one and int(codes[7, 0]) == 0x7E and torch.equal(codes[7, width - len(want) + 2 :], want[2:]), "a maximum in the first column"
     assert int(scales[8]) == FLOOR_BITS and int(scales[10]) == FLOOR_BITS and bool((codes[9] == 0x7E).all()), "tiny rows beside a huge row"
     assert int(scales[11]) == one and bool((codes[11, ::2] == 0x7E).all()) and bool((codes[11, 1::2] == 0xFE).all())
 
 
+def _maximum_columns(width):
+    """Where the witness rows of ``width`` hold their maximum -- where its thread plan differs from the widest's.  A block of fewer
+    than 32 warps: one column in every warp, so each warp's slot is once the only holder of the row maximum.  Otherwise both
+    sides of the row's last pass boundary: the last element of the last full pass and the first element a thread owns in the
+    pass behind it."""
+    return _warp_columns(width) if _cfg(width=width).WARPS < 32 else list(boundary_columns(width))
+
+
+def _maximum_witness_cells(width):
+    """``(first row, column of the maximum, first column of the other values, whether the maximum is negative)`` per column of
+    ``_maximum_columns``: three rows each.  The other values of a row lie in its first two vectors, or in its last two when
+    the maximum lies in front of ``boundary_columns(width)`` -- in another warp at the one-pass width, in the other pass at the
+    two-pass width."""
+    boundary = boundary_columns(width)[1]
+    return [(3 * index, column, 0 if column >= boundary else width - 2 * VEC, index % 2 == 1) for index, column in enumerate(_maximum_columns(width))]
+
+
+def _maximum_witness_rows(width):
+    """bf16 ``[3 * columns, width]`` (host): per column of ``_maximum_columns`` three rows of zeros whose ONLY maximum sits there
+    -- the floor's knee ``2**-9``, the next bf16 magnitude above it, and 448 -- beside smaller values elsewhere: half the knee
+    in the first two rows, in the third the literal values below 448 (exact rounding ties, the subnormal codes, signed zeros)."""
+    below = torch.tensor([value for value, _ in _LITERAL_CODES[2:]]).to(BF16)
+    cells = _maximum_witness_cells(width)
+    x = torch.zeros(3 * len(cells), width, dtype=BF16)
+    for row, column, other, negative in cells:
+        sign = 0x8000 if negative else 0
+        x[row, column], x[row + 1, column] = bf16_from_patterns(torch.tensor([KNEE_PATTERN | sign, (KNEE_PATTERN + 1) | sign]))
+        x[row, other] = x[row + 1, other] = 2.0**-10
+        x[row + 2, column] = -448.0 if negative else 448.0
+        x[row + 2, other : other + len(below)] = below
+    return x
+
+
+def _assert_maximum_witnesses(width, codes, scales, label):
+    """The literal bytes of ``_maximum_witness_rows``: the floor scale at the knee and a scale above the floor one magnitude
+    higher, scale 1 under a maximum of 448; the saturated code of the maximum's sign at the maximum; half the knee is the code
+    of 224 in both rows around the knee; under scale 1 the literal codes -- the ties to the even code."""
+    codes, scales = codes.view(U8).cpu(), scales.view(torch.int32).cpu().reshape(-1)
+    want = [code for _, code in _LITERAL_CODES[2:]]
+    for row, column, other, negative in _maximum_witness_cells(width):
+        what = f"{label}: the row maximum in column {column}"
+        assert int(scales[row]) == FLOOR_BITS and int(scales[row + 1]) > FLOOR_BITS and int(scales[row + 2]) == 0x3F800000, f"{what}: the three scales"
+        assert [int(codes[r, column]) for r in (row, row + 1, row + 2)] == [0xFE if negative else 0x7E] * 3, f"{what}: the saturated code at the maximum"
+        assert [int(codes[r, other]) for r in (row, row + 1)] == [0x76] * 2, f"{what}: half the knee is the code of 224 on both sides of the knee"
+        assert codes[row + 2, other : other + len(want)].tolist() == want, f"{what}: the ties and the small codes under scale 1"
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("width", OTHER_WIDTHS)
+def test_row_maximum_in_every_warp_and_beside_the_pass_boundary(width):
+    """The L0 rows of the widths whose sweep over every finite row maximum is L1: a row's ONLY maximum where the width's thread
+    plan differs from the widest's -- at 5120 in each of the 20 warps in turn, at 10240 in the last element of the first pass
+    and in the first element a thread owns in the second.  Three rows per position (``_maximum_witness_rows``): the floor at
+    its knee, the scale one magnitude above it, and scale 1 beside exact rounding ties; the maximum holds the saturated code
+    of its sign.  The bytes are literals, and the whole call is held to the reference."""
+    dev = _device_or_skip()
+    x = _maximum_witness_rows(width)
+    got = _snap(_entry(dev, width=width), x.to(dev))
+    assert_reference(got["codes"], got["scales"], x, label=f"the maximum witnesses at width {width}")
+    _assert_maximum_witnesses(width, got["codes"], got["scales"], f"width {width}")
+
+
+@pytest.mark.L0
 def test_reference_encoder_is_the_format():
     """The reference's own parts, on the host: its E4M3 table is the format's (every code decodes to its table value in torch's
     E4M3 dtype), its encoder inverts the table, sends every exact midpoint to the even code and agrees with torch's own
@@ -1017,34 +1234,37 @@ def test_reference_encoder_is_the_format():
     assert torch.equal(scale, torch.maximum(amax / 448.0, f32(FLOOR_BITS))) and torch.equal(inv, 1.0 / scale)
 
 
-def test_rows_of_a_wider_slab_and_a_repeated_row():
-    """``x`` binds as the rows of a WIDER slab (a row stride that is whole 16-byte vectors): the columns between two rows hold
-    huge values that no row may read.  ``x`` binds as ONE row repeated (stride 0): every row writes that row's bytes.  The
-    outputs bind at the smallest alignment their stores need: ``codes`` at an address that is 8 and not 16 bytes aligned,
-    ``scales`` at one that is 4 and not 8."""
+@pytest.mark.L0
+@pytest.mark.parametrize("width, slab_width", ((WIDTH, WIDTH + 24), (5120, 10240)), ids=("17408-of-17432", "5120-of-10240"))
+def test_rows_of_a_wider_slab_and_a_repeated_row(width, slab_width):
+    """``x`` binds as the rows of a WIDER slab (a row stride that is whole 16-byte vectors) -- three vectors wider, and the first
+    columns of a slab of another served width: the columns between two rows hold huge values that no row may read.  ``x`` binds
+    as ONE row repeated (stride 0): every row writes that row's bytes.  The outputs bind at the smallest alignment their stores
+    need: ``codes`` at an address that is 8 and not 16 bytes aligned, ``scales`` at one that is 4 and not 8."""
     dev = _device_or_skip()
-    k = _entry(dev)
+    k = _entry(dev, width=width)
     rows = 5
-    slab = torch.full((rows, WIDTH + 24), 3.0e38, dtype=BF16)
-    slab[:, :WIDTH] = make_operands(rows, seed=31, kind="structured")
-    x = slab.to(dev)[:, :WIDTH]
-    assert not x.is_contiguous() and x.stride(0) == WIDTH + 24
-    raw_codes = torch.full((rows * WIDTH + 64,), 0xA5, dtype=U8, device=dev)
+    slab = torch.full((rows, slab_width), 3.0e38, dtype=BF16)
+    slab[:, :width] = make_operands(rows, seed=31, kind="structured", width=width)
+    x = slab.to(dev)[:, :width]
+    assert not x.is_contiguous() and x.stride(0) == slab_width
+    raw_codes = torch.full((rows * width + 64,), 0xA5, dtype=U8, device=dev)
     raw_scales = torch.full((4 * rows + 64,), 0xA5, dtype=U8, device=dev)
-    codes = raw_codes[8 : 8 + rows * WIDTH].view(E4M3).reshape(rows, WIDTH)
+    codes = raw_codes[8 : 8 + rows * width].view(E4M3).reshape(rows, width)
     scales = raw_scales[4 : 4 + 4 * rows].view(FP32).reshape(rows, 1)
     assert codes.data_ptr() % 16 == 8 and scales.data_ptr() % 8 == 4
     k(x, codes, scales)
     torch.cuda.synchronize()
-    assert_reference(codes, scales, x, label="the rows of a wider slab")
-    assert bool((raw_codes[:8] == 0xA5).all()) and bool((raw_codes[8 + rows * WIDTH :] == 0xA5).all()), "a code byte outside the operand"
+    assert_reference(codes, scales, x, label=f"the rows of a slab of {slab_width} columns at width {width}")
+    assert bool((raw_codes[:8] == 0xA5).all()) and bool((raw_codes[8 + rows * width :] == 0xA5).all()), "a code byte outside the operand"
     assert bool((raw_scales[:4] == 0xA5).all()) and bool((raw_scales[4 + 4 * rows :] == 0xA5).all()), "a scale byte outside the operand"
-    one = make_operands(1, dev, seed=32)
+    one = make_operands(1, dev, seed=32, width=width)
     alone = _snap(k, one)
-    repeated = _snap(k, one.expand(rows, WIDTH))
+    repeated = _snap(k, one.expand(rows, width))
     _assert_same(repeated, {name: t.expand(rows, -1) for name, t in alone.items()}, "a repeated row")
 
 
+@pytest.mark.L0
 def test_nan_and_infinity_rows_touch_only_their_row():
     """A row that holds a NaN or an infinity leaves its OWN codes and scale unspecified.  Every other row of the call writes the
     bytes it writes without such a neighbour.  What the affected rows hold is one line of the run's "measured" section, never an
@@ -1077,6 +1297,7 @@ def test_nan_and_infinity_rows_touch_only_their_row():
 # ---------------------------------------------------------------------------------------------------------------------------
 # device: ownership, the launch arms, the compile, capture, the warm path
 # ---------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.L0
 def test_output_ownership_per_output():
     """An output the caller passes is returned as given; one it does not pass is the entry's own of that row count -- each slot
     alone.  The entry-owned pair has the call's rows; another row count has another pair; a taller caller-owned output keeps
@@ -1107,16 +1328,19 @@ def test_output_ownership_per_output():
     torch.cuda.synchronize()
 
 
-@pytest.mark.parametrize("rows", (1, 17, MAX_ROWS))
-def test_bit_neutral_arms_write_the_default_bytes(rows):
-    """The wait arm and the release + wait arm write the bytes of the plain arm (an idle stream: the wait returns at once)."""
+@pytest.mark.L0
+@pytest.mark.parametrize("width, rows", [(WIDTH, rows) for rows in (1, 17, MAX_ROWS)] + [(width, rows) for width in OTHER_WIDTHS for rows in (1, MAX_ROWS)])
+def test_bit_neutral_arms_write_the_default_bytes(width, rows):
+    """The wait arm and the release + wait arm write the bytes of the plain arm (an idle stream: the wait returns at once), at
+    every served width."""
     dev = _device_or_skip()
-    x = make_operands(rows, dev, seed=60 + rows, kind="structured")
-    want = _snap(_entry(dev), x)
+    x = make_operands(rows, dev, seed=60 + rows, kind="structured", width=width)
+    want = _snap(_entry(dev, width=width), x)
     for arm, arm_id in zip(LAUNCH_ARMS[1:], LAUNCH_ARM_IDS[1:]):
-        _assert_same(_snap(_entry(dev, arm), x), want, f"{arm_id} rows {rows}")
+        _assert_same(_snap(_entry(dev, arm, width), x), want, f"width {width} {arm_id} rows {rows}")
 
 
+@pytest.mark.L0
 def test_release_overlaps_a_dependent_without_changing_bytes():
     """The release with a dependent on the stream: the step built with ``pdl=True`` (release + wait) followed by launches that
     carry the programmatic-stream-serialization attribute, wait, and copy the step's ``codes`` and ``scales``
@@ -1156,6 +1380,7 @@ def test_release_overlaps_a_dependent_without_changing_bytes():
             graph.reset()  # a test-owned graph is reset before the cell ends, also when it fails
 
 
+@pytest.mark.L0
 def test_wait_holds_every_read_behind_a_predecessor_that_released_early():
     """The POSITION of the dependent-launch wait, on a device.  The stream predecessor is a launch that releases its dependents
     as its FIRST statement and only then writes ``x`` (``pdl_dependent_copy.EarlyReleaseWriter``: one thread block walks the
@@ -1260,6 +1485,7 @@ def test_wait_holds_every_read_behind_a_predecessor_that_released_early():
     assert not differing, f"behind the early-releasing writer {len(differing)} of {compared} launches differ from the plain step:\n" + "\n".join(differing)
 
 
+@pytest.mark.L0
 def test_release_reaches_a_dependent_while_the_predecessor_still_runs():
     """``pdl=True`` is a fact of the LAUNCH as well as of the kernel: the launch carries the programmatic-stream-serialization
     attribute, so the step starts when its stream predecessor releases, and the step's own release -- its first statement -- lets
@@ -1337,6 +1563,7 @@ def test_release_reaches_a_dependent_while_the_predecessor_still_runs():
     assert sum(through) > 0, f"the step's release never reached its dependent while the predecessor ran ({text})"
 
 
+@pytest.mark.L0
 def test_one_compile_serves_every_row_count_and_binds_no_operand(monkeypatch):
     """``compile()`` needs no operand and allocates no output; behind it every row count, every row stride and every output is a
     launch of the ONE compiled kernel (a second trace-compile would raise here)."""
@@ -1361,6 +1588,7 @@ def test_one_compile_serves_every_row_count_and_binds_no_operand(monkeypatch):
     assert len(k.compiled) == 1 and len(k.kernel_symbols_for(1)) == 1
 
 
+@pytest.mark.L0
 def test_compile_declines_a_dsl_below_the_floor_before_the_kernel_is_built(monkeypatch):
     dev = _device_or_skip()
     from cudnn.frost import buffers
@@ -1374,6 +1602,7 @@ def test_compile_declines_a_dsl_below_the_floor_before_the_kernel_is_built(monke
     assert not k.compiled and not k.buffers
 
 
+@pytest.mark.L0
 def test_graph_capture_replays_bitwise_with_eager():
     """Several launches captured into one CUDA graph after ``compile(rows)``: the replay is bitwise the eager run, and after the
     operands change IN PLACE the replay is bitwise a fresh eager run on the new values (every operand is a launch argument: the
@@ -1417,6 +1646,7 @@ def test_graph_capture_replays_bitwise_with_eager():
         graph.reset()
 
 
+@pytest.mark.L0
 def test_warm_call_allocates_nothing_and_never_synchronizes():
     """The warm path: with caller-owned outputs and with entry-owned outputs of a row count that was already called, three calls
     allocate no device memory, and a call under ``set_sync_debug_mode('error')`` raises nothing (no device read reaches the
@@ -1487,6 +1717,7 @@ def _park_the_pairs_allocation(dev, k, rows, fill, allocate=None):
     return marker
 
 
+@pytest.mark.L0
 @pytest.mark.usefixtures("settled_records")
 @pytest.mark.parametrize("outputs_reach_the_call", ("by default", "the pair passed back", "the codes passed back"))
 @pytest.mark.parametrize("fill", ("the fill torch adds under deterministic algorithms", "a previous owner's fill of a recycled block"))
@@ -1511,6 +1742,7 @@ def test_warm_launch_waits_for_what_the_allocating_stream_still_owes_the_entry_o
     _assert_same(dict(codes=codes, scales=scales), want, f"the entry-owned pair behind {fill}, {outputs_reach_the_call}")
 
 
+@pytest.mark.L0
 @pytest.mark.usefixtures("settled_records")
 def test_pair_allocated_by_compile_is_ordered_like_one_allocated_by_outputs():
     """The entry's OTHER allocating route: ``compile(rows)`` on the parked side stream (under deterministic algorithms), then a
@@ -1527,6 +1759,7 @@ def test_pair_allocated_by_compile_is_ordered_like_one_allocated_by_outputs():
     _assert_same(dict(codes=codes, scales=scales), want, "the pair allocated by compile on another stream")
 
 
+@pytest.mark.L0
 @pytest.mark.usefixtures("settled_records")
 def test_warm_call_does_nothing_for_an_allocation_whose_stream_work_is_complete(monkeypatch):
     """A record is dropped by the first call that sees its event complete -- one with caller-owned outputs too -- and then the
@@ -1566,6 +1799,7 @@ def test_warm_call_does_nothing_for_an_allocation_whose_stream_work_is_complete(
     _assert_same(mine, want, "the warm calls' caller-owned bytes")
 
 
+@pytest.mark.L0
 def test_warm_entry_rejects_a_bad_binding_before_the_compiled_kernel_is_looked_up():
     dev = _device_or_skip()
     k = make_entry(dev)
@@ -1589,6 +1823,7 @@ def test_warm_entry_rejects_a_bad_binding_before_the_compiled_kernel_is_looked_u
     _assert_same(_snap(k, x), want, "the entry after the declines")
 
 
+@pytest.mark.L0
 def test_entry_on_another_device_launches_there_and_keeps_the_callers_device_current():
     """The device is implicit state exactly like the stream: an entry built for a device that is NOT the caller's current one
     compiles and launches there, returns that device's bytes, and leaves the caller's current device as it was."""
@@ -1608,17 +1843,23 @@ def test_entry_on_another_device_launches_there_and_keeps_the_callers_device_cur
     assert_reference(codes, scales, x, label="an entry on a non-current device")
 
 
-@pytest.mark.parametrize("arm, arm_id", list(zip(LAUNCH_ARMS, LAUNCH_ARM_IDS)), ids=LAUNCH_ARM_IDS)
-@pytest.mark.parametrize("rows", (1, 6, 300))
-def test_launch_facts_equal_the_profilers_record_of_a_launch(rows, arm, arm_id):
+#: ``(width, rows, launch arm, its id)`` of the profiled launches: every arm at three row counts at ``WIDTH``; at the other
+#: widths one launch each, in the arm that holds both control instructions
+_PROFILED_CELLS = [(WIDTH, rows, arm, arm_id) for rows in (1, 6, 300) for arm, arm_id in zip(LAUNCH_ARMS, LAUNCH_ARM_IDS)]
+_PROFILED_CELLS += [(width, 6, LAUNCH_ARMS[-1], LAUNCH_ARM_IDS[-1]) for width in OTHER_WIDTHS]
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("width, rows, arm, arm_id", _PROFILED_CELLS, ids=[f"{width}-rows{rows}-{arm_id}" for width, rows, _, arm_id in _PROFILED_CELLS])
+def test_launch_facts_equal_the_profilers_record_of_a_launch(width, rows, arm, arm_id):
     """One call is ONE kernel launch whose profiler record equals the entry's launch facts: the kernel's name is the entry's
     symbol of the compiled form -- which carries the form's text directly behind the kernel's name -- and grid, block and shared
-    memory are the launch shape.  Before the first compile the entry names no symbol."""
+    memory are the launch shape (the width's plan).  Before the first compile the entry names no symbol."""
     dev = _device_or_skip()
-    k = make_entry(dev, arm)
+    k = make_entry(dev, arm, width)
     assert k.kernel_symbols_for(rows) == (), "nothing is compiled yet"
-    x = make_operands(rows, dev, seed=95)
-    outs = _outs(rows, dev)
+    x = make_operands(rows, dev, seed=95, width=width)
+    outs = _outs(rows, dev, width=width)
     record = assert_facts_equal_the_launch(k, lambda: k(x, **outs), rows)
     head = SYMBOL + str(k.cfg)
     assert record.name.startswith(head + "_") and len(head) <= 100, record.name
@@ -1626,12 +1867,14 @@ def test_launch_facts_equal_the_profilers_record_of_a_launch(rows, arm, arm_id):
     assert k.form_for(rows) == asdict(k.cfg)
 
 
+@pytest.mark.L0
 def test_thread_blocks_per_sm_bound_holds_on_this_part():
-    """``CTAS_PER_SM`` bounds the thread blocks of the entry's form that one SM holds on every served part: this part's thread
-    limit fits at least one and never more than the bound.  A part whose SM holds fewer threads holds fewer blocks, and the
-    compiled kernel's registers can bind before either."""
+    """``CTAS_PER_SM`` bounds the thread blocks of the entry's form that one SM holds on every served part, at every served
+    width (three blocks of 640 threads, two of 1024): this part's thread limit fits at least one and never more than the bound.
+    A part whose SM holds fewer threads holds fewer blocks, and the compiled kernel's registers can bind before either."""
     dev = _device_or_skip()
-    cfg = _cfg()
     limit = torch.cuda.get_device_properties(dev).max_threads_per_multi_processor
-    fit = limit // cfg.THREADS
-    assert 1 <= fit <= cfg.CTAS_PER_SM, f"{fit} thread blocks of {cfg.THREADS} threads fit this part's {limit} threads per SM; the bound is {cfg.CTAS_PER_SM}"
+    for width in SERVED_WIDTHS:
+        cfg = _cfg(width=width)
+        fit = limit // cfg.THREADS
+        assert 1 <= fit <= cfg.CTAS_PER_SM, f"{fit} blocks of {cfg.THREADS} threads fit this part's {limit} threads per SM; the bound is {cfg.CTAS_PER_SM}"
