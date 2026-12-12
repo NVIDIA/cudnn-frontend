@@ -2770,6 +2770,22 @@ def test_fp8_kv_token_head_scales_ragged_kv_bound_stride_refused():
 
 
 @pytest.mark.L0
+@pytest.mark.skipif(128 not in LOW_BIT_EXT_DIMS or not THD_Q, reason="ragged K/V with per-key scales is served on SM100 / SM103")
+def test_fp8_kv_token_head_scales_ragged_kv_singleton_axis_pitch_refused():
+    """A (B, H, 1, D) K view whose token stride is twice the declared one is refused at execute: its sequence axis is
+    one, but the binder still addresses several rows of the buffer by that stride, and the scales by the declared one."""
+    reqs = _th_problem(128)
+    run = _thd(reqs, _full(reqs), 128, torch.bfloat16)
+    k = next(n for n, t in run.vp.items() if t.dtype == torch.float8_e4m3fn)
+    store, b = run.vp[k], len(reqs)
+    assert b >= 3 and store.shape[0] >= b
+    t = store.shape[1] * store.shape[2]
+    run.vp[k] = store.as_strided((b, store.shape[1], 1, store.shape[2]), (t, store.shape[2], 2 * t, 1))
+    with pytest.raises(ValueError, match="token stride"):
+        run.launch()
+
+
+@pytest.mark.L0
 @pytest.mark.skipif(128 not in TH_KV_DIMS, reason="the class takes FP8 K/V on SM90 / SM100 / SM103")
 def test_fp8_kv_unit_token_head_scales_keep_the_bits():
     """Per-key scales of 1 store, plan for plan, the bits of the same FP8 graph without scales (both multiplies are

@@ -758,19 +758,21 @@ class KvBlockScales:
     @classmethod
     def _bound_tokens(cls, native, i: int, n_elems: int, declared_ts: int, name: str) -> int:
         """K / V tokens as the native THD binder counts them, on the bound buffer's (T, H, D) / (B-or-1, H, S, D)
-        geometry; its token stride must be the declared one."""
+        geometry. Past one token its token stride must be the declared one: the binder addresses the buffer's rows by
+        the bound stride (whatever the shape, e.g. (B, H, 1, D)), the scales by the declared one."""
         shape, st = [int(v) for v in native.shape(i)], [int(v) for v in native.stride(i)]
         if 0 in shape:
             return 0
         if len(shape) not in (3, 4):
             raise ValueError(f"cudnn.sdpa: ragged {name}'s K / V must be (T, H, D) or (B, H, S, D)")
         ts, hs, h, d = (st[2], st[1], shape[1], shape[3]) if len(shape) == 4 else (st[0], st[1], shape[1], shape[2])
-        if ts != declared_ts and shape[0 if len(shape) == 3 else 2] > 1:
-            raise ValueError(f"cudnn.sdpa: ragged {name}'s K / V bind at token stride {ts}; the graph declares {declared_ts}")
         row = (h - 1) * hs + d
         if hs < d or ts < row:
             raise ValueError(f"cudnn.sdpa: ragged {name}'s K / V token stride must cover its heads")
-        return cls._tokens(n_elems, ts, row)
+        tokens = cls._tokens(n_elems, ts, row)
+        if ts != declared_ts and tokens > 1:
+            raise ValueError(f"cudnn.sdpa: ragged {name}'s K / V bind at token stride {ts}; the graph declares {declared_ts}")
+        return tokens
 
     def read(self, pack) -> tuple:
         out = []
