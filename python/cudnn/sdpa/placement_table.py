@@ -591,6 +591,8 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
     # every twin passes, 278 changed verdicts at 0.130-0.153 of cc 10.3's default, worst 0.456.
     # sm100_d576_paged_v2_20261117 after its own check (B300 SXM6 AC 1100 W, cuDNN 9.24.0.43, FE 680f1ace7; all 264 of its B200 cells):
     # every twin passes, 261 changed verdicts at 0.225-0.230 of cc 10.3's default, worst 1.088.
+    # s21p_thd_gqa_20261211 after its own check (B300 SXM6 1100 W, cuDNN 9.24.0.43 and 9.30.0.26; its 96-cell holdout, scored once):
+    # 5 changed verdicts per backend at 0.744-0.841 of cc 10.3's default, worst 0.890.
     (10, 3): (
         (10, 0),
         frozenset(
@@ -605,6 +607,7 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
                 "sm100_paged_d64_d256_prefill_20261111",
                 "sm100_d576_prefill_20261117",
                 "sm100_d576_paged_v2_20261117",
+                "s21p_thd_gqa_20261211",
             }
         ),
     ),
@@ -1920,6 +1923,12 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", True): Entry(
         "le", 7.377, "sm80_dense_d128_split_key_v2_20261122", "tiles"
     ),
+    # study s21p_thd_gqa_20261211 (B200 1000 W and B300 SXM6 1100 W, cuDNN 9.24.0.43 and 9.30.0.26): nonpaged THD mask-free GQA, up to
+    # about one wave of packed tiles
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd", "none", False, "gqa", False): Entry(
+        "le", 7.161, "s21p_thd_gqa_20261211", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd", "none", False, "gqa", True): Entry("le", 7.161, "s21p_thd_gqa_20261211", "tiles"),
     # study dense_d128_split_key_bw_20261123: the same split class on B200 and Rubin (`_sm100_dense_split`). B200 is fit on
     # sm100_d128_dense_prefill_cc100_20261121's cells (cuDNN 9.24.0.43), Rubin on the sm107_dense_d128_longkv cells; FROST leads below a
     # cost / tile ceiling on B200 and across Rubin's whole-pack split class. Graphs the row does not split keep the hand rules.
