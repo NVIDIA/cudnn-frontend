@@ -70,7 +70,7 @@ class SparseAttentionBackward(APIBase):
     ):
         """Capture the sample tensor contract and execution policy.
 
-        On SM100-family D512 and D576 plans, ``sample_dkv`` may select
+        On SM90 and SM100-family D512 and D576 plans, ``sample_dkv`` may select
         an FP32 output. Omitting it selects the KV dtype.
 
         ``q_cluster_mode='adaptive_pair'`` opts H16/H32 Dqk576 into the
@@ -376,11 +376,7 @@ class SparseAttentionBackward(APIBase):
         if major == 10:
             mode_error = _iface_sm100.deterministic_dkv_mode_error(self._dkv_mode, self.deterministic, self._backend)
             self._value_error_if(mode_error is not None, mode_error)
-        if self._dkv_dtype != self.kv_desc.dtype:
-            self._value_error_if(
-                major != 10 or self._dkv_dtype != torch.float32,
-                "FP32 dkv output requires SM100-family D512 or D576; otherwise dkv must match the KV dtype",
-            )
+        self._value_error_if(self._dkv_dtype not in (self.kv_desc.dtype, torch.float32), "dkv must match the KV dtype or be FP32")
         if self.deterministic and self._backend == "generic_m64":
             # Resolve the shape-dependent policy during support checking so a
             # relay-only DSL requirement fails before compilation. Ordinary
@@ -690,7 +686,7 @@ class SparseAttentionBackward(APIBase):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Dispatch one validated execution to the active GPU architecture.
 
-        On SM100-family D512 and D576 plans, ``dkv`` must match the dtype selected by
+        On SM90 and SM100-family D512 and D576 plans, ``dkv`` must match the dtype selected by
         ``sample_dkv`` (the KV dtype by default).
 
         Every backend requires ``dq``, ``dkv``, ``d_sink`` and (when
@@ -721,8 +717,8 @@ class SparseAttentionBackward(APIBase):
             if self._compiled_kernel is None:
                 raise RuntimeError("call compile() before execute()")
             self._validate_compiled_inputs(q, kv, out, dout, lse, attn_sink, topk_idxs, topk_length)
-            if dkv.dtype != self._dkv_dtype:
-                raise ValueError(f"dkv dtype must match the compiled plan: expected {self._dkv_dtype}, got {dkv.dtype}")
+        if dkv.dtype != self._dkv_dtype:
+            raise ValueError(f"dkv dtype must match the compiled plan: expected {self._dkv_dtype}, got {dkv.dtype}")
         if self._backend in _iface_d576.BACKENDS:
             return _iface_d576._execute_d576_2cta(
                 self._compiled_kernel,
@@ -844,7 +840,7 @@ def sparse_attention_backward_wrapper(
 ) -> TupleDict:
     """High-level wrapper. Returns ``{'dq', 'dkv', 'd_sink'}``.
 
-    On SM100-family D512 and D576 plans, pass an FP32 ``dkv`` buffer
+    On SM90 and SM100-family D512 and D576 plans, pass an FP32 ``dkv`` buffer
     shaped like KV to retain the FP32 accumulator at writeback. With no buffer
     the result has the KV dtype.
 

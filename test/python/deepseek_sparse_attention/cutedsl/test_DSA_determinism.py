@@ -3,6 +3,8 @@
 
 """Bitwise replay and batch invariance through the public DSA training APIs."""
 
+import itertools
+
 import pytest
 import torch
 
@@ -29,7 +31,7 @@ def layout_cases():
     ]
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def supported_runtime():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
         pytest.skip("DSA determinism suite requires SM100, SM103 or SM107")
@@ -85,7 +87,7 @@ def pack(samples, gradient_target=None):
     return {**{name: torch.cat(values) for name, values in parts.items()}, "attn_sink": samples[0]["attn_sink"]}
 
 
-def run(inputs, backward, indexer_topk=0, *, dkv_mode="records", workspace_fill=None):
+def run(inputs, backward, indexer_topk=0, *, dkv_mode="records", workspace_fill=None, fp32_dkv=False):
     """Run the public wrappers; ``workspace_fill`` passes a caller workspace filled with that byte.
 
     Inputs that carry ``out`` and ``lse`` (H128 D576, which the public forward does not support) run the
@@ -116,11 +118,15 @@ def run(inputs, backward, indexer_topk=0, *, dkv_mode="records", workspace_fill=
         out, lse = output["out"], output["lse"]
     if backward:
         workspace = None
+        dkv = torch.full_like(local["kv"], float("nan"), dtype=torch.float32) if fp32_dkv else None
         if workspace_fill is not None:
-            size = backward_plan(local, out, dout, lse, dkv_mode).scratch_workspace_bytes()
+            plan = backward_plan(local, out, dout, lse, dkv_mode, dkv)
+            if fp32_dkv:
+                assert plan._deterministic_dkv_route() == dkv_mode
+            size = plan.scratch_workspace_bytes()
             workspace = torch.full((size,), workspace_fill, dtype=torch.uint8, device=out.device)
         grads = DSA.sparse_attention_backward_wrapper(
-            **local, out=out, dout=dout, lse=lse, deterministic=True, deterministic_dkv_mode=dkv_mode, workspace=workspace
+            **local, out=out, dout=dout, lse=lse, deterministic=True, deterministic_dkv_mode=dkv_mode, workspace=workspace, dkv=dkv
         )
         assert tuple(grads.keys()) == ("dq", "dkv", "d_sink")
         result.update(zip(grads.keys(), grads))
@@ -128,11 +134,12 @@ def run(inputs, backward, indexer_topk=0, *, dkv_mode="records", workspace_fill=
     return snapshot(result, allowed_inf=ALLOWED_INF)
 
 
-def backward_plan(local, out, dout, lse, dkv_mode):
+def backward_plan(local, out, dout, lse, dkv_mode, dkv=None):
     """Return the support-checked deterministic backward plan of these tensors (not compiled)."""
     plan = DSA.SparseAttentionBackward(
         sample_q=local["q"],
         sample_kv=local["kv"],
+        sample_dkv=dkv,
         sample_out=out,
         sample_dout=dout,
         sample_lse=lse,
@@ -320,6 +327,7 @@ def dkv_route(inputs, dkv_mode):
     return f"{backend}/{layout}"
 
 
+@pytest.mark.usefixtures("supported_runtime")
 class TestDSA:
     @pytest.mark.parametrize("backward,dtype,heads,dim,topk", layout_cases())
     def test_replay(self, backward, dtype, heads, dim, topk):
@@ -371,6 +379,53 @@ class TestDSA:
         assert_golden(f"dsa-{'bprop' if backward else 'fprop'}", inputs, actual, allowed_inf=ALLOWED_INF)
 
 
+@pytest.mark.parametrize("mode", ["records", "shards"])
+@pytest.mark.parametrize("dtype,dim", [(torch.bfloat16, 512), (torch.float16, 576)], ids=["bf16-d512", "fp16-d576"])
+class TestSM90FP32DKV:
+    """Exercise both Hopper reductions with the public forward and FP32 backward output."""
+
+    @pytest.fixture(autouse=True)
+    def sm90_runtime(self):
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+            pytest.skip("SM90 GPU required")
+        from cudnn.deepseek_sparse_attention.sparse_attention_backward._sm90_relay import sm90_deterministic_relay_requirement_error
+        from cudnn.deepseek_sparse_attention.sparse_attention_forward._support_sm90 import sm90_dsa_cutedsl_requirement_error
+
+        reason = sm90_dsa_cutedsl_requirement_error() or sm90_deterministic_relay_requirement_error()
+        if reason:
+            pytest.skip(reason)
+
+    def test_replay_and_packing(self, mode, dtype, dim):
+        samples = sequences((129, 3), dim=dim, dtype=dtype, selection="ragged")
+        inputs = pack(samples)
+        fills = itertools.cycle((0xA5, 0x00, 0xFF))
+        actual = assert_replays(lambda: run(inputs, True, dkv_mode=mode, fp32_dkv=True, workspace_fill=next(fills)), allowed_inf=ALLOWED_INF)
+        assert actual["dkv"].dtype == torch.float32
+        check_reference(inputs, actual, True)
+
+        def target(batch, position=0, fp32=True):
+            result = run(pack(batch, gradient_target=position), True, dkv_mode=mode, fp32_dkv=fp32)
+            return piece(result, batch, position)
+
+        expected = target(samples)
+        neighbor = sequences((129, 3), dim=dim, dtype=dtype, selection="ragged", seed=812)[1]
+        for batch in (samples[:1], [samples[0], neighbor], [samples[0]] * 2):
+            assert_bitwise(target(batch), expected, "fixed target position")
+
+        # Shifting the target changes both the dKV plane assignment and the dSink lane reduction.
+        moved = target(samples[::-1], 1)
+        assert_bitwise({k: moved[k] for k in BATCH_INVARIANT_RESULTS}, {k: expected[k] for k in BATCH_INVARIANT_RESULTS}, "reordered target")
+        narrow = target(samples[::-1], 1, fp32=False)
+        assert_bitwise({**moved, "dkv": moved["dkv"].to(dtype)}, narrow, "same layout, rounded dKV")
+
+    def test_golden(self, mode, dtype, dim):
+        inputs = pack(sequences((9, 2), dim=dim, dtype=dtype, topk=64))
+        actual = assert_replays(lambda: run(inputs, True, dkv_mode=mode, fp32_dkv=True), repeats=3, allowed_inf=ALLOWED_INF)
+        check_reference(inputs, actual, True)
+        assert_golden(f"dsa-sm90-fp32-dkv-{mode}-d{dim}", inputs, actual, allowed_inf=ALLOWED_INF)
+
+
+@pytest.mark.usefixtures("supported_runtime")
 class TestDSADeterministicDKV:
     """Deterministic dKV storage of SM100/SM103 backward plans (``deterministic_dkv_mode``).
 

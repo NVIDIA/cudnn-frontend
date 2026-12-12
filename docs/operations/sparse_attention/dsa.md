@@ -872,13 +872,17 @@ result = DSA.sparse_attention_backward_wrapper(
 dq, dkv, d_sink = result["dq"], result["dkv"], result["d_sink"]
 ```
 
-For D512 and D576 inputs on SM100-family GPUs, pass
+For D512 and D576 inputs on SM90 and SM100-family GPUs, pass
 `dkv=torch.empty_like(kv, dtype=torch.float32)` to write the accumulated
 gradient directly in FP32 across the supported head counts and Top-K widths.
 Omitting `dkv` returns the KV dtype (BF16 for BF16 inputs). For prepared execution,
 pass the FP32 buffer as `sample_dkv` at construction and bind an FP32 output
-with the same shape as KV on each execution. The dedicated H96/H128 D576
-two-CTA plans require 16-byte-aligned dKV buffers for both output dtypes.
+with the same shape as KV on each execution. On SM90, ordinary backward and
+both deterministic modes (`records` and `shards`) use the same FP32 scratch
+as the default output. The final kernel restores column order and writes
+FP32 without rounding through the input dtype. Warm each output dtype once
+before CUDA Graph capture. The dedicated SM100-family H96/H128 D576 two-CTA
+plans require 16-byte-aligned dKV buffers for both output dtypes.
 
 ### 3. Indexer Forward (score-only)
 

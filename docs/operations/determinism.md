@@ -167,6 +167,7 @@ arbitrary user callbacks.
 | `DSA.sparse_attention_forward_wrapper` | fprop | FP16, BF16 | Unverified | Supported | Supported |
 | `DSA.sparse_attention_backward_wrapper` | bprop | FP16 | Unverified | Replay only | Supported |
 | `DSA.sparse_attention_backward_wrapper` | bprop | BF16 | Unverified | Replay only | Replay only |
+| `DSA.sparse_attention_backward_wrapper` | bprop | FP16/BF16 inputs, FP32 dKV | Replay only | SM100: Replay only; SM103: Unverified | Unverified |
 | `DSA.indexer_forward_wrapper` | fprop | BF16 Q/K; BF16 or FP32 weights | Unverified | Supported | Supported |
 | `DSA.indexer_forward_wrapper` | fprop | MXFP8 E4M3 Q/K; E8M0 scales; BF16 weights | Unsupported | Supported | Supported |
 | `DSA.indexer_forward_wrapper` | fprop | NVFP4 packed E2M1 Q/K; E4M3 scales; BF16 weights | Unsupported | Supported | Supported |
@@ -1027,8 +1028,11 @@ for replay, batch-invariance, and stress-test results.
   additional ordered power-of-two phases. Cross-wave dKV remains batch
   dependent, so the SM90 BF16 status stays **Replay only**.
   Duplicate active indices within one query remain outside the SM90
-  deterministic contract. FP16 and other SM90 head-count/dimension combinations
-  are unverified for this new records path.
+  deterministic contract.
+  For FP32 dKV on SM90, both `records` and `shards` repeat for a fixed layout
+  (H64 BF16 D512 and FP16 D576). Moving a sequence can change which planes
+  receive its dKV contributions and which lanes reduce its shared dSink.
+  The FP32 output preserves the accumulation order of the selected mode.
 - On SM100/SM103, `deterministic_dkv_mode` selects the sparse attention
   backward dKV storage: `'records'` (default; conflict-rank storage where it
   fits the shard, relay or private-plane layout, that layout elsewhere),

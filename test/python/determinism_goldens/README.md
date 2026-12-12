@@ -3075,6 +3075,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `TestQSAIndexedQueriesBehindKeys` | `qsa_indexed_forward`, `qsa_indexed_backward` with K/V longer than Q | output, FP32 output, LSE | dQ, dK, dV |
 | CSA compressor focused cases | `CSA.csa_compressor_forward_wrapper`, `CSA.csa_compressor_backward_wrapper` | BF16 pooled output, including exact-zero capacity rows | BF16 dKV/dScore, FP32 dAPE |
 | `TestDSA` | `sparse_attention_forward_wrapper`, `sparse_attention_backward_wrapper` | output, max logits, LSE, optional indexer LSE | dQ, dKV, dSink |
+| `TestSM90FP32DKV` | `sparse_attention_backward_wrapper` with FP32 dKV (`records` and `shards` on SM90) | output, max logits, LSE | dQ, FP32 dKV, dSink |
 | `TestDSADeterministicDKV` | `sparse_attention_backward_wrapper` dKV layouts (`deterministic_dkv_mode`, SM100/SM103) | output, max logits, LSE (H128 D576: reference inputs) | dQ, dKV, dSink |
 | `TestDSAIndexerForward` | `indexer_forward_wrapper` | dense scores | — |
 | `TestDSAIndexerBackward` | `indexer_backward_wrapper`, `dense_indexer_backward_wrapper` | — | dIndexerQ, dWeights, dIndexerK, mutated score buffers |
@@ -7719,10 +7720,10 @@ out_fp32, LSE and deterministic dQ/dK/dV bytes before and after the change. On `
 fail, because K/V longer than Q is rejected, and so do the new K/V row checks of `test_indexed_contract_rejection`.
 SM100 is unverified. SM107 rejects K/V longer than Q.
 
-### DSA: 101 cases
+### DSA: 109 cases
 
 The suite lives in `deepseek_sparse_attention/cutedsl/test_DSA_determinism.py`:
-56 `TestDSA` cases and 45 `TestDSADeterministicDKV` cases.
+56 `TestDSA` cases, 8 `TestSM90FP32DKV` cases and 45 `TestDSADeterministicDKV` cases.
 Each `TestDSA` case checks all returned forward tensors. Backward uses deterministic
 execution and checks dQ, the shared K/V latent gradient dKV, and dSink.
 The three `(heads, QK dimension, Top-K)` layouts are `(64,512,64)`,
@@ -7753,6 +7754,39 @@ other sequences receive zero dO. The complete dSink vector is then comparable
 to the target alone. Replay/reference cases also cover nonzero dO for every
 sequence. Empty-row sentinels retain their actual float dtype and raw bits;
 NaNs and non-finite outputs/gradients still fail.
+
+### SM90 D512 and D576 FP32 dKV writeback
+
+On NVIDIA L20X (SM90, 132 SMs), revision `a6a16d063` plus this change used
+PyTorch 2.12.1+cu130, CUDA 13.0, driver API 13000, cuDNN 92000, CuTe DSL
+4.8.0 (CUDA 13.4 compiler) and TVM FFI 0.1.11. From `test/python`, run
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 NVIDIA_TF32_OVERRIDE=0
+export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
+python -m pytest -m L0 -q deepseek_sparse_attention/cutedsl/test_DSA_determinism.py -k TestSM90FP32DKV
+python -m pytest -m L0 -q deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py \
+  -k 'fp32_dkv_writeback or fp32_dkv_full_tiles or fp32_dkv_captured_plan'
+```
+
+**8 passed** in `TestSM90FP32DKV`. Both `records` and `shards` replayed
+bitwise eight times with varying workspace contents at H64, Top-K 64,
+BF16 D512 and FP16 D576. The four new goldens (runtime `70c200b13182bbc2`,
+query lengths 9 and 2) preserve FP32 bits lost on narrow writeback. Each
+passed forward and autograd reference checks and a fresh-process hash check.
+For each input, only the dKV hashes differ between modes.
+
+For ragged queries of lengths 129 and 3, the target at position zero matched
+alone, duplicated and with a different neighbor. Moving it behind the other
+sequence preserved forward results and dQ. dKV and dSink can change with
+position, as observed on the base revision with narrow output. For the same
+reordered batch, rounding FP32 dKV to the KV dtype matched default writeback
+bitwise and all other outputs were identical.
+
+**36 passed, 4 skipped** in the writeback, full-tile and graph cases.
+The skips require SM100/SM103 adaptive pairing or chain relay. SM90 plans
+warm up once before capture. The two head contributions in the writeback
+test sum to an exact midpoint that would be lost on a narrow store.
 
 ### SM100 D512 and D576 FP32 dKV writeback
 

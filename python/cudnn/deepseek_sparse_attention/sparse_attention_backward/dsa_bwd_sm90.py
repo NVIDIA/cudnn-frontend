@@ -3052,19 +3052,11 @@ class FlashAttentionDSABackwardSm90:
 
 
 class _FlashAttentionDSABackwardPostprocessSm90:
-    """Postprocess kernel: fake-col f32 dKVAccum -> real-col bf16 dKV.
+    """Reduce the FP32 dKV planes and restore the public column order.
 
-    The backward kernel accumulates dKV gradients via scatter atomicAdd into
-    a flat f32 buffer with an interleaved "fake column" layout dictated by the
-    SM90 GMMA MN-major accumulator fragment ordering.
-
-    This kernel reads the accumulator, applies the inverse permutation, converts
-    f32 -> bf16, transposes axes (batch, nkv, seqlen_k) -> (batch, seqlen_k, nkv),
-    and writes the final dKV output.
-
-    Pipeline per CTA (tile_n rows x hdim_chunk cols):
-      Phase 1: gmem f32 (fake-col) -> cvt f32->bf16 -> smem (real-col)
-      Phase 2: smem (real-col, row-major) -> coalesced gmem bf16 write
+    The SM90 GMMA fragment layout interleaves columns in each plane. The
+    reduction stays in FP32 until the unpermuted values enter shared memory
+    in the requested output dtype (FP16, BF16 or FP32).
 
     Fake-col interleaving within each 16-element N-tile group:
       fake_col = nt*16 + rank*4 + k       (nt: N-tile idx, rank: 0-3, k: 0-3)
@@ -3174,12 +3166,7 @@ class _FlashAttentionDSABackwardPostprocessSm90:
         seqlen_k: cutlass.Int32,
         batch_idx: cutlass.Int32,
     ):
-        """Phase 1: gmem f32 (fake-col) -> cvt f32->bf16 -> smem (real-col).
-
-        128 threads each handle one fake_col (= tidx) across all tile_n rows.
-        Adjacent threads read adjacent fake-col positions -> coalesced gmem reads
-        (128 threads x 4 bytes = 512 bytes = 4 cache lines per row).
-        """
+        """Each thread reduces one interleaved column and stores it in logical order."""
         fake_col = tidx
 
         # fake_col = nt*16 + rank*4 + k
@@ -3210,12 +3197,7 @@ class _FlashAttentionDSABackwardPostprocessSm90:
         chunk_k: cutlass.Int32,
         seqlen_k: cutlass.Int32,
     ):
-        """Phase 2: smem (real-col, row-major) -> coalesced gmem bf16 write.
-
-        Strided indexing (tidx + i * num_threads) ensures consecutive threads
-        write to consecutive columns within the same row -> coalesced gmem writes
-        (128 threads x 2 bytes = 256 bytes = 2 cache lines per row).
-        """
+        """Write adjacent columns of each row to the caller's dKV buffer."""
         ELEMS_PER_THR = const_expr(self.tile_n * self.hdim_chunk // self.num_threads)
 
         for i in cutlass.range(ELEMS_PER_THR, unroll_full=True):

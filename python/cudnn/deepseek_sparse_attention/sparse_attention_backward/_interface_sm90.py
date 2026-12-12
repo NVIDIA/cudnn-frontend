@@ -166,7 +166,7 @@ def flash_attn_bwd_sm90(
             Entries outside `[0, S_kv)` are ignored in both compact and
             non-compact modes.
         dq: preallocated (total_S_q, nheads, headdim), same dtype as q
-        dkv: preallocated (total_S_kv, headdim), same dtype as kv
+        dkv: preallocated (total_S_kv, headdim), same dtype as kv or FP32
         d_sink: preallocated (nheads,) float32
         workspace: uint8 CUDA scratch of at least
             ``flash_attn_bwd_sm90_workspace_size`` bytes
@@ -228,8 +228,9 @@ def flash_attn_bwd_sm90(
     for name, tensor, reference in (("dq", dq, q), ("dkv", dkv, kv), ("d_sink", d_sink, attn_sink)):
         if not isinstance(tensor, torch.Tensor):
             raise ValueError(f"{name} must be preallocated; use sparse_attention_backward_wrapper for automatic output allocation")
-        if tuple(tensor.shape) != tuple(reference.shape) or tensor.dtype != reference.dtype or tensor.device != reference.device:
-            raise ValueError(f"{name} must have shape {tuple(reference.shape)}, dtype {reference.dtype}, and device {reference.device}")
+        allowed_dtypes = (kv.dtype, torch.float32) if name == "dkv" else (reference.dtype,)
+        if tuple(tensor.shape) != tuple(reference.shape) or tensor.dtype not in allowed_dtypes or tensor.device != reference.device:
+            raise ValueError(f"{name} must have shape {tuple(reference.shape)}, dtype in {allowed_dtypes}, and device {reference.device}")
         if not tensor.is_contiguous():
             raise ValueError(f"{name} must be contiguous; got strides {tuple(tensor.stride())}")
 
@@ -558,13 +559,14 @@ def flash_attn_bwd_sm90(
             current_stream,
         )
 
-    # --- postprocess: fake-col f32 dKVAccum -> real-col bf16 dKV ---
+    # Only the final inverse permutation and store depend on the requested output dtype.
+    dkv_dtype = torch2cute_dtype_map[dkv.dtype]
     hdim_chunk = 64 if head_dim == 576 else min(128, head_dim)
     N_hdim_chunks = head_dim // hdim_chunk
     num_threads_post = hdim_chunk
 
     compile_key_post = (
-        dtype,
+        dkv_dtype,
         hdim_chunk,
         n_block_size,
         head_dim,
@@ -574,10 +576,10 @@ def flash_attn_bwd_sm90(
     )
     if compile_key_post not in flash_attn_bwd_sm90.compile_cache_post:
         dkv_accum_tensor = to_cute_tensor(dkv_accum, fully_dynamic=True)
-        dkv_tensor = to_cute_tensor(dkv4)
+        dkv_tensor = to_cute_tensor(dkv4, assumed_align=dkv.element_size())
 
         postprocess = _FlashAttentionDSABackwardPostprocessSm90(
-            dtype,
+            dkv_dtype,
             hdim_chunk=hdim_chunk,
             tile_n=n_block_size,
             head_dim=head_dim,
