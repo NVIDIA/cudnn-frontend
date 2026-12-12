@@ -31,7 +31,7 @@ def _is_blackwell():
     if not torch.cuda.is_available():
         return False
     prop = torch.cuda.get_device_properties(0)
-    return prop.major == 10
+    return prop.major in (10, 11, 12)
 
 
 # FP4 E2M1 lookup table (4-bit value → float)

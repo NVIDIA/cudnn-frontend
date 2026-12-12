@@ -262,25 +262,12 @@ class Sm100RmsNormSiluEngine : public IOssNormEngine {
             parse_flags_string(generated::ln_fwd_silu_kernel_flags, generated::ln_fwd_silu_kernel_flags_len);
 
         // Replace the embedded --gpu-architecture with the correct arch for this GPU.
-        // The 'a' suffix = architecture-specific (enables SM-specific features like redux.sync).
-        // The 'f' suffix = forward-compatible across an SM family (e.g., sm_100f works on SM100-SM103).
-        // The kernel source has #if __CUDA_ARCH__ guards for SM-specific instructions.
+        // A cubin built for a lower major does not load, so compile for the device itself. The 'a' suffix
+        // enables the arch-specific paths the kernel guards with __CUDA_ARCH_FEAT_SM<N>_ALL.
         {
-            std::string target_arch;
-            if (sm_version_ == 100)
-                target_arch = "sm_100a";  // B200: arch-specific for best codegen
-            else if (sm_version_ > 100 && sm_version_ < 110)
-                target_arch = "sm_100f";  // GB300 etc: forward-compat
-            else if (sm_version_ == 90)
-                target_arch = "sm_90a";
-            else if (sm_version_ > 90 && sm_version_ < 100)
-                target_arch = "sm_90";  // SM92 etc
-            else if (sm_version_ >= 89)
-                target_arch = "sm_89";
-            else if (sm_version_ >= 86)
-                target_arch = "sm_86";
-            else
-                target_arch = "sm_80";
+            bool const arch_specific =
+                sm_version_ == 90 || sm_version_ == 100 || sm_version_ == 110 || sm_version_ == 120;
+            std::string const target_arch = "sm_" + std::to_string(sm_version_) + (arch_specific ? "a" : "");
 
             for (auto& f : flags) {
                 if (f.find("--gpu-architecture=") == 0) {

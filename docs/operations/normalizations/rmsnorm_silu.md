@@ -4,7 +4,7 @@
 
 ## Overview
 
-The Fused RMSNorm + SiLU engine implements a single-kernel fusion of RMS normalization followed by SiLU (Swish) activation. It is designed and optimized specifically for the WAN VAE decoder's L2Norm + SiLU pattern on B200, but supports arbitrary problem sizes on SM80 to SM103 GPUs.
+The Fused RMSNorm + SiLU engine implements a single-kernel fusion of RMS normalization followed by SiLU (Swish) activation. It is designed and optimized specifically for the WAN VAE decoder's L2Norm + SiLU pattern on B200, but supports arbitrary problem sizes on SM80 and newer GPUs.
 
 The engine uses a persistent RMSNorm kernel compiled at runtime via NVRTC. For SM100 (Blackwell) with known VAE problem sizes, sweep-tuned optimal knob configurations are used. For other architectures or problem sizes, a conservative fallback heuristic selects valid kernel parameters.
 
@@ -28,7 +28,9 @@ The cuDNN graph API detects this pattern automatically when an `rmsnorm` node (i
 | Hopper (H100)    | SM90 | ✅           | ✅                | ❌                  |
 | Blackwell (B200)  | SM100 | ✅           | ✅                | ✅                  |
 | Blackwell (B300) | SM103 | ✅           | ✅                | ✅                  |
-| > SM103           | — | ❌ (not yet validated) | ❌ | ❌ |
+| Blackwell (Thor)  | SM110 | ✅           | ✅                | ✅                  |
+| Blackwell (RTX PRO 6000) | SM120 | ✅     | ✅                | ✅                  |
+| Blackwell (GB10)  | SM121 | ✅           | ✅                | ✅                  |
 
 ---
 
@@ -64,6 +66,10 @@ The NVRTC compiler needs these headers at runtime:
 - `cuda_fp16.h` — half-precision support
 
 Both `x86_64` and `aarch64` target include paths are added automatically (non-existent paths are silently ignored by NVRTC).
+
+### Compilation Target
+
+The kernel is compiled for the GPU's own target, `sm_<major><minor>`, with the `a` suffix on SM90, SM100, SM110 and SM120. The loaded NVRTC must recognize that exact target: with an NVRTC older than the GPU, the plan build fails with `CUDA_API_FAILED` and the NVRTC compile log. There is no fallback to another target of the same major.
 
 ---
 
