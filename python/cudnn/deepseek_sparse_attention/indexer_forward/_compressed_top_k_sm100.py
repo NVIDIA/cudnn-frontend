@@ -283,6 +283,7 @@ def indexer_fwd_compress_topk(
     softmax_out: Optional[torch.Tensor] = None,
     q_causal_offsets: Optional[torch.Tensor] = None,
     deterministic: bool = False,
+    tie_break: int = 0,
     _cand_total_floats: Optional[int] = None,
     _cand_batch_offsets: Optional[torch.Tensor] = None,
     block_table: Optional[torch.Tensor] = None,
@@ -342,10 +343,14 @@ def indexer_fwd_compress_topk(
         topk_indices_global: when True, return public global KV ids
             (``b * seqlen_k + local``) to match indexer_topk / indexer_bwd; when
             False (default for this low-level entry), return raw local KV ids.
-        deterministic: when true, exact-value ties at the K-th boundary select
-            the smallest local KV indices, making the selected set reproducible.
-            The within-row slot order remains unspecified. Default false keeps
-            the faster scheduling-dependent tie-break.
+        deterministic: when true and ``tie_break=0``, exact-value ties at the
+            K-th boundary select the smallest local KV indices, making the
+            selected set reproducible. The within-row slot order remains
+            unspecified. Default false with ``tie_break=0`` keeps the faster
+            scheduling-dependent tie-break.
+        tie_break: chooses among exact-value ties at the K-th boundary: 0
+            (arbitrary, default; smallest when ``deterministic=True``), 1
+            (smallest local KV indices), or 2 (largest local KV indices).
 
     Returns:
         (topk_indices, topk_logits):
@@ -364,10 +369,12 @@ def indexer_fwd_compress_topk(
     ``microbatch_rows > 0`` remains unsupported with LSE.
     """
     from ..indexer_top_k.compress_top_k_sm100 import (
+        _resolve_tie_break,
         compress_stage2_topk,
         per_batch_floats,
     )
 
+    _resolve_tie_break(tie_break, deterministic)
     if return_softmax is None:
         return_softmax = _RETURN_SOFTMAX_DEFAULT
     precision = validate_indexer_precision(precision)
@@ -577,6 +584,7 @@ def indexer_fwd_compress_topk(
                 softmax_out=(sm_out[:, rs : rs + mb, :] if want_softmax else None),
                 q_causal_offsets=wco,
                 deterministic=deterministic,
+                tie_break=tie_break,
                 _cand_total_floats=bs * pbf,
                 _cand_batch_offsets=_slab_ramp * pbf,
             )
@@ -825,6 +833,7 @@ def indexer_fwd_compress_topk(
             return_softmax=want_softmax,
             deterministic=deterministic,
             kv_lens=kv_lens,
+            tie_break=tie_break,
         )
     if want_softmax:
         topk_indices, topk_logits, topk_softmax = stage2_out
@@ -1208,6 +1217,7 @@ def _indexer_fwd_compress_topk_thd(
     return_lse: bool = False,
     lse_out: Optional[torch.Tensor] = None,
     deterministic: bool = False,
+    tie_break: int = 0,
     block_table: Optional[torch.Tensor] = None,
     kv_lens: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, ...]:
@@ -1261,11 +1271,14 @@ def _indexer_fwd_compress_topk_thd(
     per-batch offsets / the broadcast add); these are graph-capturable (no sync) but
     are recorded into the graph's private pool, so they are NOT zero-extra-allocation.
     Use ``topk_indices_global=False`` to strictly avoid the conversion temporaries.
-    ``deterministic=True`` makes exact-value ties at the K-th boundary select the
-    smallest local KV indices; output slot order is still unspecified.
+    ``tie_break`` chooses among exact-value ties at the K-th boundary: 0
+    (arbitrary; smallest when ``deterministic=True``), 1 (smallest local KV
+    indices), or 2 (largest local KV indices); output slot order is still
+    unspecified.
     """
-    from ..indexer_top_k.compress_top_k_sm100 import compress_stage2_topk_varlen
+    from ..indexer_top_k.compress_top_k_sm100 import _resolve_tie_break, compress_stage2_topk_varlen
 
+    _resolve_tie_break(tie_break, deterministic)
     if return_softmax is None:
         return_softmax = _RETURN_SOFTMAX_DEFAULT
     precision = validate_indexer_precision(precision)
@@ -1509,6 +1522,7 @@ def _indexer_fwd_compress_topk_thd(
             return_softmax=want_softmax,
             deterministic=deterministic,
             kv_lens=kv_lens,
+            tie_break=tie_break,
         )
     if want_softmax:
         idx_out, val_out, sm_out = stage2_out

@@ -130,6 +130,7 @@ def indexer_fwd(
     return_softmax: Optional[bool] = None,
     softmax_out: Optional[torch.Tensor] = None,
     deterministic: bool = False,
+    tie_break: int = 0,
     block_table: Optional[torch.Tensor] = None,
     kv_lens: Optional[torch.Tensor] = None,
     current_stream=None,
@@ -143,9 +144,10 @@ def indexer_fwd(
     scratch storage and returns ``(topk_indices, topk_logits, topk_softmax[, lse])``
     by default without materializing the dense score tensor. Pass
     ``return_softmax=False`` to omit the fused top-k softmax.
-    ``deterministic=True`` makes exact-value ties at the K-th boundary select
-    the smallest local KV indices; the selected set is reproducible while slot
-    order remains unspecified.
+    ``tie_break`` (0 arbitrary, 1 smallest local KV id, 2 largest local KV id)
+    and ``deterministic=True`` (defaults ``tie_break=0`` to 1) control
+    exact-value ties at the K-th boundary; the selected set is reproducible
+    while slot order remains unspecified.
     sm_scale is applied to the fp32 head-reduced score inside the kernel
     (higher precision than pre-multiplying onto bf16 W on the host).
 
@@ -276,6 +278,7 @@ def indexer_fwd(
                     return_lse=return_lse,
                     lse_out=lse_out,
                     deterministic=deterministic,
+                    tie_break=tie_break,
                     block_table=block_table,
                     kv_lens=kv_lens,
                 )
@@ -307,10 +310,14 @@ def indexer_fwd(
                     softmax_out=softmax_out,
                     q_causal_offsets=q_causal_offsets,
                     deterministic=deterministic,
+                    tie_break=tie_break,
                     block_table=block_table,
                     kv_lens=kv_lens,
                     max_seqlen_k=max_seqlen_k,
                 )
+
+    if isinstance(tie_break, bool) or tie_break != 0:
+        raise ValueError("tie_break is only valid with is_compressed_logits=True")
 
     # Dense convenience layer (torch-op semantics; ``IndexerForward`` binds
     # ``_indexer_fwd_bound`` directly and declines all of this in check_support).

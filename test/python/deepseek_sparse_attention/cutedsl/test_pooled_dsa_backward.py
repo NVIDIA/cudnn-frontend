@@ -325,3 +325,31 @@ def test_indexer_chain_runs_on_the_requested_stream():
         assert _rel(got[name], expected[name]) < 1e-5, name
     for name in ("d_index_q", "d_weights", "d_keys", "d_gates"):
         assert _rel(got[name], expected[name]) < 2e-3, name  # bf16 outputs of order-dependent fp32 atomics
+
+
+@pytest.mark.parametrize("tie_break", [1, 2], ids=["small", "large"])
+def test_pooled_indexer_select_tie_break(tie_break):
+    c = R.make_case(1, 512, torch.device("cuda"), topk_tokens=128, seed=23)
+    pool_size, k_pools = 4, 32
+    pooled = torch.zeros((1, 512 // pool_size, 128), dtype=torch.bfloat16, device="cuda")
+    q = torch.zeros_like(c["index_q"])
+    w = torch.ones_like(c["weights"])
+    with pytest.raises(ValueError, match="tie_break"):
+        PB.pooled_indexer_select(q, pooled, w, k_pools, pool_size, tie_break=3)
+    sel = PB.pooled_indexer_select(q, pooled, w, k_pools, pool_size, tie_break=tie_break)
+    pool_ids = sel["pool_ids"]
+    torch.cuda.synchronize()
+    for row in range(512):
+        available = (row + 1) // pool_size
+        valid = min(k_pools, available)
+        got = pool_ids[0, row]
+        got = got[got >= 0].sort().values
+        expected = (
+            torch.arange(available - valid, available, dtype=torch.int32, device="cuda")
+            if tie_break == 2
+            else torch.arange(valid, dtype=torch.int32, device="cuda")
+        )
+        assert torch.equal(got, expected)
+    if tie_break == 1:
+        det = PB.pooled_indexer_select(q, pooled, w, k_pools, pool_size, deterministic=True, tie_break=0)["pool_ids"]
+        assert torch.equal(det.sort(dim=-1).values, pool_ids.sort(dim=-1).values)
