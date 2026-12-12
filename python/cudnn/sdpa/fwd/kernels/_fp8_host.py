@@ -69,6 +69,8 @@ def host(
     table_v_strides: Optional[Tuple[cutlass.Int64, cutlass.Int64]],
     thd_origin_ptrs: Optional[tuple] = None,
     thd_origin_specs: cutlass.Constexpr = None,
+    # Passed to kernel_host only when set: a body without programmatic-dependent-launch sites never sees the keyword.
+    use_pdl: cutlass.Constexpr[bool] = False,
     # The prepared binder requires the runtime stream slot to remain last.
     stream: _cuda_driver.CUstream = None,
 ) -> None:
@@ -159,6 +161,8 @@ def host(
         )
     if cutlass.const_expr(partial_slot):
         kernel_kwargs.update(o_partial_f32=o_partial_f32)
+    if cutlass.const_expr(use_pdl):
+        kernel_kwargs.update(use_pdl=True)
     if cutlass.const_expr(paged):
         kernel_kwargs.update(block_table_tensor=block_table_tensor, block_table_v_tensor=block_table_v_tensor, paged_hnd_prepared=paged_hnd)
     kernel_host(
@@ -205,6 +209,7 @@ def compile_host(
     sfo_geometry=None,
     amax_prescaled=False,
     thd_origin_specs=None,
+    use_pdl=False,
 ):
     # None means this specialization cannot be identified for reuse.
     if cache_key is not None and amax_prescaled:
@@ -285,6 +290,7 @@ def compile_host(
             else None
         ),
         thd_origin_specs=thd_origin_specs,
+        use_pdl=bool(use_pdl),
         stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
         options="--enable-tvm-ffi",
         cache_key=cache_key,
