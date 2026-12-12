@@ -299,7 +299,9 @@ def mxfp8_bwd_counter_lengths(
     column_blocks = -(-intermediate_size // 256)  # an I % 256 != 0 tail is one more tile
     return (
         macrobatches,
-        minibatches + macrobatches,  # + one word per macrobatch, the last of which is the stream's head
+        # + one word per macrobatch and the claim-first counter (_claim; the word before the head) and the stream's
+        # head (the last word)
+        minibatches + macrobatches + 1,
         (shared_row_blocks + routed_row_blocks) * column_blocks,
         shared_row_blocks + routed_row_blocks,
         minibatches,

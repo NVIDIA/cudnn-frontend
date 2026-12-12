@@ -78,7 +78,7 @@ from cutlass.utils import LayoutEnum, TensorMapManager, TensorMapUpdateMode
 
 from ._compat.pipeline import PipelineTmaUmma, PipelineUmmaAsync
 
-from . import _comm_stream
+from . import _claim, _comm_stream
 from . import _mxfp8_bwd_swiglu as swiglu_bwd
 from . import _mxfp8_gemm_base as gemm
 from . import routed_descriptors as routed_descriptors_pkg
@@ -3735,8 +3735,10 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             kernel_situ_beta2,
             kernel_routed_mn_mma,
             kernel_routed_mn_b_layout,
+            Int32(0),  # release_zero_arg (``_claim``): always the literal 0
         ).launch(
-            grid=(capacity_clusters * CLUSTER_SIZE, 1, 1),
+            # Claim-first (_claim): a fixed persistent grid; every role and task index comes from the counter.
+            grid=(_claim.device_worker_clusters(CLUSTER_SIZE) * CLUSTER_SIZE, 1, 1),
             block=(THREADS_PER_CTA, 1, 1),
             cluster=gemm.CLUSTER_SHAPE,
             smem=MXFP8_BWD_SHARED_MEMORY_BYTES,
@@ -4107,17 +4109,18 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         situ_beta2,
         routed_mn_mma,
         routed_mn_b_layout,
+        # The release-zero argument (``_claim``): the host passes the literal 0; its only use is ``_claim.release_zero``.
+        release_zero_arg: Int32,
     ):
-        """The mega kernel.  The first ``num_comm_sms / 2`` clusters run the communication prefix
-        (``_run_mxfp8_comm_prefix``); every other cluster takes compute tasks from the CLC scheduler
-        (``_decode_mxfp8_task``) while the scheduled cluster index is below ``_true_clusters``, then
-        drains the capacity tail of the grid.  Tasks wait on the readiness counters for their operands and
-        arrive on them after their stores complete."""
+        """The mega kernel.  Every cluster claims its role from a global counter when it starts (claim-first,
+        ``_claim``): the first ``num_comm_sms / 2`` indices run the communication prefix
+        (``_run_mxfp8_comm_prefix``); every other index is a compute task (``_decode_mxfp8_task``), and a compute
+        cluster claims its further tasks through the two-slot ring while the index is below ``_true_clusters``.
+        Tasks wait on the readiness counters for their operands and arrive on them after their stores complete."""
         _B, _S = self.POSITIONS
         thread = cute.arch.thread_idx()[0]
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-        cluster_index = cute.arch.make_warp_uniform(cute.arch.cluster_idx()[0])
         num_tokens = Int32(num_tokens_tensor[0])
         # d_x_routed's width is the routed chain's hidden (``shared_hidden_size`` the shared chain's); both are runtime.
         routed_hidden_size = Int32(d_x_routed.shape[1])
@@ -4139,15 +4142,23 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
         swiglu_fwd_barriers = storage.swiglu_fwd_mbarriers.data_ptr()
         swiglu_bwd_barriers = storage.swiglu_bwd_mbarriers.data_ptr()
         stream_mbarriers = storage.stream_mbarriers.data_ptr()
-        clc_drain_responses = storage.clc_drain_responses.data_ptr()
         # Dynamic regions capture typed pointers, not the Python storage object.
         ab_mbarriers = storage.ab_full.data_ptr()
         acc_mbarriers = storage.acc_full.ptr
         sf_mbarriers = storage.sf_full.data_ptr()
-        clc_mbarriers = storage.clc_mbarriers.data_ptr()
         clc_drain_mbarriers = storage.clc_drain_mbarriers.data_ptr()
         clc_response = storage.clc_response.data_ptr()
         tmem_address = storage.tmem_address.ptr
+        # Claim-first (_claim): the role, then the next task indices through a ring of two slots (_claim.ring_*): the
+        # former CLC drain mbarriers are its full / empty barriers (empty: one arrival per warp of both CTAs), the CLC
+        # response words its two slots and the role word.  The counter is the word before the communication
+        # stream's head (d_y_routed_ready's last word).
+        claim_ring = clc_drain_mbarriers
+        claim_slots = Int32(clc_response.toint())
+        claim_counter = Int64((d_y_routed_ready.iterator + (d_y_routed_ready.shape[0] - Int32(2))).toint())
+        _claim.init_claim_ring(clc_drain_mbarriers, thread, 2 * (THREADS_PER_CTA // 32))
+        role = _claim.claim_role(claim_counter, claim_slots + Int32(4), cta_rank, thread)
+        claim_zero = _claim.release_zero(release_zero_arg)
         tmem_dealloc_mbarrier = storage.tmem_dealloc.ptr
         # The BF16 forward's per-CTA expert table (_persistent_bf16_fwd_mega, TaskDecode): the routed GEMM
         # tasks' owner decode and Wgrad K ranges read it instead of scanning tokens_per_expert in global
@@ -4164,7 +4175,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 )
         # The Wgrad K ranges stop at each expert's valid rows (table tail; -1 = padded range).
         valid_end_offset = _write_expert_valid_ends(schedule_peer_rank, s_expert_cu_end, num_local_experts, self.task_decode, thread)
-        if cluster_index < comm_clusters:
+        if role < comm_clusters:
             self._run_mxfp8_comm_prefix(
                 x_peer_table,
                 d_y_peer_table,
@@ -4187,7 +4198,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 minibatch_expert_offsets,
                 arena,
                 stream_mbarriers,
-                cluster_index,
+                role,
                 cta_rank,
                 [scales[_S.D_Y_FP8], scales[_S.D_Y_FP8_T], scales[_S.D_Y], scales[_S.D_Y_T]],
                 [scales[_S.X_FP8], scales[_S.X_FP8_T], scales[_S.X], scales[_S.X_T]],
@@ -4201,7 +4212,7 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 minibatch_size,
                 num_comm_sms,
             )
-        elif cluster_index < true_clusters:
+        elif role < true_clusters:
             ab_pipeline = PipelineTmaUmma.create(
                 num_stages=gemm.AB_STAGES,
                 producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
@@ -4234,25 +4245,6 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                     cute.arch.mbarrier_init(swiglu_fwd_barriers + stage, 1)
                 for stage in cutlass.range_constexpr(SWIGLU_BWD_STAGES):
                     cute.arch.mbarrier_init(swiglu_bwd_barriers + stage, 1)
-            clc_layout = cute.make_layout((1, CLUSTER_SIZE, 1, 1))
-            clc_pipeline = pipeline.PipelineClcFetchAsync.create(
-                barrier_storage=clc_mbarriers,
-                num_stages=1,
-                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 16),
-                tx_count=16,
-                cta_layout_vmnk=clc_layout,
-                defer_sync=True,
-            )
-            drain_pipeline = pipeline.PipelineClcFetchAsync.create(
-                barrier_storage=clc_drain_mbarriers,
-                num_stages=8,
-                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 2),
-                tx_count=16,
-                cta_layout_vmnk=clc_layout,
-                defer_sync=True,
-            )
             # All of the TMEM columns: the accumulator, then the scale slots.
             tmem = utils.TmemAllocator(
                 tmem_address,
@@ -4349,9 +4341,6 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 wgrad_segment_done,
                 wgrad_read_consumed,
             ]
-            scheduler = utils.ClcDynamicPersistentTileScheduler.create(scheduler_params, cute.arch.block_idx(), cute.arch.grid_dim(), clc_response)
-            clc_consumer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)
-            clc_producer = pipeline.make_pipeline_state(pipeline.PipelineUserType.ProducerConsumer, 1)
             ab_producer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, gemm.AB_STAGES)
             ab_consumer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, gemm.AB_STAGES)
             sf_producer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, gemm.AB_STAGES)
@@ -4360,9 +4349,13 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
             acc_consumer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, gemm.ACC_STAGES)
             swiglu_fwd_phases = Int32(0)
             swiglu_bwd_phases = Int32(0)
-            work = scheduler.initial_work_tile_info()
-            logical_cluster = work.tile_idx[0] // Int32(CLUSTER_SIZE)
-            active = Int32(work.is_valid_tile and logical_cluster >= comm_clusters and logical_cluster < true_clusters)
+            # Claim-first: the first task is the role; CTA 0's scheduler warp publishes ring index j + 2 at the start of
+            # task j (indices 0 and 1 at the start of the role task) and every warp of both CTAs reads index j at the
+            # end of task j (_claim.ring_publish / ring_read).
+            logical_cluster = role
+            claim_iter = Int32(0)
+            publish_iter = Int32(0)
+            active = Int32(logical_cluster >= comm_clusters and logical_cluster < true_clusters)
             # Ring-slot reuse: a minibatch's slot is the one of the minibatch mpm earlier, whose push blocks (a full
             # minibatch: only the last one is short, and it has no successor) the routed SwiGLU backward and Gate /
             # Up dgrad wait for.
@@ -4392,9 +4385,11 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                     logical_cluster - comm_clusters, cursor_g, cursor_macro, cursor_end, cursor_first, cursor_next, completed_segment_offsets, *task_table
                 )
                 if warp == Int32(CLC_PRODUCER_WARP) and cta_rank == Int32(0):
-                    clc_pipeline.producer_acquire(clc_producer)
-                    scheduler.advance_to_next_work(clc_pipeline.producer_get_barrier(clc_producer))
-                    clc_producer.advance()
+                    _claim.ring_publish(claim_counter, claim_slots, claim_ring, publish_iter)
+                    publish_iter = publish_iter + Int32(1)
+                    if publish_iter == Int32(1):
+                        _claim.ring_publish(claim_counter, claim_slots, claim_ring, publish_iter)
+                        publish_iter = publish_iter + Int32(1)
                 # The routed SwiGLU backward and Gate / Up dgrad of minibatch g overwrite the router partials and the dX
                 # rows of ring slot g % mpm, which the pushes of g - mpm read: those pushes first.  The SwiGLU task's
                 # every thread may write a partial (a CTA barrier after the wait); the dgrad's D stores are issued by
@@ -4956,20 +4951,11 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                                 d_add=_B.D_W_UP_ADD,
                                 is_wgrad=True,
                             )
-                clc_pipeline.consumer_wait(clc_consumer)
-                # get_current_work() ends with the scheduler's own fence.proxy.async.shared::cta (CuTe DSL 4.8,
-                # insert_fence, on unless create() turns it off): every lane's read of the response is ordered
-                # before the next CLC write into it, which the release below admits.  ``work`` is used after the
-                # release, so that fence must stay; _drain_clc_capacity_tail issues the same fence by hand.
-                work = scheduler.get_current_work()
-                cute.arch.sync_warp()
-                with cute.arch.elect_one():
-                    clc_pipeline.consumer_release(clc_consumer)
-                clc_consumer.advance()
-                next_logical = work.tile_idx[0] // Int32(CLUSTER_SIZE)
-                next_active = Int32(work.is_valid_tile and next_logical >= comm_clusters and next_logical < true_clusters)
+                next_logical = _claim.ring_read(claim_slots, claim_ring, claim_iter, claim_zero)
+                claim_iter = claim_iter + Int32(1)
+                next_active = Int32(next_logical >= comm_clusters and next_logical < true_clusters)
                 # A CTA-local (SwiGLU) task followed by a cluster task (GEMM) needs a cluster-wide sync.
-                if _is_cta_local(kind) != Int32(0) and work.is_valid_tile:
+                if _is_cta_local(kind) != Int32(0):
                     next_local = Int32(0)
                     if next_active != Int32(0):
                         next_kind, _, _, _, _, _, _, _, _, _ = self._decode_mxfp8_task(
@@ -4983,18 +4969,10 @@ class _PersistentMxfp8BwdMega(_Mxfp8BwdBase):
                 active = next_active
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
-            drain_consumer = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 8)
-            drain_producer = pipeline.make_pipeline_state(pipeline.PipelineUserType.ProducerConsumer, 8)
-            drain_stage = Int32(0)
-            while drain_stage < warp:
-                drain_consumer.advance()
-                drain_producer.advance()
-                drain_stage = drain_stage + Int32(1)
-            drain_scheduler = utils.ClcDynamicPersistentTileScheduler.create(
-                scheduler_params, cute.arch.block_idx(), cute.arch.grid_dim(), (clc_drain_responses + warp * Int32(4)).align(min_align=16)
-            )
-            needs_drain = Int32(work.is_valid_tile and logical_cluster >= true_clusters)
-            self._drain_clc_capacity_tail(needs_drain, drain_pipeline, drain_consumer, drain_producer, drain_scheduler, cta_rank)
+            # Nothing to drain (the persistent claim-first grid has no capacity tail): only the cluster barrier the CLC
+            # version's drain began with.
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
             tmem.relinquish_alloc_permit()
             tmem.free(acc_ptr)
 

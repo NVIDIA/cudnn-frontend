@@ -34,7 +34,9 @@ class CuteMoKConfig:
     plus per-direction minibatch sizes and the options below.
 
     ``fwd_num_comm_sms`` / ``bwd_num_comm_sms``: the number of SMs the forward / backward megakernel
-    gives to communication (even, and fewer than the device's SM count).
+    gives to communication (even, and fewer than the device's SM count).  The megakernel progresses while
+    at least that many SMs plus two (one compute cluster) are free for it; work on other streams that holds
+    SMs can only delay it, unless that work waits on it (``cutedsl/_claim.py``).
 
     ``bwd_recompute_num_comm_sms``: ``bwd_num_comm_sms`` of the backward that replays the first macrobatch
     too (a forward context without routed activations, or None); None means ``bwd_num_comm_sms``.  That

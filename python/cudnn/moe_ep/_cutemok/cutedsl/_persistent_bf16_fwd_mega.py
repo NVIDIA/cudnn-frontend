@@ -6,15 +6,15 @@
 
 """BF16 forward megakernel: communication, FC1 (Gate/Up + SwiGLU) and Down in one persistent launch.
 
-Layout of the launch (cluster size 2).  The first ``num_comm_sms / 2`` clusters are communication CTAs running
-the dynamic task stream (``_fwd_dynamic_task_stream``): they pull the routed token rows from the peer ranks into
-the X ring and push the finished Y-ring rows into the peers' combine buffers.  Every later cluster is a compute
-cluster that takes one tile per task from the CLC scheduler (depth 1, group size 1): shared FC1, shared Down,
-routed FC1 or routed Down.  The grid is sized for the schedule capacity; clusters past the true task count do no
-work and are reclaimed by an explicit CLC drain.
+Layout of the launch (cluster size 2).  Every cluster claims its role from a global counter when it starts
+(claim-first, ``_claim``): the first ``num_comm_sms / 2`` indices are communication CTAs running the dynamic task
+stream (``_fwd_dynamic_task_stream``): they pull the routed token rows from the peer ranks into the X ring and push
+the finished Y-ring rows into the peers' combine buffers.  Every later index is a compute task, one tile each:
+shared FC1, shared Down, routed FC1 or routed Down; a compute cluster claims its next task from the same counter.
+The grid is persistent (``_claim.worker_clusters``); a cluster whose index is at or past the true task count ends.
 
-Compute CTA.  The CLC warp decodes each task once and publishes the record (TASK_INFO_FIELDS) through a
-one-stage shared-memory pipeline; the load, MMA, epilogue and idle warps read the record instead of decoding.
+Compute CTA.  The CLC warp (the scheduler warp) decodes each task once and publishes the record (TASK_INFO_FIELDS)
+through a one-stage shared-memory pipeline; the load, MMA, epilogue and idle warps read the record instead of decoding.
 The shared-expert FC1 is one 2-CTA instruction in which CTA 0 supplies Gate and CTA 1 supplies Up.  The routed
 Gate/Up and Down tiles run swap-AB (weights as operand A, tokens as operand B, N = align16(valid rows of the
 block); see ``_swapab_fwd``).  Every FC1 rounds Gate and Up to BF16 and applies the activation in its epilogue;
@@ -96,7 +96,7 @@ from .persistent_bf16_fwd_contract import (
     TaskDecode,
     WARPS_PER_CTA,
 )
-from . import _comm_stream, _fwd_dynamic_task_stream, _swapab_fwd
+from . import _claim, _comm_stream, _fwd_dynamic_task_stream, _swapab_fwd
 from ._arch import COMPILE_OPTIONS
 from ._host_common import peer_address_table, row_major_view
 from ._bwd_device_helpers import _mbar_backoff_wait, named_barrier_sync_unaligned
@@ -1211,8 +1211,10 @@ class _PersistentBf16FwdMega:
             descriptors,
             kernel_situ_beta1,
             kernel_situ_beta2,
+            Int32(0),  # release_zero_arg (``_claim``): always the literal 0
         ).launch(
-            grid=(capacity_clusters * CLUSTER_SIZE, 1, 1),
+            # Claim-first (_claim): a fixed persistent grid; every role and task index comes from the counter.
+            grid=(_claim.device_worker_clusters(CLUSTER_SIZE) * CLUSTER_SIZE, 1, 1),
             block=(THREADS_PER_CTA, 1, 1),
             cluster=CLUSTER_SHAPE,
             smem=_PersistentSharedStorage.size_in_bytes(),
@@ -1788,11 +1790,12 @@ class _PersistentBf16FwdMega:
         routed_descriptors,
         situ_beta1,
         situ_beta2,
+        # The release-zero argument (``_claim``): the host passes the literal 0; its only use is ``_claim.release_zero``.
+        release_zero_arg: Int32,
     ):
         thread = cute.arch.thread_idx()[0]
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-        cluster_index = cute.arch.make_warp_uniform(cute.arch.cluster_idx()[0])
         # Every warp prefetches the TMA descriptors here, before the role dispatch.  The descriptor
         # addresses are then formed once, ahead of any branch, and stay in uniform registers for every TMA
         # the roles issue; prefetched from inside the load role, CuTe DSL 4.8 kept them in vector registers
@@ -1829,11 +1832,19 @@ class _PersistentBf16FwdMega:
         # leaves used by that region before entering the role predicate.
         comm_mbarriers = storage.comm_mbarriers.data_ptr()
         comm_arena = storage.arena.data_ptr()
-        clc_response_ptr = storage.clc_response.data_ptr()
+        # Claim-first (_claim): the CLC mbarrier pair and response words are the claim slot's full / empty barriers
+        # and its two words (next task, role).  The counter is the word before the communication stream's head.
+        claim_full_mbar = storage.clc_mbarriers.data_ptr()
+        claim_empty_mbar = storage.clc_mbarriers.data_ptr() + 1
+        claim_slot = Int32(storage.clc_response.data_ptr().toint())
+        claim_counter = Int64((y_routed_done.iterator + (y_routed_done.shape[0] - Int32(2))).toint())
+        _claim.init_claim_barriers(claim_full_mbar, claim_empty_mbar, thread)
+        role = _claim.claim_role(claim_counter, claim_slot + Int32(4), cta_rank, thread)
+        claim_zero = _claim.release_zero(release_zero_arg)
         # Per-CTA shared cu_end table for the compile-time decode method (no-op for LINEAR_SCAN).
         s_expert_cu_end = cute.make_tensor(storage.expert_cu_end.data_ptr(), cute.make_layout(EXPERT_TABLE_CAP))
         expert_stride, expert_groups = _build_expert_cu_end(tokens_per_expert, s_expert_cu_end, self.task_decode, thread)
-        if cluster_index < Int32(comm_clusters):
+        if role < Int32(comm_clusters):
             _fwd_dynamic_task_stream.ForwardStream(self.has_tail, self.epilogue_combine, self.comm_tile_shape).run(
                 x_peer_table,
                 combine_peer_table,
@@ -1851,7 +1862,7 @@ class _PersistentBf16FwdMega:
                 Int32(minibatch_size),
                 Int32(x_routed.shape[1]),
                 Int32(topk),
-                cluster_index * Int32(CLUSTER_SIZE) + cta_rank,
+                role * Int32(CLUSTER_SIZE) + cta_rank,
                 Int32(num_comm_sms),
             )
 
@@ -1859,8 +1870,8 @@ class _PersistentBf16FwdMega:
         # compute role predicates below, so only true compute clusters enter their
         # persistent role loops (communication and capacity-tail clusters skip them).
         role_warp = Int32(WARPS_PER_CTA)
-        if cluster_index >= Int32(comm_clusters):
-            if cluster_index < true_clusters:
+        if role >= Int32(comm_clusters):
+            if role < true_clusters:
                 role_warp = warp
 
         is_leader_cta = cta_rank == Int32(0)
@@ -1938,18 +1949,6 @@ class _PersistentBf16FwdMega:
         # inside ``with cute.arch.elect_one()``; 0.6.x moved that election into
         # optional pipeline-factory arguments which do not exist on 0.5.0.
         clc_cluster_layout_vmnk = cute.make_layout((1, CLUSTER_SIZE, 1, 1))
-        clc_pipeline = pipeline.PipelineClcFetchAsync.create(
-            barrier_storage=storage.clc_mbarriers.data_ptr(),
-            num_stages=CLC_PIPE_DEPTH,
-            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-            consumer_group=pipeline.CooperativeGroup(
-                pipeline.Agent.Thread,
-                CLC_COMPLETION_WARPS,
-            ),
-            tx_count=CLC_RESPONSE_BYTES,
-            cta_layout_vmnk=clc_cluster_layout_vmnk,
-            defer_sync=True,
-        )
         clc_drain_pipeline = pipeline.PipelineClcFetchAsync.create(
             barrier_storage=storage.clc_drain_mbarriers.data_ptr(),
             num_stages=CLC_DRAIN_WARPS,
@@ -2891,79 +2890,71 @@ class _PersistentBf16FwdMega:
             # and both CTAs have released the response (CLC depth 1).  The response that
             # produced a record is released after that acquire, so rank 1's consumers gate rank
             # 0's query the same way rank 0's own do.
-            scheduler = utils.ClcDynamicPersistentTileScheduler.create(
-                scheduler_params,
-                cute.arch.block_idx(),
-                cute.arch.grid_dim(),
-                clc_response_ptr,
-            )
-            work = scheduler.initial_work_tile_info()
-            clc_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer,
-                CLC_PIPE_DEPTH,
-            )
-            clc_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.ProducerConsumer,
-                CLC_PIPE_DEPTH,
-            )
+            # Claim-first (_claim): the first task is the cluster's role.  The next index is claimed (and decoded)
+            # right after the current record is published, while the consumers still run the previous task: the
+            # claim and decode latency stays off the critical path.  Safe for any prefetch depth because the cluster
+            # runs its tasks in claim order: the lowest unfinished claimed task always has every earlier task of its
+            # cluster finished, so it starts.  An index at or past the true cluster count is the stop record (no
+            # capacity tail: the grid is persistent and nothing is drained).
             task_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer,
                 TASK_INFO_STAGES,
             )
-            logical_cluster = work.tile_idx[0] // Int32(CLUSTER_SIZE)
-            work_valid = Int32(work.is_valid_tile)
-            response_pending = Int32(0)
+            logical_cluster = role
+            work_valid = Int32(0)
+            if logical_cluster < true_clusters:
+                work_valid = Int32(1)
+            claim_iter = Int32(0)
+            (
+                rec_active,
+                needs_drain,
+                kind,
+                valid_tile,
+                expert_index,
+                tile_coord_m,
+                tile_coord_n,
+                input_ready_index,
+                input_ready_required,
+                output_ready_index,
+                k_tile_count,
+                expert_row_offset,
+                macrobatch,
+                tile_valid,
+            ) = self._decode_task_record(
+                work_valid,
+                logical_cluster,
+                true_clusters,
+                comm_clusters,
+                tokens_per_expert,
+                s_expert_cu_end,
+                expert_stride,
+                expert_groups,
+                valid_tokens_per_expert,
+                num_tokens,
+                shared_gate_up_tasks,
+                shared_down_tasks,
+                shared_tasks,
+                shared_row_blocks,
+                minibatch_gate_up_tasks,
+                minibatch_down_tasks,
+                minibatch_tasks,
+                macrobatch_size,
+                minibatch_size,
+                shared_k_tiles,
+                shared_column_blocks,
+                routed_k_tiles,
+                routed_column_blocks,
+                routed_comm_tile_columns,
+                intermediate_size,
+            )
             active = Int32(1)
-            needs_drain = Int32(0)
             while active != Int32(0):
-                (
-                    active,
-                    needs_drain,
-                    kind,
-                    valid_tile,
-                    expert_index,
-                    tile_coord_m,
-                    tile_coord_n,
-                    input_ready_index,
-                    input_ready_required,
-                    output_ready_index,
-                    k_tile_count,
-                    expert_row_offset,
-                    macrobatch,
-                    tile_valid,
-                ) = self._decode_task_record(
-                    work_valid,
-                    logical_cluster,
-                    true_clusters,
-                    comm_clusters,
-                    tokens_per_expert,
-                    s_expert_cu_end,
-                    expert_stride,
-                    expert_groups,
-                    valid_tokens_per_expert,
-                    num_tokens,
-                    shared_gate_up_tasks,
-                    shared_down_tasks,
-                    shared_tasks,
-                    shared_row_blocks,
-                    minibatch_gate_up_tasks,
-                    minibatch_down_tasks,
-                    minibatch_tasks,
-                    macrobatch_size,
-                    minibatch_size,
-                    shared_k_tiles,
-                    shared_column_blocks,
-                    routed_k_tiles,
-                    routed_column_blocks,
-                    routed_comm_tile_columns,
-                    intermediate_size,
-                )
                 task_pipeline.producer_acquire(task_producer_state)
                 with cute.arch.elect_one():
                     _store_task_info(
                         s_task_info,
                         task_producer_state.index,
-                        active,
+                        rec_active,
                         needs_drain,
                         kind,
                         valid_tile,
@@ -2980,27 +2971,67 @@ class _PersistentBf16FwdMega:
                     )
                     task_pipeline.producer_commit(task_producer_state)
                 task_producer_state.advance()
-                # Every consumer has taken this record (one stage: the phase the commit opened);
-                # for the final record this is also the pipeline's tail.
-                task_pipeline.producer_acquire(task_producer_state)
-                if response_pending != Int32(0):
-                    with cute.arch.elect_one():
-                        clc_pipeline.consumer_release(clc_consumer_state)
-                    clc_consumer_state.advance()
-                if active != Int32(0):
-                    if cta_rank == Int32(0):
-                        clc_pipeline.producer_acquire(clc_producer_state)
-                        scheduler.advance_to_next_work(clc_pipeline.producer_get_barrier(clc_producer_state))
-                        clc_producer_state.advance()
-                    clc_pipeline.consumer_wait(clc_consumer_state)
-                    next_work = scheduler.get_current_work()
-                    cute.arch.sync_warp()
-                    logical_cluster = next_work.tile_idx[0] // Int32(CLUSTER_SIZE)
-                    work_valid = Int32(next_work.is_valid_tile)
-                    response_pending = Int32(1)
+                if rec_active != Int32(0):
+                    logical_cluster = _claim.claim_next(
+                        claim_counter,
+                        claim_slot,
+                        claim_full_mbar,
+                        claim_empty_mbar,
+                        cta_rank,
+                        claim_iter,
+                        claim_zero,
+                    )
+                    claim_iter = claim_iter + Int32(1)
+                    work_valid = Int32(0)
+                    if logical_cluster < true_clusters:
+                        work_valid = Int32(1)
+                    (
+                        rec_active,
+                        needs_drain,
+                        kind,
+                        valid_tile,
+                        expert_index,
+                        tile_coord_m,
+                        tile_coord_n,
+                        input_ready_index,
+                        input_ready_required,
+                        output_ready_index,
+                        k_tile_count,
+                        expert_row_offset,
+                        macrobatch,
+                        tile_valid,
+                    ) = self._decode_task_record(
+                        work_valid,
+                        logical_cluster,
+                        true_clusters,
+                        comm_clusters,
+                        tokens_per_expert,
+                        s_expert_cu_end,
+                        expert_stride,
+                        expert_groups,
+                        valid_tokens_per_expert,
+                        num_tokens,
+                        shared_gate_up_tasks,
+                        shared_down_tasks,
+                        shared_tasks,
+                        shared_row_blocks,
+                        minibatch_gate_up_tasks,
+                        minibatch_down_tasks,
+                        minibatch_tasks,
+                        macrobatch_size,
+                        minibatch_size,
+                        shared_k_tiles,
+                        shared_column_blocks,
+                        routed_k_tiles,
+                        routed_column_blocks,
+                        routed_comm_tile_columns,
+                        intermediate_size,
+                    )
+                else:
+                    active = Int32(0)
+            # Every consumer has taken the final record: the pipeline's tail.
+            task_pipeline.producer_acquire(task_producer_state)
 
-            if cta_rank == Int32(0):
-                clc_pipeline.producer_tail(clc_producer_state)
             self._drain_clc_capacity_tail(
                 needs_drain,
                 clc_drain_pipeline,
