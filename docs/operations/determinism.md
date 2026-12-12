@@ -70,6 +70,11 @@ same kind.
 The block-sparse attention (BSA) APIs `block_sparse_attention_forward`,
 `block_sparse_attention_backward` and `block_sparse_attention_backward_metadata`
 are in `cudnn.ops`; their rows cover the blk64 kernels (`sparse_block_size=64`).
+On SM120 (cc 12.0), the BF16 blk64 forward with `kv_splits=4` supports
+bitwise replay and batch invariance of O and LSE at a fixed split count
+for the tested configurations. Different split counts can round differently.
+SM120 BSA backward is unsupported.
+
 `MoeEp` (expert-parallel MoE, `cudnn.MoeEp`) has an inference entry (`__call__`)
 and stateless training entries (`training_forward`, `training_backward`,
 `training_wgrad`).

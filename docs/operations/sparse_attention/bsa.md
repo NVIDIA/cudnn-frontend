@@ -137,8 +137,20 @@ SM100/SM103. On SM90 or SM120, passing `sparse_block_size=128` selects a native
 KV128 kernel that consumes blk128 metadata directly; it does not
 expand the metadata or invoke the blk64 kernel. Passing `sparse_block_size=64`
 explicitly selects the SM100/SM103 blk64 CuTe DSL path, whose shape support is
-narrower. `kv_splits` is available on SM90 and the explicit Blackwell blk64
-path; `use_clc` applies only to the explicit Blackwell blk64 path.
+narrower. `use_clc` applies only to that explicit SM100/SM103 blk64 path.
+
+On SM120 (compute capability 12.0), BF16 blk64 forward with QK and V
+dimensions of 128 accepts `kv_splits=4`. Four CTAs divide each query
+tile's live KV list and merge FP32 partial results in cluster shared
+memory. This uses the same indices, counts, block sizes and O/LSE outputs
+as the default `kv_splits=1`. Empty splits contribute zero weight.
+There is no global split workspace or separate reduction launch.
+
+Try four splits when a few query tiles attend to long KV lists, for
+example a video model's dense prefix processed separately. It splits
+**every** query tile in the call. For many short rows the extra CTAs
+and synchronization can increase latency. Benchmark both settings on
+the actual lists. SM120 does not select a split count automatically.
 
 For SM120 blk128 with fixed `block_sparse_num`, full physical KV blocks
 (`block_sizes=None`), and a KV sequence length divisible by 128, the dispatcher
@@ -153,7 +165,7 @@ the general native blk128 kernel. The FA4-style specialization requires
 a version-specific error before the specialized kernel is imported. The
 package-wide downstream dependency floor is unchanged.
 
-`kv_splits=2..256` computes FP32 partial outputs and combines them, with
+On SM90 and SM100/SM103 blk64, `kv_splits=2..256` computes FP32 partial outputs and combines them, with
 workspace growing linearly in the split count. SM90 accepts an explicit integer
 split count or `kv_splits="auto"` (the default stays 1). On SM90, once a head's K/V
 exceeds L2 the unsplit kernel turns DRAM-bound, and a split grid orders every Q tile of one KV
