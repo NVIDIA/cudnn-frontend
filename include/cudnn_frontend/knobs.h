@@ -100,8 +100,7 @@ enum class KnobType_t : int64_t {
     // cluster (0/1).
     CLUSTER_K_REDUCE = 1010,
     // Run each absolute KV chunk of a batch-invariant SDPA row in its own CTA and fold the chunks with the ordered
-    // fixup (1), walk the live chunks on a fixed SM-sized grid before the same fixup (2), or fold every chunk in the
-    // row's own CTA (0). The same bits every way.
+    // fixup (1), or fold every chunk in the row's own CTA (0). The same bits either way.
     KV_CHUNK_SPLIT = 1011,
     // The engine chooses the SPLIT_KV count at execute from the live sizes (1); SPLIT_KV then only marks the
     // split path. 0 (or absent): SPLIT_KV is the count, as recorded.
