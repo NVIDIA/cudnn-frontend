@@ -731,7 +731,7 @@ _PAGED_PAGE1_DECODE = dict(_PAGED_DENSE_DECODE, h_q=32, h_kv=8, s_kv=4096, page_
 @pytest.mark.parametrize("cc, engines", [((10, 0), {10}), ((10, 3), {10}), ((10, 7), {10, 18})])
 @pytest.mark.parametrize("h_q, h_kv, d, s_kv", [(32, 8, 128, 4096), (32, 2, 128, 1024), (64, 4, 128, 8192), (32, 8, 64, 4096)])
 def test_paged_page1_decode_engine_guard_arms(monkeypatch, cc, engines, h_q, h_kv, d, s_kv):
-    # The THD / GQA >= 17 cutoff recorded for cc 10.0 / 10.3 does not lift this guard (NVBug 7237324).
+    # The THD / GQA >= 17 cutoff recorded for cc 10.0 / 10.3 does not lift this guard.
     monkeypatch.setattr(cudnn, "backend_version", lambda: 93100)
     monkeypatch.setattr(cudnn, "backend_version_string", lambda: "9.31.0")
     over = dict(device_cc=cc, h_q=h_q, h_kv=h_kv, d_qk=d, d_v=d, s_kv=s_kv)
@@ -765,6 +765,18 @@ def test_paged_page1_decode_engine_guard_version_bound(monkeypatch):
     assert _bg.backend_engine_guard(None, facts) == {}
     monkeypatch.setattr(_bg, "PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN", 93101)
     assert list(_bg.backend_engine_guard(None, facts)) == [10]
+
+
+def test_paged_page1_decode_recovery_keeps_the_dense_gqa_guard(monkeypatch):
+    # A page-1 graph that also meets the dense GQA >= 17 rule stays guarded by that rule once only the page-1 cutoff is recorded.
+    facts = _facts(**dict(_PAGED_DENSE_DECODE, page_size=1, device_cc=(10, 7)))
+    monkeypatch.setattr(cudnn, "backend_version", lambda: 93000)
+    assert "page size 1" in _bg.backend_engine_guard(None, facts)[10]
+    monkeypatch.setattr(_bg, "PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN", 93000)
+    page1 = _bg.backend_engine_guard(None, facts)
+    page2 = _bg.backend_engine_guard(None, _facts(**dict(_PAGED_DENSE_DECODE, page_size=2, device_cc=(10, 7))))
+    assert set(page1) == set(page2) == {10, 18}
+    assert all("page size 1" not in why for why in page1.values())
 
 
 def _rel_err(o, ref):

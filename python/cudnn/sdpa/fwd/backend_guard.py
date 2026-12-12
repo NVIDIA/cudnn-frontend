@@ -177,7 +177,7 @@ PAGED_THD_SQ1_WRONG_O_DEVICES = frozenset(PAGED_THD_SQ1_WRONG_O_ENGINES)
 PAGED_THD_SQ1_WRONG_O_HEAD_DIMS = (128,)
 PAGED_DENSE_DECODE_WRONG_O_MIN_GQA = 17
 PAGED_DENSE_DECODE_WRONG_O_MIN_KV = 256  # more than two 128-row KV tiles
-# A second defect in the same engines (NVBug 7237324): dense-Q paged decode (S_q = 1) with page size 1 returns a wrong O at
+# A second defect in the same engines: dense-Q paged decode (S_q = 1) with page size 1 returns a wrong O at
 # every GQA ratio measured (4, 16). Max |O - ref| / rms(ref) 2.8-6.9 on cc 10.7 (engines 10 and 18; cuDNN 9.26.0.51,
 # 9.28.1.4, 9.30.0.26) and 4.1-5.4 on cc 10.0 (engine 10; 9.26.0.51, 9.30.0.26 and a 9.31 development build), d64 and d128,
 # KV 1024-4096; page size 2 / 4 / 16 and engine 8 are right on the same tensors. cc 10.3 was not run. It has its own
@@ -199,9 +199,8 @@ def _paged_thd_sq1_engine_guard(graph, facts) -> Dict[int, str]:
     if facts.dtype not in (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16):
         return {}
     cc = "{}.{}".format(*facts.device_cc)
-    if not facts.thd and facts.page_size == 1:
-        if PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN:
-            return {}
+    page1_fixed = PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN is not None and cudnn.backend_version() >= PAGED_PAGE1_SQ1_WRONG_O_FIXED_IN
+    if not facts.thd and facts.page_size == 1 and not page1_fixed:
         return {
             engine: f"cuDNN {cudnn.backend_version_string()} engine {engine} returns a wrong O for dense-Q paged SDPA forward "
             f"decode with page size 1 on cc {cc}; the backend's other engines serve this graph"
