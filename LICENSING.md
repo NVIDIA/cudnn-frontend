@@ -40,6 +40,10 @@ The routed MoE kernels in `python/cudnn/moe/batch_invariant/` and the Lean model
 `test/python/moe/cutedsl/lean/` adapt FlashInfer’s Apache-2.0 batch-invariant expert FFNs.
 Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
 
+The packed CSA layout, routing and selection-window helpers in `python/cudnn/csa/selection_cp/`
+and the training example in `benchmark/csa/selection_cp_training.py` adapt cuLA under Apache-2.0.
+Entry 15 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the upstream revision.
+
 ## Apache-2.0 modifications to existing licensed code
 
 The OSS warning cleanup licenses its NVIDIA modifications under Apache-2.0,

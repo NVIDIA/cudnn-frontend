@@ -604,3 +604,99 @@ dispatch envelope (schedule selection at every `nb_total` bucket boundary at L0,
 one execution of every shipped (config, schedule) kernel against the full contract —
 tolerance, fp64-oracle parity, determinism — at L1; run
 `pytest -m "L0 or L1"`), CUDA-graph capture/replay, and `check_support` boundaries.
+
+## Context-parallel selection for packed training
+
+`cudnn.ops.dsa.prepare_selection_cp` prepares routing and bounded selection windows for a packed microbatch.
+Each native window reads consecutive pooled-key rows directly from the caller's tensor. A window that batches disjoint or repeated key ranges gathers them into reusable scratch sized for the largest such window.
+`cudnn.ops.dsa.selection_cp_forward` accepts fresh index queries, pooled index keys, and weights at every layer.
+This eager PyTorch interface uses an explicit NCCL subgroup and the native BF16 compressed indexer (H64, D128, ratio 4).
+All ranks supply identical host document boundaries and options, set their CUDA device before preparation,
+and enter the same calls in order, including ranks assigned zero selection rows.
+
+```python
+from cudnn.ops import dsa
+
+plan = dsa.prepare_selection_cp(cu_cpu, group=cp_group, top_k_blocks=512,
+                                weight_dtype=torch.bfloat16, policy="auto",
+                                candidate_budget_bytes=512 << 20)
+scratch = torch.empty(plan.workspace_bytes, device=device, dtype=torch.uint8)
+selected = dsa.selection_cp_forward(qi, global_pooled_k, weights, plan=plan, workspace=scratch)
+ids, logits = selected
+```
+
+Each document length must be a positive multiple of four, packed tokens must fit signed int32, and each source rank
+must own at least one complete block. Source rank `r` owns tokens in `plan.source_offsets[r:r+2]` (half-open);
+partitioning the block count this way permits unequal source lengths. The caller supplies contiguous BF16
+`qi[T_source,64,128]`, BF16 `global_pooled_k[T_global/4,1,128]` in original document order, and
+`weights[T_source,64]` in the declared BF16 or FP32 dtype. The caller owns pooling and gathers.
+
+The result contains local source rows in input order. `block_ids` is int32, `scores` is FP32, both
+`[T_source,top_k_blocks]` with 1–2048 slots. For zero-based document token position `p`, eligible IDs
+are below `(p+1)//4`. Invalid pairs are `(-1,-inf)`. Raw logits are paired with IDs and slot order is unspecified.
+`deterministic=True` selects the smaller document-local ID at an exact boundary tie. The discrete selector
+runs without autograd. Use the explicit indexer backward for the auxiliary loss.
+
+The default policy is contiguous. Zigzag pairs early and late document fragments.
+The [planner study](../../../benchmark/csa/selection_cp_planner.md) gives the decision rule, profiling methodology and measured results.
+With `policy="auto"`, the profile-free planner counts causal query/block pairs, balances light and heavy
+source ranks by exchanging parts of long documents, and considers per-document zigzag for compact packs.
+For mixed packs, it also considers moving just the suffixes of long documents from ranks above the mean
+workload to ranks below it. Short documents stay on their source ranks. Each transfer fits the receiver's
+row capacity and moves at most the work needed by both ranks to reach the mean. The plan reports
+`long-tail` for this group-wide assignment or `domain-long-tail` for balancing within each fast domain.
+With a declared fast domain, auto also considers `long-zigzag` when dominant documents can be
+striped into early/late pieces above the fragment floor. Shorter spans retain their source owners.
+Auto checks actual destination row capacity and peak work even when retained rows span several
+source shards. A small premium over the cheapest layout is allowed to distribute early and late
+queries more evenly.
+Optional `rank_domain_ids` is a host sequence of nonnegative integers in CP-group rank order. Give ranks on the
+same fast interconnect the same ID. Distinct IDs can be interleaved. Without a hint, every rank is treated
+as a separate domain. All ranks must supply the same map. The heuristic accounts for critical-rank compute,
+outgoing and incoming bytes, cross-domain payload per rank in each declared domain, staging and peer
+count. Before searching across domains, auto compares even perfect compute balance plus one shard's
+copy allowance against the source layout. Single-document pairing uses an external allowance
+when domain means are skewed. This keeps low-work packs local. The routing estimate accounts
+for shared external traffic and the busiest individual external sender or receiver. Auto requires more than
+10% estimated savings to migrate. Cross-domain candidates must also improve on the best admitted
+local layout. The extra margin increases with the fraction of rows that cross domains and reaches
+its full value when half the pack moves externally. The maximum margin is 5% for skewed domain
+loads and 10% when domain-average work is already balanced.
+
+Selection can exchange Q and weights in one batch of peer operations, followed by a batch that
+returns IDs and scores. It uses contiguous tensor slices when every rank has a peer, at least half
+the rows stay on their source rank across the group, and each rank has a bounded number of ranges.
+Other layouts use split-size all-to-all. Ranks with a few contiguous ranges can omit their local
+split and copy retained rows directly. Both routes restore results to the original query order.
+
+For a single document, auto can settle on the fixed zigzag assignment as length grows.
+It compares the extra half-shard of traffic and peer startup with the mean causal work per rank.
+Once that premium fits 5% of the work, a feasible zigzag within 5% of the chosen score can take precedence.
+The same migration and domain guards apply. The crossover depends on group size, topology and payload.
+
+`plan.policy` reports the selected layout. With auto, `plan.cost_source` is `heuristic` and
+`plan.candidate_costs` contains (layout name, relative cost) pairs for evaluated candidates.
+Contiguous has cost 1.0. A cost of 0.8 means the heuristic scores that layout 20% below contiguous
+for this pack and topology. The score is dimensionless. Fixed layouts report `fixed` and an empty tuple.
+
+`max_tokens_per_rank` caps destination rows and defaults to twice the largest source. `min_chunk_tokens`
+constrains newly created adaptive fragments. `candidate_budget_bytes` limits compact FP32 logits per window.
+Preparation records the maximum query and key lengths for each window and caps it at 65,535 packed spans
+to fit the native SM90 launch grid.
+`plan.workspace_bytes` additionally accounts for live communication buffers, used row permutations and repacked key
+values. The plan holds immutable device metadata. Allocate separate disjoint workspace for concurrent executions,
+order cross-stream use explicitly, and keep the group, metadata and operands alive until work completes.
+An unchanged packed layout can reuse its plan and scratch across layers. Changed document cuts require fresh preparation.
+Explicit outputs `out_block_ids` and `out_scores` support writing into a layer's saved storage.
+Default outputs survive subsequent workspace reuse. Distributed CUDA Graph replay is unverified.
+
+The [training example](../../../benchmark/csa/selection_cp_training.py) gathers pooled indexer keys and uncompressed main attention KV across
+unequal source lengths. Sparse attention reads four original KV rows per selected block plus the incomplete causal
+tail. The example computes the detached teacher and globally normalized KL. On SM90 its teacher accepts up to
+2,176 token slots, so the largest supported `--top-k` in the example’s 128-block increments is 512. Its backward reduces main attention
+KV gradients to their owners and applies the indexer compressor
+backward separately to each loss rank's BF16 gradient before FP32 accumulation. It uses nonoverlapping pooling
+(`coff=1`). Overlapping pooling at a document-internal rank seam needs the preceding block.
+
+**TODO** Extend CP training to gather compressed main attention KV, use selected block IDs to address its rows,
+and propagate attention gradients through the main KV compressor. Validate this path across rank boundaries.
