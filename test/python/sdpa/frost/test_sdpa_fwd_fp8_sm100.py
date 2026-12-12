@@ -2604,6 +2604,16 @@ class TestNativeFp8Decode:
     test_score_release = staticmethod(_decode.test_native_fp8_decode_score_release)
 
 
+@pytest.mark.L1
+@pytest.mark.skipif(_SM != 100, reason="native FP8 decode lowering is selected on SM100")
+class TestNativeFp8DecodePageChunks:
+    """Paged D128 swap-AB across page sizes: the block-table chunks the TMA warp reads ahead."""
+
+    from sdpa.frost import native_fp8_decode_sm100 as _decode
+
+    test_page_chunks = staticmethod(_decode.test_native_fp8_decode_page_chunks)
+
+
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in (100, 103), reason="paged D64 swap-AB serves SM100 and SM103")
 class TestNativeFp8D64PagedDecode:
