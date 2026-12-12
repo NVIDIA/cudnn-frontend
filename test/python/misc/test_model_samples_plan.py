@@ -2885,7 +2885,7 @@ def test_what_a_recorded_sequence_holds_is_held_against_the_plan(monkeypatch):
     nodes = [("kernel", own), ("kernel", norm), ("kernel", step), ("kernel", norm), ("kernel", multiply), ("fill", ""), ("kernel", own), ("kernel", own)]
     tail = [("copy", ""), ("kernel", own), ("kernel", own), ("kernel", own)]
     counts, sentences = census.recorded_launches(nodes + tail, sites, copies=1, updates=3)
-    assert sentences == [] and counts == {"launches": 12, "held": 4, "lookup": 1, "token_choice": 3, "copies": 1, "updates": 3}
+    assert sentences == [] and counts == {"launches": 12, "held": 4, "lookup": 1, "recording_only": 0, "token_choice": 3, "copies": 1, "updates": 3}
     missing = [node for node in nodes if node[1] != step] + tail
     assert census.recorded_launches(missing, sites)[1] == ["the recorded sequence holds 0 launches of gdn_decode_fused, the plan 1"]
     twice = nodes + [("kernel", norm)] + tail
@@ -2914,6 +2914,144 @@ def test_what_a_recorded_sequence_holds_is_held_against_the_plan(monkeypatch):
             == "the recorded step does not hold the launches of the plan: the recorded sequence holds 0 launches of gdn_decode_fused, the plan 1"
         )
         assert session.recorded is None and graphs.built[-1].released and session.python_reason == ""
+
+
+def test_what_only_a_recording_holds_is_counted_by_name_when_the_step_is_recorded(monkeypatch):
+    """``census.recorded_launches`` with a row that states what only a recording holds, on the recorded step of the dense
+    sample's default run as the CUDA runtime stated its 27 nodes on a compute-capability-10.0 GPU (the names of the
+    entries' and the libraries' kernels cut to their heads, PyTorch's as the runtime spells them, mangled).  Node 3 is
+    the fill of the fused step's reader tickets.  Stated, it is counted by its name and held to the stated count: the
+    27 launches are the 19 of the blocks, the lookup, the fill, 2 of the token choice, the copy and 3 updates.  Not
+    stated, it is one more launch in the remainder of the token choice -- which is how a recording came to hold a
+    launch that nobody named.  A stated fill that is missing or there twice fails with its sentence, a fill of another
+    type is not that fill, two rows that state the same kernel are counted together, and a session that records a
+    sequence that fails keeps none.  The line a run prints names the fill with its count, in both of its forms: a
+    launch of the recorded step that the same step launched from Python does not have."""
+    from model_samples import census
+    from model_samples.providers import fe
+
+    multiply = (
+        "_ZN7cutlass13device_kernelINS_4gemm6kernel13GemmUniversalIN4cute5tupleIJiiiiEEENS1_10collective13CollectiveMmaINS1_35MainloopSm100TmaUmmaWarpSpecialized"
+        "ILi13ELi2ELi4ENS5_IJNS4_1CILi1EEESB_SB_EEENS_4arch5Sm100EEENS5_IJNSA_ILi64EEESG_NSA_ILi128EEEEEENS_12float_e4m3_tE"
+    )
+    norm, splitk = "cudnn_kernel_frost_add_rms_norm_quant_h5120", "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm100_splitk"
+    swiglu, projection = "cudnn_kernel_frost_swiglu_fp4_decode_h5120", "cudnn_kernel_frost_fp8_projection_decode_n16384k5120"
+    step = [  # (block, layer, the kernel's id, who compiled it, its name in a node): the wiring of the two-layer model on the stack native
+        (
+            "embedding",
+            -1,
+            "embedding_gather",
+            "PyTorch",
+            "_ZN2at6native44_GLOBAL__N__b23ef953_11_Indexing_cu_89862edb21indexSelectSmallIndexIN3c108BFloat16EijLi2ELi2ELin2EEE",
+        ),
+        ("add_norm_quantize", 0, "add_norm_quant", "cuDNN FE", norm),
+        ("projection.fp8.in", 0, "fp8_projection", "cuDNN FE", projection),
+        ("linear_attention.step", 0, "gdn_decode_fused", "cuDNN FE", "cudnn_kernel_frost_gdn_decode_fused_Cfg"),
+        ("projection.fp8.out", 0, "cublaslt_fp8_gemm", "FlashInfer", multiply),
+        ("add_norm_quantize", 0, "add_norm_quant", "cuDNN FE", norm),
+        ("mlp.gate_up", 0, "swiglu_fp4", "cuDNN FE", swiglu),
+        ("mlp.down", 0, "fi_mm_fp4", "FlashInfer", splitk),
+        ("add_norm_quantize", 1, "add_norm_quant", "cuDNN FE", norm),
+        ("projection.fp8.in", 1, "fp8_projection", "cuDNN FE", projection),
+        ("attention.prepare", 1, "attention_prepare", "cuDNN FE", "cudnn_kernel_frost_attention_prepare_h24"),
+        ("attention.core", 1, "fi_decode_attention", "FlashInfer", "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64MultiCtas"),
+        ("attention.gate_quantize", 1, "gate_quant", "cuDNN FE", "cudnn_kernel_frost_attention_gate_quant_Cfg"),
+        ("projection.fp8.out", 1, "cublaslt_fp8_gemm", "FlashInfer", multiply),
+        ("add_norm_quantize", 1, "add_norm_quant", "cuDNN FE", norm),
+        ("mlp.gate_up", 1, "swiglu_fp4", "cuDNN FE", swiglu),
+        ("mlp.down", 1, "fi_mm_fp4", "FlashInfer", splitk),
+        ("add_norm_quantize", 2, "add_norm_quant", "cuDNN FE", norm),
+        ("output_head.quantize", -1, "row_quantize_fp4", "cuDNN FE", "cudnn_kernel_frost_row_quantize_fp4_w5120"),
+        (
+            "output_head",
+            -1,
+            "fi_mm_fp4",
+            "FlashInfer",
+            "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm100Sm100BlockScaledPersistentDenseGemmKernel",
+        ),
+    ]
+    filled = "_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIiEESt5arrayIPcLm1EELb0EEEviT0_T1_"  # node 3 of that recording
+    add = "_ZN2at6native29vectorized_elementwise_kernelILi2ENS0_21CUDAFunctorOnSelf_addIlEESt5arrayIPcLm2EELb0EEEviT0_T1_"
+    chosen = [
+        ("kernel", "_ZN2at6native13reduce_kernelILi512ELi1ENS0_8ReduceOpIN3c108BFloat16ENS0_9ArgMaxOpsIfEEjlLi4ELi4EEEEEvT1_"),
+        (
+            "kernel",
+            "_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel_cudaERNS_18TensorIteratorBaseEENKUlvE1_clEvENKUlvE1_clEvEUliE_St5arrayIPcLm2EE",
+        ),
+    ]
+    tail = [("copy", ""), ("kernel", add), ("kernel", add), ("kernel", add.replace("ILi2E", "ILi4E").replace("addIlE", "addIiE"))]
+    blocks = [("kernel", name) for *_, name in step]
+    nodes = [*blocks[:3], ("kernel", filled), *blocks[3:], *chosen, *tail]
+    what = "the fill of the reader tickets of cudnn.GdnDecodeFused"
+    fill = census.RecordingOnly(what, fe.TICKET_FILL, ("cudnn.GdnDecodeFused", 1, 512), 1)
+
+    def sites(stated=(fill,), also=()):
+        recording = {"gdn_decode_fused": stated, "gate_quant": also}  # ``also``: what the call of a second entry states
+        made = [
+            census.Site(block, layer, (census.Kernel(kernel_id, origin, "exact", 1),), recording=recording.get(kernel_id, ()))
+            for block, layer, kernel_id, origin, _ in step
+        ]
+        return [*made, census.Site("token_choice", -1, (census.Kernel("pytorch", "PyTorch", "host"),))]
+
+    held = {"launches": 27, "held": 19, "lookup": 1, "recording_only": 1, "token_choice": 2, "copies": 1, "updates": 3}
+    assert len(nodes) == 27 and census.recorded_launches(nodes, sites()) == (held, [])
+    assert census.recorded_launches(nodes, sites(()))[0] == {**held, "recording_only": 0, "token_choice": 3}, "not stated: it hides in the token choice"
+    missing, twice = [node for node in nodes if node[1] != filled], [*nodes[:3], ("kernel", filled), *nodes[3:]]
+    assert census.recorded_launches(missing, sites())[1] == [f"the recorded sequence holds 0 launches of {what}, the plan's rows state 1 for a recording"]
+    assert census.recorded_launches(twice, sites())[1] == [f"the recorded sequence holds 2 launches of {what}, the plan's rows state 1 for a recording"]
+    other = [(kind, name.replace("FillFunctorIiE", "FillFunctorIfE")) for kind, name in nodes]  # a fill of a float tensor is another kernel
+    assert census.recorded_launches(other, sites())[1] == [f"the recorded sequence holds 0 launches of {what}, the plan's rows state 1 for a recording"]
+    bare = [*nodes[:21], *tail]  # the blocks, the fill and the step's own tail, and no launch of the token choice
+    assert census.recorded_launches(bare, sites())[1] == [
+        "the recorded sequence holds 25 launches and the plan's blocks, what only a recording holds, the copy of the chosen ids and the position updates "
+        "are 25: none is left for the token choice"
+    ]
+    # two entries that state the same kernel under their own names: its launches are counted once, for both together
+    other = fill._replace(what=what.replace("GdnDecodeFused", "GdnVerifyFused"), scratch=("cudnn.GdnVerifyFused", 2, 512))
+    assert census.recorded_launches(twice, sites(also=(other,))) == ({**held, "launches": 28, "recording_only": 2}, [])
+    assert census.recorded_launches(nodes, sites(also=(other,)))[1] == [
+        f"the recorded sequence holds 1 launch of {what} and {other.what}, the plan's rows state 2 for a recording"
+    ]
+    # through a session: the fill is held when the step is recorded, and the line of the run names it
+    with _recording(monkeypatch) as (session, graphs):
+        monkeypatch.setattr(census, "expected", lambda plan, model, rows=None: sites())
+        session.reset(fresh=True)
+        graphs.stated = nodes
+        assert session.record_step() == "" and session.recorded.launches == held and session.recorded.only == ((what, 1),)
+        assert session.recorded.text() == (
+            "step recorded: 27 launches, as the CUDA runtime states the recorded sequence -- 19 of the plan's block launches held kernel by kernel, the lookup, "
+            f"1 that only a recording holds ({what}), 2 of the token choice, 1 copy of the chosen ids and 3 position updates -- replayed once per token"
+        )
+        session.reset(fresh=True)
+        graphs.stated = None  # an installation that does not state the sequence: the plan's count, and the fill the rows state
+        assert session.record_step() == "" and session.recorded.launches is None
+        assert session.recorded.text() == (
+            f"step recorded: by the plan 20 launches of its blocks and 1 that only a recording holds ({what}), then the token choice, "
+            "1 copy of the chosen ids and 3 position updates (this installation does not state what the recorded sequence holds); replayed once per token"
+        )
+        for wrong, count in ((missing, 0), (twice, 2)):
+            session.reset(fresh=True)
+            graphs.stated = wrong
+            with pytest.raises(ValueError) as raised:
+                session.record_step()
+            assert str(raised.value) == (
+                f"the recorded step does not hold the launches of the plan: the recorded sequence holds {count} launch{'es' if count != 1 else ''} of {what}, "
+                "the plan's rows state 1 for a recording"
+            )
+            assert session.recorded is None and graphs.built[-1].released
+        # a plan no row of which states such a launch: the line a run printed before, word for word
+        monkeypatch.setattr(census, "expected", lambda plan, model, rows=None: sites(()))
+        session.reset(fresh=True)
+        graphs.stated = missing
+        assert (
+            session.record_step() == ""
+            and session.recorded.only == ()
+            and session.recorded.text()
+            == (
+                "step recorded: 26 launches, as the CUDA runtime states the recorded sequence -- 19 of the plan's block launches held kernel by kernel, the lookup, "
+                "2 of the token choice, 1 copy of the chosen ids and 3 position updates -- replayed once per token"
+            )
+        )
 
 
 def test_the_checks_of_a_replayed_run_launch_its_steps_again_from_python(monkeypatch):

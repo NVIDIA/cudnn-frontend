@@ -396,22 +396,25 @@ def test_bi_short_gqa_query_leads_unpacked_while_unpacked_grid_fits(device_cc):
 @pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3)])
 @pytest.mark.parametrize("thd", [False, True])
 def test_bi_causal_prefill_leads_plain_lpt_while_kv_fits_l2(device_cc, thd):
-    """A causal SM100 / SM103 BI prefill whose whole K/V fits the device L2 leads plain LPT; one byte less of L2 and it
-    leads the per-head L2 choice again. SM90 keeps the per-head choice whatever the L2."""
+    """A causal SM100 / SM103 BI prefill whose whole K/V fits the device L2 leads plain LPT on the placements that weigh
+    the fit (the single-Q body, and the 2-Q body in the prefill class); one byte less of L2 and they lead the per-head L2
+    choice again. SM90 keeps the per-head choice whatever the L2."""
     from cudnn.frost.tile_dsl.constants import SCHED_LPT, SCHED_LPT_L2
 
     b, h_kv, s, d = 4, 8, 2048, 128
     kv_bytes = b * h_kv * s * 2 * d * 2
     shape = dict(device_cc=device_cc, b=b, h_q=32, h_kv=h_kv, d_qk=d, d_v=d, page_size=64, s_q=s, s_kv=s, thd=thd)
-    fits = _bi_plans(**shape, device_l2_bytes=kv_bytes)
-    spills = _bi_plans(**shape, device_l2_bytes=kv_bytes - 1)
-    unknown = _bi_plans(**shape)
-    assert fits and spills and unknown
-    lead = [p[0][1].sched_policy for p in (fits, spills, unknown)]
-    if device_cc == (9, 0):
-        assert len(set(lead)) == 1, lead
-    else:
-        assert lead == [SCHED_LPT, SCHED_LPT_L2, SCHED_LPT_L2], lead
+    weighed = [(None, None)] if device_cc == (9, 0) else [("sdpa_fwd_sm100_bi", None), ("sdpa_fwd_sm100_bi_multi_q", "prefill_optimized")]
+    for name, bi_class in weighed:
+        cls = {} if bi_class is None else dict(bi_class=bi_class)
+        fits = _bi_plans(**shape, **cls, device_l2_bytes=kv_bytes)
+        spills = _bi_plans(**shape, **cls, device_l2_bytes=kv_bytes - 1)
+        unknown = _bi_plans(**shape, **cls)
+        lead = [next(k.sched_policy for n, k in p if name in (None, n)) for p in (fits, spills, unknown)]
+        if device_cc == (9, 0):
+            assert len(set(lead)) == 1, lead
+        else:
+            assert lead == [SCHED_LPT, SCHED_LPT_L2, SCHED_LPT_L2], (name, lead)
 
 
 @pytest.mark.parametrize("device_cc", [(9, 0), (10, 0), (10, 3), (10, 7)])
@@ -452,12 +455,27 @@ def test_bi_class_admits_the_same_graphs_on_every_blackwell_arch(device_cc):
         facts.update(wants_stats=True, batch_invariant=True, device_cc=device_cc, device_sm_count=148, **kw)
         return {names[p.engine_id] for p in recommend("A", ga.SdpaGraphFacts(**facts), offered)}
 
-    assert plans() == {bi} and plans(d_qk=128, d_v=128) == {bi}
+    # The SM100 / SM103 2-Q placement also serves the D128 prefill (S_q * G > 128 packed rows).
+    multi_q = set() if device_cc == (10, 7) else {"sdpa_fwd_sm100_bi_multi_q"}
+    assert plans() == {bi} and plans(d_qk=128, d_v=128) == {bi} | multi_q
     assert plans(has_bias=True) == set()
     assert plans(has_kv_mask=True) == set()
     assert plans(has_score_max=True) == set()
     assert plans(d_qk=96, d_v=96) == set()
     assert plans(d_qk=128, d_v=128, kv_dtype=data_type.FP8_E4M3, uniform_dtype=False) == set()
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("thd", [False, True])
+@pytest.mark.parametrize("s_q, s_kv", [(512, 32768), (4096, 4096)])
+def test_bi_d128_prefill_2q_leads_only_in_the_prefill_class(device_cc, thd, s_q, s_kv):
+    """A D128 prefill leads with the 2-Q placement in the prefill-optimized class only; the decode-optimized class leads
+    with the single-Q placement and still offers the 2-Q one."""
+    shape = dict(device_cc=device_cc, b=8, h_q=32, h_kv=8, d_qk=128, d_v=128, page_size=64, s_q=s_q, s_kv=s_kv, thd=thd)
+    decode = _bi_plans(**shape)
+    prefill = _bi_plans(**shape, bi_class="prefill_optimized")
+    assert decode[0][0] == "sdpa_fwd_sm100_bi" and any(n == "sdpa_fwd_sm100_bi_multi_q" for n, _ in decode), decode[:3]
+    assert prefill[0][0] == "sdpa_fwd_sm100_bi_multi_q", prefill[:2]
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
@@ -647,14 +665,13 @@ def test_bi_packed_plans_follow_the_launched_group(h_q, s_q, b):
 
 
 def test_sm90_whole_group_band():
-    """The SM90 three-WG body packs a non-dividing group whole on MTP graphs (S_q 2-16) at equal head dims, left-windowed or not;
-    single-row graphs, a widened right band, unequal head dims, longer graphs and dividing groups keep the divisor pack."""
+    """The SM90 three-WG body packs a non-dividing group whole on decode / MTP graphs (S_q 1-16) at equal head dims, left-windowed
+    or not; a widened right band, unequal head dims, longer graphs and dividing groups keep the divisor pack."""
     from cudnn.sdpa.fwd.config_sm90 import pack_group, packs_whole_group
 
     for d in (64, 128, 192, 256, 512):
-        for s_q in (2, 4, 16):
+        for s_q in (1, 4, 16):
             assert packs_whole_group(6, s_q, d, d, False)
-    assert not packs_whole_group(6, 1, 128, 128, False)
     assert not packs_whole_group(6, 17, 128, 128, False)
     assert not packs_whole_group(6, 4, 192, 128, False)
     assert not packs_whole_group(6, 4, 128, 128, True)

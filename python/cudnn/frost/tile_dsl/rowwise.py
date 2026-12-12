@@ -7,7 +7,8 @@ A row kernel launches one thread block per row.  Every thread owns a few element
 registers, and the block then needs ONE result in every thread: the row's sum of squares, its maximum magnitude, its maximum
 with the position of that maximum.  :func:`block_reduce` is that step -- warp shuffles, one shared-memory word per warp, one
 thread-block barrier, a second warp level -- with the things that decide a kernel's bytes and its safety stated as arguments
-instead of being re-derived in every kernel.
+instead of being re-derived in every kernel.  A kernel that needs TWO row sums at one point (the sums of squares of two halves
+of a row) takes both from ONE call, ``kind="sum_pair"``: two words per warp and still one barrier.
 
 THE ORDER OF A SUM IS PART OF THE BYTES.  fp32 addition is not associative, so two reductions of the same 640 partial sums that
 pair the lanes in another order return totals that differ in the last bit on some rows, and a normalized row then differs in
@@ -25,6 +26,12 @@ some elements.  ``order`` therefore has no default for ``kind="sum"``:
 Every order leaves the same bits in every thread of the block.  ``"max"`` and ``"max_index"`` are exact in any order and take
 ``order=None``.
 
+``kind="sum_pair"`` reduces TWO partial sums per thread, each over the ``"ascending"`` tree: lane 0 of each warp stores the
+warp's first sum to word ``warp`` and its second to word ``warps + warp`` in front of the ONE barrier, and both second levels
+run behind it.  Each total has the bits ``kind="sum", order="ascending"`` returns for that value alone (the same additions in
+the same pairing; only their order in the instruction stream differs).  Built for ``order="ascending"``; ``"descending"`` is
+refused at trace time.
+
 WHAT A CALL EMITS.  No mbarrier, no cluster operation, no loop with a run-time trip count.
 
     barrier                        kind                participants     issuing lanes              guard
@@ -35,7 +42,8 @@ WHAT A CALL EMITS.  No mbarrier, no cluster operation, no loop with a run-time t
     buffer        dtype x words                     writer                        reader                               refilled in a launch
     warp slots    fp32 x slot_words(kind, warps)    lane 0 of warp w: word w      behind the barrier: lanes            no: one store phase, one
                                                     (and warps + w for the        0 .. warps-1 of every warp,          load phase -> nothing
-                                                    index), before the barrier    word = lane                          releases it
+                                                    index or the second sum),     word = lane (and warps + lane)       releases it
+                                                    before the barrier
 
 Lanes address the slots at a 4-byte stride (one word per lane in an access phase: never a multiple of the 128-byte bank cycle);
 no descriptor reads them, so there is no swizzle.
@@ -51,6 +59,11 @@ CALLER OBLIGATIONS.
 * ONE slot array per call, from the kernel's one shared-memory allocator.  A second reduction takes its own array: two calls on
   one array would refill a buffer behind a barrier while loads of the first fill can still be pending, which is the hazard
   ``tile_dsl.consume`` exists for.
+* A slot load is CONSUMED in front of the kernel's next thread-block barrier.  Where a second call follows, the value its lane 0
+  stores must depend on the first call's result (a maximum of values normalized by the row sum does): that store, in front of
+  the second barrier, is what orders the read of the first call's loads before it.  Two calls whose values do not depend on
+  each other give the compiler no such order (it can place the second level of the first sum behind the second barrier), so
+  two independent sums are ONE ``"sum_pair"`` call, never two ``"sum"`` calls.
 * No value is a NaN.  A ``"max"`` or ``"max_index"`` value is any other fp32 value, of either sign: the lanes past the warp count
   hold ``-inf``, the identity of a maximum, so the result is the block's maximum at every warp count (a kernel's maximum of
   magnitudes is the usual case and never sees the identity).  The warp maximum is ``redux.sync.max.f32`` where the compile
@@ -84,7 +97,8 @@ from .tma import ld_global_v4, st_global_v2, st_global_v4
 WARP = 32
 BUTTERFLY_STEPS = 5  # the offsets 1, 2, 4, 8, 16: the 32 lanes of a warp
 SUM_ORDERS = ("ascending", "descending")
-KINDS = ("sum", "max", "max_index")
+KINDS = ("sum", "max", "max_index", "sum_pair")
+TWO_WORD_KINDS = ("max_index", "sum_pair")  # two slot words per warp
 
 
 def _arch_has_redux_f32(arch) -> bool:
@@ -108,12 +122,13 @@ def _check_warps(warps, who: str) -> None:
 
 def slot_words(kind: str, warps: int) -> int:
     """The fp32 shared-memory words ONE :func:`block_reduce` call of ``kind`` needs at ``warps`` warps: ``warps`` for ``"sum"`` and
-    ``"max"``, ``2 * warps`` for ``"max_index"`` (the warp maxima, then the bits of their indices).  Plain arithmetic: usable where
-    a kernel sizes its allocation and in a config module without the DSL's tracing."""
+    ``"max"``, ``2 * warps`` for ``"max_index"`` (the warp maxima, then the bits of their indices) and for ``"sum_pair"`` (the
+    warp sums of the first value, then those of the second).  Plain arithmetic: usable where a kernel sizes its allocation and in
+    a config module without the DSL's tracing."""
     if kind not in KINDS:
         raise ValueError(f"slot_words: kind must be one of {KINDS}, got {kind!r}")
     _check_warps(warps, "slot_words")
-    return 2 * warps if kind == "max_index" else warps
+    return 2 * warps if kind in TWO_WORD_KINDS else warps
 
 
 def _check_slots(element_type, words, kind: str, warps: int) -> None:
@@ -151,6 +166,29 @@ def _block_sum_descending(value, lane, warp, slots, warps: cutlass.Constexpr[int
     for step in cutlass.range_constexpr(levels):
         total = total + cute.arch.shuffle_sync_bfly(total, offset=(warps // 2) >> step)
     return total
+
+
+@cute.jit
+def _block_sum_pair_ascending(first, second, lane, warp, slots, warps: cutlass.Constexpr[int]):
+    """Two ``"ascending"`` sums behind ONE barrier: per value the additions of :func:`_block_sum_ascending`, in its pairing."""
+    for step in cutlass.range_constexpr(BUTTERFLY_STEPS):
+        first = first + cute.arch.shuffle_sync_bfly(first, offset=1 << step)
+    for step in cutlass.range_constexpr(BUTTERFLY_STEPS):
+        second = second + cute.arch.shuffle_sync_bfly(second, offset=1 << step)
+    if lane == 0:
+        slots[warp] = first
+        slots[warps + warp] = second
+    cute.arch.barrier()
+    total_first = cutlass.Float32(0)
+    total_second = cutlass.Float32(0)
+    if lane < warps:
+        total_first = slots[lane]
+        total_second = slots[warps + lane]
+    for step in cutlass.range_constexpr(BUTTERFLY_STEPS):
+        total_first = total_first + cute.arch.shuffle_sync_bfly(total_first, offset=1 << step)
+    for step in cutlass.range_constexpr(BUTTERFLY_STEPS):
+        total_second = total_second + cute.arch.shuffle_sync_bfly(total_second, offset=1 << step)
+    return total_first, total_second
 
 
 @cute.jit
@@ -205,31 +243,39 @@ def block_reduce(value, lane, warp, slots, warps, *, kind, order, index_limit=No
 
     ``value``        ``"sum"``: the thread's partial sum (``Float32``).  ``"max"``: the thread's maximum (``Float32``, of
                      either sign; usually a maximum of magnitudes).  ``"max_index"``: a pair ``(Float32, Int32)`` -- the
-                     thread's best value and its index, an index in ``[0, index_limit)``.  No value is a NaN.
+                     thread's best value and its index, an index in ``[0, index_limit)``.  ``"sum_pair"``: a pair
+                     ``(Float32, Float32)`` -- the thread's two partial sums.  No value is a NaN.
     ``lane, warp``   the caller's ``thread index % 32`` and ``thread index // 32`` (traced ``Int32``), see the module text.
     ``slots``        an fp32 shared-memory tensor of at least ``slot_words(kind, warps)`` words, used by THIS call only.
     ``warps``        a Python int, the block's full warps, 1 .. 32.
-    ``kind``         keyword-only, required: ``"sum"``, ``"max"`` or ``"max_index"``.
-    ``order``        keyword-only, required: one of ``SUM_ORDERS`` for a sum (it changes bytes); ``None`` for the two maxima.
+    ``kind``         keyword-only, required: ``"sum"``, ``"max"``, ``"max_index"`` or ``"sum_pair"``.
+    ``order``        keyword-only, required: one of ``SUM_ORDERS`` for a sum (it changes bytes), ``"ascending"`` for a pair of
+                     sums; ``None`` for the two maxima.
     ``index_limit``  ``"max_index"`` only, required there: a Python int above every index (at most ``2**31 - 1``).
 
     Returns a ``Float32`` -- or ``(Float32, Int32)`` for ``"max_index"``: the block's maximum and the LOWEST index that holds
-    it.  When a maximum is a zero and zeros of both signs hold it, the sign of the returned zero is not part of the contract
-    (with an index: the index is the lowest of them).
+    it; or ``(Float32, Float32)`` for ``"sum_pair"``: the two row totals, in the order of ``value``.  When a maximum is a zero
+    and zeros of both signs hold it, the sign of the returned zero is not part of the contract (with an index: the index is the
+    lowest of them).
 
     Plain Python at trace time: every refusal below is a ``ValueError`` raised before any operation is emitted -- an unknown
     ``kind`` or ``order``, an ``order`` given to a maximum, ``warps`` that is not an int in 1 .. 32, a missing or non-int
     ``index_limit``, an ``index_limit`` given to another kind, a slot tensor that is not fp32 or is statically smaller than the
     call needs.
-    ``order="descending"`` with a warp count that is not a power of two is refused the same way."""
+    ``order="descending"`` with a warp count that is not a power of two is refused the same way, and so are
+    ``kind="sum_pair"`` with ``order="descending"`` and a ``"sum_pair"`` value that is not a pair."""
     if kind not in KINDS:
         raise ValueError(f"block_reduce: kind must be one of {KINDS}, got {kind!r}")
     _check_warps(warps, "block_reduce")
     if kind != "max_index" and index_limit is not None:
         raise ValueError(f"block_reduce: index_limit belongs to kind='max_index', got it with kind={kind!r}")
-    if kind == "sum":
+    if kind in ("sum", "sum_pair"):
         if order not in SUM_ORDERS:
             raise ValueError(f"block_reduce: a sum needs order in {SUM_ORDERS} (the order changes the result's bits), got {order!r}")
+        if kind == "sum_pair" and order != "ascending":
+            raise ValueError(f"block_reduce: kind='sum_pair' is built for order='ascending', got {order!r}")
+        if kind == "sum_pair" and (not isinstance(value, (list, tuple)) or len(value) != 2):
+            raise ValueError(f"block_reduce: kind='sum_pair' reduces a pair (first sum, second sum), got {value!r}")
         if order == "descending" and warps & (warps - 1):
             raise ValueError(f"block_reduce: order='descending' is defined for a power-of-two warp count, got {warps}")
     elif order is not None:
@@ -242,6 +288,8 @@ def block_reduce(value, lane, warp, slots, warps, *, kind, order, index_limit=No
         if order == "descending":
             return _block_sum_descending(value, lane, warp, slots, warps, warps.bit_length() - 1)
         return _block_sum_ascending(value, lane, warp, slots, warps)
+    if kind == "sum_pair":
+        return _block_sum_pair_ascending(value[0], value[1], lane, warp, slots, warps)
     redux = _target_has_redux_f32()
     if kind == "max":
         return _block_max(value, lane, warp, slots, warps, redux)

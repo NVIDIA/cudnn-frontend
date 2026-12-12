@@ -334,6 +334,34 @@ def test_dglu_activation_execute_declaration_and_alias(act_func):
                 )
 
 
+def test_dglu_activation_rejects_deterministic_dprob_overlap():
+    p = problem(False)
+    activation = p["activation"].fill_(float("nan"))
+    # An aligned FP32 view starting inside the BF16 output, not at its base.
+    dprob = activation.reshape(-1)[16 : 16 + 2 * p["dp"].numel()].view(torch.float32).view_as(p["dp"])
+    dprob.fill_(1.25)
+    outputs = {"activation": activation, "dprob": dprob}
+    before = {name: tensor.clone() for name, tensor in outputs.items()}
+
+    with pytest.raises(ValueError, match="activation output must not overlap dprob_tensor"):
+        cudnn.grouped_gemm_dglu_wrapper_sm100(
+            p["a"],
+            p["c"],
+            None,
+            p["offsets"],
+            p["alpha"],
+            p["beta"],
+            p["prob"],
+            dprob,
+            b_tensor=p["b"],
+            act_func="dgeglu",
+            activation_tensor=activation,
+            deterministic=True,
+        )
+
+    assert_bitwise(outputs, before)
+
+
 @pytest.mark.parametrize("act_func", ACT_FUNCS)
 @pytest.mark.parametrize("wrapper", [False, True])
 def test_dglu_activation_rejects_blockscaled(wrapper, act_func):
@@ -588,6 +616,17 @@ def exact_glu_inputs(m, k, two_n, experts):
 )
 def test_dswiglu_activation_is_bitwise_forward_glu_output(discrete, vector_f32, glu_layout, n):
     """h equals the forward GLU D byte for byte when C holds the forward pre-activation."""
+    check_activation_matches_forward(discrete, vector_f32, glu_layout, n)
+
+
+@pytest.mark.parametrize("situ_betas", [(4.0, 25.0), (2.0, 8.0)], ids=["packed_default", "scalar_custom"])
+def test_dsituglu_activation_matches_forward_glu_output(situ_betas):
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("BF16 dsituglu requires SM100/SM103")
+    check_activation_matches_forward(False, False, "gate_then_up", 256, situ_betas)
+
+
+def check_activation_matches_forward(discrete, vector_f32, glu_layout, n, situ_betas=None):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10 or cutedsl_too_old(cutedsl_state()[1]):
         pytest.skip("requires Blackwell and CuTe DSL>=4.7.0")
     if glu_layout == "gate_then_up" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
@@ -602,6 +641,8 @@ def test_dswiglu_activation_is_bitwise_forward_glu_output(discrete, vector_f32, 
     beta = torch.tensor([1.0, 4.0, 2.0, 0.5], device="cuda")
     prob = torch.rand(m, 1, 1, device="cuda")
     prob[::13] = 0
+    act_func = "swiglu" if situ_betas is None else "situglu"
+    activation_options = {} if situ_betas is None else dict(zip(("situ_beta1", "situ_beta2"), situ_betas))
     forward = cudnn.grouped_gemm_glu_wrapper_sm100(
         a1,
         None,
@@ -612,9 +653,10 @@ def test_dswiglu_activation_is_bitwise_forward_glu_output(discrete, vector_f32, 
         c_dtype=torch.bfloat16,
         d_dtype=torch.bfloat16,
         vector_f32=vector_f32,
-        act_func="swiglu",
+        act_func=act_func,
         generate_c=True,
         glu_layout=glu_layout,
+        **activation_options,
     )
     saved = forward["c_tensor"][:, :, 0].float()
     # Save C pre-divided by beta; powers of two keep beta * C equal to the forward value.
@@ -640,26 +682,33 @@ def test_dswiglu_activation_is_bitwise_forward_glu_output(discrete, vector_f32, 
         beta,
         prob,
         dprob,
-        act_func="dswiglu",
+        act_func="d" + act_func,
         vector_f32=vector_f32,
         glu_layout=glu_layout,
         activation_tensor=activation,
         use_dynamic_sched=discrete,
         **weights,
+        **activation_options,
     )
     torch.cuda.synchronize()  # Retain the discrete weight owners until the launch completes.
     assert out["activation_tensor"] is activation
     valid = ends[-1]
     actual, expected = activation[:valid, :, 0], forward["d_tensor"][:valid].reshape(valid, n)
-    assert_bitwise({"activation": actual}, {"activation": expected})
+    if situ_betas is None:
+        assert_bitwise({"activation": actual}, {"activation": expected})
+    else:
+        # SiTU forward and the backward epilogue associate the soft caps
+        # differently before the final BF16 conversion.
+        torch.testing.assert_close(actual, expected, atol=4e-4, rtol=8e-3)
     assert torch.isnan(activation[valid:]).all()
     # Independent reference on the interleaved view of the saved pre-activation.
     interleaved = c
     if glu_layout == "gate_then_up":
         gate, up = c[:, :n, 0], c[:, n:, 0]
         interleaved = mkl(torch.stack((gate.reshape(m, n // 32, 32), up.reshape(m, n // 32, 32)), dim=2).reshape(m, 2 * n))
-    ref = reference(dict(activation=activation, c=interleaved, beta=beta, prob=prob), ends, act_func="dswiglu")
-    check_activation(actual, ref[:valid, :, 0])
+    if situ_betas is None:
+        ref = reference(dict(activation=activation, c=interleaved, beta=beta, prob=prob), ends, act_func="dswiglu")
+        check_activation(actual, ref[:valid, :, 0])
     assert actual.abs().max() > 0 and torch.equal(actual[::13], torch.zeros_like(actual[::13]))
 
 
