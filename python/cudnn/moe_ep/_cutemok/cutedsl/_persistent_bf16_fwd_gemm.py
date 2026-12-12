@@ -24,7 +24,7 @@ from .persistent_bf16_fwd_contract import (
     ACC_STAGES,
     AB_LOAD_WARP as TMA_WARP,
     BF16_IDLE_WARP,
-    CLC_WARP,
+    SCHEDULER_WARP,
     CLUSTER_SIZE,
     D_STAGES,
     FC1_CTA_M as CTA_M,
@@ -38,7 +38,7 @@ from .persistent_bf16_fwd_contract import (
 )
 
 CLUSTER_SHAPE = (CLUSTER_SIZE, 1, 1)
-IDLE_WARPS = (CLC_WARP, BF16_IDLE_WARP)
+IDLE_WARPS = (SCHEDULER_WARP, BF16_IDLE_WARP)
 
 A_BYTES = AB_STAGES * CTA_M * K_TILE * 2
 B_BYTES = AB_STAGES * LOGICAL_N * K_TILE * 2

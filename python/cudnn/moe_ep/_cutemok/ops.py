@@ -84,15 +84,27 @@ def schedule(
 
 
 def mxfp8_quantize(
-    x_bf16: torch.Tensor, return_normal: bool, return_transposed: bool
+    x_bf16: torch.Tensor,
+    return_normal: bool,
+    return_transposed: bool,
+    *,
+    out_normal: tuple[torch.Tensor, torch.Tensor] | None = None,
+    out_transposed: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """BF16 -> MXFP8 (e4m3 payload, one e8m0 scale per 32 elements along K).
 
     Returns (data, scale, transposed data, transposed scale); the pairs not asked for are ``None``.
+    Optional ``out_normal`` / ``out_transposed`` reuse pre-allocated output buffers.
     """
     from .cutedsl.mxfp8_quantize import mxfp8_quantize as impl
 
-    return impl(x_bf16, return_normal, return_transposed)
+    return impl(
+        x_bf16,
+        return_normal,
+        return_transposed,
+        out_normal=out_normal,
+        out_transposed=out_transposed,
+    )
 
 
 def copy_routed_rows(
