@@ -740,6 +740,7 @@ else:
                     checkpoint_every_n_tokens=ckpt_tokens,
                     checkpoint_dtype=torch.float32 if args.fp32_checkpoints else None,
                     batch_invariant=args.batch_invariant,
+                    output_context=True,
                 )
             else:  # gdn2
                 out = gated_delta_net_v2(
