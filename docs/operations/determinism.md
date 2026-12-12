@@ -62,6 +62,9 @@ under `cudnn.gemm`) is a direct-call step entry of the same kind.
 `cudnn.row_quantize.frost`) is a direct-call step entry of the same kind.
 `RowArgmaxDecode` (the row argmax decode step, also under
 `cudnn.row_argmax.frost`) is a direct-call step entry of the same kind.
+`AttentionGateRowQuantDecode` (the attention gate + row quantize decode step,
+also under `cudnn.attention_gate.frost`) is a direct-call step entry of the
+same kind.
 The block-sparse attention (BSA) APIs `block_sparse_attention_forward`,
 `block_sparse_attention_backward` and `block_sparse_attention_backward_metadata`
 are in `cudnn.ops`; their rows cover the blk64 kernels (`sparse_block_size=64`).
@@ -131,6 +134,7 @@ arbitrary user callbacks.
 | `MoeEp.training_wgrad` | wgrad | MXFP8 operands; BF16 or FP32 dW | Unsupported | Unsupported | Unverified for the current vendored snapshot. Snapshot `b3417a8e` passed replay, expert invariance and warm stress. |
 | `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
+| `AttentionGateRowQuantDecode` (attention gate + per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
 | `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `SwigluFp4Decode` (block-scaled FP4 gate / up product with SwiGLU for decode rows) | fprop (inference step) | FP4 E2M1 in / out with E4M3 block scales; FP32 accumulate; BF16 intermediate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -733,6 +737,35 @@ for replay, batch-invariance, and stress-test results.
   installed CuTe DSL's lowering of the exponential: the status holds on a
   fixed runtime, and a golden recorded on one runtime does not qualify
   another.
+- Attention gate + row quantize decode step (`AttentionGateRowQuantDecode`):
+  no determinism switch and no numerics knob. By construction a row's bytes
+  -- its codes and its one scale -- are a function of its own `(attn, gate)`
+  values on one runtime: a thread block reads its own row of each input, the
+  one reduction, the row maximum of magnitudes of the gated values, never
+  leaves the row's thread block and is exact in any order, and the launch
+  knobs (`pdl`, `pdl_release`), the row strides of the inputs and the owner
+  of an output enter no value. The gated value goes through two approximate
+  instructions (`ex2.approx.f32`, `div.full.f32`), so the bytes follow the
+  build's assembler and the part: the status is one of a fixed runtime, equal
+  bytes across DSL versions or GPU architectures are not claimed, and a
+  golden recorded on one runtime does not qualify another. The status covers
+  rows without a NaN or an infinity in `attn` and without a NaN in `gate`:
+  such a row has unspecified bytes and leaves every other row as it is.
+  SM100 is verified on cc 10.0 (148 SMs) with the committed goldens of that
+  one runtime, recorded under CuTe DSL 4.8.0 and checked under both of its
+  compiler flavours. cc 10.3 and cc 10.7 have not been run, so SM103
+  and SM107 are unverified: the entry admits compute capability 10.x, the
+  kernel compiles for the `sm_100a`, `sm_103a` and `sm_107a` targets, and
+  cc 10.7 needs the DSL's CUDA 13 compiler flavour. SM90 and SM120 are
+  declined by type. A thread block is 768 threads and the kernel as compiled
+  by CuTe DSL 4.8.0 uses 25 registers per thread, so by the thread limit two
+  thread blocks share an SM: a part of 148 SMs holds 296 rows per scheduling
+  wave, and no served row count (at most 160) crosses a wave there. The suite
+  therefore claims no crossed wave boundary; its cells under side-stream
+  contention are the coverage of thread blocks that run beside other work,
+  and the kernel holds no state between thread blocks. That occupancy is
+  computed from the compiled kernel and is unverified on a device. No
+  backward entry point exists.
 - FP8 projection for decode rows (`Fp8ProjectionDecode`): no determinism
   switch. The result bytes are a function of `(geometry, split_k)` on one
   runtime: the number of K slices is fixed when the entry is built (given, or
