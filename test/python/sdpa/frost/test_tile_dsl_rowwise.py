@@ -16,6 +16,7 @@ reference that is named here, or a bound that is the instruction's own specifica
 * device (the SM100 line; ``tile_dsl_rowwise_probe.py``), bit-exact unless a bound is named:
   - the block sum against the replay of ITS tree in every lane, per order and warp count, with the wrong orders and a swapped
     ``(warp, lane)`` call shown NOT to reproduce it;
+  - the pair of block sums behind one barrier: each total against the replay of the ascending tree on its own value;
   - the block maximum against ``torch.amax(abs)``, and the maximum of SIGNED values against ``torch.amax`` at warp counts with
     and without padding lanes; the maximum with index against the lowest index of the maximum;
   - the shuffle arm of the two maxima against the single-instruction arm;
@@ -167,6 +168,10 @@ _REFUSED = [
     (dict(kind="max_index", order=None, index_limit=2**31), "needs index_limit"),
     (dict(kind="sum", order="ascending", index_limit=128), "index_limit belongs to"),
     (dict(kind="max", order=None, index_limit=128), "index_limit belongs to"),
+    (dict(kind="sum_pair", order=None), "a sum needs order"),
+    (dict(kind="sum_pair", order="descending"), "kind='sum_pair' is built for order='ascending'"),
+    (dict(kind="sum_pair", order="ascending"), "kind='sum_pair' reduces a pair"),  # the value of these calls is None
+    (dict(kind="sum_pair", order="ascending", index_limit=128), "index_limit belongs to"),
 ]
 _REFUSED_WARPS = [0, 33, -4, True, 4.0, "4", None]
 _REFUSED += [(dict(kind="sum", order="descending", warps=w), "power-of-two warp count") for w in (3, 20, 24)]
@@ -176,8 +181,9 @@ def test_api_refuses_a_missing_or_wrong_order():
     """``kind`` and ``order`` are keyword-only and have no default: a call without either is a ``TypeError`` before anything is
     traced.  Every other malformed call is a ``ValueError`` raised in plain Python before any operation is emitted (the operands
     here are ``None``: nothing reads them): an unknown kind or order, an order handed to a maximum, a warp count that is not an
-    int in 1 .. 32, a missing or malformed ``index_limit``, an ``index_limit`` handed to another kind, a slot tensor of another
-    type or statically too small."""
+    int in 1 .. 32, a missing or malformed ``index_limit``, an ``index_limit`` handed to another kind, a pair of sums in another
+    order than the one it is built for or with a value that is not a pair, a slot tensor of another type or statically too
+    small."""
     rw = _rowwise()
     with pytest.raises(TypeError):
         rw.block_reduce(None, None, None, None, 4)
@@ -203,19 +209,26 @@ def test_api_refuses_a_missing_or_wrong_order():
         rw._check_slots(cutlass.Float32, 4, "max_index", 4)
     with pytest.raises(ValueError, match="needs 20 slot words, the tensor holds 16"):
         rw._check_slots(cutlass.Float32, 16, "sum", 20)
+    for value in ((1.0,), (1.0, 2.0, 3.0), 1.0):
+        with pytest.raises(ValueError, match="kind='sum_pair' reduces a pair"):
+            rw.block_reduce(value, None, None, None, 4, kind="sum_pair", order="ascending")
+    with pytest.raises(ValueError, match="needs 40 slot words, the tensor holds 20"):
+        rw._check_slots(cutlass.Float32, 20, "sum_pair", 20)
     rw._check_slots(cutlass.Float32, 8, "max_index", 4)
     rw._check_slots(cutlass.Float32, 32, "sum", 4)  # a larger array is the caller's choice
 
 
 def test_slot_words():
-    """One word per warp for a sum and a maximum, two for a maximum with its index; plain arithmetic with its own refusals."""
+    """One word per warp for a sum and a maximum, two for a maximum with its index and for a pair of sums; plain arithmetic with
+    its own refusals."""
     rw = _rowwise()
-    assert rw.WARP == WARP and rw.BUTTERFLY_STEPS == 5 and rw.KINDS == ("sum", "max", "max_index")
+    assert rw.WARP == WARP and rw.BUTTERFLY_STEPS == 5 and rw.KINDS == ("sum", "max", "max_index", "sum_pair")
     assert set(order for order, _ in SUM_CELLS) == set(rw.SUM_ORDERS)
     for warps in (1, 4, 20, 32):
         assert rw.slot_words("sum", warps) == warps
         assert rw.slot_words("max", warps) == warps
         assert rw.slot_words("max_index", warps) == 2 * warps
+        assert rw.slot_words("sum_pair", warps) == 2 * warps
     with pytest.raises(ValueError, match="kind must be one of"):
         rw.slot_words("amax", 4)
     for warps in _REFUSED_WARPS:
@@ -327,6 +340,12 @@ def _sum_pin(offsets: str, guard: int) -> dict:
     return {"offsets": offsets, "load_guard": guard}
 
 
+def _sum_pair_pin(guard: int) -> dict:
+    """Both first levels, ONE barrier, both second levels: the call puts no barrier of its own between the slot loads of one sum
+    and their first read, which two single-sum calls do."""
+    return {"offsets": _ASC10 + "," + _ASC10, "load_guard": guard, "bar.sync": 1}
+
+
 def _max_pin(redux: bool, index: bool) -> dict:
     return {"offsets": "-" if redux else _ASC10, "load_guard": 2}
 
@@ -350,6 +369,7 @@ def expected_pins(arch: str) -> dict:
             "sum_descending_w32": _sum_pin("16,8,4,2,1,16,8,4,2,1", 0),
         }
     )
+    want["sum_pair_ascending_w20"] = _sum_pair_pin(2)
     return want
 
 
@@ -443,6 +463,38 @@ def test_block_sum_is_the_documented_tree(order, warp_counts):
         reproduced == 0
     ), f"{order}: the swapped (warp, lane) call reproduced the tree on {reproduced} of {SUM_ROWS} rows; the cell cannot see the argument order"
     assert bool(torch.isfinite(swapped).all())
+
+
+@requires_blackwell
+def test_block_sum_pair_is_two_block_sums():
+    """``block_reduce(kind="sum_pair", order="ascending")`` at every warp count of the ascending sum cell, each row class of
+    ``sum_rows`` as one value beside ANOTHER class as the other value (so neither total can stand in for the other), plus a row of
+    ``-0`` in every lane:
+
+    * each total EVERY thread of the block holds equals, bit for bit, the host replay of the ascending tree on ITS OWN value --
+      the bits ``kind="sum", order="ascending"`` returns for that value alone;
+    * the two values exchanged return the two totals exchanged;
+    * the two replays differ on at least one row of every pairing, so a body that returned one total twice, or the totals in the
+      other order, fails."""
+    probe = _probe()
+    dev = _device()
+    gen = torch.Generator(device="cpu").manual_seed(33)
+    for warps in dict(SUM_CELLS)["ascending"]:
+        classes = sum_rows(gen, warps, SUM_ROWS)
+        classes["negative_zero"] = torch.full((SUM_ROWS, warps, WARP), -0.0)
+        names = list(classes)
+        for name, beside in zip(names, names[1:] + names[:1]):
+            values = {name: classes[name], beside: classes[beside]}
+            want = {key: replay_sum(x, "ascending", "ascending") for key, x in values.items()}
+            assert int((_bits(want[name]) != _bits(want[beside])).sum()) > 0, f"{warps} warps: {name} beside {beside} cannot tell the two totals apart"
+            for first, second in ((name, beside), (beside, name)):
+                on_device = [values[key].reshape(SUM_ROWS, warps * WARP).contiguous().to(dev) for key in (first, second)]
+                got = dict(zip((first, second), (total.cpu() for total in probe.run_sum_pair(*on_device, warps))))
+                for key in (first, second):
+                    bad = _bits(got[key]) != _bits(want[key])[:, None]
+                    assert not bool(
+                        bad.any()
+                    ), f"{warps} warps, ({first}, {second}): the total of {key} is not its ascending tree on {int(bad.any(dim=1).sum())} rows ({_first_bad_row(bad)})"
 
 
 def max_rows(gen, warps: int) -> torch.Tensor:
