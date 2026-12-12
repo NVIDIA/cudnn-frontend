@@ -41,7 +41,7 @@ MAX_PASSES = 3  # vectors one thread owns, at most
 #: ``MAX_THREADS`` threads.
 MAX_WIDTH = VEC * MAX_THREADS * MAX_PASSES
 #: the widths the entry serves.
-SERVED_WIDTH: Tuple[int, ...] = (17408,)
+SERVED_WIDTH: Tuple[int, ...] = (5120, 10240, 17408)
 #: the served row ceiling per call (the ceiling of the other row decode steps of this library).  Above the rows one scheduling
 #: wave holds on the served parts (at most ``CTAS_PER_SM`` x the SM count), so a call of this many rows crosses waves.
 MAX_ROWS = 1024
