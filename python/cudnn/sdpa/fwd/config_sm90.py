@@ -81,6 +81,13 @@ MULTI_Q_GEOMETRY = {
     D192_FLAVOR: (64, 2, True),
     D256_FLAVOR: (64, 2, True),
 }
+# FP8 Q/K/V on the multi-Q body, per exact head pair: (default kv_tile, kv_stages, unused), and the kv_tile knob's domain.
+# D256 at 128 keys needs an FP8 O staged in Q's rows; a BF16 / FP16 O takes 64 (shared memory).
+FP8_GEOMETRY = {
+    D128_FLAVOR: (128, 2, True),
+    D256_FLAVOR: (64, 2, True),
+}
+FP8_KV_TILES = {D128_FLAVOR: (128, 256), D256_FLAVOR: (64, 128)}
 # Native-range floor per flavor, in the engine row's d_envelope_floors vocabulary: D128
 # serves head dims in (127, 128], i.e. exactly (128, 128). D512 has no template floor: it
 # serves every pair up to its tile (the engine row's floors are ROW decisions,
@@ -563,6 +570,19 @@ def d128_graph_decline(facts, *, pack_gqa: bool = False, split_kv: int = 1) -> s
     return why if why is not None else _row_graph_declines(facts, declared)
 
 
+def fp8_graph_decline(facts) -> str | None:
+    """Why the per-tensor FP8 mode of the multi-Q body cannot run this graph, or None: an exact head pair of
+    ``FP8_KV_TILES``, none of the D128 template's ``NOT_SERVED`` features, then the row declines of
+    :func:`d128_graph_decline`."""
+    if (facts.d_qk, facts.d_v) not in FP8_KV_TILES:
+        return f"SM90 per-tensor FP8 serves exact head dims {sorted(FP8_KV_TILES)}; graph has D_QK={facts.d_qk}/D_V={facts.d_v}"
+    declared = _graph_declared(facts, False, 1)
+    for feature, label in D128_NOT_SERVED.items():
+        if feature in declared:
+            return f"SM90 per-tensor FP8 does not serve {label}"
+    return _row_graph_declines(facts, declared)
+
+
 def d192_128_decline(d_qk: int, d_v: int, declared: frozenset[str] = frozenset()) -> str | None:
     """Why the D192/V128 template does not serve a ``(d_qk, d_v)`` declaration naming ``declared``, or None."""
     if pick_flavor(d_qk, d_v, FLAVORS) != D192_128_FLAVOR:
@@ -908,18 +928,20 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             raise ValueError(f"{name} has no score outputs; the three-warpgroup body serves them")
         if params.split_kv != 1 or params.page_size or params.has_bias or params.has_sink or params.batch_invariant or params.pack_gqa:
             raise ValueError(f"{name} score outputs are served on unsplit, unpaged, unpacked plans without bias, sink or the batch-invariant class")
-    if params.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2) and flavor == D128_FLAVOR:
-        # An FP8 graph: the multi-Q D128 body, dense, one tile per CTA.
+    if params.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2) and flavor in FP8_KV_TILES:
+        # An FP8 graph: the multi-Q body at an exact FP8 head pair, dense, one tile per CTA.
         if params.batch_invariant or params.has_bias or params.dtype_kv != -1 or params.persistent:
-            raise ValueError(f"{name} FP8 Q/K/V runs the D128 multi-Q body, one tile per CTA, without bias, low-bit K/V or the batch-invariant class")
+            raise ValueError(f"{name} FP8 Q/K/V runs the multi-Q body, one tile per CTA, without bias, low-bit K/V or the batch-invariant class")
         if params.thd_varlen or params.seq_q_lens_present or params.seq_kv_lens_present or params.page_size:
             raise ValueError(f"{name} FP8 Q/K/V serves dense uniform lengths")
         if params.split_kv != 1 or params.has_sink or params.pack_gqa or params.causal_claim or params.causal_walk:
             raise ValueError(f"{name} FP8 Q/K/V has no split, sink, packed GQA or causal claim / walk")
         if params.dtype_o not in (-1, DTYPE_E4M3, DTYPE_E5M2, DTYPE_BF16, DTYPE_FP16):
             raise ValueError(f"{name} FP8 O dtype must be E4M3, E5M2, BF16 or FP16")
-        if params.kv_tile not in (0, 128, 256):
-            raise ValueError(f"{name} FP8 kv_tile is 128 or 256")
+        # The multi-Q kernel file validates every head pair as D128; the adapter and the kernel check the pair's own tiles.
+        tiles = sorted({tile for pair in FP8_KV_TILES.values() for tile in pair})
+        if params.kv_tile not in (0, *tiles):
+            raise ValueError(f"{name} FP8 kv_tile is one of {tiles}")
     elif params.kv_tile or params.has_amax:
         raise ValueError(f"{name} kv_tile and has_amax are FP8 Q/K/V settings")
     elif params.dtype_qkv not in (DTYPE_FP16, DTYPE_BF16):

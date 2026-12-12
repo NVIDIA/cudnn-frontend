@@ -46,6 +46,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
     D192_FLAVOR as _SM90_D192_FLAVOR,
     D256_FLAVOR as _SM90_D256_FLAVOR,
     FLAVOR_PINNED_ONLY as _SM90_FLAVOR_PINNED_ONLY,
+    FP8_KV_TILES as _SM90_FP8_KV_TILES,
     MULTI_Q_GEOMETRY as _SM90_MULTI_Q_GEOMETRY,
     D128_CLAIM_NATURAL as _SM90_D128_CLAIM_NATURAL,
     D128_CLAIM_OFF as _SM90_D128_CLAIM_OFF,
@@ -6369,8 +6370,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             for flavor in _SM90_FLAVORS
             if flavor in _SM90_KERNEL_FILES
             and self.tile_m in (None, _SM90_FLAVOR_TILES[flavor][0])
-            and (self.tile_n in (None, _SM90_FLAVOR_TILES[flavor][1]) or (self._fp8 and flavor == _SM90_D128_FLAVOR and self.tile_n == 256))
-            and (flavor not in _SM90_FLAVOR_PINNED_ONLY or self.tile_m == _SM90_FLAVOR_TILES[flavor][0])
+            and (self.tile_n in (None, _SM90_FLAVOR_TILES[flavor][1]) or (self._fp8 and self.tile_n in _SM90_FP8_KV_TILES.get(flavor, ())))
+            # FP8 Q/K/V runs only the multi-Q body, at its exact head pairs, pinned or not.
+            and (flavor not in _SM90_FLAVOR_PINNED_ONLY or self.tile_m == _SM90_FLAVOR_TILES[flavor][0] or (self._fp8 and flavor in _SM90_FP8_KV_TILES))
             # The batch-invariant class runs the three-warpgroup body, or the D128 body when its 128 tile is pinned.
             and (not self.batch_invariant or flavor == _SM90_D512_FLAVOR or self.tile_m == 128)
         )
@@ -6394,8 +6396,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             (
                 self._fp8
                 and (
-                    self.flavor != _SM90_D128_FLAVOR
-                    or (d_qk, d_v) != (128, 128)
+                    self.flavor not in _SM90_FP8_KV_TILES
+                    or (d_qk, d_v) != self.flavor
                     or self.thd
                     or self.paged
                     or self.seq_q_lens_present
@@ -6408,7 +6410,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                     or left is not None
                     or right not in (None, 0)
                 ),
-                "per-tensor FP8 outside D128 dense uniform-length graphs (no THD, paging, lengths, split-KV, sink, PackGQA, bias, "
+                "per-tensor FP8 outside D128 / D256 dense uniform-length graphs (no THD, paging, lengths, split-KV, sink, PackGQA, bias, "
                 "sliding window or batch invariance)",
             ),
             (bool(self.causal_exclude_own_block), "causal_exclude_own_block (served by the SM100 MXFP8 D128 kernel only)"),
@@ -6470,8 +6472,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 "an additive bias with THD, paged KV, split-KV or PackGQA",
             ),
             (
-                self.tile_m not in (None, tile_m) or self.tile_n not in (None, tile_n, *((256,) if self._fp8 else ())),
-                f"tiles other than {tile_m}/{tile_n}" + (" or 128/256" if self._fp8 else ""),
+                self.tile_m not in (None, tile_m) or self.tile_n not in (None, tile_n, *(_SM90_FP8_KV_TILES.get(self.flavor, ()) if self._fp8 else ())),
+                f"tiles other than {tile_m}/{tile_n}" + (f" or {tile_m}/{_SM90_FP8_KV_TILES.get(self.flavor)}" if self._fp8 else ""),
             ),
             (self.cga not in (None, 1), "CGA other than 1"),
             (self.q_desc.dtype not in (torch.float16, torch.bfloat16) and not self._fp8, "Q/K/V/O other than FP16/BF16"),
@@ -6702,14 +6704,22 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             v_sf_swizzled=self.nvfp4_v_sf_swizzled,
         )
         if self._fp8:
-            # 256-key tiles without the intra-warpgroup overlap lead a full band; a causal band keeps 128-key overlapped
-            # tiles, whose diagonal wastes less. A pinned TILE_N picks either.
-            fp8_kv_tile = self.tile_n or (128 if self.is_causal else 256)
+            # D128: 256-key tiles without the intra-warpgroup overlap lead a full band; a causal band keeps 128-key
+            # overlapped tiles, whose diagonal wastes less. D256: 128-key tiles where an FP8 O stages in Q's rows; a half
+            # O leaves room for 64. D256 runs without the overlap. A pinned TILE_N picks any tile of the domain.
+            fp8_o = self.o_desc.dtype in _SM100_FP8_DTYPES
+            if self.flavor == _SM90_D128_FLAVOR:
+                fp8_kv_tile = self.tile_n or (128 if self.is_causal else 256)
+            else:
+                fp8_kv_tile = self.tile_n or (128 if fp8_o else 64)
+            self._not_implemented_error_if(
+                self.flavor == _SM90_D256_FLAVOR and fp8_kv_tile == 128 and not fp8_o, "128-key D256 tiles with a BF16 / FP16 O (shared memory)"
+            )
             self.params = replace(
                 self.params,
                 dtype_o=_SM100_DTYPE_QKV_CODE[self.o_desc.dtype],
                 kv_tile=fp8_kv_tile,
-                intra_wg_overlap=fp8_kv_tile == 128,
+                intra_wg_overlap=self.flavor == _SM90_D128_FLAVOR and fp8_kv_tile == 128,
                 has_amax=self.has_amax_o,
             )
         self._prepared_fp8 = self._fp8

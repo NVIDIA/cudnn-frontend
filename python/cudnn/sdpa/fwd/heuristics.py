@@ -4185,17 +4185,16 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
 
 
 def _sm90_fp8_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
-    """The SM90 per-tensor FP8 row's lead set: a full band on 256-key tiles in natural order, a causal band on 128-key
-    tiles in LPT order (the fastest of each on H100 SXM; FP8 has no persistent walk). Empty on every other row."""
+    """The SM90 per-tensor FP8 row's lead set: the contract's default KV tile, a causal band in LPT order and a full
+    band in natural order (the fastest of each on H100 SXM; FP8 has no persistent walk). Empty on every other row."""
     from .kernels.sm90.d128_f16_multi_q import contract_fp8
 
     caps = spec.capabilities
-    if caps.implementation != contract_fp8.NAME:
+    if caps.implementation != contract_fp8.NAME or not contract_fp8.in_domain(facts):
         return []
-    if facts.causal:
-        lead = SdpaFwdKnobs(tile_m=128, tile_n=128, cga=1, pack_gqa=False, split_kv=1, sched_policy=SCHED_LPT)
-    else:
-        lead = SdpaFwdKnobs(tile_m=128, tile_n=256, cga=1, pack_gqa=False, split_kv=1, sched_policy=SCHED_NATURAL)
+    tile_n = contract_fp8.default_kv_tile(facts)
+    sched = SCHED_LPT if facts.causal else SCHED_NATURAL
+    lead = SdpaFwdKnobs(tile_m=128, tile_n=tile_n, cga=1, pack_gqa=False, split_kv=1, sched_policy=sched)
     return [lead] if mismatch(caps, facts, lead) is None else []
 
 
@@ -4449,6 +4448,11 @@ def _fallback_knobs(spec: EngineSpec, facts) -> SdpaFwdKnobs:
         # The SM120 templates take only their kernel table's (tile_m, tile_n) pairs; the smallest prefill pair builds
         # for every graph the row admits (the decode tile is dense-only and sized to fill the SM).
         tile_m, tile_n = min((m, n) for m, n in tile_domain(facts.d_qk, facts.d_v, facts.is_fp8 or facts.is_mxfp8) if not _sm120_is_decode_tile(m))
+    from .kernels.sm90.d128_f16_multi_q import contract_fp8
+
+    if caps.implementation == contract_fp8.NAME and contract_fp8.in_domain(facts):
+        # The SM90 FP8 row's tiles depend on the head pair and the O dtype; the row-wide minimum is not always one of them.
+        tile_n = min(contract_fp8.kv_tiles(facts))
     return SdpaFwdKnobs(
         sched_policy=sched_policy,
         tile_m=tile_m,
