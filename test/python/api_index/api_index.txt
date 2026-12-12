@@ -162,6 +162,7 @@ cudnn.NodeType.SLICE
 cudnn.NodeType.TRANSPOSE
 cudnn.NodeType.name
 cudnn.NodeType.value
+cudnn.NormPairQuantDecode
 cudnn.Nvfp4AttentionQatBackward
 cudnn.RmsNormRhtAmaxSm100
 cudnn.RmsNormSiluPadSm100
@@ -643,6 +644,7 @@ cudnn.gated_attention_block.GatedAttentionBlockFwd.execute
 cudnn.gated_attention_block.GatedAttentionBlockFwd.get_workspace_size
 cudnn.gated_attention_block.GatedAttentionBlockFwd.index_k_raw
 cudnn.gated_attention_block.GatedAttentionBlockFwd.serving_envelope
+cudnn.gated_attention_block.GatedAttentionBlockFwd.stage_views
 cudnn.gated_attention_block.GatedAttentionBlockFwd.update_quant_scales
 cudnn.gated_attention_block.GatedAttentionBlockGeometry
 cudnn.gated_attention_block.GatedAttentionBlockGeometry.attn_scale
@@ -1165,6 +1167,7 @@ cudnn.linear_attention.gated_delta_net_v2
 cudnn.linear_attention.gated_delta_net_v2_summary
 cudnn.linear_attention.gated_delta_net_v2_summary_bwd
 cudnn.linear_attention.gated_delta_product
+cudnn.linear_attention.gated_delta_product_open_chunk_size
 cudnn.linear_attention.gated_delta_product_summary
 cudnn.linear_attention.gated_delta_product_summary_bwd
 cudnn.linear_attention.kimi_delta_attention
@@ -1181,6 +1184,7 @@ cudnn.linear_attention.ops.gated_delta_net_v2
 cudnn.linear_attention.ops.gated_delta_net_v2_summary
 cudnn.linear_attention.ops.gated_delta_net_v2_summary_bwd
 cudnn.linear_attention.ops.gated_delta_product
+cudnn.linear_attention.ops.gated_delta_product_open_chunk_size
 cudnn.linear_attention.ops.gated_delta_product_summary
 cudnn.linear_attention.ops.gated_delta_product_summary_bwd
 cudnn.linear_attention.ops.kimi_delta_attention

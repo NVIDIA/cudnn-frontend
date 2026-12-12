@@ -1009,11 +1009,12 @@ def test_d64_quadrant_placement_stores_the_single_q_rows(page):
 
 
 def _check_multi_q_rows(runs):
-    """Each run leads with the 2-Q placement and offers it at both CTA pairings (THD queries over unpaged K/V: the pair
-    only); every 2-Q plan stores the rows of the single-Q plan of the same run. ``runs``: label -> (run, unpaged THD)."""
+    """Each run leads with the single-Q placement (the decode-optimized class) and offers the 2-Q placement at both CTA
+    pairings (THD queries over unpaged K/V: the pair only); every 2-Q plan stores the rows of the single-Q plan of the same
+    run. ``runs``: label -> (run, unpaged THD)."""
     for label, (run, unpaged_thd) in runs.items():
         names = {plan: run.g.get_plan_name_at_index(plan) for plan in run.plans}
-        assert names[run.plans[0]].startswith(MULTI_Q), (label, names)
+        assert names[run.plans[0]].startswith(BI + "["), (label, names)
         single = [plan for plan, name in names.items() if name.startswith(BI + "[")]
         multi = [plan for plan, name in names.items() if name.startswith(MULTI_Q)]
         cgas = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_CGA_M, 0) for plan in multi}
@@ -1027,8 +1028,8 @@ def _check_multi_q_rows(runs):
 @pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 / SM103 2-Q placement")
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidir"])
 def test_d128_multi_q_placement_stores_the_single_q_rows(causal):
-    """The 2-Q placement leads D128 prefill and stores the single-Q placement's rows bit for bit, at either CTA pairing:
-    dense Q over 16-key pages and THD Q over ragged K/V."""
+    """In the decode-optimized class the 2-Q placement is offered for D128 prefill after the single-Q plans and stores the
+    single-Q placement's rows bit for bit, at either CTA pairing: dense Q over 16-key pages and THD Q over ragged K/V."""
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d)
     _check_multi_q_rows(
@@ -1056,11 +1057,12 @@ def test_prefill_class_phases_agree(dtype, d):
 
 @pytest.mark.L0
 @pytest.mark.skipif(_SM not in PREFILL_SM, reason="the prefill-optimized class runs on SM100 / SM103")
+@pytest.mark.parametrize("d", [128, 64])
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidir"])
-def test_prefill_class_plans_batches_and_replay(causal):
+def test_prefill_class_plans_batches_and_replay(causal, d):
     """The 2-Q placement leads; every plan (2-Q at either CTA pairing, single-Q) stores the same bits; permuted, sub-batched
     and duplicated batches, a CUDA graph replay and concurrent work keep them; FP64 agrees; no plan splits the KV."""
-    dtype, d = torch.bfloat16, 128
+    dtype = torch.bfloat16
     reqs = _problem(dtype, d)
     kw = dict(causal=causal, bi_class=PREFILL)
     for label, run in {
@@ -1135,6 +1137,10 @@ def test_prefill_class_declines_what_it_does_not_serve():
         _dense(reqs, _full(reqs), 128, dtype, bi_class="training_optimized")
     with pytest.raises(cudnn.cudnnGraphNotSupportedError):
         _dense(reqs, _full(reqs), 128, dtype, key_mask=_causal_key_mask, bi_class=PREFILL)
+    # The decode class keeps D64 off the 2-Q body (its merged-O slot is laid out for D128).
+    reqs64 = _problem(dtype, 64)
+    run = _dense(reqs64, _full(reqs64), 64, dtype)
+    assert not any(run.g.get_plan_name_at_index(p).startswith(MULTI_Q) for p in run.plans)
 
 
 @pytest.mark.L1
