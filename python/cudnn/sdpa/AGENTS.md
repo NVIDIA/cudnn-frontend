@@ -281,6 +281,10 @@ from whatever GPU you have.**
   (`gqa_split`); keep older entries for the unchanged regime.
 - With explicit implementation rows, look up their entries before legacy-name fallback, keeping inherited pack/split
   classification (`test_sdpa_fwd_d256_implementation_contract.py`).
+- `backend_lead_engine` is the backend heuristic's first entry, taken before support checks, not the plan that runs. An
+  older backend can rank a fast engine first and then run a slower one. A rule keyed on it also needs the first backend
+  version that runs that engine for the class (`SM100_PAGED_D192X128_FAST_BACKEND_SINCE`). Detector: the `cudnn` leg's
+  `plan=engN` on the oldest supported backend and on the latest.
 
 **Rule S13 — Register redistribution must converge at warpgroup scope.**
 

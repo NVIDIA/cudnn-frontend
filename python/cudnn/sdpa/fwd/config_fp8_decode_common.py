@@ -17,3 +17,5 @@ class TemplateParamsDecode(TemplateParams):
     # Under PDL the tile releases its dependent after the prologue when its RUNTIME grid has at most this many CTAs (one wave:
     # the device's SM count), else at grid exit; 0 = always at exit.
     decode_pdl_release_ctas: int = 0
+    # The batch-invariant tile's PDL release: 1 = after the prologue, 0 = at grid exit (batch_invariant.lower decides).
+    decode_pdl_early_release: int = 0
