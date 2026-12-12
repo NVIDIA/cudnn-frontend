@@ -18,6 +18,7 @@ class Context {
     mutable int32_t target_sm_version = -1;
     bool is_dynamic_shape_enabled     = false;
     bool is_override_shape_enabled    = false;
+    bool disable_cooperative          = false;
 
     std::string name = "";
 
@@ -88,6 +89,17 @@ class Context {
     set_override_shape_enabled(bool is_enabled) {
         is_override_shape_enabled = is_enabled;
         return *this;
+    }
+
+    Context&
+    set_disable_cooperative(bool disable) {
+        disable_cooperative = disable;
+        return *this;
+    }
+
+    bool
+    get_disable_cooperative() const {
+        return disable_cooperative;
     }
 
     bool
