@@ -382,6 +382,10 @@ def run_grouped_gemm_dswiglu_ref(
     act_func: str = "dswiglu",
     situ_beta1: float = 4.0,
     situ_beta2: float = 25.0,
+    geglu_alpha: float = 1.702,
+    glu_clamp_min: float = -7.0,
+    glu_clamp_max: float = 7.0,
+    linear_offset: float = 1.0,
 ) -> Dict[str, torch.Tensor]:
     """Run reference implementation for grouped GEMM dGLU backward.
 
@@ -414,7 +418,7 @@ def run_grouped_gemm_dswiglu_ref(
     :param d_dtype: Output D tensor dtype
     :param sf_vec_size: Scale factor vector size
     :param sf_dtype: Scale factor dtype
-    :param act_func: Activation function (``"dswiglu"`` or ``"dsituglu"``)
+    :param act_func: Activation function (``"dswiglu"``, ``"dgeglu"`` or ``"dsituglu"``)
     :param situ_beta1: Gate tanh scale for dSiTU-GLU
     :param situ_beta2: Up-branch tanh scale for dSiTU-GLU
     :return: Dictionary of reference tensors
@@ -443,7 +447,7 @@ def run_grouped_gemm_dswiglu_ref(
     start = 0
     for i, group_m in enumerate(aligned_group_m_list):
         end = start + group_m
-        c_full[start:end, :, 0] = c_ref[start:end, :, 0] * beta_tensor[i].item()
+        c_full[start:end, :, 0] = c_ref[start:end, :, 0] * (1.0 if act_func == "dgeglu" else beta_tensor[i].item())
         start = end
 
     group = 32
@@ -476,6 +480,14 @@ def run_grouped_gemm_dswiglu_ref(
         prob = prob_tensor.expand(-1, n, -1)
         ab = ref * prob * gate_value * up_grad
         dswiglu = ref * prob * up_value * gate_grad
+    elif act_func == "dgeglu":
+        gate = c_gate.clamp(max=glu_clamp_max)
+        up = c_input.clamp(min=glu_clamp_min, max=glu_clamp_max)
+        sig = torch.sigmoid(geglu_alpha * gate)
+        gated = gate * sig
+        ref_dprob = ref * gated * (up + linear_offset)
+        ab = ref * prob_tensor * gated * ((c_input >= glu_clamp_min) & (c_input <= glu_clamp_max))
+        dswiglu = ref * prob_tensor * (up + linear_offset) * sig * (1 + geglu_alpha * gate * (1 - sig)) * (c_gate <= glu_clamp_max)
     else:
         swish = c_gate * sig
         ref_dprob = swish * c_input * ref
@@ -589,6 +601,10 @@ def check_ref_grouped_gemm_dswiglu(
         act_func=cfg.get("act_func", "dswiglu"),
         situ_beta1=cfg.get("situ_beta1", 4.0),
         situ_beta2=cfg.get("situ_beta2", 25.0),
+        geglu_alpha=cfg.get("geglu_alpha", 1.702),
+        glu_clamp_min=cfg.get("glu_clamp_min", -7.0),
+        glu_clamp_max=cfg.get("glu_clamp_max", 7.0),
+        linear_offset=cfg.get("linear_offset", 1.0),
     )
 
     torch.cuda.synchronize()

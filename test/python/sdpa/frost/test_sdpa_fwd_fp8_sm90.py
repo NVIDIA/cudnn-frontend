@@ -37,7 +37,7 @@ def _reference(bufs, mask):
         rows = torch.arange(sq, device="cuda").view(-1, 1)
         cols = torch.arange(skv, device="cuda").view(1, -1)
         scores = scores.masked_fill(cols > rows + shift, float("-inf"))
-    out = scores.softmax(-1) @ v
+    out = (scores.softmax(-1) @ v) * bufs["descale_s"] * bufs["scale_s"]
     return out * bufs["scale_o"], scores.logsumexp(-1), out.abs().amax()
 
 
@@ -121,6 +121,22 @@ def test_sm90_fp8_rebinds_scales_and_buffers():
     g.execute(vp, ws)
     torch.cuda.synchronize()
     _check(bufs, "none")
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("name,value", [("scale_s", 2.0), ("descale_s", 0.5)])
+def test_sm90_fp8_rebinds_probability_scales(name, value, output_dtype):
+    """Each S scale multiplies O and the pre-scale_o Amax_O by its value and leaves Stats alone."""
+    g, vp, ws, bufs, tensors = _run(output_dtype=output_dtype)
+    before = {key: bufs[key].clone() for key in ("lse", "amax_o")}
+    bufs[name] = torch.full((1,), value, device="cuda", dtype=torch.float32)
+    vp[tensors[name]] = bufs[name]
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    _check(bufs, "none")
+    torch.testing.assert_close(bufs["amax_o"], before["amax_o"] * value, atol=0.0, rtol=0.02)
+    assert torch.equal(bufs["lse"], before["lse"])
 
 
 @pytest.mark.L0
