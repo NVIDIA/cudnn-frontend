@@ -95,7 +95,15 @@ def test_sm90_fp8_shapes(d, b, heads, sq, skv, mask, stats, amax, output_dtype):
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "d,tile_n,output_dtype",
-    [(64, 128, torch.bfloat16), (64, 256, torch.float8_e4m3fn), (128, 128, torch.bfloat16), (128, 256, torch.bfloat16), (256, 64, torch.bfloat16), (256, 64, torch.float8_e4m3fn), (256, 128, torch.float8_e4m3fn)],
+    [
+        (64, 128, torch.bfloat16),
+        (64, 256, torch.float8_e4m3fn),
+        (128, 128, torch.bfloat16),
+        (128, 256, torch.bfloat16),
+        (256, 64, torch.bfloat16),
+        (256, 64, torch.float8_e4m3fn),
+        (256, 128, torch.float8_e4m3fn),
+    ],
 )
 @pytest.mark.parametrize("mask", ["none", "top_left"])
 def test_sm90_fp8_kv_tiles(d, tile_n, output_dtype, mask):
@@ -161,9 +169,7 @@ def test_sm90_fp8_is_repeatable(d, output_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize(
-    "d,mask,output_dtype", [(64, "top_left", torch.float16), (256, "none", torch.bfloat16), (256, "bottom_right", torch.float8_e4m3fn)]
-)
+@pytest.mark.parametrize("d,mask,output_dtype", [(64, "top_left", torch.float16), (256, "none", torch.bfloat16), (256, "bottom_right", torch.float8_e4m3fn)])
 def test_sm90_fp8_batch_invariance(d, mask, output_dtype):
     """A sequence's O and Stats bytes are the same planned alone and placed first, last and twice in a larger batch."""
     shape = dict(heads=(8, 2), sq=520, skv=777, d=d, mask=mask, output_dtype=output_dtype)
@@ -181,7 +187,7 @@ def test_sm90_fp8_batch_invariance(d, mask, output_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("d,tile_n,output_dtype", [(256, 64, torch.bfloat16), (256, 128, torch.float8_e4m3fn)])
+@pytest.mark.parametrize("d,tile_n,output_dtype", [(64, 256, torch.float8_e4m3fn), (256, 64, torch.bfloat16), (256, 128, torch.float8_e4m3fn)])
 def test_sm90_fp8_replays_across_ring_refills(d, tile_n, output_dtype):
     """Enough keys to refill the K/V ring many times over: two executes write the same O, Stats and Amax_O bytes."""
     from dataclasses import replace
@@ -206,7 +212,7 @@ def test_sm90_fp8_replays_across_ring_refills(d, tile_n, output_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("d,output_dtype", [(128, torch.bfloat16), (256, torch.bfloat16), (256, torch.float8_e4m3fn)])
+@pytest.mark.parametrize("d,output_dtype", [(64, torch.bfloat16), (128, torch.bfloat16), (256, torch.bfloat16), (256, torch.float8_e4m3fn)])
 def test_sm90_fp8_fallback_plan_builds(d, output_dtype):
     """A FALLBACK-only caller gets the row with a KV tile its head pair and O dtype admit, and the plan builds and computes."""
     from cudnn.engines.manifest import MANIFEST
