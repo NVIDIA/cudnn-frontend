@@ -4192,15 +4192,15 @@ def _sm90_d128_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
 
 
 def _sm90_fp8_knob_sets(spec: EngineSpec, facts) -> List[SdpaFwdKnobs]:
-    """The SM90 per-tensor FP8 row's lead set: the contract's default KV tile, a causal band in LPT order and a full
-    band in natural order (the fastest of each on H100 SXM; FP8 has no persistent walk). Empty on every other row."""
+    """The SM90 per-tensor FP8 row's lead set: the contract's default KV tile and scheduling policy (the fastest
+    measured on H100 SXM; FP8 has no persistent walk). Empty on every other row."""
     from .kernels.sm90.d128_f16_multi_q import contract_fp8
 
     caps = spec.capabilities
     if caps.implementation != contract_fp8.NAME or not contract_fp8.in_domain(facts):
         return []
     tile_n = contract_fp8.default_kv_tile(facts)
-    sched = SCHED_LPT if facts.causal else SCHED_NATURAL
+    sched = contract_fp8.default_sched(facts)
     lead = SdpaFwdKnobs(tile_m=128, tile_n=tile_n, cga=1, pack_gqa=False, split_kv=1, sched_policy=sched)
     return [lead] if mismatch(caps, facts, lead) is None else []
 
