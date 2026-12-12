@@ -134,7 +134,7 @@ arbitrary user callbacks.
 | `MoeEp.training_backward_with_wgrad` | bprop and wgrad | MXFP8 compute, BF16 or MXFP8 combine, BF16 dW, FP32 dprob | Unsupported | Unsupported | Graph replay repeatability verified for the tested EP1/EP2/EP4 and two-node EP8 cases on DSL 4.8.0 and 4.8.1. FP32 dprob uses a numerical tolerance. Batch invariance is unverified. |
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
-| `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
+| `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 (a static scale, or one scale per row) or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `SwigluFp4Decode` (block-scaled FP4 gate / up product with SwiGLU for decode rows) | fprop (inference step) | FP4 E2M1 in / out with E4M3 block scales; FP32 accumulate; BF16 intermediate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `AttentionPrepareDecode` (attention preparation decode step) | fprop (inference step) | BF16 in and out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `RowQuantizeFp4Decode` (4-bit block-scaled quantization of decode rows) | fprop (inference step) | BF16 in; FP4 E2M1 codes with E4M3 block scales out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -768,11 +768,16 @@ for replay, batch-invariance, and stress-test results.
   bytes it writes inside a call of up to 1024 rows, at any position and among
   any neighbours: the residual update, the bf16 output, the codes and the
   row's NVFP4 block scales (a block scale's position in the 128 x 4 scale
-  layout follows the row index; its value does not). The output set (`bf16`,
-  `store_residual`), the launch knobs (`pdl`, `pdl_release`) and the owner of
-  an output write the same bytes. SM100 is verified on cc 10.0 (148 SMs)
+  layout follows the row index; its value does not). The per-row FP8 form
+  (`quant="e4m3_row"`) adds the row's largest magnitude -- a maximum, exact
+  in any order -- and writes one FP32 scale per row at the row's index. The
+  output set (`bf16`, `store_residual`), the launch knobs (`pdl`,
+  `pdl_release`) and the owner of an output write the same bytes. SM100 is
+  verified on cc 10.0 (148 SMs)
   with the committed goldens of that one runtime, under both compiler
-  flavours of CuTe DSL 4.8.0. cc 10.3 and cc 10.7 have not been run, so
+  flavours of CuTe DSL 4.8.0; the per-row FP8 forms ran there with the
+  others, and two of the eight goldens are theirs. cc 10.3 and cc 10.7 have
+  not been run for any form, the per-row FP8 forms included, so
   SM103 and SM107 are unverified: the entry admits compute capability 10.x,
   the kernel's rendering is pinned for the `sm_100a`, `sm_103a` and
   `sm_107a` targets, and cc 10.7 needs the DSL's CUDA 13 compiler flavour.
