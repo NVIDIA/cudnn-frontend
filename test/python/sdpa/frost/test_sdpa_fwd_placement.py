@@ -1366,6 +1366,10 @@ def test_sm90_paged_thd_decode_splits_and_places():
         assert placement.place(row, x) == placement.TRAIL
 
 
+def _native_d128_split_binding() -> bool:
+    return getattr(cudnn._pybind_module._SdpaThdBinder, "supports_nonpaged_d128_packed_split", False)
+
+
 @pytest.mark.L0
 @pytest.mark.parametrize("cc,sms,s_q", [((10, 0), 148, 768), ((10, 3), 148, 768), ((10, 3), 152, 768), ((10, 3), 152, 800)])
 def test_sm100_thd_split_keeps_its_lead_past_the_small_launch_entry(cc, sms, s_q):
@@ -1379,9 +1383,10 @@ def test_sm100_thd_split_keeps_its_lead_past_the_small_launch_entry(cc, sms, s_q
     def f(**over):
         return _facts(**dict(dict(h_q=24, h_kv=3, s_q=s_q, s_kv=8192, thd=True, causal=False, bottom_right=False, device_cc=cc, device_sm_count=sms), **over))
 
-    split = f()
-    if heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, split)[0] <= 1:
+    if not _native_d128_split_binding():
         pytest.skip("this backend binding does not offer the native nonpaged split")
+    split = f()
+    assert heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, split)[0] > 1
     assert placement_table.class_key(_SM100, split)[8] == "gqa_split"
     assert placement.place(row, split) == placement.LEAD
     unsplit = f(s_kv=2048)
@@ -1396,6 +1401,8 @@ def test_sm100_short_thd_pack_first_leaves_split_graphs_alone():
     caps = heuristics.sm100_legacy_policy_spec().capabilities
     short = _facts(h_q=24, h_kv=3, s_q=256, s_kv=1024, thd=True, causal=False, bottom_right=False)
     assert heuristics._sm100_short_mask_free_thd_pack(caps, short)
+    if not _native_d128_split_binding():
+        pytest.skip("this backend binding does not offer the native nonpaged split")
     split = _facts(h_q=24, h_kv=3, s_q=256, s_kv=8192, thd=True, causal=False, bottom_right=False)
-    if heuristics.nonpaged_thd_split_choice(caps, split)[0] > 1:
-        assert not heuristics._sm100_short_mask_free_thd_pack(caps, split)
+    assert heuristics.nonpaged_thd_split_choice(caps, split)[0] > 1
+    assert not heuristics._sm100_short_mask_free_thd_pack(caps, split)
