@@ -486,14 +486,31 @@ def test_bi_class_admits_the_same_graphs_on_every_blackwell_arch(device_cc):
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("thd", [False, True])
 @pytest.mark.parametrize("s_q, s_kv", [(512, 32768), (4096, 4096)])
-def test_bi_d128_prefill_2q_leads_only_in_the_prefill_class(device_cc, thd, s_q, s_kv):
-    """A D128 prefill leads with the 2-Q placement in the prefill-optimized class only; the decode-optimized class leads
-    with the single-Q placement and still offers the 2-Q one."""
+def test_bi_d128_narrow_prefill_2q_leads_only_in_the_prefill_class(device_cc, thd, s_q, s_kv):
+    """A D128 prefill over a narrow grid (or a long cache per CTA) leads with the 2-Q placement in the prefill-optimized
+    class only; the decode-optimized class leads with the single-Q placement and still offers the 2-Q one."""
     shape = dict(device_cc=device_cc, b=8, h_q=32, h_kv=8, d_qk=128, d_v=128, page_size=64, s_q=s_q, s_kv=s_kv, thd=thd)
     decode = _bi_plans(**shape)
     prefill = _bi_plans(**shape, bi_class="prefill_optimized")
     assert decode[0][0] == "sdpa_fwd_sm100_bi" and any(n == "sdpa_fwd_sm100_bi_multi_q" for n, _ in decode), decode[:3]
     assert prefill[0][0] == "sdpa_fwd_sm100_bi_multi_q", prefill[:2]
+
+
+@pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])
+@pytest.mark.parametrize("s_q, h_q, causal", [(512, 32, True), (1024, 32, True), (512, 64, True), (512, 32, False)])
+def test_bi_decode_class_2q_leads_wide_dense_prefill(device_cc, s_q, h_q, causal):
+    """In the decode-optimized class a dense-Q D128 prefill leads with the 2-Q placement, in the natural order, once its
+    grid is wide enough: monotone in the batch, single-Q at batch 1, 2-Q at batch 128. THD queries keep the single-Q lead."""
+    from cudnn.sdpa.fwd.heuristics import SCHED_NATURAL
+
+    shape = dict(device_cc=device_cc, h_q=h_q, h_kv=8, d_qk=128, d_v=128, page_size=64, s_q=s_q, s_kv=s_q, causal=causal, bottom_right=causal)
+    leads = []
+    for b in (1, 2, 4, 8, 16, 32, 64, 128):
+        name, knobs = _bi_plans(**shape, b=b)[0]
+        leads.append(name == "sdpa_fwd_sm100_bi_multi_q")
+        assert not leads[-1] or knobs.sched_policy == SCHED_NATURAL, (b, knobs)
+    assert leads == sorted(leads) and leads[-1] and not leads[0], leads
+    assert _bi_plans(**shape, b=128, thd=True)[0][0] == "sdpa_fwd_sm100_bi", "THD"
 
 
 @pytest.mark.parametrize("device_cc", [(10, 0), (10, 3)])

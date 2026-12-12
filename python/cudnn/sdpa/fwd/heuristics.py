@@ -4930,6 +4930,22 @@ BI_GATHER_SPLIT_MAX_UNITS = 512
 BI_SWAP_D64_SPLIT_CTAS_PER_SM = 2
 # Below this many chunks that lead also needs the swap-AB grid's early programmatic-dependent release.
 BI_SWAP_D64_SPLIT_MIN_CHUNKS = 4
+# The decode-optimized class's 2-Q placement leads a dense-Q prefill whose 2-Q grid holds at least this many CTAs per SM
+# for each 512-key chunk it merges through memory.
+BI_2Q_DECODE_CTAS_PER_SM_CHUNK = 6
+
+
+def bi_2q_decode_leads(facts) -> bool:
+    """Whether the decode-optimized class leads with its 2-Q placement, in the natural order: dense queries over a grid
+    wide enough to amortize the per-chunk merge (BI_2Q_DECODE_CTAS_PER_SM_CHUNK). A narrower grid, THD queries or a
+    longer cache per CTA lead with the single-Q placement."""
+    from .kernels.sm100.d128_f16_multi_q import batch_invariant as _bi2q
+
+    if facts.thd or facts.bi_class == "prefill_optimized" or not facts.h_kv:
+        return False
+    pack_g = gcd(facts.h_q // facts.h_kv, _bi2q.QUERY_TILE)
+    ctas = facts.b * (facts.h_q // pack_g) * -(-facts.s_q * pack_g // _bi2q.SLOT_ROWS)
+    return ctas >= BI_2Q_DECODE_CTAS_PER_SM_CHUNK * (facts.device_sm_count or 132) * _bi2q.chunk_count(facts)
 
 
 def bi_split_partial_bytes(facts, chunks: int) -> int:
@@ -4968,6 +4984,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         _sm107_bi.NAME: (_sm107_bi, 128, 128, _sm107_bi.split_domain),
         _sm120_bi.NAME: (_sm120_bi, 128, _sm120_bi.TILE_KEYS, _sm120_bi.split_domain),
     }
+    decode_2q = bi_2q_decode_leads(facts)
     out = []
     for spec in ENGINE_SPECS:
         engine_id = offered.get(spec.name)
@@ -4988,6 +5005,9 @@ def _recommend_batch_invariant(kind, facts, offered):
         if (facts.causal or facts.right_band_widening) and facts.s_q * (facts.h_q // facts.h_kv) > tile_m and not (facts.thd and owner is _sm90_bi):
             fit = dict(kv_heads=facts.b * facts.h_kv, l2_bytes=facts.device_l2_bytes) if owner is _sm100_bi or prefill_2q else {}
             scheds = list(dict.fromkeys([_causal_sched_policy(facts.s_kv, facts.d_qk, facts.d_v, 2, **fit), SCHED_NATURAL]))
+            # Over the wide dense grid it leads, the decode class's 2-Q placement keeps each KV head's CTAs adjacent.
+            if owner is _sm100_bi_multi_q and decode_2q:
+                scheds = [SCHED_NATURAL] + [p for p in scheds if p != SCHED_NATURAL]
         # The split placement (one absolute chunk per CTA, then the ordered fixup) leads when the fused grid fills at most
         # half the SMs. Past that it stays an alternative only while its FP32 partials fit BI_SPLIT_ALTERNATIVE_BYTES
         # (explicit knobs still reach it).
@@ -5116,7 +5136,8 @@ def _recommend_batch_invariant(kind, facts, offered):
 
     # The 2-Q placement, offered only for a D128 prefill (more than one 128-row tile of packed rows), leads it in the
     # prefill-optimized class, where O stays in TMEM. In the decode-optimized class it merges every 512-key chunk through
-    # global memory and measured slower than the single-Q plans on every prefill shape, so it follows them there.
+    # global memory, so it leads only over a grid wide enough to amortize that (bi_2q_decode_leads) and follows the
+    # single-Q plans elsewhere.
     multi_q_id = offered.get(_sm100_bi_multi_q.NAME)
 
     def rank(plan):
@@ -5125,7 +5146,7 @@ def _recommend_batch_invariant(kind, facts, offered):
         if plan.engine_id == swap_id:
             return 1 if swap_leads else 3
         if plan.engine_id == multi_q_id:
-            return 1.5 if facts.bi_class == "prefill_optimized" else 2.5
+            return 1.5 if facts.bi_class == "prefill_optimized" or decode_2q else 2.5
         return 2
 
     out.sort(key=rank)
