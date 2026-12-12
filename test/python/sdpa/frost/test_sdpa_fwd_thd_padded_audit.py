@@ -146,10 +146,11 @@ def test_every_offered_plan_serves_padded_thd_or_declines(monkeypatch, lens_kind
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("d", [64, 192], ids=["d64", "d192"])
-def test_runtime_attn_scale_padded_thd(monkeypatch, d):
+@pytest.mark.parametrize("d", [32, 64, 96, 160, 192], ids=["d32", "d64", "d96", "d160", "d192"])
+@pytest.mark.parametrize("h,hkv", [(8, 2), (4, 4)], ids=["gqa", "mha"])
+def test_runtime_attn_scale_padded_thd(monkeypatch, d, h, hkv):
     """TE's padded THD forward graph (runtime attn_scale) is served right or declined by every offered plan."""
-    _, _, wrong = _enumerate_and_run(monkeypatch, _LENS["prefill"], "causal", d, 8, 2, torch.bfloat16, None, runtime_scale=True)
+    _, _, wrong = _enumerate_and_run(monkeypatch, _LENS["prefill"], "causal", d, h, hkv, torch.bfloat16, None, runtime_scale=True)
     assert not wrong, f"plans that mis-serve a padded THD layout: {wrong}"
 
 
