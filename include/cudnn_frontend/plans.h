@@ -326,9 +326,9 @@ class Execution_plan_list {
     std::vector<std::string> barred_engine_names = {};
     EngineConfigList engine_configs;
 
-    // The streamK decode config of engine 8 ignores an execute-time s_kv override and returns wrong O on every cuDNN
-    // that accepts overrides (9.21 through 9.30; #3224). cuDNN 9.21 and 9.22 spell it KERNEL_CFG 35, later ones
-    // STREAM_K 1.
+    // The streamK decode config of the unified (engine 8) and composite (engine 1) SDPA forward engines ignores
+    // execute-time shape overrides and returns wrong O on every cuDNN that accepts overrides (9.21 through 9.30;
+    // #3224). cuDNN 9.21 and 9.22 spell it KERNEL_CFG 35, later ones STREAM_K 1.
     bool decline_streamk_decode  = false;
     bool single_row_sdpa_forward = false;
     // Built or restored plans of that config. Execute refuses shape overrides on them: the build-time decline needs
@@ -339,7 +339,8 @@ class Execution_plan_list {
     _is_streamk_decode_config(ManagedOpaqueDescriptor const& config) {
         int64_t engine_id = -1;
         std::vector<std::pair<cudnnBackendKnobType_t, int64_t>> knobs;
-        if (detail::get_engine_id_and_knobs(config, engine_id, knobs) != CUDNN_STATUS_SUCCESS || engine_id != 8) {
+        if (detail::get_engine_id_and_knobs(config, engine_id, knobs) != CUDNN_STATUS_SUCCESS ||
+            (engine_id != 8 && engine_id != 1)) {
             return false;
         }
         for (auto const& [type, value] : knobs) {
