@@ -312,6 +312,74 @@ def test_sm90_fp8_paged_declines_a_page_no_tile_fits():
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("origins", [False, True])
+def test_sm90_fp8_thd_workspace_reserves_metadata_before_scales(origins):
+    """The THD setup writes its metadata and tensor maps from byte 0, so the unused-amax / identity-scale words start
+    after them and the reported workspace covers both regions (compact maps, and the per-port origin form)."""
+    from cudnn.api_base import ws_align
+    from cudnn.sdpa.fwd.config_sm90 import thd_meta_words
+
+    api = _adapter(b=3, thd=True, tile_m=128)
+    assert api.check_support()
+    api._thd_origin_specs = (None,) * 5 if origins else None
+    meta = thd_meta_words(3, origins) * 4
+    quant = api._prepared_quant_offset()
+    assert quant >= ws_align(meta), f"quant words at {quant} overlap {meta} metadata bytes"
+    assert api.scratch_workspace_bytes() >= quant + 8
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_sm90_fp8_thd_stays_inside_its_workspace(output_dtype):
+    """A THD graph run on a workspace of exactly get_workspace_size() bytes leaves the bytes after it untouched and
+    writes the dense run's O."""
+    shape = dict(b=3, heads=(4, 2), sq=200, skv=333, output_dtype=output_dtype)
+    _, _, _, dense, _ = _run(**shape)
+    g, vp, _, packed, _ = harness._case(arch="sm90", thd=True, **shape)
+    size = g.get_workspace_size()
+    arena = torch.full((size + 4096,), 0xA5, dtype=torch.uint8, device="cuda")
+    g.execute(vp, arena[:size])
+    torch.cuda.synchronize()
+    assert torch.all(arena[size:] == 0xA5), f"THD plan wrote past its {size}-byte workspace"
+    got = packed["o"].view(3, 200, 4, 128).transpose(1, 2)
+    assert torch.equal(dense["o"].contiguous().view(torch.uint8), got.contiguous().view(torch.uint8))
+
+
+@pytest.mark.L0
+def test_sm90_fp8_standalone_paged_reads_both_tables():
+    """The standalone adapter forwards distinct K and V page tables: V reads its own pages, not K's."""
+    from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
+
+    torch.manual_seed(0)
+    b, h, hk, sq, page, blocks, d = 2, 4, 2, 128, 64, 4, 128
+    skv = page * blocks
+    pool = b * blocks
+    q = (torch.randn(b, sq, h, d, device="cuda") * 0.5).to(torch.float8_e4m3fn).transpose(1, 2)
+    k = (torch.randn(pool, hk, page, d, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    v = (torch.randn(pool, hk, page, d, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    perm = torch.randperm(pool, device="cuda").to(torch.int32)
+    kt = perm.view(b, 1, blocks, 1).contiguous()
+    vt = perm.flip(0).view(b, 1, blocks, 1).contiguous()
+    o = torch.empty(b, sq, h, d, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    api = SdpaFwdDslSm90(q, k, v, o, pertensor_fp8=True, tile_m=128, seq_kv_lens_present=True, paged_page_size=page, paged_max_seq_len_kv=skv)
+    assert api.check_support()
+    api.compile()
+    kl = torch.full((b,), skv, dtype=torch.int32, device="cuda")
+    ws = torch.empty(max(1, api.scratch_workspace_bytes()), dtype=torch.uint8, device="cuda")
+    one = torch.ones(1, dtype=torch.float32, device="cuda")
+    scales = {name: one for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o")}
+    api.execute(q, k, v, o, seq_kv_lens=kl, block_table=kt, block_table_v=vt, workspace=ws, **scales)
+    torch.cuda.synchronize()
+
+    def gather(pool_t, table):
+        return pool_t[table.view(b, blocks).long()].transpose(1, 2).reshape(b, hk, skv, d).float().repeat_interleave(h // hk, 1)
+
+    scores = q.float() @ gather(k, kt).transpose(-1, -2) / math.sqrt(d)
+    ref = scores.softmax(-1) @ gather(v, vt)
+    torch.testing.assert_close(o.float(), ref, atol=0.03, rtol=0.03)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("output_dtype,first", [(torch.bfloat16, True), (torch.float8_e4m3fn, False)])
 @pytest.mark.parametrize("d", [64, 128, 256])
 def test_sm90_fp8_placement(d, output_dtype, first):
@@ -325,10 +393,10 @@ def test_sm90_fp8_placement(d, output_dtype, first):
     assert verdict == (placement.LEAD if first else placement.TRAIL)
 
 
-def _adapter(d=128, **kw):
+def _adapter(d=128, b=2, **kw):
     from cudnn.sdpa.fwd.api_dsl import SdpaFwdDslSm90
 
-    b, h, s = 2, 4, 256
+    h, s = 4, 256
     q, k, v = (torch.empty(b, s, h, d, device="cuda", dtype=torch.float8_e4m3fn).transpose(1, 2) for _ in range(3))
     o = torch.empty(b, s, h, d, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
     return SdpaFwdDslSm90(q, k, v, o, pertensor_fp8=True, **kw)

@@ -6859,8 +6859,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         return self._thd_workspace_layout()[1]
 
     def _prepared_quant_offset(self):
-        # Dense unsplit FP8 plans carve nothing else from the workspace.
-        return 0
+        # THD's setup writes its metadata and tensor maps from byte 0; the quant words follow them. Dense unsplit FP8
+        # plans carve nothing else.
+        return ws_align(self._thd_workspace_layout()[1]) if self.thd else 0
 
     def _prepared_softmax_scale(self, scale):
         # SM90 hosts take the scale in natural units.
@@ -6975,7 +6976,20 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                 )
         if self._prepared_fp8:
             self._execute_fp8_prepared(
-                q_tensor, k_tensor, v_tensor, o_tensor, lse_tensor, sinks, seq_q_lens, seq_kv_lens, quant, scale, workspace, current_stream
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                lse_tensor,
+                sinks,
+                seq_q_lens,
+                seq_kv_lens,
+                quant,
+                scale,
+                workspace,
+                current_stream,
+                block_table=block_table,
+                block_table_v=block_table_v,
             )
             self._logger.debug("execute (FP8 per-tensor) completed")
             return
