@@ -12,7 +12,7 @@ key tile index, so every query tile accumulates its key tiles in index order. A 
 from a per-head ticket when it starts, so the tiles it waits for always belong to CTAs that are already
 running; causal CTAs walk the query tiles from the sequence end down to their diagonal, unmasked CTAs walk
 them upward. Consecutive CTAs take consecutive key tiles of one head, so co-resident CTAs stream the same Q / dO rows
-and add into the same dQ rows while those lines are still in L2. A causal launch with few CTAs, or an ordered relay over at
+and add into the same dQ rows while those lines are still in L2. An unsplit causal launch with few CTAs, or an ordered relay over at
 most 64 key tiles, instead hands out each head's tiles in four rounds of consecutive tiles, so the long low-index tiles of
 every head start in the first round rather than at the end of the launch.
 
@@ -713,13 +713,14 @@ def bprop_sm90_kernel(
     unit = block // HALVES
     half = block % HALVES
     kv_head = unit // tiles
-    if cutlass.const_expr(diagonal_offset is not None):
+    # a split group already starts every head's heaviest causal tiles first; rounds on top of it measured slower
+    if cutlass.const_expr(diagonal_offset is not None and splits == 1):
         # causal key tiles shrink with their index: hand out a chunk of every head's tiles before the next chunk of any, so
         # the long tiles of the last heads do not start at the end of the launch
         grid = cute.arch.grid_dim()
         use_rounds = grid[0] * grid[2] <= ROUNDS_MAX_CTAS
         if cutlass.const_expr(ordered):
-            use_rounds = use_rounds | (nk <= ROUNDS_MAX_ORDERED_TILES)
+            use_rounds = use_rounds | (tiles <= ROUNDS_MAX_ORDERED_TILES)
         # branch, not select: the divisions below slow the head-major launches measurably
         if use_rounds:
             heads = grid[0] // (tiles * HALVES)
