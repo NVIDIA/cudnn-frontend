@@ -28,6 +28,7 @@ import csv
 import glob
 import math
 import os
+import statistics
 import sys
 from collections import defaultdict
 
@@ -110,8 +111,8 @@ def _report_host(cases):
             continue
         execs, builds = sorted(v[2] for v in got), sorted(v[3] for v in got if v[3] is not None)
         host_bound = sum(v[2] > v[0] * 1e3 for v in got)
-        build = f"{builds[len(builds) // 2]:.2f}" if builds else "n/a"
-        rows.append(f"| {leg} | {len(got)} | {execs[len(execs) // 2]:.1f} | {execs[-1]:.1f} | {build} | {host_bound} |")
+        build = f"{statistics.median(builds):.2f}" if builds else "n/a"
+        rows.append(f"| {leg} | {len(got)} | {statistics.median(execs):.1f} | {execs[-1]:.1f} | {build} | {host_bound} |")
     if rows:
         print("| leg | cases | host execute median (us) | max (us) | warm rebuild median (ms) | host > GPU time |\n|---|---|---|---|---|---|")
         print("\n".join(rows) + "\n")

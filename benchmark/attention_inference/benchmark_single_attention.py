@@ -185,8 +185,9 @@ def timed_build(build):
     build is what a process pays for a new graph once its engines are compiled and cached."""
     built = build()
     t0 = time.perf_counter()
-    build()
+    again = build()  # held past the timer so its teardown is not timed
     HOST["host_build_ms"] = round((time.perf_counter() - t0) * 1e3, 4)
+    del again
     return built
 
 
@@ -297,17 +298,24 @@ def block_table_pages(args, kv_lens):
     return -(-declared_max_kv(args, kv_lens) // args.page_size)
 
 
-def _cudnn_paged_inputs(graph, args, q_lens, kv_lens, k_pool, v_pool, table):
-    """The serving form of the cuDNN call (FlashInfer's cudnn backend): paged K/V with per-request lengths and a padding
-    mask; a prefill's Q/O are THD (ragged offsets, sequences packed back to back), a decode's Q stays dense. Returns
-    (graph K, graph V, sdpa kwargs, variant-pack entries, graph-tensor setter for O)."""
+def _paged_buffers(args, q_lens, kv_lens, table):
+    """Device operands of the paged call: per-request lengths, page tables and, for a prefill, the THD Q/O offsets. Made
+    once, outside the timed graph build."""
     to_gpu = lambda t: t.to(torch.int32).view(-1, 1, 1, 1).cuda()
     buffers = {"seq_q": to_gpu(q_lens), "seq_kv": to_gpu(kv_lens), "k_table": table, "v_table": table}
-    thd = args.phase == "context"
-    if thd:
+    if args.phase == "context":
         tok = torch.cat([torch.zeros(1, dtype=torch.int64), torch.cumsum(q_lens, 0)])
         buffers["q_off"] = (tok * args.num_q_heads * args.head_dim_qk).view(-1, 1, 1, 1).cuda()
         buffers["o_off"] = (tok * args.num_q_heads * args.head_dim_vo).view(-1, 1, 1, 1).cuda()
+    return buffers
+
+
+def _cudnn_paged_inputs(graph, args, buffers, q_lens, kv_lens, k_pool, v_pool):
+    """The serving form of the cuDNN call (FlashInfer's cudnn backend): paged K/V with per-request lengths and a padding
+    mask; a prefill's Q/O are THD (ragged offsets, sequences packed back to back), a decode's Q stays dense. ``buffers``
+    comes from ``_paged_buffers``. Returns (graph K, graph V, sdpa kwargs, variant-pack entries, graph-tensor setter for
+    O, graph Q offsets)."""
+    thd = args.phase == "context"
     t = {n: graph.tensor_like(x) for n, x in buffers.items()}
     k, v = graph.tensor_like(k_pool), graph.tensor_like(v_pool)
     kwargs = dict(
@@ -364,6 +372,8 @@ def setup_cudnn(args, dtype, oss=False, auto=False):
         v_gpu = (torch.randn(b, skv, hkv, dvo, device="cuda", dtype=dtype) * 0.1).transpose(1, 2)
     sink_gpu = torch.randn(1, hq, 1, 1, device="cuda", dtype=torch.float32) if args.has_sink else None
 
+    paged_buf = _paged_buffers(args, q_lens, kv_lens, table) if paged else None
+
     def build():
         graph = cudnn.pygraph(
             io_data_type=cudnn.data_type.BFLOAT16 if dtype == torch.bfloat16 else cudnn.data_type.HALF,
@@ -373,7 +383,7 @@ def setup_cudnn(args, dtype, oss=False, auto=False):
         q = graph.tensor_like(q_gpu)
         paged_pack, bind_o = {}, None
         if paged:
-            k, v, paged_kwargs, paged_pack, bind_o, q_off = _cudnn_paged_inputs(graph, args, q_lens, kv_lens, k_gpu, v_gpu, table)
+            k, v, paged_kwargs, paged_pack, bind_o, q_off = _cudnn_paged_inputs(graph, args, paged_buf, q_lens, kv_lens, k_gpu, v_gpu)
             if q_off is not None:
                 q.set_ragged_offset(q_off)
         else:
@@ -522,12 +532,14 @@ def setup_cudnn_fp8(args, cudnn, oss=False, auto=False):
 
     sink_gpu = torch.randn(1, hq, 1, 1, device="cuda", dtype=torch.float32) if args.has_sink else None
 
+    paged_buf = _paged_buffers(args, q_lens, kv_lens, table) if paged else None
+
     def build():
         graph = cudnn.pygraph(io_data_type=cudnn.data_type.FP8_E4M3, intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
         q = graph.tensor_like(q_gpu)
         paged_kwargs, paged_pack, bind_o = {}, {}, None
         if paged:
-            k, v, paged_kwargs, paged_pack, bind_o, q_off = _cudnn_paged_inputs(graph, args, q_lens, kv_lens, k_gpu, v_gpu, table)
+            k, v, paged_kwargs, paged_pack, bind_o, q_off = _cudnn_paged_inputs(graph, args, paged_buf, q_lens, kv_lens, k_gpu, v_gpu)
             if q_off is not None:
                 q.set_ragged_offset(q_off)
         else:

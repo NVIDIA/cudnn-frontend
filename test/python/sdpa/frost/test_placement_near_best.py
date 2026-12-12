@@ -12,7 +12,8 @@ pick (``be``) and the FROST plan ``plan`` that the default dispatch runs (``fr``
   threshold, kept only where the fixture's head still runs the FROST plan the study timed.
 
 Every cell records its provenance: ``backend``, the cuDNN version the backend leg ``be`` was timed on, and ``fe``, the
-frontend commit whose default FROST plan ``fr`` prices. A cell without them is refused: a timing is only evidence for the
+frontend commit whose default FROST plan ``fr`` prices. ``fe_timed`` says whether ``fe`` is the tree that timed ``fr``
+or, for a study that did not record it, only the tree that replayed dispatch and confirmed the plan. A cell without them is refused: a timing is only evidence for the
 backend it was taken on (a newer backend can make a FROST lead stale). Facts carry ``backend_lead_engine``, the engine
 of the backend leg's plan, where the source record kept it, so rules that read it are scored on the engine that was timed.
 
@@ -206,6 +207,7 @@ def _check(level):
     print(
         f"cells without the backend's lead engine: {sum('backend_lead_engine' not in c['facts'] for cs in selected.values() for c in cs)} of {sum(map(len, selected.values()))}"
     )
+    print(f"cells whose fe only replayed the plan (FROST timed on an unrecorded tree): {sum(not c.get('fe_timed') for cs in selected.values() for c in cs)}")
     stale = [s for (_, _, _, ss) in report.values() for s in ss]
     n_cells = sum(map(len, selected.values()))
     assert len(stale) <= STALE_BOUND * n_cells, (
@@ -243,6 +245,7 @@ def test_fixture_is_well_formed():
         assert _BACKEND_RE.match(cell.get("backend") or "") and _FE_RE.match(
             cell.get("fe") or ""
         ), f"cell without its provenance (backend version, frontend commit): {_shape(cell)}"
+        assert isinstance(cell.get("fe_timed"), bool), f"cell without fe_timed: {_shape(cell)}"
         if cell["board"] == "study":
             assert cell["study"] in data["meta"]["studies"]
         else:

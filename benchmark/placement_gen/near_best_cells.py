@@ -460,7 +460,10 @@ def extract_studies(study_paths, out, per_entry=8):
     """Cells of the studies that produced ``placement_table`` entries: per entry the study owns, up to ``per_entry`` of its
     cells (the two nearest its threshold on each side, then spread over the feature). A study records no SM count, so the
     part's is the candidate whose plans reproduce the recorded FROST plans most often; a cell is kept only when develop's
-    default runs the FROST plan the study timed (its price is current) and the timing part is pinned in its facts."""
+    default runs the FROST plan the study timed (its price is current) and the timing part is pinned in its facts.
+
+    ``fe`` is the frontend commit the study's FROST leg was timed on when the study JSON records it (``fe_timed``); a study
+    without it gets the tree under test, which only confirmed the plan, and ``fe_timed`` false."""
     import random
 
     sys.path.insert(0, _HERE)
@@ -471,7 +474,7 @@ def extract_studies(study_paths, out, per_entry=8):
     os.environ.pop("CUDNN_FRONTEND_ENABLE_FROST_ENGINES", None)
     buffers._cutedsl_has_sm107 = lambda: True
     cells, report = [], {}
-    fe = _tree_commit()
+    replay = _tree_commit()
     for path in study_paths:
         st = json.load(open(path))
         if not st.get("backend"):
@@ -537,7 +540,8 @@ def extract_studies(study_paths, out, per_entry=8):
                 cells.append(
                     dict(
                         backend=st["backend"],
-                        fe=fe,
+                        fe=st.get("fe") or replay,
+                        fe_timed=bool(st.get("fe")),
                         board="study",
                         dir=direction,
                         suite="study/" + st["id"],
@@ -551,7 +555,7 @@ def extract_studies(study_paths, out, per_entry=8):
                 kept += 1
         report[st["id"]] = dict(sm=sm, plan_hits=hits, entries=len(by_entry), kept=kept)
         print(st["id"], report[st["id"]], file=sys.stderr)
-    json.dump(dict(report=report, cells=cells), open(out, "w"))
+    json.dump(dict(report=report, cells=cells, replay=replay), open(out, "w"))
 
 
 def _tree_commit() -> str:
@@ -608,6 +612,7 @@ def freeze(cells_path, verdict_paths, out, studies=None):
             dict(
                 backend=c["backend"],
                 fe=c["fe"],
+                fe_timed=True,
                 board=c["board"],
                 dir=c["dir"],
                 suite=c["suite"],
@@ -623,6 +628,7 @@ def freeze(cells_path, verdict_paths, out, studies=None):
     for path in studies or ():
         st = json.load(open(path))
         kept += st["cells"]
+        meta.setdefault("study_replay", []).append(st["replay"])
         meta["studies"].update({k: dict(sm=v["sm"], cells=v["kept"]) for k, v in sorted(st["report"].items()) if isinstance(v, dict) and v["kept"]})
     with gzip.open(out, "wt") as fh:
         json.dump(dict(meta=meta, cells=kept), fh, separators=(",", ":"))
@@ -642,7 +648,9 @@ def publish(frozen, out, private_out):
         cell = dict(board=c["board"], dir=c["dir"], train=c["suite"].startswith("training/"), facts=c["facts"])
         if c["board"] == "study":
             cell["study"] = c["suite"].removeprefix("study/")
-        cell.update(be=round(c["be"] / best, 4), fr=round(c["fr"] / best, 4), dflt=c["dflt"], plan=c["plan"], backend=c["backend"], fe=c["fe"])
+        cell.update(
+            be=round(c["be"] / best, 4), fr=round(c["fr"] / best, 4), dflt=c["dflt"], plan=c["plan"], backend=c["backend"], fe=c["fe"], fe_timed=c["fe_timed"]
+        )
         split[tuple(c["facts"]["device_cc"]) in PUBLIC_CC].append(cell)
     for public, path in ((True, out), (False, private_out)):
         cells = split[public]
@@ -650,6 +658,8 @@ def publish(frozen, out, private_out):
         studies = collections.Counter(c["study"] for c in cells if "study" in c)
         meta = {b: dict(cc=v["cc"], sm=v["sm"]) for b, v in data["meta"].items() if b in boards}
         meta["studies"] = {k: dict(sm=v["sm"], cells=studies[k]) for k, v in data["meta"].get("studies", {}).items() if studies[k]}
+        if studies:
+            meta["study_replay"] = data["meta"].get("study_replay", [])
         with gzip.open(path, "wt") as fh:
             json.dump(dict(meta=meta, cells=cells), fh, separators=(",", ":"))
         print(path, len(cells), "cells", file=sys.stderr)
