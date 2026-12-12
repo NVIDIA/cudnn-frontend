@@ -595,8 +595,12 @@ def fp8_graph_decline(facts) -> str | None:
         return f"SM90 per-tensor FP8 serves exact head dims {sorted(FP8_KV_TILES)}; graph has D_QK={facts.d_qk}/D_V={facts.d_v}"
     declared = _graph_declared(facts, False, 1)
     for feature, label in NOT_SERVED[(facts.d_qk, facts.d_v)].items():
-        if feature in declared:
+        if feature in declared and not (feature == "paged" and (facts.d_qk, facts.d_v) == D128_FLAVOR):
             return f"SM90 per-tensor FP8 at D{facts.d_qk} does not serve {label}"
+    if "paged" in declared and "thd" in declared:
+        return "SM90 per-tensor FP8 pages K/V under dense Q only"
+    if "paged" in declared and not any(t % facts.page_size == 0 or facts.page_size % t == 0 for t in FP8_KV_TILES[(facts.d_qk, facts.d_v)]):
+        return f"SM90 per-tensor FP8 pages of {facts.page_size} tokens fit no KV tile in {FP8_KV_TILES[(facts.d_qk, facts.d_v)]}"
     if "lengths" in declared and (facts.d_qk, facts.d_v) != D128_FLAVOR:
         return f"SM90 per-tensor FP8 at D{facts.d_qk} does not serve per-sequence lengths"
     return _row_graph_declines(facts, declared)
@@ -868,8 +872,9 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         )
         if params.persistent and (params.seq_q_lens_present or params.seq_kv_lens_present):
             raise ValueError("SM90 D128 per-batch lengths require one work tile per CTA")
+        fp8_paged = params.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2) and flavor == D128_FLAVOR
         for feature, label in NOT_SERVED[flavor].items():
-            if feature in declared:
+            if feature in declared and not (feature == "paged" and fp8_paged):
                 raise ValueError(f"SM90 D{flavor[0]} does not serve {label}; the D512 body (tile 64) serves such declarations")
         if flavor == D192_128_FLAVOR and not params.intra_wg_overlap:
             raise ValueError("SM90 D192 runs the overlapped loop only (intra_wg_overlap)")
@@ -951,8 +956,8 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
         # An FP8 graph: the multi-Q body at an exact FP8 head pair, dense, one tile per CTA.
         if params.batch_invariant or params.has_bias or params.dtype_kv != -1 or params.persistent:
             raise ValueError(f"{name} FP8 Q/K/V runs the multi-Q body, one tile per CTA, without bias, low-bit K/V or the batch-invariant class")
-        if params.page_size:
-            raise ValueError(f"{name} FP8 Q/K/V serves dense K/V")
+        if params.page_size and params.thd_varlen:
+            raise ValueError(f"{name} FP8 Q/K/V pages K/V under dense Q only")
         if (params.thd_varlen or params.seq_q_lens_present or params.seq_kv_lens_present) and flavor != D128_FLAVOR:
             raise ValueError(f"{name} FP8 Q/K/V serves THD and per-sequence lengths at D128 only")
         if params.split_kv != 1 or params.has_sink or params.pack_gqa or params.causal_claim or params.causal_walk:

@@ -6990,6 +6990,7 @@ def _sm90_specs():
         is_fp8=True,
         tile_ns=frozenset(_sm90_d128_fp8_owner.KV_TILES),
         tile_ns_by_d_shape=tuple((shape, frozenset(tiles)) for shape, tiles in FP8_KV_TILES.items()),
+        paged_kv=True,
         bias=False,
         bias_io_dtype_only=False,
         zero_scale=False,

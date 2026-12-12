@@ -6363,7 +6363,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             window_right=right,
             lengths=self.seq_q_lens_present or self.seq_kv_lens_present,
             pack_gqa=self.pack_gqa,
-            paged=self.paged,
+            paged=self.paged and not self._fp8,  # the FP8 multi-Q body pages its own K/V boxes
             split_kv=self.split_kv,
             bias_fp32=self.bias_desc is not None and self.bias_desc.dtype == torch.float32,
             bias=self.bias_desc is not None,
@@ -6405,7 +6405,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                     self.flavor not in _SM90_FP8_KV_TILES
                     or (d_qk, d_v) != self.flavor
                     or ((self.thd or self.seq_q_lens_present or self.seq_kv_lens_present) and self.flavor != _SM90_D128_FLAVOR)
-                    or self.paged
+                    or (self.paged and (self.thd or self.flavor != _SM90_D128_FLAVOR))
                     or self.split_kv > 1
                     or self.has_sink
                     or self.pack_gqa
@@ -6414,8 +6414,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
                     or left is not None
                     or right not in (None, 0)
                 ),
-                "per-tensor FP8 outside exact D64 / D128 / D256 nonpaged graphs (THD and per-sequence lengths at D128 only; no paging, "
-                "split-KV, sink, PackGQA, bias, sliding window or batch invariance)",
+                "per-tensor FP8 outside exact D64 / D128 / D256 graphs (THD, per-sequence lengths and dense-Q paged K/V at D128 "
+                "only; no split-KV, sink, PackGQA, bias, sliding window or batch invariance)",
             ),
             (bool(self.causal_exclude_own_block), "causal_exclude_own_block (served by the SM100 MXFP8 D128 kernel only)"),
             # has_amax_o is a quantized-path flag; inert here, so only the declared output is refused.
@@ -6722,7 +6722,11 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             elif self.flavor == _SM90_D128_FLAVOR:
                 from cudnn.sdpa.fwd.kernels.sm90.d128_f16_multi_q import contract_fp8
 
-                fp8_kv_tile = self.tile_n or contract_fp8.d128_kv_tile(self.is_causal, self.thd, s_kv)
+                page = self.paged_page_size if self.paged else 0
+                fp8_kv_tile = self.tile_n or contract_fp8.d128_kv_tile(self.is_causal, self.thd, s_kv, page)
+                self._not_implemented_error_if(
+                    not contract_fp8.page_fits(fp8_kv_tile, page), f"paged FP8 K/V with page_size {page} across {fp8_kv_tile}-key tiles"
+                )
             else:
                 fp8_kv_tile = self.tile_n or (128 if fp8_o else 64)
             self._not_implemented_error_if(

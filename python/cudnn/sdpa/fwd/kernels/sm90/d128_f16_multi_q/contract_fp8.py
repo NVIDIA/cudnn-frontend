@@ -37,12 +37,19 @@ def _fp8_o(facts):
     return facts.dtype_o in (data_type.FP8_E4M3, data_type.FP8_E5M2)
 
 
+def page_fits(tile, page_size):
+    """A paged tile loads whole pages or whole-page parts: the page divides the tile or the tile divides the page."""
+    return not page_size or tile % page_size == 0 or page_size % tile == 0
+
+
 def kv_tiles(facts):
-    """The KV tiles this graph builds at: D64 / D128 any of their two; D256 128 only with an FP8 O (staged in Q's rows)."""
+    """The KV tiles this graph builds at: D64 / D128 any of their two; D256 128 only with an FP8 O (staged in Q's rows);
+    paged, only tiles its page fits."""
     from cudnn.sdpa.fwd.config_sm90 import FP8_KV_TILES
 
     tiles = FP8_KV_TILES[(facts.d_qk, facts.d_v)]
-    return tiles if facts.d_qk != 256 or _fp8_o(facts) else tuple(t for t in tiles if t != 128)
+    tiles = tiles if facts.d_qk != 256 or _fp8_o(facts) else tuple(t for t in tiles if t != 128)
+    return tuple(t for t in tiles if page_fits(t, facts.page_size if facts.has_paged_kv else 0))
 
 
 # D128 dense causal KV lengths bounding the scheduling ladder: at most SHORT the launch is small enough that NATURAL
@@ -51,15 +58,15 @@ CAUSAL_SHORT_SKV = 1024
 CAUSAL_LONG_SKV = 8192
 
 
-def d128_kv_tile(causal, thd, s_kv):
+def d128_kv_tile(causal, thd, s_kv, page_size=0):
     """D128: a full band leads on 256-key tiles, a causal band on 128 (its diagonal wastes less) until the walk is long."""
-    return 128 if causal and (thd or s_kv < CAUSAL_LONG_SKV) else 256
+    return 128 if (causal and (thd or s_kv < CAUSAL_LONG_SKV)) or not page_fits(256, page_size) else 256
 
 
 def default_kv_tile(facts):
     # D64 and D256: the widest tile that fits.
     if facts.d_qk == 128:
-        return d128_kv_tile(facts.causal, facts.thd, facts.s_kv)
+        return d128_kv_tile(facts.causal, facts.thd, facts.s_kv, facts.page_size if facts.has_paged_kv else 0)
     return max(kv_tiles(facts))
 
 

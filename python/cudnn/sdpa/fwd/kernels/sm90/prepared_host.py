@@ -532,6 +532,7 @@ def _launch(
             table_v,
             *((o_scale,) if cutlass.const_expr(o_scale is not None) else ()),
             **th,
+            **({"fp8_scales": fp8} if cutlass.const_expr(fp8 is not None) else {}),
         )
     elif cutlass.const_expr(bias is not None):
         kernel(q, k, v, o, lse, sinks, q_lens, kv_lens, scale_softmax, thd_max_sq, thd_q_lens, thd_kv_lens, thd_lens_form, *offsets, stream, bias=bias)

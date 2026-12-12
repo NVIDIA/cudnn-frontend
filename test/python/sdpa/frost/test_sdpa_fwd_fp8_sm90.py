@@ -275,6 +275,43 @@ def test_sm90_fp8_lengths_match_reference(mask, output_dtype):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("page_size", [8, 64, 128, 512])
+@pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("mask", ["none", "top_left", "bottom_right"])
+def test_sm90_fp8_paged_matches_reference(page_size, output_dtype, mask):
+    """Dense Q over D128 paged K/V scattered through a NaN-filled pool: each sequence's rows match the reference on its
+    own gathered K/V, including a ragged last page, and a replay writes the same O / Stats / Amax_O bytes."""
+    lens_q, lens_kv = [200, 77, 1], [333, 100, 150]
+    g, vp, ws, bufs, _ = harness._case(
+        arch="sm90", sdpa_kwargs=_CAUSAL[mask], b=3, heads=(4, 2), sq=200, skv=333, output_dtype=output_dtype, seq_lens=(lens_q, lens_kv), page_size=page_size
+    )
+    assert g.get_plan_name_at_index(g._plan_index).startswith(_ROW)
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    first = {name: bufs[name].clone() for name in ("o", "lse", "amax_o")}
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for name, value in first.items():
+        assert torch.equal(value.view(torch.uint8), bufs[name].view(torch.uint8)), f"{name} bytes differ on replay"
+    for i, (sq, skv) in enumerate(zip(lens_q, lens_kv)):
+        one = {name: bufs[name][i : i + 1, :, : (sq if name in ("q", "o", "lse") else skv)] for name in ("q", "k", "v", "o", "lse")}
+        one.update({name: bufs[name] for name in ("descale_q", "descale_k", "descale_v", "descale_s", "scale_s", "scale_o")})
+        ref, stats, _ = _reference(one, mask)
+        atol = 0.03
+        if output_dtype == torch.float8_e4m3fn:
+            atol = max(atol, 3.0 * (ref - ref.to(output_dtype).float()).abs().max().item())
+        torch.testing.assert_close(one["o"].float(), ref, atol=atol, rtol=0.03)
+        torch.testing.assert_close(one["lse"], stats, atol=0.01, rtol=0.01)
+
+
+@pytest.mark.L0
+def test_sm90_fp8_paged_declines_a_page_no_tile_fits():
+    """A 192-token page neither divides nor is a multiple of the 128- or 256-key tile, so the row has no plan for it."""
+    with pytest.raises(cudnn.cudnnGraphNotSupportedError, match="fit no KV tile"):
+        harness._case(arch="sm90", b=2, heads=(4, 2), sq=128, skv=384, page_size=192)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("output_dtype,first", [(torch.bfloat16, True), (torch.float8_e4m3fn, False)])
 @pytest.mark.parametrize("d", [64, 128, 256])
 def test_sm90_fp8_placement(d, output_dtype, first):
