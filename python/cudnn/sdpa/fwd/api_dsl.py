@@ -6760,8 +6760,8 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             )
             # The standalone adapter already serves these richer declarations
             # on the D512 envelope; only select D64 inside its native subset. The batch-invariant class keeps the
-            # three-warpgroup body.
-            self._native_d64 = why is None and not self.batch_invariant
+            # three-warpgroup body, and per-tensor FP8 the multi-Q body.
+            self._native_d64 = why is None and not self.batch_invariant and not self._fp8
         if causal_walk and D128_CAUSAL_WALK_ROUTE:
             # A plan of at most one item per CTA, or of L at least _D128_ROUTE_MAX_L, takes the one-tile record
             # (D128_CAUSAL_WALK_ROUTE) under the alignment the template reads and the CTA count compile() gives the
