@@ -231,6 +231,15 @@ Keep `--dump-kernel-launches` out of the pass/fail sanitizer run: some builds co
 
 A read past a caller tensor's end usually lands in a neighbouring allocation and faults only intermittently under CI's memory churn. For a regression test that faults on every run without the sanitizer, place the operand with `frost_test_utils.tensor_ending_at_unmapped_page` (`test_dense_tail_tile_reads_stats_in_bounds`). Run the sanitizer with `--report-api-errors no`, or cuda-python's `cuGetProcAddress` probes use up `--print-limit` before the kernel errors print.
 
+For the dense SM100 indexer backward 2Q GEMM, run
+`test_DSA_dense_indexer_backward_staging_sync` under Synccheck. All TMEM
+users rendezvous at one counted instruction before the MMA, compute and
+reduce warp roles diverge. Separate wait sites with the same barrier ID
+can pass numerical tests and still trigger divergent-barrier errors.
+Also run `test_DSA_dense_indexer_backward_tmem_alloc_ptx`: Synccheck
+can pass even when allocator reconstruction changes the subset wait to
+the CTA-aligned PTX alias `bar.sync`.
+
 ## Determinism and batch invariance
 
 - The shared comparator checks bytes, names, shapes and dtypes. Clone each result before the next launch. Keep these suites in L0, including stress cases.
