@@ -183,7 +183,7 @@ class RowMappedNvFP4QuantKernel(NvFP4QuantKernel):
                 for c in cutlass.range_constexpr(self.Kbp, SF_COL_TILE):
                     mS[self._sf_off(srow, Int32(c), pcols)] = Uint8(0)
 
-    kernel_mapped.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel_mapped.set_name_prefix("cudnn")
 
 
 class ScatterQuantNvFP4Quantizer(NvFP4QuantKernel):
@@ -333,7 +333,7 @@ class ScatterQuantNvFP4Quantizer(NvFP4QuantKernel):
                     for c in cutlass.range_constexpr(self.Kbp, SF_COL_TILE):
                         mS[self._sf_off(dp, Int32(c), pcols)] = Uint8(0)
 
-    kernel_scatter.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel_scatter.set_name_prefix("cudnn")
 
 
 def get_compiled_rowmap_quant(dtype_str: str, K: int, cfg: QuantConfig, enable_pdl: bool = True) -> Any:

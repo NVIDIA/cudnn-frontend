@@ -29,7 +29,7 @@ def swiglu_dependent_copy_kernel(src: cute.Tensor, dst: cute.Tensor, n: cutlass.
         dst[i] = src[i]
 
 
-swiglu_dependent_copy_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+swiglu_dependent_copy_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

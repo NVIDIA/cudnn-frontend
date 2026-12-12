@@ -207,4 +207,4 @@ def build_thd_origin_setup_kernel(
     nvvm.fence_proxy_release(nvvm.MemScope.GPU, from_proxy=nvvm.Proxy.GENERIC, to_proxy=nvvm.Proxy.TENSORMAP)
 
 
-build_thd_origin_setup_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+build_thd_origin_setup_kernel.set_name_prefix("cudnn")

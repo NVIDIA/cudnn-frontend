@@ -157,7 +157,7 @@ def depthwise_reuse(
                 )
 
 
-depthwise_reuse.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+depthwise_reuse.set_name_prefix("cudnn")
 
 
 class Depthwise:

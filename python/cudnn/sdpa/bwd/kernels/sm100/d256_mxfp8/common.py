@@ -388,7 +388,7 @@ def sum_OdO(
             scaled_lse[idx_q, head_coord] = -Float32.inf
 
 
-sum_OdO.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+sum_OdO.set_name_prefix("cudnn")
 
 
 # =================== @cute.jit methods ===========================

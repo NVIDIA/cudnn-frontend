@@ -55,7 +55,7 @@ if _dsl_installed():
             (base + cutlass.Int32(1)).store(b.hi, alignment=4)
             (base + cutlass.Int32(2)).store(kv_first, alignment=4)
 
-    _probe_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    _probe_kernel.set_name_prefix("cudnn")
 
     @cute.kernel
     def _probe_kv_hi_kernel(
@@ -75,7 +75,7 @@ if _dsl_installed():
             hi = q_tile_kv_hi(bx, seqlen_q, seq_kv_len, kv_last, mask_flags, tile_q, tile_kv, bottom_right, window_right)
             (Pointer(out_t.iterator.raw_ptr(), dtype=cutlass.Int32) + bx).store(hi, alignment=4)
 
-    _probe_kv_hi_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    _probe_kv_hi_kernel.set_name_prefix("cudnn")
 
     @cute.jit
     def _probe_kv_hi_host(

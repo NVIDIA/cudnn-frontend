@@ -117,7 +117,7 @@ _PROBE_SRC = inspect.getsource(ptx_entry) + textwrap.dedent('''
                 mOut[tidx + cutlass.Int32(LANES)] = chunk[0] + chunk[1] + chunk[2] + chunk[3]
 
 
-    probe.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    probe.set_name_prefix("cudnn")
 
 
     @cute.jit
@@ -145,7 +145,7 @@ _PROBE_SRC = inspect.getsource(ptx_entry) + textwrap.dedent('''
         if not ptxs:
             print("FAIL no ptx landed in", dump, os.listdir(dump)); sys.exit(3)
         ptx = open(ptxs[0]).read()
-        symbol, ptx = ptx_entry(ptx, "cudnn_kernel_probe")
+        symbol, ptx = ptx_entry(ptx, "cudnn_kernel_cutlass_probe")
         for key, pat in (("RELEASE_ADD", "atom.global.release.add"), ("ACQ_REL", "acq_rel"), ("ATOM", "atom."), ("LD_ACQUIRE_GPU", "ld.acquire.gpu.global"),
                          ("LD_RELAXED_GPU", "ld.relaxed.gpu.global"), ("LD_ACQUIRE", "ld.acquire"), ("NANOSLEEP", "nanosleep.u32 1000;"), ("VOTE_ALL", "vote.sync.all"),
                          ("FENCE_PROXY_ASYNC_GLOBAL", "fence.proxy.async.global")):

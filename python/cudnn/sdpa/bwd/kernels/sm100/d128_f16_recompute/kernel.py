@@ -1042,7 +1042,7 @@ def bprop_d128_kernel(
         tmem_dealloc(tmem_slot, CFG_RECOMPUTE.TMEM_COLS, nvvm.CTAGroup.CTA_1)
 
 
-bprop_d128_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+bprop_d128_kernel.set_name_prefix("cudnn")
 
 
 def _tensor_map_recompute(tensor, rows):

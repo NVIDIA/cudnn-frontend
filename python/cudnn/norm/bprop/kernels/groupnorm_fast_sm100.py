@@ -210,7 +210,7 @@ def _gn_bwd_fast_kernel(
             mDBp[bid * CPG + tid] = aggb
 
 
-_gn_bwd_fast_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_gn_bwd_fast_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -244,7 +244,7 @@ def _gn_bwd_finalize_kernel(
             mDBeta[c] = sb
 
 
-_gn_bwd_finalize_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_gn_bwd_finalize_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

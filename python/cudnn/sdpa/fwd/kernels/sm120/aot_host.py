@@ -121,7 +121,7 @@ def compile_prefill(params, d: int, gqa: int, kernel_name: str, options: str = E
 
     strides = (cutlass.Int64(0),) * 3
     kernel_fn = type(kernel).kernel
-    kernel_fn.set_name_prefix(kernel_name, remove_cutlass_symbol=True, keep_mangled_name=False)
+    kernel_fn.set_name_prefix(kernel_name, keep_mangled_name=False)
     try:
         return cute.compile(
             aot_prefill_host,
@@ -145,7 +145,7 @@ def compile_prefill(params, d: int, gqa: int, kernel_name: str, options: str = E
             options=options,
         )
     finally:
-        kernel_fn.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+        kernel_fn.set_name_prefix("cudnn")
 
 
 def compile_combine(dtype: str, has_sink: bool, kernel_name: str, options: str = EXPORT_OPTIONS):
@@ -165,7 +165,7 @@ def compile_combine(dtype: str, has_sink: bool, kernel_name: str, options: str =
     # that every symbol in the object carries the export's name.
     kernels = {"rows": sc._combine_kernel, "decode": sc._combine_decode_kernel, "unused": sc._combine_decode_grid_kernel}
     for suffix, k in kernels.items():
-        k.set_name_prefix(f"{kernel_name}_{suffix}", remove_cutlass_symbol=True, keep_mangled_name=False)
+        k.set_name_prefix(f"{kernel_name}_{suffix}", keep_mangled_name=False)
     try:
         return cute.compile(
             entry,
@@ -185,4 +185,4 @@ def compile_combine(dtype: str, has_sink: bool, kernel_name: str, options: str =
         )
     finally:
         for k in kernels.values():
-            k.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+            k.set_name_prefix("cudnn")

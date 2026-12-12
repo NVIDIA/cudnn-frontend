@@ -1314,7 +1314,7 @@ class SwappedGroupedGemm:
             else:
                 tmem.free(tmem_ptr)
 
-    kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+    kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

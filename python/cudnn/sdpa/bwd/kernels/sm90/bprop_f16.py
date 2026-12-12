@@ -821,7 +821,7 @@ def bprop_sm90_kernel(
         )
 
 
-bprop_sm90_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+bprop_sm90_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

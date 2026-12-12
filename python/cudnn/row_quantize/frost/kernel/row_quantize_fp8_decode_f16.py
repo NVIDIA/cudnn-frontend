@@ -137,7 +137,7 @@ def frost_row_quantize_fp8(
         st_global(scales + row64 * INT64(SCALE_BYTES), scale, FP32)
 
 
-frost_row_quantize_fp8.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+frost_row_quantize_fp8.set_name_prefix("cudnn")
 
 #: the kernel's operand addresses, in launch order (the host entry builds a launch's arguments by these names)
 OPERANDS = ("x", "x_row", "codes", "scales")

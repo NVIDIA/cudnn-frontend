@@ -41,7 +41,7 @@ def pdl_dependent_copy_kernel(src: cute.Tensor, dst: cute.Tensor, n: cutlass.Int
         dst[i] = src[i]
 
 
-pdl_dependent_copy_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+pdl_dependent_copy_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -54,7 +54,7 @@ def pdl_unwaited_copy_kernel(src: cute.Tensor, dst: cute.Tensor, n: cutlass.Int3
         dst[i] = src[i]
 
 
-pdl_unwaited_copy_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+pdl_unwaited_copy_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -69,7 +69,7 @@ def pdl_early_release_writer_kernel(src: cute.Tensor, dst: cute.Tensor, n: cutla
             dst[i] = (src[i].to(cutlass.Int32) ^ flip).to(cutlass.Uint8)
 
 
-pdl_early_release_writer_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+pdl_early_release_writer_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

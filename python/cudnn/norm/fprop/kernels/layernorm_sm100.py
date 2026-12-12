@@ -159,7 +159,7 @@ def _ln_fwd_kernel(
             j = j + bt
 
 
-_ln_fwd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_ln_fwd_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

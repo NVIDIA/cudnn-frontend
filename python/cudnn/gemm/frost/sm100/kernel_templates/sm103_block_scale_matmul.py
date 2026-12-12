@@ -1500,7 +1500,7 @@ def _kernel(
         # @@TMA_STORE_ONLY:END@@
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

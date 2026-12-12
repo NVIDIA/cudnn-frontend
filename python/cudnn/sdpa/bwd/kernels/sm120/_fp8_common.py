@@ -92,7 +92,7 @@ def delta_kernel(o, do, delta, descale_o, descale_do, amaxes: tuple):
         delta[batch, head, row] = val
 
 
-delta_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+delta_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

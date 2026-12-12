@@ -430,7 +430,7 @@ def test_fork_source_pins():
     assert sorted(inits) == sorted(
         ["ONE_LANE", "ONE_LANE", "CGA_M", "RING_EMPTY_ARRIVERS", "ONE_LANE", "ACC_EMPTY_ARRIVERS", "COMPUTE_LANES", "ONE_WARP", "TMEM_DEALLOC_ARRIVERS"]
     )
-    assert src.count("@cute.kernel") == 3 == src.count('.set_name_prefix("cudnn", remove_cutlass_symbol=True)')
+    assert src.count("@cute.kernel") == 3 == src.count('.set_name_prefix("cudnn")')
     assert (
         _code_only(src).count(".launch(") == 3
     ), "plain launches (the THD sequence-map or clamp kernel + the main kernel); the DSL launcher sets the oversized-SMEM attribute"

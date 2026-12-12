@@ -1394,7 +1394,7 @@ def _kernel(
         nvvm.cp_async_wait_group(0)
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

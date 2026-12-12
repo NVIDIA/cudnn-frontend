@@ -159,7 +159,7 @@ def kernel(
         _fold_amax(maximum / dp_scale, amax_p)
 
 
-kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

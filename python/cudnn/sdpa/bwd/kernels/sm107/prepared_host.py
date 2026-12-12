@@ -145,7 +145,7 @@ def _zero_bytes(t: cute.Tensor, n16: cutlass.Int64):
         i += cutlass.Int64(blocks) * _THREADS
 
 
-_zero_bytes.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_zero_bytes.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -194,7 +194,7 @@ def _pad_rows(src: cute.Tensor, dst: cute.Tensor):
         i += cutlass.Int64(blocks) * _THREADS
 
 
-_pad_rows.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_pad_rows.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -220,7 +220,7 @@ def _pad_lse(src: cute.Tensor, dst: cute.Tensor):
         s += cutlass.Int64(blocks) * _THREADS
 
 
-_pad_lse.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_pad_lse.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -236,7 +236,7 @@ def _fill_i32(dst: cute.Tensor, value: cutlass.Int32):
         i += _THREADS
 
 
-_fill_i32.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_fill_i32.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -274,7 +274,7 @@ def _fp8_setup(
         amax_dv_kernel.iterator[0] = cutlass.Float32(0)
 
 
-_fp8_setup.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_fp8_setup.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -295,7 +295,7 @@ def _cast_fp8_to_bf16(src: cute.Tensor, dst: cute.Tensor, n: cutlass.Constexpr[i
         i += cutlass.Int64(blocks) * _THREADS
 
 
-_cast_fp8_to_bf16.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_cast_fp8_to_bf16.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -391,7 +391,7 @@ def _dequant_mxfp8_to_bf16(src: cute.Tensor, sf: cute.Tensor, dst: cute.Tensor, 
         i += cutlass.Int64(blocks) * _THREADS
 
 
-_dequant_mxfp8_to_bf16.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_dequant_mxfp8_to_bf16.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -467,7 +467,7 @@ def _dequant_mxfp8_to_bf16_thd(
         i += cutlass.Int64(blocks) * _THREADS
 
 
-_dequant_mxfp8_to_bf16_thd.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_dequant_mxfp8_to_bf16_thd.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -639,7 +639,7 @@ def _pad_sf_atoms(
         i += cutlass.Int64(blocks) * _THREADS
 
 
-_pad_sf_atoms.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_pad_sf_atoms.set_name_prefix("cudnn")
 
 
 @cute.jit

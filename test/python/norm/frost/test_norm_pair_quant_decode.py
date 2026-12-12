@@ -91,7 +91,7 @@ from launch_records import assert_facts_equal_the_launch  # noqa: E402
 pytestmark = [pytest.mark.L0]
 
 MAX_ROWS = kcfg.MAX_ROWS
-SYMBOL = "cudnn_kernel_frost_norm_pair_quant_"
+SYMBOL = "cudnn_kernel_cutlass_frost_norm_pair_quant_"
 #: structurally valid widths of a half the entry does not serve: one warp, the next steps around the served width, the limit
 UNSERVED_HIDDEN = (256, 512, 4096, 4864, 5376, kcfg.MAX_HIDDEN)
 INPUTS = ("a", "b", "weight_a", "weight_b")

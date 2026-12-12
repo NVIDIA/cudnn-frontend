@@ -10,6 +10,8 @@ python files). Exit status 1 when any file violates a rule:
 * kernel-name-prefix (python/cudnn/AGENTS.md Rule 6): under ``KERNEL_PREFIX_ROOTS``,
   every ``@cute.kernel`` / ``@cute.experimental.kernel`` definition is followed
   immediately by ``<name>.set_name_prefix("cudnn", ...)``.
+* cutlass-symbol (Rule 6): no ``remove_cutlass_symbol=True`` in python/cudnn outside
+  ``CUTLASS_SYMBOL_PENDING``; ptxas generates different code once "cutlass" leaves the symbol.
 * device-0: no ``get_device_properties(0)`` / ``get_device_capability(0)`` in
   python/cudnn; the graph API builds for the device in scope. A line that must
   name device 0 carries ``# allow-device-0`` with the reason next to it.
@@ -82,6 +84,23 @@ KERNEL_PREFIX_ROOTS = (
     "python/cudnn/linear_attention/frost/common/state_snapshot.py",
     "python/cudnn/linear_attention/frost/common/head_wave.py",
 )
+
+# Other-team kernels that still remove the "cutlass" symbol component; their migration is a separate change.
+CUTLASS_SYMBOL_PENDING = (
+    "python/cudnn/QSA/",
+    "python/cudnn/block_sparse_attention/",
+    "python/cudnn/causal_conv1d_se/",
+    "python/cudnn/conv/cutedsl/",
+    "python/cudnn/deco_attention/",
+    "python/cudnn/deepseek_sparse_attention/",
+    "python/cudnn/engram/",
+    "python/cudnn/gated_attention_block/",
+    "python/cudnn/gemm/cutedsl/",
+    "python/cudnn/quantize/nvfp4_qdq/",
+    "python/cudnn/rope/kernel.py",
+    "python/cudnn/simplified_sparse_attention/",
+)
+_REMOVE_CUTLASS_SYMBOL = re.compile(r"remove_cutlass_symbol\s*=\s*True")
 
 DEVICE0_ROOT = "python/cudnn/"
 DEVICE0_PRAGMA = "# allow-device-0"
@@ -287,11 +306,16 @@ def check_file(path: str, text: str) -> list:
     in_device0_root = rel.startswith(DEVICE0_ROOT)
     if not (in_prefix_root or in_device0_root):
         return []
+    symbol_errors = []
+    if not rel.startswith(CUTLASS_SYMBOL_PENDING):
+        for match in _REMOVE_CUTLASS_SYMBOL.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            symbol_errors.append(f'{rel}:{line}: keep "cutlass" in the kernel symbol: drop remove_cutlass_symbol=True (Rule 6)')
     try:
         tree = ast.parse(text, filename=rel)
     except SyntaxError as exc:
-        return [f"{rel}:{exc.lineno}: cannot parse: {exc.msg}"]
-    errors = []
+        return [*symbol_errors, f"{rel}:{exc.lineno}: cannot parse: {exc.msg}"]
+    errors = symbol_errors
     if in_prefix_root:
         for offender in missing_name_prefixes(tree):
             line, name = offender.split(":", 1)

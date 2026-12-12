@@ -89,7 +89,7 @@ _PROBE_CENSUS = {
     "tcgen05_fence_after": r"tcgen05\.fence::after_thread_sync",
     "mapa": r"mapa\.",
 }
-_CENSUS = dict(CENSUS_BASE, entry_stail=r"\.entry\s+cudnn_kernel_bprop_d128_accum_grouped_2cta_stail_kernel", **_PROBE_CENSUS)
+_CENSUS = dict(CENSUS_BASE, entry_stail=r"\.entry\s+cudnn_kernel_cutlass_bprop_d128_accum_grouped_2cta_stail_kernel", **_PROBE_CENSUS)
 # The TMEM map's census rows beyond the module census: the mbarrier inits (the two deleted rows = -2) and the `tcgen05.fence::before_thread_sync`
 # sites (the softmax's fence before its s_read arrive goes with the arrive: -1; the epilogue's readout fence STAYS = the reuse edge's local half).
 _TMEM_MAP_CENSUS = {"mbarrier_init": r"mbarrier\.init", "tcgen05_fence_before": r"tcgen05\.fence::before_thread_sync"}
@@ -1569,7 +1569,7 @@ def test_2cta_stail_launch_count_and_cluster_facts():
     for event in prof.events():
         if event.device_type == torch.autograd.DeviceType.CUDA:
             names.append(event.name)
-    kernels = [n for n in names if n.startswith("cudnn_kernel_")]
+    kernels = [n for n in names if n.startswith("cudnn_kernel_cutlass_")]
     assert len(kernels) == 5, kernels
     assert any("bprop_d128_accum_grouped_2cta_stail_kernel" in n for n in kernels), kernels
     assert not any("bprop_d128_accum_grouped_2cta_kernel" in n for n in kernels), kernels
@@ -1666,7 +1666,7 @@ def test_2cta_stail_tma_ring_launch_count_and_stats_launch():
     for event in prof.events():
         if event.device_type == torch.autograd.DeviceType.CUDA:
             names.append(event.name)
-    kernels = [n for n in names if n.startswith("cudnn_kernel_")]
+    kernels = [n for n in names if n.startswith("cudnn_kernel_cutlass_")]
     assert len(kernels) == 5, kernels
     assert any("delta_zero_stats_thd_d128_2cta_kernel" in n for n in kernels) and not any("delta_zero_thd_d128_kernel" in n for n in kernels), kernels
     assert any("bprop_d128_accum_grouped_2cta_stail_kernel" in n for n in kernels) and any("setup_thd_d128_2cta_kernel" in n for n in kernels), kernels

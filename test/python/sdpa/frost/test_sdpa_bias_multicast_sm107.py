@@ -461,7 +461,7 @@ mod.compile(d_qk=d, d_v=d, has_lse=True, lse_kind="dense", has_bias=bool(mod.CFG
 ptxs = sorted(glob.glob(os.path.join(dump, "*.ptx")), key=os.path.getmtime)
 if not ptxs:
     print("FAIL no ptx dumped into", dump, os.listdir(dump)); sys.exit(3)
-_, ptx = ptx_entry(open(ptxs[-1]).read(), "cudnn_kernel__kernel")
+_, ptx = ptx_entry(open(ptxs[-1]).read(), "cudnn_kernel_cutlass__kernel")
 pats = {
     "MCAST": r"cp\.async\.bulk\.tensor\.\dd\.shared::cluster\.global\.tile\.mbarrier::complete_tx::bytes\.multicast::cluster",
     "CTA_GROUP2": r"cta_group::2",

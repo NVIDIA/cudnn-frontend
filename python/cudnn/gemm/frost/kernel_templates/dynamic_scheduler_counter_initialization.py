@@ -14,4 +14,4 @@ def dynamic_scheduler_counter_initialization(workspace: cute.Tensor, counter_qwo
     counter[0] = cutlass.Int32(0)
 
 
-dynamic_scheduler_counter_initialization.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+dynamic_scheduler_counter_initialization.set_name_prefix("cudnn")

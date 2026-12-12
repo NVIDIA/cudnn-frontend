@@ -141,7 +141,9 @@ def _time_cuda_events(fn: Callable[[], None], *, warmup: int, iters: int) -> flo
 
 def _frost_kernel_time_us(prof) -> float:
     """Return total device time of the compiled FROST kernels in one trace."""
-    kernels = [item for item in prof.key_averages() if item.key.startswith(("cudnn_frost_", "kernel_cutlass", "cudnn_kernel__"))]
+    kernels = [
+        item for item in prof.key_averages() if item.key.startswith(("cudnn_frost_", "kernel_cutlass", "cudnn_kernel_cutlass__", "cudnn_kernel_cutlass_"))
+    ]
     if kernels:
         return sum(item.device_time_total for item in kernels)
     if not prof.key_averages():

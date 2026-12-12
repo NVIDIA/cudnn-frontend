@@ -530,10 +530,10 @@ def test_kernel_symbol_is_that_of_the_compiled_config_at_every_row_count():
     object that does not expose its kernels is the typed decline, never a guess."""
     k = entry.AttentionGateQuantDecode("cpu", 2048)
     assert k.kernel_symbols_for(1) == () == k.kernel_symbols_for(160)
-    k.compiled[(kcfg.Cfg(THREADS=128),)] = _CompiledStandIn("cudnn_kernel_frost_attention_gate_quant_other_0")
+    k.compiled[(kcfg.Cfg(THREADS=128),)] = _CompiledStandIn("cudnn_kernel_cutlass_frost_attention_gate_quant_other_0")
     assert k.kernel_symbols_for(1) == (), "a config the row count does not run is not named"
-    k.compiled[k.key(1)] = _CompiledStandIn("cudnn_kernel_frost_attention_gate_quant_A_0")
-    assert all(k.kernel_symbols_for(rows) == ("cudnn_kernel_frost_attention_gate_quant_A_0",) for rows in range(1, kcfg.MAX_ROWS + 1))
+    k.compiled[k.key(1)] = _CompiledStandIn("cudnn_kernel_cutlass_frost_attention_gate_quant_A_0")
+    assert all(k.kernel_symbols_for(rows) == ("cudnn_kernel_cutlass_frost_attention_gate_quant_A_0",) for rows in range(1, kcfg.MAX_ROWS + 1))
     k.compiled[k.key(1)] = object()
     with pytest.raises(NotImplementedError, match="the attention gate \\+ quantize decode step: the installed CuTe DSL .* does not expose the kernel symbols"):
         k.kernel_symbols_for(1)
@@ -759,7 +759,7 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
             assert count(banned) == 0, f"{what}: {banned} in the rendering"
         assert count("griddepcontrol.launch_dependents") == int(release), what
         assert f".reqntid {threads}, 1, 1" in ptx, what
-        assert ".entry cudnn_kernel_frost_attention_gate_quant" in ptx, what
+        assert ".entry cudnn_kernel_cutlass_frost_attention_gate_quant" in ptx, what
         contracted = sum(1 for ln in ptx.splitlines() if "fma.rn.f32" in ln and ln.rstrip().endswith("0f3F800000;"))
         explicit = sum(1 for ln in ptx.splitlines() if "add.f32" in ln and "0f3F800000" in ln)
         assert contracted + explicit == 8, f"{what}: the eight (1 + exp) additions: {contracted} contracted, {explicit} explicit"
@@ -786,7 +786,7 @@ def test_rendering_pins_the_convention(arch, cc, tmp_path):
 def _strip_symbols(text):
     import re
 
-    return re.sub(r"cudnn_kernel_frost_attention_gate_quant_\w+", "ENTRY", text)
+    return re.sub(r"cudnn_kernel_cutlass_frost_attention_gate_quant_\w+", "ENTRY", text)
 
 
 def test_entry_binding_compiles_the_pinned_rendering(tmp_path):
@@ -1304,6 +1304,6 @@ def test_launch_facts_equal_the_profilers_record_of_a_launch(rows, arm):
         attn, gate = make_operands(call_rows, width, dev, seed=3)
         out = torch.empty(call_rows, width, dtype=E4M3, device=dev)
         records.append(assert_facts_equal_the_launch(k, lambda: k(attn, gate, scale, out), call_rows, what=entry.NAME))
-    assert records[0].name == records[1].name and records[0].name.startswith("cudnn_kernel_frost_attention_gate_quant_"), records
+    assert records[0].name == records[1].name and records[0].name.startswith("cudnn_kernel_cutlass_frost_attention_gate_quant_"), records
     assert records[0].grid != records[1].grid and records[0].block == records[1].block, "one kernel, the grid of each call's row count"
     assert k.form_for(rows) == asdict(k.cfg_for(rows)) and len(k.compiled) == 1

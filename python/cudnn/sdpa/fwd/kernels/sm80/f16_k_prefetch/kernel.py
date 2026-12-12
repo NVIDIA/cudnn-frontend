@@ -1657,9 +1657,9 @@ def _sdpa_kernel(
                     Pointer(gmem_addr, dtype=cutlass.Int32).store(vec, alignment=16)
 
 
-_sdpa_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_sdpa_kernel.set_name_prefix("cudnn")
 # Profilers and nsys report the owning engine's name; a symbol change, not a program change.
-_sdpa_kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}", remove_cutlass_symbol=True)
+_sdpa_kernel.set_name_prefix(f"cudnn_{_implementation_contract.NAME}")
 
 
 # ---------------------------------------------------------------------------

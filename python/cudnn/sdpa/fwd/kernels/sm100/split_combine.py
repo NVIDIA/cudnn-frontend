@@ -1088,7 +1088,7 @@ def _combine_kernel(
                 lo[lse_batch, head, lse_tok] = lse_val
 
 
-_combine_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -1486,7 +1486,7 @@ def _combine_decode_kernel(
             lo[lse_batch, head, lse_tok] = lse_val
 
 
-_combine_decode_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_decode_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -1823,7 +1823,7 @@ def _combine_decode_grid_kernel(
                 lo_view[lse_batch, head, lse_tok] = lse_val
 
 
-_combine_decode_grid_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_decode_grid_kernel.set_name_prefix("cudnn")
 
 
 # prefetch_group = -1: the count is known only on the device, so one kernel holds the 2 / 4 / 8 / 16 lean bodies and takes the
@@ -2031,7 +2031,7 @@ def _combine_packed_kernel(
             cutlass.make_array_view(lse_out)[0, head, stats_row] = value
 
 
-_combine_packed_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_packed_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -2364,7 +2364,7 @@ def _combine_lean_walk_kernel(
                 lo[lse_batch, head, lse_tok] = lse_val
 
 
-_combine_lean_walk_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_combine_lean_walk_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit

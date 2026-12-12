@@ -132,7 +132,7 @@ The entry states what a row count launches without launching it: three read-only
 
 | fact | answer |
 | --- | --- |
-| `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every row count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_frost_row_quantize_fp8_w17408_release_wait_...`: the width and the launch arm -- so two forms never share a symbol |
+| `kernel_symbols_for(rows)` | the symbol of the entry's compiled kernel as a one-element tuple; empty until the entry is compiled. One compiled kernel serves every row count. The symbol carries the form directly behind the kernel's name -- `cudnn_kernel_cutlass_frost_row_quantize_fp8_w17408_release_wait_...`: the width and the launch arm -- so two forms never share a symbol |
 | `form_for(rows)` | the form as plain data: the three fields of the entry's config (`WIDTH`, `PDL`, `PDL_RELEASE`). The compile key is the config alone, so nothing else is part of it. A fresh `dict` on every call |
 | `launch_shape_for(rows)` | `(grid, block, shared_memory)`: one thread block per row with the width's threads and shared memory -- 1024 threads and 128 bytes at `width` 10240 and 17408 (`((3, 1, 1), (1024, 1, 1), 128)` for three rows), 640 threads and 80 bytes at `width` 5120 (`((3, 1, 1), (640, 1, 1), 80)`). A profiler's kernel record of the launch reads the same three values |
 

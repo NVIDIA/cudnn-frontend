@@ -2831,9 +2831,12 @@ def test_decode_form_mtp_shared_list_is_bitwise_the_replicated_per_token_list(S_
 
 # ============================================================================ the split combine's FORM pin (decode-grid / lean walk / the module's own forms)
 # The kernel names the CUDA profiler reports for the combine's forms (the shared combine module's own pins name them the same way).
-_COMBINE_DECODE_GRID_KERNEL = "cudnn_kernel__combine_decode_grid_kernel"
-_COMBINE_LEAN_WALK_KERNEL = "cudnn_kernel__combine_lean_walk_kernel"
-_COMBINE_OWN_FORM_KERNELS = ("cudnn_kernel__combine_kernel", "cudnn_kernel__combine_decode_kernel")  # the wide lean group / serial walk, the decode form
+_COMBINE_DECODE_GRID_KERNEL = "cudnn_kernel_cutlass__combine_decode_grid_kernel"
+_COMBINE_LEAN_WALK_KERNEL = "cudnn_kernel_cutlass__combine_lean_walk_kernel"
+_COMBINE_OWN_FORM_KERNELS = (
+    "cudnn_kernel_cutlass__combine_kernel",
+    "cudnn_kernel_cutlass__combine_decode_kernel",
+)  # the wide lean group / serial walk, the decode form
 _FORM_KERNEL = {"decode_grid": (_COMBINE_DECODE_GRID_KERNEL,), "lean_walk": (_COMBINE_LEAN_WALK_KERNEL,), "own": _COMBINE_OWN_FORM_KERNELS}
 # (B, S_q, split) -> the FORM the sparse adapter pins its combine entry to on cc 10.7 at 24 Q heads (the dense adapter's rule on the
 # sparse grid): the serving decode cells (B 1 / B 4 at split 8) take the decode-grid kernel, the B 32 x S_q 1 step at split <= 4 the lean
@@ -2993,7 +2996,7 @@ def test_adapter_serves_use_pdl_and_declines_it_with_thd_by_name(sm107_host_targ
 
 
 def _combine_kernels_of(fn):
-    """The combine kernel names (``cudnn_kernel__combine*``) the CUDA profiler sees while ``fn`` runs; ``None`` when the node recorded
+    """The combine kernel names (``cudnn_kernel_cutlass__combine*``) the CUDA profiler sees while ``fn`` runs; ``None`` when the node recorded
     no CUDA event at all (CUPTI unavailable: the caller skips the name assertion by name)."""
     from torch.profiler import ProfilerActivity, profile
 
@@ -3003,7 +3006,7 @@ def _combine_kernels_of(fn):
     events = [e for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
     if not events:
         return None
-    return {e.name for e in events if e.name.startswith("cudnn_kernel__combine")}
+    return {e.name for e in events if e.name.startswith("cudnn_kernel_cutlass__combine")}
 
 
 def _former_combine_entry(gate: bool):

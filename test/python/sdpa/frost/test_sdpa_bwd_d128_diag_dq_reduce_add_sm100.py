@@ -109,7 +109,7 @@ def _render_kernels(tmp_path, host, armed, arch="sm_100a"):
     with open(ptx_file) as f:
         text = f.read()
     kernels = ptx_kernel_md5s(text)
-    _, body = ptx_entry(text, "cudnn_kernel_" + _MAIN_KERNEL[host])
+    _, body = ptx_entry(text, "cudnn_kernel_cutlass_" + _MAIN_KERNEL[host])
     census = {key: len(re.findall(pattern, body)) for key, pattern in _CENSUS.items()}
     return md5, census, kernels
 

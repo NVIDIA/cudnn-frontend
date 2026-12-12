@@ -955,15 +955,15 @@ def test_kernel_symbols_are_those_of_the_forms_compiled_for_the_rows_count():
     serving = k.key(4, ops["x"], ops["cs"], ops["state"], ops["z"])
     taps = k.key(4, ops["x"], ops["cs"].contiguous(), ops["state"], ops["z"])  # the tap-contiguous conv-state layout: another compile key
     assert serving != taps and serving[:2] == taps[:2] == (4, k.cfg_for(4))
-    k.compiled[serving] = _CompiledStandIn("cudnn_kernel_frost_gdn_decode_fused_A_0")
-    assert k.kernel_symbols_for(4) == ("cudnn_kernel_frost_gdn_decode_fused_A_0",) and k.kernel_symbols_for(1) == () == k.kernel_symbols_for(8)
-    k.compiled[taps] = _CompiledStandIn("cudnn_kernel_frost_gdn_decode_fused_A_0")
-    assert k.kernel_symbols_for(4) == ("cudnn_kernel_frost_gdn_decode_fused_A_0",), "two layouts behind one symbol: named once"
-    k.compiled[taps] = _CompiledStandIn("cudnn_kernel_frost_gdn_decode_fused_B_0")
-    assert k.kernel_symbols_for(4) == ("cudnn_kernel_frost_gdn_decode_fused_A_0", "cudnn_kernel_frost_gdn_decode_fused_B_0")
+    k.compiled[serving] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_decode_fused_A_0")
+    assert k.kernel_symbols_for(4) == ("cudnn_kernel_cutlass_frost_gdn_decode_fused_A_0",) and k.kernel_symbols_for(1) == () == k.kernel_symbols_for(8)
+    k.compiled[taps] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_decode_fused_A_0")
+    assert k.kernel_symbols_for(4) == ("cudnn_kernel_cutlass_frost_gdn_decode_fused_A_0",), "two layouts behind one symbol: named once"
+    k.compiled[taps] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_decode_fused_B_0")
+    assert k.kernel_symbols_for(4) == ("cudnn_kernel_cutlass_frost_gdn_decode_fused_A_0", "cudnn_kernel_cutlass_frost_gdn_decode_fused_B_0")
     other_cfg = (4, replace(k.cfg_for(4), PDL=True, PDL_RELEASE=True), *serving[2:])
-    k.compiled[other_cfg] = _CompiledStandIn("cudnn_kernel_frost_gdn_decode_fused_PDL_0")
-    assert "cudnn_kernel_frost_gdn_decode_fused_PDL_0" not in k.kernel_symbols_for(4), "a form the rows count does not run is not named"
+    k.compiled[other_cfg] = _CompiledStandIn("cudnn_kernel_cutlass_frost_gdn_decode_fused_PDL_0")
+    assert "cudnn_kernel_cutlass_frost_gdn_decode_fused_PDL_0" not in k.kernel_symbols_for(4), "a form the rows count does not run is not named"
     k.compiled[serving] = object()
     with pytest.raises(NotImplementedError, match="the fused GDN decode step: the installed CuTe DSL .* does not expose the kernel symbols"):
         k.kernel_symbols_for(4)
@@ -1463,7 +1463,7 @@ def test_launch_facts_equal_the_profilers_record_of_a_launch(rows, pdl):
     ops = make_operands(rows=rows, device=dev, slots=rows + 1)
     assert k.kernel_symbols_for(rows) == (), "nothing is compiled yet"
     record = assert_facts_equal_the_launch(k, lambda: _run(k, ops), rows, what=entry.NAME)
-    assert record.name.startswith("cudnn_kernel_frost_gdn_decode_fused_"), record.name
+    assert record.name.startswith("cudnn_kernel_cutlass_frost_gdn_decode_fused_"), record.name
     form = k.form_for(rows)
     assert form == {**asdict(k.cfg_for(rows)), "ROWS": rows, "EPS": 1e-6} and (form["PDL"], form["PDL_RELEASE"]) == (bool(pdl), bool(pdl))
 
@@ -1486,7 +1486,7 @@ def test_launch_facts_of_a_form_no_pick_returns_equal_the_profilers_record():
     ops = make_operands(rows=rows, device=dev, slots=rows + 1)
     assert k.kernel_symbols_for(rows) == (), "nothing is compiled yet"
     record = assert_facts_equal_the_launch(k, lambda: _run(k, ops), rows, what=entry.NAME)
-    assert record.name.startswith("cudnn_kernel_frost_gdn_decode_fused_"), record.name
+    assert record.name.startswith("cudnn_kernel_cutlass_frost_gdn_decode_fused_"), record.name
     form = k.form_for(rows)
     assert (form["STATE_LOAD_PATH"], form["TPR"]) == ("ldg128", 8) and k.cfg_for(rows) not in (
         entry.GdnDecodeFused(dev, 1e-6).cfg_for(r) for r in (1, 2, 4, 64)

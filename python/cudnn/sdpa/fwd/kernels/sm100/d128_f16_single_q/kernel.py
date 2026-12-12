@@ -1045,7 +1045,7 @@ def _kernel(
             )
 
 
-_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_kernel.set_name_prefix("cudnn")
 
 # The in-launch reduction runs on the softmax and correction warpgroups (their register budgets hold the fold); the service warps only
 # pass the cluster barrier.

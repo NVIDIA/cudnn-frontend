@@ -1348,7 +1348,7 @@ def _bprop_kernel(
                     Pointer((dK_view.data_ptr() + base_bot), dtype=cutlass.Int32).store(_kb, alignment=4)
 
 
-_bprop_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_bprop_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
@@ -1444,7 +1444,7 @@ def _do_dot_kernel(
             Pointer(cutlass.make_array_view(DELTA).data_ptr() + row, dtype=cutlass.Float32).store(acc)
 
 
-_do_dot_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_do_dot_kernel.set_name_prefix("cudnn")
 
 
 # THD with caller origins: one block per (sequence, row) of the envelope, warps
@@ -1498,7 +1498,7 @@ def _do_dot_thd_kernel(
                 Pointer(cutlass.make_array_view(DELTA).data_ptr() + cutlass.Int64(h) * T + t, dtype=cutlass.Float32).store(acc)
 
 
-_do_dot_thd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_do_dot_thd_kernel.set_name_prefix("cudnn")
 
 
 # ===========================================================================
@@ -1578,7 +1578,7 @@ def _dsink_kernel(
             _atomic_add_f32(cutlass.make_array_view(DSINK).data_ptr() + h, -acc)
 
 
-_dsink_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_dsink_kernel.set_name_prefix("cudnn")
 
 
 # ===========================================================================
@@ -1611,7 +1611,7 @@ def _cast_kernel(
         Pointer(dst + out_off, dtype=cutlass.Int32).store(fp32_to_fp16(v[0], v[1], dtype=io_dtype), alignment=4)
 
 
-_cast_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_cast_kernel.set_name_prefix("cudnn")
 
 
 # THD variant: the dQ cast writes the CALLER's packed dQ directly -- only the
@@ -1655,7 +1655,7 @@ def _cast_thd_kernel(
             Pointer(dst, dtype=cutlass.Int32).store(fp32_to_fp16(v[0], v[1], dtype=io_dtype), alignment=4)
 
 
-_cast_thd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_cast_thd_kernel.set_name_prefix("cudnn")
 
 
 # ===========================================================================
@@ -1704,7 +1704,7 @@ def _dkv_reduce_kernel(
         Pointer(cutlass.make_array_view(OUT).data_ptr() + out_off, dtype=io_dtype).store(acc.to(io_dtype))
 
 
-_dkv_reduce_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_dkv_reduce_kernel.set_name_prefix("cudnn")
 
 
 # THD variant: folds the per-query-head partials IN[1, T_cap, H, d_in] onto the
@@ -1745,7 +1745,7 @@ def _dkv_reduce_thd_kernel(
             Pointer(cutlass.make_array_view(OUT).data_ptr() + out_off, dtype=io_dtype).store(acc.to(io_dtype))
 
 
-_dkv_reduce_thd_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_dkv_reduce_thd_kernel.set_name_prefix("cudnn")
 
 
 # THD with caller origins: one block per (sequence, row) of the envelope.  The
@@ -1784,7 +1784,7 @@ def _cast_thd_org_kernel(
             Pointer(dst, dtype=cutlass.Int32).store(fp32_to_fp16(v[0], v[1], dtype=io_dtype), alignment=4)
 
 
-_cast_thd_org_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_cast_thd_org_kernel.set_name_prefix("cudnn")
 
 
 @cute.kernel
@@ -1823,7 +1823,7 @@ def _dkv_reduce_thd_org_kernel(
             Pointer(cutlass.make_array_view(OUT).data_ptr() + out_off, dtype=io_dtype).store(acc.to(io_dtype))
 
 
-_dkv_reduce_thd_org_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+_dkv_reduce_thd_org_kernel.set_name_prefix("cudnn")
 
 
 # ===========================================================================

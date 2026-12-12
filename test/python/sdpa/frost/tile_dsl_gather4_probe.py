@@ -162,7 +162,7 @@ def roundtrip_kernel(
         nvvm.barrier_cta_sync()
 
 
-roundtrip_kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
+roundtrip_kernel.set_name_prefix("cudnn")
 
 
 @cute.jit
