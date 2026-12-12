@@ -61,7 +61,8 @@ def frost_qsa_select_score_sm90(
     fp8 = cutlass.const_expr(q.element_type == cutlass.Float8E4M3FN)
     elements = cutlass.const_expr(4 if fp8 else 2)
     steps = cutlass.const_expr(4 if fp8 else 8)
-    for batch in cutlass.range(batch_z, k.shape[0], grid_z, unroll=1):
+    batch = Int64(batch_z)
+    while batch < k.shape[0]:
         first, end = cu[batch], cu[batch + 1]
         start = Int32(tile) * per_tile
         origin = Int32(0)
@@ -153,6 +154,7 @@ def frost_qsa_select_score_sm90(
                                 output_key = key0 + n * 8 + col * 2 + side
                                 if group % min(HEADS, 8) == 0 and first + row < end and output_key < visible:
                                     cand[base + output_key] = value * scale
+        batch += Int64(grid_z)
 
 
 frost_qsa_select_score_sm90.set_name_prefix("cudnn", remove_cutlass_symbol=True)

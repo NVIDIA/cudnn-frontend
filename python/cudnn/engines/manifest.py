@@ -295,7 +295,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         "gdp",
         "cudnn.linear_attention",
         "GdpEngines",
-        slots={"gdp_frost": EngineSlot(0), "gdp_summary_frost": EngineSlot(1)},
+        slots={"gdp_frost": EngineSlot(0), "gdp_summary_frost": EngineSlot(1), "gdp_step_frost": EngineSlot(2)},
         analyzer=("cudnn.linear_attention.graph_analyzer", "analyze"),
     ),
     EngineFamily(
@@ -500,6 +500,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         },
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
         validator=("cudnn._norm_validate", "validate_graph"),
+        heuristics=("cudnn.norm.heuristics", "propose"),
     ),
     EngineFamily(
         FROST_NORM_BWD_ID_BASE,
@@ -509,6 +510,7 @@ MANIFEST: Tuple[EngineFamily, ...] = (
         slots={"norm_bprop_sm100": EngineSlot(0), "norm_bprop_sm90": EngineSlot(1, opt_in=True)},
         analyzer=("cudnn.norm.graph_analyzer", "analyze"),
         validator=("cudnn._norm_validate", "validate_graph"),
+        heuristics=("cudnn.norm.heuristics", "propose"),
     ),
 )
 

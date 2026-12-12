@@ -255,7 +255,9 @@ def test_a_padded_reduction_output_stays_on_the_fast_path():
     torch.cuda.synchronize()
     assert dict(compiled.deferrals) == {}
     a, b = (operands[op.index] for op in compiled.recipe.inputs)
-    torch.testing.assert_close(pad[:, :, 0], torch.einsum("bmk,bnk->bm", a.float(), b.float()), atol=1.0, rtol=2e-2)
+    # the tap reduces Y, the BF16 output, so the reference sums the rounded products
+    y = torch.einsum("bmk,bnk->bmn", a.float(), b.float()).bfloat16().float()
+    torch.testing.assert_close(pad[:, :, 0], y.sum(-1), atol=0.5, rtol=2e-2)
     assert torch.equal(pad[:, :, 1:], torch.full((1, M, 3), -1.0, device="cuda"))
 
 
