@@ -173,7 +173,8 @@ PAGED_THD_SQ1_WRONG_O_FIXED_IN: Optional[int] = None
 # Device-specific cutoffs let verified architectures lift the guard independently; unlisted devices use the shared cutoff.
 # Cutoffs use only runtime-version boundaries that distinguish the fixed and unfixed backend builds. cc 10.7: the THD and
 # dense-GQA detectors report engines 10 and 18 right on 9.30.0.26 and wrong on 9.28.1.4, 9.29.0.40 and the 9.30.0.22
-# pre-release development build, which also reports 9.30.0; 9.30.0 is the first release version.
+# pre-release development build; 9.30.0 is the first release version.
+# Development build 9.30.0.22 also reports 9.30.0 and still fails; it was not shipped.
 PAGED_THD_SQ1_WRONG_O_FIXED_IN_BY_DEVICE: Dict[Tuple[int, int], int] = {(10, 0): 93100, (10, 3): 93100, (10, 7): 93000}
 PAGED_THD_SQ1_WRONG_O_DEVICES = frozenset(PAGED_THD_SQ1_WRONG_O_ENGINES)
 PAGED_THD_SQ1_WRONG_O_HEAD_DIMS = (128,)
