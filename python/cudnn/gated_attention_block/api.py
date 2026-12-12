@@ -12487,6 +12487,122 @@ class GatedAttentionBlockFwd(APIBase):
             raise ValueError(f"workspace is {workspace.numel()} bytes; the stage-(1) slab ends at byte {need}")
         return index_k_raw_view(_view(workspace, lay.proj, (t, g.n_qkvg), self.act_dtype), g, self.batch, self.seq_len)
 
+    def stage_views(self, workspace: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """The stage outputs an ``execute`` leaves in ``workspace``, as NAMED strided views of the caller's buffer: what a caller needs
+        to judge a call stage by stage instead of at ``out`` alone.  Views only -- nothing is copied, allocated, launched or
+        synchronised, and a write through a view is a write into ``workspace``.  Their layout is a fact of the declaration, so the
+        method answers on a declared block; their CONTENTS are those of the last ``execute`` of this declaration on that workspace,
+        until the next one overwrites them (one set of views stays valid across executes and shows each call's values).  A reader
+        orders itself behind the execute's stream as for any other output of the call.
+
+        Served on the paged serving forms (``kv_source="paged"`` on a dense geometry with the norm in place) declared without a
+        fusion of the projection or the gate (``fuse_norm_rope=False`` and ``fuse_gate=False``, the defaults): the EXTEND form (a
+        packed declaration) and the DECODE form (a dense ``[B, S_q]`` one), bf16 / f16 and the FP8-projection + bf16-attention mode.
+        Every view has one leading row per token of the declaration, ``T = batch x seq_len`` rows in the call's token order (EXTEND:
+        the token capacity, packed order; DECODE: ``B x S_q``, row ``b x S_q + i``)::
+
+            key                 shape, dtype           holds
+            "q"                 [T, H_q,  D]  act      the Q the attention stage reads: behind the norm and the rotation the geometry declares
+            "gate"              [T, H_q,  D]  act      the GATE band of the projection
+            "k"                 [T, H_kv, D]  act      the K of the call's tokens behind the same norm and rotation: the rows written through to the pool
+            "v"                 [T, H_kv, D]  act      the V of the call's tokens: the rows written through to the pool
+            "gated"             [T, H_q,  D]  act      the gated attention output: the out projection's input where the form has no 8-bit cast
+            "gated_quantized"   [T, H_q,  D]  e4m3     the e4m3 cast of "gated" at scale_o: the FP8 out projection's input
+
+        ``act`` is the activation dtype (bf16 / f16).  ``"q"`` / ``"gate"`` / ``"k"`` / ``"v"`` are column bands of the projection
+        slab (token stride ``n_qkvg``, not contiguous); ``"gated"`` and ``"gated_quantized"`` are contiguous.  A stage a form does not
+        keep as a readable buffer has NO key -- never ``None``, never a stale buffer: ``"gated_quantized"`` exists under
+        ``QuantSpec.bf16_attention`` only, and no form here keeps the raw projection of Q / K (normed in place in the slab) or the
+        attention output in front of the gate (gated in place).  The rows a call did not serve -- the pad rows of a packed call, a
+        padded entry's rows, the rows past ``num_tokens_live`` -- hold no promised value.
+
+        ``ValueError`` for a ``workspace`` that is not a 1-D contiguous uint8 tensor on the block's device, starts at a byte of its
+        storage the activation dtype cannot be viewed at, or is too small to hold the views; ``NotImplementedError``, naming the knob,
+        on a declaration whose stages are not handed out: the self-attention forms (``kv_source="self"``), a ``QsaSpec`` geometry,
+        ``inplace_qkv=False``, and the chains that fold a stage into another stage's kernel (``fuse_norm_rope=True``,
+        ``fuse_gate=True``, as declared)."""
+        why = self._stage_views_decline()
+        if why is not None:
+            raise NotImplementedError(why)
+        if (
+            not isinstance(workspace, torch.Tensor)
+            or workspace.dim() != 1
+            or workspace.dtype != torch.uint8
+            or not workspace.is_contiguous()
+            or workspace.device != self.device
+        ):
+            got = (
+                f"{tuple(workspace.shape)} {workspace.dtype} on {workspace.device}, contiguous={workspace.is_contiguous()}"
+                if isinstance(workspace, torch.Tensor)
+                else type(workspace).__name__
+            )
+            raise ValueError(f"stage_views: workspace must be a 1-D contiguous uint8 tensor on {self.device}, got {got}")
+        g, lay, act = self.geom, self._layout(), self.act_dtype
+        if workspace.storage_offset() % _itemsize(act):
+            raise ValueError(
+                f"stage_views: workspace starts at byte {workspace.storage_offset()} of its storage; the {act} views need a start "
+                f"divisible by {_itemsize(act)}"
+            )
+        t = self.batch * self.seq_len
+        o_rows = (t, g.h_q, g.d_head)
+        need = max(lay.proj + t * g.n_qkvg * _itemsize(act), lay.o + t * g.h_q * g.d_head * _itemsize(act))
+        if lay.o8 >= 0:
+            need = max(need, lay.o8 + t * g.h_q * g.d_head)
+        if workspace.numel() < need:
+            raise ValueError(f"stage_views: workspace is {workspace.numel()} bytes; the stage views end at byte {need}")
+        proj = _view(workspace, lay.proj, (t, g.n_qkvg), act)
+        o_q, o_g, o_k, o_v = g.qkvg_offsets[:4]
+        views = {
+            "q": _cols(proj, o_q, g.h_q, g.d_head),
+            "gate": _cols(proj, o_g, g.h_q, g.d_head),
+            "k": _cols(proj, o_k, g.h_kv, g.d_head),
+            "v": _cols(proj, o_v, g.h_kv, g.d_head),
+            "gated": _view(workspace, lay.o, o_rows, act),
+        }
+        if lay.o8 >= 0:
+            views["gated_quantized"] = _view(workspace, lay.o8, o_rows, torch.float8_e4m3fn)
+        return views
+
+    def _stage_views_decline(self) -> Optional[str]:
+        """Why :meth:`stage_views` does not hand out this declaration's stages, or ``None`` where it does.  The views are stated
+        where the stages are the slab's bands and the O slot of the caller's workspace as the unfused chain writes them: the paged
+        serving forms on a dense geometry with the norm in place, ``fuse_norm_rope`` and ``fuse_gate`` left at their defaults.
+        Everywhere else a stage lives in another buffer -- compact copies, a caller's training record, e4m3 operands -- or is
+        written by another stage's kernel, and a view of the slots above would show a stage the call did not run.  The rows read
+        the DECLARATION (``fuse_norm_rope`` / ``fuse_gate`` as given, not what a part or a row count resolves them to), so a
+        declaration reads the same on every part."""
+        if self.kv_source != KV_SOURCE_PAGED:
+            return (
+                f"stage_views with kv_source={self.kv_source!r}: the stage views are stated for the paged serving forms (kv_source='paged': the "
+                "DECODE form on a dense [B, S_q] declaration and the EXTEND form on a packed one); the self-attention forms keep their stages "
+                "in other buffers on several pipelines -- compact Q / K / V out of place, the caller's record under save_for_backward, e4m3 "
+                "operands on the quantized pipelines -- (the lift: the views of those pipelines with their cells)"
+            )
+        if self.qsa is not None:
+            return (
+                "stage_views on a QsaSpec geometry over the pools: the block-sparse serving forms run further stages (the indexer, the "
+                "gathered cast over an e4m3 cache) whose buffers these keys do not name (the lift: the views of the sparse forms with their cells)"
+            )
+        if not self.inplace_qkv:
+            return (
+                "stage_views with inplace_qkv=False: the attention stage then reads compact Q / K / V copies while the slab keeps the "
+                "projection in front of the norm (the lift: the views of the out-of-place pipeline with their cells); declare inplace_qkv "
+                "None / True for the views"
+            )
+        if self.fuse_norm_rope:
+            return (
+                "stage_views with fuse_norm_rope=True: the projection's fork can then norm and rotate Q / K in its own epilogue and write "
+                "the pools from there, so the Q / K / V bands are another kernel's output than the one the views are stated for (the "
+                "lift: the views of the fork with their cells); declare fuse_norm_rope=False, the default, for the views"
+            )
+        if self.fuse_gate:
+            return (
+                "stage_views with fuse_gate=True: the gate can then run inside the attention stage or its split's combine, so the O slot "
+                "is another kernel's output than the one the views are stated for (the lift: the views of that chain with their "
+                "cells); declare fuse_gate=False, the default, for the views"
+            )
+        return None
+
     # -- support ------------------------------------------------------------
 
     def check_support(self) -> bool:

@@ -1644,6 +1644,49 @@ further part lifts in the same way: the tuple gains it together with the mode's 
 the dense adapter has no `out_scale` yet), the FP8 small-M GEMM arm at decode row counts, the mode over the block's own K / V (the dense
 and packed prefill forms), an e4m3 KV cache under the mode, `use_pdl=True`, `num_tokens_live`.
 
+### Serving: the stage outputs of a call (`stage_views`)
+
+`GatedAttentionBlockFwd.stage_views(workspace) -> Dict[str, torch.Tensor]` hands out the stage outputs an `execute` leaves in the
+caller's workspace, as NAMED strided views of that buffer -- what a caller needs to judge a call stage by stage (the gate, the
+quantize, the rows written through to the pools) instead of at `out` alone, without reading the block's private workspace offsets.
+Nothing is copied, allocated, launched or synchronised; a write through a view is a write into the workspace.  The layout is a fact of
+the declaration (the method answers on a declared block); the CONTENTS are those of the last `execute` of this declaration on that
+workspace, until the next one overwrites them -- one set of views stays valid across executes and shows each call's values.  A reader
+orders itself behind the execute's stream, as for `out`.
+
+Served on the paged serving forms (`kv_source="paged"` on a dense geometry, the norm in place) declared without a fusion of the
+projection or the gate (`fuse_norm_rope=False` and `fuse_gate=False`, the defaults): the EXTEND form and the DECODE form, bf16 / f16
+and the FP8-projection + bf16-attention mode.  Every view has one leading row per token of the declaration, `T = batch x seq_len`
+rows in the call's token order (EXTEND: the token capacity, packed order; DECODE: `B x S_q`, row `b x S_q + i`):
+
+| key | shape, dtype | holds | EXTEND / DECODE, bf16 / f16 | EXTEND / DECODE, the mode |
+|---|---|---|---|---|
+| `"q"` | `[T, H_q, D]` act | the Q the attention stage reads: behind the norm and the rotation the geometry declares | yes | yes |
+| `"gate"` | `[T, H_q, D]` act | the GATE band of the projection | yes | yes |
+| `"k"` | `[T, H_kv, D]` act | the K of the call's tokens behind the same norm and rotation: the rows written through to the pool | yes | yes |
+| `"v"` | `[T, H_kv, D]` act | the V of the call's tokens: the rows written through to the pool | yes | yes |
+| `"gated"` | `[T, H_q, D]` act | the gated attention output: the out projection's input where the form has no 8-bit cast | yes | yes |
+| `"gated_quantized"` | `[T, H_q, D]` e4m3 | the e4m3 cast of `"gated"` at `scale_o`: the FP8 out projection's input | absent | yes |
+
+`act` is the activation dtype.  `"q"` / `"gate"` / `"k"` / `"v"` are column bands of the projection slab (token stride `n_qkvg`, not
+contiguous); `"gated"` and `"gated_quantized"` are contiguous.  A stage a form does not keep as a readable buffer has NO key -- never
+`None`, never a stale buffer: no served form keeps the raw projection of Q / K (normed in place in the slab) or the attention output in
+front of the gate (gated in place).
+
+What the method does not promise: the values of rows the call did not serve (the pad rows of a packed call, a padded entry's rows, the
+rows past `num_tokens_live`); a view's validity for another declaration or another workspace; the kernels a call launches (the block
+states no kernel names).  `ValueError` for a workspace that is not a 1-D contiguous uint8 tensor on the block's device, starts at a
+byte of its storage the activation dtype cannot be viewed at, or is too small to hold the views (the buffer handed to `execute`, or a
+slice of it at an even byte, is served).  **Declined by name** (`NotImplementedError`, each naming its knob and its lift): the
+self-attention forms (`kv_source="self"`, dense or packed, with or without the write-through -- their stages live in other buffers on
+several pipelines: compact Q / K / V out of place, the caller's record under `save_for_backward`, e4m3 operands on the quantized
+pipelines), a `QsaSpec` geometry over the pools (further stages these keys do not name), `inplace_qkv=False` (the attention stage
+then reads compact copies while the slab keeps the projection in front of the norm), and the chains that fold a stage into another
+stage's kernel -- `fuse_norm_rope=True` (the projection's fork norms and rotates in its epilogue and can write the pools from there)
+and `fuse_gate=True` (the gate inside the attention stage or its split's combine).  The two fusion rows read the declaration, not
+what a part or a row count resolves it to, so a declaration is served or declined alike on every part.  Cells:
+`test_block_stage_views.py`.
+
 ### Backward
 
 `GatedAttentionBlockBwd(sample_dy, sample_saved, sample_w_qkvg, sample_w_q_norm, sample_w_k_norm, sample_cos,
