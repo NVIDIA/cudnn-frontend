@@ -64,6 +64,10 @@ class ConvTileConfig:
         return (self.cta_group, 1)
 
     @property
+    def cga_shape(self) -> tuple[int, int, int]:
+        return (*self.cluster_shape_mn, 1)
+
+    @property
     def mma_tiler_mn(self) -> tuple[int, int]:
         """Logical shape covered by one (possibly paired-CTA) MMA tile."""
         return (self.cta_tile_m * self.cta_group, self.cta_tile_n)
@@ -208,3 +212,64 @@ def _get_config(
     """
     candidates = tuple(config for config in CATALOG if predicate(config))
     return _select_best_config(M, N, K, candidates, sm_count=sm_count)
+
+
+_SM100_SMEM_CAPACITY_BYTES = 232448
+_MBAR_RESERVE_BYTES = 1024
+
+
+def _fprop_epi_tile_dims(
+    m_per_cta: int,
+    use_2cta_instrs: bool,
+    c_width_bits: int,
+    *,
+    num_epi_warps: int = 4,
+) -> tuple[int, int]:
+    """Return `(subtile_n, c_tile_rows)` for the SM100 fprop epilogue C-SMEM tile."""
+    is_cfg_b = m_per_cta == 64 and not use_2cta_instrs
+    if is_cfg_b and c_width_bits >= 16:
+        return (128 // c_width_bits) * 2, m_per_cta
+    if is_cfg_b and c_width_bits == 8:
+        return 64, m_per_cta
+    return 32, 32 * num_epi_warps
+
+
+def _fprop_compute_stages(
+    a_bytes_per_stage: int,
+    b_bytes_per_stage: int,
+    c_bytes_per_stage: int,
+    smem_capacity: int,
+    occupancy: int = 1,
+) -> tuple[int, int, int]:
+    """Compute `(num_acc_stage, num_ab_stage, num_c_stage)` from SMEM-capacity heuristics."""
+    num_acc_stage = 2
+    num_c_stage = 2
+    ab_bytes_per_stage = a_bytes_per_stage + b_bytes_per_stage
+    c_bytes = c_bytes_per_stage * num_c_stage
+    num_ab_stage = (smem_capacity // occupancy - (_MBAR_RESERVE_BYTES + c_bytes)) // ab_bytes_per_stage
+    num_c_stage += (smem_capacity - occupancy * ab_bytes_per_stage * num_ab_stage - occupancy * (_MBAR_RESERVE_BYTES + c_bytes)) // (
+        occupancy * c_bytes_per_stage
+    )
+    return num_acc_stage, num_ab_stage, num_c_stage
+
+
+def _fprop_stage_counts_and_smem(
+    tile: ConvTileConfig,
+    ab_width_bits: int,
+    c_width_bits: int,
+    *,
+    smem_capacity: int = _SM100_SMEM_CAPACITY_BYTES,
+    occupancy: int = 1,
+    num_epi_warps: int = 4,
+) -> tuple[int, int, int, int]:
+    """Return `(num_acc_stage, num_ab_stage, num_c_stage, shared_memory_bytes)` for dense SM100 fprop."""
+    k_tile = tile.cta_tile_k(ab_width_bits)
+    m_per_cta = tile.cta_tile_m
+    n_per_cta = tile.cta_tile_n // tile.cta_group
+    subtile_n, c_tile_rows = _fprop_epi_tile_dims(m_per_cta, tile.use_2cta_instrs, c_width_bits, num_epi_warps=num_epi_warps)
+    a_stage_bytes = m_per_cta * k_tile * (ab_width_bits // 8)
+    b_stage_bytes = n_per_cta * k_tile * (ab_width_bits // 8)
+    c_stage_bytes = c_tile_rows * subtile_n * (c_width_bits // 8)
+    num_acc, num_ab, num_c = _fprop_compute_stages(a_stage_bytes, b_stage_bytes, c_stage_bytes, smem_capacity, occupancy)
+    smem_bytes = _MBAR_RESERVE_BYTES + (a_stage_bytes + b_stage_bytes) * num_ab + c_stage_bytes * num_c
+    return num_acc, num_ab, num_c, smem_bytes

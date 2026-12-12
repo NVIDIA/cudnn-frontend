@@ -67,9 +67,9 @@ def test_frost_c96_compiler_uses_build_device_and_target(monkeypatch, depth, k):
     def compile_kernel(*args, options):
         """Record compilation while checking the active device, target, occupancy, and scan argument."""
         assert active[0] == target[0]
-        assert args[4] == 10 + active[0]
+        assert int(args[4]) == 10 + active[0]
         assert options == f"--enable-tvm-ffi --gpu-arch {target[1]}"
-        assert len(args) == (12 if depth == 1 and k == 96 else 11)
+        assert (args[-1] is not None) == (depth == 1 and k == 96)
         assert all(len(values) == 3 for values in args[6:10])
         result = object()
         compiled.append(result)
@@ -87,8 +87,7 @@ def test_frost_c96_compiler_uses_build_device_and_target(monkeypatch, depth, k):
             if depth == 1 and k == 96:
                 assert isinstance(result, sm100_conv_fprop._PaddedFrameConv)
                 assert result.workspace_bytes == 384
-                result = result.launch
-            results.append(result)
+            results.append(result.launch)
             assert active[0] == 99
         assert results[0] is results[2] is compiled[0]
         assert results[1] is results[3] is compiled[1]

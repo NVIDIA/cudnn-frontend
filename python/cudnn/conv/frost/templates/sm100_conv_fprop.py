@@ -40,7 +40,7 @@ from cudnn.frost.device import build_target, device_context
 
 from .epilogue import get_epilogue_op
 from .sm100_common import _select_epi_datapath, _c_smem_swizzle, _to_tensor_map_swizzle, _mma_kind_for_dtype
-from ..tile_config import ConvTileConfig, _get_config
+from ..tile_config import ConvTileConfig, _fprop_compute_stages, _get_config
 
 __all__ = ["compile"]
 
@@ -948,22 +948,19 @@ def _check_tensor_alignment(
     k: int,
     ab_dtype: Type[Numeric],
     c_dtype: Type[Numeric],
-    channel_tile: int,
 ):
-    """Require 16-byte packed channel rows for im2col TMA descriptors."""
+    """Require 16-byte packed channel rows for im2col TMA descriptors.
+
+    C need not fill the mainloop channel tile. At each filter position both TMA
+    maps zero-fill the lanes past C, so a partial final tile adds only zero
+    products to the reduction.
+    """
 
     def aligned(dtype, elements):
         return elements % (16 * 8 // dtype.width) == 0
 
     if not aligned(ab_dtype, c) or not aligned(c_dtype, k):
         raise testing.CantImplementError(f"C={c} and K={k} must provide 16-byte channel rows")
-
-    # The C96/K192 route keeps a 64-channel tile and compact storage.
-    # Both TMA maps zero-fill its final 32 lanes at each filter position.
-    # C96/K96 uses three full 32-channel tiles.
-    c96_remainder = ab_dtype is cutlass.BFloat16 and c_dtype is cutlass.BFloat16 and c == 96 and k in (96, 192) and channel_tile == 64
-    if c % channel_tile and not c96_remainder:
-        raise testing.CantImplementError(f"C={c} must be a multiple of the {channel_tile}-element mainloop tile for {ab_dtype}")
 
 
 def _check_swizzle_size(
@@ -1039,32 +1036,14 @@ def _compute_stages(
     smem_capacity: int,
     occupancy: int,
 ) -> Tuple[int, int, int]:
-    """Compute the number of (ACC, A/B, C) stages from SMEM-capacity heuristics.
-
-    Byte sizes per stage are passed in (computed by the caller as
-    ``per_cta_M * k_tile * dtype.width // 8``); the remaining SMEM after the
-    mbarrier reserve and the initial C budget is split into A/B stages, then
-    leftover SMEM is folded back into extra C stages.
-    """
-    # Default ACC stages
-    num_acc_stage = 2
-
-    # Default C stages (conv always uses im2col TMA store)
-    num_c_stage = 2
-
-    ab_bytes_per_stage = a_bytes_per_stage + b_bytes_per_stage
-    mbar_helpers_bytes = 1024
-
-    c_bytes = c_bytes_per_stage * num_c_stage
-
-    # Calculate A/B stages from remaining smem after reserved + initial C bytes.
-    num_ab_stage = (smem_capacity // occupancy - (mbar_helpers_bytes + c_bytes)) // ab_bytes_per_stage
-
-    # Refine epilogue stages: add leftover smem to C.
-    num_c_stage += (smem_capacity - occupancy * ab_bytes_per_stage * num_ab_stage - occupancy * (mbar_helpers_bytes + c_bytes)) // (
-        occupancy * c_bytes_per_stage
+    """Compute the number of (ACC, A/B, C) stages from SMEM-capacity heuristics."""
+    return _fprop_compute_stages(
+        a_bytes_per_stage,
+        b_bytes_per_stage,
+        c_bytes_per_stage,
+        smem_capacity,
+        occupancy,
     )
-    return num_acc_stage, num_ab_stage, num_c_stage
 
 
 class _PersistentConvSetup:
@@ -1277,8 +1256,7 @@ class _PersistentConvSetup:
             # Validate fallback cluster shape (base stores it as cluster_shape_mn)
             self.check_mma_tiler_and_cluster_shape()
             self._check_epilogue_tile(c_dtype)
-            channel_tile = self.tile_config.cta_tile_k(ab_dtype.width)
-            _check_tensor_alignment(ncdhw[1], k, ab_dtype, c_dtype, channel_tile)
+            _check_tensor_alignment(ncdhw[1], k, ab_dtype, c_dtype)
             _num_acc_stage, num_ab_stage, num_c_stage = self._stage_counts(
                 ab_dtype,
                 c_dtype,
@@ -1407,7 +1385,7 @@ class _FpropKernel:
         a: cute.Tensor,
         b: cute.Tensor,
         c: cute.Tensor,
-        max_active_clusters: cutlass.Constexpr,
+        max_active_clusters: cutlass.Int32,
         stream,
         upper_padding_dhw: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
         lower_padding_dhw: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
@@ -1478,8 +1456,9 @@ class _FpropKernel:
         )
 
         # Filter B: KTRSC raw, tiled descriptor.
-        # box_dims is in tensor mode order (K, T, R, S, C). When C >= k_tile,
-        # the GEMM-K tile fits inside C alone and (T,R,S) box dims are 1.
+        # box_dims is in tensor mode order (K, T, R, S, C). The GEMM-K tile
+        # stays inside one filter position, so (T,R,S) box dims are 1; lanes
+        # past C, including all of a partial final tile's tail, read as zero.
         n_per_cta = p.mma_tiler[1] // 2 if p.use_2cta_instrs else p.mma_tiler[1]
         tma_b_desc = cuda.create_tensor_map_tiled_from_view(
             b,
@@ -1613,8 +1592,7 @@ def _dense_config_violation(tile_config: ConvTileConfig, channel_bytes: int, *, 
         return f"CTA K must be 128 bytes, got {tile_config.cta_tile_k_bytes}"
     if channel_bytes <= 0:
         return f"channel_bytes must be positive, got {channel_bytes}"
-    if channel_bytes % tile_config.cta_tile_k_bytes and not allow_c96:
-        return f"channel_bytes={channel_bytes} must be divisible by CTA K={tile_config.cta_tile_k_bytes} bytes"
+    # A partial final channel tile is legal; can_implement checks 16-byte rows.
     if tile_config.cta_tile_m == 64 and tile_config.cta_group == 2 and tile_config.cta_tile_n % 64:
         return f"M=64 2-CTA requires CTA N divisible by 64, got {tile_config.cta_tile_n}"
     return None
@@ -1634,14 +1612,20 @@ def _is_dense_selection_candidate(tile_config: ConvTileConfig, implicit_m: int, 
 
 
 @dataclass(frozen=True)
-class _PaddedFrameConv:
-    """Scan and convolution artifact; all mutable flags belong to the caller."""
+class _CompiledFprop:
+    """Bind the execution device's scheduler limit to the JIT launcher."""
 
     launch: object
-    workspace_bytes: int = 96 * 4
+    max_active_clusters: int
 
-    def __call__(self, image, weight, output, stream, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, flags):
-        self.launch(image, weight, output, stream, upper_padding_dhw, lower_padding_dhw, stride_dhw, dilation_dhw, flags)
+    def __call__(self, image, weight, output, *launch_args):
+        self.launch(image, weight, output, self.max_active_clusters, *launch_args)
+
+
+class _PaddedFrameConv(_CompiledFprop):
+    """Caller-owned 96-element int32 buffer for the padded-plane scan."""
+
+    workspace_bytes = 96 * 4
 
 
 def compile(
@@ -1662,8 +1646,9 @@ def compile(
     Shapes, padding, stride, and dilation select the tile but do not specialize
     the artifact. Dtypes, epilogue, resolved tile, build device, and GPU target
     define the compile-cache key. C96 additionally specializes its channel sizes,
-    grouped-output schedule, and padded-plane scan. Graph geometry is validated
-    by the engine.
+    grouped-output schedule, and padded-plane scan. Any other C that does not
+    fill whole channel tiles compiles a channel-tail variant, so a channel-aligned
+    graph keeps its existing artifact. Graph geometry is validated by the engine.
     """
     N, C, D, H, W = ncdhw
     K, T, R, S = ktrs
@@ -1714,6 +1699,7 @@ def compile(
         and tile_config.cluster_shape_mn == (2, 1)
     ):
         m_tiles_per_work = 4
+    channel_tail = not allow_c96 and C % tile_config.cta_tile_k(ab_dtype.width) != 0
     device, gpu_arch = build_target()
     return _compile_cached(
         epilogue,
@@ -1726,6 +1712,7 @@ def compile(
         c96_output_channels=K if allow_c96 else 0,
         m_tiles_per_work=m_tiles_per_work,
         use_padded_plane_scan=use_padded_plane_scan,
+        channel_tail=channel_tail,
     )
 
 
@@ -1742,21 +1729,28 @@ def _compile_cached(
     c96_output_channels: int = 0,
     m_tiles_per_work: int = 1,
     use_padded_plane_scan: bool = False,
+    channel_tail: bool = False,
 ):
-    """Reuse runtime geometry within each device, target, and C96 schedule variant."""
+    """Reuse runtime geometry within each device, target, C96 schedule, and channel-tail variant."""
     with device_context(device):
         epilogue_op = get_epilogue_op(epilogue, epilogue_attrs)
+        cluster_size = tile_config.cluster_shape_mn[0] * tile_config.cluster_shape_mn[1]
         fprop_op = _FpropKernel(
             cutlass.Float32,
             tile_config,
             m_tiles_per_work=m_tiles_per_work,
             channel_first=c96_output_channels == 96,
         )
-        cluster_size = tile_config.cluster_shape_mn[0] * tile_config.cluster_shape_mn[1]
         fake_N = cute.sym_int()
-        # C96 can have a partial C64 tile; its channels must not inherit the
-        # generic full-channel-tile divisibility promise. Spatial axes stay dynamic.
-        fake_C = 96 if c96_output_channels else cute.sym_int(divisibility=tile_config.cta_tile_k(ab_dtype.width))
+        # C96 and channel-tail variants can have a partial final channel tile;
+        # their channels must not inherit the full-channel-tile divisibility
+        # promise. A tail promises only the 16-byte TMA row. Spatial axes stay dynamic.
+        if c96_output_channels:
+            fake_C = 96
+        elif channel_tail:
+            fake_C = cute.sym_int(divisibility=128 // ab_dtype.width)
+        else:
+            fake_C = cute.sym_int(divisibility=tile_config.cta_tile_k(ab_dtype.width))
         fake_K = c96_output_channels or cute.sym_int(divisibility=128 // c_dtype.width)
         fake_ndhwc = (fake_N, cute.sym_int(), cute.sym_int(), cute.sym_int(), fake_C)
         fake_ktrsc = (fake_K, cute.sym_int(), cute.sym_int(), cute.sym_int(), fake_C)
@@ -1768,36 +1762,21 @@ def _compile_cached(
         runtime_tuple = (cutlass.Int32(0),) * 3
 
         max_active_clusters = utils.HardwareInfo().get_max_active_clusters(cluster_size)
-        if use_padded_plane_scan:
-            flags = make_fake_compact_tensor(cutlass.Int32, (96,), assumed_align=16)
-            return _PaddedFrameConv(
-                cute.compile(
-                    fprop_op,
-                    fake_a,
-                    fake_b,
-                    fake_c,
-                    max_active_clusters,
-                    make_fake_stream(),
-                    runtime_tuple,
-                    runtime_tuple,
-                    runtime_tuple,
-                    runtime_tuple,
-                    epilogue_op,
-                    flags,
-                    options=f"--enable-tvm-ffi --gpu-arch {gpu_arch}",
-                )
-            )
-        return cute.compile(
+        flags = make_fake_compact_tensor(cutlass.Int32, (96,), assumed_align=16) if use_padded_plane_scan else None
+        launch = cute.compile(
             fprop_op,
             fake_a,
             fake_b,
             fake_c,
-            max_active_clusters,
+            cutlass.Int32(max_active_clusters),
             make_fake_stream(),
             runtime_tuple,
             runtime_tuple,
             runtime_tuple,
             runtime_tuple,
             epilogue_op,
+            flags,
             options=f"--enable-tvm-ffi --gpu-arch {gpu_arch}",
         )
+        artifact_type = _PaddedFrameConv if use_padded_plane_scan else _CompiledFprop
+        return artifact_type(launch, max_active_clusters)

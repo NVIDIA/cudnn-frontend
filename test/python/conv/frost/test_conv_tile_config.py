@@ -85,10 +85,13 @@ def test_dense_predicate_selects_cta_group_from_implicit_m() -> None:
 
 @pytest.mark.L0
 @requires_dense_cutedsl
-def test_dense_predicate_scores_n_and_rejects_narrow_channel_rows() -> None:
+def test_dense_predicate_scores_n_and_accepts_channel_tails() -> None:
     full_k = _get_dense_config(4096, 512, 4096, channel_bytes=128)
+    # TMA zero-fills a partial final channel tile, so a narrower row keeps the
+    # 128-byte CTA K tile; can_implement still requires 16-byte rows.
+    assert _get_dense_config(4096, 512, 4096, channel_bytes=64) == full_k
     with pytest.raises(ValueError, match="no compatible convolution tile configurations"):
-        _get_dense_config(4096, 512, 4096, channel_bytes=64)
+        _get_dense_config(4096, 512, 4096, channel_bytes=0)
 
     assert full_k.cta_tile_n == 128
     assert full_k.cta_tile_k_bytes == 128
@@ -676,7 +679,7 @@ def test_dense_compiler_cache_keys_on_the_build_device(monkeypatch, order) -> No
     try:
         for device in (0, 1, 0, 1):
             current[0] = device
-            assert sm100_conv_fprop.compile(ncdhw=(1, 128, 1, 1, 1), ktrs=(128, 1, 1, 1), tile_config=ConvTileConfig(128, 128, 128, 1))[0] == device
+            assert sm100_conv_fprop.compile(ncdhw=(1, 128, 1, 1, 1), ktrs=(128, 1, 1, 1), tile_config=ConvTileConfig(128, 128, 128, 1)).launch[0] == device
     finally:
         sm100_conv_fprop._compile_cached.cache_clear()
     assert compiled == [(device, f"--enable-tvm-ffi --gpu-arch {_TARGETS[order[device]]}") for device in (0, 1)]
