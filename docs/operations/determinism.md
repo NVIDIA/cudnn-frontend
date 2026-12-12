@@ -52,6 +52,8 @@ quantize decode step, also under `cudnn.attention_gate.frost`) and
 `cudnn.gemm`) are the same kind of entry. QSA APIs are in `cudnn.ops`. `DSA` is imported from `cudnn`.
 `AddNormQuantDecode` (the add + RMSNorm + quantize decode step, also under
 `cudnn.norm.frost`) is a direct-call step entry of the same kind.
+`NormPairQuantDecode` (the norm pair + quantize decode step, also under
+`cudnn.norm.frost`) is a direct-call step entry of the same kind.
 `SwigluFp4Decode` (the FP4 gate / up product with SwiGLU for decode rows, also
 under `cudnn.gemm`) is a direct-call step entry of the same kind.
 `AttentionPrepareDecode` (the attention preparation decode step, also under
@@ -139,6 +141,7 @@ arbitrary user callbacks.
 | `AttentionGateRowQuantDecode` (attention gate + per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
 | `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
+| `NormPairQuantDecode` (two RMSNorms + per-row FP8 quantization of both halves for decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `SwigluFp4Decode` (block-scaled FP4 gate / up product with SwiGLU for decode rows) | fprop (inference step) | FP4 E2M1 in / out with E4M3 block scales; FP32 accumulate; BF16 intermediate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `AttentionPrepareDecode` (attention preparation decode step) | fprop (inference step) | BF16 in and out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `RowQuantizeFp4Decode` (4-bit block-scaled quantization of decode rows) | fprop (inference step) | BF16 in; FP4 E2M1 codes with E4M3 block scales out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -829,6 +832,31 @@ for replay, batch-invariance, and stress-test results.
   not a power of two follows the approximate reciprocal), and a golden
   recorded on one runtime does not qualify another. No backward entry point
   exists.
+- Norm pair + quantize decode step (`NormPairQuantDecode`): no determinism
+  switch and no numerics knob. Per half, a row's sum of squares is the fixed
+  tree of the add + RMSNorm + quantize decode step (a fused chain over a
+  thread's eight elements, a butterfly over a warp's lanes, a butterfly over
+  the warps: a function of `hidden` alone); the row maximum of magnitudes
+  over both normalized halves is exact in any order; every step behind it
+  (two correctly rounded divisions, one maximum, one multiplication and one
+  nearest-even conversion per element) is exactly specified; and nothing of
+  another row enters a row's thread block. So a row's codes and its one scale
+  are a function of the row's values, the two weights and `eps`: by
+  construction a row alone writes the bytes it writes inside a call of up to
+  1024 rows, at any position and among any neighbours, and the launch knobs
+  (`pdl`, `pdl_release`), the row stride of `a` / `b` and the owner of an
+  output write the same bytes. SM100 is verified on cc 10.0 (148 SMs) with
+  the committed goldens of that one runtime, under both compiler flavours of
+  CuTe DSL 4.8.0. cc 10.3 and cc 10.7 have not been run, so SM103 and SM107
+  are unverified: the entry admits compute capability 10.x, the kernel's
+  rendering is pinned for the `sm_100a`, `sm_103a` and `sm_107a` targets, and
+  cc 10.7 needs the DSL's CUDA 13 compiler flavour. SM90 and SM120 are
+  declined by type. The status covers
+  finite rows: a row whose normalized values hold a NaN or an infinity has
+  unspecified bytes and leaves every other row as it is. The bytes follow the
+  part's approximate reciprocal square root: equal bytes across GPU
+  architectures are not claimed, and a golden recorded on one runtime does
+  not qualify another. No backward entry point exists.
 - SwiGLU FP4 gate / up product for decode rows (`SwigluFp4Decode`): no
   determinism switch and no numerics knob. The kernel has no split and no
   reduction across rows: an output element is one fp32 chain in ascending K,

@@ -1146,6 +1146,7 @@ def kernel(cfg: cutlass.Constexpr, x: cute.Tensor, ...):
 | `"sum"` | the thread's partial sum | required, one of `SUM_ORDERS` | the row total | `warps` |
 | `"max"` | the thread's maximum (usually of magnitudes) | `None` | the row maximum | `warps` |
 | `"max_index"` | `(best value, its index)`, with `index_limit=` | `None` | the maximum and the lowest index that holds it | `2 * warps` |
+| `"sum_pair"` | `(first partial sum, second partial sum)` | `"ascending"` | the two row totals, each with the bits `"sum"` returns for its value | `2 * warps` |
 
 Contract:
 
@@ -1161,6 +1162,26 @@ Contract:
   added). It serves a kernel whose bytes follow a reference that reduces in
   that order, and exists for a power-of-two warp count only: any other count
   is refused at trace time.
+- **Two sums at one point are one call.** `kind="sum_pair"` reduces two
+  partial sums per thread behind ONE barrier: lane 0 of each warp stores both
+  warp sums (words `warp` and `warps + warp`), every thread issues the
+  barrier once, and both second levels run behind it. Each total is the
+  `"ascending"` tree of its own value -- the same additions in the same
+  pairing as a `"sum"` call, so the bytes do not move. It is built for
+  `"ascending"`; `"descending"` is refused at trace time. Two separate
+  `"sum"` calls on values that do not depend on each other are not
+  equivalent in the compiled kernel: nothing in front of the second call's
+  barrier reads the first call's slot loads, so the compiler may place that
+  read behind it (seen in the disassembly of the norm pair kernel on every
+  target, with the read in front of the barrier in the PTX). A slot load
+  left unread across a barrier is the shape `tile_dsl.consume` exists to
+  rule out for refilled stages; the pair form removes the site.
+- **A reduction that follows another consumes it.** Where a kernel issues a
+  second `block_reduce` (a row maximum behind a row sum), the value lane 0
+  stores for the second call must depend on the first call's result -- a
+  maximum of values normalized by the row sum does. That store sits in front
+  of the second barrier, and it is what keeps the read of the first call's
+  loads in front of it.
 - **An entry names its order.** A kernel that documents a byte contract states
   the order in its module text and at the call; moving a landed kernel to the
   other order is a numerical change with new goldens, never a refactor.
@@ -1196,16 +1217,20 @@ Contract:
   maximum; `index_limit` is a Python int above every index.
 - **Refusals are trace-time `ValueError`s** raised in plain Python before any
   operation is emitted: an unknown kind or order, an order given to a
-  maximum, a warp count outside 1 .. 32, a missing `index_limit`.
+  maximum, a warp count outside 1 .. 32, a missing `index_limit`, a pair of
+  sums in another order than `"ascending"` or with a value that is not a pair.
 - **Check a new call site** by its rendering (the shuffle offsets in program
   order, one barrier, one slot store and load per reduction:
   `test_rendering_of_every_primitive` in
   `test/python/sdpa/frost/test_tile_dsl_rowwise.py` is the pattern) and by a
   bitwise reference of the tree it asked for
   (`test_block_sum_is_the_documented_tree`: three row classes that tell the
-  two levels of the tree apart). A kernel that adopts the primitive without a
-  numerical change renders every form for every target before and after, with
-  one explicit `PYTHONHASHSEED`, and compares the cubin md5.
+  two levels of the tree apart; `test_block_sum_pair_is_two_block_sums` for
+  the pair), and, where the kernel holds more than one thread-block barrier,
+  by its disassembly: every slot load is read in front of the next barrier.
+  A kernel that adopts the primitive without a numerical change renders every
+  form for every target before and after, with one explicit `PYTHONHASHSEED`,
+  and compares the cubin md5.
 
 The module also holds the row helpers of an eight-element-per-thread kernel,
 each a composition of `tile_dsl.pointwise` and `tile_dsl.tma` helpers with the
@@ -1355,6 +1380,7 @@ block scale in the 128 x 4 layout of a padded `rows x columns` scale matrix is
     (`test/python/init_order_schedules.py`). On the helper today:
     `AddNormQuantDecode`, `AttentionPrepareDecode`, `AttentionGateQuantDecode`,
     `AttentionGateRowQuantDecode`,
+    `NormPairQuantDecode`,
     `RowArgmaxDecode`, `RowQuantizeFp8Decode`; `SharedExpertDecode`,
     `RowQuantizeFp4Decode` (they allocate: record and order);
     `Fp8ProjectionDecode`, `SwigluFp4Decode` (they own nothing: order).
