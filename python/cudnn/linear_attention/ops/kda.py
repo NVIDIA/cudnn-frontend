@@ -1640,6 +1640,7 @@ def kimi_delta_attention(
             ``[P, HO, K, K]``.
         output_context: also return, as the last value, the uint8 context this forward leaves
             for the backward of the same tokens: the piece transitions of a chained forward
+            and, without ``checkpoint_every_n_tokens``, the states its pieces start from
             (zero-size when the plan keeps none).  Autograd gives it to the backward, which then
             does not recompute them; ``torch.ops.cudnn.kimi_delta_attention_bwd`` takes it as
             ``context`` with ``context_from_forward=True``.

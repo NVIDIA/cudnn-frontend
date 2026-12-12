@@ -34,10 +34,10 @@ def _gdn2_context(total, num_seqs, h_o=16, d_k=128, d_v=128, num_sm=148, cadence
     )
 
 
-def test_gdn2_default_context_excludes_kda_only_saved_states():
-    """Existing callers (GDN2) default save_piece_states=False and never allocate
-    KDA-only state_x, tail_state_*, or ragged_state_* buffers."""
-    # T=131072, B=4, H=16: no primary chain; GDN2 must retain zero context bytes.
+def test_default_context_excludes_opt_in_saved_states():
+    """The default save_piece_states=False never allocates the opt-in state_x,
+    tail_state_*, or ragged_state_* buffers."""
+    # T=131072, B=4, H=16: no primary chain; the default must retain zero context bytes.
     ctx_large = _gdn2_context(total=131072, num_seqs=4, h_o=16)
     assert ctx_large.size == 0
     assert ctx_large.names == []
@@ -52,19 +52,31 @@ def test_gdn2_default_context_excludes_kda_only_saved_states():
     assert not ctx_chained.has_states
 
 
-def test_kda_opt_in_context_retains_piece_and_ragged_states():
-    """KDA explicitly opts in via save_piece_states=True to retain piece entry
+def test_kda_gdn2_opt_in_context_retains_piece_and_ragged_states():
+    """The engines opt in via save_piece_states=True to retain piece entry
     states alongside transition matrices in recompute mode."""
     ctx_chained = _gdn2_context(total=8192, num_seqs=1, h_o=16, save_piece_states=True)
     assert ctx_chained.has_tables
     assert ctx_chained.has_states
     assert ctx_chained.names == ["state_m", "state_x"]
 
-    ctx_ragged = _gdn2_context(total=131072, num_seqs=4, h_o=16, save_piece_states=True)
+    ctx_ragged = _gdn2_context(total=131072, num_seqs=8, h_o=16, save_piece_states=True)
     assert ctx_ragged.has_ragged_tables
     assert ctx_ragged.has_ragged_states
     assert "ragged_state_m" in ctx_ragged.names
     assert "ragged_state_x" in ctx_ragged.names
+
+    # T=131072, B=4, H=16: two slots per sequence, where the backward chains and the forward does not.
+    # That backward runs no ragged group, so the forward keeps nothing for it.
+    ctx_backward_chains = _gdn2_context(total=131072, num_seqs=4, h_o=16, save_piece_states=True)
+    assert ctx_backward_chains.size == 0
+    assert not ctx_backward_chains.has_ragged_tables
+
+    # A checkpoint cadence keeps the transitions and drops the entry states.
+    ctx_checkpoints = _gdn2_context(total=8192, num_seqs=1, h_o=16, cadence_tokens=64, save_piece_states=True)
+    assert ctx_checkpoints.has_tables
+    assert not ctx_checkpoints.has_states
+    assert ctx_checkpoints.names == ["state_m"]
 
 
 def test_piece_chain_preserves_gdn_helpers_and_uncut_keyword():

@@ -1,14 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Forward/backward context layout for KDA SM100 engine.
-
-Extends stock FROST context by also retaining piece entry states ``state_x``
-alongside piece transitions ``state_m`` in recompute mode (``cadence_tokens == 0``),
-allowing chained backward (S3-S5) to skip the redundant second ``kda_summary``
-and forward ``state_chain`` with zero extra forward compute or HBM traffic
-(in-place over the forward ``state_h``/``state_x`` arena).
-"""
+"""The context a FROST LA summary leaves for the apply of the same tokens, or a forward for the backward: one byte buffer
+with the workspace's lifecycle, carved by the writer's geometry on both ends."""
 
 from __future__ import annotations
 
@@ -157,14 +151,17 @@ def forward_apply_context(
     tinv_rows=None,
     has_preceding=False,
     save_piece_states=False,
+    scalar_transition=False,
 ):
     """The forward's context over ``total`` k rows of ``num_seqs`` sequences, for the backward of the same tokens.
 
-    When ``save_piece_states`` is enabled (KDA opt-in), also retains piece entry
+    When ``save_piece_states`` is enabled, also retains piece entry
     states ``state_x`` in recompute mode (``cadence_tokens == 0``) and tail /
     ragged transition & entry-state buffers for chained dispatch families.
-    Existing callers (GDN, GDN2) default to ``save_piece_states=False`` and keep
-    only the base ``state_m`` transition tables.
+    A backward that chains where the forward does not (``reverse``) runs
+    neither tail nor ragged group, so none of their buffers are kept.
+    ``scalar_transition``: a piece's transition is one log2 decay product
+    per head, kept only beside the entry states.
     """
     expand_num = max(1, int(num_householder))
     q_rows = int(total) // expand_num
@@ -182,9 +179,20 @@ def forward_apply_context(
     has_tables = pieces > 0
     has_states = bool(save_piece_states) and has_tables and int(cadence_tokens or 0) == 0
 
+    reverse_pieces, _ = piece_chain.choose_pieces(
+        num_seqs=int(num_seqs),
+        heads_out=int(h_o),
+        num_sm=int(num_sm),
+        total_tokens=q_rows,
+        b_t=int(b_t),
+        cadence_tokens=int(cadence_tokens or 0),
+        batch_invariant=bool(batch_invariant),
+        expand_num=expand_num,
+        reverse=True,
+    )
     tail_choice = None
     ragged_p = 0
-    if bool(save_piece_states) and not has_tables and not bool(batch_invariant):
+    if bool(save_piece_states) and not has_tables and not reverse_pieces and not bool(batch_invariant):
         tail_choice = tail_mod.choose_tail(
             num_seqs=int(num_seqs),
             heads_out=int(h_o),
@@ -197,7 +205,7 @@ def forward_apply_context(
         )
         if tail_choice is not None and tail_choice.batch_base == 0 and has_preceding:
             tail_choice = None
-        if int(num_seqs) * int(h_o) < int(num_sm) and not has_preceding:
+        if not has_preceding:
             ragged_p = piece_chain.ragged_pieces(heads_out=int(h_o), num_sm=int(num_sm), total_tokens=q_rows)
 
     has_tail_tables = bool(save_piece_states) and tail_choice is not None and not tail_choice.dv_split
@@ -220,17 +228,25 @@ def forward_apply_context(
     if chunk_factors and has_tables:
         rows = tinv_rows(q_rows, slots, expand_num, b_t)
         regions.append(("tinv", layout.add(rows * h_o * b_t * b_t * 2), io_name, (rows, h_o, b_t, b_t)))
-    if has_tables:
+    if has_tables and not scalar_transition:
         regions.append(("state_m", layout.add(slots * h_o * d_k * d_k * 4), "float32", (slots, h_o, d_k, d_k)))
+    if has_states and scalar_transition:
+        regions.append(("transition", layout.add(slots * h_o * 4), "float32", (slots, h_o)))
     if has_states:
         regions.append(("state_x", layout.add(slots * h_o * d_v * d_k * 4), "float32", (slots, h_o, d_v, d_k)))
-    if has_tail_tables:
+    if has_tail_states and scalar_transition:
+        tail_slots = tail_choice.num_seqs * tail_choice.pieces
+        regions.append(("tail_transition", layout.add(tail_slots * h_o * 4), "float32", (tail_slots, h_o)))
+    if has_tail_tables and not scalar_transition:
         tail_slots = tail_choice.num_seqs * tail_choice.pieces
         regions.append(("tail_state_m", layout.add(tail_slots * h_o * d_k * d_k * 4), "float32", (tail_slots, h_o, d_k, d_k)))
     if has_tail_states:
         tail_slots = tail_choice.num_seqs * tail_choice.pieces
         regions.append(("tail_state_x", layout.add(tail_slots * h_o * d_v * d_k * 4), "float32", (tail_slots, h_o, d_v, d_k)))
-    if has_ragged_tables:
+    if has_ragged_states and scalar_transition:
+        r_slots = piece_chain.piece_capacity(num_seqs=num_seqs, pieces=ragged_p, total_tokens=q_rows, batch_invariant=True)
+        regions.append(("ragged_transition", layout.add(r_slots * h_o * 4), "float32", (r_slots, h_o)))
+    if has_ragged_tables and not scalar_transition:
         r_slots = piece_chain.piece_capacity(num_seqs=num_seqs, pieces=ragged_p, total_tokens=q_rows, batch_invariant=True)
         regions.append(("ragged_state_m", layout.add(r_slots * h_o * d_k * d_k * 4), "float32", (r_slots, h_o, d_k, d_k)))
     if has_ragged_states:
