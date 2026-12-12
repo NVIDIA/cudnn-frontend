@@ -7757,24 +7757,46 @@ NaNs and non-finite outputs/gradients still fail.
 
 ### SM90 D512 and D576 FP32 dKV writeback
 
-On NVIDIA L20X (SM90, 132 SMs), revision `a6a16d063` plus this change used
-PyTorch 2.12.1+cu130, CUDA 13.0, driver API 13000, cuDNN 92000, CuTe DSL
-4.8.0 (CUDA 13.4 compiler) and TVM FFI 0.1.11. From `test/python`, run
+On NVIDIA L20X (SM90, 132 SMs), the SM90 changes on top of `a6a16d063`
+used Python 3.12.3, PyTorch 2.12.1+cu130, CUDA and NVRTC 13.0, driver
+570.148.08 (compatibility driver API 13000), cuDNN 92000 and TVM FFI 0.1.11.
+The `nvidia-cutlass-dsl` package and its base, core, cu12 and cu13 libraries
+were all 4.8.0. Each process loaded one native extension from
+`cutlass/_mlir/_mlir_libs/`. The 12.9 result covers the DSL compiler with a
+CUDA 13 framework.
+
+| Extension | `CUDA_VERSION` | Passed | Failed | Skipped |
+| --- | --- | ---: | ---: | ---: |
+| `_cutlass_ir.cu12.cpython-312-x86_64-linux-gnu.so` | 12.9 | 39 | 0 | 12 |
+| `_cutlass_ir.cu13.cpython-312-x86_64-linux-gnu.so` | 13.4 | 47 | 0 | 4 |
+
+From `test/python`, run in each compiler environment with fresh caches.
+For strict comparison on the recorded CUDA 13.4 runtime, first set
+`export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"`.
 
 ```bash
 export CUBLAS_WORKSPACE_CONFIG=:4096:8 NVIDIA_TF32_OVERRIDE=0
-export CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens"
-python -m pytest -m L0 -q deepseek_sparse_attention/cutedsl/test_DSA_determinism.py -k TestSM90FP32DKV
-python -m pytest -m L0 -q deepseek_sparse_attention/cutedsl/test_DSA_sparse_attention_backward.py \
-  -k 'fp32_dkv_writeback or fp32_dkv_full_tiles or fp32_dkv_captured_plan'
+export CUTE_DSL_CACHE_DIR="$(mktemp -d)" CUDA_CACHE_PATH="$(mktemp -d)"
+d=deepseek_sparse_attention/cutedsl
+bwd="$d/test_DSA_sparse_attention_backward.py"
+det="$d/test_DSA_determinism.py"
+cases="fp32_dkv_writeback or fp32_dkv_full_tiles or fp32_dkv_captured_plan or TestSM90FP32DKV"
+cases="$cases or sm90_deterministic_compile_cache_reuses_runtime_extents or sm90_execute_allocates_nothing"
+python -m pytest "$bwd" "$det" -k "$cases" -rs -m L0 -q --tb=short --disable-warnings --maxfail=2
 ```
 
-**8 passed** in `TestSM90FP32DKV`. Both `records` and `shards` replayed
-bitwise eight times with varying workspace contents at H64, Top-K 64,
-BF16 D512 and FP16 D576. The four new goldens (runtime `70c200b13182bbc2`,
-query lengths 9 and 2) preserve FP32 bits lost on narrow writeback. Each
-passed forward and autograd reference checks and a fresh-process hash check.
-For each input, only the dKV hashes differ between modes.
+Both runs passed 36 writeback, full-tile and graph cases and three cache
+and allocation checks. Four cases require SM100/SM103 adaptive pairing or
+chain relay. SM90 plans warm up once before capture. The writeback cases
+sum two head contributions to an exact midpoint lost on a narrow store.
+
+All eight `TestSM90FP32DKV` cases require the SM90 forward kernel, which
+declines the CUDA 12 compiler before JIT. On CUDA 13.4, both `records` and
+`shards` replayed bitwise eight times with varying workspace contents at H64,
+Top-K 64, BF16 D512 and FP16 D576. The four new goldens (runtime
+`70c200b13182bbc2`, query lengths 9 and 2) preserve the additional FP32 bits.
+Each passed forward and autograd reference checks and a fresh-process hash
+check. For each input, only the dKV hashes differ between modes.
 
 For ragged queries of lengths 129 and 3, the target at position zero matched
 alone, duplicated and with a different neighbor. Moving it behind the other
@@ -7782,11 +7804,6 @@ sequence preserved forward results and dQ. dKV and dSink can change with
 position, as observed on the base revision with narrow output. For the same
 reordered batch, rounding FP32 dKV to the KV dtype matched default writeback
 bitwise and all other outputs were identical.
-
-**36 passed, 4 skipped** in the writeback, full-tile and graph cases.
-The skips require SM100/SM103 adaptive pairing or chain relay. SM90 plans
-warm up once before capture. The two head contributions in the writeback
-test sum to an exact midpoint that would be lost on a narrow store.
 
 ### SM100 D512 and D576 FP32 dKV writeback
 
