@@ -161,6 +161,7 @@ cudnn.NodeType.SLICE
 cudnn.NodeType.TRANSPOSE
 cudnn.NodeType.name
 cudnn.NodeType.value
+cudnn.NormPairQuantDecode
 cudnn.Nvfp4AttentionQatBackward
 cudnn.RmsNormRhtAmaxSm100
 cudnn.RmsNormSiluPadSm100

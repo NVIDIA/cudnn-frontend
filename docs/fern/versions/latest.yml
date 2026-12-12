@@ -273,6 +273,9 @@ navigation:
           - page: Add + RMSNorm + Quantize Decode Step (SM100-class)
             path: ../../operations/normalizations/add_norm_quant_decode.md
             slug: add_norm_quant_decode
+          - page: Norm Pair + Quantize Decode Step (SM100-class)
+            path: ../../operations/normalizations/norm_pair_quant_decode.md
+            slug: norm_pair_quant_decode
       - section: Pointwise and Reduction
         path: ../../operations/Pointwise.md
         slug: operations/Pointwise
