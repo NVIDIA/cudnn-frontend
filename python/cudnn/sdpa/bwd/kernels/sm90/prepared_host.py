@@ -85,16 +85,18 @@ def host(
     dq_accum = _scratch(payload, regions[0], cutlass.Float32)
     delta = _scratch(payload, regions[1], cutlass.Float32)
     turns = _scratch(payload, regions[2], cutlass.Int32)
-    delta_zero_turns_host(o, do, delta, dq_accum, turns, stream, relay_halves(_TEMPLATE[0]))
+    # key tile 0 reaches every query row unless the causal diagonal starts left of the top-left corner
+    store_first = diagonal_offset is None or diagonal_offset >= 0
+    delta_zero_turns_host(o, do, delta, dq_accum, turns, stream, relay_halves(_TEMPLATE[0]), not store_first)
     if cutlass.const_expr(splits > 1):
         dk_part = _scratch(payload, regions[3], cutlass.Float32)
         dv_part = _scratch(payload, regions[4], cutlass.Float32)
-        bprop_host(q, k, v, do, lse, delta, dq_accum, turns, dk, dv, scale, diagonal_offset, ordered, stream, splits, dk_part, dv_part)
+        bprop_host(q, k, v, do, lse, delta, dq_accum, turns, dk, dv, scale, diagonal_offset, ordered, stream, splits, dk_part, dv_part, store_first)
         cast_dq_host(dq_accum, dq, q.element_type, stream)
         _fold(dk_part, dk, splits, stream)
         _fold(dv_part, dv, splits, stream)
     else:
-        bprop_host(q, k, v, do, lse, delta, dq_accum, turns, dk, dv, scale, diagonal_offset, ordered, stream)
+        bprop_host(q, k, v, do, lse, delta, dq_accum, turns, dk, dv, scale, diagonal_offset, ordered, stream, 1, None, None, store_first)
         cast_dq_host(dq_accum, dq, q.element_type, stream)
 
 
