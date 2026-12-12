@@ -3568,6 +3568,196 @@ def test_the_recorded_step_line_against_the_traced_step():
     assert short.recorded_step() == ("NOT OBSERVED", "the recorded step: not observed: the launch records cannot be cut into the traced steps")
 
 
+#: PyTorch's fill of an int32 tensor in the two spellings a run meets -- as the profiler names the launch, and as the CUDA
+#: runtime states the node of a recorded sequence (mangled) --, and its fill of a float tensor, which is another kernel
+INT32_FILL = (
+    "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul>, false>"
+    "(int, at::native::FillFunctor<int>, std::array<char*, 1ul>)"
+)
+INT32_FILL_NODE = "_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIiEESt5arrayIPcLm1EELb0EEEviT0_T1_"
+FLOAT_FILL = INT32_FILL.replace("FillFunctor<int>", "FillFunctor<float>")
+
+
+def _both_forms(sites):
+    """The launch records of one decode step of ``sites`` in both forms: ``(the step launched from Python, replayed, the
+    place of the fill)``.  The step is the plan's: one record per exact launch of every site, under a name the census
+    reads as that kernel (a kernel id the stack gains adds its name to ``pool``), then two launches of the token choice
+    and the host read.  ``replayed()`` is that step as a recording replays it -- in front the copy of the ids it is
+    fed, issued from Python; then the sequence's own records, which carry its graph id: the step's launches with
+    PyTorch's int32 fill at ``place``, in front of the first exact launch of the first site that states one, the
+    copy of the chosen ids as a kernel record and the three position updates; then the host read -- or with
+    ``blocks`` in the place of the step's launches and the fill, and ``tail`` in the place of the copy and the
+    updates."""
+    from model_samples import census
+    from model_samples.census import Launch
+
+    def kernel(name, graph=0):
+        return Launch(name, "kernel", 0.0, 0.0, (1, 1, 1), (128, 1, 1), 0, None, (graph, 1 if graph else 0))
+
+    prepare, quantize = "cudnn_kernel_frost_attention_prepare_h24_4_d256", _row_quantize_symbol(dict(width=5120, pdl=True, pdl_release=True))
+    pool = (GATHER, NORM_SYMBOL, PROJECTION_SYMBOL, SYMBOL, FI_CUTLASS_FP8, SWIGLU_SYMBOL, FI_SPLIT_K, FI_ATTENTION, GATE_SYMBOL, prepare, quantize)
+    named = {census.canonical(kernel(name)): name for name in pool}
+    exact = [(index, entry.id) for index, site in enumerate(sites) for entry in site.kernels if entry.relation == "exact" for _ in range(entry.launches)]
+    place = next(position for position, (index, _) in enumerate(exact) if sites[index].recording)
+    read = Launch(HOST_READ, "copy", 0.0, 0.0, bytes=4)
+    step = [*(kernel(named[kernel_id]) for _, kernel_id in exact), kernel(ARGMAX), kernel(ELEMENTWISE), read]
+    add = "void at::native::vectorized_elementwise_kernel<2, at::native::CUDAFunctorOnSelf_add<long>, std::array<char*, 2ul>, false>"
+    own = [kernel("memcpy32_post", graph=2), kernel(add, graph=2), kernel(add, graph=2), kernel(add.replace("<long>", "<int>"), graph=2)]
+    inside = [record._replace(graph=(2, 1)) for record in step[:-1]]
+    recorded = [*inside[:place], kernel(INT32_FILL, graph=2), *inside[place:]]
+
+    def replayed(blocks=None, tail=None):
+        return [
+            Launch("Memcpy DtoD (Device -> Device)", "copy", 0.0, 0.0, bytes=4),
+            *(recorded if blocks is None else blocks),
+            *(own if tail is None else tail),
+            read,
+        ]
+
+    return step, replayed, place
+
+
+def test_the_fused_steps_adapter_states_the_fill_of_its_reader_tickets():
+    """``GdnDecodeFusedBlock.recording_only``: what a recording holds for the fused step beside its launch per call, read from
+    the entry the adapter built -- the entry keeps its reader tickets per recording (``reader_tickets``), ``rows`` x its
+    geometry's stride of them.  The sites of a step carry the statement at every call of the block; the calls of a
+    step share it, so a recording holds one fill, in front of the first.  An entry without such tickets states
+    nothing, and a block without an entry never does."""
+    from types import SimpleNamespace
+
+    from model_samples import census
+    from model_samples.providers import BlockBase, fe
+
+    plan, model = _stack_plan(2)  # the sample's own stack on stated device facts: the real adapter over the real entry, on the host
+    block = plan.at("linear_attention.step", "")[1]
+    entry = block._build("cpu")
+    fill = census.RecordingOnly(
+        "the fill of the reader tickets of cudnn.GdnDecodeFused", fe.TICKET_FILL, ("cudnn.GdnDecodeFused", id(entry.reader_tickets), 512), 1
+    )
+    assert entry.geometry.TICKET_STRIDE == 512 and block.recording_only(1) == (fill,) and block.recording_only(4)[0].scratch[2] == 4 * 512
+    sites = census.expected(plan, model)
+    assert [site.recording for site in sites] == [(fill,) if site.block == "linear_attention.step" else () for site in sites]
+    assert census.recording_only(sites) == [(next(index for index, site in enumerate(sites) if site.recording), fill)]
+    plan, model = _stack_plan(4, sequences=4)  # three layers of linear attention, four sequences: one entry, one size
+    sites = census.expected(plan, model)
+    stated = [index for index, site in enumerate(sites) if site.recording]
+    assert [sites[index].name for index in stated] == [f"linear_attention.step (layer {layer})" for layer in range(3)]
+    assert census.recording_only(sites) == [(stated[0], fill._replace(scratch=("cudnn.GdnDecodeFused", id(entry.reader_tickets), 2048)))]
+    for name, launch in (("mangled, a node of the CUDA runtime", INT32_FILL_NODE), ("the profiler's", INT32_FILL)):
+        assert re.search(fe.TICKET_FILL, launch), name
+    for other in (FLOAT_FILL, INT32_FILL_NODE.replace("FillFunctorIiE", "FillFunctorIlE"), SYMBOL):
+        assert not re.search(fe.TICKET_FILL, other), other
+    # an entry that keeps no tickets per recording states nothing; nor does a block without an entry
+    older = SimpleNamespace(geometry=entry.geometry)
+    assert type(block).recording_only(SimpleNamespace(_build=lambda device: older, options={}, entry="cudnn.GdnDecodeFused"), 1) == ()
+    assert BlockBase.recording_only(None, 1) == () and plan.at("token_choice", "")[1].recording_only(4) == ()
+
+
+def test_what_only_a_recording_holds_is_held_at_its_place_under_the_kernel_check():
+    """``census.recorded_step`` with the sites of the step.  A launch that a row states only a recording holds -- the fill of
+    the fused step's reader tickets -- is part of the sequence a replayed step is held to: a kernel of the stated name,
+    as often as stated, directly in front of the first exact launch of the first call that states it.  On a step made
+    from the sites of the dense sample's default plan (``_both_forms``): the replay passes, and its line names the
+    fill, its count and its place; without the statement it fails on the fill, as it did before a row stated it.
+    With the statement it still fails on a launch nobody states: a kernel more, the fill missing, the fill at another
+    place, two fills where one is stated, a fill of another type, one launch more in the step's own tail, a sequence
+    that ends early.  Two calls that share the statement hold one fill, two that state their own hold two."""
+    from model_samples import census
+    from model_samples.census import Kernel, Launch, RecordingOnly, Site
+
+    plan, model = _stack_plan(2)  # the plan of the default run: the stack native on compute capability 10.0
+    sites = census.expected(plan, model)
+    step, replayed, place = _both_forms(sites)
+    count = len(step) - 1  # the kernels and copies of the step launched from Python, in front of its host read
+    assert [census.canonical(record) for record in step[: count - 2]] == [kernel.id for site in sites for kernel in site.kernels if kernel.relation == "exact"]
+    fused = "where the step launched from Python launches 'cudnn_kernel_frost_gdn_decode_fused_"
+    status, line = census.recorded_step([step, step], [replayed(), replayed()], 1, 3)
+    assert (
+        status == "FAIL"
+        and (
+            "the recorded step: 2 replayed steps: replayed step 0 launches 'void at::native::vectorized_elementwise_kernel<4, at::native::FillFun...' "
+            f"(grid (1, 1, 1), block (128, 1, 1), shared memory 0 B) at launch {place}, {fused}"
+        )
+        in line
+    ), "without the statement: the fill is a launch the step launched from Python does not have"
+    held = f"the fill of the reader tickets of cudnn.GdnDecodeFused, in front of {sites[census.recording_only(sites)[0][0]].name}"
+    assert held.endswith("in front of linear_attention.step (layer 0)") and census.recorded_step([step, step], [replayed(), replayed()], 1, 3, sites=sites) == (
+        "PASS",
+        f"the recorded step: 2 replayed steps launch the {count} kernels and copies of the same steps launched from Python, in their order and launch shapes, "
+        f"with 1 launch that only a recording holds -- {held} --, and behind them 1 copy of the chosen ids and 3 position updates",
+    )
+    own = replayed()[1:-5]  # the sequence's own records in front of its tail: the step's launches with the fill at its place
+    fill, foreign = own[place], own[place]._replace(name=FLOAT_FILL)
+    wide = [*own[:place], fill._replace(grid=(2, 1, 1)), *own[place + 1 :]]  # the fill of four sequences' tickets has another grid: PyTorch's, not compared
+    assert census.recorded_step([step], [replayed(wide)], 1, 3, sites=sites)[0] == "PASS"
+    here = f"at launch {place}, where a recording holds {held}"
+    shape = "(grid (1, 1, 1), block (128, 1, 1), shared memory 0 B)"
+    step_there = "replayed step 0 launches 'cudnn_kernel_frost_gdn_decode_fused_"  # the fused step where the fill is held: no fill in front of it
+    for wrong, sentences in (
+        ([*own[: place + 2], foreign, *own[place + 2 :]], [f"FillFun...' {shape} at launch {place + 2}, where the step launched from Python launches '"]),
+        ([*own[:place], *own[place + 1 :]], [step_there, f"{shape} {here}"]),  # the fill is missing
+        ([fill, *own[:place], *own[place + 1 :]], [f"FillFun...' {shape} at launch 0, where the step launched from Python launches '"]),  # earlier
+        ([*own[:place], own[place + 1], fill, *own[place + 2 :]], [step_there, f"{shape} {here}"]),  # behind the fused step's launch
+        ([*own[: place + 1], fill, *own[place + 1 :]], [f"FillFun...' {shape} at launch {place + 1}, {fused}"]),  # twice
+        ([*own[:place], foreign, *own[place + 1 :]], [f"at::native::FillFunctor<float>, std::array<char*, 1ul>, false>(int,...' {shape} {here}"]),
+        ([*own[:place], fill._replace(kind="copy", name="Memset (Device)"), *own[place + 1 :]], [f"replayed step 0 launches a copy {here}"]),
+        ([*own, own[-1]], [f"behind the {count} launches of the step launched from Python and 1 that only a recording holds, replayed step 0 holds '"]),
+        (own[:place], [f"replayed step 0 launches a copy {here}"]),
+    ):
+        status, line = census.recorded_step([step, step], [replayed(wrong), replayed()], 1, 3, sites=sites)
+        assert status == "FAIL" and all(sentence in line for sentence in sentences) and line.startswith("the recorded step: 2 replayed steps: "), line
+    status, line = census.recorded_step([step], [replayed(own[:place], tail=[])], 1, 3, sites=sites)
+    assert status == "FAIL" and line.endswith(
+        f"replayed step 0 holds {place} launches where the step launched from Python has {count} and 1 that only a recording holds: it ends in front of {held}"
+    )
+    status, line = census.recorded_step([step, step], [replayed(), replayed([*own[:place], *own[place + 1 :]])], 1, 3, sites=sites)
+    assert (
+        status == "FAIL" and "replayed step 1 launches 'cudnn_kernel_frost_gdn_decode_fused_" in line and line.endswith(here)
+    ), "the second step is held as the first"
+    # a step launched from Python that is not the plan's: the fill has no place, and the line fails beside the kernel check's own
+    assert census.recorded_step([[*step[:place], *step[place + 1 :]]], [replayed()], 1, 3, sites=sites) == (
+        "FAIL",
+        "the recorded step: 1 replayed step: step 0 launched from Python does not launch the plan's exact kernels in the wiring order: "
+        "the fill of the reader tickets of cudnn.GdnDecodeFused cannot be placed",
+    )
+    # through a traced pass: the sites of the pass carry the statement
+    traced = census.Traced.of(sites, [[], []], [*step, *step, *replayed(), *replayed()], 2, "", 1, tail=2)
+    assert (
+        traced.recorded_step()[0] == "PASS"
+        and census.Traced.of(sites, [[], []], [*step, *step, *replayed([*own[:place], *own[place + 1 :]]), *replayed()], 2, "", 1, tail=2).recorded_step()[0]
+        == "FAIL"
+    )
+
+    # two calls of one entry instance share its tickets; two instances keep their own
+    def kernel(name, graph=0):
+        return Launch(name, "kernel", 0.0, 0.0, (1, 1, 1), (128, 1, 1), 0, None, (graph, 1 if graph else 0))
+
+    def call(layer, recording):
+        return Site("linear_attention.step", layer, (Kernel("gdn_decode_fused", "cuDNN FE", "exact", launches=1),), "cudnn.GdnDecodeFused", recording=recording)
+
+    one, other = (
+        RecordingOnly("the fill of the reader tickets of cudnn.GdnDecodeFused", r"FillFunctor<int>", ("cudnn.GdnDecodeFused", n, 512), 1) for n in (1, 2)
+    )
+    gather, fused_step, add = kernel(GATHER), kernel(SYMBOL), kernel("void at::native::CUDAFunctorOnSelf_add<long>", graph=5)
+    read = Launch("Memcpy DtoH (Device -> Pageable)", "copy", 0.0, 0.0)
+    short = [gather, fused_step, fused_step, read]
+    lookup = Site("embedding", -1, (Kernel("embedding_gather", "PyTorch", "exact", launches=1),), "torch.index_select")
+    in_graph = [record._replace(graph=(5, 1)) for record in (gather, fused_step, kernel(INT32_FILL))]
+    once, twice = [in_graph[0], in_graph[2], in_graph[1], in_graph[1]], [in_graph[0], in_graph[2], in_graph[1], in_graph[2], in_graph[1]]
+    tail = [kernel("memcpy32_post", graph=5), add, add, add, read]
+    shared, apart = [lookup, call(0, (one,)), call(1, (one,))], [lookup, call(0, (one,)), call(1, (other,))]
+    assert census.recording_only(shared) == [(1, one)] and census.recording_only(apart) == [(1, one), (2, other)]
+    assert census.recorded_step([short], [[*once, *tail]], sites=shared)[0] == "PASS"
+    status, line = census.recorded_step([short], [[*twice, *tail]], sites=shared)
+    assert status == "FAIL" and "at launch 3, where the step launched from Python launches 'cudnn_kernel_frost_gdn_decode_fused_" in line
+    status, line = census.recorded_step([short], [[*twice, *tail]], sites=apart)
+    assert status == "PASS" and line.count("with 1 launch that only a recording holds -- ") == 2 and "in front of linear_attention.step (layer 1) --" in line
+    status, line = census.recorded_step([short], [[*once, *tail]], sites=apart)
+    assert status == "FAIL" and line.endswith(
+        "where a recording holds the fill of the reader tickets of cudnn.GdnDecodeFused, in front of linear_attention.step (layer 1)"
+    )
+
+
 def test_native_and_fe_entries_always_check_their_kernels(monkeypatch, capsys):
     from model_samples import Session, TextIO, loop
 
