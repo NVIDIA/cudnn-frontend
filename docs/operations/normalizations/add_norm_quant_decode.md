@@ -104,8 +104,18 @@ within that bound of an E2M1 rounding midpoint.
 `scale` is by contract a finite positive fp32 in `2**-100 .. 2**100`. Its value is never read on the host: outside that
 range the reciprocal chains overflow or flush. A NaN or infinite element makes its own row's `out` non-finite and
 leaves that row's codes -- in the row form its row scale too -- unspecified; every other row is unaffected. A row whose
-squares underflow normalizes against `eps`; a row whose sum of squares overflows fp32 normalizes to zeros (in the row
-form: the floor scale and the signed zero's codes).
+squares underflow normalizes against `eps`. An overflow in a row of finite operands is one of two cases, told apart by
+where it happens:
+
+- **In the addition** (`add=True`). The elements that are normalized are the fp32 sums `x + residual`, and the sum of
+  two finite bf16 values of one sign is an infinity once it reaches `2^128` in magnitude (twice `2^127`, for example).
+  Such a row is a row with an infinite element: the updated residual stores that infinity, the row's sum of squares is
+  `+inf` and its reciprocal root zero, so `out` is NaN at exactly those elements (infinity times zero) and a signed zero
+  at every other element of the row. The row's codes and scales are unspecified, as above.
+- **In a square or in the accumulation**, with every sum finite in fp32: the row normalizes to zeros. Every `out`
+  element is the signed zero with the sign of `v * (1 + weight)`, the codes are the signed zero's, the NVFP4 block
+  scales are zero, and the row form writes the floor scale. A finite sum above the largest bf16 magnitude is in this
+  case: its square overflows, and the updated residual stores its bf16 rounding, which can be an infinity.
 
 The bytes follow the part's `rsqrt.approx` and `rcp.approx.ftz` units. Equal bytes across GPU architectures are not
 part of the contract; in particular an NVFP4 code at an exact rounding tie under a block scale that is not a power of
@@ -152,7 +162,9 @@ host.
 | `scales` (optional) | `float8_e4m3fn` / fp32 | `[>= ceil(rows / 128) * 128, hidden / 16]` / `[>= rows, 1]` | `quant="nvfp4"` (block scales) / `quant="e4m3_row"` (row scales) |
 
 Every operand is contiguous, starts at a 16-byte aligned address (`scale`: 4-byte) and lives on the entry's device; no
-written operand may overlap another operand.
+written operand may overlap another operand. Contiguous is what `Tensor.is_contiguous()` reports: the row scales may be,
+for example, the transpose of a `[1, rows]` tensor (strides `(1, rows)`); the launch writes the caller's bytes, without
+a copy.
 
 **Output ownership is per output.** An output the caller passes is the caller's and is returned as given; rows past the
 call's are never written. An output the caller does not pass is the entry's: one set per row count holding only the
@@ -262,7 +274,8 @@ A row count outside 1 .. 1024 is a typed decline (`ValueError` for one that is n
 Tests: `test/python/norm/frost/test_add_norm_quant_decode.py` (host declines, the config's limits and tables, the
 rendering pinned per target and tied to the entry's own launch arguments, the launch facts against the configuration
 arithmetic and against the profiler's record of a launch, the device cells against the references above, exact and
-edge rows, rows whose scale is decided by construction, rows whose sum of squares overflows, output ownership, the
+edge rows, rows whose scale is decided by construction, rows whose sum of squares overflows, rows whose add overflows,
+output ownership, caller-owned row scales whose last stride is not one, the
 bit-neutral arms, the wait behind a predecessor
 that released early, the release beside a dependent launch, a chain of two steps, CUDA-graph replay, an entry on a
 device that is not the caller's current one) and `test_add_norm_quant_decode_determinism.py` (replay, batch invariance,

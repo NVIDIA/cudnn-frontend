@@ -187,6 +187,44 @@ def overflow_operands(device="cpu", hidden=HIDDEN, seed=0):
     return x.to(device), residual.to(device), weight.to(device)
 
 
+#: the rows of :func:`add_overflow_operands` in which an fp32 sum ``x + residual`` is an infinity, their twins whose every sum is
+#: finite, and the two columns that carry the large elements
+ADD_OVERFLOW_ROWS = (1, 3)
+ADD_OVERFLOW_TWIN_ROWS = (4, 5)
+ADD_OVERFLOW_COLUMNS = (777, 4001)
+
+
+def add_overflow_operands(device="cpu", hidden=HIDDEN, seed=0):
+    """``(x, residual, weight)`` of seven FINITE rows on top of a random draw, for the forms that add.  ``big`` is the largest
+    finite bf16 value (``0x7F7F``, about 3.39e38; the largest fp32 value is about 3.40e38).  Rows 1 and 3 hold elements whose fp32
+    sum ``x + residual`` is an infinity: 1 one element ``big + big`` beside zeros; 3 a plain random row with ``big + big`` in one
+    column and ``-big - big`` in another.  Rows 4 and 5 are the twins whose every sum is finite: 4 ``big + 0`` beside zeros; 5
+    ``big + 2^119`` beside zeros -- the fp32 sum ``(2 - 2^-8) x 2^127`` is finite and rounds to +infinity as bf16, so the STORED
+    residual is an infinity and the normalized value is not.  In both twins the square of the sum overflows.  Rows 0, 2 and 6
+    are plain random rows (the neighbours that must not notice the others)."""
+    x, residual, weight = make_operands(7, hidden, "cpu", seed, "random")
+    big = float(torch.finfo(BF16).max)
+    first, second = ADD_OVERFLOW_COLUMNS
+    for row in (1, *ADD_OVERFLOW_TWIN_ROWS):
+        x[row], residual[row] = 0.0, 0.0
+    x[1, first], residual[1, first] = big, big
+    x[3, first], residual[3, first] = big, big
+    x[3, second], residual[3, second] = -big, -big
+    x[4, first] = big
+    x[5, first], residual[5, first] = big, 2.0**119
+    assert bool(torch.isfinite(x.float()).all()) and bool(torch.isfinite(residual.float()).all())
+    return x.to(device), residual.to(device), weight.to(device)
+
+
+def add_overflow_expectation(x, residual, weight):
+    """What the documented chain gives a row whose total is +infinity (its reciprocal root is zero), as host tensors
+    ``(infinite, zeros)``: the mask of the elements whose fp32 sum ``x + residual`` is an infinity -- infinity times zero, a NaN --
+    and, for every other element, the bit pattern (int16) of the signed zero with the sign of ``v x (1 + w)``."""
+    v = x.detach().cpu().float() + residual.detach().cpu().float()
+    negative = torch.signbit(v) ^ torch.signbit(1.0 + weight.detach().cpu().float())
+    return torch.isinf(v), torch.where(negative, -32768, 0).to(torch.int16)
+
+
 def bf16_exact(values):
     """``values`` (fp32 tensor) as bf16 after asserting that every one IS a bf16 value."""
     out = values.float().bfloat16()

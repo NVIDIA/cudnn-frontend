@@ -42,7 +42,9 @@ view with torch's lazy negative bit (``Tensor.is_neg()``, e.g. ``.imag`` of a co
 of the bytes the kernel addresses); a compute capability 10.x part; a CuTe DSL >= 4.8.0 that holds the part's target and compiles it
 (cc 10.7: the CUDA 13 toolchain flavour).
 A NaN or infinite element makes its row's ``out`` non-finite and leaves that row's codes -- and its row scale -- unspecified; every
-other row is unaffected.  A row whose sum of squares overflows fp32 normalizes to zeros.  Nothing is checked on the host (Rule 3).
+other row is unaffected.  Under ``add`` the elements are the fp32 sums ``x + residual``: two finite operands whose sum overflows
+fp32 make an infinite element (``residual`` stores that infinity; ``out`` is NaN there and a signed zero elsewhere in the row).  A
+row whose sums are all finite and whose sum of squares overflows fp32 normalizes to zeros.  Nothing is checked on the host (Rule 3).
 
 Launch knobs, default off, neither changes a byte.  ``pdl=True``: the launch carries the programmatic-stream-serialization attribute
 and the kernel waits for its stream predecessor AFTER it has loaded ``weight`` (and ``scale``, where the form takes one) and BEFORE
@@ -503,10 +505,13 @@ class AddNormQuantDecode:
 
     def _output_view(self, name: str, t):
         """The DSL view of an output: bf16 as it is, the code and scale bytes through their ``uint8`` view (one byte per element;
-        the fp32 row scales as four bytes per row)."""
+        the fp32 row scales as four bytes per row).  The byte view is taken of the FLAT tensor at the unit stride: a contiguous
+        ``[rows, 1]`` tensor can carry any last stride (the transpose of a ``[1, rows]`` tensor has strides ``(1, rows)``, and one row
+        cut from it keeps that stride through ``view(-1)``), and torch reinterprets another element size through a unit last stride
+        only.  ``as_strided`` never copies: the launch gets the caller's bytes."""
         import torch
 
-        return _flat(t if t.dtype == torch.bfloat16 else t.view(torch.uint8))
+        return _flat(t if t.dtype == torch.bfloat16 else t.as_strided((t.numel(),), (1,)).view(torch.uint8))
 
     def _owned_views(self, rows: int) -> Dict[str, Any]:
         """The DSL views of the entry-owned outputs of ``rows``: the buffers never move, so each view is built once."""

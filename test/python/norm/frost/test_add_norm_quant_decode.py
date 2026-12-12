@@ -7,8 +7,8 @@ the plan-time-only compile key, the launch facts, the lazy export, and the kerne
 instructions that define the sum tree and the rounding chain; the position of the dependent-launch wait; the form inside the first 100
 characters of the symbol); on a cc 10.x device the bytes against the independent references of ``add_norm_quant_utils`` (the fp64
 bracket of the normalized value, the residual, the E4M3 codes, the NVFP4 block scales and code bracket, the row form's scales and
-codes), the exact cells, rows whose scale is decided by construction, the edge rows, rows whose sum of squares overflows, output
-ownership per output, the bit-neutral arms, the wait behind a predecessor that released early, the release beside a dependent
+codes), the exact cells, rows whose scale is decided by construction, the edge rows, rows whose sum of squares overflows, rows
+whose add overflows, output ownership per output, caller-owned row scales whose last stride is not one, the bit-neutral arms, the wait behind a predecessor that released early, the release beside a dependent
 launch, a chain of two steps, CUDA-graph replay, the warm path's allocation / synchronization discipline and the profiler's record
 of a launch.
 
@@ -34,6 +34,9 @@ torch = pytest.importorskip("torch")
 cudnn = pytest.importorskip("cudnn")
 
 from add_norm_quant_utils import (  # noqa: E402  (the form tables, the operand builders, the references and the device gate)
+    ADD_OVERFLOW_COLUMNS,
+    ADD_OVERFLOW_ROWS,
+    ADD_OVERFLOW_TWIN_ROWS,
     BF16,
     E2M1_MIDPOINTS,
     E4M3,
@@ -54,6 +57,8 @@ from add_norm_quant_utils import (  # noqa: E402  (the form tables, the operand 
     ROW_SCALE_SPIKE_COLUMN,
     U8,
     _device_or_skip,
+    add_overflow_expectation,
+    add_overflow_operands,
     assert_nvfp4_codes,
     assert_reference,
     assert_y,
@@ -762,6 +767,51 @@ def test_declines_an_operand_that_overlaps_an_entry_owned_output(name, monkeypat
         want = ops.get(slot) if ops.get(slot) is not None else owned[slot]
         assert result[slot] is want and bound[slot].data_ptr() == want.data_ptr(), f"{slot}: the launch writes the caller's tensor, else the entry's"
     assert bound["x"] is ops["x"] and bound["residual"] is ops["residual"]
+
+
+def _transposed_row_scales(rows, device="cpu", word=0):
+    """Row scales laid out as the transpose of a ``[1, rows]`` fp32 tensor, every 32-bit word ``word``: ``[rows, 1]`` with strides
+    ``(1, rows)`` -- contiguous (a dimension of one element has no stride to compare) and 16-byte aligned like any fresh tensor,
+    with a LAST stride that is not one."""
+    return torch.full((1, rows), word, dtype=I32, device=device).view(torch.float32).T
+
+
+#: ``name -> (rows of the call, make())``: caller-owned row scales that are contiguous with a last stride other than one
+_ROW_SCALE_LAYOUTS = {
+    "transposed": (3, lambda: _transposed_row_scales(3)),
+    "transposed-and-taller-than-the-call": (3, lambda: _transposed_row_scales(8)),
+    "one-row-cut-from-a-transposed-tensor": (1, lambda: _transposed_row_scales(8)[:1]),
+}
+
+
+@pytest.mark.parametrize("layout", sorted(_ROW_SCALE_LAYOUTS))
+def test_caller_owned_row_scales_bind_as_the_callers_bytes_whatever_their_last_stride(layout, monkeypatch):
+    """A contiguous ``[rows, 1]`` tensor can carry any LAST stride -- torch compares no stride of a dimension of one element -- so
+    the transpose of a ``[1, rows]`` tensor (strides ``(1, rows)``) is a served ``scales`` of the row form: of the shape,
+    contiguous, aligned.  The binding accepts it, and the launch (intercepted on the host: no kernel runs) is handed the
+    caller's own bytes -- four per row, flat, at the caller's address, without a copy: bytes written through the bound view are
+    read back in the caller's tensor, a value the caller stores is read through the bound view, and the call returns the
+    caller's tensor as given."""
+    rows, make = _ROW_SCALE_LAYOUTS[layout]
+    mine = make()
+    assert mine.is_contiguous() and mine.stride(-1) != 1 and mine.data_ptr() % entry.ALIGN_BYTES == 0 and tuple(mine.shape) == (mine.numel(), 1)
+    form = "none-e4m3_row"
+    ops = dict(_host_operands(form, rows, own=False), scales=mine)
+    assert _bind(form, ops) == rows and _check(form, ops, device_cc=(10, 0)) == rows, "the binding accepts the layout"
+    k, launches = _intercepted_entry(monkeypatch, form)
+    pytest.importorskip("cutlass")  # behind the checks a served call builds the launch's row count and stream with the DSL's types
+    _, codes, scales = k(ops["x"], None, ops["weight"], None, scales=mine)
+    assert scales is mine and codes is k.outputs(rows)["codes"], "the caller's tensor comes back as given, beside the entry's codes"
+    assert len(launches) == 1, "a served call launches once"
+    bound = launches[0][6]
+    assert (bound.dtype, tuple(bound.shape), tuple(bound.stride())) == (U8, (kcfg.ROW_SCALE_BYTES * mine.numel(),), (1,)), "four bytes per row, flat"
+    assert bound.data_ptr() == mine.data_ptr() and bound.untyped_storage().data_ptr() == mine.untyped_storage().data_ptr(), "the caller's bytes: no copy"
+    words = torch.arange(1, mine.numel() + 1, dtype=I32) * 0x01020304
+    bound.copy_(words.view(U8))
+    assert torch.equal(mine.view(I32)[:, 0], words), "bytes written through the bound view are the caller's row scales"
+    mine[rows - 1, 0] = 2.5
+    first = kcfg.ROW_SCALE_BYTES * (rows - 1)
+    assert torch.equal(bound[first : first + kcfg.ROW_SCALE_BYTES], torch.tensor([2.5]).view(U8)), "a value the caller stores is read through the bound view"
 
 
 def test_compile_and_outputs_decline_a_bad_row_count():
@@ -1853,6 +1903,99 @@ def test_rows_whose_sum_of_squares_overflows_normalize_to_zeros():
         assert bool(torch.isfinite(twin).all()) and float(twin[OVERFLOW_COLUMN]) != 0.0, f"{form}: the in-domain twin is finite and not zero"
 
 
+def _assert_out_of_rows_whose_total_is_infinite(out, infinite, zeros, label):
+    """``out`` (bf16) of rows whose total is +infinity, so whose reciprocal root is zero: a NaN at exactly the elements whose fp32
+    sum is an infinity (``infinite``), bitwise the signed zero ``zeros`` (int16) at every other element."""
+    out = out.detach().cpu()
+    assert torch.equal(torch.isnan(out.float()), infinite), f"{label}: a NaN at exactly the elements whose sum is an infinity"
+    assert torch.equal(_bits(out)[~infinite], zeros[~infinite]), f"{label}: bitwise the signed zero of v x (1 + w) at every other element"
+
+
+def test_add_overflow_construction_decides_the_rows_on_the_host():
+    """The premise of the add-overflow device cell, on the host.  Every operand of ``add_overflow_operands`` is finite; the fp32
+    sum ``x + residual`` is an infinity at exactly three elements (rows 1 and 3, one of them negative) -- the three whose exact sum
+    is above the largest fp32 value -- and finite at every other one, the twins' included, whose sum has a square above that
+    value; the residual reference stores the infinity at those three and at the second twin's one finite sum that rounds to
+    infinity as bf16.  Then the documented chain in fp32 on the host (one addition, the sum of squares, the reciprocal root, two
+    multiplications, one rounding): the total of each of the four rows is +infinity and its reciprocal root zero, so the value
+    is a NaN at exactly the infinite sums and bitwise the signed zero of ``v x (1 + w)`` at every other element -- the statement
+    the device cell holds the kernel to."""
+    x, res0, w = add_overflow_operands()
+    over, twins = list(ADD_OVERFLOW_ROWS), list(ADD_OVERFLOW_TWIN_ROWS)
+    first, second = ADD_OVERFLOW_COLUMNS
+    largest = torch.finfo(torch.float32).max
+    v = x.float() + res0.float()
+    infinite, zeros = add_overflow_expectation(x, res0, w)
+    assert infinite.nonzero().tolist() == [[1, first], [3, first], [3, second]], "the premise: which fp32 sums are infinite"
+    assert float(v[1, first]) == float("inf") and float(v[3, first]) == float("inf") and float(v[3, second]) == float("-inf")
+    exact = (x.double() + res0.double()).abs()
+    assert bool((exact[infinite] > largest).all()) and bool((exact[~infinite] <= largest).all()), "the overflow is the addition's own"
+    assert bool(torch.isfinite(v[twins]).all()) and bool(
+        (v[twins].double().pow(2).sum(dim=1) > largest).all()
+    ), "the twins: finite sums, a square that overflows"
+    assert float(v[twins[0], first]) == float(torch.finfo(BF16).max) and float(v[twins[1], first]) == (2 - 2.0**-8) * 2.0**127
+    stored = residual_reference(x, res0, True).float()
+    assert torch.isinf(stored).nonzero().tolist() == [[1, first], [3, first], [3, second], [twins[1], first]], "where the stored residual is an infinity"
+    assert torch.equal(torch.signbit(stored)[infinite], torch.signbit(v)[infinite]), "the stored infinity has the sign of the sum"
+    rows = over + twins
+    total = (v[rows] * v[rows]).sum(dim=1, keepdim=True)
+    inv = torch.rsqrt(total / HIDDEN + torch.tensor(EPS, dtype=F32))
+    assert bool((total == float("inf")).all()) and bool((inv == 0).all()), "the total of each of the four rows is +infinity and its reciprocal root zero"
+    y = ((v[rows] * inv) * (1.0 + w.float())).bfloat16()
+    _assert_out_of_rows_whose_total_is_infinite(y, infinite[rows], zeros[rows], "the fp32 chain on the host")
+    assert not bool(infinite[twins].any()) and bool((y[2:].float() == 0).all()), "the twins normalize to zeros"
+
+
+def test_rows_whose_add_overflows_are_rows_with_an_infinite_element():
+    """The documented behaviour of a row of FINITE operands in which an fp32 sum ``x + residual`` overflows (the entry's docstring,
+    the operation page; the forms that add).  The sum is an infinity, so the row is one WITH AN INFINITE ELEMENT, not one whose
+    sum of squares overflows: the updated residual is bitwise ``bf16(x + residual)`` -- the infinity -- the row total is +infinity
+    and its reciprocal root zero, and ``out`` is a NaN at exactly those elements (infinity times zero) and bitwise the signed zero
+    with the sign of ``v x (1 + w)`` at every other element of the row.  The row's codes and scales are out of contract and not
+    asserted.  Two such rows between plain ones (``add_overflow_operands``): one element beside zeros, and a random row with one
+    element of each sign.  The twins are on the other side of the boundary -- every sum finite, a square that overflows -- and
+    normalize to zeros like the rows of the cell above (the signed zero, its codes, zero block scales, the floor scale):
+    ``big + 0``, and ``big + 2^119``, a finite fp32 sum that rounds to +infinity as bf16, so the STORED residual is an infinity
+    and the normalized value the signed zero.  Every OTHER row is byte-identical to the call in which the four rows are zero
+    rows, its row scale included, and that call is inside the references."""
+    dev = _device_or_skip()
+    x, res0, w = add_overflow_operands(dev)
+    rows, over, twins = x.shape[0], list(ADD_OVERFLOW_ROWS), list(ADD_OVERFLOW_TWIN_ROWS)
+    special = over + twins
+    others = [r for r in range(rows) if r not in special]
+    infinite, zeros = add_overflow_expectation(x, res0, w)
+    assert (
+        int(infinite[over].sum()) == 3 and bool(infinite[over].any(dim=1).all()) and not bool(infinite[twins + others].any())
+    ), "the premise: which sums overflow"
+    clean_x, clean_res = x.clone(), res0.clone()
+    clean_x[special], clean_res[special] = 0.0, 0.0
+    want_residual = _bits(residual_reference(x, res0, True))
+    negative = zeros[twins] != 0
+    for form in ("add-bf16-e4m3", "add-bf16-nvfp4", "add-bf16", "add-bf16-e4m3_row"):
+        add, store, bf16, quant = FORMS[form]
+        k = _entry(dev, form)
+        scale = default_scale(quant, dev)
+        got = _snap(k, x, res0, w, scale)
+        clean = _snap(k, clean_x, clean_res, w, scale)
+        assert_reference(form, clean, clean_x, clean_res, w, scale, label=f"{form}: the call without the four rows")
+        stored = got["residual"].cpu()
+        assert torch.equal(_bits(stored), want_residual), f"{form}: the residual is bitwise bf16(x + residual)"
+        assert bool(torch.isinf(stored.float())[infinite].all()), f"{form}: the residual of a sum that overflows is the infinity"
+        _assert_out_of_rows_whose_total_is_infinite(got["out"][special], infinite[special], zeros[special], form)
+        if quant in ("e4m3_static", "e4m3_row"):
+            assert torch.equal(got["codes"].view(U8).cpu()[twins], negative.to(U8) << 7), f"{form}: the twins' codes are the signed zero's"
+        if quant == "e4m3_row":
+            assert bool((got["scales"].view(I32).cpu()[twins] == E4M3_ROW_FLOOR_BITS).all()), f"{form}: the twins' scale is the floor"
+        if quant == "nvfp4":
+            assert bool((scale_bytes_of_rows(got["scales"], rows)[twins] == 0).all()), f"{form}: the twins' block scales are zero"
+            assert torch.equal(unpack_e2m1(got["codes"].cpu())[twins], negative.to(U8) << 3), f"{form}: the twins' codes are the signed zero's"
+        for name in ("out", "codes", "residual") + (("scales",) if quant == "e4m3_row" else ()):
+            if name in got:
+                assert _same(got[name][others], clean[name][others]), f"{form}: {name} of the rows beside a row whose add overflows"
+        if quant == "nvfp4":
+            assert torch.equal(scale_bytes_of_rows(got["scales"], rows)[others], scale_bytes_of_rows(clean["scales"], rows)[others])
+
+
 def _outs(cfg, rows, dev, extra=3):
     """Caller-owned outputs of a form filled with sentinel bytes: ``extra`` rows taller than the call (and one more scale tile) when
     ``extra`` is not zero, exactly the call's shapes otherwise.  The row form's ``scales`` is fp32 ``[rows + extra, 1]``."""
@@ -1956,6 +2099,35 @@ def test_caller_owned_scales_keep_the_owners_bytes_past_the_live_rows():
     assert tuple(owned.shape) == (128, HIDDEN // 16) and torch.equal(scale_bytes_of_rows(owned, 3), after[:3])
     pad = ~scale_bytes_layout_mask(128, 3)
     assert bool((owned.view(U8).cpu().reshape(-1)[pad] == 0).all()), "the entry-owned buffer of 3 rows is zero past its live rows"
+
+
+def test_caller_owned_row_scales_in_a_transposed_layout_get_the_bytes_of_the_plain_layout():
+    """The row form's ``scales`` as the transpose of a ``[1, n]`` tensor (``[n, 1]``, strides ``(1, n)``: contiguous, aligned, a
+    last stride that is not one) is served like the plain ``[n, 1]`` layout: a launch writes the same scale bytes into it -- at
+    the call's row count and into a taller buffer, whose rows past the call keep the caller's bytes -- the tensor comes back as
+    given, and the codes, the bf16 value and the residual do not notice the layout."""
+    dev = _device_or_skip()
+    rows, word = 3, 0xA5A5A5A5 - (1 << 32)
+    x, res0, w = make_operands(rows, HIDDEN, dev, seed=31)
+    for form in ("add-bf16-e4m3_row", "none-e4m3_row"):
+        k = _entry(dev, form)
+        plain = _snap(k, x, res0, w, None, scales=torch.full((rows, 1), word, dtype=I32, device=dev).view(torch.float32))
+        assert _same(plain["scales"], _snap(k, x, res0, w, None)["scales"]), f"{form}: the plain caller-owned layout holds the entry-owned bytes"
+        for tall in (rows, rows + 5):
+            mine = _transposed_row_scales(tall, dev, word)
+            assert mine.is_contiguous() and tuple(mine.stride()) == (1, tall) and mine.data_ptr() % entry.ALIGN_BYTES == 0
+            residual = res0.clone() if k.cfg.ADD else None
+            got = dict(zip(entry.OUTPUT_SLOTS, _launch(k, x, residual, w, None, scales=mine)))
+            torch.cuda.synchronize()
+            assert got["scales"] is mine, f"{form}: the caller's tensor comes back as given"
+            words = mine.view(I32)[:, 0]
+            assert torch.equal(words[:rows], plain["scales"].view(I32)[:, 0]), f"{form}: the scale bytes of the plain layout ({tall} rows tall)"
+            assert bool((words[rows:] == word).all()), f"{form}: rows past the call keep the caller's bytes"
+            for name in ("out", "codes"):
+                if got[name] is not None:
+                    assert _same(got[name], plain[name]), f"{form}: {name} does not depend on the layout of scales"
+            if residual is not None:
+                assert _same(residual, plain["residual"]), f"{form}: the residual does not depend on the layout of scales"
 
 
 @pytest.mark.parametrize("rows", (1, 17, 160, 1024))
