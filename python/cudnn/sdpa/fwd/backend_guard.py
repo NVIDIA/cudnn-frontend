@@ -171,11 +171,10 @@ PAGED_THD_SQ1_WRONG_O_ENGINES = {(10, 0): (10,), (10, 3): (10,), (10, 7): (18, 1
 # by test_sdpa_backend_guard.py::test_paged_thd_decode_engine_guard_is_current on a cc 10.x device.
 PAGED_THD_SQ1_WRONG_O_FIXED_IN: Optional[int] = None
 # Device-specific cutoffs let verified architectures lift the guard independently; unlisted devices use the shared cutoff.
-# Cutoffs use only runtime-version boundaries that distinguish the fixed and unfixed backend builds. cc 10.7: the THD and
-# dense-GQA detectors report engines 10 and 18 right on 9.30.0.26 and wrong on 9.28.1.4, 9.29.0.40 and the 9.30.0.22
-# pre-release development build; 9.30.0 is the first release version.
-# Development build 9.30.0.22 also reports 9.30.0 and still fails; it was not shipped.
-PAGED_THD_SQ1_WRONG_O_FIXED_IN_BY_DEVICE: Dict[Tuple[int, int], int] = {(10, 0): 93100, (10, 3): 93100, (10, 7): 93000}
+# Cutoffs use only runtime-version boundaries that distinguish the fixed and unfixed backend builds. cc 10.7: engines 10
+# and 18 are right on 9.30.0.26 but wrong on the 9.30.0.22 development build, which reports the same 9.30.0, so the guard
+# stays on through 9.30.x and lifts from 9.31.
+PAGED_THD_SQ1_WRONG_O_FIXED_IN_BY_DEVICE: Dict[Tuple[int, int], int] = {(10, 0): 93100, (10, 3): 93100, (10, 7): 93100}
 PAGED_THD_SQ1_WRONG_O_DEVICES = frozenset(PAGED_THD_SQ1_WRONG_O_ENGINES)
 PAGED_THD_SQ1_WRONG_O_HEAD_DIMS = (128,)
 PAGED_DENSE_DECODE_WRONG_O_MIN_GQA = 17
