@@ -75,7 +75,6 @@ def _kernel(
     channel_tiles: cutlass.Int32,
     m_tiles_per_work: cutlass.Constexpr[int],
     first_filter_t: cutlass.Constexpr[int],
-    channel_first: cutlass.Constexpr[bool],
     num_ab_stage: cutlass.Constexpr[int],
     num_acc_stage: cutlass.Constexpr[int],
     num_c_stage: cutlass.Constexpr[int],
@@ -85,13 +84,13 @@ def _kernel(
     acc_dtype: cutlass.Constexpr[Type[Numeric]],
     # Conv geometry consumed by the im2col TMA producer / epilogue:
     # zpq_divisors = output spatial dims (Z, P, Q) used to decompose linear M -> (n,z,p,q), converted to FDDs on the host.
-    # trs = filter spatial dims (T, R, S) used to decompose K-tile index
+    # rs = filter spatial dims (R, S) used to decompose K-tile index
     # lower_pad_dhw / stride_dhw / dilation_dhw = standard conv params
     lower_pad_dhw: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
     stride_dhw: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
     dilation_dhw: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
     zpq_divisors: Tuple[cute.FastDivmodDivisorV2, cute.FastDivmodDivisorV2, cute.FastDivmodDivisorV2],
-    trs: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
+    rs: Tuple[cutlass.Int32, cutlass.Int32],
     # Host-built TMA descriptors, consumed by the device-side
     # prims.cp_async_bulk_tensor_* / prims.prefetch_tensormap calls.
     tma_a_desc: cutlass.GridConstant[cuda.TensorMap],
@@ -290,13 +289,12 @@ def _kernel(
     # Per-CTA unicast (no multicast_mask) prims.cp_async_bulk_tensor loads.
     # Im2col coords are decomposed from the linear M index:
     # m_off_cta -> (n, z, p, q); spatial anchors are then q*str_w-pad_w (etc).
-    # Filter and channel coordinates use loop-carried additions and resets.
-    # C96/K96 visits its three 32-channel tiles at each filter position;
-    # other shapes retain the original filter-first reduction order.
+    # Filter and channel coordinates use loop-carried additions and resets,
+    # advancing channels innermost (C -> S -> R -> T).
     if warp_idx == tma_warp_id:
         ab_stage_idx = 0
         z_divisor, p_divisor, q_divisor = zpq_divisors
-        t_filt, r_filt, s_filt = trs
+        r_filt, s_filt = rs
         pad_d, pad_h, pad_w = lower_pad_dhw
         str_d, str_h, str_w = stride_dhw
         dil_d, dil_h, dil_w = dilation_dhw
@@ -335,7 +333,7 @@ def _kernel(
             c_chunk_idx = 0
             # Initial C96/K96 frames benefit from issuing their three channel
             # loads together.
-            producer_unroll = 3 if channel_first and first_filter_t == 2 else 1
+            producer_unroll = 3 if first_filter_t == 2 else 1
             for k in cutlass.range(0, k_tile_cnt, 1, unroll=producer_unroll):
                 mbar_full = ab_full_mbar_ptr.subview(ab_stage_idx)
                 mbar_empty = ab_empty_mbar_ptr.subview(ab_stage_idx)
@@ -394,20 +392,10 @@ def _kernel(
                     ab_stage_idx = 0
                     ab_empty_phase_bit = ab_empty_phase_bit ^ 1
 
-                # Advance channels first for the C96/K96 path; preserve
-                # the filter-first order for previously supported shapes.
-                if cutlass.const_expr(channel_first):
-                    c_chunk_idx += 1
-                    if c_chunk_idx == channel_tiles:
-                        c_chunk_idx = 0
-                        s_idx += 1
-                        if s_idx == s_filt:
-                            s_idx = 0
-                            r_idx += 1
-                            if r_idx == r_filt:
-                                r_idx = 0
-                                t_idx += 1
-                else:
+                # Advance channels first (C -> S -> R -> T).
+                c_chunk_idx += 1
+                if c_chunk_idx == channel_tiles:
+                    c_chunk_idx = 0
                     s_idx += 1
                     if s_idx == s_filt:
                         s_idx = 0
@@ -415,9 +403,6 @@ def _kernel(
                         if r_idx == r_filt:
                             r_idx = 0
                             t_idx += 1
-                            if t_idx == t_filt:
-                                t_idx = first_filter_t
-                                c_chunk_idx += 1
 
             # Advance to next persistent work-tile (static schedule).
             tile_sched.advance_to_next_work()
@@ -1387,10 +1372,8 @@ class _FpropKernel:
         swizzle_size: int = 1,
         raster_along: str = "m",
         m_tiles_per_work: int = 1,
-        channel_first: bool = False,
     ):
         self._m_tiles_per_work = m_tiles_per_work
-        self._channel_first = channel_first
         self._setup = _PersistentConvSetup(
             acc_dtype=acc_dtype,
             tile_config=tile_config,
@@ -1565,7 +1548,6 @@ class _FpropKernel:
             channel_tiles,
             m_tiles_per_work,
             first_filter_t,
-            self._channel_first,
             p.num_ab_stage,
             p.num_acc_stage,
             p.num_c_stage,
@@ -1577,7 +1559,7 @@ class _FpropKernel:
             stride_dhw,
             dilation_dhw,
             zpq_divisors,
-            (t_filter, r_filter, s_filter),
+            (r_filter, s_filter),
             tma_a_desc,
             tma_b_desc,
             tma_c_desc,
@@ -1750,7 +1732,6 @@ def _compile_cached(
             cutlass.Float32,
             tile_config,
             m_tiles_per_work=m_tiles_per_work,
-            channel_first=c96_output_channels == 96,
         )
         cluster_size = tile_config.cluster_shape_mn[0] * tile_config.cluster_shape_mn[1]
         fake_N = cute.sym_int()
