@@ -26,8 +26,15 @@ torch = pytest.importorskip("torch")
 cudnn = pytest.importorskip("cudnn")
 
 from cudnn.row_quantize.frost import row_quantize_fp8_decode as entry  # noqa: E402
+from cudnn.row_quantize.frost.kernel import row_quantize_fp8_decode_config as kcfg  # noqa: E402  (a width's thread plan, for the operand builders)
 
+#: the width of every cell that does not name one: the widest served width, the only one whose thread plan has three passes
 WIDTH = 17408
+#: the widths the entry serves, ascending -- the suite's own statement of the list: the cells hold the entry's list to it
+SERVED_WIDTHS = (5120, 10240, WIDTH)
+#: the served widths besides ``WIDTH``: a one-pass plan of 20 warps (behind the barrier the lanes 20 .. 31 of a warp load no
+#: slot) and a two-pass plan
+OTHER_WIDTHS = SERVED_WIDTHS[:-1]
 VEC = 8
 BF16, U8, I16, E4M3, FP32, FP64 = torch.bfloat16, torch.uint8, torch.int16, torch.float8_e4m3fn, torch.float32, torch.float64
 E4M3_MAX = 448.0
@@ -122,12 +129,28 @@ def assert_reference(codes, scales, x, label=""):
 # ---------------------------------------------------------------------------------------------------------------------------
 # operands (built on the host: one seed gives one set of tensors on every GPU)
 # ---------------------------------------------------------------------------------------------------------------------------
+def pass_starts(width):
+    """The first column of every pass behind the first of ``width``'s thread plan, increasing: none for a row of one pass."""
+    cfg = kcfg.validate_cfg(kcfg.Cfg(WIDTH=width, PDL=False, PDL_RELEASE=False))
+    return [p * cfg.THREADS * VEC for p in range(1, cfg.PASSES)]
+
+
+def boundary_columns(width):
+    """``(b - 1, b)``: the columns on both sides of the row's LAST pass boundary -- the last column of the last full pass and the
+    first column of the pass that follows.  A row of one pass has no such boundary; there the pair is the row's middle (the last
+    lane of one warp and the first lane of the next)."""
+    starts = pass_starts(width)
+    b = starts[-1] if starts else width // 2
+    return b - 1, b
+
+
 def make_operands(rows, device="cpu", seed=0, kind="random", width=WIDTH):
     """``x`` bf16 ``[rows, width]``, finite, from a CPU generator and moved to ``device``.  ``random``: normal values under a
     per-row magnitude spread over twenty octaves and a per-vector magnitude spread over eight.  ``structured``: the same draw
     with, cycling over the rows, a zero row, a row of negative zeros, a row below the floor's knee, a row whose ONE dominant
-    element sits in the last column, in the first column, in the last vector of the second pass and in the first vector of the
-    third, a row of two values of opposite sign, and a row whose maximum is held by many elements of both signs."""
+    element sits in the last column, in the first column and on either side of the row's last pass boundary
+    (:func:`boundary_columns`: at the default width the last vector of the second pass and the first vector of the third), a row
+    of two values of opposite sign, and a row whose maximum is held by many elements of both signs."""
     gen = torch.Generator(device="cpu").manual_seed(seed)
     base = torch.randn(rows, width // VEC, VEC, generator=gen)
     row_mag = torch.exp2(torch.empty(rows, 1, 1).uniform_(-12.0, 8.0, generator=gen))
@@ -143,7 +166,7 @@ def make_operands(rows, device="cpu", seed=0, kind="random", width=WIDTH):
             elif shape == 2:
                 x[row] = (x[row].float() * 2.0**-30).to(BF16)  # far below the knee: the floor scale
             elif shape in (3, 4, 5, 6):
-                column = (width - 1, 0, 2 * 1024 * VEC - 1, 2 * 1024 * VEC)[shape - 3]
+                column = (width - 1, 0, *boundary_columns(width))[shape - 3]
                 x[row] = (x[row].float() * 2.0**-9).to(BF16)
                 x[row, column] = -700.0 if row % 2 else 300.0
             elif shape == 7:

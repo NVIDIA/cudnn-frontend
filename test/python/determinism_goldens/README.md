@@ -3022,7 +3022,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `norm/frost/test_add_norm_quant_decode_determinism.py` | `AddNormQuantDecode` (the add + RMSNorm + quantize decode step, hidden 5120, rows 1 .. 1024) | the updated BF16 residual, BF16 output `out`, FP8 E4M3 or packed E2M1 `codes`, the NVFP4 E4M3 block `scales` | — (inference-only step kernel; no backward) |
 | `attention_prepare/frost/test_attention_prepare_decode_determinism.py` | `AttentionPrepareDecode` (the attention preparation decode step, 24 query and 4 key/value heads of width 256, tokens 1 .. 1024) | BF16 `q_out` and `gate_out`, the K and V rows of the paged cache | — (inference-only step kernel; no backward) |
 | `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, width 5120, rows 1 .. 1024) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
-| `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py` | `RowQuantizeFp8Decode` (the FP8 row quantization decode step, width 17408, rows 1 .. 1024) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
+| `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py` | `RowQuantizeFp8Decode` (the FP8 row quantization decode step, width 5120, 10240 or 17408, rows 1 .. 1024) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
 | `row_argmax/frost/test_row_argmax_decode_determinism.py` | `RowArgmaxDecode` (the row argmax decode step, width 65536, rows 1 .. 1024, without a table or through an int32 / int64 id table) | the INT32 or INT64 result vector `out` (the entry's only result) | — (inference-only step kernel; no backward) |
 | `test_gdn_decode_fused.py` / `test_gdn_verify_fused.py` (the `rank_geometry` cells) | `GdnDecodeFused`, `GdnVerifyFused` (the fused GDN decode / MTP-verify step kernels, per-rank `Geometry`) | FP8 output, BF16 output, SSM state slots, conv-state pool, reader tickets | — (inference-only step kernels; no backward) |
 | `test_custom_reduction_determinism.py` | `pygraph.custom_reduction`: finite Torch-rule argmax/argmin and direct ADD body | INT32 index projection for FP16/BF16/FP32 values; FP32 sum output | — (no custom-reduction backward entry point) |
@@ -7089,10 +7089,14 @@ command above: 259 passed, 246 skipped.
 ### FP8 row quantization decode step: replay, batch invariance, locality and goldens
 
 `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py` pins `cudnn.RowQuantizeFp8Decode` (the dynamic FP8 quantization of
-bf16 rows in one launch, each row under its own scale: bf16 `x` `[rows, 17408]`; E4M3 `codes`, one fp32 scale per row; rows
-1 .. 1024).  Forward only: the entry is an inference step with no backward entry point, no gradient and no state, so there is no
-backward case.  Every comparison is raw bytes over both buffers a launch writes.  The entry has ONE kernel body; its three launch
-arms write the same bytes and are compared where a case says so.
+bf16 rows in one launch, each row under its own scale: bf16 `x` `[rows, width]` with `width` 5120, 10240 or 17408; E4M3 `codes`,
+one fp32 scale per row; rows 1 .. 1024).  Forward only: the entry is an inference step with no backward entry point, no gradient and
+no state, so there is no backward case.  Every comparison is raw bytes over both buffers a launch writes.  The entry has ONE kernel
+body; its three launch arms write the same bytes and are compared where a case says so.
+
+Widths: each served width has its own thread plan -- one pass of a 640-thread block at 5120, two passes of a 1024-thread block at
+10240, three at 17408.  The cases whose schedule or columns follow the plan run at every served width (ids `w5120`, `w10240`,
+`w17408`); the cases that only permute the rows of one width run at 17408, the widest.
 
 What is held fixed: a row's bytes are a function of its values -- the one reduction, the row maximum of magnitudes, never leaves the
 row's thread block and is exact in any order, and every step behind it is exactly specified -- so no split, pick or knob selects
@@ -7104,36 +7108,49 @@ fp32 rounding spelled) and gates the goldens.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
-| `test_replay` | L0 | rows 1 / 17 / 297 / 1024; eight executions into fresh buffers under side-stream contention; then the reference | 4 |
+| `test_replay` | L0 | width 17408: rows 1 / 17 / 297 / 1024; widths 5120 and 10240: rows 1 / 1024; eight executions into fresh buffers under side-stream contention; then the reference | 8 |
 | `test_replay_on_a_fresh_entry_and_fresh_operands` | L0 | two entries, two identical 24-row operand sets built afresh | 1 |
 | `test_launch_on_a_side_stream_writes_the_same_bytes` | L0 | launch arm (plain, wait, release + wait); 17 rows under a side stream (ordered after the operands' producer stream) vs the current stream | 3 |
-| `test_batch_invariance` | L0 | one 1024-row operand set: the 1024-row call replayed three times and checked against the reference; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 64 / 129 / 160 rows and the rows around the part's first two scheduling-wave edges (one and two times its SM count) as one call, vs the reversed batch | 1 |
+| `test_batch_invariance` | L0 | served width; one 1024-row operand set: the 1024-row call replayed three times and checked against the reference; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 64 / 129 / 160 rows and the rows around the part's first scheduling-wave edges (one and two times its SM count; at width 5120, where three thread blocks can share an SM by threads, also three times) as one call, vs the reversed batch | 3 |
 | `test_insertion_removal_and_reordering` | L0 | a 40-row call, then a row inserted at position 5, rows 3 / 11 / 39 removed, a permutation: every row keeps its bytes, the inserted row writes its alone bytes | 1 |
 | `test_duplicated_row_and_neighbour_isolation` | L0 | a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 299 among 600 redrawn neighbours; the row between two rows of the largest finite magnitude | 1 |
 | `test_inputs_are_unmodified` | L0 | launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (18 launches): `x` holds its bytes | 1 |
-| `test_one_element_moves_only_its_own_row` | L0 | one element changed (the first and the last column of each of the kernel's three passes; the first, a middle and the last row: 18 elements, two changes each): below the row maximum its own code byte moves and no other byte of the call; as the new row maximum its row's scale and codes move and no byte of another row | 1 |
-| `test_the_row_ceiling_call` | L0 | eight executions at 1024 rows; rows 0 / 511 / 512 / 1023 and the rows on both sides of every scheduling-wave edge below 1024 (every multiple of the part's SM count: an edge whether one thread block occupies an SM or two share it) alone vs inside; the number of rows compared is reported in the run's `measured` section, not asserted | 1 |
-| `test_row_ceiling_is_the_typed_decline` | L0 | 1025 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 1 |
-| `test_golden` | L0 | two cases: three executions, the reference, the wait and the release + wait arms on the same operands, the saved hashes of the codes and the scales | 2 |
+| `test_locality_columns_of_every_served_width` | L0 | on the host: the columns the next case changes, as literals per served width, and the entry's served list | 1 |
+| `test_one_element_moves_only_its_own_row` | L0 | served width; one element changed (the row's first and last column and both sides of every pass boundary of the width's plan -- of the row's middle at width 5120, whose plan has one pass; the first, a middle and the last row: 18 elements at width 17408, 12 at the others, two changes each): below the row maximum its own code byte moves and no other byte of the call; as the new row maximum its row's scale and codes move and no byte of another row | 3 |
+| `test_the_row_ceiling_call` | L0 | served width; eight executions at 1024 rows; rows 0 / 511 / 512 / 1023 and the rows on both sides of every scheduling-wave edge below 1024 (every multiple of the part's SM count: an edge whether one thread block occupies an SM or several share it) alone vs inside; the number of rows compared is reported in the run's `measured` section, not asserted | 3 |
+| `test_row_ceiling_is_the_typed_decline` | L0 | served width; 1025 rows is a `NotImplementedError`, zero rows and an `x` of another served width a `ValueError`; never a launch (sentinel-filled outputs keep their bytes), never another provider | 3 |
+| `test_golden` | L0 | served width x two cases: three executions, the reference, the wait and the release + wait arms on the same operands, the saved hashes of the codes and the scales | 6 |
 
-Collected: 17 cases, all on a device.  Replay executions: `test_replay` 4 x 8 = 32; `test_batch_invariance` 3 of the 1024-row call and
-1,024 of a row alone; `test_the_row_ceiling_call` 8; `test_golden` 2 x 3.
+Collected: 34 cases, 33 on a device and one on the host.  Replay executions: `test_replay` 8 x 8 = 64; `test_batch_invariance`, per
+width, 3 of the 1024-row call and 1,024 of a row alone; `test_the_row_ceiling_call` 8 per width; `test_golden` 6 x 3.
 
-Golden sets: `row-quantize-fp8-decode-w17408-<case>`, two files in `c84dd9abaee769b4/`, the first goldens of this API --
-`random-rows1` (one random row) and `structured-rows8` (a zero row, a row of negative zeros, a row under the floor scale, rows whose
-one dominant element sits in the last column, in the first column, in the last vector of the kernel's second pass and in the first
-vector of its third, and a row of two values of opposite sign).  The launch arms write the default's bytes inside `test_golden` and,
+Golden sets: `row-quantize-fp8-decode-w<width>-<case>`, the first goldens of this API -- `random-rows1` (one random row) and
+`structured-rows8` (a zero row, a row of negative zeros, a row under the floor scale, rows whose one dominant element sits in the
+last column, in the first column and on both sides of the row's last pass boundary -- at width 17408 the last vector of the
+kernel's second pass and the first vector of its third; at width 5120, whose plan has one pass, the two middle columns of the row --
+and a row of two values of opposite sign).  Six files in `c84dd9abaee769b4/`, two per served width; the four of widths 5120 and
+10240 were recorded after the two of width 17408, on the same runtime (the records below).  The launch arms write the default's
+bytes inside `test_golden` and,
 on more shapes, in `test_row_quantize_fp8_decode.py` (`test_bit_neutral_arms_write_the_default_bytes`; behind a predecessor that
 released its dependents before it wrote the operand, `test_wait_holds_every_read_behind_a_predecessor_that_released_early`), so the
 one set holds for every arm.  Every step of the rounding chain is exactly specified; the hashes are still a record of this runtime
 (the runtime is part of a golden's key).  A new set is owed with a stated reason when the rounding chain changes.
 
-GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have not been run on a device: the entry admits
-compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the two golden
+GPU coverage: cc 10.0 at every served width (replay, batch invariance, locality and goldens).  The kernel's rendering at every
+served width is also held by the functional module's host case on the `sm_100a`, `sm_103a` and `sm_107a` targets (the block's
+thread count, one thread-block barrier with the one shared-memory store in front of it and the one load behind it, at width 5120
+the identity of a maximum for the lanes that load no word, the scale's two correctly rounded divisions, the dependent-launch
+positions).
+cc 10.3 and cc 10.7 have not been run on a device: the entry admits
+compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the golden
 cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
 pytest run per command on one visible device, from `test/python`; `<suite>` = `row_quantize/frost/test_row_quantize_fp8_decode_determinism.py`,
 `<module>` = `row_quantize/frost/test_row_quantize_fp8_decode.py`.  The device is a shared development part: these are correctness runs,
 and no timing was taken.
+
+Two records follow.  The first is of width 17408, the one served width when it ran: the suite then held 17 cases and the
+functional module 140, all at that width (the cases that now run at every served width ran at that one, without a width in their
+id).  The second is of the three served widths.
 
 cc 10.0 record (2026-11-22 UTC): a cc 10.0 part with 148 SMs (the device reports the name `NVIDIA Graphics Device`; x86 host, Python
 3.10) with torch 2.13.0+cu130, CUDA 13.0, driver API 13010, cuDNN 92700, nvidia-cutlass-dsl 4.8.0 (compiling with CUDA 13.4), tvm-ffi
@@ -7172,6 +7189,47 @@ the bytes are equal); the functional module with the symbol-prefix test -> 143 p
 `sm_107a` rendering case: that flavour does not assemble the target, which is the entry's own typed decline on cc 10.7); the two
 dependent-launch cases compared as under CUDA 13.4 (8 of 8 launches equal; the release read in 4 of 4 eager launches and 4 of 4
 replays, each behind its control).
+
+cc 10.0 record of the three served widths: the same part and the same runtime as in the first record (the `runtime` block is
+unchanged, so the six files share one key).  The four files of widths 5120 and 10240 were recorded into a new directory
+(`CUDNN_DETERMINISM_RECORD=<new directory> pytest <suite> -m L0 -q -ra` -> 34 passed) after the functional module's device cases and
+the suite's replay, batch-invariance and locality cases had passed at every served width on the same part.  That recording also
+wrote the two files of width 17408, byte-identical to the committed ones; the four new files were copied unchanged, and in all six
+files the sha256 of the operand and of the independent reference's codes and scales, computed on the host, are the hashes the files
+hold.  Strict check from a clean tree that holds the six files, the four modules of `row_quantize/frost` in one process with the
+suite's memory gate armed: `CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1 pytest row_quantize/frost
+-m L0 -q -ra -n 0` -> 387 passed, 2 skipped.  Of these the suite: 34 passed, 0 skipped: `test_replay` 8,
+`test_replay_on_a_fresh_entry_and_fresh_operands` 1, `test_launch_on_a_side_stream_writes_the_same_bytes` 3, `test_batch_invariance`
+3, `test_insertion_removal_and_reordering` 1, `test_duplicated_row_and_neighbour_isolation` 1, `test_inputs_are_unmodified` 1,
+`test_locality_columns_of_every_served_width` 1, `test_one_element_moves_only_its_own_row` 3, `test_the_row_ceiling_call` 3
+(measured, at each served width: 22 rows compared alone against the 1024-row call: rows 0, 511, 512, 1023 and both sides of every
+multiple of 148 SMs), `test_row_ceiling_is_the_typed_decline` 3, `test_golden` 6.  The functional module: 190 passed and 1 skipped
+(the two-device case, not covered on one visible device, as in the first record).  The two modules of the FP4 row quantization
+decode step in the same directory: 163 passed and 1 skipped (that entry's two-device case).  The 52 cases of the suite and the
+functional module whose id names width 5120 or 10240 passed.  The module's launch-facts case compared the profiler's record of a
+launch with the entry's facts in 11 of 11 cells: the nine of width 17408 and one launch of the release + wait arm at each of the
+other widths (block `(640, 1, 1)` and 80 B of shared memory at width 5120; block `(1024, 1, 1)` and 128 B at width 10240).  The
+reference cases found no differing byte: every code and every scale bit of the random and structured rows at 1, 8 and 1024 rows of
+widths 5120 and 10240 and at 1 .. 1024 rows of width 17408, and the scale and the codes of all 32,640 finite bf16 magnitudes as a
+row maximum at each served width.  (The sweep over the finite magnitudes has since moved to L1 at widths 5120 and 10240: `-m L0`
+keeps it at width 17408 and holds, at the two other widths, rows whose only maximum sits in each of the 20 warps and on both
+sides of the pass boundary -- at the floor's knee, one magnitude above it and under scale 1.  The command above selects as many
+cases as before.)  The two dependent-launch cases compared as in the first record (8 of 8 launches equal; the
+release read in 4 of 4 eager launches and 4 of 4 replays, each behind its control).  Those two cases, the overlap case
+(`test_release_overlaps_a_dependent_without_changing_bytes`) and the side-stream case run at width 17408 only: at widths 5120 and
+10240 the launch arms are compared on an idle stream (`test_bit_neutral_arms_write_the_default_bytes` at 1 and 1024 rows, and inside
+`test_golden`) and in the kernel's rendering (the dependent-launch positions), and no case puts a live predecessor or dependent on
+the stream at those widths -- a coverage gap, not a pass.  The case for rows with a NaN or an infinity runs at width 17408 only.
+
+CUDA 12.9 compiler flavour at the three served widths, on the same part and runtime and bound as in the first record: the strict
+check of the suite -> 34 passed, 0 skipped against the SAME six files (`test_golden` 6 of 6; the row ceiling call compared 22 rows
+alone at each served width); the functional module, its rendering case in a pytest run of its own -> 189 passed, 2 skipped (the
+two-device case, and the `sm_107a` rendering case: that flavour does not assemble the target, which is the entry's own typed decline
+on cc 10.7; the `sm_100a` and `sm_103a` renderings passed at every served width); the 52 cases whose id names width 5120 or 10240
+passed; the launch-facts case compared 11 of 11 cells and the two dependent-launch cases compared as under CUDA 13.4 (8 of 8
+launches equal; the release read in 4 of 4 eager launches and 4 of 4 replays, each behind its control).
+
+Not run on a device at any served width: a cc 10.3 or a cc 10.7 part, and the two-device case (one device was visible).
 
 ### Row argmax decode step: replay, batch invariance, locality and goldens
 
