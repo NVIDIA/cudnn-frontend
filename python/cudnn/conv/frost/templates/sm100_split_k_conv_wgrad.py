@@ -68,8 +68,7 @@ from cudnn.gemm.frost.kernel_templates.split_k_reduction_epilogue_fusion import 
 
 from ..tile_config import ConvTileConfig
 from .epilogue import get_epilogue_op
-from .sm100_common import _EpiDatapath, _c_smem_swizzle, _mma_kind_for_dtype, _to_tensor_map_swizzle
-from .sm100_conv_wgrad import (
+from .sm100_common import (
     DEFAULT_CONFIG,
     OperandLayout,
     _ALLOCATOR_WARP_ID,
@@ -77,6 +76,7 @@ from .sm100_conv_wgrad import (
     _EPI_REG_COUNT,
     _EPI_SYNC_BAR_ID,
     _EPI_THREADS,
+    _EpiDatapath,
     _MAX_AB_STAGES,
     _MAX_SWIZZLE_BYTES,
     _MBAR_WAIT_TIMEOUT,
@@ -103,10 +103,13 @@ from .sm100_conv_wgrad import (
     _TMEM_COLS,
     _TMA_WARP_ID,
     _WARP_SIZE,
+    _c_smem_swizzle,
+    _mma_kind_for_dtype,
     _select_ab_stages,
-    _select_wgrad_epi_datapath,
-    check_config,
+    _select_wide_epi_datapath as _select_wgrad_epi_datapath,
+    _to_tensor_map_swizzle,
 )
+from .sm100_conv_wgrad import check_config
 from cudnn.frost.pdl import graph_pdl_default
 
 # The engine enforces 16-byte channel alignment on X and dW, so C is always a

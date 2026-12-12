@@ -4,10 +4,6 @@
 """Public graph coverage; dgrad and higher derivatives are unsupported."""
 
 import builtins
-import os
-from pathlib import Path
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
@@ -24,17 +20,19 @@ from cudnn.engines.heuristics import BACKEND, rank
 from cudnn.engines.manifest import engine_for_id, engines_for, family_for, resolve_analyzer, resolve_heuristics
 from cudnn.frost import buffers
 
-from utils import make_input, requires_dense_cutedsl
+from epilogue_cases import EPILOGUE_CASES
+from utils import (
+    DTYPES,
+    FE_DTYPES,
+    dump_compiled_ptx,
+    make_fake_variant_pack,
+    make_input,
+    requires_dense_cutedsl,
+    requires_frost_conv_sm as requires_wgrad_gpu,
+)
 from warm_stress import StressCase, assert_release_dependence, assert_warm_stress, stress_validation
 
 pytestmark = pytest.mark.L0
-requires_wgrad_gpu = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)), reason="requires SM100 or SM103"
-)
-
-
-DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float8_e4m3fn, torch.float8_e5m2)
-FE_DTYPES = dict(zip(DTYPES, (cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2)))
 
 
 def declaration(
@@ -392,22 +390,7 @@ def test_frost_wgrad_binding_rejection(monkeypatch, role, field):
     calls = []
     monkeypatch.setattr(engine, "current_device", lambda: 0)
     plan = engine._WgradPlan(lambda *a: calls.append(a), analysis, 0)
-    operands = []
-    for i, tensor in enumerate(tensors):
-        stride = tuple(tensor.stride)
-        v = SimpleNamespace(shape=tuple(tensor.dim), stride=lambda stride=stride: stride, dtype="bfloat16", data_ptr=lambda: 16, permute=lambda *a: None)
-        if i == role:
-            if field == "shape":
-                v.shape = (1,)
-            elif field == "stride":
-                v.stride = lambda: (1,) * 5
-            elif field == "dtype":
-                v.dtype = "float16"
-            elif field == "alignment":
-                v.data_ptr = lambda: 17
-        operands.append(v)
-    indices = {t.uid: i for i, t in enumerate(tensors)}
-    pack = SimpleNamespace(index_of=lambda uid: indices[uid], operands=lambda i: operands)
+    pack, operands, indices = make_fake_variant_pack(tensors, bad_role=role, bad_field=field)
     with pytest.raises(ValueError):
         plan.execute(graph, pack, ExecutionContext(stream=None if field == "stream" else 0))
     assert not calls
@@ -456,14 +439,7 @@ def test_frost_wgrad_binding_rejection(monkeypatch, role, field):
 @requires_wgrad_gpu
 @pytest.mark.host_only(100)
 def test_frost_wgrad_release_rendering(tmp_path):
-    # Compile in a fresh process so the dump options precede the DSL import.
-    source = "import cudnn\n" f"assert cudnn.__file__ == {cudnn.__file__!r}\n" "from cudnn.conv.frost.templates.sm100_conv_wgrad import compile\n" "compile()\n"
-    env = dict(os.environ, CUTE_DSL_KEEP="ptx,cubin", CUTE_DSL_DUMP_DIR=str(tmp_path), CUTE_DSL_CACHE_DIR=str(tmp_path / "cache"))
-    result = subprocess.run([sys.executable, "-c", source], env=env, capture_output=True, text=True, timeout=120)
-    assert result.returncode == 0, result.stdout + result.stderr
-    renders = list(Path(tmp_path).glob("*.ptx"))
-    assert len(renders) == 1
-    ptx = renders[0].read_text()
+    ptx = dump_compiled_ptx(tmp_path, "cudnn.conv.frost.templates.sm100_conv_wgrad")
     assert_release_dependence(ptx, sites=1, words=64)
     assert "setmaxnreg.dec.sync.aligned.u32" in ptx
     assert "setmaxnreg.inc.sync.aligned.u32" in ptx
@@ -473,18 +449,7 @@ def test_frost_wgrad_release_rendering(tmp_path):
 
     split_dir = tmp_path / "split_k"
     split_dir.mkdir()
-    split_source = (
-        "import cudnn\n"
-        f"assert cudnn.__file__ == {cudnn.__file__!r}\n"
-        "from cudnn.conv.frost.templates.sm100_split_k_conv_wgrad import compile\n"
-        "compile(split_k_slices=2)\n"
-    )
-    split_env = dict(os.environ, CUTE_DSL_KEEP="ptx,cubin", CUTE_DSL_DUMP_DIR=str(split_dir), CUTE_DSL_CACHE_DIR=str(split_dir / "cache"))
-    split_result = subprocess.run([sys.executable, "-c", split_source], env=split_env, capture_output=True, text=True, timeout=120)
-    assert split_result.returncode == 0, split_result.stdout + split_result.stderr
-    split_renders = list(Path(split_dir).glob("*.ptx"))
-    assert len(split_renders) == 1
-    split_ptx = split_renders[0].read_text()
+    split_ptx = dump_compiled_ptx(split_dir, "cudnn.conv.frost.templates.sm100_split_k_conv_wgrad", "compile(split_k_slices=2)")
     assert_release_dependence(split_ptx, sites=1, words=32)
     assert "cudnn_kernel__kernel_" in split_ptx
     assert "cudnn_kernel__splitk_reduce_kernel_" in split_ptx
@@ -602,9 +567,6 @@ def test_frost_wgrad_geometry(monkeypatch, geometry):
     g.execute(pack, ws)
     ref_args = {key: value for key, value in geometry.items() if key != "post_padding"}
     torch.testing.assert_close(dw, reference(x, dy, dw.shape, **ref_args), atol=0, rtol=0)
-
-
-from epilogue_cases import EPILOGUE_CASES
 
 
 @requires_dense_cutedsl

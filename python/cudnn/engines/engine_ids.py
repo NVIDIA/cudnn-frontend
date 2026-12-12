@@ -46,6 +46,7 @@ MAMBA2_ID_BASE = PYTHON_ENGINE_ID_BASE + 900  # 20_900..20_999
 FROST_NORM_FWD_ID_BASE = PYTHON_ENGINE_ID_BASE + 1000  # 21_000..21_099
 FROST_NORM_BWD_ID_BASE = PYTHON_ENGINE_ID_BASE + 1100  # 21_100..21_199
 FROST_CONV_WGRAD_ID_BASE = PYTHON_ENGINE_ID_BASE + 1200  # 21_200..21_299
+FROST_CONV_DGRAD_ID_BASE = PYTHON_ENGINE_ID_BASE + 1300  # 21_300..21_399
 
 # The delegating entry: the backend picks among candidates it holds but does not
 # expose as plans (heur_mode.OPENSOURCE). It has no C++ plan index and no

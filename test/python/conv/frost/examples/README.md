@@ -93,3 +93,20 @@ Because it uses the kernel rather than the graph, it needs no
 FROST CuTe DSL gate, both checked before the kernel module is imported. The
 first run JIT-compiles four artifacts, so expect a few minutes; later runs load
 them from the compiled cache.
+
+# Convolution data gradient
+
+[`05_conv_dgrad.py`](05_conv_dgrad.py) runs the FROST unit-stride 3D
+data-gradient engine (`frost_conv_dgrad`) through `cudnn.pygraph`, both
+without an epilogue (`conv_dgrad` alone) and with fused binary
+activation-backward epilogues (`relu_backward`, `swish_backward`, and
+`gelu_backward` consuming a saved pre-activation tensor `U`). Each variant is
+checked elementwise against `torch.nn.grad.conv3d_input` composed with the exact
+activation derivative evaluated in FP64.
+
+```bash
+python test/python/conv/frost/examples/05_conv_dgrad.py
+```
+
+It runs BF16 and FP32 operands on SM100/SM103 with the dense FROST CuTe DSL
+gate.
