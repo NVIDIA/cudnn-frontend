@@ -106,6 +106,12 @@ def grouped_gemm_dglu_bf16_reference(
     act_func: str,
     linear_offset: float,
     generate_dbias: bool,
+    situ_beta1: float = 4.0,
+    situ_beta2: float = 25.0,
+    round_dgrad_to_input_dtype: bool = False,
+    geglu_alpha: float = 1.702,
+    glu_clamp_min: float = -7.0,
+    glu_clamp_max: float = 7.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Return D, dprob, and optional dbias matching the reference oracle."""
     a = problem["a"].float().squeeze(-1)
@@ -121,12 +127,12 @@ def grouped_gemm_dglu_bf16_reference(
     c_scaled = torch.empty_like(c, dtype=torch.float32)
     begin = 0
     for expert, end in enumerate(offsets):
-        ref[begin:end, :, 0] = torch.matmul(
-            a[begin:end] * alpha[expert],
-            (b_storage[expert] * alpha[expert]).t(),
-        )
+        ref[begin:end, :, 0] = (a[begin:end].double() @ b_storage[expert].double().t()).float() * alpha[expert].square()
         c_scaled[begin:end, :, 0] = c[begin:end, :, 0] * beta[expert]
         begin = end
+
+    if round_dgrad_to_input_dtype:
+        ref = ref.bfloat16().float()
 
     gate_columns, input_columns, compact_columns = _interleaved_indices(n, c.device)
     gate_unclipped = c_scaled.index_select(1, gate_columns)
@@ -141,19 +147,28 @@ def grouped_gemm_dglu_bf16_reference(
         d_gate = ref * prob * input_value * sigmoid * (1.0 + gate * (1.0 - sigmoid))
         d_input = ref * prob * swish
     elif act_func == "dgeglu":
-        gate = torch.clamp(gate_unclipped, max=7.0)
-        input_value = torch.clamp(input_unclipped, min=-7.0, max=7.0)
-        sigmoid = torch.sigmoid(1.702 * gate)
+        gate = torch.clamp(gate_unclipped, max=glu_clamp_max)
+        input_value = torch.clamp(input_unclipped, min=glu_clamp_min, max=glu_clamp_max)
+        sigmoid = torch.sigmoid(geglu_alpha * gate)
         swish = gate * sigmoid
         dprob_terms = swish * (input_value + linear_offset) * ref
-        d_gate = ref * sigmoid * (1.0 + 1.702 * gate * (1.0 - sigmoid)) * (input_value + linear_offset) * prob
+        d_gate = ref * sigmoid * (1.0 + geglu_alpha * gate * (1.0 - sigmoid)) * (input_value + linear_offset) * prob
         d_input = ref * gate * sigmoid * prob
 
-        # Clamp's derivative is an inclusive0/1 mask, not the input value.
-        gate_filter = (gate_unclipped <= 7.0).float()
-        input_filter = ((input_unclipped >= -7.0) & (input_unclipped <= 7.0)).float()
+        # Clamp's derivative is an inclusive 0/1 mask.
+        gate_filter = (gate_unclipped <= glu_clamp_max).float()
+        input_filter = ((input_unclipped >= glu_clamp_min) & (input_unclipped <= glu_clamp_max)).float()
         d_gate = d_gate * gate_filter
         d_input = d_input * input_filter
+    elif act_func == "dsituglu":
+        # Differentiate the primal with Torch, independently of the packed
+        # sigmoid identity used by the beta1=4 specialization.
+        with torch.enable_grad():
+            gate = gate_unclipped.detach().requires_grad_()
+            up = input_unclipped.detach().requires_grad_()
+            primal = (situ_beta1 * torch.tanh(gate / situ_beta1) * torch.sigmoid(gate)) * (situ_beta2 * torch.tanh(up / situ_beta2))
+            d_gate, d_input = torch.autograd.grad(primal, (gate, up), ref * prob)
+        dprob_terms = ref * primal.detach()
     else:
         raise ValueError(f"unsupported activation {act_func}")
 

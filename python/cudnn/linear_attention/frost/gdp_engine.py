@@ -3,10 +3,13 @@
 
 """FROST GDP engine: GDP / GDP_BWD nodes on the ``num_householder`` sub-token expansion (gate on sub-token 0, readout on
 sub-token ``n - 1``).  ``gdn_engine.py`` builds the plans on the shared GDN kernels, routing the d_v = 64 backward (n > 1) to
-the token-domain fork ``kernel/gdp_bprop_v64_f16.py``; the bprop summary reads compact q / dO at every d_v."""
+the token-domain fork ``kernel/gdp_bprop_v64_f16.py``; the bprop summary reads compact q / dO at every d_v.
+``GdpStepFrostEngine`` serves the ``call_invariant`` forward, whose rows do not depend on the call around a token, and
+its slot form (the ``open_chunk`` and ``positions`` operands)."""
 
 from __future__ import annotations
 
+import cudnn
 from cudnn import behavior_note
 from cudnn.engines.base import BaseEngine, CompiledPlan
 
@@ -14,6 +17,8 @@ from ..graph_analyzer import analyze
 from .engine import FrostLaPlan, frost_la_gate, summary_support_gates
 from .gdn_engine import build_gdn, build_gdn_summary, gdn_support_gates
 from .kernel.gdp_bprop_v64_config import MAX_EXPAND_NUM
+
+STEP_D_QK, STEP_D_V, STEP_NUM_HOUSEHOLDER = 128, 64, 3
 
 
 class GdpFrostEngine(BaseEngine):
@@ -25,6 +30,10 @@ class GdpFrostEngine(BaseEngine):
     def check_support(self, graph) -> None:
         facts = graph._facts_for(analyze)
         frost_la_gate("GdpFrostEngine", facts, "GDP")
+        if facts.call_invariant:
+            raise NotImplementedError("GdpFrostEngine: call_invariant is served by gdp_step_frost, not by this engine")
+        if facts.has_open_chunk:
+            raise NotImplementedError("GdpFrostEngine: open_chunk is served by gdp_step_frost under call_invariant, not by this engine")
         if facts.d_qk not in (64, 128):
             raise NotImplementedError(f"GdpFrostEngine: q/k head dim must be 64 or 128, got {facts.d_qk}")
         if facts.d_v not in (64, 128):
@@ -35,6 +44,48 @@ class GdpFrostEngine(BaseEngine):
                 f"<= {MAX_EXPAND_NUM[facts.d_qk]} at q/k head dim {facts.d_qk}, got {facts.num_householder}"
             )
         gdn_support_gates("GdpFrostEngine", facts)
+
+    def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
+        return FrostLaPlan(build_gdn(graph))
+
+
+def step_support_gates(engine: str, facts) -> None:
+    """The graphs whose forward has call-invariant rows: everything else is declined by name."""
+    if not facts.call_invariant:
+        raise NotImplementedError(f"{engine}: serves call_invariant=True only (gdp_frost serves the graph without it)")
+    if facts.is_bwd:
+        raise NotImplementedError(f"{engine}: forward only; call_invariant has no backward kernel")
+    if not facts.batch_invariant:
+        raise NotImplementedError(f"{engine}: call_invariant requires batch_invariant=True")
+    if facts.d_qk != STEP_D_QK:
+        raise NotImplementedError(f"{engine}: call_invariant requires q/k head dim {STEP_D_QK}, got {facts.d_qk}")
+    if facts.d_v != STEP_D_V:
+        raise NotImplementedError(f"{engine}: call_invariant requires v head dim {STEP_D_V}, got {facts.d_v}")
+    if facts.num_householder != STEP_NUM_HOUSEHOLDER:
+        raise NotImplementedError(f"{engine}: call_invariant requires num_householder = {STEP_NUM_HOUSEHOLDER}, got {facts.num_householder}")
+    if facts.checkpoint_every_n_tokens:
+        raise NotImplementedError(f"{engine}: call_invariant cannot combine with checkpoint_every_n_tokens (got {facts.checkpoint_every_n_tokens})")
+    if facts.has_composed_summaries or facts.has_composed_state or facts.input_context or facts.output_context:
+        raise NotImplementedError(f"{engine}: call_invariant cannot combine with context-parallel summaries or a context")
+    if facts.has_open_chunk and not (facts.has_state_indices and facts.state_dtype == cudnn.data_type.FLOAT):
+        raise NotImplementedError(f"{engine}: open_chunk requires an fp32 state pool addressed by state_indices, got state dtype {facts.state_dtype}")
+    if facts.has_open_chunk and (not facts.has_positions or facts.use_qk_l2norm):
+        raise NotImplementedError(f"{engine}: open_chunk requires positions and rows normalized by the caller (use_qk_l2norm off)")
+    if facts.has_open_chunk and not facts.overwrite_initial_state:
+        raise NotImplementedError(f"{engine}: open_chunk requires overwrite_initial_state: the state pool receives each sequence's state")
+
+
+class GdpStepFrostEngine(BaseEngine):
+    """FROST backend for the single-node GDP forward under ``call_invariant``: three Householder steps at K = 128, V = 64."""
+
+    name = "gdp_step_frost"
+    behavior_notes = (behavior_note.RUNTIME_COMPILATION,)
+
+    def check_support(self, graph) -> None:
+        facts = graph._facts_for(analyze)
+        frost_la_gate("GdpStepFrostEngine", facts, "GDP")
+        step_support_gates("GdpStepFrostEngine", facts)
+        gdn_support_gates("GdpStepFrostEngine", facts)
 
     def build_plan(self, graph, plan, ctx=None) -> CompiledPlan:
         return FrostLaPlan(build_gdn(graph))
