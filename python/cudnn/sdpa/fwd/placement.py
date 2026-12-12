@@ -169,7 +169,7 @@ and head (heuristics._sm120_prefers_tile_m_64: 0.75 of the 128-row tile's time u
 study sm120_paged_thd_wide_m64_20261211, 168 seeded cells, s_q 2-128, b 1-32, KV 512-32k, groups 1-16, bf16 / f16; bottom-right
 causal only). Plain launches within one wave of b * h_q tiles lead with the KV split; fuller launches ran 0.78-1.32 and trail.
 Top-left causal, mask-free and widened right bands were not measured there and trail, as do other D_v < D_qk widths (D256/V248
-pads to the all-compute body). A 124-cell ABBA ledger
+pads to the all-compute body), and padded Stats, which have no THD split. A 124-cell ABBA ledger
 (s_q <= 64, 88 fit and 36 holdout cells) placed 0.655 / 0.654 of the backend's
 time on 9.24 / 9.30: 55 cells led at 0.385 / 0.384 (0.10-1.02 / 0.09-1.01; the holdout's 14 at 0.12-0.64), and no trailed cell
 exceeded 1.034 / 1.017. Dense queries over paged K/V at these widths were not measured and trail with the rule above. Paged
@@ -896,8 +896,10 @@ def _sm120_paged_thd_wide_lead(facts) -> bool:
     units = facts.b * facts.h_q * tiles
     short_plain = facts.window_left is None and not facts.has_sink and facts.s_kv >= SM120_PAGED_THD_WIDE_SHORT_MIN_KV
     if (facts.d_qk, facts.d_v) in SM120_PAGED_THD_WIDE_M64_WIDTHS and facts.s_q <= SM120_PAGED_THD_WIDE_M64_SQ:
-        # One 64-row tile per sequence and head: plain launches lead within one wave of them. Only bottom-right causal was measured.
-        return short_plain and facts.causal and facts.bottom_right and 0 < units <= (facts.device_sm_count or 0)
+        # One 64-row tile per sequence and head: plain launches lead within one wave of them on the KV split, which padded Stats lack.
+        # Only bottom-right causal was measured.
+        split = thd_stats_ragged(facts)
+        return short_plain and split and facts.causal and facts.bottom_right and 0 < units <= (facts.device_sm_count or 0)
     if not facts.device_sm_count or facts.s_q < SM120_PAGED_THD_WIDE_MIN_SQ or units < facts.device_sm_count // 2:
         return False
     if facts.d_v > facts.d_qk > SM120_PAGED_THD_NARROW_HEAD:

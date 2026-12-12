@@ -934,7 +934,7 @@ def test_sm120_paged_thd_wide_placement_properties():
     short cache; more batch or a longer band never turns a lead into a trail, nor does a smaller GPU; D_v < D_qk under a short band
     or with a half-empty last tile of two to eight trails; V wider than a QK past D64 trails short queries; dense queries over the
     same pages trail; and every width leads somewhere. D_v < D_qk queries one 64-row tile holds lead plain launches within one
-    wave of units under the bottom-right diagonal instead (other masks and unmeasured padded widths trail), so there more batch or a smaller GPU only turns a lead into
+    wave of units under the bottom-right diagonal instead (other masks, unmeasured padded widths and padded Stats trail), so there more batch or a smaller GPU only turns a lead into
     a trail."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -994,6 +994,8 @@ def test_sm120_paged_thd_wide_placement_properties():
     for q, b in itertools.product((8, placement.SM120_PAGED_THD_WIDE_M64_SQ), (1, 2)):
         short = dict(s_q=q, b=b, s_kv=8192, d_qk=256, h_q=1, h_kv=1)
         assert at(d_v=128, **short) and not at(d_v=248, **short), f"q{q} b{b}: D256/V248 leads like D256/V128"
+        assert at(d_v=128, stats_t=SimpleNamespace(ragged_offset=object()), **short), f"q{q} b{b}: ragged Stats lose the lead"
+        assert not at(d_v=128, stats_t=SimpleNamespace(ragged_offset=None), **short), f"q{q} b{b}: padded Stats (no split) lead"
 
 
 @pytest.mark.L0
