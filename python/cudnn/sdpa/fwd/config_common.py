@@ -466,21 +466,25 @@ def _validate_params(
         raise ValueError(f"{flavor}: softmax_scale_prefolded is served by the cc 10.7 kernels only (this line applies the scale in-kernel)")
     if k.pv_bf16 and (not fp8 or flavor not in ("d128", "d192")):
         raise ValueError(f"{flavor}: pv_bf16 is an experimental MXFP8 D128/D192 specialization")
-    bi_body = (k.cta_mma == 1 and flavor in ("d64", "d128")) or (k.cta_mma == 2 and flavor == "d256")
+    # A merged-O scratch (bi_om_slots) marks the slotted placements: the lookahead pair at D256 and the 2-Q body at D128.
+    # The prefill-optimized class needs no scratch; at D128 only the 2-Q body runs it on a CTA pair.
+    slotted_d128 = flavor == "d128" and (k.bi_om_slots > 0 or (k.batch_invariant == 2 and k.cta_mma == 2))
+    bi_body = (k.cta_mma == 1 and flavor in ("d64", "d128")) or (k.cta_mma == 2 and flavor == "d256") or slotted_d128
     if k.runtime_split and not (k.thd_varlen and k.split_kv > 1 and not k.batch_invariant):
         raise ValueError(f"{flavor}: runtime_split requires the THD split path (thd_varlen, split_kv > 1, not batch-invariant)")
     if k.runtime_split and (k.key_mask or k.kv_scale_th or k.dtype_kv == DTYPE_KV_NVFP4):
         raise ValueError(f"{flavor}: runtime_split binds no key mask or K/V side-scale pointers (NVFP4, kv_scale_th)")
     if k.device_split and not k.runtime_split:
         raise ValueError(f"{flavor}: device_split requires runtime_split")
-    # FP8 K/V is widened exactly into the single-Q body's half KV ring; the lookahead body takes uniform half K/V only.
-    bi_kv = k.dtype_kv == -1 or (k.cta_mma == 1 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4))
+    # FP8 K/V is widened exactly into the single-Q body's half KV ring; the lookahead and 2-Q bodies take uniform half K/V only.
+    bi_kv = k.dtype_kv == -1 or (k.cta_mma == 1 and not slotted_d128 and k.dtype_kv in (DTYPE_E4M3, DTYPE_E5M2, DTYPE_KV_NVFP4))
     if k.batch_invariant and not (bi_body and k.dtype_qkv in (DTYPE_BF16, DTYPE_FP16) and bi_kv):
         raise ValueError(
-            f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V) and lookahead (D256, half K/V) bodies"
+            f"{flavor}: the batch-invariant class is served by the half single-Q (D64 / D128, half or FP8 K/V), 2-Q (D128, half K/V) and "
+            "lookahead (D256, half K/V) bodies"
         )
-    if k.key_mask and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and not k.thd_varlen and k.dtype_kv == -1):
-        raise ValueError(f"{flavor}: key_mask is served by the batch-invariant single-Q and swap-AB bodies over dense or padded queries and half K/V")
+    if k.key_mask and not (k.batch_invariant and k.cta_mma == 1 and flavor in ("d64", "d128") and k.dtype_kv == -1):
+        raise ValueError(f"{flavor}: key_mask is served by the batch-invariant single-Q and swap-AB bodies over half K/V")
     if k.causal_exclude_own_block:
         # The one body that reads the field is the MXFP8 d128 prefill (dense, unpadded, unpaged).
         if k.causal_exclude_own_block != 32:
@@ -633,8 +637,8 @@ def _validate_params(
         # inside a page when the page is taller than the tile). Either way a
         # box must never straddle a page, and the 128 B swizzle atom is 8 rows.
         p = k.page_size
-        # Pages of 1 / 2 / 4 keys: the batch-invariant half D128 single-Q body gathers K / V with cp.async (TMA_GATHER).
-        small_page = p in (1, 2, 4) and flavor == "d128" and k.batch_invariant and k.cta_mma == 1 and k.d_flavor == 128
+        # Pages of 1 / 2 / 4 keys: the batch-invariant D64 / half D128 single-Q body gathers K / V with cp.async (TMA_GATHER).
+        small_page = p in (1, 2, 4) and k.batch_invariant and k.cta_mma == 1 and ((flavor == "d128" and k.d_flavor == 128) or flavor == "d64")
         if not small_page and (p < 8 or p % 8 != 0):
             raise ValueError(f"{flavor}: page_size must be a positive multiple of 8; got {p}")
         if (p < 128 and 128 % p != 0) or (p > 128 and p % 128 != 0):

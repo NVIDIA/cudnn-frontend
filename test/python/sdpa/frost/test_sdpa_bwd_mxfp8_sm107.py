@@ -1128,6 +1128,7 @@ def test_row_capabilities_match_what_is_implemented():
     assert not c.bias and not c.dbias and not c.decode
     assert c.layouts == frozenset({"bshd"})
     assert not c.tile_ms and not c.tile_ns, "the sm107 rows have no tile axis ({} is the complete record)"
+    assert c.dynamic_scale == frozenset({_RUBIN_CC}), "the runtime attn_scale is read on the host at execute (test_sdpa_bwd_mxfp8_runtime_scale.py)"
     for deferred in ("sink", "dsink", "deterministic"):
         assert not getattr(c, deferred), f"{deferred} is deferred: claim it together with its accept test here and the tracker line"
     assert not c.padded, (

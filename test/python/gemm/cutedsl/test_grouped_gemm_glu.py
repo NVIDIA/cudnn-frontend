@@ -146,6 +146,241 @@ def test_grouped_gemm_glu_class_bf16_rejects_single_group_runtime_offsets():
         api.check_support()
 
 
+_BF16_GLU_GLM53_FLASH = dict(
+    act_func="geglu",
+    geglu_alpha=1.0,
+    glu_clamp_min=-10.0,
+    glu_clamp_max=10.0,
+    linear_offset=0.0,
+)
+_BF16_GLU_ASYMMETRIC = dict(
+    act_func="geglu",
+    geglu_alpha=0.625,
+    glu_clamp_min=-3.0,
+    glu_clamp_max=5.0,
+    linear_offset=0.5,
+)
+_BF16_GLU_SITU_DEFAULT = dict(act_func="situglu")
+_BF16_GLU_SITU_CUSTOM = dict(
+    act_func="situglu",
+    situ_beta1=2.0,
+    situ_beta2=8.0,
+)
+
+
+def _require_bf16_glu_device():
+    from cudnn.tensor_adapter import has_tcgen05
+
+    if not torch.cuda.is_available() or not has_tcgen05(torch.cuda.get_device_capability()[0]):
+        pytest.skip("Requires SM100+ for grouped GEMM GLU BF16 kernel.")
+
+
+def _run_bf16_glu_case(
+    problem,
+    *,
+    discrete: bool,
+    b_major: str,
+    generate_c: bool,
+    vector_f32: bool,
+    use_wrapper: bool,
+    act_kwargs: dict,
+):
+    act_func = act_kwargs["act_func"]
+    scalar_keys = ("linear_offset", "geglu_alpha", "glu_clamp_max", "glu_clamp_min", "situ_beta1", "situ_beta2")
+    if use_wrapper:
+        kwargs = dict(
+            a_tensor=problem["a"],
+            sfa_tensor=None,
+            padded_offsets=problem["offsets"],
+            alpha_tensor=problem["alpha"],
+            bias_tensor=problem["bias"],
+            prob_tensor=problem["prob"],
+            c_dtype=torch.bfloat16,
+            d_dtype=torch.bfloat16,
+            vector_f32=vector_f32,
+            generate_c=generate_c,
+            act_func=act_func,
+        )
+        for key in scalar_keys:
+            if key in act_kwargs:
+                kwargs[key] = act_kwargs[key]
+        if discrete:
+            kwargs.update(b_ptrs=problem["b_ptrs"], n=problem["n"], b_dtype=torch.bfloat16, b_major=b_major)
+        else:
+            kwargs.update(b_tensor=problem["b"], sfb_tensor=None)
+        result = cudnn.grouped_gemm_glu_wrapper_sm100(**kwargs)
+        torch.cuda.synchronize()
+        return result["c_tensor"], result["d_tensor"]
+
+    m = problem["a"].shape[0]
+    n = problem["n"]
+    c_out = torch.full((m, n, 1), float("nan"), dtype=torch.bfloat16, device="cuda")
+    d_out = torch.full((m, n // 2, 1), float("nan"), dtype=torch.bfloat16, device="cuda")
+    init_kwargs = dict(
+        sample_a=problem["a"],
+        sample_c=c_out,
+        sample_d=d_out,
+        sample_sfa=None,
+        sample_padded_offsets=problem["offsets"],
+        sample_alpha=problem["alpha"],
+        sample_d_col=None,
+        sample_bias=problem["bias"],
+        sample_prob=problem["prob"],
+        vector_f32=vector_f32,
+        generate_c=generate_c,
+        act_func=act_func,
+        b_major=b_major,
+    )
+    if "situ_beta1" in act_kwargs:
+        init_kwargs["situ_beta1"] = act_kwargs["situ_beta1"]
+    if discrete:
+        init_kwargs.update(num_experts=problem["experts"], b_shape=(n, problem["k"]), b_dtype=torch.bfloat16)
+    else:
+        init_kwargs.update(sample_b=problem["b"], sample_sfb=None)
+    api = cudnn.GroupedGemmGluSm100(**init_kwargs)
+    assert api.check_support()
+    api.compile()
+
+    exec_kwargs = dict(
+        a_tensor=problem["a"],
+        c_tensor=c_out,
+        d_tensor=d_out,
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        bias_tensor=problem["bias"],
+        prob_tensor=problem["prob"],
+    )
+    if discrete:
+        exec_kwargs["b_ptrs"] = problem["b_ptrs"]
+    else:
+        exec_kwargs["b_tensor"] = problem["b"]
+    for key in scalar_keys:
+        if key in act_kwargs:
+            exec_kwargs[key] = act_kwargs[key]
+    api.execute(**exec_kwargs)
+    torch.cuda.synchronize()
+    if not generate_c:
+        assert torch.isnan(c_out).all(), "generate_c=False must not write to c_tensor"
+        return None, d_out
+    return c_out, d_out
+
+
+def _bf16_ref_for_act(problem, act_kwargs: dict):
+    act_func = act_kwargs["act_func"]
+    return grouped_gemm_glu_bf16_reference(
+        problem,
+        act_func=act_func,
+        linear_offset=act_kwargs.get("linear_offset", 1.0 if act_func == "geglu" else 0.0),
+        geglu_alpha=act_kwargs.get("geglu_alpha", 1.702),
+        glu_clamp_max=act_kwargs.get("glu_clamp_max", 7.0),
+        glu_clamp_min=act_kwargs.get("glu_clamp_min", -7.0),
+        situ_beta1=act_kwargs.get("situ_beta1", 4.0),
+        situ_beta2=act_kwargs.get("situ_beta2", 25.0),
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    ("act_kwargs", "discrete", "b_major", "enable_bias", "generate_c", "vector_f32", "use_wrapper"),
+    [
+        pytest.param(_BF16_GLU_GLM53_FLASH, False, "k", True, True, False, True, id="glm53-dense-scalar-wrapper"),
+        pytest.param(_BF16_GLU_GLM53_FLASH, True, "n", False, False, True, False, id="glm53-discrete-n-nobias-noc-packed-class"),
+        pytest.param(_BF16_GLU_ASYMMETRIC, False, "k", True, True, True, True, id="asymmetric-geglu-dense-packed-wrapper"),
+        pytest.param(_BF16_GLU_SITU_DEFAULT, False, "k", True, True, False, True, id="situ-default-omitted-dense-wrapper"),
+        pytest.param(_BF16_GLU_SITU_CUSTOM, True, "k", True, True, True, False, id="situ-custom-discrete-class"),
+    ],
+)
+def test_grouped_gemm_glu_bf16_activation_parity_smoke(act_kwargs, discrete, b_major, enable_bias, generate_c, vector_f32, use_wrapper):
+    """L0 BF16 parity smoke for clamped SwiGLU (GLM-5.3-Flash), custom GeGLU, and SiTU-GLU."""
+    _require_bf16_glu_device()
+    # scale=1.0 puts pre-activation C at std ~11*|alpha| (spanning ~+-60), so +-3/5/7/10 clamps,
+    # large negative gates, and SiTU saturation are exercised (default 0.125 stays near +-0.2).
+    problem = make_grouped_gemm_glu_bf16_problem(discrete=discrete, b_major=b_major, enable_bias=enable_bias, scale=1.0)
+    if act_kwargs["act_func"] == "situglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        with pytest.raises(NotImplementedError, match="does not support situglu"):
+            _run_bf16_glu_case(
+                problem,
+                discrete=discrete,
+                b_major=b_major,
+                generate_c=generate_c,
+                vector_f32=vector_f32,
+                use_wrapper=use_wrapper,
+                act_kwargs=act_kwargs,
+            )
+        return
+
+    c_out, d_out = _run_bf16_glu_case(
+        problem,
+        discrete=discrete,
+        b_major=b_major,
+        generate_c=generate_c,
+        vector_f32=vector_f32,
+        use_wrapper=use_wrapper,
+        act_kwargs=act_kwargs,
+    )
+    expected_c, expected_d = _bf16_ref_for_act(problem, act_kwargs)
+    if generate_c:
+        assert_grouped_gemm_glu_bf16_close(c_out, expected_c)
+    else:
+        assert c_out is None
+    assert_grouped_gemm_glu_bf16_close(d_out, expected_d)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "act_kwargs",
+    [
+        pytest.param(_BF16_GLU_ASYMMETRIC, id="asymmetric-geglu"),
+        pytest.param(_BF16_GLU_SITU_CUSTOM, id="situ-2-8"),
+    ],
+)
+def test_grouped_gemm_glu_bf16_fp32_numerics_and_tail_n(act_kwargs):
+    """Partial N tile (N=320) and FP32 C/D outputs with tight tolerance and deterministic clamp probes."""
+    _require_bf16_glu_device()
+    if act_kwargs["act_func"] == "situglu" and torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("SiTU-GLU requires SM100/SM103")
+
+    problem = make_grouped_gemm_glu_bf16_problem(n=320, enable_bias=True, scale=1.0)
+    if act_kwargs["act_func"] == "geglu":
+        # Zero row 0 of A with prob[0]=1 so row 0 pre-activation C equals bias[:, 0] exactly.
+        # With bounds [-3, 5], pairs (-6, 4), (2, -8), (8, 9) unambiguously distinguish:
+        # gate upper-only vs symmetric clamp, lower up clamp, upper clamp, and pre-clamp C store.
+        problem["a"][0, :, 0] = 0.0
+        problem["prob"][0] = 1.0
+        problem["bias"][[0, 1, 2], 0] = torch.tensor([-6.0, 2.0, 8.0], dtype=torch.bfloat16, device="cuda")
+        problem["bias"][[32, 33, 34], 0] = torch.tensor([4.0, -8.0, 9.0], dtype=torch.bfloat16, device="cuda")
+
+    result = cudnn.grouped_gemm_glu_wrapper_sm100(
+        a_tensor=problem["a"],
+        sfa_tensor=None,
+        padded_offsets=problem["offsets"],
+        alpha_tensor=problem["alpha"],
+        b_tensor=problem["b"],
+        sfb_tensor=None,
+        bias_tensor=problem["bias"],
+        prob_tensor=problem["prob"],
+        c_dtype=torch.float32,
+        d_dtype=torch.float32,
+        generate_c=True,
+        **act_kwargs,
+    )
+    torch.cuda.synchronize()
+    assert result["c_tensor"].dtype == torch.float32
+    assert result["d_tensor"].dtype == torch.float32
+    expected_c, expected_d = _bf16_ref_for_act(problem, act_kwargs)
+    assert_grouped_gemm_glu_bf16_close(result["c_tensor"], expected_c, rtol=5e-3, atol=1e-3)
+    assert_grouped_gemm_glu_bf16_close(result["d_tensor"], expected_d, rtol=5e-3, atol=1e-3)
+    if act_kwargs["act_func"] == "geglu":
+        # Raw C must remain unclamped for all 3 probe pairs.
+        torch.testing.assert_close(
+            result["c_tensor"][0, [0, 1, 2, 32, 33, 34], 0],
+            torch.tensor([-6.0, 2.0, 8.0, 4.0, -8.0, 9.0], dtype=torch.float32, device="cuda"),
+            rtol=0.0,
+            atol=1e-5,
+        )
+
+
 @pytest.mark.L0
 @torch_fork_set_rng(seed=0)
 @with_scheduler_modes

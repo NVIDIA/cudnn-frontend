@@ -57,5 +57,5 @@ def lower(spec, facts, knobs, *, lower_impl, knob_type):
     if knobs.sched_policy is None:
         knobs = replace(knobs, sched_policy=0)
     knobs = replace(knobs, split_kv=chunk_count(facts) if knobs.kv_chunk_split else 1)
-    geometry = Geometry(d_flavor=64, head_dim=128, early_q=True)
+    geometry = Geometry(d_flavor=64, head_dim=128, early_q=True, use_pdl=_class.pdl_form(facts, knobs.split_kv))
     return lower_impl(spec, facts, geometry.canonical_knobs(knobs), selected_kernel=geometry)

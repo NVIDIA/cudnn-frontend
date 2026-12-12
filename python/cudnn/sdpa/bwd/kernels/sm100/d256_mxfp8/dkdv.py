@@ -3684,21 +3684,9 @@ class BlackwellFmhaBackwardDKDV256:
             tTR_tKQ = self.split_wg(tTR_tKQ_full, num_warp_groups, wg_idx_valid)
 
             cute.copy(tiled_t2r, tTR_tKQ, tTR_rKQ)
-
-            if is_masked_tile:
-                fmha_masks.FusedMask.apply_mask(
-                    self.mask_type,
-                    tTR_rKQ,
-                    tTR_cKQ,
-                    Q,
-                    K,
-                    window_size_left,
-                    window_size_right,
-                    lambda index_k, index_q: (
-                        index_q + iter_index * self.tile_shape_Q,
-                        index_k + blk_coord_k * (self.tile_shape_K // 2),
-                    ),
-                )
+            # attn_scale = 0: S must not enter the exponent (an overflowed block-scaled S times 0 is NaN).
+            if softmax_scale_log2_e == Float32(0.0):
+                tTR_rKQ.fill(0.0)
 
             for i in cutlass.range(0, cute.size(tTR_rKQ), 2, unroll_full=True):
                 lse = (
@@ -3719,6 +3707,24 @@ class BlackwellFmhaBackwardDKDV256:
                 )
                 tTR_rKQ[i] = cute.math.exp2(tTR_rKQ[i], fastmath=True)
                 tTR_rKQ[i + 1] = cute.math.exp2(tTR_rKQ[i + 1], fastmath=True)
+
+            # Masked cells are zeroed on P, after the exponent: a masked score scaled by a negative or zero runtime attn_scale
+            # would not stay -inf.
+            if is_masked_tile:
+                fmha_masks.FusedMask.apply_mask(
+                    self.mask_type,
+                    tTR_rKQ,
+                    tTR_cKQ,
+                    Q,
+                    K,
+                    window_size_left,
+                    window_size_right,
+                    lambda index_k, index_q: (
+                        index_q + iter_index * self.tile_shape_Q,
+                        index_k + blk_coord_k * (self.tile_shape_K // 2),
+                    ),
+                    mask_value=0.0,
+                )
 
             cute.arch.fence_view_async_tmem_load()
 
