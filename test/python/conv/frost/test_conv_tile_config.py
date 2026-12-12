@@ -676,7 +676,7 @@ def test_dense_compiler_cache_keys_on_the_build_device(monkeypatch, order) -> No
     try:
         for device in (0, 1, 0, 1):
             current[0] = device
-            assert sm100_conv_fprop.compile(ncdhw=(1, 128, 1, 1, 1), ktrs=(128, 1, 1, 1), tile_config=ConvTileConfig(128, 128, 128, 1))[0] == device
+            assert sm100_conv_fprop.compile(ncdhw=(1, 128, 1, 1, 1), ktrs=(128, 1, 1, 1), tile_config=ConvTileConfig(128, 128, 128, 1)).launch[0] == device
     finally:
         sm100_conv_fprop._compile_cached.cache_clear()
     assert compiled == [(device, f"--enable-tvm-ffi --gpu-arch {_TARGETS[order[device]]}") for device in (0, 1)]
