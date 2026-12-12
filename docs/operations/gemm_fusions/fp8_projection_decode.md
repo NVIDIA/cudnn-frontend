@@ -166,10 +166,11 @@ zero because a factor is zero, or at least `2^-126` in magnitude and finite; the
 Outside that domain the bound says nothing -- a subnormal product has an absolute rounding error, not a relative one,
 and an infinite one has none -- and the contract is the chain itself: operands whose partial sums are exact in fp32 give
 `bf16(fp32(S * fp32(ws * xs)))`, computed on the host in that order, for arbitrary scales. That covers a zero scale (the
-zero written carries the sign of the product), a subnormal scale product, a product past the bf16 range (an infinity of
-its sign, no saturation) and an infinite scale product (a NaN where the sum is zero). With constant scale vectors `w0`
-and `x0` the form writes the bytes of the per-tensor entry called with `fp32(w0 * x0)` at the two classes served in both
-forms; one `activation_scale` element moves its output row only, one `weight_scale` element its output column only.
+zero written carries the sign of the product; a NaN where the other scale is an infinity), a subnormal scale product, a
+product past the bf16 range (an infinity of its sign, no saturation) and an infinite scale product (a NaN where the sum
+is zero). With constant scale vectors `w0` and `x0` the form writes the bytes of the per-tensor entry called with
+`fp32(w0 * x0)` at the two classes served in both forms; one `activation_scale` element moves its output row only, one
+`weight_scale` element its output column only.
 
 ## The measured pick
 

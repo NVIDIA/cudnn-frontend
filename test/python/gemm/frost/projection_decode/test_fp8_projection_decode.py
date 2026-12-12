@@ -7,8 +7,8 @@ the pick of the classes run as written (their table rows on every part, the late
 the splits each geometry is served at, the text a rendering carries in its kernel symbol, the typed declines of the host entry (CPU
 tensors), the DSL gate, the plan-time compile key and the lazy exports; for the per-channel-row scale form its five classes and
 their explicit splits, the pair's typed declines by operand name, the overlap check of the two scale vectors against ``out``, the
-declines of an early tensor-memory release and of the 128-row weight tile at a split above one, and the scale slots a call hands the
-compiled entry.  On a cc 10.x device:
+declines of an early tensor-memory release and of the 128-row weight tile at a split above one, the scale slots a call hands the
+compiled entry, and the set-up of the edge-scale cell (its operands hold every case the cell names).  On a cc 10.x device:
 the entry against an fp64 reference of the E4M3 operands under a per-element bound, exact-integer cells byte for byte against the host,
 the edge rows (zeros, NaN, overflow), the output rows it must not touch, every performance arm bitwise with the default, a row alone
 against the same row in a batch, CUDA-graph replay, the warm call (a cache hit that reads nothing to the host and allocates nothing),
@@ -65,6 +65,7 @@ from fp8_projection_decode_utils import (  # noqa: E402  (the operand builders, 
     class_arm,
     constant_scale,
     device_or_skip,
+    edge_scale_operands,
     error_over_bound,
     error_over_reference,
     from_codes,
@@ -106,6 +107,7 @@ C_5K4, C_5K2, C_16K1, C_14K1 = CLASSES[3:7]  # the per-tensor classes run as wri
 C_10K2R, C_14K1R, C_5K2R, C_34K4R, C_17K2R = CLASSES[7:]  # the per-channel-row classes, run as written too
 AS_WRITTEN = CLASSES[3:7]  # per-tensor
 ALL_AS_WRITTEN = CLASSES[3:]  # both scale forms
+EDGE_SCALE_CLASSES = (C_5K2R, C_14K1R)  # the edge-scale cell and its host twin: a split-2 class and the split-1 class
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -649,6 +651,16 @@ def test_association_search_finds_scales_whose_two_associations_differ_in_bf16()
     kernel_order = (sums.float() * (weight_scale * row_scale)).to(torch.bfloat16)
     other_order = ((sums.float() * weight_scale) * row_scale).to(torch.bfloat16)
     assert torch.equal(raw(kernel_order) != raw(other_order), found)
+
+
+@pytest.mark.parametrize("numerics", EDGE_SCALE_CLASSES, ids=cid)
+def test_edge_scale_operands_hold_every_case_the_cell_names(numerics):
+    """The operand set of the edge-scale cell, on the host: the builder asserts on the host's result every case the cell names, and
+    here it runs on the operands the device cell launches (the same builder, the same exact-integer set) without a device -- a
+    set-up the host's result does not hold fails on every host, not only where the kernel can be launched."""
+    ops, want = edge_scale_operands(integer_operands(numerics, 32))
+    assert want.shape == (9, numerics.GEOM.OUT_FEATURES) and want.dtype == torch.bfloat16
+    assert ops["activation_scale"].shape == (9,) and ops["weight_scale"].shape == (numerics.GEOM.OUT_FEATURES,)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -1926,51 +1938,19 @@ def test_scale_product_is_formed_first():
     print(f"{cid(numerics)}: {int(differing.sum())} of {differing.numel()} elements tell the two associations apart ({int(found.sum())} searched)")
 
 
-def _bits(pattern):
-    """The fp32 value of a 32-bit pattern."""
-    return float(torch.tensor([pattern], dtype=torch.int32).view(torch.float32))
-
-
-@pytest.mark.parametrize("numerics", (C_5K2R, C_14K1R), ids=cid)
+@pytest.mark.parametrize("numerics", EDGE_SCALE_CLASSES, ids=cid)
 def test_edge_scales_write_the_host_bytes(numerics):
     """Scales outside the reference band's domain, byte for byte against the host's fp32 arithmetic in the kernel's order
     (:func:`host_bytes`) on operands whose every sum is an exact integer -- never through the band.  Nine rows (the 16-row token
     tile: seven padding columns read the clamped scale), one scale each: +0 and -0 (the zero written has the sign
-    ``sign(s) * sign(ws) * sign(xs)``), the row quantiser's floor ``0x36924925``, a scale whose product with every weight scale is
-    SUBNORMAL (rounded absolutely, kept), a scale that takes the scaled sum past the bf16 range (an infinity of the product's sign:
-    no saturation), +inf and -inf (infinities, and a NaN where the sum is zero), a NaN, and one ordinary row.  The weight scales
-    alternate in sign, two are zeros of either sign and one is an infinity.  A NaN is compared by position."""
+    ``sign(s) * sign(ws) * sign(xs)``; a NaN where the weight scale is an infinity), the row quantiser's floor ``0x36924925``, a scale
+    whose product with every ordinary weight scale is SUBNORMAL (rounded absolutely, kept), a scale that takes the scaled sum past
+    the bf16 range (an infinity of the product's sign: no saturation), +inf and -inf (infinities, and a NaN where the sum or the
+    weight scale is zero), a NaN, and one ordinary row.  The weight scales alternate in sign, two are zeros of either sign and one is
+    an infinity.  A NaN is compared by position.  The operands and their set-up checks are :func:`edge_scale_operands`."""
     dev = device_or_skip()
-    g = numerics.GEOM
-    n, rows = g.OUT_FEATURES, 9
-    base = _ops(dev, numerics, integer=True)
-    weight = base["weight"].float().clone()
-    activation = base["activation"][:rows].float().clone()
-    weight[7, 0::2], weight[7, 1::2] = 1.0, -1.0  # against a row of ones this weight row sums to an exact zero (nonzero products that cancel)
-    activation[5:7] = 1.0  # the two rows scaled by an infinity
-    gen = torch.Generator(device="cpu").manual_seed(11)
-    weight_scale = (1.0 + torch.rand(n, generator=gen, dtype=torch.float64)).float() * 2.0**-10
-    weight_scale[1::2] *= -1.0
-    weight_scale[100], weight_scale[101], weight_scale[102] = 0.0, -0.0, float("inf")
-    row_scale = torch.tensor(
-        [0.0, -0.0, _bits(0x36924925), 1.5 * 2.0**-125, 1.5 * 2.0**127, float("inf"), float("-inf"), float("nan"), 0.75],
-        dtype=torch.float32,
-    )
-    ops = dict(weight=weight.to(E4M3), activation=activation.to(E4M3), weight_scale=weight_scale.to(dev), activation_scale=row_scale.to(dev))
-    want, exact = host_bytes(ops)
-    assert float(exact.abs().max()) < 2**24 and float(exact[5, 7]) == 0.0 and float(exact[6, 7]) == 0.0
-    # the host's result holds every case the cell names (a set-up check of the operands, before anything is compared)
-    w = want.float()
-    product = row_scale.reshape(-1, 1) * weight_scale.reshape(1, -1)
-    ordinary = torch.ones(n, dtype=torch.bool)
-    ordinary[100:103] = False
-    assert bool((w[:2] == 0).all()) and 0 < int((raw(want[:2]) == raw(torch.tensor(-0.0, dtype=torch.bfloat16))).sum()) < 2 * n, "zeros of both signs"
-    assert bool(((product[3].abs() < 2.0**-126) & (product[3] != 0))[ordinary].all()), "the scale products of row 3 are subnormal"
-    assert int((w[3] != 0).sum()) > n // 2, "the subnormal products of row 3 are not a zero test"
-    assert bool(torch.isfinite(product[4][ordinary]).all()) and 0 < int(torch.isinf(w[4]).sum()) and int(torch.isfinite(w[4]).sum()) > 0
-    assert bool(torch.isnan(w[5, 7])) and bool(torch.isnan(w[6, 7])) and int(torch.isinf(w[5]).sum()) > n // 2
-    assert bool(torch.isnan(w[7]).all()) and bool(torch.isfinite(w[8][ordinary]).all()) and bool(torch.isnan(w[5, 100]))
-    out = _run(_entry(dev, numerics), ops, rows)
+    ops, want = edge_scale_operands(_ops(dev, numerics, integer=True))
+    out = _run(_entry(dev, numerics), ops, ops["activation"].shape[0])
     torch.cuda.synchronize()
     assert_same_bytes_nan_by_position(out.cpu(), want, f"{cid(numerics)}: edge scales")
 

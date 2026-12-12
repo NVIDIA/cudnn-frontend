@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Shared helpers of the FP8 projection decode entry's test modules: the operand builders (E4M3 codes, structured cases, exact-integer
-cases) for both scale forms, the fp64 reference with its per-element bound (one bound per scale form), the host's bytes for exact
-operands, the raw-byte view and the device gate.  Not a test module (no ``test_`` prefix); imported by name from the sibling modules
-(pytest puts their directory on ``sys.path``).
+cases) for both scale forms and the edge-scale set of the per-channel-row form with its set-up checks, the fp64 reference with its
+per-element bound (one bound per scale form), the host's bytes for exact operands, the raw-byte view and the device gate.  Not a
+test module (no ``test_`` prefix); imported by name from the sibling modules (pytest puts their directory on ``sys.path``).
 
 AN OPERAND SET is a ``dict`` of tensors: ``weight``, ``activation`` and the scale operands of its class -- ``scale`` (one fp32 element)
 in the per-tensor form, ``weight_scale`` [N] and ``activation_scale`` [rows] in the per-channel-row form.  :func:`scale_of` is what the
@@ -331,6 +331,46 @@ def association_scales(sums, row_scale, seed=0, tries=1 << 18):
     found = differ.any(dim=1)
     first = torch.where(found, differ.to(torch.int8).argmax(dim=1), torch.zeros(s.shape[0], dtype=torch.int64))
     return candidates.gather(1, first.reshape(-1, 1)).reshape(-1), found
+
+
+def edge_scale_operands(base):
+    """``(ops, want)``: the operand set of the edge-scale cell and the host's bytes for it (:func:`host_bytes`), built from the first
+    nine rows of ``base``, the exact-integer set of a per-channel-row class (:func:`integer_operands`) on any device.  One scale per
+    row: +0, -0, the row quantiser's floor ``0x36924925``, ``1.5 x 2^-125`` (a subnormal product with every ordinary weight scale),
+    ``1.5 x 2^127`` (scaled sums past the bf16 range), +inf, -inf, a NaN and 0.75.  The weight scales alternate in sign; those of the
+    columns 100, 101 and 102 are +0, -0 and +inf -- so the two zero row scales meet an infinite weight scale in column 102, where the
+    scale product ``0 x inf`` and with it the element is a NaN, whatever the sum.  Weight row 7 sums to an exact zero against the
+    two rows scaled by an infinity.  Every case the cell names is asserted HERE, on the host's result and before anything is
+    launched, so the set-up is checked wherever the function is called -- with or without a device the kernel serves."""
+    n, device, rows = base["weight"].shape[0], base["weight"].device, 9
+    weight = base["weight"].float().clone()
+    activation = base["activation"][:rows].float().clone()
+    weight[7, 0::2], weight[7, 1::2] = 1.0, -1.0  # against a row of ones this weight row sums to an exact zero (nonzero products that cancel)
+    activation[5:7] = 1.0  # the two rows scaled by an infinity
+    gen = torch.Generator(device="cpu").manual_seed(11)
+    weight_scale = (1.0 + torch.rand(n, generator=gen, dtype=torch.float64)).float() * 2.0**-10
+    weight_scale[1::2] *= -1.0
+    weight_scale[100], weight_scale[101], weight_scale[102] = 0.0, -0.0, float("inf")
+    floor = float(torch.tensor([0x36924925], dtype=torch.int32).view(torch.float32))
+    row_scale = torch.tensor([0.0, -0.0, floor, 1.5 * 2.0**-125, 1.5 * 2.0**127, float("inf"), float("-inf"), float("nan"), 0.75], dtype=torch.float32)
+    ops = dict(weight=weight.to(E4M3), activation=activation.to(E4M3), weight_scale=weight_scale.to(device), activation_scale=row_scale.to(device))
+    want, exact = host_bytes(ops)
+    assert float(exact.abs().max()) < 2**24 and float(exact[5, 7]) == 0.0 and float(exact[6, 7]) == 0.0
+    w = want.float()
+    product = row_scale.reshape(-1, 1) * weight_scale.reshape(1, -1)
+    ordinary = torch.ones(n, dtype=torch.bool)
+    ordinary[100:103] = False
+    # rows 0 and 1: a zero wherever the weight scale is finite (its two zeros included); zero times the infinite one is a NaN, not a zero
+    finite = torch.isfinite(weight_scale)
+    negative_zeros = int((raw(want[:2][:, finite]) == raw(torch.tensor(-0.0, dtype=torch.bfloat16))).sum())
+    assert bool((w[:2][:, finite] == 0).all()) and 0 < negative_zeros < 2 * int(finite.sum()), "zeros of both signs"
+    assert int(finite.sum()) == n - 1 and bool(torch.isnan(w[:2, 102]).all()), "a zero scale times an infinite one is a NaN"
+    assert bool(((product[3].abs() < 2.0**-126) & (product[3] != 0))[ordinary].all()), "the scale products of row 3 are subnormal"
+    assert int((w[3] != 0).sum()) > n // 2, "the subnormal products of row 3 are not a zero test"
+    assert bool(torch.isfinite(product[4][ordinary]).all()) and 0 < int(torch.isinf(w[4]).sum()) and int(torch.isfinite(w[4]).sum()) > 0
+    assert bool(torch.isnan(w[5, 7])) and bool(torch.isnan(w[6, 7])) and int(torch.isinf(w[5]).sum()) > n // 2
+    assert bool(torch.isnan(w[7]).all()) and bool(torch.isfinite(w[8][ordinary]).all()) and bool(torch.isnan(w[5, 100]))
+    return ops, want
 
 
 def device_or_skip():
