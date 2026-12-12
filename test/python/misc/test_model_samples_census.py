@@ -3594,7 +3594,7 @@ def _both_forms(sites):
     def kernel(name, graph=0):
         return Launch(name, "kernel", 0.0, 0.0, (1, 1, 1), (128, 1, 1), 0, None, (graph, 1 if graph else 0))
 
-    prepare, quantize = "cudnn_kernel_frost_attention_prepare_h24_4_d256", _row_quantize_symbol(dict(width=5120, pdl=True, pdl_release=True))
+    prepare, quantize = "cudnn_kernel_cutlass_frost_attn_prep_h24_4_d256", _row_quantize_symbol(dict(width=5120, pdl=True, pdl_release=True))
     pool = (GATHER, NORM_SYMBOL, PROJECTION_SYMBOL, SYMBOL, FI_CUTLASS_FP8, SWIGLU_SYMBOL, FI_SPLIT_K, FI_ATTENTION, GATE_SYMBOL, prepare, quantize)
     named = {census.canonical(kernel(name)): name for name in pool}
     exact = [(index, entry.id) for index, site in enumerate(sites) for entry in site.kernels if entry.relation == "exact" for _ in range(entry.launches)]
@@ -3670,7 +3670,7 @@ def test_what_only_a_recording_holds_is_held_at_its_place_under_the_kernel_check
     step, replayed, place = _both_forms(sites)
     count = len(step) - 1  # the kernels and copies of the step launched from Python, in front of its host read
     assert [census.canonical(record) for record in step[: count - 2]] == [kernel.id for site in sites for kernel in site.kernels if kernel.relation == "exact"]
-    fused = "where the step launched from Python launches 'cudnn_kernel_frost_gdn_decode_fused_"
+    fused = "where the step launched from Python launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_"
     status, line = census.recorded_step([step, step], [replayed(), replayed()], 1, 3)
     assert (
         status == "FAIL"
@@ -3692,7 +3692,7 @@ def test_what_only_a_recording_holds_is_held_at_its_place_under_the_kernel_check
     assert census.recorded_step([step], [replayed(wide)], 1, 3, sites=sites)[0] == "PASS"
     here = f"at launch {place}, where a recording holds {held}"
     shape = "(grid (1, 1, 1), block (128, 1, 1), shared memory 0 B)"
-    step_there = "replayed step 0 launches 'cudnn_kernel_frost_gdn_decode_fused_"  # the fused step where the fill is held: no fill in front of it
+    step_there = "replayed step 0 launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_"  # the fused step where the fill is held: no fill in front of it
     for wrong, sentences in (
         ([*own[: place + 2], foreign, *own[place + 2 :]], [f"FillFun...' {shape} at launch {place + 2}, where the step launched from Python launches '"]),
         ([*own[:place], *own[place + 1 :]], [step_there, f"{shape} {here}"]),  # the fill is missing
@@ -3712,7 +3712,7 @@ def test_what_only_a_recording_holds_is_held_at_its_place_under_the_kernel_check
     )
     status, line = census.recorded_step([step, step], [replayed(), replayed([*own[:place], *own[place + 1 :]])], 1, 3, sites=sites)
     assert (
-        status == "FAIL" and "replayed step 1 launches 'cudnn_kernel_frost_gdn_decode_fused_" in line and line.endswith(here)
+        status == "FAIL" and "replayed step 1 launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_" in line and line.endswith(here)
     ), "the second step is held as the first"
     # a step launched from Python that is not the plan's: the fill has no place, and the line fails beside the kernel check's own
     assert census.recorded_step([[*step[:place], *step[place + 1 :]]], [replayed()], 1, 3, sites=sites) == (
@@ -3749,7 +3749,7 @@ def test_what_only_a_recording_holds_is_held_at_its_place_under_the_kernel_check
     assert census.recording_only(shared) == [(1, one)] and census.recording_only(apart) == [(1, one), (2, other)]
     assert census.recorded_step([short], [[*once, *tail]], sites=shared)[0] == "PASS"
     status, line = census.recorded_step([short], [[*twice, *tail]], sites=shared)
-    assert status == "FAIL" and "at launch 3, where the step launched from Python launches 'cudnn_kernel_frost_gdn_decode_fused_" in line
+    assert status == "FAIL" and "at launch 3, where the step launched from Python launches 'cudnn_kernel_cutlass_frost_gdn_decode_fused_" in line
     status, line = census.recorded_step([short], [[*twice, *tail]], sites=apart)
     assert status == "PASS" and line.count("with 1 launch that only a recording holds -- ") == 2 and "in front of linear_attention.step (layer 1) --" in line
     status, line = census.recorded_step([short], [[*once, *tail]], sites=apart)

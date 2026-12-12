@@ -2934,8 +2934,8 @@ def test_what_only_a_recording_holds_is_counted_by_name_when_the_step_is_recorde
         "_ZN7cutlass13device_kernelINS_4gemm6kernel13GemmUniversalIN4cute5tupleIJiiiiEEENS1_10collective13CollectiveMmaINS1_35MainloopSm100TmaUmmaWarpSpecialized"
         "ILi13ELi2ELi4ENS5_IJNS4_1CILi1EEESB_SB_EEENS_4arch5Sm100EEENS5_IJNSA_ILi64EEESG_NSA_ILi128EEEEEENS_12float_e4m3_tE"
     )
-    norm, splitk = "cudnn_kernel_frost_add_rms_norm_quant_h5120", "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm100_splitk"
-    swiglu, projection = "cudnn_kernel_frost_swiglu_fp4_decode_h5120", "cudnn_kernel_frost_fp8_projection_decode_n16384k5120"
+    norm, splitk = "cudnn_kernel_cutlass_frost_add_rms_norm_quant_h5120", "kernel_cutlass_kernel_flashinfergemmkernelsdense_blockscaled_gemm_sm100_splitk"
+    swiglu, projection = "cudnn_kernel_cutlass_frost_swiglu_fp4_dec_h5120", "cudnn_kernel_cutlass_frost_fp8_projection_decode_n16384k5120"
     step = [  # (block, layer, the kernel's id, who compiled it, its name in a node): the wiring of the two-layer model on the stack native
         (
             "embedding",
@@ -2946,22 +2946,22 @@ def test_what_only_a_recording_holds_is_counted_by_name_when_the_step_is_recorde
         ),
         ("add_norm_quantize", 0, "add_norm_quant", "cuDNN FE", norm),
         ("projection.fp8.in", 0, "fp8_projection", "cuDNN FE", projection),
-        ("linear_attention.step", 0, "gdn_decode_fused", "cuDNN FE", "cudnn_kernel_frost_gdn_decode_fused_Cfg"),
+        ("linear_attention.step", 0, "gdn_decode_fused", "cuDNN FE", "cudnn_kernel_cutlass_frost_gdn_decode_fused_Cfg"),
         ("projection.fp8.out", 0, "cublaslt_fp8_gemm", "FlashInfer", multiply),
         ("add_norm_quantize", 0, "add_norm_quant", "cuDNN FE", norm),
         ("mlp.gate_up", 0, "swiglu_fp4", "cuDNN FE", swiglu),
         ("mlp.down", 0, "fi_mm_fp4", "FlashInfer", splitk),
         ("add_norm_quantize", 1, "add_norm_quant", "cuDNN FE", norm),
         ("projection.fp8.in", 1, "fp8_projection", "cuDNN FE", projection),
-        ("attention.prepare", 1, "attention_prepare", "cuDNN FE", "cudnn_kernel_frost_attention_prepare_h24"),
+        ("attention.prepare", 1, "attention_prepare", "cuDNN FE", "cudnn_kernel_cutlass_frost_attn_prep_h24"),
         ("attention.core", 1, "fi_decode_attention", "FlashInfer", "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64MultiCtas"),
-        ("attention.gate_quantize", 1, "gate_quant", "cuDNN FE", "cudnn_kernel_frost_attention_gate_quant_Cfg"),
+        ("attention.gate_quantize", 1, "gate_quant", "cuDNN FE", "cudnn_kernel_cutlass_frost_attention_gate_quant_Cfg"),
         ("projection.fp8.out", 1, "cublaslt_fp8_gemm", "FlashInfer", multiply),
         ("add_norm_quantize", 1, "add_norm_quant", "cuDNN FE", norm),
         ("mlp.gate_up", 1, "swiglu_fp4", "cuDNN FE", swiglu),
         ("mlp.down", 1, "fi_mm_fp4", "FlashInfer", splitk),
         ("add_norm_quantize", 2, "add_norm_quant", "cuDNN FE", norm),
-        ("output_head.quantize", -1, "row_quantize_fp4", "cuDNN FE", "cudnn_kernel_frost_row_quantize_fp4_w5120"),
+        ("output_head.quantize", -1, "row_quantize_fp4", "cuDNN FE", "cudnn_kernel_cutlass_frost_row_quantize_fp4_w5120"),
         (
             "output_head",
             -1,
