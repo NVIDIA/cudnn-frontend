@@ -12,7 +12,7 @@ pytestmark = [pytest.mark.L0, requires_dsl, pytest.mark.skipif(_SM not in (120, 
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("dims", [(512, 512), (504, 248), (264, 8)])
+@pytest.mark.parametrize("dims", [(512, 512), (504, 248), (264, 8), (128, 384)])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_native_wide_thd(dtype, dims, deterministic):
     from cudnn.sdpa.bwd.api_dsl_sm120_wide import SdpaBwdDslSm120Wide

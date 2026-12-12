@@ -62,7 +62,7 @@ _SM90_WIDE = "SdpaBwdDslSm90Wide"
 _SM90_TWO_SUBGROUP = "SdpaBwdDslSm90TwoSubgroup"
 _SM100_TWO_SUBGROUP = "SdpaBwdDslSm100TwoSubgroup"
 _SM100_WIDE576 = "SdpaBwdDslSm100Wide576"
-# A part running the SM80 two-subgroup body: its wide adapter above D_QK 256, this one up to it.
+# A part running the SM80 two-subgroup body: its wide adapter when D_QK or D_V is above 256, this one otherwise.
 _SM80_BODY_UP_TO_D256 = {_SM90_WIDE: _SM90_TWO_SUBGROUP, _SM100_WIDE576: _SM100_TWO_SUBGROUP}
 _SM100_D128_FP8 = "SdpaBwdDslSm100D128Fp8"
 _SM100_D192 = "SdpaBwdDslSm100D192"
@@ -934,7 +934,7 @@ def _sm120_spec() -> EngineSpec:
 
 
 def _sm120_f16_fused_spec() -> EngineSpec:
-    """The row's dense body for D_QK <= 256."""
+    """The row's dense body for D_QK and D_V up to 256."""
     from .kernels.sm120.f16_fused.host import lower
 
     return explicit_engine(
@@ -954,10 +954,10 @@ def _sm120_f16_fused_spec() -> EngineSpec:
 
 
 def _sm120_f16_two_subgroup_spec() -> EngineSpec:
-    """The SM80 two-subgroup body compiled for SM120: THD graphs and every D_QK > 256."""
+    """The SM80 two-subgroup body compiled for SM120: THD graphs and every graph with D_QK or D_V above 256."""
     from .kernels.sm120.f16_two_subgroup.host import lower
 
-    # A dense graph reaches it only above D_QK 256, where the tile is 16 x 16.
+    # A dense graph reaches it only with a head dim above 256, where the tile is 16 x 16.
     return explicit_engine(
         _sm120_spec(),
         _sm120_half.TWO_SUBGROUP,
@@ -1141,7 +1141,10 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
 
     legal = legal_implementations(spec.capabilities, facts)
     selected = spec.capabilities.implementation if spec.capabilities.implementation in legal else legal[0] if legal else None
-    if selected == _sm120_half.TWO_SUBGROUP and facts.d_qk > 256:
+    from .sm120_wide_contract import is_wide
+
+    wide = is_wide(facts.d_qk, facts.d_v)
+    if selected == _sm120_half.TWO_SUBGROUP and wide:
         from .api_dsl_sm120_wide import SdpaBwdDslSm120Wide
 
         adapter_cls = SdpaBwdDslSm120Wide
@@ -1149,11 +1152,11 @@ def lower_dsl_bwd(spec: EngineSpec, facts: "ga.SdpaGraphFacts", requested: Any =
         from .api_dsl_sm120_thd import SdpaBwdDslSm120Thd
 
         adapter_cls = SdpaBwdDslSm120Thd
-    elif api_type in (_SM80, _SM89) and facts.d_qk > 256:
+    elif api_type in (_SM80, _SM89) and wide:
         from .api_dsl_sm80_wide import SdpaBwdDslSm80Wide
 
         adapter_cls = SdpaBwdDslSm80Wide
-    elif api_type in _SM80_BODY_UP_TO_D256 and facts.d_qk <= 256:
+    elif api_type in _SM80_BODY_UP_TO_D256 and not wide:
         adapter_cls = _adapter(_SM80_BODY_UP_TO_D256[api_type])
     else:
         adapter_cls = _adapter(api_type)

@@ -1877,7 +1877,7 @@ THD or unsupported masks.
 
 ## SM120 wide half backward
 
-For eight-aligned `256 < D_QK <= 576` and `0 < D_V <= min(D_QK, 512)`, the native
+For eight-aligned head pairs with `D_QK` or `D_V` above 256, `D_QK <= 576` and `D_V <= 512`, the native
 FP16/BF16 backward path supports `use_deterministic_algorithm=True` on the
 FE graph (`deterministic=True` on the standalone adapter). A fixed-order
 relay orders dQ accumulation independently for each gradient-column partition;
@@ -1892,7 +1892,7 @@ validation also covers the wide deterministic path. These are runtime-specific
 results; they do not guarantee bitwise identity across GPUs or software
 versions, or extend the generally unordered through-D256 THD path above.
 
-The same body serves `256 < D_QK <= 512` on cc 8.0 through the SM80 backward
+The same body serves these head pairs on cc 8.0 through the SM80 backward
 row and on cc 8.6 and cc 8.9 through the SM89 rows, with the same deterministic contract. The D512 GQA
 bottom-right causal THD configuration with a left window preserves dQ/dK/dV
 raw bytes across repeat execution, batch reordering/duplication and
@@ -1907,6 +1907,11 @@ above, and on cc 10.0, 10.3 and 10.7 through `sdpa_bwd_sm100_f16_two_subgroup`. 
 D576/V512 form of the same THD configuration passes the same replay, batch and
 capture checks on cc 8.0, 8.6, 8.9, 9.0, 10.0, 10.3, 10.7 and 12.0 (RTX 5090), in
 FP16 and BF16.
+
+A value head wider than the query head (`D_V > D_QK` with `D_V` above 256)
+computes on the 512/512 geometry through the same engines. The D256/V512 form
+of the same THD configuration passes the same replay, batch and capture checks
+on cc 8.0, 8.6, 8.9, 9.0, 10.0, 10.3, 10.7 and 12.0 (RTX 5090), in FP16 and BF16.
 
 Up to D_QK 256 the rows of cc 9.0 (`sdpa_bwd_sm90_f16_two_subgroup`) and of
 cc 10.0, 10.3 and 10.7 (`sdpa_bwd_sm100_f16_two_subgroup`) run the SM80

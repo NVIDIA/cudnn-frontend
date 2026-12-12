@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Wide half backward off the SM120 line: the SM120 wide body on cc 8.0, 8.6, 8.9 and 9.0 (256 < D_QK <= 576) and, above
-D_QK 512 only, on cc 10.0, 10.3 and 10.7. The (576, 512) geometry checks also run on the SM120 line.
+"""Wide half backward off the SM120 line: the SM120 wide body on cc 8.0, 8.6, 8.9, 9.0, 10.0, 10.3 and 10.7 (D_QK or D_V
+above 256, D_QK up to 576, D_V up to 512). The (576, 512) geometry and the wider-value-head checks also run on the SM120 line.
 
 The declaration cases need no GPU of the family; the GPU cases check every gradient against an FP64 reference.
 """
@@ -47,7 +47,11 @@ _ON_D576 = pytest.mark.skipif(_SM not in _ROWS and _SM not in _D576, reason="req
         (448, 128, True),
         (576, 512, True),
         (544, 256, True),
-        (320, 384, False),
+        (320, 384, True),
+        (64, 384, True),
+        (256, 512, True),
+        (8, 264, True),
+        (384, 520, False),
         (520, 520, False),
         (576, 576, False),
         (584, 512, False),
@@ -93,6 +97,9 @@ def test_wide_adapter_is_the_sm120_wide_body(engine, cc):
         (320, 320, True),
         (128, 128, True),
         (64, 128, True),
+        (64, 384, True),
+        (384, 512, True),
+        (256, 520, False),
         (576, 576, False),
         (584, 512, False),
     ],
@@ -180,6 +187,18 @@ def test_d576_dense_matches_fp64(dt, d, causal, bottom_right, hq, hkv, sq, sk):
     _dense_case(dt, d[0], d[1], causal, bottom_right, 2, hq, hkv, sq, sk)
 
 
+@_ON_D576
+@pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize(
+    "d,causal,bottom_right,hq,hkv,sq,sk",
+    [((64, 384), True, False, 4, 4, 300, 300), ((256, 512), True, True, 8, 2, 257, 513), ((384, 512), False, False, 2, 2, 129, 65)],
+    ids=["d64x384-causal", "d256x512-gqa-bottom-right", "d384x512-dense-tail"],
+)
+def test_wide_value_head_wider_than_query_head_matches_fp64(dt, d, causal, bottom_right, hq, hkv, sq, sk):
+    """A value head above 256 that is wider than the query head computes on the (512, 512) geometry."""
+    _dense_case(dt, d[0], d[1], causal, bottom_right, 2, hq, hkv, sq, sk)
+
+
 @pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("scale", [-0.1, 0.0], ids=["negative-scale", "zero-scale"])
 @pytest.mark.parametrize(
@@ -231,6 +250,12 @@ def test_wide_packed_backward_matches_fp64(monkeypatch, d, dv, causal):
 @pytest.mark.parametrize("causal", [False, True], ids=["mask-free", "causal"])
 def test_d576_packed_backward_matches_fp64(monkeypatch, causal):
     _packed_case(monkeypatch, 576, 512, causal)
+
+
+@_ON_D576
+@pytest.mark.parametrize("causal", [False, True], ids=["mask-free", "causal"])
+def test_wide_value_head_wider_than_query_head_packed_matches_fp64(monkeypatch, causal):
+    _packed_case(monkeypatch, 128, 384, causal)
 
 
 def _packed_case(monkeypatch, d, dv, causal):
@@ -365,6 +390,15 @@ def test_d576_deterministic_replay_batch_and_capture(dtype):
     from test_sdpa_bwd_sm120_wide import check_deterministic_replay_batch_and_capture
 
     check_deterministic_replay_batch_and_capture(dtype, _graph_case, None, dims=(576, 512))
+
+
+@_ON_D576
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_wide_value_head_wider_than_query_head_deterministic_replay_batch_and_capture(dtype):
+    """The same replay, batch and capture checks with a value head wider than the query head."""
+    from test_sdpa_bwd_sm120_wide import check_deterministic_replay_batch_and_capture
+
+    check_deterministic_replay_batch_and_capture(dtype, _graph_case, None, dims=(256, 512))
 
 
 @_ON_FAMILY

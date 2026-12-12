@@ -42,7 +42,7 @@ def test_frost_thd_sm120_admission(packing, dtype):
     [
         ({"d_qk": 257, "d_v": 128}, "8"),
         ({"d_qk": 127, "d_v": 120}, "8"),
-        ({"d_qk": 64, "d_v": 264}, "256"),
+        ({"d_qk": 64, "d_v": 520}, "512"),
         ({"has_sink": True}, "sink"),
         ({"scale": float("inf")}, "finite"),
         ({"scale": float("nan")}, "finite"),
@@ -86,10 +86,22 @@ def test_frost_dense_sm120_eligibility_unchanged():
     assert engines.mismatch(row.capabilities, dense) == "this graph is owned by the explicit implementation engine sdpa_bwd_sm120_f16_fused"
 
 
-@pytest.mark.parametrize("dims,served", [((64, 128), True), ((8, 256), True), ((128, 192), True), ((64, 264), False), ((320, 384), False)])
+@pytest.mark.parametrize(
+    "dims,served",
+    [
+        ((64, 128), True),
+        ((8, 256), True),
+        ((128, 192), True),
+        ((64, 264), True),
+        ((320, 384), True),
+        ((256, 512), True),
+        ((64, 520), False),
+        ((520, 576), False),
+    ],
+)
 def test_frost_dense_sm120_value_head_wider_than_query_head(dims, served):
     dense = facts(device_cc=(12, 0), thd=False, padded=False, d_qk=dims[0], d_v=dims[1], h_kv=1)
-    owner = "sdpa_bwd_sm120_f16_fused" if dims[0] <= 256 else "sdpa_bwd_sm120_f16_two_subgroup"
+    owner = "sdpa_bwd_sm120_f16_fused" if max(dims) <= 256 else "sdpa_bwd_sm120_f16_two_subgroup"
     assert (engines.mismatch(next(s for s in engines.ENGINE_SPECS if s.name == owner).capabilities, dense) is None) == served
 
 
@@ -107,7 +119,7 @@ def test_frost_thd_tile_domain_is_exact(tile_m, tile_n, accepted):
     assert (result is None) == accepted
 
 
-@pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128), (256, 256), (248, 184)])
+@pytest.mark.parametrize("dims", [(64, 64), (128, 128), (192, 128), (256, 256), (248, 184), (64, 264), (256, 512)])
 def test_frost_thd_gqa_wide_admission(dims):
     assert reason(d_qk=dims[0], d_v=dims[1], h_kv=1) is None
 
@@ -147,7 +159,7 @@ def test_frost_thd_sm120_q_envelope_launch_boundary(batch):
 
 
 @pytest.mark.parametrize("thd", [False, True])
-@pytest.mark.parametrize("dims", [(264, 8), (504, 248), (512, 512), (576, 512)])
+@pytest.mark.parametrize("dims", [(264, 8), (504, 248), (512, 512), (576, 512), (64, 384), (384, 512)])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_wide_native_row_and_knobs(thd, dims, deterministic):
     from cudnn.sdpa.bwd.heuristics import default_knobs

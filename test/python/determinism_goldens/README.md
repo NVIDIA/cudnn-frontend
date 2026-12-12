@@ -978,6 +978,12 @@ a two-subgroup row; each joins the existing parametrized suite of its body.
   `sdpa/frost/test_sdpa_bwd_sm120_wide.py::test_packed_up_to_d256_deterministic_replay_batch_and_capture`
   runs the wide suite's replay, batch and capture check at D64 and D256, FP16
   and BF16; it takes no golden.
+- The wide body serves a value head wider than the query head (`D_V > D_QK`
+  with `D_V` above 256, up to 512) on every part that runs it; it declined such
+  a pair before, and the kernel is unchanged.
+  `sdpa/frost/test_sdpa_bwd_wide_sm80.py::test_wide_value_head_wider_than_query_head_deterministic_replay_batch_and_capture`
+  runs the wide suite's replay, batch and capture check at D256/V512, FP16 and
+  BF16, on each part's row; it takes no golden.
 - `sdpa/frost/test_sdpa_fwd_thd_sm80.py` runs on cc 9.0, 10.0, 10.3, 10.7 and
   12.x through `sdpa_fwd_prefill_sm80_later_parts`, the SM80 forward bodies
   compiled for the part. Its replay cases
@@ -1000,6 +1006,8 @@ a two-subgroup row; each joins the existing parametrized suite of its body.
 | cc 9.0, 10.0, 10.3, 10.7 | `test_sdpa_bwd_wide_sm80.py -k two_subgroup_deterministic` | 4 passed on each |
 | cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_sm120_wide.py -k test_deterministic_replay` | 2 skipped at the golden comparison, after the replay, batch and capture byte checks (no golden of this runtime) |
 | cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_sm120_wide.py -k packed_up_to_d256_deterministic` | 4 passed |
+| cc 8.0, 8.6, 8.9, 9.0, 10.0, 10.3, 10.7 | `test_sdpa_bwd_wide_sm80.py -k value_head_wider_than_query_head_deterministic` | 2 passed on each |
+| cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_wide_sm80.py -k value_head_wider_than_query_head_deterministic` | 2 passed |
 | cc 12.0 (RTX 5090, 170 SMs) | `test_sdpa_bwd_dsl_sm120.py`, `test_sdpa_bwd_sm120_wide.py`, `test_sdpa_bwd_thd_sm120.py`, `test_frost_sdpa_bias_sm120_determinism.py` | all passed or skipped at a golden comparison; none failed |
 
 Runtime on every device: PyTorch 2.15.0+cu132, CUDA 13.2, cuDNN 92900, CuTe DSL

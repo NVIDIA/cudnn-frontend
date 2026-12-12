@@ -11,9 +11,14 @@ WIDE_PARTS = SM80_WIDE_PARTS + SM90_WIDE_PARTS + SM100_WIDE_PARTS
 WIDE576_DQK_MAX = 576  # the (576, 512) geometry serves 512 < D_QK <= 576
 
 
+def is_wide(dq, dv):
+    """Whether a head pair computes on a wide geometry: either width above 256."""
+    return max(dq, dv) > 256
+
+
 def validate_bounds(batch, heads, kv_heads, sq, skv, dq, dv, cap_q, cap_kv, scale, thd, deterministic=False):
-    if not (256 < dq <= WIDE576_DQK_MAX and 0 < dv <= min(dq, 512) and dq % 8 == dv % 8 == 0):
-        raise ValueError(f"SM120 wide backward requires eight-aligned 256 < D_QK <= {WIDE576_DQK_MAX} and 0 < D_V <= min(D_QK, 512)")
+    if not (is_wide(dq, dv) and 0 < dq <= WIDE576_DQK_MAX and 0 < dv <= 512 and dq % 8 == dv % 8 == 0):
+        raise ValueError(f"SM120 wide backward requires eight-aligned 0 < D_QK <= {WIDE576_DQK_MAX} and 0 < D_V <= 512 with one of them above 256")
     if not (0 < batch <= 65535 and 0 < heads <= 65535 and kv_heads > 0 and heads % kv_heads == 0):
         raise ValueError("SM120 wide backward batch/head counts exceed grid limits or H_Q is not divisible by H_KV")
     if not (0 < sq <= 2**31 - 64 and 0 < skv <= 2**31 - 64 and batch * sq < 2**31 and batch * skv < 2**31):

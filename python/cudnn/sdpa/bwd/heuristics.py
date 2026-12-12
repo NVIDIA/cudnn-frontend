@@ -35,8 +35,9 @@ def _sm120_default_tiles(facts) -> Optional[Tuple[int, int]]:
     """The SM120 f16 kernel's default (q_tile, kv_tile) for these head dims
     (``config_sm120.DEFAULT_TILES``, keyed by the padded d_qk the kernel runs at)."""
     from .config_sm120 import DEFAULT_TILES, padded_head_dims
+    from .sm120_wide_contract import is_wide
 
-    if facts.d_qk > 256:
+    if is_wide(facts.d_qk, facts.d_v):
         return (16, 16)
     if facts.thd:
         from .sm120_thd_contract import native_tiles
