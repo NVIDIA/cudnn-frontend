@@ -188,6 +188,17 @@ class NormGraphFacts:
     dbias_t: Any = None
 
 
+def quantize_coverage_mismatch(facts: NormGraphFacts) -> Optional[str]:
+    """Why some ``block_scale_quantize`` of the graph is not a quantization in Y's epilogue (one of X, say), else None.
+    A plan of the norm and Y's epilogue writes no other quantizer's codes or scales."""
+    covered = facts.y_epilogue.quantizes if facts.y_epilogue is not None else ()
+    for node in facts.quantize_nodes:
+        q = _port(dict(getattr(node, "outputs", {}) or {}), "Y")
+        if not any(q is quantize.q_t for quantize in covered):
+            return "every block_scale_quantize must quantize Y"
+    return None
+
+
 def rowwise_axes_mismatch(facts: NormGraphFacts) -> Optional[str]:
     """Reject layerwise graph reductions the flattened row kernels cannot represent."""
     if facts.variant not in (NormVariant.LAYER_NORM, NormVariant.RMS_NORM) or facts.adaptive or facts.scale_t is None:

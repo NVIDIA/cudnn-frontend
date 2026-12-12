@@ -661,7 +661,7 @@ def build_block_quant(
         q_i, sf = graph.block_scale_quantize(y, block_size=block, global_scale=gt, name=f"quantize{i}")
         q_i.set_data_type(code_dtype)
         if i == 0:
-            q = q_i.set_output(True)
+            q = q_i.set_output(True).set_dim(list(x.shape)).set_stride(_packed(x.shape))
         sf.set_output(True).set_data_type(sf_dtype)
         if sf_layout == "128x4":
             sf.set_reordering_type(cudnn.tensor_reordering.F8_128x4)
