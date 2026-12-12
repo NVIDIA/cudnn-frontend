@@ -29,7 +29,10 @@ in that layout, and the adapter takes the pool's two halves and the rows of the 
 says so as well (``attended_tables``): the session then builds its state with the page table and the lengths of the
 run's maximum length -- the constant every block is handed in its options (``max_model_len``) -- and the adapter takes
 its rows of both from the cache (``state.PagedKvCache.attended``).  An adapter whose call a recorded launch sequence
-can hold says so (``captures``): a plan every block of which says it can have its step recorded once and replayed.
+can hold says so (``captures``): a plan every block of which says it can have its step recorded once and replayed.  An
+adapter whose entry issues launches inside a recording that a step launched from Python does not have -- the
+initialisation of scratch the entry keeps per recording -- states them (``recording_only(rows)``,
+:class:`model_samples.census.RecordingOnly`): the recorded step is held to exactly those, by name, count and place.
 """
 
 from __future__ import annotations
@@ -231,6 +234,12 @@ class BlockBase:
         """What the block's entry states about its launch at ``rows`` (at the call site ``site``, for a row whose entry is
         called in several forms); ``None``: this block has no entry that states one."""
         return None
+
+    def recording_only(self, rows: int, site: str = "") -> tuple:
+        """The launches a recording of a step at ``rows`` holds for this block that the step launched from Python does not
+        (``census.RecordingOnly``): none.  An adapter whose entry initialises scratch of its own inside a recording
+        states them, with where the entry says so."""
+        return ()
 
 
 def factories() -> Dict[str, Callable]:
