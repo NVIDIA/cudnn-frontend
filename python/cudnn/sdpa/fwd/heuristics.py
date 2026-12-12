@@ -2735,6 +2735,28 @@ def _prefer_thd_pack_gqa(caps: Capabilities, facts) -> bool:
     )
 
 
+SM100_MASK_FREE_THD_PACK_MAX_S_Q = 512
+
+
+def _sm100_short_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
+    """Nonpaged mask-free THD d128 bf16 GQA prefill on the SM100 half row whose longest sequence is at most
+    SM100_MASK_FREE_THD_PACK_MAX_S_Q tokens: packing leads. Longer sequences keep unpacked first (no measured gain), and a graph the
+    native split serves keeps its own order."""
+    return (
+        _sm100_f16(caps, facts)
+        and facts.dtype == cudnn.data_type.BFLOAT16
+        and (facts.d_qk, facts.d_v) == (128, 128)
+        and facts.thd
+        and not facts.has_paged_kv
+        and not facts.causal
+        and facts.window_left is None
+        and not facts.has_epilogue_gate
+        and not _thd_decode_leg(caps, facts)
+        and facts.s_q <= SM100_MASK_FREE_THD_PACK_MAX_S_Q
+        and nonpaged_thd_split_choice(caps, facts)[0] <= 1
+    )
+
+
 def _requires_divisible(caps: Capabilities, facts, knobs: Optional[SdpaFwdKnobs] = None, tile_m: int = 128) -> bool:
     """``pack_gqa_requires_divisible`` as the row prefers it. Where the Rubin policy row's owner packs a whole group that leaves
     dead tail rows, the plan offers packing for such a group only on decode-shaped graphs, whose S_q tokens fit one cluster of
@@ -2792,7 +2814,7 @@ def _pack_gqa_points(caps: Capabilities, facts, tile_m: int, cga: Optional[int] 
         # Other envelope widths, exact D256 included, keep their order (unmeasured as a default).
         packed_shape = _selected_d_shape(caps, facts, SdpaFwdKnobs(pack_gqa=True, split_kv=split_kv, cga=cga))
         measured = (facts.d_qk, facts.d_v) in ((192, 192), (512, 512)) and _rubin_paged_thd_pack(facts, packed_shape, split_kv, cga)
-        prefer = _prefer_thd_pack_gqa(caps, facts) or measured
+        prefer = _prefer_thd_pack_gqa(caps, facts) or measured or _sm100_short_mask_free_thd_pack(caps, facts)
         return (True, False) if prefer else (False, True)
     tile_q = _pack_gqa_tile_q(caps, facts, tile_m, cga)
     if caps.sm_lo == 90 and caps.sm_hi == 90:
