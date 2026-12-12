@@ -140,6 +140,7 @@ arbitrary user callbacks.
 | `AttentionGateQuantDecode` (attention gate + quantize decode step) | fprop (inference step) | BF16 in; FP8 E4M3 out | Unsupported | SM103: Supported; SM100: Unverified | Supported |
 | `AttentionGateRowQuantDecode` (attention gate + per-row FP8 quantization of decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `Fp8ProjectionDecode` (FP8 split-K projection for decode rows) | fprop (inference step) | FP8 E4M3 in, one FP32 scale; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`, Unverified at the other served geometries | Supported at `ProjectionGeometry(4608, 8192)` and `(8192, 2048)`; Unverified at the other served geometries |
+| `Fp8ProjectionDecode` with `scale_form="per_channel_row"` (the same projection with one scale per weight row and one per activation row) | fprop (inference step) | FP8 E4M3 in, one FP32 scale per weight row and one per activation row; BF16 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `AddNormQuantDecode` (add + RMSNorm + quantize decode step) | fprop (inference step) | BF16 in; BF16, FP8 E4M3 or NVFP4 out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `NormPairQuantDecode` (two RMSNorms + per-row FP8 quantization of both halves for decode rows) | fprop (inference step) | BF16 in; FP8 E4M3 codes with one FP32 scale per row out; FP32 accumulate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
 | `SwigluFp4Decode` (block-scaled FP4 gate / up product with SwiGLU for decode rows) | fprop (inference step) | FP4 E2M1 in / out with E4M3 block scales; FP32 accumulate; BF16 intermediate | Unsupported | SM100: Supported; SM103: Unverified | Unverified |
@@ -785,7 +786,8 @@ for replay, batch-invariance, and stress-test results.
   computed from the compiled kernel and is unverified on a device. No
   backward entry point exists.
 - FP8 projection for decode rows (`Fp8ProjectionDecode`): no determinism
-  switch. The result bytes are a function of `(geometry, split_k)` on one
+  switch. The result bytes are a function of
+  `(geometry, split_k, scale_form)` on one
   runtime: the number of K slices is fixed when the entry is built (given, or
   a function of the geometry alone -- never of the row count or of the part),
   and every other knob, including the pick per row count and part and the
@@ -806,8 +808,26 @@ for replay, batch-invariance, and stress-test results.
   not been run. Goldens are committed for one cc 10.3 runtime (the first three
   classes) and for one cc 10.0 runtime (all seven); on any other runtime the
   status rests on the replay and batch-invariance cells and the golden
-  comparison is not covered. No backward entry point exists. SM90 and SM120
-  are declined by type.
+  comparison is not covered. The per-channel-row scale form
+  (`scale_form="per_channel_row"`: one fp32 scale per weight row times one per
+  activation row, the product formed first in fp32, then the sum times it) is
+  another numerics attribute fixed when the entry is built, and five more
+  classes: `ProjectionGeometry(5120, 10240)` at split 2,
+  `ProjectionGeometry(14336, 5120)` at split 1, `ProjectionGeometry(5120, 6144)`
+  at split 2, `ProjectionGeometry(34816, 5120)` at split 4 and
+  `ProjectionGeometry(5120, 17408)` at split 2. A row brings its own scale
+  wherever it is placed, so the batch-invariance statement is the same one.
+  The replay, batch-invariance and golden cells of these five classes are in
+  the suite. The five classes are verified on cc 10.0 only (148 SMs, one
+  visible device), with CuTe DSL 4.8.0 compiling with CUDA 13.4 and with its
+  CUDA 12.9 compiler flavor: replay and batch invariance at every row count
+  1 .. 32, and fifteen goldens (five classes at three token tiles) committed
+  for that one cc 10.0 runtime and compared strictly under both flavors. The
+  entry admits the five classes on cc 10.3 and cc 10.7, where they have not
+  been run: their status is Unverified there. Another DSL version and an
+  aarch64 host were not run with the form either, and on a runtime other
+  than the recorded one the golden comparison is not covered. No backward
+  entry point exists. SM90 and SM120 are declined by type.
 - Add + RMSNorm + quantize decode step (`AddNormQuantDecode`): no
   determinism switch and no numerics knob. A row's sum of squares is one
   fixed tree whose shape is a function of `hidden` alone (a fused chain over

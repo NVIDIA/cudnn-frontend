@@ -3019,7 +3019,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `moe/frost/test_shared_expert_decode_determinism.py` | `SharedExpertDecode` (the shared-expert decode kernel pair, `Geometry(HIDDEN, INTERMEDIATE)`) | BF16 output `y`, the inter-launch BF16 `act` and FP32 `gate_part` scratch rows | — (inference-only step kernels; no backward) |
 | `attention_gate/frost/test_gate_quant_decode_determinism.py` | `AttentionGateQuantDecode` (the attention gate + quantize decode step, rows 1 .. 160) | FP8 E4M3 output `out` | — (inference-only step kernel; no backward) |
 | `attention_gate/frost/test_gate_row_quant_decode_determinism.py` | `AttentionGateRowQuantDecode` (the attention gate + row quantize decode step, width 6144, rows 1 .. 160) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
-| `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` | `Fp8ProjectionDecode` (the FP8 split-K projection for decode rows, `ProjectionGeometry(OUT_FEATURES, IN_FEATURES)` at a fixed `split_k`) | BF16 output `out` (the entry's only result) | — (inference-only step kernel; no backward) |
+| `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` | `Fp8ProjectionDecode` (the FP8 split-K projection for decode rows, `ProjectionGeometry(OUT_FEATURES, IN_FEATURES)` at a fixed `split_k` and a fixed `scale_form`) | BF16 output `out` (the entry's only result) | — (inference-only step kernel; no backward) |
 | `norm/frost/test_add_norm_quant_decode_determinism.py` | `AddNormQuantDecode` (the add + RMSNorm + quantize decode step, hidden 5120, rows 1 .. 1024) | the updated BF16 residual, BF16 output `out`, FP8 E4M3 or packed E2M1 `codes`, the NVFP4 E4M3 block `scales` | — (inference-only step kernel; no backward) |
 | `norm/frost/test_norm_pair_quant_decode_determinism.py` | `NormPairQuantDecode` (the norm pair + quantize decode step, hidden 5120 per half, rows 1 .. 1024) | E4M3 `codes` of both halves, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
 | `attention_prepare/frost/test_attention_prepare_decode_determinism.py` | `AttentionPrepareDecode` (the attention preparation decode step, 24 query and 4 key/value heads of width 256, tokens 1 .. 1024) | BF16 `q_out` and `gate_out`, the K and V rows of the paged cache | — (inference-only step kernel; no backward) |
@@ -6693,6 +6693,47 @@ instead of comparing); the 21 records hold the input and output hashes of the co
 committed; `pytest <module> -m L0 -q -rs -n 0 -k "not performance_arms"` -> 417 passed, 1 skipped, and `-k performance_arms` -> 105
 passed.  With its CUDA 12.9 compiler flavor: the same determinism command -> 531 passed, and its 21 records hold the committed
 hashes too; the functional module was not run in that combination.
+
+The per-channel-row scale form (`scale_form="per_channel_row"`: one fp32 scale per weight row times one per activation row, the
+product formed first in fp32) adds five byte classes to the suite: `ProjectionGeometry(5120, 10240)` at `split_k` 2,
+`ProjectionGeometry(14336, 5120)` at `split_k` 1, `ProjectionGeometry(5120, 6144)` at `split_k` 2, `ProjectionGeometry(34816, 5120)` at
+`split_k` 4 and `ProjectionGeometry(5120, 17408)` at `split_k` 2 (case ids end in `-chanrow`; two of them share geometry and split with
+a per-tensor class and are other byte classes).  The table and the records above count the seven per-tensor classes.  With all
+twelve the suite collects 902 cases (901 on a device, 1 host-only): `test_replay` 384, `test_replay_on_a_fresh_entry_and_fresh_operands`
+36, `test_batch_invariance` 372, `test_inserting_or_removing_a_row_keeps_the_other_rows_bytes` 36,
+`test_duplicated_row_and_redrawn_neighbours` 12, `test_pick_arms_cover_other_ring_depths_at_every_class` 1, `test_pick_is_byte_neutral`
+12, `test_inputs_are_not_modified` 12, `test_thirty_two_to_thirty_three_rows_is_the_typed_decline` 1, `test_golden` 36 -- the five new
+classes are 375 of them (160, 15, 155, 15, 5, 0, 5, 5, 0 and 15).  In that form a row's scale is a function of the row's own bytes, so
+a row brings its scale wherever a cell places it (alone, in a batch, permuted, inserted); the fp64 reference takes the per-element
+scale product under the form's own bound (one more fp32 rounding than the per-tensor bound, stated for normal-range products); and
+the form ships the late tensor-memory release only, so `test_pick_is_byte_neutral` compares its arms with that one order, without an
+early-release twin, and with both weight tiles at the `split_k` 1 class alone: at a `split_k` above one the form takes the 64-row
+weight tile only (a given 128-row form is declined by name).  In `test_fp8_projection_decode.py` the arms cell holds 176 cases (15
+arms per class, 14 at the four per-channel-row classes with a `split_k` above one) and the warm stress of the classes run as written
+20.  Golden names: `fp8-projection-decode-n<OUT>-k<IN>-split<S>-tile<T>-chanrow`, 15
+files per runtime (5 classes x 3 token tiles).  One set is committed: the 15 files of the five classes in the cc 10.0 runtime
+directory `c84dd9abaee769b4/`, recorded on cc 10.0 by the suite's own golden cases after its other cases of the five classes had
+passed on that part.  On every other runtime their 15 `test_golden` cases skip by default and fail under `CUDNN_DETERMINISM_GOLDENS`
+(a missing file).  The 21 + 9 committed files of the per-tensor classes are unchanged.
+
+GPU coverage of the per-channel-row form: cc 10.0 only (replay, batch invariance, goldens).  The five classes were not run on cc 10.3
+or cc 10.7, where the entry admits them and the status page reads Unverified.
+
+cc 10.0 record of the per-channel-row form, all twelve classes: the part and the runtime of the cc 10.0 record above (cc 10.0, 148
+SMs, one visible device; x86 host, Python 3.10; torch 2.13.0+cu130, CUDA 13.0, driver API 13010, cuDNN 92700, nvidia-cutlass-dsl
+4.8.0, tvm-ffi 0.1.13.post3 -- the `runtime` block of the files in `c84dd9abaee769b4/`).  The GPU is shared with
+other users: these are functional runs, and no timing was taken on it.  One in-process pytest run per command (`-n 0`), with
+`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`, `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1`, `CUDNN_TEST_SHARED_GPU=1`,
+`CUBLAS_WORKSPACE_CONFIG=:4096:8` and empty compile caches per process, from `test/python` of a clean tree that carries the 15 files.
+With the DSL compiling with CUDA 13.4: `CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens pytest <suite> -m L0 -n 0` -> 902 passed, 0
+skipped (all 36 `test_golden` cases of the runtime compare, 21 per-tensor and 15 per-channel-row); `pytest <module> -m L0 -n 0 -k "not
+performance_arms"` -> 703 passed, 1 skipped (the case that needs two CUDA devices), and `pytest <module> -m L0 -n 0 -k
+performance_arms` -> 176 passed: the module 879 passed, 1 skipped.  With the DSL bound to its CUDA 12.9 compiler flavor
+(`cutlass.base_dsl.version_info.CUDA_VERSION` = 12.9 on the same part, under the same CUDA 13 driver, torch and cuDNN -- a statement
+about the DSL's compiler flavor, not about a CUDA 12 deployment): the same three commands -> 902 passed, 0 skipped; 703 passed, 1
+skipped; 176 passed.  At all twelve classes the kernels compiled by the CUDA 12.9 flavor write the bytes of the goldens recorded
+under the CUDA 13.4 flavor.  Not run with the per-channel-row form: cc 10.3 and cc 10.7; a part with two CUDA devices (the module's
+two-device case skips on one device); a DSL version other than 4.8.0; an aarch64 host.
 
 ### Add + RMSNorm + quantize decode step: replay, batch invariance and goldens per numerical path and residual mode
 
