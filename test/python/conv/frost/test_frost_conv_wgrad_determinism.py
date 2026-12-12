@@ -11,6 +11,7 @@ import pytest
 import torch
 import cudnn
 
+from cudnn._torch_stream import stream_context
 from determinism_utils import assert_bitwise, assert_replays, snapshot
 from test_frost_conv_wgrad import DTYPES, prepare, reference, requires_dense_cutedsl, requires_wgrad_gpu
 
@@ -21,44 +22,48 @@ pytestmark = [pytest.mark.L0, requires_dense_cutedsl, requires_wgrad_gpu]
 @pytest.mark.parametrize("output_dtype", DTYPES, ids=lambda dt: "out-" + str(dt).removeprefix("torch."))
 @pytest.mark.parametrize("group", (1, 2))
 def test_frost_wgrad_replay(monkeypatch, cudnn_handle, dtype, output_dtype, group):
-    # Multiple reduction-ring wraps, partial K/C tiles, and multiple persistent
-    # work items. Preserve quantized input payloads across fresh allocations.
-    knobs = {cudnn.knob_type.CTA_GROUP: group}
-    g, pack, ws, (x, dy, dw) = prepare(
-        monkeypatch, (2, 80, 5, 7, 19), (144, 80, 2, 2, 2), dtype=dtype, output_dtype=output_dtype, knobs=knobs, handle=cudnn_handle
-    )
-    want = reference(x, dy, dw.shape, output_dtype=output_dtype)
-    keys = tuple(pack)
-    original_inputs = snapshot({"x": x, "dy": dy})
+    saved_stream = cudnn.get_stream(cudnn_handle)
+    with stream_context(saved_stream, torch.cuda.current_device()):
+        # Multiple reduction-ring wraps, partial K/C tiles, and multiple persistent
+        # work items. Preserve quantized input payloads across fresh allocations.
+        knobs = {cudnn.knob_type.CTA_GROUP: group}
+        g, pack, ws, (x, dy, dw) = prepare(
+            monkeypatch, (2, 80, 5, 7, 19), (144, 80, 2, 2, 2), dtype=dtype, output_dtype=output_dtype, knobs=knobs, handle=cudnn_handle
+        )
+        want = reference(x, dy, dw.shape, output_dtype=output_dtype)
+        keys = tuple(pack)
+        original_inputs = snapshot({"x": x, "dy": dy})
 
-    def run():
-        current = {keys[0]: x.clone(), keys[1]: dy.clone(), keys[2]: torch.empty_like(dw)}
-        g.execute(current, ws)
-        torch.testing.assert_close(current[keys[2]].float(), want.float(), atol=0, rtol=0)
-        return {"dw": current[keys[2]]}
+        def run():
+            current = {keys[0]: x.clone(), keys[1]: dy.clone(), keys[2]: torch.empty_like(dw)}
+            g.execute(current, ws)
+            torch.testing.assert_close(current[keys[2]].float(), want.float(), atol=0, rtol=0)
+            return {"dw": current[keys[2]]}
 
-    assert_replays(run)
-    assert_bitwise(snapshot({"x": x, "dy": dy}), original_inputs)
-    g.execute(pack, ws)
-    before = torch.cuda.memory_stats()["allocation.all.allocated"]
-    old_mode = torch.cuda.get_sync_debug_mode()
-    try:
-        torch.cuda.set_sync_debug_mode("error")
-        for _ in range(3):
-            g.execute(pack, ws)
-    finally:
-        torch.cuda.set_sync_debug_mode(old_mode)
-    assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
-    capture = torch.cuda.CUDAGraph()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    cudnn.set_stream(cudnn_handle, stream.cuda_stream)
-    with torch.cuda.graph(capture, stream=stream):
+        assert_replays(run)
+        assert_bitwise(snapshot({"x": x, "dy": dy}), original_inputs)
         g.execute(pack, ws)
-    cudnn.set_stream(cudnn_handle, torch.cuda.current_stream().cuda_stream)
-    x.copy_(-x.float())
-    capture.replay()
-    torch.testing.assert_close(dw.float(), reference(x, dy, dw.shape, output_dtype=output_dtype).float(), atol=0, rtol=0)
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        old_mode = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            for _ in range(3):
+                g.execute(pack, ws)
+        finally:
+            torch.cuda.set_sync_debug_mode(old_mode)
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+        capture = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        try:
+            cudnn.set_stream(cudnn_handle, stream.cuda_stream)
+            with torch.cuda.graph(capture, stream=stream):
+                g.execute(pack, ws)
+        finally:
+            cudnn.set_stream(cudnn_handle, saved_stream)
+        x.copy_(-x.float())
+        capture.replay()
+        torch.testing.assert_close(dw.float(), reference(x, dy, dw.shape, output_dtype=output_dtype).float(), atol=0, rtol=0)
 
 
 def test_frost_wgrad_batch_reduction_characterization(monkeypatch):
@@ -110,8 +115,6 @@ def test_frost_wgrad_golden(monkeypatch, dtype):
 @pytest.mark.parametrize("split_k", (2, 5))
 @pytest.mark.parametrize("group", (1, 2))
 def test_frost_wgrad_split_k_replay(monkeypatch, cudnn_handle, dtype, split_k, group):
-    from cudnn._torch_stream import stream_context
-
     saved_stream = cudnn.get_stream(cudnn_handle)
     knobs = {cudnn.knob_type.CTA_GROUP: group, cudnn.knob_type.SPLIT_K_SLC: split_k, cudnn.knob_type.TILEK: 64}
     try:
