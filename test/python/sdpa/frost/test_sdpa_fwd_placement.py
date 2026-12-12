@@ -932,14 +932,24 @@ def test_sm100_paged_d192x128_short_prefill_trails_only_a_fast_backend_engine(mo
 def test_sm120_paged_thd_wide_placement_properties():
     """SM120 THD queries over paged K/V past D128. Decode and 16-row queries trail, and short queries trail a band, a sink and a
     short cache; more batch or a longer band never turns a lead into a trail, nor does a smaller GPU; D_v < D_qk under a short band
-    or with a half-empty last tile of up to eight trails; V wider than a QK past D64 trails short queries; dense queries over the
-    same pages trail; and every width leads somewhere."""
+    or with a half-empty last tile of two to eight trails; V wider than a QK past D64 trails short queries; dense queries over the
+    same pages trail; and every width leads somewhere. D_v < D_qk queries one 64-row tile holds lead plain launches within one
+    wave of units under the bottom-right diagonal instead (other masks, unmeasured padded widths and padded Stats trail), so there more batch or a smaller GPU only turns a lead into
+    a trail."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
     spec = next(s for s in ENGINE_SPECS if s.name == _SM120)
     paged = dict(has_paged_kv=True, page_size=16, device_cc=(12, 0), dtype=cudnn.data_type.BFLOAT16, h_q=32, h_kv=4)
     batches = (1, 2, 8, 32)
     bands = (127, 511, 1023, None)
+    # Masks the short D_v < D_qk study did not measure (it ran bottom-right causal only): top-left causal, mask-free, and a widened
+    # right band at either corner.
+    unmeasured = (
+        dict(bottom_right=False),
+        dict(causal=False, bottom_right=False),
+        dict(causal=False, bottom_right=True, right_band_widening=True),
+        dict(causal=False, bottom_right=False, right_band_widening=True),
+    )
 
     def at(sms=188, thd=True, **over):
         facts = _facts(**{**paged, **over, "thd": thd, "device_sm_count": sms, "backend_lead_engine": 8})
@@ -952,13 +962,19 @@ def test_sm120_paged_thd_wide_placement_properties():
             grid = [[at(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v, window_left=w) for w in bands] for b in batches]
             where = f"d{d_qk}x{d_v} kv{s_kv} q{q}"
             led |= any(map(any, grid))
-            if q < placement.SM120_PAGED_THD_WIDE_MIN_SQ:
+            m64 = (d_qk, d_v) in placement.SM120_PAGED_THD_WIDE_M64_WIDTHS and 1 < q <= placement.SM120_PAGED_THD_WIDE_M64_SQ
+            if m64:
+                one_wave = [b * paged["h_q"] <= 188 for b in batches]
+                assert [row[-1] for row in grid] == [w and s_kv >= placement.SM120_PAGED_THD_WIDE_SHORT_MIN_KV for w in one_wave], f"{where}: plain lead"
+                for mask in unmeasured:
+                    assert not any(at(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v, **mask) for b in batches), f"{where}: leads under {mask}"
+            elif q < placement.SM120_PAGED_THD_WIDE_MIN_SQ:
                 assert not any(map(any, grid)), f"{where}: a decode-shaped query leads"
             if q <= placement.SM120_PAGED_THD_SHORT_Q:
                 assert not any(any(row[:-1]) for row in grid), f"{where}: a short query leads under a band"
                 assert not at(s_q=q, b=batches[-1], s_kv=s_kv, d_qk=d_qk, d_v=d_v, has_sink=True), f"{where}: a short query leads with a sink"
                 assert s_kv >= placement.SM120_PAGED_THD_WIDE_SHORT_MIN_KV or not any(map(any, grid)), f"{where}: a short query leads a short cache"
-            if d_v < d_qk and q in (placement.SM120_PAGED_THD_WIDE_MIN_SQ, 129, 257, 777):
+            if d_v < d_qk and q in (129, 257, 777):
                 assert not any(map(any, grid)), f"{where}: D_v < D_qk leads with a half-empty last tile"
             if d_v > d_qk > placement.SM120_PAGED_THD_NARROW_HEAD and q < placement.SM120_PAGED_THD_WIDE_V_MIN_SQ:
                 assert not any(map(any, grid)), f"{where}: V wider than QK leads a short query"
@@ -967,12 +983,19 @@ def test_sm120_paged_thd_wide_placement_properties():
                 if d_v < d_qk:
                     assert not row[0], f"{where}: D_v < D_qk leads under a short band"
             for col in zip(*grid):
-                assert list(col) == sorted(col), f"{where}: a bigger batch turns a lead into a trail"
+                assert list(col) == sorted(col, reverse=m64), f"{where}: batch moves the lead the wrong way"
             for b in batches:
                 cell = dict(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v)
-                assert not at(sms=376, **cell) or at(**cell), f"{where} b{b}: a smaller GPU trails"
+                if_led, then_led = (at(**cell), at(sms=376, **cell)) if m64 else (at(sms=376, **cell), at(**cell))
+                assert not if_led or then_led, f"{where} b{b}: the GPU size moves the lead the wrong way"
                 assert q <= 16 or not at(thd=False, **cell), f"{where} b{b}: dense queries over paged K/V lead on the prefill body"
         assert led, f"d{d_qk}x{d_v} kv{s_kv}: never leads"
+    # A padded D_v < D_qk width runs the all-compute body, which the short-query study did not time: it trails where V128 leads.
+    for q, b in itertools.product((8, placement.SM120_PAGED_THD_WIDE_M64_SQ), (1, 2)):
+        short = dict(s_q=q, b=b, s_kv=8192, d_qk=256, h_q=1, h_kv=1)
+        assert at(d_v=128, **short) and not at(d_v=248, **short), f"q{q} b{b}: D256/V248 leads like D256/V128"
+        assert at(d_v=128, stats_t=SimpleNamespace(ragged_offset=object()), **short), f"q{q} b{b}: ragged Stats lose the lead"
+        assert not at(d_v=128, stats_t=SimpleNamespace(ragged_offset=None), **short), f"q{q} b{b}: padded Stats (no split) lead"
 
 
 @pytest.mark.L0

@@ -164,7 +164,15 @@ the backend's time and follow the rule above. D128 x V192 / V256 lost up to 2.9x
 and lead only past both (0.62-0.92). D_v < D_qk with up to eight query tiles, the last at most half full, trails: 2-3 tiles
 (s_q 129-192, 257-320) ran up to 1.21, and an ABBA ledger (144 seeded cells) found 1.52 at one tile (s_q 64) and 1.08 at
 seven (s_q 777); full tiles at those sizes led at 0.72-0.99 and 24 tiles with a short tail at 0.71-0.96. Over the study the
-placed default led 258 cells, worst 0.99. Dense queries over paged K/V at these widths were not measured and trail with the rule above. Paged
+placed default led 258 cells, worst 0.99. Up to 64 query rows D_v < D_qk instead runs one 64-row tile per sequence
+and head (heuristics._sm120_prefers_tile_m_64: 0.75 of the 128-row tile's time unsplit, 57 of 59 cells faster; past 64 rows 1.12;
+study sm120_paged_thd_wide_m64_20261211, 168 seeded cells, s_q 2-128, b 1-32, KV 512-32k, groups 1-16, bf16 / f16; bottom-right
+causal only). Plain launches within one wave of b * h_q tiles lead with the KV split; fuller launches ran 0.78-1.32 and trail.
+Top-left causal, mask-free and widened right bands were not measured there and trail, as do other D_v < D_qk widths (D256/V248
+pads to the all-compute body), and padded Stats, which have no THD split. A 124-cell ABBA ledger
+(s_q <= 64, 88 fit and 36 holdout cells) placed 0.655 / 0.654 of the backend's
+time on 9.24 / 9.30: 55 cells led at 0.385 / 0.384 (0.10-1.02 / 0.09-1.01; the holdout's 14 at 0.12-0.64), and no trailed cell
+exceeded 1.034 / 1.017. Dense queries over paged K/V at these widths were not measured and trail with the rule above. Paged
 decode-shaped graphs that fit the decode tile keep the rules below and study sm120_decode_20261112's entries. The rule covers
 head dims the decode tile can take (d <= 256): wide paged MLA (d512 / D576xV512) runs a different body and leads its MTP rows,
 0.04-0.40 of the backend over 108 nightly cells (deepseek_v4, kimi_k3, s_q 2-4, groups 8-128, run 534 and run 540).
@@ -839,6 +847,8 @@ SM120_PAGED_THD_WIDE_SHORT_MIN_KV = 512  # wide heads, s_q <= SM120_PAGED_THD_SH
 SM120_PAGED_THD_WIDE_V_MIN_SQ = 2048  # D_v > D_qk > SM120_PAGED_THD_NARROW_HEAD: shorter queries trail ...
 SM120_PAGED_THD_WIDE_V_MIN_WAVES = 2  # ... as do fewer than this many waves of units
 SM120_PAGED_THD_WIDE_PARTIAL_MAX_TILES = 8  # D_v < D_qk: up to this many query tiles with the last at most half full trail
+SM120_PAGED_THD_WIDE_M64_SQ = 64  # D_v < D_qk: up to this many query rows run on one 64-row tile (heuristics._SM120_THD_WIDE_SHORT_TILE_M)
+SM120_PAGED_THD_WIDE_M64_WIDTHS = ((192, 128), (256, 128))  # (D_qk, D_v) the study timed (heuristics._SM120_THD_WIDE_SHORT_WIDTHS)
 SM120_PAGED_THD_SHORT_MIN_KV = 512  # narrow unpacked short queries: shorter caches trail (1.04-1.13 at 256 keys)
 SM120_PAGED_THD_PACK_MAX_SQ = 64  # GQA D64: up to this many query tokens lead packed (heuristics._SM120_THD_PACK_MAX_SQ) ...
 SM120_PAGED_THD_PACK_MIN_UNITS = 64  # ... once b * h_kv * ceil(s_q * G / 128) packed units fill this many (heuristics._SM120_THD_PACK_MIN_UNITS)
@@ -884,6 +894,12 @@ def _sm120_paged_thd_wide_lead(facts) -> bool:
     """Whether FROST leads a THD-query, paged-KV half graph with max(D) > 128 on SM120 (module docstring)."""
     tiles = -(-facts.s_q // SM120_PAGED_THD_Q_TILE)
     units = facts.b * facts.h_q * tiles
+    short_plain = facts.window_left is None and not facts.has_sink and facts.s_kv >= SM120_PAGED_THD_WIDE_SHORT_MIN_KV
+    if (facts.d_qk, facts.d_v) in SM120_PAGED_THD_WIDE_M64_WIDTHS and facts.s_q <= SM120_PAGED_THD_WIDE_M64_SQ:
+        # One 64-row tile per sequence and head: plain launches lead within one wave of them on the KV split, which padded Stats lack.
+        # Only bottom-right causal was measured.
+        split = thd_stats_ragged(facts)
+        return short_plain and split and facts.causal and facts.bottom_right and 0 < units <= (facts.device_sm_count or 0)
     if not facts.device_sm_count or facts.s_q < SM120_PAGED_THD_WIDE_MIN_SQ or units < facts.device_sm_count // 2:
         return False
     if facts.d_v > facts.d_qk > SM120_PAGED_THD_NARROW_HEAD:
@@ -891,7 +907,6 @@ def _sm120_paged_thd_wide_lead(facts) -> bool:
     half_tail = (facts.s_q - 1) % SM120_PAGED_THD_Q_TILE < SM120_PAGED_THD_Q_TILE // 2
     if facts.d_v < facts.d_qk and tiles <= SM120_PAGED_THD_WIDE_PARTIAL_MAX_TILES and half_tail:
         return False
-    short_plain = facts.window_left is None and not facts.has_sink and facts.s_kv >= SM120_PAGED_THD_WIDE_SHORT_MIN_KV
     if facts.s_q <= SM120_PAGED_THD_SHORT_Q and not short_plain:
         return False
     narrow_band = facts.window_left is not None and facts.window_left + 1 < SM120_PAGED_THD_WIDE_MIN_WINDOW
