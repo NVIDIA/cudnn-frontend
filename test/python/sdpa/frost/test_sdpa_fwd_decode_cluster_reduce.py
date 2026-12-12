@@ -511,14 +511,15 @@ def test_cluster_barrier_is_one_ordered_pair_behind_every_role():
     assert not reduce_arm.orelse and kernel.body[-1] is reduce_arm
     first, second = reduce_arm.body[0], reduce_arm.body[1]
     assert ast.unparse(first) == f"nvvm.{arrive}()" and ast.unparse(second) == f"nvvm.{wait}()"
-    for role in roles:
+    for role in roles + ("_softmax_segment",):
         assert not any(isinstance(n, ast.Return) for n in ast.walk(_function(tree, role))), f"{role} must not return early"
     # Both host entries (_host, _host_key_mask) launch through _host_chain.
     host = _function(tree, "_host_chain")
     clusters = [k for n in ast.walk(host) if isinstance(n, ast.Call) for k in n.keywords if k.arg == "cluster"]
     assert len(clusters) == 1 and ast.unparse(clusters[0].value) == "(1, 1, SPLIT_KV) if args[-2] is not None else None"
-    # in this form the tensor-memory load in front of the release is issued only where its thread stores from it
-    softmax = _function(tree, "_softmax_warp_group")
+    # in this form the tensor-memory load in front of the release is issued only where its thread stores from it;
+    # the softmax role runs its per-segment body in _softmax_segment
+    softmax = _function(tree, "_softmax_segment")
     guards = [n for n in ast.walk(softmax) if isinstance(n, ast.If) and ast.unparse(n.test) == "cutlass.const_expr(reduce_follows)"]
     assert len(guards) == 1 and ast.unparse(guards[0].body[0]) == "o_loaded = o_loaded & (d_idx < cutlass.Int32(D_V))"
 

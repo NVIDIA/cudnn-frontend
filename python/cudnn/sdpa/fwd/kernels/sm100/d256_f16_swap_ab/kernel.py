@@ -2423,6 +2423,7 @@ def cluster_combine_supported(d_qk: int, d_v: int) -> bool:
         and CFG.DTYPE_O == CFG.DTYPE_QKV
         and not CFG.HAS_SINK
         and not CFG.STATS_LOG2
+        and not BI_PERSIST  # the walk's grid is not split-indexed, so a split-axis cluster would pair unrelated items
     )
 
 
