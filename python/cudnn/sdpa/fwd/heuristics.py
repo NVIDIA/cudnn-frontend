@@ -296,6 +296,10 @@ _SM120_THD_PACK_MAX_SQ = 64
 # ... once the packed launch has this many 128-row units. A smaller launch packs only over paged K/V, where the KV split
 # refills the machine; unsplit, it idles either way.
 _SM120_THD_PACK_MIN_UNITS = 64
+# SM120 THD over paged KV, wide D_v < D_qk heads: the query length up to which the 64-row tile holds every query (_sm120_prefers_tile_m_64).
+_SM120_THD_WIDE_SHORT_TILE_M = 64
+# (D_qk, D_v) widths that take it: the general tile's D_v < D_qk pairs the study timed; padded widths run other bodies.
+_SM120_THD_WIDE_SHORT_WIDTHS = ((192, 128), (256, 128))
 # SM80 (A100, 108 SMs), half d128 dense causal graphs on the adapter's 128-row query tile: the model sees that
 # tile and the 64-key KV tile (_sm80_chunk_split), with these two constants. Fitted on a forced split ladder
 # (study sm80_d128_gqa_split_cal_20261117): regret 1.050 -> 1.005 on 99 train cells, 1.025 -> 1.002 on 37
@@ -1405,8 +1409,11 @@ def _sm120_prefers_tile_m_64(facts) -> bool:
     kv_tiles = -(-facts.s_kv // 128)
     fine = sm_count > 0 and (grid * 2 <= sm_count or (grid * 2 <= 3 * sm_count and kv_tiles >= 12))
     # THD over paged KV runs a persistent machine-sized grid that claims units, so a
-    # smaller Q tile adds no occupancy and only doubles the K/V page gathers.
-    return fine and not (facts.thd and facts.has_paged_kv)
+    # smaller Q tile adds no occupancy and only doubles the K/V page gathers ...
+    if facts.thd and facts.has_paged_kv:
+        # ... unless one 64-row tile holds every query of a measured wide D_v < D_qk head, where the 128-row tile computes half empty.
+        return facts.s_q <= _SM120_THD_WIDE_SHORT_TILE_M and (facts.d_qk, facts.d_v) in _SM120_THD_WIDE_SHORT_WIDTHS
+    return fine
 
 
 def _sm120_tiles(caps: Capabilities, facts) -> Tuple[int, int]:
@@ -4925,6 +4932,11 @@ BI_SWAP_D128_PARTIAL_WAVE_MAX_KV = 4096
 # while its unsplit grid is at most BI_GATHER_SPLIT_MAX_UNITS units.
 BI_GATHER_SPLIT_MIN_CHUNKS = 16
 BI_GATHER_SPLIT_MAX_UNITS = 512
+# A D64 split swap-AB decode of at most 8 packed rows per unit leads the quadrant placement while its split grid (units x
+# chunks) is at most this many CTAs per SM.
+BI_SWAP_D64_SPLIT_CTAS_PER_SM = 2
+# Below this many chunks that lead also needs the swap-AB grid's early programmatic-dependent release.
+BI_SWAP_D64_SPLIT_MIN_CHUNKS = 4
 
 
 def bi_split_partial_bytes(facts, chunks: int) -> int:
@@ -4973,7 +4985,8 @@ def _recommend_batch_invariant(kind, facts, offered):
         # fit, as the non-BI 2-Q plan does; a bidirectional unpaged THD prefill measured faster unpacked.
         prefill_2q = owner is _sm100_bi_multi_q and facts.bi_class == "prefill_optimized"
         packs = [False]
-        if facts.h_q > facts.h_kv and ((prefill_2q and facts.causal) or not (facts.thd and not facts.has_paged_kv)):
+        ragged_thd = facts.thd and not facts.has_paged_kv and not (owner is _sm100_bi and _sm100_bi.thd_pack_builds(facts))
+        if facts.h_q > facts.h_kv and ((prefill_2q and facts.causal) or not ragged_thd):
             # SM100 prefill leads packed too: the packed tile fills more rows per CTA.
             packs = [True, False] if facts.s_q < 64 or owner is not _sm90_bi else [False, True]
         scheds = [SCHED_NATURAL]
@@ -5085,7 +5098,18 @@ def _recommend_batch_invariant(kind, facts, offered):
     def quad_grouped(plan):
         return plan.engine_id == quad_id and (facts.h_q == facts.h_kv or bool(plan.knobs.pack_gqa))
 
-    quad_leads = any(quad_grouped(plan) for plan in out)
+    # A short D64 split decode under cross-call PDL: the swap-AB split grid starts beside the previous call and walks only live
+    # rows, which beats the quadrant placement while that grid stays within a couple of waves.
+    d64_swap_split = (
+        facts.d_qk == 64
+        and lead is not None
+        and bool(lead.knobs.kv_chunk_split)
+        and facts.s_q * (facts.h_q // facts.h_kv) <= 8
+        and swap_units * lead.knobs.split_kv <= BI_SWAP_D64_SPLIT_CTAS_PER_SM * (facts.device_sm_count or 132)
+        # Over a couple of chunks the lead holds only with the swap-AB grid's early release.
+        and (lead.knobs.split_kv >= BI_SWAP_D64_SPLIT_MIN_CHUNKS or _sm100_bi_swap.pdl_early_release(facts, lead.knobs))
+    )
+    quad_leads = not d64_swap_split and any(quad_grouped(plan) for plan in out)
     swap_leads = (
         not quad_leads
         and lead is not None
@@ -5104,7 +5128,7 @@ def _recommend_batch_invariant(kind, facts, offered):
 
     def rank(plan):
         if plan.engine_id == quad_id:
-            return 0 if quad_grouped(plan) else 3
+            return 0 if quad_leads and quad_grouped(plan) else (2 if quad_grouped(plan) else 3)
         if plan.engine_id == swap_id:
             return 1 if swap_leads else 3
         if plan.engine_id == multi_q_id:

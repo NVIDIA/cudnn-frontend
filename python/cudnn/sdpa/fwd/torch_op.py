@@ -1474,6 +1474,11 @@ def sdpa(
     """
     import math
 
+    if isinstance(batch_invariant, str):
+        from cudnn.sdpa.graph_analyzer import BI_CLASSES
+
+        if batch_invariant not in BI_CLASSES:
+            raise ValueError(f"cudnn.sdpa: batch_invariant must be True, False or one of {BI_CLASSES}; got {batch_invariant!r}")
     attn_scale = scale if scale is not None else 1.0 / math.sqrt(query.shape[-1])
     o, lse = torch.ops.cudnn.sdpa_fwd(
         query,
