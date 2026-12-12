@@ -570,7 +570,7 @@ def test_chain_route_forward_and_gradients(monkeypatch, waves):
         args, cu = inputs(hq=2, hk=2, hv=2, bounds=bounds)
 
         def loss(args, reference_mode=False):
-            o, state = reference(args, bounds, **options) if reference_mode else run(args, cu, **options)
+            o, state = reference(args, bounds, **options) if reference_mode else run(args, cu, enable_gate_decay_split=True, **options)
             return o.astype(jnp.float32).sum() + state.astype(jnp.float32).sum()
 
         actual_grads = jax.jit(jax.grad(loss))(args)
@@ -578,6 +578,7 @@ def test_chain_route_forward_and_gradients(monkeypatch, waves):
         for got, want in zip(jax.tree.leaves(actual_grads), jax.tree.leaves(expected_grads)):
             assert_close(got, want, 0.06)
         assert all(plan.chain for plan in plans)
+        assert all(not plan.prune_prefix for plan in plans if hasattr(plan, "prune_prefix"))  # batch-invariant opt-in
         assert [plan.checkpoint_head_divisor for plan in plans if hasattr(plan, "checkpoint_head_divisor")] == [waves]
         assert not forward_cache
         assert not backward_cache

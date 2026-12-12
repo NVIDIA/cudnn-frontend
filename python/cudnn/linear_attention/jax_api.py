@@ -51,6 +51,7 @@ class KdaConfig:
     checkpoint_every_n_tokens: int = 0
     gate_domain: str = "log"
     checkpoint_after_block: bool = False
+    enable_gate_decay_split: bool = False
 
 
 @dataclass(frozen=True)
@@ -447,6 +448,7 @@ def backward(family, residual, doutput, d_final_state):
     attributes = asdict(config)
     attributes.pop("output_final_state")
     attributes.pop("output_pre_gate", None)
+    attributes.pop("enable_gate_decay_split", None)
     attributes["checkpoint_every_n_tokens"] = config.checkpoint_every_n_tokens or None
     values.update(dO=doutput, d_final_state=d_final_state, state_checkpoints=residual.checkpoints, O_pre=residual.pre_gate)
     results = execute(family, values, attributes)
@@ -494,6 +496,7 @@ def kimi_delta_attention_fwd(
     batch_invariant=False,
     checkpoint_every_n_tokens=0,
     gate_domain="log",
+    enable_gate_decay_split=False,
 ):
     """Return ``(output, final_state_or_None, residual)``; see the JAX linear-attention guide."""
     config = KdaConfig(
@@ -507,6 +510,7 @@ def kimi_delta_attention_fwd(
         batch_invariant=batch_invariant,
         checkpoint_every_n_tokens=checkpoint_every_n_tokens,
         gate_domain=gate_domain,
+        enable_gate_decay_split=enable_gate_decay_split,
     )
     return forward((q, k, v, g, beta, cu_seqlens, initial_state, a_log, dt_bias), config)
 
@@ -537,11 +541,13 @@ def kimi_delta_attention(
     batch_invariant=False,
     checkpoint_every_n_tokens=0,
     gate_domain="log",
+    enable_gate_decay_split=False,
 ):
     """KDA on packed THD arrays; return ``(output, final_state_or_None)``.
 
     Supports jit and first-order reverse-mode AD. cu_seqlens must start at zero,
     end at T, and be nondecreasing; these device values are not read on the host.
+    Set enable_gate_decay_split=True to allow bounded chunk pruning in eligible SM100 forward summaries.
     Options are static under jit. Forward AD, higher derivatives, vmap and
     distributed execution are not supported.
     """
@@ -556,6 +562,7 @@ def kimi_delta_attention(
         batch_invariant=batch_invariant,
         checkpoint_every_n_tokens=checkpoint_every_n_tokens,
         gate_domain=gate_domain,
+        enable_gate_decay_split=enable_gate_decay_split,
     )
     return differentiable((q, k, v, g, beta, cu_seqlens, initial_state, a_log, dt_bias), config)
 
