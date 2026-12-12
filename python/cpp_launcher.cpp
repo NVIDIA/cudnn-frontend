@@ -28,6 +28,7 @@
 #include <nanobind/stl/string.h>
 
 #include "cudnn_frontend.h"
+#include "extension_package.h"
 
 #if defined(__linux__)
 #include <dlfcn.h>
@@ -214,11 +215,12 @@ runtime() {
             symbol("TVMFFIFunctionCreate"));
         auto const set_global =
             reinterpret_cast<int (*)(ffi::ByteArray const *, void *, int)>(symbol("TVMFFIFunctionSetGlobal"));
-        char const name[]        = "cudnn.cpp_launcher.hold";
-        ffi::ByteArray const key = {name, sizeof(name) - 1};
+        // tvm-ffi's function registry is process-wide: a vendored copy registers under its own package name.
+        std::string const name   = extension_package() + ".cpp_launcher.hold";
+        ffi::ByteArray const key = {name.data(), name.size()};
         void *function           = nullptr;
         if (create(nullptr, &hold, [](void *) {}, &function) != 0 || set_global(&key, function, 1) != 0) {
-            throw std::runtime_error("cudnn C++ launcher: could not register cudnn.cpp_launcher.hold with tvm-ffi");
+            throw std::runtime_error("cudnn C++ launcher: could not register " + name + " with tvm-ffi");
         }
         r.dec_ref(function);
         using cudnn_frontend::detail::CudaLibrary;
@@ -492,8 +494,8 @@ init_cpp_launcher(py::module_ &m) {
     py::class_<Launcher>(m, "_Launcher")
         .def(py::init<std::string const &, int64_t>())
         .def("execute", &Launcher::execute);
-    // Resolves tvm-ffi and the CUDA driver and registers "cudnn.cpp_launcher.hold"; raises where the launcher cannot
-    // run.
+    // Resolves tvm-ffi and the CUDA driver and registers "<package>.cpp_launcher.hold"; raises where the launcher
+    // cannot run.
     m.def("_cpp_launcher_runtime", [] { runtime(); });
 }
 

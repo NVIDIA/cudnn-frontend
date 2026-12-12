@@ -50,6 +50,7 @@ class CMakeBuild(build_ext):
             f"-DCUDNN_FRONTEND_BUILD_PYTHON_BINDINGS=ON",
             f"-DCUDNN_FRONTEND_PYTHON_STABLE_ABI={'ON' if stable_abi else 'OFF'}",
             f"-DCUDNN_FRONTEND_PYTHON_FREE_THREADED={'ON' if free_threaded else 'OFF'}",
+            f"-DCUDNN_FRONTEND_PYTHON_NB_DOMAIN={os.environ.get('CUDNN_FRONTEND_PYTHON_NB_DOMAIN', '')}",
             # There's no need to build cpp samples and tests with python
             f"-DCUDNN_FRONTEND_BUILD_SAMPLES=OFF",
             f"-DCUDNN_FRONTEND_BUILD_TESTS=OFF",
