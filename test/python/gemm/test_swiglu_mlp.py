@@ -896,3 +896,81 @@ def test_swiglu_mlp_cold_capture_raises_before_invalidating_capture():
             swiglu_mlp(*params)
     out = swiglu_mlp(*params)  # the process stays usable and the eager call tunes normally
     assert torch.isfinite(out.float()).all()
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and _cc() >= 100),
+    reason="cuDNN SwiGLU-MLP fusion requires SM100 (Blackwell)",
+)
+def test_swiglu_mlp_capture_reuses_warmed_fallback_after_frost_declines(monkeypatch):
+    """A FROST JIT decline seen during the eager warm-up must not turn into a
+    cold-capture refusal: capture has to take the same warmed fallback."""
+    import importlib
+
+    import cudnn.gemm.frost.compiler as frost_compiler
+
+    mod = importlib.import_module("cudnn.gemm.ops.swiglu_mlp")
+    monkeypatch.setattr(mod, "_FROST_BWD", True)
+    monkeypatch.setattr(mod, "_FROST_DSWIGLU_CACHE", {})
+
+    def decline(*args, **kwargs):
+        raise NotImplementedError("injected FROST decline")
+
+    monkeypatch.setattr(frost_compiler, "jit_from_cudnn_graph", decline)
+    torch.manual_seed(31)
+    params = _mlp_operands(256, 384, 512, requires_grad=True)
+    dout = torch.randn(256, 384, device="cuda", dtype=torch.bfloat16)
+
+    def step():
+        for t in params:
+            t.grad = None
+        out = swiglu_mlp(*params)
+        out.backward(dout)
+        return out.detach()
+
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        step()
+    torch.cuda.current_stream().wait_stream(warmup)
+    expected = [step().clone()] + [t.grad.clone() for t in params]
+
+    for t in params:
+        t.grad = None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = swiglu_mlp(*params)
+        out.backward(dout)
+    out.detach().zero_()
+    for t in params:
+        t.grad.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    for name, got, want in zip(("out", "dx", "dWg", "dWu", "dWd"), [out] + [t.grad for t in params], expected):
+        assert torch.equal(got, want), name
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="ambient-vs-operand device test needs two CUDA devices")
+def test_capture_guard_queries_the_operand_device(monkeypatch):
+    """Capture on the operand's device must be refused even when the ambient
+    device is another, idle one."""
+    import importlib
+
+    from cudnn._handle import ThreadHandlePool
+
+    mod = importlib.import_module("cudnn.gemm.ops.swiglu_mlp")
+    target = torch.device("cuda", 1)
+    mod._handle(target)  # a warmed handle, so the plan-selection guard is reached below
+    real_query = torch.cuda.is_current_stream_capturing
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: torch.cuda.current_device() == target.index or real_query())
+
+    a = torch.randn(64, 96, device=target, dtype=torch.bfloat16)
+    b = torch.randn(96, 160, device=target, dtype=torch.bfloat16)
+    with torch.cuda.device(0):
+        with pytest.raises(RuntimeError, match="eagerly"):
+            mod._mm(a, b)  # cold plan on the target device
+        monkeypatch.setattr(mod, "_HANDLES", ThreadHandlePool())
+        with pytest.raises(RuntimeError, match="eagerly"):
+            mod._handle(target)  # cold handle on the target device
