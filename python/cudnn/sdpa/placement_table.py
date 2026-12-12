@@ -301,6 +301,16 @@ def _packed_split(row: str, facts) -> bool:
     return heuristics.sm100_paged_packed_split_choice(caps, facts) > 1
 
 
+def _sm100_thd_split(row: str, facts) -> bool:
+    """A nonpaged THD graph the SM100 row splits over KV (``heuristics.nonpaged_thd_split_choice``): the split single-Q body, not the
+    unsplit multi-Q the row's THD prefill entries were fit on, so it keys apart and the row's split rule places it."""
+    if row != "sdpa_fwd_prefill_sm100" or facts.has_paged_kv or not facts.thd:
+        return False
+    from cudnn.sdpa.fwd import heuristics
+
+    return heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, facts)[0] > 1
+
+
 def _sm107_paged_mha_split(row: str, facts) -> bool:
     """A paged THD MHA prefix the Rubin row splits (``heuristics.paged_thd_split_choice``): a different kernel regime from the unsplit
     graphs sm107_thd_prefill_20261111 fit (d128 split: 0.05-0.85 of the backend), so it keys apart, read from the row's own decision
@@ -482,7 +492,7 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_partial"
     else:
         dense_split = phase == "prefill" and mask == "causal_br" and (_sm80_dense_split(row, facts) or _sm100_dense_split(row, facts))
-        group = "gqa_split" if _packed_split(row, facts) or dense_split else "gqa"
+        group = "gqa_split" if _packed_split(row, facts) or dense_split or _sm100_thd_split(row, facts) else "gqa"
     if group == "gqa" and _sm120_paged_body(row, facts):
         group = "gqa_body"
     if group == "gqa" and _sm100_short_window_d192(row, facts):

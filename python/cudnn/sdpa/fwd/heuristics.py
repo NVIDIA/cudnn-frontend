@@ -2740,7 +2740,8 @@ SM100_MASK_FREE_THD_PACK_MAX_S_Q = 512
 
 def _sm100_short_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
     """Nonpaged mask-free THD d128 bf16 GQA prefill on the SM100 half row whose longest sequence is at most
-    SM100_MASK_FREE_THD_PACK_MAX_S_Q tokens: packing leads. Longer sequences keep unpacked first (no measured gain)."""
+    SM100_MASK_FREE_THD_PACK_MAX_S_Q tokens: packing leads. Longer sequences keep unpacked first (no measured gain), and a graph the
+    native split serves keeps its own order."""
     return (
         _sm100_f16(caps, facts)
         and facts.dtype == cudnn.data_type.BFLOAT16
@@ -2752,6 +2753,7 @@ def _sm100_short_mask_free_thd_pack(caps: Capabilities, facts) -> bool:
         and not facts.has_epilogue_gate
         and not _thd_decode_leg(caps, facts)
         and facts.s_q <= SM100_MASK_FREE_THD_PACK_MAX_S_Q
+        and nonpaged_thd_split_choice(caps, facts)[0] <= 1
     )
 
 
