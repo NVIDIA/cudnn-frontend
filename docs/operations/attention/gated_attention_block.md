@@ -1629,11 +1629,12 @@ functional only: the same cells with the gate as its own launch).
 table whose physical page 0 is live (`test_fp8_proj_bf16_attention_extend_model_shape_*` in `test_block_serving_extend.py`) assert the
 suite's `atol 2e-2` on the gated O only on the elements whose oracle magnitude is below 2; from magnitude 2 on they report the count and
 the worst distance and gate nothing.  The scope follows the oracle: a block value at magnitude 2 or more over an oracle further than the
-bar below 2.0 stays in the scope and fails.  One case is left open: where the oracle sits within the bar below 2.0, a block magnitude of
-2 or more exempts the element whatever its value; it is reported and only the cosine bands stand over it.  Attention rounds the softmax
-weights to bf16 before the product with V, so on a row of few keys a correct block sits up to two bf16 places from the oracle, and one
-place is `2^-6` in `[2, 4)` and `2^-5` from 4 on: two places, or a pair one place off on either side of 2.0 (`3 * 2^-7` apart), already
-exceed `2e-2`.  The scope is where those cells'
+bar below 2.0 stays in the scope and fails.  Where the oracle sits within the bar below 2.0, a block value at magnitude 2 or more is
+exempt, and reported, only as the oracle's bf16 neighbour across 2.0: on the same side of zero and at most `3 * 2^-7` away (one place of
+`[1, 2)` up to 2.0 and one place of `[2, 4)` past it: 1.9921875 against 2.015625).  Any other value there stays in the scope and fails
+(the host cells `test_model_shape_gated_o_*` pin both).  Attention rounds the softmax weights to bf16 before the product with V, so on a
+row of few keys a correct block sits up to two bf16 places from the oracle, and one place is `2^-6` in `[2, 4)` and `2^-5` from 4 on:
+two places, or a pair one place off on either side of 2.0 (`3 * 2^-7` apart), already exceed `2e-2`.  The scope is where those cells'
 draws hold the bar, not a bound of the block: an element in `[1, 2)` whose value before the gate is at magnitude 2 or more carries the
 same places through the gate and can sit `3 * 2^-7` from the oracle.  The cells draw every operand on the host, so their dataset does not
 follow the GPU's SM count.  Measured on the SM100 development part (cc 10.0, 148 SMs, shared, functional only): the cells' worst distance

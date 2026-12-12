@@ -3268,8 +3268,9 @@ def test_fp8_proj_bf16_attention_extend_the_27b_geometry_executes_within_the_bud
 #   BAND   the suite's bars, unchanged: out cos > 0.999 and gated-O cos > 0.999 against the mode's oracle -- per sequence, as `check` reads
 #          them, and per TOKEN ROW as well (one dead row among 512 moves a sequence's cosine by less than the bar's width).
 #   ATOL   the suite's 2e-2 on the gated O, unchanged, on every element whose ORACLE magnitude is below 2.  The scope follows the oracle: a
-#          block value at magnitude 2 or more stays in scope and fails, except where the oracle sits within the bar below 2.0: there it is
-#          exempt (`_beyond_o_atol_scope`).  From magnitude 2 on the bar is not asserted: attention rounds the softmax weights to bf16 before
+#          block value at magnitude 2 or more stays in scope and fails, with ONE exception -- the oracle sits within the bar below 2.0 and the
+#          block is its bf16 neighbour across 2.0: on the same side of zero and at most 3 * 2^-7 away (`_beyond_o_atol_scope`; 1.9921875 against
+#          2.015625).  Any other block value there fails.  From magnitude 2 on the bar is not asserted: attention rounds the softmax weights to bf16 before
 #          the product with V, so on a row of few keys a correct block sits up to two bf16 places from the oracle, and one place there is
 #          2^-6 (2^-5 from magnitude 4 on) -- two places, or one place across 2.0, already exceed 2e-2.  Those elements are REPORTED instead
 #          (their count, their worst distance and how many are beyond 2e-2): in the failure message of a step and in the run's "measured"
@@ -3282,6 +3283,13 @@ def test_fp8_proj_bf16_attention_extend_the_27b_geometry_executes_within_the_bud
 _MODEL_SHAPE_CONTEXT = 2051  # the positions a sequence's page allotment holds
 _MODEL_SHAPE_DRAWS = (0, 1, 2)  # the token draws every cell runs on its ONE compiled block
 _O_ATOL_SCOPE = 2.0  # the gated O's absolute bar is asserted where the ORACLE's magnitude is below this and reported from it on
+# The furthest a block value at magnitude 2 or more may sit from an oracle below 2.0 and still be read as rounding.  bf16 keeps 8 significant
+# bits: its values are 2^-7 apart in [1, 2) and 2^-6 apart in [2, 4).  The rounding of the header leaves a correct block up to two bf16
+# places from the oracle, and two places that take an oracle below 2.0 to magnitude 2 or more are either both of [1, 2), ending on 2.0
+# itself (2 * 2^-7 = 0.015625: inside the 2e-2 bar anyway), or one of [1, 2) up to 2.0 and one of [2, 4) past it: 2^-7 + 2^-6 = 3 * 2^-7 =
+# 0.0234375 -- the one pair across 2.0 that rounding makes and the bar would refuse (1.9921875 against 2.015625, on either side of zero).
+# The next pairs are three places apart -- 2.015625 over 1.984375 (4 * 2^-7), 2.03125 over 1.9921875 (5 * 2^-7) -- and stay in scope.
+_O_ACROSS_SCOPE_MAX = 2.0**-7 + 2.0**-6
 _MODEL_SHAPE_LAYER = {}  # harness seed -> its host-drawn layer; ONE entry (the length-cut and page-size cells build several harnesses on one)
 
 
@@ -3308,16 +3316,67 @@ def _model_shape_layer(seed):
     return _MODEL_SHAPE_LAYER[seed]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _release_the_model_shape_layer():
+    """The layer ``_model_shape_layer`` holds (two bf16 host tensors, 200 MiB at this geometry) lives as long as this module's tests run: ONE
+    draw serves a cell's token draws and every harness of its seed.  It is dropped at module teardown, before the worker's next module."""
+    yield
+    _MODEL_SHAPE_LAYER.clear()
+
+
 def _beyond_o_atol_scope(got, want):
     """The gated-O elements the absolute bar does NOT assert (they are reported): the ORACLE's magnitude is ``_O_ATOL_SCOPE`` or more -- or the
-    block's is, while the oracle sits within the bar of it (a pair that straddles 2.0 is one place of [2, 4) apart at best).  A block value
-    at magnitude 2 or more over an oracle further below 2.0 is beyond the bar by itself: it stays in scope and fails."""
-    return (want.abs() >= _O_ATOL_SCOPE) | ((got.abs() >= _O_ATOL_SCOPE) & (want.abs() > _O_ATOL_SCOPE - 2e-2))
+    block's is, while the oracle sits within the bar below it AND the block is no further than ``_O_ACROSS_SCOPE_MAX`` from it: the oracle's
+    bf16 neighbour across 2.0 (the distance is the signed one, so the pair is on one side of zero).  Every other block value at magnitude 2
+    or more over an oracle below 2.0 -- further away, across zero, or over an oracle further below 2.0 -- stays in scope and fails."""
+    across = (got.abs() >= _O_ATOL_SCOPE) & (want.abs() > _O_ATOL_SCOPE - 2e-2) & ((got - want).abs() <= _O_ACROSS_SCOPE_MAX)
+    return (want.abs() >= _O_ATOL_SCOPE) | across
 
 
 def _row_cos(a, b):
     """The cosine of every token row of ``a`` against its row of ``b``: ``[rows]``."""
     return torch.nn.functional.cosine_similarity(a.float().flatten(1), b.float().flatten(1), dim=1)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    "oracle, block, exempt",
+    [
+        pytest.param(1.9921875, 2.015625, True, id="neighbour"),  # one place of [1, 2) up to 2.0 and one place of [2, 4) past it
+        pytest.param(1.9921875, 3.0, False, id="wrong-value"),
+        pytest.param(-1.9921875, -2.015625, True, id="neighbour-below-zero"),
+        pytest.param(-1.9921875, -3.0, False, id="wrong-value-below-zero"),
+        pytest.param(1.9921875, -2.015625, False, id="sign-flip-down"),  # the neighbour's magnitude on the other side of zero
+        pytest.param(-1.9921875, 2.015625, False, id="sign-flip-up"),
+        pytest.param(1.9921875, 2.03125, False, id="three-places-one-below-two-past"),
+        pytest.param(1.984375, 2.015625, False, id="three-places-two-below-one-past"),
+        pytest.param(1.984375, 2.0, True, id="two-places-up-to-2"),  # exempt, and inside the bar by itself
+        pytest.param(1.9765625, 2.0, False, id="three-places-up-to-2"),  # 3 * 2^-7 apart, but the oracle is further than the bar below 2.0
+    ],
+)
+def test_model_shape_gated_o_scope_exempts_only_the_bf16_neighbour_across_magnitude_2(oracle, block, exempt):
+    """The scope of the absolute bar over an oracle below magnitude 2 and a block at 2 or more (``_beyond_o_atol_scope``): only the oracle's
+    bf16 neighbour across 2.0, on the same side of zero, is exempt.  A wrong value, a sign flip and a pair three places apart stay in scope,
+    and there the bar refuses each of them."""
+    got, want = torch.tensor([block]), torch.tensor([oracle])
+    assert torch.equal(got.to(torch.bfloat16).float(), got) and torch.equal(want.to(torch.bfloat16).float(), want)  # bf16 values, as the cells hold
+    assert bool(_beyond_o_atol_scope(got, want)) is exempt
+    assert exempt or float((got - want).abs()) > 2e-2
+
+
+@pytest.mark.L0
+def test_model_shape_gated_o_bar_sees_the_wrong_channel_a_token_row_cosine_does_not():
+    """A token row of 24 heads x 256 at 0.5 with ONE channel whose oracle is 1.9921875.  A block reading 3.0 there leaves the row's cosine
+    above its bar (0.99967), so the absolute bar is the check that sees it: the element is in scope, 1.0078 from the oracle.  Over the
+    oracle's bf16 neighbour across 2.0 (2.015625) that element is the one reported and nothing in scope is off."""
+    want = torch.full((1, 24, 256), 0.5)
+    want[0, 7, 100] = 1.9921875
+    for block, reported, worst_in_scope in ((3.0, 0, 3.0 - 1.9921875), (2.015625, 1, 0.0)):
+        got = want.clone()
+        got[0, 7, 100] = block
+        beyond = _beyond_o_atol_scope(got, want)
+        assert float(_row_cos(got, want)) > 0.999 and int(beyond.sum()) == reported
+        assert float((got - want).abs()[~beyond].max()) == worst_in_scope
 
 
 class _ModelShapeHarness(_ExtendHarness):
