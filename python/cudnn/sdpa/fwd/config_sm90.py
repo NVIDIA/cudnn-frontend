@@ -92,7 +92,13 @@ FP8_GEOMETRY = {
 }
 FP8_KV_TILES = {D64_FP8: (128, 256), D128_FLAVOR: (128, 256), D256_FLAVOR: (64, 128)}
 # The FP8 D64 flavor's default tile (FLAVOR_TILES names every template the adapter can select).
-FLAVOR_TILES[D64_FP8] = (128, 256)
+
+
+def flavor_tiles(flavor):
+    """(Q tile, default KV tile) of a flavor; the FP8-only D64 flavor is not one of FLAVORS."""
+    return FLAVOR_TILES[flavor] if flavor in FLAVOR_TILES else (128, max(FP8_KV_TILES[flavor]))
+
+
 # Native-range floor per flavor, in the engine row's d_envelope_floors vocabulary: D128
 # serves head dims in (127, 128], i.e. exactly (128, 128). D512 has no template floor: it
 # serves every pair up to its tile (the engine row's floors are ROW decisions,
@@ -895,7 +901,7 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
             "replaces the static schedules of a causal plan's persistent walk and numbers its items itself"
         )
     name = f"SM90 D{flavor[0]}"
-    tile_m = FLAVOR_TILES[flavor][0]
+    tile_m = flavor_tiles(flavor)[0]
     if type(params.page_size) is not int or params.page_size < 0:
         raise ValueError("SM90 page_size must be a nonnegative integer")
     if params.page_size:

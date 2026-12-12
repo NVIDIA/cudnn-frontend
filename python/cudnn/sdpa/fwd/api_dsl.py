@@ -56,6 +56,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
     D512_FLAVOR as _SM90_D512_FLAVOR,
     FLAVORS as _SM90_FLAVORS,
     FLAVOR_TILES as _SM90_FLAVOR_TILES,
+    flavor_tiles as _sm90_flavor_tiles,
     SCALE_NEGATIVE as _SM90_SCALE_NEGATIVE,
     SCALE_POSITIVE as _SM90_SCALE_POSITIVE,
     SCALE_ZERO as _SM90_SCALE_ZERO,
@@ -6387,7 +6388,7 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
             # At (128, 128) the pinned tile names the D128 template, refused with the feature it does not serve. Other
             # head dims keep the D512 body and meet its tile refusal below ("tiles other than 64/64").
             self._not_implemented_error_if(True, f"SM90 SDPA: {_sm90_d128_decline(d_qk, d_v, declared)}")
-        tile_m, tile_n = _SM90_FLAVOR_TILES[self.flavor]
+        tile_m, tile_n = _sm90_flavor_tiles(self.flavor)
 
         nvfp4_binder = False
         if self._nvfp4_kv:
