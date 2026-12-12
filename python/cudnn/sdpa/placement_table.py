@@ -965,6 +965,14 @@ SMALL_PART_TRAILS: Dict[Tuple[str, Tuple[int, int]], Tuple[int, FrozenSet[Tuple]
 """Classes (dims, phase, layout, mask, sink, group) that trail on a part of the row's cc with fewer SMs than the bound, whatever the cc's
 entries say: those entries were fit on larger parts."""
 
+NON_BSHD_TRAILS: Dict[Tuple[str, Tuple[int, int]], FrozenSet[Tuple]] = {
+    # study sm90_bwd_xfer_20261212 (pre-registered transfer of sm90_bwd_20261211 to BHSD tensors on H100 / H200 SXM and to H100 PCIe,
+    # 114 SMs, scored once): every class held on PCIe; these two passed on BSHD but not on BHSD.
+    ("sdpa_bwd_sm90", (9, 0)): frozenset({((128, 128), "prefill", "dense", "causal_br", False, "gqa"), ((256, 256), "prefill", "dense", "none", False, "gqa")}),
+}
+"""Classes (dims, phase, layout, mask, sink, group) that trail on a graph whose Q/K/V/O are not all in BSHD physical order, whatever the
+row's entries say: those entries were fit on BSHD tensors."""
+
 
 def divisor_pack_key(row: str, facts) -> Optional[Tuple]:
     """The class a Rubin decode / verify graph whose GQA group does not divide the 128-row tile had while the row packed only
@@ -987,6 +995,8 @@ def lookup(row: str, facts, key: Optional[Tuple] = None) -> Optional[bool]:
     key = class_key(row, facts) if key is None else key
     small = None if key is None else SMALL_PART_TRAILS.get(key[:2])
     if small is not None and 0 < (facts.device_sm_count or 0) < small[0] and key[3:9] in small[1]:
+        return False
+    if key is not None and not facts.bshd_layout and key[3:9] in NON_BSHD_TRAILS.get(key[:2], ()):
         return False
     entry = _matched_entry(row, facts, key)
     return None if entry is None else _answer(entry, facts)
