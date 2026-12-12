@@ -785,3 +785,114 @@ def test_swiglu_mlp_forward_is_single_kernel(save_preacts):
         torch.cuda.synchronize()
     launches = sum(ev.count for ev in prof.key_averages() if ev.self_device_time_total > 0)
     assert launches == 1, f"expected 1 fused kernel, saw {launches}"
+
+
+class _FakeAutotuneGraph:
+    """Plan 0 did not build, plan 1 builds but fails to execute, plan 2 runs."""
+
+    def __init__(self, failures):
+        self.failures = failures
+        self.executed = []
+
+    def check_support(self):
+        pass
+
+    def build_plans(self, policy):
+        pass
+
+    def get_execution_plan_count(self):
+        return 3
+
+    def get_workspace_size_plan_at_index(self, index):
+        if self.failures.get(index) == "build":
+            raise RuntimeError(f"Plan index {index} did not build.")
+        return 64 * (index + 1)
+
+    def execute_plan_at_index(self, buffers, workspace, *, index, handle, tensor_uids):
+        if self.failures.get(index) == "execute":
+            raise RuntimeError("execution failed")
+        assert workspace.numel() >= 64 * (index + 1)
+        self.executed.append(index)
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="autotune times candidates with CUDA events")
+def test_autotune_skips_candidates_that_fail_to_build_or_execute(caplog):
+    import importlib
+
+    mod = importlib.import_module("cudnn.gemm.ops.swiglu_mlp")
+    buffers = [torch.empty(1, device="cuda")]
+    graph = _FakeAutotuneGraph({0: "build", 1: "execute"})
+    with caplog.at_level("INFO", logger=mod.__name__):
+        best, workspace_size = mod._autotune(graph, None, buffers, ())
+    assert (best, workspace_size) == (2, 192)
+    assert set(graph.executed) == {2}
+    skipped = " ".join(r.getMessage() for r in caplog.records)
+    assert "plan 0" in skipped and "plan 1" in skipped
+
+    with pytest.raises(RuntimeError, match="autotune"):
+        mod._autotune(_FakeAutotuneGraph({0: "build", 1: "execute", 2: "build"}), None, buffers, ())
+
+
+def _mlp_operands(M, H, inter, requires_grad):
+    x = torch.randn(M, H, device="cuda", dtype=torch.bfloat16, requires_grad=requires_grad)
+    Wg, Wu = (torch.nn.Parameter(torch.randn(inter, H, device="cuda", dtype=torch.bfloat16) * H**-0.5, requires_grad) for _ in range(2))
+    Wd = torch.nn.Parameter(torch.randn(H, inter, device="cuda", dtype=torch.bfloat16) * inter**-0.5, requires_grad)
+    return x, Wg, Wu, Wd
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and _cc() >= 100),
+    reason="cuDNN SwiGLU-MLP fusion requires SM100 (Blackwell)",
+)
+def test_swiglu_mlp_cuda_graph_capture_after_side_stream_warmup():
+    """torch's warm-up-on-a-side-stream recipe: capture runs on another stream
+    and must reuse the warmed plans and this thread's handle."""
+    torch.manual_seed(23)
+    params = _mlp_operands(256, 512, 768, requires_grad=True)
+    dout = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+
+    def step():
+        for t in params:
+            t.grad = None
+        out = swiglu_mlp(*params)
+        out.backward(dout)
+        return out.detach()
+
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        step()
+    torch.cuda.current_stream().wait_stream(warmup)
+    expected = [step().clone()] + [t.grad.clone() for t in params]
+
+    for t in params:
+        t.grad = None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = swiglu_mlp(*params)
+        out.backward(dout)
+    out.detach().zero_()  # capture ran the body once; only a real replay may restore the values
+    for t in params:
+        t.grad.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    for name, got, want in zip(("out", "dx", "dWg", "dWu", "dWd"), [out] + [t.grad for t in params], expected):
+        assert torch.equal(got, want), name
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and _cc() >= 100),
+    reason="cuDNN SwiGLU-MLP fusion requires SM100 (Blackwell)",
+)
+def test_swiglu_mlp_cold_capture_raises_before_invalidating_capture():
+    torch.manual_seed(29)
+    params = _mlp_operands(128, 384, 640, requires_grad=False)
+    graph = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="eagerly"):
+        with torch.cuda.graph(graph):
+            swiglu_mlp(*params)
+    out = swiglu_mlp(*params)  # the process stays usable and the eager call tunes normally
+    assert torch.isfinite(out.float()).all()
