@@ -40,6 +40,17 @@ The routed MoE kernels in `python/cudnn/moe/batch_invariant/` and the Lean model
 `test/python/moe/cutedsl/lean/` adapt FlashInfer’s Apache-2.0 batch-invariant expert FFNs.
 Entry 12 in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
 
+The virtual-row GQA backward layout helpers and folding paths in
+`python/cudnn/flex_attention/kernels/common/pack_gqa.py`,
+`python/cudnn/flex_attention/kernels/common/backward_preprocess.py`,
+`python/cudnn/flex_attention/kernels/common/backward_postprocess.py`,
+`python/cudnn/flex_attention/kernels/sm100/bwd/backward.py`, and
+`python/cudnn/flex_attention/kernels/sm90/bwd/backward.py` adapt ASpec
+(`https://github.com/inclusionAI/ASpec`, `aspec/kernels/cutedsl/cudnn_gqa/`). They retain
+the upstream BSD-3-Clause and Ant Group (`ASpec modifications Copyright (c) 2026 Ant Group Co., Ltd.`)
+notices alongside Apache-2.0 modifications. Entry 15 in
+[THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) identifies the sources.
+
 ## Apache-2.0 modifications to existing licensed code
 
 The OSS warning cleanup licenses its NVIDIA modifications under Apache-2.0,

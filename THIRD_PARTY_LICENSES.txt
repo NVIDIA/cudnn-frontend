@@ -499,3 +499,29 @@ The port contains no code from Mixture-of-Kittens' ThunderKittens dependency.
 Copyright 2026 Cursor Research
 
 License: Apache License 2.0 (same text as this repository's LICENSE.txt)
+
+-------------------------------------------------------------------------------
+15. ASpec (inclusionAI/ASpec)
+    https://github.com/inclusionAI/ASpec
+
+The virtual-row GQA backward layout helpers and backward kernel folding paths in
+the following Flex Attention files adapt ASpec's CuTe DSL GQA backward
+implementation under aspec/kernels/cutedsl/cudnn_gqa/, pinned to commit
+80a780b6b47682abf69cbed4f23db1193ee322c9:
+
+- python/cudnn/flex_attention/kernels/common/pack_gqa.py (from helpers.py)
+- python/cudnn/flex_attention/kernels/common/backward_preprocess.py (from preprocess.py)
+- python/cudnn/flex_attention/kernels/common/backward_postprocess.py (from postprocess.py)
+- python/cudnn/flex_attention/kernels/sm100/bwd/backward.py (from backward.py)
+- python/cudnn/flex_attention/kernels/sm90/bwd/backward.py (from backward_sm90.py)
+
+Those files retain their pre-existing BSD-3-Clause notices and the upstream
+ASpec attribution ('ASpec modifications Copyright (c) 2026 Ant Group Co., Ltd.')
+in their file headers. The cuDNN Frontend port generalizes the fixed group size
+(GROUP = 4) to arbitrary power-of-two group sizes dividing tile_m and integrates
+virtual-row folding directly into MaskPlan and FlexAttentionBwd.
+
+Copyright (c) 2026 Ant Group Co., Ltd.
+
+License: Apache License 2.0 (same text as this repository's LICENSE.txt);
+pre-existing kernel code retains BSD-3-Clause terms (see entry 2).

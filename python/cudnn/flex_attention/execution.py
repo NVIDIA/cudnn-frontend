@@ -108,7 +108,7 @@ def _stream_context(stream: Optional[cuda.CUstream | torch.cuda.Stream], device:
 
 def _plan_tensors(mask_plan: MaskPlan, *, deterministic: bool = False) -> tuple[torch.Tensor, ...]:
     packed_plan, cu_seqlens_q, cu_seqlens_k = mask_plan._backward_runtime_args(deterministic)
-    tensors = [cu_seqlens_q, cu_seqlens_k]
+    tensors = [cu_seqlens_q, mask_plan._cu_seqlens_q_bwd, cu_seqlens_k]
     for plan in (packed_plan, getattr(packed_plan, "bwd_tensors", None), getattr(packed_plan, "dq_tensors", None)):
         if plan is not None:
             tensors.extend(_block_sparse_runtime_tuple(plan))
@@ -426,6 +426,7 @@ class FlexAttentionBwd(APIBase):
             _native_inputs=True,
             _validate_only=validate_only,
             _compile_outputs=compile_outputs,
+            _cu_seqlens_q_bwd=mask_plan._cu_seqlens_q_bwd,
         )
 
     def check_support(self) -> bool:
