@@ -12,6 +12,7 @@
     python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --quant nvfp4_b32 [--residual] --hidden 4096
     python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --pdl --impls cudnn_bi flashinfer --rows 1 64
     python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --quant fp8_1x128 --residual --fp32-sum --hidden 4096
+    python benchmark/norms/benchmark_batch_invariant_rmsnorm.py --heads 32 --hidden 128 --rows 1 64 4096
 
 Implementations:
 
@@ -44,8 +45,12 @@ codes with FP32 scales laid out by column at a column stride of the row count ro
 is also an output; with ``--residual`` the sum is written over the residual, and ``flashinfer`` is
 ``fused_add_rmsnorm_fp8_block_quant``, which normalizes the FP32 sum as the cuDNN graphs do with ``--fp32-sum``.
 
-All implementations of one hidden size share the weight and the rows; each row count takes the
-leading rows. Every call is captured ``--calls`` times into one CUDA graph, which is replayed
+With ``--heads N`` the rows are QK-norm head views: X is the leading N heads of each token of a fused projection of
+``N + 2 * max(N // 4, 1)`` heads of ``--hidden`` elements (the query heads of a grouped-query QKV projection), each row
+count is a token count, and Y is packed; ``flashinfer`` is ``flashinfer.norm.rmsnorm`` over the same 3-D view.
+
+All implementations of one hidden size share the weight and the rows, and those of one row count every
+other buffer (updated in place by each in turn); each row count takes the leading rows. Every call is captured ``--calls`` times into one CUDA graph, which is replayed
 ``--replays`` times per round; rounds visit the implementations in rotating order and the report
 gives the median time per call, the median of the per-round ratios to ``cudnn_bi``, and the
 coefficient of variation of each implementation across rounds. Lock the SM and memory clocks before
@@ -89,10 +94,12 @@ def _residual_sum(graph, xt, rt, x):
 def _graph(x, w, out, eps, batch_invariant):
     graph = cudnn.pygraph(intermediate_data_type=cudnn.data_type.FLOAT, compute_data_type=cudnn.data_type.FLOAT)
     xt = graph.tensor_like(x)
-    wt = graph.tensor_like(w.view(1, -1))
-    et = graph.tensor_like(torch.full((1, 1), eps, dtype=torch.float32), name="epsilon")
+    lead = [1] * (x.dim() - 1)
+    wt = graph.tensor_like(w.view(*lead, -1))
+    eps_cpu = torch.full((1, *lead), eps, dtype=torch.float32)
+    et = graph.tensor_like(eps_cpu, name="epsilon")
     y, _ = graph.rmsnorm(norm_forward_phase=cudnn.norm_forward_phase.INFERENCE, input=xt, scale=wt, bias=None, epsilon=et, enable_pdl=_PDL and batch_invariant)
-    y.set_output(True).set_data_type(out.dtype)
+    y.set_output(True).set_data_type(out.dtype).set_dim(list(out.shape)).set_stride(list(out.stride()))
     if batch_invariant:
         graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
     graph.build([cudnn.heur_mode.A])
@@ -100,7 +107,7 @@ def _graph(x, w, out, eps, batch_invariant):
     if batch_invariant and engine != "batch_invariant_rmsnorm":
         raise RuntimeError(f"BATCH_INVARIANT selected {engine!r}")
     workspace = torch.empty(graph.get_workspace_size(), device=x.device, dtype=torch.uint8)
-    bindings = {xt: x, wt: w.view(1, -1), et: torch.full((1, 1), eps, dtype=torch.float32), y: out}
+    bindings = {xt: x, wt: w.view(*lead, -1), et: eps_cpu, y: out}
     return engine, partial(graph.execute, bindings, workspace)
 
 
@@ -403,7 +410,7 @@ def _time(graph, calls, replays):
 def _check_rows(x, w, out, eps):
     """Run a sample of rows as a batch of their own and compare the bytes with the full batch's."""
     rows = torch.linspace(0, x.shape[0] - 1, min(x.shape[0], 16)).long().unique().to(x.device)
-    alone, alone_out = x[rows].contiguous(), torch.empty((len(rows), x.shape[1]), dtype=out.dtype, device=out.device)
+    alone, alone_out = x[rows].contiguous(), torch.empty((len(rows), *x.shape[1:]), dtype=out.dtype, device=out.device)
     _graph(alone, w, alone_out, eps, batch_invariant=True)[1]()
     torch.cuda.synchronize()
     if not torch.equal(alone_out.view(torch.uint8), out[rows].contiguous().view(torch.uint8)):
@@ -440,12 +447,15 @@ def main():
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--pdl", action="store_true", help="launch with programmatic dependent launch")
     parser.add_argument("--fp32-sum", action="store_true", help="with --residual, the cuDNN graphs normalize the FP32 sum")
+    parser.add_argument("--heads", type=int, help="normalize QK-norm head views of this many heads per token (no residual or --quant)")
     parser.add_argument("--csv")
     args = parser.parse_args()
     global _PDL, _FP32_SUM
     _PDL, _FP32_SUM = args.pdl, args.fp32_sum
     if (args.y_out or args.both_sf_layouts) and args.quant not in _BLOCK or args.quant == "fp8_1x128" and args.both_sf_layouts:
         parser.error("--y-out and --both-sf-layouts take a block-scaled --quant with scale bytes (fp8_1x128 always stores Y)")
+    if args.heads and (args.residual or args.quant):
+        parser.error("--heads takes neither --residual nor --quant")
 
     if args.quant in _BLOCK:
         makers = {
@@ -485,6 +495,7 @@ def main():
     dtype = _TORCH[args.dtype]
     op = ("add_rmsnorm" if args.residual else "rmsnorm") + (f"_{args.quant}" if args.quant else "")
     op += ("_y_out" if args.y_out else "") + ("_both_sf_layouts" if args.both_sf_layouts else "")
+    op += f"_qk{args.heads}" if args.heads else ""
     # The FP8 divisor, or the NVFP4 global scale (FlashInfer's convention: the codes decode as q * sf / gs).
     scale = torch.full((1,), 448.0 * 6 / 8 if args.quant in NVFP4_RECIPES else 0.37, dtype=torch.float32, device="cuda")
     records = []
@@ -492,25 +503,31 @@ def main():
     print(f"time per call in us (ratio = time / cudnn_bi time; cv = across {args.rounds} rounds)\n{header}")
     for hidden in args.hidden:
         gen = torch.Generator(device="cuda").manual_seed(hidden)
-        x_all = torch.randn((max(args.rows), hidden), device="cuda", generator=gen).mul_(3).to(dtype)
+        if args.heads:
+            fused = args.heads + 2 * max(args.heads // 4, 1)
+            x_all = torch.randn((max(args.rows), fused, hidden), device="cuda", generator=gen).mul_(3).to(dtype)[:, : args.heads]
+        else:
+            x_all = torch.randn((max(args.rows), hidden), device="cuda", generator=gen).mul_(3).to(dtype)
         w = torch.rand((hidden,), device="cuda", generator=gen).add_(0.5).to(dtype)
         r_all = torch.randn((max(args.rows), hidden), device="cuda", generator=gen).mul_(3).to(dtype) if args.residual else None
         for rows in sorted(args.rows):
             x = x_all[:rows]
             calls, engines = {}, {}
-            for name in order:
-                # In place, each implementation updates buffers of its own.
-                if args.quant:
-                    residual = r_all[:rows].clone() if args.residual else None
-                    if args.quant in _BLOCK:
-                        q = _block_buffers(x, args.quant, args.y_out, args.both_sf_layouts)
-                    else:
-                        q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
-                    buffers = (x.clone(), residual, q)
-                elif args.residual:
-                    buffers = (x.clone(), r_all[:rows].clone())
+            # One set of buffers for every implementation, so that none reads or writes memory placed apart from the
+            # others' (a launch of few rows takes as long as its loads and stores take to reach their L2 slices). In
+            # place, the implementations update the same buffers.
+            if args.quant:
+                residual = r_all[:rows].clone() if args.residual else None
+                if args.quant in _BLOCK:
+                    q = _block_buffers(x, args.quant, args.y_out, args.both_sf_layouts)
                 else:
-                    buffers = (x, torch.empty_like(x))
+                    q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
+                buffers = (x.clone(), residual, q)
+            elif args.residual:
+                buffers = (x.clone(), r_all[:rows].clone())
+            else:
+                buffers = (x, torch.empty(x.shape, dtype=x.dtype, device=x.device))
+            for name in order:
                 try:
                     if args.quant:
                         engines[name], call = makers[name](buffers[0], buffers[1], w, buffers[2], scale, args.eps)

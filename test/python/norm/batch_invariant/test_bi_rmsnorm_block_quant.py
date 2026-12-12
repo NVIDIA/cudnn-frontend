@@ -386,6 +386,74 @@ assert (sf == 0x5A).all(), "CTAs past the padding items wrote scale bytes"
 """
 
 
+#: Global scales of the encode-scale check: ordinary, negative, subnormal, extreme, signed zeros, infinities and NaN, so
+#: that ``mul(sf_d, div(1, gs))`` takes every value class the NVFP4 encode scale special-cases.
+_ENCODE_GLOBAL_SCALES = [0.75, 1.0, 1 / 3, 6.0, 336.0, -0.75, 2.0**-126, 3.0e-39, 1.0e-30, 1.0e30, 3.4e38, 0.0, -0.0, float("inf"), float("-inf"), float("nan")]
+
+
+@pytest.mark.parametrize("recipe", ["nvfp4", "mx"])
+def test_encode_scales_match_the_spec(bi_device, recipe):
+    """The kernel's encode scale of every scale byte, which fills the CTA's table and encodes the blocks of a launch that
+    does without it, has the bits of the spec's ``inv_scale``: NVFP4 under each of ``_ENCODE_GLOBAL_SCALES`` (its terms
+    as the kernel forms them), MX for every UE8M0 byte."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Float32, Int32, Int64
+
+    from cudnn.norm.batch_invariant import class_for
+    from cudnn.norm.batch_invariant._heuristic import base
+    from cudnn.norm.batch_invariant._spec import QuantEpilogue
+    from cudnn.norm.batch_invariant.kernel import _mx_encode_scale, _nvfp4_encode_scale, _quant_terms, make_config
+    from cudnn.quantize.batch_invariant import mx_spec, nvfp4_spec
+    from cudnn.quantize.batch_invariant.cute_ext import CuteF32
+    from cudnn.quantize.batch_invariant.blocks import cvt_f32_to_ue8m0
+
+    quant = QuantEpilogue("nvfp4", "e2m1", "gs", "fp32") if recipe == "nvfp4" else QuantEpilogue("mx", "e4m3", "", "fp32")
+    cls = class_for(128, "bf16", False, quant)
+    cfg = make_config(cls, base(cls), "bf16", "fp32", False, store_y=False, sf_layout="128x4")
+    scales = _ENCODE_GLOBAL_SCALES if recipe == "nvfp4" else [1.0]
+    n = len(scales)
+
+    @cute.kernel
+    def encode(cfg: cutlass.Constexpr, gs_addr: Int64, out_addr: Int64):
+        b, _, _ = cute.arch.thread_idx()
+        k, _, _ = cute.arch.block_idx()
+        gs = cute.make_tensor(cute.make_ptr(Float32, gs_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(n))[k]
+        out = cute.make_tensor(
+            cute.make_ptr(Float32, out_addr, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((3, n, 256), stride=(n * 256, 256, 1))
+        )
+        if cutlass.const_expr(cfg.quant.nvfp4_chain):
+            sf_d = cutlass.Vector.from_elements((cutlass.Uint8(b),), cutlass.Uint8).bitcast(cutlass.Float8E4M3FN)[0].to(Float32)
+            out[0, k, b] = _nvfp4_encode_scale(sf_d, _quant_terms(cfg, gs))
+            out[1, k, b] = nvfp4_spec.inv_scale(CuteF32, sf_d, gs)
+            out[2, k, b] = Float32(b)
+        else:
+            # The value of byte b, 2^(b - 127): its exponent field for the normal values, the subnormal 2^-127, and NaN.
+            bits = Int32(b) << 23
+            if b == 0:
+                bits = Int32(0x00400000)
+            if b == 255:
+                bits = Int32(0x7FC00000)
+            v = cutlass.Vector.from_elements((bits,), Int32).bitcast(Float32)[0]
+            byte, sf_d = cvt_f32_to_ue8m0(v, mx_spec.DEFAULT_RULE.round)
+            out[0, k, b] = _mx_encode_scale(byte.to(Int32))
+            out[1, k, b] = mx_spec.inv_scale(CuteF32, sf_d)
+            out[2, k, b] = byte.to(Float32)
+
+    @cute.jit
+    def launch(cfg: cutlass.Constexpr, gs_addr: Int64, out_addr: Int64):
+        encode(cfg, gs_addr, out_addr).launch(grid=[n, 1, 1], block=[256, 1, 1])
+
+    gs = torch.tensor(scales, dtype=torch.float32, device=bi_device)
+    out = torch.full((3, n, 256), float("nan"), dtype=torch.float32, device=bi_device)
+    launch(cfg, Int64(gs.data_ptr()), Int64(out.data_ptr()))
+    torch.cuda.synchronize()
+    assert torch.equal(out[2], torch.arange(256, dtype=torch.float32, device=bi_device).expand(n, 256)), "a scale byte was not reached"
+    got, want = out[0].view(torch.int32), out[1].view(torch.int32)
+    bad = (got != want).nonzero()
+    assert bad.numel() == 0, f"{recipe}: {len(bad)} encode scales differ from the spec's, first at (global scale, byte) {bad[0].tolist()}"
+
+
 def test_scale_padding_index_is_64_bit(bi_device, tmp_path):
     """The grid zeroes the 128x4 padding with one item per thread of the whole grid; at 2^31 threads and more the item
     and its stride must not wrap, or the pass writes before the scale bytes. The probe runs in a fresh process, so that
