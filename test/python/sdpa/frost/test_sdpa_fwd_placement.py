@@ -894,6 +894,41 @@ def test_sm120_paged_thd_packed_placement_properties():
 
 
 @pytest.mark.L0
+def test_sm100_paged_d192x128_short_prefill_trails_only_a_fast_backend_engine(monkeypatch):
+    """B200 paged d192 x 128 GQA context at the shortest query length its entries lead from: behind a backend engine in
+    SM100_PAGED_D192X128_FAST_BACKEND_ENGINES, on a backend that runs it, the d192 body trails once its 128-row query tiles
+    overflow one wave, and leads below it. Behind any other engine, on an older backend, on B300, or at a longer query, the
+    table decides as before; a bigger launch never turns a trail back into a lead."""
+    from cudnn.sdpa.fwd.engines import ENGINE_SPECS
+
+    since = placement.SM100_PAGED_D192X128_FAST_BACKEND_SINCE
+    version = [since]
+    monkeypatch.setattr(placement.cudnn, "backend_version", lambda: version[0])
+
+    spec = next(s for s in ENGINE_SPECS if s.name == _SM100)
+    fast = next(iter(placement.SM100_PAGED_D192X128_FAST_BACKEND_ENGINES))
+    q = placement.SM100_PAGED_D192X128_FAST_BACKEND_MAX_S_Q
+    paged = dict(has_paged_kv=True, page_size=16, thd=True, padded=True, d_qk=192, d_v=128, h_kv=8, s_kv=16384)
+
+    def lead(engine=fast, cc=(10, 0), s_q=q, **over):
+        facts = _facts(**{**paged, "device_cc": cc, "s_q": s_q, "backend_lead_engine": engine, **over})
+        return placement.place(spec, facts) == placement.LEAD
+
+    heads = (16, 32, 64, 96, 128, 256, 512)
+    row = [lead(h_q=h) for h in heads]
+    assert row == sorted(row, reverse=True), "a bigger launch turns a trail back into a lead"
+    assert row[0] and not row[-1]
+    for h in heads:
+        assert lead(h_q=h, engine=fast + 1) and lead(h_q=h, engine=None), f"{h} heads: trails behind an engine the gate does not name"
+        assert lead(h_q=h, cc=(10, 3)), f"{h} heads: B300 trails"
+        version[0] = since - 1
+        assert lead(h_q=h), f"{h} heads: trails on a backend that ranks the engine first but does not run it"
+        version[0] = since
+        assert lead(h_q=h, s_q=2 * q), f"{h} heads: a longer query trails"
+        assert lead(h_q=h, device_sm_count=2 * 148) or not lead(h_q=h), f"{h} heads: a bigger GPU trails where a smaller one leads"
+
+
+@pytest.mark.L0
 def test_sm120_paged_thd_wide_placement_properties():
     """SM120 THD queries over paged K/V past D128. Decode and 16-row queries trail, and short queries trail a band, a sink and a
     short cache; more batch or a longer band never turns a lead into a trail, nor does a smaller GPU; D_v < D_qk under a short band
@@ -1292,7 +1327,7 @@ def test_sm120_paged_thd_split_proposed_and_admitted():
 def test_sm90_paged_thd_decode_splits_and_places():
     """Study sm90_paged_thd_decode_20261201: SM90 THD-Q paged decode / MTP (S_q <= 16) of any group, causal or mask-free, takes
     the SM90 split model (packed where the group divides the 64-row tile or packs whole) and leads ahead of the padded-Q paged table, except
-    single-row graphs of an unpackable group, single-row and unpacked graphs past one wave of unsplit CTAs. One cell per class."""
+    single-row and unpacked graphs past one wave of unsplit CTAs. One cell per class."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS, mismatch, sm100_legacy_policy_spec
 
     row = sm100_legacy_policy_spec("sdpa_fwd_prefill_sm90")
@@ -1313,7 +1348,8 @@ def test_sm90_paged_thd_decode_splits_and_places():
     g5_mtp = f(h_q=40, h_kv=8, s_q=4, max_total_seq_len_q=4)  # group 5 MTP: the three-WG body packs it whole
     assert heuristics._sm90_paged_thd_packed(row.capabilities, g5_mtp) and first(g5_mtp).pack_gqa is True
     assert placement.place(row, g5_mtp) == placement.LEAD
-    assert placement.place(row, f(h_q=40, h_kv=8)) == placement.TRAIL  # group 5 single row
+    g5_single = f(h_q=40, h_kv=8)  # group 5 single row: packed whole as well
+    assert first(g5_single).pack_gqa is True and placement.place(row, g5_single) == placement.LEAD
     wide = f(b=64, s_kv=4096, max_total_seq_len_q=64)  # 512 unsplit CTAs
     assert placement.place(row, wide) == placement.TRAIL
     assert first(wide).split_kv in (None, 1)
