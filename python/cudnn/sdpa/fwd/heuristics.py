@@ -4395,6 +4395,11 @@ def _fallback_knobs(spec: EngineSpec, facts) -> SdpaFwdKnobs:
         # The SM120 templates take only their kernel table's (tile_m, tile_n) pairs; the smallest prefill pair builds
         # for every graph the row admits (the decode tile is dense-only and sized to fill the SM).
         tile_m, tile_n = min((m, n) for m, n in tile_domain(facts.d_qk, facts.d_v, facts.is_fp8 or facts.is_mxfp8) if not _sm120_is_decode_tile(m))
+    from .kernels.sm90.d128_f16_multi_q import contract_fp8
+
+    if caps.implementation == contract_fp8.NAME and contract_fp8.in_domain(facts):
+        # The SM90 FP8 row's tiles depend on the head pair and the O dtype; the row-wide minimum is not always one of them.
+        tile_n = min(contract_fp8.kv_tiles(facts))
     return SdpaFwdKnobs(
         sched_policy=sched_policy,
         tile_m=tile_m,
