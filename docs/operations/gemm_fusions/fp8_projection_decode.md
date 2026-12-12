@@ -296,7 +296,7 @@ count outside 1 .. 32 is a typed decline (`ValueError` for one that is not a pos
 
 | question | answer |
 | --- | --- |
-| device | compute capability 10.x; every other capability is declined by name. Validated per class: `ProjectionGeometry(4608, 8192)` and `ProjectionGeometry(8192, 2048)` on cc 10.0, cc 10.3 and cc 10.7; the other three per-tensor geometries on cc 10.0 only -- they are admitted and unverified on cc 10.3 and cc 10.7. The five classes of the per-channel-row form are admitted and unverified on every part: no device run of them is recorded yet |
+| device | compute capability 10.x; every other capability is declined by name. Validated per class: `ProjectionGeometry(4608, 8192)` and `ProjectionGeometry(8192, 2048)` on cc 10.0, cc 10.3 and cc 10.7; the other three per-tensor geometries on cc 10.0 only -- they are admitted and unverified on cc 10.3 and cc 10.7. The five classes of the per-channel-row form on cc 10.0 only (148 SMs, one visible device; CuTe DSL 4.8.0 compiling with CUDA 13.4 and with its CUDA 12.9 compiler flavor) -- they are admitted and unverified on cc 10.3 and cc 10.7 |
 | geometry, split and scale form | the twelve byte classes above (seven per-tensor, five per-channel-row); any other geometry, split or scale form is declined by name, and the decline of a served geometry names the scale forms it is served in or the splits it is served at |
 | rows | 1 .. 32 per call (a compile key; `compile()` covers all 32); 33 and up declined by name, never served by another kernel |
 | dtypes | FP8 E4M3 weight and activation; one fp32 scale (per tensor), or one fp32 scale per weight row and one per activation row (`scale_form="per_channel_row"`); bf16 out; fp32 accumulation |

@@ -6544,9 +6544,29 @@ early-release twin, and with both weight tiles at the `split_k` 1 class alone: a
 weight tile only (a given 128-row form is declined by name).  In `test_fp8_projection_decode.py` the arms cell holds 176 cases (15
 arms per class, 14 at the four per-channel-row classes with a `split_k` above one) and the warm stress of the classes run as written
 20.  Golden names: `fp8-projection-decode-n<OUT>-k<IN>-split<S>-tile<T>-chanrow`, 15
-files per runtime (5 classes x 3 token tiles).  NONE is recorded: no device run of the five classes exists yet, so on every runtime
-their 15 `test_golden` cases skip by default and fail under `CUDNN_DETERMINISM_GOLDENS` (a missing file), and the status page reads
-Unverified for the form.  The 21 + 9 committed files of the per-tensor classes are unchanged.
+files per runtime (5 classes x 3 token tiles).  One set is committed: the 15 files of the five classes in the cc 10.0 runtime
+directory `c84dd9abaee769b4/`, recorded on cc 10.0 by the suite's own golden cases after its other cases of the five classes had
+passed on that part.  On every other runtime their 15 `test_golden` cases skip by default and fail under `CUDNN_DETERMINISM_GOLDENS`
+(a missing file).  The 21 + 9 committed files of the per-tensor classes are unchanged.
+
+GPU coverage of the per-channel-row form: cc 10.0 only (replay, batch invariance, goldens).  The five classes were not run on cc 10.3
+or cc 10.7, where the entry admits them and the status page reads Unverified.
+
+cc 10.0 record of the per-channel-row form, all twelve classes: the part and the runtime of the cc 10.0 record above (cc 10.0, 148
+SMs, one visible device; x86 host, Python 3.10; torch 2.13.0+cu130, CUDA 13.0, driver API 13010, cuDNN 92700, nvidia-cutlass-dsl
+4.8.0, tvm-ffi 0.1.13.post3 -- the `runtime` block of the files in `c84dd9abaee769b4/`).  The GPU is shared with
+other users: these are functional runs, and no timing was taken on it.  One in-process pytest run per command (`-n 0`), with
+`CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1`, `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1`, `CUDNN_TEST_SHARED_GPU=1`,
+`CUBLAS_WORKSPACE_CONFIG=:4096:8` and empty compile caches per process, from `test/python` of a clean tree that carries the 15 files.
+With the DSL compiling with CUDA 13.4: `CUDNN_DETERMINISM_GOLDENS=$PWD/determinism_goldens pytest <suite> -m L0 -n 0` -> 902 passed, 0
+skipped (all 36 `test_golden` cases of the runtime compare, 21 per-tensor and 15 per-channel-row); `pytest <module> -m L0 -n 0 -k "not
+performance_arms"` -> 703 passed, 1 skipped (the case that needs two CUDA devices), and `pytest <module> -m L0 -n 0 -k
+performance_arms` -> 176 passed: the module 879 passed, 1 skipped.  With the DSL bound to its CUDA 12.9 compiler flavor
+(`cutlass.base_dsl.version_info.CUDA_VERSION` = 12.9 on the same part, under the same CUDA 13 driver, torch and cuDNN -- a statement
+about the DSL's compiler flavor, not about a CUDA 12 deployment): the same three commands -> 902 passed, 0 skipped; 703 passed, 1
+skipped; 176 passed.  At all twelve classes the kernels compiled by the CUDA 12.9 flavor write the bytes of the goldens recorded
+under the CUDA 13.4 flavor.  Not run with the per-channel-row form: cc 10.3 and cc 10.7; a part with two CUDA devices (the module's
+two-device case skips on one device); a DSL version other than 4.8.0; an aarch64 host.
 
 ### Add + RMSNorm + quantize decode step: replay, batch invariance and goldens per numerical path and residual mode
 
