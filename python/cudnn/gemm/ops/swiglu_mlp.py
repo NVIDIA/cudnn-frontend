@@ -520,6 +520,10 @@ def _frost_dswiglu(
         stream = torch_stream.cuda_stream
         capability = torch.cuda.get_device_capability(device)
         key = (M, H, interm, dout2.dtype, device.index, capability)
+        e = _FROST_DSWIGLU_CACHE.get(key)
+        if isinstance(e, _FrostDeclined):
+            # Replaying the decline keeps a capture on the fallback the eager warm-up used.
+            raise NotImplementedError(e.reason)
         dgate = torch.empty(1, M, interm, device=device, dtype=dout2.dtype)
         dup = torch.empty(1, M, interm, device=device, dtype=dout2.dtype)
 
@@ -537,10 +541,6 @@ def _frost_dswiglu(
                 stream=stream,
             )
 
-        e = _FROST_DSWIGLU_CACHE.get(key)
-        if isinstance(e, _FrostDeclined):
-            # Replaying the decline keeps a capture on the fallback the eager warm-up used.
-            raise NotImplementedError(e.reason)
         if e is None:
             _refuse_under_capture("FROST backward compilation", device)
             try:
@@ -696,6 +696,9 @@ class _GatedMLP(torch.autograd.Function):
                     try:
                         dgate, dup = _frost_dswiglu(dout2, Wd, gate, up, activation=ctx.activation)
                     except _FROST_DECLINE_ERRORS:
+                        # Fall back outside the handler: the exception's frames hold FROST's outputs.
+                        dgate = None
+                    if dgate is None:
                         dgate, dup = _dswiglu(_mm(dout2, Wd), gate, up)
                 else:
                     dgate, dup = _dswiglu(_mm(dout2, Wd), gate, up)

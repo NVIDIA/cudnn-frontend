@@ -974,3 +974,45 @@ def test_capture_guard_queries_the_operand_device(monkeypatch):
         monkeypatch.setattr(mod, "_HANDLES", ThreadHandlePool())
         with pytest.raises(RuntimeError, match="eagerly"):
             mod._handle(target)  # cold handle on the target device
+
+
+@pytest.mark.L0
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and _cc() >= 100),
+    reason="cuDNN SwiGLU-MLP fusion requires SM100 (Blackwell)",
+)
+def test_cached_frost_decline_allocates_nothing(monkeypatch):
+    """A remembered decline must raise before allocating FROST's outputs, which
+    would otherwise stay live in the exception while the fallback runs."""
+    import importlib
+
+    import cudnn.gemm.frost.compiler as frost_compiler
+
+    mod = importlib.import_module("cudnn.gemm.ops.swiglu_mlp")
+    monkeypatch.setattr(mod, "_FROST_DSWIGLU_CACHE", {})
+
+    def decline(*args, **kwargs):
+        raise NotImplementedError("injected FROST decline")
+
+    monkeypatch.setattr(frost_compiler, "jit_from_cudnn_graph", decline)
+    M, H, inter = 256, 384, 512
+    inputs = (
+        torch.randn(M, H, device="cuda", dtype=torch.bfloat16),
+        torch.randn(H, inter, device="cuda", dtype=torch.bfloat16),
+        torch.randn(M, inter, device="cuda", dtype=torch.bfloat16),
+        torch.randn(M, inter, device="cuda", dtype=torch.bfloat16),
+    )
+    with pytest.raises(NotImplementedError):
+        mod._frost_dswiglu(*inputs)
+
+    allocations = []
+    real_empty = torch.empty
+
+    def counting_empty(*args, **kwargs):
+        allocations.append(args)
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", counting_empty)
+    with pytest.raises(NotImplementedError, match="declined"):
+        mod._frost_dswiglu(*inputs)
+    assert allocations == []
