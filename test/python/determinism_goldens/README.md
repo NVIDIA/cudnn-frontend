@@ -4,6 +4,49 @@ For API support by GPU and datatype, see the
 [determinism status page](../../../docs/operations/determinism.md).
 This report holds test coverage, measured results, and failure diagnostics.
 
+### SM100 D128 single-Q in-launch reduction (2026-12-11 PT)
+
+`sdpa/frost/sdpa_decode_cluster_reduce_sm100.py` (collected through
+`test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce`) also covers the SM100 D128 single-Q split decode tile
+(`sdpa_fwd_sm100_d128_single_q`) with `CLUSTER_K_REDUCE=1`. Forward only, through `pygraph.sdpa` with a pinned engine
+and knob record; the standalone adapter declines the form on this tile. Each cell runs the two-launch and the
+in-launch form of one split count on the same inputs, checks each against the float64 reference, then compares O and
+FP32 Stats byte for byte.
+
+| Group | Cells | What varies |
+| --- | --- | --- |
+| Numerics and two-form bytes | 6 | splits 2, 3, 4 and 8; head ratios 32/2, 32/4, 64/4 and 128/8; 1, 2 and 4 query tokens; FP16/BF16; pages 16 and 32; causal and non-causal; a 4,096-key declaration with live lengths 4,096, 1,027, 0 and 1 and per-batch query lengths; live lengths 0, 1, 127, 128, 129, 1,000 and 2,048 at 8 chunks |
+| Element budget | 1 | 48 users x 2 tokens x 32/2 heads, full 2,048-key caches, at 2, 4 and 8 chunks (1,179,648 BF16 O elements) |
+| Batch invariance and replay | 2 | at 2 and 4 chunks, one sequence alone, among 8, among 64, reversed and duplicated keeps its bytes; eight fresh-workspace launches of one batch store the same bytes |
+
+The CPU cells in `test_sdpa_fwd_decode_cluster_reduce.py` cover the contract predicate, the heuristics rule over a
+grid of batches, query lengths, key lengths, head ratios and SM counts (marks only splits the plan list already holds,
+only within `FUSED_SINGLE_Q_UNIT_BOUND`, nothing on a 152-SM part), and the batch-invariant rows, which keep their
+ordered fixup and carry no such form.
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs, 1000 W) | cuDNN 9.28.1.4, CUDA 13.2, CuTe DSL 4.8.0, Python 3.12 | `pytest -m "L0 or L1" -n 8 sdpa/frost/test_sdpa_fwd_decode_cluster_reduce.py "sdpa/frost/test_sdpa_fwd_decode_d256_sm100.py::TestClusterReduce"` plus the decode, heuristics, placement and API-contract suites | 1762 passed, 2 skipped (the D256 suite and the D128 cells above among them) |
+
+Not covered: SM103 (declined), other SM100 SM counts (the heuristics do not apply the form there), the concurrent-load replay of the D256 suite, golden records for
+the D128 form, and equality across split counts or with the unsplit plan (not expected).
+
+### SM120 THD-Q paged-KV half forward, split KV (2026-12-10 PT)
+
+`sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_split_determinism` runs the same harness with the KV
+walk split on engine 20544 and the partials folded by the packed combine (sink included): FP16 D128 unpacked M64/N64 at
+split 3 and BF16 D64 packed M128/N64 at split 2. A fixed split count fixes the reduction order, so replay, batch invariance
+(inserted, removed and reordered sequences) and goldens hold as in the unsplit sections below; goldens are
+`9e65719bf18ebccb/sdpa-half-d{64,128}-thd-paged-*-split{2,3}-sm120-m{64,128}.json` (two new files, recorded with
+`CUDNN_DETERMINISM_RECORD` and reviewed before copying).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_split_determinism or thd_packed_determinism or thd_wide_determinism or thd_determinism"` | 16 passed (the two cases above plus the fourteen below) |
+
+Not covered: SM121, and equality across split counts (the heuristic's split count follows the launch size, so a batch
+that changes the unit count may change the split and the bits; the fixed-split cases above pin it).
+
 ### SM120 THD-Q paged-KV half forward, packed GQA (2026-12-09 PT)
 
 `sdpa/frost/test_sdpa_fwd_paged_sm120.py::test_sm120_frost_paged_thd_packed_determinism` runs the same harness with the
@@ -108,6 +151,22 @@ checks match the section above; goldens are `9e65719bf18ebccb/sdpa-half-d{192,25
 | RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs) | cuDNN 9.24.0.43, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `CUDNN_DETERMINISM_GOLDENS=determinism_goldens pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_paged_sm120.py -k "thd_wide_determinism or thd_determinism"` | 10 passed (the six cases above plus the four D64 / D128 cases) |
 
 Not covered: SM121, split plans and mixed FP8 pages on the D256 tile (declined), and equality across query tiles.
+
+### SM100 / SM103 batch-invariant forward with FP8 K/V at D256 (2026-12-11 PT)
+
+`sdpa/frost/test_sdpa_fwd_bi.py::test_fp8_kv_d256_phases_plans_and_descales` runs E4M3 K/V under BF16 Q/O and E5M2
+K/V under FP16 Q/O at D256 on engine 20574's two-CTA lookahead placement. It compares O and Stats bytes across dense,
+paged (dense-Q and THD-Q) and ragged THD layouts, prefill, chunked prefill and decode phases, and every plan with a
+repeat; with per-tensor `descale_k` / `descale_v` every plan stays within tolerance of an FP64 reference over the scaled
+K / V. RED controls on B200: dropping the O-side descale fails the descale check (max error 1.95 vs 0.02), and dropping
+the V tail zeroing fails the byte comparison (NaN rows).
+
+| GPU | Runtime | Command (from `test/python`) | Result |
+| --- | --- | --- | --- |
+| B200 (SM100, 148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | `pytest -m L0 sdpa/frost/test_sdpa_fwd_bi.py sdpa/frost/test_sdpa_graph_analyzer.py determinism_goldens` | 808 passed, 22 skipped |
+| B300 (SM103, 148 SMs) | cuDNN 9.30.0, Torch 2.14.1+cu130, CuTe DSL 4.8.0 | same | 806 passed, 24 skipped |
+
+Not covered: per-(token, KV head) scales and NVFP4 K/V at D256, bias or key masks with FP8 K/V at D256 (declined), SM90 D256.
 
 ### SM90 batch-invariant forward with FP8 K/V (2026-12-08 PT)
 
@@ -442,6 +501,16 @@ rows (pages wholly before the window filled with NaN), paged and chunked prefill
 FP64 tolerance over mask AND window; D256 runs on engine 20573. On a cc 10.0 part (148 SMs, PyTorch 2.13.0+cu130, cuDNN
 9.28.1, CuTe DSL 4.8.1), `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py -k key_mask`: **12 passed, 1 skipped**
 (D64, D128 and D256 window cases included). SM103 unverified.
+
+With THD queries on engine 20572 (D64 / D128, the mask in its padded `(B, 1, S_q, W)` form),
+`test_key_mask_thd_rows_keep_the_dense_rows` checks tree verify over mixed query lengths, prefill, chunked prefill,
+multi-token decode at independent noncompact origins and decode with an empty final request, over paged and ragged K/V, in
+both batch orders, under every plan, CUDA Graph replay and a mask rewritten in place: every row stored the dense padded
+prefill's raw bytes. `test_key_mask_thd_dead_units_store_nothing` (an over-launched grid, an empty final request, a replay
+with every length zero) found no write outside the live rows and no compute-sanitizer memcheck or initcheck error. With
+them, `pytest -m "L0 or L1" sdpa/frost/test_sdpa_fwd_bi.py` passed on a cc 10.0 part (148 SMs, PyTorch 2.13.0+cu130,
+cuDNN 9.28.1, CuTe DSL 4.8.1): **177 passed, 22 skipped** (other architectures' members, and the two D256 paged-decode
+goldens with no record for this environment). SM103 unverified.
 
 With pages of 1, 2 and 4 keys on engine 20572 (D128: the TMA-LDG warp gathers K / V with `cp.async`),
 `test_small_pages_keep_the_page16_rows` also runs verify-width steps and chunked prefill at D128. Every plan at pages 1, 2,
@@ -4457,6 +4526,25 @@ D256 then moved to the 24 / 240 producer / consumer register split, which remove
 consumer loop. With kernel source blob `404e88d95656`, the full file passed 116 cases at L0 and L1 on H100 SXM 80GB
 (cc 9.0, 132 SMs) with the same cuDNN, PyTorch and DSL versions. The three sanitizer cases above again reported 0 hazards
 and 0 errors on that GPU.
+
+
+### SM90 backward split query-head group — validation, 2026-12-11 (UTC)
+
+Under the default request, an under-filled GQA grid now splits each key tile's query-head group across CTAs. Each CTA
+stores fp32 dK / dV partial planes, and two fold launches sum them in plane order, so dK and dV still repeat bitwise. The
+split follows the batch count, so a deterministic request never splits and its replay and batch-invariance cells are
+unchanged. `test_split_group_matches_fp64_and_repeats_dk_dv` runs D64 / D128 / D192-V128 / D256 at H_q 16 : H_kv 2 under
+both requests. It checks FP64 and compares dK and dV bytes across executions with a poisoned workspace (dQ bytes too
+under the deterministic request). It asserts two fold launches under the default request and none under the
+deterministic one.
+
+The full file passed 125 cases at L0 and L1, with kernel source blob `9fd4fa1306f6`, PyTorch 2.14.1+cu130, cuDNN 9.30.0 and
+CuTe DSL 4.8.0, on H100 NVL and on H100 SXM 80GB (cc 9.0, 132 SMs). The command was
+`pytest -m "L0 or L1" sdpa/frost/test_sdpa_bwd_sm90.py`. On H100 SXM, `compute-sanitizer --tool racecheck --kernel-name
+kns=bprop_sm90` reported 0 hazards on four split cases. On H100 NVL, `--tool memcheck --report-api-errors no` reported
+0 errors on the same four cases: `_case(torch.bfloat16, 128, True, 1, 8, 1, 65, 257)`,
+`_case(torch.float16, 64, False, 1, 16, 2, 193, 193)`, `_case(torch.bfloat16, (192, 128), True, 1, 4, 1, 129, 129)` and
+`_case(torch.bfloat16, 256, True, 1, 8, 2, 200, 200)`. The same pytest command passed 125 cases on H200 (cc 9.0, 132 SMs). With deterministic requests no longer splitting, it passed 125 cases again on H100 SXM 80GB and on H200.
 
 ### SM90 bottom-right causal backward — validation, 2026-11-18 (UTC)
 
@@ -12993,6 +13081,75 @@ cd test/python
 CUBLAS_WORKSPACE_CONFIG=:4096:8 python -m pytest -m L0 -q -rs sdpa/frost/test_sdpa_fwd_sm90_score_thd_determinism.py   # 2 passed
 ```
 
+### Canonical GLU and dGLU activation parity on B300 - 2026-12-09
+
+Slurm runs used one NVIDIA B300 SXM6 AC (SM103) per compiler lane, with
+driver 580.126.09, cuDNN 9.24.0, PyTorch 2.14.1+cu132, and CuTe DSL 4.8.0.
+The source was `8ca040496` plus the working-tree changes. `PYTHONPATH` selected
+the workspace `cudnn-frontend/python` ahead of the installed frontend. The CUDA
+versions below identify the DSL compiler, not the PyTorch runtime.
+
+From `test/python`, full CUDA 13.4 compiler selection:
+
+```sh
+for suite in glu_branch_layout dglu_gate_then_up dglu_bf16_determinism dglu_activation; do
+  python -m pytest -m "L0 or L1" -q -ra "gemm/cutedsl/test_grouped_gemm_${suite}.py"
+done
+```
+
+Focused CUDA 12.9 compiler selection (DSL cache disabled):
+
+```sh
+export CUTE_DSL_NO_CACHE=1
+for suite in glu_branch_layout dglu_gate_then_up dglu_bf16_determinism dglu_activation; do
+  python -m pytest -m L0 -q -ra "gemm/cutedsl/test_grouped_gemm_${suite}.py" \
+    -k "parameterized_activations or activations or dsituglu or deterministic_dprob_overlap"
+done
+```
+
+On both compiler lanes:
+
+```sh
+python -m pytest -m "L0 or L1" -q -ra \
+  gemm/cutedsl/test_grouped_gemm_wrapper_memo.py \
+  gemm/cutedsl/test_grouped_gemm_cpp_launcher.py -k "glu_bf16 or dglu_bf16"
+```
+
+CUDA 13.4 (full, Slurm job 2098698, JAX 0.9.1 enabled): **369 passed,
+0 failed, 21 skipped**. Slurm allocation time: 13m54s.
+
+- Forward branch layout: 206 passed, 21 skipped (519.04 s). The skips are
+  Rubin-only UE5M3 and admission-contract cases.
+- Backward gate-then-up: 58 passed (123.36 s).
+- Backward BF16 determinism: 25 passed (60.26 s).
+- Backward activation: 69 passed (60.18 s).
+- BF16 wrapper memo and C++ launcher: 11 passed, 45 deselected (13.93 s).
+
+CUDA 12.9 (focused, Slurm job 2098745): **46 passed, 0 failed, 0 skipped**.
+Slurm allocation time: 2m42s.
+
+- Forward branch layout: 10 passed, 217 deselected (32.14 s).
+- Backward gate-then-up: 15 passed, 43 deselected (42.36 s).
+- Backward BF16 determinism: 7 passed, 18 deselected (17.20 s).
+- Backward activation: 3 passed, 66 deselected (5.55 s).
+- BF16 wrapper memo and C++ launcher: 11 passed, 45 deselected (14.39 s).
+
+Both outer Slurm steps reported exit code 1 after all pytest summaries
+printed. On the instrumented CUDA 12.9 rerun, each pytest process and the
+aggregate test command returned 0 before that Slurm exit.
+
+The forward activation tests check replay and `interleaved_32` parity, not
+batch invariance, for `geglu` (including clamped SwiGLU) and `situglu` on
+Torch BF16, MXFP8, and NVFP4. The backward BF16 tests check bitwise D and
+deterministic dprob under replay, expert reordering, duplication, and neighbor
+changes with both default and custom SiTU β, and check the optional
+activation output numerically. The new overlap test verifies rejection
+before either caller-owned buffer changes. Block-scaled dGeGLU and
+dSiTU-GLU tests check replay of live payloads, scales, dprob, and amax at
+single-N-tile configurations, not general batch invariance. Atomic dbias
+is checked numerically only. No golden bytes changed; SM100 and SM107 were
+not qualified by these runs.
+
 ### SM107 canonical dGLU optional column outputs - 2026-12-03
 
 Rebasing onto `556667643` retains optional MXFP8 D_col/SFD_col generation
@@ -13140,3 +13297,151 @@ From `test/python`:
 ```bash
 python -m pytest sdpa/frost/test_sdpa_bwd_mxfp8_runtime_scale.py -m "L0 or L1"
 ```
+
+## FROST norm SM107 enablement — 2026-11-13
+
+The graph engines now admit cc 10.7 through `norm_fprop_sm100` and
+`norm_bprop_sm100`. Norm requires public DSL 4.8.0+, including
+`cutlass.experimental.primitives` and `cutlass.memory`; SM107 also requires
+`Arch.sm_107a` and a bound CUDA compiler >=13.4. Both graph support checks and
+standalone entry points decline unsupported environments before compilation.
+
+`norm/graph/test_frost_norm_determinism.py` adds 88 L0 cases:
+
+- 72 adaptive LN, RMSNorm and InstanceNorm cases: both directions; FP16,
+  BF16 and FP32; zero-centered gamma on/off; `(3,5,33)` and `(3,1025,96)`.
+- 10 adaptive LN/RMSNorm block-scale cases: MXFP8 E4M3/E5M2 forward/backward,
+  paired row/column output, and NVFP4 row-only inference. Inputs are BF16,
+  staging is FP32, zero-centered gamma is enabled, and shape is `(3,1024,96)`.
+- Six FP32 golden cases, one per norm and direction. The names include the
+  bound CUDA compiler version to separate compiler flavors.
+
+Each replay uses fresh poisoned output buffers and concurrent GPU work.
+The suite checks independent PyTorch references, input preservation, batch
+isolation, reordering, duplication, and changed neighbors. It keeps DY and
+the mean-MSE loss scale fixed after rebatching. LN/RMSNorm backward compares
+DX bitwise; its atomic DScale/DBias reductions have no bitwise guarantee and
+retain separate numerical checks in `test_frost_norm_affine.py`. AdaIN
+checks all outputs and gradients. Quantized payload and scale comparisons
+use exact bytes. Ordinary warp, pipeline, cluster, GroupNorm and BatchNorm
+paths are outside this determinism claim.
+
+Measured on SM100 (148 SMs): Torch 2.14.1+cu130, CUDA driver API 13.3,
+cuDNN 93000, DSL 4.8.0 with CUDA 13.4 compiler, TVM FFI 0.1.12. The active
+import was this task worktree's `python/cudnn/__init__.py`, based on
+`da02c4edbed57a1a013d7a50eab5137fe702133f` plus the task diff.
+The combined run passed **113/113**, with no skips: 88 determinism cases,
+23 support/device guard cases, and two layout suites. One layout case
+contains the full dtype/shape matrix, including CGA and large-row coverage.
+The warning concerns a 256-iteration static loop's compile time.
+
+Historical recording command for the 113-case snapshot (native cu13 DSL
+environment). Use the final comparison command below for normal checks:
+
+```bash
+PYTHONPATH="$PWD/python:$PWD/test/python" \
+CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 \
+CUDNN_DETERMINISM_RECORD=/tmp/frost-sm107-20261113/current-goldens-sm100 \
+python -m pytest -q test/python/norm/graph/test_frost_norm_engines.py \
+  test/python/norm/cutedsl/test_norm_device_floor.py \
+  test/python/norm/graph/test_frost_norm_determinism.py \
+  test/python/norm/cutedsl/test_frost_norm_layout.py -m 'L0 or L1'
+```
+
+Recording was into a fresh directory after replay and reference checks.
+The six records were inspected and checked again with recording unset and
+`CUDNN_DETERMINISM_GOLDENS` pointing at that directory: **6/6 passed**.
+The added records are under `c1762a9c1883f659/`; they are new baselines, not
+replacements for previous output hashes.
+
+An earlier native SM107 run (DSL 4.8.0 / CUDA 13.4, forced `sm_107a`) passed
+**381/385**. Every numerical case passed. Two failures were mock-fixture
+errors, subsequently corrected; two were the existing block-scale
+graph-serialization dtype failures. That run predates the compiler guard,
+workspace-size correction and expanded suite, so it does not qualify the final
+delta or SM107 determinism. SM107 expanded qualification, SM103 execution, a
+second Rubin SM count, and performance remain unverified. No tolerance was
+relaxed.
+
+
+The final affected-source run passed **43/43**, with no skips, after adding
+the real DSL floor, NCHW BatchNorm geometry bounds, a CGA workspace regression,
+and RMS tiled boundary widths 3840 and 1920. This run used the same SM100
+runtime and `-m 'L0 or L1'` over `test_frost_norm_engines.py`,
+`test_frost_norm_lazy_import.py`, `test_norm_device_floor.py` and
+`test_frost_norm_layout.py`. The earlier 113-case run and the six strict
+golden comparisons are retained as separate evidence.
+
+The installed public DSL 4.7.0 wheel also passed four rejection probes:
+forward/backward standalone API imports and graph support checks all named
+the required 4.8.0 version before loading a DSL or norm kernel module. A
+4.7.0 import had previously failed inside `cutlass.memory`; the new norm
+floor makes that failure actionable. The CUDA 12.9/13.3 compiler refusals
+are covered by controlled tests; their physical SM107 lane did not launch.
+
+An attempted NHWC BatchNorm guard reached the generic NCHW fallback and
+failed layout preservation despite passing numerical checks. That attempt
+was removed. The NCHW fix remains: shapes that would leave a partial plane
+unwritten use the existing generic NCHW kernel, with FP16/BF16/FP32 numerical
+and layout checks. The inherited NHWC cooperative-grid limit is still open.
+
+
+Final combined validation on the final source passed **131/131**, with
+**0 failures and 0 skips**, in 200.26 seconds. This includes all 88 determinism
+cases, the six checked-in golden comparisons, the dependency guards and the
+full layout matrix. The runtime is the SM100 environment above. This closes
+the final review's evidence-record finding; it adds no native SM107 result.
+
+For normal comparison, from the active worktree root with the cu13 DSL and
+cuDNN 93000 library environment selected:
+
+```bash
+unset CUDNN_DETERMINISM_RECORD
+PYTHONPATH="$PWD/python:$PWD/test/python" \
+CUDNN_FRONTEND_ENABLE_FROST_ENGINES=1 \
+CUDNN_DETERMINISM_GOLDENS="$PWD/test/python/determinism_goldens" \
+python -m pytest -q test/python/norm/graph/test_frost_norm_engines.py \
+  test/python/norm/graph/test_frost_norm_lazy_import.py \
+  test/python/norm/cutedsl/test_norm_device_floor.py \
+  test/python/norm/cutedsl/test_frost_norm_layout.py \
+  test/python/norm/graph/test_frost_norm_determinism.py -m 'L0 or L1'
+```
+
+The NCHW bounds also affect existing SM100 shapes whose cooperative tile
+count exceeds `2 * SMs`, including inference shapes because the geometry
+helper is shared. Their numerical fallback is checked; its performance is
+unmeasured. The fixed geometry was replayed on host from the original and
+final functions: C=32768 at 108 SMs changes from an incomplete two-plane
+write to a clean decline; the served 148-SM control is unchanged.
+
+
+## FROST norm review-fix validation — 2026-11-16
+
+The applied review fixes passed **822/822** affected regression
+cases, with **0 failures and 0 skips**, on the same 148-SM SM100 runtime described
+above (driver 610.11, cuDNN 93000, public DSL 4.8.0 / CUDA 13.4, Torch
+2.14.1+cu130). This includes all 88 norm determinism cases and six strict
+golden comparisons, 425 block-scale cases, ordinary norm graph/workspace tests,
+and the expanded forward/backward layout matrix. Golden recording was unset;
+the checked-in golden files and numerical tolerances were unchanged.
+
+The wide NHWC BatchNorm case `(2,2008,2,2)` exposed dropped TMEM allocation
+column bits. Original/corrected comparisons used the same inputs: the original
+addresses failed that shape in FP32/FP16/BF16, while corrected addresses passed
+all 24 diagnostic cases. A forced-cooperative control passed 18 cases and rejected
+six launches as too large; those six are not numerical passes.
+
+The first expanded run was 818/820. A test incorrectly required two-CTA NCHW
+TMEM occupancy, and an invalid adaptive graph received a misleading missing-scale
+diagnostic. The final tests record the NCHW occupancy actually exercised (one),
+retain its numerical and layout checks, and verify analyzer errors in both norm
+directions. A forced fallback also checked the real driver shared-memory query.
+All 54 focused follow-up cases and repository pre-commit hooks passed. Two later
+test-only reporting/compatibility refinements passed their affected tests again
+(2/2, no warnings); production sources are unchanged from the 822-case run.
+
+The previous NHWC cooperative-grid and serialization findings are resolved on
+SM100. NCHW inference no longer applies the training-only geometry bounds; wide
+inference tests passed. These results add no native SM107/SM103, mixed-device,
+NCHW TMEM-sharing or performance qualification. The existing determinism support
+rows remain unchanged.
