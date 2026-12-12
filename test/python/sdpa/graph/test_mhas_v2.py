@@ -4271,7 +4271,7 @@ def _p2_default(cfg, request, cudnn_handle):
         print(f"@@@@ P2 default walk served by {frost_routing.LAST_PLAN[0] or 'the cuDNN backend'}")
 
 
-@_cc107_sweep(192, 10720, witnesses=(340,))
+@_cc107_sweep(192, 10720, witnesses=(340, 596))
 @pytest.mark.L0
 def test_sdpa_fwd_paged_thd_sink_cc107_half_L0(env_info, test_no, request, cudnn_handle):
     """Paged KV on the cc 10.7 half row with the attention sink DRAWN 1:1: ragged (THD) Q over d128 / d256 pools; a
@@ -4283,8 +4283,7 @@ def test_sdpa_fwd_paged_thd_sink_cc107_half_L0(env_info, test_no, request, cudnn
     head-major (single-request head-major batches included, #1482: test_sdpa_paged_thd_sink_head_major_batch_one_cc107_L0);
     HND / NHD pools; dead pool pages
     NaN-poisoned; f16:bf16 1:2.  The sink-free half is the control (served before this change); every case is strict
-    and asserts routing onto the row and the f32 arm (_exec_cc107); a served sink graph under a left window is unsplit
-    (without one the heuristics may split it)."""
+    and asserts routing onto the row and the f32 arm (_exec_cc107). The default plan for a windowed sink must be unsplit."""
     _require_p2_env()
     test = SDPATestConfig(**env_info, implementation=cudnn.attention_implementation.AUTO)
     geom_seed = abs(hash(test_no))
@@ -4322,8 +4321,13 @@ def test_sdpa_fwd_paged_thd_sink_cc107_half_L0(env_info, test_no, request, cudnn
     test.showConfig(test_no, request)
     with _must_run(request):
         _exec_cc107(test, request, cudnn_handle, "half")
-    if cfg.with_sink_token and cfg.left_bound is not None and not request.config.option.dryrun:
-        assert frost_routing.LAST_PLAN[1].split_kv in (None, 1), frost_routing.LAST_PLAN
+        if cfg.with_sink_token and cfg.left_bound is not None and not request.config.option.dryrun:
+            if cfg.plan_pin is not None:
+                # The fuzzed plan already passed its reference check. Check routing on the default walk.
+                cfg.plan_pin = None
+                cfg.fuzz_plan_seed = None
+                _exec_cc107(test, request, cudnn_handle, "half")
+            assert frost_routing.LAST_PLAN[1].split_kv in (None, 1), frost_routing.LAST_PLAN
 
 
 _P2_PINNED = [
