@@ -41,6 +41,22 @@ CPU-only case-expansion and result-metadata tests:
 python -m unittest discover -s benchmark/attention_inference/tests -v
 ```
 
+## Batch-invariant SDPA against FlashInfer
+
+`benchmark_batch_invariant_sdpa.py` times the `BATCH_INVARIANT` SDPA forward (`cudnn_bi`, every plan the note offers)
+against FlashInfer's `batch_invariant=True` decode, paged prefill and ragged prefill wrappers (`flashinfer_bi`) on the
+same tensors: decode at batch 1 to 64 over 8K to 128K keys, multi-token decode, prefill, batched, ragged and chunked
+prefill. Both run as CUDA-graph replays in rotating rounds; the report gives each implementation's median time per call
+and CV, and the median of the per-round ratios `cudnn_bi / flashinfer_bi` for the graph's first plan and its fastest
+one. An implementation that declines a case is recorded, not timed.
+
+```bash
+python benchmark/attention_inference/benchmark_batch_invariant_sdpa.py
+python benchmark/attention_inference/benchmark_batch_invariant_sdpa.py --cases 'decode_*' --head-dim 64 --page 1 --csv bi.csv
+python benchmark/attention_inference/benchmark_batch_invariant_sdpa.py --kv ragged --cases 'ragged_*' 'prefill_*'
+python benchmark/attention_inference/benchmark_batch_invariant_sdpa.py --kv-dtype e4m3 --capacity 4
+```
+
 ## Model configs
 
 | Config | Attention | Notes |
