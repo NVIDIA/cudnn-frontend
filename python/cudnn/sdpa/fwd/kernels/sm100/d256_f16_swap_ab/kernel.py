@@ -474,7 +474,10 @@ def _tmaldg_warp_group(
         # still blocks on this grid's completion and memory flush, wherever this trigger sits). The batch-invariant class
         # releases here only when its grid fits one wave; otherwise its fixup's CTAs would park on SMs later waves need, and
         # the release happens at grid exit.
-        if cutlass.const_expr(not BI or bool(getattr(CFG, "PDL_EARLY_RELEASE", 0))):
+        if cutlass.const_expr(BI):
+            if cutlass.const_expr(bool(getattr(CFG, "PDL_EARLY_RELEASE", 0))):
+                launch_dependent_grids()
+        else:
             launch_dependent_grids()
 
     lo, hi, eff_seqlen_kv, _eq, _ql = _unit_bounds(seq_kv_lens_tensor, seq_q_lens_addr, batch_idx, split_idx, seqlen_q, seqlen_kv, tok0)
