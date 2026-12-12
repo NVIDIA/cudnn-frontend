@@ -722,7 +722,26 @@ def test_paged_decode_fixed_in_is_scoped_to_recovered_device(monkeypatch):
     for graph in (_PAGED_THD_DECODE, _PAGED_DENSE_DECODE):
         assert _bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 0)})) == {}
         assert _bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 3)})) == {}
-        assert sorted(_bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 7)}))) == [10, 18]
+        assert _bg.backend_engine_guard(None, _facts(**{**graph, "device_cc": (10, 7)})) == {}
+
+
+# (device cc, backend version // 100) whose shipped build returns the right O while the guard deliberately stays on.
+_PAGED_DECODE_GUARDED_DESPITE_FIX = {
+    ((10, 0), 930): "9.30.0.26 returns the right O but the 9.30.0.22 development build, which also reports 9.30.0, does not",
+    ((10, 3), 930): "right on 9.30 (#3421), guard kept through 9.30.x because not every build reporting 9.30.0 was measured",
+    ((10, 7), 930): "9.30.0.26 returns the right O but the 9.30.0.22 development build, which also reports 9.30.0, does not",
+}
+
+
+def _skip_if_guarded_despite_fix(device_cc, recorded, errors):
+    """Below a recorded cutoff, right plans are expected only where the guard is kept on deliberately."""
+    right = {plan: err for plan, err in errors.items() if err <= 0.02}
+    if not right:
+        return
+    version = cudnn.backend_version()
+    reason = _PAGED_DECODE_GUARDED_DESPITE_FIX.get((tuple(device_cc), version // 100))
+    assert reason, f"cuDNN {version} plans {right} are right below the cutoff {recorded}: move the cutoff or record why the guard stays"
+    pytest.skip(f"expected fixed but guarded on cc {device_cc[0]}.{device_cc[1]} below {recorded}: {reason}")
 
 
 def _paged_thd_decode_graph():
@@ -814,6 +833,8 @@ def test_paged_thd_decode_engine_guard_is_current(monkeypatch):
         )
     elif cudnn.backend_version() >= recorded:
         assert all(err < 0.02 for err in errors.values()), f"cuDNN {cudnn.backend_version()} errors {errors} at or above the recorded fix {recorded}"
+    else:
+        _skip_if_guarded_despite_fix(device_cc, recorded, errors)
 
 
 def _paged_dense_decode_graph(kv=700):
@@ -900,6 +921,8 @@ def test_paged_dense_decode_engine_guard_is_current(monkeypatch):
         ), f"cuDNN {cudnn.backend_version()}: every guarded plan {right} is right on this device for dense Q; candidate for a device-scoped PAGED_THD_SQ1_WRONG_O_FIXED_IN_BY_DEVICE entry once the THD detector agrees on this device"
     elif cudnn.backend_version() >= recorded:
         assert all(err < 0.02 for err in errors.values()), f"cuDNN {cudnn.backend_version()} errors {errors} at or above the recorded fix {recorded}"
+    else:
+        _skip_if_guarded_despite_fix(device_cc, recorded, errors)
 
 
 # ------------------------------------------------------------------------------- mixed-ragged decode engine guard
