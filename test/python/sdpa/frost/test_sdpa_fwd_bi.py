@@ -1010,11 +1010,12 @@ def test_d64_quadrant_placement_stores_the_single_q_rows(page):
 
 
 def _check_multi_q_rows(runs):
-    """Each run leads with the 2-Q placement and offers it at both CTA pairings (THD queries over unpaged K/V: the pair
-    only); every 2-Q plan stores the rows of the single-Q plan of the same run. ``runs``: label -> (run, unpaged THD)."""
+    """Each run offers the 2-Q placement at both CTA pairings (THD queries over unpaged K/V: the pair only) and leads with
+    it, except THD queries over unpaged K/V, where the packed single-Q placement leads; every 2-Q plan stores the rows of
+    the single-Q plan of the same run. ``runs``: label -> (run, unpaged THD)."""
     for label, (run, unpaged_thd) in runs.items():
         names = {plan: run.g.get_plan_name_at_index(plan) for plan in run.plans}
-        assert names[run.plans[0]].startswith(MULTI_Q), (label, names)
+        assert names[run.plans[0]].startswith(BI + "[" if unpaged_thd else MULTI_Q), (label, names)
         single = [plan for plan, name in names.items() if name.startswith(BI + "[")]
         multi = [plan for plan, name in names.items() if name.startswith(MULTI_Q)]
         cgas = {run.g.get_engine_and_knobs_at_index(plan)[1].get(cudnn.knob_type.TILE_CGA_M, 0) for plan in multi}
@@ -1028,8 +1029,8 @@ def _check_multi_q_rows(runs):
 @pytest.mark.skipif(_SM not in (100, 103), reason="the SM100 / SM103 2-Q placement")
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "bidir"])
 def test_d128_multi_q_placement_stores_the_single_q_rows(causal):
-    """The 2-Q placement leads D128 prefill and stores the single-Q placement's rows bit for bit, at either CTA pairing:
-    dense Q over 16-key pages and THD Q over ragged K/V."""
+    """The 2-Q placement is offered for D128 prefill and stores the single-Q placement's rows bit for bit, at either CTA
+    pairing: dense Q over 16-key pages and THD Q over ragged K/V."""
     dtype, d = torch.bfloat16, 128
     reqs = _problem(dtype, d)
     _check_multi_q_rows(
