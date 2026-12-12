@@ -3020,7 +3020,7 @@ pytest linear_attention/hopper/test_gdn_sm90_cuda_determinism.py -m L0  # SM90 o
 | `attention_gate/frost/test_gate_quant_decode_determinism.py` | `AttentionGateQuantDecode` (the attention gate + quantize decode step, rows 1 .. 160) | FP8 E4M3 output `out` | — (inference-only step kernel; no backward) |
 | `attention_gate/frost/test_gate_row_quant_decode_determinism.py` | `AttentionGateRowQuantDecode` (the attention gate + row quantize decode step, width 6144, rows 1 .. 160) | E4M3 `codes`, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
 | `gemm/frost/projection_decode/test_fp8_projection_decode_determinism.py` | `Fp8ProjectionDecode` (the FP8 split-K projection for decode rows, `ProjectionGeometry(OUT_FEATURES, IN_FEATURES)` at a fixed `split_k` and a fixed `scale_form`) | BF16 output `out` (the entry's only result) | — (inference-only step kernel; no backward) |
-| `norm/frost/test_add_norm_quant_decode_determinism.py` | `AddNormQuantDecode` (the add + RMSNorm + quantize decode step, hidden 5120, rows 1 .. 1024) | the updated BF16 residual, BF16 output `out`, FP8 E4M3 or packed E2M1 `codes`, the NVFP4 E4M3 block `scales` | — (inference-only step kernel; no backward) |
+| `norm/frost/test_add_norm_quant_decode_determinism.py` | `AddNormQuantDecode` (the add + RMSNorm + quantize decode step, hidden 5120, rows 1 .. 1024) | the updated BF16 residual, BF16 output `out`, FP8 E4M3 or packed E2M1 `codes`, the NVFP4 E4M3 block `scales` or the row form's FP32 row `scales` | — (inference-only step kernel; no backward) |
 | `norm/frost/test_norm_pair_quant_decode_determinism.py` | `NormPairQuantDecode` (the norm pair + quantize decode step, hidden 5120 per half, rows 1 .. 1024) | E4M3 `codes` of both halves, one FP32 scale per row (`scales`) | — (inference-only step kernel; no backward) |
 | `attention_prepare/frost/test_attention_prepare_decode_determinism.py` | `AttentionPrepareDecode` (the attention preparation decode step, 24 query and 4 key/value heads of width 256, tokens 1 .. 1024) | BF16 `q_out` and `gate_out`, the K and V rows of the paged cache | — (inference-only step kernel; no backward) |
 | `row_quantize/frost/test_row_quantize_fp4_decode_determinism.py` | `RowQuantizeFp4Decode` (the FP4 row quantization decode step, width 5120, rows 1 .. 1024) | packed E2M1 `codes`, the E4M3 block `scales` in the 128 x 4 layout | — (inference-only step kernel; no backward) |
@@ -6739,42 +6739,46 @@ two-device case skips on one device); a DSL version other than 4.8.0; an aarch64
 
 `norm/frost/test_add_norm_quant_decode_determinism.py` pins `cudnn.AddNormQuantDecode` (the residual add, the RMSNorm and the quantization
 of the next projection's input in one launch: bf16 `x` / `residual` `[rows, 5120]`, a bf16 weight, one fp32 scale; bf16 `out`, FP8 E4M3
-or packed E2M1 `codes`, E4M3 block `scales`; rows 1 .. 1024).  Forward only: the entry is an inference step with no backward entry point,
-no gradient and no state, so there is no backward case.  Every comparison is raw bytes over every buffer a launch writes: the residual
-(in / out under the add, out under the store), `out`, `codes` and the NVFP4 `scales`.  The suite runs six of the entry's fifteen forms,
-one per numerical path and per residual mode: the add with bf16 and E4M3 codes, with bf16 and NVFP4 codes, and with bf16 alone; the
-residual store with E4M3 codes; no residual with E4M3 codes and with bf16 and NVFP4 codes.  The other nine forms select which buffers
-are written, not what is computed: `test_add_norm_quant_decode.py` runs all fifteen against the references and compares each form that
-does not write the bf16 value with the form that does, byte for byte.
+or packed E2M1 `codes`, E4M3 block `scales` or fp32 row `scales`; rows 1 .. 1024).  Forward only: the entry is an inference step with
+no backward entry point, no gradient and no state, so there is no backward case.  Every comparison is raw bytes over every buffer a
+launch writes: the residual (in / out under the add, out under the store), `out`, `codes` and `scales` (the NVFP4 block scales, the row
+form's row scales).  The suite runs eight of the entry's twenty-one forms, one per numerical path and per residual mode: the add with
+bf16 and E4M3 codes, with bf16 and NVFP4 codes, and with bf16 alone; the residual store with E4M3 codes; no residual with E4M3 codes and
+with bf16 and NVFP4 codes; the row form (E4M3 codes and one fp32 scale per row, formed from the row) under the add and without a
+residual.  The other thirteen forms select which buffers are written, not what is computed: `test_add_norm_quant_decode.py` runs all
+twenty-one against the references and compares each form that does not write the bf16 value with the form that does, byte for byte.
 
 What is held fixed: the row's sum of squares is one tree whose shape depends on the width alone, so no split, pick or knob selects
-another association and there is nothing to pin across batch layouts besides the operands.  Operands come from a CPU generator (an
-operand set has the same bytes on every device) and are built once per case; the cases slice and permute them.  The residual is
-in / out: every execution runs on a fresh copy.  Every output is a fresh caller-owned buffer filled with a sentinel (the NaN pattern of
-bf16 and of E4M3, `0xA5` for the packed codes; the scale buffer zero-filled, as its owner must).  A block scale's position in the 128 x 4
-scale layout follows its row index while its value does not, so batch layouts are compared on the scale bytes per row, read through the
-layout rule; the replay and golden cases compare the whole scale buffer.  The independent references are a separate check
+another association and there is nothing to pin across batch layouts besides the operands (the row form's row maximum is exact in any
+order).  Operands come from a CPU generator (an operand set has the same bytes on every device) and are built once per case; the cases
+slice and permute them.  The residual is in / out: every execution runs on a fresh copy.  Every output is a fresh caller-owned buffer
+filled with a sentinel (the NaN pattern of bf16, of E4M3 and of fp32, `0xA5` for the packed codes; the NVFP4 scale buffer zero-filled,
+as its owner must).  A block scale's position in the 128 x 4 scale layout follows its row index while its value does not, so batch
+layouts are compared on the scale bytes per row, read through the layout rule; the replay and golden cases compare the whole scale
+buffer.  A row scale of the row form sits at its row's index and is compared as it is.  The independent references are a separate check
 (`add_norm_quant_utils.assert_reference`: every `out` element one of the two bf16 neighbours of an fp64 evaluation; the residual, the
 E4M3 codes and the NVFP4 block scales bitwise the host model on the kernel's own bf16 value; every NVFP4 code inside the bracket of the
-two approximate reciprocals) and gate the goldens.
+two approximate reciprocals; the row form's row scales and codes bitwise the per-row rule on the kernel's own bf16 value) and gate the
+goldens.
 
 | Test method | Level | Parameters and purpose | Cases |
 | --- | --- | --- | ---: |
-| `test_replay` | L0 | form x rows 1 / 17 / 160 / 1024; eight executions into fresh buffers under side-stream contention; then the references.  1024 rows are 1,024 thread blocks of 640 threads, three per SM: more than one scheduling wave | 24 |
-| `test_replay_on_a_fresh_entry_and_fresh_operands` | L0 | form; two entries, two identical 24-row operand sets drawn afresh | 6 |
+| `test_replay` | L0 | form x rows 1 / 17 / 160 / 1024; eight executions into fresh buffers under side-stream contention; then the references.  1024 rows are 1,024 thread blocks of 640 threads, three per SM: more than one scheduling wave | 32 |
+| `test_replay_on_a_fresh_entry_and_fresh_operands` | L0 | form; two entries, two identical 24-row operand sets drawn afresh | 8 |
 | `test_launch_on_a_side_stream_writes_the_same_bytes` | L0 | launch arm (plain, wait, wait + release); the add with bf16 and NVFP4 codes at 17 rows under a side stream (ordered after the operands' producer stream) vs the current stream | 3 |
-| `test_batch_invariance` | L0 | form; one 1024-row operand set: the 1024-row call replayed three times and checked against the references; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 24 / 32 / 64 / 127 / 128 / 129 / 160 rows as one call (both sides of the 128-row scale-tile edge), vs the reversed batch | 6 |
-| `test_insertion_removal_and_reordering` | L0 | form; a 130-row call (two scale tiles), then a row inserted at position 5 (row 127 moves into the second tile), rows 3 / 11 / 129 removed (rows 128 / 129 move into the first tile), a permutation: every row keeps its bytes, the inserted row writes its alone bytes | 6 |
-| `test_duplicated_row_and_neighbour_isolation` | L0 | form; a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 128 among 159 redrawn neighbours | 6 |
-| `test_inputs_are_unmodified` | L0 | every form x launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (108 launches): `x`, `weight` and both scales hold their bytes; the residual is bitwise `bf16(x + residual)` under the add and `x` under the store | 1 |
-| `test_crosses_a_scheduling_wave` | L0 | the add with bf16 and E4M3 / NVFP4 codes; the premise (1024 rows exceed three thread blocks per SM on this part) is asserted first; eight executions at 1024 rows; the rows on both sides of every wave edge alone vs inside | 2 |
+| `test_batch_invariance` | L0 | form; one 1024-row operand set: the 1024-row call replayed three times and checked against the references; every row alone (a one-row call) vs inside that call, vs the first 2 / 3 / 8 / 16 / 17 / 24 / 32 / 64 / 127 / 128 / 129 / 160 rows as one call (both sides of the 128-row scale-tile edge), vs the reversed batch | 8 |
+| `test_insertion_removal_and_reordering` | L0 | form; a 130-row call (two scale tiles), then a row inserted at position 5 (row 127 moves into the second tile), rows 3 / 11 / 129 removed (rows 128 / 129 move into the first tile), a permutation: every row keeps its bytes, the inserted row writes its alone bytes | 8 |
+| `test_duplicated_row_and_neighbour_isolation` | L0 | form; a row twice in one call (both copies = alone); the row at position 5 among 63 and at position 128 among 159 redrawn neighbours | 8 |
+| `test_inputs_are_unmodified` | L0 | every form x launch arm x rows 1 / 17 / 1024, caller-owned and entry-owned outputs (144 launches): `x`, `weight` and both scales hold their bytes; the residual is bitwise `bf16(x + residual)` under the add and `x` under the store | 1 |
+| `test_crosses_a_scheduling_wave` | L0 | the add with bf16 and E4M3 / NVFP4 codes, and the add's row form; the premise (1024 rows exceed three thread blocks per SM on this part) is asserted first; eight executions at 1024 rows; the rows on both sides of every wave edge alone vs inside | 3 |
 | `test_row_ceiling_is_the_typed_decline` | L0 | 1025 rows is a `NotImplementedError`, zero rows a `ValueError`; never a launch (the residual is untouched), never another provider | 1 |
-| `test_golden` | L0 | six cases: three executions, the references, the wait and the wait + release arms on the same operands, the saved hashes of the residual and of every output | 6 |
+| `test_golden` | L0 | eight cases: three executions, the references, the wait and the wait + release arms on the same operands, the saved hashes of the residual and of every output | 8 |
 
-Collected: 61 cases, all on a device.  Replay executions: `test_replay` 24 x 8 = 192; `test_batch_invariance` 6 x 3 of the 1024-row call
-and 6 x 1,024 of a row alone; `test_crosses_a_scheduling_wave` 2 x 8; `test_golden` 6 x 3.
+Collected: 80 cases, all on a device (19 of them on a row form).  Replay executions: `test_replay` 32 x 8 = 256; `test_batch_invariance`
+8 x 3 of the 1024-row call and 8 x 1,024 of a row alone; `test_crosses_a_scheduling_wave` 3 x 8; `test_golden` 8 x 3.
 
-Golden sets: `add-norm-quant-decode-h5120-<case>`, six files in `c84dd9abaee769b4/`, the first goldens of this API -- `add-bf16-e4m3-rows3`,
+Golden sets: `add-norm-quant-decode-h5120-<case>`, eight files in `c84dd9abaee769b4/`.  Six are the first goldens of this API --
+`add-bf16-e4m3-rows3`,
 `store-e4m3-rows3` and `none-e4m3-rows3` (the three residual modes with static E4M3 codes), `add-nvfp4-rows3` and `add-nvfp4-rows130`
 (NVFP4 codes in one and in two scale tiles) and `add-bf16-nvfp4-ties-rows2` (rows of `x = +-1` whose weight places the normalized value
 on chosen bf16 values: two blocks get the block scales 1.5 and 1.75 and fourteen elements each on an exact E2M1 rounding tie).  The
@@ -6782,12 +6786,18 @@ launch arms write the default's bytes inside `test_golden` and, on more shapes, 
 (`test_bit_neutral_arms_write_the_default_bytes`; behind a predecessor that released its dependents before it wrote the operands,
 `test_wait_holds_every_read_behind_a_predecessor_that_released_early`), so the one set holds for every arm.  The tie case's
 codes follow the part's approximate reciprocal: its hashes are a record of this runtime, not a claim across GPU architectures.  A new
-set is owed with a stated reason when the sum tree, the rounding chain or the scale layout changes.
+set is owed with a stated reason when the sum tree, the rounding chain or the scale layout changes.  The other two are the row cases,
+`add-e4m3_row-rows3` and `none-e4m3_row-rows3` (three random rows; codes and row scales under the add, with the updated residual, and
+without a residual), recorded later on the same runtime into the same directory (the last record below).
 
-GPU coverage: cc 10.0 (replay, batch invariance and goldens).  cc 10.3 and cc 10.7 have not been run on a device: the entry admits
-compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run there skips the six golden
-cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.  Every run below is one
-pytest run per command on one visible device, from `test/python`; `<suite>` = `norm/frost/test_add_norm_quant_decode_determinism.py`,
+GPU coverage: cc 10.0 (replay, batch invariance and goldens) for the eight forms of this suite, the two row forms among them.  Every
+record below but the last predates the row form, and its counts are those of the tree it was taken on (61 cases in this suite); the
+last record is the row form's and holds the counts of this tree (80 cases).  cc 10.3 and cc 10.7 have not been run on a device for
+any form: the entry admits compute capability 10.x and the status page reads "SM103: Unverified" and, for SM107, "Unverified"; a run
+there skips the eight golden cases (no set for its runtime) -- a coverage gap, not a pass.  cc 9.0 and cc 12.x are declined by type.
+Every run below
+is one pytest run per command on one visible device, from `test/python`; `<suite>` =
+`norm/frost/test_add_norm_quant_decode_determinism.py`,
 `<module>` = `norm/frost/test_add_norm_quant_decode.py`.  A command on `<suite>` alone is an in-process run
 (`CUDNN_TEST_NO_ISOLATION=1`); a command that names `<module>` runs under the suite's default per-test isolation.  The device is a
 shared development part: these are correctness runs, and no timing was taken.
@@ -6855,6 +6865,44 @@ the CUDA 13.4 compiler (135 of 135) and for `sm_100a` / `sm_103a` with the CUDA 
 under CUDA 12.9 in either version (the entry's typed decline).  `pytest <module> <suite> core/frost/test_frost_kernel_name_prefix.py -m
 L0 -q -ra` on that host: 102 passed, 138 skipped under 4.8.0 and under 4.8.1 with CUDA 13.4; 101 passed, 139 skipped under either
 version with CUDA 12.9 (the `sm_107a` rendering case skips with the entry's decline).
+
+Per-row FP8 form (`quant="e4m3_row"`), cc 10.0 record (2026-12-11 and 2026-12-12 UTC): the part and runtime of the first record (cc
+10.0, 148 SMs; torch 2.13.0+cu130, CUDA 13.0, driver API 13010, cuDNN 92700, nvidia-cutlass-dsl 4.8.0 compiling with CUDA 13.4,
+tvm-ffi 0.1.13.post3 -- the `runtime` block of `c84dd9abaee769b4/`).  Before the two row sets existed (2026-12-11): `pytest <suite> -m
+L0 -q -ra` -> 78 passed, 2 skipped (the two row `test_golden` cases, "no golden for ...").  The set was then recorded from a clean
+tree into a new directory: `CUDNN_DETERMINISM_RECORD=<new directory> pytest <suite> -m L0 -q -ra -k golden` -> 8 passed, 72
+deselected.  The eight records were inspected before the copy: the six files of the earlier forms came out byte-identical to the
+committed ones; in the two new files the runtime block's key is the directory's name, the operand hashes equal those of the operands
+rebuilt on an x86 host from the suite's CPU generator, and the names, shapes and dtypes are the form's (E4M3 `codes` `[3, 5120]`,
+fp32 `scales` `[3, 1]`; no scale operand); `add-e4m3_row-rows3` shares its operands and its updated residual with
+`add-bf16-e4m3-rows3`, and the two row cases share `x` and the weight and differ in their codes and row scales.
+
+Run of record for the row form (2026-12-12 UTC, the same part and runtime), from a clean tree whose package, test and golden files
+are those of this change; the files changed after that tree are this report and the documentation index pages, which no case of
+`<suite>` or `<module>` reads.  The whole directory in one process, the goldens strict and the test memory gate armed:
+`CUDNN_DETERMINISM_GOLDENS="$PWD/determinism_goldens" CUDNN_TEST_SHARED_GPU=1 pytest norm/frost -n 0 -m L0 -q -ra` -> 348 passed, 1
+skipped.  `<suite>`: 80 passed, 0 skipped -- `test_replay` 32, `test_replay_on_a_fresh_entry_and_fresh_operands` 8,
+`test_launch_on_a_side_stream_writes_the_same_bytes` 3, `test_batch_invariance` 8, `test_insertion_removal_and_reordering` 8,
+`test_duplicated_row_and_neighbour_isolation` 8, `test_inputs_are_unmodified` 1, `test_crosses_a_scheduling_wave` 3,
+`test_row_ceiling_is_the_typed_decline` 1, `test_golden` 8.  `<module>`: 268 passed, 1 skipped (the two-device case: one device is
+visible).  Of the 349 cases, 49 name the row form in their id (19 in `<suite>`, 30 in `<module>`): 49 passed.  The module's
+launch-facts case compared the profiler's record of a launch with the entry's facts in 15 of 15 cells; the three cells of the row form
+read grid `(3, 1, 1)`, block `(640, 1, 1)` and 160 B of shared memory (80 B in the other forms).  The module's case behind a
+predecessor that released early compared 24 of 24 launches of the step equal to the plain step -- 8 of them launches of
+`add-e4m3_row` -- behind its positive control (4 of 4 eager launches and 4 of 4 replays read other bytes than the written ones).  The
+arms case (`test_bit_neutral_arms_write_the_default_bytes`) launched all twenty-one forms under the three launch arms.
+
+CUDA 12.9 compiler flavour for the row form (2026-12-12 UTC, the same part, runtime and tree; the DSL install without its CUDA 13
+toolchain libraries, as in the earlier record): the strict determinism command -> 80 passed, 0 skipped against the same eight files,
+so both flavours write the bytes of the two row sets too; `pytest <module> -m L0 -q -ra -k "not (test_rendering_pins_the_convention or
+test_entry_binding_compiles_the_pinned_rendering)"` -> 264 passed, 1 skipped (the two-device case).  The deselected compile-only
+cases (four ids) were not run under this flavour on that part.
+
+Not run for the row form: a cc 10.3 or cc 10.7 device (the rendering case compiles the row form for `sm_103a` and `sm_107a` on the cc
+10.0 part and launches nothing), CuTe DSL 4.8.1, and a second device.  No case of the suites places a dependent launch behind the
+release of a row form: `test_release_overlaps_a_dependent_without_changing_bytes` runs the static form.  On an x86 host with a cc 8.0
+device (every device case skips), `<module>` and `<suite>` at that tree: 141 passed, 208 skipped (140 and 208 in one run, the
+module's binding case in a run of its own).
 
 ### Norm pair + quantize decode step: replay, batch invariance, locality and goldens
 
