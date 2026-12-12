@@ -277,6 +277,13 @@ the adds that move the position rows on. From then on a token is one launch of t
 4 bytes per sequence: no Python runs between two blocks. `--no-capture` launches every block from Python instead:
 the same kernels, the same tokens.
 
+One launch of the recording is not a launch of the step. `cudnn.GdnDecodeFused` keeps its reader tickets per recording
+and zeroes them inside it, on first use: one fill of PyTorch's in front of the fused step's first launch, shared by
+every linear-attention layer of the step. So the recorded step holds one launch that the same step launched from
+Python does not have. The adapter states that launch from the entry it built (the kernel's name, the count, what is
+initialised), the `step recorded` line counts it by name beside the token choice, never inside it, and the kernel
+check holds it at its place (below). A launch in a recording that no row states is not taken in: it fails the check.
+
 What a recorded launch keeps is the address of every operand, so nothing a step reads may be selected by a host
 integer. The token a step is fed and the rows of the position it stands at -- the position rows and slots the
 attention preparation reads, the lengths the attention core reads -- stand at fixed addresses, set from the state's
@@ -312,8 +319,10 @@ the ids the step in front of it chose, as the loop feeds it: the ids fed, the id
 across the first page boundary of the attention cache; the seeded run, every step). Behind the request the run reads
 the step's own tail, which no recomputation sees: the ids buffer holds the last chosen ids and the position rows
 stand where the request left the state. Under the kernel check a line holds two replayed steps of the traced pass to
-the same steps launched from Python: the same kernels and copies, in their order and launch shapes, and behind them
-the copy of the chosen ids and the position updates. A recorded step that does not compute what the steps launched
+the same steps launched from Python: the same kernels and copies, in their order and launch shapes, the stated fill
+directly in front of the fused step's first launch and nowhere else (held by its name, its count and its place; its
+launch shape is PyTorch's own and is not compared), and behind them the copy of the chosen ids and
+the position updates. A recorded step that does not compute what the steps launched
 from Python compute is a failed check and a failed run, never a fall-back. The report prints the GPU-busy time of
 both forms under the profiler, each with its launches, and states nothing about what bounds a step.
 
