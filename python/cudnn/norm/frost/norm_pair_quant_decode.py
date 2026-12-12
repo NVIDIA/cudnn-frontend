@@ -5,10 +5,10 @@
 declines, the plan-time compile and the one launch.  No DSL and no torch import at module level -- the CuTe DSL is imported inside
 :meth:`NormPairQuantDecode.compile` after the version / target / compiler gates (python/cudnn/AGENTS.md Rule 7), so a host
 without it can still construct the entry and run its declines.  The binding checks (:func:`check_binding`: type, device, dtype,
-shape, strides, alignment and overlap of every operand) run before EVERY launch, compile-cache hits included -- the compile key
-is the config alone and the kernel takes its operands as addresses, so the host is a launch's only guard.  The overlap check
-covers the outputs the call does NOT pass too: the entry's own buffers of the row count are operands of the launch like the
-passed ones.
+the lazy negative bit, shape, strides, alignment and overlap of every operand) run before EVERY launch, compile-cache hits
+included -- the compile key is the config alone and the kernel takes its operands as addresses, so the host is a launch's only
+guard.  The overlap check covers the outputs the call does NOT pass too: the entry's own buffers of the row count are operands of
+the launch like the passed ones.
 
 The op, per row of two ``[rows, hidden]`` bf16 slabs ``a`` and ``b`` (fp32 arithmetic on the bf16 values)::
 
@@ -31,9 +31,11 @@ axis, its row stride a multiple of 8 elements (whole 16-byte vectors: the rows o
 the same tensor; ``weight_a`` and ``weight_b`` bf16 ``[hidden]`` or ``[1, hidden]``, contiguous; ``codes`` E4M3
 ``[>= rows, 2 x hidden]`` and ``scales`` fp32 ``[>= rows, 1]``, both contiguous; ``a``, ``b`` and the weights 16-byte aligned
 (their 128-bit loads), ``codes`` 8-byte (its 64-bit stores), ``scales`` 4-byte; every operand on the entry's device; no written
-operand overlapping another operand; a compute capability 10.x part; a CuTe DSL >= 4.8.0 that holds the part's target and
-compiles it (cc 10.7: the CUDA 13 toolchain flavour).  A row whose normalized values hold a NaN or an infinity leaves THAT ROW's
-codes and scale unspecified; every other row is unaffected.  Nothing is checked on the host (Rule 3).
+operand overlapping another operand; no operand a view with torch's lazy negative bit (``Tensor.is_neg()``, e.g. ``.imag`` of a
+conjugated complex tensor: its values are the negation of the bytes the kernel addresses); a compute capability 10.x part; a
+CuTe DSL >= 4.8.0 that holds the part's target and compiles it (cc 10.7: the CUDA 13 toolchain flavour).  A row whose normalized
+values hold a NaN or an infinity leaves THAT ROW's codes and scale unspecified; every other row is unaffected.  Nothing is
+checked on the host (Rule 3).
 
 Launch knobs, default off, neither changes a byte.  ``pdl=True``: the launch carries the programmatic-stream-serialization
 attribute and the kernel waits for its stream predecessor behind its loads of the two weights and BEFORE every read of ``a`` /
@@ -218,8 +220,10 @@ def _check_overlap(cfg: Cfg, rows: int, tensors: Dict[str, Any], written, what: 
 def check_binding(cfg: Cfg, a, b, weight_a, weight_b, codes=None, scales=None, device=None) -> int:
     """The binding checks of a call, run before every launch (compile-cache hits included).  ``TypeError`` for a non-tensor or a
     dtype; ``ValueError`` for an inconsistent device, shape, row stride or alignment, zero rows, or a written operand that
-    overlaps another operand; ``NotImplementedError`` for a row count above the served ceiling or an operand that is not
-    contiguous where the kernel addresses flat.  Returns ``rows = a.shape[0]``.  ``device`` (an entry's: a concrete CUDA ordinal)
+    overlaps another operand; ``NotImplementedError`` for a row count above the served ceiling, an operand that is not
+    contiguous where the kernel addresses flat, or an operand whose lazy negative bit is set (``Tensor.is_neg()``: the view's
+    values are the negation of the stored bytes, which are what a launch reads and writes; the lazy conjugate bit exists on
+    complex dtypes only, and none is served).  Returns ``rows = a.shape[0]``.  ``device`` (an entry's: a concrete CUDA ordinal)
     requires every operand on exactly that device; without it the operands must share ``a``'s.  Host-only metadata arithmetic, no
     device work.  The checks see the operands they are given: an output that is not passed is resolved by the entry, whose call
     checks its own buffers against these operands (:meth:`NormPairQuantDecode.__call__`)."""
@@ -240,6 +244,12 @@ def check_binding(cfg: Cfg, a, b, weight_a, weight_b, codes=None, scales=None, d
     for name, t in tensors.items():
         if t.dtype != dtypes[name]:
             raise TypeError(f"{NAME}: {name} must be {dtypes[name]} (kernel-native; callers convert), got {t.dtype}")
+    for name, t in tensors.items():
+        if t.is_neg():
+            raise NotImplementedError(
+                f"{NAME} needs {name} without the lazy negative bit (the kernel reads and writes the stored bytes, and the values of such a "
+                f"view are their negation; no copy is made); got a tensor with is_neg() set"
+            )
     if a.dim() != 2 or a.shape[1] != hidden or a.shape[0] < 1:
         raise ValueError(f"{NAME}: a must be [rows, {hidden}] with at least one row; got {tuple(a.shape)}")
     rows = int(a.shape[0])

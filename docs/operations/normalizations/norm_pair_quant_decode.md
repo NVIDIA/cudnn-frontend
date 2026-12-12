@@ -133,10 +133,12 @@ an `int`, a knob that is not a `bool` or `None`, or a `rows` of `compile` / `out
 of 256 in 256 .. 8192), an `eps` that is not a finite positive Python `float` or `int`, `pdl_release=True` without
 `pdl=True`, a shape, a row stride of `a` or `b` that is not a multiple of 8 elements, an alignment, a device mismatch,
 an overlap, an empty call, or a row count asked of a launch fact that is not an `int`; `NotImplementedError` for a
-structurally valid width other than 5120, a row count above 1024, a non-contiguous operand, a device that is not CUDA,
-a compute capability outside 10.x, and the CuTe DSL gates (not installed, below 4.8.0, without the part's target, or
-with a compiler that cannot assemble it). The operand checks import no DSL module and run before every compile and
-every launch; the architecture gate and the DSL gates run in `compile()`, before the kernel module is imported.
+structurally valid width other than 5120, a row count above 1024, a non-contiguous operand, an operand whose lazy
+negative bit is set (`Tensor.is_neg()`, for example `.imag` of a conjugated complex tensor: its values are the negation
+of the bytes the kernel reads and writes), a device that is not CUDA, a compute capability outside 10.x, and the CuTe
+DSL gates (not installed, below 4.8.0, without the part's target, or with a compiler that cannot assemble it). The
+operand checks import no DSL module and run before every compile and every launch; the architecture gate and the DSL
+gates run in `compile()`, before the kernel module is imported.
 
 ## Launch knobs and the caller's obligations
 
