@@ -4938,7 +4938,8 @@ def _recommend_batch_invariant(kind, facts, offered):
         # fit, as the non-BI 2-Q plan does; a bidirectional unpaged THD prefill measured faster unpacked.
         prefill_2q = owner is _sm100_bi_multi_q and facts.bi_class == "prefill_optimized"
         packs = [False]
-        if facts.h_q > facts.h_kv and ((prefill_2q and facts.causal) or not (facts.thd and not facts.has_paged_kv)):
+        ragged_thd = facts.thd and not facts.has_paged_kv and not (owner is _sm100_bi and _sm100_bi.thd_pack_builds(facts))
+        if facts.h_q > facts.h_kv and ((prefill_2q and facts.causal) or not ragged_thd):
             # SM100 prefill leads packed too: the packed tile fills more rows per CTA.
             packs = [True, False] if facts.s_q < 64 or owner is not _sm90_bi else [False, True]
         scheds = [SCHED_NATURAL]

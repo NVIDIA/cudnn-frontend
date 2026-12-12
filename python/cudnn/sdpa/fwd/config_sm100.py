@@ -290,6 +290,11 @@ def supports_paged_prefill_cga1(d_shape, *, device_cc, fp8, thd, paged, split_kv
     return (device_cc == (10, 7) or (device_cc in ((10, 0), (10, 3)) and max_q > 1)) and d_shape == (128, 128) and not fp8 and thd and paged and split_kv == 1
 
 
+def supports_bi_ragged_d128_thd_pack_gqa(d_shape, *, device_cc, fp8, thd, paged, split_kv, max_q):
+    """The SM100 / SM103 batch-invariant single-Q body packs nonpaged (ragged) D128 THD queries as it packs paged ones."""
+    return device_cc in ((10, 0), (10, 3)) and max_q > 1 and d_shape == (128, 128) and not fp8 and thd and not paged and split_kv == 1
+
+
 def supports_paged_d256_pack_gqa(d_shape, *, device_cc, fp8, thd, paged, cga, split_kv):
     """The shared D256 packed-head path serves paged half THD on SM100/103/107."""
     return (
