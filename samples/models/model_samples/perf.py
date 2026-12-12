@@ -663,7 +663,7 @@ def screen(data: dict, unwritten: str = "") -> List[str]:
         each = "" if per_call is None else f" = {per_call:.0f} us per block call"
         share = f"{prefix}launch overhead (an estimate) {overhead['value'] / stats['step']['mean'] * 100:.0f} % of the mean step{each}"
         lines += _wrapped("note", f"{share}: time in this sample's call path from Python, not kernel time")
-    lines += [""] + _kernel_lines(data["per_kernel"], prefix)
+    lines += [""] + _kernel_lines(data["per_kernel"], prefix, protocol.get("recorded_step"))
     if unwritten:
         return lines + [""] + _wrapped("report file", f"not written: {unwritten}")
     lines += [""] + _packed("report file", [data["report_file"], "(every number, its definition, the protocol, the environment)"], joint=" ")
@@ -710,19 +710,39 @@ def _step_lines(stats: dict, traced: dict, prefix: str) -> List[str]:
     return lines + _packed("", [f"(GPU busy from {steps}", f"median {busy:.3f} ms", f"{lengthens})"], joint="; ", hang=";")
 
 
-def _kernel_lines(table: dict, prefix: str) -> List[str]:
+def _kernel_lines(table: dict, prefix: str, recorded: Optional[dict] = None) -> List[str]:
     """The per-kernel table of the screen, from the file's ``per_kernel`` section: per row its launches of a step, the time
     a launch adds to the GPU's timeline, the row's time per step and its share of GPU busy; or the one line that says
     why there is no table.  ``us/launch`` is printed for a row whose launches are one record of one kind each
     (``ONE_KERNEL``: the kernel of an exact row, a library's kernel, the host read -- a copy to the host, not a
     kernel), not for a row of fallback or host blocks or of launches beside a kernel (chains of many kernels), nor
-    at all where the profiler's stamps are whole microseconds."""
+    at all where the profiler's stamps are whole microseconds.  ``recorded``: of a run whose steps are replays, the
+    file's ``protocol.recorded_step``.  Where the plan's rows state launches that only a recording holds
+    (``recording_only``), a line under the table's note says what a replayed step holds that no row of the table has
+    -- the table is the traced step's, launched from Python --: those launches and, where the installation states the
+    recorded sequence (``held``), the step's own copy of the chosen ids and position updates, so that the table's
+    launches and that line are the launches of the ``step`` line."""
     if table["rows"] is None:
         return _wrapped("per kernel, per step", f"not printed: {table['reason']}")
     fine = table["us_per_launch_printed"]
     columns = f"{'launches':>9}" + (f"{'us/launch':>11}" if fine else "") + f"{'ms/step':>9}  share of GPU busy"
     each = "= the time a launch adds to the GPU's timeline" if fine else "not printed: the profiler's time stamps are whole microseconds here"
-    lines = [f"{f'per kernel, per step ({prefix}traced request)':<{LABEL + 2}}{columns}", f"  {table['launch_path_note']}", f"  us/launch {each}"]
+    lines = [f"{f'per kernel, per step ({prefix}traced request)':<{LABEL + 2}}{columns}", f"  {table['launch_path_note']}"]
+    only = (recorded or {}).get("recording_only") or ()
+    more = sum(launch["launches"] for launch in only)
+    if more:
+        named = ", ".join(dict.fromkeys(launch["what"] for launch in only))
+        held = recorded.get("held")
+        if held:
+            copies, updates = held["copies"], held["updates"]
+            also = (
+                f"{more + copies + updates} launches that no row here has: {more} that only a recording holds ({named}), "
+                f"{copies} cop{'ies' if copies != 1 else 'y'} of the chosen ids and {updates} position updates"
+            )
+        else:
+            also = f"{more} launch{'es' if more != 1 else ''} that only a recording holds: {named}"
+        lines += _wrapped("", f"a replayed step also holds {also}", 2)
+    lines.append(f"  us/launch {each}")
     for row in table["rows"]:
         count, each = row["launches_per_step"], "--"
         if row["relation"] in ONE_KERNEL and row["us_per_launch_added"] is not None:
@@ -1095,6 +1115,8 @@ def run(
                     "launches": None if recorded.launches is None else recorded.launches["launches"],
                     "held": recorded.launches,
                     "block_launches_planned": recorded.planned,
+                    # what the plan's rows state that the recorded step holds and the step launched from Python does not
+                    "recording_only": [{"what": what, "launches": launches} for what, launches in recorded.only],
                 }
             ),
             "warmup_steps": protocol.warmup,

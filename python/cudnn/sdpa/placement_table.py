@@ -218,8 +218,10 @@ def _sm90_partial_pack(row: str, facts) -> bool:
     d192_window = (facts.d_qk, facts.d_v) == (192, 192) and facts.has_paged_kv and facts.window_left is not None
     if (facts.d_qk, facts.d_v) != (256, 256) and not d192_window:
         return False
-    pack = _decode_pack_group(row, facts)
-    return pack is not None and 1 < pack < facts.h_q // facts.h_kv
+    # The class follows the divisor pack the studies timed (gcd(G, 64) heads per row-group), whether or not the row now launches the
+    # group whole: a whole pack reads K/V once, so the measured FROST answers of the class still bound it from above.
+    group = facts.h_q // facts.h_kv
+    return _decode_pack_group(row, facts) is not None and 1 < math.gcd(group, 64) < group
 
 
 def _sm100_window_decode_partial_pack(row: str, facts) -> bool:
@@ -297,6 +299,16 @@ def _packed_split(row: str, facts) -> bool:
         else spec.capabilities
     )
     return heuristics.sm100_paged_packed_split_choice(caps, facts) > 1
+
+
+def _sm100_thd_split(row: str, facts) -> bool:
+    """A nonpaged THD graph the SM100 row splits over KV (``heuristics.nonpaged_thd_split_choice``): the split single-Q body, not the
+    unsplit multi-Q the row's THD prefill entries were fit on, so it keys apart and the row's split rule places it."""
+    if row != "sdpa_fwd_prefill_sm100" or facts.has_paged_kv or not facts.thd:
+        return False
+    from cudnn.sdpa.fwd import heuristics
+
+    return heuristics.nonpaged_thd_split_choice(heuristics.sm100_legacy_policy_spec().capabilities, facts)[0] > 1
 
 
 def _sm107_paged_mha_split(row: str, facts) -> bool:
@@ -480,7 +492,7 @@ def class_key(row: str, facts, verify: bool = True) -> Optional[Tuple]:
         group = "gqa_partial"
     else:
         dense_split = phase == "prefill" and mask == "causal_br" and (_sm80_dense_split(row, facts) or _sm100_dense_split(row, facts))
-        group = "gqa_split" if _packed_split(row, facts) or dense_split else "gqa"
+        group = "gqa_split" if _packed_split(row, facts) or dense_split or _sm100_thd_split(row, facts) else "gqa"
     if group == "gqa" and _sm120_paged_body(row, facts):
         group = "gqa_body"
     if group == "gqa" and _sm100_short_window_d192(row, facts):
@@ -589,6 +601,8 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
     # every twin passes, 278 changed verdicts at 0.130-0.153 of cc 10.3's default, worst 0.456.
     # sm100_d576_paged_v2_20261117 after its own check (B300 SXM6 AC 1100 W, cuDNN 9.24.0.43, FE 680f1ace7; all 264 of its B200 cells):
     # every twin passes, 261 changed verdicts at 0.225-0.230 of cc 10.3's default, worst 1.088.
+    # s21p_thd_gqa_20261211 after its own check (B300 SXM6 1100 W, cuDNN 9.24.0.43 and 9.30.0.26; its 96-cell holdout, scored once):
+    # 5 changed verdicts per backend at 0.744-0.841 of cc 10.3's default, worst 0.890.
     (10, 3): (
         (10, 0),
         frozenset(
@@ -603,6 +617,7 @@ PART_TRANSFERS: Dict[Tuple[int, int], Tuple[Tuple[int, int], FrozenSet[str]]] = 
                 "sm100_paged_d64_d256_prefill_20261111",
                 "sm100_d576_prefill_20261117",
                 "sm100_d576_paged_v2_20261117",
+                "s21p_thd_gqa_20261211",
             }
         ),
     ),
@@ -1918,6 +1933,12 @@ TABLE: Dict[Tuple, Entry] = {
     ("sdpa_fwd_prefill_sm80", (8, 0), "bf16", (128, 128), "prefill", "dense", "causal_br", False, "gqa_split", True): Entry(
         "le", 7.377, "sm80_dense_d128_split_key_v2_20261122", "tiles"
     ),
+    # study s21p_thd_gqa_20261211 (B200 1000 W and B300 SXM6 1100 W, cuDNN 9.24.0.43 and 9.30.0.26): nonpaged THD mask-free GQA, up to
+    # about one wave of packed tiles
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd", "none", False, "gqa", False): Entry(
+        "le", 7.161, "s21p_thd_gqa_20261211", "tiles"
+    ),
+    ("sdpa_fwd_prefill_sm100", (10, 0), "bf16", (128, 128), "prefill", "thd", "none", False, "gqa", True): Entry("le", 7.161, "s21p_thd_gqa_20261211", "tiles"),
     # study dense_d128_split_key_bw_20261123: the same split class on B200 and Rubin (`_sm100_dense_split`). B200 is fit on
     # sm100_d128_dense_prefill_cc100_20261121's cells (cuDNN 9.24.0.43), Rubin on the sm107_dense_d128_longkv cells; FROST leads below a
     # cost / tile ceiling on B200 and across Rubin's whole-pack split class. Graphs the row does not split keep the hand rules.

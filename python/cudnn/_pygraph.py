@@ -1096,6 +1096,8 @@ class pygraph:
                                     out_t.stride = _row_major_stride(out_t.dim)
                 if node.node_type == NodeType.RMSNORM and not self._frozen:
                     _infer_rmsnorm_strides(node)
+                if node.node_type == NodeType.BLOCK_SCALE_QUANTIZE:
+                    _infer_block_quant_strides(node)
                 node.validate()
         except ValueError:
             # Inference can reject shapes before the family validator runs
@@ -3795,6 +3797,33 @@ def _block_quant_scale_dims(node):
     return d
 
 
+def _infer_block_quant_strides(node):
+    # Match BlockScaleQuantizeNode's physical-axis rotation. Logical dimensions
+    # stay unchanged; transpose also rotates non-singleton batch dimensions.
+    x = node.inputs["input"]
+    axis = node.params.get("axis")
+    if axis == -1:
+        axis = len(x.dim) - 1
+    if axis is not None and not 0 <= axis < len(x.dim):
+        return
+    x_stride = x.stride or _row_major_stride(x.dim)
+    order = sorted(range(len(x.dim)), key=lambda i: (x_stride[i], x.dim[i] != 1))
+    transpose = bool(node.params.get("transpose", False))
+    if transpose and axis is not None:
+        pivot = order.index(axis)
+        order = order[pivot:] + order[:pivot]
+    for port, t in node.outputs.items():
+        if t is None or t.stride_assigned or len(t.dim) != len(x.dim):
+            continue
+        if port == "Y" and not transpose:
+            t.stride = list(x_stride)
+            continue
+        stride, size = [0] * len(t.dim), 1
+        for i in order:
+            stride[i], size = size, size * t.dim[i]
+        t.stride = stride
+
+
 def _adaptive_norm_stats(node):
     dims = node.inputs["input"].dim
     scale = node.inputs.get("scale")
@@ -4259,6 +4288,8 @@ _STRUCTURED_OPS = {
             "state_indices",
             "preceding_state_update",
             "preceding_transition",
+            "open_chunk",
+            "positions",
         ),
         attrs=(
             "num_householder",
@@ -4276,6 +4307,7 @@ _STRUCTURED_OPS = {
             "input_context",
             "output_context",
             "qk_l2norm_eps",
+            "call_invariant",
         ),
         outputs=("O", "final_state", "state_checkpoints", "composed_initial_state"),
         maybe={
@@ -4325,6 +4357,7 @@ _STRUCTURED_OPS = {
             "input_context",
             "context_from_forward",
             "qk_l2norm_eps",
+            "call_invariant",
         ),
         outputs=("dQ", "dK", "dV", "dG", "dBeta", "d_initial_state", "d_a_log", "d_dt_bias"),
         maybe={
