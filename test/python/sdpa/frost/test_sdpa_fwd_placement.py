@@ -934,7 +934,7 @@ def test_sm120_paged_thd_wide_placement_properties():
     short cache; more batch or a longer band never turns a lead into a trail, nor does a smaller GPU; D_v < D_qk under a short band
     or with a half-empty last tile of two to eight trails; V wider than a QK past D64 trails short queries; dense queries over the
     same pages trail; and every width leads somewhere. D_v < D_qk queries one 64-row tile holds lead plain launches within one
-    wave of units under the bottom-right diagonal instead (other masks trail), so there more batch or a smaller GPU only turns a lead into
+    wave of units under the bottom-right diagonal instead (other masks and unmeasured padded widths trail), so there more batch or a smaller GPU only turns a lead into
     a trail."""
     from cudnn.sdpa.fwd.engines import ENGINE_SPECS
 
@@ -962,7 +962,7 @@ def test_sm120_paged_thd_wide_placement_properties():
             grid = [[at(s_q=q, b=b, s_kv=s_kv, d_qk=d_qk, d_v=d_v, window_left=w) for w in bands] for b in batches]
             where = f"d{d_qk}x{d_v} kv{s_kv} q{q}"
             led |= any(map(any, grid))
-            m64 = d_v < d_qk and 1 < q <= placement.SM120_PAGED_THD_WIDE_M64_SQ
+            m64 = (d_qk, d_v) in placement.SM120_PAGED_THD_WIDE_M64_WIDTHS and 1 < q <= placement.SM120_PAGED_THD_WIDE_M64_SQ
             if m64:
                 one_wave = [b * paged["h_q"] <= 188 for b in batches]
                 assert [row[-1] for row in grid] == [w and s_kv >= placement.SM120_PAGED_THD_WIDE_SHORT_MIN_KV for w in one_wave], f"{where}: plain lead"
@@ -990,6 +990,10 @@ def test_sm120_paged_thd_wide_placement_properties():
                 assert not if_led or then_led, f"{where} b{b}: the GPU size moves the lead the wrong way"
                 assert q <= 16 or not at(thd=False, **cell), f"{where} b{b}: dense queries over paged K/V lead on the prefill body"
         assert led, f"d{d_qk}x{d_v} kv{s_kv}: never leads"
+    # A padded D_v < D_qk width runs the all-compute body, which the short-query study did not time: it trails where V128 leads.
+    for q, b in itertools.product((8, placement.SM120_PAGED_THD_WIDE_M64_SQ), (1, 2)):
+        short = dict(s_q=q, b=b, s_kv=8192, d_qk=256, h_q=1, h_kv=1)
+        assert at(d_v=128, **short) and not at(d_v=248, **short), f"q{q} b{b}: D256/V248 leads like D256/V128"
 
 
 @pytest.mark.L0

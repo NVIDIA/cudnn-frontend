@@ -797,7 +797,7 @@ def test_sm120_thd_packs_short_plain_gqa_first():
 @pytest.mark.L0
 def test_sm120_thd_wide_short_query_takes_the_64_row_tile():
     """SM120 THD queries over paged K/V with a wide D_v < D_qk head take the 64-row query tile while one such tile holds every
-    query, at any launch size or mask; a longer query and equal widths keep the 128-row tile."""
+    query, at any launch size or mask; a longer query, equal widths and an unmeasured padded width (D256/V248) keep the 128-row tile."""
     from cudnn.sdpa.fwd.kernels.sm120.half_exact_contract import GENERAL
 
     spec = next(s for s in ENGINE_SPECS if s.name == GENERAL)
@@ -813,6 +813,7 @@ def test_sm120_thd_wide_short_query_takes_the_64_row_tile():
             assert tile_m(d_qk=d_qk, d_v=128, b=b, s_q=s_q, **mask) == 64, (d_qk, b, s_q, mask)
         assert tile_m(d_qk=d_qk, d_v=128, b=b, s_q=rows + 1, **mask) == 128, (d_qk, b, mask)
         assert d_qk != 192 or tile_m(d_qk=d_qk, d_v=d_qk, b=b, s_q=rows, **mask) == 128, (b, mask)
+        assert d_qk != 256 or tile_m(d_qk=d_qk, d_v=248, b=b, s_q=8, **mask) == 128, (b, mask)
 
 
 @requires_dsl
