@@ -907,9 +907,11 @@ def _load_sm100_kernel_module(flavor: tuple[int, int], params: Sm100TemplatePara
     tag = _flavor_tag(flavor)
     if rubin and not fp8 and flavor == (128, 128) and params.softmax_wgs == 1:
         return load_body("sm107/d256_f16_lookahead/kernel.py", params, "sdpa_fwd_sm107_d128_single_q")
-    mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512)) if rubin else ((128, 128),)
+    mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512)) if rubin else ((128, 128), (256, 256)) if params.batch_invariant else ((128, 128),)
     if params.dtype_kv != -1 and (fp8 or flavor not in mixed_kv_flavors):
-        raise ValueError("independent FP8 KV storage requires SM100 D128 or native SM107 D64/D128/D256/D512 half prefill")
+        raise ValueError(
+            "independent FP8 KV storage requires SM100 D128 (D256 too in the batch-invariant class) or native SM107 D64/D128/D256/D512 half prefill"
+        )
     if rubin and not fp8 and flavor == (192, 128) and (params.paged_kv or params.cta_mma == 2):
         params = replace(params, d_flavor=192)
         return load_body("sm107/d192_f16_multi_q/kernel.py", params, f"sdpa_fwd_sm107_{tag}_multi_q")
@@ -2912,8 +2914,9 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
                 "mixed half-Q/FP8-KV requires the matching native cuDNN Frontend extension",
             )
             self._not_implemented_error_if(
-                (int(d_qk), int(d_v)) == (256, 256) and (self.cga != 2 or self.thd or self.pack_gqa or self.gate_desc is not None),
-                "native mixed D256 requires dense Q, two CTAs, no packing and no gate",
+                (int(d_qk), int(d_v)) == (256, 256)
+                and (self.cga != 2 or self.gate_desc is not None or (not self.batch_invariant and (self.thd or self.pack_gqa))),
+                "native mixed D256 requires two CTAs and no gate, and outside the batch-invariant class dense Q without packing",
             )
             self._not_implemented_error_if(
                 (int(d_qk), int(d_v)) == (512, 512) and (self.cga != 2 or self.thd or self.gate_desc is not None),
@@ -2922,10 +2925,10 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
             if self._device_cc == (10, 7):
                 mixed_kv_flavors = ((64, 64), (128, 128), (256, 256), (512, 512))
             else:
-                mixed_kv_flavors = ((64, 64), (128, 128)) if self.batch_invariant else ((128, 128),)
+                mixed_kv_flavors = ((64, 64), (128, 128), (256, 256)) if self.batch_invariant else ((128, 128),)
             self._not_implemented_error_if(
                 major != 10 or (int(d_qk), int(d_v)) not in mixed_kv_flavors,
-                "mixed half-Q/FP8-KV requires SM100/SM103 D128 (D64 too in the batch-invariant class) or native SM107 D64/D128/D256/D512 prefill",
+                "mixed half-Q/FP8-KV requires SM100/SM103 D128 (D64 and D256 too in the batch-invariant class) or native SM107 D64/D128/D256/D512 prefill",
             )
             self._not_implemented_error_if(
                 self._device_cc == (10, 7) and (int(d_qk), int(d_v)) == (64, 64) and self.thd and self.split_kv > 1,
@@ -4245,24 +4248,43 @@ class SdpaFwdDslSm100(SdpaFwdDsl):
         from cudnn import _pybind_module
         from cudnn.frost import occupancy
         from cudnn.sdpa.fwd.kernels.sm100.d256_f16_swap_ab.contract import cluster_reduce_decline
+        from cudnn.sdpa.fwd.kernels.sm100.d128_f16_single_q import contract as single_q
 
+        selected = getattr(self, "_selected_kernel", None)
         tile = 0 if (self._fp8 or self._low_bit_kv or self._device_cc == (10, 7)) else self._decode_q_tile()
-        if tile == 0:
-            return "CLUSTER_K_REDUCE=1 is a form of the SM100 D256 swap-AB split decode tile; this plan does not lower onto it"
-        reason = cluster_reduce_decline(
-            device_cc=self._device_cc,
-            d_shape=self.flavor,
-            tile=tile,
-            split_kv=self.split_kv,
-            q_rows=int(self.s_q_max) * ((int(self.h_q) // int(self.h_kv)) if self.pack_gqa else 1),
-            d_v=int(self.head_dim_v),
-            thd=self.thd,
-            has_sink=self.has_sink,
-            stats_log2=self.stats_log2,
-            gated=self.gate_desc is not None,
-            o_matches_qkv=self.o_desc.dtype == self.q_desc.dtype,
-            use_pdl=self.use_pdl,
-        )
+        if selected is not None and getattr(selected, "implementation", None) == single_q.NAME:
+            reason = single_q.cluster_reduce_decline(
+                device_cc=self._device_cc,
+                d_flavor=selected.d_flavor,
+                split_kv=self.split_kv,
+                sched_policy=getattr(self, "sched_policy", None),
+                thd=self.thd,
+                has_sink=self.has_sink,
+                stats_log2=self.stats_log2,
+                gated=self.gate_desc is not None,
+                o_matches_qkv=self.o_desc.dtype == self.q_desc.dtype,
+                uniform_kv=not (self._fp8 or self._low_bit_kv),
+                use_pdl=self.use_pdl,
+            )
+        elif tile == 0 and selected is None and self.flavor == (128, 128):
+            return "CLUSTER_K_REDUCE=1 on the D128 single-Q tile is served through the graph API (engine sdpa_fwd_sm100_d128_single_q)"
+        elif tile == 0:
+            return "CLUSTER_K_REDUCE=1 is a form of the SM100 split decode tiles (D256 swap-AB, D128 single-Q); this plan does not lower onto either"
+        else:
+            reason = cluster_reduce_decline(
+                device_cc=self._device_cc,
+                d_shape=self.flavor,
+                tile=tile,
+                split_kv=self.split_kv,
+                q_rows=int(self.s_q_max) * ((int(self.h_q) // int(self.h_kv)) if self.pack_gqa else 1),
+                d_v=int(self.head_dim_v),
+                thd=self.thd,
+                has_sink=self.has_sink,
+                stats_log2=self.stats_log2,
+                gated=self.gate_desc is not None,
+                o_matches_qkv=self.o_desc.dtype == self.q_desc.dtype,
+                use_pdl=self.use_pdl,
+            )
         if reason is not None:
             return reason
         if not getattr(_pybind_module._SdpaDenseBinder, "supports_fused_split_paged", False):
