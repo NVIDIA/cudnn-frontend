@@ -5,7 +5,7 @@
 
 The graph cases come from the shared prepared-FP8 harness (``test_sdpa_prepared_fp8``) pinned to the SM90 row: E4M3 /
 E5M2 Q/K/V with device descales, O in FP8 or a half type, Stats and Amax_O optional. The row serves exact D128 on dense
-uniform-length graphs, unmasked or causal from either corner."""
+uniform-length graphs at exact D128 or D256, unmasked or causal from either corner."""
 
 import math
 
@@ -66,8 +66,9 @@ def _run(*, mask="none", **kw):
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("mask", ["none", "top_left"])
-def test_sm90_fp8_matches_reference(dtype, output_dtype, mask):
-    _, _, _, bufs, _ = _run(dtype=dtype, output_dtype=output_dtype, mask=mask)
+@pytest.mark.parametrize("d", [128, 256])
+def test_sm90_fp8_matches_reference(d, dtype, output_dtype, mask):
+    _, _, _, bufs, _ = _run(d=d, dtype=dtype, output_dtype=output_dtype, mask=mask)
     _check(bufs, mask)
 
 
@@ -85,19 +86,23 @@ def test_sm90_fp8_matches_reference(dtype, output_dtype, mask):
 )
 @pytest.mark.parametrize("stats,amax", [(True, True), (False, False)])
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_sm90_fp8_shapes(b, heads, sq, skv, mask, stats, amax, output_dtype):
-    _, _, _, bufs, _ = _run(b=b, heads=heads, sq=sq, skv=skv, mask=mask, stats=stats, amax=amax, output_dtype=output_dtype)
+@pytest.mark.parametrize("d", [128, 256])
+def test_sm90_fp8_shapes(d, b, heads, sq, skv, mask, stats, amax, output_dtype):
+    _, _, _, bufs, _ = _run(d=d, b=b, heads=heads, sq=sq, skv=skv, mask=mask, stats=stats, amax=amax, output_dtype=output_dtype)
     _check(bufs, mask)
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("tile_n", [128, 256])
+@pytest.mark.parametrize(
+    "d,tile_n,output_dtype",
+    [(128, 128, torch.bfloat16), (128, 256, torch.bfloat16), (256, 64, torch.bfloat16), (256, 64, torch.float8_e4m3fn), (256, 128, torch.float8_e4m3fn)],
+)
 @pytest.mark.parametrize("mask", ["none", "top_left"])
-def test_sm90_fp8_kv_tiles(tile_n, mask):
-    """Both KV tiles compute the same function: the knob is performance-only."""
+def test_sm90_fp8_kv_tiles(d, tile_n, output_dtype, mask):
+    """Every KV tile computes the same function: the knob is performance-only."""
     from dataclasses import replace
 
-    g, vp, ws, bufs, _ = harness._case(arch="sm90", sdpa_kwargs=_CAUSAL[mask], b=1, heads=(4, 2), sq=520, skv=777)
+    g, vp, ws, bufs, _ = harness._case(arch="sm90", sdpa_kwargs=_CAUSAL[mask], b=1, heads=(4, 2), sq=520, skv=777, d=d, output_dtype=output_dtype)
     chosen = select_engine(g, _ROW)
     g.create_execution_plan(chosen.engine_id, replace(chosen.knobs, tile_n=tile_n))
     g.select_plan(len(g.plans) - 1)
@@ -141,9 +146,10 @@ def test_sm90_fp8_rebinds_probability_scales(name, value, output_dtype):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_sm90_fp8_is_repeatable(output_dtype):
+@pytest.mark.parametrize("d", [128, 256])
+def test_sm90_fp8_is_repeatable(d, output_dtype):
     """Two executes over fresh outputs write the same bytes (forward determinism)."""
-    g, vp, ws, bufs, tensors = _run(output_dtype=output_dtype, mask="top_left")
+    g, vp, ws, bufs, tensors = _run(d=d, output_dtype=output_dtype, mask="top_left")
     first = {name: bufs[name].clone() for name in ("o", "lse", "amax_o")}
     for name in first:
         bufs[name] = torch.full_like(bufs[name], float("nan")) if bufs[name].dtype == torch.float32 else torch.zeros_like(bufs[name])
@@ -155,13 +161,32 @@ def test_sm90_fp8_is_repeatable(output_dtype):
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("d,mask,output_dtype", [(256, "none", torch.bfloat16), (256, "bottom_right", torch.float8_e4m3fn)])
+def test_sm90_fp8_batch_invariance(d, mask, output_dtype):
+    """A sequence's O and Stats bytes are the same planned alone and placed first, last and twice in a larger batch."""
+    shape = dict(heads=(8, 2), sq=520, skv=777, d=d, mask=mask, output_dtype=output_dtype)
+    g, vp, ws, alone, _ = _run(b=1, **shape)
+    want = {name: alone[name][0].contiguous().clone() for name in ("o", "lse")}
+    g, vp, ws, bufs, _ = _run(b=5, **shape)
+    for slot in (0, 2, 4):
+        for name in ("q", "k", "v"):
+            bufs[name][slot].copy_(alone[name][0])
+    g.execute(vp, ws)
+    torch.cuda.synchronize()
+    for slot in (0, 2, 4):
+        for name, value in want.items():
+            assert torch.equal(value.view(torch.uint8), bufs[name][slot].contiguous().view(torch.uint8)), (name, slot)
+
+
+@pytest.mark.L0
 @pytest.mark.parametrize("output_dtype,first", [(torch.bfloat16, True), (torch.float8_e4m3fn, False)])
-def test_sm90_fp8_placement(output_dtype, first):
+@pytest.mark.parametrize("d", [128, 256])
+def test_sm90_fp8_placement(d, output_dtype, first):
     """A half O has no backend plan on SM90, so the row leads it; an FP8 O stays behind the backend."""
     from cudnn.sdpa.fwd import engines, placement
     from cudnn.sdpa import graph_analyzer as ga
 
-    g, _, _, _, _ = harness._case(arch="sm90", output_dtype=output_dtype)
+    g, _, _, _, _ = harness._case(arch="sm90", output_dtype=output_dtype, d=d)
     spec = next(s for s in engines.ENGINE_SPECS if s.name == _ROW)
     verdict = placement.place(spec, g._facts_for(ga.analyze), None)
     assert verdict == (placement.LEAD if first else placement.TRAIL)
@@ -177,10 +202,17 @@ def _adapter(d=128, **kw):
 
 
 @pytest.mark.L0
-def test_sm90_fp8_adapter_admits_d128():
-    api = _adapter()
+@pytest.mark.parametrize("d,kv_tile", [(128, 256), (256, 64)])
+def test_sm90_fp8_adapter_admits(d, kv_tile):
+    api = _adapter(d=d)
     assert api.check_support()
-    assert api._prepared_fp8 and api.params.kv_tile == 256 and not api.params.intra_wg_overlap
+    assert api._prepared_fp8 and api.params.kv_tile == kv_tile and not api.params.intra_wg_overlap
+
+
+@pytest.mark.L0
+def test_sm90_fp8_adapter_declines_wide_d256_tile_with_half_o():
+    with pytest.raises(NotImplementedError, match="D256"):
+        _adapter(d=256, tile_n=128).check_support()
 
 
 @pytest.mark.L0

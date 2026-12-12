@@ -6976,17 +6976,19 @@ def _sm90_specs():
     specs.append(
         EngineSpec(_sm90_bi_owner.NAME, bi, partial(_sm90_bi_owner.lower, lower_impl=partial(lower_dsl_prefill, api_type=_SM90), knob_type=SdpaFwdKnobs))
     )
-    # Per-tensor FP8 on the D128 multi-Q body: dense uniform lengths, FP8 or half O, Stats optional, Amax_O.
+    from cudnn.sdpa.fwd.config_sm90 import FP8_KV_TILES
+
+    # Per-tensor FP8 on the multi-Q body at D128 and D256: dense uniform lengths, FP8 or half O, Stats optional, Amax_O.
     d128 = next(spec.capabilities for spec in specs if spec.name == _sm90_d128_owner.NAME)
     fp8 = replace(
         d128,
         implementation=_sm90_d128_fp8_owner.NAME,
-        d_shapes=frozenset({(128, 128)}),
+        d_shapes=frozenset({(128, 128), (256, 256)}),
         dtypes=frozenset({cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
         out_dtypes=frozenset({cudnn.data_type.HALF, cudnn.data_type.BFLOAT16, cudnn.data_type.FP8_E4M3, cudnn.data_type.FP8_E5M2}),
         is_fp8=True,
         tile_ns=frozenset(_sm90_d128_fp8_owner.KV_TILES),
-        tile_ns_by_d_shape=(),
+        tile_ns_by_d_shape=tuple((shape, frozenset(tiles)) for shape, tiles in FP8_KV_TILES.items()),
         thd=False,
         cu_seq_len=False,
         padded=False,

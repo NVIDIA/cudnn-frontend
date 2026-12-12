@@ -101,6 +101,8 @@ from cudnn.sdpa.fwd.config_sm90 import (  # noqa: F401 (the planner's names stay
     D128_FLAVOR,
     FLAVOR_TILES,
     MULTI_Q_GEOMETRY,
+    FP8_GEOMETRY,
+    FP8_KV_TILES,
     SCALE_POSITIVE,
     SCALE_ZERO,
     STRIDE_DEAL,
@@ -501,16 +503,19 @@ class SM90FusedMultiHeadAttentionForward:
             setup launch's metadata and maps, and ``s_q`` the S_q envelope. (128, 128) only, one tile per CTA, NATURAL.
         :param thd_origins: THD only: ``config_sm90.TemplateParams.thd_origins``, the ports whose bound ragged offsets
             place each sequence in the caller's buffers, or None for the packed layout.
-        :param kv_tile: FP8 Q/K/V only: keys per KV tile, 128 or 256 (0 keeps the geometry's 128). V^T spans one
+        :param kv_tile: FP8 Q/K/V only: keys per KV tile, one of ``config_sm90.FP8_KV_TILES[head_dims]`` (0 keeps
+            ``FP8_GEOMETRY``'s). V^T spans one
             128-key slab per 128 keys.
         """
 
-        if head_dims not in MULTI_Q_GEOMETRY:
-            raise ValueError(f"prefill_d128_f16_sm90: no geometry for head dims {head_dims}; served: {sorted(MULTI_Q_GEOMETRY)}")
+        fp8 = in_dtype in (cutlass.Float8E4M3FN, cutlass.Float8E5M2)
+        geometry = FP8_GEOMETRY if fp8 else MULTI_Q_GEOMETRY
+        if head_dims not in geometry:
+            raise ValueError(f"prefill_d128_f16_sm90: no geometry for head dims {head_dims}; served: {sorted(geometry)}")
         self.HEAD_QK, self.HEAD_V = head_dims
-        self.KV_TILE, self.KV_STAGES, _ = MULTI_Q_GEOMETRY[head_dims]
+        self.KV_TILE, self.KV_STAGES, _ = geometry[head_dims]
         if kv_tile:
-            # FP8 Q/K/V only (validated below): 128 or 256 keys a tile.
+            # FP8 Q/K/V only (validated below).
             self.KV_TILE = kv_tile
         if head_dims != D128_FLAVOR and (has_bias or batch_invariant):
             raise ValueError(f"prefill_d128_f16_sm90: bias and the batch-invariant class are (128, 128) only; got head dims {head_dims}")
@@ -521,12 +526,12 @@ class SM90FusedMultiHeadAttentionForward:
         if self.fp8:
             if out_dtype not in (cutlass.Float8E4M3FN, cutlass.Float8E5M2, cutlass.BFloat16, cutlass.Float16):
                 raise ValueError(f"prefill_d128_f16_sm90: an FP8 graph's O is E4M3, E5M2, BF16 or FP16; got {out_dtype}")
-            if head_dims != D128_FLAVOR or has_bias or batch_invariant or kv_dtype is not None or persistent or thd_varlen:
-                raise ValueError("prefill_d128_f16_sm90: FP8 Q/K/V is (128, 128), dense, one tile per CTA, without bias or the batch-invariant class")
+            if has_bias or batch_invariant or kv_dtype is not None or persistent or thd_varlen:
+                raise ValueError("prefill_d128_f16_sm90: FP8 Q/K/V is dense, one tile per CTA, without bias or the batch-invariant class")
             if seq_q_lens_present or seq_kv_lens_present:
                 raise ValueError("prefill_d128_f16_sm90: FP8 Q/K/V does not serve per-batch lengths yet")
-            if kv_tile not in (0, 128, 256):
-                raise ValueError(f"prefill_d128_f16_sm90: an FP8 kv_tile is 128 or 256; got {kv_tile}")
+            if kv_tile not in (0, *FP8_KV_TILES[head_dims]):
+                raise ValueError(f"prefill_d128_f16_sm90: an FP8 kv_tile at head dims {head_dims} is one of {FP8_KV_TILES[head_dims]}; got {kv_tile}")
         elif kv_tile:
             raise ValueError("prefill_d128_f16_sm90: kv_tile is an FP8 Q/K/V setting")
         elif out_dtype != in_dtype:
@@ -964,7 +969,7 @@ class SM90FusedMultiHeadAttentionForward:
         if part < self.TRANSPOSE_WARPS:
             lane = cute.arch.lane_idx()
             band = self.HEAD_V // self.TRANSPOSE_WARPS
-            lane_parts = [fp8_transpose_lane(part * band + 32 * block, lane) for block in range(band // 32)]
+            lane_parts = [fp8_transpose_lane(part * band + 32 * block, lane, self.KV_TILE * 128) for block in range(band // 32)]
             raw_state = PipelineState.start(phase=0)
             ring_state = PipelineState.start(phase=1)
             for _ in cutlass.range(work.iterations, unroll=1):
@@ -1687,7 +1692,7 @@ class SM90FusedMultiHeadAttentionForward:
             else:
                 warpgroup_barrier_sync(self.bar_o_stage_base + 1, cute.arch.THREADS_PER_WARPGROUP)
         if cutlass.const_expr(self.out_dtype.width == 8):
-            self.store_fp8_fragment(output, sO.base.subview(w * self.o_half_offset), local_tid)
+            self.store_fp8_fragment(output, sO.base.subview(w * self.o_half_offset), local_tid, sO.tma_subtile_stride_elems * self.out_dtype.bytes)
         else:
             store_fragment(words, sO.base.subview(w * self.o_half_offset), local_tid, slab_elems=sO.tma_subtile_stride_elems)
         prims.fence_proxy(prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta)
@@ -1719,15 +1724,17 @@ class SM90FusedMultiHeadAttentionForward:
                 bars.mb_tma_q_empty.arrive()
 
     @cute.jit
-    def store_fp8_fragment(self, output, region, local_tid):
-        """Stage one compute warpgroup's FP8 O fragment into its 64 x 128 SW128 half: each C pair (two adjacent
-        columns) is one 2-byte store at ``row * 128 + ((col // 16) ^ (row % 8)) * 16 + col % 16``."""
+    def store_fp8_fragment(self, output, region, local_tid, slab_bytes: cutlass.Constexpr[int]):
+        """Stage one compute warpgroup's FP8 O fragment into its 64-row SW128 slabs, one per 128 columns,
+        ``slab_bytes`` apart: each C pair (two adjacent columns) is one 2-byte store at
+        ``slab * slab_bytes + row * 128 + ((c // 16) ^ (row % 8)) * 16 + c % 16`` with ``c = col % 128``."""
         base = cutlass.Int32(region.data_ptr().toint(cutlass.Uint32))
         for i in cutlass.range_constexpr(self.o_fragment_slots // 2):
             row = owned_row(local_tid, i % 2)
             col = 2 * (local_tid % 4) + 8 * (i // 2)
             pair = fp32_to_fp8x2(output[2 * i], output[2 * i + 1], dtype=self.out_dtype)
-            address = base + row * 128 + (((col // 16) ^ (row % 8)) * 16) + col % 16
+            c = col % 128
+            address = base + (col // 128) * slab_bytes + row * 128 + (((c // 16) ^ (row % 8)) * 16) + c % 16
             cute.make_ptr(cutlass.Uint16, address, cutlass.AddressSpace.smem, assumed_align=2).store(pair)
 
     @cute.jit
