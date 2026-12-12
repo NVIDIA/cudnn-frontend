@@ -81,13 +81,18 @@ MULTI_Q_GEOMETRY = {
     D192_FLAVOR: (64, 2, True),
     D256_FLAVOR: (64, 2, True),
 }
+# Exact (64, 64) per-tensor FP8 runs the multi-Q body (its rows padded to 128 bytes); half D64 keeps the D64 / D512 bodies.
+D64_FP8 = (64, 64)
 # FP8 Q/K/V on the multi-Q body, per exact head pair: (default kv_tile, kv_stages, unused), and the kv_tile knob's domain.
 # D256 at 128 keys needs an FP8 O staged in Q's rows; a BF16 / FP16 O takes 64 (shared memory).
 FP8_GEOMETRY = {
+    D64_FP8: (256, 2, True),
     D128_FLAVOR: (128, 2, True),
     D256_FLAVOR: (64, 2, True),
 }
-FP8_KV_TILES = {D128_FLAVOR: (128, 256), D256_FLAVOR: (64, 128)}
+FP8_KV_TILES = {D64_FP8: (128, 256), D128_FLAVOR: (128, 256), D256_FLAVOR: (64, 128)}
+# The FP8 D64 flavor's default tile (FLAVOR_TILES names every template the adapter can select).
+FLAVOR_TILES[D64_FP8] = (128, 256)
 # Native-range floor per flavor, in the engine row's d_envelope_floors vocabulary: D128
 # serves head dims in (127, 128], i.e. exactly (128, 128). D512 has no template floor: it
 # serves every pair up to its tile (the engine row's floors are ROW decisions,
@@ -112,7 +117,13 @@ D128_PINNED_ONLY = frozenset({"thd"})
 _WIDE_NOT_SERVED = {"thd": "THD (ragged) layouts", **D128_NOT_SERVED, "bias": "an additive bias"}
 # The D192/V128 template splits dense KV for the shared combine.
 D192_128_NOT_SERVED = {feature: label for feature, label in _WIDE_NOT_SERVED.items() if feature != "split_kv"}
-NOT_SERVED = {D128_FLAVOR: D128_NOT_SERVED, D192_128_FLAVOR: D192_128_NOT_SERVED, D192_FLAVOR: _WIDE_NOT_SERVED, D256_FLAVOR: _WIDE_NOT_SERVED}
+NOT_SERVED = {
+    D128_FLAVOR: D128_NOT_SERVED,
+    D192_128_FLAVOR: D192_128_NOT_SERVED,
+    D192_FLAVOR: _WIDE_NOT_SERVED,
+    D256_FLAVOR: _WIDE_NOT_SERVED,
+    D64_FP8: _WIDE_NOT_SERVED,
+}
 
 # The route's cutoff on L, a causal plan's mean KV tiles per Q tile: from L 48 every causal D128 plan of the walk's rule
 # goes one tile per CTA, whatever kind the rule picks (d128_causal_route). On H100 SXM GPUs (#1159's harness, bf16,
@@ -834,7 +845,7 @@ def validate_params(params: TemplateParams, flavor: tuple[int, int] = D512_FLAVO
     other than 0, 1 and 2 or outside a persistent causal NATURAL record without the
     walk, then runs the same checks under its own name.
     """
-    if flavor in FLAVORS and flavor != D512_FLAVOR:
+    if (flavor in FLAVORS and flavor != D512_FLAVOR) or flavor == D64_FP8:
         declared = declared_features(
             thd=params.thd_varlen,
             sink=params.has_sink,

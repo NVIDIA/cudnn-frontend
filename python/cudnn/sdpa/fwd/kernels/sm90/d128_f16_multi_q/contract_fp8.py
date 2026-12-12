@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM90 per-tensor FP8 identity of the multi-Q body: exact D128 or D256, E4M3 / E5M2 Q/K/V, dense uniform lengths."""
+"""SM90 per-tensor FP8 identity of the multi-Q body: exact D64, D128 or D256, E4M3 / E5M2 Q/K/V, dense uniform lengths."""
 
 from dataclasses import dataclass
 
@@ -17,7 +17,7 @@ KV_TILES = (64, 128, 256)
 def in_domain(facts):
     return (
         facts.device_cc == (9, 0)
-        and (facts.d_qk, facts.d_v) in ((128, 128), (256, 256))
+        and (facts.d_qk, facts.d_v) in ((64, 64), (128, 128), (256, 256))
         and facts.is_fp8
         and not (facts.invalid or facts.is_backward or facts.is_mxfp8)
         and facts.dtype in (data_type.FP8_E4M3, data_type.FP8_E5M2)
@@ -37,15 +37,16 @@ def _fp8_o(facts):
 
 
 def kv_tiles(facts):
-    """The KV tiles this graph builds at: D128 any of its two; D256 128 only with an FP8 O (staged in Q's rows)."""
+    """The KV tiles this graph builds at: D64 / D128 any of their two; D256 128 only with an FP8 O (staged in Q's rows)."""
     from cudnn.sdpa.fwd.config_sm90 import FP8_KV_TILES
 
     tiles = FP8_KV_TILES[(facts.d_qk, facts.d_v)]
-    return tiles if facts.d_qk == 128 or _fp8_o(facts) else tuple(t for t in tiles if t != 128)
+    return tiles if facts.d_qk != 256 or _fp8_o(facts) else tuple(t for t in tiles if t != 128)
 
 
 def default_kv_tile(facts):
-    # D128: a full band leads on 256-key tiles, a causal band on 128 (its diagonal wastes less). D256: the widest that fits.
+    # D128: a full band leads on 256-key tiles, a causal band on 128 (its diagonal wastes less). D64 and D256: the
+    # widest tile that fits.
     if facts.d_qk == 128:
         return 128 if facts.causal else 256
     return max(kv_tiles(facts))
@@ -58,7 +59,7 @@ def geometry(facts, knobs=None) -> Fp8Geometry:
 
 def mismatch(facts, knobs):
     if not in_domain(facts):
-        return "requires exact D128 or D256 per-tensor FP8 (E4M3 / E5M2) on SM90"
+        return "requires exact D64, D128 or D256 per-tensor FP8 (E4M3 / E5M2) on SM90"
     if knobs is not None:
         if knobs.tile_m not in (None, 128) or knobs.tile_n not in (None, *kv_tiles(facts)):
             return f"SM90 sdpa_fwd_sm90_d128_fp8 requires TILE_M=128 and TILE_N in {kv_tiles(facts)} for this graph"

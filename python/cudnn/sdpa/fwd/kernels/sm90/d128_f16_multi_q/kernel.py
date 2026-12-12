@@ -645,15 +645,21 @@ class SM90FusedMultiHeadAttentionForward:
         # Every launched Q row is real only when the declared Q length is whole tiles;
         # online_softmax's row-validity test and the partial-tile walk fold away.
         self.q_rows_full = self.s_q % self.Q_TILE == 0 and not (self.dense_q_lengths or self.thd_varlen)
-        # SMEM elements per tile; a compute warpgroup's O half is WG_ROWS x HEAD_V.
-        self.q_tile_elems = self.Q_TILE * self.HEAD_QK
-        self.k_tile_elems = self.KV_TILE * self.HEAD_QK
-        self.v_tile_elems = self.KV_TILE * self.HEAD_V
+        # Stored columns: every region is whole SW128 slabs of 128-byte rows, so a head narrower than one row (FP8 D64)
+        # stores a full row whose tail TMA zero-fills on load and clips on store; the MMAs read only the head's columns.
+        row_elems = 128 // self.storage_dtype.bytes
+        self.qk_store = max(self.HEAD_QK, row_elems)
+        self.v_store = max(self.HEAD_V, row_elems)
+        self.o_store = max(self.HEAD_V, 128 // self.out_dtype.bytes)
+        # SMEM elements per tile; a compute warpgroup's O half is WG_ROWS x o_store.
+        self.q_tile_elems = self.Q_TILE * self.qk_store
+        self.k_tile_elems = self.KV_TILE * self.qk_store
+        self.v_tile_elems = self.KV_TILE * self.v_store
         # The V ring's stage: V^T for FP8 (whole 128-key SW128 slabs, HEAD_V rows each), else V itself.
         self.vt_slabs = -(-self.KV_TILE // 128)
         self.v_ring_elems = self.vt_slabs * 128 * self.HEAD_V if self.storage_dtype.width == 8 else self.v_tile_elems
-        self.o_tile_elems = self.Q_TILE * self.HEAD_V
-        self.wg_tile_elems = self.WG_ROWS * self.HEAD_V
+        self.o_tile_elems = self.Q_TILE * self.o_store
+        self.wg_tile_elems = self.WG_ROWS * self.o_store
         # O in Q: compute warpgroup w stages its O rows in rows 64*w .. 64*w+63 of the Q slabs, which only its own QK
         # reads; with HEAD_QK == HEAD_V each 64-row O slab is one half of a 128-row Q slab.
         separate_o = (self.q_tile_elems + self.KV_STAGES * (self.k_tile_elems + self.v_ring_elems)) * self.storage_dtype.bytes
@@ -712,13 +718,13 @@ class SM90FusedMultiHeadAttentionForward:
         # the maps themselves, over the caller's strides.
         self.tma_swizzle = cuda.TensorMapSwizzle.s128b
         self.swizzle_chunk_elems = 128 // self.storage_dtype.bytes
-        self.qk_swizzle_chunks = self.HEAD_QK // self.swizzle_chunk_elems
-        self.vo_swizzle_chunks = self.HEAD_V // self.swizzle_chunk_elems
+        self.qk_swizzle_chunks = self.qk_store // self.swizzle_chunk_elems
+        self.vo_swizzle_chunks = self.v_store // self.swizzle_chunk_elems
         self.q_slab_elems = self.Q_TILE * self.swizzle_chunk_elems
         self.kv_slab_elems = self.KV_TILE * self.swizzle_chunk_elems
         # O's slabs follow the O dtype (an FP8 graph may write BF16 O): 128-byte rows of o_chunk_elems columns.
         self.o_chunk_elems = 128 // self.out_dtype.bytes
-        self.o_swizzle_chunks = self.HEAD_V // self.o_chunk_elems
+        self.o_swizzle_chunks = self.o_store // self.o_chunk_elems
         self.o_slab_elems = self.WG_ROWS * self.o_chunk_elems
         # Where compute warpgroup w's O half starts: past w O halves, or w 64-row halves into the first Q slab.
         self.o_half_offset = self.o_slab_elems if self.o_in_q else self.wg_tile_elems
@@ -3238,14 +3244,15 @@ def compile(  # noqa: A001
     that sizes the grid, ``q_stride`` .. ``o_stride`` each port's element strides in
     ``(B, H, S, D)`` mode order and ``lse_stride`` the ``(B, H_q, S_q)`` Stats strides of a
     ``has_lse`` template. The result exposes the positional pointer ABI in
-    ``prepared_host.host``. ``(d_qk, d_v)`` must be a ``config_sm90.MULTI_Q_GEOMETRY`` key; this
+    ``prepared_host.host``. ``(d_qk, d_v)`` must be a ``config_sm90.MULTI_Q_GEOMETRY`` key (``FP8_GEOMETRY`` for an FP8 graph); this
     front coerces them to plain ints, because ``template_key`` refuses a non-plain argument.
     ``persistent_ctas`` caps a persistent record's grid (SdpaFwdDslSm90 sizes it to the
     SM count, as SM120 D512 does): positive exactly when ``PARAMS.persistent``, else 0, so
     a one-tile-per-CTA key never names a device.
     """
-    if (d_qk, d_v) not in MULTI_Q_GEOMETRY:
-        raise ValueError(f"prefill_d128_f16_sm90: serves (D_QK, D_V) in {sorted(MULTI_Q_GEOMETRY)}; got D_QK={d_qk}/D_V={d_v}")
+    served = FP8_GEOMETRY if PARAMS.dtype_qkv in (DTYPE_E4M3, DTYPE_E5M2) else MULTI_Q_GEOMETRY
+    if (d_qk, d_v) not in served:
+        raise ValueError(f"prefill_d128_f16_sm90: serves (D_QK, D_V) in {sorted(served)}; got D_QK={d_qk}/D_V={d_v}")
     if isinstance(persistent_ctas, bool) or int(persistent_ctas) < 0 or PARAMS.persistent != (int(persistent_ctas) > 0):
         raise ValueError(
             "prefill_d128_f16_sm90: persistent_ctas must be positive exactly when the record is persistent; "

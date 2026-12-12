@@ -5,7 +5,7 @@
 
 The graph cases come from the shared prepared-FP8 harness (``test_sdpa_prepared_fp8``) pinned to the SM90 row: E4M3 /
 E5M2 Q/K/V with device descales, O in FP8 or a half type, Stats and Amax_O optional. The row serves exact D128 on dense
-uniform-length graphs at exact D128 or D256, unmasked or causal from either corner."""
+uniform-length graphs at exact D64, D128 or D256, unmasked or causal from either corner."""
 
 import math
 
@@ -66,7 +66,7 @@ def _run(*, mask="none", **kw):
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float8_e4m3fn, torch.float8_e5m2])
 @pytest.mark.parametrize("mask", ["none", "top_left"])
-@pytest.mark.parametrize("d", [128, 256])
+@pytest.mark.parametrize("d", [64, 128, 256])
 def test_sm90_fp8_matches_reference(d, dtype, output_dtype, mask):
     _, _, _, bufs, _ = _run(d=d, dtype=dtype, output_dtype=output_dtype, mask=mask)
     _check(bufs, mask)
@@ -86,7 +86,7 @@ def test_sm90_fp8_matches_reference(d, dtype, output_dtype, mask):
 )
 @pytest.mark.parametrize("stats,amax", [(True, True), (False, False)])
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-@pytest.mark.parametrize("d", [128, 256])
+@pytest.mark.parametrize("d", [64, 128, 256])
 def test_sm90_fp8_shapes(d, b, heads, sq, skv, mask, stats, amax, output_dtype):
     _, _, _, bufs, _ = _run(d=d, b=b, heads=heads, sq=sq, skv=skv, mask=mask, stats=stats, amax=amax, output_dtype=output_dtype)
     _check(bufs, mask)
@@ -95,7 +95,7 @@ def test_sm90_fp8_shapes(d, b, heads, sq, skv, mask, stats, amax, output_dtype):
 @pytest.mark.L0
 @pytest.mark.parametrize(
     "d,tile_n,output_dtype",
-    [(128, 128, torch.bfloat16), (128, 256, torch.bfloat16), (256, 64, torch.bfloat16), (256, 64, torch.float8_e4m3fn), (256, 128, torch.float8_e4m3fn)],
+    [(64, 128, torch.bfloat16), (64, 256, torch.float8_e4m3fn), (128, 128, torch.bfloat16), (128, 256, torch.bfloat16), (256, 64, torch.bfloat16), (256, 64, torch.float8_e4m3fn), (256, 128, torch.float8_e4m3fn)],
 )
 @pytest.mark.parametrize("mask", ["none", "top_left"])
 def test_sm90_fp8_kv_tiles(d, tile_n, output_dtype, mask):
@@ -146,7 +146,7 @@ def test_sm90_fp8_rebinds_probability_scales(name, value, output_dtype):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("output_dtype", [torch.bfloat16, torch.float8_e4m3fn])
-@pytest.mark.parametrize("d", [128, 256])
+@pytest.mark.parametrize("d", [64, 128, 256])
 def test_sm90_fp8_is_repeatable(d, output_dtype):
     """Two executes over fresh outputs write the same bytes (forward determinism)."""
     g, vp, ws, bufs, tensors = _run(d=d, output_dtype=output_dtype, mask="top_left")
@@ -161,7 +161,9 @@ def test_sm90_fp8_is_repeatable(d, output_dtype):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("d,mask,output_dtype", [(256, "none", torch.bfloat16), (256, "bottom_right", torch.float8_e4m3fn)])
+@pytest.mark.parametrize(
+    "d,mask,output_dtype", [(64, "top_left", torch.float16), (256, "none", torch.bfloat16), (256, "bottom_right", torch.float8_e4m3fn)]
+)
 def test_sm90_fp8_batch_invariance(d, mask, output_dtype):
     """A sequence's O and Stats bytes are the same planned alone and placed first, last and twice in a larger batch."""
     shape = dict(heads=(8, 2), sq=520, skv=777, d=d, mask=mask, output_dtype=output_dtype)
@@ -180,7 +182,7 @@ def test_sm90_fp8_batch_invariance(d, mask, output_dtype):
 
 @pytest.mark.L0
 @pytest.mark.parametrize("output_dtype,first", [(torch.bfloat16, True), (torch.float8_e4m3fn, False)])
-@pytest.mark.parametrize("d", [128, 256])
+@pytest.mark.parametrize("d", [64, 128, 256])
 def test_sm90_fp8_placement(d, output_dtype, first):
     """A half O has no backend plan on SM90, so the row leads it; an FP8 O stays behind the backend."""
     from cudnn.sdpa.fwd import engines, placement
@@ -202,7 +204,7 @@ def _adapter(d=128, **kw):
 
 
 @pytest.mark.L0
-@pytest.mark.parametrize("d,kv_tile", [(128, 256), (256, 64)])
+@pytest.mark.parametrize("d,kv_tile", [(64, 256), (128, 256), (256, 64)])
 def test_sm90_fp8_adapter_admits(d, kv_tile):
     api = _adapter(d=d)
     assert api.check_support()
@@ -221,7 +223,7 @@ def test_sm90_fp8_adapter_declines_wide_d256_tile_with_half_o():
     [
         dict(seq_q_lens_present=True, seq_kv_lens_present=True),
         dict(has_sink=True),
-        dict(d=64),
+        dict(d=192),
         dict(is_causal=True, window_size_left=64),
     ],
 )

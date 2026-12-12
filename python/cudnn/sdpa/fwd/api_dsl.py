@@ -47,6 +47,7 @@ from cudnn.sdpa.fwd.config_sm90 import (
     D256_FLAVOR as _SM90_D256_FLAVOR,
     FLAVOR_PINNED_ONLY as _SM90_FLAVOR_PINNED_ONLY,
     FP8_KV_TILES as _SM90_FP8_KV_TILES,
+    D64_FP8 as _SM90_D64_FP8,
     MULTI_Q_GEOMETRY as _SM90_MULTI_Q_GEOMETRY,
     D128_CLAIM_NATURAL as _SM90_D128_CLAIM_NATURAL,
     D128_CLAIM_OFF as _SM90_D128_CLAIM_OFF,
@@ -515,6 +516,7 @@ _SM90_KERNEL_FILES = {
     _SM90_D192_128_FLAVOR: "sm90/d192x128_f16_multi_q/kernel.py",
     _SM90_D192_FLAVOR: "sm90/d128_f16_multi_q/kernel.py",
     _SM90_D256_FLAVOR: "sm90/d128_f16_multi_q/kernel.py",
+    _SM90_D64_FP8: "sm90/d128_f16_multi_q/kernel.py",
 }
 
 
@@ -6378,6 +6380,9 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         )
         selected_kernel = getattr(self, "_selected_kernel", None)
         self.flavor = selected_kernel.flavor if selected_kernel is not None else _sm90_pick_flavor(d_qk, d_v, pool, declared)
+        if self._fp8 and (d_qk, d_v) == _SM90_D64_FP8 and self.tile_m in (None, 128):
+            # Per-tensor FP8 D64 runs the multi-Q body on 128-byte padded rows, never the half D64 / D512 bodies.
+            self.flavor = _SM90_D64_FP8
         if _SM90_D128_FLAVOR in pool and _SM90_D512_FLAVOR not in pool and self.flavor == _SM90_D512_FLAVOR and _sm90_d128_decline(d_qk, d_v) is None:
             # At (128, 128) the pinned tile names the D128 template, refused with the feature it does not serve. Other
             # head dims keep the D512 body and meet its tile refusal below ("tiles other than 64/64").
@@ -6705,10 +6710,13 @@ class SdpaFwdDslSm90(SdpaFwdDsl):
         )
         if self._fp8:
             # D128: 256-key tiles without the intra-warpgroup overlap lead a full band; a causal band keeps 128-key
-            # overlapped tiles, whose diagonal wastes less. D256: 128-key tiles where an FP8 O stages in Q's rows; a half
-            # O leaves room for 64. D256 runs without the overlap. A pinned TILE_N picks any tile of the domain.
+            # overlapped tiles, whose diagonal wastes less. D64: 256-key tiles for either band. D256: 128-key tiles where an
+            # FP8 O stages in Q's rows; a half O leaves room for 64. D64 and D256 run without the overlap. A pinned TILE_N
+            # picks any tile of the domain.
             fp8_o = self.o_desc.dtype in _SM100_FP8_DTYPES
-            if self.flavor == _SM90_D128_FLAVOR:
+            if self.flavor == _SM90_D64_FP8:
+                fp8_kv_tile = self.tile_n or 256
+            elif self.flavor == _SM90_D128_FLAVOR:
                 fp8_kv_tile = self.tile_n or (128 if self.is_causal else 256)
             else:
                 fp8_kv_tile = self.tile_n or (128 if fp8_o else 64)
