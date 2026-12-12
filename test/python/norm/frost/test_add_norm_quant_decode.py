@@ -590,6 +590,68 @@ def test_typed_declines_name_the_operand(name):
         _check(form, ops, device_cc=(10, 0))
 
 
+def _bind(form, ops):
+    return entry.check_binding(_cfg(form), ops["x"], ops["residual"], ops["weight"], ops["scale"], ops.get("out"), ops.get("codes"), ops.get("scales"))
+
+
+def _one_row_complex_scales():
+    """One complex64 element ``[1, 1]`` whose IMAGINARY part starts at a 16-byte aligned address (a byte buffer read at an offset): the
+    fp32 view of that part has the shape and the alignment of the row form's ``scales`` at one row."""
+    buf = bytearray(64)
+    base = torch.frombuffer(buf, dtype=U8).data_ptr()
+    return torch.frombuffer(buf, dtype=torch.complex64, count=1, offset=(12 - base) % 16).reshape(1, 1)  # imaginary part: address % 16 == 0
+
+
+#: ``(form, operand)``: every operand the binding takes an address of, in the four operand sets -- the bf16 output alone, the static
+#: FP8 form (the fp32 ``scale``, E4M3 ``codes``), NVFP4 (uint8 ``codes``, E4M3 block ``scales``) and the row form (fp32 row ``scales``)
+_LAZY_NEGATIVE_CASES = tuple(
+    (form, name) for form in ("add-bf16", "add-e4m3", "add-nvfp4", "add-e4m3_row") for name, t in _host_operands(form, 1).items() if t is not None
+)
+
+
+@pytest.mark.parametrize("form, name", _LAZY_NEGATIVE_CASES, ids=[f"{form}-{name}" for form, name in _LAZY_NEGATIVE_CASES])
+def test_declines_a_view_whose_lazy_negative_bit_is_set(form, name):
+    """A launch reads and writes the bytes at an operand's address, and the values of a view with torch's lazy negative bit are the
+    NEGATION of those bytes: the kernel would read the opposite sign of such an input, and the caller would read the opposite sign of
+    what the launch stored into such an output.  Every operand a form takes an address of declines the view by name, in front of the
+    compile, the allocation and the launch; the tensor of the same address, shape, strides and dtype without the bit is served, and so
+    is the view resolved to a tensor of its own.  The fp32 operands are the view a public operation returns -- ``.imag`` of a
+    conjugated complex tensor: the static ``scale``, and the row form's ``scales`` at one row; no complex dtype has bf16, E4M3 or
+    uint8 parts, so the other operands take the bit from the view operation behind it."""
+    row_scales = name == "scales" and FORMS[form][3] == "e4m3_row"
+    rows = 1 if row_scales else 3
+    ops = _host_operands(form, rows)
+    if name == "scale" or row_scales:
+        z = _one_row_complex_scales() if row_scales else torch.ones(1, dtype=torch.complex64)
+        plain, lazy = torch.view_as_real(z)[..., 1], z.conj().imag
+    else:
+        plain = ops[name]
+        lazy = torch._neg_view(plain)
+    assert lazy.is_neg() and not lazy.is_conj() and not plain.is_neg() and lazy.is_contiguous()
+    assert (lazy.data_ptr(), lazy.dtype, lazy.shape, lazy.stride()) == (plain.data_ptr(), plain.dtype, plain.shape, plain.stride())
+    served, declined = dict(ops, **{name: plain}), dict(ops, **{name: lazy})
+    assert _bind(form, served) == rows and _check(form, served, device_cc=(10, 0)) == rows, "the same bytes without the bit"
+    if plain.dtype in (BF16, F32):  # torch does not negate E4M3 (a view of it with the bit cannot be read back), and uint8 has no sign
+        plain.fill_(0.5)
+        assert torch.equal(lazy.float(), -plain.float()), "the view's values are the negation of the stored ones"
+        resolved = lazy.resolve_neg()
+        assert not resolved.is_neg() and _bind(form, dict(ops, **{name: resolved})) == rows, "the view resolved to a tensor of its own"
+    pattern = f"needs {name} without the lazy negative bit"
+    with pytest.raises(NotImplementedError, match=pattern):
+        _bind(form, declined)
+    with pytest.raises(NotImplementedError, match=pattern):
+        _check(form, declined, device_cc=(10, 0))
+    if row_scales:  # the view as torch allocates it, its imaginary part four bytes past an aligned address: the bit is declined first
+        with pytest.raises(NotImplementedError, match=pattern):
+            _bind(form, dict(ops, scales=torch.ones((1, 1), dtype=torch.complex64).conj().imag))
+    k = make_entry("cpu", form)
+    with pytest.raises(NotImplementedError, match=pattern):
+        k(**declined)
+    assert not k.compiled and not k.buffers and not k._buffer_views, "declined in front of the compile, the allocation and the launch"
+    with pytest.raises(NotImplementedError, match="serves CUDA devices only"):  # the checks passed: the next gate is the device's
+        k(**served)
+
+
 def test_binding_check_requires_every_operand_on_the_given_device():
     ops = _host_operands("add-bf16-e4m3")
     cfg = _cfg("add-bf16-e4m3")
@@ -2821,6 +2883,11 @@ def test_warm_entry_rejects_a_bad_binding_before_the_compiled_kernel_is_looked_u
         k(x, x, w, scale)
     with pytest.raises(ValueError, match="scales was given but the form does not write it"):
         k(x, residual, w, scale, scales=torch.zeros(128, 320, dtype=E4M3, device=dev))
+    z = torch.ones(1, device=dev, dtype=torch.complex64)  # its ``.conj().imag``: a contiguous fp32 view with the lazy negative bit
+    with pytest.raises(NotImplementedError, match="needs scale without the lazy negative bit"):
+        k(x, residual, w, z.conj().imag)
+    with pytest.raises(NotImplementedError, match="needs x without the lazy negative bit"):
+        k(torch._neg_view(x), residual, w, scale)
     torch.cuda.synchronize()
     assert _same(residual, res0), "a declined warm call launches nothing: the residual is untouched"
     owned = k.outputs(2)

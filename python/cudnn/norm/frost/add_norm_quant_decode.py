@@ -4,11 +4,11 @@
 """Host entry of the add + RMSNorm + quantize DECODE kernel (``kernel/add_norm_quant_decode_f16.py``): validation with typed declines,
 the plan-time compile and the one launch.  No DSL and no torch import at module level -- the CuTe DSL is imported inside
 :meth:`AddNormQuantDecode.compile` after the version / target / compiler gates (python/cudnn/AGENTS.md Rule 7), so a host without it
-can still construct the entry and run its declines.  The binding checks (:func:`check_binding`: presence, type, device, dtype, shape,
-contiguity, alignment and overlap of every operand) run before EVERY launch, compile-cache hits included -- the compile key is the
-config alone, and a compiled DSL entry accepts a tensor of another dtype, footprint or device silently, so the host is a launch's
-only guard.  The overlap check covers the outputs the call does NOT pass too: the entry's own buffers of the row count are operands
-of the launch like the passed ones.
+can still construct the entry and run its declines.  The binding checks (:func:`check_binding`: presence, type, device, dtype, the
+lazy negative bit, shape, contiguity, alignment and overlap of every operand) run before EVERY launch, compile-cache hits included
+-- the compile key is the config alone, and a compiled DSL entry accepts a tensor of another dtype, footprint or device silently, so
+the host is a launch's only guard.  The overlap check covers the outputs the call does NOT pass too: the entry's own buffers of the
+row count are operands of the launch like the passed ones.
 
 The op, per row of an ``[rows, hidden]`` slab (fp32 arithmetic on bf16 operands)::
 
@@ -37,8 +37,10 @@ its value is never read on the host, and outside that range the reciprocal chain
 (``"e4m3_static"``, ``"e4m3_row"``) or uint8 ``[>= rows, hidden / 2]`` (``"nvfp4"``: two codes per byte, the even element in the
 low nibble); ``scales`` E4M3 ``[>= scale_rows(rows), hidden / 16]`` in the 128 x 4 scale layout over (rows, blocks) (``"nvfp4"``) or
 fp32 ``[>= rows, 1]`` (``"e4m3_row"``: one scale per row, the value a consumer multiplies the row's codes by); every operand
-contiguous, 16-byte aligned (``scale``: 4) and on the entry's device; no written operand overlapping another operand; a compute
-capability 10.x part; a CuTe DSL >= 4.8.0 that holds the part's target and compiles it (cc 10.7: the CUDA 13 toolchain flavour).
+contiguous, 16-byte aligned (``scale``: 4) and on the entry's device; no written operand overlapping another operand; no operand a
+view with torch's lazy negative bit (``Tensor.is_neg()``, e.g. ``.imag`` of a conjugated complex tensor: its values are the negation
+of the bytes the kernel addresses); a compute capability 10.x part; a CuTe DSL >= 4.8.0 that holds the part's target and compiles it
+(cc 10.7: the CUDA 13 toolchain flavour).
 A NaN or infinite element makes its row's ``out`` non-finite and leaves that row's codes -- and its row scale -- unspecified; every
 other row is unaffected.  A row whose sum of squares overflows fp32 normalizes to zeros.  Nothing is checked on the host (Rule 3).
 
@@ -259,10 +261,12 @@ def check_binding(cfg: Cfg, x, residual, weight, scale, out=None, codes=None, sc
     """The binding checks of a call, run before every launch (compile-cache hits included).  ``ValueError`` for an operand the form
     requires and did not get, or got and does not use (both directions), an inconsistent device, shape or alignment, or a written
     operand that overlaps another operand; ``TypeError`` for a non-tensor or a dtype; ``NotImplementedError`` for a row count above the
-    served ceiling or a non-contiguous operand.  Returns ``rows = x.shape[0]``.  ``device`` (an entry's: a concrete CUDA ordinal)
-    requires every operand on exactly that device; without it the operands must share ``x``'s.  Host-only metadata arithmetic, no
-    device work: ``scale``'s VALUE is never read.  The checks see the operands they are given: an output that is not passed is
-    resolved by the entry, whose call checks its own buffers against these operands (:meth:`AddNormQuantDecode.__call__`)."""
+    served ceiling, a non-contiguous operand, or an operand whose lazy negative bit is set (``Tensor.is_neg()``: the view's values are
+    the negation of the stored bytes, which are what a launch reads and writes; the lazy conjugate bit exists on complex dtypes only,
+    and none is served).  Returns ``rows = x.shape[0]``.  ``device`` (an entry's: a concrete CUDA ordinal) requires every operand on
+    exactly that device; without it the operands must share ``x``'s.  Host-only metadata arithmetic, no device work: ``scale``'s
+    VALUE is never read.  The checks see the operands they are given: an output that is not passed is resolved by the entry, whose
+    call checks its own buffers against these operands (:meth:`AddNormQuantDecode.__call__`)."""
     import torch
 
     hidden = cfg.HIDDEN
@@ -305,6 +309,12 @@ def check_binding(cfg: Cfg, x, residual, weight, scale, out=None, codes=None, sc
     for name, t in tensors.items():
         if t.dtype != dtypes[name]:
             raise TypeError(f"{NAME}: {name} must be {dtypes[name]} (kernel-native; callers convert), got {t.dtype}")
+    for name, t in tensors.items():
+        if t.is_neg():
+            raise NotImplementedError(
+                f"{NAME} needs {name} without the lazy negative bit (the kernel reads and writes the stored bytes, and the values of such a "
+                f"view are their negation; no copy is made); got a tensor with is_neg() set"
+            )
     if x.dim() != 2 or x.shape[1] != hidden or x.shape[0] < 1:
         raise ValueError(f"{NAME}: x must be [rows, {hidden}] with at least one row; got {tuple(x.shape)}")
     rows = int(x.shape[0])

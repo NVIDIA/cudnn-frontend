@@ -205,10 +205,12 @@ width outside the kernel's structure (a multiple of 256 in 256 .. 8192), an `eps
 `float` or `int` (the message names the type it got), `add` with `store_residual`, a `quant` outside the vocabulary, a
 form without an output, `pdl_release=True` without `pdl=True`, an operand the form requires and did not get or got and
 does not use, a shape, an alignment, a device mismatch, an overlap, or an empty call; `NotImplementedError` for a
-structurally valid width other than 5120, a row count above 1024, a non-contiguous operand, a compute capability
-outside 10.x, and the CuTe DSL gates (not installed, below 4.8.0, without the part's target, or with a compiler that
-cannot assemble it). The operand checks import no DSL module and run before every compile and every launch; the
-architecture gate and the DSL gates run in `compile()`, before the kernel module is imported.
+structurally valid width other than 5120, a row count above 1024, a non-contiguous operand, an operand whose lazy
+negative bit is set (`Tensor.is_neg()`, for example `.imag` of a conjugated complex tensor: its values are the negation
+of the bytes the kernel reads and writes), a compute capability outside 10.x, and the CuTe DSL gates (not installed,
+below 4.8.0, without the part's target, or with a compiler that cannot assemble it). The operand checks import no DSL
+module and run before every compile and every launch; the architecture gate and the DSL gates run in `compile()`,
+before the kernel module is imported.
 
 ## Launch knobs and the caller's obligations
 
