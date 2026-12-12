@@ -39,7 +39,8 @@ def pack(samples):
 
 
 def run(variant, inputs, backward, **op_kwargs):
-    """``op_kwargs`` are further options of the family's op (the fused q/k normalization and its epsilon, say)."""
+    """``op_kwargs`` are further options of the family's op (the fused q/k normalization and its epsilon, say, or another
+    ``plan_name``)."""
     names = (*la.LEAF_NAMES[variant], "initial_state")
     leaves = {name: inputs[name].detach().clone().requires_grad_(backward) for name in names}
     kwargs = dict(
@@ -48,8 +49,8 @@ def run(variant, inputs, backward, **op_kwargs):
         output_final_state=True,
         batch_invariant=True,
         plan_name=f"{variant}_frost",
-        **op_kwargs,
     )
+    kwargs.update(op_kwargs)
     if variant == "gdp":
         kwargs["num_householder"] = inputs["k"].shape[0] // inputs["q"].shape[0]
     out, state = la.op(variant)(*(leaves[name] for name in la.LEAF_NAMES[variant]), **kwargs)
