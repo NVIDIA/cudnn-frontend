@@ -624,6 +624,12 @@ def _fp8_family_split(kfile, dtype_qkv, splits, cta_mma, mx, *, d_qk=128, d_v=12
             None,
             (cutlass.Int64(0), cutlass.Int64(0), cutlass.Int64(0)),
             None,
+            None,  # thd_origin_ptrs
+            # final O / Stats of the in-launch reduction: unused by the two-launch form, but the stride slots stay typed.
+            None,
+            None,
+            (cutlass.Int64(0), cutlass.Int64(0), cutlass.Int64(0)),
+            (cutlass.Int64(0), cutlass.Int64(0), cutlass.Int64(0)),
             stream=stream,
         )
         qf, kf, vf = (t.float().permute(0, 2, 1, 3) for t in (q, k, v))
